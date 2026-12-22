@@ -24,17 +24,18 @@
       (if-let [s (a/parse-optional-string p)]
         (do (a/parse-punct p :equal) (entry s (a/parse-attribute p)))
         (let [loc (a/cur p) e (a/parse-attribute p)]
-          (when-not (or (and (seq? e) (= 'attr-alias (first e)))
-                        (and (seq? e) (= 'dialect-attr (first e)) (= "dlti" (second e)) (= "dl_entry" (nth e 2))))
-            (a/emit-error! p "invalid kind of attribute specified" loc))
+          ;; an alias's value looked at (task 876; 193's review, finding 4: `#dlti.map<#e>`, `#e = 1 : i32`, passed)
+          (let [v (l/resolve-attr-alias p e)]
+            (when-not (and (seq? v) (= 'dialect-attr (first v)) (= "dlti" (second v)) (= "dl_entry" (nth v 2)))
+              (a/emit-error! p "invalid kind of attribute specified" loc)))
           e)))))
 
 
 ;; D-verify (queue 633): the attributes' verify, run by parseAngleBracketedEntries' getChecked at the name's location
 ;; (DLTI.cpp:102): verifyEntries (:134-156) for MapAttr (:251-254), DataLayoutSpecAttr (:260-264) and TargetDeviceSpecAttr
-;; (:451-455, no type key), TargetSystemSpecAttr::verify (:473-501). An entry written through an alias is not looked
-;; into (its key unknown here): it takes no part in the checks.
-(defn- entry-of [e] (when (and (seq? e) (= 'dialect-attr (first e)) (= "dl_entry" (nth e 2))) (nth e 3)))
+;; (:451-455, no type key), TargetSystemSpecAttr::verify (:473-501). An entry written through an alias is seen through it,
+;; and a key through its aliases (task 876).
+(defn- entry-of [e] (let [e (l/seen e)] (when (and (seq? e) (= 'dialect-attr (first e)) (= "dl_entry" (nth e 2))) (update (nth e 3) :key l/seen-all))))
 
 (defn- verify-entries
   ;; :134-156: verifyEntries
@@ -54,14 +55,14 @@
   (loop [es es ids #{}]
     (when-let [e (first es)]
       (if-let [{:keys [key value]} (entry-of e)]
+        (let [value (l/seen value)]
         (cond (not (string? key)) "non-string key of DLTI system spec"
               (and (seq? value) (= 'dialect-attr (first value)) (= "dlti" (second value)) (= "target_device_spec" (nth value 2)))
               (or (verify-entries (:entries (nth value 3)) false)
                   (if (contains? ids key)
                     (str "repeated device ID in dlti.target_system_spec: " (pr/quoted key))
                     (recur (rest es) (conj ids key))))
-              (and (seq? value) (= 'attr-alias (first value))) (recur (rest es) (conj ids key))
-              :else (str "value associated with key " (pr/quoted key) " is not a DLTI device spec"))
+              :else (str "value associated with key " (pr/quoted key) " is not a DLTI device spec")))
         (recur (rest es) ids)))))
 
 (def ^:private entries-verify

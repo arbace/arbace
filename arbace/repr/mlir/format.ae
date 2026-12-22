@@ -587,7 +587,7 @@
   "The typed parse's check (OpImplementation.h:1310-1318): `invalid kind of type specified`, with `: expected NAME, but
   found 'T'` when the class has a static name (a TypeDef's), at `loc`."
   [p t ^String cpp ^long loc]
-  (let [t2 (if (and (seq? t) (= 'type-alias (first t))) (asm/type-alias-value p (second t)) t)]
+  (let [t2 (asm/resolve-type-alias p t)]
     (when (false? (type-isa t2 cpp))
       (let [ce (class-entry cpp)]
         (asm/emit-error p loc (str "invalid kind of type specified"
@@ -596,7 +596,7 @@
 (defn- check-attr-kind!
   "The typed parse's check (OpImplementation.h:1015-1030): `invalid kind of attribute specified` at `loc`."
   [p a ^String cpp ^long loc]
-  (let [a2 (if (and (seq? a) (= 'attr-alias (first a))) (asm/attr-alias-value p (second a)) a)]
+  (let [a2 (asm/resolve-attr-alias p a)]
     (when (false? (attr-isa a2 cpp))
       (asm/emit-error p loc "invalid kind of attribute specified"))))
 
@@ -653,8 +653,10 @@
 (defn- pdl-range-text
   "PDL's RangeType::print (PDLTypes.cpp): `!pdl.range<M>`, M the element's mnemonic (generatedTypePrinter), or nil."
   [t]
-  (when (and (seq? t) (= 'dialect-type (first t)) (= "pdl" (second t)) (empty? (nth t 3 nil)))
-    (str "!pdl.range<" (nth t 2) ">")))
+  ;; the element through its aliases (task 876: `!pdl.range<!v>` is `!pdl.range<value>`)
+  (let [t (l/seen t)]
+    (when (and (seq? t) (= 'dialect-type (first t)) (= "pdl" (second t)) (empty? (nth t 3 nil)))
+      (str "!pdl.range<" (nth t 2) ">"))))
 
 (defn- type-of-text [^String s] (asm/parse-type-text (l/state "") s))
 
@@ -719,12 +721,6 @@
 
 (declare apply-transformer*)
 
-(defn- resolve-alias "A type alias's value (the section's definitions so far), the type itself else." [p t]
-  (loop [t t n 0]
-    (if (and (seq? t) (= 'type-alias (first t)) (< n 16))
-      (let [v (asm/type-alias-value p (second t))] (if v (recur v (inc n)) t))
-      t)))
-
 (def ^:private ^:dynamic *tf-parser*
   "The op's parser while a transformer runs (apply-transformer), for a type a dialect type's text holds (its aliases)."
   nil)
@@ -734,12 +730,19 @@
   aliases looked through; ::unknown when the engine does not know the C++."
   [p tf self]
   (binding [*tf-parser* p]
-    (apply-transformer* tf (if (vector? self) (mapv #(resolve-alias p %) self) (resolve-alias p self)))))
+    (apply-transformer* tf (if (vector? self) (mapv #(asm/resolve-type-alias p %) self) (asm/resolve-type-alias p self)))))
 
 (defn- vector-parts "A vector type's [dims elt] (a scalable dimension `[n]`), nil for another type." [t]
   (when (and (seq? t) (= 'vector (first t)) (vector? (second t))) [(second t) (nth t 2)]))
 
 (defn- dim-size "VectorType::getDimSize: a dimension's size, a scalable one's base size." [d] (if (vector? d) (first d) d))
+
+(defn- refused-through
+  "A re-parse's failure (dialect-type-param, wrap-dialect-type, smt-func-parts): nil (the text does not read), the nesting
+  bound's refusal thrown on (queue 847's review, L5: never swallowed)."
+  [e]
+  (when (:mlir/refused (ex-data e)) (throw e))
+  nil)
 
 (defn- dialect-type-param
   "The text of a dialect type's parameter, as its printer writes `!DIALECT.MNEMONIC<P, ...>`: the `n`th parameter at the top
@@ -759,7 +762,7 @@
                               :else (recur (inc i) depth start out)))))]
         (when (< n (count parts))
           (try (if *tf-parser* (asm/parse-type-text *tf-parser* (nth parts n)) (type-of-text (nth parts n)))
-               (catch arbace.lang.ExceptionInfo _ nil)))))))
+               (catch arbace.lang.ExceptionInfo e (refused-through e))))))))
 
 (defn- wrap-dialect-type
   "`!DIALECT.MNEMONIC<T>` for the type `t`, `pre` its text up to `<`, read in the op's context (a dialect type's get of one
@@ -768,7 +771,7 @@
   (when t
     (let [txt (str pre (pr/type-str t) ">")]
       (try (if *tf-parser* (asm/parse-type-text *tf-parser* txt) (type-of-text txt))
-           (catch arbace.lang.ExceptionInfo _ nil)))))
+           (catch arbace.lang.ExceptionInfo e (refused-through e))))))
 
 (defn- smt-func-parts
   "SMTFuncType's [domainTypes rangeType] (`!smt.func<(D, ...) R>`: SMTTypes.td's format, `(` $domainTypes `)` ` `
@@ -785,7 +788,7 @@
                      dom (b/parse-type-list-parens q)
                      r (b/parse-type q)]
                  (when (l/is? q :eof) [(vec dom) r]))
-               (catch arbace.lang.ExceptionInfo _ nil)))))))
+               (catch arbace.lang.ExceptionInfo e (refused-through e))))))))
 
 (defn- apply-transformer*
   [tf self]
@@ -800,7 +803,8 @@
           (let [n (static-count (second self))] (if n (vec (repeat n (nth self 2))) ::unknown))
           ::unknown)
         (= s "getValAndBoolStructType($_self)")
-        (asm/parse-type-text (l/state "") (str "!llvm.struct<(" (pr/type-str self) ", i1)>"))
+        ;; a text read again in a state of its own: the type printed with its aliases expanded (task 876)
+        (asm/parse-type-text (l/state "") (str "!llvm.struct<(" (pr/type-str (l/seen-all self)) ", i1)>"))
         (re-matches #"IntegerType::get\(\$_self\.getContext\(\), \(cast<VectorType>\(\$_self\)\.getShape\(\)\[0\]\)\)" s)
         (if (and (seq? self) (= 'vector (first self)) (integer? (first (second self)))) (symbol (str "i" (first (second self)))) ::unknown)
         (contains? #{"getI1SameShape($_self)" "::getI1SameShape($_self)"} s) (i1-same-shape self)
@@ -828,7 +832,8 @@
           ::unknown)
         ;; PtrDialect.td's PtrMetadataType, `!ptr.ptr_metadata<T>` (its assemblyFormat)
         (= s "PtrMetadataType::get(cast<PtrLikeTypeInterface>($_self))")
-        (if (or (seq? self) (symbol? self)) (type-of-text (str "!ptr.ptr_metadata<" (pr/type-str self) ">")) ::unknown)
+        ;; read again in a state of its own: the type printed with its aliases expanded (task 876: `memref<f32, #s>`)
+        (if (or (seq? self) (symbol? self)) (type-of-text (str "!ptr.ptr_metadata<" (pr/type-str (l/seen-all self)) ">")) ::unknown)
         ;; AsyncTypes.td's ValueType (async.runtime.load/store), `!async.value<T>`, structured by P2's attrs/async.ae as
         ;; (dialect-type "async" "value" {:valueType T}); its opaque text is not looked into
         (= s "cast<ValueType>($_self).getValueType()")
@@ -890,8 +895,9 @@
 
 (defn- attr-type
   "Attribute::getType of a typed attribute's form (an integer written without its type i64, a float f64, a bool i1, a
-  dialect attribute its trailing `: T`), or nil."
+  dialect attribute its trailing `: T`), or nil. Through its aliases (task 876: `arith.constant #v`)."
   [a]
+  (let [a (l/seen a)]
   (cond
     (boolean? a) 'i1
     (seq? a)
@@ -905,7 +911,7 @@
       dialect-attr (when (> (count a) 4) (nth a 4))
       opaque-attr (when (> (count a) 3) (nth a 3))
       nil)
-    :else nil))
+    :else nil)))
 
 (defn- cpp-literal ^String [^String v] (.trim v))
 
@@ -1269,7 +1275,7 @@
           (if optional
             (when-not (contains? #{"::mlir::Attribute" "::mlir::ArrayAttr" "::mlir::StringAttr" "::mlir::SymbolRefAttr"} stc)
               (let [ce (class-entry stc)
-                    a2 (if (and (seq? v) (= 'attr-alias (first v))) (asm/attr-alias-value p (second v)) v)]
+                    a2 (asm/resolve-attr-alias p v)]
                 (when (and (:name ce) (false? (attr-isa a2 stc)))
                   (asm/emit-error p loc (str "expected attribute of type '" (:name ce) "', but found attribute '" (pr/attr-str a2) "'")))))
             (check-attr-kind! p v stc loc)))
@@ -1526,7 +1532,7 @@
     :type (parse-type-el p env e)
     :functional-type (let [loc (l/tstart p)
                            t (asm/parse-type p)
-                           t (if (and (seq? t) (= 'type-alias (first t))) (or (asm/type-alias-value p (second t)) t) t)]
+                           t (asm/resolve-type-alias p t)]
                        ;; parseType<FunctionType> (OpImplementation.h:1300): at the type's start, with FunctionType's name
                        (when-not (and (seq? t) (= 'fn (first t)))
                          (asm/emit-error p loc (str "invalid kind of type specified: expected builtin.function, but found '" (pr/type-str t) "'")))
@@ -1754,23 +1760,31 @@
 
 (defn- prop-storage
   "A property's storage value in the op's forms: convertFromAttribute of its entry, the storage's initial value when the
-  forms lack it (an op read generically without it)."
-  [ctx e]
-  (let [fam (props/entry-family (:entry e)) a (asm/op-attr (:op ctx) (:name e))]
-    (if (nil? a)
-      (:init fam)
-      (let [v (props/from-attr fam a)]
-        (when (= ::props/fail v) (throw (ex-info (str "repr/mlir print: the property " (:name e) "'s value " (pr-str a)) {})))
-        v))))
+  forms lack it (an op read generically without it). `seen`: the attribute through its aliases (task 876), to compare
+  the storage with a default as MLIR's printer compares the value it holds."
+  ([ctx e] (prop-storage ctx e false))
+  ([ctx e seen]
+   (let [fam (props/entry-family (:entry e)) a (asm/op-attr (:op ctx) (:name e)) a (if seen (l/seen-all a) a)]
+     (if (nil? a)
+       (:init fam)
+       (let [v (props/from-attr fam a)]
+         (when (= ::props/fail v) (throw (ex-info (str "repr/mlir print: the property " (:name e) "'s value " (pr-str a)) {})))
+         v)))))
+
+(defn- same-attr?
+  "Two attributes equal as MLIR's uniqued attributes are: through their aliases (task 876: genNonDefaultValueCheck's
+  comparison with a default)."
+  [a b]
+  (or (= a b) (= (l/seen-all a) (l/seen-all b))))
 
 (defn- non-default? "genNonDefaultValueCheck." [ctx e]
   (let [entry (:entry e) v (asm/op-attr (:op ctx) (:name e)) c (attr-constraint entry)]
     (cond
       ;; a property: `getX() != DEFAULT` on its storage (an anchor and an oilist's variable have a default: the format's rules)
-      (= :prop (:k e)) (let [fam (props/entry-family entry)] (if (contains? fam :default) (not= (prop-storage ctx e) (:default fam)) true))
-      (and (attr-optional? entry) (:default-value c)) (and (some? v) (not= v (first (default-of c))))
+      (= :prop (:k e)) (let [fam (props/entry-family entry)] (if (contains? fam :default) (not= (prop-storage ctx e true) (:default fam)) true))
+      (and (attr-optional? entry) (:default-value c)) (and (some? v) (not (same-attr? v (first (default-of c)))))
       (attr-optional? entry) (some? v)
-      (:default-value c) (not= v (first (default-of c)))
+      (:default-value c) (not (same-attr? v (first (default-of c))))
       :else true)))
 
 (defn- drop-opt-key
@@ -1786,31 +1800,48 @@
                         (assoc v (inc i) m))))))
             v [:props :attrs])))
 
+(defn- set-opt-key
+  "The op form `v` (a vector) with the attribute `nm` set to `x` where `:props` or `:attrs` holds it."
+  [v ^String nm x]
+  (let [k (b/key-form nm)]
+    (reduce (fn [v which]
+              (let [i (.indexOf ^java.util.List v which) m (when-not (neg? i) (nth v (inc i)))]
+                (cond (not (map? m)) v
+                      (contains? m k) (assoc v (inc i) (assoc m k x))
+                      (contains? m nm) (assoc v (inc i) (assoc m nm x))
+                      :else v)))
+            v [:props :attrs])))
+
 (defn drop-elided-defaults
   "The forms with every attribute removed that OpFormatGen's printer elides as a default (genNonDefaultValueCheck): a
   DefaultValuedOptionalAttr equal to its default, of an op the format engine prints. The custom print of such an op leaves it
   out and the read of that print does not make it (an optional attribute is not populated), so MLIR's own op read again from
   its print lacks it too (`transform.structured.vectorize %0 vector_sizes []`): the canonical judge's equality is taken up to
-  these (doc/mlir/FORMAT.md, DECISION 633-D2). Properties are compared as read (DECISION 633-D3, withdrawn)."
+  these (doc/mlir/FORMAT.md, DECISION 633-D2). Properties are compared as read (DECISION 633-D3, withdrawn).
+  A default written through an alias, which the form keeps (task 876), is compared as the printer compares it (same-attr?,
+  in the section's aliases): an optional one is removed, and a DefaultValuedAttr's alias is taken as the default, which
+  the read of the print populates (after-tag 218: `llvm.fadd ... {fastmathFlags = #f}`, `ub.poison <#p>`)."
   [forms]
-  (letfn [(op [x]
-            (if-not (and (seq? x) (= 'op (first x)))
-              x
-              (let [nm (asm/op-name x)
-                    d (when (= :format (first (asm/op-parser nm))) (asm/op-def nm))
-                    drops (when d
-                            (for [a (:attributes d)
-                                  :let [c (attr-constraint a)]
-                                  :when (and (attr-optional? a) (:default-value c))
-                                  :let [dv (default-of c) val (asm/op-attr x (:name a))]
-                                  :when (and dv (some? val) (= val (first dv)))]
-                              (:name a)))
-                    v (reduce drop-opt-key (vec x) drops)
-                    i (.indexOf ^java.util.List v :regions)]
-                (with-meta (apply list (if (neg? i) v (assoc v (inc i) (mapv region (nth v (inc i)))))) (meta x)))))
-          (region [r]
-            (apply list 'region (map (fn [[h n args & ops]] (apply list h n args (map op ops))) (rest r))))]
-    (mapv op forms)))
+  (binding [l/*alias-scope* (asm/forms-alias-scope (asm/section-aliases forms))]
+    (letfn [(op [x]
+              (if-not (and (seq? x) (= 'op (first x)))
+                x
+                (let [nm (asm/op-name x)
+                      d (when (= :format (first (asm/op-parser nm))) (asm/op-def nm))
+                      elided (when d
+                               (vec (for [a (:attributes d)
+                                          :let [c (attr-constraint a)]
+                                          :when (:default-value c)
+                                          :let [dv (default-of c) val (asm/op-attr x (:name a))]
+                                          :when (and dv (some? val) (same-attr? val (first dv)))
+                                          :when (or (attr-optional? a) (not= val (first dv)))]
+                                      [(:name a) (when-not (attr-optional? a) (first dv))])))
+                      v (reduce (fn [v [n dv]] (if (some? dv) (set-opt-key v n dv) (drop-opt-key v n))) (vec x) elided)
+                      i (.indexOf ^java.util.List v :regions)]
+                  (with-meta (apply list (if (neg? i) v (assoc v (inc i) (mapv region (nth v (inc i)))))) (meta x)))))
+            (region [r]
+              (apply list 'region (map (fn [[h n args & ops]] (apply list h n args (map op ops))) (rest r))))]
+      (mapv op forms))))
 
 (defn- anchor-present?
   ";; genOptionalGroupPrinterAnchor."
@@ -1981,14 +2012,14 @@
                  (:used-attrs fmt) (when props? (:used-props fmt))
                  (for [a (:attributes def)
                        :let [c (attr-constraint a) v (asm/op-attr op (:name a))]
-                       :when (and (:default-value c) (some? v) (= v (first (default-of c))))]
+                       :when (and (:default-value c) (some? v) (same-attr? v (first (default-of c))))]
                    (:name a))
                  ;; pure properties are not attributes (Operation::getAttrs: the inherent attributes and the discardable
                  ;; ones); the prop-dict elides a property equal to its default (genPropDictPrinter)
                  (if props?
                    (for [pe (:properties def)
                          :let [fam (props/entry-family pe)]
-                         :when (and (contains? fam :default) (= (:default fam) (prop-storage ctx {:entry pe :name (:name pe)})))]
+                         :when (and (contains? fam :default) (= (:default fam) (prop-storage ctx {:entry pe :name (:name pe)} true)))]
                      (:name pe))
                    (map :name (:properties def)))))))
 

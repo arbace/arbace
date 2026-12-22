@@ -42,7 +42,7 @@
 (defn enum-attr-string
   "The keyword of an LLVM enum attribute (#llvm.linkage<internal> -> \"internal\")."
   [a]
-  (if-let [g (f-fn 'llvm-enum-attr-value)] (g a) (angle-body (c/attribute-text a))))
+  (if-let [g (f-fn 'llvm-enum-attr-value)] (g (l/seen a)) (angle-body (c/attribute-text (l/seen a)))))
 
 (defn pretty-type-text
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp: dispatchPrint (printPrettyLLVMType): an LLVM dialect type without
@@ -67,10 +67,11 @@
   "The LLVM dialect type's keyword (LLVMTypeSyntax.cpp's getTypeKeyword: void, ptr, struct, array, func, ...), nil for a
   type of another dialect."
   [t]
+  (let [t (l/seen t)]
   (if-let [g (f-fn 'llvm-type-kind)]
     (g t)
     (let [s (c/type-text t)]
-      (when (.startsWith s "!llvm.") (second (re-find #"^!llvm\.([A-Za-z0-9_]+)" s))))))
+      (when (.startsWith s "!llvm.") (second (re-find #"^!llvm\.([A-Za-z0-9_]+)" s)))))))
 
 (defn void-type? [t] (= "void" (llvm-type-kind t)))
 
@@ -135,7 +136,7 @@
 (defn- llvm-body
   "The text between `!llvm.KIND<` and the last `>` of the type's text, nil when the type is not an LLVM `KIND` with a body."
   [t ^String kind]
-  (let [s (c/type-text t) pre (str "!llvm." kind "<")]
+  (let [s (c/type-text (l/seen t)) pre (str "!llvm." kind "<")]
     (when (and (.startsWith s pre) (.endsWith s ">")) (subs s (.length pre) (dec (.length s))))))
 
 (defn llvm-function-type-parts
@@ -143,7 +144,7 @@
   ([t] (llvm-function-type-parts nil t))
   ([p t]
    (if-let [g (f-fn 'llvm-function-type-parts)]
-     (g t)
+     (g (l/seen t))
      (let [body (llvm-body t "func")
            [a b] (last-top-group body)
            params (split-top (subs body (inc (long a)) b))
@@ -157,7 +158,7 @@
   ([t] (llvm-struct-body nil t))
   ([p t]
    (if-let [g (f-fn 'llvm-struct-body)]
-     (g t)
+     (g (l/seen t))
      (let [body (llvm-body t "struct")]
        (if-let [[a b] (when body (last-top-group body))]
          (mapv #(pretty-type p %) (split-top (subs body (inc (long a)) b)))
@@ -169,27 +170,29 @@
 
 (defn llvm-array-element-type
   ([t] (llvm-array-element-type nil t))
-  ([p t] (if-let [g (f-fn 'llvm-array-element-type)] (g t) (second (array-parts p t)))))
+  ([p t] (if-let [g (f-fn 'llvm-array-element-type)] (g (l/seen t)) (second (array-parts p t)))))
 
 (defn llvm-array-num-elements
   ([t] (llvm-array-num-elements nil t))
-  ([p t] (if-let [g (f-fn 'llvm-array-num-elements)] (g t) (first (array-parts p t)))))
+  ([p t] (if-let [g (f-fn 'llvm-array-num-elements)] (g (l/seen t)) (first (array-parts p t)))))
 
 (def ^:private float-type-names #{"bf16" "f16" "f32" "f64" "f80" "f128"})
 
-(defn- signless-int? [t] (and (symbol? t) (re-matches #"i[0-9]+" (name t))))
+(defn- signless-int? [t] (let [t (l/seen t)] (and (symbol? t) (re-matches #"i[0-9]+" (name t)))))
 
 (defn- compatible-ptr-type?
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatiblePtrType: a PtrLikeTypeInterface without metadata or element type
   ;; whose memory space is an LLVMAddrSpaceAttrInterface (#llvm.address_space, #nvvm.memory_space): ptr.ptr's
   [t]
-  (let [s (c/type-text t)]
+  ;; the memory space through its aliases too (task 876: `!ptr.ptr<#s>`)
+  (let [s (c/type-text (l/seen-all t))]
     (or (.startsWith s "!ptr.ptr<#llvm.address_space<") (.startsWith s "!ptr.ptr<#nvvm.memory_space<"))))
 
 (defn compatible-type?
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleImpl (LLVMDialect::isCompatibleType)
   ([t] (compatible-type? nil t))
   ([p t]
+   (let [t (if p (c/resolve-type-alias p t) (l/seen t))]
    (cond
      (signless-int? t) true
      (and (symbol? t) (contains? (conj float-type-names "token") (name t))) true
@@ -201,7 +204,7 @@
        "func" (let [[r ps] (llvm-function-type-parts p t)] (and (compatible-type? p r) (every? #(compatible-type? p %) ps)))
        "array" (compatible-type? p (llvm-array-element-type p t))
        "target" true
-       (compatible-ptr-type? t)))))
+       (compatible-ptr-type? t))))))
 
 (defn compatible-vector-type?
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleVectorType
@@ -357,7 +360,8 @@
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseCmpOp
   [p state ^String enum]
   (let [predicate-loc (c/current-location p)
-        predicate-attr (asm/parse-attribute p)
+        ;; the attribute seen through its aliases (task 876), as the C++'s StringAttr
+        predicate-attr (l/seen (asm/parse-attribute p))
         _ (when-not (string? predicate-attr)
             (c/emit-error! p predicate-loc "invalid kind of attribute specified"))
         lhs (asm/parse-operand p)
@@ -660,10 +664,10 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; llvm.mlir.global, llvm.mlir.alias
 
-(defn- string-attr? "A StringAttr's form: a string, or `(str S T)` with its type." [a]
-  (or (string? a) (and (seq? a) (= 'str (first a)))))
+(defn- string-attr? "A StringAttr's form: a string, or `(str S T)` with its type; through its aliases (task 876)." [a]
+  (let [a (l/seen a)] (or (string? a) (and (seq? a) (= 'str (first a))))))
 
-(defn- string-attr-value ^String [a] (if (string? a) a (second a)))
+(defn- string-attr-value ^String [a] (let [a (l/seen a)] (if (string? a) a (second a))))
 
 (defn- print-common-global-and-alias
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printCommonGlobalAndAlias

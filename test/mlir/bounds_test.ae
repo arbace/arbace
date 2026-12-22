@@ -1,0 +1,659 @@
+(ns mlir.bounds-test
+  "repr/mlir's reader's nesting bound (queue 847, after-tag 74; doc/mlir/SPEC.md §5): seconds, evaluated, no corpus. Run by
+  `bin/repr-mlir bounds`, which the step mlir-essential runs.
+  - Per kind (regions, arrays, dictionaries, types, dense literals' lists and complex elements, affine parentheses,
+    negations, sums and products, call-site and fused locations, LLVM's structs): a text opening L levels (about 50) reads
+    under a bound of L and is refused by name under L - 1 (ex-data :mlir/refused :nest, :depth L, the bound).
+  - The balance: 600 of a kind side by side under a bound of 50 read whole (a level never given back refuses them).
+  - The default bound, 1,000: each kind 1,000,000 deep refused by name, the process alive; each kind as deep as the bound
+    takes read (the evaluator's stack holds it: the levels' charges, queue 847's review H1) and one level more refused.
+  - The custom forms (modules, scf.if, scf.execute_region, funcs in modules, generic ops in custom regions, custom ops'
+    attributes and types), LLVM's arrays and a dialect's types are kinds of their own; since queue 857 (after-tag 166) a
+    dialect attribute's parameter parsed by its own definition (loop annotations, nested aliases) and names/canon's chains
+    of aliases each wrapping the last (100,000 deep for 1,000,000: the definitions alone take 43 s and 4 GB).
+  - An alias whose value is another alias, followed up to the bound (128 and 200 links read: they had a wrong error), past
+    it refused by name (:mlir/refused :alias-chain).
+  - Every path that looks through aliases (after-tag 193): a chain of 2 and of 1,000 links reads (or is refused by MLIR's
+    error) as one alias does, 1,001 refused by name.
+  - A level given back however its body ends (L1); format's re-parses let a refusal through and nest on their caller's
+    levels (L5).
+  - The forms: a text read under the bound reads to the forms it read to unbounded.
+  - REPR_MLIR_MAX_NEST: ten invalid values refused naming the variable, four valid ones taken (through the environment:
+    bin/repr-mlir bounds).
+  - The negative control: the bound lifted, the refusals' judge fails.
+  Prints \"repr-mlir bounds: N cases, M controls, F failing\"; exits 1 on a failure."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.string :as str]))
+
+;; resolved at run time, so that the cases run (and fail by name) on a reader without the bound
+(defn- max-nest-var [] (resolve 'arbace.repr.mlir.lex/*max-nest*))
+(defn- max-nest-of [v] (if-let [f (resolve 'arbace.repr.mlir.lex/max-nest-of)] (@f v) (throw (Exception. "no max-nest-of"))))
+(defn- under [bound f] (if-let [v (max-nest-var)] (with-bindings {v bound} (f)) (f)))
+
+(defn- rep ^String [^String s ^long n] (let [b (StringBuilder.)] (dotimes [_ n] (.append b s)) (str b)))
+
+(def ^:private kinds
+  "KIND -> [OFFSET PER (fn [n] text)]: the text of n levels opens OFFSET + PER * n levels of the bound; PER a level's charge
+  (queue 847's review, H1: regions, attributes, types and dialect types charged 2, a custom op 1 more than its region's)."
+  {"regions" [2 2 (fn [n] (str (rep "\"a.b\"() ({\n" n) "\"a.c\"() : () -> ()\n" (rep "}) : () -> ()\n" n)))]
+   "arrays" [2 2 (fn [n] (str "\"a.b\"() {x = " (rep "[" n) "1" (rep "]" n) "} : () -> ()"))]
+   "dictionaries" [2 2 (fn [n] (str "\"a.b\"() {x = " (rep "{y = " n) "1" (rep "}" n) "} : () -> ()"))]
+   "types" [2 2 (fn [n] (str "\"a.b\"() : () -> " (rep "tuple<" n) "i32" (rep ">" n)))]
+   "function types" [2 2 (fn [n] (str "\"a.b\"() : () -> " (rep "(() -> " n) "i32" (rep ")" n)))]
+   "dense lists" [3 1 (fn [n] (str "\"a.b\"() {x = dense<" (rep "[" n) "1" (rep "]" n) "> : tensor<" (rep "1x" n) "i32>} : () -> ()"))]
+   "dense complex elements" [3 1 (fn [n] (str "\"a.b\"() {x = dense<" (rep "(" n) "1" (rep ",1)" n) "> : tensor<complex<i32>>} : () -> ()"))]
+   "affine parentheses" [4 2 (fn [n] (str "\"a.b\"() {x = affine_map<(d0) -> (" (rep "(" n) "d0" (rep ")" n) ")>} : () -> ()"))]
+   "affine negations" [4 1 (fn [n] (str "\"a.b\"() {x = affine_map<(d0) -> (" (rep "-" n) "d0)>} : () -> ()"))]
+   "affine sums" [4 1 (fn [n] (str "\"a.b\"() {x = affine_map<(d0) -> (d0" (rep " + d0" n) ")>} : () -> ()"))]
+   "affine products" [4 1 (fn [n] (str "\"a.b\"() {x = affine_map<(d0) -> (d0" (rep " * 2" n) ")>} : () -> ()"))]
+   "call-site locations" [1 1 (fn [n] (str "\"a.b\"() : () -> () loc(" (rep "callsite(" n) "\"a\"" (rep " at \"b\")" n) ")"))]
+   "fused locations" [1 1 (fn [n] (str "\"a.b\"() : () -> () loc(" (rep "fused[" n) "\"a\"" (rep "]" n) ")"))]
+   "LLVM structs" [10 2 (fn [n] (str "\"a.b\"() : () -> !llvm.struct<(" (rep "struct<(" n) "i32" (rep ")>" n) ")>"))]
+   "LLVM arrays" [2 8 (fn [n] (str "\"a.b\"() : () -> " (rep "!llvm.array<1 x " n) "i32" (rep ">" n)))]
+   "dialect types" [2 4 (fn [n] (str "\"a.b\"() : () -> " (rep "!emitc.ptr<" n) "i32" (rep ">" n)))]
+   "custom modules" [0 3 (fn [n] (str (rep "builtin.module {\n" n) (rep "}\n" n)))]
+   "custom scf.if" [3 3 (fn [n] (str "func.func @f(%c: i1) {\n" (rep "scf.if %c {\n" n) (rep "}\n" n) "return\n}"))]
+   "custom scf.execute_region" [4 3 (fn [n] (str "func.func @f() {\n" (rep "scf.execute_region {\n" n) (rep "scf.yield\n}\n" n) "return\n}"))]
+   "custom funcs in modules" [1 6 (fn [n] (str (rep "builtin.module {\nfunc.func @f() {\n" n) (rep "return\n}\n}\n" n)))]
+   "generic ops in custom regions" [0 5 (fn [n] (str (rep "builtin.module {\n\"a.b\"() ({\n" n) (rep "}) : () -> ()\n}\n" n)))]
+   "custom ops' attributes" [3 2 (fn [n] (str "func.func @f() attributes {x = " (rep "[" n) "1" (rep "]" n) "} {\nreturn\n}"))]
+   "custom ops' types" [3 2 (fn [n] (str "func.func @f(%a: " (rep "tuple<" n) "i32" (rep ">" n) ") {\nreturn\n}"))]
+   ;; after-tag 166 (queue 857): a def's parameter written stripped and parsed by its def's parser (attrs/parse-field),
+   ;; charged 3 a def: llvm.loop_annotation and loop_vectorize each other's parameter, test.nested_alias its own
+   "loop annotations" [6 6 (fn [n] (str "\"a.b\"() {x = #llvm.loop_annotation<" (rep "vectorize = <followupAll = <" n)
+                                        "disableNonforced = true" (rep ">>" n) ">} : () -> ()"))]
+   "nested aliases" [6 3 (fn [n] (str "\"a.b\"() {x = #test.nested_alias<" (rep "\"a\", <" n) "\"b\"" (rep ">" n) ">} : () -> ()"))]
+   ;; 857's review, R2: the test dialect's recursive type, its body a test type without the prefix (attrs/test's parse-rec,
+   ;; the one dialect type whose level opened none), the innermost naming the outermost
+   "recursive types" [5 1 (fn [n] (str "\"a.b\"() : () -> !test.test_rec<a0, " (apply str (for [i (range 1 (inc n))] (str "test_rec<a" i ", ")))
+                                       "test_rec<a0>" (rep ">" (inc n))))]
+   ;; names/canon's expansion of a chain of aliases each wrapping the last, charged 1 a list of the form
+   ;; (the function type's alias compared through canon, generic.ae)
+   "alias chains" [1 1 (fn [n] (str "!t0 = i32\n" (apply str (for [i (range n)] (str "!t" (inc i) " = tuple<!t" i ">\n")))
+                                    "!f = () -> !t" n "\n\"a.b\"() : !f\n"))]
+   ;; the same of attributes, in a tensor's encoding: an array's vector and a dictionary's map, each a level of its own
+   "alias chains of arrays" [3 1 (fn [n] (str "#a0 = 1 : i32\n" (apply str (for [i (range n)] (str "#a" (inc i) " = [#a" i "]\n")))
+                                              "!f = () -> tensor<1xi32, #a" n ">\n\"a.b\"() : !f\n"))]
+   "alias chains of dictionaries" [3 1 (fn [n] (str "#a0 = 1 : i32\n" (apply str (for [i (range n)] (str "#a" (inc i) " = {a = #a" i "}\n")))
+                                                    "!f = () -> tensor<1xi32, #a" n ">\n\"a.b\"() : !f\n"))]})
+
+(def ^:private big-n
+  "KIND -> the depth of its huge case when not 1,000,000: an alias chain is a million definitions, 43 s and 4 GB evaluated
+  (refused by name; queue 857's report), so the test takes 100,000 (the refusal comes after the definitions are read)."
+  {"alias chains" 100000 "alias chains of arrays" 20000 "alias chains of dictionaries" 20000})
+
+(def ^:private written-and-by-alias
+  "KIND -> [OFFSET PER (fn [n] type)]: a type nesting n of the kind opens OFFSET + PER * n levels of the bound written in an
+  op's type; written as an alias's value it must read as deep (857's review, R1: names/canon's expansion of the alias
+  charged more than the parse for four kinds, so that LLVM structs 332 to 495 deep, read when written, were refused).
+  Every form a type may nest has its kind: the attributes in a tensor's encoding."
+  (let [enc (fn [a] (str "tensor<1xi32, " a ">"))
+        nest (fn [open in close] (fn [n] (str (rep open n) in (rep close n))))]
+    {"tuples" [2 2 (nest "tuple<" "i32" ">")]
+     "functions" [4 2 (fn [n] (str "tuple<" ((nest "() -> (" "i32" ")") n) ">"))]
+     "LLVM structs" [10 2 (fn [n] (str "!llvm.struct<(" (rep "struct<(" n) "i32" (rep ")>" n) ")>"))]
+     "LLVM structs with their prefix" [8 8 (nest "!llvm.struct<(" "i32" ")>")]
+     "LLVM arrays" [10 2 (fn [n] (str "!llvm.array<1 x " (rep "array<1 x " n) "i32" (rep ">" (inc n))))]
+     "dialect types" [4 4 (nest "!emitc.ptr<" "i32" ">")]
+     "recursive types" [5 1 (fn [n] (str "!test.test_rec<a0, " (apply str (for [i (range 1 (inc n))] (str "test_rec<a" i ", "))) "test_rec<a0>" (rep ">" (inc n))))]
+     "SMT sorts" [4 4 (nest "!smt.sort<\"a\"[" "!smt.int" "]>")]
+     "arrays" [4 2 (fn [n] (enc ((nest "[" "1" "]") n)))]
+     "dictionaries" [4 2 (fn [n] (enc ((nest "{a = " "1" "}") n)))]
+     "tensors in encodings" [4 6 (nest "tensor<1xi32, {a = " "1" "}>")]
+     "dense lists" [5 1 (fn [n] (enc (str "dense<" (rep "[" n) "1" (rep "]" n) "> : tensor<" (rep "1x" n) "i32>")))]
+     "affine sums" [6 1 (fn [n] (enc (str "affine_map<(d0) -> (d0" (rep " + d0" n) ")>")))]
+     "affine negations" [6 1 (fn [n] (enc (str "affine_map<(d0) -> (" (rep "-" n) "d0)>")))]
+     "call-site locations" [5 1 (fn [n] (enc (str "loc(" (rep "callsite(" n) "\"a\"" (rep " at \"b\")" n) ")")))]
+     "fused locations" [5 1 (fn [n] (enc (str "loc(" (rep "fused[" n) "\"a\"" (rep "]" n) ")")))]
+     "data layouts" [4 4 (fn [n] (enc ((nest "#dlti.dl_spec<\"a\" = " "1" ">") n)))]
+     "loop annotations" [8 6 (fn [n] (enc (str "#llvm.loop_annotation<" (rep "vectorize = <followupAll = <" n) "disableNonforced = true" (rep ">>" n) ">")))]
+     "metadata nodes" [6 4 (fn [n] (enc ((nest "#llvm.md_node<" "#llvm.md_string<\"a\">" ">") n)))]
+     "nested aliases" [8 3 (fn [n] (enc (str "#test.nested_alias<" (rep "\"a\", <" n) "\"b\"" (rep ">" n) ">")))]}))
+
+(def ^:private siblings
+  "KIND -> a text with 600 of it side by side, a few levels deep."
+  {"regions" (str "\"a.b\"() ({\n" (rep "\"a.b\"() ({\n\"a.c\"() : () -> ()\n}) : () -> ()\n" 600) "}) : () -> ()")
+   "arrays" (str "\"a.b\"() {x = [" (str/join ", " (repeat 600 "[[1]]")) "]} : () -> ()")
+   "dictionaries" (str "\"a.b\"() {x = {" (str/join ", " (map #(str "a" % " = {y = {z = 1}}") (range 600))) "}} : () -> ()")
+   "types" (str "\"a.b\"() : () -> tuple<" (str/join ", " (repeat 600 "tuple<tuple<i32>>")) ">")
+   "dense lists" (str "\"a.b\"() {x = dense<[" (str/join ", " (repeat 600 "[[1]]")) "]> : tensor<600x1x1xi32>} : () -> ()")
+   "dense complex elements" (str "\"a.b\"() {x = dense<[" (str/join ", " (repeat 600 "(1, 2)")) "]> : tensor<600xcomplex<i32>>} : () -> ()")
+   "affine results" (str "\"a.b\"() {x = affine_map<(d0) -> (" (str/join ", " (repeat 600 "((d0) + (-d0))")) ")>} : () -> ()")
+   "fused locations" (str "\"a.b\"() : () -> () loc(fused[" (str/join ", " (repeat 600 "callsite(\"a\" at \"b\")")) "])")
+   "LLVM structs" (str "\"a.b\"() : () -> !llvm.struct<(" (str/join ", " (repeat 600 "struct<(struct<(i32)>)>")) ")>")
+   "attribute dictionaries of ops" (rep "\"a.b\"() {x = [[1]], y = tuple<tuple<i32>>} : () -> ()\n" 600)
+   "custom modules" (str "builtin.module {\n" (rep "builtin.module {\nfunc.func @f() {\nscf.execute_region {\nscf.yield\n}\nreturn\n}\n}\n" 600) "}")
+   "dialect types" (str "\"a.b\"() : () -> tuple<" (str/join ", " (repeat 600 "!emitc.ptr<!emitc.ptr<i32>>")) ">")})
+
+(def ^:private alias-paths
+  "PATH -> [SIGIL VALUE (fn [alias] text) WANT TOOL?]: after-tag 193's paths, each a text that uses an alias of VALUE where that
+  path looks through it, WANT :read, [:prints TEXT] (read, its print holding TEXT: a printer's path) or MLIR's error. Each path had its own loop: format's, infer's, builtin_checked's,
+  build's and common's stopped silently after 16, 16, 32, 64 and 64 links, and where the note is (1) the path saw one link
+  alone, so that `#a1 = #a0` was enough for a wrong error or a missed one."
+  (let [fnc (fn [args body] (str "func.func @f(" args ") {\n  " body "\n  return\n}\n"))
+        attr (fn [x] (str "\"a.b\"() {x = " x "} : () -> ()\n"))
+        type (fn [x] (str "\"a.b\"() : () -> " x "\n"))]
+    {"common's attributes: vector.contract's dictionary"
+     ["#" "{indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1)>], iterator_types = [\"parallel\", \"parallel\", \"reduction\"], kind = #vector.kind<add>}"
+      #(fnc "%l: vector<4x4xf32>" (str "%0 = vector.contract " % " %l, %l, %l : vector<4x4xf32>, vector<4x4xf32> into vector<4x4xf32>")) :read]
+     "common's types: a directive's type references"
+     ["!" "i64" #(str "test.format_custom_directive_results_with_type_refs : " % ", i64 -> (i64) type_refs_capture : i64, i64 -> (i64)\n") :read]
+     "common's affine-map-text: memref.transpose printed (1)"
+     ["#" "affine_map<(d0, d1) -> (d1, d0)>"
+      #(fnc "%a: memref<2x3xf32>, %i: index" (str "%9 = affine.apply affine_map<(d0) -> (d0)>(%i)\n  %0 = \"memref.transpose\"(%a) <{permutation = " %
+                                                  "}> : (memref<2x3xf32>) -> memref<3x2xf32, strided<[1, 3]>>"))
+      [:prints "memref.transpose %a (d0, d1) -> (d1, d0) : memref"]]
+     "build's attributes: affine.apply's map"
+     ["#" "affine_map<(d0) -> (d0 + 1)>" #(fnc "%i: index" (str "%0 = affine.apply " % "(%i)")) :read]
+     "build's types: affine.load's memref"
+     ["!" "memref<4xf32>" #(fnc (str "%m: " % ", %i: index") (str "%0 = affine.load %m[%i] : " %)) :read]
+     "build's printer: scf.for's index left out"
+     ["!" "index" #(fnc (str "%i: " %) (str "%9 = affine.apply affine_map<(d0) -> (d0)>(%i)\n  \"scf.for\"(%i, %i, %i) ({\n  ^bb0(%j: " %
+                                            "):\n    \"scf.yield\"() : () -> ()\n  }) : (" % ", " % ", " % ") -> ()"))
+      [:prints "scf.for %j = %i to %i step %i {"]]
+     "builtin_checked's types: a dense literal's shape"
+     ["!" "tensor<2xi32>" #(attr (str "dense<[1, 2, 3]> : " %)) "inferred shape of elements literal ([3]) does not match type ([2])"]
+     "builtin_checked's attributes: a memref's layout"
+     ["#" "affine_map<(d0) -> (d0)>" #(type (str "memref<2x2xf32, " % ">")) "memref layout mismatch between rank and affine map: 2 != 1"]
+     "builtin's types: a type-first dense literal's (1)"
+     ["!" "tensor<2xi32>" #(attr (str "dense<" % " : [1 : i32, 2 : i32]>")) :read]
+     "builtin's types: its element's (1)"
+     ["!" "i32" #(attr (str "dense<tensor<2x" % "> : [1 : i64, 2 : i64]>")) "incompatible attribute for element type"]
+     "builtin's attributes: its elements (1)"
+     ["#" "1 : i32" #(attr (str "dense<tensor<2xi32> : [" % ", 2 : i32]>")) :read]
+     ;; `#a = false`: the value was taken for an alias without one, a wrong error at one link
+     "builtin's attributes: an element of the value false"
+     ["#" "false" #(attr (str "dense<tensor<2xi1> : [" % ", true]>")) :read]
+     "builtin's types: a sparse literal's (1)"
+     ["!" "tensor<3x3xi32>" #(attr (str "sparse<[[0, 0], [1, 5]], [1, 2]> : " %))
+      "sparse index #1 is not contained within the value shape, with index=[1, 5], and type='tensor<3x3xi32>'"]
+     "format's transformers: arith.cmpi's result type"
+     ["!" "vector<4xi32>" #(fnc (str "%a: " %) (str "%0 = arith.cmpi eq, %a, %a : " % "\n  \"a.b\"(%0) : (vector<4xi1>) -> ()")) :read]
+     "format's kind of a type: memref.load of a tensor (1)"
+     ["!" "tensor<4xf32>" #(fnc (str "%a: " % ", %i: index") (str "%0 = memref.load %a[%i] : " %))
+      "custom op 'memref.load' invalid kind of type specified: expected builtin.memref, but found 'tensor<4xf32>'"]
+     "format's kind of an attribute: index.constant of a string (1)"
+     ["#" "\"x\"" #(str "%0 = index.constant " % "\n") "custom op 'index.constant' invalid kind of attribute specified"]
+     "format's optional attribute: test.format_opt_attr_op_b of a string (1)"
+     ["#" "\"x\"" #(str "test.format_opt_attr_op_b " % "\n")
+      "custom op 'test.format_opt_attr_op_b' expected attribute of type 'builtin.integer', but found attribute '\"x\"'"]
+     "format's functional type: llvm.intr.sqrt (1)"
+     ["!" "(f32) -> f32" #(fnc "%a: f32" (str "%0 = llvm.intr.sqrt(%a) : " %)) :read]
+     "attrs' hand-written class: tbaa_member (1)"
+     ["#" "#llvm.di_file<\"a\" in \"b\">" #(attr (str "#llvm.tbaa_member<" % ", 0>")) "invalid kind of attribute specified"]
+     "attrs' definition's class: tbaa_tag (1)"
+     ["#" "#llvm.di_file<\"a\" in \"b\">" #(attr (str "#llvm.tbaa_tag<base_type = " % ", access_type = " % ", offset = 0>")) "invalid kind of attribute specified"]
+     "attrs' definition's class, a type (1)"
+     ["!" "!test.smpla" #(type (str "!test.cmpnd_nested_outer<i " % ">")) "invalid kind of type specified"]
+     "xegpu's tensor_desc's layout (1)"
+     ["#" "#xegpu.layout<lane_layout = [1, 8], lane_data = [1, 1]>" #(type (str "!xegpu.tensor_desc<8x8xf32, " % ">")) :read]
+     "xegpu's mem_desc's layout (1)"
+     ["#" "#xegpu.mem_layout<stride = [1, 8]>" #(type (str "!xegpu.mem_desc<8x8xf32, " % ">")) :read]
+     "infer's types: smt.bv.concat's operands"
+     ["!" "!smt.bv<32>" #(fnc (str "%c: " %) (str "%0 = smt.bv.concat %c, %c : " % ", " % "\n  \"a.b\"(%0) : (!smt.bv<64>) -> ()")) :read]
+     "vector's permutation map: vector.transfer_read"
+     ["#" "affine_map<(d0, d1) -> (d1, d0)>"
+      #(fnc "%s: memref<4x4xf64>, %i: index, %p: f64" (str "%0 = vector.transfer_read %s[%i, %i], %p {permutation_map = " % "} : memref<4x4xf64>, vector<4x4xf64>")) :read]
+     ;; boundstest.tail: OpAsmParser's parseGenericOperationAfterOpName alone (register-tail!)
+     "asm's generic tail: its function type (1)"
+     ["!" "(i32) -> f32" #(fnc "%a: i32" (str "%0 = boundstest.tail(%a) : " %)) :read]
+     "asm's generic tail: its properties (1)"
+     ["#" "{p = 1 : i32}" #(fnc "%a: i32" (str "%0 = boundstest.tail(%a) <" % "> : (i32) -> f32")) :read]
+     ;; task 876 (193's review, findings 1 to 6): each failed at 2b57210ca; :plain, the alias text reads as the plain one
+     ;; (its forms with the aliases applied, and its canonical print with the alias's uses put back)
+     "876 F1: a generic op's function type, not one"
+     ["!" "i32" #(fnc "%a: i32" (str "\"a.b\"(%a) : " %)) "expected function type"]
+     "876 F1: a generic op's function type, its operand count"
+     ["!" "(i32, i32) -> ()" #(fnc "%a: i32" (str "\"a.b\"(%a) : " %)) "expected 1 operand type but had 2"]
+     "876 F1: a generic op's function type, its result count"
+     ["!" "(i32) -> i32" #(fnc "%a: i32" (str "%0:2 = \"a.b\"(%a) : " %)) "operation defines 1 results but was provided 2 to bind"]
+     "876 F1: a generic op's function type, no result to name"
+     ["!" "(i32) -> ()" #(fnc "%a: i32" (str "%0 = \"a.b\"(%a) : " %)) "cannot name an operation with no results"]
+     "876 F2: asm's accessors, arith.addi written generic"
+     ["!" "(i32, i32) -> i32" #(fnc "%a: i32" (str "%0 = \"arith.addi\"(%a, %a) : " %)) :plain]
+     "876 F3: openacc's varType"
+     ["!" "memref<10xf32>" #(fnc "%a: memref<10xf32>" (str "%0 = acc.copyin varPtr(%a : " % ") -> " %)) :plain]
+     "876 F3: arith.select's condition type"
+     ["!" "tensor<4xi1>" #(fnc "%c: tensor<4xi1>, %a: tensor<4xi32>" (str "%0 = arith.select %c, %a, %a : " % ", tensor<4xi32>")) :plain]
+     "876 F3: memref.dma_start's operands"
+     ["!" "memref<16xf32>" #(fnc "%a: memref<16xf32>, %b: memref<16xf32, 1>, %t: memref<1xi32>, %i: index"
+                                 (str "memref.dma_start %a[%i], %b[%i], %i, %t[%i] : " % ", memref<16xf32, 1>, memref<1xi32>")) :plain]
+     "876 F3: async.await's value type"
+     ["!" "!async.value<f32>" #(fnc (str "%a: " %) (str "%0 = async.await %a : " %)) :plain]
+     "876 F3: vector.transfer_read's in_bounds"
+     ["#" "[true, false]" #(fnc "%s: memref<4x4xf64>, %i: index, %p: f64" (str "%0 = vector.transfer_read %s[%i, %i], %p {in_bounds = " % "} : memref<4x4xf64>, vector<4x4xf64>")) :plain]
+     "876 F4: an integer out of its alias type's range"
+     ["!" "i8" #(attr (str "300 : " %)) "integer constant out of range for attribute"]
+     "876 F4: an LLVM array of void"
+     ["!" "!llvm.void" #(attr (str "!llvm.array<4 x " % ">")) "invalid array element type: '!llvm.void'"]
+     "876 F4: a DLTI map's entry that is none"
+     ["#" "1 : i32" #(attr (str "#dlti.map<" % ">")) "invalid kind of attribute specified"]
+     "876 F4: a DLTI map's repeated key"
+     ["#" "#dlti.dl_entry<\"a\", 1 : i32>" #(attr (str "#dlti.map<" % ", " % ">")) "repeated DLTI key: \"a\""]
+     "876 F5: an opaque body's alias, spirv.ptr"
+     ["!" "f32" #(attr (str "!spirv.ptr<" % ", Uniform>")) :plain]
+     "876 F5: an opaque body's alias, pdl.range"
+     ["!" "!pdl.type" #(attr (str "!pdl.range<" % ">")) :plain]
+     "876 F6: a type-first dense literal's elements of the alias type"
+     ["!" "i32" #(attr (str "dense<tensor<2x" % "> : [1 : " % ", 2 : " % "]>")) :read]
+     ;; task 876's places: each looked at a head without resolving it, a valid text refused (or thrown on, or printed
+     ;; otherwise) at 2b57210ca; reads and prints as its plain text
+     "876 P: 218 llvm.alloca function type"
+     ["!" "(i32) -> !llvm.ptr" #(str "func.func @f(%n: i32) { %0 = llvm.alloca %n x i32 : " % "\n  return }\n") :plain]
+     "876 P: bufferization.alloc_tensor"
+     ["!" "tensor<4xf32>" #(str "func.func @f() { %0 = bufferization.alloc_tensor() : " % "\n  return }\n") :plain]
+     "876 P: test.pretty_printed_region"
+     ["!" "(f32, f32) -> f32" #(str "func.func @f(%a: f32, %b: f32) -> f32 { %0 = test.pretty_printed_region %b, %a start test.special.op end : " % "\n  return %0 : f32 }\n") :plain]
+     "876 P: tosa.argmax"
+     ["!" "(tensor<4x3xf32>) -> tensor<3xi32>" #(str "func.func @f(%a: tensor<4x3xf32>) { %0 = tosa.argmax %a {axis = 0 : i32} : " % "\n  return }\n") :plain]
+     "876 P: llvm.switch"
+     ["!" "i32" #(str "llvm.func @f(%a: i32) { llvm.switch %a : " % ", ^bb1 [ 1: ^bb1 ]\n^bb1: llvm.return }\n") :plain]
+     "876 P: cf.switch"
+     ["!" "i32" #(str "func.func @f(%a: i32) { cf.switch %a : " % ", [ default: ^bb1, 1: ^bb1 ]\n^bb1: return }\n") :plain]
+     "876 P: memref.generic_atomic_rmw"
+     ["!" "memref<4xf32>" #(str "func.func @f(%m: memref<4xf32>, %i: index) { %0 = memref.generic_atomic_rmw %m[%i] : " % " {\n^bb0(%c: f32): memref.atomic_yield %c : f32 }\n  return }\n") :plain]
+     "876 P: vector.shuffle"
+     ["!" "vector<4xf32>" #(str "func.func @f(%a: " % ") { %0 = vector.shuffle %a, %a [0, 1] : " % ", " % "\n  return }\n") :plain]
+     "876 P: arith.constant"
+     ["#" "1 : i32" #(str "func.func @f() { %0 = arith.constant " % "\n  return }\n") :plain]
+     "876 P: smt.bv.constant"
+     ["#" "#smt.bv<5> : !smt.bv<32>" #(str "%0 = smt.bv.constant " % "\n") :plain]
+     "876 P: llvm.icmp predicate"
+     ["#" "\"eq\"" #(str "llvm.func @f(%a: i32) { %0 = llvm.icmp " % " %a, %a : i32\n  llvm.return }\n") :plain]
+     "876 P: llvm.mlir.global string"
+     ["#" "\"abc\"" #(str "llvm.mlir.global internal constant @s(" % ") {addr_space = 0 : i32}\n") :plain]
+     "876 P: llvm.extractvalue"
+     ["!" "!llvm.struct<(i32, f32)>" #(str "llvm.func @f(%a: " % ") { %0 = llvm.extractvalue %a[1] : " % "\n  llvm.return }\n") :plain]
+     "876 P: shape.const_shape"
+     ["#" "[1, 2]" #(str "%0 = shape.const_shape " % " : tensor<2xindex>\n") :plain]
+     "876 P: spirv.CompositeExtract index"
+     ["#" "1 : i32" #(str "spirv.func @f(%a : !spirv.array<4xf32>) \"None\" { %0 = spirv.CompositeExtract %a[" % "] : !spirv.array<4xf32>\n spirv.Return }\n") :plain]
+     "876 P: spirv.GlobalVariable built_in"
+     ["#" "\"GlobalInvocationId\"" #(str "spirv.module Logical GLSL450 { spirv.GlobalVariable @v built_in(" % ") : !spirv.ptr<vector<3xi32>, Input> }\n") :plain]
+     "876 P: spirv.Constant"
+     ["#" "1 : i32" #(str "spirv.func @f() \"None\" { %0 = spirv.Constant " % "\n spirv.Return }\n") :plain]
+     "876 P: smt.bv.repeat"
+     ["!" "!smt.bv<8>" #(str "func.func @f(%a: !smt.bv<8>) { %0 = smt.bv.repeat 2 times %a : " % "\n  return }\n") :plain]
+     "876 P: quant storage"
+     ["!" "i8" #(str "\"a.b\"() {a = !quant.uniform<" % ":f32, 1.0>} : () -> ()\n") :plain]
+     "876 P: sparse explicitVal"
+     ["#" "1.0 : f32" #(str "\"a.b\"() {a = #sparse_tensor.encoding<{ map = (d0) -> (d0 : compressed), explicitVal = " % " }>} : () -> ()\n") :plain]
+     "876 P: gpu.mma_matrix"
+     ["!" "f32" #(str "\"a.b\"() {a = !gpu.mma_matrix<16x16x" % ", \"AOp\">} : () -> ()\n") :plain]
+     "876 P: emitc.global"
+     ["#" "#emitc.opaque<\"a\">" #(str "emitc.global @g : i32 = " % "\n") :plain]
+     "876 P: emitc array element"
+     ["!" "f32" #(str "\"a.b\"() {a = !emitc.array<4x" % ">} : () -> ()\n") :plain]
+     "876 P: wasmssa.func"
+     ["!" "!wasmssa<local ref to i32>" #(str "wasmssa.func @f(%a: " % ") -> i32 { %0 = wasmssa.local_get %a : ref to i32\n  wasmssa.return %0 : i32 }\n") :plain]
+     "876 P: llvm.constant_range"
+     ["!" "i32" #(str "\"a.b\"() {a = #llvm.constant_range<" % ", 0, 10>} : () -> ()\n") :plain]
+     "876 P: pdl.operation attribute name"
+     ["#" "\"x\"" #(str "pdl.pattern : benefit(1) { %0 = pdl.attribute\n  %1 = pdl.operation \"a.b\" {" % " = %0}\n  pdl.rewrite %1 with \"r\" }\n") :plain]
+     "876 P: vector.transfer in_bounds element"
+     ["#" "true" #(str "func.func @f(%a: memref<4x4xf32>, %i : index, %p : f32) { %0 = vector.transfer_read %a[%i, %i], %p {in_bounds = [" % "]} : memref<4x4xf32>, vector<4xf32>\n  return }\n") :plain]
+     "876 P: tosa.variable initial value"
+     ["#" "dense<3> : tensor<2x3xi8>" #(str "tosa.variable @v = " % "\n") :plain]
+     ;; the judge's (data/193r/sub.ae) four left at b059506a7: an alias inside a type a check looks into
+     "876 J: spirv.CompositeExtract vector element"
+     ["!" "f32" #(str "func.func @f(%a: vector<4x" % ">) {\n  %0 = spirv.CompositeExtract %a[1 : i32] : vector<4x" % ">\n  return\n}\n") :plain]
+     "876 J: nvvm.mma.sync inferred from a vector's element"
+     ["!" "f16" #(let [v (str "vector<2x" % ">") s (str "!llvm.struct<(" v ", " v ", " v ", " v ")>")]
+                   (str "func.func @f(%a0 : " v ", %a1 : " v ", %b0 : " v ", %b1 : " v ", %c0 : " v ", %c1 : " v ", %c2 : " v ", %c3 : " v ") -> " s " {\n"
+                        "  %0 = nvvm.mma.sync A[%a0, %a1] B[%b0, %b1] C[%c0, %c1, %c2, %c3] {layoutA = #nvvm.mma_layout<row>, layoutB = #nvvm.mma_layout<col>, shape = #nvvm.shape<m = 8, n = 8, k = 4>} : ("
+                        v ", " v ", " v ") -> " s "\n  llvm.return %0 : " s "\n}\n")) :plain]
+     "876 J: sparse_tensor explicitVal's type"
+     ["!" "f32" #(str "#CSR = #sparse_tensor.encoding<{ map = (d0, d1) -> (d0 : dense, d1 : compressed), explicitVal = 1.0 : " % ", implicitVal = 0.0 : " % " }>\nfunc.func private @f(tensor<?x?xf32, #CSR>)\n") :plain]
+     "876 J: smt.bv.constant's type"
+     ["!" "!smt.bv<32>" #(str "func.func @f() {\n  %c = smt.bv.constant #smt.bv<5> : " % "\n  return\n}\n") :plain]
+     "876 J: ptr.get_metadata's type read again"
+     ["#" "#ptr.generic_space" #(str "func.func @f(%mr: memref<f32, " % ">) {\n  %m = ptr.get_metadata %mr : memref<f32, " % ">\n  return\n}\n") :plain]
+     "876 J: llvm.func's argument, a ptr.ptr's memory space"
+     ["#" "#llvm.address_space<3>" #(str "llvm.func @f(%a: !llvm.struct<(!ptr.ptr<" % ">)>) {\n  llvm.return\n}\n") :plain]
+     "876 J: gpu.kernel_table sorted by its kernels' names"
+     ["#" "#gpu.kernel_metadata<\"z_kernel\", () -> ()>"
+      #(str "gpu.binary @b [#gpu.object<#rocdl.target<chip = \"gfx900\">, kernels = #gpu.kernel_table<[" % ", #gpu.kernel_metadata<\"a_kernel\", () -> ()>]>, bin = \"BLOB\">]\n") :plain]
+     "876 J: llvm.fadd's default fastmath elided"
+     ["#" "#llvm.fastmath<none>" #(str "llvm.func @f(%a: f32) {\n  %0 = llvm.fadd %a, %a {fastmathFlags = " % "} : f32\n  llvm.return\n}\n") :plain]
+     "876 J: ub.poison's default value elided"
+     ["#" "#ub.poison" #(str "func.func @f() -> i32 {\n  %0 = ub.poison <" % "> : i32\n  return %0 : i32\n}\n") :plain]
+     "876 J: pdl_interp.foreach's range of its element"
+     ["!" "!pdl.operation" #(str "func.func @f(%ops: !pdl.range<operation>) {\n  pdl_interp.foreach %op : " % " in %ops {\n    pdl_interp.continue\n  } -> ^end\n^end:\n  pdl_interp.finalize\n}\n") :plain]
+     ;; after-tag 218: a custom form's trailing function type through an alias. "218 C": refused at 2b57210ca, read since
+     ;; 876's d6a3d304a (ops/common's fn-type?, fn-inputs and fn-results through lex/seen); llvm.alloca, tosa.argmax and the
+     ;; `start` form are 876's P rows. "218 R": read at 2b57210ca too, held. A fifth element names the tool whose registry
+     ;; reads the row (toy's dialect is toyc-chN's alone)
+     "218 C: tosa.while_loop"
+     ["!" "(tensor<i1>) -> tensor<i1>" #(str "func.func @f(%a: tensor<i1>) {\n  %0 = tosa.while_loop (%x = %a) : " % " {\n    tosa.yield %x : tensor<i1>\n  } do {\n  ^bb0(%y: tensor<i1>):\n    tosa.yield %y : tensor<i1>\n  }\n  return\n}\n") :plain]
+     "218 C: tosa.cond_if's block arguments"
+     ["!" "(tensor<f32>) -> tensor<f32>" #(str "func.func @f(%c: tensor<i1>, %a: tensor<f32>) -> tensor<f32> {\n  %0 = tosa.cond_if %c (%x = %a) : tensor<i1> " % " {\n  ^bb0(%y: tensor<f32>):\n    tosa.yield %y : tensor<f32>\n  } else {\n  ^bb0(%y: tensor<f32>):\n    tosa.yield %y : tensor<f32>\n  }\n  return %0 : tensor<f32>\n}\n") :plain]
+     "218 C: test.pretty_printed_region's generic tail"
+     ["!" "(f32, f32) -> f32" #(str "func.func @f(%a: f32, %b: f32) -> f32 {\n  %0 = test.pretty_printed_region %b, %a ({\n  ^bb0(%x: f32, %y: f32):\n    %1 = \"test.non.special.op\"(%x, %y) : (f32, f32) -> f32\n    \"test.return\"(%1) : (f32) -> ()\n  }) : " % "\n  return %0 : f32\n}\n") :plain]
+     "218 C: toy.add"
+     ["!" "(tensor<*xf64>, tensor<*xf64>) -> tensor<*xf64>" #(str "toy.func @f(%a: tensor<*xf64>) {\n  %0 = toy.add %a, %a : " % "\n  toy.return\n}\n") :plain "toyc-ch7"]
+     "218 C: toy.mul"
+     ["!" "(tensor<*xf64>, tensor<*xf64>) -> tensor<*xf64>" #(str "toy.func @f(%a: tensor<*xf64>) {\n  %0 = toy.mul %a, %a : " % "\n  toy.return\n}\n") :plain "toyc-ch7"]
+     "218 R: spirv's one-result op in parentheses (spirv.GL.FClamp)"
+     ["!" "(f32, f32, f32) -> f32" #(str "spirv.func @f(%a: f32) \"None\" {\n  %0 = spirv.GL.FClamp(%a, %a, %a) : " % "\n  spirv.Return\n}\n") :plain]
+     "218 R: emitc.expression"
+     ["!" "(i32, i32) -> i32" #(str "func.func @f(%a: i32, %b: i32) -> i32 {\n  %r = emitc.expression %a, %b : " % " {\n    %s = emitc.rem %a, %b : (i32, i32) -> i32\n    emitc.yield %s : i32\n  }\n  return %r : i32\n}\n") :plain]
+     "218 R: scf.while"
+     ["!" "(i32) -> i32" #(str "func.func @f(%a: i32) {\n  %0 = scf.while (%x = %a) : " % " {\n    %c = arith.constant true\n    scf.condition(%c) %x : i32\n  } do {\n  ^bb0(%y: i32):\n    scf.yield %y : i32\n  }\n  return\n}\n") :plain]
+     "218 R: transform's MultitileSizesTypes"
+     ["!" "(!transform.any_op) -> !transform.any_op" #(str "transform.named_sequence @s(%a: !transform.any_op) {\n  %1:3 = transform.structured.multitile_sizes %a { dimension = 0, target_size = 3} : " % "\n  transform.yield\n}\n") :plain]
+     "218 R: func.call_indirect's callee"
+     ["!" "(i32) -> i32" #(str "func.func @f(%g: (i32) -> i32, %a: i32) -> i32 {\n  %0 = func.call_indirect %g(%a) : " % "\n  return %0 : i32\n}\n") :plain]}))
+
+(defn- register-tail! []
+  (asm/register-op! "boundstest.tail" {:parse (fn [p st] (asm/parse-generic-operation-after-op-name p st)) :print (fn [q op] nil)}))
+
+(defn- alias-verdict
+  "The text of an alias-paths row on a chain of n links read under the default bound: [:read FORMS PRINT] (the definitions
+  left out, the alias's name masked; printed in each op's custom form), [:error MSG], [:refused DATA MSG] or [:throw MSG]."
+  [[sigil value text] n]
+  (let [al (fn [i] (str sigil "q" i))
+        s (str (al 0) " = " value "\n" (apply str (for [i (range 1 n)] (str (al i) " = " (al (dec i)) "\n"))) (text (al (dec n))))
+        mask (fn [x] (str/replace x #"q[0-9]+" "q"))]
+    (try (let [r (under 1000 #(m/read-section s)) fs (:forms r)]
+           (if fs
+             [:read (mask (pr-str (last fs)))
+              (under 1000 #(mask (pr-str (drop (dec (count fs)) (map second (asm/section-items fs (some-> (asm/op-flags fs) (str/replace "g" "c")) :canonical))))))]
+             [:error (or (:msg (:error r)) (pr-str r))]))
+         (catch Throwable e (if (:mlir/refused (ex-data e)) [:refused (ex-data e) (.getMessage e)] [:throw (str (class e) " " (.getMessage e))])))))
+
+(defn- walk-verdict
+  "The text of an alias-paths row on a chain of n links through the section walk (bytecode_write/resolve-aliases, the
+  parser's resolution of every alias): [:read], [:refused DATA MSG] or [:throw MSG]. A row whose alias the read never
+  looks at (an opaque dialect body, a type no check looks into) meets the chain's bound there (task 876)."
+  [[sigil value text] n]
+  (let [al (fn [i] (str sigil "q" i))
+        s (str (al 0) " = " value "\n" (apply str (for [i (range 1 n)] (str (al i) " = " (al (dec i)) "\n"))) (text (al (dec n))))]
+    (try (let [r (under 1000 #(m/read-section s))]
+           ((requiring-resolve 'arbace.repr.mlir.bytecode-write/resolve-aliases) (:forms r))
+           [:read])
+         (catch Throwable e (if (:mlir/refused (ex-data e)) [:refused (ex-data e) (.getMessage e)] [:throw (str (class e) " " (.getMessage e))])))))
+
+(defn- plain-verdict
+  "[:same] when the text of an alias-paths row through a chain of n links reads as its plain text (VALUE written in the
+  alias's place) does: the forms with the aliases applied (bytecode_write/resolve-aliases) and normalized equal, and the
+  canonical print with the definitions left out and the alias's uses put back equal; else [:forms A P], [:print A P], the
+  alias text's [:error MSG] or [:throw MSG], or [:plain-not-read ...] (task 876)."
+  [[sigil value text] n]
+  (let [al (fn [i] (str sigil "q" i))
+        s (str (al 0) " = " value "\n" (apply str (for [i (range 1 n)] (str (al i) " = " (al (dec i)) "\n"))) (text (al (dec n))))
+        rd (fn [s] (try (let [r (under 1000 #(m/read-section s))] (if (:forms r) r [:error (or (:msg (:error r)) (pr-str r))]))
+                        (catch Throwable e [:throw (str (class e) " " (.getMessage e))])))
+        res (requiring-resolve 'arbace.repr.mlir.bytecode-write/resolve-aliases)
+        cp @(requiring-resolve 'arbace.repr.mlir/canonical-print)
+        prt (fn [r] (try (under 1000 #(cp (:forms r) (or (:ops (:layer r)) "") false)) (catch Throwable e (str "throws " (.getMessage e)))))
+        ra (rd s) rp (rd (text value))]
+    (cond (vector? rp) [:plain-not-read rp]
+          (vector? ra) ra
+          :else (let [fa (pr-str (asm/normalize (res (:forms ra)))) fp (pr-str (asm/normalize (res (:forms rp))))
+                      pa (-> (prt ra) (str/replace #"(?m)^[!#]q[0-9]+ = .*\n" "")
+                             (str/replace (re-pattern (str sigil "q" (dec n) "(?![A-Za-z0-9_])")) (java.util.regex.Matcher/quoteReplacement value)))
+                      pp (prt rp)]
+                  (cond (not= fa fp) [:forms fa fp] (not= pa pp) [:print pa pp] :else [:same])))))
+
+(defn- round-trip-verdict
+  "The round trip's judge (arbace.repr.mlir/check-section, bin/repr-mlir roundtrip's) on the text of an alias-paths row
+  through a chain of n links: [:pass] when it prints back byte for byte and its generic and canonical prints read again to
+  its forms, else its verdict [RESULT REASON] or [:throw MSG] (after-tag 218)."
+  [[sigil value text] n]
+  (let [al (fn [i] (str sigil "q" i))
+        s (str (al 0) " = " value "\n" (apply str (for [i (range 1 n)] (str (al i) " = " (al (dec i)) "\n"))) (text (al (dec n))))]
+    (try (let [r (under 1000 #(m/check-section s))] (if (= :pass (first r)) [:pass] (vec (take 2 r))))
+         (catch Throwable e [:throw (str (class e) " " (.getMessage e))]))))
+
+(defn- with-tool
+  "(f) under the registry of the tool `nm` (arbace.repr.mlir.tools/call-with-tool), as a section whose RUN line runs it is
+  read; mlir-opt's when nil."
+  [nm f]
+  (if nm ((requiring-resolve 'arbace.repr.mlir.tools/call-with-tool) nm f) (f)))
+
+(defn- verdict
+  "[:read forms] or [:refused data message] or [:other result] or [:throw message]: the text read under bound."
+  [bound ^String s]
+  (try (let [r (under bound #(m/read-section s))] (if (:forms r) [:read (:forms r)] [:other r]))
+       (catch Throwable e (if (:mlir/refused (ex-data e)) [:refused (ex-data e) (.getMessage e)] [:throw (str (class e) " " (.getMessage e))]))))
+
+(defn- refused-at? [[v d msg] depth bound]
+  (and (= v :refused) (= :nest (:mlir/refused d)) (= depth (:depth d)) (= bound (:max-nest d))
+       (str/includes? (str msg) (str ": the parse nests " depth " deep, past MAX-NEST (" bound ")"))))
+
+(defn- show [v] (let [s (pr-str (if (= :read (first v)) [:read] v))] (subs s 0 (min 300 (count s)))))
+
+(defn- check-alias-row
+  "An alias-paths row's cases, each given to (check ok what detail), under the row's tool's registry when it names one
+  (after-tag 218: toy's dialect is toyc-chN's alone): a :plain row as its plain text at 1, 2 and 1,000 links and its round
+  trip passing at 1 and 1,000 (after-tag 218), another as one alias at 2 and 1,000 links; every row refused by name at 1,001."
+  [check k row]
+  (with-tool (nth row 4 nil)
+    (fn []
+      (let [want (nth row 3) plain? (= :plain want)
+            one (when-not plain? (alias-verdict row 1)) two (when-not plain? (alias-verdict row 2)) bound (when-not plain? (alias-verdict row 1000))
+            [v d msg] (let [r (alias-verdict row 1001)] (if (and plain? (= :read (first r))) (walk-verdict row 1001) r))
+            links (str "more than MAX-NEST (1000) links (" (first row) "q1000)")]
+        (if plain?
+          (do (doseq [i [1 2 1000]] (let [v (plain-verdict row i)] (check (= [:same] v) (str k ": " i " link" (when (> i 1) "s") " as the plain text") (show v))))
+              (doseq [i [1 1000]] (let [v (round-trip-verdict row i)] (check (= [:pass] v) (str k ": " i " link" (when (> i 1) "s") ", the round trip passes") (show v)))))
+          (do (check (cond (= :read want) (= :read (first one))
+                           (vector? want) (and (= :read (first one)) (str/includes? (nth one 2) (second want)))
+                           :else (= [:error want] one)) (str k ": one alias") (show one))
+              (check (= one two) (str k ": 2 links as one") (show two))
+              (check (= one bound) (str k ": 1,000 links as one") (show bound))))
+        (check (and (= :refused v) (= :alias-chain (:mlir/refused d)) (= 1001 (:links d)) (str/includes? (str msg) links))
+               (str k ": 1,001 links refused by name") (show [v d msg]))))))
+
+(defn -main [& args]
+  (when (= ["bound"] args)
+    ;; bin/repr-mlir bounds's environment cases: the bound REPR_MLIR_MAX_NEST gave at the namespace's load
+    (println (str "repr-mlir bounds: the bound " (some-> (max-nest-var) deref)))
+    (System/exit 0))
+  (let [fails (atom 0) n (atom 0) nc (atom 0)
+        check (fn [ok what & [detail]] (swap! n inc)
+                (if ok (println "ok  " what) (do (swap! fails inc) (println "FAIL" what (if detail (str "\n     " detail) "")))))
+        control (fn [ok what] (swap! nc inc)
+                  (if ok (do (swap! fails inc) (println "FAIL control passes:" what)) (println "control" what "fails as it must")))]
+    (check (= 1000 (some-> (max-nest-var) deref)) (str "the default bound is 1,000 (" (some-> (max-nest-var) deref) ")"))
+    (doseq [[k [off per mk]] (sort kinds)]
+      (let [nn (quot (- 50 off) per) lv (+ off (* per nn)) s (mk nn)
+            at (verdict lv s) past (verdict (dec lv) s)]
+        ;; the complex elements' text is no valid literal: it reads to the type's error, past the parse's levels
+        (check (if (= k "dense complex elements") (= :other (first at)) (= :read (first at)))
+               (str k ", " lv " levels, read under a bound of " lv) (show at))
+        (check (refused-at? past lv (dec lv)) (str k ", " lv " levels, refused by name under a bound of " (dec lv)) (show past))
+        (let [bn (long (get big-n k 1000000)) big (verdict 1000 (mk bn)) d (long (or (:depth (second big)) 0))]
+          (check (and (< 1000 d (+ 1001 per)) (refused-at? big d 1000)) (str k " " bn " deep refused by name under the default bound, the process alive") (show big)))
+        ;; the review's H1: the deepest text the default bound takes reads (the evaluator's stack holds it), one level more
+        ;; is refused by name
+        (let [nmax (quot (- 1000 off) per) at (verdict 1000 (mk nmax)) past (verdict 1000 (mk (inc nmax)))
+              d (long (or (:depth (second past)) 0))]
+          (check (if (= k "dense complex elements") (= :other (first at)) (= :read (first at)))
+                 (str k ", " nmax " deep (" (+ off (* per nmax)) " levels), read under the default bound") (show at))
+          (check (and (< 1000 d (+ 1001 per)) (refused-at? past d 1000))
+                 (str k ", " (inc nmax) " deep, refused by name under the default bound") (show past)))
+        (when (#{"regions" "arrays"} k)
+          (control (refused-at? (verdict 1000000000 s) lv (dec lv)) (str "the bound lifted, " k " " lv " levels")))))
+    ;; 857's review, R1: a type the parse takes is taken through an alias too
+    (doseq [[k [off per mk]] (sort written-and-by-alias)]
+      (let [nmax (quot (- 1000 off) per)
+            written (fn [n] (str "\"a.b\"() : () -> " (mk n) "\n")) by-alias (fn [n] (str "!f = () -> " (mk n) "\n\"a.b\"() : !f\n"))
+            at (verdict 1000 (written nmax)) past (verdict 1000 (written (inc nmax))) al (verdict 1000 (by-alias nmax))]
+        (check (and (= :read (first at)) (= :refused (first past)))
+               (str "a type of " k ", " nmax " deep written out: read under the default bound, one more refused") (show (if (= :read (first at)) past at)))
+        (check (= :read (first al)) (str "a type of " k ", " nmax " deep as an alias's value: read") (show al))))
+    (doseq [[k s] (sort siblings)]
+      (let [v (verdict 50 s)]
+        (check (= :read (first v)) (str "600 " k " side by side read whole under a bound of 50") (show v))))
+    (doseq [k ["regions" "arrays" "types" "custom modules" "custom scf.if"]]
+      (let [[off per mk] (kinds k) nmax (quot (- 1000 off) per) s (mk nmax) v (verdict 1000 s)]
+        (check (= v (verdict 1000000000 s)) (str k ", " nmax " deep: the same forms as the bound lifted"))))
+    ;; the review's L1: a level given back however its body ends (a recovering catch, asm's dialect-parse and attrs' guarded,
+    ;; goes on parsing): 600 bodies thrown out of, one and two levels each, under a bound of 5
+    (let [st (l/state "x")
+          r (try (under 5 #(dotimes [_ 600]
+                             (try (l/nested st (throw (ex-info "x" {}))) (catch Exception _))
+                             (try (l/charged st 2 (throw (ex-info "x" {}))) (catch Exception _))))
+                 [(aget ^objects st 15) (l/open-now)]
+                 (catch Throwable e [:threw (.getMessage e)]))]
+      (check (= [0 0] r) "600 levels thrown out of and caught, under a bound of 5: each given back (nested's and charged's finally)" (pr-str r)))
+    ;; the review's L5: format's re-parses of a type's text (dialect-type-param, wrap-dialect-type, smt-func-parts) let a
+    ;; refusal through, and a state made inside another's parse nests on its levels
+    (let [deep (str (rep "tuple<" 30) "i32" (rep ">" 30))
+          ty (fn [^String txt] (under 1000000000 #(b/parse-type (l/state txt))))
+          lv (ty (str "!emitc.lvalue<" deep ">"))
+          plain (ty deep)
+          smt (list 'opaque-type "smt" (str "func<(" deep ") i32>"))
+          f (fn [nm] @(ns-resolve 'arbace.repr.mlir.format nm))
+          ref? (fn [v] (and (= :refused (first v)) (= :nest (:mlir/refused (second v)))))
+          v (fn [g] (try [:value (g)] (catch Throwable e (if (:mlir/refused (ex-data e)) [:refused (ex-data e)] [:threw (str e)]))))]
+      (doseq [[what g] [["dialect-type-param" #((f 'dialect-type-param) lv "emitc" "lvalue" 0)]
+                        ["wrap-dialect-type" #((f 'wrap-dialect-type) plain "!emitc.ptr<")]
+                        ["smt-func-parts" #((f 'smt-func-parts) smt)]]]
+        (let [r (v #(under 20 g))]
+          (check (ref? r) (str "format's " what " re-reading a type 30 deep under a bound of 20: refused by name, not swallowed") (pr-str r)))
+        (let [r (v #(under 1000 g))]
+          (check (= :value (first r)) (str "format's " what " under the default bound: read") (pr-str r))))
+      (let [outer (l/state "x")
+            r (v #(under 70 (fn [] (l/charged outer 40 ((f 'wrap-dialect-type) plain "!emitc.ptr<")))))
+            alone (v #(under 70 (fn [] ((f 'wrap-dialect-type) plain "!emitc.ptr<"))))]
+        (check (and (ref? r) (= :value (first alone)))
+               "a re-parse inside 40 open levels nests on them: refused under a bound of 70, read alone" (pr-str [r alone]))))
+    ;; after-tag 166 (queue 857): an alias whose value is another alias (`!t2 = !t1`) followed in a loop (names' resolve-alias),
+    ;; up to MAX-NEST links; it stopped at 64, so that a valid text of 128 links had a wrong error; past the bound refused by
+    ;; name, ex-data :mlir/refused :alias-chain
+    (let [chain (fn [n] (str "!t0 = i32\n" (apply str (for [i (range n)] (str "!t" (inc i) " = !t" i "\n"))) "!f = (!t" n ") -> ()\n"
+                             "%0 = \"a.c\"() : () -> i32\n\"a.b\"(%0) : !f\n"))
+          chain? (fn [[v d msg] bound] (and (= v :refused) (= :alias-chain (:mlir/refused d)) (= bound (:max-nest d))
+                                           (= (inc bound) (:links d))
+                                           (str/includes? (str msg) (str "an alias chain of more than MAX-NEST (" bound ") links"))))]
+      (doseq [n [128 200]]
+        (check (= :read (first (verdict 1000 (chain n)))) (str "an alias chain of " n " links (each the last's value) read, the use's type its end's")))
+      (check (= :read (first (verdict 50 (chain 49)))) "an alias chain of 50 links read under a bound of 50")
+      (check (chain? (verdict 50 (chain 50)) 50) "an alias chain of 51 links refused by name under a bound of 50" (show (verdict 50 (chain 50))))
+      (check (= :read (first (verdict 1000 (chain 999)))) "an alias chain of 1,000 links read under the default bound")
+      ;; 857's review, R5: the refusal names the alias the text uses and stands at its use (it named the chain's last and
+      ;; stood at the token after the op); the same for a nesting refused in an alias's expansion
+      (let [[_ d msg] (verdict 50 (chain 60))]
+        (check (and (= [62 7] [(:line d) (:col d)]) (.startsWith (str msg) "62:7: ") (.endsWith (str msg) "(!t60)"))
+               "an alias chain's refusal names the alias used, !t60, at its use, 62:7" (pr-str [msg d])))
+      (let [[_ d msg] (verdict 50 ((nth (kinds "alias chains") 2) 60))]
+        (check (and (= :nest (:mlir/refused d)) (= [63 11] [(:line d) (:col d)]) (.startsWith (str msg) "63:11: the parse nests 51 deep"))
+               "a nesting refused in an alias's expansion stands at the alias's use, 63:11" (pr-str [msg d])))
+      ;; 857's review, R6: the attributes an expansion meets are seen through their own aliases
+      (let [enc (fn [n] (str "#a0 = {x = 1 : i32}\n" (apply str (for [i (range n)] (str "#a" (inc i) " = #a" i "\n")))
+                             "%0 = \"a.c\"() : () -> tensor<1xi32, {x = 1 : i32}>\n\"a.b\"(%0) : (tensor<1xi32, #a" n ">) -> ()\n"))]
+        (doseq [n [0 3 200]]
+          (check (= :read (first (verdict 1000 (enc n)))) (str "a tensor's encoding through " (inc n) " attribute aliases equal to the one written")
+                 (show (verdict 1000 (enc n))))))
+      ;; a type definition's parameter written stripped and parsed by its definition's parser (attrs/parse-field's :type
+      ;; branch), charged 3 each: test.cmpnd_nested_outer's inner and cmpnd_inner's cmpdA, 14 levels
+      (let [t "\"a.b\"() : () -> !test.cmpnd_nested_outer<i <42 <1, !test.smpla, [5, 6]>>>\n"]
+        (check (= :read (first (verdict 14 t))) "a type definition's stripped parameters, 14 levels, read under a bound of 14" (show (verdict 14 t)))
+        (check (refused-at? (verdict 13 t) 14 13) "a type definition's stripped parameters, 14 levels, refused by name under a bound of 13"
+               (show (verdict 13 t))))
+      ;; a custom op's types compared through their aliases (ops/common's resolve-type-alias, directives3's same-type?)
+      (let [refs (fn [n] (str "!t0 = i64\n" (apply str (for [i (range n)] (str "!t" (inc i) " = !t" i "\n")))
+                              "test.format_custom_directive_results_with_type_refs : !t" n ", i64 -> (i64) type_refs_capture : i64, i64 -> (i64)\n"))]
+        (doseq [n [64 200]]
+          (check (= :read (first (verdict 1000 (refs n)))) (str "a custom op's type through an alias chain of " n " links equal to its end's")
+                 (show (verdict 1000 (refs n))))))
+      (let [v (verdict 1000 (chain 100000))]
+        (check (chain? v 1000) "an alias chain of 100,001 links refused by name under the default bound" (show v))))
+    ;; after-tag 194: names/canon's expansion made once a state (lex/alias-memo): `!tN = tuple<!tN-1, !tN-1>` 22 times
+    ;; (4 million leaves expanded, about 100 s at 2b57210ca) read in seconds; a memo's hit charged its height, so that an
+    ;; expansion read again deeper is refused where one made again would be
+    (let [dbl (fn [n] (str "!t0 = i32\n" (apply str (for [i (range 1 (inc n))] (str "!t" i " = tuple<!t" (dec i) ", !t" (dec i) ">\n")))
+                           "func.func @f(%a: !t" n ") {\n  \"a.b\"(%a) : (tuple<!t" (dec n) ", !t" (dec n) ">) -> ()\n  return\n}\n"))
+          t0 (System/nanoTime) v (verdict 1000 (dbl 22)) ms (quot (- (System/nanoTime) t0) 1000000)]
+      (check (and (= :read (first v)) (< ms 10000)) (str "an alias doubling its predecessor 22 times read in under 10 s (" ms " ms)") (show v)))
+    (let [wraps (fn [n] (str "!t0 = i32\n" (apply str (for [i (range n)] (str "!t" (inc i) " = tuple<!t" i ">\n")))))
+          deep (fn [m n] (str (rep "tuple<" m) "!t" n (rep ">" m)))
+          one (str (wraps 990) "!f = () -> !t990\n\"a.b\"() : !f\n")
+          two (str (wraps 990) "!f = () -> !t990\n!g = () -> " (deep 20 990) "\n\"a.b\"() : !f\n\"a.b\"() : !g\n")
+          v2 (verdict 1000 two)]
+      (check (= :read (first (verdict 1000 one))) "an alias chain of 990 wraps expanded once read")
+      (check (and (= :refused (first v2)) (= :nest (:mlir/refused (second v2))))
+             "the same expansion met again 20 levels deeper, from the memo, refused by name" (show v2)))
+    ;; after-tag 198: the bytecode reader's regions charged as the text reader's (2 a region): the bytecode of 499 nested
+    ;; regions in the module mlir-opt wraps them in (500, 1,000 charged) reads, of 500 is refused by name; at 2b57210ca both
+    ;; read, and 1,800 died of StackOverflowError
+    (let [wr (requiring-resolve 'arbace.repr.mlir.bytecode-write/write-forms)
+          rd (requiring-resolve 'arbace.repr.mlir.bytecode/read-bc)
+          nested (fn [n] [(nth (iterate (fn [x] (list 'op [] 't.r [] :regions [(list 'region (list 'block nil [] x))] :type '(fn [] [])))
+                                        '(op [] t.e [] :type (fn [] []))) n)])
+          at (rd (wr (nested 499) nil {}) {:allow-unregistered true})
+          past (try (rd (wr (nested 500) nil {}) {:allow-unregistered true}) (catch Throwable e {:throw (str e)}))]
+      (check (some? (:forms at)) "bytecode: 500 nested regions read" (pr-str (dissoc at :forms :layer)))
+      (check (= {:what :nest :depth 1002 :max-nest 1000} (:refuse past)) "bytecode: 501 nested regions refused by name" (pr-str past)))
+    ;; after-tag 193: one resolver on every path (lex/alias-end), the walks of a section's forms with it
+    (register-tail!)
+    (doseq [[k row] (sort-by key alias-paths)] (check-alias-row check k row))
+    (let [links (fn [n] (concat ['(type-alias-def "q0" i32)] (for [i (range 1 n)] (list 'type-alias-def (str "q" i) (list 'type-alias (str "q" (dec i)))))))
+          op (fn [t] (list 'op [] 'a.b [] :type (list 'fn [] [t])))
+          forms (fn [n] (vec (concat (links n) [(op (list 'type-alias (str "q" (dec n))))])))
+          run (fn [g] (try [:value (g)] (catch Throwable e (if (:mlir/refused (ex-data e)) [:refused (:mlir/refused (ex-data e)) (.getMessage e)] [:throw (str e)]))))
+          walks {"asmprinter's resolve-aliases" (fn [fs] (last ((requiring-resolve 'arbace.repr.mlir.asmprinter/resolve-aliases) fs)))
+                 "bytecode_write's resolve-aliases" (fn [fs] (last ((requiring-resolve 'arbace.repr.mlir.bytecode-write/resolve-aliases) fs)))
+                 "verify_util's resolve-aliases" (fn [fs] (.get ^java.util.IdentityHashMap (:o->n (@(requiring-resolve 'arbace.repr.mlir.ops.verify-util/resolve-aliases) fs)) (last fs)))
+                 "arbace.mlir.verify's canon" (fn [fs] ((requiring-resolve 'arbace.mlir.verify/canon)
+                                                        {:type-aliases (into {} (for [[_ n v] (butlast fs)] [n v])) :attr-aliases {}} (last fs)))}]
+      (doseq [[k g] (sort-by key walks)]
+        (doseq [n [2 65 1000]] (let [r (run #(g (forms n)))] (check (= [:value (op 'i32)] r) (str k ": a chain of " n " links") (show r))))
+        (doseq [n [1001 20000]]
+          (let [r (run #(g (forms n)))]
+            (check (= [:refused :alias-chain (str "an alias chain of more than MAX-NEST (1000) links (!q" (dec n) ")")] r)
+                   (str k ": a chain of " n " links refused by name") (show r)))))
+      ;; after-tag 219: a chain of aliases each wrapping the last (`!qK = (tuple !qK-1)`), which the walks recursed on
+      ;; (bytecode_write overflowed by 3,000, asmprinter by 6,000): 900 expanded, 5,000 refused by name (lex/expand-aliases'
+      ;; count of the levels inside the expansions)
+      (let [wraps (fn [n] (vec (concat ['(type-alias-def "q0" i32)] (for [i (range 1 n)] (list 'type-alias-def (str "q" i) (list 'tuple (list 'type-alias (str "q" (dec i))))))
+                                       [(op (list 'type-alias (str "q" (dec n))))])))
+            nested (fn [n] (nth (iterate #(list 'tuple %) 'i32) n))]
+        (doseq [[k g] (sort-by key walks)]
+          (let [r (run #(g (wraps 900)))] (check (= [:value (op (nested 899))] r) (str k ": a chain of 900 wraps expanded") (show r)))
+          (let [r (run #(g (wraps 5000)))] (check (= :nest (second r)) (str k ": a chain of 5,000 wraps refused by name") (show r)))))
+      ;; after-tag 220: the other resolvers, by lex's: verify-ods's refused 65 links as a cycle, held-ir's and def-invariants'
+      ;; gave ::unresolved past 64 (the check not made), arbace.mlir.llvm's recursed with no bound; each follows 1,000 links and
+      ;; refuses 1,001 by name
+      (let [defs (fn [n] (into {[:type "q0"] 'i32} (for [i (range 1 n)] [[:type (str "q" i)] (list 'type-alias (str "q" (dec i)))])))
+            use (fn [n] (list 'tuple (list 'type-alias (str "q" (dec n)))))
+            st (fn [n] (let [q (l/state "")] (doseq [[[_ k] v] (defs n)] (.put (l/type-alias-values q) k v)) q))
+            rs {"verify-ods's resolve-aliases" (fn [n] (@(requiring-resolve 'arbace.mlir.verify-ods/resolve-aliases) (use n) (defs n) 0))
+                "held-ir's unalias" (fn [n] (@(requiring-resolve 'arbace.mlir.held-ir/unalias) (use n) (defs n) 0))
+                "def-invariants' resolved" (fn [n] (@(requiring-resolve 'arbace.mlir.def-invariants/resolved) (st n) (use n)))
+                "arbace.mlir.llvm's resolve-alias" (fn [n] (with-bindings {(requiring-resolve 'arbace.mlir.llvm/*aliases*)
+                                                                          {:attr {} :type (into {} (map (fn [[[_ k] v]] [k v])) (defs n))}}
+                                                             (list 'tuple ((requiring-resolve 'arbace.mlir.llvm/resolve-alias) (second (use n))))))}]
+        (doseq [[k g] (sort-by key rs)]
+          (doseq [n [65 1000]] (let [r (run #(g n))] (check (= [:value '(tuple i32)] r) (str k ": a chain of " n " links") (show r))))
+          (when-not (= k "held-ir's unalias")
+            (let [r (run #(g 1001))] (check (= :alias-chain (second r)) (str k ": a chain of 1,001 links refused by name") (show r))))))
+      ;; 193's review, the two surviving mutants (a walk stopping at the chain's end): an alias whose value holds another chain,
+      ;; `!e0 = i32`, `!e = !e0`, `!v0 = vector<4x!e>`, `!v = !v0`, an op of type `!v`, seen as vector<4xi32> (task 876)
+      (doseq [[k g] (sort-by key walks)]
+        (let [r (run #(g ['(type-alias-def "e0" i32) '(type-alias-def "e" (type-alias "e0")) '(type-alias-def "v0" (vector [4] (type-alias "e")))
+                          '(type-alias-def "v" (type-alias "v0")) (op '(type-alias "v"))]))]
+          (check (= [:value (op '(vector [4] i32))] r) (str k ": a chain whose end's value holds another chain, followed through both") (show r))))
+      (let [r (run #((walks "verify_util's resolve-aliases") (conj (vec (concat (links 3000) ['(type-alias-def "r" i32)])) (op '(type-alias "r")))))]
+        (check (= [:value (op 'i32)] r) "verify_util's resolve-aliases: a chain no op uses is not followed" (show r)))
+      (let [w (requiring-resolve 'arbace.repr.mlir.bytecode-write/resolve-aliases)
+            msg (fn [fs] (try (w fs) :no-error (catch Throwable e (.getMessage e))))
+            cyc (msg ['(type-alias-def "a" (type-alias "b")) '(type-alias-def "b" (type-alias "a")) (op '(type-alias "a"))])
+            und (msg ['(type-alias-def "a" (type-alias "b")) (op '(type-alias "a"))])]
+        (check (and (str/includes? (str cyc) "a cyclic alias") (str/includes? (str und) "an undefined alias [:type \"b\"]"))
+               "bytecode_write's resolve-aliases: a cycle and an undefined alias in forms made by hand, named as before" (pr-str [cyc und]))))
+    (doseq [x ["abc" "" "1e3" " 1000" "1000 " "+5" "99999999999999999999" "0" "-5" "00"]]
+      (let [r (try [:taken (max-nest-of x)] (catch Throwable e [:refused (.getMessage e) (ex-data e)]))]
+        (check (and (= :refused (first r)) (= :max-nest (:mlir/refused (nth r 2)))
+                    (str/includes? (second r) "REPR_MLIR_MAX_NEST must be a positive integer"))
+               (str "REPR_MLIR_MAX_NEST=" (pr-str x) " refused naming the variable") (pr-str r))))
+    (doseq [[x want] [["1" 1] ["20" 20] ["0050" 50] ["9223372036854775807" 9223372036854775807]]]
+      (check (= want (try (max-nest-of x) (catch Throwable e (.getMessage e)))) (str "REPR_MLIR_MAX_NEST=" (pr-str x) " taken as " want)))
+    (println (str "repr-mlir bounds: " @n " cases, " @nc " controls, " @fails " failing"))
+    (shutdown-agents)
+    (System/exit (if (pos? @fails) 1 0))))

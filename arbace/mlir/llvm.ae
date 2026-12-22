@@ -14,6 +14,7 @@
             [arbace.mlir.llvm.ir :as ir :refer [fail refuse]]
             [arbace.mlir.llvm.writer :as w]
             [arbace.repr.mlir.apfloat :as apf]
+            [arbace.repr.mlir.lex :as l]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -42,24 +43,23 @@
   Q8's port, arbace.mlir.llvm.ompb)."
   #{})
 
+(defn- alias-value [a] (get-in *aliases* [(if (= 'type-alias (first a)) :type :attr) (second a)]))
+(defn- undefined-alias [a] (fail (str "undefined " (if (= 'type-alias (first a)) "type" "attribute") " alias " (second a))))
+
 (defn resolve-alias
+  "x seen through its aliases: a chain followed in a loop by lex/alias-end, past MAX-NEST refused by name (after-tag 220:
+  this recursed a link at a time, with no bound)."
   [x]
-  (if (seq? x)
-    (case (first x)
-      type-alias (if-let [t (get-in *aliases* [:type (second x)])] (resolve-alias t) (fail (str "undefined type alias " (second x))))
-      attr-alias (if-let [a (get-in *aliases* [:attr (second x)])] (resolve-alias a) (fail (str "undefined attribute alias " (second x))))
-      x)
+  (if (and (seq? x) (contains? '#{type-alias attr-alias} (first x)))
+    (let [v (l/alias-end x nil alias-value nil)]
+      (if (and (seq? v) (contains? '#{type-alias attr-alias} (first v))) (undefined-alias v) v))
     x))
 
 (defn- deep-resolve
-  "Every alias use inside x replaced by its definition."
+  "Every alias use inside x replaced by its definition (lex/expand-aliases: once an alias, the levels inside the
+  expansions bounded by MAX-NEST)."
   [x]
-  (let [x (resolve-alias x)]
-    (cond
-      (seq? x) (apply list (map deep-resolve x))
-      (vector? x) (mapv deep-resolve x)
-      (map? x) (into {} (map (fn [[k v]] [k (deep-resolve v)]) x))
-      :else x)))
+  (l/expand-aliases x alias-value undefined-alias))
 
 (defn op-name ^String [f] (let [n (nth f 2)] (if (symbol? n) (name n) (str n))))
 (defn op-results [f] (nth f 1))
