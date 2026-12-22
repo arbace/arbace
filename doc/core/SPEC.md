@@ -13879,6 +13879,86 @@ its text a mark, hashed.** With no recursion group and no declared supertype tak
 (b) Refused, as before. When
 recursion groups are taken, a group's own text must stand in the key. *Recommended: (a).*
 
+### 22.15 The third step (wasm-flat3-1222, 2026-12-22): v128, exceptions, pages, limits, wide arithmetic
+
+What §22.13 refused as simd, exceptions, page-size, limits and wide-arithmetic lowers. No operation of the dialect is added.
+
+**v128** (CR11-W38). The flat dialect's vectors are the lowerings' own: LLVM's and MLIR's put lanes in frame memory and run a
+scalar operation a lane (800-vec-1). So here: a value in transit (a slot, a parameter, a result, a global, a word of a chain's
+buffer) is two i64, the low half first; an operation on lanes puts its operands in one frame place of 64 bytes, runs the scalar
+instruction's own code for each lane, and reads the halves back. Lane 0 is the lowest byte. What needs no lane works on the halves:
+and, or, xor, not, andnot, bitselect, a constant. A lane's NaN is the scalar's: one that is computed is the positive canonical NaN
+(CR11-W19), one that is moved, negated or picked by pmin and pmax keeps its bits. A swizzle's index of 16 or more gives 0.
+
+**The relaxed operations** (CR11-W39), one choice each, wai's:
+
+| Operation | Choice |
+|---|---|
+| relaxed_swizzle | swizzle: past 15, 0 |
+| relaxed_trunc, signed and not, zero | trunc_sat: NaN 0, past the range its end |
+| relaxed_madd, relaxed_nmadd | fused, one rounding: the C library's fma and fmaf |
+| relaxed_laneselect | bitselect |
+| relaxed_min, relaxed_max | min, max |
+| relaxed_q15mulr_s | the saturating one |
+| relaxed_dot_i8x16_i7x16_s and its add | both operands signed; the sum of two products wraps in 16 bits |
+
+**Exceptions** (CR11-W40): try_table with its four clauses, throw, throw_ref, and the legacy try, catch, delegate and rethrow of the
+testsuite's legacy scripts. OCaml's and Scheme's handlers do not fit: theirs are the managed runtime's (`RunTry`, a Go panic
+unwinding interpreted frames), and a flat program has no runtime beneath it. The flat dialect has C++'s mechanism (§13.7) and it
+does: a word of the layer, `wf$exn`, holds the pending exception's address, 0 for none. An exception is its tag's address and its
+values' words, allocated and never freed. A throw sets the word and goes to the innermost handler of its own function by a jump, or
+returns; each call that may throw is followed by a test of the word. Which calls may is the module's graph's answer (a throw, or a
+call through a table or an import, reached), and nothing is tested in a script none of whose modules has a tag. A frame left so
+gives its count back, and the memory's window is read again before the handler. A tag is an object, so two of one signature differ
+and an imported one is its provider's. An exception that leaves an export is the harness's line `exn`, judged by
+`assert_exception`.
+
+**Pages of one byte**: a memory's sixth word is its page's logarithm, 16 or 0; size and grow count by it, accesses go by bytes as
+before, and an import of another page is of another type. **Limits** (CR11-W41): a memory or table whose first size is past the
+implementation's (1 GiB, 10,000,000 elements) lowers, and its instantiation traps. **Wide arithmetic**: add128 and sub128 with the
+carry a comparison, mul_wide by the layer's high half. **`module instance`** of a definition instantiates it.
+
+**What is left** (@CENSUS@):
+
+| Class | Modules | Why, and what it would take |
+|---|---|---|
+| gc | @GC@ | Half are recursion groups, half declare structs, arrays, declared supertypes or i31. The managed dialect has the objects (`obj.new`, `obj.get`, `obj.set`, `obj.cast`, arrays) and a collector; the flat one has neither. To take them: (1) types compared by recursion group with their supertypes, in place of W37's text, and a subtype test at run time (a display of supertypes, constant time); alone, on this path, it gains the modules whose groups hold functions only; (2) the bodies on the managed dialect's compiler (as Python's, §32.23), a reference a managed object, i31 unboxed; (3) linear memory and tables beside them, where a module has both: the flat accesses are not the managed dialect's, so this is its own decision. Large; (1) is small and stands alone |
+| atomics | @AT@ | c-atomics-1222's operations are what these need: `flat.atomic-load`, `-store`, `-rmw`, `-cas` and `flat.fence`, each with its `:order` (Wasm's are all sequentially consistent), over addresses this lowering makes already, with an alignment trap before each. wait and notify need a futex, and threads of one module's instances need the layer's globals (`wf$depth`, `wf$exn`, `wf$tail`, `wf$targs`) a thread's own. A shared memory cannot move, so it is reserved at its largest size. Medium, after that branch lands |
+| import | @IM@ | `module definition`s importing what no module gives: read and validated, never linked. Nothing |
+
+**Judged.** @JUDGED@
+
+**Controls**: wasm-flat-simd.wast's 20 verdicts and wasm-flat-exn.wast's 26, on both sides, every function native, and nine
+mutants more:
+
+| Mutant | Rule | Fails |
+|---|---|---|
+@MUT@
+
+### 22.16 Decisions the third step adds (CR11-W38 to CR11-W41), not ruled: what is built carries the recommended option
+
+**CR11-W38: v128 on the flat dialect.**
+- (a) **Two halves in transit, lanes in frame memory, a scalar operation a lane**: the lowerings' form, nothing new in the
+  evaluator, the passes or either ISA; a lane operation costs about its lanes' count of scalar ones.
+- (b) Vector operations of the dialect, realised by SSE and NEON: what a program that uses SIMD for speed wants. LLVM's and MLIR's
+  vectors would use the same ones, so it is one decision for the three (800-vec-1's), not Wasm's.
+- *Recommended: (a) now, (b) when a measured program asks.*
+
+**CR11-W39: the relaxed operations.** (a) **wai's choices**, so the two paths agree and each result is one the standard allows.
+(b) The host's cheapest on each ISA: results that differ between machines. *Recommended: (a).*
+
+**CR11-W40: exceptions.**
+- (a) **C++'s pending word, tested after a call that may throw**: a load and a branch such a call; one mechanism for C++ and Wasm.
+- (b) An unwinder over the native frames with tables of handlers: no cost to a call that does not throw; the evaluator, both ISAs
+  and the arena's records must learn it. It would serve C++ too.
+- An exception's memory is not given back: an exnref may be held anywhere, and nothing counts it. A program that throws without
+  end grows. A count of references, or a buffer reused when no exnref is taken, would end that for the common case.
+- *Recommended: (a).*
+
+**CR11-W41: a size past the implementation's.** (a) **The module lowers and its instantiation traps**, as the standard lets an
+instantiation fail for want of resources. (b) Refused by name, as before: the module's other rows are lost with it.
+*Recommended: (a).*
+
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
 OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):
