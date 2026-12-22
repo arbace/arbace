@@ -3358,6 +3358,21 @@ no hoisting into statements as Go needs.
   - A va_list read as a value, an argument to a va_list parameter above all, is its clone (`vprintf(fmt, ap.clone())`): ci
     passes the pointer by value, so the callee's `va_arg` never moves the caller's list, and the clone keeps that in Rust with
     no liveness analysis.
+  - **Item 423: x86-64's `va_list` and `va_copy` a call** (the C line since after-tag 276 and queue 874; C's §7.9). ci's
+    `va_list` is now gcc's `struct __va_list_tag[1]`: a va_list object decays to the tag's address wherever C uses it as a value
+    (va_start, va_arg, va_end, va_copy's operands, an argument), a va_list parameter is `struct __va_list_tag *`, a `va_list *`
+    a pointer to the array; the checker's `:proto` is a flag, no longer the parameter forms. c2r keeps the shapes above: a
+    decayed va_list object is the va_list read as a value (its place kept for the builtins); a parameter is a VaList or a *mut
+    VaList by its adjusted type (`va-proto`, the tag's name `__va_list_tag`), so a parameter written `struct __va_list_tag *`
+    is one too, being the same type; a cast written `(va_list *)` is a *mut VaList; `__builtin_va_copy (d, s)` takes the rules
+    of a VaList stored (`aq = ap.clone()` into an own va_list, va-ptr-store's `p.write(v)` through a `va_list *` in a variadic
+    definition, refused `c2r-va` into an array's element, a member or a static, and through a pointer outside a variadic
+    definition), as when parse.ae made it `d = s`. **Decisions, not ruled (for the user):** (a) the parameter told by its
+    type, not its spelling; (b) a va_list passed by value stays its clone although gcc and ci now give the callee the caller's
+    list: C17 7.16p3 leaves the caller's list indeterminate after such a call, so only an undefined program tells them apart,
+    and c2r-variadic.c's `sums`, which passed one list twice unrestarted (defined under the old pointer, undefined now), restarts
+    it between the calls; (c) the checker's `struct __va_list_tag` is printed as any record the program's types name (repr(C),
+    its layout line judged; a va_list parameter's or a `va_list *`'s C type names it) though no printed code uses it.
   - `va_arg(ap, T)` is `unsafe { ap.next_arg::<T>() }`, an operation with an effect (bound in ci's order among a call's
     arguments, read once where its value is dropped). T is a type `next_arg` takes (`VaArgSafe`): `i32`, `u32`, `i64`, `u64`,
     `f64` and raw pointers, which are C's promoted types. A narrower type (`char`, `short`, `float`, `_Bool`: undefined in C

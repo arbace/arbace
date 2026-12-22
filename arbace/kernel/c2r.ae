@@ -1649,7 +1649,7 @@
   (let [t (:t p)
         rt (place-r p)
         _ (when (vector? rt) (machine! :aggregate "an array stored whole"))
-        ;; a VaList stored (va_copy is parse.ae's `dst = src`, a store): into a va_list object of the function's own (818's
+        ;; a VaList stored (va_copy's rules too, a call since queue 874: builtin-value, item 423): into a va_list object of the function's own (818's
         ;; review, M1 and L6), or through a `va_list *` in a variadic definition (queue 864: va-ptr-store)
         vptr (when (and (va-t? rt) (not (:local p))) (va-ptr-store p used))
         _ (when (and (va-t? (:t v)) (not (va-t? rt)))
@@ -2270,15 +2270,18 @@
         (if (:local p)
           (do (mark-mut! p) {:stmt (set-form p (list '.clone 'c2r_va))})
           {:stmt ((va-ptr-store p false) (list '.clone 'c2r_va))}))
-      ;; never reached from C: parse.ae predefines va_copy as `dst = src`, a store (store's rule); kept for a unit whose
-      ;; front end calls the builtin
+      ;; item 423: va_copy is a call since queue 874 (parse.ae's `dst = src` is gone: va_list is an array, after-tag 276), so
+      ;; store's rules for a VaList stored are its own: into a va_list object of the function's own the source's clone, through
+      ;; a `va_list *` in a variadic definition va-ptr-store's `p.write(v)`, into anything else (an array of va_list's element,
+      ;; a member, a static: no VaList there) refused c2r-va
       "__builtin_va_copy"
       (let [[d x] args
-            p (or (:vaplace d) (machine! :va "va_copy to a va_list not an own object"))
-            _ (when-not (:local p) (machine! :va "va_copy to a va_list behind a pointer"))]
+            p (or (:vaplace d)
+                  (machine! :va "a va_list stored into an object that holds no VaList (an array of va_list's element, a member, a static)"))]
         (when-not (va-t? (:t x)) (machine! :va "va_copy of no va_list"))
-        (mark-mut! p)
-        {:stmt (set-form p (:e x))})
+        (if (:local p)
+          (do (mark-mut! p) {:stmt (set-form p (:e x))})
+          {:stmt ((va-ptr-store p false) (:e x))}))
       "__builtin_va_end" (if (:vaplace (first args)) {:stmts [] :void true} (machine! :va "va_end of a va_list not an own object"))
       ;; GNU vectors' builtins (§15.3; ci's builder's CS320 (a))
       ("__builtin_shuffle" "__builtin_shufflevector") (vec-shuffle b args (rtype (:c.type (attrs op))))
@@ -2498,13 +2501,13 @@
       "flat.decay" (let [p (first args)]
                      (cond (:str p) p
                            (:fnval p) p
-                           ;; a variable length array (vla-decl): its pointer
-                           (:vla p) {:e (:p p) :t {:ptr (:er (:vla p))}}
-                           (and (:p p) (vector? (place-r p)))
                            ;; item 423: a va_list object decayed (C's va_list x86-64's `struct __va_list_tag[1]`, after-tag 276:
                            ;; the builtins, va_arg and a call take the tag's address) is the va_list read as a value, its place
                            ;; kept for va_start, va_copy, va_arg and va_end (read-place)
                            (and (:p p) (va-t? (place-r p))) (read-place p)
+                           ;; a variable length array (vla-decl): its pointer
+                           (:vla p) {:e (:p p) :t {:ptr (:er (:vla p))}}
+                           (and (:p p) (vector? (place-r p)))
                            (if (every? #(= ["place.index" 0] %) (get *cons* (first (results op))))
                              {:arr p}
                              ;; an array decayed to a pointer: its first element's address, &raw mut (U: the object escapes)
@@ -2563,12 +2566,12 @@
                      ;; a scalar converted implicitly to a vector (an operator's operand, `2 << v`: no cast's head): broadcast
                      ;; to every lane, as ci's builder takes the scalar operand (a cast's conversion is its bits, conv-vec)
                      (and (nil? (un (:c.head a))) (not (vec-t? (:t v))) (vec-t? (scalar-t (:c.type a)))) (vec-operand v (scalar-t (:c.type a)))
-                     :else (conv v (scalar-t (:c.type a)) (bool-c? (:c.type a)))))
-      "num.arith" (let [[x y] args
-                        h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) (machine! :shape "a fold's step of no operator"))
                      ;; item 423: a cast to `va_list *` as written (pr64979's `(va_list *) (void *) &ap`) a *mut VaList (818-D5),
                      ;; not a pointer to `struct __va_list_tag[1]` (after-tag 276's type)
                      (va-ptr-tag? (get (:c.data a) 1)) (conv v va-ptr-t)
+                     :else (conv v (scalar-t (:c.type a)) (bool-c? (:c.type a)))))
+      "num.arith" (let [[x y] args
+                        h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) (machine! :shape "a fold's step of no operator"))
                         t (scalar-t (:c.type a))]
                     (cond (vec-t? t) (vec-binary h x y t)
                           ;; 818-D1: a long double constant expression the checker's value (a double: its arithmetic keeps no
