@@ -1053,7 +1053,7 @@ decision 98), with one change, roundeven as gcc (below, and §7.9). ci builds de
 what changes is which references C's link counts (doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's
 `dead-forms` marks, in each function's body, the statements, declarations and operands gcc -O0 drops, and a reference built
 inside one is owned by `::dead`, which nothing reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment
-unit carries). gcc's table is test/c/judge/dead-code/ (137 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
+unit carries). gcc's table is test/c/judge/dead-code/ (142 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
 `c.judge-test/dead-code-link`), test/c/judge/869-left/ (nine, `c.judge-test/link-869-left`) and test/c/judge/884-run/ (884's
 nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`). What it drops is what control cannot reach once the conditions are folded:
 - **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
@@ -1418,14 +1418,19 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
     whose destination is the address of one of the function's own labels into a plain edge (tree-cfgcleanup.cc:276-318, "a
     computed goto which has a compile-time determinable destination"). ci reached every label whose address is taken; dead-forms
     now, when the function has computed gotos and each names one of its own labels (none in a nested function), takes each as a
-    goto of its label and the addresses as reaching nothing. A function with no computed goto at all (gcc's make_edges then makes
-    no dispatcher, by the same reading) and one with a computed goto whose destination is not known stay as before: the first is
-    a probe (no answer), the second reaches every such label (`link-134`'s control).
-  `c.judge-test/dead-code-link` holds the fourteen with gcc's and clang's answers (clang 23 keeps eight of them at -O0, nine
-  differ from gcc: never followed), `c.judge-test/link-134` each fold's live arm; `*dead-trace*` (bound to an atom) records each
+    goto of its label and the addresses as reaching nothing. A function with a computed goto whose destination is not known stays as
+    before: it reaches every such label (data/c433's q18, kept; `link-134`'s control). **And with no computed goto at all**
+    (gcc 15.2's answer data/c433 q17, dropped at -O0 and -O2, clang 23 alike: `b`'s address taken in a static initializer, `b:
+    und (1);` reached by no jump): make_edges collects no block for the dispatcher (tree-cfg.cc:986-989, ab_edge_goto empty),
+    handle_abnormal_edges returns before it creates one (tree-cfg.cc:756-764, "If there are none, return early"), so no edge
+    reaches the forced label and tree-cfgcleanup.cc:988-999 deletes its block. dead-forms reads it so: a label's address taken
+    reaches nothing unless a computed goto whose destination is not known is there (one in a nested function counts as not
+    known); a plain goto reaches it as any label (`link-134`'s control).
+  `c.judge-test/dead-code-link` holds the nineteen (data/c134's fourteen, data/c433's five) with gcc's and clang's answers
+  (clang 23 keeps twelve of them at -O0, nine differ from gcc: never followed), `c.judge-test/link-134` each fold's live arm; `*dead-trace*` (bound to an atom) records each
   fold where it decides. **Item 434:** `link-134` also holds a case label reviving a dead body, kept, under a constant switch
-  and under a folded index (`case 0: ... if (0) { case 2: nowhere (); }`-like); gcc's table has no such row, and the VM's
-  .tmp/for-main/c433/ asks gcc (q15, q16, with q17 to q19 beside them).
+  and under a folded index (`case 0: ... if (0) { case 2: nowhere (); }`-like); gcc's answers (data/c433) put it in the table
+  too: q15, and q16 under a folded index, kept.
 - **What gcc emits of a static function** (`static-lazy`, queue 869; 884's after-tags 252 and 273): every one, called or not, but
   one declared `inline` or `always_inline` up to its definition and made a constructor, a destructor or `used` by no declaration.
   Of `always_inline` and `noinline` the first given counts and the other is ignored (attribs.cc's exclusions, over the

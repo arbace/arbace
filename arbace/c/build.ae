@@ -3853,8 +3853,9 @@
 
 (def ^:dynamic *dead-trace*
   "Item 433's instrumentation: bound to an atom (a vector), each of item 433's folds conj's its name when it decides: :switch-index
-  (a switch's index that folds but is no integer constant expression), :noreturn-433 (__builtin_longjmp, __builtin_return), and
-  :goto-known (a function whose computed gotos all name its own labels). Unbound (nil), nothing."
+  (a switch's index that folds but is no integer constant expression), :noreturn-433 (__builtin_longjmp, __builtin_return),
+  :goto-known (a function whose computed gotos all name its own labels, a label's address taken) and :label-addr-only (q17: a
+  function with no computed goto, a label's address taken). Unbound (nil), nothing."
   nil)
 
 (defn- trace! [k] (when *dead-trace* (swap! *dead-trace* conj k)))
@@ -4371,8 +4372,10 @@
   data/c134 q09): when the function has computed gotos and each names one of its own labels (`goto *&&a`, none in a nested
   function), a label's address taken no longer reaches it: each such goto is a plain edge to its label (tree-cfgcleanup.cc:276-318,
   cleanup_control_flow_bb), and no computed goto is left to reach the others (tree-cfg.cc's make_edges: only the computed gotos
-  reach the labels whose address is taken, FORCED_LABEL, through their factored dispatcher). Anything unexpected: nil (every
-  reference counts)."
+  reach the labels whose address is taken, FORCED_LABEL, through their factored dispatcher). Item 433's q17 (decision 86, gcc
+  15.2's answer data/c433 q17): so too in a function with no computed goto at all, where make_edges makes no dispatcher
+  (handle_abnormal_edges returns early: no block to reach it). A computed goto in a nested function counts as not known.
+  Anything unexpected: nil (every reference counts)."
   [body]
   (try
     (let [asm-goto (volatile! false) addrs (java.util.HashSet.) cgotos (java.util.ArrayList.) own (body-labels body)]
@@ -4387,8 +4390,8 @@
                                  (or (seq? x) (vector? x)) (doseq [y x] (walk y in))
                                  :else nil))]
         (doseq [x body] (walk x false)))
-      (let [known (and (not (.isEmpty cgotos)) (every? true? cgotos))]
-        (when known (trace! :goto-known))
+      (let [known (every? true? cgotos)]
+        (when (and known (not (.isEmpty addrs))) (trace! (if (.isEmpty cgotos) :label-addr-only :goto-known)))
         (loop [labels (cond-> (into (if known #{} (set addrs)) (nested-gotos body)) @asm-goto (into (body-labels body))) n 0]
           (let [{:keys [dead live gotos]} (dead-run body labels)]
             (cond
