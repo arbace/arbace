@@ -99,10 +99,19 @@
   (arbace.kernel.cljemit's judge: c2j's emitter run on the very node lowered)."
   nil)
 
+(defn- as-read
+  "Attribute value x as a unit's text gives it back: the analyzer's ints (a line, a count) longs, the text's one whole number (a
+  build compiles the operations, not their text: CLJE-16)."
+  [x]
+  (cond (instance? Integer x) (long x)
+        (map? x) (reduce-kv (fn [m k v] (let [w (as-read v)] (if (identical? v w) m (assoc m k w)))) x x)
+        (vector? x) (reduce-kv (fn [m i v] (let [w (as-read v)] (if (identical? v w) m (assoc m i w)))) x x)
+        :else x))
+
 (defn- mk-op [results nm operands & {:keys [regions attrs]}]
   (apply list (concat ['op (vec results) nm (vec operands)]
                       (when (seq regions) [:regions (vec regions)])
-                      (when (seq attrs) [:attrs attrs])
+                      (when (seq attrs) [:attrs (as-read attrs)])
                       (when *loc* [:loc *loc*]))))
 
 (defn- with-attr "Operation o with attribute k of value v too." [o k v]
@@ -350,6 +359,32 @@
         (if (terminated? v) [(into ops o) none] (recur (next xs) (into ops o) (conj vs v))))
       [ops vs])))
 
+(defn- call-args
+  "boxed-args of a call's arguments xs, a box that is not a local's or a static method's primitive value marked :clojure.boxed
+  (*facts*): c2j's prim-arg gives an unboxed entry those two alone as they are, any other value boxed and converted (CLJE-18)."
+  [env xs]
+  (if-not *facts* (boxed-args env xs)
+    (loop [xs (seq xs) ops [] vs []]
+      (if xs
+        (let [[_ _ p :as l] (lower env (first xs)) [o v] (box l) d (peek (vec o))]
+          (if (terminated? v) [(into ops o) none]
+            (recur (next xs)
+                   (into ops (if (and d (= [v] (nth d 1)) (= 'obj.call (k/op-name d)) (not (and p (#{"local" "static-method"} (:op (node (first xs)))))))
+                               (conj (pop (vec o)) (with-attr d :clojure.boxed true)) o))
+                   (conj vs v))))
+        [ops vs]))))
+
+(defn- by-other-names
+  "The attributes of a call of the arguments xs, their values vs: :clojure.renamed, which of them are a parameter of the method by
+  another name than its own (a destructured one's temporary, a do's): no parameter to c2j's spec-mask, which reads names, and one to
+  who reads values (*facts*; CLJE-18); {} for none."
+  [env xs vs]
+  (if-let [ps (:own-params env)]
+    (let [is (vec (keep-indexed (fn [i [x v]] (when-let [lb (get ps v)] (let [xn (node x)] (when-not (and (= "local" (:op xn)) (identical? lb (:b xn))) i))))
+                                (map vector xs vs)))]
+      (if (seq is) {:clojure.renamed is} {}))
+    {}))
+
 (defn- proto-args
   "The attributes of the call n of a protocol's fn: :clojure.args, how many operations before it are the code of its arguments after
   the target (ops, all its arguments' code), which compiled code runs after its look at the target (InvokeExpr); {} for any other."
@@ -379,13 +414,17 @@
 (def ^:private c2j-tests
   (delay (do (require 'arbace.c2j.emit)
              {:dup-str @(ns-resolve 'arbace.c2j.emit 'dup-str) :meta-line @(ns-resolve 'arbace.c2j.emit 'meta-line)
-              :registered @(ns-resolve 'arbace.c2j.emit 'registered?) :lacks @(ns-resolve 'arbace.c2j.emit 'jrt-lacks?)})))
+              :runtime @(ns-resolve 'arbace.c2j.emit 'runtime-class?) :lacks @(ns-resolve 'arbace.c2j.emit 'jrt-lacks?)})))
+
+(def ^:dynamic *runtime-classes*
+  "The names of the classes the program makes at run time, an atom's set as c2j's context has it (:runtime-classes): a build's."
+  (atom #{}))
 
 (defn- by-reflection-class?
-  "Does c2j's code reach class c by reflection: a class the program does not register, or a proxy's, made at run time
-  (c2j's runtime-class?, CR9-71)?"
+  "Does c2j's code reach class c by reflection: c2j's runtime-class? itself (CR9-71, CLJE-17), of a class the program does not
+  register, a proxy's, one a build does not compile, or one an evaluated form made."
   [^Class c]
-  (or (not ((:registered @c2j-tests) c)) (.isAssignableFrom arbace.lang.IProxy c)))
+  (boolean ((:runtime @c2j-tests) c {:runtime-classes *runtime-classes*})))
 
 (defn- field-by-reflection?
   "Does c2j's code reach field f by reflection (its field-ok? false: its class not public, or reached by reflection)?"
@@ -633,7 +672,9 @@
         [ops none nil]
         (let [[o r p] (if-let [in (intrinsic m)]
                         (lower-intrinsic in vs rt)
-                        (static-call (member (.getDeclaringClass m) (.getName m)) (method-desc m) vs (ret-prim rt)))]
+                        (op1 'obj.call vs (merge {:member (member (.getDeclaringClass m) (.getName m)) :desc (method-desc m) :dispatch :static}
+                                                 (by-other-names env (:args n) vs))
+                             (ret-prim rt)))]
           [(into ops o) r p])))
     ;; reflection: Reflector.invokeStaticMethod(Class, String, Object[]), as c2j calls it
     (let [[oc c] (const (:c n)) [os s] (const (:methodName n)) [oa a] (obj-array env (:args n))]
@@ -938,12 +979,12 @@
         [(-> [] (into o1) (into o2) (into o3) (into o4) (into o5) (into o6)) r nil])
       "invoke" (let [[fo fv] (cond-> (box (lower env (:fexpr n))) (not= "var" (:op (node (:fexpr n)))) held)]
                  (if (terminated? fv) [fo none nil]
-                   (let [[ao vs] (boxed-args env (:args n))
+                   (let [[ao vs] (call-args env (:args n))
                          ;; the fn cast to IFn before the arguments' code runs, as compiled code casts it (nil passes)
                          [fo fv] (if (empty? ao) [fo fv]
                                    (let [[o r] (op1 'obj.cast [fv] {:class "arbace.lang.IFn"})] [(into fo o) r]))]
                      (if (terminated? vs) [(into fo ao) none nil]
-                       (let [[o r] (op1 'core.call-indirect (into [fv] vs) (proto-args env n ao))] [(-> fo (into ao) (into o)) r nil])))))
+                       (let [[o r] (op1 'core.call-indirect (into [fv] vs) (merge (proto-args env n ao) (by-other-names env (:args n) vs)))] [(-> fo (into ao) (into o)) r nil])))))
       "keyword-invoke" (let [[ok kv] (const (:k (node (:kw n))))]
                          (then (box (lower env (:target n)))
                                (fn [t] (let [[o r] (op1 'obj.call [kv t] {:member "arbace.lang.Keyword/invoke" :desc "(Ljava/lang/Object;)Ljava/lang/Object;"
@@ -1051,7 +1092,8 @@
                                  (swap! conv-ops into o) {:v r :prim p})
                                {:v a :prim nil})))
                 largs (when looped (mapv #(named (fresh) %) locals))
-                env0 (cond-> (assoc env :loop locals :method-recur rec)
+                env0 (cond-> (assoc env :loop locals :method-recur rec
+                                        :own-params (when (and *facts* (not looped)) (into {} (for [[lb e] (map vector locals entry) :when (nil? (:prim e))] [(:v e) lb]))))
                        self (bind self {:v self-v :self true :used self-used}))
                 env' (reduce (fn [e [lb en la]] (bind e lb (if looped (assoc en :v la) en)))
                              env0 (map vector locals entry (or largs (repeat nil))))
@@ -1066,7 +1108,7 @@
                 (concat @conv-ops (if (terminated? bv) bo (conj (vec bo) (mk-op [] 'core.return [bv]))))))))
         body (let [b (attempt false)] (if (= b ::again) (attempt true) b))
         uses-self (and self @self-used)]
-    [[(count ps) (some? rp)] (mk-region (if uses-self (into [self-v] args) args) body) (boolean uses-self)]))
+    [[(long (count ps)) (some? rp)] (mk-region (if uses-self (into [self-v] args) args) body) (boolean uses-self)]))
 
 (defn- once-cells
   "The fn of node n's closed-over values (CR9-74): [OPS ENV], ENV n's methods'. A value of an enclosing ^:once fn's cell is read

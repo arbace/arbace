@@ -15,6 +15,7 @@
         array of the type, a value cast to it before, a field declared of it), a boolean and its box
     N6  try's two parts: catches inside finally
     N7  a loop nothing turns is a let
+    N8  a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read
   The lines the two put on their steps are compared beside, not in the verdict.
 
   -main census ROOT [NS ...]     the namespaces' forms judged (those of test/core/cljemit.edn); exit 1 when one differs, or the counts
@@ -101,10 +102,21 @@
 
 (defn- blk [S x] (block S #(nf % x)))
 
+(defn- unused
+  "Form f whose value nothing uses, the boxes its branches end in off (N4: a box made and not used): c2j boxes a primitive if's
+  branches in a do, the emitter leaves them."
+  [f]
+  (if-not (seq? f) f
+    (case (first f)
+      if (with-meta (apply list 'if (second f) (map unused (drop 2 f))) (meta f))
+      (do let) (with-meta (concat (butlast f) [(unused (last f))]) (meta f))
+      (java.lang.Boolean/valueOf java.lang.Long/valueOf java.lang.Integer/valueOf java.lang.Double/valueOf java.lang.Character/valueOf) (unused (second f))
+      f)))
+
 (defn- seq-nf "The forms xs in order, the last one's term." [S xs]
   (loop [xs xs t [:lit nil]]
     (if (seq xs)
-      (let [t (nf S (first xs))] (if (= t none) none (recur (rest xs) t)))
+      (let [t (nf S (cond-> (first xs) (next xs) unused))] (if (= t none) none (recur (rest xs) t)))
       t)))
 
 (defn- recurs? "Does a loop's body turn it (a recur in it and in no loop inside)?" [f]
@@ -212,11 +224,16 @@
       (get @(:prim S) t))))
 
 (defn- returned
-  "Term v, the value of class c's member m called with n arguments: its return's primitive type kept, when its overloads agree."
-  [S v c m n]
-  (let [rs (when-let [k (and (string? c) (klass c))]
+  "Term v, the value of class c's member m called with n arguments: its return's primitive type kept, when its overloads agree:
+  those taking the arrays given (ts, member-args' types of them; RT.aget's int of an int[])."
+  [S v c m n ts]
+  (let [ts (if (= :untold (first ts)) (second ts) ts)
+        ;; an argument known an array is of a parameter's very type
+        takes? (fn [^java.lang.reflect.Method x]
+                 (every? true? (map (fn [t ^Class p] (or (nil? t) (not (str/ends-with? (str t) "/1")) (= (str t) (str (e/type-sym p))))) (or ts (repeat nil)) (.getParameterTypes x))))
+        rs (when-let [k (and (string? c) (klass c))]
              (distinct (for [^java.lang.reflect.Method x (concat (.getMethods ^Class k) (.getDeclaredMethods ^Class k))
-                             :when (and (= m (.getName x)) (= n (.getParameterCount x)))]
+                             :when (and (= m (.getName x)) (= n (.getParameterCount x)) (takes? x))]
                          (.getReturnType x))))]
     (when (and (= 1 (count rs)) (.isPrimitive ^Class (first rs))) (vswap! (:prim S) assoc v (.getName ^Class (first rs))))
     v))
@@ -231,7 +248,7 @@
 (defn- instance-call [S f c m recv args]
   (let [r (nf S recv) c (or (some-> c str) (when (= recv 'this) :this) (when (and (seq? recv) (= 'cast (first recv))) (str (second recv))) (class-of-term S r))
         [as ts] (member-args S f (when (string? c) c) m args)]
-    (if (some #{none} (cons r as)) none (returned S (step S f :call c m ts r as) c m (count args)))))
+    (if (some #{none} (cons r as)) none (returned S (step S f :call c m ts r as) c m (count args) ts))))
 
 (defn- static-call [S f c m args]
   (let [[as ts] (member-args S f c m args) d (when (and (vector? ts) (not= :untold (first ts))) (str "(" (apply str (map type-desc ts)) ")"))
@@ -247,7 +264,7 @@
                  :else [:num (:op attrs) (:ty attrs) as]))
       ;; a class compiled code cannot name: the constant it is in the unit, wherever it is looked up (N3)
       (and (= m "classForNameNonLoading") (= :lit (ffirst as))) [:class (second (first as))]
-      :else (returned S (step S f :static (str c) m ts as) (str c) m (count args)))))
+      :else (returned S (step S f :static (str c) m ts as) (str c) m (count args) ts))))
 
 (defn- new-code
   "(new C arg ...): an array, a class of the unit's (its code), any other."
@@ -326,6 +343,15 @@
     :else (let [t (step S s :get-static (str s)) k (klass (namespace s)) f (when (and k (not= "fn-class" (name s))) (.getField ^Class k (name s)))]
             (when f (let [ty (.getType ^java.lang.reflect.Field f)] (vswap! (if (.isPrimitive ty) (:prim S) (:cast S)) assoc t (.getName ty)))) t)))
 
+(defn- lazy-box
+  "(if (nil? B) (set! B (Long/valueOf L)) B) of a worker's mutable box parameter B beside its long L (F6): the box's term (N8), else
+  nil. Made once, it is one box however early; nothing else sets B."
+  [S [_ test a b]]
+  (when (and (symbol? b) (= (list 'nil? b) test) (seq? a) (= 'set! (first a)) (= b (second a)) (seq? (nth a 2 nil)))
+    (let [[h l & more] (nth a 2) B (get (:env S) b) L (when (symbol? l) (get (:env S) l))]
+      (when (and (= 'java.lang.Long/valueOf h) (nil? more) (= :mut-param (first B)) (= :param (first L)) (= (nth B 1) (nth L 1)) (= (nth B 2) (inc (long (nth L 2)))))
+        [:lazy-box B]))))
+
 (defn- link-nf
   "A call c2j.main links: the var, its root, the arguments' values in order, then what the guarded call reads of them: the generic
   call's arguments, the unboxed entry's or the worker's, the guard, the value's conversion spared."
@@ -377,7 +403,7 @@
                             (:mutable (meta s)) (recur more (bind S s [:mut (step S f :mut t)]))
                             :else (recur more (cond-> (bind S s t) (= 'int (:tag (meta s))) (update :ints (fnil conj #{}) t)))))
                     (seq-nf S body))))
-          if (let [[c a b] as] (branch S f c #(nf % a) #(nf % b)))
+          if (or (lazy-box S f) (let [[c a b] as] (branch S f c #(nf % a) #(nf % b))))
           when (branch S f (first as) #(seq-nf % (rest as)) (fn [_] [:lit nil]))
           loop (if-not (recurs? (last as))
                  ;; no turn: a let (N7)
@@ -533,6 +559,16 @@
                           [i {:head head :line line :um um :ref (try (reference src lname x um line ifs) (catch Throwable t {:error (str (.getMessage t))}))}])))]
     {:ns ns-sym :own own :ifs ifs :src src :lname lname :unit u :refs refs :var-fns var-fns :order (vec (sort (keys refs)))}))
 
+(defn- unlike
+  "The first place where data a and b differ, as a path and the two values, or nil: a number's class counts, and -0.0's sign."
+  [a b]
+  (let [kids (fn [as bs] (if (= (count as) (count bs)) (first (keep-indexed (fn [i [x y]] (when-let [[p & d] (unlike x y)] (cons (vec (cons i p)) d))) (map vector as bs))) [[] a b]))]
+    (cond
+      (and (seq? a) (seq? b)) (kids a b) (and (vector? a) (vector? b)) (kids a b)
+      (and (map? a) (map? b)) (if (= (set (keys a)) (set (keys b))) (first (keep (fn [[k x]] (when-let [[p & d] (unlike x (get b k))] (cons (vec (cons k p)) d))) a)) [[] a b])
+      (and (number? a) (number? b)) (when-not (and (identical? (class a) (class b)) (.equals ^Object a b)) [[] a b])
+      :else (when-not (and (identical? (class a) (class b)) (= a b)) [[] a b]))))
+
 (defn verdicts
   "The forms of a lowered namespace judged, from its unit's text read back (mutate, when given, first applied to the operations):
   [{:head :verdict :why ...} ...] in order, a verdict :equal, :differs (:why its class), :refused (by the lowering or the emitter:
@@ -543,6 +579,9 @@
                                          (-> unit (assoc :forms fs) (assoc-in [:header :next-id] n)))
                                        unit)))
         _ (when (seq (:problems ru)) (throw (ex-info (str "unit: " (first (:problems ru))) {})))
+        ;; a build compiles the operations, not their text (arbace.kernel.cljemit/form-code): the two are one
+        _ (when-not mutate (when-let [[p a b] (unlike (seq (:forms unit)) (seq (:forms ru)))]
+                             (throw (ex-info (str "unit: its text does not read back as its operations: " p ": " (pr-str a (class a) b (class b))) {}))))
         opts (k/op-opts (first (filter k/op? (:forms ru))))
         file (subs src (inc (.lastIndexOf ^String src "/")))
         want? (or only (constantly true))]
@@ -675,7 +714,11 @@
      {"p.A" [(method invoke [this self x] (new p.B x))] "p.B" [(field x) (method invoke [this self y] y)]}]
     ["another-methods-cast" "a method's third value, and its second, where the method before casts its second" (new p.A) (new p.A) "new: v | v"
      {"p.A" [(method m [this self] (do (f/a) (cast java.lang.String (f/b)))) (method n [this self] (let [p (f/a) q (f/b) r (f/c)] r))]}
-     {"p.A" [(method m [this self] (do (f/a) (cast java.lang.String (f/b)))) (method n [this self] (let [p (f/a) q (f/b) r (f/c)] q))]}]])
+     {"p.A" [(method m [this self] (do (f/a) (cast java.lang.String (f/b)))) (method n [this self] (let [p (f/a) q (f/b) r (f/c)] q))]}]
+    ["lazy-box-of-another" "a worker's box of its long, and of the long beside" (new p.A) (new p.A) "new: nothing | get"
+     {"p.A" [(method m [this self l ^:mutable b] (if (nil? b) (set! b (java.lang.Long/valueOf l)) b))]}
+     {"p.A" [(method m [this self l ^:mutable b] (if (nil? b) (set! b (java.lang.Long/valueOf (f/inc l))) b))]}]
+    ["unused-used" "a discarded if's boxes, and a used one's" (if (f/a) (java.lang.Boolean/valueOf (f/b)) nil) (if (f/a) (f/b) nil) "if: static java.lang.Boolean/valueOf | nothing"]])
 
 (defn- pair-control "Each of pairs judged different as its row says, and each code equal to itself: ok still." [ok]
   (reduce (fn [ok [nm what a b why ca cb]]
