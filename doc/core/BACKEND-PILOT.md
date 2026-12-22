@@ -4091,9 +4091,10 @@ across it, whatever the order.
 - `__atomic_test_and_set` and `__atomic_clear` now take the byte at any address, as gcc's do: stdatomic.h's `atomic_flag` was refused.
 - ci, the evaluator and the Go back ends run each as the plain access it was: `ci.AtomicLoad` and its neighbours, plain because no
   other thread runs between two calls. The node text of a program with no atomic access is unchanged.
-- **Not marked yet**: C that the C++ and Rust crops lower to. They read it with `__atomic_` as macros of plain operations
-  (`ci-atomics` in arbace.cpp.run and arbace.rust.run), so an executable built from such a node program runs them plain and nothing
-  refuses it. The same programs by their LLVM IR (§26) are marked.
+- **C that the C++ and Rust crops lower to**: marked since ci-atomics-1222 (the user, 2026-12-22). Until then they read it with
+  `__atomic_` as macros of plain operations (`ci-atomics` in arbace.cpp.run and arbace.rust.run), so an executable built from such a
+  node program ran them plain and nothing refused it; now the builtins reach `atomic-call` as C's own (test/cpp/selftest/ci-atomics.sh).
+  The same programs by their LLVM IR (§26) were marked already.
 
 ### 31.2 The machines
 
