@@ -4620,7 +4620,7 @@ shared object among them unknown code. An operation not in the table is unknown 
 | `place.local` | the object; its variable array sizes are regions, what its other types hold is data (below); an asm label's words |
 | `place.init`, `flat.store`, `flat.update` | operand 0 written, operand 1 stored; the update's operator and step from the data, for an index; a shared object: unknown code |
 | `flat.load` | a read; a shared object: unknown code |
-| `place.ref` | the object or function its entry names, one identity whatever the name |
+| `place.ref` | the object or function its entry names, one identity whatever the name; its type, an array's as its initializer completes it (`a[] = {1, 2}` is `int[2]`), but not a flexible member's |
 | `place.member` | one member, the checker's; those without a name on the way are steps |
 | `place.arrow` | **every member of the chain**, in the data from 2 on (`p->a->b` is one operation): an array member is gone through inside the structure, a pointer member is a read of the structure there and all after it stands in an unknown object; one that is shared, unknown code |
 | `place.index`, `flat.offset` | both operands, the index by its closed set of forms; the operator's sign |
