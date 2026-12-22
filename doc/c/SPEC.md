@@ -1522,6 +1522,17 @@ checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so thei
 `fwrite`, `index`, `mempcpy`, `strdup`, `atol` and the like) and their arguments were not converted (`__builtin__exit (3.9)`);
 test/c/run/builtin-lib-types.c. `__builtin_printf_unlocked` and `__builtin_fprintf_unlocked` call the program's own function;
 musl defines neither, so a program without one is refused by name, as gcc's link refuses it (`builtin-unlocked`).
+The control (item 202, the VM's c282, as queue 854's review asked the 78 names of its fix round by script):
+`c.judge-test/builtin-alias-prototypes` spells each prototype the checker has for a name of `builtin-aliases` (but
+`builtin-unlocked`'s two) in C, the prelude's first as `call` looks it up, and asserts it compatible with `&NAME` as musl
+1.2.6's headers declare it, in one unit under the C target's headers: 261 of the 273 are, and two classes stand, each named.
+Nine take a `FILE *` the prelude and `lib-builtin-fns` spell `void *` (`fprintf`, `fputc`, `fputs`, `fputs_unlocked`, `fscanf`,
+`fwrite`, `putc`, `vfprintf`, `vfscanf`; gcc's builtin-types.def has `fileptr_type_node` for it), and `nan`, `nanf` and `nanl`
+take a `char *` where gcc 15.2 (builtins.def:580-582, `BT_FN_DOUBLE_CONST_STRING`) and musl take a `const char *`. The prelude is
+cc's Builtin, which the annotation check's reference (tools/ccdump) reads too, and no diagnostic of ci's tells the two apart
+(ci gives none for a discarded `const`), so it stays as it is: **the recommendation, for the user**, is a `const char *` in the
+checker's own tables over the prelude's once ci diagnoses a discarded qualifier. Before queue 870 the control failed on its 29
+names (no prototype).
 
 **Constructors and destructors** (queue 870, after-tag 201). The functions a `constructor` or `destructor` attribute
 names run as gcc 15.2 -O0's do on x86-64 with musl. The link (`link-text` and `build-program-direct` alike,

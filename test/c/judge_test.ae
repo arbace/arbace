@@ -2298,6 +2298,77 @@
                                   "int main (void) { return __builtin_alpha (1); }\n"))
                 "__builtin_alpha" "main")))
 
+;; item 202 (the VM's c282; queue 854's review's control, as its scripts asked the 78 names of 854's fix round): every library
+;; builtin arbace.c.build calls as musl's function (builtin-aliases, builtin-unlocked's two left out: musl has neither) has the
+;; prototype musl 1.2.6's headers give the function: the checker's (the parser's prelude, else math-builtin-fns,
+;; sign-builtin-fns, lib-builtin-fns: `call`'s order) spelled in C and asserted compatible with `&NAME` in one unit under the C
+;; target's headers, a line each, whose errors' lines name the names that differ. A name that differs is asked again, each
+;; `void *` parameter as `FILE *` and each `char *` one as `const char *`, and two classes stand, each named: a `FILE *` the
+;; prelude spells `void *` (gcc's fileptr_type_node, which builtin-types.def's BT_FILEPTR is), and nan, nanf and nanl, whose
+;; prelude (cc's Builtin, the annotation check's reference) takes a `char *` where gcc 15.2 (builtins.def:580-582,
+;; BT_FN_DOUBLE_CONST_STRING) and musl take a `const char *`, no diagnostic of ci's telling the two apart (doc/c/SPEC.md §7.9).
+;; queue 870 gave 29 of the names their prototypes (3b98685e5): before it, strnlen, index, atol and the like had none
+(deftest builtin-alias-prototypes
+  (let [h (host/load-host "test/c/host")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-builtin-alias-prototypes")
+        al (sort (remove @(resolve 'arbace.c.build/builtin-unlocked) @(resolve 'arbace.c.build/builtin-aliases)))
+        tabs (merge @(resolve 'arbace.c.check/math-builtin-fns) @(resolve 'arbace.c.check/sign-builtin-fns)
+                    @(resolve 'arbace.c.check/lib-builtin-fns))
+        spell (fn spell [t]
+                (case (:k t)
+                  :ptr (str (spell (:to t)) " *" (when (contains? (:q t) :const) " const"))
+                  :complex (str "_Complex " (spell (:of t)))
+                  (str (when (contains? (:q t) :const) "const ")
+                       (get {:ldouble "long double" :long "long" :llong "long long" :ulong "unsigned long" :int "int"
+                             :double "double" :float "float" :void "void" :char "char" :float128 "_Float128" :float32 "_Float32"
+                             :float64 "_Float64" :float32x "_Float32x" :float64x "_Float64x" :dec32 "_Decimal32"
+                             :dec64 "_Decimal64" :dec128 "_Decimal128" :dec64x "_Decimal64x"}
+                            (:k t) (str "?" (name (:k t)))))))
+        ;; NAME's prototype as the checker has it: [result parameters], nil when it has none
+        proto (fn [n]
+                (let [b (str "__builtin_" n)]
+                  (if-let [m (re-find (re-pattern (str "(?m)^([^\\n;]*?)\\b" b "\\s*\\(([^\\n]*)\\);\\s*$")) cparse/builtin)]
+                    [(str/trim (nth m 1)) (nth m 2)]
+                    (when-let [t (tabs b)]
+                      [(spell (:ret t)) (str (str/join ", " (map spell (:params t))) (when (:variadic t) ", ...")
+                                             (when (empty? (:params t)) "void"))]))))
+        hdr (str "#define _GNU_SOURCE\n"
+                 (str/join (for [x ["math.h" "complex.h" "stdio.h" "stdlib.h" "string.h" "strings.h" "ctype.h" "unistd.h" "inttypes.h"
+                                    "stdarg.h"]]
+                             (str "#include <" x ">\n")))
+                 (str/join (for [n al] (str "#undef " n "\n"))))
+        ;; rows [KEY RESULT PARAMETERS NAME]: the KEYs whose assertion fails (ci's errors name the physical line)
+        differ (fn [f rows]
+                 (put-files w {f (str hdr (str/join "\n" (for [[_ r ps n] rows]
+                                                           (str "_Static_assert (__builtin_types_compatible_p (__typeof__ (" r " (*) (" ps
+                                                                ")), __typeof__ (&" n ")), \"" n "\");")))
+                                      "\nint main (void) { return 0; }\n")})
+                 (let [u (run/read-unit h ["-std=gnu23"] w f)
+                       base (inc (count (re-seq #"\n" hdr)))]
+                   (is (#{:ok :check-error} (:status u)) (str f ": " (:message u)))
+                   (is (empty? (remove #(re-find #"^\d+: static assertion failed" (str %)) (:errors u))) (str f ": " (pr-str (:errors u))))
+                   (set (for [e (:errors u) :let [[_ l] (re-find #"^(\d+):" (str e))] :when l
+                              :let [i (- (Long/parseLong l) base)] :when (< -1 i (count rows))]
+                          (first (nth rows i))))))
+        ps (into {} (for [n al] [n (proto n)]))
+        bad (differ "a.c" (cons [::control "int" "void" "strlen"] (for [n al :let [[r p] (ps n)] :when r] [n r p n])))
+        ;; asked again: each `void *` parameter as FILE *, each `char *` one as const char *
+        alts (for [n al :when (bad n) :let [[r p] (ps n) parts (vec (str/split p #","))]
+                   [i x] (map-indexed vector parts)
+                   [cls re to] [[:file-ptr #"^\s*void\s*\*\s*[A-Za-z_]*\s*$" "FILE *"] [:const-char #"^\s*char\s*\*\s*[A-Za-z_]*\s*$" "const char *"]]
+                   :when (re-find re x)]
+               [[n cls i] r (str/join "," (assoc parts i (str/replace x (if (= cls :file-ptr) #"void\s*\*" #"char\s*\*") to))) n])
+        bad2 (differ "b.c" alts)
+        cls (into {} (for [[[n c :as k]] alts :when (not (bad2 k))] [n c]))
+        by (group-by #(cond (nil? (ps %)) :none (not (bad %)) :ok :else (get cls % :differs)) al)]
+    ;; the control's own negative control: strlen asked as int (void)
+    (is (contains? bad ::control) "strlen as int (void) must differ")
+    (is (< 250 (count (:ok by))) (str (count (:ok by)) " of " (count al)))
+    (is (= [] (vec (:none by))) "a library builtin with no prototype")
+    (is (= [] (vec (:differs by))) "a library builtin whose prototype is not musl's")
+    (is (= ["fprintf" "fputc" "fputs" "fputs_unlocked" "fscanf" "fwrite" "putc" "vfprintf" "vfscanf"] (vec (:file-ptr by))))
+    (is (= ["nan" "nanf" "nanl"] (vec (:const-char by))))))
+
 (deftest cdtor-arrays-over-units
   ;; queue 870 (after-tag 201): the .init_array and .fini_array ci's link makes of several units' constructors and destructors:
   ;; by priority, then the units in link order, then gcc -O0's order in the unit (gcc 15.2, varasm.cc:8877, final.cc:4290;
