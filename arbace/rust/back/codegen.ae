@@ -871,9 +871,20 @@
           :else nil)))
 
 (defn set-def-symbols!
-  "Keep the symbols of the dump's bodies by definition path."
+  "Keep the symbols of the dump's bodies by definition path (and as a set, :fn-syms, the symbols a static may not define:
+  828's fix round, L5)."
   [gl bodies]
-  (vswap! gl assoc :defsyms (reduce (fn [m b] (if (and (= :body (:form b)) (:symbol b)) (update m (:def b) (fnil conj []) (:symbol b)) m)) {} bodies)))
+  (vswap! gl assoc :defsyms (reduce (fn [m b] (if (and (= :body (:form b)) (:symbol b)) (update m (:def b) (fnil conj []) (:symbol b)) m)) {} bodies))
+  (vswap! gl assoc :fn-syms (set (for [b bodies :when (and (= :body (:form b)) (:symbol b))] (str (:symbol b))))))
+
+(defn static-refusal
+  "queue 828's fix round (H2): after every body of the module, the first static of the crate (an allocation's :crate-static, its
+  path) only declared, no body's allocation defining it: \"no value for static P\", else nil. Rust-front's evaluation lacked its
+  value; declared as another unit's, `external global [0 x i8]`, it would read address 0 silently (rustc, whose CTFE
+  evaluates every static, never declares a static of its own crate)"
+  [gl]
+  (first (for [[sy p] (sort-by (comp str key) (:static-novalue @gl)) :when (contains? (:static-decls @gl) sy)]
+           (str "no value for static " p))))
 
 (defn new-globals
   "The module's interned constants and external declarations: pass it to codegen-fn, read it with `module-extras`; `langs`
@@ -892,6 +903,17 @@
           (vswap! gl (fn [m] (-> m (update :n inc) (assoc-in [:consts k] n))))
           n))))
 
+(def ^:dynamic *fault*
+  "queue 828: a fault planted in codegen for c2r-controls (bin/lib/core/c2r's rf-* faults; arbace.rust.back.check/emit-mono binds
+  it from RF_FAULTS for the one program named), else nil: rf-static-first, a symbol's first static kept (a foreign item's
+  declaration over the crate's definition, after-tag 51); rf-export-internal, a no_mangle static internal (after-tag 52);
+  queue 831 (K3-S5): rf-section, no #[link_section] (a static's or a function's); rf-fn-attrs, no function attribute
+  (noinline, alwaysinline, cold); rf-module-asm (arbace.rust.back.check's), no `module asm`; queue 831's fix round: rf-used,
+  no @llvm.used (M3's U1); rf-noinline-all, noinline on every definition (M3's C2)"
+  nil)
+
+(defn- static-fault? [nm] (= *fault* nm))
+
 (defn module-extras
   "The globals' and declarations' forms of a module codegen made."
   [gl]
@@ -899,6 +921,11 @@
         (for [[[ty value align] n] (sort-by (comp name val) (:consts @gl))]
           (list 'llvm/global n ty value :linkage :private :unnamed-addr :unnamed_addr :constant true :align align))
         (vals (sort-by key (:statics @gl)))
+        ;; queue 831's fix round (M3): the #[used] statics, `@llvm.used = appending global [N x ptr] [...], section
+        ;; "llvm.metadata"` (rustc_codegen_llvm's create_used_variable_impl)
+        (when-let [us (seq (distinct (:used @gl)))]
+          [(list 'llvm/global (symbol "g" "llvm.used") (list 'array (count us) 'ptr) (apply list 'array (for [u us] ['ptr u]))
+                 :linkage :appending :section "llvm.metadata")])
         (vals (apply dissoc (:decls @gl) (keys (:statics @gl))))
         (vals (:types @gl)))))
 
@@ -1007,13 +1034,36 @@
                                                             (and (> i start) (not= (nth sinit i) (nth sinit (dec i)))) (recur (inc i) i (conj out (run1 start i)))
                                                             :else (recur (inc i) start out)))))
                                            run (fn [from to] (let [rs (runs from to)] (if (= 1 (count rs)) (first rs) (into [:runs] rs))))
-                                           relocs (sort-by first (:relocs a))]
-                                       (when-not (get-in @gl [:statics sy])
+                                           relocs (sort-by first (:relocs a))
+                                           ;; queue 828 (after-tag 52): a static an extern indicator names (no_mangle) external,
+                                           ;; as rustc's codegen_static links an exported item; the crate's others internal
+                                           lk (if (and (:export a) (not (static-fault? "rf-export-internal"))) [] [:linkage :internal])
+                                           ;; queue 831 (K3-S5): a #[link_section] static's section (LLVM's order: before align)
+                                           lk (if-let [sec (when-not (static-fault? "rf-section") (:section a))] (into lk [:section sec]) lk)]
+                                       ;; queue 828 (after-tag 51): a symbol's definition wins over the declaration a foreign item
+                                       ;; made of it first (the crate's `#[no_mangle] pub static mut X` and an extern block's
+                                       ;; `static mut X`: rustc's predefined global, which the foreign item's get_static finds)
+                                       ;; (828's fix round, M1: a second definition of the symbol, another static's, refused as
+                                       ;; rustc's predefine_static refuses it, SymbolAlreadyDefined: "symbol `G` is already
+                                       ;; defined"; the same static met again stays one; L5: so is a function's symbol)
+                                       (when (and (contains? (:static-def @gl) sy) (not (contains? (:static-decls @gl) sy))
+                                                  (not= (get-in @gl [:static-def sy]) (:def a)) (not (static-fault? "rf-static-first")))
+                                         (unsupported (str "symbol " (:symbol a) " already defined")))
+                                       (when (contains? (:fn-syms @gl) (:symbol a))
+                                         (unsupported (str "symbol " (:symbol a) " already defined (a function's)")))
+                                       (when-not (and (get-in @gl [:statics sy])
+                                                      (or (not (contains? (:static-decls @gl) sy)) (static-fault? "rf-static-first")))
+                                         (vswap! gl update :static-decls disj sy)
+                                         (vswap! gl assoc-in [:static-def sy] (:def a))
+                                         ;; queue 831's fix round (M3): a #[used] static in @llvm.used, rustc's USED_LINKER
+                                         ;; (rustc_codegen_llvm's codegen_static, add_used_global; rf-used: not)
+                                         (when (and (:used a) (not (static-fault? "rf-used")))
+                                           (vswap! gl update :used (fnil conj []) sy))
                                          ;; (a placeholder first: a static whose pointers lead back to it)
-                                         (vswap! gl assoc-in [:statics sy] (list 'llvm/global sy (list 'array n 'i8) 'zeroinitializer :linkage :internal :align (:align a)))
+                                         (vswap! gl assoc-in [:statics sy] (apply list 'llvm/global sy (list 'array n 'i8) 'zeroinitializer (concat lk [:align (:align a)])))
                                          (if (and (empty? relocs) (not= :runs (first (run 0 n))))
                                            (vswap! gl assoc-in [:statics sy]
-                                                   (list 'llvm/global sy (list 'array n 'i8) (second (run 0 n)) :linkage :internal :constant (not (:mutable a)) :align (:align a)))
+                                                   (apply list 'llvm/global sy (list 'array n 'i8) (second (run 0 n)) (concat lk [:constant (not (:mutable a)) :align (:align a)])))
                                            ;; RF17: a static holding pointers (`static GREETING: &str = "hi"`): codegen_static's
                                            ;; const_alloc_to_llvm, the bytes between the relocations and each pointer the
                                            ;; allocation it points at, a packed struct
@@ -1030,14 +1080,18 @@
                                                      ;; (queue 566: one pointer alone is that value, const_alloc_to_llvm's single chunk:
                                                      ;; `_rust_extern_with_linkage_getrandom = internal global ptr @getrandom`)
                                                      (if (and (= 1 (count segs)) (= :ptr (first (first segs))))
-                                                       (list 'llvm/global sy 'ptr (second (first vals))
-                                                             :linkage :internal :constant (not (:mutable a)) :align (:align a))
-                                                       (list 'llvm/global sy (apply list 'packed tys) (apply list 'packed vals)
-                                                             :linkage :internal :constant (not (:mutable a)) :align (:align a)))))))))
+                                                       (apply list 'llvm/global sy 'ptr (second (first vals))
+                                                              (concat lk [:constant (not (:mutable a)) :align (:align a)]))
+                                                       (apply list 'llvm/global sy (apply list 'packed tys) (apply list 'packed vals)
+                                                              (concat lk [:constant (not (:mutable a)) :align (:align a)])))))))))
                                    ;; RF13: another crate's static (std's WHITESPACE_MAP) declared external, as rustc's codegen unit
                                    ;; declares it; (queue 566: a foreign static with a linkage, `@getrandom = extern_weak global i8`,
                                    ;; as check_and_apply_linkage declares it)
                                    (when-not (or (:bytes a) (get-in @gl [:statics sy]))
+                                     (vswap! gl update :static-decls (fnil conj #{}) sy)
+                                     ;; (828's fix round, H2: a static of the crate with no value, refused by name at the module's
+                                     ;; end unless a definition comes, static-refusal)
+                                     (when-let [p (:crate-static a)] (vswap! gl assoc-in [:static-novalue sy] p))
                                      (vswap! gl assoc-in [:statics sy]
                                              (if (= "extern_weak" (:linkage a))
                                                (list 'llvm/global sy 'i8 :linkage :extern_weak)
@@ -3171,6 +3225,9 @@
           (let [nm (if (zero? b) "start" (str "bb" b))]
             (llbb! b)
             (emit! nm '(unreachable)))))
+      ;; queue 828 (after-tag 51): the statics this body carries as roots (build-run's :root allocations: the crate's no_mangle
+      ;; statics, as rustc's collector roots them), defined whether or not a body names them, after the body's own uses
+      (doseq [[id a] (:alloc-data body) :when (:root a)] (alloc-sym! id))
       (let [params (if (:track-caller body) (conj params ['ptr (list :align 8) (symbol "%_loc")]) params)
             params (if (:c-variadic body) (conj params '&) params)
             params (if (indirect? (first lay)) (into [['ptr (list :sret (list 'array (:size (first lay)) 'i8)) (list :align (:align (first lay))) (symbol "%_0")]] params) params)
@@ -3180,6 +3237,11 @@
             rl (first lay)]
         (apply list 'llvm/define (body-symbol body) (or c-ret (llvm-type rl)) params
                (concat (when-let [ra (ret-attrs-of lt (:ret body) rl)] [:ret-attrs ra])
+                       ;; queue 831 (K3-S5): the function's attributes (mono's :fn-attrs: noinline, alwaysinline, cold) and
+                       ;; its #[link_section]
+                       (when (and (seq (:fn-attrs body)) (not (static-fault? "rf-fn-attrs"))) [:attrs (:fn-attrs body)])
+                       (when (and (empty? (:fn-attrs body)) (static-fault? "rf-noinline-all")) [:attrs [:noinline]])
+                       (when-let [sec (when-not (static-fault? "rf-section") (:section body))] [:section sec])
                        ;; (queue 581: or a kept pad, a parameter's drop, whose unwind terminates: codegen_mir's personality for a
                        ;; mono-reachable block's UnwindAction::Terminate)
                        (when (or (:personality s) (some (fn [i] (and (:cleanup (nth blocks i)) (not (contains? nops i)))) (range (count blocks)))
