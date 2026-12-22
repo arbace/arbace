@@ -263,6 +263,28 @@ print(got, log)
 expect("return out of a loop over a generator", (got, log), ((1, []), ["GeneratorExit", "finally"]))
 
 
+def spread_first(log):
+    """a generator called through call-ex (f(*args)) in a for loop left by break (py-own-f-1222, the review's O1, its q5)"""
+    args = ("q5",)
+    for x in tagged(log, *args):
+        break
+    log.append("q5 after break")
+    return log
+
+
+def tagged(log, tag):
+    try:
+        yield 1
+        yield 2
+    finally:
+        log.append((tag, "finally"))
+
+
+# CPython 3.14.10 at its pin: [('q5', 'finally'), 'q5 after break']
+print(spread_first([]))
+expect("break out of a loop over gen(*args)", spread_first([]), [("q5", "finally"), "q5 after break"])
+
+
 def wrong():
     yield from twice()
 
