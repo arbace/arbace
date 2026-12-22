@@ -212,7 +212,7 @@
 #                                         (passes mutants) caught
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|templates]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|templates|depth]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -245,6 +245,7 @@
 #                                         emission's store (§28.4: --only store runs its rows alone); the
 #                                         register allocator (§30: --only regs, its rows run there alone; CORE_KERNEL_REGS
 #                                         off|block|loop is the switch's default for every emission); the
+#                                         depth of calls (§33: native-depth past MaxDepth, --only depth); the
 #                                         controls (an operation out of the template set, a word the decoder refuses, a mul
 #                                         made an add, back edges without their poll); CR12-P9's probe (a GC beside a native loop, with
 #                                         the poll and without). --decode-only (on any host, §17): the images checked by
@@ -598,6 +599,10 @@
 #                                         and duo's (SPEC.md §36) into test/core/bound/duo.dump, and trio's (SPEC.md §36.13)
 #                                         into test/core/bound/trio.dump, its JavaScript side's IR (jsi lower's print) into
 #                                         trio.jsir
+#                                         and quartet's three (SPEC.md §36.16), Python's by bin/pyi ir, into quartet.pyir
+#                                         and quintet's three (SPEC.md §36.25)
+#   bin/core-kernel bound-hs              quintet's Haskell side (test/core/bound/quintet-hs) compiled to STG by the pinned GHC (the
+#                                         oracle tier) into its *.stg.ae, its sources' digests into sources.sha256; then bound-gen
 #        bin/core-kernel bound-raise NAME OUT
 #                                         the flat world of boundary program NAME raised into OUT (its unit's text)
 #        bin/core-kernel bound-build [--ensure]
@@ -613,6 +618,12 @@
 #                                         test/core/bound/duo.expect, its sources and its controls
 #                                         bound-sample trio: duo's worlds and JavaScript's, each calling the others (§36.13),
 #                                         against test/core/bound/trio.expect, its sources and its controls
+#                                         bound-sample quartet: trio's worlds and Python's (§36.16), the same
+#                                         bound-sample quintet: quartet's worlds and Haskell's (§36.25), the same
+#        bin/core-kernel shared [check | run [N] | ref [N] | gen]
+#                                         places C and Go share under Go's memory model (§20.7.1): the declarations and both
+#                                         sides' accesses checked, the litmus tests on the two evaluators at once (run) and
+#                                         compiled with the runtime's controls (ref): bin/lib/core/shared
 #        bin/core-kernel read FILE... | print FILE
 #                                         a unit's problems, or its canonical text
 #        bin/core-kernel succession OLD NEW
@@ -1282,6 +1293,11 @@ nat_entry_rows() {
   w=$(awk -F'\t' '$3 == "refused-entry" && $4 == "its words not checked"' "$nw/entry-unchecked.report" | wc -l)
   [ "$w" = 20 ] && [ "$x" = "core.call 32, core.call-indirect 1" ] || why="$why; $w entries refused, 20 to be; steps $x"
   nat_entry_say "control entry-unchecked: $w entries asked for without a check refused by name, each first call its step; as the evaluator"
+  # the checks not linked (arbace/corecheck): nothing runs unchecked
+  nat_entry_run unlinked "$img" --native-unlinked
+  w=$(awk -F'\t' '$3 == "refused-load" && $4 == "check: no check of native images is linked (arbace/corecheck)"' "$nw/entry-unlinked.report" | wc -l)
+  [ "$w" -gt 0 ] && [ "$w" = "$(wc -l < "$nw/entry-unlinked.checks")" ] && ! grep -q ' armed' <<< "$t" || why="$why; $w functions refused of $(wc -l < "$nw/entry-unlinked.checks") asked for; $t"
+  nat_entry_say "control entry-unlinked: without the ISA's check linked, all $w functions entered are refused, none run; as the evaluator"
   nat_entry_run word "$nw/native-entry-word.img"
   w=$(awk -F'\t' '$2 == "gone" && $3 == "refused-load" && $4 ~ /^decode: / { print $4 }' "$nw/entry-word.report")
   [ -n "$w" ] && grep -q ',gone<hasgone -' <<< "$t" && [ "$x" = "core.call 15, core.call-indirect 1" ] || why="$why; gone: ${w:-taken}; steps $x"
@@ -1396,6 +1412,60 @@ nat_temps_rows() {
   else echo "   FAIL control andor-hold: amd64 refuses '$r', not cond, deep, deep2, land and lor"; nat_temps_bad=$((nat_temps_bad + 1)); fi
 }
 
+# nat_depth_rows DIR NW ISA: the depth of calls (cr12-depth-1222, doc/core/BACKEND-PILOT.md §33; native-sample --only depth runs
+# these alone): native-depth.core, main and a recursion direct (d), mutual (m), through a function pointer (p), after a thread
+# started and ended (t: native calls off, every call the step's on Go's stack) and with setjmp in each frame (s), to the depth of
+# calls 262,143 (it runs, its result printed) and 262,145 (past coreflat.MaxDepth, 1<<18: ci's fault "stack overflow", 139), on the
+# evaluator and natively in each register mode (off, block, loop) as the evaluator, and w, 262,145 shallow calls from main (each
+# native return gives its count back: no fault); amd64's and arm64's images of each mode pass the
+# loader's check (on any host) and test the context's depth budget (word 35); the control: emit --depth-uncounted (a native call
+# neither tested nor counted), whose run past the bound must not fault. Sets nat_depth_n and nat_depth_bad.
+nat_depth_rows() {
+  local dir=$1 nw=$2 isa=$3 core=$1/native-depth.core m i k dp r ck ev nat
+  nat_depth_n=0; nat_depth_bad=0
+  for m in off block loop; do
+    for i in amd64 arm64; do
+      arbace_tool -m arbace.kernel.native emit "$core" "$nw/depth-$i-$m.img" --isa $i --regs $m > /dev/null || return 1
+      r=$(awk -F'\t' '$3 == "refused" { print $2 ": " $4 }' "$nw/depth-$i-$m.img.tsv"); nat_depth_n=$((nat_depth_n + 1))
+      ck=$("$flat_exe" --native-check "$nw/depth-$i-$m.img" 2>&1 | tail -1)
+      # the budget's word: arm64's (imm 280) from x19, amd64's 280 from RBX
+      k=$(grep -c ' 280[) ]' "$nw/depth-$i-$m.img")
+      if [ -z "$r" ] && grep -q ' passed, 0 refused;' <<< "$ck" && [ "$k" -gt 0 ]; then echo "   ok   depth $i $m: none refused, the loader's check $(sed 's/;.*//' <<< "$ck"), $k accesses of the depth's budget"
+      else echo "   FAIL depth $i $m: refused $(tr '\n' ';' <<< "$r" | cut -c1-300); $ck; $k accesses of the depth's budget"; nat_depth_bad=$((nat_depth_bad + 1)); fi
+    done
+  done
+  arbace_tool -m arbace.kernel.native emit "$core" "$nw/depth-uncounted.img" --isa $isa --regs loop --depth-uncounted > /dev/null || return 1
+  for k in d m p t s; do
+    for dp in 262143 262145; do
+      ev=$(nat_one 120 "$core" $dp $k | cut -f1-4); nat_depth_n=$((nat_depth_n + 1))
+      if { [ $dp = 262143 ] && [ "$(cut -f1 <<< "$ev")" != 139 ] && [ "$(cut -f3 <<< "$ev")" = 19 ] && [ -z "$(cut -f4 <<< "$ev")" ]; } ||
+         { [ $dp = 262145 ] && [ "$(cut -f1 <<< "$ev")" = 139 ] && grep -q '^flatrun: fault: stack overflow ' <<< "$(cut -f4 <<< "$ev")"; }; then
+        echo "   ok   depth $k $dp: the evaluator $(cut -f1 <<< "$ev")$([ $dp = 262145 ] && echo ', stack overflow')"
+      else echo "   FAIL depth $k $dp: the evaluator $(tr '\t' ' ' <<< "$ev" | cut -c1-200)"; nat_depth_bad=$((nat_depth_bad + 1)); fi
+      for m in off block loop; do
+        nat=$(nat_one 120 --native "$nw/depth-$isa-$m.img" "$core" $dp $k | cut -f1-4); nat_depth_n=$((nat_depth_n + 1))
+        if [ "$nat" = "$ev" ]; then echo "   ok   depth $k $dp $isa $m: native as the evaluator"
+        else echo "   FAIL depth $k $dp $isa $m: native $(tr '\t' ' ' <<< "$nat" | cut -c1-200); the evaluator $(tr '\t' ' ' <<< "$ev" | cut -c1-200)"; nat_depth_bad=$((nat_depth_bad + 1)); fi
+      done
+    done
+    # the control: the native calls not counted run past the bound (not t, whose calls are the step's once its thread started,
+    # nor s, whose setjmp in each frame is entered from Go)
+    [ $k = t ] || [ $k = s ] && continue
+    nat=$(nat_one 120 --native "$nw/depth-uncounted.img" "$core" 262145 $k | cut -f1-4); nat_depth_n=$((nat_depth_n + 1))
+    if [ "$(cut -f1 <<< "$nat")" != 139 ] && [ -z "$(cut -f4 <<< "$nat")" ]; then echo "   ok   control depth-uncounted $k: native runs past the bound (status $(cut -f1 <<< "$nat")), as the row must not"
+    else echo "   FAIL control depth-uncounted $k: $(tr '\t' ' ' <<< "$nat" | cut -c1-200)"; nat_depth_bad=$((nat_depth_bad + 1)); fi
+  done
+  # w: 262,145 shallow calls (rd(1)) from main, each native call's count given back at its return: no fault
+  ev=$(nat_one 120 "$core" 262145 w | cut -f1-4); nat_depth_n=$((nat_depth_n + 1))
+  if [ "$(cut -f1 <<< "$ev")" != 139 ] && [ "$(cut -f3 <<< "$ev")" = 19 ] && [ -z "$(cut -f4 <<< "$ev")" ]; then echo "   ok   depth w 262145: the evaluator $(cut -f1 <<< "$ev")"
+  else echo "   FAIL depth w 262145: the evaluator $(tr '\t' ' ' <<< "$ev" | cut -c1-200)"; nat_depth_bad=$((nat_depth_bad + 1)); fi
+  for m in off block loop; do
+    nat=$(nat_one 120 --native "$nw/depth-$isa-$m.img" "$core" 262145 w | cut -f1-4); nat_depth_n=$((nat_depth_n + 1))
+    if [ "$nat" = "$ev" ]; then echo "   ok   depth w 262145 $isa $m: native as the evaluator"
+    else echo "   FAIL depth w 262145 $isa $m: native $(tr '\t' ' ' <<< "$nat" | cut -c1-200); the evaluator $(tr '\t' ' ' <<< "$ev" | cut -c1-200)"; nat_depth_bad=$((nat_depth_bad + 1)); fi
+  done
+}
+
 # nat_templates_rows NW ISA: the templates' test (native-sample --only templates runs it alone, either ISA on any host): the loader's
 # images' forms, and those an executable's emitter alone has, with their controls. Sets nat_tpl_n and nat_tpl_bad.
 nat_templates_rows() {
@@ -1416,7 +1486,7 @@ nat_templates_rows() {
     nctl=6
     why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: svc is not a template.s instruction$/) || ($2 == "control-exe" && $4 ~ /^whitelist: .*: ldur is not a template.s instruction$/) || ($2 ~ /^control-(x18|x28|x30|sp)$/ && index($4, "names " substr($2, 9) " ") > 0 && $4 ~ /^whitelist: /))' <<< "$r")
     names=$(sed -n 's/^names: //p' "$nw/templates.log" | tr ' ' '\n' | LC_ALL=C sort)
-    wl=$(awk '/} a64Allowed$/ { on = 1; next } on && /^$/ { exit } on' "$root/go/arbace/coreflat/check_a64.ae" | grep -o '\["[^"]*" true\]' | cut -d'"' -f2 | LC_ALL=C sort)
+    wl=$(awk '/} a64Allowed$/ { on = 1; next } on && /^$/ { exit } on' "$root/go/arbace/corecheck/check_a64.ae" | grep -o '\["[^"]*" true\]' | cut -d'"' -f2 | LC_ALL=C sort)
     dead=$(LC_ALL=C comm -23 <(echo "$wl") <(echo "$names") | paste -sd' '); missing=$(LC_ALL=C comm -13 <(echo "$wl") <(echo "$names") | paste -sd' ')
   fi
   f=$(grep -c '^fn .* control-' "$nw/templates.img"); st=$(grep -c $'\tcontrol-[^\t]*\trefused\t' <<< "$r")
@@ -1468,8 +1538,8 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = templates ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|templates" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|templates]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = templates ] || [ "$only" = depth ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|templates|depth" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|templates|depth]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
@@ -1484,8 +1554,12 @@ run_native_sample() {
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad
   . "$root/bin/lib/core/regs"
+  if [ "$only" = depth ]; then
+    nat_depth_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, the depth of calls alone: $nat_depth_n judged, $nat_depth_bad failed"; [ $nat_depth_bad = 0 ]; return
+  fi
   if [ "$only" = temps ]; then
     nat_temps_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the temporaries alone: $nat_temps_n judged, $nat_temps_bad failed"; [ $nat_temps_bad = 0 ]; return
@@ -1997,7 +2071,7 @@ x87-nan-first:nans x87-tiny-before:tiny ldcmp-nan-key:compare wdiv-nosign:div128
 x87-any-mode:mul ldcmp-eq-invalid:compare wide-nocarry:int200 f32-fcvt:widen
 x87-trunc:div ldcvt-no-inexact:narrow
 EOF9
-  # the loader's x87 discipline (check_x86.ae's x87Check): a control word left changed, Go's written over where fnstcw kept it, a value left on the x87's stack
+  # the loader's x87 discipline (corecheck/check_x86.ae's x87Check): a control word left changed, Go's written over where fnstcw kept it, a value left on the x87's stack
   for ctl in 'x87-cw-left:control word in two states' "x87-cw-store:reaches the control word's place" "x87-stack-left:values on the x87's stack"; do
     arbace_tool -m arbace.kernel.native emit "$dir/native-ldrand.core" "$nw/ldrand-ctl.img" --isa $isa --${ctl%%:*} || return 1
     r=$("$flat_exe" --native-check "$nw/ldrand-ctl.img"); n=$((n + 1))
@@ -2205,6 +2279,9 @@ EOF9
   # amd64's six temporaries (mlir-native-1222, SPEC.md §35.11)
   nat_temps_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_temps_n)); bad=$((bad + nat_temps_bad))
+  # the depth of calls (cr12-depth-1222, §33)
+  nat_depth_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_depth_n)); bad=$((bad + nat_depth_bad))
   # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC and a stop of the world every
   # 20 ms and a 1 ms ticker (flatrun --gc-probe): with the poll the stops go on; the same code with the countdown never
   # reaching zero (--native-poll-budget 2^64-1, the control) holds them for the loop's length
@@ -2555,8 +2632,16 @@ case ${1:-} in
                 && "$root/.tmp/core-bound/boundrun" duo-dump "$root/test/core/bound/duo.core" "$root/test/core/bound/duo.dump" \
                 && echo "bound-dump: wrote test/core/bound/duo.dump" \
                 && "$root/.tmp/core-bound/boundrun" trio-dump "$root/test/core/bound/trio.core" "$root/test/core/bound/trio.dump" "$root/test/core/bound/trio.jsir" \
-                && echo "bound-dump: wrote test/core/bound/trio.dump and trio.jsir" ;;
+                && echo "bound-dump: wrote test/core/bound/trio.dump and trio.jsir" \
+                && "$root/.tmp/core-bound/boundrun" quartet-dump "$root/test/core/bound/quartet.core" "$root/test/core/bound/quartet.dump" "$root/test/core/bound/quartet.jsir" \
+                && "$root/bin/pyi" ir "$root/test/core/bound/quartet.py" "$root/test/core/bound/quartet.pyir" \
+                && echo "bound-dump: wrote test/core/bound/quartet.dump, quartet.jsir and quartet.pyir" \
+                && "$root/.tmp/core-bound/boundrun" quintet-dump "$root/test/core/bound/quintet.core" "$root/test/core/bound/quintet.dump" "$root/test/core/bound/quintet.jsir" \
+                && "$root/bin/pyi" ir "$root/test/core/bound/quintet.py" "$root/test/core/bound/quintet.pyir" \
+                && echo "bound-dump: wrote test/core/bound/quintet.dump, quintet.jsir and quintet.pyir" ;;
+  bound-hs) "$root/bin/lib/core/bound-hs-stg" "$root/test/core/bound/quintet-hs" Quintet.hs Bound.hs ;;
   bound-sample) shift; "$root/bin/lib/core/bound-sample" "$@" ;;
+  shared) shift; "$root/bin/lib/core/shared" "$@" ;;
   cgo-sample) shift; . "$root/bin/lib/core/cgo"; run_cgo_sample "$@" ;;
   cgo-controls) . "$root/bin/lib/core/cgo"; run_cgo_controls ;;
   cgo) shift; . "$root/bin/lib/core/cgo"; run_cgo "$@" ;;
@@ -2572,5 +2657,5 @@ case ${1:-} in
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
       arbace_tool -m arbace.kernel.units sample "$root" || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, where, prov, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, flat-aot, flat-aot-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, cgo-sample, cgo-controls, cgo, cgo-census, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
+  *) echo "core-kernel: no verb $1 (check, where, prov, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, flat-aot, flat-aot-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
 esac

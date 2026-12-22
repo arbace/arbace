@@ -1,11 +1,12 @@
-;; coreflat: the native image's checks on arm64 (doc/core/BACKEND-PILOT.md §9, §14.1, §15; CR12-A11 (a): the ISA's half of the
+;; corecheck: the native image's checks on arm64 (doc/core/BACKEND-PILOT.md §9, §14.1, §15; CR12-A11 (a): the ISA's half of the
 ;; loader): each word decoded by a64i against its form's own lowering and the whitelist (checkWords, queue 756), and the polls
 ;; (checkPolls). Pure Go, built on every host (the file's name names no GOARCH).
-(in-ns 'go.arbace.coreflat) (go/file "check_a64.go" :imports [
+(in-ns 'go.arbace.corecheck) (go/file "check_a64.go" :imports [
     [fmt "fmt"]
     [strconv "strconv"]
     [strings "strings"]
-    [a64i "arbace/a64i"]])
+    [a64i "arbace/a64i"]
+    [coreflat "arbace/coreflat"]])
 
 (go/var ^{:tag (map string bool) :doc "a64Allowed is arm64's whitelist (queue 756, as x86Allowed is amd64's, CR12-A8 (a)): the instructions arm64's templates\nemit (arbace.kernel.native.arm64), by the form's name, each one the templates' test produces (bin/core-kernel native-sample\n--isa arm64 --decode-only: arbace.kernel.native.arm64-templates). Anything else a64i decodes (svc, bl, blr, msr, mrs, hvc,\nbrk, the exclusives and atomics, the SIMD forms, ...) is refused.\n"} a64Allowed
   (lit (map string bool)
@@ -38,7 +39,7 @@
           (return (fmt/Sprintf "%s names %s (x18, x28-x30 and sp are the platform's and Go's)" h r))))))
   (return ""))
 
-(go/func checkWords "checkWords is the decoder's check: each word decoded by a64i at its offset, the same Inst as its form lowered there,\nthen the form judged by the whitelist (a64Whitelist).\n" ^string [^{:tag (* nativeFn)} f]
+(go/func checkWords "checkWords is the decoder's check: each word decoded by a64i at its offset, the same Inst as its form lowered there,\nthen the form judged by the whitelist (a64Whitelist).\n" ^string [^{:tag (* coreflat/NativeFn)} f]
   (range [i w (.-Words f)]
     (let [pc (conv uint64 (* 4 i))
           (values d dr) (a64i/Decode w pc)
@@ -92,11 +93,11 @@
         (set! size 16))
       (when [(values n err) (fmt/Sscanf (subslice t k) "(mem (reg x19) (imm %d))" (addr at))] (or (!= err nil) (!= n 1))
         (return (== (subslice t k) "(mem (reg x19)))")))
-      (return (and (>= at 0) (<= (+ at size) (* 8 ctxWords)))))))
+      (return (and (>= at 0) (<= (+ at size) (* 8 coreflat/CtxWords)))))))
 
 (go/const ^{:doc "a64Results are the registers a native call's results come in beside x0: x1, x2 (a wide one's) and d0.\n"} a64Results 0x100000006)
 
-(go/func checkPolls "checkPolls is the poll's check (CR12-P9 (a)): no loop without a poll, subs x26, x26, #1, then b.ne to its target, then\nmovz x0, #CODE and ret, CODE a yield exit resuming at the target, or an exit to Go; any other backward branch only where no way\nthrough the code comes round again (unpolled: a cold path laid out after the code it goes back to, §32). Its native entry (§15), where a native\ncall's callee starts, is a poll too: subs x26, x26, #1, b.ne over the yield, movz x0, #CODE and ret, CODE a yield exit\nresuming after it. The forms are the words (checkWords runs first), so a back edge or a native entry without its poll is\nrefused, its function run on the evaluator.\n" ^string [^{:tag (* nativeFn)} f]
+(go/func checkPolls "checkPolls is the poll's check (CR12-P9 (a)): no loop without a poll, subs x26, x26, #1, then b.ne to its target, then\nmovz x0, #CODE and ret, CODE a yield exit resuming at the target, or an exit to Go; any other backward branch only where no way\nthrough the code comes round again (unpolled: a cold path laid out after the code it goes back to, §32). Its native entry (§15), where a native\ncall's callee starts, is a poll too: subs x26, x26, #1, b.ne over the yield, movz x0, #CODE and ret, CODE a yield exit\nresuming after it. The forms are the words (checkWords runs first), so a back edge or a native entry without its poll is\nrefused, its function run on the evaluator.\n" ^string [^{:tag (* coreflat/NativeFn)} f]
   (let [fs (.-Forms f)]
     (when (>= (.-NEntry f) 0)
       (let [i (/ (.-NEntry f) 4)
@@ -118,7 +119,7 @@
           loose false]
     (range [i form fs]
       (when (not (ctxInA64 form))
-        (return (fmt/Sprintf "context: word %d (%s) reaches past the context's %d words" i form ctxWords)))
+        (return (fmt/Sprintf "context: word %d (%s) reaches past the context's %d words" i form coreflat/CtxWords)))
       (aset next i (+ i 1))
       (aset other i -1)
       (aset to i -1)
@@ -180,7 +181,7 @@
         (return (fmt/Sprintf "poll: word %d %s, a back edge to %d, without its poll" i (aget fs i) (* 4 (aget other i))))))))
   (return ""))
 
-(go/func checkResumes "checkResumes is the exits' check on arm64 (queue 805, as check_x86's resume offsets): the body's offset and every exit's resume but a\nreturn's, where Go enters the code (env[15]: after a step, a yield, or at a setjmp capture's entry, CR12-P32), a word of the\nfunction: a multiple of 4 below its length.\n" ^string [^{:tag (* nativeFn)} f]
+(go/func checkResumes "checkResumes is the exits' check on arm64 (queue 805, as check_x86's resume offsets): the body's offset and every exit's resume but a\nreturn's, where Go enters the code (env[15]: after a step, a yield, or at a setjmp capture's entry, CR12-P32), a word of the\nfunction: a multiple of 4 below its length.\n" ^string [^{:tag (* coreflat/NativeFn)} f]
   (when (or (< (.-Body f) 0) (!= (% (.-Body f) 4) 0) (>= (.-Body f) (* 4 (len (.-Words f)))))
     (return (fmt/Sprintf "resume: the body's offset %d is not a word of the function's %d" (.-Body f) (len (.-Words f)))))
   (range [_ x (.-Exits f)]
