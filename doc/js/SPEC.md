@@ -5398,6 +5398,26 @@ so that a piece whose timer fell due in the stall still goes out. The idle time 
 sweep. Own case bun-serve-busy-loop, its controls the faults idle-counts-stalls (a stall counts whole) and idle-leaves-stalls (the rule
 before).
 
+**As built: a connection that waits for a request** (queue 677, 2026-12-17). The same rule holds before a request: a connection that
+waits for its first request, or its next, is not closed while JavaScript runs. At its idle time the server asks the loop for its turns
+(one, and one more when that came late), then a byte that comes within 100 ms (`turnBytes`) begins the request and the head has the
+idle time again; a TLS connection's first wait is for its ClientHello in the socket, not taken, as a deadline that falls in Go's
+handshake ends it for good (http/idle.ae's `waitRequest`, `wait`, `socketByte`). Until then the wait closed at the world's idle time:
+serve.test.ts's two TLS rows of `idleTimeout: 1`, their clients in the program and the loop held by the tests beside them (their
+secureConnect heard after 1.1 to 1.6 s under load), were closed before their requests came, so no handler ran, no abort came and each
+timed out at 15 s (7 of 32 whole-file runs at a load of 14 to 17); a client whose handshake the stall held back failed instead
+(ECONNRESET, 1 of 32). The http package's tests TestIdleWaitStall and TestIdleWaitHandshakeStall, each with its fault leg
+(`IdleWaitAtOnce`, the wait as before).
+
+**As built, pending the user's ruling: a due timer is not held by the sockets** (queue 677, 2026-12-17). The loop took a posted
+completion first whenever one was queued, and looked at its timers only when none was: completions that come as fast as the loop takes
+them held every timer and immediate for as long as they came (64 node:net connections echoing a byte: a timeout of 200 ms fired after
+13.8 s, the loop taking 8,000 completions a second meanwhile). Node's and Bun's loops run their due timers once a turn. Now a timer due
+for 100 ms (`timerLate`, net.ae) runs before the next completion; of a timer just due and a completion, the completion still goes first.
+It was serve.test.ts's "should allow use of custom timeout": its stream's "Hello," is flushed by an immediate (the writes of one tick go
+out together), which the uploads of the tests beside it held for 2 to 3 s, so its idle time of 8 s, counted from that late write,
+outlasted the stream's own sleep of 10 s, counted from the enqueue.
+
 **As built: the errors of a file that does not load** (JS11.4, 2026-12-14; build-error.test.ts). A file that imports by a statement,
 exports nothing, awaits nothing at its top level and uses the free name `module` or `exports` is CommonJS to Bun's parser whatever its
 extension, and an import statement cannot stand there. It ran as a module until then ("module is not defined"); now import() and
