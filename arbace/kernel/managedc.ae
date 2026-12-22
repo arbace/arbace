@@ -25,6 +25,13 @@
     :own (fn [op exprs])            an operation (its :attrs, its :operand-attrs) of the crop's own representation: [FORM CLASS], or nil (the table's then)
     :void                           a statement's value (a loop's)
 
+  and, for a crop whose values have representations (§32.32), under :frames:
+
+    :type-of (fn [value]) :cast (fn [e from to])   a value's Go type, and an expression of one type as another's: an operation may then
+                                    have several results, a continuation as many parameters; :ret-many (fn [exprs]) gives several
+    :op (fn [o env rest k])         the statements of an operation of the crop's own, or nil (the walk's then); :point? (fn [o]) whether it is a
+                                    control point, or nil (the tables' word then)
+
   and under :direct, whose closures are Go's and whose cells are Go's variables (§32.5, §32.12):
 
     :call (fn [f args slot])        a call's value; :tail-call (fn [f args]) its value where nothing waits: Go's stack does not grow
@@ -56,10 +63,10 @@
 
 (def ^:dynamic *an* "The analysis: {:defs {VALUE OP} :uses {VALUE [USE ...]} :inline {CLOSURE CALL} :globals {NAME [CLOSURE]} :ctl {ID B} :marks DEFS}." nil)
 
-(defn- hm ^HashMap [k] (get *an* k))
-(defn- def-of [v] (.get (hm :defs) v))
-(defn- uses-of [v] (or (.get (hm :uses) v) []))
-(defn- one-use? [v] (= 1 (count (uses-of v))))
+(defn hm ^HashMap [k] (get *an* k))
+(defn def-of [v] (.get (hm :defs) v))
+(defn uses-of [v] (or (.get (hm :uses) v) []))
+(defn one-use? [v] (= 1 (count (uses-of v))))
 
 (defn- inlined "The call that applies closure V where it is made, its one use (its result), or nil: a let." [v]
   (when (one-use? v) (.get (hm :inline) v)))
@@ -69,12 +76,12 @@
 (defn- parse-region [r owner i n]
   (let [b (second r)
         ps (mapv first (nth b 2))]
-    (doseq [p ps] (.put (hm :defs) p {:param p}))
-    (let [ops (mapv #(parse-op % {:op (:op owner) :res (first (:res owner)) :i i :n n}) (k/block-ops b))]
+    (doseq [[j p] (map-indexed vector ps)] (.put (hm :defs) p {:param p :of owner :region i :j j}))
+    (let [ops (mapv #(parse-op % {:op (:op owner) :res (first (:res owner)) :ress (:res owner) :of owner :i i :n n}) (k/block-ops b))]
       {:params ps :ops ops
        :free (reduce (fn [s o] (reduce disj (into s (:refs o)) (:res o))) #{} (reverse ops))})))
 
-(defn- parse-op
+(defn parse-op
   "Operation RAW in the region CTX: {:op :res :args :attrs :id :regs :refs (the values it and its regions use from outside)}."
   [raw ctx]
   (let [opts (k/op-opts raw)
@@ -84,6 +91,7 @@
     (when-let [a (when-not (mutant? "any-attr") (tb/untaken (:attrs *t*) (:op o) (:attrs o)))]
       (refuse "no rule for " (:nm o) " of the attribute " a))
     (when (:info o) (.put (hm :ctl) :debug true))
+    (when (= 'scf.block (:op o)) (doseq [[i l] (map-indexed vector (or (:labels (:attrs o)) [(:label (:attrs o))]))] (.put (hm :ctl) [:label l] [o i])))
     (doseq [[i v] (map-indexed vector (:args o))]
       (when-not (def-of v) (refuse (:nm o) " uses " v " before its definition"))
       (.put (hm :uses) v (conj (uses-of v) {:op (:op o) :i i :in ctx :raw raw :info (:info o)})))
@@ -112,10 +120,10 @@
 (defn- plain-prim? [o]
   (when-let [p (prim-of o)] (some? ((:prim *t*) p (vec (repeat (dec (count (:args o))) 'nil)) false))))
 
-(defn- control-point?
+(defn control-point?
   "Whether operation O, where it stands, may suspend or capture (§32.4): its definition's mark, a structured operation's regions'."
   [o]
-  (let [c (if (= :direct (:strategy *t*)) false (.get (hm :ctl) (:id o)))]   ; a Go call waits on Go's stack: nothing is split
+  (let [c (cond (= :direct (:strategy *t*)) false (:point? *t*) (or (.get (hm :ctl) (:id o)) ((:point? *t*) o)) :else (.get (hm :ctl) (:id o)))]   ; a Go call waits on Go's stack: nothing is split
     (if (some? c)
       c
       (let [inner #(boolean (some control-point? (:ops %)))
@@ -166,7 +174,7 @@
                 false)))
           (uses-of v))))
 
-(defn- cell-closure
+(defn cell-closure
   "The closure cell V always holds once written: its one write's, of an obj.closure; else nil."
   [v]
   (let [d (def-of v)]
@@ -196,24 +204,35 @@
 
 (defn- direct? [] (= :direct (:strategy *t*)))
 
-(defn- val-of [env v] (or (get (:vals env) v) (refuse "internal: no value for " v)))
+(defn val-of [env v] (or (get (:vals env) v) (refuse "internal: no value for " v)))
 
-(defn- expr-of [env v]
+;; a target whose values have Go types of their own (:type-of) gives each of the unit's values one; a value given where another type is due
+;; is converted there (:cast): a branch's variable, a continuation's parameter, a value's one definition
+
+(defn vt "The Go type of value V." [v] (if-let [f (:type-of *t*)] (if v (f v) (:value *t*)) (:value *t*)))
+(defn fit "D as a value of V's type." [d v]
+  (if (and (:type-of *t*) v (:e d))
+    (let [to (vt v) from (or (:ty d) (:value *t*))] (cond-> (assoc d :ty to) (not= from to) (assoc :e ((:cast *t*) (:e d) from to))))
+    d))
+(defn var! "A new variable of value V's type." [prefix v] (let [s (fresh prefix)] (when (:type-of *t*) (em/typed! s (vt v))) s))
+(defn many "The values DS as one: itself, or {:many DS}." [ds] (if (= 1 (count ds)) (first ds) {:many (vec ds)}))
+
+(defn expr-of [env v]
   (let [d (val-of env v)]
     (cond (and (seq? (:e d)) (= 'mc/fn-ref (first (:e d)))) (first ((:fn-ref *t*) (second (:e d))))
           (:e d) (:e d)
           (:at d) (slot-expr env (:at d) (= :cell (:type d)))
           :else (refuse v " is used as a value, which the compiler keeps as " (if (:cell-at d) "a cell's slot" "code in place")))))
 
-(defn- bind-pending
+(defn bind-pending
   "The pending values KEEP? does not take, bound to variables where they stand: [STATEMENTS ENV]."
   [env keep?]
   (reduce (fn [[ss env] v]
             (if (keep? v)
               [ss env]
-              (let [d (val-of env v) s (fresh (if (= :cell (:type d)) "c" "t"))]
+              (let [d (val-of env v) s (var! (if (= :cell (:type d)) "c" "t") v)]
                 [(conj ss [:bind s (:e d)])
-                 (-> env (update :pend #(vec (remove #{v} %))) (assoc-in [:vals v] {:e s :cls :pure :type (:type d) :fn (:fn d)}))])))
+                 (-> env (update :pend #(vec (remove #{v} %))) (assoc-in [:vals v] {:e s :cls :pure :type (:type d) :fn (:fn d) :ty (:ty d)}))])))
           [[] env] (:pend env)))
 
 (defn- cross!
@@ -224,7 +243,7 @@
     (when-not (if raw (ctl/pure? (:marks *an*) raw) (contains? #{:pure :alloc} cls))
       (refuse (if raw (str (k/op-name raw) " (id " (:id (k/op-opts raw)) ")") (str "the value of " v)) " would move across " (:nm o) ", a control point: §19.2 lets only a value operation without a mark"))))
 
-(defn- take-args
+(defn take-args
   "The expressions of operands VS: [STATEMENTS EXPRS CLASS ENV]. A pending operand is written in place when that keeps the unit's
   order: the ordered pending values taken are the last ones, in the operands' order, no read of what may change before a call in
   one Go expression (Go leaves that order open). MODE :value, the expressions go in a value; :now, a statement of its own; :cross,
@@ -259,14 +278,14 @@
      (when (= :cross mode) (cross! env o))
      [ss es c env])))
 
-(defn- discard [d]
+(defn discard [d]
   (if (and (:e d) (= :call (:cls d))) [(list 'set! '_ (:e d))] []))
 
-(defn- define
+(defn define
   "Value V bound to D: [STATEMENTS ENV]. An expression used once waits for its use; one used more than once, or not at all, is
   evaluated here."
   [env v d]
-  (let [n (count (uses-of v))
+  (let [d (fit d v) n (count (uses-of v))
         atom? (or (not (:e d)) (and (symbol? (:e d)) (= :pure (:cls d))) (:const d))]
     (cond (or (nil? v) atom?) [(if v [] (discard d)) (if v (assoc-in env [:vals v] d) env)]
           (and (zero? n) (not= :call (:cls d))) [[] env]
@@ -274,8 +293,13 @@
           :else (let [[ss env] (if (contains? #{:read :call} (:cls d)) (bind-pending env #(not (contains? #{:read :call} (:cls (val-of env %))))) [[] env])]
                   (if (zero? n)
                     [(into ss (discard d)) env]
-                    (let [s (fresh (if (= :cell (:type d)) "c" "t"))]
-                      [(conj ss [:bind s (:e d)]) (assoc-in env [:vals v] {:e s :cls :pure :type (:type d) :fn (:fn d)})]))))))
+                    (let [s (var! (if (= :cell (:type d)) "c" "t") v)]
+                      [(conj ss [:bind s (:e d)]) (assoc-in env [:vals v] {:e s :cls :pure :type (:type d) :fn (:fn d) :ty (:ty d)})]))))))
+
+(defn define-all "Values VS bound to D, one value or several (:many): [STATEMENTS ENV]." [env vs d]
+  (if-let [ds (:many d)]
+    (reduce (fn [[ss env] [v x]] (let [[s2 env] (define env v x)] [(into ss s2) env])) [[] env] (map vector vs ds))
+    (define env (first vs) d)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; what is done with a block's value (§32.4, 2): :tail, returned; {:assign S}, put in a variable; :drop, not used; {:jump CONT}, given to
@@ -283,31 +307,35 @@
 
 (declare walk)
 
+(def ^:dynamic *turn* "The recursive join point whose own Go function is being written: {:label L :params [S ...] :loops ATOM}, nil in another." nil)
 (def ^:dynamic *fn* "The clause whose own Go function is being written: {:closure OP :lambda S :env S :n N :loops ATOM}, nil in another." nil)
 
-(defn- reify-k
+(defn reify-k
   "K as a continuation function (§32.4): its code the rest, its parameters the values live in it."
   [k env]
   (if (:gen k)
-    (let [nm (fresh "k") p (fresh "t")
-          body (binding [*fn* nil]
+    (let [nm (fresh "k") rs (if (:type-of *t*) (:rs k [nil]) [nil]) ps (mapv #(var! "t" %) rs) p (first ps)
+          body (binding [*fn* nil *turn* nil]
                  (em/block (into (if-let [s (when (:single k) ((:single *t*) p))] [s] [])
-                                 ((:gen k) {:e p :cls :pure} env))))
-          c {:name nm :param p :live (vec (remove #{p} (em/free-vars body))) :body body}]
+                                 ((:gen k) (many (mapv (fn [p r] {:e p :cls :pure :ty (when (:type-of *t*) (vt r))}) ps rs)) env))))
+          c {:name nm :param p :params ps :rs rs :live (vec (remove (set ps) (em/free-vars body))) :body body}]
       (swap! em/*u* update :conts conj c)
       {:jump c})
     k))
 
-(defn- used! [c how] (swap! em/*u* update-in [:cont-uses (:name c)] (fnil conj #{}) how))
+(defn used! [c how] (swap! em/*u* update-in [:cont-uses (:name c)] (fnil conj #{}) how))
 
-(defn- give [k d env]
-  (cond (= :tail k) ((:ret *t*) (:e d))
-        (= :drop k) (discard d)
-        (:assign k) [(list 'set! (:assign k) (:e d))]
-        (:jump k) (let [c (:jump k)] (used! c :jump) [(list 'return (list* (:name c) (:state *t*) (:e d) (:live c)))])
+(defn give [k d env]
+  (cond (and (= :tail k) (:many d)) ((:ret-many *t*) (mapv :e (:many d)))
+        (= :tail k) ((:ret *t*) (:e d))
+        (= :drop k) (vec (mapcat discard (or (:many d) [d])))
+        (:assign k) (let [ds (map (comp :e fit) (or (:many d) [d]) (:rs k [nil])) ss (:assign k)]
+                      (cond (symbol? ss) [(list 'set! ss (first ds))] (empty? ss) [] :else [(list 'set! (list* 'values ss) (list* 'values ds))]))
+        (:jump k) (let [c (:jump k)] (used! c :jump)
+                    [(list 'return (list* (:name c) (:state *t*) (concat (map (comp :e fit) (or (:many d) [d]) (:rs c [nil])) (:live c))))])
         :else ((:gen k) d env)))
 
-(defn- push-k
+(defn push-k
   "The statements that make K wait on the machine: none for a value returned to whoever waits already."
   [k env]
   (if (= :tail k)
@@ -316,22 +344,25 @@
       (used! c :push)
       [((:push *t*) c)])))
 
-(defn- next-k
+(defn next-k
   "What is done with operation O's result, REST the operations after it: K itself when the result is the block's value at once."
   [o rst k]
-  (let [r (first (:res o)) t (first rst)]
-    (if (or (contains? o :k) (and (contains? '#{scf.yield core.return} (:op t)) (= [r] (:args t)) (one-use? r)))
+  (let [rs (:res o) r (first rs) t (first rst)]
+    (if (or (contains? o :k) (and (contains? '#{scf.yield core.return} (:op t)) (= (if (or (seq rs) (:type-of *t*)) rs [r]) (:args t)) (every? one-use? rs)))
       (:k o k)
-      {:gen (fn [d env] (let [env (update env :pend #(vec (remove (:refs o) %))) [ss env] (define env r d)] (into ss (walk rst env k))))
-       :single (and r (single? r)) :unused (zero? (count (uses-of r)))})))
+      {:gen (fn [d env] (let [env (update env :pend #(vec (remove (:refs o) %))) [ss env] (define-all env rs d)] (into ss (walk rst env k))))
+       :rs rs :single (and r (nil? (next rs)) (single? r)) :unused (every? #(zero? (count (uses-of %))) rs)})))
 
-(defn- branches
+(defn branches
   "The statements of a two-way operation: TEST a function of the two sides' statements; each side (fn [K]) its statements given K."
   [ctl? k env test sides]
   (let [both (fn [k] (test (mapv (fn [s] (s k)) sides)))]
     (cond (not (:gen k)) (both k)
           ctl? (both (reify-k k env))
           (:unused k) (into (both :drop) ((:gen k) {:e nil :cls :pure} env))
+          (:type-of *t*) (let [rs (:rs k) ss (mapv #(var! "t" %) rs) one? (= 1 (count rs))]
+                           (-> (mapv (fn [s r] [:bind s nil (vt r)]) ss rs) (into (both {:assign (if one? (first ss) ss) :rs rs}))
+                               (into ((:gen k) (many (mapv (fn [s r] {:e s :cls :pure :ty (vt r)}) ss rs)) env))))
           :else (let [s (fresh "t")]
                   (into (into [[:bind s nil (:value *t*)]] (both {:assign s})) ((:gen k) {:e s :cls :pure} env))))))
 
@@ -739,18 +770,23 @@
   "The statements of a block's operations OPS from environment ENV, the block's value given to K."
   [ops env k]
   (let [o (first ops) rst (rest ops) at (:attrs o)
-        _ (when (next (:res o)) (refuse (:nm o) " has " (count (:res o)) " results"))
+        _ (when (and (next (:res o)) (not (:type-of *t*))) (refuse (:nm o) " has " (count (:res o)) " results"))
         value (fn [ss d env] (into ss (give (next-k o rst k) d env)))
         slot (when (and (direct?) (contains? evented (:op o)) (:info o) (not (contains? o :k)))
                (let [k2 (next-k o rst k)] (when-not (called-back? k2) (first ((:slot *t*) (located o k2) :region)))))]
+    (if-let [ss (when-let [own (:op *t*)] (when o (own o env rst k)))]
+      ss
     (if slot
       (entered env o slot (next-k o rst k) (fn [k env] (walk [(assoc o :k k)] env k)))
     (case (:op o)
       (scf.yield core.return)
+      (if (not= 1 (count (:args o)))
+        (let [[ss es _ env] (take-args env (:args o) (if (:gen k) :value :now))]
+          (into ss (give k {:many (mapv (fn [e v] {:e e :cls :pure :ty (:ty (val-of env v))}) es (:args o))} env)))
       (let [[ss [e] c env] (take-args env (:args o) (if (:gen k) :value :now))
             v (first (:args o)) d (val-of env v)]
         ;; a value read from the environment stays where it is for the operations after a region
-        (into ss (give k (if (or (:at d) (:const d)) (if (:gen k) d {:e e :cls :pure}) {:e e :cls (:cls d) :type (:type d)}) env)))
+        (into ss (give k (if (or (:at d) (:const d)) (if (:gen k) d {:e e :cls :pure :ty (:ty d)}) {:e e :cls (:cls d) :type (:type d) :ty (:ty d)}) env))))
       core.const (value [] {:e ((:const *t*) (vary-meta at assoc :id (:id o))) :cls :pure :const true} env)
       core.fn-ref
       (let [us (uses-of (first (:res o)))
@@ -828,7 +864,7 @@
       (dc.capture dc.prompt dc.abort dc.resume dc.wind lazy.force) ((if (direct?) control-direct control-frames) o rst env k)
       lazy.thunk
       (let [[ss f env _] (thunk-of env o (first (:regs o)))] (value ss {:e ((:thunk *t*) at f) :cls :alloc} env))
-      (by-row o env value (if o (next-k o rst k) k))))))
+      (by-row o env value (if o (next-k o rst k) k)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a unit
