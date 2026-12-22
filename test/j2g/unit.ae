@@ -4120,6 +4120,46 @@
            (and (some #{"cl/Unseen"} (:T res)) (not-any? #(= "cl/Unseen" (first %)) (:reached res)) (not (contains? (:inst res) "cl/Unseen")))
            (pr-str (filter #(= "cl/Unseen" (first %)) (:reached res))))))
 
+;; 674: no fused multiply-add (J2G-SPEC §7.4, §13.5). gc fuses a product with an addition or subtraction on arm64 (FMADD,
+;; FMSUB, FNMADD, FNMSUB) even across statements (the Go spec's own example, "t = x*y; r = t + z", and through a local, a
+;; field, an array element or an inlined call), so j2g converts every float and double product to its own type, the
+;; conversion gc keeps as a rounding. The fixture test/j2g/fixtures/FxFma.ae (its results recorded on the frozen JVM in
+;; test/j2g/fixtures.edn, each shape 0.0 rounded and 2^-54 fused): every product in its Go forms is the operand of
+;; a (conv float64 ...) or (conv float32 ...). Control: the fixture has as many products as its Java multiplications (18).
+
+(defn- fma-products
+  "[product parent] of every two-operand (* x y) in Go form f; parent the list holding it (nil at the top)."
+  [f]
+  (letfn [(walk [x parent]
+            (concat (when (and (seq? x) (= '* (first x)) (= 3 (count x))) [[x parent]])
+                    (when (coll? x) (mapcat #(walk % (when (seq? x) x)) x))))]
+    (walk f nil)))
+
+(defn test-fma []
+  (let [n "j2g/fixtures/FxFma"
+        e (edge/read-edge "jdk/edge.edn")
+        _ (try (#'jm/advance-ids!) (catch Exception _ nil))
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:files ["test/j2g/fixtures/FxFma.ae"]}] :variant-files []))
+        mw (let [mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        forms (w/with-world world
+                (binding [m/*w* mw env/*declared* (:classes e)
+                          code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                  (try (let [ms (remove #(str/starts-with? (:name %) "<") (:methods (a/decl n)))]
+                         (binding [decls/*reached* (set (for [mm ms] [n (:name mm) (:desc mm)]))]
+                           (vec (for [mm (sort-by :name ms)] [(:name mm) (doall (decls/method-forms (m/pkg n) n mm))]))))
+                       (catch Throwable t {:threw (str t)}))))
+        prods (for [[mn f] (when (vector? forms) forms) [p parent] (fma-products f)] [mn p parent])
+        bare (remove (fn [[_ _ parent]] (and (seq? parent) (= 'conv (first parent)) ('#{float64 float32} (second parent))))
+                     prods)]
+    (when (System/getenv "J2G_UNIT_SHOW") (doseq [[mn f] (when (vector? forms) forms)] (prn mn f)))
+    (check "fma: the fixture analyzes, its methods translate" (and (empty? (:failed world)) (vector? forms) (seq forms))
+           (pr-str (:failed world) forms))
+    (check "fma: control: the fixture's 18 products are in its Go forms" (= 18 (count prods)) (pr-str (map first prods)))
+    (check "fma: every float and double product is converted to its own type (never fused)" (empty? bare)
+           (pr-str (map (juxt first second) bare)))))
+
 (defn test-read-json-bounds
   "queue 841 (after-tag 66, J2G-SPEC §4.1, \"The metadata's JSON\"): meta/read-json's nesting bound and its linear
   literals. At the bound an array and an object read; one level past, and 1,000,000 levels, are refused by name (an
@@ -4326,6 +4366,7 @@
   (test-sealed)
   (test-b2j-forms)
   (test-class-literal)
+  (test-fma)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)
   (System/exit (if (zero? @failures) 0 1)))
