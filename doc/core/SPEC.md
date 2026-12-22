@@ -22122,3 +22122,56 @@ own commit; times and rc recorded.
 
 Not in the plan: a free-threaded Python, Lib's modules in a side, a second Python unit in one program, `quartet` in a gate step
 (CR8-M20: core-bound's inputs would gain `go/arbace/{py,corepy}` and python-build's), and arm64 (the VM holds Python).
+
+### 36.18 As built (2026-12-22, amd64, stage 0)
+
+- **pyi**: `go/arbace/py/enter.ae`, `Enter` (CR8-P16); nothing else of pyi's changed, its key moves.
+- **The world**: `go/arbace/coreworlds/python.ae`: `NewPython` (the interpreter, its main thread's ident, the module `bound`),
+  `Load` (the side's module run), `End` (no crossing from there on, then the interpreter finalized: its status) and
+  `corebound.Managed`'s methods. corebound gained one accessor, `Boundary.InFlight` (the calls in flight, which a run's facts give
+  and bound-sample requires to be 0); the other worlds are unchanged.
+- **corepy**: `Register` (a unit registered for an IR text by a program that runs pyi's machine itself) and `Left` (the code
+  objects refused, and the code objects, instructions and frames left to pyi's loop): the core run's fallbacks for Python, in
+  place of a log read back.
+- **The kernel** (`arbace.kernel.bound`): `quartet` in the programs; a Python side lowered from its `:dump`
+  (`bin/pyi ir`'s text) and judged by CR11's Python. A side's definition may be a **range of counts**, `{:min :max :required}`:
+  Python's from the module's top level read in order (the parameters without a default to all positional ones, no bound with
+  `*args`, the keyword-only ones without a default by name), JavaScript's since cr8-arity-1222 too (`:length` to `:params`). What a
+  side imports is checked over all its code objects: a built-in module of `_thread`, `atexit`, `bound`, `gc`, `sys`, and from
+  `bound` only what the program imports for it.
+- **The program**: `quartet.core`, 62 imports (47 of the other worlds' functions by Python, 10 of Python's by the others, five
+  among the others) and one export to C, `py_inc`, Python's. OCaml's unit runs, then JavaScript's script, Python's module (its
+  definitions), then Scheme's side, which calls `py_main` and at the end `py_finish`, whose `sys.exit(3)` under OCaml's and
+  JavaScript's frames ends the program. 84 rows, written by hand before the first run; two of them were wrong where the program
+  was right: pyi quotes no `str` argument in an exception's text (`ValueError: boom`: the world's fault, mended), and
+  `OSError(2, ...)` is a `FileNotFoundError` (the row's, mended).
+- `bin/core-kernel bound-sample quartet`: both runs `quartet.expect`'s (84 lines, nothing on the standard error, status 3, refused
+  `escape depth error reentry`), 0 fallbacks, no handle live, no call in flight. Six negative controls (trio's
+  and `py-recursion`: with pyi's own limit of 1,000 the chain ends at `RecursionError`), five fallbacks counted, ten of the
+  runtime: `cycle-collected` (a Python closure and a Scheme one), `cycle-held` and `cycle-dropped` (a cycle through an own handle,
+  before and after Python drops it), `other-thread`, `no-baton-py`, `no-baton-ref`, `exit-through-py`, `first-end`,
+  `error-out-of-py`, `after-end`. With `trio` 72 seconds on a host at load 35; `duo` not run again.
+- **Different from the design** (§36.16):
+  - Python's own `SystemExit` that comes back through another world's frames into Python is raised there as **itself**, not as a
+    `ForeignExit`; the end is kept all the same, so a handler that catches it does not stop it.
+  - **DECISION (not ruled): of two ends under one call into Python the first is kept**, as the program was ending when the second
+    was asked for. The other way (the last wins, as a second `sys.exit` does within one language) lets a handler change the status
+    of another world's end.
+  - An error's text reads no code of the program's in one more place: `OSError`'s and `SyntaxError`'s text reads fields
+    (`filename`, `filename2`, `msg`) that a program may set to an object of its own; such an exception, and one whose class defines
+    `__str__`, shows its arguments.
+  - A closed coroutine's own error (its `finally` raises) is the call's error, in place of the trap that names what it waited for.
+  - Python's imports are its executable's: `atexit` is among them, for the crossing after the end.
+- **From the review of JavaScript's side**: nothing runs when an outermost call into Python returns, so no such count exists (its
+  F1); a list is read by its stored items, and a subclass whose `__len__` says 2**40, or 0, lifts its two items (F2); the counts
+  above (F3); and three controls that look at the thing itself (F4): the interpreter's thread state before and after an exit and an
+  error (frame, exception handled, the three depths, the levels resumed from, the containers being written) compared directly; the
+  other thread's call is `scm_show`, whose line would be seen had it run; `s64`'s two ends and one past each, lifted and lowered.
+- **Mutants**, each a change of the printed Go, run against `quartet.expect` and the runtime's controls: the thread check after
+  the call, or none; no check of the end; keywords dropped; a `bool` at `s64`; an `int` at `f64`; `s64` wrapped; the surrogate pair
+  passed; a list by iteration; no cycle check; a ForeignError not its error at home; a Python exception not itself; `SystemExit` an
+  error; an end not raised again; an end let through as a panic; the last of two ends; a coroutine not driven, not closed; proxies
+  kept in a table; a `__str__` class's text; a field's: all 21 caught (`first-end` was written because the last of two ends was not).
+- **Not established**: `bound` imported in a subinterpreter (the design's `ImportError`); a finalizer that crosses on another
+  thread (the thread check is the same statement); arm64.
+- **Not built**: `quartet` in a gate step (CR8-M20). Its inputs would gain `go/arbace/{py,corepy}` and python-build's.
