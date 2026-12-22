@@ -17434,7 +17434,8 @@ The pilot (base 685f11276; amd64; the host shared with other agents' runs, so th
   procedure written at the capture is compiled in place, without a closure), winds, thunks, letrec cells as slots, self tail
   calls, eval over psyntax compiled by the same emitter. The six mutants of 32.9 are each found.
 - **What it refuses on Scheme**: nothing of si's check: its 51 programs with a dump compile to Go forms whole (4 more have none: si
-  rejects their expansion). So the "largest refused class" has no candidate there.
+  rejects their expansion), and so do r7rs-tests and every eighth of ecraven's programs (8), none of these run but the two below.
+  So the "largest refused class" has no candidate there.
 - **Run**: `managed-sample`, `scheme-sample`, `managed-oneshot` (the general `dc.*`, one-shot captures on the heap), `managed-compile`,
   and ten of the check's programs (racket/control, eval, exceptions, records/syntactic; larceny/cpointR6, nboyer; si/amb,
   deep-recursion, eval-library, generators): si's stdout and status byte for byte, and si's judges' verdicts as recorded.
