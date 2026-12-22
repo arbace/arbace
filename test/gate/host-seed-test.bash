@@ -85,4 +85,28 @@ mkdir -p "$r/seed"; echo "abc  arbace-seed-go.tar.xz" > "$r/seed/arbace-seed-go.
 got=$(env -u ARBACE_HOST_EXE -u ARBACE_SEED_GO root=$r bash -c ". '$r/bin/lib/host.bash'; arbace_host_exe" 2>&1)
 [ "$got" = "$r/target/seed/$a/arbace" ] && ok "host.bash: the pin alone names the seed (no archive in the tree)" || bad "host.bash with the pin alone gave: $got"
 
+# 13. (small-cures-1222) the writers of a provenance that names javac's tool refuse an absent or stale tool before anything is
+# written, by name, with a non-zero status (bin/clojure-tests --java-fixtures update wrote :host "" and exited 0): a fabricated
+# checkout, the committed provenance planted
+w=$TMPDIR/host-seed-test-javac
+rm -rf "$w"; git init -q "$w" || { echo "FAIL git init $w"; exit 1; }
+mkdir -p "$w/bin/lib/repr-java" "$w/test/java-fixtures" "$w/jdk/javac"
+cp "$here/bin/clojure-tests" "$here/bin/jrt-convert" "$w/bin/"; cp "$here"/bin/lib/*.bash "$w/bin/lib/"
+cp "$here"/bin/lib/repr-java/*.bash "$w/bin/lib/repr-java/"
+echo committed > "$w/test/java-fixtures/provenance.edn"; echo committed > "$w/jdk/provenance.edn"
+printf '#!/bin/sh\n' > "$w/stale-javac"; chmod +x "$w/stale-javac"; echo old-key > "$w/stale-javac.key"
+refused() { # refused NAME EXE WHY PROVENANCE CMD...
+  local name=$1 exe=$2 why=$3 prov=$4 st=0; shift 4
+  (cd "$w" && env -u CLOJURE_SRC -u REPR_JAVA_STALE_OK REPR_JAVA_EXE="$exe" GATE_JAVAC_KEY=new-key \
+     GATE_JAVAC_KEY_ROOT="$(cd "$w" && pwd -P)" "$@") > "$w/out" 2>&1 || st=$?
+  if [ $st != 0 ] && grep -q "$why" "$w/out" && grep -q 'update: refused' "$w/out" && [ "$(cat "$w/$prov")" = committed ]; then
+    ok "$name: refused by name (status $st), $prov left"
+  else bad "$name: status $st, $prov $(head -1 "$w/$prov"): $(tail -3 "$w/out" | tr '\n' ' ')"; fi
+}
+for t in "bin/clojure-tests test/java-fixtures/provenance.edn --java-fixtures update" "bin/jrt-convert jdk/provenance.edn update"; do
+  set -- $t; cmd=$1 prov=$2; shift 2
+  refused "$cmd update, no javac tool" "$w/none" 'no javac tool executable' "$prov" "$cmd" "$@"
+  refused "$cmd update, a stale javac tool" "$w/stale-javac" "not built from the checkout" "$prov" "$cmd" "$@"
+done
+
 exit $fail
