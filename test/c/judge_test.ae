@@ -2763,6 +2763,46 @@
       (is (= [[2]] (keep :unreached (:fcands fr))))
       (is (= [:pass ""] (take 2 ((requiring-resolve 'arbace.kernel.llvm/fragment-judge) fr "e01.c")))))))
 
+(deftest link-134
+  ;; item 134 (decision 86; doc/c/SPEC.md §7.8, "Dead code and the link", item 134): the shapes of the three rows the class
+  ;; :link-test held, each dropped where gcc 15.2 -O0 drops it (gcc's runs of torture-execute/20030330-1.c, medce-1.c and
+  ;; gcc-c23-run/gcc.dg/c23-unreachable-1.c, test/c/ref-gcc15.edn: each links and exits 0; dead-code's s01, s08, s14, w01, w03 and
+  ;; u05), the ruling's if (0), if (sizeof (int) == 8) and constant switch beside them; and the class's control: the same call
+  ;; in live code is C's link's refusal, by name
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-link-134")
+        h (host/load-host "test/c/host")
+        of (fn [text]
+             (put-files w {"a.c" (str "void nowhere (void);\n" text "\n")})
+             (let [u (run/read-unit h ["-std=gnu23"] w "a.c")
+                   _ (is (= :ok (:status u)) (str text ": " (:message u)))
+                   fr ((resolve 'arbace.c.build/unit-fragment) u)
+                   defs (set (map :k (:fcands fr)))]
+               ((resolve 'arbace.c.build/unresolved-fns) ((resolve 'arbace.c.build/kept-refs) fr) #(contains? defs %) #{})))
+        kept ["nowhere"]
+        un "#define unreachable() (__builtin_unreachable ())\n"
+        main " int main (int argc, char **argv) { (void) argv; return argc > 99 ? f (argc) : 0; }"]
+    (doseq [[want text]
+            [;; 20030330-1.c: __builtin_constant_p of a parameter is 0 at -O0 (builtins.cc's fold_builtin_1), the call under it dropped
+             [[] (str "int f (int d) { if (__builtin_constant_p (d)) nowhere (); return d; }" main)]
+             [kept (str "int f (int d) { if (!__builtin_constant_p (d)) nowhere (); return d; }" main)]
+             [kept (str "int f (int d) { if (__builtin_constant_p (3)) nowhere (); return d; }" main)]
+             ;; medce-1.c: an if (0) body entered by a case label, what precedes the label dropped and what follows it live
+             [[] (str "int f (int x) { switch (x) { case 0: if (0) { nowhere (); case 1: x++; } } return x; }" main)]
+             [kept (str "int f (int x) { switch (x) { case 0: if (0) { case 1: nowhere (); } } return x; }" main)]
+             [kept (str "int f (int x) { switch (x) { case 0: nowhere (); } return x; }" main)]
+             ;; c23-unreachable-1.c: the code after unreachable () dropped, before it kept
+             [[] (str un "int f (int x) { if (x == 2) { unreachable (); nowhere (); } return x; }" main)]
+             [kept (str un "int f (int x) { if (x == 2) { nowhere (); unreachable (); } return x; }" main)]
+             ;; the ruling's shapes and their live arms
+             [[] (str "int f (int x) { if (0) nowhere (); return x; }" main)]
+             [kept (str "int f (int x) { if (1) nowhere (); return x; }" main)]
+             [[] (str "int f (int x) { if (sizeof (int) == 8) nowhere (); return x; }" main)]
+             [kept (str "int f (int x) { if (sizeof (int) == 4) nowhere (); return x; }" main)]
+             [[] (str "int f (int x) { switch (2) { case 1: nowhere (); break; case 2: x++; } return x; }" main)]
+             [kept (str "int f (int x) { switch (1) { case 1: nowhere (); break; case 2: x++; } return x; }" main)]
+             [kept (str "int f (int x) { switch (3) { case 1: x++; break; default: nowhere (); } return x; }" main)]]]
+      (is (= want (of text)) text))))
+
 (deftest link-869-left
   ;; queue 884 (after-tags 252, 253 and 273; decision 86): C's link leaves undefined what gcc 15.2 -O0's object does, and only that,
   ;; gcc's runs of 869's nine programs (test/c/judge/869-left/README.md); the programs gcc links link and run with their status
