@@ -22841,6 +22841,28 @@ right side of `||` and of `&&`, nested two deep, and as a branch's condition. It
 no function refused, and run natively in each mode against the evaluator, whose run is native-temps.out's. Under the control,
 amd64 refuses its five functions.
 
+**arm64's float slots past an ldr's reach.** A64's `ldr` and `str` of a d register take a scaled offset up to 32760 bytes,
+so the emitter refused a function with more than 4095 float slots ("a float slot too far"). MLIR's lowered mains reach that:
+synth complex/add-f32, sub-f32 and div-f32 hold every lane of their vectors in slots. A slot past the reach is now reached as
+wfar! reaches the wide area: x16 takes the slot's address from x17, the frame's float slots, and x17 is kept for the slots
+after it. That covers a float's load and store, the multi-slot spill and reload, a variadic argument, a native call's float
+result, and the native entry's zeroing. The control `emit --fslot-near` refuses as before. amd64's displacements are 32 bits and
+had no limit. The shared check of a yield's copy of class f (copy-f!) still refuses past the reach; no lowered program reaches it.
+
+**The emission's verbs.** `mlir-flat emit LIST [ISA ...]` builds a list's runs and emits each for each ISA (amd64 and arm64 by
+default) without running them. Each image goes through the loader's check (`flatrun --native-check`, either ISA on any host).
+Every function refused is a row of WORK/emit/refused.tsv, and any refusal is a failure. `mlir-flat emit-sample` does the same for
+test/core/kernel/mlir-flat-native.list (complex/add-f32), then its controls (mlir-flat-native-controls.list: `--fslot-near` on
+arm64 must refuse main).
+
+**The census by emission** (2026-12-22, at 7bf2ca43b, before both cures). 195 of the 851 lowered files, one run each, chosen
+evenly by directory: eval 129, runner 6, synth 60. All 851 would have taken about six hours of this host at its load. Each was
+emitted for both ISAs and none was run. All 195 were built and emitted, with no emitter error.
+- amd64: 110 of the 195 programs had a function refused, all of the temporaries' class: musl's atan2 and atan2f in 110, and
+  fmodl and decfloat in 22 (the sparse ones). 264 functions in all.
+- arm64: 3 programs (the complex ones above), main alone.
+After the two cures, none of those programs has a function refused on either ISA (below, "The proof").
+
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
 §20's boundary stands between a managed world and a flat one: §20.4's adapters lower an interface value to bytes and words, §20.5's

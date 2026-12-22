@@ -12,6 +12,13 @@
 #                                its verdict, output and status those of the evaluator
 #   mlir-flat sample             the fixture and the controls: test/core/kernel/mlir-flat-sample.list on the evaluator, its
 #                                controls' mutants (each must be rejected)
+#   mlir-flat emit LIST [ISA ...]  the runs of LIST built and emitted as machine code (arbace.kernel.native emit, its flags
+#                                MLIR_FLAT_EMIT_FLAGS) for each ISA (default amd64 arm64), each image through the loader's
+#                                check (flatrun --native-check), not run: a row a function refused (ISA RUN FUNCTION WHY) in
+#                                WORK/emit/refused.tsv; exit 1 when any is, or a check fails (SPEC §35.11)
+#   mlir-flat emit-sample        test/core/kernel/mlir-flat-native.list emitted for both ISAs, no function refused, then each
+#                                control of mlir-flat-native-controls.list (FLAG ISA CORPUS FILE: emit's flag that breaks a
+#                                rule), each of which must be refused
 # Environment: REPR_MLIR_SRC mlir/test at the pin (default: the main checkout's), MLIR_FLAT_WORK (default .tmp/core-mlirflat),
 # MLIR_FLAT_BUDGET a run's seconds (120).
 set -uo pipefail
@@ -43,6 +50,28 @@ run_all() { # DIR SUFFIX [MODE]: each program of DIR/runs on the evaluator (or c
     echo "$st" > "$b$sfx.code"
   done
 }
+emit_all() { # DIR "ISA ..." [FLAG ...]: each built program of DIR/runs emitted for each ISA into DIR/ISA, its refused functions in
+  # DIR/refused.tsv (ISA RUN FUNCTION WHY), one line a program and ISA; status 1 when one is refused or not emitted
+  local d=$1 isas=$2 isa b n r ck st=0; shift 2
+  : > "$d/refused.tsv"
+  for isa in $isas; do
+    mkdir -p "$d/$isa"
+    for b in $(cd "$d/runs" && ls | sed -n 's/\.core$//p' | grep -v '\.unit$'); do
+      if ! (cd "$root" && arbace_tool -m arbace.kernel.native emit "$d/runs/$b.core" "$d/$isa/$b.img" --isa "$isa" "$@") > "$d/$isa/$b.log" 2>&1; then
+        echo "   BAD  $isa $b: not emitted: $(tail -1 "$d/$isa/$b.log")"; st=1; continue
+      fi
+      awk -F'\t' -v i="$isa" -v b="$b" '$3 == "refused" {print i "\t" b "\t" $2 "\t" $4}' "$d/$isa/$b.img.tsv" >> "$d/refused.tsv"
+      n=$(awk -F'\t' '$3 == "native"' "$d/$isa/$b.img.tsv" | wc -l); r=$(awk -F'\t' '$3 == "refused"' "$d/$isa/$b.img.tsv" | wc -l)
+      if [ "$r" = 0 ]; then echo "   ok   $isa $b: $n functions native, none refused"
+      else echo "   BAD  $isa $b: $n functions native, $r refused: $(awk -F'\t' '$3 == "refused" {printf "%s (%s); ", $2, $4}' "$d/$isa/$b.img.tsv")"; st=1; fi
+      # the loader's check of the image (either ISA's on any host: the decoder, the whitelist, the polls)
+      ck=$("$exe" --native-check "$d/$isa/$b.img" 2>&1 | tail -1)
+      grep -q ' passed, 0 refused;' <<< "$ck" || { echo "   BAD  $isa $b: the loader's check: $ck"; st=1; }
+      rm -f "$d/$isa/$b.img"
+    done
+  done
+  return $st
+}
 case ${1:-} in
   census)
     corpora | paths > "$work/all.list"
@@ -67,6 +96,31 @@ case ${1:-} in
       done < "$d/ids"
     fi
     exit $st ;;
+  emit)
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold >&2 || exit 1
+    "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
+    d=$work/emit; rm -rf "$d"; mkdir -p "$d"; paths < "$2" > "$d/list"; shift 2
+    isas=${*:-amd64 arm64}
+    flat build "$root" "$d" "$d/list"; st=$?
+    emit_all "$d" "$isas" ${MLIR_FLAT_EMIT_FLAGS:-} || st=1
+    exit $st ;;
+  emit-sample)
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold >&2 || exit 1
+    "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
+    rc=0; d=$work/emit-sample; rm -rf "$d"; mkdir -p "$d"; paths < "$root/test/core/kernel/mlir-flat-native.list" > "$d/list"
+    flat build "$root" "$d" "$d/list" || rc=1
+    emit_all "$d" "amd64 arm64" || rc=1
+    # the controls: emit's flag that breaks a rule, the run's emission for the ISA then refusing a function
+    while IFS=$'\t' read -r flag isa c f; do
+      dm=$work/emit-control$flag; rm -rf "$dm"; mkdir -p "$dm/runs"
+      printf '%s\t%s\n' "$c" "$f" | paths > "$dm/list"
+      nm=$(printf '%s__%s' "$c" "$f" | sed 's/[^A-Za-z0-9._-]/_/g')
+      cp "$d/runs/$nm"*.core "$dm/runs/" 2>/dev/null || { echo "   FAIL control $flag: $f is not in mlir-flat-native.list"; rc=1; continue; }
+      emit_all "$dm" "$isa" "$flag" > "$dm/emit.log" 2>&1
+      if [ -s "$dm/refused.tsv" ]; then echo "   ok   control $flag: $f's $isa emission refuses $(cut -f3 "$dm/refused.tsv" | sort -u | tr '\n' ' ')"
+      else echo "   FAIL control $flag: $f's $isa emission refuses nothing"; cat "$dm/emit.log"; rc=1; fi
+    done < <(grep -v '^#' "$root/test/core/kernel/mlir-flat-native-controls.list")
+    exit $rc ;;
   sample)
     . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold >&2 || exit 1
     "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
@@ -87,5 +141,5 @@ case ${1:-} in
       else echo "   FAIL control $m: rejected, not by the CHECK lines"; cat "$dm/judge.log"; rc=1; fi
     done < <(grep -v '^#' "$root/test/core/kernel/mlir-flat-controls.list")
     exit $rc ;;
-  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  *) sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
