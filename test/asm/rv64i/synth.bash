@@ -50,9 +50,13 @@ carg() { awk -v k="_control/$1" -v i="$2" '$1 == k { print $(i + 1) }' "$ctl"; }
 # the controls of the generator: a wrong digest, an altered known answer
 first=$(carg digest 1)
 sed "s/\"$first\" \"\(.\)/\"$first\" \"x/" "$digests" > "$dir/control-digests.edn"
+# fail-open-3-1222: any non-zero exit of the generator was taken for the control's failure (a load error, a crash); it must fail
+# by its judge's own words, naming the altered program alone
 if arbace_tool -e "(do (load-file \"$gen\") nil)" -e "(asm.rv64i-gen/main \"$dir/control\" \"$dir/control-digests.edn\" \"\")" > "$dir/control-digests.out" 2>&1; then
   echo "FAIL: rv64i synth control: a wrong digest of $first passes"; bad=1
-else echo "rv64i synth control: a wrong digest of $first fails, as it must"; fi
+elif grep -qxF "FAIL: rv64i synth: the digests differ from $dir/control-digests.edn: [\"$first\"]" "$dir/control-digests.out"; then
+  echo "rv64i synth control: a wrong digest of $first fails, as it must"
+else echo "FAIL: rv64i synth control: the generator failed, not by $first's digest: $(grep -v 'recur arg\|Auto-boxing' "$dir/control-digests.out" | tail -1)"; bad=1; fi
 tool -e "(do (load-file \"$gen\") nil)" -e "(asm.rv64i-gen/control-model $(carg model 1))" || bad=1
 
 if [ -n "$build" ]; then
@@ -83,6 +87,8 @@ if [ -n "$run" ]; then
         if grep -qE '^forms-check: ([0-9]+) of \1 equal, 0 differ, 0 not lowered, 0 not decoded$' "$dir/eval-$m/$n.fc"
         then echo "rv64i synth: $n (eval-$m): $(tail -1 "$dir/eval-$m/$n.fc")"
         else echo "FAIL: rv64i synth: $n (eval-$m): $(tail -1 "$dir/eval-$m/$n.fc")"; bad=1; fi
+      else # fail-open-3-1222: a program of the run with no forms or no executable was skipped unsaid
+        echo "FAIL: rv64i synth: $n (eval-$m): no $([ -f "$dir/eval-$m/$n.forms" ] && echo "executable $n.$m" || echo "forms")"; bad=1
       fi
     done < "$ev/run.list"
   done
@@ -90,7 +96,10 @@ if [ -n "$run" ]; then
   printf '%s\t%s\n' "$subj" "$dir/$subj.relax.s" > "$dir/eval-blind/run.list"
   tool -m arbace.asm.riscv64.eval build "$dir/eval-blind/run.list" "$dir/eval-blind" relax-blind || bad=1
   "$rv" forms-check "$dir/$subj.relax" "$dir/eval-blind/$subj.forms" > "$dir/eval-blind/$subj.fc" 2>&1 || true
-  if [ -f "$dir/eval-blind/$subj.forms" ] && ! grep -qE '^forms-check: ([0-9]+) of \1 equal, 0 differ, 0 not lowered, 0 not decoded$' "$dir/eval-blind/$subj.fc"
+  # fail-open-3-1222: forms-check's crash or refusal (no summary line) was taken for the control's difference; its summary must
+  # say it, not all equal
+  if [ -f "$dir/eval-blind/$subj.forms" ] && grep -qE '^forms-check: [0-9]+ of [0-9]+ equal, [0-9]+ differ, [0-9]+ not lowered, [0-9]+ not decoded$' "$dir/eval-blind/$subj.fc" \
+     && ! grep -qE '^forms-check: ([0-9]+) of \1 equal, 0 differ, 0 not lowered, 0 not decoded$' "$dir/eval-blind/$subj.fc"
   then echo "rv64i synth control: $subj laid out blind to the relaxation differs from its relaxed build, as it must ($(tail -1 "$dir/eval-blind/$subj.fc"))"
   else echo "FAIL: rv64i synth control: $subj laid out blind to the relaxation: $(tail -1 "$dir/eval-blind/$subj.fc")"; bad=1; fi
   runs=0 fails=0; : > "$dir/rows.txt"
