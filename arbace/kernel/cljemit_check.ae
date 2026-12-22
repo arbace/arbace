@@ -129,6 +129,14 @@
     (when (and (contains? #{"long" "double" "int" "float" "char" "short" "byte" "boolean"} g) (not= :lit (first t))) (vswap! (:prim S) assoc t g))
     (assoc-in S [:env s] t)))
 
+(defn- in-method
+  "S for a method of nesting level l: its steps numbered from none, its parameters ps by level and place, nothing known of the
+  values numbered so in another method of the level."
+  [S l ps]
+  (let [own (fn [m] (volatile! (into {} (remove (fn [[[k n]]] (and (#{:v :param :mut-param} k) (>= (long n) (long l)))) @m))))
+        S (-> S (assoc :lvl l :n (volatile! -1)) (update :cast own) (update :prim own) (update :under own))]
+    (reduce (fn [S [i p]] (bind S p [(if (:mutable (meta p)) :mut-param :param) l i])) S (map-indexed vector ps))))
+
 (defn- class-code
   "Class record c's methods where one is made with captured values args: its fields the values' terms (N1)."
   [S c args]
@@ -139,11 +147,11 @@
         _ ((fn w [x] (cond (and (seq? x) (= 'set! (first x)) (seq? (second x)) (= 'this (second (second x)))) (do (swap! muts conj (first (second x))) (run! w (drop 2 x)))
                            (coll? x) (run! w x)))
            (filter #(= 'method (first %)) ms))
-        S (assoc S :this (:name c) :caps caps :order (mapv #(get caps %) fields) :muts @muts :lvl (inc (:lvl S)) :env {} :consts (get (:pools S) (em/top-of (:name c))))]
+        S (assoc S :this (:name c) :caps caps :order (mapv #(get caps %) fields) :muts @muts :env {} :consts (get (:pools S) (em/top-of (:name c))))]
     [:clos (:name c) (:kind c) (:super c) (:interfaces c) (:variadic c) (:prims c) (:specs c)
      (vec (for [[h nm ps & body :as m] ms :when (= 'method h)]
             (let [ps' (drop-while '#{this this__ self} ps)
-                  S (reduce (fn [S [i p]] (bind S p [(if (:mutable (meta p)) :mut-param :param) i])) (assoc S :n (volatile! -1)) (map-indexed vector ps'))]
+                  S (in-method S (inc (:lvl S)) ps')]
               (when-let [l (:c2j/line (meta m))] (vswap! (:lines S) assoc [(:name c) (str nm) (count ps')] l))
               [(str nm) (mapv #(str (:tag (meta %))) ps') (str (:tag (meta ps))) (block S #(seq-nf % body))])))]))
 
@@ -152,9 +160,7 @@
   [S c]
   (let [S (assoc S :this (:name c) :caps {} :muts #{} :lvl 1 :env {} :consts (get (:pools S) (:name c)))
         tg #(str (:tag (meta %)))
-        code (fn [ps body] (block (reduce (fn [S [i p]] (bind S p [(if (:mutable (meta p)) :mut-param :param) i])) (assoc S :n (volatile! -1))
-                                          (map-indexed vector (drop-while '#{this this__} ps)))
-                                  #(seq-nf % body)))]
+        code (fn [ps body] (block (in-method S 1 (drop-while '#{this this__} ps)) #(seq-nf % body)))]
     [:deftype (:name c) (str (:super c)) (mapv str (:interfaces c))
      (vec (for [[h & xs] (:members c)]
             (case h
@@ -656,7 +662,8 @@
     "new: and | cast cr9.protoarg.Shape"]])
 
 (def pairs
-  "Two codes of different meaning and what the judge must say of them: [NAME WHAT CODE CODE \"ONE | OTHER\"]."
+  "Two codes of different meaning and what the judge must say of them: [NAME WHAT CODE CODE \"ONE | OTHER\"], each one's classes
+  after them ({NAME MEMBERS})."
   '[["literal-cast" "a cast of true to String, which fails" (cast java.lang.String true) true "cast java.lang.String | nothing"]
     ["array-identity" "one array twice, and two" (let [a (new java.lang.Object/1 [])] (identical? a a))
      (identical? (new java.lang.Object/1 []) (new java.lang.Object/1 [])) "arr | nothing"]
@@ -666,11 +673,18 @@
      (let [^:mutable m 1] (do (set! m 2) m)) "get | set"]
     ["long-of-double" "a double made a long, and not" (java.lang.Long/toString (long 1.5)) (java.lang.Long/toString 1.5) "static java.lang.Long/toString: conv | lit"]
     ["overload-by-type" "a char[] printed as an Object, and as chars" (.println java.lang.System/out (cast java.lang.Object (new char/1 [])))
-     (.println java.lang.System/out (new char/1 [])) "call java.io.PrintStream/println: \"java.lang.Object\" | \"char/1\""]])
+     (.println java.lang.System/out (new char/1 [])) "call java.io.PrintStream/println: \"java.lang.Object\" | \"char/1\""]
+    ["captured-or-own" "a fn's captured first parameter of the fn around it, and its own" (new p.A) (new p.A) "new: param | param"
+     {"p.A" [(method invoke [this self x] (new p.B x))] "p.B" [(field x) (method invoke [this self y] (.-x this))]}
+     {"p.A" [(method invoke [this self x] (new p.B x))] "p.B" [(field x) (method invoke [this self y] y)]}]
+    ["another-methods-cast" "a method's third value, and its second, where the method before casts its second" (new p.A) (new p.A) "new: v | v"
+     {"p.A" [(method m [this self] (do (f/a) (cast java.lang.String (f/b)))) (method n [this self] (let [p (f/a) q (f/b) r (f/c)] r))]}
+     {"p.A" [(method m [this self] (do (f/a) (cast java.lang.String (f/b)))) (method n [this self] (let [p (f/a) q (f/b) r (f/c)] q))]}]])
 
 (defn- pair-control "Each of pairs judged different as its row says, and each code equal to itself: ok still." [ok]
-  (reduce (fn [ok [nm what a b why]]
-            (let [n #(normal "pair" {:code % :classes {} :pools {}}) d (judge (n a) (n b)) ok? (and (nil? (judge (n a) (n a))) (= why (first d)))]
+  (reduce (fn [ok [nm what a b why ca cb]]
+            (let [n (fn [code cs] (normal "pair" {:code code :pools {} :classes (into {} (for [[c ms] cs] [c {:name c :kind :fn :members ms}]))}))
+                  d (judge (n a ca) (n b cb)) ok? (and (nil? (judge (n a ca) (n a ca))) (= why (first d)))]
               (println (str "control " nm " (" what "): " (if ok? "caught" "MISSED") ": " (or (first d) "equal")))
               (and ok ok?)))
           ok pairs))

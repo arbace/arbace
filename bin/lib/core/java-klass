@@ -1,0 +1,67 @@
+#!/bin/bash
+# bin/core-kernel java-klass [judge [PACKAGE...] | controls | units MAIN...]: the core's own Java classes (CR9b-1 (b);
+# doc/core/SPEC.md §24.22 to §24.25), made from a unit.java's declarations by arbace.kernel.javaklass.
+#   judge     each class of the packages (the default: test/core/kernel/java_probes' and the 8 jls programs' of
+#             test/java/core.txt) defined by arbace.classes.interp and by the core, compared member by member
+#             (arbace.kernel.javaklass-check), the first difference named; no program run
+#   controls  each deliberate fault klass:WHAT of arbace.kernel.javaklass on package p5k must be found by the judge; a kind
+#             refused (klass-refuse:enum) must be counted interp's, by name
+#   units     MAIN (p5k.Kinds, p5k.Sib, p748.Des by default) run at core with its units written, then again from the units alone, the
+#             analyzer and interp's define! made to throw: each output its .out
+# Work in a new directory of .tmp a run. Exit 1 on a failure.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+export GOMEMLIMIT=${GOMEMLIMIT:-6GiB}
+probes=$root/test/core/kernel/java_probes
+mkdir -p "$root/.tmp"
+work=$(mktemp -d "$root/.tmp/java-klass.XXXXXX") || exit 1
+judge() { # OUT PATH PACKAGE...
+  local out=$1 path=$2; shift 2
+  ARBACE_PATH=$path arbace_tool -m arbace.kernel.javaklass-check judge "$root" "$out" "$@"
+}
+cmd=${1:-judge}; [ $# -gt 0 ] && shift
+st=0
+case $cmd in
+  judge)
+    path=$probes
+    while read -r t; do [ -d "$root/test/java/forms/$t" ] && path=$path:$root/test/java/forms/$t; done < <(grep '^t0' "$root/test/java/core.txt")
+    if [ $# = 0 ]; then
+      for f in "$probes"/*.ae; do set -- "$@" "$(basename "$f" .ae)"; done
+      while read -r t; do set -- "$@" "$t"; done < <(grep '^t0' "$root/test/java/core.txt")
+    fi
+    judge "$work/judge.txt" "$path" "$@"; st=$? ;;
+  controls)
+    for c in vtable const capture implicit dispatch bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind; do
+      if ARBACE_CORE_CONTROL=klass:$c judge "$work/$c.txt" "$probes" p5k p748 > "$work/$c.log" 2>&1; then
+        echo "FAIL klass:$c: not found"; st=1
+      elif grep -aq '^DIFFERENT' "$work/$c.txt" 2>/dev/null; then echo "ok   klass:$c: $(grep -am1 '^DIFFERENT' "$work/$c.txt" | cut -c1-150)"
+      else echo "FAIL klass:$c: no difference named: $(tail -1 "$work/$c.log" | cut -c1-200)"; st=1; fi
+    done
+    # a sealed class's list: t03218's Shape, on a host that has permits
+    if ARBACE_CORE_CONTROL=klass:permits judge "$work/permits.txt" "$probes:$root/test/java/forms/t03218" t03218 > "$work/permits.log" 2>&1; then
+      if grep -q "this host has none" "$work/permits.log"; then echo "skip klass:permits: this host has no permits (the seed's runtime): the gate's executable"
+      else echo "FAIL klass:permits: not found"; st=1; fi
+    elif grep -aq '^DIFFERENT.*:sealed' "$work/permits.txt"; then echo "ok   klass:permits: $(grep -am1 '^DIFFERENT' "$work/permits.txt" | cut -c1-150)"
+    else echo "FAIL klass:permits: no difference named: $(tail -1 "$work/permits.log" | cut -c1-200)"; st=1; fi
+    if ARBACE_CORE_CONTROL=klass-refuse:enum judge "$work/refuse.txt" "$probes" p5k > "$work/refuse.log" 2>&1 \
+       && [ "$(grep -c '^interp enum p5k/Kinds\$' "$work/refuse.txt")" = 2 ]; then echo "ok   klass-refuse:enum: 2 enums interp's, by name"
+    else echo "FAIL klass-refuse:enum: $(tail -1 "$work/refuse.log" | cut -c1-200)"; st=1; fi ;;
+  units)
+    [ $# -gt 0 ] || set -- p5k.Kinds p5k.Sib p748.Des
+    for m in "$@"; do
+      p=${m%.*} want=$probes/${m/.//}.out
+      # the package alone on the path: run.ae loads every package of its root
+      mkdir -p "$work/$m/root" "$work/$m/units"; ln -s "$probes/$p" "$probes/$p.ae" "$work/$m/root/"
+      ARBACE_CORE_UNITS=$work/$m/units JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=true ARBACE_PATH=$work/$m/root \
+        arbace_tool "$root/test/java/run.ae" --core "$root" --load files "$work/$m/root" "$m" > "$work/$m/core.out" 2> "$work/$m/core.err"; a=$?
+      ARBACE_PATH=$work/$m/root arbace_tool -m arbace.kernel.javaklass-check units "$root" "$work/$m/units" "$m" \
+        > "$work/$m/units.out" 2> "$work/$m/units.err"; b=$?
+      if [ $a = 0 ] && [ $b = 0 ] && cmp -s "$want" "$work/$m/core.out" && cmp -s "$want" "$work/$m/units.out"; then
+        echo "ok   $m: at core, and from its $(ls "$work/$m/units" | wc -l) units alone"
+      else echo "FAIL $m: status $a at core, $b from its units ($work/$m)"; st=1; fi
+    done ;;
+  *) echo "usage: bin/core-kernel java-klass [judge [PACKAGE...] | controls | units MAIN...]" >&2; exit 2 ;;
+esac
+exit $st

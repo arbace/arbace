@@ -14329,6 +14329,23 @@ wall time) and `bin/core-kernel go --run --record` when it is next recorded; the
 - (c) The two apart only, the merged file their concatenation: the own verdict wrong for any test interleaving them.
 - *Recommended: (a).* A row whose runs differ from run to run (domains, goroutines) could differ apart while equal merged:
   it is counted different, its detail `the channels apart: ...`.
+- **Its cost, cut (after-tag item 2, CR11 open item 8, 2026-12-22):** (a) as built doubled `ocaml --run`'s wall time (4:49
+  against 2:30), every equal row run twice a side. `--run`'s rows (`ocaml_pair`, `go_pair`) now run apart first (stdout and
+  stderr each a file, REPS times, the least seconds kept) and run merged once more on each side only when a side wrote to both
+  streams, since only then can the interleaving differ; otherwise each side's merged stream is the one stream it wrote. The
+  judging is (a)'s unchanged: the merged stream (the own verdict's and the comparison's), then each stream apart, now read
+  from the first runs (`ocaml_apart_diff`, `go_apart_diff`). An equal row of one stream runs once a side; a row writing both
+  runs twice a side, as before when equal and once more than before when different merged. The row's log is the first
+  run's (the merged run's `core.log.merged`, `core.out.log.merged`). The samples' rows and controls keep `ocaml_channels`
+  and `go_channels` (a merged run, then apart). The control, test/core/kernel/run-judging-test.bash's streams: four fixtures
+  on a fake executable each judged as the merged runs and the channels apart judged it, an equal one-stream row in two runs;
+  the mutants "never merged" (a row interleaving the two streams otherwise judged equal) and "always merged" (four runs)
+  both caught.
+  Review R1 (2026-12-22): a fifth fixture, half (oi's or goi's side alone writes both streams), makes the merged runs too; the
+  mutant reading the evaluator's side alone (its merged stream stdout then stderr, judged different merged in two runs) caught.
+  Review R2 (2026-12-22): no merged runs for a row they cannot change, both sides past the limit (a timeout) or the row refused
+  by the evaluator's log (ocaml-run's `ocaml_row_class` given the row's ID, go-run's `go_log_class`), so such a row runs once a
+  side; run-judging-test's streams-decided (slow, nolog, on both crops), its mutant (the merged runs made as before) caught.
 
 **DECISION CR11-O27: the record's fallbacks** (the coordinator's shape for every crop's run record, 2026-12-18).
 - (a) **`:fallbacks {"ROW-ID" {"CLASS" N ...} ...}`, a row only when it left a unit to oi; totals and per-class sums derived,
@@ -16122,6 +16139,130 @@ a10fi.FiFn; do ARBACE_PATH=$p:$PWD JAVA_TOOL_OPTIONS=-Darbace.spec.skip-macros=t
 --core $PWD --load files $p $m; done`: each status 0, its output its `.out`; the twin's steps used are ones it had
 (`stGlobalGet`'s `dyn`, `stCall`, java.ae's `obj.is`, `obj.get`, `obj.call`, `obj.cast`, `core.const`). Every earlier probe's
 run now loads a10var and a10fi too (the probes' directory is one root).
+
+### 24.22 The classes the core's own (CR9b-1 (b); branch cr9b-klass-1222 from 9c54e9251; this host: amd64, stage 0, no build)
+
+**What there was.** The brief of this slice took the declarations as already in the unit (CR9b-2 (a)); they were not:
+`unit.java` had `:name` and `:methods [[CLASS KEY] ...]`, and everything else about a class was read by interp's `define!` from
+the analysis. The census of what `define!` and `make-klass` take, and where each now is (arbace.kernel.java writes it,
+arbace.kernel.javaklass reads it):
+
+| what a class needs | in `:classes`' declaration |
+|---|---|
+| its name, kind, access flags, superclass, interfaces | `:name :kind :flags :super :interfaces` |
+| its fields: type, flags, a constant's value (a float's or a double's as text, so NaN and -0.0 survive) | `:fields [{:name :desc :flags :const}]` |
+| `this$0` and the captured values, fields after the declared ones and the constructors' implicit parameters | `:outer-instance`, `:captures` |
+| its methods and constructors: descriptor, flags | `:methods [{:name :desc :flags}]`; a body is the region of [CLASS KEY] |
+| its static initializer | the region `<clinit>()V` |
+| its nest: a member's enclosing class and simple name | `:member` |
+| an enum constant's body, a Clojure fn's class, a sealed class's list | `:enum-body`, `:fn`, `:permits` |
+| what reflection reads: generic signatures, exceptions, annotations; javac's `lambda$m$N` | `:annotations` (interp's text), `:synthetic` |
+| the default serialVersionUID | `:suid`, computed from the declaration |
+| a lambda's or a method reference's class | `:lambdas`: `:name :host :iface :markers :sam :bridges :params :ret :body`, `:fields :serial` when serializable |
+
+Derived, not carried: the vtable (JLS 8.4.8, 9.4.1.3), the layout, the frames' slots, the record's and enum's members (methods
+like any other in the unit since the pilot).
+
+**As built.** The two attributes make `unit` version 17 (no operation is added). `define!` analyzes a compilation as before
+(interp's `analyze-forms`: the front end stays), lowers each class's bodies, writes one unit a nest, judges it, and then
+`load-units!` makes the classes **from the units' text read back**, not from the analysis: `define-classes!` orders the
+declarations supertypes first, makes each Klass, lays it out, builds its vtable, defines it on the host (Dyn) and publishes its
+members. A member's type that a later form defines is published as Object and again once it exists. `obj.closure :lambda`
+names its class (a process counter before), and that class is made at the site's first run, as the JVM links an invokedynamic.
+A serializable lambda's *site* is registered with SerialLambdas when the units load (`register-lambda!`), its factory making the
+class when an object is read back before the site has run: the JVM asks the capturing class's `$deserializeLambda$`, there once
+the class is loaded (JLS 15.27.4). Its object is `obj.new {:class "C$$Lambda/N"}` and an `obj.set` a captured value. A region's parameters
+are compared with those its declaration gives when it is lowered; a difference is an error.
+
+**Item 467** (a class extending `arbace.lang.AFn` fails to load) was not interp's: test/java/run.ae's `libraries` took
+`arbace.lang`, named in the class's text, for a package to load from ARBACE_PATH, defining `IFn` a second time. It skips
+`arbace.lang` now; p5k.Sib's last class is the probe.
+
+**What still leans on interp:** the front end; the registry (CR9b-51); the lookups `world` makes (`klass`, `method-of`,
+`real-method`, `find-method`, `find-field`, `find-static`, `field-index`, `private-method`, `ctor-meth`, `desc->class`,
+`internal->class`). None of them makes a class. A compilation with a kind not made (today one: a field's constant that is
+neither a number nor a string, which no Java text gives) is interp's whole, counted `[:klass KIND]` and `[:interp NAME]`.
+
+### 24.23 The judge
+
+`bin/core-kernel java-klass judge [PACKAGE...]` (arbace.kernel.javaklass-check): each compilation is defined by interp (its
+bodies stubbed: no program runs) and then by the core, and each class compared member by member: the Klass (flags,
+supertypes, layout, defaults, statics' first values, constructors, methods, the vtable's owners) and the Class as reflection
+and serialization see it. The first difference is named with both values; a class of interp's is printed by name. All classes
+are compared again at the end, after the later forms' publishing.
+
+On stage 0, over the probes' packages and the 8 jls programs, p748 with them: 163 classes, no difference (annotation 1, anonymous 7,
+Clojure fn 8, enum 5, enum constant's body 4, interface 19, lambda 37, serializable lambda 5, local 2, member 29, method
+reference 7, record 8, top-level 31), none interp's.
+
+**Its bounds.** It compares what interp gives, so a fault both share is not seen. An enum constructor's parameter types are
+not compared (interp sets them with the body, stubbed here); the lowering's check covers them. Nor are annotations' element
+values, but as the text of the declaration, which jrt decodes. A sealed class's list (`isSealed`, `getPermittedSubclasses`) is
+compared on a host that has `permits`; stage 0's has not, and the judge's last line says so. Of the whole Java set only these
+packages were judged.
+
+**Since the review of 2026-12-22** the judge also compares what a serializable lambda's object writes in its place (the eight
+fields of its SerializedLambda), reads the oracle's back before the core has made the lambda's class and asks that the object be
+of the core's class, and asks each enum class for its constants (its `values()` made to answer an empty array, its initializer
+none, at the end of the run: no program runs).
+
+**Controls** (`java-klass controls`, on p5k and p748): 17 faults of the maker (`klass:vtable const capture implicit dispatch
+bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind`), each found, its
+first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`; and
+`klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
+lambda of an interface with two erased descriptors, and a form between two `defclass`es.
+
+### 24.24 The probes
+
+p5k.Kinds (Java text read natively) holds one class of each kind with the constants, bridges, defaults, generic signatures,
+annotations and default serialVersionUIDs that tell a wrong class from a right one, printed through reflection; p5k.Sib (forms
+by hand) a `do` of siblings and item 467. Their `.out` files are the core's with `ARBACE_CORE_KLASS=interp`, not a JVM's.
+
+- At `core` on stage 0, the output equal to the probe's `.out`: p5k.Kinds, p5k.Sib, p738.Clone, Serial, Multi, PatLambda,
+  Protected, p725.Counter, Dflt, ThisVsMethod, p776.DeepAgain (its `.core.out`), a10fi.FiFn, a10var.VarCall.
+- p802.Frames and Refl differ from their `.out` (interp's level) on stage 0, whose jrt predates CR9b-45; their output is the
+  one interp's classes give, line for line. At first Frames was not: an entry fn made in arbace.kernel.javaklass is a frame
+  of a namespace jrt does not drop, so those fns are made in arbace.kernel.java.
+- p748.Des (forms by hand; its `.out` interp's): a SerializedLambda of a method reference written and read back before the
+  reference's site has run, and after; and a constructor called by a deserialization, which looks for frames of
+  `arbace.kernel.javaklass` in its stack trace. It failed on both at first (an InvalidObjectException; one frame). The functions
+  the host calls (`:serial-new`, `:factory`, `:replace`, `:stub`) are made in arbace.kernel.java (`host-fns`), as `:apply` was.
+- **From the units alone** (`java-klass units`): p5k.Kinds, p5k.Sib and p748.Des run at `core` with `ARBACE_CORE_UNITS`, then again in a new
+  process from the units written (4, the package's), `define!` and `analyze-forms` made to throw: the same output. This is what a
+  compiled level (CR9b-15) starts from.
+
+**The compiled units of the other branches.** §32.3 (branch mc-scheme-1222: a machine behind a target interface, a package a
+`unit.*` operation) and §33 (branch clj-emit-1222: a region a method's body, a closure a fn class, names and facts from the
+unit) are agreed with: the declarations are data in the unit, the maker knows no analyzer, and what it asks of the runtime is a
+resolver, a map of functions. One difference: a Java closure's class is declared (`:lambdas`) rather than derived from its
+`obj.closure`, because the program sees it (its name, markers, bridges, serialized form).
+
+### 24.25 Decisions CR9b-51 to CR9b-55, not ruled: what is built carries the recommended option
+
+**DECISION CR9b-51: whose registry.** (a) **interp's, shared**; (b) the core's own. *Recommended: (a)* while the front end and the
+lookups read it: with two, a class of a compilation left to interp could not see the core's.
+
+**DECISION CR9b-52: which classes the `core` level runs.** (a) **The core's own, `ARBACE_CORE_KLASS=interp` for the oracle's**; (b)
+interp's until the 428 are run on the core's. *Recommended: (a)*: the judge finds no difference, and a fallback is counted;
+the 428's run (owed) decides whether it stays.
+
+**DECISION CR9b-53: where the declarations are.** (a) **Two attributes of `unit.java`**; (b) an operation a class (`unit.class`),
+with its methods' regions inside it. *Recommended: (a)*: the regions and their order stay, so no earlier unit's reader changes. §33's
+CLJE-2 has a `unit.class`; one shape for both crops is a later question.
+
+**DECISION CR9b-54: when a lambda's class is made.** (a) **At its site's first run**; (b) with the nest's classes. *Recommended:
+(a)*, the JVM's: an interface a later form defines is there by then, and a site never run makes nothing. A serializable one is
+registered when the units load all the same, and its class made at the first of a run and a reading back.
+
+**DECISION CR9b-55: the grain of a fallback.** (a) **The compilation**; (b) the class. *Recommended: (a)*: the classes of one
+compilation name each other before any is defined, and a mixed set would need each maker to wait on the other.
+
+**The main host's runs:**
+1. `bin/core-kernel corejrt-build` (the twin's LoadJava gives `:classes` and `:lambdas`: go/arbace/corejrt/java.ae; read
+   only, not compiled here), then `ARBACE_HOST_EXE=$PWD/.tmp/core-corejrt/corejrtrun bin/core-kernel java-klass units`: three rows ok.
+2. The 428 at `core` with the own classes: the verdicts of test/java/check-core.edn; a census with no `[:klass ...]` key.
+3. `bin/core-kernel java-klass judge` and `controls` on the gate's executable, whose host has `permits`: no difference (t03218's
+   Shape is sealed), its last line without "permits not compared", and `ok klass:permits`.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
@@ -17944,6 +18085,8 @@ variables' initializers (`unit.go {:var true}`'s regions, built by goi from its 
 their instances (a call of one names its callee, the type arguments only in the surface), and every function the evaluator
 refuses (an operation or a shape it does not take, a type the package does not spell once, CR11-G19). A row of the run is
 `core` when every function of the program is the evaluator's; the variables' initializers are counted beside.
+(Since §28.9, A1 of 2026-12-22: generic functions and their instances are the evaluator's too; since §28.11, the package
+variables' initializers.)
 
 ### 28.2 The run (`bin/core-kernel go --run`) and the verdicts (CR11-G22)
 
@@ -18135,6 +18278,246 @@ chain. What changed against the text above:
   (no key added, none refused), and the chain's escaped quotes elsewhere in managed.edn stay.
 - **bin/core-kernel.** Both sides' verbs and help kept (`go --run`, `go-run-sample` beside `python --run`,
   `python-run-sample`, `haskell-sample`, `haskell`), the no-verb list their union, and `-h` printing the whole header again.
+
+### 28.9 As built: generic functions on the evaluator (A1 of the open list, 2026-12-22, branch core-go-generics-1222)
+
+From 685f11276. CR11-G21 (a) left a generic function's body and its instances goi's, its type arguments in the surface alone:
+100 of the 127 refused rows of §28.3's run. Now:
+
+- **The lowering writes the type arguments** (`arbace.kernel.go`'s `targs-attrs`): a call of a generic function `core.call
+  {:callee F :targs [T ...]}`, an instantiation `core.fn-ref {:go :inst :fn F :targs [...]}` (F the instantiated
+  function's name, which the unit did not hold), a generic function as a value of a typed target `core.fn-ref {:fn F :targs
+  [...]}`, a generic method's own `core.call {:method M :targs [...]}`; each T the checker's type argument (written or
+  inferred) by its Go spelling (types.TypeString, as `:type`). Inside a generic body a type argument may be the body's own
+  type parameter ("T"). An untyped constant at a type parameter's type (`Sum(xs) * 2`, its `2` of type T, not constant in
+  the body) now gets its `:val` at its value's kind (CR11-G18 (a)'s rule, the type the instance's).
+- **The evaluator takes the instances** (`arbace.kernel.corego`): a call or a value of a generic function is the checker's
+  instantiated node (the function by name, its `:targs` by spelling, its signature substituted), and goi's builder makes the
+  instance's cell of it as of its own (instance-cell, one per type-argument list). goi's `build-instance` is held as
+  `build-func` is (CR11-G17 (a)): an instance's body is the evaluator's tree of the generic declaration (its `core.func`
+  compiled once, its spellings resolved through the declaration's own type parameters first, then its checked tree's types
+  and selections, then the package's), instantiated by goi's `inst-tree` for the type arguments goi's instance carries (the
+  type parameters substituted, a method selected on a type parameter resolved for the type argument, a constant at a type
+  parameter's type represented at the argument's, unsafe's sizes made constant), then built by goi's builder. A spelling
+  naming another declaration's type parameter (a generic callee's `T` beside the body's own) is left out of the body's tables.
+  A value of a type parameter's type assigned to an interface (`v, ok = <-ch` into `any`) is converted as a
+  non-interface's (by CR11-G25 (a) in this commit; by the unit's `obj.box {:ifaces}` since §28.10).
+- **The log**: `core NAME LINE` once for a generic function whose instances are the evaluator's; `goi NAME LINE CLASS WHY`
+  once when its body is refused (the class of the operation, or `build`); a call of no `:targs` is class `targs`; a generic
+  function no instance was built of has its body compiled all the same (`core NAME LINE uninstantiated`, or the class); an
+  instance goi built without asking the evaluator is `goi NAME LINE generic` (the hook's own check).
+
+**DECISION CR11-G26: how a generic instance's type arguments reach the evaluator.** Not ruled: built on (b).
+- (a) From goi's instances alone: the evaluator's generic body instantiated when goi builds an instance (its type arguments
+  goi's), and a call of a generic function from the evaluator's code given its type arguments by the caller's checked tree
+  (goi's inference), matched by the call's line and callee. No unit changes; but what a call instantiates is then read from
+  the checker's tree beside the unit, by position, against §28.1's rule that the operations say what runs.
+- (b) **From the lowering: `:targs` on the call or instantiation (the checker's type arguments by spelling, as `:type`);
+  the evaluator names the instance from the unit, goi's machine makes and caches the instance (instance-cell) and asks the
+  evaluator for its body, which the evaluator compiles once from the generic `core.func` and goi's `inst-tree` instantiates.**
+  The unit says which instance runs; the body is one core function per generic declaration (Go's own model, gc's shapes
+  aside); slice 1's units gain `:targs` where they call a generic function.
+- (c) Monomorphized by the lowering: one `core.func` per instance, the types substituted in the unit. The unit grows by every
+  instance, the lowering repeats goi's instantiation (inst-tree's method resolution, constants' representation, local
+  types' copies), and the round trip's lift must fold the copies back into one declaration.
+- *Recommended: (b).* The control: a unit's `:targs` changed (`Sum[float64]` given `["int"]`) runs the other instance
+  (go-generic-controls.txt's generic-instance-targs: the evaluator's run then panics where goi's passes); a call with its
+  `:targs` dropped is refused by name, class `targs`.
+
+**CR11-G25 (b)** (the lowering writing `obj.box` per value of several values): §28.10.
+
+**The fixture** (failing first): test/core/kernel/go_generic_sample (a constraint's arithmetic, two type parameters and a
+function argument, an instantiation as a value, a generic type's pointer methods, a type parameter's method through its
+constraint, a generic function calling another with its own T, a constant at T, a comma-ok receive of T into `any`), its forms
+read by the native reader (mode `:full`, as go_run_sample's), on the evaluator and on goi in `bin/core-kernel go-run-sample`:
+9 functions on the evaluator, the output goi's. At 685f11276 its run logs `goi main 56 generic ... a call of the generic
+function Sum` and every generic body `goi ... generic`. Its controls (test/core/kernel/go-generic-controls.txt): Twice's
+constant at T made 3 (`9°C`), Join's separator `;`, `Sum[float64]`'s `:targs` made `["int"]` (status 2), and Twice's call
+of Sum with no `:targs` (refused by name, `targs`, logged once). The mutants of the rule, each caught: the lowering's `:targs`
+dropped (the controls' texts gone, Twice refused); the `build-instance` hook removed (the bodies goi's, logged `generic`); the
+constant at T given no `:val` (Twice refused, `const`); the type parameter's value into an interface left unconverted (First
+refused, `build`: a :I node where a :R is wanted).
+
+**What stays goi's** after this slice (the 100 rows' probe on this host, the evaluator's side alone, before the run): a
+generic method's own instantiation as a value (`x.m[int]`, go1.27's generic methods: `:inst` of no `:fn`), a local generic
+type inside a generic body (issue72063, its spelling unresolved: `build`), an index into a type parameter of no core type
+(`[]int | [5]int`: `type`), a method expression (`fn-ref`, A4's class), unsafe's Sizeof and Offsetof of a type parameter's
+value (`prim`, A4's class), and the three programs the lowering refuses (`make` or a composite literal of a type parameter's
+type). §28.11 takes the method expressions, unsafe's builtins, the core types (`make`, literals, ranges, indexes) and
+issue49659b's index; what is left after its run is listed there.
+
+### 28.10 As built: CR11-G25 (b), the conversions written by the lowering (2026-12-22, branch core-go-generics-1222)
+
+CR11-G25 recommended (b) "when slice 1's lowering is next changed"; §28.9 changes it, so (b) is carried here.
+
+- **The lowering** (`arbace.kernel.go`'s `value-ifaces`): an operation of several values (a call's results, a comma-ok
+  receive, map index or assertion) whose values the checker converts to interfaces (its convert-iface of each `:result`, of
+  the comma-ok value and of its ok) is followed by one `obj.box` of them all, `{:ifaces [T-or-nil ...] :implicit true}`, each
+  value converted to its T (nil: left as it is), its results the values the assignment, the return or the binding takes; a
+  call of several results passed as the arguments of another (`fmt.Println(two())`, one value in the unit) is boxed the same
+  way, `obj.box [TUPLE] {:ifaces [...]}`, which replaces the single `:iface` such a box had (every result converted to one
+  interface, the format string of `fmt.Sprintf(fmter())` among them). The lift reads it as the operand's form (`(core.go/arg
+  0)`, its later values seconds of the first), so the round trip holds (the box sample: pass).
+- **The evaluator** (`arbace.kernel.corego`) converts what an `obj.box {:ifaces}` says and nothing else: where a return, an
+  assignment of several values or a call's argument meets an interface target with a value of a non-interface type (a type
+  parameter's included) the unit did not box, the function is refused, class `implicit` (CR11-G25 (a)'s conversion is no
+  longer made there). One case keeps (a): a select's receive assigned to interface targets (`case i, ok = <-ch`), whose
+  values come from the select's runtime call, no operation of the unit's to box.
+- **The fixture** (failing first): test/core/kernel/go_box_sample (a call's two results printed, passed to `fmt.Sprint`,
+  assigned to two `any`, returned as `(fmt.Stringer, any)`; a comma-ok receive, map index and assertion into interfaces),
+  on the evaluator and on goi in `bin/core-kernel go-run-sample`, and its controls (test/core/kernel/go-box-controls.txt):
+  pair's box emptied (refused by name, `implicit`, logged once), main's box of two()'s results passed to Println emptied
+  (the same), pair's box's operands swapped (its output differs). At e60fa93bd (§28.9) the lowering writes no `:ifaces`
+  (the controls' texts are not in the unit) and the evaluator converts the values itself. The mutants, each caught: the
+  lowering's `value-ifaces` giving nil (the three controls' texts gone); the evaluator converting an unboxed value again (both
+  refused-* controls then on the evaluator); `:ifaces` read but not converted (the sample refused, `implicit`).
+- No new operation, no new dialect version: `obj.box` and its `:implicit` are core 9's; `:ifaces` is an attribute of the
+  Go crop's, as `:targs` (§28.9). The tables' docs (test/core/managed.edn) are left as they are (a doc change moves core's
+  SHA, the boundary units' keys with it): main adds the two attributes to `obj.box`'s, `core.call`'s and `core.fn-ref`'s docs
+  at its second pass, with core's next version, if it wants them there.
+
+### 28.11 As built: Go's smaller refusal classes (A4 of the open list, 2026-12-22, branch core-go-generics-1222)
+
+§28.3's run refused, beside `generic`, `fn-ref` 7, `prim` 5, `type` 4, `shape` 2 and `range` 1, and left the package
+variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; their fixture test/core/kernel/go_more_sample
+(grown a class a commit) and its controls (test/core/kernel/go-more-controls.txt) in `bin/core-kernel go-run-sample`.
+
+- **fn-ref: a method expression `T.M`.** The lowering writes `core.fn-ref {:go :method-expr :recv T :method M}` (the
+  checker's receiver type by spelling and the method's name; a generic method's own `:targs`); the evaluator selects M on T
+  as the checker does (go/types' LookupFieldOrMethod, goi's `t/lookup`) and gives goi's builder the checker's
+  `:method-expr` node (its function of the receiver first). The 7 rows, and 6 more among §28.9's generic rows (a method
+  expression in a generic body), are the evaluator's (probe). Controls: `:method "sum"` made `"area"` (main prints `600
+  600`); a method of none (`shrink`: main refused by name, `sel`). The mutant (no `:recv`/`:method` written) fails the
+  sample (main refused, `fn-ref`) and both controls.
+
+- **prim: package unsafe's builtins.** A call of goi's runtime `unsafe/Add`, `Slice`, `SliceData`, `String`,
+  `StringData`, `Sizeof`, `Alignof` or `Offsetof` (core.fn-ref {:prim ["go" "unsafe/NAME"]}, CR11-6 (a)) is the checker's
+  builtin call of NAME (`:unsafe true`), which goi's builder takes; Sizeof, Alignof and Offsetof of a type parameter's value
+  (not constant in a generic body) are made constant in each instance by goi's inst-tree. The 5 rows and 4 of §28.9's are
+  the evaluator's (probe). Controls: unsafe.String's length 4 made 2 (`he`), unsafe.Add's offset 1 made 3 (`l`), a runtime
+  name goi has not (`unsafe/SliceDatum`: main refused by name, `prim`). The mutant (the names not mapped) fails the sample.
+
+- **type: a composite literal's type, a promoted field's key, a type parameter's element.** An elided pointer literal
+  (`[]*pt{{1, 2}}`, `[10]*T{{x}}`) now has its literal's `:type` written by the lowering (its pointer's element type; the
+  `place.cell {:addr :elided}` keeps the pointer's), as every other literal (complit, issue46725). A struct literal's key
+  naming a promoted field (go1.27: `A{a: 1, b: "foo"}`, b of an embedded B) is the checker's field of the checker's path
+  (`t/lookup`, complit2). The element of a type parameter of no core type (`[]int64 | [3]int64`) is the one every type of
+  its type set shares (issue49659b). Left: bigmap (`map[T]V` spelling local types of two blocks of one function: CR11-G19
+  (a)'s rule, a spelling two types share is refused) and typeparam/index2 (an index read of such a type parameter, which the
+  lowering makes a call of goi's runtime `index`). Controls: the promoted key `:b` made `:c` (o.b empty). The mutants (the
+  elided literal's `:type` not written, the promoted key not looked up, the shared element not taken) each fail the sample.
+
+- **range: a range over a function** (go1.23's iterators). The evaluator's range of `:range :func` has its iteration
+  values' types from the function's yield's parameters, the checker's (range-types); goi's builder takes it as it takes the
+  checker's (range4). Control: the loop's break past k 0, not 4 (`0p0`). The mutant (`:func` refused) fails the sample.
+- **shape: `(go/id "true")`** (rename, interface/convert), a package-level name spelled as a predeclared one it shadows
+  (doc/go/SPEC.md §4.4). The lowering refused it as a value; a function's, a variable's or a constant's is now a name like a
+  symbol (`go-name`: `core.func :name "true"`, `core.fn-ref :fn`, `unit.global-get :name`), the form kept for the lift; the
+  evaluator's tables index such a name by its spelling (`form-name`), and an initializer's names read it. A local one
+  stays refused where it is bound (a parameter named by go/id). Fixture: go_more_sample's `func true() int { return nil + 1
+  }` and `var nil = 41`; control: true's read of nil made late's (`63`); the mutants (the lowering refusing it: the sample
+  not lowered; the tables by the form's text: `no function true`) caught.
+
+- **The package variables' initializers (CR11-G21 (b)).** goi's `build-inits` is held: each var-init tree of the
+  program's package takes its values from the unit's `unit.go {:var true}` operation of its line (each region a value, read
+  as an expression region; goi's tree of one variable of `var a, b = 1, "two"` the region of its name's place in the
+  declaration, read from the surface as a location; a call of several values one region, the checker's one node), compiled
+  by the evaluator as a function's expressions (`boxed` targets, CR11-G25 (b)); goi keeps its initialization order, frames and
+  files. The log: `core var LINE`, or `goi var LINE var-init CLASS WHY` (goi's tree kept); a declaration of no value logs
+  nothing (nothing runs). A row is `core` as before (CR11-G21 (a)'s count): the initializers goi keeps are counted beside,
+  `var-init`. Fixture: go_more_sample's `var late = early * 2` and `var early, scaled = 31, pt{1, 2}.sum() * 10` (the order
+  goi's, the values the unit's); control: 31 made 32 (`32 64 30`); the mutants (the hook removed: the control's initializer
+  goi's; every variable given its declaration's first region: the sample's output differs) caught. go_sample's `var a, b = 1,
+  "two"` is now the evaluator's too (its run: 9 functions and 1 declaration's initializers).
+
+- **generic: a type parameter's core type in the lowering.** `make(S, n)`, a composite literal `W{V: v}`, a range and an
+  index of a type parameter whose type set shares one underlying type (its core type) are lowered as of that type (the
+  lowering's `core-kind`, `range-kind`), where they were refused (`generic`) or made a call of goi's runtime; the evaluator
+  reads a struct literal's fields and a range's values through the core type (typeparam/double, absdiff2, issue48453).
+  Fixture: go_generic_sample's Double, Copy and Wrap; control: Double's `+` made `*` (`[1°C 25°C]`); the mutants (the core
+  kind not taken: the sample not lowered; the range's not taken: Double refused, `range`) caught.
+
+- **A function goi never builds** (a blank method `func (s *S) _()`, interface/fail): it was logged `generic` by the
+  RunProgram hook (every unit function goi never asked for). Now every function declaration's checked tree is kept by name
+  and line, and one goi built none of has its body compiled by the evaluator at RunProgram, `core NAME LINE unbuilt` (a
+  generic one's `uninstantiated`), or the class. Fixture: go_more_sample's `func (p pt) _()`; the mutant (generic
+  declarations' trees only) logs it `generic` and fails the sample.
+
+**The run at 14d1994b6** (2026-12-22, this host, under one take of the big-job lock, `ulimit -v` 8 GiB, GOMAXPROCS 4; the
+other slot busy, so both sides' times about twice §28.3's): `bin/core-kernel go-run-sample` 5 programs, 28 controls, 0
+failed, speed ratio 1.32 (175 s); the round trip `bin/core-kernel go --step 5 --from K`, 1,029 programs, 1,021 equal, 0
+failed, 8 refused (not-checked 7, shape 1: gcc61253's select assignment), against the record; the run `bin/core-kernel go
+--run --step 5 --from K`:
+
+| slice | programs | equal | different | timeout | refused | skipped (action, go-command) | wall | peak RSS | speed (sum) |
+|---|---|---|---|---|---|---|---|---|---|
+| `--from 0` | 343 | 212 | 0 | 0 | 2 | 129 (126, 3) | 1,605 s | 1.46 GB | 1.37 |
+| `--from 1` | 343 | 199 | 1 | 0 | 2 | 141 (136, 5) | 1,820 s | 2.31 GB | 1.31 |
+| `--from 2` | 343 | 205 | 0 | 0 | 7 | 131 (127, 4) | 1,665 s | 1.72 GB | 1.35 |
+| all three | 1029 | 616 | 1 | 0 | 11 | 401 (389, 12) | | | |
+
+Against §28.3's rows, program by program: every equal row stays equal (500); 97 generic, 7 fn-ref, 5 prim, 3 type, 2
+shape and 1 range rows are now equal, and finprofiled (§28.3's speed row) equal. Refused, 11: not-checked 6 (goi's checker),
+type 1 (bigmap, a spelling two types share), prim 1 (typeparam/index2, an index of a type parameter of no core type, goi's
+runtime `index`), generic 1 (genmeth2, a generic method's instance as a value), no-log 1 (noinit), absent 1 (issue29504's
+line 20001). **Different, 1: typeparam/nested** (§28.3: refused generic): local types declared in a generic body (F's `type
+Int int`, its `type T[B intish] struct{}`) and type arguments that are main's local types (`F[Int]`, `F[U[int]]`): the
+evaluator's instances give `T[Int]` the identity of `T[int]` (`[int int] != [main.Int int], but main.T[int] ...`) where
+goi's are distinct. A spelling the body's local types and the package's share is not refused there as CR11-G19 (a) refuses
+it elsewhere: the next fix is to refuse (class `type`) a generic body that declares a local type whose spelling another type
+of the program shares, until a spelling carries the declaration's identity. The package variables' initializers: 96 on the
+evaluator in slice 2 (`core var`), and left to goi, logged, 21 in 5 programs, 48 in 9 and 24 in 9 by slice, nearly all
+`absent`: a `var ( ... )` group's operation is at the group's line and goi's trees at each spec's (const4, convert4,
+zerodivide), which the line match misses; a few `shape` (a call of two values in a group's spec), `type`, `lit-key`. The
+match is by line alone: a program of two files whose variables share a line in both is matched by the first's line (no
+row so far differs); matching by file, line and name, and a group's specs by name, is the next step.
+
+- **typeparam/nested's cure: a generic body's local types, one per instance** (the follow-up, 2026-12-22). The
+  evaluator's tree of a generic body has no `:local-type` statement (a local type declaration is no operation of the unit's),
+  so goi's inst-tree, which makes one copy of each local named type per instance (gc's `T[A;B]`, its runtime name the
+  instance's type arguments), found none, and every instance shared the declaration's own: `T[Int]` the identity of
+  `T[int]`. The evaluator's tree now begins with the checked tree's local type declarations (`local-type-decls`, in order,
+  function literals' included; goi's builder makes each a `Nop`), so inst-tree copies them as for goi's own instances.
+  Rather than §28.11's proposed refusal: the cure makes the row equal (typeparam/nested's output goi's golden `.out`, the
+  probe). Fixture: go_generic_sample's `Local[A any]() any { type mark int; return mark(1) }`, printed `%T` for int and
+  string and compared (`main.mark[int] main.mark[string] false`); control: the compared call's `:targs ["string"]` made
+  `["int"]` (`true`); the mutant (the declarations not prepended: `true`, the sample's output differs from goi's) caught.
+
+- **The initializers by file, line and name** (the follow-up, 2026-12-22). The line match above missed a `var ( ... )`
+  group (its operation at the group's line, goi's trees at each spec's) and could not tell two files' variables of one line
+  apart. Now each unit.go {:var true} operation knows its file (the `unit.go {:file F}` that starts its file's operations,
+  by stem), and its surface is read as locations (`var-specs`): each spec of a group, each name with its line (`:name-pos`)
+  and its value's region (`(core.go/yield I)`; a call of several values every name's one region). goi's var-init tree takes
+  the operation of its variables' file that declares each of them by name at its line, `absent` or `ambiguous` else; the
+  RunProgram log names a region no tree took. Fixture: go_more_sample's second file go_more_vars.go (the forms of the two
+  files one package, read as `go_more_sample.go,go_more_vars.go`): a group (`gSecond = gFirst * 3`, `gThird, gFourth = 5,
+  "four"`) and a blank variable `var _ = note("vars")` at line 81, the line of the first file's `var _ = note("main")`.
+  Controls: main's note made `"mine"` (`[mine vars]`: the file told), gSecond's `3` made `4` (`28`: the group's spec); the
+  mutants (the file ignored: both blanks ambiguous, goi's; a group read as no specs: absent, goi's) each fail their control.
+
+- **The review's F1: a type parameter's spelling shared** (the follow-up, 2026-12-22). `ty` named the declaration's own
+  type parameter first, with no look at the body's other types: a local type `T` in a nested block of `Shadow[T any]`
+  (goi `int64 main.T[int64] 6`, the evaluator `int64 int64 6`) and a type parameter named `int` beside len's int
+  (`Count[int any]`: goi `int 2`, the evaluator `int8 2`). The own type parameter is now taken only when the function's
+  table holds no other type of its spelling (`::ambiguous` there: add-type! puts the type parameter in it too, and
+  foreign-tparam? keeps another declaration's out); else the function is refused, class `type`, as CR11-G19 (a) refuses a
+  spelling two types share. A generic method's `:targs` resolve through the same `ty`. The 100 generic rows of §28.3 lose
+  none (the probe: all on the evaluator but genmeth2 and index2, as before). A type parameter named `any`, `string` or
+  `error` that a body uses beside the predeclared type is the same case; one the package's other functions name (main
+  converting to `any`) makes the package's spelling ambiguous, and that function is refused (CR11-G19 (a)). Fixture: the
+  refusals' sample test/core/kernel/go_refuse_sample (Shadow, Count, and `Fails[error any]` beside fmt.Errorf's error),
+  whose refused.txt names the functions the evaluator must refuse and their class: go-run-sample checks exactly those are
+  goi's, the rest the evaluator's, the output goi's. The mutant (the own type parameter taken unchecked) fails it: Shadow
+  and Count on the evaluator.
+
+- **The review's F2: two blank variables of one line** (the follow-up, 2026-12-22). `var _, _ = note("a"), note("b")`
+  (and a group's two `_` specs written on one line) gave both of goi's trees the first entry of name `_` at that line:
+  goi `[a b c d] 3 4`, the evaluator `[a a c d] 3 4`. goi's tree of a package variable carries no column (pkg-obj's `:pos`
+  is the resolve mode's only), and the order of goi's trees is the initialization order, not the declaration's, so
+  neither tells two entries of one name and line apart: such a variable is now `ambiguous`, its initializer goi's, logged.
+  Fixture: go_refuse_sample's two lines (its refused.txt gains `var LINE CLASS` entries: `var 40 ambiguous`, `var 42
+  ambiguous`; go_sample_run checks the initializers goi keeps too, a region no tree took, `-`, aside); the mutant (the
+  first entry taken) fails it.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
@@ -19687,12 +20070,23 @@ edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move t
 namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
 control.ae case fails (the key the hand list's).
 
+ocaml-run's library cache (`ocaml_lib_key`, `.tmp/core-ocaml/lib`, the stdlib's units) moved onto the same helper (after-tag item
+1, CR11 open item 7, 2026-12-22): its key was a hand list (arbace/kernel/ocaml.ae, kernel.ae, string.ae, walk.ae) beside the
+host's bytes and the units' names and digests, and left out arbace/kernel/control.ae and the other files of arbace.kernel.ocaml's
+fifteen-file closure; it is now `ns_closure_key` of arbace.kernel.ocaml (the closure's files and the host's bytes) beside the units'
+names and digests. Every core driver's lowering cache is then keyed by ns-closure. The control, test/core/kernel/run-judging-test.bash's
+ocaml-lib-key, on a copy of the closure under .tmp/: the key is the digest of exactly ns_closure_files' list, an edit to
+arbace/kernel/control.ae moves it, one to arbace/kernel/haskell.ae does not; the base's key fails the first two. Not built, a
+decision for the user (CR11-O-D-key, recommended: yes, later): the check python-run and haskell-run make after a lowering (the
+namespaces it loaded, `CORE_*_LOADED`, inside the key's closure), which needs a `CORE_OCAML_LOADED` write in arbace/kernel/ocaml.ae's
+lower-list; left out here so this change stays in the shell.
+
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
 emitter takes a `unit.clojure` (§21), printed and read back, and writes the Java forms j2g takes, in the shape `arbace.c2j.emit`
 writes them. The proof is form by form against c2j's own, on the tools' host, with no j2g and no build. As built (2026-12-22): 35
-namespaces and the review's fixture, 2000 top-level forms, 1999 equal, 1 refused, none different (§33.5). In a build: §33.9 on.
+namespaces and the review's fixture, 2008 top-level forms, each equal (§33.5). In a build: §33.9 on.
 
 ### 33.1 What the core already decided, and what an emitter still decides
 
@@ -19813,6 +20207,7 @@ About 100 s on this host. Refused: one form of cr9.sample, a sorted set as a con
 | monitors, import, reflective members, reify, deftype | 1907 | 1906 | 1 | 0 |
 | setup forms | 1991 | 1990 | 1 | 0 |
 | the judge in a build's context, its holes closed (§33.4); the emitter fixed; cr9.protoarg's 9 forms | 2000 | 1999 | 1 | 0 |
+| with the calls linked and unboxed (§33.9), the judge told of levels and methods apart; eight forms more of cr9.sample | 2008 | 2008 | 0 | 0 |
 
 The controls make a unit wrong between the lowering and the emitter; each must be found, with the difference recorded for it:
 
@@ -19838,6 +20233,8 @@ And pairs of codes whose meaning differs, given to the judge alone:
 | `mutable-read` | a mutable local read before its `set!`, and after | `get \| set` |
 | `long-of-double` | `(long 1.5)`, and `1.5` | `static java.lang.Long/toString: conv \| lit` |
 | `overload-by-type` | a `char[]` printed as an Object, and as chars | `call ...println: "java.lang.Object" \| "char/1"` |
+| `captured-or-own` | a fn's captured first parameter of the fn around it, and its own | `new: param \| param` |
+| `another-methods-cast` | a method's third value and its second, the method before it casting its second | `new: v \| v` |
 
 ### 33.6 Into a build
 
@@ -19925,8 +20322,9 @@ numbers and the logs its store reads. For a source `*unit-code*` takes, the code
   objects (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
 - **Sites.** F5 and F6 as c2j's: the var, the unboxed entry's arguments and value, the longs a worker takes. A root held by a local
   is called as any value, as c2j calls it. A run with arbace.walk, zip, string and set from the core and c2j's own run link the
-  same: 17840 linked, 1730 generic, 31 to unboxed entries, 77 to workers. Before, 236 fewer: a core-made fn was in no table by its
-  FnExpr, so no call of it from elsewhere was linked.
+  same (2026-12-22): 34 sources, 2773 units, none left to c2j, 18515 sites, each of the same caller, var, number of arguments,
+  primitive signature or worker's mask. Before, a core-made fn was in no table by its FnExpr, so no call of it from elsewhere was
+  linked (F3 of the review).
 - **The store** (doc/go/BUILD.md, DH2) holds core-made units. The unit's text says it is the core's and names the digest of the
   emitter's sources (the closure of arbace.kernel.cljemit on `ARBACE_PATH`), which c2j's code key does not hold; without the switch
   no key moves. A unit the core refuses is never kept, so each build says it again.
@@ -20035,7 +20433,8 @@ A block is worked on as its expression trees: each value's operation under the o
 | `dead` | a value nothing uses, an operand kept for its effect alone, a store to a slot nothing reads, a store written over before it is read, empty branches, scopes in scopes |
 | `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s. Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
 
-The default list (`pipeline`): inline, dead, forward, fold, dead, sink, forward, fold, dead, sink.
+The first step's list: inline, dead, forward, fold, dead, sink, forward, fold, dead, sink. The second step adds `promote`, `cse` and
+`inline-untraced` (§34.9) and gives the default list its present form (§34.10).
 
 ### 34.3 The contract
 
@@ -20105,7 +20504,8 @@ checking and printing: too slow to be a default for a program with its library.
   record that holds it. *Recommended: (a) now, (b) with the next change of flat.edn.*
 - **PS2, a leaf that may trap or touches memory.** (a) **Not inlined: a fault's line names the functions called, and the inlined
   one's name would be missing**; (b) inlined with the call's location kept for the trace, which needs the evaluator's trace to
-  read it. *Recommended: (a), then (b): 8 of native-sample's calls and 44 of an AES program's are refused by the trap, more by a
+  read it. *Since §34.9 a leaf whose traps the call discharges is inlined; the rest is PS9.*
+  *Recommended: (a), then (b): 8 of native-sample's calls and 44 of an AES program's are refused by the trap, more by a
   frame in memory.*
 - **PS3, the floating exceptions' flags.** The bodies' arithmetic sets a sticky flag no definition of flat.edn declares. (a) **The
   flag is a fact of the body (`:fenv`), kept in order and never dropped**; (b) a resource `:fenv` declared in flat.edn.
@@ -20118,9 +20518,184 @@ checking and printing: too slow to be a default for a program with its library.
 - **PS6, threads.** ci may switch threads at a call. (a) **A unit that names the thread-starting native (`__clone`) has nothing
   inlined**; (b) inlining there too, the switch points not being promised. *Recommended: (a) until (b) is asked for.*
 
-Not built, by name: a frame's *memory* promoted to slots (flat.frame's locals whose address stays in loads and stores: it needs an
-argument that no other pointer reaches them which uses no undefined behaviour); common subexpressions; `scf.switch` on a constant;
+Not built, by name (frame memory to slots and common subexpressions since then: §34.9): `scf.switch` on a constant;
 inlining of a leaf with a label, a loop with a return in it, a frame or memory; loop-invariant code.
+
+### 34.9 The second step: the rules, written before the code
+
+Three passes of arbace.kernel.passes: `promote` (frame memory to slots), `cse` (a value computed once), and `inline` for leaves
+that touch memory or may trap. All three read §34.1's facts and follow control with `forward`'s own walk (one function, `flow`), so
+that a label, a loop, a `goto *` mean the same to each.
+
+**What is assumed of a frame** (PS7): the address of a byte of a running frame is had only from that activation's `flat.frame`
+operations and arithmetic on what they give. When none of it is stored, passed, returned, compared or indexed, no load, store or
+call elsewhere reaches the frame. A program that reaches it by running off another object or by a number it made up is not
+covered. Nothing else is taken from undefined behaviour: no aliasing by type, no bounds of an object inside a frame (a unit does
+not say where one object ends), no "a loop ends".
+
+**`promote`** makes a slot of a *place*, an offset of the frame with a width. It is legal when:
+
+- *P1, no address escapes*: every `flat.frame` of the function is the address (or, with constants added, part of the address) of a
+  plain load or store that stays inside the frame. One other use, an indexed one included, and the whole function is left: from an
+  address in hand any byte of the frame is a constant away.
+- *P2, one width*: every access that overlaps the place has its offset, its width and its class (integer or float; there is no
+  operation from a float's bits to an integer's). The type may differ in its sign: the slot holds what was stored, wrapped to the
+  store's type, and a load wraps it to its own. A bit-field, a wide value, a copy or a clearing of memory is not a plain access.
+- *P3, no uninitialised read*: a store of the place comes before every load of it on every path. The memory would give what an
+  earlier call left there, a slot 0. A label starts from the stores no jump can have skipped (those before the function's first
+  control), a loop's body gives its exit nothing.
+- *P4, no second entry*: a function that calls setjmp is left.
+- *P5, no other writer*: a function with a parameter in memory, with a varargs area, or that allocates on the stack is left.
+- *P6, a call's result* (`:sret [1 OFF]`; added after the first form of the pass missed it, §34.10): the callee writes it into the
+  caller's frame from OFF on, and the call's value is an address of the frame. The frame keeps its size. A place that ends at or
+  before OFF may still be a slot; one past it may not, since the unit does not say how long the result is, and a crop may give a
+  named value's place as OFF (LLVM's does). The value counts as P1's addresses do: read by a plain access at or after OFF, copied
+  by a known size (an argument by value, an aggregate returned or assigned) or dropped, it stays; used otherwise, it escapes.
+- `volatile` is not in a unit. A place that passes P1 has no other observer (a handler or a thread would need its address), so it
+  loses nothing.
+- A function none of whose operations names its frame any more has `:frame 0`, and is a leaf for `inline` if the rest allows. *Names*
+  is one predicate (`names-frame?`), P1's count and this rule both reading it.
+
+**What names a frame**, and the row that shows it kept (`passes check` reads the sizes of frame-sample.c's functions after the
+default list, `passes-sample` runs them):
+
+| what | how the unit shows it | kept by | row |
+|---|---|---|---|
+| an address of the frame | `flat.frame` | P1 | rv-escape.c |
+| a call's result in memory | `:sret` on `core.call`, `core.call-indirect` | P6 | `kept_get`, `_pass`, `_wrap`, `_drop`, `_through`, `_address`, `_before`, `_beside`, `_named`; rv-sret.c |
+| the variadic area, past the frame's end | `:variadic`; `core.va-start`, `core.va-addr` (`$vaa`) | P5 | `kept_va` |
+| a parameter by value, written by the entry | a `:params` entry that is no slot | P5 | `kept_param`; rv-memparam.c |
+| an object passed by value, read by the call | its address, a `flat.frame` | P1 | `kept_byvalue` |
+| memory below the frame | `flat.stack-alloc`, `flat.vla-*` (`$t`) | P1's count | `kept_alloca`, `kept_vla` |
+| setjmp's buffer and its second return | the buffer's address; `dc.prompt` | P1, P4 | rv-setjmp.c |
+| a nested function's use of the outer's names | their address, a `flat.frame` | P1 | `kept_nested` |
+
+The hidden result's pointer in the callee is a slot holding an address of the *caller's* frame, which P6 keeps there. Computed labels,
+`scf.switch` and the managed operations name no frame. A new operation that does must have the fact `:frame` (a hole `$base`, `$vaa`,
+`$fr` or `$t` in its body gives it) or be added to `names-frame?`.
+
+**The walk refuses what it does not know**: an operation with regions that `flow` has no case for leaves its whole command to the
+pass (counted, `not walked`), since a read or a write inside would go unseen.
+
+**`cse`** keeps the first value of an expression in a slot and reads it where the same expression comes again. It is legal when:
+
+- *E1, the expression does nothing*: its facts are reads of slots and memory, traps, flags and its frame's values. No write, no
+  call, no region, no wide value.
+- *E2, it was evaluated on every path to here*, by `flow`: an arm's values end with the arm, a label starts from nothing, a loop
+  from what neither it nor its body can change.
+- *E3, nothing it read has changed*: a write of a slot it reads ends it; a write of memory ends it when one of its loads may
+  overlap (kept only when both addresses are the same expression plus constants and the byte ranges are disjoint); a call or
+  anything unknown ends it when it loads memory or raises flags (a call may clear them).
+- *E4, a trap may be shared, never moved*: the first evaluation stays where it was; it did not trap, or the second is not reached
+  (ci never resumes after a fault). With what it read unchanged the second would not trap either.
+- A store followed by a load of the same place and type gives the load the store's value, by the same rules.
+- *Other observers*: a thread or a handler of ci runs only at a call or at a fault, so between two calls a load repeated reads the
+  same. `volatile` gives no more than that under ci. A host that lets threads run in parallel would need the unit to say it.
+
+**`inline` and traps** (PS2). A trap or a fault keeps its place among outputs, writes and other traps by construction, since the
+body stands where the call stood and `conflict?` holds it there. What an inlined trap loses is the callee's name in the fault's
+line. So:
+
+- *L1, the default*: a leaf that loads, stores or divides is inlined at a call only when each of its traps is *discharged* there: the
+  address is a parameter the body never writes, plus a constant, and the argument is an address of the caller's frame with the
+  bytes inside it; a divisor is a constant other than 0 and -1. The trace cannot change, since nothing left can trap.
+- *L2, by name only* (`inline-untraced`, not in the default list): any leaf with loads, stores and divisions. Status, output, the
+  kind of fault and its address stay; the names of inlined functions are missing from the trace.
+
+### 34.10 As built
+
+`promote`, `cse`, `inline` (version 3) and `inline-untraced`, over one walk of control (`flow`) that `forward` uses too. `forward` now
+carries an address of the frame as it does a constant, and `fold` adds constants to one, so that a pointer to a local, passed to a
+leaf that is inlined, ends as a plain access of the local, which `promote` then takes. The default list: fold, forward, dead,
+promote, inline, dead, forward, fold, dead, promote, forward, fold, dead, cse, sink, forward, fold, dead, sink.
+
+`cse` shares an expression of at least 3 operations, reads the slot the value was already stored in when there is one, and gives a
+load the value of a store before it.
+
+*Corrected after review (2026-12-22).* The first form counted only operations with the fact `:frame`, so a function whose frame held
+nothing but a call's result lost it (`:frame 0`), and the callee wrote over the caller's variables. The 69 programs below did not show
+it: the bytes were dead there. P6, the table above and the walk's refusal are the correction.
+
+The judge (`passes-sample`, 43 judged): pass2-sample.c beside the samples of §34.6, and a mutant for each rule: `promote-escape`
+(P1), `promote-width` and `promote-wrap` (P2), `promote-unset` (P3), `cse-arm` (E2), `cse-slot`, `cse-home`, `cse-store`, `cse-width`,
+`cse-call` (E3), `inline-trace` (L1); the walk's `loop-kill`, `label-keep`, `direct-only` and `closed-region` serve all three.
+The review's programs (rv-*.c) and frame-sample.c, with `promote-setjmp` (P4 and the walk's refusal), `promote-memparam` (P5), `sret-frame`,
+`result-place` and `result-address` (P6) and `cse-fenv` (E3's flags). C gives a call's result a temporary of its own, so `result-place` is
+judged on `kept_named` with its call's OFF set to the named value's (`passes run --result-at`).
+
+LIST8's programs and TORTURE62's (69 in all, each with its library), passed whole and run on the evaluator: 69 equal in status, output
+and fault line to the unit as raised. The other corpora are not run.
+
+### 34.11 Measured (2026-12-22, x86_64, a shared host, load about 30)
+
+**What each pass is worth, by level**: test/core/kernel/pass-bench.c, four loops of 2,000,000 turns, one a case; wall ms, the best of
+5, the unit's load included (about 50 on the evaluator and natively, 10 for Go). "without" is the default list less that pass.
+
+| loop | level | as raised | first step's list | default | without promote | without cse | with inline-untraced |
+|---|---|---|---|---|---|---|---|
+| `p`, a struct's fields | evaluator | 1,115 | 713 | 403 | 673 | 396 | 416 |
+| | Go | 111 | 123 | 15 | 119 | 15 | 16 |
+| | native | 131 | 112 | 82 | 126 | 79 | 67 |
+| `e`, one address computed again | evaluator | 826 | 707 | 499 | 487 | 762 | 484 |
+| | Go | 54 | 51 | 38 | 36 | 59 | 40 |
+| | native | 91 | 82 | 91 | 75 | 83 | 86 |
+| `o`, a leaf over two locals | evaluator | 1,647 | 599 | 477 | 608 | 510 | 431 |
+| | Go | 122 | 76 | 17 | 90 | 15 | 16 |
+| | native | 108 | 100 | 77 | 82 | 61 | 70 |
+| `l`, a leaf that loads | evaluator | 1,066 | 943 | 1,006 | 954 | 950 | 362 |
+| | Go | 81 | 76 | 75 | 82 | 76 | 24 |
+| | native | 99 | 86 | 90 | 93 | 94 | 76 |
+
+- **promote** pays most where the unit goes on to Go, whose compiler keeps a slot in a register and cannot do so with ci's memory:
+  8 times on `p`, 5 on `o`. On the evaluator 1.7 and 1.3 times.
+- **cse** pays on the evaluator (1.5 times on `e`) and in Go (1.5).
+- **inline-untraced** is the only one that helps `l`: about 3 times on both. It is what PS9 decides.
+- **Natively** nothing but `p` is clear of the noise, which is some 15 ms here: a slot is still memory there until a register
+  allocator, and a load costs the same from either.
+
+**On programs**, the evaluator's user time, the best of 3: compcert/fft 21.6 s to 16.7, binary-trees 0.46 to 0.32,
+long-double-load 0.27 to 0.16; LIST8 but its torture program 23.1 s to 17.8; TORTURE62 7.2 s to 6.5, most of it the units' load.
+Operations over the 69 units: 711,429 to 561,071.
+
+**On those same units promote does almost nothing: 4 places.** They are mostly musl, and what keeps its frames in memory is (counted in
+both runs of the pass, so about twice the functions): a long double parameter or a varargs area 696, an address that escapes 544, a place
+read at another width or class 416 (`union { double f; uint64_t i; }`), a read that may come first 208. The first and third are the
+dialect's to change, not the pass's: there is no wide slot, and no operation from a double's bits to an integer.
+
+**Cost**: about 7 s for 8,400 operations on stage 0 and 6 more to read, check and print, at this load; a program with its library
+30 to 100 s. That is what stands between the passes and a default.
+
+### 34.12 What a register allocator may assume (CR12-P61 (b))
+
+- A slot is read and written only by the operations whose bodies have its hole (and `core.return`'s `:slot`, PS1). It has no address, so no
+  call, load, store or thread reaches it.
+- A shared value's slot (`cse`) has one store, which comes before each of its reads on every path; a promoted place's slot is stored
+  before each read. A slot the crop made may be read first, and is then 0.
+- In a function that calls setjmp nothing here was done to its slots, and a longjmp enters it again after any call: a slot live there must
+  be in the frame at every call. Every label of a function with a `goto *` may follow any of them.
+- Control does not come back after a fault, so no slot has to be in the frame for one, except as an operation run as its evaluator step
+  reads it (arbace.kernel.native's own rule).
+- A slot is 64 bits, its value's range not recorded; frame memory that is left was refused for one of §34.9's reasons, and may be kept in a
+  register only under the same rules.
+
+### 34.13 Decisions of the second step (not ruled)
+
+- **PS7, what reaches a frame.** (a) **Only addresses that come from the activation's own `flat.frame`; one that escapes keeps the whole
+  frame in memory**; (b) by object: an address of one object does not reach another, which needs the objects' extents in the unit and takes
+  running off an object as undefined (against CRS9 (b)); (c) nothing assumed, no promotion. *Recommended: (a).* It is itself an
+  assumption about pointers made from nothing or run off another object.
+- **PS8, a frame's size after promotion.** (a) **0 when nothing names the frame**, so the function is a leaf and later frames lie elsewhere
+  on the stack: addresses printed, and what uninitialised memory holds, may differ from the raised unit's; (b) the size kept.
+  *Recommended: (a)*, as PS5.
+- **PS9, a leaf's name in a fault's line.** (a) **Kept: only discharged leaves inlined by default, `inline-untraced` by name**; (b)
+  `inline-untraced` the default, the line naming fewer functions; (c) the trace taught to read the call's location. *Recommended: (a) now,
+  (c) next*, for the 3 times of `l`.
+- **PS10, memory between calls.** `cse` takes memory to change only at the function's own writes and at calls, as ci's threads and handlers
+  run; a unit does not say `volatile`. (a) **Accepted, ci's semantics being the dialect's**; (b) a mark on volatile accesses, raised from C.
+  *Recommended: (a), (b) before any level runs threads in parallel.*
+
+Not built: a wide slot, a bit cast, a parameter in memory made a slot, a copy or clearing of a struct split into its fields (each of
+these keeps functions out of `promote`), values shared between a loop's turns, stores dropped from memory.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 

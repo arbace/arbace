@@ -9,11 +9,16 @@
   attributes, never from the surface (:form), which the evaluator reads for one thing only, a location (its :line, CR11-G15).
   The declarations the core leaves to goi in slice 1 (unit.go's items: types, constants, imports; CR11-G8 (a)) stay goi's: an
   operation's :type, a callee's, a global's or a method's name is resolved through the package goi checked (its checked
-  declarations, a table by Go's spelling, CR11-G13). A function the evaluator does not take (an operation it refuses, a
-  generic function's instance, a package variable's initializer) is goi's, logged with its class (CR11-G21).
+  declarations, a table by Go's spelling, CR11-G13). A generic function's or method's instance (goi's build-instance, also
+  held) is the evaluator's too (SPEC §28.9, CR11-G26 (b)): its generic body compiled once (its type parameters among the
+  types), instantiated per type-argument list by goi's inst-tree, a call of one naming its instance by the unit's :targs. A
+  package variable's initializer (goi's build-inits, held) is the evaluator's from its unit.go {:var true} regions (CR11-G21
+  (b), SPEC §28.11). A function or an initializer the evaluator does not take (an operation it refuses, a value an interface
+  target takes that the unit does not box: CR11-G25 (b), SPEC §28.10) is goi's, logged with its class (CR11-G21).
 
   -main ROOT NS UNIT [ARG...]: bin/goi run's program mode (arbace.go.run's -main ROOT NS ARG...) with the unit's functions on
-  the evaluator; CORE_GO_LOG, when set, gets a line a function: \"core NAME LINE\" or \"goi NAME LINE CLASS WHY\"."
+  the evaluator; CORE_GO_LOG, when set, gets a line a function: \"core NAME LINE\" or \"goi NAME LINE CLASS WHY\", and a line
+  a package variables' declaration: \"core var LINE\" or \"goi var LINE var-init CLASS WHY\"."
   (:require [arbace.string :as str]
             [arbace.kernel :as k]
             [arbace.kernel.go :as kg]
@@ -74,6 +79,10 @@
     (vector? v) (mapv dec-val v)
     :else (kg/dec-form v)))
 
+(defn- file-stem
+  "A file's name without its directory and extension (go/test/x/x1.ae and x1.go: x1), or nil."
+  [f] (when (string? f) (let [b (last (str/split f #"/"))] (str/replace b #"\.[^.]*$" ""))))
+
 (defn read-unit
   "The unit's functions: {:funcs {[NAME LINE] [OP ...]} :lang L :vars [OP ...]}, refused when the text does not read."
   [^String text]
@@ -86,7 +95,15 @@
                     ops)
           pm (when pkg (apply hash-map (drop 2 pkg)))
           lang (get-in pm [:config :lang])]
-      {:funcs (reduce (fn [m o]
+      {:var-files (let [m (IdentityHashMap.)]
+                    ;; a unit.go {:file F} starts a file's operations: each variable declaration's file (its stem)
+                    (reduce (fn [cur o]
+                              (let [at (attrs o) cur (if (and (= "unit.go" (oname o)) (string? (:file at))) (file-stem (:file at)) cur)]
+                                (when (and (= "unit.go" (oname o)) (:var at)) (.put m o cur))
+                                cur))
+                            nil ops)
+                    m)
+       :funcs (reduce (fn [m o]
                         (let [at (attrs o)]
                           (if (and (= "core.func" (oname o)) (not (:extern at)))
                             (update m [(:name at) (form-line at)] (fnil conj []) o)
@@ -103,8 +120,28 @@
 
 (defn- tstr [ty] (try (t/type-str ty) (catch Exception _ nil)))
 
+(def ^:dynamic *own-tparams* "A generic declaration's own type parameters (a set): its tables keep no type of another's." nil)
+
+(defn- foreign-tparam?
+  "Whether type ty names a type parameter not of *own-tparams* (another generic declaration's T, a generic callee's)."
+  [ty]
+  (cond
+    (nil? *own-tparams*) false
+    (not (vector? ty)) false
+    (t/tparam? ty) (not (contains? *own-tparams* ty))
+    (t/named? ty) (boolean (some foreign-tparam? (:targs (t/info ty))))
+    :else (case (nth ty 0)
+            (:pointer :slice) (foreign-tparam? (nth ty 1))
+            (:array :chan) (foreign-tparam? (nth ty 2))
+            :map (or (foreign-tparam? (nth ty 1)) (foreign-tparam? (nth ty 2)))
+            :func (boolean (or (some foreign-tparam? (nth ty 1)) (some foreign-tparam? (nth ty 2))))
+            :tuple (boolean (some foreign-tparam? (rest ty)))
+            :struct (boolean (some #(foreign-tparam? (:type %)) (nth ty 1)))
+            :interface (boolean (some #(foreign-tparam? (:type %)) (nth ty 1)))
+            false)))
+
 (defn- add-type! [^HashMap m ty]
-  (when (and (some? ty) (or (keyword? ty) (vector? ty)))
+  (when (and (some? ty) (or (keyword? ty) (vector? ty)) (not (foreign-tparam? ty)))
     (when-let [s (tstr ty)]
       (let [old (.get m s)]
         (cond
@@ -129,6 +166,10 @@
 
 (defn- mname [m] (if (e/obj? m) (e/o m :name) (:name m)))
 
+(defn- form-name
+  "A name's form's Go spelling: a symbol's, or (go/id \"true\")'s (doc/go/SPEC.md §4.4; SPEC §28.11)."
+  [f] (if (and (seq? f) (= 'go/id (first f))) (str (second f)) (str f)))
+
 (defn index-trees!
   "The package's checked trees (a check's :trees) added to the tables ix."
   [ix trees]
@@ -140,14 +181,16 @@
                 (when (nil? (.put seen x true))
                   (doseq [kk type-keys] (add-type! ts (get x kk)))
                   (run! #(add-type! ts %) (:types x))
+                  ;; an instance's type arguments (the unit's :targs, SPEC §28.9)
+                  (when (vector? (:targs x)) (run! #(add-type! ts %) (:targs x)))
                   (doseq [o (concat (:objs x) (:params x) (when (e/obj? (:obj x)) [(:obj x)]) (when (e/obj? (:var x)) [(:var x)]))]
                     (when (e/obj? o) (add-type! ts (e/o o :type))))
                   ;; another package's declared constant (its value the platform's, as goi's run reads it: CR11-G19)
                   (when (and (= :constant (:mode x)) (symbol? (:form x)) (namespace (:form x)) (:consts ix))
                     (.put ^HashMap (:consts ix) (str (:form x)) x))
                   (case (:op x)
-                    :func (when (and (nil? (:body x)) (some? (:form x))) (.put fs (str (:form x)) x))
-                    (:global :place-global) (when (some? (:form x)) (.put gs (str (:form x)) x))
+                    :func (when (and (nil? (:body x)) (some? (:form x))) (.put fs (form-name (:form x)) x))
+                    (:global :place-global) (when (some? (:form x)) (.put gs (form-name (:form x)) x))
                     (:method :iface-method) (when-let [r (:recv x)] (.put ss [(tstr (:type r)) (mname (:method x))] x))
                     nil)
                   (doseq [[kk v] x :when (not (skip-walk kk))] (walk v))
@@ -172,13 +215,25 @@
 (defn- new-ix [] {:types (HashMap.) :funcs (HashMap.) :globals (HashMap.) :sels (HashMap.) :consts (HashMap.)})
 
 (def ^:dynamic *local-types* "The types of the function's own checked tree by spelling (its local types first: CR11-G19)." nil)
+(def ^:dynamic *own-types* "A generic declaration's own type parameters by spelling (SPEC §28.9), named before the rest." nil)
+(def ^:dynamic *local-sels* "The selections of the function's own checked tree (a generic body's on its type parameters first)." nil)
 
-(defn- local-types
-  "The types the checked tree of one function names, by spelling."
+(defn- local-ix
+  "The types and selections the checked tree of one function names, by spelling: its body's, its parameters' and results',
+  and a generic function's or method's type parameters (SPEC §28.9: \"T\" is the declaration's own)."
   [tree]
-  (let [ix (assoc (new-ix) :funcs (HashMap.) :globals (HashMap.) :sels (HashMap.))]
-    (index-trees! ix [(:body tree)])
-    (:types ix)))
+  (let [ix (assoc (new-ix) :own (HashMap.)) ^HashMap ts (:types ix) o (:obj tree)]
+    ;; the declaration's own type parameters, which a spelling names first (another declaration's T beside them)
+    (when (e/obj? o)
+      (doseq [tp (concat (e/o o :rtparams) (e/o o :tparams))]
+        (add-type! (:own ix) tp)
+        (add-type! ts tp)))
+    (binding [*own-tparams* (when (e/obj? o) (not-empty (set (concat (e/o o :rtparams) (e/o o :tparams)))))]
+      (doseq [p (concat (when (map? (:recv tree)) [(:recv tree)]) (:params tree) (:results tree))
+              :let [x (if (e/obj? p) p (:obj p))] :when (e/obj? x)]
+        (add-type! ts (e/o x :type)))
+      (index-trees! ix [(:body tree)]))
+    ix))
 
 (defn- ty
   "The type of spelling s (goi's, by the function's checked tree, then the package's checked declarations), refused when
@@ -187,7 +242,13 @@
   (cond
     (nil? s) (refuse :type "an operation of no :type")
     (= s "untyped nil") :untyped-nil
-    :else (let [l (when *local-types* (.get ^HashMap *local-types* s))
+    :else (let [own (when *own-types* (.get ^HashMap *own-types* s))
+                l0 (when *local-types* (.get ^HashMap *local-types* s))
+                ;; the declaration's own type parameter, unless another type of the function shares its spelling (a local
+                ;; type T in a nested block, a type parameter named int beside len's int): CR11-G19 (a)'s refusal
+                _ (when (and own (not= own ::ambiguous) (= l0 ::ambiguous))
+                    (refuse :type "two types of the function spelled " s ": its type parameter and another"))
+                l (if (and own (not= own ::ambiguous)) own l0)
                 x (if (and l (not= l ::ambiguous)) l (.get ^HashMap (:types *ix*) s))]
             (cond (and (nil? x) (str/starts-with? s "*")) [:pointer (ty (subs s 1))]
                   (and (nil? x) (str/starts-with? s "[]")) [:slice (ty (subs s 2))]
@@ -199,12 +260,29 @@
 
 (defn- under [T] (t/under T))
 (defn- ukind [T] (let [u (under T)] (if (keyword? u) u (nth u 0))))
+(defn- tparam-elem
+  "The element type every type of type parameter T's type set shares (an index of []int64 | [5]int64: int64; a string's
+  byte), or nil."
+  [T]
+  (when (t/tparam? T)
+    (let [es (map (fn [[_ u]] (cond (t/string-type? u) :uint8
+                                    (not (vector? u)) nil
+                                    :else (case (nth u 0)
+                                            :slice (nth u 1)
+                                            (:array :map) (nth u 2)
+                                            :pointer (let [a (t/under (nth u 1))] (when (and (vector? a) (= :array (nth a 0))) (nth a 2)))
+                                            nil)))
+                  (t/typeset-pairs T))]
+      (when (and (seq es) (every? some? es) (every? #(t/same? (first es) %) es)) (first es)))))
+
 (defn- elem-of [T]
   (let [u (when T (under T))]
+    (if-let [e (tparam-elem T)]
+      e
     (case (when (vector? u) (nth u 0))
       (:slice :pointer) (nth u 1)
       (:array :chan :map) (nth u 2)
-      (refuse :type "no element type of " (if T (tstr T) "a value of no type")))))
+      (refuse :type "no element type of " (if T (tstr T) "a value of no type"))))))
 (defn- sig-of [T] (let [u (under T)] (when (and (vector? u) (= :func (nth u 0))) u)))
 
 ;;; ---------------------------------------------------------------------------------------------------------------
@@ -262,6 +340,10 @@
 
 (def ^:private builtin-names #{"len" "cap" "min" "max" "print" "println" "complex" "real" "imag" "recover" "new" "panic"
                                "append" "copy" "delete" "clear" "close" "make"})
+
+(def ^:private unsafe-builtins
+  {"unsafe/Add" "Add" "unsafe/Slice" "Slice" "unsafe/SliceData" "SliceData" "unsafe/String" "String"
+   "unsafe/StringData" "StringData" "unsafe/Sizeof" "Sizeof" "unsafe/Alignof" "Alignof" "unsafe/Offsetof" "Offsetof"})
 
 (defn- typexpr [T] {:op :type :type T :mode :typexpr})
 
@@ -355,27 +437,46 @@
         (recur (rest vs) (rest ks) (inc j) (conj acc {:index j :value (first vs)}))))))
 
 (defn- struct-lit [T vs ks line]
-  (let [u (under T) fields (nth u 1)]
+  (let [u (if (t/tparam? T) (or (t/core-type T) (under T)) (under T)) fields (nth u 1)]
     (when-not (= :struct (nth u 0)) (refuse :type "a struct literal of type " (tstr T)))
     {:op :lit :kind :struct :type T :to T :mode :value :line line
      :fields (vec (map-indexed
                     (fn [i v]
                       (let [kf (nth ks i nil)
                             j (if (keyword? kf)
-                                (or (first (keep-indexed (fn [j f] (when (= (name kf) (:name f)) j)) fields))
-                                    (refuse :type "no field " (name kf) " in " (tstr T)))
+                                (first (keep-indexed (fn [j f] (when (= (name kf) (:name f)) j)) fields))
                                 i)]
-                        {:field (nth fields j) :path [j] :value v}))
+                        (if (some? j)
+                          {:field (nth fields j) :path [j] :value v}
+                          ;; a promoted field's key (go1.27; A4, SPEC §28.11): its path through the embedded fields, the checker's
+                          (let [r (t/lookup T false (name kf) (:path b/*ctx*))]
+                            (when-not (= :field (:kind r)) (refuse :type "no field " (name kf) " in " (tstr T)))
+                            {:field (:obj r) :path (vec (:index r)) :value v}))))
                     vs))}))
 
 (defn- sel-of
-  "The checker's selection of name m on a value of type T (a method, an interface's method), by the package's table."
+  "The checker's selection of name m on a value of type T (a method, an interface's method), by the function's own table
+  (a type parameter's method its constraint's), then the package's."
   [T m]
-  (or (.get ^HashMap (:sels *ix*) [(tstr T) m])
+  (or (when *local-sels* (.get ^HashMap *local-sels* [(tstr T) m]))
+      (.get ^HashMap (:sels *ix*) [(tstr T) m])
       (refuse :sel "no selection " m " on " (tstr T) " in the package")))
 
 (defn- func-of [nm]
   (or (.get ^HashMap (:funcs *ix*) nm) (refuse :name "no function " nm " in the package")))
+
+(defn- generic? [f] (and (e/obj? (:obj f)) (seq (e/o (:obj f) :tparams))))
+
+(defn- instance-of
+  "Generic function node f (the package's, by name) as its instance for the unit's :targs (SPEC §28.9, CR11-G26 (b)): the
+  checker's instantiated node, its type arguments and its signature substituted; goi's builder makes the instance's cell of
+  it (instance-cell), and builds its body by the evaluator (core-instance). A generic function of no :targs is refused."
+  [f targs what]
+  (when-not (seq targs) (refuse :targs what " of " (e/o (:obj f) :name) ", its type parameters given no :targs"))
+  (let [o (:obj f) tps (vec (e/o o :tparams)) Ts (mapv ty targs)]
+    (when-not (= (count tps) (count Ts)) (refuse :generic "the generic function " (e/o o :name) " of " (count tps) " type parameters, " (count Ts) " :targs"))
+    (-> (select-keys f [:op :obj :form :line])
+        (assoc :op :func :mode :value :targs Ts :type (b/isubst (e/o o :type) (zipmap tps Ts))))))
 
 (defn- global-of [nm]
   (or (.get ^HashMap (:globals *ix*) nm) (refuse :name "no package variable " nm " the package uses")))
@@ -392,6 +493,9 @@
   [nm xs at line]
   (let [T (ty? (:type at)) xs (spread-tuples xs)]
     (or (when (builtin-names nm) (builtin nm (cond-> xs (:spread at) (update (dec (count xs)) assoc :spread true)) T line))
+        ;; package unsafe's builtins (A4, SPEC §28.11): goi's, by their names (Sizeof, Alignof and Offsetof of a type
+        ;; parameter's value constant in each instance, goi's inst-tree)
+        (when-let [u (unsafe-builtins nm)] (assoc (builtin u xs T line) :callee {:op :builtin :builtin u :unsafe true}))
         (cmp-or-arith nm xs T line)
         (when (and (= nm "conv") (= 1 (count xs))) {:op :conv :to T :x (xs 0) :type T :mode :value :line line})
         (refuse :prim "goi's runtime call " nm " of " (count xs) " operands"))))
@@ -423,14 +527,27 @@
 
 (def ^:dynamic *rtypes* "The result types of the function (or literal) whose body is compiled." nil)
 
-(defn- to-iface
-  "Node n converted to interface type T when T is one and n's type is not (the conversion an assignment implies, which the
-  unit leaves implicit where a call's several results are assigned or passed: the checker's convert-iface)."
+(defn- iface-wanted?
+  "Whether node n meets interface type T as a value of a non-interface type (a type parameter's value is no interface's: its
+  constraint's type set is, SPEC §28.9): the checker's convert-iface."
   [n T]
   (let [nt (:type n)]
-    (if (and T nt (not= :nil (:op n)) (not= :untyped-nil nt) (t/interface? T) (not (t/interface? nt)))
-      {:op :convert-iface :x n :to T :type T :mode :value}
-      n)))
+    (boolean (and T nt (not= :nil (:op n)) (not= :untyped-nil nt) (t/interface? T) (not (t/tparam? T))
+                  (or (t/tparam? nt) (not (t/interface? nt)))))))
+
+(defn- to-iface
+  "Node n converted to interface type T when it is wanted (a select's receive assigned to an interface, where the unit has
+  no operation of the value to box: the evaluator's own rule, CR11-G25 (a))."
+  [n T]
+  (if (iface-wanted? n T) {:op :convert-iface :x n :to T :type T :mode :value} n))
+
+(defn- boxed
+  "Node n as the value of a target of type T: the unit boxes a value an interface target takes (obj.box, CR11-G25 (b): the
+  lowering's since 2026-12-22); one it left unboxed is refused (class implicit), never converted here."
+  [n T]
+  (if (iface-wanted? n T)
+    (refuse :implicit "a value of " (tstr (:type n)) " for a target of " (tstr T) " the unit does not box")
+    n))
 
 (defn- conv-args
   "Argument nodes xs converted to the parameters of signature type F (the variadic ones to its element, unless spread)."
@@ -438,8 +555,8 @@
   (if-let [[_ ps _ variadic] (some-> F sig-of)]
     (let [nfix (if variadic (dec (count ps)) (count ps))
           et (when (and variadic (not spread?)) (elem-of (last ps)))]
-      (vec (map-indexed (fn [i x] (cond (< i nfix) (to-iface x (nth ps i))
-                                        et (to-iface x et)
+      (vec (map-indexed (fn [i x] (cond (< i nfix) (boxed x (nth ps i))
+                                        et (boxed x et)
                                         :else x))
                         xs)))
     xs))
@@ -459,12 +576,14 @@
     (cond
       (and (= nm "core.call") (:callee at))
       (let [f (func-of (:callee at))]
-        ;; a generic function's call: its instance's type arguments are not in the unit (the surface's alone): goi's
-        (when (and (e/obj? (:obj f)) (seq (e/o (:obj f) :tparams))) (refuse :generic "a call of the generic function " (:callee at)))
-        (base {:kind :static :callee f :args xs}))
+        ;; a generic function's call: its instance by the unit's :targs (SPEC §28.9)
+        (base {:kind :static :callee (if (generic? f) (instance-of f (:targs at) "a call") f) :args xs}))
       (and (= nm "core.call") (:method at))
       (let [r (first xs) s (sel-of (:type r) (:method at))]
-        (base {:kind :method :callee (assoc s :recv r :recv-adjust (:recv-adjust at)) :args (vec (rest xs))}))
+        (base {:kind :method :callee (cond-> (assoc s :recv r :recv-adjust (:recv-adjust at))
+                                       ;; a generic method's own type arguments (go1.27): the unit's
+                                       (seq (:targs at)) (assoc :targs (mapv ty (:targs at))))
+               :args (vec (rest xs))}))
       (and (= nm "obj.call") (= :interface (:dispatch at)))
       (let [r (first xs) s (sel-of (:type r) (:member at))]
         (base {:kind :iface :callee (assoc s :recv r) :args (vec (rest xs))}))
@@ -516,8 +635,18 @@
         "unit.global-get" (let [g (global-of (:name at))] (bind1 (assoc g :op :global)))
         "core.fn-ref" (cond
                         (:prim at) (bind! (first rs) {:prim (second (:prim at))})
-                        (= :inst (:go at)) (refuse :generic "a generic function's instance as a value")
-                        (:fn at) (bind1 (func-of (:fn at)))
+                        (= :inst (:go at)) (if (:fn at)
+                                             (bind1 (instance-of (func-of (:fn at)) (:targs at) "an instance"))
+                                             (refuse :generic "a generic function's instance as a value of no :fn"))
+                        (:fn at) (bind1 (let [f (func-of (:fn at))] (if (generic? f) (instance-of f (:targs at) "a value") f)))
+                        ;; a method expression T.M (A4, SPEC §28.11): the method of the unit's :recv by its :method, as the
+                        ;; checker selects it (goi's builder makes its function of the receiver first)
+                        (and (= :method-expr (:go at)) (:recv at) (:method at))
+                        (let [R (ty (:recv at))
+                              r (t/lookup R false (:method at) (:path b/*ctx*))]
+                          (when-not (and r (#{:method :iface-method} (:kind r))) (refuse :sel "no method " (:method at) " of " (:recv at)))
+                          (bind1 (cond-> {:op :method-expr :recv-type R :method (:obj r) :path (:index r) :mode :value :type (T)}
+                                   (seq (:targs at)) (assoc :targs (mapv ty (:targs at))))))
                         :else (refuse :fn-ref "a function value " (pr-str (:go at))))
         ("num.int" "num.float")
         (let [op* (:op at)]
@@ -533,10 +662,17 @@
         (let [y (region-yield ((regions o) 0))]
           (bind1 {:op :binary :go/op (if (= nm "scf.and") "and" "or") :x (x 0) :y y :type (or (ty? (:type at)) (:type y) :bool) :mode :value}))
         ("num.conv" "str.transcode") (bind1 {:op :conv :to (T) :x (x 0) :type (T) :mode :value})
-        "obj.box" (let [I (ty (:iface at))]
-                    (if-let [rs* (and (:implicit at) (tuple-results (x 0)))]
-                      ;; a call of several results passed to interface parameters (fmt.Sprint(f())): each value boxed
-                      (bind! (first rs) {:tree {:op ::tuple :nodes (mapv (fn [r] {:op :convert-iface :x r :to I :type I :mode :value}) rs*)}})
+        "obj.box" (if-let [is (:ifaces at)]
+                    ;; several values each converted to its interface, or left (nil): the unit's (CR11-G25 (b))
+                    (let [conv (fn [n T] (if T (let [I (ty T)] {:op :convert-iface :x n :to I :type I :mode :value}) n))]
+                      (if (= 1 (count vs))
+                        ;; a call of several results as one value (f(g())): its results' nodes, each converted
+                        (let [rs* (or (tuple-results (x 0)) (refuse :shape "a box of several values of no call of several results"))]
+                          (when-not (= (count rs*) (count is)) (refuse :shape "a box of " (count is) " values for " (count rs*) " results"))
+                          (bind! (first rs) {:tree {:op ::tuple :nodes (mapv conv rs* is)}}))
+                        (do (when-not (= (count vs) (count is) (count rs)) (refuse :shape "a box of " (count is) " values for " (count vs) " operands"))
+                            (doseq [[r v T] (map vector rs vs is)] (bind! r {:tree (conv (node-of v) T)})))))
+                  (let [I (ty (:iface at))]
                     (bind1 (if (:implicit at)
                              {:op :convert-iface :x (x 0) :to I :type I :mode :value}
                              {:op :conv :to I :x (x 0) :type I :mode :value}))))
@@ -786,7 +922,7 @@
                           {:op :for :cond (when ci (region-yield (rgs ci))) :post post :body (region-stmts (rgs 0)) :id (Object.) :line line})
       (:range at)
       (let [x (node-of (vs 0)) over (:range at) r (rgs 0) args (rargs r) ops (rops r)
-            XT (:type x) u (under XT)
+            XT (:type x) u (if (t/tparam? XT) (or (t/core-type XT) (under XT)) (under XT))
             ets (case over
                   :int [XT nil]
                   :slice [:int (nth u 1)]
@@ -795,6 +931,8 @@
                   :string [:int :int32]
                   :map [(nth u 1) (nth u 2)]
                   :chan [(nth u 2) nil]
+                  ;; a range over a function (go1.23): its yield's parameters (A4, SPEC §28.11)
+                  :func (let [yps (nth (under (first (nth u 1))) 1)] [(first yps) (second yps)])
                   (refuse :range "a range over " over))
             tg (filterv #(and (#{"place.cell" "place.cell-set"} (oname %)) (:range (attrs %))) ops)
             pos (fn [op] (let [src (if (= "place.cell" (oname op)) (first (oargs op)) (second (oargs op)))] (.indexOf ^java.util.List args src)))
@@ -836,7 +974,7 @@
         one (fn [s] [(cond-> s (and line (nil? (:line s))) (assoc :line line))])]
     (case nm
       "core.return" (let [xs (spread-tuples (mapv node-of vs))
-                          xs (if (= (count xs) (count *rtypes*)) (mapv to-iface xs *rtypes*) xs)]
+                          xs (if (= (count xs) (count *rtypes*)) (mapv boxed xs *rtypes*) xs)]
                       (one {:op :return :values xs :implicit (boolean (:implicit at))}))
       "place.cell-set"
       (cond
@@ -844,7 +982,7 @@
                       places (mapv place-of (take nps vs)) values (mapv node-of (drop nps vs))
                       lhs (loop [i 0 ps places acc []] (if (= i n) acc (if (bl i) (recur (inc i) ps (conj acc :blank)) (recur (inc i) (rest ps) (conj acc (first ps))))))
                       values (spread-tuples values)
-                      values (if (= (count values) (count lhs)) (mapv (fn [v l] (if (map? l) (to-iface v (:type l)) v)) values lhs) values)]
+                      values (if (= (count values) (count lhs)) (mapv (fn [v l] (if (map? l) (boxed v (:type l)) v)) values lhs) values)]
                   (one {:op :assign :lhs lhs :rhs values}))
         (and (:with at) (:imm at)) (let [p (place-of (vs 0)) op* (assign-op at)]
                                      (if (#{"+" "-"} op*)
@@ -1019,9 +1157,12 @@
         params (vec (concat (when method? [(:recv tree)]) (:params tree)))
         _ (when-not (= (count args) (count params))
             (refuse :shape "a function of " (count args) " arguments for " (count params) " parameters"))
-        named (filterv #(and (:obj %) (:name %) (not= "_" (:name %))) (:results tree))]
+        named (filterv #(and (:obj %) (:name %) (not= "_" (:name %))) (:results tree))
+        lix (local-ix tree)]
     (binding [*env* (volatile! {})
-              *local-types* (local-types tree)
+              *local-types* (:types lix)
+              *own-types* (:own lix)
+              *local-sels* (:sels lix)
               *decl-types* (decl-types tree)
               *rtypes* (mapv :type (:results tree))
               *f* (assoc (facts fop) :lang122 (lang122? lang))]
@@ -1073,12 +1214,197 @@
               (orig tree)
               (do (log! "core" nm line) code))))))))
 
+(defn- log-once!
+  "log!, a line once (a generic function's instances share its lines)."
+  [& xs]
+  (let [l (vec xs)]
+    (when-not (contains? (:logged @state) l)
+      (swap! state update :logged (fnil conj #{}) l)
+      (apply log! xs))))
+
+(defn- generic-body
+  "The evaluator's tree of generic declaration tree (its body compiled once from its core.func fop, its types its type
+  parameters), or [::refused CLASS WHY]; kept per declaration."
+  [tree fop]
+  (let [^IdentityHashMap gs (:generic @state)]
+    (or (.get gs tree)
+        (let [g (try (binding [*ix* (:ix @state)] (compile-func tree fop (:lang (:unit @state))))
+                     (catch arbace.lang.ExceptionInfo ex
+                       (if-let [c (::refuse (ex-data ex))]
+                         [::refused (name c) (str/replace (or (.getMessage ex) "") #"\s+" " ")]
+                         (throw ex))))]
+          (.put gs tree g)
+          g))))
+
+(defn- local-type-decls
+  "The local named types' declarations of a checked tree ({:op :local-type}), in order, inside function literals too."
+  [tree]
+  (let [out (java.util.ArrayList.) seen (IdentityHashMap.)]
+    (letfn [(walk [x]
+              (cond
+                (map? x) (when (nil? (.put seen x true))
+                           (if (= :local-type (:op x))
+                             (.add out x)
+                             (doseq [[k v] x :when (not (#{:form :type :obj :objs :method :tparams :underlying :refs :rmap} k))] (walk v))))
+                (vector? x) (run! walk x)
+                :else nil))]
+      (walk (:body tree)))
+    (vec out)))
+
+(defn- core-instance
+  "The code of generic function or method x's instance for targs (goi's build-instance, SPEC §28.9, CR11-G26 (b)): the
+  evaluator's tree of the generic body, instantiated by goi's inst-tree (its type parameters substituted, the selections on
+  them resolved for the type arguments), built by goi's builder; else goi's own instance, logged with the class."
+  [orig x targs nm]
+  (let [d (e/o x :decl) tree (when d (:tree @d)) fnm (e/o x :name) line (:line tree) u (:unit @state)
+        fs (get (:funcs u) [fnm line])]
+    (cond
+      (or (nil? u) (nil? tree) (not= (e/o x :pkg) (:path u))) (orig x targs nm)
+      (nil? fs) (do (log-once! "goi" fnm line "absent" "-") (orig x targs nm))
+      (> (count fs) 1) (do (swap! state update :built conj [fnm line]) (log-once! "goi" fnm line "ambiguous" (count fs)) (orig x targs nm))
+      :else
+      (let [_ (swap! state update :built conj [fnm line])
+            g (generic-body tree (first fs))]
+        (if (and (vector? g) (= ::refused (first g)))
+          (do (log-once! "goi" fnm line (nth g 1) (nth g 2)) (orig x targs nm))
+          (let [m (zipmap (vec (concat (e/o x :rtparams) (e/o x :tparams))) targs)
+                ;; the body's local named types declared first, as the checked tree declares them: inst-tree makes one of
+                ;; each per instance (gc's T[A;B]), which the evaluator's tree, of no :local-type, would share across
+                ;; instances (typeparam/nested; SPEC §28.11)
+                lts (local-type-decls tree)
+                g (if (seq lts) (update-in g [:body :stmts] #(into lts %)) g)
+                code (try (let [t (b/inst-tree g m targs)
+                                t (if (e/o x :method) (assoc t :recv-type (b/isubst (:type (:recv @d)) m)) t)]
+                            (b/build-code t nm []))
+                          (catch arbace.lang.ExceptionInfo ex
+                            (log-once! "goi" fnm line "build" (str/replace (or (.getMessage ex) "") #"\s+" " "))
+                            ::failed))]
+            (if (= ::failed code)
+              (orig x targs nm)
+              (do (log-once! "core" fnm line) code))))))))
+
+(defn- var-specs
+  "The variables a unit.go {:var true} op declares, read from its surface as locations (CR11-G15): one entry a name,
+  {:name N :line L :region I}, I the index of its value's region (a call of several values: every name's the one region;
+  no value: nil). A group's specs, (go/var [NAMES VALUES] ...), each its own names and yields."
+  [v]
+  (let [strip (fn [x] (if (and (seq? x) (= 'core.go/meta (first x))) (nth x 2) x))
+        pos-line (fn [x] (when (and (seq? x) (= 'core.go/meta (first x)))
+                           (let [m (second x)] (or (get-in m [:go/pos :name-pos 0]) (:line m)))))
+        nm (fn [y] (cond (symbol? y) (name y) (seq? y) (form-name y)))
+        yields (fn yields [x] (let [y (strip x)]
+                                (cond (and (seq? y) (= 'core.go/yield (first y))) [(second y)]
+                                      (seq? y) (vec (mapcat yields (rest y)))
+                                      (vector? y) (vec (mapcat yields y))
+                                      :else [])))
+        spec (fn [[n0 & more]]
+               (let [y0 (strip n0)
+                     names (if (and (seq? y0) (= 'values (first y0)))
+                             (mapv (fn [z] [(nm (strip z)) (pos-line z)]) (rest y0))
+                             [[(nm y0) (pos-line n0)]])
+                     ys (vec (mapcat yields more))]
+                 (map-indexed (fn [i [n l]]
+                                {:name n :line l
+                                 :region (cond (= (count ys) (count names)) (nth ys i)
+                                               (= 1 (count ys)) (first ys)
+                                               :else nil)})
+                              names)))
+        f (strip (:form (attrs v)))
+        args (when (and (seq? f) (= 'go/var (first f)))
+               ;; a group's spec may be wrapped (core.go/meta {:go/apos ...} [...])
+               (map #(let [y (strip %)] (if (vector? y) y %)) (remove string? (rest f))))]
+    (vec (cond (empty? args) []
+               (vector? (first args)) (mapcat spec (filter vector? args))
+               :else (spec args)))))
+
+(defn- compile-init
+  "The value nodes of a package variable's initializer from regions rgs of its unit.go {:var true} op v (one region a value,
+  or one region of a call of several values), for goi's var-init tree tr (its :lhs, its checked :rhs: its types), or
+  refused."
+  [tr v rgs]
+  (let []
+    (binding [*env* (volatile! {})
+              *local-types* (:types (local-ix {:body (:rhs tr)}))
+              *own-types* nil *local-sels* nil *decl-types* nil *rtypes* nil
+              *f* (assoc (facts v) :lang122 (lang122? (:lang (:unit @state))))]
+      (let [xs (mapv region-yield rgs)
+            lhs (:lhs tr)
+            xs (spread-tuples xs)]
+        (when-not (or (= (count xs) (count lhs)) (and (= 1 (count rgs)) (= 1 (count (:rhs tr)))))
+          (refuse :shape "an initializer of " (count rgs) " values for " (count lhs) " variables"))
+        (if (and (= 1 (count rgs)) (> (count lhs) 1))
+          ;; a call of several values: the checker's one node, its results the variables'
+          [(let [c (region-yield (first rgs))] (if (= ::tuple (:op c)) (refuse :shape "a boxed initializer of several values") c))]
+          (mapv (fn [x o] (boxed x (e/o o :type))) xs lhs))))))
+
+(defn- init-regions
+  "The unit's regions of goi's var-init tree tr: [op [region ...]] of the unit.go {:var true} op of tr's file whose surface
+  declares each of tr's variables by its name at its line (var-specs), or a keyword why not: :absent, :ambiguous."
+  [u tr]
+  (let [xs (:lhs tr)
+        stem (file-stem (some-> (first xs) (e/o :file)))
+        ^IdentityHashMap vf (:var-files u)
+        cands (for [v (:vars u)
+                    :let [fv (.get vf v)]
+                    :when (or (nil? stem) (nil? fv) (= stem fv))
+                    :let [sp (var-specs v)
+                          ;; each variable's entries of its name at its line: two (var _, _ = ... on one line) are ambiguous, goi's
+                          ;; tree saying no column
+                          hits (mapv (fn [x] (let [es (filter #(and (= (:name %) (e/o x :name)) (= (:line %) (e/o x :line))) sp)]
+                                               (if (next es) ::ambiguous (first es))))
+                                     xs)]
+                    :when (every? some? hits)]
+                [v hits])]
+    (cond
+      (empty? cands) :absent
+      (next cands) :ambiguous
+      (some #(= ::ambiguous %) (second (first cands))) :ambiguous
+      :else
+      (let [[v hits] (first cands) rgs (regions v) is (distinct (map :region hits))]
+        (if (some nil? is)
+          :absent
+          [v (mapv #(nth rgs %) is)])))))
+
+(defn- core-inits
+  "goi's var-init trees inits (its build-inits'), each of the program's package with its value compiled by the evaluator from
+  the regions of the unit's unit.go {:var true} op that declares its variables, by file, name and line (CR11-G21 (b), SPEC
+  §28.11): logged core var LINE, or goi's tree kept, logged goi var LINE var-init CLASS."
+  [inits]
+  (let [u (:unit @state)]
+    (vec (for [tr inits]
+           (let [x (first (:lhs tr)) line (or (:line tr) (some-> x (e/o :line)))]
+             (if (or (nil? u) (not (e/obj? x)) (not= (e/o x :pkg) (:path u)) (not (contains? tr :rhs)))
+               tr
+               (let [hit (init-regions u tr)]
+                 (if (keyword? hit)
+                   (do (log-once! "goi" "var" line "var-init" (name hit)) tr)
+                   (let [[v rgs] hit
+                         _ (swap! state update :inits (fnil into #{}) (map (fn [rg] [v rg]) rgs))
+                         r (try (binding [*ix* (:ix @state)] (compile-init tr v rgs))
+                                (catch arbace.lang.ExceptionInfo ex
+                                  (if-let [c (::refuse (ex-data ex))]
+                                    (do (log-once! "goi" "var" line "var-init" (name c) (str/replace (or (.getMessage ex) "") #"\s+" " ")) nil)
+                                    (throw ex))))]
+                     (if r
+                       (do (log-once! "core" "var" line) (assoc tr :rhs r))
+                       tr))))))))))
+
+(defn- unused-generic!
+  "A function or method of the unit goi built none of (none runs): a generic one no instance was built of, a blank one
+  (func (s *S) _()); its body compiled by the evaluator all the same, logged core (with WHY: uninstantiated, unbuilt) or
+  goi's class."
+  [fnm line tree fop why]
+  (let [g (generic-body tree fop)]
+    (if (and (vector? g) (= ::refused (first g)))
+      (log-once! "goi" fnm line (nth g 1) (nth g 2))
+      (log-once! "core" fnm line why))))
+
 (defn -main [& args]
   (let [[root ns-name unit & more] args
         lp (System/getenv "CORE_GO_LOG")
         u (try (read-unit (slurp unit))
                (catch arbace.lang.ExceptionInfo ex (binding [*out* *err*] (println "corego:" (.getMessage ex))) nil))]
-    (reset! state {:unit u :ix (new-ix) :built #{}
+    (reset! state {:unit u :ix (new-ix) :built #{} :inits #{} :generic (IdentityHashMap.)
                    :log (when (and lp (not= "" lp)) (java.io.FileWriter. ^String lp true))})
     (when-not u (log! "goi" "*" 0 "unit" "the unit does not read"))
     ;; each package goi defines: its checked trees in the tables
@@ -1086,16 +1412,42 @@
     (alter-var-root #'repl/define! (fn [f] (fn [st r o]
                                              (when (= (:path u) (some #(when (e/obj? (:obj %)) (e/o (:obj %) :pkg)) (:trees r)))
                                                (index-trees! (:ix @state) (:trees r))
+                                               ;; the functions' declarations' trees by name and line (a generic one's: an instance's body,
+                                               ;; SPEC §28.9; one goi never builds, a blank method: its body checked at RunProgram)
+                                               (doseq [t (:trees r) :let [o (:obj t)]
+                                                       :when (and (map? t) (e/obj? o) (contains? t :body) (= :func (e/o o :kind)))]
+                                                 (swap! state assoc-in [:decl-trees [(e/o o :name) (:line t)]] t))
+                                               (doseq [t (:trees r) :let [o (:obj t)]
+                                                       :when (and (map? t) (e/obj? o) (or (seq (e/o o :tparams)) (seq (e/o o :rtparams))))]
+                                                 ;; a generic function named only in an instantiation (Map[int, string]) by its declaration
+                                                 (when-not (e/o o :method)
+                                                   (.putIfAbsent ^HashMap (:funcs (:ix @state)) (e/o o :name)
+                                                                 {:op :func :obj o :type (e/o o :type) :mode :value})))
                                                (index-decls! (:ix @state) (:decl-infos r)))
                                              (f st r o))))
     (alter-var-root #'b/build-func (fn [f] (fn [tree] (core-build f tree))))
+    ;; each instance of a generic function or method goi builds: its body the evaluator's (SPEC §28.9)
+    (alter-var-root #'b/build-instance (fn [f] (fn [x targs nm] (core-instance f x targs nm))))
+    ;; the package variables' initializers: their values the evaluator's (CR11-G21 (b), SPEC §28.11)
+    (alter-var-root #'b/build-inits (fn [f] (fn [inits cell-of] (f (core-inits inits) cell-of))))
     ;; goi's liveness plan made of the evaluator's tree as of goi's (CR11-G20 (b)): the plan reads the objects' identities,
     ;; which the tree keeps (a tree it cannot read has no plan, goi's own rule)
     ;; before the program runs: the unit's functions goi built none of (a generic function's, its instances goi's)
     (alter-var-root #'b/op (fn [f] (fn [nm & xs]
                                      (when (= nm "RunProgram")
-                                       (doseq [[[fnm line] _] (:funcs u) :when (not (contains? (:built @state) [fnm line]))]
-                                         (log! "goi" fnm line "generic" "a generic function's or method's body: its instances goi's"))
-                                       (doseq [v (:vars u)] (log! "goi" "var" (form-line (attrs v)) "var-init" "-")))
+                                       (doseq [[[fnm line] fs] (:funcs u) :when (not (contains? (:built @state) [fnm line]))]
+                                         (if-let [t (and (= 1 (count fs)) (get-in @state [:decl-trees [fnm line]]))]
+                                           (if (some (fn [k] (let [x (first k)] (and (= fnm (e/o x :name)) (= (:path u) (e/o x :pkg))
+                                                                                       (identical? t (some-> (e/o x :decl) deref :tree)))))
+                                                     (keys b/instances))
+                                             ;; an instance goi built itself, never asking the evaluator
+                                             (log! "goi" fnm line "generic" "an instance goi built of its own checked tree")
+                                             (unused-generic! fnm line t (first fs)
+                                                              (if (or (seq (e/o (:obj t) :tparams)) (seq (e/o (:obj t) :rtparams))) "uninstantiated" "unbuilt")))
+                                           (log! "goi" fnm line "generic" "a generic function's or method's body goi built no instance of")))
+                                       ;; an initializer goi built none of (no var-init tree asked: a variable of no value is none)
+                                       (doseq [v (:vars u) :let [l (form-line (attrs v))]
+                                               :when (some #(not (contains? (:inits @state) [v %])) (regions v))]
+                                         (log! "goi" "var" l "var-init" "-")))
                                      (apply f nm xs))))
     (apply run/-main root ns-name more)))

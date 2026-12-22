@@ -33,11 +33,22 @@ object (q06), `__builtin_longjmp (jb, 1); und (1);` (q07), `__builtin_return (r)
 (1);`, b's address taken (q09), medce-1.c's case label in an `if (0)` body (q10), c23-unreachable-1.c's `unreachable ();
 und (1);` (q11), `und (1); __builtin_unreachable ();` (q12), `switch (n == n)` (q13), `switch (live (1) * 0)` (q14). gcc -O0
 drops every one but q06 and q12. So 125 dropped and 12 kept of the 137 at gnu23. Item 433 made ci follow gcc on q01 to q05,
-q07 to q09, q13 and q14 (ci kept them; doc/c/SPEC.md §7.8).
+q07 to q09, q13 and q14 (ci kept them; doc/c/SPEC.md §7.8). q15 to q19 (items 433 and 434; data/c433, byte for byte,
+the main host's run of 2026-12-22, gcc's and clang's answers alike at -O0 and -O2): a case label reviving an `if (0)` body
+(q15) and the one item 433's folded index selects (q16), a label whose address a static initializer takes reached by an unknown
+computed goto, `goto *t[0]`, beside a known one (q18), and `und (1); __builtin_longjmp (jb, 1);` (q19), each kept; and q17,
+dropped: `b: und (1);` past the returns, b's address taken in a static initializer and no computed goto in the function. So 126
+dropped and 16 kept of the 142. Item 433 made ci follow gcc on q17 too.
+
+q20 to q22 (item 442, decision 86; data/c442's q01 to q03, byte for byte, the main host's run of 2026-12-22, gcc's and clang's
+answers): a switch whose case label lies outside the controlling expression's own type, before promotion: `case 2` of a
+`_Bool` (q20), `case 300` of an `unsigned char` (q21), `case -1` of `(unsigned char) n` (q22). gcc drops each at -O0 and -O2
+(gimple.cc's preprocess_case_label_vec_for_gimple removes the label); clang 23 keeps each at -O0. So 129 dropped and 16 kept of
+the 145. Item 442 made ci follow gcc (data/c442's q04 to q07, kept by both, stay probes; q07's shape is link-134's control).
 
 `clang-23-amd64.tsv`: clang 23.1.5's answers (the main host's, 2026-12-20, data/880/clang-23-amd64.tsv and the x's), at -O0 and
 -O2, recorded beside gcc's and never followed: of the 92 it keeps 25 at -O0, and differs from gcc's -O0 on 23 (doc/c/SPEC.md §7.8
-lists them); of the x's it keeps x01 to x04 and x09 to x12 besides x06; of the y's y08 to y13, y17 and y19 (and y14 at c23); of the q's q01 to q03, q05, q10 and q12 to q14 (q08 an error).
+lists them); of the x's it keeps x01 to x04 and x09 to x12 besides x06; of the y's y08 to y13, y17 and y19 (and y14 at c23); of the q's q01 to q03, q05, q10, q12 to q16 and q18 to q22 (q08 an error).
 
 `c.judge-test/dead-code-link` (bin/ci judge-test) requires C's link (arbace.c.build's kept-refs and unresolved-fns, and since
 queue 885 kept-obj-refs for the objects) to name `und`, `ug` or `h` exactly where gcc's -O0 column says kept, at -std=gnu23 and,

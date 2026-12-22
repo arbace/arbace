@@ -614,3 +614,74 @@ was repaired first (the build's classes and events; five pairs of different mean
 emitter: 1,999 of 2,000 forms equal, one refused by name (cr9.sample's sorted set), none different (1,990 of 1,991 by the old judge). Link
 sites of functions deeper than a definition's root (F3) follow on clj-build-1222. CLJE-1 to 9 are built as recommended, not ruled. Nothing
 calls the emitter by default.
+
+## 2026-12-22 11:20 UTC: cr9b-klass-1222 lands
+
+cr9b-klass-1222 (2666b9011, doc/core/SPEC.md §24.22 to §24.25; the program unit's version 17): the classes of Java forms run by the core are
+made by its own unit (arbace.kernel.javaklass: members, enums, records, lambdas, serialization) and no longer by interp. Judged against
+interp's: 163 classes, 0 different. The non-author review (item 490) had four findings, fixed: a serializable lambda registered only when its
+site had run (its class is still made late), the judge blind to sealed lists, enum constants and that registration, a frame of the
+unit's own on a deserialization's stack, and a merge conflict. Owed: the control klass:permits and run 3 on the gate's executable (stage 0
+has no `permits`).
+
+## 2026-12-22 11:31 UTC: core-passes2-1222 lands
+
+core-passes2-1222 (283742f31, doc/core/SPEC.md §34.9 to §34.13): three more passes over the flat dialect, off by default: `promote` (a place of the
+frame that nothing else names becomes a slot), `cse`, and `inline` for leaves whose traps the call rules out. Judged by passes-sample: 43
+programs, 0 bad. The non-author review (item 492) found that a function's frame was dropped while a call still wrote its struct result
+there; one predicate now says what names a frame, for the escape count and for the size (§34.9's table, each entry with its row), and
+the review's programs and mutants are in the sample. PS7 to PS10 are built as recommended, not ruled. Owed: `flat --passes all` and `native
+--passes all` over the corpora, LIST8 and TORTURE62 with the corrected pass, arm64, a gate row.
+
+## 2026-12-22 11:38 UTC: core-run-keys-1222 lands
+
+core-run-keys-1222 (19294c4f6; after-tag items 1 and 2, CR11's open items 7 and 8; doc/core/SPEC.md §31.7): the library cache of `ocaml --run` is
+keyed by the closure of files arbace.kernel.ocaml loads, as every other core driver's (the hand list lacked arbace/kernel/control.ae);
+`ocaml --run` and `go --run` judge each row's two streams apart first, and run it merged only when a side wrote to both. The non-author
+review (item 494) had two findings, fixed: a merged run is no longer made for a timed out or refused row, and a fixture where one side
+alone writes both streams. run-judging-test at the merged head: ok. Not built, open: CR11-O-D-key (a check of the namespaces a lowering
+loaded against the key's closure, for OCaml as for Python and Haskell; recommended, later).
+
+## 2026-12-22 11:40 UTC: core-go-generics-1222 lands
+
+core-go-generics-1222 (1604637d5; doc/core/SPEC.md §28.9 to §28.11): on the core's Go evaluator now run generic functions and generic
+types' methods (one builder an instance), the conversions of several values written by the lowering (CR11-G25 (b)), method expressions,
+package unsafe's builtins, ranges over functions, composite literals of a type parameter's core type, and package variables'
+initializers (CR11-G21 (b)): about 617 of the 628 generic rows. The non-author review (item 496) found two wrong outputs, fixed: a type
+parameter's spelling won over an inner type of the same name, and two blank variables of one line took one initializer; both are now
+refused by name and their function or initializer stays goi's. A new sample, go_refuse_sample, names the functions the evaluator must
+refuse. go-run-sample on the Mac at the tip: 6 programs, 31 controls, 0 failed; run-judging-test at the merged head: ok. CR11-G26 (b) is
+built as recommended, not ruled. Owed: go-run-sample once at the merged head, and the records of `go --run`.
+
+## 2026-12-22 11:41 UTC: the C line lands: items 442, 451, 461, 478, 493 and c-complex-1222
+
+Four branches, landed as one:
+
+- c-items-433-1222 (6f2897b99, item 442), read by a non-author.
+- c-complex-1222 (db815cd46; doc/c/SPEC.md): ci's complex arithmetic as gcc 15.2's: a real operand stays real, products and quotients by
+  Annex G, a complex constant's value folded as gcc folds it (a zero's sign kept), the operands of a complex operation evaluated in gcc's
+  order, and GNU's `a ?: b` of a complex, floating or wide operand. Reviewed, the findings fixed. Open for the user: a plain scalar
+  operation's operand order (gcc's differs from ci's left to right; recommended: follow gcc, a slice of its own).
+- c-items-461-1222 (971488900): `#pragma scalar_storage_order little-endian` built, as the attribute's (429); a NaN of either operand
+  taken for f16-x87-edges.c's sum of two NaNs (451); `bin/ci check --judge --record` with no run to judge refused, nothing written (478).
+- judge-record-493-1222 (420b5a325): the same refusal in C++'s judge.
+
+bin/ci judge-test over the merged head: its 179 tests in five processes. A script of mine for the split left out bin/ci's sysroot, so
+c23-constants read the host's headers and failed; run again with bin/ci's own setup it passes, with the seven new tests and
+anon-statics-reproducible, whose list this landing updates (the folded product has one temporary, not seven): 124 assertions, 0 failed.
+The other tests passed under the host's headers, which is weaker; the whole judge-test runs once more in the gate after the core plan.
+Owed: `bin/cppi check --corpus samples`, then `--judge --record` (the record unchanged), and C's records at the final head.
+
+## 2026-12-22 11:53 UTC: cr12-merge-1222 lands, CR12's native path as one line
+
+cr12-merge-1222 (e64eb4a51; doc/core/BACKEND-PILOT.md §15 to §28): the flat core emitted as the host's own code. In one line now: the
+entry from compiled code and the store of emitted functions, static linux/amd64 executables Arbace makes alone (`native-exe`), x87 and long
+double by gcc 15.2's bytes with their flags, the units of LLVM IR, C++ and Rust run natively, and the emission made fast (P75, P76).
+Off by default: nothing emits native code unless asked. The non-author review (reports/review-cr12-merge-1222.md): ready; nothing
+memory-unsafe found, no native result different from the evaluator's over 25,600 lines of long double conversions and 1,500 rounds of
+mapping, unmapping and calls. It found three faults for a slice of their own (c-byval-1222): FE_INEXACT missing for a long double of 2^128
+or more to __int128 (low); on main before this, a struct aligned above 16 and passed by value read from the wrong place (medium);
+`__builtin_isunordered` on long doubles raising flags (low). cr12-exe-1222's own review findings (the vDSO, the arena) are being fixed on
+cr12-exe2-1222. The merge with main: bin/core-kernel's verbs; core-kernel-help-test ok; passes-sample's first 39 rows ok, then my
+time limit. CR12-P55, P57 to P73, P75 and P76 are built as recommended, not ruled. Owed: the list in reports/cr12-merge-1222.md (native-sample
+whole on both hosts, llvm-native, the corpora, go-build with c2j and j2g's run, ci-run's records).
