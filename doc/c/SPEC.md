@@ -1390,7 +1390,11 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   Its family 7 (decision 86, gcc's and clang's answer data/885z x3: `double d = __builtin_nan ("1");`'s low byte 1; 884-run's
   row): a double's payload is kept, real_nan's number in the significand's low bits under the quiet bit (`nan-payload`:
   0x7ff8000000000001); a tag with a sign or a number from 2^51 up, and `__builtin_nanf`'s and `__builtin_nanl`'s payloads,
-  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
+  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). The checker's value is that double; the builder builds every NaN builtin's call,
+  and a negation, unary plus or cast of one (`nan-builtin-tree?`, the 12-22 sweep's row 14), from its own node with the
+  payload of every format (`nan-node`), never from the checker's constant, so `static long double s = -__builtin_nanl ("0x123")`
+  keeps 0x123 and `(double)__builtin_nanl ("0x12345678")` its top bits, 0x7ff800000002468a, as real.cc folds them (control:
+  test/c/run/nanl-payload.c). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
   before), `" -017"` (f5b) and `__builtin_nanf ("7") != __builtin_nanf ("7")` (f5d) fold, `"08"` (f5c) does not. The comparison is a constant
   (`:v`) only when every part of both operands is a constant. Its family 7 (decision 86, gcc 15.2's answer data/885z f1d,
   `double d = 1.0; ... if (d + 1.0i == 2.0i)`, 5; clang keeps `nowhere`; 884-run's row): where a part is none (a part
