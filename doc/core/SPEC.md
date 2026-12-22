@@ -675,8 +675,8 @@ frame, label codes, the conversions' nodes, ci's order) are the lowering's. The 
 - **Values** follow §10.3's first rule: a value is used once, in the block that defines it, by the operation that consumes
   its form, and an operation's operands are the values last pending in its block. **The order is the form's (Q2, taken)**:
   operands left to right as the form writes them, a callee before its arguments. C leaves the order of most operands
-  unspecified (6.5p3). The definitions mark C's sequenced operations (`scf.and`, `scf.or`, `scf.select`, `scf.comma`, a call's
-  sequence point), and the lowering takes ci's order (CS31 (a): a call's arguments right to left), as the builder does.
+  unspecified (6.5p3). The definitions do not yet mark C's sequenced operations (`scf.and`, `scf.or`, `scf.select`, `scf.comma`, a call's
+  sequence point); the lowering takes ci's order (CS31 (a): a call's arguments right to left), as the builder does.
 - **Places (Q4, taken).** A declared object's place is the value its declaration defines (`place.local`, `place.param`). It
   is the one exception to single use: every reference in its scope uses it, through `place.ref`, which makes a single-use
   place of it. A file-scope object or function is named by its symbol, `(sym TU NAME)`, `TU` its translation unit's
@@ -1022,6 +1022,9 @@ holds none, so the checked mode CRS9 (b) describes has nothing to check yet. It 
 (LLVM IR's, CR5): the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it
 (Q3).
 
+*Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
+checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.
+
 ### 12.5 The compiler (slice 3, `arbace.kernel.flatc`)
 
 cf2g translates the node program's expression trees; the flat dialect holds the same trees as SSA values used once in ci's
@@ -1083,7 +1086,7 @@ The evaluator is 2.3 times ci on fft (its one long run): every value a register'
 back; its memory is the unit's operations held beside ci's loaded data. Merging the effects between two statements into one
 step took fft from 12.0 s to 10.2 s.
 
-**Not run** (the main session's, light, after the merge): `bin/core-kernel flat --record` over C's 15 run corpora. Expected: 2,280
+**Run since** (test/core/kernel/flat-results.edn: 2,279 of 2,280 equal to ci, one classed `:speed`): `bin/core-kernel flat --record` over C's 15 run corpora. Expected then: 2,280
 programs (test/c/check-linux-amd64.edn's rows of those corpora less ref-gcc15's no-build), every one equal to ci; ci as gcc's
 record for about 2,274 (the record's passes; its four fails are three compcert timeouts and lacc's union-bitfield). A run whose
 evaluator times out where ci did not (4 times the budget, the evaluator 2.3 times slower) is the one foreseeable difference.
@@ -1184,10 +1187,19 @@ package around them is cf2g's `translate-unit` over the fragment with its items 
 
 **The keys.** cf2g's sources are in the key of a library's Go, and every file of `arbace/c/` in the key of the fragments, so none is
 changed and the new namespace is the kernel's; `bin/lib/ci/` is in the javac tool's key, so `check-aot` is unchanged too and runs on a host
-that sends cf2g's verbs to the route (`bin/lib/crops/ci-route.bash`). A library's directory under the route is `flat_musl_KEY`, its key
-holding the route and the digests of `route-sources`. A program's package has no key of its own: it lives in `check --aot`'s work
-directory, whose corpora are marked with the route of their runs (`route.CORPUS`; no mark is cf2g's). A run by the other route
-removes them; `--resume` or `--judge` by the other route is refused by name; `--record` is cf2g's alone.
+that sends cf2g's verbs to the route (`bin/lib/crops/ci-route.bash`). So with the switch off no key of a product moves: a library's, a
+runtime's, the javac tool's, an executable's. The gate's step keys do move, as with any change to `bin/ci`, `bin/core-kernel` and
+`arbace/kernel/` (the review of 2026-12-22 counted 69 of 79 essential steps). A library's directory under the route is `flat_musl_KEY`, its
+key holding the route and the digests of `route-sources`. `bin/gate` drops `CI_AOT_ROUTE` and the other switches of ci and of
+core-kernel that change what is compiled or judged, so that no pass of one is stored at a key that does not say it.
+
+**The count, and whose runs they are.** The Go is cf2g's by design, so its text cannot say which compiler wrote it. The compiler counts
+what it made (`flatc/*made*`), and the route holds that against the functions and initializers of the program's own commands: `bin/ci
+aot` prints `flat route: 580 of 580 functions and 54 of 54 initializers ...` (threads.c) and refuses another number; a library unit's manifest holds its count, checked when it
+is read; `check --aot` writes each program's into `CORPUS/flat.tsv` as it compiles it, beside `nodes.tsv` and before it, and the judge
+fails a program with no line there, or with unequal numbers, before it judges anything. The same file says that the runs are the
+flat route's: it is made with them and goes with them, so no mark can outlive or precede what it marks. `--resume` and `--judge` by the
+other route are refused by name; `--record` is cf2g's alone.
 
 **What the route refuses that cf2g compiles: nothing found.** `bin/core-kernel flat-aot` compiles a program by both and compares the
 forms with their tags, no Go built, musl prebuilt by the route (so a program costs its own code, not musl's):
@@ -1197,16 +1209,20 @@ forms with their tags, no Go built, musl prebuilt by the route (so a program cos
 | 159 programs: one in 16 of the recorded passes, and every one named for atomics, `volatile` or nested functions | 159 | 0 | 181 s, 4 threads, 2.4 GB |
 | `--musl`: each of musl's units, its manifest too | 1,330 of 1,330 | 0 | 341 s, 4 threads, 4.3 GB |
 | two whole node programs of `go/arbace/clib`, bzip2 and sqlite, musl in them (by hand, `compare-program`) | 2 (1.2 and 19.4 million characters of forms) | 0 | cf2g 3 and 42 s, the route 9 and 156 s; 5.5 GB |
+| 13 LLVM IR modules of llvmi's corpora (`--crop llvm`; one in 40 of the recorded passes, the one that needs the C++ runtime left out) | 13 | 0 | 159 s, 2 threads, 2.6 GB |
 
+Forms that are the same without every function made by the compiler are the verdict `fallback`, a failure.
 A refusal, if one comes, is cf2g's kind (`aot-*`; `aot-raise`: a node the raising does not take), and the judge's as cf2g's are.
 
-**The sample** (`bin/core-kernel flat-aot-sample`, 341 s from empty caches, 2.2 GB): twelve programs of
+**The sample** (`bin/core-kernel flat-aot-sample`, 417 s with musl's forms read, on a busy host, 2.0 GB): twelve programs of
 `test/core/kernel/flat-aot-sample.list` (setjmp and longjmp; structures through `va_arg`; long double; `_Complex`; a structure returned; a
 signal; threads; atomics; a function pointer; variable length arrays; bit-fields; a switch), each cf2g's forms byte for byte, built and
 run by the route: 12 pass by `check --aot`'s own judge. `test/rust/ci/threads.c` (thread-locals) through `bin/ci aot`: 921,436 bytes of Go,
 cf2g's. Since the text is one, so is the program: the runs are both routes'. Controls, each caught: the body of `adds` made a
-subtraction (other forms); the route left out of a library's key (its directory is cf2g's, where a stale unit would be taken); the route's
-runs judged as cf2g's (refused).
+subtraction (other forms); cf2g's `translate` put in the route's place (a copy of the namespace with one line more), its text the same, which
+`check --aot --route flat` and `bin/ci aot --route flat` each fail by the count, `0 of N functions`; `kernel/flat.ae` changed with the
+route's sources left out of a library's key (the directory stays, where the key as it is moves); the route's runs judged, and resumed, as
+cf2g's (refused); and the marks over made work directories, a run stopped before its corpus's directory was there among them.
 
 **Size and speed**: compcert's aes and fft built by each route separately, the output and status of the
 two the same.
@@ -1223,27 +1239,42 @@ cf2g compiled and the kernel evaluated; of a program's whole cost (reading, chec
 
 Decisions, not ruled:
 
-- **FL12. Where the route lives.** (a) Outside `arbace/c/`, taking cf2g's layout through `pre` (built: no key moves while cf2g is the
+- **FL12. Where the route lives.** (a) Outside `arbace/c/`, taking cf2g's layout through `pre` (built: no product's key moves while cf2g is the
   default); (b) a switch inside cf2g and check-aot (plainer, and every fragment, library, javac tool and gate key moves for a route nobody
   uses yet). Recommended: (a) until the retirement, which removes the route's code.
 - **FL13. A library's units.** (a) Compiled by the route as well (built: the whole of a program's code is then the unit's, and FL9's
   comparison without prebuilt units is no longer needed for the AOT); (b) cf2g's units under the route's programs. Recommended: (a).
-- **FL14. The runs' mark.** (a) A mark a corpus beside the runs (built); (b) a work directory a route (a run by one route then says
+- **FL14. The runs' mark.** (a) The route's own file among a corpus's runs, its counts (built); (b) a work directory a route (a run by one route then says
   nothing of the other's, and both keep their disk). Recommended: (a).
 
-**The run that lands the retirement** (FL11 (a)'s corpus record, after the goal; not run). At the head that holds this section:
+**The run that lands the retirement** (FL11 (a)'s corpus record, after the goal; not run). At the head that holds this section, each by
+both routes, no Go built. The retirement removes the only comparison there is, so every crop that lowers to C and compiles by cf2g is in it:
 
-    HEAVY_MEM_GIB=6 CORE_KERNEL_THREADS=4 GOMEMLIMIT=4GiB bin/heavy-lock bin/core-kernel flat-aot
+| what | command, after `bin/heavy-lock` | memory (`HEAVY_MEM_GIB`), time |
+|---|---|---|
+| C's 15 run corpora, about 2,280 programs | `env CORE_KERNEL_THREADS=4 GOMEMLIMIT=4GiB bin/core-kernel flat-aot` | 6; about 45 min (measured: 159 programs in 181 s, 2.4 GB) |
+| musl's 1,330 units | `env CORE_KERNEL_THREADS=4 GOMEMLIMIT=4GiB bin/core-kernel flat-aot --musl` | 6; 341 s, 4.3 GB measured |
+| LLVM IR's 562 modules | `env LLVMI_THREADS=4 GOMEMLIMIT=4GiB bin/core-kernel flat-aot --crop llvm` | 6; about 20 min (measured: 13 modules in 159 s, 2.6 GB, 1.6 s of compiling each), the C++ runtime below first |
+| C++'s 15 programs | `env CPPI_THREADS=1 bin/core-kernel flat-aot --crop cpp` | 8; about 30 min, estimated: 4 MB of Go each, sqlite's 19.4 million characters of forms taking 198 s and 5.5 GB; the runtime's read (`bin/cppi runtime-ci`) before it where not at its key: 19 min, 6.4 GB as CPP-SURVEY.md records it |
+| Rust's std, compiler_builtins and the ports, 95 units | `env CORE_KERNEL_THREADS=2 GOMEMLIMIT=9GiB bin/core-kernel flat-aot --crop rust-std` | 12; about 70 min, estimated: cf2g's 1,663 s for 74 of them (RUST-EVAL-SURVEY.md) and the route's three to four times that, two threads; memory estimated from sqlite's; musl's units again in it |
+| Rust's 6 programs | `env RSI_THREADS=2 bin/core-kernel flat-aot --crop rust --corpus samples` | 8; about 60 min, estimated, nearly all of it the route's own compiling of the std units they link |
 
-C's 15 run corpora, about 2,280 programs, no Go built: about 45 minutes and 3 to 4.5 GB by the sample above (159 programs, 181 s). To
-land: exit 0, every program `the same forms by both routes`; `refused by both` only programs whose compiled row
-(test/c/check-aot-linux-amd64.edn) is a refusal today; `not built` only those whose row is one. A program that differs, or that one
-route alone refuses, is a fault of the raising or of the compiler, fixed before the retirement. Equal forms are equal programs, so
-`check --aot` is not run for it (FL8 (a)).
+Rust's two need `bin/rsi runtime-ci` at its key (2.4 to 5.5 hours in the night where it is not, GATE-DIET-SURVEY.md), so they follow a night that
+made it. C++'s and Rust's rows are estimates: neither runtime was built when this was written, and no program of either was compared.
+
+C's programs and Rust's take their libraries' units prebuilt, so the units have runs of their own; C++'s programs, and LLVM IR's that
+unwind, hold the C++ runtime's linked part themselves (`arbace.cpp.run` gives cf2g no prebuilt units), so theirs are compared whole. The verb
+runs the crop's own check on a host that hands its `compile-list` to the comparison (`arbace.kernel.flataot compare-crop`); a program compared
+ends as the refusal `aot-compared`, so the check builds nothing, and the check's verdict is not read, only the comparison's.
+
+To land: exit 0 of each, every program and unit `the same forms by both routes`; `refused by both` only programs whose compiled row
+(`test/c/check-aot-linux-amd64.edn` and its kin) is a refusal today; `not built` only those whose row is one. A difference, or a refusal by
+one route alone, is a fault of the raising or of the compiler, fixed before the retirement. Equal forms are equal programs, so `check --aot`
+is not run for it (FL8 (a)).
 
 ### 12.11 cf2g's expression cases retired (2026-12-22, branch c-flat-aot-retire-1222; lands after §12.10's corpus record)
 
-What §12.10 says of the route, its switch, its marks and its two comparing verbs is history from here: there is one way, cf2g's name on it.
+What §12.10 says of the route, its switch, its counts and its comparing verbs is history from here: there is one way, cf2g's name on it.
 `arbace.c.cf2g` keeps what is about a package: the reader, `translate` (the data text, the loader's calls, `Main`, the libraries'
 `Bind`), `translate-unit`, `compile-list`, the judge. Its functions are `arbace.kernel.flatc/compile-functions`'. `flatc/compile-unit` gives
 its operations to the same `translate`, so the package around them is written once. Every caller of cf2g (`bin/ci`, `bin/cppi`, `bin/rsi`,
@@ -1253,7 +1284,15 @@ its operations to the same `translate`, so the package around them is written on
 `bin/ci aot`, where cf2g compiled C's expressions itself. The corpora's judge is `check --aot`'s: each program's run
 against gcc's.
 
-**Checked by hand on this branch**: `flat-compile-sample` 5 judged, 0 failed; the Go of `test/core/exe/sig.nodes`, of compcert's aes and
+**The keys.** What cf2g makes is now made by four files of the kernel too: `bin/lib/crops/cf2g-kernel.txt` lists them once. The keys that
+hold cf2g's sources read it: a library's Go (`arbace.c.aotlib`), `bin/pyi-clib`'s `aot` and `exe`, `bin/pyi`'s compiled runtime and
+`ppref`; the gate's group `:cf2g-kernel` is the same list, in C's, Python's and the mlir-runner's inputs. `flat-compile-sample` holds the
+list to the kernel's namespaces the compiler loads, and `test/gate/cf2g-kernel-test.bash` the gate's group and the scripts to the list.
+Control, by hand: `adds` made a subtraction in `kernel/flat.ae` gives `bin/pyi-clib aot bzip2` another key and another program, and restored
+the first ones again; before the list the key stayed and the old program was kept. `cppi`, `rsi`, `llvmi`, `jsi`, `cgo` and `bound-build` keep
+no Go of cf2g's under a key of their own.
+
+**Checked by hand on this branch**: `flat-compile-sample` 6 judged, 0 failed; the Go of `test/core/exe/sig.nodes`, of compcert's aes and
 fft (but for the library's directory name) and of the 54 musl units prebuilt for those two, against cf2g's before the retirement: each byte
 for byte.
 
@@ -1590,7 +1629,7 @@ judge`, which now takes an already lowered `.c`): cstruct by the fragment 13 of 
 fragment unit 13 of 13 (237,831 operations, 139 s), at one thread (at two, cpp.runtime.library's 1.7 MB of C ran out of
 6 GiB), peak 6.3 GB, 8 minutes. `--linked RTLIB` links them with C++'s lowered runtime and musl instead (the main host's:
 bin/cppi runtime-ci's library, 10 to 20 minutes and 11 GiB to build). Their runs stay bin/llvmi's (its eh link with that
-runtime), counted and not run here; their direct emission stays refused (CR5-Q4's protocol is not emitted).
+runtime), counted and not run here; their direct emission stayed refused then (CR5-Q4's protocol was not emitted; it is since, §13.10, §13.13).
 
 **Decisions.** 800-wide-1, 800-f80-1, 800-vec-1 and 800-eh-1: ruled (the user, 2026-12-18), as recommended. 800-vec-2: the
 main session's ruling on the review (2026-12-18). 800-ld-1: carried (the main session, 2026-12-18): retired at the merge with
@@ -1727,7 +1766,7 @@ How they are run and judged:
 one thread): 12 `unit`, each unit judged byte for byte (62,589 operations in all; cpp.runtime.hello's 22,113 the largest, 21
 s) and each bar byte for byte against the composed path's fragment; 62 s. Beside them, at the fragment level, cstruct passed
 13 of 13 and the fragment units 13 of 13, as in §13.9. cpp.runtime.library is refused `direct/intrinsic`: `llvm.frexp` and `llvm.is.fpclass` on float, double and x86_fp80. These
-are intrinsics outside Q4 (a) that the lowering has and the emitter does not yet (820-eh-7). It stays on the composed path.
+are intrinsics outside Q4 (a) that the lowering has and the emitter does not yet (820-eh-7). It stayed on the composed path until §13.13 emitted it.
 Their runs are the main host's (`--linked`).
 
 **Nothing else moved.** Proved by the emission alone (`emit-module` over all 562 of llvmi's modules, the base's emitter loaded
@@ -2843,10 +2882,10 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 **What remains.**
 - Decimal constants that are not integer conversions stay machine: build's `dec-hex` is still private. Making it public under
   Q13's rule is a commit of `arbace/c/build.ae` alone.
-- A vector rung (LD7): lanes as a Go array, lane-wise operators, masks as integer lanes.
+- A vector rung (LD7): lanes as a Go array, lane-wise operators, masks as integer lanes (built since, CR4b-Q26).
 - Q9 (c)'s later part: musl's linked functions raised too, after which the package's vet count is below cf2g's (§14.7's first
   bar).
-- The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors, and the
+- The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors (built, CR4b-Q26), and the
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
 - The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
@@ -4339,7 +4378,7 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
 2. cgo's target-neutral functions above move into it, cgo requiring them; the judge: cgo-sample's Go packages byte for byte
    and the stratified list's rows unchanged. One commit a group (types and layout; constants; order of evaluation; control).
 3. c2r requires `arbace.kernel.cfacts` alone. Until step 1, c2r's slice 2 reads the ladder's facts through census's public
-   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's.
+   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (today it also calls cgo's `nbit-uses!` and `machine`; cfacts is not built).
 
 ### 15.8 The proof and the sample
 
@@ -5938,7 +5977,7 @@ and its build (phase 2): the format's grammar (§16.2-§16.6), the contracts (§
 (§16.8), what was measured (§16.9), the encoder (§16.10), the decisions (§16.11), the proof (§16.12) and phase 2's own choices
 (§16.13). **The user ruled CR6-D1 to CR6-D13 as recommended (2026-12-17)**; the grammar below is the ruled one, built in
 `arbace.kernel.enc` (`arbace/kernel/enc.ae`, the container) and `arbace.kernel.units` (`arbace/kernel/units.ae`, the units on
-the flat path and CR4a's). Phase 2's choices the rulings do not settle are §16.13's DECISION blocks, **not taken**: what is
+the flat path and CR4a's). Phase 2's choices the rulings do not settle are §16.13's DECISION blocks, not taken then (since ruled: P1-P10 as carried, P11 and P12 (a), the user, 2026-12-17): what is
 built carries their recommendations, marked with their names.
 
 ### 16.1 Prior art: MLIR's bytecode as the MLIR crop reads it
@@ -6590,12 +6629,11 @@ the flags are now apart (CR6-P11).
   units' text; musl's whole run about 50 minutes of one thread more than without, so about 12 minutes on 4).
 - The per-unit rebuild over a whole corpus (`bin/core-kernel units rebuild` per program, the store shared, CR6-P8 (b)): the
   share of units another program already lowered.
-- After CR6-D12: the encoder's and decoder's speed compiled, which needs a build that embeds `arbace.kernel.enc` (a gate build).
+- After CR6-D12: the encoder's and decoder's speed compiled, which needs a build that compiles `arbace.kernel.enc` (since CR10-A28 (a) no gate build embeds it; `attach build`'s program does, §17.12).
 
 ### 16.13 Phase 2's choices: decisions for the user (CR6-P1 to CR6-P10)
 
-Choices the rulings did not settle, met in phase 2. **None is taken**: what is built carries each recommendation, and changes
-with the ruling.
+Choices the rulings did not settle, met in phase 2. **Ruled since** (the user, 2026-12-17): CR6-P1 to P10 as carried, P11 and P12 (a). What is built carries each recommendation.
 
 **DECISION CR6-P1: an int in the value grammar.** Stage 0's reader gives `:line` and `:column` as `java.lang.Integer`, and the
 Go forms hold them outside a position too (`^{:line 28} @labels` read as `{:line 28 :column 5}`, a long and an int).
@@ -7952,7 +7990,7 @@ sections about 4 min.
 
 ### 17.10 Decisions the pilot adds (CR10-A10 to CR10-A13)
 
-Ruled (the user, 2026-12-17): A10 (a), built as §17.9 says; A11 and A12 as carried. A13 is open.
+Ruled (the user, 2026-12-17): A10 (a), built as §17.9 says; A11 and A12 as carried. A13 was open then; ruled (a) since (the user, 2026-12-17).
 
 **DECISION CR10-A10: a stale compiled program.** As the pilot first built it, the hello's `:key` was computed by the server
 from the checkout's files at start. For the namespaces `RT.load`'s `toolSource` reloads (`arbace/repr/`, `arbace/c/`) that is what the server runs; for
@@ -11167,7 +11205,7 @@ check`, and `cstruct-sample`) pass before and after.
 **Bounds.** The proof is the round trip (CR7-S2 (a)): nothing evaluates the managed and control dialects yet, so the dialects'
 meaning (§19.1, the move rule's soundness, a one-shot continuation's trap at run time) is stated, not yet run; that is the
 evaluator's slice. Conditions, `call-with-values` and `apply` stay calls of si's primitives (§19.6). The compiled one-shot
-route on iter.Pull is specified (§19.3), not built: no crop lowers a one-shot capture yet (CR11's OCaml and JavaScript).
+route on iter.Pull is specified (§19.3), not built (no crop lowered a one-shot capture then; JavaScript's and Python's lowerings do since, and OCaml's compiled units call oi's fibers, MC-10 (a)).
 
 #### The evaluator (CR7's second slice, 2026-12-17, branch cr7-eval-1217 from fd6bd742a, this host: arm64, light runs)
 
@@ -11562,7 +11600,7 @@ suspended continuation is a list of heap frames, never a Go stack.
 tags on the coroutines; `--one-shot heap` is the default, any other value refused (status 70). The other evaluators already
 keep a one-shot suspension on the heap or refuse it: Python's yield on the core (corepy, §26.9) is pyi's kept frame, a
 generator's frame object between resumptions, never a goroutine; OCaml's effects are refused by the lowering (class effects,
-§23.6), and when they lower they take the heap route too. No dialect's definitions changed (no version raised).
+§23.6); since they lower, the heap route is not theirs (§23.13: oi's machine has no heap frames to copy). No dialect's definitions changed (no version raised).
 
 **Before and after** (tools/oneshot's run.py, the routes `cr7-eval0` and `cr7-eval`: the probe with no `--one-shot`, built at
 90a938176 and at 6d9d0d5f7, the same units, 5 runs interleaved, the least wall with that run's CPU; memory the median of 3;
@@ -12486,6 +12524,23 @@ them after they returned).**
   program's lines that do not depend on a refusal recorded against `cross.expect`'s; the refusals have no counterpart there
   (Chez crosses C's frames unchecked), so they stay the expectation's. Designed, not built.
 - *Recommended: (a) with `cross.expect`, (c) as the user decides.* Built: (a) and the expectation.
+
+**As built: (c)** (mixed-ref-1222, 2026-12-22, amd64; the oracle tier's, by hand, no gate step): `tools/boundref/run`. The pinned
+gcc compiles `cross.c` and `cross-glue.c` (the two exports, each a call through a pointer) into a shared object (`-fno-builtin
+-Wl,-Bsymbolic`: `cross.c`'s own `malloc` and `free`); the pinned Chez evaluates `cross.scm`'s forms, unchanged, its imports
+`foreign-procedure`s, its exports `foreign-callable`s, `(primitive NAME)` the name (`cross-glue.ss`). `cross-table.ss` says for
+each line of `cross.expect` whether it is compared or why not; the record is `test/core/bound/cross.ref.{out,err,pins}` (Chez's
+whole output, the toolchains' identities, the inputs' digests, the status). Result: **10 of the 24 lines compared, all equal**
+(105, 112, 2242, 112, 30, 705, 60, `outer in`, `inner in`, 6), and the status, 255; the other 14 depend on a refusal. Not run:
+the form of `c_try` (its longjmp would pass the Scheme callback's frames: undefined there). `tools/boundref/run controls`: the
+expectation's line 1 altered, and `c_acc_add` altered in a copy of the C side, each reported.
+Findings: (1) (c)'s "Chez crosses C's frames unchecked" holds for escapes, not for re-entry: Chez refuses the last form's
+re-entry itself, `attempt to return to stale foreign context`, when the callable returns into C, so the `reentry` refusal and
+the status have a counterpart (CR8-M2's, raised later and in other words). (2) Unchecked, the drop of the lent `acc` runs and
+C reads the freed struct (`-7` where the boundary gives 1122): no fault of the expectation, ours or Chez's, a use the boundary
+exists to refuse (in C it stays defined, `free` being the world's no-op). `duo` and `trio` have no crossing between C and
+Scheme (their C sides call OCaml's `ml_apply1` and JavaScript's `js_inc`), so this glue carries nothing to them: a reference
+for them needs OCaml and a JavaScript engine joined to Chez and gcc, not built.
 
 **DECISION CR8-M8: the run in the gate.**
 - (a) **Its own step, `core-bound-cross` (`:full`)**, designed above, not added.
@@ -16138,7 +16193,7 @@ namespaces):
 4. Then check-core.edn's rows for the whole set and a class for each non-pass the twin keeps (CR9b-43).
 5. jrt's frames for the Java units' (CR9b-42), a Go change and a build.
 6. Review 776's (§24.15): p776's probes (Deep2, Deep3, DeepShape) and t04614 at `core` on the twin and on corejrt.ae
-   (`ARBACE_CORE_TWIN=off`) and at interp, and CR9b-44 when the user rules it; test/java/core-read-test.bash and
+   (`ARBACE_CORE_TWIN=off`) and at interp, and CR9b-44 (ruled (b) since, §24.20); test/java/core-read-test.bash and
    test/core/java-whole/classes-test.bash, neither a gate step yet (bin/gate-tests' list and steps.edn are the main host's).
 
 ### 24.14 Decisions phase 3 adds (CR9b-36 to CR9b-44), not taken: what is built carries the recommended option
@@ -21961,7 +22016,7 @@ built; the others' columns name what the crops' machines export today, read at t
 | `unit` | the package around the code: constants, set-up, the forms' order, the main | `Exec` a form | the unit's `Code` | `AotRegister` | `AOTRegister` |
 
 The keys are the target map's (`arbace.kernel.managedc`'s documentation lists each with its arguments); `:unwind` and a `truth`
-that is a control point are Python's and **not built**: a target that needs them has no walk for them yet.
+that is a control point are Python's and **not built**: a target that needs them has no walk for them yet (since: §32.20 gives Python `:unwind :result` in its own walk, and no test there is a control point).
 
 **The test of an entry** (the brief: "an entry only Scheme could fill is a design fault"): each row has at least two crops that
 fill it. Three needed changing to pass it. `truth` was an expression; Python's calls `__bool__`, so an entry may answer "a control
@@ -22166,7 +22221,7 @@ The pilot (base 685f11276; amd64; the host shared with other agents' runs, so th
   handler, loops, blocks, switches, boxed arithmetic, arrays, methods) is emitted whole under `:direct` and accepted by Go's
   compiler over oi; the pilot did not run it (32.12 does). What it cost: 190 lines of target, and the walk's cases Scheme does not use
   (lets by name, `and`, `switch`, loops, blocks, a Go closure, a prompt with a handler).
-- **Not built**: `:unwind :result` and a test that is a control point (Python); a loop or a block around a control point under
+- **Not built** (then; since, §32.20, Python's): `:unwind :result` and a test that is a control point (Python); a loop or a block around a control point under
   `:frames` (refused; Python and JavaScript have them, Scheme's loops are calls).
 
 ### 32.12 OCaml, the second crop
@@ -22746,7 +22801,7 @@ What a review found in the judge and, once it was repaired, in the emitter (2026
 ### 33.5 The census (`bin/core-kernel clojure-emit`, `test/core/cljemit.edn`)
 
 The namespaces are §21's but arbace.pprint, which stage 0 cannot load (its arbace.core lacks `*print-nest*`, newer than the seed).
-About 100 s on this host. Refused: one form of cr9.sample, a sorted set as a constant, which does not read back from a unit
+About 100 s on this host. Refused then (compiled since, §33.9): one form of cr9.sample, a sorted set as a constant, which does not read back from a unit
 (`lower constant`). Setup forms (`ns`, `set!`), which the evaluators leave out (CR9-16), are lowered and judged with the facts.
 
 | step | forms | equal | refused | different |
@@ -23473,6 +23528,25 @@ leaves it undefined); the address of a function that depends on a length that ch
   at run time, every lane loop's bound and every frame's size with it. (a) refuses what (b) would run (a length from an input); no
   program of the corpora does that. Built (a), its start 512 bits, the record's.
 
+### 35.11 As machine code (mlir-native-1222)
+
+The lowered programs run natively by CR12's back end (arbace.kernel.native, doc/core/BACKEND-PILOT.md) with nothing of their own:
+`mlir-flat run LIST native` emits each linked program's functions for the host's ISA and runs them against the evaluator. A
+function the emitter refuses whole runs on the evaluator, so a refusal costs speed, not a result.
+
+**The temporaries of amd64 (scf.and, scf.or).** With the register allocator off (§30's `--regs off`, the default), scf.and and
+scf.or held the temporary of their left side's test across the region of their right side, where it is dead. amd64 has six
+integer temporaries, and a native call with a long double argument takes all six: the arena's three, the value's two limbs, the
+host address of the callee's C frame. So a function with such a call on the right side of `||` or `&&` was refused whole on amd64
+("core.call: an expression too deep for the temporaries"). musl's atan2 and atan2f are such functions: `isnan(x) || isnan(y)`,
+whose macro's long double arm is a call of `__fpclassifyl`, emitted though dead for a float or a double. So is every C program of
+that shape. The left side's temporary is now released before the right side and taken again after it; with the allocator on
+(`block`, `loop`) neither held one. The control `emit --andor-hold` holds it as before. The fixture
+test/core/kernel/native-temps.{c,nodes,core,out} (`native-sample --only temps`, and inside native-sample) has such calls on the
+right side of `||` and of `&&`, nested two deep, and as a branch's condition. It is emitted for both ISAs in the three modes with
+no function refused, and run natively in each mode against the evaluator, whose run is native-temps.out's. Under the control,
+amd64 refuses its five functions.
+
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
 §20's boundary stands between a managed world and a flat one: §20.4's adapters lower an interface value to bytes and words, §20.5's
@@ -23647,7 +23721,7 @@ not the signature's, a stale lowering).
 ### 36.10 The next world: JavaScript or Python
 
 What each needs is one implementation of `corebound.Managed` in `go/arbace/coreworlds`, its side's lowering and definitions in
-`arbace.kernel.bound` (`lower-side`, `side-defs`), and a program. Read from the two machines' Go forms, not built.
+`arbace.kernel.bound` (`lower-side`, `side-defs`), and a program. Read from the two machines' Go forms, not built (JavaScript's since, §36.13 to §36.15).
 
 | | JavaScript (`go/arbace/js/rt`) | Python (`go/arbace/py`) |
 |---|---|---|
@@ -24021,13 +24095,13 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
 
 | step | command | tier (recommended) | time | memory | :mem-gib |
 |---|---|---|---|---|---|
-| core-control | `control` | :full (:essential recommended) | MEASURED: seconds; it ran with scheme-sample, check, enc and managed-sample within 16:36-16:37 UTC (684-cr7-managed-control) | ESTIMATED under 1.5 GiB | 1.5 |
-| core-scheme-sample | `scheme-sample` | :full (:essential recommended) | MEASURED: the same minute (684) | ESTIMATED under 1.5 GiB | 1.5 |
-| core-wasm-sample | `wasm-sample` | :full (:essential recommended) | MEASURED: under 2 min; it ran with wasm --step 3 (16 s) within 19:25-19:26 UTC (701-cr11-wasm-slice1) | 1.08 GB (wasm --step 3, 701) | 1.5 |
-| core-ocaml-sample | `ocaml-sample` | :full (:essential recommended) | MEASURED: under 93 s; it ran with ocaml --step 10 (87 s) within 20:23-20:25 UTC (703-cr11-ocaml-slice1) | under 1.06 GB (703) | 1.5 |
-| core-go-sample | `go-sample` | :full (:essential recommended) | MEASURED: under 2 min; it ran with check and enc within 22:35-22:36 UTC (708-cr11-go-slice1) | not measured | 2 |
-| core-python-sample | `python-sample` | :full (:essential recommended) | MEASURED: under 98 s; it ran with check, enc, python --essential (2.5 s) and python (19 s) within 22:32-22:33 UTC (710-cr11-python-slice1) | not measured | 1.5 |
-| core-js-sample | `js-sample` (jsi built at its key) | :full (:essential recommended) | MEASURED: 3 s (782-review); jsi's build ESTIMATED at about 40 s and 1 GB cold (792-cr10-attach-js) | 1 GB cold | 1.5 |
+| core-control | `control` | :essential | MEASURED: seconds; it ran with scheme-sample, check, enc and managed-sample within 16:36-16:37 UTC (684-cr7-managed-control) | ESTIMATED under 1.5 GiB | 1.5 |
+| core-scheme-sample | `scheme-sample` | :essential | MEASURED: the same minute (684) | ESTIMATED under 1.5 GiB | 1.5 |
+| core-wasm-sample | `wasm-sample` | :essential | MEASURED: under 2 min; it ran with wasm --step 3 (16 s) within 19:25-19:26 UTC (701-cr11-wasm-slice1) | 1.08 GB (wasm --step 3, 701) | 1.5 |
+| core-ocaml-sample | `ocaml-sample` | :essential | MEASURED: under 93 s; it ran with ocaml --step 10 (87 s) within 20:23-20:25 UTC (703-cr11-ocaml-slice1) | under 1.06 GB (703) | 1.5 |
+| core-go-sample | `go-sample` | :essential | MEASURED: under 2 min; it ran with check and enc within 22:35-22:36 UTC (708-cr11-go-slice1) | not measured | 2 |
+| core-python-sample | `python-sample` | :essential | MEASURED: under 98 s; it ran with check, enc, python --essential (2.5 s) and python (19 s) within 22:32-22:33 UTC (710-cr11-python-slice1) | not measured | 1.5 |
+| core-js-sample | `js-sample` (jsi built at its key) | :essential | MEASURED: 3 s (782-review); jsi's build ESTIMATED at about 40 s and 1 GB cold (792-cr10-attach-js) | 1 GB cold | 1.5 |
 | core-js | `js --essential` | :full | MEASURED: 19-20 s (782-review), 30 s (782-core-js-s1) | not measured | 2 |
 | core-wasm | `wasm`, the whole testsuite | :full | ESTIMATED about 50 s, from --step 3's 16 s (701) | 1.08 GB at --step 3 (701) | 2 |
 | core-cstruct-units-sample | `cstruct-sample --units` | :full | MEASURED: 8 s (679-cr6-encoding-unit-keys) | not measured | 2 |
@@ -24070,17 +24144,15 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
   98 s. That bounds the cold sum of the 7 steps at about 9.6 min. ESTIMATED: 2-3 min, since each is a sample of seconds in
   its report. The steps run as one chain (core-samples), and each is skipped when its key passed.
 
-### 37.2 Decisions (built as recommended, not ruled)
+### 37.2 Decisions (CS1 and CS2 ruled as recommended, the user, 2026-12-22; the others built as recommended, not ruled)
 
-**DECISION CS1: the tiers.** Every tier above is a recommendation; the user rules. The seven light samples are recommended for :essential;
-they stay :full here, so that this lands before the user rules, and their promotion is the one commit of
-core-steps-essential-1222, on top, landed when the user rules for it. Everything above a minute or two goes to :full (the night), and the C
+**DECISION CS1: the tiers.** The seven light samples go to :essential (ruled, the user, 2026-12-22). Everything above a minute or two goes to :full (the night), and the C
 corpora on the evaluator go to :weekly.
 
 **DECISION CS2: the essential core steps are plain :essential.** The other way, `:essential-when-changed`, is refused for
 them: gate.crops requires it to name the step's own crop, and these are :shared. So the claude-md step holds CLAUDE.md's
-list of the essential gate's core to the table, and CLAUDE.md must name the seven. CLAUDE.md is the user's to edit; the
-line is in the branch's report. doc/LAYOUT.md's copy of the list follows.
+list of the essential gate's core to the table, and CLAUDE.md names the seven (by the user's word, 2026-12-22). doc/LAYOUT.md's
+copy of the list follows.
 
 **DECISION CS3: the worlds in core-bound.** CR8-M20 recommends (a): one step for all the worlds, since one build serves
 them. Built so: core-bound runs `bound-sample bzip2 mixed sources cross duo trio`, naming the worlds. The review's P5 (main's
