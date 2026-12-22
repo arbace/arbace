@@ -2,7 +2,7 @@
 # needs: exe
 # c2j's units from the core (doc/core/SPEC.md §33.9; ARBACE_C2J_CORE) and the units' store (doc/go/BUILD.md): c2j over the fixtures of
 # test/c2j/units/ and test/c2j/core/ and arbace.walk alone, all of them compiled from the core but one unit it refuses. On
-# ARBACE_HOST_EXE (stage 0), about two minutes, one process at a time.
+# ARBACE_HOST_EXE (stage 0), about ten minutes on a loaded host, one process at a time.
 #   (1) the store   cold and warm, the tree the storeless one's; cold, the nodes holding the fields the key lists alone
 #                   (ARBACE_C2J_KEYED_FIELDS: a field the lowering reads and the key does not list shows); warm, every unit kept but
 #                   the one refused, which never is
@@ -14,6 +14,10 @@
 #                   the tree the edited sources' storeless one, and ARBACE_C2J_UNITS_CHECK passes the store
 #   (6) the code    the emitter edited once it is loaded: the store is not used and says so, nothing is written, the tree the
 #       that runs   storeless one (the review of DH3b, H1, for the emitter's sources)
+#   (7) the          a var called before its protocol is defined (the review of clj-build-1222, F1): no protocol's call, as in c2j's tree;
+#       analysis    after an edit that defines it again, or renames the protocol, the storeless tree
+#   (8) the closure an emitter source the plain reader refuses (F2): the store is not used and names it
+#   (9) the switch  a value that is no switch fails the run (F3); the list of the units known to be c2j's is in the builds' key (F4)
 # Not a gate step (by hand: test/c2j/core-units-test.bash); KEEP=1 keeps its directory.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -98,6 +102,41 @@ mkdir -p "$W/late/arbace/kernel"; cp "$root/arbace/kernel/cljemit.ae" "$W/late/a
 must run late "$W/late:$src" "$core" ARBACE_C2J_UNITS="$W/latestore" UNITS_TEST_EDIT="$W/late/arbace/kernel/cljemit.ae"
 same plain late && [ ! -e "$W/latestore" ] && grep -q "the store is not used: the core's emitter: arbace/kernel/cljemit.ae changed since it started" "$W/late/log" \
   && ok "(6) the emitter edited once loaded: the store is not used, nothing written, the storeless tree" || bad "(6) $(grep 'aot: units:' "$W/late/log" | head -2 | cut -c1-200)"
+
+# (7)
+fwd() { # N PROTOCOL [form]: the program N
+  mkdir -p "$W/fwd$1/arbace"
+  printf '%s\n' '(ns arbace.fwd "x")' '(declare area)' '(defn early [x] [:e (area x)])' "(defprotocol $2 (area [s]))" "${3:-}" '(defn late [x] [:l (area x)])' > "$W/fwd$1/arbace/fwd.ae"
+}
+fwd 1 Shape; fwd 2 Figure; fwd 3 Shape '(def area (partial vector :a))'
+nss=arbace.fwd srcs="arbace/fwd.ae "
+fcore=ARBACE_C2J_CORE=arbace/fwd.ae
+looks() { cat "$W/$1"/aot/arbace/aot_arbace_fwd*.ae | grep -o 'isDyn' | wc -l; } # the calls that look at their target first
+must run f1c2j "$W/fwd1" ARBACE_C2J_CORE=
+must run f1 "$W/fwd1" "$fcore" ARBACE_C2J_UNITS="$W/fstore"
+[ "$(looks f1)" = "$(looks f1c2j)" ] && [ "$(looks f1)" -gt 0 ] && ok "(7) a var called before its protocol is defined: as many looks at a target as in c2j's tree" \
+  || bad "(7) $(looks f1) calls look at their target, c2j's $(looks f1c2j)"
+for i in 2 3; do
+  must run "f${i}plain" "$W/fwd$i" "$fcore"
+  must run "f$i" "$W/fwd$i" "$fcore" ARBACE_C2J_UNITS="$W/fstore"
+  same "f${i}plain" "f$i" && [ "$(awk -F'\t' '$4 == "kept" {print $3}' "$W/f$i/units" | grep -cx arbace.fwd/early)" = 1 ] \
+    && ok "(7) $([ $i = 2 ] && echo "the protocol renamed" || echo "the var defined again after it"): the earlier call kept, the storeless tree" \
+    || bad "(7) program $i: $(awk -F'\t' '{print $3, $4}' "$W/f$i/units" | tr '\n' ';') ($W/f${i}plain-f$i.diff)"
+done
+# (8)
+mkdir -p "$W/alias/arbace/kernel"; { cat "$root/arbace/kernel/clojure.ae"; echo '(def ^:private reviewed ::ctl/x)'; } > "$W/alias/arbace/kernel/clojure.ae"
+must run alias "$W/alias:$W/fwd1" "$fcore" ARBACE_C2J_UNITS="$W/astore"
+same f1 alias && [ ! -e "$W/astore" ] && grep -q "the store is not used: the core's emitter: arbace/kernel/clojure.ae does not read" "$W/alias/log" \
+  && ok "(8) an emitter source the plain reader refuses: the store is not used, nothing written" || bad "(8) $(grep 'aot: units:' "$W/alias/log" | head -2 | cut -c1-200)"
+# (9)
+for v in true 2 arbace.fwd ,; do
+  run switch "$W/fwd1" ARBACE_C2J_CORE="$v" && { bad "(9) ARBACE_C2J_CORE=$v passed"; continue; }
+  grep -qF "ARBACE_C2J_CORE: neither 0, 1 nor sources' paths: $v" "$W/switch/log" && ok "(9) ARBACE_C2J_CORE=$v is refused" || bad "(9) ARBACE_C2J_CORE=$v: $(tail -1 "$W/switch/log" | cut -c1-200)"
+done
+key() { (. "$root/bin/lib/version.bash"; unset ARBACE_C2J_CORE ARBACE_C2J_CORE_KNOWN; [ $# = 0 ] || export "$@"; arbace_core_key "$root" | sha256sum); }
+[ "$(key)" = "$(sha256sum < /dev/null)" ] && [ "$(key ARBACE_C2J_CORE=1)" = "$(key ARBACE_C2J_CORE=1 ARBACE_C2J_CORE_KNOWN="$root/test/core/c2j-core.edn")" ] \
+  && [ "$(key ARBACE_C2J_CORE=1)" != "$(key ARBACE_C2J_CORE=1 ARBACE_C2J_CORE_KNOWN="$W/known.edn")" ] && [ "$(key ARBACE_C2J_CORE=1)" != "$(key ARBACE_C2J_CORE=1 ARBACE_C2J_CORE_KNOWN="$W/none.edn")" ] \
+  && ok "(9) the builds' key: empty without the switch; with it, the known units' list in it by its bytes" || bad "(9) the builds' key lacks the known units' list"
 
 [ "$fail" = 0 ] && [ -z "${KEEP:-}" ] && rm -rf "$W"
 exit $fail

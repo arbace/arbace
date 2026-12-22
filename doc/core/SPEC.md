@@ -22774,6 +22774,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.held` | a var's root read into a local, or by more than the var's name: a call of it is no call of the var |
 | `:clojure.taken` | the conversion a primitive place makes of a call's value, `(+ (f x) 1.5)`, not one the source writes, `(long (f x))` |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
+| `:clojure.proto [MEMBER DESC]` | a call the analysis found a protocol fn's: the interface's method. A var called before its protocol is defined has none |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
 
 With the facts two operations also exist, a region a method:
@@ -22987,7 +22988,8 @@ numbers and the logs its store reads. For a source `*unit-code*` takes, the code
   no edge of the graph, and two packages could import each other (the review's F1).
 - **The store** (doc/go/BUILD.md, DH2) holds core-made units. The unit's text says it is the core's and names the digest of the
   emitter's sources (the closure of arbace.kernel.cljemit on `ARBACE_PATH`), which c2j's code key does not hold; without the switch
-  no key moves. The sources are those the run loaded: one edited since the run started, and the store is not used, said (bin/lib/code-stamp.bash). A unit the core refuses is never kept, so each build says it again.
+  no key moves. The sources are those the run loaded: one edited since the run started, and the store is not used, said (bin/lib/code-stamp.bash).
+  So too when one of them does not read without its namespace: what it requires would be in no key. A unit the core refuses is never kept, so each build says it again.
 - **Refused before, compiled now**: a sorted set of the default order as a constant (made by `PersistentTreeSet/create`; its
   print-dup text, which c2j's code reads at run time, does not read back on this host, in c2j's build either); a primitive local
   whose value a `case` gives (the arms of its class, no longer boxed: arbace.repr.go.lit's `decode-rune`); a `case` whose arms all
@@ -23007,18 +23009,19 @@ the conversion of each site, the kinds of a def's constants and the base of ever
 
 `test/c2j/core-units-test.bash` (by hand, about ten minutes on a loaded host, one process) proves the store: core-made units kept and
 restored to the storeless tree, none taken for c2j's, none kept once the emitter changes, none taken whose class constant two classes
-have the name of (DH2's review; a fn held in a constant collection, its other fault, the core refuses). Its mutant leaves the emitter's sources out of the key:
+have the name of (DH2's review; a fn held in a constant collection, its other fault, the core refuses), a var called before its
+protocol is defined emitted as c2j does and kept rightly when the protocol changes. Its mutant leaves the emitter's sources out of the key:
 every unit is kept stale, and `ARBACE_C2J_UNITS_CHECK` refuses the run.
 
 ### 33.10 The switch
 
 `ARBACE_C2J_CORE`, read by `arbace.c2j.main`: unset, empty or 0, c2j's own (the default); 1, every source of `arbace/`; else paths or
-their beginnings, separated by commas. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
+their beginnings, separated by commas; any other value fails the run. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
 units are read, so none of its own is compiled in; not there, the run fails and says so.
 
 - The run says how many units came from the core and names each left to c2j. One that is not in `test/core/c2j-core.edn`
   (`ARBACE_C2J_CORE_KNOWN` another file) with the same refusal's class fails it; one listed and no longer refused is said.
-- The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch and the kernel's sources when it is
+- The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch, the kernel's sources and the list of known units when it is
   on (`arbace_core_key`, bin/lib/version.bash), so a tree made from the core is never taken for the default one. Off, no key moves.
 
 ### 33.11 Decisions of the build (CLJE-10 to CLJE-15), not ruled: what is built carries the recommended option
