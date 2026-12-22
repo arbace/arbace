@@ -763,6 +763,31 @@ list `test/haskell/errors-check.txt`, seed 16 and 150 mutants: 468 modules (352 
 `native-check` (the trees): 54 of 54 equal. The mutator's pool did not change (the seeds stay
 reproducible): its headers do not reach the deprecated flags or the response files, the samples do.
 
+**A deep head's message (after-tag 207, 2026-12-22; main's choice (a) of 02:11 UTC, built on its measurement).** `type (a -> ...
+-> a) = b` is inside the bound up to 3,993 arrows (one level of parentheses; the arrows a flat chain, 2 of the parser's
+8 x 1,000 stack entries each, 3,994 refused by the stack's bound). GHC's message (`PsErrMalformedTyOrClDecl`, `text "Malformed head
+of type or class declaration:" <+> ppr ty`, GHC/Parser/Errors/Ppr.hs:409; `ppr_fun_ty` is `sep [p1, arr <+> p2]`,
+GHC/Hs/Type.hs:1506; no `pprDeeper` for types) prints the whole head as a staircase: past the line's 100 columns no sep fits, each
+arrow's line 3 columns right of the one before, so n arrows are about 1.5 n^2 + 50 n characters (500: 406,875; 1,000: 1,563,626;
+2,000: 6,127,126; 3,900: 23,062,776). doc.ae built that layout eagerly, each level's one-line alternative whole: quadratic in
+time and memory, and an evaluated recursion as deep as the head (doc/one-liner's StackOverflowError at 3,900, the job ended
+with it). Its reductions are lazy now as GHC.Utils.Ppr's (doc.ae's namespace docstring) and display's indentation is appended at
+once; the text is unchanged (the same SHA-256 at 500, 1,000 and 2,000 as the eager printer's). Measured on the VM (stage 0,
+the message alone, `read-text` then `messages-text`):
+
+| arrows | characters | eager: message ms, process peak RSS | eager with 859's red zones | lazy: message ms, peak RSS |
+|---|---|---|---|---|
+| 500 | 406,875 | 1,201 ms, 1.14 GB | 1,471 ms, 1.18 GB | 24 ms, 0.85 GB |
+| 1,000 | 1,563,626 | 5,214 ms, 2.07 GB | 5,741 ms, 2.03 GB | 48 ms, 0.86 GB |
+| 2,000 | 6,127,126 | 22,348 ms, 4.22 GB | 23,109 ms, 5.32 GB | 97 ms, 0.90 GB |
+| 3,900 | 23,062,776 | StackOverflowError | out of memory at 8 GiB (859's review) | 226 ms, 1.03 GB |
+
+The message's size stays GHC's, quadratic in the arrows; the work is linear. A module whose read still overflows the stack is
+that module's failure by name, the job's other modules read (`native/read-files`, after-tag 207's first part).
+`bin/repr-haskell bounds` holds both: a job of the 3,900-arrow head and a plain module (GHC's staircase checked line by line,
+the plain module read) and read-files over a module whose read throws StackOverflowError. GHC's own text for the head is the
+main host's to confirm, `ghc -fno-code` at the pinned GHC (not run on the VM).
+
 ## Speed (2026-11-04, branch `parsers-speed`)
 
 Profiled on stage 0 (the evaluator over the checkout's namespaces; the method and the evaluator's costs, one call 100 to 150

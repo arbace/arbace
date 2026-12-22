@@ -104,16 +104,37 @@ else
   echo "FAIL the real tool on 1,000 lambdas (rc $rc): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing' <<< "$out" | tail -3)"; st=1
 fi
 # a job outlives one module's failure (after-tag 207): a head of 3,900 arrows, inside the bound (one level of parentheses; the
-# arrows a flat chain), first, then a plain module: the first refused by name, the second read and converted, rc 1. Before
-# 207 the head's message overflowed the stack (doc/one-liner) and the StackOverflowError ended the job
+# arrows a flat chain, 2 of the parser's 8,000 stack entries each), first, then a plain module: the first refused by name with
+# GHC's message, the second read and converted, rc 1. Before 207 the message's layout overflowed (doc/one-liner) and the
+# StackOverflowError ended the job; the layout is lazy now (doc.ae), the message GHC's staircase (sep within sep: each arrow's
+# line 3 columns right of the one before, the first at 50, the last 11,747 spaces and `-> a)`), 3,906 lines and 23 M characters
+# in about a second
 { echo 'module TArrows3900 where'; echo; echo "type (a$(rep ' -> a' 3900)) = b"; } > "$bw/TArrows3900.hs"
 { echo 'module Plain where'; echo; echo 'x :: Int'; echo 'x = 1'; } > "$bw/Plain.hs"
-rc=0; out=$("$root/bin/repr-haskell" read --reader native -o "$bw/job" "$bw/TArrows3900.hs" "$bw/Plain.hs" 2>&1) || rc=$?
-if [ $rc != 0 ] && grep -q -F "repr-haskell: native read: $bw/TArrows3900.hs: " <<< "$out" && grep -q -x -F "read $bw/Plain.hs" <<< "$out" \
-  && grep -q -F 'repr-haskell read: 1 dumps, 1 converted, 0 misread, 0 failed' <<< "$out" && [ -f "$bw/job/forms/hs/Plain.ae" ]; then
-  echo "ok   the real tool: a job of two modules, the first's failure by name (a head of 3,900 arrows), the second read, rc $rc"
+{ echo 'module Overflow where'; echo; echo 'y = 2'; } > "$bw/Overflow.hs"
+rc=0; "$root/bin/repr-haskell" read --reader native -o "$bw/job" "$bw/TArrows3900.hs" "$bw/Plain.hs" > "$bw/job.log" 2>&1 || rc=$?
+if [ $rc != 0 ] && grep -q -x -F "repr-haskell: native read: $bw/TArrows3900.hs: rejected" "$bw/job.log" \
+  && grep -q -x -F '    Malformed head of type or class declaration: (a' "$bw/job.log" \
+  && [ "$(grep -c -x -E '( {3})+ {47}-> a' "$bw/job.log")" = 3899 ] && grep -q -x -E ' {11747}-> a\)' "$bw/job.log" \
+  && grep -q -x -F "read $bw/Plain.hs" "$bw/job.log" && grep -q -F 'repr-haskell read: 1 dumps, 1 converted, 0 misread, 0 failed' "$bw/job.log" \
+  && [ -f "$bw/job/forms/hs/Plain.ae" ]; then
+  echo "ok   the real tool: a job of two modules, the first refused by name with GHC's message (a head of 3,900 arrows), the second read, rc $rc"
 else
-  echo "FAIL the real tool on the job of two modules (rc $rc): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing' <<< "$out" | cut -c1-300 | tail -3)"; st=1
+  echo "FAIL the real tool on the job of two modules (rc $rc): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *-> a' "$bw/job.log" | cut -c1-300 | tail -4)"; st=1
+fi
+# and a module whose read overflows the stack (thrown in its read-text, as the 3,900 arrows' message did before) is that
+# module's failure by name, the next module read: read-files itself, in one process
+native_env
+rc=0; out=$(arbace_tool -e "(require '[arbace.repr.haskell.native :as nv] '[arbace.repr.haskell.cpp :as cpp])
+  (let [rt nv/read-text]
+    (with-redefs [nv/read-text (fn [t f & more] (if (= f \"$bw/Overflow.hs\") (throw (StackOverflowError.)) (apply rt t f more)))]
+      (binding [cpp/*sysroot* \"$nsysroot\"]
+        (println \"read-files:\" (nv/read-files \"$bw/sim\" [] [\"$bw/Overflow.hs\" \"$bw/Plain.hs\"] :libdir \"$libdir\")))))" 2>&1) || rc=$?
+if [ $rc = 0 ] && grep -q -F "repr-haskell: native read: $bw/Overflow.hs: java.lang.StackOverflowError" <<< "$out" \
+  && grep -q -x -F "read $bw/Plain.hs" <<< "$out" && grep -q -x -F 'read-files: 1' <<< "$out" && [ -f "$bw/sim/$bw/Plain.hs.edn" ]; then
+  echo "ok   read-files: a module whose read overflows is that module's failure by name, the next one read"
+else
+  echo "FAIL read-files on a module whose read overflows (rc $rc): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing' <<< "$out" | cut -c1-300 | tail -3)"; st=1
 fi
 # the walks after the parse, each past the evaluator's depth (queue 859: one red zone removed fails here by name)
 arbace_tool -p "$root/test" -m haskell.walks-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' || st=1
@@ -124,5 +145,5 @@ w2 ConPats499 "f $(rep '(Just ' 499)a$(rep ')' 499) = a"
 w2hdk HdkForallChain999 '-- | a chain' "x :: $(rep 'forall a. a -> ' 999)a" 'x = x'
 w2hdk HdkArrows3993 '-- | arrows' 'x :: a -- ^ an argument' "$(rep $'  -> a -- ^ an argument\n' 3992)  -> a -- ^ an argument" 'x = x'
 full_and_back 1000
-if [ $st = 0 ]; then echo "repr-haskell bounds: the environment's 3 cases, the real tool's 3 and mode :full's 2, 0 failing"; else echo "repr-haskell bounds: FAIL"; fi
+if [ $st = 0 ]; then echo "repr-haskell bounds: the environment's 3 cases, the real tool's 3, read-files' 1 and mode :full's 2, 0 failing"; else echo "repr-haskell bounds: FAIL"; fi
 [ $st = 0 ]
