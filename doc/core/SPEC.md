@@ -1882,7 +1882,9 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
   20030330-1.c until 837-6, and again since queue 869). (a) Refused: the test's own verdict is its link, and ci's builder does not fold the call, so the test fails
   as its author meant. Class `:link-test`, two C rows move. (b) Recorded as uncalled in test/c/link-unresolved.edn, so the
   passes stay. (c) ci's builder folds what gcc -O0 folds (`__builtin_constant_p` of a parameter, an `if (0)` body entered by a
-  label). **Recommended and built: (a)**; (c) would win them back.
+  label). **Recommended and built: (a)**; (c) would win them back. **Superseded by decision 86** (queue 880's dead-forms, and
+  item 134's ruling, the user 2026-12-22: (c), C's link counting no reference of what gcc -O0 drops). The three rows pass at eval
+  and AOT, and the class `:link-test` is retired (doc/c/SPEC.md §7.8, "Where gcc 15.2 drops a constant statement's dead code").
 - **837-3. ci's natives.** (a) The builder's table `ci-natives`, kept equal to ci's sources by llvm-sample's row. (b) Read from
   ci's sources at link time. (c) 833-4's `builtin-externals` alone. **Recommended and built: (a)**, superseding 833-4 (a).
 - **837-4. A function declared by Arbace's own headers and defined nowhere** (nbody-4.c's SSE intrinsics). (a) Refused, as the
