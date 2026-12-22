@@ -1,0 +1,219 @@
+(ns arbace.kernel.asm.amd64
+  "x86-64 for arbace.kernel.asm (CRS23 A2; doc/core/SPEC.md §41): the crop's table (asm/amd64/table.edn), its decoder
+  (arbace.asm.amd64.decode) and its encoder (arbace.asm.amd64.asm/encode), 64-bit mode. The bytes may hold prefixes that no operand
+  shows, and a record and its operands leave the encoder choices:
+    :mods [KEYWORD ...], sorted, the prefixes with a meaning: :lock, :rep, :repne, :addr32 (an address of 32 bits where no operand says so),
+      :data16 (an operand size no record says), :fs, :gs (a segment no operand names), :notrack
+    :enc  a map of what differs from the encoder's own answer, without a meaning:
+      :prefix HEX the prefixes before REX as written, when the encoder writes others or in another order
+      :ext    HEX the REX, REX2, VEX, XOP or EVEX bytes as written, when the encoder writes others
+      :disp   8 or 32 the displacement's width, when the encoder takes a shorter one
+      :reg    1 to 7 a ModRM byte's reg field that the record does not read, when it is not 0."
+  (:require [arbace.asm.amd64.asm :as x]
+            [arbace.asm.amd64.decode :as d]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls & msg] (throw (ex-info (apply str (name cls) ": " msg) {:asm/class cls})))
+(defn- hex ^String [bs] (apply str (map #(format "%02x" (long %)) bs)))
+(defn- unhex [s] (if (and (string? s) (re-matches #"([0-9a-f][0-9a-f])*" s))
+                   (mapv #(Long/parseLong (apply str %) 16) (partition 2 s))
+                   (refuse :enc s " is no bytes in hexadecimal")))
+
+(def ^:private record
+  "A record of the table that 64-bit mode decodes."
+  (memoize (fn [insn] (let [i (get (:insns (x/table)) insn)]
+                        (if (and i (:dis i) (not= 32 (:dis i)))
+                          i
+                          (refuse :record insn " is no 64-bit instruction of asm/amd64/table.edn"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; an instruction's bytes in three parts: the prefixes, the extension (REX, REX2, VEX, XOP, EVEX), the rest
+
+(def ^:private legacy #{0x26 0x2e 0x36 0x3e 0x64 0x65 0x66 0x67 0xf0 0xf2 0xf3})
+(defn- rex? [b] (<= 0x40 (long b) 0x4f))
+
+(defn- parts
+  "[PREFIXES EXTENSION REST]. A REX that another prefix or extension follows is dead, a prefix; the last byte is always the rest's (a prefix alone is
+  a record, LOCK_PREFIX). The rest has its 0f escape though a REX2 says it."
+  [bs]
+  (let [n (dec (count bs))
+        i (long (loop [i 0] (if (and (< i n) (or (legacy (nth bs i)) (and (rex? (nth bs i)) (< (inc i) n)
+                                                                           (or (legacy (nth bs (inc i))) (rex? (nth bs (inc i)))
+                                                                               (#{0xd5 0xc4 0xc5 0x62} (nth bs (inc i)))))))
+                              (recur (inc i)) i)))
+        b (long (nth bs i))
+        k (cond (>= i n) 0 (rex? b) 1 (or (= b 0xd5) (= b 0xc5)) 2 (= b 0xc4) 3 (= b 0x62) 4
+                (and (= b 0x8f) (not= 0 (bit-and 0x38 (long (nth bs (inc i)))))) 3
+                :else 0)]
+    [(subvec bs 0 i) (subvec bs i (+ i k)) (into (if (and (= k 2) (= b 0xd5) (bit-test (long (nth bs (inc i))) 7)) [0x0f] []) (subvec bs (+ i k)))]))
+
+(defn- whole "The bytes of `parts`." [p e r]
+  (into [] cat [p e (if (and (= 0xd5 (first e)) (bit-test (long (peek e)) 7)) (subvec r 1) r)]))
+
+(defn- with-reg
+  "The rest R of an instruction whose ModRM byte the record reads but for its reg field (setcc, nop), with N there."
+  [r n]
+  (update r (if (= 0x0f (first r)) 2 1) (fn [m] (bit-or (bit-and (long m) 0xc7) (bit-shift-left (long n) 3)))))
+(defn- free-reg "The reg field when the record I does not read it, else nil." [i r]
+  (when (str/starts-with? (:form i) "MRMX") (bit-and 7 (bit-shift-right (long (nth r (if (= 0x0f (first r)) 2 1))) 3))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the encoder
+
+(def ^:private mod-prefix "The modifiers' prefixes." {:lock 0xf0 :repne 0xf2 :rep 0xf3 :data16 0x66 :addr32 0x67 :fs 0x64 :gs 0x65 :notrack 0x3e})
+
+(defn- plain
+  "The encoder's own bytes: MI the operands, MODS the modifiers (:addr32 is the encoder's :adsize; :data16, :fs and :gs it has none for: they
+  are written first), DISP nil, 8 or 32; a displacement relative to the instruction's place put where the encoder leaves a fixup."
+  [insn mi mods disp]
+  (let [fl (cond-> (into #{} (map #(if (= % :addr32) :adsize %)) mods) disp (conj (if (= disp 8) :disp8 :disp32)))
+        {:keys [bytes fixups]} (try (binding [x/*t* (x/table) x/*intel* false] (x/encode insn mi 64 (disj fl :data16 :fs :gs)))
+                                    (catch Throwable t
+                                      (refuse :encode insn " " (pr-str (mapv #(if (contains? % :reg) (some-> (:reg %) symbol) (:imm %)) mi)) ": the encoder "
+                                              (if (instance? arbace.lang.ExceptionInfo t) (str "refuses: " (ex-message t)) "has no bytes for these operands"))))]
+    (into (vec (for [m [:data16 :fs :gs] :when (fl m)] (mod-prefix m)))
+          (reduce (fn [bs [at size v]]
+                    (when-not (integer? v) (refuse :encode insn " leaves " (pr-str v) " to a linker"))
+                    (reduce (fn [bs i] (assoc bs (+ (long at) (long i)) (bit-and 0xff (bit-shift-right (long v) (* 8 (long i)))))) bs (range size)))
+                  bytes fixups))))
+
+(defn- check-operands [insn i ops]
+  (let [n (reduce + (map #(nth % 2) (:ops i)))]
+    (when-not (= n (count ops)) (refuse :operand insn " has " n " operands, not " (count ops))))
+  (doseq [o ops :when (not (or (nil? o) (integer? o) (and (symbol? o) (contains? (:regs (x/table)) (name o)))))]
+    (refuse :operand insn "'s " o " is no register of asm/amd64/table.edn")))
+
+(defn- encode [{:keys [insn ops mods enc]}]
+  (let [i (record insn)
+        {:keys [prefix ext disp reg]} enc]
+    (check-operands insn i ops)
+    (when-let [m (first (remove mod-prefix mods))] (refuse :mods insn ": " m " is no modifier of an instruction"))
+    (when-not (or (nil? mods) (and (seq mods) (= mods (sort (set mods))))) (refuse :mods insn ": " (pr-str mods) " are not in order, each once"))
+    (when-let [k (first (remove #{:prefix :ext :disp :reg} (keys enc)))] (refuse :enc insn ": " k " is no choice of the encoding"))
+    (when-not (or (nil? reg) (and (integer? reg) (<= 1 reg 7) (str/starts-with? (:form i) "MRMX"))) (refuse :enc insn ": :reg " reg ", but the record leaves no such field"))
+    (when-not (contains? #{nil 8 32} disp) (refuse :enc insn ": a displacement of " disp " bits"))
+    (let [bs (plain insn (mapv #(if (integer? %) {:imm %} {:reg (when % (name %))}) ops) mods disp)]
+      (if (or prefix ext reg)
+        (let [[p e r] (parts bs)] (whole (if prefix (unhex prefix) p) (if ext (unhex ext) e) (if reg (with-reg r reg) r)))
+        bs))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the decoder
+
+(defn- hidden
+  "The modifiers the prefixes P (before the extension E) say and the encoder's own, P2, do not. A segment other than FS and GS says nothing
+  in 64-bit mode, 3e but before an indirect branch; 66 nothing beside a REX.W and in a nop."
+  [insn p e p2]
+  (let [rex (peek e) w (and rex (or (rex? (first e)) (= 0xd5 (long (first e)))) (bit-test (long rex) 3))]
+    (for [[m b] mod-prefix
+          :when (and (some #{b} p) (not (some #{b} p2))
+                     (case m :data16 (not (or w (= insn "NOOP"))) :notrack (#{"CALL64r" "CALL64m" "JMP64r" "JMP64m"} insn) true))]
+      m)))
+
+(defn- choice
+  "The :enc that makes the encoder give the bytes BS, the least first: {} when it needs none, nil when none does."
+  [insn mi mods bs]
+  (if (= bs (plain insn mi mods nil))
+    {}
+    (let [[p e r] (parts bs)
+          reg (free-reg (record insn) r) reg (when-not (= 0 reg) reg) r (if reg (with-reg r 0) r)]
+      (some (fn [disp]
+              (let [[p2 e2 r2] (parts (plain insn mi mods disp))]
+                (when (= r r2)
+                  (cond-> {} disp (assoc :disp disp) reg (assoc :reg reg) (not= p p2) (assoc :prefix (hex p)) (not= e e2) (assoc :ext (hex e))))))
+            [nil 8 32]))))
+
+(defn- instruction
+  "The bytes B, decoded to the record INST with the operands MI and the decoder's FLAGS, as arbace.kernel.asm wants it."
+  [inst mi flags b off]
+  (let [[p e] (parts b)
+        mods (seq (sort (into (set flags) (hidden inst p e (first (parts (plain inst mi flags nil)))))))
+        enc (or (choice inst mi mods b)
+                (refuse :enc inst " at " off ", " (hex b) ": the encoder gives " (hex (plain inst mi mods nil)) ", and no choice of :enc gives the bytes"))]
+    (cond-> {:insn inst :size (count b) :ops (mapv #(if (contains? % :reg) (when-let [r (:reg %)] (symbol r)) (:imm %)) mi)}
+      mods (assoc :mods (vec mods))
+      (seq enc) (assoc :enc enc))))
+
+(def ^:private lone
+  "The prefixes LLVM's decoder reads as instructions of their own when they are written first (its X names say a lock's hint)."
+  {"LOCK_PREFIX" ["LOCK_PREFIX" :lock] "REP_PREFIX" ["REP_PREFIX" :rep] "XRELEASE_PREFIX" ["REP_PREFIX" :rep]
+   "REPNE_PREFIX" ["REPNE_PREFIX" :repne] "XACQUIRE_PREFIX" ["REPNE_PREFIX" :repne]})
+
+(defn- raw
+  "The instruction at OFF, or nil. A prefix that the decoder reads alone is the next instruction's, unless there is none that may take it."
+  [bs ^long off]
+  (let [{:keys [fail size inst mi flags]} (d/decode bs off 64)
+        at (fn [n] (subvec bs off (+ off (long n))))
+        [nm m] (lone inst)]
+    (cond
+      fail nil
+      (nil? nm) (assoc (instruction inst mi flags (at size) off) :mi mi)
+      :else
+      (let [a (instruction nm [] (disj flags m) (at size) off)
+            end (+ off (long size))
+            b (when (< end (count bs)) (raw bs end))
+            n (+ (long size) (long (:size b 0)))]
+        (or (when (and b (<= n 15) (not= "PrefixByte" (:form (record (:insn b)))) (not (some #{m} (:mods b))))
+              ;; the two together, unless no :enc gives their bytes
+              (try (assoc (instruction (:insn b) (:mi b) (into (conj (set flags) m) (:mods b)) (at n) off) :mi (:mi b) :apart [size a b])
+                   (catch arbace.lang.ExceptionInfo e (when-not (#{:enc :encode} (:asm/class (ex-data e))) (throw e)))))
+            a)))))
+
+(defn- decode [{:keys [arch off] bs :bytes}]
+  (when arch (refuse :arch arch " (x86-64 has one name, none)"))
+  (or (raw bs off) {:data (max 1 (long (:size (d/decode bs off 64))))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; where an instruction goes
+
+(def ^:private flow-of
+  (memoize (fn [insn]
+             (if (contains? #{"Imm8PCRel" "Imm16PCRel" "Imm32PCRel"} (:imm (record insn)))
+               {:pc 0 :kind (cond (str/starts-with? insn "CALL") :call (str/starts-with? insn "JMP") :jump :else :branch)}
+               {:kind (cond
+                        (re-matches #"(FAR)?CALL.*" insn) :call
+                        (re-matches #"(FAR)?JMP.*" insn) :indirect
+                        (re-matches #"(L|I|UI|SYS|SEAM)?RETI?(16|32|64)?|SYSEXIT(64)?|ERET[SU]|RSM" insn) :return
+                        (or (= insn "TRAP") (re-matches #"UD1[LQW][mr]" insn)) :stop
+                        :else :next)}))))
+
+(defn- flow
+  "`flow-of`, or the displacement of a memory operand from RIP: a place the instruction names, wherever it goes."
+  [{:keys [insn ops]}]
+  (let [f (flow-of insn) i (when-not (:pc f) (first (keep-indexed (fn [i o] (when (= 'RIP o) i)) ops)))]
+    (if i (assoc f :ref (+ 3 (long i))) f)))
+
+(def ^:private pc-relocs
+  "The relocations relative to their field's place, with its size: R_X86_64_PC32, _PLT32, _GOTPCREL, _PC16, _PC8, _TLSGD, _TLSLD, _GOTTPOFF, _GOTPC32,
+  _GOTPC32_TLSDESC, _GOTPCRELX and _REX_GOTPCRELX, _CODE_4 to _CODE_6."
+  (merge {2 4, 4 4, 9 4, 13 2, 15 1, 19 4, 20 4, 22 4, 26 4, 34 4, 41 4, 42 4} (zipmap (range 43 52) (repeat 4))))
+
+(def ^:private absolute "R_X86_64_64, _32, _32S, _16, _8, with their field's size." {1 8, 10 4, 11 4, 12 2, 14 1})
+
+(defn- reloc
+  "PC32, PLT32, PC16 and PC8 name the place their field gives once it is filled, counted from the instruction's end. In data they are a
+  difference from a place nothing here says (a table's start). On an instruction of another section that is not known: PLT32 is a call's or a
+  jump's, its field the last; PC32 with -4 its symbol's own place, with another number unknown (an immediate may follow the field). One that
+  goes by the GOT means its symbol."
+  [{:keys [type add at place insn size code]}]
+  {:pc (boolean (and insn (pc-relocs type)))
+   :to (when place
+         (cond (absolute type) (+ (long place) (long add))
+               (and insn (#{2 4 13 15} type)) (+ (long place) (long add) (- (long size) (long at)))
+               (and code (or (= 4 type) (and (= 2 type) (= -4 add)))) (+ (long place) (long add) 4)
+               (and code (not (#{2 4 13 15} type)) (pc-relocs type)) place))
+   :size (or (pc-relocs type) (absolute type))})
+
+(def isa
+  {:name :asm-amd64
+   :records (fn [] (for [[r i] (:insns (x/table)) :when (and (:dis i) (not= 32 (:dis i)))] r))
+   :decode decode
+   :encode encode
+   :flow flow
+   :target (fn [{:keys [addr size imm]}] (+ (long addr) (long size) (long imm)))
+   :imm (fn [{:keys [addr size to]}] (- (long to) (long addr) (long size)))
+   :reloc reloc
+   ;; an address of 32 bits from EIP is cut to them: no place's name
+   :relative (fn [{:keys [ops relocs]}] (boolean (and (some #{'EIP} ops) (empty? relocs))))})
