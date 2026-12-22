@@ -929,3 +929,33 @@ arm64, threads, signals and binary128. Two non-author reviews. The first (the ex
 outcome, 336,923 with the fence left out; gcc 15.2.0's own run on x86-64 agrees. Decisions CR12-P99 and CS-atomics-1 to 4 are built as recommended, not ruled. Known and not cured: C++'s and Rust's lowered C still makes
 atomics plain by macros (a decision for the user); `volatile` has no mark in the core (c-volatile-1222 follows). Owed at the final head: native-exe-sample whole on amd64 (77 rows), C's dg and run corpora (arbace.c.check: the alignment and the
 conditional's type).
+
+## 2026-12-22 15:30 UTC: core-steps-1222 lands
+
+core-steps-1222 (59ce4c88a; doc/core/SPEC.md §37; queue 509): the core's checks are steps of the gate, 30 of them in the tiers --full and --weekly, each with its inputs, memory, hosts and controls. The non-author review found that five steps
+could pass without judging anything (a crash before the first row, a missing record, a table kept from an earlier run) and that eight declared fewer inputs than their drivers read, so that a change would not have run them again.
+All cured, each with a planted control (test/gate/core-cures-test.bash, 42 checks), and a data test now holds every literal path a core step's driver names to the step's inputs (test/gate/core-inputs-test.bash): it found
+seven more. The core's Haskell images had been written into hsi's own directory; they have one of their own now. core-wasm and core-kernel-flat fail until their records (wasm-results.edn, flat-results.edn) are made, which the final head's run does.
+Seven samples are proposed for the essential tier (core-steps-essential-r2-1222; CLAUDE.md's list would name them): the user's decision, so they stay in --full. The crops' older steps have the same shapes in
+places; fail-open-1222 cures them.
+The entry of c-atomics-1222 above names doc/core/BACKEND-PILOT.md §30 for the executables; it is §29 (§30 is the register allocator's).
+
+## 2026-12-22 15:32 UTC: enum-header-1222's second round and c-volatile-1222's first commit land
+
+enum-header-1222 (389be6ef2; doc/cpp/SPEC.md §8.3; queue 507): the two findings of its non-author review on C++'s enum headers, each with its fixture and mutant: what stands between a class head's text and its members is printed once, and the
+order of a packed enum's attributes is the text's. The round trips of gxx-dg-essential and of the samples ran on the merged tree, rc 0.
+
+c-volatile-1222's first commit (c84fa1803; doc/c/SPEC.md, CS-volatile-1): an expression statement that only names a volatile struct, union or complex object (`*p;`, a comma's operand, a conditional's arm) read nothing in ci and in every level
+after it; gcc 15.2.0 reads it. A copy to a temporary now does, for the records gcc reads: 90 of 91 shapes agree, the last a volatile `_BitInt(200)`, which ci reads and gcc does not. None of torture-execute's 142
+programs that say volatile changes its node text. The main session read the change as the non-author. The mark for volatile in the core itself follows in the same branch: with the passes on, one of them (cse) shares a
+volatile load today. Owed at the final head: C's run and dg corpora, bin/ci check --aot.
+
+## 2026-12-22 15:38 UTC: k3-path-1222, k3-boot-1222 and corejrt-depth-1222 land
+
+k3-path-1222 and k3-boot-1222 (one commit here; doc/core/SPEC.md §15.20, §15.21; doc/core/K3-BRIEF.md): c2r prints the files the kernel's boot runs through, 23 of them, and Linux 7.3.8 boots with them to the end of its transcript: 759 functions in Rust in those
+files; four more (extend_brk, repair_env_string, console_lock_spinning_enable, __access_ok) hold inline assembly and stay gcc's code. An earlier message to the user said "all 23 files in Rust" without these four. 549 of the 759 are held by a
+run or a harness against C's own object. The non-author review of the three kernel slices found no HIGH and four MEDIUM: the count of Rust functions came from a table and not from the image; the judge took any number in the Memory line; a build's record was read
+from a scratch directory; a function could lose an attribute without a word. All fixed with controls. The branches' own commits stay on the local remote. The kernel's texts are in no repository; the scripts and results are in the
+kernel-demo repository, on this host only. Owed at the final head: the 23 files printed by one c2r, two builds, a boot each and the mutant; c2r-sample whole.
+
+corejrt-depth-1222 (2481a5fe2; §24.20): a test program and a mutant for Java's recursion depth on the core's twin, so that a depth not given back after a throw is seen. Tests and text only. Its five runs need the twin's executable, whose build was killed twice at 12 GiB: owed at the final head with 24.
