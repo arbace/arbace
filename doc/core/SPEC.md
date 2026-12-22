@@ -19535,6 +19535,72 @@ Base 1c50e705e; amd64; the host shared with other agents' runs (load 30 to 65), 
 - **Not built**: the other libraries (unix, str, threads) as packages; unboxed integers and floats across operations; a known tail call
   without the trampoline.
 
+### 32.30 Haskell, the fourth crop: the strategy (before the code)
+
+(§32.20 on is Python's, written at the same time.) A Haskell program is compiled through the core as Scheme's and OCaml's are: its
+modules' units (§27), and the library closures it needs, become Go packages linked over hsi's machine (`go/arbace/hs`). hsi's
+trampoline, frames, blackholes, exceptions, STM, scheduler, primops and collector stay the runtime; what is compiled is the code
+between them. The evaluator (§27.9) runs closures that walk an operation tree and keep hsi's frame of slots; a compiled function
+keeps its values in Go variables and gives the machine a frame only where it waits.
+
+- **Frames.** `:frames` (§32.4): a function is split where it waits. The frame it leaves is hsi's own case frame, its environment
+  the live values and no other, its code the continuation. A frame is copied when it is captured (`control0#`, a frozen thunk), and
+  a continuation reads its frame into Go variables before anything else, so it can be entered twice.
+- **Thunks.** A `lazy.thunk` is hsi's `Thunk` over a compiled function of its free values; `lazy.force` is hsi's `Machine.Enter`:
+  the blackhole set, `<<loop>>` raised or another thread waited for, the update frame pushed (or squeezed), the update made when the
+  value returns. `:update false` and `:single true` go in the closure's code word, where hsi reads them. None of it is written again.
+- **Evaluated or not.** GHC tags a pointer to an evaluated value; here the value's own Go type says it. A force tests in line whether
+  the value is an unevaluated thunk, and when it is not goes on at once: no frame, no call of the machine.
+- **Calls.** A callee known in its module and given as many arguments as it has parameters is a call of its Go function, free values
+  and arguments its Go parameters: no closure opened, no slice made. The analysis is the walk's (`called-exactly?`); under `:frames`
+  the function it leads to is new. Such a call is a tail call, or its caller's frame has been pushed: Go's stack grows by the
+  chain of tail calls alone, which a depth and the slice's budget bound; beyond them the call goes back to the trampoline as an entry
+  and its arguments. Any other callee is hsi's own `AotApp` (`stg_ap`'s counterpart: a selector on an evaluated dictionary, exact,
+  a partial application, too many arguments).
+- **Unboxed values and tuples.** A value's representation (a binder's `REP`, an operation's `:ty`, a literal's) gives its Go type:
+  `int64`, `uint64`, `float64`, `float32`, else `any`. An unboxed tuple is so many Go variables. They are put in an interface only
+  where the machine holds them: a frame, a closure, a constructor, a returned value.
+- **Join points.** A join point nothing waits in is a Go block or loop; one with a control point inside is a Go function of its
+  parameters and the values live in it. A group of recursive ones is one function with a number for which.
+- **What stays a call.** Exceptions, masks, STM, MVars, threads, delays, weak pointers, arrays, bytes, foreign calls: hsi's primops
+  and foreign calls, each through the node hsi's own compiler makes of the STG form (MC-34). Compiled in line are the operations on
+  64-bit integers and doubles that are one Go operator.
+
+**What a program does not pay.** The evaluator reads each closure's bytes by an index (42 ms to register its 46,000 lines, CR11-H42)
+and lifts and generates each closure it enters. A compiled program reads no unit and no index: that cost is none. It still pays what
+hsi's own compiled programs pay: hsi's loader, its images, and a check of each entered closure's tree against the one compiled (MC-31).
+
+**The order of work.** (1) the walk's changes, each a commit; (2) the target and its runtime; (3) one program's own modules; (4) the
+library closures the judged programs enter; (5) the mutants; (6) the judge and the speed.
+
+**The mutants**, each to be found by a fixture: `no-update` (a thunk's value not written back), `no-blackhole` (a re-entered thunk not
+seen), `known-arity` (a known call taken with another count of arguments), `strict-lazy` (a strict case's scrutinee not evaluated),
+`catch-twice` (a handler's frame popped twice).
+
+### 32.31 Decisions (Haskell; not ruled; what is built carries the recommendation)
+
+**DECISION MC-30: what a waiting function's frame holds.** (a) the live values, in a case frame of its own (recommended); (b) hsi's
+layout, every binder in the slot hsi's compiler gave it, as hsi's AOT and the evaluator have it. (b) keeps hsi's liveness tables as they
+are and forces each value through memory and an interface. (a) needs one thing of hsi, a frame whose every slot is live, told to the
+collector with the globals its code names.
+
+**DECISION MC-31: how compiled code reaches the loader.** (a) hsi's AOT registry, as hsi's generated packages and the evaluator use
+it: hsi loads a module's image and, when a closure is first entered, puts the compiled code in its place (recommended first); (b) a
+module table of its own, no image read. (b) saves the images' load as well, and must then make what the loader makes: constructors,
+static pointers, constant applicative forms, the native `BigNat` functions. (a) is the stage that holds; (b) comes after.
+
+**DECISION MC-32: where the runtime's half lives.** It needs hsi's unexported names (a primop's node, a frame's liveness). (a) a file of
+package `hs` kept beside the target and added to the driver's copy of hsi's packages, as §27.9's driver adds one to hsi's command
+(recommended): hsi's own forms and its keys do not move; (b) in `go/arbace/hs`.
+
+**DECISION MC-33: which library closures are compiled.** (a) those the judged programs enter, listed by hsi's own record of entered
+closures (recommended); (b) all that a program can reach: 6,399 definitions of 147 modules for the essential list's programs (measured
+2026-12-22 over the pinned -O2 pack), of which most are never entered. In either a closure entered and not compiled is a fallback:
+hsi's list names it, and the judge counts the run refused, never equal (as §27.15 does).
+
+**DECISION MC-34: primops and foreign calls.** (a) the node hsi's compiler makes of the STG form, run on the operands (recommended): its
+argument orders, its result conversions and its C resolution are hsi's; (b) each primop's Go function called by name.
+
 ## 34. The passes over the flat dialect
 
 One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a
