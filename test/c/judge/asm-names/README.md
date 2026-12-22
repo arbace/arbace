@@ -83,3 +83,40 @@ answers are recorded there, never followed (it refuses file-scope-undeclared wit
 (bin/ci judge-test) requires ci's column, and gcc's answer: `ok` for `ok`, else a message that begins with ci's, on ci's line
 where gcc's gives one.
 Arbace's own, under the EPL-1.0 (LICENSE.md: test/c/judge/), but n1-shim.c, printed by repr/c from K3-S6's shim (Arbace's own too).
+
+Items 382 and 392: data/885w/run's v98 to v101, byte for byte, with main's gcc 15.2 answers (data/885w/answers-amd64.txt,
+2026-12-21 20:00 UTC, run/'s command, the error alone): a case label whose value hides a side effect (`case __imag__ sidei
+():`, v98; `case __imag__ (sidei () + 1i):`, v101) is "case label does not reduce to an integer constant", and a block-scope
+static's initializer of the kind (`static double x = __imag__ vd;` of a volatile vd, v99; `__imag__ (vd + 1.0i)`, v100) is
+"initializer element is not constant". ci took all four (17 to 20) until then. x1 and x2 are the VM's own (item 359's round
+A's probes, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of a file-scope double d), whose build threw a
+NullPointerException; c-common.cc's check_case_value gives them the same error, main's gcc 15.2 answers data/885b chk/'s b1 and
+b2 (2026-12-21 22:33 UTC, line 1 each; the same programs byte for byte), as it does b3, `case k:` of a file-scope int (byte for
+byte). b4 and b5, data/885b chk/'s too: a block-scope static's initializer that calls a function the unit defines (`static int x
+= g ();`) or reads an object (`static int x = v;`, a volatile v) is "initializer element is not constant" (line 1 each), where
+ci evaluated it at run time until then.
+
+Item 382's fix-up: data/885b chk/'s b27 and b28, byte for byte, with main's gcc 15.2 answers (2026-12-21 23:29 UTC): `case k:`
+of a file-scope `const int k = 3;` is "case label does not reduce to an integer constant" (line 2; a C const is no integer
+constant expression; clang accepts it), and `case s.a:` of a C23 constexpr struct is accepted, the member's value given, as
+gcc.dg's c23-constexpr-1.c (line 325) and gnu23-constexpr-1.c (line 15), which 85aec7e69 refused (the round's census).
+
+Item 384: data/885w/chk's k61 to k69, byte for byte, with main's gcc 15.2 answers (data/885w/answers-amd64.txt, 2026-12-21
+20:00 UTC, the chk command with each error's line). A block's `int x (void);` with no storage class against the file's `int x;`
+is "'x' redeclared as different kind of symbol" (k61, line 2), as an extern one is (k54); `extern int a; int a;` in a block
+with no file-scope declaration (k63, line 1) or after a file-scope `extern int a;` (k65, line 2) is "declaration of 'a' with no
+linkage follows extern declaration"; and `int a;`, then `extern int a; static int a;` in a function, is "redeclaration of 'a'
+with no linkage" (k64, line 2), as k60 is. ci took the four until then. k62, k66, k67 and k69 (refused) and k68 (ok), which ci
+built at the last round before gcc answered, are gcc's answers too.
+
+Item 384's probes: data/885b chk/'s b6 and b7, byte for byte, with main's gcc 15.2 answers (2026-12-21 22:33 UTC, line 1 each):
+`extern int a; static int a;` in a block with no file-scope a (b6), and `extern int a; int a;` in main before the file's `int a;`
+(b7), are "declaration of 'a' with no linkage follows extern declaration": no definition merged with the block's extern yet.
+
+Item 389: data/885b chk/'s b21 to b24, byte for byte, with main's gcc 15.2 answers (2026-12-21 22:56 UTC; clang refuses nested
+functions, and its messages are not followed): a label that a `__label__` declares, used only by a nested function's goto and
+never defined, is "label 'out' used but not defined" at the declaration (b21, line 1: c-decl.cc's pop_scope); a label defined
+twice is "duplicate label 'a'" at the second (b22, line 3: define_label); a label declared twice in one `__label__` is
+"duplicate label declaration 'a'" (b23, line 2: declare_label; the reader now keeps the declaration's line); and a nested
+function's definition of its enclosing function's declared label is "duplicate label 'out'" (b24, line 3: define_label finds
+the other function's label, C_DECLARED_LABEL_FLAG). ci accepted the four at aeca3484d.

@@ -3694,6 +3694,10 @@ assertions (from 30, 90). Commits, in order: `1f49fb5a` (CS215), `cf190c73` and 
   --aot`, `nodes` and `repl-session` call `ensure`. A cache from before the key reads as stale: the first run after this commit rereads the
   1,968 sources (about 6 minutes with 4 threads), and so does every later edit to repr/c (the key covers the whole directory, CS220).
   Test `musl-forms-cache-key` (a made-up `CI_MUSL_FORMS`: no key and a wrong key are not fresh, the checkout's is; before: no `key`).
+  Since item 408 (2026-12-22, the VM's c282: a worktree's cache of an older repr/c was linked by a caller that never ran `ensure`) the
+  reader side checks it too: `arbace.c.runtime/library` refuses a cache whose `key` is not the checkout's (`check-musl-forms!`,
+  `:ci/musl-stale`, "bin/ci musl ensure"), the key computed in Arbace as `bin/ci musl key` computes it (`musl-forms-key`: the
+  inputs above, `c/target`, and configure's two generated headers), never read. Test `musl-forms-key-checked`.
 - **CS212 (a), three judge residues.** R2: `compare-record` no longer flags a recorded `known ...` row that now passes (an `:improved`
   list, printed as "recorded failures now pass (an improvement, not a failure; re-record)"). R4: `read-file` takes the main file as the unit's
   whole name (or the path it was read as), gcc's lines by the exact name, no longer any name ending with the base name; test file

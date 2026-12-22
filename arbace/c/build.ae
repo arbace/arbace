@@ -166,7 +166,8 @@
    :strings (HashMap.)        ; [elt-size hex] -> idx
    :inits (ArrayList.)
    :defs (HashMap.)           ; fn key -> true once defined
-   :aliases (ArrayList.)      ; (fnalias ID TARGET), (alias IDX TARGET OFF)
+   :aliases (ArrayList.)      ; (alias IDX TARGET OFF)
+   :fn-alias (HashMap.)       ; key -> [key name]: the function an alias the link takes names (item 281, fn-target)
    :undefined (ArrayList.)    ; (at IDX 0): the objects no unit defines
    :entries (HashMap.)        ; [unit name] -> a file-scope entry (alias targets)
    :anon (atom 0)             ; anon-static's count outside an item
@@ -209,8 +210,20 @@
     (item-ref! [:b nm] [:b nm])
     (when *direct-refs* (.add ^ArrayList *direct-refs* [:b nm]))))
 
+(defn- fn-target
+  "Item 281: the function the link gives the key and name: a function alias's target, through a chain of aliases, as gcc's
+  and LLVM's alias names its target's symbol (`int dbl (int) __attribute__((alias (\"twice\")))`: one function, one id,
+  so `&dbl == &twice`), else the key and name themselves. [key name]."
+  [key nm]
+  (let [^HashMap al (:fn-alias *p*)]
+    (loop [k key n nm i 0]
+      (if-let [[k2 n2] (when (and al (< i 64)) (.get al k))]
+        (recur k2 n2 (inc i))
+        [k n]))))
+
 (defn fn-id
-  "The function of the key (a name, or [unit name] for a static one): its id, declared when new."
+  "The function of the key (a name, or [unit name] for a static one): its id, declared when new. At the link, an alias's key is
+  its target's function (fn-target)."
   [key ^String nm]
   (if (:frag *p*)
     (let [^HashMap ks (:fkeys *p*) ^ArrayList fs (:fns *p*)
@@ -218,8 +231,9 @@
       (item-ref! [:f l] [:f l])
       (when *fn-refs* (swap! *fn-refs* update *owner* (fnil conj #{}) l))
       (symbol (str "?f" l)))
-  (let [^HashMap fs (:fns *p*)]
-    (when *direct-refs* (.add ^ArrayList *direct-refs* [:f key]))
+  (let [^HashMap fs (:fns *p*)
+        _ (when *direct-refs* (.add ^ArrayList *direct-refs* [:f key]))
+        [key nm] (fn-target key nm)]
     (or (.get fs key)
         (let [id (.size ^ArrayList (:fn-names *p*))]
           (.add ^ArrayList (:fn-names *p*) nm)
@@ -737,6 +751,16 @@
   [{:keys [k n]}]
   (case k :i (list 'ei n) :f (list 'ef n) :w (list 'ew n) :m (list 'ei n) :v n))
 
+(def ^:private va-offsets
+  "x86-64's va_list's gp_offset 48 and fp_offset 176 as one u64 (after-tag 276): every register used up, so SysV's va_arg takes the
+  overflow path, the cursor ci's va_start sets."
+  (bit-or 48 (bit-shift-left 176 32)))
+
+(defn- va-cursor
+  "The address of a va_list's cursor, its tag's overflow_arg_area, given the tag's address node (after-tag 276)."
+  [a]
+  (list 'adds a '(i 8) 1))
+
 ;; ---------------------------------------------------------------------------------------------
 ;; The function's state
 
@@ -919,7 +943,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Places: {:mode :slot-i|:slot-f|:mem, :k slot, :a address-node, :t type, :bits field}
 
-(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place part-effects? folded-operands)
+(declare ex ex-as build-stmt build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place part-effects? folded-operands effects?)
 
 (defn- place-load [{:keys [mode k a t bits bitoff unit]}]
   (case mode
@@ -1814,9 +1838,9 @@
                     :else
                     {:k (kind t) :t t :n (const-node (:v r) t (or (:ld r) (:dec r)))}))
             byte-string (string-node f t)
+            ;; after-tag 276: the cursor is the tag's overflow_arg_area, at its decayed address + 8 (SPEC §7.9)
             va-arg (let [[ap tf] args
-                         apl (place ap)
-                         aa (if (= :mem (:mode apl)) (:a apl) (refuse :builder "va_arg of a register place"))
+                         aa (va-cursor (:n (ex-as ap :i)))
                          vs (var-size? t)
                          slot {:k :i :t t :n (list 'vaarg aa (cond vs 8 (= :m (kind t)) (size-of t) :else (max 8 (size-of t))))}]
                      ;; a type of variable size arrives by reference (arg-node, CS106)
@@ -2249,13 +2273,21 @@
       ;; checker's constant but where the operand has an effect, part-effects?), as gcc's parser takes that operand itself; a
       ;; condition with no value is left to the call, as before
       "__builtin_choose_expr" (when-let [a (first (folded-operands (cons (symbol nm) args)))] (conv (ex a) t))
+      ;; after-tag 276 (SPEC §7.9): va_list is x86-64's struct __va_list_tag[1] (the checker's va-list-forms); each builtin takes
+      ;; the operand's decayed value, the tag's address A. va_start: gp_offset 48 and fp_offset 176 at A (one u64: every register
+      ;; used up, SysV's overflow path), the first variadic slot at A+8 (overflow_arg_area, ci's cursor); A evaluated once
       ("__builtin_va_start" "__builtin_c23_va_start")
-      (let [pl (place (first args))
-            _ (when-not (= :mem (:mode pl)) (refuse :builder "va_start of a register place"))]
-        {:k :v :t chk/t-void :n (seq-node-eff (mapv #(effect (ex %)) (rest (rest args))) (list 'vastart (:a pl)))})
+      (let [ap (first args)
+            x (ex-as ap :i)
+            [pre a] (if (effects? ap) (let [s (temp-i)] [[(list 'ei (list 'is s (:n x)))] (list 'il s)]) [[] (:n x)])]
+        {:k :v :t chk/t-void
+         :n (seq-node-eff (into pre (concat (mapv #(effect (ex %)) (rest (rest args)))
+                                            [(list 'ei (list 'st "u64" a (list 'i va-offsets)))]))
+                          (list 'vastart (va-cursor a)))})
       "__builtin_va_end" {:k :v :t chk/t-void :n (effect (ex (first args)))}
-      "__builtin_va_copy" (let [d (place (first args)) s (conv (ex (second args)) chk/t-ulong)]
-                            {:k :v :t chk/t-void :n (list 'ei (list 'st "u64" (:a d) (:n s)))})
+      ;; the 24 bytes of s's tag to d's: into a va_list parameter, the caller's va_list (va4.c)
+      "__builtin_va_copy" (let [d (ex-as (first args) :i) s (ex-as (second args) :i)]
+                            {:k :v :t chk/t-void :n (list 'ei (list 'copy (:n d) (:n s) 24))})
       "__builtin_classify_type"
       (let [at (chk/decay (unq (:t (res-of (first args)))))
             at (under at)]
@@ -2596,12 +2628,17 @@
   even): the call's node of type t, the rounded value; nil when not folded (the call is then of the library's function). a's
   side effect is roundeven-fold's. The unfold round (decision 86, gcc 15.2's answer data/885w v82): an argument hiding a side
   effect that converts to the parameter's type t with a change of mode is not folded (arbace.c.check's converted-effect?:
-  `__builtin_roundevenl (__imag__ (side () + 2.5i))`, a double to long double, calls roundevenl, as gcc's)."
+  `__builtin_roundevenl (__imag__ (side () + 2.5i))`, a double to long double, calls roundevenl, as gcc's). Item 383 (decision
+  86, gcc 15.2's answer data/885w v74, 43): a comma's value is its last operand's, the comma gimplified first, its effect made
+  (`__builtin_roundeven ((side (), 2.5))` 2.0, side () called: gimplify_call_expr's fold_call_expr), but where its effect is
+  converted with a change of mode (converted-effect?, as the unfold round's)."
   [^String nm a t]
-  (let [ar (or (ex-res a) (lit-res a))
+  (let [g (loop [x a] (if (and (seq? x) (= 'comma (first x)) (> (count x) 1)) (recur (last x)) x))
+        ar (or (ex-res g) (lit-res g))
         v (:v ar)
         ld (:ld ar)]
-    (when (and (number? v) (nil? (:snan ar)) (const-free? a) (not (chk/converted-effect? ar t)))
+    (when (and (number? v) (nil? (:snan ar)) (const-free? g)
+               (not (chk/converted-effect? (if (and (not (identical? g a)) (effects? a)) (assoc ar :eff true) ar) t)))
       (let [x (double v)
             [rv rld] (case nm
                        "__builtin_roundevenf" [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
@@ -2622,6 +2659,16 @@
   (when-let [c (roundeven-const nm a t)]
     (if (effects? a) (seq-node [(effect (ex a))] c) c)))
 
+(defn- builtin-line
+  "Item 415 (gcc's and clang's answers data/c406, run/builtin-line.c: \"100 100\"): __builtin_LINE's value, gcc's fold_builtin_LINE,
+  the call's presumed line as __LINE__'s: a main-file call's :line (raw, SPEC §10.3) under the read's :line-map (a `#line` before
+  it applied, arbace.c.check/presumed-line); a header unit's call its raw line, as before."
+  ^long [f]
+  (let [ln (long (:line (meta f))) rd (:rd *u*) lm (:line-map rd)]
+    (if (and (seq lm) (some #(identical? f %) (tree-seq coll? seq (:forms rd))))
+      (long (chk/presumed-line lm ln))
+      ln)))
+
 (defn call-node [f h args r]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
         hr (ex-res h)
@@ -2633,8 +2680,8 @@
       ;; the number of the calling frame's variadic arguments (CS277)
       (= nm "__builtin_va_arg_pack_len") {:k :i :t t :n '(vplen)}
       ;; queue 854's fix round (has.tsv: gcc's __has_builtin answers 1): the call's line (gcc's
-      ;; fold_builtin_LINE: the call's location's line); the form's :line is the source line, so a #line before it is not seen
-      (and (= nm "__builtin_LINE") (empty? args) (:line (meta f))) {:k :i :t t :n (list 'i (long (:line (meta f))))}
+      ;; fold_builtin_LINE: the call's location's line), the presumed one since item 415 (builtin-line)
+      (and (= nm "__builtin_LINE") (empty? args) (:line (meta f))) {:k :i :t t :n (list 'i (builtin-line f))}
       b b
       ;; queue 884 (after-tag 253): gcc folds a roundeven builtin of a constant (h253); else it calls the library's function
       ;; (builtin-calls, below: the unit's own when it defines one, i253)
@@ -3412,6 +3459,13 @@
                            (contains? pure-heads h) (or (and ('#{aget arbace.core/deref} h) (vq? f)) (boolean (some eff args)))
                            (member? h) (or (vq? f) (eff (first args)))
                            (= "__builtin_constant_p" (name h)) false
+                           ;; item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f6k, 11: `ud == __builtin_nan
+                           ;; (\"\")` folded, ud never referenced): a NaN builtin the checker folds (a quiet NaN's value, a
+                           ;; signaling one's :snan-const) is fold_const_builtin_nan's constant, which evaluates nothing
+                           (and ('#{__builtin_nan __builtin_nanf __builtin_nanl __builtin_nans __builtin_nansf __builtin_nansl}
+                                 (symbol (name h)))
+                                (let [r (ex-res f)] (or (some? (:v r)) (:snan-const r))))
+                           false
                            :else true))
               :else true))]
     (eff x)))
@@ -3431,7 +3485,9 @@
                   "__builtin_stdc_trailing_ones" "__builtin_stdc_first_leading_zero" "__builtin_stdc_first_leading_one"
                   "__builtin_stdc_first_trailing_zero" "__builtin_stdc_first_trailing_one" "__builtin_stdc_count_zeros"
                   "__builtin_stdc_count_ones" "__builtin_stdc_has_single_bit" "__builtin_stdc_bit_width" "__builtin_stdc_bit_floor"
-                  "__builtin_stdc_bit_ceil" "__builtin_stdc_rotate_left" "__builtin_stdc_rotate_right"] (repeat :all))))
+                  "__builtin_stdc_bit_ceil" "__builtin_stdc_rotate_left" "__builtin_stdc_rotate_right"] (repeat :all))
+         ;; item 383 (decision 86, gcc 15.2's answer data/885w v73, 41): the roundeven builtins the checker folds (roundeven-call)
+         (zipmap ["__builtin_roundeven" "__builtin_roundevenf" "__builtin_roundevenl"] (repeat :first))))
 
 (declare head-name nonzero)
 
@@ -3444,6 +3500,20 @@
       (let [[c a b] args v (nonzero (:v (or (lit-res c) (ex-res c))))]
         (cond (true? v) [a] (false? v) [b] :else []))
       (case (get folded-evaluated nm) :first (take 1 args) :all args []))))
+
+(defn- live-operands
+  "The operands of x, an `and`, `or` or `?` form, that its evaluation may reach: those after an `and`'s operand of value 0 or
+  an `or`'s nonzero one left out, and the branch a `?`'s constant condition does not choose."
+  [x]
+  (let [h (first x) opv (fn [a] (nonzero (:v (or (lit-res a) (ex-res a)))))]
+    (if (= '? h)
+      (let [[c a b] (rest x) v (when (= 4 (count x)) (opv c))]
+        (cond (true? v) [c a] (false? v) [c b] :else (rest x)))
+      (loop [xs (seq (rest x)) out []]
+        (if-let [a (first xs)]
+          (let [out (conj out a) v (opv a)]
+            (if (if (= 'or h) (true? v) (false? v)) out (recur (next xs) out)))
+          out)))))
 
 (defn- part-effects?
   "The omit round (decision 86, gcc 15.2's answer data/885u v47, 47): whether x takes `__real__` or `__imag__` of an operand with
@@ -3459,6 +3529,12 @@
        (let [h (first x)]
          (cond
            ('#{real imag} h) (and (= 2 (count x)) (effects? (second x)))
+           ;; item 383's fix-up (decision 86, gcc 15.2's answer data/885b b10, 41): a comma the checker gives a gimplified
+           ;; value (:gv, which roundeven-call folds through), its effect made
+           (and (= 'comma h) (some? (:gv (ex-res x)))) (effects? x)
+           ;; 383's fix-up (decision 86, gcc 15.2's answers data/885b b25, b26; stkalign.c): an operand a decided `||`, `&&`
+           ;; or `?:` never evaluates is dead (fold_truth_andor's and fold_ternary's constant operand), its effects none
+           ('#{and or ?} h) (boolean (some part-effects? (live-operands x)))
            (contains? pure-heads h) (boolean (some part-effects? (rest x)))
            :else (boolean (some part-effects? (folded-operands x)))))))
 
@@ -4044,6 +4120,29 @@
       (every? #(= (not stop) %) fs) (not stop)
       :else nil)))
 
+(defn- nan-object-cmp?
+  "Item 359's round A (decision 86, gcc 15.2's answer data/885q n21, 121: `d == __builtin_nan (\"\")` folds false): whether the
+  operands xs of `==` or `!=` are a NaN constant (the checker's quiet NaN, or a signaling one of a tag real_nan reads,
+  :snan-const) and, in either order, an operand of a real floating or integer type, as fold folds `x == NaN` to 0 and `x != NaN`
+  to 1 under trapping math (HONOR_SNANS off: neither operand may signal), x dropped unless it has a side effect, which stays
+  (omit_one_operand); its ordered comparisons stay (n20). Family 7 (gcc 15.2's answers data/885z): a volatile object's read
+  kept (f6b, 2) and an operand with no side effect, `d + 1.0` (f6f, 6), as an object's (the base took an object neither volatile
+  nor atomic alone)."
+  [xs]
+  (when (= 2 (count xs))
+    (let [[a b] xs
+          nan? (fn [x] (and (seq? x) (const-free? x)
+                            (let [r (ex-res x) v (:v r)]
+                              (or (and (instance? Double v) (Double/isNaN (double v)))
+                                  (and (nil? v) (:snan-const r) (#{:float :double :ldouble} (:snan r)))))))
+          ;; family 7 (gcc 15.2's answers data/885z f6b, 2, and f6f, 6): any operand of a real floating or integer type, its side
+          ;; effect kept (cleaf: a volatile object's read)
+          obj? (fn [x] (and (not (number? x)) (not (char? x))
+                            (let [r (ex-res x) t (when (:t r) (under (:t r)))]
+                              (and t (or (chk/float-type? t) (chk/int-type? t))
+                                   (not (#{:dec32 :dec64 :dec128 :dec64x} (:k t)))))))]
+      (boolean (or (and (nan? b) (obj? a)) (and (nan? a) (obj? b)))))))
+
 (defn- cfold
   "A condition c as gcc 15.2 -O0 folds it (data/880's table): true, false, or nil when not folded. A constant (the checker's,
   when const-free?; a long double's by its exact value, item 332), a floating one, a complex one (item 327), a string, the
@@ -4076,6 +4175,11 @@
         ;; item 332 (decision 86: gcc 15.2's answers data/885c, q06 46 and q08 48): a long double's exact value (:ld), not its
         ;; double, which is 0 below double's range (1e-400L, LDBL_MIN); gcc's x87 value is not 0
         (and (some? (:v r)) (const-free? c)) (nonzero (or (:ld r) (:v r)))
+        ;; item 359's round A, family 7 (decision 86, gcc 15.2's answers data/885z): a signaling NaN of a tag real_nan reads is
+        ;; true (f5i, 10: c_common_truthvalue_conversion's `x != 0`, fold_relational_const's NaN), and a complex `==` or `!=` one
+        ;; part decides (the checker's :pv, f1d, 5: fold_binary's part-wise comparison), its other parts' side effects kept (cleaf)
+        (and (:snan-const r) (const-free? c)) true
+        (some? (:pv r)) (nonzero (:pv r))
         ;; item 327 (decision 86: gcc 15.2's answers data/885f2, m1 to m6): a complex constant, the checker's parts (:cv: an
         ;; imaginary constant, a constant converted to a complex type), not 0 when either part is not (a part's exact value, :ld,
         ;; when it has one); a complex value read from an object or returned by a call has none. Item 351's complex round
@@ -4112,6 +4216,9 @@
                             (let [[a b] args z? #(= 0 (int-value %))]
                               (when (and (:t r) (chk/int-type? (under (:t r))) (or (z? a) (z? b)))
                                 false)))
+        ;; item 359's round A (decision 86, gcc 15.2's answer data/885q n21, 121): `==` and `!=` of an object and a NaN
+        ;; constant (nan-object-cmp?)
+        (and ('#{== !=} h) (nan-object-cmp? args)) (= h '!=)
         ;; an integer object compared with itself (queue 884: >=, x12; <=, < and > by the same rule of gcc's match.pd)
         (#{'== '!= '<= '>= '< '>} h) (when (= 2 (count args))
                                        (let [[a b] args ea (ident-entry a)]
@@ -5051,6 +5158,15 @@
           kept (when (seq prune) (reached frags prune roots rk))
           keep? (fn [i c] (or (nil? kept) (not (contains? prune i)) (.contains ^java.util.HashSet kept (rk i (:k c)))))
           cdtors (vec (for [i (range (count frags)) [k n x top] (:cdtors (frags i))] [(rk i k) n x (when top (rk i top))]))]
+      ;; the functions: static ones always, an external one's strong definition over a weak one (chosen before anything takes an
+      ;; id: item 281's aliases)
+      (doseq [i (range (count frags)) [j c] (map-indexed vector (:fcands (frags i))) :when (keep? i c)]
+        (let [k (rk i (:k c)) old (.get chosen k)]
+          (when (or (nil? old) (and (:weak old) (not (:weak c))))
+            (.put chosen k (assoc c :u i :j j)))))
+      ;; item 281: a function alias the link takes is its target's function, the alias's key the target's (fn-target)
+      (doseq [[k c] chosen :when (and (:alias c) (:fn c))]
+        (.put ^HashMap (:fn-alias *p*) k (if-let [te (:te c)] [(rk (:u c) (:k te)) (:name te)] [(:alias c) (:alias c)])))
       ;; the objects: each external one's defining declaration, allocated first, then their initializers
       (doseq [i (range (count frags)) [j c] (map-indexed vector (:objs (frags i))) :when (keep? i c)]
         (let [k (rk i (:k c)) old (.get defs k) has-init (:init c)]
@@ -5067,18 +5183,13 @@
           (let [text (replay (:u c) (:item c))]
             (when *link-trace* (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
             (.add inits text))))
-      ;; the functions: static ones always, an external one's strong definition over a weak one
-      (doseq [i (range (count frags)) [j c] (map-indexed vector (:fcands (frags i))) :when (keep? i c)]
-        (let [k (rk i (:k c)) old (.get chosen k)]
-          (when (or (nil? old) (and (:weak old) (not (:weak c))))
-            (.put chosen k (assoc c :u i :j j)))))
       (doseq [[k c] chosen]
         (let [i (:u c)]
           (if (:alias c)
             (if (:fn c)
-              (let [a (fn-id (rk i (:k (:e c))) (:name (:e c)))
-                    b (if-let [te (:te c)] (fn-id (rk i (:k te)) (:name te)) (fn-id (:alias c) (:alias c)))]
-                (.add aliases (list 'fnalias a b)))
+              ;; item 281: no function of its own (no fnalias); its target's id taken here, where the alias took both before,
+              ;; so that a target no unit defines stays in the text, undefined (arbace.c.runtime's check-unresolved)
+              (fn-id (rk i (:k (:e c))) (:name (:e c)))
               ;; a weak alias of an object another unit defines is not taken
               (when (and (:te c) (not (.containsKey defs k)))
                 (let [ob (fn [{:keys [k size align err]}] (undefined-obj (rk i k) size align err))
@@ -5111,7 +5222,7 @@
                                [[:f (if-let [te (:te c)] (rk (:u c) (:k te)) (:alias c))]]
                                (item-refs frags rk (:u c) (:item c)))}))
        #(.containsKey chosen %))
-      (let [main (.get ^HashMap (:fns *p*) "main")]
+      (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start
                  (list 'start (fn-id "__libc_start_main" "__libc_start_main") main)
@@ -5143,6 +5254,7 @@
   (binding [*p* (new-prog)]
     (let [units (vec (map-indexed (fn [i u] (assoc u :idx i :forms (unit-forms (:rd u)))) units))
           defs (HashMap.)
+          chosen (HashMap.)                  ; the functions the link takes, by key
           dcands (ArrayList.)                ; unimplemented-builtin's candidates
           decls (fn [u] (for [f (:forms u) :when (seq? f)
                               d (if (= 'c/group (first f)) (drop 2 f) [f])
@@ -5159,6 +5271,36 @@
             (when (map? e)
               (let [k [(:idx u) (:name e)] old (.get ^HashMap (:entries *p*) k)]
                 (when (or (nil? old) (= 'c/defn (first d))) (.put ^HashMap (:entries *p*) k e)))))))
+      ;; the functions: static ones always, an external one's strong definition over a weak one (chosen before anything takes an
+      ;; id: item 281's aliases)
+      (doseq [u units
+              f (:forms u)
+              :when (seq? f)
+              d (if (= 'c/group (first f)) (drop 2 f) [f])
+              :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))]
+        (binding [*u* u]
+          (let [e (ex-res (second d))
+                m (chk/decl-meta d)
+                [weak alias] (decl-attrs m)]
+            (when (and e (or (= 'c/defn (first d)) alias))
+              (let [k (global-key e)
+                    old (.get chosen k)
+                    cand {:u u :f d :weak weak :alias alias :e e}]
+                (when (or (nil? old) (and (:weak old) (not weak)))
+                  (.put chosen k cand)))))))
+      ;; queue 522c: the functions of each unit's file-scope asm, after its C ones (unit-fragment's order)
+      (doseq [u units]
+        (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+          (doseq [af (file-asm-funcs (:forms u))]
+            (let [e (let [x (.get ^HashMap (:entries *p*) [(:idx u) (:name af)])] (when (= :fn (:kind x)) x))
+                  k (if e (global-key e) (:name af))
+                  old (.get chosen k)]
+              (when (or (nil? old) (and (:weak old) (not (:weak af))))
+                (.put chosen k {:u u :asm af :weak (:weak af) :e e}))))))
+      ;; item 281: a function alias the link takes is its target's function, the alias's key the target's (fn-target)
+      (doseq [[k {:keys [u alias e]}] chosen :when (and alias (= :fn (:kind e)))]
+        (binding [*u* u]
+          (.put ^HashMap (:fn-alias *p*) k (if-let [te (ex-res-name u alias)] [(global-key te) (:name te)] [alias alias]))))
       (let [cdtors (vec (mapcat (fn [u] (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
                                          (unit-cdtors u (nth inl (:idx u)) (decls u))))
                                 units))]
@@ -5195,31 +5337,7 @@
                 (.add dcands {:k k :obj true :refs (vec rs)})
                 (.add ^ArrayList (:inits *p*) (init-cmd fs stores)))))))
 ;; the functions: static ones always, an external one's strong definition over a weak one
-      (let [chosen (HashMap.)]
-        (doseq [u units
-                f (:forms u)
-                :when (seq? f)
-                d (if (= 'c/group (first f)) (drop 2 f) [f])
-                :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))]
-          (binding [*u* u]
-            (let [e (ex-res (second d))
-                  m (chk/decl-meta d)
-                  [weak alias] (decl-attrs m)]
-              (when (and e (or (= 'c/defn (first d)) alias))
-                (let [k (global-key e)
-                      old (.get chosen k)
-                      cand {:u u :f d :weak weak :alias alias :e e}]
-                  (when (or (nil? old) (and (:weak old) (not weak)))
-                    (.put chosen k cand)))))))
-        ;; queue 522c: the functions of each unit's file-scope asm, after its C ones (unit-fragment's order)
-        (doseq [u units]
-          (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
-            (doseq [af (file-asm-funcs (:forms u))]
-              (let [e (let [x (.get ^HashMap (:entries *p*) [(:idx u) (:name af)])] (when (= :fn (:kind x)) x))
-                    k (if e (global-key e) (:name af))
-                    old (.get chosen k)]
-                (when (or (nil? old) (and (:weak old) (not (:weak af))))
-                  (.put chosen k {:u u :asm af :weak (:weak af) :e e}))))))
+      (do
         (doseq [[k {:keys [u f alias e asm]}] chosen]
           (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
             (if asm
@@ -5228,7 +5346,8 @@
               (let [te (ex-res-name u alias)]
                 (.add dcands {:k k :refs [[:f (if te (global-key te) alias)]]})
                 (if (= :fn (:kind e))
-                  (.add ^ArrayList (:aliases *p*) (list 'fnalias (fn-ref e) (if te (fn-ref te) (fn-id alias alias))))
+                  ;; item 281: no function of its own (no fnalias); its target's id taken here (link-text's the same)
+                  (fn-ref e)
                   ;; a weak alias of an object another unit defines is not taken
                   (when (and te (not (and (.containsKey defs k) (not (:alias (.get defs k))))))
                     (.add ^ArrayList (:aliases *p*) (list 'alias (global-obj-idx e) (global-obj-idx te) 0)))))
@@ -5243,7 +5362,7 @@
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))
       (doseq [i (:inits *p*)] (emit! i))
-      (let [main (.get ^HashMap (:fns *p*) "main")]
+      (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start
                  (list 'start (fn-id "__libc_start_main" "__libc_start_main") main)

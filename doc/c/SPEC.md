@@ -324,6 +324,25 @@ the fresh object made it so (two temporaries never share a static), and both lin
 `build-program-direct`) name each static alike, so `CI_LINK_CHECK` compares their texts as they are.
 `c.judge-test/anon-statics-reproducible` (test/c/judge/reproducible/).
 
+**A function alias is its target** (item 281; gcc 15.2's and clang 23's answer to queue 867's alias.c). A function that an
+`alias ("f")` attribute declares and the link takes (a weak one no strong definition overrides) is f: one function, one id
+and one address, so `&alias == &f`, as gcc's and LLVM's alias names its target's symbol. Both links (`link-text` and
+`build-program-direct`) choose the functions before anything takes an id, then resolve an alias's key to its target's,
+through a chain of aliases (`fn-target`), wherever an id is taken: a call, an address in code or in a static initializer,
+the constructors' arrays, `main`. The alias has no function of its own and the text no `fnalias` (before, it had its own id,
+so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first); a target no unit defines keeps its
+`(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
+(`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
+
+**An alias of nothing the unit defines** (item 281's follow-up and item 407; gcc 15.2's and clang 23's answers data/c282,
+alias-undefined-target.c and chk2's alias-undeclared-target.c and alias-external-target.c, 2026-12-22). A file-scope function
+whose `alias ("T")` attribute (not `weakref`'s) names a T the unit does not define (a function or an object), whether the unit
+declares T, calls it or neither, is refused by the checker when it compiles or builds (`compile`, `results`), at the alias's
+line, with gcc's message: `'A' aliased to undefined symbol 'T'` (gcc's handle_alias_pairs, cgraphunit.cc:1567; clang: "alias
+must point to a defined variable or function"). gcc gives that message for a T the unit declares and calls too, not
+:1583's "aliased to external symbol" its source reads (alias-external-target.c, line 6). A T that is itself a function's alias
+is a symbol the unit has (alias-chain.c): it is refused, if at all, as that alias.
+
 ## 5. Types
 
 ### 5.1 Type forms
@@ -507,13 +526,24 @@ said "conflicting types for 'x'" on k54 at e3d1d2ee9):
   file defines before it (a tentative definition too) is "redeclaration of 'a' with no linkage": duplicate_decls merges the
   extern with the definition, so the object follows no extern declaration (c-decl.cc's "declaration of 'a' with no linkage
   follows extern declaration" is for an extern the file does not define).
-Built on these and not yet answered (the VM's probes 885w chk/): refused now, a block's `extern int x;` against a file-scope
-function (k62, "different kind"; "conflicting types" before), `extern int a; int a;` in a block after a file-scope `static
-int a;` (k66, "with no linkage"), a function, a statement, then an object of its name in a block (k67) and an object, a
-statement, then an `extern int x (void);` (k69, "different kind"; ok before); the base's reading kept (ok): a block's `int x
-(void);` with no extern against the file's object (k61), `extern int a; int a;` in a block with no file-scope declaration
-(k63) or after a file-scope `extern int a;` (k65), `extern int a; static int a;` in a block (k64), and an object and an inner
-block's function (k68).
+Built on these and answered since (gcc 15.2, data/885w chk/, asm-names' rows): refused, a block's `extern int x;` against a
+file-scope function (k62, "different kind"; "conflicting types" before), `extern int a; int a;` in a block after a file-scope
+`static int a;` (k66, "with no linkage"), a function, a statement, then an object of its name in a block (k67) and an object,
+a statement, then an `extern int x (void);` (k69, "different kind"; ok before); ok, an object and an inner block's function
+(k68).
+
+**Item 384** (decision 86, gcc 15.2's answers data/885w chk/; asm-names' rows; ci took the four at aeca3484d):
+- k61 (`int x;`, then `int x (void);` in a function): a block's function declaration with no storage class has the linkage an
+  extern one has (6.2.2p5), so it is "'x' redeclared as different kind of symbol" as k54's (line 2).
+- k63 (`extern int a; int a;` in a block, no file-scope declaration, line 1) and k65 (the same after a file-scope `extern int
+  a;`, line 2): the object follows a block's extern that no definition merged, still DECL_EXTERNAL: diagnose_mismatched_decls's
+  "declaration of 'a' with no linkage follows extern declaration".
+- k64 (`int a;`, then `extern int a; static int a;` in a function, line 2): a static object after a block's extern of an object
+  the file defines is "redeclaration of 'a' with no linkage", as k60's.
+Built on the same reading and answered since (gcc 15.2, data/885b chk/, asm-names' rows): `extern int a; static int a;` in a
+block with no file-scope declaration "follows extern declaration" (b6), and so `extern int a; int a;` in a function before the
+file's `int a;` (b7). A block's function declaration with no storage class is not compared with the file's function of its name for
+conflicting types (the base's reading).
 
 ### 5.5 Enumerated types
 
@@ -1008,7 +1038,12 @@ thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the s
 
 - `break` leaves the innermost `while`, `do-while`, `for` or `switch`; `continue` goes to the innermost
   loop's step or condition. `(goto :L)` jumps anywhere in the function (§7.2's rule on declarations).
-- A label's scope is the function (6.2.1); GNU's `__label__` narrows it to a block.
+- A label's scope is the function (6.2.1); GNU's `__label__` narrows it to a block. **Item 389** (decision 86, gcc 15.2's
+  answers data/885b b21 to b24; asm-names' rows; ci accepted the four at aeca3484d): a function's label defined twice is
+  "duplicate label 'L'" at the second, and so is a nested function's definition of a label a `__label__` around it declares
+  (c-decl.cc's define_label); a label one `__label__` declares twice is "duplicate label declaration 'L'" (declare_label); a
+  declared label some goto uses, the function's own or a nested function's, and the function never defines is "label 'L' used
+  but not defined" at the declaration (pop_scope).
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 
@@ -1146,9 +1181,46 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   (vd + 1.0i))` is 0 (v58, 68: item 378); the builder's `const-free?` takes `__imag__` of a scalar whatever its effect, which
   `part-effects?` builds. Built on these and not yet answered (the VM's probes 885w): `__builtin_constant_p (__imag__ (side ()
   + 1.0i))` is 0 (1 before), `__builtin_constant_p (__imag__ s.a)` 1 (0 before), `if (__imag__ n ())` of an int call and `if
-  (__imag__ s.a)` of a volatile member fold, the call or read kept, and `case __imag__ n ():` is 0 (the builder failed
-  before). `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is still 1: a conversion does not carry `:eff` (a finding,
-  recorded). `__builtin_nan ("")`,
+  (__imag__ s.a)` of a volatile member fold, the call or read kept. **Items 382 and 392** (decision 86, gcc 15.2's answers
+  data/885w v98 to v101; asm-names' rows): a value marked `:eff` is no constant in a constant context: a case label is
+  "case label does not reduce to an integer constant" (c-common.cc's check_case_value: no INTEGER_CST; `case __imag__ n ():`,
+  v98, the builder failed at an earlier base; `case __imag__ (n () + 1i):`, v101), and so is a label with no value (round A's
+  x1 and x2, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of an object d, and `case k:`, gcc 15.2's
+  answers data/885b b1 to b3: the builder threw a NullPointerException). Since item 382's fix-up (gcc 15.2's answers
+  data/885b b27, b28) a label with no value is refused only when it reads an object that is not constexpr, a const one too
+  (`const int k = 3; case k:`, b27: a C const is no integer constant expression), or calls a function (`case-label-reads?`),
+  else kept as at the base; and a member of a C23 constexpr struct or union object, through `.` and nested members, has its
+  initializer's value (`cx-member-value`: the last element that initializes it, 0 for a struct's member none does; unknown
+  through a nested designator, brace elision or a union's other member), so `case s.a:` is accepted (b28, gcc.dg's
+  c23-constexpr-1.c and gnu23-constexpr-1.c) and built (b31, 30), and a static or file-scope object's initializer is "initializer element
+  is not constant" (digest_init; `static double x = __imag__ vd;`, v99, and `__imag__ (vd + 1.0i)`, v100). So is a
+  block-scope static object's initializer with no value that calls a function the unit defines (`static int x = g ();`, b4) or
+  reads an object neither an array, constexpr nor const (`static int x = v;`, b5; `static-init-reads?`; c-fold.cc's
+  decl_constant_value_1 gives a const object's constant initializer), through casts, operators, `?:`, commas and members, not
+  under `&`, sizeof, alignof, typeof or _Generic (gcc 15.2's answers data/885b). A brace-enclosed initializer's element, a
+  compound literal's, a file-scope object's of that kind and another shape (another call, a subscript, a dereference) keep the
+  base's reading, evaluated at run time. **Items 381 and 386** (decision 86, gcc 15.2's answer data/885w v94, 22; link-884-run's rows): a conversion, a unary `+` or
+  `-`, and an arithmetic, shift, bitwise or comparison operator over a value marked `:eff` carry it (`eff-of`): fold-const.cc's
+  fold_unary (a tcc_unary code) and fold_binary (tcc_binary, tcc_comparison) move the operator into the COMPOUND_EXPR, whose
+  side effect stays, so `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is 0 (v94; 1 before), and, by the same
+  mechanism (the VM's probes 885b b16, b17, b20): `__builtin_isnanf (__imag__ (side () + 2.5i) * 2.0)` is
+  no constant (converted-effect?: `(side (), (float) 5.0)` a temporary), `__builtin_roundevenl (__imag__ (side () + 2.5i) +
+  0.5)` calls roundevenl, and `__builtin_constant_p` of the product is 0 (gcc's answers since, data/885b: the same). **Item
+  385** (decision 86, gcc 15.2's answers data/885b b18, b19): isnan of an operand marked `:eff` with no change of mode is no
+  constant either (builtins.cc's fold_builtin_classify: `x unord x` over a SAVE_EXPR, the effect kept). **Item 383** (decision 86, gcc 15.2's answers data/885w; link-884-run's rows): `__imag__` of a real
+  operand is 0 of other shapes too (`omit-shape?`: a dereference, of a volatile too, a subscript, `->`, an assignment, a comma:
+  v89 to v93 and v97, 6 to 15), `operand-effects` telling a dereference's, a subscript's or `->`'s effect by its operands and
+  its own type (one nested deeper stays unknown); a roundeven builtin's call of an argument with a value has its value in the
+  checker (`roundeven-call`, the builder's rounding), `:eff` kept, so `if (__builtin_roundeven (__imag__ (side () + 2.5i)) !=
+  2.0)` folds after side () is called (v73, 41: gcc folds the call once the argument is gimplified, gimplify_call_expr's
+  fold_call_expr); and the builder folds roundeven of a comma by its last operand's constant, the comma's effect made (v74,
+  `__builtin_roundeven ((side (), 2.5))`, 43), not where that effect is converted with a change of mode (converted-effect?).
+  gcc 15.2's answers to the VM's probes (data/885b run/, link-884-run's rows): `if (__builtin_roundeven (2.5) != 2.0)` folds
+  (b8) and `__builtin_constant_p (__builtin_roundeven (2.5))` is 1 (b9), the call a constant to the checker now;
+  `__builtin_roundevenl ((side (), 2.5))` calls roundevenl (b11); and a comma's roundeven in a condition folds once the comma
+  is gimplified (b10, 41): the checker gives a comma whose last operand has a value, another operand none, that value as
+  `:gv`, which `roundeven-call` takes (`:eff` set) and nothing else reads, and the builder's `part-effects?` makes such a
+  comma's effect. `__builtin_nan ("")`,
   `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
   -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
   __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
@@ -1193,17 +1265,80 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   the VM's own: 169, the call counted). Built on these and not yet answered (the VM's probes 885v): `||` with 1 (`(vn || 1)
   == 0`, `(side () || 1) != 0`, `(x || 1) == 0`), the constant on the left (`(0 && vn) == 0`), `!= 0` (`(side () && 0) !=
   0`), an assignment or a comma as x, `&ug` (a reference dropped), `?:` and `while`. An object's value is not folded (n27). An object's ordered comparison
-  with a NaN is folded by neither compiler (data/885q's n20, as ci's: 884-run's n20). Folded by gcc and not yet by ci,
-  follow-ups owed (data/885q): an object's `==` with a NaN (n21: match.pd's comparison with a NaN constant takes `==` and `!=`
-  under trapping math), a
-  signaling NaN's comparisons (`__builtin_nans`, no constant in ci: n08 to n10) and `__builtin_isless` and its siblings
-  (fold_builtin_unordered_cmp: n11 to n17). An imaginary
+  with a NaN is folded by neither compiler (data/885q's n20, as ci's: 884-run's n20). **Item 359's round A:** `==` and `!=` of
+  an object and a NaN constant (the checker's quiet NaN, or a signaling one of a tag real_nan reads), in either order, fold
+  false and true as a condition (cfold's `nan-object-cmp?`), as match.pd's comparison with a NaN constant takes `==` and `!=`
+  under trapping math, the object dropped (data/885q's n21, `d == __builtin_nan ("")`, 121; clang keeps `nowhere`; 884-run's
+  row): an object of a real floating or integer type, not volatile nor atomic (simple-operand?). Built on the rule and not yet
+  answered (the VM's probes 885z): the NaN on the left (f6a), an int object (f6c), long double's `!=` (f6d), float's (f6e),
+  `!(d == NaN)` (f6h), a signaling NaN (f6i) and a local (f6j) fold. **Its family 7** (decision 86, gcc 15.2's answers
+  data/885z; 884-run's rows): any operand of a real floating or integer type, as fold's `x == NaN` under !HONOR_SNANS, x dropped
+  unless it has a side effect, which stays (omit_one_operand; cleaf keeps the condition live): a volatile object's read made
+  (f6b, 2) and `d + 1.0 == NaN` (f6f, 6) fold false (clang keeps `nowhere` on both); with no side effect (operand-effects
+  `:none`) the comparison is a constant to `__builtin_constant_p` (`nan-obj-val`, `:nanv`: f6g, 7; clang 70); and a NaN builtin
+  the checker folds evaluates nothing (effects?), so that the condition's operand goes and an extern object the unit does not
+  define is never referenced (f6k, 11; clang's link refuses `ud`). Built on these and not yet answered (the VM's probes 885z):
+  `__builtin_constant_p (d + 1.0 == NaN)` is 1 (f7d; 40 before), `f () == NaN` folds with the call made (f7i), and `d ==
+  -__builtin_nan ("")` folds (f7k); `__builtin_constant_p (vd == NaN)` stays 0 (f7c). Also: `__builtin_isless`,
+  `__builtin_isgreater`, `__builtin_islessequal`, `__builtin_isgreaterequal`, `__builtin_islessgreater` and
+  `__builtin_isunordered` of two constants are constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call
+  is built (fold_build_call_array_loc): the operands converted to the wider real type (an integer to the real one's),
+  isunordered 1 when either is a NaN, else 0, and the others the negation of an unordered comparison (`!(x UNGE y)` for
+  isless, UNLE for isgreater, UNGT for islessequal, UNLT for isgreaterequal, UNEQ for islessgreater), which
+  fold_relational_const folds with no trapping guard: 0 when either is a NaN, else the ordered comparison (islessgreater's
+  `!=`); data/885q's n11 to n17 (111 to 117, clang too; 884-run's rows). Not folded, as before: an operand that is no
+  constant (an object, `d`: the VM's probe 885z f4f), hides a side effect (`:eff`), or is of a decimal or complex type, and
+  two integers. Built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p` of one is 1 (f4a; 2
+  before), `case __builtin_isless (1.0, 2.0):` is a case of 1 (f4j; the builder threw a NullPointerException at 2d66cda64),
+  and isunordered of two numbers (f4b, 0), islessgreater of equal numbers (f4c, 0), an int and a float (f4d), a long double
+  NaN (f4e), a float NaN (f4h) and an infinity (f4i) fold. A binary signaling NaN (`__builtin_nans`, `__builtin_nansf`,
+  `__builtin_nansl` of a tag real_nan reads: `:snan-const`) compares as any NaN (`binary`): fold_const_builtin_nan makes it a
+  REAL_CST, and with HONOR_SNANS off by default (no -fsignaling-nans) neither fold_relational_const nor match.pd tells it from
+  a quiet one, so `==` is 0 and `!=` 1 (constants), and an ordered comparison folds false at the condition's jump alone (`:cfv`,
+  c10's rule; data/885q n08 `__builtin_nans ("") < 1.0`, 108, n09, 109, and n10 `== 1.0`, 110; 884-run's rows); it has no
+  value elsewhere (`:v` nil). Its family 7 (decision 86, gcc 15.2's answers data/885z; 884-run's rows): as a condition it is
+  true (cfold's `:snan-const`, `if (__builtin_nans (""))`, f5i, 10; clang keeps `nowhere`), and a negated one is one too, its
+  comparisons folded alike (`-__builtin_nans ("") == 1.0`, f5n, 15, clang too); built on these and not yet answered (885z):
+  `if (-__builtin_nans (""))` is true (f7a). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nans ("") == 1.0)` is 1
+  (f5h; 0 before), and `>=` (f5f), long double's `!=` (f5g) and a tag `"1"` (f5l) fold. An imaginary
   constant is built from its part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its
-  double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). Folded by gcc 15.2 and not yet by ci
-  (data/885q's answers to the VM's probes p01 to p10, follow-ups owed): `__builtin_nan` of a payload (p01 to p03:
-  fold_builtin_nan folds any string real_nan reads), a comparison of complex operands (p05 to p07: fold_relational_const's `==`
-  and `!=` of two complex constants), `?:` of complex operands (p08, p09), and an integer complex quotient (p10). Each stays
-  unfolded, the references kept.
+  double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). **Item 359's round A** (decision 86, gcc 15.2's answers data/885q; 884-run's
+  rows): `==` and `!=` of two complex constants fold part by part, as fold-const.cc's fold_relational_const folds two
+  COMPLEX_CSTs (`complex-eq-val`): each part's comparison a real or integer constant's (a NaN part unordered: `==` 0, `!=` 1),
+  `==` true when both parts' are, `!=` when either is, a real operand converted to the complex type first, its imaginary part 0
+  (p05 `1.0i == 1.0i`, 135; p06 `1.0i != 2.0i`, 136; p07 `(_Complex double) 2.0 == 2.0`, 137). `__builtin_nan`, `__builtin_nanf`
+  and `__builtin_nanl` of any tag real.cc's real_nan reads (`nan-tag?`: blanks, a sign, ignored, and digits of base 16 after
+  `0x`, 8 after another `0`, else 10, to the string's end) are constants, the quiet NaN, as fold-const-call.cc's
+  fold_const_builtin_nan folds them (p01 `if (__builtin_nan ("1"))`, 131; p02 `__builtin_nan ("1") == __builtin_nan ("1")`,
+  132; p03 `if (__builtin_nan ("0x8"))`, 133; clang keeps `nowhere` on p01 and p03); not "x" (p04, a call of nan, as gcc's).
+  Its family 7 (decision 86, gcc's and clang's answer data/885z x3: `double d = __builtin_nan ("1");`'s low byte 1; 884-run's
+  row): a double's payload is kept, real_nan's number in the significand's low bits under the quiet bit (`nan-payload`:
+  0x7ff8000000000001); a tag with a sign or a number from 2^51 up, and `__builtin_nanf`'s and `__builtin_nanl`'s payloads,
+  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
+  before), `" -017"` (f5b) and `__builtin_nanf ("7") != __builtin_nanf ("7")` (f5d) fold, `"08"` (f5c) does not. The comparison is a constant
+  (`:v`) only when every part of both operands is a constant. Its family 7 (decision 86, gcc 15.2's answer data/885z f1d,
+  `double d = 1.0; ... if (d + 1.0i == 2.0i)`, 5; clang keeps `nowhere`; 884-run's row): where a part is none (a part
+  const_binop declined, or one read from an object), a part whose comparison is a constant that decides (`==` 0, `!=` 1)
+  decides the whole as a condition, as fold_binary compares two COMPLEX_EXPRs or COMPLEX_CSTs part by part, the other parts
+  dropped or their side effects kept (`complex-eq-pv`, `:pv`, read by cfold alone; built on it and not yet answered, 885z:
+  `d + 1.0i != 2.0i`, f7h; `__builtin_constant_p` of it stays 0, f7b). The constant one: built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p (1.0i == 1.0i)` is 1
+  (2 before), and a NaN part's `==` (f1b), an integer complex `==` (f1c), `0.1fi == 0.1i` (f1f, false), a real `!=` a complex
+  (f1g) and long double complex `==` (f1h) fold. `?:` of a complex type whose condition is a constant has the parts of the
+  operand it chooses (`:cv`), converted to the result's part type, a real operand's imaginary part 0, as c_fully_fold's
+  fold_ternary takes that operand (p08 `if (1 ? 1.0i : 0.0i)`, 138; p09 `if (0 ? 1.0i : 0.0i)`, 139; clang keeps `nowhere`);
+  a part the operand has none of is none (cfold judges part by part). Built on the rule and not yet answered (the VM's probes
+  885z): `__builtin_constant_p (1 ? 1.0i : 0.0i)` is 1 (2 before), and `1 ? d + 1.0i : 0.0i` (f2b, by its imaginary 1.0), a
+  real operand beside a complex one (f2c), `__imag__` of one (f2d), mixed complex types (f2e), `==` of one (f2f) and a complex
+  int one (f2h) fold. GNU's `?:` of two complex operands is still not built (`GNU ?: of a non-integer`, f2g, as before). An
+  integer complex quotient folds by const_binop's wide algorithm (C's flag_complex_method is 2, c-opts.cc), each step a
+  TRUNC_DIV_EXPR, MULT_EXPR, PLUS_EXPR or MINUS_EXPR in the part type: when |c| < |d|, ratio = c / d, div = d + c ratio, and
+  ((a ratio + b) / div) + ((b ratio - a) / div)i, else ratio = d / c, div = c + d ratio, and ((b ratio + a) / div) + ((b - a
+  ratio) / div)i; a step's division by 0 folds none (p10 `(4 + 2i) / (1 + 1i)` is 3 - i, 140; clang keeps `nowhere`). Built on
+  the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p` of it is 1 (f3d; 2 before), and `(1 + 1i) / (1 +
+  3i)` (f3b, 0), `4 / (1 + 1i)` (f3e), an unsigned one (f3f) and `(-1 - 1i) / (-3 + 5i)` (f3g, 0) fold. gcc 15.2's answers
+  data/885z settle the round's open rows as ci builds them: `__builtin_constant_p` of `1.0i == 1.0i` (f1a), of `1 ? 1.0i :
+  0.0i` (f2a) and of `(4 + 2i) / (1 + 1i)` (f3d) is 1, of `__builtin_nans ("") == 1.0` 1 (f5h, 9), and `case __builtin_isless
+  (1.0, 2.0):` is a case of 1 with no diagnostic (f4j, 11); clang gives the same five.
 - **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
   `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
   complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`
@@ -1347,11 +1482,39 @@ knows gcc's builtins the corpora and musl's headers use (122 distinct in c-tortu
 
 `va_start`, `va_end`, `va_copy` and C23's one-argument `va_start` (`__builtin_c23_va_start`) are calls
 of their builtins. `__builtin_va_copy (d, s)` is never `d = s`, which cc's prelude makes of it and gcc refuses, `va_list` being an
-array. ci's `va_list` is the cursor itself, though, not x86-64's one-element array: a `va_list` parameter is a copy, not a pointer to
-the caller's, so `va_copy` into one writes the callee's copy and a caller that reads its own `va_list` afterwards faults (after-tag
-276, 879's review 4: data/879/review/va4.c, gcc 0, ci 139). Refusing `va_copy` into a parameter would refuse gcc's va-arg-14.c,
-which ci passes (its caller never reads the `va_list` again); the cure is the model, `va_list` as the array (the builtins taking
-the decayed address), left open. `__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
+array.
+
+**`va_list` is x86-64's array** (after-tag 276, 879's review 4). The checker's `__builtin_va_list` is gcc's x86-64 type
+(i386.cc's `ix86_build_builtin_va_list_64`), `struct __va_list_tag { unsigned int gp_offset; unsigned int fp_offset; void
+*overflow_arg_area; void *reg_save_area; }[1]`, in place of cc's prelude typedef `void *__builtin_va_list` (repr/c's text and the
+forms it reads are unchanged: `check-unit` puts the type in place of that one builtin typedef, `va-list-forms`). So, as gcc:
+`sizeof (va_list)` is 24 and its alignment 8; a `va_list` parameter is adjusted to `struct __va_list_tag *` and a `va_list` object
+decays to it (`_Generic` on a `va_list` object sees the pointer); `&ap` is a `va_list *`, and a function given `ap` works on the
+caller's `va_list`, not on a copy. The builtins take the operand's decayed value, the tag's address A:
+- `va_start (ap, …)` (and C23's one-argument form) stores gp_offset 48 and fp_offset 176 at A (every register used up: SysV's
+  overflow path, which is what ci's cursor is) and the frame's first variadic slot at A+8, overflow_arg_area (the node `vastart`);
+  reg_save_area is left as it was (no path reads it once gp_offset is 48 and fp_offset 176);
+- `va_arg (ap, T)` reads the slot at the cursor at A+8 and advances it (the node `vaarg`, a slot of 8 bytes or the type's size
+  rounded to 8, as before);
+- `va_copy (d, s)` copies the 24 bytes of s's tag to d's, so `va_copy` into a `va_list` parameter writes the caller's `va_list`
+  (data/879/review/va4.c: gcc 0, ci 139 before the model, 0 since; gcc's va-arg-14.c, `va_copy (param, local)`, stays a pass);
+- `va_end (ap)` evaluates its operand.
+
+The nodes are those of the cursor model with their address operand moved to A+8, so cirun and AOT (cf2g) are unchanged. musl's
+`va_list` is the same type (its `<stdarg.h>`: `__builtin_va_list`), so its `vfprintf`'s `va_copy (ap2, ap)` and `printf_core (…,
+&ap2, …)` take the array and its address as under gcc. Where ci's layout cannot be gcc's it is not: the variadic arguments are
+not in registers (no reg_save_area of ci's), so a program that reads gp_offset or reg_save_area itself sees ci's values above,
+not gcc's (one that compares them is undefined anyway). **Ruled as built** by the user, 2026-12-22 (after-tag 427): ci keeps its own values inside gcc's layout
+(gp_offset 48 and fp_offset 176 after `va_start`, reg_save_area unwritten, the cursor in overflow_arg_area), and the checker
+supplies the type over the prelude's unchanged text, so repr/c's reader key and forms do not move. The crops whose lowered C runs on ci held ci's `va_list` as the cursor:
+LLVM's lowering for llvmi (arbace.cpp.lower's `*ci*`) wrote its own `va_start` (a `void *` cursor copied into the IR's SysV
+`va_list`) and passed a `va_list` to libc's v* functions as its overflow_arg_area; C++'s (cppi) read clang's inline va_arg
+fields through `cx$va_f0` .. `cx$va_f3` defined onto that cursor. Both now take ci's `va_list` as the IR's own SysV `va_list`:
+llvmi lowers `llvm.va_start`, `va_end` and `va_copy` to the builtins and passes a `va_list` as its address, as for gcc, and
+cppi's macros are the fields' addresses, as for gcc. cc's checker types `va_list` as `void *`, so the annotations of a file
+whose items print a `va_list`'s type differ from cc's there: the class `cc-va-list` (`bin/ci annotations`).
+
+`__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
 musl's); a builtin outside it is a class `builtin` (deferred): since queue 854 (after-tag 151) the builder refuses a call of a
 `__builtin_` name it has no implementation of by name, before the program runs (`refused builtin: the builtin NAME (not
 implemented by ci)`, the records' class `missing-builtin`), where cirun faulted on the undefined function at its first call
@@ -1386,7 +1549,7 @@ that name, the unit's own static one first, and C's link refuses an undefined on
 c/target/has.tsv is gcc 15.2's answers (gcc's `names_builtin_p`, gcc/c/c-decl.cc: 1 for every builtin function gcc declares), so
 the builder builds the builtins that answer 1: `__builtin_extract_return_addr` and `__builtin_frob_return_addr` (the address
 unchanged, x86-64), `__builtin_ia32_pause` (no effect), `__builtin_return` (the function returns the value its `__builtin_apply`
-block holds, its own return type's class), `__builtin_LINE` (the call's source line: a `#line` before it is not seen),
+block holds, its own return type's class), `__builtin_LINE` (the call's presumed line, as `__LINE__`'s: a main-file call's line under the read's `:line-map`, §10.3, item 415; gcc's and clang's "100 100" for data/c406's run/builtin-line.c),
 `__builtin__Exit` (musl's `_Exit`), `__builtin_complex` (the complex value of its parts). One is not: `__builtin_has_attribute`
 (gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. A name has.tsv does not hold
 answers 0 (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
@@ -1395,6 +1558,17 @@ checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so thei
 `fwrite`, `index`, `mempcpy`, `strdup`, `atol` and the like) and their arguments were not converted (`__builtin__exit (3.9)`);
 test/c/run/builtin-lib-types.c. `__builtin_printf_unlocked` and `__builtin_fprintf_unlocked` call the program's own function;
 musl defines neither, so a program without one is refused by name, as gcc's link refuses it (`builtin-unlocked`).
+The control (item 202, the VM's c282, as queue 854's review asked the 78 names of its fix round by script):
+`c.judge-test/builtin-alias-prototypes` spells each prototype the checker has for a name of `builtin-aliases` (but
+`builtin-unlocked`'s two) in C, the prelude's first as `call` looks it up, and asserts it compatible with `&NAME` as musl
+1.2.6's headers declare it, in one unit under the C target's headers: 261 of the 273 are, and two classes stand, each named.
+Nine take a `FILE *` the prelude and `lib-builtin-fns` spell `void *` (`fprintf`, `fputc`, `fputs`, `fputs_unlocked`, `fscanf`,
+`fwrite`, `putc`, `vfprintf`, `vfscanf`; gcc's builtin-types.def has `fileptr_type_node` for it), and `nan`, `nanf` and `nanl`
+take a `char *` where gcc 15.2 (builtins.def:580-582, `BT_FN_DOUBLE_CONST_STRING`) and musl take a `const char *`. The prelude is
+cc's Builtin, which the annotation check's reference (tools/ccdump) reads too, and no diagnostic of ci's tells the two apart
+(ci gives none for a discarded `const`), so it stays as it is, a `const char *` in the checker's own tables over the prelude's to
+come once ci diagnoses a discarded qualifier: **ruled as built** by the user, 2026-12-22. Before queue 870 the control failed on its 29
+names (no prototype).
 
 **Constructors and destructors** (queue 870, after-tag 201). The functions a `constructor` or `destructor` attribute
 names run as gcc 15.2 -O0's do on x86-64 with musl. The link (`link-text` and `build-program-direct` alike,
@@ -1480,10 +1654,17 @@ cleanup-exit.c; judge_test's `cleanup-diagnostics`.
 above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
 an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
-row of §14 (found by the same probes, not ruled): an undefined weak function's address isn't null, though an object's is; the
-`scalar_storage_order` and `hardbool` attributes; `__start_SEC` and `__stop_SEC`; an object put in `.init_array` by `section`;
-a `register` variable bound to `rsp`; a declaration's asm name; and `_Pragma`, which §9.2 gives a form and the reader drops, so
-`_Pragma ("pack (1)")` packs nothing.
+row of §14 (found by the same probes, not ruled): the `scalar_storage_order` attribute (a refusal moves six `:pass` rows, the
+three torture tests that use it: main's and the user's choice); and a declaration's asm name. Loud since: an undefined weak function's reference (the link names it;
+gcc gives a null address, as an object's) and `__start_SEC` and `__stop_SEC` (the link names them). Refused by name since
+main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
+`hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built); an object put in
+`.init_array`, `.fini_array` or `.preinit_array` (or a numbered one, `.init_array.NNNNN`) by `section` ("the attribute section
+(\".init_array\") on an object"; the start and exit code does not run what it holds), an object in a section of another name
+built as before; a block's `register` variable bound to the stack pointer (`rsp`, `esp`, `sp`, a leading `%` allowed: "a
+register variable bound to the stack pointer (rsp)"; gcc reads the register there, ci read an unset local), one bound to another
+register built as before. `_Pragma` was another (`_Pragma ("pack (1)")` packed
+nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused by name.
 
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
 decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
@@ -1678,6 +1859,12 @@ of a call) is a form there:
 - `(c/pragma ...)` is read by the checker for the pragmas that change the program: `pack` (layout),
   `STDC FP_CONTRACT`, `STDC FENV_ACCESS`, `STDC CX_LIMITED_RANGE`, GCC's `weak`, `redefine_extname`,
   `visibility`; the others (`once`, `GCC diagnostic`, `GCC optimize`) are the layer's only.
+- The `_Pragma` operator (after-tag 227): one written in the main file, which the preprocessor executed, is placed by the offset
+  of its `(` as a `#pragma` line is, between items or a body's statements, its text the destringized pragma's tokens with single
+  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One the forms hold no place for (a macro's
+  expansion, whose tokens stand at the invocation; one inside a declaration or an expression) leaves no form, as before, but a
+  `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
   on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
   read (`*include-inside*`), the pragmas of a re-entered main file (`MAIN#again`, whose offsets do not tell its copies apart) are
@@ -1835,6 +2022,36 @@ the bytes before the first; the printer writes them in order (a form without `:c
 `#line` is a directive form (§9.2); positions in the forms are the file's raw positions (as Go forms'
 §10.3), so the printed directive adjusts them again in the reference.
 
+The checker's diagnostics name the presumed line, gcc's (item 406, 2026-12-22): the read carries `:line-map`
+(`arbace.repr.c/line-map`, `[[RAW N] ...]`: from the main file's raw line RAW on, its lines are N, N+1, ...). Since item 414 it
+has one source, the preprocessor's own numbering, which also gives `__LINE__` and `__FILE__` and the preprocessor's positions:
+the preprocessor numbers the lines after each `#line` and GNU linemarker it *executes* and records the number on the directive's
+layer entry (`:next`, the offset of the line after it; `:presumed`, that line's number), which `line-map` reads. `#line`
+is libcpp's do_line: its operands macro-replaced (6.10.4p5: `#line L`, L any macro, a header's, a function-like one's or a `-D`'s
+too; `#line __LINE__`, the directive's own presumed line: `#line L` with L 900, then `#line __LINE__`, number the lines 900 and
+901, gcc's and clang's answers, data/c406), a digit sequence (C23's digit separators dropped) and at most a string literal.
+A linemarker `# N "FILE" FLAGS...` is do_linemarker's (no macro replaced). The line numbered is the one after the directive's
+end, past a block comment or a splice that spans its new-line (gcc's count; clang numbers from the `#line`'s first line, one
+more after such a comment). A directive of an inactive group numbers nothing (6.10.1p6; data/c406's pp-line-inactive.c: `__LINE__`
+6 after `#if 0`'s `#line 700`, 701 before item 414), and one ci's read places no form for (between an initializer's elements,
+inside an expression) numbers the lines all the same. cc numbers every `#line` of a digit sequence as it parses the file, an
+inactive group's too, and reads no linemarker: the port still does so at parse time for a `#line` outside every conditional
+group whose operands are a digit sequence and at most a string literal (the same for every execution, so the parse's errors after
+it are presumed too), and numbers the rest when it executes them; a file with such a directive is parsed for each unit (its
+own positions), not shared (pp.ae's file-cache). A file entered twice in a unit keeps one numbering (one CFile, the last execution's
+at a directive). `arbace.c.check`'s errors of the main file and its lexical pedwarns (`arbace.repr.c.pedantic`'s notes, in the
+read's errors too) apply it; the forms' `:line`, the `__extension__` lines and the annotations' lines stay raw; the builder's
+`__builtin_LINE` applies it to a main-file call (§7.9, item 415). Not read: a header's own `#line` (a unit's errors are `FILE:LINE`, raw). C++'s read (repr/cpp) shares the
+preprocessor and its numbering. In the checker's `-pedantic-errors` mode each linemarker the main file executes is also
+libcpp's pedwarn at its own line, "style of line directive is a GCC extension" (item 416, gcc's and clang's answers data/c406;
+`arbace.repr.c`'s linemarker-notes, among the lexical notes; clang says "this style of line directive is a GNU extension",
+recorded, not followed). **Ruled as built** by the user, 2026-12-22: the new message takes gcc's words, since the checker had none; the
+'0o' pedwarn keeps the checker's "'0o' prefixed constants are a C2Y feature" where gcc 15.2 adds "or GCC extension" (its line
+agrees), as dg-wording.edn's rule keeps the checker's wording. c.judge-test `line-directive-presumed`
+(test/c/judge/line-directive/'s rows).
+**Ruled as built** by the user, 2026-12-22: a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes
+`FILE:LINE:`), the form every judge of ci's reads as the main file's.
+
 A raw string literal (gnu99's and later GNU modes') is read as the file's characters, but a CRLF line end in it is one new-line,
 as libcpp and clang read the file (after-tag 267; arbace.repr.c.lex's `raw-string`, C++'s too): its value, its length and the
 print hold no `\r` of a line end. Its lines are no directives, and a `c/define`'s text holds one whole.
@@ -1860,6 +2077,16 @@ doc comments: no comment becomes a doc string. `:full` keeps them as data (§10.
 | positions, comments, spellings (`:full`) | the text |
 
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
+
+gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
+(`arbace.c.dg`) and the annotations' (`arbace.repr.c.annot/port-dump`) pass the file's `-pedantic-errors`, with the lexical
+notes. ci's run path (`arbace.c.run/check-read`: `bin/ci check`, `run`, the link's judges) passes neither, so no pedwarn is an
+error there whatever the options say (item 405, 2026-12-22: a `const char *` passed to a `char *` parameter is the dg judge's
+error at gcc's line, `passing argument 1 discards qualifier from pointer target type`, and ci's run accepts it under
+`-pedantic-errors`; c.judge-test `discarded-qualifier-pedantic`). **What the run path's mode would need (open, not built):**
+check-read passing the file's `:pedantic` and the read's `:notes` and `:ext-lines`; a census of every record read with a
+`-pedantic*` option (the gcc.dg files at their dg-options), each new refusal gcc's; and the user's word on the wording, since
+the checker keeps its own (test/c/dg-wording.edn's `:qualifier-discard`: gcc names the qualifier and the function).
 
 The type of every expression; the integer promotions, the usual arithmetic conversions, lvalue, array
 and function conversions (6.3); the default argument promotions; null pointer constants; which `+` is

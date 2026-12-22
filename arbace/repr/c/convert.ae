@@ -1834,7 +1834,8 @@
                            (doseq [f (if (and t (= 1 (count fs))) [(addm (first fs) {:c/macro-stmt t})] fs)]
                              (.add out [:decl (at d f)])))
           :BlockItemStmt (doseq [s (stmt-items (g bi :Statement))] (.add out [(if (and (seq? s) (= (first s) 'c/attr-decl)) :stmt :stmt) s]))
-          :BlockItemLabel (.add out [:decl (Lv (cons 'c/local-labels (map #(keyword (tsrc (g % :Token2))) (chain (g (g bi :LabelDeclaration) :IdentifierList) :IdentifierList))))])
+          ;; item 389: the declaration's line (the checker's "duplicate label declaration" and "used but not defined" are there)
+          :BlockItemLabel (.add out [:decl (at bi (Lv (cons 'c/local-labels (map #(keyword (tsrc (g % :Token2))) (chain (g (g bi :LabelDeclaration) :IdentifierList) :IdentifierList)))))])
           :BlockItemFuncDef (.add out [:decl (function-definition (g bi :DeclarationSpecifiers) (g bi :Declarator) nil (g bi :CompoundStatement) nil bi)])))
       (when-let [[from t j] @pending]
         (when (= i j) (mark! from t) (reset! pending nil))))
@@ -2212,6 +2213,29 @@
         (if (> (aget los m) off) (recur a m) (recur (inc m) b)))
       a)))
 
+(defn- pragma-operator-text
+  "A `_Pragma` layer entry's pragma (the preprocessor's :text is the #pragma line it destringized into, `#pragma` joined to the
+  rest): the text after `#pragma`, single spaces as a #pragma line's form has them."
+  ^String [e]
+  (str/trim (subs ^String (:text e) (min 7 (count (:text e))))))
+
+(defn- pragma-operators
+  "After-tag 227: the main file's executed `_Pragma` operators written in it (the layer's \"_Pragma\" entries whose offset, their
+  `(`'s, follows the word `_Pragma` in the main file's bytes; one a macro's expansion made is placed at the invocation, not here),
+  as directives to place (§9.2: `^:c/operator (c/pragma TEXT)`): [{:off :pragma-op}]."
+  [layer]
+  (let [^bytes src (cx :main-bytes)
+        main (cx :main-name)]
+    (for [e layer
+          :when (and src (= "_Pragma" (:directive e)) (= main (:file e)) (:off e))
+          :let [off (long (:off e))]
+          :when (and (< off (alength src)) (== 40 (aget src off))
+                     (let [b (fn [^long k] (char (bit-and 0xff (long (aget src k)))))
+                           k (loop [k (dec off)] (if (and (>= k 0) (Character/isWhitespace (char (b k)))) (recur (dec k)) k))]
+                       (and (>= k 6) (= "_Pragma" (String. src (int (- k 6)) 7 "ISO-8859-1"))
+                            (or (< k 7) (not (let [c (char (b (- k 7)))] (or (Character/isLetterOrDigit c) (= c \_))))))))]
+      {:off off :pragma-op (pragma-operator-text e)})))
+
 (defn- place-directives!
   "Places the main file's active directives (those the preprocessor executed: the layer's offsets, and
   every directive of an executed conditional family) between the items of the statement lists of `tu`
@@ -2257,6 +2281,8 @@
         ;; CS275 (a): an executed family's group the main pass skipped, kept as its text (a c/directive of the lines between
         ;; the family's two lines), for a file that includes itself, whose second pass takes it: placed with its family
         active (sort-by :off (concat active
+                       ;; after-tag 227: the main file's own _Pragma operators, placed as its #pragma lines are
+                       (pragma-operators layer)
                        (for [[a b] inactive-ranges
                              :let [la (first (filter #(= (:off %) a) dls))
                                    start (long (or (:end la) b))
@@ -2365,7 +2391,7 @@
       ;; 378 item 2: an executed directive of a span that is not a conditional family's line (#define, #undef, #pragma, ...):
       ;; kept only when an invocation holding it is printed as its text (judged after the conversion: macro-directives!)
       (doseq [d active
-              :when (and (not (:inactive d)) (not (.get fam (:off d))) (contains? executed (:off d)) (in-span? (:off d)))]
+              :when (and (not (:inactive d)) (not (:pragma-op d)) (not (.get fam (:off d))) (contains? executed (:off d)) (in-span? (:off d)))]
         (.add ^ArrayList (cx :span-dirs) (:off d))))
     ;; a conditional family's lines all in one list, else none of them
     (let [drop (HashSet.)]
@@ -2378,7 +2404,10 @@
               :when (and w (not (.contains drop (:off d))))]
         (let [[owner idx] w
               ^HashMap m (or (.get placed owner) (let [m (HashMap.)] (.put placed owner m) m))]
-          (.put m idx (conj (or (.get m idx) []) [(:off d) (vary-meta (if-let [t (:inactive d)] (list 'c/directive t) (directive-form d))
+          (.put m idx (conj (or (.get m idx) []) [(:off d) (vary-meta (cond
+                                                                         (:inactive d) (list 'c/directive (:inactive d))
+                                                                         (:pragma-op d) (with-meta (list 'c/pragma (:pragma-op d)) {:c/operator true})
+                                                                         :else (directive-form d))
                                                                          assoc :line (line-of (:off d)))])))))
     placed))
 
@@ -2819,7 +2848,15 @@
                             e (:layer r)
                             :when (and (= "enter" (:directive e)) (= main-name (:from e)) (<= lo (long (:off e)) hi))]
                       (when-not (contains? placed-offs (:off e))
-                        (refuse :split-declaration "a declaration that begins in one file and ends in another" ed)))]
+                        (refuse :split-declaration "a declaration that begins in one file and ends in another" ed)))
+                  ;; after-tag 227: a main-file `_Pragma ("pack ...")` the forms hold no place for (a macro's expansion, inside a
+                  ;; declaration or an expression) would lay out the records after it unpacked, silently: refused by name
+                  _ (doseq [e (:layer r)
+                            :when (and (= "_Pragma" (:directive e)) (= main-name (:file e)) (:off e)
+                                       (re-find #"^pack\b" (pragma-operator-text e))
+                                       (not (contains? placed-offs (:off e))))]
+                      (refuse :pragma-operator (str "_Pragma (\"" (pragma-operator-text e) "\") where the forms hold no place for it"
+                                                    " (a macro's expansion, or inside a declaration)")))]
               (binding [*cx* (assoc *cx* :placed placed
                                     ;; D342-1 (a): the offsets of the main file's #include lines placed between a list's elements
                                     ;; or a body's items (straddles?)

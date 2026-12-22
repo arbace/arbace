@@ -81,6 +81,40 @@
                               (checkout-c-lines root))
                          "UTF-8")))
 
+(def musl-key-inputs
+  "What musl's forms depend on, relative to the checkout (bin/lib/ci/musl's key, CS211): repr/c, the libc's reader, the host and
+  the target; configure's two generated headers besides (musl-forms-key)."
+  ["arbace/repr/c.ae" "arbace/repr/c" "arbace/c/musl.ae" "test/c/host" "c/target"])
+
+(defn musl-forms-key
+  "Item 408: the checkout's key of musl's forms cache, bin/lib/ci/musl's `key` computed here: the SHA-256 of sha256sum's lines
+  (`HEX  PATH`) over every regular file under musl-key-inputs in byte order, then `HEX  -` for each of musl's
+  obj/include/bits/alltypes.h and syscall.h that is there. The shared store .tmp/shared/ci-musl-forms/KEY is named by it."
+  ^String [^String root]
+  (let [files (fn files [^String rel]
+                (let [f (File. root rel)]
+                  (cond (.isDirectory f) (mapcat #(files (str rel "/" (.getName ^File %))) (.listFiles f))
+                        (.isFile f) [rel])))
+        bytes-of (fn [^File f] (java.nio.file.Files/readAllBytes (.toPath f)))
+        m (str root "/.tmp/ci-musl/musl-1.2.6/obj/include/bits/")]
+    (sha256-hex (.getBytes (str (str/join (for [r (sort (mapcat files musl-key-inputs))] (str (sha256-hex (bytes-of (File. root ^String r))) "  " r "\n")))
+                                (str/join (for [h ["alltypes.h" "syscall.h"] :let [f (File. (str m h))] :when (.isFile f)]
+                                            (str (sha256-hex (bytes-of f)) "  -\n"))))
+                           "UTF-8"))))
+
+(defn check-musl-forms!
+  "Item 408: musl's forms cache at `forms` trusted only when its key (forms/key, bin/lib/ci/musl's) is the checkout's
+  (musl-forms-key): a cache read by another repr/c, host or target, or by another checkout, is refused, never read (`bin/ci
+  musl ensure` rereads it, or takes the shared store's copy at the checkout's key)."
+  [^String forms ^String root]
+  (let [k (File. forms "key")
+        have (when (.isFile k) (str/trim (slurp k)))
+        want (musl-forms-key root)]
+    (when-not (= have want)
+      (throw (ex-info (str "musl's forms cache " forms " is not the checkout's (its key " (or have "absent") ", the checkout's "
+                           want "): bin/ci musl ensure")
+                      {:ci/musl-stale {:forms forms :key have :want want}})))))
+
 (defn- musl-key
   "The forms cache's key (bin/lib/ci/musl's forms/key), else its index's digest."
   ^String [^String root]
@@ -141,8 +175,10 @@
     @d))
 
 (defn library
-  "musl as a prebuilt library: arbace.c.musl/library's {:root :index :by-name :checked} with prebuilt's keys."
+  "musl as a prebuilt library: arbace.c.musl/library's {:root :index :by-name :checked} with prebuilt's keys, its forms cache's
+  key the checkout's (check-musl-forms!, item 408)."
   [h ^String root]
+  (check-musl-forms! (musl/forms-root root) root)
   (let [lib (musl/library h root)]
     (prebuilt lib root "musl" (musl-key root) #(check-unit lib %))))
 
@@ -199,7 +235,8 @@
   "A node program's function names, [UNDEFINED DEFINED], each a set. Undefined, those no command defines: ci resolves each by
   its name at its first call, a native of
   its table or the fault \"undefined function NAME\". A function is defined by code, native or mcode, or by a fnalias whose
-  chain of targets ends at one (837's review, L1: an alias of an undefined function faults as that function does)."
+  chain of targets ends at one (837's review, L1: an alias of an undefined function faults as that function does). Since item
+  281 C's link writes no fnalias: an alias is its target's function, and an undefined target is named alone."
   [^String text]
   (let [names (into {} (map (fn [[_ i n]] [i n]) (re-seq #"(?m)^\(fn (\d+) \"([^\"]*)\"\)" text)))
         defd (set (map #(nth % 2) (re-seq #"(?m)^\((code|native|mcode) (\d+)" text)))

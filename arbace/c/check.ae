@@ -61,6 +61,8 @@
     (when @(cx :annotating)
       ;; GNU's vector types (cc's checker reads them as their elements)
       (when (.contains s "vector(") (when-let [^java.util.Set fs (cx :feats)] (.add fs :vector-types)))
+      ;; after-tag 276: x86-64's va_list (va-list-forms), cc's void *
+      (when (.contains s "__va_list_tag") (when-let [^java.util.Set fs (cx :feats)] (.add fs :cc-va-list)))
       (.add a s))))
 
 (defn- feat!
@@ -69,13 +71,29 @@
   [k]
   (when-let [^java.util.Set fs (cx :feats)] (.add fs k)))
 
+(defn presumed-line
+  "Item 406: the line gcc names for the main file's raw line `ln` (the forms' :line, SPEC §10.3) under a read's :line-map `lm`
+  (arbace.repr.c/line-map, from the `#line`s and linemarkers the preprocessor executed); `ln` itself without one. Item 415: the
+  builder's __builtin_LINE too."
+  [lm ln]
+  (if (and (seq lm) (integer? ln))
+    (let [[b p] (last (take-while #(<= (long (first %)) (long ln)) lm))]
+      (if b (+ (long p) (- (long ln) (long b))) ln))
+    ln))
+
+(defn- presumed
+  "Item 406: presumed-line under the checked read's :line-map."
+  [ln]
+  (presumed-line (cx :line-map) ln))
+
 (defn- err!
-  "An error of the reference's that the checker diagnoses."
+  "An error of the reference's that the checker diagnoses, at the presumed line of a main-file form (item 406: a `#line`
+  applied, as gcc's diagnostics are; *line* itself stays raw, as the forms' lines and the __extension__ lines are)."
   [^String msg]
   (let [^ArrayList es (cx :errors)]
     ;; c-tails: gcc stops at no count (-fmax-errors=0, its default): 100 cut c23-constexpr-3.c's line 161 on; a runaway's bound
     (when (< (.size es) 10000)
-      (.add es (str (when *unit* (str *unit* ":")) *line* ": " msg)))))
+      (.add es (str (when *unit* (str *unit* ":")) (if *unit* *line* (presumed *line*)) ": " msg)))))
 
 (defn- pedwarn!
   "A pedwarn of gcc's, an error under -pedantic-errors (CS132): only when the file's options ask for that, and not
@@ -1800,6 +1818,33 @@
 
 (defn- res [t & {:as m}] (merge {:t t} m))
 
+(defn- roundeven-call
+  "Item 383 (decision 86, gcc 15.2's answer data/885w v73, 41): a __builtin_roundeven, roundevenf or roundevenl call (b) of one
+  argument whose result a has a value (not a signaling NaN), the value fold_const_call's roundeven gives (ties to even), as the
+  builder's roundeven-const builds it; :eff kept from a (gcc folds `__builtin_roundeven (__imag__ (side () + 2.5i))` only after
+  gimplifying the argument, gimplify_call_expr's fold_call_expr: no constant to __builtin_constant_p), so a condition that
+  compares it folds (`!= 2.0`) and its operand's effect is made (the builder's part-effects?). An argument hiding a side effect
+  converted with a change of mode is none (converted-effect?: v82's roundevenl calls roundevenl); nil when none."
+  [^String b ras]
+  (let [a (first ras)
+        ;; item 383's fix-up (data/885b b10): a comma's gimplified value (:gv), its effect kept (:eff)
+        a (if (and (nil? (:v a)) (:gv a)) (assoc a :v (first (:gv a)) :ld (second (:gv a)) :eff true) a)
+        v (:v a) ld (:ld a)
+        k (case b "__builtin_roundeven" :double "__builtin_roundevenf" :float :ldouble)
+        at (unq (:t a))]
+    (when (and (= 1 (count ras)) (number? v) (nil? (:snan a)) (not (:snan-const a)) at (or (int-type? at) (float-type? at))
+               (not (#{:dec32 :dec64 :dec128 :dec64x} (:k at))) (not (converted-effect? a {:k k})))
+      (let [x (double v)
+            [rv rld] (case k
+                       :float [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
+                       :ldouble (if (or (Double/isNaN x) (Double/isInfinite x))
+                                  [x nil]
+                                  (let [^java.math.BigDecimal bd (if (instance? java.math.BigDecimal ld) ld (java.math.BigDecimal. x))
+                                        q (.setScale bd 0 java.math.RoundingMode/HALF_EVEN)]
+                                    [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
+                       [(Math/rint x) nil])]
+        (cond-> (res {:k k} :v rv :ld rld) (:eff a) (assoc :eff true))))))
+
 (defn- emit!
   "The annotation of an expression node (its type decayed, its integer value when constant; a bit-field
   its type promoted, as cc writes it)."
@@ -2158,7 +2203,7 @@
                                 :else nil)))
           ps (when (and pa pb (not (#{:float16 :bf16} k)))
                (cond
-                 (and cb (= op '/)) (when (float-type? pt)
+                 (and cb (= op '/) (float-type? pt)) (when (float-type? pt)
                                       ;; item 353: (a + bi) / (c + di) = ((ac + bd) + (bc - ad)i) / (c^2 + d^2), each part
                                       ;; rounded once from its exact ratio
                                       (let [[a b c d] (map exact [re1 im1 re2 im2])]
@@ -2171,6 +2216,24 @@
                                                     my (mpc-quot-part (.subtract (.multiply b c) (.multiply a d)) den k)
                                                     part (fn [^java.math.BigDecimal m] (if (wide-formats k) (res pt :v (exact-double m false) :ld m) (res pt :v (.doubleValue m))))]
                                                 (when (and mx my) [(part mx) (part my)])))))))
+                 ;; item 359's round A (decision 86, gcc 15.2's answer data/885q p10, 140): integer parts' quotient by
+                 ;; const_binop's wide algorithm (C's flag_complex_method 2, c-opts.cc), each step a TRUNC_DIV_EXPR,
+                 ;; MULT_EXPR, PLUS_EXPR or MINUS_EXPR in the part type: when |c| < |d|, ratio c / d, div d + c ratio,
+                 ;; ((a ratio + b) / div) + ((b ratio - a) / div)i; else ratio d / c, div c + d ratio, ((b ratio + a) / div) +
+                 ;; ((b - a ratio) / div)i; a step's division by 0 folds none (`(4 + 2i) / (1 + 1i)` is 3 - i)
+                 (and cb (= op '/) (int-type? pt))
+                 (let [w (fn [r] (when (and r (integer? (:v r))) (res pt :v (wrap (:v r) pt))))
+                       ib (fn [o x y] (when (and x y) (w (binary o x y))))
+                       ab (fn [x] (when x (res pt :v (wrap (.abs (biginteger (:v x))) pt))))]
+                   (when (and re1 im1 re2 im2)
+                     (let [la (ab re2) lb (ab im2)]
+                       (if (neg? (compare (:v la) (:v lb)))
+                         (let [ratio (ib '/ re2 im2)
+                               div (ib '+ im2 (ib '* re2 ratio))]
+                           [(ib '/ (ib '+ (ib '* re1 ratio) im1) div) (ib '/ (ib '- (ib '* im1 ratio) re1) div)])
+                         (let [ratio (ib '/ im2 re2)
+                               div (ib '+ re2 (ib '* im2 ratio))]
+                           [(ib '/ (ib '+ (ib '* im1 ratio) re1) div) (ib '/ (ib '- im1 (ib '* re1 ratio)) div)])))))
                  (and ca cb) (case op
                                (+ -) [(bin op re1 re2) (bin op im1 im2)]
                                * (if (float-type? pt)
@@ -2372,6 +2435,42 @@
       (let [c (compare a b)]
         (if (case op == (zero? c) != (not (zero? c)) < (neg? c) <= (<= c 0) > (pos? c) >= (>= c 0)) 1 0)))))
 
+(declare binary)
+
+(defn- complex-eq-val
+  "Item 359's round A (decision 86, gcc 15.2's answers data/885q p05 to p07, 135 to 137): `==` (op) or `!=` of the constant results
+  ra and rb in the complex type t, as fold-const.cc's fold_relational_const folds two COMPLEX_CSTs: each part's comparison a real
+  (or integer) constant's (`binary`: a NaN part unordered, `==` 0 and `!=` 1), `==` true when both parts' are (TRUTH_ANDIF_EXPR),
+  `!=` when either is (TRUTH_ORIF_EXPR); a real operand is converted to t first, its imaginary part 0 (c-typeck.cc's
+  build_binary_op: p07's `(_Complex double) 2.0 == 2.0`). nil unless every part of both is a constant (complex-parts: a part
+  const_binop declined, or one read from an object, is none; fold_binary's part-wise comparison of COMPLEX_EXPRs is not taken).
+  No feature is noted (feat!) here."
+  [op ra rb t]
+  (binding [*cx* (dissoc *cx* :feats)]
+    (let [pt (:of (unq t))
+          pa (complex-parts ra pt) pb (complex-parts rb pt)]
+      (when (and pa pb (every? some? pa) (every? some? pb))
+        (let [[r i] (map #(:v (binary op %1 %2)) pa pb)]
+          (when (and (integer? r) (integer? i))
+            (if (= op '==)
+              (if (and (= 1 r) (= 1 i)) 1 0)
+              (if (or (= 1 r) (= 1 i)) 1 0))))))))
+
+(defn- complex-eq-pv
+  "Item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f1d, 5: `d + 1.0i == 2.0i` folds false): `==` (op) or
+  `!=` of the results ra and rb in the complex type t when some parts are no constant, as fold-const.cc's fold_binary compares two
+  COMPLEX_EXPRs or COMPLEX_CSTs part by part (rcond, icond): a part whose comparison is a constant that decides (`==` 0, `!=` 1)
+  decides the whole, omit_two_operands dropping the other parts (their side effects kept: cleaf); nil when none decides. The
+  builder's cfold reads it (:pv); the comparison is no constant (`:v` nil), as before. No feature is noted (feat!) here."
+  [op ra rb t]
+  (binding [*cx* (dissoc *cx* :feats)]
+    (let [pt (:of (unq t))
+          pa (complex-parts ra pt) pb (complex-parts rb pt)
+          d (if (= op '==) 0 1)]
+      (when (and pa pb)
+        (when (some (fn [[x y]] (and x y (= d (:v (binary op x y))))) (map vector pa pb))
+          d)))))
+
 (defn- null-const? [r]
   (and (some? (:v r)) (integer? (:v r)) (zero? (:v r))
        (or (int-type? (unq (:t r)))
@@ -2412,21 +2511,30 @@
           (res {:k :vector :of (case (long (size-of (:of vt))) 1 {:k :schar} 2 {:k :short} 4 t-int t-long) :n (:n vt)})
           (res vt)))
       (cmp-ops op)
-      (let [t (when (and (arith-type? ta) (arith-type? tb)) (eval-type (usual pa pb)))
+      ;; item 359's round A (decision 86, gcc 15.2's answers data/885q n08 to n10, 108 to 110): a binary signaling NaN
+      ;; (`__builtin_nans` of a tag real_nan reads, :snan-const, no value) compares as any NaN, unordered:
+      ;; fold_const_builtin_nan makes it a REAL_CST, and with HONOR_SNANS off (no -fsignaling-nans) fold_relational_const's `==`
+      ;; is 0 and `!=` 1, and an ordered comparison is folded only at the condition's jump (:cfv), as a quiet NaN's
+      (let [sn (fn [r] (if (and (nil? (:v r)) (:snan-const r) (#{:float :double :ldouble} (:snan r))) (assoc r :v Double/NaN) r))
+            ra (sn ra) rb (sn rb)
+            t (when (and (arith-type? ta) (arith-type? tb)) (eval-type (usual pa pb)))
             v (when t
                 ;; review 057's finding 4: a long double operand with an exact value is compared exactly; review 110's
                 ;; finding 2: in any wide type (long double, _Float64x, _Float128), each operand converted to it exactly
                 ;; (an integer beyond its significand rounded: ((unsigned __int128)1 << 120) + 1 == 0x1p120L)
-                ;; queue 836: each operand's exact value in the wide type (`wide-cmp`), an infinity and a NaN too
-                (if (wide-formats (:k t))
-                  (wide-cmp op ra rb (:k t))
-                  (cmp-val op (conv-val (:v ra) t) (conv-val (:v rb) t))))]
+                ;; queue 836: each operand's exact value in the wide type (`wide-cmp`), an infinity and a NaN too; item 359's
+                ;; round A: `==` and `!=` of two complex constants part by part (`complex-eq-val`, p05 to p07)
+                (cond
+                  (complex-type? t) (when (#{'== '!=} op) (complex-eq-val op ra rb t))
+                  (wide-formats (:k t)) (wide-cmp op ra rb (:k t))
+                  :else (cmp-val op (conv-val (:v ra) t) (conv-val (:v rb) t))))]
         ;; item 353's fix-up (decision 86, gcc 15.2's answers data/885p c10, 80, and data/885q n22, 123): an ordered comparison
         ;; with a NaN constant is no constant outside a static initializer (:v nil, so __builtin_constant_p gives 0), but a
         ;; condition folds it false (:cfv, read by cfold alone), as gcc folds it only when it expands the jump
-        (if (and t (nil? v) (nan-ordered? op ra rb t))
-          (res t-int :v v :cfv 0)
-          (res t-int :v v)))
+        (cond (and t (nil? v) (nan-ordered? op ra rb t)) (res t-int :v v :cfv 0)
+              ;; item 359's round A, family 7 (data/885z f1d): a complex comparison some part decides (`complex-eq-pv`)
+              (and t (nil? v) (complex-type? t) (#{'== '!=} op)) (res t-int :pv (complex-eq-pv op ra rb t))
+              :else (res t-int :v v)))
       ('#{and or} op)
       ;; queue 836: an operand's truth by `const-truth` (a long double denormal below double's range is true)
       (let [tv (fn [r] (let [c (const-truth r)] (if (some? c) c (when (number? (:av r)) (not (zero? (:av r)))))))
@@ -2767,6 +2875,31 @@
                         "printf_unlocked" (v i [cs]) "fprintf_unlocked" (v i [p cs])}]
             [(str "__builtin_" nm) t]))))
 
+(defn- nan-tag?
+  "Item 359's round A (decision 86, gcc 15.2's answers data/885q p01 to p04): whether real.cc's real_nan reads the string s, the
+  tag of __builtin_nan (fold-const-call.cc's fold_const_builtin_nan folds the call then): empty, or blanks (ISSPACE), a sign
+  (ignored), and to the string's end digits of base 16 after `0x` or `0X`, of base 8 after another `0`, else of base 10 (\"1\",
+  \"0x8\"; not \"x\", p04)."
+  [^String s]
+  (boolean (re-matches #"[ \t\n\x0B\f\r]*[-+]?(?:0[xX][0-9a-fA-F]*|0[0-7]*|[1-9][0-9]*)?" s)))
+
+(defn- nan-payload
+  "Item 359's round A, family 7 (decision 86, gcc 15.2's and clang's answer data/885z x3, 1: `__builtin_nan (\"1\")`'s bits
+  0x7ff8000000000001): the double quiet NaN of the tag s (`nan-tag?` holds) with real_nan's payload in its significand's low
+  bits: the tag's number with no sign below 2^51 (under the quiet bit); another (a sign, a larger number: no answer, the VM's
+  probes 885z) keeps the base's NaN, payload 0."
+  [^String s]
+  (let [[_ sg ds] (re-matches #"[ \t\n\x0B\f\r]*([-+]?)(.*)" s)
+        [^String dg rdx] (cond (re-matches #"0[xX].*" ds) [(subs ds 2) 16] (str/starts-with? ds "0") [ds 8] :else [ds 10])
+        dg (str/replace dg #"^0+" "")
+        n (cond (seq sg) nil
+                (empty? dg) 0
+                (<= (count dg) 12) (Long/parseLong dg (int rdx))
+                :else nil)]
+    (if (and n (< (long n) 0x8000000000000))
+      (Double/longBitsToDouble (bit-or 0x7ff8000000000000 (long n)))
+      Double/NaN)))
+
 (defn- call
   "A call's result: the callee's result, its arguments checked."
   [f args form]
@@ -2792,7 +2925,12 @@
         ras (cond (= fname "__builtin_has_attribute") [(ex (first args))]
                   ;; item 378 (decision 86, gcc 15.2's answer data/885v v58, 68): an operand whose value hides a side effect
                   ;; (:eff, `__imag__ (vd + 1.0i)`) is no constant (fold_builtin_constant_p: TREE_SIDE_EFFECTS)
-                  (= fname "__builtin_constant_p") (mapv #(let [x (ex %)] (if (:eff x) (dissoc x :v :cv) x)) args)
+                  ;; item 359's round A, family 7 (data/885z f6g): `x == NaN` with no side effect is fold's constant (:nanv)
+                  (= fname "__builtin_constant_p") (mapv #(let [x (ex %)]
+                                                            (cond (:eff x) (dissoc x :v :cv)
+                                                                  (some? (:nanv x)) (assoc x :v (:nanv x))
+                                                                  :else x))
+                                                         args)
                   :else (mapv ex args))]
     (when (and (nil? ft) (not= :invalid (:k (unq (:t rf)))))
       (err! "called object is not a function or function pointer"))
@@ -2807,10 +2945,25 @@
     ;; c-tails: a builtin's result marked (:builtin-call): the checker types the builtins it does not know as int, whose conversions to
     ;; a pointer gcc (which knows them) does not diagnose (torture-execute's builtins/mempcpy-chk.c, __builtin___mempcpy_chk)
     (let [b (or (:builtin rf) (when (and known fname (str/starts-with? fname "__builtin_")) fname))
-          r (or (when (and (#{"__builtin_nan" "__builtin_nanf" "__builtin_nanl"} b) (= [""] (vec args)))
+          r (or (when (and (#{"__builtin_nans" "__builtin_nansf" "__builtin_nansl"} b) (= 1 (count args)) (string? (first args))
+                           (nan-tag? (first args)))
+                  ;; item 359's round A: a binary signaling NaN fold_const_builtin_nan folds (its tag one real_nan reads), which
+                  ;; a comparison takes as a NaN (`binary`: :snan-const), of the call's type (call-builtin's :snan); another
+                  ;; tag's call is no constant to gcc
+                  (let [k (case b "__builtin_nans" :double "__builtin_nansf" :float :ldouble)]
+                    (res {:k k} :snan k :snan-const true)))
+                ;; family 7 (decision 86, gcc 15.2's and clang's answer data/885z x3): a double's payload kept (`nan-payload`);
+                ;; nanf's and nanl's not (no answer: the next clause's NaN, payload 0)
+                (when (and (= "__builtin_nan" b) (= 1 (count args)) (string? (first args)) (nan-tag? (first args)))
+                  (feat! :cc-builtin-fold)
+                  (res t-double :v (nan-payload (first args))))
+                (when (and (#{"__builtin_nan" "__builtin_nanf" "__builtin_nanl"} b) (= 1 (count args)) (string? (first args))
+                           (nan-tag? (first args)))
                   ;; item 333 (gcc 15.2's answer data/885c q01, 41): gcc folds __builtin_nan ("") to its quiet NaN, a constant
-                  ;; (builtins.cc's fold_builtin_nan, at -O0 too), as the builder builds it (positive, payload 0); another
-                  ;; argument (a payload) is left to run time here
+                  ;; (builtins.cc's fold_builtin_nan, at -O0 too), as the builder builds it (positive, payload 0); item 359's
+                  ;; round A (decision 86, gcc 15.2's answers data/885q p01 to p03, 131 to 133): of any string real.cc's
+                  ;; real_nan reads (`nan-tag?`: "1", "0x8"), fold_const_builtin_nan's constant too, a quiet NaN; family 7: a
+                  ;; double's is the clause above's, its payload kept (data/885z x3), nanf's and nanl's 0 here (no answer)
                   (do (feat! :cc-builtin-fold)
                       (res (case b "__builtin_nan" t-double "__builtin_nanf" t-float {:k :ldouble}) :v Double/NaN)))
                 (when b (call-builtin b ras ft args)) (res (if ft (:ret ft) t-int)))]
@@ -2857,6 +3010,7 @@
     "__builtin_constant_p" (res t-int :v (if (or (some? (:v (first ras))) (full-cv (first ras)) (string-address? (first args) (:t (first ras)))) 1 0))
     "__builtin_choose_expr" (let [c (:v (first ras))] (if (and (number? c) (not (zero? c))) (second ras) (nth ras 2 (res t-int))))
     "__builtin_expect" (res t-long :v (:v (first ras)))
+    ("__builtin_roundeven" "__builtin_roundevenf" "__builtin_roundevenl") (roundeven-call b ras)
     ;; CS174 (b): a signaling NaN of the call's type (its kind in :snan: a conversion to another type is not exact), and a
     ;; complex number made of two real parts (kept in :parts)
     ("__builtin_nans" "__builtin_nansf" "__builtin_nansl")
@@ -2924,11 +3078,41 @@
     ;; the parameter's type with a change of mode (converted-effect?) is no constant, the call computed at run time
     (let [v (:v (first ras))
           x (cond (converted-effect? (first ras) (cond (str/ends-with? b "f") t-float (str/ends-with? b "l") {:k :ldouble} :else t-double)) nil
+                  ;; item 385 (decision 86, gcc 15.2's answer data/885b b18: link nowhere): isnan of an operand hiding a side
+                  ;; effect, no change of mode too, is builtins.cc's fold_builtin_classify `x unord x` of a SAVE_EXPR, computed
+                  ;; at run time (tree_expr_maybe_nan_p does not see through the COMPOUND_EXPR)
+                  (and (str/includes? b "isnan") (:eff (first ras))) nil
                   (and (str/ends-with? b "l") (:ld (first ras))) 1.0
                   (number? v) (if (str/ends-with? b "f") (double (.floatValue ^Double (Double/valueOf (double v)))) (double v)))]
       (res t-int :v (when x (cond (str/includes? b "isinf") (if (Double/isInfinite x) 1 0)
                                   (str/includes? b "isnan") (if (Double/isNaN x) 1 0)
                                   :else (if (or (Double/isInfinite x) (Double/isNaN x)) 0 1)))))
+    ;; item 359's round A (decision 86, gcc 15.2's answers data/885q n11 to n17, 111 to 117): the comparison macros' builtins over
+    ;; two constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call is built (fold_build_call_array_loc):
+    ;; each operand converted to the wider real type (an integer to the real one's), isunordered 1 when either is a NaN, else 0;
+    ;; the others the negation of the unordered comparison (isless `!(x UNGE y)`, isgreater `!(x UNLE y)`, islessequal
+    ;; `!(x UNGT y)`, isgreaterequal `!(x UNLT y)`, islessgreater `!(x UNEQ y)`), which fold_relational_const folds with no
+    ;; trapping guard: 0 when either is a NaN, else the ordered comparison (islessgreater's `!=`). Not folded: an operand that is
+    ;; no constant, hides a side effect (:eff) or is of a decimal or complex type, or two integers. No feature is noted (feat!)
+    ("__builtin_isgreater" "__builtin_isless" "__builtin_isgreaterequal" "__builtin_islessequal" "__builtin_islessgreater"
+     "__builtin_isunordered")
+    (let [[ra rb] ras
+          real? (fn [r] (let [k (:k (unq (:t r)))]
+                          (and (some? (:v r)) (not (:eff r)) (not (#{:dec32 :dec64 :dec128 :dec64x} k))
+                               (or (float-type? (unq (:t r))) (int-type? (unq (:t r)))))))
+          t (when (and (= 2 (count ras)) (real? ra) (real? rb)
+                       (or (float-type? (unq (:t ra))) (float-type? (unq (:t rb)))))
+              (usual (unq (:t ra)) (unq (:t rb))))
+          v (when t
+              (binding [*cx* (dissoc *cx* :feats)]
+                (if (nan-ordered? '< ra rb t)
+                  (if (= b "__builtin_isunordered") 1 0)
+                  (let [c (fn [op] (:v (binary op ra rb)))]
+                    (case b
+                      "__builtin_isless" (c '<) "__builtin_isgreater" (c '>) "__builtin_islessequal" (c '<=)
+                      "__builtin_isgreaterequal" (c '>=) "__builtin_islessgreater" (c '!=)
+                      (when (some? (c '==)) 0))))))]
+      (res t-int :v v))
     ;; queue 126: __builtin_assoc_barrier (x): x, of x's type (gcc folds it in an enumerator's value)
     "__builtin_assoc_barrier" (let [r0 (first ras)] (res (unq (:t r0)) :v (:v r0) :ld (:ld r0)))
     "__builtin_clear_padding" (res t-void)
@@ -3597,14 +3781,134 @@
   (loop [r (ex p) ms (seq ms)]
     (if ms (recur (emit! (member-of r (name (first ms)) true)) (next ms)) r)))
 
+(defn- cx-element
+  "Item 382's fix-up (decision 86, gcc 15.2's answer data/885b b28; the dg rows c23-constexpr-1.c, gnu23-constexpr-1.c): the
+  element of the initializer `els` (an init form's elements, a compound literal's) of a struct or union of type t that
+  initializes its member mn, the last one that does: [form member-type], [nil member-type] for a struct's member no element
+  initializes (zero); nil when unknown (a nested designator, an array's, brace elision, a union's other member)."
+  [t els ^String mn]
+  (let [ut (unq t)
+        ms (when (and (#{:struct :union} (:k ut)) (:rec ut)) (vec (.get ^HashMap (:rec ut) :members)))
+        k (when ms (first (keep-indexed (fn [j m] (when (= mn (:name m)) j)) ms)))
+        agg? (fn [m] (#{:struct :union :array} (:k (unq (:t m)))))]
+    (when k
+      (loop [els (seq els) i 0 found ::none]
+        (if els
+          (let [e (first els)]
+           (cond
+            (keyword? e) (recur (next els) (or (first (keep-indexed (fn [j m] (when (= (name e) (:name m)) j)) ms)) (count ms)) found)
+            (and (seq? e) ('#{at c/embed} (first e))) nil
+            :else (let [m (nth ms i nil)]
+                    (when (and m (or (not (agg? m)) (and (seq? e) ('#{init compound-lit} (first e)))))
+                      (recur (next els) (if (= :union (:k ut)) (count ms) (inc i)) (if (= i k) e found))))))
+          (cond (not= found ::none) [found (:t (nth ms k))]
+                (= :struct (:k ut)) [nil (:t (nth ms k))]
+                :else nil))))))
+
+(defn- cx-init
+  "The initializer of x, a constexpr object's name or a member of one (`.-`, nested): [form type results], form nil for a
+  member no element initializes (zero), `results` the object's elements' (check-init's); nil when unknown."
+  [x]
+  (cond
+    (symbol? x) (let [e (lookup (name x))]
+                  (when (and e (= :obj (:kind e)) (:constexpr (:m e)) (:cinit e)) [(:cinit e) (:t e) (:cres e)]))
+    (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-") (= 2 (count x)))
+    (when-let [[i t rs] (cx-init (second x))]
+      (let [mn (subs (name (first x)) 2)]
+        (cond
+          (nil? i) (when-let [mm (member (unq t) mn)] (when (= :struct (:k (unq t))) [nil (:t mm) rs]))
+          (and (seq? i) (= 'init (first i))) (when-let [[e mt] (cx-element t (rest i) mn)] [e mt rs])
+          (and (seq? i) (= 'compound-lit (first i))) (when-let [[e mt] (cx-element t (drop 2 i) mn)] [e mt rs])
+          :else nil)))
+    :else nil))
+
+(defn- cx-member-value
+  "Item 382's fix-up: the value of x, a member of a constexpr object (`s.a`, `fv27.x.f`), of an integer type t (C23 6.6: a named
+  constant's member is one), nil when unknown: its element's (0 for one no element initializes), converted to t."
+  [x t]
+  (let [ut (unq t)]
+    (when (and (int-type? ut) (not= :bool (:k ut)))
+      (when-let [[e _ ^IdentityHashMap rs] (cx-init x)]
+        (let [v (cond (nil? e) 0
+                      (or (number? e) (char? e)) (:v (lit-type e))
+                      :else (:v (or (some-> rs (.get e)) (when (symbol? e) (lookup (name e))))))
+              v (if (char? v) (long (int (char v))) v)]
+          (when (integer? v) (wrap v ut)))))))
+
+(defn- case-label-reads?
+  "Item 382's fix-up (decision 86, gcc 15.2's answers data/885b b27, b28): whether a case label x with no value is no integer
+  constant expression for gcc's check_case_value: it reads an object that is not constexpr (a const one too, b27: `const int k
+  = 3; case k:`; round A's x1 and x2, `__builtin_isless (d, 2.0)`; b3), through casts, operators, `?:`, commas, members,
+  subscripts and the arguments of a builtin's call, not under sizeof, alignof, typeof or _Generic, or calls a function; a
+  label that reads only constexpr objects (a member whose value is unknown here) keeps the base's reading."
+  [x]
+  (letfn [(nm [f] (cond (symbol? f) (name f) (and (seq? f) (= 'c/id (first f))) (second f)))
+          (walk [f]
+            (cond
+              (nm f) (let [e (lookup (nm f))]
+                       (boolean (and e (= :obj (:kind e)) (not (:constexpr (:m e))) (not (#{:array :fn} (:k (unq (:t e))))))))
+              (not (seq? f)) false
+              :else (let [h (first f)]
+                      (cond
+                        (not (symbol? h)) false
+                        (= 'conv h) (walk (nth f 2 nil))
+                        ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not not and or == != < <= > >= ? comma real imag aget
+                            arbace.core/deref ->} h)
+                        (boolean (some walk (rest f)))
+                        (str/starts-with? (name h) ".-") (walk (second f))
+                        (str/starts-with? (name h) "__builtin_") (boolean (some walk (rest f)))
+                        (nil? (namespace h)) (let [e (lookup (name h))] (boolean (and e (= :fn (:kind e)))))
+                        :else false))))]
+    (walk x)))
+
+(defn- static-init-reads?
+  "Item 382's kin (decision 86, gcc 15.2's answers data/885b b4 and b5, line 1 each): whether a block-scope static object's
+  scalar initializer x (a form whose result has no value) evaluates something no constant expression may: a call of a
+  function the unit has defined (`static int x = g ();`, b4) or the value of an object that is neither an array nor
+  constexpr nor const (c-fold.cc's decl_constant_value_1 gives a const one's constant initializer; `static int x = v;` of a
+  volatile v, b5), through casts, operators, `?:`, commas and members, not under `&`,
+  sizeof, alignof, typeof or _Generic; another shape (another call, a subscript, a dereference...) keeps the base's reading."
+  [x]
+  (letfn [(nm [f] (cond (symbol? f) (name f) (and (seq? f) (= 'c/id (first f))) (second f)))
+          (walk [f]
+            (cond
+              (nm f) (let [e (lookup (nm f))]
+                       (boolean (and e (= :obj (:kind e)) (not (:constexpr (:m e))) (not (#{:array :fn} (:k (unq (:t e)))))
+                                     ;; c-fold.cc's decl_constant_value_1 (in_init): a const object neither volatile nor a
+                                     ;; parameter gives its constant initializer
+                                     (not (and (contains? (quals (:t e)) :const) (not (contains? (quals (:t e)) :volatile)))))))
+              (not (seq? f)) false
+              :else (let [h (first f)]
+                      (cond
+                        (not (symbol? h)) false
+                        (= 'conv h) (walk (nth f 2 nil))
+                        ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not not and or == != < <= > >= ? comma real imag} h)
+                        (boolean (some walk (rest f)))
+                        (str/starts-with? (name h) ".-") (walk (second f))
+                        (nil? (namespace h)) (let [e (lookup (name h))]
+                                               (boolean (and e (= :fn (:kind e))
+                                                             (some-> ^HashSet (cx :fn-defined) (.contains (name h))))))
+                        :else false))))]
+    (walk x)))
+
+(defn- eff-of
+  "Items 381 and 386 (decision 86, gcc 15.2's answer data/885w v94, 22): the result r of a conversion, a unary `+` or `-`, an
+  arithmetic, shift, bitwise or comparison operator, marked :eff where an operand's value hides a side effect (:eff):
+  fold-const.cc's fold_unary (a tcc_unary code) and fold_binary (tcc_binary, tcc_comparison) move the operator into a
+  COMPOUND_EXPR operand, which keeps the effect (`(double) __imag__ (vd + 1.0i)` no constant to __builtin_constant_p, v94;
+  `__imag__ (side () + 2.5i) * 2.0` converted to isnanf's float a temporary, item 386: converted-effect?)."
+  [r & os]
+  (if (and (map? r) (some :eff os)) (assoc r :eff true) r))
+
 (defn- operand-effects
   "Item 378's round (decision 86, gcc 15.2's answers data/885v: v54 54, v56 56, v58 68): whether evaluating x, the operand form
   of `__real__` or `__imag__` (r its result), has a side effect gcc keeps (TREE_SIDE_EFFECTS), as far as the form shows it:
   :some for a read of a volatile or atomic object (x's own type, or an object named under an operator or as a member's
   object), a call of a declared function or through a pointer, an assignment, an increment or decrement, a statement
   expression; :none for constants, and for names of other objects, of enumerators and of functions under the operators; and
-  :unknown for anything else (a dereference, `->` or subscript, a builtin's call, va_arg, sizeof...), where the base's rules
-  are kept."
+  :unknown for anything else (a builtin's call, va_arg, sizeof...), where the base's rules are kept. Item 383 (decision 86, gcc
+  15.2's answers data/885w v89 to v92): x itself a dereference, a subscript or `->`, its operands' effects (x's own type tells a
+  volatile read); one nested deeper stays :unknown (its type not seen here)."
   [x r]
   (letfn [(nm [f] (cond (symbol? f) (name f) (and (seq? f) (= 'c/id (first f))) (second f)))
           (vq? [t] (boolean (some #{:volatile :atomic} (quals t))))
@@ -3628,19 +3932,40 @@
                            (and (nil? (namespace h)) (= :fn (:kind (lookup (name h))))) :some
                            :else :unknown))
               :else :unknown))]
-    (both (if (vq? (:t r)) :some :none) (go x))))
+    (both (if (vq? (:t r)) :some :none)
+          (if (and (seq? x) ('#{arbace.core/deref aget ->} (first x)))
+            (reduce both :none (map go (if (= '-> (first x)) [(second x)] (rest x))))
+            (go x)))))
 
 (defn- omit-shape?
   "Item 378's round (decision 86): an operand of `__imag__` of an integer or real type whose 0 gcc 15.2's answers settle
-  (data/885v): a name (v56's volatile one), a call (v54's `side ()`), a member of one (v62's `s.a`). Another operand keeps the
-  base's rule (a dereference, a subscript, an assignment, a comma...: the VM's probes 885w)."
+  (data/885v): a name (v56's volatile one), a call (v54's `side ()`), a member of one (v62's `s.a`). Item 383 (decision 86,
+  gcc 15.2's answers data/885w v89 to v93 and v97, 6 to 15): a dereference (`*p`, of a volatile too), a subscript (`a[i]`),
+  `->` (`p->a`), an assignment (`d = 2.0`) and a comma (`(side (), 2.0)`). Another operand keeps the base's rule."
   [x]
   (cond (or (symbol? x) (and (seq? x) (= 'c/id (first x)))) true
         (not (seq? x)) false
         (= 'c/call (first x)) true
+        ('#{arbace.core/deref aget -> set! comma} (first x)) true
         (not (symbol? (first x))) false
         (str/starts-with? (name (first x)) ".-") (omit-shape? (second x))
         :else (and (nil? (namespace (first x))) (= :fn (:kind (lookup (name (first x))))))))
+
+(defn- nan-obj-val
+  "Item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f6g, 7: `__builtin_constant_p (d == __builtin_nan
+  (\"\"))` 1): the value of `op` (`==` or `!=`) of the operands a and b (their results ra and rb), one a NaN constant (a quiet
+  NaN's value, or a signaling one of a tag real_nan reads, :snan-const) and the other of a real floating or integer type whose
+  evaluation operand-effects finds none (:none), either order: fold's 0 for `==` and 1 for `!=`, the operand dropped
+  (omit_one_operand, HONOR_SNANS off); nil otherwise (an operand with an effect, or one operand-effects cannot tell, keeps the
+  base's rule)."
+  [op a ra b rb]
+  (let [nan? (fn [r] (or (and (instance? Double (:v r)) (Double/isNaN (double (:v r))))
+                         (and (nil? (:v r)) (:snan-const r) (#{:float :double :ldouble} (:snan r)))))
+        real? (fn [x r] (let [t (unq (:t r))]
+                          (and t (or (float-type? t) (int-type? t)) (not (#{:dec32 :dec64 :dec128 :dec64x} (:k t)))
+                               (= :none (operand-effects x r)))))]
+    (when (or (and (nan? rb) (real? a ra)) (and (nan? ra) (real? b rb)))
+      (if (= op '==) 0 1))))
 
 (declare ex*)
 
@@ -3672,21 +3997,31 @@
                     pt (promote t (:bits r))]
                 (when-not (or (arith-type? t) (#{:invalid :vector} (:k t)) (and (= h '+) (ptr-type? t)))
                   (err! (str "wrong type argument to unary " h)))
-                (emit! (case h
+                (emit! (eff-of (case h
                          ;; a signaling NaN stays one under + and - (the sign alone changes; review 027's finding 8)
-                         + (with-cv (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :ld (:ld r)) (:cv r))
+                         + (with-cv (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :snan-const (:snan-const r) :ld (:ld r))
+                                    (:cv r))
                          - (with-cv
                              (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
                                   :dec (when-let [d (:dec r)] (.negate ^java.math.BigDecimal d)) :snan (:snan r)
+                                  ;; item 359's round A, family 7 (gcc 15.2's answer data/885z f5n, 15): a negated signaling
+                                  ;; NaN is one, its comparisons folded alike
+                                  :snan-const (:snan-const r)
                                   :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)))
                              ;; item 333: a complex constant's parts negated (q02's -1.0i), each one that is a constant (data/885r)
                              (when-let [[re im] (:cv r)] [(some-> re neg-part) (some-> im neg-part)]))
-                         (res pt))))
+                         (res pt)) r)))
               (loop [acc (ex (first args)) xs (next args)]
                 (if xs
-                  (recur (emit! (binary h acc (ex (first xs)))) (next xs))
+                  (recur (let [b (ex (first xs))] (emit! (eff-of (binary h acc b) acc b))) (next xs))
                   acc)))
-            (% << >> == != < <= > >=) (emit! (binary h (ex (first args)) (ex (second args))))
+            (% << >> < <= > >=) (let [a (ex (first args)) b (ex (second args))] (emit! (eff-of (binary h a b) a b)))
+            ;; item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f6g, 7): `x == NaN` (`!=`) of an operand x
+            ;; of a real floating or integer type with no side effect (operand-effects :none) and a NaN constant, either order,
+            ;; is fold's constant 0 (1), x dropped: `nan-obj-val`, :nanv, read by __builtin_constant_p alone (the builder's
+            ;; cfold folds the condition, its side effect kept: arbace.c.build's nan-object-cmp?)
+            (== !=) (let [[a b] args ra (ex a) rb (ex b) r (eff-of (binary h ra rb) ra rb)]
+                      (emit! (if-let [v (when (nil? (:v r)) (nan-obj-val h a ra b rb))] (assoc r :nanv v) r)))
             not (let [r (ex (first args)) c (const-truth r)]
                   (when (instance? Double (:v r)) (feat! :cc-float-fold))
                   (emit! (res t-int :v (when (some? c) (if c 0 1)))))
@@ -3707,20 +4042,28 @@
             arbace.core/deref (let [r (ex (first args))] (emit! (res (deref-type (:t r)) :lv true)))
             ? (if (= 3 n)
                 ;; queue 836: the condition by `const-truth`, the chosen operand's exact value kept (`conv-res`)
+                ;; item 359's round A (decision 86, gcc 15.2's answers data/885q p08 and p09, 138 and 139): of a complex type,
+                ;; the chosen operand's parts (:cv), converted to the result's part type (a real operand's imaginary part 0), as
+                ;; c_fully_fold's fold_ternary takes the operand a constant condition chooses
                 (let [c (ex (first args)) a (ex (second args)) b (ex (nth args 2)) cv (const-truth c)
                       t (cond-type a b)
-                      [v ld] (when (some? cv) (conv-res (if cv a b) (eval-type t)))]
-                  (emit! (res t :v v :ld ld)))
+                      [v ld] (when (some? cv) (conv-res (if cv a b) (eval-type t)))
+                      ps (when (and (some? cv) (complex-type? (unq t))) (complex-parts (if cv a b) (:of (unq t))))]
+                  (emit! (with-cv (res t :v v :ld ld) ps)))
                 (let [a (ex (first args)) b (ex (second args)) av (const-truth a)
                       t (cond-type a b)
                       ch (when (some? av) (if av a b))]
                   (emit! (if (and ch (or (:ld ch) (wide-formats (:k (unq t)))))
                            (let [[v ld] (conv-res ch t)] (res t :v v :ld ld))
                            (res t :v (when ch (:v ch)))))))
-            comma (let [rs (mapv ex args) l (peek rs)]
-                    ;; cc gives a comma the value of its last operand when that is constant (:av)
-                    (emit! (res (decay (unq (:t l))) :v (when (every? #(some? (:v %)) rs) (:v l)) :av (or (:v l) (:av l))
-                                :ld (when (every? #(some? (:v %)) rs) (:ld l)))))
+            comma (let [rs (mapv ex args) l (peek rs)
+                        all (every? #(some? (:v %)) rs)]
+                    ;; cc gives a comma the value of its last operand when that is constant (:av); item 383's fix-up (decision
+                    ;; 86, gcc 15.2's answer data/885b b10, 41): the value gimplification leaves it, its last operand's
+                    ;; constant (:gv [v ld]) where another operand has none, which roundeven-call takes (no constant else)
+                    (emit! (cond-> (res (decay (unq (:t l))) :v (when all (:v l)) :av (or (:v l) (:av l))
+                                        :ld (when all (:ld l)))
+                             (and (not all) (some? (:v l)) (nil? (:snan l)) (not (:snan-const l))) (assoc :gv [(:v l) (:ld l)]))))
             set! (if (= 2 n)
                    (let [l (ex (first args)) r (ex (second args))]
                      (assign-check l r)
@@ -3760,7 +4103,9 @@
                          cv (when (= :complex (:k ut))
                               (cond (:cv r) (complex-pcv (first (:cv r)) (second (:cv r)) (:of ut))
                                     (and (some? (:v r)) (not= :complex (:k (unq (:t r))))) (complex-cv r (lit-type 0) (:of ut))))]
-                     (emit! (with-cv (res ut :v v :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))) cv))))
+                     ;; items 381 and 386 (decision 86, gcc 15.2's answer data/885w v94, 22): a conversion of a value that hides
+                     ;; a side effect hides it too (fold-const.cc's fold_unary: a tcc_unary code over a COMPOUND_EXPR stays one)
+                     (emit! (eff-of (with-cv (res ut :v v :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))) cv) r))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
                      (when (bit-field? r) (err! "'sizeof' applied to a bit-field"))
                      (emit! (if (var-size? (:t r)) (res t-ulong) (sizeof-res (:t r)))))
@@ -3884,7 +4229,10 @@
             init (do (check-init f) (res t-invalid))
             ;; a member access .-f
             (if (str/starts-with? (name h) ".-")
-              (let [r (ex (first args))] (emit! (member-of r (subs (name h) 2) false)))
+              (let [r (ex (first args)) mr (member-of r (subs (name h) 2) false)]
+                (emit! (if-let [v (when (and (nil? (:v mr)) (not= :invalid (:k (unq (:t mr))))) (cx-member-value f (:t mr)))]
+                         (assoc mr :v v)
+                         mr)))
               (emit! (call h args f))))))
       (and (number? f) (or (and (integer? f) (neg? f)) (and (instance? Double f) (neg? (Math/copySign 1.0 (double f))))))
       (let [m (emit! (lit-type (if (instance? Double f) (- (double f)) (- f))))
@@ -3990,10 +4338,13 @@
         ;; scope, diagnose_mismatched_decls's different TREE_CODEs, where ci said "conflicting types"; item 379 (decision 86,
         ;; gcc 15.2's answers data/885v k53 and k54, line 2): in the same C block after a statement too (block-entry: `int x;
         ;; g (); int x (void);`, which ci took), and a block's extern against the file scope's declaration (`int x;`, then
-        ;; `extern int x (void);` in a function, where ci said "conflicting types")
+        ;; `extern int x (void);` in a function, where ci said "conflicting types"); item 384 (decision 86, gcc 15.2's answer
+        ;; data/885w k61, line 2): a block's function declaration with no storage class has the linkage an extern one has
+        ;; (6.2.2p5), so `int x;`, then `int x (void);` in a function, is the same error (ci took it)
         pk (or prev
                (when-not (or (file-scope?) param) (block-entry n))
-               (when (and (:extern m) (not (file-scope?)))
+               (when (and (not (file-scope?)) (not param)
+                          (or (:extern m) (and (= :fn kind) (not (:auto m)) (not (:static m)))))
                  (.get ^HashMap (:ord (.get ^ArrayList (cx :scopes) 1)) n)))
         dk (and pk (not param) (#{:obj :fn} (:kind pk)) (#{:obj :fn} kind) (not= (:kind pk) kind) (not (:param pk)))
         _ (when dk (err! (str "'" n "' redeclared as different kind of symbol")))
@@ -4037,6 +4388,12 @@
     (when (and fn? (not param) (= :i lk) (file-scope?) (not (.containsKey ^HashMap (cx :fn-decl-at) n)))
       (.put ^HashMap (cx :fn-decl-at) n [(or (:line m) *line*) *unit* *unit-line?* *system-unit* *unit-info* (:inline m)
                                          (boolean (some #(#{"alias" "weakref" "ifunc"} (first %)) (apply attrs-of m all-attr-keys)))]))
+    ;; item 281's follow-up: a file-scope function's alias attribute (not weakref's), its target and where it stands
+    (when (and fn? (not param) (file-scope?) (not (.containsKey ^HashMap (cx :fn-alias-at) n)))
+      (let [as (decl-attr-items m)
+            tg (last (keep (fn [[a [x]]] (when (and (= "alias" a) (string? x)) x)) as))]
+        (when (and tg (not-any? #(= "weakref" (first %)) as))
+          (.put ^HashMap (cx :fn-alias-at) n [tg (or (:line m) *line*) *unit* *unit-line?* *system-unit* *unit-info*]))))
     (binding [*line* (or (:line m) *line*)] (decl-position-attrs! m kind t))
     ;; cc types a library function gcc knows as a builtin by its __builtin_ declaration
     (when (and fn? (not param) (lookup (str "__builtin_" n))) (feat! :cc-builtin-types))
@@ -4338,9 +4695,16 @@
   declare_label): kept in the top scope (:labels), where the functions nested in the block see them, and in the function's
   :declared-labels."
   [f]
-  (let [^ArrayList s (cx :scopes) i (dec (.size s)) sc (.get s i)]
-    (.set s i (assoc sc :labels (into (or (:labels sc) #{}) (rest f))))
-    (when-let [^HashSet d (cx :declared-labels)] (doseq [l (rest f)] (.add d l)))
+  (let [^ArrayList s (cx :scopes) i (dec (.size s)) sc (.get s i) ^HashSet d (cx :declared-labels)]
+    ;; item 389 (decision 86, gcc 15.2's answer data/885b b23, line 2): a label the block declares again is c-decl.cc's
+    ;; declare_label "duplicate label declaration 'L'"
+    (binding [*line* (line-of f)]
+      (reduce (fn [seen l] (when (contains? seen l) (err! (str "duplicate label declaration '" (name l) "'"))) (conj seen l))
+              (or (:labels sc) #{}) (rest f)))
+    ;; item 389: the declaring function's set kept beside the labels (:label-owner), where a nested function's goto marks
+    ;; one used ([:used L]), and each label's line ([:line L N]) for labels-check!
+    (.set s i (assoc sc :labels (into (or (:labels sc) #{}) (rest f)) :label-owner d))
+    (when d (doseq [l (rest f)] (.add d l) (.add d [:line l (line-of f)])))
     nil))
 
 (defn- own-gotos
@@ -4355,9 +4719,40 @@
       gotos
       (let [^HashSet own (cx :declared-labels) out (ArrayList.)]
         (doseq [g gotos :let [l (second g)]]
-          (when-not (and (contains? enc l) (not (.containsKey labels l)) (not (.contains own l)))
+          (if (and (contains? enc l) (not (.containsKey labels l)) (not (.contains own l)))
+            ;; item 389: the enclosing function's label used (TREE_USED), for its labels-check!
+            (when-let [^HashSet o (some #(when (contains? (:labels %) l) (:label-owner %)) (reverse (cx :scopes)))]
+              (.add o [:used l]))
             (.add out g)))
         out))))
+
+(defn- labels-check!
+  "Item 389 (decision 86, gcc 15.2's answers data/885b b21, b22 and b24), at the end of a function definition (its body
+  `body`, its labels and gotos): a label the body defines twice (its `label` forms, not a nested function's) is c-decl.cc's
+  define_label \"duplicate label 'L'\" at the second (b22, line 3), and so is one a `__label__` of an enclosing function's
+  block declares (b24, line 3: lookup_label finds that function's label, C_DECLARED_LABEL_FLAG); a label the function's
+  `__label__` declares, used by a goto of its own or of a nested function and never defined, is pop_scope's \"label 'L' used
+  but not defined\" at its declaration (b21, line 1)."
+  [body ^HashMap labels ^ArrayList gotos]
+  (let [seen (HashSet.)
+        enc (into #{} (mapcat :labels) (cx :scopes))
+        ^HashSet own (cx :declared-labels)]
+    (letfn [(walk [x]
+              (cond (and (seq? x) (= 'c/defn (first x))) nil
+                    (and (seq? x) (= 'label (first x)))
+                    (let [l (second x)]
+                      (when (or (not (.add seen l)) (and (contains? enc l) (not (some-> own (.contains l)))))
+                        (binding [*line* (line-of x)] (err! (str "duplicate label '" (name l) "'"))))
+                      (doseq [y (drop 2 x)] (walk y)))
+                    (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                    :else nil))]
+      (doseq [x body] (walk x)))
+    (when own
+      (doseq [l (filter #(not (vector? %)) (seq own))
+              :when (and (not (.containsKey labels l))
+                         (or (.contains own [:used l]) (some #(= l (second %)) gotos)))]
+        (binding [*line* (or (some #(when (and (vector? %) (= :line (first %)) (= l (second %))) (nth % 2)) (seq own)) *line*)]
+          (err! (str "label '" (name l) "' used but not defined")))))))
 
 (declare check-var*)
 
@@ -4437,15 +4832,18 @@
             ;; is the redefinition above), neither extern nor thread-local, of a compatible type (else "conflicting types"):
             ;; c-decl.cc's "redeclaration of 'a' with no linkage"; item 379 (decision 86, gcc 15.2's answer data/885v k60, line
             ;; 2): so too after a block's extern of an object the file defines before it (a tentative definition too: `int a;`,
-            ;; then `extern int a; int a;` in a function), which duplicate_decls merges with the definition, no extern then; the
-            ;; base's reading is kept after another extern and for a static object (the VM's probes 885w)
+            ;; then `extern int a; int a;` in a function), which duplicate_decls merges with the definition, no extern then;
+            ;; item 384 (decision 86, gcc 15.2's answers data/885w k63, k64 and k65): a static object so too (k64, `int a;`,
+            ;; then `extern int a; static int a;` in a function, line 2), and after a block's extern the file does not define
+            ;; before it (no file-scope declaration, k63, line 1; a file-scope `extern int a;`, k65, line 2), which stays
+            ;; DECL_EXTERNAL: diagnose_mismatched_decls's "declaration of 'a' with no linkage follows extern declaration"
             _ (when-not (or (file-scope?) (:extern m) (:thread_local m) (= :fn (:k (unq t))))
                 (let [be (block-entry n)]
                   (when (and be (= :obj (:kind be)) (not (:param be)) (not (:thread_local (:m be)))
-                             (or (not (:extern (:m be)))
-                                 (and (not (:static m)) (some-> ^HashSet (cx :obj-defined) (.contains n))))
                              (not redef?) (compatible? (:t be) t))
-                    (err! (str "redeclaration of '" n "' with no linkage")))))
+                    (err! (if (and (:extern (:m be)) (not (some-> ^HashSet (cx :obj-defined) (.contains n))))
+                            (str "declaration of '" n "' with no linkage follows extern declaration")
+                            (str "redeclaration of '" n "' with no linkage"))))))
             _ (when (and (not has-init) defines (:thread_local m) (= :array (:k (unq t))) (nil? (:n (unq t))) (not (:vla (unq t))))
                 (err! (if (:static m) (str "array size missing in '" n "'") (str "storage size of '" n "' isn't known"))))
             t (complete-array t (when has-init init))
@@ -4467,6 +4865,19 @@
                                                                                         (when (and (= :array (:k ut)) (let [k (:k (unq (:of ut)))] (or (int-type? (unq (:of ut))) (#{:float :double :ptr :nullptr} k))))
                                                                                           (unq (:of ut))))) nil) (ex init)))
                 _ (when r (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)] (ptr-conv! t r "initialization")))
+                ;; item 382 (decision 86, gcc 15.2's answers data/885w v99, v100): a static or file-scope object's initializer
+                ;; whose value hides a side effect (:eff, `__imag__ vd` of a volatile vd: build_unary_op's omit_one_operand keeps
+                ;; a COMPOUND_EXPR) is no constant (c-typeck.cc's digest_init under require_constant: !TREE_CONSTANT)
+                _ (when (and r (:eff r) (or (file-scope?) (:static m)) (not (:constexpr m)))
+                    (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                      (err! "initializer element is not constant")))
+                ;; item 382's kin (decision 86, gcc 15.2's answers data/885b b4, b5): a block-scope static object's initializer
+                ;; that calls a function the unit defines or reads an object's value, with no value, is no constant either
+                ;; (static-init-reads?); ci evaluated it at run time
+                _ (when (and r (not (:eff r)) (nil? (:v r)) (not (file-scope?)) (:static m) (not (:constexpr m))
+                             (static-init-reads? init))
+                    (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                      (err! "initializer element is not constant")))
                 ;; after-tag 271: an automatic object's initializer gives its flexible array member no element (gcc 15.2, main's
                 ;; run: `struct X x = { 1, { 2, 3, 4 } };` in a function), nor any object's one below its own members (879's
                 ;; review 6 (a), fx1.c: a union's member's)
@@ -4487,7 +4898,11 @@
                     (let [ms (.get ^HashMap (:rec (unq t)) :members)
                           d (when (and (seq? init) (= 'init (first init))) (first (filter keyword? (rest init))))
                           mn (if d (name d) (:name (first ms)))]
-                      (when mn (record! nm (declare! n (assoc e :init-member mn))))))]
+                      (when mn (record! nm (declare! n (assoc e :init-member mn))))))
+                ;; item 382's fix-up (decision 86, gcc 15.2's answer data/885b b28): a constexpr struct's or union's initializer
+                ;; and its elements' results, for its members' values (cx-member-value)
+                _ (when (and (:constexpr m) (#{:struct :union} (:k (unq t))) (seq? init) (= 'init (first init)))
+                    (record! nm (declare! n (assoc (or (lookup n) e) :cinit init :cres rs))))]
             (when (and (:constexpr m) r (some? (:v r)))
               ;; queue 836: a wide constexpr object keeps its exact value (:ld), its uses folded at it
               (record! nm (declare! n (let [[v ld] (conv-res r t)] (assoc e :v v :ld ld)))))
@@ -4625,6 +5040,7 @@
           (binding [*cx* (assoc *cx* :fn-name n :fn-ret (:ret ft) :fn-inline-ext @inline-ext :labels labels :gotos gotos :declared-labels (HashSet.))
                     *vm-scope* #{}]
             (check-block-items body)
+            (labels-check! body labels gotos)
             (check-jumps! labels (own-gotos labels gotos))))))
     (note-fn-def! @node-key)))
 
@@ -4670,9 +5086,30 @@
     (note-vm-decl! t)
     (record! nm (declare! n {:kind :typedef :t t}))))
 
+(defn- unbuilt-decl!
+  "After-tag 227 (main's gcc 15.2 runs, data/c276): what a declaration asks that gcc gives an effect and ci doesn't build, refused
+  by name (queue 870's rule) where ci gave a wrong value without a word: the attribute hardbool (its stored values; gcc 0, ci 1); an
+  object put in .init_array, .fini_array or .preinit_array by section (the start and exit code runs what it holds; gcc 0, ci 1); a
+  block's register variable bound to the stack pointer (`register void *sp __asm__ (\"rsp\")`: gcc reads rsp, ci an unset local, 0)."
+  [f]
+  (let [m (meta (second f))]
+    (when m
+      (when (some #(= "hardbool" (first %)) (concat (decl-attr-items m) (attr-items (:c/type-attrs m))))
+        (unsupported! "the attribute hardbool"))
+      (when (= 'c/var (first f))
+        (when-let [s (some (fn [[n args]] (when (= "section" n) (first args))) (decl-attr-items m))]
+          (when (and (string? s) (re-matches #"\.(init_array|fini_array|preinit_array)(\..*)?" s))
+            (unsupported! (str "the attribute section (\"" s "\") on an object")))))
+      ;; gcc's names of x86-64's stack pointer (i386.h: sp, and esp and rsp as additional names), a leading % allowed
+      (when (and (= 'c/var (first f)) (:register m) (not (file-scope?)))
+        (when-let [l (:c/asm-label m)]
+          (when (re-find #"\(\s*\"%?(rsp|esp|sp)\"\s*\)" (str l))
+            (unsupported! "a register variable bound to the stack pointer (rsp)")))))))
+
 (defn check-decl
   "A declaration form (§6)."
   [f]
+  (when (#{'c/var 'c/declare 'c/typedef} (first f)) (unbuilt-decl! f))
   (at-line f
     (case (first f)
       c/var (check-var f)
@@ -4850,6 +5287,20 @@
                          (err! (if has-b "duplicate (or overlapping) case value" "duplicate case value")))
                        (swap! seen conj [lo hi]))))
                  (when (and has-b (not *switch*)) (pedwarn-c2y! "ISO C does not support range expressions in switch statements before C2Y"))
+                 ;; items 382 and 392 (decision 86, gcc 15.2's answers data/885w v98, v101): c-common.cc's check_case_value, in a
+                 ;; switch (do_case): a label that does not fold to an INTEGER_CST of an integer type, one whose value hides a
+                 ;; side effect (:eff, `__imag__ sidei ()`: omit_one_operand's COMPOUND_EXPR) or that has none (round A's x1, x2:
+                 ;; `__builtin_isless (d, 2.0)`, `__builtin_isnan (d)` of an object d; the builder threw before)
+                 ;; Item 382's fix-up (gcc 15.2's answers data/885b b27, b28): a label with no value is refused when it reads an
+                 ;; object that is not constexpr or calls a function (case-label-reads?), else kept as the base did; a constexpr
+                 ;; object's member has its value (cx-member-value)
+                 (when (and *in-switch*
+                            (some (fn [[r x]] (and r (not= :invalid (:k (unq (:t r))))
+                                                   (or (:eff r)
+                                                       (let [v (:v r)]
+                                                         (if (some? v) (not (or (integer? v) (char? v))) (case-label-reads? x))))))
+                                  (if has-b [[ra a] [rb b]] [[ra a]])))
+                   (err! "case label does not reduce to an integer constant"))
                  nil)
           c/asm (do (feat! :asm) (asm-operands! s)
                     (asm-operand-exprs! s)
@@ -4974,10 +5425,22 @@
         (c/define c/undef c/directive c/file c/header) nil
         (if (decl-form? f) (check-decl (strip-list-directives f)) nil)))))
 
+(def va-list-forms
+  "x86-64's va_list as gcc's builtin type (i386.cc's ix86_build_builtin_va_list_64), struct __va_list_tag[1], in place of cc's
+  prelude typedef `void *__builtin_va_list` (after-tag 276; doc/c/SPEC.md §7.9): a va_list parameter is the caller's tag's address
+  and the builtins take the decayed address (arbace.c.build)."
+  '(c/typedef __builtin_va_list (array 1 (struct __va_list_tag [^{:tag unsigned} gp_offset ^{:tag unsigned} fp_offset
+                                                              ^{:tag (* void)} overflow_arg_area ^{:tag (* void)} reg_save_area]))))
+
+(defn- va-list-builtin
+  "A builtin form, the prelude's typedef of __builtin_va_list given x86-64's type (va-list-forms)."
+  [f]
+  (if (and (seq? f) (= 'c/typedef (first f)) (= '__builtin_va_list (second f))) (with-meta va-list-forms (meta f)) f))
+
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :obj-defined (HashSet.)
-   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
+   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (:unsigned-char opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
 
@@ -4989,15 +5452,17 @@
   (let [c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
                                       :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
+                 :line-map (:line-map rd)
                  :results (when results (IdentityHashMap.)))
         items (ArrayList.)]
     (binding [*cx* c]
       (push-scope!)
       (binding [*cx* (assoc *cx* :annotating (atom false))]
-        (doseq [f builtins] (try (check-top f) (catch Exception _ nil))))
+        (doseq [f builtins] (try (check-top (va-list-builtin f)) (catch Exception _ nil))))
       (push-scope!)
       (.clear ^ArrayList (cx :errors))
       (.clear ^HashMap (cx :fn-decl-at))
+      (.clear ^HashMap (cx :fn-alias-at))
       (doseq [f (:forms rd)]
         (let [a (ArrayList.) fs (java.util.TreeSet.)]
           (binding [*cx* (assoc *cx* :annot a :feats fs :annotating (atom (boolean annotate)))
@@ -5012,13 +5477,24 @@
           (when-not (or inl alias (.contains ^HashSet (cx :fn-defined) n))
             (binding [*line* ln *unit* u *unit-line?* ul *system-unit* su *unit-info* ui]
               (pedwarn! (str "'" n "' used but never defined"))))))
+      ;; item 281's follow-up and item 407 (gcc 15.2's and clang 23's answers data/c282, main 2026-12-22: alias-undefined-target.c
+      ;; and chk2's alias-undeclared-target.c and alias-external-target.c): a function's alias whose target the unit does not
+      ;; define, a function or an object, declared, called or neither, is gcc's error at the alias's line when it compiles
+      ;; (handle_alias_pairs, cgraphunit.cc:1567; clang: "alias must point to a defined variable or function"); a target that
+      ;; is itself a function's alias is its symbol (alias-chain.c, gcc's "chain 42 1 1"), refused, if at all, as that alias
+      (when (or compile results)
+        (doseq [[n [tg ln u ul su ui]] (cx :fn-alias-at)]
+          (when-not (or (.contains ^HashSet (cx :fn-defined) tg) (.contains ^HashSet (cx :obj-defined) tg)
+                        (.containsKey ^HashMap (cx :fn-alias-at) tg))
+            (binding [*line* ln *unit* u *unit-line?* ul *system-unit* su *unit-info* ui]
+              (err! (str "'" n "' aliased to undefined symbol '" tg "'"))))))
       ;; C99 6.7.4p3's statics of inline definitions still inline at the unit's end (gcc's check_inline_statics)
       (doseq [[ln u ul su ui fname msg] (when compile (cx :inline-statics))]
         (when-not (.contains ^HashSet (cx :fn-extdef) fname)
           (binding [*line* ln *unit* u *unit-line?* ul *system-unit* su *unit-info* ui] (pedwarn! msg))))
       ;; the lexical pedantic notes (arbace.repr.c.pedantic), errors under -pedantic-errors
       (doseq [[ln msg always] notes]
-        (when (or always (not (contains? (or ext-lines #{}) ln))) (.add ^ArrayList (cx :errors) (str ln ": " msg))))
+        (when (or always (not (contains? (or ext-lines #{}) ln))) (.add ^ArrayList (cx :errors) (str (presumed ln) ": " msg))))
       (when results
         (let [cs (filter (fn [[_ {:keys [def ctor dtor]}]] (and def (or ctor dtor))) (:fns @(cx :fn-attrs)))
               {lost true cs false} (group-by #(boolean (:lost (second %))) cs)]

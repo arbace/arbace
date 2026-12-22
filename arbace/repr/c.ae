@@ -101,6 +101,48 @@
                     full (-> (concat [:positions :full]) (with-meta {:c/head ""})))]
     {:ns (ns-name-of name) :file-form file-form :forms forms :units {}}))
 
+;; ---------------------------------------------------------------------------------------------
+;; The main file's presumed lines (item 406): `#line` and GNU's linemarkers, as gcc's diagnostics name them
+
+(defn- raw-line
+  "The raw line of an offset of the main file `bs`, a function."
+  [^bytes bs]
+  (let [starts (let [a (java.util.ArrayList.)]
+                 (.add a (long 0))
+                 (dotimes [i (alength bs)] (when (= (aget bs i) (byte 10)) (.add a (long (inc i)))))
+                 (long-array a))]
+    (fn ^long [^long off] (let [i (java.util.Arrays/binarySearch ^"[J" starts off)] (if (neg? i) (- (- i) 1) (inc i))))))
+
+(defn line-map
+  "Item 406: the main file's presumed lines: [[RAW N] ...] in the file's order, from the raw line RAW of the main file `bs` on, its
+  lines are N, N+1, ... (`presumed`); nil when the main file executes no directive that numbers them. Item 414: one source, the
+  preprocessor's own numbering, which its `layer` records on each `#line` and GNU linemarker it executed (`:next`, the offset of
+  the line after the directive's end, past a splice or a block comment that spans its new-line; `:presumed`, that line's number):
+  libcpp's do_line (6.10.4p5: the operands macro-replaced, `#line __LINE__` the directive's own presumed line) and do_linemarker.
+  A directive of an inactive group is none."
+  [layer ^bytes bs]
+  (when-let [es (seq (filter #(and (:presumed %) (< (long (:next %)) (alength bs))) layer))]
+    (let [raw (raw-line bs)]
+      (vec (for [e (sort-by :next es)] [(raw (long (:next e))) (long (:presumed e))])))))
+
+(defn- linemarker-notes
+  "Item 416 (gcc's and clang's answers data/c406: linemarker.c and pp-linemarker-line.c at line 3 under -pedantic-errors): libcpp's
+  pedwarn on each GNU linemarker the main file executed (_cpp_handle_directive: a directive name that is a number, not in a skipped
+  group), at the directive's line, in gcc's words (clang's \"this style of line directive is a GNU extension\" recorded, not
+  followed): the checker's lexical notes [RAW-LINE MSG], errors in its -pedantic-errors mode."
+  [layer ^bytes bs]
+  (when-let [es (seq (filter #(and (some? (:off %)) (re-find #"^\.?[0-9]" (str (:directive %)))) layer))]
+    (let [raw (raw-line bs)]
+      (for [e es] [(raw (long (:off e))) "style of line directive is a GCC extension"]))))
+
+(defn presumed
+  "Item 406: the presumed line of the main file's raw line `ln` under a `line-map` (nil: `ln` itself)."
+  [lm ln]
+  (if (and (seq lm) (integer? ln))
+    (let [[b p] (last (take-while #(<= (long (first %)) (long ln)) lm))]
+      (if b (+ (long p) (- (long ln) (long b))) ln))
+    ln))
+
 (defn read-c
   "Reads the C file `name` (relative to (:base cfg)) with the configuration `cfg`
   (arbace.repr.c.host/config's) and the file configuration `fc`: {:ns :file-form :forms :units}, or
@@ -122,11 +164,12 @@
     (cond
       (:panic r) {:error [(str "panic: " (:panic r))] :class :panic}
       (and (not (:recovered r)) (or (seq (:errors r)) (:notree r)))
-      ;; the lexical pedantic notes are gcc's errors beside the parser's (CS143)
+      ;; the lexical pedantic notes are gcc's errors beside the parser's (CS143), at their presumed lines (item 406)
       {:error (vec (concat (:errors r)
                            (when (= :errors (:pedantic fc))
-                             (map (fn [[l m]] (str l ": " m))
-                                  (pedantic/notes name bytes (keyword (:std fc)) (:no-c2y-compat fc) (:no-c23-compat fc))))))}
+                             (map (let [lm (line-map (:layer r) bytes)] (fn [[l m]] (str (presumed lm l) ": " m)))
+                                  (concat (pedantic/notes name bytes (keyword (:std fc)) (:no-c2y-compat fc) (:no-c23-compat fc))
+                                          (linemarker-notes (:layer r) bytes))))))}
       :else
       (let [soft (when parse/*recover* (java.util.ArrayList.))
             c (binding [convert/*soft-errors* soft] (convert/convert r name bytes (keyword (:std fc))
@@ -139,8 +182,13 @@
             c (cond-> c (seq soft) (assoc :parse-errors (vec (concat (:parse-errors c) soft))))
             ;; CS214 (R5): the directory the read's relative paths are against, for the checker to read a unit's own lines
             c (assoc c :base (:base cfg))
+            ;; item 406: the main file's presumed lines, when it executes a `#line` or a linemarker (the forms' :line stay raw,
+            ;; SPEC §10.3; the checker names the presumed line, as gcc)
+            c (if-let [lm (when-not (or (:refused c) (:error c)) (line-map (:layer r) bytes))] (assoc c :line-map lm) c)
             c (if (and (= :errors (:pedantic fc)) (not (:refused c)))
                 (assoc c :notes (concat (pedantic/notes name bytes (keyword (:std fc)) (:no-c2y-compat fc) (:no-c23-compat fc))
+                                        ;; item 416: the executed linemarkers' pedwarn
+                                        (linemarker-notes (:layer r) bytes)
                                         ;; CS150: gcc takes the first `__extension__` of `[[...]]` as its own and the second as an
                                         ;; attribute's name, ignored (the preprocessor drops both): [line msg :always], on lines
                                         ;; with `__extension__` too

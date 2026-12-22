@@ -26,11 +26,10 @@
 (def ^:dynamic *typeids* nil)   ; atom: {typeinfo-name-or-null id}
 (def ^:dynamic *fn* nil)        ; the function being lowered: atom of its state
 ;; LL6: the lowering for ci (llvmi binds *ci* true, arbace.llvm.run; C++'s lowering for gcc leaves it false), where the C differs:
-;; - a va_list: natively the lowered C's own __builtin_va_list in the IR's va_list memory (gcc's SysV va_list is the IR's
-;;   { i32, i32, ptr, ptr }, so clang's inline va_arg code reads it); for ci, whose va_list is a pointer to the next 8-byte slot
-;;   (doc/C23-SURVEY.md §7), the IR's SysV va_list kept by the lowering: gp_offset 48 and fp_offset 176 (every register used),
-;;   overflow_arg_area that pointer, so clang's inline code reads every argument from ci's varargs area, and a va_list passed to
-;;   libc's v* functions passed as its overflow_arg_area (va-list-args);
+;; - a va_list: the lowered C's own __builtin_va_list in the IR's va_list memory, as natively: gcc's SysV va_list is the IR's
+;;   { i32, i32, ptr, ptr }, and so is ci's since after-tag 276 (doc/c/SPEC.md §7.9: its va_start writes gp_offset 48 and
+;;   fp_offset 176, every register used, and overflow_arg_area its cursor, so clang's inline code reads every argument from ci's
+;;   varargs area); a va_list passed to libc's v* functions is its address, as natively. Only va_arg differs (below);
 ;; - llvm.stacksave and llvm.stackrestore: natively nothing (gcc's alloca); for ci, in a function that restores, its dynamic
 ;;   allocas taken from the heap on a chain (cx$dyn_alloc), stackrestore freeing back to the saved head and every return to none
 ;;   (cx$dyn_restore, llvmi's layer arbace/llvm/rt/none.c.ae), so a loop's VLAs do not exhaust ci's C stack
@@ -48,8 +47,8 @@
 ;; K2 (doc/core/SPEC.md §15.5, G6): rustc's IR as rust-front's codegen writes it (arbace.rust.front.build-run binds it true):
 ;; a VaList, `#[rustc_pass_indirectly_in_non_rustic_abis]`, is passed to every function as the address of its storage (a copy's,
 ;; or a VaList parameter's, itself such an address), where clang's IR passes a va_list parameter on as the value it received. So
-;; for libc's v* functions (va-list-args), which ci builds with its own va_list (one pointer), the argument is the va_list the
-;; storage holds, as for the storage clang's IR decays (:va-lists)
+;; for libc's v* functions (va-list-args) the argument is the va_list the storage holds, as for the storage clang's IR decays
+;; (:va-lists); since after-tag 276 ci's va_list is x86-64's struct __va_list_tag[1], so that is the tag's address again
 (def ^:dynamic *va-list-storage* false)
 (defn- va-overflow "The overflow_arg_area of the SysV va_list at p (its second pointer-sized field), an lvalue." [p]
   (list 'aget (list 'conv '(* (* void)) p) 1))
@@ -776,16 +775,6 @@
       (re-matches #"llvm\.is\.constant\..*" nm) (set-res (int-lit 0 1))
       (re-matches #"llvm\.objectsize\..*" nm) (set-res (int-lit (if (true? (peek (nth args 1))) 0 -1) (int-bits rt)))
       (#{"llvm.trap" "llvm.ubsantrap" "llvm.debugtrap"} nm) ['(__builtin_trap)]
-      (and *ci* (re-matches #"llvm\.va_(start|end|copy).*" nm))
-      (case (nth parts 1)
-        "va_start" [(list 'let [(list 'c/var (with-meta 'cx$va {:tag '__builtin_va_list}))]
-                          (list '__builtin_va_start 'cx$va (or (:last-param @*fn*) (refuse :va "va_start without a named parameter")))
-                          (list 'set! (list 'aget (list 'conv '(* unsigned) (a 0)) 0) (int-lit 48 32))
-                          (list 'set! (list 'aget (list 'conv '(* unsigned) (a 0)) 1) (int-lit 176 32))
-                          (list 'set! (va-overflow (a 0)) (list 'conv '(* void) 'cx$va))
-                          (list 'set! (list 'aget (list 'conv '(* (* void)) (a 0)) 2) '(conv (* void) 0)))]
-        "va_end" []
-        "va_copy" [(list '__builtin_memcpy (a 0) (a 1) 24)])
       (re-matches #"llvm\.va_start.*" nm) [(list '__builtin_va_start (list 'deref (list 'conv '(* __builtin_va_list) (a 0))) (or (:last-param @*fn*) (refuse :va "va_start without a named parameter")))]
       (re-matches #"llvm\.va_end.*" nm) [(list '__builtin_va_end (list 'deref (list 'conv '(* __builtin_va_list) (a 0))))]
       (re-matches #"llvm\.va_copy.*" nm) [(list '__builtin_va_copy (list 'deref (list 'conv '(* __builtin_va_list) (a 0))) (list 'deref (list 'conv '(* __builtin_va_list) (a 1))))]
@@ -1082,14 +1071,10 @@
                              (let [bt (param-attr a :byval) v (typed-value [(first a) (peek a)])]
                                (cond bt (list 'deref (list 'conv (list '* (ctype bt)) v))
                                      ;; a va_list's storage passed (vsnprintf's ap): the va_list, which C's array type decays to
-                                     ;; the same address for gcc, and which ci, whose va_list is a pointer of its own, needs (CX8)
-                                     ;; (not for llvmi's *ci*, which keeps the IR's SysV va_list: va-list-args below)
-                                     (and (not *ci*) (contains? (:va-lists @*fn*) v)) (list 'deref (list 'conv '(* __builtin_va_list) v))
+                                     ;; the same address, gcc's and ci's alike since after-tag 276 (CX8)
+                                     (contains? (:va-lists @*fn*) v) (list 'deref (list 'conv '(* __builtin_va_list) v))
                                      :else v))))
             call-sig [rt (vec (map first args)) (boolean variadic) (vec (map #(param-attr % :byval) args))]
-            arg-exprs (if-let [i (and *ci* gname (= (quote llvm/declare) (first (:form info))) (va-list-args gname))]
-                        (if (< i (count arg-exprs)) (update arg-exprs i va-overflow) arg-exprs)
-                        arg-exprs)
             ;; K2 (G6): rustc's VaList storage passed to libc's v* functions (*va-list-storage*): the va_list it holds
             arg-exprs (if-let [i (and *va-list-storage* (not *ci*) gname (= (quote llvm/declare) (first (:form info))) (va-list-args gname))]
                         (if (and (< i (count arg-exprs)) (not (contains? (:va-lists @*fn*) (typed-value [(first (nth args i)) (peek (nth args i))]))))
@@ -1173,17 +1158,14 @@
     (long (second (second is)))))
 
 (def va-field-macros
-  "x86-64's va_list fields as clang's inline va_arg reads them (cppi-deferred). Under gcc (the lowered C's own definitions, when
-  ci's are not given) each is the field's address. ci's va_list is one pointer to the next 8-byte slot of the variadic
-  arguments (doc/c/SPEC.md §7.9), what x86-64's overflow_arg_area is: in ci (arbace.cpp.run/opts) gp_offset and fp_offset read
-  48 and 176 (the registers used up: clang's code takes the overflow path, which reads the argument at overflow_arg_area and
-  advances it by the size rounded to 8, as ci's va_arg), overflow_arg_area is the place of the va_list's pointer (pl: the va_list's
-  storage, or for a va_list parameter, which ci passes as the pointer itself, the place it was loaded from) and reg_save_area a
-  pointer no path reads: the runtime layer's cx$va_full and cx$va_rs (arbace/cpp/rt/eh.c.ae)."
+  "x86-64's va_list fields as clang's inline va_arg reads them (cppi-deferred): each the field's address (the lowered C's own
+  definitions), under gcc and, since after-tag 276, under ci, whose va_list is x86-64's struct __va_list_tag[1] (doc/c/SPEC.md
+  §7.9: its va_start writes gp_offset 48 and fp_offset 176, the registers used up, so clang's code takes the overflow path, which
+  reads the argument at overflow_arg_area and advances it by the size rounded to 8, as ci's va_arg). Until then ci's va_list was
+  one pointer and its :ci macros read that pointer's place and the runtime layer's cx$va_full and cx$va_rs (arbace/cpp/rt/eh.c.ae,
+  now unread)."
   {:gcc [["cx$va_f0(ap,pl)" "((void *)(ap))"] ["cx$va_f1(ap,pl)" "((void *)((char *)(ap) + 4))"]
-         ["cx$va_f2(ap,pl)" "((void *)((char *)(ap) + 8))"] ["cx$va_f3(ap,pl)" "((void *)((char *)(ap) + 16))"]]
-   :ci [["cx$va_f0(ap,pl)" "((void *)&cx$va_full[0])"] ["cx$va_f1(ap,pl)" "((void *)&cx$va_full[1])"]
-        ["cx$va_f2(ap,pl)" "((void *)(pl))"] ["cx$va_f3(ap,pl)" "((void *)&cx$va_rs)"]]})
+         ["cx$va_f2(ap,pl)" "((void *)((char *)(ap) + 8))"] ["cx$va_f3(ap,pl)" "((void *)((char *)(ap) + 16))"]]})
 
 (defn- atomic-int
   "The integer type of a float's or a double's bits (i32, i64), whose _n builtins the lowering writes for an atomic of that type
@@ -1292,13 +1274,11 @@
                         (swap! *fn* update :va-lists conj res))
                       (if-let [k (and (not *ci*) (va-field st is))]
                         ;; a field of x86-64's va_list (clang's inline va_arg at -O0): by the macro cx$va_fK, the field's address
-                        ;; under gcc, ci's own va_list in ci (cppi-deferred; LLVM.md §11). Not under *ci* (llvmi, LL6), whose
-                        ;; va_start fills the IR's SysV va_list itself (gp_offset 48, fp_offset 176, overflow_arg_area ci's
-                        ;; pointer), so the fields are plain memory there
+                        ;; (cppi-deferred; LLVM.md §11), under gcc and ci alike since after-tag 276 (ci's va_list is x86-64's).
+                        ;; Not under *ci* (llvmi, LL6), whose fields are plain memory
                         (let [b (typed-value base)
-                              ;; where ci's va_list (one pointer) is: the va_list's own storage when the base is the va_list the
-                              ;; function allocated, else the place the base was loaded from (a va_list parameter is ci's pointer
-                              ;; itself, kept in the parameter's alloca by clang's -O0 code)
+                              ;; the macros' second operand, which the field addresses no longer read (ci's va_list was one
+                              ;; pointer until after-tag 276: the va_list's own storage, else the place the base was loaded from)
                               place (cond (contains? (:va-lists @*fn*) b) b
                                           (get-in @*fn* [:ptr-loads b]) (get-in @*fn* [:ptr-loads b])
                                           :else b)]

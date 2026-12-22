@@ -580,6 +580,36 @@
       (finally
         (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
 
+;; item 408 (the VM's c282 finding: a worktree's cache read by an older repr/c was linked): arbace.c.runtime/library trusts musl's
+;; forms cache only at the checkout's key, musl-forms-key, which is bin/ci musl key's; another key, or none, is refused
+;; (:ci/musl-stale) before anything of the cache is read
+
+(deftest musl-forms-key-checked
+  (let [root (System/getProperty "user.dir")
+        musl-key (requiring-resolve 'arbace.c.runtime/musl-forms-key)
+        check! (requiring-resolve 'arbace.c.runtime/check-musl-forms!)
+        library (requiring-resolve 'arbace.c.runtime/library)
+        work (java.io.File. (str root "/.tmp/judge-test-musl-key-checked"))
+        forms (doto (java.io.File. work ".tmp/ci-musl/forms") (.mkdirs))
+        kf (java.io.File. forms "key")
+        taken (fn [f] (try (f) :taken
+                           (catch arbace.lang.ExceptionInfo x
+                             (if-let [st (:ci/musl-stale (ex-data x))] [:refused (:key st)] (throw x)))))]
+    (try
+      ;; the shell's key and the library's are one
+      (is (= (str/trim (:out (sh-out "bin/ci" "musl" "key"))) (musl-key root)))
+      (spit kf (str (musl-key root) "\n"))
+      (is (= :taken (taken #(check! (.getPath forms) root))))
+      (spit kf "0000\n")
+      (is (= [:refused "0000"] (taken #(check! (.getPath forms) root))))
+      (.delete kf)
+      (is (= [:refused nil] (taken #(check! (.getPath forms) root))))
+      ;; through rt/library: the scratch directory as a checkout whose cache is another's, refused before its index is read
+      (spit kf "0000\n")
+      (is (= [:refused "0000"] (taken #(library (host/load-host "test/c/host") (.getPath work)))))
+      (finally
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
 ;; CS212: the judges' residues of review 027. R2: a known row that now passes is an improvement; R4: the main file is the whole
 ;; relative path; R7: a parser panic is a crash
 
@@ -2124,6 +2154,26 @@
     (is (some #(str/includes? % "R\"(a\nb)\"") (toks crlf)))
     (is (= (toks lf) (toks crlf)))))
 
+;; after-tag 227: the main file's `_Pragma` operator is its #pragma (C23 6.10.11), a form where it stands (§9.2's
+;; `^:c/operator (c/pragma TEXT)`), printed as the operator; silent1-pack.c is data/870/silent1.c's pack lines byte for byte (gcc
+;; 15.2: silent1.c 0, so sizeof 5); a `pack` one with no place in the forms (a macro's expansion) is refused by name
+(deftest pragma-operator
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (programs-run "pragma-operator" 3 ["-std=gnu23"])
+  (let [h (host/load-host "c/target")
+        fc (host/file-config ["-std=gnu23"] "gnu23")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-pragma-operator")
+        rd (fn [dir n] (rc/read-c (host/config h fc dir) fc n false))
+        r (rd "test/c/judge/pragma-operator" "silent1-pack.c")
+        ps (filter #(and (seq? %) (= 'c/pragma (first %))) (:forms r))]
+    (is (= ["pack (1)" "pack ()"] (map second ps)))
+    (is (every? #(:c/operator (meta %)) ps) "the operator's form")
+    (is (str/includes? (rc/print-c (:file-form r) (:forms r)) "_Pragma (\"pack (1)\")\nstruct P {") "printed as the operator")
+    (put-files w {"macro.c" "#define PK(x) _Pragma (#x)\nPK (pack (1))\nstruct P { char c; int i; };\nint main (void) { return sizeof (struct P) != 5; }\n"
+                  "message.c" "#define M(x) _Pragma (#x)\nM (message (\"m\"))\nint main (void) { return 0; }\n"})
+    (is (= :pragma-operator (:refused (rd w "macro.c"))) "a macro's pack: refused by name")
+    (is (= '[c/define c/defn] (map first (:forms (rd w "message.c")))) "a macro's other pragma: dropped, as before")))
+
 ;; after-tag 264: a static struct's storage holds the flexible array member its initializer sets, however it is written
 (deftest flexible-member-initializers
   (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
@@ -2338,6 +2388,77 @@
     (refused-as (build "i.c" (str "int z (int x) { return __builtin_zeta (x); }\n"
                                   "int main (void) { return __builtin_alpha (1); }\n"))
                 "__builtin_alpha" "main")))
+
+;; item 202 (the VM's c282; queue 854's review's control, as its scripts asked the 78 names of 854's fix round): every library
+;; builtin arbace.c.build calls as musl's function (builtin-aliases, builtin-unlocked's two left out: musl has neither) has the
+;; prototype musl 1.2.6's headers give the function: the checker's (the parser's prelude, else math-builtin-fns,
+;; sign-builtin-fns, lib-builtin-fns: `call`'s order) spelled in C and asserted compatible with `&NAME` in one unit under the C
+;; target's headers, a line each, whose errors' lines name the names that differ. A name that differs is asked again, each
+;; `void *` parameter as `FILE *` and each `char *` one as `const char *`, and two classes stand, each named: a `FILE *` the
+;; prelude spells `void *` (gcc's fileptr_type_node, which builtin-types.def's BT_FILEPTR is), and nan, nanf and nanl, whose
+;; prelude (cc's Builtin, the annotation check's reference) takes a `char *` where gcc 15.2 (builtins.def:580-582,
+;; BT_FN_DOUBLE_CONST_STRING) and musl take a `const char *`, no diagnostic of ci's telling the two apart (doc/c/SPEC.md §7.9).
+;; queue 870 gave 29 of the names their prototypes (3b98685e5): before it, strnlen, index, atol and the like had none
+(deftest builtin-alias-prototypes
+  (let [h (host/load-host "test/c/host")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-builtin-alias-prototypes")
+        al (sort (remove @(resolve 'arbace.c.build/builtin-unlocked) @(resolve 'arbace.c.build/builtin-aliases)))
+        tabs (merge @(resolve 'arbace.c.check/math-builtin-fns) @(resolve 'arbace.c.check/sign-builtin-fns)
+                    @(resolve 'arbace.c.check/lib-builtin-fns))
+        spell (fn spell [t]
+                (case (:k t)
+                  :ptr (str (spell (:to t)) " *" (when (contains? (:q t) :const) " const"))
+                  :complex (str "_Complex " (spell (:of t)))
+                  (str (when (contains? (:q t) :const) "const ")
+                       (get {:ldouble "long double" :long "long" :llong "long long" :ulong "unsigned long" :int "int"
+                             :double "double" :float "float" :void "void" :char "char" :float128 "_Float128" :float32 "_Float32"
+                             :float64 "_Float64" :float32x "_Float32x" :float64x "_Float64x" :dec32 "_Decimal32"
+                             :dec64 "_Decimal64" :dec128 "_Decimal128" :dec64x "_Decimal64x"}
+                            (:k t) (str "?" (name (:k t)))))))
+        ;; NAME's prototype as the checker has it: [result parameters], nil when it has none
+        proto (fn [n]
+                (let [b (str "__builtin_" n)]
+                  (if-let [m (re-find (re-pattern (str "(?m)^([^\\n;]*?)\\b" b "\\s*\\(([^\\n]*)\\);\\s*$")) cparse/builtin)]
+                    [(str/trim (nth m 1)) (nth m 2)]
+                    (when-let [t (tabs b)]
+                      [(spell (:ret t)) (str (str/join ", " (map spell (:params t))) (when (:variadic t) ", ...")
+                                             (when (empty? (:params t)) "void"))]))))
+        hdr (str "#define _GNU_SOURCE\n"
+                 (str/join (for [x ["math.h" "complex.h" "stdio.h" "stdlib.h" "string.h" "strings.h" "ctype.h" "unistd.h" "inttypes.h"
+                                    "stdarg.h"]]
+                             (str "#include <" x ">\n")))
+                 (str/join (for [n al] (str "#undef " n "\n"))))
+        ;; rows [KEY RESULT PARAMETERS NAME]: the KEYs whose assertion fails (ci's errors name the physical line)
+        differ (fn [f rows]
+                 (put-files w {f (str hdr (str/join "\n" (for [[_ r ps n] rows]
+                                                           (str "_Static_assert (__builtin_types_compatible_p (__typeof__ (" r " (*) (" ps
+                                                                ")), __typeof__ (&" n ")), \"" n "\");")))
+                                      "\nint main (void) { return 0; }\n")})
+                 (let [u (run/read-unit h ["-std=gnu23"] w f)
+                       base (inc (count (re-seq #"\n" hdr)))]
+                   (is (#{:ok :check-error} (:status u)) (str f ": " (:message u)))
+                   (is (empty? (remove #(re-find #"^\d+: static assertion failed" (str %)) (:errors u))) (str f ": " (pr-str (:errors u))))
+                   (set (for [e (:errors u) :let [[_ l] (re-find #"^(\d+):" (str e))] :when l
+                              :let [i (- (Long/parseLong l) base)] :when (< -1 i (count rows))]
+                          (first (nth rows i))))))
+        ps (into {} (for [n al] [n (proto n)]))
+        bad (differ "a.c" (cons [::control "int" "void" "strlen"] (for [n al :let [[r p] (ps n)] :when r] [n r p n])))
+        ;; asked again: each `void *` parameter as FILE *, each `char *` one as const char *
+        alts (for [n al :when (bad n) :let [[r p] (ps n) parts (vec (str/split p #","))]
+                   [i x] (map-indexed vector parts)
+                   [cls re to] [[:file-ptr #"^\s*void\s*\*\s*[A-Za-z_]*\s*$" "FILE *"] [:const-char #"^\s*char\s*\*\s*[A-Za-z_]*\s*$" "const char *"]]
+                   :when (re-find re x)]
+               [[n cls i] r (str/join "," (assoc parts i (str/replace x (if (= cls :file-ptr) #"void\s*\*" #"char\s*\*") to))) n])
+        bad2 (differ "b.c" alts)
+        cls (into {} (for [[[n c :as k]] alts :when (not (bad2 k))] [n c]))
+        by (group-by #(cond (nil? (ps %)) :none (not (bad %)) :ok :else (get cls % :differs)) al)]
+    ;; the control's own negative control: strlen asked as int (void)
+    (is (contains? bad ::control) "strlen as int (void) must differ")
+    (is (< 250 (count (:ok by))) (str (count (:ok by)) " of " (count al)))
+    (is (= [] (vec (:none by))) "a library builtin with no prototype")
+    (is (= [] (vec (:differs by))) "a library builtin whose prototype is not musl's")
+    (is (= ["fprintf" "fputc" "fputs" "fputs_unlocked" "fscanf" "fwrite" "putc" "vfprintf" "vfscanf"] (vec (:file-ptr by))))
+    (is (= ["nan" "nanf" "nanl"] (vec (:const-char by))))))
 
 (deftest cdtor-arrays-over-units
   ;; queue 870 (after-tag 201): the .init_array and .fini_array ci's link makes of several units' constructors and destructors:
@@ -2836,6 +2957,45 @@
         (put-files w {"param-mode.nodes" (:text r)})
         (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/param-mode.nodes"))))))))
 
+;; after-tag 227's parts main answered (data/c276, gcc 15.2 0 each, ci 1 without a word): what gcc gives an effect and ci doesn't
+;; build is refused by name (queue 870's rule; test/c/judge/refused-227/README.md)
+(deftest refused-227
+  (let [h (host/load-host "c/target")
+        dir "test/c/judge/refused-227"]
+    (doseq [[f msg] [["u227-hardbool.c" "the attribute hardbool"]
+                     ["u227-initarr.c" "the attribute section (\".init_array\") on an object"]
+                     ["u227-rsp.c" "a register variable bound to the stack pointer (rsp)"]]]
+      (let [u (run/read-unit h ["-std=gnu23"] dir f)
+            r (if (= :ok (:status u)) (run/nodes [u]) u)]
+        (is (not= :ok (:status r)) f)
+        (is (str/includes? (str (:message r)) msg) [f (:message r)])))
+    ;; the controls, built: an object in a section of another name, a block's register variable bound to rbx
+    (doseq [f ["section-plain.c" "register-rbx.c"]]
+      (let [u (run/read-unit h ["-std=gnu23"] dir f)
+            r (if (= :ok (:status u)) (run/nodes [u]) u)]
+        (is (= :ok (:status r)) [f (:message r)])))))
+
+;; after-tag 276 (doc/c/SPEC.md §7.9): va_list is x86-64's struct __va_list_tag[1], the builtins at the decayed address, so a
+;; va_list parameter is the caller's (va4.c: gcc 0, ci 139 before); test/c/judge/va-list/README.md
+(deftest va-list-array
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (let [h (host/load-host "c/target")
+        dir "test/c/judge/va-list"
+        root (System/getProperty "user.dir")
+        w (str root "/.tmp/ci-judge-test-va-list")
+        lib ((requiring-resolve 'arbace.c.runtime/library) h root)]
+    ;; each program, linked with musl (its printf and vsnprintf take the va_list too), checks its own values (status 0)
+    (doseq [f ["va4.c" "vsize.c" "vchain.c" "vcopy.c" "vfields.c"]]
+      (let [u (run/read-unit h ["-std=gnu23"] dir f)
+            r (if (= :ok (:status u))
+                (with-bindings {(resolve 'arbace.c.run/*musl*) lib (resolve 'arbace.c.runtime/*link-id*) (str "judge/va-list/" f)}
+                  (run/nodes [u]))
+                u)]
+        (is (= :ok (:status r)) [f (:message r)])
+        (when (= :ok (:status r))
+          (put-files w {(str f ".nodes") (:text r)})
+          (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" f ".nodes"))) f))))))
+
 (deftest anon-statics-reproducible
   ;; queue 885 (after-tag 288): C's node program is the same text in every run. A static of no name of its own (a static local,
   ;; a compound literal or a frame temporary outside a frame) was keyed and named by a fresh object, its text java.lang.Object@HASH
@@ -2939,12 +3099,35 @@
   (let [h (host/load-host "test/c/host")
         dir "test/c/judge/asm-names"
         rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))]
-    (is (= 47 (count rows)))
-    (is (= 47 (count (remove #(= "-" (second %)) rows))) "gcc's answered rows")
+    (is (= 73 (count rows)))
+    (is (= 73 (count (remove #(= "-" (second %)) rows))) "gcc's answered rows")
     ;; item 380 (gcc 15.2's lines, data/885t/answers-chk-lines-amd64.txt): data/885t's k12 to k29 carry gcc's line, each ci's;
     ;; data/885p's five refused programs (no line printed) are the only rows left without one
-    (is (= ["output-undeclared" "named-input-undeclared" "goto-into-vla" "file-scope-undeclared" "f3-asm-goto-undefined-label"]
+    (is (= ["output-undeclared" "named-input-undeclared" "goto-into-vla" "file-scope-undeclared" "f3-asm-goto-undefined-label"
+            "v98-case-imag-of-side" "v99-static-init-imag-of-volatile" "v100-static-init-imag-of-volatile-plus-imag"
+            "v101-case-imag-of-side-plus-imag"]
            (map first (filter #(str/starts-with? (second %) "error: ") rows))))
+    ;; items 382 and 392 (decision 86, gcc 15.2's answers data/885w v98 to v101, run/'s command: no line): a case label or a
+    ;; static object's initializer whose value hides a side effect (`__imag__ sidei ()`, `__imag__ vd` of a volatile vd: :eff) is
+    ;; no constant, "case label does not reduce to an integer constant" (c-common.cc's check_case_value) and "initializer element
+    ;; is not constant" (digest_init); ci took all four at aeca3484d (17 to 20). Round A's x1 and x2 (a label of a builtin's call
+    ;; with no value: `__builtin_isless (d, 2.0)`, `__builtin_isnan (d)`), whose build threw a NullPointerException, are the
+    ;; same error (check_case_value: no INTEGER_CST; gcc 15.2's answers data/885b b1, b2, line 1), as is `case k:` of an
+    ;; object (b3, whose build threw too)
+    (is (= [["v98-case-imag-of-side" "error 3: case label does not reduce to an integer constant"]
+            ["v99-static-init-imag-of-volatile" "error 3: initializer element is not constant"]
+            ["v100-static-init-imag-of-volatile-plus-imag" "error 3: initializer element is not constant"]
+            ["v101-case-imag-of-side-plus-imag" "error 3: case label does not reduce to an integer constant"]
+            ["x1-case-isless-object" "error 1: case label does not reduce to an integer constant"]
+            ["x2-case-isnan-object" "error 1: case label does not reduce to an integer constant"]
+            ["b3-case-object" "error 1: case label does not reduce to an integer constant"]]
+           (map #(vector (first %) (nth % 2)) (filter #(re-find #"^(v(98|99|10[01])|x[12]|b3)-" (first %)) rows))))
+    ;; item 382's kin (decision 86, gcc 15.2's answers data/885b b4, b5, line 1): a block-scope static object's initializer that
+    ;; calls a function the unit defines (b4) or reads an object's value (b5, a volatile one) is "initializer element is not
+    ;; constant" (static-init-reads?); ci evaluated both at run time (1 and 0) at 85aec7e69
+    (is (= [["b4-static-init-call" "error 1: initializer element is not constant"]
+            ["b5-static-init-volatile" "error 1: initializer element is not constant"]]
+           (map #(vector (first %) (nth % 2)) (filter #(re-find #"^b[45]-" (first %)) rows))))
     (is (= [["k4-param-enum" "ok" "ok"]] (filter #(str/starts-with? (first %) "k4-") rows)))
     (is (= [["k9-param-enum-redeclared" "error 1: 'SK' redeclared as different kind of symbol"]
             ["k9b-block-enum-redeclared" "error 1: 'SK' redeclared as different kind of symbol"]
@@ -2985,6 +3168,44 @@
             ["k54-file-object-block-extern-function" "error 2: 'x' redeclared as different kind of symbol"]
             ["k60-block-extern-then-object" "error 2: redeclaration of 'a' with no linkage"]]
            (map #(vector (first %) (nth % 2)) (filter #(re-find #"^k(5[34]|60)-" (first %)) rows))))
+    ;; item 384 (decision 86, gcc 15.2's answers data/885w chk/ with their lines): a block's function declaration with no
+    ;; storage class against the file's object (k61) is "different kind" as an extern one is (k54); an object with no linkage
+    ;; after a block's extern the file does not define before it (none, k63; a file-scope extern, k65) "follows extern
+    ;; declaration", and a static one after a block's extern of an object the file defines (k64) is "redeclaration ... with no
+    ;; linkage" as k60's; ci took the four at aeca3484d. k62, k66, k67, k69 (refused) and k68 (ok), built at the last round
+    ;; before gcc answered, are gcc's
+    (is (= [["k61-file-object-block-function-noextern" "error 2: 'x' redeclared as different kind of symbol"]
+            ["k62-file-function-block-extern-object" "error 2: 'x' redeclared as different kind of symbol"]
+            ["k63-block-extern-then-object-nofile" "error 1: declaration of 'a' with no linkage follows extern declaration"]
+            ["k64-block-extern-then-static" "error 2: redeclaration of 'a' with no linkage"]
+            ["k65-file-extern-block-extern-then-object" "error 2: declaration of 'a' with no linkage follows extern declaration"]
+            ["k66-file-static-block-extern-then-object" "error 2: redeclaration of 'a' with no linkage"]
+            ["k67-block-function-stmt-object" "error 2: 'x' redeclared as different kind of symbol"]
+            ["k68-block-object-inner-function" "ok"]
+            ["k69-block-object-stmt-extern-function" "error 2: 'x' redeclared as different kind of symbol"]]
+           (map #(vector (first %) (nth % 2)) (filter #(re-find #"^k6[1-9]-" (first %)) rows))))
+    ;; item 384's probes (decision 86, gcc 15.2's answers data/885b b6, b7, line 1): `extern int a; static int a;` in a block
+    ;; with no file-scope a, and `extern int a; int a;` in main before the file's `int a;`, follow an extern declaration no
+    ;; definition merged; ci took both at aeca3484d
+    (is (= [["b6-block-extern-then-static-nofile" "error 1: declaration of 'a' with no linkage follows extern declaration"]
+            ["b7-block-extern-then-object-file-later" "error 1: declaration of 'a' with no linkage follows extern declaration"]]
+           (map #(vector (first %) (nth % 2)) (filter #(re-find #"^b[67]-" (first %)) rows))))
+    ;; item 382's fix-up (decision 86, gcc 15.2's answers data/885b b27, b28, main's 23:29 UTC): a case label of a const object
+    ;; (b27, `const int k = 3;`, no integer constant expression in C; clang accepts it) is refused, and one of a C23 constexpr
+    ;; struct's member (b28, `case s.a:`) is not, its value given (cx-member-value; the dg rows c23-constexpr-1.c and
+    ;; gnu23-constexpr-1.c, which 85aec7e69 refused)
+    (is (= [["b27-case-const-object" "error 2: case label does not reduce to an integer constant"] ["b28-case-constexpr-member" "ok"]]
+           (map #(vector (first %) (nth % 2)) (filter #(re-find #"^b2[78]-" (first %)) rows))))
+    ;; item 389 (decision 86, gcc 15.2's answers data/885b b21 to b24, main's 22:56 UTC; clang refuses nested functions): a
+    ;; label a `__label__` declares, used only by a nested function's goto and never defined (b21, line 1: c-decl.cc's
+    ;; pop_scope at the declaration), a label defined twice (b22, line 3: define_label), a label declared twice in one
+    ;; declaration (b23, line 2: declare_label) and a nested function's definition of its enclosing function's declared label
+    ;; (b24, line 3: define_label's C_DECLARED_LABEL_FLAG); ci accepted all four at aeca3484d (labels-check!, declare-labels!)
+    (is (= [["b21-label-declared-used-nested-only" "error 1: label 'out' used but not defined"]
+            ["b22-duplicate-label" "error 3: duplicate label 'a'"]
+            ["b23-duplicate-label-declaration" "error 2: duplicate label declaration 'a'"]
+            ["b24-label-declared-defined-in-nested" "error 3: duplicate label 'out'"]]
+           (map #(vector (first %) (nth % 2)) (filter #(re-find #"^b2[1-4]-" (first %)) rows))))
     (is (= [["f3-asm-goto-undefined-label" "error 1: label 'missing' used but not defined"]]
            (map #(vector (first %) (nth % 2)) (filter #(str/starts-with? (first %) "f3-") rows))))
     ;; item 387 (decision (a), gcc 15.2's answers data/k2c): an asm goto in a nested function to its enclosing function's label,
@@ -3019,7 +3240,15 @@
         dir "test/c/judge/884-run"
         w (str root "/.tmp/ci-judge-test-884-run")
         rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))
-        answer (fn [p std]
+        ;; the VM's c282 (items 282, 281): a row whose answer begins with `"` holds the program's standard output too, as the
+        ;; main host's answers write it: `"OUT" status N`, OUT read as a string (its last newline dropped)
+        run-out (fn [^String nodes]
+                  (let [pb (ProcessBuilder. ^java.util.List [(or (System/getenv "CIRUN") ".tmp/ci/cirun") nodes])]
+                    (.directory pb (java.io.File. ^String root))
+                    (.redirectError pb (java.io.File. "/dev/null"))
+                    (let [pr (.start pb) out (slurp (.getInputStream pr)) st (.waitFor pr)]
+                      (str (pr-str (str/replace out #"\n$" "")) " status " st))))
+        answer (fn [p std out?]
                  (let [[sd & opts] (str/split std #" ")
                        k (str/join "" (str/split std #" "))
                        u (run/read-unit h (into [(str "-std=" sd) "-w"] opts) dir (str p ".c"))]
@@ -3031,19 +3260,24 @@
                        (cond
                          (= :ok (:status r))
                          (do (put-files w {(str p "." k ".nodes") (:text r)})
-                             (str "status " (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" p "." k ".nodes"))))
+                             (if out?
+                               (run-out (str w "/" p "." k ".nodes"))
+                               (str "status " (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" p "." k ".nodes")))))
                          (= :link-unresolved (:class r))
                          (str "link " (str/join "," (mapcat #(str/split (second %) #" ") (re-seq #"\(([^()]*)\)(?:;|$)" (str (:message r))))))
                          :else (str (name (:status r)) ": " (:message r)))))))]
-    (is (= 129 (count rows)))
+    (is (= 197 (count rows)))
     ;; gcc ran every program (884's r's, data/884; queue 885's, data/885; queue 891's, data/891a; item 318's, data/c-line-review
     ;; and data/885f2; item 327's, data/885f2; items 332's and 333's, data/885c; x2, item 353's c10 and c08 and item 351's f1,
     ;; data/885p; n22, n20 and v11, data/885q; v13 to v20 and n24 to n27, data/885r; n28 to n31 and v24 to v27, data/885s; n38,
     ;; n44, n47, n49, n50, v34 and v37, data/885t; n67, n69, n71, v43 to v45, v47 and v51, data/885u; n69b, v49b, v54, v56,
-    ;; v58, v62 and v63, data/885v; v64 to v72, v82 and v85, data/885w), and clang's differs on sixty-one. ci's column is gcc's
-    ;; on each. A link's NAMES in gcc's column are its first undefined reference (the command's grep -m1), ci's first
-    (is (= 129 (count (remove #(= "-" (nth % 2)) rows))))
-    (is (= 61 (count (filter #(and (not= "-" (nth % 3)) (not= (nth % 2) (nth % 3))) rows))))
+    ;; v58, v62 and v63, data/885v; v64 to v72, v82 and v85, data/885w; item 359's round A's, data/885q; its family 7's, data/885z;
+    ;; item 383's, data/885w and data/885b; v94, data/885w; items 386's and 385's probes, data/885b; b25 and b26, data/885b; data/867's
+    ;; frexpf.c and alias.c, data/885b; c282's probes, data/c282 and its chk2; the VM's b29 to b31, data/885b), and clang's differs on eighty-seven. ci's column is
+    ;; gcc's on each. A link's NAMES in gcc's column are its first undefined reference (the command's
+    ;; grep -m1), ci's first
+    (is (= 197 (count (remove #(= "-" (nth % 2)) rows))))
+    (is (= 87 (count (filter #(and (not= "-" (nth % 3)) (not= (nth % 2) (nth % 3))) rows))))
     ;; item 318 (the review's F2): a folded condition naming an undefined object is its constant of any arithmetic type, a
     ;; floating, wide or _BitInt one too (ci read address 0, status 139, before), beside two int-like controls; and data/885f2's
     ;; float, double, long double, _Float128, __int128 and unsigned _BitInt conditions of while, do, ?:, if and for
@@ -3175,6 +3409,117 @@
     (is (= [["v24-object-plus-imag" "status 24" "link nowhere" "status 24"] ["v25-cast-part-overflow" "status 25" "link nowhere" "status 25"]
             ["v26-builtin-complex-side" "status 26" "link nowhere" "status 26"] ["v27-imag-of-part-overflow" "status 27" "status 27" "status 27"]]
            (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(re-find #"^885s, item 368" (str (nth % 5 nil))) rows))))
+    ;; item 359's round A (decision 86, gcc 15.2's answers data/885q, folds ci kept nowhere on at 2d66cda64): `==` and `!=` of two
+    ;; complex constants, part by part (p05 to p07: fold_relational_const's COMPLEX_CSTs); `?:` of complex operands, the operand a
+    ;; constant condition chooses (p08, p09: fold_ternary; clang keeps nowhere); an integer complex quotient, const_binop's wide
+    ;; algorithm (p10, 3 - i; clang keeps nowhere); the isless family over constants, a NaN too (n11 to n17:
+    ;; fold_builtin_unordered_cmp's unordered comparisons, which never trap); __builtin_nan of a tag real_nan reads (p01 to
+    ;; p03: fold_const_builtin_nan; clang keeps nowhere on p01 and p03), a signaling NaN's comparisons (n08 to n10: HONOR_SNANS
+    ;; off), and an object's == with a NaN constant (n21: match.pd; clang keeps nowhere)
+    (is (= [["p05-complex-eq" "status 135" "status 135" "status 135"] ["p06-complex-ne" "status 136" "status 136" "status 136"]
+            ["p07-complex-eq-real" "status 137" "status 137" "status 137"] ["p08-ternary-complex-true" "status 138" "link nowhere" "status 138"]
+            ["p09-ternary-complex-false" "status 139" "link nowhere" "status 139"] ["p10-cint-div" "status 140" "link nowhere" "status 140"]
+            ["n11-isless" "status 111" "status 111" "status 111"] ["n12-isgreater" "status 112" "status 112" "status 112"]
+            ["n13-islessequal" "status 113" "status 113" "status 113"] ["n14-isgreaterequal" "status 114" "status 114" "status 114"]
+            ["n15-islessgreater" "status 115" "status 115" "status 115"] ["n16-isunordered" "status 116" "status 116" "status 116"]
+            ["n17-isless-numbers" "status 117" "status 117" "status 117"] ["p01-nan-payload" "status 131" "link nowhere" "status 131"]
+            ["p02-nan-payload-eq" "status 132" "status 132" "status 132"] ["p03-nan-payload-hex" "status 133" "link nowhere" "status 133"]
+            ["n08-snan-lt" "status 108" "status 108" "status 108"] ["n09-lt-snan" "status 109" "status 109" "status 109"]
+            ["n10-snan-eq" "status 110" "status 110" "status 110"] ["n21-object-eq-nan" "status 121" "link nowhere" "status 121"]]
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(str/starts-with? (str (nth % 5 nil)) "885z, item 359") rows))))
+    ;; its family 7 (decision 86, gcc 15.2's answers data/885z, where gcc answered against the first six families): a complex
+    ;; `==` a part decides (f1d), a signaling NaN's truth (f5i) and its negation (f5n), `x == NaN` of any operand of a real type,
+    ;; a volatile read kept (f6b, f6f), a constant to __builtin_constant_p (f6g), its folded operand never referenced (f6k), and
+    ;; a double NaN's payload (x3)
+    (is (= [["f1d-object-part-eq" "status 5" "link nowhere" "status 5"] ["f5i-snan-truth" "status 10" "link nowhere" "status 10"]
+            ["f5n-neg-snan-eq" "status 15" "status 15" "status 15"] ["f6b-volatile-eq-nan" "status 2" "link nowhere" "status 2"]
+            ["f6f-object-sum-eq-nan" "status 6" "link nowhere" "status 6"] ["f6g-constant-p-object-eq-nan" "status 7" "status 70" "status 7"]
+            ["f6k-undefined-object-eq-nan" "status 11" "link ud" "status 11"] ["x3-nan-payload-bits" "status 1" "status 1" "status 1"]]
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(str/starts-with? (str (nth % 5 nil)) "885z, family 7") rows))))
+    ;; item 383 (decision 86, gcc 15.2's answers data/885w): folds gcc makes, each kept nowhere (or a roundeven call) at
+    ;; aeca3484d: a roundeven builtin's call folded after its argument is gimplified (v73, in a condition: roundeven-call; v74, of
+    ;; a comma: roundeven-const), and `__imag__` of a real operand of other shapes, omit_one_operand's 0, its effect kept (v89
+    ;; to v93, v97: omit-shape?); clang keeps each link
+    (is (= [["v73-roundeven-imag-of-side-plus-imag-cond" "status 41" "link roundeven" "status 41"]
+            ["v74-roundeven-comma-side" "status 43" "link roundeven" "status 43"]
+            ["v89-imag-of-deref-cond" "status 6" "link nowhere" "status 6"] ["v90-imag-of-volatile-deref-cond" "status 7" "link nowhere" "status 7"]
+            ["v91-imag-of-subscript-cond" "status 8" "link nowhere" "status 8"] ["v92-imag-of-arrow-cond" "status 9" "link nowhere" "status 9"]
+            ["v93-imag-of-assign-cond" "status 11" "link nowhere" "status 11"] ["v97-imag-of-comma-side-cond" "status 15" "link nowhere" "status 15"]]
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(str/starts-with? (str (nth % 5 nil)) "885b, item 383 ") rows))))
+    ;; its probes (decision 86, gcc 15.2's answers data/885b run/): roundeven of a constant folds in a condition and is a
+    ;; constant (b8, b9; ci kept nowhere and gave 18 at aeca3484d), of a comma in a condition once gimplified (b10; ci kept
+    ;; nowhere at e1b4e83ac), not across a change of mode (b11); __builtin_constant_p of roundeven of an operand with an effect
+    ;; 0 (b12), of `__imag__ *p` 1 (b13), of `__imag__ (d = 2.0)` 0 (b14); a volatile index's read kept (b15)
+    (is (= [["b8-roundeven-const-cond" "status 1" "link roundeven" "status 1"] ["b9-constant-p-roundeven-const" "status 8" "status 18" "status 8"]
+            ["b10-roundeven-comma-cond" "status 41" "link roundeven" "status 41"]
+            ["b11-roundevenl-comma-side" "link roundevenl" "link roundevenl" "link roundevenl"]
+            ["b12-constant-p-roundeven-imag-side" "status 17" "status 17" "status 17"] ["b13-constant-p-imag-deref" "status 2" "status 2" "status 2"]
+            ["b14-constant-p-imag-assign" "status 13" "status 13" "status 13"] ["b15-imag-subscript-volatile-index" "status 4" "link nowhere" "status 4"]]
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(str/starts-with? (str (nth % 5 nil)) "885b, item 383's probes") rows))))
+    ;; items 381 and 386 (decision 86, gcc 15.2's answer data/885w v94, 22): a conversion, a unary operator and a binary one over
+    ;; a value that hides a side effect carry :eff (eff-of: fold_unary's and fold_binary's COMPOUND_EXPR, fold-const.cc), so
+    ;; `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is 0 (v94; ci 12 at aeca3484d); by the same mechanism (gcc 15.2's
+    ;; answers data/885b, main's 22:56 UTC) isnanf of `__imag__ (side () + 2.5i) * 2.0` keeps nowhere (b16), roundevenl of `...
+    ;; + 0.5` calls roundevenl (b17: converted-effect?) and constant_p of the product is 0 (b20); ci gave 41, 44 and 20 at
+    ;; aeca3484d
+    (is (= [["v94-constant-p-cast-imag-of-volatile-plus-imag" "status 22" "status 22" "status 22"]
+            ["b16-isnanf-imag-side-times-two-cond" "link nowhere" "error" "link nowhere"]
+            ["b17-roundevenl-imag-side-plus-half" "link roundevenl" "link roundevenl" "link roundevenl"]
+            ["b20-constant-p-imag-side-times-two" "status 30" "status 30" "status 30"]]
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(re-find #"^885b, item(s 381| 386)" (str (nth % 5 nil))) rows))))
+    ;; item 383's fix-up (decision 86, gcc 15.2's answers data/885b b25, b26; stkalign.c's census): an operand a decided `||`,
+    ;; `&&` or `?:` never evaluates is dead, and the comma's gimplified value (:gv, b10) under it none of the builder's effects
+    ;; (live-operands): b25 and b26 link and give gcc's 0 and 25, and the VM's b29 and b30 (gcc's and clang's 41 and 25,
+    ;; data/885b, 2026-12-22 00:07 UTC), a static's
+    ;; and a file-scope object's initializer, fold and link (2730d3eee refused the link, undefined_fn); item 382's fix-up: a
+    ;; C23 constexpr struct's members have their values in case labels (b31, gcc's and clang's 30; the builder threw at aeca3484d)
+    (is (= [["b25-or-dead-comma-undefined" "status 0" "-" "status 0"] ["b26-and-dead-comma-undefined" "status 25" "-" "status 25"]
+            ["b29-static-or-dead-comma-undefined" "status 41" "status 41" "status 41"]
+            ["b30-file-and-dead-comma-undefined" "status 25" "status 25" "status 25"]
+            ["b31-case-constexpr-member-run" "status 30" "status 30" "status 30"]]
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(re-find #"^885b, item 38[23]'s fix-up" (str (nth % 5 nil))) rows))))
+    ;; item 385 (decision 86, gcc 15.2's answers data/885b b18 and b19): isnan of an operand that hides a side effect, with no
+    ;; change of mode, is builtins.cc's fold_builtin_classify `x unord x` over a SAVE_EXPR, the effect kept and nothing folded:
+    ;; isnanf of `__imag__ (sidef () + 2.5if)` keeps nowhere (b18; ci 41 at aeca3484d), and so does isnan of the double one (b19,
+    ;; ci's answer at aeca3484d already: a guard)
+    (is (= [["b18-isnanf-imag-sidef-cond" "link nowhere" "error" "link nowhere"]
+            ["b19-isnan-imag-side-cond" "link nowhere" "link nowhere" "link nowhere"]]
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(str/starts-with? (str (nth % 5 nil)) "885b, item 385 ") rows))))
+    ;; item 282 (the VM's c282; gcc 15.2's and clang 23's answer data/885b, 867's frexpf.c, 2026-12-22 00:07 UTC): the float
+    ;; and long double frexp builtins are musl's frexpf and frexpl (arbace.c.build's builtin-aliases since 854's fix round,
+    ;; 5f132e4ca; 867's line, which lacks it, faulted "undefined function __builtin_frexpf"); frexp-family.c, the VM's probe
+    ;; (gcc's and clang's answers data/c282, 00:36 UTC), the frexp, ldexp and modf builtins of the three types on constants and
+    ;; volatile operands
+    (is (= [["frexpf-867" "\"0.75 2 0.625 4\" status 0" "\"0.75 2 0.625 4\" status 0" "\"0.75 2 0.625 4\" status 0"]
+            (vec (cons "frexp-family" (repeat 3 (str (pr-str (str "frexp 0.5 4\nfrexp -0.75 2\nfrexp 0.5 -1073\nfrexpf 0.75 2\nfrexpf 0.5 -148\n"
+                                                      "frexpf -0 0\nfrexpl 0.625 4\nfrexpl -0.75 -1\nldexp 6 1 inf\nldexpf 512 1\n"
+                                                      "ldexpl 10 1.25\nmodf 0.75 3\nmodf -0.5 -8\nmodf 0 inf\nmodff 0.25 5\n"
+                                                      "modfl -0.125 -7\nmodfl 0.5 10"))
+                                         " status 0"))))]
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(str/starts-with? (str (nth % 5 nil)) "c282, item 282") rows))))
+    ;; item 281 (the VM's c282; gcc 15.2's and clang 23's answer data/885b, 867's alias.c, 2026-12-22 00:07 UTC): a function
+    ;; alias the link takes is its target, one id and one address (arbace.c.build's fn-target, both links), so `&dbl == &twice`
+    ;; (ci 0 at 4932d3980); the VM's probes (gcc's and clang's answers data/c282, 00:36 UTC): a weak alias, one before its
+    ;; target, a static target and a static alias, a chain (cirun faulted, undefined function dbl2), the address in static
+    ;; initializers (0 0), main an alias (a guard), an object's alias (a guard); and an undefined target, which gcc's and clang's
+    ;; front ends refuse, as ci's checker since the follow-up ("'dbl' aliased to undefined symbol 'nowhere'"; the link refused it
+    ;; by the target's name before)
+    (is (= (concat [["alias-867" "\"alias 42 1\" status 0" "\"alias 42 1\" status 0" "\"alias 42 1\" status 0"]]
+                   (for [[nm a] [["alias-object" "\"object 7 7 1\" status 0"] ["alias-weak" "\"weak 42 1\" status 0"]
+                                 ["alias-before-target" "\"before 42 1\" status 0"] ["alias-static-target" "\"static 42 1 15 1\" status 0"]
+                                 ["alias-chain" "\"chain 42 1 1\" status 0"] ["alias-initializer" "\"initializer 42 1 1\" status 0"]
+                                 ["alias-main" "\"main alias\" status 3"]]]
+                     [nm a a a])
+                   ;; and the follow-up's probes (gcc's and clang's answers data/c282's chk2, 01:08 UTC): a target the unit
+                   ;; declares and calls (the checker's refusal since item 407, gcc's message "undefined symbol" too; the link
+                   ;; refused it by name at da2411101), a target never declared
+                   (for [nm ["alias-undefined-target" "alias-external-target" "alias-undeclared-target"]] [nm "error" "error" "error"]))
+           (map #(vector (first %) (nth % 2) (nth % 3) (nth % 4)) (filter #(str/starts-with? (str (nth % 5 nil)) "c282, item 281") rows))))
+    ;; the follow-up's and item 407's refusal is the checker's, at the alias's line, gcc's message (cgraphunit.cc:1567's)
+    (is (= [["4: 'dbl' aliased to undefined symbol 'nowhere'"] ["6: 'dbl' aliased to undefined symbol 'nowhere'"]
+            ["4: 'dbl' aliased to undefined symbol 'nowhere'"]]
+           (for [f ["alias-undefined-target.c" "alias-external-target.c" "alias-undeclared-target.c"]]
+             (:errors (run/read-unit h ["-std=gnu23" "-w"] dir f)))))
     ;; the two rows the user's decision 98 moved (2026-12-21, doc/c/SPEC.md §7.9: a unit that defines roundeven, a reserved
     ;; identifier, has its constant call folded, as gcc's; clang calls the definition): ci gave clang's 12 until queue 891
     (is (= [["roundeven-plain-defined" "status 2" "status 12" "status 2"] ["roundeven-plain-defined-after" "status 2" "status 12" "status 2"]]
@@ -3190,4 +3535,97 @@
       (when (not= "-" gcc)
         (is (or (= gcc ci) (and (str/starts-with? gcc "link ") (str/starts-with? ci (str gcc ","))))
             (str p " -std=" std ": ci's column is gcc's")))
-      (is (= ci (answer p std)) (str p " -std=" std)))))
+      (is (= ci (answer p std (str/starts-with? ci "\""))) (str p " -std=" std)))))
+
+;; item 406 (c282's finding, main 2026-12-22): the checker names the presumed line, gcc's: the line a `#line N`, `#line N "FILE"` or
+;; GNU's linemarker `# N "FILE"` the preprocessor executed gives it (arbace.repr.c/line-map, the read's :line-map), not the raw
+;; line (4 before); the forms' :line stay raw (SPEC §10.3). The rows test/c/judge/line-directive/answers.tsv: gcc 15.2's and clang
+;; 23's lines (data/c282, data/c406), ci's column checked against ci and against gcc's, the presumed files left out (README.md)
+(deftest line-directive-presumed
+  (let [h (host/load-host "test/c/host")
+        dir (str judge-dir "/line-directive")
+        rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))
+        ;; "ok" for none (item 414's rows: gcc and clang accept them); in the lines' order, as gcc's (item 416: the checker gives its
+        ;; lexical notes after the rest)
+        lines (fn [errs] (if (empty? errs) "ok" (str/join "," (sort-by #(Long/parseLong %) (map #(second (re-find #"^(\d+): " %)) errs)))))
+        ;; ci's read and checker at the row's options; under -pedantic-errors the checker's pedantic mode with the lexical notes,
+        ;; as the dg judge reads (ci's run path reads no -pedantic-errors, SPEC §11.2)
+        errors (fn [f ^String opts]
+                 (let [os (str/split opts #" ")]
+                   (if (some #{"-pedantic-errors"} os)
+                     (let [fc (host/file-config os "gnu23")
+                           rd (rc/read-c (host/config h fc dir) fc f false)]
+                       (:errors (chk/check-unit rd (keyword (:std fc)) (annot/builtin-forms h fc) :pedantic :errors :notes (:notes rd)
+                                                :ext-lines (:ext-lines rd))))
+                     (:errors (run/read-unit h (conj os "-w") dir f)))))]
+    (is (= 14 (count rows)))
+    (doseq [[f opts gcc clang ci] rows]
+      (is (= ci (str/replace gcc #"[^,]*:" "")) (str f ": ci's column is gcc's"))
+      (is (= ci (lines (errors f opts))) (str f " " opts)))
+    ;; the oracles split on line-file.c (clang counts the new-line of the directive's block comment); ci follows gcc
+    (is (= [["line-file.c" "other.c:200,other.c:300" "other.c:201,other.c:300"]] (for [[f _ g c] rows :when (not= g c)] [f g c])))
+    ;; the messages: static assertions, and the lexical pedwarn
+    (is (= ["1000: static assertion failed"] (errors "line-directive-error.c" "-std=gnu23")))
+    (is (= ["50: '0o' prefixed constants are a C2Y feature"] (errors "pedantic-note.c" "-std=c23 -pedantic-errors")))
+    ;; item 416: an executed linemarker is libcpp's pedwarn, at its own line, in gcc's words; none without -pedantic-errors
+    (is (= ["3: style of line directive is a GCC extension"] (errors "pp-linemarker-line.c" "-std=c23 -pedantic-errors")))
+    ;; the forms keep the raw lines; the read's map is [[RAW N]]
+    (let [fc (host/file-config ["-std=gnu23"] "gnu23")
+          rd (fn [f] (rc/read-c (host/config h fc dir) fc f false))]
+      (is (= [['c/directive 3] ['c/static-assert 4] ['c/defn 5]] (mapv #(vector (first %) (:line (meta %))) (:forms (rd "line-directive-error.c")))))
+      (is (= [[4 1000]] (:line-map (rd "line-directive-error.c"))))
+      ;; a macro's #line (6.10.4p5) and `#line __LINE__` (the presumed 901)
+      (is (= [[5 900] [7 901]] (:line-map (rd "line-macro.c"))))
+      ;; item 414: the preprocessor's own lines (__LINE__) are the map's, one source: an inactive group's #line numbers nothing, a
+      ;; macro's and a linemarker's number the lines after them (data/c406's pp-*.c: gcc and clang accept each)
+      (is (= [nil [[5 900]] [[4 1000]]] (mapv #(:line-map (rd %)) ["pp-line-inactive.c" "pp-line-macro.c" "pp-linemarker-line.c"]))))))
+
+;; item 415 (c406's finding, main 2026-12-22): __builtin_LINE is the call's presumed line, as __LINE__'s (gcc's fold_builtin_LINE), not
+;; the form's raw line (8 before). test/c/judge/line-directive/run/: data/c406's run/builtin-line.c byte for byte, read, linked with
+;; musl and run on cirun as link-884-run's programs; answers.tsv's gcc 15.2 and clang 23 columns (x86_64, gnu23 -O0) and ci's
+(deftest builtin-line-presumed
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (let [h (host/load-host "test/c/host")
+        root (System/getProperty "user.dir")
+        lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+        dir "test/c/judge/line-directive/run"
+        w (str root "/.tmp/ci-judge-test-builtin-line")
+        rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))
+        answer (fn [p sd]
+                 (let [u (run/read-unit h [(str "-std=" sd) "-w"] dir (str p ".c"))
+                       r (when (= :ok (:status u))
+                           (with-bindings {(resolve 'arbace.c.run/*musl*) lib
+                                           (resolve 'arbace.c.runtime/*link-id*) (str "judge/line-directive/" p "/" sd)}
+                             (run/nodes [u])))]
+                   (if (not= :ok (:status r))
+                     (str "error: " (or (:message r) (:errors u)))
+                     (let [nodes (str w "/" p "." sd ".nodes")
+                           _ (put-files w {(str p "." sd ".nodes") (:text r)})
+                           pb (ProcessBuilder. ^java.util.List [(or (System/getenv "CIRUN") ".tmp/ci/cirun") nodes])]
+                       (.directory pb (java.io.File. ^String root))
+                       (.redirectError pb (java.io.File. "/dev/null"))
+                       (let [pr (.start pb) out (slurp (.getInputStream pr)) st (.waitFor pr)]
+                         (str (pr-str (str/replace out #"\n$" "")) " status " st))))))]
+    (is (= 1 (count rows)))
+    (doseq [[p sd gcc clang ci] rows]
+      (is (= gcc clang ci) (str p ": ci's column is gcc's"))
+      (is (= ci (answer p sd)) p))))
+
+;; item 405 (c282's finding, main 2026-12-22): a `const char *` passed to a `char *` parameter. gcc 15.2 and clang 23 (data/c282's
+;; chk/, discarded-const.c byte for byte) warn at line 5 and refuse it under -pedantic-errors. ci's checker has that mode (its
+;; pedwarns, errors under -pedantic-errors: the dg judge's and the annotations' reads) and diagnoses it there already (ptr-conv!'s
+;; pedwarn), at gcc's line, in its own words (dg-wording.edn's :qualifier-discard: gcc names the qualifier and the function).
+;; ci's run path (arbace.c.run/check-read) reads no -pedantic-errors: no pedwarn is an error there, this one neither (status ok)
+(deftest discarded-qualifier-pedantic
+  (let [h (host/load-host "test/c/host")
+        dir (str judge-dir "/discarded-qualifier")
+        dg (fn [& opts] (select-keys (dg/read-file h dir {:name "discarded-const.c" :read (str dir "/discarded-const.c")
+                                                          :fc (host/file-config (vec opts) "gnu23")} :compile)
+                                     [:status :lines :message]))]
+    (is (= {:status :ok :lines {5 1} :message "5: passing argument 1 discards qualifier from pointer target type"}
+           (dg "-std=gnu23" "-pedantic-errors")))
+    (is (= {:status :ok :lines {5 1} :message "5: passing argument 1 discards qualifier from pointer target type"}
+           (dg "-std=c23" "-pedantic-errors")))
+    ;; a warning without -pedantic-errors, as gcc's
+    (is (= {:status :ok :lines {} :message ""} (dg "-std=gnu23")))
+    (is (= [:ok []] ((juxt :status :errors) (run/read-unit h ["-std=gnu23" "-pedantic-errors"] dir "discarded-const.c"))))))

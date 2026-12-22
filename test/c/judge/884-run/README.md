@@ -204,16 +204,112 @@ command with each row's `-std`):
   - v25, `(_Complex float) ((1e308 + 1.0i) * 10.0)`: a conversion keeps the parts one by one, the imaginary 10.0f decides.
   - v26, `__builtin_complex ((double) side (), 1.0)`: the imaginary 1.0 decides, and side () is called.
   - v27, `__imag__ ((1e308 + 1.0i) * 10.0) > 0.0`: `__imag__` reads the imaginary part, 10.0 (27 with both).
+- p05 to p07, data/885q (the VM's probes for item 353, main's answers data/885q/answers-amd64.txt, 2026-12-21 15:42 UTC, the
+  same command at gnu23), item 359's round A (decision 86): folds gcc makes and ci did not at 2d66cda64 (each `nowhere`).
+  - p05 `1.0i == 1.0i` (135), p06 `1.0i != 2.0i` (136) and p07 `(_Complex double) 2.0 == 2.0` (137): fold-const.cc's
+    fold_relational_const compares two COMPLEX_CSTs part by part, `==` true when both parts' are, `!=` when either is; a real
+    operand is converted to the complex type first, its imaginary part 0. clang folds the three too.
+  - p08 `if (1 ? 1.0i : 0.0i)` (138) and p09 `if (0 ? 1.0i : 0.0i)` (139): c_fully_fold's fold_ternary takes the operand the
+    constant condition chooses, a COMPLEX_CST, and the condition is its parts' (`re != 0 || im != 0`). clang keeps `nowhere`.
+  - p10 `if ((4 + 2i) / (1 + 1i))` (140), GNU's complex int: const_binop's wide algorithm (C's flag_complex_method 2), each step
+    a truncating division in the part type, gives 3 - i. clang keeps `nowhere`.
+  - n11 to n17, the isless family: `__builtin_isless`, `__builtin_isgreater`, `__builtin_islessequal`,
+    `__builtin_isgreaterequal` and `__builtin_islessgreater` of `__builtin_nan ("")` and 1.0 fold false (111 to 115),
+    `__builtin_isunordered` of them true (116), `__builtin_isless (1.0, 2.0)` true (117): builtins.cc's
+    fold_builtin_unordered_cmp negates an unordered comparison (`!(x UNGE y)` for isless), which fold_relational_const folds
+    with no trapping guard. clang folds the seven too.
+  - p01 `if (__builtin_nan ("1"))` (131), p02 `__builtin_nan ("1") == __builtin_nan ("1")` (132) and p03 `if (__builtin_nan
+    ("0x8"))` (133): fold-const-call.cc's fold_const_builtin_nan folds any tag real.cc's real_nan reads (not "x": p04's call
+    of nan stays). clang keeps `nowhere` on p01 and p03.
+  - n08 `__builtin_nans ("") < 1.0` (108), n09 `1.0 < __builtin_nans ("")` (109) and n10 `__builtin_nans ("") == 1.0` (110): a
+    signaling NaN compares as any NaN with HONOR_SNANS off (no -fsignaling-nans): `==` folds 0 in the trees, an ordered
+    comparison at the condition's jump (c10). clang folds the three too.
+  - n21 `double d = 1.0; ... if (d == __builtin_nan (""))` (121): match.pd's comparison with a NaN constant folds `x == NaN` to
+    0 and `x != NaN` to 1 under trapping math, x dropped (its ordered comparisons stay: n20). clang keeps `nowhere`.
+- f1d, f5i, f5n, f6b, f6f, f6g, f6k and x3, data/885z (the VM's probes for item 359's round A, main's answers
+  data/885z/answers-amd64.txt, 2026-12-21 21:47 UTC, the same command at gnu23), its family 7 (decision 86): where gcc
+  answered against the round's first six families (ci kept `nowhere` on f1d to f6f, gave 70 on f6g, `link ud` on f6k and 0 on x3).
+  - f1d `double d = 1.0; ... if (d + 1.0i == 2.0i)` (5): fold_binary compares two COMPLEX_EXPRs part by part, and a part
+    that decides (`1.0 == 2.0` false) decides the whole, d dropped. clang keeps `nowhere`.
+  - f5i `if (__builtin_nans (""))` (10): a signaling NaN of a tag real_nan reads is a constant, not 0. clang keeps `nowhere`.
+  - f5n `-__builtin_nans ("") == 1.0` (15): a negated signaling NaN compares as one (n10). clang folds it too.
+  - f6b `volatile double vd = 1.0; ... if (vd == __builtin_nan (""))` (2): the comparison folds, the volatile read kept
+    (omit_one_operand). f6f `d + 1.0 == __builtin_nan ("")` (6): any operand of a real type, not an object alone. clang keeps
+    `nowhere` on both.
+  - f6g `__builtin_constant_p (d == __builtin_nan (""))` (7): with no side effect, the comparison is fold's constant 0. clang
+    gives 70.
+  - f6k `extern double ud; ... if (ud == __builtin_nan (""))` (11): folded, ud never referenced. clang's link refuses `ud`.
+  - x3 `double d = __builtin_nan ("1");` (1): its bits' low byte, real_nan's payload kept. clang gives 1 too.
+- v73, v74, v89 to v93 and v97, data/885w (the VM's probes, main's answers data/885w/answers-amd64.txt, 2026-12-21 20:00 UTC),
+  item 383 (decision 86): folds gcc makes that ci did not at aeca3484d (each `nowhere`, v74 a roundeven call). clang keeps each
+  link.
+  - v73 `if (__builtin_roundeven (__imag__ (side () + 2.5i)) != 2.0)` (41): the argument gimplified first, `(side (), 2.5)`,
+    the call of 2.5 folds (gimplify_call_expr's fold_call_expr) and so does the jump's comparison; side () is called. The
+    checker gives the call its value, marked `:eff` (roundeven-call).
+  - v74 `__builtin_roundeven ((side (), 2.5))` (43): the comma gimplified first, its last operand's 2.5 folds (roundeven-const).
+  - v89 `__imag__ *p`, v90 the same through a pointer to volatile, v91 `__imag__ a[i]`, v92 `__imag__ p->a`, v93 `__imag__ (d
+    = 2.0)` and v97 `__imag__ (side (), 2.0)`, each a condition (6 to 15): `__imag__` of a real operand is omit_one_operand's
+    0 whatever its shape, its effect kept (v90's read, v93's assignment, v97's call).
+- b8 to b15, data/885b (the VM's probes for item 383, main's answers data/885b, 2026-12-21 22:33 UTC, the same command at
+  gnu23), byte for byte: `if (__builtin_roundeven (2.5) != 2.0)` folds (b8, 1; clang `link roundeven`) and
+  `__builtin_constant_p (__builtin_roundeven (2.5))` is 1 (b9, 8; clang 18), the call of a constant folded in the front end;
+  `if (__builtin_roundeven ((side (), 2.5)) != 2.0)` folds once the comma is gimplified, side () called (b10, 41; clang `link
+  roundeven`; ci kept `nowhere` at item 383's commit e1b4e83ac); `__builtin_roundevenl ((side (), 2.5))` calls roundevenl (b11);
+  `__builtin_constant_p` of `__builtin_roundeven (__imag__ (side () + 2.5i))` is 0 (b12, 17), of `__imag__ *p` 1 (b13, 2), of
+  `__imag__ (d = 2.0)` 0 (b14, 13); and `if (__imag__ a[i])` of a volatile index folds, the read kept (b15, 4; clang keeps
+  `nowhere`).
+- v94, data/885w (main's answer 2026-12-21 20:00 UTC), items 381 and 386 (decision 86): `__builtin_constant_p ((double)
+  __imag__ (vd + 1.0i))` is 0 (22; clang 22 too): fold_unary moves the conversion into the COMPOUND_EXPR `(vd + 0.0, 1.0)`,
+  which keeps its side effect, and fold_binary does the same for a binary operator or a comparison (fold-const.cc); ci gave 12
+  at aeca3484d. b16, b17 and b20, data/885b (main's answers 2026-12-21 22:56 UTC; clang has no `__builtin_isnanf`), item 386,
+  by that mechanism: `if (__builtin_isnanf (__imag__ (side () + 2.5i) * 2.0))` keeps `nowhere` (b16; ci 41 at aeca3484d), its
+  conversion to float a temporary; `__builtin_roundevenl (__imag__ (side () + 2.5i) + 0.5)` calls roundevenl (b17; ci 44);
+  `__builtin_constant_p (__imag__ (side () + 2.5i) * 2.0)` is 0 (b20, 30; ci 20).
+- b18 and b19, data/885b (main's answers 2026-12-21 22:56 UTC), item 385 (decision 86): with no change of mode, isnan of an
+  operand that hides a side effect is builtins.cc's fold_builtin_classify `x unord x` over a SAVE_EXPR, the effect kept and
+  nothing folded: `if (__builtin_isnanf (__imag__ (sidef () + 2.5if)))` keeps `nowhere` (b18; ci 41 at aeca3484d; clang has
+  no `__builtin_isnanf`), and so does `__builtin_isnan` of the double one (b19, ci's answer at aeca3484d already, a guard).
+- b25 and b26, data/885b (main's answers 2026-12-21 23:29 UTC; clang's owed), item 383's fix-up (decision 86): an operand a
+  decided `||`, `&&` or `?:` never evaluates is dead, and the comma's gimplified value (b10's `:gv`) under it is none of the
+  builder's effects (`live-operands`): `!(1 || (undefined_fn (), 0))` is 0 and `0 && (undefined_fn (), 1) ? 1 : 25` 25, both
+  linked with nothing undefined. b29 and b30, the VM's probes (.tmp/for-main/885b; gcc 15.2's and clang 23's answers
+  data/885b, main 2026-12-22 00:07 UTC): `static int x = 1 ||
+  (undefined_fn (), 0);` and a file-scope `int y = 0 && (undefined_fn (), 1);` fold and link (41, 25), where 2730d3eee refused
+  the link (undefined_fn); gcc.dg-torture's stkalign.c's fragment is the base's again. b31, the VM's probe, item 382's fix-up:
+  `case s.a:` and `case s.in.y:` of a C23 constexpr struct take the members' values (30, gcc's and clang's too, data/885b;
+  the builder threw at aeca3484d).
+- frexpf-867.c, data/867's frexpf.c byte for byte (gcc 15.2's and clang 23's answers data/885b, main 2026-12-22 00:07 UTC),
+  item 282: `__builtin_frexpf` and `__builtin_frexpl` are musl's frexpf and frexpl, "0.75 2 0.625 4"; ci's builder has them
+  since queue 854's fix round (5f132e4ca's builtin-aliases), which 867's line lacked ("undefined function __builtin_frexpf"),
+  so the row is a guard. frexp-family.c, the VM's probe (c282; gcc's and clang's answers data/c282, 00:36 UTC): the frexp, ldexp and modf builtins of
+  double, float and long double, on constants (gcc folds them) and on volatile operands (the library's calls): a subnormal's
+  exponent, a signed zero, an overflow to infinity, modf of an infinity.
+- alias-867.c, data/867's alias.c byte for byte (gcc 15.2's and clang 23's answers data/885b, main 2026-12-22 00:07 UTC),
+  item 281: a function `alias ("twice")` is twice, one function, one id and one address at C's link (`fn-target`, both
+  links), so `&dbl == &twice` is 1 (ci 0 at 4932d3980, the alias a function of its own, `fnalias`). The VM's probes (c282;
+  gcc's and clang's answers data/c282, 00:36 UTC): a weak alias (0 at 4932d3980), one declared before its target (0), a static target and a static alias
+  (0, 0), an alias of an alias (cirun faulted at 4932d3980, "undefined function dbl2": fnalias's order), the alias's address
+  in a static initializer and a table (0 0; the link's ids are taken after the functions are chosen), `main` an alias of the
+  program's entry and an object's alias (`alias IDX TARGET 0`), both guards, and an alias of a function the unit declares and
+  does not define, which gcc's and clang's front ends refuse ("'dbl' aliased to undefined symbol 'nowhere'") and ci's checker
+  since item 281's follow-up, with gcc's message (C's link refused nowhere by name at 0d15df68f, both names at 4932d3980).
+  The follow-up's probes (gcc's and clang's answers data/c282's chk2, 01:08 UTC; their comments predate the answers):
+  alias-undeclared-target.c, a target the unit never declares, and alias-external-target.c, a target the unit declares and
+  calls, both "'dbl' aliased to undefined symbol 'nowhere'" (gcc) at the alias's line, the checker's refusal (item 407 for
+  the second; the link refused nowhere by name at da2411101).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
-status), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
+status), `"OUT" status N` (the standard output too, a string as the reader reads it, its last newline dropped: the main
+host's answers' form), `link NAMES` (the link refuses the names; gcc's and clang's columns hold the first undefined reference their link
 printed, the command's grep -m1), `error` (the compiler's error; ci's checker refuses r14 as gcc does). clang's is recorded,
 never followed: it differs from gcc's on twelve of 884's nineteen, on five of queue 885's twenty, on one of queue 891's
 four, on one of item 318's seven, on one of data/885f2's thirteen (w3, `error`), on five of data/885c's six (q06, q01 to q04),
-on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11), on five of data/885r's twelve (v14, v17,
+on two of data/885p's four (x2, c08), on two of data/885q's three (n22, v11) and six of item 359's round A's twenty (p08,
+p09, p10, p01, p03, n21) and six of its family 7's eight (f1d, f5i, f6b, f6f, f6g, f6k), on five of data/885r's twelve (v14, v17,
 v18, n24, n25), on four of data/885s's eight (n28, v24, v25, v26), on five of data/885t's seven (n38, n50, n49, v34, v37),
 on five of data/885u's eight (n67, n69, v44, v45, v47), on six of data/885v's seven rows (n69b, v49b, v54, v56, v62, v63)
-and on seven of data/885w's eleven (v64, v65, v67, v69, v71, v72, v85) (doc/c/SPEC.md §7.8).
+on seven of data/885w's eleven (v64, v65, v67, v69, v71, v72, v85), on all eight of item 383's (v73, v74, v89 to v93,
+v97), and on four of data/885b's eight (b8, b9, b10, b15) (doc/c/SPEC.md §7.8).
 
 `c.judge-test/link-884-run` (bin/ci judge-test) reads each, links it with musl under its id (arbace.c.runtime/check-unresolved),
 runs it on cirun, and requires ci's column, and gcc's on every row gcc answered.
