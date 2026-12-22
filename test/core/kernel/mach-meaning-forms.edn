@@ -1,24 +1,31 @@
-;; The meaning table's form on the other two instruction sets (doc/core/SPEC.md §44.3): amd64's flags, partial registers, undefined
-;; results and lock, arm64's flags and w registers, each on one instruction or two. Not the instruction sets' tables, which are A7's
-;; and A8's: what shows that the form holds them. :cases gives instructions and the statements they come to, or the
-;; words they are refused with.
+;; The meaning table's form on the other two instruction sets (doc/core/SPEC.md §44.3): what amd64 and arm64 have that RISC-V has not,
+;; each on an instruction or two. Not the instruction sets' tables, which are A7's and A8's: what shows that the form holds them.
+;; :cases gives instructions and the statements they come to, or the words they are refused with; :runs gives instructions, a state and
+;; what of it they change (arbace.kernel.asm.meaning/run), the numbers worked out by hand from the manuals.
 [{:table
   {:isa :asm-amd64
-   :cells [[u64 [RAX RCX RDX RBX RSP]] [flag [CF PF AF ZF SF OF]]]
+   ;; FS is the segment's base address
+   :cells [[u64 [RAX RCX RBX RSP FS]] [flag [CF PF AF ZF SF OF]] [u128 [XMM0 XMM1]]]
    :views {EAX [RAX 0 32 :zero] AX [RAX 0 16 :keep] AL [RAX 0 8 :keep] AH [RAX 8 8 :keep]
-           ECX [RCX 0 32 :zero] CX [RCX 0 16 :keep] CL [RCX 0 8 :keep]}
+           ECX [RCX 0 32 :zero] CX [RCX 0 16 :keep] CL [RCX 0 8 :keep] EBX [RBX 0 32 :zero] RIP :next}
    :calls {:stack RSP}
    :defs
    {(msb T r) (shr T r (sub u8 (bits T) 1))
     (zsp T r) (seq (set ZF (eq T r 0)) (set SF (msb T r))
                    (set PF (and u32 (shr u32 0x9669 (and u32 (xor u32 r (shr u32 r 4)) 15)) 1)))
+    ;; CF after an addition is the carry; after a subtraction, amd64's is the borrow, (lt T a b)
     (add-flags T a b r) (seq (zsp T r) (set CF (lt T r a)) (set OF (msb T (and T (xor T a r) (xor T b r))))
                              (set AF (and u32 (shr u32 (xor u32 (xor u32 a b) r) 4) 1)))
-    (ea base scale index disp) (add u64 (add u64 base (mul u64 index scale)) disp)
+    ;; an address from 32-bit registers is cut to 32 bits, before a segment's base is added
+    (sum base scale index disp) (add u64 (add u64 base (mul u64 index scale)) disp)
+    (ea base scale index disp) (if (or u64 (eq u64 (width base) 32) (eq u64 (width index) 32))
+                                 (cv u32 (sum base scale index disp)) (sum base scale index disp))
     (cc c) (case c 2 CF 3 (eq u8 CF 0) 4 ZF 5 (eq u8 ZF 0) 12 (ne u8 SF OF) 13 (eq u8 SF OF))}
    :rows
    [(rows [T] {"ADD8rr" [u8] "ADD16rr" [u16] "ADD32rr" [u32] "ADD64rr" [u64]} [d a b]
           (let r (add T a b)) (set d r) (add-flags T a b r))
+    (row ["XCHG8rr"] [d e a b] (set d b) (set e a))
+    (row ["XADD8rr"] [d e a b] (let r (add u8 a b)) (set e a) (set d r) (add-flags u8 a b r))
     ;; a shift by 0 leaves the flags; by more than 1 leaves OF undefined; AF is undefined
     (rows [T m] {"SHL32rCL" [u32 31] "SHL64rCL" [u64 63]} [d a]
           (let n (and u32 CL m)) (let r (shl T a n)) (set d r)
@@ -26,79 +33,115 @@
             (let c (and T (shr T a (sub u32 (bits T) n)) 1))
             (zsp T r) (set CF c) (set OF (xor u32 (msb T r) c)) (undef AF)
             (when (gt u32 n 1) (undef OF))))
+    (rows [T] {"MOV32rm" [u32] "MOV64rm" [u64]} [d base scale index disp nil] (set d (ld T (ea base scale index disp))))
+    (rows [T] {"MOV32rm" [u32] "MOV64rm" [u64]} [d base scale index disp FS] (set d (ld T (add u64 FS (ea base scale index disp)))))
     (row ["ADD64mr"] [base scale index disp nil b]
          (let p (ea base scale index disp)) (let a (ld u64 p)) (let r (add u64 a b)) (st u64 p r) (add-flags u64 a b r))
     (row ["ADD64mr"] [base scale index disp nil b] {:mods [lock]}
          (let a (rmw add u64 seq_cst (ea base scale index disp) b)) (let r (add u64 a b)) (add-flags u64 a b r))
-    (row ["JCC_1"] [to c] (br (cc c) to))]}
-  :records {"ADD8rr" 3 "ADD16rr" 3 "ADD32rr" 3 "ADD64rr" 3 "SHL32rCL" 2 "SHL64rCL" 2 "ADD64mr" 6 "JCC_1" 2}
+    (row ["JCC_1"] [to c] (br (cc c) to))
+    (row ["PXORrr"] [d a b] (set d (xor u128 a b)))
+    ;; from a register the upper half stays, from memory it is cleared
+    (row ["MOVSDrr"] [d a b] (set d (join (hi a) (lo b))))
+    (row ["MOVSDrm"] [d base scale index disp nil] (set d (wide u64 (ld u64 (ea base scale index disp)))))]}
+  :records {"ADD8rr" 3 "ADD16rr" 3 "ADD32rr" 3 "ADD64rr" 3 "XCHG8rr" 4 "XADD8rr" 4 "SHL32rCL" 2 "SHL64rCL" 2 "MOV32rm" 6 "MOV64rm" 6
+            "ADD64mr" 6 "JCC_1" 2 "PXORrr" 3 "MOVSDrr" 3 "MOVSDrm" 6}
   :cases
-  [[["ADD32rr" [EAX EAX ECX]]
-    [(let (tmp 0) (add u32 (cv u32 RAX) (cv u32 RCX)))
-     (set RAX (cv u32 (tmp 0)))
-     (set ZF (eq u32 (tmp 0) 0))
-     (set SF (shr u32 (tmp 0) 31))
-     (set PF (and u32 (shr u32 38505 (and u32 (xor u32 (tmp 0) (shr u32 (tmp 0) 4)) 15)) 1))
-     (set CF (lt u32 (tmp 0) (cv u32 RAX)))
-     (set OF (shr u32 (and u32 (xor u32 (cv u32 RAX) (tmp 0)) (xor u32 (cv u32 RCX) (tmp 0))) 31))
-     (set AF (and u32 (shr u32 (xor u32 (xor u32 (cv u32 RAX) (cv u32 RCX)) (tmp 0)) 4) 1))]]
-   [["ADD8rr" [AH AH CL]]
-    [(let (tmp 0) (add u8 (cv u8 (shr u64 RAX 8)) (cv u8 RCX)))
-     (set RAX (or u64 (and u64 RAX -65281) (shl u64 (cv u8 (tmp 0)) 8)))
-     (set ZF (eq u8 (tmp 0) 0))
-     (set SF (shr u8 (tmp 0) 7))
-     (set PF (and u32 (shr u32 38505 (and u32 (xor u32 (tmp 0) (shr u32 (tmp 0) 4)) 15)) 1))
-     (set CF (lt u8 (tmp 0) (cv u8 (shr u64 RAX 8))))
-     (set OF (shr u8 (and u8 (xor u8 (cv u8 (shr u64 RAX 8)) (tmp 0)) (xor u8 (cv u8 RCX) (tmp 0))) 7))
-     (set AF (and u32 (shr u32 (xor u32 (xor u32 (cv u8 (shr u64 RAX 8)) (cv u8 RCX)) (tmp 0)) 4) 1))]]
-   [["SHL32rCL" [EAX EAX]]
-    [(let (tmp 0) (and u32 (cv u8 RCX) 31))
-     (let (tmp 1) (shl u32 (cv u32 RAX) (tmp 0)))
-     (set RAX (cv u32 (tmp 1)))
-     (when (ne u32 (tmp 0) 0) (let (tmp 2) (and u32 (shr u32 (cv u32 RAX) (sub u32 32 (tmp 0))) 1)) (set ZF (eq u32 (tmp 1) 0)) (set SF (shr u32 (tmp 1) 31)) (set PF (and u32 (shr u32 38505 (and u32 (xor u32 (tmp 1) (shr u32 (tmp 1) 4)) 15)) 1)) (set CF (tmp 2)) (set OF (xor u32 (shr u32 (tmp 1) 31) (tmp 2))) (undef AF) (when (gt u32 (tmp 0) 1) (undef OF)))]]
-   [["ADD64mr" [RBX 8 RCX 16 nil RAX] [lock]]
-    [(let (tmp 0) (rmw add u64 seq_cst (add u64 (add u64 RBX (mul u64 RCX 8)) 16) RAX))
-     (let (tmp 1) (add u64 (tmp 0) RAX))
-     (set ZF (eq u64 (tmp 1) 0))
-     (set SF (shr u64 (tmp 1) 63))
-     (set PF (and u32 (shr u32 38505 (and u32 (xor u32 (tmp 1) (shr u32 (tmp 1) 4)) 15)) 1))
-     (set CF (lt u64 (tmp 1) (tmp 0)))
-     (set OF (shr u64 (and u64 (xor u64 (tmp 0) (tmp 1)) (xor u64 RAX (tmp 1))) 63))
-     (set AF (and u32 (shr u32 (xor u32 (xor u32 (tmp 0) RAX) (tmp 1)) 4) 1))]]
-   [["JCC_1" [:target 5]]
-    [(br (eq u8 ZF 0) :target)]]
+  [[["XCHG8rr" [AL AH AL AH]] [(put RAX 0 8 (cv u8 (cv u8 (shr u64 RAX 8)))) (put RAX 8 8 (cv u8 (cv u8 RAX)))]]
+   [["JCC_1" [:target 5]] [(br (eq u8 ZF 0) :target)]]
    [["ADD64mr" [RBX 8 RCX 16 nil RAX] [rep]] "meaning: ADD64mr has no row with the modifiers [rep]"]
    [["ADD64mr" [RBX 8 RCX 16 FS RAX]] "meaning: ADD64mr has no row for the operands [RBX 8 RCX 16 FS RAX]"]
-   [["JCC_1" [:target 10]] "case: 10 is none of 2 3 4 5 12 13"]]}
+   [["JCC_1" [:target 10]] "case: 10 is none of 2 3 4 5 12 13"]
+   [["ADD64rr" [RIP RAX RCX]] "word: set of RIP, which is only read"]
+   [["ADD64rr" [RAX RAX XMM0]] "width: 64 bits where 128 are, or 128 where 64: (add u64 RAX XMM0)"]]
+  :runs
+  [[["ADD32rr" [EAX EAX ECX]] {RAX -1 RCX 1 CF 0 PF 0 AF 0 ZF 0 SF 0 OF 0} {RAX 0 CF 1 PF 1 AF 1 ZF 1}]
+   [["ADD8rr" [AH AH CL]] {RAX 0x11117F22 RCX 1 CF 0 PF 0 AF 0 ZF 0 SF 0 OF 0} {RAX 0x11118022 AF 1 SF 1 OF 1}]
+   [["ADD16rr" [AX AX CX]] {RAX 0x5555FFFF RCX 2 CF 0 PF 0 AF 0 ZF 0 SF 0 OF 0} {RAX 0x55550001 CF 1 AF 1}]
+   [["XCHG8rr" [AL AH AL AH]] {RAX 0x99991234} {RAX 0x99993412}]
+   [["XADD8rr" [AL AH AL AH]] {RAX 0x99991234 CF 0 PF 0 AF 0 ZF 0 SF 0 OF 0} {RAX 0x99993446}]
+   ;; by 33, which is 1; by 32, which is 0; by 4
+   [["SHL32rCL" [EAX EAX]] {RAX -2147483647 RCX 33 CF 0 PF 0 AF 0 ZF 0 SF 0 OF 0} {RAX 2 CF 1 OF 1 AF :undefined}]
+   [["SHL32rCL" [EAX EAX]] {RAX -2147483647 RCX 32 CF 0 PF 0 AF 0 ZF 0 SF 0 OF 0} {RAX 0x80000001}]
+   [["SHL32rCL" [EAX EAX]] {RAX -2147483647 RCX 4 CF 0 PF 0 AF 0 ZF 0 SF 0 OF 0} {RAX 16 OF :undefined AF :undefined}]
+   ;; the runs stand at 4096, the next instruction at 4100
+   [["MOV32rm" [EAX RIP 1 nil 16 nil]] {RAX -1 :mem {4116 0x80000000}} {RAX 0x80000000}]
+   [["MOV32rm" [EAX EBX 1 nil 16 nil]] {RAX -1 RBX 0x1FFFFFFF8 :mem {8 5}} {RAX 5}]
+   [["MOV64rm" [RAX nil 1 nil -8 FS]] {RAX -1 FS 1000 :mem {992 6}} {RAX 6}]
+   [["MOV64rm" [RAX EBX 1 nil 16 FS]] {RAX -1 RBX 0x1FFFFFFF8 FS 0x100000000 :mem {0x100000008 7}} {RAX 7}]
+   [["PXORrr" [XMM0 XMM0 XMM1]] {XMM0 1267650600228229401496703205381 XMM1 5} {XMM0 1267650600228229401496703205376}]
+   ;; 7 and 1, 9 and 2: 7 and 2
+   [["MOVSDrr" [XMM0 XMM0 XMM1]] {XMM0 129127208515966861313 XMM1 166020696663385964546} {XMM0 129127208515966861314}]
+   [["MOVSDrm" [XMM0 RBX 1 nil 0 nil]] {XMM0 129127208515966861313 RBX 100 :mem {100 3}} {XMM0 3}]]}
  {:table
   {:isa :asm-arm64
-   :cells [[u64 [X0 X1 X2]] [flag [N Z C V]]]
+   :cells [[u64 [X0 X1 X2 TPIDR_EL0]] [flag [N Z C V]]]
    :views {W0 [X0 0 32 :zero] W1 [X1 0 32 :zero] W2 [X2 0 32 :zero] WZR :zero XZR :zero}
    :calls {}
    :defs
    {(msb T r) (shr T r (sub u8 (bits T) 1))
     ;; the operand Rm_and_shift: the kind above the amount's six bits (3, ror, is A8's)
-    (shifted T S x k) (case (shr u32 k 6) 0 (shl T x (and u32 k 63)) 1 (shr T x (and u32 k 63)) 2 (shr S x (and u32 k 63)))}
+    (shifted T S x k) (case (shr u32 k 6) 0 (shl T x (and u32 k 63)) 1 (shr T x (and u32 k 63)) 2 (shr S x (and u32 k 63)))
+    ;; Rm_and_extend: the option above the amount's three bits
+    (extended T x k) (shl T (case (shr u32 k 3) 0 (cv u8 x) 1 (cv u16 x) 2 (cv u32 x) 3 x 4 (cv i8 x) 5 (cv i16 x) 6 (cv i32 x) 7 x) (and u32 k 7))
+    (nz T r) (seq (set N (msb T r)) (set Z (eq T r 0)))
+    (no f) (xor u8 f 1)
+    (cc c) (case c 0 Z 1 (no Z) 2 C 3 (no C) 4 N 5 (no N) 6 V 7 (no V) 8 (and u8 C (no Z)) 9 (or u8 (no C) Z)
+                 10 (eq u8 N V) 11 (ne u8 N V) 12 (and u8 (no Z) (eq u8 N V)) 13 (or u8 Z (ne u8 N V)) 14 1 15 1)
+    (bit x n) (and u64 (shr u64 x n) 1)}
    :rows
    [(rows [T S] {"ADDSWrs" [u32 i32] "ADDSXrs" [u64 i64]} [d a b k]
           (let y (shifted T S b k)) (let r (add T a y)) (set d r)
-          (set N (msb T r)) (set Z (eq T r 0)) (set C (lt T r a)) (set V (msb T (and T (xor T a r) (xor T y r)))))]}
-  :records {"ADDSWrs" 4 "ADDSXrs" 4}
+          (nz T r) (set C (lt T r a)) (set V (msb T (and T (xor T a r) (xor T y r)))))
+    ;; arm64's C after a subtraction is 1 when nothing is borrowed
+    (rows [T S] {"SUBSWrs" [u32 i32] "SUBSXrs" [u64 i64]} [d a b k]
+          (let y (shifted T S b k)) (let r (sub T a y)) (set d r)
+          (nz T r) (set C (ge T a y)) (set V (msb T (and T (xor T a y) (xor T a r)))))
+    (row ["ADDXrx"] [d a b k] (set d (add u64 a (extended u64 b k))))
+    (rows [T] {"ANDWri" [u32] "ANDXri" [u64]} [d a k] (set d (and T a (bitmask T k))))
+    (row ["CSELXr"] [d a b c] (set d (if (cc c) a b)))
+    ;; the base loaded over as well as moved on: the manual leaves it open
+    (row ["LDRXpost"] [w t n off]
+         (when (same t n) (refuse "a base register loaded over (constrained unpredictable)"))
+         (set t (ld u64 n)) (set w (add u64 n off)))
+    (row ["LDXPX"] [t u n] (let v (reserve-load u128 relaxed n)) (set t (lo v)) (set u (hi v)))
+    (row ["STXPX"] [s t u n] (set s (reserve-store u128 relaxed n (join u t))))
+    (row ["CLREX"] [_] (reserve-clear))
+    ;; NZCV and TPIDR_EL0 by their numbers
+    (row ["MRS"] [d 55824] (set d (or u64 (or u64 (shl u64 N 31) (shl u64 Z 30)) (or u64 (shl u64 C 29) (shl u64 V 28)))))
+    (row ["MSR"] [55824 a] (set N (bit a 31)) (set Z (bit a 30)) (set C (bit a 29)) (set V (bit a 28)))
+    (row ["MRS"] [d 56962] (set d TPIDR_EL0))
+    (row ["MSR"] [56962 a] (set TPIDR_EL0 a))
+    (row ["DMB"] [11] (fence seq_cst))
+    (row ["ISB"] [_])
+    (row ["SVC"] [_] (refuse "a system call"))]}
+  :records {"ADDSWrs" 4 "ADDSXrs" 4 "SUBSWrs" 4 "SUBSXrs" 4 "ADDXrx" 4 "ANDWri" 3 "ANDXri" 3 "CSELXr" 4 "LDRXpost" 4 "LDXPX" 3 "STXPX" 4
+            "CLREX" 1 "MRS" 2 "MSR" 2 "DMB" 1 "ISB" 1 "SVC" 1}
   :cases
-  [[["ADDSWrs" [W0 W1 W2 130]]
-    [(let (tmp 0) (shr i32 (cv u32 X2) 2))
-     (let (tmp 1) (add u32 (cv u32 X1) (tmp 0)))
-     (set X0 (cv u32 (tmp 1)))
-     (set N (shr u32 (tmp 1) 31))
-     (set Z (eq u32 (tmp 1) 0))
-     (set C (lt u32 (tmp 1) (cv u32 X1)))
-     (set V (shr u32 (and u32 (xor u32 (cv u32 X1) (tmp 1)) (xor u32 (tmp 0) (tmp 1))) 31))]]
-   [["ADDSWrs" [WZR W1 W2 0]]
-    [(let (tmp 0) (shl u32 (cv u32 X2) 0))
-     (let (tmp 1) (add u32 (cv u32 X1) (tmp 0)))
-     (do (tmp 1))
-     (set N (shr u32 (tmp 1) 31))
-     (set Z (eq u32 (tmp 1) 0))
-     (set C (lt u32 (tmp 1) (cv u32 X1)))
-     (set V (shr u32 (and u32 (xor u32 (cv u32 X1) (tmp 1)) (xor u32 (tmp 0) (tmp 1))) 31))]]
-   [["ADDSWrs" [W0 W1 W2 194]] "case: 3 is none of 0 1 2"]]}]
+  [[["ADDSWrs" [W0 W1 W2 194]] "case: 3 is none of 0 1 2"]
+   [["ANDWri" [W0 W1 63]] "bitmask: 63 is a reserved encoding for u32"]
+   [["ANDWri" [W0 W1 4103]] "bitmask: 4103 is a reserved encoding for u32"]
+   [["LDRXpost" [X1 X1 X1 8]] [(refuse "a base register loaded over (constrained unpredictable)")]]
+   [["LDXPX" [X0 X1 X2]] [(let (tmp 0) (reserve-load u128 relaxed X2)) (set X0 (lo (tmp 0))) (set X1 (hi (tmp 0)))]]
+   [["STXPX" [W0 X1 X2 X0]] [(set X0 (cv u32 (reserve-store u128 relaxed X0 (join X2 X1))))]]
+   [["CLREX" [15]] [(reserve-clear)]]
+   [["ISB" [15]] []]
+   [["MRS" [X0 1]] "meaning: MRS has no row for the operands [X0 1]"]]
+  :runs
+  [;; -1 and 0x80000000 shifted right by 2 with its sign
+   [["ADDSWrs" [W0 W1 W2 130]] {X0 -1 X1 -1 X2 0x80000000 N 0 Z 0 C 0 V 0} {X0 0xDFFFFFFF N 1 C 1}]
+   [["ADDSWrs" [WZR W1 W2 0]] {X1 -1 X2 1 N 0 Z 0 C 0 V 0} {Z 1 C 1}]
+   [["SUBSXrs" [X0 X1 X2 0]] {X0 0 X1 5 X2 3 N 0 Z 0 C 0 V 0} {X0 2 C 1}]
+   [["SUBSXrs" [X0 X1 X2 0]] {X0 0 X1 3 X2 5 N 0 Z 0 C 1 V 0} {X0 -2 N 1 C 0}]
+   ;; sxtb #3 of the byte 0x80: -128 by 8
+   [["ADDXrx" [X0 X1 W2 35]] {X0 0 X1 1025 X2 0x1FF80} {X0 1}]
+   [["ANDXri" [X0 X1 4103]] {X0 0 X1 0x1234} {X0 0x34}]
+   [["ANDWri" [W0 W1 60]] {X0 0 X1 -1} {X0 0x55555555}]
+   [["ANDWri" [W0 W1 124]] {X0 0 X1 -1} {X0 0xAAAAAAAA}]
+   [["CSELXr" [X0 X1 X2 11]] {X0 0 X1 1 X2 2 N 1 Z 0 C 0 V 0} {X0 1}]
+   [["CSELXr" [X0 X1 X2 15]] {X0 0 X1 1 X2 2 N 0 Z 0 C 0 V 0} {X0 1}]
+   [["LDRXpost" [X1 X0 X1 8]] {X0 0 X1 100 :mem {100 7}} {X0 7 X1 108}]
+   [["LDRXpost" [X1 XZR X1 8]] {X1 100 :mem {100 7}} {X1 108}]
+   [["MRS" [X0 55824]] {X0 0 N 1 Z 0 C 1 V 0} {X0 0xA0000000}]
+   [["MSR" [55824 X0]] {X0 0x60000000 N 1 Z 0 C 0 V 0} {N 0 Z 1 C 1}]
+   [["MSR" [56962 X0]] {X0 9 TPIDR_EL0 0} {TPIDR_EL0 9}]]}]
