@@ -187,7 +187,6 @@
 
 (defn- function-body [body] (concat body (when-not (and (seq? (last body)) (= 'return (first (last body)))) ['(panic "managedc: past a function's end")])))
 (defn- func! [nm params body]
-  (swap! em/*u* assoc-in [:refs nm] (list* 'do body))
   (decl! (list* 'go/func nm (into [m-param] (map typed params)) :results results (function-body body))))
 
 (defn- entry! "The code that takes function NM's values SS from its slots, and the package's variable NMn of it." [nm ss]
@@ -367,7 +366,8 @@
         e (first es) v0 (first args)
         c (em/fresh "c") con? (and (= :con on) (seq cases))
         [ss e] (if (and e (not (atom? e)) (not= :multi on) (not test)) (let [s (mc/var! "t" v0)] [(conj ss [:bind s e]) s]) [ss e])
-        env (if (and e (not= :multi on)) (assoc-in env [:vals v0] {:e e :cls :pure :ty (type-of v0)}) env)
+        ;; a constant stays one: what is made in a side writes it again (mc/constant?)
+        env (if (and e (not= :multi on) (or (mutant? "lose-const") (not (:const (mc/val-of env v0))))) (assoc-in env [:vals v0] {:e e :cls :pure :ty (type-of v0)}) env)
         with-con (fn [stmts] [(list* 'let [c (list '.MCFields 'm e)] (em/block stmts))])]
     (when (seq es) (when-not (or e (= :multi on)) (refuse "no rule for " (:nm o) " of no operand")))
     (cond
@@ -516,16 +516,25 @@
                  :when (or (not= 'rec (first f)) (some #(contains? nms (top-name %)) (rest f)))]
              f)))))
 
+(defn- definitions
+  "NAME -> its definition, of every function and package variable the declarations FORMS define: the graph the collector's references are read
+  from (§32.32). A kind of package variable added to the compiler is in it without a word here."
+  [forms]
+  (into {} (keep (fn [x] (when (seq? x) (case (first x) go/func [(second x) (nnext x)] set! (when (symbol? (second x)) [(second x) (nnext x)]) nil)))) forms))
+
+(defn- names-in "The symbols of form X that KEEP? takes." [x keep?]
+  (let [out (java.util.HashSet.)]
+    ((fn w [x] (cond (symbol? x) (when (keep? x) (.add out x)) (coll? x) (run! w x) :else nil)) x)
+    (set out)))
+
 (defn- all-refs
-  "NAME -> the globals the code of each function of REFS (NAME -> its body) names, through what is made or jumped to in it: a top-level
-  function (TOPS, NAME -> its global) by its own global. Each body is read once; the sets are joined callees first, again until none grows
-  (a loop's functions reach each other)."
-  [refs tops]
-  (let [direct (into {} (for [[n body] refs]
-                          (let [syms (java.util.HashSet.) _ ((fn w [x] (cond (symbol? x) (.add syms x) (coll? x) (run! w x) :else nil)) body)
-                                base (fn [s] (let [^String t (name s)] (cond (contains? refs s) s (and (re-find #"^[fkj]\d+[nlc]$" t)) (symbol (subs t 0 (dec (count t)))))))
-                                fs (set (keep base syms))]
-                            [n [(into (set (filter #(re-find #"^G\d+$" (name %)) syms)) (keep tops fs)) (vec (remove tops fs))]])))
+  "NAME -> the globals (of GS) the code of each definition of DEFS reaches, through whatever definition it names: a function, its entry, a
+  closure or a constant made once. A top-level function (TOPS, NAME -> its global) counts by its own global. Each definition is read once;
+  the sets are joined callees first, again until none grows (a loop's functions reach each other)."
+  [defs gs tops]
+  (let [direct (into {} (for [[n d] defs]
+                          (let [syms (names-in d #(or (contains? gs %) (contains? defs %)))]
+                            [n [(into (set (filter gs syms)) (keep tops syms)) (vec (remove #(or (contains? gs %) (contains? tops %)) syms))]])))
         ;; a depth-first walk's order of leaving, its stack [NAME CALLEES-LEFT]
         order (loop [todo (seq (keys direct)) stack () seen #{} out []]
                 (cond (seq stack) (let [[n cs] (first stack)]
@@ -538,6 +547,35 @@
     (loop [sets (into {} (map (fn [[n [gs]]] [n gs]) direct))]
       (let [more (reduce (fn [m n] (assoc m n (reduce into (m n) (map m (second (direct n)))))) sets order)]
         (if (every? (fn [n] (= (count (sets n)) (count (more n)))) order) more (recur more))))))
+
+(defn- check-refs
+  "The finished declarations FORMS, or a refusal: every global (GS) the code of an entry reaches is one the entry gives the collector. Read
+  from the forms alone, not from all-refs' sets: each entry's code is walked through what it names, as far as the next function of an entry,
+  whose own references must be among this one's (a path of calls is covered a call at a time). A package variable with no definition is
+  refused: what it holds is not known."
+  [forms gs tops]
+  (let [defs (definitions forms) vars (into {} (keep (fn [x] (when (and (seq? x) (= 'go/var (first x))) [(second x) (:tag (meta (second x)))]))) forms)
+        entry? (fn [[v]] (and (seq? v) (contains? '#{hs/MCEntry hs/MCCont} (first v))))
+        ;; of an entry, its code: what it gives is what is checked
+        named (memoize (fn [n] (names-in (let [d (defs n)] (if (entry? d) (second (first d)) d)) #(or (contains? defs %) (contains? vars %)))))
+        entries (vec (for [[_ [v :as d]] defs :when (entry? d)
+                           :let [[_ code _ & given] v fs (filterv #(contains? defs %) (named code))]]
+                       (do (when (not= 1 (count fs)) (refuse "internal: the entry " code " runs " (count fs) " functions"))
+                           [code (first fs) (set given)])))
+        told (into (into {} (mapcat (fn [[code f given]] (let [g (if-let [t (tops f)] #{t} given)] [[code g] [f g]]))) entries) (map (fn [[f g]] [f #{g}]) tops))]
+    (doseq [[code f given] entries]
+      (loop [todo (seq (named f)) seen #{code f}]
+        (when-let [[n & more] todo]
+          (cond (seen n) (recur more seen)
+                (contains? gs n) (if (given n) (recur more (conj seen n)) (refuse "the collector is not told of " (last (first (defs n))) ", which the code of " f " reaches"))
+                (contains? told n) (if-let [g (first (remove given (told n)))]
+                                     (refuse "the collector is not told of " (last (first (defs g))) ", which the code of " f " reaches through " n)
+                                     (recur more (conj seen n)))
+                (contains? defs n) (recur (into more (named n)) (conj seen n))
+                ;; the scope and its flag; a call site, what it calls named beside it
+                (or (contains? '#{C ready} n) (= 'hs/CallSite (vars n))) (recur more (conj seen n))
+                :else (refuse "internal: the package variable " n ", which the code of " f " reaches, has no definition")))))
+    forms))
 
 (defn unit-decls
   "Unit operation RAW (a unit.haskell) of module MK as its package's declarations: the closures SHAPES names ({NAME SHAPE}), each
@@ -562,11 +600,17 @@
                           (do (when census (census nm why)) [nm (:name f)])))
               _ (doseq [c (:conts @em/*u*)] ((:cont target) c (get-in @em/*u* [:cont-uses (:name c)])))
               tg (into {} (map (fn [[nm f]] [f (global nm)]) done))
-              {:keys [decls setups entries lambdas statics refs]} @em/*u*
-              globals (all-refs refs tg)
+              {:keys [decls inits setups entries lambdas statics memo]} @em/*u*
+              gs (set (keep (fn [[key s]] (when (and (vector? key) (= :global (first key))) s)) memo))
+              made (concat inits setups lambdas statics)
+              ;; the controls' old rule: only the functions' own names followed (checked: refused; not checked: a wrong answer)
+              old? (or (mutant? "name-refs") (mutant? "lose-refs"))
+              defs (definitions (concat decls (if old? (remove #(re-find #"^F" (name (second %))) made) made) (map (fn [[_ s form]] (list 'set! s form)) entries)))
+              globals (all-refs defs gs tg)
               entry (fn [[nm s form]] (list 'set! s (concat form (sort-by str (globals nm)))))]
+          (when-not (mutant? "lose-refs") (check-refs (concat decls made (map entry entries)) gs tg))
           (concat ['(go/var ^{:tag (* hs/MCScope)} C) '(go/var ^bool ready)] decls
-                  [(list* 'go/func 'setup [m-param] (concat [(list 'set! 'C (list 'hs/MCModule 'm mk))] setups (map entry entries) lambdas statics))
+                  [(list* 'go/func 'setup [m-param] (concat [(list 'set! 'C (list 'hs/MCModule 'm mk))] inits setups (map entry entries) lambdas statics))
                    (list* 'go/func 'init []
                           (for [[nm f] done]
                             (list 'hs/AOTRegister (str mk " " nm) (shapes nm) (list 'hs/MCTop '(addr ready) 'setup (sym+ f "e")))))]))))))
