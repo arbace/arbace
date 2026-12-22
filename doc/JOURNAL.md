@@ -971,3 +971,8 @@ wasm-flat3-1222 (73e7350e3; §22.10, §22.16): the modules the native route stil
 whose imports have nothing to build (23) and atomics (12) stay refused by name. The non-author review, on arm64 hardware, found no wrong result and eleven faults the controls could not see, which are mutants now; its
 own scripts agree on wai, Arbace's other engine, in 321 of 323 rows, and the standard allows both answers in the other two. On amd64 114 scripts gave 34,587 verdicts, none different. Five scripts ran again on the merged tree, natively, rc 0. Owed at the final head: --controls whole on
 both ISAs. CR9b-56 to CR9b-66 and CR11-W38 to W42 are built as recommended, not ruled.
+
+## 2026-12-22 15:48 UTC: a fixture of c2r-sample follows K3-D21
+
+3674e6d2b, picked from k3-path-1222: c2r-tu-shim-attr.c reached the shim's attribute bar by `aligned`, which K3-D21 (doc/core/SPEC.md §15.20) prints since the kernel slices landed (967ecb54f); it reaches the bar by `nocommon` now. Found by the slice's author after the
+landing: between the two commits c2r-sample failed at this row on main. The author ran the fixtures; the whole of c2r-sample stays owed at the final head, and more stale pins are possible.
