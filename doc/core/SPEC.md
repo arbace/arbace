@@ -3504,3 +3504,347 @@ at the checkout's key itself: it computes that key for the hello already, and th
   without a setting, but which executable serves changes with the store's contents, silently (against A3's "no read silently
   changes path").
 - *Recommended: (a)*, then (b) if the REPL is to attach compiled programs routinely. Carried: (a).
+
+## 18. The managed dialect (CR7)
+
+CR7 of doc/core/PLAN.md §5, after D4 (the user, 2026-12-17: CRS7 (b), CRS12 (a) split; ANSWERS "The core's D4"). The managed
+world of CRS3 (b): objects on Go's collected heap, reached by references, never by addresses. Its definitions are
+`test/core/managed.edn` in §7's shape, each with its `:control` mark (§19.2); the dialects `obj`, `place` (its managed cells,
+beside the flat dialect's frame slots), `unit` (a unit's late-bound globals) and `core` (calls, constants, a closure's return).
+Scheme is the first crop lowered into it (§19.6).
+
+### 18.1 Values and types
+
+- **One representation type a world.** A managed value is `(dialect-type "obj" "any" {})`, written through the alias `any`
+  (`(type-alias-def "any" (dialect-type "obj" "any" {}))` at the unit's top; block arguments `[%x (type-alias "any")]`): a
+  reference to a heap object or an immediate (a fixnum, a character, a boolean, the empty list), the crop's tag deciding which
+  (CRS8 (b): the representation is checked, the source type is the crop's attribute). A statically typed crop (CR9's Java) adds
+  `(dialect-type "obj" "ref" {:class C})` and Go's scalar types beside it; nothing here depends on `any` being the only one.
+- **Constants** are `core.const` with the crop's datum as its printed text (`:datum "#\\a"`, `:datum "1.5"`): a character or a
+  double is not kernel data (§1), and the crop's printer is its datum's canonical text. A crop with a constants table (si's
+  dumper numbers each unit's constants) keeps the index too (`:k N`), checked against the table.
+- **The unspecified value** is `core.undef` (candidate `core/undef`): one defined value the crop gives (Scheme's void).
+
+### 18.2 The two families, in the managed world
+
+D1's rule holds unchanged: value operations are pure, place operations declare their effects. The managed world's one resource
+is `:heap`, Go's collected heap, and its effects are on the operand that names the object (`[:operand 0]`) or the result that
+is the new one (`[:result 0]`):
+
+| family | operations |
+|---|---|
+| place: allocation, `[[:alloc :heap [:result 0]]]` | `obj.new` (an object of `:class` with its fields as operands; `:mutable [I ...]` the fields a later `obj.set` may write), `obj.array-new` (a managed array: a length and a fill, or its elements), `obj.closure` (a closure, §18.3), `place.cell` (a cell, §18.4) |
+| place: read | `obj.get` (a mutable field by `:field I`), `obj.array-get`, `place.cell-get` (`:checked`: an unassigned cell traps, letrec's rule) |
+| place: write | `obj.set`, `obj.array-set`, `place.cell-set` |
+| value | `obj.field` (an immutable field: D1's "values immutable"), `obj.array-len`, `obj.is` (a type test by `:class`), `obj.eq` (identity), `core.const`, `core.fn-ref` (a primitive or a function as a value), `core.undef` |
+| place, unknown | `core.call-indirect` (a call of a value: a closure, a primitive, a continuation; `:tail true` in tail position), `unit.global-get`, `unit.global-set` (a unit's late-bound global by `:name`, a REPL's redefinition visible: candidate `unit/var`) |
+
+- **An allocation is a place operation** (CR7-M1): two allocations are never merged (identity is observable through `obj.eq`),
+  and an allocation a proof shows unobserved is erased (escape analysis, scalar replacement), as §7's places allow.
+- **A field's mutability is the definition's choice of operation**: `obj.field` reads a field no `obj.set` may write, and is a
+  value operation a pass may move, merge and hoist; `obj.get` a mutable one. The `:mutable` attribute of `obj.new` says which.
+- **Garbage collection is not an operation.** The heap's objects live while reachable (Go's collector); `obj/weak` and
+  `obj/finalize` (candidates) wait for a crop that needs them (CR9's Java, CR11's OCaml). A boundary's handles are CR8's (§20).
+
+### 18.3 Closures
+
+```
+(op [%c] obj.closure [] :regions [
+  (region
+    (block nil [[%x (type-alias "any")]] :id 7
+      (op [%1] core.call-indirect [%f %x] :attrs {:tail true} :id 8)
+      (op [] core.return [%1] :id 9)
+    )
+  )
+] :attrs {:clauses [[1 false]]} :id 6)
+```
+
+- `obj.closure` makes a function value. Each region is a clause (`case-lambda`'s; one for a plain function), its entry block's
+  arguments the clause's parameters, `:clauses [[REQUIRED REST?] ...]` the arity of each, chosen at the call by the arguments'
+  count (candidate `core/params`); a rest parameter is the last argument.
+- **Captures are implicit** (CR7-M2): a closure's regions use the values and cells of the regions around it, as MLIR's regions
+  that are not `IsolatedFromAbove`; what a closure captures is what its regions use from outside, computed, never written.
+  Closure conversion (explicit captures, a flat environment) is a lowering's choice per target, not the dialect's.
+- A clause's region ends with `core.return` of its value. A call in tail position carries `:tail true` (candidate
+  `core/tail-call`): it must not grow the stack (R6RS 5.11).
+- `obj.closure`'s regions run nothing where the closure stands: its own effect is the allocation, its regions' effects are the
+  calls'. It is not `:recursive` (§7).
+
+### 18.4 Variables: values, and cells when assigned
+
+- **A variable never assigned is a value**: a block argument, or the result that computes it, used directly (SSA).
+- **An assigned variable is a cell** (CR7-M3, assignment conversion): `place.cell` makes it from its initial value (a
+  parameter's, written once at the clause's entry), `place.cell-get` reads it, `place.cell-set` writes it. A closure that uses
+  it captures the cell, so every closure and every re-entered continuation sees one variable (Scheme's semantics).
+- **A recursive binding** (`letrec`, `letrec*`) is a region of cells: `scf.scope` with `:letrec N`, its first N operations
+  `place.cell` with `:unassigned true`, then each init computed and written in order, then the body; a read before the write
+  is `place.cell-get` with `:checked K` (the variable's name, constant K): it traps, as R6RS 11.4.6 requires of the
+  implementation.
+
+## 19. The control dialect (CR7)
+
+D4's CRS7 (b): **delimited control is the core's one control primitive**. Exceptions, generators, coroutines, async, effects,
+`call/cc`, `dynamic-wind` and setjmp are its uses, not further primitives. Its definitions are `test/core/control.edn`; its
+operations are the dialect `dc` (the flat dialect's `dc.capture` and `dc.prompt`, setjmp's, are its first two, §10.3) and the
+laziness dialect `lazy` (§19.5).
+
+### 19.1 The operations
+
+| operation | operands, regions | meaning |
+|---|---|---|
+| `dc.prompt` | one region; `:tag T` | runs its region delimited by a prompt tagged T (a string; a crop's own, `"scheme"`); its value is its region's, or the value an abort to it carries |
+| `dc.capture` | one region, its block's one argument `%k`; `:tag T`, `:shots :one` or `:multi` | the continuation from here to the nearest prompt tagged T, as the value `%k`, its frames **left in place**; the region runs with it, and its value is the capture's (CR7-C2) |
+| `dc.resume` | `%k`, the value sent | the frames of `%k` reinstated on top of the current stack, the value sent as the capture's value there; returns when those frames return to their prompt (composable, CR7-C3). A `:one` continuation resumed twice traps |
+| `dc.abort` | one region; `:tag T` | the frames up to the nearest prompt tagged T discarded (their winds' after regions run, innermost first); the region then runs at the prompt, and its value is the prompt's |
+| `dc.wind` | three regions: before, body, after | before runs, then the body with a wind frame pushed, then after; leaving the body by an abort runs after, entering it again by a resume runs before (CR7-C4: `dynamic-wind`, `finally`, Go's `defer` with `:reenter false`) |
+| `lazy.thunk`, `lazy.force` | §19.5 | |
+
+Every other control is these (candidates.edn's `dc/` set, INVENTORY §5):
+
+| use | as `dc` |
+|---|---|
+| an exception (`dc/try`, `dc/throw`) | a prompt per handler; throw an abort to it carrying the exception, the handler's match the abort's region |
+| a handler that does not unwind (Scheme's `with-exception-handler`, `dc/perform`) | a capture (`:one`) to the handler's prompt, the handler called in the raiser's context with `%k`; `raise-continuable`'s return a resume |
+| a generator, async (`dc/suspend`) | a prompt around the body; a yield a capture `:one` whose region aborts to the prompt carrying `%k` and the value; next a resume |
+| `call/cc` | a capture `:multi` to the program's prompt (§19.6); applying the continuation an abort to that prompt whose region resumes `%k` |
+| setjmp, longjmp (`dc.capture`, `dc.prompt` of §10.3) | the body that calls setjmp a prompt, setjmp a capture whose continuation longjmp aborts to and resumes, as long as the frame lives |
+| `dc/finally`, `defer` | `dc.wind` with an empty before |
+| flat unwinding (`dc/unwind-check`) | an abort to the landing pad's prompt, compiled as the pending flag (C++'s and Rust's, §14.3) |
+
+### 19.2 The control mark (`:control`)
+
+Every operation's definition carries `:control`, a set of the ways control may leave or arrive other than by falling through
+to the next operation (D4: "terminator / may unwind / may suspend / may capture"):
+
+| mark | meaning | examples |
+|---|---|---|
+| `:terminator` | it ends its block: no fall-through | `core.return`, `cf.br`, `scf.yield`, `core.trap`, `dc.abort`, `scf.break` |
+| `:unwind` | control may leave it to an enclosing handler or prompt (a throw, an abort, a trap, a fault) and never come back | a call, `num.int`'s division (SIGFPE), `flat.load`'s fault |
+| `:suspend` | control may leave it and come back **at most once** (a one-shot capture beneath it: a yield, an await, a handler) | a call, `dc.capture :shots :one` |
+| `:capture` | control may come back **more than once** (a multi-shot capture beneath it) | a call, `dc.capture :shots :multi`, setjmp's |
+| `:join` | control may arrive here from elsewhere (CR7-C1: not one of the ruled four) | `cf.label`, `scf.case`, `dc.prompt` (an abort's arrival), setjmp's capture |
+
+`#{}` is no control: the operation runs and falls through. **A definition without `:control`** is an unknown control point,
+every mark at once, as a definition without effects is a place with `:effects :unknown` (§7). An operation that is
+`:recursive` (§7) has its regions' marks too, except those its own regions delimit (a `dc.prompt`'s region's aborts to its tag).
+
+The marks are filled in for every existing definition (test/core/flat.edn, test/core/cstruct.edn): the definitions and the
+speculatable values `#{}`; a value that may trap (`num.int`, `num.arith`, `flat.ptr-diff`) `#{:unwind}`; a memory access that
+may fault `#{:unwind}`; frame slots `#{}`; a call, an inline asm, a builtin and a form without a raising
+`#{:unwind :suspend :capture}`; a return, a jump, a yield, a break `#{:terminator}`; a trap `#{:terminator :unwind}`; a label
+`#{:join}`.
+
+**The rule for passes.** An operation is a **control point** when its mark (with its regions', when recursive) is not empty.
+An operation may move across a control point only when it is a value operation whose mark is `#{}`. So a place operation
+never moves across a capture (a multi-shot re-entry would run it again or not at all), nor a trapping division across a call
+that may unwind (the trap would happen where it did not). Two control points keep their order. Memory effects and control are
+separate (MLIR keeps its terminator and memory-effect traits apart): a value operation with `#{:unwind}` still has no effect.
+The checker (`arbace.kernel.control`, `bin/core-kernel control`) judges a pass's two versions of a unit (§6's succession):
+every operation live in both, in the same block in both, keeps its order against every control point unless it may move.
+
+### 19.3 One shot and multi-shot
+
+- **`:shots` is an attribute of `dc.capture`** (D4), required. A `:one` continuation is **linear**: its `%k` is used exactly
+  once, as `dc.resume`'s first operand, in the capture's own region, not under an `obj.closure`, a `lazy.thunk` or a loop
+  (any of which could run the use twice or let it escape). The checker refuses any other use ("its continuation escapes");
+  a `:one` continuation that escapes anyway at run time (through a crop's primitive) traps on its second resume (CR7-C5).
+- **Compiled, one-shot** runs on Go's coroutines through the public `iter.Pull`, as jsi's generators do
+  (go/arbace/js/rt/coro.ae): the prompt's region is the pulled sequence's body on its own coroutine, a capture-then-abort
+  (a suspend) its `yield`, a resume its `next`, the coroutine released by `stop` (its stack unwound by a recovered panic)
+  when its continuation is collected (`runtime.AddCleanup`) or the run ends. No runtime patch (the survey's CRS7 (b) asked
+  for one; jsi showed none is needed). A suspended continuation holds a goroutine (a few KB): measured before CR11 moves
+  OCaml's fibers off oi's goroutines.
+- **Compiled, multi-shot** runs as `arbace.scheme.aot` runs `call/cc` today: a non-tail call's continuation a function of the
+  values live after it, pushed as a heap frame before the call (si's `PushGo`), so a capture copies a list of heap frames and
+  a resume reinstates them, as often as asked. The evaluator's is si's heap frames. Only Scheme and Haskell (`control0#`)
+  need it; everything `:one` takes the coroutine route.
+- **A capture across Go** (a continuation captured inside a Go primitive's callback, si's `Unimplemented`) stays refused, a
+  recorded class, in both routes.
+
+### 19.4 What the control dialect does not decide
+
+Threads (CRS11 (a): Go's memory model; a continuation never crosses threads), a crop's lock handed over at a switch (oi's
+rule, CR11's), asynchronous interrupts inside a force (CR11, with blackholing), and the own back end's stack switching (CR12:
+Wasm's stack-switching proposal is its model, since iter.Pull is Go's).
+
+### 19.5 Laziness: `lazy.thunk` and `lazy.force` (CRS12 (a), split)
+
+- **A thunk is a write-once place** (D1's two families): `lazy.thunk` allocates it (`[[:alloc :heap [:result 0]]]`) with its
+  code, a region run nothing where it stands (as a closure's); it holds either its code or, once forced, its value.
+- **`lazy.force`** reads the thunk; written, its value; else its code runs and, when it returns a value, the thunk is written
+  with it **unless a force inside the code wrote it first**, in which case that first value stays (R6RS's and R7RS's reentrancy
+  rule; si's `forceStep`). The result is the written value. Its effects are its code's (`:unknown`), its mark
+  `#{:unwind :suspend :capture}`. `:idempotent true` (CR7-L1): a force dominated by a force of the same thunk returns the same
+  value without running anything, so a pass may replace the second by the first's result (the only merge allowed of a place
+  operation here). `:non-thunk :identity` (CR7-L2): an operand that is not a thunk is the result (si's `force` of a
+  non-promise); `:trap` the other crops'.
+- **`lazy.value`**: a thunk already written (R7RS's `make-promise` of a value, Haskell's evaluated closure); a value
+  operation.
+- **Iterative forcing** (R7RS's `delay-force`): a thunk whose code ends by forcing another thunk in tail position is written
+  with that thunk's value, the chain forced in a loop, not a growing stack; the force's tail call (`:tail true`) is the mark.
+- **Split off to CR11** (the user's D4): blackholing (a thunk under evaluation marked, a re-entry detected as `<<loop>>`),
+  STG's update frames, and a thunk frozen by an asynchronous exception (hsi). Until then a re-entered force is R7RS's rule
+  above, never a loop error.
+
+### 19.6 Scheme onto the core (`arbace.kernel.scheme`)
+
+**The input** (CR7-S1): si's core forms **as si resolves them**, the dumper's (go/arbace/scm/aot.ae `DumpProgram`, the light
+driver's `--aot-dump`): a program's units (each library it needs, then the program), each its constants as Scheme text and its
+forms with variables resolved to lexical addresses. It is `arbace.scheme.aot`'s input, so the AOT reads what the core gives
+back. Its heads are si's ten core forms resolved: constant `(k N)`; reference `(l D I)`, `(lc D I K)` (a letrec variable,
+checked), `(g NAME)`, `(gp NAME UID)`; primitive `(pp NAME MIN MAX IMPL)`, `(pc NAME)`, `(pm NAME)`, `(pv NAME)`, `(pl NAME)`;
+case-lambda `(lam (REQ REST? BODY) ...)`; if `(if T C A)` with `(u)` for no else; set! `(setl D I X)`, `(setg G X)`; begin
+`(seq X ...)`; letrec and letrec* `(letrec N (INIT ...) BODY)`; application `(app F A ...)` and or's `(or X Y)`.
+
+**The unit.** One core unit a dumped program (CR7-S3): its header `{:next-id N :source {:crop :scheme :dump ID}}`, the alias
+`any`, then one `unit.scheme` operation a dumped unit (`:kind`, `:name`, its constants table `:consts`, and the dumper's
+`:info`, `:visit`, `:late`, `:refused` as their text), its region's block holding the unit's forms, one operation tree each
+(`unit.init`'s order: the forms run in turn).
+
+**The lowering**, form by form:
+
+| si's form | the core |
+|---|---|
+| `(k N)` | `core.const {:k N :datum TEXT}` |
+| `(l D I)` | the variable's value (a block argument used directly), or `place.cell-get` of its cell when assigned |
+| `(lc D I K)` | `place.cell-get {:checked K}` of the letrec's cell |
+| `(g NAME)`, `(gp NAME UID)` | `unit.global-get {:name NAME}` (`:uid UID`) |
+| `(pp ...)`, `(pc ...)`, `(pm ...)`, `(pv ...)`, `(pl ...)` | `core.fn-ref {:prim [HEAD NAME ...]}` |
+| `(lam CLAUSE ...)` | `obj.closure {:clauses [[REQ REST?] ...]}`, a region a clause: `place.cell` of each assigned parameter, the body, `core.return` |
+| `(if T C A)`, `(u)` | `scf.if {:truth :scheme}` over T's value, two regions yielding; `core.undef` |
+| `(setl D I X)`, `(setg G X)` | `place.cell-set` of the variable's cell; `unit.global-set {:name ...}` |
+| `(seq X ...)` | `scf.seq`, a region an expression, each yielding its value (the last the result) |
+| `(letrec N (INIT ...) BODY)` | `scf.scope {:letrec N}` (§18.4) |
+| `(app F A ...)` | `core.call-indirect [%f %a ...]`, `:tail true` in tail position |
+| `(or X Y)` | `scf.elvis {:truth :scheme}`: X's value when true, else the region Y |
+| `(app (pc "call/cc") F)` | `dc.capture {:tag "scheme" :shots :multi}`, its region: `%k`'s Scheme continuation made (`obj.closure`, any count of values, its clause `dc.abort {:tag "scheme"}` whose region resumes `%k` with them), F called with it |
+| `(app (pc "dynamic-wind") A B C)` | `dc.wind`, its three regions calling A, B and C |
+| `(app (pp "make-promise" ...) F)` | `lazy.thunk`, its region calling F (when F is a literal thunk, `(lam (0 false BODY))`, its body inlined, `:inline true`) |
+| `(app (pc "force") P)` | `lazy.force {:idempotent true :non-thunk :identity}` |
+
+A program's forms run under one `dc.prompt {:tag "scheme"}` (si's top level: an escape through a continuation lands there);
+the prompt is the unit's, implicit around each `unit.scheme` region. si's other control primitives (`call-with-values`,
+`apply`, `with-exception-handler`, `raise`, the higher-order procedures that call back) stay calls of primitives in this
+stage: CR7's plan lowers call/cc, dynamic-wind and promises, and conditions are §19.1's table when their turn comes.
+
+**The lifting** (`lift`) reads a unit back into si's forms: each frame (a closure's clause, a letrec) its variables in order,
+each use's lexical address recomputed from the frames around it, each pattern of the table taken back. **The judge** (per
+program, in order): the dump read; lowered into a unit; printed; read back (`k/read-unit`, no problem); printed again, the same
+bytes; the control checker's problems (§19.2, §19.3) none; lifted; the same forms as the dump's (`=`); printed as the dumper
+prints, the dump's bytes. si's run and the AOT's both consume those bytes: a pass is si's verdict and the AOT's for the test,
+by construction (as `bin/core-kernel c`'s node text is ci's). An evaluator of the managed and control dialects (CR3's step for
+them) is the next proof (CR7-S2).
+
+### 19.7 Decisions for the user (CR7-M1 to CR7-S3)
+
+None is ruled; each carries its recommendation, as built.
+
+**DECISION CR7-M1: an allocation's family.**
+- (a) **A place operation with `:alloc` on its result**: never merged (identity is observable), erased when unobserved.
+- (b) A value operation for an object with no mutable field (as a tuple): merged and hoisted freely, `obj.eq` on it then
+  undefined (as Java's value classes).
+- *Recommended: (a)*; (b) is a later optimisation's licence (an attribute), not the default. Carried: (a).
+
+**DECISION CR7-M2: a closure's captures.**
+- (a) **Implicit**: its regions use values and cells from around it (MLIR's regions not isolated from above); the captures are
+  computed.
+- (b) Explicit: the captured values as `obj.closure`'s operands, the regions isolated from above (closure conversion first).
+- *Recommended: (a)*: the lowering stays a translation of the source, and a target converts when it needs to. Carried: (a).
+
+**DECISION CR7-M3: lexical variables.**
+- (a) **SSA values, a cell only when assigned or bound by letrec** (assignment conversion, as Chez and Guile do).
+- (b) Every variable a slot of its frame's heap object (si's environments): one rule, no conversion, but every read a place.
+- *Recommended: (a)*. Carried: (a).
+
+**DECISION CR7-C1: the mark of a place control arrives at.** A label, a switch's case, setjmp's point and a prompt's exit are
+not among the four kinds the user ruled.
+- (a) **A fifth mark, `:join`**: control may arrive here from elsewhere.
+- (b) The four only: such a point marked `:capture` (re-entered more than once), conservative.
+- *Recommended: (a)*: a label is not a capture, and the checker reads them alike (both control points). Carried: (a).
+
+**DECISION CR7-C2: the capture's shape.**
+- (a) **The frames left in place, the region run on top of them** (`call/cc`'s and setjmp's shape); a capture that also leaves
+  (OCaml's `perform`, a yield) is a capture whose region aborts.
+- (b) `control0`: the capture removes the frames up to the prompt and runs its region at the prompt (OCaml 5's, Wasm's
+  stack switching), `call/cc` then a capture followed by a resume.
+- *Recommended: (a)*: si's and ci's shapes are kept, and (b) is (a) with an abort, one rule fewer. Carried: (a).
+
+**DECISION CR7-C3: resumption.**
+- (a) **Composable**: a resume returns when the frames it reinstated reach their prompt; an abortive resume is an abort whose
+  region resumes.
+- (b) Abortive only (call/cc's continuations): then generators and effect handlers need a second form.
+- *Recommended: (a).* Carried: (a).
+
+**DECISION CR7-C4: dynamic-wind.**
+- (a) **`dc.wind`, an operation** whose frames aborts and resumes honour.
+- (b) Derived: a winders list in a cell and `call/cc` rewritten to run the difference (R6RS's reference implementation).
+- *Recommended: (a)*: the derivation makes every capture a call into a library, and `finally` and `defer` are the same frame.
+  Carried: (a).
+
+**DECISION CR7-C5: one-shot enforcement.**
+- (a) **Both**: the checker's linearity rule (§19.3) and a trap on a second resume at run time.
+- (b) The trap alone.
+- *Recommended: (a)*: the checker gives the refusal the plan's control names, before anything runs. Carried: (a).
+
+**DECISION CR7-L1: two forces of one thunk.**
+- (a) **`:idempotent true` on `lazy.force`**: a dominated second force replaced by the first's result.
+- (b) No mark: passes never merge forces.
+- *Recommended: (a)* (the brief's CRS12 (a)). Carried: (a).
+
+**DECISION CR7-L2: forcing what is not a thunk.**
+- (a) **An attribute, `:non-thunk :identity` or `:trap`**, the crop's choice (si returns the value; R7RS leaves it open).
+- (b) Always a trap, Scheme's lowering testing first.
+- *Recommended: (a).* Carried: (a).
+
+**DECISION CR7-S1: the lowering's input.**
+- (a) **si's resolved forms (the dumper's)**: the AOT's input, lexical addresses resolved, one place where si's meaning is
+  fixed.
+- (b) psyntax's core forms (SPEC §5, names unresolved): the lowering would resolve names itself, a second resolver to keep
+  equal to si's.
+- *Recommended: (a).* Carried: (a).
+
+**DECISION CR7-S2: the light proof's strength.**
+- (a) **The round trip** (§19.6's judge): the dump's bytes given back, so si's and the AOT's verdicts hold by construction, as
+  CR2's did for ci; the managed and control dialects' evaluator the next slice (CR3's order).
+- (b) An evaluator of the two dialects now, its runs against si's per test.
+- *Recommended: (a)* on this host; (b) is CR7's second slice. Carried: (a).
+
+**DECISION CR7-S3: the unit.**
+- (a) **One unit a dumped program**, an operation a dumped unit (library or program), as CR2's one unit a program.
+- (b) One unit a library (CR6's units per key), linked as the dump's order says.
+- *Recommended: (a)* until CRS21's keys reach Scheme. Carried: (a).
+
+### 19.8 As built (2026-12-17, branch cr7-684-1217 from b5e4cc0b2, this host: arm64, stage 0, light runs)
+
+The pieces: `test/core/managed.edn` (28 definitions: obj, place, unit, core, scf), `test/core/control.edn` (8: dc, lazy), the
+`:control` mark on flat.edn's 60 and cstruct.edn's 66 definitions (§19.2's table; a name two tables define has one mark,
+checked); `arbace/kernel/control.ae` (the marks, `mark`, `pure?`, `move-problems`, `capture-problems`), `arbace/kernel/scheme.ae`
+(the lowering, the lifting, the dumper's printer, the judge), `bin/lib/core/scheme` (the corpora's driver), the verbs
+`bin/core-kernel control`, `scheme-sample`, `scheme`, `scheme-dumps`; the samples `test/core/kernel/control-sample.core` and
+`scheme-sample.{sps,dump,core}` (with its library `scheme-lib/cr7/gen.sls`: call/cc re-entered three times through a
+dynamic-wind, a generator on call/cc, delay and force, letrec's check). arbace.kernel.enc hashes the two new tables; the
+dialects whose definitions the marks changed (cf, core, dc, flat, mach, num, place, scf, type, unit) are at version 2, `obj`
+and `lazy` at 1 (test/core/dialects.edn).
+
+| check | result |
+|---|---|
+| `bin/core-kernel control` | the 4 tables marked; the sample; 9 controls: an unmarked obj.eq moved above the capture refused ("no :control mark (every mark assumed)") where the marked one is accepted, a place moved across it, two control points swapped, a capture without :shots, a one-shot continuation resumed twice and one escaping into a closure, an undefined operation, a table without a mark |
+| `bin/core-kernel scheme-sample` | the dump lowered to scheme-sample.core byte for byte (383 operations: 6 captures, 1 wind, 1 thunk, 3 forces), judged, the ids' order; 8 controls: call/cc lowered under `:shots :one` refused (its continuation escapes under the obj.closure that makes Scheme's continuation), a capture without :shots, a constant's :datum, a constant's index, the wind's regions swapped, a space, `:next-id`, the dump's bytes |
+| `bin/core-kernel scheme --corpus check --step 5` | 10 programs, 10 pass (9 of si's record pass, 1 non-pass carried: its classes stand); 63,516 operations, 606 captures, 9 winds; 20 s |
+| `--corpus srfi --step 3` | 4 programs, 4 pass, 569 of the record's checks carried; 72,836 operations; 22 s |
+| `--corpus r7rs` | Chibi's r7rs-tests.scm, 1 program, pass: the record's 1,234 tests carried; 34,014 operations; 10 s |
+| `--corpus ecraven --step 8` | 8 benchmarks, 8 pass; 34,964 operations; 67 s (the corpus fetched by pin) |
+| the AOT, by hand | scheme-sample, srfi-158 and larceny/earley: the lifted dump the dump, and `arbace.scheme.aot program` gives the same Go forms from both (4 files each, 27,671, 317,865 and 127,367 bytes) |
+
+No program's expansion failed in the slices. The core's checks (`check`, `enc`, `units`, `c-sample`, `flat-sample`, `attach
+check`, and `cstruct-sample`) pass before and after.
+
+**The main host's runs** (x86_64; the records are linux-amd64's): `bin/si light`, then every corpus whole,
+`bin/core-kernel scheme --corpus check`, `--corpus srfi`, `--corpus r7rs`, `--corpus ecraven`; the AOT's: `bin/si check --aot`,
+`bin/si srfi --aot`, `bin/si r7rs --aot`, `bin/si ecraven --aot` leave each program's dump in `.tmp/si/aot/ir/`, and
+`bin/core-kernel scheme-dumps .tmp/si/aot/ir` judges every one of them through the core.
+
+**Bounds.** The proof is the round trip (CR7-S2 (a)): nothing evaluates the managed and control dialects yet, so the dialects'
+meaning (§19.1, the move rule's soundness, a one-shot continuation's trap at run time) is stated, not yet run; that is the
+evaluator's slice. Conditions, `call-with-values` and `apply` stay calls of si's primitives (§19.6). The compiled one-shot
+route on iter.Pull is specified (§19.3), not built: no crop lowers a one-shot capture yet (CR11's OCaml and JavaScript).

@@ -1,0 +1,73 @@
+;; The managed dialect's definitions (doc/core/PLAN.md, CR7; doc/core/SPEC.md §7's shape, §18): the operations of the managed
+;; world (CRS3 (b): objects on Go's collected heap, reached by references), their families and effects (D1) and their control
+;; marks (§19.2). Read with the Clojure reader by arbace.kernel.control (bin/core-kernel control checks every definition's shape
+;; and mark) and arbace.kernel.scheme (the operations Scheme's lowering emits, §19.6); hashed by arbace.kernel.enc for the
+;; dialects' versions (test/core/dialects.edn).
+;;
+;; :types       the representation types (CRS8 (b))
+;; :ops         one definition an operation, §7's keys and:
+;;   :control     the control mark (§19.2): a set of :terminator :unwind :suspend :capture :join; #{} none
+;;   :idempotent  (lazy.force, §19.5) a force dominated by a force of the same operand may be replaced by its result
+;;   :doc         one line
+;; A name another table defines (core.call-indirect, core.const, core.return, scf.*) names the same rule (SPEC.md §11.3, Q6);
+;; its attributes here are the managed world's.
+{:types {(dialect-type "obj" "any" {}) "a managed value: a reference to a heap object or an immediate, the crop's tag deciding which; written (type-alias \"any\")"}
+ :ops
+ [;; allocation: places, [[:alloc :heap [:result 0]]]
+  {:name obj.new :candidates [obj/new] :family :place :effects [[:alloc :heap [:result 0]]] :control #{}
+   :doc "an object of :class allocated with its fields as the operands; :mutable [I ...] the fields obj.set may write"}
+  {:name obj.array-new :candidates [obj/array-new] :family :place :effects [[:alloc :heap [:result 0]]] :control #{:unwind}
+   :doc "a managed array: :fill (a length and a value) or its elements as the operands; a negative length traps"}
+  {:name obj.closure :candidates [obj/closure core/func core/params] :family :place :effects [[:alloc :heap [:result 0]]] :control #{}
+   :doc "a closure: a region a clause, its entry block's arguments the parameters, :clauses [[REQUIRED REST?] ...]; its captures what its regions use from around it (CR7-M2); its regions run nothing where it stands"}
+  {:name place.cell :candidates [place/cell] :family :place :effects [[:alloc :heap [:result 0]]] :control #{}
+   :doc "a cell made: from its operand, or :unassigned true (a letrec's variable before its init)"}
+  ;; reads
+  {:name obj.get :candidates [obj/get] :family :place :effects [[:read :heap [:operand 0]]] :control #{:unwind}
+   :doc "a mutable field :field I of the object read (a wrong type traps)"}
+  {:name obj.array-get :candidates [obj/array-get] :family :place :effects [[:read :heap [:operand 0]]] :control #{:unwind}
+   :doc "an element read; an index out of range traps"}
+  {:name place.cell-get :candidates [place/get] :family :place :effects [[:read :heap [:operand 0]]] :control #{:unwind}
+   :doc "a cell read; :checked K: an unassigned cell traps, naming the variable (constant K), R6RS 11.4.6"}
+  ;; writes
+  {:name obj.set :candidates [obj/set] :family :place :effects [[:write :heap [:operand 0]]] :control #{:unwind}
+   :doc "a mutable field :field I written with the second operand"}
+  {:name obj.array-set :candidates [obj/array-set] :family :place :effects [[:write :heap [:operand 0]]] :control #{:unwind}
+   :doc "an element written; an index out of range traps"}
+  {:name place.cell-set :candidates [place/set] :family :place :effects [[:write :heap [:operand 0]]] :control #{}
+   :doc "a cell written with the second operand; its result the crop's unspecified value (Scheme's set!); :init I a letrec's init"}
+  ;; values
+  {:name obj.field :candidates [obj/get] :family :value :control #{:unwind}
+   :doc "an immutable field :field I (no obj.set may write it): a value, D1's values immutable; a wrong type traps"}
+  {:name obj.array-len :candidates [obj/array-len] :family :value :control #{:unwind} :doc "a managed array's length (a non-array traps)"}
+  {:name obj.is :candidates [obj/is] :family :value :speculatable true :control #{} :doc "a type test by :class: true or false"}
+  {:name obj.eq :candidates [obj/eq] :family :value :speculatable true :control #{} :doc "identity: eq?"}
+  {:name core.const :candidates [core/const] :family :value :speculatable true :control #{}
+   :doc "a constant: :datum its crop's printed text, :k N its index in the unit's constants table when the crop numbers them"}
+  {:name core.fn-ref :candidates [core/fn-ref] :family :value :speculatable true :control #{}
+   :doc "a function or a crop's primitive as a value: :prim [HEAD NAME ...] (si's resolved primitive)"}
+  {:name core.undef :candidates [core/undef] :family :value :speculatable true :control #{}
+   :doc "the value the source leaves unspecified, the one the crop gives (Scheme's void)"}
+  ;; calls and globals
+  {:name core.call-indirect :candidates [core/call-indirect core/tail-call] :family :place :effects :unknown :control #{:unwind :suspend :capture}
+   :doc "a call of a value (a closure, a primitive, a continuation), the callee the first operand; :tail true in tail position: the stack does not grow"}
+  {:name core.return :candidates [core/return] :family :place :effects :unknown :control #{:terminator}
+   :doc "a clause's value returned to its caller"}
+  {:name unit.global-get :candidates [unit/var] :family :place :effects [[:read :globals :op]] :control #{:unwind}
+   :doc "a unit's late-bound global by :name (:uid a gensym's): its location read, an unbound one traps"}
+  {:name unit.global-set :candidates [unit/var] :family :place :effects [[:write :globals :op]] :control #{}
+   :doc "a unit's late-bound global by :name written (define, set!); its result the crop's unspecified value"}
+  {:name unit.scheme :candidates [unit/module unit/init] :family :place :effects :unknown :control #{} :definition true
+   :doc "a dumped Scheme unit (si's DumpProgram: a library's invoke code or the program): :kind, :name, :consts, the dumper's :info :visit :late :refused as text; its region's operations its forms in order, run under the unit's dc.prompt \"scheme\""}
+  {:name unit.scheme-dump :candidates [unit/module] :family :place :effects :unknown :control #{} :definition true
+   :doc "a dumped Scheme program's settings (the light driver's header): :r7rs, :exp-sign"}
+  ;; structured values (the flat dialect's names, Scheme's truth)
+  {:name scf.if :candidates [scf/if] :family :value :recursive true :control #{}
+   :doc "a branch on the operand, :truth :scheme (every value but #f true): two regions, each yielding"}
+  {:name scf.elvis :candidates [scf/if core/select] :family :value :recursive true :control #{}
+   :doc "the operand when true (:truth), else the region's value: Scheme's or"}
+  {:name scf.seq :candidates [scf/seq] :family :value :recursive true :control #{}
+   :doc "a region an expression, in order; the last region's value the result"}
+  {:name scf.scope :candidates [scf/scope place/cell] :family :value :recursive true :control #{}
+   :doc "a scope; :letrec N: its first N operations the variables' cells (place.cell :unassigned), the inits written in order, then the body"}
+  {:name scf.yield :candidates [] :family :value :speculatable true :control #{:terminator} :doc "a region's value: its terminator"}]}
