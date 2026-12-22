@@ -15839,7 +15839,7 @@ again with the platform (s11).
 | unread: the native read sends it to javac | 31 | every one a row of the native read's record that is not a pass (check-nread.edn) |
 | frames: the core's stack frames (CR9b-42) | 13 | |
 | reads its class files (harness) | 11 | |
-| core recursion depth (CR9b-44) | 1 | t04614 (H1, §24.15) |
+| core recursion depth (CR9b-44) | 1 | t04614 (H1, §24.15): ruled (b), the class corejrt.ae's alone; the twin's own counter at interp's 10000 (§24.20), its run the main host's |
 | core-refused | **0** | |
 | **total** | **3360** | |
 
@@ -16957,6 +16957,37 @@ $PWD --load files $p p776.NAME`):
    NAME.twin.out beside the others.
 3. t04614 at `core` on the twin: interp's row is a pass; 1000 Java calls are under the twin's bounds, so it passes unless
    its frames (CR9b-47: the twin keeps the seed's frames) fail it.
+
+**The mutant, and DeepAgain made to catch it** (branch corejrt-depth-1222 from a8bec7934; this host: arm64, no build).
+- *The entries, again after CR9b-1 (b)* (9952b8916, the kernel making its classes from unit.java's declarations): every Java
+  region the twin loads is a `jfn` (`javaFn`), and a `jfn` runs only through `jfn.invoke`: a method's body (a Meth of a class
+  arbace.kernel.javaklass makes, or interp's for a kind it does not, its body `entry-fn` of the unit's `:fns`) is a
+  Compiler$AOTFn over a `jentry`; a lambda's class (javaklass's `lambda-klass`) calls the region of its `lambda$m$N` the same
+  way; a closure made by `obj.closure :iface` (`stJClosure`) is a Compiler$AOTRestFn over a `jlam`. Virtual and interface
+  dispatch, constructors, `<clinit>`, Method.invoke and a jrt callback into Java (a Comparator, a Runnable's run on a new
+  thread) all reach a Meth and so one of these. The other `.run`s of java.ae and run.ae run a block inside a frame already
+  made (a loop, a try, a switch), not a call; fn.ae's two run a Clojure unit's function, which interp's Rt/MAX_DEPTH does not
+  count either (the evaluator's `Evaluator/MAX_DEPTH` does, on corejrt.ae). No entry is left uncounted.
+- *The mutant* (test/core/kernel/java_probes/p776/DeepAgain.mutant.patch): `jfn.invoke`'s `(defer (.leave th))` dropped and
+  `(.leave (javaThread))` put after the body's run, so a call the body leaves by a throw keeps its depth (the decrement missed
+  on the thrown path, the only path a deferred `leave` covers that the straight one does not). Checked here: the patch
+  applies, the mutated package prints (`bin/repr-go print --layout lines --no-line-directives`) and the pinned gofmt parses it.
+- *DeepAgain was blind to it.* Under `java-depth` the mutant leaves the 98 frames of the first overflow counted (main's
+  depth 99 after the first `depthOf`), so the second `depthOf`'s `probe(0)` throws before its first frame; `max`, static,
+  still held the first overflow's 97, and the mutant printed "first 97 second 97 third 97" like the rule. Deep2 and Deep3
+  are blind too (Deep2's thread starts at 0; Deep3's `rec3(0)` throws at once, "locals max" the 98 `rec` left). DeepAgain's
+  `depthOf` now sets `max = -1` first (the .java and its hand-written forms, lines renumbered): the rule still prints 97
+  three times, the mutant "first 97 second -1 third -1". Its records are unchanged, rerun here on stage 0 (q620's): interp
+  (`ARBACE_PATH=$p`, as java-check's interp level) "first 9997 second 9997 third 9997", 12:43:36–12:43:37 UTC, status 0;
+  `core` (`--core`, corejrt.ae) "first 1424 second 1424 third 1424", 12:43:07–12:43:10 UTC, status 0. With no control the
+  mutant's output cannot be told here: the first overflow (the evaluator's, near Java depth 5000 by the reading above) leaks
+  about 5000, and the second meets the twin's 10000 near where the evaluator's would answer anyway; `java-depth` is the
+  control whose output is exact. corejrt.ae (`ARBACE_CORE_TWIN=off`) does not run the twin's `invoke`: its outputs do not move.
+- *The main host's mutant run*, after the runs above and in the same checkout: `git apply
+  test/core/kernel/java_probes/p776/DeepAgain.mutant.patch && bin/core-kernel corejrt-build` (the key moves: a rebuild of the
+  twin's package on a warm cache), DeepAgain under `ARBACE_CORE_CONTROL=java-depth` with the command above: "first 97 second
+  -1 third -1" (a fail of the rule's "first 97 second 97 third 97"); then `git apply -R` the same patch and `bin/core-kernel
+  corejrt-build` again (the key back, a rebuild), DeepAgain under `java-depth` once more: "first 97 second 97 third 97".
 
 ### 24.21 The lowering's last refusals (A10: `fi-adapter`, `var-deref`, `var-invoke`; branch core-lower-last-1222 from 7b02b0896; this host: arm64, stage 0, no build)
 
