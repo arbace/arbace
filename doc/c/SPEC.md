@@ -315,6 +315,34 @@ the tentative definitions and composite types of 6.9.2 and 6.2.7 are resolved pe
 units as a linker resolves common symbols (gcc 15's default `-fno-common`: two definitions of one
 external object are a link error).
 
+**The node program is the same text in every run** (queue 885, after-tag 288). A static of no name of its own (a static local, a
+compound literal outside a frame, a frame temporary of a static initializer) is keyed and named by a count in its item, the
+function (its nested functions' included) or the object's initializer that makes it: `OWNER.LABEL.N`, the label `temp`, `clit` or
+the static local's C name (`a_ctz_32.debruijn32.1`, musl's). A fresh object keyed and named it before, and its name printed an
+identity (`java.lang.Object@HASH`): 146 of the 2,388 linked programs changed text from run to run. The key is still unique where
+the fresh object made it so (two temporaries never share a static), and both links (the fragments', `link-text`, and
+`build-program-direct`) name each static alike, so `CI_LINK_CHECK` compares their texts as they are.
+`c.judge-test/anon-statics-reproducible` (test/c/judge/reproducible/).
+
+**A function alias is its target** (item 281; gcc 15.2's and clang 23's answer to queue 867's alias.c). A function that an
+`alias ("f")` attribute declares and the link takes (a weak one no strong definition overrides) is f: one function, one id
+and one address, so `&alias == &f`, as gcc's and LLVM's alias names its target's symbol. Both links (`link-text` and
+`build-program-direct`) choose the functions before anything takes an id, then resolve an alias's key to its target's,
+through a chain of aliases (`fn-target`), wherever an id is taken: a call, an address in code or in a static initializer,
+the constructors' arrays, `main`. The alias has no function of its own and the text no `fnalias` (before, it had its own id,
+so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first); a target no unit defines keeps its
+`(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
+(`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
+
+**An alias of nothing the unit defines** (item 281's follow-up and item 407; gcc 15.2's and clang 23's answers data/c282,
+alias-undefined-target.c and chk2's alias-undeclared-target.c and alias-external-target.c, 2026-12-22). A file-scope function
+whose `alias ("T")` attribute (not `weakref`'s) names a T the unit does not define (a function or an object), whether the unit
+declares T, calls it or neither, is refused by the checker when it compiles or builds (`compile`, `results`), at the alias's
+line, with gcc's message: `'A' aliased to undefined symbol 'T'` (gcc's handle_alias_pairs, cgraphunit.cc:1567; clang: "alias
+must point to a defined variable or function"). gcc gives that message for a T the unit declares and calls too, not
+:1583's "aliased to external symbol" its source reads (alias-external-target.c, line 6). A T that is itself a function's alias
+is a symbol the unit has (alias-chain.c): it is refused, if at all, as that alias.
+
 ## 5. Types
 
 ### 5.1 Type forms
@@ -434,7 +462,88 @@ metadata on its name (§5.6):
 
 A definition inside a type form defines the tag in the scope where the form stands (a parameter list,
 a cast, `sizeof`'s operand, a compound literal), as in C; the same tag defined twice with the same
-content is C23's tag compatibility (6.7.3.4), derived.
+content is C23's tag compatibility (6.7.3.4), derived. A function definition's parameter list shares
+its scope with the body's block (C11 6.2.1p4): a tag and an enumerator the list declares are the body's
+too (item 360, gcc 15.2's answer data/357 k4: `enum { PK = 2 } k` in the list, `int pl[PK]` in the body;
+gcc warns that it "will not be visible outside of this definition or declaration", ci emits no
+warnings), and none outside it; a prototype's (a declaration's) list is its own scope, ended with it.
+An ordinary identifier that the same C block declares already as another kind of symbol is an error,
+gcc's "'SK' redeclared as different kind of symbol" (diagnose_mismatched_decls; `different-kind!`):
+an object or a function against an enumerator, a typedef or a parameter, an enumerator against an
+object, a function, a typedef or a parameter, a typedef against an object, a function, an enumerator
+or a parameter. The C block is the file, a block, or a definition's parameters with its body's
+outermost block; it is not the converter's `let`: a `let` that is an item of a block (the
+declarations after a statement, a definition's body's first one) continues the block's scope
+(`:cont`, `block-entry`). gcc 15.2's answers: item 367, data/885s k9 and k9b (an object after the
+block's or the list's enumerator) and data/885t's other orders and kinds: an enumerator after an
+object (k12, k16 at file scope), a typedef against an enumerator or an object (k13, k14, k17, k24),
+an object or a function after an enumerator (k15, k18 to k21, k26, k27: static, extern,
+uninitialized, after a statement, at file scope), a parameter after its list's enumerator (k22,
+refused in `params-of`); item 369, a parameter that the body's outermost block redeclares (k28: "'a'
+redeclared as different kind of symbol", not "redefinition of parameter"). Item 370: an object that
+the same C block defines again, after a statement too, is "redefinition of 'a'" (k29,
+`block-defined?`). Item 371: k24, `{ int SK = 2; typedef int SK; ... }`, is refused at the typedef
+(ci refused it at the use, "unexpected type name 'SK'"). A `for` clause, an inner block, a switch body
+and a statement expression are blocks of their own (k10, k25, k30, k31: ok). C23's `auto` has its own
+error ("underspecified declaration"). gcc 15.2's answers data/885u (chk/, with each error's line)
+settle the VM's probes 885u: refused as ci's, a parameter's enumerator after it (k35), a file-scope
+typedef then an object (k37), a typedef, an enumerator, a function and an extern declaration in the
+body's outermost block against a parameter (k40 to k43), an object after a statement there (k44), a
+static object defined again after a statement (k45, "redefinition"); accepted as ci's, an enumerator
+at file scope after a block's extern declaration of the name (k38: that entry is not the file's own).
+**The omit round, items 372 to 376** (decision 86; asm-names' rows; ci got each wrong at fc5d2c58c):
+- Item 372 (k23, `{ typedef int SK; int SK = 2; return SK; }`): the reader's checkTypeName (`typename-tok?`) takes a name as
+  the typedef's no longer where the scope that has the typedef declares it after it as an ordinary identifier, an object's, a
+  function's or an enumerator's: the declarator's identifier hides the typedef name from its end on (C11 6.2.1p4 and p7), as
+  gcc reads it. ci's reader took `SK` at `return SK` as the type name ("unexpected identifier, expected primary expression");
+  the checker now gives gcc's "'SK' redeclared as different kind of symbol". cc's Scope.ident, which the reader follows, takes
+  a scope's first declaration of a name; only a typedef followed by an ordinary declaration of its name in its own scope, a
+  constraint violation, reads differently (the census: no record program's or musl unit's forms move).
+- Item 373 (k33, k34): an object with no linkage that the same C block declares again (block-entry: after a statement too),
+  neither extern nor thread-local, of a compatible type and not both initialized (that is "redefinition"), is
+  diagnose_mismatched_decls's "redeclaration of 'a' with no linkage".
+- Item 374 (k32): an enumerator that the same C block declares again after a statement is "redeclaration of enumerator 'A'",
+  as one the scope declares again was, but where the enumeration's tag is the block's already (a C23 repeated definition: the
+  base's reading kept).
+- Item 375 (k39, `int x; int x (void);`): an object and a function of one name in one scope are "'x' redeclared as different
+  kind of symbol" (diagnose_mismatched_decls's different TREE_CODEs), where ci said "conflicting types for 'x'".
+- Item 376 (k36, `int f (enum { SK = 1 } k, int SK);`): a prototype's parameter named as an enumerator its list declares
+  before it is refused as a definition's is (k22).
+These are gcc's answers now (data/885v chk/, each error's line): refused, `int a = 1; int a;`, `int a; int a = 1;`, two
+`static int a;` and `static int a; int a;` in a block (k46 to k49, "with no linkage"), `int x; int x (void);` in a block and
+`int x (void); int x;` at file scope (k51, k52, "different kind"), an enumerator of another tag after a statement (k56), a
+typedef then an enumerator or an object of its name, used after (k57, k58), and `int a; double a;` ("conflicting types",
+k50); ok, a tagged enumeration defined again after a statement (k55) and a nested prototype's enumerator (k59). ci's answer
+is gcc's on each.
+
+**Item 379 and k54** (decision 86; asm-names' rows, gcc 15.2's answers data/885v chk/, line 2 each; ci took k53 and k60 and
+said "conflicting types for 'x'" on k54 at e3d1d2ee9):
+- k53 (`int x; g (); int x (void);` in a block): an object and a function of one name in the same C block, after a statement
+  too (block-entry), are "'x' redeclared as different kind of symbol", as item 375's in one scope.
+- k54 (`int x;`, then `extern int x (void);` in a function): a block's extern against the file scope's declaration of the
+  other kind is the same error.
+- k60 (`int a;`, then `extern int a; int a;` in a function): an object with no linkage after a block's extern of an object the
+  file defines before it (a tentative definition too) is "redeclaration of 'a' with no linkage": duplicate_decls merges the
+  extern with the definition, so the object follows no extern declaration (c-decl.cc's "declaration of 'a' with no linkage
+  follows extern declaration" is for an extern the file does not define).
+Built on these and answered since (gcc 15.2, data/885w chk/, asm-names' rows): refused, a block's `extern int x;` against a
+file-scope function (k62, "different kind"; "conflicting types" before), `extern int a; int a;` in a block after a file-scope
+`static int a;` (k66, "with no linkage"), a function, a statement, then an object of its name in a block (k67) and an object,
+a statement, then an `extern int x (void);` (k69, "different kind"; ok before); ok, an object and an inner block's function
+(k68).
+
+**Item 384** (decision 86, gcc 15.2's answers data/885w chk/; asm-names' rows; ci took the four at aeca3484d):
+- k61 (`int x;`, then `int x (void);` in a function): a block's function declaration with no storage class has the linkage an
+  extern one has (6.2.2p5), so it is "'x' redeclared as different kind of symbol" as k54's (line 2).
+- k63 (`extern int a; int a;` in a block, no file-scope declaration, line 1) and k65 (the same after a file-scope `extern int
+  a;`, line 2): the object follows a block's extern that no definition merged, still DECL_EXTERNAL: diagnose_mismatched_decls's
+  "declaration of 'a' with no linkage follows extern declaration".
+- k64 (`int a;`, then `extern int a; static int a;` in a function, line 2): a static object after a block's extern of an object
+  the file defines is "redeclaration of 'a' with no linkage", as k60's.
+Built on the same reading and answered since (gcc 15.2, data/885b chk/, asm-names' rows): `extern int a; static int a;` in a
+block with no file-scope declaration "follows extern declaration" (b6), and so `extern int a; int a;` in a function before the
+file's `int a;` (b7). A block's function declaration with no storage class is not compared with the file's function of its name for
+conflicting types (the base's reading).
 
 ### 5.5 Enumerated types
 
@@ -490,6 +599,58 @@ union or enum (on the type form), a member, an enumerator, a parameter, a label 
 statement (on the statement form). An attribute declaration is `(c/attr-decl attribute...)`:
 `[[fallthrough]];` is `(c/attr-decl fallthrough)` (6.7.1). `[[__nodiscard__]]` is `nodiscard` (N2).
 
+**The keys as built** (each a vector of attributes; GNU's are kept as `(__attribute__ attribute...)` items in it, and print as they
+stood). The place decides the key, so the print puts each back where it stood:
+
+| where it stood | key, and what it is metadata on |
+|---|---|
+| before a declaration's specifiers; after them (`struct s [[x]] v`) | `:c/decl-attrs`, `:c/type-attrs`, on the name (a parameter without a name: on its `:c/spec`) |
+| after the declared name; after a `*`; after an array's `]` or a function's `)` (C23) | `:c/attrs`, on the name; on the `*` form; on the `array` or `fn` form |
+| after the whole declarator | `:c/after-attrs` on the name (`:c/after-at` `:array` or `:function`: what C23's appertains to) |
+| **after a parenthesized declarator's `(`** (queue 873): `void (__attribute__((ms_abi)) *r)(int)` | **`:c/paren-attrs`**, on the type form the parenthesized declarator is applied to (here the `fn` form); on the name in `c/declare` and `c/defn`, whose function type is taken apart. A vector of attribute vectors, one a pair of parentheses that has some, the outermost first. GNU's only: C23 has no `[[...]]` there |
+| among an array's qualifiers (queue 873): `int a[static const __attribute__((x)) 3]` | `:c/index-attrs`, on the `array` form; printed after `static`, before the qualifiers (as a `*`'s are). The checker takes `static`, qualifiers and these attributes only on a parameter's own array declarator and refuses them anywhere else (`sizeof(int [const 3])`, a variable's, a typedef's, an inner one), gcc 15.2's "static or type qualifiers in non-parameter array declarator" (after-tag 271's family, 879's review 6 (b): main's run of q5.c; c-decl.cc:7220 and 7583; check.ae's `*param-type*`) |
+| alone in a parameter list (queue 873): `int f(__attribute__((x)));` | `:c/lone-attrs`, on the parameter vector `[]`: no parameter (gcc ignores them) |
+| after the comma before a later declarator | `:c/list-attrs` on its name where the declarators stay one declaration (`c/group`), else it is that declaration's `:c/decl-attrs`. Before a later member's declarator it is refused, as gcc 15.2 does |
+| with a nameless bit-field's specifiers; with a type name's in `va_arg` (queue 873) | `:c/decl-attrs` and `:c/type-attrs` on the `c/bits` form; `:c/spec` on the type form, as every type name's |
+| before a label; after its `:` | `:c/attrs`, on the `label` form: C23's print before it, GNU's after the colon (GNU's there are the label's, whatever follows; before `case`'s and `default`'s statements only an attribute statement, below) |
+| an attribute and a `;` where a statement stands | the statement `(c/attr-decl attribute...)`, also `__attribute__((fallthrough));`; GNU's before an expression statement that is no block item is refused (gcc reads a null statement there and leaves the expression outside the `if`) |
+| the first parameter of a function without a name: `int (__attribute__((x)) int a)` | the parameter's own, `:c/decl-attrs` (queue 873: it was dropped) |
+
+`(c/var ^{:tag (* ^{:c/paren-attrs [[(__attribute__ ms_abi)]]} (fn [int] void))} r)` is the example; the fixtures of every place are
+`test/c/judge/paren-attrs/`, one program a place. What a nested declarator's attribute means is gcc's "Attribute Syntax": a type attribute
+(`aligned`, `mode`, `vector_size`) is the type's at that point (`char (__attribute__((aligned(16))) *p)` points to an aligned char, `p` itself is not
+aligned); any other (`weak`, `alias`, `unused`) is the declaration's when no `*` stands between it and the name. `packed` there does nothing:
+gcc 15.2 ignores it with a warning (`int (__attribute__((packed)) c);` is aligned as ever), where clang packs the member; after the declarator or before
+the specifiers it packs in both. `vector_size` on a pointer is the pointed-to type's, on an array its element's, on a function its return type's, down to
+the innermost. A pointer keeps its type under `mode`; an array or a function in parentheses under it is an error. A parameter's `mode` and `vector_size` count in its
+function's type in every place (queue 873). GNU's type attributes after a `*` (`int *__attribute__((aligned(16))) p`) are the pointer's, as in parentheses there.
+Of several `aligned` in one parenthesis the last counts, of nested parentheses the inner one (gcc 15.2). Outside a declarator's
+parentheses, of several `aligned` on a type (a typedef, a struct or union, an anonymous member's struct) the last counts, on a
+variable or a member the strictest (after-tag 258; gcc 15.2's run of data/873/for-main2/aligned-order.c, main 2026-12-20:
+test/c/judge/aligned-order/, `c.judge-test/aligned-order`). Where a typedef's are in two places (before `typedef` and after the
+name, or in the specifiers and after the name) ci takes the last as attrs-of lists them; gcc's answers for those four (aligned-order.c's
+`?` rows) are not recorded.
+
+**Refused by name** (after-tag 277, 879's review 5; queue 870's rule): `mode` on a type name (`sizeof(int __attribute__((mode(DI))))`, gcc 8),
+"the attribute mode in a type name", where a nameless parameter's counts; and `alias`, `weak`, `weakref`, `ifunc`, `constructor`,
+`destructor` or `section` in parentheses that hold a function's parameter list too (`int (__attribute__((alias("g"))) f(void));`,
+gcc gives f the alias), "the attribute alias in the parentheses around a function's declarator" (test/c/judge/refused-277/).
+An attribute of the declaration after a `*` next to the name (`extern int *__attribute__((alias("x"))) p;`) is the declaration's
+since 870's review F1. **Kept and printed, but ignored by ci without a word:** `aligned` and `vector_size` on a bare type name;
+`aligned` on a nameless bit-field (gcc moves the next member past it). ci also accepts two programs gcc refuses: an array element
+aligned past its size, and `mode` on an array outside parentheses.
+
+**Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
+(`by-design`, "the calling convention ms_abi (SPEC §14)") wherever the attribute stands, in the program's forms or its headers', also in a cast or
+a `sizeof`; until then they were read and ignored. `cdecl`, `stdcall`, `fastcall`, `thiscall` and `sseregparm` are i386's: gcc 15.2
+ignores them on x86_64, with a warning, and so does ci; it accepts `regparm(2)` there without one, and `sysv_abi` is the default itself.
+
+**Dropped on purpose,** the meaning unchanged: `__extension__` before a declaration or inside a declarator (it silences pedantic warnings only);
+parentheses in a
+declarator that change nothing and hold no attribute (`int (*(*f))(int)` prints `int (**f)(int)`); the `;` of a null statement after a label that has a
+statement after it. Not dropped: several `_Alignas` on one declaration (6.7.6: the strictest counts, §6.1), of which the last alone was kept until
+queue 873, also when it was the weaker.
+
 Which attributes mean something to a consumer: `[[deprecated]]`, `[[nodiscard]]`, `[[maybe_unused]]`,
 `[[fallthrough]]` are diagnostics only; `[[noreturn]]`, `[[unsequenced]]`, `[[reproducible]]` are
 promises (their violation is undefined, §13); GNU's `packed`, `aligned`, `mode`, `vector_size`,
@@ -504,8 +665,9 @@ Metadata on the declared name: `^:static`, `^:extern`, `^:thread_local` (also `_
 `__thread`, N2), `^:register`, `^:auto`, `^:constexpr` (6.7.2), the function specifiers `^:inline` and
 `^:noreturn` (`_Noreturn`; C23's `[[noreturn]]` is an attribute, §5.6), and `:c/alignas` (an integer
 constant expression) or `:c/alignas-type` (a type): `alignas(16) char buf[64]` is
-`(c/var ^{:c/alignas 16 :tag (array 64 char)} buf)`. GNU's `__extension__` before a declaration is
-`^:c/extension` (it silences pedantic warnings only).
+`(c/var ^{:c/alignas 16 :tag (array 64 char)} buf)`; the specifiers after the first are, in order,
+`:c/alignas-more`, a vector of `[:value E]` and `[:type T]` (queue 873). GNU's
+`__extension__` before a declaration is dropped (it silences pedantic warnings only; §5.6).
 
 `^:auto` with a `:tag` is the storage class `auto`; `^:auto` without one is C23's type inference
 (6.7.10): `auto x = 1.5;` is `(c/var ^:auto x 1.5)`, and the checker infers `double`.
@@ -728,13 +890,37 @@ aborted. Two choices, ruled (the user, 2026-12-19: (a) both, D2 as restated with
 > path or an element chooses another member than the initializer's last write of it (`{ [0].s.a = 1, [0].s.b = 7 }` keeps
 > `s.a`). (b) The whole element replaced (`{ 9, { 0, 0 } }`), ci's before. **Recommendation: (a)**.
 
-The checker's count of an unsized array's elements (`init-count`) reads a value that is not braced by its form, unchecked: a
-string, an expression of struct or union type (a name, a call, a member, a subscript, a compound literal or cast of a named
-type) writes the outermost subobject it can whole (6.7.9p13, p14), a scalar one; a value whose type the form does not tell
-counts the outermost aggregate beginning there, high and never low (queue 826's review, F1). The builder refuses an element
-past that count by name, "initializer element past the counted size", and never writes it; one walker for both is
-after-tag 49. Still counted high (F4): a union counts as one scalar, so `union { struct { int a, b; } s; int c; } c[] = {
-[0].s.a = 1, 2, 3 }` gets 3 elements where gcc gives 2.
+**One walker** (queue 830, after-tags 49 and 50). The checker's count of an unsized array's elements (`init-count`) and ci's
+builder walk an initializer with the same code, `arbace.c.check`'s `init-walk`: the current object, designators and their
+continuation (above), brace elision (6.7.9p20), a union's first named member unless a designator names another (p17), a
+GNU vector as the array of its lanes (CS320 (a)). The walk yields the stores as events at byte offsets (a scalar's, a
+bit-field's, a whole aggregate's copy, a string's, a subobject zeroed), an overwritten subobject's dropped; the builder turns
+them into its stores, the count is the outermost array's highest index plus one, 6.7.9p22's "largest indexed element".
+Before, the count walked apart, by a count of scalars (`per`), and counted a vector member as one scalar (`struct { int k;
+v4si v; int z; } a[] = { 0, 1, 2, 3, 4, 5, 6 }`: 3 elements where gcc gives 2) and a union as one (`union { struct { int a,
+b; } s; int c; } c[] = { [0].s.a = 1, 2, 3 }`: 3 where gcc gives 2); `test/c/run/init-count.c`.
+
+The walks differ in one input, the type of a value that is not braced, which decides whether an expression writes an
+aggregate whole (6.7.9p13) or starts its brace elision: the builder takes it from the checked expression, the count, which
+the checker needs before it checks the initializer against the completed type, from the form (`probe-type`): names, calls,
+members, subscripts, `?:` and comma, casts and compound literals of base, typedef, tagged, enumerated, qualified and
+`typeof` types, `offsetof`, gcc's builtins not declared (scalars, but for the vector ones), a statement expression's last
+form (a name it declares typed by its declaration), and strings of any prefix, which never write a structure, union or
+vector whole (6.7.9p14 under p20: `{ "a", 1, "b", 2 }` of `struct { const char *name; int v; }` is two elements). A form it
+cannot type is taken whole (Q830-D1). A positional value that only starts its element's brace elision writes a part, as a
+designated one does, so a later return to that element keeps its earlier values (`int a[][2] = { 1, 2, 7, 8, [0] = 0, 9, 5
+}` keeps `a[1][1]` 8; queue 830's review, M2). The builder still refuses an element left past the count, "initializer
+element past the counted size", never writing it (queue 826's review, F1): that guard covers a value `probe-type` types as a
+scalar where the check finds an aggregate, the count low; a value it takes whole where the check elides makes the array
+silently longer instead (Q830-D1).
+
+> **Q830-D1. A value whose type the count cannot read from its form, for an aggregate** (a `_Generic` selection, a statement
+> expression whose value uses a name it declares, a call through an expression `probe-type` does not follow, a vector
+> builtin). (a) Taken whole: the count errs high by up to one element for each such value (four `_Generic` scalars for a
+> structure of four ints give four elements where gcc gives one), nothing written past it; built. (b) Taken as the first
+> scalar of its brace elision: the count errs low, and the builder's guard refuses the program by name. (c) Check the
+> initializer's expressions before the count (a second check of each, or the checker reordered; after-tag 85).
+> **Recommendation: (a)** for now, as queue 826's review asked ("count high, never low"), and (c) to end the class.
 
 ## 7. Code
 
@@ -894,11 +1080,26 @@ unprototyped function get the default argument promotions, derived.
 `compound-lit`'s elements are an initializer list's (§6.9): `(compound-lit (struct point) :x 1 :y 2)`.
 A compound literal is an lvalue with storage (6.5.3.6), not a constant: `lit` (§8) is never one.
 
+One in a block, neither `static` nor `constexpr`, has automatic storage, even in a static object's initializer: its address is
+no address constant (6.6), so a block-scope static object's initializer that takes it is refused, gcc 15.2's "initializer
+element is not constant" (queue 885: main's runs of 885's anon-statics.c, `static int *a = (int[]){10};` in a function; clang
+23's "not a compile-time constant"; ci built it as a static). check.ae's `auto-complit-address?` asks `&` of one, of its member or
+element, one of array type converted to a pointer, and an element read from an array one by a subscript (gcc refuses
+`static int x = (int[]){1, 2}[1];` too; clang folds it); not an element of a brace-enclosed list (the type it initializes
+unknown there), nor another read from one (a struct literal's value is taken: `static struct S s = (struct S){5, 6};`, gcc and
+clang alike); a `static` one (`(static int[]){10}`, C23) is static (`c.judge-test/auto-complit-static-init`: main's runs of the
+thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the storage class in a compound literal).
+
 ### 7.8 Control flow notes
 
 - `break` leaves the innermost `while`, `do-while`, `for` or `switch`; `continue` goes to the innermost
   loop's step or condition. `(goto :L)` jumps anywhere in the function (§7.2's rule on declarations).
-- A label's scope is the function (6.2.1); GNU's `__label__` narrows it to a block.
+- A label's scope is the function (6.2.1); GNU's `__label__` narrows it to a block. **Item 389** (decision 86, gcc 15.2's
+  answers data/885b b21 to b24; asm-names' rows; ci accepted the four at aeca3484d): a function's label defined twice is
+  "duplicate label 'L'" at the second, and so is a nested function's definition of a label a `__label__` around it declares
+  (c-decl.cc's define_label); a label one `__label__` declares twice is "duplicate label declaration 'L'" (declare_label); a
+  declared label some goto uses, the function's own or a nested function's, and the function never defines is "label 'L' used
+  but not defined" at the declaration (pop_scope).
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 - **A longjmp resumes at its setjmp's statement** (the node program's `sj`, entered again by its code), never at the
@@ -922,7 +1123,458 @@ A compound literal is an lvalue with storage (6.5.3.6), not a constant: `lit` (�
   declaration in it was wrapped (since queue 814's item 11: ci and the evaluator fell off the body's end, "0" where AOT gave
   32), and so was an expression statement in it (before 814 too). test/c/run/setjmp-sx.c is the control.
 
+**Dead code and the link** (queue 880, decision 86; the user, 2026-12-20: C's link drops the references gcc 15.2 drops at -O0,
+and only those). **Ruled:** the rules of this note, queues 880's, 884's and 885's, are confirmed as built (the user, 2026-12-21,
+decision 98), with one change, roundeven as gcc (below, and §7.9). ci builds dead code as any other, and no run reaches it;
+what changes is which references C's link counts (doc/core/SPEC.md §13.12: `kept-refs`, `unresolved-fns`). The builder's
+`dead-forms` marks, in each function's body, the statements, declarations and operands gcc -O0 drops, and a reference built
+inside one is owned by `::dead`, which nothing reaches (`unreached`: the candidate's `:unreached`, which the kernel's fragment
+unit carries). gcc's table is test/c/judge/dead-code/ (123 programs, gcc's answer for each, and for 884's y01 to y19 at -std=c23 too;
+`c.judge-test/dead-code-link`), test/c/judge/869-left/ (nine, `c.judge-test/link-869-left`) and test/c/judge/884-run/ (884's
+nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`). What it drops is what control cannot reach once the conditions are folded:
+- **The arm or operand a folded condition excludes**: of `?:` (and GNU's `?:` of two), `&&`, `||`, `__builtin_choose_expr`, `if`,
+  `while`, `for` (its body and its step), `do`'s condition, and a `switch` on a constant (the cases it does not select, and what
+  precedes its first label). A condition folds when it is an integer constant (the checker's value, when it reads no object but a
+  `constexpr` one: a `const` object is no constant, s04 and s09), a floating one (a long double by its exact value, not its
+  double: item 332 under decision 86, gcc 15.2's answers data/885c q06 and q08, `if (1e-400L)` and `(ug, 1e-400L)` true, as
+  gcc's x87 value; 884-run's q06 and q08; not an overflow nor a division by 0, which gcc does not fold under trapping math:
+  item 351, §13.4's NaN note), a complex one (item 327, below), `nullptr`, `false`, an enumeration constant, a
+  string, the address of an object or a function no declaration makes weak (gcc's decl_with_nonnull_addr_p: one the unit defines,
+  e19 to e21, s13; one it only declares, x05; a local, x11; a weak one's is not, x06), `n == n`, `n != n` and `n >= n` of an
+  integer object (x12; `<=`, `<` and `>` by the same rule of gcc's match.pd), `n && 0` and `n || 1` after any operands, which are
+  still evaluated (e07, s10; a call's, x01, x03, x10; a volatile object's, x09: gcc's fold makes them `(f (), 0)`), `(n, 0)` after
+  any operands (e08, s22; x02), `n & 0` and `n * 0` of integers, of any operand, which is still evaluated (e24; x04; queue 885,
+  gcc's answers y08, y09, y19: `side () * 0`, `side () & 0`, a volatile `vn * 0`, fold's omit_one_operand making them
+  `(side (), 0)`), `!` of one that folds, the address of a member of an object (gcc's get_base_address: y15's `!&gs.b`),
+  `__builtin_constant_p` of such an object (0: e14, s14) and `__builtin_expect`'s first operand (s15).
+- **A folded condition without side effects** (queue 885, gcc's answers y07, y15, x05): gcc's front end replaces it by its
+  constant, so what it names goes too (`if (!und)`, und a function only declared; `if (!&gs.b)`). One with a side effect
+  (`effects?`: a call, an assignment, an increment, a volatile or atomic read) stays, and what it names with it (y08's `side`,
+  y19's `vn`), its excluded arm dead all the same. Built as before, but for one that names an object its unit does not define
+  (`foreign-object?`), which is built as its constant: ci's program puts an object nothing defines at address 0, and gcc's
+  `if (!&ug)` refers to no ug (884-run's obj-addr-cond). Of any arithmetic type (item 318, the non-author review's F2: gcc's
+  and clang's answers e1, e2, e5, e6 and e9, an `__int128` or `_BitInt(200)` `ugw * 0`, `(ug, 0.0)` in `if`, `?:` and `while`,
+  which ci's program read at address 0 before, status 139; e4 and e7 the int-like controls): an integer-like condition's
+  constant is 1 or 0 of its type, a floating, wide or `_BitInt` one's that int converted to its type (`ex`; data/885f2's f's
+  and w's too: float, long double, `_Float128`, `__int128`, `unsigned _BitInt(100)`), a complex one's real part 1 or 0 and
+  its imaginary 0. **A complex constant condition** (item 327) folds under decision 86 (the user's "drop what gcc 15.2 drops
+  at -O0, and only that"), gcc 15.2's answers in data/885f2: m1 to m6, `(ug, 0.0i)`, `(ug, 1.0i) ? 13 : 1`,
+  `(ug, (_Complex double) 0)` and `1`, `(_Complex int) 0`, `(_Complex float) 0`, where gcc takes the constant's branch and
+  refers to no ug (c_common_truthvalue_conversion: the parts' truth values; clang 23 the same). The checker gives an imaginary
+  constant (`(imaginary 0.0)`, `(lit (complex float) (imaginary 2.0))`) and a constant converted to a complex type (`conv`)
+  their parts, `:cv` (`complex-cv`: each converted to the part type as a real constant is, rounded once, its exact value kept;
+  `:v` stays nil, its readers taking a real value), cfold takes one as not 0 when either part is not (6.3.1.2: `(_Complex
+  float) 1e-50`, `(_Complex int) 0.5` and `(_Complex char) 256` are 0, `(_Complex long double) 1e-400L` is not), and
+  `effects?` counts an imaginary constant as no effect. Only constants fold: a complex value read from an object (a `const`
+  one too, s04's rule), a volatile one or a call's stays, and a `constexpr` object converted folds as the object does (s05's
+  rule). **Item 333** (decision 86, gcc 15.2's answers data/885c: q01 41, q02 42, q03 43, q04 44; 884-run's q01 to q04): the
+  checker gives arithmetic on complex constants its parts too (`complex-arith-cv`, as c-typeck.cc's build_binary_op and
+  fold-const.cc fold them: a real and a complex operand part by part, `+` and `-` the real part alone, real minus complex
+  negating the imaginary part, `*` both parts, a complex divided by a real both parts; two complex operands `+` and `-` part by
+  part, `*` MPC's correctly rounded product when every part is finite and the result is held by the part's mode (do_mpc_ckconv),
+  integer parts as (ac - bd) + (ad + bc)i; since item 353 `/` of floating parts MPC's correctly rounded quotient alike, a real
+  divided by a complex converted to the complex type first, its imaginary part 0 (mpc_div: gcc 15.2's answer data/885p c08,
+  `2.0 / 1.0i`, 78; 884-run's c08; a 0 divisor folds none); integer parts' quotient (const_binop's wide algorithm) folds none,
+  nor do _Float16 and __bf16 parts), unary `-`
+  and `+`, `~` (the conjugate), and `__builtin_complex` of two constants (q03's `(0.0, 0.0)` false). **A complex condition part
+  by part** (item 351's complex round, decision 86, gcc 15.2's answers data/885r, v11 and v13 to v20; 884-run's rows): the
+  checker keeps a complex constant's parts one by one (`complex-pcv`): a part const_binop declines (an overflow or a division by
+  0, item 351, §13.4), or one of an operand that is no constant (`side () + 1.0i`'s real part, `side () + 0.0`), has no value,
+  the other part its own, through `+`, `-` and `*` of a real and a complex operand, `/` of a complex by a real, `+` and `-` of two
+  complex operands, unary `-`, `+` and `~`. cfold takes a complex condition (c_common_truthvalue_conversion's `re != 0 || im !=
+  0`) as true when one part is a constant not 0, whatever the other part, a part with a side effect too (v18, `if (side () +
+  1.0i) return 18 + calls;`: gcc 19, ci 19, the call made: cleaf keeps the condition), false when both parts are 0, and folds
+  nothing otherwise, a 0 part beside one with no value too (v13's `(1e308 + 0.0i) * 10.0`, v15, v16: gcc's link refuses
+  `nowhere`). v11's `(1e308 + 1.0i) * 10.0` folds by its imaginary part, 10.0 (1). `__builtin_constant_p` of a complex constant
+  is 1 when both parts are constants (item 362, `full-cv`: v20's `2.0 * 1.0i`, 20), 0 when a part has no value (v17, 27). gcc
+  15.2's answers data/885s settle the rest of the round's shapes: unary `-` and `~` of `(1e308 + 1.0i) * 10.0` and a second
+  operation on it fold by the rule (v21 to v23, v28, as ci's), and so does every reader of the parts below (**item 368** and
+  item 359's part, v24 to v27; 884-run's rows; ci kept `nowhere` on the four at b05e57fc0). The condition is judged part by
+  part, not by the whole condition's const-free?: the checker gives a part read from an object no value (an object has none
+  but a `constexpr` one's, which gcc folds too, s05), so that `double d = 2.0; if (d + 1.0i)` is `[nil 1.0]` and the imaginary
+  1.0 decides (v24, 24; a volatile object's read is kept, cleaf). A conversion to a complex type keeps a complex operand's
+  parts one by one (v25's `(_Complex float) ((1e308 + 1.0i) * 10.0)`, 25), and so does `__builtin_complex` (v26's
+  `__builtin_complex ((double) side (), 1.0)`, 26, the call made); `__real__` and `__imag__` of a complex constant read its
+  part, a value when the part is a constant (v27's `__imag__ ((1e308 + 1.0i) * 10.0) > 0.0`, 27; v14's `__real__` of it
+  none). A product or quotient of two complex operands still folds both parts or none (do_mpc_ckconv, v19). gcc 15.2's
+  answers data/885t (to the VM's probes 885t, v29 to v42) match the rules: a `static const` object's part is no constant
+  either (v30's `cd + 1.0i` folds, v29's `cd + 0.0i` does not), a volatile object's (v32), `__builtin_complex (d, 1.0)`
+  (v33), a conversion of `side () + 1.0i` (v41), `__real__ (2.0 + 1.0i)` (v36), `__builtin_constant_p` of a part that is a
+  constant (v35: 1) and a `||` of the parts' comparisons (v42) fold, while a cast of a real object to a complex type (v40: no
+  parts), `d * 1.0i` (v38: both parts read d) and `d + 0.0i` (v39) do not. They settle two more (884-run's rows; ci kept
+  `nowhere` on both at 4fc26ea86): `__imag__` of a real floating constant is the constant 0.0 (v34's `__imag__ 2.0`, 34:
+  c-typeck.cc's build_real of dconst0), and `__real__` or `__imag__` of a complex operand whose part it takes is a constant
+  reads no object (v37's `double d = 2.0; if (__imag__ (d + 1.0i) > 0.0)`, 37: fold's IMAGPART_EXPR of the COMPLEX_EXPR (d +
+  0.0, 1.0) is 1.0, omit_one_operand dropping the real part; const-free?), unless the operand has a side effect (effects?).
+  gcc 15.2's answers data/885u: `__builtin_constant_p (__imag__ 2.0)` is 1 (v46), `__builtin_constant_p (__imag__ (d +
+  1.0i))` 1 (v48), and `if (__imag__ (d + 1.0i))` folds (v50), as ci's. **The omit round** (decision 86; 884-run's rows, ci
+  kept `nowhere` or gave 61 at fc5d2c58c): c-common.cc's build_real_imag_expr gives `__real__` of an integer or real operand
+  the operand, and `__imag__` omit_one_operand's 0 of its type, the operand's read dropped where it has no side effect. The
+  checker gives `__imag__` of an integer or real operand 0 (0.0 of a real one) where the operand is a constant or the name of an
+  object neither volatile nor atomic (v43 `__imag__ 2`, 43; v44 `double d = 2.0; if (__imag__ d)`, 44; v51
+  `__builtin_constant_p (__imag__ cd)` of a `static const double`, 51), and `__real__` of such an operand a constant's value
+  (v45 `__real__ 0.0`, 45); another operand's part none, as before. `__imag__ (vd + 1.0i) > 0.0` of a volatile object folds,
+  the read kept (v47, 47): const-free? takes the part of a complex operand whatever the other part's effect, cleaf keeps the
+  condition live, and the builder builds a form that takes a part of an operand with a side effect rather than the checker's
+  constant (`part-effects?`). Until this round it built the constant and dropped the call of `if (__imag__ (side () + 1.0i) >
+  0.0) return 40 + calls;` (884-run's v49b, the VM's own: 40 at fc5d2c58c, 41; gcc's 41, data/885v). **Item 377's round**
+  (decision 86; 884-run's v63, gcc's 43, and v64 to v71, the VM's own): a builtin's call the checker folds over an operand with
+  a side effect makes the effect, as gcc's gimplification makes it before it folds the call of the operand's constant.
+  `part-effects?` looks through the operands such a call evaluates (`folded-operands`): of `__builtin_isnanf`, `isnanl`,
+  `isinff`, `isinfl`, `finite`, `finitef` and `finitel`, of `__builtin_assoc_barrier`, the first operand of `__builtin_expect`
+  (gcc's fold_builtin_expect of a constant first operand drops the second, as ci's builder does), every operand of the bit
+  builtins (`__builtin_popcountg` and the rest of `bitg-builtins`) and of `__builtin_add_overflow_p` and its kin
+  (omit_one_operand keeps the third), and the operand `__builtin_choose_expr` chooses, which the builder now builds itself
+  (it was refused as an unimplemented builtin where the checker gave the operand no value). `__builtin_constant_p`,
+  `__builtin_classify_type`, `__builtin_object_size` and `__atomic_always_lock_free` evaluate no operand, as gcc's. gcc's
+  answers (data/885w) are ci's on v64 to v71, and `__builtin_choose_expr (1, side (), 0.0)` is built (43, gcc's; refused
+  before). **The unfold round** (decision 86, gcc 15.2's answers data/885w v72, v82 and v85; 884-run's rows): such a fold
+  needs the argument of the parameter's mode. gcc's convert_arguments (c-typeck.cc) converts an argument after c_fully_fold
+  made it the COMPOUND_EXPR `(side (), 2.5)`, and convert_to_real_1 (convert.cc) puts the conversion inside it unfolded,
+  `(side (), (float) 2.5)` (fold_binary_loc folds no COMPOUND_EXPR whose first operand has a side effect), which gimplifies
+  to a temporary: the call is no constant before the gimplification nor after it (gimplify_call_expr's fold_call_expr) and
+  runs at -O0. A conversion of no change of mode (gimplify_conversion drops it), or none, keeps the fold: an explicit cast
+  is folded into the COMPOUND_EXPR by c_fully_fold (fold_unary_loc), as v81's `__builtin_roundevenf ((float) __imag__ (side
+  () + 2.5i))`, 43. So the checker gives no value to a classification builtin it folds (`__builtin_isnanf`, `isnanl`,
+  `isinff`, `isinfl`, `finite`, `finitef`, `finitel`) of an operand marked :eff whose mode is not the parameter's
+  (`converted-effect?`: v72, `if (__builtin_isnanf (__imag__ (side () + 2.5i)))`, keeps `nowhere`; v85,
+  `__builtin_roundeven` of that call plus 2.5, calls roundeven), and
+  `roundeven-const` folds no such argument (v82, `__builtin_roundevenl (__imag__ (side () + 2.5i))`, calls roundevenl). ci
+  folded the three at d4e52db02 (41, 43, 43); v65, v71 and v80 give the same value at run time. The rule reaches only what
+  :eff marks (a part of an operand with a side effect, not a conversion or an operator over one), as `__builtin_constant_p`'s
+  item 378 does. gcc's front end also makes isnan of an operand with a side effect `x unord x` of a SAVE_EXPR
+  (builtins.cc's fold_builtin_classify: tree_expr_maybe_nan_p of a COMPOUND_EXPR is true), no constant whatever the mode;
+  ci folds `__builtin_isnanf` of a float part with a side effect still, a shape no answer settles. The omit round's
+  probes are gcc's answers now (data/885v), ci's on each: `__real__ 0` and `__imag__ n` of an int object fold (v52, v53),
+  `__builtin_constant_p (__imag__ d)` is 1 (v55), `case __imag__ n:` is 0 (v60), and `__real__ d` keeps its read (v61).
+  **Item 378's round** (decision 86; 884-run's rows, ci kept `nowhere` or gave 58 at 63938cd43): `__imag__` of an integer or
+  real operand is 0 whatever the operand, `(x, 0.0)`, its side effect kept: `if (__imag__ side ())` folds and calls side ()
+  (v54, 54), `if (__imag__ vd)` of a volatile object folds and reads it (v56, 56), and `if (__imag__ s.a)` folds (v62, 62).
+  The checker gives that 0 to an operand of the shapes these settle (`omit-shape?`: a name, a call, a member of either) whose
+  effect it can tell (`operand-effects`); a dereference, a subscript, an assignment or a comma keeps the base's rule (no value)
+  until gcc answers (the VM's probes 885w). A part, or that 0, of an operand with a side effect is marked `:eff`, which
+  `__builtin_constant_p` takes as no constant (fold_builtin_constant_p's TREE_SIDE_EFFECTS): `__builtin_constant_p (__imag__
+  (vd + 1.0i))` is 0 (v58, 68: item 378); the builder's `const-free?` takes `__imag__` of a scalar whatever its effect, which
+  `part-effects?` builds. Built on these and not yet answered (the VM's probes 885w): `__builtin_constant_p (__imag__ (side ()
+  + 1.0i))` is 0 (1 before), `__builtin_constant_p (__imag__ s.a)` 1 (0 before), `if (__imag__ n ())` of an int call and `if
+  (__imag__ s.a)` of a volatile member fold, the call or read kept. **Items 382 and 392** (decision 86, gcc 15.2's answers
+  data/885w v98 to v101; asm-names' rows): a value marked `:eff` is no constant in a constant context: a case label is
+  "case label does not reduce to an integer constant" (c-common.cc's check_case_value: no INTEGER_CST; `case __imag__ n ():`,
+  v98, the builder failed at an earlier base; `case __imag__ (n () + 1i):`, v101), and so is a label with no value (round A's
+  x1 and x2, `case __builtin_isless (d, 2.0):` and `case __builtin_isnan (d):` of an object d, and `case k:`, gcc 15.2's
+  answers data/885b b1 to b3: the builder threw a NullPointerException). Since item 382's fix-up (gcc 15.2's answers
+  data/885b b27, b28) a label with no value is refused only when it reads an object that is not constexpr, a const one too
+  (`const int k = 3; case k:`, b27: a C const is no integer constant expression), or calls a function (`case-label-reads?`),
+  else kept as at the base; and a member of a C23 constexpr struct or union object, through `.` and nested members, has its
+  initializer's value (`cx-member-value`: the last element that initializes it, 0 for a struct's member none does; unknown
+  through a nested designator, brace elision or a union's other member), so `case s.a:` is accepted (b28, gcc.dg's
+  c23-constexpr-1.c and gnu23-constexpr-1.c) and built (b31, 30), and a static or file-scope object's initializer is "initializer element
+  is not constant" (digest_init; `static double x = __imag__ vd;`, v99, and `__imag__ (vd + 1.0i)`, v100). So is a
+  block-scope static object's initializer with no value that calls a function the unit defines (`static int x = g ();`, b4) or
+  reads an object neither an array, constexpr nor const (`static int x = v;`, b5; `static-init-reads?`; c-fold.cc's
+  decl_constant_value_1 gives a const object's constant initializer), through casts, operators, `?:`, commas and members, not
+  under `&`, sizeof, alignof, typeof or _Generic (gcc 15.2's answers data/885b). A brace-enclosed initializer's element, a
+  compound literal's, a file-scope object's of that kind and another shape (another call, a subscript, a dereference) keep the
+  base's reading, evaluated at run time. **Items 381 and 386** (decision 86, gcc 15.2's answer data/885w v94, 22; link-884-run's rows): a conversion, a unary `+` or
+  `-`, and an arithmetic, shift, bitwise or comparison operator over a value marked `:eff` carry it (`eff-of`): fold-const.cc's
+  fold_unary (a tcc_unary code) and fold_binary (tcc_binary, tcc_comparison) move the operator into the COMPOUND_EXPR, whose
+  side effect stays, so `__builtin_constant_p ((double) __imag__ (vd + 1.0i))` is 0 (v94; 1 before), and, by the same
+  mechanism (the VM's probes 885b b16, b17, b20): `__builtin_isnanf (__imag__ (side () + 2.5i) * 2.0)` is
+  no constant (converted-effect?: `(side (), (float) 5.0)` a temporary), `__builtin_roundevenl (__imag__ (side () + 2.5i) +
+  0.5)` calls roundevenl, and `__builtin_constant_p` of the product is 0 (gcc's answers since, data/885b: the same). **Item
+  385** (decision 86, gcc 15.2's answers data/885b b18, b19): isnan of an operand marked `:eff` with no change of mode is no
+  constant either (builtins.cc's fold_builtin_classify: `x unord x` over a SAVE_EXPR, the effect kept). **Item 383** (decision 86, gcc 15.2's answers data/885w; link-884-run's rows): `__imag__` of a real
+  operand is 0 of other shapes too (`omit-shape?`: a dereference, of a volatile too, a subscript, `->`, an assignment, a comma:
+  v89 to v93 and v97, 6 to 15), `operand-effects` telling a dereference's, a subscript's or `->`'s effect by its operands and
+  its own type (one nested deeper stays unknown); a roundeven builtin's call of an argument with a value has its value in the
+  checker (`roundeven-call`, the builder's rounding), `:eff` kept, so `if (__builtin_roundeven (__imag__ (side () + 2.5i)) !=
+  2.0)` folds after side () is called (v73, 41: gcc folds the call once the argument is gimplified, gimplify_call_expr's
+  fold_call_expr); and the builder folds roundeven of a comma by its last operand's constant, the comma's effect made (v74,
+  `__builtin_roundeven ((side (), 2.5))`, 43), not where that effect is converted with a change of mode (converted-effect?).
+  gcc 15.2's answers to the VM's probes (data/885b run/, link-884-run's rows): `if (__builtin_roundeven (2.5) != 2.0)` folds
+  (b8) and `__builtin_constant_p (__builtin_roundeven (2.5))` is 1 (b9), the call a constant to the checker now;
+  `__builtin_roundevenl ((side (), 2.5))` calls roundevenl (b11); and a comma's roundeven in a condition folds once the comma
+  is gimplified (b10, 41): the checker gives a comma whose last operand has a value, another operand none, that value as
+  `:gv`, which `roundeven-call` takes (`:eff` set) and nothing else reads, and the builder's `part-effects?` makes such a
+  comma's effect. `__builtin_nan ("")`,
+  `__builtin_nanf ("")` and `__builtin_nanl ("")` are constants, the quiet NaN the builder builds (fold_builtin_nan folds them at
+  -O0; another argument, a payload, is left to run time), and a NaN part is not 0 (real_compare: q01's `(_Complex double)
+  __builtin_nan ("")` true). A NaN compares unordered (fold_relational_const): `==` folds 0, `!=` 1, and an ordered
+  comparison (`<`, `<=`, `>`, `>=`) 0 in a static initializer, where trapping math is off. **Item 353's c10 rule, under
+  decision 86, gcc 15.2's answers in data/885p and data/885q:** elsewhere an ordered comparison with a NaN constant is no
+  constant, but a condition folds it false (data/885p's c10, `if (__builtin_nan ("") < 1.0)` at -O0, 80, clang 23 too;
+  data/885q's n01 to n07, n18, n19 and n23: the four operators, the NaN on either side, float, double and long double alike).
+  The checker's value (`:v`) stays nil and the comparison carries `:cfv` 0 (`nan-ordered?`), which cfold alone reads; a long
+  double's (`wide-cmp`) was a constant before, and is no longer. **n22:** gcc gives 123 for `__builtin_constant_p
+  (__builtin_nan ("") < 1.0) ? 122 : 123` (clang 122), so its trees do not fold the comparison under flag_trapping_math and
+  only the condition's jump folds (RTL's simplify_const_relational_operation, as the VM reads it: gcc's sources are not on the
+  VM); ci gives 123 since the 885q fix-up (884-run's n22), and a long double's alike (n24, 125). **Item 363 and its parity** (decision 86,
+  gcc 15.2's answers data/885r, data/885s and data/885t): cfold reads `:cfv` through the comparison's chain (`cfv-chain`) where
+  the chain is not inverted at an even count of inversions outside it, or inverted at an odd one (`*cfv-jump*`, which `!`
+  outside a chain flips). A chain's links are `!`, which flips it, `x != 0` and `__builtin_expect`'s first operand, which keep
+  it, `x == 0` of an operand not inverted, which inverts it, and `x == 1` of an operand not inverted, which keeps it (either
+  operand order, the 0 or 1 an integer constant). `x == 0` of an operand already inverted is no link: gcc does not invert it
+  back (data/885t's n38 `(x == 0) == 0` and n50 `!x == 0` keep `nowhere`, where clang and ci at 4fc26ea86 folded, counting two
+  inversions). Neither is `x != 1` (n45 keeps `nowhere`) nor `x == 1` of an inverted operand: there the base's reading stays, a
+  fresh comparison, since no answer says what an operator over them does (main's reading, "`== 0` of an inverted operand leaves
+  it inverted, `!= 1` flips", fits every answered row too and differs only over such shapes: the VM's probes 885u n51 to n61).
+  The count outside a chain is kept by the condition itself, an operand of `&&` or `||` (gimplify's shortcut_cond_r gives each
+  its jump; n26's `x && 1`, 126), the predicate of `?:` (n23) and a comma's last operand. gcc's answers: an inverted chain does
+  not fold, `!x` (n25: invert_tree_comparison refuses an ordered comparison under trapping math, so the jump tests a
+  temporary; ci gave 125 before item 363), `x == 0` (n28, clang 128), `!(x != 0)` (n40), `__builtin_expect (!x, 0)` (n41) and
+  `!__builtin_expect (x, 0)` (n42); one not inverted does, `!!x` (n30, 130: fold_truth_not_expr's `!!x` is x), `x != 0` (n29,
+  129), `0 != x` (n48), `!(x == 0)` (n39), `x == 1` (n44, 144: ci kept `nowhere` before the 885t round), `__builtin_expect (x,
+  0)` (n31, 131: the 885s round read it as a call's value and kept `nowhere`, a regression of what ci gave before, 131) and
+  `__builtin_expect (!!x, 1)` (n43). `!` still folds what decides its operand otherwise: `!(x && 0)` (n36, 136), not `!(x &&
+  1)` (n37, `nowhere`: `!x`), and `!!(x && 1)` folds (n46). gcc folds `|| 0`, `1 &&`, a comma and `?:` in a condition (n32 to
+  n35), as ci does. A chain's links take `x && k` and `k && x` (k an integer constant not 0), `x || 0` and `0 || x` as x
+  (fold's TRUTH_ANDIF_EXPR and TRUTH_ORIF_EXPR drop the constant that does not decide), so that `(x && 1) != 0` folds (n47,
+  147; ci kept `nowhere` at 4fc26ea86). `x == 0` and `x != 0` of an object's `n && 0` fold (n49, 149: c_fully_fold's `n &&
+  0` is 0, omit_one_operand dropping the read; `andor-const`, for operands that are numbers or objects neither volatile nor
+  atomic). gcc 15.2's answers data/885u: `(1 && x) != 0` (n62), `(x || 0) != 0` (n63), `!((x && 1) == 0)` (n64), `(x && 1)
+  == 1` (n65), `(n || 1) == 0` (n68) and `(n && 0) != 0` (n70) fold, as ci's, and `(x && y) != 0` of an object y (n66) does
+  not. **The omit round** (decision 86): `(x && 0) == 0` folds whatever x, a volatile object's read (n67, 167), a call (n69,
+  169) or a NaN comparison (n71, 171), where ci kept `nowhere` at fc5d2c58c: c_fully_fold's `x && 0` is omit_one_operand's
+  `(x, 0)` when x has a side effect (0 when it has none), and fold_binary takes `(x, 0) == 0` as `(x, 1)`. `andor-const` takes
+  an integer constant that decides `a && b` or `a || b` (0 of `&&`, not 0 of `||`, either side, no side effect of its own)
+  whatever the other operand, and cleaf keeps a condition with a side effect live, the read or call made (884-run's n69b,
+  the VM's own: 169, the call counted). Built on these and not yet answered (the VM's probes 885v): `||` with 1 (`(vn || 1)
+  == 0`, `(side () || 1) != 0`, `(x || 1) == 0`), the constant on the left (`(0 && vn) == 0`), `!= 0` (`(side () && 0) !=
+  0`), an assignment or a comma as x, `&ug` (a reference dropped), `?:` and `while`. An object's value is not folded (n27). An object's ordered comparison
+  with a NaN is folded by neither compiler (data/885q's n20, as ci's: 884-run's n20). **Item 359's round A:** `==` and `!=` of
+  an object and a NaN constant (the checker's quiet NaN, or a signaling one of a tag real_nan reads), in either order, fold
+  false and true as a condition (cfold's `nan-object-cmp?`), as match.pd's comparison with a NaN constant takes `==` and `!=`
+  under trapping math, the object dropped (data/885q's n21, `d == __builtin_nan ("")`, 121; clang keeps `nowhere`; 884-run's
+  row): an object of a real floating or integer type, not volatile nor atomic (simple-operand?). Built on the rule and not yet
+  answered (the VM's probes 885z): the NaN on the left (f6a), an int object (f6c), long double's `!=` (f6d), float's (f6e),
+  `!(d == NaN)` (f6h), a signaling NaN (f6i) and a local (f6j) fold. **Its family 7** (decision 86, gcc 15.2's answers
+  data/885z; 884-run's rows): any operand of a real floating or integer type, as fold's `x == NaN` under !HONOR_SNANS, x dropped
+  unless it has a side effect, which stays (omit_one_operand; cleaf keeps the condition live): a volatile object's read made
+  (f6b, 2) and `d + 1.0 == NaN` (f6f, 6) fold false (clang keeps `nowhere` on both); with no side effect (operand-effects
+  `:none`) the comparison is a constant to `__builtin_constant_p` (`nan-obj-val`, `:nanv`: f6g, 7; clang 70); and a NaN builtin
+  the checker folds evaluates nothing (effects?), so that the condition's operand goes and an extern object the unit does not
+  define is never referenced (f6k, 11; clang's link refuses `ud`). Built on these and not yet answered (the VM's probes 885z):
+  `__builtin_constant_p (d + 1.0 == NaN)` is 1 (f7d; 40 before), `f () == NaN` folds with the call made (f7i), and `d ==
+  -__builtin_nan ("")` folds (f7k); `__builtin_constant_p (vd == NaN)` stays 0 (f7c). Also: `__builtin_isless`,
+  `__builtin_isgreater`, `__builtin_islessequal`, `__builtin_isgreaterequal`, `__builtin_islessgreater` and
+  `__builtin_isunordered` of two constants are constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call
+  is built (fold_build_call_array_loc): the operands converted to the wider real type (an integer to the real one's),
+  isunordered 1 when either is a NaN, else 0, and the others the negation of an unordered comparison (`!(x UNGE y)` for
+  isless, UNLE for isgreater, UNGT for islessequal, UNLT for isgreaterequal, UNEQ for islessgreater), which
+  fold_relational_const folds with no trapping guard: 0 when either is a NaN, else the ordered comparison (islessgreater's
+  `!=`); data/885q's n11 to n17 (111 to 117, clang too; 884-run's rows). Not folded, as before: an operand that is no
+  constant (an object, `d`: the VM's probe 885z f4f), hides a side effect (`:eff`), or is of a decimal or complex type, and
+  two integers. Built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p` of one is 1 (f4a; 2
+  before), `case __builtin_isless (1.0, 2.0):` is a case of 1 (f4j; the builder threw a NullPointerException at 2d66cda64),
+  and isunordered of two numbers (f4b, 0), islessgreater of equal numbers (f4c, 0), an int and a float (f4d), a long double
+  NaN (f4e), a float NaN (f4h) and an infinity (f4i) fold. A binary signaling NaN (`__builtin_nans`, `__builtin_nansf`,
+  `__builtin_nansl` of a tag real_nan reads: `:snan-const`) compares as any NaN (`binary`): fold_const_builtin_nan makes it a
+  REAL_CST, and with HONOR_SNANS off by default (no -fsignaling-nans) neither fold_relational_const nor match.pd tells it from
+  a quiet one, so `==` is 0 and `!=` 1 (constants), and an ordered comparison folds false at the condition's jump alone (`:cfv`,
+  c10's rule; data/885q n08 `__builtin_nans ("") < 1.0`, 108, n09, 109, and n10 `== 1.0`, 110; 884-run's rows); it has no
+  value elsewhere (`:v` nil). Its family 7 (decision 86, gcc 15.2's answers data/885z; 884-run's rows): as a condition it is
+  true (cfold's `:snan-const`, `if (__builtin_nans (""))`, f5i, 10; clang keeps `nowhere`), and a negated one is one too, its
+  comparisons folded alike (`-__builtin_nans ("") == 1.0`, f5n, 15, clang too); built on these and not yet answered (885z):
+  `if (-__builtin_nans (""))` is true (f7a). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nans ("") == 1.0)` is 1
+  (f5h; 0 before), and `>=` (f5f), long double's `!=` (f5g) and a tag `"1"` (f5l) fold. An imaginary
+  constant is built from its part's exact value (a long double's `1e-400Li`, which item 327 folded true, was built from its
+  double, 0, so that its run reached the dead arm, 139: 884-run's x2, gcc 91). **Item 359's round A** (decision 86, gcc 15.2's answers data/885q; 884-run's
+  rows): `==` and `!=` of two complex constants fold part by part, as fold-const.cc's fold_relational_const folds two
+  COMPLEX_CSTs (`complex-eq-val`): each part's comparison a real or integer constant's (a NaN part unordered: `==` 0, `!=` 1),
+  `==` true when both parts' are, `!=` when either is, a real operand converted to the complex type first, its imaginary part 0
+  (p05 `1.0i == 1.0i`, 135; p06 `1.0i != 2.0i`, 136; p07 `(_Complex double) 2.0 == 2.0`, 137). `__builtin_nan`, `__builtin_nanf`
+  and `__builtin_nanl` of any tag real.cc's real_nan reads (`nan-tag?`: blanks, a sign, ignored, and digits of base 16 after
+  `0x`, 8 after another `0`, else 10, to the string's end) are constants, the quiet NaN, as fold-const-call.cc's
+  fold_const_builtin_nan folds them (p01 `if (__builtin_nan ("1"))`, 131; p02 `__builtin_nan ("1") == __builtin_nan ("1")`,
+  132; p03 `if (__builtin_nan ("0x8"))`, 133; clang keeps `nowhere` on p01 and p03); not "x" (p04, a call of nan, as gcc's).
+  Its family 7 (decision 86, gcc's and clang's answer data/885z x3: `double d = __builtin_nan ("1");`'s low byte 1; 884-run's
+  row): a double's payload is kept, real_nan's number in the significand's low bits under the quiet bit (`nan-payload`:
+  0x7ff8000000000001); a tag with a sign or a number from 2^51 up, and `__builtin_nanf`'s and `__builtin_nanl`'s payloads,
+  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
+  before), `" -017"` (f5b) and `__builtin_nanf ("7") != __builtin_nanf ("7")` (f5d) fold, `"08"` (f5c) does not. The comparison is a constant
+  (`:v`) only when every part of both operands is a constant. Its family 7 (decision 86, gcc 15.2's answer data/885z f1d,
+  `double d = 1.0; ... if (d + 1.0i == 2.0i)`, 5; clang keeps `nowhere`; 884-run's row): where a part is none (a part
+  const_binop declined, or one read from an object), a part whose comparison is a constant that decides (`==` 0, `!=` 1)
+  decides the whole as a condition, as fold_binary compares two COMPLEX_EXPRs or COMPLEX_CSTs part by part, the other parts
+  dropped or their side effects kept (`complex-eq-pv`, `:pv`, read by cfold alone; built on it and not yet answered, 885z:
+  `d + 1.0i != 2.0i`, f7h; `__builtin_constant_p` of it stays 0, f7b). The constant one: built on the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p (1.0i == 1.0i)` is 1
+  (2 before), and a NaN part's `==` (f1b), an integer complex `==` (f1c), `0.1fi == 0.1i` (f1f, false), a real `!=` a complex
+  (f1g) and long double complex `==` (f1h) fold. `?:` of a complex type whose condition is a constant has the parts of the
+  operand it chooses (`:cv`), converted to the result's part type, a real operand's imaginary part 0, as c_fully_fold's
+  fold_ternary takes that operand (p08 `if (1 ? 1.0i : 0.0i)`, 138; p09 `if (0 ? 1.0i : 0.0i)`, 139; clang keeps `nowhere`);
+  a part the operand has none of is none (cfold judges part by part). Built on the rule and not yet answered (the VM's probes
+  885z): `__builtin_constant_p (1 ? 1.0i : 0.0i)` is 1 (2 before), and `1 ? d + 1.0i : 0.0i` (f2b, by its imaginary 1.0), a
+  real operand beside a complex one (f2c), `__imag__` of one (f2d), mixed complex types (f2e), `==` of one (f2f) and a complex
+  int one (f2h) fold. GNU's `?:` of two complex operands is still not built (`GNU ?: of a non-integer`, f2g, as before). An
+  integer complex quotient folds by const_binop's wide algorithm (C's flag_complex_method is 2, c-opts.cc), each step a
+  TRUNC_DIV_EXPR, MULT_EXPR, PLUS_EXPR or MINUS_EXPR in the part type: when |c| < |d|, ratio = c / d, div = d + c ratio, and
+  ((a ratio + b) / div) + ((b ratio - a) / div)i, else ratio = d / c, div = c + d ratio, and ((b ratio + a) / div) + ((b - a
+  ratio) / div)i; a step's division by 0 folds none (p10 `(4 + 2i) / (1 + 1i)` is 3 - i, 140; clang keeps `nowhere`). Built on
+  the rule and not yet answered (the VM's probes 885z): `__builtin_constant_p` of it is 1 (f3d; 2 before), and `(1 + 1i) / (1 +
+  3i)` (f3b, 0), `4 / (1 + 1i)` (f3e), an unsigned one (f3f) and `(-1 - 1i) / (-3 + 5i)` (f3g, 0) fold. gcc 15.2's answers
+  data/885z settle the round's open rows as ci builds them: `__builtin_constant_p` of `1.0i == 1.0i` (f1a), of `1 ? 1.0i :
+  0.0i` (f2a) and of `(4 + 2i) / (1 + 1i)` (f3d) is 1, of `__builtin_nans ("") == 1.0` 1 (f5h, 9), and `case __builtin_isless
+  (1.0, 2.0):` is a case of 1 with no diagnostic (f4j, 11); clang gives the same five.
+- **Code no path reaches**: after `return`, `goto`, `break`, `continue`, a loop that has no exit (its condition folds true and no
+  `break` of its own is reached), a `switch` or an `if`/`else` that never completes, a statement expression that does not
+  complete, and a call of a function that does not return: abort, exit and `_Exit` by their names (gcc's builtins; x07), `_exit`
+  too in a GNU mode (x08: builtins.def's DEF_EXT_LIB_BUILTIN), `__builtin_unreachable`, `__builtin_trap`, any other by
+  `_Noreturn` or `noreturn`. A label is reached by falling into it, by a `goto` of reached code (u16's label, reached only from
+  itself, is not; s20's, inside `if (0)`, is), by its address taken or a nested function's `goto`; an `asm goto` makes every label
+  reached.
+- **A statement without side effects** (queue 884, after-tag 253): gcc's gimplifier throws away an expression statement whose
+  expression has none, and what it names: a function designator, its address, either cast to void (e253, f253, g253:
+  `nowhere;`, `&nowhere;`, `(void) nowhere;`), wherever control stands; since queue 885 (gcc's answers y01 to y06) an object's
+  name neither volatile nor atomic (`ug;`, `(void) ug;`: gimplify_expr drops a declaration at statement level), the address of
+  a name or of a member of one (`&ug;`), `*f` of a function, a comma whose operands are each such a statement (`(und, 0);`:
+  gimplify_compound_expr gimplifies each as a statement) and `==` or `!=` of two operands that load nothing (constants,
+  function designators, addresses: `und == 0;`, which the front end folds). Another form keeps what it names: `*p` of an object
+  pointer and an operator's object operands are loads, kept. A statement expression's value (its last statement, a block's
+  last) is no such statement. `free-statement?`. Built as before, but for one that names an object its unit does not define,
+  which is not built (`build-stmt`, queue 885: ci's run would read address 0 where gcc's object reads nothing, 884-run's
+  obj-statements).
+- **Objects** (queue 885, after-tag 296): C's link asks for an object as for a function. A reference to an object of external
+  linkage that what gcc -O0 keeps makes (`kept-obj-refs`: the kept functions' code and the objects' initializers; one in dead
+  code is `::dead`'s, its `[:o L]` in the candidate's `:unreached`) and that neither the program nor musl defines refuses the
+  link, as gcc's `undefined reference` (r19: `extern int ug; ... return ug;`). Not one a declaration of its unit makes weak
+  (`weak-names`, a block's declaration too: gcc's link leaves it at address 0, as ci's), a tentative definition (a definition),
+  an `extern` array of unknown size the program defines, nor musl's objects (errno is a function's, environ, stdin and optind
+  musl's own). doc/core/SPEC.md §13.12's runtime rule (`check-unresolved`, `text-undefined-objects`).
+- **gcc -O0 keeps** (the nine): `0 * und (n)` (e09), `0 ?: und (1)` (e28), s20's label, a loop with a `break` (u09), code after a
+  conditional `abort` (u19), a `const` object's condition (s04, s09), the address of a weak object (x06), and what a plain static
+  function that dead code alone names calls (g01: gcc emits the function, queue 869). A `static inline` one is not emitted (g02,
+  g03, g04).
+- **Where gcc 15.2 drops a constant statement's dead code** (item 134, decision 86; the user, 2026-12-22: "ci folds what gcc
+  -O0 folds in constant statements (`if (0)`, `if (sizeof (int) == 8)`, a constant switch, ...)"). Not in the C front end,
+  which keeps both arms: c-typeck.cc:13112 c_finish_if_stmt builds the COND_EXPR unfolded, and gimplify.cc:5464
+  gimplify_cond_expr emits a GIMPLE_COND with both arms, a constant condition too. The front end folds only the condition
+  itself (c_fully_fold: `sizeof (int) == 8` is 0) and a switch's index (c-typeck.cc:13011, c_start_switch). gcc drops the code
+  when it builds the CFG, a pass every level runs (passes.def:41, pass_build_cfg, no gate): tree-cfg.cc:369
+  execute_build_cfg calls cleanup_tree_cfg, whose cleanup_control_flow_pre (tree-cfgcleanup.cc:892) walks the blocks from the
+  entry and folds each block's last statement (cleanup_control_flow_bb, :252):
+  - **`if` on a constant** (`if (0)`, `if (sizeof (int) == 8)`): cleanup_control_expr_graph (:129) folds the GIMPLE_COND by
+    gimple_simplify to an INTEGER_CST (:151-157), and find_taken_edge_cond_expr (tree-cfg.cc:2510) keeps one edge. The other
+    is removed (remove_edge_and_dominated_blocks, :189).
+  - **A constant `switch`**: the GIMPLE_SWITCH's index is an INTEGER_CST (:161); find_taken_edge_switch_expr (tree-cfg.cc:2540,
+    find_case_label_for_value) keeps the selected case's edge, or default's. What precedes the first label has no edge in
+    (make_gimple_switch_edges, tree-cfg.cc:1428).
+  - **Code after `unreachable ()`** (`<stddef.h>`'s `__builtin_unreachable ()`, builtins.def:1108
+    ATTR_CONST_NORETURN_NOTHROW_LEAF_COLD_LIST) and after any call that does not return: such a call ends its block
+    (tree-cfg.cc:501 gimple_call_initialize_ctrl_altering, ECF_NORETURN), and make_edges_bb (tree-cfg.cc:909) gives it no
+    fallthru edge.
+  - **`__builtin_constant_p` of a parameter** (20030330-1.c): builtins.cc:10649-10658 fold_builtin_1 gives 0 when not
+    optimizing ("To avoid link error types of regressions, return false now"), so its `if` is on a constant.
+  - **An `if (0)` body entered by a label** (medce-1.c's `case 1:`): the label's block keeps the switch's edge, and only the code
+    before it loses its one way in.
+
+  What no edge reaches is then deleted: tree-cfgcleanup.cc:988-999, "Remove all now (and previously) unreachable blocks".
+  Only then does pass_build_cgraph_edges (passes.def:45) record the calls, so a dropped call is no reference of the object.
+  ci builds the same reading from its forms (dead-forms, above). The three rows the class `:link-test` held since queue 837
+  pass: torture-execute/20030330-1.c and medce-1.c since queue 880 (3e549f8f1's records), and gcc-c23-run's c23-unreachable-1.c
+  since item 134 recorded it. Its `<stddef.h>` is Arbace's c/include/stddef.h (`#define unreachable() (__builtin_unreachable())`),
+  so the row runs on any host. The class is retired. `c.judge-test/link-134` holds each shape, the ruling's three beside them,
+  and the class's control: the same call in live code is the link's refusal by name.
+  **Not built, gcc's answers owed** (probes q01 to q14, the VM's .tmp/for-main/c134/): a switch whose index folds but is no
+  integer constant expression (`n * 0`, `n & 0`, `(n, 2)`, `!&gv`, `__builtin_constant_p (n)`, `n == n`, `live (1) * 0`).
+  c_start_switch's c_fully_fold and the gimplifier make each an INTEGER_CST, but ci's switch reads only the checker's constant
+  (its `if` reads cfold, which folds each of them). Also `__builtin_longjmp` and `__builtin_return`, which do not return
+  (builtins.def:1079 and :1096; tree-cfg.cc:902-909). ci keeps what follows each.
+- **What gcc emits of a static function** (`static-lazy`, queue 869; 884's after-tags 252 and 273): every one, called or not, but
+  one declared `inline` or `always_inline` up to its definition and made a constructor, a destructor or `used` by no declaration.
+  Of `always_inline` and `noinline` the first given counts and the other is ignored (attribs.cc's exclusions, over the
+  declarations so far, in decl-attr-items' order: b252's `noinline` then `always_inline` emits u and refuses its link, c252's
+  other order does not). A block-scope declaration of the function counts for constructor, destructor and `used`: gcc merges it
+  into the function (d273: a block's `extern void u (void) __attribute__ ((constructor));` emits the static inline u, a
+  constructor).
+- **An asm's operands** (884's after-tag 252): gcc keeps every operand of an asm it keeps, so a name in one counts (a252:
+  `"i" (u)` alone makes the static inline u emitted). The checker types every asm's operands as expressions, whatever the template
+  (item 340: gcc's c_parser_asm_operands, so a name no declaration in scope declares is "'x' undeclared", main's gcc 15.2 on
+  data/865f's n1-shim.c; a file-scope asm's too; an `asm goto`'s labels are gotos, lookup_label_for_goto's jump into a variably
+  modified identifier's scope refused, and since item 352 a label the function never defines is c-decl.cc's "label 'L' used
+  but not defined", once, at its first use, as main's gcc 15.2 on data/885p's f3, `__asm__ goto ("" : : : : missing)`, which
+  ci's checker accepted before (a plain `goto`'s undefined label is the reader's "label undefined";
+  test/c/judge/asm-names/, `c.judge-test/asm-operand-names`); since item 387 (decision (a)) a label a `__label__` of a block
+  around a nested function's definition declares is its enclosing function's, a nonlocal goto that lookup_label_for_goto returns
+  at once, as main's gcc 15.2 on data/k2c's g1 (it runs, 4 0); and the builder builds an
+  empty template's for their references (`asm-refs!`); what an operand of an asm with an output evaluates is lower-asm's, as before. An asm
+  lower-asm leaves (one with no output, `volatile` or not) evaluates its inputs that have a side effect (`effects?`: a call, an
+  assignment, an increment, a volatile read, ...), in order, as gcc's gimplify_asm_expr does (queue 885, after-tag 295: r17's
+  `__asm__ ("" :: "r" (f ()))` calls f, gcc 15.2 and clang 23 give 5, ci gave 0; test/c/judge/asm-inputs/, `c.judge-test/asm-input-operands`).
+  An `asm goto` is out of eval (§14), refused as before. **Ruled by the user (2026-12-21, on the non-author review's F1:
+  "inputs as gcc, outputs refused")**: an input's side effect is evaluated, in order, as gcc does (this line's rule above,
+  which stays), and an output's side effect outside lower-asm's grammar is refused. The second lands with the merge of K2,
+  whose `empty-asm?` refuses an asm whose operands have an effect (777's M2, "inline assembly (SPEC §14)"): the K2 line has
+  narrowed its `asm-effects?` to the outputs (37575845e), so after the merge an input's effect makes no refusal and an output's
+  does. The review's s2, `__asm__ ("" : "+r" (a[(int) f ()]))` (gcc 15.2 and clang 23 give 1, f called), is refused once K2
+  merges; on this line alone it stays as it is, a barrier whose output's call is never made (ci 0, item 321).
+- **The roundeven builtins** (884's after-tag 253): gcc folds `__builtin_roundeven`, `roundevenf` and `roundevenl` of a constant
+  (as a condition folds: not a `const` object's value; ties to even, h253), else it calls the library's function of that name,
+  which musl 1.2.6 lacks: ci calls the function the unit defines or declares under the name, its own static one included (i253:
+  gcc's call binds to it), else the name, which C's link then refuses as gcc's does (`roundeven-fold`, `builtin-calls`). The
+  plain names are gcc's builtins too, in C23 and the GNU modes (builtins.def's DEF_C23_BUILTIN; not -std=c17 and before, nor
+  `-fno-builtin`): a call of `roundeven` of a constant, a function of that name and type the unit declares with external
+  linkage, is folded alike (queue 885, gcc's answer r12: 2; at c17 gcc's link refuses `roundeven`, as ci's), and so is one the
+  unit defines, before the call or after it (gcc's 2; clang's 12, its definition called): roundeven as gcc, the user's decision
+  98 (2026-12-21), §7.9. **Item 377** (decision 86, gcc 15.2's answer data/885v v63, 43; 884-run's row): an argument with a side
+  effect whose value the checker gives is built for its effect before the folded constant, as gcc gimplifies the argument
+  (`__imag__ (side () + 2.5i)`: side () called, then the call of 2.5 folded to 2.0, gimplify_call_expr's fold_call_expr);
+  `roundeven-fold` built the constant alone and dropped the call until this round (42). **The unfold round** (decision 86, gcc
+  15.2's answer data/885w v82): such an argument converted to the parameter's type with a change of mode is not folded
+  (`converted-effect?`, item 377's round above): `__builtin_roundevenl (__imag__ (side () + 2.5i))` calls roundevenl.
+
+These are gcc's answers now, no longer open: queue 884's shapes beside each rule (data/884, the main host's runs of 2026-12-21:
+dead/ y01 to y19 at -std=gnu23 and -std=c23, run/ r01 to r19) are in the tables, and ci gives gcc's answer on every one (queue
+885: y04 to y09, y15 and y19 were kept, y01 to y03 not asked, r12, r17 and r19 differed). y14 (`_exit (0); und (1);`) is dropped
+at gnu23 and kept at c23, where `_exit` is no builtin, by gcc and ci alike; y17 (`({ und; })`'s value) is kept. The shapes queue
+885 adds beside its rules (884-run's other twenty rows) are gcc's answers too (data/885, the main host's runs of 2026-12-21),
+and ci's on every one: the two that define roundeven since queue 891 (decision 98, §7.9; ci gave clang's 12 before). Anything the walk
+does not expect leaves the function's references as they were (every one counts). Queue 884 follows gcc where 880's choices said otherwise: 880 folded only the
+address of what the unit defines (x05 and x11 fold too) and only `n && 0` after simple operands (x01, x03 and x09 fold after a
+call or a volatile object).
+
+**clang 23's column, recorded and never followed** (data/880/clang-23-amd64.tsv, test/c/judge/dead-code/clang-23-amd64.tsv; the
+main host's clang 23.1.5, 2026-12-20, the same command): ci follows gcc's column. Of the 92, clang -O0 keeps 25 and gcc -O0 8;
+they differ on 23:
+
+| kept by clang -O0 only (20) | kept by gcc -O0 only (3) |
+| --- | --- |
+| e07, e08, e18, e19, e20, e21, e22, e24, s06, s10, s12, s16, s17, s18, s21, s22, s24, s25, u12, u17 | g01, s04, s09 |
+
+Of x01 to x12 clang -O0 keeps x01 to x04 and x09 to x12 besides x06 (gcc: x06 alone). Of the nine of 869-left, clang 23
+differs from gcc on four: it emits neither b252's nor d273's u, and it neither folds h253 nor binds i253's call to the unit's
+static roundeven (both leave `roundeven` undefined). Of 884's y01 to y19 clang -O0 keeps y08 to y13, y17 and y19 at gnu23
+(gcc: y17 alone), and y14 too at c23 (gcc: y14 and y17; test/c/judge/dead-code/c23-amd64.tsv). Of 884's r01 to r19 it differs
+from gcc on twelve (test/c/judge/884-run/answers.tsv): it links r01 to r03 (status 0) and runs r05 with 0 (no `nowhere`, no
+constructor), folds no roundeven (r06, r09 to r12 refused by `roundeven`), and refuses r15, r16 and r18 (errors). Of queue
+885's twenty it differs on five: it keeps y-shapes-run's `und`, folds no plain roundeven (roundeven-plain-spellings), calls
+the unit's own roundeven (roundeven-plain-defined and -after, 12), and does not emit obj-static-fn's uncalled static function (0).
+Of queue 891's four it differs on one: it refuses roundeven-plain-defined-oldstyle at gnu23 (an old-style definition; gcc 12).
+
 ### 7.9 Builtins and GNU expression forms
+
+**A program that defines roundeven: roundeven as gcc** (ruled by the user, decision 98, 2026-12-21; queue 885's second round,
+queue 891 (a)). gcc 15.2 folds a call of `roundeven` of a constant even when the unit defines the function, before the call or
+after it: the declaration matches the builtin's, and the call is folded as `__builtin_roundeven`'s (main's runs,
+data/885/answers-amd64.txt, 2026-12-21: roundeven-plain-defined.c and roundeven-plain-defined-after.c, both 2). clang 23 calls
+the definition (12 and 12), recorded beside gcc's. The name is reserved (C23 7.1.3: an identifier of the library with external
+linkage), so the program's behaviour is undefined and either answer conforms; the user ruled for gcc's, and ci gives 2 for both
+(`call-node`: the plain name's fold no longer asks that the unit not define it; it gave clang's 12 until queue 891). gcc's
+c-decl.cc says why: merge_decls keeps a redeclared builtin built in, a prototyped definition too ("If redeclaring a builtin
+function, it stays built in"). What still calls the unit's definition, as in gcc (gcc's source read, and gcc's answers, 12 on
+each: the main host's runs, data/891a/answers-amd64.txt; clang 23 gives 12 on the first three and refuses the old-style
+definition at gnu23, C23 having removed them):
+- an argument that is no constant (`roundeven-fold`: a volatile one, roundeven-plain-defined-volatile.c, 12): gcc -O0 calls the
+  builtin's library name, which is the unit's function;
+- `-fno-builtin` (roundeven-plain-defined.c at `-std=gnu23 -fno-builtin`, 12): no plain builtin is declared (builtins.def's
+  DEF_C23_BUILTIN's plain name, which c-family/c-common.cc's def_builtin_1 declares only under `!flag_no_builtin`);
+- a static definition (roundeven-plain-defined-static.c, 12) and an old-style definition no prototype precedes
+  (roundeven-plain-defined-oldstyle.c, 12): diagnose_mismatched_decls discards the builtin ("If you declare a built-in function
+  name as static, or define the built-in with an old-style definition ... the built-in definition is overridden"); ci asks for
+  external linkage and a prototype (the entry's `:proto`).
+
+As before, the plain names are no builtins in ISO C before C23 (-std=c17 and earlier), and a call of a function whose type is
+not the builtin's is not folded.
+`c.judge-test/link-884-run` requires ci = gcc on the two rows and counts them, the rows decision 98 moved.
 
 `__builtin_*` functions are callees: `(__builtin_expect x 1)`, `(__builtin_memcpy d s n)`. The checker
 knows gcc's builtins the corpora and musl's headers use (122 distinct in c-torture/execute, 13 in musl
@@ -940,8 +1592,218 @@ knows gcc's builtins the corpora and musl's headers use (122 distinct in c-tortu
 | `__builtin_bit_cast(T, e)` | `(bit-cast T e)` |
 
 `va_start`, `va_end`, `va_copy` and C23's one-argument `va_start` (`__builtin_c23_va_start`) are calls
-of their builtins. The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
-musl's); a builtin outside it is a class `builtin` (deferred).
+of their builtins. `__builtin_va_copy (d, s)` is never `d = s`, which cc's prelude makes of it and gcc refuses, `va_list` being an
+array.
+
+**`va_list` is x86-64's array** (after-tag 276, 879's review 4). The checker's `__builtin_va_list` is gcc's x86-64 type
+(i386.cc's `ix86_build_builtin_va_list_64`), `struct __va_list_tag { unsigned int gp_offset; unsigned int fp_offset; void
+*overflow_arg_area; void *reg_save_area; }[1]`, in place of cc's prelude typedef `void *__builtin_va_list` (repr/c's text and the
+forms it reads are unchanged: `check-unit` puts the type in place of that one builtin typedef, `va-list-forms`). So, as gcc:
+`sizeof (va_list)` is 24 and its alignment 8; a `va_list` parameter is adjusted to `struct __va_list_tag *` and a `va_list` object
+decays to it (`_Generic` on a `va_list` object sees the pointer); `&ap` is a `va_list *`, and a function given `ap` works on the
+caller's `va_list`, not on a copy. The builtins take the operand's decayed value, the tag's address A:
+- `va_start (ap, …)` (and C23's one-argument form) stores gp_offset 48 and fp_offset 176 at A (every register used up: SysV's
+  overflow path, which is what ci's cursor is) and the frame's first variadic slot at A+8, overflow_arg_area (the node `vastart`);
+  reg_save_area is left as it was (no path reads it once gp_offset is 48 and fp_offset 176);
+- `va_arg (ap, T)` reads the slot at the cursor at A+8 and advances it (the node `vaarg`, a slot of 8 bytes or the type's size
+  rounded to 8, as before);
+- `va_copy (d, s)` copies the 24 bytes of s's tag to d's, so `va_copy` into a `va_list` parameter writes the caller's `va_list`
+  (data/879/review/va4.c: gcc 0, ci 139 before the model, 0 since; gcc's va-arg-14.c, `va_copy (param, local)`, stays a pass);
+- `va_end (ap)` evaluates its operand.
+
+The nodes are those of the cursor model with their address operand moved to A+8, so cirun and AOT (cf2g) are unchanged. musl's
+`va_list` is the same type (its `<stdarg.h>`: `__builtin_va_list`), so its `vfprintf`'s `va_copy (ap2, ap)` and `printf_core (…,
+&ap2, …)` take the array and its address as under gcc. Where ci's layout cannot be gcc's it is not: the variadic arguments are
+not in registers (no reg_save_area of ci's), so a program that reads gp_offset or reg_save_area itself sees ci's values above,
+not gcc's (one that compares them is undefined anyway). **Ruled as built** by the user, 2026-12-22 (after-tag 427): ci keeps its own values inside gcc's layout
+(gp_offset 48 and fp_offset 176 after `va_start`, reg_save_area unwritten, the cursor in overflow_arg_area), and the checker
+supplies the type over the prelude's unchanged text, so repr/c's reader key and forms do not move. The crops whose lowered C runs on ci held ci's `va_list` as the cursor:
+LLVM's lowering for llvmi (arbace.cpp.lower's `*ci*`) wrote its own `va_start` (a `void *` cursor copied into the IR's SysV
+`va_list`) and passed a `va_list` to libc's v* functions as its overflow_arg_area; C++'s (cppi) read clang's inline va_arg
+fields through `cx$va_f0` .. `cx$va_f3` defined onto that cursor. Both now take ci's `va_list` as the IR's own SysV `va_list`:
+llvmi lowers `llvm.va_start`, `va_end` and `va_copy` to the builtins and passes a `va_list` as its address, as for gcc, and
+cppi's macros are the fields' addresses, as for gcc. cc's checker types `va_list` as `void *`, so the annotations of a file
+whose items print a `va_list`'s type differ from cc's there: the class `cc-va-list` (`bin/ci annotations`).
+
+`__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
+musl's); a builtin outside it is a class `builtin` (deferred): since queue 854 (after-tag 151) the builder refuses a call of a
+`__builtin_` name it has no implementation of by name, before the program runs (`refused builtin: the builtin NAME (not
+implemented by ci)`, the records' class `missing-builtin`), where cirun faulted on the undefined function at its first call
+(and a program that never made the call passed). gcc's sign builtins of the `_FloatN` and decimal types are built since
+then: `__builtin_copysignf128` and `__builtin_signbitd32`, `signbitd64`, `signbitd128` inline as the wide
+fabs and signbit below (the operand converted to the builtin's type, the sign bit copied or read in its frame temporary),
+`__builtin_fabsf32`, `fabsf64` and `fabsf32x` the library's `fabsf` and `fabs`, each with gcc's prototype in the checker.
+test/c/run/builtin-sign-names.c checks them; the judge test `unknown-builtin-is-refused` the refusal.
+
+**Where the refusal is made** (854's fix round, its review's F0 and F2). Not at the call: the builder records each call of an
+unimplemented `__builtin_` name in the item that makes it (`[:b NAME]` beside the item's references; the fragments' format 2), and
+the link (`link-text` and `build-program-direct` alike, `unimplemented-builtin`) refuses the program by the first such name,
+`refused builtin: CALLER: the builtin NAME (not implemented by ci)`, only when (1) the caller counts: a function of external
+linkage, an object's initializer, or a static function or an inline definition those reach by a call, an address taken or an
+alias; and (2) the link defines no function of that name. A static function nothing reaches does not count because no run can get
+to its call, not because gcc drops it: gcc -O0 emits it unless it is `inline`, `always_inline` or nested (gcc 15.2,
+gcc/cgraphunit.cc:488-501), and gcc's link would then refuse the program, which ci runs. An inline definition gcc emits no body of
+(C99's without `extern`, `gnu_inline`'s and gnu89's `extern inline`; `inline-only`, gcc/c/c-decl.cc's merge_decls) is taken the
+same way; a nested function's calls are its parent's, called or not. The exception on the other side (after-tag 134): a call in
+code that a constant condition or a return leaves dead in a function that counts is refused, where gcc -O0 drops it. As for (2): a
+program's own `__builtin_X` (test/rust/runtime/ci/builtins.c's `__builtin_powi`, `__builtin_ldexpl`, which arbace.cpp.lower's C
+calls) is the call's function, and so is a static one its own unit defines (a header's fallback under `#if !__has_builtin`). A
+library builtin whose function musl 1.2.6 defines and whose prototype the checker has (repr/c's parser prelude,
+`math-builtin-fns`, `sign-builtin-fns`) is musl's call, as gcc -O0 makes it (`builtin-aliases`: the lowering's f and l math names,
+`frexpf`, `ldexpl`, `powl`, and the review's 42 musl-defined names but `siglongjmp`, which has no prototype, and `dprintf`,
+`vdprintf`, `reallocarray` and `strcasestr`, which are no builtins of gcc's). `__builtin_roundeven`, `roundevenf` and
+`roundevenl` (`builtin-calls`, prototypes in `math-builtin-fns`) are no builtins ci implements either: gcc folds one of a constant
+and else calls the library's function of the name, which musl lacks, so ci folds it as gcc does and else calls the function of
+that name, the unit's own static one first, and C's link refuses an undefined one by name (queue 884, §7.8).
+`__builtin_fabsf128`, `fabsf64x` and `fabsd32/64/128/64x` convert their operand to the builtin's type, as `copysignf128` does.
+`__has_builtin` agrees with the builder:
+c/target/has.tsv is gcc 15.2's answers (gcc's `names_builtin_p`, gcc/c/c-decl.cc: 1 for every builtin function gcc declares), so
+the builder builds the builtins that answer 1: `__builtin_extract_return_addr` and `__builtin_frob_return_addr` (the address
+unchanged, x86-64), `__builtin_ia32_pause` (no effect), `__builtin_return` (the function returns the value its `__builtin_apply`
+block holds, its own return type's class), `__builtin_LINE` (the call's presumed line, as `__LINE__`'s: a main-file call's line under the read's `:line-map`, §10.3, item 415; gcc's and clang's "100 100" for data/c406's run/builtin-line.c),
+`__builtin__Exit` (musl's `_Exit`), `__builtin_complex` (the complex value of its parts). One is not: `__builtin_has_attribute`
+(gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. A name has.tsv does not hold
+answers 0 (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
+Since queue 870 (after-tag 202) every library builtin has its prototype (`lib-builtin-fns`: gcc 15.2's builtin-types.def,
+checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so their result was an `int` (`__builtin_strnlen`,
+`fwrite`, `index`, `mempcpy`, `strdup`, `atol` and the like) and their arguments were not converted (`__builtin__exit (3.9)`);
+test/c/run/builtin-lib-types.c. `__builtin_printf_unlocked` and `__builtin_fprintf_unlocked` call the program's own function;
+musl defines neither, so a program without one is refused by name, as gcc's link refuses it (`builtin-unlocked`).
+The control (item 202, the VM's c282, as queue 854's review asked the 78 names of its fix round by script):
+`c.judge-test/builtin-alias-prototypes` spells each prototype the checker has for a name of `builtin-aliases` (but
+`builtin-unlocked`'s two) in C, the prelude's first as `call` looks it up, and asserts it compatible with `&NAME` as musl
+1.2.6's headers declare it, in one unit under the C target's headers: 261 of the 273 are, and two classes stand, each named.
+Nine take a `FILE *` the prelude and `lib-builtin-fns` spell `void *` (`fprintf`, `fputc`, `fputs`, `fputs_unlocked`, `fscanf`,
+`fwrite`, `putc`, `vfprintf`, `vfscanf`; gcc's builtin-types.def has `fileptr_type_node` for it), and `nan`, `nanf` and `nanl`
+take a `char *` where gcc 15.2 (builtins.def:580-582, `BT_FN_DOUBLE_CONST_STRING`) and musl take a `const char *`. The prelude is
+cc's Builtin, which the annotation check's reference (tools/ccdump) reads too, and no diagnostic of ci's tells the two apart
+(ci gives none for a discarded `const`), so it stays as it is, a `const char *` in the checker's own tables over the prelude's to
+come once ci diagnoses a discarded qualifier: **ruled as built** by the user, 2026-12-22. Before queue 870 the control failed on its 29
+names (no prototype).
+
+**Constructors and destructors** (queue 870, after-tag 201). The functions a `constructor` or `destructor` attribute
+names run as gcc 15.2 -O0's do on x86-64 with musl. The link (`link-text` and `build-program-direct` alike,
+`cdtor-arrays!`) makes the program's `.init_array` and `.fini_array` as two objects under the names of their bounds
+(`__init_array_start`, `__init_array_end`, and fini's), and musl's own code runs them: `libc_start_init` first to last
+before `main`, `libc_exit_fini` last to first when `exit` runs, after the `atexit` functions and before stdio's flush;
+`_exit` and `abort` run none. A program of neither is the text it was. The arrays' order: by priority, the default
+(65535, what an attribute without one has) last, as ld sorts gcc's `.init_array.PPPPP` (varasm.cc:8877); then the units
+in link order (gcc's program of two units, linked both ways, the main host, 2026-12-20: within each priority the
+constructors follow the link order and the destructors reverse it); then the order gcc -O0 writes the unit's functions
+in (final.cc:4290; cgraphunit.cc's `output_in_order`), which is that of their definitions, but for a function whose
+first declaration gives a priority: its place is that declaration's (tree.cc:5957 makes its node there), and one a
+declaration puts in a section, likewise. A redeclaration adds the attribute (c/c-decl.cc:2901), after the definition
+too, but a priority it gives is lost and the default's (c-decl.cc:3199 drops the node that held it). An entry is the
+symbol: a weak definition another unit's overrides keeps its entry, which then calls the other. An inline definition gcc
+emits no body of is no constructor. A priority that is no integer constant from 0 to 65535 is gcc's error, a bare
+identifier too (`constructor (E)`; `((E))` is the constant). The checker keeps the attributes over a function's
+declarations (`note-fn-decl!`, `cdtors-key`), a fragment holds the unit's (`:cdtors`; the fragments' format 3), and a
+constructor counts as called for the unimplemented builtins above. A program linked without musl (no start code) is
+refused, class `no-libc`. arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` by a `_init` of
+their own, before the array. test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
+`cdtor-arrays-over-units`. gcc's run of ctor-dtor-order.c on the main host (2026-12-20) gives the same trace, the
+order's two quirks with it.
+
+**A nested function's constructor or destructor attribute** (queue 870's correction; gcc 15.2's runs, -std=gnu23 -O0,
+the main host, 2026-12-20). ci ignored it, on a wrong reading of handle_constructor_attribute, which tests
+`decl_function_context (decl) == 0` (c-family/c-attribs.cc:2285): the attributes are applied before the declaration has
+its context, so the test passes for a nested function too. With the default priority (none given, or 65535) gcc emits
+the function and its entry with the enclosing function, whether anything calls it or the enclosing function or not, but
+for an enclosing static inline function nothing reaches. With another priority gcc emits nothing of it, so it doesn't
+run, and a call makes gcc's link fail: the priority makes the function's symbol table node (tree.cc:5957) while it has
+no context, so the node is on no parent's list (maybe_record_nested_function, tree-nested.cc:129), and the definition's
+own cgraph_node::get_create (c/c-decl.cc:11547) finds it made. ci emits nothing of it either and refuses a reference to
+it by name, class `by-design`. Read from that source, not run: a `section` attribute beside the constructor's does the
+same, a priority only a later declaration gives is the default's, and a nested function's place in the order is its
+definition's end, before its enclosing function's. ci's test of what reaches a static inline function is by name, so one
+named only under `sizeof` counts. The call sets no static chain, so
+in a nested function a name whose value is discarded (`(void) v;`) is not read, as gcc emits nothing for it.
+test/c/run/ctor-nested.c (gcc's runs, case by case) and judge_test's `nested-constructors`.
+
+**The cleanup attribute** (queue 870, after-tag 201; doc/extend.texi:7216 of gcc 15.2). `cleanup (f)` on an automatic variable
+calls `f (&v)` when `v`'s scope is left. What follows the declaration in its block is the region (c/c-typeck.cc:13480 puts it
+in a TRY_FINALLY), so several variables' handlers run the last defined first, and a declaration's own initializer isn't in its
+region. The checker checks the call where the declaration ends (`cleanup!`: the argument is an identifier without parentheses
+that names a function in scope there; c-family/c-attribs.cc:5950, c/c-decl.cc:6127) and keeps it in the declarator's record;
+the builder puts it on every way out (`*cleanups*`, `in-regions`): the region's end; `break` and `continue`, out to the loop's
+or the switch's own scope; a `goto`, for the regions its label isn't in (`cleanup-regions`), so one back over the declaration
+runs the handler and one within the region doesn't; `return`, whose value is computed, converted and held first, an aggregate's
+too (gimplify.cc:1863). A `for`'s own variable is left once, after the loop; a statement expression's value is held before its
+handlers run (c-typeck.cc:13417); a handler runs before its scope's VLAs are released. None runs for a computed or a non-local
+goto (tree-eh.cc:626), `longjmp` or `exit`. The attribute is ignored, gcc's warning, on a static or file-scope variable, a
+parameter, a typedef and a field. A block's `extern` declaration runs the handler, with the object's address and on its value at
+the block's end, when no definition of the object, a tentative one (`int gl;`) included, precedes the declaration in the unit,
+and runs none when one does (queue 880, item 272; ci follows gcc, C's reference, test/c/ref-gcc15.edn; its argument is checked
+either way). gcc 15.2's statuses and clang 23.1.5's, test/c/judge/extern-cleanup/ (main's runs of 2026-12-20; the fixtures of
+`c.judge-test/extern-cleanup`):
+
+| program | the case | gcc 15.2 | clang 23.1.5 |
+|---|---|---|---|
+| c1-later.c | the definition after | 5 | 0 |
+| c2-before.c | the definition before (870's program g's shape) | 0 | 0 |
+| c3-tentative.c | a tentative definition before, the definition after | 0 | 0 |
+| c4-declared.c | an `extern` declaration before, the definition after | 5 | 0 |
+| c5-both.c | a block before the definition and one after (a*10 + n) | 55 | 0 |
+| c6-changed.c | the value changed in the block (7) | 7 | 0 |
+| c7-tentative-only.c | a tentative definition only, after (9) | 9 | 0 |
+| extern-cleanup.c | queue 879's program, the definition after | 5 | 0 |
+| g-extern-local.c | 870's program g, the definition before | 0 | 0 |
+
+clang never runs the handler. The checker notes each file-scope object defined so far (`:obj-defined`), and `cleanup!` keeps
+no call for a block's `extern` declaration of one. Of several on one variable the last applied is the handler, the declarator's before the
+specifiers'. Like constructor, destructor, weak and alias, it may stand inside the declarator: GNU's syntax after a `*` next to the
+name, an array's or a function's declarator (`int *ATTR p`, `int *ATTR a[2]`, `void *ATTR f (void)`) or after a `(` is the
+declaration's (grokdeclarator, c/c-decl.cc:7235; 870's review, F1; arbace.c.check's `decl-attr-items`, the one reading of a
+declaration's attributes); `[[gnu::cleanup (f)]]` after the `*` is the type's, and ignored. No new node: eval and AOT run the same calls. A handler only the attribute names is a reference (arbace.c.musl's
+`refs`). Not ruled, read from gcc's source and owed to the oracle tier's run. A jump taken out of a statement expression runs
+the handlers at AOT; ci's eval drops the jump itself, cleanup or not, until queue 680's fix is merged: no fixture takes one,
+judge_test's `cleanup-before-a-jump-out-of-a-statement-expression` reads the nodes. test/c/run/cleanup-scope.c and
+cleanup-exit.c; judge_test's `cleanup-diagnostics`.
+
+**What §14 leaves out is refused, not ignored** (queue 870). Each row of the table was run: inline assembly with a template,
+`__bf16`, `_Float128x` and the `__sync_*` functions of an `__int128` were refused by name; an address space, the three pragmas
+above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
+an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
+redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
+row of §14 (found by the same probes, not ruled): a declaration's asm name. The `scalar_storage_order` attribute was another:
+**ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). Loud since: an
+undefined weak function's reference (the link names it; gcc gives a null address, as an object's) and `__start_SEC` and
+`__stop_SEC` (the link names them). Refused by name since
+main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
+`hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built); an object put in
+`.init_array`, `.fini_array` or `.preinit_array` (or a numbered one, `.init_array.NNNNN`) by `section` ("the attribute section
+(\".init_array\") on an object"; the start and exit code does not run what it holds), an object in a section of another name
+built as before; a block's `register` variable bound to the stack pointer (`rsp`, `esp`, `sp`, a leading `%` allowed: "a
+register variable bound to the stack pointer (rsp)"; gcc reads the register there, ci read an unset local), one bound to another
+register built as before. Refused by name since the user's ruling of 2026-12-22 (after-tag 419): GNU's `scalar_storage_order`
+attribute ("the attribute scalar_storage_order"; ci laid the scalars out in the target's order without a word: s227-sso.c,
+data/870/silent1.c's `struct BE` line, gave 8 on ci, gcc 0), on a structure's or union's definition wherever it stands (after
+the keyword, after the `}`, `[[gnu::scalar_storage_order (...)]]`) and after a typedef's declarator when the typedef's type is a
+structure or union (gcc's handler gives a TYPE_DECL's type the order). Not refused where gcc ignores it with a warning, as read
+from its source (c-family/c-attribs.cc's handle_scalar_storage_order_attribute, and c/c-parser.cc for a reference; confirmed by
+the oracle tier: gcc 15.2 on data/c419's nine programs, 2026-12-22, each 0, the ignored ones with "'scalar_storage_order' attribute
+ignored"): on an object, on a typedef of another type and on a structure's reference without its body. Either order
+is refused, `"little-endian"` too, though on x86-64 it is the target's own (gcc's `reverse` false, no effect): the ruling names
+the attribute and pr86659-2.c, which writes it. The three torture tests that use it (pr86659-1.c, pr86659-2.c, pr87623.c)
+passed only because their checks don't observe the byte order; their six rows (eval and AOT) are the class
+`scalar-storage-order` (test/c/divergences.edn, deferred). Building the order is after the tag. `_Pragma` was another
+(`_Pragma ("pack (1)")` packed nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused
+by name.
+
+**A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
+decimal `fabsd32`, `fabsd64`, `fabsd128`, `fabsd64x` of a long double (x87's 80 bits, `q80`), `_Float128` or decimal operand
+clear the operand's sign bit, and `__builtin_signbit` and `signbitl` of one read it, on every value as gcc's do (IEEE 754's
+`abs`): fabs of -0 is +0, of a NaN with its sign set that NaN with its sign clear, its payload kept; signbit of a negative NaN
+is 1. The builder holds the operand in a frame temporary (as before) and clears or reads the top bit of its sign byte there
+(q80's byte 9, binary128's and a decimal's last), on every path that reaches the inline lowering: run time, a static's
+initializer, eval and AOT alike. It was `x < 0 ? -x : x` and `x < 0 || (x == 0 && 1/x < 0)`, which kept -0's sign and a
+negative NaN's and read a negative NaN's as 0. test/c/run/fabsl-sign.c checks it. A choice, built as recommended, **not
+ruled**:
+
+> **Q840-D1. Where a wide fabs clears the sign.** (a) In the builder, a byte of the operand's frame temporary (`st` and `ld`
+> of `u8`, nodes every back end has); built. (b) A wide node of its own (`wabs`, crt's wide.ae and cf2g), its sign cleared in
+> the limbs. **Recommendation: (a)**: no new node for the back ends to keep in step, no cirun rebuild; the cost is a store
+> and a load of the operand, which held already paid.
 
 **Inline assembly** (GNU, `asm`): `(c/asm "template")` for a basic `asm`; extended `asm` is
 `(c/asm ^:volatile "template" :outputs [["=r" x]] :inputs [["r" y]] :clobbers ["memory"] :goto [:L])`,
@@ -997,6 +1859,7 @@ line (the value is 0 of type T); the printer writes the spelling back.
 |---|---|---|
 | `'a'`, `'\n'`, `'\0'`, `'\x7f'` | `\a`, `\newline`, `\u0000`, `\u007F` | `int`, the character's code |
 | `L'a'`, `L'é'`, `L'\x263A'` | `\a`, `\é`, `\☺` | `int` (`wchar_t` is `int` on the target, UTF-32): the code point; N1 for `L'a'` |
+| `L'\xffffffff'`, `L'\x80000000'`, `'\200\0\0\0'` | `-1`, `(lit int -2147483648)`, the same | `int`: the value's 32 bits (queue 874); the least one needs its `lit`, for a bare `-2147483648` is `long` (§8.1), and prints as `L'\x80000000'` |
 | `u8'a'` (C23) | `(lit unsigned-char \a)` | `unsigned char` (`char8_t`) |
 | `u'é'`, `U'é'`, `U'😀'` | `(lit unsigned-short \é)`, `(lit unsigned \é)`, `(lit unsigned 128512)` | `char16_t` (`unsigned short`), `char32_t` (`unsigned`) |
 | `'ab'`, `'é'` (two UTF-8 bytes), `'\377'`, `'\200'` | `24930`, `50089`, `-1`, `-128` | `int`: gcc's value for a multi-character or high-byte constant (6.4.4.5, implementation-defined: each byte as a `char`, signed, shifted in), N1 keeps the spelling |
@@ -1083,6 +1946,11 @@ line (the value is 0 of type T); the printer writes the spelling back.
 | `NULL` | `(conv (* void) 0)` (musl's `((void*)0)`) with the macro recorded | |
 | `__func__` | `__func__` | the implicit `static const char __func__[]` (6.4.2.2) |
 
+From C23 on the three are keywords to the reader too (queue 874), so they mean the same out of the program's own macros
+(`#define N nullptr`, `f(n, N)`), `#ifdef true` is false and `#undef true` does nothing; `#define true 5` replaces the keyword, as any.
+In `#if`, `true` is 1, `false` and `nullptr` are 0. go-whim's cc, whose grammar the reader's is, has them as macros of its prelude for 1,
+0 and `((void*)0)`; the tree dump alone still writes those, to be compared with cc's.
+
 ## 9. The preprocessing layer
 
 C's translation phases 1-4 (5.1.1.2) are the reader's: phase 4's result is the program, which the forms
@@ -1104,6 +1972,8 @@ The reader preprocesses as the reference does for the file's `:std` and `:args`:
 - **`__DATE__`, `__TIME__`, `__TIMESTAMP__`**: from one fixed epoch, the reference's runs recorded with
   the same `SOURCE_DATE_EPOCH` (CS43), so a read is reproducible.
 - `__FILE__`, `__LINE__`, `__COUNTER__`, `__BASE_FILE__`, `__INCLUDE_LEVEL__`: as the text gives them.
+- A file's last line that ends in a backslash: with a new-line after it the line is kept (gcc warns); without one the backslash is a
+  stray token, `stray '\' in program` where it is read (gcc, g++ and clang; after-tag 247).
 - `#error` (active) makes the read fail with its message; `#warning` (C23) is a read warning, recorded in
   the read's report.
 
@@ -1131,6 +2001,12 @@ of a call) is a form there:
 - `(c/pragma ...)` is read by the checker for the pragmas that change the program: `pack` (layout),
   `STDC FP_CONTRACT`, `STDC FENV_ACCESS`, `STDC CX_LIMITED_RANGE`, GCC's `weak`, `redefine_extname`,
   `visibility`; the others (`once`, `GCC diagnostic`, `GCC optimize`) are the layer's only.
+- The `_Pragma` operator (after-tag 227): one written in the main file, which the preprocessor executed, is placed by the offset
+  of its `(` as a `#pragma` line is, between items or a body's statements, its text the destringized pragma's tokens with single
+  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One the forms hold no place for (a macro's
+  expansion, whose tokens stand at the invocation; one inside a declaration or an expression) leaves no form, as before, but a
+  `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
   on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
   read (`*include-inside*`), the pragmas of a re-entered main file (`MAIN#again`, whose offsets do not tell its copies apart) are
@@ -1288,6 +2164,40 @@ the bytes before the first; the printer writes them in order (a form without `:c
 `#line` is a directive form (§9.2); positions in the forms are the file's raw positions (as Go forms'
 §10.3), so the printed directive adjusts them again in the reference.
 
+The checker's diagnostics name the presumed line, gcc's (item 406, 2026-12-22): the read carries `:line-map`
+(`arbace.repr.c/line-map`, `[[RAW N] ...]`: from the main file's raw line RAW on, its lines are N, N+1, ...). Since item 414 it
+has one source, the preprocessor's own numbering, which also gives `__LINE__` and `__FILE__` and the preprocessor's positions:
+the preprocessor numbers the lines after each `#line` and GNU linemarker it *executes* and records the number on the directive's
+layer entry (`:next`, the offset of the line after it; `:presumed`, that line's number), which `line-map` reads. `#line`
+is libcpp's do_line: its operands macro-replaced (6.10.4p5: `#line L`, L any macro, a header's, a function-like one's or a `-D`'s
+too; `#line __LINE__`, the directive's own presumed line: `#line L` with L 900, then `#line __LINE__`, number the lines 900 and
+901, gcc's and clang's answers, data/c406), a digit sequence (C23's digit separators dropped) and at most a string literal.
+A linemarker `# N "FILE" FLAGS...` is do_linemarker's (no macro replaced). The line numbered is the one after the directive's
+end, past a block comment or a splice that spans its new-line (gcc's count; clang numbers from the `#line`'s first line, one
+more after such a comment). A directive of an inactive group numbers nothing (6.10.1p6; data/c406's pp-line-inactive.c: `__LINE__`
+6 after `#if 0`'s `#line 700`, 701 before item 414), and one ci's read places no form for (between an initializer's elements,
+inside an expression) numbers the lines all the same. cc numbers every `#line` of a digit sequence as it parses the file, an
+inactive group's too, and reads no linemarker: the port still does so at parse time for a `#line` outside every conditional
+group whose operands are a digit sequence and at most a string literal (the same for every execution, so the parse's errors after
+it are presumed too), and numbers the rest when it executes them; a file with such a directive is parsed for each unit (its
+own positions), not shared (pp.ae's file-cache). A file entered twice in a unit keeps one numbering (one CFile, the last execution's
+at a directive). `arbace.c.check`'s errors of the main file and its lexical pedwarns (`arbace.repr.c.pedantic`'s notes, in the
+read's errors too) apply it; the forms' `:line`, the `__extension__` lines and the annotations' lines stay raw; the builder's
+`__builtin_LINE` applies it to a main-file call (§7.9, item 415). Not read: a header's own `#line` (a unit's errors are `FILE:LINE`, raw). C++'s read (repr/cpp) shares the
+preprocessor and its numbering. In the checker's `-pedantic-errors` mode each linemarker the main file executes is also
+libcpp's pedwarn at its own line, "style of line directive is a GCC extension" (item 416, gcc's and clang's answers data/c406;
+`arbace.repr.c`'s linemarker-notes, among the lexical notes; clang says "this style of line directive is a GNU extension",
+recorded, not followed). **Ruled as built** by the user, 2026-12-22: the new message takes gcc's words, since the checker had none; the
+'0o' pedwarn keeps the checker's "'0o' prefixed constants are a C2Y feature" where gcc 15.2 adds "or GCC extension" (its line
+agrees), as dg-wording.edn's rule keeps the checker's wording. c.judge-test `line-directive-presumed`
+(test/c/judge/line-directive/'s rows).
+**Ruled as built** by the user, 2026-12-22: a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes
+`FILE:LINE:`), the form every judge of ci's reads as the main file's.
+
+A raw string literal (gnu99's and later GNU modes') is read as the file's characters, but a CRLF line end in it is one new-line,
+as libcpp and clang read the file (after-tag 267; arbace.repr.c.lex's `raw-string`, C++'s too): its value, its length and the
+print hold no `\r` of a line end. Its lines are no directives, and a `c/define`'s text holds one whole.
+
 ### 10.4 Comments
 
 `:lines` writes every comment as a `;` comment of the forms text at its C line (`;;` on a line of its
@@ -1310,6 +2220,16 @@ doc comments: no comment becomes a doc string. `:full` keeps them as data (§10.
 
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
 
+gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
+(`arbace.c.dg`) and the annotations' (`arbace.repr.c.annot/port-dump`) pass the file's `-pedantic-errors`, with the lexical
+notes. ci's run path (`arbace.c.run/check-read`: `bin/ci check`, `run`, the link's judges) passes neither, so no pedwarn is an
+error there whatever the options say (item 405, 2026-12-22: a `const char *` passed to a `char *` parameter is the dg judge's
+error at gcc's line, `passing argument 1 discards qualifier from pointer target type`, and ci's run accepts it under
+`-pedantic-errors`; c.judge-test `discarded-qualifier-pedantic`). **What the run path's mode would need (open, not built):**
+check-read passing the file's `:pedantic` and the read's `:notes` and `:ext-lines`; a census of every record read with a
+`-pedantic*` option (the gcc.dg files at their dg-options), each new refusal gcc's; and the user's word on the wording, since
+the checker keeps its own (test/c/dg-wording.edn's `:qualifier-discard`: gcc names the qualifier and the function).
+
 The type of every expression; the integer promotions, the usual arithmetic conversions, lvalue, array
 and function conversions (6.3); the default argument promotions; null pointer constants; which `+` is
 pointer arithmetic; constant expressions and their values (6.6): enumerators' implicit values,
@@ -1320,6 +2240,24 @@ modified; `main`'s implicit `return 0`; the enumerated types' compatible types; 
 per `:std`. cc's checker is the oracle where it succeeds (`bin/ci annotations`, the survey's §6.2); its
 gaps (`_BitInt`, `typeof(type-name)`, `constexpr`'s values, a VLA's `= {}`) are the checker's to fill,
 the reference's acceptance their judge.
+
+GNU's complex integer types (CS105; queue 886, 886-D1, ruled by the user, 2026-12-21 (decision 98)): the usual arithmetic conversions form
+an operation's part type as gcc's c_common_type does, a complex operand's part unpromoted (default_conversion
+promotes integer types only) and a real operand promoted; of two parts narrower than int the wider, of one
+width the unsigned one; any other pair 6.3.1.8's. So `_Complex unsigned char / _Complex unsigned char` is
+`_Complex unsigned char` (sizeof 2), computed in unsigned char, and `_Complex unsigned char + 6` is
+`_Complex int`. ci's builder (icarith) computes each step of `+ - * /` in 64 bits wrapped to the part type,
+the division by gcc's wide method, its |c| < |d| ABS_EXPR in the part type (the minimum its own absolute
+value) compared in the part type's signedness (886-D2), and divides the wrapped values in that signedness;
+c2r prints the same (doc/core/SPEC.md §15.16, 864-D4). gcc 15.2 wraps each step likewise (its run of
+c2r-complex-idiv.c, the queue's data/864p2).
+
+A postfix `++` or `--` of a complex value (integer or floating parts) yields the value before the step, its
+real part stepped by 1 or -1 in the operation's type and stored converted back (6.5.2.4; gcc's build_unary_op):
+ci's builder copies the old value into a frame temporary before the store (incdec; queue 887's third round,
+item 310: it saved the place's address, so every complex postfix's value was the new one, `_Complex int i =
+1i, a = i++;` giving `__real__ a` 1 where gcc gives 0). The judge test complex-postfix-run (`bin/ci
+judge-test`) checks 46 values against gcc's.
 
 ## 12. The memory model
 
@@ -1384,7 +2322,20 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   bit, never straddling a unit's boundary for their type (a field that does not fit starts the next
   unit); `T : 0` ends the unit; an unnamed bit-field does not affect the struct's alignment; plain `int`
   bit-fields are signed. Measured: `struct { char a; int b : 3; char c; }` has size 4, `c` at 2.
-- A **flexible array member** adds no size beyond the alignment it imposes.
+- A **flexible array member** adds no size beyond the alignment it imposes. An object of static storage whose initializer sets it
+  (GNU) is as large as the initializer, designated, braced or not (after-tag 264; build.ae's `flex-extra`). An automatic one whose
+  initializer gives the member an element is refused, gcc 15.2's error "non-static initialization of a flexible array member"
+  (after-tag 271; main's run of `struct X x = { 1, { 2, 3, 4 } };` in a function; check.ae's `flex-init`, the walker's count): the
+  elements would lie past the object's storage. gcc refuses it designated, in elided braces, as a string, with empty braces (any
+  initializer of the member, `{}` too: the walker's `:flex-given`) and in a compound literal in a block, and takes a `constexpr`
+  one (queue 884: main's runs of data/880/for-gcc/271-flex; ci did not refuse the empty braces nor the compound literal). A
+  `static` compound literal and one at file scope are static (gcc's source; their runs owed, the branch author's
+  .tmp/for-main/884/run/). Of any object, a flexible array member given an element below the object's own members (a union's
+  member's, a structure member's, an array element's) is refused, gcc 15.2's "initialization of flexible array member in a nested
+  context" (879's review 6 (a): main's run of fx1.c; c-typeck.cc's pop_init_level, constructor_depth above 2), and a string for
+  one in an array's element (process_init_element's in_array_p); a string for one in a union's member is taken (check.ae's
+  `flex-init`, the walker's `*iw-levels*`). gcc's runs agree on each of data/880/for-gcc/271-nested (queue 884); an automatic
+  object's member in a nested context has both errors, the nested context's first (n6.c).
 - **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
   bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
   c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =
@@ -1394,6 +2345,14 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   `unsigned int` when none is negative and all fit, `int` when some is negative and all fit, else
   `unsigned long` or `long` (measured: `enum { A0, A1 }` is `unsigned`, its constants `int`;
   `enum { X = 1, Y = 0x100000000 }` is `unsigned long`, C23's constants of the enumerated type).
+  **Packed** (GNU's `packed` after `enum` or after the list's `}`, queue 816, K3-D5): without a fixed underlying type, the
+  narrowest of `signed`/`unsigned char`, `short`, `int`, `long` holding the values, signed when one is negative (gcc 15.2's
+  c-decl.cc `finish_enum` with `TYPE_PACKED`): `enum { A, B = 255 } __attribute__((packed))` is `unsigned char`, size and
+  alignment 1; `-1` and `128` need `short`. A fixed underlying type keeps its own; the constants stay `int`. The forms keep the
+  attributes after `}` as the declaration's `:c/type-attrs`, which the checker gives the enumeration being defined there (so
+  `} const __attribute__((packed))`, which gcc gives the declaration, reads as packed too); a member's `packed` before the
+  specifiers stays the member's, and a defined function's result type is the enumeration so packed. `-fshort-enums` is not
+  read. Measured from gcc's source, its run owed: `test/c/run/packed-enum.c`.
 - `#pragma pack(n)`, `__attribute__((packed))`, `aligned(n)`, `alignas` change the layout as gcc does.
 - `__attribute__((ms_struct))` lays a structure out as gcc's documented Microsoft layout (x86 type attributes, `-mms-bitfields`):
   bit-fields share a unit of their type's size only while the types' sizes agree and the next one fits; a new unit at the type's
@@ -1594,14 +2553,18 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 |---|---|
 | ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function, the enclosing locals in frame memory, a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
 | ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's |
-| inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated. A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
+| a function of another calling convention (`ms_abi`, `preserve_none`) | ci calls by the target's one convention; refused wherever the attribute stands since queue 873 (§5.6, "Calling conventions") |
+| inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated where lower-asm builds them (an asm with no output's inputs too, in order, since queue 885, §7.8), an output's side effect outside lower-asm's grammar refused once K2 merges (the user's ruling of 2026-12-21, "inputs as gcc, outputs refused", §7.8: on this line alone the review's s2 is a barrier whose output's call is never made, item 321), and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
 | ~~GNU vector types (`vector_size`, `__builtin_shufflevector`, `__builtin_convertvector`)~~ | in since 2026-11-17 (CS320 (a), the user; doc/C23-SURVEY.md, "As built: GNU vector types"): lanes in memory, element-wise operators, comparisons, subscripts, broadcast, the shuffles, `convertvector`, SSE2's `cmp*pd` and `movmskp[ds]`; the `_mm_*` functions of Arbace's headers still declared only |
 | `__int128` beyond `+ - * / % << >> & \| ^ ~`, comparisons and conversions | the survey's CS3 (a): `__int128` arithmetic is in, its library (`printf` has none) and atomics out |
 | ~~`_Decimal32/64/128` arithmetic and conversions~~ | in since queue 522 (CR3 (a), the user's decision of 2026-11-22): BID in software (crt's WType Dec), musl's `printf` still prints none |
 | ~~`_Float16`, `_Float128`~~ `__bf16`, `_Float128x` arithmetic | `_Float16` and `_Float128` in since queue 522 (CR3 (a)): binary16 kept in a double, rounded once at loads, stores and conversions; binary128 in software (crt's WType Float), each operation rounded once; `_Float32x` is `double`, `_Float64x` `long double` (x87's extended, below) |
-| `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers' |
-| the `cleanup`, `constructor`, `destructor` attributes | run order outside `main`: deferred to C5's list (a class `deferred` if a corpus file needs one) |
-| `#pragma` other than §9.2's | the layer's only |
+| `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers'; a unit of an address space is refused by name since queue 870 (it read plain memory) |
+| ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
+| ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
+| `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default`), whose effects gcc's program depends on, is refused by name since queue 870 |
+| the `scalar_storage_order` attribute | a structure's scalars in the other byte order: ci laid them out in the target's without a word; refused by name on a structure's or union's definition and on a typedef of one since the user's ruling of 2026-12-22 (after-tag 419, §7.9), its own class `scalar-storage-order` (deferred: building it after the tag) |
+| the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);
 `long double` was in as `double` (§12.5), not as x87 extended arithmetic, its differences the class
@@ -1612,6 +2575,80 @@ ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` temp
 `<fenv.h>`'s flags and rounding directions are crt's (FFlags, RoundMode): raised and honoured by the software formats and
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
 signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
+**A wide NaN keeps its sign and payload** (queue 854, after-tag 149 and 150). An operation of the software formats with a NaN
+operand gives that NaN, quieted (FE_INVALID when an operand is signaling): of two, long double takes x87's (Intel SDM vol. 1,
+Table 4-7: the larger significand, so a QNaN before an SNaN; equal ones the positive) and `_Float128` libgcc's soft-fp on x86
+(config/i386/sfp-machine.h's `_FP_CHOOSENAN`: the larger fraction, equal ones the first operand for `+` and `*`, the second
+for `-` and `/`); a subtraction keeps a NaN operand's sign. An invalid operation of no NaN operand gives the format's default
+NaN, negative in both: x87's indefinite and soft-fp's `_FP_NANSIGN_Q` 1 (`_Float128`'s was positive before). A NaN
+converted between the two keeps its sign and the top of its payload, quieted, as soft-fp's FP_TRUNC and FP_EXTEND (the
+fraction shifted by 49). test/c/run/wide-nan-prop.c, wide-nan-rules.c, f128-nan-to-ld.c and wide-nan-conv.c check them by
+bits.
+**An invalid operation's NaN has gcc -O0's sign at each stage, on every host** (queue 854, after-tag 126; the host's default
+NaN is negative on x86, positive on arm64, and both the checker's folds and crt's double arithmetic took it). The checker
+folds a NaN operand to itself, quieted, its sign and payload kept (fold-const.cc's const_binop); an operation of no NaN
+operand whose result is a NaN only in the initializer of an object of static storage, of a constexpr object or of a
+file-scope, static or constexpr compound literal (gcc's `in_init`, folding with `flag_trapping_math` off), there real.cc's
+canonical NaN: positive for `inf - inf`, the operands' signs' xor for `0 * inf`, `0 / 0` and `inf / inf`. Elsewhere it is
+not a constant (gcc -O0 computes it), and crt's double arithmetic gives x86's: a NaN operand quieted, the left one's
+first (SSE's first source), else the default NaN 0xfff8000000000000 (float 0xffc00000 by its rounding), as long double's
+and `_Float128`'s defaults above. test/c/run/nan-fold-sign.c checks both stages by bits.
+**An overflow and a division by 0 fold only where an invalid operation does** (item 351, decision 86; main's gcc 15.2 on
+data/885p's f1: `if (1e308 * 10.0) return 1; return nowhere ();` does not link). const_binop declines, under
+flag_trapping_math, a division by +0 or -0 (whatever the dividend, a NaN too: the test comes before it returns a NaN operand)
+and a result that is an infinity of finite operands in the operation's format (a float's after rounding to float, a long
+double's in x87's format), as it declines an invalid operation's NaN. The checker folds each only in a static initializer
+(there the infinity, or the NaN above); elsewhere it is no constant, computed at run time, its condition unfolded (884-run's
+f1). An inexact result and an underflow (to a subnormal or 0) still fold, as gcc folds them without -frounding-math; so do an
+infinite operand's results (`__builtin_inf () * 2.0`) and a conversion that overflows (`(float) 1e300`,
+fold_convert_const_real_from_real). **A complex constant's part alike** (item 351's complex round, decision 86, gcc 15.2's
+answers data/885r, which settle it): c-typeck.cc's build_binary_op splits a real and a complex operand's operation into its
+parts, and const_binop declines a part that overflows or divides by 0 as it declines a real one (`trap-refused?`, the same
+rule). The other part keeps its value: the checker keeps a complex constant's parts one by one (`complex-pcv`), a declined part
+none, and a condition is true when a part is a constant not 0, whatever the other (§7.8). So `if ((1e308 + 1.0i) * 10.0)`
+folds by its imaginary part, 10.0 (v11, 1), and `(1e308 + 0.0i) * 10.0`, `(1e308 + 0.0i) + (1e308 + 0.0i)` and `(1.0 + 1.0i)
+/ 0.0` fold nothing (v13, v15, v16: gcc's link refuses `nowhere`). The 885q fix-up, which folded a complex part's overflow
+(`*cx-part*`), is undone. A product or quotient of two complex operands (`mpc-part`, `mpc-quot-part`: do_mpc_ckconv) folds both
+parts or none (v19); a conversion to a complex type converts each part as a real one (`complex-pcv`, `conv-res`: an overflow
+too), a declined part staying none (item 368's round, data/885s v25, 25). 884-run's v11, v13 to v20 and v24 to v27.
+
+**Constant expressions of the wide types fold in their own format** (queue 836, after-tag 58 and its addendum). gcc folds a
+`long double` constant expression in x87's format (real.cc at XFmode, at -O0 as at -O2); ci's checker folded it through a
+double, so `1.0L / 3` was the double 1/3 widened (its low 11 significand bits 0), `(long double)18446744073709551615ULL - 1`
+was 2^64 (gcc 2^64 - 2) and `0x1p-16440L * 2` was 0 (gcc the denormal 2^-16439). The checker's result keeps the exact value
+(`:ld`, a BigDecimal on the format's grid) beside its double (`:v`, the nearest) through `+ - * /` (rounded once, half to
+even, the quotient from the integers' ratio, denormals at the format's quantum, 2^-16445 for x87's and 2^-16494 for
+binary128's, past the range an infinity), unary `-`, `?:`
+(either form), the comma, `__builtin_assoc_barrier`, `_Generic` (the chosen operand's result) and a constexpr object's uses;
+a comparison takes the exact values (an infinity beyond every finite value, a NaN unordered); a conversion from one, cast or
+implicit in `?:` or a constexpr object, rounds the exact value once (to `float`, `double`, `_Float16`, `__bf16`: not through
+the double; to an integer truncated, as before for a double, and a value past the integer's range wrapped where gcc's fold
+saturates, after-tag 122; to `bool` 1 unless 0); `!`, `&&`, `||` and `?:`'s condition take
+its truth from the exact value (a denormal below double's range is true); `__builtin_isinfl`, `isnanl` and `finitel` of one
+are finite (`1e4000L`'s double is infinite). The builder takes `:ld` as before (const-node's q80 and q128 constants), so the
+static, automatic and constexpr objects and every folded use carry the 64 (113) bits. An infinity, a NaN, a zero divisor
+and a zero sum take IEEE 754's classes as gcc's real.cc does (do_add, do_multiply, do_divide; queue 836's review, M1 and M3),
+each operand classed by its exact value, never by its double (`1e4000L`'s double is infinite, `0x1p-16000L`'s 0): `inf -
+1e4000L` is an infinity, `0x1p-16000L / 0.0L` one of the quotient's sign, `1e4000L - 1e4000L` +0 (an exact zero sum is -0
+only for -0 + -0), `inf - inf` a NaN of sign +, `0 * inf`, `0 / 0` and `inf / inf` one of the product's sign, a NaN operand
+itself. Not folded at the format, as before: complex `long double` arithmetic (its parts through double), a conversion to a
+decimal type, and `__builtin_fabsl` and `copysignl` (built as run-time operations on the exact constant). A folded NaN
+is queue 854's, above: an invalid operation is folded in a static initializer alone and left to run time elsewhere, and a NaN
+operand is the value, quieted, its own sign kept. ci-run's ldouble-fold.c holds the cases, each against its bits derived from the format and against the same
+operation at run time on volatile operands. Two choices, built as recommended, **not ruled**:
+
+> **Q836-D1. Where the exact value lives.** (a) Beside the double: `:ld` on every result of a wide type, `:v` its nearest double
+> for the readers of doubles, the readers of truth, comparison and conversion taught `:ld`; built. (b) `:v` itself a BigDecimal
+> for the wide types, every reader of `:v` (the builder, the annotations, the constexpr rules, c2r's `:value`) taught it.
+> **Recommendation: (a)**: the checker had `:ld` already for literals and casts (CS235, review 110), and (b) changes every
+> consumer of `:value` at once. Under (a) a consumer of the checker's results that takes a folded wide value must read `:ld`
+> (the raised forms' `:c.res`), not `:value` alone: cgo does (cgo.ae's `wide-folded`), c2r must (its `f80-folded` and
+> num.arith's fold; the K2 line's diff in 836's review, point 8).
+
+> **Q836-D2. `_Float128` and `_Float64x` too.** (a) Every kind of `wide-formats` folds in its format: `long double` and
+> `_Float64x` at x87's 64 bits, `_Float128` at binary128's 113 (`1.0F128 / 3` is 0x3ffd5555...5555); built. (b) `long double`
+> alone, `_Float128` still through double. **Recommendation: (a)**: gcc folds `_Float128` in its format too, and the
+> code is one path.
 
 ## 15. Coverage
 
