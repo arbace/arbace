@@ -26,13 +26,13 @@
   "The operand of a record that is relative to its place (the table's OPERAND_PCREL), or nil."
   (memoize (fn [insn] (first (keep-indexed (fn [i o] (when (= "OPERAND_PCREL" (:type (get (:operands (table)) (:type o)))) i)) (operands insn))))))
 
-(defn- decode [arch bs off]
-  (let [r (d/decode (table) (features arch) bs off)]
+(defn- decode [{:keys [arch bytes off]}]
+  (let [r (d/decode (table) (features arch) bytes off)]
     (if (:fail r)
       {:data (max 2 (long (:size r)))}
       {:insn (:inst r) :size (:size r) :ops (mapv (fn [o] (if (contains? o :reg) (when-let [n (:reg o)] (symbol n)) (:imm o))) (:ops r))})))
 
-(defn- encode [_ insn ops _ _]
+(defn- encode [{:keys [insn ops]}]
   (let [os (operands insn)]
     (when-not (= (count os) (count ops))
       (throw (ex-info (str "operand: " insn " has " (count os) " operands, not " (count ops)) {:asm/class :operand})))
@@ -41,25 +41,38 @@
     (let [{:keys [size word]} (e/encode-mc {:op insn :v (zipmap (map :name os) (map #(if (integer? %) {:imm %} {:reg (when % [:r (name %)])}) ops))})]
       (mapv #(bit-and 0xff (bit-shift-right (long word) (* 8 (long %)))) (range size)))))
 
-(def ^:private links "The registers a call leaves its return address in, by the ABI's hints." '#{X1 X5})
+(def ^:private links
+  "The registers a call leaves its return address in, by the manual's hints. A jal or jalr that writes another one leaves an address behind,
+  but is a jump: nothing says that it comes back (a PLT entry's jalr t1, t3)."
+  '#{X1 X5})
 
-(defn- flow [insn ops]
+(defn- flow [{:keys [insn ops]}]
   (if-let [pc (pc-operand insn)]
     {:pc pc :kind (case insn
-                    "JAL" (if (= 'X0 (first ops)) :jump :call)
+                    "JAL" (if (links (first ops)) :call :jump)
                     ("C_J" "QC_E_J") :jump
                     ("C_JAL" "QC_E_JAL") :call
                     :branch)}
     {:kind (case insn
-             "JALR" (cond (not= 'X0 (first ops)) :call (links (second ops)) :return :else :indirect)
+             "JALR" (cond (links (first ops)) :call (and (= 'X0 (first ops)) (links (second ops))) :return :else :indirect)
              "C_JR" (if (links (first ops)) :return :indirect)
-             ("C_JALR" "CM_JALT") :call
-             ("MRET" "SRET" "MNRET" "DRET" "CM_POPRET" "CM_POPRETZ") :return
-             "CM_JT" :indirect
+             ("C_JALR" "CM_JALT" "QC_CM_JALT") :call
+             ("MRET" "SRET" "MNRET" "DRET" "CM_POPRET" "CM_POPRETZ" "QC_CM_POPRET" "QC_CM_POPRETZ" "QC_C_MILEAVERET" "QC_C_MNRET" "QC_C_MRET") :return
+             ("CM_JT" "QC_CM_JT") :indirect
              ("UNIMP" "C_UNIMP") :stop
              :next)}))
 
 (def ^:private pc-relocs "R_RISCV_BRANCH, _JAL, _RVC_BRANCH, _RVC_JUMP" #{16 17 44 45})
+
+(def ^:private naming
+  "The relocations whose symbol and addend are the place they mean: R_RISCV_32, _64, the four above, _CALL, _CALL_PLT, _PCREL_HI20, _HI20,
+  _LO12_I, _LO12_S, _ADD8 to _ADD64, _SUB8 to _SUB64, _SUB6, _SET6 to _SET32, _32_PCREL, _PLT32. A _PCREL_LO12 names its auipc, not a place."
+  (into #{1 2 18 19 23 26 27 28 52 53 54 55 56 57 59} cat [pc-relocs (range 33 41)]))
+
+(def ^:private field
+  "The bytes a relocation changes; one that is on two instructions (_CALL) or on none (_RELAX, _ALIGN) is not here."
+  (merge {1 4, 2 8, 16 4, 17 4, 33 1, 34 2, 35 4, 36 8, 37 1, 38 2, 39 4, 40 8, 44 2, 45 2, 52 1, 53 1, 54 1, 55 2, 56 4, 57 4, 58 8, 59 4}
+         (zipmap (range 20 29) (repeat 4))))
 
 (def isa
   {:name :asm-riscv64
@@ -67,9 +80,11 @@
    :marks true
    :arch-dir "riscv64"
    :operands (fn [insn] (when (contains? (:insns (table)) insn) (count (operands insn))))
+   :records (fn [] (keys (:insns (table))))
    :decode decode
    :encode encode
    :flow flow
-   :target (fn [off _ imm] (+ (long off) (long imm)))
-   :imm (fn [off _ target] (- (long target) (long off)))
-   :reloc-target (fn [r place] (when (pc-relocs (:type r)) (+ (long place) (long (:add r 0)))))})
+   :target (fn [{:keys [addr imm]}] (+ (long addr) (long imm)))
+   :imm (fn [{:keys [addr to]}] (- (long to) (long addr)))
+   :reloc (fn [{:keys [type add place]}] {:pc (contains? pc-relocs type) :to (when (and place (naming type)) (+ (long place) (long add))) :size (field type)})
+   :relative (fn [{:keys [insn relocs]}] (and (= "AUIPC" insn) (empty? relocs)))})
