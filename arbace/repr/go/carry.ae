@@ -1,0 +1,569 @@
+(ns arbace.repr.go.carry
+  "repr/go's comment carrier (WF-1 (b) and WF-1-D2 (b), the user 2026-12-17; bin/repr-go carry-comments): the ; comments of
+  Go forms carried from an old .ae file into its re-read.
+
+  A re-read (bin/repr-go read of the forms' print) loses the ; comments written into Go forms by hand: the printer never prints
+  them, so the reader never sees them. The carrier puts them back into the re-read without changing its forms: it only turns
+  blank lines into comment lines and appends comments to line ends, so every line keeps its number (mode :lines' positions are
+  the file's lines), the file reads as the same data, metadata and positions included, and it prints the same Go.
+
+  The forms are aligned by their lists. Top-level forms first: the one at the same index when equal as data (metadata aside)
+  or of the same head and name, else the equal one anywhere, else the only one of the same head and name. A nested list is
+  aligned with the list at its path under its top-level form's match, when equal or of the same head and name (or with a
+  child of that list, a form the re-read wrapped: an explicit block's let as (do (let ...))). An old line's
+  new line is the line of its anchor's match, moved as the anchor moved. Lines are the texts' own (explicit :line metadata set
+  aside for the alignment).
+  - A block of whole-line comments: its anchor is the first list after it (or another on that list's line; when neither
+    aligns, the nearest aligned list of the same top-level form, whose own alignment is then required). It goes onto the
+    blank lines just above the anchor's new line, else onto the nearest run of as many blank lines within 60 lines (PLACED);
+    a block the re-read already holds at its lines is PRESENT (the file's leading ;; lines go/file's doc makes).
+  - The file's header (the block before in-ns) that the re-read rewrote from go/file's doc: kept, its lines on consecutive
+    lines from the in-ns line on, each a blank line's comment or appended to a code line's end (HEADER-KEPT, WF-1-D2 (b): a
+    later review drops it or not, case by case).
+  - A hand-written file header (a block before the file's first form, not go/file's doc) that has no room above the first
+    form in the re-read goes to the nearest blank lines, below the imports (HEADER-MOVED, WF-6-E2 (b): for the review).
+  - A trailing comment: its anchor is the last list starting on its line, else the nearest one before (when it does not
+    align, the nearest aligned list of the same top-level form); it goes at the end of
+    the anchor's new line when that line is code with no comment of its own, or onto it when it is blank (its code moved
+    onto another line, a struct's fields on one line) (PLACED). When the anchor's new line does not hold the comment's code
+    (its tokens: metadata aside, hex as decimal) and a line within 60 does, the nearest such line is the comment's (WF-6-F1:
+    struct fields and constants carry no list to anchor on); that line taken, the nearest free line below it, else above.
+  - Anything else (no aligned anchor: its form deleted or changed beyond its head and name; no room) is UNPLACED.
+  Then the old text's hex spellings, which the re-read wrote in decimal, are restored where the literal is the same at the same
+  place in the code (restore-hex; WF-6-H1 (b)): HEX, and HEX-LEFT for an old 0x literal left decimal.
+
+  The check (check-files): the multiset of comment texts (from the ; on, trimmed) of OLD within NEW's (nothing missing), NEW's
+  beyond OLD's only the re-read's own (nothing invented), and NEW equal to the re-read as data, metadata and positions
+  included (:column aside)."
+  (:require [arbace.string :as str])
+  (:import [java.io File]))
+
+;; ---- lines
+
+(defn scan-lines
+  "The text's lines, each {:text :comment :blank :whole :in-string :end-in-string}: :comment the column of its first ; outside
+  strings and character literals (nil when none), :whole the line a comment alone, :in-string it starts inside a string,
+  :end-in-string it ends inside one."
+  [^String text]
+  (let [lines (vec (.split text "\n" -1))]
+    (loop [i 0 in-str false acc []]
+      (if (= i (count lines))
+        acc
+        (let [^String l (nth lines i) n (count l)
+              [col st] (loop [j 0 st in-str]
+                         (if (>= j n) [nil st]
+                           (let [c (.charAt l j)]
+                             (cond st (cond (= c \\) (recur (+ j 2) true) (= c \") (recur (inc j) false) :else (recur (inc j) true))
+                                   (= c \\) (recur (+ j 2) false)
+                                   (= c \") (recur (inc j) true)
+                                   (= c \;) [j false]
+                                   :else (recur (inc j) false)))))]
+          (recur (inc i) st
+                 (conj acc {:text l :comment col :in-string in-str :end-in-string (and (nil? col) st)
+                            :blank (and (not in-str) (= "" (.trim l)))
+                            :whole (and (not in-str) (some? col) (= "" (.trim (subs l 0 col))))})))))))
+
+(defn comment-texts
+  "The multiset of the text's comments: {comment-text count}, a comment's text from its ; to the line's end, trimmed."
+  [text]
+  (frequencies (for [{:keys [^String text comment]} (scan-lines text) :when comment] (.trim (subs text comment)))))
+
+;; ---- forms
+
+(defn read-forms
+  "The text's forms, read with *read-eval* false; every list carries the reader's :line."
+  [^String text]
+  (binding [*read-eval* false]
+    (let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. text)) eof (Object.)]
+      (loop [acc []] (let [x (read r false eof)] (if (identical? x eof) acc (recur (conj acc x))))))))
+
+(defn text-lines-only
+  "The text with its explicit :line metadata taken out, the lines kept: a list's :line is then its line in the text."
+  [^String text]
+  (-> text (.replaceAll "\\^\\{:line \\d+\\} " "") (.replaceAll "(\\^\\{[^}]*?):line \\d+ ?" "$1")))
+
+(defn strip
+  "x without metadata, as data."
+  [x]
+  (cond (seq? x) (apply list (map strip x)) (vector? x) (mapv strip x)
+        (map? x) (into {} (map (fn [[a b]] [(strip a) (strip b)]) x)) (set? x) (set (map strip x)) :else x))
+
+(defn- sig [x] (when (seq? x) (strip (take 2 x))))
+
+(defn lists
+  "{:path :line :node} of every list under the forms, in document order; a path's first index is the top-level form's."
+  [forms]
+  (let [acc (transient [])]
+    (letfn [(walk [x path]
+              (when (seq? x) (when-let [l (:line (meta x))] (conj! acc {:path path :line l :node x})))
+              (when (or (seq? x) (vector? x))
+                (dorun (map-indexed (fn [i k] (walk k (conj path i))) x))))]
+      (dorun (map-indexed (fn [i f] (walk f [i])) forms)))
+    (persistent! acc)))
+
+(defn align-tops
+  "{old-index new-index} of the top-level forms."
+  [old-forms new-forms]
+  (let [nsx (mapv strip new-forms) nsig (mapv sig new-forms)
+        by-data (group-by nsx (range (count new-forms)))
+        by-sig (group-by nsig (range (count new-forms)))]
+    (into {}
+      (keep (fn [i]
+              (let [x (nth old-forms i) sx (strip x) s (sig x)]
+                (cond (and (< i (count new-forms)) (or (= sx (nth nsx i)) (and s (= s (nth nsig i))))) [i i]
+                      (seq (by-data sx)) [i (apply min-key #(Math/abs (- % i)) (by-data sx))]
+                      (and s (= 1 (count (by-sig s)))) [i (first (by-sig s))]))))
+      (range (count old-forms)))))
+
+(defn align
+  "old line -> {:new new line} of the old file's lists, those that align (see the namespace), by line the first aligned list
+  starting there, and :lists the old lists in document order, each with :new when aligned."
+  [old-forms new-forms]
+  (let [tops (align-tops old-forms new-forms)
+        nm (into {} (map (juxt :path identity) (lists new-forms)))]
+    (mapv (fn [{:keys [path node] :as o}]
+            (if-let [t (tops (first path))]
+              (let [p (assoc path 0 t)
+                    same? (fn [m] (and m (or (= (strip node) (strip (:node m))) (= (sig node) (sig (:node m))))))
+                    m (nm p)
+                    ;; else the form wrapped by the re-read (an explicit block's let as (do (let ...))): a child of the list there
+                    m (if (same? m) m (first (filter same? (map #(nm (conj p %)) (range (if m (count (:node m)) 0))))))]
+                (if (same? m) (assoc o :new (:line m)) o))
+              o))
+          (lists old-forms))))
+
+;; ---- carrying
+
+(defn- within-top
+  "The aligned list nearest `a` within a's top-level form (its top-level form aligned: else nil), the first at or after
+  `from` first when forward?, the last at or before it otherwise, then the other way."
+  [ls a from forward?]
+  (let [top (first (:path a))
+        same (filter #(and (= (first (:path %)) top) (:new %)) ls)
+        after (filter #(>= (:line %) from) same) before (filter #(<= (:line %) from) same)]
+    (when (some #(and (= [top] (:path %)) (:new %)) ls)
+      (if forward? (or (first after) (last before)) (or (last before) (first after))))))
+
+(defn- block-anchor
+  "The aligned list for a block ending before line `after`: the first list starting at or after it, or another list on that
+  list's line, else the nearest aligned one within its top-level form; nil when its top-level form does not align (deleted)."
+  [ls after]
+  (let [fst (first (filter #(>= (:line %) after) ls))]
+    (when fst
+      (or (first (filter #(and (= (:line %) (:line fst)) (:new %)) ls))
+          (within-top ls fst after true)))))
+
+(defn- trail-anchor
+  "The aligned list for a trailing comment on `line`: the last list starting there, else the nearest before, else the nearest
+  aligned one within its top-level form; nil when its top-level form does not align (deleted)."
+  [ls line]
+  (let [on (filter #(= (:line %) line) ls)
+        a (or (last on) (last (filter #(< (:line %) line) ls)))]
+    (when a (if (:new a) a (within-top ls a line false)))))
+
+(defn code-tokens
+  "A line's code as tokens, for telling whether a trailing comment's code is on a line: the code before its comment, its
+  metadata maps, ^T tags, ^ and brackets taken out, a hex number as its decimal (the re-read prints numbers in decimal)."
+  [{:keys [^String text comment]}]
+  (let [code (if comment (subs text 0 comment) text)
+        code (loop [c code] (let [c* (.replaceAll ^String c "\\{[^{}]*\\}" " ")] (if (= c* c) c (recur c*))))]
+    ;; ^T, a type tag's shorthand, out too (the re-read writes it in the metadata map: ^bool x, ^{:line n :tag bool} x)
+    (vec (for [t (.split (-> ^String code (.replaceAll "\\^[^\\s()\\[\\]{}\"^]+" " ") (.replaceAll "\\^" " ")) "[\\s()\\[\\]]+")
+               :when (seq t)]
+           (if (re-matches #"-?0[xX][0-9a-fA-F]+" t)
+             (str (if (.startsWith ^String t "-") "-" "") (java.math.BigInteger. ^String (subs t (inc (.indexOf (.toLowerCase ^String t) "x"))) 16))
+             t)))))
+
+(defn- holds?
+  "Whether the tokens tv hold the tokens ts, contiguous."
+  [tv ts]
+  (let [n (count ts)]
+    (boolean (some #(= ts (subvec tv % (+ % n))) (range 0 (inc (- (count tv) n)))))))
+
+(defn- old-comments
+  "The old text's comments: [:block first-line [line-text...]] and [:trail line text-from-the-whitespace-before-the-;]."
+  [old]
+  (let [n (count old)]
+    (loop [i 0 acc []]
+      (cond (= i n) acc
+            (:whole (nth old i)) (let [j (loop [j i] (if (and (< j n) (:whole (nth old j))) (recur (inc j)) j))]
+                                   (recur j (conj acc [:block (inc i) (mapv :text (subvec old i j))])))
+            (:comment (nth old i)) (let [{:keys [^String text comment]} (nth old i)
+                                         k (loop [k comment] (if (and (> k 0) (#{\space \tab} (.charAt text (dec k)))) (recur (dec k)) k))]
+                                     (recur (inc i) (conj acc [:trail (inc i) (subs text k)])))
+            :else (recur (inc i) acc)))))
+
+(defn carry-text
+  "The comments of old-text carried into new-text: {:text the result, :report [{:kind :placed|:present|:header-kept|:unplaced
+  :line old line :to new line :how :text}]}."
+  [^String old-text ^String new-text]
+  (let [old (scan-lines old-text)
+        nw (atom (scan-lines new-text))
+        new0 (scan-lines new-text)
+        ls (align (read-forms (text-lines-only old-text)) (read-forms (text-lines-only new-text)))
+        in-ns-line (fn [lines] (some (fn [[i l]] (when (.startsWith ^String (:text l) "(in-ns ") (inc i))) (map-indexed vector lines)))
+        old-ns (in-ns-line old)
+        report (atom [])
+        note! (fn [m] (swap! report conj m))
+        free? (fn [ln] (let [lines @nw] (and (<= 1 ln (count lines)) (:blank (nth lines (dec ln))) (not (:used (nth lines (dec ln)))))))
+        endable? (fn [ln] (let [lines @nw]
+                            (and (<= 1 ln (count lines))
+                                 (let [l (nth lines (dec ln))]
+                                   (and (not (:blank l)) (not (:comment l)) (not (:used l)) (not (:in-string l)) (not (:end-in-string l)))))))
+        put-line! (fn [ln txt] (swap! nw assoc (dec ln) {:text txt :used true :comment 0}))
+        put-end! (fn [ln txt] (swap! nw update (dec ln) (fn [l] (assoc l :text (str (:text l) txt) :used true :comment 0))))]
+    (doseq [[kind line x] (old-comments old)]
+      (case kind
+        :block
+        (let [k (count x) after (+ line k) lines @nw
+              new-ns (in-ns-line lines)
+              ;; the old file's header, the re-read having written a header of its own (from go/file's doc) in its place
+              header? (and old-ns (= after old-ns) new-ns (some :whole (take (dec new-ns) lines)))]
+          (cond
+            (every? (fn [[i txt]] (let [ln (+ line i)] (and (<= ln (count lines)) (= txt (:text (nth lines (dec ln)))))))
+                    (map-indexed vector x))
+            (note! {:kind :present :line line :n k})
+            header?
+            ;; the header the re-read rewrote from go/file's doc: kept from the in-ns line on, a line each
+            (let [ls* (loop [ln new-ns acc []]
+                                    (cond (= (count acc) k) acc
+                                          (> ln (count lines)) nil
+                                          (free? ln) (recur (inc ln) (conj acc [ln :line]))
+                                          (endable? ln) (recur (inc ln) (conj acc [ln :end]))
+                                          :else nil))]
+              (if ls*
+                (do (doseq [[[ln how] txt] (map vector ls* x)]
+                      (if (= how :line) (put-line! ln txt) (put-end! ln (str " " (.trim ^String txt)))))
+                    (note! {:kind :header-kept :line line :n k :to (ffirst ls*)}))
+                (doseq [[i txt] (map-indexed vector x)]
+                  (note! {:kind :unplaced :line (+ line i) :how "a header with no room below the new header" :text txt}))))
+            :else
+            (let [a (block-anchor ls after)
+                  t (when a (+ after (- (:new a) (:line a))))
+                  above (when t (take-while free? (iterate dec (dec t))))
+                  run (when (and t (< (count above) k))
+                        (first (sort-by (fn [e] [(Math/abs (- e (dec t))) (if (< e t) 0 1)])
+                                        (filter (fn [e] (every? free? (range (- e (dec k)) (inc e))))
+                                                (range (max 1 (- t 60)) (+ t 60))))))]
+              (cond
+                (and t (>= (count above) k))
+                (let [lns (reverse (take k above))]
+                  (doseq [[ln txt] (map vector lns x)] (put-line! ln txt))
+                  (note! {:kind :placed :line line :n k :to (first lns) :how "above its form"}))
+                run
+                (let [lns (range (- run (dec k)) (inc run))]
+                  (doseq [[ln txt] (map vector lns x)] (put-line! ln txt))
+                  ;; a hand-written header (a block before the file's first form) moved below the imports: HEADER-MOVED
+                  ;; (WF-6-E2 (b)), for the header review as HEADER-KEPT
+                  (note! {:kind (if (and old-ns (< line old-ns)) :header-moved :placed) :line line :n k :to (first lns)
+                          :how (str "moved: its form at " t)}))
+                :else
+                (doseq [[i txt] (map-indexed vector x)]
+                  (note! {:kind :unplaced :line (+ line i) :text txt
+                          :how (if t (str (count above) " of " k " blank lines above " t) "its form not in the re-read")}))))))
+        :trail
+        (let [a (trail-anchor ls line)
+              t0 (when a (+ line (- (:new a) (:line a))))
+              ;; its code: the anchor's line when that line holds the comment's code, else the nearest line within 60 that
+              ;; does (an anchor list lines before it, fields or constants that moved by a line: WF-6-F1); else the anchor's
+              ts (code-tokens (nth old (dec line)))
+              code? (fn [ln] (and (<= 1 ln (count new0)) (holds? (code-tokens (nth new0 (dec ln))) ts)))
+              t (if (or (nil? t0) (empty? ts) (code? t0)) t0
+                  (or (first (filter code? (sort-by #(Math/abs (- % t0)) (range (max 1 (- t0 60)) (+ t0 61))))) t0))
+              ;; its code's line taken (two lines' fields or constants on one): the nearest free line below it within 20,
+              ;; else above
+              t (if (and t (not= t t0) (not (endable? t)) (not (free? t)))
+                  (or (first (filter free? (range (inc t) (+ t 21)))) (first (filter free? (range (dec t) (- t 21) -1))) t)
+                  t)]
+          (cond
+            (and t (endable? t)) (do (put-end! t x) (note! {:kind :placed :line line :n 1 :to t :how "at its line's end"}))
+            (and t (free? t))
+            (let [ind (apply str (take-while #{\space \tab} (:text (nth old (dec line)))))]
+              (put-line! t (str ind (.trim ^String x)))
+              (note! {:kind :placed :line line :n 1 :to t :how "on its own line: its code moved"}))
+            :else (note! {:kind :unplaced :line line :text x
+                          :how (if t (str "line " t " taken") "its form not in the re-read")})))))
+    {:text (str/join "\n" (map :text @nw)) :report @report}))
+
+;; ---- hex spellings (WF-6-H1 (b))
+
+(defn code-atoms
+  "The text's code as atoms [start end raw line], in order: every token, bracket and string (a string's raw as \"\", whatever its
+  text) outside comments and metadata (a ^ and the form after it: ^{...}, ^T), with its offsets and its 1-based line."
+  [^String text]
+  (let [n (count text)
+        delim? (fn [c] (or (Character/isWhitespace (char c)) (#{\, \( \) \[ \] \{ \} \" \;} c)))
+        skip-str (fn [i] (loop [i (inc i)] (cond (>= i n) n (= (.charAt text i) \\) (recur (+ i 2)) (= (.charAt text i) \") (inc i) :else (recur (inc i)))))
+        skip-tok (fn [i] (loop [i i] (if (or (>= i n) (delim? (.charAt text i))) i (recur (inc i)))))
+        skip-ws (fn [i] (loop [i i] (if (and (< i n) (let [c (.charAt text i)] (or (Character/isWhitespace c) (= c \,)))) (recur (inc i)) i)))]
+    (letfn [(skip-form [i]
+              ;; the end of the form at i: a list, vector or map balanced, a string, a ^'s metadata and its form, a token
+              (let [i (skip-ws i)]
+                (if (>= i n) n
+                  (let [c (.charAt text i)]
+                    (cond (#{\( \[ \{} c)
+                          (loop [i (inc i) depth 1]
+                            (if (or (>= i n) (zero? depth)) i
+                              (let [c (.charAt text i)]
+                                (cond (= c \") (recur (skip-str i) depth)
+                                      (= c \\) (recur (+ i 2) depth)
+                                      (= c \;) (recur (or (let [e (.indexOf text "\n" (int i))] (when (>= e 0) e)) n) depth)
+                                      (#{\( \[ \{} c) (recur (inc i) (inc depth))
+                                      (#{\) \] \}} c) (recur (inc i) (dec depth))
+                                      :else (recur (inc i) depth)))))
+                          (= c \") (skip-str i)
+                          (= c \^) (skip-form (skip-form (inc i)))
+                          (= c \\) (skip-tok (+ i 2))
+                          :else (skip-tok i))))))]
+      (loop [i 0 line 1 acc (transient [])]
+        (if (>= i n)
+          (persistent! acc)
+          (let [c (.charAt text i)]
+            (cond (= c \newline) (recur (inc i) (inc line) acc)
+                  (or (Character/isWhitespace c) (= c \,)) (recur (inc i) line acc)
+                  (= c \;) (recur (let [e (.indexOf text "\n" (int i))] (if (>= e 0) e n)) line acc)
+                  (#{\( \) \[ \] \{ \}} c) (recur (inc i) line (conj! acc [i (inc i) (str c) line]))
+                  :else
+                  (let [e (cond (= c \") (skip-str i) (= c \^) (skip-form (inc i)) (= c \\) (skip-tok (+ i 2)) :else (skip-tok i))
+                        lines (count (filter #(= % \newline) (subs text i e)))]
+                    ;; a string as one atom of its own, its text aside (a re-read writes a multi-line one on one line)
+                    (recur e (+ line lines)
+                           (cond (= c \^) acc (= c \") (conj! acc [i e "\"\"" line]) :else (conj! acc [i e (subs text i e) line])))))))))))
+
+(defn- int-key
+  "An integer token's key, its value (hex and decimal alike: 0x10, 16 and 16N one key), else the token itself."
+  [^String t]
+  (if-let [[_ sign hex dec] (re-matches #"([+-]?)(?:0[xX]([0-9a-fA-F]+)|(0|[1-9][0-9]*))N?" t)]
+    (str "#" (if (= sign "-") "-" "") (if hex (java.math.BigInteger. ^String hex 16) (java.math.BigInteger. ^String dec)))
+    t))
+
+(defn- hex? [^String t] (boolean (re-matches #"[+-]?0[xX][0-9a-fA-F]+N?" t)))
+
+(defn- myers
+  "The matched pairs [i j] of a shortest edit script between the vectors a and b (Myers' O(ND) diff), nil past max-d edits."
+  [a b max-d]
+  (let [n (count a) m (count b) off (inc (+ n m)) v (int-array (+ 2 (* 2 off)))
+        snake (fn [x y] (loop [x x y y] (if (and (< x n) (< y m) (= (nth a x) (nth b y))) (recur (inc x) (inc y)) x)))]
+    ;; trace: V's band [-(d-1), d-1] before step d, for the walk back
+    (loop [d 0 trace []]
+      (when (<= d max-d)
+        (let [band (java.util.Arrays/copyOfRange v (int (- off (max 0 (dec d)))) (int (+ off (max 0 d))))
+              trace (conj trace band)
+              done (loop [k (- d)]
+                     (when (<= k d)
+                       (let [x (if (or (= k (- d)) (and (not= k d) (< (aget v (+ off k -1)) (aget v (+ off k 1)))))
+                                 (aget v (+ off k 1)) (inc (aget v (+ off k -1))))
+                             x (snake x (- x k))]
+                         (aset v (+ off k) (int x))
+                         (if (and (>= x n) (>= (- x k) m)) true (recur (+ k 2))))))]
+          (if-not done
+            (recur (inc d) trace)
+            ;; the walk back from (n, m)
+            (loop [d d x n y m acc ()]
+              (if (zero? d)
+                (concat (map (fn [i] [i i]) (range x)) acc)
+                (let [band (nth trace d) at (fn [k] (aget band (+ k (dec d))))
+                      k (- x y)
+                      pk (if (or (= k (- d)) (and (not= k d) (< (at (dec k)) (at (inc k))))) (inc k) (dec k))
+                      px (at pk) py (- px pk)
+                      ;; the edit's end: one step from (px, py), then the snake to (x, y)
+                      sx (if (= pk (inc k)) px (inc px)) sy (- sx k)
+                      acc (into acc (map (fn [t] [(+ sx t) (+ sy t)]) (range (- x sx))))]
+                  (recur (dec d) px py acc))))))))))
+
+(defn- token-pairs
+  "The matched pairs [i j] of the vectors a and b: their common prefix and suffix, and Myers' diff between; nil past max-d."
+  [a b max-d]
+  (let [n (count a) m (count b)
+        p (loop [k 0] (if (and (< k n) (< k m) (= (nth a k) (nth b k))) (recur (inc k)) k))
+        s (loop [k 0] (if (and (< k (- n p)) (< k (- m p)) (= (nth a (- n 1 k)) (nth b (- m 1 k)))) (recur (inc k)) k))
+        mid (myers (subvec a p (- n s)) (subvec b p (- m s)) max-d)]
+    (when mid
+      (concat (map (fn [k] [k k]) (range p))
+              (map (fn [[i j]] [(+ i p) (+ j p)]) mid)
+              (map (fn [k] [(+ (- n s) k) (+ (- m s) k)]) (range s))))))
+
+(defn restore-hex
+  "The hex spellings of old-text's integer literals written back into new-text where a re-read turned them into decimals (WF-6-H1
+  (b)): {:text :report}. The code of both texts as atoms (code-atoms: strings, comments and metadata aside), an integer's atom
+  keyed by its value; the two aligned by their shortest edit script (Myers). An old 0x literal matched with a new decimal one
+  (the same value, at the same place of the code: the atom before or after it matched with the new one's as well) is written
+  back with the old spelling, its digits and case; the others are reported :hex-left with their old line. The text is
+  otherwise unchanged, every line kept, and it reads as the same data."
+  [^String old-text ^String new-text]
+  (let [oa (code-atoms old-text) na (code-atoms new-text)
+        holds (filterv (fn [[_ _ raw]] (hex? raw)) oa)]
+    (if (empty? holds)
+      {:text new-text :report []}
+      (let [pairs (token-pairs (mapv #(int-key (nth % 2)) oa) (mapv #(int-key (nth % 2)) na) 4000)
+            to (into {} pairs)
+            placed? (fn [i] (let [j (to i)] (or (= (to (dec i)) (dec j)) (= (to (inc i)) (inc j)))))
+            res (for [[i [_ _ raw line]] (map-indexed vector oa) :when (hex? raw)]
+                  (let [j (when pairs (to i)) nraw (when j (nth (nth na j) 2))]
+                    (cond (nil? pairs) {:left line :raw raw :how "the diff past 4000 edits"}
+                          (nil? j) {:left line :raw raw :how "no literal of its value at its place"}
+                          (hex? nraw) {:already true}
+                          (not (placed? i)) {:left line :raw raw :how "its neighbours not matched"}
+                          :else {:put [(nth na j) raw]})))
+            puts (sort-by #(- (first (first %))) (keep :put res))
+            sb (StringBuilder. new-text)]
+        (doseq [[[s e] raw] puts] (.replace sb (int s) (int e) ^String raw))
+        (let [lefts (filter :left res)]
+          {:text (str sb)
+           :report (into (if (or (seq puts) (seq lefts))
+                           [{:kind :hex :n (count puts) :k (count (filter :already res)) :left (count lefts)}] [])
+                         (map (fn [{:keys [left raw how]}] {:kind :hex-left :line left :text raw :how how}) lefts))})))))
+
+(defn carry-all
+  "carry-text, then restore-hex on its result: {:text :report}."
+  [^String old-text ^String new-text]
+  (let [{:keys [text report]} (carry-text old-text new-text) h (restore-hex old-text text)]
+    {:text (:text h) :report (into report (:report h))}))
+
+;; ---- the check
+
+(defn- canon
+  "x as data with its metadata but :column (the reader's, meaningless in Go forms)."
+  [x]
+  (let [m (dissoc (or (meta x) {}) :column)
+        c (cond (seq? x) (cons :L (map canon x)) (vector? x) (into [:V] (map canon x))
+                (map? x) [:M (into {} (map (fn [[a b]] [(canon a) (canon b)]) x))] (set? x) [:S (set (map canon x))] :else x)]
+    (if (seq m) [:meta m c] c)))
+
+(defn check-text
+  "Problems of NEW against OLD and the re-read (nil: none): comments of OLD missing from NEW, comments of NEW in neither OLD
+  nor the re-read, NEW's forms differing from the re-read's (data, metadata, positions)."
+  [old-text new-text reread-text]
+  (let [o (comment-texts old-text) n (comment-texts new-text) r (if reread-text (comment-texts reread-text) {})
+        missing (for [[c k] o :when (< (get n c 0) k)] (str "MISSING " (- k (get n c 0)) "x " c))
+        extra (for [[c k] n :when (> k (+ (get o c 0) (get r c 0)))] (str "EXTRA " (- k (get o c 0) (get r c 0)) "x " c))
+        data (when reread-text
+               (let [a (read-forms new-text) b (read-forms reread-text)]
+                 (cond (not= (count a) (count b)) [(str "DATA " (count a) " forms, the re-read " (count b))]
+                       :else (for [[i x y] (map vector (range) a b) :when (not= (canon x) (canon y))]
+                               (str "DATA form " i " (line " (:line (meta x)) ") differs from the re-read's")))))]
+    (seq (concat missing extra data))))
+
+;; ---- files and the command
+
+(defn- ae-files
+  "The .ae files under dir, relative, sorted."
+  [^String dir]
+  (let [base (.getCanonicalPath (File. dir))]
+    (sort (for [^File f (file-seq (File. dir)) :when (and (.isFile f) (.endsWith (.getName f) ".ae"))]
+            (subs (.getCanonicalPath f) (inc (count base)))))))
+
+(defn- pairs
+  "[name old new reread] of OLD and NEW: two files, or two directories (NEW's .ae files, those OLD has)."
+  [old new reread]
+  (if (.isDirectory (File. ^String new))
+    (for [f (ae-files new) :when (.isFile (File. (str old "/" f)))]
+      [f (str old "/" f) (str new "/" f) (when reread (str reread "/" f))])
+    [[new old new reread]]))
+
+(defn- line-of [{:keys [kind line n to how text] :as m} name]
+  (case kind
+    :placed (str "PLACED " name " " line (when (> n 1) (str "+" n)) " -> " to " (" how ")")
+    :present (str "PRESENT " name " " line "+" n)
+    :header-kept (str "HEADER-KEPT " name " " line "+" n " -> " to)
+    :header-moved (str "HEADER-MOVED " name " " line "+" n " -> " to)
+    :unplaced (str "UNPLACED " name " " line " (" how ") " (.trim ^String text))
+    :hex (let [{:keys [k left]} m] (str "HEX " name " " n " restored (" k " already hex, " left " left)"))
+    :hex-left (str "HEX-LEFT " name " " line " " text " (" how ")")))
+
+(defn carry-files
+  "Carries OLD's comments into NEW in place and restores OLD's hex spellings (files, or directories: NEW's .ae files that OLD
+  has); mode :hex-only restores the hex spellings alone (a NEW whose comments were carried already), :dry-run writes nothing.
+  Prints a line a comment block (PLACED, PRESENT, HEADER-KEPT, HEADER-MOVED, UNPLACED), and a file's HEX line and its HEX-LEFT
+  lines; returns the number of UNPLACED lines."
+  [old new mode]
+  (reduce + 0
+    (for [[name o n] (pairs old new nil)]
+      (let [ot (slurp o)]
+        (if-not (or (and (not= mode :hex-only) (some :comment (scan-lines ot))) (some (fn [[_ _ raw]] (hex? raw)) (code-atoms ot)))
+          0
+          (let [{:keys [text report]} (if (= mode :hex-only) (restore-hex ot (slurp n)) (carry-all ot (slurp n)))]
+            (when-not (= mode :dry-run) (spit n text))
+            (doseq [m report] (println (line-of m name)))
+            (count (filter #(= :unplaced (:kind %)) report))))))))
+
+(defn check-files
+  "The check of every pair; prints a line a problem; returns their number."
+  [old new reread]
+  (reduce + 0
+    (for [[name o n r] (pairs old new reread)]
+      (let [ps (check-text (slurp o) (slurp n) (when r (slurp r)))]
+        (doseq [p ps] (println (str p " (" name ")")))
+        (count ps)))))
+
+;; ---- the self-test (test/repr/go/carry/)
+
+(defn selftest
+  "test/repr/go/carry/CASE/{old,new,want}.ae under root: each case carried gives want.ae byte for byte with no UNPLACED (and the
+  report's kinds counted as CASE/kinds.edn says, when it has one) and
+  passes the check; and the negative controls: a comment whose form was deleted is UNPLACED, the check finds a comment
+  dropped from NEW and NEW's data changed. Prints a line a test; returns the failures."
+  [root]
+  (let [dir (str root "/test/repr/go/carry")
+        cases (sort (for [^File f (.listFiles (File. dir)) :when (.isDirectory f)] (.getName f)))
+        fails (atom 0)
+        ok! (fn [ok what] (println (str (if ok "ok   " "FAIL ") what)) (when-not ok (swap! fails inc)))]
+    (doseq [c cases]
+      (let [rd (fn [f] (slurp (str dir "/" c "/" f)))
+            old (rd "old.ae") new (rd "new.ae") want (rd "want.ae")
+            {:keys [text report]} (carry-all old new)
+            unplaced (filter #(= :unplaced (:kind %)) report)
+            kinds (into (sorted-map) (frequencies (map :kind report)))
+            ;; kinds.edn, when the case has one: the report's kinds, counted
+            kf (File. (str dir "/" c "/kinds.edn"))
+            want-kinds (when (.isFile kf) (into (sorted-map) (read-string (slurp kf))))]
+        (ok! (and (= text want) (empty? unplaced) (or (nil? want-kinds) (= kinds want-kinds)))
+             (str c ": carried as want.ae " kinds (when want-kinds " as kinds.edn")))
+        (ok! (nil? (check-text old text new)) (str c ": the check holds"))))
+    ;; the controls, on wai-compile (a block before a form whose top-level form can be deleted)
+    (let [c "wai-compile" rd (fn [f] (slurp (str dir "/" c "/" f)))
+          old (rd "old.ae") new (rd "new.ae") want (rd "want.ae")
+          ;; 1. the top-level form a block preceded, deleted from NEW (its lines blanked: the others keep their lines)
+          ol (scan-lines old)
+          blk (first (filter (fn [[k _ _]] (= k :block)) (drop-while (fn [[k l _]] (or (not= k :block) (< l 2))) (old-comments ol))))
+          al (align (read-forms (text-lines-only old)) (read-forms (text-lines-only new)))
+          a (block-anchor al (+ (second blk) (count (nth blk 2))))
+          top (first (:path a))
+          span (let [fs (read-forms (text-lines-only new))
+                     l0 (:line (meta (nth fs (get (align-tops (read-forms old) (read-forms new)) top))))
+                     l1 (if (< (inc top) (count fs)) (dec (:line (meta (nth fs (inc top))))) (count (scan-lines new)))]
+                 [l0 l1])
+          deleted (str/join "\n" (map-indexed (fn [i l] (if (<= (first span) (inc i) (second span)) "" (:text l))) (scan-lines new)))
+          r1 (:report (carry-text old deleted))
+          ;; 2. a comment dropped from the carried file
+          dropped (str/join "\n" (let [ls (scan-lines want) i (first (keep-indexed (fn [i l] (when (:whole l) i)) ls))]
+                                   (map-indexed (fn [j l] (if (= j i) "" (:text l))) ls)))
+          ;; 3. NEW's data changed: a number of the carried file altered
+          changed (.replaceFirst ^String want "\\^\\{:line (\\d+)" "^{:line 1$1")]
+      (ok! (some #(and (= :unplaced (:kind %)) (= (:line %) (second blk))) r1)
+           (str c ": control: the block at " (second blk) " UNPLACED when its form (lines " (first span) "-" (second span) ") is deleted"))
+      (ok! (some #(.startsWith ^String % "MISSING") (check-text old dropped new)) (str c ": control: the check finds a dropped comment"))
+      (ok! (some #(.startsWith ^String % "DATA") (check-text old changed new)) (str c ": control: the check finds NEW's data changed")))
+    ;; the control of the hex spellings, on hex-spellings: a literal whose value changed in NEW (0XAbC's 2748 as 2749) stays
+    ;; decimal, reported HEX-LEFT, and its neighbours are restored still
+    (let [c "hex-spellings" rd (fn [f] (slurp (str dir "/" c "/" f)))
+          old (rd "old.ae") new (.replace ^String (rd "new.ae") " 2748 " " 2749 ")
+          {:keys [text report]} (restore-hex old new)]
+      (ok! (and (.contains ^String text "0x0040000) 2749 (bit-and x 0xFF00)") (not (.contains ^String text "0XAbC"))
+                (some #(and (= :hex-left (:kind %)) (= "0XAbC" (:text %))) report))
+           (str c ": control: a literal whose value changed stays decimal, HEX-LEFT")))
+    @fails))
+
+(defn -main
+  "carry-comments [--dry-run|--hex-only] OLD NEW | --check OLD NEW [REREAD] | --selftest"
+  [& args]
+  (let [st (case (first args)
+             "--selftest" (selftest (or (System/getenv "ARBACE_ROOT") (.getCanonicalPath (File. "."))))
+             "--check" (let [[o n r] (rest args)] (check-files o n r))
+             "--dry-run" (let [[o n] (rest args)] (carry-files o n :dry-run))
+             "--hex-only" (let [[o n] (rest args)] (carry-files o n :hex-only))
+             (if (= 2 (count args)) (carry-files (first args) (second args) :carry)
+               (do (binding [*out* *err*] (println "usage: carry-comments [--dry-run|--hex-only] OLD NEW | --check OLD NEW [REREAD] | --selftest")) -1)))]
+    (flush)
+    (shutdown-agents)
+    (System/exit (cond (neg? st) 2 (zero? st) 0 :else 1))))

@@ -1308,6 +1308,35 @@ vectors that begin lines, `:go/breaks`, `:go/end`); writing them out as text and
 back gives them again. Forms written by hand have the lines of their own text, which is what
 source lines mean: printed Go then reports the `.ae` file's lines (§12.3).
 
+Forms edited by hand after a conversion carry `;` comments, which the printer never prints, so a
+re-read (the forms' print read again) loses them. `bin/repr-go carry-comments OLD NEW`
+(`arbace.repr.go.carry`; WF-1 (b), WF-1-D2 (b), the user 2026-12-17) carries them from the old
+`.ae` files into the re-read, turning only blank lines into comment lines and appending only to
+line ends, so the re-read keeps its forms, its lines and its print: a block of whole-line comments
+onto the blank lines above the form it preceded (the two files' forms aligned by their lists), a
+trailing comment at the end of its code's line (the line that holds its code's tokens, metadata
+aside and hex as decimal, when the aligned lists put it elsewhere: struct fields and constants
+carry no list; WF-6-F1), an old file header the re-read rewrote from
+`go/file`'s doc kept below the new one (`HEADER-KEPT`, for review), a hand-written file header
+(a block before the file's first form, not the doc) with no room above it in the re-read moved to
+the nearest blank lines, below the imports (`HEADER-MOVED`, WF-6-E2 (b), for the same review), and
+what has no aligned form or no room reported `UNPLACED`. The re-read also writes every integer
+literal in decimal, so the carrier then restores the old files' hex spellings (WF-6-H1 (b), the
+user 2026-12-17): the two texts' code as atoms (tokens, brackets and strings, comments and metadata
+aside; an integer keyed by its value, `0x10` and `16` alike) aligned by their shortest edit script
+(Myers' diff), and an old `0x` literal matched with a new decimal one whose atom before or after
+it is matched with the new one's neighbour as well (the same place in the code, never the value
+alone) written back in the old spelling, its digits and case kept (`0x0040000`, `0XAbC`); the file
+reports `HEX N restored`, and each old `0x` literal left decimal (its value changed, its form
+deleted, its neighbours rewritten) `HEX-LEFT` with its old line. A decimal that was decimal stays
+decimal; the forms' data, lines and print are unchanged. `--hex-only OLD NEW` restores the hex
+spellings alone, in a re-read whose comments were carried already. `--check OLD NEW REREAD` holds
+the result to the old comments (none missing, none invented) and to the re-read's forms as data,
+metadata and positions included; `--selftest` runs `test/repr/go/carry/`'s cases (from wai's
+re-read, 2026-12-17, crt's, emu's, rv64i's and x86i's, and `hex-spellings`, written by hand; each
+case's report kinds counted as its `kinds.edn`) and its negative controls (a literal whose value
+changed stays decimal among them).
+
 What `:lines` does not keep: columns, and the lines of operators and brackets that gc uses as
 node positions when they are not on the line where the node begins (gc's syntax tree positions
 a binary expression at its operator, a call at its `(`, a selector at its `.`). For Go's usual
