@@ -17581,7 +17581,7 @@ The sums of the least runs: old 28.12 s, new 19.30 s, hsi 13.49 s. Every program
 Exc, runtime-exceptions, Trace and runtime-loop exit non-zero as their plans expect). `bin/core-kernel haskell --run --only` the
 62 (2 min 52 s): 62 equal, 0 fallbacks, 15,135 closures on the core, 0 refused. haskell-run-sample: 9 equal, 0 fallbacks, 23
 controls (withheld-lib's unchanged: `fallback:absent 65 closures`, absent/package), 0 failed, Nfib 1.03x; run-judging-test 36 ok.
-What remains of the fixed cost is mostly the registration of the index's 46,000 lines (42 ms in Classes; CR11-H42).
+What remains of the fixed cost is mostly the registration of the index's 46,000 lines (42 ms in Classes; CR11-H42). (Since §27.22, CR11-H43 (a): 13 ms.)
 
 ### 27.21 Decisions queue 810 adds (CR11-H39 to CR11-H42), not taken: what is built carries the recommended option
 
@@ -17660,6 +17660,82 @@ run_record_check() {
 - After: haskell-run-sample 9 programs equal, 0 fallbacks, 24 controls, 0 failed, Nfib 1.01x (00:19:36-00:22:58 UTC, the
   libraries' index made again); the reviewer's cixcheck.py (an independent reader) over the store's 850 library units' new
   indexes: 44,960 entries, 0 bad; run-judging-test 40 ok.
+
+### 27.22 The index's registration, its fixed cost (CR11-H42's follow-up, CR11-H43)
+
+On branch hs-index-h42-1222 from 710c62691 (this host, arm64, stage 0, GOMAXPROCS 4, `ulimit -v 8 GiB`). Every core run
+registers its program's index in corehs's `init` (`register`, go/arbace/corehs/twin.ae): the program's own `mod` and `fn` lines,
+then the libraries' (hs_libidx's, the 20 packages): for samples/Classes 45,855 lines (5.4 MB), 851 modules and 45,004 closures,
+each given to hs.AOTRegister with its shape, whether the run enters it or not.
+
+**Measured first** (the register of 710c62691 cut into its steps in a test of corehs's printed package, not kept: one fresh
+process a sample, as `init` meets it, a small heap; Classes's index; 5 samples, ms):
+
+| step | 710c62691 | built |
+|---|---|---|
+| the index read (os/ReadFile) | 0.8-0.9 | 0.8-1.0 |
+| its lines and fields: strings/Split twice over the text (the mod pass, the fn pass), a slice of fields a line | 4.3-6.1 + 5.7-8.5 | one pass, `parseIndex` |
+| the shapes: fmt/Sscanf `0x%x`, 45,004 calls | **25.8-29.2** | (in the pass) |
+| (the parse in all) | 36.6-53.6 | **5.5-8.3** |
+| the closures (strings/Cut, the module looked up, a `closure` and its `install` method value) | 2.0-2.3 | unchanged |
+| hs's table (45,004 inserts into `aotTable`) | 3.0-4.1 | unchanged |
+| register in all | **41.7-48.8** (45.5 MB allocated, 2 collections) | **12.6-14.7** |
+
+Six tenths of the cost were fmt/Sscanf (its reflection and its reader state, a call a shape), a quarter the two passes of
+strings/Split (a string header a field, a slice a line, both passes over 5.4 MB); the file's read is under 1 ms and what the
+registration itself must do (a closure a key and hs's map) 5-6 ms.
+
+**The change** (CR11-H43 (a)). `parseIndex` reads the index's text once: a line is cut at its newline and its fields at their tabs
+in place (strings/IndexByte, substrings of the one string, no slice of fields), a `mod` line of three or four fields gives its
+module (a later line of the same name replacing it), an `fn` line of three fields its key and its shape, `hexShape`: "0x" then hex
+digits (strconv/ParseUint, base 16, at most 64 bits) and nothing else. `registerAll` then registers the fn lines of a listed
+module in the index's order, as before (an fn line before its module's mod line still registered: the modules are all read
+first). The index stays the text it was, made by the same code (hs_units, hs_libidx), the same key; the `.cix` and M1's and
+M2's guarantees are untouched (a unit hs_cix cannot index is listed without a fourth field and read whole; a changed hs_cix
+remakes every index). `scanIndex`, the parse as it was (strings/Split, fmt/Sscanf), stays as the reference
+(`CORE_HASKELL_REGISTER=sscanf`); `CORE_HASKELL_REGDUMP=FILE` writes the map registered (KEY TAB SHAPE TAB NAME TAB UNIT TAB
+INDEX, a key's last line, sorted) and ends the process, for the control. One difference, by design: fmt/Sscanf took a shape
+with text after its digits ("0x1fz" as 0x1f) or spaces after "0x"; parseIndex refuses such a line (status 125, `corehs: index line
+"..."`, the message an unscannable shape had) where the reference registered a prefix. hsi aot's `%#x` writes neither.
+
+**The control**, haskell-run-sample's **index-register** (FIND `index:register`, Nfib: no run; `hs_index_register`,
+bin/lib/core/haskell-run): the program's whole index (Nfib's own closures, then the libraries') registered by both parsers, the
+two maps equal key for key and as many keys as the index's fn lines of a listed module (awk's count, never none); a crafted index
+of the format's corner lines (an fn line before its mod line, a module listed twice, a key twice, upper case hex with leading
+zeros, a key with no name, lines of two, four and five fields, an empty line, no final newline: 6 keys) alike; and `0x1fz`
+refused by name. Failing first: 710c62691's hscore has no dump (its run of `--prog /regdump/stg` panics, status 2): FAIL. Four
+mutants of parseIndex, each built by hand (the printed twin.go patched) and each caught on Classes's index: a mod line's fourth
+field dropped (the maps differ: 89,920 lines), the last line skipped when it has no newline (the crafted index: 5 keys where
+6), an fn line before its module's mod line skipped (5 where 6), an fn line right after a mod line skipped (the maps differ, 2
+keys).
+
+**Classes's run** (its core side as hs_one runs it, `date +%s.%N` around the process; the same index, Classes's own lines and
+the libraries' of the store; the four sides rotated, 5 rounds, 11:23:45-11:24:32 UTC): hsi alone best 0.179 s; the core with
+710c62691's hscore **0.243 s**, with this one **0.216 s**, with this one and `CORE_HASKELL_REGISTER=sscanf` 0.246 s (the
+difference the parse's alone); the core's fixed cost over hsi from 64 ms to 37 ms, the outputs alike (163 closures on the
+evaluator). What is left of the registration, about 13 ms, is a third parse and two thirds closures and hs's table.
+The proof, `bin/core-kernel haskell-run-sample` once at 3091b9efd (11:26:49-11:32:32 UTC, the lowering's key new to this
+worktree, so every unit lowered and the libraries' index made again): 9 programs equal (Classes 0.23 s / hsi 0.20 s), 0
+fallbacks, 2,014 closures on the core, 26 controls, 0 failed (index-register: 44,964 keys alike from Nfib's 45,815 lines); the
+speed line Nfib core 3.10 s, hsi 3.26 s, ratio 0.95. Its status 1 is the testsuite's two programs (ffi014 and conc040, run
+because this worktree has the testsuite's tree), refused cover:nocore on both sides alike before any Haskell ran: hsi_run_native
+(bin/lib/hsi/plan.bash) skips the C node program's build when neither `c.ok` nor `c_hash` is there (haskell-run never sets
+c_hash, bin/lib/hsi/check does), so `--c c.nodes` names no file; untouched here, a finding for its own slice. run-judging-test: 68
+ok.
+
+### 27.23 Decisions H42's follow-up adds (CR11-H43), not taken: what is built carries the recommended option
+
+**DECISION CR11-H43: the index's registration.**
+- (a) **A hand-written parse of the same text, one pass, no fmt/Sscanf and no slice of fields** (built): 42 ms to 13 ms (the parse
+  6 ms), the index the text humans read and haskell-run writes, nothing new to key or to keep; the old parse kept as the
+  control's reference.
+- (b) A binary table of the libraries' lines made once with the libraries' index (hs_libidx) and keyed as M2 keys the `.cix` (its
+  maker's digest, the unit's size): saves at most the parse's 6 ms more (the closures and hs's table, 6 ms, stay), at the price of
+  a second derived file, its writer and its staleness rules, and an index no longer read as written.
+- (c) Lazy registration: hs's registry asks corehs for a key when hsi compiles a closure, in place of 45,000 entries made each run
+  (both the parse and the table gone for the closures a run never enters): a change to hsi's own runtime (go/arbace/hs, its
+  records' key), outside this slice; the follow-up if the 13 ms left ever matter.
+- *Recommended: (a).*
 
 ## 28. CR11: Go's evaluator over goi's machine (slice 2, queue 716)
 
