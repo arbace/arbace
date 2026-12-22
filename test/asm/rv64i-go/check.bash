@@ -38,16 +38,21 @@ for n in "${names[@]}"; do
   n_ok=$((n_ok + 1)); echo "rv64i go-check: $n: to its end, its output as wanted ($(tail -1 "$gw/$n/rv64i.err" | sed 's/^rv64i: //'))"
 done
 echo "rv64i go-check: $n_ok of ${#names[@]} Go programs"
-while read -r id subj ref inj; do
+# a control's stated outcome (fail-open-2-1222, the sweep's item 4): STATUS taken by OUTCOME's `timeout` (124) or `exit:N`, joined by `|`
+control_outcome() { local o; for o in ${2//|/ }; do case $o in timeout) [ "$1" = 124 ] && return 0 ;; exit:[0-9]*) [ "$1" = "${o#exit:}" ] && return 0 ;; esac; done; return 1; }
+while read -r id subj ref inj out; do
   case $id in ''|'#'*) continue ;; esac
   case $ran in *" $subj "*) ;; *) continue ;; esac
   [ -f "$gw/$subj/rv64i.out" ] || continue
   so=$gw/$subj/rv64i.out
   if [ -n "${inj:-}" ]; then
-    so=$gw/$subj/rv64i.inject.out
-    (cd "$gw/$subj" && RV64I_LINUX_INJECT=${inj#linux:} timeout "${RV64I_CONTROL_TIMEOUT:-20}" "$exe" run "./$subj" > rv64i.inject.out 2> rv64i.inject.err) || true
+    so=$gw/$subj/rv64i.inject.out ist=0
+    (cd "$gw/$subj" && RV64I_LINUX_INJECT=${inj#linux:} timeout "${RV64I_CONTROL_TIMEOUT:-20}" "$exe" run "./$subj" > rv64i.inject.out 2> rv64i.inject.err) || ist=$?
+    if ! control_outcome "$ist" "${out:-}"; then
+      echo "FAIL: control $id: $subj's run under $inj ended with status $ist, not its stated outcome ${out:-(none stated)}"; bad=1; continue
+    fi
   fi
   if cmp -s "$so" "$root/test/asm/rv64i-go/$ref/want.txt"; then echo "FAIL: control $id: $subj's run${inj:+ under $inj} passes as $ref"; bad=1
-  else echo "control $id: fails as it must ($subj's run${inj:+ under $inj} judged by $ref's output)"; fi
+  else echo "control $id: fails as it must ($subj's run${inj:+ under $inj} judged by $ref's output${inj:+, status $ist as stated: $out})"; fi
 done < "$root/test/asm/controls-rv64i-go.txt"
 [ $bad = 0 ] || { echo "FAIL: rv64i go-check"; exit 1; }
