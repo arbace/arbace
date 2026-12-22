@@ -217,10 +217,14 @@ arbace_aot_key() {
 }
 
 # arbace_core_key ROOT: what the namespaces compiled from the core (ARBACE_C2J_CORE: doc/core/SPEC.md §33.9) depend on beside the
-# keys above, which leave the kernel out: the switch, whether the units go through their text (ARBACE_C2J_CORE_TEXT), the kernel's
-# sources. Nothing when it is off, so that no key moves
+# keys above, which leave the kernel out: the switch, whether the units go through their text (ARBACE_C2J_CORE_TEXT), the
+# kernel's sources, the list of the units known to be c2j's (its bytes, or that there is none), without which a unit fails the build. Nothing when it is off, so that no key moves
 arbace_core_key() {
-  case ${ARBACE_C2J_CORE:-0} in 0) ;; *) echo "core $ARBACE_C2J_CORE${ARBACE_C2J_CORE_TEXT:+ text}"; (cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum) ;; esac
+  case ${ARBACE_C2J_CORE:-0} in 0) return 0 ;; esac
+  echo "core $ARBACE_C2J_CORE${ARBACE_C2J_CORE_TEXT:+ text}"
+  (cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
+   k=${ARBACE_C2J_CORE_KNOWN:-test/core/c2j-core.edn}
+   if [ -f "$k" ]; then echo "known $(sha256sum < "$k")"; else echo "known none"; fi)
 }
 
 # arbace_reader_runtime_key ROOT: the part of the runtime the compilation of repr/java's reader depends on (bin/arbace-go's

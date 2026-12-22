@@ -144,6 +144,12 @@
 (def ^:dynamic *n* nil)                  ; the next value name's number, a volatile
 (def ^:dynamic *ids* nil)                ; the unit's next operation id, a volatile
 
+;; core-prov-1222 (SPEC.md §38.2): nil, or a HashMap the raising fills: an operation's id -> the [KIND ORIGIN] of the node it is of,
+;; when the node has one (arbace.c.build/attach-origins puts them in the commands' metadata); *at* the node's being raised
+(def ^:dynamic ^HashMap *from* nil)
+(def ^:dynamic *at* nil)
+(defn- from-of [x] (or (:arbace.c.build/from (meta x)) *at*))
+
 (defn- next-id! [] (let [i (long @*ids*)] (vreset! *ids* (inc i)) i))
 
 (defn- refuse [& msg] (throw (ex-info (apply str msg) {:core/raise true})))
@@ -166,6 +172,7 @@
   operation before its regions' blocks, a block before its operations (SPEC.md §6, as k/assign-ids gives them)."
   [nm operands attrs rt & [regions-fn]]
   (let [id (next-id!)
+        _ (when (and *from* *at*) (.put *from* id (if (= 'scf.yield nm) [:yield] *at*)))
         regions (when regions-fn (regions-fn))
         r (when rt (fresh))
         ts (mapv #(.get *types* %) operands)
@@ -193,7 +200,14 @@
 
 (def ^:private empty-region (list 'region))
 
-(declare raise-v raise-e raise-s)
+(declare raise-v* raise-e* raise-s*)
+
+(defn raise-v
+  "A node of class cls (:i :f :w) raised: its operations emitted, its value's name returned."
+  [cls x]
+  (if *from* (binding [*at* (from-of x)] (raise-v* cls x)) (raise-v* cls x)))
+(defn raise-e "An effect node (ci's E) raised." [x] (if *from* (binding [*at* (from-of x)] (raise-e* x)) (raise-e* x)))
+(defn raise-s "A statement node (ci's S) raised." [x] (if *from* (binding [*at* (from-of x)] (raise-s* x)) (raise-s* x)))
 
 (defn- shape! [x n]
   (when-not (and (seq? x) (= n (count x))) (refuse "a node of no shape this raising knows: " (k/pr-data x))))
@@ -237,9 +251,7 @@
 
 (defn- head [x] (when (seq? x) (first x)))
 
-(defn raise-v
-  "A node of class cls (:i :f :w) raised: its operations emitted, its value's name returned."
-  [cls x]
+(defn- raise-v* [cls x]
   (let [h (head x)]
     (if-let [[_ kc :as e] (by-kind h)]
       (if (= kc cls) (raise-table e x) (refuse "a node of class " (name kc) " where ci's loader takes " (name cls) ": " (k/pr-data x)))
@@ -269,9 +281,7 @@
                                (raise-call cls x))
         (refuse "a node of no kind ci's loader takes as " (name cls) ": " (k/pr-data x))))))
 
-(defn raise-e
-  "An effect node (ci's E) raised."
-  [x]
+(defn- raise-e* [x]
   (let [h (head x)]
     (case h
       ei (do (shape! x 2) (raise-v :i (nth x 1)))
@@ -284,9 +294,7 @@
       (refuse "an effect of no kind the raising keeps (a bare node as an effect?): " (k/pr-data x))))
   nil)
 
-(defn raise-s
-  "A statement node (ci's S) raised."
-  [x]
+(defn- raise-s* [x]
   (let [h (head x)]
     (case h
       x (do (shape! x 2) (raise-e (nth x 1)))

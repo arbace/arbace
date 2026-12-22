@@ -1046,3 +1046,46 @@ With it oneshot-1222 (d9144e570; §32.17, tools/oneshot): the one-shot capture r
 
 fail-open-2-1222 (702b456d1): the next four places of the sweep where a gate step could pass without judging: goi's essential programs are each held to :pass (all 828 are); C23's round trip keeps its own exit status (0 on main); a native control of repr/go whose two files are in the run and that no level judged fails the check; the ISA emulators' injected controls state the
 status they must end with (measured on the emulator builds of 12-17). Read by the main session, a non-author; its four tests pass on the merged tree. Not run: repr/go's whole native check and the emulators' loops on a build of main; both belong to steps that are due at the final head, where a wrong refusal would show.
+
+## 2026-12-22 17:37 UTC: fail-open-3-1222 lands: the sweep is done
+
+fail-open-3-1222 (87e8342f3): the rest of the sweep for gate steps that can pass without judging. A control whose subject the run holds, but whose dump, row or reason is missing, is `:unjudged` now and fails (C's tokens, parse and round trip); a listed name that the corpus does not hold is refused (C++'s diagnostics, OCaml, Python, goi, repr/go);
+a part that judged no file fails; the assembler's controls fail when a file of a corpus that ran whole is gone. One was a real hole: goi's annotations took the parsed forms of Go's sources whenever their directory existed, also those of an older reader or of a read that failed; they are reused only under a key now (the corpus, Go's version, the reader), so the
+first run after this reads them again. Read by the main session, a non-author; its seven tests pass on the merged tree. No crop's step has run whole with it: at the final head a control may show as :unjudged that was silently left until now, and that would be a finding, not a fault of the step.
+
+## 2026-12-22 17:48 UTC: c-flat-aot-1222 and clj-build-1222 land, both off by default
+
+c-flat-aot-1222 (8c06835d2; doc/core/SPEC.md §16.25 on, FL11 (a)): C's own ahead-of-time route can take its Go forms from the flat unit through flatc instead of the older translator cf2g: CI_AOT_ROUTE=flat, cf2g the default. The non-author review found no program whose forms differ between the two; its findings were in the frame: a run stopped early could leave its
+mark on another's (what a corpus's runs are is written among them now), bin/gate let the switch through (it drops it and seven others now), and a fallback to cf2g would not have been noticed (the number of functions flatc compiled is counted and required). The retirement of cf2g's expression cases (c-flat-aot-retire-1222) is built and does NOT land before six
+comparison runs over the C, C++, LLVM IR, Rust and Rust std corpora; the review found that its keys lacked arbace/kernel, cured there. No C++ or Rust program has been compared by both routes yet.
+
+clj-build-1222 (2ec149415; §33.9 and §33.10, doc/go/BUILD.md): with ARBACE_C2J_CORE=1 a build takes the Java forms of the namespaces that the core judges equal from the core's emitter, and c2j's store may keep them; off by default. The review found one stale answer when both switches are on (a call to a variable declared before its protocol asked the live
+variable, which no key holds): the analysis writes its answer on the call now. No namespace of the core's has run as compiled Go in a build; clj-run-1222, which did that for two programs by hand, follows. Owed before the switch goes on: that run, the whole tree's compile from the core cold and warm, the suites, the fixpoint.
+
+## 2026-12-22 17:56 UTC: cstruct-seq-1222 lands: C's sequenced operations are marked
+
+cstruct-seq-1222 (ba03dc1ef; doc/core/SPEC.md §11.2, §11.4, §11.5), CR4a's second open question: the structured unit's definitions (test/core/cstruct.edn) say of each operation that C17 sequences whether its regions run in order (&&, ||, ?:, GNU's ?:, the comma) or its operands before its body (a call), and the judge has a step that refuses a unit whose marked
+operation lost its regions. Only operators carry the mark: a statement's regions run in the order its definition gives. The flat unit has none: there the order is the order of the text, and the passes are held to it by their own judge. core is version 10, scf 13. The non-author review found the marks right and the step's reach smaller than the text said (now a
+table of ten mutants and which step refuses each), and one place where a call is no operation: inside the size of an array type in a type name, sizeof(int[f(1)]); a public function lists such leaves, for whoever computes facts over calls.
+
+With it three committed node programs of today's builder: c-sample.nodes (x86-64's va_list, 92e060fd1: `cstruct-sample` had failed on main since), ops.nodes and pass-sample.nodes (the numbered names of a function's statics, 549434149, found by building at that commit and its parent). On the merged tree: cstruct-sample passes; native-exe-sample's amd64 part, the
+new ops.nodes included, has no failing row. Owed: native-sample on amd64, the cstruct corpora with the new step.
+
+## 2026-12-22 18:04 UTC: core-prov-1222 and managed-steps-1222 land
+
+core-prov-1222 (b8b38a3ca; doc/core/SPEC.md §38), CRS13 (b): provenance across the core's stages. A unit that a pass has changed names the operations each new one replaces, back to the crop's form; an image or an executable built with --pc has a table beside it, and `bin/core-kernel where` answers for an address, a fault or a core file: the instruction, the flat operation,
+the structured one, the C form and its line. Without --pc nothing is written and the bytes are the same on both processors, with the allocator off, block and loop. The non-author review placed 33 faults against gcc's line table: 20 on gcc's line, 5 a line off (a form's line is where it begins), none wrong with a fresh table. It found that an old
+table of another image was believed (the table carries the image's SHA-256 now), and that the marks would have changed the allocator's code once merged (they are not items the passes see). Three more committed node programs that no longer were the builder's, native-shape, native-va and frame-sample, are made again, each cause named by commit in the report.
+Decisions CRS13-P1 to P7, built as recommended, not ruled. A gate step of its own, core-prov-sample.
+
+managed-steps-1222 (4e0ab3a2e): JavaScript's managed compiler has a gate step (five of its 17 mutants; the whole sample takes over ten minutes); the other four crops had theirs.
+
+On the merged tree, with cstruct-seq-1222: `prov sample` 86 rows, native-exe-sample 78 rows (before the join), both 0 failed. Owed: passes-sample, native-sample, the audits of the two new steps.
+
+## 2026-12-22 18:20 UTC: cr12-depth-1222 lands: one bound for the depth of calls, native or not
+
+cr12-depth-1222 (d194605c2; doc/core/BACKEND-PILOT.md §33): a function the native back end compiled did not count against the bound of the depth of calls (1<<18), so a deep recursion of native functions went past it and ended at the stack's own limit. Now every native frame counts, on both processors, and gives the evaluator's fault at the evaluator's
+depth; the C stack the image runs on is large enough for the bound. The non-author review found Go's own stack limit (1 GB by default, half of it usable for a doubling stack) reached before the bound where native code and the evaluator call each other: tools/flatrun and tools/boundrun raise it to 2 GB (debug.SetMaxStack), which costs up to 2.2 GB
+resident at the bound. On the merged tree, amd64: `native-sample --only depth` 53 judged, 0 failed; arm64 on the Mac the same count, and 13 of 54 failing with Go's default limit.
+
+One shape stays above it and is named in §33: calls of the evaluator inside nested loops, fatal by Go between 245,625 and 262,143 frames. Lowering the bound to 1<<17 would close it; the user decides. core-native-sample declares 4 GiB. Owed: the whole native-sample, amd64, at the final head.

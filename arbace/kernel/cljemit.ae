@@ -235,21 +235,16 @@
   (constantly false))
 
 (defn- proto-var
-  "The var name of a protocol's fn whose call compiled code makes on the target's own method (InvokeExpr): [VAR INTERFACE METHOD],
-  or nil."
-  [^String nm nargs]
-  (let [i (.indexOf nm "/") v (find-var (symbol (subs nm 0 i) (subs nm (inc i)))) pvar (when v (:protocol (meta v)))]
-    (when (and pvar (pos? nargs))
-      (let [p @pvar on (:on p) c (when on (try (class-named (str on)) (catch Throwable _ nil)))]
-        (when (and c (not (*made-at-run-time?* c)))
-          (let [mk (get (:method-map p) (keyword (str (.-sym ^arbace.lang.Var v))))
-                ms (when mk (filterv #(and (= (munge (name mk)) (.getName ^java.lang.reflect.Method %))
-                                           (= (dec nargs) (.getParameterCount ^java.lang.reflect.Method %)))
-                                     (.getMethods c)))]
-            (when (= 1 (count ms))
-              (when (some #(.isPrimitive ^Class %) (cons (.getReturnType ^java.lang.reflect.Method (first ms)) (.getParameterTypes ^java.lang.reflect.Method (first ms))))
-                (refuse :proto-primitive "a protocol's method of primitive types: " (str (first ms))))
-              [v c (first ms)])))))))
+  "What the call o of the var named nm makes on the target's own method (InvokeExpr) when the analysis found it a protocol fn's (the
+  fact :clojure.proto): [VAR INTERFACE METHOD], or nil."
+  [^String nm o]
+  (when-let [[mem desc] (:clojure.proto (:a o))]
+    (let [c (class-named (first (split-member mem)))]
+      (when-not (*made-at-run-time?* c)
+        (let [i (.indexOf nm "/") ^java.lang.reflect.Method m (find-method mem desc)]
+          (when (some #(.isPrimitive ^Class %) (cons (.getReturnType m) (.getParameterTypes m)))
+            (refuse :proto-primitive "a protocol's method of primitive types: " (str m)))
+          [(find-var (symbol (subs nm 0 i) (subs nm (inc i)))) c m])))))
 
 (declare shape-ops)
 
@@ -272,7 +267,7 @@
                 (when (and infn (= 'core.call-indirect (:op o)))
                   (let [f (defs (first (:in o))) g (if (= 'obj.cast (:op f)) (defs (first (:in f))) f)]
                     (when (= 'unit.global-get (:op g))
-                      (when-let [pv (proto-var (:name (:a g)) (dec (count (:in o))))]
+                      (when-let [pv (proto-var (:name (:a g)) o)]
                         {:gone #{(:r g) (when-not (identical? f g) (:r f))} :in (rest (:in o))
                          :o (assoc o :op 'clj.proto :a {:proto pv :dynamic (:dynamic (:a g)) :args (vec (rest (:in o))) :clojure.renamed (:clojure.renamed (:a o))})})))))
         guard (fn [o i ops]

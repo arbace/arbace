@@ -13,7 +13,8 @@
   - every var called that may be linked, with its link interface (the primitive signature and the
     speculation mask of the arity called: arbace.c2j.emit's site-facts);
   - every class, method, field and constructor with what the emission asks of it;
-  - the classes' names already taken when the unit is emitted.
+  - the classes' names already taken when the unit is emitted;
+  - whose code it is: c2j's, or the core's (arbace.c2j.emit/*unit-code*) with the digest of the sources that make it.
   A macro is in the key by its expansion, which the tree is (DHS3 (a)). The numbers of the source's
   id space in names (fn__1869000009) are each written as their order of first appearance.
 
@@ -318,6 +319,8 @@
       (out kind) (out " ") (out (:unchecked-math ctx)) (out " ") (out column)
       (out (cond (nil? base) " absolute" (= base mbase) "" (nil? mbase) " no-line" :else " own-line"))
       (when-not mbase (out " =") (out line))
+      ;; made from the core: by the lowering and the emitter, which the code key does not name
+      (when (e/core-source? (:src ctx)) (out " core ") (out (:core-key st)))
       (out " ") (when-let [x (e/unit-ns [kind nil nil nil nil expr])] (out (.-name ^Namespace x)))
       (doseq [ev events
               :let [ev (vec ev) k (first ev) n (nth ev 1)]]
@@ -666,14 +669,18 @@
     (apply str (for [^File f (sort-by #(.getName ^File %) (.listFiles (io/file e/jrt-dir))) :when (.isFile f)]
                  (str (.getName f) " " (e/sha256-hex (slurp f)) "\n")))))
 
+(defn- sources-digest "The digest of sources ([path bytes] ...)." [sources]
+  (e/sha256-hex (str/join "\n" (for [[p b] sources] (str p " " (e/sha256-hex (String. ^bytes b "UTF-8")))))))
+
 (defn open
   "A store in directory dir for one run of the back end, or a string: why it can not be used.
   sources: the back end's own ([path bytes] ...: the namespaces it runs, arbace.core among them), nil
   when not known. With check, a unit kept is emitted too, and what its entry restores compared with
   that, a difference an error (finish's: a key that does not cover what the emission reads, an entry
   restored as something else), its entry removed. moved: a fn, nil while the sources and jrt's files are
-  those the run began with, else why not (arbace.build.running/code's): then nothing is written."
-  [dir sources {:keys [check report moved]}]
+  those the run began with, else why not (arbace.build.running/code's): then nothing is written. core: the
+  sources of the core's emitter ([path bytes] ...), when units come from it."
+  [dir sources {:keys [check report moved core]}]
   (let [runtime (:runtime *arbace-version*)]
     (cond
       (some? (System/getenv "ARBACE_C2J_ABSOLUTE_LINES")) "ARBACE_C2J_ABSOLUTE_LINES is set"
@@ -682,9 +689,8 @@
       (nil? runtime) "the host's version names no runtime key"
       (empty? sources) "the back end's sources are not on ARBACE_PATH"
       :else
-      {:dir dir :check check
-       :code-key (e/sha256-hex (str format-version "\n" runtime "\n" (System/getProperty "os.arch") "\n" (jrt-digest) "\n"
-                                    (str/join "\n" (for [[p b] sources] (str p " " (e/sha256-hex (String. ^bytes b "UTF-8")))))))
+      {:dir dir :check check :core-key (when core (sources-digest core))
+       :code-key (e/sha256-hex (str format-version "\n" runtime "\n" (System/getProperty "os.arch") "\n" (jrt-digest) "\n" (sources-digest sources)))
        :class-texts (ConcurrentHashMap.) :member-texts (ConcurrentHashMap.) :classes (ConcurrentHashMap.) :site-texts (HashMap.)
        :units (IdentityHashMap.) :later (ArrayList.)
        :rows (when report (ArrayList.)) :report report :moved moved :stopped (atom nil)
@@ -720,7 +726,7 @@
   ;; (what the emission's answers depend on, of which site-key says nothing without the first)
   (when-not (and e/*link* e/*var-fns*) (throw (ex-info "units: prepare outside the emission's bindings" {})))
   (let [t0 (System/nanoTime)
-        us (vec (for [[_ units] sources, [u um] units] [u (assoc ctx :unchecked-math um :base (e/unit-base u))]))
+        us (vec (for [[src units] sources, [u um] units] [u (assoc ctx :src src :unchecked-math um :base (e/unit-base u))]))
         n (count us)
         ts (object-array n)]
     (parallel n (fn [i]
@@ -741,7 +747,7 @@
     (dotimes [i n] (.put ^IdentityHashMap (:units st) (first (us i)) (aget ts i)))
     (lap! st 0 t0)))
 
-(defn- unit-name
+(defn unit-name
   "Unit u's name for a report: the var it defines, else its line."
   [[_ line _ _ _ expr]]
   (let [n (e/node expr)]
@@ -781,7 +787,9 @@
                            (-> (made t m (:const-log c) (map #(get @(:classes c) (first %)) (:classes (first entry))) (names c)
                                      (subvec @e/*link* site0))
                                (update :names #(mapv (fn [n h] (or n h)) % had)))))))
-              m (e/deep (e/unit-method (assoc ctx :const-log consts :class-log classes) k u))
+              note (atom nil)
+              m (e/deep (e/unit-method (assoc ctx :const-log consts :class-log classes :unit-note note) k u))
+              never (or never @note)
               sites (subvec @e/*link* site0)
               recs (mapv #(get @(:classes ctx) %) classes)]
           (lap! st 2 t0)
