@@ -13516,6 +13516,240 @@ pass.
   instructions were leaves and the log had no census), and a whole run's census shows what the evaluator still leaves to
   wai.
 
+### 22.10 Wasm on the flat dialect: the design (wasm-flat-1222, 2026-12-22)
+
+§22.6's evaluator runs a unit over wai's machine: its memory, stack and calls are wai's, and no other half of the core can take
+the unit. `arbace.kernel.wasmflat` lowers the same unit to the flat dialect (§10), the hub C, LLVM IR, C++ and Rust use, so CR3's
+evaluator (§12), its compiler and the own native back end (CR12) take a Wasm module with no code of their own for it. wai stays
+the oracle: an assertion's verdict must be the recorded one (test/wasm/eval-results.edn).
+
+**The path.** In: a module's unit as §22.1 lowers it (typed SSA; its items for what the operations name). Out: one fragment
+(§13.5: each function a `code` command, raised by CR2 into §10's operations), the way of LLVM IR's direct emission (§13.6) and of
+MLIR's (§35), whose fragment, integer and comparison helpers it calls. Linked with the runtime layer
+(`arbace/kernel/wasmflat/rt.c.ae`, C's fragment, as `none.c.ae` is LLVM's) and the parts of musl that names. No operation is added
+to the flat dialect, no table of test/core/ changes (CR11-W22).
+
+**Values.** An SSA value is used once and in stack order (Wasm's own), so it is the flat dialect's tree as it stands: a pure
+operation stays pending as a node until its use. A pending node that reads a local, a global or memory goes to a slot before the
+statement that writes what it reads (a call writes globals and memory); every pending node goes to a slot before control. Every
+trap is a statement of its own, made where the operation stands, so no pending node can trap and no trap moves.
+
+| Wasm type | held as |
+|---|---|
+| `i32` | an I value, zero-extended (LLVM's rule, §13.6) |
+| `i64` | an I value |
+| `f32` | its bits, an I value; widened to F for arithmetic and comparison only (CR11-W24) |
+| `f64` | an F value: every move of one keeps its bits (the slots', loads' and stores' are 64-bit moves) |
+| `funcref`, `externref` | an I value: 0 null, else a function record's address, or the host's number plus 1 |
+
+**Control** (CR11-W23). A `block` and an `if` end with a `cf.label`, a `loop` begins with one; `br` is copies to the target's
+slots and a `cf.br`; `br_if` an `scf.if` around them; `br_table` an `scf.switch` (its default the last target); the function's
+own label is a return. Block parameters and results are frame slots, a branch's values evaluated before any is assigned. What
+follows a branch, a return or `unreachable` in its region is not emitted.
+
+**Linear memory** (CR11-W25). An instance is an object of three words: the base, the length in bytes, the largest page count. A
+function that accesses memory holds the base and the length in two slots (the window), read at entry and again after what may
+grow it: `memory.grow`, and a call from which one can be reached. A call that leaves the module (an import's but spectest's, or
+one through a table) counts as reaching every function of the module, whether its memory is shared or private: the function
+called can come back through a table the module wrote into. The window is all a function keeps over a call; globals and tables
+are read from their objects at each use, and a value read before the call goes to a slot.
+An access of N bytes at address `a` and offset `o` traps unless
+`a + o + N <= length`, computed in 64 bits (`a` and `o` are 32-bit, so nothing wraps); then it is a `flat.load` or `flat.store` at
+`base + a + o`. `memory.grow` allocates, copies and moves the base; at most 16384 pages, wai's bound. The first storage of a small
+memory or table is a static object (CR11-W33). `memory.fill`, `copy` and
+`init` check their whole range before the first byte, in the layer.
+
+**Globals** are objects of 8 bytes; an imported global is the exporting module's object. **Tables** are instances as memories are
+(the elements' address, their count, the largest count), an element 8 bytes. A function named by an element segment, a table
+or `ref.func` has a record: its signature's key, its code address. `call_indirect` traps in the spec's order: the index past the
+count ("undefined element"), a null ("uninitialized element"), another key ("indirect call type mismatch"); then it is a
+`core.call-indirect` through the record. A signature's key is a number made from its types alone (CR11-W28), so two modules
+agree on it without a link step.
+
+**Traps** are named exits: a call of the layer's `wf$trap(CODE, OPERAND)`, which does not return. Under a harness it longjmps to
+the command that called (the layer's setjmp); with none it writes `wasm trap: MESSAGE` and ends the program with status 134
+(CR11-W26). The messages are eval.ml's, one table in the layer. The machine's own faults (ci's SIGFPE, SIGSEGV) are never a
+trap's meaning: division by zero, the least value by -1 and a conversion's range are tested before the operation. Exhaustion
+("call stack exhausted") is a count of nested calls, kept only by functions on a cycle of the call graph (one that calls through
+a table, or another module's function, counts as on one, so the frames of a cycle across modules are all counted), its bound
+wai's 20000 (CR11-W30).
+
+**Multi-value** (CR11-W29). The first result is the function's; the others are written through a hidden last parameter, the
+address of the caller's frame bytes.
+
+**Floats.** `add sub mul div` are `num.float`; `sqrt` ci's native; `ceil floor trunc nearest` musl's; `min`, `max` and the
+conversions compositions of comparisons and `num.conv`. `abs`, `neg` and `copysign` change the sign bit of the bits, alone,
+under every NaN rule. The rule for a NaN that arithmetic gives is **one definition**, `nan-result` (CR11-W27).
+
+**Imports.** A function, global, table or memory exported by a module of the same script, or by the layer's `spectest`, is that
+module's symbol, resolved by the lowering, a function's by its signature and a global's by its type too; any other import is refused
+(`import`). Limits and mutability are not compared (assert_unlinkable's subject, refused as `link`). Host functions through
+§20's boundary dialect are a later slice's (CR11-W31).
+
+**Refused by name** (`(ex-info ... {:wasmflat/class CLASS})`, the module never lowered in part): `simd`, `gc` (struct, array,
+i31, casts, recursion groups, subtyping; a reference to a module's own function type is taken, but not in a signature that is
+compared), `exceptions`, `atomics` (and shared memories), `tail-call`, `memory64` (and table64),
+`wide-arithmetic`, `page-size` (a memory of its own page size), `import`, `instance` (a module instantiated twice).
+
+**The judge.** A script's modules and commands become one program: each module's fragment, each command a row of a table (a
+thunk, its arguments), the layer's `main` running the rows in order and printing each one's status and result bits. The rows are
+compared with the script's expected values, and each verdict with wai's recorded one. Where the script allows a class of NaNs
+(`nan:canonical`, `nan:arithmetic`: an instruction generated it) this side's result must be the one the rule gives, bit for bit
+(CR11-W32, as §22.8's evaluator); wai's own was judged by the class. Any
+other NaN is compared bit for bit, as is an integer a NaN's bits reached. A command that gives results no assertion expects is
+`unjudged`, a class counted apart, never equal.
+
+### 22.11 Decisions this slice adds (CR11-W22 to CR11-W33), not ruled but W27: what is built carries the recommended option
+
+**CR11-W22: what Wasm needs that the flat dialect lacks.** Checked memory access, traps with a message, an f32 whose bits stay,
+rounding to an integral value, bit counts.
+- (a) **Compositions and calls**: the check a comparison and a branch, a trap the layer's call, f32 as bits, rounding musl's,
+  counts ci's natives.
+- (b) Operations of the dialect (`flat.load {:bound ...}`, `core.trap` with an operand, `num.math`): every half (the evaluator's
+  table, the compiler, both ISAs' templates) learns them, and C's node program has none of them, so CR2's lowering would refuse
+  the unit.
+- *Recommended: (a).* (b) for the checked load alone, if the native timing shows the check's cost.
+
+**CR11-W23: structured control.**
+- (a) **Labels and jumps** (LLVM IR's emission): one rule for every branch, any depth.
+- (b) `scf.loop` and `scf.scope` with break and continue: the dialect's break leaves one loop; Wasm's leaves N levels, so labels
+  stay beside it.
+- *Recommended: (a).*
+
+**CR11-W24: an f32's holding.** §10.2 holds a float widened to F, and narrowing one back rounds.
+- (a) **Bits in I, widened at an arithmetic use**, the result of arithmetic kept in F while it is pending (it is never a
+  signaling NaN, so both directions are exact).
+- (b) F everywhere: crt's `F32ToF64` keeps a signaling NaN on purpose, but by a branch at each load and store on amd64.
+- *Recommended: (a):* a value only moved costs an integer move.
+
+**CR11-W25: the window.**
+- (a) **Base and length in slots, read again after what may grow the memory.**
+- (b) Read from the instance at each access: two loads more an access.
+- (c) The largest size reserved at once and the check left to a guard page: ci's memory has no guard pages, and a fault would be
+  a machine fault, not a trap.
+- *Recommended: (a).*
+
+**CR11-W26: a trap's exit.**
+- (a) **One call that does not return; the harness's setjmp catches it.**
+- (b) A pending flag tested after each call (C++'s protocol, §13.7 Q4): a test a call.
+- (c) `core.trap`: SIGILL ends the program, so each trapping assertion would be a run of its own.
+- *Recommended: (a).*
+
+**CR11-W27: the NaN arithmetic gives: ruled** (CR11-W19, the user, 2026-12-22: option (c)). Every NaN a float instruction
+generates is the canonical one, positive: `7fc00000`, `7ff8000000000000` (Wasm 3.0's deterministic profile,
+document/core/appendix/profiles.rst: "all NaN values generated by floating-point instructions are canonical and positive").
+That is `num.float`, `min`, `max`, `sqrt`, the roundings, `demote` and `promote`; the instructions that only touch the sign bit,
+loads, stores and reinterpretations keep every bit. `nan-result` is the rule's one definition here, as
+`canon32` and `canon64` are §22.8's evaluator's.
+What the rule costs an operation on amd64, whose default NaN is negative:
+
+| rule | the path of a result that is no NaN | the operands | a NaN's path |
+|---|---|---|---|
+| the machine's own | nothing | not kept | nothing; the sign differs between amd64 and arm64 |
+| **the ruled one** | a compare of the result with itself and a branch not taken | not kept | a constant |
+| the first operand's (before) | the same | both kept until the test | two more compares, then a quieting add or the constant |
+
+On arm64 FPCR.DN set gives the ruled one with no test, a mode the process would have to hold (not built). The measured count is
+§22.12's.
+
+**CR11-W28: a signature's key.**
+- (a) **A number from the types alone**: three bits a type, parameters then results, up to 18 types; longer ones a hash's 62 bits
+  with the top bit set.
+- (b) An index interned by the link: a table every module shares.
+- *Recommended: (a).* Structural equality is the rule for the types this slice takes (no subtyping, no recursion groups).
+
+**CR11-W29: results past the first.**
+- (a) **A hidden pointer to the caller's frame.** (b) A static area: not reentrant with threads. (c) An aggregate return
+  (`retm`): every result through memory, the first too.
+- *Recommended: (a).*
+
+**CR11-W30: exhaustion.**
+- (a) **A counter in the functions on a call-graph cycle**, a cycle through another module among them. A function on no cycle is
+  not counted, so the depth can pass 20000 by the frames of such calls, a bounded number a round.
+- (b) ci's own limit: a fault, not a trap, and the native path's is another.
+- (c) The frame's address compared with a bound: a function with no frame bytes does not move it.
+- *Recommended: (a).*
+
+**CR11-W31: imports.**
+- (a) **Symbols, resolved by the lowering among the script's modules and spectest.**
+- (b) §20's boundary declarations: right for a host's C functions, needless between two modules of the core.
+- *Recommended: (a) now; (b) when a program imports a host's function (WASI).*
+
+**CR11-W33: where a memory's first storage is.** The native back end reads and writes the stack, the static data and the brk heap
+in its windows; an access anywhere else is a step of the evaluator, and musl's allocator maps (mmap).
+- (a) **A static object of the module**, up to 16 pages for a memory and 65536 elements for a table; larger ones, and any that
+  has grown, the allocator's.
+- (b) Always the allocator's: every access of a linear memory is a step (the sieve's 173 thousand).
+- (c) A native window over the mapping used last, set by the step that misses: CR12's to build, and it serves C's large blocks too.
+- *Recommended: (a) now, (c) in CR12*, after which (a) is not needed.
+
+### 22.12 As built (wasm-flat-1222, 2026-12-22)
+
+`arbace/kernel/wasmflat.ae` (the lowering), `arbace/kernel/wasmflat/rt.c.ae` (the layer: traps, instances, bulk instructions,
+spectest, the harness's `main`), `arbace/kernel/wasmflat/run.ae` (scripts as programs, the census, the judge),
+`bin/lib/core/wasm-flat` and `wasm-flat-controls` (`bin/core-kernel wasm-flat`). Neither §22.6's evaluator nor any table, template
+or reader of the flat dialect was changed.
+
+**The census** (`bin/core-kernel wasm-flat --census`; nothing run): 2,647
+modules of the testsuite, 1,711 lowered (5,955 functions), 936 refused by class, 0 thrown: simd 420, gc 213, memory64 209 (tables
+of 64-bit indices with them), exceptions 34, import 32, atomics 12, page-size 8 (the custom page sizes), tail-call 6,
+wide-arithmetic 2. Lowered means lowered: neither linked nor run, but for the sample below.
+
+**On the evaluator** (`bin/core-kernel wasm-flat`, 17 scripts, test/core/kernel/wasm-flat-sample.txt, each one program): 8,721
+verdicts, all equal to wai's record, 0 refused. §22.8's own sample (wasm-run-sample.wast), whose rows write a NaN's bits exactly:
+214 equal, 76 refused with their modules (43 memory64, 22 simd, 5 tail-call, 3 gc, 3 exceptions), so this lowering and §22.8's
+evaluator agree on every NaN both give there.
+
+**Natively on amd64** (`--native`, arbace.kernel.native as it stands): the same 8,721 verdicts, all equal; every function of every
+program accepted by the back end and by the loader (0 refused). The operations left to the evaluator are calls into the harness
+and returns to it, musl's x87 operations where a program links them, a NaN (the template's
+nan-check!: one that num.float gives or an f32's load meets), and accesses of memory the allocator mapped (one that has grown).
+
+**A compute-heavy script** (test/core/kernel/wasm-run-speed.wast: fib 30, a sum of 20 million, a sieve, a harmonic sum), whole
+process, one run each, on a busy host:
+
+| wai | corewasm | flat, evaluated | flat, native |
+|---|---|---|---|
+| 0.66 s (§22.8) | 0.81 s (§22.8) | 4.4 s | 0.35, 0.43 and 0.60 s (one other run, on the busy host, 4.9 s: not explained) |
+
+Evaluated, the flat unit is about five times slower than corewasm (why is not measured); native code is what this path is for. A
+script's build is the cost today: 3 s a script to the unit, 30 to 100 s with the native image, nearly all of
+it musl's 250 functions emitted again for each program by the interpreted back end. On arm64 the driver's default for
+REPR_ASM_TABLE (the amd64 assembler's table) is not read: a script's arm64 image was made with the variable naming no file. (Only
+arbace.asm.amd64 reads it; arm64's words are arbace.repr.asm.arm64.enc's.)
+
+**CR11-W32 and W27 measured.** The ruled NaN rule is 32 emitted instructions an operation (the canonical constant's path among
+them): f64.mul's function 120 against 88, f64.div's 322 against 290, f32.add's 363 against 331. An f32 costs more than an f64
+because each operand widens by the template that keeps a signaling NaN; the ruled rule makes that needless for arithmetic (the
+result of any NaN is the canonical one), so a widening that may quiet is an improvement open to CR12.
+
+**CR11-W33 measured.** With the allocator's storage call_indirect.wast took 45.2 s natively (20,000 nested calls, a table access a
+step each); with static storage 0.57 s. The sieve's 172,973 steps became 0.
+
+**Controls** (`bin/core-kernel wasm-flat --controls`; test/core/kernel/wasm-flat-controls.wast passes on both; each mutant fails
+exactly the rows wasm-flat-controls.txt names):
+
+| mutant | what is faulty | rows failed |
+|---|---|---|
+| no-bounds | an access's bounds check left out | #3 |
+| no-sig | call_indirect's signature check left out | #5 |
+| trap-zero | a division by zero gives 0 | #7 |
+| nan-moved | abs, neg, copysign canonicalise a NaN | #8 #9 |
+| nan-raw | arithmetic's NaN left the machine's | #10 to #12, #15 to #21 (a NaN in the second operand, two different NaNs, an invented one) |
+| own-growth | an imported function's call taken to grow only a shared memory | reenter #4, #12, #17, #18 |
+| own-depth | a cycle through another module not counted | reenter #15 |
+| keep-reads | a value read from a global or the memory kept as a node over a call | reenter #11, #12, #13 |
+
+**The re-entry** (the review's F1; wasm-flat-reenter.wast). As first built, a call of an imported function was taken to grow only a
+shared memory; a function of another module that came back through a table and grew a private one left the suspended caller its
+old window: a wrong trap, or a store into freed memory. The own-growth mutant is that rule. The speed script's program is the
+same text under both rules (it has no import, table or growth); a module pays two loads after each call that leaves it, and only
+when its memory may grow, and a counter in the functions that make such calls.
+
+**Not built:** `return_call` and `return_call_indirect`, memory64, SIMD, GC's types, exceptions, threads, a module instantiated
+twice, host functions other than spectest's; the link's own checks (assert_unlinkable) and validity (assert_invalid) are not a
+program's and stay wai's. On arm64 the 17 scripts' 8,721 verdicts are equal, evaluated and native (the review's run, at a41853c3b).
+
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
 OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):
