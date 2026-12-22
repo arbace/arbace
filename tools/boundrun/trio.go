@@ -327,20 +327,24 @@ func (t *trio) controls() bool {
 	row("cycle-lift", tr != nil && strings.Contains(tr.Error(), "holds itself"), fmt.Sprintf("a cyclic array lifted directly: %v", tr))
 	// Scheme's exit inside a callback under JavaScript's frames (CR8-J10): carried through them as jsi's abort, raised again where
 	// JavaScript was entered, so the exit is the program's with its code; the agent usable after it
-	code := func() (c int) {
+	code, other := func() (c int, other any) {
 		defer func() {
 			if r := recover(); r != nil {
-				x, isExit := r.(*scm.ExitPanic)
-				if !isExit {
-					panic(r)
+				if x, isExit := r.(*scm.ExitPanic); isExit {
+					c = x.Code
+				} else {
+					c, other = -1, r
 				}
-				c = x.Code
 			}
 		}()
 		d.scheme("scm_exit_via_js")
-		return -1
+		return -1, "no exit"
 	}()
-	sq, msg := t.jsCall(t.ag, t.global("js_square"), float64(3))
-	row("exit-through-js", code == 7 && sq == float64(9) && msg == "", fmt.Sprintf("Scheme's (exit 7) under js_apply's frames: the exit's code %d; js_square 3 after it: %v", code, sq))
+	if other != nil {
+		row("exit-through-js", false, fmt.Sprintf("Scheme's (exit 7) under js_apply's frames: not the exit but %v", other))
+	} else {
+		sq, msg := t.jsCall(t.ag, t.global("js_square"), float64(3))
+		row("exit-through-js", code == 7 && sq == float64(9) && msg == "", fmt.Sprintf("Scheme's (exit 7) under js_apply's frames: the exit's code %d; js_square 3 after it: %v", code, sq))
+	}
 	return ok
 }
