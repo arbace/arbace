@@ -6,12 +6,15 @@
 ;; region and makes it code over the tree hsi compiled, which then runs in its place; a refusal leaves hsi's tree. CORE_HASKELL_LOG,
 ;; when set, gets a line a closure: "core KEY" (the evaluator's) or "hsi KEY CLASS WHY" (hsi's interpreter: the refusal).
 ;; CORE_HASKELL_DEBUG=1: a panic's stack in its line.
+;; CORE_HASKELL_REGISTER=sscanf: the index read by scanIndex, the parse before CR11-H43 (the control's reference);
+;; CORE_HASKELL_REGDUMP=FILE: the map registered written to FILE and the process ended (haskell-run-sample's index-register).
 (in-ns 'go.arbace.corehs) (go/file "twin.go" :imports [
     [fmt "fmt"]
     [os "os"]
     [filepath "path/filepath"]
     [strconv "strconv"]
     [debug "runtime/debug"]
+    [sort "sort"]
     [strings "strings"]
     [hs "arbace/hs"]])
 
@@ -226,7 +229,99 @@ queue 810), each closure's bytes read alone when it is compiled, the index read 
       (return (aget os/Args (+ i 1)))))
   (return ""))
 
-(go/func register "register registers the closures of the program's index (map.tsv's line for its --prog).\n" [^string dir ^string prog]
+(go/type fnLine "fnLine is an index's fn line (\"fn\" TAB KEY TAB SHAPE): its key, \"UNIT:MODULE NAME\", and its shape.\n" (struct
+    ^string key
+    ^uint64 shape))
+
+(go/func hexShape "hexShape is an fn line's shape, \"0x\" then hex digits and nothing else (hsi aot's %#x), false for any other text.\n" [^string f] :results [uint64 bool]
+  (when (or (< (len f) 3) (not (strings/HasPrefix f "0x")))
+    (return 0 false))
+  (let [(values v err) (strconv/ParseUint (subslice f 2) 16 64)]
+    (return v (== err nil))))
+
+(go/func parseIndex "parseIndex is the index's modules (a \"mod\" line of three or four fields, the last of a name kept) and its fn lines
+(three fields), in the index's order: one pass over its text, each line's fields cut in place, the shape parsed by hand (CR11-H43
+(a): no fmt/Sscanf, no slice a line). A shape not hexShape's exits 125, naming its line.\n" [^string s] :results [(map string (* module)) (slice fnLine)]
+  (let [mods (lit (map string (* module)))
+        fns (make (slice fnLine) 0 (+ (strings/Count s "\n") 1))]
+    (while (> (len s) 0)
+      (let [l s]
+        (if [i (strings/IndexByte s \newline)] (>= i 0)
+          (do
+            (set! l (subslice s _ i))
+            (set! s (subslice s (+ i 1))))
+          (set! s ""))
+        (let [t1 (strings/IndexByte l \tab)]
+          (when (< t1 0)
+            (continue))
+          (let [tag (subslice l _ t1)
+                r (subslice l (+ t1 1))
+                t2 (strings/IndexByte r \tab)]
+            (when (< t2 0)
+              (continue))
+            (let [f1 (subslice r _ t2)
+                  f2 (subslice r (+ t2 1))
+                  t3 (strings/IndexByte f2 \tab)]
+              (when (and (== tag "fn") (< t3 0))
+                (let [(values v ok) (hexShape f2)]
+                  (when (not ok)
+                    (fmt/Fprintf os/Stderr "corehs: index line %q\n" l)
+                    (os/Exit 125))
+                  (set! fns (append fns (lit fnLine :key f1 :shape v)))))
+              (when (== tag "mod")
+                (if (< t3 0)
+                  (aset mods f1 (addr (lit module :path f2)))
+                  (let [f3 (subslice f2 (+ t3 1))]
+                    (when (< (strings/IndexByte f3 \tab) 0)
+                      (aset mods f1 (addr (lit module :path (subslice f2 _ t3) :ix f3))))))))))))
+    (return mods fns)))
+
+(go/func scanIndex "scanIndex is parseIndex's reference: the index read as register read it before CR11-H43, every line split into a
+slice of fields twice and each shape scanned by fmt/Sscanf (haskell-run-sample's index-register compares what each registers;
+CORE_HASKELL_REGISTER=sscanf).\n" [^string s] :results [(map string (* module)) (slice fnLine)]
+  (let [mods (lit (map string (* module)))
+        ^{:tag (slice fnLine)} fns nil]
+    (range [_ l (strings/Split s "\n")]
+      (let [fs (strings/Split l "\t")]
+        (when (and (== (len fs) 3) (== (aget fs 0) "mod"))
+          (aset mods (aget fs 1) (addr (lit module :path (aget fs 2)))))
+        (when (and (== (len fs) 4) (== (aget fs 0) "mod"))
+          (aset mods (aget fs 1) (addr (lit module :path (aget fs 2) :ix (aget fs 3)))))))
+    (range [_ l (strings/Split s "\n")]
+      (let [fs (strings/Split l "\t")]
+        (when (and (== (len fs) 3) (== (aget fs 0) "fn"))
+          (let [^uint64 shape 0]
+            (when [(values _ serr) (fmt/Sscanf (aget fs 2) "0x%x" (addr shape))] (!= serr nil)
+              (fmt/Fprintf os/Stderr "corehs: index line %q\n" l)
+              (os/Exit 125))
+            (set! fns (append fns (lit fnLine :key (aget fs 1) :shape shape)))))))
+    (return mods fns)))
+
+(go/func registerAll "registerAll registers each fn line whose module the index lists (hs.AOTRegister), in the index's order. With dump,
+the registered map (a key's last line kept) written to dump, a line a key sorted (KEY TAB SHAPE TAB NAME TAB UNIT TAB INDEX), and the
+process ended: haskell-run-sample's index-register (CORE_HASKELL_REGDUMP).\n" [^{:tag (map string (* module))} mods ^{:tag (slice fnLine)} fns ^string dump]
+  (let [^{:tag (map string string)} dm nil]
+    (when (!= dump "")
+      (set! dm (lit (map string string))))
+    (range [_ f fns]
+      (let [(values mk nm _) (strings/Cut (.-key f) " ")]
+        (when [(values md ok) (aget mods mk)] ok
+          (let [cl (addr (lit closure :md md :key (.-key f) :name nm))]
+            (hs/AOTRegister (.-key f) (.-shape f) (.-install cl))
+            (when (!= dm nil)
+              (aset dm (.-key f) (fmt/Sprintf "%s\t%#x\t%s\t%s\t%s" (.-key f) (.-shape f) nm (.-path md) (.-ix md))))))))
+    (when (!= dm nil)
+      (let [ls (make (slice string) 0 (len dm))]
+        (range [_ v dm]
+          (set! ls (append ls v)))
+        (sort/Strings ls)
+        (when [err (os/WriteFile dump (conv (slice byte) (+ (strings/Join ls "\n") "\n")) 0644)] (!= err nil)
+          (fmt/Fprintf os/Stderr "corehs: %v\n" err)
+          (os/Exit 125))
+        (os/Exit 0)))))
+
+(go/func register "register registers the closures of the program's index (map.tsv's line for its --prog): parseIndex's, or
+scanIndex's with CORE_HASKELL_REGISTER=sscanf.\n" [^string dir ^string prog]
   (let [(values b err) (os/ReadFile (filepath/Join dir "map.tsv"))
         index ""]
     (when (!= err nil)
@@ -244,29 +339,18 @@ queue 810), each closure's bytes read alone when it is compiled, the index read 
     (when (== index "")
       (logLine "nounits %s" prog)
       (return))
-    (let [(values ib ierr) (os/ReadFile index)
-          mods (lit (map string (* module)))]
+    (let [(values ib ierr) (os/ReadFile index)]
       (when (!= ierr nil)
         (fmt/Fprintf os/Stderr "corehs: %v\n" ierr)
         (os/Exit 125))
-      (range [_ l (strings/Split (conv string ib) "\n")]
-        (let [fs (strings/Split l "\t")]
-          ;; (queue 810) a fourth field: the unit's closure index (haskell-run's, a library's), its closures read alone
-          (when (and (== (len fs) 3) (== (aget fs 0) "mod"))
-            (aset mods (aget fs 1) (addr (lit module :path (aget fs 2)))))
-          (when (and (== (len fs) 4) (== (aget fs 0) "mod"))
-            (aset mods (aget fs 1) (addr (lit module :path (aget fs 2) :ix (aget fs 3)))))))
-      (range [_ l (strings/Split (conv string ib) "\n")]
-        (let [fs (strings/Split l "\t")]
-          (when (and (== (len fs) 3) (== (aget fs 0) "fn"))
-            (let [(values mk nm _) (strings/Cut (aget fs 1) " ")
-                  ^uint64 shape 0]
-              (when [(values _ serr) (fmt/Sscanf (aget fs 2) "0x%x" (addr shape))] (!= serr nil)
-                (fmt/Fprintf os/Stderr "corehs: index line %q\n" l)
-                (os/Exit 125))
-              (when [(values md ok) (aget mods mk)] ok
-                (let [cl (addr (lit closure :md md :key (aget fs 1) :name nm))]
-                  (hs/AOTRegister (aget fs 1) shape (.-install cl)))))))))))
+      ;; (queue 810) a mod line's fourth field: the unit's closure index (haskell-run's, a library's), its closures read alone.
+      ;; (CR11-H43 (a)) the 46,000 lines of a program's index (its own, then the libraries') read in one pass, fields cut in place
+      ;; and shapes parsed by hand: 42 ms of Classes's run were fmt/Sscanf's (26 ms) and two passes of strings/Split (11 ms)
+      (if (== (os/Getenv "CORE_HASKELL_REGISTER") "sscanf")
+        (let [(values mods fns) (scanIndex (conv string ib))]
+          (registerAll mods fns (os/Getenv "CORE_HASKELL_REGDUMP")))
+        (let [(values mods fns) (parseIndex (conv string ib))]
+          (registerAll mods fns (os/Getenv "CORE_HASKELL_REGDUMP")))))))
 
 (go/func init []
   (set! verbose (== (os/Getenv "CORE_HASKELL_DEBUG") "1"))

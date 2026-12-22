@@ -1,0 +1,34 @@
+;; coreflat: the native code's thread-local objects (doc/core/BACKEND-PILOT.md §26, CR12-P55): the context's word 2, which the
+;; templates read a static's address through, names a table of the running thread's: ci's own statics for the main thread, for
+;; another a copy whose thread-local entries are the objects in that thread's block (ci's IStatic, an entry at a time).
+(in-ns 'go.arbace.coreflat) (go/file "native_tls.go" :doc "coreflat: the native code's thread-local objects (doc/core/BACKEND-PILOT.md §26): a table of statics a thread.\n" :imports [
+    [sync "sync"]
+    [unsafe "unsafe"]
+    [ci "arbace/ci"]])
+
+(go/var ^{:tag bool :doc "NativeTLS: another thread's native code reads the statics through its own table; tools/flatrun --native-tls off clears it:\nthe main thread's for every thread, the control of llvm-native's fixture llvm-tls (its run must be rejected).\n"} NativeTLS true)
+
+(go/var ^{:tag (map uint64 (slice uint64)) :doc "tlsStatics holds the threads' tables by their block's address (ci's Thread.TLS): a table is a function of that address\nalone, so a block mapped again at one's address reads the same table.\n"} tlsStatics (lit (map uint64 (slice uint64))))
+(go/var ^sync/Mutex tlsMu)
+
+(go/func nativeStatics "nativeStatics is the address of the statics' table the native code of the thread t reads (the context's word 2), 0 for\nno statics: the program's own, or, for a thread with a block of its own, the thread's.\n" ^uint64 [^{:tag (* ci/Thread)} t]
+  (let [p (.-P t)
+        st (.-Statics p)]
+    (when (== (len st) 0)
+      (return 0))
+    (when (and NativeTLS (!= (.-TLS t) 0))
+      (.Lock tlsMu)
+      (defer (.Unlock tlsMu))
+      (let [(values own ok) (aget tlsStatics (.-TLS t))]
+        (when (or (not ok) (!= (len own) (len st)))
+          (let [ixs (make (slice int64) (len st))]
+            (range [i ixs]
+              (aset ixs i (conv int64 i)))
+            (set! own (make (slice uint64) (len st)))
+            (copy own st)
+            (range [i off (.TLSOffsets p ixs)]
+              (when (>= off 0)
+                (aset own i (+ (.-TLS t) (conv uint64 off)))))
+            (aset tlsStatics (.-TLS t) own)))
+        (set! st own)))
+    (return (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget st 0))))))))

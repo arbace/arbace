@@ -886,20 +886,33 @@
       ;; in another rounding mode the step (fpack's directed rounding). A significand of 0 the zero of its sign (a
       ;; pseudo-zero's too); an infinity (the exponent's ones, the bits 0-62 zero) the format's; a NaN quiet, its payload's
       ;; top bits (62 down) kept, FE_INVALID when signaling (bit 62 0). A denormal or an unnormal (the integer bit 0) and a
-      ;; result out of the normal range: the operation's step. The controls: --ldcvt-trunc no rounding up, --ldcvt-no-inexact
-      ;; no FE_INEXACT, --ldcvt-nan-raw a NaN's quiet bit not set, --ldcvt-special-sign the zeros', infinities' and NaNs' sign
-      ;; dropped
+      ;; result out of the normal range: the operation's step. An encoding the 387 does not support (crt's xunsup: the
+      ;; exponent not 0, the integer bit 0: a pseudo-infinity, a pseudo-NaN, an unnormal, a pseudo-zero) the format's
+      ;; indefinite (fff8000000000000, ffc00000) with FE_INVALID, as gcc 15.2's x86-64 code gives it (item 454, the queue's
+      ;; data/rv12); a denormal or a pseudo-denormal (the exponent 0) its step. The controls: --ldcvt-trunc no rounding up,
+      ;; --ldcvt-no-inexact no FE_INEXACT, --ldcvt-nan-raw a NaN's quiet bit not set, --ldcvt-special-sign the zeros',
+      ;; infinities' and NaNs' sign dropped, --ldcvt-unsup-value the unsupported encodings taken as before item 454 (a
+      ;; pseudo-zero a zero, a pseudo-infinity an infinity, a pseudo-NaN a NaN of its payload)
       (let [v (wreg! (gen w e env) t) [lo hi] (:w v) slow (slow-label!) ex (alloc!) b (alloc!)
             f64 (= h '.Float64)
             drop (if f64 11 40) fb (if f64 52 23) emax (if f64 2047 255)
             special (label!) inf (label!) qn (label!) zero (label!) pack (label!) up (label!) noup (label!) sign (label!) out (label!)
-            ssign (if (:ldcvt-special-sign *abi-mutants*) out sign)]
+            unsup (label!) nz (label!)
+            ssign (if (:ldcvt-special-sign *abi-mutants*) out sign)
+            old (:ldcvt-unsup-value *abi-mutants*)]
         (ins! (list 'and (X ex) (X hi) (imm 0x7fff)))
         (ins! (list 'movz (X 17) (imm 0x7fff)))
         (ins! (list 'cmp (X ex) (X 17)))
         (bcond! "eq" special)
-        (cbz! lo zero)
-        (br! slow (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))
+        (if old
+          (do (cbz! lo zero)
+              (br! slow (fn [off] (list 'tbz (X lo) (imm 63) (imm off)))))
+          ;; the exponent 0: a zero, else a denormal's or a pseudo-denormal's step; else the integer bit 0: unsupported
+          (do (cbnz! ex nz)
+              (cbz! lo zero)
+              (b! slow)
+              (deflabel! nz)
+              (br! unsup (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))))
         (mov-imm! 16 (if f64 15360 16256))
         (ins! (list 'subs (X ex) (X ex) (X 16)))
         (bcond! "le" slow)
@@ -933,6 +946,7 @@
         (ins! (list 'bfi (X b) (X ex) (imm fb) (imm (- 64 fb))))
         (b! sign)
         (deflabel! special)
+        (when-not old (br! unsup (fn [off] (list 'tbz (X lo) (imm 63) (imm off)))))
         (ins! (list 'lsl (X 16) (X lo) (imm 1)))
         (cbz! 16 inf)
         (br! qn (fn [off] (list 'tbnz (X lo) (imm 62) (imm off))))
@@ -946,6 +960,11 @@
         (deflabel! inf)
         (mov-imm! b (if f64 0x7ff0000000000000 0x7f800000))
         (b! ssign)
+        ;; an unsupported encoding: the indefinite, its sign set, FE_INVALID (item 454)
+        (deflabel! unsup)
+        (raise-flags! 1)
+        (mov-imm! b (if f64 -2251799813685248 0xffc00000))
+        (b! out)
         (deflabel! zero)
         (ins! (list 'movz (X b) (imm 0)))
         (when (:ldcvt-special-sign *abi-mutants*) (b! out))
@@ -1065,11 +1084,20 @@
     {:w [lo hi] :own true}))
 
 (defn- gen-wtest
-  "crt's IsZero of the wide w of type t, its truth when truth (not IsZero), as 0 or 1."
+  "crt's IsZero of the wide w of type t, its truth when truth (not IsZero), as 0 or 1. x87's unsupported encoding (the
+  exponent not 0, the integer bit clear) raises FE_INVALID, as IsZero does (CR12-P72: gcc's fucomi with 0); its control
+  --ldtest-unsup-quiet raises none."
   [t w truth]
   (wcheck! t false "a truth")
   (when (:dec t) (refuse "native" nil "a truth of " (:name t) ": a decimal type's (crt's)"))
   (let [v (wreg! w t) [lo hi] (:w v) d (alloc!)]
+    (when (and (:float t) (= 80 (:n t)) (not (:ldtest-unsup-quiet *abi-mutants*)))
+      (let [ok (label!)]
+        (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
+        (cbz! 16 ok)
+        (br! ok (fn [off] (list 'tbnz (X lo) (imm 63) (imm off))))
+        (raise-flags! 1)
+        (deflabel! ok)))
     (cond
       (:float t) (do (ins! (list 'and (X 16) (X hi) (imm (if (= 80 (:n t)) 0x7fff Long/MAX_VALUE))))
                      (ins! (list 'orr (X 16) (X 16) (X lo)))
@@ -1127,14 +1155,18 @@
   pseudo-infinity, the integer bit 0, below the infinity); a NaN (an exponent of all ones and a fraction not 0: x87's bits 0
   to 62, binary128's 112) unordered, as crt's CmpOp: every op false but ne, FE_INVALID or'd into crt's FFlags for an
   ordered op (lt le gt ge), and for eq and ne when an operand is a signaling NaN (its quiet bit 0: x87's bit 62, binary128's
-  111), with no step (cr12-next-1221, CR12-P43 (a); before it an exponent of all ones was the operation's step)."
+  111), with no step (cr12-next-1221, CR12-P43 (a); before it an exponent of all ones was the operation's step). An x87
+  operand the 387 does not support (crt's xunsup: the exponent not 0, the integer bit 0) is unordered with FE_INVALID for
+  every op, eq and ne too, as gcc 15.2's x86-64 code compares it (item 454, the queue's data/rv12; the control
+  --ldcmp-unsup-ordered keys it as before)."
   [t op a b]
   (when-not (:float t) (refuse "native" nil "a comparison of " (:name t) ": a decimal type's (crt's)"))
   (when-not (#{"eq" "ne" "lt" "le" "gt" "ge"} op) (refuse "native" nil "a comparison " op))
   (wcheck! t false "a comparison")
   (let [x87 (= 80 (:n t))
         va (wown! (wreg! a t)) vb (wown! (wreg! b t))
-        nan-a (label!) nan-b (label!) done (label!)
+        nan-a (label!) nan-b (label!) done (label!) inval (label!)
+        unsup (not (:ldcmp-unsup-ordered *abi-mutants*))
         ;; FE_INVALID for any NaN: the ordered ops (and every op under the control --ldcmp-eq-invalid)
         loud (or (#{"lt" "le" "gt" "ge"} op) (:ldcmp-eq-invalid *abi-mutants*))
         qbit (if x87 62 47)
@@ -1143,6 +1175,12 @@
                  (if x87
                    (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
                    (ins! (list 'ubfx (X 16) (X hi) (imm 48) (imm 15))))
+                 ;; x87's unsupported encoding (the exponent not 0, the integer bit 0): invalid, FE_INVALID and unordered
+                 (when (and x87 unsup)
+                   (let [ok0 (label!)]
+                     (cbz! 16 ok0)
+                     (br! inval (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))
+                     (deflabel! ok0)))
                  (ins! (list 'movz (X 17) (imm 0x7fff)))
                  (ins! (list 'cmp (X 16) (X 17)))
                  (bcond! "ne" fin)
@@ -1171,7 +1209,7 @@
         _ (key! (:w vb) nan-b)
         [alo ahi] (:w va) [blo bhi] (:w vb)
         d (alloc!)
-        inval (label!) setd (label!)
+        setd (label!)
         quiet! (fn [lo hi l] (br! l (fn [off] (list 'tbnz (X (if x87 lo hi)) (imm qbit) (imm off)))))]
     (case op
       ("eq" "ne") (do (ins! (list 'eor (X 16) (X alo) (X blo))) (ins! (list 'eor (X 17) (X ahi) (X bhi)))
@@ -1188,6 +1226,10 @@
       (if x87
         (ins! (list 'and (X 16) (X bhi) (imm 0x7fff)))
         (ins! (list 'ubfx (X 16) (X bhi) (imm 48) (imm 15))))
+      ;; b unsupported (x87): invalid; b's exponent 0: no NaN
+      (when (and x87 unsup)
+        (cbz! 16 setd)
+        (br! inval (fn [off] (list 'tbz (X blo) (imm 63) (imm off)))))
       (ins! (list 'movz (X 17) (imm 0x7fff)))
       (ins! (list 'cmp (X 16) (X 17)))
       (bcond! "ne" setd)
@@ -1210,13 +1252,17 @@
 (defn- gen-x87-int
   "crt's Uint64 of an x87 value (qtrunc: truncated toward zero, then its low 64 bits): the significand shifted by the exponent
   of its last bit, e = max(ex, 1) - 16446, nothing left for e outside (-64, 64); an infinity or a NaN 0; negated for a negative
-  value. No flag: exact."
+  value; an unsupported encoding (the exponent not 0, the integer bit clear: a NaN to crt's qun since item 454) 0. No flag:
+  exact."
   [t w]
-  (let [v (wreg! w t) [lo hi] (:w v) d (alloc!) zero (label!) right (label!) sgn (label!) done (label!)]
+  (let [v (wreg! w t) [lo hi] (:w v) d (alloc!) zero (label!) right (label!) sgn (label!) done (label!) ok0 (label!)]
     (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
     (ins! (list 'movz (X 17) (imm 0x7fff)))
     (ins! (list 'cmp (X 16) (X 17)))
     (bcond! "eq" zero)
+    (cbz! 16 ok0)
+    (br! zero (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))
+    (deflabel! ok0)
     (ins! (list 'movz (X 17) (imm 16446)))
     (ins! (list 'sub (X 16) (X 16) (X 17)))
     (ins! (list 'cmn (X 16) (imm 63)))
@@ -1245,19 +1291,26 @@
   The magnitude M is the significand shifted right by -e (e = ex - 16446, the exponent of its last bit: below -63 M is 0;
   above 0 M is 2^64 or more); a negative value is -M when M <= 2^(w-1), a positive one M when M < 2^(w-1) (u64: any M below
   2^64), anything else (a NaN, an infinity, out of range) the integer indefinite value -2^(w-1); to u64 a positive value of
-  2^64 or more, and +infinity, 0 (2^63 subtracted, still out of range, its top bit flipped back). No flag: crt's Fist and
-  FistU64 raise none."
+  2^64 or more, and +infinity, 0 (2^63 subtracted, still out of range, its top bit flipped back). An unsupported encoding
+  (the exponent not 0 nor all ones, the integer bit clear: an unnormal, a pseudo-zero; item 465, crt's qun since item 454)
+  the indefinite value, as a NaN (u64 too: gcc's compare unordered, fistp of it); a pseudo-infinity's and a pseudo-NaN's
+  exponent of all ones takes the NaN's path already. Its control --ldfix-unsup-value converts one as a value. No flag: crt's
+  Fist and FistU64 raise none."
   [t tw w]
   (let [bits (case t ("i64" "u32") 64 ("i32" "u16") 32 ("i16" "i8" "u8") 16 ("u64" "p") 0
                  (refuse "native" nil "a long double's conversion to " t))
         u64 (zero? bits)
         v (wreg! w tw) [lo hi] (:w v) d (alloc!)
-        special (label!) over (label!) zero (label!) neg (label!) ind (label!) done (label!)
+        special (label!) over (label!) zero (label!) neg (label!) ind (label!) done (label!) ok0 (label!)
         lim! (fn [] (mov-imm! 17 (bit-shift-left 1 (dec (if u64 64 bits)))))]
     (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
     (ins! (list 'movz (X 17) (imm 0x7fff)))
     (ins! (list 'cmp (X 16) (X 17)))
     (bcond! "eq" special)
+    (when-not (:ldfix-unsup-value *abi-mutants*)
+      (cbz! 16 ok0)
+      (br! ind (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))
+      (deflabel! ok0))
     (ins! (list 'movz (X 17) (imm 16446)))
     (ins! (list 'sub (X 16) (X 16) (X 17)))
     (ins! (list 'cmn (X 16) (imm 63)))
@@ -2365,7 +2418,7 @@
       (ins! (list 'str (X r) (mem (X 27) (imm 0))))
       (ins! (list 'str (X 20) (mem (X 27) (imm 8))))
       (ins! (list 'str (X 21) (mem (X 27) (imm 16))))
-      (mov-imm! r *fid*)
+      (if (n/aliased?) (ins! (list 'ldr (X r) (ctx env-cur-fn))) (mov-imm! r *fid*))
       (ins! (list 'str (X r) (mem (X 27) (imm 24))))
       (ins! (list 'str (X t2) (mem (X 27) (imm 32))))
       ;; the callee's entry
@@ -2599,8 +2652,11 @@
   (let [[forms offs] (layout items)]
     [(mapv (fn [[_ f]] [(encode-word f) f]) forms) offs]))
 
+(def ^:private ^java.util.concurrent.ConcurrentHashMap line-cache (java.util.concurrent.ConcurrentHashMap.)) ; a form -> its line
+
 (defn- code-lines [^StringBuilder sb code]
-  (doseq [[w form] code] (.append sb (format "w %08x %s\n" w (pr-str form)))))
+  (doseq [[w form] code]
+    (.append sb ^String (or (.get line-cache form) (let [l (format "w %08x %s\n" w (pr-str form))] (.put line-cache form l) l)))))
 
 (def isa
   "arm64's table for arbace.kernel.native."

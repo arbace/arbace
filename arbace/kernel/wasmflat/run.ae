@@ -1,0 +1,276 @@
+(ns arbace.kernel.wasmflat.run
+  "The testsuite's scripts on the flat dialect (doc/core/SPEC.md §22.10, the judge): a script, planned as bin/wai check plans it
+  (arbace.wasm.check: the plan's lines, each module its binary), becomes one program: every module of it lowered
+  (arbace.kernel.wasmflat), every command a row of the harness's words (arbace/kernel/wasmflat/rt.c.ae's main), linked with the
+  layer and musl; its flat unit run by CR3's evaluator or natively (tools/flatrun), and each command's line judged by the
+  script's own expected values, then against wai's recorded verdict (test/wasm/eval-results.edn).
+
+  -main census PLANS OUT        every module of the plans lowered, nothing linked or run: OUT a row a module (ID VERDICT CLASS WHY
+                                FUNCTIONS), VERDICT lowered, refused or invalid; the counts by class; exit 1 when one throws
+  -main units ROOT WORK PLANS ISA|- [MUTANT]
+                                each script's program: WORK/SLUG.core, SLUG.nodes, SLUG.cmds (the rows the harness runs) and,
+                                with an ISA, SLUG.img and SLUG.img.tsv; WORK/units.tsv: SLUG NAME MODULES REFUSED COMMANDS NATIVE
+                                NOT-NATIVE STEPS MS
+  -main judge WORK SIDE RECORD  WORK/SIDE/SLUG.out judged: WORK/SIDE/rows.edn, each against the record; exit 1 on a difference"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.wasm :as kw]
+            [arbace.kernel.wasmflat :as wf]
+            [arbace.kernel.llvm.emit :as emit]
+            [arbace.kernel.native :as n]
+            [arbace.repr.wasm.binary :as bin]
+            [arbace.repr.wasm.wast :as wast]
+            [arbace.wasm.valid :as valid]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private frag-names @#'emit/frag-names)
+(def ^:private unresolved @#'emit/unresolved)
+(def ^:private norm-objs @#'emit/norm-objs)
+(def ^:private item @#'emit/item)
+(def ^:private obj-ph @#'emit/obj-ph)
+(def ^:private fn-ph @#'emit/fn-ph)
+
+(defn- esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
+(defn- tsv [path] (for [l (str/split-lines (slurp path)) :when (not (str/blank? l))] (vec (str/split l #"\t" -1))))
+(defn- unhex ^String [^String h] (String. (.parseHex (java.util.HexFormat/of) h) "UTF-8"))
+(defn- plans-of [f] (for [[nm plan mods] (tsv f)] {:name nm :plan plan :mods mods :slug (.getName (java.io.File. ^String mods))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a script's modules
+
+(defn- module-unit
+  "The binary at path as its unit (arbace.kernel.wasm's), or {:invalid WHY}."
+  [^String path id]
+  (try
+    (let [d (bin/decode (java.nio.file.Files/readAllBytes (java.nio.file.Paths/get path (make-array String 0))))]
+      (if-let [v (valid/message (:items d))] {:invalid v} (kw/lower-module (:items d) (:layer d) id)))
+    (catch Throwable e {:invalid (str (.getMessage e))})))
+
+(defn- lower
+  "A module lowered: wf/lower-unit's map, or {:refused CLASS :why WHY} or {:invalid WHY}."
+  [path id prefix imports wanted]
+  (let [u (module-unit path id)]
+    (if (:invalid u) u
+        (try (wf/lower-unit u prefix imports wanted)
+             (catch arbace.lang.ExceptionInfo e
+               (if-let [c (:wasmflat/class (ex-data e))] {:refused c :why (.getMessage e)} (throw e)))))))
+
+(def ^:private module-kinds {"module" 3 "definition" 3 "assert_trap_module" 2 "assert_uninstantiable" 2 "assert_unlinkable" 2})
+
+(defn walk
+  "A plan's lines in order, its modules lowered: {:rows [ROW ...] :frags [FRAGMENT ...] :mods [[ID LOWERED] ...]}, ROW {:id K :kind
+  KIND :thunk SYM :args [LONG ...] :types [VT ...] :expect [TOKEN ...] :msg M}, or with :refused CLASS :why WHY."
+  [{:keys [^String plan mods] nm :name}]
+  (let [lines (tsv plan) short (subs nm (inc (.indexOf ^String nm "/")))
+        called (reduce (fn [s [_ kind & fs]]
+                         (if (#{"action" "assert_return" "assert_trap" "assert_exhaustion"} kind) (conj s (unhex (nth fs 2))) s)) #{} lines)
+        st (atom {:insts {} :reg {"spectest" wf/spectest} :last nil :frags [] :mods []})
+        imports (fn [m n] (get (get (:reg @st) m) n))
+        lower! (fn [k f] (let [r (lower (str mods "/" f) (str nm "#" k) (str "w" k "$") imports called)]
+                           (swap! st update :mods conj [(str short "#" k) r])
+                           (when (:fragment r) (swap! st update :frags conj (:fragment r)))
+                           r))
+        no-mod (fn [m] (cond (nil? m) {:refused :no-module :why "no module"} (:invalid m) {:refused :invalid :why (:invalid m)}
+                             (:refused m) (select-keys m [:refused :why])))
+        inst (fn [i] (if (= i "-") (:last @st) (get-in @st [:insts i])))
+        arg (fn [^String t] (let [[ty v] (str/split t #":" 2)]
+                              (case ty ("i32" "f32") (Long/parseLong v 16) ("i64" "f64") (Long/parseUnsignedLong v 16) "null" 0
+                                    "extern" (inc (Long/parseLong v)) nil)))
+        action (fn [[kind i nh args]]
+                 (let [m (inst i) n (unhex nh) as (mapv arg (remove str/blank? (str/split args #" ")))]
+                   (or (no-mod m)
+                       (if-let [[s [ps rs]] (get (:thunks m) n)]
+                         (if (some nil? as) {:refused :argument :why args} {:thunk s :args as :types rs})
+                         {:refused :no-export :why n}))))
+        rows (vec (keep (fn [[k kind & fs]]
+                          (let [row {:id (str short "#" k) :kind kind}]
+                            (case kind
+                              ("module" "definition") (let [r (lower! k (second fs)) row (merge row (or (no-mod r) {:thunk (:init r) :args [] :types [] :expect []}))]
+                                                        (if (= kind "definition") (assoc row :refused :instance :why "a module definition")
+                                                            (do (swap! st #(cond-> (assoc % :last r) (not= "-" (first fs)) (assoc-in [:insts (first fs)] r))) row)))
+                              "instance" (do (swap! st assoc :last {:refused :instance :why "a module instantiated again"}) (assoc row :refused :instance :why "a module instantiated again"))
+                              "register" (do (swap! st assoc-in [:reg (unhex (first fs))] (let [m (inst (second fs))] (:exports m))) nil)
+                              "action" (merge row (action fs))
+                              "assert_return" (merge row (action fs) {:expect (vec (remove str/blank? (str/split (nth fs 4) #" ")))})
+                              ("assert_trap" "assert_exhaustion") (merge row (action fs) {:msg (unhex (nth fs 4))})
+                              ("assert_trap_module" "assert_uninstantiable") (let [r (lower! k (first fs))] (merge row (or (no-mod r) {:thunk (:init r) :args [] :types []}) {:msg (unhex (second fs))}))
+                              "assert_unlinkable" (assoc row :refused :link :why "the link's own check, no program")
+                              "assert_exception" (assoc row :refused :exceptions :why "assert_exception")
+                              "valid" nil
+                              (assoc row :refused :plan :why (str kind " " (first fs))))))
+                        lines))]
+    (assoc (select-keys @st [:frags :mods]) :rows rows)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the program
+
+(defn- le-hex ^String [^long v] (let [b (StringBuilder.)] (dotimes [i 8] (.append b (format "%02x" (bit-and 0xff (unsigned-bit-shift-right v (* 8 i)))))) (str b)))
+
+(defn commands-fragment
+  "The harness's tables: wf$words the commands' words (one read-only static the object's bytes are copied from: no store a word)
+  and wf$thunks the thunks' addresses."
+  [rows]
+  (let [syms (vec (distinct (map :thunk rows))) ix (zipmap syms (range))
+        ws (vec (concat (mapcat (fn [{:keys [thunk args types]}] (concat [(ix thunk) (count args) (count types)] args)) rows) [-1 0 0]))
+        sz (* 8 (count ws)) tsz (* 8 (max 1 (count syms)))]
+    (binding [emit/*fr* (@#'emit/new-frag)]
+      (let [obj (fn [k size f] (array-map :size size :align 8 :ro false :k k :init true :def true
+                                          :item (item #(let [g (list 'g (obj-ph k nil nil))] (list 'init 0 0 (list 'x (list 'ei (list 'seq (f g) '(i 0)))))))))
+            objs [(obj "wf$words" sz (fn [g] [(list 'ei (list 'copy g (list 'g (@#'wf/str-ph (apply str (map le-hex ws)))) sz))]))
+                  (obj "wf$thunks" tsz (fn [g] (vec (map-indexed (fn [i s] (list 'ei (list 'st "p" (list 'adds g (list 'i (* 8 (long i))) 1) (list 'fa (fn-ph s s))))) syms))))]]
+        {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs objs :fcands []}))))
+
+(defn layer-context
+  "The layer's fragment and names with musl's library: what every script links."
+  [root ^String work]
+  (.mkdirs (java.io.File. (str work "/c")))
+  (let [h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
+        lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+        _ (spit (str work "/c/layer.c") ((requiring-resolve 'arbace.cpp.lower/runtime-c) "arbace/kernel/wasmflat/rt.c.ae"))
+        t ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] (str work "/c") "layer.c")
+        _ (when-not (= :ok (:status t)) (throw (ex-info (str "the layer: " (:message t)) {})))]
+    {:lib lib :layer ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit t))}))
+
+(defn link
+  "The fragments linked with the layer and the parts of musl they name: the node program's text."
+  ^String [{:keys [lib layer]} frags]
+  (let [all (conj (vec frags) layer) names (map frag-names all)
+        pd (reduce into #{} (map first names)) pr (reduce into #{} (map second names))
+        fks (set (for [fr all [key] (:fns fr) :when (string? key)] key))
+        left (filter fks (unresolved {:lib lib} [pd pr] #{"setjmp" "longjmp"})) ; ci's own natives
+        _ (when (seq left) (throw (ex-info (str "the link: nothing defines " (str/join " " (take 6 left))) {})))
+        srcs ((requiring-resolve 'arbace.c.musl/closure) lib pd pr)
+        lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)]
+    (norm-objs ((requiring-resolve 'arbace.c.build/link-text) (into all (map #(lib-fragment lib %) srcs)) :libc-start true))))
+
+(defn- unit-row [ctx work isa {:keys [slug] nm :name :as p}]
+  (let [t0 (System/currentTimeMillis)
+        {:keys [rows frags mods]} (wast/with-profile nm #(walk p))
+        run (vec (filter :thunk rows))
+        nodes (link ctx (conj frags (commands-fragment run)))
+        f (str work "/" slug)
+        text ((requiring-resolve 'arbace.kernel.cstruct/flat-text) nodes slug)]
+    (spit (str f ".nodes") nodes)
+    (spit (str f ".core") text)
+    (spit (str f ".cmds") (binding [*print-length* nil] (pr-str rows)))
+    (let [st (when isa
+               (let [[img st] (binding [n/*isa* (n/isa-table isa)] (n/emit-unit (k/read-unit text)))]
+                 (spit (str f ".img") img)
+                 (spit (str f ".img.tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (esc why) "\n"))))
+                 st))]
+      [slug nm (count mods) (count (filter #(or (:refused (second %)) (:invalid (second %))) mods)) (count run)
+       (:accepted st "-") (:refused st "-") (:steps st "-") (- (System/currentTimeMillis) t0)])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn matches?
+  "Whether a result word (unsigned hex, 16 digits) is what the token expects (doc/wasm/WAI.md §5.2). Where the script allows a
+  class of NaNs (nan:canonical, nan:arithmetic: an instruction generated it) this side's rule gives one, and it must be that one:
+  the canonical NaN, positive (CR11-W19 (c)). wai's own row was judged by the class. Any other NaN is compared bit for bit."
+  [^String tok ^String hex]
+  (let [w (Long/parseUnsignedLong hex 16) [ty v] (str/split tok #":" 2)]
+    (case ty
+      "either" (boolean (some #(matches? % hex) (str/split v #"\|")))
+      "i32" (= w (Long/parseLong v 16))
+      "i64" (= w (Long/parseUnsignedLong v 16))
+      "f32" (case v ("canonical" "arithmetic") (= w 0x7fc00000) (= w (Long/parseLong v 16)))
+      "f64" (case v ("canonical" "arithmetic") (= w 0x7ff8000000000000) (= w (Long/parseUnsignedLong v 16)))
+      "null" (zero? w)
+      "extern" (= w (inc (Long/parseLong v)))
+      "ref" (if (= v "null") (zero? w) (not (zero? w)))
+      false)))
+
+(defn judge-rows
+  "The script's rows judged by the program's lines: [[ID RESULT WHY] ...], a trap's message a msg/ row of its own, as wai's."
+  [rows lines]
+  (loop [rs (seq rows) ls (seq lines) out []]
+    (if-not rs
+      out
+      (let [{:keys [id kind expect msg refused why thunk types]} (first rs) t (str "testsuite/" id)]
+        (if-not thunk
+          (recur (next rs) ls (conj out [t :refused (str (name refused) ": " why)]))
+          (let [^String l (first ls) [st & vs] (when l (str/split l #" "))
+                got (when (= st "trap") (str/join " " (rest vs)))
+                r (cond
+                    (nil? l) [[t :fail "no line: the program ended before it"]]
+                    msg (if got
+                          (cond-> [[t :pass ""]]
+                            true (conj [(str "msg/" id) (if (str/starts-with? got msg) :pass :fail) (if (str/starts-with? got msg) "" (str "got " got))]))
+                          [[t :fail (str "no trap: " l)]])
+                    got [[t :fail (str "trapped: " got)]]
+                    ;; it ran, as wai's row records; its results, when it has some, no expected value judges: a class of their own
+                    (nil? expect) (if (seq vs) [[t :unjudged (str "no expected value for " (str/join " " vs))]] [[t :pass ""]])
+                    (not= (count expect) (count vs)) [[t :fail (str (count vs) " results, not " (count expect))]]
+                    :else (if-let [[e g] (first (remove (fn [[e g]] (matches? e g)) (map vector expect vs)))]
+                            [[t :fail (str "got " g ", not " e)]] [[t :pass ""]]))]
+            (recur (next rs) (next ls) (into out r))))))))
+
+(defn- record-rows
+  "wai's recorded verdicts of the scripts (a set of their names), by id: {ID RESULT}."
+  [path scripts]
+  (with-open [r (java.io.BufferedReader. (java.io.FileReader. ^String path))]
+    (into {} (for [^String l (line-seq r)
+                   :let [i (.indexOf l "[\"") h (.indexOf l "#") s (.indexOf l "/")]
+                   :when (and (>= i 0) (< i 3) (pos? h) (pos? s) (< s h) (scripts (subs l (inc s) h)) (not (str/includes? (subs l 0 s) "valid")))
+                   :let [[id res] (read-string (subs l i))]]
+               [id res]))))
+
+(defn- judge! [work side record]
+  (let [us (tsv (str work "/units.tsv"))
+        short (fn [^String nm] (subs nm (inc (.indexOf nm "/"))))
+        rec (if (= record "-") {} (record-rows record (set (map (comp short second) us))))
+        bad (volatile! 0) total (volatile! {})]
+    (with-open [w (java.io.FileWriter. (str work "/" side "/rows.edn"))]
+      (doseq [[slug nm] us
+              :let [f (java.io.File. (str work "/" side "/" slug ".out"))
+                    lines (if (.exists f) (remove str/blank? (str/split-lines (slurp f))) [])
+                    rows (judge-rows (read-string (slurp (str work "/" slug ".cmds"))) lines)
+                    ;; a script of ours wai's record lacks (test/...): its own expected values alone judge it, and it says so
+                    own? (not-any? (comp rec first) rows)
+                    v (fn [[id res]] (cond (#{:refused :unjudged} res) res own? (if (= res :pass) :equal :different)
+                                           (= res (rec id)) :equal :else :different))
+                    c (frequencies (map v rows))
+                    dif (filter #(= :different (v %)) rows)]]
+        (doseq [r rows] (.write w (str (pr-str r) "\n")))
+        (vswap! total #(merge-with + % c))
+        (vswap! bad + (count dif))
+        (println (str "   " (if (seq dif) "FAIL" "ok  ") " " (short nm) (if own? " (not in the record: by its own values)" "") ": " (:equal c 0) " equal, " (:different c 0) " different, " (:refused c 0) " refused"
+                      (when (:unjudged c) (str ", " (:unjudged c) " unjudged"))
+                      (when (:refused c) (str " (" (str/join ", " (for [[k n] (sort (frequencies (for [[_ res why] rows :when (= res :refused)] (first (str/split why #":")))))] (str n " " k))) ")"))))
+        (doseq [[id res why] (take 5 dif)] (println (str "        " id " " (name res) " " why " (the record: " (some-> (rec id) name) ")")))))
+    (println (str "core.wasm flat " side ": " (count us) " scripts, " (:equal @total 0) " verdicts equal to the record, " (:different @total 0) " different, "
+                  (:refused @total 0) " refused, " (:unjudged @total 0) " unjudged (a result no assertion expects)"))
+    (zero? (long @bad))))
+
+(defn -main [& args]
+  (case (first args)
+    "census" (let [[_ plans out] args threw (volatile! 0)
+                   rows (vec (mapcat (fn [p] (try (wast/with-profile (:name p)
+                                                    #(doall (for [[id r] (:mods (walk p))]
+                                                              (cond (:invalid r) [id "invalid" "-" (:invalid r) 0]
+                                                                    (:refused r) [id "refused" (name (:refused r)) (:why r) 0]
+                                                                    :else [id "lowered" "-" "" (:functions r)]))))
+                                                  (catch Throwable e (vswap! threw inc) [[(:name p) "threw" "-" (str (.getName (class e)) ": " (.getMessage e)) 0]])))
+                                     (plans-of plans)))
+                   n (frequencies (map second rows))]
+               (spit out (apply str (for [r rows] (str (str/join "\t" (map esc r)) "\n"))))
+               (doseq [[id v _ why] rows :when (= v "threw")] (println (str "   THREW " id ": " why)))
+               (println (str "core.wasm flat census: " (count rows) " modules, " (n "lowered" 0) " lowered (" (reduce + 0 (map peek rows)) " functions), "
+                             (n "refused" 0) " refused, " (n "invalid" 0) " invalid, " (n "threw" 0) " threw"))
+               (doseq [[c k] (sort-by (comp - val) (frequencies (for [[_ v c] rows :when (= v "refused")] c)))] (println (str "   refused " c ": " k)))
+               (flush)
+               (System/exit (if (pos? (long @threw)) 1 0)))
+    "units" (let [[_ root work plans isa mutant] args
+                  ctx (layer-context root work)
+                  rows (binding [wf/*mutant* (some-> mutant keyword)]
+                         (mapv (fn [p] (unit-row ctx work (when (not= isa "-") isa) p)) (plans-of plans)))]
+              (spit (str work "/units.tsv") (apply str (for [r rows] (str (str/join "\t" (map esc r)) "\n"))))
+              (doseq [[slug _ ms ref cs a r s t] rows]
+                (println (str "   unit " slug ": " ms " modules, " ref " not lowered, " cs " commands" (when (not= a "-") (str "; " a " functions native, " r " not, " s " operations always steps")) "; " t " ms")))
+              (flush)
+              (System/exit 0))
+    "judge" (let [[_ work side record] args ok (judge! work side record)] (flush) (System/exit (if ok 0 1)))
+    (do (println "usage: arbace.kernel.wasmflat.run census PLANS OUT | units ROOT WORK PLANS ISA|- [MUTANT] | judge WORK SIDE RECORD|-")
+        (System/exit 2))))

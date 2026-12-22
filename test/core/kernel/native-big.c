@@ -2,7 +2,8 @@
    address, variadic, assigned and zeroed, of 260 to 1024 bytes inline, of 1031 and 4104 bytes over the limit: ci's step. A C
    program built without musl (CI_NO_MUSL=1 bin/ci nodes) into native-big.nodes, raised into native-big.core
    (arbace.kernel.cstruct/flat-text, unit name native-big); its output through write(2). bin/core-kernel native-sample runs
-   it natively against the evaluator and native-big.out; argv[1] K: also the 300 bytes at last + K (0: whole; 1: status 139). */
+   it natively against the evaluator and native-big.out; argv[1] K: also the 300 bytes at last + K (0: whole; 3797, the
+   first K whose bytes cross the slab's page end: status 139). */
 long __syscall3(long, long, long, long);
 static void say(char tag, unsigned long v) {
   char b[48]; int k = 0;
@@ -25,8 +26,9 @@ static void say(char tag, unsigned long v) {
     h = h * 31 + va##N(2, a, s, b, s + 1); struct s##N *p = &a; *p = a; h = h * 31 + sum##N(a.b); \
     return h ^ (f.g == s && f.e == ~s ? 0 : 0xbad); }
 T(260) T(300) T(511) T(528) T(1024) T(1031) T(4104)
-/* the unit's only read-only static (no string literal): its 300 bytes are the slab, so that 300 bytes at last + K, K over 0,
-   end past it: ci's fault */
+/* the unit's only read-only static (no string literal): its 300 bytes begin the slab, which ends on a page (queue 781,
+   a15ff8646; item 475, main's ruling: a machine maps its read-only segment in pages), so 300 bytes at last + K end past it,
+   ci's fault, for K over 3796 (the page's zeros before) */
 static const struct s300 last = {{1, 2, 3, [299] = 4}};
 static unsigned long at(long k) { struct s300 x = *(const struct s300 *)((const char *)&last + k); return sum300(x.b); }
 int main(int argc, char **argv) {
