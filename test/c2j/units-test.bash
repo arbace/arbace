@@ -2,7 +2,7 @@
 # needs: exe
 # DH2 (doc/go/BUILD.md, "c2j's units kept by their keys"; arbace.c2j.units): c2j over small namespaces alone (the fixtures
 # test/c2j/units/ and test/c2j/line-shift/, arbace.walk, arbace.zip) without the store and with one of its own. On ARBACE_HOST_EXE
-# (stage 0), three to four minutes, at most two processes at once (cap them as the caller's: GOMEMLIMIT, ulimit -v).
+# (stage 0), four to five minutes, at most two processes at once (cap them as the caller's: GOMEMLIMIT, ulimit -v).
 #   (1) cold    two runs at once into one empty store: each tree the storeless run's byte for byte, one of them with the nodes
 #               holding the fields the key lists alone (ARBACE_C2J_KEYED_FIELDS: a field the emission reads and the key does not
 #               list shows); no unfinished file left; no unit that cannot be kept
@@ -20,13 +20,19 @@
 #               and no other's not the storeless ones. Beside them the two faults the review of 2026-12-22 found: a held fn's tree
 #               out of the text, an entry naming a class two have the name of kept. ARBACE_C2J_UNITS_CHECK, which compares what
 #               the entries restore, refuses every one of these units and no other
-#   (5) the store's bound (bin/lib/c2j-units.bash): the least recently used out first; its number test/gate/caches.edn's
+#               one; the entries so refused are removed: the next run without the check keeps none of them. A third mutant, names
+#               written without marks: a symbol a macro made is kept for the two its name writes
+#   (5) the code that runs, and a store that cannot be written (the review of DH3b, H1 and L1): a source of c2j's edited once it is
+#               loaded, no store is used; a source edited while the units are emitted, nothing is written; a file where the store's
+#               directory should be, nothing is kept: each tree the storeless one
+#   (6) the store's bound (bin/lib/c2j-units.bash): the least recently used out first; its number test/gate/caches.edn's
 # Not a gate step (by hand: test/c2j/units-test.bash); KEEP=1 keeps its directory.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$root/.tmp/tmp}; mkdir -p "$TMPDIR"
 . "$root/bin/lib/host.bash"
 . "$root/bin/lib/c2j-units.bash"
+. "$root/bin/lib/code-stamp.bash"
 exe=${ARBACE_HOST_EXE:-$(arbace_host_exe)}
 fx=$root/test/c2j/units
 W=$(mktemp -d "$TMPDIR/units-test.XXXXXX") || exit 1
@@ -40,13 +46,18 @@ nss="arbace.walk arbace.zip arbace.units-fx-body arbace.units-fx-iface arbace.un
 srcs=$(for n in $nss; do n=${n//./\/}; printf '"%s.ae" ' "${n//-/_}"; done)
 
 run() { # NAME PATH [env...]: c2j over nss's sources, found on PATH first, into $W/NAME/aot; what became of each unit in $W/NAME/units
-  local n=$1 p=$2; shift 2
+  local n=$1 p=$2 stamp; shift 2
   mkdir -p "$W/$n"
-  printf '(doseq [n (quote [%s])] (require n))\n(require (quote arbace.c2j.main))\n(let [r (arbace.c2j.main/run "%s" [%s])]
+  stamp=$(TMPDIR=$W/$n arbace_code_stamp "$p:$root" "$root/go/arbace/jrt") || return 1
+  printf '(doseq [n (quote [%s])] (require n))\n(require (quote arbace.c2j.main))
+(when-let [f (System/getenv "UNITS_TEST_EDIT")]
+  (let [edit (fn [] (spit f (str (slurp f) "\\n;; edited\\n")))]
+    (if (System/getenv "UNITS_TEST_LATE") (alter-var-root (resolve (quote arbace.c2j.units/finish)) (fn [g] (fn [st] (edit) (g st)))) (edit))))
+(let [r (arbace.c2j.main/run "%s" [%s])]
   (println "units-test:" (count (:compiled r)) "compiled," (pr-str (:failed r))) (shutdown-agents) (System/exit (if (seq (:failed r)) 1 0)))\n' \
     "$nss" "$W/$n/aot" "$srcs" > "$W/$n/run.ae"
   (cd "$root" && env GOGC=200 ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 ARBACE_PATH="$p:$root" ARBACE_AOT_ROOT="$root" \
-     ARBACE_PREPARE="$W/$n/image" ARBACE_C2J_UNITS= ARBACE_C2J_UNITS_REPORT="$W/$n/units" "$@" "$exe" "$W/$n/run.ae") > "$W/$n/log" 2>&1
+     ARBACE_PREPARE="$W/$n/image" ARBACE_CODE_STAMP="$stamp" ARBACE_C2J_UNITS= ARBACE_C2J_UNITS_REPORT="$W/$n/units" "$@" "$exe" "$W/$n/run.ae") > "$W/$n/log" 2>&1
 }
 must() { "$@" || { bad "$2: the run failed ($W/$2/log)"; tail -5 "$W/$2/log" | cut -c1-300; exit 1; }; }
 same() { diff -r "$W/$1/aot" "$W/$2/aot" > "$W/$2.diff"; } # the trees byte for byte
@@ -62,6 +73,7 @@ sed -i 's/^(defn primitive .*/(defn primitive [x] (* 3 (long x)))/; s/^(defn spe
         s/\[x :old\]/[x :new (str x)]/' "$edit/units_fx_iface.ae"
 sed -i 's/`(inc ~x)/`(+ ~x 2 (count (str ~x)))/' "$edit/units_fx_macro.ae"
 sed -i 's/\[x "one"\]/[x x "two"]/' "$edit/units_fx_lib.ae" "$edit/units_fx_held.ae" # (the first is loaded, not compiled)
+sed -i "s/(symbol \"p 'q\")/'p 'q/" "$edit/units_fx_held.ae"
 grep '^(definterface' "$base/units_fx_twice.ae" >> "$edit/units_fx_twice.ae"
 awk '{print} /^;; units-test: lines inserted here$/ {print "\n(defn inserted [m]\n  (mapv (fn [e] (str e :inserted \"i\" (fn [] m))) m))"}' "$base/units_fx_shift.ae" > "$edit/units_fx_shift.ae"
 awk '/^\(defn prewalk$/ && !d {print "\n\n"; d=1} {print}' "$root/arbace/walk.ae" > "$edit/walk.ae"
@@ -78,12 +90,12 @@ oracle() { "$exe" "$fx/oracle.ae" "$edit/$1.ae" "${@:2}" 2>> "$W/oracle.err"; }
   oracle units_fx_iface interface primitive interface speculated body inner
   oracle units_fx_macro macro step
   oracle units_fx_shift body inserted
-  oracle units_fx_held body held body table body table2
+  oracle units_fx_held body held body table body table2 body odd body table3
   oracle units_fx_twice body overloaded
   oracle line_shift_fixture_big body inserted-big
   sed -n 's|^^{:line [-0-9]* .*(defn \([a-z0-9]*\) .*|arbace.line-shift-fixture-big/\1|p' "$base/line_shift_fixture_big.ae"
   printf '%s\n' arbace.line-shift-fixture/fnf 'line 1' 'line 1' 'line 1'; } | sort > "$W/oracle"
-want=25
+want=27
 [ "$(wc -l < "$W/oracle")" = $want ] || bad "the oracle names $(wc -l < "$W/oracle") units, $want expected: $(tr '\n' ' ' < "$W/oracle") $(head -3 "$W/oracle.err")"
 
 must run base "$W/base-src"
@@ -93,7 +105,7 @@ run cold2 "$W/base-src" ARBACE_C2J_UNITS="$st" ARBACE_C2J_KEYED_FIELDS=1 & p=$!
 run cold "$W/base-src" ARBACE_C2J_UNITS="$st"; s1=$?
 wait $p; s2=$?
 [ $s1 = 0 ] && [ $s2 = 0 ] || { bad "a cold run failed ($W/cold/log, $W/cold2/log)"; tail -3 "$W/cold/log" "$W/cold2/log" | cut -c1-300; exit 1; }
-n=$(wc -l < "$W/cold/units")
+n=$(wc -l < "$W/cold/units"); n0=$n
 nk=$(find "$st" -type f | wc -l); nn=$(awk -F'\t' '$4 ~ /^never/' "$W/cold/units" | wc -l)
 same base cold && same base cold2 && [ "$n" -gt 200 ] && [ "$(find "$st" -type f -name '*.tmp' | wc -l)" = 0 ] && [ "$nn" = 0 ] \
   && ok "(1) $n units emitted by two runs at once into one store ($nk entries): each tree the storeless one's ($(find "$W/base/aot" -type f | wc -l) files)" \
@@ -138,7 +150,7 @@ awk -v m="$W/mutant.ae" '/^\(defn prepare$/ { while ((getline l < m) > 0) print 
 must run mutcold "$W/mut:$W/base-src" ARBACE_C2J_UNITS="$W/mutstore" UNITS_TEST_SRC="$W/base-src"
 must run mutedit "$W/mut:$W/edit-src" ARBACE_C2J_UNITS="$W/mutstore" UNITS_TEST_SRC="$W/edit-src"
 same base mutcold || bad "(4) the mutant's cold tree differs"
-stale=$(comm -13 <(of mutedit emitted) "$W/oracle" | tr '\n' ' ')
+stale=$(comm -12 <(of mutedit kept) "$W/oracle" | grep -v '^line ' | tr '\n' ' ') # (several forms are named "line 1")
 same edit mutedit && bad "(4) the mutant's stale units were not seen: its tree is the storeless one's"
 # (aot.edn, the run's report, counts the call sites: fewer in the stale units)
 differ=$(sed -n 's|^diff .*/||p' "$W/mutedit.diff" | sort | tr '\n' ' ')
@@ -150,19 +162,48 @@ awk -F'\t' '$4 ~ /^refused/ {print $3}' "$W/mutcheck/units" | sort > "$W/refused
 [ -n "$stale" ] && [ "$(tr '\n' ' ' < "$W/refused")" = "$stale" ] && [ "$(grep -c "is not its emission's" "$W/mutcheck/log")" = "$(wc -l < "$W/refused")" ] \
   && ok "(4) ARBACE_C2J_UNITS_CHECK refuses those units and no other: $(awk -F'\t' '$4 ~ /^refused/ {print $4}' "$W/mutcheck/units" | sort | uniq -c | tr -s ' \n' ' ')" \
   || bad "(4) ARBACE_C2J_UNITS_CHECK refused: $(tr '\n' ' ' < "$W/refused"); stale: $stale ($W/mutcheck/log)"
+[ "$(grep -c "is not its emission's.*, removed$" "$W/mutcheck/log")" = "$(wc -l < "$W/refused")" ] || bad "(4) the refused units' entries are not said to be removed"
+must run mutagain "$W/mut:$W/edit-src" ARBACE_C2J_UNITS="$W/mutstore" UNITS_TEST_SRC="$W/edit-src"
+same edit mutagain && [ -z "$(comm -12 <(of mutagain kept) "$W/refused")" ] && [ "$(count mutagain kept)" = "$(count mutcheck kept)" ] \
+  && ok "(4) their entries are removed: the next run, unchecked, keeps none of them and the $(count mutagain kept) others, its tree the storeless one's" \
+  || bad "(4) after the check the mutant's store keeps: $(comm -12 <(of mutagain kept) "$W/refused" | tr '\n' ' '); $(count mutagain kept) of $(count mutcheck kept) ($W/mutagain.diff)"
+mkdir -p "$W/mut1/arbace/c2j"
+sed 's/(str mark (when ns (str (quoted ns) "\/")) (quoted (name x)))/(str mark x)/' "$root/arbace/c2j/units.ae" > "$W/mut1/arbace/c2j/units.ae"
+cmp -s "$root/arbace/c2j/units.ae" "$W/mut1/arbace/c2j/units.ae" && bad "(4) the names' mutant was not made"
+must run m1cold "$W/mut1:$W/base-src" ARBACE_C2J_UNITS="$W/m1store"
+must run m1edit "$W/mut1:$W/edit-src" ARBACE_C2J_UNITS="$W/m1store"
+stale=$(comm -12 <(of m1edit kept) "$W/oracle" | grep -v '^line ' | tr '\n' ' ')
+same base m1cold && ! same edit m1edit && [ "$stale" = "arbace.units-fx-held/table3 " ] \
+  && ok "(4) names written without marks: one symbol and the two its name writes have one key, kept stale $stale" \
+  || bad "(4) the names' mutant kept stale: $stale"
 must run check "$W/edit-src" ARBACE_C2J_UNITS="$st" ARBACE_C2J_UNITS_CHECK=1
 [ "$(count check kept)" = $(($(wc -l < "$W/check/units") - 1)) ] && [ "$(awk -F'\t' '$4 ~ /^never/ {print $3}' "$W/check/units")" = arbace.units-fx-twice/overloaded ] \
   && ok "(4) and passes the key's own store: $(count check kept) units emitted too, each as its entry restores it; the one never kept is overloaded" \
   || bad "(4) ARBACE_C2J_UNITS_CHECK over the key's own store: $(count check kept) kept of $(wc -l < "$W/check/units")"
 # (5)
+for n in early late; do
+  mkdir -p "$W/$n-src/arbace/c2j"; cp "$root/arbace/c2j/units.ae" "$W/$n-src/arbace/c2j/"
+  f=$W/$n-src/arbace/c2j/units.ae; l=; said="the store is not used: arbace/c2j/units.ae changed since it started"
+  [ $n = early ] || { l=1; said="nothing is written to the store: arbace/c2j/units.ae changed since it started"; }
+  must run $n "$W/$n-src:$W/base-src" ARBACE_C2J_UNITS="$W/$n-store" UNITS_TEST_EDIT="$f" ${l:+UNITS_TEST_LATE=1}
+  same base $n && [ "$(find "$W/$n-store" -type f 2> /dev/null | wc -l)" = 0 ] && grep -q "$said" "$W/$n/log" \
+    && ok "(5) a source edited $([ $n = early ] && echo "once loaded: $said" || echo "while the units are emitted: $said"); no entry, the tree the storeless one's" \
+    || bad "(5) $n: $(find "$W/$n-store" -type f 2> /dev/null | wc -l) entries; $(grep 'aot: units:' "$W/$n/log" | cut -c1-200)"
+done
+: > "$W/nodir"
+must run nowrite "$W/base-src" ARBACE_C2J_UNITS="$W/nodir"
+same base nowrite && grep -q "^aot: units: not written, the run going on" "$W/nowrite/log" && [ "$(count nowrite emitted)" = "$n0" ] \
+  && ok "(5) a store that cannot be written keeps nothing and stops nothing: the tree the storeless one's" \
+  || bad "(5) nowrite: $(count nowrite emitted) emitted of $n0; $(grep 'aot: units:' "$W/nowrite/log" | cut -c1-200)"
+# (6)
 b=$W/bound; mkdir -p "$b/aa" "$b/bb"
 for i in 1 2 3 4; do head -c 102400 /dev/zero > "$b/aa/k$i"; touch -d "@$((1700000000 + i * 10000))" "$b/aa/k$i"; done
 touch -d "@1700000000" "$b/bb/new-1.tmp"; : > "$b/bb/new-2.tmp"; touch -d "@1700090000" "$b/aa/k1"
 ARBACE_C2J_UNITS_MAX_KIB=250 c2j_units_trim "$b" > "$W/trim"
 [ "$(cd "$b" && find . -type f | sort | tr '\n' ' ')" = "./aa/k1 ./aa/k4 ./bb/new-2.tmp " ] \
   && [ "$(grep -o '"\.tmp/c2j-units".*:rule \[:size [0-9]* :lru\]' "$root/test/gate/caches.edn" | grep -o '[0-9]* :lru')" = "$(grep -o 'MAX_GIB:-[0-9]*' "$root/bin/lib/c2j-units.bash" | cut -d- -f2) :lru" ] \
-  && ok "(5) the bound removes the least recently used and a stopped build's old file; its number is caches.edn's" \
-  || bad "(5) left: $(cd "$b" && find . -type f | sort | tr '\n' ' ')"
+  && ok "(6) the bound removes the least recently used and a stopped build's old file; its number is caches.edn's" \
+  || bad "(6) left: $(cd "$b" && find . -type f | sort | tr '\n' ' ')"
 
 [ "$fail" = 0 ] && [ -z "${KEEP:-}" ] && rm -rf "$W"
 exit $fail

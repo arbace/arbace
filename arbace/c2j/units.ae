@@ -89,6 +89,13 @@
 (defn- quoted ^String [^String s]
   (str "\"" (-> s (.replace "\\" "\\\\") (.replace "\"" "\\\"") (.replace "\u0001" "\\u0001")) "\""))
 
+(defn- named-text
+  "Symbol, keyword or var x for a text two values must not share: its mark, its namespace and its name each
+  between quotation marks (a name a macro makes may hold any character; the review of DH3b, M1)."
+  ^String [mark x]
+  (let [ns (namespace x)]
+    (str mark (when ns (str (quoted ns) "/")) (quoted (name x)))))
+
 (defn- class-text
   "What the emission asks of class c, beside its name: whether compiled code may name it
   (runtime-class?), its access, kind and functional method, whether the classes being compiled hold
@@ -183,9 +190,9 @@
                 (instance? Long v) (do (out "l:") (out v))
                 (instance? Double v) (do (out "d:") (out (Double/doubleToRawLongBits (double v))))
                 (instance? Character v) (do (out "c:") (out (int (.charValue ^Character v))))
-                (symbol? v) (do (out "'") (out v))
-                (keyword? v) (out v)
-                (var? v) (do (out "#'") (out (.-name (.-ns ^Var v))) (out "/") (out (.-sym ^Var v)) (when (.isDynamic ^Var v) (out " dyn")))
+                (symbol? v) (out (named-text "'" v))
+                (keyword? v) (out (named-text ":" v))
+                (var? v) (do (out (named-text "#'" (.toSymbol ^Var v))) (when (.isDynamic ^Var v) (out " dyn")))
                 (class? v) (cls v)
                 (instance? Compiler$EvalFn v) (do (vreset! held-fn true) (out "fn") (node! (.-fe ^Compiler$EvalFn v)))
                 (or (instance? IRecord v) (instance? IType v)) (do (out "rec ") (out (quoted (e/type-literal v))))
@@ -194,7 +201,7 @@
                 (do (out (case (e/pool-kind v) :vector "[" :set "#{" :list "(" (str "<" (.getName (class v)) " ")))
                     (doseq [x v] (value! x full) (out " "))
                     (out ")"))
-                (instance? Namespace v) (do (out "ns:") (out (.-name ^Namespace v)))
+                (instance? Namespace v) (out (named-text "ns:" (.-name ^Namespace v)))
                 :else (do (out (.getName (class v))) (out (quoted (e/dup-str v))))))
             ;; a value the emission may pool: its number, and its value the first time
             (const! [v def?]
@@ -226,7 +233,7 @@
                 (string? x) (out (quoted x))
                 (number? x) (do (out " ") (out x))
                 (symbol? x) (value! x true)
-                (keyword? x) (out x)
+                (keyword? x) (out (named-text ":" x))
                 (or (instance? Method x) (instance? Constructor x) (instance? Field x)) (out (member-text st ctx x))
                 (instance? java.util.Map x) (do (out "{") (doseq [[k v] x] (any! k) (any! v)) (out "}"))
                 (instance? java.util.Collection x) (nodes! x)
@@ -620,8 +627,21 @@
         payload (str header "\u0002" body)
         _ (.mkdirs (.getParentFile f))
         t (File/createTempFile "new-" ".tmp" (.getParentFile f))]
-    (spit t (str format-version " " key "\n" (e/sha256-hex payload) "\n" payload))
-    (when-not (.renameTo t f) (.delete t) (throw (ex-info (str "aot: units: not written: " f) {})))))
+    (try (spit t (str format-version " " key "\n" (e/sha256-hex payload) "\n" payload))
+         (when-not (.renameTo t f) (throw (java.io.IOException. "not renamed")))
+         (finally (.delete t)))))
+
+(defn- keep-entry
+  "Writes the entry of key, or not, counted: when the code or a file it reads moved since the run started
+  (finish asks once, before the first is written), or the store cannot be written (a miss, never an error)."
+  [st key entry]
+  (let [unwritten! (fn [] (:unwritten (swap! (:counts st) update :unwritten (fnil inc 0))))]
+    (if @(:stopped st)
+      (unwritten!)
+      (try (write-entry st key entry)
+           (catch java.io.IOException x
+             (when (= 1 (unwritten!))
+               (println (str "aot: units: not written, the run going on: " (entry-file st key) ": " x))))))))
 
 (defn- parallel
   "f of each index below n, on as many threads as the host has processors (16 at most), in the
@@ -651,8 +671,9 @@
   sources: the back end's own ([path bytes] ...: the namespaces it runs, arbace.core among them), nil
   when not known. With check, a unit kept is emitted too, and what its entry restores compared with
   that, a difference an error (finish's: a key that does not cover what the emission reads, an entry
-  restored as something else)."
-  [dir sources {:keys [check report]}]
+  restored as something else), its entry removed. moved: a fn, nil while the sources and jrt's files are
+  those the run began with, else why not (arbace.build.running/code's): then nothing is written."
+  [dir sources {:keys [check report moved]}]
   (let [runtime (:runtime *arbace-version*)]
     (cond
       (some? (System/getenv "ARBACE_C2J_ABSOLUTE_LINES")) "ARBACE_C2J_ABSOLUTE_LINES is set"
@@ -666,7 +687,7 @@
                                     (str/join "\n" (for [[p b] sources] (str p " " (e/sha256-hex (String. ^bytes b "UTF-8")))))))
        :class-texts (ConcurrentHashMap.) :member-texts (ConcurrentHashMap.) :classes (ConcurrentHashMap.) :site-texts (HashMap.)
        :units (IdentityHashMap.) :later (ArrayList.)
-       :rows (when report (ArrayList.)) :report report
+       :rows (when report (ArrayList.)) :report report :moved moved :stopped (atom nil)
        :counts (atom {:kept 0 :emitted 0}) :never (atom {}) :refused (atom [])
        :ns (long-array 4)})))
 
@@ -771,7 +792,9 @@
                                 (if-let [what (difference kept new)]
                                   (do (row! (str "refused: " what))
                                       (swap! (:refused st) conj (str "the kept output of unit " k " of " src " (" (unit-name u)
-                                                                     ") is not its emission's (" what "): " (entry-file st key))))
+                                                                     ") is not its emission's (" what "): "
+                                                                     ;; (else the next run without the check takes it)
+                                                                     (let [f (entry-file st key)] (.delete f) (str f (if (.exists f) ", which could not be removed" ", removed"))))))
                                   (do (count! :kept) (row! "kept"))))))
             :else
             (later! st (fn []
@@ -780,7 +803,7 @@
                                           (or (::never (ex-data x)) (throw x))))]
                            (if (string? new)
                              (never! new)
-                             (do (write-entry st key new) (count! :emitted) (row! "emitted")))))))
+                             (do (keep-entry st key new) (count! :emitted) (row! "emitted")))))))
           m)))))
 
 (defn finish
@@ -791,14 +814,17 @@
   [st]
   (let [t0 (System/nanoTime)
         ^ArrayList later (:later st)
+        _ (when-let [why (when-let [f (:moved st)] (f))]
+            (reset! (:stopped st) why)
+            (println "aot: units: nothing is written to the store:" why))
         _ (parallel (.size later) (fn [i] (deref (.get later (int i)))))
         _ (lap! st 3 t0)
-        {:keys [kept emitted damaged]} @(:counts st)
+        {:keys [kept emitted damaged unwritten]} @(:counts st)
         ms (fn [i] (quot (aget ^longs (:ns st) i) 1000000))]
     (when-let [r (:report st)] (spit r (str (str/join "\n" (sort (:rows st))) "\n")))
-    (println "aot: units:" kept "kept," emitted "emitted" (str "(" (reduce + (vals @(:never st))) " never kept),") (or damaged 0) "damaged; the keys"
+    (println "aot: units:" kept "kept," emitted "emitted" (str "(" (reduce + (vals @(:never st))) " never kept),") (or damaged 0) "damaged," (or unwritten 0) "not written; the keys"
              (ms 0) "ms, the kept restored" (ms 1) "ms, the emission" (ms 2) "ms, the bodies read or written" (ms 3) "ms;" (:dir st))
     (doseq [[why n] (sort-by key @(:never st))] (println "aot: units: never kept:" n why))
     (when-let [r (seq (sort @(:refused st)))]
       (doseq [x r] (println "aot: units:" x))
-      (throw (ex-info (str "units: " (count r) " kept units are not their emission's") {})))))
+      (throw (ex-info (str "units: " (count r) " kept units are not their emission's: their entries are removed; what else " (:dir st) " holds may be wrong too: remove it") {})))))
