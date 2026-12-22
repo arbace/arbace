@@ -109,20 +109,32 @@
 
 (defn refs
   "The names the code of forms may reference: every symbol in function bodies, initializers, array sizes
-  and attributes' arguments (a superset of the external names it references), not the declared names."
+  and attributes' arguments (a superset of the external names it references), not the declared names. An array size stands
+  in a declared name's type, its metadata (a local's, a parameter's: `char text[strlen (s) + 1]`, evaluated when the
+  declaration is reached; c-complex-1222: read nowhere before, a function named there alone was not linked)."
   [forms]
   (let [acc (HashSet.)]
     (letfn [(walk [x]
               ;; a local variable's cleanup handler (queue 870)
-              (when (or (symbol? x) (seq? x)) (doseq [h (chk/cleanup-handlers (meta x))] (.add acc h)))
+              (when (or (symbol? x) (seq? x))
+                (doseq [h (chk/cleanup-handlers (meta x))] (.add acc h))
+                (walk-type (:tag (meta x))))
               (cond
                 (symbol? x) (when-not (namespace x) (.add acc (name x)))
                 (or (seq? x) (vector? x)) (doseq [y x] (walk y))
                 :else nil))
+            ;; the array sizes in a declared name's type, and in its parameters' types; no other name of a type is an object's
+            (walk-type [t]
+              (cond
+                (seq? t) (if (and (= 'array (first t)) (= 3 (count t)))
+                           (do (walk (second t)) (walk-type (nth t 2)))
+                           (doseq [y (rest t)] (walk-type y)))
+                (vector? t) (doseq [y t] (walk-type y) (walk-type (:tag (meta y))))
+                :else nil))
             (decl [f]
               (when (seq? f)
                 (case (first f)
-                  c/defn (let [[_ nm _ & body] f] (walk body) (walk-meta (chk/decl-meta f)))
+                  c/defn (let [[_ nm ps & body] f] (walk-type ps) (walk body) (walk-meta (chk/decl-meta f)))
                   c/var (let [[_ nm & init] f] (walk init) (walk-meta (chk/decl-meta f)))
                   (c/declare c/typedef) (walk-meta (chk/decl-meta f))
                   c/group (doseq [d (drop 2 f)] (decl d))
