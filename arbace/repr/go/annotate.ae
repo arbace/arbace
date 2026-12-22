@@ -753,6 +753,19 @@
   [known r]
   (boolean (or (contains? known (:package r)) (contains? known (:key r)) (some #(contains? known %) (:keys r)))))
 
+(defn control-unjudged
+  "fail-open-2-1222 (the sweep's item 3): the controls of the run left whole, no level held or passed, whose subject and reference
+  are both in the run (their corpora among run-names, the corpus names of the run's specs, and in the --only set when one is
+  given): [[id why] ...]. Such a control judged nothing (a subject excused by native-known.edn never sets its own comparison's
+  mark, a dump the corpus no longer has never runs), so it fails the check, unless the control states :left-why."
+  [controls verdicts run-names only]
+  (let [vs (into {} (map (juxt :id identity) verdicts))
+        in-run? (fn [id] (and (contains? run-names (first (str/split (str id) #"/" 2))) (or (nil? only) (contains? only id))))]
+    (vec (for [c controls
+               :let [v (vs (:id c))]
+               :when (and (in-run? (:subject c)) (in-run? (:reference c)) (empty? (:held v)) (empty? (:passed v)) (not (:left-why c)))]
+           [(:id c) (str "left " (pr-str (:left v)) ": its subject and reference are in the run, no level judged")]))))
+
 (defn- reference-entries
   "The known entries a known difference of the reference's dump r would be (its key, its files' keys, its package unless
   it is the subject's s: a package's entry excuses every dump of the package by design), each with the control's reason."
@@ -1269,8 +1282,11 @@
         _ (doseq [v verdicts]
             (println (cond (seq (:passed v)) "CONTROL FAILED" (seq (:held v)) "CONTROL ok" :else "CONTROL left") (:id v)
                      (str "held " (pr-str (:held v)) ", passed " (pr-str (:passed v)) ", left " (pr-str (:left v)))))
-        ;; a control that passes (a level's comparison passes what differs) fails the check; one not judged is left
-        control-failed (count (filter #(seq (:passed %)) verdicts))
+        ;; a control that passes (a level's comparison passes what differs) fails the check; one not judged is left when its pair
+        ;; is not in the run, and fails when it is (fail-open-2-1222, control-unjudged), unless it states :left-why
+        unjudged (when (= cmd "check") (control-unjudged controls verdicts (set (keep (comp :name second) specs)) only))
+        _ (doseq [[id why] unjudged] (println "CONTROL NOT JUDGED" id why))
+        control-failed (+ (count (filter #(seq (:passed %)) verdicts)) (count unjudged))
         unknown (+ forms-bad control-failed (reduce + (keep :unknown results)))]
     (.shutdown pool)
     (some-> ^java.util.concurrent.ExecutorService (:pool @prefetch) .shutdownNow)
