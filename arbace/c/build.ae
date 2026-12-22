@@ -175,7 +175,7 @@
 (def ^:dynamic *u* nil)       ; the unit: {:idx :results :std}
 (def ^:dynamic *f* nil)       ; the function: its state (an atom)
 ;; GNU nested functions (CS321 (a)): the enclosing functions' states (atoms, outermost first), the nested functions of the
-;; top-level function being built (an atom: name -> {:key :name :depth :g}), and their code commands (an ArrayList)
+;; top-level function being built (an atom: name -> {:key :name :depth :sret}), and their code commands (an ArrayList)
 (def ^:dynamic *outer* [])
 (def ^:dynamic *nested* nil)
 (def ^:dynamic *nested-out* nil)
@@ -872,10 +872,28 @@
         (let [off (:chain-off @(nth states lvl))]
           (recur (dec lvl) (list 'ld "u64" (if (= node '(fp 0)) (list 'fp off) (list 'adds node (list 'i off) 1)))))))))
 
-(defn- chain-store
-  "The effect giving the nested function nf its static chain (its parent's frame base) before a call or its address."
+(def nested-magic
+  "The first word of a nested function's trampoline (nested-addr): go/arbace/ci's nestedMagic."
+  0x656e696c6f6d6172)
+
+(defn- nested-addr
+  "The address of the nested function nf taken in the activation of its parent the current function reaches: gcc's
+  trampoline, 32 bytes of that activation's frame (one place a nested function a frame, so two takings in one activation are
+  equal), written here: nested-magic, the function's code address, the frame's base (its static chain) and the place of the
+  chain among its arguments (after a hidden result's address). go/arbace/ci's FuncAt reads them back. It dies with the
+  frame, however that ends (a return, a longjmp, a goto out)."
   [nf]
-  (list 'ei (list 'st "u64" (list 'g (:g nf)) (chain-to (dec (long (:depth nf)))))))
+  (let [d (dec (long (:depth nf)))
+        st (nth (conj (vec *outer*) *f*) d)
+        off (or (get-in @st [:trampolines (:name nf)])
+                (let [off (binding [*f* st] (frame-alloc! 32 16))]
+                  (swap! st assoc-in [:trampolines (:name nf)] off)
+                  off))
+        base (chain-to d)
+        at (fn [i] (if (= base '(fp 0)) (list 'fp (+ (long off) (long i))) (list 'adds base (list 'i (+ (long off) (long i))) 1)))]
+    (seq-node (vec (for [[i v] [[0 (list 'i nested-magic)] [8 (list 'fa (fn-id (:key nf) (:name nf)))] [16 base] [24 (list 'i (if (:sret nf) 1 0))]]]
+                     (list 'ei (list 'st "u64" (at i) v))))
+              {:k :i :n (at 0)})))
 
 (defn- outer-place
   "An enclosing function's local (CS321 (a)) as the current, nested function reaches it: in that frame's memory."
@@ -1660,7 +1678,7 @@
                          (place-load (place f))
                          {:k (kind (:t r)) :t (:t r) :n (const-node (:v r) (:t r) (or (:ld r) (:dec r)))})
         (and e (= :fn (:kind e))) (let [x {:k :i :t (chk/ptr (:t r)) :n (list 'fa (fn-ref e))}]
-                                    (if-let [nf (nested-of e)] (seq-node [(chain-store nf)] x) x))
+                                    (if-let [nf (nested-of e)] (merge x (nested-addr nf)) x))
         (and (nil? e) (:builtin r)) (refuse :builtin "the builtin " (:builtin r) " as a value")
         :else (let [pl (place f)
                     x (place-load pl)]
@@ -1712,7 +1730,7 @@
                    (cond
                      (and (or (symbol? a) (and (seq? a) (= 'c/id (first a)))) (= :fn (:kind (:entry ra))))
                      (let [x {:k :i :t t :n (list 'fa (fn-ref (:entry ra)))}]
-                       (if-let [nf (nested-of (:entry ra))] (seq-node [(chain-store nf)] x) x))
+                       (if-let [nf (nested-of (:entry ra))] (merge x (nested-addr nf)) x))
                      (and (seq? a) (= 'arbace.core/deref (first a))) (assoc (ex-as (second a) :i) :t t)
                      :else (let [pl (if (and (seq? a) (= '-> (first a))) (arrow-place a) (place a))]
                              (when-not (= :mem (:mode pl)) (refuse :builder "the address of a register place " (pr-str a)))
@@ -2556,8 +2574,11 @@
             callee (or direct (list 'ei (:n (ex-as h :i))))
             callee (if direct callee (:n (ex-as h :i)))
             rk (kind t)
-            nf (when (and direct e (not lib)) (nested-of e))]
-        (cond->> (case rk
+            ;; a nested function's static chain, its parent's frame base, its hidden first argument (CS321 (a); after a hidden
+            ;; result's address, which the call itself puts first)
+            nf (when (and direct e (not lib)) (nested-of e))
+            argns (if nf (into [(list 'ai (chain-to (dec (long (:depth nf)))))] argns) argns)]
+        (case rk
           ;; LLS21 (a), abi-punning: a call through a function pointer reads the result at the pointer's return type, as the
           ;; register holds it (gcc's code reads eax whatever the callee's own type): the callee's wider or other-signed
           ;; result is truncated to that width
@@ -2568,9 +2589,7 @@
           :w {:k :w :t t :n (list 'wcall callee argns)}
           :v {:k :v :t t :n (list 'ecall callee argns)}
           :m (let [tmp (frame-alloc! (size-of t) (align-of t))]
-               {:k :m :t t :n (list 'call callee argns 1 tmp)}))
-          ;; a nested function's static chain set before its call (CS321 (a))
-          nf (seq-node [(chain-store nf)]))))))
+               {:k :m :t t :n (list 'call callee argns 1 tmp)}))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Initializers (6.7.11): the stores that give an object its initial value
@@ -3541,7 +3560,7 @@
         cmd))))
 
 (defn- build-code
-  "A c/defn's (code ...) command (nf: a nested function's {:key :name :depth :g}, else nil)."
+  "A c/defn's (code ...) command (nf: a nested function's {:key :name :depth :sret}, else nil)."
   [f nf]
   (binding [*in-sx* false] ; a nested function's body is statements of its own, wherever it is defined
   (let [[_ nm ps & body] f
@@ -3560,11 +3579,12 @@
                          :addressed (into (addressed-names body) (nested-names body)) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
               *vm-typedefs* (atom {})
               *owner* (owner-of (if nf (:name nf) (:name e)))]
-      (let [;; a nested function keeps its static chain (its parent's frame base, set by the caller in its global) in its frame
-            chain-pro (when nf
-                        (let [off (frame-alloc! 8 8)]
-                          (swap! *f* assoc :chain-off off :uname (:name nf))
-                          [(list 'x (list 'ei (list 'st "u64" (list 'fp off) (list 'ld "u64" (list 'g (:g nf))))))]))
+      (let [;; a nested function's static chain (its parent's frame base) its hidden parameter, kept in its frame, where the
+            ;; functions within it find it
+            chain-spec (when nf
+                         (let [off (frame-alloc! 8 8)]
+                           (swap! *f* assoc :chain-off off :uname (:name nf))
+                           [(list 'pm off "u64" 8)]))
             ;; this function's own nested functions, registered before its body is built (a call may precede the definition
             ;; through an `auto` declaration)
             _ (doseq [d (nested-defns body)]
@@ -3572,7 +3592,7 @@
                   (let [n (count @*nested*)
                         un (str (or (:uname @*f*) (:fn-name @*f*)) "$" (:name de) "$" n)]
                     (swap! *nested* assoc (:name de) {:key [(:idx *u*) un] :name un :depth (inc (count *outer*))
-                                                      :g (static-idx [:chain un] 8 8 false)}))))
+                                                      :sret (= :m (kind (:ret (unq (:t de)))))}))))
             ;; CS321 (a): the labels its nested functions jump to: a jmp_buf each in the frame, set at entry (a longjmp to it
             ;; resumes at the setjmp statement, which jumps to the label)
             own (body-labels body)
@@ -3624,8 +3644,8 @@
             st @*f*
             _ (when *frames* (swap! *frames* assoc (or (:uname st) (:fn-name st)) (select-keys st [:frame :locals])))]
         (list 'code id (:ni st) (:nf st) (:frame st) (if (:variadic ft) 1 0) (if (f32? rt) 1 0)
-              (vec (if sret (cons (list 'pi sret) pspecs) pspecs))
-              (let [body (list 'do (-> (vec chain-pro) (into nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into b)))]
+              (vec (concat (when sret [(list 'pi sret)]) chain-spec pspecs))
+              (let [body (list 'do (-> (vec nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into b)))]
                 (if (or (calls-setjmp? body*) (seq nl)) (list 'sjbody body) body)))))
       (catch arbace.lang.ExceptionInfo x
         (throw (ex-info (str (:name e) ": " (.getMessage x)) (ex-data x)))))))))
