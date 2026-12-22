@@ -66,6 +66,7 @@ import (
 	"arbace/clib/bzip2"
 	"arbace/corebound"
 	"arbace/coremanaged"
+	"arbace/coreunits"
 	"arbace/scm"
 )
 
@@ -665,7 +666,7 @@ func runMixed(path, via string, controls bool) bool {
 		fmt.Fprintln(os.Stderr, "boundrun: no world", via)
 		return false
 	}
-	mx := corebound.NewMixed(w)
+	mx := coreunits.NewMixed(w)
 	m := scm.NewM()
 	// the export: C's scm_apply1 answered by the Scheme procedure its borrow handle holds
 	mx.X_scm_apply1(func(args []any) any { return m.Call(args[0], args[1]) })
@@ -792,7 +793,7 @@ func rootOf(path string) string {
 // it runs on the machine that calls it), drop_acc, and each export answered by the Scheme procedure of its name. A boundary's
 // trap reaching Scheme is a condition raised where the import was called, the machine's run as it was there (CR8-M4).
 type glue struct {
-	x       *corebound.Cross
+	x       *coreunits.Cross
 	m       *scm.M
 	reentry bool // the re-entry refusal (CR8-M2) asked of the runtime (Entry.Reenter); off: CORE_BOUND_CONTROL=pass-reentry
 	crash   bool // CORE_BOUND_CONTROL=crash-escape: the managed world fails as an escape leaves an export's procedure
@@ -936,7 +937,7 @@ func dumpSide(path, out string) bool {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return false
 	}
-	x := corebound.NewCross(w)
+	x := coreunits.NewCross(w)
 	g := &glue{x: x, reentry: true}
 	g.install(x.Imports(), x.Sig)
 	return writeDump(text, root, out)
@@ -984,7 +985,7 @@ func runCross(path, mode, facts string, controls bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
-	x := corebound.NewCross(w)
+	x := coreunits.NewCross(w)
 	// a refusal turned off, for its negative control: the recognizers the generated constructor set, changed here
 	switch ctl {
 	case "pass-escape":
@@ -1088,7 +1089,7 @@ func runSide(text, root string, coreScheme bool, siForms *int) int {
 	})
 }
 
-func crossControls(x *corebound.Cross, b *corebound.Boundary) bool {
+func crossControls(x *coreunits.Cross, b *corebound.Boundary) bool {
 	ok := true
 	// a handle crossing the wrong way: a Scheme procedure's borrow, sent back by C as an acc's address
 	ok = control("wrong-way", "as a borrow of acc: no live own handle of acc holds it", func() {
