@@ -26,6 +26,11 @@
 //	                                    side of the core run to its reference machine (counted: the row is then never equal)
 //	boundrun dump-side CORE OUT         the Scheme side of boundary program CORE (its world's :side, si's core forms) dumped
 //	                                    by si's dumper (scm's DumpCore) into OUT, its imports si's primitives
+//	boundrun duo CORE MODE [--facts FILE] [--controls]
+//	                                    the program test/core/bound/duo.core (doc/core/SPEC.md §36.9), Scheme and OCaml calling
+//	                                    each other, C the third world (duo.go), as cross's: MODE core or composed;
+//	                                    CORE_BOUND_CONTROL=pass-escape, pass-reentry, fallback-c, fallback-scheme, fallback-ocaml
+//	boundrun duo-dump CORE OUT          its Scheme side dumped, as dump-side
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
 //	                                    status,refused}, the texts a run's are compared with
@@ -68,6 +73,28 @@ func main() {
 			os.Exit(2)
 		}
 		ok = runMixed(os.Args[2], os.Args[3], len(os.Args) > 4 && os.Args[4] == "--controls")
+	case "duo":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "boundrun duo CORE MODE [--facts FILE] [--controls]")
+			os.Exit(2)
+		}
+		facts, controls := "", false
+		for i := 4; i < len(os.Args); i++ {
+			switch {
+			case os.Args[i] == "--controls":
+				controls = true
+			case os.Args[i] == "--facts" && i+1 < len(os.Args):
+				i++
+				facts = os.Args[i]
+			}
+		}
+		os.Exit(runDuo(os.Args[2], os.Args[3], facts, controls))
+	case "duo-dump":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "boundrun duo-dump CORE OUT")
+			os.Exit(2)
+		}
+		ok = dumpDuo(os.Args[2], os.Args[3])
 	case "cross":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun cross CORE MODE [--facts FILE] [--controls]")
@@ -853,6 +880,11 @@ func dumpSide(path, out string) bool {
 	x := corebound.NewCross(w)
 	g := &glue{x: x, reentry: true}
 	g.install(x.Imports(), x.Sig)
+	return writeDump(text, root, out)
+}
+
+// writeDump writes the dump of the program text's Scheme side, its primitives the running si's.
+func writeDump(text, root, out string) bool {
 	side, err := os.ReadFile(root + "/" + attrOf(text, "scheme", ":side"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
