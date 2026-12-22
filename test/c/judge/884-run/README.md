@@ -291,9 +291,10 @@ command with each row's `-std`):
   program's entry and an object's alias (`alias IDX TARGET 0`), both guards, and an alias of a function the unit declares and
   does not define, which gcc's and clang's front ends refuse ("'dbl' aliased to undefined symbol 'nowhere'") and ci's checker
   since item 281's follow-up, with gcc's message (C's link refused nowhere by name at 0d15df68f, both names at 4932d3980).
-  The follow-up's probes (gcc's answers owed): alias-undeclared-target.c, a target the unit never declares (the checker's
-  refusal, gcc's source the same message), and alias-external-target.c, a target the unit declares and calls (gcc's source
-  "aliased to external symbol"; ci's link refuses nowhere, as before).
+  The follow-up's probes (gcc's and clang's answers data/c282's chk2, 01:08 UTC; their comments predate the answers):
+  alias-undeclared-target.c, a target the unit never declares, and alias-external-target.c, a target the unit declares and
+  calls, both "'dbl' aliased to undefined symbol 'nowhere'" (gcc) at the alias's line, the checker's refusal (item 407 for
+  the second; the link refused nowhere by name at da2411101).
 
 `answers.tsv`: each program, its `-std` (and its other options), gcc's answer, clang's, ci's, and a note: `status N` (the exit
 status), `"OUT" status N` (the standard output too, a string as the reader reads it, its last newline dropped: the main

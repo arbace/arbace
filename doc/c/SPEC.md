@@ -334,13 +334,13 @@ so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias cam
 `(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
 (`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
 
-**An alias of nothing the unit has** (item 281's follow-up; gcc 15.2's and clang 23's answers data/c282, alias-undefined-target.c,
-2026-12-22). A file-scope function whose `alias ("T")` attribute (not `weakref`'s) names a T the unit neither defines (a
-function or an object) nor evaluates (an identifier of linkage named T, in an evaluated operand) is refused by the checker when
-it compiles or builds (`compile`, `results`), at the alias's line, with gcc's message: `'A' aliased to undefined symbol 'T'`
-(gcc's handle_alias_pairs, cgraphunit.cc:1567: no symbol-table node of T; clang: "alias must point to a defined variable or
-function"). A T the unit declares and evaluates but does not define is gcc's "aliased to external symbol" (:1583), not asked yet
-(the probe alias-external-target.c): C's link refuses T by its name, as before the follow-up.
+**An alias of nothing the unit defines** (item 281's follow-up and item 407; gcc 15.2's and clang 23's answers data/c282,
+alias-undefined-target.c and chk2's alias-undeclared-target.c and alias-external-target.c, 2026-12-22). A file-scope function
+whose `alias ("T")` attribute (not `weakref`'s) names a T the unit does not define (a function or an object), whether the unit
+declares T, calls it or neither, is refused by the checker when it compiles or builds (`compile`, `results`), at the alias's
+line, with gcc's message: `'A' aliased to undefined symbol 'T'` (gcc's handle_alias_pairs, cgraphunit.cc:1567; clang: "alias
+must point to a defined variable or function"). gcc gives that message for a T the unit declares and calls too, not
+:1583's "aliased to external symbol" its source reads (alias-external-target.c, line 6).
 
 ## 5. Types
 

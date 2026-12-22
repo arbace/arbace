@@ -2563,8 +2563,6 @@
       (= :typedef (:kind e)) (do (err! (str "unexpected type name '" n "'")) (res t-invalid))
       :else (do (when (some? (:v e)) (feat! :cc-constexpr))
                 (when (and (= :fn (:kind e)) (= :i (:linkage e)) (:file-scope e)) (note-use! n))
-                ;; item 281's follow-up: an identifier of linkage evaluated (unaliased-target!)
-                (when (and (nil? *uses*) (#{:x :i} (:linkage e))) (.add ^HashSet (cx :used-linked) n))
                 (when (:attr-mode (:t e)) (feat! :cc-attr-mode))
                 (when (and (= :fn (:kind e)) (lookup (str "__builtin_" n))) (feat! :cc-builtin-types))
                 (res (:t e) :lv (not= :fn (:kind e)) :v (:v e) :ld (:ld e) :entry e)))))
@@ -5257,7 +5255,7 @@
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :obj-defined (HashSet.)
-   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :used-linked (HashSet.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
+   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (:unsigned-char opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
 
@@ -5279,7 +5277,6 @@
       (.clear ^ArrayList (cx :errors))
       (.clear ^HashMap (cx :fn-decl-at))
       (.clear ^HashMap (cx :fn-alias-at))
-      (.clear ^HashSet (cx :used-linked))
       (doseq [f (:forms rd)]
         (let [a (ArrayList.) fs (java.util.TreeSet.)]
           (binding [*cx* (assoc *cx* :annot a :feats fs :annotating (atom (boolean annotate)))
@@ -5294,14 +5291,13 @@
           (when-not (or inl alias (.contains ^HashSet (cx :fn-defined) n))
             (binding [*line* ln *unit* u *unit-line?* ul *system-unit* su *unit-info* ui]
               (pedwarn! (str "'" n "' used but never defined"))))))
-      ;; item 281's follow-up (gcc 15.2's and clang 23's answers data/c282, alias-undefined-target.c, main 2026-12-22 00:36 UTC): a
-      ;; function's alias whose target the unit neither defines nor uses has no symbol to name, gcc's error at the alias's line
-      ;; when it compiles (cgraphunit.cc:1567, handle_alias_pairs: no symtab node of the target). A target used and not defined
-      ;; is gcc's "aliased to external symbol" (:1583), not asked yet: the link refuses it by name, as before
+      ;; item 281's follow-up and item 407 (gcc 15.2's and clang 23's answers data/c282, main 2026-12-22: alias-undefined-target.c
+      ;; and chk2's alias-undeclared-target.c and alias-external-target.c): a function's alias whose target the unit does not
+      ;; define, a function or an object, declared, called or neither, is gcc's error at the alias's line when it compiles
+      ;; (handle_alias_pairs, cgraphunit.cc:1567; clang: "alias must point to a defined variable or function")
       (when (or compile results)
         (doseq [[n [tg ln u ul su ui]] (cx :fn-alias-at)]
-          (when-not (or (.contains ^HashSet (cx :fn-defined) tg) (.contains ^HashSet (cx :obj-defined) tg)
-                        (.contains ^HashSet (cx :used-linked) tg))
+          (when-not (or (.contains ^HashSet (cx :fn-defined) tg) (.contains ^HashSet (cx :obj-defined) tg))
             (binding [*line* ln *unit* u *unit-line?* ul *system-unit* su *unit-info* ui]
               (err! (str "'" n "' aliased to undefined symbol '" tg "'"))))))
       ;; C99 6.7.4p3's statics of inline definitions still inline at the unit's end (gcc's check_inline_statics)
