@@ -1,9 +1,11 @@
 /* Loads from the last seven bytes of the read-only data (queue 862, CR12-P42 (a), doc/core/BACKEND-PILOT.md §22): an access of
    1, 2 or 4 bytes that ends inside them is native, one that crosses the end ci's fault. A C program built without musl
    (CI_NO_MUSL=1 bin/ci nodes) into native-ro.nodes, raised into native-ro.core (arbace.kernel.cstruct/flat-text, unit name
-   native-ro); its output through write(2). argv[1] K: also the 4 bytes at tail + K (K over 12: past the end, status 139).
-   tail is the unit's only read-only static (no string literal): its 16 bytes are the slab. bin/core-kernel native-sample runs it natively
-   against the evaluator and native-ro.out. */
+   native-ro); its output through write(2). argv[1] K: also the 4 bytes at tail + K (K over 4092: past the end, status 139).
+   tail is the unit's only read-only static (no string literal): its 16 bytes begin the slab, which ends on a page (queue 781,
+   a15ff8646; item 475, main's ruling: a machine maps its read-only segment in pages), so the bytes from 16 to 4095 are the
+   page's zeros and K from 13 to 4092 reads them; native-sample's row and the control ro-any take K 4093, the first that
+   crosses the page's end. bin/core-kernel native-sample runs it natively against the evaluator and native-ro.out. */
 long __syscall3(long, long, long, long);
 static void say(char tag, unsigned long v) {
   char b[48]; int k = 0;
