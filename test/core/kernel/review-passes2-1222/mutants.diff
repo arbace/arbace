@@ -1,0 +1,45 @@
+--- a/arbace/kernel/passes.ae
++++ b/arbace/kernel/passes.ae
+@@ -61,7 +61,12 @@
+    "cse-arm" "a value shared after a branch that computed it in one arm"
+    "inline-trace" "a leaf that may trap inlined, its name lost from the fault's line"
+    "shared-slots" "every inlined call of a caller in the same slots"
+-   "param-order" "an inlined call's parameters bound in the reverse order"})
++   "param-order" "an inlined call's parameters bound in the reverse order"
++   ;; the review's (core-passes2-1222)
++   "promote-setjmp" "P4 removed: a function that calls setjmp promoted"
++   "promote-memparam" "P5 removed: a function with a parameter in memory or a varargs area promoted"
++   "cse-fenv" "E3's flags removed: a call taken to end only the shared values that load"
++   "fix-sret" "the fix of F1: a call's :sret names the frame (an escape)"})
+ 
+ ;; ---------------------------------------------------------------------------------------------------------------
+ ;; the definitions
+@@ -842,15 +847,16 @@
+ 
+ (defn- promote-pass [cmd]
+   (let [{:keys [frame variadic params]} (:attrs cmd) size (lng (or frame 0)) r (:region cmd)]
+-    (if (or (zero? size) (reentered? cmd))
++    (if (or (zero? size) (and (reentered? cmd) (not (mutant? "promote-setjmp"))))
+       cmd
+       (let [ns (vec (region-nodes r))
+             place (fn [t] (when-let [{:keys [address size cls]} (access t)] (when-let [o (frame-address address)] [o size cls])))
+             direct (filter place ns)
+-            frames (count (filter #(contains? (own-facts %) :frame) ns))
++            frames (+ (count (filter #(contains? (own-facts %) :frame) ns))
++                      (if (mutant? "fix-sret") (count (filter #(contains? (:attrs %) :sret) ns)) 0))
+             escapes? (or (not= frames (count direct)) (not-every? #(let [[o n] (place %)] (inside? o n size)) direct))]
+         (cond
+-          (or (not= 0 (lng (or variadic 0))) (some #(not= :slot (first %)) params)) (do (did! [:not-promoted "a varargs area or a parameter in memory"]) cmd)
++          (and (or (not= 0 (lng (or variadic 0))) (some #(not= :slot (first %)) params)) (not (mutant? "promote-memparam"))) (do (did! [:not-promoted "a varargs area or a parameter in memory"]) cmd)
+           (and escapes? (not (mutant? "promote-escape"))) (do (did! [:not-promoted "its frame's address escapes"]) cmd)
+           :else
+           (let [ps (set (map place direct))
+@@ -927,7 +933,7 @@
+       (reduce-kv
+         (fn [m k {:keys [facts loads any home]}]
+           (cond (or (some slots facts)
+-                    (and call? (or (:rd-mem facts) (:fenv facts)))
++                    (and call? (or (:rd-mem facts) (and (:fenv facts) (not (mutant? "cse-fenv")))))
+                     (and mem? (:rd-mem facts) (or any (nil? at) (some #(overlap? at %) loads))))
+                 (dissoc m k)
+                 (and home (contains? fs (into [:wr] home)) (not (mutant? "cse-home"))) (update m k dissoc :home)
