@@ -7,8 +7,9 @@
   cgo's function is raised in its own numbers: its values, its operations, its objects and its lines numbered from a base above a program's in the
   order it names them, since those of the unit are the program's (a local more in the first function moves every later one's)
   and nothing the raiser gives should hold one. So the function kept is the function raised, whatever stands before it. A function with
-  nested ones, whose frames go by other names, is raised as it stands. A function made is raised both ways, and kept in its own numbers only
-  when the two are the same: what cgo or c2r makes of a number is found by comparing, not by a list of what they read.
+  nested ones, whose frames go by other names, is raised as it stands. A function made is raised a second time as without a store, on the program's
+  own facts and copies of its tables, no recorder between, and is kept only when what the program gets of the entry is that: what cgo or
+  c2r makes of a number, and what the recorder changes, is found by comparing, not by a list of what they read.
 
   c2r's is translated so too, where no fact of the program names one of its operations or values by its number (a nested function's captures, a
   block-scope static, an outlined asm statement, an asm immediate) and it is not refused (the refusal's text names an operation); the
@@ -17,6 +18,7 @@
   (:require [arbace.kernel :as k]
             [arbace.kernel.asked :as asked]
             [arbace.kernel.c2r :as c2r]
+            [arbace.kernel.cfacts :as facts]
             [arbace.kernel.cgo :as cgo]
             [arbace.kernel.goprint :as goprint]
             [arbace.kernel.store :as store]
@@ -63,7 +65,9 @@
 ;; cgo
 
 (defn cgo-open "cgo's store, or nil." [& [opts]]
-  (store/open "cgo" (merge {:nss '[arbace.kernel.cgo arbace.kernel.cgo.census arbace.kernel.cgostore arbace.kernel.asked arbace.c.check arbace.c.build] :known '#{*ctx* *f* *used* *through*}} opts)))
+  (store/open "cgo" (merge {:nss '[arbace.kernel.cgo arbace.kernel.cfacts arbace.kernel.cgo.census arbace.kernel.cstruct arbace.kernel.cgostore arbace.kernel.asked
+                                   arbace.c.check arbace.c.build]
+                            :known '#{arbace.kernel.cfacts/*ctx* arbace.kernel.cgo/*f* arbace.kernel.cgo/*used* arbace.kernel.cgo/*through*}} opts)))
 
 (defn- op-nm [o] (nth o 2 nil))
 (defn- within "op and every operation within it." [op] (map second (k/all-ops [op])))
@@ -81,14 +85,16 @@
 
 (def ^:dynamic *mutant* "A control's: what a function gives in its own numbers kept whatever it is (:trust)." nil)
 
-(defn- own-or-truth
-  "What a function gives in its own numbers, OWN ([VALUE QUESTIONS]), when that is the TRUTH (a delay: what it gives as it stands) and names none
-  of them; else {:as-it-stands true}, so that a stage that makes something of a number is never kept by another's."
-  [own truth]
-  (let [[v qs] own
-        same? (try (and (not (leaked? v)) (= (store/text (store/bare v)) (store/text (store/bare (first @truth)))))
-                   (catch arbace.lang.ExceptionInfo e (if (store/never? e) false (throw e))))]
-    (if (or same? (= *mutant* :trust)) [v qs] [{:as-it-stands true} qs])))
+(defn- same-text? "Whether two values are written the same; false for one that is no data." [a b]
+  (or (identical? a b)
+      (try (= (store/text (store/bare a)) (store/text (store/bare b))) (catch arbace.lang.ExceptionInfo e (if (store/never? e) false (throw e))))))
+
+(defn- own-or-not
+  "What a function gives in its own numbers, (own)'s [VALUE QUESTIONS], when (same? VALUE) and it names none of them; else {:as-it-stands true}, so
+  that a stage that makes something of a number is never kept by another's."
+  [own same?]
+  (let [[v qs] (try (own) (catch RuntimeException e [{:as-it-stands true} #(store/never "the run in its own numbers threw: " e)]))]
+    (if (or (= *mutant* :trust) (and (not (leaked? v)) (same? v))) [v qs] [{:as-it-stands true} qs])))
 
 (defn- wide-merge!
   "The wide constants a function made in its own table (CS, {[WTY TEXT] SYM}), in the order it made them, put in the program's (W, *ctx*'s :wide): {SYM ITS-SYM}."
@@ -109,7 +115,7 @@
         by-op (fn [op f] (locking once (or (.get once op) (let [v (f)] (.put once op v) v))))
         rename (fn [m x] (if (every? (fn [[a b]] (= a b)) m) x (walk/postwalk (fn [y] (if (symbol? y) (if-let [z (get m y)] (with-meta z (meta y)) y) y)) x)))]
     (fn [raise d nt]
-      (let [ctx cgo/*ctx* nm (:name d) op (:op d)
+      (let [ctx facts/*ctx* nm (:name d) op (:op d)
             ;; the structs' table as it stands before any function: a struct is the same whoever asks first
             [aggs0 aggs0-sha] (or @seed (reset! seed (let [a @(:aggs ctx)] [a [:sha (store/sha (store/text a))]])))
             of-op (by-op op
@@ -129,28 +135,40 @@
             vol (mapv #(contains? (:asm-volatile ctx) %) (:asms of-op))
             make (fn [side]
                    (let [{op2 :op asms :asms} @(get of-op side) aggs (atom aggs0) wide (atom {:consts {}})
-                         [actx r] (asked/asking (facts-of side) {:asm-volatile (into #{} (keep-indexed (fn [i o] (when (vol i) o))) asms) :aggs aggs :wide wide} memo)
-                         x (dissoc (binding [cgo/*ctx* actx] (raise (assoc d :op op2) nt)) :state)]
+                         [actx r] (asked/asking (facts-of side)
+                                                (cond-> {:asm-volatile (into #{} (keep-indexed (fn [i o] (when (vol i) o))) asms) :aggs aggs :wide wide}
+                                                  ;; functions, no data: the raiser's own, whose code is the key's; what they read of the facts is asked
+                                                  (identical? (:init ctx) @#'cgo/init-hooks) (assoc :init (:init ctx)))
+                                                memo)
+                         x (dissoc (binding [facts/*ctx* actx] (raise (assoc d :op op2) nt)) :state)]
                      [{:r x :aggs (into {} (remove (fn [[a v]] (and (contains? aggs0 a) (= v (get aggs0 a))))) @aggs) :wide (:consts @wide)}
                       #(asked/questions r)]))
-            truth (delay (make :as-it-stands))
+            ;; what the program gets of an entry, with its tables as they stand then: [R AGGS WIDE]; and what it gets without a store
+            got (fn [v] (let [w (atom @(:wide ctx)) r (rename (wide-merge! w (:wide v)) (:r v))] [r (merge (:aggs v) @(:aggs ctx)) @w]))
+            real (delay (let [c (assoc ctx :aggs (atom @(:aggs ctx)) :wide (atom @(:wide ctx)))
+                              r (dissoc (binding [facts/*ctx* c] (raise d nt)) :state)]
+                          [r @(:aggs c) @(:wide c)]))
+            same? (fn [v] (let [[r a w] (got v) [r0 a0 w0] @real] (and (= a a0) (= w w0) (same-text? r r0))))
             run (fn [side]
                   (store/through st [prog nm side]
                                  [["function" (:sha @(get of-op side))] ["needs t" (str nt)] ["asm operands" (str vol)] ["structs before" aggs0-sha]]
-                                 (fn [] (if (= side :own) (own-or-truth (make :own) truth) @truth))
+                                 (fn [] @real (if (= side :own) (own-or-not #(make :own) same?) (asked/or-storeless #(make :as-it-stands) same?)))
                                  {:answers (asked/answers (facts-of side) memo)}))
             v (if (or (:nested? of-op) @(:leaks of-op))
                 (run :as-it-stands)
                 (let [v (run :own)] (if (:as-it-stands v) (do (reset! (:leaks of-op) true) (run :as-it-stands)) v)))]
-        (swap! (:aggs ctx) (fn [m] (merge (:aggs v) m)))
-        (rename (wide-merge! (:wide ctx) (:wide v)) (:r v))))))
+        (if (:storeless v)
+          (raise d nt)
+          (do (swap! (:aggs ctx) (fn [m] (merge (:aggs v) m)))
+              (rename (wide-merge! (:wide ctx) (:wide v)) (:r v))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; c2r
 
 (defn c2r-open "c2r's store, or nil." [& [opts]]
-  (store/open "c2r" (merge {:nss '[arbace.kernel.c2r arbace.kernel.cgo.census arbace.kernel.cgostore arbace.kernel.asked]
-                            :known '#{*p* *f* *through* *mutant* *wrap* *cur* *uses* *cons* *prod* *env* *cblock* *expr* *frames*}} opts)))
+  (store/open "c2r" (merge {:nss '[arbace.kernel.c2r arbace.kernel.cgo arbace.kernel.cfacts arbace.kernel.cgo.census arbace.kernel.cstruct arbace.kernel.cgostore arbace.kernel.asked]
+                            :known (into '#{arbace.kernel.cfacts/*ctx* arbace.kernel.cgo/*f* arbace.kernel.cgo/*used* arbace.kernel.cgo/*through*}
+                                         (map #(symbol "arbace.kernel.c2r" (str %))) '[*p* *f* *through* *wrap* *cur* *uses* *cons* *prod* *env* *cblock* *expr* *frames*])} opts)))
 
 (deftype Refused [what]
   arbace.lang.IDeref
@@ -182,17 +200,26 @@
                          x (try (binding [c2r/*p* ap] (translate (assoc f :op (:op @(get of-op side))) dispatch))
                                 (catch arbace.lang.ExceptionInfo e (if (::as-it-stands (ex-data e)) ::as-it-stands (throw e))))]
                      [{:r x :changes (asked/changes r)} #(asked/questions r)]))
-            truth (delay (make :as-it-stands))
+            ;; the program's facts, its tables copies
+            copies (fn [] (reduce-kv (fn [m kk a] (if (instance? arbace.lang.IAtom a) (assoc m kk (atom @a)) m)) p p))
+            real (delay (let [c (copies)] [(binding [c2r/*p* c] (translate f dispatch)) c]))
+            same? (fn [v]
+                    (let [[r0 c0] @real c (copies)]
+                      (asked/replay! c (:changes v))
+                      (and (every? (fn [[kk a]] (or (not (instance? arbace.lang.IAtom a)) (let [x @a y @(get c0 kk)] (or (identical? x y) (= x y))))) c)
+                           (same-text? (:r v) r0))))
             run (fn [side]
                   (store/through st [prog nm side (boolean dispatch)]
                                  [["function" (:sha @(get of-op side))] ["dispatch" (str (boolean dispatch))] ["wrap" (str c2r/*wrap*)]]
-                                 (fn [] (if (= side :own) (own-or-truth (make :own) truth) @truth))
+                                 (fn [] @real (if (= side :own) (own-or-not #(make :own) same?) (asked/or-storeless #(make :as-it-stands) same?)))
                                  {:answers (asked/answers (facts-of side) memo)}))
             v (if (or (:numbered? of-op) @(:leaks of-op))
                 (run :as-it-stands)
                 (let [v (run :own)] (if (:as-it-stands v) (do (reset! (:leaks of-op) true) (run :as-it-stands)) v)))]
-        (asked/replay! p (:changes v))
-        (:r v)))))
+        (if (:storeless v)
+          (translate f dispatch)
+          (do (asked/replay! p (:changes v))
+              (:r v)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the drivers'
