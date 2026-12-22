@@ -6,7 +6,11 @@
   Nothing of arbace.j2g is edited: loaded before it (J2G_SOURCES=arbace.kernel.javaemit-j2g bin/j2g ...) with
   J2G_CORE=all or a list of binary-name prefixes separated by commas, this namespace replaces the functions that translate a
   body. J2G_CORE unset: nothing is changed. A body the emitter or the lowering refuses is j2g's own, printed by name (\"j2g
-  core: j2g's own CLASS.METHOD: WHY\") and counted in the last line; J2G_CORE_STRICT=1 makes it an error of its class.
+  core: j2g's own CLASS.METHOD: WHY\") and counted in the last line; J2G_CORE_STRICT=1 makes it an error of its class; J2G_CORE_MARK=1 has each of the core's bodies say its name on stderr when it runs.
+
+  Where arbace.j2g translates a class behind its door (arbace.j2g.door) the body is written with the door open: what it reads is
+  no question of the class's, so its store of translated classes (arbace.j2g.store) is set aside, neither read nor written.
+  A body that calls a method j2g's reach has not (in Go a stub that panics) is j2g's own too.
 
   -main: compare A B   what j2g wrote for one world (A, its gen/) beside what it wrote with the core's bodies (B): the same files,
   the same forms but for functions' bodies, whose heads (name, parameters' types, result) are the same."
@@ -14,9 +18,11 @@
             [arbace.kernel.javaemit :as je]
             [arbace.string :as str]
             [arbace.classes.analyze :as a]
+            [arbace.classes.env :as env]
             [arbace.j2g.code :as c]
             [arbace.j2g.decls :as d]
             [arbace.j2g.main :as jm]
+            [arbace.j2g.model :as m]
             [arbace.j2g.world :as w]))
 
 (set! *warn-on-reflection* false)
@@ -42,12 +48,47 @@
   (let [xs (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e)))]
     (str (or (some #(some-> (:javaemit/refused (ex-data %)) name) xs) (.getName (class (last xs)))) ": " (.getMessage ^Throwable (last xs)))))
 
+(defn- outside-door
+  "(f) with the world open, where a class's translation has a door."
+  [f]
+  (if-let [door (some-> (when-not (= "door" je/*control*) (find-ns 'arbace.j2g.door)) (ns-resolve '*door*))] (with-bindings {door nil} (f)) (f)))
+
+(defn- realized
+  "x with every sequence in it computed, its metadata's too."
+  [x]
+  (letfn [(w [x] (when (coll? x) (run! w x)) (when-let [mt (when (instance? arbace.lang.IObj x) (meta x))] (w mt)))] (w x) x))
+
+(def ^:private named "{[NAME DESC] does j2g's reach have one of a class}" (atom {}))
+
+(defn- unreached
+  "A method region r calls that j2g's reach has not, or nil: a static one or a constructor by its declaration, a virtual one
+  when no class's of its name and descriptor is reached."
+  [r]
+  (let [declared (fn [ow nm ds] (some (fn [n] (when-let [d (a/decl n)] (when-let [x (some #(when (and (= nm (:name %)) (= ds (:desc %))) %) (:methods d))] [n x])))
+                                   (cons ow (env/all-supertypes ow))))]
+    (first (for [o (tree-seq :op #(mapcat :ops (:rg %)) {:op :region :rg [r]}) :when (#{'obj.call 'obj.new} (:op o))
+                 :let [mem (str (:member (:at o))) i (.lastIndexOf mem "/") ow (str/replace (subs mem 0 (max i 0)) "." "/") nm (subs mem (inc i)) ds (:desc (:at o))
+                       [n x] (when (and (pos? i) (m/translated? ow)) (declared ow nm ds))]
+                 ;; an abstract one is no body to reach
+                 :when (and n (m/translated? n) (not (m/has? (:flags x) 0x400)) (not (contains? d/*reached* [n nm ds]))
+                            (or (#{:static :special} (:dispatch (:at o))) (= "<init>" nm)
+                                (not (get (swap! named (fn [m] (if (contains? m [nm ds]) m (assoc m [nm ds] (let [T (m/T)] (boolean (some #(contains? d/*reached* [% nm ds]) (if (map? T) (keys T) T)))))))) [nm ds]))))]
+             (str (str/replace n "/" ".") "." nm ds)))))
+
+(defn- fault
+  "The emitter's deliberate fault for class n: ARBACE_CORE_CONTROL=emit:WHAT, or emit:WHAT@PREFIX for the classes of a
+  binary-name prefix alone."
+  [^String n]
+  (when-let [c je/*control*]
+    (let [[what prefix] (str/split c #"@")] (when (or (nil? prefix) (.startsWith n (str/replace prefix "." "/"))) what))))
+
 (defn- core
   "What f, of the region and the unit, gives for method key of class n; or [::own] where it is j2g's to write."
   [n kind key f]
   (if-not (@chosen n)
     [::own]
-    (let [u (unit-of n) r (get-in u [:methods [n key]])
+    (outside-door (fn []
+    (let [u (unit-of n) r (get-in u [:methods [n key]]) lacks (when r (unreached r))
           own (fn [w] (swap! census update [kind :j2g] (fnil inc 0))
                 (println (str "j2g core: j2g's own " (str/replace n "/" ".") "." key ": " w))
                 (when (System/getenv "J2G_CORE_STRICT") (throw (ex-info (str "the core's emitter: " w) {})))
@@ -55,9 +96,14 @@
       (cond
         (:error u) (own (why (:error u)))
         (nil? r) (own (get-in u [:refused [n key]] "no region"))
-        :else (try (let [x (binding [je/*regions* (:methods u) je/*guard* false] (f r (:lambdas u)))]
+        lacks (own (str "calls " lacks ", which j2g's reach has not"))
+        :else (try (let [x (binding [je/*regions* (:methods u) je/*guard* false je/*control* (fault n)] (realized (f r (:lambdas u))))]
                      (swap! census update [kind :core] (fnil inc 0)) x)
-                   (catch Throwable e (own (why e))))))))
+                   (catch Throwable e (own (why e))))))))))
+
+(def ^:private mark
+  "J2G_CORE_MARK set: the statement each of the core's bodies starts with, a line on stderr, so that a run shows which ran."
+  (if (System/getenv "J2G_CORE_MARK") (fn [n key] [(list 'println (str "j2g core body " (str/replace n "/" ".") "." key))]) (constantly nil)))
 
 (defn- own? [x] (= [::own] x))
 
@@ -75,14 +121,22 @@
       (doall (map w body)))))
 
 (defn- method-code [orig pkg n m ab opts]
-  (let [x (core n :method (str (:name m) (:desc m)) #(je/method n m %1 %2))] (if (own? x) (orig pkg n m ab opts) x)))
+  (let [x (core n :method (str (:name m) (:desc m)) #(je/method n m %1 %2))] (if (own? x) (orig pkg n m ab opts) [(first x) (concat (mark n (str (:name m) (:desc m))) (second x))])))
 
 (defn- derived [orig pkg n mm ps]
   ;; a record's equals, hashCode and toString are j2g's (CR9b-62), a member no body of the class's has too
   (if (#{:record-object-method :outside-member} (:derived mm))
     (orig pkg n mm ps)
     (let [x (core n :derived (str (:name mm) (:desc mm)) #(je/method n mm %1 %2))]
-      (if (own? x) (orig pkg n mm ps) (renamed (second x) (first x) ps)))))
+      (if (own? x) (orig pkg n mm ps) (concat (mark n (str (:name mm) (:desc mm))) (renamed (second x) (first x) ps))))))
+
+(defn- without
+  "The reach r but for method k: what a translation asks of it, contains?."
+  [r k]
+  (reify
+    arbace.lang.ILookup (valAt [_ x] (when-not (= k x) (get r x))) (valAt [_ x nf] (if (= k x) nf (get r x nf)))
+    arbace.lang.Associative (containsKey [_ x] (and (not= k x) (contains? r x))) (entryAt [_ x] (when-not (= k x) (find r x)))
+    (assoc [_ k v] (throw (UnsupportedOperationException. "the reach is read only")))))
 
 (defn- ctors [orig pkg n mm]
   (let [ctor? #(and (= 'go/method (first %)) (str/starts-with? (name (second %)) "Ctor"))]
@@ -92,24 +146,24 @@
         (if (own? x)
           (orig pkg n mm)
           ;; j2g's forms with a body it does not translate (one not reached: a stub), for the allocation function and the head
-          (doall (for [f (doall (binding [d/*reached* (disj d/*reached* [n "<init>" (:desc mm)])] (orig pkg n mm)))]
+          (doall (for [f (doall (binding [d/*reached* (without d/*reached* [n "<init>" (:desc mm)])] (orig pkg n mm)))]
                    (if-not (ctor? f)
                      f
                      (let [[h nm ps] f [mine body] x
                            head (- (count ps) (count mine))]
-                       (with-meta (list* h nm (with-meta (into (vec (take head ps)) (map (fn [p q] (with-meta q (meta p))) (drop head ps) mine)) (meta ps)) body)
+                       (with-meta (list* h nm (with-meta (into (vec (take head ps)) (map (fn [p q] (with-meta q (meta p))) (drop head ps) mine)) (meta ps)) (concat (mark n (str "<init>" (:desc mm))) body))
                          (meta f)))))))))))
 
 (def ^:private ^:dynamic *clinit* "While a class's initializer is written: {:nodes IDENTITY-MAP :first NODE :body STATEMENTS}." nil)
 
 (defn- inits [orig pkg n]
   (let [nodes (:clinit @(:state (a/decl n)))]
-    (if-not (and (@chosen n) (seq nodes) (contains? d/*reached* [n "<clinit>" "()V"]))
+    (if-not (and (@chosen n) (seq nodes) (outside-door #(contains? d/*reached* [n "<clinit>" "()V"])))
       (orig pkg n)
       (let [x (core n :clinit "<clinit>()V" #(je/clinit n %1 %2))]
         (if (own? x)
           (orig pkg n)
-          (binding [*clinit* {:nodes (let [m (java.util.IdentityHashMap.)] (doseq [nd nodes] (.put m nd true)) m) :first (first nodes) :body x}] (let [r (orig pkg n)] (doall r))))))))
+          (binding [*clinit* {:nodes (let [m (java.util.IdentityHashMap.)] (doseq [nd nodes] (.put m nd true)) m) :first (first nodes) :body (concat (mark n "<clinit>()V") x)}] (let [r (orig pkg n)] (doall r))))))))
 
 (defn- statement [orig nd]
   (let [{:keys [^java.util.IdentityHashMap nodes first body]} *clinit*]
@@ -120,7 +174,7 @@
 (defn install!
   "The emitter's bodies for the classes pred takes (internal names), in this process."
   [pred]
-  (reset! chosen pred) (reset! units {}) (reset! census {})
+  (reset! chosen pred) (reset! units {}) (reset! named {}) (reset! census {})
   (when-not @originals
     (reset! originals true)
     ;; the emitter's deliberate faults (ARBACE_CORE_CONTROL=emit:WHAT), as the judge has them
@@ -130,6 +184,9 @@
     (alter-var-root #'a/*accessors* (constantly false))
     (doseq [[v f] [[#'d/method-code-forms method-code] [#'d/derived-body derived] [#'d/ctor-forms ctors] [#'d/init-forms inits] [#'c/stmt! statement]]]
       (alter-var-root v (fn [orig] (fn [& xs] (apply f orig xs)))))
+    ;; an entry of j2g's store is j2g's own code: a run with the core's neither reads nor writes one
+    (when-let [v (when-not (= "store" je/*control*) (ns-resolve 'arbace.j2g.main 'open-store))]
+      (alter-var-root v (constantly (fn [] (when (not-empty (System/getenv "ARBACE_J2G_CLASSES")) (println "j2g core: the store of translated classes set aside")) nil))))
     (alter-var-root #'jm/run (fn [orig] (fn [opts] (let [r (orig opts)] (println (str "j2g core: " (pr-str (into (sorted-map) @census)))) r))))))
 
 (defn- literals
