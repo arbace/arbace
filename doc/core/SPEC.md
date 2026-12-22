@@ -4344,6 +4344,16 @@ program whose operations inside unsafe, bare unsafe operations, unsafe fns, raw-
 locals, statics), static muts or lint findings rose **fails** (more unsafe than recorded); one that fell, or whose other
 counts changed, or a program new or gone, prints its difference and **asks for a new record** (`--record`), not failing.
 
+**Measured** (the record's run, 2026-12-22, c2r at main 6d4f5aed2): 147 programs, 111 translated; 975 functions (413
+c2r's helpers); shown rungs S/V/U/D 114/359/79/10, decided S/V/U/D/C/refused/not yet 131/413/81/10/23/67/5; 19,268
+operations, 10,839 inside unsafe (56.3%), 829 untyped; 445 unsafe fns (45.6%); 4,335 raw-pointer operations (22.5%, a lower
+bound by the untyped), raw parameters 238 of 1,353, locals 322 of 2,545, statics 37 of 1,129; 208 static muts; 4,779 casts;
+174 labels, goto's 23 blocks and 5 loops; 10 dispatch loops. The lint: unused-unsafe 74 (24 calls of c2r_rt's safe `vla`
+and `vla_size`; 36 `&raw mut` of a local or a static mut, most cast; 14 writes to a union member by fields alone),
+same-cast 23 (`c2r_rt::alloca(..) as *mut u8`, the bit-fields' `(..) as u64`, int128's `as i128`), needless-return 9 (a tail
+`if` of returns, a tail `return;`), unused-label, zero-ptr and static-mut-ref 0; each to the slice that prints the
+reference rungs (main's word, 2026-12-22), no change to c2r's printing here.
+
 #### 15.6.4 cgo's side
 
 **cgo's side.** §14 asks for gofmt's and vet's counts per program (§14.7's judge 6: counted by `bin/lib/core/go-idiom` in
