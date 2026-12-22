@@ -67,6 +67,7 @@
    "cse-arm" "a value shared after a branch that computed it in one arm"
    "inline-trace" "a leaf that may trap inlined, its name lost from the fault's line"
    "shared-slots" "every inlined call of a caller in the same slots"
+   "atomic-weak" "an atomic access taken for a load that cannot fault, a fence for nothing"
    "param-order" "an inlined call's parameters bound in the reverse order"})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -179,8 +180,11 @@
 (defn- own-facts
   "What a tree's own operation may do (its operands and regions left out)."
   [{:keys [row attrs regions] :as t}]
-  (if (body? t)
+  (cond
+    (and (mutant? "atomic-weak") (re-find #"^flat\.(atomic-|fence)" (str (:name t)))) (if (= 'flat.fence (:name t)) #{} #{:rd-mem})
+    (body? t)
     (second (resolved row attrs))
+    :else
     (let [{:keys [effects control recursive family]} (def-of (:name t))
           slots (for [[kk [kd cls]] (slot-attrs (:name t)) :when (contains? attrs kk)] [kd cls (lng (get attrs kk))])]
       (-> (cond
@@ -1453,6 +1457,14 @@
            ;; P4 left out alone: the walk still refuses dc.prompt's region
            (let [[_ st] (binding [*mutant* "walk-alone"] (step (read-unit! (str dir "rv-setjmp.core")) ["promote"]))]
              [["rv-setjmp's setjmp left by the walk alone" (contains? st [:not-walked "a region of dc.prompt"]) (str (get st [:not-walked "a region of dc.prompt"] 0) " commands")]])
+           ;; C's atomic accesses (atomic-sample.c): what stands on each side of one stays there; atomic-weak the control
+           (let [u (read-unit! (str dir "atomic-sample.core")) names (func-names u)
+                 kept (fn [u] (into (sorted-map) (for [o (:forms u) :when (= 'core.code (k/op-name o)) :let [f (str (names (lng (:fn (:attrs (k/op-opts o))))))] :when (str/starts-with? f "kept_")]
+                                                   [f (count (filter #(and (k/op? %) (re-find #"^flat\.(load|atomic-|fence)" (str (k/op-name %)))) (tree-seq coll? seq o)))])))
+                 before (kept u) after (kept (first (run-passes u pipeline)))
+                 weak (kept (first (binding [*mutant* "atomic-weak"] (run-passes u pipeline))))]
+             [["atomic-sample's loads, atomic accesses and fences" (and (seq before) (= before after)) (str/join ", " (for [[f n] after] (str f " " n)))]
+              ["control atomic-weak" (every? #(< (long (weak % 0)) (long (before % 0))) ["kept_fence" "kept_signal" "kept_release" "kept_unused"]) (str/join ", " (for [[f n] weak] (str f " " n)))]])
            (let [u (first (run-passes (read-unit! (str dir "frame-sample.core")) pipeline))
                  names (func-names u)]
              (for [o (:forms u) :when (= 'core.code (k/op-name o))
