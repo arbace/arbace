@@ -1,0 +1,246 @@
+(ns arbace.kernel.native.template-judge
+  "The native emitter's templates against their operations (CRS23 A9; doc/core/CRS23-DESIGN.md §5, doc/core/SPEC.md §48). An operation of
+  the flat dialect at one set of attributes, its operands each a slot's value or a constant, is a function of its own: emitted by
+  arbace.kernel.native, its bytes decoded to the crop's records and run by the machine's meaning table (test/core/mach/ISA.edn) from the
+  function's body to its return, at operands at their edges. It must leave in its result's slot the number the operation's own body has,
+  which arbace.kernel.passes gives (its folds, a reading apart from the emitter's), change no register but those the emitter calls its
+  own, write no memory but its frame's slots past the operands', and read nothing that has no defined value.
+
+  It is evidence at the operands tried, and as good as the meaning table, which the processor judges (SPEC §46.3), never this.
+
+  -main sample ROOT [--all]   the operations and the controls"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.asm.amd64 :as a]
+            [arbace.kernel.asm.meaning :as m]
+            [arbace.kernel.c :as c]
+            [arbace.kernel.native :as n]
+            [arbace.kernel.passes :as p]
+            [arbace.string :as str])
+  (:import (java.util HashMap IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private mk @#'p/mk)
+(def ^:private const-i @#'p/const-i)
+(def ^:private const-f @#'p/const-f)
+(def ^:private mk-load @#'p/mk-load)
+(def ^:private mk-store @#'p/mk-store)
+(def ^:private fold-value @#'p/fold-value)
+(def ^:private emit-block @#'p/emit-block)
+(def ^:private mk-region @#'p/mk-region)
+
+(defmacro ^:private with-trees [& body]
+  `(binding [p/*next* (volatile! 1) p/*first* 1 p/*facts* (IdentityHashMap.) p/*resolved* (HashMap.) p/*n* (volatile! 0)] ~@body))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the function of one operation: slots 0 and 1 its operands, slot 2 its result
+
+(def ^:private code-at 0x400000)
+(def ^:private context 0x10000)
+(def ^:private slots 0x20000)
+(def ^:private fslots 0x30000)
+(def ^:private stack 0x40000)
+(def ^:private back 0x7000000)
+(def ^:private words 32)
+
+(def ^:dynamic *fault* "A control's change of the function's items, or nil." nil)
+
+(defn- operand-tree [[kd v]] (case kd :i (mk-load [:i v] nil) :f (mk-load [:f v] nil) :ci (const-i v nil) :cf (const-f v nil)))
+
+(defn- emitted
+  "The function of the operation {:op NAME :attrs :type RESULT'S} on the operands FORMS ([:i SLOT], [:f SLOT], [:ci N], [:cf BITS]): what
+  arbace.kernel.native/emit-code gives, with :steps."
+  [{:keys [op attrs type]} forms]
+  (with-trees
+    (let [t (mk op attrs (mapv operand-tree forms) type)
+          b (emit-block (mk-region [(mk-store [(if (= type c/F) :f :i) 2] t nil)] nil))
+          x (list 'op [] 'core.code [] :regions [(list 'region b)]
+                  :attrs {:fn 0 :ni 3 :nf 3 :frame 0 :variadic 0 :ret-f32 0 :params []} :id 1000000)
+          isa (n/isa-table "amd64") assemble (:assemble isa)]
+      (binding [n/*isa* (cond-> isa *fault* (assoc :assemble (fn [items] (assemble (*fault* items))))) n/*callees* {} n/*steps* (atom []) n/*cuts* (atom [])]
+        (let [f (n/emit-code x)] (assoc f :steps @n/*steps*))))))
+
+(defn- program
+  "The function's instructions by their address: {ADDRESS {:ss STATEMENTS :next ADDRESS :target ADDRESS}}."
+  [t {:keys [code]}]
+  (into {} (for [{:keys [off bytes]} code
+                 :let [pc (+ (long code-at) (long off)) {:keys [insn ops mods size data]} ((:decode a/isa) {:bytes (vec bytes) :off 0 :addr pc})]]
+             (do (when data (m/refuse :decode "the bytes at " off " are no instruction"))
+                 (let [nxt (+ pc (long size)) at (:pc ((:flow a/isa) {:insn insn :ops ops})) ops (vec ops)]
+                   [pc {:insn insn :next nxt :target (when at (+ nxt (long (nth ops at))))
+                        :ss (m/instance t insn (if at (assoc ops at :target) ops) mods {:pc pc :next nxt})}])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a run
+
+(def ^:private gprs '[RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15])
+(def ^:private xmms (mapv #(symbol (str "XMM" %)) (range 16)))
+(defn- upper [r] (symbol (str/upper-case (name r))))
+(def ^:private own
+  "The registers a template may change: the emitter's temporaries, and the scratch ones its convention names (arbace.kernel.native.amd64's
+  head: RAX, RCX, RDX)."
+  (delay (let [isa (n/isa-table "amd64")] (into '#{RAX RCX RDX} (map upper) (concat (:temps isa) (:ftemps isa))))))
+
+(defn- word-bytes [m at v] (reduce (fn [m i] (assoc m (+ (long at) (long i)) (bit-and 0xff (bit-shift-right (long v) (* 8 (long i)))))) m (range 8)))
+(defn- word-at ^long [m at] (reduce (fn [v i] (bit-or (bit-shift-left (long v) 8) (long (get m (+ (long at) (long i)))))) 0 (range 7 -1 -1)))
+
+(def ^:private blank
+  "The memory before a run: every word another number, but the context's that the templates read."
+  (delay (let [area (fn [m at k] (reduce (fn [m i] (word-bytes m (+ (long at) (* 8 (long i))) (unchecked-multiply (+ (* 1000 (long k)) (long i) 1) 0x1234567890abcd1))) m (range words)))
+               m (-> {} (area context 1) (area slots 2) (area fslots 3))]
+           (-> m (word-bytes (+ (long context) (* 8 (long n/env-fslots))) fslots) (word-bytes stack back) (word-bytes (- (long stack) 8) 0x5555)))))
+
+(def ^:private start-state
+  (delay (merge (into {} (map-indexed (fn [i r] [r (unchecked-multiply (+ 17 (long i)) 0x0fedcba987654321)]) gprs))
+                (into {} (map-indexed (fn [i r] [r (.add (.shiftLeft (biginteger (+ 77 (long i))) 64) (biginteger (+ 0x4000000000000 (long i))))]) xmms))
+                {'RBX context 'RSI slots 'RSP stack 'CF 1 'PF 1 'AF 1 'ZF 1 'SF 1 'OF 1 'DF 0 'FS 0 'GS 0})))
+
+(defn- run-at
+  "The function PROG run from BODY over the operands' slots VS ([:i|:f K BITS] ...): [EXIT STATE BEFORE], EXIT 0 at its end, else its exit's code."
+  [prog body vs]
+  (let [bytes (reduce (fn [m [kd k v]] (word-bytes m (+ (long (if (= kd :f) fslots slots)) (* 8 (long k))) v)) @blank vs)
+        s0 (assoc @start-state :bytes bytes)]
+    (loop [pc (+ (long code-at) (long body)) s s0 left 2000]
+      (cond (= pc (long back)) [(bit-and 0xffffffff (long (get s 'RAX))) s s0]
+            (zero? left) (m/refuse :run "it does not end")
+            :else (let [{:keys [ss target insn] nxt :next} (or (prog pc) (m/refuse :run "control goes to " (- pc (long code-at)) ", no instruction's place"))
+                        e (try (m/run ss s) (catch ClassCastException _ (m/refuse :undefined insn " at " (- pc (long code-at)) " reads what has no defined value")))
+                        g (:goes e)]
+                    (when (:trap e) (m/refuse :run insn " at " (- pc (long code-at)) " traps"))
+                    (recur (long (cond (nil? g) nxt (= g :target) target :else g)) (dissoc e :goes) (dec left)))))))
+
+(defn- beside
+  "What a run changed that is not a template's to change, or nil."
+  [s s0]
+  (or (first (for [r gprs :when (not (@own r)) :let [want (if (= r 'RSP) (+ (long stack) 8) (get s0 r))] :when (not= want (get s r))] (str "changes " r)))
+      (first (for [r xmms :when (and (not (@own r)) (not= (get s0 r) (get s r)))] (str "changes " r)))
+      (when (not= 0 (get s 'DF)) "changes DF")
+      (let [b0 (:bytes s0) b (:bytes s)]
+        (first (for [at (sort (keep (fn [[at v]] (when (not= v (get b0 at)) at)) b)) :let [at (long at)]
+                     :let [[area w] (cond (<= (long slots) at (dec (+ (long slots) (* 8 (long words))))) ["slot " (quot (- at (long slots)) 8)]
+                                          (<= (long fslots) at (dec (+ (long fslots) (* 8 (long words))))) ["float slot " (quot (- at (long fslots)) 8)]
+                                          :else ["the memory at " at])]
+                     :when (not (and (str/includes? area "slot") (<= 2 (long w))))]
+                 (str "writes " area w))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the operations, the edges
+
+(def ^:private edge-ints [0 1 -1 7 31 63 127 128 255 -128 32767 65535 -2147483648 2147483647 4294967295 4294967303 Long/MAX_VALUE Long/MIN_VALUE])
+(def ^:private edge-doubles (mapv #(Double/doubleToRawLongBits (double %)) [0.0 -0.0 1.5 -3.0 1.0e10 1.0e-320 0.1 1.0e300 -1.0e300 1.0e-310 3.4e38 1.0e-46]))
+(def ^:private types ["i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "b" "p"])
+(def ^:private relations ["eq" "ne" "lt" "le" "gt" "ge"])
+
+(def ^:private operations
+  "[{:op :attrs :in OPERANDS' CLASSES :type}], the operations with a body the passes read."
+  (concat (for [o ["add" "sub" "mul" "and" "or" "xor" "div" "rem" "shl" "shr"] t types] {:op 'num.int :attrs {:op o :ty t} :in [:i :i] :type c/I})
+          (for [o relations t ["i32" "u32" "i64" "u64" "p"]] {:op 'num.cmp :attrs {:op o :ty t} :in [:i :i] :type c/I})
+          (for [o ["neg" "bnot"] t types] {:op 'num.int :attrs {:op o :ty t} :in [:i] :type c/I})
+          (for [t types] {:op 'num.conv :attrs {:ty t} :in [:i] :type c/I})
+          (for [t types f [0 1]] {:op 'num.conv :attrs {:ty t :f32 f} :in [:i] :type c/F})
+          [{:op 'num.not :attrs {} :in [:i] :type c/I}]
+          (for [s [1 2 4 8 12 24]] {:op 'flat.offset :attrs {:scale s} :in [:i :i] :type c/I})
+          (for [s [1 4 8 12]] {:op 'flat.ptr-diff :attrs {:size s} :in [:i :i] :type c/I})
+          (for [o ["add" "sub" "mul" "div"] f [0 1]] {:op 'num.float :attrs {:op o :f32 f} :in [:f :f] :type c/F})
+          [{:op 'num.float :attrs {:op "neg"} :in [:f] :type c/F}
+           {:op 'num.conv :attrs {:round "f32"} :in [:f] :type c/F}
+           {:op 'num.truth :attrs {} :in [:f] :type c/I}]
+          (for [o relations] {:op 'num.cmp :attrs {:op o} :in [:f :f] :type c/I})))
+
+(defn- title [{:keys [op attrs in]}] (str op " " (str/join " " (for [[kk v] (sort-by key attrs)] (if (string? v) v (str (name kk) " " v)))) (when (= [:f :f] in) " f64")))
+
+(defn- shapes
+  "The operands' forms tried: every one a slot's, one slot twice, and each constant of FEW in either place."
+  [in few]
+  (let [slots (map-indexed (fn [i kd] [kd i]) in)
+        const (fn [kd v] [(if (= kd :i) :ci :cf) v])]
+    (if (= 1 (count in)) [(vec slots)]
+        (concat [(vec slots) [[(first in) 0] [(first in) 0]]]
+                (for [v (few (second in))] [(first slots) (const (second in) v)])
+                (for [v (take 2 (few (first in)))] [(const (first in) v) (second slots)])))))
+
+(defn- answer "The number the operation's body has for the operands' numbers, or nil: it traps, or its value is a NaN." [{:keys [op attrs type in]} vs]
+  (fold-value (mk op attrs (mapv (fn [kd v] (if (= kd :i) (const-i v nil) (const-f v nil))) in vs) type)))
+
+(defn- judge-shape
+  "One emitted form of the operation at the numbers XS: {:runs :asked :none :insns #{RECORD} :bad WHY-OR-NIL :step WHY-OR-NIL}. An exit to the
+  operation's evaluator step is an answer (:asked); it must be one where the body has none."
+  [t {:keys [in type] :as o} form xs]
+  (let [f (emitted o form)]
+    (if-let [why (first (:steps f))]
+      {:runs 0 :asked 0 :none 0 :insns #{} :step why}
+      (let [prog (program t f) held (distinct (keep (fn [[kd v]] (when (#{:i :f} kd) v)) form))
+            points (if (= 2 (count held)) (for [x xs y xs] [x y]) (for [x xs] [x x]))]
+        ;; one operation's body is resolved once
+        (with-trees (reduce
+          (fn [acc [x y]]
+            (let [vs (mapv (fn [[kd v]] (if (#{:i :f} kd) (if (= 0 v) x y) v)) form)
+                  want (answer o vs)
+                  why (try (let [[exit s s0] (run-at prog (:body f) [[(first in) 0 x] [(first in) 1 y]])
+                                 got (word-at (:bytes s) (+ (long (if (= type c/F) fslots slots)) 16))]
+                             (or (beside s s0)
+                                 (cond (not= 0 exit) (if (<= 2 (long exit) (inc (count (:exits f)))) :asked (str "ends with the code " exit ", no exit's"))
+                                       (nil? want) (when (= type c/I) (str "gives " got " where the operation traps"))
+                                       (not= want got) (str "gives " got ", not " want))))
+                           (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (.getMessage e) (throw e))))
+                  acc (cond-> (update acc :runs inc) (= why :asked) (update :asked inc) (and (nil? want) (nil? why)) (update :none inc))]
+              (if (string? why) (reduced (assoc acc :bad (str why ", at " (pr-str vs)))) acc)))
+          {:runs 0 :asked 0 :none 0 :insns (set (map :insn (vals prog)))} points))))))
+
+(defn judge
+  "The operations OS judged: [{:title :forms :runs :asked :none :insns :bad :step} ...]. ALL: every edge and constant, else some of them,
+  another choice for each operation."
+  [t os all]
+  (vec (pmap (fn [[i o]]
+               (let [of (fn [kd] (if (= kd :f) edge-doubles edge-ints))
+                     some-of (fn [kd by k] (let [xs (of kd)] (if all xs (take k (take-nth by (drop (rem (long i) (long by)) (cycle xs)))))))
+                     rs (vec (for [form (shapes (:in o) #(some-of % 5 4))
+                                   :let [xs (some-of (first (:in o)) 3 (if (every? (comp #{:i :f} first) form) 6 4))]]
+                               (assoc (judge-shape t o form xs) :form form)))
+                     bad (first (filter :bad rs))]
+                 {:title (title o) :forms (count rs) :runs (reduce + (map :runs rs)) :asked (reduce + (map :asked rs)) :none (reduce + (map :none rs))
+                  :insns (reduce into #{} (map :insns rs)) :bad (when bad (str (:bad bad) ", its operands " (pr-str (:form bad)))) :step (some :step rs)}))
+             (map-indexed vector os))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the controls: the emitter's items with one fault
+
+(defn- change
+  "A fault: the last instruction whose mnemonic is MN made (F FORM), a form or several."
+  [mn f]
+  (fn [items]
+    (let [i (last (keep-indexed (fn [i it] (when (and (= :ins (first it)) (= mn (first (second it)))) i)) items))]
+      (when-not i (throw (ex-info (str "a control found no " mn) {})))
+      (let [r (f (second (nth items i)))] (vec (concat (subvec items 0 i) (map (fn [x] [:ins x]) (if (seq? (first r)) r [r])) (subvec items (inc i))))))))
+
+(def ^:private controls
+  "[NAME WHAT OPERATION FAULT PART-OF-THE-REASON]."
+  [["register" "the sum left in another register" {:op 'num.int :attrs {:op "add" :ty "i64"} :in [:i :i] :type c/I}
+    (change 'addq (fn [[mn _ b]] (list mn '(reg r11) b))) "gives "]
+   ["width" "a sum of 64 bits made one of 32" {:op 'num.int :attrs {:op "add" :ty "i64"} :in [:i :i] :type c/I}
+    (change 'addq (fn [_] '(addl (reg r8d) (reg r9d)))) "gives "]
+   ["condition" "less made greater" {:op 'num.cmp :attrs {:op "lt" :ty "i64"} :in [:i :i] :type c/I}
+    (change 'setl (fn [[_ d]] (list 'setg d))) "gives "]
+   ["pinned" "the context's register written after the operation" {:op 'num.int :attrs {:op "xor" :ty "i64"} :in [:i :i] :type c/I}
+    (change 'xorq (fn [x] [x '(movq (reg rbp) (reg r8))])) "changes RBP"]
+   ["slot" "an operand's slot written" {:op 'num.int :attrs {:op "or" :ty "i64"} :in [:i :i] :type c/I}
+    (change 'orq (fn [x] [x '(movq (mem {:base rsi :disp 8}) (reg r8))])) "writes slot 1"]
+   ["flags" "a condition read after a product, whose ZF has no defined value" {:op 'num.cmp :attrs {:op "eq" :ty "i64"} :in [:i :i] :type c/I}
+    (change 'cmpq (fn [x] [x '(imulq (reg rcx) (reg rdx))])) "no defined value"]])
+
+(defn -main [& args]
+  (let [[cmd root & more] args]
+    (when-not (= cmd "sample") (println "usage: arbace.kernel.native.template-judge sample ROOT [--all]") (System/exit 2))
+    (let [t (m/read-table (str root "/test/core/mach/amd64.edn")) all (boolean (some #{"--all"} more))
+          rs (judge t operations all) bad (filter :bad rs) steps (filter :step rs)
+          cs (doall (for [[nm what o f part] controls
+                          :let [{:keys [bad]} (binding [*fault* f] (judge-shape t o [[:i 0] [:i 1]] edge-ints))]]
+                      [nm what (boolean (and bad (str/includes? bad part))) bad]))]
+      (doseq [r bad] (println (str "   FAIL " (:title r) ": " (:bad r))))
+      (doseq [[why rs] (group-by :step steps)] (println (str "   step " (count rs) " " (pr-str (vec (take 6 (map :title rs)))) ": " why)))
+      (doseq [[nm what ok why] cs] (println (str "   " (if ok "ok  " "FAIL") " control " nm ": " what ": " (or why "not seen"))))
+      (println (str "core.native templates: " (count rs) " operations, " (reduce + (map :forms rs)) " forms, " (reduce + (map :runs rs)) " runs; "
+                    (count bad) " wrong; " (reduce + (map :asked rs)) " runs ask the evaluator, " (reduce + (map :none rs)) " with a NaN not compared; "
+                    (count (reduce into #{} (map :insns rs))) " records; " (count cs) " controls, " (count (remove #(nth % 2) cs)) " failed"))
+      (flush)
+      (System/exit (if (or (seq bad) (some #(not (nth % 2)) cs)) 1 0)))))
