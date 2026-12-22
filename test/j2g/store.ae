@@ -1,0 +1,359 @@
+(ns j2g.store
+  "The store of translated classes (arbace.j2g.store; doc/DEFINITION-HASH-SURVEY.md §14.11 on) over the fixture
+  test/j2g/unit/store: a dozen small classes translated through the store as arbace.j2g.main's translate-classes does,
+  kept, and after one edit for each kind of question a class may ask, translated again where a reading of the fixture says.
+  Every result is compared with the translation without the store. Then the mutants: each a store that would take what it
+  should not. Run by j2g.unit (bin/j2g-unit, J2G_UNIT_ONLY=store)."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.classes.env :as env]
+            [arbace.classes.analyze :as a]
+            [arbace.j2g.code :as code]
+            [arbace.j2g.decls :as decls]
+            [arbace.j2g.door :as door]
+            [arbace.j2g.edge :as edge]
+            [arbace.j2g.main :as jm]
+            [arbace.j2g.model :as m]
+            [arbace.j2g.store :as store]
+            [arbace.j2g.world :as w])
+  (:import [java.io File]))
+
+(def fixture "test/j2g/unit/store")
+
+(def jdk-files
+  "The JDK's interfaces the fixture's analysis names (String's among them)."
+  ["lang/Runnable" "io/Serializable" "lang/Comparable" "lang/CharSequence" "lang/constant/Constable" "lang/constant/ConstantDesc"])
+
+(defn- delete! [^File f] (when (.isDirectory f) (run! delete! (.listFiles f))) (io/delete-file f true))
+
+(defn- copy!
+  "Directory from as directory to, whatever that held gone."
+  [^File from ^File to]
+  (delete! to)
+  (doseq [^File f (file-seq from) :when (.isFile f)]
+    (let [out (io/file to (subs (str f) (inc (count (str from)))))] (io/make-parents out) (io/copy f out))))
+
+(defn- tree!
+  "The fixture in directory to, with edits ([file old new] ..., old nil: a new file) made."
+  [^File to edits]
+  (delete! to)
+  (doseq [^File f (.listFiles (io/file fixture "p"))]
+    (let [out (io/file to "p" (.getName f))] (io/make-parents out) (spit out (slurp f))))
+  (doseq [[f old new] edits]
+    (let [f (io/file to "p" f) s (when old (slurp f))]
+      (when (and old (not (str/includes? s old))) (throw (ex-info (str "the edit's text is not in " f) {:old old})))
+      (spit f (if old (str/replace-first s old new) new))))
+  (str to))
+
+(defn- world-of
+  "The world of tree dir, all of it translated and reached but what drop says ({:reached #{key} :out #{class} :hand
+  #{class}: jrt's own, not translated}): (fn [f]) calls f in it."
+  [dir {:keys [reached hand out]}]
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root dir :tree true} {:files (mapv #(str "jdk/forms/java/" % ".ae") jdk-files)}] :variant-files []))
+        T (reduce disj (set (keys @(:compile-set world))) (concat hand out))
+        mw {:T T :jrt-classes (zipmap hand (repeat {})) :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        rs (w/with-world world (set (for [n T mm (:methods (a/decl n))
+                                          :let [k [n (:name mm) (:desc mm)]] :when (not (contains? reached k))] k)))]
+    {:ns (vec (sort T))
+     :failed (w/with-world world (vec (for [n (sort T) :let [f (some-> (a/decl n) :state deref :analysis-failed)] :when (and f (str/starts-with? n "p/"))] [n f])))
+     :in (fn [f] (w/with-world world
+                   (binding [m/*w* mw env/*declared* (:classes e) decls/*reached* rs code/*races* (atom #{})] (f))))}))
+
+(defn- forms-of [n] (fn [] (if (m/reflected? n) (decls/reflected-forms n) (decls/class-forms n))))
+
+(defn- placed
+  "x without the positions the reader gives j2g's own quoted forms, which arbace.j2g.out drops and an entry does not hold."
+  [x]
+  (let [y (cond (map? x) (into (empty x) (map (fn [[k v]] [(placed k) (placed v)])) x)
+                (seq? x) (apply list (map placed x))
+                (coll? x) (into (empty x) (map placed) x)
+                :else x)]
+    (if (instance? arbace.lang.IObj y)
+      (with-meta y (when-let [m (not-empty (reduce dissoc (meta x) [:line :column :file :end-line :end-column]))] (placed m)))
+      y)))
+
+(defn- text-of
+  "Result r of a class but its time, as text with its metadata."
+  [r]
+  (when (:error r) (throw (ex-info (str "the fixture's class is not translated: " (:error r)) {})))
+  (#'jm/entry-text (mapv #(let [v (placed (get r %))] (if (map? v) (into (sorted-map) v) v)) (conj store/kept-fields :lit-prefix))))
+
+(defn- plain
+  "What world w's classes are translated to without a store: {class text}."
+  [{:keys [ns in]}]
+  (into {} (map-indexed (fn [i n] [n (text-of (in #(#'jm/behind-door i n nil false (forms-of n))))]) ns)))
+
+(defn- through
+  "World w's classes through a store in dir: {:texts {class text} :again #{those translated} :counts}. opts: open's."
+  [{:keys [ns in]} dir & [{:keys [sources facts] :or {sources [["x" "code"]] facts []} :as opts}]]
+  (let [st (store/open (str dir) sources facts (merge {:check 0} opts))
+        again (atom #{})
+        texts (into {} (map-indexed
+                         (fn [i n]
+                           [n (text-of (in #(store/class-result st n (#'jm/lit-prefix "" i)
+                                                                (fn [asked] (swap! again conj n) (#'jm/behind-door i n asked false (forms-of n))))))])
+                         ns))]
+    {:texts texts :again @again :counts @(:counts st) :never @(:never st)}))
+
+(def all "Every class of the fixture's world."
+  #{"java/io/Serializable" "java/lang/CharSequence" "java/lang/Comparable" "java/lang/Runnable" "java/lang/constant/Constable"
+    "java/lang/constant/ConstantDesc" "p/Alone" "p/Base" "p/Caller" "p/Holder" "p/Low" "p/Outer" "p/Outer$1" "p/Outer$In" "p/Reader" "p/Shadow" "p/Shadow$1B" "p/Shadow$1B$E" "p/Shadow$1C"
+    "p/Shape" "p/Square" "p/Tri" "p/Twice" "p/Twice$1A" "p/Twice$1A$1B" "p/Twice$1A$1B$D" "p/Twice$1A$1B$E" "p/Twice$1C" "p/UseShape"})
+
+(def edits
+  "An edit for each kind of question: [what, the edit, the classes it translates again]. An edit is texts ([file old new]
+  ...) or what the world lacks (world-of's drop)."
+  [["a body, with a line more: the class alone"
+    [["Caller.ae" "(unchecked-add-int" "\n  (unchecked-subtract-int"]] #{"p/Caller"}]
+   ["lines above the classes of a file: none, their lines the present ones"
+    [["Outer.ae" "(in-ns 'p)" "\n\n\n(in-ns 'p)"]] #{}]
+   ["a subclass of a leaf (leaf?): the leaf, who makes it, and the new class"
+    [["Small.ae" nil "(in-ns 'p)\n\n(defclass ^:public Small\n  :extends Square\n\n  (constructor ^:public [this] (super. 1)))\n"]]
+    #{"p/Small" "p/Square" "p/Caller"}]
+   ["a method overridden below (impl-of, vmethods): the class alone, its callers dispatching"
+    [["Square.ae" "(method ^:public area" "(method ^:public name ^String [this] \"square\")\n\n  (method ^:public area"]] #{"p/Square"}]
+   ["a static initializer that does something (trivial-init?): the class and who reads its field"
+    [["Holder.ae" "next 7" "next (make)"]] #{"p/Holder" "p/Reader"}]
+   ["a method added to a class extended (vmethods): it and its subclass"
+    [["Base.ae" "(method ^:public name" "(method ^:public more ^int [this] 1)\n\n  (method ^:public name"]] #{"p/Base" "p/Square"}]
+   ["a default method added to an interface: it and who implements it"
+    [["Shape.ae" "(method ^:default label" "(method ^:default more ^int [this] 1)\n\n  (method ^:default label"]] #{"p/Shape" "p/Tri" "p/Low"}]
+   ["a method overridden between a class and its interface: the class alone, the one below it embedding its struct"
+    [["Tri.ae" "(method ^:public sides" "(method ^:public label ^String [this] \"tri\")\n\n  (method ^:public sides"]] #{"p/Tri"}]
+   ["a class whose code is no longer analyzed: it alone, its reader calling its initializer as before"
+    [["Holder.ae" "^int [] 8" "^int [] (nosuch 8)"]] #{"p/Holder"}]
+   ["a class no longer in the world (in-world?): who names it"
+    {:out #{"p/Holder"}} #{"p/Reader"}]
+   ["the outer's private field made static: it and the nested classes"
+    [["Outer.ae" "^:private ^int" "^:private ^:static ^int"]] #{"p/Outer" "p/Outer$1" "p/Outer$In"}]
+   ["a captured local renamed: the method's class and the anonymous one"
+    [["Outer.ae" "^int first" "^int start"] ["Outer.ae" "-int first" "-int start"]] #{"p/Outer" "p/Outer$1"}]
+   ["two captured locals of one name and type captured in the other order (the review of DH3a): every class that reads one"
+    [["Twice.ae" "(unchecked-add-int x (.g (C.)))" "(unchecked-add-int (.g (C.)) x)"]]
+    #{"p/Twice$1A" "p/Twice$1A$1B" "p/Twice$1A$1B$D" "p/Twice$1A$1B$E"}]
+   ["the same, one local hiding the other: the class that names neither and hands one on"
+    [["Shadow.ae" "(unchecked-add-int x (.g (C.)))" "(unchecked-add-int (.g (C.)) x)"]] #{"p/Shadow" "p/Shadow$1B" "p/Shadow$1B$E"}]
+   ["a method no root reaches any more (reached-method?): its class"
+    {:reached #{["p/Square" "area" "()I"]}} #{"p/Square"}]
+   ["a class turned hand-written (hand-written?): who names it"
+    {:hand #{"p/Holder"}} #{"p/Reader"}]
+   ["a class extended by an interface more: it, its subclass"
+    [["Base.ae" "^:abstract Base" "^:abstract Base\n  :implements [Shape]\n\n  (method ^:public sides ^int [this] 4)"]] #{"p/Base" "p/Square"}]])
+
+(defn- without
+  "An entry's questions text without those of the questions skip? holds of."
+  [skip? text]
+  (str/join (remove #(and (str/starts-with? % "\t") (skip? (symbol (subs % 1 (str/index-of % "\n"))))) (str/split text #"(?m)(?=^\t)"))))
+
+(defn- answers-of
+  "The questions the classes of world w ask in their order: {class [[question args] ...]}."
+  [{:keys [ns in]}]
+  (into {} (map-indexed (fn [i n]
+                          (let [asked (java.util.LinkedHashMap.)]
+                            (in #(#'jm/behind-door i n asked false (forms-of n)))
+                            [n (vec (.keySet asked))]))
+                        ns)))
+
+(defn- asked-kinds [w] (into (sorted-set) (mapcat #(map first %)) (vals (answers-of w))))
+
+(def ^:private id-mark #"\u0001B[0-9]+\u0001")
+
+(defn- moved-kinds
+  "The kinds of question some class asks in world a and world b answers otherwise, bindings told apart in their order."
+  [a b]
+  (let [answers (fn [w qs]
+                  (let [ids (volatile! {})]
+                    ((:in w) (fn [] (mapv (fn [[q args]]
+                                            (str/replace (#'store/value-text (door/answer q args)) id-mark
+                                                         (fn [id] (str (get (vswap! ids (fn [m] (if (m id) m (assoc m id (count m))))) id)))))
+                                          qs)))))]
+    (into (sorted-set) (for [[_ qs] (answers-of a) [[q] x y] (map vector qs (answers a qs) (answers b qs)) :when (not= x y)] q))))
+
+(defn- changed-around
+  "The classes whose translation world b changes (truth-a, truth-b: plain's) though their own text is the same in both."
+  [a truth-a b truth-b]
+  (let [text (fn [w n] ((:in w) #(select-keys (store/class-text n (a/decl n)) [:text :base])))]
+    (into (sorted-set) (for [n (:ns a) :when (and (get truth-b n) (not= (truth-a n) (truth-b n)) (= (text a n) (text b n)))] n))))
+
+(defn stripped
+  "Declaration d with nothing in it but what class-text writes: the fields of left-out taken away, a member called and a
+  member's form cut to what is written of them. What is shared stays shared."
+  [d]
+  (let [seen (java.util.IdentityHashMap.)
+        called (fn [m] (-> (select-keys m [:name :desc :flags :owner :declarer])
+                           (assoc :meta {:c2j/nn (boolean (or (:c2j/nn (:meta m)) (:c2j/nn (:meta (:member m)))))})))
+        form (fn [m] (-> (select-keys m [:kind :name :has-body :meta :line]) (assoc :params (vec (repeat (count (:params m)) nil)))))]
+    (letfn [(once [x f] (or (.get seen x) (let [y (f)] (.put seen x y) y)))
+            (w [x]
+              (cond
+                (map? x) (once x #(let [node? (contains? x :op)]
+                                    (reduce-kv (fn [m k v]
+                                                 (cond
+                                                   (contains? store/left-out k) (dissoc m k)
+                                                   (nil? v) m
+                                                   (= k :member) (assoc m k (form v))
+                                                   (= k :members) (assoc m k (mapv form v))
+                                                   (and (map? v) (or (= k :sam) (and node? (#{:method :ctor :field} k)))) (assoc m k (called v))
+                                                   :else (assoc m k (w v))))
+                                               x x)))
+                (vector? x) (once x #(with-meta (mapv w x) (meta x)))
+                (seq? x) (once x #(with-meta (apply list (map w x)) (meta x)))
+                (instance? arbace.lang.IAtom x) (once x #(atom (w @x)))
+                :else x))]
+      (w d))))
+
+(defn stripping
+  "Calls f with every class's translation given its own declaration stripped."
+  [f]
+  (let [gate door/class-gate]
+    (with-redefs-fn {#'door/class-gate (fn [what cell n]
+                                         (let [own (atom (if-let [d (get @cell n)] (assoc @cell n (stripped d)) @cell))
+                                               closed (gate what own n)]
+                                           (reify arbace.lang.IDeref (deref [_] (if (door/open?) @cell @closed)))))}
+      f)))
+
+(def alone "The kinds an edit catches alone: without their answers compared a class is stale."
+  '#{arbace.j2g.decls/reached-method? arbace.j2g.model/captures arbace.j2g.model/leaf? arbace.j2g.model/trivial-init?
+    arbace.j2g.model/vmethods})
+(def moved-with-others "The kinds some edit moves, each time with another's answer, which refuses the entry too."
+  '#{arbace.j2g.decls/capture-field-names arbace.j2g.model/all-supertypes arbace.j2g.model/hand-written?
+    arbace.j2g.model/in-world? arbace.j2g.model/translated?})
+(def unmoved
+  "The kinds the fixture asks and no edit moves: what they guard has no mutant here (arbace.j2g.main compares every sixteenth
+  kept class with its translation)."
+  '#{arbace.j2g.decls/finalizable? arbace.j2g.model/alloc-new? arbace.j2g.model/analysis-failure
+    arbace.j2g.model/assignable? arbace.j2g.model/benign-init? arbace.j2g.model/class-facts arbace.j2g.model/code-class?
+    arbace.j2g.model/ctor-real-desc arbace.j2g.model/declared-from arbace.j2g.model/erased-desc?
+    arbace.j2g.model/fields-of arbace.j2g.model/go-mname arbace.j2g.model/go-name arbace.j2g.model/impl-of
+    arbace.j2g.model/init-superinterfaces arbace.j2g.model/interface? arbace.j2g.model/outer-instance-of
+    arbace.j2g.model/reflected? arbace.j2g.model/serial-super arbace.j2g.model/start-class? arbace.j2g.model/subclass?
+    arbace.j2g.model/superclass-chain arbace.j2g.model/this0-name arbace.j2g.model/throwable-print-helper
+    arbace.j2g.model/vbase arbace.j2g.model/vh-field-named?})
+
+(defn run-tests
+  "The checks, each (check what ok detail)."
+  [check]
+  (let [tmp (io/file (or (System/getenv "TMPDIR") ".tmp/tmp") (str "j2g-store-" (System/currentTimeMillis)))
+        dir (io/file tmp "kept")
+        base-dir (tree! (io/file tmp "tree") nil)
+        base (world-of base-dir nil)
+        want (plain base)
+        cold (through base (.getAbsoluteFile dir))
+        kept (.getAbsoluteFile (io/file tmp "kept-base"))   ; what base's classes left, as each fault starts from
+        _ (copy! dir kept)
+        worlds (into {} (map-indexed (fn [i [what e]]
+                                       (let [w (if (map? e) (world-of base-dir e) (world-of (tree! (io/file tmp (str "tree-" i)) e) nil))]
+                                         [what [w (plain w)]]))
+                                     edits))]
+    (try
+      (check "store: the fixture's classes, each analyzed" (and (= all (set (:ns base))) (empty? (:failed base))) (pr-str base))
+      (check "store: cold: every class translated, none refused, the results those without it"
+             (and (= want (:texts cold)) (= all (:again cold)) (empty? (:never cold))) (pr-str (:counts cold) (:never cold)))
+      (let [warm (through (world-of base-dir nil) (.getAbsoluteFile dir))]
+        (check "store: warm: none translated, the results the same" (and (= want (:texts warm)) (= #{} (:again warm))) (pr-str (:again warm))))
+      (let [got (stripping #(plain base))]
+        (check "store: no translation reads what its class's text leaves out: without it, the same" (= want got)
+               (pr-str (keep (fn [[n t]] (when (not= t (got n)) n)) want))))
+      (let [got (with-redefs [store/left-out (conj store/left-out :type)] (try (stripping #(plain base)) (catch Exception e (ex-message e))))]
+        (check "store: control: with a field taken away that one does read (:type), not the same" (not= want got)))
+      (doseq [[what _ expected] edits]
+        (let [[world truth] (worlds what)
+              got (through world (.getAbsoluteFile dir))]
+          (check (str "store: " what) (and (= truth (:texts got)) (= expected (:again got)))
+                 (str "translated again " (pr-str (sort (:again got))) "; not as without it "
+                      (pr-str (keep (fn [[n t]] (when (not= t (get (:texts got) n)) n)) truth))))))
+      (let [d (.getAbsoluteFile (io/file tmp "faults"))
+            files (fn [] (filterv #(.isFile ^File %) (file-seq d)))
+            again (fn [& [opts]] (through base d opts))
+            fresh (fn [] (copy! kept d))
+            refused (fn [opts] (try (again opts) nil (catch Exception e (ex-message e))))
+            rewrite! (fn [^File f edit]
+                       ;; an entry changed and digested again, as a fault of the store itself would leave it
+                       (let [[l1 _ payload] (str/split (slurp f) #"\n" 3) p (edit payload)]
+                         (spit f (str l1 "\n" (store/sha256-hex p) "\n" p))))]
+        (fresh)
+        (let [r (again {:sources [["x" "code edited"]]})]
+          (check "store: an entry of other sources of j2g's is not taken" (and (= want (:texts r)) (= all (:again r))) (pr-str (:again r))))
+        (let [r (again {:facts [{"p/Base" "jp"}]})]
+          (check "store: an entry of other facts of the run (the names' tables) is not taken" (= all (:again r)) (pr-str (:again r))))
+        (doseq [[what spoil] {"half written" (fn [s] (subs s 0 (quot (count s) 2)))
+                              "a byte changed" (fn [s] (str/replace-first s "p/" "q/"))
+                              "empty" (fn [_] "")}]
+          (fresh)
+          (doseq [^File f (files)] (spit f (spoil (slurp f))))
+          (let [r (again) back (again)]
+            (check (str "store: entries damaged (" what ") are misses, and written again")
+                   (and (= want (:texts r) (:texts back)) (pos? (:damaged (:counts r))) (= #{} (:again back))
+                        (= (:again r) (into #{} (:again r))) (= (count (:again r)) (:damaged (:counts r))))
+                   (pr-str (:counts r) (:counts back)))))
+        ;; entries whole and wrong: only the check that translates again sees them
+        (fresh)
+        (doseq [f (files)] (rewrite! f #(str/replace % "GetClass" "GetClasp")))
+        (check "store: an entry wrong though whole is taken without the check" (not= want (:texts (again))))
+        (check "store: the check of every class refuses it, naming it" (str/includes? (str (refused {:check 16})) "is not its translation")
+               (refused {:check 16}))
+        (fresh)
+        (let [r (again {:check 16})]
+          (check "store: the check of every class passes whole entries" (and (= want (:texts r)) (= all (:again r)) (= (count all) (:checked (:counts r))))
+                 (pr-str (:counts r))))
+        (let [turns (map #(:again (again {:check 1 :turn %})) (range 16))]
+          (check "store: sixteen turns of the sixteenth check every class once" (= (sort all) (sort (mapcat seq turns))) (pr-str (map count turns))))
+        ;; a restore that does not make what was translated, its entry right: the check compares the results too
+        (check "store: mutant: a restore that puts a class's lines one off is refused by the check"
+               (let [f @#'store/decode]
+                 (str/includes? (str (with-redefs-fn {#'store/decode (fn [t p ls ts] (f (update t :base inc) p ls ts))} #(refused {:check 16})))
+                                "is not its translation")))
+        ;; a question the translation asked and its entry lacks
+        (let [[world truth] (some (fn [[what w]] (when (str/starts-with? what "a subclass of a leaf") w)) worlds)
+              f @#'store/questions-text]
+          (delete! d)
+          (with-redefs-fn {#'store/questions-text (fn [st t asked] (without '#{arbace.j2g.model/leaf?} (f st t asked)))} #(through base d))
+          (check "store: mutant: entries without a question their classes asked (leaf?) leave a class stale"
+                 (not= truth (:texts (through world d)))))
+        ;; two runs at once over one empty store
+        (delete! d)
+        (let [rs (mapv deref (mapv (fn [_] (future (through base d))) (range 2))) r (again)]
+          (check "store: two writers at once: both right, and what they leave whole"
+                 (and (every? #(= want (:texts %)) rs) (= want (:texts r)) (= #{} (:again r)) (nil? (:damaged (:counts r))))
+                 (pr-str (map :counts rs) (:counts r))))
+        ;; more worlds than one key may have lists: the least used goes
+        (check "store: no key has more than its lists"
+               (do (doseq [[_ [w]] worlds] (through w d))
+                   (<= (apply max (vals (frequencies (map #(first (str/split (.getName ^File %) #"\.")) (files))))) (long store/max-lists)))))
+      ;; the mutants, a kind at a time: a lookup that does not compare its answers. A kind whose answer an edit moves leaves
+      ;; a class as it was before the edit, unless another kind's answer moved with it for every such class
+      (let [skipping (fn [skip? world d]
+                       (let [f @#'store/answered?]
+                         (with-redefs-fn {#'store/answered? (fn [st t text] (f st t (without skip? text)))} #(through world d))))
+            seen (for [[what] edits]
+                   (let [[world truth] (worlds what)
+                         d (.getAbsoluteFile (io/file tmp "kinds"))
+                         stale (fn [skip?] (copy! kept d) (not= truth (:texts (skipping skip? world d))))
+                         moved (moved-kinds base world)]
+                     [what {:around (changed-around base want world truth) :moved moved :alone (into #{} (filter #(stale #{%})) moved) :all (stale moved)}]))
+            seen (vec seen)
+            kinds (fn [k] (into (sorted-set) (mapcat (comp k second)) seen))]
+        (doseq [[what {:keys [around moved all]}] seen :when (seq around)]
+          (check (str "store: mutant: without the answers that moved, a class is stale: " what) all (pr-str around moved)))
+        ;; the captured locals of one name and type: which each is, left out of the answers (as DH3a recorded them), or told
+        ;; only of those the class's own text names
+        (let [e (mapcat second (filter #(re-find #"^(two captured|the same, one local)" (first %)) edits))
+              world (world-of (tree! (io/file tmp "tree3") e) nil)
+              truth (plain world) d (.getAbsoluteFile (io/file tmp "kinds")) f @#'store/answer-text
+              stale (fn [ids]
+                      (delete! d)
+                      (with-redefs-fn {#'store/answer-text (fn [t absent text] (f t absent (str/replace text id-mark (fn [m] (ids t m)))))}
+                        (fn [] (through base d) (into (sorted-set) (for [[n x] (:texts (through world d)) :when (not= x (truth n))] n)))))]
+          (check "store: mutant: captured locals without their ids: the classes that read one through another are stale"
+                 (= #{"p/Twice$1A$1B$D" "p/Shadow" "p/Shadow$1B$E"} (stale (fn [_ _] "?"))) (pr-str (stale (fn [_ _] "?"))))
+          (let [own (fn [t m] (if (.containsKey ^java.util.HashMap (:bindings t) (Long/parseLong (subs m 2 (dec (count m))))) m "?"))]
+            (check "store: mutant: one mark for every id the class's text does not hold: the class that hands one on is stale"
+                   (= #{"p/Shadow$1B$E"} (stale own)) (pr-str (stale own)))))
+        (check "store: mutants: the kinds caught each alone are those known" (= alone (kinds :alone)) (pr-str (kinds :alone)))
+        (check "store: mutants: the kinds an edit moves, and those none does, are those known"
+               (= [moved-with-others unmoved] [(reduce disj (kinds :moved) (kinds :alone)) (reduce disj (asked-kinds base) (kinds :moved))])
+               (pr-str [(reduce disj (kinds :moved) (kinds :alone)) (reduce disj (asked-kinds base) (kinds :moved))])))
+      (finally (delete! tmp)))))

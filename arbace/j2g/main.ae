@@ -142,6 +142,7 @@
             [arbace.j2g.world :as w]
             [arbace.j2g.jrt :as jrt]
             [arbace.j2g.door :as door]
+            [arbace.j2g.store :as store]
             [arbace.j2g.model :as m]
             [arbace.j2g.names :as nm]
             [arbace.j2g.reach :as r]
@@ -660,6 +661,11 @@
 ;; ---------------------------------------------------------------------------------------
 ;; the parallel translation and writing (J2G-SPEC §4.1, "The run in parallel")
 
+(defn- lit-prefix
+  "The names' prefix of the literals of the i-th class of a kind (apart's tag)."
+  [tag i]
+  (str "Lit?" tag i "_"))
+
 (defn- apart
   "Runs f (forms of class n, the i-th of its kind, tag naming the kind) on its own, with the
   effects the sequential run has on the package's state recorded rather than applied: its
@@ -669,7 +675,7 @@
   thrown."
   [tag i n f catch?]
   (let [t0 (now)
-        ps {:lits (atom {}) :lit-prefix (str "Lit?" tag i "_")
+        ps {:lits (atom {}) :lit-prefix (lit-prefix tag i)
             :ups (atom []) :lambdas (atom []) :cuts (atom [])}
         races (atom [])
         sw (java.io.StringWriter.)
@@ -898,16 +904,31 @@
 
 (defn- behind-door
   "(apart ... f) of class n, the world closed but to its questions (arbace.j2g.door): the tables a translation reads,
-  each a gate. count?: with J2G_ASKED, the result's :asked count-asked's."
-  [i n count? f]
-  (let [asked (when count? (java.util.LinkedHashMap.))
+  each a gate. asked: nil, or a java.util.LinkedHashMap that takes the questions (door/note!). count?: with J2G_ASKED, the
+  result's :asked count-asked's."
+  [i n asked count? f]
+  (let [asked (or asked (when count? (java.util.LinkedHashMap.)))
         r (door/with-class n {#'m/*w* (door/gate "m/*w*" m/*w*)
                               #'env/*compile-set* (door/class-gate "env/*compile-set*" env/*compile-set* n)
                               #'env/*declared* (door/gate "env/*declared*" env/*declared*)
                               #'m/*metadata-fields* (door/gate "m/*metadata-fields*" m/*metadata-fields*)
                               #'d/*reached* (door/gate "d/*reached*" d/*reached*)}
             asked #(apart "" i n f true))]
-    (if asked (assoc r :asked (count-asked n asked r)) r)))
+    (if count? (assoc r :asked (count-asked n asked r)) r)))
+
+(defn- open-store
+  "The store of translated classes (arbace.j2g.store) in the directory ARBACE_J2G_CLASSES names, nil when unset or not
+  usable (said). ARBACE_J2G_CLASSES_CHECK: of 16 kept classes, how many are translated again and compared (1; which, by
+  the day); ARBACE_J2G_CLASSES_REPORT names a file saying what became of each class."
+  []
+  (when-let [dir (not-empty (System/getenv "ARBACE_J2G_CLASSES"))]
+    (let [st (store/open dir (store/code-sources 'arbace.j2g.main (System/getenv "ARBACE_PATH"))
+                         ;; (DH3-D6: the names' tables, whose memos outlive a class)
+                         [@nm/compiled-packages @nm/program-packages @nm/program-pkgs @nm/program-classes @nm/qualified-prefixes
+                          out/*absent-members* (m/default-suid?)]
+                         {:check (some-> (System/getenv "ARBACE_J2G_CLASSES_CHECK") not-empty Long/parseLong)
+                          :turn (quot (System/currentTimeMillis) 86400000) :report (not-empty (System/getenv "ARBACE_J2G_CLASSES_REPORT"))})]
+      (if (string? st) (println "j2g: classes: the store is not used:" st) st))))
 
 (defn- write-asked!
   "Appends classes' facts (count-asked) to file, a map a line."
@@ -932,6 +953,8 @@
         ;; J2G_ASKED=FILE: each class's questions counted, a map a line (count-asked)
         asked-file (not-empty (System/getenv "J2G_ASKED"))
         _ (when asked-file (spit asked-file ""))
+        ;; the classes kept (not while counting: a kept class asks no translation's questions)
+        st (when-not asked-file (open-store))
         merge-one (fn [renames [n r]]
                     (let [[pkg fname] (file-of n)
                           renames (merge-apart! r (get pkgstates pkg) renames)]
@@ -945,8 +968,11 @@
                     (let [end (min cnt (+ start window))
                           ;; each class keeps its place i in the whole order (its literals' names apart)
                           results (m/par-mapv (m/jobs)
-                                              (fn [i] (let [n (nth ns i)]
-                                                        (behind-door i n (some? asked-file) #(if (m/reflected? n) (d/reflected-forms n) (d/class-forms n)))))
+                                              (fn [i] (let [n (nth ns i)
+                                                            translate (fn [asked]
+                                                                        (behind-door i n asked (some? asked-file)
+                                                                                     #(if (m/reflected? n) (d/reflected-forms n) (d/class-forms n))))]
+                                                        (if st (store/class-result st n (lit-prefix "" i) translate) (translate nil))))
                                               (range start end)
                                               ;; the costliest first, so that none is left to the end alone
                                               (sort-by #(- (cost-of (nth ns (+ start %)))) (range (- end start))))
@@ -955,6 +981,7 @@
                           renames (reduce merge-one renames (map vector (subvec ns start end) results))]
                       (when on-merged (on-merged end renames))
                       (recur end renames))))]
+    (when st (store/finish st))
     (when times
       (doseq [[n t] (take 25 (sort-by (comp - second) @times))]
         (println "j2g: class time" n t)))

@@ -16,7 +16,8 @@
 (def ^:dynamic *door* "The Door of the class this thread translates, or nil." nil)
 
 (def questions
-  "Every question by name: {symbol {:ask fn}}, the function that answers it (defask)."
+  "Every question by name: {symbol {:ask fn :shape fn-or-nil :record fn-or-nil}}, the function that answers it and what
+  is kept of its answer (defask)."
   (atom (sorted-map)))
 
 (defn open?
@@ -68,14 +69,26 @@
   (if (seq? a) (doall a) a))
 
 (defn- note!
-  "Counts question q of args (answered by f, a in the entry's form) at door d: [times first-ns f answer]."
-  [^Door d q args ns f a]
-  (let [^java.util.LinkedHashMap m (.-asked d)
-        k [q args]
-        ^objects e (.get m k)]
-    (if e
-      (aset e 0 (inc (long (aget e 0))))
-      (.put m k (object-array [1 ns f a])))))
+  "Counts question k ([q args]; answered by f, a in the entry's form) at door d: [times first-ns f answer]."
+  [^Door d k ns f a]
+  (.put ^java.util.LinkedHashMap (.-asked d) k (object-array [1 ns f a])))
+
+(defn binding-id
+  "An analyzer's binding in a recorded answer: its id n, a number of the run."
+  [n]
+  [::binding n])
+
+(defn answer
+  "What an entry holds of the answer to question q of args, the world as it is now (ask* notes the same of the same
+  question); [::unanswerable q] when no function answers it from its args alone (ask's)."
+  [q args]
+  (if-let [{:keys [ask shape record]} (get @questions q)]
+    (try
+      (let [a (apply ask args)
+            a (realized-answer (if shape (shape a) a))]
+        (if record (record a) a))
+      (catch Exception e [::threw (ex-message e)]))
+    [::unanswerable q]))
 
 (defn ask*
   "Answers question q (a symbol) of args by f, the world open, for door d, closed until now. shape gives the part of the
@@ -86,16 +99,20 @@
         answer (fn [] (let [a (f)] (realized-answer (if shape (shape a) a))))]
     (aset dp 0 1)
     (try
-      (if (nil? (.-asked d))
+      (if (or (nil? (.-asked d))
+              ;; asked before by this class: the same answer (asked-facts checks that it is)
+              (when-let [^objects e (.get ^java.util.LinkedHashMap (.-asked d) [q args])]
+                (aset e 0 (inc (long (aget e 0))))
+                true))
         (answer)
         (let [t0 (System/nanoTime)
               entry (fn [a] (if record (record a) a))]
           (try
             (let [a (answer)]
-              (note! d q args (- (System/nanoTime) t0) #(entry (answer)) (entry a))
+              (note! d [q args] (- (System/nanoTime) t0) #(entry (answer)) (entry a))
               a)
             (catch Exception ex
-              (note! d q args (- (System/nanoTime) t0)
+              (note! d [q args] (- (System/nanoTime) t0)
                      #(try (entry (answer)) (catch Exception e [::threw (ex-message e)]))
                      [::threw (ex-message ex)])
               (throw ex)))))
@@ -128,7 +145,7 @@
                        (if (or (nil? d#) (open?))
                          (~raw ~@as)
                          (ask* d# ~q ~as (fn [] (~raw ~@as)) ~shape ~record)))))))
-       (swap! questions assoc ~q {:ask ~raw}))))
+       (swap! questions assoc ~q {:ask ~raw :shape ~shape :record ~record}))))
 
 (defn with-class
   "Calls f with class n's door, closed; bind a map {var gate-of-its-value} of the tables. asked: count its questions (a
