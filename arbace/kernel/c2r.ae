@@ -124,6 +124,7 @@
             [arbace.kernel.cstruct :as cs]
             [arbace.kernel.cgo.census :as census]
             [arbace.kernel.cgo :as cgo]
+            [arbace.kernel.cfacts :as facts]
             [arbace.repr.c.host :as host]
             [arbace.c.build :as build]
             [arbace.repr.rust.print :as rpr]
@@ -264,6 +265,14 @@
         (if (= s s2) s (recur s2))))))
 
 (defn- rec-of [t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) [(second r) (get (:recs *p*) (second r))])))
+(defn- vm?
+  "Whether C type t is variably modified, a structure or union of variable size (GNU's) too."
+  [t]
+  (let [t (ct t)]
+    (case (:k t)
+      :array (boolean (or (:vla t) (vm? (:of t)))) :ptr (vm? (:to t)) :fn (vm? (:ret t))
+      (nil :struct :union) (boolean (:var-size (second (rec-of t))))
+      false)))
 
 (defn- anon-parent
   "The record holding record k as a member: [KEY SUFFIX], an anonymous member's its name (anon-names: `__anon_0`), a named
@@ -809,18 +818,33 @@
 
 (defn- lit [c t] {:e (lit-form c t) :t t :c c})
 
+(def ^:private unify-ops (into '#{+ - * / % & bit-xor} [(symbol "|") (symbol "^")]))
+
 (defn- lit-tails?
-  "Whether every value of the conditional form e, its nested ones' too, is a bare number: rustc has no type for it."
+  "Whether every value of the form e (no bare number itself) is a bare number, so that rustc has no type for it: a conditional's
+  ends, a block's last, an operator's operands (a shift's left one). Rust then guesses i32 or f64, or refuses (E0689)."
   [e]
-  (let [end (fn [xs] (let [x (last xs)] (or (number? x) (lit-tails? x))))]
-    (boolean (and (seq? e) (= 'if (first e)) (let [els (last e)] (and (seq? els) (= 'else (first els)) (end (rest els)) (end (butlast (rest e)))))))))
+  (let [end (fn [x] (or (number? x) (lit-tails? x)))
+        old? (fault? "lit-ops")
+        n (when (seq? e) (count e))]
+    (boolean (and n (> (long n) 1)
+                  (cond (= 'if (first e)) (let [els (last e)] (and (seq? els) (= 'else (first els)) (end (last els)) (end (last (butlast e)))))
+                        old? false
+                        (#{'do 'unsafe} (first e)) (end (last e))
+                        (and (= 2 n) (#{'- '!} (first e))) (end (second e))
+                        (= 3 n) (cond (#{'<< '>>} (first e)) (end (second e))
+                                      (contains? unify-ops (first e)) (and (end (second e)) (end (last e)))
+                                      :else false)
+                        :else false)))))
 
 (declare typed-lit)
 
-(defn- type-tails "A conditional of bare numbers with type t's suffix on each." [e t]
+(defn- type-tails "A form of lit-tails? with type t's suffix on each of its bare numbers." [e t]
   (cond (number? e) (typed-lit {:c e :t t :e e})
-        (= 'else (first e)) (concat (butlast e) [(type-tails (last e) t)])
-        :else (let [v (vec e) n (count v)] (apply list (-> v (update (- n 2) type-tails t) (update (- n 1) #(apply list (type-tails % t))))))))
+        (#{'else 'do 'unsafe} (first e)) (apply list (concat (butlast e) [(type-tails (last e) t)]))
+        (= 'if (first e)) (let [v (vec e) n (count v)] (apply list (-> v (update (- n 2) type-tails t) (update (- n 1) type-tails t))))
+        (#{'<< '>>} (first e)) (list (first e) (type-tails (second e) t) (last e))
+        :else (apply list (first e) (map #(type-tails % t) (rest e)))))
 
 (defn- typed-lit
   "A constant's form with its type's suffix (a variadic argument, a method's receiver); a conditional whose every value is a
@@ -833,7 +857,26 @@
       (cond (and (float-t? t) (or (Double/isNaN (double c)) (Double/isInfinite (double c)))) (nonfinite-form (double c) t)
             neg (list '- (list :lit m t))
             :else (list :lit m t)))
-    (if (and (:t v) (not= 'bool (:t v)) (lit-tails? (:e v)) (not (fault? "cond-lit"))) (type-tails (:e v) (:t v)) (:e v))))
+    (if (and (or (int-t? (:t v)) (float-t? (:t v))) (lit-tails? (:e v)) (not (fault? "cond-lit"))) (type-tails (:e v) (:t v)) (:e v))))
+
+(defn- untyped-e
+  "Value v's form where its type is not told by what stands around it (a `let` of no type, a method's receiver's own binding): one
+  of bare numbers alone typed (typed-lit), any other as it is. C2R_FAULT lit-bare: as it is."
+  [v]
+  (if (and (lit-tails? (:e v)) (not (fault? "lit-bare"))) (typed-lit v) (:e v)))
+
+(defn- guess-e
+  "v's form where rustc guesses the type of one of bare numbers alone (an operand beside another such, a comparison's, an `as`'s): typed
+  but where its guess, i32 or f64, is v's type."
+  [v]
+  (if (contains? '#{i32 f64} (:t v)) (:e v) (untyped-e v)))
+
+(defn- pair-e
+  "The forms of a and b, operands of one type: where rustc has a type for neither, one of them typed."
+  [a b]
+  (if (lit-tails? (:e a))
+    [(if (or (number? (:e b)) (lit-tails? (:e b))) (guess-e a) (:e a)) (:e b)]
+    [(:e a) (if (number? (:e a)) (guess-e b) (:e b))]))
 
 (defn- neg-lit
   "An integer operand of `as usize`: a negative constant with its type's suffix (`-1i32 as usize`; a bare `-1 as usize` is
@@ -1302,8 +1345,15 @@
              x (if (= s 'f32) (list 'as (:e v) 'f64) (:e v))
              e (list (rt! (str "f2i_" via)) x)]
          {:e (if (= via t) e (list 'as e t)) :t t :fx (:fx v)})
-       ;; a conditional of bare constants one of which is no i32, rustc's guess for them all (its overflowing_literals)
-       :else {:e (list 'as (if (and (lit-tails? (:e v)) (some #(and (integer? %) (not (<= -2147483648 % 2147483647))) (tree-seq seq? seq (:e v)))) (typed-lit v) (:e v)) t)
+       ;; a conditional of bare constants one of which is no i32, rustc's guess for them all (its overflowing_literals), or no
+      ;; T (`(c ? 300 : 1) as u8`: rustc reads the target's type into them); an operator's, computed in the target's type then; a
+      ;; float's: f64's arithmetic
+      :else {:e (list 'as (cond (not (lit-tails? (:e v))) (:e v)
+                                (or (not= 'if (first (:e v))) (= 'f32 (:t v))) (untyped-e v)
+                                (some #(and (integer? %) (or (not (<= -2147483648 % 2147483647))
+                                                             (and (int-t? t) (not= 0 (compare % (wrap-n % t))) (not (fault? "lit-bare")))))
+                                      (tree-seq seq? seq (:e v))) (typed-lit v)
+                                :else (:e v)) t)
               :t t :fx (:fx v)}))))
 
 (defn- unsafe-block?
@@ -1443,10 +1493,10 @@
       (let [x (double (:c a)) y (double (:c b))
             r (case h + (+ x y) - (- x y) * (* x y) / (/ x y) (machine! :operator (str h " on floats")))]
         (lit (if (= t 'f32) (unchecked-double (unchecked-float r)) r) t))
-      (float-t? t) {:e (list (rust-op h) (:e a) (:e b)) :t t :fx (fx a b)}
+      (float-t? t) {:e (apply list (rust-op h) (pair-e a b)) :t t :fx (fx a b)}
       ;; a shift by a constant: the count masked as ci masks it (Rust's << checks only the count)
       (and shift? (some? (:c b))) (let [[bits] (int-info t)]
-                                    {:e (list h (:e a) (:e (lit (mod (long (:c b)) (long bits)) 'u32))) :t t :fx (fx a b)})
+                                    {:e (list h (guess-e a) (:e (lit (mod (long (:c b)) (long bits)) 'u32))) :t t :fx (fx a b)})
       shift? (if (= :method *wrap*)
                {:e (list (if (= h '<<) '.wrapping_shl '.wrapping_shr) (typed-lit a) (:e (conv b 'u32))) :t t :fx (fx a b)}
                (let [[bits] (int-info t)]
@@ -1458,7 +1508,7 @@
                         (wrapping h a b t)
                         (let [w (widen t h)]
                           {:e (list 'as (list h (:e (conv a w)) (:e (conv b w))) t) :t t :fx (fx a b)}))
-      :else {:e (list (rust-op h) (:e a) (:e b)) :t t :fx (fx a b)})))
+      :else {:e (apply list (rust-op h) (pair-e a b)) :t t :fx (fx a b)})))
 
 (defn- negate [v t]
   (cond
@@ -1759,10 +1809,37 @@
           (vector? x) (boolean (some c-effect? x))
           :else false)))
 
+(def ^:private libc "musl's library (-main's, arbace.c.runtime/library's :index and :by-name), nil when no caller gave one." (atom nil))
+(defn- libc-names [] (let [m (:by-name @libc)] #(and m (some? (get m %)))))
+
+(def ^:private idioms "The functions LLVM makes a loop a call of: a Rust definition under such a symbol calls itself."
+  #{"memcpy" "memmove" "memset" "memcmp" "bcmp" "strlen" "wcslen"})
+
+(defn- libc-takes
+  "The names of DEFS, a program's own external definitions, that musl's members call or read, those reached from REFS, what the
+  program names: the linker resolves each such reference to the program's definition, whose archive member is then never taken
+  (musl is an archive to a static link, and to ci). A program defining setitimer has musl's alarm call it (s5)."
+  [defs refs]
+  (let [{:keys [index by-name]} @libc defs (set (filter #(and by-name (get by-name %)) defs))]
+    (if (empty? defs)
+      #{}
+      (loop [q (seq (remove defs refs)) linked #{} hit #{}]
+        (if-let [n (first q)]
+          (let [cands (get by-name n) s (first (or (first (remove second cands)) (first cands)))]
+            (if (or (nil? s) (linked s))
+              (recur (rest q) linked hit)
+              (let [rs (:refs (get index s))]
+                (recur (concat (remove defs rs) (rest q)) (conj linked s) (into hit (filter defs rs))))))
+          hit)))))
+
 (defn- weak-ref!
   "Refuses a use of NM, which the unit declares weak and does not define: C's is 0 where no unit defines it, a Rust extern's a strong
-  reference, whose address rustc takes for never null (:weak-refs; SPEC §15.20). C2R_FAULT weak-ref: a strong one."
+  reference, whose address rustc takes for never null (:weak-refs; SPEC §15.20). C2R_FAULT weak-ref: a strong one. And of a name
+  whose symbol is not its own (:labels, an asm label's): the text would name another symbol, one no object has or, worse,
+  another's. C2R_FAULT asm-label: the C name's."
   [nm]
+  (when-let [l (and (not (fault? "asm-label")) (get (:labels *p*) nm))]
+    (machine! :symbol (str nm " " l)))
   (when (contains? (:weak-refs *p*) nm)
     (machine! :symbol (str "a weak reference to " nm ", which the unit does not define"))))
 
@@ -2073,11 +2150,15 @@
                          {:keys [f t union bit] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
                          mr (or (:r bit) mr)
                          ;; the C side's own reading (c-union-member): a member through a union, for the S check
-                         _ (when (= :union (c-union-member (:t v) (get-in (attrs op) [:c.res :name] (get-in (attrs op) [:c.res :member :name]))))
-                             (swap! *f* update :union-member (fnil conj []) (dot '_ f)))]
+                         um? (= :union (c-union-member (:t v) (get-in (attrs op) [:c.res :name] (get-in (attrs op) [:c.res :member :name]))))
+                         _ (when um? (swap! *f* update :union-member (fnil conj []) (dot '_ f)))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
-                       (let [m (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))]
+                       (let [m (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit)
+                                        ;; (:uw: unsafe for the unions on its way alone; :um: their members, the S check's)
+                                        union (assoc :unsafe true :uw (boolean (or (:uw v) (not (:unsafe v)))))
+                                        um? (update :um (fnil conj []) (dot '_ f))
+                                        bit (assoc :bit bit))]
                          ;; item 481's last commit: a member of a value's member (`mk(a).p.x`) no place op consumes: read, as
                          ;; a value's member is below (a place given as a value had no form: the printer's nil). C2R_FAULT
                          ;; rvalue-member: the place as the value
@@ -2221,8 +2302,14 @@
                 (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
                 (:bit p) (list '= (:p p) (list (:set (:bit p)) (:p p) e))
                 :else (list '= (:p p) e))
-        f (if (and (:sbase p) (fault? "static-write")) (list 'let '_ e) f)]   ; C2R_FAULT: a static mut's write dropped
-    (if (or (:unsafe p) (:vol p)) (in-unsafe f) f)))
+        f (if (and (:sbase p) (fault? "static-write")) (list 'let '_ e) f)   ; C2R_FAULT: a static mut's write dropped
+        ;; a whole assignment to a member of a union, through members alone, is safe in Rust (the Reference, "Unions": no read, and
+        ;; a c2r type has no drop): no block of its own, unless its value has one. C2R_FAULT union-block: a block still
+        safe? (and (:uw p) (not (:vol p)) (not (:bit p)) (not (fault? "union-block"))
+                   (not-any? unsafe-block? (tree-seq coll? seq e)))]
+    (when safe?
+      (swap! *f* update :union-member (fn [ms] (reduce (fn [ms m] (let [[a b] (split-with #(not= m %) ms)] (vec (concat a (rest b))))) ms (:um p)))))
+    (if (and (or (:unsafe p) (:vol p)) (not safe?)) (in-unsafe f) f)))
 
 (defn- stored-value
   "The value of an assignment to place p whose value is TMP: TMP, a bit-field's the field's after the store, its low bits read
@@ -2308,8 +2395,8 @@
       (if ro
         (let [ro2 (-> ro (dissoc :decl-e) (assoc :e t :fx false))
               cv (conv ro2 (:t v))]
-          [(list 'let t (:e ro)) (assoc cv :real-op ro2 :real-e (:e cv))])
-        [(list 'let t (:e v)) (-> v (dissoc :decl-e :real-op :real-e :src-t :src-e) (assoc :e t :fx false))]))))
+          [(list 'let t (untyped-e ro)) (assoc cv :real-op ro2 :real-e (:e cv))])
+        [(list 'let t (untyped-e v)) (-> v (dissoc :decl-e :real-op :real-e :src-t :src-e) (assoc :e t :fx false))]))))
 
 (defn- fixed-place-form?
   "Item 481's last commit: whether a place's form reads nothing a call could change on the way to it (a variable, a static,
@@ -2520,7 +2607,7 @@
     (if (some? (:c x))
       (if (neg? (compare (:c x) 0)) (negate x t) x)
       (let [s (fresh! "x")]
-        {:e (list 'do (list 'let s (:e x)) (list 'if (list '< s 0) (:e (negate {:e s :t t} t)) (list 'else s))) :t t :fx (:fx x)}))))
+        {:e (list 'do (list 'let s (untyped-e x)) (list 'if (list '< s 0) (:e (negate {:e s :t t} t)) (list 'else s))) :t t :fx (:fx x)}))))
 
 (defn- call-value [op args]
   (let [a (attrs op)
@@ -2626,7 +2713,7 @@
         ;; an argument bound once, in the builder's order (left to right); a constant without effects inline
         any-fx (some :fx args)
         bind! (fn [v] (if (or (some? (:c v)) (and (not any-fx) (symbol? (:e v)))) v
-                          (let [t (fresh! "a")] (add! (list 'let t (:e v))) (assoc v :e t :fx nil :c nil))))
+                          (let [t (fresh! "a")] (add! (list 'let t (untyped-e v))) (assoc v :e t :fx nil :c nil))))
         ptr-of (fn [v] (let [v (bind! v)] (if (= (:ptr (:t v)) r) (:e v) (list 'as (:e v) (ty-form {:ptr r})))))
         val (fn [v] (bind! (conv v r)))
         orders! (fn [vs] (doseq [v vs] (when (:fx v) (add! (list :semi (:e v))))))
@@ -2730,7 +2817,7 @@
             add! (fn [x] (swap! stmts conj x))
             any-fx (some :fx args)
             bind! (fn [v] (if (or (some? (:c v)) (and (not any-fx) (symbol? (:e v)))) v
-                              (let [t (fresh! "a")] (add! (list 'let t (:e v))) (assoc v :e t :fx nil :c nil))))
+                              (let [t (fresh! "a")] (add! (list 'let t (untyped-e v))) (assoc v :e t :fx nil :c nil))))
             ptr-of (fn [v] (let [v (bind! v)] (if (= (:ptr (:t v)) r) (:e v) (list 'as (:e v) (ty-form {:ptr r})))))
             ;; the atomic's raw pointer: *mut bool for a _Bool object
             aptr (fn [pe] (if bool? (list 'as pe (list '*mut 'bool)) pe))
@@ -3066,7 +3153,7 @@
             "__builtin_isless" (list '< a c)
             "__builtin_islessequal" (list '<= a c)
             "__builtin_islessgreater" (list '|| (list '< a c) (list '> a c)))]
-    {:e (apply list 'do (concat [(list 'let a (:e (if own32? x (conv x 'f64))))] (when two? [(list 'let c (:e (conv y 'f64)))]) [r]))
+    {:e (apply list 'do (concat [(list 'let a (untyped-e (if own32? x (conv x 'f64))))] (when two? [(list 'let c (untyped-e (conv y 'f64)))]) [r]))
      :t 'bool :fx (fx x y)}))
 
 (defn- overflow-value
@@ -3178,7 +3265,7 @@
     (if (and (some? (:c x)) (some? (:c y)) (not (some #(and (float? %) (Double/isNaN (double %))) [(:c x) (:c y)])))
       (let [r (compare (:c x) (:c y))]
         (lit (if (case h < (neg? r) > (pos? r) <= (<= r 0) >= (>= r 0) == (zero? r) != (not (zero? r))) 1 0) 'i32))
-      {:e (list h (:e x) (:e y)) :t 'bool :fx (fx x y)}))))
+      {:e (apply list h (pair-e x y)) :t 'bool :fx (fx x y)}))))
 
 (defn- vla-sizeof
   "sizeof of a variable length array (queue 799): its operand's region a reference to one (vla-decl), decayed or not: the
@@ -3336,7 +3423,7 @@
                     (f80-t? (:t x)) (f80-rel '== x f80-zero)
                     (some? (:c x)) (lit (if (zero? (double (:c x))) 1 0) 'i32)
                     :else
-                      {:e (if (or (= 'bool (:t x)) (ptr-t? (:t x)) (fnp-t? (:t x))) (list '! (cnd x)) (list '== (:e x) (if (float-t? (:t x)) 0.0 0)))
+                      {:e (if (or (= 'bool (:t x)) (ptr-t? (:t x)) (fnp-t? (:t x))) (list '! (cnd x)) (list '== (guess-e x) (if (float-t? (:t x)) 0.0 0)))
                        :t 'bool :fx (:fx x)}))
       "num.cmp" (let [[x y] args h (un (:c.head a))
                       _ (when-not (#{'< '> '<= '>= '== '!=} h) (machine! :operator (str h)))]
@@ -3376,7 +3463,7 @@
                         [s2 v2] (value-of-region (first (regions op)))
                         tmp (fresh! "t")
                         x (conv x t)]
-                    {:e (list 'do (list 'let tmp (:e x)) (list 'if (cnd {:e tmp :t t}) tmp (list 'else (:e (block-expr s2 (conv v2 t))))))
+                    {:e (list 'do (list 'let tmp (untyped-e x)) (list 'if (cnd {:e tmp :t t}) tmp (list 'else (:e (block-expr s2 (conv v2 t))))))
                      :t t :fx true})
       "scf.comma" (let [rs (regions op)
                         ;; the parts before the last computed for their effects (CR4b's e9e47827a: the yield no use)
@@ -3607,7 +3694,7 @@
         pats (mapv #(case-pats (first %) t) groups)
         jump-end? #(contains? #{"scf.break" "scf.continue" "core.return" "cf.br"} (some-> (last %) oname))
         clean (every? (fn [[_ body]] (jump-end? body)) (butlast groups))
-        sel (if (some? (:c x)) (lit-form (:c x) t) (:e x))
+        sel (if (some? (:c x)) (lit-form (:c x) t) (guess-e x))
         ;; K3-S7, an object alone: a switch on a constant (`switch (sizeof(*(p)))`, the kernel's xchg by size) its one live group,
         ;; as gcc drops the others: their asm statements hold operands of another size, which no assembler takes
         live (when (and (:object *p*) (integer? (:c x)) (not (fault? "switch-dead"))
@@ -3787,8 +3874,7 @@
   (when (fx-in? (get ps k)) (machine! :aggregate "an initializer with effects overwritten"))
   (assoc ps k x))
 
-(defn- char-arr? "An array a string literal may initialize (ci's char-array?: of an integer type)." [u]
-  (and (= :array (:k u)) (contains? #{:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :bool} (:k (ct (:of u))))))
+(def ^:private char-arr? "An array a string literal may initialize: cfacts' rule, ci's and cgo's (no long long)." facts/char-array?)
 (defn- agg-c? [u] (contains? #{:array :struct :union} (:k u)))
 (defn- vec-arr "A vector type as the array of its lanes, as ci's builder fills it (vec-as-array, CS320 (a)); another as it is." [u]
   (if (= :vector (:k u)) (let [r (rtype u)] {:k :array :of (:of u) :n (:lanes r) :vector true}) u))
@@ -4094,7 +4180,12 @@
       ("scf.case" "scf.default") (if-let [l (get (:dcases @*f*) (:id (k/op-opts op)))]
                                    [[:label l]]
                                    (machine! :case-in-nested-block n))
-      ("unit.directive" "type.tag" "type.layout" "type.typedef" "unit.static-assert" "unit.declare" "core.hint") []
+      ;; a type of variable size named in a block: its sizes are evaluated where it stands (6.7.9p3), used or not, and cstruct
+      ;; raises none of them. C2R_FAULT vla-typedef: nothing printed, their effects lost
+      ("type.tag" "type.typedef") (do (when (and (vm? (or (:t (get (:c.sub a) [1])) (get (:c.sub a) [2]))) (not (fault? "vla-typedef")))
+                                        (machine! :vla "a type of variable size defined in a block, its sizes evaluated there: not yet"))
+                                      [])
+      ("unit.directive" "type.layout" "unit.static-assert" "unit.declare" "core.hint") []
       "scf.yield" (machine! :shape "a yield as a statement")
       ;; an expression statement
       (let [v (cond
@@ -4767,7 +4858,7 @@
                          _ (swap! *f* update :dcases into (map (fn [c l] [(:id (k/op-opts c)) l]) cases ls))
                          pats (mapv #(first (case-pats [%] t)) cases)
                          dflt (some (fn [[p l]] (when (= :default p) l)) (map vector pats ls))
-                         sel (if (some? (:c x)) (lit-form (:c x) t) (:e x))
+                         sel (if (some? (:c x)) (lit-form (:c x) t) (guess-e x))
                          m (apply list 'match sel (concat (for [[p l] (map vector pats ls) :when (not= :default p)] (list '=> p (list 'c2r$goto l)))
                                                           [(list '=> '_ (list 'c2r$goto (or dflt Lb)))]))
                          body (binding [*frames* (conj *frames* {:kind :switch :dbreak Lb})] (d-scoped (block-stmts (region-ops (first (regions op))))))]
@@ -4961,6 +5052,9 @@
           top (get (:ftop *p*) (:id (k/op-opts op)))
           caps (get (:fcaps *p*) top)
           _ (when-let [[c w] (get (:fbad *p*) top)] (machine! c w))
+          ;; a parameter's array size with an effect: evaluated at entry by gcc and ci, no operation of the body's (§15.25)
+          _ (when-let [p (and (not (fault? "param-size")) (facts/param-size-effect op))]
+              (machine! :vla (str "an effect in the array size of parameter " p ", evaluated at the function's entry: not yet")))
           _ (when-let [[c w] (get (:fesc *p*) name)] (machine! c w))
           ;; 864-D5 as the user ruled it (2026-12-21; 887's fix round): a nested function named as a library function's is
           ;; refused by name, classed c2r-nested: GNU C's scope calls the nested one where ci's builder calls the library's
@@ -4995,14 +5089,16 @@
                 *env* (atom {})
                 *frames* []]
         (let [ops (body-ops op)
-              params (filterv #(= "place.param" (oname %)) ops)
+              ;; C2R_FAULT unnamed-param: a parameter with no name dropped, its calls' argument one too many
+              slots (vec (if (fault? "unnamed-param") (filter first (facts/param-slots op)) (facts/param-slots op)))
+              params (filterv some? (map first slots))
               _ (run! declare! params)
               ;; §15.3's variadics: a variadic definition's `...` (c2r_va), its va_list parameters VaLists
               _ (swap! *f* assoc :variadic (boolean (:variadic t)))
-              _ (doseq [[i p] (map-indexed vector params) :when (va-tag? (get (va-proto t) i))]
+              _ (doseq [[i [p]] (map-indexed vector slots) :when (and p (va-tag? (get (va-proto t) i)))]
                   (swap! *f* update :va (fnil conj #{}) (first (results p))))
               ;; a `va_list *` parameter (818-D5): a *mut VaList
-              _ (doseq [[i p] (map-indexed vector params) :when (va-ptr-tag? (get (va-proto t) i))]
+              _ (doseq [[i [p]] (map-indexed vector slots) :when (and p (va-ptr-tag? (get (va-proto t) i)))]
                   (swap! *f* update :vap (fnil conj #{}) (first (results p))))
               stmts (block-stmts (remove #(= "place.param" (oname %)) ops))
               ;; a function body that is one block: its statements
@@ -5037,7 +5133,12 @@
                         pds params)
               pset (vec (for [d pds :when (:frame d)] (set-form {:sbase (:frame d) :unsafe true} (:sym d))))
               stmts (if (seq pset) (into pset stmts) stmts)
-              ps (vec (mapcat (fn [{:keys [pv sym type]}] [(if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type)]) pds))
+              ps (mapv (fn [{:keys [pv sym type]}] [(if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type)]) pds)
+              ps (loop [ss (map-indexed vector slots) ps ps out []]
+                   (if-let [[i [p pt]] (first ss)]
+                     (if p (recur (rest ss) (rest ps) (into out (first ps)))
+                         (recur (rest ss) ps (into out ['_ (cond (va-tag? (get (va-proto t) i)) 'core.ffi/VaList :else (ty-form (rtype pt)))])))
+                     out))
               fname (get (:rname *p*) name)
               ;; C's main as musl's crt starts it (§15.1): argc and argv, unnamed in C
               ps (if (and main? (empty? ps)) ['_argc 'i32 '_argv (list '*mut (list '*mut 'i8))] ps)
@@ -5165,7 +5266,7 @@
   "The parameters of the function definition OP (their indices) an asm statement's input names under `i` or `n` alone, no
   value of the checker's: #{} when none. C2R_FAULT imm-wrapper: none."
   [op]
-  (let [ps (map #(:c.name (attrs %)) (filter #(= "place.param" (oname %)) (mapcat region-ops (regions op))))
+  (let [ps (map (fn [[p]] (when p (:c.name (attrs p)))) (facts/param-slots op))
         ns (when (seq ps)
              (set (for [[o] (#'census/walk op) :when (= "mach.asm" (oname o))
                         :let [[f m] (asm-parts o) at (inc (.indexOf ^java.util.List (vec f) :inputs))]
@@ -5450,7 +5551,7 @@
   (boolean (and shape (contains? ga "weak") (not (fault? "attr-weak")))))
 
 (defn- weak-own?
-  "Whether a weak function of an object alone, its attributes GA, is used by its symbol in its own unit too: another unit's strong
+  "Whether a weak function of an object alone (OBJECT: a kernel object, or a pair's TU as its own crate), its attributes GA, is used by its symbol in its own unit too: another unit's strong
   definition replaces it for every use (the kernel's trap_init), so its body is a Rust item of its own name (weak-item) and each
   call and address of it names an extern function, as gcc never inlines one (SPEC §15.20). C2R_FAULT weak-own: its body."
   [shape object ga]
@@ -6178,12 +6279,42 @@
         ;; (C2R_FAULT tu-roots: its external objects no roots, printed only when a function of its own reads one)
         ext-vars (if (fault? "tu-roots") (set (filter #(some (fn [f] (contains? (obj-refs (:op f)) %)) fns) ext-vars)) ext-vars)
         ext-fns (if shape (set (for [f all-fns :when (= :x (:linkage f))] (:name f))) #{})
+        ;; a whole program's definitions are private items, but those musl's own members use (libc-takes): external ones, under
+        ;; their symbols. C2R_FAULT libc-private: private too, musl's own called
+        taken (if (or shape (fault? "libc-private")) #{}
+                  (libc-takes (concat (for [f all-fns :when (and (= :x (:linkage f)) (not= "main" (:name f)))] (:name f))
+                                      (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm))
+                              (set (for [t tus [_ o] (k/all-ops [t]) :let [a (attrs o)] n [(get-in a [:c.sub [0] :entry :name]) (get-in a [:c.res :entry :name])]
+                                         :when n] (str/replace (str n) #"^__builtin_" "")))))
+        ext-vars (into ext-vars (filter #(contains? vars %) taken))
+        libc-why (into {} (for [f all-fns :let [n (:name f)] :when (contains? taken n)
+                                :let [w (cond (#{"raise" "malloc" "free"} n) ["c2r-reserved" (str n " defined, a function of external linkage that musl's own members call: c2r_rt calls " n " by its symbol")]
+                                              (and (idioms n) (or (seq (obj-refs (:op f))) (seq (fn-refs (:op f)))
+                                                                  (some #(= "core.call" (oname (first %))) (#'census/walk (:op f)))))
+                                              ["c2r-symbol" (str n " defined, which musl's own members call, a function of effects LLVM may call for any loop")])]
+                                :when w]
+                            [(str "(" n ")") w]))
+        ext-fns (into ext-fns (for [f all-fns :let [n (:name f)] :when (and (contains? taken n) (not (idioms n)) (not (#{"raise" "malloc" "free"} n)))] n))
         ;; K3-S5 (queue 831): each file-scope name's GNU attributes, its declarations' and definition's merged (gcc's
         ;; duplicate_decls), and the declarations with `alias` (no definition of their own)
         gattrs (reduce (fn [acc [nm m]] (update acc nm #(merge (gnu-attrs m) %))) {}
                        (for [t tus [_ o] (k/all-ops [t]) :when (#{"unit.defn" "unit.var" "unit.declare"} (oname o))
                              :let [e (get-in (attrs o) [:c.sub [1]])] :when (:name e)]
                          [(:name e) (:m e)]))
+        ;; the asm labels: {NAME why} of each name declared with one that is another symbol, and of each symbol a definition's
+        ;; label takes (`int foo(void) asm("bar")`: bar), which no use may reach by its C name (weak-ref!). lblock: the blocks' externs
+        lblock (for [t tus [_ o] (k/all-ops [t]) :when (= "place.local" (oname o)) :let [e (:c.res (attrs o))] :when (extern-obj? e)] [(:name e) (:m e)])
+        ldecls (for [[nm m d?] (concat (map #(conj % false) lblock)
+                                       (for [t tus [_ o] (k/all-ops [t]) :when (#{"unit.defn" "unit.var" "unit.declare"} (oname o))
+                                             :let [e (get-in (attrs o) [:c.sub [1]])] :when (:name e)]
+                                         [(:name e) (:m e) true]))
+                     :let [m (cs/undatum m) l (when-not (:register m) (:c/asm-label m))
+                           l (when l (or (second (re-find #"\"([^\"]*)\"" (str l))) (str l)))]
+                     :when (and l (not= l nm))]
+                 [nm l d?])
+        labels (into {} (concat (for [[nm l] ldecls :when (or (contains? vars nm) (some #(= nm (:name %)) all-fns))]
+                                  [l (str "the symbol of " nm "'s asm label")])
+                                (for [[nm l] ldecls] [nm (str "of the asm label " l ", another symbol's name")])))
         aliases (into (sorted-map) (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.declare" (oname o))
                                          :let [e (get-in (attrs o) [:c.sub [1]]) [target] (get (gnu-attrs (:m e)) "alias")]
                                          :when (and target (= :x (:linkage e)) (not (fault? "attr-alias")))]
@@ -6197,7 +6328,7 @@
         asm-names (set (for [a fasms [k w] (asm-pieces (str (:text a))) :when (= :sym k)] w))
         asm-fns (set (filter asm-names (map :name all-fns)))
         asm-vars (set (filter asm-names (keys vars)))
-        fns (reachable fns facts tus (when (or shape (seq used-vars))
+        fns (reachable fns facts tus (when (or shape (seq used-vars) (seq ext-fns) (seq ext-vars))
                                        (vec (concat [[:f "main"]] (map #(vector :f %) (sort (into ext-fns asm-fns)))
                                                     (map #(vector :v %) (sort (into (into ext-vars used-vars) asm-vars)))))))
         defined (set (map :name all-fns))
@@ -6494,13 +6625,17 @@
         statics (atom (vec (concat (sort ext-vars) (sort (remove #(or (ext-vars %) (and (shim-own %) (not (fault? "shim-static-dup")))) (into used-vars asm-vars))))))
         rt (atom #{})]
     (binding [*p* {:enames (set (mapcat #(obj-refs (:op %)) fns)) :cnames cnames :accs (atom {}) :imms imms :imm-refs imm-refs :u u :outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :dtags dtags :benums benums :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
-                   ;; (weak-ref!) the names an object alone declares weak, or a weakref, and does not define
-                   :weak-refs (when (and (:object link) (not (fault? "weak-ref")))
-                                (set (for [[nm ga] gattrs :when (or (contains? ga "weakref")
+                   :labels labels
+                   ;; (weak-ref!) the names the unit declares weak, or a weakref, and does not define: an object alone's, and a
+                   ;; program's or a pair's that neither musl nor the other unit (:others) defines (a18, d09: no link)
+                   :weak-refs (when-not (or (fault? "weak-ref") (:alone link))
+                                (set (for [[nm ga] (reduce (fn [acc [nm m]] (update acc nm #(merge (gnu-attrs m) %))) gattrs lblock)
+                                           :when (or (:object link) (not (or ((libc-names) nm) (contains? (:others link) nm))))
+                                           :when (or (contains? ga "weakref")
                                                                     (and (contains? ga "weak") (not (contains? ga "alias"))
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
-                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (:object link) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
+                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
@@ -6561,7 +6696,7 @@
                                    head (cond
                                           (:main r) (if v? ['rs/pub 'unsafe 'extern "C" 'fn 'main] ['rs/pub 'extern "C" 'fn 'main])
                                           ;; K3-S1: a TU's external function, its C symbol
-                                          ext? (let [y (if (weak-own? shape (:object link) (get gattrs n)) (weak-item n) (:fname r))]
+                                          ext? (let [y (if (weak-own? shape (or (:object link) (:alone link)) (get gattrs n)) (weak-item n) (:fname r))]
                                                  (if v? ['rs/pub 'unsafe 'extern "C" 'fn y] ['rs/pub 'extern "C" 'fn y]))
                                           (contains? @(:taken *p*) n) ['rs/unsafe 'extern "C" 'fn (:fname r)]
                                           (contains? vdefs n) ['rs/unsafe 'extern "C" 'fn (:fname r)]
@@ -6698,6 +6833,10 @@
             ;; queue 887: raise, malloc and free likewise (reserved-lib), in the TU shape alone (its fix round, the review's
             ;; finding 1): a whole program's definitions are private Rust items, which c2r_rt's calls by symbol never reach
             why (into why (for [[nm w] (when shape (reserved-lib all-fns vars))] [(str "(" nm ")") ["c2r-reserved" w]]))
+            why (into why libc-why)
+            ;; a definition of external linkage whose symbol an asm label names: the unit's symbols are the C names here
+            why (into why (for [[nm l] (when-not (fault? "asm-label") ldecls) :when (and shape (or (contains? ext-vars nm) (contains? ext-fns nm)))]
+                            [(str "(" nm ")") ["c2r-symbol" (str "the definition of " nm " under the asm label " l)]]))
             ;; item 481's last commit (main's re-check, finding 5): a binding of an accessor's that names a static (`let` or a
             ;; parameter: rustc's E0530, which rust-front does not refuse) refused by name, not printed for rustc to refuse
             why (if-let [w (static-shadow (concat (when (vector? sforms) sforms) strforms bforms) aforms)] (assoc why "(accessors)" ["S, not yet" w]) why)
@@ -6961,6 +7100,11 @@
                (when no-builtin [(list 'rs/attr! 'no_builtins)])
                (:forms r))))
 
+(defn- external-names "The names UNIT defines with external linkage." [unit]
+  (let [{:keys [fns vars]} (units-of unit)]
+    (into (set (for [f fns :when (= :x (:linkage f))] (:name f)))
+          (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm))))
+
 (defn- weak-elsewhere
   "The functions UNIT defines weak that OTHER defines strong. In a pair's one crate a unit's uses of its weak function are its own
   body's, where C's link gives them the other's (weak-own? cures an object alone); two definitions of one symbol, one of them
@@ -6983,12 +7127,13 @@
   the TU as the kernel holds it (:tu-forms) against its C unit's external definitions."
   [tu-unit harness-unit id uchar no-builtin & [tu-path harness-path]]
   (let [;; the TU as the kernel's crate holds it: its extern block whole, its types its own (printed and round-tripped beside)
-        rk (translate-program tu-unit id uchar no-builtin :module {:path tu-path})
+        ;; (:alone) a unit of its own: its calls of its weak functions by symbol, another unit's strong definition's (weak-own?)
+        rk (translate-program tu-unit id uchar no-builtin :module {:path tu-path :alone true})
         ;; each unit's undefined names in its own extern block, linked by symbol to the other's `#[unsafe(no_mangle)] pub`
         ;; definitions, as ci links the two units (queue 828: rust-front's codegen joins a foreign declaration to the crate's
         ;; definition of its symbol, after-tag 51 and 52; 817's `use` paths retired); the shared types by path (:from)
-        r2 (translate-program harness-unit id uchar no-builtin :crate {:from 'tu :path harness-path})
-        r1 (translate-program tu-unit id uchar no-builtin :module {:from 'super :structs (:snames r2) :path tu-path})
+        r2 (translate-program harness-unit id uchar no-builtin :crate {:from 'tu :path harness-path :others (external-names tu-unit)})
+        r1 (translate-program tu-unit id uchar no-builtin :module {:from 'super :structs (:snames r2) :path tu-path :others (external-names harness-unit)})
         pre (fn [m] (into {} (for [[k v] m] [(str "tu/" k) v])))
         weak-why (into {} (concat (for [n (weak-elsewhere tu-unit harness-unit)] [(str "tu/" n) [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])
                                   (for [n (weak-elsewhere harness-unit tu-unit)] [n [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])))
@@ -7003,14 +7148,24 @@
                                            (seq? b) (= 'rs/pub (first b)))
                                 :let [obj? (= 'static (second b))
                                       nm (bare (if obj? (nth b 3) (second (drop-while #(not= 'fn %) b))))
-                                      ;; (a name the Rust spells otherwise, its export_name the C one: symbol-attr)
-                                      nm (if (or (= a '(rs/attr unsafe no_mangle)) (= (nth a 4) (weak-sym nm))) nm (nth a 4))]]
+                                      ;; (a name the Rust spells otherwise, its export_name the C one or a weak body's: symbol-attr)
+                                      nm (cond (= a '(rs/attr unsafe no_mangle)) nm (= (nth a 4) (weak-sym nm)) nm
+                                               :else (str/replace (nth a 4) #"\.c2r_weak$" ""))]]
                             [(if obj? :obj :fn) nm]))
                      (for [[n w] (:shims rk) :when (= n w)] [:fn n])))
         want (let [{:keys [fns vars]} (units-of tu-unit)]
                (into (set (for [f fns :when (= :x (:linkage f))] [:fn (:name f)]))
                      (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] [:obj nm])))
-        syms-bad (when syms (vec (concat (for [x (sort-by str want) :when (not (syms x))] [:missing x])
+        ;; (row 12 of the 1222 sweep) a weak function's body used by its item in its own unit's text, where another unit's strong
+        ;; definition would be the one C calls (weak-own?)
+        weak-used (when (:ok rk)
+                    (for [[a b] (partition 2 1 (:forms rk))
+                          :when (and (seq? a) (= '(rs/attr unsafe export_name =) (take 4 a)) (str/ends-with? (str (nth a 4)) ".c2r_weak"))
+                          :let [y (second (drop-while #(not= 'fn %) b))]
+                          :when (some #(= y %) (tree-seq coll? seq (remove #(identical? b %) (:forms rk))))]
+                      (str y)))
+        syms-bad (when syms (vec (concat (for [y weak-used] [:weak-by-item y])
+                                         (for [x (sort-by str want) :when (not (syms x))] [:missing x])
                                          (for [x (sort-by str syms) :when (not (want x))] [:extra x]))))
         unq (fn [fs] (for [f fs]
                        (if (and (seq? f) (symbol? (first f)) (= "rs" (namespace (first f))))
@@ -7202,9 +7357,9 @@
   [unit]
   (let [folds (atom #{})
         defns (into {} (for [t (:forms unit) :when (and (k/op? t) (= "unit.tu" (oname t))) r (regions t) o (region-ops r) :when (= "unit.defn" (oname o))]
-                         [(get-in (attrs o) [:c.sub [1] :name]) (delay (let [os (subops o) ps (filter #(= "place.param" (oname %)) (mapcat region-ops (regions o)))
+                         [(get-in (attrs o) [:c.sub [1] :name]) (delay (let [os (subops o) ps (map first (facts/param-slots o))
                                                                              used (set (mapcat operands os)) asms (set (mapcat #(c-names (cs/undatum (:c.form (attrs %)))) (filter #(= "mach.asm" (oname %)) os)))]
-                                                                         (set (keep-indexed (fn [i p] (when-not (or (used (first (results p))) (asms (:c.name (attrs p)))) i)) ps))))]))
+                                                                         (set (keep-indexed (fn [i p] (when-not (and p (or (used (first (results p))) (asms (:c.name (attrs p))))) i)) ps))))]))
         dead? (fn [f i] (boolean (when-let [d (get defns f)] (contains? @d i))))
         one (fn [d] (let [os (subops d) names (set (map oname os))
                           d (if (contains? names "core.form") (unlocal-labels d) d)
@@ -7258,6 +7413,7 @@
     (let [[_ root out list threads] args
           h (host/load-host (str root "/test/c/host"))
           lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+          _ (reset! libc lib)
           link-text (requiring-resolve 'arbace.c.runtime/link-text)
           wrap (if (= "widen" (System/getenv "C2R_WRAP")) :widen :method)
           lines (vec (remove str/blank? (str/split-lines (slurp list))))
@@ -7334,6 +7490,9 @@
                                                      g (gaps text)]
                                                  (.mkdirs d)
                                                  (spit (java.io.File. d "c.nodes") cn)
+                                                 ;; a program whose own definition musl's members call (libc-takes): linked with musl's
+                                                 ;; archive, as gcc -static and ci link it (musl's libc.so binds its own)
+                                                 (when (and (not tu2) (seq (:exports r))) (spit (java.io.File. d "crt-static") ""))
                                                  ;; K3-S6: the C shims, one a unit (817's review, H1), linked beside the Rust's lowered
                                                  ;; program by the judge: shim.c the program's (a pair's harness's), shim.tu.c a TU's
                                                  (doseq [[fname rd shims objs outl own] [["shim.c" (if tu2 (:read tu2) (:read tu)) (:shims r) (:shim-objs r) (:outlined r) (:shim-own r)]

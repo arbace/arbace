@@ -3705,6 +3705,9 @@
   (let [{:keys [name t]} (defn-info op)
         cname name
         name (if nf (:uname nf) name)
+        ;; a parameter's array size with an effect, evaluated at entry (gcc's and ci's), is no operation of the body's: the
+        ;; machine tier runs it. Fault (test/core/kernel/c-param-size.c): param-size, the function plain and its effect lost
+        _ (when-let [p (and (not (fault? "param-size")) (facts/param-size-effect op))] (machine! "an effect in the array size of parameter" p))
         ops (region-ops (first (regions op)))
         ret (:ret t)
         ret-g (when-not (= :void (:k (chk/unq ret))) (value-g ret))
@@ -3787,7 +3790,10 @@
                    (let [x (fresh-name (if nf (str "exit" (:depth @*f*)) "exit"))]
                      (swap! *f* #(-> % (update :outs into (map-indexed (fn [i l] [l [x (inc (long i))]]) left)) (assoc :uses-t true)))
                      x))
-            params (vec (for [o ops :when (= 'place.param (op-nm o))]
+            ;; one with no name is `_` (test/core/kernel/c-unnamed-params.c)
+            params (vec (for [[o pt] (facts/param-slots op)]
+                         (if (nil? o)
+                          (with-meta '_ {:tag (value-g pt)})
                           (let [a (attrs o) ct (:c.type a) g (value-g ct) pv (first (results o))
                                 sym (fresh-name (go-name (str (:c.name a))))]
                             (if-let [off (get (:frame @*f*) pv)]
@@ -3799,7 +3805,7 @@
                                   (let [p {:place :local :name sym :g g :pv pv :ct ct :param true :shared (contains? (:captured @*f*) pv)}]
                                     (swap! *f* update :vars assoc pv p)
                                     (swap! *f* assoc-in [:cenv (:c.name a)] p))))
-                            (with-meta sym {:tag g}))))
+                            (with-meta sym {:tag g})))))
             body-ops (remove #(= 'place.param (op-nm %)) ops)
             _ (swap! *f* assoc :goto-targets (into (set (filter labels (for [o own :when (= 'cf.br (op-nm o))] (label-of o)))) left))
             _ (when (some #(#{'core.label-addr 'cf.indirect-br} (op-nm %)) all) (computed-goto! name ops all))
