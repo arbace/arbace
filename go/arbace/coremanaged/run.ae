@@ -34,10 +34,30 @@ on the one-shot route (nil: on the machine's frames); dead once an abort left it
   (struct ^string tag ^{:tag (* scm/Wind)} w ^{:tag (* scm/Hs)} h ^{:tag (* coro)} co ^bool dead))
 
 (go/type DCont "DCont is a dc.capture's continuation: the frames from the capture's to its prompt (p, not included), the wind
-list and handler stack there; one: :shots :one, used once resumed; on the one-shot route, its prompt's coroutine and the prompt's
-wind list and handler stack at the capture (pw, ph).\n"
+list and handler stack there; one: :shots :one, used once resumed; cross: a Go primitive's callback among its frames (a nested
+run's barrier between the capture and its prompt, its coroutine's own aside), so a :one continuation is refused when resumed
+(queue 748); on the one-shot route, its prompt's coroutine and the prompt's wind list and handler stack at the capture (pw, ph).\n"
   (struct ^{:tag (* scm/K)} top ^{:tag (* scm/K)} p ^{:tag (* scm/Wind)} w ^{:tag (* scm/Hs)} h ^bool one ^bool used
-          ^{:tag (slice (* coro))} cos ^{:tag (* scm/Wind)} pw ^{:tag (* scm/Hs)} ph))
+          ^bool cross ^{:tag (slice (* coro))} cos ^{:tag (* scm/Wind)} pw ^{:tag (* scm/Hs)} ph))
+
+(go/var ^{:tag bool :doc "ControlCrossOK resumes a :one continuation captured inside a Go primitive's callback (the review's
+MEDIUM 3 brought back), for a negative control (bin/core-kernel managed-sample's grid).\n"} ControlCrossOK)
+
+(go/func crossesCallback "crossesCallback is whether a nested run's barrier lies among the frames from top down to p (not
+included), other than those the coroutines' regions run behind (each right on its one-shot prompt's frame): a Go primitive's
+callback (list-sort's comparator, a hashtable's hash, a custom port) between a capture and its prompt.\n"
+  ^bool [^{:tag (* scm/K)} top ^{:tag (* scm/K)} p]
+  (for [x top] (and (!= x nil) (!= x p)) (set! x (.-Next x))
+    (when (and (.IsBarrier x) (not (coroBase (.-Next x))))
+      (return true)))
+  false)
+
+(go/func coroBase "coroBase is whether frame k is a one-shot prompt's frame on the coroutines (its region's barrier above it).\n"
+  ^bool [^{:tag (* scm/K)} k]
+  (when (== k nil)
+    (return false))
+  (let [(values pm ok) (assert (* promptMark) (.-A k))]
+    (and ok (!= (.-co pm) nil))))
 
 (go/type clauseNode "clauseNode is a function's body as si's machine runs it: a closure's clause, a wind's region, a thunk's.\n"
   (struct ^{:tag (* fnc)} fn))
@@ -282,24 +302,42 @@ the machine's reinstate winds from the current list to that one (only the differ
   [^{:tag (* scm/M)} m ^{:tag (* DCont)} dk ^{:tag (slice any)} vals ^{:tag (* scm/K)} base ^{:tag (* scm/Wind)} w0 ^{:tag (* scm/Hs)} h0]
   :results [any bool]
   (when (> (len (.-cos dk)) 0)
-    (return (coroResume m dk vals)))
+    (when (!= (aget (.-cos dk) 0) cur)
+      (return (coroResume m dk vals)))
+    (return (resumeRunning m dk vals base w0 h0)))
   (let [pm (assert (* promptMark) (.-A (.-p dk)))
         top (.-top dk)
         w (.-w dk)
         h (.-h dk)]
     (when (!= (.-p dk) base)
       (set! top (copySeg (.-top dk) (.-p dk) base)))
-    ;; a :one continuation used (resumeArgs counted it): its frames let go, since its prompt's frame links on to the
-    ;; frames that resumed it, which hold the continuation before it, and so on back (a generator's every resume kept,
-    ;; 704-4, CR7-OS1); a second resume traps before it reads them
-    (when (and (.-one dk) (not ControlKeepUsed))
-      (set! (.-top dk) nil)
-      (set! (.-p dk) nil))
     (when (!= w0 (.-w pm))
       (set! w (rebaseW (.-w dk) (.-w pm) w0)))
     (when (!= h0 (.-h pm))
       (set! h (rebaseH (.-h dk) (.-h pm) h0)))
+    (releaseUsed dk)
+    (when ControlLeakWord
+      (set! leakWords (append leakWords 0)))
     (return (.Apply m (addr (lit scm/Cont :K top :W w :H h)) vals))))
+
+(go/var ^{:tag bool :doc "ControlLeakWord keeps one word a heap resume (an int appended to leakWords), for the negative control
+of managed-sample's retention threshold (queue 779, L5: a one-pointer-a-resume leak must fail the flat rows).\n"}
+  ControlLeakWord)
+
+(go/var ^{:tag (slice int) :doc "leakWords is ControlLeakWord's words.\n"} leakWords)
+
+(go/func releaseUsed "releaseUsed lets a used :one continuation's frames, wind list and handler stack go once its resume has read
+them: its prompt's frame links on to the frames that resumed it, which hold the continuation before it, and so on back (a
+generator's every resume kept, 704-4, CR7-OS1); its winds' thunks and handlers are closures over the resumer's frames, so the
+same chain runs through them (queue 779, H2). A second resume traps before it reads any.\n"
+  [^{:tag (* DCont)} dk]
+  (when (and (.-one dk) (not ControlKeepUsed))
+    (set! (.-top dk) nil)
+    (set! (.-p dk) nil)
+    (set! (.-w dk) nil)
+    (set! (.-h dk) nil)
+    (set! (.-pw dk) nil)
+    (set! (.-ph dk) nil)))
 
 (go/func resumeArgs "resumeArgs is dc.resume c's continuation and the values it sends (a :one continuation's use counted).\n"
   [^{:tag (* scm/Env)} f ^{:tag (* opc)} c] :results [^{:tag (* DCont)} dk ^{:tag (slice any)} vals]
@@ -309,6 +347,10 @@ the machine's reinstate winds from the current list to that one (only the differ
     (when (.-one k)
       (when (.-used k)
         (trap "a one-shot continuation resumed twice"))
+      ;; si's refused class (§19.3): the callback's Go frames are gone (the heap frames would return into its stale
+      ;; barrier, the coroutines keep a Go stack the compiled route would not), so both routes refuse it (queue 748)
+      (when (and (.-cross k) (not ControlCrossOK))
+        (trap "a one-shot continuation captured inside a Go primitive's callback (si's refused class)"))
       (set! (.-used k) true))
     (let [n (len (.-args c))]
       (for [j 1] (< j n) (inc! j)
@@ -470,7 +512,8 @@ returns it, or what the machine's Apply gives after a call's transfer.\n"
             (.PushK m resumeCall f c nil))
           (let [top (.Frames m)
                 p (findPrompt top (.-s c))]
-            (aset (.-V f) (.-n2 c) (addr (lit DCont :top top :p p :w (.-W m) :h (.-H m) :one (== (.-n c) 1))))
+            (aset (.-V f) (.-n2 c) (addr (lit DCont :top top :p p :w (.-W m) :h (.-H m) :one (== (.-n c) 1)
+                                              :cross (and (== (.-n c) 1) (crossesCallback top p)))))
             (when [pm (assert (* promptMark) (.-A p))] (!= (.-co pm) nil)
               (aset (.-V f) (.-n2 c) (coroCapture m top p (== (.-n c) 1))))
             (return (run m f (aget (.-regs c) 0) 0))))

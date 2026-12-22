@@ -11,10 +11,15 @@
 //
 // For managed-sample's rows and their negative controls (queue 735, CR7-OS3 (b)): MANAGEDRUN_MEASURE=1 defines the primitive
 // probe-measure (tools/oneshot/gen-core.py's units) and redefines watchdog (tools/oneshot/gen.sps's measure, as the probe does),
-// each writing the live Go heap after two collections to stderr as one line "M heap=... stack=... goroutines=...";
+// each writing the live Go heap after two collections to stderr as one line "M heap=... stack=... goroutines=... workers=..."
+// (the coroutine workers made so far);
 // MANAGEDRUN_CONTROL names one control's switch: force-overwrite (§19.5's rule broken), keep-used (a used :one continuation keeps
-// its frames: the heap route's retention of 704-4, before 711), no-pool (a new coroutine a prompt) or pool-share (a pooled
-// worker's next region given the last region's coroutine).
+// its frames: the heap route's retention of 704-4, before 711), no-pool (a new coroutine a prompt), pool-share (a pooled
+// worker's next region given the last region's coroutine), and queue 748's: drop-winds (a coroutine left by a panic leaves the
+// resumer's wind list: its afters skipped), cross-ok (a :one continuation captured in a Go primitive's callback resumed) or
+// kill-stop (a killed coroutine's worker stopped, the coroutines an abort passed through left suspended); and queue 779's
+// leak-word (one word kept a heap resume: the retention rows' threshold must see it) and wind-up (si's wind exit restoring the
+// list its entry recorded: a resumed copy's exit restores a stale one).
 package main
 
 import (
@@ -35,7 +40,8 @@ func measure(a []any) any {
 	runtime.GC()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	fmt.Fprintf(os.Stderr, "M heap=%d stack=%d goroutines=%d\n", ms.HeapAlloc, ms.StackInuse, runtime.NumGoroutine())
+	fmt.Fprintf(os.Stderr, "M heap=%d stack=%d goroutines=%d workers=%d\n", ms.HeapAlloc, ms.StackInuse, runtime.NumGoroutine(),
+		coremanaged.WorkersMade)
 	return scm.Unspec
 }
 
@@ -90,6 +96,16 @@ func main() {
 		coremanaged.ControlNoPool = true
 	case "pool-share":
 		coremanaged.ControlPoolShare = true
+	case "drop-winds":
+		coremanaged.ControlDropWinds = true
+	case "cross-ok":
+		coremanaged.ControlCrossOK = true
+	case "kill-stop":
+		coremanaged.ControlKillStop = true
+	case "leak-word":
+		coremanaged.ControlLeakWord = true
+	case "wind-up":
+		scm.ControlWindUp = true
 	default:
 		fmt.Fprintf(os.Stderr, "managedrun: internal: MANAGEDRUN_CONTROL %s\n", c)
 		os.Exit(70)
