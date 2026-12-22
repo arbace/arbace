@@ -55,3 +55,7 @@ def py_count():
     r = hs_plus(c, 3)
     drop_counter(c)
     return r
+
+
+def py_lent(c):
+    return hs_plus(c, 5)

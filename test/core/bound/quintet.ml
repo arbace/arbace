@@ -77,6 +77,7 @@ let () = register "ml_count" (fun () ->
   let _ = hs_plus c 2 in
   let r = hs_plus c 3 in
   drop_counter c; r)
+let () = register "ml_lent" (fun c -> hs_plus c 5)
 type holder = { f : int -> int }
 let () = register "ml_hold" (fun f -> { f })
 let () = register "ml_held" (fun h x -> h.f x)

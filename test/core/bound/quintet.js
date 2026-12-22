@@ -21,6 +21,7 @@ function js_via(v) {
 function js_new(n) { return { n }; }
 function js_plus(p, k) { return p.n += k; }
 function js_free(p) { scm_show("pad freed"); p.n = -1; }
+function js_lent(c) { return hs_plus(c, 5); }
 function js_count() {
   const c = hs_new(30); hs_plus(c, 2); const r = hs_plus(c, 3); drop_counter(c); return r;
 }

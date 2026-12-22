@@ -54,6 +54,8 @@
        ((primitive hs_plus) c 2)
        ((lambda (r) ((primitive drop_counter) c) r) ((primitive hs_plus) c 3)))
      ((primitive hs_new) 10))))
+(define scm_lent (lambda (c) ((primitive hs_plus) c 5)))
+(define scm_lent_gc (lambda (c) ((primitive hs_collect)) ((primitive hs_plus) c 5)))
 ;; a pair of Scheme's lent to Haskell, whose callback keeps it, adds 1 and throws: the error caught here, the pair's count back
 (define scm_lend
   (lambda ()

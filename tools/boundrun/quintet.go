@@ -287,6 +287,8 @@ func (q *quintet) controls() bool {
 	}
 	code, _, other := exitOf("hs_exit_via", 7)
 	row("exit-through-hs", code == 7, fmt.Sprintf("OCaml's exit 7 under a handler of every exception: the exit's code %d (%v)", code, other))
+	v, _ := q.callHs("hs_asynchronous")
+	row("end-asynchronous", v != nil && q.hs.Lift("boundrun", s64, v) == any(int64(1)), fmt.Sprintf("that end in Haskell's handler, an asynchronous exception (1), an error (0): %v", q.hs.Lift("boundrun", s64, v)))
 	code, _, other = exitOf("hs_exit_twice", 7)
 	row("first-end", code == 7, fmt.Sprintf("OCaml's exit 7, then its exit 8 from the handler that caught it: the exit's code %d (%v)", code, other))
 	code, _, other = exitOf("hs_exit_then_call", 7)
@@ -305,9 +307,24 @@ func (q *quintet) controls() bool {
 	r := caught(func() { q.hs.Lift("boundrun", s64, &hs.Thunk{L: &hs.Lambda{Name: "a control's"}}) })
 	_, internal := r.(*corebound.Internal)
 	row("not-forced", internal, fmt.Sprintf("a value not evaluated given to a lift: %v", r))
-	// what another world holds and lets go
+	// what another world holds and lets go: a resource of Haskell's by its object, a function by its reference
+	q.callHs("hs_new", 1) // the export's own root, before the count
+	live := q.m.HeldLive()
+	func() {
+		c, _ := q.callHs("hs_new", 1)
+		h, isHeld := c.(*hs.Held)
+		row("resource-held", isHeld && h.Res == "counter" && q.m.HeldLive() == live+1, fmt.Sprintf("a counter given out as a %T: one held value more", c))
+	}()
 	q.callHs("hs_make", 1) // the export's own root, before the count
 	before := q.m.HeldLive()
+	// a resource's end must be a function of the resource alone, giving nothing: hs_plus as the counter's is refused
+	c, _ := q.callHs("hs_new", 1)
+	r = caught(func() {
+		e := d.j.Enter("bound.import drop_counter", q.py, q.hs)
+		defer d.j.Leave(e)
+		q.hs.Call(e, q.hs.Named("boundrun", "hs_plus"), []any{c})
+	})
+	row("end-type", r != nil && strings.Contains(fmt.Sprint(r), "end of counter is a (fn [(borrow \"counter\") s64] [s64])"), fmt.Sprintf("hs_plus as the counter's end: %v", r))
 	func() {
 		f, _ := q.callHs("hs_make", 1)
 		held := q.hs.Lift("boundrun", &corebound.Itype{K: "fn", Text: "(fn [s64] [s64])", A: []*corebound.Itype{s64}, R: []*corebound.Itype{s64}}, f)

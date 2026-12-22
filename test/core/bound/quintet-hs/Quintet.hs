@@ -221,6 +221,21 @@ drop_slate = imported drop_slate#
 foreign import prim "bound.py_count" py_count# :: Prim
 py_count :: IO Int
 py_count = imported py_count#
+foreign import prim "bound.scm_lent" scm_lent# :: Prim
+scm_lent :: Lend "counter" -> IO Int
+scm_lent = imported scm_lent#
+foreign import prim "bound.scm_lent_gc" scm_lent_gc# :: Prim
+scm_lent_gc :: Lend "counter" -> IO Int
+scm_lent_gc = imported scm_lent_gc#
+foreign import prim "bound.ml_lent" ml_lent# :: Prim
+ml_lent :: Lend "counter" -> IO Int
+ml_lent = imported ml_lent#
+foreign import prim "bound.js_lent" js_lent# :: Prim
+js_lent :: Lend "counter" -> IO Int
+js_lent = imported js_lent#
+foreign import prim "bound.py_lent" py_lent# :: Prim
+py_lent :: Lend "counter" -> IO Int
+py_lent = imported py_lent#
 foreign import prim "bound.c_twice" c_twice# :: Prim
 c_twice :: Int -> IO Int
 c_twice = imported c_twice#
@@ -254,6 +269,7 @@ hs_inc = exported ((\x -> if x < 0 then throwIO (userError ("negative " ++ show 
 hs_narrow = exported ((\x -> pure (x + x)) :: Int8 -> IO Int8)
 hs_turn = exported turn
 hs_lazy = exported ((\n -> pure [n, n + 1, error "the third"]) :: Int -> IO [Int])
+hs_collect = exported (do { performGC; yield } :: IO ())
 hs_apply = exported (id :: (Int -> IO Int) -> Int -> IO Int)
 hs_map = exported (mapM :: (Int -> IO Int) -> [Int] -> IO [Int])
 hs_rethrow = exported ((\f -> f 0 `catch` (\e -> throwIO (e :: ForeignError))) :: (Int -> IO Int) -> IO Int)
@@ -313,6 +329,14 @@ rows = do
   row (do { h <- js_new 1; a <- js_plus (borrow h) 2; drop_pad h; pure a })
   row (do { h <- py_new 1; a <- py_plus (borrow h) 2; drop_slate h; pure a })
   mapM_ row [scm_count, ml_count, js_count, py_count]
+  -- a counter lent to each for one call, which adds 5 to it: the object is Haskell's all along
+  row (mapM (\f -> do { r <- newIORef 1; a <- f (Lend r); b <- readIORef r; pure (a, b) }) [scm_lent, ml_lent, js_lent, py_lent])
+  -- a lent object nothing of Haskell's holds any more, through a collection inside the call: not finalized before its return
+  gone <- newIORef False
+  row (do { r <- newIORef 1; _ <- mkWeakIORef r (writeIORef gone True); a <- scm_lent_gc (Lend r); g <- readIORef gone; pure (a, g) })
+  performGC
+  yield
+  row (readIORef gone)
   -- integers
   row (ml_succ 41)
   row (ml_succ (2 ^ (62 :: Int)))
@@ -439,4 +463,10 @@ ticks = unsafePerformIO (newIORef 0)
 {-# NOINLINE ticks #-}
 
 ignore :: SomeException -> IO Int
-ignore _ = pure 0
+ignore e = 0 <$ writeIORef asynchronous (maybe 0 (\(SomeAsyncException _) -> 1) (fromException e))
+
+-- whether the last exception ignored was an asynchronous one, which a handler of errors passes by
+hs_asynchronous = exported (readIORef asynchronous :: IO Int)
+asynchronous :: IORef Int
+asynchronous = unsafePerformIO (newIORef 2)
+{-# NOINLINE asynchronous #-}
