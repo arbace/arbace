@@ -1001,3 +1001,13 @@ spec-fix-1222 (a97e60b85): of 23 places where the plan's audit found a document 
 
 Two landings of today had changed a dialect's definitions with its version unchanged, so `bin/core-kernel enc dialects` failed on main: flat by C's atomics (56826617d, the entry of 15:01) and scf by the cleanup scope of the kernel slices (967ecb54f). flat is 5 and scf 12 now
 (test/core/dialects.edn), and the check passes. Keys that hold a dialect's version move; every record over them is owed at the final head already. The local landing script runs the check from now on. The first was found by the author of cr8-types-1222, the second by running the check.
+
+## 2026-12-22 16:57 UTC: cr12-regs2-1222 and rt-controls-1222 land
+
+cr12-regs2-1222 (bdb252b2e; doc/core/BACKEND-PILOT.md §32): the register allocator's second step, still switched off by default (by the user's word it becomes the default when the whole native sample passes at the final head): slow paths out of line, a compare joined to its branch, windows for writable slabs.
+On arm64 hardware the benchmark binary-trees went from 7,010 to 670 ms, 46 rows passed and 800 random programs gave the same results two ways. The non-author review found no wrong result on amd64 (239 new random programs, 948 runs; windows under threads, signals and longjmp) and three small gaps in the checks, closed: the registers' check now follows the leaf register, and
+two rules have tests that see them broken. One case the check cannot see is written down in §32. The slice also cures the templates' check, which failed on main for both processors since cr12-exe2-1222: an executable's own instruction forms are enumerated apart from the loader's, whose list did not grow. On the merged tree
+that check gives 4 judged, 0 failed, for each processor. core-native-sample and core-native-decode name bin/lib/core/regs among their inputs now. Owed at the final head: native-sample whole on both processors, off and loop. Merged later: the cure of arm64's float slots (mlir-native-1222).
+
+rt-controls-1222 (9232c112f): three negative controls of C's print round trip paired files of two corpora while each part of the step runs one, so they never judged anything. They judge now, each found on stage 0; two of them change the reference's own text by a stated edit, because their corpus has no honest partner. rotation-controls-test fails on a
+C control that no part can judge. One C++ control is paired again (not run). Not cured: C's :gcc-digest control and C++'s no-elide2-vs-io, which no step judges. Found by the review of the crops' steps (fail-open-1222).
