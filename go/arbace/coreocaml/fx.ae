@@ -20,7 +20,9 @@
 (go/var ^{:tag bool :doc "fibersCore runs the effects on the core's fibers (CORE_OCAML_FIBERS=core).\n"} fibersCore)
 
 (go/var ^{:tag string :doc "fxControl is a negative control of the o24 judge (CORE_OCAML_FX_CONTROL): \"one-shot\" lets a continuation be
-resumed twice (the take does not empty it, a stack whose region ended is not refused), \"unhandled\" lets a perform with no
+resumed twice (the take does not empty it; a stack whose region ended is still refused, so only a fiber waiting at a later perform
+is resumed wrongly: o24's stale case), \"perform-call\" applies perform as runstack's kind (effectCall: no event's slot, the review's
+F2), \"callstack-stop\" stops Printexc.get_callstack's walk at a core's fiber (oi.TwinCallstackStop, F1), \"unhandled\" lets a perform with no
 handler return unit, \"callback\" leaves the core's fiber visible in a callback from C (oi.TwinCallbackKeep), \"mixed\" lets a run
 not on the evaluator alone through (fibersAlone).\n"} fxControl)
 
@@ -155,7 +157,7 @@ fiber], oi's shape), Effect.Unhandled where no prompt is.\n" ^Value [^{:tag (* o
 (go/func resume "resume is %resume: the continuation's frames reinstated under its stack's prompt (dc.resume), f arg applied at the
 capture's site; a stack already taken is Continuation_already_resumed.\n" ^Value [^{:tag (* oi/Thread)} th ^Value s ^Value f ^Value arg]
   (let [(values fb ok) (assert (* fiber) s)]
-    (when (or (not ok) (and (== (.-w fb) nil) (!= fxControl "one-shot")))
+    (when (or (not ok) (== (.-w fb) nil))
       (oi/RaiseNamed "Effect.Continuation_already_resumed" nil))
     (set! (.-parent fb) th)
     (set! (values (.-f fb) (.-arg fb)) (values f arg))
@@ -195,20 +197,35 @@ its perform.\n" ^Value [^{:tag (* oi/Thread)} th ^Value eff ^Value k]
                                       (set! (values (.-hval fb) (.-hexn fb) (.-heff fb)) (values (aget a 1) (aget a 2) (aget a 3))))
                                     s)))])
 
-(go/func fxFn "fxFn is the core's native closure for an effects' primitive or external when CORE_OCAML_FIBERS=core (nil else, and for any
-other name): runstack, resume, reperform and perform, caml_alloc_stack, the continuation's takes and its callstack.\n" ^Value [^string name]
+(go/func fxFn "fxFn is the core's native closure for an effects' primitive applied as oi's compiler applies it (applyFn: a tail call in
+tail position, no event's slot) when CORE_OCAML_FIBERS=core (nil else, and for any other name): runstack, resume, reperform (oi.EffectFn's).
+" ^Value [^string name]
   (when (not fibersCore)
     (return nil))
   (switch name
     (case ["runstack"] (return runstackFn))
     (case ["resume"] (return resumeFn))
     (case ["reperform"] (return reperformFn))
-    (case ["perform"] (return performFn))
-    (case ["caml_alloc_stack"] (return allocStackFn))
-    (case ["caml_continuation_use_noexc"] (return contUseFn))
-    (case ["caml_continuation_use_and_update_handler_noexc"] (return contUpdateFn))
-    (case ["caml_get_continuation_callstack"] (return callstackFn)))
+    (case ["perform"]
+      (when (== fxControl "perform-call")
+        (return performFn))))
   nil)
+
+(go/func fxOp "fxOp is the core's implementation of perform and the effects' externals when CORE_OCAML_FIBERS=core (nil else, and for any
+other name), a primitive as oi's compiler has it (its event's slot in flight while it runs: a continuation's callstack and
+Effect.Unhandled's backtrace keep the perform's frame): perform, caml_alloc_stack, the continuation's takes and its callstack.
+" ^oi/Op [^string name]
+  (when (not fibersCore)
+    (return nil))
+  (let [^Value fx nil]
+    (switch name
+      (case ["perform"] (return (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (perform th (aget a 0)))))
+      (case ["caml_alloc_stack"] (set! fx allocStackFn))
+      (case ["caml_continuation_use_noexc"] (set! fx contUseFn))
+      (case ["caml_continuation_use_and_update_handler_noexc"] (set! fx contUpdateFn))
+      (case ["caml_get_continuation_callstack"] (set! fx callstackFn))
+      (default (return nil)))
+    (fn ^Value [^{:tag (* oi/Thread)} th ^{:tag (slice Value)} a] (.CallExact th fx a))))
 
 (go/func fxFibers "fxFibers is a continuation's fibers, the innermost first: those of the continuation fb reperformed (inner), then fb
 (oi's contFibers).\n" ^{:tag (slice (* fiber))} [^{:tag (* fiber)} fb]

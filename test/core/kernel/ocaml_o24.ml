@@ -7,6 +7,8 @@
      tight    perform and continue in a tight loop: one deep handler, continue in tail position
      disc     N handlers each entered, performed to and discontinued with an exception the body catches
      twice    N continuations each resumed twice: the second Continuation_already_resumed
+     stale    N bodies of two performs: the first continuation resumed again while its fiber waits at the second perform
+              (Continuation_already_resumed, the take's own rule), then the second resumed (the review's probe_stale)
      unhandled N effects performed with no handler (Effect.Unhandled), then N through a handler that does not match
      live     N generators each suspended at once, all alive together, then each resumed to its end *)
 open Effect
@@ -91,6 +93,22 @@ let twice n =
   done;
   Printf.sprintf "%d resumed once, %d already resumed" !ok !already
 
+let stale n =
+  let already = ref 0 and sum = ref 0 and body = ref "" in
+  for _ = 1 to n do
+    let saved = ref [] in
+    ignore (try_with (fun () -> let x = perform Ask in let y = perform Ask in body := Printf.sprintf "%d %d" x y; x + y) ()
+        { effc = fun (type a) (e : a Effect.t) -> match e with
+            | Ask -> Some (fun (k : (a, _) continuation) -> saved := Obj.magic k :: !saved;
+                            if List.length !saved = 1 then continue k 1 else -1)
+            | _ -> None });
+    let k1 : (int, int) continuation = List.nth !saved 1 in
+    (try ignore (continue k1 10) with Effect.Continuation_already_resumed -> incr already);
+    let k2 : (int, int) continuation = List.hd !saved in
+    (try sum := !sum + continue k2 20 with Effect.Continuation_already_resumed -> ())
+  done;
+  Printf.sprintf "%d, body %s, k1 %d already resumed, k2's sum %d" n !body !already !sum
+
 let unhandled n =
   let top = ref 0 and through = ref 0 in
   for _ = 1 to n do
@@ -121,9 +139,9 @@ let live n =
   Printf.sprintf "%d live, sums %d %d %d" n first second third
 
 let cases = [ "gen", gen; "deep", deep; "shallow", shallow; "tight", tight; "disc", disc; "twice", twice;
-              "unhandled", unhandled; "live", live ]
+              "stale", stale; "unhandled", unhandled; "live", live ]
 
-let sample = [ "gen", 1000; "deep", 100; "shallow", 1000; "tight", 1000; "disc", 100; "twice", 100; "unhandled", 100;
+let sample = [ "gen", 1000; "deep", 100; "shallow", 1000; "tight", 1000; "disc", 100; "twice", 100; "stale", 100; "unhandled", 100;
                "live", 100 ]
 
 let () =
