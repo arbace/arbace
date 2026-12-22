@@ -568,13 +568,18 @@ corpus_base() { # ID -> the base directory and the arguments of corpus.py
 }
 
 # --only-list FILE (queue 201, PY10's R1): a partial run, the files of FILE (CORPUS/NAME a line) of each corpus; only_filter
-# keeps a corpus's listed files in its list (none: the corpus is not run)
 ONLY=""
+# keeps a corpus's listed files in its list (none: the corpus is not run, status 1). fail-open-3-1222: a listed name of the
+# corpus its list lacks (a file gone or renamed, a stale subset) was dropped unsaid; each is a `FAILED ID/NAME` line, status 2
 only_filter() { # LIST ID
   [ -n "$ONLY" ] || return 0
-  local t="$1.all"; mv "$1" "$t"
+  local t="$1.all" stray; mv "$1" "$t"
   grep -v '^#' "$ONLY" | sed -n "s|^$2/||p" | LC_ALL=C sort -u > "$1.names"
   grep -Fxf "$1.names" "$t" > "$1" || true
+  stray=$(grep -vxFf "$t" "$1.names" || true)
+  if [ -n "$stray" ]; then
+    echo "FAIL --only-list: $(printf '%s\n' "$stray" | wc -l) names of $2 not in its list"; printf '%s\n' "$stray" | sed "s|^|FAILED $2/|"; return 2
+  fi
   [ -s "$1" ]
 }
 
@@ -661,7 +666,7 @@ roundtrip_one() {
   rm -rf "$d"; mkdir -p "$d"
   STAGES="$d/stages.txt"; : > "$STAGES"
   pyrec_list "$base" "${args[@]}" > "$d/list"
-  only_filter "$d/list" "$id" || { echo "roundtrip $id: no file of --only-list"; return 0; }
+  only_filter "$d/list" "$id" || { [ $? = 2 ] && return 1; echo "roundtrip $id: no file of --only-list"; return 0; }
   # the originals' dumps (queue 240): in records mode the native reader's (REPR_PYTHON_RT_ORIG=native, the default there: the
   # round trip is each file's own verdict, level 1 the native reader's forms of the original against its forms of the print,
   # level 4 the print's bytes against the original's; no record consumed, the reader's conformance being parse-check's), else
@@ -870,7 +875,7 @@ lex_one() { # ID BASE LIST
   local id=$1 base=$2 list=$3 d="$LEX/$1" rc=0 mode
   mode=$(lex_ref_mode) || exit 2
   rm -rf "$d/ref" "$d/out"; mkdir -p "$d"
-  if [ -n "$ONLY" ]; then cp "$list" "$d/list.only"; list="$d/list.only"; only_filter "$list" "$id" || { echo "lex-check $id: no file of --only-list"; return 0; }; fi
+  if [ -n "$ONLY" ]; then cp "$list" "$d/list.only"; list="$d/list.only"; only_filter "$list" "$id" || { [ $? = 2 ] && return 1; echo "lex-check $id: no file of --only-list"; return 0; }; fi
   echo "lex-check $id: the reference: $([ "$mode" = own ] && echo "CPython's C tokenizer on Arbace's C (own)" || echo "CPython's tokens ($PYREC_MODE)")"
   if [ "$mode" = own ]; then
     own_tokdump "$base" "$list" "$d/ref" || { echo "lex-check $id: FAILED: no reference (the C tokenizer's harness, above)"; return 1; }
@@ -1002,7 +1007,7 @@ parse_one() { # ID BASE LIST
   local id=$1 base=$2 list=$3 d="$PARSE/$1" rc=0 mode
   mode=$(parse_ref_mode) || exit 2
   rm -rf "$d/ref" "$d/out"; mkdir -p "$d"
-  if [ -n "$ONLY" ]; then cp "$list" "$d/list.only"; list="$d/list.only"; only_filter "$list" "$id" || { echo "parse-check $id: no file of --only-list"; return 0; }; fi
+  if [ -n "$ONLY" ]; then cp "$list" "$d/list.only"; list="$d/list.only"; only_filter "$list" "$id" || { [ $? = 2 ] && return 1; echo "parse-check $id: no file of --only-list"; return 0; }; fi
   echo "parse-check $id: the reference: $([ "$mode" = own ] && echo "CPython's parser on Arbace's C (own)" || echo "CPython's trees ($PYREC_MODE)")"
   if [ "$mode" = own ]; then
     own_treedump "$base" "$list" "$d/ref" || { echo "parse-check $id: FAILED: no reference (the C parser's harness, above)"; return 1; }
@@ -1157,8 +1162,10 @@ cmd_records() {
   local rp="$root/bin/repr-python" pyi="$root/bin/pyi" o=() t0=$SECONDS
   # record: every verb stages into one directory, packed once at the end (a corpus's pack made once, not once a verb)
   if [ "$mode" = record ]; then export PYREC_STAGE="$WORK/records-stage.$$" PYREC_DEFER_FLUSH=1; rm -rf "$PYREC_STAGE"; fi
+  # fail-open-3-1222: a verb's non-zero exit counted only when its log held one of the markers below; any non-zero exit counts
   run() { echo "== records $mode: $*"; REPR_PYTHON_ORACLE=$mode "$@" > "$WORK/records-$mode.log" 2>&1 || {
-            grep -q '^pyrec\|^UNRECORDED\|^STALE\|^REFUSED\|FAILED' "$WORK/records-$mode.log" && rc=1; true; }
+            rc=1; grep -q '^pyrec\|^UNRECORDED\|^STALE\|^REFUSED\|FAILED' "$WORK/records-$mode.log" \
+              || echo "FAIL records $mode: $* exited non-zero ($(grep -v '^\s*$' "$WORK/records-$mode.log" | tail -1 | head -c 200))"; true; }
           grep '^verify\|^oracle: packed\|^pyrec\|UNRECORDED\|STALE\|REFUSED' "$WORK/records-$mode.log" || true; }
   for id in "${ids[@]}"; do
     o=()

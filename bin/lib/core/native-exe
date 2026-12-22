@@ -33,6 +33,11 @@ rm -rf "${w:?}"; mkdir -p "$w"
 row() { n=$((n + 1)); if [ "$1" = ok ]; then echo "   ok   $2"; else echo "   FAIL $2"; bad=$((bad + 1)); fi; }
 # exe_run EXE OUT ARG...: the status (a signal's as the shell's 128 + N), the output in OUT; no core file, no standard input
 exe_run() { local e=$1 o=$2; shift 2; ( ulimit -c 0; timeout 60 "$e" "$@" > "$o" 2> /dev/null < /dev/null ) 2> /dev/null; }
+# exe_end CMD...: how CMD ended within 60 s: its status, or "timeout" by timeout's own line, not by 124, which a program may end with
+exe_end() {
+  local st; ( ulimit -c 0; timeout -v 60 "$@" < /dev/null > /dev/null 2> "$w/end.err" ) 2> /dev/null; st=$?
+  if [ $st = 124 ] && grep -q '^timeout: sending signal' "$w/end.err"; then echo timeout; else echo $st; fi
+}
 # part GOT WANT: the first line of WANT that GOT lacks or changes, by its tag
 part() { diff "$1" "$2" | sed -n 's/^> \([^ ]*\).*/\1/p' | head -1; }
 
@@ -148,8 +153,10 @@ stacks map-keep - mapped:
 ROWS
 exe_tool build "$d/exe/ops.core" "$w/arena-once" --mutant arena-once > "$w/arena-once.log"; lim 1048576 "$w/arena-once"; st=$?
 if [ "$st" = 127 ]; then row ok "mutant arena-once: caught in 1 GiB of address space"; else row bad "mutant arena-once: status $st in 1 GiB of address space"; fi
-exe_tool build "$d/exe/atomloop.nodes" "$w/atom-clobber" --regs loop --mutant atom-clobber > "$w/atom-clobber.log"; exe_run "$w/atom-clobber" "$w/atom-clobber.out"; st=$?
-if [ -e "$w/atom-clobber" ] && [ "$st" != 42 ]; then row ok "mutant atom-clobber: caught, status $st"; else row bad "mutant atom-clobber: status $st"; fi
+st=$(exe_end bash -c 'exit 124'); if [ "$st" = 124 ]; then row ok "a program's own status 124 is no timeout"; else row bad "a program's own status 124 taken for $st"; fi
+exe_tool build "$d/exe/atomloop.nodes" "$w/atom-clobber" --regs loop --mutant atom-clobber > "$w/atom-clobber.log"; st=$(exe_end "$w/atom-clobber")
+# its end reached with a wrong sum: 0 to 41, the parts of 42 that are right; a signal, a refusal or a timeout is another fault
+if [ "$st" != timeout ] && [ "$st" -lt 42 ]; then row ok "mutant atom-clobber: caught, its sums wrong (status $st)"; else row bad "mutant atom-clobber: status $st"; fi
 fi
 
 # arm64's (§29.5): the same programs, built here and run on a64i (its own machine, no arm64 host), against the same outputs but
@@ -192,7 +199,7 @@ exe/atomloop.nodes exe/atomloop.out 42 - --regs loop
 ROWS
 b=$w/atom-clobber.a64; exe_tool build "$d/exe/atomloop.nodes" "$b" --isa arm64 --regs loop --mutant atom-clobber > "$b.log"
 # shellcheck disable=SC2086
-( ulimit -c 0; timeout 60 $a64 "$b" < /dev/null > /dev/null 2>&1 ) 2> /dev/null; st=$?
-if [ -e "$b" ] && [ "$st" != 42 ]; then row ok "arm64 mutant atom-clobber: caught, status $st"; else row bad "arm64 mutant atom-clobber: status $st"; fi
+st=$(exe_end $a64 "$b")
+if [ -e "$b" ] && [ "$st" = timeout ]; then row ok "arm64 mutant atom-clobber: caught, its loop never ends (timeout)"; else row bad "arm64 mutant atom-clobber: status $st"; fi
 echo "core.kernel native-exe-sample: $n rows, $bad failed ($w)"
 [ "$bad" = 0 ]

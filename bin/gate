@@ -598,6 +598,9 @@ gate_keep_env() {
   case $1 in
     ARBACE_GOROOT|ARBACE_HEAVY_LOCK|ARBACE_HEAVY_HELD|ARBACE_GATE_STORE|ARBACE_GATE_EXES|ARBACE_GATE_KEEP|ARBACE_GATE_KEEP_DAYS) return 0 ;;
     ARBACE_GOCACHE_KEEP_MIN) return 0 ;;
+    # review dh4-1220's L2: how the build's first build is had (bin/arbace-go: cache, fresh or off), a build made from scratch on
+    # request (fresh, off) where the gate builds (never what passes: the same executable, SA144 and DH4)
+    ARBACE_FIRST_BUILD) return 0 ;;
     # re-review 020, finding 2: how long stage0_choose's bin/seed --link waits for the main checkout's stage 0 build
     ARBACE_SEED_LINK_WAIT) return 0 ;;
     # queue 839: the main checkout's stage 0 directory as --plan's fallback host sees it (gate_plan_host; its control)
@@ -670,7 +673,7 @@ gate_scrub_env() {
   for v in $(compgen -e); do
     gate_keep_env "$v" && continue
     case $v in
-      ARBACE_*|GATE_*|J2G_*|REPR_*|JAVA_CHECK_*|CLOJURE_TESTS_*|GOI_*|FROZEN_*|JAVAC_*|BOX_*|HEAVY_LOCK_*|JRT_*|GOCMP_*|NETHTTP_*|GOWHIM_*|TAMAGO_*|ORACLE_*|REAP_*|SMOKE_*|SURFACE*|GOFLAGS|GOROOT|GOOS|GOARCH|GOMEMLIMIT)
+      ARBACE_*|GATE_*|J2G_*|REPR_*|JAVA_CHECK_*|CLOJURE_TESTS_*|GOI_*|FROZEN_*|JAVAC_*|BOX_*|HEAVY_LOCK_*|JRT_*|GOCMP_*|NETHTTP_*|GOWHIM_*|TAMAGO_*|ORACLE_*|REAP_*|SMOKE_*|SURFACE*|CI_AOT_ROUTE|CI_AOT_LIB_OFF|CI_NO_MUSL|CI_SUBSET|CORE_KERNEL_REGS|CORE_KERNEL_UNITS|CORE_KERNEL_CSTRUCT_UNITS|CORE_KERNEL_SKIPS|GOFLAGS|GOROOT|GOOS|GOARCH|GOMEMLIMIT)
         unset "$v"; dropped+=("$v") ;;
     esac
   done
@@ -1104,13 +1107,32 @@ gate_plan_host() {
   return 1
 }
 
+# clean_cold_compare NEW KEPT DIFF: the cold comparison (DH4, review dh4-1220's H1; doc/go/BUILD.md, "The first build by its
+# key"), of the clean run's gate build NEW with the shared store's KEPT at the same gate key (KEY20 directories): the clone's
+# store starts empty, so NEW's namespaces were compiled on a first build made from scratch, while KEPT's first build may have
+# come from the store. Their compiled namespaces (amd64/aot: c2j's output, no path or time in it) must be the same; a
+# difference (written to DIFF) is a first build reused where its key missed an input. Status 1 then; 0 when equal or when the
+# two are not gate builds with compiled namespaces
+clean_cold_compare() {
+  local b; b=$(basename "$1")
+  [[ $b =~ ^[0-9a-f]{20}$ ]] && [ -d "$1/amd64/aot" ] && [ -d "$2/amd64/aot" ] || return 0
+  if diff -rq "$1/amd64/aot" "$2/amd64/aot" > "$3" 2>&1; then
+    echo "   the cold comparison: $b's compiled namespaces (amd64/aot) as the kept build's"
+  else
+    echo "== gate --clean: the cold comparison FAILED: $b's amd64/aot differs from the kept build's at the same key ($3; the clone kept)."
+    echo "   A first build was reused where its key missed an input: remove $2 and the first builds beside it, and report it"
+    return 1
+  fi
+}
+
 # clean_launch: bin/gate [--full] --clean in the invoking checkout. A fresh `git clone --shared` of HEAD's
 # commit in .tmp/gate-clean/SHA, its own empty .tmp/ and target/ and GOCACHE, the environment's Arbace
 # and gate variables dropped but the caller's lock options (ARBACE_HEAVY_LOCK, GATE_HEAVY_CMD,
 # ARBACE_HEAVY_HELD), GATE_TEST_JOBS, ARBACE_GOROOT and JDK; the clone's own bin/gate run in it with
 # GATE_CLEAN_INNER=1 (below); then its record copied to test/gate/clean-TAG.edn, its logs to
 # .tmp/gate-clean/SHA.logs/, its passes (marked :clean) into the store and its executables' directories
-# into ARBACE_GATE_EXES where absent (GATE_CLEAN_PUBLISH=0: not), and the clone removed (on a failure
+# into ARBACE_GATE_EXES where absent (GATE_CLEAN_PUBLISH=0: not; a gate build already there compared with the clone's,
+# clean_cold_compare: a difference fails the run), and the clone removed (on a failure
 # kept, its Go cache removed; GATE_CLEAN_KEEP=1: kept)
 # publish_passes FROM TO: the clean run's passes (FROM/NAME/KEY.{edn,log,inputs,out}) into the store TO:
 # a pass TO holds already and that reads (pass_reads, its log's digest too: GTS95 (b)) is kept; one absent, empty or cut (GT7's rerun 4:
@@ -1255,7 +1277,9 @@ clean_launch() {
     if [ "$st" = 0 ]; then
       for e in "$dir/.tmp/gate-exe"/*; do
         [ -d "$e" ] || continue
-        if [ -e "$exes_to/$(basename "$e")" ]; then echo "   the executables $(basename "$e") kept in $exes_to (there already)"
+        if [ -e "$exes_to/$(basename "$e")" ]; then
+          echo "   the executables $(basename "$e") kept in $exes_to (there already)"
+          clean_cold_compare "$e" "$exes_to/$(basename "$e")" "$out/cold-comparison.txt" || st=1
         else mkdir -p "$exes_to" && mv "$e" "$exes_to/" && echo "   the executables $(basename "$e") published into $exes_to"; fi
       done
     fi
