@@ -198,7 +198,7 @@
 #                                         (passes mutants) caught
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -1223,6 +1223,38 @@ nat_store_rows() {
   done
 }
 
+# nat_temps_rows DIR NW ISA: amd64's six temporaries (mlir-native-1222, SPEC.md §35.11; native-sample --only temps runs these alone):
+# native-temps.core, a call of a long double argument on the right side of || and of &&, nested two deep and as a branch's
+# condition, emitted for amd64 and arm64 in each register mode (off, block, loop) with no function refused and each image passing
+# the loader's check (flatrun --native-check, either ISA's on any host); each mode's image of
+# the host's ISA run natively, as the evaluator, whose run is native-temps.out's; the control: emit --andor-hold (the allocator
+# off) must refuse the five functions on amd64. Sets nat_temps_n and nat_temps_bad.
+nat_temps_rows() {
+  local dir=$1 nw=$2 isa=$3 core=$1/native-temps.core m i r ck ev nat want
+  nat_temps_n=0; nat_temps_bad=0
+  want="12"$'\t'"$(sha256sum < "$dir/native-temps.out" | cut -d' ' -f1)"$'\t'"$(wc -c < "$dir/native-temps.out")"$'\t'
+  ev=$(nat_one 60 "$core" | cut -f1-4); nat_temps_n=$((nat_temps_n + 1))
+  if [ "$ev" = "$want" ]; then echo "   ok   temps: the evaluator's run native-temps.out's, status 12"
+  else echo "   FAIL temps: the evaluator $(tr '\t' ' ' <<< "$ev"); native-temps.out's status 12, $(wc -c < "$dir/native-temps.out") bytes"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+  for m in off block loop; do
+    for i in amd64 arm64; do
+      arbace_tool -m arbace.kernel.native emit "$core" "$nw/temps-$i-$m.img" --isa $i --regs $m > /dev/null || return 1
+      r=$(awk -F'\t' '$3 == "refused" { print $2 ": " $4 }' "$nw/temps-$i-$m.img.tsv"); nat_temps_n=$((nat_temps_n + 1))
+      # the loader's check of the image (on any host: the decoder, the whitelist, the polls)
+      ck=$("$flat_exe" --native-check "$nw/temps-$i-$m.img" 2>&1 | tail -1)
+      if [ -z "$r" ] && grep -q ' passed, 0 refused;' <<< "$ck"; then echo "   ok   temps $i $m: $(awk -F'\t' '$3 == "native"' "$nw/temps-$i-$m.img.tsv" | wc -l) functions native, none refused, the loader's check $(sed 's/;.*//' <<< "$ck")"
+      else echo "   FAIL temps $i $m: refused $(tr '\n' ';' <<< "$r" | cut -c1-300); $ck"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+    done
+    nat=$(nat_one 60 --native "$nw/temps-$isa-$m.img" "$core" | cut -f1-4); nat_temps_n=$((nat_temps_n + 1))
+    if [ "$nat" = "$ev" ]; then echo "   ok   temps run $isa $m: native as the evaluator"
+    else echo "   FAIL temps run $isa $m: native $(tr '\t' ' ' <<< "$nat"); the evaluator $(tr '\t' ' ' <<< "$ev")"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+  done
+  arbace_tool -m arbace.kernel.native emit "$core" "$nw/temps-hold.img" --isa amd64 --regs off --andor-hold > /dev/null || return 1
+  r=$(awk -F'\t' '$3 == "refused" { print $2 }' "$nw/temps-hold.img.tsv" | sort | paste -sd,); nat_temps_n=$((nat_temps_n + 1))
+  if [ "$r" = cond,deep,deep2,land,lor ]; then echo "   ok   control andor-hold: amd64 refuses $r ($(awk -F'\t' '$3 == "refused" { print $4; exit }' "$nw/temps-hold.img.tsv"))"
+  else echo "   FAIL control andor-hold: amd64 refuses '$r', not cond, deep, deep2, land and lor"; nat_temps_bad=$((nat_temps_bad + 1)); fi
+}
+
 # run_native_sample: test/core/kernel/c-sample.core and native-sample.core emitted, each run natively against the evaluator (the
 # sample with each trap's argument and both benchmarks), the trap runs' trap function native; the controls: num.int out of the
 # template set (its units refused by name, the run the evaluator's), a word changed (the decoder refuses its function, the run
@@ -1233,16 +1265,20 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || { echo "core-kernel native-sample: --only entry|store|regs" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || { echo "core-kernel native-sample: --only entry|store|regs|temps" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad
   . "$root/bin/lib/core/regs"
+  if [ "$only" = temps ]; then
+    nat_temps_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, the temporaries alone: $nat_temps_n judged, $nat_temps_bad failed"; [ $nat_temps_bad = 0 ]; return
+  fi
   if [ "$only" = regs ]; then
     nat_regs_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the register allocator alone: $nat_regs_n judged, $nat_regs_bad failed"; [ $nat_regs_bad = 0 ]; return
@@ -1951,6 +1987,9 @@ EOF9
   # the register allocator (§30.4) and emit's flags
   nat_regs_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_regs_n)); bad=$((bad + nat_regs_bad))
+  # amd64's six temporaries (mlir-native-1222, SPEC.md §35.11)
+  nat_temps_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_temps_n)); bad=$((bad + nat_temps_bad))
   # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC and a stop of the world every
   # 20 ms and a 1 ms ticker (flatrun --gc-probe): with the poll the stops go on; the same code with the countdown never
   # reaching zero (--native-poll-budget 2^64-1, the control) holds them for the loop's length
