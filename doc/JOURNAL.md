@@ -996,3 +996,8 @@ The user ruled (three rounds of questions, 16:01 to 16:29 UTC), each as recommen
 
 core-steps-essential-r2-1222 (b78c28e69): core-control and the Scheme, Wasm, OCaml, Go, Python and JavaScript samples are essential; CLAUDE.md and doc/LAYOUT.md name them. bin/gate --plan simulates 8:06 of wall time; these steps have never passed in a gate, so their own times count as 0 there.
 spec-fix-1222 (a97e60b85): of 23 places where the plan's audit found a document and the code apart, 21 are corrected, one was the audit's error, and one stays open: the heading of doc/core/SPEC.md §12.8 says FL7 to FL11 were ruled on 12-16, and no record of that ruling was found.
+
+## 2026-12-22 16:48 UTC: the dialects flat and scf take their new versions
+
+Two landings of today had changed a dialect's definitions with its version unchanged, so `bin/core-kernel enc dialects` failed on main: flat by C's atomics (56826617d, the entry of 15:01) and scf by the cleanup scope of the kernel slices (967ecb54f). flat is 5 and scf 12 now
+(test/core/dialects.edn), and the check passes. Keys that hold a dialect's version move; every record over them is owed at the final head already. The local landing script runs the check from now on. The first was found by the author of cr8-types-1222, the second by running the check.
