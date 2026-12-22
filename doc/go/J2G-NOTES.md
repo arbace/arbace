@@ -179,7 +179,8 @@ on the frozen `arbace-for-java-26-v4` jar are identical, and equal to the in-pro
 `bin/j2g-check order [--controls]` is a check of its own for Java's order of evaluation (J2G-SPEC §7.2): the fixtures
 written in Java, `test/j2g/fixtures/java/*.java`, with the JVM's answers beside them (`bin/j2g-check --record-java`),
 translated without the JDK's forms and run in one program for amd64; the differences that are not j2g's in
-`test/j2g/order-known.edn`; with `--controls` each rule of the order planted back in a copy (`test/j2g/order.ae`).
+`test/j2g/order-known.edn`; first the Java is read again, which must give the committed forms (so a rule of the order that
+repr/java loses fails here too); with `--controls` each rule of the order planted back in a copy (`test/j2g/order.ae`).
 
 ## End-to-end results
 

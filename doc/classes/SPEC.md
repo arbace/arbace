@@ -996,6 +996,11 @@ their Clojure meaning. New:
   `label`, `break`, `continue` and `return` remain for the rest.
 - `do`-`while`: `(loop [] body (when c (recur)))`; a `continue` in it goes to the test, so the
   body is wrapped: `(loop [] (label :body ... (break :body) ...) (when c (recur)))`.
+- A `for` whose `continue` leaves a `try` that has a `finally` or resources, or whose update can throw what the `try` catches, or whose `continue` leaves a
+  `synchronized`, has its body wrapped the same way and its update after it, since Java's update runs after the `finally`, outside
+  the `catch` and with the monitor free (JLS 14.14.1.3, 14.19): `(loop [i 0] (when c (label :for-body ... (break :for-body) ...) (recur (unchecked-inc-int i))))`, or the `while` with
+  the update's forms after the label. A `continue` of an outer loop with the same label in reach makes the inner one `:for-body-2`.
+  Where the condition binds a pattern the label is a Java label too, `:for_body`, or `:for_body_2`, ... when the program has it.
 - **`for-each`** is Java's enhanced `for`. On an array it loops over the array with an index; on
   an `Iterable` it calls `iterator()`, `hasNext()` and `next()`, casting each element to the
   binding's type if that is not `Object`, as javac does. A primitive binding over an `Iterable`
@@ -1442,6 +1447,27 @@ per-file imports become `import` calls in the file; when two files import differ
 one simple name, the converter writes binary names instead. The alternative, one namespace per class
 in `gen-class` style (`(ns arbace.lang.Keyword)` with `(defclass arbace.lang.Keyword ...)`), is
 question 5 in §12.
+
+Every converted file begins with its unit form (queue 871, item 324, ruled by the user 2026-12-21: the reader writes one
+for every file): a package's `(in-ns 'p)`, a module's `(defmodule m)`, and for a file of the unnamed package, an empty or
+comment-only one included, `(in-ns '_)`, which the printer reads back as the unnamed package. The shape `_` is a
+recommendation, for the user (doc/classes/PRINTER-NOTES.md, "Item 324"): it names no Java package, where `user` would.
+`_` is the forms' marker only: arbace.classes gives the namespace `_` the package `""` (§4.1; item 335, ruled by the user
+2026-12-21). Clojure's own `deftype` and `defrecord` in the namespace `_` keep Clojure's naming, `_.T` and `_.R`, as on the
+JVM: only Java forms take the unnamed package (item 337, ruled by the user 2026-12-21, "Keep Clojure's naming").
+
+The unnamed package has its namespace file, as every package has (item 338, ruled by the user 2026-12-21, "A `_` namespace
+file"): `_.ae` at the top of the read's output, beside the unnamed package's files, `(ns _)` then a `(load "F")` per file in
+the order a package's are loaded, as `p.ae` beside `p/` is package `p`'s. So a file under `(in-ns '_)` loads through it
+(`load-file` of `_.ae` or `(require '_)`, the output on the path; `arbace.repr.java.load/load-java`, which defined
+nothing of the unnamed package before), with no `(ns _)` beforehand, as a package's file loads through its own; loaded
+alone, its `(in-ns '_)` makes a namespace that refers nothing ("Unable to resolve symbol: defclass"). A module's file
+(`module-info.java`, whose unit form is its `defmodule`) is of no package: no namespace file loads it, and a module's file
+alone gets none. A file `_.java` of the unnamed package, whose name the namespace file takes, becomes `__class.ae`, as
+`_class` is appended to a taken name above; that one is a recommendation, for the user. Two files that would still go to one
+name are refused by name before anything is written: `_.java` beside `__class.java`, and, though Java allows it (JLS 7.1), a
+file `p.java` of the unnamed package beside a package `p`, whose namespace file is `p.ae`. `_` as a package's or a type's own name,
+a keyword since Java 9 (JLS 3.9), is refused by name.
 
 ### 9.2 Declarations before code, and cycles
 

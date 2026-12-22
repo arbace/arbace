@@ -105,4 +105,116 @@ public class FxOrderFinally {
     Node h = new Node(1, new Node(2, new Node(3, null))); int k = 0;
     for (Node n = h; n != null && k < 9; n = n.next) { k++; try { if (n.v < 9) continue; p("no"); } finally { p(n.v); if (n.v == 1) n.next = n.next.next; } } return end();
   }
+
+  // a continue to an outer loop out of an inner one of the same shape; the finally's own continue; what the update throws, which no
+  // catch of the body may take
+  public static String tDeepLabels() {
+    a: for (int i = 0; i < 3; i++) {
+      b: for (int j = 0; j < 3; j++) {
+        try {
+          for (int k = 0; k < 3; k++) { try { if (k == 1) { if (j == 1) continue a; continue b; } p("k" + k); } finally { p(i + "" + j + "" + k); } }
+        } finally { p("j" + j + i); }
+      }
+      p("no");
+    }
+    return end();
+  }
+  public static String tFinallyOverridesContinue() {
+    int n = 0;
+    a: for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { try { if (j == 0) continue a; } finally { p(i + ":" + j); if (n++ < 2) continue; } p("x"); } }
+    return end() + n;
+  }
+  public static String tDeepField() {
+    a: for (f = 0; f < 3; f++) { for (int j = 0; j < 3; j += f + 1) { try { if (j == f) continue a; if (j < 9) continue; p("no"); } finally { p(f + ":" + j); } } p("fell"); }
+    return end();
+  }
+  public static String tUpdateNotCaught() {
+    int z = 0; try { for (int i = 1; i < 6; i = i / z) { try { if (i < 9) continue; p("no"); } catch (ArithmeticException e) { p("caught"); break; } p("no2"); } }
+    catch (ArithmeticException e) { p("AE"); } return end();
+  }
+  public static String tUpdateNotCaughtField() {
+    Node h = new Node(1, null); try { for (Node n = h, m = h; n != null || m != null; n = n.next, m = n.next) { try { if (n.v < 9) continue; p("no"); } catch (NullPointerException e) { p("caught"); break; } p("no2"); } }
+    catch (NullPointerException e) { p("NPE"); } return end();
+  }
+  public static String tDoInDo() {
+    int i = 0, j; a: do { j = 0; do { try { if (j == 1) continue a; if (j < 9) continue; p("no"); } finally { p(i + ":" + j); } } while (j++ < 2); p("fell"); } while (i++ < 2); return end();
+  }
+  public static String tPatternFor() {
+    Object o = "a"; for (int n = 0; o instanceof String t && n < 4; o = n > 2 ? null : t + n, n++) { try { if (n < 2) continue; p("b" + t); } finally { p(t); } p("a"); } return end();
+  }
+  public static String tBreakBesideContinue() {
+    for (int i = 0; i < 9; i++) { try { if (i == 1) continue; if (i == 3) break; p("b"); } finally { p(i); } switch (i) { case 0: continue; case 2: p("two"); break; default: p("no"); } p("e"); } return end();
+  }
+  public static String tNoCondition() { for (int i = 0; ; i++) { try { if (i < 2) continue; if (i == 3) break; p("b"); } finally { p(i); } p("e"); } return end(); }
+
+  // an update that unboxes may throw, and one that runs a call may throw what it does not declare: no catch of the body takes either
+  static Integer box = 1;
+  public static String tUnboxAssign() {
+    Integer b = 1; try { for (int i = 0; i < 3; i = b) { try { b = null; if (i < 9) continue; } catch (NullPointerException e) { p("caught"); break; } } } catch (NullPointerException e) { p("NPE"); } return end();
+  }
+  public static String tUnboxPlus() {
+    Integer b = null; try { for (int i = 0; i < 3; i += b) { try { if (i < 9) continue; } catch (NullPointerException e) { p("caught"); break; } } } catch (NullPointerException e) { p("NPE"); } return end();
+  }
+  public static String tUnboxField() {
+    box = null; try { for (int i = 0; i < 3; i += box) { try { if (i < 9) continue; } catch (NullPointerException e) { p("caught"); break; } } } catch (NullPointerException e) { p("NPE"); } return end();
+  }
+  static class Checked extends Exception { }
+  @SuppressWarnings("unchecked") static <T extends Throwable> void raise(Throwable t) throws T { throw (T) t; }
+  static int undeclared() { FxOrderFinally.<RuntimeException>raise(new Checked()); return 1; }
+  static void declares(int i) throws Checked { if (i > 9) throw new Checked(); }
+  public static String tUpdateThrowsUndeclared() {
+    try { for (int i = 0; i < 3; i += undeclared()) { try { declares(i); if (i < 9) continue; } catch (Checked e) { p("caught"); break; } } } catch (Throwable e) { p(e instanceof Checked ? "C" : "no"); } return end();
+  }
+  // a division by zero of a primitive local alone throws
+  public static String tUpdateDividesByZero() {
+    int z = 0; try { for (int i = 1; i < 6; i /= z) { try { if (i < 9) continue; } catch (ArithmeticException e) { p("caught"); break; } } } catch (ArithmeticException e) { p("AE"); } return end();
+  }
+  public static String tUpdateRemainderOfZero() {
+    int z = 0; try { for (int i = 1; i < 6; i %= z) { try { if (i < 9) continue; } catch (ArithmeticException e) { p("caught"); break; } } } catch (ArithmeticException e) { p("AE"); } return end();
+  }
+
+  // the update runs when the monitor a continue left is free again (14.19)
+  static final Object LOCK = new Object();
+  public static String tMonitorFree() {
+    for (int i = 0; i < 3; p("h" + Thread.holdsLock(LOCK)), i++) { synchronized (LOCK) { if (i < 2) continue; p("in"); } p("e"); } return end();
+  }
+  public static String tMonitorFreeLabelled() {
+    o: for (int i = 0; i < 2; p("h" + Thread.holdsLock(LOCK)), i++) { for (int j = 0; j < 2; j++) { synchronized (LOCK) { if (j == 1) continue o; } } } return end();
+  }
+  public static String tResourcesAlone() {
+    for (int i = 0; i < 3; i += step("u")) { try (Res r = new Res(i); Res q = new Res(i + 10)) { if (i == 1) continue; p("b"); } p("a"); } return end();
+  }
+
+  // the program's own labels by the name of the converter's (for_body): around the loop, a block's, within it; two such loops
+  static Object nx(Object x, int n) { p("nx" + n); return n < 3 ? x : null; }
+  public static String tLabelOfLoop() {
+    int n = 0;
+    for_body: for (int i = 0; i < 3; i += step("U")) {
+      for (Object y = "u"; y instanceof String u; y = nx(u, n), n++) { try { if (n == 1) break for_body; if (n < 9) continue; p("no"); } finally { p("g" + n); } p("t"); }
+      p("e");
+    }
+    return end();
+  }
+  public static String tLabelOfBlock() {
+    int n = 0;
+    for_body: { for (Object y = "u"; y instanceof String u; y = nx(u, n), n++) { try { if (n == 1) break for_body; if (n < 9) continue; p("no"); } finally { p("g" + n); } p("t"); } p("no"); }
+    return end();
+  }
+  public static String tLabelWithin() {
+    int n = 0;
+    o: for (Object x = "s"; x instanceof String t; x = nx(t, n), n++) {
+      for_body: for (int i = 0; i < 2; i++) { try { if (n == 1) continue o; if (n == 0) continue for_body; } finally { p("f" + n + i); } p("i"); }
+      p("e");
+    }
+    return end();
+  }
+  public static String tPatternForInAnother() {
+    int n = 0;
+    for (Object x = "s"; x instanceof String t; x = nx(t + n, n), n++) {
+      int k = 0;
+      try { for (Object y = t; y instanceof String u; y = nx(u, k), k++) { try { if (k == 1) continue; p("b" + u); } finally { p("g" + k); } p("i"); } if (n == 1) continue; p("m"); } finally { p("f" + n); }
+      p("e");
+    }
+    return end();
+  }
 }
