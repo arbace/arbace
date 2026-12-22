@@ -1,7 +1,8 @@
 # Agenda
 
 Where the work stands (2026-12-22). This file is rewritten as things change. The history is in
-[JOURNAL.md](JOURNAL.md), which started over at the cut, and in arbace-2026 (the end of this file).
+[JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
+(the end of this file).
 
 ## Now: the milestone tagged, the work after it
 
@@ -14,13 +15,14 @@ after the run (the journal's last entries before the tag). What the tag holds as
 
 Next, in this order (the merge plan is the Mac's rehearsal, mac/after-tag-trial4-1218, and its updates):
 
-1. **The journal starts over** in the first commit after the tag (the user, 2026-12-20), the tag's journal kept at the tag.
-2. **The pushes asked of the user**: main and the tag to GitHub's origin.
-3. **The re-seed**: stage 0 printed again from the tag's tree (stage 0 is still c8aea390, printed at arbace-2026 a53c2f839), a new
+Done on 2026-12-22: main and the tag pushed to GitHub's origin (05:19 UTC, the user's word), and the journal started over in the
+first commit after the tag (the user, 2026-12-20), the tag's journal kept at the tag.
+
+1. **The re-seed**: stage 0 printed again from the tag's tree (stage 0 is still c8aea390, printed at arbace-2026 a53c2f839), a new
    seed asset and its pins, `bin/arbace-go --fixpoint` and `bin/seed --verify` on it.
-4. **The box's resolution** (BX1-BX10 (a), the user 2026-12-17; decision 92, "Remove them all"): golang/std and cmd for
+2. **The box's resolution** (BX1-BX10 (a), the user 2026-12-17; decision 92, "Remove them all"): golang/std and cmd for
    `tamago/goroot/` and `tamago/cmd/`, goi's tamago configurations dropped, `arbace.store` for the store and spawn.
-5. **The merges**, line by line, each line's checks after it, the owed runs once at the merged head:
+3. **The merges**, line by line, each line's checks after it, the owed runs once at the merged head:
    - the gate and the harness; the core through the chain and CR12; the core's follow-ups; C (the C line through
      c-objects-885-1220, K2 and K3: k2c-merge-1221 as it is, then k3-s6-shims-865-1221); FMA and goi; JS and Wasm; AOT, repr/go
      and WF-6; the rest;
@@ -28,7 +30,7 @@ Next, in this order (the merge plan is the Mac's rehearsal, mac/after-tag-trial4
      table, a stage 0 of the current pins, then the gate's plan;
    - the declarations the last run measured and the tag did not hold: javac-tool's `:mem-gib` (its peak 37.9 GiB), and the audit
      finding's reads (rv64i-goroot's 15 files of arbace/repr/go); the 29 below their peaks were raised at the tag (fix #5).
-6. **The gate's memory** (the user, 2026-12-15): defaults from the 56 GiB floor, a plan refused when over budget, resumable failed
+4. **The gate's memory** (the user, 2026-12-15): defaults from the 56 GiB floor, a plan refused when over budget, resumable failed
    clean runs. The definition-hash survey (started 2026-12-18) continues: per-definition hashes as build keys, c2j first.
 
 ## After the milestone, in rough order
@@ -114,7 +116,9 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 
 ## History (pointers)
 
-- [JOURNAL.md](JOURNAL.md): everything since the cut, append-only.
+- [JOURNAL.md](JOURNAL.md): everything since the tag `arbace-reaps-18-crops-v1`, append-only.
+- [`arbace-reaps-18-crops-v1`](https://github.com/arbace/arbace/blob/arbace-reaps-18-crops-v1/doc/JOURNAL.md): this repository's
+  journal from the cut, 2026-12-14, to the tag, 2026-12-22 (the cut, the trim, GG1-GG5).
 - arbace-2026 (https://github.com/arbace/arbace-2026), the whole history before the cut; an old commit is read with
   `bin/arbace-2026 show SHA:PATH`, and what the trim left there is listed in [ARBACE-2026.md](ARBACE-2026.md). Its journals:
   - [`arbace-2026-final`](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/JOURNAL.md): 2026-12-08 to the cut;
