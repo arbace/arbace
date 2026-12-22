@@ -6,7 +6,7 @@
   uses it when ARBACE_J2G_CLASSES names a directory (bin/lib/j2g-classes.bash).
 
   The local key: the SHA-256 of the code key (this format, the host's runtime, the sources of j2g's namespaces and those
-  they require, the facts of the run no question tells) and of the class's text (class-text): its declaration and its
+  they require as this run loaded them, arbace.build.running, the facts of the run no question tells) and of the class's text (class-text): its declaration and its
   analyzed code in one walk, every field but those of left-out, of a member called only what a translation reads
   (member-facts), with
   - the analyzer's numbers of the run (:id) and the numbers in names (arr_100417, fn__1869000009: id-from) as their order
@@ -90,20 +90,20 @@
   (or (.get index x) (let [i (.size all)] (.add all x) (.put index x i) i)))
 
 (defn- quoted
-  "s on one line, without the holes' and the sections' marks; a surrogate, which alone UTF-8 does not write, by its
-  number."
+  "s on one line, without the holes' and the sections' marks nor a quotation mark, so that what is written between two is one
+  string's; a surrogate, which alone UTF-8 does not write, by its number."
   ^String [^String s]
   (let [n (.length s)
         plain? (loop [i 0]
                  (or (= i n)
                      (let [c (int (.charAt s i))]
-                       (and (>= c 32) (not= c 92) (not (<= 0xd800 c 0xdfff)) (recur (inc i))))))]
+                       (and (>= c 32) (not= c 34) (not= c 92) (not (<= 0xd800 c 0xdfff)) (recur (inc i))))))]
     (if plain?
       s
       (let [sb (StringBuilder.)]
         (dotimes [i n]
           (let [ch (.charAt s i) c (int ch)]
-            (if (or (< c 32) (= c 92) (<= 0xd800 c 0xdfff))
+            (if (or (< c 32) (= c 34) (= c 92) (<= 0xd800 c 0xdfff))
               (.append sb (format "\\%04x" c))
               (.append sb ch))))
         (.toString sb)))))
@@ -118,6 +118,18 @@
             (do (.append sb (char (Integer/parseInt (.substring s (inc i) (+ i 5)) 16))) (recur (+ i 5)))
             (do (.append sb (.charAt s i)) (recur (inc i))))))
       (.toString sb))))
+
+(defn- named-text
+  "Symbol, keyword or var x for a text two values must not share: its mark, its namespace and its name each between quotation
+  marks (a name made by code may hold any character)."
+  ^String [mark x]
+  (let [ns (namespace x)]
+    (str mark (when ns (str "\"" (quoted ns) "\"/")) "\"" (quoted (name x)) "\"")))
+
+(def ^:private ^ConcurrentHashMap keyword-texts "Each keyword's text (named-text), kept: a class's text is mostly the fields' names." (ConcurrentHashMap.))
+
+(defn- keyword-text ^String [k]
+  (or (.get keyword-texts k) (let [t (named-text ":" k)] (.put keyword-texts k t) t)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; the class's text
@@ -197,7 +209,7 @@
               (reduce-kv (fn [_ k v]
                            (when-not (contains? but k)
                              (if (keyword? k)
-                               (do (out k) (out " ")
+                               (do (out (keyword-text k)) (out " ")
                                    (cond
                                      (identical? k :id) (do (out "#") (out (place! binding-index bindings v)))
                                      (and (identical? k :line) (integer? v))
@@ -221,9 +233,9 @@
               (cond
                 (nil? x) (out "nil")
                 (string? x) (if name? (name! x) (string! x false))
-                (keyword? x) (out x)
+                (keyword? x) (out (keyword-text x))
                 (instance? Boolean x) (out (if x "T" "F"))
-                (symbol? x) (do (meta! x) (out "'") (name! (str x)))
+                (symbol? x) (do (meta! x) (out "'") (when-let [s (namespace x)] (name! s) (out "/")) (name! (name x)))
                 (map? x) (when-not (and (pos? (count x)) (again? x))
                            (meta! x)
                            (when (instance? arbace.lang.IRecord x) (never (str "a " (.getName (class x)) " in its code")))
@@ -241,8 +253,8 @@
                 (number? x) (do (out (.getSimpleName (class x))) (out " ") (out (str x)))
                 (instance? arbace.lang.IAtom x) (do (out "atom") (when-not (again? x) (w! @x name?)))
                 (instance? arbace.lang.Delay x) (do (out "delay") (when-not (again? x) (w! @x name?)))
-                (var? x) (do (out "#'") (out x))
-                (instance? arbace.lang.Namespace x) (do (out "ns:") (out (.-name ^arbace.lang.Namespace x)))
+                (var? x) (out (named-text "#'" (.toSymbol ^arbace.lang.Var x)))
+                (instance? arbace.lang.Namespace x) (out (named-text "ns:" (.-name ^arbace.lang.Namespace x)))
                 :else (never (str "a " (.getName (class x)) " in its code"))))]
       (name! n)
       (when d
@@ -266,8 +278,9 @@
               (cond
                 (nil? x) (.append sb "nil")
                 (string? x) (do (.append sb "\"") (.append sb (quoted x)) (.append sb "\""))
-                (or (keyword? x) (instance? Boolean x)) (.append sb (str x))
-                (symbol? x) (do (.append sb "'") (.append sb (str x)))
+                (instance? Boolean x) (.append sb (str x))
+                (keyword? x) (.append sb (keyword-text x))
+                (symbol? x) (.append sb (named-text "'" x))
                 (instance? Long x) (.append sb (str x))
                 (number? x) (do (.append sb (.getSimpleName (class x))) (.append sb " ") (.append sb (str x)))
                 (instance? Character x) (do (.append sb "\\") (.append sb (int (.charValue ^Character x))))
@@ -319,7 +332,9 @@
     (symbol? x) (if-let [ns (namespace x)]
                   (str "q" (name-text (quoted ns)) "\t" (name-text (quoted (name x))))
                   (str "y" (name-text (quoted (name x)))))
-    (keyword? x) (str "k" (quoted (subs (str x) 1)))
+    (keyword? x) (if-let [ns (namespace x)]
+                   (str "K" (quoted ns) "\t" (quoted (name x)))
+                   (str "k" (quoted (name x))))
     (instance? Long x) (str "l" x)
     (instance? Integer x) (str "i" x)
     (instance? Double x) (str "d" (Double/doubleToRawLongBits (double x)))
@@ -336,7 +351,8 @@
       \s (unquoted s)
       \y (symbol nil (unquoted s))
       \q (let [i (.indexOf s "\t")] (symbol (unquoted (.substring s 0 i)) (unquoted (.substring s (inc i)))))
-      \k (keyword (unquoted s))
+      \k (keyword nil (unquoted s))
+      \K (let [i (.indexOf s "\t")] (keyword (unquoted (.substring s 0 i)) (unquoted (.substring s (inc i)))))
       \l (Long/parseLong s)
       \i (Integer/valueOf s)
       \d (Double/longBitsToDouble (Long/parseLong s))
@@ -470,8 +486,39 @@
         payload (str questions "\u0002" atoms "\u0002" tokens)
         _ (.mkdirs (.getParentFile f))
         t (File/createTempFile "new-" ".tmp" (.getParentFile f))]
-    (spit t (str format-version " " key "\n" (sha256-hex payload) "\n" payload))
-    (when-not (.renameTo t f) (.delete t) (throw (ex-info (str "j2g: classes: not written: " f) {})))))
+    (try (spit t (str format-version " " key "\n" (sha256-hex payload) "\n" payload))
+         (when-not (.renameTo t f) (throw (java.io.IOException. "not renamed")))
+         (finally (.delete t)))))
+
+(defn- kept!
+  "Writes entry e as the i-th of key: true, or false where it is not to be, counted: the store cannot be written (a miss, never an
+  error), or j2g's sources moved since the run started (:moved of arbace.build.running/code; asked again after a second: every
+  namespace is loaded before the store is opened, so what is made meanwhile is still the stamped code's)."
+  [st key i e]
+  (let [count! (fn [k] (get (swap! (:counts st) update k (fnil inc 0)) k))
+        ^longs at (:asked-at st)
+        now (System/nanoTime)
+        why (or @(:stopped st)
+                (when (or (zero? (aget at 0)) (> (- now (aget at 0)) 1000000000))
+                  (aset at 0 now)
+                  (when-let [why (when-let [f (:moved st)] (f))]
+                    (when (compare-and-set! (:stopped st) nil why) (println "j2g: classes: nothing more is written to the store:" why))
+                    why)))]
+    (if why
+      (do (count! :unwritten) false)
+      (try (write-entry! st key i e) true
+           (catch java.io.IOException x
+             (when (= 1 (count! :unwritten)) (println (str "j2g: classes: not written, the run going on: " (entry-file st key i) ": " x)))
+             false)))))
+
+(defn- wrong!
+  "Ends the run for the kept i-th entry of key, which is not what its class is translated to: removed first, so that the next run
+  translates the class."
+  [st key i why]
+  (let [f (entry-file st key i)]
+    (.delete f)
+    (throw (ex-info (str "j2g: classes: " why ": " f (if (.exists f) ", which could not be removed" ", removed")
+                         "; what else " (:dir st) " holds may be wrong too: remove it") {}))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; the questions of an entry: a line of a question's name after a tab, then a line for each of its arguments and answer
@@ -504,6 +551,7 @@
       (.append sb "\t") (.append sb (str (.getKey e))) (.append sb "\n")
       (doseq [[args a] (.getValue e)]
         (let [args-text (pr-str args)]
+          (when (re-find #"[\u0001\u0002]" args-text) (never "a question's argument holding the holes' mark"))
           (.put ^ConcurrentHashMap (:answers st) (str (.getKey e) " " args-text) (value-text a))
           (.append sb (holed args-text hole))
           (.append sb "\t")
@@ -543,7 +591,7 @@
     l))
 
 (defn code-sources
-  "The code of namespace root on the class path's directories path (ARBACE_PATH's text): [path text] of its source, of
+  "The code of namespace root on the class path's directories path (ARBACE_PATH's text): the paths of its source, of
   those of the namespaces it requires, transitively, and of arbace.core's files; nil when one is not there."
   [root ^String path]
   (let [dirs (remove str/blank? (str/split (or path "") #":"))
@@ -551,23 +599,23 @@
         path-of #(str (-> (str %) (str/replace "." "/") (str/replace "-" "_")) ".ae")
         core (some (fn [d] (seq (filter #(re-matches #"core.*\.ae" (.getName ^File %)) (.listFiles (io/file d "arbace"))))) dirs)]
     (when core
-      (loop [todo [root] seen (into (sorted-map) (map (fn [^File f] [(str "arbace/" (.getName f)) (slurp f)])) core)]
+      (loop [todo [root] seen (into (sorted-map) (map (fn [^File f] [(str "arbace/" (.getName f)) true])) core)]
         (if-let [n (first todo)]
           (let [p (path-of n)]
             (if (contains? seen p)
               (recur (rest todo) seen)
               (when-let [f (find-file p)]
-                (let [text (slurp f)]
-                  (recur (concat (rest todo) (required (binding [*read-eval* false] (read-string text)))) (assoc seen p text))))))
-          (vec seen))))))
+                (recur (concat (rest todo) (required (binding [*read-eval* false] (read-string (slurp f))))) (assoc seen p true)))))
+          (vec (keys seen)))))))
 
 (def kept-fields "What an entry holds of arbace.j2g.main/apart's result." [:forms :lits :ups :lambdas :cuts :races :out :frames])
 
 (defn open
   "A store in directory dir for one run, or a string: why it cannot be used. sources: the text of the code that makes the
-  results ([path text] ...), facts: what the run knows that no question tells, each as data. check: of 16 kept classes how
-  many are translated again and compared, a difference an error (0 none, 16 every one), turn: which first."
-  [dir sources facts {:keys [check turn report]}]
+  results ([path bytes] ...), facts: what the run knows that no question tells, each as data. check: of 16 kept classes how
+  many are translated again and compared, a difference an error (0 none, 16 every one), turn: which first. moved: a fn, nil
+  while sources are the code that runs, else why they are not (arbace.build.running/code's), then nothing is written."
+  [dir sources facts {:keys [check turn report moved]}]
   (let [runtime (:runtime *arbace-version*)]
     (cond
       (not (.isAbsolute (io/file dir))) (str dir " is not an absolute path (bin/lib/j2g-classes.bash gives one)")
@@ -576,9 +624,9 @@
       :else
       {:dir dir :check (long (or check 1)) :turn (long (or turn 0)) :report report
        :code-key (sha256-hex (str format-version "\n" runtime "\n" (value-text facts) "\n"
-                                  (str/join "\n" (for [[p b] sources] (str p " " (sha256-hex b))))))
+                                  (str/join "\n" (for [[p b] sources] (str p " " (sha256-hex (String. ^bytes b "UTF-8")))))))
        :answers (ConcurrentHashMap.)
-       :rows (when report (ArrayList.))
+       :rows (when report (ArrayList.)) :moved moved :stopped (atom nil) :asked-at (long-array 1)
        :counts (atom {}) :never (atom {}) :ns (long-array 4)})))
 
 (defn- count! [st k] (swap! (:counts st) update k (fnil inc 0)))
@@ -663,24 +711,24 @@
                 entry (if (:error new) {::never "its translation failed"} (refused #(entry-of st t asked new)))]
             (cond
               (::never entry) (if r
-                                (throw (ex-info (str "j2g: classes: " n " is kept and may not be (" (::never entry) "): " (entry-file st key i)) {}))
+                                (wrong! st key i (str n " is kept and may not be (" (::never entry) ")"))
                                 (never! (::never entry)))
               r (if (and (= entry e) (every? #(like? (get r %) (get new %)) kept-fields))
                   (do (used! st key i) (count! st :kept) (count! st :checked) (row! "kept, checked" key))
-                  (throw (ex-info (str "j2g: classes: what is kept of " n " is not its translation: " (entry-file st key i)) {})))
-              :else (do (write-entry! st key i entry) (count! st :translated) (row! "translated" key)))
+                  (wrong! st key i (str "what is kept of " n " is not its translation")))
+              :else (do (count! st :translated) (row! (if (kept! st key i entry) "translated" "translated, not written") key)))
             (lap! st 2 t3)
             new))))))
 
 (defn finish
   "Says what became of the classes; writes the report."
   [st]
-  (let [{:keys [kept checked translated never damaged unreadable]} @(:counts st)
+  (let [{:keys [kept checked translated never damaged unreadable unwritten]} @(:counts st)
         ^longs ns (:ns st)
         s (fn [i] (format "%.1f" (/ (aget ns (int i)) 1e9)))]
     (println (str "j2g: classes: " (or kept 0) " kept (" (or checked 0) " of them translated again and the same), "
                   (or translated 0) " translated and kept, " (or never 0) " never kept, "
-                  (or damaged 0) " damaged, " (or unreadable 0) " unreadable; in all threads " (s 0) " s of keys, " (s 1)
+                  (or damaged 0) " damaged, " (or unreadable 0) " unreadable, " (or unwritten 0) " not written; in all threads " (s 0) " s of keys, " (s 1)
                   " s of lookups, " (s 2) " s of writes: " (:dir st)))
     (doseq [[why n] (sort-by (comp - val) @(:never st))] (println (str "j2g: classes: never kept: " n ": " why)))
     (when-let [f (:report st)] (spit f (str (str/join "\n" (sort (:rows st))) "\n")))))
