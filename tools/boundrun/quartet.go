@@ -223,6 +223,9 @@ func (q *quartet) call(name string, args ...any) (v any, err string) {
 
 // controls runs the runtime's controls on the machines the program left, a line each.
 func (q *quartet) controls() bool {
+	if n := speedTurns(); n > 0 {
+		return q.speed(n)
+	}
 	d := q.duo
 	d.s.M = d.s.Main
 	ok := true

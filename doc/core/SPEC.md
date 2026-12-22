@@ -23949,8 +23949,63 @@ Main's review of the design (2026-12-22): build each as recommended; they stand 
 - *Recommended: (a).*
 
 **DECISION CR8-C7: the controls.** (a) As listed above: the count's mutant at the run, the compiler's own faults (`wind-plain`,
-`no-exit`, `keep-closures`) in the program's compiled sides, the runtime's controls on compiled closures. (b) New fixtures beside the
+`try-tail`, `keep-closures`) in the program's compiled sides, the runtime's controls on compiled closures. (b) New fixtures beside the
 programs: rows the programs already have. *Recommended: (a).*
 
 **DECISION CR8-C8: the speed.** (a) The programs' own functions called in a loop from the driver after the run, both executables:
 no new program, nothing the expectations judge changes. (b) A program of its own for the speed. *Recommended: (a).*
+
+### 36.24 As built (2026-12-22, arm64, stage 0)
+
+- **The compiler** (`arbace.kernel.managedc`): under `em/*count*` each function the walk makes, a closure's clause under `:frames`
+  (`frame-closure`) or a Go function of a closure under `:direct` (`go-closure`, known or not), begins by setting its flag in the
+  package's `Entered`, declared once the walk is done; the unit's key gains the word `count`. The mutant `keep-closures` keeps every
+  closure the code makes in a package variable `Kept`. A unit compiled without them is the text it was (both are off by default and
+  `memo!`'s late flag is the argument it had).
+- **The targets' verbs** `bound`: `arbace.kernel.managedc.scheme bound ROOT CORE SRC PATH` (the side's one `unit.scheme` as a package
+  whose `Main(m)` sets the dump's reader flags and runs it; its primitives looked up in `setup`, CR8-C2; a side that names eval refused),
+  `arbace.kernel.managedc.ocaml bound ROOT CORE SRC PATH NAME` (registered as the dump's unit, `coreocaml.Compiled` its code), and
+  `arbace.kernel.managedc.python bound ROOT SRC LIST` (emit's, its code objects through `corepy.Counted`, which counts each first run,
+  `corepy.Ran`, and puts the plain function in its place).
+- **The build** (`bin/core-kernel bound-build --compiled`, 45 s with the core build kept): the six Scheme and OCaml sides and Python's
+  compiled, none refused (duo: 43 Scheme functions and 47 OCaml; trio 25 and 19; quartet 27, 28 and Python's 75 code objects), printed
+  beside links to the core build's packages, `tools/boundrun` with the generated `compiled_sides.go`, one executable of 40 MB. With
+  `MANAGEDC_MUTANT=NAME` the same into `compiled-NAME`. Nothing of corebound's adapters is touched: the build links the core build's
+  packages as they are.
+- **boundrun's mode `compiled`** (`tools/boundrun/compiled.go`): the core run with `compiledNow` set; `runSide` runs Scheme's `Main` on a
+  new `scm.M` (traps as the evaluator's, status 72), `initOCaml` takes the code from `coreocaml.Compiled`, `initPy` registers no
+  evaluator (pyi attaches the package's natives to the IR text). The facts say which machine ran each side and give a line a side,
+  `count SIDE RAN TOTAL ELSEWHERE` (ELSEWHERE: Python's entries left to pyi's loop, `corepy.Left`; Scheme's and OCaml's units have no
+  fallback inside them). The executable of the core run has no compiled sides and refuses the mode.
+- **The judge** (`bin/core-kernel bound-sample compiled`, 2026-12-22 15:13:48 to 15:14:14 UTC, 26 s with every build kept, rc 0):
+  duo 58 lines, status 255; trio 65 lines, status 255; quartet 94 lines, status 3; each its expectation's standard output, standard
+  error and refused kinds (`escape depth error reentry`), 0 fallbacks, no handle live. The counts, each the record's
+  (`test/core/bound/compiled.edn`): duo Scheme 40 of 43, OCaml 44 of 47; trio Scheme 21 of 25, OCaml 15 of 19; quartet Scheme 25 of
+  27, OCaml 25 of 28, Python 43 of 75 (a module of many functions for the controls); 0 elsewhere in every side. JavaScript's sides on
+  corejs's evaluator, said so. The depth rows (10,000 calls in flight) pass with compiled frames: Go's stack holds them.
+- **The runtime's controls on compiled closures**: duo's 8, trio's 6, quartet's 13, all as on the evaluators; `cycle-collected`,
+  `cycle-held` and `cycle-dropped` with compiled closures as the cycle's members and `make_held`'s compiled closure the one holder of
+  its own handle's object.
+- **The controls, each found** (none passes): `skip-scheme`, `skip-ocaml` (each program) and `skip-py` (quartet): every row as the
+  expectation's, found by the count alone (`scheme 0 of 43 compiled`); `wind-plain`: duo's row `out` (the after thunk of a compiled
+  `dynamic-wind` left by Scheme's raise under OCaml's frames) missing; `try-tail`: the error that passes a compiled `try` in each program
+  (`ocaml caught scheme's`, `ocaml caught js's`, `ocaml caught py's`) uncaught, the program ended there; `keep-closures`:
+  `cycle-collected` in each program and `cycle-dropped` in duo fail (a compiled closure rooted by its package). The first
+  build left the Python side on corepy's evaluator by a missing flag in the generated file: it was found by the count (`py 0 of 75`),
+  not by a row.
+- **The speed** (15:23:17 to 15:23:36 UTC, the host loaded: load 15 on 8 cores, other agents' runs; three interleaved rounds, the
+  least of each, seconds; the loops of CR8-C8 driven after the program ran):
+
+| loop | crossings | evaluators (the core run) | compiled | compiled / evaluators |
+|---|---:|---:|---:|---:|
+| Scheme `scm_even` and OCaml `ml_odd`, 1,000 a turn | 2,000,000 | 2.046 | 1.922 | 0.94 |
+| Python `py_down` and Scheme `scm_down`, 1,000 a turn | 200,000 | 0.157 | 0.140 | 0.89 |
+| Python's `c_twice` into C, which calls Python's `py_inc` twice | 600,000 | 0.278 | 0.238 | 0.86 |
+
+  About a microsecond a crossing either way: the functions' bodies are a test and a subtraction, so the time is the crossing's (the
+  lift and lower, `Join`'s entry, the world's handler cut and winds), which compiling the sides does not change. The rounds spread by
+  up to 40% at this load (Python's first compiled round 0.364 and 0.510), so the ratios say "no slower", not a gain to rely on.
+  CR8-C1 (b), a direct call between two compiled sides, is where the next measure would look.
+- **Not built**: JavaScript's side compiled (mc-js-1222); C's flat unit compiled (§12.5's compiler) in the program; the step in the gate
+  (CR8-M20, not built for the core runs either: it would be `bound-sample duo trio quartet compiled` in core-bound's command, its inputs
+  gaining go/arbace/{oi,coreocaml,coreworlds,corejs,corepy,py} and arbace/kernel/managedc's, with jsi's and pyi's builds); amd64, not run.

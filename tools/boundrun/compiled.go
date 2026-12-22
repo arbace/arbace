@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"arbace/corepy"
 	"arbace/py"
@@ -103,4 +105,46 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 		}
 	}
 	return st
+}
+
+// speedTurns is CORE_BOUND_SPEED's number of turns: with --controls, the speed's loops run in place of the controls (doc/core/SPEC.md
+// §36.22, CR8-C8), after the program ran, on the machines it left.
+func speedTurns() int {
+	n, _ := strconv.Atoi(os.Getenv("CORE_BOUND_SPEED"))
+	return n
+}
+
+// timed runs f turns times and prints a line: the loop's name, its turns, its crossings, the seconds.
+func timed(name string, turns, crossings int, f func()) {
+	t0 := time.Now()
+	for i := 0; i < turns; i++ {
+		f()
+	}
+	scm.FlushAll()
+	fmt.Printf("speed %s turns %d crossings %d seconds %.3f\n", name, turns, turns*crossings, time.Since(t0).Seconds())
+}
+
+// speed is duo's loop: Scheme's scm_even and OCaml's ml_odd calling each other, 1,000 crossings a turn.
+func (d *duo) speed(turns int) bool {
+	d.s.M = d.s.Main
+	timed("scheme-ocaml", turns, 1000, func() { d.scheme("scm_even", int64(1000)) })
+	return true
+}
+
+// speed is quartet's loops: Python's py_down and Scheme's scm_down calling each other (1,000 crossings a turn); the import c_twice
+// called as Python's built-in, into C, which calls Python's py_inc twice (3 crossings a turn).
+func (q *quartet) speed(turns int) bool {
+	q.duo.s.M = q.duo.s.Main
+	timed("python-scheme", turns, 1000, func() {
+		if _, err := q.call("py_down", py.NewInt(1000)); err != "" {
+			panic(err)
+		}
+	})
+	c := q.py.Named("boundrun", "c_twice")
+	timed("python-c", turns*1000, 3, func() {
+		if _, t := q.py.Call(nil, c, []any{py.NewInt(5)}); t != nil {
+			panic(t.Error())
+		}
+	})
+	return true
 }

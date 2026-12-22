@@ -217,6 +217,9 @@ func watched(mk func() any, keep func(any)) bool {
 
 // controls runs the runtime's controls on the machines the program left, a line each.
 func (d *duo) controls() bool {
+	if n := speedTurns(); n > 0 {
+		return d.speed(n)
+	}
 	d.s.M = d.s.Main
 	ok := true
 	row := func(name string, good bool, detail string) {
