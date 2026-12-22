@@ -43,7 +43,12 @@ st=0; (set -e; root=$t; pyi_tree=--tree; lib=$(stdlib_lib) || exit 1; echo "went
 [ $st != 0 ] && [ "$(cat "$t/repr.log")" = 'pins --tree' ] && ! grep -q 'went on' "$t/o" \
   && ok "pyi's run: the tree by pins --tree, a refusal ends the run" || no "pytop run: status $st, $(cat "$t/repr.log" "$t/o")"
 : > "$t/repr.log"; (root=$t; stdlib_lib) > /dev/null 2>&1
-[ "$(cat "$t/repr.log")" = 'pins --fetch' ] && ok "pyi's checks: by pins --fetch" || no "pytop check: $(cat "$t/repr.log")"
+[ "$(cat "$t/repr.log")" = 'pins --fetch tarball' ] && ok "pyi's checks: by pins --fetch tarball, the tarball alone (leftovers-1222 row 44)" || no "pytop check: $(cat "$t/repr.log")"
+# every other caller of bin/pyi names the one pin it wants; pins --fetch maps each to its fetch alone
+! grep -qE 'repr-python" pins --fetch( >| *$)' "$p" && [ "$(grep -cE 'repr-python" pins --fetch (tarball|pyperformance|site-packages) ' "$p")" = 9 ] \
+  && ok "bin/pyi's callers fetch one pin each" || no "bin/pyi: a caller fetches every pin: $(grep -nE 'repr-python" pins --fetch( >| *$)' "$p" | cut -c1-80)"
+grep -qF -- "--fetch) case \${3:-} in '') cmd_fetch ;; tarball) fetch_tarball ;; pyperformance) fetch_pyperformance ;; site-packages) fetch_apks ;;" "$f" \
+  && ok "pins --fetch PIN fetches that pin alone" || no "pins --fetch takes no pin"
 for c in cmd_run cmd_repl cmd_python; do
   # the function's text: from its line to the next function's
   body=$(awk -v f="$c() {" 'index($0, f) == 1 { on = 1; print; next } on && /^[a-z_0-9]+\(\) / { exit } on' "$p")
