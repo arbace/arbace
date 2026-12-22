@@ -318,21 +318,37 @@
         ;; a control: the subject's run judged as the reference module is, by its own verdict when it has one, else against
         ;; lli's recorded run of it
         gxx (gxx-records)
-        ctl (for [{:keys [subject reference]} (or (read-file controls) [])
+        ;; (fail-open-1222) a control is judged when its subject is in this run's list; one whose subject is listed but did not
+        ;; run, or whose reference has neither a verdict nor a record, fails (it was skipped, so a run that built nothing held every
+        ;; control); one whose subject a subset (--only, --corpus) or the heavy modules kept leaves out is counted, and a whole run
+        ;; must hold every subject
+        listed (set (map first rs))
+        ctls (or (read-file controls) [])
+        ctl (for [{:keys [subject reference]} ctls
                   :let [run (runs subject) r (gxx-reference reference (refs reference) gxx) v (owns reference)]
                   :when (and run (or v r))]
               [subject reference (first (if v (own-result run v (out-of work subject)) (run-result run r)))])
+        ctl-out (for [{:keys [subject]} ctls :when (or (not (listed subject)) (kept subject))] subject)
+        ctl-dead (for [{:keys [subject reference]} ctls
+                       :let [run (runs subject) r (gxx-reference reference (refs reference) gxx) v (owns reference)]
+                       :when (or (and (listed subject) (not (kept subject)) (not (and run (or v r))))
+                                 (and (not subset?) (not (listed subject))))]
+                   (str subject " against " reference (cond (not (listed subject)) ": the subject is in no corpus of the run"
+                                                            (not run) ": the subject has no run" :else ": the reference has no verdict and no record")))
         ctl-pass (filter #(= :pass (nth % 2)) ctl)
-        problems (concat (for [[id r why] unclassed] (str "in no class: " id " " (name r) " " why))
+        problems (concat (when (empty? rs) ["no module judged (an empty list)"])
+                         (for [[id r why] unclassed] (str "in no class: " id " " (name r) " " why))
                          (for [id regress] (str "recorded as a pass, does not pass: " id))
                          (for [id lacking] (str "recorded, not in the run: " id))
+                         (for [d ctl-dead] (str "the negative control did not run: " d))
                          (for [[s r] ctl-pass] (str "the negative control passes: " s "'s run against " r "'s reference")))]
     (spit (str work "/results.edn") (str "[\n" (str/join (for [[id r why] rs] (str "[" (q id) " " r " " (q why) "]\n"))) "]\n"))
     (println "llvmi:" (count (filter val owns)) "modules judged by their own verdicts," (count (remove val owns)) "against lli's recorded runs"
              (let [n (count (for [[id v] owns :when (and (nil? v) (:who (gxx-reference id (refs id) gxx)))] id))]
                (str "(of which " n " against g++'s, " gxx-ref-file ", for lli's own abort report)"))
              (str "(LLVMI_JUDGE " (judge-mode) ")"))
-    (println "llvmi: negative controls:" (count ctl) "judged," (count ctl-pass) "pass (each must not)")
+    (println "llvmi: negative controls:" (count ctl) "judged," (count ctl-pass) "pass (each must not)"
+             (if (seq ctl-out) (str "; " (count ctl-out) " not in this run's list") ""))
     (doseq [p problems] (println "FAIL" p))
     (when (= flag "--record")
       (if subset?
