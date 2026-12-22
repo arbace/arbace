@@ -20644,7 +20644,7 @@ A known call of another number of arguments needs no mutant: Go's own compiler r
 
 `bin/core-kernel managed-compile sample` has 32.8's: a unit with `obj.eq :not` is refused by the compiler and by the evaluator, and the mutant
 `any-attr` compiles it; OCaml's evaluator has the control `attr-unknown` (`ocaml-run-sample`). Both samples hold the refusals,
-`test/core/kernel/managed-refused.edn`: seventeen units, one a message, each refused with it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
+`test/core/kernel/managed-refused.edn`: a unit a message, each refused with it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
 way round, found by checking the attribute's values, and si's lowering writes only `:identity`, so no program showed it. A trap in a compiled Scheme program now ends it as the evaluator's driver does, `trap: MESSAGE` and status 72
 (`coremanaged.Traps`); it was a Go panic.
 
@@ -20689,6 +20689,137 @@ Base 1c50e705e; amd64; the host shared with other agents' runs (load 30 to 65), 
   to be integers held as Go's `int` (the unit's `num.*` operations say which) are the next step for speed, **not built**.
 - **Not built**: the other libraries (unix, str, threads) as packages; unboxed integers and floats across operations; a known tail call
   without the trampoline.
+
+### 32.20 Python, the third crop (mc-python-1222; 32.17 to 32.19 are left to Haskell's)
+
+Written before the code; 32.23 says what was built.
+
+**What is different.** Scheme's and OCaml's units are structured (`scf.*`), so the walk splits a tree. Python's unit (§26) is already a
+graph: a region of blocks ended by `cf.br` and `cf.cond-br`, an exception table's rows as `dc.prompt`s whose `:succ` is a handler's block, and values
+that wait across blocks on what was the bytecode's stack. Nothing is left to split by continuation functions: a block is a Go label. So the
+third crop does not go through `arbace.kernel.managedc`'s walk but through a second one beside it, **`arbace.kernel.managedc.graph`: the walk of
+a region of blocks**, over the same emitter, mutants, keys, refusals and package writer. It names no crop: any unit read from a machine
+with a stack and an exception table has this shape (`.class` files' too). A target gives it an operation at a time.
+
+**The strategy is `:frames`, and the frame is pyi's.** A code object becomes one Go function of pyi's `NativeFunc` type, `func(t, f) (value, error)`,
+entered by the machine at `f.PC`, as its own AOT's functions and the evaluator's are.
+
+| where | what is there |
+|---|---|
+| the frame, always | the locals (`f.Fast`), the cells, `f.Lasti` (the instruction running: the line). `sys._getframe`, `f_locals`, tracebacks and closures read them at any moment |
+| the frame, only while it waits | the values waiting on the stack, laid out as pyi's loop has them, and `f.PC`: written when the function is left at a point where it will be entered again |
+| Go variables | the waiting values otherwise, across blocks: the value at depth K is the variable `sK`, so a branch moves nothing when both sides agree on the layout; the test's answer, the error |
+
+The function is left and entered again at four kinds of points, each an entry of the switch on `f.PC`: a call that goes the stack's way, a
+yield, a handler that pyi's loop unwound to, a frame handed over while tracing. At each the frame is exactly what pyi's loop would have, so a
+frame may change hands there in both directions. That is what keeps tracing's class pyi's: at a block's start and after a call the
+function looks at `AotTracing` and gives the frame to the loop.
+
+- **`:unwind :result`.** An operation that may raise gives `(value, error)`, and an error is a jump. With a handler (the prompt the operation's block is in) it
+  goes to a stub that asks pyi for the exception (`AotHandle`: the context chained, the traceback's entry added, what the loop does before a
+  handler), puts it and the row's lasti above the prompt's depth, and jumps to the handler's block: a `try` costs nothing until it raises and
+  raising to a handler of the same function never leaves it. Without a handler, or with a tool watching, the values are written back and the
+  error is returned; the loop then unwinds as for any frame. A **tried handler is a block**, no function.
+- **A test that is a control point.** `__bool__`, `__eq__` and `__lt__` may run Python, but pyi runs a slot's method as a nested call of Go
+  (`cdepth` counts it, as CPython's C recursion does), so a frame never has to wait inside a test. The entry is therefore `:test`, statements
+  and a condition with an error's edge, and not a split. A `:bool` or `:not` whose one use is the branch after it is the branch's test: no bool object.
+- **Calls.** `core.call-indirect {:apply :python}` takes the callable and its arguments from Go variables to `AotCallV`; `:kw K` is the index of the keywords' names, which
+  the runtime binds. It runs a compiled callee inside this Go call, up to a bound of nested ones, and answers `AotStackCall` otherwise: then the
+  values are written back, the callee's frame is pushed and the function left, entered again after the call. A method taken and called in
+  one block (`getattr`, used once, as the callee) is `AotLoadMethodV` and `AotCallMethodV`: no bound method unless the frame is given away in between, when
+  one is made. A call with a star (`:spread`) always writes the frame first: its callee is known only after the arguments are unpacked.
+- **Generators and coroutines: a split, not a goroutine.** A yield writes the waiting values back, sets the PC after it and returns the value;
+  the next entry goes on there. pyi's generator is a frame already: `gi_frame`, `throw`, `close`, `gi_yieldfrom` and the finalizer read it while it waits,
+  which a goroutine's Go stack would hide, and a goroutine costs two switches a value and leaks when a generator is dropped half way.
+  An exception thrown in enters at the yield itself.
+- **The line** is `f.Lasti`, stored before each instruction that may raise, call or be seen: an event as `:slot` was for OCaml, but one store and no leave. A
+  traceback's entry and a caller's `f_lineno` are read from it. An instruction that can do neither (a constant, a move) stores nothing; an unbound local stores it on its error's way.
+  Two cannot raise and store it all the same, since they may run Python that looks at its caller: `pop`, which closes the generator of a loop that is left (its
+  `finally`), and `make-function` (a watcher of new functions). The rest without a store were looked through one by one: none calls back.
+- **Tracing** is looked at at a block's start and after a call. A tool set *inside an operator, a test or an attribute* (an `__add__` that calls
+  `sys.settrace`) is therefore seen at the next of the two, and the `line` events between are lost; pyi's loop has them. pyi's own AOT loses
+  more: it looks after a call and at a jump's target, not at the block a test falls into. A look after every operator would be a load and a branch each for a program that no one writes: a difference, stated here.
+- **`finally` and `with`** need nothing: the bytecode has the body of a `finally` twice, on the way through and in a handler that raises again, and `with`'s exit is
+  two operations. What they rest on is that no exception's edge is lost.
+
+**The instructions.** One table, unit's operation to runtime call, in the target (`arbace.kernel.managedc.python`): the instruction is decoded from the
+operation by §26.2's table read backwards, so an attribute no entry has is refused by name. The runtime calls are those pyi exports by
+value (CR11-P-D9). The instructions §31.8 gave the evaluator are not written again: their functions (`go/arbace/corepy/own.ae`) become exported, and the
+compiled code puts their operands on the frame's stack, calls, and takes the results.
+
+**The judge.** 32.9's: the essential list's 21 programs, compiled, against CPython's records; the run sample; the speed program. As in the
+evaluator's runs a program's own module is what is compiled, the stdlib's modules stay on pyi's loop; every code object of the module must
+have its compiled function (pyi's own count at the load), and those that ran compiled are counted as they first run (`corepy.Logged`, the log's `ran`
+lines): the difference is what the program never calls, or calls only while a tool watches.
+
+### 32.21 Decisions (Python; not ruled, what is built carries the recommendation)
+
+**DECISION MC-15: the walk for a graph.** (a) **A second walk, `managedc.graph`, beside the structured one, sharing the emitter and the interface's
+ideas**; (b) the graph made structured first (a loop over a switch, or a relooper), then 32.4's walk: every `sK` a cell or a frame's slot, and handlers
+that enter loops from the side need copies of blocks; (c) cf's blocks as continuation functions of the walk: a call a branch. *Recommended: (a).*
+
+**DECISION MC-16: a handler in the same function.** (a) **Jumped to, after `AotHandle` does what pyi's loop does at a handler**; (b) always
+returned to the loop, which enters the function again at the handler: no line written twice (about ten are), and a `try` in a loop costs a write-back, a
+return and an entry each time. *Recommended: (a).*
+
+**DECISION MC-17: generators.** (a) **A split at each yield over pyi's frame**; (b) a goroutine, as Scheme's `dc.*` prompts. *Recommended: (a).*
+
+**DECISION MC-18: locals.** (a) **In the frame, always**; (b) in Go variables, written back at calls: any call may reach `sys._getframe`,
+`locals()` or a debugger, so nearly every instruction would write them back. *Recommended: (a)*, (b) for a local a proof shows no call can see.
+
+### 32.22 The controls (Python)
+
+`bin/lib/core/managed-python sample`: the refusals (`managed-refused.edn`'s `:python` units, eight); `python_run_sample`, `python_run_own`,
+`python_run_ir` (§31.8's fixtures) and `managed_python` compiled, their stdout, stderr and status against pyi's loop on the same IR, every code object of theirs with its
+compiled function and no frame entered with another number of values than it has; then `managed_python` with a fault in the compiler, each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `drop-edge` | an error inside a `try` is not looked at | an `except` that is not entered |
+| `skip-handler` | an exception leaves the frame past its handlers | a `finally` that does not run |
+| `lose-value` | a yield writes None for the lowest waiting value | a generator's list whose parts waited over a yield |
+| `swap-args` | a call's first two arguments in the wrong order | the first call of two |
+| `swap-keywords` | a call's keywords' names in the wrong order | `f(1, c=3, b=4)` |
+| `no-poll` | the breaker not looked at at a loop's turn | a signal in `while True: pass`: the loop never ends |
+| `no-test-line` | a test stores no line | a `__bool__` that reads its caller's line |
+| `no-drop-line` | a dropped value stores no line | a generator closed by `break` and by `return`, its `finally` reading its caller's line |
+| `no-call-look` | tracing not looked at after a call | a tool set by a call in a function without a branch: its lines' events |
+| `no-block-look` | tracing not looked at at a block's start | a tool set inside `a + 1`, then a branch: the lines after it |
+
+The last five are the non-author review's: each fault was one no program of the first list showed, and `no-drop-line` was the compiler as it stood.
+`managed_python` is also run by **pyi's own AOT** (`managed-python`'s `mp_aot`: in pycore's module, without the C libraries' packages) against pyi's loop, which found two
+faults of `arbace.python.aot`, mended with it: the same missing line, and a method's pair left as two values in a frame that goes to pyi's loop
+(`x.m(enable_trace())`: "object is not callable"). The pair is now one value there, `AotBindMethod`'s, and no pair waits over an instruction of `AotExec`'s.
+
+`bin/lib/core/managed-python essential` judges the essential list by CPython's records.
+
+### 32.23 As built (Python)
+
+amd64; the host shared with other agents' runs (load about 28 to 45).
+
+- **Whole**: the walk of blocks (`managedc.graph`, 298 lines), the target (335), ten lines of the machine's steps beside pyi's (`py/aot_unit.go`), §31.8's 32 instructions
+  called where they are. `bin/core-kernel managed-compile python [run|essential|sample|speed]`.
+- **Compiled, nothing run**: of the 29 units py-own-1222 left in its store, 28; the other is §26's probe of a stack changed below its
+  prompt's depth, refused by name as it must be.
+- **Run**: the essential list, 21 of 21 programs with CPython's recorded output and status; of their own 278 code objects 277 ran compiled,
+  counted at each one's first run (the other is never called), no fallback to pyi. The four fixtures as pyi's loop: 23 of 23 code
+  objects ran, 85 of 90, 50 of 55 and 1 of 1; in `managed_python` 23 frames go to the loop, counted: the ones a tool set by
+  `sys.settrace` watches. The ten mutants are found. `managed_python` by pyi's own AOT is pyi's loop's output too, but for the row
+  32.20 names.
+- **Speed**, `python_run_speed.py`, the least of five interleaved runs, wall milliseconds, load 25:
+
+| | compiled | the evaluator | pyi's loop | pyi's own AOT |
+|---|---:|---:|---:|---:|
+| the program | 429 | 697 | 515 | 427 |
+| an empty program (the start) | 93 | 80 | 93 | 102 |
+
+  Without the start: 0.54 of the evaluator's time, 0.80 of the loop's, 1.03 of pyi's own AOT's. The essential list's programs are
+  nearly all start and measure nothing.
+- **No specialisation** (int, float, a list's index): the essential list asks for none. Every operation is pyi's generic function, so
+  that is where a next step for speed would look; no profile was taken.
+- **Not compiled**: the standard library's modules (pyi's loop runs them, as under the evaluator), source compiled while the program runs. A module with a code object
+  the walk refuses is named with it and left to pyi's loop whole; the build's other modules are compiled.
+- **Early events** (32.12's, asked by OCaml's review): none here. The line is one store at the instruction, after its operands, and is never left.
 
 ### 32.30 Haskell, the fourth crop: the strategy (before the code)
 
@@ -20850,6 +20981,7 @@ time is hsi's machine and Go's allocator. A known call into another module still
 **Not built**: a program that needs no loader or image (MC-31 (b)); library closures no listed program enters (a new program's are
 added by its own first run); known calls across modules (MC-35); the testsuite's programs of the essential list (their tree is not in the
 worktree); arm64, not run.
+
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
