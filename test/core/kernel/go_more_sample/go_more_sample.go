@@ -1,6 +1,7 @@
 // The sample of CR11's Go slice 2's smaller classes (doc/core/SPEC.md §28.11, A4 of the open list): method expressions,
 // unsafe's builtins, composite literals (an elided pointer's, a promoted field's key), an index of a type parameter, a
-// range over a function, package variables' initializers, a blank method (never built, its body checked).
+// range over a function, package variables' initializers, a blank method (never built, its body checked), package names
+// spelled as predeclared ones (true, nil).
 package main
 
 import (
@@ -17,6 +18,11 @@ func (p pt) area() int { return p.x * p.y }
 func (p *pt) scale(k int) { p.x *= k; p.y *= k }
 
 type shape interface{ area() int }
+
+// true and nil are the package's: a function and a variable
+func true() int { return nil + 1 }
+
+var nil = 41
 
 var late = early * 2
 
@@ -67,7 +73,7 @@ func main() {
 		fmt.Print(k, v, " ")
 	}
 	fmt.Println()
-	fmt.Println(early, late, scaled)
+	fmt.Println(early, late, scaled, true(), nil)
 }
 
 func (p pt) _() { p.x++ }

@@ -633,14 +633,19 @@
 (defn- non-null [v]
   (let [c (fresh)] [(mk-op [c] 'obj.cast [v] {:non-null true :raise nilp :form (enc (ph :arg 0))}) c]))
 
+(defn- go-name
+  "A name's Go spelling: a symbol's, or (go/id \"true\")'s, an identifier spelled as a predeclared name it shadows (doc/go/SPEC.md
+  §4.4; SPEC §28.11)."
+  [f] (if (and (seq? f) (= "go/id" (str (first f)))) (str (second f)) (str f)))
+
 (defn- symbol-op [env f]
-  (if-let [l (local env f)]
+  (if-let [l (when (symbol? f) (local env f))]
     (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:cell l)] (merge (tattrs (vnode f)) {:form (enc f)}))] [r]])
     (let [n (vnode f) r (fresh) at (merge (tattrs n) {:form (enc f)})]
       (case (:op n)
-        (:global :place-global) [[(mk-op [r] 'unit.global-get [] (assoc at :name (str f)))] [r]]
-        :func [[(mk-op [r] 'core.fn-ref [] (merge (assoc at :fn (str f)) (targs-attrs n)))] [r]]
-        :const [[(mk-op [r] 'core.const [] (assoc at :const (str f)))] [r]]
+        (:global :place-global) [[(mk-op [r] 'unit.global-get [] (assoc at :name (go-name f)))] [r]]
+        :func [[(mk-op [r] 'core.fn-ref [] (merge (assoc at :fn (go-name f)) (targs-attrs n)))] [r]]
+        :const [[(mk-op [r] 'core.const [] (assoc at :const (go-name f)))] [r]]
         :nil [[(mk-op [r] 'core.const [] at)] [r]]
         (refuse :typed "a name the checker resolved to no value: " f " " (pr-str (:op n)))))))
 
@@ -693,6 +698,8 @@
                                                                                  (targs-attrs n)))))] [r]])
       (= "zero" h) (let [rs (freshes (if (number? want) want 1))] [[(mk-op rs 'core.const [] (merge {:zero true :form (enc f)} (tattrs n)))] rs])
       (and (#{"make" "new"} h) (builtin-node? n)) (make-or-new env f n)
+      ;; (go/id "true"): a package-level name spelled as a predeclared one (a local's is refused where it is bound)
+      (and (= "go/id" (str (head f))) (string? (second f)) (#{:func :global :place-global :const} (:op n))) (symbol-op env f)
       (#{"values" "spread" "go/id"} (str (head f))) (refuse :shape "(" (head f) " ...) here")
       (stmt-heads h) (refuse :shape "the statement " h " as an expression")
       (= :call (:op n))
@@ -1267,9 +1274,9 @@
         ("go/func" "go/method")
         (let [nm (second f)]
           (if (:extern (meta nm))
-            [(mk-op [] 'core.func [] {:name (str nm) :go (keyword (subs h 3)) :extern true :form (enc f)})]
+            [(mk-op [] 'core.func [] {:name (go-name nm) :go (keyword (subs h 3)) :extern true :form (enc f)})]
             (let [[rg tpl] (fn-region {} f 2)]
-              [(mk-op [] 'core.func [] {:name (str nm) :go (keyword (subs h 3)) :form tpl} rg)])))
+              [(mk-op [] 'core.func [] {:name (go-name nm) :go (keyword (subs h 3)) :form tpl} rg)])))
         [(mk-op [] 'unit.go [] {:item (enc f)})]))))
 
 (defn- add-attrs [o m] (let [at (merge (or (:attrs (k/op-opts o)) {}) m)

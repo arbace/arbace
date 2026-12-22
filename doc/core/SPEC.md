@@ -15853,9 +15853,13 @@ variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; 
 - **range: a range over a function** (go1.23's iterators). The evaluator's range of `:range :func` has its iteration
   values' types from the function's yield's parameters, the checker's (range-types); goi's builder takes it as it takes the
   checker's (range4). Control: the loop's break past k 0, not 4 (`0p0`). The mutant (`:func` refused) fails the sample.
-- **shape** (rename, interface/convert): left. Both are the lowering's (slice 1): `(go/id "true")`, an identifier spelled as
-  a predeclared name it shadows, which the lowering refuses as a value; its binding positions and the lift's take of it are
-  a slice-1 change of their own.
+- **shape: `(go/id "true")`** (rename, interface/convert), a package-level name spelled as a predeclared one it shadows
+  (doc/go/SPEC.md §4.4). The lowering refused it as a value; a function's, a variable's or a constant's is now a name like a
+  symbol (`go-name`: `core.func :name "true"`, `core.fn-ref :fn`, `unit.global-get :name`), the form kept for the lift; the
+  evaluator's tables index such a name by its spelling (`form-name`), and an initializer's names read it. A local one
+  stays refused where it is bound (a parameter named by go/id). Fixture: go_more_sample's `func true() int { return nil + 1
+  }` and `var nil = 41`; control: true's read of nil made late's (`63`); the mutants (the lowering refusing it: the sample
+  not lowered; the tables by the form's text: `no function true`) caught.
 
 - **The package variables' initializers (CR11-G21 (b)).** goi's `build-inits` is held: each var-init tree of the
   program's package takes its values from the unit's `unit.go {:var true}` operation of its line (each region a value, read
