@@ -17332,3 +17332,57 @@ checking and printing: too slow to be a default for a program with its library.
 Not built, by name: a frame's *memory* promoted to slots (flat.frame's locals whose address stays in loads and stores: it needs an
 argument that no other pointer reaches them which uses no undefined behaviour); common subexpressions; `scf.switch` on a constant;
 inlining of a leaf with a label, a loop with a return in it, a frame or memory; loop-invariant code.
+
+### 34.9 The second step: the rules, written before the code
+
+Three passes of arbace.kernel.passes: `promote` (frame memory to slots), `cse` (a value computed once), and `inline` for leaves
+that touch memory or may trap. All three read §34.1's facts and follow control with `forward`'s own walk (one function, `flow`), so
+that a label, a loop, a `goto *` mean the same to each.
+
+**What is assumed of a frame** (PS7): the address of a byte of a running frame is had only from that activation's `flat.frame`
+operations and arithmetic on what they give. When none of it is stored, passed, returned, compared or indexed, no load, store or
+call elsewhere reaches the frame. A program that reaches it by running off another object or by a number it made up is not
+covered. Nothing else is taken from undefined behaviour: no aliasing by type, no bounds of an object inside a frame (a unit does
+not say where one object ends), no "a loop ends".
+
+**`promote`** makes a slot of a *place*, an offset of the frame with a width. It is legal when:
+
+- *P1, no address escapes*: every `flat.frame` of the function is the address (or, with constants added, part of the address) of a
+  plain load or store that stays inside the frame. One other use, an indexed one included, and the whole function is left: from an
+  address in hand any byte of the frame is a constant away.
+- *P2, one width*: every access that overlaps the place has its offset, its width and its class (integer or float; there is no
+  operation from a float's bits to an integer's). The type may differ in its sign: the slot holds what was stored, wrapped to the
+  store's type, and a load wraps it to its own. A bit-field, a wide value, a copy or a clearing of memory is not a plain access.
+- *P3, no uninitialised read*: a store of the place comes before every load of it on every path. The memory would give what an
+  earlier call left there, a slot 0. A label starts from the stores no jump can have skipped (those before the function's first
+  control), a loop's body gives its exit nothing.
+- *P4, no second entry*: a function that calls setjmp is left.
+- *P5, no other writer*: a function with a parameter in memory, with a varargs area, or that allocates on the stack is left.
+- `volatile` is not in a unit. A place that passes P1 has no other observer (a handler or a thread would need its address), so it
+  loses nothing.
+- A function none of whose operations names its frame any more has `:frame 0`, and is a leaf for `inline` if the rest allows.
+
+**`cse`** keeps the first value of an expression in a slot and reads it where the same expression comes again. It is legal when:
+
+- *E1, the expression does nothing*: its facts are reads of slots and memory, traps, flags and its frame's values. No write, no
+  call, no region, no wide value.
+- *E2, it was evaluated on every path to here*, by `flow`: an arm's values end with the arm, a label starts from nothing, a loop
+  from what neither it nor its body can change.
+- *E3, nothing it read has changed*: a write of a slot it reads ends it; a write of memory ends it when one of its loads may
+  overlap (kept only when both addresses are the same expression plus constants and the byte ranges are disjoint); a call or
+  anything unknown ends it when it loads memory or raises flags (a call may clear them).
+- *E4, a trap may be shared, never moved*: the first evaluation stays where it was; it did not trap, or the second is not reached
+  (ci never resumes after a fault). With what it read unchanged the second would not trap either.
+- A store followed by a load of the same place and type gives the load the store's value, by the same rules.
+- *Other observers*: a thread or a handler of ci runs only at a call or at a fault, so between two calls a load repeated reads the
+  same. `volatile` gives no more than that under ci. A host that lets threads run in parallel would need the unit to say it.
+
+**`inline` and traps** (PS2). A trap or a fault keeps its place among outputs, writes and other traps by construction, since the
+body stands where the call stood and `conflict?` holds it there. What an inlined trap loses is the callee's name in the fault's
+line. So:
+
+- *L1, the default*: a leaf that loads, stores or divides is inlined at a call only when each of its traps is *discharged* there: the
+  address is a parameter the body never writes, plus a constant, and the argument is an address of the caller's frame with the
+  bytes inside it; a divisor is a constant other than 0 and -1. The trace cannot change, since nothing left can trap.
+- *L2, by name only* (`inline-untraced`, not in the default list): any leaf with loads, stores and divisions. Status, output, the
+  kind of fault and its address stay; the names of inlined functions are missing from the trace.
