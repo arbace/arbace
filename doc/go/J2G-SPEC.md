@@ -2445,8 +2445,13 @@ taken back in a copy.
   what an initializer could change (`silent?` says which do not). `C_New_` keeps its own guard, for every other caller. A static
   call evaluates its arguments first and a static store its value (JLS 15.12.4, 15.26.1): these were right.
 - **The check for null is the last thing before the call** (JLS 15.12.4.4; §5.6 says so): where the Go call would check the
-  receiver first (`NN` of a pointer, the `Self_` of a private method's class interface), the arguments that could tell go to
-  temporaries. Not when the receiver is known not to be null (`never-null?`: `this`, a new object, a literal, a local that only
+  receiver first (`NN` of a pointer, the `Self_` of a private method's class interface), the check is made in the last
+  argument, `(.m r a ((inst jrt/NNAfter T) b r))`, which Go evaluates after the others, when the receiver is a pointer read twice the
+  same (`checked-last?`: an immutable local); an argument before it that throws where it stands goes to a temporary, since gc makes
+  the calls first (`ahead-of-check?`). Else the arguments that could tell go to temporaries. A temporary costs its function's frame a
+  place of its own (gc's stackalloc shares the places of values without a name only): with one for each argument of its twenty arities
+  `Compiler$CodeNodes.compile` had a frame of 7,360 bytes for 2,072, and a form at the reader's nesting bound overflowed Go's stack in
+  `eval` (go-smoke, `test/clojure/reader-nest.ae`). Not when the receiver is known not to be null (`never-null?`: `this`, a new object, a literal, a local that only
   such a value is bound to, a builder's `append`), nor for arguments that can do nothing but throw a
   `NullPointerException` themselves. The same for a field's store through a class interface: the value is evaluated before
   `Self_` (JLS 15.26.1), and an assignment used as a value has its target evaluated before its value. The outer instance of a

@@ -1314,13 +1314,40 @@
   [target]
   (not (never-null? target)))
 
+(defn- checked-last?
+  "Can the null check of receiver target, a pointer NN would check, stand in the call's last argument (jrt's NNAfter): is
+  target read twice the same?"
+  [target self?]
+  (and (not self?) (stable? target)))
+
+(defn- ahead-of-check?
+  "Must argument node, before the last, be in a temporary though the check is the last argument's: it can throw something else
+  than the check where it stands, which gc reaches after the calls of the call's operands, NNAfter's among them?"
+  [node]
+  (throws-in-place? node))
+
 (defn- receiver-and-args
-  "operands of an instance call: the receiver, then the arguments, those that could tell in temporaries when the
-  receiver's null check would else come before them (JLS 15.12.4.4: the check is the last thing before the call)."
+  "operands of an instance call: the receiver, then the arguments, evaluated before the receiver's null check when they
+  could tell (JLS 15.12.4.4: the check is the last thing before the call). The check of a stable receiver is the last
+  argument's (NNAfter; the receiver then :nn), and only what throws where it stands before it is in a temporary: gc makes
+  NNAfter's call first. Else those that could tell are in temporaries. A temporary has a place of its own in the frame of
+  its Go function (gc shares places among values without a name only), so a call's arguments in them cost a recursive
+  function its depth (Compiler$CodeNodes.compile: 7,360 bytes for 2,072)."
   [target arg-nodes ps self?]
-  (let [late (check-comes-first? target self?)]
-    (operands (cons target arg-nodes) (cons nil ps)
-              :force (when late (fn [i node] (and (pos? i) (tells? node)))))))
+  (let [late (and (check-comes-first? target self?) (some tells? arg-nodes))
+        in-last (and late (checked-last? target self?))
+        n (count arg-nodes)
+        [tv & args] (operands (cons target arg-nodes) (cons nil ps)
+                              :force (when late
+                                       (if in-last
+                                         (fn [i node] (and (pos? i) (< i n) (ahead-of-check? node)))
+                                         (fn [i node] (and (pos? i) (tells? node))))))]
+    (if (and in-last (not (:nn tv)))
+      (cons (assoc tv :nn true)
+            (concat (butlast args)
+                    [(let [a (last args)]
+                       (assoc a :x (list (list 'inst (jsym "NNAfter") (gotype (last ps))) (:x a) (:x tv))))]))
+      (cons tv args))))
 
 (defn super-struct
   "The embedded struct of the current class's superclass: (.-B t)."
