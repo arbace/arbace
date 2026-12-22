@@ -17325,10 +17325,13 @@ The controls make a unit wrong between the lowering and the emitter; each must b
 `(arbace.kernel.cljemit/install! SRCS)` puts the emitter in c2j's own run: for the sources named, `unit-method`'s code comes from
 the core, one unit at a time; what c2j adds to a unit (its line, its namespace's events), its classes' printing, pools and link plan
 stay c2j's. A unit the core refuses is c2j's whole, and counted by its class: never silently. Calls of vars are link sites as c2j's
-are (F5); a primitive fn's direct call (F6) is not made, so such a call is c2j's generic or linked one.
+are (F5), though not all: with arbace.walk, zip, string and set from the core, a run links 16502 calls where c2j's own links 16729.
+A primitive fn's direct call (F6) is not made. Neither changes what the code does, and the judge, run without links, sees neither.
 
-- `clojure-emit --forms OUT NS...`: that run on stage 0, the forms into OUT. arbace.core.reducers, arbace.reflect, arbace.walk and
-  arbace.math: every unit from the core (48, 22, 15, 50), 38 sources, 3922 classes, 0 failed.
+- `clojure-emit --forms OUT NS...`: that run on stage 0, the forms into OUT. The census's 33 namespaces of `arbace/`, arbace.core
+  among them: 61 sources compiled, 4756 classes, 0 failed; of the 33 sources' 2162 units 2161 from the core, one c2j's, the `ns`
+  form that opens arbace/core.ae (`lower constant`, as it is analyzed when arbace.core itself loads; in the census, analyzed after,
+  it is equal). The files arbace.core loads (core_print.ae, ...) are sources of their own and stay c2j's there.
 - `clojure-emit --program DIR TEST NS`: a program for `bin/arbace-go --build-program DIR`: the namespace's source as
   `core-emit.NAME`, compiled through the core, and its upstream test file run by `-main`. Its compiling step was run on stage 0
   for arbace.walk (15 of 15 units from the core, 0 failed); j2g, Go and the tests' run were not (by day; owed).
@@ -17382,7 +17385,8 @@ substance (numbering aside): arbace.math, arbace.string, arbace.zip, cr9.sample,
 arbace.spec.gen.alpha, arbace.main, arbace.core.server and arbace.spec.test.alpha, the last three, arbace.repl and
 arbace.spec.gen.alpha also by forms refused before.
 
-SAMPLE_RESULT
+Run (2026-12-22, `bin/core-kernel clojure-sample --no-twin`, corejrt.ae on stage 0): arbace.zip, arbace.xml, cr9.sample,
+cr9.unchecked, arbace.spec.gen.alpha and arbace.spec.test.alpha, every probe equal to the reference's, every control found, 0 failed.
 
 Owed: those namespaces' `clojure-sample` where not run above, and the twin's; one namespace through j2g and Go with its upstream
 tests (§33.6); arbace.pprint's census after the next seed; F6's direct calls; the two operations in the evaluators (CLJE-2).
