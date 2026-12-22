@@ -15,17 +15,20 @@ import (
 // The mode compiled (doc/core/SPEC.md §36.22, CR8-C1 to CR8-C5): a program run as the core run is, but each managed side that has a
 // target from its compiled package (bin/lib/core/bound-build --compiled, which writes the file naming them, compiled_sides.go), on
 // the same machine: Scheme's unit run by its package's Main on si's machine, OCaml's code taken from its package (coreocaml.Compiled),
-// Python's code objects attached by pyi to the IR text the package registered. JavaScript's side has no target yet (mc-js-1222) and
-// stays on corejs's evaluator; C's flat unit on CR3's. Each package counts its functions' first entries; the facts give them a side.
+// Python's code objects attached by pyi to the IR text the package registered, JavaScript's functions attached by jsi to its unit
+// (managedc.js's package registered by its Attach in the place of corejs's evaluator, mc-bound-js-1222); C's flat unit on CR3's.
+// Each package counts its functions' first entries; the facts give them a side.
 
-// compiledSide is a program's compiled sides: Scheme's entry, and the flags of the functions of Scheme's and OCaml's packages; py
-// whether Python's side was compiled. A side the compiler refused (CR8-C4 (a)) has none of these and its reason in refused: bound-build
-// leaves it to its evaluator, by name, and the facts count it so ("count SIDE refused").
+// compiledSide is a program's compiled sides: Scheme's entry, and the flags of the functions of Scheme's, OCaml's and JavaScript's
+// packages; py whether Python's side was compiled; js the JavaScript package's Attach. A side the compiler refused (CR8-C4 (a)) has
+// none of these and its reason in refused: bound-build leaves it to its evaluator, by name, and the facts count it so ("count SIDE
+// refused").
 type compiledSide struct {
-	scheme              func(*scm.M)
-	schemeFns, ocamlFns []bool
-	py                  bool
-	refused             map[string]string
+	scheme                     func(*scm.M)
+	schemeFns, ocamlFns, jsFns []bool
+	py                         bool
+	js                         func()
+	refused                    map[string]string
 }
 
 var (
@@ -62,7 +65,23 @@ func schemeCompiled() func(*scm.M) {
 func ocamlCompiled() bool {
 	return compiledNow != nil && compiledNow.refused["ocaml"] == "" && !skipCompiled("ocaml")
 }
-func pyCompiled() bool    { return compiledNow != nil && compiledNow.py && !skipCompiled("py") }
+func pyCompiled() bool { return compiledNow != nil && compiledNow.py && !skipCompiled("py") }
+
+// jsCompiled is the JavaScript side's Attach when the program runs compiled, else nil.
+func jsCompiled() func() {
+	if compiledNow == nil || compiledNow.refused["js"] != "" || skipCompiled("js") {
+		return nil
+	}
+	return compiledNow.js
+}
+
+// jsMachine counts, when the program runs compiled, the JavaScript functions jsi's machine ran (a function the compiler left, code
+// made at run time: rt.AOTCounts) as elsewhere.
+func jsMachine(static, dynamic int) {
+	if compiledNow != nil {
+		elsewhere["js"] += static + dynamic
+	}
+}
 
 // codesOf is c's code objects: c, then its constants' code objects, in preorder (corepy's countCodes).
 func codesOf(c *py.Code) int {
@@ -88,8 +107,8 @@ func ranOf(fns []bool) int {
 // runProgram runs prog by run in mode; compiled is the core run with the compiled sides, its facts rewritten to say so and given the
 // counts: a line a side, "count SIDE RAN TOTAL ELSEWHERE" (the functions that ran compiled, those the unit has, the entries left
 // to another machine: a unit run on its evaluator or reference machine 1, Scheme's forms si compiled, Python's entries left to pyi's
-// loop), "count SIDE 0 0 ELSEWHERE refused" for a side the compiler refused (left to its evaluator, its machine's line naming the
-// reason), "count js -" (no target).
+// loop, JavaScript's functions jsi's machine ran), "count SIDE 0 0 ELSEWHERE refused" for a side the compiler refused (left to its
+// evaluator, its machine's line naming the reason).
 func runProgram(prog, path, mode, facts string, controls bool, run func(path, mode, facts string, controls bool) int) int {
 	if mode != "compiled" {
 		return run(path, mode, facts, controls)
@@ -124,9 +143,10 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 			side("ocaml", "CR11's evaluator", "the compiled unit on oi's machine", func() string {
 				return fmt.Sprintf("%d %d %d", ranOf(cs.ocamlFns), len(cs.ocamlFns), elsewhere["ocaml"])
 			})
-			t = strings.Replace(t, "\njs the lowered unit on corejs's evaluator\n", "\njs the lowered unit on corejs's evaluator (no target yet: mc-js-1222)\n", 1)
 			if prog != "duo" {
-				t += "count js -\n"
+				side("js", "corejs's evaluator", "the compiled unit on jsi's machine", func() string {
+					return fmt.Sprintf("%d %d %d", ranOf(cs.jsFns), len(cs.jsFns), elsewhere["js"])
+				})
 			}
 			if prog == "quartet" {
 				side("py", "corepy's evaluator", "the compiled module on pyi's machine", func() string {
