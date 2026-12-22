@@ -12,6 +12,9 @@
 # parts' corpora, one control each, the opam part's in an opam-* corpus), oi-check, oi-aot and oi-suite-aot (the judged subjects), python-native (its rotated parts'
 # crossed pairs), llvmi-check and mliri-aot (eval's controls of the kinds the AOT judge runs, a :swap-check's :other too, and m2g's),
 # all held. Steps whose control is waived or a crossed pair of samples outside the record (C++'s, Scheme's) hold none.
+# rt-controls-1222: a control that no part of any step can judge fails too (C's, test/c/controls.edn: data against data, the
+# corpora of its subject and reference against the corpora of each run of the steps that judge its level; a :run control's
+# reference is the recorded gcc run, its subject's corpus alone). A step's --only list is not read (c-tokens-ref's).
 # Usage: test/gate/rotation-controls-test.bash [STEPS]
 # needs: exe (the check on stage 0)
 set -u
@@ -95,8 +98,41 @@ arbace_tool -e "
                  (str nm \": the control subject \" x \" is not in :always\"))
       crop-held (for [[nm r] crop-rot :let [u (ids r)] x (distinct (crop-need nm r)) :when (u x)] x)
       bad (concat bad crop-bad)
+      ;; rt-controls-1222: the controls no part judges. A level's judge: the command's pattern, and what else it needs
+      judges {:run [\"bin/ci check \"] :dg [\"bin/ci dg\"] :annot [\"bin/ci annotations \"] :tree [\"repr-c parse-check \"]
+              :lex [\"repr-c check --tokens \"] :pp [\"repr-c check --tokens \"]
+              :gcc-digest [\"repr-c check --tokens \" \"ARBACE_C_JUDGE=gcc\"] :ref-digest [\"repr-c check --tokens \" \"REPR_C_PP_JUDGE=own\"]
+              :roundtrip [\"repr-c roundtrip \" \"ARBACE_C_JUDGE=gcc\"] :roundtrip-forms [\"repr-c roundtrip \"]
+              :roundtrip-full [\"repr-c roundtrip \"] :roundtrip-own [\"repr-c roundtrip \"]}
+      ;; a run: the corpora one command of a step holds, :all without --corpus
+      runs (vec (for [s steps p (or (seq (:parts s)) [{}])
+                      :let [cmd (str (or (:cmd p) (:cmd s)))
+                            cs (second (re-find #\"--corpus +([^ &;]+)\" cmd))]
+                      :when (not (arbace.string/includes? cmd \"--mutants-only\"))]
+                  {:cmd (str cmd \" \") :corpora (cond (nil? cs) :all
+                                                   (= cs \"{part}\") #{(str (:part p))}
+                                                   :else (set (arbace.string/split cs #\",\")))}))
+      corpus (fn [f] (first (arbace.string/split (str f) #\"/\")))
+      judged? (fn [{:keys [level subject reference]}]
+                (boolean (some (fn [{:keys [cmd corpora]}]
+                                 (and (judges level) (every? #(arbace.string/includes? cmd %) (judges level))
+                                      (or (= :all corpora)
+                                          (and (corpora (corpus subject)) (or (= :run level) (corpora (corpus reference)))))))
+                               runs)))
+      ;; the controls no step judges, each with its reason; an entry that is judged or gone fails
+      unjudged {\"_control/tokens-gcc/fannkuchredux-vs-fasta-8\"
+                \"the gcc -E digest is judged only by check --tokens under ARBACE_C_JUDGE=gcc, which no step runs: by hand\"}
+      cc (edn \"test/c/controls.edn\")
+      planted {:id \"_planted/cross-corpus\" :level :roundtrip-own :subject \"gcc-va-opt/a.c\" :reference \"gcc-cpp-c23/b.c\"}
+      lost (fn [cs] (for [c cs :when (and (not (judged? c)) (not (unjudged (:id c))))] (:id c)))
+      c-bad (concat (for [i (lost cc)] (str \"the control \" i \" (test/c/controls.edn) is judged by no part of any step\"))
+                    (for [i (keys unjudged) :when (not (some (fn [c] (and (= i (:id c)) (not (judged? c)))) cc))]
+                      (str \"the unjudged entry \" i \" is judged or not a control: remove it\"))
+                    (when-not (= [(:id planted)] (vec (lost [planted]))) [\"the planted cross-corpus control was not caught\"]))
+      _ (println (str \"     C's controls: \" (count cc) \", \" (count (filter judged? cc)) \" judged by a part, \" (count unjudged) \" by none\"))
+      bad (concat bad c-bad)
       rotated (+ (count (filter :rotate steps)) (count (filter :rotate (mapcat :parts steps))))]
   (println (str \"     the other crops: \" (count crop-rot) \" rotated steps (\" (arbace.string/join \" \" (map first crop-rot)) \"), \" (count crop-held) \" control subjects in their records\"))
   (doseq [b bad] (println \"FAIL\" b))
-  (println (str (if (seq bad) \"FAIL\" \"ok  \") \" rotation-controls: \" rotated \" rotated steps, \" (count bad) \" control subjects missing from :always\"))
+  (println (str (if (seq bad) \"FAIL\" \"ok  \") \" rotation-controls: \" rotated \" rotated steps, \" (count bad) \" failures (subjects missing from :always, controls no part judges)\"))
   (System/exit (if (seq bad) 1 0)))"
