@@ -42,7 +42,8 @@
         ^unsigned-long largest (- (bit-or (<< (conv unsigned-long (+ (- mx mn) 1)) (- p 1)) mant) (? (== nf 1) 1 0))
         ^unsigned-long m (bit-and b 4503599627370495)
         ^int e (conv int (bit-and (>> b 52) 2047))]
-    (when (and (== e 2047) (!= m 0)) (return nan))
+    ;; a NaN keeps its payload's high bits, quiet when none is left
+    (when (and (== e 2047) (!= m 0)) (return (? (and (== nf 0) (!= (>> m (- 53 p)) 0)) (bit-or sign expall (>> m (- 53 p))) nan)))
     (when (== e 2047)
       (return (? (== nf 0) (bit-or sign expall) (? (== nf 3) (bit-or sign largest) nan))))
     (when (and (== e 0) (== m 0)) (return (? (== nf 2) 0 sign)))
@@ -76,7 +77,7 @@
         ^int e (conv int (>> mag (- p 1)))
         ^double r 0.0
         ^double nan (of_bits (bit-or (<< neg 63) 9221120237041090560))]
-    (cond (and (== nf 0) (> e (+ (- mx mn) 1))) (do (when (!= mant 0) (return nan)) (set! r (of_bits 9218868437227405312)))
+    (cond (and (== nf 0) (> e (+ (- mx mn) 1))) (do (when (!= mant 0) (return (of_bits (bit-or (<< neg 63) 9218868437227405312 (<< mant (- 53 p)))))) (set! r (of_bits 9218868437227405312)))
           (and (== nf 1) (== mag (- (<< (conv unsigned-long 1) (- bits 1)) 1))) (return nan)
           (and (== nf 2) (== mag 0) (!= neg 0)) (return nan)
           (== e 0) (set! r (ldexp (conv double (conv long mant)) (- mn (- p 1))))
@@ -85,6 +86,22 @@
 
 (c/defn mlirflat_round ^double [^double x ^int p ^int mn ^int mx ^int bits ^int nf ^int mode]
   (return (mlirflat_get (mlirflat_put x p mn mx bits nf mode) p mn mx bits nf)))
+
+;; a OP b (0 +, 1 -, 2 *, 3 /) of a format no wider than f32, rounded once at a mode: the double's result, moved to its odd neighbour
+;; on the error's side when it is not exact (odd rounding: 53 bits are more than 2 * 24 + 2, so the second rounding is the only one).
+;; A sum that is zero from operands of unlike signs is -0 when rounding down (IEEE 754-2019, 6.3).
+(c/defn mlirflat_farith ^double [^double a ^double b ^int op ^int p ^int mn ^int mx ^int bits ^int nf ^int mode]
+  (let [^double r 0.0
+        ^double err 0.0]
+    (when (== op 1) (set! b (- b)))
+    (cond (<= op 1) (do (set! r (+ a b))
+                        (let [^double bb (- r a)] (set! err (+ (- a (- r bb)) (- b bb))))
+                        (when (and (== r 0.0) (== mode 1) (!= (sign_of a) (sign_of b))) (return -0.0)))
+          (== op 2) (set! r (* a b))
+          :else (do (set! r (/ a b)) (set! err (- (fma r b (- a)))) (when (< b 0.0) (set! err (- err)))))
+    (when (and (== (- r r) 0.0) (== (- err err) 0.0) (!= err 0.0) (== (bit-and (bits_of r) 1) 0))
+      (set! r (of_bits (? (== (> err 0.0) (> r 0.0)) (+ (bits_of r) 1) (- (bits_of r) 1)))))
+    (return (mlirflat_round r p mn mx bits nf mode))))
 
 ;; a * b + c for a narrow float, to be rounded once more: the product is exact in a double, the sum rounded to odd
 (c/defn mlirflat_fma ^double [^double a ^double b ^double c]

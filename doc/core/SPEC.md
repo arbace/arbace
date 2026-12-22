@@ -19854,7 +19854,7 @@ the flat `loop`, `scf.if` the flat `when`; only `cf`'s blocks and an early exit 
 | `tensor`, `bufferization` | a tensor of a dense layout as an immutable buffer of the identity layout, each operation giving a new one (§35.4, MLF-4): `empty`, `extract`, `insert`, `from_elements`, `splat`, `generate`, the slices, the reshapes, `pad`, `concat`, `cast`, `dim`; `alloc_tensor`, `to_tensor`, `to_buffer`, `materialize_in_destination`, `clone` |
 | `linalg` | on memrefs and tensors: `generic`, `reduce`, `map`, `fill`, `copy`, `transpose`, `broadcast`, `index`, the named contractions, convolutions and poolings by their maps, `pack`, `unpack`: a nest of loops, the payload's region inline |
 | `complex` | two lanes: `create`, `re`, `im`, `add`, `sub`, `neg`, `conj`, `eq`, `neq`; `mul`, `div`, `abs` as `-convert-complex-to-standard` lowers them, for f32 and f64; the rest refused by name |
-| `llvm` | the few the standard dialects' tests mix in: constants, `load`, `store`, integer and float arithmetic, `call`, branches, the vector reductions, `intr.stepvector`, `intr.matrix.*`, `insertvalue` on a memref's descriptor. A function of the `llvm` dialect is refused: that dialect is LLVM IR, whose path is §13's |
+| `llvm` | the few the standard dialects' tests mix in: constants, `load`, `store`, integer and float arithmetic, `call`, branches, the vector reductions, `intr.stepvector`, `intr.matrix.*`, `insertvalue` on a memref's descriptor, and an `llvm.func` whose types are integers, floats, vectors and pointers (one with variable arguments is refused): a function of LLVM's own features is LLVM IR, whose path is §13's |
 | `sparse_tensor` | refused: its storage, its inputs and the sparsifier's kernels are a runtime of their own (doc/mlir/MLIRI.md §4, SP1 to SP3) |
 | `async`, `gpu`, `tosa` | refused by the dialect's name |
 | `transform` | a schedule beside the payload is skipped (MLF-6) |
@@ -19874,6 +19874,20 @@ A refusal is `(ex-info ... {:mlirflat/class CLASS})`, its class a dialect or a n
   one the sign; a float out of an integer's range saturates, a NaN gives 0. The core adds no poison value of its own. A division
   by zero, or of the least value by -1, at any width, is immediate UB and stops the program as mliri does: SIGFPE, status 136.
 
+- An operation's rounding mode is its own: `arith.truncf`, and `addf`, `subf`, `mulf`, `divf` of f32 or narrower, are computed in a
+  double, moved to its odd neighbour when it is not exact and rounded once at the mode (`mlirflat_farith`); an f64's is refused, no
+  format holding its error. linalg's payloads convert their operands as `convertScalarToDtype` does, the `cast` attribute read.
+
+The attributes. An operation is lowered by reading some of its attributes, and one that is not read is a program changed without a
+word (the review of 2026-12-22 found four: the rounding modes of `addf` and its three, linalg's `cast`, a global's alignment,
+`llvm.load`'s `volatile`). So one table, `arbace/kernel/mlirflat/attrs.ae`, holds every attribute and property that the pinned .td
+files (mlir/ods.edn) give each operation lowered, with what is done with it: read; taken at given values alone; refused; or dropped,
+for one of six reasons it names (fast-math leave, a promise about poison, a hint, a name, implied by the others, the streaming
+mode). The hold is double. At run time (`guard!`) each attribute an operation carries is looked up after the operation is lowered:
+one the table does not have (a discardable one too) or has as refused is refused by name (`attr`), and one it has as read that no
+code read is refused as well. Statically, `mlir-flat attrs` compares the table with mlir/ods.edn and with the operations the
+lowering registers, both ways, so that a new operation, or a new attribute at a new pin, fails until it has its row.
+
 ### 35.4 memref
 
 A ranked memref's value is its descriptor taken apart: the allocated pointer, the aligned pointer, the offset, the sizes and the
@@ -19885,18 +19899,24 @@ address of such a descriptor.
 
 An allocation is musl's (`calloc`, its address rounded up when the operation gives an alignment past 16), so a memory read before
 it is written is zero, as mliri's (MLF-2); `memref.dealloc` is `free`. A `memref.alloca` of constant size is the frame's when it runs
-once a call, else `flat/alloc`. A `memref.global` is an object with its initializer.
+once a call, else `flat/alloc`. A `memref.global` is an object with its initializer, aligned to 64 bytes or its own `alignment` past it.
 
 ### 35.5 The judge
 
 A test's run is judged as mliri's is (`arbace.mlir.mliri/judge-run`: the test's own CHECK lines on the run's output, and its exit
-status), and the verdict must be the recorded one (test/mlir/eval-results.edn, runner-results.edn, synth-results.edn). A run the
-core fails and mliri passes is a failure of this section. The census (`census`) is static: each file of the three corpora lowered
+status), and the verdict must be the recorded one (test/mlir/eval-results.edn, runner-results.edn, synth-results.edn), a recorded
+failure's reason too, to the CHECK line. Every line of a list is accounted for: a run judged, or a refusal of the class the line
+names, else the judge fails (a refused run, one not run, a line that names no run). This section's own programs
+(test/core/kernel/mlir-flat/, the corpus `own`) must pass their CHECK lines, and its `refused-*.mlir` be refused. The census (`census`) is static: each file of the three corpora lowered
 and not run, `lowered` or refused by class and operation.
 
-The controls, each a lowering made wrong on purpose (`*mutant*`) that a run's CHECK lines must reject: a signed compare made
-unsigned (`:signed-compare`), a loop's step dropped to one (`:loop-step`), a memref's stride lost (`:stride`), the runtime
-verification's checks left out (`:verification`).
+The controls, each a lowering made wrong on purpose (`*mutant*`) that a run's CHECK lines must reject, one or more a family: a
+signed compare made unsigned (`:signed-compare`), a loop's step dropped to one (`:loop-step`), a memref's stride lost (`:stride`), a
+narrow float cut instead of rounded (`:float-round`), linalg's cast taken the other way (`:cast`), a vector's lane order lost
+(`:lane`), a tensor's insert into its operand (`:tensor-alias`), a contraction's accumulator forgotten (`:linalg-out`), a switch's
+case turned (`:switch`), the runtime verification's checks left out (`:verification`: rejected at the report's CHECK line, the
+program's own output before it accepted). `:attr` leaves the attribute table's hold out: the refused programs are lowered, and the
+judge must say so. The table's static check has four of its own.
 
 `-generate-runtime-verification` is lowered: the operations mliri's side table names (`arbace.mlir.mliri/rv-table`: each one's text
 and location as the pass prints them) get the pass's checks before them, a failed one reported as a `cf.assert`. An operation that
@@ -19905,8 +19925,8 @@ reads or writes memory after its failed check is left out and its results are ze
 ### 35.6 As built
 
 `bin/core-kernel mlir-flat` (bin/lib/core/mlir-flat): `census`, the three corpora lowered, held to
-test/core/kernel/mlir-flat-census.edn; `run LIST`, the runs of a list on the evaluator (`ci`: its node program on ci; `native`: then
-as machine code, the output and the status the evaluator's); `sample`, the thirty runs of mlir-flat-sample.list and the four
+test/core/kernel/mlir-flat-census.edn; `attrs`, the attribute table's check; `run LIST`, the runs of a list on the evaluator (`ci`: its node program on ci; `native`: then
+as machine code, the output and the status the evaluator's); `sample`, the runs of mlir-flat-sample.list (thirty of the corpora, eight of this section's own) and the
 controls of mlir-flat-controls.list. The runtime the lowered code calls (`arbace/kernel/mlirflat/rt.c.ae`: the narrow floats, the
 saturating conversions, the memref printers and verifiers, the complex kernels) is C forms, compiled by the C crop and linked as
 musl is. CR2 judges the module's own unit; the linked program is judged only with `MLIRFLAT_JUDGE=1`, since the rest of it is C
