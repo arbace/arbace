@@ -2780,3 +2780,146 @@ tools/flatrun) is built by bin/lib/core/flat-build, with the pinned toolchain, f
 Arbace's executable.
 
 The other kinds left after §23 are in §23.3; the first entries are CR12-P44.
+
+## 25. First entries, aliases and the memory windows (cr12-entry-1222), as built
+
+The user ruled CR12-P44 (c) (2026-12-22): a caller's direct callees are checked, and their `fntab` entries filled, at the
+caller's own first entry; calls through pointers keep the step. The invariant stays: no word runs unchecked. Built from
+685f11276 on both ISAs' shared code (go/arbace/coreflat/native.ae). amd64 was run; arm64 was checked by decode alone (§25.8).
+
+### 25.1 The design question: a first entry that is itself native
+
+A caller's first entry may be a native call, and then no Go code runs that could check its callees. The answer uses what
+the image already has: **an armed entry**.
+
+- Every native entry starts with a poll: a countdown, a branch over the yield, the yield (an exit to Go), then the body.
+- When Go checks a function that has direct callees not yet checked, it fills its `fntab` entry with the address of the
+  entry's *yield*, past the countdown. A plain entry is the address of the countdown.
+- The first native call of an armed function therefore makes the frame, runs nothing of the body and exits to Go as a yield.
+  Go (`run`) sees a function whose callees are still to be looked at: `lookAhead` checks them and fills their entries, armed or
+  plain, makes the function's own entry plain, and resumes after the poll.
+- A function with nothing left to check gets a plain entry at once.
+
+No instruction, exit kind or image format changed, and the poll's shape was already part of the load check (`checkPolls`,
+`checkX86`). Checking stays lazy, one level ahead. `fill` is the one writer of `fntab`, and it refuses by name
+(`refused-entry`, "its words not checked") a function whose check has not passed.
+
+| case | what happens |
+|---|---|
+| a callee the emitter refused | it has no code: its entry stays 0 and each call is the evaluator's step |
+| a callee whose check fails | `refused-load` in the report, its entry stays 0, the evaluator runs it |
+| recursion, direct or mutual | the function is already checked when its callees are looked at, so its entry is filled plain |
+| a setjmp prompt; a function reached through a pointer alone | entered from Go, as before; its callees are looked at then |
+| two threads entering at once | not possible: crt's scheduler runs one goroutine at a time, and a check has no switch point. Once a second thread exists, native calls are off (context word 21), as before |
+
+**The cost.** More functions are checked than run, by one level: 20 for 11 (binary-trees), 43 for 28 (85_asm), 69 for 51 (fft).
+The largest single look-ahead seen is printf_core's: 13 callees, 12972 instructions. `flatrun --native-check` decodes a whole
+image of 124677 instructions in 0.41 s, process start and load included, so that look-ahead is at most about 45 ms on this
+host under load. The run times with and without it are within the noise of a loaded host (85_asm: 371, 358, 371 ms without;
+460, 258, 290 ms with).
+
+### 25.2 Aliases (CR12-P52)
+
+musl names functions of the unit by weak and strong aliases (`__init_tls`, `__libc_start_init`, `dummy`). The emitter knew no
+native entry under an alias's index, so each call by one stepped, and the census read it as "a native of ci". **§22.1's row
+"a native of ci (a system call), 2737" is therefore too high**: 4 to 13 of a program's steps in the five of §25.4 were calls by an
+alias. How many of the 2737 were is not established.
+
+An alias of a natively callable function is now callable under its own index: the loader fills its entry with its
+function's. The frame carries the alias's index, as the evaluator's does (a fault's trace names the alias), so a function that has an
+alias saves the context's index in a call's record, not its own as an immediate. The code of every other function is unchanged.
+
+### 25.3 The memory windows (CR12-P53)
+
+The four windows (§4, §5) were fixed: the main stack, the data, brk's heap, the read-only data. Any access to an mmap'd slab
+stepped, and musl's malloc takes its groups from mmap. The 118 loads and stores of §23.3 are mostly a second thread's stack,
+which is such a mapping; but the census's programs hide the larger case, since they allocate little. binary-trees at depth
+12 ran natively in 42 and 61 s (two runs, the host's load different), against 20.5 s on the evaluator.
+
+- A load's, store's, copy's or fill's step gives a window to the slab its address lies in, when none covers it (`cover`): a writable slab the
+  second or the third window in turn, a read-only one the fourth. `window` leaves a writable window empty for a read-only slab.
+- A second thread's stack is its first window from the start.
+- After every call's step, the only one that can unmap, each window's slab is looked up again; one that was unmapped, split or
+  replaced gives its window back to its first slab (`set`).
+
+Which slabs the windows cover changes only which accesses step, never what one gives. No instruction changed.
+
+### 25.4 What it gives (amd64)
+
+Steps, each run with the evaluator's status and output. "Before" is this tree with `--native-ahead off` over the image emitted without aliases;
+§22.1 and §23.3 give the corpora's (arm64).
+
+| program | before | look-ahead | and aliases | entered from Go, before and after |
+|---|---|---|---|---|
+| tcc-tests2/85_asm-outside-function | 36 | 18 | 11 | 28, 4 |
+| torture-execute/20000112-1 | 23 | 15 | 7 | 17, 3 |
+| compcert/fft | 64 | 26 | 13 | 51, 4 |
+| gcc.dg/c23-float-7a | 26 | 21 | 13 | 14, 3 |
+| benchmarksgame/binary-trees (default) | 13 | 9 | 5 | 11, 3 |
+| ci-run/atomic-gcc | not measured | not measured | 21 | not measured, 4 |
+
+The census of these six after (`arbace.kernel.native.census --isa amd64`), 70 steps: ci's natives 42, calls through pointers
+15, long double loads, stores and conversions 8, a NaN's loads, store and add 4, a byte load 1 (atol's; its cause not
+established). **No direct call with a native path steps any more.**
+
+The windows, `--native-windows off` against on:
+
+| program | off | on |
+|---|---|---|
+| ci-run/thread-abort, steps | 167 (flat.load 69, flat.store 44, flat.zero 4) | 51 (1, 1, 0) |
+| native-map, loads and stores that step | 23040 | 4 |
+| binary-trees 8, steps | 1424382 | 296965 |
+| binary-trees 12, time (one run each, a loaded host) | 61.4 s | 13.5 s (the evaluator 20.5 s, measured earlier) |
+
+binary-trees still steps where one operation alternates between more mappings than there are windows, and at 29250 calls.
+
+### 25.5 Calls through pointers: not built (CR12-P51)
+
+All 15 of the six programs' are the first entry of a function reached only through a pointer: `libc_start_main_stage2`, `main`
+and stdout's write, 2 or 3 a program, native afterwards. The ruling keeps their step.
+
+### 25.6 The fixtures and controls (`native-sample --only entry`, 14 rows, inside native-sample)
+
+| row | what it holds |
+|---|---|
+| first entries; the same with Go's stack moved | native-entry as the evaluator, the exact list of who was checked at whose entry, 13 and 1 call steps, no yield |
+| path ahead-off | the check at each function's own entry from Go: 32 and 1 |
+| control entry-unchecked | entries asked for without a check: 20 refused by name |
+| control entry-word | a word of a callee changed: refused at its caller's first entry, before it runs |
+| control entry-refused | a callee the emitter refused: its 2 calls step |
+| alias trap; control alias-name | a fault under an alias has the evaluator's trace; with the index an immediate it names the wrong function |
+| windows native-map (none, u, s) | mappings, one unmapped and mapped again, a thread's stack; a load and a store after munmap fault as the evaluator |
+| control windows-stale (none, u, s) | a window kept past its munmap: rejected in all three |
+
+**Mutants** of the loader (by hand, once): `fill` without its guard, a failed callee's check ignored, no armed entry, an armed
+entry not made plain, an alias's entry not filled, no `cover`, a thread's stack not its first window: seven, each caught by a
+row above. An eighth, marking a function as looked at after its callees and not before, is equivalent and not caught.
+
+Older rows whose patterns counted first entries were loosened to take 0 or 1. `wlstack-moved` and `control wlheap-off` now run
+with `--native-ahead off`, since they need the step that look-ahead removes.
+
+### 25.7 Decisions (CR12-P50 to CR12-P53; none ruled, each built as recommended)
+
+> **CR12-P50. How a native first entry reaches Go.** (a) the armed entry of §25.1; (b) a new exit kind in the call's sequence
+> (P44 (d)), which changes both ISAs' images and checks; (c) the callees of callees checked at once, to the closure, which
+> comes near to checking everything at load. Built and recommended: (a).
+
+> **CR12-P51. Pointers' candidates.** (a) the step kept, as ruled; (b) the candidates of a site with at most 8 checked at the
+> caller's first entry too, which would save 2 or 3 steps a program. Built and recommended: (a).
+
+> **CR12-P52. Calls by an alias.** (a) native under the alias's own index, its trace the evaluator's; (b) resolved to the
+> function at emission, simpler, but a fault's trace would name the function and not the alias; (c) the step kept.
+> Built and recommended: (a).
+
+> **CR12-P53. Windows for mappings.** (a) four windows, reassigned at a step, the writable ones in turn; (b) more windows, which
+> lengthens every access's test; (c) fixed, as before. Four other ways of choosing the window (all three in turn; loads and
+> stores apart) gave 238887 to 372108 steps at binary-trees 8 against (a)'s 296965, and no better time: not taken. Built and
+> recommended: (a).
+
+### 25.8 The proofs, and what is owed
+
+On amd64, 2026-12-22, at f01376b99: `native-sample --only entry`, 14 judged, 0 failed. `flatrun --native-check`: native-entry 23 functions and native-map 6, on both ISAs, all passed.
+Of the older rows, those that read a report of native-sample, -agg, -fptr, -va, -shape, -wcalls or -cut were run by hand and
+held. c2j's check of the four changed namespaces: 0 failed. No new reference to an outside Java class.
+
+Not run here: the whole of native-sample, on either ISA; anything of arm64's code; the corpora at the tip.
