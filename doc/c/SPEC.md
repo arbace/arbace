@@ -2623,8 +2623,15 @@ truncated value modulo 2^64, a NaN or an infinity 0), where float and double wer
 gcc's run recorded). The oracle tier's C records (test/c/ref-gcc15.edn: gcc's runs, their status, output digest and
 first line) hold no run of a program made to show a long double's conversion out of range, so the long double column is
 read from gcc's source, not its output; its run is owed to the oracle tier (test/c/run/ftoi-x86.c under gcc 15.2 -O0).
-`_Float128` and the decimal types keep crt's `Uint64` (gcc calls libgcc's `__fixtf*` and `__bid_fix*` for them, not
-modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
+A `_Float128` converts as gcc calls libgcc for it (the 12-22 sweep's row 4; before, crt's `Uint64`, the truncation's low
+bits: `(int)(1e10F128 * one)` was 1410065408): `expand_fix` has no TFmode instruction, so a target of 32 bits or fewer takes
+`__fixtfsi` or `__fixunstfsi` (a narrower one converted to SImode first, its signedness kept, then its low bits) and a 64-bit
+one `__fixtfdi` or `__fixunstfdi`. Those are soft-fp's `_FP_TO_INT`: truncation; out of range, an infinity or a NaN the end
+of the range on the operand's sign (an unsigned conversion's 0 for a negative operand) with FE_INVALID; else FE_INEXACT for
+a fraction dropped. Its place is ci's `WFix` over crt's `QFix`, which W2I, cf2g's programs, the flat table's `w2i` and cgo's
+Go call (the native pilot refuses the conversion, as before; c2r's own translation is its slice's). Control:
+test/c/run/q128-to-int.c (its own verdict; gcc's run owed to the oracle tier). The decimal types keep crt's `Uint64` (gcc
+calls `__bid_fix*`, not modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
 emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 column, from the value's exponent and
 significand), amd64's wide class its step (CR12-A13). This is x86-64's rule on every host; an arm64 C target would need its
 own column (A64's `fcvtzs`/`fcvtzu` saturate, a NaN 0; long double there is binary128, libgcc's `__fixtfdi`); none is made.
