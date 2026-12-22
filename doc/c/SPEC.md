@@ -530,6 +530,62 @@ constant expression) or `:c/alignas-type` (a type): `alignas(16) char buf[64]` i
 Whether a `c/var` is a definition, a tentative definition or a declaration, and its linkage, are C's
 rules over its storage class and scope (6.2.2, 6.9.2), derived.
 
+**Variably modified objects** (queue 838, after-tag 59; its fix round). C23 6.7.7.3p2 (C11 6.7.6.2p2) is a constraint:
+an identifier of variably modified type has no linkage and block or function prototype scope, and an object of static or
+thread storage duration has no variable length array type. The checker refuses its breaches, each on its line with gcc
+15.2's words (c-decl.cc), once where gcc gives one:
+- grokdeclarator's `variably modified 'x' at file scope`: a file-scope object (`static`, `extern`, `_Thread_local`,
+  `thread_local` or none), a pointer to a VLA too, a file-scope `typedef`, a member of a structure or union defined at
+  file scope, a function declared or defined at file scope with a variably modified return type (after-tag 142). As gcc
+  does, each VLA in the declared type then gets size 1, so a later use of the typedef, structure or object is not
+  refused again, and an initializer is no "variable-sized object" (an array variable only through its element gets size
+  1 too, where gcc keeps its own constant size);
+- `object with variably modified type must have no linkage`: a block-scope `extern` object, and beside it finish_decl's
+  `storage size of 'x' isn't constant` when its size is not constant (`extern int a[k];`, not `extern int (*p)[k];`);
+- `non-nested function with variably modified type`: a block-scope function declaration, with no storage class or
+  `extern`, whose return type is variably modified (a GNU nested function's definition is not one);
+- finish_decl's `storage size of 'x' isn't constant`: a block-scope `static` object of variable size (a VLA, an array
+  of them, a structure with a VLA member: GNU's);
+- `function-scope 'x' implicitly auto and declared '_Thread_local'`: a block-scope `_Thread_local` or `thread_local`
+  object with neither `static` nor `extern`, whatever its type, an automatic object after it (after-tag 140; gcc names
+  `__thread` for that spelling, which the forms do not keep);
+- grokdeclarator's `size of array 'x' has non-integer type` (`size of unnamed array ...` in a type name): a size whose
+  type is not integral (6.7.7.3p1), its size then 1 as gcc's, not a VLA, so no "variably modified" follows it
+  (gcc.dg/pr93573-2.c's dg-bogus).
+
+**A size gcc folds.** gcc folds an address constant to an integer (c-fold.cc): the offsetof idiom `(char *) &((T *)
+0)->m - (char *) 0`, `(size_t) &((T *) K)->m`. Such a size is no integer constant expression. At file scope gcc keeps it
+constant with a pedwarn "variably modified 'x' at file scope" (c-decl.cc:7385-7398), an error under `-pedantic-errors`
+(gcc.dg/vla-18.c), a warning otherwise (gcc.dg/pr25682.c). The checker folds what gcc folds of these forms: a member
+(`->`, `.`, at a constant offset) or an element (a constant index) of a pointer constant `(T *) K`, its address, that
+address cast to an integer type, and two such addresses' difference, with the arithmetic over the folded integer after
+it. Such a size is constant, with the pedwarn at file scope when the size is the cast or the difference itself (the
+pedwarn is not carried through arithmetic on it). A floating constant's cast (`(int)(3.0 + 0.5)`) was already folded,
+with no pedwarn. What gcc also folds and the checker does not: the difference of two addresses of one named object (`&a[3]
+- &a[1]`, `(char *) &s.b - (char *) &s`) and comparisons of addresses. Such a size is a VLA to the checker, refused at
+file scope, where gcc only pedwarns. In a block, gcc takes a folded size that is no integer constant expression for a
+variable one (c-decl.cc:7399-7400, 7463-7465), so by this reading of c-decl.cc gcc refuses a block-scope `static` of
+such a size. The checker takes it as constant and accepts it (owed to a gcc run).
+
+A block-scope `static` pointer to a VLA, an automatic VLA and a parameter's VLA stay as they were. Before, the checker
+let these declarations through: the builder refused a static VLA ("size of an incomplete type"), and a pointer, a typedef
+or a member at file scope ran. test/c/judge/static-vla.c holds the refusals and the cases that stay accepted,
+static-vla-pedantic.c the folded sizes under `-pedantic-errors`, and static-vla-ok-run.c runs what the constraint
+allows. c.judge-test pins every line's messages. Three choices, built as recommended, **not ruled**:
+
+> **Q838-D1. A block-scope static's test.** (a) Its size is not constant (gcc's DECL_SIZE: a structure with a VLA member
+> too); built. (b) Its type is a VLA (the constraint's words, a GNU structure of variable size let through).
+> **Recommendation: (a)**: it is gcc's, and the builder could not lay such a static out anyway.
+
+> **Q838-D2. Beyond objects.** (a) A file-scope `typedef`, a file-scope structure's member and a function's return type
+> of variably modified type refused too, as gcc refuses them; built. (b) Objects alone (the item's words).
+> **Recommendation: (a)**: the same grokdeclarator test in gcc, one diagnostic family.
+
+> **Q838-D3. A size gcc folds from an address constant.** (a) Folded as gcc folds it, constant, gcc's pedwarn at file
+> scope; built. (b) A VLA as before, with a pedwarn instead of the error where the size reads no object (the review's
+> second option). **Recommendation: (a)**: the size and every `sizeof` after it are gcc's values, and a `static` of it
+> runs; (b) would keep such a structure or typedef variable in size. The block-scope difference above is (a)'s.
+
 ### 6.3 `c/declare`: functions
 
 ```
@@ -645,6 +701,40 @@ designator = :member | index-expr | [lo hi]
 Elements keep source order; brace elision is written as the source elides (the checker fills the
 aggregate as 6.7.11 says). `(c/embed ...)` may stand among the elements (§9.3), and directives (§9.2: an `#include`
 inside a table, the `#define` and `#undef` around it, CS329 (a)).
+
+**After a designator** (queue 826, after-tag 40; `test/c/run/desig-continue.c`). The elements after `(at D1 ... Dn) v` go on
+with the next subobject after the one the path names, at the path's innermost level (C11 6.7.9p17), as gcc's `set_designator`
+pushes an implicit level for each component but the last (c-typeck.cc): `{ [0].x = 1, 5 }` gives `[0].y` 5, `{ .a.b = 1, 2 }`
+gives `.a.c` 2, `{ [1][2] = 3, 4 }` gives `[1][3]` 4, and past the subobject's end they go on in the enclosing ones (`{
+[0].z = 1, 2 }` gives `[1].x` 2). A designator's value for an aggregate starts its brace elision (6.7.9p20: `{ [2] = 10, 11,
+12 }` of `struct { int B; short C[2]; }` fills element 2). The next designator starts again at the braces' level (gcc pops the
+implicit levels). The builder (`fill-list`'s `:path`) and the checker's count of an incomplete array's elements (`init-count`)
+walk the same way; AOT takes the builder's stores. Before, ci went on at the braces' level (`[1].x` 5), so gcc.dg/c99-init-1.c
+aborted. Two choices, ruled (the user, 2026-12-19: (a) both, D2 as restated with F2's converse and F3's union exception):
+
+> **Q826-D1. A GNU range followed by a path and more elements** (`{ [0 ... 2].x = 7, 8 }`). (a) The value goes to each element
+> of the range and the elements after go on in the range's last (8 is `[2].y`), as gcc's `process_init_element` keeps the
+> levels of the range's last index; built. (b) They go on after the range at the braces' level (8 is `[3].x`), ci's before.
+> **Recommendation: (a)**, gcc's (C has no ranges).
+
+> **Q826-D2. A designated value reaching an element already written by brace elision** (`{ { 1, { 2, 3 } }, [0] = 9 }`). (a)
+> It writes only the subobjects it reaches, the element's other earlier values kept (`{ 9, { 2, 3 } }`): 6.7.9p19 overrides
+> "the same subobject", and gcc's `push_init_level` takes the subobject's earlier value for an implicit level
+> (`find_init_member`); built, and a string's braces write the whole array, its rest zeroed (`[0].I = { "a" }` over `"foo"`,
+> c99-init-1's `n`). Two limits, both gcc's and built (queue 826's review, F2 and F3): **explicit braces take no earlier value**
+> (gcc calls `find_init_member` for an implicit level only): `{ [0].y = 9, [0] = { 1 } }` gives `{ 1, 0, 0 }`, the braced
+> value's subobject zeroed first; and **a union keeps an earlier value only for the same member** (`find_init_member`'s union
+> case): `{ [0].c = 5, [0].s.b = 7 }` of `union { struct { int a, b; } s; int c; }` gives `s.a` 0, the union zeroed when a
+> path or an element chooses another member than the initializer's last write of it (`{ [0].s.a = 1, [0].s.b = 7 }` keeps
+> `s.a`). (b) The whole element replaced (`{ 9, { 0, 0 } }`), ci's before. **Recommendation: (a)**.
+
+The checker's count of an unsized array's elements (`init-count`) reads a value that is not braced by its form, unchecked: a
+string, an expression of struct or union type (a name, a call, a member, a subscript, a compound literal or cast of a named
+type) writes the outermost subobject it can whole (6.7.9p13, p14), a scalar one; a value whose type the form does not tell
+counts the outermost aggregate beginning there, high and never low (queue 826's review, F1). The builder refuses an element
+past that count by name, "initializer element past the counted size", and never writes it; one walker for both is
+after-tag 49. Still counted high (F4): a union counts as one scalar, so `union { struct { int a, b; } s; int c; } c[] = {
+[0].s.a = 1, 2, 3 }` gets 3 elements where gcc gives 2.
 
 ## 7. Code
 
@@ -1295,7 +1385,12 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   unit); `T : 0` ends the unit; an unnamed bit-field does not affect the struct's alignment; plain `int`
   bit-fields are signed. Measured: `struct { char a; int b : 3; char c; }` has size 4, `c` at 2.
 - A **flexible array member** adds no size beyond the alignment it imposes.
-- **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values:
+- **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
+  bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
+  c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =
+  0x8000000000000000 }`, `long` in ci before, is `__int128`; an implicit value past a 64-bit predecessor's type is computed
+  in `__int128` or `unsigned __int128` of the predecessor's signedness, as build_enumerator does (10506-10530; refused
+  before); up to 64 bits):
   `unsigned int` when none is negative and all fit, `int` when some is negative and all fit, else
   `unsigned long` or `long` (measured: `enum { A0, A1 }` is `unsigned`, its constants `int`;
   `enum { X = 1, Y = 0x100000000 }` is `unsigned long`, C23's constants of the enumerated type).
