@@ -26,8 +26,9 @@ static char *field(char *p, char *lim, int tab) {                             //
 }
 static char *stamp(char *dest, char c) { dest[0] = c; return dest; }          //: stamp.dest - returned
 
-// 3: out-parameters: bound and count stored first, then read (by hand: the results); e read before it is written (by hand: &mut)
-static void make(int n, double **v) {                                         //: make.v out
+// 3: out-parameters: bound and count stored first, then read (by hand: the results; make's too, whose exit after its store
+// may not hand v back); e read before it is written (by hand: &mut)
+static void make(int n, double **v) {                                         //: make.v ref-mut
   *v = calloc(n, sizeof **v);
   if (*v == NULL) exit(2);
 }
