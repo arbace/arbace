@@ -136,6 +136,9 @@
         (or (seq? f) (vector? f)) (reduce + 0 (map #(reads s %) f))
         :else 0))
 
+(defn- named? "Is local s anywhere in f: a linked call's arguments are in a map, which reads does not look into." [s f]
+  (boolean (some #(= s %) (tree-seq coll? seq f))))
+
 (defn- bind [S s t]
   (let [g (str (:tag (meta s)))]
     (when (and (contains? #{"long" "double" "int" "float" "char" "short" "byte" "boolean"} g) (not= :lit (first t))) (vswap! (:prim S) assoc t g))
@@ -411,7 +414,7 @@
           let (let [[bs & body] as [S body] (fellows S bs body)]
                 (loop [bs (partition 2 bs) S S]
                   (if-let [[[s x] & more] (seq bs)]
-                    (let [x (cond-> x (and (seq? x) ('#{if let do when loop} (first x)) (zero? (long (reads s (list more body))))) unused)
+                    (let [x (cond-> x (and (seq? x) ('#{if let do when loop} (first x)) (not (named? s (list more body)))) unused)
                           t (nf S x) t (if (and (= :arr (first t)) (< 1 (reads s (list more body)))) (own-array S t) t)]
                       (cond (= t none) none
                             (:mutable (meta s)) (recur more (bind S s [:mut (step S f :mut t)]))
@@ -732,7 +735,9 @@
     ["lazy-box-of-another" "a worker's box of its long, and of the long beside" (new p.A) (new p.A) "new: nothing | get"
      {"p.A" [(method m [this self l ^:mutable b] (if (nil? b) (set! b (java.lang.Long/valueOf l)) b))]}
      {"p.A" [(method m [this self l ^:mutable b] (if (nil? b) (set! b (java.lang.Long/valueOf (f/inc l))) b))]}]
-    ["unused-used" "a discarded if's boxes, and a used one's" (if (f/a) (java.lang.Boolean/valueOf (f/b)) nil) (if (f/a) (f/b) nil) "if: static java.lang.Boolean/valueOf | nothing"]])
+    ["unused-used" "a discarded if's boxes, and a used one's" (if (f/a) (java.lang.Boolean/valueOf (f/b)) nil) (if (f/a) (f/b) nil) "if: static java.lang.Boolean/valueOf | nothing"]
+    ["object-called" "a cast's value called through a local of its class, and through one that is only an Object" (let [^arbace.lang.IFn x (cast arbace.lang.IFn (f/a))] (.invoke x))
+     (let [^java.lang.Object x (cast arbace.lang.IFn (f/a))] (.invoke x)) "call arbace.lang.IFn/invoke | untyped"]])
 
 (defn- pair-control "Each of pairs judged different as its row says, and each code equal to itself: ok still." [ok]
   (reduce (fn [ok [nm what a b why ca cb]]

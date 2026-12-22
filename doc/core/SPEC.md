@@ -21609,6 +21609,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.taken` | the conversion a primitive place makes of a call's value, `(+ (f x) 1.5)`, not one the source writes, `(long (f x))` |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
+| `:clojure.renamed`, `:clojure.boxed`, `:clojure.within`, `:clojure.prims` | names, boxes, places and types c2j reads that no value tells (CLJE-18) |
 
 With the facts two operations also exist, a region a method:
 
@@ -21628,7 +21629,7 @@ region is emitted, both among the classes a build of the loaded namespaces compi
 interfaces, a call of whose methods c2j guards: SA142); both codes, with every class they make, are brought to one normal form and
 compared. The normal form is what the code does in order: each step with an effect (a call, a var's or a mutable field's read, a cast, a throw, a branch, a loop, a new
 object), its operands terms over the steps before it. A fn's or reify's class is read where the object is made; a deftype's member
-by member. It takes away seven things and nothing else:
+by member. It takes away eight things and nothing else:
 
 - **N1 names**: of locals, temporaries, captured fields, and a captured field's place in the constructor;
 - **N2 nesting**: an expression in its use's form or bound before it, the order of effects the same;
@@ -21636,7 +21637,8 @@ by member. It takes away seven things and nothing else:
 - **N4 a value with no effect that nothing uses**;
 - **N5 one operation, two spellings**: a literal's box and the constant; an intrinsic's method and its `num` operation; a widening
   Java makes itself (never a floating value's `long`); a cast that cannot fail; a boolean and its box;
-- **N6** a `try`'s catches inside its `finally`; **N7** a loop nothing turns is a `let`.
+- **N6** a `try`'s catches inside its `finally`; **N7** a loop nothing turns is a `let`;
+- **N8** a worker's box of a parameter it takes as a long, made where first needed: one value, wherever it is first made or read.
 
 A difference is named by the first step where the two part, `STEP: C2J'S | THE EMITTER'S`. Lines are compared beside, not in the
 verdict: a form's lines agree in most steps, not in all (arbace.walk 106 of 108). A parameter whose type neither the form's tags nor
@@ -21644,7 +21646,7 @@ a single overload tells is left to j2g's resolution and matches any, unless what
 A mutable local's read is a step, and so is a new array that more than one place uses, a loop or a closure. Code the normal form
 cannot read (a name bound nowhere) is a difference.
 
-What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N7 take away wrongly. The controls test
+What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N8 take away wrongly. The controls test
 the second in part.
 
 ### 33.4 What the judge found in the lowering
@@ -21837,6 +21839,7 @@ the conversion of each site. Three controls more here (`line-as-number`, a def's
 their beginnings, separated by commas. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
 units are read, so none of its own is compiled in; not there, the run fails and says so.
 
+- `ARBACE_C2J_CORE_TEXT`, not empty: each unit goes through its printed text on its way to the emitter (§33.12, CLJE-16).
 - The run says how many units came from the core and names each left to c2j. One that is not in `test/core/c2j-core.edn`
   (`ARBACE_C2J_CORE_KNOWN` another file) with the same refusal's class fails it; one listed and no longer refused is said.
 - The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch and the kernel's sources when it is
@@ -21862,6 +21865,59 @@ census holds. *Recommended: (a)* until a whole tree built from the core has pass
 
 **DECISION CLJE-15: a primitive local a `case` gives.** (a) **The arms lowered as its class**, as `if` and `let` pass it; (b) boxed, then
 unboxed by the local: what was refused. *Recommended: (a).*
+
+### 33.12 The first compiled run (clj-run-1222)
+
+Until here the emitter's Java forms were compared, and never compiled. `bin/core-kernel clojure-emit --run DIR` makes a Go program
+twice, from c2j's units and from the core's, and runs both. The program is the smallest that can hold it: j2g without the tools'
+program, from the roots alone, so the runtime, arbace.core and what it, walk, set, string and zip load (16 namespaces), and a main
+package that loads the script it is given. `RT.load` takes a namespace's compiled code only where its source is found beside it, so the 16
+sources are embedded; they are not evaluated.
+
+What is judged: the Java forms (§33.3); the Go forms, declaration by declaration, by signature and by what each body uses and how often
+(`test/core/clojure/run/goforms.ae`: names of locals and nesting are each side's own); the run, against the oracle's recorded results
+of the assertions of Clojure's tests of walk, set and string and four files of Arbace's own forms, and 24 cases of zip by hand.
+The mutant (`test/core/clojure/run/mutant.edn`) is one function of the core's compiled arbace.walk that gives its argument back: the case
+of that function, and no other, must fail.
+
+@@RESULTS@@
+
+**What compiling found that comparing had not.** j2g refused six classes of arbace.core, "No accessible method invoke in
+java.lang.Object": a value cast to `IFn`, kept in a local, was called through a local tagged `Object`. The judge does not compare
+the locals' types, and called the forms equal. A cast's local now has the class of the cast, and the judge takes a call of a method
+`Object` has not, or an argument of a known class, from a local that is only an `Object` for a step of its own (`untyped`). It has no other
+rule on a local's type: a wrong one elsewhere is j2g's or Go's to refuse.
+
+**What the namespaces not judged before found**, each a form of `test/core/clojure/cr9/farfield.ae` that differs without its change: a class
+of another namespace found at run time by name, and an `isInstance` of one moved before a call that comes first (an order of effects
+changed); a protocol call's names; a value converted for a primitive parameter; a declared dynamic var's flag; a loop's
+primitive local. Four rules of the judge's were too narrow: boxes nothing reads, an int widened and cast back, a constant's class,
+and N8.
+
+**The speed.** Each unit was printed, read back and numbered before it was emitted: 12.8 of 23.7 s over four sources of 183 units. The
+emitter now takes the operations themselves; the judge makes both and holds them equal, value for value (an `Integer` among the
+attributes, which text reads back as a long, was the one difference).
+
+| | c2j's own | the core before | the core now |
+|---|---:|---:|---:|
+| 183 units of 4 sources, emission | 4.9 to 6.3 s | 23.7 s | 8.9 s |
+| 2,772 units of 34 sources, the whole run | 81 s | 306 s | 143 s |
+
+What is left is the lowering and the emitter in about equal parts, evaluated and not compiled here; 1.5 to 1.8 times c2j's is what this
+design can give, since c2j writes from its analysis in one step and the core in two.
+
+### 33.13 Decisions of the run (CLJE-16 to CLJE-18), not ruled: what is built carries the recommended option
+
+**DECISION CLJE-16: what a build compiles.** (a) **The operations; that their text reads back as the same is the judge's**, for each unit
+it judges, and `ARBACE_C2J_CORE_TEXT` puts a build through the text; (b) always the text: the build then proves it, at 2 times the
+time. *Recommended: (a).*
+
+**DECISION CLJE-17: a class found at run time.** (a) **c2j's own `runtime-class?` asked by the lowering, under the facts**; (b) a rule of
+the lowering's own: two that must agree. *Recommended: (a).*
+
+**DECISION CLJE-18: what c2j reads and no value tells.** c2j chooses by a local's name, by the kind of node a value came from, by a
+def's place. (a) **Each such reading a fact of its own, `:clojure.*`, that no evaluator reads**; (b) c2j changed to choose by values: better
+code in places, and every baseline of the tree moves. *Recommended: (a)* while the two are compared; (b) once c2j's emitter goes.
 
 ## 34. The passes over the flat dialect
 
