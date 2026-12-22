@@ -1070,3 +1070,14 @@ table of ten mutants and which step refuses each), and one place where a call is
 
 With it three committed node programs of today's builder: c-sample.nodes (x86-64's va_list, 92e060fd1: `cstruct-sample` had failed on main since), ops.nodes and pass-sample.nodes (the numbered names of a function's statics, 549434149, found by building at that commit and its parent). On the merged tree: cstruct-sample passes; native-exe-sample's amd64 part, the
 new ops.nodes included, has no failing row. Owed: native-sample on amd64, the cstruct corpora with the new step.
+
+## 2026-12-22 18:04 UTC: core-prov-1222 and managed-steps-1222 land
+
+core-prov-1222 (b8b38a3ca; doc/core/SPEC.md §38), CRS13 (b): provenance across the core's stages. A unit that a pass has changed names the operations each new one replaces, back to the crop's form; an image or an executable built with --pc has a table beside it, and `bin/core-kernel where` answers for an address, a fault or a core file: the instruction, the flat operation,
+the structured one, the C form and its line. Without --pc nothing is written and the bytes are the same on both processors, with the allocator off, block and loop. The non-author review placed 33 faults against gcc's line table: 20 on gcc's line, 5 a line off (a form's line is where it begins), none wrong with a fresh table. It found that an old
+table of another image was believed (the table carries the image's SHA-256 now), and that the marks would have changed the allocator's code once merged (they are not items the passes see). Three more committed node programs that no longer were the builder's, native-shape, native-va and frame-sample, are made again, each cause named by commit in the report.
+Decisions CRS13-P1 to P7, built as recommended, not ruled. A gate step of its own, core-prov-sample.
+
+managed-steps-1222 (4e0ab3a2e): JavaScript's managed compiler has a gate step (five of its 17 mutants; the whole sample takes over ten minutes); the other four crops had theirs.
+
+On the merged tree, with cstruct-seq-1222: `prov sample` 86 rows, native-exe-sample 78 rows (before the join), both 0 failed. Owed: passes-sample, native-sample, the audits of the two new steps.
