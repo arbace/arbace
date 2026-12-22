@@ -23267,10 +23267,10 @@ What is judged, and the results (2026-12-22, amd64):
   lang, which are the same on both sides, so the second program takes 45 to 150 s and 5.3 GiB.
 
 **With the review's forms** (2026-12-22, evening): the program also holds the fixtures cr9.forms (the 181 forms of the review of this work,
-one of nearly every kind) and cr9.records, 18 namespaces, 3,101 units of 38 sources from the core, none c2j's; j2g translates every class of both sides,
+one of nearly every kind) and cr9.records, 18 namespaces, 3,107 units of 38 sources from the core, none c2j's; j2g translates every class of both sides,
 the seven records among them. `calls.ae` makes 330 calls of the two, each line its value and classes, what it printed and logged, or its
-exception; the expectation is the tools' host evaluating the same script at each check. CALLSRESULT Of the Go
-forms the 16 packages differ as before, the fixtures' two in 101 declarations, by the kinds recorded and one more: the code c2j writes after a
+exception; the expectation is the tools' host evaluating the same script at each check. Both programs give the 330 lines. Of the Go
+forms the 16 packages differ as before, the fixtures' two in 104 declarations, by the kinds recorded and one more: the code c2j writes after a
 `throw` (cr9.forms/d4), which the core leaves out, so that c2j's run has four link sites more.
 
 **What compiling found that comparing had not.** j2g refused six classes of arbace.core, "No accessible method invoke in
@@ -23313,8 +23313,8 @@ code in places, and every baseline of the tree moves. *Recommended: (a)* while t
 
 ### 33.14 What is owed of the run
 
-- `--run` as a whole, from an empty DIR and Go's own cache, by night: each stage has run, emit, forms, check and mutant by the verb, j2g and
-  the build by their commands alone.
+- `--run` as a whole has run by the verb, every stage, 23 minutes with jrt and lang in Go's cache; from an empty cache, 16 minutes more, it
+  has not in one run.
 - The oracle's own driver and more of its files on such a program: j2g's roots for the reflection it uses, so jrt and lang anew.
 - The whole tree with `ARBACE_C2J_CORE=1` through j2g, Go and the suites (§33.8): this program is 16 of its namespaces.
 - `arbace.cpp.sema`, 22,800 lines, judged: it did not finish in 10 minutes. The other namespaces of arbace.repr.cpp, repr.llvm, repr.c, cpp, c
