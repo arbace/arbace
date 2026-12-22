@@ -15975,6 +15975,13 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
   control: its `:targs` removed (main refused by name, `targs`); the mutants (the lowering's case removed: main refused,
   `generic`; the unit's `:targs` not given: Each's build fails, the type parameter U uninstantiated) caught.
 
+- **prim: an index of a type parameter of no core type** (typeparam/index2: `T interface{ []int64 | [5]int64 }`,
+  `T interface{ []byte | string }`). The lowering made `x[i]` a call of goi's runtime `index`; where the checker's node is an
+  index (not a map's), it now writes `obj.array-get {:kind :tparam}`, the evaluator's index node of the element every type
+  of the set shares (§28.11's `tparam-elem`), a value unless its operand is a variable; a write `x[i] = v` was already a
+  place. Fixture: go_more_vars.go's `third[T string | []byte]` and `fourth[T []int64 | [5]int64]` (read and written);
+  control: fourth's read index 2 made 3 (`8 8`); the mutant (the lowering's case removed: third refused, `prim`) caught.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

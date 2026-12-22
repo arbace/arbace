@@ -22,19 +22,19 @@ var (
 func init() {
 	fmt.Println(order, gFirst, gSecond, gThird, gFourth)
 }
-// (lines kept so that the blank variable below is at the gFirst file's last line)
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
-//
+// an index of a type parameter of no core type, read and written (typeparam/index2)
+func third[T interface{ string | []byte }](x T) byte { return x[2] }
+
+func fourth[T interface{ []int64 | [5]int64 }](x T) int64 {
+	x[2] = 5
+	return x[2] + x[3]
+}
+
+func init() {
+	fmt.Println(third("abcd"), third([]byte("xyzw")), fourth([]int64{1, 2, 3, 4}), fourth([5]int64{1, 2, 3, 4, 5}))
+}
+
+// (lines kept so that the blank variable below is at the first file's last line)
 //
 //
 //
