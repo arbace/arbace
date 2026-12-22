@@ -678,7 +678,7 @@
 (def ^:private math-fns
   {"fabs" "fabs" "sqrt" "sqrt" "floor" "floor" "ceil" "ceil" "trunc" "trunc" "round" "round" "rint" "rint" "nearbyint" "nearbyint"
    "copysign" "copysign" "pow" "pow" "exp" "exp" "exp2" "exp2" "log" "log" "log2" "log2" "log10" "log10" "sin" "sin" "cos" "cos"
-   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "roundeven" "roundeven" "tan" "tan"})
+   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "minimumnum" "fmin" "maximumnum" "fmax" "roundeven" "roundeven" "tan" "tan"})
 
 (defn- byval-type [xs] (some #(when (and (seq? %) (= :byval (first %))) (second %)) xs))
 
@@ -746,6 +746,61 @@
       [:pre-value pre (reduce (fn [acc i] (list 'if (nz (lane i)) (list 'i i) acc)) (list 'i n) (reverse (range n)))])
     :else (no :vector nm)))
 
+(def ^:dynamic *rust-mutants* #{}) ; §26's controls of the intrinsics below (arbace.kernel.llvm.native's emit: mutants)
+
+(defn- bits64
+  "The 64-bit value x with its bits (rev) or its bytes in the other order: the bytes by __builtin_bswap64, the bits within a
+  byte by three exchanges first."
+  [x rev]
+  (let [b (fn [op a c] (list 'bin op "u64" a c))
+        ex (fn [x ^long k ^long m] (b "or" (b "and" (b "shr" x (list 'i k)) (list 'i m)) (b "shl" (b "and" x (list 'i m)) (list 'i k))))
+        steps (if (*rust-mutants* :bitrev-pairs) [[4 0x0f0f0f0f0f0f0f0f] [1 0x5555555555555555]]
+                  [[4 0x0f0f0f0f0f0f0f0f] [2 0x3333333333333333] [1 0x5555555555555555]])]
+    (list 'call (list 'fnref (lib-ref "__builtin_bswap64"))
+          [(list 'ai (if rev (reduce (fn [x [k m]] (ex x k m)) x steps) x))])))
+
+(defn- fpto-sat
+  "llvm.fpto[su]i.sat (the lowering's: LangRef's, Rust's `as`): x of type t converted to an iN of w bits, a NaN 0, a value past
+  the type's range its bound. The bounds are powers of two, exact in a double, which holds every float and double."
+  [sgn t x rt]
+  (let [w (long (int-bits rt)) wide (> w 64) u (when wide (wint w))
+        ;; a constant is its bits
+        f64 (fn [^double d] (list 'f (Double/doubleToRawLongBits d)))
+        p2 (fn [^long k] (.doubleValue (.shiftLeft BigInteger/ONE (int k))))
+        one BigInteger/ONE
+        k (fn [n] (if wide (wconst u (.mod (biginteger n) (.shiftLeft one (int w)))) (list 'i (wrap-int n w))))
+        pick (fn [c a b] (list (if wide 'wif 'if) c a b))
+        half (.shiftLeft one (int (dec w)))
+        cmp (fn [op a b] (list 'fcmp op a b))]
+    (when-not (#{'float 'double} t) (no :intrinsic "a saturating conversion of " (pr-str t)))
+    (if sgn
+      (pick (cmp "ne" x x) (k 0)
+            (pick (cmp "le" x (f64 (- (double (p2 (dec w)))))) (k half)
+                  (pick (cmp "ge" x (f64 (p2 (dec w)))) (k (if (*rust-mutants* :fpsat-max) half (.subtract half one)))
+                        (cast-node 'fptosi t x rt))))
+      ;; below 0 and a NaN both fail x > 0; (0, 1) converts to 0
+      (pick (cmp "gt" x '(f 0)) (pick (cmp "ge" x (f64 (p2 w))) (k -1) (cast-node 'fptoui t x rt)) (k 0)))))
+
+(defn- wide-overflow
+  "[R OVF] of llvm.[su](add|sub|mul).with.overflow of x and y, of wd bits past 64: the wrapped result (a W value) and whether
+  the exact one is another (I): an unsigned add's is below an operand, a signed one's sign is neither operand's, a product
+  divided by an operand not 0 is not the other (and the least value by -1)."
+  [sg op ^long wd x y]
+  (let [u (wint wd) s (swty u) r (wide-binop (symbol op) wd x y) z (wconst u 0)
+        xor (fn [a b] (list 'wbin "xor" u a b))
+        neg? (fn [e] (list 'wcmp "lt" s (wsx wd e) (wconst s 0)))
+        least (wconst u (.shiftLeft BigInteger/ONE (int (dec wd))))
+        ones (wconst u (.subtract (.shiftLeft BigInteger/ONE (int wd)) BigInteger/ONE))]
+    [r (case (str sg op)
+         "uadd" (list 'wcmp "lt" u r x)
+         "usub" (list 'wcmp "lt" u x y)
+         "umul" (list 'and (list 'wcmp "ne" u x z) (list 'wcmp "ne" u (list 'wbin "div" u r x) y))
+         "sadd" (neg? (list 'wbin "and" u (xor x r) (xor y r)))
+         "ssub" (neg? (list 'wbin "and" u (xor x y) (if (*rust-mutants* :wide-ssub) (xor y r) (xor x r))))
+         "smul" (list 'and (list 'wcmp "ne" u x z)
+                      (list 'or (list 'and (list 'wcmp "eq" u x ones) (list 'wcmp "eq" u y least))
+                            (list 'and (list 'wcmp "ne" u x ones) (list 'wcmp "ne" u (wide-binop 'sdiv wd r x) y)))))]))
+
 (defn- wide-intrinsic
   "An intrinsic on integers past 64 bits (the lowering's LL5: the counts by 64-bit limbs); else refused."
   [^String nm args rt]
@@ -787,6 +842,21 @@
       (let [sg (= "s" (subs nm 5 6))
             c (fn [op] (if sg (list 'wcmp op s (wsx wd (a 0)) (wsx wd (a 1))) (list 'wcmp op u (a 0) (a 1))))]
         [:value (norm rw (list 'bin "sub" "u64" (c "gt") (c "lt")))])
+      (re-matches #"llvm\.[su](add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
+      [:fields (wide-overflow (subs (nth parts 1) 0 1) (subs (nth parts 1) 1) wd (a 0) (a 1))]
+      (re-matches #"llvm\.[su](add|sub)\.sat\.i[0-9]+" nm)
+      (let [sg (subs (nth parts 1) 0 1) op (subs (nth parts 1) 1) [r ovf] (wide-overflow sg op wd (a 0) (a 1))
+            half (.shiftLeft BigInteger/ONE (int (dec wd)))]
+        [:value (list 'wif ovf
+                      (case (str sg op)
+                        "uadd" (wconst u (.subtract (.shiftLeft BigInteger/ONE (int wd)) BigInteger/ONE))
+                        "usub" (wconst u 0)
+                        (list 'wif (list 'wcmp "lt" s (wsx wd (a 0)) (wconst s 0)) (wconst u half) (wconst u (.subtract half BigInteger/ONE))))
+                      r)])
+      ;; the two limbs exchanged, each one's bits or bytes
+      (re-matches #"llvm\.(bitreverse|bswap)\.i128" nm)
+      (let [x (a 0) rev (= "bitreverse" (nth parts 1)) limb (fn [e] (list 'i2w u "u64" (bits64 (list 'w2i "u64" u e) rev)))]
+        [:value (list 'wbin "or" u (list 'wsh "shl" u (limb x) '(i 64)) (limb (list 'wsh "shr" u x '(i 64))))])
       :else (no :wide nm " on " wd " bits"))))
 
 (declare typeid)
@@ -872,6 +942,15 @@
                                           (list 'call (list 'fnref (lib-ref "__builtin_ctzll")) [(list 'ai (a 0))])))])
       (re-matches #"llvm\.bswap\.i(16|32|64)" nm)
       [:value (norm (w 0) (list 'call (list 'fnref (lib-ref (str "__builtin_bswap" (w 0)))) [(list 'ai (a 0))]))]
+      ;; rustc's (§26; the lowering's RE2): the bits reversed (of a narrower type, in the 64 bits' high end), the saturating
+      ;; conversions, powi by its runtime name (no body of ci's or musl's: test/rust/runtime/ci/builtins.c's)
+      (re-matches #"llvm\.bitreverse\.i[0-9]+" nm)
+      [:value (list 'bin "shr" "u64" (bits64 (a 0) true) (list 'i (- 64 (long (w 0)))))]
+      (re-matches #"llvm\.fpto[su]i\.sat\.i[0-9]+\.(f32|f64)" nm)
+      [:value (fpto-sat (= \s (nth nm 9)) (first (nth args 0)) (a 0) rt)]
+      (re-matches #"llvm\.powi\.(f32|f64)\.i32" nm)
+      [:value (lib (if (= "f32" (nth parts 2)) "__builtin_powif" "__builtin_powi") rt
+                   [(arg-node (nth args 0)) (list 'ai (sx 32 (a 1)))])]
       (re-matches #"llvm\.fsh[lr]\.i[0-9]+" nm)
       (let [wd (w 0) l (= "fshl" (nth parts 1)) x (a 0) y (a 1) c (list 'bin "rem" "u64" (a 2) (list 'i wd))]
         [:value (list 'if (list 'cmp "eq" "u64" c '(i 0)) (if l x y)
@@ -1698,6 +1777,10 @@
   (when-let [f (some #(when (and (= (first %) 'llvm/global) (= (gname (second %)) nm)) %) forms)]
     (vec (for [[_ [_ [_ prio] [_ fv]]] (rest (nth f 3))] [(gname fv) prio]))))
 
+;; C++'s personality (llvmi links C++'s runtime alone: arbace.llvm.run's cxx-personalities); arbace.kernel.llvm.native adds
+;; Rust's (its landing pads' matching, cleanup and catch-all, is the same protocol's: rsi's lowering)
+(def ^:dynamic *personalities* #{"__gxx_personality_v0" "__gcc_personality_v0"})
+
 (defn emit-module
   "A module's forms (normalized) as its fragment: {:fns :sts :objs :fcands}, the builder's shape. Refuses with
   {:direct/class CLASS}."
@@ -1765,10 +1848,10 @@
                                 :let [o (opts-of (drop 4 f))]
                                 :when (not= :available_externally (:linkage o))]
                             (let [s (gname (second f)) {:keys [key weak]} (get globals s)]
-                              ;; C++'s personality (llvmi links C++'s runtime alone: arbace.llvm.run's cxx-personalities)
+                              ;; the personality: emits no code (the matching is the runtime's)
                               (when-let [p (:personality o)]
                                 (let [g (if (vector? p) (peek p) p) pn (when (global-ref? g) (gname g))]
-                                  (when-not (#{"__gxx_personality_v0" "__gcc_personality_v0"} pn)
+                                  (when-not (*personalities* pn)
                                     (no :personality "the personality " (pr-str p)))))
                               {:k key :weak weak :item (item #(code-cmd f (fn-ref s)))})))
                 pend-check (fn [] (list 'when (list 'ld "i32" (obj-node "cx$pending" 0))
