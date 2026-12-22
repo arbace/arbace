@@ -569,8 +569,11 @@ evaluator's call step.
   nested frame's; after it, the context's SP is t's.
 - **Threads.** Native calls are off once the program starts a thread (`Sched != nil`: the arena is global). A call exit
   then sets the context's word 21 to 0, and every later call takes the slow path.
-- **Recursion depth.** A natively called frame does not count in `t.Depth`. Deep recursion runs out of the arena (8 MiB) or
-  of the C stack first, then continues through the evaluator's call step, which counts it.
+- **Recursion depth.** A natively called frame counts against ci's MaxDepth, as the evaluator's frame does (cr12-depth-1222, §33:
+  the context's depth budget, word 35, which each native call tests and counts down and each native return counts up; a step
+  in a natively called frame has the native frames above Go's in `t.Depth`). Past it, the evaluator's fault, "stack overflow"
+  (139), at the same depth (Go's stack limit raised to its ceiling; §33 names the shape that still meets Go's first). *Before §33 this line read: a natively called frame does not count in `t.Depth`, and deep recursion
+  runs out of the arena or of the C stack first. It did not: past about 296,000 frames Go's stack of a gigabyte ran out first.*
 - **Flags.** `flatrun --native-calls off` turns native calls off (the calls-off rows). `emit --no-ncall` emits the calls as
   before. `emit --no-entry-poll` leaves out the entry's poll, a control.
 - **native-sample.** `trap` is called twice in each trap run: the first call is Go's (it checks the function), so the trap is
@@ -1172,6 +1175,8 @@ class's kinds: wld 78, wbin 38, i2w 35, wst 32, w2i 19, wsh 17, wcmp 11, w 5, wn
 12860 instructions.
 
 ### 17.3 The check on amd64 (check_x86.go)
+
+(`check_a64.ae` and `check_x86.ae` are the package `go/arbace/corecheck` since core-imports-1222: SPEC.md §20.13.)
 
 At a function's first entry (as a64i's on arm64) and, without mapping, by `flatrun --native-check IMAGE` on any host:
 
@@ -4040,7 +4045,7 @@ region was added.
 - **Still 1.5 to 2.5 times gcc -O0 and 4.5 to 10 times -O1**, the better of the two modes, loading (82) left out. In the inner loops of matmul, the sieve and `av` no slot is left but the bound of `av`'s loop
   and its vector's address. What is: a window's test and a taken jump over each slow path, a compare made 0 or 1 and tested again, a move
   before most operations.
-- binary-trees gains nothing: where its time goes was not established.
+- binary-trees gains nothing: its accesses stepped, for want of a window (§32.4).
 - Code, on LIST8 and the three LLVM programs: 5 to 8% fewer instructions with `block`, 4 to 5% with `loop`.
 
 ### 30.8 Decisions, after the proof (none ruled)
@@ -4121,7 +4126,8 @@ The weak compare and exchange is the strong one. The loader's image (`--native`)
 - `test/core/exe/atomlv.c`: every way C writes and reads an `_Atomic` object; each run builds it again and counts its atomic nodes against a count
   made by hand from the source. The review found a store by subscript plain: on arm64 hardware the forbidden outcome 80589 times in 10^6 rounds.
 - `test/core/exe/atomloop.c`: atomic operations inside loops with the register allocator (§30), built with `--regs loop`. An atomic operation takes no
-  register the allocator maps: r8 on x86-64, x5 and x6 on arm64. The mutant `atom-clobber` takes r15, x3 and x4.
+  register the allocator maps: r8 on x86-64, x5 and x6 on arm64. The mutant `atom-clobber` takes r15, x3 and x4: x86-64's ends with wrong
+  sums (a status under 42), arm64's never ends, a timeout by `timeout -v`'s own line, not by the status 124.
 - Mutants, rows of `native-exe-sample`: `atom-nolock` (the counters), `atom-store` (a plain `seq_cst` store: both threads read 0),
   `atom-nofence` (the same with fences).
 - `test/core/kernel/atomic-sample.c` and the passes' mutant `atomic-weak`; `test/core/kernel/llvm-atomics.ll` for LLVM IR.
@@ -4160,3 +4166,238 @@ in the executable built before (gcc right in all):
 >
 > **CS-atomics-4. `--no-atomics`.** (a) Gone, an unknown option refused (as built); (b) kept as a word for speed. Recommended: (a): a
 > program without atomics has no atomic instruction to save.
+
+## 32. The allocator's code made shorter, and two spare windows (cr12-regs2-1222), as built
+
+§30's code took 1.5 to 2.5 times gcc -O0's time on the bench, and gained nothing on binary-trees. This section is P106 (a), then the
+two largest causes the profile showed, then binary-trees' cause and its cure. All of it is under `--regs block` and `loop`: `off` is the base's
+image (e64eb4a51) byte for byte. An executable (§27) takes none of the cold code.
+
+### 32.1 Slow paths out of line
+
+`cold!` collects code that is laid out after the function's body: an access's other windows and its step, an operation's step, a call's slow path,
+a return's rare ends. The way through the code then falls through its tests. `cold-near!` lays it out in place, jumped over, when more than 100,000
+items would lie between (arm64's conditional branches reach 1 MiB). `drop-falls!` leaves out a jump to what follows it.
+
+**The check.** A cold path goes back into the body by a backward jump, which both checks refused as a loop without its poll. They now take
+a backward branch that is not a poll's only when no cycle of the code is left without a poll or an exit to Go (`unpolled`, a walk over each
+instruction's two ways on; a native call's return address is one). A loop emitted without its poll (`--no-poll`) is refused by that rule
+on both ISAs.
+
+### 32.2 A compare joined to its branch
+
+A compare whose very next operation tests it (an if, `&&`, `||`, a loop's condition) leaves its condition in the flags (`fuse!`, `flags!`) instead of
+making 0 or 1 and testing that. On amd64 a float's `==` and `!=` are not joined: they read the parity too.
+
+### 32.3 The two largest causes after that
+
+Samples of ten times longer runs, by the instruction's kind: n-body spent 35% in integer arithmetic (addresses, for the most part), 27% in float
+arithmetic with its NaN tests, 13% in branches and 9% in window tests; matmul 53, 16, 10 and 15. Taken, both without a new analysis:
+
+- **Address arithmetic.** An address that is only read is not copied first; x + 0 is x; a value whose one use is a variable is computed in the
+  variable's register; a constant divisor neither 0 nor -1 has no trap to test for. On amd64 alone, a sum or a product by a constant is one `lea` or
+  one three-operand `imul`, and 2^K multiplies and divides by shifts.
+- **The window tried first.** An address the function made itself from its frame or a static tries that window first, any other the heap's. It is only an
+  order: a wrong guess costs time, never a result.
+
+### 32.4 binary-trees: the windows, not the calls
+
+At depth 10 it ran **1,282,464 steps**, 1,264,491 of them loads in musl's malloc and free. The program keeps three writable slabs in use all the
+time (the data, and two mappings of malloc's), and §25's CR12-P53 has two windows for them: each load took a window from the slab the next load needed.
+A replay of depth 8's 241,032 reassignments gave 3,785 with three windows in turn, 740 with four, 470 with five.
+
+**The cure.** A slab that loses its window gets one of two **spare windows** (the context's words 29 to 34, `cover`). Only the allocator's cold code tests them, so
+an access in line is no longer and `off` behaves as before. The steps at depth 10: **14,365**, 13,383 of them calls of ci's natives. Both checks
+now refuse an access past the context's 35 words, which nothing checked before.
+
+Copies and fills (`host-range!`) do not test the spare windows: they step, and the step gives the slab a window in turn.
+
+**The limit**: four writable slabs besides the stack. A program that reads a fifth in turn with them steps at each access again, about as `off` does (the review:
+six mappings read in turn, 7,200 load steps). The result is right; only the time is lost.
+
+### 32.5 A fault found on the way
+
+With the slow path moved, an indirect call whose last candidate did not match fell into whatever came next instead of its step. Every program linked
+with musl then ended at once with status 0 (musl calls `main` with three arguments, whatever its prototype), while the fixture of §30
+passed. The call now branches to its slow path; regs-sample's letter `h` calls so, and failed before the change.
+
+### 32.6 The judge
+
+`native-sample --only regs`: **46 judged, 0 failed**. New letters: `h` (calls through pointers, constant quotients and remainders, every window), `f` (joined
+compares, NaNs on either side), `m` and `u` (mappings; a load after munmap), `d` (§32.8's M1). New rows, beside §32.8's and §32.9's:
+
+- the mutant `cc`, a joined branch on the wrong condition;
+- `--cold-near` and `--regs-no-fuse`: another image, the same results;
+- `m`'s loads step 15 times, `off`'s 17,960;
+- a spare window kept past its mapping's munmap: caught;
+- on both ISAs, a loop without its poll and an access past the context: refused.
+
+Beyond the fixture, on amd64 with `loop`, each run equal to the evaluator in status, output and fault line: native-sample (-, d, o, s, l, k, b, f, J, V), c-sample,
+pass-sample, pass2-sample, frame-sample, rv-setjmp, rv-escape, rv-sret, rv-memparam, native-map (-, u, s), native-entry (-, d), LIST8, llvm-time-matmul,
+llvm-time-sieve, llvm-bits. All their arm64 images pass the check. `off`'s images of regs-sample and native-sample are the base's byte for byte on both ISAs.
+The templates' enumeration (§9, §17.3) refuses its own controls alone and leaves no site unresolved; an executable's own forms are apart (§32.11).
+
+### 32.7 Measured (2026-12-22, amd64, a shared host)
+
+User ms, the best of 7 interleaved runs on the least used pair of cores, load 42 to 46, loading included (about 90). The first four columns are one emitter's
+modes or stages:
+
+| | `off` | `loop`, §30 | and §32.1, §32.2 | and §32.3, §32.4 | gcc -O0 | gcc -O1 |
+|---|---|---|---|---|---|---|
+| n-body | 1,050 | 339 | 297 | 317 | 146 | 48 |
+| fft | 626 | 205 | 171 | 183 (its own series) | 67 | 18 |
+| matmul | 793 | 400 | 325 | 255 | 212 | 43 |
+| sieve | 297 | 182 | 156 | 142 | 67 | 22 |
+| spectral | 334 | 331 | 291 | 200 | 99 | 45 |
+
+- **binary-trees 12**, best of 5, load 25: evaluator 21,561, `off` 15,664, `loop` before the spare windows 15,744, with them **1,114**.
+- §32.3 gives matmul and spectral a fifth to a third; n-body and fft nothing beyond the noise (10 to 20%).
+- **What is left**, loading out: matmul is 0.8 times gcc -O0's time, spectral 1.1, fft 1.4, n-body 1.6, the sieve 0.8. All are 2 to 6 times -O1's.
+- **Code**: with the spare windows' tests an image is about as long as `off`'s (binary-trees 287,151 instructions against 288,045); §30's 4 to 5% fewer
+  are gone, into code that rarely runs.
+- **n-body's rest**: a call of `root` in the inner loop (about 45 instructions, and every held value stored before it and loaded after: P103), and a NaN
+  test after each float operation, which the evaluator's results need. Neither is small.
+
+### 32.8 After part one's review (review-cr12-regs-1222: 445 random programs, 0 wrong)
+
+- **M1: a struct or an `__int128` passed by value in a loop.** The call found too few temporaries and the whole function was refused, since `with-mem!` stored the
+  loop's registers but did not lend them (G8). It lends them now, on both ISAs. The control `--regs-no-lend`: refused as before.
+- **M2: planning grew with the square of a function's jumps.** Whether a loop is entered from outside, and whether a jump is in a loop, were found by going over
+  every jump for every loop. Both now come from one walk that notes the loops around each operation. A switch of 512 cases with gotos is
+  emitted in 26.1 s, with `block` in 20.1 (the review: 128.4 and 21.9); one of 256 in 12.7 and 12.4.
+- **L1: no row ran an operation that is always its step** in a loop with registers. One does now (`--without fbin,cv,cmp`), with its control `--regs-no-step`.
+- **L2: a float register not loaded again after a step** was seen by nothing. The check below refuses it (`--regs-no-freload`).
+- **L3**: a flag given twice, a kind that is none (`--without`) and a function that is none (`--refuse`) are refused by name.
+
+- **The reviewer's kept programs, on this code**: 257 of them, 1,022 native runs with `loop`, `loop` after the passes, and `loop` with random kinds left to the evaluator,
+  each also under a random poll budget: 0 differ. 120 arm64 images of 60 of them pass the check.
+
+### 32.9 The check of registers across Go and across calls
+
+The reviewer's 17 mutants all passed the image checks, which prove shape. One property needs no knowledge of the mapping: where Go enters the code (the body,
+a step's or a yield's resume) and where a native call comes back, **no register but the context's holds anything**. So a register that some way on
+from there reads before it is written is a fault. `lostReg` (check_regs.ae) is that liveness, over the ways on `unpolled` already has, and
+each instruction's registers as the decoder reads them (amd64) or as the checked form gives them (arm64). A call's results may be read where it comes back.
+
+- It refuses `no-reload`, `no-freload`, `no-load` and `edge` on both ISAs, so these controls are now the check's and no longer run.
+- **The leaf register** (r12, x27) is not free there: it is the arena's top, and a variable only in a loop without calls. `lostLeaf` follows what it holds from
+  those places on. A read as a value where it may be the top is refused, and any read where it may be either. Controls: `no-leaf` (after a step), `no-leaf-edge`
+  (after a yield), and `jump`, whose letter `b` leaves such a loop without giving the register back. None of 787 images is refused for it:
+  84 of 21 fixtures, both ISAs, and 703 kept from earlier rounds. Not seen: its use as an address before the two ways meet, since the arena's records are addressed the same way.
+- It refuses nothing else: 593 images of both ISAs, 23,772 functions, `off` and allocated, but for the enumeration's own controls; and none of
+  native-sample.core under each of the 75 older control flags, whose rows need their broken code to run.
+- **What it does not see**: a register never stored, or stored too late, two slots in one register, a jump past a transition's moves, a copy read after its
+  variable changed. Those are still the runs' (`no-store`, `no-step`, `share`, `jump`, `alias`, `cc`). To see them the image would have to say which slot
+  each register holds.
+
+### 32.10 Decisions (CR12-P107 to CR12-P110; none ruled)
+
+> **CR12-P107. The loops' check.** (a) A backward branch without a poll taken when no cycle is left without one. (b) Cold paths ending in a poll each. (c) Slow
+> paths in line, as before. Recommended and built: (a). It asks what the poll is for, and refuses everything the old rule refused that loops.
+
+> **CR12-P108. Slabs beyond the windows in turn.** (a) Two spare windows, in the cold code. (b) More windows in every access, which P53 (b) turned down for its cost in line. (c) A
+> slab chosen by use. Recommended and built: (a), since cold code has no cost in line. `off` keeps two windows, and with it binary-trees' 15 s.
+
+> **CR12-P109. What next.** (a) Registers across calls (P103 (b) or (c)): n-body's and binary-trees' rest. (b) A window's test once a loop (P106 (b)). Recommended:
+> (a).
+
+> **CR12-P110. The registers' check.** (a) Liveness at the places Go or a call comes back, from the code alone. (b) The mapping written into the image and every store
+> and load checked against it. (c) A run that overwrites the registers at each return to Go. Recommended and built: (a). (b) would see the stores too, and makes the
+> image's format larger; (c) sees only what a test reaches.
+
+**Owed, after the goal**: §30's list, unchanged (`CORE_KERNEL_REGS=loop`), and arm64's runs, which are its host's: here its images are decoded only.
+
+### 32.11 The templates' test and an executable's own forms
+
+Since cr12-exe2-1222 the test failed: the emitters' sources hold forms that only an executable's emission makes (rsp set and read, `ldur` of a pack's bytes),
+and the enumeration took them for templates of the loader's images. It refused three of them on each ISA and left 6 sites unresolved on amd64, 2 on arm64.
+
+- The test is there so that the loader's whitelist and the loader's templates cannot drift apart. The loader must never take these forms in a unit's image, so
+  the whitelist stays as it was.
+- The engine reads the tests of `*exe*` and enumerates one emitter at a time. The loader's: no branch of an executable's alone, no `^:exe` function.
+  An executable's: what its emitter has and the loader's has not, 28 forms on amd64 and 96 on arm64 (`templates SOURCE IMAGE --exe`).
+- An own form is judged by the same check, which decodes before it asks the whitelist: it passes, or the whitelist alone refuses it and it is one of
+  the recorded forms, 7 on amd64 and 8 on arm64, registers included.
+- The emitters test `*exe*` where they write a pack (§29.4). No image changes but the control `--vargs-any`'s.
+- Controls: `control-exe`, an own form in the loader's image; `unguarded`, the source with one test of `*exe*` taken away; `own-reg`, an own form of r14 or x28.
+- `bin/core-kernel native-sample --only templates [--isa ISA]` runs these rows alone, and `--decode-only` with its others.
+- Not covered: the forms of exe.ae and exe_arm64.ae (the runtime, atomics, the start), in no enumeration. A finished executable's check compares bytes with
+  the emitted ones (§27.5) and decodes nothing.
+
+### 32.12 After part two's review (review-cr12-regs2-1222: 239 new random programs, 948 native runs, 0 wrong)
+
+- **The leaf register** was outside the registers' check: §32.9 has it now.
+- **`retarget!`** had no test that sees it broken. Letter `q` does (the reviewer's program), with the mutant `retarget-any`.
+- **`fused`** had none either. Neither C nor the passes put an operation between a compare and its branch (the passes sink the compare), so regs-far.core has
+  a second compare moved there by hand, and the mutant `fuse-far` takes that one's flags: 40 for 13.
+- **Slabs beyond four**: §32.4's limit.
+- The gate decodes only the other ISA's images (`core-native-decode`), so the whole native-sample now has §32.11's rows for the host's own.
+
+## 33. The depth of calls, native frames counted (cr12-depth-1222), as built
+
+**The probe** (arm64, at 98cb9e09f; `.tmp/depth` of its worktree): a C program recursing directly, mutually and through a function
+pointer, natively in each register mode. A native call did not count against ci's `MaxDepth` (1<<20): the deepest run that
+completed was 440,687 frames on the evaluator and about 296,000 natively (direct 296,265, mutual 299,042, through a pointer
+291,636; off, block and loop alike). Past it, Go's fatal error, `goroutine stack exceeds 1000000000-byte limit` (status 2), with
+no handler and no name, natively and on the evaluator alike: Go's stack runs out before ci's own bound, at about 1.2 KB a frame
+on the evaluator and about 1.8 KB a frame for a native call's evaluator step. (Corrected by the review of cr12-depth-1222: the
+stack that ran out is 512 MiB, not the limit's gigabyte, since a goroutine's stack doubles and 1 GiB is over 1,000,000,000
+bytes; the fatal error prints the stack's bounds, 0x20000000 bytes.) A frame of 64 bytes of locals faulted on
+ci's C stack first (8 MiB: "stack overflow", 139, at 104,628 frames, in every mode). The arena alone (8 MiB) holds about
+149,000 native frames, after which the calls take the evaluator's step, as nested frames.
+
+**The ruling, (c)** (main, 12-22): `MaxDepth` is a field of ci's `Prog`, so coreflat sets it to 1<<18 for the core's programs only
+(`coreflat.MaxDepth`, set by `coreflat.NewLoader`). Native frames count in `t.Depth`. Both sides raise "stack overflow" (139) by
+name at the same depth. ci's default stays 1<<20, so no crop's record moves. The other options, for the record: (a) ci's
+`MaxDepth` lowered for every program, and (b) a native-only bound.
+
+**As built.**
+- **The budget.** The context's word 35 (`env-depth`; `ctxWords` 36) holds the calls the native code may still make: Go sets it at
+  each entry of an activation to `MaxDepth - t.Depth`. `direct-call!` (both ISAs) loads it after the arena's test and takes the
+  call's evaluator step when it is 0; once the call is sure (after the callee's entry from the table), it counts it down. A
+  native return (`return!`, to a native caller) counts it up. An executable (§27) has none: its context's word 35 is its own
+  (exe.ae's `env-arena-end`), and it has no `MaxDepth`.
+- **The nested step.** A step from a natively called frame (`nested`) runs with `t.Depth` raised by the native frames above the
+  frame Go entered, which is the budget at entry less the word, and restored after it. So the call step a spent budget takes
+  counts as the evaluator's would and faults at `MaxDepth + 1` with the evaluator's trace (`rd < rd < ...`), and a frame the step
+  enters (a callee entered from Go again) sets its own budget from that depth. setjmp's prompts restore `t.Depth` as before.
+- **Who makes a core program.** Every unit loaded through `coreflat.LoadText` or `NewLoader`: tools/flatrun (the C, wasm, MLIR, C++
+  and Rust units the crops raise, all run by flatrun) and `corebound.OpenUnit` (tools/boundrun). ci's own programs keep 1<<20:
+  `flatrun --nodes` (the ci side of llvm-direct, mlir-flat's ci mode), `corebound.OpenNodes` (the oracle beside OpenUnit),
+  tools/cirun, clib and the crops' interpreters. A program between 262,145 and 1,048,576 frames deep would fault on the core
+  and run on ci; no record has one (the census of 12-22: no record keeps a depth, gcc's torture tests none deeper than a few
+  thousand).
+- **Not confused with the stack's size.** `MaxDepth` counts frames. The C stack (crt's 8 MiB, a thread's own size) is ci's
+  `SP`/`Lo` test, which native calls make too (`env-lo`), and `sigaltstack` is accepted and ignored (crt's system call 131
+  returns 0). A thread has its own `t.Depth`.
+
+- **Go's stack limit raised** (the review of cr12-depth-1222, finding 1). With Go's default limit, 512 MiB usable, 1<<18 left
+  2,048 bytes a frame, and an activation entered from Go takes about 2,170: Go's fatal error still came first for ordinary
+  shapes, natively after a thread had started (native calls off, CR12-P12 (a): every call the step's; the review's amd64 run
+  completed 247,223 and was fatal by 247,637) and with setjmp in each frame (completed 219,051, fatal by 219,465). tools/flatrun
+  and tools/boundrun now call `debug.SetMaxStack(2000000000)` first: Go's own ceiling (the runtime's `maxstackceiling`, twice
+  the default), so a stack of 1 GiB is usable, 4 KiB a frame at the bound. The cost: up to about 2.2 GB resident at the bound.
+- **A limit, named** (the review's finding 1, `shape n`): the evaluator's calls inside nested loops and a switch take more of
+  Go's stack a frame (the step's nested statements), and Go's fatal error (status 2) still comes before the bound: on arm64
+  with the raised limit, completed 245,625 frames and fatal by 246,718 (about 4.3 KB a frame; with Go's default, the review's
+  amd64 run: completed 126,238, fatal by 126,652). The same program natively completes 262,130 (its calls native, their frames on
+  the C stack). A lower bound (1<<17, 8 KiB a frame) would cover it; not taken here, a decision for the user. The program is the
+  review's `shape.c` (`data/rv-cr12-depth/` on the queue branch).
+
+**The row** (`bin/core-kernel native-sample --only depth`, in the whole sample too): native-depth.c, the depth of calls 262,143
+(it runs) and 262,145 (139, "stack overflow") for d, m, p, t (after a thread started and ended, so every call is the step's on
+Go's stack) and s (setjmp in each frame), on the evaluator and natively in each mode as the evaluator, and w,
+262,145 shallow calls from main (no fault); each mode's image for amd64 and arm64 passes the loader's check and reads word 35.
+**The control**: `emit --depth-uncounted` (a native call neither tested nor counted) runs past the bound (statuses 45, 53, 29)
+and must (d, m and p: t's calls and s's frames are entered from Go, where the image's count plays no part). **Two mutants the row catches**: the native return's count left out (`add ... (imm 0)`: w faults natively, `rd <
+main`) and the nested step's raise left out (d, m and p run natively past the bound).
+
+**The runs** (arm64 natively; amd64's images decoded only): the probe before at 98cb9e09f (`probe.tsv`, `bisect.tsv`), the row
+after (33 rows before w, 37 with it, 0 failed). The review's round: t and s added, failing first with Go's default limit (13
+failed of 54: t and s natively at both depths, Go's fatal error, and the control on s, since dropped), then 53 judged, 0 failed
+with the limit raised.
+
+**Open, ruled and not built here**: ci's own fault (the C crop's): on ci, Go's fatal error comes at about 1,048,000 frames,
+before ci's own bound of 1<<20, and has no name. The user's ruling (12-22, via main): (a), ci's `MaxDepth` goes to 1<<18 for
+every program after the goal; not in this slice. The small run is this probe's (`.tmp/depth/probe.tsv` and `bisect.tsv` of the
+worktree, CR3's evaluator before §33: Go's fatal error past 440,687 frames).

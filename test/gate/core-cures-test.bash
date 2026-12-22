@@ -9,7 +9,7 @@
 #  P3 core-managed-compile-python: the essential verb's judge (mp_judged): a throw, no rows.tsv, no program judged fail, an
 #     earlier run's rows never read (cleared before the judge)
 #  P4 core-java-klass: a skip under the gate (GATE_OUT set) fails unless the step's CORE_KERNEL_SKIPS lists it (klass_skip)
-#  P5 core-bound: the step names the worlds; bound-sample's bound_worlds_whole fails a world without its .expect and an .expect
+#  P5 core-bound and core-bound-worlds: the steps name the worlds; bound-sample's bound_worlds_whole fails a world without its .expect and an .expect
 #     without its part
 #  F5 the managed compilers: managed-compile makes si's module itself (bin/si aot-module) and builds under si's lock;
 #     managed-ocaml makes oi's library and driver itself and holds their locks shared; managed-python holds pycore's
@@ -113,12 +113,13 @@ bd=$t/bound; mkdir -p "$bd"; for w in $bw; do : > "$bd/$w.expect"; done
 bound_worlds_whole "$bd" "$bw" > "$t/o" && ok "P5: every world with its .expect passes ($bw)" || no "P5: $(cat "$t/o")"
 w1=${bw%% *}; mv "$bd/$w1.expect" "$t/kept.expect"
 bound_worlds_whole "$bd" "$bw" > "$t/o" && no "P5: a world without its .expect passed" || ok "P5: a world without its .expect fails ($w1)"
-mv "$t/kept.expect" "$bd/$w1.expect"; : > "$bd/quintet.expect"
+mv "$t/kept.expect" "$bd/$w1.expect"; : > "$bd/unnamed.expect"
 bound_worlds_whole "$bd" "$bw" > "$t/o" && no "P5: an .expect without its part passed" || ok "P5: an .expect without its part fails"
 bound_worlds_whole "$here/test/core/bound" "$bw" > "$t/o" && ok "P5: the checkout's test/core/bound is whole" || no "P5: the checkout: $(cat "$t/o")"
-c=$(grep -E '^   :cmd "bin/core-kernel bound && bin/core-kernel bound-sample ' "$here/test/gate/steps.edn"); miss=
-for w in $bw; do [[ " ${c%\"} " == *" $w "* ]] || miss+=" $w"; done
-[ -n "$c" ] && [ -z "$miss" ] && ok "P5: core-bound's command names every world" || no "P5: core-bound's command lacks:${miss:- its command}"
+# core-bound's and core-bound-worlds' (cr8-hs-1222: the worlds on pyi and hsi)
+c=$(sed -nE 's/^   :cmd "(bin\/core-kernel bound && )?bin\/core-kernel bound-sample ([^"&]*)"$/\2/p' "$here/test/gate/steps.edn"); miss=
+for w in $bw; do [[ " ${c//$'\n'/ } " == *" $w "* ]] || miss+=" $w"; done
+[ -n "$c" ] && [ -z "$miss" ] && ok "P5: the steps' bound-sample commands name every world" || no "P5: the steps' bound-sample commands lack:${miss:- their parts}"
 
 # ---- F5: the managed compilers make the other crops' builds they use, and hold their locks
 fr5=$t/f5; mkdir -p "$fr5/bin" "$fr5/si/aot/mod" "$fr5/oi/bin" "$fr5/mow"

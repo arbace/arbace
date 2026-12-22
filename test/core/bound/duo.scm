@@ -59,6 +59,8 @@
 (show ((primitive ml_guard) (lambda (x) ((primitive error) 'f "bad" x)) 5))
 (show ((primitive ml_guard) (lambda (x) ((primitive ml_break) "inner")) 1))
 (show ((primitive ml_guard) (lambda (x) "no") 1))
+;; and a value through it: the match's value case, reached by a static exit out of OCaml's try (cr8-mc's review F3)
+(show ((primitive ml_guard) (lambda (x) ((primitive *) x x)) 7))
 ;; Scheme's through OCaml, home again: the extents between left innermost first
 (show (caught (lambda ()
                 ((primitive ml_finally)

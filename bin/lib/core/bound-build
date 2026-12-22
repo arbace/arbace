@@ -1,12 +1,21 @@
 #!/bin/bash
 # The core's boundary (doc/core/SPEC.md §20) built outside Arbace's executable, as bin/lib/core/flat-build builds tools/flatrun: the
-# Go forms of go/arbace/{crt,ci,emu,x86i,cix86,a64i,coreflat,corebound,clib,clib/bzip2,libm,gomath,scm,coremanaged,oi,coreocaml,coreworlds,corejs} printed by repr/go (lines layout) into the
+# Go forms of go/arbace/{crt,ci,emu,x86i,cix86,coreflat,corebound,coreunits,clib,clib/bzip2,libm,gomath,scm,coremanaged,oi,coreocaml,coreworlds,corejs,corepy,hs,corehs} printed by repr/go (lines layout) into the
 # module .tmp/core-bound/go (module arbace), jsi's packages (arbace/js/..., bin/lib/repr-js/build.bash's jsi_build, linked from its
-# print: §36.13's JavaScript world) and tools/boundrun's main beside them, built by TamaGo's go (CGO_ENABLED=0, a private
+# print: §36.13's JavaScript world), pyi's (arbace/py, expat, pyexpat, pytls, linked from bin/lib/core/python-build's print: §36.16's
+# Python world; hs and corehs §36.25's Haskell world) and tools/boundrun's main beside them, built by TamaGo's go (CGO_ENABLED=0, a private
 # GOCACHE) into .tmp/core-bound/boundrun: one executable holding CR3's evaluator, ci (the oracle and today's bridge, clib), si's
 # runtime (arbace/scm) and the boundary between them. Keyed: .tmp/core-bound/key holds the digest of what the build is made from;
 # --ensure keeps the build when the key is the checkout's.
-# Usage: bin/core-kernel bound-build [--ensure]
+# --compiled (doc/core/SPEC.md §36.22, CR8-C3): the build above (kept when its key is the checkout's), then each managed side of
+# duo, trio and quartet compiled from its lowered unit in the program's text by managed-compile's own functions (arbace.kernel.managedc
+# .scheme, .ocaml and .python's `bound` verbs: a boundary's unit, its primitives looked up when it runs, its functions counted), printed
+# beside the build's packages (arbace/boundc/PROGRAM/{scheme,ocaml}, arbace/pymc/...), and tools/boundrun with one more file naming them,
+# into .tmp/core-bound/compiled/boundrun (mode `compiled`); MANAGEDC_MUTANT=NAME a compiler's fault in every side, into
+# .tmp/core-bound/compiled-NAME. JavaScript's side has no target yet (mc-js-1222): it stays the core run's; C's too. Keyed as the build.
+# --compiler-key [DIR]: the digest of the compiler's files (test/gate/steps.edn's :managedc and :core-tables) under DIR, the checkout by
+# default: the compiled key's part, which bound-sample compiled's control plants a change under
+# Usage: bin/core-kernel bound-build [--ensure | --compiled [--ensure] | --compiler-key [DIR]]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -15,9 +24,23 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 out=$root/.tmp/core-bound
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 go=$goroot/bin/go
-# coreflat links a64i (queue 682); scm the libm port and the vendored math (queue 675); coreworlds oi's machine and its evaluator (§36)
-# coreworlds and corejs jsi's machine (§36.13): its packages printed once by jsi_build, its key in this one
-pkgs="crt ci emu x86i cix86 a64i coreflat corebound clib clib/bzip2 libm gomath gomath/cmplx scm coremanaged oi coreocaml coreworlds corejs"
+# coreunits the boundary programs with a machine's side; scm the libm port and the vendored math (queue 675); coreworlds oi's machine and its evaluator (§36)
+# coreworlds and corehs hsi's machine (§36.25)
+# coreworlds and corejs jsi's machine (§36.13): its packages printed once by jsi_build, its key in this one; coreworlds and corepy
+# pyi's (§36.16): printed once by python-build, its runtime's key in this one
+pkgs="crt ci emu x86i cix86 coreflat corebound coreunits clib clib/bzip2 libm gomath gomath/cmplx scm coremanaged oi coreocaml coreworlds corejs corepy hs corehs"
+# group NAME: the paths of test/gate/steps.edn's group NAME (its one line), as the gate's step reads them: one list for both
+group() { sed -n "s/^  :$1 \[\(.*\)\]\$/\1/p" "$root/test/gate/steps.edn" | grep -o '"[^"]*"' | tr -d '"'; }
+# compiler_key DIR: the digest of the compiler's files under DIR, the groups :managedc and :core-tables (the review's F1); a
+# path the group names that DIR lacks is said so, never skipped
+compiler_key() {
+  local f; { for f in $(group managedc) $(group core-tables); do
+      if [ -e "$1/$f" ]; then (cd "$1" && find "$f" -type f | LC_ALL=C sort | xargs -d '\n' sha256sum); else echo "missing $f"; fi
+    done; } | sha256sum | cut -c1-64; }
+if [ "${1:-}" = --compiler-key ]; then
+  [ -n "$(group managedc)" ] || { echo "bound-build: no group :managedc in test/gate/steps.edn" >&2; exit 1; }
+  compiler_key "${2:-$root}"; exit 0
+fi
 mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
 key() {
   (cd "$root" && {
@@ -25,18 +48,101 @@ key() {
        find tools/boundrun bin/repr-go bin/lib/repr-go-host.bash arbace/repr/go.ae arbace/repr/go bin/lib/core/bound-build -type f; } \
        2>"$TMPDIR/bound-key.err" | LC_ALL=C sort -u | xargs -d '\n' sha256sum
      printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/bound-key.err")"
-     printf 'jsi %s\n' "$(jsi_key)"; } | sha256sum | cut -c1-64)
+     printf 'jsi %s\n' "$(jsi_key)"
+     printf 'pyi %s\n' "$("$root/bin/lib/core/python-build" --rt-key)"; } | sha256sum | cut -c1-64)
 }
+if [ "${1:-}" = --compiled ]; then
+  shift; [ -z "${1:-}" ] || [ "$1" = --ensure ] || { echo "usage: bin/core-kernel bound-build --compiled [--ensure]" >&2; exit 2; }
+  exec 9>&-
+  "$0" --ensure
+  . "$root/bin/lib/tools.bash"
+  mut=${MANAGEDC_MUTANT:-} cw=$out/compiled${MANAGEDC_MUTANT:+-$MANAGEDC_MUTANT} b=$root/test/core/bound progs="duo trio quartet"
+  ckey() {
+    { cat "$out/key"; echo "mutant $mut"; compiler_key "$root"
+      (cd "$root" && find tools/boundrun bin/build-go bin/lib/build-go bin/repr-go bin/lib/core/bound-build -type f | LC_ALL=C sort | xargs -d '\n' sha256sum)
+      for p in $progs; do sha256sum "$b/$p.core"; done; sha256sum "$b/quartet.pyir"; } | sha256sum | cut -c1-64; }
+  k=$(ckey)
+  if [ "${1:-}" = --ensure ] && [ -x "$cw/boundrun" ] && [ "$(cat "$cw/key" 2>"$TMPDIR/bound-key.err")" = "$k" ]; then
+    echo "kept $cw/boundrun (its key the checkout's)"; exit 0
+  fi
+  rm -rf "$cw"; mkdir -p "$cw/units" "$cw/src" "$cw/go/boundrun"
+  # PROGRAM CROP: the program's unit of that crop (its header's :source), as its own text
+  unit() { awk -v c=":crop :$2 " '/^\(core\/unit /{on = index($0, c) > 0} on' "$b/$1.core"; }
+  tool() { arbace_tool -m "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2); }
+  glue_imports="" glue_body=""
+  # SIDE LOG: a side's refusal (the verb's "refused: managedc: WHY", status 3): CR8-C4 (a), the side left to its evaluator, named,
+  # its reason in the glue; any other failure ends the build
+  refusal() { [ "$2" = 3 ] && grep -m1 '^refused: ' "$1" | sed 's/^refused: managedc: //; s/^refused: //; s/\\/\\\\/g; s/"/\\"/g'; }
+  for p in $progs; do
+    unit "$p" scheme > "$cw/units/$p-scheme.core"; unit "$p" ocaml > "$cw/units/$p-ocaml.core"
+    nm=$(grep -o -m1 'setglobal [A-Za-z0-9_]*!' "$b/$(sed -n 's/.*:crop :ocaml :dump "\([^"]*\)".*/\1/p' "$b/$p.core" | head -1 | sed 's|^test/core/bound/||')" | sed 's/setglobal //; s/!$//')
+    glue_body+=$'\t'"compiledSides[\"$p\"] = &compiledSide{refused: map[string]string{}}"$'\n'
+    said=""
+    st=0; tool arbace.kernel.managedc.scheme bound "$root" "$cw/units/$p-scheme.core" "$cw/src" "arbace/boundc/$p/scheme" > "$cw/$p-scheme.log" 2>&1 || st=$?
+    if [ $st = 0 ]; then
+      glue_imports+=$'\t'"${p}S \"arbace/boundc/$p/scheme\""$'\n'
+      glue_body+=$'\t'"compiledSides[\"$p\"].scheme, compiledSides[\"$p\"].schemeFns = ${p}S.Main, ${p}S.Entered"$'\n'
+      said+="Scheme's side $(tail -1 "$cw/$p-scheme.log" | sed 's/^managedc: //')"
+    elif why=$(refusal "$cw/$p-scheme.log" $st) && [ -n "$why" ]; then
+      glue_body+=$'\t'"compiledSides[\"$p\"].refused[\"scheme\"] = \"$why\""$'\n'
+      said+="Scheme's side refused, left to CR7's evaluator: $why"
+    else echo "bound-build: $p's Scheme side not compiled: $(tail -1 "$cw/$p-scheme.log")" >&2; exit 3; fi
+    st=0; tool arbace.kernel.managedc.ocaml bound "$root" "$cw/units/$p-ocaml.core" "$cw/src" "arbace/boundc/$p/ocaml" "$nm" > "$cw/$p-ocaml.log" 2>&1 || st=$?
+    if [ $st = 0 ]; then
+      glue_imports+=$'\t'"${p}O \"arbace/boundc/$p/ocaml\""$'\n'
+      glue_body+=$'\t'"compiledSides[\"$p\"].ocamlFns = ${p}O.Entered"$'\n'
+      said+=", OCaml's $(tail -1 "$cw/$p-ocaml.log" | sed 's/^managedc: //')"
+    elif why=$(refusal "$cw/$p-ocaml.log" $st) && [ -n "$why" ]; then
+      glue_body+=$'\t'"compiledSides[\"$p\"].refused[\"ocaml\"] = \"$why\""$'\n'
+      said+=", OCaml's side refused, left to CR11's evaluator: $why"
+    else echo "bound-build: $p's OCaml side not compiled: $(tail -1 "$cw/$p-ocaml.log")" >&2; exit 3; fi
+    echo "bound-build --compiled: $p: $said"
+  done
+  # Python's side (quartet's): its unit beside the IR text pyi loads, the package registered for that text (pyi's AotRegister); a
+  # module the compiler refuses is left to corepy's evaluator, named
+  unit quartet python > "$cw/units/quartet-python.core"
+  printf '%s\t%s\n' "$b/quartet.pyir" "$cw/units/quartet-python.core" > "$cw/units/python.list"
+  tool arbace.kernel.managedc.python bound "$root" "$cw/src" "$cw/units/python.list" > "$cw/quartet-python.log" 2>&1 \
+    || { echo "bound-build: quartet's Python side not compiled: $(tail -1 "$cw/quartet-python.log")" >&2; exit 3; }
+  if grep -q '^refused' "$cw/quartet-python.log"; then
+    why=$(grep -m1 '^refused' "$cw/quartet-python.log" | cut -f2 | sed 's/\\/\\\\/g; s/"/\\"/g')
+    echo "bound-build --compiled: quartet: Python's side refused, left to corepy's evaluator: $why"
+    glue_body+=$'\t'"compiledSides[\"quartet\"].refused[\"py\"] = \"${why:-refused}\""$'\n'
+  else
+    py=$(cut -f1 "$cw/quartet-python.log" | grep '^arbace/pymc/m'); glue_imports+=$'\t'"_ \"$py\""$'\n'
+    glue_body+=$'\t'"compiledSides[\"quartet\"].py = true"$'\n'
+    echo "bound-build --compiled: quartet: Python's side $py ($(cut -f2 "$cw/quartet-python.log" | head -1) code objects)"
+  fi
+  echo "bound-build --compiled: JavaScript's sides stay on corejs's evaluator (no target yet: mc-js-1222), C's on CR3's"
+  "$root/bin/build-go" --print-only --module arbace --layout lines --work "$cw/print" "$cw/src" > "$cw/print.log" 2>&1 \
+    || { tail -5 "$cw/print.log" >&2; exit 1; }
+  # the module: the build's packages as they are (links), the sides' beside them, boundrun with its glue
+  for d in "$out"/go/*/; do d=${d%/}; [ "${d##*/}" = boundrun ] || ln -s "$d" "$cw/go/${d##*/}"; done
+  cp "$out/go/go.mod" "$cw/go/"
+  [ ! -d "$cw/print/mod/boundc" ] || cp -r "$cw/print/mod/boundc" "$cw/go/"
+  [ ! -d "$cw/print/mod/pymc" ] || cp -r "$cw/print/mod/pymc" "$cw/go/"
+  cp "$root"/tools/boundrun/*.go "$cw/go/boundrun/"
+  printf '// generated by bin/lib/core/bound-build --compiled; do not edit\n\npackage main\n\nimport (\n%s)\n\nfunc init() {\n%s}\n' \
+    "$glue_imports" "$glue_body" > "$cw/go/boundrun/compiled_sides.go"
+  (cd "$cw/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 "$go" build -p 2 -trimpath -o "$cw/boundrun" ./boundrun) \
+    > "$cw/build.log" 2>&1 || { head -30 "$cw/build.log" >&2; exit 1; }
+  rm -rf "$cw/print"
+  printf '%s\n' "$k" > "$cw/key"
+  echo "built $cw/boundrun"
+  exit 0
+fi
 if [ "${1:-}" = --ensure ]; then
   if [ -x "$out/boundrun" ] && [ "$(cat "$out/key" 2>"$TMPDIR/bound-key.err")" = "$(key)" ]; then
     echo "kept $out/boundrun (its key the checkout's)"; exit 0
   fi
-elif [ -n "${1:-}" ]; then echo "usage: bin/core-kernel bound-build [--ensure]" >&2; exit 2
+elif [ -n "${1:-}" ]; then echo "usage: bin/core-kernel bound-build [--ensure | --compiled [--ensure]]" >&2; exit 2
 fi
 k=$(key)
 rm -f "$out/key"
 rm -rf "$out/go"; mkdir -p "$out/go/boundrun"
 ( unset JSI_EXE; jsi_build )
+"$root/bin/lib/core/python-build" --print
+pymod=$root/.tmp/core-python/mod
 [ -d "$jsi_dir/print/mod/js" ] || { echo "bound-build: no print of jsi's module at $jsi_dir/print/mod" >&2; exit 1; }
 printf 'module arbace\n\ngo 1.27\n' > "$out/go/go.mod"
 for p in $pkgs; do
@@ -47,6 +153,7 @@ done
 rm -f "$out"/go/*/*_test.go
 # after the tests' removal: the link is jsi's print, never changed here
 ln -s "$jsi_dir/print/mod/js" "$out/go/js"
+for p in py expat pyexpat pytls; do ln -s "$pymod/$p" "$out/go/$p"; done
 cp "$root"/tools/boundrun/*.go "$out/go/boundrun/"
 (cd "$out/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 "$go" build -p 2 -trimpath -o "$out/boundrun" ./boundrun)
 printf '%s\n' "$k" > "$out/key"
