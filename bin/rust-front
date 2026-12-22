@@ -370,8 +370,14 @@ case ${1:-} in
       : > "$d/rustc.raw"
       for f in "${fs[@]}"; do
         n=$(basename "$f"); ed=$(sed -n 's|^// rf: edition ||p' "$f")
-        (ulimit -v 8000000; "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings --error-format=json -o "$d/$n.rmeta" "$f") > "$d/$n.rustc.json" 2>&1
+        pf=""; grep -q '^#!\[no_std\]' "$f" && pf="-C panic=abort"
+        (ulimit -v 8000000; "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf --error-format=json -o "$d/$n.rmeta" "$f") > "$d/$n.rustc.json" 2>&1
         if [ -s "$d/$n.rustc.json" ] && ! grep -q "//~" "$f"; then echo "   FAIL dup $n: rustc refuses it: $(head -c 300 "$d/$n.rustc.json")"; exit 1; fi
+        # rustc's resolutions of the `//= ` lines, when the helper is built (bin/repr-rust)
+        if grep -q '^//= ' "$f" && [ -x "$helper" ]; then
+          (ulimit -v 8000000; "$helper" rustc --resolve "$d/$n.res" -- --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf -o "$d/$n.rmeta" "$f") > "$d/$n.rsdump.log" 2>&1
+          diff <(sed -n 's|^//= ||p' "$f") "$d/$n.res" > "$d/diff.txt" || { echo "   FAIL dup $n: rustc resolves otherwise: $(head -3 "$d/diff.txt")"; exit 1; }
+        fi
         sed -n -E 's/.*"rendered":"error\[('"$codes"')\]: (([^\\]|\\[^n])*)\\n +--> [^ ]*:([0-9]+:[0-9]+)\\n.*/'"$n"' \4 \1 \2/p' "$d/$n.rustc.json" >> "$d/rustc.raw"
       done
       if diff <(sort "$d/ours.txt") <(sort "$d/rustc.raw") > "$d/diff.txt"; then echo "dup-check: rustc's $(wc -l < "$d/rustc.raw") errors of these codes, each at its place and in its words"

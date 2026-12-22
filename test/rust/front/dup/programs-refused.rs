@@ -184,3 +184,25 @@ mod c { pub struct T { pub a: u8 } } mod a { pub use super::c::T; pub fn T() {} 
 fn u<'_, '_, T, T>(a: T) {} fn main() {} //~ E0403 E0403
 //# x_f15_static_lifetimes
 fn u<'static, 'static>() {} fn main() {} //~ E0403
+//# y_g02_ref_static_then_fn
+mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } use b::*; use a::*; fn main() { let ref s = 1; } //~ E0530
+//# y_g03_at_two_statics
+mod a { pub static s: u8 = 2; } mod b { pub static s: u8 = 1; } use b::*; use a::*; fn main() { let s @ _ = 1; } //~ E0530
+//# y_g04_mut_two
+mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } use b::*; use a::*; fn main() { let mut s = 1; s = 2; } //~ E0530
+//# y_g07_param_mut
+mod a { pub fn S() {} } mod b { pub struct S(pub u8); } use b::*; use a::*; fn f(mut S: u8) {} fn main() { } //~ E0530
+//# y_w06_enum_globs
+enum E { A, B } enum F { A(u8), C } use F::*; use E::*; fn main() { let ref B = 1; let ref D = 2; } //~ E0530
+//# y_w09_three
+mod a { pub fn s() {} } mod b { pub const s: u8 = 1; } mod c { pub static s: u8 = 1; } use b::*; use a::*; use c::*; fn main() { let mut s = 1; } //~ E0530
+//# y_w10_groups
+mod a { pub fn s() {} } mod b { pub const s: u8 = 1; } use {b::*, a::*}; fn main() { let mut s = 1; } //~ E0530
+//# y_ed2015_import
+// rf: edition 2015
+mod a { pub fn f() {} pub mod f2 {} }
+mod b { use a::f; fn f() {} } //~ E0255
+fn g() {} mod c { use g as h; fn h() {} fn g() {} } //~ E0255
+fn main() {}
+//# y_g05_plain_two
+mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } use b::*; use a::*; fn q() {} fn q() {} fn main() { let s = 1; } //~ E0428

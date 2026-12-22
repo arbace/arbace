@@ -284,3 +284,27 @@ mod a { mod p { pub(super) static s: u8 = 1; } pub use p::*; pub fn f() { let _ 
 //# x_g02_in_path_2015
 // rf: edition 2015
 mod a { pub mod b { pub struct T(pub(in a) u8); } } use a::b::T; fn T() {} fn main() {}
+//# y_g01_ref_fn_then_static
+mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } use a::*; use b::*; fn main() { let ref s = 1; }
+//# y_g06_const_fn_ref
+mod a { pub fn S() {} } mod b { pub const S: u8 = 1; } use a::*; use b::*; fn main() { let ref S = 1; let mut S = 2; let S @ _ = 1; }
+//# y_g08_nested_glob_vis
+mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } mod m { pub use crate::a::*; use crate::b::*; } use m::*; fn main() { let ref s = 1; }
+//# y_k01_in_path_self_crate
+extern crate self as me; mod a { pub mod b { pub(in crate::me::a) fn Some() {} } use self::b::*; pub fn f() { let Some = 1; let _ = Some; } } fn main() { a::f(); }
+//# y_k08_glob_chain_mod_before
+use m::*; use a::*; mod m { pub use self::n::*; mod n { pub use crate::b::*; } } mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } fn main() { let ref s = 1; let _ = s; }
+//# y_w01_derived_first
+mod a { pub fn S() {} } mod b { #[derive(Clone)] pub struct S(pub u8); } use b::*; use a::*; fn main() { let ref S = 1; }
+//# y_w02_macro_made_first
+macro_rules! m { ($n:ident) => { pub static $n: u8 = 1; } } mod a { pub fn s() {} } mod b { m!(s); } use b::*; use a::*; fn main() { let ref s = 1; }
+//# y_w03_macro_made_module
+macro_rules! m { ($($t:tt)*) => { $($t)* } } mod a { pub fn s() {} } m! { mod b { pub static s: u8 = 1; } } use b::*; use a::*; fn main() { let ref s = 1; }
+//# y_w04_macro_made_use
+macro_rules! m { ($($t:tt)*) => { $($t)* } } mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } m! { use b::*; } use a::*; fn main() { let ref s = 1; }
+//# y_w05_glob_by_alias
+mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } use z::*; use a::*; use b as z; fn main() { let ref s = 1; }
+//# y_w07_block
+mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } fn main() { use a::*; use b::*; let ref s = 1; { use b::*; use a::*; let ref t = 1; } }
+//# y_w08_private_first
+mod a { pub fn s() {} } mod b { static s: u8 = 1; pub fn z() { let _ = s; } } mod c { pub static s: u8 = 1; } use b::*; use a::*; use c::*; fn main() { let ref s = 1; z(); }
