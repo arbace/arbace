@@ -62,7 +62,7 @@
   [frs lfs]
   (let [{[a b] :swap nc :no-ctors} *link-mutant*]
     (when (and a (not-any? (fn [fr] (some #(= a (first %)) (:fns fr))) frs)) (throw (ex-info (str "the control's swap: the modules do not name " a) {})))
-    (when (and nc lfs (not-any? #(some (comp :ctor #(nth % 2)) (:cdtors %)) lfs)) (throw (ex-info "the control's link: no constructor to leave out" {})))
+    (when (and nc lfs (not-any? (fn [fr] (some (comp :ctor #(nth % 2)) (:cdtors fr))) lfs)) (throw (ex-info "the control's link: no constructor to leave out" {})))
     [(if a (mapv (fn [fr] (update fr :fns (fn [fs] (mapv (fn [[k nm :as f]] (if (= k a) [b b] f)) fs)))) frs) frs)
      (if nc (mapv (fn [fr] (update fr :cdtors (fn [cs] (vec (remove (comp :ctor #(nth % 2)) cs))))) lfs) lfs)]))
 
@@ -71,9 +71,10 @@
 
 (defn runtime-link
   "The node program of the program's fragments frs linked with the runtime rt (rtlib/library's) and musl, cut to what the program
-  reaches: {:nodes TEXT :units [UNIT ...] :undefined NAMES
+  reaches: {:nodes TEXT :units [UNIT ...] :undefined NAMES :open NAMES
   :absent [[KIND NAME CLASS WHY] ...]}, undefined the functions and objects the program
-  or the runtime names, the program reaches and nothing defines (musl's own undefined names are not asked, as C's link does not), absent the runtime's
+  itself names and nothing defines, which refuse it; :open those the runtime names (as C's link does not ask a library's: a call of
+  one faults by its name, which only the run can say); absent the runtime's
   functions it reaches that write their name and abort."
   [ctx rt frs]
   (let [names (map frag-names (first (mutated frs nil)))
@@ -95,12 +96,14 @@
         [undef defd] (text-names text)
         units (vec (for [[lib u] linked :when (:kind lib)] u))
         asked (into pr (mapcat (fn [[lib u]] (when (:kind lib) (:refs (get (:index lib) u))))) linked)
+        nothing-defines (fn [names] (vec (concat ((requiring-resolve 'arbace.c.build/unresolved-fns) (filter names undef) defd #{})
+                                                 (sort (filter names (text-undefined-objects text))))))
         c-name @#'emit/c-name]
     (when (System/getenv "RTLIB_TRACE")
       (binding [*out* *err*] (println (format "rtlib: %d units of the runtime, %d in all; fragments %.1f s, link %.1f s, %d bytes, %d functions" (count units) (count linked)
                                               (/ (- t1 t0) 1e9) (/ (- (System/nanoTime) t1) 1e9) (count text) (count defd)))))
     {:nodes text :units units
-     :undefined (vec (concat ((requiring-resolve 'arbace.c.build/unresolved-fns) (filter asked undef) defd #{}) (sort (filter asked (text-undefined-objects text)))))
+     :undefined (nothing-defines pr) :open (vec (remove pr (nothing-defines asked)))
      :absent (vec (for [u units [kind nm :as a] (get (:absent rt) u)
                         :when (and (= :function kind) (or (contains? defd nm) (contains? defd (first (c-name nm)))))]
                     a))}))
@@ -170,8 +173,9 @@
 (defn- units-row
   "One module of the run's road: its files written; [ID STATUS REASON NATIVE REFUSED STEPS]."
   [ctx work id paths mutants rts]
-  (let [{:keys [refused nodes left own rt absent]} (module-link ctx paths false rts)
+  (let [{:keys [refused nodes left own rt absent open]} (module-link ctx paths false rts)
         cap (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) (if rt 64000000 2000000)))]
+    (when nodes (spit (str work "/nodes/" id ".nodes") nodes))
     (cond
       refused [id "refused" refused 0 0 0]
       (seq left) [id "unresolved" (left-class left) 0 0 0]
@@ -196,11 +200,11 @@
               :else
               (binding [n/*abi-mutants* #{(keyword m)} n/*only-fns* (set (for [[fid nm] names :when (own nm)] fid))]
                 (spit (str f "." m ".img") (first (n/emit-unit unit)))))))
-        (spit (str f ".nodes") nodes)
         (spit (str f ".core") text)
         (spit (str f ".img") img)
         (spit (str f ".img.tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (esc why) "\n"))))
-        [id "ok" (if (seq absent) (str "reaches " (count absent) " functions of its runtime not emitted: " (str/join " " (take 4 (map second absent)))) "")
+        [id "ok" (str/join "; " (concat (when (seq absent) [(str "may reach " (count absent) " functions of its runtime not emitted: " (str/join " " (take 4 (map second absent))))])
+                                        (when (seq open) [(str "may reach " (count open) " names of its runtime nothing defines: " (str/join " " (take 4 open)))])))
          (:accepted st) (:refused st) (:steps st)]))))
 
 (defn- unit-forms
