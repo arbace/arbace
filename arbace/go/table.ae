@@ -1185,6 +1185,20 @@ of function types, elements of composites), each with its data."
     (or (load/package-source root path config)
         (when-let [u @user-root] (load/package-source u path config)))))
 
+(defn- env-list
+  "list-cfg as configuration cfg sees it: the packages :packages-out-in leaves out of cfg's GOOS or GOOS/GOARCH ({GOOS or
+  GOOS/GOARCH {path reason}}) not listed there but :out, with their reasons (refused at the import; queue 766's arbace/cix86 on
+  tamago, whose emulator needs system calls TamaGo's syscall lacks: review 772a, M6)."
+  [list-cfg cfg]
+  (let [outs (into {} (for [k [(:goos cfg) (str (:goos cfg) "/" (:goarch cfg))]
+                            [p why] (get-in list-cfg [:packages-out-in k])]
+                        [p why]))]
+    (if (empty? outs)
+      list-cfg
+      (-> list-cfg
+          (update :packages #(vec (remove outs %)))
+          (update :out #(merge (or % {}) outs))))))
+
 (defn load-env
   "The listed packages (and the list's :resolve ones) in one configuration, checked by goi's
   checker from the root's forms with their imports: {:cfg :session :pkgs {path pkg}}, each
@@ -1345,12 +1359,16 @@ of function types, elements of composites), each with its data."
                    (seq user-paths) (-> (update :packages #(vec (distinct (concat % user-paths))))
                                         (assoc :program-packages user-paths)))
         all-cfgs (mapv :cfg configs)
-        envs (vec (for [{:keys [cfg root]} configs] (load-env list-cfg cfg root)))
+        ;; each configuration's list (env-list): its :list
+        envs (vec (for [{:keys [cfg root]} configs]
+                    (let [lc (env-list list-cfg cfg)] (assoc (load-env lc cfg root) :list lc))))
         refused-program (apply merge (sorted-map) (map :refused-program envs))
         _ (doseq [[p why] refused-program]
             (println (str "goi table: the program's package " p " is not listed (interpreted): " why)))
         list-cfg (update list-cfg :packages #(vec (remove (set (keys refused-program)) %)))
-        tables (mapv #(config-table list-cfg %) envs)
+        envs (mapv (fn [env] (update-in env [:list :packages] #(vec (remove (set (keys refused-program)) %)))) envs)
+        listed-in? (fn [env p] (some #{p} (:packages (:list env))))
+        tables (mapv #(config-table (:list %) %) envs)
         ;; the signatures of every configuration: key -> {:cfgs #{} :method? :ftype :env}
         sig-entries (volatile! (sorted-map))
         note-sig! (fn [env ftype cft method?]
@@ -1467,7 +1485,8 @@ of function types, elements of composites), each with its data."
                       (vswap! files assoc [stem (mapv cfg-name cs)] [cs forms])))
         _ (doseq [p (:packages list-cfg)]
             (let [by-text (group-by second
-                                    (for [[env pd] (map vector envs pkg-data)]
+                                    (for [[env pd] (map vector envs pkg-data)
+                                          :when (listed-in? env p)]
                                       [(:cfg env) (package-table-forms p (assoc (get pd p) :pkg-name (:name (pkg-of env p)) :env env) al inv-name)]))]
               (doseq [[forms entries] by-text]
                 (add-file! (str (str/replace p #"[/.-]" "_")) (map first entries) forms))))
@@ -1486,17 +1505,17 @@ of function types, elements of composites), each with its data."
         ;; the digests, one per configuration, embedded by its own file
         digests (vec (for [env envs]
                        (let [chunks (concat
-                                      (for [p (:packages list-cfg)]
-                                        [p (str (str/join "\n" (map form-text (digest-forms env p (not no-docs) list-cfg))) "\n")])
+                                      (for [p (:packages (:list env))]
+                                        [p (str (str/join "\n" (map form-text (digest-forms env p (not no-docs) (:list env)))) "\n")])
                                       ;; the interpretable packages, whole (§9.3, GR8a)
                                       (for [p (:interpret env)]
                                         [p (str (str/join "\n" (map form-text (interpret-forms env p (not no-docs)
-                                                                                               (set (concat ["unsafe"] (:packages list-cfg) (:interpret env)))
-                                                                                               list-cfg)))
+                                                                                               (set (concat ["unsafe"] (:packages (:list env)) (:interpret env)))
+                                                                                               (:list env))))
                                                 "\n")])
                                       ;; the packages out of scope and their reasons (GR8a: refused at the
                                       ;; import), not an import path
-                                      [["goi:out" (str (form-text (into (sorted-map) (:out list-cfg))) "\n")]]
+                                      [["goi:out" (str (form-text (into (sorted-map) (:out (:list env)))) "\n")]]
                                       ;; std's internal and vendored packages neither listed nor
                                       ;; interpretable (NH2: refused by Go's rule at the import,
                                       ;; not unknown), not an import path
@@ -1537,10 +1556,11 @@ of function types, elements of composites), each with its data."
                             (str/join "\n\n" (map #(form-text (clean % true)) forms)) "\n")]))
         texts (vec (for [[[stem _] [cfgs forms]] @files] (file-text stem cfgs forms)))
         ;; the registration: each configuration's file registers its packages and its digest
-        reg-texts (vec (for [[cfg df] (map vector all-cfgs digest-files)]
-                         (let [line (build-line [cfg] all-cfgs)
+        reg-texts (vec (for [[env df] (map vector envs digest-files)]
+                         (let [cfg (:cfg env)
+                               line (build-line [cfg] all-cfgs)
                                fname (str "register_" (set-tag [cfg] all-cfgs))
-                               pkgs (for [p (:packages list-cfg)] (symbol (str (str/replace p #"[/.-]" "_") "_pkg")))]
+                               pkgs (for [p (:packages (:list env))] (symbol (str (str/replace p #"[/.-]" "_") "_pkg")))]
                            (vswap! stems conj fname)
                            [fname
                             (str ";; Generated by arbace.go.table (bin/goi table, doc/go/GOI-SPEC.md §6); do not edit.\n"
@@ -1597,8 +1617,8 @@ of function types, elements of composites), each with its data."
                   :api-interpreted (into (sorted-map)
                                          (for [env envs
                                                :let [ip (set (:interpret env))
-                                                     named (sort (distinct (for [p (:packages list-cfg)
-                                                                                 f (digest-forms env p false list-cfg)
+                                                     named (sort (distinct (for [p (:packages (:list env))
+                                                                                 f (digest-forms env p false (:list env))
                                                                                  :when (and (seq? f) (= 'go/file (first f)))
                                                                                  [_ path] (:imports (apply hash-map (nnext f)))
                                                                                  :when (ip path)]

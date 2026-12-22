@@ -158,6 +158,54 @@
     (doseq [[n [_ nt]] (map-indexed vector sorted)]
       (t/update-info! nt assoc :goi/vargen (inc n)))))
 
+(def ^:dynamic *defer-bodies*
+  "The import path of the one package whose check leaves the bodies of its plain functions (no method, no type parameters,
+  not init, main or _, no function-scoped type: a let-type numbers its types ·N in the package's order, number-local-types!)
+  unchecked (queue 766), or nil: each such declaration gets :tree-delay, a delay that checks its body under the package's
+  check's bindings (one at a time) and gives its tree, for goi's builder to build the function on its first call; the unused
+  imports are not judged. A path, not a flag (review 772a, M1): the checks of other packages this check starts (the digest's
+  interpretable packages, a require from ARBACE_PATH) check whole. Only for a package whose whole check is known to pass:
+  arbace.go.run's check cache (GOI_CHECK_CACHE), keyed by the package's forms, its interpreted imports' keys, the table's
+  digest and the checker's sources."
+  nil)
+
+(def deferred-error
+  "The deferred bodies' error handler (review 772a, M4): a function of the package's path and the body's errors, called when
+  a deferred body does not check (a stale cache entry), or nil: the errors thrown as {:go/errors}. Program mode (arbace.go.run)
+  sets one that ends the run as a check error ends it (goi: error: check: ..., status 126)."
+  (atom nil))
+
+(def ^:private defer-lock "One deferred body checked at a time (the package's check state is shared)." (Object.))
+
+(defn- deferrable?
+  "Whether x's body may be left for later (*defer-bodies*): a plain function's that declares no type (let-type)."
+  [x]
+  (let [d @(o x :decl)]
+    (and (= :func (:kind d)) (not (:method d)) (not (:unsupported d))
+         (empty? (o x :tparams)) (empty? (o x :rtparams))
+         (not (#{"init" "main" "_"} (o x :name)))
+         (not (some #(and (symbol? %) (= "let-type" (name %))) (tree-seq coll? seq (:spec d)))))))
+
+(defn- defer-body!
+  "Leaves x's body for later: its declaration's :tree-delay checks it when forced, under bindings bs (check-package's); a body
+  with errors (a stale cache: never with a key that holds) goes to deferred-error, else is thrown as {:go/errors}."
+  [x bs path]
+  (let [d (o x :decl)]
+    (vswap! d assoc :tree-delay
+            (delay
+              (locking defer-lock
+                (with-bindings* bs
+                  (fn []
+                    (let [n (count @e/*errors*)]
+                      (decl/check-body! x)
+                      (let [errs (vec (drop n @e/*errors*))]
+                        (when (seq errs)
+                          (when-let [h @deferred-error] (h path errs))
+                          (throw (ex-info (str "goi: a deferred body has errors: " (:file (first errs)) ":" (:line (first errs)) ": "
+                                               (:msg (first errs)))
+                                          {:go/errors errs}))))
+                      (:tree @d)))))))))
+
 (defn check-package
   "Checks the package of source src (load/package-source) in session: the package (a
   volatile, its :scope its objects) with :result {:errors :decls ...}. resolve: path, file ->
@@ -171,6 +219,8 @@
         ;; by position into (:answers src), nothing verified
         resolving (some? (:answers src))
         annotated (and (contains? (:opts src) :positions) (not resolving))
+        ;; queue 766: this package's plain bodies deferred (a cache hit's), never another's
+        defer? (and (some? *defer-bodies*) (= *defer-bodies* (:path src)))
         ctx {:objs (volatile! []) :methods (volatile! {}) :bodies (volatile! []) :inits (volatile! [])
              :flags {:annotated annotated :resolve resolving}}
         fis (mapv #(file-info pkg-scope % (:config src)) (:files src))]
@@ -211,7 +261,9 @@
         (doseq [x objs :when (and (= :type (o x :kind)) (o x :alias))] (decl/obj-decl! x))
         (doseq [x objs :when (not= :type (o x :kind))] (decl/obj-decl! x))
         ;; the bodies, then what each declaration left for later
-        (doseq [x @(:bodies ctx)] (decl/check-body! x))
+        (let [bs (when defer? (get-thread-bindings))]
+          (doseq [x @(:bodies ctx)]
+            (if (and bs (deferrable? x)) (defer-body! x bs (:path src)) (decl/check-body! x))))
         ;; validType of the type declarations, in the order they began (GR7c)
         (loop []
           (let [vs @code/*valid-types*]
@@ -246,7 +298,7 @@
           ;; skipped declarations (what the checker does not check): their imports used
           (doseq [d decls :when (:unsupported @d)]
             (mark-qualifiers-used! (:file @d) (:spec @d)))
-          (doseq [fi fis] (decl/unused-imports! fi))
+          (when-not defer? (doseq [fi fis] (decl/unused-imports! fi)))
           ;; initialization order
           (let [order (decl/init-order objs)
                 ;; go/types' monomorph, when no error was found (GR7c)
@@ -339,7 +391,7 @@
                            ;; order, the package's scope
                            :decl-infos (when keep-trees
                                     (vec (for [d decls]
-                                           (select-keys @d [:id :kind :spec :form :obj :lhs :tree :generic :unsupported
+                                           (select-keys @d [:id :kind :spec :form :obj :lhs :tree :tree-delay :generic :unsupported
                                                             :method :base :file]))))
                            :order (when keep-trees order)
                            ;; the resolve mode: the initializers' variables [name file line col]

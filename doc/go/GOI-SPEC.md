@@ -328,6 +328,50 @@ but in the REPL's process and its stdout: it returns `nil`, or throws `GoExit` w
 
 `os.Exit` and the other members whose meaning goi must own are the table's overrides (§6.7).
 
+**Program mode's imports and check cache** (queue 766, 755's M2; review 772a). `bin/goi run ROOT NS` reads an import that the
+table does not list, nor its digest interpret, from the forms root, `ROOT/go/PATH.ae`, when that file exists, as a directory
+test's packages are read; such packages are checked and defined first, in dependency order. The order of the places: the
+table's index (its listed and interpretable packages), then the forms root, then `ARBACE_PATH` (`require`, which also reads the
+packages `ARBACE_GOI_FROM_SOURCE` names); so the forms root's copy of a package shadows `ARBACE_PATH`'s, never the table's nor a
+package read from source.
+
+With `GOI_CHECK_CACHE=DIR`, each interpreted package whose whole check and eager build passed in an earlier run is not checked
+whole again. Its entry, `DIR/KK/KEY.edn`, holds its initialization order as names and is read with `*read-eval*` false; an
+entry of another version or path, or not readable, is a miss. KEY is the SHA-256 of:
+
+- the cache's version, the configuration and the executable's version;
+- the digest goi checks against (`GOI_DIGEST`'s, else the executable's);
+- `ARBACE_GOI_FROM_SOURCE` and the directories of `ARBACE_PATH`;
+- goi's checker and builder sources and the forms' printer and types (`arbace/repr/go/print.ae`, `types.ae`) as the process
+  loaded them, and every file under `arbace/go/` and `arbace/repr/go/` of `ARBACE_PATH`'s directories;
+- the package's forms files (its package file and its directory's files);
+- the keys of its imports read from the forms root.
+
+A package that imports a package neither listed, interpretable nor keyed (one `require` reads from `ARBACE_PATH`, or a forms
+root package that is not keyed itself), or whose files `load` a file outside them, has no key: no entry is used or written
+for it, and so none for its importers. `GOI_GCFLAGS` is not in the key: its instrumentation is invisible to the check, and the
+entry's order is the check's.
+
+A hit checks the package's declarations with the bodies of its plain functions deferred (`arbace.go.check/*defer-bodies*`, the
+package's path: the checks of other packages it starts check whole). A plain function is one that is not a method, generic,
+`init`, `main` or `_`, and declares no type (`let-type`, whose types are numbered in the package's order). Each deferred body is
+checked and built on its first call, one at a time, and the hit takes the entry's initialization order. A hit whose
+declarations do not check, or whose order does not name the same variables, is checked whole (a miss). The verdicts when an
+entry is stale (forged, or a key that misses a change):
+
+- a deferred body that does not check and is called ends the run as a check error does: `goi: error: check: PATH: FILE:LINE:
+  MESSAGE (a body the check cache deferred: its entry was stale)`, status 126;
+- one never called is never checked: the run passes where a whole check would fail (126);
+- the unused imports are not judged.
+
+A cache that cannot be written is warned of once on standard error, and the run goes on uncached. `GOI_CHECK_CACHE_TRACE`
+prints each package's hit, miss or off (with why), and its key, on standard error. Its controls are in `test/core/m2/run.bash`:
+
+- `cache-control`: a changed unit and its importer are re-checked, a body error is found, and a forged entry hides a body never
+  called;
+- `cache-probes`: local types, an import from `ARBACE_PATH` changed (P2, P3 and P7), the other packages' init orders under a
+  hit, an entry with `#=`, an unwritable cache, and a stale entry's called body.
+
 ### 2.8 Summary of the commands
 
 | command | effect |

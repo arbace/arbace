@@ -722,7 +722,8 @@
                                   :let [x (:obj d) nm (e/o x :name)
                                         k (type-key (e/o x :type) (:gen ctx))
                                         prev (get-in old [:funcs nm])
-                                        alias (when (nil? (:tree d)) (linkname-cell (:spec d)))
+                                        ;; :tree-delay: a body left for its first call (arbace.go.check/*defer-bodies*, queue 766)
+                                        alias (when (and (nil? (:tree d)) (nil? (:tree-delay d))) (linkname-cell (:spec d)))
                                         cell (cond alias alias
                                                    (and prev (= k (:key prev))) (:cell prev)
                                                    :else (b/op "FuncCell" nm (:name old) nil))]]
@@ -731,7 +732,7 @@
                                 ;; a go:linkname pull of an interpreted package's function: its
                                 ;; cell (GR8a, GC59)
                                 alias [nm {:cell cell :key k :obj x :kept true :alias true}]
-                                :else [nm {:cell cell :key k :tree (:tree d) :obj x}])))
+                                :else [nm {:cell cell :key k :tree (or (:tree d) (:tree-delay d)) :obj x}])))
             init-cells (vec (for [[i x] (map-indexed vector (:inits r))]
                               (let [d (some #(when (identical? (:obj %) x) %) decls)]
                                 ;; gc's name of the i-th init function: pkg.init.i
@@ -775,9 +776,10 @@
           (doseq [[nm {:keys [cell tree kept]}] new-funcs
                   :when (not kept)
                   :when (or (nil? only) (contains? only nm))]
-            (if (and eager tree)
+            ;; a deferred body (a delay: queue 766) checked and built on the first call, eager or not
+            (if (and eager tree (not (delay? tree)))
               (b/op "SetCode" cell (b/with-ctx ctx #(b/build-func tree)) nil)
-              (b/op "SetCode" cell nil (b/lazily (fn [] (b/with-ctx ctx #(b/build-func tree)))))))
+              (b/op "SetCode" cell nil (b/lazily (fn [] (b/with-ctx ctx #(b/build-func (force tree))))))))
           ;; the methods' code: as the functions'
           (doseq [[nm {:keys [cell tree]}] (:methods @st)
                   :when tree]
