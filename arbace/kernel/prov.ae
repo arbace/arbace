@@ -1,0 +1,632 @@
+(ns arbace.kernel.prov
+  "Provenance across the stages (doc/core/SPEC.md §38; doc/CORE-SURVEY.md, CRS13 (b)): from an operation of a passed unit, or an address
+  of its native code, back to the crop's form. Three side tables, each beside the file it is of and none written unless asked for,
+  so that a unit's text, key and records are the same with them and without:
+
+  - UNIT.from   an imported flat unit's operations' origins (§38.2): the C form's file and line, and its structured operation's id;
+  - UNIT.log    the sequence of versions a passed unit went through (§38.1): a record a pass, with the ids it superseded;
+  - IMAGE.pc    a native image's or an executable's code addresses by operation (§38.3).
+
+  Each names by its key (the SHA-256 of its text) the unit it is of, and is refused beside another.
+
+  -main build ROOT NAME OUT [--structured] [OPTION...] FILE.c...
+                                   the program built and raised with its origins kept: OUT.core, OUT.core.from; --structured: by way of the
+                                   structured dialect (SPEC.md §11), its unit OUT.cs.core, whose ids the origins name too. Linked with
+                                   musl unless CI_NO_MUSL is set (its functions' operations have no origin)
+  -main where UNIT WHAT... [--image FILE] [--core CORE]
+                                   each WHAT, an operation's id, or with an image's or an executable's file FUNCTION+OFFSET or 0xADDRESS: its
+                                   way back, a line a stage, the last the form's place; CORE, the executable's core file: where it stopped
+  -main census UNIT                the unit's operations by the kind of origin they have, a line a function and the sum
+  -main check ROOT [WORK]          the judge (§38.5): the programs of test/core/kernel/prov-lines.edn, against gcc's line tables recorded
+                                   there, the logs, the native tables, and every control"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.native.store :as store]
+            [arbace.string :as str])
+  (:import (java.util HashMap IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [& msg] (throw (ex-info (apply str msg) {:prov/refused true})))
+(defn- there? [^String f] (.exists (java.io.File. f)))
+(defn- attrs [op] (or (:attrs (k/op-opts op)) {}))
+(defn- id-of [op] (:id (k/op-opts op)))
+
+(defn key-of "A unit's key: its text's SHA-256." [text] (store/sha text))
+
+(defn- runs "Sorted ids as ranges: [[FIRST LAST] ...]." [ids]
+  (reduce (fn [out i] (let [[a b] (peek out)] (if (and b (= (long i) (inc (long b)))) (conj (pop out) [a i]) (conj out [i i])))) [] (sort ids)))
+(defn- in-runs? [rs i] (boolean (some (fn [[a b]] (<= (long a) (long i) (long b))) rs)))
+
+(defn- lines [xs] (apply str (for [x xs] (str (binding [*print-length* nil *print-level* nil *print-meta* false] (pr-str x)) "\n"))))
+(defn- forms-of "A form a line, comments aside." [^String file] (mapv read-string (remove #(or (str/blank? %) (str/starts-with? % ";")) (str/split-lines (slurp file)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the log (§38.1). Its records: (unit KEY SHA NEXT), a version whose text is of the SHA; (pass N NAME BEFORE AFTER NEXT {...}), the pass N
+;; of the log, its name and version, the keys of the unit before it and after, the unit's :next-id after it. A version between two
+;; passes of one step is never written, so its key is not a text's: a derivation's, the SHA-256 of the key before and the pass
+
+(defn- derived [key pass] (store/sha (str key " " pass)))
+
+(defn log-problems
+  "What is wrong with a log's records, the first thing first: a version missing, moved or given twice, an id given out of turn."
+  [recs]
+  (loop [[r & more] recs n 1 key nil next nil]
+    (cond
+      (nil? r) nil
+      (not (contains? '#{unit pass} (first r))) [(str "a record of no kind: " (pr-str (first r)))]
+      (= 'unit (first r))
+      (let [[_ k2 _ nx] r]
+        (cond (and key (not= k2 key)) [(str "the unit written after pass " (dec n) " is not of the version it gave")]
+              (and next (not= nx next)) [(str "the unit written after pass " (dec n) " has another :next-id")]
+              :else (recur more n k2 nx)))
+      :else
+      (let [[_ m nm before after nx {:keys [from copy made]}] r]
+        (cond
+          (nil? key) ["a log that does not begin with a unit"]
+          (not= m n) [(str "pass " m " (" nm ") stands where pass " n " should: a version is missing")]
+          (not= before key) [(str "pass " m " (" nm ") is not of the version before it")]
+          (not= after (derived before nm)) [(str "pass " m " (" nm ") gives another version than its name")]
+          (< (long nx) (long next)) [(str "pass " m " (" nm ") takes ids back")]
+          :else
+          (if-let [bad (or (first (for [[i & ids] (concat from copy) :when (not (<= (long next) (long i) (dec (long nx))))] (str "gives the id " i ", none of its own")))
+                           (first (for [[i & ids] (concat from copy) j ids :when (>= (long j) (long next))] (str "names " j " under " i ", no id of the version before")))
+                           (first (for [[a b] made :when (not (<= (long next) (long a) (long b) (dec (long nx))))] (str "made " a " to " b ", none of its own"))))]
+            [(str "pass " m " (" nm ") " bad)]
+            (recur more (inc n) after nx)))))))
+
+(defn read-log [^String file]
+  (let [[h & recs] (forms-of file)]
+    (when-not (= '(log 1) h) (refuse file ": no log of this version"))
+    (vec recs)))
+
+(defn start-log
+  "The log of a run over the unit of the file, its text and :next-id: the unit's own so far when there is one beside it."
+  [^String file text next-id]
+  (let [sha (key-of text)]
+    (if-not (there? (str file ".log"))
+      {:key sha :recs [(list 'unit sha sha next-id)]}
+      (let [recs (read-log (str file ".log")) [_ key s] (last recs)]
+        (when-let [p (first (log-problems recs))] (refuse file ".log: " p))
+        (when-not (= s sha) (refuse file ".log is not this unit's"))
+        {:key key :recs recs}))))
+
+(defn add-pass [{:keys [key recs]} name next-id {:keys [from copy made gone]}]
+  (let [after (derived key name)]
+    {:key after :recs (conj recs (list 'pass (inc (count (filter #(= 'pass (first %)) recs))) name key after next-id
+                                       (cond-> {} (seq from) (assoc :from (vec from)) (seq copy) (assoc :copy (vec copy))
+                                               (seq made) (assoc :made (runs made)) (seq gone) (assoc :gone (runs gone)))))}))
+
+(defn add-written "What writing a step's trees made (a scope around statements, a sequence's end), a pass of its own." [log next-id]
+  (let [[_ _ _ _ _ nx] (last (:recs log)) nx (or nx (nth (last (:recs log)) 3))]
+    (add-pass log "write/1" next-id (when (< (long nx) (long next-id)) {:made (range nx next-id)}))))
+
+(defn end-log [{:keys [key recs]} text]
+  (let [[kind a b c d e] (last recs)]
+    (:recs {:recs (if (= 'unit kind) recs (conj recs (list 'unit key (key-of text) e)))})))
+
+(defn log-text [recs] (lines (cons '(log 1) recs)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the origins of an imported unit (§38.2). (from 2 KEY [[FILE SHA] ...]), then a line a command that kept them: (NAME ID FILE [RUN ...]), ID the
+;; command's own operation's, FILE the index of its file; a run [FIRST COUNT KIND LINE SID], COUNT ids from FIRST of one origin, LINE nil
+;; for a form of no line, SID the structured operation's id, nil without one
+
+(defn from-text
+  "The table's text: from, a map id -> [KIND [FILE LINE SID]] (arbace.kernel.c/raise's), files, the forms of the unit of the text."
+  [text forms files ^java.util.Map from]
+  (let [ix (zipmap files (range))
+        names (into {} (for [o forms :when (= 'core.func (k/op-name o)) :let [a (attrs o)]] [(:fn a) (str (:sym_name a))]))]
+    (lines
+      (cons (list 'from 2 (key-of text) (mapv (fn [f] [f (key-of (slurp f))]) files))
+            (for [o forms
+                  :let [ids (filter #(.containsKey from %) (map (comp id-of second) (k/all-ops [o])))]
+                  :when (seq ids)]
+              (let [rows (map (fn [i] (let [[kd [_ line sid]] (.get from i)] [i kd line sid])) (sort ids))
+                    file (some (fn [i] (first (second (.get from i)))) ids)]
+                (list (if (= 'core.code (k/op-name o)) (names (:fn (attrs o))) "init") (id-of o) (get ix file)
+                      (reduce (fn [out [i kd line sid]]
+                                (let [[a n k2 l2 s2] (peek out)]
+                                  (if (and a (= i (+ (long a) (long n))) (= [kd line sid] [k2 l2 s2]))
+                                    (conj (pop out) [a (inc (long n)) kd line sid])
+                                    (conj out [i 1 kd line sid]))))
+                              [] rows))))))))
+
+(defn read-from
+  "{:key :files :ids HashMap id -> {:kind :file :line :sid :in}}."
+  [^String file]
+  (let [[[h v key files] & cmds] (forms-of file) ids (HashMap.)]
+    (when-not (= ['from 2] [h v]) (refuse file ": no table of this version"))
+    (doseq [[nm id f rows] cmds [a n kd line sid] rows i (range (long a) (+ (long a) (long n)))]
+      (.put ids i {:kind kd :file (when f (first (files f))) :line line :sid sid :in nm}))
+    {:key key :files (into {} files) :ids ids}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; C's programs built with their origins
+
+(defn- origin-of
+  "The function a checked unit's :origin is (arbace.c.build): a form -> [FILE LINE SID] or nil, ids the rebuilt forms' structured operations or
+  nil. A binding pair's declaration is a form the builder makes, its name the form that was read. A header's forms have no line."
+  [file ^IdentityHashMap ids]
+  (fn [f]
+    (let [form? (or (seq? f) (symbol? f) (vector? f)) v (when (and (seq? f) (= 'c/var (first f))) (second f))
+          line (or (:line (meta f)) (:line (meta v)))
+          sid (when ids (or (.get ids f) (when v (.get ids v))))]
+      ;; a literal has no origin, nor a declaration in a `for`'s head whose name has no line: the nearest form's around it, by the class
+      ;; :within. Any other form without a line has its origin all the same, of no line: a header's is never said to be within the program's
+      (when (or line (and form? (not v))) [file line sid]))))
+
+(defn build-c
+  "The C program of the files, named nm: {:nodes TEXT :unit UNIT :text ITS-TEXT :from TABLE-TEXT :structured UNIT-or-nil}. The node program and
+  the unit are those of a build that keeps nothing, byte for byte."
+  [root nm opts files structured?]
+  (let [rv (fn [s] @(requiring-resolve s))
+        h ((rv 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
+        opts (if (some #(str/starts-with? % "-std=") opts) opts (cons "-std=gnu23" opts))
+        tus (mapv #((rv 'arbace.kernel.cstruct/read-tu) h (vec opts) (str root) %) files)
+        _ (doseq [t tus] (when-not (= :ok (:status t)) (refuse (name (:status t)) ": " (:message t))))
+        cs (when structured? (k/read-unit (k/print-unit ((rv 'arbace.kernel.cstruct/raise) tus nm))))
+        ids (when structured? (IdentityHashMap.))
+        units (if structured?
+                (with-bindings {(requiring-resolve 'arbace.kernel.cstruct/*form-ids*) ids} ((rv 'arbace.kernel.cstruct/lower) cs))
+                (map :unit tus))
+        units (mapv (fn [u f] (assoc u :origin (origin-of f ids))) units files)
+        tables (atom nil)
+        lib (when-not (System/getenv "CI_NO_MUSL") ((rv 'arbace.c.runtime/library) h (str root)))
+        r (with-bindings {(requiring-resolve 'arbace.c.build/*link-from*) tables (requiring-resolve 'arbace.c.run/*musl*) lib}
+            ((rv 'arbace.c.run/nodes) units))
+        _ (when-not (= :ok (:status r)) (refuse "refused (" (:class r) "): " (:message r)))
+        attach (rv 'arbace.c.build/attach-origins)
+        cmds (vec (map-indexed (fn [i c] (if-let [t (get @tables i)] (attach c t) c)) ((rv 'arbace.c.build/read-program) (:text r))))
+        from (HashMap.)
+        u (with-bindings {(requiring-resolve 'arbace.kernel.c/*from*) from}
+            ((rv 'arbace.kernel.c/raise) cmds (str nm ".nodes") {:crop :c :nodes nm}))
+        text (k/print-unit u)]
+    {:nodes (:text r) :unit u :text text :from (from-text text (:forms u) files from) :structured cs}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the code's addresses (§38.3): (pc 2 KEY ISA IMAGE), IMAGE the key of the image or executable it was made with, then a line a function,
+;; (FN NAME SIZE BASE [[OFFSET ID] ...]), BASE the code's address in an executable, nil in an image; and in an executable a line a routine of Arbace's
+;; own, (nil NAME SIZE BASE [] WAY), WAY how the call of it is found at an address in it (routine-way), nil when it is not
+
+(defn- bytes-key "The SHA-256 of the bytes, in hex." [^bytes b] (store/sha-bytes b))
+(defn- file-key [^String file] (bytes-key (java.nio.file.Files/readAllBytes (.toPath (java.io.File. file)))))
+
+(defn pc-text "The table of the image's or executable's bytes: rows arbace.kernel.native/pc-row's and routine-row's, each with its :base in an executable." [text isa image rows]
+  (lines (cons (list 'pc 2 (key-of text) isa (bytes-key image))
+               (for [{:keys [fn name size base at way]} rows] (if fn (list fn name size base at) (list nil name size base [] way))))))
+
+(defn read-pc
+  "The table beside the image or executable, held to it: an older image's, or another's, is refused."
+  [^String image]
+  (let [file (str image ".pc")]
+    (when-not (there? file) (refuse "no table " file ": " image " was built without --pc"))
+    (let [[[h v key isa ikey] & rows] (forms-of file)]
+      (when-not (= ['pc 2] [h v]) (refuse file ": no table of this version"))
+      (when-not (= ikey (file-key image)) (refuse file " is not the table of this " image ": it was made with another"))
+      {:key key :isa isa :image image :rows (vec (for [[fn name size base at way] rows] {:fn fn :name name :size size :base base :at at :way way}))})))
+
+(defn- writes-rsi? "Whether the amd64 instruction may change RSI." [form]
+  (let [[h a] form h (str h)]
+    (boolean (or (re-find #"^(movs[bwlq]$|lods|cmps[bwlq]$|outs|xchg|syscall|call|jmpq|ret)" h)
+                 (and (= '(reg rsi) a) (not (re-find #"^(cmp|test|push)" h))) (= '(reg esi) a)))))
+
+(defn- routine-way
+  "How the call of one of Arbace's own routines is found from inside it, its code given (amd64): [:stack [[OFFSET DEPTH] ...]] for one called on the
+  machine's stack, DEPTH the bytes it has pushed from OFFSET on (nil: not known), so that the return address is there; [:record UPTO] for
+  a native, whose call's record holds it below the slots RSI is at, up to the first instruction that may change RSI; nil for one jumped to."
+  [name code stack?]
+  (if stack?
+    (when-not (contains? #{"rt.nofunc" "rt.sigout" "rt.sigin"} name)
+      (loop [[{:keys [form bytes]} & more :as cs] code pc 0 d 0 out [[0 0]]]
+        (if (empty? cs)
+          [:stack out]
+          (let [[h a b] form rsp? (= '(reg rsp) a) h (str h) at (+ pc (count bytes))
+                d2 (cond (nil? d) nil
+                         (= "pushq" h) (+ (long d) 8)
+                         (= "popq" h) (if rsp? nil (- (long d) 8))
+                         (and rsp? (contains? #{"subq" "addq"} h)) (when (and (seq? b) (= 'imm (first b))) ((if (= "subq" h) + -) (long d) (long (second b))))
+                         (and rsp? (not (re-find #"^(cmp|test)" h))) nil
+                         :else d)
+                d2 (when (and d2 (<= 0 (long d2))) d2)]
+            (recur more at d2 (if (= d2 d) out (conj out [at d2])))))))
+    (let [upto (loop [[{:keys [form bytes]} & more :as cs] code pc 0] (if (or (empty? cs) (writes-rsi? form)) pc (recur more (+ pc (count bytes)))))]
+      (when (pos? (long upto)) [:record upto]))))
+
+(defn routine-row
+  "The row of one of an executable's routines of Arbace's own, f as arbace.kernel.native.exe lays it out: runtime its target's called on the stack."
+  [{:keys [sym size code fid]} runtime isa]
+  {:name sym :size size :at []
+   :way (when (= "amd64" isa) (cond (contains? runtime sym) (routine-way sym code true) fid (routine-way sym code false) :else nil))})
+
+(defn- id-at "The operation the offset's code is of in the row, 0 for none." [{:keys [at]} off]
+  (second (last (take-while (fn [[o]] (<= (long o) (long off))) at))))
+
+(defn- find-pc
+  "WHAT (NAME+OFFSET or 0xADDRESS) in the table: [ROW OFFSET]."
+  [{:keys [rows]} ^String what]
+  (let [n (fn [^String s] (if (str/starts-with? s "0x") (Long/parseLong (subs s 2) 16) (Long/parseLong s)))
+        [_ nm off] (re-matches #"(.+)\+(0x[0-9a-f]+|\d+)" what)
+        hit (if nm
+              (some (fn [r] (when (and (= nm (:name r)) (< (long (n off)) (long (:size r)))) [r (n off)])) rows)
+              (let [a (long (n what))]
+                (some (fn [{:keys [base size] :as r}] (when (and base (<= (long base) a) (< a (+ (long base) (long size)))) [r (- a (long base))])) rows)))]
+    (or hit (refuse what " is in no function of the image's table"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; back over the stages
+
+(defn load-unit
+  "The unit of the file with the tables beside it, each held to it: {:unit :text :log :from :ops {ID [OP NAME ANCESTORS]}}."
+  [^String file]
+  (let [text (slurp file) u (k/read-unit text) sha (key-of text)
+        _ (when (seq (:problems u)) (refuse file ": " (first (:problems u))))
+        log (when (there? (str file ".log")) (read-log (str file ".log")))
+        from (when (there? (str file ".from")) (read-from (str file ".from")))
+        names (into {} (for [o (:forms u) :when (= 'core.func (k/op-name o)) :let [a (attrs o)]] [(:fn a) (str (:sym_name a))]))
+        ops (HashMap.)]
+    (when-let [p (first (log-problems log))] (refuse file ".log: " p))
+    (when (and log (not= sha (nth (last log) 2))) (refuse file ".log is not this unit's"))
+    (when (and from (not= (:key from) (if log (nth (first log) 2) sha)))
+      (refuse file ".from is not the table of " (if log "the unit the log begins with" "this unit")))
+    (doseq [o (:forms u) :when (k/op? o)]
+      (let [nm (str (or (names (:fn (attrs o))) (:sym_name (attrs o)) (k/op-name o)))]
+        ((fn walk [o anc]
+           (.put ops (id-of o) [o nm anc])
+           (doseq [r (:regions (k/op-opts o)) b (rest r) x (k/block-ops b)] (walk x (cons o anc))))
+         o nil)))
+    {:file file :unit u :text text :log log :from from :ops ops}))
+
+(defn steps-back
+  "The id's way back over the log: [[KIND PASS N ID OTHERS] ...], the last record first: KIND :from, what ID (and OTHERS) of the version
+  before the pass replaced, ID the one it stands for; :copy, ID the one it is a copy of; :made, a pass's own, no step after it."
+  [log id]
+  (loop [recs (reverse log) id id out []]
+    (if-let [[kind n nm _ _ _ {:keys [from copy made]}] (first recs)]
+      (if (= 'unit kind)
+        (recur (rest recs) id out)
+        (let [row (fn [rows] (some #(when (= id (first %)) (rest %)) rows))]
+          (if-let [ids (row from)]
+            (recur (rest recs) (first ids) (conj out [:from nm n (first ids) (vec (rest ids))]))
+            (if-let [ids (row copy)]
+              ;; a copy of an operation that itself replaced others in the pass names them all, its own first
+              (recur (rest recs) (first ids) (conj out [:copy nm n (first ids) (vec (rest ids))]))
+              (if (in-runs? made id) (conj out [:made nm n nil nil]) (recur (rest recs) id out))))))
+      out)))
+
+(defn first-id "The id of the imported unit's operation the id stands for, nil for a pass's own." [log id]
+  (let [s (steps-back log id)] (cond (empty? s) id (= :made (first (peek s))) nil :else (nth (peek s) 3))))
+
+(defn origin
+  "The operation's origin over the log and the table: {:kind :file :line :sid :in}; {:kind :made}, a pass's own; {:kind :none}, of a command built
+  with no origin kept; {:kind :lost}, an id no version gives."
+  [{:keys [log from ops]} id]
+  (let [i (first-id log id) start (some-> log first (nth 3))]
+    (cond (nil? i) {:kind :made}
+          (and start (>= (long i) (long start))) {:kind :lost}
+          :else (or (some-> from ^HashMap (:ids) (.get i)) {:kind :none}))))
+
+(defn- source-line "The text of the line in the source, read only from the source of the SHA; else why not." [^String file line sha]
+  (when (and file line)
+    (cond (not (there? file)) "(the file is not here)"
+          (not= sha (key-of (slurp file))) "(the file has changed since the unit was built: its line then, not now)"
+          :else (some-> (nth (str/split-lines (slurp file)) (dec (long line)) nil) str/trim))))
+
+(defn- own-place
+  "A managed crop's location: the operation's own :loc, else the nearest around it that has one, and how it is written."
+  [[op _ anc]]
+  (some (fn [o] (when-let [l (:loc (k/op-opts o))] (when-not (and (seq? l) (= 'file-loc (first l)) (str/ends-with? (str (second l)) ".nodes")) [o l]))) (cons op anc)))
+
+(defn where-lines
+  "The way back of the operation id of the loaded unit, a line a stage."
+  [{:keys [^HashMap ops log from] :as u} id]
+  (let [[op nm :as e] (.get ops id)]
+    (when-not e (refuse "no operation " id " in " (:file u)))
+    (let [o (origin u id) back (steps-back log id)
+          at (fn [{:keys [file line sid]}] (str (when sid (str "structured operation " sid ", ")) (if line (str file ":" line) (str "a form of no line (a header's, or the reader's own) in the program of " file))
+                                                (when-let [t (source-line file line (get (:files from) file))] (str "   " t))))]
+      (concat
+        [(str "operation " id ": " (k/op-name op) " in " nm)]
+        (for [[kind pass n i others] back]
+          (case kind
+            :made (str "  pass " n ", " pass ": made by the pass, for no operation of the version before")
+            :copy (str "  pass " n ", " pass ": a copy of " i (when (seq others) (str " (and " (str/join " " others) ")")))
+            :from (str "  pass " n ", " pass ": replaced " i (when (seq others) (str " (and " (str/join " " others) ")")))))
+        [(case (:kind o)
+           :form (str "  from " (at o))
+           :within (str "  from a form of no line of its own, within " (at o))
+           :function (str "  of the function itself: " (at o))
+           :yield (str "  a region's end in " (:in o) ": no node of its own")
+           :made "  no form: a pass's own"
+           :lost "  no version of the log gives its id"
+           :none (if-let [[l p] (own-place e)]
+                   (str "  from " (pr-str p) (when-not (identical? l op) (str ", the place of the operation " (id-of l) " around it (" (k/op-name l) ")")))
+                   (str "  no origin kept: " (if from (str nm " was built without (a library's, or a command of no form)") "no table beside the unit"))))]))))
+
+(defn census
+  "The unit's operations of its functions and initializers by kind of origin: [[NAME {KIND N}] ...]."
+  [{:keys [^HashMap ops unit] :as u}]
+  (for [o (:forms unit) :when (contains? '#{core.code unit.init} (k/op-name o))]
+    [(str (second (.get ops (id-of o)))) (frequencies (for [[_ x] (rest (k/all-ops [o]))] (:kind (origin u (id-of x)))))]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge (§38.5)
+
+(defn- file-slice "N bytes of the file from OFF." ^bytes [^String file off n]
+  (with-open [f (java.io.FileInputStream. file)]
+    (when-not (= (long off) (.skip f (long off))) (refuse file ": shorter than it says"))
+    (let [n (int n) a (byte-array n)]
+      (loop [i 0] (if (< i n) (let [k (.read f a i (- n i))] (if (pos? k) (recur (+ i k)) (refuse file ": shorter than it says"))) a)))))
+
+(defn- le "N bytes of the file from I as a number." [file i n]
+  (let [^bytes a (file-slice file i n)] (reduce (fn [x k] (bit-or (long x) (bit-shift-left (bit-and 0xff (long (aget a (int k)))) (* 8 (long k))))) 0 (range n))))
+
+(defn- segments "The ELF file's program headers. Read by place, not whole: a core file is as large as the memory it is of." [file]
+  (let [ph (long (le file 32 8)) z (long (le file 54 2))]
+    (vec (for [i (range (le file 56 2)) :let [p (+ ph (* (long i) z))]]
+           {:type (le file p 4) :flags (le file (+ p 4) 4) :off (le file (+ p 8) 8) :va (le file (+ p 16) 8) :size (le file (+ p 32) 8)}))))
+
+(defn- read-core
+  "Where the amd64 process of the core file was stopped: {:pc :rsp :rsi :word}, word a function of an address giving the word there, nil when it is not in the file."
+  [file]
+  (let [phs (segments file) note (or (first (filter #(= 4 (:type %)) phs)) (refuse file ": no core file"))
+        ;; the first note is NT_PRSTATUS, the thread that stopped; its registers 112 bytes in, rsi the 14th, rip the 17th, rsp the 20th
+        o (long (:off note)) _ (when-not (= 1 (le file (+ o 8) 4)) (refuse file ": its first note is no NT_PRSTATUS"))
+        regs (+ o 12 (* 4 (quot (+ 3 (long (le file o 4))) 4)) 112) reg (fn [n] (le file (+ regs (* 8 (long n))) 8))]
+    {:pc (reg 16) :rsp (reg 19) :rsi (reg 13) :segments phs
+     :word (fn [a] (some (fn [{:keys [type off va size]}] (when (and (= 1 type) (<= (long va) (long a)) (<= (+ (long a) 8) (+ (long va) (long size)))) (le file (+ (long off) (- (long a) (long va))) 8))) phs))}))
+
+(defn- hold-core
+  "The core file held to the executable: what it has of the memory the executable's file fills and nothing writes (its headers' page, by Linux's
+  default; the code too with the bit 4 of /proc/PID/coredump_filter) is the file's. nil, or a note when it has no code."
+  [core ^String exe]
+  (let [page 4096 length (.length (java.io.File. exe))
+        ro (filter #(and (= 1 (:type %)) (zero? (bit-and 2 (long (:flags %))))) (segments exe))
+        parts (for [{:keys [off va size flags]} ro c (:segments (read-core core))
+                    :let [end (* page (quot (+ (long va) (long size) (dec page)) page))
+                          a (max (long va) (long (:va c))) b (min end (+ (long (:va c)) (long (:size c))) (+ (long va) (- length (long off))))]
+                    :when (and (= 1 (:type c)) (< a b))]
+                {:code (pos? (bit-and 1 (long flags))) :same (java.util.Arrays/equals (file-slice exe (+ (long off) (- a (long va))) (- b a)) (file-slice core (+ (long (:off c)) (- a (long (:va c)))) (- b a)))})]
+    (when-not (every? :same parts) (refuse core " is not a core file of " exe))
+    (when (empty? parts) (refuse core ": nothing in it says that it is of " exe))
+    (when-not (some :code parts)
+      (str "(" core " has no code in it, so only its headers say that it is of " exe ": an executable whose parts are all of the same sizes would pass)"))))
+
+(defn- row-at "The table's row the address is in, nil for none." [{:keys [rows]} a]
+  (some (fn [{:keys [base size] :as r}] (when (and base (<= (long base) (long a)) (< (long a) (+ (long base) (long size)))) r)) rows))
+
+(defn stopped-at
+  "The address in the table's functions where the executable's core file stopped: [PC]; [CALL ROUTINE] when it stopped in a routine of Arbace's
+  own that a function called, CALL an address of the call's code; or [nil WHY], never a guess."
+  [pcs file]
+  (let [{:keys [pc rsp rsi word]} (read-core file) {:keys [name base way] f :fn} (row-at pcs pc)]
+    (cond
+      f [pc]
+      name (let [off (- (long pc) (long base)) [kind x] way
+                 ret (case kind
+                       :stack (when-let [d (second (last (take-while (fn [[o]] (<= (long o) off)) x)))] (word (+ (long rsp) (long d))))
+                       :record (when (<= off (long x)) (word (- (long rsi) (* 8 (long @(requiring-resolve 'arbace.kernel.native/record-words))))))
+                       nil)
+                 r (when (and ret (pos? (long ret))) (row-at pcs (dec (long ret))))]
+             (cond (:fn r) [(dec (long ret)) name]
+                   r [nil (format "stopped at 0x%x in Arbace's routine %s, called by its routine %s" pc name (:name r))]
+                   :else [nil (format "stopped at 0x%x in Arbace's routine %s, and what called it is not kept there" pc name)]))
+      :else [nil (format "stopped at 0x%x, where the executable has no code: a call through a pointer is a jump, so nothing says where from" pc)])))
+
+(defn- run-to-core
+  "The executable run with the argument in the directory, its core file left there with the code in it (coredump_filter's bit 4): the file."
+  [^String exe ^String arg ^String dir]
+  (let [d (java.io.File. dir) core (java.io.File. d "core")]
+    (.mkdirs d)
+    (.delete core)
+    (let [^java.util.List cmd ["/bin/sh" "-c" "echo 0x37 > /proc/self/coredump_filter; ulimit -c unlimited; \"$0\" \"$1\" > out 2> err"
+                               (.getAbsolutePath (java.io.File. exe)) arg]
+          p (.start (doto (ProcessBuilder. cmd)
+                      (.directory d)))]
+      (.waitFor p))
+    (when-not (.exists core)
+      (refuse "no core file of " exe " " arg ": it did not fault, or this host's kernel.core_pattern leaves none in the working directory"))
+    (.getPath core)))
+
+(defn passed-lines
+  "The functions' operations as [OPERATION LINE] in the text's order: {NAME [[OP LINE] ...]}, LINE nil for one of no origin."
+  [{:keys [unit ops] :as u}]
+  (into (sorted-map) (for [o (:forms unit) :when (= 'core.code (k/op-name o))]
+                       [(second (.get ^HashMap ops (id-of o))) (vec (for [[_ x] (rest (k/all-ops [o]))] [(k/op-name x) (:line (origin u (id-of x)))]))])))
+
+(defn- lines-by-address "Each function's lines in the order of their first code: {NAME [LINE ...]}, by the table's addresses and the origins." [pcs line-of]
+  (into {} (for [{:keys [name at] :as r} (:rows pcs) :when (:fn r)] [name (vec (distinct (keep (fn [[_ id]] (when (pos? (long id)) (line-of id))) at)))])))
+
+;; what stops at each fault: the operation the address must be of, not only one of its line
+(def ^:private stops {["ops" "d"] ["num.int" :div] ["ops" "r"] ["flat.store"] ["ops" "s"] ["flat.store"] ["ops" "t"] ["core.call"]
+                      ["pass-sample" "d"] ["num.int" :div] ["pass-sample" "l"] ["flat.load"]
+                      ["prov-sample" "c"] ["flat.copy"] ["prov-sample" "w"] ["num.int" :div] ["prov-sample" "d"] ["num.int" :div] ["prov-sample" "t"] ["core.call"]})
+;; the faults an executable cannot place (stopped-at says why); the lines of code here that gcc has none for
+(def ^:private unplaced #{["ops" "n"]})
+(def ^:private no-gcc-code {["c-sample" "sum"] [13 "va_end's operand, an address nothing uses"]})
+
+(defn line-problems
+  "Each function's lines against gcc's, both in the order of their first code. The one difference allowed is gcc's last line, the closing
+  brace: the return is no operation. mine and gcc: {NAME [LINE ...]}; own: {NAME LINE}, the line of the function's own operations,
+  gcc's prologue's, which has code here only when the function's entry does more than the call."
+  [mine own gcc]
+  (keep (fn [[nm g]]
+          (let [m (mine nm) l (first g)
+                m (if (= l (first m)) m (into [l] (remove #{l} m)))]
+            (cond (not= l (own nm)) (str nm ": gcc's function is at line " l ", the table's at " (own nm))
+                  (not (or (= m g) (= m (pop g)))) (str nm ": gcc's lines " (pr-str g) ", the table's " (pr-str m)))))
+        (sort gcc)))
+
+(defn- record
+  "test/core/kernel/prov-lines.edn's text from the directory of bin/lib/core/prov record: of each program NAME.lines and NAME.syms (objdump's), NAME.faults
+  (a line ARG FUNCTION LINE), and the list programs (NAME FILE)."
+  [dir]
+  (let [rd (fn [n] (remove str/blank? (str/split-lines (slurp (str dir "/" n))))) hex #(Long/parseLong % 16)]
+    (str ";; gcc 15.2.0's line tables (-std=gnu23 -g -O0) of the programs, each function's lines in the order of their first address, and\n"
+         ";; the function and line of each fault, by addr2line of the stopped pc: recorded by hand by bin/core-kernel prov record (SPEC.md §38.5)\n"
+         (lines
+           (for [[nm file] (map #(str/split % #" ") (rd "programs"))
+                 :let [rows (keep #(when-let [[_ f l a] (re-matches #"(\S+)\s+(\d+)\s+0x([0-9a-f]+)\s.*" %)] (when (= f (str nm ".c")) [(hex a) (Long/parseLong l)])) (rd (str nm ".lines")))]]
+             {:name nm :file file :sha (key-of (slurp file))
+              :fns (into (sorted-map) (for [s (rd (str nm ".syms")) :let [[_ a n f] (re-matches #"([0-9a-f]{16}) .{7} \.text\s+([0-9a-f]+)\s+(\S+)" s)] :when a
+                                            :let [a (long (hex a)) n (long (hex n)) ls (vec (distinct (for [[p l] rows :when (and (<= a (long p)) (< (long p) (+ a n)))] l)))]
+                                            :when (seq ls)]
+                                        [f ls]))
+              :faults (vec (for [l (rd (str nm ".faults")) :let [[a f n] (str/split l #" ")]] [a f (Long/parseLong n)]))})))))
+
+(defn- name-of [x] (if (or (keyword? x) (symbol? x)) (name x) (str x)))
+
+;; the faults of test/core/kernel/prov-sample.c, by the comments that name them: no compiler's answer
+(defn- marked-faults "[[ARG FUNCTION LINE] ...]: each line with a comment `fault X`, in the function whose definition is the last above it." [file]
+  (second (reduce (fn [[f out] [n l]]
+                    (let [f (or (second (re-find #"^(?:static )?int (\w+)\(|^static void (\w+)\(" l)) (last (re-find #"^(?:static )?int (\w+)\(|^static void (\w+)\(" l)) f)
+                          a (second (re-find #"/\* fault (\w) \*/" l))]
+                      [f (if a (conj out [a f n]) out)]))
+                  [nil []] (map-indexed (fn [i l] [(inc (long i)) l]) (str/split-lines (slurp file))))))
+
+(defn- op-kind [op] (let [nm (str (k/op-name op))] (if (= "num.int" nm) [nm (keyword (name-of (:op (attrs op))))] [nm])))
+
+(defn- check
+  "The judge: prints a row each, gives the number that failed."
+  [root ^String work]
+  (let [n (volatile! 0) bad (volatile! 0)
+        row (fn [ok what & why] (vswap! n inc) (when-not ok (vswap! bad inc)) (println (str (if ok "   ok   " "   FAIL ") what (when (and (not ok) (seq why)) (str ": " (apply str why))))) (flush))
+        pass-file @(requiring-resolve 'arbace.kernel.passes/pass-file) pipeline @(requiring-resolve 'arbace.kernel.passes/pipeline)
+        defs (@(requiring-resolve 'arbace.kernel.passes/read-defs) root)
+        pass (fn [a b log? m] (with-bindings {(requiring-resolve 'arbace.kernel.passes/*defs*) defs (requiring-resolve 'arbace.kernel.passes/*mutant*) m}
+                                (pass-file a b pipeline log? identity)))
+        tool (fn [s & args] (with-out-str (apply @(requiring-resolve s) args)))
+        exe-main 'arbace.kernel.native.exe/-main native-main 'arbace.kernel.native/-main
+        exe (fn [u] (tool exe-main "build" u (str u ".exe") "--pc") (read-pc (str u ".exe")))
+        bytes= (fn [a b] (= (file-key a) (file-key b)))
+        passed-record (read-string (slurp (str root "/test/core/kernel/prov-passed.edn")))
+        caught (fn [f] (try (f) nil (catch arbace.lang.ExceptionInfo e (.getMessage e))))
+        kinds (fn [u] (reduce (partial merge-with +) {} (map second (census u))))]
+    (.mkdirs (java.io.File. work))
+    (doseq [{:keys [name file sha fns faults]} (forms-of (str root "/test/core/kernel/prov-lines.edn"))
+            :let [f (str work "/" name ".core") p (str work "/" name ".passed.core")]]
+      (println name)
+      (row (= sha (key-of (slurp (str root "/" file)))) "gcc's record is of this source" "record it again (bin/core-kernel prov record)")
+      (let [r (build-c root name [] [file] true)
+            h (@(requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
+            plain (:text (@(requiring-resolve 'arbace.c.run/nodes) [(:unit (@(requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] (str root) file))]))]
+        (row (= plain (:nodes r)) "the node program, by the structured unit and with the origins kept, is the one built without")
+        (spit f (:text r)) (spit (str f ".from") (:from r)))
+      (let [u (load-unit f) ks (kinds u) pcs (exe f)
+            owns (into {} (for [o (vals (:ids (:from u))) :when (= :function (:kind o))] [(:in o) (:line o)]))
+            own (fn [d] (into {} (for [[nm l] owns] [nm (when l (+ (long l) (long (d nm l))))])))
+            line-of (fn [d] (fn [id] (let [o (origin u id)] (when-let [l (:line o)] (+ (long l) (long (d (:in o) l)))))))
+            table (fn [d] (into {} (for [[f ls] (lines-by-address pcs (line-of d))] [f (vec (remove #{(first (no-gcc-code [name f]))} ls))])))
+            mine (table (constantly 0)) ps (line-problems mine (own (constantly 0)) fns)]
+        (row (empty? (dissoc ks :form :within :function :yield)) (str "every operation has its origin or its class: " (pr-str (into (sorted-map) ks))))
+        (row (every? (set (keys mine)) (keys fns)) "every function of gcc's has its code")
+        (if (= "prov-sample" name)
+          (println "   apart: its functions' lines are not compared with gcc's, which are the operators' in an expression over several lines (SPEC.md §38.2)")
+          (do
+        (row (empty? ps) (str "the lines of " (count fns) " functions are gcc's, in gcc's order") (first ps))
+        (doseq [[[nm f] [l why]] no-gcc-code :when (= nm name)] (println (str "   apart: line " l " of " f ", " why)))
+        (let [all (for [[nm ls] fns l ls :when (some #{l} (mine nm))] [nm l])
+              missed (remove (fn [[nm l]] (let [d (fn [in x] (if (and (= in nm) (= x l)) 1 0))] (seq (line-problems (table d) (own d) fns)))) all)]
+          (row (and (empty? ps) (seq all) (empty? missed)) (str "control: a line's origins off by one, each of " (count all) " lines caught") (pr-str (vec missed)))))))
+      (pass f (str work "/plain.core") false nil)
+      (pass f p true nil)
+      (row (= (slurp p) (slurp (str work "/plain.core"))) "the unit passed with a log is the one passed without")
+      (let [u (load-unit p) ks (kinds u) recs (:log u) pcs (exe p)]
+        (row (empty? (dissoc ks :form :within :function :yield :made)) (str "passed, every operation chained to its origin or its class: " (pr-str (into (sorted-map) ks))))
+        (let [ps (keep-indexed (fn [i r] (when (= 'pass (first r)) i)) recs)
+              missed (remove (fn [i] (log-problems (concat (take i recs) (drop (inc (long i)) recs)))) ps)]
+          (row (and (seq ps) (empty? missed)) (str "control: the log with a version missing, each of " (count ps) " caught") (pr-str (vec missed))))
+        (doseq [[mode p pcs] (cons ["off" p pcs]
+                                   (when (= "prov-sample" name)
+                                     (let [l (str work "/" name ".loop.core")]
+                                       (doseq [x ["" ".from" ".log"]] (spit (str l x) (slurp (str p x))))
+                                       (tool exe-main "build" l (str l ".exe") "--regs" "loop" "--pc")
+                                       [["loop" l (read-pc (str l ".exe"))]])))
+                [arg fname line] (if (= "prov-sample" name) (marked-faults (str root "/" file)) faults)]
+          (let [core (run-to-core (str p ".exe") arg (str work "/run")) _ (hold-core core (str p ".exe")) [pc why] (stopped-at pcs core)
+                what (str "the fault of " name " " arg (when (= "loop" mode) " (--regs loop)") " is at line " line " of " fname (when (some #{[arg fname line]} faults) ", as gcc's"))]
+            (if (and (nil? pc) (unplaced [name arg]))
+              (println (str "   not judged: the fault of " name " " arg " (gcc's: line " line " of " fname "): " why))
+              (let [[r off] (when pc (find-pc pcs (str pc)))
+                    ;; a table's answer: the operation, its place and whether it is the one that stops so
+                    asked (fn [r] (let [id (if r (or (id-at r off) 0) 0) [op] (.get ^HashMap (:ops u) id) o (when op (origin u id))]
+                                    [(boolean (and op (= [line fname] [(:line o) (:in o)]) (= (stops [name arg]) (op-kind op))))
+                                     (str "operation " id (when op (str " (" (k/op-name op) " " (pr-str (attrs op)) ")")) ", " (pr-str o))]))
+                    [ok got] (asked r)]
+                (row ok (str what ", its operation the " (str/join " " (stops [name arg])) (when why (str " that called " why))) (if pc got why))
+                (when ok
+                  (row (not (first (asked (update r :at (fn [at] (mapv (fn [[o] [_ i]] [o i]) at (concat (rest at) [[0 0]])))))))
+                       (str "control: the address table moved by one range, " name " " arg "'s fault elsewhere")))))))
+        (when (= name "prov-sample")
+          (row (= (key-of (slurp (str root "/" file))) (:sha passed-record)) "prov-passed.edn is of this source" "read the lines again (arbace.kernel.prov lines)")
+          (row (= (:lines passed-record) (passed-lines u)) "the passed operations' lines are the ones read off the source"
+               (first (for [[f ls] (passed-lines u) [i a b] (map vector (range) ls (concat (get (:lines passed-record) f) (repeat nil))) :when (not= a b)] (str f "'s operation " i ": " (pr-str a) ", not " (pr-str b)))))
+          (let [m (str work "/mutant.core")]
+            (pass f m true "first-root")
+            (row (not= (:lines passed-record) (passed-lines (load-unit m))) "control: the first of the replaced said to be the one it stands for (first-root), another line"))
+          ;; the tables held to what they are of
+          (let [e (str p ".exe") old (slurp (str e ".pc")) core (run-to-core e "t" (str work "/run"))]
+            (row (nil? (caught #(hold-core core e))) "a core file is taken with its executable")
+            (doseq [[o what] [[(str f ".exe") "the unit's before the passes"] [(str work "/" name ".loop.core.exe") "the same unit's, --regs loop"]]]
+              (row (some-> (caught #(hold-core core o)) (str/includes? "is not a core file of")) (str "control: the core file beside another executable, " what ", is refused")))
+            (tool exe-main "build" p e "--regs" "loop")
+            (row (not (there? (str e ".pc"))) "control: built again without --pc, the old table is gone")
+            (spit (str e ".pc") old)
+            (row (some-> (caught #(read-pc e)) (str/includes? "made with another")) "control: the old table beside the new executable is refused")
+            (exe p))
+          ;; the bytes with the addresses asked for and without
+          (let [codes (into {} (for [isa ["amd64" "arm64"] regs ["off" "block" "loop"]
+                                     :let [i0 (str work "/i0.img") i1 (str work "/i1.img") e0 (str work "/e0.exe") e1 (str work "/e1.exe")]]
+                                 (do (tool native-main "emit" p i0 "--isa" isa "--regs" regs)
+                                     (tool native-main "emit" p i1 "--isa" isa "--regs" regs "--pc")
+                                     (tool exe-main "build" p e0 "--isa" isa "--regs" regs)
+                                     (tool exe-main "build" p e1 "--isa" isa "--regs" regs "--pc")
+                                     (row (and (bytes= i0 i1) (there? (str i1 ".pc")) (not (there? (str i0 ".pc")))) (str "the " isa " image is the same bytes with --pc, --regs " regs))
+                                     (row (and (bytes= e0 e1) (there? (str e1 ".pc"))) (str "the " isa " executable is the same bytes with --pc, --regs " regs))
+                                     [[isa regs] (file-key i0)])))]
+            (row (every? #(not= (codes [% "off"]) (codes [% "loop"])) ["amd64" "arm64"]) "control: --regs loop's image is other bytes than off's"))))
+      (when (= name "pass-sample")
+        (doseq [m ["lost-from" "lost-copy"]]
+          (let [w (caught #(pass f (str work "/mutant.core") true m))]
+            (row (and w (str/includes? w "from nothing")) (str "control: a pass that names nothing (" m ") is refused") (or w "taken"))))
+        (row (caught #(do (spit (str work "/plain.core.log") (slurp (str p ".log"))) (spit (str work "/plain.core") (:text (load-unit f))) (load-unit (str work "/plain.core"))))
+             "control: a log beside a unit it is not of is refused")))
+    (println (str "core.kernel prov: " @n " rows, " @bad " failed"))
+    @bad))
+
+(defn -main [& args]
+  (let [[cmd a b & more] args opt (fn [k] (second (drop-while #(not= k %) args)))]
+    (try
+      (case cmd
+        "build" (let [[out & more] more structured? (boolean (some #{"--structured"} more)) more (remove #{"--structured"} more)
+                      r (build-c a b (filter #(str/starts-with? % "-") more) (vec (remove #(str/starts-with? % "-") more)) structured?)]
+                  (spit (str out ".core") (:text r)) (spit (str out ".core.from") (:from r))
+                  (when structured? (spit (str out ".cs.core") (k/print-unit (:structured r))))
+                  (println (str "core.kernel prov: " out ".core, " (count (k/all-ops (:forms (:unit r)))) " operations")))
+        "where" (let [u (load-unit a) image (opt "--image") core (opt "--core")
+                      pcs (when image (read-pc image))]
+                  (when (and pcs (not= (:key pcs) (key-of (:text u)))) (refuse image ".pc is not of " a))
+                  (when (and core (nil? pcs)) (refuse core ": a core file is of an executable (--image FILE, built with --pc)"))
+                  (doseq [w (concat (loop [[x & more :as xs] (rest (rest args)) out []]
+                                      (cond (empty? xs) out (#{"--image" "--core"} x) (recur (rest more) out) :else (recur more (conj out x))))
+                                    (when core (let [note (hold-core core image) [pc why] (stopped-at pcs core)]
+                                                 (when note (println note))
+                                                 (when-not pc (refuse core ": " why))
+                                                 (when why (println (str "stopped in Arbace's routine " why ", called from here:")))
+                                                 [(format "0x%x" pc)])))]
+                    (if (re-matches #"\d+" w)
+                      (run! println (where-lines u (Long/parseLong w)))
+                      (let [_ (when-not pcs (refuse w ": an address is of an image (--image FILE, built with --pc)"))
+                            [r off] (find-pc pcs w) id (or (id-at r off) 0)]
+                        (println (str (:name r) "+" off ":"))
+                        (if (zero? (long id)) (println "  no operation's: the function's entry, return or a routine of the instruction set's")
+                          (run! println (where-lines u id)))))))
+        "census" (let [rows (census (load-unit a))]
+                   (doseq [[n ks] (concat rows [["all" (reduce (partial merge-with +) {} (map second rows))]])] (println (str n "\t" (pr-str (into (sorted-map) ks))))))
+        "core-pc" (let [{:keys [pc rsp word]} (read-core a) w (word rsp)] (println (format "0x%x" pc) (if w (format "0x%x" w) "-")))
+        "lines" (doseq [[f ls] (passed-lines (load-unit a))] (println f (pr-str ls)))
+        "record" (print (record a))
+        "check" (when (pos? (long (check a (or b ".tmp/core-kernel/prov")))) (flush) (System/exit 1))
+        (do (println "usage: arbace.kernel.prov build ROOT NAME OUT [--structured] FILE.c... | where UNIT WHAT... [--image FILE] [--core CORE] | census UNIT | check ROOT [WORK]") (flush) (System/exit 2)))
+      (flush)
+      (catch arbace.lang.ExceptionInfo e
+        (println (str "core.kernel prov: " (.getMessage e))) (flush) (System/exit 1)))))

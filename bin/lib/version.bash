@@ -84,6 +84,9 @@ arbace_crop_paths=(
   go/arbace/hscompiled.ae 'go/arbace/hscompiled/*'
   # the managed worlds at the core's boundary (doc/core/SPEC.md §36): built into tools/boundrun alone
   go/arbace/coreworlds.ae 'go/arbace/coreworlds/*'
+  # the boundary programs with a machine's side (§20, §36) and the native images' checks by the ISAs' decoders (BACKEND-PILOT.md
+  # §9, §17): built into tools/boundrun and tools/flatrun alone, apart from corebound and coreflat, which pyi's _bz2 embeds
+  go/arbace/coreunits.ae 'go/arbace/coreunits/*' go/arbace/corecheck.ae 'go/arbace/corecheck/*'
   # pyi's lazy modules (queue 208, 209, 215: _bz2's, _lzma's, _zstd's, _ssl's and _sqlite3's glue; W-P6 (a)). Queue 521
   # (DECISION 521-2 (b)): the C library host go/arbace/clib (its worlds and their compiled packages) and _ctypes's package
   # go/arbace/pyctypes are listed in goi's table, so they leave the list (out of the runtime key by arbace_runtime_not);
@@ -217,9 +220,14 @@ arbace_aot_key() {
 }
 
 # arbace_core_key ROOT: what the namespaces compiled from the core (ARBACE_C2J_CORE: doc/core/SPEC.md §33.9) depend on beside the
-# keys above, which leave the kernel out: the switch, the kernel's sources. Nothing when it is off, so that no key moves
+# keys above, which leave the kernel out: the switch, whether the units go through their text (ARBACE_C2J_CORE_TEXT), the
+# kernel's sources, the list of the units known to be c2j's (its bytes, or that there is none), without which a unit fails the build. Nothing when it is off, so that no key moves
 arbace_core_key() {
-  case ${ARBACE_C2J_CORE:-0} in 0) ;; *) echo "core $ARBACE_C2J_CORE"; (cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum) ;; esac
+  case ${ARBACE_C2J_CORE:-0} in 0) return 0 ;; esac
+  echo "core $ARBACE_C2J_CORE${ARBACE_C2J_CORE_TEXT:+ text}"
+  (cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
+   k=${ARBACE_C2J_CORE_KNOWN:-test/core/c2j-core.edn}
+   if [ -f "$k" ]; then echo "known $(sha256sum < "$k")"; else echo "known none"; fi)
 }
 
 # arbace_reader_runtime_key ROOT: the part of the runtime the compilation of repr/java's reader depends on (bin/arbace-go's
