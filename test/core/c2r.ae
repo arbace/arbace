@@ -13,10 +13,12 @@
     one, gcc's run for the rest), the Rust executable's run in place of ci's. A run that passes while the Rust run faults
     (a status of 128 or more, or a fault line: the reference faults too, the run of ci's node program beside it) is no pass:
     c2r-both-fault, its evidence each side's status and fault line, counted apart (\"run equal\" never includes a double
-    fault). Every other non-pass takes the first class of C2R-CLASSES (test/core/c2r-divergences.edn) whose :match finds
-    \"RESULT REASON\". It fails (exit 1) on: a test ci's record passes whose class is of :kind :bug (c2r's own: c2r-raise,
-    c2r-read, c2r-print, c2r-layout, c2r-front, c2r-run, c2r-timeout, c2r-internal); a non-pass of no class; a row
-    C2R-RECORD (test/core/kernel/c2r-results-ARCH.edn) passes that does not pass now; one of its rows absent (not --subset);
+    fault). A run whose output is ci's but for the addresses it prints (bin/lib/core/c2r's verdict address) is c2r-address,
+    never a pass (§15.4, K2-Q5; queue 799). Every other non-pass takes the first class of C2R-CLASSES
+    (test/core/c2r-divergences.edn) whose :match finds \"RESULT REASON\". It fails (exit 1) on: a test ci's record passes
+    whose class is of :kind :bug (c2r's own: c2r-raise, c2r-read, c2r-print, c2r-layout, c2r-front, c2r-run, c2r-timeout,
+    c2r-internal); a non-pass of no class; a row C2R-RECORD (test/core/kernel/c2r-results-ARCH.edn) passes that does not
+    pass now; one of its rows absent (not --subset);
     a :run control of test/c/controls.edn whose subject ran that passes. --record writes C2R-RECORD (not with --subset).
     Prints a line a corpus (its tests, passes, double faults apart, classes, and the idiom: the translated programs' S, V and
     U functions, unsafe blocks, raw-pointer types), the total, the FAIL lines.
@@ -152,7 +154,7 @@
 
 ;; the row (bin/lib/core/c2r's c2r_corpus_row): ID STAGE S V TOTAL UNSAFE RAW DET RT CENSUS RUNGS GAPS VERDICT ST SUM BYTES
 ;; FAULT CI SECONDS DETAIL LAYOUT (STAGE the raiser's: ok, not-yet, refused CLASS, error, a read's failure; VERDICT the
-;; driver's: equal, both-fault, differs, gap, refused, front-crash, n/a; CI ci's run of the C program's node program: STATUS
+;; driver's: equal, both-fault, differs, gap, refused, unsafety (queue 827), types (queue 875), front-crash, n/a; CI ci's run of the C program's node program: STATUS
 ;; FAULT; LAYOUT ok N, FAIL WHY or -)
 (def ^:private cols [:id :stage :s :v :total :unsafe :raw :det :rt :census :rungs :gaps :verdict :st :sum :bytes :fault :ci :secs :detail
                      :layout])
@@ -175,12 +177,28 @@
       (= "gap" verdict) [id :c2r-judge-gap (str gaps ": " detail)]
       (= "front-crash" verdict) [id :c2r-front (str "rust-front crashed: " detail)]
       (= "refused" verdict) [id :c2r-front detail]
-      (#{"equal" "both-fault" "differs"} verdict)
+      ;; queue 828: the link judge (bin/lib/core/c2r's c2r_link_bad): a crate's no_mangle static rust-front's module does not
+      ;; define with external linkage, rust-front's
+      (= "link" verdict) [id :c2r-front detail]
+      ;; queue 831 (K3-S5): the attributes judge (c2r_attrs_bad): a GNU attribute of the C the object does not carry (a section,
+      ;; a binding, an alias, a function attribute, `-> !`), c2r's printing or rust-front's codegen
+      (= "attrs" verdict) [id :c2r-front detail]
+      ;; queue 831 (K3-S5): the handler judge: a TU-shaped crate's Rust run aborting without reaching the demo's handler
+      (= "handler" verdict) [id :c2r-front detail]
+      ;; queue 827: the front's unsafety check (rustc's E0133): an unsafe operation c2r left outside its unsafe block
+      (= "unsafety" verdict) [id :c2r-unsafety detail]
+      ;; queue 875: the front's types check (rustc's E0308 and its kin): a value c2r printed where another type is wanted
+      (= "types" verdict) [id :c2r-types detail]
+      ;; address: the run's output ci's but for printed addresses (queue 799, SPEC §15.4's K2-Q5), classed c2r-address by its
+      ;; evidence when the test's own verdict does not pass it (a reference of :o2 :differ compares the status alone: 799's
+      ;; review, H2)
+      (#{"equal" "both-fault" "differs" "address"} verdict)
       (let [[_ r reason] (run/result id ref [id "ok" "" "" ""] [id st sum bytes fault])]
         (cond
           (and (= :pass r) (fault? st fault)) [id :c2r-both-fault (str "rust status " st (when-not (str/blank? fault) (str " " fault))
                                                                        "; ci " ci "; the reference's status " (:status ref))]
           (= :pass r) [id :pass ""]
+          (= "address" verdict) [id :c2r-address detail]
           :else [id r reason]))
       :else [id :c2r-front (str "no verdict (" verdict "): " detail)])
     (= "not-yet" stage) [id :c2r-not-yet detail]
@@ -192,7 +210,10 @@
   (let [s (str (name r) " " reason)]
     (some (fn [c] (when (some #(re-find % s) (:match c)) c)) classes)))
 
-(defn- rungs5 [s] (if-let [m (and s (re-matches #"([0-9]+)/([0-9]+)/([0-9]+)/([0-9]+)/([0-9]+)" s))] (mapv #(Long/parseLong %) (rest m)) [0 0 0 0 0]))
+(defn- rungs5
+  "S/V/U/D/refused of a row's rungs, S/V/U/D/C/refused since 817's review (L3: C the C share, K3-S6) or S/V/U/D/refused before."
+  [s]
+  (if-let [m (and s (re-matches #"([0-9]+)/([0-9]+)/([0-9]+)/([0-9]+)(?:/[0-9]+)?/([0-9]+)" s))] (mapv #(Long/parseLong %) (rest m)) [0 0 0 0 0]))
 
 (defn- sums [rows]
   (let [tr (filter #(= "ok" (:stage (:m %))) rows)
@@ -252,7 +273,7 @@
                ;; GTS81 (a): test/c/controls.edn's :run controls whose subject ran: its Rust run against the reference's run fails
                (for [{:keys [id subject reference]} (run/controls :run)
                      :let [n (get now subject) ref (get refs reference)]
-                     :when (and n ref (= "ok" (:stage (:m n))) (#{"equal" "both-fault" "differs"} (:verdict (:m n))))
+                     :when (and n ref (= "ok" (:stage (:m n))) (#{"equal" "both-fault" "differs" "address"} (:verdict (:m n))))
                      :let [m (:m n) r (run/result subject ref [subject "ok" "" "" ""] [subject (:st m) (:sum m) (:bytes m) (:fault m)])
                            _ (println (str "c2r judge: control " id " (" subject " against " reference "'s run): "
                                            (if (= :pass (second r)) "passes: the judge passes what differs" "differs, as a control must")))]

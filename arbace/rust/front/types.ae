@@ -1,0 +1,252 @@
+;; Arbace's own (queue 875), no port: rustc refuses these programs in rustc_hir_typeck, while it infers; this compares the
+;; inferred types afterwards, over THIR. The codes named are rustc's (the compiler's error index).
+
+(ns arbace.rust.front.types
+  "Queue 875 (doc/core/SPEC.md §15.5, \"the types check\"): the types of a body compared where Rust wants them equal, over THIR
+  as build's mirror leaves it (arbace.rust.front.build's mirror-expr: typeck's types, its coercions nodes of their own). typeck
+  (arbace.rust.front.typeck) infers and never refuses: a coercion that fails leaves the expression its own type, which this
+  finds. Off by default; on in a run with RF_CHECK_TYPES=1 (c2r's judge), or reporting with RF_TYPES_REPORT.
+
+    E0308   an argument, a let's initializer, an assignment's right side, a return, a body's or a block's value, a condition,
+            an `if`'s or a `match`'s arm, a struct's field, an array's element, a built-in operator's two sides, a pattern
+    E0061   a call's number of arguments (a C-variadic's, fewer than its fixed ones: E0060)
+    E0277   an arithmetic or bit operator no impl gives its two scalars; an array or a slice indexed by no usize
+    E0317, E0069   an `if` without `else` of a value; `return;` where a value is wanted
+    E0369, E0600   an operator its left side (its operand) does not have
+    E0604, E0605, E0606, E0054   a cast of no kind Rust has
+    E0063   a struct expression without one of its fields
+
+  A miss is better than a false refusal: types are compared as far as both are known (same?), and a type this crate does not
+  resolve (a variable, a projection, an opaque or an unknown type, a generic parameter), a closure, a function item or a trait
+  object equals any. Left out: traits' obligations, lifetimes, mutability and moves (borrowck's), visibility, unresolved names
+  (typeck's and the resolver's own failures).
+
+    (check THIR RET)   the mismatches found, in visiting order: [{:code \"E0308\" :words W :span SPAN}]; RET the body's type or nil"
+  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private scalars #{:int :uint :float :bool :char :ptr :fnptr})
+
+(def ^:private known
+  "The types' heads that are compared; any other equals any"
+  (into scalars [:tuple :array :slice :str :ref :adt :never]))
+
+(defn- known? [t] (and (vector? t) (contains? known (first t))))
+
+(defn- cval [x] (when (and (vector? x) (= :cval (first x))) (parse-long (str (second x)))))
+
+(defn same?
+  "Whether types A and B may be one type: false only when both are known and differ (regions and a fn pointer's ABI ignored)"
+  [a b]
+  (cond
+    (or (= a b) (not (known? a)) (not (known? b))) true
+    (not= (first a) (first b)) false
+    :else
+    (case (first a)
+      (:int :uint :float :bool :char :str :never) (= (second a) (second b))
+      :ptr (and (= (boolean (second a)) (boolean (second b))) (same? (nth a 2) (nth b 2)))
+      :ref (and (= (boolean (nth a 2)) (boolean (nth b 2))) (same? (nth a 3) (nth b 3)))
+      :slice (same? (second a) (second b))
+      :array (and (same? (second a) (second b))
+                  (let [m (cval (nth a 2 nil)) n (cval (nth b 2 nil))] (or (nil? m) (nil? n) (= m n))))
+      :tuple (and (= (count (second a)) (count (second b))) (every? true? (map same? (second a) (second b))))
+      ;; two definitions of this crate; another crate's path may be a re-export's
+      :adt (if (and (number? (second a)) (number? (second b)))
+             (and (= (second a) (second b)) (every? true? (map same? (nth a 2 nil) (nth b 2 nil))))
+             (or (not= (second a) (second b)) (every? true? (map same? (nth a 2 nil) (nth b 2 nil)))))
+      :fnptr (let [x (second a) y (second b)]
+               (or (not (map? x)) (not (map? y))
+                   (and (= (count (:inputs x)) (count (:inputs y))) (every? true? (map same? (:inputs x) (:inputs y)))
+                        (same? (:output x) (:output y)))))
+      true)))
+
+(defn- fits?
+  "Whether a value of type FROM (its coercions applied) stands where TO is wanted: a diverging one anywhere"
+  [from to]
+  (or (= [:never] from) (same? from to)))
+
+(defn- show [t] (try (binding [c/*in-value* false] (str (c/print-ty t))) (catch Throwable _ (pr-str t))))
+
+(def ^:private ^:dynamic *found* nil)
+(def ^:private ^:dynamic *ret* nil)
+(def ^:private ^:dynamic *near* nil)
+
+(defn- placed? [sp] (and (vector? sp) (number? (first sp))))
+
+(defn- report! [x code words]
+  (swap! *found* conj {:code code :words words :span (if (placed? (:span x)) (:span x) *near*)}))
+
+(defn- want!
+  "X's value where type TO is wanted: E0308 when it cannot be one"
+  [x to what]
+  (when (and (map? x) (some? to) (not (fits? (:ty x) to)))
+    (report! x "E0308" (str "mismatched types: " what ": expected `" (show to) "`, found `" (show (:ty x)) "`"))))
+
+(defn- prim? [t] (and (vector? t) (contains? scalars (first t))))
+(defn- num? [t] (and (vector? t) (contains? #{:int :uint :float} (first t))))
+
+(defn- callee-sig
+  "Of a callee's type: [its inputs at its arguments, whether C-variadic], nil when not known"
+  [ft]
+  (when (vector? ft)
+    (case (first ft)
+      :fndef (let [[_ d args] ft]
+               (try (let [sig (c/fndef-sig d)]
+                      (when (and sig (not= :err (first (:output sig))))
+                        [(:inputs (tc/erase-ty (c/subst* (select-keys sig [:inputs]) (vec args)))) (:variadic sig)]))
+                    (catch Throwable _ nil)))
+      :fnptr (let [m (second ft)] (when (map? m) [(:inputs m) (:c-variadic m)]))
+      nil)))
+
+(def ^:private operators
+  (into {} (for [[tr ms] {"core::ops::arith::" {"Add" "add" "Sub" "sub" "Mul" "mul" "Div" "div" "Rem" "rem"}
+                          "core::ops::bit::" {"BitAnd" "bitand" "BitOr" "bitor" "BitXor" "bitxor" "Shl" "shl" "Shr" "shr"}}
+                 [t m] ms [path nm] [[(str tr t "::" m) m] [(str tr t "Assign::" m "_assign") m]]]
+             [path nm])))
+
+(defn- check-call! [{:keys [fun args] :as x}]
+  (let [ft (:ty fun) d (when (and (vector? ft) (= :fndef (first ft))) (second ft))
+        [l r] (map :ty args)]
+    (cond
+      ;; two scalars' operator that is no built-in one, its trait's method called: no impl gives it
+      (and (string? d) (contains? operators d) (prim? l) (prim? r))
+      (report! x (if (num? l) "E0277" "E0369") (str "no `" (get operators d) "` of `" (show l) "` and `" (show r) "`"))
+      (and (contains? #{"core::ops::arith::Neg::neg" "core::ops::bit::Not::not"} d) (prim? l))
+      (report! x "E0600" (str "cannot apply a unary operator to type `" (show l) "`"))
+      ;; a scalar called: a local that took a function's name
+      (and (prim? ft) (not= :fnptr (first ft)))
+      (report! x "E0618" (str "expected a function, found `" (show ft) "`"))
+      :else
+      (when-let [[ins variadic] (callee-sig ft)]
+        (cond (if variadic (< (count args) (count ins)) (not= (count args) (count ins)))
+              (report! x (if variadic "E0060" "E0061")
+                       (str "this function takes " (when variadic "at least ") (count ins) " arguments but " (count args) " were supplied"))
+              :else (doseq [[i a t] (map vector (range) args ins)] (want! a t (str "argument " (inc (long i))))))))))
+
+(defn- adt-kind [t]
+  (when (and (vector? t) (= :adt (first t)))
+    (str (:kind (let [d (second t)] (if (number? d) (c/def-of d) (get (:adts c/*si*) d)))))))
+
+(defn- cast-refusal
+  "The code of a cast from F to T (no coercion's) that Rust does not have, else nil (cast.rs' do_check over the kinds known here)"
+  [f t]
+  (when (and (known? f) (known? t) (not= [:never] f) (not (same? f t)))
+    (let [a (first f) b (first t)]
+      (cond (and (= :adt a) (= :adt b)) nil   ; CoerceUnsized's (a Box's), left to typeck
+            (contains? #{"Struct" "Union"} (adt-kind f)) "E0605"
+            (= :adt a) nil
+            (contains? #{:tuple :array :slice :str} a) "E0605"
+            (= :ref a) nil
+            (contains? #{:adt :tuple :array :slice :str :ref :never} b) "E0605"
+            (and (= :bool b) (contains? #{:int :uint :float} a)) "E0054"
+            (= :bool b) nil
+            (= :char b) (when-not (= [:uint "u8"] f) "E0604")
+            (and (= :fnptr b) (not= :fnptr a)) "E0605"
+            (and (= :float b) (contains? #{:bool :char :ptr :fnptr} a)) "E0606"
+            (and (= :ptr b) (contains? #{:bool :char :float} a)) "E0606"
+            (and (= :float a) (= :fnptr b)) "E0605"
+            :else nil))))
+
+(defn- check-adt! [{:keys [adt variant fields base ty] :as x}]
+  (let [union? (= "Union" (adt-kind ty)) struct? (= "Struct" (adt-kind ty))
+        fts (when (and (or struct? union?) (number? adt)) (try (vec (tc/all-fields adt (nth ty 2 nil))) (catch Throwable _ nil)))]
+    (when (seq fts)
+      (doseq [[i v] fields :when (and (number? i) (< (long i) (count fts)))]
+        (want! v (second (nth fts i)) (str "field `" (first (nth fts i)) "`")))
+      (when (and struct? (nil? base) (< (count fields) (count fts)))
+        (report! x "E0063" (str "missing a field in the initializer of `" (show ty) "`"))))))
+
+(defn- pat-type! [p t sp]
+  (when (and (map? p) (prim? t))
+    (case (:k p)
+      ;; the node has the scrutinee's type; the literal's own is its metadata (build's lower-pattern)
+      (:constant :range) (doseq [l (:lit-tys (meta p)) :when (and l (not (same? l t)))]
+                           (report! {:span (or (:span p) sp)} "E0308" (str "mismatched types: a pattern: expected `" (show t) "`, found `" (show l) "`")))
+      :or (doseq [q (:pats p)] (pat-type! q t sp))
+      nil)))
+
+(declare walk)
+
+(def ^:private bool [:bool])
+(def ^:private unit [:tuple []])
+
+(defn- walk-block [b to]
+  (when (map? b)
+    (doseq [s (:stmts b)]
+      (case (:k s)
+        :expr (do (walk (:expr s)) (when (:unit s) (want! (:expr s) unit "a statement")))
+        :let (do (walk (:init s))
+                 (let [p (:pattern s)]
+                   (when (:init s)
+                     (if (= :binding (:k p)) (want! (:init s) (:ty p) (str "`let " (:name p) "`")) (pat-type! p (:ty (:init s)) (:span s)))))
+                 (walk-block (:else s) nil))
+        nil))
+    (walk (:expr b))
+    (when (and to (:expr b)) (want! (:expr b) to "a block's value"))))
+
+(defn walk
+  "X's types, its operands' first"
+  [x]
+  (when (map? x)
+    (binding [*near* (if (placed? (:span x)) (:span x) *near*)]
+      (let [ty (:ty x)]
+        (case (:k x)
+          :scope (walk (:value x))
+          (:deref :raw-borrow :borrow) (walk (:arg x))
+          :unary (do (walk (:arg x))
+                     (when (and (= "Neg" (:op x)) (= :uint (first (:ty (:arg x)))))
+                       (report! x "E0600" (str "cannot apply unary operator `-` to type `" (show (:ty (:arg x))) "`"))))
+          :field (walk (:lhs x))
+          :index (do (walk (:lhs x)) (walk (:index x))
+                     (let [i (:ty (:index x))]
+                       (when (and (prim? i) (not= [:uint "usize"] i))
+                         (report! (:index x) "E0277" (str "an array or a slice cannot be indexed by `" (show i) "`")))))
+          (:binary :assign-op) (let [l (:ty (:lhs x)) r (:ty (:rhs x))]
+                                 (walk (:lhs x)) (walk (:rhs x))
+                                 (when-not (contains? #{"Shl" "Shr"} (:op x))
+                                   ;; `*const T == *mut T`: the right side coerced (PartialEq's one impl gives its type)
+                                   (want! (:rhs x) (if (and (= :ptr (first l)) (= :ptr (first r)) (not (second l))) (assoc l 1 (second r)) l)
+                                          (str "an operator's right side"))))
+          :logical (do (walk (:lhs x)) (walk (:rhs x)) (want! (:lhs x) bool "a condition") (want! (:rhs x) bool "a condition"))
+          :assign (do (walk (:lhs x)) (walk (:rhs x)) (want! (:rhs x) (:ty (:lhs x)) "an assignment"))
+          :cast (do (walk (:source x))
+                    (when-let [code (cast-refusal (:ty (:source x)) ty)]
+                      (report! x code (str "no cast of `" (show (:ty (:source x))) "` as `" (show ty) "`"))))
+          (:use :pointer-coercion :never-to-any :value-type-ascription) (walk (:source x))
+          :call (do (walk (:fun x)) (doseq [a (:args x)] (walk a)) (check-call! x))
+          :adt (do (doseq [[_ v] (:fields x)] (walk v)) (walk (:base x)) (check-adt! x))
+          :tuple (doseq [v (:fields x)] (walk v))
+          :array (doseq [v (:fields x)] (walk v) (when (= :array (first ty)) (want! v (second ty) "an array's element")))
+          :repeat (do (walk (:value x)) (when (= :array (first ty)) (want! (:value x) (second ty) "an array's element")))
+          :if (do (walk (:cond x)) (want! (:cond x) bool "a condition")
+                  (walk (:then x)) (walk (:else x))
+                  (if (:else x)
+                    (do (want! (:then x) ty "an `if`'s value") (want! (:else x) ty "an `else`'s value"))
+                    (when-not (fits? (:ty (:then x)) unit)
+                      (report! x "E0317" (str "`if` may be missing an `else` clause: expected `" (show (:ty (:then x))) "`, found `()`")))))
+          :loop (walk-block (:block (:body x)) unit)
+          (:break :yield) (walk (:value x))
+          :return (do (walk (:value x))
+                      (when *ret*
+                        (if (:value x) (want! (:value x) *ret* "`return`")
+                            (when-not (same? unit *ret*) (report! x "E0069" "`return;` in a function whose return type is not `()`")))))
+          :let (do (walk (:expr x)) (pat-type! (:pat x) (:ty (:expr x)) (:span x)))
+          :match (let [st (:ty (:scrutinee x))]
+                   (walk (:scrutinee x))
+                   (doseq [arm (:arms x)]
+                     (pat-type! (:pat arm) st (:span arm))
+                     (when (:guard arm) (walk (:guard arm)) (want! (:guard arm) bool "a match guard"))
+                     (walk (:body arm)) (want! (:body arm) ty "a match arm's value")))
+          :block (walk-block (:block x) ty)
+          :literal (when (and (:neg x) (= :uint (first ty)))
+                     (report! x "E0600" (str "cannot apply unary operator `-` to type `" (show ty) "`")))
+          nil)))))
+
+(defn check
+  "The mismatches of a body's THIR (its value of type RET, nil when not known)"
+  [thir ret]
+  (binding [*found* (atom []) *ret* ret]
+    (walk thir)
+    (when ret (want! thir ret "the body's value"))
+    @*found*))

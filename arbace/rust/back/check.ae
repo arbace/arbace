@@ -170,6 +170,9 @@
   functions it calls but does not define stubbed to abort (`native?` false: a no_std program to run alone) or declared (the
   host's std supplies them); or the first refusal: [:unsupported WHAT]."
   [dir n native? & [local-tok]]
+  ;; queue 828: RF_FAULTS (`pK=FAULT,...`, c2r-controls' rf-* faults): the fault planted in codegen for this program alone
+  (binding [cg/*fault* (some (fn [kv] (let [[k v] (str/split kv #"=" 2)] (when (= k (str n)) v)))
+                             (remove str/blank? (str/split (or (System/getenv "RF_FAULTS") "") #",")))]
   (let [all (mir/read-all (slurp (str dir "/" n ".mono.edn")))
         lt (:layouts all)
         gl (cg/new-globals (:langsyms all))
@@ -237,6 +240,8 @@
                                 bodies))))
         fns (try (doall (concat (map (fn [b] (cg/codegen-fn b lt gl)) bodies) (when wrapper [wrapper])))
                  (catch Throwable e [:unsupported (or (:codegen/unsupported (ex-data e)) (.getMessage e))]))
+        ;; queue 828's fix round (H2): a static of the crate no body's allocation defines, refused by its name
+        fns (if-let [r (when-not (= :unsupported (first fns)) (cg/static-refusal gl))] [:unsupported r] fns)
         _ (let [f (java.io.File. (str dir "/" n ".codegen-fallback.txt"))]
             (if (seq @fallbacks) (spit f (str (str/join "\n" @fallbacks) "\n")) (.delete f)))]
     (if (= :unsupported (first fns))
@@ -249,6 +254,8 @@
                     (list 'llvm/define (second f) 'void (vec (map-indexed (fn [i [t & _]] [t (symbol (str "%p" i))]) (nth f 3)))
                           :body [(list 'block '%start (list 'call 'void (symbol "g" "abort") []) '(unreachable))]))
             forms (vec (concat [(list 'llvm/source-filename n) (list 'llvm/datalayout datalayout) (list 'llvm/triple triple)]
+                               ;; queue 831 (K3-S5): the crate's global_asm! lines, `module asm` (rf-module-asm: none)
+                               (when-not (= cg/*fault* "rf-module-asm") (for [l (:module-asm all)] (list 'llvm/module-asm l)))
                                (filter #(= 'llvm/type (first %)) extras)
                                (filter #(= 'llvm/global (first %)) extras)
                                (filter #(and (= 'llvm/declare (first %)) (.startsWith (name (second %)) "llvm.")) decls)
@@ -258,7 +265,7 @@
                                ;; RF13: the functions codegen defines for the module (catch_unwind's __rust_try)
                                (filter #(= 'llvm/define (first %)) extras)))]
         (llvm/spit-latin1 (str dir "/" n ".ours.ll") (llvm/print-ll forms))
-        [:ok (count fns)]))))
+        [:ok (count fns)])))))
 
 (defn -main [dir & names]
   (when (= "--emit-mono" dir)
