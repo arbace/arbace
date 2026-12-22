@@ -340,6 +340,10 @@ the same as the sequential translation's:
   classes they name (`embed/cut-candidates`: their reading takes ids, as many whatever the
   order, all before the analysis). Entering and analyzing the classes stay sequential
   (`arbace.classes.analyze` numbers anonymous classes and ids in order), as does the reach.
+- **The door** (DH3a; doc/DEFINITION-HASH-SURVEY.md §14.8, `arbace.j2g.door`): while a class is translated the world's tables (`m/*w*`, `env/*compile-set*`,
+  `env/*declared*`, `d/*reached*`, `m/*metadata-fields*`) are closed but for the class's own declaration. A function that reads another class's facts, jrt's scan or the
+  reached set is a question, written `door/defask` instead of `defn`; its arguments are data (names, descriptors, flags), never a node or a
+  declaration. A read beside it fails the class, "read beside the door: TABLE KEY". `J2G_ASKED=FILE` writes each class's count of them.
 
 **The run in bounded memory** (2026-11-20, the user: javac's tool's rebuild slim; branch
 `j2g-chunks-1120`). What j2g's heap holds, measured on javac's tool's world (the first tool build's
