@@ -7,7 +7,8 @@
 #     no key, no .inputs; on an identity it is keyed and runs, the identity in its material; control: a step on a host none here
 #     whose recipe has no :arch (:gcc) is not absent outside the oracle tier, as before
 #  3. the runner: an absent step's status is absent, reported "absent", no pass recorded, the run not failed
-#  4. the checkout's table: :arm64's recipe is an :arch one (so cpu-hosts holds it) and the fixture step arm64-host is on it
+#  4. the checkout's table: :arm64's recipe is an :arch one (so cpu-hosts holds it) and the fixture step arm64-host is on it;
+#     since core-steps-1222 :amd64's too (core-native-exe-sample's host, doc/core/SPEC.md §37.2 CS4)
 # Seconds, no build, no gate run. Usage: test/gate/arm64-host-test.bash
 # needs: exe (the planner on stage 0)
 set -u
@@ -87,8 +88,8 @@ grep -q '^   absent  arm-f (host :arm64 none here' "$t/report.txt" && ok "the re
 # ---- 4. the checkout's table
 unset GATE_STEPS
 (cd "$here" && arbace_tool -p "$here/test" -e "(require 'gate.plan) (let [t (read-string (slurp \"test/gate/steps.edn\"))] (println (sort (gate.plan/cpu-hosts (:host-ids t)))) (println (some #(when (= 'arm64-host (:name %)) (:hosts %)) (:steps t))))") > "$t/table.out" 2>&1
-[ "$(sed -n 1p "$t/table.out")" = "(:arm64)" ] && [ "$(sed -n 2p "$t/table.out")" = "[:arm64]" ] \
-  && ok "the checkout's table: cpu-hosts (:arm64), the fixture arm64-host on [:arm64]" || no "the checkout's table: $(head -3 "$t/table.out")"
+[ "$(sed -n 1p "$t/table.out")" = "(:amd64 :arm64)" ] && [ "$(sed -n 2p "$t/table.out")" = "[:arm64]" ] \
+  && ok "the checkout's table: cpu-hosts (:amd64 :arm64), the fixture arm64-host on [:arm64]" || no "the checkout's table: $(head -3 "$t/table.out")"
 
 echo "arm64-host-test: $((n - bad)) of $n ok"
 exit $((bad > 0))
