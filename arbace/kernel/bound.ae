@@ -148,7 +148,7 @@
 
 (defn managed-kind
   "The kind of interface type t between managed worlds: itype-kind's, an aggregate its own (:list, :tuple, :option, :result,
-  :enum), a function :fn, a char :char (§36.16); an aggregate of no such form stays :aggregate."
+  :enum, :record), a function :fn, a char :char (§36.16); an aggregate of no such form stays :aggregate."
   [t]
   (cond (and (seq? t) (= 3 (count t)) (= 'fn (first t)) (vector? (second t)) (vector? (nth t 2))) :fn
         (= t 'char) :char
@@ -157,6 +157,7 @@
         (and (seq? t) (= 2 (count t)) (= 'option (first t))) :option
         (and (seq? t) (= 3 (count t)) (= 'result (first t))) :result
         (and (seq? t) (= 2 (count t)) (= 'enum (first t)) (vector? (second t))) :enum
+        (and (seq? t) (= 2 (count t)) (= 'record (first t)) (vector? (second t)) (every? #(and (vector? %) (= 2 (count %))) (second t))) :record
         :else (itype-kind t)))
 
 (defn- name-problems
@@ -179,6 +180,7 @@
     :option (type-problems (second t) true)
     :result (mapcat #(type-problems % true) (rest t))
     :enum (name-problems t "case" (second t))
+    :record (concat (name-problems t "field" (map first (second t))) (mapcat #(type-problems (second %) true) (second t)))
     :aggregate [(str (k/pr-data t) " is no interface type's form")]
     :fn (concat (mapcat #(type-problems % true) (concat (second t) (nth t 2)))
                 (when (> (count (nth t 2)) 1) [(str "more than one result: " (k/pr-data t))]))
@@ -213,6 +215,7 @@
     :result (str "R_" (mangle (second t)) "_" (mangle (nth t 2)))
     ;; a name written with its length, so that no two types' names read alike
     :enum (str "E" (count (second t)) (apply str (map #(str "_" (count (str %)) %) (second t))))
+    :record (str "C" (count (second t)) (apply str (map (fn [[n ft]] (str "_" (count (str n)) n "_" (mangle ft))) (second t))))
     :fn (str "F" (count (second t)) (apply str (map #(str "_" (mangle %)) (second t))) "_" (if-let [r (first (nth t 2))] (mangle r) "v"))
     (mangle1 t)))
 
@@ -541,7 +544,7 @@
               :attrs {:dir :managed :sig sig :sym_name (managed-adapter-name sig from to)})))
 
 (defn- subtypes "Interface type t's parts, then t (a function type's parts before it)." [t]
-  (concat (mapcat subtypes (case (managed-kind t) (:list :option) [(second t)] :tuple (second t) :result (rest t) :fn (concat (second t) (nth t 2)) nil)) [t]))
+  (concat (mapcat subtypes (case (managed-kind t) (:list :option) [(second t)] :tuple (second t) :result (rest t) :record (map second (second t)) :fn (concat (second t) (nth t 2)) nil)) [t]))
 
 (defn- managed-signatures
   "The [SIG FROM TO] of boundary b's calls between managed worlds, each adapter's once in the unit's order: its managed imports',
@@ -694,6 +697,7 @@
            :tuple (str " :A " (vars (second t)))
            :result (str " :A " (vars (rest t)))
            :enum (str " :Names (lit (slice string)" (apply str (map #(str " " (gq %)) (second t))) ")")
+           :record (str " :A " (vars (map second (second t))) " :Names (lit (slice string)" (apply str (map #(str " " (gq (first %))) (second t))) ")")
            :fn (str " :A " (vars (second t)) " :R " (vars (nth t 2)) " :Ad " (managed-adapter-name t nil nil))
            :handle (str " :Res " (gq (second t)))
            "")
@@ -1185,6 +1189,7 @@
                 "its signature has 1 parameters, ocaml's ml_div takes 2"]
                ["duo-enum-names" "ml_raw" #(assoc % :sig '(fn [s64] [(enum [red red b-2])])) "(enum [red red b-2]): its case b-2 is not a name of letters, digits and _"]
                ["duo-no-form" "ml_raw" #(assoc % :sig '(fn [s64] [(option)])) "(option) is no interface type's form"]
+               ["duo-record-names" "ml_raw" #(assoc % :sig '(fn [s64] [(record [[x s64] [x string]])])) "(record [[x s64] [x string]]): its field x twice"]
                ["duo-cstring" "ml_kept" #(assoc % :sig '(fn [cstring] [s64])) "cstring: not built between managed worlds"]
                ["duo-pinned" "ml_kept" #(assoc % :sig '(fn [(pinned bytes)] [s64])) "(pinned bytes): not built between managed worlds"]
                ["duo-inner-handle" "ml_counter" #(assoc % :sig '(fn [s64] [(list (own "counter"))])) "(own \"counter\"): a handle inside another type"]

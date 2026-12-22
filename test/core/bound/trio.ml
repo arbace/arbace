@@ -15,6 +15,7 @@ let ( ^ ) a b =
 external ( lsl ) : int -> int -> int = "%lslint"
 external float_of_int : int -> float = "%floatofint"
 external ( /. ) : float -> float -> float = "%divfloat"
+external ( *. ) : float -> float -> float = "%mulfloat"
 
 (* the imports *)
 external scm_show : string -> unit = "scm_show"
@@ -69,3 +70,11 @@ let () = register "ml_opt_opt" (fun (o : int option option) ->
 let () = register "ml_safe_div" (fun (a : int) (b : int) -> if b = 0 then Error "division by zero" else Ok (a / b))
 let () = register "ml_res_flip" (fun (r : (int, string) result) -> match r with Ok n -> Error n | Error s -> Ok s)
 let () = register "ml_color_next" (fun c -> match c with Red -> Green | Green -> Blue | Blue -> Red)
+
+(* records: OCaml's own, by position (the interface's fields in the type's order); a record of floats a float array *)
+type point = { x : int; label : string }
+let () = register "ml_point_move" (fun (p : point) -> { x = p.x + 1; label = p.label ^ "'" })
+type vec = { a : float; b : float }
+let () = register "ml_vec_scale" (fun (v : vec) -> { a = v.a *. 2.; b = v.b *. 2. })
+type person = { name : string; nick : string option }
+let () = register "ml_greet" (fun (p : person) -> match p.nick with None -> p.name | Some n -> n)

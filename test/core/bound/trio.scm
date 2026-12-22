@@ -120,6 +120,20 @@
 (showw ((primitive js_color_next) 'green))
 (showw ((primitive ml_color_next) 'blue))
 (show (caught (lambda () ((primitive ml_color_next) 'pink))))
+;; records: an association list ((name . v) ...), its fields in any order (CR8-T7, CR8-T8)
+(define field (lambda (r n) ((primitive cdr) ((primitive assq) n r))))
+(define scm_point_move
+  (lambda (p) ((primitive list) ((primitive cons) 'x ((primitive +) (field p 'x) 1))
+                                ((primitive cons) 'label ((primitive string-append) (field p 'label) "'")))))
+((primitive js_rows_records))
+(showw ((primitive js_point_move) '((x . 1) (label . "a"))))
+(showw ((primitive ml_point_move) '((label . "q") (x . 0))))
+(show (caught (lambda () ((primitive ml_point_move) '((x . 1))))))
+(show (caught (lambda () ((primitive ml_point_move) '((x . 1) (label . "a") (y . 2))))))
+(show (caught (lambda () ((primitive ml_point_move) '((x . 1) (x . 2) (label . "a"))))))
+(show (caught (lambda () ((primitive ml_point_move) '(x 1)))))
+(showw ((primitive ml_greet) '((name . "Bo"))))
+(showw ((primitive ml_vec_scale) '((a . 0.5) (b . 1.0))))
 
 ;; a continuation captured under JavaScript's frames (in a callback of js_map's), re-entered after js_map returned: the program
 ;; ends with the refusal (status 255)

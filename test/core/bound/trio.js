@@ -197,6 +197,24 @@ function js_rows_variants() {
   show(caught(() => ml_color_next(0)));
 }
 
+// records: an ordinary object of the fields' own data properties; an option's field may be missing (CR8-T7, CR8-T8)
+function js_point_move(p) { return { x: p.x + 1, label: p.label + "'" }; }
+function js_rows_records() {
+  show(text(ml_point_move({ x: 1, label: "a" })));
+  show(text(scm_point_move({ label: "b", x: 5 })));
+  show(caught(() => ml_point_move({ x: 1 })));
+  show(caught(() => ml_point_move({ x: 1, label: "a", y: 2 })));
+  show(caught(() => ml_point_move({ x: 1, get label() { return "a"; } })));
+  show(caught(() => ml_point_move(new Map())));
+  show(text(ml_vec_scale({ a: 1.5, b: -2 })));
+  show(ml_greet({ name: "Ada", nick: "A" }));
+  show(ml_greet({ name: "Ada" }));
+  show(ml_greet({ name: "Ada", nick: undefined }));
+  show(caught(() => ml_greet({ nick: "A" })));
+  class P { constructor() { this.x = 3; this.label = "c"; } }
+  show(text(scm_point_move(new P())));
+}
+
 // whether f threw want itself (null: whether it threw a ForeignError, an Error too)
 function thrownIs(f, want) {
   try { f(); return "nothing"; } catch (e) { return want === null ? (e instanceof ForeignError) + " " + (e instanceof Error) : e === want; }
