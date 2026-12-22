@@ -78,7 +78,10 @@ func (d *duo) initOCaml(core bool) (st int) {
 		return 70
 	}
 	var code *oi.Code
-	if core {
+	leftElsewhere("ocaml", core && ocamlCompiled())
+	if core && ocamlCompiled() {
+		code, err = coreocaml.Compiled(p, u)
+	} else if core {
 		code, err = coreocaml.Load(p, u, []byte(unitOf(d.text, ":ocaml")))
 	} else {
 		code, err = p.Compile(u)
@@ -216,6 +219,9 @@ func watched(mk func() any, keep func(any)) bool {
 
 // controls runs the runtime's controls on the machines the program left, a line each.
 func (d *duo) controls() bool {
+	if n := speedTurns(); n > 0 {
+		return d.speed(n)
+	}
 	d.s.M = d.s.Main
 	ok := true
 	row := func(name string, good bool, detail string) {

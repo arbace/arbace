@@ -157,7 +157,9 @@
 ;; it must fail. One that passes (the judge passes what differs) or whose reference has no reference run fails the judgment
 ;; (before anything is recorded); one whose subject has no run (a selection) or no judgment of its own (a class, a dump, a
 ;; refusal) is left. No control is a row of the results, the record or the counts.
-(defn controls-ok [^String results-edn corp rf runs]
+;; (fail-open-1222) planned: the run programs the run was to run (as oi_check.ae's); a control whose subject is planned but has no
+;; run fails; one outside the plan is left
+(defn controls-ok [^String results-edn corp rf runs & [planned]]
   (let [f (java.io.File. (str (.getParent (java.io.File. results-edn)) "/controls.txt"))
         base (.getName (java.io.File. results-edn))
         cs (when (.exists f)
@@ -167,6 +169,7 @@
                (drop 2 w)))
         vs (for [[id subject reference] cs]
              (let [v (cond
+                       (and (not (contains? runs subject)) (contains? planned subject)) :dead
                        (not (contains? runs subject)) :left
                        (and (nil? (get rf reference)) (not (contains? *own* reference))) :not-judged
                        :else (case (first (binding [*own* (if (contains? *own* reference) (assoc *own* subject (get *own* reference)) (dissoc *own* subject))]
@@ -178,9 +181,10 @@
                           :differs (str "control " id " (" subject " against " reference "'s reference run): differs, as a control must (GTS81 (a))")
                           :passes (str "control passed: " id " (" subject " against " reference "'s reference run): the judge passes what differs")
                           :not-judged (str "control not judged: " id ": " reference " has no reference run")
+                          :dead (str "control not run: " id ": " subject " was to run and has no row")
                           :left (str "control " id ": left (" subject " not run, or no judgment of its own)")))
                v))]
-    (not-any? #{:passes :not-judged} (doall vs))))
+    (not-any? #{:passes :not-judged :dead} (doall vs))))
 
 (defn judge [mode check-tsv corpus-tsv refs-edn oi-tsv results-edn classes-edn]
   (let [corp (corpus corpus-tsv)
@@ -212,7 +216,13 @@
         cls (if (.exists (java.io.File. ^String classes-edn)) (classes classes-edn) [])
         ok (summary rows cls)
         _ (own-share "ocamlopt" rows)
-        _ (when-not (controls-ok results-edn corp rf runs) (System/exit 1))]
+        ;; (fail-open-1222) the plan's programs each with a row, and a run of something (as oi_check.ae's)
+        planned (set (for [id (if only? sel (keys corp)) :when (= :run (:kind (corp id)))] id))
+        missing (sort (remove #(contains? runs %) planned))
+        _ (doseq [id missing] (println (str "MISSING " id ": to run, with no row in this run")))
+        _ (when (empty? rows) (println "o2j: no program judged"))
+        _ (when (or (seq missing) (empty? rows)) (System/exit 1))
+        _ (when-not (controls-ok results-edn corp rf runs planned) (System/exit 1))]
     (if (str/starts-with? mode "record")
       (do (doseq [id gone] (println (str "DROPPED " id ": no row in this run, was " (pr-str (vec (rest (first (filter #(= (first %) id) old))))))))
           (spit results-edn (results-text merged))

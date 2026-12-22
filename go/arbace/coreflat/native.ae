@@ -599,6 +599,8 @@
 
 (go/func window "window sets the context's window i (BACKEND-PILOT.md §4) to the slab s: its base, its limit (its length less 7: an access of\nup to 8 bytes at an offset below it is inside), the host's delta; empty (limit 0) for none, or a read-only slab when write.\n" [^{:tag (slice uint64)} env ^int i ^{:tag (* crt/Slab)} s ^bool write]
   (let [k (+ 3 (* 3 i))]
+    (when (>= i 4) ; the spare windows, after the context's first 29 words (§32)
+      (set! k (+ 29 (* 3 (- i 4)))))
     (when (or (== s nil) (< (len (.-B s)) 8) (and write (.-RO s)))
       (aset env k 0)
       (aset env (+ k 1) 0)
@@ -717,7 +719,7 @@
         ;; the slabs its windows cover (CR12-P53)
         ^{:tag memWindows} win (zero memWindows)
         ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
-        ^{:tag (array 29 uint64)} env (zero (array 29 uint64))]
+        ^{:tag (array ctxWords uint64)} env (zero (array ctxWords uint64))]
     (when (> (len wl) 0)
       (aset env 26 (addrOf (addr (aget wl 0)))))
     (when (> (len (.-I fr)) 0)
@@ -738,6 +740,12 @@
     ;; crt's FFlags and RoundMode (queue 737): the software formats' routines read the rounding direction and raise FE_INEXACT
     (aset env 27 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/FFlags)))))
     (aset env 28 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/RoundMode)))))
+    ;; the depth's budget (cr12-depth-1222, the context's word 35): the calls the native code may make before ci's MaxDepth, which
+    ;; t.Depth counts to this frame; each native call counts it down, each native return up. A step from a natively called frame
+    ;; counts the native frames above this one, budget less the word, in t.Depth while it runs, so that the step's calls fault at
+    ;; the evaluator's depth
+    (let [budget (max 0 (- (.-MaxDepth p) (.-Depth t)))]
+      (aset env 35 (conv uint64 budget)))
     (let [base arenaTop
           ^{:tag uint64} a0 0
           ;; a natively called frame's wide step's frame while it runs, its entry in wfr (queue 819)
@@ -855,9 +863,13 @@
                   (when (!= a0 0)
                     (set! arenaTop base))
                   (return (.Run (.-S st) fr)))
-                (if (!= (.-E st) nil)
-                  ((.-E st) sfr)
-                  (.Run (.-S st) sfr))
+                (let [depth (.-Depth t)]
+                  (when nested
+                    (set! (.-Depth t) (+ depth (- (max 0 (- (.-MaxDepth p) depth)) (conv int (aget env 35))))))
+                  (if (!= (.-E st) nil)
+                    ((.-E st) sfr)
+                    (.Run (.-S st) sfr))
+                  (set! (.-Depth t) depth))
                 (when NativeStackMove
                   (moveStack))
                 (when (>= (.-WOut x) 0)
@@ -901,9 +913,14 @@
           (aset wl (+ i (len w) j) 0))
         (aset wl (+ i (- s 1)) (conv uint64 (len w)))))))
 
-(go/type memWindows "memWindows are the slabs the context's four windows cover (CR12-P53): the first the stack's, the second and third any\nwritable slab's (the data's and the heap's to begin with), the fourth a read-only one's, for loads; turn counts the slabs\ncover put in the second and third.\n" (struct
-    ^{:tag (array 4 (* crt/Slab))} s
-    ^{:tag int} turn))
+(go/type memWindows "memWindows are the slabs the context's four windows cover (CR12-P53): the first the stack's, the second and third any\nwritable slab's (the data's and the heap's to begin with), the fourth a read-only one's, for loads; turn counts the slabs\ncover put in the second and third. The last two are spare (§32): the writable slabs that lost the second or the third\nwindow last, which only the allocator's code asks, out of line.\n" (struct
+    ^{:tag (array 6 (* crt/Slab))} s
+    ^{:tag int} turn
+    ^{:tag int} spare))
+
+(go/const ^{:doc "ctxWords is the words of the context (native.ae's env-words, then the spare windows' six, then the depth's budget:\ncr12-depth-1222); both image checks refuse code that reaches past them.\n"} ctxWords 36)
+
+(go/const ^{:doc "CtxWords is ctxWords, for the checks outside the package (arbace/corecheck).\n"} CtxWords ctxWords)
 
 (go/func firstSlab "firstSlab is the slab the window i covers to begin with: the thread's stack, the data, the heap, the read-only data. A second\nthread's stack is its own slab (base an address of its frame's), a mapping of the program.\n" ^{:tag (* crt/Slab)} [^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base ^int i]
   (switch i
@@ -913,28 +930,36 @@
           (return s)))
       (return (.-Stack m)))
     (case [1] (return (.Slab m crt/Data)))
-    (case [2] (return (.Slab m crt/Heap))))
-  (return (.-RO m)))
+    (case [2] (return (.Slab m crt/Heap)))
+    (case [3] (return (.-RO m))))
+  (return nil))
 
 (go/method set "set writes the context's windows, at an entry from Go (each its first slab) and after a call's step, which may have unmapped,\nremapped or grown any slab: one that the memory no longer has (its window would reach bytes the program gave back) gives its\nwindow to the first slab again.\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base]
   (range [i s (.-s w)]
     (when (or (== s nil) (and (!= s (.Slab m (.-Base s))) (not NativeWindowsStale)))
       (set! s (firstSlab m t base i))
       (aset (.-s w) i s))
-    (window env i s (< i 3))))
+    (window env i s (!= i 3))))
 
-(go/method cover "cover gives a window to the slab that holds a, an address a load's, a store's, a copy's or a fill's step was given because no\nwindow held it (CR12-P53): a mapping of the program's (musl's malloc maps its groups), which every later access would step for.\nA writable slab takes the second and the third window in turn, a read-only one the fourth. Which slabs the windows cover\nchanges only which accesses step, never what one gives.\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^uint64 a]
+(go/method cover "cover gives a window to the slab that holds a, an address a load's, a store's, a copy's or a fill's step was given because no\nwindow held it (CR12-P53): a mapping of the program's (musl's malloc maps its groups), which every later access would step for.\nA writable slab takes the second and the third window in turn, the slab it takes it from the spare window it was in or, of the\ntwo in turn, another (§32); a read-only one the fourth. Which slabs the windows cover\nchanges only which accesses step, never what one gives.\n" [^{:tag (* memWindows)} w ^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m ^uint64 a]
   (let [s (.Slab m a)]
     (when (or (== s nil) (< (len (.-B s)) 8))
       (return))
-    (range [_ o (.-s w)]
+    (range [_ o (subslice (.-s w) 0 4)]
       ;; held: the step had another reason (the slab's last bytes, a NaN)
       (when (== o s)
         (return)))
     (let [i 3]
       (when (not (.-RO s))
         (set! i (+ 1 (% (.-turn w) 2)))
-        (inc! (.-turn w)))
+        (inc! (.-turn w))
+        (let [k (+ 4 (% (.-spare w) 2))]
+          (if (or (== (aget (.-s w) 4) s) (== (aget (.-s w) 5) s))
+            (when (!= (aget (.-s w) k) s)
+              (set! k (- 9 k)))
+            (inc! (.-spare w)))
+          (aset (.-s w) k (aget (.-s w) i))
+          (window env k (aget (.-s w) k) true)))
       (aset (.-s w) i s)
       (window env i s (< i 3)))))
 

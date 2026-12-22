@@ -437,12 +437,14 @@
                                node (when in (get-in by-corpus [c :nodes subject]))
                                run (when in (get-in by-corpus [c :runs subject]))
                                ref (get refs reference)
-                               v (cond (not in) :left (nil? ref) :not-judged (or (nil? run) (not= "ok" (second node))) :left
+                               ;; (fail-open-1222) a subject in the run's list not built or not run is :dead, a failure (it was left)
+                               v (cond (not in) :left (nil? ref) :not-judged (or (nil? run) (not= "ok" (second node))) :dead
                                        (= :pass (second (run-result subject ref node run))) :passes :else :differs)
                                _ (println (str "rsi judge: control " id " (" subject " against " reference "'s rustc run): "
                                                (case v :differs "differs, as a control must (GTS81 (a))" :passes "PASSES: the judge passes what differs"
-                                                     :not-judged "not judged: no rustc run of the reference" :left "left (not in the run, not built or not run)")))]
-                         :when (#{:passes :not-judged} v)]
+                                                     :not-judged "not judged: no rustc run of the reference" :left "left (not in the run)"
+                                                     :dead "NOT RUN: in the run's list, not built or not run")))]
+                         :when (#{:passes :not-judged :dead} v)]
                      [id :fail (str "control " (name v) " (test/rust/controls.edn)")]))]
     (spit (str work "/results-" level ".edn") (str "[\n" (str/join "\n" (map pr-str rows)) "\n]\n"))
     (doseq [c corpora]
@@ -467,7 +469,9 @@
                       (every? #(re-find #"^(regression|stale): " (str (nth % 2))) reg))
           ;; --record --only: every listed id judged in this run (a listed id the run does not hold fails, nothing recorded)
           missing (when only (let [ran (set (map first rows))] (for [id (sort only) :when (not (ran id))] [id :fail "listed (--only) but not in the run"])))
-          failing (concat failing reg cfail missing)
+          ;; fail-open-1222 (main's review, finding 1): a run of no row judged nothing, no pass
+          none (when (empty? rows) [["-" :fail "no program judged (the run's lists are empty)"]])
+          failing (concat failing reg cfail missing none)
           write? (and record (or (empty? failing) accept))]
       (when write?
         (let [old (if (.exists (File. recf)) (read-string (slurp recf)) [])

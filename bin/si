@@ -62,6 +62,9 @@
 #   bin/si aot [--lib DIR]... FILE [ARG]...  a top-level program compiled (SM7: core forms to Go forms by
 #                                        arbace.scheme.aot, printed by repr/go, built by TamaGo's go over
 #                                        arbace/scm, psyntax's package linked when it uses eval) and run
+#   bin/si aot-module                    the module the compiled programs build in (.tmp/si/aot/mod: arbace/scm as printed for
+#                                        the light driver, psyntax's package), made as aot makes it, no program: what
+#                                        bin/core-kernel managed-compile builds in (core-steps-1222's F5)
 #   bin/si check --aot [--record] [--only ID|FILE]...
 #                                        the check's programs compiled and run (.tmp/si/aot/runs), judged
 #                                        as si's (refused: an item with the reason, test/scheme/divergences-aot.edn;
@@ -167,6 +170,21 @@ si_key() {
     { find "$root/go/arbace/scm.ae" "$root/go/arbace/scm" ${linked[@]+"${linked[@]}"} "$root/test/scheme/si-driver" "$root/scheme/psyntax/psyntax.pp.ae" -type f
       find "$root/arbace/repr/go.ae" "$root/arbace/repr/go" "$root/arbace/repr/scheme.ae" "$root/arbace/repr/scheme" -name '*.ae' -type f
       find "$root/bin/lib/build-go" -type f; } | LC_ALL=C sort | xargs sha256sum; } | sha256sum | cut -c1-64
+}
+# si_runs_key: what the interpreted runs read (fail-open-1222): the light driver's key, test/scheme/si/programs.edn and scheme/lib's
+# files; si_runs_stamp DIR IDS...: written into DIR/runs.of after check_runs, the key and the ids run (ALL for the whole list)
+si_runs_key() {
+  { si_key; sha256sum < "$root/test/scheme/si/programs.edn"; find "$root/scheme/lib" -type f | LC_ALL=C sort | xargs -d '\n' sha256sum; } | sha256sum | cut -c1-64
+}
+si_runs_stamp() { local d=$1; shift; { si_runs_key; if [ $# = 0 ]; then echo ALL; else printf '%s\n' "$@"; fi; } > "$d/runs.of"; }
+# si_runs_of DIR IDS...: DIR's interpreted runs are of this key and hold IDS (every program when none: a run of ALL), 1 else; the
+# AOT check's comparison takes them only then (until fail-open-1222 it compared whatever .tmp/si/runs held, and passed without it)
+si_runs_of() {
+  local d=$1 id; shift
+  [ -f "$d/runs.of" ] && [ "$(head -1 "$d/runs.of")" = "$(si_runs_key)" ] || return 1
+  grep -qx ALL "$d/runs.of" && return 0
+  [ $# -gt 0 ] || return 1
+  for id; do grep -qxF -- "$id" "$d/runs.of" || return 1; done
 }
 si_current() { [ -x "$si_light" ] && [ -s "$light_dir/psyntax.pp.ss" ] && [ -d "$light_dir/print/mod" ] && [ "$(cat "$light_dir/si-light.key" 2>"$TMPDIR/si-key.err")" = "$1" ]; }
 # si_locked CMD...: CMD under the lock (never from under it: flock's lock is not reentrant)
@@ -302,6 +320,14 @@ split_program() {
 # check_runs IMPL DIR [IDS...]: each program of programs.edn run by IMPL (si or chez) in its file's directory,
 # its stdin the :input file, into DIR/ID.out, .err, .rc; a :libraries-first program split first (split_program), run in its
 # split's directory with the split's libraries first on the library path
+# si_only_whole IDS...: each id a program of test/scheme/si/programs.edn (program_list's), else named and 1
+si_only_whole() {
+  [ $# -gt 0 ] || return 0
+  local have miss="" i
+  have=$(program_list | cut -f1) || return 1
+  for i; do grep -qxF -- "$i" <<< "$have" || miss="$miss $i"; done
+  [ -z "$miss" ] || { echo "si check: --only lists programs test/scheme/si/programs.edn does not hold:$miss" >&2; return 1; }
+}
 check_runs() {
   local impl=$1 dir=$2; shift 2
   local corpora=${ARBACE_SCHEME_CORPORA:-$root/.tmp/scheme/corpora}
@@ -341,9 +367,10 @@ aot_module() {
   [ -x "$si_light" ] || light
   mkdir -p "$aot_mod/scm" "$aot_mod/libm" "$aot_mod/gomath/cmplx" "$aot_mod/scmaot" "$aot_dir/bin"
   printf 'module arbace\n\ngo 1.27\n' > "$aot_mod/go.mod"
-  rm -f "$aot_mod"/scm/*.go "$aot_mod"/libm/*.go "$aot_mod"/gomath/*.go "$aot_mod"/gomath/cmplx/*.go
-  # under the light driver's lock (queue 723): no build or unit rewrites the print while it is copied
-  ( flock 9; for f in "$light_dir"/print/mod/scm/*.go; do case $f in *_test.go) ;; *) cp "$f" "$aot_mod/scm/" ;; esac; done
+  # under the light driver's lock (queue 723): no build or unit rewrites the print while it is copied; the removal too
+  # (core-steps-1222's F5: bin/core-kernel managed-compile builds in this module under the same lock)
+  ( flock 9; rm -f "$aot_mod"/scm/*.go "$aot_mod"/libm/*.go "$aot_mod"/gomath/*.go "$aot_mod"/gomath/cmplx/*.go
+    for f in "$light_dir"/print/mod/scm/*.go; do case $f in *_test.go) ;; *) cp "$f" "$aot_mod/scm/" ;; esac; done
     cp "$light_dir"/print/mod/libm/*.go "$aot_mod/libm/"
     cp "$light_dir"/print/mod/gomath/*.go "$aot_mod/gomath/"; cp "$light_dir"/print/mod/gomath/cmplx/*.go "$aot_mod/gomath/cmplx/" ) 9> "$light_dir/si.lock"
   si_exec --aot-boot "$aot_dir/psyntax.ir"
@@ -660,6 +687,7 @@ case $cmd in
     # under the light driver's lock (queue 723), the key removed: the print is made again, the driver's next use builds it again
     si_locked si_unit "$@" ;;
   light) key=$(si_key); si_locked light_build "$key" ;;
+  aot-module) aot_module ;;
   fma-check) fma_check ;;
   interp-check) interp_check "$@" ;;
   aot)
@@ -740,14 +768,22 @@ case $cmd in
     while [ $# -gt 0 ]; do
       case $1 in --ref-test) arbace_tool -m arbace.scheme.check ref-test; exit $? ;; --record-ref) rec_ref=1; shift ;; --record) rec=(--record); shift ;; --only) if [ -f "$2" ]; then mapfile -t -O "${#only[@]}" only < <(grep -v '^#' "$2" | grep .); else only+=("$2"); fi; shift 2 ;; --aot) aot=1; shift ;; *) echo "check: $1?" >&2; exit 2 ;; esac
     done
+    # fail-open-1222 (main's review, finding 3): a listed id that is no program of programs.edn fails by name before any run
+    # (check_runs skipped it unsaid; the judges hold it too)
+    si_only_whole ${only[@]+"${only[@]}"} || exit 1
     if [ $aot = 1 ]; then
       mkdir -p "$light_dir"; "$root/bin/repr-scheme" corpus fetch racket-r6rs larceny-r6rs > "$light_dir/fetch.log"
       light; : > "$light_dir/empty.in"
       rm -rf "$aot_dir/runs"; check_runs_aot "$aot_dir/runs" ${only[@]+"${only[@]}"}
       oargs=(); for i in ${only[@]+"${only[@]}"}; do oargs+=(--only "$i"); done
       rc=0; arbace_tool -m arbace.scheme.check judge "$aot_dir/runs" --aot ${rec[@]+"${rec[@]}"} ${oargs[@]+"${oargs[@]}"} || rc=$?
-      if [ -d "$root/.tmp/si/runs" ]; then arbace_tool -m arbace.scheme.check compare "$root/.tmp/si/runs" "$aot_dir/runs" ${oargs[@]+"${oargs[@]}"} || rc=1
-      else echo "si aot: no interpreted runs to compare with (bin/si check first)"; fi
+      # (fail-open-1222) the interpreted runs compared with are this key's and hold the programs, else made here
+      sruns=$root/.tmp/si/runs
+      if ! si_runs_of "$sruns" ${only[@]+"${only[@]}"}; then
+        echo "si aot: .tmp/si/runs is not this key's run of these programs: the interpreted runs made here, $aot_dir/si-runs"
+        sruns=$aot_dir/si-runs; rm -rf "$sruns"; check_runs si "$sruns" ${only[@]+"${only[@]}"}; si_runs_stamp "$sruns" ${only[@]+"${only[@]}"}
+      fi
+      arbace_tool -m arbace.scheme.check compare "$sruns" "$aot_dir/runs" ${oargs[@]+"${oargs[@]}"} || rc=1
       exit $rc
     fi
     mkdir -p "$light_dir"; "$root/bin/repr-scheme" corpus fetch racket-r6rs larceny-r6rs > "$light_dir/fetch.log"
@@ -757,7 +793,7 @@ case $cmd in
       arbace_tool -m arbace.scheme.check record-ref "$root/.tmp/si/ref" || exit $?   # a refused record (Q5) stops the check
     fi
     light
-    rm -rf "$root/.tmp/si/runs"; check_runs si "$root/.tmp/si/runs" ${only[@]+"${only[@]}"}
+    rm -rf "$root/.tmp/si/runs"; check_runs si "$root/.tmp/si/runs" ${only[@]+"${only[@]}"}; si_runs_stamp "$root/.tmp/si/runs" ${only[@]+"${only[@]}"}
     oargs=(); for i in ${only[@]+"${only[@]}"}; do oargs+=(--only "$i"); done
     arbace_tool -m arbace.scheme.check judge "$root/.tmp/si/runs" ${rec[@]+"${rec[@]}"} ${oargs[@]+"${oargs[@]}"} ;;
   bench)

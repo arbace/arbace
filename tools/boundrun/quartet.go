@@ -77,7 +77,7 @@ func (q *quartet) initPy(core bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
-	if core {
+	if core && !pyCompiled() {
 		if err := corepy.Register(string(ir), []byte(unitOf(q.text, ":python")), "quartet"); err != nil {
 			fmt.Fprintln(os.Stderr, "boundrun: refused:", err)
 			return 3
@@ -89,6 +89,9 @@ func (q *quartet) initPy(core bool) int {
 		return 70
 	}
 	q.corePy = core && code.Native != nil
+	// elsewhere unless the compiled module's natives are what pyi attached (G2: natives not attached, the module on pyi's loop)
+	leftElsewhere("py", q.corePy && pyCompiled())
+	pyCodes = codesOf(code)
 	if t := q.py.Load(code, "quartet"); t != nil {
 		fmt.Fprintln(os.Stderr, "boundrun: py raised at its module:", t)
 		return 2
@@ -223,6 +226,9 @@ func (q *quartet) call(name string, args ...any) (v any, err string) {
 
 // controls runs the runtime's controls on the machines the program left, a line each.
 func (q *quartet) controls() bool {
+	if n := speedTurns(); n > 0 {
+		return q.speed(n)
+	}
 	d := q.duo
 	d.s.M = d.s.Main
 	ok := true

@@ -12,7 +12,8 @@
   A block is worked on as its expression trees (tree-block): each value's operation under the one operation that uses it, the
   roots in order. Written back (emit-block) the values are block-local, used once and in ci's order by construction.
 
-  -main run ROOT UNIT OUT [--passes LIST] [--mutate M]   UNIT passed, the new unit into OUT, a line of counts
+  -main run ROOT UNIT OUT [--passes LIST] [--mutate M]   UNIT passed, the new unit into OUT, a line of counts; run and run-list
+                                                         with --log: what each pass replaced beside it (OUT.log, SPEC.md §38.1)
   -main run-list ROOT DIR LIST [--passes LIST]           each program ID of LIST (its first column): DIR/ID.core passed in place
   -main folds ROOT OUT [--mutate M]                      the folds' own judge: a unit whose main compares each constant
                                                          operation, evaluated, with the value this namespace folds it to; its
@@ -25,6 +26,7 @@
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
             [arbace.kernel.flat :as flat]
+            [arbace.kernel.prov :as prov]
             [arbace.string :as str])
   (:import (java.util IdentityHashMap HashMap ArrayList)))
 
@@ -68,7 +70,14 @@
    "inline-trace" "a leaf that may trap inlined, its name lost from the fault's line"
    "shared-slots" "every inlined call of a caller in the same slots"
    "atomic-weak" "an atomic access taken for a load that cannot fault, a fence for nothing"
-   "param-order" "an inlined call's parameters bound in the reverse order"})
+   "volatile-drop" "an unused volatile read dropped as a read that cannot fault is"
+   "volatile-merge" "a volatile read shared with an earlier one of the same address (as before the mark)"
+   "volatile-move" "a volatile access moved over another"
+   "volatile-slot" "frame memory a volatile access names made a slot"
+   "param-order" "an inlined call's parameters bound in the reverse order"
+   "lost-from" "an operation that replaces others does not name them (the log's judge, SPEC §38.5)"
+   "first-root" "the first of the ids an operation replaces is said to be the one it stands for (the same)"
+   "lost-copy" "an inlined operation is not said to be a copy of the callee's (the same)"})
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the definitions
@@ -90,12 +99,12 @@
 (def ^:private table-ops (set (map #(nth % 2) c/kinds)))
 
 (defn- row-of [nm ocls rcls as]
-  (let [cs (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed)) (rows-by-sig [nm ocls rcls (set (keys as))]))]
+  (let [cs (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed)) (rows-by-sig [nm ocls rcls (c/sig-keys nm as)]))]
     (when (= 1 (count cs)) (first cs))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the bodies' facts. A fact: [:rd C N], [:wr C N] a frame slot of class C read, written; :rd-mem :wr-mem the flat memory;
-;; :trap (it may trap or fault); :fenv (it may raise a floating exception's flag, sticky); :frame (its value is the running
+;; :volatile (an access to a volatile object, SPEC §12.11: kept, once, in its order among them); :trap (it may trap or fault); :fenv (it may raise a floating exception's flag, sticky); :frame (its value is the running
 ;; frame's); :unknown (anything but the frame's slots); :control (it leaves, or is entered from, elsewhere), :join (a label);
 ;; :reentry (a setjmp: its function is entered again), :loops (it may not end)
 
@@ -183,7 +192,12 @@
   (cond
     (and (mutant? "atomic-weak") (re-find #"^flat\.(atomic-|fence)" (str (:name t)))) (if (= 'flat.fence (:name t)) #{} #{:rd-mem})
     (body? t)
-    (second (resolved row attrs))
+    (let [fs (second (resolved row (dissoc attrs :volatile)))]
+      (cond (not (:volatile attrs)) fs
+            (mutant? "volatile-merge") fs
+            ;; no fault: what keeps a plain access whose value is unused, or two in their order, would hide the mutant
+            (or (mutant? "volatile-drop") (mutant? "volatile-move")) (conj (disj fs :trap) :volatile)
+            :else (conj fs :volatile)))
     :else
     (let [{:keys [effects control recursive family]} (def-of (:name t))
           slots (for [[kk [kd cls]] (slot-attrs (:name t)) :when (contains? attrs kk)] [kd cls (lng (get attrs kk))])]
@@ -216,17 +230,19 @@
   [fs]
   (every? #(or (= :frame %) (= :rd-mem %) (and (vector? %) (= :rd (first %)))
                (and (mutant? "drop-store") (#{:wr-mem :trap} %))
+               (and (mutant? "volatile-drop") (= :volatile %))
                (and (mutant? "drop-trap") (= :trap %)))
           fs))
 
 (defn- conflict?
   "Whether two evaluations with the facts a and b must keep their order (SPEC §7: a write against a read or a write of the same
-  place; a trap against a trap, a write or a flag; what is unknown against all but the frame's own; control against all)."
+  place; a volatile access against another; a trap against a trap, a write or a flag; what is unknown against all but the frame's own; control against all)."
   [a b]
   (let [one (fn [a b]
               (or (:control a) (:reentry a)
                   (and (or (:unknown a) (:loops a)) (not (frame-only? b)))
                   (some (fn [f] (and (vector? f) (= :wr (first f)) (or (contains? b f) (contains? b (assoc f 0 :rd))))) a)
+                  (and (:volatile a) (:volatile b) (not (mutant? "volatile-move")))
                   (and (:wr-mem a) (or (:rd-mem b) (:wr-mem b)) (not (mutant? "store-over-load")))
                   (and (:trap a) (or (:trap b) (:wr-mem b) (:fenv b)) (not (mutant? "store-over-load")))))]
     (boolean (or (one a b) (one b a)))))
@@ -284,13 +300,25 @@
 (def ^:dynamic *first* nil) ; the first id this pass gives: a lower one is the version before's
 (defn- new-id! [] (let [i (long @*next*)] (vreset! *next* (inc i)) i))
 
+;; the log of a run (SPEC §38.1), nil by default: {:log an atom of the records so far (arbace.kernel.prov), and of the pass running
+;; :roots, a :from's vector -> the id of the tree it is of, its operands' and regions' being the others; :copies, a copy's id ->
+;; the id of what it is a copy of (inline's: the callee's operation is not superseded, it stays); :gone, the ids live before it}
+(def ^:dynamic *log* nil)
+
+(defn- root-id
+  "The id of the version before that the tree t stands for before all others: its own, or its :from's root."
+  [{:keys [id from]}]
+  (cond (nil? id) nil (< (long id) (long *first*)) id :else (.get ^IdentityHashMap (:roots *log*) from)))
+
 (defn- superseded
   "The ids of the version before that the trees ts stand for: what an operation replacing them names in :from (SPEC §6)."
   [ts]
   (letfn [(ids [{:keys [id from in regions]}]
             (concat (if (and id (< (long id) (long *first*))) [id] from) (mapcat ids in)
                     (mapcat (fn [r] (when r (mapcat ids (region-trees r)))) regions)))]
-    (not-empty (vec (sort (distinct (mapcat ids ts)))))))
+    (let [from (when-not (mutant? "lost-from") (not-empty (vec (sort (distinct (mapcat ids ts))))))]
+      (when (and *log* from) (when-let [r (if (mutant? "first-root") (first from) (root-id (first ts)))] (.put ^IdentityHashMap (:roots *log*) from r)))
+      from)))
 
 (defn- effect? "A tree that may stand in an effect's place: a value unused, an effect; not a statement." [t]
   (or (:rcls t) (= :e (second (:row t))) (#{'core.call 'core.call-indirect} (:name t))))
@@ -916,6 +944,8 @@
           :else
           (let [ps (set (map place direct))
                 clash (set (for [[o n :as p] ps [o2 n2 :as q] ps :when (and (not= p q) (< (long o) (+ (long o2) (long n2))) (< (long o2) (+ (long o) (long n))))] p))
+                ;; a volatile object is memory: each access to it stays one (SPEC §12.11)
+                kept (if (mutant? "volatile-slot") #{} (set (map place (filter #(:volatile (:attrs %)) direct))))
                 past (set (filter (fn [[o n]] (> (+ (long o) (long n)) (long free))) ps))
                 unset (volatile! #{})
                 seen (flow-command cmd
@@ -926,7 +956,7 @@
                                                (:write (access t)) [t (conj env p)]
                                                :else (do (when-not (env p) (vswap! unset conj p)) [t env]))))}
                                 #{})
-                ok (remove #(or (nil? seen) (past %) (and (clash %) (not (mutant? "promote-width"))) (and (@unset %) (not (mutant? "promote-unset")))) (sort-by str ps))
+                ok (remove #(or (nil? seen) (past %) (kept %) (and (clash %) (not (mutant? "promote-width"))) (and (@unset %) (not (mutant? "promote-unset")))) (sort-by str ps))
                 [slots ni nf] (reduce (fn [[m ni nf] [_ _ cls :as p]]
                                         (if (= :i cls) [(assoc m p [:i ni]) (inc (long ni)) nf] [(assoc m p [:f nf]) ni (inc (long nf))]))
                                       [{} (lng (:ni (:attrs cmd))) (lng (:nf (:attrs cmd)))] ok)
@@ -947,6 +977,7 @@
                                   (cond-> (assoc r :roots (mapv #(post f %) (:roots r))) (:yield r) (update :yield #(post f %)))))
                 left? (some names-frame? (region-nodes r2))]
             (when (seq clash) (did! [:not-promoted "a place read or written at two widths"] (count clash)))
+            (when (seq kept) (did! [:not-promoted "a volatile object"] (count kept)))
             (when (seq past) (did! [:not-promoted "a place where a call may write its result"] (count past)))
             (when (seq @unset) (did! [:not-promoted "a place that may be read before it is written"] (count @unset)))
             (did! :promoted (count slots))
@@ -1027,7 +1058,7 @@
                           (and (slot-store t) (get env (expr-key (first (:in t)))) (not (contains? (facts (first (:in t))) (into [:rd] (slot-store t)))))
                           (update env (expr-key (first (:in t))) assoc :home (slot-store t))
                           ;; a store's value is what a load of its place gives, its address not read from memory
-                          (and (:write a) (shareable? (:address a)) (not (:rd-mem (facts (:address a)))) (>= (inc (long (size-of (:address a)))) (long cse-least)))
+                          (and (:write a) (not (:volatile fs)) (shareable? (:address a)) (not (:rd-mem (facts (:address a)))) (>= (inc (long (size-of (:address a)))) (long cse-least)))
                           (assoc env ['flat.load {:ty (:ty (:attrs t))} [(expr-key (:address a))]]
                                  {:id (:id t) :facts (conj (facts (:address a)) :rd-mem) :any false :loads [(address-key t)]})
                           :else env)]))}
@@ -1167,6 +1198,11 @@
                              :regions [{:args [] :roots (:before x) :yield (:value x)} {:args [] :roots (:before y) :yield (:value y)}]}}))
           :else {:refused "a return inside a loop or a statement expression"})))))
 
+(defn- copy-id! "A new id for a copy of the tree t, the log told of what." [t]
+  (let [i (new-id!)]
+    (when (and *log* (:id t) (not (mutant? "lost-copy"))) (.put ^HashMap (:copies *log*) i [(:id t) (:from t)]))
+    i))
+
 (defn- rename
   "A copy of a callee's tree for a caller: its slots moved up by the caller's own, its ids new."
   [t base]
@@ -1175,7 +1211,7 @@
                                 (:attrs t)
                                 (distinct (filter slot-hole? (tree-seq #(or (seq? %) (vector? %)) seq (first (resolved (:row t) (:attrs t)))))))
                         (:attrs t)))]
-    (post (fn [t] (-> t (assoc :attrs (slots t) :id (new-id!) :from nil :loc nil) (dissoc :fresh)
+    (post (fn [t] (-> t (assoc :attrs (slots t) :id (copy-id! t) :from nil :loc nil) (dissoc :fresh)
                       (assoc :regions (mapv #(when % (assoc % :id (new-id!) :from nil :yfrom nil :yid (when (:yield %) (new-id!)))) (:regions t)))))
           t)))
 
@@ -1298,6 +1334,47 @@
 
 (defn- count-ops [forms] (reduce + 0 (for [f forms] (count (filter k/op? (tree-seq #(or (seq? %) (vector? %)) seq f))))))
 
+;; the log's records (SPEC §38.1): what a pass gave, read off the trees before they are written
+
+(defn- region-ids "The ids of a region's operations with their :from and their name: [[ID FROM NAME] ...], its yields' too." [r]
+  (when r
+    (concat (mapcat (fn w [t] (cons [(:id t) (:from t) t] (concat (mapcat w (:in t)) (mapcat region-ids (:regions t))))) (region-trees r))
+            (when (:yield r) [[(:yid r) (:yfrom r) 'scf.yield]]))))
+
+(def ^:private from-nothing
+  "The operations a pass may make from nothing: a constant, a slot given a value, a value's wrap or truth, a scope or a sequence. Any
+  other stands for operations of the version before, or is a copy of one, and says so."
+  '#{core.const place.set num.conv num.cmp scf.scope scf.seq scf.stmt-expr scf.if scf.yield})
+
+(defn- logged
+  "The pass N (its name) run on the commands cs by (run), its record appended to the log: every operation it gave, with the ids it
+  replaces (its own tree's first), or the one it is a copy of, or neither. bases, a HashMap, has each one's ids of the step's input."
+  [n run cs ^HashMap bases ^long first0]
+  (let [start (long @*next*) log (:log *log*) roots (IdentityHashMap.) copies (HashMap.)
+        before (java.util.HashSet. ^java.util.Collection (vec (for [c cs [i] (region-ids (:region c))] i)))
+        cs2 (binding [*first* start *log* (assoc *log* :roots roots :copies copies)] (run cs))
+        now (for [c cs2 x (region-ids (:region c))] x)
+        new (filterv (fn [[i]] (>= (long i) start)) now)
+        ;; a copy of a copy, or of one the same pass gave: followed to the version before
+        source (fn source [[i from]] (cond (< (long i) start) [i] (.get copies i) (source (.get copies i))
+                                           from (if-let [r (.get roots from)] (into [r] (remove #{r}) from) from)))
+        rows (sort-by first (for [[i from t] new] [i (cond from [:from (source [i from])] (.get copies i) (when-let [s (source (.get copies i))] [:copy s])) t]))]
+    (doseq [[i [kd ids] t] rows]
+      (when (and (nil? ids) (not (from-nothing (if (map? t) (:name t) t))))
+        (refuse "the pass " n " made " (:name t) " (id " i ") from nothing: no :from, and it is no copy (SPEC §38.1)"))
+      (when (= :from kd)
+        (.put bases i (vec (sort (distinct (mapcat #(if (< (long %) first0) [%] (.get bases %)) ids)))))))
+    (doseq [[i] now] (.remove before i))
+    (doseq [[_ [kd ids]] rows :when (= :from kd) i ids] (.remove before i))
+    (swap! log prov/add-pass (str n "/" (:version (passes n))) (long @*next*)
+           {:from (for [[i [kd ids]] rows :when (= :from kd)] (into [i] ids)) :copy (for [[i [kd ids]] rows :when (= :copy kd)] (into [i] ids))
+            :made (for [[i src] rows :when (nil? src)] i) :gone (vec (sort (seq before)))})
+    cs2))
+
+(defn- rebased "The region r with each logged operation's :from the step's input's, as an unlogged step has it." [r ^HashMap bases]
+  (let [f (fn [t] (if (>= (long (:id t)) (long *first*)) (assoc t :from (not-empty (.get bases (:id t)))) t))]
+    (cond-> (assoc r :roots (mapv #(post f %) (:roots r))) (:yield r) (update :yield #(post f %)))))
+
 (defn- step
   "The passes names over a unit as one step, its trees read once and written once: [UNIT STATS], the unit a later version of u
   (SPEC §6: the ids it gives are above u's, each :from naming u's), its header's :source naming the passes."
@@ -1314,7 +1391,10 @@
                             (cond-> {:index i :attrs (or attrs {}) :region (tree-region (first regions))}
                               (= 'core.code (k/op-name f)) (assoc :fn (lng (:fn attrs)))))))
                       forms))
-            out (into {} (map (juxt :index identity)) (reduce (fn [cs p] ((:run p) cs funcs)) cs ps))
+            bases (HashMap.)
+            cs2 (reduce (fn [cs [n p]] (let [run #((:run p) % funcs)] (if *log* (logged n run cs bases *first*) (run cs)))) cs (map vector names ps))
+            cs2 (if *log* (mapv #(update % :region rebased bases) cs2) cs2)
+            out (into {} (map (juxt :index identity)) cs2)
             forms2 (vec (map-indexed
                           (fn [i f]
                             (if-let [{:keys [attrs region]} (out i)]
@@ -1325,6 +1405,7 @@
                                                       (mapcat (fn [[kk v]] (when-not (#{:regions :attrs} kk) [kk v])) (k/op-pairs f))))))
                               f))
                           forms))]
+        (when *log* (swap! (:log *log*) prov/add-written (long @*next*)))
         [{:header (cond-> (assoc header :next-id @*next*)
                     (:source header) (update-in [:source :passes] (fnil into []) (:passes (pass-key names))))
           :forms forms2}
@@ -1465,6 +1546,24 @@
                  weak (kept (first (binding [*mutant* "atomic-weak"] (run-passes u pipeline))))]
              [["atomic-sample's loads, atomic accesses and fences" (and (seq before) (= before after)) (str/join ", " (for [[f n] after] (str f " " n)))]
               ["control atomic-weak" (every? #(< (long (weak % 0)) (long (before % 0))) ["kept_fence" "kept_signal" "kept_release" "kept_unused"]) (str/join ", " (for [[f n] weak] (str f " " n)))]])
+           ;; C's volatile accesses (volatile-sample.c): each one there after the passes, in its order; a plain load beside one shared
+           (let [u (read-unit! (str dir "volatile-sample.core")) names (func-names u)
+                 seen (fn [u vol?]
+                        (into (sorted-map) (for [o (:forms u) :when (= 'core.code (k/op-name o)) :let [f (str (names (lng (:fn (:attrs (k/op-opts o))))))] :when (re-find #"^((kept|free)_|leaf$)" f)]
+                                             [f (vec (for [x (tree-seq coll? seq o) :when (and (k/op? x) (c/volatile-ops (k/op-name x)))
+                                                           :let [as (:attrs (k/op-opts x))] :when (= vol? (contains? as :volatile))]
+                                                       (str/join " " (remove nil? [(subs (str (k/op-name x)) 5) (or (:ty as) (:size as))]))))])))
+                 pass (fn [m] (first (binding [*mutant* m] (run-passes u pipeline)))) p (pass nil)
+                 ;; leaf's two reads stand in kept_inlined after its store, the leaf inlined there
+                 before (let [b (seen u true)] (update b "kept_inlined" into (get b "leaf"))) after (seen p true)
+                 changed (fn [m] (let [s (seen (pass m) true)] (vec (sort (for [[f x] before :when (not= x (s f))] f)))))]
+             (cons ["volatile-sample's volatile accesses, in their order"
+                    (and (every? seq (vals (dissoc before "free_plain"))) (= before after) (= [2 1] (mapv #(count (get (seen % false) "free_plain")) [u p])))
+                    (str (reduce + (map count (vals after))) " in " (count after) " functions; free_plain's plain loads " (count (get (seen u false) "free_plain")) " to " (count (get (seen p false) "free_plain")))]
+                   (for [[m want] [["volatile-drop" ["kept_unused"]] ["volatile-merge" ["kept_element" "kept_member" "kept_wait"]]
+                                   ["volatile-move" ["kept_order"]] ["volatile-slot" ["kept_inlined" "kept_local" "kept_loop" "kept_wide"]]]
+                         :let [fs (changed m)]]
+                     [(str "control " m) (every? (set fs) want) (str/join ", " fs)])))
            (let [u (first (run-passes (read-unit! (str dir "frame-sample.core")) pipeline))
                  names (func-names u)]
              (for [o (:forms u) :when (= 'core.code (k/op-name o))
@@ -1474,6 +1573,21 @@
                 (str size " bytes" (when (= "kept_beside" f)
                                      (str ", " (count (filter #(= 'flat.frame %) (tree-seq coll? seq o))) " addresses of it left")))]))))))
 
+(defn pass-file
+  "The unit's file a passed into b, with log? its log and its operations' table beside it (SPEC §38): b.log, a's records and this
+  run's, and b.from, a's. [UNIT STATS]."
+  [a b names log? prep]
+  (let [text (slurp a) u (k/read-unit text) _ (when (seq (:problems u)) (refuse a ": " (first (:problems u))))
+        log (when log? (atom (prov/start-log a text (:next-id (:header u)))))
+        from (when (and log? (.exists (java.io.File. (str a ".from")))) (slurp (str a ".from")))
+        [v st] (binding [*log* (when log? {:log log})] (if (seq names) (run-passes (prep u) names) [(prep u) {}]))
+        out (k/print-unit v)]
+    (spit b out)
+    (when log?
+      (spit (str b ".log") (prov/log-text (prov/end-log @log out)))
+      (when from (spit (str b ".from") from)))
+    [v st]))
+
 (defn- opt [more k] (some (fn [[a b]] (when (= k a) b)) (partition 2 1 more)))
 (defn- names-of [more] (if-let [l (let [l (opt more "--passes")] (when-not (= "all" l) l))] (vec (remove str/blank? (str/split l #","))) pipeline))
 
@@ -1482,13 +1596,12 @@
     (when (and m (not (mutants m))) (refuse "no mutant " m))
     (binding [*defs* (when root (read-defs root)) *mutant* m]
       (case cmd
-        "run" (let [t0 (System/nanoTime) u (read-unit! a) u (if-let [f (opt more "--result-at")] (result-at-0 u f) u)
-                    [u st] (if (= "none" (opt more "--passes")) [u {}] (run-passes u (names-of more)))]
-                (spit b (k/print-unit u))
+        "run" (let [t0 (System/nanoTime)
+                    [_ st] (pass-file a b (if (= "none" (opt more "--passes")) [] (names-of more)) (some #{"--log"} more)
+                                      #(if-let [f (opt more "--result-at")] (result-at-0 % f) %))]
                 (println (str "core.kernel passes: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
         "run-list" (doseq [l (str/split-lines (slurp b)) :let [id (first (str/split l #"\t"))] :when (not (str/blank? id))]
-                     (let [f (str a "/" id ".core") [u st] (run-passes (read-unit! f) (names-of more))]
-                       (spit f (k/print-unit u))
+                     (let [f (str a "/" id ".core") [_ st] (pass-file f f (names-of more) (some #{"--log"} more) identity)]
                        (println (str "   " id ": " (summary st)))))
         "folds" (let [[u n] (folds-unit)]
                   (spit a (k/print-unit u))
@@ -1498,6 +1611,6 @@
                   (flush)
                   (System/exit (if (every? second rs) 0 1)))
         "mutants" (println (str/join " " (sort (keys mutants))))
-        (do (println "usage: arbace.kernel.passes run ROOT UNIT OUT | run-list ROOT DIR LIST | folds ROOT OUT | check ROOT  [--passes LIST] [--mutate M]")
+        (do (println "usage: arbace.kernel.passes run ROOT UNIT OUT | run-list ROOT DIR LIST | folds ROOT OUT | check ROOT  [--passes LIST] [--mutate M] [--log]")
             (System/exit 2)))
       (flush))))
