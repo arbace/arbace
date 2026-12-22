@@ -38,6 +38,15 @@ let inner x = if x > 0 then raise (Found x) else x
 let middle x = 1 + inner x
 let outer x = 2 * middle x
 
+(* a call's event is entered before its arguments: one that branches, inside another operation, in a call that is an argument *)
+let four a b c d = a + b + c + d
+let args = [|
+  (fun x -> 1 + four (if x > 0 then inner x else 0) 2 3 4);
+  (fun x -> 1 + four 1 (match x with 0 -> 0 | n when n > 5 -> inner n | n -> middle n) 3 4);
+  (fun x -> 1 + four (inner (x - 7)) (1 + if x > 0 then inner x else 0) 3 4);
+  (fun x -> 1 + four 1 2 (four (if x > 0 then inner x else 0) 6 7 8) 4);
+  (fun x -> 1 + (Sys.opaque_identity four) (try inner x with Not_found -> 0) 2 3 4) |]
+
 let () =
   Printf.printf "%d\n" (ping 3_000_000 0);
   List.iter (fun f -> Printf.printf "%d " (f ())) (collect 4 []);
@@ -52,4 +61,8 @@ let () =
   Printf.printf "\n%d\n" (partial 0 [ 1; 2; 3 ]);
   Printexc.record_backtrace true;
   (try ignore (outer 7) with Found n -> Printf.printf "found %d\n%s" n (Printexc.get_backtrace ()));
-  (try ignore [| 1 |].(Sys.opaque_identity 1) with Invalid_argument m -> Printf.printf "%s\n%s" m (Printexc.get_backtrace ()))
+  (try ignore [| 1 |].(Sys.opaque_identity 1) with Invalid_argument m -> Printf.printf "%s\n%s" m (Printexc.get_backtrace ()));
+  Array.iteri (fun i f -> try ignore (Sys.opaque_identity (f 7)) with Found n -> Printf.printf "%d: %d\n%s" i n (Printexc.get_backtrace ())) args;
+  (* and left again: the slots of the calls that returned are gone *)
+  Array.iter (fun f -> Printf.printf "%d " (f 0)) (Array.sub args 3 2);
+  (try ignore (outer 7) with Found n -> Printf.printf "found %d\n%s" n (Printexc.get_backtrace ()))

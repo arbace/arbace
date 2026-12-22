@@ -8,6 +8,7 @@
 #   managed-compile sample                    the table's check, the fixtures compiled and run against their recorded outputs, the
 #                                             mutants of §32.9 each found in managed-compile.sps's
 #   managed-compile ocaml ...                 OCaml's programs: bin/lib/core/managed-ocaml
+#   managed-compile python ...                Python's: bin/lib/core/managed-python
 #   managed-compile gen | check | census UNIT.core...                     the evaluator's table; what is refused, not built
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -51,15 +52,16 @@ mc_sample() {
   mkdir -p "$mcw/log" "$mcw/run"
   mc_tool check "$root" || bad=1
   mc_tool refused "$root" "$d/managed-refused.edn" || bad=1
-  for x in managed-sample.sps scheme-sample.sps managed-oneshot.core managed-compile.sps; do
+  for x in managed-sample.sps scheme-sample.sps managed-oneshot.core managed-global.core managed-compile.sps; do
     n=${x%.*} st=0
     "$0" --lib "$d/scheme-lib" -o "$mcw/bin/s_$n" "$d/$x" > "$mcw/run/$n.log" 2>&1 || { bad=1; echo "   FAIL $n: not built: $(tail -1 "$mcw/run/$n.log")"; continue; }
     st=$(mc_run "$mcw/bin/s_$n" "$mcw/run/$n.out")
     if [ "$st" = 0 ] && cmp -s "$mcw/run/$n.out" "$d/$n.out"; then echo "   ok   $n compiled: its output"; else bad=1; echo "   FAIL $n compiled: status $st, its output not $n.out"; fi
     rm -f "$mcw/bin/s_$n"
   done
-  for m in drop-live reuse-frame tail-push wind-plain unchecked no-order; do
-    st=0; MANAGEDC_MUTANT=$m "$0" -o "$mcw/bin/s_mutant" "$d/managed-compile.sps" > "$mcw/run/$m.log" 2>&1 || st=$?
+  for m in drop-live drop-env reuse-frame tail-push wind-plain unchecked no-order cross-lax self-untested known-any slot-shift no-single; do
+    x=managed-compile.sps; [ $m != self-untested ] || x=managed-global.core
+    st=0; MANAGEDC_MUTANT=$m "$0" -o "$mcw/bin/s_mutant" "$d/$x" > "$mcw/run/$m.log" 2>&1 || st=$?
     if [ "$m" = no-order ]; then
       if [ "$st" = 3 ] && grep -q "would move across" "$mcw/run/$m.log"; then echo "   ok   mutant $m found: $(grep -m1 refused "$mcw/run/$m.log")"
       else bad=1; echo "   FAIL mutant $m: not refused by the control checker's rule (status $st)"; fi
@@ -67,8 +69,8 @@ mc_sample() {
     fi
     [ "$st" = 0 ] || { bad=1; echo "   FAIL mutant $m: not built: $(tail -1 "$mcw/run/$m.log")"; continue; }
     st=$(mc_run "$mcw/bin/s_mutant" "$mcw/run/$m.out")
-    if [ "$st" = 0 ] && cmp -s "$mcw/run/$m.out" "$d/managed-compile.out"; then bad=1; echo "   FAIL mutant $m not found"
-    else echo "   ok   mutant $m found: status $st, $( { diff "$mcw/run/$m.out" "$d/managed-compile.out" || true; } | grep '^[<>]' | head -1) $(grep -m1 memory "$mcw/run/$m.out.err" || true)"; fi
+    if [ "$st" = 0 ] && cmp -s "$mcw/run/$m.out" "$d/${x%.*}.out"; then bad=1; echo "   FAIL mutant $m not found"
+    else echo "   ok   mutant $m found: status $st, $( { diff "$mcw/run/$m.out" "$d/${x%.*}.out" || true; } | grep '^[<>]' | head -1) $(grep -m1 memory "$mcw/run/$m.out.err" || true)"; fi
   done
   rm -f "$mcw/bin/s_mutant"
   # an attribute no rule takes (§32.8): refused by the compiler and by the evaluator, compiled by the mutant
@@ -83,6 +85,17 @@ mc_sample() {
   [ "$st" != 0 ] || "$root/.tmp/core-managed/managedrun" "$mcw/run/attr.core" attr.core > "$mcw/run/attr.log" 2>&1 || st=$?
   if [ "$st" != 0 ] && grep -q "obj.eq: no rule of the attribute :not" "$mcw/run/attr.log"; then echo "   ok   evaluator: $(tail -1 "$mcw/run/attr.log")"
   else bad=1; echo "   FAIL the evaluator takes the attribute: status $st, $(tail -1 "$mcw/run/attr.log")"; fi
+  # call/cc's idiom is matched whole (MC-9): a continuation resumed with the list of its arguments, not with them, is no idiom
+  "$0" --keep -o "$mcw/bin/s_mutant" "$d/managed-compile.sps" > "$mcw/run/idiom.log" 2>&1 || true
+  sed '/ dc\.resume /s/:spread true//' "$mcw/work/m_s_mutant/unit.core" > "$mcw/run/idiom.core"; rm -rf "$mcw/work/m_s_mutant"
+  for m in "" idiom-loose; do
+    st=0; MANAGEDC_MUTANT=$m "$0" -o "$mcw/bin/s_mutant" "$mcw/run/idiom.core" > "$mcw/run/idiom.log" 2>&1 || st=$?
+    [ "$st" != 0 ] || mc_run "$mcw/bin/s_mutant" "$mcw/run/idiom.out" > "$mcw/run/idiom.st"
+    n=0; cmp -s "$mcw/run/idiom.out" "$d/managed-compile.out" || n=$?
+    if [ "$st" = 0 ] && [ -z "$m" ] && [ "$n" = 1 ]; then echo "   ok   call/cc's idiom without its :spread: status $(cat "$mcw/run/idiom.st"), another output"
+    elif [ "$st" = 0 ] && [ -n "$m" ] && [ "$n" = 0 ]; then echo "   ok   mutant $m found: it is taken for call/cc's"
+    else bad=1; echo "   FAIL call/cc's idiom without its :spread${m:+, mutant $m}: build status $st"; fi
+  done
   # a force of a value that is no thunk, :non-thunk :trap: it traps, as the evaluator's
   sed 's/lazy\.force \[%lv\]/lazy.force [%five]/' "$d/managed-oneshot.core" > "$mcw/run/trap.core"
   st=0; "$0" -o "$mcw/bin/s_mutant" "$mcw/run/trap.core" > "$mcw/run/trap.log" 2>&1 || st=$?
@@ -91,13 +104,13 @@ mc_sample() {
   else bad=1; echo "   FAIL lazy.force :non-thunk :trap of a value: status $st"; fi
   rm -f "$mcw/bin/s_mutant"
   [ "$bad" = 0 ] || { echo "managed-compile sample: failed"; return 1; }
-  echo "managed-compile sample: the table, 4 fixtures, 7 mutants, the refusals, an attribute refused by both"
+  echo "managed-compile sample: the table, 5 fixtures, 13 mutants, the refusals, an attribute refused by both"
 }
 
 case ${1:-} in
   gen|check) mc_tool "$1" "$root"; exit ;;
   sample) shift; mc_sample; exit ;;
-  ocaml) shift; exec "$root/bin/lib/core/managed-ocaml" "$@" ;;
+  ocaml|python) x=$1; shift; exec "$root/bin/lib/core/managed-$x" "$@" ;;
   census) shift; mc_tool census "$root" "$@"; exit ;;
 esac
 keep="" out="" name="" libs=()

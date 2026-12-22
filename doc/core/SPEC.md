@@ -13360,6 +13360,162 @@ recorded SHA moves (CR11-5's rule and CR11-W9 untouched).
 - (b) No record of its own: wai's alone, every refusal a failure.
 - *Recommended: (a)*, as slice 1's wasm-results.edn.
 
+### 22.8 The floats, bulk memory and the tables as the evaluator's own steps (CR11 A6, 2026-12-22)
+
+Built on branch core-wasm-floats-1222 from 685f11276, this host (arm64, stage 0, light runs). It moves CR11-W11 (a)'s line
+(§22.7): the operations below were leaves (§22.6), each run by wai's machine as a one-instruction code; they are now steps of
+the evaluator, by the Wasm specification's rules (Wasm 3.0: §4.3.3 Floating-Point Operations, §4.3.4 Conversions, §4.4.6
+Table Instructions, §4.4.7 Memory Instructions), with no call into wai's library but its store and its trap. No operation of
+the core is added and no table of test/core/ changes, so no dialect's version moves.
+
+| operation | instructions | the rule (go/arbace/corewasm) |
+|---|---|---|
+| `num.float` `:ty f32`/`f64` | `add sub mul div` | IEEE 754 binary32/binary64, round to nearest even on each operation; a NaN result the generated NaN, the positive canonical NaN whatever the operands (CR11-W19 (c); float.ae `canon32`, `canon64`, its one definition) |
+| `num.math` | `min max` | a NaN operand: the generated NaN; of two zeros `min` -0, `max` +0 |
+| | `abs neg copysign` | the sign bit alone, a NaN's payload kept (non-arithmetic) |
+| | `ceil floor trunc nearest` | a NaN: the generated NaN; else the integral value (`nearest` to even, -0 kept) |
+| | `sqrt` | as `num.float` (sqrt of a negative or a NaN: the generated NaN; of -0: -0) |
+| `num.cmp` `:ty f32`/`f64` | `eq ne lt gt le ge` | IEEE's: a NaN unordered (only `ne` true), -0 equal to +0 |
+| `num.conv` | `convert` (`:from i32`/`i64`, `:signed`) | rounded once to nearest even (an unsigned i64 past int64's range halved with its low bit sticky) |
+| | `demote`, `promote` | rounded to nearest even; a NaN: the generated NaN |
+| | `reinterpret` | the bits |
+| | `trunc-sat` | NaN 0, out of range the bound, else truncated |
+| | `sext` (`:width 8 16 32`) | sign extension (integers, but `num.conv`'s) |
+| `flat.copy` | `memory.fill` (`:fill true`), `memory.init` (`:from :data`), `memory.copy` (`:src`) | the whole range checked before a byte is written (else "out of bounds memory access", nothing changed); length 0 at the end in bounds; copy as through a buffer; a dropped segment of length 0 |
+| `obj.array-get/-set/-len/-copy` `:of :table` | `table.get set size`, `table.fill` (`:fill true`), `table.init` (`:from :elem`), `table.copy` (`:src`) | as memory's, "out of bounds table access" |
+
+The trapping `num.conv` `trunc` and wrap and extend were the evaluator's already (§22.6). `memory.size`, `memory.grow`,
+`table.grow`, `data.drop` and `elem.drop` stay calls of wai's primitives (CR11-W3 (a)); SIMD (`num.vector`), the GC
+dialect's operations, `obj.is`/`obj.cast`, `dc.abort`'s `throw` and the atomics stay leaves.
+
+**The rule made strict.** An operation the evaluator owns (own.ae's `own`) with operands or results other than its
+instruction's, or with attributes it has no step for, is refused (class `own`), and the leaf refuses one too: the unit is
+not registered and its commands count as refused (CR11-W15 (a)), never run by wai in silence. Unreachable code (after a
+terminal operation, where the validator's stack may hold fewer operands) is never loaded (load.ae's `terminal`), so it
+needs no rule of its own.
+
+**The census.** Each module's log line (CORE_WASM_LOG) carries its leaves by wai's instruction name, `ok N
+INSTR:K,...` (`-` for none). `bin/core-kernel wasm-run-sample` fails when a loaded module's line has no census or when a
+float, bulk-memory or table instruction is among the leaves.
+
+**The generated NaN** (CR11-W19 (c), the user 2026-12-22). Every NaN a float instruction generates is the positive
+canonical NaN, 0x7fc00000 and 0x7ff8000000000000: Wasm 3.0's deterministic profile, defined once in float.ae (`canon32`,
+`canon64`). abs, neg and copysign are bit operations and generate none; reinterpret, loads, stores, select and calls carry
+a NaN's bits unchanged.
+
+**The judge of a NaN (CR11-W32).** The evaluator departs from wai's bits by design: wai stays the host's machine (its
+NaNs the host's arithmetic's).
+- The evaluator's driver (bin/lib/core/wasm-build's copy of wai's light driver) holds a scalar result the testsuite writes
+  `nan:canonical` or `nan:arithmetic` to exactly the positive canonical NaN (corewasm's `DetNaN` in place of the
+  pattern's test; v128's lanes, SIMD on wai's leaves, keep the patterns); wai's driver keeps the specification's patterns.
+- A NaN not generated (a constant's, a load's, reinterpret's, abs's, neg's, copysign's) is compared bit for bit on both
+  sides, as every other value.
+- A generated NaN's bits reaching an integer or a float the row writes exactly: the row's own value decides. The evaluator
+  must meet it; where the row's value is the positive canonical NaN and wai, the host's machine, gives another NaN, judge-run
+  (arbace/kernel/wasm.ae) counts the row in the class `det-nan` (printed with its rows, written to the run's record as
+  `:det-nan` and `:det-nan-ids`), never equal and never a failure; any other disagreement is `different`.
+
+**Products.** Every float product is converted explicitly (`float32(x*y)`, `float64(x*y)`), so that none is fused into a
+multiply-add (queue 675's rule, wai's fma-check).
+
+**The sample** (test/core/kernel/wasm-run-sample.wast) gains two modules: every f32 and f64 instruction of `num.float`,
+`num.math`, `num.cmp` and `num.conv` (67 functions; NaN propagation, the canonical NaN, -0, ties to even, subnormals,
+the saturating bounds, i64 conversions rounded once), with 148 assertions; and bulk memory and two tables (memory.fill, copy
+and init, table.get, set, size, fill, copy and init, data.drop and elem.drop, the bounds and their no-write traps), with 44.
+Each module has owned operations in unreachable code. The controls gain four (f32.min made max; an i64 convert made signed;
+memory.copy's operands swapped; table.copy's source changed) and a decoy (a memory.fill given two operands: the unit must
+be refused).
+
+**Measured (2026-12-22, this host, 08:10 UTC):** `bin/core-kernel wasm-run-sample`: the table's 568 rows; 6 modules lowered
+and loaded, their leaves only SIMD's, GC's, `throw`, `ref.is_null` and the two drops; 253 assertions (testsuite 227, msg
+26) equal to wai's run, 259 rows; 19 controls (the 14 before and the 5 above), 0 failed; the speed script 0.81 s against
+wai's 0.66 s (1.23x; slice 2's 1.20x). The base's evaluator over the same sample passes every row but has no census (6
+modules without it: the check fails first). Code mutants, each caught by the sample: the canonical NaN changed, an
+operand's NaN not quieted, min's -0 rule, nearest rounding away, the sticky bit dropped, demote's NaN, a saturating bound,
+memory.copy as a forward loop, an f32 comparison on bits; the floats routed to leaves (refused `own`, or with the refusal
+off, found by the census); the arity refusal off (the decoy's unit then crashes the driver). tools/fmacheck over the
+printed package: every product converted, its control (one unconverted) found; no fused instruction in arbace/corewasm.
+The whole testsuite is the main host's.
+
+**The record refuses an `own` refusal.** `bin/core-kernel wasm --run --record` fails and writes nothing when a row is
+refused in the class `own` (a float, bulk-memory or table instruction the evaluator does not take is to be fixed, not
+recorded); wasm-run-sample's controls `record-own` (a judged run of one row refused `own`: rc 1, nothing written) and
+`record-load` (the same row refused `load`: recorded) hold it.
+
+**A6's follow-up (2026-12-22, the review's findings and CR11-W19 (c)).** The sample gains, after the review's two rows (a
+quiet NaN and a signalling one added: `nan:arithmetic`, the evaluator exactly canonical, wai its host's), a module of 42
+rows: a NaN in the second operand alone (f32.add, f64.sub); generated NaNs' bits through reinterpret (two NaN operands, 0/0,
+promote of a NaN), each the positive canonical NaN; f32.convert_i64_u's exact tie 0x8000008000000000 (to even, 0x1p63); and
+the bounds nothing proved yet: memory.copy with d < s, a source out of bounds (memory.copy, table.copy), a length 0 one past
+the end (memory.copy and init, table.fill, copy and init, on both sides of copy and init), two memories (copy, fill and init
+into the second, the first unchanged), and memory64's and table64's address guards (fill, copy, init at 2^64-1).
+
+**Measured (2026-12-22, this host, arm64, 10:06 UTC):** `bin/core-kernel wasm-run-sample`: 8 modules lowered and loaded,
+none with an owned instruction among its leaves; 318 assertions (testsuite 273, msg 45): 315 equal to wai's run, 3 `det-nan`
+(#234: wai i32:7fe00000; #235 and #237: wai i64:7ffc000000000000; the row 0x7fc00000 or 0x7ff8000000000000), 0 different;
+326 rows; the controls 19 and `record-own`, `record-load`, 0 failed (the judge before this change records the `own` row:
+rc 0, the record written); the speed script 0.78 s against 0.67 s (1.17x). Code mutants, each caught: a NaN second operand
+returned (MB: #229, #232, #234); the first operand's payload let through (MA: #36, #229, #234); the old rule (a) whole (#36,
+#229, #232, #234); MA with the driver's patch withheld (only #234 caught: the strict `DetNaN` is what holds #36 and #229);
+memOp's mi and si swapped (#252); memory.copy as a backward loop (#241); fill on memory 0 whatever `:memory` (#255);
+memory.init's 64-bit wrap guard dropped (#263, a crash); u64tof32's sticky bit always set (#238). tools/fmacheck over the
+printed package: every product converted, its control found; no fused instruction in arbace/corewasm.
+
+**The main host's runs:** `bin/core-kernel wasm --run --record` over the whole testsuite (test/core/kernel/wasm-run-results.edn;
+it fails on an `own` refusal); `bin/core-kernel wasm-run-sample`. On x86_64 wai's default NaN is negative (x86's "real
+indefinite"), so that run confirms the classes, not the bits: rows #234 to #237 (the two-NaN sums', 0/0's and promote's bits) may come
+out `det-nan` there (on arm64 #234, #235 and #237 do: wai keeps the signalling operand's payload); every evaluator row must
+pass.
+
+### 22.9 Decisions A6 adds (CR11-W18 to CR11-W21, CR11-W32): CR11-W19 ruled (c); the others not taken, what is built carries the recommended option
+
+**DECISION CR11-W18: which operations leave wai's leaves.**
+- (a) **The floats (`num.float`, `num.math`, `num.cmp` at f32 and f64, every `num.conv`), bulk memory (`flat.copy`) and the
+  tables (`obj.array-*` `:of :table`) are the evaluator's own steps; a leaf of one is refused (`own`).** The five
+  instructions of Wasm alone stay wai's primitives (CR11-W3 (a)); SIMD, GC and the atomics stay leaves.
+- (b) As (a), with `memory.grow`, `memory.size`, `table.grow` and the drops natively too: their limits (wai's maxPages,
+  maxTableSize) would be exported from wai, whose key then moves, and CR11-W3 (a) would be reopened.
+- (c) CR11-W11 (a) as it stands: the floats wai's leaves.
+- *Recommended: (a).* What the core says about numbers and memory ranges is the evaluator's, as the integers already are;
+  SIMD's lanes and GC's subtyping stay the crop's library (CR11-W11's reason, unchanged for them).
+
+**DECISION CR11-W19: a NaN result. Ruled (c), the user, 2026-12-22.**
+- The freedom: Wasm 3.0 §4.3.3 "NaN Propagation" (document/core/exec/numerics.rst:1044-1063) lets an arithmetic
+  instruction's NaN result be any canonical NaN when every NaN operand is canonical, else any arithmetic NaN; those rules
+  are marked `\exprofiles{DET}`. The deterministic profile (document/core/appendix/profiles.rst:116-124) excludes them:
+  "All NaN values generated by floating-point instructions are canonical and positive."
+- (a) The first NaN operand quieted, else the positive canonical NaN: as first built, deterministic but neither the
+  default profile's host answer nor the deterministic profile's (the review, F1).
+- (b) The host's arithmetic (Go's float operations, as wai's machine): within the default profile, the bits the host's
+  (a default NaN positive on arm64, negative on amd64; a signalling operand first on arm64).
+- (c) **Every generated NaN the positive canonical NaN: Wasm 3.0's deterministic profile.**
+- *Ruled: (c)* (relayed 2026-12-22). Built: float.ae `canon32` and `canon64`, the rule's one definition; abs, neg and
+  copysign unchanged (bit operations).
+
+**DECISION CR11-W32 (A6's judge of a NaN; numbered by main).**
+- (i) Every row against wai's verdict alone: the evaluator's canonical NaN would pass any `nan:` pattern, and a NaN's bits
+  through an integer would differ from wai's on the host's whim.
+- (ii) Wai made deterministic too: its machine and its records move.
+- (iii) **The deterministic profile in the evaluator alone, wai the host's machine:** the evaluator's generated NaNs must
+  be exactly the positive canonical NaN (its driver's `DetNaN`); wai's any NaN the row allows; NaNs not generated bit for
+  bit on both sides; a generated NaN's bits the row writes exactly decided by the row's own value, wai's other NaN there
+  counted `det-nan` (a recorded class with its count and ids), never equal.
+- *Recommended: (iii).* Not ruled: built as recommended.
+
+**DECISION CR11-W20: an owned operation whose operands are not its instruction's.**
+- (a) **Refused (`own`), the unit not registered** (CR11-W15 (a)).
+- (b) A step that traps when run: unreachable code is never loaded (load.ae's `terminal`), so such a step could only
+  hide a lowering's mistake.
+- *Recommended: (a).*
+
+**DECISION CR11-W21: the leaves' census.**
+- (a) **Each module's leaves counted by instruction in the load's log line; the sample fails on a missing census or an
+  owned instruction among them.**
+- (b) No census: the rule shown only by the `own` refusals.
+- *Recommended: (a):* it is also the failing-first fixture (before A6 the sample's float, bulk-memory and table
+  instructions were leaves and the log had no census), and a whole run's census shows what the evaluator still leaves to
+  wai.
+
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
 OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):
@@ -19361,12 +19517,16 @@ whose value is its function's is a transfer alone.
    through the function's environment variable, so ten live parameters are one live variable. They are never written (an assigned
    variable is a cell, CR7-M3), which is why sharing them with a closure or a frame is safe, and why the one thing that writes them
    needs a proof: **a self tail call that takes its frame over**. It may only when nothing kept a reference to the frame: the
-   walk finds the environment variable used for anything but a read of a slot, and then makes a new one for the next turn.
+   walk finds the environment variable used for anything but a read of a slot or of the frame it is linked to (`.-Up`), and then
+   makes a new one for the next turn: a turn writes slots, never `Up`.
 7. **A letrec's cells** become slots of one frame of the environment when every use is a read or a write of the cell; a cell used
    as a value stays a cell (`coremanaged.Cell`).
 8. **Known calls.** A closure called where it is made (`let`) is its body in place, its parameters its arguments. A tail call of
    the function by itself is a jump to its start: known from the unit when the callee is a letrec's cell written once with the
-   closure, tested when the program runs when the callee is a global.
+   closure, tested when the program runs when the callee is a global. The first needs no test because the cell read there is the one
+   of this very closure: a letrec's cells are made anew each time its scope is entered and written before they are read, so
+   within the body the name can only be the instance that runs. That is a property of the lowering (a cell `:unassigned` and
+   written in the scope that makes it), not one the walk proves.
 
 ### 32.5 Captures: two strategies, one walk
 
@@ -19418,7 +19578,8 @@ waits for a measure that shows Go's build, not ours, is the cost.
   case's `hand-attrs`), a target's own where its lowering writes others (`:attrs`); the evaluator's loader reads the same lists,
   generated, and refuses the same (until the review's F1, 2026-12-22, both skipped them: `obj.eq :not` was compiled and
   evaluated as `obj.eq`). A list says that the attribute is known, not that each value of it is: a value is checked where it is read, or by the
-  target's list. OCaml's evaluator (`coreocaml`) has no such lists.
+  target's list (`{:for #{:to :downto}}`). OCaml's evaluator (`coreocaml`) reads the names of its target's list, generated
+  (`managed-compile ocaml gen`), and judges the values itself, as it runs some the compiler does not (`:apply :exact`, a prompt of another tag).
 - A capture under `:direct`; a loop, a block or a closure of several clauses under a strategy that has no case for it.
 - A `:tail true` call that does not stand in tail position, a value used where its definition does not reach, a unit the control
   checker faults (§19.2, §19.3).
@@ -19439,8 +19600,18 @@ in the compiler by name (`MANAGEDC_MUTANT`), each to be found:
 | `wind-plain` | a wind's thunks called in turn, no entry in the wind list | an escape skips the after |
 | `unchecked` | a `:checked` read without its check | the letrec's error is not raised |
 | `no-order` | a pending read not bound before a control point | refused by §19.2's checker, naming the operation |
+| `cross-lax` | the same, and the checker takes it | a variable read before a call that writes it shows the new value |
+| `drop-env` | the environment left out of a pushed frame | the parameter read after the call |
+| `self-untested` | a global's name taken for the procedure that runs, without the test | a global set to another procedure by a turn (`managed-global.core`: an R6RS program's own names are cells) |
+| `known-any` | any letrec cell's closure taken for the one that runs | two procedures of one letrec in turn |
+| `slot-shift` | a letrec's cells in one slot | the same |
+| `no-single` | several values taken where one is due | a procedure of two values as an argument |
+| `idiom-loose` | call/cc's idiom matched without its `:spread` | a unit whose continuation is resumed with the list of its arguments gives them singly |
 
-### 32.10 Decisions (not ruled; what is built carries the recommendation)
+The rule that no read stands before a call in one Go expression (`take-args`) has no mutant: neither crop's lowering gives a unit that needs it
+(Scheme's calls are control points, OCaml's operands are computed right to left).
+
+### 32.10 Decisions (ruled by the user on 2026-12-22, 09:09 UTC: MC-1 to MC-9 as recommended)
 
 **DECISION MC-1: the table.**
 - (a) **§12.1's bodies extended to the managed operations without control, read by the evaluator and the compiler; control by hand on
@@ -19539,12 +19710,23 @@ interpreted: one that is not compiled is refused when the program is linked, and
 - **Backtraces.** An operation's `:loc` event becomes a slot of oi's debugging information, entered and left where §23.7's evaluator does:
   a call's once its arguments are evaluated (before them from four on), a region's around the region, a raise's with the raise. The walk asks the
   target for an operation's slot (`:slot`) and knows only that a slot is entered (`:enter`), left (`:leave`), and never for a tail call.
+  - **A slot entered before the operands is entered at the first of them.** The evaluator computes a value used once inside the operation
+    that uses it. The walk writes such a value there only when it is an expression; an `if`, a `match` or a `try` makes statements
+    where it stands. So the walk looks, at each operation, along the uses of its value for the ones that enter early, and enters them there, the
+    outermost first (`enter-waiting`). What waited before that operation is bound before the slot, as the evaluator computes it before too:
+    pending values run in the order their computations start.
+  - **A break leaves the slots entered since its block**: they are counted, and the break leaves as many. A raise needs nothing, `RunTry` cuts the
+    list back.
+- **Who owns an argument slice.** A function that is not known writes its parameters of the next turn over the slice it was called with. Every
+  caller gives one it does not use again: compiled calls make it, `ApplyN` "may keep" it by its contract, `Apply` is variadic, and `applyLoop`
+  copies a borrowed one and makes a new one for a partial application.
 - **Effects.** CR11's lowering has `perform`, `runstack`, `resume` and `reperform` as primitives of oi's, not as `dc.*` operations, and oi's
   fibers (a goroutine a stack) are already one-shot captures of Go's stack. So the one-shot route is a call: `perform` waits on Go's stack like any
   primitive, the three others are closures of oi applied, so that a handler's resume in tail position is a tail call.
   32.5's coroutines at a prompt are not used.
 - **Refused by name**: a unit of another library than the stdlib that is not given as a file, a `dc.capture`, a prompt without a
-  handler, an attribute 32.8's lists lack. An external oi does not have fails when it is called, as on oi.
+  handler and an abort of a region (OCaml's lowering writes neither: a `try` has its handler, a `raise` its value), an attribute
+  or a value of one that 32.8's lists lack. An external oi does not have fails when it is called, as on oi.
 
 ### 32.13 What the interface had to change for a second crop
 
@@ -19572,20 +19754,27 @@ The question of the slice, for Python and Haskell. The walk's middle (analysis, 
 
 ### 32.14 The controls
 
-`bin/core-kernel managed-compile ocaml sample`: `ocaml_sample`, `ocaml_run_fx` (effects) and `managed_ocaml` compiled, their stdout, stderr
-and status against oi's interpreter on the same dumps; then `managed_ocaml` with a fault in the compiler, each to be found:
+`bin/core-kernel managed-compile ocaml sample`: `ocaml_sample`, `ocaml_run_fx` (effects), `managed_ocaml` and `managed_ocaml_exits` (a dump
+with events added by hand, which no source gives today: exits out of operations with an event, through a `try` too, a thousand
+times) compiled, their stdout, stderr and status against oi's interpreter on the same dumps; then `managed_ocaml`, for `slot-kept` the
+exits', with a fault in the compiler, each to be found:
 
 | mutant | the fault | found by |
 |---|---|---|
 | `plain-tail` | a tail call is a plain call | two functions in turn, 3 * 10^6 calls |
 | `no-slot` | no event is entered | the backtraces |
+| `late-enter` | an early slot entered at its call, after an argument that branches | the backtraces of five such calls lack the call's line |
+| `slot-kept` | a break leaves no slot | a backtrace longer by a line a turn |
+| `try-tail` | a call in a `try`'s body is a tail call | a handler that is gone when its call raises |
 | `one-turn` | the parameters of a self tail call are one variable for all turns | the closures of four turns |
 | `no-exit` | a break out of a `try` is not made after it | `match` with an `exception` case |
 | `one-const` | constants of equal text are one block | `==` of two functions' lists |
 
+A known call of another number of arguments needs no mutant: Go's own compiler refuses it.
+
 `bin/core-kernel managed-compile sample` has 32.8's: a unit with `obj.eq :not` is refused by the compiler and by the evaluator, and the mutant
-`any-attr` compiles it. Both samples hold the refusals, `test/core/kernel/managed-refused.edn`: thirteen units, one a message, each refused with
-it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
+`any-attr` compiles it; OCaml's evaluator has the control `attr-unknown` (`ocaml-run-sample`). Both samples hold the refusals,
+`test/core/kernel/managed-refused.edn`: a unit a message, each refused with it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
 way round, found by checking the attribute's values, and si's lowering writes only `:identity`, so no program showed it. A trap in a compiled Scheme program now ends it as the evaluator's driver does, `trap: MESSAGE` and status 72
 (`coremanaged.Traps`); it was a Go panic.
 
@@ -19604,7 +19793,7 @@ call through the crop's closure: a slice and a test a call. *Recommended: (a).*
 **DECISION MC-13: the library.** (a) **Its units compiled as the program's are, packages kept by a key, registered in place of their
 dumps**; (b) the library on oi's interpreter: each unit a silent fallback, and most of a program's time in it. *Recommended: (a).*
 
-**DECISION MC-14: an attribute no rule takes.** (a) **Refused by both halves from one list**; (b) refused by the compiler alone: the
+**DECISION MC-14: an attribute no rule takes.** (a) **Refused by both halves from one list, for OCaml as for Scheme (names; 32.8)**; (b) refused by the compiler alone: the
 evaluator then stays the judge of what it does not read. *Recommended: (a).*
 
 ### 32.16 As built (OCaml)
