@@ -20736,6 +20736,8 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.at` (the unit's) | each form's line and column |
 | `:clojure.case` | the conversion that begins a `case`'s test, and each arm's own check of the key |
 | `:clojure.const` | a constant the lowering builds by operations: made once |
+| `:clojure.held` | a var's root read into a local, or by more than the var's name: a call of it is no call of the var |
+| `:clojure.taken` | the conversion a primitive place makes of a call's value, `(+ (f x) 1.5)`, not one the source writes, `(long (f x))` |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
 
@@ -20924,10 +20926,24 @@ the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where
   gives the emitter a table beside the unit, from the lowering's names to the analyzer's objects
   (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
 - **Sites.** F5 and F6 as c2j's: the var, the unboxed entry's arguments and value, the longs a worker takes. A root held by a local
-  is called as any value, as c2j calls it. A run with arbace.walk, zip, string and set from the core and c2j's own run link the
-  same (2026-12-22): 34 sources, 2773 units, none left to c2j, 18515 sites, each of the same caller, var, number of arguments,
-  primitive signature or worker's mask. Before, a core-made fn was in no table by its FnExpr, so no call of it from elsewhere was
-  linked (F3 of the review).
+  is called as any value, as c2j calls it, and so is a var called by more than its name (`((do f) x)`, a one-clause `condp`'s test:
+  the fact `:clojure.held`); a call's value is given unboxed only where the place converts it, not where the source does
+  (`:clojure.taken`), and never to a method's return, whose body is a `do` in c2j.
+- **The sites compared.** `bin/core-kernel clojure-emit --links [NS ...]` runs c2j over what the namespaces load, once as c2j's own and
+  once with every source from the core, and compares each site: caller, var, number of arguments, primitive signature or worker's
+  mask, whether its value stays unboxed and its conversion, the frame of its temporaries, arguments, entry's arguments and guard,
+  the other packages' classes its code names, and the code the link plan gives it; one number twice fails. What the arguments
+  compute is the judge's (§33.3). Over arbace.walk, zip, string and set (2026-12-22): 34 sources loaded, all 34 from the core (2,772
+  units, none c2j's), so each of its 18,512 sites is the core's own, set beside c2j's of the same units; the same. (The sentence
+  before said 18,515 sites of the same caller, var, number of arguments, signature or mask, which is all it compared: what this
+  comparison found at first is in the review's fixes, below.) With no namespace it runs over test/core/clojure/linkcycle: 62 sites
+  of every kind, and two namespaces of which one names the other's class in the argument of a primitive call alone.
+- **What the wider comparison found**, each now in linkcycle: a value taken unboxed where the source converts it; a var linked where
+  its root is held; a site numbered before the sites in its arguments were made (a case past its fourth arm), so that two shared a
+  number and one was linked to the other's code, its guard always failing; and `:number`, a conversion defined nowhere (F2).
+- **The packages' graph.** c2j.main's `form-refs` reads every value of a site but its var. It named the keys, `:parts` among them,
+  which the sites had stopped setting: with the switch off too, a class named in an argument of a primitive's or worker's call was
+  no edge of the graph, and two packages could import each other (the review's F1).
 - **The units' store and relative lines** (DH2, DHS5) are clj-build-1222's; here `unit-record`, `shift-lines` and `meta-line` leave
   every line the source's, and a unit is emitted at each run.
 - **Refused before, compiled now**: a sorted set of the default order as a constant (made by `PersistentTreeSet/create`; its
