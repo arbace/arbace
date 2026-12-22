@@ -124,8 +124,21 @@
 (go/const x87Saved "FNSTCW16m RBX 1 - 120 -")
 (go/const x87Restore "FLDCW16m RBX 1 - 120 -")
 (go/const x87Set "FLDCW16m RBX 1 - 122 -")
+(go/const x87Word "MOV16mr RBX 1 - 122 - AX")
 
-(go/func x87Check "x87Check is the x87's discipline (cr12-x87-1222, CR12-P45): the x87 stack is empty and the control word Go's wherever the\ncode leaves (a return, an indirect jump), is entered or goes back (a back edge), so that no path of a template leaves\neither changed. The state (the stack's depth, whether fldcw set the operation's control word) follows the code in its\norder, a branch's target taking its own: the same on every way into an instruction, each operation's operands on the\nstack, never more than two. Its refusal, \"\" when it holds.\n" ^string [^{:tag (* nativeFn)} f ^{:tag (slice (* x86i/Inst))} ds ^{:tag (map int int)} starts]
+(go/func x87Stores "x87Stores is whether an instruction whose first operand is memory at the context (RBX) reaches the two control words' bytes,
+120 to 123, by up to 8 bytes (fstpt's 10); the templates' own store of the operation's word is x87Word.
+" ^bool [^{:tag (* x86i/Inst)} d]
+  (when (or (< (len (.-MI d)) 4) (!= (aget (.-MI d) 0) "RBX"))
+    (return false))
+  (let [(values at err) (strconv/Atoi (aget (.-MI d) 3))
+        from 113]
+    (when (== (.-Name d) "ST_FP80m")
+      (set! from 111))
+    (return (or (!= err nil) (!= (aget (.-MI d) 2) "") (and (>= at from) (< at 124))))))
+
+(go/func x87Check "x87Check is the x87's discipline (cr12-x87-1222, CR12-P45): the x87 stack is empty and the control word Go's wherever the\ncode leaves (a return, an indirect jump), is entered or goes back (a back edge), so that no path of a template leaves\neither changed. Go's control word is the one fnstcw stored: no other instruction may write its place or the operation's by
+the context's register (a store through another register is not seen here, as no store is). The state (the stack's depth, whether fldcw set the operation's control word) follows the code in its\norder, a branch's target taking its own: the same on every way into an instruction, each operation's operands on the\nstack, never more than two. Its refusal, \"\" when it holds.\n" ^string [^{:tag (* nativeFn)} f ^{:tag (slice (* x86i/Inst))} ds ^{:tag (map int int)} starts]
   (let [ins (.-Insts f)
         at (make (slice int) (len ds))
         ;; a state: 1 + 2 * the depth + the control word's 1 when set; 0 none known yet; 1 at an entry
@@ -153,6 +166,8 @@
         (when (and fp (or (< depth (.-Need op)) (> (+ depth (.-By op)) 2)))
           (return (fmt/Sprintf "x87: instruction %d at %d (%s) with %d values on the x87's stack" i (.-Off (aget ins i)) t depth)))
         (set! st (+ st (* 2 (.-By op))))
+        (when (and (!= (.-Name d) "FNSTCW16m") (!= (.-Name d) "FLDCW16m") (!= t x87Word) (x87Stores d))
+          (return (fmt/Sprintf "x87: instruction %d at %d (%s) reaches the control word's place" i (.-Off (aget ins i)) t)))
         (switch (.-Name d)
           (case ["FNSTCW16m"]
             (when (or (!= t x87Saved) set)

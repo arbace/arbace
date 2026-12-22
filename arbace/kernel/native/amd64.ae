@@ -648,7 +648,8 @@
 ;; which the held values are spilled (P7 (b)): the six temporaries are the template's.
 ;;
 ;; Long double is the hardware's x87 (CR12-A13 (c), CR12-P45): each template loads its operands (fldt), runs one operation and
-;; stores its result, the x87 stack empty and Go's control word in force on every way out (check_x86.go proves both). The
+;; stores its result, the x87 stack empty and Go's control word in force on every way out (check_x86.go's x87Check: the order of
+;; the control word's stores and loads, and no other store by RBX into its place). The
 ;; context's words 15 and 16 are the templates' memory (x87-cw, x87-data): Go writes them before each entry and the prologue
 ;; reads them once, so between they are the code's own (CR12-P46).
 
@@ -855,7 +856,7 @@
     (wcount! b t kd)
     (release! b)))
 
-(defn- wdiv-rt!
+(defn- ^:exe wdiv-rt!
   "An executable's Div and Rem of more than 128 bits: the runtime's long division (rt.wdiv: RAX and RDX the operands' limbs,
   RCX their count, + 32 signed, + 64 the remainder, the result's address on RSP; a divisor of 0 its own #DE), then the top
   limb's fix."
@@ -1034,38 +1035,27 @@
     (ins! (list 'movw (M 'rbx (+ x87-cw 2)) (R16 'rax)))
     (ins! (list 'fldcw (M 'rbx (+ x87-cw 2))))
     (op!)
+    (when (:x87-cw-store *controls*) (ins! (list 'movw (M 'rbx x87-cw) (R16 'rax))))
     (when-not (:x87-cw-left *abi-mutants*) (ins! (list 'fldcw (M 'rbx x87-cw))))
     (b! over)
     (deflabel! same)
     (op!)
     (deflabel! over)))
 
-(defn- x87-unsupported!
-  "A branch to l when the area's x87 value at offset o is one the x87 has no meaning for since the 80387 (its exponent not 0 and
-  its integer bit 0: an unnormal, a pseudo-infinity, a pseudo-NaN): the x87 answers FE_INVALID and the indefinite value,
-  crt the value its bits spell. finite: only the unnormals."
-  [b o l finite]
-  (when-not *exe* (let [ok (label!)] ; an executable: the hardware's answer (CR12-P65)
-    (ins! (list 'movzwl (R32 'rcx) (M b (+ o 8))))
-    (ins! (list 'andl (R32 'rcx) (imm 0x7fff)))
-    (jcc! "e" ok)
-    (when finite
-      (ins! (list 'cmpq (R 'rcx) (imm 0x7fff)))
-      (jcc! "e" ok))
-    (ins! (list 'cmpq (M b o) (imm 0)))
-    (jcc! "ge" l)
-    (deflabel! ok))))
-
-(defn- x87-tiny!
-  "A branch to l when RAX, the status word of a result that is its format's smallest normal number, says it was rounded up to
-  it (PE and C1) with no underflow: crt finds a result tiny before its rounding and raises FE_UNDERFLOW, the x87 after it
-  (SDM vol. 1, 4.9.1.5) and does not (CR12-P47)."
-  [l]
-  (when-not (or *exe* (:x87-tiny-hw *abi-mutants*))
-    (ins! (list 'movl (R32 'rcx) (R32 'rax)))
-    (ins! (list 'andl (R32 'rcx) (imm 0x230)))
-    (ins! (list 'cmpq (R 'rcx) (imm 0x220)))
-    (jcc! "e" l)))
+(defn- x87-tiny-before!
+  "emit --x87-tiny-before, a control (CR12-P47): FE_UNDERFLOW or'd into RAX, the status word, when a result was rounded up to its
+  format's smallest normal number (PE and C1, no underflow), as crt raised it before cr12-x87u-1222, tiny before its
+  rounding; the x87 decides after it (SDM vol. 1, 4.9.1.5). (least? l) branches to l unless the result is that number."
+  [least?]
+  (when (:x87-tiny-before *abi-mutants*)
+    (let [no (label!)]
+      (least? no)
+      (ins! (list 'movl (R32 'rcx) (R32 'rax)))
+      (ins! (list 'andl (R32 'rcx) (imm 0x230)))
+      (ins! (list 'cmpq (R 'rcx) (imm 0x220)))
+      (jcc! "ne" no)
+      (ins! (list 'orq (R 'rax) (imm 0x10)))
+      (deflabel! no))))
 
 (defn- x87-raise!
   "crt's flags from RAX, the status word: its exception bits are crt's (x86's fenv's) but bit 1, the denormal operand's."
@@ -1079,61 +1069,39 @@
   '{.Add faddp .Sub fsubrp .Mul fmulp ci/WDiv fdivrp})
 
 (defn- x87-bin!
-  "crt's qAddSub, qMul and qDiv of x87's format by the x87 itself. Its answers are crt's, value and flags, for every operand the
-  x87 supports in the four rounding modes, but for two NaNs of one significand and opposite signs (crt takes the first for +
-  and *, the second for - and /, the x87 the positive one) and x87-tiny!'s case: these, and an operand the x87 does not
-  support, are the operation's step (CR12-P47)."
+  "crt's qAddSub, qMul and qDiv of x87's format by the x87 itself, its answer and its flags crt's in the four rounding modes for
+  every operand (CR12-P47 as ruled, crt's since cr12-x87u-1222): one the x87 does not support is FE_INVALID and the
+  indefinite, of two NaNs of one significand and opposite signs the positive one is given, and a result is tiny after its rounding."
   [h t ka kb kd]
-  (let [b (area!) oa (wslot-off ka) ob (wslot-off kb) od (wslot-off kd)
-        special (label!) tiny (label!) raise (label!) done (label!) one (label!)]
+  (let [b (area!) oa (wslot-off ka) ob (wslot-off kb) od (wslot-off kd)]
     (x87-round-op! (fn [] (ins! (list 'fldt (M b oa))) (ins! (list 'fldt (M b ob))))
                    (fn [] (ins! (list (x87-ops h))))
                    (not *x87-round*))
     (ins! '(fnstsw (reg ax)))
     (ins! (list 'movq (M b (+ od 8)) (imm 0)))
     (ins! (list 'fstpt (M b od)))
-    (ins! (list 'movzwl (R32 'rcx) (M b (+ od 8))))
-    (ins! (list 'andl (R32 'rcx) (imm 0x7fff)))
-    (ins! (list 'cmpq (R 'rcx) (imm 0x7fff)))
-    (jcc! "e" special)
-    (ins! (list 'cmpq (R 'rcx) (imm 1)))
-    (jcc! "e" tiny)
-    (deflabel! raise)
+    (x87-tiny-before! (fn [no]
+                        (ins! (list 'movzwl (R32 'rcx) (M b (+ od 8))))
+                        (ins! (list 'andl (R32 'rcx) (imm 0x7fff)))
+                        (ins! (list 'cmpq (R 'rcx) (imm 1)))
+                        (jcc! "ne" no)
+                        (ins! (list 'movq (R 'rcx) (M b od)))
+                        (ins! (list 'addq (R 'rcx) (R 'rcx)))
+                        (jcc! "ne" no)))
+    ;; a control: of two NaNs of one significand the first, its sign whatever the second's
+    (when (:x87-nan-first *abi-mutants*)
+      (let [no (label!)]
+        (ins! (list 'movzwl (R32 'rcx) (M b (+ od 8))))
+        (ins! (list 'andl (R32 'rcx) (imm 0x7fff)))
+        (ins! (list 'cmpq (R 'rcx) (imm 0x7fff)))
+        (jcc! "ne" no)
+        (ins! (list 'movq (R 'rcx) (M b od)))
+        (doseq [o [oa ob]] (ins! (list 'cmpq (R 'rcx) (M b o))) (jcc! "ne" no))
+        (ins! (list 'movzwl (R32 'rcx) (M b (+ oa 8))))
+        (ins! (list 'movw (M b (+ od 8)) (R16 'rcx)))
+        (deflabel! no)))
     (x87-raise! *x87-inexact*)
     (wcount! b t kd)
-    (b! done)
-    ;; the exponent 1: the smallest normal number's (its significand 2^63)
-    (deflabel! tiny)
-    (ins! (list 'movq (R 'rcx) (M b od)))
-    (ins! (list 'addq (R 'rcx) (R 'rcx)))
-    (jcc! "ne" one)
-    (x87-tiny! (when-not *exe* (slow-label!)))
-    (deflabel! one)
-    (x87-raise! *x87-inexact*)
-    (wcount! b t kd)
-    (b! done)
-    ;; an infinity: nothing more; a NaN: the operands the x87 does not support, then the tie
-    (deflabel! special)
-    (ins! (list 'movq (R 'rcx) (M b od)))
-    (ins! (list 'addq (R 'rcx) (R 'rcx)))
-    (let [fin (label!)]
-      (jcc! "e" fin)
-      (when-not (or *exe* (:x87-nan-hw *abi-mutants*))
-        (x87-unsupported! b oa (slow-label!) false)
-        (x87-unsupported! b ob (slow-label!) false)
-        (ins! (list 'movq (R 'rcx) (M b oa)))
-        (ins! (list 'cmpq (R 'rcx) (M b ob)))
-        (jcc! "ne" fin)
-        (ins! (list 'addq (R 'rcx) (R 'rcx)))
-        (jcc! "e" fin)
-        (ins! (list 'movq (R 'rcx) (M b (+ oa 8))))
-        (ins! (list 'xorq (R 'rcx) (M b (+ ob 8))))
-        (ins! (list 'cmpq (R 'rcx) (imm 0x8000)))
-        (jcc! "e" (slow-label!)))
-      (deflabel! fin)
-      (x87-raise! *x87-inexact*)
-      (wcount! b t kd))
-    (deflabel! done)
     (release! b)))
 
 (defn- x87-of-int!
@@ -1185,25 +1153,24 @@
 
 (defn- x87-to-float!
   "crt's Float64 or Float32 (h) of the x87 value ka by fstpl or fstps, rounded once in RoundMode with its flags (an operand
-  the x87 does not support: its answer, FE_INVALID and the indefinite NaN, gcc's on this hardware); the step for x87-tiny!'s
-  case at the target's smallest normal number."
+  the x87 does not support: FE_INVALID and the indefinite NaN), tiny after its rounding (CR12-P47 as ruled)."
   [h t ka]
   (when-not (x87? t)
     (refuse "native" nil "a conversion of " (:name t) " to a " (if (= h '.Float64) "double" "float") " (crt's rounding)"))
-  (let [b (area!) oa (wslot-off ka) f64 (= h '.Float64) raise (label!) d (falloc!)]
+  (let [b (area!) oa (wslot-off ka) f64 (= h '.Float64) d (falloc!)]
     (x87-round-op! (fn [] (ins! (list 'fldt (M b oa))))
                    (fn [] (ins! (if f64 (list 'fstpl (M 'rbx x87-data)) (list 'fstps (M 'rbx x87-data)))))
                    (:ldcvt-trunc *abi-mutants*))
     (ins! '(fnstsw (reg ax)))
-    ;; the smallest normal number of the format, either sign
-    (if f64
-      (do (ins! (list 'movq (R 'rcx) (M 'rbx x87-data))) (ins! (list 'addq (R 'rcx) (R 'rcx))) (ins! (list 'btcq (R 'rcx) (imm 53)))
-          (ins! (list 'testq (R 'rcx) (R 'rcx))))
-      (do (ins! (list 'movl (R32 'rcx) (M 'rbx x87-data))) (ins! (list 'addq (R 'rcx) (R 'rcx))) (ins! (list 'btcq (R 'rcx) (imm 24)))
-          (ins! (list 'testl (R32 'rcx) (R32 'rcx)))))
-    (jcc! "ne" raise)
-    (x87-tiny! (when-not *exe* (slow-label!)))
-    (deflabel! raise)
+    ;; the control's: the smallest normal number of the format, either sign
+    (x87-tiny-before!
+      (fn [no]
+        (if f64
+          (do (ins! (list 'movq (R 'rcx) (M 'rbx x87-data))) (ins! (list 'addq (R 'rcx) (R 'rcx))) (ins! (list 'btcq (R 'rcx) (imm 53)))
+              (ins! (list 'testq (R 'rcx) (R 'rcx))))
+          (do (ins! (list 'movl (R32 'rcx) (M 'rbx x87-data))) (ins! (list 'addq (R 'rcx) (R 'rcx))) (ins! (list 'btcq (R 'rcx) (imm 24)))
+              (ins! (list 'testl (R32 'rcx) (R32 'rcx)))))
+        (jcc! "ne" no)))
     (x87-raise! (not (:ldcvt-no-inexact *abi-mutants*)))
     (ins! (list (if f64 'movsd 'movss) (XM d) (M 'rbx x87-data)))
     (release! b)
@@ -1212,9 +1179,9 @@
 
 (defn- x87-to-int!
   "ci's X87Fix of the x87 value ka to the integer type ty (x86-64's rule: fistp's widths, u64 and p gcc's two steps) by fisttp,
-  the truncating store whatever the control word says (SSE3's, CR12-P48); the integer indefinite value out of range as
-  crt's Fist. Only there is the operand looked at: an unnormal's step; for u64 a value of 2^63 or more its significand
-  (below 2^64) or 0. No flag: crt's Fist raises none, and none is read."
+  the truncating store whatever the control word says (SSE3's, which the loader asks CPUID for, CR12-P48); the integer
+  indefinite value out of range, for a NaN and for an operand the x87 does not support, as crt's Fist and gcc's code. Only there
+  is the operand looked at, for u64 and p: a value of 2^63 or more its significand (below 2^64) or 0. No flag: crt's Fist raises none, and none is read."
   [ty t ka]
   (when-not (x87? t) (refuse "native" nil "an x87 conversion of " (:name t)))
   (let [w (case ty ("i64" "u32" "u64" "p") 64 ("i32" "u16") 32 ("i16" "i8" "u8") 16 (refuse "native" nil "a long double's conversion to " ty))
@@ -1228,13 +1195,16 @@
       16 (do (ins! (list 'fisttps (M 'rbx x87-data))) (ins! (list 'movswq (R d) (M 'rbx x87-data)))
              (ins! (list 'cmpq (R d) (imm -32768)))))
     (jcc! "ne" done)
-    (x87-unsupported! b oa (when-not *exe* (slow-label!)) true)
     (when (#{"u64" "p"} ty)
-      ;; RAX the sign and exponent: a negative value and a NaN the indefinite value, 2^63 to 2^64 the significand, above 0
+      ;; RAX the sign and exponent: a negative value, a NaN and an unsupported operand (its integer bit 0; the exponent is not 0
+      ;; here) the indefinite value, 2^63 to 2^64 the significand, above 0
       (let [zero (label!)]
         (ins! (list 'movzwl (R32 'rax) (M b (+ oa 8))))
         (ins! (list 'testl (R32 'rax) (imm 0x8000)))
         (jcc! "ne" done)
+        (when-not (:ldfix-unsup-value *abi-mutants*)
+          (ins! (list 'cmpq (M b oa) (imm 0)))
+          (jcc! "ge" done))
         (ins! (list 'cmpq (R 'rax) (imm (+ 16383 63))))
         (jcc! "a" zero)
         (ins! (list 'movq (R d) (M b oa)))
@@ -1814,12 +1784,15 @@
               :else (do (mov-imm! 'rax (:c h)) (ins! (list 'movq (M 'rsi off) (R 'rax)))))))
     @*items*))
 
-(defn- arg-type
-  "An executable's wide argument a's type, known at the call: its limbs read by it (more than the parameter's: the low ones;
-  fewer: extended by its sign), no count tested, since no step is there for another; nil outside an executable."
-  [a]
+(defn- arg-limbs?
+  "Whether an executable's wide argument a, its type known at the call, has the limbs n of its parameter or more, the low ones the
+  parameter's (C's conversion, which the unit leaves to the call); fewer are refused (the unit converts those itself), as is
+  a type not known: no step is there for another count. False outside an executable, where the count is tested."
+  [a n]
   (when *exe*
-    (or (some-> (get @*wtys* a) wtype) (refuse "core.call" nil "a wide argument of no known type"))))
+    (let [t (or (some-> (get @*wtys* a) wtype) (refuse "core.call" nil "a wide argument of no known type"))]
+      (when (< (:limbs t) (long n)) (refuse "core.call" nil "a wide argument " (:name t) " narrower than its parameter"))
+      true)))
 
 (defn- wide-arg!
   "The wide operand a, of the parameter's type t, into the callee's C frame at t3 + off (queue 819, CR12-P36 (b)): crt's
@@ -1831,8 +1804,8 @@
   ;; more limbs (queue 862, CR12-P42 (c), as arm64's of queue 832): the count checked, the C frame's range's host address, then
   ;; each limb from the area (RDX again: host-range! takes RAX and RCX), the top one fixed
   (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
-        o (wslot-off k) n (:limbs t) b (mod (:n t) 64) st (arg-type a)]
-    (when-not st
+        o (wslot-off k) n (:limbs t) b (mod (:n t) 64)]
+    (when-not (arg-limbs? a (:limbs t))
       (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
       (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
       (ins! (list 'cmpq (R 'rax) (imm n)))
@@ -1841,12 +1814,7 @@
     (let [hp (host-range! 'rdx (:size t) true)]
       (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
       (doseq [i (range n)]
-        (if (and st (>= i (:limbs st)))
-          (if (and (:signed st) (not (:wide-ext *abi-mutants*)))
-            (do (ins! (list 'movq (R 'rax) (M 'rdx (+ o (* 8 (dec (:limbs st)))))))
-                (ins! (list 'sarq (R 'rax) (imm 63))))
-            (ins! (list 'movl (R32 'rax) (imm 0))))
-          (ins! (list 'movq (R 'rax) (M 'rdx (+ o (* 8 i))))))
+        (ins! (list 'movq (R 'rax) (M 'rdx (+ o (* 8 i)))))
         (when (and (= i (dec n)) (pos? b))
           (ins! (list 'shlq (R 'rax) (imm (- 64 b))))
           (ins! (list (if (:signed t) 'sarq 'shrq) (R 'rax) (imm (- 64 b)))))
@@ -1854,19 +1822,14 @@
       (release! hp)))
   (let [k (or (get *wregs* a) (refuse "native" nil "the value " a " has no wide register"))
         o (wslot-off k) lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!))
-        b (mod (:n t) 64) st (arg-type a)]
+        b (mod (:n t) 64)]
     (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
-    (when-not st
+    (when-not (arg-limbs? a (:limbs t))
       (ins! (list 'movq (R 'rax) (M 'rdx (+ o (wcount-off)))))
       (ins! (list 'cmpq (R 'rax) (imm (:limbs t))))
       (jcc! "ne" (slow-label!)))
     (ins! (list 'movq (R lo) (M 'rdx o)))
-    (when hi
-      (if (and st (= 1 (:limbs st)))
-        (if (:signed st)
-          (do (ins! (list 'movq (R hi) (R lo))) (ins! (list 'sarq (R hi) (imm 63))))
-          (ins! (list 'movl (R32 hi) (imm 0))))
-        (ins! (list 'movq (R hi) (M 'rdx (+ o 8))))))
+    (when hi (ins! (list 'movq (R hi) (M 'rdx (+ o 8)))))
     ;; crt's fix: the top limb's bits above N sign-extended (signed) or zero
     (when (pos? b)
       (let [top (or hi lo)]
@@ -2017,7 +1980,11 @@
     (ins! (list 'movq (M 'r12 8) (R 'rsi)))
     (ins! (list 'movq (R 'rax) (ctx env-cur-base)))
     (ins! (list 'movq (M 'r12 16) (R 'rax)))
-    (when-not *exe* (ins! (list 'movq (M 'r12 24) (imm *fid*))))
+    ;; an executable's record has no function (§27): no Go walks it
+    (cond
+      *exe* nil
+      (n/aliased?) (do (ins! (list 'movq (R 'rax) (ctx env-cur-fn))) (ins! (list 'movq (M 'r12 24) (R 'rax))))
+      :else (ins! (list 'movq (M 'r12 24) (imm *fid*))))
     ;; the further arguments' bytes and, above them, their count, for a callee that packs them; the caller's pack after its own
     (when pack
       (mov-imm! 'rax (bit-or (long va) (bit-shift-left (long (or vn 0)) 32)))
@@ -2157,6 +2124,11 @@
 (def ^:private ^ConcurrentHashMap enc-cache (ConcurrentHashMap.))
 (def ^:private relax-enc (var-get #'arbace.asm.amd64.obj/relax-enc))
 
+(declare mi-text)
+(def ^:private hex (mapv (fn [b] (format "%02x" b)) (range 256)))
+(defn- line-tail "An instruction's line after its offset: HEX FORM | TEXT." ^String [bytes form text]
+  (str (apply str (map hex bytes)) " " (pr-str form) " | " text "\n"))
+
 (defn- encode
   "The form's encoding {:inst :bytes :fixups :mi}: a branch relaxed to its long form."
   [form]
@@ -2165,7 +2137,9 @@
             _ (when (or (:error r) (:unsupported r) (:wait r))
                 (refuse "native" nil "the encoder refused " (pr-str form) ": " (or (:error r) (:what r) "fwait")))
             r (if (#{"JCC_1" "JMP_1"} (:inst r)) (relax-enc r 64) r)
-            e {:inst (:inst r) :bytes (vec (:bytes r)) :fixups (vec (:fixups r)) :mi (vec (:mi r))}]
+            e {:inst (:inst r) :bytes (vec (:bytes r)) :fixups (vec (:fixups r)) :mi (vec (:mi r))}
+            ;; one with nothing the layout patches: its text, and its line's after the offset (code-lines), made once
+            e (if (seq (:fixups e)) e (let [t (mi-text (:inst e) (:mi e))] (assoc e :text t :line (line-tail (:bytes e) form t))))]
         (.put enc-cache form e)
         e)))
 
@@ -2212,12 +2186,13 @@
                          form (cond target ((nth it 2) (symbol (str "L" target)))
                                     (= :rel (first it)) ((nth it 2) (symbol (str (second it))))
                                     :else (second it))]
-                     (recur more es (+ pc len) (conj out {:off pc :bytes bs :form form :text (when-not *exe* (mi-text (:inst e) mi))}))))))]
+                     (recur more es (+ pc len)
+                            (conj out {:off pc :bytes bs :form form :text (when-not *exe* (or (:text e) (mi-text (:inst e) mi))) :line (:line e)}))))))]
     [code offs @relocs]))
 
 (defn- code-lines [^StringBuilder sb code]
-  (doseq [{:keys [off bytes form text]} code]
-    (.append sb (str "i " off " " (apply str (map #(format "%02x" %) bytes)) " " (pr-str form) " | " text "\n"))))
+  (doseq [{:keys [off bytes form text line]} code]
+    (.append sb "i ") (.append sb (str off)) (.append sb " ") (.append sb ^String (or line (line-tail bytes form text)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the controls' mutations of an image's instruction lines (`i OFF HEX FORM | TEXT`)
@@ -2379,7 +2354,8 @@
 
 (def isa
   "amd64's table for arbace.kernel.native."
-  {:name "amd64" :header "arbace-native 4 amd64" :unit "instructions" :temps temps :ftemps ftemps :max-limbs 16
+  {:name "amd64" :warm (fn [] (a/table) nil) :data (fn [] [(a/table-path)])
+   :header "arbace-native 4 amd64" :unit "instructions" :temps temps :ftemps ftemps :max-limbs 16
    :b! b! :bcond! bcond! :cbz! cbz! :cbnz! cbnz! :mov-imm! mov-imm! :slot-ld! slot-ld! :slot-st! slot-st! :exit! exit!
    :return! return! :cmp-rr! (fn [x y] (ins! (list 'cmpq (R x) (R y))))
    :table-body! table-body! :spill-forms spill-forms :direct-call! direct-call! :igoto! igoto! :copy-f! copy-f! :copy-w! copy-w! :copy-w-checked! copy-w-checked!

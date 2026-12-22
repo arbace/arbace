@@ -1,5 +1,14 @@
-/* x87 encodings the 387 and later do not support, compared and converted: queue data/rv12 x87u.c, its answers gcc 15.2.0's on
-   x86-64 (native-x87u.out; cr12-x87-1222, doc/core/BACKEND-PILOT.md §24). Built as native-ldconv is. */
+/* Item 454 (cr12-x87u-1222, doc/core/BACKEND-PILOT.md §23.9): x87's encodings the 387 and later do not support (Intel's SDM
+   vol. 1, §8.2.2: a pseudo-infinity, pseudo-NaNs, an unnormal, a pseudo-zero; the exponent not 0, the integer bit clear) and
+   a pseudo-denormal (supported), compared pairwise (==, !=, <, >, each with FE_INVALID) and converted to double and float
+   (the bits, FE_INVALID and FE_INEXACT). native-x87u.out is gcc 15.2's run at -O0 on x86-64 (the queue's data/rv12,
+   answers-amd64.txt, its comment line left out; review rv12's x87u.c): an unsupported operand is invalid, every compare
+   unordered with FE_INVALID, every conversion the indefinite (fff8000000000000, ffc00000) with FE_INVALID. crt (qun, qsnan,
+   qnanop, fbits) and arm64's templates (gen-qcmp, the x87 conversions) give the same bytes since item 454; before it crt
+   ordered a pseudo-infinity below the infinity, took a pseudo-NaN as a NaN of its payload, an unnormal or a pseudo-zero as
+   its value (data/rv12's answers-crt.txt: 70 lines differ). A C program built without musl (CI_NO_MUSL=1 bin/ci nodes)
+   into native-x87u.nodes, raised into native-x87u.core (arbace.kernel.cstruct/flat-text, unit name native-x87u); built for
+   gcc with -DRV_GCC. bin/core-kernel native-sample runs it natively against the evaluator and native-x87u.out. */
 #ifdef RV_GCC
 #include <fenv.h>
 #include <unistd.h>
