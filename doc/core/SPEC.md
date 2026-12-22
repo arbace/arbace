@@ -13831,7 +13831,7 @@ different, 44 refused; 421 functions entered, 0 refused by the loader; 3,699 ste
 | tail-as-call | a tail call an ordinary call | more#8, 9, 11, 56, deep#2 |
 | tail-params | a function's tail call to itself assigns its parameters one after another | more#11, 18 |
 | tail-locals | such a call keeps the other locals | more#12 |
-| no-leave | a tail call's frame stays counted | more#8, 9, 13 |
+| no-leave | a tail call's frame stays counted | more#8, 9, 13, 56, deep#2 |
 | ref-uncounted | a call through a reference reaches no function in the graph of calls | more#44, 46 |
 | chain-frames | a direct tail call on a cycle a call, its count given back while the frame stays (the review's F1) | deep#1 to 3: the process ends |
 | importer-types | an exported function's type read with the importer's numbers (F2) | more#49 to 52 |
