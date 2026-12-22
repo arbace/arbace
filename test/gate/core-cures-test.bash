@@ -5,7 +5,7 @@
 #     arbace.kernel.flat results fails on no program judged, and under --hold on a missing record, a count moved, or a
 #     not-built program the record does not list (and passes on its record, and on a not-built one it lists)
 #  P2 core-wasm: the whole testsuite's record required and held, all of it, the refused counts included (wasm_record_hold):
-#     no record, a refused count moved, no module fail
+#     no record, a refused count moved, no module fail; core-wasm's and core-kernel-flat's inputs name their records
 #  P3 core-managed-compile-python: the essential verb's judge (mp_judged): a throw, no rows.tsv, no program judged fail, an
 #     earlier run's rows never read (cleared before the judge)
 #  P4 core-java-klass: a skip under the gate (GATE_OUT set) fails unless the step's CORE_KERNEL_SKIPS lists it (klass_skip)
@@ -77,6 +77,12 @@ printf 't/a.wast#0\trefused\tsimd\nt/a.wast#1\trefused\tsimd\nt/b.wast#0\trefuse
 wasm_record_hold "$(wasm_record_body "$t/w2.tsv")" "$rec" > "$t/o" && no "P2: a pass now refused passed" || ok "P2: a pass now refused (a refused count moved) fails"
 : > "$t/w0.tsv"
 wasm_record_hold "$(wasm_record_body "$t/w0.tsv")" "$rec" > "$t/o" && no "P2: no module passed" || ok "P2: no module judged fails the hold"
+# the records the held verbs read are their steps' inputs (leftovers-1222 row 36: core-wasm's lacked wasm-results.edn, so a
+# change to the record kept the step's key): the step's declaration, from its name to the next step's, names the record
+for sr in core-wasm:test/core/kernel/wasm-results.edn core-kernel-flat:test/core/kernel/flat-results.edn; do
+  awk -v s="${sr%%:*}" '/^  \{:name / { on = ($2 == s) } on' "$here/test/gate/steps.edn" | grep -qF "\"${sr#*:}\"" \
+    && ok "P2: ${sr%%:*}'s inputs hold ${sr#*:}" || no "P2: ${sr%%:*}'s inputs lack its record ${sr#*:}"
+done
 
 # ---- P3: core-managed-compile-python's essential (bin/lib/core/managed-python)
 eval "$(fn mp_judged "$here/bin/lib/core/managed-python")"
