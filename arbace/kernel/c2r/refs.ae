@@ -82,24 +82,20 @@
   (when (fault? "ref-facts") (throw (ex-info "C2R_FAULT ref-facts" {})))
   (when (and whole? (empty? libc)) (throw (ex-info "the names of the program's libc were not given" {})))
   (let [recs (facts/recs-of unit)
-        ask #(facts/pointer-params unit {:whole? whole?
-                                         :reserved? (fn [nm] (boolean (or (contains? libc nm) (build/builtin-aliases nm))))
-                                         :decline (fn [{:keys [fn i t]}]
-                                                    (or (get declined [fn i]) (skip fn)
-                                                        (when (va-list-target? recs t) "a va_list")
-                                                        (when (holds-volatile? recs (:to (un t))) "an object holding a volatile one")))})
-        ps (ask)
-        ;; two names of one object, a `&Cell<T>`: a parameter Rust's borrow is forbidden to, and is not once that rule alone is off.
-        ;; (:borrow names the first obstacle a call shows, so a second name may stand behind another: every parameter with any
-        ;; obstacle in the first answer and none in the second is one, a callee's or a caller's of such a one included)
-        ps (if-not (some :borrow ps) ps
-             (mapv (fn [p q] (let [to (un (:to (un (:t p))))]
-                               (cond (or (not (:borrow p)) (:borrow q) (:cause q)) p
-                                     (:null p) (assoc p :no-cell "no Cell: null-able")
-                                     (= :array (:k to)) (assoc p :no-cell "no Cell: an array")
-                                     (fault? "ref-cell") (dissoc p :borrow)
-                                     :else (assoc (dissoc p :borrow) :cell true))))
-                   ps (binding [facts/*ptr-rule-off* :two-names] (ask))))
+        ps (facts/pointer-params unit {:whole? whole?
+                                       :reserved? (fn [nm] (boolean (or (contains? libc nm) (build/builtin-aliases nm))))
+                                       :decline (fn [{:keys [fn i t]}]
+                                                  (or (get declined [fn i]) (skip fn)
+                                                      (when (va-list-target? recs t) "a va_list")
+                                                      (when (holds-volatile? recs (:to (un t))) "an object holding a volatile one")))})
+        ;; two names of one object and no other obstacle to a borrow, at any call or through a pass: a `&Cell<T>`
+        ps (mapv (fn [p] (let [to (un (:to (un (:t p))))]
+                           (cond (not= #{:two-names} (:obstacles p)) p
+                                 (:null p) (assoc p :no-cell "no Cell: null-able")
+                                 (= :array (:k to)) (assoc p :no-cell "no Cell: an array")
+                                 (fault? "ref-cell") (dissoc p :borrow)
+                                 :else (assoc (dissoc p :borrow) :cell true))))
+                 ps)
         ;; c2r names a function by its C name alone: one of two units' statics of a name has no place here
         twice (set (for [[n ks] (group-by :fn ps) :when (next (distinct (map :key ks)))] n))
         ps (mapv #(assoc % :id [(:fn %) (:i %)]) ps)

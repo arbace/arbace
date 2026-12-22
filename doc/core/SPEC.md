@@ -4708,8 +4708,8 @@ is a static of its own, its bytes made C's signed char by `c2r_rt::chars` at com
 an effect beside a static lent, is computed into a temporary before, in ci's order (right to left); so are a borrowed place's
 computed indexes. rustc is never asked.
 
-**Two names.** A parameter whose `:borrow` rests on `:two-names` alone, its own or a callee's or caller's (it has one, and none when
-that rule is off: `:borrow` says the first obstacle only, so the second question is asked), is a `&Cell<T>`, a slice a `&[Cell<T>]`:
+**Two names.** A parameter whose `:borrow` rests on two names alone (`:obstacles` is `#{:two-names}`: its own calls', a callee's or a
+caller's) is a `&Cell<T>`, a slice a `&[Cell<T>]`:
 C's own meaning, each access whole and in its place. T is a scalar or a structure read and written whole; a member is read as
 `p.get().m`. A member written, its address or an array in it would need Cell's projection to a field, which stable Rust has not: the
 parameter keeps the raw pointer (`declined a member written through a Cell`), and so does a null-able one. A call lends an object
