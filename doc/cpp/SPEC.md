@@ -643,8 +643,14 @@ written for (`auto... Ns`); an enumeration from a macro keeps its header in the 
 macro (`template <CON T>`, `#define CON C`) is read as its expansion, `(typename T :constraint C)`, as in any template's header: the
 accounting rule compares a head with its macros expanded (§3; 855 had it a text, a gap of the scan of the source's text that the rule
 replaced, enum-header-1222). The native parser says which (`:_treq`, the parameters' kinds, the header's begin `:_tbegin`), not a search
-of the text (855's reviews; `rtcheck/enum-header-test`). Since enum-header-1222 the header stands in the enumeration's own extent when its
-node begins in a macro (else the header's tokens were a second text, unplaced, and the print wrote it twice), and the accounting rule
+of the text (855's reviews; `rtcheck/enum-header-test`). Since enum-header-1222 the header stands in the enumeration's own extent, from `:_tbegin` unless another form covers it (before,
+when its node began in a macro or `__extension__` stood before the header, the header's tokens were a second text, unplaced, and the
+print wrote it twice; `test/cpp/selftest/forms-head/ext-enum-out.cpp`). Not yet: `__extension__ template <class T> enum A<T>::E : T
+{ e };` is two texts, the `__extension__` unplaced and the declaration, where a form would hold: the accounting rule's scan back to the
+header (header-begin) stops at `__extension__`. An enumeration's attributes are compared in place, GNU's apart as everywhere: since
+enum-header-1222 (its review's I1) no standard one is moved before the key first, which made `enum __attribute__((packed))
+[[gnu::aligned(4)]] G {...}` a text, its print writing the standard one first (`test/cpp/selftest/forms-head/enum-attr-order.cpp`). And
+the accounting rule
 reads the header before the enumeration's attributes (`template <class T> enum [[deprecated]] A<T>::E : T {...}` is the form).
 
 ### 8.4 Dependent expressions
