@@ -4543,8 +4543,13 @@ anywhere else: a pointer in a local, a structure or a static stays what it is. N
 
 **What an answer promises.** Each statement below reads: *for every call of this function, in any execution of the program with
 defined behaviour* (C23's, or GNU C's where gcc defines it), and says nothing of any other execution, nothing of a call that is not
-made, and nothing beyond its words. A shape is claimed only from the forms the analysis knows; every other form is a cause. So a
-cause says that a shape is not known, not that none would do.
+made, and nothing beyond its words. *Other threads and signal handlers are part of that execution.* An access to a shared object,
+one volatile or `_Atomic`, a structure or an array with such a part, or a pointer such on an arrow's way, counts as a call of code
+the unit does not show: another thread may wait for it and then use what the pointer points at. So do the builtins `__atomic_*` and
+`__sync_*`, to which C11's generic functions expand, a fence, an asm statement, and every call of a function outside the unit (a
+lock's); so do the kernel's READ_ONCE and WRITE_ONCE, accesses through a pointer to volatile. The rule asks the type alone: a
+volatile local counts too. A shape is claimed only from the forms the analysis knows; every other form is a cause. So a cause says
+that a shape is not known, not that none would do.
 
 **The shapes** (`ptr-shapes`, closed). Each promises that the unit's calls are all the calls, so that the signature may change with
 them; that the pointer is not kept, compared, returned, turned into another type or handed to code the unit does not hold; and that
@@ -4595,7 +4600,44 @@ parameter's (`:passed-to`, `:from-parameter`) is found a turn after that one, so
 cast's or a local's variably modified type, a cleanup attribute and an asm operand. A function named in an operation's data is
 `:call-unseen` and a parameter named there `:use-unseen`, by the names the checker resolved there (`:c.sub`), and again by cstruct's
 `evaluated-leaves`, the calls C evaluates there; a name only a text holds (asm, an alias's string, another declaration's asm label,
-`#pragma weak`) is read out of the text. Both lose shapes, neither is wrong.
+`#pragma weak`) is read out of the text. Both lose shapes, neither is wrong. And a function whose data hold a function's name, a
+shared object's or a call counts as running unknown code itself, at no known point.
+
+**What is read of each operation** (`ptr-dialect`; cstruct's §11 dialect whole). Operands and regions are operations of their own;
+what an operation holds beside them, in its data, is read as this table says. Of every operation, whatever its row: the names the
+checker resolved in its data (an expression statement's wrapper and a binding vector's metadata too) are uses, and a call or a
+shared object among them unknown code. An operation not in the table is unknown code, its result an unknown source, a pointer in it
+`:other`. The check holds the table to cstruct's text: an operation made there and missing here, or here alone, fails.
+
+| operation | what is read |
+|---|---|
+| `unit.defn`, `place.param` | the name, linkage and attributes of every declaration; the parameters' types: a name in one is a use of it (`int a[(*p)++]`), a call or a shared object there is unknown code |
+| `place.local` | the object; its variable array sizes are regions, what its other types hold is data (below); an asm label's words |
+| `place.init`, `flat.store`, `flat.update` | operand 0 written, operand 1 stored; the update's operator and step from the data, for an index; a shared object: unknown code |
+| `flat.load` | a read; a shared object: unknown code |
+| `place.ref` | the object or function its entry names, one identity whatever the name |
+| `place.member` | one member, the checker's; those without a name on the way are steps |
+| `place.arrow` | **every member of the chain**, in the data from 2 on (`p->a->b` is one operation): an array member is gone through inside the structure, a pointer member is a read of the structure there and all after it stands in an unknown object; one that is shared, unknown code |
+| `place.index`, `flat.offset` | both operands, the index by its closed set of forms; the operator's sign |
+| `flat.addr`, `flat.decay`, `flat.deref` | the same place; an array's length from its type |
+| `flat.string`, `place.compound-lit` | an object of its own; each operand `:stored` |
+| `core.init-list` | each operand `:stored`; its designators are constants |
+| `flat.ptr-diff`, `num.cmp`, `num.not` | `:difference`, `:compared`; against null, a null test |
+| `num.conv`, `num.bit-cast` | followed when the target's type stays, else `:retyped`, `:to-integer`; the type's own expressions are data |
+| `num.arith`, `num.unary`, `num.part` | values; a part of a complex number is a place in it |
+| `core.lit`, `core.enum-ref`, `core.label-addr` | constants |
+| `core.call` | the callee by the checker's entry; each argument a pass; what the callee may reach |
+| `core.builtin` | by its name: a closed list is quiet, every other unknown code; an argument is `:pass-builtin`; under some no read is certain |
+| `core.call-indirect`, `mach.asm`, `core.form` | unknown code; asm's operands and text, and a form kept as C's, by every name in them: a use of each |
+| `core.va-arg`, `core.hint` | an unknown source; an attribute's or an assumption's names are uses |
+| `core.query`, `core.generic` | an operand of constant value is not evaluated; every branch of a generic is taken as evaluated, though C takes one |
+| `core.return` | `:returned`; a void expression returned stands before it as operations |
+| `scf.if`, `scf.elvis`, `scf.comma`, `scf.stmt-expr`, `scf.and`, `scf.or`, `scf.yield` | a pointer yielded is `:joined`, a condition's a null test; nothing in a region is certain to run |
+| `scf.for`, `scf.scope` | init, condition, step and body apart (the guards); a statement's own value is thrown away |
+| `scf.switch`, `scf.case`, `scf.default`, `cf.label`, `cf.br`, `cf.indirect-br`, `scf.break`, `scf.continue` | ends of the straight line; a label or a case in a loop: its condition says nothing of the body |
+| `scf.cleanup` | unknown code at every way out |
+| `unit.var` | the object; its initializer's operations as a function's |
+| `unit.declare`, `unit.directive`, `unit.group`, `unit.static-assert`, `type.tag`, `type.typedef` | the attributes, labels and names in them; what a type in them evaluates, as data |
 
 **An index known not negative** (a call gives the middle of an array: `:may-go-back` else) is one of a closed set. A constant, each
 conversion C makes applied to it. A value of an unsigned type. An automatic object whose every definition is such a constant or a
@@ -4614,11 +4656,14 @@ array descend from the calls, another; the causes are the greatest fixpoint, eve
 parameter without a shape, or a caller's. The borrow is a second run over the first's answer. A consumer the flow does not know is
 `:other`, never dropped.
 
-*Limits.* Undefined behaviour is not guarded: an index past an array, a race, an object read by a signal handler that is neither
-volatile nor atomic. A program that defines a library function whose name is not in the builder's list (its own `qsort`) and whose
-libc calls it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. Signals, threads and `longjmp`
-are C's: what another of them may see is `:borrow`'s matter only as far as the calls show it. The type is not judged: a union, a
-bit-field's structure or a wide type is the raiser's tier to refuse.
+*Limits.* Undefined behaviour is not guarded: an index past an array (an unsigned one past every object's size, `(size_t) -1`, among
+them: a constant so is `:may-go-back`, a computed one is taken as in the object), and a race: two threads, or a function and a
+handler, that use one object, one of them writing, with no shared access, fence, lock or other call of unshown code between the uses
+in the function. Two threads may use two members of one structure with none of these, and C defines it: a `&mut` of the whole
+structure in one of them then breaks Rust's rule for references, though no value changes; `:borrow` does not say so, and a printer
+of threaded programs must not take it to. A program that defines a library function whose name is not in the builder's list (its own
+`qsort`) and whose libc calls it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. The type is
+not judged: a union, a bit-field's structure or a wide type is the raiser's tier to refuse.
 
 *Choices (cfacts-1222's, not ruled).* **PP1, Rust's demands apart.** (a) One answer for both languages, the stricter; (b) the shape
 with `:borrow` beside it. *Recommended and built: (b)*: Go loses nothing to Rust's aliasing. **PP2, the slice's length.** (a) The
@@ -4635,7 +4680,7 @@ hand and run), each with the shape the hand-written form uses, or the cause that
 raised as two units; and test/core/kernel/cfacts-review, the programs of the non-author's review of 2026-12-22 with those added in
 answer, each true to its own `main`, their answers in test/core/cfacts-review.edn. The analysis may fail on no function of them.
 Then a mutant a cause and a rule: turned off, it changes the rows that name it and no other but one resting on it. `bin/core-kernel
-cfacts --mutants` (seven minutes, by hand, not the gate's): each change of the analysis's text in test/core/cfacts-mutants.edn
+cfacts --mutants` (ten minutes, by hand, not the gate's): each change of the analysis's text in test/core/cfacts-mutants.edn
 changes an answer of these programs.
 
 **The printing, planned** (the reference rungs; c2r after step 3, cgo beside it).
