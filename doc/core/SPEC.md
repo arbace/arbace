@@ -26609,7 +26609,7 @@ The shape of a method's region:
 | `cf.indirect-br {:local N}` (ret) | `scf.continue` to the number the local holds |
 | `cf.cond-br` | `scf.if` on `num.cmp` (int), `obj.eq` (ref, null), two continues |
 | `jvm.switch` | `scf.switch` of the keys by target, the default its last region |
-| `dc.prompt` (a range) | a `dc.prompt` around each block it covers, outermost first; the handler tries the rows in order (`obj.is`, nil catches all), continues to the row's handler with the exception, else `dc.abort`s it to the prompt around |
+| `dc.prompt` (a range) | a `dc.prompt` around each block it covers, outermost first (an inner prompt's handlers tried before an outer's: the nesting, never `:rows`, gives the order); the handler tries its successors in order (`obj.is`, nil catches all), continues to the row's handler with the exception, else `dc.abort`s it to the prompt around |
 | `core.nop {:copy}` | the copy is the value; swap, discard and the frame are nothing |
 | `num.conv` to i8, i16, u16 | `num.int` shifts or a mask (the stack's int stays an Integer) |
 | `num.cmp {:op "three-way"}` | `scf.if`s on gt, eq and lt: 1, 0, -1, NaN's `:nan` |
@@ -26618,6 +26618,10 @@ The shape of a method's region:
 | `obj.new` and its `<init>` | B4 |
 | `jvm.monitor-enter`/`exit` | B5 |
 | `jvm.call-site` | B6 |
+
+What the lowering takes from the unit is its operations alone: the locals are the slots its `place.get` and `place.set` name (never
+`max_locals`), the stack its blocks' arguments (never `max_stack` or the frames), a range's handlers its prompts' nesting and successors
+(never `:rows`), so that a unit edited by hand means what its operations say (A4's review, H1 to H3).
 
 ### 49.2 What is refused by name
 
@@ -26631,8 +26635,8 @@ call site's shape B6 does not take: a lambda's implementation of another kind, a
 
 `bin/core-kernel jvm-eval [--classes DIR] [--programs P,...] [--skip-judges R:P,...]`: the programs are test/bytecode's four (Hello, T2,
 Plain49, J; test/bytecode/check.ae's entries), whose results are the JDK's (test/bytecode/expected.edn), and the fixtures of
-test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees), whose results the JVMS
-states (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
+test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees, `uninit`: an object of
+the world uninitialized across a branch), whose results the JVMS states (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
 one; each judge's line says whether it agrees, and a judge's own failure is named, not counted.
@@ -26648,7 +26652,10 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 
 ### 49.4 The judges on stage 0
 
-On the tools' host (stage 0) b2j's route refuses T2 (`No matching method permits` of its `GoHost`: Expr is sealed) and the JVM crop's runner
+On the tools' host (stage 0) b2j's route refuses T2 (`No matching method permits` of its `GoHost`: T2's Expr is sealed, and the
+checked-out `arbace.classes.interp`, evaluated from source, records its permitted subclasses by `GoHost.permits`, which came with
+3fc09232b8 after the seed: stage 0's compiled `Compiler$CFGo$GoHost` has `outer` and not `permits`; the host's skew, neither b2j's
+nor its use's) and the JVM crop's runner
 exhausts its memory on T2 (a 2.5 GB array of a `NoSuchMethodException`'s trace snapshot in `BytecodeCode.resolveMethod`): the judge skips the
 runner on t2 (`--skip-judges jvm:t2`) and names b2j's refusal. Both are the judges' own, not the core's; the core gives the JDK's result.
 
@@ -26682,3 +26689,17 @@ runner on t2 (`--skip-judges jvm:t2`) and names b2j's refusal. Both are the judg
   class (Color$1: ACC_ENUM, its super the enum) is declared a class. Recommendation: (a).
 - **CRS23-A10-B8: the judges.** (a) The core's result against the expected one, each judge's beside it, in processes of their own
   (**built**); (b) the core against the judges alone. On stage 0 both judges fail on T2 (§49.4). Recommendation: (a).
+
+### 49.6 The frozen jar: lowered, and called
+
+Two measures over the frozen jar (arbace-for-java-26-v4.jar, test/oracle/frozen-jar.sha256's; 5,781 class files), neither in the gate:
+
+- **Lowered** (`bin/core-kernel jvm-eval --jar-lower JAR SHARD N OUT`): each class file of the shard through §43 and this lowering,
+  nothing evaluated, every method lowered or refused, the refusals counted by reason (a refusal's message without its names and
+  numbers). The shards in turn, a process each. The counts order the families still refused.
+- **Called** (`--jar-calls JAR`): test/core/kernel/jvm_eval/jar-calls.edn's static methods of plain arguments and results
+  (Murmur3's, Util's, Numbers', asm Type's), each at a corner, called on the core: the listed classes with their nested ones renamed
+  `a10/NAME` (beside the executable's own classes of those names), lowered, loaded and called by reflection, one line a case. The
+  same cases as a Java program (`--jar-calls-java OUT`, JarCalls.java) run by the JVM with the jar give the answers; committed as
+  jar-calls-jvm.txt there, the run is judged line for line against them. A count of lowered methods says nothing of their meaning;
+  this does.

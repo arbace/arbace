@@ -32,7 +32,10 @@
   -main unit ROOT FILE.class         the lowered unit's text
   -main classes ROOT DIR PROGRAM OUT a program's class files written to OUT (a fixture's assembled)
   -main control ROOT DIR NAME        a control's run (§49.3): its result line
-  -main judge ROOT FILE...           the result lines of FILEs judged (§49.3); exit 1 on a failure"
+  -main judge ROOT FILE...           the result lines of FILEs judged (§49.3); exit 1 on a failure
+  -main jar-lower ROOT JAR SHARD N OUT  the jar's classes of index SHARD modulo N lowered, nothing evaluated: the counts to OUT
+  -main jar-calls ROOT JAR           test/core/kernel/jvm_eval/jar-calls.edn's cases on the core (the jar's classes renamed a10/...)
+  -main jar-calls-java ROOT OUT      the same cases as a Java program (OUT, JarCalls.java) for the JVM"
   (:require [arbace.kernel :as k]
             [arbace.kernel.jvm :as kj]
             [arbace.kernel.java :as j]
@@ -41,6 +44,7 @@
             [arbace.classes.interp :as interp]
             [arbace.repr.jvm :as jvm]
             [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.symbolic :as sym]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* false)
@@ -51,6 +55,8 @@
   (monitor-exit skipped on the exceptional edge: in a handler's block)."
   (System/getenv "ARBACE_CORE_CONTROL"))
 (defn- ctl? [c] (= control c))
+
+(defn- subs* [^String x a b] (subs x (min a (count x)) (min b (count x))))
 
 (defn- refuse [fam & msg] (throw (ex-info (apply str msg) {:core/jvm-eval fam})))
 
@@ -589,11 +595,12 @@
     (lower-term! (last ops))))
 
 (defn- wrap!
-  "The prompts of chain (outermost first) around f: each catches by its rows, in order, else throws on."
+  "The prompts of chain (outermost first) around f: each catches by its successors with their classes (:catch), in order, else
+  throws on to the next prompt out. The order between prompts is their nesting; :rows is never read (§43's review, H2)."
   [chain f]
   (if (empty? chain)
     (f)
-    (let [{:keys [rows catch succ]} (first chain) e (fresh)]
+    (let [{:keys [catch succ]} (first chain) e (fresh)]
       (emit 'dc.prompt [] :attrs {:tag "jvm"}
             :regions [(region [] #(wrap! (rest chain) f))
                       (region [e] (fn []
@@ -617,7 +624,7 @@
                 (let [a (attrs-of o) [inner] (regions-of o)
                       [ib & ibs] (rest inner)
                       jump (last (k/block-ops ib))
-                      p {:rows (:rows a) :catch (:catch a) :succ (succ-of o)}
+                      p {:catch (:catch a) :succ (succ-of o)}
                       ;; the prompt's block: its arguments the first block's, which jumps on
                       renamed (let [m (zipmap (map first (nth ib 2)) (map first args))]
                                 (apply list (concat ['op [] 'cf.br (mapv #(get m % %) (operands jump))] (drop 4 jump))))]
@@ -632,7 +639,7 @@
 
 (defn- lower-method
   "A method's region of the unit as corejrt's: its block arguments the receiver and the parameters (in their boxes)."
-  [rg {:keys [desc flags max-locals class]} cx]
+  [rg {:keys [desc flags]} cx]
   (let [[head & blocks] (flatten-blocks rg [])
         named (vec blocks)
         pcs (into {} (map-indexed (fn [i b] [(:name b) i])) named)
@@ -653,7 +660,12 @@
         label (symbol (str "L" (vswap! *n* inc)))]
     (region pargs
             (fn []
-              (let [locals (vec (repeatedly (max (long (or max-locals 0)) 1) #(emit 'place.local [])))
+              ;; the locals the operations name (never max_locals, which an edit can leave stale: §43's review, H3)
+              (let [nlocals (inc (reduce max 0 (for [x (tree-seq coll? seq rg)
+                                                     :when (and (seq? x) (= 'op (first x)))
+                                                     :let [l (:local (attrs-of x))] :when l]
+                                                 (long l))))
+                    locals (vec (repeatedly nlocals #(emit 'place.local [])))
                     mon (when mon? (emit 'place.local [(iconst 0)]))
                     pc (fresh) stack (vec (repeatedly nstack fresh))]
                 (binding [*m* (merge cx {:pcs pcs :nstack nstack :locals locals :mon mon :ret ret :news news
@@ -700,6 +712,19 @@
                            :string x
                            (refuse :const "a ConstantValue " (pr-str cv))))))))
 
+(defonce reasons (atom {}))
+
+(defn- reason-of
+  "A refusal's message without its particulars (names, numbers, descriptors): its reason, for the counts."
+  [^String why]
+  (-> why
+      (str/replace #"^core\.jvm-eval refused [^:]*: " "")
+      (str/replace #"\"[^\"]*\"" "\"…\"")
+      (str/replace #"%[0-9]+" "%N")
+      (str/replace #"\b[0-9]+\b" "N")
+      (str/replace #"\[[^\]]*\]" "[…]")
+      (subs* 0 120)))
+
 (defn lower-unit
   "Unit u (k/read-unit's, of arbace.kernel.jvm's lower-class) as a unit corejrt loads: {:text T :refused [[KEY WHY] ...]};
   crop the names (dotted) of the program's classes. A method arbace.kernel.jvm kept as repr/jvm's forms, or a native one, is
@@ -714,13 +739,13 @@
         lambdas (atom []) decls (atom []) refused (volatile! [])
         key-of (fn [m] (str (:name m) (if (= "<init>" (:name m)) (enum-desc cn (:desc m)) (:desc m))))
         nargs (fn [m] (+ (if (pos? (bit-and (long (:flags m)) 8)) 0 1) (count (first (parse-desc (:desc m))))))
-        refuse! (fn [m fam why] (count! fam :refused) (vswap! refused conj [(key-of m) why]) (refused-region (nargs m) why))]
+        refuse! (fn [m fam why] (count! fam :refused) (count! "method" :refused) (swap! reasons update (str (name fam) ": " (reason-of why)) (fnil inc 0)) (vswap! refused conj [(key-of m) why]) (refused-region (nargs m) why))]
     (binding [*n* (volatile! 0)]
       (let [regions (mapv (fn [[_ key] rg]
                             (let [m (get ms key)
                                   cx {:class cn :crop crop :bsms bsms :lambdas lambdas :lambda-decls decls}
-                                  minfo (assoc m :max-locals (get-in m [:code :max-locals]))]
-                              (try (lower-method rg minfo cx)
+                                  minfo m]
+                              (try (let [r (lower-method rg minfo cx)] (count! "method" :lowered) r)
                                    (catch arbace.lang.ExceptionInfo e
                                      (if-let [fam (:core/jvm-eval (ex-data e))]
                                        (refuse! m fam (str "core.jvm-eval refused " (name fam) ": " (.getMessage e)))
@@ -765,7 +790,8 @@
    "plain49" {:classes ["Plain49"] :entry ["Plain" "run" [Integer/TYPE] [(int 4)]]}
    "jsr" {:classes ["J"] :entry ["J" "f" [Integer/TYPE] [(int 5)]]}
    "mon" {:fixture "mon.ae" :entry ["Mon" "run" [] []]}
-   "locals" {:fixture "mon.ae" :entry ["Mon" "locals" [] []]}})
+   "locals" {:fixture "mon.ae" :entry ["Mon" "locals" [] []]}
+   "uninit" {:fixture "mon.ae" :entry ["Mon" "uninit" [Integer/TYPE] [(int 1)]]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -806,11 +832,13 @@
     (jk/republish! (:ks (j/load-units! (mapv :text us) resolver)))
     {:units (mapv :text us) :refused (vec (mapcat :refused us))}))
 
+(defonce ^:private loaded (atom #{}))
+
 (defn run-core
-  "Program p's result on the core."
+  "Program p's result on the core: its classes loaded once (a fixture's programs share theirs)."
   [root dir p]
-  (let [bs (program-bytes root dir p)
-        _ (load-classes! root bs)
+  (let [src (or (:fixture (programs p)) p)
+        _ (when-not (@loaded src) (load-classes! root (program-bytes root dir p)) (swap! loaded conj src))
         [cn mn ps args] (:entry (programs p))]
     (invoke (Class/forName cn) mn ps args)))
 
@@ -844,6 +872,173 @@
         _ (doseq [[_ c] cs] (call "link" (call "ofClass" c)))
         [cn mn ps args] (:entry (programs p))]
     (invoke (cs cn) mn ps args)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a jar's classes lowered, nothing evaluated: every method lowered or refused, by reason (the frozen jar's measure)
+
+(defn jar-lower
+  "The class files of jar whose index (in the entries' order of names) is SHARD modulo N lowered by class-unit: {:classes C
+  :a4-refused {REASON N} :counts {[FAMILY :lowered|:refused] N} :reasons {REASON N}}."
+  [^String jar shard n]
+  (let [z (java.util.zip.ZipFile. jar)
+        names (sort (for [^java.util.zip.ZipEntry e (enumeration-seq (.entries z)) :let [nm (.getName e)] :when (str/ends-with? nm ".class")] nm))
+        mine (keep-indexed (fn [i nm] (when (= (long shard) (mod i (long n))) nm)) names)
+        crop (set (map #(cname (subs % 0 (- (count %) 6))) names))
+        a4 (atom {}) done (atom 0)]
+    (doseq [nm mine]
+      (let [b (with-open [in (.getInputStream z (.getEntry z nm))] (.readAllBytes in))]
+        (try (class-unit b crop)
+             (swap! done inc)
+             (catch Throwable e
+               (let [d (ex-data e)
+                     k (cond (:core/jvm d) (str "a4 " (name (:core/jvm d)) ": " (reason-of (str (.getMessage e))))
+                             (:core/jvm-eval d) (str "class " (name (:core/jvm-eval d)) ": " (reason-of (str (.getMessage e))))
+                             :else (str "crash " (.getName (class e)) ": " (reason-of (str (.getMessage e)))))]
+                 (swap! a4 update k (fnil inc 0)))))))
+    (.close z)
+    {:classes (count mine) :lowered-classes @done :class-refused @a4 :counts @counts :reasons @reasons}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the frozen jar's static methods of plain values called on the core (test/core/kernel/jvm_eval/jar-calls.edn), the JVM's
+;; answers asked of the main host (the same cases as a Java program, jar-calls-java): the meaning, not the count
+
+(def jar-calls-file "test/core/kernel/jvm_eval/jar-calls.edn")
+(def ^:private rename-prefix "a10/")
+
+(defn- renamed
+  "Class file b with each class of names (internal) renamed a10/NAME wherever it names one (a class entry, a descriptor):
+  the jar's classes beside the executable's own of the same names. Assembled without the producer's choices."
+  ^bytes [^bytes b names]
+  (let [ns (set names)
+        f (fn f [x]
+            (cond (string? x) (if (ns x)
+                                (str rename-prefix x)
+                                (reduce (fn [^String s n] (.replace s (str "L" n ";") (str "L" rename-prefix n ";"))) x
+                                        (sort-by count > names)))
+                  (vector? x) (mapv f x)
+                  (map? x) (into {} (map (fn [[a v]] [a (f v)])) x)
+                  (seq? x) (apply list (map f x))
+                  :else x))]
+    (jvm/assemble (sym/bare (f (jvm/symbolic (full/decode b)))))))
+
+(def ^:private arg-class
+  {"I" Integer/TYPE "J" Long/TYPE "D" Double/TYPE "F" Float/TYPE "Z" Boolean/TYPE "C" Character/TYPE "B" Byte/TYPE "S" Short/TYPE
+   "Ljava/lang/String;" String "[I" (class (int-array 0)) "[J" (class (long-array 0)) "[D" (class (double-array 0))
+   "[F" (class (float-array 0)) "[Z" (class (boolean-array 0)) "[C" (class (char-array 0)) "[B" (class (byte-array 0))
+   "[S" (class (short-array 0))})
+
+(defn- num-of [x]
+  (if (string? x)
+    (case x "NaN" Double/NaN "Inf" Double/POSITIVE_INFINITY "-Inf" Double/NEGATIVE_INFINITY (Double/parseDouble x))
+    (double x)))
+
+(defn- arg-value
+  "A case's argument of type t as the value reflection passes."
+  [t v]
+  (case t
+    "I" (int v) "J" (long v) "D" (num-of v) "F" (float (num-of v)) "Z" (boolean v) "C" (char v) "B" (byte v) "S" (short v)
+    "Ljava/lang/String;" v
+    "[I" (int-array v) "[J" (long-array v) "[D" (double-array (map num-of v)) "[F" (float-array (map num-of v))
+    "[Z" (boolean-array v) "[C" (char-array (map char v)) "[B" (byte-array v) "[S" (short-array v)))
+
+(defn- show
+  "A result as both sides print it: a char its code, an array its elements', else String.valueOf's."
+  [x]
+  (cond (nil? x) "null"
+        (instance? Character x) (str (int (.charValue ^Character x)))
+        (.isArray (class x)) (str "[" (str/join ", " (map show (seq x))) "]")
+        :else (String/valueOf x)))
+
+(defn jar-calls
+  "The cases of jar-calls.edn called on the core: their lines, N CLASS.NAME DESC => RESULT (or throws CLASS: MESSAGE)."
+  [root ^String jar]
+  (let [{listed :classes cases :cases} (first (k/read-forms (slurp (str root "/" jar-calls-file))))
+        z (java.util.zip.ZipFile. jar)
+        ;; each listed class with its nested classes (C$...), all renamed together
+        classes (vec (sort (for [^java.util.zip.ZipEntry e (enumeration-seq (.entries z))
+                                 :let [nm (.getName e)]
+                                 :when (str/ends-with? nm ".class")
+                                 :let [n (subs nm 0 (- (count nm) 6))]
+                                 :when (some #(or (= n %) (str/starts-with? n (str % "$"))) listed)]
+                             n)))
+        bs (mapv (fn [n] [(str rename-prefix n)
+                          (renamed (with-open [in (.getInputStream z (.getEntry z (str n ".class")))] (.readAllBytes in)) classes)])
+                 classes)]
+    (.close z)
+    (load-classes! root bs)
+    (vec (map-indexed
+           (fn [i [c m d args]]
+             (let [[ps _] (parse-desc d)
+                   r (try (let [^Class k (Class/forName (cname (str rename-prefix c)))
+                                mm (.getDeclaredMethod k m (into-array Class (map arg-class ps)))]
+                            (.setAccessible mm true)
+                            (show (.invoke mm nil (object-array (map arg-value ps args)))))
+                          (catch java.lang.reflect.InvocationTargetException e
+                            (let [x (.getCause e)] (str "throws " (.getName (class x)) ": " (.getMessage x))))
+                          (catch Throwable x (str "fails " (.getName (class x)) ": " (.getMessage x)
+                                                  (when-let [c (.getCause x)] (str " (cause " (.getName (class c)) ": " (.getMessage c) ")")))))]
+               (str i " " c "." m " " d " => " r)))
+           cases))))
+
+(defn- java-lit
+  "A case's argument of type t as a Java expression."
+  [t v]
+  (let [d (fn [x] (if (string? x)
+                    (case x "NaN" "Double.NaN" "Inf" "Double.POSITIVE_INFINITY" "-Inf" "Double.NEGATIVE_INFINITY" (str x "d"))
+                    (str (double x) "d")))
+        f (fn [x] (str "(float) " (d x)))]
+    (case t
+      "I" (str "(int) " v "L") "J" (str v "L") "D" (d v) "F" (f v) "Z" (str v) "C" (str "(char) " v) "B" (str "(byte) " v)
+      "S" (str "(short) " v) "Ljava/lang/String;" (pr-str v)
+      "[I" (str "new int[] {" (str/join ", " v) "}") "[J" (str "new long[] {" (str/join ", " (map #(str % "L") v)) "}")
+      "[D" (str "new double[] {" (str/join ", " (map d v)) "}") "[F" (str "new float[] {" (str/join ", " (map f v)) "}")
+      "[Z" (str "new boolean[] {" (str/join ", " v) "}") "[C" (str "new char[] {" (str/join ", " (map #(str "(char) " %) v)) "}")
+      "[B" (str "new byte[] {" (str/join ", " (map #(str "(byte) " %) v)) "}")
+      "[S" (str "new short[] {" (str/join ", " (map #(str "(short) " %) v)) "}"))))
+
+(def ^:private java-class
+  {"I" "int.class" "J" "long.class" "D" "double.class" "F" "float.class" "Z" "boolean.class" "C" "char.class" "B" "byte.class"
+   "S" "short.class" "Ljava/lang/String;" "String.class" "[I" "int[].class" "[J" "long[].class" "[D" "double[].class"
+   "[F" "float[].class" "[Z" "boolean[].class" "[C" "char[].class" "[B" "byte[].class" "[S" "short[].class"})
+
+(defn jar-calls-java
+  "The cases of jar-calls.edn as a Java program, JarCalls.java, printing the same lines on the JVM with the frozen jar on its
+  class path."
+  [root]
+  (let [{:keys [cases]} (first (k/read-forms (slurp (str root "/" jar-calls-file))))]
+    (str "// Written by arbace.kernel.jvmeval jar-calls-java from " jar-calls-file " (CRS23 A10, SPEC.md §49).\n"
+         "// Run with the frozen jar: javac JarCalls.java && java -cp FROZEN.jar:. JarCalls\n"
+         "import java.lang.reflect.*;\n"
+         "public class JarCalls {\n"
+         "  static String show(Object x) {\n"
+         "    if (x == null) return \"null\";\n"
+         "    if (x instanceof Character) return String.valueOf((int) (Character) x);\n"
+         "    if (x.getClass().isArray()) {\n"
+         "      int n = Array.getLength(x); StringBuilder sb = new StringBuilder(\"[\");\n"
+         "      for (int i = 0; i < n; i++) { if (i > 0) sb.append(\", \"); sb.append(show(Array.get(x, i))); }\n"
+         "      return sb.append(\"]\").toString();\n"
+         "    }\n"
+         "    return String.valueOf(x);\n"
+         "  }\n"
+         "  static void call(int i, String c, String m, String d, Class<?>[] ps, Object... as) {\n"
+         "    String r;\n"
+         "    try {\n"
+         "      Method mm = Class.forName(c.replace('/', '.')).getDeclaredMethod(m, ps);\n"
+         "      mm.setAccessible(true);\n"
+         "      r = show(mm.invoke(null, as));\n"
+         "    } catch (InvocationTargetException e) {\n"
+         "      Throwable x = e.getCause(); r = \"throws \" + x.getClass().getName() + \": \" + x.getMessage();\n"
+         "    } catch (Throwable x) { r = \"fails \" + x.getClass().getName() + \": \" + x.getMessage(); }\n"
+         "    System.out.println(i + \" \" + c + \".\" + m + \" \" + d + \" => \" + r);\n"
+         "  }\n"
+         "  public static void main(String[] a) {\n"
+         (apply str (map-indexed (fn [i [c m d args]]
+                                   (let [[ps _] (parse-desc d)]
+                                     (str "    call(" i ", " (pr-str c) ", " (pr-str m) ", " (pr-str d) ", new Class<?>[] {"
+                                          (str/join ", " (map java-class ps)) "}"
+                                          (apply str (map (fn [p v] (str ", " (java-lit p v))) ps args)) ");\n")))
+                                 cases))
+         "  }\n}\n")))
 
 (defn count-line []
   (let [fams (sort (distinct (map first (keys @counts))))]
@@ -897,6 +1092,14 @@
             (when (= route "core") (println (count-line)))
             (flush)
             (System/exit 0))
+    "jar-calls" (do (doseq [l (jar-calls root (first args))] (println l)) (flush) (System/exit 0))
+    "jar-calls-java" (do (spit (first args) (jar-calls-java root)) (println (str "wrote " (first args))))
+    "jar-lower" (let [[jar shard n out] args
+                      r (jar-lower jar (Long/parseLong shard) (Long/parseLong n))]
+                  (spit out (pr-str r))
+                  (println (str "jar-lower " shard "/" n ": " (:classes r) " classes, " (:lowered-classes r) " lowered whole; methods "
+                                (get-in r [:counts ["method" :lowered]] 0) " lowered, " (get-in r [:counts ["method" :refused]] 0) " refused"))
+                  (flush))
     "control" (let [[dir c] args
                     p (first (controls c))
                     r (try (run-core root dir p) (catch Throwable e (str "error: " e)))]
