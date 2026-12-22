@@ -1,0 +1,95 @@
+(ns arbace.kernel.asm.run
+  "A linked executable of an assembly crop run on the core (CRS23 A5's judge; doc/core/SPEC.md §44.7): its code lowered by the meaning
+  table (arbace.kernel.asm.flat), its sections put at their addresses, a stack, its entry called. System calls are no part of a
+  table's meaning (D4): a judge's hook hands the few these programs make to ci's Linux and refuses the others by number."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.asm :as asm]
+            [arbace.kernel.asm.flat :as flat]
+            [arbace.kernel.asm.meaning :as m]
+            [arbace.kernel.c :as c]
+            [arbace.asm.elf :as elf]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def machines
+  "What the harness knows of an instruction set's Linux: its system call's record, the registers of the number, the arguments and the result,
+  the stack pointer, and its numbers for the calls passed on, to x86-64's, which ci's Linux takes."
+  '{:asm-riscv64 {:record "ECALL" :number X17 :args [X10 X11 X12 X13 X14 X15] :result X10 :stack X2
+                  :calls {;; close lseek read write writev mprotect
+                          57 3, 62 8, 63 0, 64 1, 66 20, 226 10
+                          ;; exit exit_group set_tid_address kill getpid gettid munmap brk mmap
+                          93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9}}})
+
+(def ^:private page 4096)
+(defn- eff [n] (list 'x (list 'ei n)))
+(defn- ld [a] (list 'ld "u64" a))
+(defn- st [a n] (eff (list 'st "u64" a n)))
+(defn- call [f & ns] (list 'call (list 'fnref f) (mapv #(list 'ai %) ns)))
+
+(defn commands
+  "The ELF executable O (arbace.asm.elf/read-object's) of crop CROP as a node program: {:commands :records ...} (flat/program's)."
+  [crop o table]
+  (let [isa (asm/isa-of crop) {:keys [record number args result stack calls]} (machines crop)
+        t (m/table table)
+        u (asm/lower crop (asm/sections o))
+        entry (:entry (:header o))
+        p (flat/program isa t u [entry] :hooks {record {:host "ecall" :reads (vec (cons number args)) :writes [result]}})
+        n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
+        cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
+        loaded (filter #(and (pos? (bit-and 2 (long (:flags %)))) (pos? (long (:size %)))) (:sections o))
+        statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(pos? (count (:data %))) loaded))
+        ;; the pages the sections stand on, in runs
+        pages (sort (distinct (mapcat (fn [s] (range (quot (long (:addr s)) page) (inc (quot (+ (long (:addr s)) (long (:size s)) -1) page)))) loaded)))
+        runs (reduce (fn [rs q] (if (= q (some-> (peek rs) second inc)) (conj (pop rs) [(first (peek rs)) q]) (conj rs [q q]))) [] pages)
+        stack-size 1048576]
+    (assoc p :commands
+           ;; ci takes a static and a function by its number, declared before its use and in order
+           (vec (sort-by (fn [[h n]] (case h (static data) [0 n] fn [1 n] [2 0])) (concat
+                 (:commands p)
+                 (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (map #(bit-and 0xff (long %)) (:data s))))]) statics)
+                 [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
+                  ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
+                  (list 'code (get (:fn p) "ecall") 2 0 0 0 0 []
+                        (list 'do (vec (concat
+                                        [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
+                                        (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a)) (list 'do [(eff (list 'is 1 (list 'i b)))])))
+                                        [(st (cell :resv-size) '(i 0))
+                                         ;; a number no Linux has
+                                         (list 'when '(cmp "ge" "u64" (il 0) (i 1024)) (list 'do [(st (cell result) '(i -38)) '(ret)]))
+                                         (list 'when '(cmp "lt" "i64" (il 1) (i 0)) (list 'do [(eff '(trap "a system call this judge does not pass on"))]))
+                                         (st (cell result) (apply call sys '(il 1) (map #(ld (cell %)) args)))]))))
+                  (list 'code main 1 0 0 0 0 []
+                        (list 'do (vec (concat
+                                        (for [[a b] runs]
+                                          (eff (call sys '(i 9) (list 'i (* page (long a))) (list 'i (* page (inc (- (long b) (long a))))) '(i 3) '(i 50) '(i -1) '(i 0))))
+                                        (for [[i s] statics] (eff (list 'copy (list 'i (:addr s)) (list 'g i) (count (:data s)))))
+                                        ;; argc, argv, envp and the auxiliary vector all 0
+                                        [(eff (list 'is 0 (call sys '(i 9) '(i 0) (list 'i stack-size) '(i 3) '(i 34) '(i -1) '(i 0))))
+                                         (st (cell stack) (list 'adds '(il 0) (list 'i (- stack-size 4096)) 1))
+                                         (list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
+                                         (eff '(trap "the program's entry came back"))]))))
+                  (list 'entry main)]))))))
+
+(defn- lowered "FILE's unit's text, or {:refused CLASS :why MESSAGE}; the records it met added to the atom SEEN." [crop table ^String file seen]
+  (try
+    (let [nm (.getName (java.io.File. file)) {:keys [commands records]} (commands crop (elf/read-file file) table)]
+      (swap! seen into records)
+      (k/print-unit (c/raise commands (str nm ".nodes") {:crop :c :nodes nm})))
+    (catch arbace.lang.ExceptionInfo e (if-let [c (:asm/class (ex-data e))] {:refused c :why (.getMessage e)} (throw e)))))
+
+(defn -main
+  "units ROOT CROP LIST OUT [MUTANT]: each executable of LIST (NAME<tab>FILE) lowered to OUT/NAME.core, a line a program in OUT/units.tsv: NAME,
+  lowered or refused, the class, why; OUT/records.txt, the table's records with whether a lowered program has them."
+  [& [verb root crop lst out mutant]]
+  (when-not (= verb "units") (println "usage: arbace.kernel.asm.run units ROOT CROP LIST OUT [MUTANT]") (System/exit 2))
+  (let [isa (asm/isa-of (keyword crop)) form (read-string (slurp (str root "/test/core/mach/" (:arch-dir isa) ".edn"))) seen (atom #{})
+        rows (vec (for [l (str/split-lines (slurp lst)) :when (seq l) :let [[n f] (str/split l #"\t")]]
+                    (let [r (binding [flat/*mutant* (when (and mutant (not (str/starts-with? mutant "row:"))) (keyword mutant))]
+                              (lowered (keyword crop) form f seen))]
+                      (if (map? r)
+                        (str/join "\t" [n "refused" (name (:refused r)) (:why r)])
+                        (do (spit (str out "/" n ".core") r) (str/join "\t" [n "lowered" "-" "-"]))))))]
+    (spit (str out "/units.tsv") (str (str/join "\n" rows) "\n"))
+    (spit (str out "/records.txt") (str (str/join "\n" (for [r (sort (keys (:rows (m/table form))))] (str r "\t" (if (@seen r) "met" "not met")))) "\n"))
+    (shutdown-agents)))

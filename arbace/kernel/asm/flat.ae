@@ -1,0 +1,454 @@
+(ns arbace.kernel.asm.flat
+  "Machine code on the flat dialect (CRS23 A5; doc/core/SPEC.md §44.6): a unit of the machine dialect (arbace.kernel.asm) lowered by its
+  instruction set's meaning table (arbace.kernel.asm.meaning) to ci's node program, which arbace.kernel.c raises. Nothing here knows an
+  instruction set.
+
+  A function is what its entry reaches. The machine's cells are slots of its frame (a u128 cell, 16 bytes of it); between functions they
+  are in one static, the state: a caller stores what its callee may read and takes back what it may have written, both worked out over
+  the whole program, so no calling convention is taken for granted. A cell written and never read again is not written."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.asm.meaning :as m]
+            [arbace.set :as set]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def refuse m/refuse)
+(def ^:dynamic *mutant* "A deliberate fault of the lowering (the controls'), a keyword, or nil." nil)
+(defn- hex [a] (format "0x%x" (long a)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the unit's instructions by address
+
+(defn- op-seq "[BLOCK OPERATION] of each operation of a function, in order." [f]
+  (for [r (:regions (k/op-opts f)) b (rest r) o (k/block-ops b)] [(second b) o]))
+
+(defn code-of
+  "A machine unit's code: {:insns {ADDRESS {:insn :ops :mods :next :to}} :names {ADDRESS NAME} :functions #{ADDRESS}}; :to the address of the
+  operand :target, :names those of every symbol."
+  [isa u]
+  (let [arch (:arch (:source (:header u)))
+        opts k/op-opts
+        at (fn [o] (second (:loc (opts o))))
+        fs (filter #(= 'core.func (k/op-name %)) (:forms u))
+        all (for [f fs [b o] (op-seq f)] [f b o])
+        located (filter #(at (nth % 2)) all)
+        starts (reduce (fn [m [f _ o]] (let [i (:index (:attrs (opts f)))] (if (m i) m (assoc m i (at o))))) {} located)
+        blocks (reduce (fn [m [f b o]] (let [i [(:id (opts f)) b]] (if (m i) m (assoc m i (at o))))) {} located)
+        places (mapv #(at (nth % 2)) located)
+        after (zipmap places (rest places))
+        before (let [m (java.util.IdentityHashMap.)]
+                 (doseq [[[f b o] [f' b' o']] (map vector located (rest located))]
+                   (when (and (= b b') (identical? f f') (= 'mach.insn (k/op-name o))) (.put m o' (at o))))
+                 (fn [o] (.get m o)))
+        size (fn [{:keys [insn ops enc]}] (count ((:encode isa) arch insn (mapv #(if (= :target %) 0 %) ops) enc)))
+        names (first (reduce (fn [[m pending] [_ _ o]]
+                               (let [{:keys [attrs]} (opts o)]
+                                 (cond (and (:marks isa) (re-find #"^\$[dx]" (str (:symbol attrs)))) [m pending] ; a mapping symbol names nothing
+                                       (:symbol attrs) [m (conj pending [(:symbol attrs) (:at attrs 0)])]
+                                       (at o) [(reduce (fn [m [n d]] (let [a (+ (long (at o)) (long d)) old (m a)] (if (and old (not (str/starts-with? old ".L"))) m (assoc m a n)))) m pending) []]
+                                       :else [m pending])))
+                             [{} []] all))]
+    {:functions (set (for [f fs :let [a (:attrs (opts f))] :when (not (:anonymous a))] (starts (:index a))))
+     :names (into names (for [f fs :let [a (:attrs (opts f))] :when (:sym_name a)] [(starts (:index a)) (:sym_name a)]))
+     :insns (into (sorted-map)
+                  (for [[f _ o] located :when (= 'mach.insn (k/op-name o))
+                        :let [{:keys [attrs succ]} (opts o) a (long (at o)) t (:to attrs) n (after a)]]
+                    (do (when (:relocs attrs) (refuse :reloc (:insn attrs) " at " (hex a) " has a relocation: link the object first"))
+                        [a {:insn (:insn attrs) :ops (:ops attrs) :mods (:mods attrs)
+                            :to (when (some #{:target} (:ops attrs))
+                                  (cond (integer? t) t t (+ (long (starts (second t))) (long (nth t 2))) :else (blocks [(:id (opts f)) (first succ)])))
+                            ;; the place after it: the next item's, or, at a section's end, by its size
+                            :next (if (and n (< a (long n) (+ a 16))) n (+ a (long (size attrs))))
+                            ;; the instruction before it in its block, from which alone it is reached
+                            :prev (before o)}])))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; what a statement reads, sets and may do
+
+(def ^:private ^:dynamic *cells* "The table's cells, NAME -> TYPE." nil)
+(defn- flag? [c] (= 'flag (*cells* c)))
+(defn- wide-cell? [c] (= 'u128 (*cells* c)))
+(defn- reads "The cells an expression reads, or a statement but for the places it sets." [x]
+  (cond (symbol? x) (if (contains? *cells* x) #{x} #{})
+        (seq? x) (case (first x)
+                   set (reads (nth x 2))
+                   put (reads (nth x 4))
+                   undef #{}
+                   (reduce into #{} (map reads (rest x))))
+        :else #{}))
+(defn- sets "The cells a statement may set, or a part of." [x]
+  (case (first x) (set put) #{(second x)} (when while) (reduce into #{} (map sets (nnext x))) #{}))
+(defn- tree [x] (tree-seq seq? seq x))
+(defn- temps [x] (set (filter #(and (seq? %) (= 'tmp (first %))) (tree x))))
+(def ^:private effects '#{ld atomic-load rmw cas reserve-load reserve-store})
+(defn- pure? [e] (not-any? #(and (seq? %) (effects (first %))) (tree e)))
+
+(defn- prune
+  "The statements SS without the sets of cells not in OUT and the names nothing reads; LIVE the temporaries read after them. [SS LIVE]."
+  [ss out live]
+  (reduce
+   (fn [[acc live] s]
+     (let [keep-it (fn [s] [(cons s acc) (into live (temps s))])
+           drop-it (fn [e] (if (pure? e) [acc live] (keep-it (list 'do e))))]
+       (case (first s)
+         let (let [[_ t e] s] (if (live t) [(cons s acc) (into (disj live t) (temps e))] (drop-it e)))
+         (set put) (if (out (second s)) (keep-it s) (drop-it (last s)))
+         undef (let [cs (filter out (rest s))] (if (seq cs) [(cons (list* 'undef cs) acc) live] [acc live]))
+         do (drop-it (second s))
+         when (let [[_ c & b] s [b' l'] (prune b out live)]
+                (if (seq b') [(cons (list* 'when c b') acc) (into (into live l') (temps c))] (drop-it c)))
+         while (let [[_ c & b] s inner (into live (temps s)) [b' _] (prune b out inner)] [(cons (list* 'while c b') acc) inner])
+         (keep-it s))))
+   [() live] (reverse ss)))
+
+(defn- overwritten
+  "The cells a part of SS reads after an earlier one has set them: such a read is of the value before the instruction, kept apart."
+  [ss]
+  (letfn [(go [[need done] s]
+            (let [done (if (= 'while (first s)) (into done (sets s)) done)]
+              (if ('#{when while} (first s))
+                (reduce go [(into need (set/intersection done (reads (second s)))) done] (nnext s))
+                [(into need (set/intersection done (reads s))) (into done (sets s))])))]
+    (first (reduce go [#{} #{}] ss))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the program: functions, and what each reads of its caller's and writes
+
+(defn- decoded
+  "The instructions with their statements, made when asked for: (fn [ADDRESS] {:ss STATEMENTS :end TRANSFER :next N :insn ...}). HOOKS: records
+  whose statement is the harness's, INSN -> {:host NAME :reads [CELL ...] :writes [CELL ...]}. A cell the instruction before sets to a
+  number is that number (an address made in two steps, and so a call through a register that is a direct one), but at an ENTERED
+  address, which is reached from elsewhere too."
+  [t hooks insns entered]
+  (memoize
+   (fn [a]
+     (let [{:keys [insn ops mods next to prev] :as x} (get insns a) h (get hooks insn)
+           instance (fn [a {:keys [insn ops mods next]} known]
+                      (try (m/instance t insn ops mods {:pc a :next next :known known})
+                           (catch arbace.lang.ExceptionInfo e (throw (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e))))))]
+       (cond
+         ;; what stands after a call that does not come back, or is no code: a trap where a machine would run whatever is there
+         (nil? x) {:insn nil :ss [(list 'trap 1 (str "nothing is decoded at " (hex a)))]}
+         h (assoc x :ss [] :end (list 'host h))
+         :else (let [known (when-let [p (and prev (not (entered a)) (get insns prev))]
+                             (when-not (get hooks (:insn p)) (into {} (for [[w c e] (instance prev p nil) :when (and (= 'set w) (integer? e))] [c e]))))
+               ss (instance a x known)
+               e (last ss)
+               e (when ('#{goto br call ret refuse} (first e)) (apply list (map #(if (= :target %) to %) e)))]
+           (when (= 'refuse (first e)) (refuse :meaning insn " at " (hex a) ": " (second e)))
+           (assoc x :ss (vec (if e (butlast ss) ss)) :end e)))))))
+
+(defn- stops? "Whether nothing follows: the instruction traps whatever happens." [{:keys [ss]}]
+  (some #(and (= 'trap (first %)) (= 1 (second %))) ss))
+
+(defn- goes-to "The places in the text an instruction may go to next, a call's own not among them." [{:keys [end next] :as x}]
+  (if (stops? x)
+    []
+    (case (first end)
+      goto (if (integer? (second end)) [(second end)] [])
+      br [(nth end 2) next]
+      ret []
+      [next])))
+
+(defn- elsewhere? "Whether going to A from the function of ENTRY is going to another function." [{:keys [entries]} entry a]
+  (and (entries a) (not= a entry)))
+
+(defn- body-of "The addresses a function's entry reaches, up to other functions' entries." [insn entries entry]
+  (loop [seen (sorted-set) todo [entry]]
+    (if-let [a (peek todo)]
+      (if (seen a)
+        (recur seen (pop todo))
+        (recur (conj seen a) (into (pop todo) (remove #(elsewhere? {:entries entries} entry %) (goes-to (insn a))))))
+      seen)))
+
+(defn- functions
+  "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN}: from the roots, every function called; when a call or a jump goes through a
+  register, one from every symbol of the code besides. ENTRIES: where a jump is a call that does not come back."
+  [insn {:keys [insns names] :as code} roots]
+  (let [step (fn [entries starts]
+               (loop [entries entries bodies {} todo (vec starts)]
+                 (if-let [e (peek todo)]
+                   (if (bodies e)
+                     (recur entries bodies (pop todo))
+                     (let [b (body-of insn entries e)
+                           cs (for [a b :let [x (insn a) t (second (:end x))] :when (and (= 'call (first (:end x))) (integer? t))] t)
+                           js (for [a b n (goes-to (insn a)) :when (elsewhere? {:entries entries} e n)] n)]
+                       (recur (into entries cs) (assoc bodies e b) (into (pop todo) (concat cs js)))))
+                   [entries bodies])))
+        ;; an entry found late cuts the bodies found before it: again, until no more is found
+        settle (fn [starts] (loop [e (into (set (filter insns (:functions code))) roots)] (let [[e' b] (step e starts)] (if (= e e') [e' b] (recur e')))))
+        [es bs] (settle roots)
+        through? (fn [a] (let [[w x] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)))))]
+    (if (some through? (mapcat val bs))
+      (let [[es bs] (settle (into (set roots) (filter insns (keys names))))] {:entries es :bodies bs :indirect true})
+      {:entries es :bodies bs :indirect false})))
+
+(defn- callee
+  "Of an instruction's transfer: [:calls F] or [:tail F], F a function or :any, [:host H], or nil when it stays in the function."
+  [fs entry [w x]]
+  (case w
+    call [:calls (if (integer? x) x :any)]
+    goto (cond (not (integer? x)) [:tail :any] (elsewhere? fs entry x) [:tail x])
+    host [:host x]
+    nil))
+
+(defn- after-tail "The cells wanted when a function goes on as F and does not come back: MINE its own exit's." [sums mine f]
+  (into (set/difference mine (:out (sums f))) (:in (sums f))))
+
+(defn- flow
+  "A function's instructions by the summaries SUMS {F {:in CELLS :out CELLS}}: {ADDRESS {:ss STATEMENTS :in CELLS}}, the statements without the sets
+  nothing reads, :in the cells wanted before it."
+  [insn {:keys [bodies] :as fs} sums entry]
+  (let [mine (:out (sums entry))
+        wanted (fn [in a] (if (elsewhere? fs entry a) (after-tail sums mine a) (get in a #{})))
+        one (fn [in a]
+              (let [{:keys [ss end next] :as x} (insn a) [kind f] (callee fs entry end)
+                    out (cond (stops? x) #{}
+                              (= kind :calls) (into (set/difference (wanted in next) (:out (sums f))) (:in (sums f)))
+                              (= kind :tail) (after-tail sums mine f)
+                              (= kind :host) (into (set/difference (wanted in next) (set (:writes f))) (:reads f))
+                              (= 'ret (first end)) mine
+                              :else (reduce into #{} (map #(wanted in %) (goes-to x))))
+                    [ss' _] (if (= *mutant* :keep-dead) [ss nil] (prune ss out (temps end)))
+                    ;; a part set is the rest kept: the cell is wanted before
+                    parts (for [s ss' y (tree s) :when (and (seq? y) (= 'put (first y)))] (second y))]
+                {:ss ss' :in (reduce into (set/difference out (set (for [s ss' :when (= 'set (first s))] (second s))))
+                                     (list* parts (if (= kind :host) #{} (reads end)) (map reads ss')))}))
+        b (reverse (get bodies entry))]
+    (loop [in {}]
+      (let [[in' r] (reduce (fn [[in r] a] (let [o (one in a)] [(assoc in a (:in o)) (assoc r a o)])) [in {}] b)]
+        (if (= in in') r (recur in'))))))
+
+(defn- summaries
+  "What each function may write, and what it reads of its caller's, over the whole program; :any, a call through a register: all of them.
+  Flags are no function's: a caller's have no value after a call."
+  [insn {:keys [bodies] :as fs}]
+  (let [any (fn [m] (assoc m :any (reduce into #{} (vals m))))
+        calls (into {} (for [[e b] bodies]
+                         [e (set (for [a b :let [x (insn a) c (callee fs e (:end x))]
+                                       f (concat (when (#{:calls :tail} (first c)) [(second c)]) (filter #(elsewhere? fs e %) (goes-to x)))] f))]))
+        own (into {} (for [[e b] bodies]
+                       [e (set (remove flag? (mapcat (fn [a] (let [{:keys [ss end]} (insn a)] (concat (mapcat sets ss) (when (= 'host (first end)) (:writes (second end)))))) b)))]))
+        outs (loop [o (any own)] (let [o' (any (into {} (for [e (keys bodies)] [e (reduce into (o e) (map o (calls e)))])))] (if (= o o') o (recur o'))))]
+    (loop [ins (zipmap (keys outs) (repeat #{}))]
+      (let [sums (into {} (for [[e o] outs] [e {:in (ins e) :out o}]))
+            ins' (into {} (for [e (keys bodies)] [e (set (remove flag? (:in (get (flow insn fs sums e) e))))]))
+            ;; through a register: a cell one of them writes and another leaves is taken back all the same, so it must be there
+            ins' (assoc ins' :any (reduce into #{} (for [[e i] ins'] (if (= *mutant* :any-reads) i (into i (set/difference (:any outs) (outs e)))))))]
+        (if (= ins ins') sums (recur ins'))))))
+
+(defn- defined!
+  "Refuses a function that reads a cell which may have no defined value there: one a row says so of, or a flag from before its entry or a
+  call."
+  [insn {:keys [bodies]} flows entry]
+  (let [flags (set (filter flag? (keys *cells*)))
+        after (fn after [u ss]
+                (reduce (fn [u s] (case (first s) set (disj u (second s)) undef (into u (rest s)) (when while) (into u (after u (nnext s))) u)) u ss))
+        b (get bodies entry)]
+    (loop [in {entry flags} todo [entry]]
+      (when-let [a (peek todo)]
+        (let [{:keys [end] :as x} (insn a) {:keys [ss]} (get flows a) u (get in a)
+              bad (set/intersection u (reduce into (if (= 'host (first end)) #{} (reads end)) (map reads ss)))
+              _ (when (seq bad) (refuse :undefined (:insn x) " at " (hex a) " reads " (str/join ", " (sort bad)) ", which may have no defined value there"))
+              u (after u ss) u (if ('#{call host} (first end)) (into u flags) u)
+              [in todo] (reduce (fn [[in todo] n] (let [v (into (get in n #{}) u)] (if (= v (get in n)) [in todo] [(assoc in n v) (conj todo n)])))
+                                [in (pop todo)] (filter b (goes-to x)))]
+          (recur in todo))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; expressions as nodes, each with its type: the narrowest its value is known to be of, u1 0 or 1
+
+(def ^:private ^:dynamic *s*
+  "Of the function being made: {:cell {CELL PLACE} :saved {CELL PLACE} :tmp {N PLACE} :types {N TYPE} :ra SLOT}; a PLACE a slot, or [OFFSET] of the
+  frame's memory for 128 bits." nil)
+(def ^:private ^:dynamic *g* "The program: {:state STATIC :offset {CELL|:ra|:resv|:resv-size BYTES} :fn {F NUMBER}}." nil)
+
+(def ^:private flat-type "A type's name in ci's nodes."
+  '{i8 "i8" u8 "u8" i16 "i16" u16 "u16" i32 "i32" u32 "u32" i64 "i64" u64 "u64" i128 "s128" u128 "u128"})
+(defn- wide-type? [t] ('#{i128 u128} t))
+(defn- fits? "Whether every value of type FROM is one of TO as ci holds it, a 64-bit number." [from to]
+  (or (= from to) (= from 'u1) ('#{i64 u64} to)
+      (let [[w s] (m/types from) [w' s'] (m/types to)] (and (< (long w) (long w')) (or (not s) s')))))
+(defn- plus [n off] (if (zero? (long off)) n (list 'adds n (list 'i off) 1)))
+(defn- state [x] (plus (list 'g (:state *g*)) (get (:offset *g*) x)))
+(defn- eff [n] (list 'ei n))
+(defn- mem "The frame's memory at a PLACE, and BYTES past it." [[off] bytes] (list 'fp (+ (long off) (long bytes))))
+
+(declare node)
+(defn- raw [e] (first (node e)))
+(defn- as "The expression E as a value of the type T." [t e]
+  (cond (wide-type? t) (raw e)
+        (integer? e) (list 'i (m/norm t e))
+        :else (let [[n from] (node e)] (if (fits? from t) n (list 'cv (flat-type t) n)))))
+(defn- half "The lower (0) or upper (8) 64 bits of a value of 128." [e bytes]
+  (if-let [p (cond (symbol? e) (or (get (:saved *s*) e) (get (:cell *s*) e)) (= 'tmp (first e)) (get (:tmp *s*) (second e)))]
+    [(list 'ld "u64" (mem p bytes)) 'u64]
+    [(list 'w2i "u64" "u128" (if (zero? (long bytes)) (raw e) (list 'wsh "shr" "u128" (raw e) '(i 64)))) 'u64]))
+(defn- from-place [p t] (if (vector? p) [(list 'wld "u128" (mem p 0)) 'u128] [(list 'il p) t]))
+
+(defn- node [e]
+  (cond
+    (integer? e) [(list 'i e) 'i64]
+    (symbol? e) (from-place (or (get (:saved *s*) e) (get (:cell *s*) e)) (if (flag? e) 'u1 'u64))
+    :else
+    (let [[w a b c d x] e t (flat-type a)]
+      (case w
+        tmp (from-place (get (:tmp *s*) a) (get (:types *s*) a 'u64))
+        (add sub mul div rem and or xor) [(list (if (wide-type? a) 'wbin 'bin) (name w) t (as a b) (as a c)) a]
+        (shl shr) [(list (if (wide-type? a) 'wsh 'bin) (name w) t (as a b) (raw c)) a]
+        neg [(list (if (wide-type? a) 'wneg 'neg) t (as a b)) a]
+        not [(list (if (wide-type? a) 'wnot 'bnot) t (as a b)) a]
+        (eq ne lt le gt ge) [(list (if (wide-type? a) 'wcmp 'cmp) (name w) t (as a b) (as a c)) 'u1]
+        cv [(as a b) a]
+        wide [(list 'i2w "u128" t (as a b)) 'u128]
+        join [(list 'wbin "or" "u128" (list 'wsh "shl" "u128" (list 'i2w "u128" "u64" (raw a)) '(i 64)) (list 'i2w "u128" "u64" (raw b))) 'u128]
+        lo (half a 0)
+        hi (half a 8)
+        if (let [[y ty] (node b) [z tz] (node c)] [(list (if (wide-type? ty) 'wif 'if) (raw a) y z) (cond (= ty tz) ty (fits? ty tz) tz (fits? tz ty) ty :else 'u64)])
+        ld [(list (if (wide-type? a) 'wld 'ld) t (raw b)) a]
+        (atomic-load rmw cas reserve-load reserve-store)
+        (let [ty (if (= w 'rmw) b a) t (flat-type ty)]
+          ;; ci's atomic operations are of 8 bytes at most
+          (when (wide-type? ty) (refuse :wide-atomic (k/pr-data e) ": no atomic operation of 128 bits below this"))
+          (case w
+            atomic-load [(list 'ald t (raw c) (name b)) a]
+            rmw [(list 'armw (name a) t (raw d) (as b x) (name c)) b]
+            cas [(list 'acas t (raw c) (as a d) (as a x) 0 (name b) (name b)) a]
+            ;; the reservation is the address and the size of the last load that made one, in the state: one thread's, as the state is
+            reserve-load [(list 'seq [(eff (list 'st "u64" (state :resv) (raw c))) (eff (list 'st "u64" (state :resv-size) (list 'i (first (m/types a)))))]
+                                (list 'ald t (raw c) (name b))) a]
+            reserve-store
+            (let [clear (eff (list 'st "u64" (state :resv-size) '(i 0)))
+                  held (list 'bin "and" "u64" (list 'cmp "eq" "u64" (list 'ld "u64" (state :resv)) (raw c))
+                             (list 'cmp "eq" "u64" (list 'ld "u64" (state :resv-size)) (list 'i (first (m/types a)))))]
+              [(list 'if (if (= *mutant* :always-reserved) '(i 1) held)
+                     (list 'seq [(eff (list 'ast t (raw c) (as a d) (name b))) clear] '(i 0))
+                     (list 'seq [clear] '(i 1))) 'u1])))
+        (refuse :word "no node for " (k/pr-data e))))))
+
+(defn- to-place [p n] (list 'x (if (vector? p) (list 'ew (list 'wst "u128" (mem p 0) n)) (eff (list 'is p n)))))
+(defn- keep-word "N stored in the state's X." [x n] (list 'x (eff (list 'st "u64" (state x) n))))
+(defn- trap [why] (list 'x (eff (list 'trap why))))
+
+(defn- statement [s]
+  (let [[w a b c d] s]
+    (case w
+      set [(to-place (get (:cell *s*) a) (raw b))]
+      put (let [p (get (:cell *s*) a) at (long b) t (symbol (str "u" c))]
+            (if (vector? p)
+              [(list 'x (eff (list 'st (flat-type t) (mem p (quot at 8)) (as t d))))]
+              [(to-place p (list 'bin "or" "u64" (list 'bin "and" "u64" (list 'il p) (list 'i (bit-not (bit-shift-left (dec (bit-shift-left 1 (long c))) at))))
+                                 (if (zero? at) (as t d) (list 'bin "shl" "u64" (as t d) (list 'i at)))))]))
+      let [(to-place (get (:tmp *s*) (second a)) (raw b))]
+      st [(list 'x (if (wide-type? a) (list 'ew (list 'wst "u128" (raw b) (raw c))) (eff (list 'st (flat-type a) (raw b) (as a c)))))]
+      atomic-store (do (when (wide-type? a) (refuse :wide-atomic (k/pr-data s) ": no atomic operation of 128 bits below this"))
+                       [(list 'x (eff (list 'ast (flat-type a) (raw c) (as a d) (name b))))])
+      do [(let [[n t] (node a)] (list 'x (if (wide-type? t) (list 'ew n) (eff n))))]
+      fence [(list 'x (list 'fence (name a)))]
+      reserve-clear [(keep-word :resv-size '(i 0))]
+      undef []
+      trap [(if (= 1 a) (trap b) (list 'when (raw a) (list 'do [(trap b)])))]
+      when [(list 'when (raw a) (list 'do (vec (mapcat statement (nnext s)))))]
+      while [(list 'loop (raw a) nil (list 'do (vec (mapcat statement (nnext s)))) 0)]
+      (refuse :word "no node for " (k/pr-data s)))))
+
+(defn- temp-types "The type of each name of an instruction's statements, u64 when it is given values of several." [ss]
+  (reduce (fn [m s] (if (and (seq? s) (= 'let (first s)))
+                      (let [n (second (second s)) t (second (binding [*s* (assoc *s* :types m)] (node (nth s 2))))]
+                        (assoc m n (if (or (not (contains? m n)) (= t (m n))) t 'u64)))
+                      m))
+          {} (mapcat tree ss)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a function's command
+
+(defn- function [t insn {:keys [bodies] :as fs} sums flows entry]
+  (let [b (vec (get bodies entry))
+        mine (:out (sums entry))
+        used (reduce into (into mine (:in (sums entry))) (for [a b :let [{:keys [in ss]} (flows a)]] (reduce into in (map sets ss))))
+        cells (filterv used (:order t))
+        nt (reduce max 0 (for [a b p (temps (list* 'x (:end (insn a)) (:ss (flows a))))] (inc (long (second p)))))
+        ;; a place for each cell, for its value before an instruction, and for each name: a slot, or 16 bytes of the frame
+        [narrow wide] ((juxt remove filter) wide-cell? cells)
+        n (count narrow) w (count wide)
+        cell (into (zipmap narrow (range)) (map-indexed (fn [i c] [c [(* 16 (long i))]]) wide))
+        saved (into (zipmap narrow (range n (* 2 n))) (map-indexed (fn [i c] [c [(* 16 (+ w (long i)))]]) wide))
+        ra (* 2 n)
+        frame (* 16 (+ (* 2 w) (long nt)))
+        places (fn [types] (into {} (for [i (range nt)] [i (if (wide-type? (get types i)) [(* 16 (+ (* 2 w) (long i)))] (+ ra 1 (long i)))])))
+        s {:cell cell :ra ra :tmp (places nil)}
+        label (into {} (map-indexed (fn [i a] [a (+ 16 (long i))])) b)
+        ;; a label at every place gone to that does not follow in the text
+        follows (zipmap b (rest b))
+        jumped (into #{} (for [a b :let [x (insn a) f (follows a)] g (goes-to x) :when (and (label g) (or (not= g f) (= 'br (first (:end x)))))] g))
+        jumped (if (= entry (first b)) jumped (conj jumped entry))
+        number (:fn *g*)
+        give (fn [cs] (vec (mapcat (fn [c] (let [p (cell c)]
+                                             (if (vector? p) [(list 'x (list 'ew (list 'wst "u128" (state c) (list 'wld "u128" (mem p 0)))))] [(keep-word c (list 'il p))])))
+                                   (filter (set cs) cells))))
+        take-back (fn [cs] (mapv (fn [c] (to-place (cell c) (if (wide-cell? c) (list 'wld "u128" (state c)) (list 'ld "u64" (state c))))) (filter (set cs) cells)))
+        target (fn [f x] (if (= f :any) (list 'call (list 'fnref (number :at)) [(list 'ai (raw x))]) (list 'fnref (number f))))
+        tail (fn [f x] (concat (give (into mine (:in (sums f)))) [(keep-word :ra (list 'il ra)) (list 'x (list 'ecall (target f x) []))] ['(ret)]))
+        go (fn [a next-in-text] (cond (elsewhere? fs entry a) (tail a nil) (= a next-in-text) [] :else [(list 'jmp (label a))]))]
+    (binding [*s* s]
+      (let [one
+            (fn [a]
+              (let [{:keys [end next] :as x} (insn a) {:keys [ss]} (flows a) f (follows a) [w x1 x2] end
+                    need (if (= *mutant* :no-before) #{} (overwritten (if (or (nil? end) (= 'host w)) ss (concat ss [end]))))
+                    types (temp-types ss)]
+                (binding [*s* (assoc s :saved (select-keys saved need) :types types :tmp (places types))]
+                  (vec
+                   (concat
+                    (when (jumped a) [(list 'lab (label a))])
+                    (for [c cells :when (need c)] (to-place (saved c) (if (wide-cell? c) (list 'wld "u128" (mem (cell c) 0)) (list 'il (cell c)))))
+                    (mapcat statement ss)
+                    (when-not (stops? x)
+                      (case w
+                        nil (go next f)
+                        goto (if (integer? x1) (go x1 f) (tail :any x1))
+                        br (cons (list 'when (if (= *mutant* :branch-swapped) (list 'lnot (raw x1)) (raw x1)) (list 'do (vec (go x2 nil)))) (go next f))
+                        ret (concat [(list 'when (list 'cmp "ne" "u64" (raw x1) (list 'il ra)) (list 'do [(trap "the return address is not the call's")]))]
+                                    (give mine) ['(ret)])
+                        call (let [g (if (integer? x1) x1 :any)
+                                   wanted (if (elsewhere? fs entry next) (after-tail sums mine next) (:in (flows next)))]
+                               (concat (give (:in (sums g))) [(keep-word :ra (list 'i next)) (list 'x (list 'ecall (target g x1) []))]
+                                       (take-back (set/intersection (set wanted) (:out (sums g)))) (go next f)))
+                        host (concat (give (:reads x1)) [(list 'x (list 'ecall (list 'fnref (number (:host x1))) []))] (take-back (:writes x1)) (go next f)))))))))]
+        (list 'code (number entry) (+ ra 1 (long nt)) 0 frame 0 0 []
+              (list 'do (vec (concat (take-back (:in (sums entry)))
+                                     [(to-place ra (list 'ld "u64" (state :ra)))]
+                                     (when-not (= entry (first b)) [(list 'jmp (label entry))])
+                                     (mapcat one b)))))))))
+
+(defn program
+  "A machine unit's program from ROOTS, the addresses it is entered at, in ci's commands: {:commands [...] :fn {ADDRESS|HOST NUMBER} :offset {CELL
+  BYTES} :next-fn N ...}. T the meaning table; HOOKS, `decoded`'s; FIRST-FN and STATE, the first number of its functions and its state's
+  static. A function's caller puts the cells it reads and :ra, the address to return to, in the state."
+  [isa t u roots & {:keys [hooks first-fn state] :or {first-fn 1 state 0}}]
+  (binding [*cells* (:cells t)]
+    (let [{:keys [names] :as code} (code-of isa u)
+          _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
+          ;; a symbol's place is entered, and a function's; one found by a cell known to be a number may be a place nothing named
+          [insn fs] (loop [entered (into (set roots) (if (= *mutant* :known-everywhere) [] (keys names)))]
+                      (let [insn (decoded t hooks (:insns code) entered) fs (functions insn code roots) es (set (keys (:bodies fs)))]
+                        (if (or (= *mutant* :known-everywhere) (every? entered es)) [insn fs] (recur (into entered es)))))
+          es (vec (sort (keys (:bodies fs))))
+          sums (summaries insn fs)
+          offset (zipmap (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size])
+                         (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv]))))
+          hosts (sort (set (map :host (vals hooks))))
+          at (+ (long first-fn) (count es) (count hosts))
+          number (assoc (zipmap (concat es hosts) (iterate inc first-fn)) :at at)]
+      (binding [*g* {:state state :offset offset :fn number}]
+        (let [codes (vec (for [e es :let [fl (flow insn fs sums e)]] (do (defined! insn fs fl e) (function t insn fs sums fl e))))]
+          {:commands (vec (concat [(list 'static state (+ 8 (long (offset :resv-size))) 16 0)]
+                                  (for [e es] (list 'fn (number e) (or (names e) (str "at_" (hex e)))))
+                                  (when (:indirect fs) [(list 'fn at "mach$at")])
+                                  codes
+                                  (when (:indirect fs)
+                                    [(list 'code at 1 0 0 0 0 ['(pi 0)]
+                                           (list 'do (conj (vec (for [e es] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
+                                                           (trap "a jump to an address that is no function's"))))])))
+           :fn number :offset offset :next-fn (if (:indirect fs) (inc at) at) :entries es :sums sums
+           :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))
