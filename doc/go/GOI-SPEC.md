@@ -5750,3 +5750,76 @@ pass, 0 fail, 0 error, 8 unsupported, 8 known, 4 skipped. The 36 pass (`:gc-flag
 and 2 known in three runs), so its row stays known. `bin/goi divergences`: 1,817 pass, 21 in 5 classes (foreign code 8,
 memory 6, unsafe layout 2, gc-m 1 deferred, gc-reference 4 n/a); the essential subset 827 programs, 0 not passing. The
 classes `:gc-flags`, `:gc-phases` and `:gc-std` are empty in the record and stay for an executable without the driver.
+
+## Since v1: one target on every host, never fused (2026-12-16, queue 675, 674-Q1 (b))
+
+The user's rulings of 2026-12-16 (674-Q1 (b), and 675's "goi's target" (a)): goi never fuses a float product into a sum,
+complex `*` and `/` included, and goi evaluates for the records' target, linux/amd64, on any host, so that one record judges
+every host. The AOT level stays the host's own executable (arbace.build.go builds for the host).
+
+**What goi took from its host executable, and what it takes now.**
+- *The configuration* (`arbace.go.repl/config`): it was the executable's digest's (`linux/arm64` on an arm64 stage 0), so a
+  program's files were chosen by arm64's build constraints (`fixedbugs/bug385_64.go`, `issue15002.go` and `issue15277.go`,
+  `//go:build amd64`, were "unsupported: no Go files for the configuration" on arm64). Now `config` is the target, linux/amd64,
+  on a linux executable of any architecture (GOAMD64 v1 by `tag-set`'s default); `host-config` is the executable's own, which
+  the digest's packages (the checking session of the listed and interpretable packages) and `go/run-compiled`'s build keep. A
+  tamago executable (parked) keeps its own. Equal on an amd64 host, where nothing moves.
+- *The float-to-integer conversions* (ops.ae's `Fto*`): Go's own conversion on the executable's architecture, so an operand out
+  of range (or a NaN) gave arm64's saturated value (FCVTZS, FCVTZU) on arm64: `uint64(-3.9)` printed 0 where gc's amd64 build
+  prints 18446744073709551613 (test/goi/run's `arith`). Now convert.ae's `amd64FtoI64`, `amd64FtoI32`, `amd64FtoU64`: gc's
+  conversion table (ssagen's `fpConvOpToSSA`: the 8- and 16-bit types through int32's, uint32 through int64's) on amd64's
+  CVTTSD2SQ and CVTTSD2SL (the indefinite integer, the minimum, out of range), and ssagen's `floatToUint` for the 64-bit
+  unsigned types. Go's own conversions on amd64. Under `-d=converthash=qy` the target's `SatFto*`, as before.
+- *Complex `*` and `/`* (ops.ae's `MulC128`, `MulC64`, `DivC128`, `DivC64`): Go's own `a * b` and `a / b`, which gc fuses on
+  arm64 (FMADDD and FMSUBD in `MulC128` and `MulC64`; `runtime.complex128div`, 10 fused instructions in stage 0). Now
+  convert.ae's `mulC128`, `mulC64` (ssagen's form, complex64's parts widened to float64 and the results narrowed), `divC128`
+  (go1.27.1's `runtime.complex128div`, Smith's algorithm and C99's infinities) and `divC64` (on the operands widened, as walk
+  lowers it), every product converted (`float64(x*y)`: Go's spec, "An explicit floating-point type conversion rounds to the
+  precision of the target type, preventing fusion"). The interpreted float operations never fused: each operator is a node, its
+  operands' values returned by calls. Constants are exact (`arbace.go.check.const`: rationals, big floats), goi implements no
+  `math` function itself, and `real`, `imag` and `complex` only move parts.
+- *Still the executable's:* the compiled packages, whose code is the host's (`math`'s transcendentals fuse on arm64 and some are
+  assembly on both: `math.Exp`, `Log`, `Sin`, ..., and `math/cmplx`; 674-Q4, a later slice), their declarations (syscall's
+  constants are arm64's on arm64, as its compiled calls need), the digest's interpretable packages, and `runtime.GOARCH`: those
+  packages follow it (internal/buildcfg's `defaultGOARCH = runtime.GOARCH` carries `:val "arm64"` in arm64's digest, and a
+  `runtime.GOARCH` of `amd64` made go/build and go/importer fail their check in test/goi/std.ae), so it stays the host's until
+  a linux executable carries linux/amd64's interpretable packages. No essential program reads runtime.GOARCH (peano.go,
+  nosplit.go, fixedbugs/bug276.go and issue75764.go do).
+
+**gc's references follow the target.** `bin/goi`'s `target_env` (GOOS=linux GOARCH=amd64 GOAMD64=v1) is `gc_env`'s and
+`nethttp_gc_env`'s, and gc_ref's cache key names it, so that a reference built for another target is never taken for it (the
+key moved: every reference is built again once).
+
+**A host that does not run the target's executables** (`target_runs`: an x86_64 host runs them; `GOI_REF=gc|golden` forces
+either). gc's run is the reference of a run program only; directory tests are judged by their golden output already, and
+errorcheck programs by gc's compile, which any host runs for the target. On such a host (arm64: no binfmt or emulator is
+assumed) `golden_ref` makes the reference of the test's own verdict, as Go's test driver judges gc's run: status 0, and
+standard output and error read together the golden `.out`, or nothing without one; `run_verdict` judges the run's two
+streams together against it (or, both written, their lines interleaved: `interleaves`). It is the record's verdict when gc's own
+run passes, which it does for every run program of test/goi/check-linux-amd64.edn (its 4 skips are errorcheck programs); it
+cannot tell standard output from standard error. The check says so at its start and in its summary, and refuses `--record`;
+`bin/goi test --gc` and `--regen` refuse too. The record format is unchanged. A stricter reference would need gc's
+streams recorded (a digest of each passing row's status, stdout and stderr), not done.
+
+**The class of 674-Q1 (b).** goi's results are linux/amd64's on every host, so on arm64 they differ from gc's own arm64 build
+where gc fuses, converts out of range natively or picks arm64's files. No check compares goi with gc's arm64 build any more
+(gc's references are the target's), and no record has arm64 rows: the difference is stated here, not a class of
+divergences.edn.
+
+**Checked on the VM (arm64, stage 0 c8aea390 with the checkout's arbace.go.* on ARBACE_PATH).**
+- test/goi/run's `fma` (new): madd, msub, a float32 madd, a product assigned then summed, a compound `+=`, a dot product's
+  loop, `complex(A,A)*complex(A,A)` (also `*=`), complex64's, three complex divisions whose fused results differ (one of them
+  the 674 case) and complex64's, each printed with `%b` and its bits. fma.out is gc's linux/amd64 output derived on arm64 by the
+  same program with every product converted; `bin/goi test --gc` on x86_64 checks it against gc's own. Stage 0 (its back end
+  before this change) prints the float lines as fma.out and differs on five complex lines; arm64's own gc build of fma.go
+  differs on eleven.
+- The back end's change, at the package level (stage 0 cannot carry it): go/arbace/goi printed by repr/go and built for arm64
+  by TamaGo's go against a stub of arbace/jrt (jrt's compile passes 8 GiB), its nodes called by a harness: the complex lines
+  equal fma.out's after and differ before; the conversions are amd64's after. The fused-instruction scan of the package
+  (fmascan2): 4 before (`MulC128`, `MulC64`) and none after, no `runtime.complex128div` reached.
+- `bin/goi check --essential --jobs 2` (by golden output): 828 of 828 pass, no regression against check-linux-amd64.edn, the
+  controls failing as they must, 625 s at 2 jobs on 4 cores (before, 674's run against gc's arm64 references: 825 pass and the 3
+  unsupported). `bin/goi test`: as before, the checker's tests passing and `arith` and `fma` differing only by the back end
+  stage 0 predates.
+- The main host's: the build (`bin/arbace-go --gate-build`), then `bin/goi test --gc` (gc's own fma.out on x86_64), `bin/goi
+  test`, and `bin/goi check` whole (every reference built again for the new key).

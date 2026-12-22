@@ -1,0 +1,79 @@
+;; goi's interpreter tests (674-Q1 (b), 675): goi never fuses. Each float product is rounded before it feeds a sum,
+;; across statements and in compound assignments too, and complex * and / round each product as gc's linux/amd64 build
+;; does (GOAMD64=v1: no FMA instruction), so goi prints the same bits on every host. A = 1+2^-27, C = 1+2^-26: A*A rounds
+;; to C, so a fused A*A-C gives 2^-54 and an unfused one 0. Converted by repr/go from Go source (bin/repr-go read), its
+;; in-ns adjusted. fma.out: gc's linux/amd64 run, derived on arm64 (2026-12-16) by the same program with every product
+;; converted (float64(x*y): Go's spec, a conversion rounds and prevents fusion; complex / as runtime.complex128div with
+;; its products converted); bin/goi test --gc on x86_64 records gc's own.
+(ns go.t.fma (:require [arbace.go :as go]))
+(go/package main :path "main" :lang "go1.27")
+(go/file "fma.go" :doc "goi never fuses (674-Q1 (b), 675): each float product is rounded before it feeds a sum, complex * and /\nincluded, so goi prints gc's linux/amd64 results (GOAMD64=v1: no FMA) on every host. In full precision:\n%b and the bits.\n" :imports [
+
+
+    ^{:line 7} [fmt "fmt"]
+    ^{:line 8} [math "math"]])
+
+
+
+(go/var "variables, not constants: nothing folded\n"
+  ^{:line 13} [A (+ 1 1/134217728)]
+  ^{:line 14} [C (+ 1 1/67108864)]
+  ^{:line 15} [FA (conv float32 (+ 1 1/8192))]
+  ^{:line 16} [FC (conv float32 (+ 1 1/4096))])
+
+
+^{:go/end 19} (go/func madd ^float64 [^float64 a ^float64 b ^float64 c] (+ (* a b) c))
+
+^{:go/end 21} (go/func msub ^float64 [^float64 a ^float64 b ^float64 c] (- (* a b) c))
+
+^{:go/end 23} (go/func maddf ^float32 [^float32 a ^float32 b ^float32 c] (+ (* a b) c))
+
+^{:go/end 31} (go/func dot ^float64 [^{:tag (slice float64)} xs ^{:tag (slice float64)} ys]
+  (let [s 0.0]
+    (range [i xs]
+      (set! s + (* (aget xs i) (aget ys i))))
+
+    ^{:line 30} s))
+
+
+^{:go/end 35} (go/func show [^string name ^float64 x]
+  (fmt/Printf "%s %b %#016x\n" name x (math/Float64bits x)))
+
+
+^{:go/end 39} (go/func show32 [^string name ^float32 x]
+  (fmt/Printf "%s %b %#08x\n" name x (math/Float32bits x)))
+
+
+^{:go/end 44} (go/func showc [^string name ^complex128 z]
+  (show (+ name ".re") (real z))
+  (show (+ name ".im") (imag z)))
+
+
+^{:go/end 49} (go/func showc64 [^string name ^complex64 z]
+  (show32 (+ name ".re") (real z))
+  (show32 (+ name ".im") (imag z)))
+
+
+^{:go/end 74} (go/func main []
+  (let [(values a c) (values A C)]
+    (show "madd" (madd a a (- c)))
+    (show "msub" (msub a a c))
+    (show32 "maddf" (maddf FA FA (- FC)))
+    (let [t (* a a)]
+      (show "assign" (- t c))
+      (let [x (- c)]
+        (set! x + (* a a))
+        (show "compound" x)
+        (show "dot" (dot (lit (slice float64) a a) (lit (slice float64) a (- a))))
+        (let [z (complex a a)]
+          (showc "mulc128" (* z z))
+          (let [y z]
+            (set! y * z)
+            (showc "mulc128.assign" y)
+            (let [z64 (complex FA FA)]
+              (showc64 "mulc64" (* z64 z64))
+              (let [(values n m) (values (complex (/ (- c) 2) a) (complex 2 a))]
+                (showc "divc128" (/ n m))
+                (showc "divc128.b" (/ (complex -1 a) (complex a 1)))
+                (showc "divc128.c" (/ (complex 3 1) (complex a 0.1)))
+                (showc64 "divc64" (/ (conv complex64 n) (conv complex64 m)))))))))))

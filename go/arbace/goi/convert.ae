@@ -418,3 +418,85 @@ value itself.\n"
   (when (< x 0)
     (return 0))
   (conv uint32 x))
+
+;; ---------------------------------------------------------------------------------------
+;; goi's target (675, the user 2026-12-16): goi evaluates for linux/amd64, the records' target, on every host, so what Go
+;; leaves to the implementation is amd64's on an arm64 host too.
+;;
+;; The float-to-integer conversions (ops.ae's Fto*, the default without gc's -d=converthash): amd64's CVTTSD2SQ and CVTTSD2SL,
+;; an operand out of range (or a NaN) the indefinite integer (the minimum), by gc's conversion table (ssagen/ssa.go's
+;; fpConvOpToSSA: the 8- and 16-bit types through int32's, uint32 through int64's) and its floatToUint for the 64-bit unsigned
+;; types (an operand below 2^63, negative ones too, converted signed; one at or past it, its excess converted and the top bit
+;; set). On amd64 these are Go's own conversions; on arm64 (FCVTZS, FCVTZU: saturating, a NaN 0) they are not. A float32
+;; operand comes widened to float64, which keeps its value.
+
+(go/func amd64FtoI64 ^int64 [^float64 x]
+  (when (or (!= x x) (>= x (conv float64 (<< 1 63))) (< x (- (conv float64 (<< 1 63)))))
+    (return math/MinInt64))
+  (conv int64 x))
+
+(go/func amd64FtoI32 ^int32 [^float64 x]
+  (when (or (!= x x) (>= x (conv float64 (<< 1 31))) (<= x (- (- (conv float64 (<< 1 31))) 1)))
+    (return math/MinInt32))
+  (conv int32 x))
+
+(go/func amd64FtoU64 ^uint64 [^float64 x]
+  (when (< x (conv float64 (<< 1 63)))
+    (return (conv uint64 (amd64FtoI64 x))))
+  (bit-or (conv uint64 (amd64FtoI64 (- x (conv float64 (<< 1 63))))) (<< 1 63)))
+
+;; Complex * and / (ops.ae's MulC*, DivC*; 674-Q1 (b), the user 2026-12-16): goi never fuses. Each product is converted, which
+;; rounds it before it feeds a sum (Go's spec: "An explicit floating-point type conversion rounds to the precision of the target
+;; type, preventing fusion"), so these are gc's linux/amd64 results (GOAMD64=v1 has no FMA instruction) on every host, where Go's
+;; own x*y and x/y fuse on arm64 (ssagen's complex multiplication; runtime.complex128div). mulC128 is ssagen's (ac-bd)+(ad+bc)i,
+;; mulC64 the same computed in float64 and narrowed (ssagen widens complex64's parts), divC128 runtime.complex128div (go1.27.1,
+;; runtime/complex.go: Smith's algorithm, then C99's infinities and zeros), divC64 it on the operands widened (gc's walk).
+
+(go/func mulC128 ^complex128 [^complex128 x ^complex128 y]
+  (let [(values a b c d) (values (real x) (imag x) (real y) (imag y))]
+    (complex (- (conv float64 (* a c)) (conv float64 (* b d))) (+ (conv float64 (* a d)) (conv float64 (* b c))))))
+
+(go/func mulC64 ^complex64 [^complex64 x ^complex64 y]
+  (let [(values a b c d) (values (conv float64 (real x)) (conv float64 (imag x)) (conv float64 (real y)) (conv float64 (imag y)))]
+    (complex (conv float32 (- (conv float64 (* a c)) (conv float64 (* b d)))) (conv float32 (+ (conv float64 (* a d)) (conv float64 (* b c)))))))
+
+(go/func cxFinite ^bool [^float64 x] (not (math/IsNaN (- x x))))
+
+(go/func cxInf2one ^float64 [^float64 f]
+  (let [g 0.0]
+    (when (math/IsInf f 0)
+      (set! g 1.0))
+    (math/Copysign g f)))
+
+(go/func divC128 ^complex128 [^complex128 n ^complex128 m]
+  (let [(values ^float64 e ^float64 f) (zero float64)]
+    (if (>= (math/Abs (real m)) (math/Abs (imag m)))
+      (let [ratio (/ (imag m) (real m))
+            denom (+ (real m) (conv float64 (* ratio (imag m))))]
+        (set! e (/ (+ (real n) (conv float64 (* (imag n) ratio))) denom))
+        (set! f (/ (- (imag n) (conv float64 (* (real n) ratio))) denom)))
+      (let [ratio (/ (real m) (imag m))
+            denom (+ (imag m) (conv float64 (* ratio (real m))))]
+        (set! e (/ (+ (conv float64 (* (real n) ratio)) (imag n)) denom))
+        (set! f (/ (- (conv float64 (* (imag n) ratio)) (real n)) denom))))
+    (when (and (math/IsNaN e) (math/IsNaN f))
+      (let [(values a b) (values (real n) (imag n))
+            (values c d) (values (real m) (imag m))]
+        (switch
+          (case [(and (== m 0) (or (not (math/IsNaN a)) (not (math/IsNaN b))))]
+            (set! e (conv float64 (* (math/Copysign (math/Inf 1) c) a)))
+            (set! f (conv float64 (* (math/Copysign (math/Inf 1) c) b))))
+          (case [(and (or (math/IsInf a 0) (math/IsInf b 0)) (cxFinite c) (cxFinite d))]
+            (set! a (cxInf2one a))
+            (set! b (cxInf2one b))
+            (set! e (* (math/Inf 1) (+ (conv float64 (* a c)) (conv float64 (* b d)))))
+            (set! f (* (math/Inf 1) (- (conv float64 (* b c)) (conv float64 (* a d))))))
+          (case [(and (or (math/IsInf c 0) (math/IsInf d 0)) (cxFinite a) (cxFinite b))]
+            (set! c (cxInf2one c))
+            (set! d (cxInf2one d))
+            (set! e (* 0 (+ (conv float64 (* a c)) (conv float64 (* b d)))))
+            (set! f (* 0 (- (conv float64 (* b c)) (conv float64 (* a d)))))))))
+    (complex e f)))
+
+(go/func divC64 ^complex64 [^complex64 n ^complex64 m]
+  (conv complex64 (divC128 (conv complex128 n) (conv complex128 m))))
