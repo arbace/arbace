@@ -1,0 +1,125 @@
+;; What RISC-V's instructions do (CRS23 A5; the form: doc/core/SPEC.md §44): the integer base, M, A and the compressed records, over the
+;; crop's records (asm/riscv64/table.edn). From the RISC-V Instruction Set Manual, Volume I (20250508), and judged against rv64i.
+{:isa :asm-riscv64
+ :cells [[u64 [X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 X29 X30 X31]]]
+ :views {X0 :zero}
+ :calls {:link X1 :stack X2}
+
+ :defs
+ {(sx32 e) (cv i32 e)
+  (at base off) (add u64 base off)
+  ;; the upper half of the product, each operand widened by its own type
+  (mulhi Ta Tb a b) (hi (mul u128 (wide Ta a) (wide Tb b)))
+  ;; division: by zero all ones, the remainder the dividend; the one overflow its dividend, remainder 0
+  (div-s T a b) (if (eq T b 0) -1 (if (eq T b -1) (neg T a) (div T a b)))
+  (rem-s T a b) (if (eq T b 0) (cv T a) (if (eq T b -1) 0 (rem T a b)))
+  (div-u T a b) (if (eq T b 0) -1 (div T a b))
+  (rem-u T a b) (if (eq T b 0) (cv T a) (rem T a b))
+  ;; an atomic access traps when its address is not its size's
+  (aligned a n) (trap (ne u64 (and u64 a (sub u64 n 1)) 0) "misaligned atomic access")}
+
+ :rows
+ [;; register and immediate, register and register
+  (rows [op] {"ADDI" [add] "C_ADDI" [add] "C_ADDI16SP" [add] "C_ADDI4SPN" [add] "ANDI" [and] "C_ANDI" [and] "ORI" [or] "XORI" [xor]
+              "ADD" [add] "C_ADD" [add] "SUB" [sub] "C_SUB" [sub] "AND" [and] "C_AND" [and] "OR" [or] "C_OR" [or] "XOR" [xor] "C_XOR" [xor]
+              "MUL" [mul]}
+        [rd a b] (set rd (op u64 a b)))
+  (rows [op] {"ADDIW" [add] "C_ADDIW" [add] "ADDW" [add] "C_ADDW" [add] "SUBW" [sub] "C_SUBW" [sub] "MULW" [mul]}
+        [rd a b] (set rd (op i32 a b)))
+  (rows [T] {"SLTI" [i64] "SLT" [i64] "SLTIU" [u64] "SLTU" [u64]}
+        [rd a b] (set rd (lt T a b)))
+  (rows [op T] {"SLLI" [shl u64] "C_SLLI" [shl u64] "SLL" [shl u64] "SRLI" [shr u64] "C_SRLI" [shr u64] "SRL" [shr u64]
+                "SRAI" [shr i64] "C_SRAI" [shr i64] "SRA" [shr i64]}
+        [rd a n] (set rd (op T a (and u64 n 63))))
+  (rows [op T] {"SLLIW" [shl u32] "SLLW" [shl u32] "SRLIW" [shr u32] "SRLW" [shr u32] "SRAIW" [shr i32] "SRAW" [shr i32]}
+        [rd a n] (set rd (sx32 (op T a (and u64 n 31)))))
+  (row ["LUI" "C_LUI"] [rd n] (set rd (cv i32 (shl u64 n 12))))
+  (row ["AUIPC"] [rd n] (set rd (add u64 pc (cv i32 (shl u64 n 12)))))
+  (row ["C_LI" "C_MV"] [rd a] (set rd a))
+  (row ["C_NOP"] [])
+  (row ["C_NOP_HINT"] [_])
+
+  ;; M
+  (rows [Ta Tb] {"MULH" [i64 i64] "MULHU" [u64 u64] "MULHSU" [i64 u64]} [rd a b] (set rd (mulhi Ta Tb a b)))
+  (rows [f T] {"DIV" [div-s i64] "DIVU" [div-u u64] "REM" [rem-s i64] "REMU" [rem-u u64]} [rd a b] (set rd (f T a b)))
+  (rows [f T] {"DIVW" [div-s i32] "DIVUW" [div-u u32] "REMW" [rem-s i32] "REMUW" [rem-u u32]} [rd a b] (set rd (sx32 (f T a b))))
+
+  ;; memory
+  (rows [T] {"LB" [i8] "LBU" [u8] "LH" [i16] "LHU" [u16] "LW" [i32] "LWU" [u32] "LD" [u64]
+             "C_LBU" [u8] "C_LH" [i16] "C_LHU" [u16] "C_LW" [i32] "C_LWSP" [i32] "C_LD" [u64] "C_LDSP" [u64]}
+        [rd base off] (set rd (ld T (at base off))))
+  (rows [T] {"SB" [u8] "SH" [u16] "SW" [u32] "SD" [u64]
+             "C_SB" [u8] "C_SH" [u16] "C_SW" [u32] "C_SWSP" [u32] "C_SD" [u64] "C_SDSP" [u64]}
+        [v base off] (st T (at base off) v))
+
+  ;; A: aq and rl are C's acquire and release, both together sequentially consistent
+  (rows [T n order] {"LR_W" [i32 4 relaxed] "LR_W_AQ" [i32 4 acquire] "LR_W_RL" [i32 4 release] "LR_W_AQRL" [i32 4 seq_cst]
+                     "LR_D" [u64 8 relaxed] "LR_D_AQ" [u64 8 acquire] "LR_D_RL" [u64 8 release] "LR_D_AQRL" [u64 8 seq_cst]}
+        [rd p] (aligned p n) (set rd (reserve-load T order p)))
+  (rows [T n order] {"SC_W" [u32 4 relaxed] "SC_W_AQ" [u32 4 acquire] "SC_W_RL" [u32 4 release] "SC_W_AQRL" [u32 4 seq_cst]
+                     "SC_D" [u64 8 relaxed] "SC_D_AQ" [u64 8 acquire] "SC_D_RL" [u64 8 release] "SC_D_AQRL" [u64 8 seq_cst]}
+        [rd v p] (aligned p n) (set rd (reserve-store T order p v)))
+  (rows [op T n order] {"AMOSWAP_W" [xchg i32 4 relaxed] "AMOSWAP_W_AQ" [xchg i32 4 acquire]
+                        "AMOSWAP_W_RL" [xchg i32 4 release] "AMOSWAP_W_AQRL" [xchg i32 4 seq_cst]
+                        "AMOADD_W" [add i32 4 relaxed] "AMOADD_W_AQ" [add i32 4 acquire]
+                        "AMOADD_W_RL" [add i32 4 release] "AMOADD_W_AQRL" [add i32 4 seq_cst]
+                        "AMOXOR_W" [xor i32 4 relaxed] "AMOXOR_W_AQ" [xor i32 4 acquire]
+                        "AMOXOR_W_RL" [xor i32 4 release] "AMOXOR_W_AQRL" [xor i32 4 seq_cst]
+                        "AMOAND_W" [and i32 4 relaxed] "AMOAND_W_AQ" [and i32 4 acquire]
+                        "AMOAND_W_RL" [and i32 4 release] "AMOAND_W_AQRL" [and i32 4 seq_cst]
+                        "AMOOR_W" [or i32 4 relaxed] "AMOOR_W_AQ" [or i32 4 acquire]
+                        "AMOOR_W_RL" [or i32 4 release] "AMOOR_W_AQRL" [or i32 4 seq_cst]
+                        "AMOMIN_W" [min i32 4 relaxed] "AMOMIN_W_AQ" [min i32 4 acquire]
+                        "AMOMIN_W_RL" [min i32 4 release] "AMOMIN_W_AQRL" [min i32 4 seq_cst]
+                        "AMOMAX_W" [max i32 4 relaxed] "AMOMAX_W_AQ" [max i32 4 acquire]
+                        "AMOMAX_W_RL" [max i32 4 release] "AMOMAX_W_AQRL" [max i32 4 seq_cst]
+                        "AMOMINU_W" [min u32 4 relaxed] "AMOMINU_W_AQ" [min u32 4 acquire]
+                        "AMOMINU_W_RL" [min u32 4 release] "AMOMINU_W_AQRL" [min u32 4 seq_cst]
+                        "AMOMAXU_W" [max u32 4 relaxed] "AMOMAXU_W_AQ" [max u32 4 acquire]
+                        "AMOMAXU_W_RL" [max u32 4 release] "AMOMAXU_W_AQRL" [max u32 4 seq_cst]}
+        [rd v p] (aligned p n) (set rd (sx32 (rmw op T order p v))))
+  (rows [op T n order] {"AMOSWAP_D" [xchg u64 8 relaxed] "AMOSWAP_D_AQ" [xchg u64 8 acquire]
+                        "AMOSWAP_D_RL" [xchg u64 8 release] "AMOSWAP_D_AQRL" [xchg u64 8 seq_cst]
+                        "AMOADD_D" [add u64 8 relaxed] "AMOADD_D_AQ" [add u64 8 acquire]
+                        "AMOADD_D_RL" [add u64 8 release] "AMOADD_D_AQRL" [add u64 8 seq_cst]
+                        "AMOXOR_D" [xor u64 8 relaxed] "AMOXOR_D_AQ" [xor u64 8 acquire]
+                        "AMOXOR_D_RL" [xor u64 8 release] "AMOXOR_D_AQRL" [xor u64 8 seq_cst]
+                        "AMOAND_D" [and u64 8 relaxed] "AMOAND_D_AQ" [and u64 8 acquire]
+                        "AMOAND_D_RL" [and u64 8 release] "AMOAND_D_AQRL" [and u64 8 seq_cst]
+                        "AMOOR_D" [or u64 8 relaxed] "AMOOR_D_AQ" [or u64 8 acquire]
+                        "AMOOR_D_RL" [or u64 8 release] "AMOOR_D_AQRL" [or u64 8 seq_cst]
+                        "AMOMIN_D" [min i64 8 relaxed] "AMOMIN_D_AQ" [min i64 8 acquire]
+                        "AMOMIN_D_RL" [min i64 8 release] "AMOMIN_D_AQRL" [min i64 8 seq_cst]
+                        "AMOMAX_D" [max i64 8 relaxed] "AMOMAX_D_AQ" [max i64 8 acquire]
+                        "AMOMAX_D_RL" [max i64 8 release] "AMOMAX_D_AQRL" [max i64 8 seq_cst]
+                        "AMOMINU_D" [min u64 8 relaxed] "AMOMINU_D_AQ" [min u64 8 acquire]
+                        "AMOMINU_D_RL" [min u64 8 release] "AMOMINU_D_AQRL" [min u64 8 seq_cst]
+                        "AMOMAXU_D" [max u64 8 relaxed] "AMOMAXU_D_AQ" [max u64 8 acquire]
+                        "AMOMAXU_D_RL" [max u64 8 release] "AMOMAXU_D_AQRL" [max u64 8 seq_cst]}
+        [rd v p] (aligned p n) (set rd (rmw op T order p v)))
+
+  ;; one after another for the thread that runs them: a fence of any sets is the strongest
+  (row ["FENCE"] [_ _] (fence seq_cst))
+  (row ["FENCE_TSO"] [] (fence acq_rel))
+
+  ;; where it goes next. The link registers are X1 and X5 (the ABI's hints), as the machine dialect's :succ and :to were made
+  (row ["JAL"] [X0 to] (goto to))
+  (row ["JAL"] [rd to] (set rd next) (call to))
+  (row ["C_J"] [to] (goto to))
+  (row ["JALR"] [X0 X1 0] (ret X1))
+  (row ["JALR"] [X0 X5 0] (ret X5))
+  (row ["JALR"] [X0 a off] (goto (and u64 (add u64 a off) -2)))
+  (row ["JALR"] [rd a off] (set rd next) (call (and u64 (add u64 a off) -2)))
+  (row ["C_JR"] [X1] (ret X1))
+  (row ["C_JR"] [X5] (ret X5))
+  (row ["C_JR"] [a] (goto (and u64 a -2)))
+  (row ["C_JALR"] [a] (set X1 next) (call (and u64 a -2)))
+  (rows [op T] {"BEQ" [eq u64] "BNE" [ne u64] "BLT" [lt i64] "BGE" [ge i64] "BLTU" [lt u64] "BGEU" [ge u64]}
+        [a b to] (br (op T a b) to))
+  (rows [op] {"C_BEQZ" [eq] "C_BNEZ" [ne]} [a to] (br (op u64 a 0) to))
+
+  ;; the user mode's traps; what is the system's is refused by name (D4)
+  (row ["EBREAK" "C_EBREAK"] [] (trap 1 "breakpoint"))
+  (row ["UNIMP" "C_UNIMP"] [] (trap 1 "illegal instruction"))
+  (row ["ECALL"] [] (refuse "a system call"))
+  (row ["FENCE_I"] [] (refuse "code that changes"))]}

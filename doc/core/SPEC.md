@@ -26585,3 +26585,130 @@ instructions, every one equal.
 | CRS23-A1-B3 | every encoding is decoded again | trust the encoder | an immediate cut to its field would otherwise be another instruction, silently |
 | CRS23-A1-B4 | data is what the mapping symbols say | guess from what decodes | a `.word 0` decodes as an instruction (`C_UNIMP`) |
 | CRS23-A1-B5 | `mach.insn`'s effects are unknown | effects by record now | nothing moves across an instruction until the meaning table (§44) says what it touches |
+
+## 44. What a machine instruction does (CRS23 A5)
+
+The design's level 2 (doc/core/CRS23-DESIGN.md; D1 (a), D2 (a)): one table an instruction set, `test/core/mach/ISA.edn`, gives each record of the
+crop's table its meaning as data. `arbace.kernel.asm.meaning` reads and checks a table and gives one instruction's statements with its
+operands in place; it knows no instruction set. The statements' words are the flat dialect's operations (§10.3), one word an operation,
+so the lowering to that dialect is a renaming and the evaluator, the compiler and the passes need nothing new but `mach.reserve`.
+
+### 44.1 The table
+
+| key | holds |
+|---|---|
+| `:cells` | `[[TYPE [NAME ...]] ...]`: the machine's state. `u64` a register's 64 bits, `flag` a bit, 0 or 1 |
+| `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped |
+| `:calls` | `:link` where a call leaves the return address, `:stack` the stack pointer |
+| `:defs` | `{(NAME PARAMETER ...) BODY}`: an expression or a statement under a name |
+| `:rows` | the meanings |
+
+```
+(row  [RECORD ...]                      [OPERAND ...] {:mods [...]} STATEMENT ...)
+(rows [P ...] {RECORD [VALUE ...] ...}  [OPERAND ...] {:mods [...]} STATEMENT ...)
+```
+
+`rows` writes one meaning for many records, each putting its own values for `P ...`: a type, an operation, an order, a number, a
+definition's name. **An operand pattern** stands against the instruction's `:ops`, one for one. A register's name, a number and `nil`
+match only themselves, `_` anything, and any other name is bound to the operand. **The first row that matches is the meaning. An
+instruction that no row matches is refused by name.** So is one whose `:mods` (amd64's `lock`, `rep`) are not exactly the row's; a row
+without the map takes none.
+
+**A name is its value before the instruction.** Every operand and cell a row reads is what it was when the instruction began, whatever
+the row has set since: `(set d (add T a b))` and then `(lt T r a)` is right when `d` and `a` are one register. Only a `let` name that is
+`set` again changes, for loops. Statements happen in their order, so an access that faults does so before the sets after it.
+
+**Expressions.** `T` is `i8 u8 ... i64 u64`, `i128 u128`; a word reads its operands as `T` means their bits, and its value is a `T`.
+
+| words | flat operation |
+|---|---|
+| `(add T a b)` `sub mul div rem and or xor shl shr`, `(neg T a)` `(not T a)` | `num.int`; `shr` of a signed type is arithmetic. A shift by the width or more, a division by 0 and the signed overflow have no meaning here: the row tests or masks first |
+| `(eq T a b)` `ne lt le gt ge` | `num.cmp`: 1 or 0 |
+| `(cv T a)` | `num.conv`: the low bits of `a`, as a `T` |
+| `(wide T a)`, `(join hi lo)`, `(hi w)`, `(lo w)` | `num.conv` and `num.int` on 128 bits |
+| `(if c a b)` | `scf.if`: only the arm taken is evaluated |
+| `(ld T p)` | `flat.load` |
+| `(atomic-load T O p)` `(rmw OP T O p x)` `(cas T O p old new)` | `flat.atomic-*`, `O` C's order; the value found |
+| `(reserve-load T O p)` `(reserve-store T O p x)` | `mach.reserve`; the store's value 0 when it is done |
+| `pc`, `next` | the instruction's address, and the one after it |
+| `(case n K e ...)`, `(bits T)` | chosen and known when the instruction is known: `n` a number by then |
+
+A word whose operands are all numbers is a number: an immediate costs nothing.
+
+**Statements.** `(let n e)`, `(set PLACE e)`, `(st T p e)`, `(atomic-store T O p e)`, `(do e)`, `(fence O)`, `(when c S ...)`, `(while c S ...)`,
+`(seq S ...)`, `(trap c "why")` (a trap when `c`), `(undef CELL ...)` (no defined value: a read of one is refused), and last, at most
+one of `(goto to)`, `(br c to)`, `(call to)`, `(ret address)`, `(refuse "why")`. `to` is the operand `:target` or an address. A row that ends
+otherwise goes on to the next instruction.
+
+**The check** (`problems`) tries every row before any program meets it: each word, type, order and name known, each operand used or
+written `_`, as many operands as the crop's record has, no row behind one that takes everything, nothing after a transfer, and no
+effect done twice by a definition that uses its argument twice.
+
+### 44.2 RISC-V's table
+
+`test/core/mach/riscv64.edn`: 196 records, the integer base, M, A with its orders and the compressed ones. Division by zero and its overflow are
+values, as the manual says. `ret` is a jump through X1 or X5, as §40's `flow` has it. `ecall` and `fence.i` are refused (D4).
+
+### 44.3 The same form on amd64 and arm64
+
+`test/core/kernel/mach-meaning-forms.edn` holds these as small tables, checked by `asm-sample` with the statements they come to. They are not
+A7's and A8's tables, but what those start from.
+
+amd64's `add`, its four widths in one row. `EAX [RAX 0 32 :zero]`, `AX [RAX 0 16 :keep]`, `AH [RAX 8 8 :keep]` do the partial registers, so the row
+says nothing of them; the flags are cells, set like any other and dropped by the lowering where no one reads them:
+
+```
+(add-flags T a b r) (seq (zsp T r) (set CF (lt T r a)) (set OF (msb T (and T (xor T a r) (xor T b r)))) (set AF ...))
+
+(rows [T] {"ADD8rr" [u8] "ADD16rr" [u16] "ADD32rr" [u32] "ADD64rr" [u64]} [d a b]
+      (let r (add T a b)) (set d r) (add-flags T a b r))
+```
+
+A shift by `cl` leaves the flags when it shifts by 0 and leaves `OF` undefined when by more than 1:
+
+```
+(rows [T m] {"SHL32rCL" [u32 31] "SHL64rCL" [u64 63]} [d a]
+      (let n (and u32 CL m)) (let r (shl T a n)) (set d r)
+      (when (ne u32 n 0)
+        (let c (and T (shr T a (sub u32 (bits T) n)) 1))
+        (zsp T r) (set CF c) (set OF (xor u32 (msb T r) c)) (undef AF)
+        (when (gt u32 n 1) (undef OF))))
+```
+
+arm64's `adds` of a shifted register; `W0 [X0 0 32 :zero]`, `WZR :zero`:
+
+```
+(rows [T S] {"ADDSWrs" [u32 i32] "ADDSXrs" [u64 i64]} [d a b k]
+      (let y (shifted T S b k)) (let r (add T a y)) (set d r)
+      (set N (msb T r)) (set Z (eq T r 0)) (set C (lt T r a)) (set V (msb T (and T (xor T a r) (xor T y r)))))
+```
+
+| amd64, arm64 | is written |
+|---|---|
+| `jcc`, `setcc`, `cmovcc`, `b.cond`, `csel` | one definition `(cc c)`, a `case` on the condition's number |
+| a memory operand's five parts | five names of the pattern and a definition `(ea base scale index disp)`; a segment is matched by `nil`, so any other is refused. An absent base reads as 0 |
+| `lock add` | a row of its own with `{:mods [lock]}` and `rmw` |
+| `mul`, `div` through RDX:RAX | the cells by name, `(join RDX RAX)`; the division's error a `trap` before it |
+| `rep movs` | `while` over `let` names, the cells set after |
+| `push`, `call`, `ret` | the stack's cell set, `st` and `ld`; `(ret (ld u64 RSP))` |
+| `ldxr`, `stxr` | `reserve-load`, `reserve-store` |
+
+### 44.4 What is fixed, and what may still move
+
+| fixed (A6, A7 and A8 start from it) | may move |
+|---|---|
+| the table's keys, `row` and `rows`, the pattern's rule, first match, refusal by name, `:mods` exact | a further word where a flat operation has none here (floats: A6; `bswap`, `clz`: A7) |
+| a name is its value before the instruction | a further cell type (`f64`: A6) or key of a view |
+| the words above and what they mean | `:calls`: what else the lowering of calls comes to need |
+
+A word is added with its flat operation in `expressions` or `statements` of `arbace.kernel.asm.meaning` and in the lowering; none is changed.
+
+### 44.5 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A5-B1 | short words, one a flat operation | the operations' own forms with `:attrs` and `:type` | a row is read by eye against the manual; written out, `add`'s flags are 20 operations |
+| CRS23-A5-B2 | a name is its value before the instruction | values as they change | `d` and `a` are often one register; every flag would need its operands saved by hand |
+| CRS23-A5-B3 | partial registers in `:views`, not in the rows | masks in each row | one place to be wrong in, not one an instruction |
+| CRS23-A5-B4 | patterns and first match | conditions inside a row | a special case (`jalr x0, 0(x1)`) is a row, and what no row takes is refused |
+| CRS23-A5-B5 | the table in `test/core/mach/`, not in `asm/ISA/` | beside the crop's table | a change of a meaning leaves the assembly crops' gate keys as they are |

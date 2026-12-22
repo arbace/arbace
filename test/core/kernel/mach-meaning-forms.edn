@@ -1,0 +1,104 @@
+;; The meaning table's form on the other two instruction sets (doc/core/SPEC.md §44.3): amd64's flags, partial registers, undefined
+;; results and lock, arm64's flags and w registers, each on one instruction or two. Not the instruction sets' tables, which are A7's
+;; and A8's: what shows that the form holds them. :cases gives instructions and the statements they come to, or the
+;; words they are refused with.
+[{:table
+  {:isa :asm-amd64
+   :cells [[u64 [RAX RCX RDX RBX RSP]] [flag [CF PF AF ZF SF OF]]]
+   :views {EAX [RAX 0 32 :zero] AX [RAX 0 16 :keep] AL [RAX 0 8 :keep] AH [RAX 8 8 :keep]
+           ECX [RCX 0 32 :zero] CX [RCX 0 16 :keep] CL [RCX 0 8 :keep]}
+   :calls {:stack RSP}
+   :defs
+   {(msb T r) (shr T r (sub u8 (bits T) 1))
+    (zsp T r) (seq (set ZF (eq T r 0)) (set SF (msb T r))
+                   (set PF (and u32 (shr u32 0x9669 (and u32 (xor u32 r (shr u32 r 4)) 15)) 1)))
+    (add-flags T a b r) (seq (zsp T r) (set CF (lt T r a)) (set OF (msb T (and T (xor T a r) (xor T b r))))
+                             (set AF (and u32 (shr u32 (xor u32 (xor u32 a b) r) 4) 1)))
+    (ea base scale index disp) (add u64 (add u64 base (mul u64 index scale)) disp)
+    (cc c) (case c 2 CF 3 (eq u8 CF 0) 4 ZF 5 (eq u8 ZF 0) 12 (ne u8 SF OF) 13 (eq u8 SF OF))}
+   :rows
+   [(rows [T] {"ADD8rr" [u8] "ADD16rr" [u16] "ADD32rr" [u32] "ADD64rr" [u64]} [d a b]
+          (let r (add T a b)) (set d r) (add-flags T a b r))
+    ;; a shift by 0 leaves the flags; by more than 1 leaves OF undefined; AF is undefined
+    (rows [T m] {"SHL32rCL" [u32 31] "SHL64rCL" [u64 63]} [d a]
+          (let n (and u32 CL m)) (let r (shl T a n)) (set d r)
+          (when (ne u32 n 0)
+            (let c (and T (shr T a (sub u32 (bits T) n)) 1))
+            (zsp T r) (set CF c) (set OF (xor u32 (msb T r) c)) (undef AF)
+            (when (gt u32 n 1) (undef OF))))
+    (row ["ADD64mr"] [base scale index disp nil b]
+         (let p (ea base scale index disp)) (let a (ld u64 p)) (let r (add u64 a b)) (st u64 p r) (add-flags u64 a b r))
+    (row ["ADD64mr"] [base scale index disp nil b] {:mods [lock]}
+         (let a (rmw add u64 seq_cst (ea base scale index disp) b)) (let r (add u64 a b)) (add-flags u64 a b r))
+    (row ["JCC_1"] [to c] (br (cc c) to))]}
+  :records {"ADD8rr" 3 "ADD16rr" 3 "ADD32rr" 3 "ADD64rr" 3 "SHL32rCL" 2 "SHL64rCL" 2 "ADD64mr" 6 "JCC_1" 2}
+  :cases
+  [[["ADD32rr" [EAX EAX ECX]]
+    [(let (tmp 0) (add u32 (cv u32 RAX) (cv u32 RCX)))
+     (set RAX (cv u32 (tmp 0)))
+     (set ZF (eq u32 (tmp 0) 0))
+     (set SF (shr u32 (tmp 0) 31))
+     (set PF (and u32 (shr u32 38505 (and u32 (xor u32 (tmp 0) (shr u32 (tmp 0) 4)) 15)) 1))
+     (set CF (lt u32 (tmp 0) (cv u32 RAX)))
+     (set OF (shr u32 (and u32 (xor u32 (cv u32 RAX) (tmp 0)) (xor u32 (cv u32 RCX) (tmp 0))) 31))
+     (set AF (and u32 (shr u32 (xor u32 (xor u32 (cv u32 RAX) (cv u32 RCX)) (tmp 0)) 4) 1))]]
+   [["ADD8rr" [AH AH CL]]
+    [(let (tmp 0) (add u8 (cv u8 (shr u64 RAX 8)) (cv u8 RCX)))
+     (set RAX (or u64 (and u64 RAX -65281) (shl u64 (cv u8 (tmp 0)) 8)))
+     (set ZF (eq u8 (tmp 0) 0))
+     (set SF (shr u8 (tmp 0) 7))
+     (set PF (and u32 (shr u32 38505 (and u32 (xor u32 (tmp 0) (shr u32 (tmp 0) 4)) 15)) 1))
+     (set CF (lt u8 (tmp 0) (cv u8 (shr u64 RAX 8))))
+     (set OF (shr u8 (and u8 (xor u8 (cv u8 (shr u64 RAX 8)) (tmp 0)) (xor u8 (cv u8 RCX) (tmp 0))) 7))
+     (set AF (and u32 (shr u32 (xor u32 (xor u32 (cv u8 (shr u64 RAX 8)) (cv u8 RCX)) (tmp 0)) 4) 1))]]
+   [["SHL32rCL" [EAX EAX]]
+    [(let (tmp 0) (and u32 (cv u8 RCX) 31))
+     (let (tmp 1) (shl u32 (cv u32 RAX) (tmp 0)))
+     (set RAX (cv u32 (tmp 1)))
+     (when (ne u32 (tmp 0) 0) (let (tmp 2) (and u32 (shr u32 (cv u32 RAX) (sub u32 32 (tmp 0))) 1)) (set ZF (eq u32 (tmp 1) 0)) (set SF (shr u32 (tmp 1) 31)) (set PF (and u32 (shr u32 38505 (and u32 (xor u32 (tmp 1) (shr u32 (tmp 1) 4)) 15)) 1)) (set CF (tmp 2)) (set OF (xor u32 (shr u32 (tmp 1) 31) (tmp 2))) (undef AF) (when (gt u32 (tmp 0) 1) (undef OF)))]]
+   [["ADD64mr" [RBX 8 RCX 16 nil RAX] [lock]]
+    [(let (tmp 0) (rmw add u64 seq_cst (add u64 (add u64 RBX (mul u64 RCX 8)) 16) RAX))
+     (let (tmp 1) (add u64 (tmp 0) RAX))
+     (set ZF (eq u64 (tmp 1) 0))
+     (set SF (shr u64 (tmp 1) 63))
+     (set PF (and u32 (shr u32 38505 (and u32 (xor u32 (tmp 1) (shr u32 (tmp 1) 4)) 15)) 1))
+     (set CF (lt u64 (tmp 1) (tmp 0)))
+     (set OF (shr u64 (and u64 (xor u64 (tmp 0) (tmp 1)) (xor u64 RAX (tmp 1))) 63))
+     (set AF (and u32 (shr u32 (xor u32 (xor u32 (tmp 0) RAX) (tmp 1)) 4) 1))]]
+   [["JCC_1" [:target 5]]
+    [(br (eq u8 ZF 0) :target)]]
+   [["ADD64mr" [RBX 8 RCX 16 nil RAX] [rep]] "meaning: ADD64mr has no row with the modifiers [rep]"]
+   [["ADD64mr" [RBX 8 RCX 16 FS RAX]] "meaning: ADD64mr has no row for the operands [RBX 8 RCX 16 FS RAX]"]
+   [["JCC_1" [:target 10]] "case: 10 is none of 2 3 4 5 12 13"]]}
+ {:table
+  {:isa :asm-arm64
+   :cells [[u64 [X0 X1 X2]] [flag [N Z C V]]]
+   :views {W0 [X0 0 32 :zero] W1 [X1 0 32 :zero] W2 [X2 0 32 :zero] WZR :zero XZR :zero}
+   :calls {}
+   :defs
+   {(msb T r) (shr T r (sub u8 (bits T) 1))
+    ;; the operand Rm_and_shift: the kind above the amount's six bits (3, ror, is A8's)
+    (shifted T S x k) (case (shr u32 k 6) 0 (shl T x (and u32 k 63)) 1 (shr T x (and u32 k 63)) 2 (shr S x (and u32 k 63)))}
+   :rows
+   [(rows [T S] {"ADDSWrs" [u32 i32] "ADDSXrs" [u64 i64]} [d a b k]
+          (let y (shifted T S b k)) (let r (add T a y)) (set d r)
+          (set N (msb T r)) (set Z (eq T r 0)) (set C (lt T r a)) (set V (msb T (and T (xor T a r) (xor T y r)))))]}
+  :records {"ADDSWrs" 4 "ADDSXrs" 4}
+  :cases
+  [[["ADDSWrs" [W0 W1 W2 130]]
+    [(let (tmp 0) (shr i32 (cv u32 X2) 2))
+     (let (tmp 1) (add u32 (cv u32 X1) (tmp 0)))
+     (set X0 (cv u32 (tmp 1)))
+     (set N (shr u32 (tmp 1) 31))
+     (set Z (eq u32 (tmp 1) 0))
+     (set C (lt u32 (tmp 1) (cv u32 X1)))
+     (set V (shr u32 (and u32 (xor u32 (cv u32 X1) (tmp 1)) (xor u32 (tmp 0) (tmp 1))) 31))]]
+   [["ADDSWrs" [WZR W1 W2 0]]
+    [(let (tmp 0) (shl u32 (cv u32 X2) 0))
+     (let (tmp 1) (add u32 (cv u32 X1) (tmp 0)))
+     (do (tmp 1))
+     (set N (shr u32 (tmp 1) 31))
+     (set Z (eq u32 (tmp 1) 0))
+     (set C (lt u32 (tmp 1) (cv u32 X1)))
+     (set V (shr u32 (and u32 (xor u32 (cv u32 X1) (tmp 1)) (xor u32 (tmp 0) (tmp 1))) 31))]]
+   [["ADDSWrs" [W0 W1 W2 194]] "case: 3 is none of 0 1 2"]]}]
