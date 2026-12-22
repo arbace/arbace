@@ -412,3 +412,171 @@ definitions 13,348 (the 229 inits). The raising did not change.
 
 **Next**: the Mac's look at its two mutations against the new lowering (the morning); CR2's proof, `bin/core-kernel c --record`,
 after the clean run.
+
+## 2026-12-22 06:0x UTC: the cleanup after the tag
+
+On the user's word ("go ahead with the cleanup and the merges"): the last clean run's clone `.tmp/gate-clean/f94f94c1a...` removed
+(41 GB; its `.logs` kept, the record cites them) and eight worktrees whose commits are in main (chk-872, cppeq-a, cppeq-b,
+gg5-aot-fix-1220, gg5-gate-exit-1220, gg5-gt7-fix-1220, gg5-short-1220, dry-opt1; no report or record names scratch in them;
+dry-opt1's three uncommitted edits kept as `.tmp/keep/worktrees-1222/dry-opt1-7dde5ae35.patch`): 23 GB free to 77 GB. Kept: the
+worktrees of branches still to merge (box-1220, dh1-1220, dh4-1220, judges-census-1220) and the review worktrees.
+
+## 2026-12-22 06:0x UTC: the merges handed to the Mac as task 892; main frozen
+
+The merge plan (.tmp/keep/MERGE-PLAN-1218.md: the fourth rehearsal's 85 merges in eight lines, and every update since, 12-18 to
+12-22) carried out for real by the Mac, which ran the four rehearsals and holds the per-line checks, from main 39fd62f2c onto
+`after-tag-merge-1222` on mac; main frozen here until it lands by a fast-forward. Then here: the plan's "After the last merge" items
+and every branch's owed runs, once at the merged head. The alternative, merging here, would redo the rehearsal's tooling on this
+host for the same resolutions.
+
+## 2026-12-22 06:12 UTC: item 427 ruled; data/c276b answered
+
+c-items-276b-1222 (e84644d1b) models `va_list` as x86-64's `struct __va_list_tag[1]`; gcc 15.2 and clang 23 here agree with ci on
+its three probes (vsize `24 8 1 1 1`, vchain, vcopy; status 0). Item 427 (doc/c/SPEC.md §7.9), ruled by the user as recommended:
+ci keeps its own values inside that layout (gp_offset 48 and fp_offset 176 after `va_start`, reg_save_area unwritten, every
+argument through overflow_arg_area), the prelude's typedef `void *`; not gcc's values (the register save area filled at entry).
+
+## 2026-12-22 07:26 UTC: three rulings (the user)
+
+- Item 429 (c-items-419-1222's scalar_storage_order): refuse only "big-endian"; "little-endian", x86-64's own order, has no effect
+  under gcc and ci already equals gcc, so pr86659-2.c stays a pass (four records move to :scalar-storage-order, not six). The
+  alternative, refusing both orders as built, was not taken.
+- M1 (java-loader-1220's fix round 71eedd952): a method a world superclass lacks is found by the host probe worldSuperHas (a plain
+  Object through superCall; a ClassCastException means the key exists), kept until a host native comes with the re-seed; the
+  alternative, a stage-0 rebuild now, was not taken. Item 440 holds the cases that need the native.
+- The proofs owed on the merged head wait for the night shift (19:00 UTC); by day only light runs and re-records. Running them
+  right after main lands was the alternative.
+
+## 2026-12-22: C items 433 and 434, and data/c433 (07:30 UTC 2026-12-22)
+
+- 433 and 434 are built on c-items-433-1222 (afad0afa0, 74763dc9f, from 5814df3e6), under decision 86. Three folds: a switch
+  index that folds but is no integer constant expression; `__builtin_longjmp` and `__builtin_return` as noreturn; a computed
+  goto whose every destination is one of the function's own labels. The census moved 0 records; the controls failed first.
+- Built, not ruled (both keep code where the answer is unknown): a true fold counts as 1 only for a comparison, `!`, `&&` or
+  `||`; the known-goto rule needs every computed goto known, and a nested function's goto counts as unknown.
+- data/c433 (queue 78389ad13): gcc 15.2 keeps q15, q16, q18 and q19 and drops q17, at -O0 and -O2; clang 23.1.5 the same. So
+  q17 (a label's address taken, no computed goto in the function) is a fold to build; q15 and q16 become table rows.
+- Item 442 (Low): convert_single_case_switch; no probe yet.
+
+## 2026-12-22: the C reconcile, and gcc's check of six self-verdict programs (07:49 UTC 2026-12-22)
+
+- c-reconcile-1222 final at 04b88dcff (dbc67951f plus records): k2c-merge-1221, the C chain, k3-s6, rf-312 and c-judge-852 with
+  after-tag-merge-1222 at 71aaeab67. Its census equals c276b's in all five parts: no row moved. ci-run 69 of 69 at eval and AOT. C eval
+  2379 -> 2397, AOT 2382 -> 2400, read 5475 -> 5479. 438 closed by it (x87-nan.c passes); 435 moot (814's fold is not the code).
+- Six ci-run programs joined :ref-runs-extra (CS299 (c), judged by their own verdict), so no ref-gcc15 rows are made for them. gcc 15.2
+  run once over them (queue e78b63284, data/ciself): five exit 0 at -O0; f16-x87-edges.c exits 1 at -O0 on one row (7d01 + 7e02:
+  gcc -O0 gives 7e02, -O2 7f01, ci 7f01): item 451. x87-nan.c is confirmed at -O0; at -O2 36 rows differ.
+- Item 450: judge_test.ae's stale-refusal test read live records, and medce-1.c now passes: a fixture-only record pair instead.
+
+## 2026-12-22: the review of cr12-next-1221 and cr12-wl-1221, and crt's unsupported x87 encodings (07:52 UTC 2026-12-22)
+
+- A non-author review (the Mac, reports/review-cr12-next-wl-1222.md): both READY, no High or Medium. L1: the stack-move stress
+  misses yields and WCopy (item 453).
+- Item 454: crt, and arm64's templates after it, took x87's unsupported encodings (pseudo-infinity, pseudo-NaN, unnormal,
+  pseudo-zero) as values in compares and in conversions to double and float. gcc 15.2 on x86-64 (queue eed338065, data/rv12) answers as Intel's SDM,
+  vol. 1 §8.2.2: unordered, or the indefinite NaN, each with FE_INVALID; 70 of 130 lines differ from crt's. Fixed on cr12-x87u-1222.
+
+## 2026-12-22: the scores after the merge (08:26 UTC 2026-12-22)
+
+- crops-score --record at the merged tip: 17 of 18 crops' maturity falls (only Haskell keeps 1.0), because P9 (the user, 2026-12-21 10:05 UTC, "Confirm as built")
+  credits a family of controls only when a census row holds it and catches every planted fault: 40 of 156 families today. No check got
+  worse; item 316 fills the rows.
+- Resolutions in 892 by intent: c-dg's stale :builder-refusals entry for ftoi-file-array.c (838 refuses it in the checker), c2r-rustc in :shared,
+  450's fixture-only record pair and judge-test's cut output.
+
+## 2026-12-22: js-shim-881-1222 joins the merge (08:30 UTC 2026-12-22)
+
+- 422 (ruled 12-22, "As built, then all 45"): the JS shim's 45 rows run on the core, 45 equal, 8 controls, 4 judge mutants caught.
+- The merged line at 685f11276 could not build jsi, the shim, jscore or the Bun driver, and no light check showed it. Three faults, each from a merge of
+  two right branches: repr/go's wrap-spelled (8c808999a) refused string spellings go/arbace/js's forms carry; core js-build linked js without libm (queue
+  675); whatwg.ae's embedded files' hashes stale after origins-deep-1217's license notices. Cured by 618ecb402, ee701fdbc, be490aabd, so 881 was
+  merged as 892's last line rather than in the second pass. Alternative considered: main without it, broken until then.
+
+## 2026-12-22: core-build-libm-1222 (08:4x UTC 2026-12-22)
+
+- Two evaluators built outside Arbace's executable did not build, and no check showed it: managedrun (scm's libm and gomath since queue 675; found and
+  cured by mc-scheme-1222, 638ceae9a) and boundrun (the same, and coreflat's a64i since queue 682). Cured in bin/lib/core/{managed,bound}-build. The
+  check that would show it (item 464: each script's package list against its forms' imports, nothing built) is a design so far.
+
+## 2026-12-22: four rulings (09:07 UTC 2026-12-22, the user, each as recommended)
+
+- DH3-D2: j2g's cache first, with holes for position-dependent names, before J2C4's stable names (the order of 2026-12-10 replaced); the count first (DH3a), the store
+  only if a run gets at least a minute shorter. CR11-W19 (c): Wasm's NaN results by the standard's deterministic profile. CR12-P48: SSE3 checked once at load.
+  Item 461: the pragma's little-endian taken as the attribute's.
+- The user raised this host's agents from 8 to 13 (08:59 UTC).
+- 09:09 UTC, the second round, each "Confirm as built (Recommended)": MC-1 to MC-9; CR12-P45 to P47 and P49 to P53; DH2-D1 to D4 with DH3-D1, D3, D4; PS1 to PS6.
+
+## 2026-12-22: core-samples-1222 (09:11 UTC 2026-12-22)
+
+- `bin/core-kernel check` (the core-kernel step, full tier) failed on 21 of 38 samples on the merged line: they kept the text from before the indentation cap
+  (CR6-Q1 (b), c20c310a6). Printed again, forms and metadata equal, only leading spaces moved; 0 failed. Found by core-passes-1222's author.
+- 09:13 UTC, the third round, each as recommended: 401 (a), (b) and 444; CR9b-49, CR9b-50; J-S4-D12 to D15, CR11-W18, W20, W21, CR9b-48; OCaml's loaded-files
+  check with the next change of its evaluator.
+
+## 2026-12-22 09:38 UTC: two x87 regressions on the merged line
+
+Two x87 regressions the merged line carried, found by cr12-x87u-1222's author on the Mac: c-reconcile's qmag had dropped review 775's M3, and the after-tag merge review 780's L1 (test/c/run/x87-nan.c,
+12 rows). Neither file was in a record the merge reran, so its light checks were green. Main landed with them (the alternative, taking 454's crt change and its owed records into the same merge, was larger), cured by the
+CR12 merge. gcc's answers to data/x87u: libgcc's conversions of an x87 value to _Float128 and _Float16 read an unsupported encoding's bits as they stand; only the x87's own instructions call it invalid.
+
+## 2026-12-22 09:48 UTC: the after-tag merges land on main (task 892)
+
+main fast-forwards from 39fd62f2c to ac906d16e, the Mac's `after-tag-merge-1222`: nine lines of merges (the plan of
+.tmp/keep/MERGE-PLAN-1218.md, 85 merges at the fourth rehearsal and what finished since), 1,679 commits, 2,736 files. The core's plan is in it
+through CR12's first slices, with C, C++, Rust, Wasm, JavaScript, Haskell, the AOT line, repr/go and the gate's own changes. The
+Mac's report, by line, with each conflict, run and slip: the queue's reports/after-tag-merge-1222.md.
+
+- Green at the tip: the light checks only (makefile's kin, judge-test's 172 tests, c2j over 52 namespaces, `core-kernel check`, the C
+  corpus ci-run at eval and AOT, C's essentials, the dialects). Read here before landing: no secret, no kernel text, no conflict marker.
+- Red on the way and cured, each its own commit: c-dg-essential (355d10c30), costs-test (b1b4785bd), the dialects read (bae6cbb60),
+  judge-test (3e6444504, ac906d16e), 21 core samples and three generated files (71346ba4d, 7784ddb1c), and evaluators that did not build (js-shim-881-1222, core-build-libm-1222, above).
+- Not run: the gate, and every heavy check the merges owe. The user, 09:37 UTC: "heavy tests should come after the /goal". So main carries
+  what those would find until then; the alternative, holding main for them, was not taken (a consolidation gate never holds main).
+- Known wrong at the tip: x87-nan.c's 12 rows and native-ldconv's order of a pseudo-denormal (below), cured by the CR12 merge.
+- Slips that stay in the history: 6d0246253 (a merge named "tmp", no trailers), 2704070a5 (crops-test red, superseded by 77f968b38).
+- Item 478: `bin/ci check --judge --record` with no run before it rewrites the record without the corpus's rows; a guard is owed.
+
+## 2026-12-22 09:37 UTC: the goal and its allowance (the user)
+
+The user's goal since 09:17 UTC: "having all the engineering done for the core plan". On the allowance: "239% to be burned in less than
+3 days for good ... it is an excellent opportunity to work out the core plan. heavy tests should come after the /goal". So the night shift
+of proofs planned for 19:00 UTC does not start; the owed lists wait and run once, at the head that holds every slice. The slices that
+finished today go through a non-author review and then the second pass of merges.
+
+## 2026-12-22 09:59 UTC: continuous merging (the user); java-loader-1220, java-javac-1220 and core-passes-1222 land
+
+The user: "it is a good idea to do continuous merging and clean up the obsoleted resources frequently". So a branch lands as soon as its
+non-author review is closed and its findings fixed, with the light checks its files need, and its worktree, builds and branch go right
+after. 371 branches whose tips were in main were deleted (312 on mac, 59 here; names and commits in .tmp/keep/branches-merged-1222.txt).
+
+- **java-loader-1220** (71eedd952): the class-file loader's MethodHandles.lookup, a world superclass's protected and unlisted methods,
+  serializable lambdas, type annotations, the line table. Reviewed; M1 ruled (07:26 UTC). Owed: `bin/jvmi check --corpus b2j`.
+- **java-javac-1220** (5202a8161): javac on Arbace refuses and takes options and operands as javac does. Reviewed. Its Main.java and
+  FileManager.java compiled here for the first time, by Arbace's own javac over a patched jdk.compiler (rc 0). Ruled once "after their heavy runs"; those now
+  follow the goal. Owed: javac-tool's build, corpora-test.
+- **core-passes-1222** (772840fcc): inline, dead, forward, fold and sink over the flat dialect (doc/core/SPEC.md §34). The review's high
+  finding (`forward` kept a value into a loop entered by `goto *` through a static label table) fixed, with a fixture and two mutants.
+- Checks here: `core-kernel check` (39 samples, 46 controls, 0 failed), passes-sample (17 judged, 0 bad), 48 namespaces compiled by c2j (0
+  failed), reap and crops-score recorded again.
+
+## 2026-12-22 10:05 UTC: c-items-429-1222 lands
+
+c-items-429-1222 (190ce5dbc, item 429, the user's ruling of 07:26 UTC): `scalar_storage_order("little-endian")` is taken, only "big-endian"
+refused; pr86659-2.c passes at eval and AOT again. Reviewed by a non-author (by reading: the rule, the four rows and the counts agree).
+`#pragma scalar_storage_order little-endian` is still refused: item 461, ruled, next on the Mac. Scores and matrix recorded again.
+
+## 2026-12-22 10:25 UTC: core-wasm-floats-1222 lands
+
+core-wasm-floats-1222 (93e7a255d, doc/core/SPEC.md §22.8): Wasm's floats, bulk memory and tables as the core evaluator's own steps. The
+non-author review's five findings are in it: NaN results by the standard's deterministic profile in one definition (CR11-W19 (c), the user,
+2026-12-22), the evaluator judged by the exact canonical NaN while wai keeps the spec's patterns (CR11-W32, not ruled), a record
+refused when `own` refuses, and the rows that killed surviving mutants. On amd64 here: 318 assertions, 314 equal, 4 `det-nan` (wai's
+NaN bits, #234 to #237; three on arm64), 0 different, 21 controls. Owed: the testsuite's `--record`.
+
+## 2026-12-22 11:09 UTC: core-lower-last-1222 lands
+
+core-lower-last-1222 (9c54e9251, the Mac's A10 with A3; doc/core/SPEC.md §24.21): the last refusals of the Java lowering are gone: a Clojure
+fn passed for a functional interface (fi-adapter, through the host's one adapter object), Clojure vars and constants in a Java
+form's body, and the twin's Java-call counter (StackOverflowError past interp's Rt/MAX_DEPTH). The non-author review (item 490) found no
+fault. arbace.kernel.java compiled by c2j at the merged head: 47 sources, 0 failed. Owed after the core plan: the probes a10fi, a10var and
+p776 on the compiled twin.

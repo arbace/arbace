@@ -34,7 +34,13 @@ cp -R "$root/.tmp/wai/print/mod" "$out/mod"
 mkdir -p "$out/mod/corewasm"
 "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/corewasm.ae" "$out/mod/corewasm" > "$out/print.log" 2>&1 \
   || { cat "$out/print.log" >&2; exit 1; }
-printf 'package main\n\nimport _ "arbace/corewasm"\n' > "$out/mod/waidriver/zz_corewasm.go"
+# the evaluator's judge of a generated NaN (CR11-W19 (c), CR11-W32, doc/core/SPEC.md §22.8): in this copy of wai's
+# driver a scalar result written nan:canonical or nan:arithmetic must be exactly the positive canonical NaN
+# (corewasm.DetNaN); wai's own driver keeps the spec's patterns, and v128's lanes (SIMD, wai's leaves) theirs
+n=$(grep -c 'return nanMatch(rest, v\.L, \(32\|64\))$' "$out/mod/waidriver/main.go" || true)
+[ "$n" = 2 ] || { echo "wasm-build: wai's driver has $n scalar NaN-pattern tests, not 2 (main.go's match)" >&2; exit 1; }
+sed -i 's/return nanMatch(rest, v\.L, \(32\|64\))$/return detNaN(rest, v.L, \1)/' "$out/mod/waidriver/main.go"
+printf 'package main\n\nimport "arbace/corewasm"\n\n// detNaN: the evaluator'"'"'s judge of a scalar NaN pattern (bin/lib/core/wasm-build)\nfunc detNaN(pat string, x uint64, bits int) bool { return corewasm.DetNaN(pat, x, bits) }\n' > "$out/mod/waidriver/zz_corewasm.go"
 (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
    GOCACHE="${WAI_GOCACHE:-$root/.tmp/wai/gocache}" GOMAXPROCS=${GOMAXPROCS:-2} &&
    "$go" build -p 2 -trimpath -o "$out/waicore" ./waidriver/)

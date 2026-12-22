@@ -21,6 +21,7 @@ import com.sun.tools.javac.util.Context;
 import com.sun.tools.javac.util.Log;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
@@ -36,8 +37,8 @@ import jdk.internal.opt.CommandLine;
  * javac on Arbace:
  *
  * <pre>
- * Main [--platform DIR]... [-d DIR] [-sourcepath PATH] [-cp PATH] [--patch-module M=PATH]...
- *      [--module-source-path PATH] [--system none] [--module-path PATH] [-encoding CHARSET]
+ * Main [--platform DIR]... [-d DIR] [-s DIR] [-h DIR] [-sourcepath PATH] [-cp PATH] [--patch-module M=PATH]...
+ *      [--module-source-path PATH] [--system none] [--module-path PATH] [-encoding CHARSET] [-Xstdout FILE]
  *      [JAVAC-OPTION...] [@ARGFILE...] FILE.java...
  * </pre>
  *
@@ -53,15 +54,52 @@ import jdk.internal.opt.CommandLine;
  * other option is javac's (JavacTool.getTask's, e.g.
  * -g:none, -source, --enable-preview, -XD...). @ARGFILE expands as on javac's command line
  * (jdk.internal.opt.CommandLine). A file named twice (by any spelling of its path) is compiled once,
- * under its first name, as by javac's command line. The exit status is javac's: 0 when the compilation succeeds,
- * 1 when it reports errors, 2 for a bad command line.
+ * under its first name, as by javac's command line. An operand that is neither a .java file nor a class name
+ * (Option.SOURCEFILE's), the empty one among them, is javac's invalid flag, a .java operand that does not exist javac's
+ * "file not found" and one that is no regular file javac's "not a file", each reported as javac's Arguments reports it,
+ * its usage after (the user's ruling of 2026-12-18); an option's value is never an operand (OWN, UNSERVED, WITH_ARG:
+ * javac's Option table), and an option javac does not know (Option.lookup's none) is javac's invalid flag, judged in the
+ * command line's order as operands are; -s and -h are the file manager's source and header outputs, -d, -s and -h each
+ * refused as javac refuses an existing non-directory ("not a directory"), -Xstdout FILE javac's: the diagnostics from
+ * there on written to FILE; javac's file manager's options this command line does not serve are refused (unsupported on
+ * Arbace). An option javac's API refuses is reported as javac's command line reports it: the error once, then the usage.
+ * The exit status is javac's: 0 when the compilation succeeds, 1 when it reports errors, 2 for a bad command line.
  */
 public final class Main {
-    /** javac's options that take an argument (the API's, the file manager's are parsed here). */
+    /*
+     * javac's options whose value is the next argument, every name of jdk26u's Option (baf63fb) whose ArgKind is
+     * REQUIRED and whose name ends in neither ':' nor '=' (45 names; a --NAME also takes its value as --NAME=VALUE,
+     * Option.matches), in three sets: those parsed here (OWN: the file manager's this command line serves, and
+     * -Xstdout, javac's Log's, which javac's API refuses as an INFO option, Option.java:586, Arguments.java:259), those
+     * of javac's file manager it does not serve (UNSERVED), and the rest (WITH_ARG), handed to javac's API with their
+     * value (-encoding among them: the file manager's, handed to it by the API). Until java-javac-1220's second round a
+     * value of an option missing from WITH_ARG was read as an operand (-h ./hdr: "invalid flag: ./hdr").
+     */
+    static final Set<String> OWN = Set.of("-d", "-s", "-h", "-sourcepath", "--source-path", "-cp", "-classpath",
+            "--class-path", "--module-source-path", "--system", "--module-path", "-p", "--patch-module", "-Xstdout",
+            "--platform");
+    static final Set<String> UNSERVED = Set.of("--processor-path", "-processorpath",
+            "--processor-module-path", "--boot-class-path", "-bootclasspath", "-extdirs", "-endorseddirs",
+            "--upgrade-module-path", "--multi-release");
     static final Set<String> WITH_ARG = Set.of("-source", "--source", "-target", "--target", "--release",
-            "-encoding", "-Xmaxerrs", "-Xmaxwarns", "--add-exports", "--add-reads", "--add-modules",
-            "--limit-modules", "--module-version", "-processor", "--default-module-for-created-files",
-            "-profile");
+            "-encoding", "-Xmaxerrs", "-Xmaxwarns", "--add-exports", "--add-opens", "--add-reads",
+            "--add-modules", "--limit-modules", "--module-version", "--module", "-m", "-processor",
+            "--default-module-for-created-files", "-profile", "--debug", "--should-stop", "--diags");
+
+    /** Option's primary name of an option's spelling, as javac's req.arg names it. */
+    static String primary(String a) {
+        return switch (a) {
+            case "-sourcepath" -> "--source-path";
+            case "-cp", "-classpath" -> "--class-path";
+            case "-p" -> "--module-path";
+            case "-processorpath" -> "--processor-path";
+            case "-bootclasspath" -> "--boot-class-path";
+            case "-source" -> "--source";
+            case "-target" -> "--target";
+            case "-m" -> "--module";
+            default -> a;
+        };
+    }
 
     static List<File> path(String p) {
         List<File> fs = new ArrayList<>();
@@ -86,6 +124,40 @@ public final class Main {
         int sep = s.indexOf('/');
         return sep != -1 ? SourceVersion.isName(s.substring(0, sep)) && SourceVersion.isName(s.substring(sep + 1))
                 : SourceVersion.isName(s);
+    }
+
+    /**
+     * A bad command line as javac's Arguments reports one (errorMode LOG: the error, then Arguments.init's usage,
+     * javac.msg.usage with javac's own name): the status 2, CMDERR.
+     */
+    static int usage(PrintWriter err, String msg) {
+        err.println("error: " + msg);
+        err.println("Usage: javac <options> <source files>");
+        err.println("use --help for a list of possible options");
+        err.flush();
+        return 2;
+    }
+
+    /**
+     * A message of javac's API without its "error: ": Arguments' errors in API mode carry the diagnostic formatter's
+     * prefix (Arguments.reportDiag: Log.localize, JavacMessages.getLocalizedString's diagFormatter; Option's
+     * InvalidValueException likewise, OptionHelper.newInvalidValueException), which javac's command line prints once.
+     */
+    static String unprefixed(String m) {
+        return m != null && m.startsWith("error: ") ? m.substring("error: ".length()) : m;
+    }
+
+    /**
+     * Arguments.validate's checkDirectory (jdk26u Arguments.java:879-890), for -d, -s and -h in that order: the first
+     * value naming an existing file that is no directory, as typed; null when there is none.
+     */
+    static String notDirectory(String... values) {
+        for (String v : values) {
+            if (v != null && new File(v).exists() && !new File(v).isDirectory()) {
+                return v;
+            }
+        }
+        return null;
     }
 
     /** FSInfo.getCanonicalFile's path: the real one, else the absolute. */
@@ -125,6 +197,14 @@ public final class Main {
         List<File> sourcePath = null;
         List<File> classPath = null;
         File out = null;
+        File sourceOut = null;
+        File headerOut = null;
+        // -d, -s and -h as typed (javac's checkDirectory names the option's value)
+        String outV = null;
+        String sourceOutV = null;
+        String headerOutV = null;
+        // --module (-m): Arguments.validate's isEmpty allows no operand (jdk26u Arguments.java:459-468)
+        boolean module = false;
         List<String[]> patches = new ArrayList<>();
         String moduleSourcePath = null;
         String modulePath = null;
@@ -133,16 +213,55 @@ public final class Main {
         for (int i = 0; i < args.size(); i++) {
             String a = args.get(i);
             boolean more = i + 1 < args.size();
+            // an option parsed here or refused here: its value, --NAME=VALUE's or the next argument (javac's
+            // Option.handleOption: none left is req.arg)
+            String v = null;
+            int eq = a.startsWith("--") ? a.indexOf('=') : -1;
+            if (eq > 0 && (OWN.contains(a.substring(0, eq)) || UNSERVED.contains(a.substring(0, eq)))) {
+                v = a.substring(eq + 1);
+                a = a.substring(0, eq);
+            } else if (OWN.contains(a) || UNSERVED.contains(a)) {
+                if (!more) {
+                    return usage(err, primary(a) + " requires an argument");
+                }
+                v = args.get(++i);
+            }
+            if (UNSERVED.contains(a)) {
+                // javac's file manager's options this command line does not serve (no processor, boot or upgrade path,
+                // no multi-release): refused as --system's and --module-path's are, never read as operands
+                err.println("error: unsupported on Arbace: " + a + " " + v);
+                err.flush();
+                return 2;
+            }
             switch (a) {
-                case "--platform" -> platforms.add(new File(args.get(++i)));
-                case "-d" -> out = new File(args.get(++i));
-                case "-sourcepath", "--source-path" -> sourcePath = path(args.get(++i));
-                case "-cp", "-classpath", "--class-path" -> classPath = path(args.get(++i));
-                case "--module-source-path" -> moduleSourcePath = args.get(++i);
-                case "--system", "--module-path" -> {
-                    String v = args.get(++i);
+                case "--platform" -> platforms.add(new File(v));
+                case "-d" -> {
+                    out = new File(v);
+                    outV = v;
+                }
+                case "-s" -> {
+                    sourceOut = new File(v);
+                    sourceOutV = v;
+                }
+                case "-h" -> {
+                    headerOut = new File(v);
+                    headerOutV = v;
+                }
+                case "-Xstdout" -> {
+                    // javac's Option.XSTDOUT (jdk26u Option.java:586-596): the log's writers from here on, a FileWriter
+                    // on FILE; one that cannot be opened is error.writing.file, an InvalidValueException (its usage after)
+                    try {
+                        err = new PrintWriter(new FileWriter(v), true);
+                    } catch (IOException e) {
+                        return usage(err, "error writing " + v + "; " + e.getMessage());
+                    }
+                }
+                case "-sourcepath", "--source-path" -> sourcePath = path(v);
+                case "-cp", "-classpath", "--class-path" -> classPath = path(v);
+                case "--module-source-path" -> moduleSourcePath = v;
+                case "--system", "--module-path", "-p" -> {
                     boolean as = a.equals("--system") ? v.equals("none") : v.isEmpty() || missingOnly(v);
-                    if (as && a.equals("--module-path") && !v.isEmpty()) {
+                    if (as && !a.equals("--system") && !v.isEmpty()) {
                         modulePath = v;
                     }
                     if (!as) {
@@ -152,23 +271,54 @@ public final class Main {
                     }
                 }
                 case "--patch-module" -> {
-                    String p = args.get(++i);
-                    int eq = p.indexOf('=');
-                    if (eq <= 0) {
-                        err.println("error: bad value for --patch-module: " + p);
+                    int peq = v.indexOf('=');
+                    if (peq <= 0) {
+                        err.println("error: bad value for --patch-module: " + v);
                         err.flush();
                         return 2;
                     }
-                    patches.add(new String[] {p.substring(0, eq), p.substring(eq + 1)});
+                    patches.add(new String[] {v.substring(0, peq), v.substring(peq + 1)});
                 }
                 default -> {
-                    if (a.startsWith("-")) {
+                    // javac's Arguments.doProcessArgs (jdk26u Arguments.java:371-411): an argument starting with '-' is
+                    // the first option of all that matches it (Option.lookup over getJavaCompilerOptions, every option,
+                    // Option.SOURCEFILE among them: "-x.java" is a source file); none is an invalid flag, the first
+                    // stopping the command line, before any later argument is judged
+                    Option o = a.startsWith("-") ? Option.lookup(a) : null;
+                    if (a.startsWith("-") && o == null) {
+                        return usage(err, "invalid flag: " + a);
+                    }
+                    module |= o == Option.MODULE;
+                    if (a.startsWith("-") && o != Option.SOURCEFILE) {
+                        if (WITH_ARG.contains(a) && !more) {
+                            return usage(err, primary(a) + " requires an argument");
+                        }
                         opts.add(a);
-                        if (WITH_ARG.contains(a) && more) {
+                        if (WITH_ARG.contains(a)) {
                             opts.add(args.get(++i));
                         }
-                    } else {
+                    } else if (a.endsWith(".java")) {
+                        // javac's Option.SOURCEFILE.process, in the command line's order: a .java operand that does not
+                        // exist is file.not.found, one that is no regular file (a directory) file.not.file, each naming
+                        // Paths.get(option) (jdk26u Option.java:797-805), the operand's path normalized as java.io.File's
+                        // getPath normalizes it on Unix (a//X.java: a/X.java)
+                        File file = new File(a);
+                        if (!file.exists()) {
+                            return usage(err, "file not found: " + file.getPath());
+                        }
+                        if (!file.isFile()) {
+                            return usage(err, "not a file: " + file.getPath());
+                        }
                         files.add(a);
+                    } else if (className(a)) {
+                        files.add(a);
+                    } else {
+                        // javac's Arguments.doProcessArgs: an operand Option.SOURCEFILE does not match (not a .java
+                        // file, not a type's name or MODULE/TYPE: "//", the empty one) is an invalid flag, the first
+                        // stopping the command line; until the user's ruling of 2026-12-18 it reached the file manager,
+                        // whose PathFileObject refuses a directory with an IllegalArgumentException no one caught
+                        // (test/java/divergences.edn's :javac-operand-directory, retired with it)
+                        return usage(err, "invalid flag: " + a);
                     }
                 }
             }
@@ -183,6 +333,15 @@ public final class Main {
         if (moduleSourcePath != null) {
             fm.setModuleSourcePath(moduleSourcePath);
         }
+        // -s and -h: one directory each (javac's per module ones under --module-source-path are not served)
+        if (moduleSourcePath != null && (sourceOut != null || headerOut != null)) {
+            err.println("error: unsupported on Arbace: "
+                    + (sourceOut == null ? "-h" : headerOut == null ? "-s" : "-s and -h") + " with --module-source-path");
+            err.flush();
+            return 2;
+        }
+        fm.setSourceOutput(sourceOut);
+        fm.setHeaderOutput(headerOut);
         // a file named twice, by any spelling, compiled once under its first name, as javac's command
         // line: Arguments keeps its files in a set, made file objects whose equality is the canonical
         // path (JavacFileManager.getJavaFileObjectsFromPaths, FSInfo.getCanonicalFile) in a set too;
@@ -199,10 +358,18 @@ public final class Main {
             }
             File file = new File(f);
             if (named.add(canonical(file))) {
-                units.add(fm.source(file));
+                try {
+                    units.add(fm.source(file));
+                } catch (IllegalArgumentException e) {
+                    // the file manager's refusal (PathFileObject's: a directory named NAME.java) is javac's
+                    // Option.SOURCEFILE's file.not.file for a .java operand that is no regular file
+                    return usage(err, file.isDirectory() ? "not a file: " + f : e.getMessage());
+                }
             }
         }
-        if (units.isEmpty() && classNames.isEmpty()) {
+        // javac's Arguments.validate: no operand is allowed with --module, whose module's files javac gathers itself
+        // (jdk26u Arguments.java:424-468)
+        if (units.isEmpty() && classNames.isEmpty() && !module) {
             err.println("error: no source files");
             err.flush();
             return 2;
@@ -211,8 +378,17 @@ public final class Main {
         boolean compiledRan;
         Log log;
         JavaCompiler comp;
+        // javac's API's Arguments.init (errorMode ILLEGAL_ARGUMENT, jdk26u Arguments.java:250-262): an option it refuses
+        // (one outside its BASIC group, a bad value, --release's unsupported version) is javac's command line's
+        // Arguments.init error, printed once and followed by the usage (Arguments.java:194-205), status 2
+        final JavacTaskImpl task;
         try {
-            JavacTaskImpl task = (JavacTaskImpl) JavacTool.create().getTask(err, fm, null, opts, classNames.isEmpty() ? null : classNames, units);
+            task = (JavacTaskImpl) JavacTool.create().getTask(err, fm, null, opts,
+                    classNames.isEmpty() ? null : classNames, units);
+        } catch (IllegalArgumentException e) {
+            return usage(err, unprefixed(e.getMessage()));
+        }
+        try {
             // javac's Main.compile: the file manager given the context once the options are
             // processed ("reinit with options"), before they are validated
             Context context = task.getContext();
@@ -223,6 +399,14 @@ public final class Main {
                 fm.handleOption(Option.MODULE_PATH, modulePath);
             }
             log = Log.instance(context);
+            // javac's Main.compile: Arguments.validate after the file manager's options, its checkDirectory over -d, -s
+            // and -h (jdk26u Main.java:262-280, Arguments.java:483-491): log.error, no usage, status 2, nothing compiled
+            String nd = notDirectory(outV, sourceOutV, headerOutV);
+            if (nd != null) {
+                err.println("error: not a directory: " + nd);
+                err.flush();
+                return 2;
+            }
             // whether JavaCompiler.compile ran (it prints the counts at its end, whatever stopped it): its
             // COMPILATION event, the listener removed at once so that no later taskListener.isEmpty() sees it
             // (compile's todo.retainFiles, the events' guards); a source read is no witness, an error of
@@ -243,7 +427,8 @@ public final class Main {
             // the context's compiler (the task's cleanup closed it; its counts' printing needs the log alone)
             comp = JavaCompiler.instance(context);
         } catch (IllegalArgumentException | IllegalStateException e) {
-            err.println("error: " + e.getMessage());
+            // the API's Arguments.validate (errorMode ILLEGAL_STATE): javac's command line logs it, no usage
+            err.println("error: " + unprefixed(e.getMessage()));
             err.flush();
             return 2;
         }
