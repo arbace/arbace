@@ -280,6 +280,18 @@
 
 (defn- esc ^String [^String n] (str/replace n "/" "__"))
 
+(defn only-select
+  "The files of a part (mine, of the corpus's names) an --only list's text selects, by NAME or gxx-dg/NAME (blank and # lines
+  apart). fail-open-3-1222: a listed name g++.dg does not hold (a file gone, a typo) was dropped; it is refused. A part the
+  list selects no file of judges none, which its judge fails (judge-cmd, own-cmd)."
+  [names mine ^String text]
+  (let [ws (into #{} (remove #(or (str/blank? %) (.startsWith ^String % "#")) (map str/trim (str/split-lines text))))
+        known (into #{} (mapcat (fn [n] [n (str corpus "/" n)])) names)
+        stray (sort (remove known ws))]
+    (when (seq stray)
+      (throw (ex-info (str "--only: " (count stray) " names not of " corpus ": " (str/join " " (take 5 stray))) {})))
+    (filterv #(or (ws %) (ws (str corpus "/" %))) mine)))
+
 (defn lists
   "WORK/PART/dg.edn (each file's run and directives) and WORK/PART/run.tsv (NAME, STD, G++'S ARGS, CLANG'S ARGS) of the
   part's files under GXXDG (g++.dg's directory), only those of ONLY (a file of names, one a line) when given, every
@@ -297,10 +309,7 @@
         texts (into {} (map (fn [n] [n (slurp-latin1 (str root "/" n))]) names))
         mine (filterv #(= (keyword part) (part-of % (get texts %))) names)
         n-part (count mine)
-        mine (if only
-               (let [ws (into #{} (remove #(or (str/blank? %) (.startsWith ^String % "#")) (map str/trim (str/split-lines (slurp only)))))]
-                 (filterv #(or (ws %) (ws (str corpus "/" %))) mine))
-               mine)
+        mine (if only (only-select names mine (slurp only)) mine)
         mine (if (and sample (> (long sample) 1)) (vec (take-nth (long sample) mine)) mine)
         d (str work "/" part)]
     (.mkdirs (java.io.File. d))
@@ -775,6 +784,8 @@
             rd (read-edn (str d "/read.edn") {})
             gx (merge ref (read-edn (str d "/gxx.edn") {}))
             rows (vec (for [[nm dd] dg] (row-of classes part nm dd (get rd nm) (get gx (str corpus "/" nm)))))
+            ;; fail-open-3-1222: a part that judged no file (its lists or reads empty) passed
+            none (when (empty? rows) [[part :fail "no file judged (the part's lists or reads are empty)"]])
             rfile (if (= part "preprocess") preprocess-record-file record-file)
             committed (into {} (map (juxt first identity) (read-edn rfile [])))
             now (into {} (map (juxt first identity) rows))
@@ -796,7 +807,7 @@
               unrec (count (remove #(or (:unsupported (val %)) (let [g (get gx (str corpus "/" (key %)))] (and (= (:std (val %)) (:std g)) (= (:gxx (val %)) (:args g))))) dg))]
           (println (format "  g++'s reference: %d files not recorded at their standard; %d passes whose directives g++ does not give" unrec (count passes-differ))))
         (spit (str d "/rows.edn") (str "[\n" (str/join "\n" (map pr-str rows)) "\n]\n"))
-        (swap! failing into (concat unclassed regress (controls part dg rd)))
+        (swap! failing into (concat none unclassed regress (controls part dg rd)))
         (when record
           (let [keep (remove (fn [[id]] (contains? now id)) (vals committed))
                 all (sort-by first (concat keep (map (fn [r] (vec (take 3 r))) rows)))]
@@ -922,7 +933,9 @@
     (let [committed (into {} (map (juxt first identity) (read-edn own-record-file [])))
           regress (for [[id res reason] rows :let [o (get committed id)] :when (and o (= :pass (second o)) (not= :pass res))]
                     [id :fail (str "regression: recorded own pass, now " reason)])
-          bad (concat regress (controls "dg-error" dg rd))]
+          ;; fail-open-3-1222: an own run that judged no file passed
+          bad (concat (when (empty? rows) [["dg-error" :fail "no file judged (the own run's lists or reads are empty)"]])
+                      regress (controls "dg-error" dg rd))]
       (doseq [r (take 40 bad)] (println "FAIL" (first r) (nth r 2)))
       (when (seq bad) (println (count bad) "failing"))
       (reset! own-status (if (seq bad) 1 0)))

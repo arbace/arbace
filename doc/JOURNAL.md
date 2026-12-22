@@ -1041,3 +1041,23 @@ stays on jsi's machine, named and counted, the rest of its unit compiled (the la
 gate's builds. A gate step for the managed compilers is still missing for JavaScript and Python.
 
 With it oneshot-1222 (d9144e570; §32.17, tools/oneshot): the one-shot capture route that MC-4 (a) and CRS7 (b) ask for, measured and not built: of 1,641 captures by call/cc in 24 Scheme programs none could take it. Whether it waits is asked of the user (MC-50).
+
+## 2026-12-22 17:19 UTC: fail-open-2-1222 lands
+
+fail-open-2-1222 (702b456d1): the next four places of the sweep where a gate step could pass without judging: goi's essential programs are each held to :pass (all 828 are); C23's round trip keeps its own exit status (0 on main); a native control of repr/go whose two files are in the run and that no level judged fails the check; the ISA emulators' injected controls state the
+status they must end with (measured on the emulator builds of 12-17). Read by the main session, a non-author; its four tests pass on the merged tree. Not run: repr/go's whole native check and the emulators' loops on a build of main; both belong to steps that are due at the final head, where a wrong refusal would show.
+
+## 2026-12-22 17:37 UTC: fail-open-3-1222 lands: the sweep is done
+
+fail-open-3-1222 (87e8342f3): the rest of the sweep for gate steps that can pass without judging. A control whose subject the run holds, but whose dump, row or reason is missing, is `:unjudged` now and fails (C's tokens, parse and round trip); a listed name that the corpus does not hold is refused (C++'s diagnostics, OCaml, Python, goi, repr/go);
+a part that judged no file fails; the assembler's controls fail when a file of a corpus that ran whole is gone. One was a real hole: goi's annotations took the parsed forms of Go's sources whenever their directory existed, also those of an older reader or of a read that failed; they are reused only under a key now (the corpus, Go's version, the reader), so the
+first run after this reads them again. Read by the main session, a non-author; its seven tests pass on the merged tree. No crop's step has run whole with it: at the final head a control may show as :unjudged that was silently left until now, and that would be a finding, not a fault of the step.
+
+## 2026-12-22 17:48 UTC: c-flat-aot-1222 and clj-build-1222 land, both off by default
+
+c-flat-aot-1222 (8c06835d2; doc/core/SPEC.md §16.25 on, FL11 (a)): C's own ahead-of-time route can take its Go forms from the flat unit through flatc instead of the older translator cf2g: CI_AOT_ROUTE=flat, cf2g the default. The non-author review found no program whose forms differ between the two; its findings were in the frame: a run stopped early could leave its
+mark on another's (what a corpus's runs are is written among them now), bin/gate let the switch through (it drops it and seven others now), and a fallback to cf2g would not have been noticed (the number of functions flatc compiled is counted and required). The retirement of cf2g's expression cases (c-flat-aot-retire-1222) is built and does NOT land before six
+comparison runs over the C, C++, LLVM IR, Rust and Rust std corpora; the review found that its keys lacked arbace/kernel, cured there. No C++ or Rust program has been compared by both routes yet.
+
+clj-build-1222 (2ec149415; §33.9 and §33.10, doc/go/BUILD.md): with ARBACE_C2J_CORE=1 a build takes the Java forms of the namespaces that the core judges equal from the core's emitter, and c2j's store may keep them; off by default. The review found one stale answer when both switches are on (a call to a variable declared before its protocol asked the live
+variable, which no key holds): the analysis writes its answer on the call now. No namespace of the core's has run as compiled Go in a build; clj-run-1222, which did that for two programs by hand, follows. Owed before the switch goes on: that run, the whole tree's compile from the core cold and warm, the suites, the fixpoint.
