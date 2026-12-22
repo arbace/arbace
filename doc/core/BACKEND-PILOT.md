@@ -3684,7 +3684,7 @@ Decimal floating point stays refused by name.
 `__builtin_va_arg_pack` passes the caller's own variadic arguments on: the call's record holds the bytes and the number of a
 variadic area (word 3), a callee that packs copies them after the arguments it was written with; `_len` reads the number. What
 gcc gives for a pack passed on inside another pack changes with its `-O` level, so no fixture has one. A wide argument of more limbs than the parameter is cut to it; of
-fewer, refused by name, as is a call without a prototype whose argument is of another class (undefined in C).
+fewer, refused by name (a fault at run time where its type is known only then: the result of a call through a pointer to functions of several), as is a call without a prototype whose argument is of another class (undefined in C).
 
 ### 29.5 arm64
 
@@ -3710,7 +3710,7 @@ programs gave:
 |---|---|---|
 | `ops`, its six faults | as gcc's but `floats` | the same |
 | `start` | as gcc's but `cpu` (a64i has no `getcpu`) | as gcc's |
-| `calls`, `qf`, `native-wlimbs` | as gcc's | as gcc's |
+| `calls`, `qf`, `native-wlimbs`, `native-wret` | as gcc's | as gcc's |
 | `sig` with a timer of 10 ms | as gcc's but `pending`: no timer interrupts a read there | as gcc's |
 | `thr` | as gcc's but `processes` (it has no fork with a memory of its own) | as gcc's but three values of `processes`: this host cannot `exec` an arm64 file |
 
