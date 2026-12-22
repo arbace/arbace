@@ -755,3 +755,82 @@ host). The non-author review found no wrong value and two MEDIUM (two instructio
 fallbacks not counted), fixed with a mutant each; ten mutants in all, all found. Known and stated: a line event lost when a trace starts inside
 an operator (§32.20). MC-15 to MC-18 are built as recommended, not ruled. Owed: pyi's AOT's records (arbace/python/aot.ae changed); the sample and
 the essential list once at the final head. Haskell follows on mc-haskell-1222.
+
+## 2026-12-22 13:08 UTC: rf-426-1222 lands
+
+rf-426-1222 (dee9de8bb; doc/core/SPEC.md §15.5): items 424 and 426 of the Rust front, written on the Mac. rust-front refuses what rustc 1.99.1
+refuses for an uninitialized binding (E0381), a second assignment (E0384) and a borrow or an assignment of what is not mutable (E0596, E0594), with
+rustc's words at rustc's places, and accepts what it accepts. The non-author review found four false refusals (one a regression) and four wrong
+places; cured by following rustc's own rules (destructuring assignments desugared, then and else states through && and ||, a call of uninhabited
+type ending its path, a body with inline asm left to the older refusal). Fixtures b01 to b44, each new one failing first, each mutant caught;
+rustc at its pin was asked for the places of b15 to b24, n1 to n9 and b41 to b44 (the queue's data/rf426, rf426b): all as the front answers but n2 and
+n6, left unjudged by name in the SPEC. rust-front-essential and rust-core-essential passed at the tip on arm64 (62, 34 and 7; 566 equal). Owed: both
+once on amd64 at the final head.
+
+## 2026-12-22 13:17 UTC: cr8-js-1222 lands
+
+cr8-js-1222 (43aba77ba; doc/core/SPEC.md §36.13 to §36.15), written on the Mac: JavaScript as the third managed world at the core's boundary.
+A program of Scheme, OCaml, JavaScript and C (test/core/bound/trio.*) exchanges numbers, strings, lists, functions, errors, promises and handles through
+one adapter a signature, on the crops' own machines and on the core's evaluators alike: 65 lines, 0 fallbacks. The non-author review found four
+defects, each by a run: the job queue drained inside a running job; a sparse array's length allocated whole; valid functions with default or
+rest parameters refused by the static count (now a range, shared with Python's world: cr8-arity-1222); four mutants no control caught. All fixed, 15 of 15
+mutants caught. CR8-J1 to CR8-J15 and the review's five questions are built as recommended, not ruled. On the merged tree bound-gen changes nothing;
+duo and trio ran at the branch's tip on arm64 (rc 0) and run again with the four-world program on cr8-py-1222's merged head. Two process notes: one
+commit of the branch has no trailers (1377f1ec9), one is a cherry-pick of main's 618ecb402 (328445b4f). Next: Python as the fourth world; records,
+options, results and handles inside types (cr8-types-1222).
+
+## 2026-12-22 13:18 UTC: c2r-line-1222 lands, with the kernel's first ten files
+
+c2r-line-1222 (9940f7786) with k3-first10-1222 (22a0c24a0); doc/core/SPEC.md §15: C to Rust in one line again. k3-first10-1222: ten of Linux 7.3.8's own files
+(the string, number and command line functions, the ring buffer behind printk, e820, the early page tables) printed as Rust, each a kernel object in
+place of the C one, and booting together; the kernel's texts and the boot's scripts are in the kernel-demo repository, not here. Item 423: va_copy and
+va_list parameters by one rule, each parameter's adjusted type. Item 480: 40 red rows of c2r-sample after the merge, cured (29 refused as an empty asm
+template though the asm was lowered; a GNU nested function's definition that hides a file-scope object, taken as gcc takes it; two fixtures changed
+by their point). Item 482: a fixture that does not translate fails the sample unless its refusal is recorded, and a pinned refusal that translates fails
+too, three planted controls. The non-author review found nothing that makes a translation wrong. rustc 1.99.1 at its pin over the 18 rows whose texts are
+new: every build, debug and -O, equal to ci's run; gcc 15.2.0's answers as predicted. D1 to D5 are built as recommended, not ruled. Left: the whole
+sample is rc 1 by c2r-ldouble.c and c2r-complex.c, where gcc says ci is right and c2r wrong (item 481, c2r-481-1222). Owed: c2r-objects-judge,
+c2r-sample whole, c2r over the corpora, rustc on two new fixtures. The boot path's other 13 files follow with k3-path-1222 and k3-boot-1222.
+
+## 2026-12-22 13:20 UTC: go-refused-1222 lands
+
+go-refused-1222 (d5cd2446a; doc/core/SPEC.md §28.12), written on the Mac: the rows of Go's own tests the core's evaluator still refused after generics. A
+generic method's instance as a value, an index by a type parameter's array, an array's key written as a package constant, several variables from one
+region (a call's results, a comma-ok), an initializer's local types. Of 36 rows 29 run equal to goi, 0 different, 5 are refused by name, 2 skipped. The
+non-author review found one wrong output (two function literals on one line whose variables share a name: their types were mixed) and a stale line in
+runtime.Caller, both cured with a mutant each; 38 controls. Built as recommended, not ruled: issue29504 refused by name; two types under one name and
+line refused rather than keyed by column. go-run-sample passed at the tip on arm64 with main at 5e6e15c54 (0 failed). One merge commit has no trailers
+(227e39814). Owed: core-go-run-sample and one whole go --run at the final head.
+
+## 2026-12-22 13:23 UTC: clj-links-1222 lands
+
+clj-links-1222 (1340afe81; doc/core/SPEC.md §33.9): the core's Clojure emitter makes c2j's links. With ARBACE_C2J_CORE (off by default) c2j's back
+end takes a source's units from the core: 34 sources of arbace/, 2,772 units, none left to c2j, and their 18,512 linked call sites are equal to
+c2j's own in caller, variable, arity, signature, conversion, bindings and guard. The non-author review on the Mac found that c2j with the switch off
+no longer wrote main's program (F1: an argument's code left the package graph, so a link could close a Go import cycle) and a function declared
+and never defined (F2); it also saw that the first comparison ignored conversions and bindings. The wider one (`bin/core-kernel clojure-emit
+--links`) found three more faults, all in the core's emitter: a value left unboxed, a call linked that c2j does not link, two sites under one
+number. All fixed, with fixtures (test/core/clojure/linkcycle, links.ae) that failed first. With the switch off the 34 sources' trees are main's but
+for c2j.emit's and c2j.main's own. Census: 2,008 of 2,008 forms in 36 namespaces, 20 controls. CLJE-1 to CLJE-15 are built as recommended, not ruled.
+Owed: a whole go-build, the fixpoint and j2g-edge at the final head (c2j's source changed). Next: the first namespaces from the core run as
+compiled Go (clj-run-1222).
+
+## 2026-12-22 13:31 UTC: cpp-items-444-1222 lands
+
+cpp-items-444-1222 (0a2cf9943; doc/cpp/SPEC.md, doc/c/SPEC.md), written on the Mac: the operand of C++'s `__has_*` operators as libcpp reads it. Over several
+lines outside a directive (444), its name's halves apart and macro-expanded (443), and `__has_extension` with an answer of its own (446): 61 more
+names with g++ 15.2.0's and clang 23.1.5's answers at their pins. The non-author review found two mediums (F1, a name's two halves joined; F2, a
+macro's parenthesised value marked with a function, which the .ae text cannot hold), both cured with mutants. 2,413 round trips of
+the recorded lists, 0 regressions; on the merged tree pp-check --essential rc 0, target verify 37 files, the three fixtures 0 failing. Left open: `omp::` under
+-fopenmp, `__has_feature` at other standards. Owed: `bin/cppi lower-essential` at the final head. The three failures of the enum-header fixture on
+main are not this branch's (872 with 855); their cure is enum-header-1222.
+
+## 2026-12-22 13:46 UTC: wasm-flat2-1222 lands
+
+wasm-flat2-1222 (1af730cd9; doc/core/SPEC.md §22.13, §22.14): Wasm natively, the second step. A memory that grows stays native without a step an access;
+tail calls (return_call, return_call_indirect, return_call_ref) run natively in a bounded stack; memory64's addresses are checked in 64 bits. The non-author
+review found that memory safety holds (no access outside a memory in any probe) and six findings: three MEDIUM (a chain of tail calls whose frames grew; an
+imported function's type taken by its index in the wrong module; a module's own type against another's), three LOW, all fixed, with rows and mutants; fixing the
+second had first left the host's functions without a signature, seen by a row and cured. The whole controls run: 115 verdicts equal on the evaluator and on
+native amd64, every function native, 19 mutants found. CR11-W34 to CR11-W37 are built as recommended, not ruled. Owed: the 64-script corpus once at the final head, arm64
+on hardware. Next: SIMD, exceptions, custom page sizes and wide arithmetic (wasm-flat3-1222).

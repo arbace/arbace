@@ -43,8 +43,31 @@ var (_ = note("c"); _ = note("d"))
 
 var x, y = note("e"), note("f")
 
+const down = 2
+
+// An array literal's key a local constant of the package's constant's name: the evaluator takes only the package's,
+// so the function is goi's.
+func shadowKey() [3]uint8 {
+	const down = 0
+	return [3]uint8{down: 9}
+}
+
+// Two function literals of one line, each a variable a of no read of another type: name and line do not tell their types
+// apart, goi's (the review's rfh), in an initializer and in a function.
+type pair struct{ f, g func() uint16 }
+
+var inits = pair{func() uint16 { var a [9]uint16; a[8] = 1; return 8 }, func() uint16 { var a [2]uint16; a[1] = 5; return 1 }}
+
+func inFunc() pair {
+	return pair{func() uint16 { var a [9]uint16; a[8] = 1; return 8 }, func() uint16 { var a [2]uint16; a[1] = 5; return 1 }}
+}
+
 func main() {
 	fmt.Println(order, x, y)
+	fmt.Println(picked, pick([]uint16{3}, 0))
+	fmt.Println(shadowKey(), [3]uint8{down: 8})
+	fs := inFunc()
+	fmt.Println(inits.f(), inits.g(), fs.f(), fs.g())
 	fmt.Println(Shadow(int64(7)))
 	fmt.Println(Shadow(int8(7)))
 	fmt.Println(Count([]int8{1, 2}))
