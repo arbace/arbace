@@ -23266,11 +23266,18 @@ What is judged, and the results (2026-12-22, amd64):
 - **The cost**: the two runs of c2j 81 and 143 s; j2g 6 to 9 min and 7.5 GiB a side; Go's build 917 s and 11.4 GiB, of it 816 s jrt and
   lang, which are the same on both sides, so the second program takes 45 to 150 s and 5.3 GiB.
 
+**With the review's forms** (2026-12-22, evening): the program also holds the fixtures cr9.forms (the 181 forms of the review of this work,
+one of nearly every kind) and cr9.records, 18 namespaces, 3,101 units of 38 sources from the core, none c2j's; j2g translates every class of both sides,
+the seven records among them. `calls.ae` makes 330 calls of the two, each line its value and classes, what it printed and logged, or its
+exception; the expectation is the tools' host evaluating the same script at each check. CALLSRESULT Of the Go
+forms the 16 packages differ as before, the fixtures' two in 101 declarations, by the kinds recorded and one more: the code c2j writes after a
+`throw` (cr9.forms/d4), which the core leaves out, so that c2j's run has four link sites more.
+
 **What compiling found that comparing had not.** j2g refused six classes of arbace.core, "No accessible method invoke in
 java.lang.Object": a value cast to `IFn`, kept in a local, was called through a local tagged `Object`. The judge does not compare
 the locals' types, and called the forms equal. A cast's local now has the class of the cast, and the judge takes a call of a method
-`Object` has not, or an argument of a known class, from a local that is only an `Object` for a step of its own (`untyped`). It has no other
-rule on a local's type: a wrong one elsewhere is j2g's or Go's to refuse.
+`Object` has not, or an argument of a known class, from a local that is only an `Object` for a step of its own (`untyped`); primitive types it
+reads since the review (§33.3).
 
 **What the namespaces not judged before found**, each a form of `test/core/clojure/cr9/farfield.ae` that differs without its change: a class
 of another namespace found at run time by name, and an `isInstance` of one moved before a call that comes first (an order of effects
@@ -23310,7 +23317,8 @@ code in places, and every baseline of the tree moves. *Recommended: (a)* while t
   the build by their commands alone.
 - The oracle's own driver and more of its files on such a program: j2g's roots for the reflection it uses, so jrt and lang anew.
 - The whole tree with `ARBACE_C2J_CORE=1` through j2g, Go and the suites (§33.8): this program is 16 of its namespaces.
-- `arbace.cpp.sema`, 22,800 lines, judged: it did not finish in 10 minutes.
+- `arbace.cpp.sema`, 22,800 lines, judged: it did not finish in 10 minutes. The other namespaces of arbace.repr.cpp, repr.llvm, repr.c, cpp, c
+  and box (§33.12) were judged before the judge read primitive types: again, by night.
 
 ## 34. The passes over the flat dialect
 
