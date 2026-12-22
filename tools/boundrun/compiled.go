@@ -19,11 +19,13 @@ import (
 // stays on corejs's evaluator; C's flat unit on CR3's. Each package counts its functions' first entries; the facts give them a side.
 
 // compiledSide is a program's compiled sides: Scheme's entry, and the flags of the functions of Scheme's and OCaml's packages; py
-// whether Python's side was compiled (bound-build leaves a module the compiler refuses to the evaluator, named).
+// whether Python's side was compiled. A side the compiler refused (CR8-C4 (a)) has none of these and its reason in refused: bound-build
+// leaves it to its evaluator, by name, and the facts count it so ("count SIDE refused").
 type compiledSide struct {
 	scheme              func(*scm.M)
 	schemeFns, ocamlFns []bool
 	py                  bool
+	refused             map[string]string
 }
 
 var (
@@ -47,7 +49,9 @@ func schemeCompiled() func(*scm.M) {
 	return compiledNow.scheme
 }
 
-func ocamlCompiled() bool { return compiledNow != nil && !skipCompiled("ocaml") }
+func ocamlCompiled() bool {
+	return compiledNow != nil && compiledNow.refused["ocaml"] == "" && !skipCompiled("ocaml")
+}
 func pyCompiled() bool    { return compiledNow != nil && compiledNow.py && !skipCompiled("py") }
 
 // codesOf is c's code objects: c, then its constants' code objects, in preorder (corepy's countCodes).
@@ -73,7 +77,8 @@ func ranOf(fns []bool) int {
 
 // runProgram runs prog by run in mode; compiled is the core run with the compiled sides, its facts rewritten to say so and given the
 // counts: a line a side, "count SIDE RAN TOTAL ELSEWHERE" (the functions that ran compiled, those the unit has, the entries left
-// to another machine: Python's to pyi's loop), "count js -" (no target).
+// to another machine: Python's to pyi's loop), "count SIDE refused" for a side the compiler refused (left to its evaluator, its
+// machine's line naming the reason), "count js -" (no target).
 func runProgram(prog, path, mode, facts string, controls bool, run func(path, mode, facts string, controls bool) int) int {
 	if mode != "compiled" {
 		return run(path, mode, facts, controls)
@@ -90,16 +95,30 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 		if err == nil {
 			t := string(raw)
 			t = strings.Replace(t, "mode core\n", "mode compiled\n", 1)
-			t = strings.Replace(t, "\nscheme the lowered unit on CR7's evaluator\n", "\nscheme the compiled unit on si's machine\n", 1)
-			t = strings.Replace(t, "\nocaml the lowered unit on CR11's evaluator\n", "\nocaml the compiled unit on oi's machine\n", 1)
-			t = strings.Replace(t, "\npy the lowered unit on corepy's evaluator\n", "\npy the compiled module on pyi's machine\n", 1)
+			side := func(name, evaluator, compiled string, count func() string) {
+				line := "\n" + name + " the lowered unit on " + evaluator + "\n"
+				if why := cs.refused[name]; why != "" {
+					t = strings.Replace(t, line, "\n"+name+" the lowered unit on "+evaluator+" (the compiler refused it: "+why+")\n", 1)
+					t += "count " + name + " refused\n"
+					return
+				}
+				t = strings.Replace(t, line, "\n"+name+" "+compiled+"\n", 1)
+				t += "count " + name + " " + count() + "\n"
+			}
+			side("scheme", "CR7's evaluator", "the compiled unit on si's machine", func() string {
+				return fmt.Sprintf("%d %d 0", ranOf(cs.schemeFns), len(cs.schemeFns))
+			})
+			side("ocaml", "CR11's evaluator", "the compiled unit on oi's machine", func() string {
+				return fmt.Sprintf("%d %d 0", ranOf(cs.ocamlFns), len(cs.ocamlFns))
+			})
 			t = strings.Replace(t, "\njs the lowered unit on corejs's evaluator\n", "\njs the lowered unit on corejs's evaluator (no target yet: mc-js-1222)\n", 1)
-			t += fmt.Sprintf("count scheme %d %d 0\ncount ocaml %d %d 0\n", ranOf(cs.schemeFns), len(cs.schemeFns), ranOf(cs.ocamlFns), len(cs.ocamlFns))
 			if prog != "duo" {
 				t += "count js -\n"
 			}
 			if prog == "quartet" {
-				t += fmt.Sprintf("count py %d %d %d\n", corepy.Ran(), pyCodes, corepy.Left())
+				side("py", "corepy's evaluator", "the compiled module on pyi's machine", func() string {
+					return fmt.Sprintf("%d %d %d", corepy.Ran(), pyCodes, corepy.Left())
+				})
 			}
 			os.WriteFile(facts, []byte(t), 0o644)
 		}

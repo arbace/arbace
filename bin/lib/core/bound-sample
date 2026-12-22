@@ -41,7 +41,8 @@
 #   compiled duo, trio and quartet with their managed sides compiled (§36.22; bin/core-kernel bound-build --compiled): each its
 #           expectation's, its runtime controls on compiled closures, a line a side of the functions that ran compiled held to
 #           test/core/bound/compiled.edn; the count's own control (skip-SIDE: a compiled side silently not entered) and three of
-#           the compiler's faults in every side (wind-plain, try-tail, keep-closures), each found
+#           the compiler's faults in every side (wind-plain, try-tail, keep-closures), each found; a side refused (refuse-side) left
+#           to its evaluator by name and found by the record; the compiler's list (:managedc) against its closure and the key
 # Every run of the sample has CORE_BOUND_* unset (env -u), a control's own value alone set (review 798: the caller's switch).
 # Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross|duo|trio|quartet|compiled]...   (default bzip2, mixed and sources;
 # the gate's core-bound names every part, the worlds included, doc/core/SPEC.md §37.2 CS3; compiled is core-bound-compiled's,
@@ -256,6 +257,29 @@ for p in "${parts[@]}"; do
       b=$root/test/core/bound rec=$b/compiled.edn
       ok() { echo "   ok   $1"; }
       bad() { echo "   FAIL $1"; rc=1; }
+      # the compiler's one list (test/gate/steps.edn's :managedc, the review's F1), read by the step's inputs and bound-build's key:
+      # it covers what the compiler's three targets load (their namespaces' closure on the tools' host), and a change planted in
+      # one of its files (arbace/scheme/aot.ae, Scheme's tables) moves the key; each check run first on a list without that file
+      . "$root/bin/lib/host.bash"; . "$root/bin/lib/core/ns-closure"
+      grp() { sed -n "s/^  :$1 \[\(.*\)\]\$/\1/p" "$root/test/gate/steps.edn" | grep -o '"[^"]*"' | tr -d '"'; }
+      # LIST FILES: the files of FILES no path of LIST covers (a path, or a directory ending in /)
+      uncovered() { awk 'NR == FNR { r[$0] = 1; next } { c = 0; for (x in r) if ($0 == x || (x ~ /\/$/ && index($0, x) == 1)) c = 1; if (!c) print }' "$1" "$2"; }
+      kw=$out/compiled-runs/key; rm -rf "$kw"; mkdir -p "$kw"
+      grp managedc > "$kw/list"
+      if ns_closure_files "$(arbace_host_exe)" "$root" arbace.kernel.managedc.scheme arbace.kernel.managedc.ocaml arbace.kernel.managedc.python > "$kw/closure"; then
+        grep -v '^arbace/scheme/aot.ae$' "$kw/list" > "$kw/list-less"
+        if [ -n "$(uncovered "$kw/list" "$kw/closure")" ]; then bad "the compiler's list misses what its targets load: $(uncovered "$kw/list" "$kw/closure" | tr '\n' ' ')"
+        elif [ -z "$(uncovered "$kw/list-less" "$kw/closure")" ]; then bad "control: a list without arbace/scheme/aot.ae passed the closure's check"
+        else ok "the compiler's list (:managedc, $(wc -l < "$kw/list") paths) covers its targets' closure ($(wc -l < "$kw/closure") files); without arbace/scheme/aot.ae it does not"; fi
+      else bad "the compiler's closure not read"; fi
+      for f in $(grp managedc) $(grp core-tables); do mkdir -p "$kw/tree/$(dirname "$f")"; cp -r "$root/${f%/}" "$kw/tree/$(dirname "$f")/"; done
+      k0=$("$root/bin/lib/core/bound-build" --compiler-key) k1=$("$root/bin/lib/core/bound-build" --compiler-key "$kw/tree")
+      echo ';; planted by bound-sample compiled (a copy, never the checkout)' >> "$kw/tree/arbace/scheme/aot.ae"
+      k2=$("$root/bin/lib/core/bound-build" --compiler-key "$kw/tree")
+      rm "$kw/tree/arbace/scheme/aot.ae"; k3=$("$root/bin/lib/core/bound-build" --compiler-key "$kw/tree")
+      if [ "$k0" = "$k1" ] && [ "$k1" != "$k2" ] && [ "$k3" != "$k1" ] && [ "$k3" != "$k2" ]; then
+        ok "control: a change planted in arbace/scheme/aot.ae (a copy of the list's files) moves bound-build's compiled key, and so does its absence"
+      else bad "control: the compiled key did not move (checkout $k0, copy $k1, planted $k2, without $k3)"; fi
       # EXE NAME PROGRAM [VAR=VALUE]: a compiled run, its stdout, stderr, status and facts apart
       crun() { local x=$1 nm=$2 pg=$3; shift 3
         env "${clean[@]}" "$@" "$x" "$pg" "$b/$pg.core" compiled --facts "$cw/$nm.facts" > "$cw/$nm.out" 2> "$cw/$nm.err" < /dev/null
@@ -268,8 +292,11 @@ for p in "${parts[@]}"; do
         for side in scheme ocaml py; do
           line=$(cfact "$nm" "count $side") ; [ -n "$line" ] || continue
           want=$(sed -n "s/.*:$pg .*:$side \[\([0-9]*\) \([0-9]*\)\].*/\1 \2 0/p" "$rec")
+          [ -n "$want" ] || ! grep -q ":$pg .*:$side :refused" "$rec" || want=refused
           got=$line
-          if [ "$got" = "$want" ]; then out+="$side ${got%% *} of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere; "
+          if [ "$got" = refused ]; then out+="$side refused by the compiler, on its evaluator$([ "$want" = refused ] || echo " (the record: ${want:-none})"); "
+            [ "$want" = refused ] || st=1
+          elif [ "$got" = "$want" ]; then out+="$side ${got%% *} of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere; "
           else out+="$side $(echo "$got" | cut -d' ' -f1) of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere (the record: ${want:-none}); "; st=1; fi
         done
         [ -z "$(cfact "$nm" "count js")" ] || out+="js on corejs's evaluator (no target yet)"
@@ -310,7 +337,23 @@ for p in "${parts[@]}"; do
           [ ! -s "$cw/$mt.controls" ] || found+="$pg's controls: $(sed 's/^   FAIL control //' "$cw/$mt.controls" | cut -d: -f1 | tr '\n' ' ')"
         done
         if [ -n "$found" ]; then ok "mutant $mt found: ${found%; }"; else bad "mutant $mt not found"; fi
-      done ;;
+      done
+      # CR8-C4 (a) (the review's F2): a side the compiler refuses (MANAGEDC_MUTANT=refuse-side: every Scheme side refused as one that
+      # names eval is) is left to its evaluator; the program runs as its expectation, the facts name the side refused, the other
+      # sides still compiled, and the record's count fails, since it records the side compiled
+      mt=refuse-side
+      if MANAGEDC_MUTANT=$mt "$root/bin/lib/core/bound-build" --compiled --ensure > "$out/compiled-runs/$mt.build.log" 2>&1; then
+        for pg in duo trio quartet; do
+          cw=$out/compiled-runs/$pg
+          crun "$out/compiled-$mt/boundrun" "$mt" $pg
+          c=$(ccount "$mt" $pg); cst=$?
+          if cexpected "$mt" && [ "$(cfact "$mt" "count scheme")" = refused ] && cfact "$mt" scheme | grep -q 'the compiler refused it: the control refuse-side' \
+               && [ $cst = 1 ] && echo "$c" | grep -q "scheme refused by the compiler, on its evaluator (the record: " \
+               && echo "$c" | grep -q "ocaml [0-9]* of [0-9]* compiled, 0 elsewhere"; then
+            ok "control $mt: $pg as $pg.expect's, its Scheme side on CR7's evaluator by name ($(cfact "$mt" scheme | sed 's/ (the compiler.*//')), found by the record: $(echo "$c" | tr ';' '\n' | grep 'the record' | sed 's/^ //')"
+          else bad "control $mt: $pg: status $(cat "$cw/$mt.status"), scheme $(cfact "$mt" scheme), count $(cfact "$mt" "count scheme"); $c"; fi
+        done
+      else bad "control $mt: not built: $(tail -1 "$out/compiled-runs/$mt.build.log")"; fi ;;
     *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross, duo, trio, quartet, compiled)" >&2; exit 2 ;;
   esac
 done
