@@ -802,6 +802,15 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   c_common_lex_availability_macro, each token through get_token_no_padding, so cpp_get_token): outside a directive the operator,
   its parenthesis and its operand may stand on several lines, and the new-lines are blanks there as the spaces are (after-tag 444:
   `__has_attribute (` NL `unused` NL `)` asked "\n  unused\n", no name, answered 0 with no word; test/cpp/selftest/has-operand).
+  The operand is macro-expanded, one token at a time from the stream, for all six operators (after-tag 443; PR63831, PR65238): a
+  macro to a name or to a scoped name, a function-like macro's invocation, an empty expansion; the expanded name is the one
+  asked, and the one refused when unrecorded (`#define d deprecated` / `__has_attribute(d)` asks `deprecated`). **Open for the
+  user (the author's recommendation, as built):** libcpp's rule for all six, though clang 23, whose column of has.tsv the native
+  reader answers from, expands the operand of `__has_attribute`, `__has_cpp_attribute` and `__has_c_attribute` only, not of
+  `__has_builtin`, `__has_feature` and `__has_extension` (llvm-project-23.1.5's clang/lib/Lex/PPMacroExpansion.cpp,
+  EvaluateFeatureLikeBuiltinMacro's ExpandArgs): for a macro operand of those three the reader asks the expanded name in clang's
+  column, which clang would not; the alternative is the rule of the column's compiler (a configuration key). No recorded list's
+  file has such an operand.
 
 ## 11. Positions, comments and mode `:full`
 

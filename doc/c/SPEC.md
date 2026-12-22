@@ -972,7 +972,12 @@ The reader preprocesses as the reference does for the file's `:std` and `:args`:
   `include` directory (CS32 discusses its place).
 - **`__has_include`, `__has_embed`, `__has_c_attribute`, `__has_attribute`, `__has_builtin`**: answered
   as the reference answers (gcc 15.2 answers `__has_c_attribute(nodiscard)` 202311, clang 23 answers
-  202003: the reference's numbers are the recorded ones).
+  202003: the reference's numbers are the recorded ones). Their operand is read as gcc 15.2's libcpp reads it
+  (gcc/c-family/c-lex.cc, through cpp_get_token): macro-expanded, one token at a time, for `__has_attribute`,
+  `__has_c_attribute`, `__has_builtin`, `__has_feature` and `__has_extension` alike (PR63831, PR65238), and over several lines
+  outside a directive (after-tags 443 and 444, shared with C++'s reader; C's answers moved toward gcc's: `#define C unused` /
+  `__has_attribute(C)` is 1, was 0; `__has_c_attribute(ID(deprecated))` with a function-like `ID` is 202311, where the stream
+  ended there with no error).
 - **`__DATE__`, `__TIME__`, `__TIMESTAMP__`**: from one fixed epoch, the reference's runs recorded with
   the same `SOURCE_DATE_EPOCH` (CS43), so a read is reproducible.
 - `__FILE__`, `__LINE__`, `__COUNTER__`, `__BASE_FILE__`, `__INCLUDE_LEVEL__`: as the text gives them.

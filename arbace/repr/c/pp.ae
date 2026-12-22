@@ -800,19 +800,25 @@
           ts)
       (do (ts-shift ts)
           (let [closed (volatile! false)
+                ;; after-tag 443: the operand's tokens as cpp_get_token gives them, macro-expanded, for every operator here:
+                ;; c_common_has_attribute (__has_attribute, __has_cpp_attribute, __has_c_attribute) and
+                ;; c_common_lex_availability_macro (__has_builtin, __has_feature, __has_extension) take each through
+                ;; get_token_no_padding (gcc-15.2.0's gcc/c-family/c-lex.cc; PR63831, PR65238), so a macro to a name, to a scoped
+                ;; name, a function-like macro's invocation and an empty expansion are read through, one token at a time from the
+                ;; stream (`expand`'s outer mode), the closing parenthesis the first one the expansion gives. (CS143's
+                ;; __has_c_attribute and __has_cpp_attribute expanded the tokens to the first written `)` instead, which broke
+                ;; on a function-like macro's invocation.)
+                next-tok (fn [] (let [w (ArrayList.)]
+                                  (expand c true false ts w)
+                                  (if (pos? (.size w)) (.get w 0) lex/eof-tok)))
                 raw (loop [acc []]
-                      (let [t (ts-shift ts)]
+                      (let [^Tok t (next-tok)]
                         (cond
                           (= (ch t) \)) (do (vreset! closed true) acc)
                           (= (ch t) :eof) acc
                           (blank? t) (recur acc)
                           :else (recur (conj acc t)))))
-                ;; Arbace (CS143): the macros in an attribute name of __has_c_attribute are expanded (C23 6.10.1)
-                toks* (if (contains? #{"__has_c_attribute" "__has_cpp_attribute"} op)
-                        (let [w (ArrayList.)]
-                          (expand c false false (toks (conj raw lex/eof-tok)) w)
-                          (vec (remove #(or (= (ch %) :eof) (= (ch %) \space)) w)))
-                        raw)
+                toks* raw
                 ;; Arbace (CS160): gcc's syntax errors of __has_c_attribute's operand (the identifier, the scope, the closing parenthesis)
                 _ (when (contains? #{"__has_c_attribute" "__has_cpp_attribute"} op)
                     (let [[a b] toks* colons? #(or (= (src %) "::") (= (ch %) \:))]
