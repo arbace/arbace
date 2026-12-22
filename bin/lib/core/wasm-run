@@ -130,6 +130,25 @@ run_wasm_run_sample() {
   elif [ -n "$bad" ]; then
     echo "   FAIL own steps: the evaluator's own instructions run as leaves: $bad"; fails=$((fails + 1))
   else echo "   ok   own steps: $nok modules loaded, no float, bulk-memory or table instruction a leaf (the leaves: $(printf '%s' "$leaves" | tr '\n' ' '))"; fi
+  # the record's control (doc/core/SPEC.md §22.8): `wasm --run --record` never records an own refusal (an operation the
+  # evaluator owns and does not take is to be fixed): a judged run of one row refused own must fail and write nothing, the
+  # same row refused by another class (load) must be recorded
+  local rc cls st; for cls in own load; do
+    rc=$w/record-$cls; rm -rf "$rc"; mkdir -p "$rc/mods/x.wast"
+    printf 'testsuite/x.wast\t%s/x.wast\n' "$rc" > "$rc/scripts.list"
+    printf 'testsuite/x.wast\t%s/plan\t%s/mods/x.wast\n' "$rc" "$rc" > "$rc/plans.list"
+    printf '%s/mods/x.wast/1.wasm\trefused\t%s\tnum.float 1: the control\n' "$rc" "$cls" > "$rc/core.log"
+    printf '["testsuite/x.wast#2" :fail "w2g: 1 calls on the interpreter (a module w2g did not translate)"]\n' > "$rc/rows.core"
+    printf '["testsuite/x.wast#2" :pass ""]\n' > "$rc/rows.wai"
+    printf 'script\tcore_s\twai_s\nx.wast\t0.001\t0.001\n' > "$rc/time.tsv"
+    echo "record $rc/out.edn" > "$rc/record"
+    (cd "$root" && arbace_tool -m arbace.kernel.wasm judge-run "$rc" -) > "$rc/judge.log" 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) && st=0 || st=$?
+    if [ $cls = own ] && [ $st != 0 ] && [ ! -e "$rc/out.edn" ] && grep -q 'FAIL (record) 1 rows refused own' "$rc/judge.log"; then
+      echo "   ok   control record-own: a row refused own is not recorded (rc $st, nothing written)"
+    elif [ $cls = load ] && [ $st = 0 ] && grep -q '"load" 1' "$rc/out.edn" 2>"$rc/grep.err"; then
+      echo "   ok   control record-load: a row refused load is recorded (rc 0)"
+    else echo "   FAIL control record-$cls: rc $st, $(ls "$rc/out.edn" 2>"$rc/ls.err" || echo 'nothing written'): $(tail -2 "$rc/judge.log" | tr '\n' ' ')"; fails=$((fails + 1)); fi
+  done
   (cd "$root" && arbace_tool -m arbace.kernel.wasm mutants "$w" "$root/test/core/kernel/wasm-run-controls.txt") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) || fails=$((fails + 1))
   while IFS=$'\t' read -r nm mo row _; do
     case $nm in ''|';'*) continue ;; esac
