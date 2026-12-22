@@ -26494,3 +26494,90 @@ Not judged: arm64 executables' faults, and images' tables beyond their bytes.
   Recommendation: (a).
 - **CRS13-P7: a core file with no code in it**, Linux's default. (a) Taken when its headers are the executable's, and `where` says that only they
   were compared (**built**); (b) refused, so that every use needs coredump_filter set beforehand. Recommendation: (a).
+
+## 43. Class files on the core and back (CRS23, slice A4)
+
+doc/core/CRS23-DESIGN.md §4 is the plan (D5: class files first at the bytecode's level) and this section what is built: a class file read
+into one unit and printed back to the same bytes. `arbace.kernel.jvm`, over repr/jvm's symbolic layer (doc/jvm/SPEC.md §7). Evaluation is A10's.
+
+### 43.1 The unit
+
+One `unit.java`: `:name` the class, `:methods [[CLASS NAME+DESC] ...]` one per region, `:classes [DECL]` as §24.22's with more keys, and
+`:classfile`, the file's own: `:major :minor :magic :attrs :unreferenced :trailing`, and the producer's choices `:method-order` and `:pins`
+(the constant pool's order where it is not the assembler's).
+
+- Classes are named as `Class.getName` does, members `C/m`, descriptors as the file has them.
+- A field and a method carry `:attrs`, repr/jvm's symbolic forms in the file's order; `(Code)` holds the code's place.
+- A method's code is its region and `:code {:max-stack :max-locals :attrs :end}`. The debug tables stand in `:attrs` as they are and name
+  instructions by label: `:label L3` on the operation, `:end L9` the code's end. `(StackMapTable)` holds that table's place.
+- `:code {:kept [CLASS WHY] :form F}`: a method with no form here (§43.3), F its Code as repr/jvm's forms. It has no region.
+- A string UTF-8 cannot hold (a surrogate alone) is `(mutf8 HEX)`.
+
+### 43.2 The operations
+
+One operation for each instruction. The dialect `jvm` (test/core/cr11.edn) holds only what no operation of the core says; the attributes
+that are new on the others are listed here.
+
+| instructions | operation |
+|---|---|
+| constants | `core.const`: `:null true`; `:ty` with `:value` (i32, i64) or `:bits` (f32, f64, hex); `:string`; `:class`; `:method-type`; `:handle`, `:dynamic` (repr/jvm's entries) |
+| loads, stores, `iinc`, `ret` | `place.get`, `place.set {:local N :ty T}`; `place.set [] {:local N :ty "i32" :add C}`; `cf.indirect-br {:local N}`, `:succ` the places it returns to |
+| the stack's own | `core.nop`: `{:copy 1}` for `dup` (`:words 2` for `dup2`, `:under K` for the `_xK` forms; its results the copies, which are the new top), `{:swap 2}`, `{:discard true}` |
+| arithmetic, `lcmp`, conversions | `num.int`, `num.float`, `num.cmp {:op "three-way"}` (`:nan` -1 or 1), `num.conv {:from :ty}`, `:sat true` from a float to an integer |
+| branches | `cf.cond-br {:on :le :ty "i32" :zero true}` (`:ty "ref"`, `:on :null`), `:succ [TARGET NEXT]`; `cf.br`; `jvm.switch {:low L}` or `{:cases [K ...]}`, `:succ` the default first |
+| `jsr` | `cf.br {:jsr true}`, `:succ [SUBROUTINE NEXT]`; the subroutine's block takes the return address as one more argument |
+| arrays, `new`, casts | `obj.array-get`, `obj.array-set`, `obj.array-len`, `obj.array-new {:ty or :class, :dims}`, `obj.new`, `obj.cast`, `obj.is` |
+| fields, calls | `obj.get`, `obj.set {:member :desc :static}`; `obj.call {:member :desc :dispatch}`, `:itf` where the pool's entry is not the instruction's usual one |
+| `invokedynamic`, monitors | `jvm.call-site {:bootstrap I :name :desc}`; `jvm.monitor-enter`, `jvm.monitor-exit` |
+| `athrow`, returns | `dc.abort {:tag "jvm"}`, `core.return {:ty}` |
+
+`:enc` is there only when the instruction is not the one the assembler would write: `"ldc_w"`, `"wide"`, `"goto_w"`, `"iload"` for local 2,
+`"bipush"` for 3. `:ord` tells two equal pool entries apart; `:pad`, `:count` and `:zero` are bytes other than the usual.
+
+- **Blocks** stand in the code's order and are named by their first instruction's index, `b6`. `cf.br {:fall true}` is no instruction: its
+  block is the next one. A block's arguments are the stack at its start.
+- **A value's type** is a descriptor (`"I"` for all that is an int on the stack), or `(null)`, `(uninit L)`, `(uninit-this)`, `(addr)`, or
+  `(ref)` where no frame and no instruction says the class.
+- **A method's first block** has no name; it takes the receiver and the parameters and puts them in their slots
+  (`place.set {:local S :param true}`, no instruction).
+- **A frame** is `core.nop {:frame true :locals [...]}` at its block's start; the stack is the block's arguments. `:frame` is the frame's
+  form instead of `true` where the assembler would choose another.
+- **The exception table** is `dc.prompt [stack] :succ [HANDLER ...] {:tag "jvm" :rows [R ...] :catch [CLASS-or-nil ...]}`, one for a range,
+  nested as the ranges are, in a block of its own named `p12` (`p12.1` one level in). The handler takes the exception. A range entered in its
+  middle is cut there: its pieces have the same `:rows`. A branch out of a region goes to a block around it.
+- `:loc [:jvm INDEX LINE]` is the instruction's index in its method and its source line. The way back does not read it.
+
+### 43.3 The way back, and what is refused
+
+The lift takes the operations in order, keeps the stack of values, and refuses by name an operation whose operands are not the stack's top,
+a branch that does not pass the stack, and a fall that is not into the next block.
+
+| class | when | what happens |
+|---|---|---|
+| `row-order`, `crossing`, `range` | a row before a row of a range inside its own; two ranges that cross; an empty range | the method is kept as an item |
+| `stack`, `frame`, `falls-off`, `jsr` | code the JVM's verifier refuses | the method is kept as an item |
+| `name`, `desc`, `operand` | a name with a dot, a descriptor that is none | kept, or the class refused when it is the class's own |
+| `no-symbolic`, `unreadable` | repr/jvm's refusals | the class is refused |
+
+### 43.4 The judge
+
+`bin/core-kernel jvm-sample`: each fixture's class file is lowered, printed, read back, its operations defined, lifted and assembled to the same
+bytes, and lowered again to the same unit. The hand-made method's unit is `test/core/kernel/jvm_sample/hand.core`, byte for byte.
+
+### 43.5 What is fixed, and what may still move
+
+| fixed (A10 builds on it) | may move |
+|---|---|
+| the operations and attributes of §43.2; one operation for an instruction | the `:effects` of the `jvm` operations, now `:unknown` |
+| the block rules, the entry block, the prompts' shape and `:rows` | the blocks' names |
+| `:code`, `:label`, `:kept`, `:classfile` | `:classes`' keys, should §24.22's change |
+
+### 43.6 Decisions (built as recommended, not ruled)
+
+- **CRS23-A4-B1: where the four operations live.** The design names `obj.call-site`. (a) A dialect of their own, `jvm`, in cr11.edn (**built**);
+  (b) `obj.call-site`, `obj.monitor-enter`, `obj.monitor-exit` and `cf.switch`, raising `obj` and `cf`. (a) moves no other dialect and no
+  gate step's inputs while the slices are built side by side. Recommendation: (a) now, and (b) if a second crop needs one.
+- **CRS23-A4-B2: a range entered in its middle.** (a) Cut into pieces that share their rows (**built**); (b) kept as an item. (b) loses
+  methods that nest properly. Recommendation: (a).
+- **CRS23-A4-B3: encodings.** (a) `:enc` only where the assembler would choose otherwise (**built**); (b) on every instruction. (b) repeats in
+  every line what the operands say. Recommendation: (a).
