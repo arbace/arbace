@@ -6183,12 +6183,46 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    fixtures print such a NaN without its sign (c2r-complex-annexg.c's show and showf, c2r-complex.c's nosign); a long
    double's NaN, c2r_rt's software, keeps its sign. The alternative, an explicit sign in the printed Rust (each f64 and
    f32 operation that may make a NaN through a c2r_rt function giving x86's default NaN), was not taken: every program's
-   floating arithmetic would change for a sign C leaves unspecified, and LLVM could still fold an operand's NaN.
+   floating arithmetic would change for a sign C leaves unspecified, and LLVM could still fold an operand's NaN. Likewise a
+   zero's sign in a complex division by an infinite divisor (main's re-check, R2, LOW): Annex G's scaling makes a NaN
+   on the way, and the zero's sign follows that NaN's, which Rust leaves open; C leaves it open too (Annex G gives the
+   zero, not its sign there), so no cure, and no fixture prints it.
    (d) *The order rule's rows*: c2r-complex-order.c gains `!=`, `-` and `/`, a member, a complex of another part type on
    the right, a real of another type and an integer real; controls `cx-late-ne`, `cx-late-subdiv`, `cx-late-any`,
    `cx-late-parts`, `cx-late-real`. The re-check's mutant "for integer parts" is equivalent in c2r: an integer real
    operand is converted to the complex type before cplx-bin (num.conv keeps `:real-op` for floating parts alone), so the
    rule's integer test never decides.
+9. **The last commit** (main's re-check of 4b3b59094, its finding 1, HIGH, and main's own faults beside it; gcc 15.2 at -O0
+   and -O2, the re-check's r7-compound.c):
+   (a) *An update's value first*: a compound assignment's value with effects is bound before its place and the place's
+   read (`let vN = VALUE;`, update-place's bind-value), as gcc and ci evaluate it: `g += f()` where f sets g is f's g plus
+   the value, `a[ix()] += f()` calls f, then ix. A real operand made complex keeps its real value, bound. A store (`=`)
+   whose value has effects binds a place that is not fixed (fixed-place-form?: a variable, a static, their members, a
+   constant index of them; `*&raw mut x`) before the value, as gcc takes `a[n] = f()`'s n before f, and a bit-field's value
+   before its unit is read, so `bf.a = f()` keeps f's write to `bf.b`. A place with no such form and a value with no
+   effects print as before. Fixture c2r-compound-order.c (r7-compound.c's 25 lines, gcc's, and `bf=fb`, `bf+=fb`);
+   controls `update-late`, `store-late`. `g += g + f()` stays at ci's 110 (gcc 203): ci reads a scalar operand left to
+   right (doc/c/SPEC.md §11.2), which c2r follows. A local whose address no call can reach is bound too: c2r keeps no set
+   of the address-taken locals, so the kernel objects' texts move by a block (`{ let c2r_vN = ...; n = n.wrapping_add(c2r_vN) }`:
+   object-data2, object-decls, object-path), their values the same.
+   (b) *A value's member's member* (`return mk(a).p.x;`): a member of a call's struct value no place operation consumes is
+   read (place.member's `:rvalue`), as the first member is; before, the place was handed to the printer as a value, which
+   refused it ("an expression form: nil") and lost the program. An element of a value's array member (`mk(a).q[1].y`) is
+   indexed as a decayed array's, no longer "an index of no array or pointer". Fixture c2r-member-call.c (main's program as
+   nest, mknest, usemk and usein); controls `rvalue-member`, `rvalue-index`.
+   (c) *A nil form refused by name*: translate-fn checks each function's item before it goes to the printer; a form holding
+   nil (a value c2r gave no form) refuses the function by name, c2r-shape, "a form holding nil the printer refuses",
+   with the innermost form holding it, not a thrown program. Control `nil-form` (a nil planted in every body).
+   (d) *A float's sign* (main's re-check, R1, MEDIUM, older): `__builtin_signbit` and `__builtin_signbitf` of a float read
+   the float's own bits, not the double it widens to (a negative NaN constant widened at rustc -O came out positive).
+   c2r-builtins.c's `sgnf` line; control `signbitf-wide`, seen by c2r-rustc at -O alone.
+   (e) *The accessors' names* (finding 5, LOW, older): a bit-field's accessors bind c2r_b, c2r_v, c2r_c and c2r_w, names no
+   C program's can be (rust-name gives a C name starting `c2r_` the prefix `c2r_c_`), so a file-scope `b` beside a
+   bit-field no longer prints rustc's E0530; and a program whose accessor binds a static's name is refused by name
+   (static-shadow, "(accessors)"), since rust-front runs what rustc refuses. Fixture c2r-accessor-names.c; control
+   `acc-names`.
+   (f) *gz+gf* (finding 6, LOW, ci's): c2r-complex-order.c keeps the row at ci's 5 4, where gcc prints 14 22: ci's
+   reads-late? asks the right operand's part type too, which c2r ports.
 
 ## 16. CR6: the binary encoding and keys per unit
 

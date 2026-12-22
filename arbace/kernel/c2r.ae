@@ -670,10 +670,35 @@
 (defn- acc-name "A bit-field accessor's name: S_get_f, S_set_f (a raw identifier's r# dropped)." [sname f w]
   (symbol (str (str/replace (str sname) "r#" "") "_" w "_" f)))
 
+(defn- static-shadow
+  "Item 481's last commit (main's re-check, finding 5): the first binding of a function among fn-forms (a parameter, a `let`'s
+  name) that names a static of static-forms, as a sentence (rustc's E0530: let bindings and parameters cannot shadow statics), or
+  nil."
+  [static-forms fn-forms]
+  (let [statics (set (for [f static-forms :when (and (seq? f) (= 'rs/static (first f)))] (if (= 'mut (second f)) (nth f 2) (second f))))
+        bound (fn [f] (concat (when (vector? (nth f 2 nil)) (take-nth 2 (nth f 2)))
+                              (for [x (tree-seq coll? seq f) :when (and (seq? x) (= 'let (first x)))
+                                    :let [p (second x) p (if (and (seq? p) (= :has (first p))) (second p) p)
+                                          p (if (and (seq? p) (= 'mut (first p))) (second p) p)]
+                                    :when (symbol? p)]
+                                p)))]
+    (first (for [f fn-forms :when (and (seq? f) (= 'rs/fn (first f))) b (bound f) :when (contains? statics b)]
+             (str "the function " (second f) "'s binding " b " names the static " b " (rustc's E0530: a binding cannot shadow a static)")))))
+
+(declare bit-accessors*)
 (defn- bit-accessors
+  "bit-accessors*'s forms; C2R_FAULT acc-names their old names (below)."
+  [sname f bit]
+  (cond->> (bit-accessors* sname f bit)
+    (fault? "acc-names") (walk/postwalk-replace {'c2r_b 'b 'c2r_v 'v 'c2r_c 'c 'c2r_w 'w})))
+
+(defn- bit-accessors*
   "A bit-field's pure accessors (§15.3, KDS §4.1): `S_get_f(b: [u8; N]) -> T`, its bits gathered from the run's bytes
   (little-endian), shifted, masked and, signed, sign-extended; `S_set_f(b: [u8; N], v: T) -> [u8; N]`, the run with the low
-  bits of v put in place and every other bit kept. No reference: the run is passed and returned by value."
+  bits of v put in place and every other bit kept. No reference: the run is passed and returned by value. The parameters and
+  locals named c2r_b, c2r_v, c2r_c and c2r_w, names no C program's can be (rust-name's c2r_c_): item 481's last commit (main's
+  re-check, finding 5: `static _Bool b;` beside a bit-field, rustc's E0530 on b, v, c and w). C2R_FAULT acc-names: b, v, c
+  and w again (before)."
   [sname f {:keys [n pos bits r signed]}]
   (let [k0 (quot (long pos) 8) k1 (quot (+ (long pos) (long bits) -1) 8) sh (mod (long pos) 8)
         wide (> (+ sh (long bits)) 64)
@@ -686,22 +711,22 @@
                                                  x (if (= j k0) x (list '<< x (* 8 (- j k0))))]
                                              (if acc (list bor acc x) x)))
                                nil (range k0 (inc k1))))
-        v (list '& (if (zero? sh) 'w (list '>> 'w sh)) (lit* mask))
+        v (list '& (if (zero? sh) 'c2r_w (list '>> 'c2r_w sh)) (lit* mask))
         get-e (if signed
                 (list 'as (list '>> (list 'as (list '<< v (- wb (long bits))) IW) (- wb (long bits))) r)
                 (list 'as v r))
         nm (fn [w] (acc-name sname f w))]
-    [(list 'rs/fn (nm "get") ['b [(symbol "u8") n]] '-> r
-           (list 'let (list :has 'w W) (gather 'b))
+    [(list 'rs/fn (nm "get") ['c2r_b [(symbol "u8") n]] '-> r
+           (list 'let (list :has 'c2r_w W) (gather 'c2r_b))
            get-e)
-     (apply list 'rs/fn (nm "set") ['b [(symbol "u8") n] 'v r] '-> [(symbol "u8") n]
+     (apply list 'rs/fn (nm "set") ['c2r_b [(symbol "u8") n] 'c2r_v r] '-> [(symbol "u8") n]
             (concat
-             [(list 'let (list :has (list 'mut 'c) [(symbol "u8") n]) 'b)
-              (list 'let (list :has 'w W) (list bor (list '& (gather 'c) (lit* keep))
-                                                (let [x (list '& (list 'as 'v W) (lit* mask))] (if (zero? sh) x (list '<< x sh)))))]
+             [(list 'let (list :has (list 'mut 'c2r_c) [(symbol "u8") n]) 'c2r_b)
+              (list 'let (list :has 'c2r_w W) (list bor (list '& (gather 'c2r_c) (lit* keep))
+                                                (let [x (list '& (list 'as 'c2r_v W) (lit* mask))] (if (zero? sh) x (list '<< x sh)))))]
              (for [j (range k0 (inc k1))]
-               (list '= (list :index 'c j) (list 'as (if (= j k0) 'w (list '>> 'w (* 8 (- j k0)))) (symbol "u8"))))
-             ['c]))]))
+               (list '= (list :index 'c2r_c j) (list 'as (if (= j k0) 'c2r_w (list '>> 'c2r_w (* 8 (- j k0)))) (symbol "u8"))))
+             ['c2r_c]))]))
 
 (defn- unit-accessors
   "A bit-field's accessors a volatile access uses (SPEC §12.11), pure too: `S_vget_f(w: U) -> T` of the unit read once, and
@@ -713,12 +738,12 @@
         keep (.andNot (.subtract (.shiftLeft BigInteger/ONE (int wb)) BigInteger/ONE) (.shiftLeft mask (int pos)))
         lit* (fn [^BigInteger v] (list :lit (if (< (.bitLength v) 64) (.longValue v) (bigint v)) u))
         sl (fn [x n] (if (zero? (long n)) x (list '<< x n))) sr (fn [x n] (if (zero? (long n)) x (list '>> x n)))]
-    [(list 'rs/fn (acc-name sname f "vget") ['w u] '-> r
+    [(list 'rs/fn (acc-name sname f "vget") ['c2r_w u] '-> r
            (if signed
-             (list 'as (sr (list 'as (sl 'w (- wb bits pos)) iu) (- wb bits)) r)
-             (list 'as (list '& (sr 'w pos) (lit* mask)) r)))
-     (list 'rs/fn (acc-name sname f "vset") ['v r 'w u] '-> u
-           (list (symbol "|") (list '& 'w (lit* keep)) (sl (list '& (list 'as 'v u) (lit* mask)) pos)))]))
+             (list 'as (sr (list 'as (sl 'c2r_w (- wb bits pos)) iu) (- wb bits)) r)
+             (list 'as (list '& (sr 'c2r_w pos) (lit* mask)) r)))
+     (list 'rs/fn (acc-name sname f "vset") ['c2r_v r 'c2r_w u] '-> u
+           (list (symbol "|") (list '& 'c2r_w (lit* keep)) (sl (list '& (list 'as 'c2r_v u) (lit* mask)) pos)))]))
 
 (defn- layout-assert
   "A struct's or union's layout asserted with the checker's numbers (§15.3, KDS §4.1): `const _: () = assert!(size_of::<S>() ==
@@ -1947,6 +1972,9 @@
                       (machine! :shape (str "a reference to " (:name e))))))
     "place.index" (let [;; a string literal indexed ("foobar"[i]: pr90025, L"ab"[1]): its static's pointer
                         [arr i] (mapv #(if (:str %) (str-ptr % (str-type %)) %) args)
+                        ;; item 481's last commit: a value's array member indexed (`mk(a).q[1]`: cstruct's place.index of the
+                        ;; member's place, no decay) as a decayed array's; C2R_FAULT rvalue-index: not (the pointer refusal)
+                        arr (if (and (:rvalue arr) (:p arr) (not (:arr arr)) (vector? (place-r arr)) (not (fault? "rvalue-index"))) {:arr arr} arr)
                         vix (fn [] (if (some? (:c i))
                                      (if (neg? (compare (:c i) 0)) (machine! :index "a negative constant index") (lit-form (:c i) 'u64))
                                      (list 'as (:e (to-int i 'i64)) 'usize)))]
@@ -1970,10 +1998,15 @@
                       (let [ix (if (some? (:c i))
                                  (if (neg? (compare (:c i) 0)) (machine! :index "a negative constant index") (lit-form (:c i) 'u64))
                                  (list 'as (:e (to-int i 'i64)) 'usize))]
-                        {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
-                         :fx (fx arr i)
-                         :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr))
-                         :vix (or (nil? (:c i)) (:vix (:arr arr)))})
+                        (let [e {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
+                                 :fx (fx arr i)
+                                 :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr))
+                                 :vix (or (nil? (:c i)) (:vix (:arr arr)))}]
+                          ;; item 481's last commit: an element of a value's array (:rvalue) a value too; no place op
+                          ;; consuming it, read
+                          (if (:rvalue (:arr arr))
+                            (let [e (assoc e :rvalue true)] (if (some place-cons (get *cons* (first (results op)))) e (read-place e)))
+                            e)))
                       (ptr-t? (:t arr)) {:p (list '* (offset-form arr i '+)) :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true}
                       (ptr-t? (:t i)) {:p (list '* (offset-form i arr '+)) :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true}
                       :else (machine! :pointer "an index of no array or pointer")))
@@ -1990,7 +2023,13 @@
                              (swap! *f* update :union-member (fnil conj []) (dot '_ f)))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
-                       (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
+                       (let [m (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))]
+                         ;; item 481's last commit: a member of a value's member (`mk(a).p.x`) no place op consumes: read, as
+                         ;; a value's member is below (a place given as a value had no form: the printer's nil). C2R_FAULT
+                         ;; rvalue-member: the place as the value
+                         (if (and (:rvalue v) (not (fault? "rvalue-member")) (not (some place-cons (get *cons* (first (results op))))))
+                           (read-place m)
+                           m))
                        (let [m (cond-> {:p (dot (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))]
                          ;; a value's member no place op consumes (`({ ..; t; }).x - 1`: cstruct loads it nowhere): read
                          (if (some place-cons (get *cons* (first (results op))))
@@ -2154,6 +2193,7 @@
     (when used (machine! :va "a va_list stored behind a pointer, used as a value"))
     (fn [e] (in-unsafe (if (fault? "va-ptr-store") (list 'let '_ e) (list '.write (second x) e))))))
 
+(declare bind-place bind-value fixed-place-form?)
 (defn- store
   "The statements setting place p to value v (converted to its type), and the value (when used)."
   [p v used]
@@ -2168,8 +2208,18 @@
             (machine! :va "a va_list stored into an object that holds no VaList (an array of va_list's element, a member, a static)"))
         v (conv v rt (and t (bool-c? t)))
         ;; C2R_FAULT: a struct copied by reference (the copy's members are the original's)
-        _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))]
-    (cond
+        _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))
+        ;; item 481's last commit (the re-check's finding 1): beside a value with effects, a place whose form reads what the
+        ;; value's call could change bound first (gcc's `a[n] = f()`: n before f), and a bit-field's value bound before its
+        ;; unit is read (`bf.a = f()`: f's write to bf.b kept). C2R_FAULT store-late: neither (before the commit)
+        late? (fault? "store-late")
+        [ppre p] (if (and (:fx v) (not vptr) (not late?) (not (fixed-place-form? (:p p)))) (bind-place p true) [nil p])
+        [vpre v] (if (and (:fx v) (not vptr) (not late?) (:bit p) (not used)) (bind-value v) [nil v])
+        pres (remove nil? [ppre vpre])
+        wrap (fn [r] (cond (empty? pres) r
+                           (:stmt r) {:stmt (apply list 'do (concat pres [(:stmt r)]))}
+                           :else (assoc r :e (apply list 'do (concat pres [(:e r)])))))]
+    (wrap (cond
       vptr {:stmt (vptr (:e v))}
       used
       (if (and (symbol? (:p p)) (not (:unsafe p)) (not (:vol p)))
@@ -2177,30 +2227,63 @@
         (let [tmp (fresh! "t")]
           ;; a bit-field's value is the field's after the store: its low bits, read back
           {:e (list 'do (list 'let tmp (:e v)) (set-form p tmp) (stored-value p tmp)) :t rt :fx true}))
-      :else {:stmt (set-form p (:e v))})))
+      :else {:stmt (set-form p (:e v))}))))
 
 (defn- bind-place
   "A place with effects (`*--p`, `a[i++]`) evaluated once, as ci evaluates an update's place: [binding place], its address
   bound first (`let q = &raw mut PLACE;`, in an unsafe block when the place is reached through one) and the place `*q` after,
-  read and written through the pointer; a place with no effects as it is ([nil p])."
-  [p]
-  (if-not (:fx p)
+  read and written through the pointer; a place with no effects as it is ([nil p]). force: bound whatever its effects (a
+  store's place before a value with effects, item 481's last commit)."
+  [p & [force]]
+  (if-not (or (:fx p) force)
     [nil p]
     (let [q (fresh! "q")
           f (list '&raw 'mut (:p p))]
       [(list 'let q (if (:unsafe p) (in-unsafe f) f))
        (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))])))
 
+(defn- bind-value
+  "Item 481's last commit (the re-check's finding 1): a value with effects bound first (`let vN = v;`), as gcc 15.2 and ci
+  evaluate an assignment's value before its place is read (`g += f()` where f sets g: f's g plus 3): [binding value]; a value
+  with none as it is ([nil v]). A real operand made complex keeps its real value (:real-op), bound, for cplx-bin."
+  [v]
+  (if-not (and v (:fx v))
+    [nil v]
+    (let [t (fresh! "v")
+          ro (when (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v))]
+      (if ro
+        (let [ro2 (-> ro (dissoc :decl-e) (assoc :e t :fx false))
+              cv (conv ro2 (:t v))]
+          [(list 'let t (:e ro)) (assoc cv :real-op ro2 :real-e (:e cv))])
+        [(list 'let t (:e v)) (-> v (dissoc :decl-e :real-op :real-e :src-t :src-e) (assoc :e t :fx false))]))))
+
+(defn- fixed-place-form?
+  "Item 481's last commit: whether a place's form reads nothing a call could change on the way to it (a variable, a static,
+  their members, a constant index of them): a store's place that is not is evaluated before a value with effects, as gcc's
+  `a[n] = f()` takes n before the call."
+  [f]
+  (cond (symbol? f) true
+        (not (seq? f)) false
+        (= '. (first f)) (fixed-place-form? (second f))
+        (= :index (first f)) (and (number? (nth f 2 nil)) (fixed-place-form? (second f)))
+        (= '* (first f)) (let [x (second f)] (and (seq? x) (= '&raw (first x)) (symbol? (last x))))
+        :else false))
+
 (declare update-place*)
 (defn- update-place
-  "C's compound assignment, ++ and --: {:stmt FORM} or, used, the value. A place with effects is evaluated once (bind-place)."
+  "C's compound assignment, ++ and --: {:stmt FORM} or, used, the value. A place with effects is evaluated once (bind-place).
+  Item 481's last commit (the re-check's finding 1): a value with effects first (bind-value), then the place, then its read,
+  as gcc 15.2 and ci (`a[ix()] += f()`: f, then ix). C2R_FAULT update-late: the value where the update reads it, after
+  the place and its read (before the commit)."
   [op p v used]
   (mark-mut! p)
-  (let [[pre p] (bind-place p)
-        r (update-place* op p v used)]
-    (cond (nil? pre) r
-          (:stmt r) {:stmt (list 'do pre (:stmt r))}
-          :else (assoc r :e (list 'do pre (:e r))))))
+  (let [[vpre v] (if (fault? "update-late") [nil v] (bind-value v))
+        [pre p] (bind-place p)
+        r (update-place* op p v used)
+        pres (remove nil? [vpre pre])]
+    (cond (empty? pres) r
+          (:stmt r) {:stmt (apply list 'do (concat pres [(:stmt r)]))}
+          :else (assoc r :e (apply list 'do (concat pres [(:e r)])) :fx true))))
 
 (defn- update-place* [op p v used]
   (let [a (attrs op) h (:c.head a)
@@ -2904,6 +2987,10 @@
             (machine! :builtin (str b " of no float operand")))
         _ (when-not (every? #(or (float-t? (:t %)) (int-t? (:t %))) (if two? [x y] [x])) (machine! :builtin (str b " of a non-arithmetic operand")))
         a (fresh! "x") c (when two? (fresh! "y"))
+        ;; item 481's last commit (main's re-check, R1): a float's sign read from the float's own bits, not widened first (an
+        ;; f32 NaN constant widened at -O comes out positive: `__builtin_signbitf(-__builtin_nanf(""))` 0 where gcc gives 1).
+        ;; C2R_FAULT signbitf-wide: widened (before)
+        own32? (and (#{"__builtin_signbit" "__builtin_signbitf"} b) (= 'f32 (:t x)) (not (fault? "signbitf-wide")))
         inf (list (symbol "f64" "from_bits") (list :lit 0x7ff0000000000000 'u64))
         ninf (list (symbol "f64" "from_bits") (list :lit 0xfff0000000000000 'u64))
         r (case b
@@ -2912,14 +2999,16 @@
             ("__builtin_isfinite" "__builtin_finite" "__builtin_finitef") (list '&& (list '&& (list '== a a) (list '!= a inf)) (list '!= a ninf))
             "__builtin_isnormal" (list '&& (list '>= (list 'if (list '< a 0.0) (list '- a) (list 'else a)) 2.2250738585072014E-308)
                                        (list '!= (list 'if (list '< a 0.0) (list '- a) (list 'else a)) inf))
-            ("__builtin_signbit" "__builtin_signbitf") (list '!= (list '>> (list '.to_bits a) (list :lit 63 'u32)) (list :lit 0 'u64))
+            ("__builtin_signbit" "__builtin_signbitf") (if own32?
+                                                          (list '!= (list '>> (list '.to_bits a) (list :lit 31 'u32)) (list :lit 0 'u32))
+                                                          (list '!= (list '>> (list '.to_bits a) (list :lit 63 'u32)) (list :lit 0 'u64)))
             "__builtin_isunordered" (list '|| (list '!= a a) (list '!= c c))
             "__builtin_isgreater" (list '> a c)
             "__builtin_isgreaterequal" (list '>= a c)
             "__builtin_isless" (list '< a c)
             "__builtin_islessequal" (list '<= a c)
             "__builtin_islessgreater" (list '|| (list '< a c) (list '> a c)))]
-    {:e (apply list 'do (concat [(list 'let a (:e (conv x 'f64)))] (when two? [(list 'let c (:e (conv y 'f64)))]) [r]))
+    {:e (apply list 'do (concat [(list 'let a (:e (if own32? x (conv x 'f64))))] (when two? [(list 'let c (:e (conv y 'f64)))]) [r]))
      :t 'bool :fx (fx x y)}))
 
 (defn- overflow-value
@@ -4783,6 +4872,19 @@
                        (for [v vlas] (list 'let (list :has (list 'mut v) '(*mut u8)) (null-form {:ptr 'u8})))))
           body)))
 
+(declare rust-text)
+(defn- nil-form-check!
+  "Item 481's last commit: an item form the printer refuses for a nil it holds (repr-rust print's \"an expression form: nil\")
+  refused by name, c2r-shape, with the innermost form holding the nil; printed only where a nil is in the form at all."
+  [item]
+  (when (some nil? (tree-seq coll? seq item))
+    (try (rust-text [(apply list item)])
+         (catch Throwable e
+           (when-not (str/includes? (str (.getMessage e)) "nil") (throw e))
+           (let [holder (first (filter #(and (sequential? %) (some nil? %)) (tree-seq coll? seq item)))]
+             (machine! :shape "a form holding nil the printer refuses (" (.getMessage e) "): "
+                       (let [t (pr-str holder)] (subs t 0 (min 200 (count t))))))))))
+
 (defn translate-fn
   "A function's Rust item forms, or {:machine CAUSE :why TEXT}; dispatch: on §15.2's D (d-plan, d-body)."
   [{:keys [name t op]} & [dispatch]]
@@ -4884,7 +4986,12 @@
               ps (if (:variadic t) (conj ps 'c2r_va '...) ps)
               ;; an empty body `{}` (no statement would print a declaration's `;`)
               stmts (if (empty? stmts) [(list :braces)] stmts)
-              tail (concat (cond rt ['-> (ty-form rt)] noret ['-> '!]) stmts)]
+              tail (concat (cond rt ['-> (ty-form rt)] noret ['-> '!]) stmts)
+              ;; item 481's last commit: a form holding nil where the printer wants an expression (a value c2r gave no
+              ;; form: repr-rust's "an expression form: nil", the program lost) refused by name, the form named.
+              ;; C2R_FAULT nil-form: a nil planted in every function's body
+              tail (if (fault? "nil-form") (concat tail [(list 'let '_ nil)]) tail)
+              _ (nil-form-check! (concat ['rs/fn (if main? 'main fname) ps] tail))]
           {:main main? :fname (if main? 'main fname) :ps ps :tail tail :callees (:callees @*f*) :raw (:raw @*f*) :dispatch (boolean dispatch)
            :union-member (:union-member @*f*) :noreturn noret-c})))
     (catch arbace.lang.ExceptionInfo e
@@ -6518,6 +6625,9 @@
             ;; queue 887: raise, malloc and free likewise (reserved-lib), in the TU shape alone (its fix round, the review's
             ;; finding 1): a whole program's definitions are private Rust items, which c2r_rt's calls by symbol never reach
             why (into why (for [[nm w] (when shape (reserved-lib all-fns vars))] [(str "(" nm ")") ["c2r-reserved" w]]))
+            ;; item 481's last commit (main's re-check, finding 5): a binding of an accessor's that names a static (`let` or a
+            ;; parameter: rustc's E0530, which rust-front does not refuse) refused by name, not printed for rustc to refuse
+            why (if-let [w (static-shadow (concat (when (vector? sforms) sforms) strforms bforms) aforms)] (assoc why "(accessors)" ["S, not yet" w]) why)
             ;; (K3-S7: a unit of data alone, a table's, in the TU shape has its objects)
             ok (and (or (seq fns) (and shape (seq ext-vars) (not (fault? "data-unit")))) (empty? why) (or shape (some #(= "main" (:name %)) fns)))
             ;; K3-S5 (queue 831): a crate root of the TU shape whose units name the kernel's panic() (defined, the hosted
