@@ -20256,9 +20256,10 @@ the class list failing the run), `AotTracedFrames` not counted (`trace*1`: the t
 **Decisions, not ruled; what is built carries the recommended option.**
 
 **DECISION CR11-P-D9: the level of pyi's exports.**
-- (a) **By value: the work on the operands, no stack and no PC; the evaluator's steps take, place, suspend and go on; an
-  instruction whose work is a few calls of what pyi already exports is spelled in corepy (CR11-P-D2 (a)'s rule), any other is
-  pyi's one function, called by pyi's own instruction too**.
+- (a) **By value: the work on the operands, no stack and no PC; the evaluator's steps take, place, suspend and go on; each
+  instruction's work is pyi's one function, called by pyi's loop, by its AOT (`AotExec`) and by the evaluator, none spelled in
+  corepy** (as built since py-own-f-1222, §31.9; py-own-1222 had spelled thirteen in corepy by CR11-P-D2 (a)'s rule, and the loop
+  kept its own inline copy of eight).
 - (b) By instruction over the frame (`AotYieldFrom(t, f)`, ...): fewer lines, but each is `AotExec`'s case under another name;
   the evaluator would run nothing it did not run before, and the count would say it does.
 - (c) The parts below (`d5LookupSpecial`, `collectionFlag`, `genSendTo`, `asDict`, ...): a smaller step for pyi, but the
@@ -20275,6 +20276,91 @@ the class list failing the run), `AotTracedFrames` not counted (`trace*1`: the t
 gate build at the key; bin/pyi's runtime check and records at it (`runtime check`, `check --aot`, `check-lib-test`);
 core-python-run-sample and core-run-judging; `python --run --record` for `--essential`, `--aot` and `--lib-test` (§31.6: still the
 first record, now without these refusals).
+
+### 31.9 One copy of each, and three answers made CPython's (py-own-f-1222, 2026-12-22)
+
+Branch py-own-f-1222 from 556f7b165, the arm64 host (stage 0, light runs): the py-own review's F1, F2 and its questions (a) and
+(b), and two findings of the mc-python review. CR11-P-D9 (a) now holds literally (its text above): no instruction's work is
+spelled in corepy, and pyi's loop runs the same function its AOT and the evaluator call. No dialect, operation or lowering
+changes; pyi's IR changes for one pattern (below), so python_sample.ir and its unit were made again.
+
+**The changes, one a line.**
+- F1: `AotLoadDictGlobal`, `AotLoadDictDeref` (aot.go) reify a 3.15 `LazyImport` placeholder found in the mapping (`lazyReify`),
+  as the loop's inline cases did; the evaluator and pyi's AOT had answered the placeholder itself.
+- F1: the loop's inline list-extend, set-update, dict-update, dict-merge, unpack-ex, load-dict-or-global, load-dict-or-deref and
+  call-ex call the exports (`AotListExtend`, `AotSetUpdate`, `AotUnpackEx` new; `AotDictUpdate`, `AotDictMerge`, the two above,
+  `AotCallEx`); `AotExec`'s cases too.
+- F1, call-ex on the loop: through `AotCallEx` it ends as call's `callStack` does, entering the callee by `t.enter` and running
+  the periodic check after a callable not a Python function's (CPython's CALL_FUNCTION_EX ends with `_CHECK_PERIODIC`); the
+  loop's copy had neither (CR11-P-D11).
+- Question (a): the instructions corepy spelled are pyi's exports, pyi's own instruction calling each: `AotFormat`,
+  `AotBuildString`, `AotInterpolation` (format.go), `AotGetLen` (match.go), `AotLoadBuildClass` (class.go), `AotGetAwaitable`
+  (coro.go), `AotWithExcept` (with.go), `AotExitInitCheck` (attr.go), `AotSetupAnnotations` (annotate.go), `AotYieldFromIter`
+  (gen.go; `kept`: the operand left in place, a generator or coroutine, or the coroutine-in-a-generator TypeError).
+  `AotFormat` takes the spec as a value (nil the empty spec), its "a format spec not a str" SystemError after the pop.
+- F2: `stopIterationValue` (gen.go, `_PyGen_FetchStopIterationValue`) reads the exception's `value` member, which CPython's
+  reads (`->value`), where it read the first argument; exported for the thrown case as `AotThrownEnd`, which pyi's yield-from
+  and corepy's `ownYieldFrom` call. Every caller takes it: `genSendTo`, anext's and asyncio's ends too (CR11-P-D12).
+- mc-python, break: corepy's pop step pops with `py.AotDrop`, pyi's AOT's pop, which closes a for loop's fresh generator
+  (queue 339's `dropLoopGen`), as pyi's loop and CPython's POP_TOP do: a break or a return out of `for x in gen()` runs the
+  generator's GeneratorExit and finally there, before the next statement; the evaluator had left it suspended.
+- mc-python, mapping patterns: `arbace.python.compile`'s match-mapping emits, for a pattern with keys, get-len, the keys'
+  count and compare `>=` before match-keys, as CPython's `codegen_pattern_mapping` does: a registered Mapping without
+  `__len__` raises TypeError where pyi matched it. `{}` and `{**rest}` check none, as CPython's. The IR changes, so pyi's
+  loop, its AOT and the evaluator take it alike.
+- The fixtures: `go/arbace/py/aot_own_test.ae` (`TestLazyReifyOneCopy`: the loop and both exports on a placeholder) and
+  `gen_own_test.ae` (`TestThrownEndValue`); test/core/kernel/python_run_own.py's `thrown_end`, `take_first`, `return_first`
+  and `no_len`, each checked against CPython 3.14.10's answer (`expect`), the program ending with status 1 when one differs;
+  python-run-sample requires its status 0 now, beside the evaluator's output equal to the loop's. Its `Maps` gets the
+  `__len__` CPython requires.
+- python-run-controls.txt's wrong-exception follows its operation (`%949` now `%954`: python_run_sample.py's `case {"k": v}`
+  lowers five more operations before it).
+
+**Question (b).** python_run_own.py has 104 code objects now (90 at the base, 14 the fixtures'); the evaluator's log (by
+qualified name, the nine lambdas one name) shows six never called: `T`, both `U` (generic's lazy bound, constraints and default),
+`NoExit.__enter__`, `BadEnter.__aexit__` and `NoLen.get` (the length check raises before match-keys would call it; at the base it
+was called and `Maps.__len__` was not). Their IR holds nop, const, load-global, load-fast, load-attr, build-map, build-tuple,
+compare, jump-if-false, call, call-intrinsic not-implemented-error, raise and return: none of the 37, so no call was added.
+
+**Results** (2026-12-22, this host, light runs):
+
+| run | UTC | result |
+|---|---|---|
+| the Go tests on the base's printed module (`TestLazyReifyOneCopy`, `TestThrownEndValue`) | 11:15 | fail first: both exports answer `<lazy_import 'sys'>`; the thrown end 1 for 99 |
+| python_run_own.py at the base (the fixtures, the base's evaluator and compiler) | 12:25-12:31 | different: the evaluator's break and return rows; status 1 on both sides (the thrown end, the mapping row) |
+| the Go tests and `go vet ./py` at the tip | 12:42 | ok, vet clean |
+| python-sample (python_sample.ir and its unit made again) | 12:38 | 29 judged, 0 failed |
+| python_run_own.py, python_run_sample.py and the py-own review's five programs at the tip | 12:39-12:40 | all seven equal, status 0; fallbacks 0 but the trace program's `trace*14` |
+| `bin/core-kernel python-run-sample` | 12:42-12:47 | ok, rc 0: the own program equal at status 0, 98 of its 104 code objects called, all on the evaluator |
+| `bin/core-kernel python --run --essential` | 12:47-12:47 | 21 equal, 0 refused, 0 fallbacks, 277 code objects on the evaluator, geomean 0.735; rc 1 for NOTHING JUDGED (no record on this host), as expected |
+| c2j: `bin/arbace-go --host-compile-check` over arbace.python.compile, alone at 24 GiB | 12:48 | `aot: 38 sources compiled, 4492 classes; 0 failed`, rc 0 |
+
+
+**Mutants**, each alone in the tree and run once on python_run_own.py (12:41 UTC): the pop step back to `py.AotPop` (the
+evaluator's output differs from the loop's, status 1: the break and return rows); the compiler's length check left out (both
+sides status 1, the mapping row); corepy's own.ae as F1's commit left it, its own thrown rule (differs, status 1, 1 for 99);
+the loop's inline load-dict-or-global without the reification and the base's `stopIterationValue` (the Go tests fail).
+
+**Decisions, not ruled; what is built carries the recommended option.**
+
+**DECISION CR11-P-D11: call-ex on pyi's loop.**
+- (a) **`AotCallEx`, the one copy: the loop enters the callee and runs the periodic check after a native callable, as call does
+  and CPython's CALL_FUNCTION_EX**.
+- (b) The loop's own inline call-ex kept beside the export: the loop unchanged, two copies, the evaluator's differing from
+  the loop's on a periodic event.
+- *Recommended: (a).*
+
+**DECISION CR11-P-D12: whose end reads StopIteration's `value`.**
+- (a) **Every caller of `stopIterationValue` (yield-from thrown into, `genSendTo`, anext, asyncio): CPython's
+  `_PyGen_FetchStopIterationValue` reads `->value` for all of them**.
+- (b) The thrown case alone (`AotThrownEnd` its own rule): the others keep the first argument, which differs from CPython's only
+  when a program sets `value`.
+- *Recommended: (a).*
+
+**The main host's.** pyi's key moved again (`go/arbace/py`, `arbace/python/compile.ae`), and pyi's IR changed for mapping
+patterns with keys. Owed, as §31.8's: the gate build at the key; bin/pyi's runtime check, `check --aot`, its bytecode check
+against CPython's and its records at the new IR; core-python-run-sample and core-run-judging; `python --run --record` for
+`--essential`, `--aot` and `--lib-test`.
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
