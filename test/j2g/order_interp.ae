@@ -1,11 +1,14 @@
 (ns j2g.order-interp
   "Java's order of evaluation on the interpreter (arbace.classes.interp) and on the core's evaluator (arbace.kernel.java over
-  arbace.kernel.corejrt, or its twin when the executable holds it): each class of test/j2g/fixtures/java/*.java, as its forms in
-  test/j2g/fixtures say it, its steps' answers beside the JVM's (java/NAME.out). j2g's own answers are bin/j2g-check order's.
+  arbace.kernel.corejrt, or its twin when the executable holds it): each class with answers of the JVM, test/j2g/fixtures/java/NAME.out
+  (from java/NAME.java, or of forms written by hand), as its forms in test/j2g/fixtures say it, its steps' answers beside those. j2g's own answers are bin/j2g-check order's.
 
   The interpreter's nodes are the executable's (arbace.lang.Compiler$CF): run it on a build of the checkout, not on stage 0.
 
-  EXE -m j2g.order-interp ROOT [interp|core]...   (default both; exit 1 when a step differs or none ran)"
+  Engine core-plain is the core with each continue to its innermost loop said without its label (plain): Java's lowering labels
+  every one, so the evaluators' plain scf.continue out of a dc.wind would be reached by nothing.
+
+  EXE -m j2g.order-interp ROOT [interp|core|core-plain]...   (default all; exit 1 when a step differs or none ran)"
   (:require [arbace.string :as str]
             [arbace.java.io :as io])
   (:import (java.io File)))
@@ -23,12 +26,34 @@
   (try (arbace.lang.Reflector/invokeStaticMethod k step (object-array 0))
        (catch Throwable t (str "THROWS " (or (.getCause t) t)))))
 
+(defn- indent [^String l] (- (count l) (count (.trim l))))
+
+(def plained "The continues that `plain` said without a label." (atom 0))
+
+(defn- plain
+  "Unit text t with the :label gone from each scf.continue whose loop is the innermost around it: the printer's lines, a loop's
+  own label on the line that closes it, at its indentation."
+  [t]
+  (let [ls (vec (str/split t #"\n"))
+        label (fn [l] (second (re-find #":label (\"[^\"]*\")" l)))
+        closing (fn [i] (first (filter #(and (= (indent (ls i)) (indent (ls %))) (str/starts-with? (str/trim (ls %)) "]")) (range (inc i) (count ls)))))]
+    (loop [i 0 loops () out []]
+      (if (= i (count ls))
+        (str (str/join "\n" out) "\n")
+        (let [l (ls i) loops (drop-while #(<= (indent l) (:indent %)) loops)
+              loops (if (re-find #"\bscf\.loop\b" l) (cons {:indent (indent l) :label (label (ls (closing i)))} loops) loops)
+              own? (and (re-find #"\bscf\.continue\b" l) (label l) (= (label l) (:label (first loops))))]
+          (when own? (swap! plained inc))
+          (recur (inc i) loops (conj out (if own? (str/replace (str/replace l #" ?:label \"[^\"]*\"" "") " :attrs {}" "") l))))))))
+
 (defn run
   "The steps of every class on engine `on`: the number that differ, each printed; -1 when none ran."
   [root on]
-  (when (= on "core")
+  (when (not= on "interp")
     (require 'arbace.kernel.java)
     ((resolve 'arbace.kernel.java/install!) root))
+  (when (= on "core-plain")
+    (alter-var-root (resolve 'arbace.kernel.java/load-unit) (fn [f] (fn [t w] (f (plain t) w)))))
   (let [cs (classes root) ns' (create-ns 'j2g.fixtures) steps (atom 0) bad (atom 0)]
     (binding [*ns* ns']
       (refer 'arbace.core)
@@ -39,10 +64,11 @@
         (when (not= got want)
           (swap! bad inc)
           (println (str "FAIL " on " " c "/" step ": " (pr-str got) ", java 26 " (pr-str want))))))
-    (println (str "order-interp: " on ": " (- @steps @bad) " of " @steps " steps as java 26"))
-    (if (zero? @steps) -1 @bad)))
+    (println (str "order-interp: " on ": " (- @steps @bad) " of " @steps " steps as java 26"
+                  (when (= on "core-plain") (str ", " @plained " continues without their label"))))
+    (if (or (zero? @steps) (and (= on "core-plain") (zero? @plained))) -1 @bad)))
 
 (defn -main [root & on]
-  (let [rs (mapv #(run root %) (or (seq on) ["interp" "core"]))]
+  (let [rs (mapv #(run root %) (or (seq on) ["interp" "core" "core-plain"]))]
     (flush)
     (System/exit (if (every? zero? rs) 0 1))))
