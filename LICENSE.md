@@ -1265,7 +1265,8 @@ stored. Files named "own" are Arbace's own (EPL 1.0).
   `test/mlir/preds-results.edn`, `test/mlir/controls-preds.edn` (`test/mlir/preds-values.mlir` own);
   `arbace/repr/mlir/affine_simplify.ae`, `test/mlir/affine-units.edn`, `test/mlir/controls-affine.edn`,
   `test/mlir/affine-results.edn` (`test/mlir/affine_check.ae` own); `test/mlir/verify-ods-results.edn`,
-  `test/mlir/controls-verify-ods.edn` (`test/mlir/verify_ods_check.ae` own).
+  `test/mlir/controls-verify-ods.edn` (`test/mlir/verify_ods_check.ae` own); `test/mlir/attach-parse-time.edn` (five sections of
+  the pinned `mlir/test`, each citing its file).
 - Translation to LLVM IR: `arbace/mlir/llvm.ae` and `arbace/mlir/llvm/{ir,writer,tool,debug,intrinsics,intrinsics_td}.ae`,
   `arbace/mlir/llvm/{vcix,nvvm,gpu,omp,ptr}.ae`, `arbace/mlir/llvm/{omp_kinds,cfg,ompb}.ae`, `arbace/mlir/llvm/acc.ae`,
   `arbace/mlir/llvm/rocdl.ae` (from `mlir/lib/Target/LLVMIR/` including `ModuleTranslation.cpp`,

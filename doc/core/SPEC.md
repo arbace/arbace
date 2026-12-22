@@ -3661,8 +3661,9 @@ Queue 681. This section is the protocol (§17.1-§17.7), written before the pilo
   main host's build, stored by its key, §17.9; `bin/core-kernel attach path CROP` prints the store's program at the checkout's
   key), else the client's own executable (`ARBACE_HOST_EXE`, else `/proc/self/exe`) run with the server's entry: the same
   protocol, the crop's namespaces as that executable loads them (compiled when it embeds them and the checkout's sources are
-  the same, else evaluated: `RT.load`'s `toolSource`). A compiled program built from other sources than the checkout's is
-  refused at its hello (CR10-A10).
+  the same, else evaluated: `RT.load`'s `toolSource`). No executable embeds the attach layer (CR10-A28 (a), §17.12), so on
+  the client's own executable the server's namespaces are the checkout's, evaluated (`ARBACE_PATH`, which the server
+  inherits). A compiled program built from other sources than the checkout's is refused at its hello (CR10-A10).
 
 ### 17.2 The frames
 
@@ -3683,7 +3684,7 @@ CR6's rule (each with its keys) and a reader can decode one without the others (
 
 | message | from | units |
 |---|---|---|
-| hello | server, once, first | `[:hello]` `{:protocol 1 :crop :c :verbs [:read :print] :pid N :root ROOT :key K}` |
+| hello | server, once, first | `[:hello]` `{:protocol 1 :crop :c :verbs [:read :print] :pid N :root ROOT :key K :base B :key-from F}` |
 | request | client | `[:request]` `{:id N :verb V ...arguments}`, then the arguments' units (§17.4) |
 | reply | server | `[:reply]` `{:id N :status S ...}`, then the value's units (§17.4) |
 
@@ -3693,12 +3694,18 @@ CR6's rule (each with its keys) and a reader can decode one without the others (
   `{:error {:line :col :msg}}`, `{:custom ...}`) is a value like its forms, given as the in-process reader gives it.
   `:status :thrown`: the verb threw; `{:message M :class C :data D}`, D the exception's data when it encodes, and the client
   throws `ex-info` with M and D (CR10-A3 for what follows). `:status :unknown-verb`.
-- `:key` is the SHA-256 of the crop's reader's and printer's sources (`arbace.attach/crop-sources`: the crop's reader,
-  `arbace/attach*`, `bin/lib/attach/program.bash`; each file's path and bytes, in path order), and `:key-from` says whose:
-  `:build`, a compiled program's own key, embedded when it was built (CR10-A10 (a)); `:checkout`, computed at start from the
-  checkout the server reads (`:root`), by any other executable. The client computes the checkout's key and refuses at the
-  hello, as a version mismatch, a server whose key or root differs (CR10-A9); a `:build` key that differs is a stale program,
-  refused with both keys and the command that builds the current one.
+- `:key` is the crop's key (`arbace.attach/crop-key`, CR10-A29): one SHA-256 of the crop's sources' key (`source-key`: the
+  crop's reader's and printer's sources, `arbace.attach/crop-sources`: the crop's reader, `arbace/attach*`,
+  `bin/lib/attach/program.bash`; each file's path and bytes, in path order) and the base's key `:base` (`base-key`,
+  bin/lib/version.bash's `arbace_aot_key`, §17.9). `:key-from` says whose: `:build`, a compiled program's own key and base,
+  embedded when it was built (CR10-A10 (a)); `:checkout`, any other executable's: the sources' key alone, computed at start from
+  the checkout the server reads (`:root`), with no `:base` (no server computes a base: review 813, H1; such a server runs the
+  checkout's sources on its own executable, whose base no key names). The client computes the checkout's keys before it starts
+  the server (a failure starts none and is refused `:start`, review 813, M1) and refuses at the hello, as a version mismatch, a
+  server whose key or root differs (CR10-A9); a `:build` key that differs, or a `:build` hello with no `:base` or another one, is a stale
+  program, refused with both keys and both bases (none, for a program built before CR10-A29) and the command that builds the
+  current one. `:base` is a key the hello's map gained, the dialect `attach` staying at version 1: an older client ignores it,
+  and refuses such a program's key anyway.
 
 ### 17.4 A value as units
 
@@ -3898,13 +3905,17 @@ The server as a crop program of its own is a user's program of `bin/arbace-go --
 user's program"; RF14a's machinery, `bin/lib/repr-rust/compiled.bash`): `bin/core-kernel attach program CROP DIR` writes its
 directory (`program.edn` `{:main attachexe.main :name "attach-CROP"}`, `src/attachexe/main.ae` requiring the attachment's
 namespaces, its `-main` arbace.main's, so the program runs `-m arbace.attach.server CROP` as the arbace executable does), and
-`bin/core-kernel attach build CROP` builds it. No source is copied: C's and MLIR's readers and `arbace/attach*` are none of
-`arbace_crop_paths`, so the shipped build of the checkout compiles them. The client runs it with `ARBACE_ATTACH_<CROP>` naming
-it (CR10-A4). Not built on the VM (a base build, c2j, j2g and Go's build are heavy).
+`bin/core-kernel attach build CROP` builds it. Its `src/` holds a copy of every file of `arbace_crop_paths` the server loads
+(CR10-A28 (a), §17.12; until queue 807 this said that no source is copied, C's and MLIR's readers and `arbace/attach*` being
+none of `arbace_crop_paths`, which was wrong for MLIR's, the kernel's and, since queues 740 and 787, the assembly's, Wasm's,
+the JVM's and Haskell's): the attach layer and the kernel's encoding for every crop, and MLIR's, assembly's, Wasm's, the
+JVM's and Haskell's readers, each file under one of the crop's sources (the key) or the program refused; the readers the
+base embeds (repr/c, repr/scheme, repr/llvm, repr/cpp, repr/python) are the shipped build's. The client runs it with
+`ARBACE_ATTACH_<CROP>` naming it (CR10-A4). Not built on the VM (a base build, c2j, j2g and Go's build are heavy).
 
 **Stored by key** (CR10-A10 (a), the user 2026-12-17), as RF14a stores the Rust front (`rf_exe_store`, `rf_exe_build`,
-`rf_exe_path`): the key is the crop's `arbace.attach/source-key` (`bin/core-kernel attach key CROP`), the one a server's hello
-compares; `attach build CROP` builds into the main checkout's `.tmp/attach-exe/KEY24/attach-CROP`, with `KEY24.key` (the whole
+`rf_exe_path`): the key is the crop's `arbace.attach/crop-key` (`bin/core-kernel attach key CROP`; its sources' `source-key`
+and, since CR10-A29, the base's key, below), the one a server's hello compares; `attach build CROP` builds into the main checkout's `.tmp/attach-exe/KEY24/attach-CROP`, with `KEY24.key` (the whole
 key) and `KEY24.build.log` beside, and keeps a program already there at the checkout's key; `attach path CROP` prints the
 store's program at the checkout's key, or fails naming the build command. The key is embedded: the program's
 `src/attachexe/main.ae` holds it and sets `arbace.attach/build-key` before the server starts, so its hello sends `:key K
@@ -3913,6 +3924,99 @@ directory's entry was run evaluated on stage 0 (`-p DIR/src -m attachexe.main -m
 key it attached and read; at a key of zeros it was refused, `version mismatch: a stale program, EXE: built from sources at key
 000...0, the checkout's are at key 1aa514... (bin/core-kernel attach build c)`. The gate's control forges the build key
 (`ARBACE_ATTACH_FORGE_BUILD_KEY`): stale refused, current attached (§17.8's table).
+
+**The base in the key** (CR10-A29, queue 813, 2026-12-19; the main session's call, carried, not the user's ruling: it completes
+CR10-A10 (a)'s "the client refuses a stale one"; 789's review, M2 general). A compiled program runs the base it was built on: the
+namespaces the base embeds (repr/c, repr/scheme, repr/llvm, repr/cpp, repr/python, repr/go, goi's checker...) are the shipped
+build's, not copied, so a key of the crop's sources alone served a program built before an edit of theirs, and its hello passed.
+- **The base's key is the one the checkout already gives the base build:** bin/lib/version.bash's `arbace_aot_key`
+  (version.bash:208), the key of a build's compiled namespaces (`aot.key`), which bin/lib/program.bash's `aot_key` (:32) wraps,
+  `program_aot_current` (:171) compares and `program_base` (:142) takes a program's base by (its executable's runtime key, a part
+  of it, compared too). Not the seed's pin (the base's code changes under a fixed seed), and no second keying: the client alone
+  runs that function itself (`arbace.attach/base-key`: `bash -c '. bin/lib/version.bash && arbace_aot_key ROOT'`, about
+  0.15-0.3 s, once an `attach`), and `attach_prog` at a build; a server never does (review 813, H1: a compiled program needs no
+  bash, find or sha256sum at run time). `base-key` checks the function's parts first (review 813, L1), as `arbace_aot_key`
+  itself does not and stays byte for byte: the discard file it writes stderr to is writable, each of arbace/lang, go/,
+  overlay/jdk and jdk/ holds a file, and the embedded sources are not empty; else `:start`, naming the part.
+- **One digest:** `crop-key` = SHA-256 of `arbace.attach/crop-key 1\nsources S\nbase B\n` (`key-of`), S the crop's
+  `source-key`, B the base key. It is the store's key (`KEY24`, `KEY24.key`), the build key the program embeds
+  (`attachexe.main`'s `key`, with `base` beside: `arbace.attach/build-key`, `build-base`) and the hello's `:key` (with `:base`).
+  `attach_prog` takes the base and the key it makes with the crop's sources in one evaluation and refuses a program whose key is
+  not the one asked for; `attach_build` reads the key again after the build and stores nothing when it moved (review 813, L3).
+- **The client** refuses a `:build` hello whose `:key` is not the checkout's, or that lacks `:base` or names another, naming
+  both keys and both bases: `version mismatch: a stale program, EXE: built at key K (base B | none: its hello names no base, a
+  program built before CR10-A29), the checkout's key is K' (its sources' S', the base's B') (bin/core-kernel attach build CROP)`.
+  `attach_path` refuses naming the checkout's key, the base's, and the store's programs of the crop at other keys.
+- **What the key covers, one table for every crop** (a crop's server is its sources plus the base, whatever the crop):
+
+| what a crop's compiled server runs | where | in the key |
+|---|---|---|
+| its reader and printer, the attach layer, the kernel and CR6's encoding, the program's maker; Go's also the sources that shape its forms beside repr/go (789's review, M2: goi's checker arbace/go/check, `arbace.box.plan`, the dumper's Go forms godump, gc's syntax driver gcsyntax), in both parts of the key | `arbace.attach/crop-sources` (copied into `src/` when of `arbace_crop_paths`, CR10-A28 (a)) | `source-key` |
+| the base's namespaces: every namespace the base embeds (repr/c, repr/scheme, repr/llvm, repr/cpp, repr/python, repr/go, goi's checker arbace/go/check, `arbace.box.plan`, c2j, j2g, ...) | `arbace_embedded_sources`: arbace/ less repr/java and `arbace_crop_paths` | the base key |
+| the runtime: the compiler's classes, jrt, goi's interpreter's back end, repr/go's Go forms (the dumper go/arbace/repr/go/godump, gc's syntax gcsyntax and internal/syntax, tamago/cmd's renamed copy), the JDK's forms and data | `arbace_runtime_key`: arbace/lang, go/, overlay/jdk, jdk/ less `arbace_crop_paths`, `arbace_runtime_not` and javac's | the base key |
+| **not covered:** the embedded crops' Go forms the program build copies (`arbace_runtime_not`: oi, scm, scminterp, py, libm, clib, pyctypes, pybz2, pylzma, pyzstd, pytls; Python's name table go/arbace/py/builtins_unicodedata_table.ae is in Python's sources) | go/ | no (c2j never reads them) |
+| **not covered:** goi's table's packages as the program build compiles them from tamago/goroot (go/parser, go/scanner, go/ast, go/token and the standard library the dumper imports) and tools/godump; si's psyntax.pp (`arbace_embedded_resources`) | tamago/goroot, tools/godump, scheme/psyntax | no (`gate_key` holds them; not the base's aot/) |
+| **not covered:** Go's runtime as Arbace patches it, overlay/go (`program_overlay`, compiled into every program; the runtime key holds overlay/jdk alone) | overlay/go | no (`gate_key` holds overlay/) |
+| **not covered:** the build's tools and pins: bin/arbace-go, bin/j2g, bin/build-go, bin/lib/program.bash, x509roots, jdk/edge.edn, Go's toolchain (seed/goroot.sha256) | bin/, seed/ | no (bin/arbace-go's `program_key` keys its own cache by them, not the store) |
+| **never read by a compiled program:** an ARBACE_PATH overlay (CR10-A30, below) | the client's ARBACE_PATH | not needed: the client starts the program without it |
+| **not covered:** a request's data outside the checkout (Go's `:goroot`, Haskell's `:inst`, the musl tree, the corpora) | outside | no (at their pins) |
+
+- **Controls** (the VM, stage 0, 2026-12-19, each failing first at 300a229a1):
+  - a comment appended to arbace/repr/c/print.ae (embedded) moved the base key (d0bcba67... to 61e3de54...); before, it moved the
+    keys of C and C++ alone (their sources hold arbace/repr/c), the other ten crops' stayed and `attach_path` still served their
+    programs (a scratch store, `attach_store` overridden in the shell); after, all twelve keys moved and `attach_path` refused
+    C's, MLIR's, Go's and Python's, naming the checkout's key, the base's and the store's program at the old key;
+  - a program directory made before the change (`attach program mlir|c DIR`, its entry run on stage 0 standing in for the
+    compiled program: `ARBACE_PATH=DIR/src:ROOT arbace -m attachexe.main -m arbace.attach.server CROP`): before, the old client
+    attached MLIR's with the base changed; after, the client refuses both, `base none: its hello names no base`; a program
+    directory made after the change attached on the clean tree and, with the repr/c comment, was refused naming base d0bcba67...
+    and the checkout's 61e3de54...;
+  - a comment appended to doc/AGENDA.md (neither the base's nor a crop's) moved no key, before and after;
+  - `attach check`'s controls gained `pre-base-program` (a forged build key of the sources alone, no `:base`:
+    `ARBACE_ATTACH_FORGE_BUILD_BASE` empty) and `other-base-program` (a forged base); `stale-program` and `current-program`
+    compare the base too.
+- **DECISION CR10-A30: a compiled program reads no overlay** (queue 813, review 813's L5; the main session's call, carried,
+  decisions item 36). The key names the checkout's files, but an executable given ARBACE_PATH loads a tool source there that
+  differs from its embedded one (RT.ae's `toolSource`) and the files of `arbace_crop_paths` from its first entry, and a compiled
+  program inherited the client's environment: with ARBACE_PATH=OVERLAY:ROOT its namespaces were the overlay's, which no key
+  names. So the client starts a compiled program (`program-exe?`: any executable but its own, as `ARBACE_ATTACH_<CROP>` or
+  `:exe` names one) with ARBACE_PATH removed from the child's environment: it is its embedded code, what its key claims, and
+  it embeds its crop's sources (`attach_prog`), so it needs none; with no ARBACE_PATH, jrt's `ResourceOrPath` finds embedded
+  resources alone. Stage 0 and every `:checkout` server keep ARBACE_PATH, how the tools run the checkout's code; RT.ae is
+  unchanged. Whether the other compiled executables (pyi, jsi, the C programs) should ignore ARBACE_PATH is after-tag item 23.
+- **Fixed (review 813)** (2026-12-19, the VM, stage 0, each failing first at 8dfae66cf; logs in the worktree's .tmp/813r/):
+  - **H1, the server computed its base.** The server's `:base` is `build-base`, embedded by the build, alone: a forged build
+    key keeps it unless `ARBACE_ATTACH_FORGE_BUILD_BASE` forges one, and a `:checkout` server sends none. The reviewer's input
+    (a c program directory embedding d0bcba67..., stage 0 standing in, a comment in arbace/repr/c/print.ae, base 61e3de54...):
+    at 8dfae66cf `current-program`'s logic passed with `hello :base 61e3de54...` while the same program attached plainly was
+    refused; after, it is refused (`hello :base` the embedded d0bcba67...), as the plain attach. `current-program` forges only
+    the key on a compiled program, so its `:base` is the program's own; on stage 0, which embeds none, it forges the base too.
+  - **M1, a failed key left a server attached.** The client computes both keys before it starts the server. The reviewer's
+    input (the client with PATH=/nonexistent, a forged stale server): at 8dfae66cf a raw IOException (`:attach/class` nil), the
+    server still in `attached`, `:ping` answered `:pong`, `:read` by the stale server; after, refused `:start` ("the checkout's
+    key is not computed, no server started"), `attached` empty, requests refused "not attached". New control `no-base-key`: a
+    client process without bash on its PATH.
+  - **L1, a key made from nothing.** At 8dfae66cf, with TMPDIR unusable, `base-key` gave 2108ee07... and a `:checkout` server
+    of the same environment attached; at a root with no tree, 0f2e976c...; after, both refused, naming the part.
+    `arbace_aot_key` is unchanged (version.bash untouched).
+  - **L2, no control reached the base's comparison.** New control `other-base-same-key`: the checkout's own key with another
+    base; with the comparison removed (an ARBACE_PATH overlay of attach.ae) it is the one row that fails, "not refused".
+  - **L3:** `attach_prog` refuses a key that is not the checkout's now (shown with a key of ones: "the checkout moved ... the
+    program is not made"); `attach_build`'s re-read after the build is shown by reading (no `attach build` on the VM).
+  - **L4:** overlay/go in the table; the reflection warning `base-key` added is gone (`^java.util.List` on a local).
+  - **L5 (CR10-A30):** the client with ARBACE_PATH=OVERLAY:ROOT (OVERLAY a changed copy of arbace/repr/c/print.ae) and
+    `ARBACE_ATTACH_C` naming a stand-in that logs the environment it is given before running the program directory's entry
+    (with an ARBACE_PATH of its own, DIR/src:ROOT, so that the stand-in still loads `attachexe.main`): at 8dfae66cf the program
+    was given OVERLAY:ROOT; after, no ARBACE_PATH; stage 0 as a `:checkout` server is still given OVERLAY:ROOT. The stand-in
+    shows the child's environment as the client builds it, not that a compiled program then loads only its image: the main
+    host's real program shows that.
+- **The main host's, after the tag:** every crop's compiled program is at a new key, so each is built again (heavy):
+  `bin/heavy-lock bin/core-kernel attach build CROP` for each of c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell,
+  ocaml, go, then `attach check` with `ARBACE_ATTACH_<CROP>=$(bin/core-kernel attach path CROP)`: its attachments without a
+  forged key pass only when the compiled program's embedded key and `:base` are the checkout's. On the VM no compiled program is
+  built: the stand-in runs the program directory's own copies of the attach layer and its `attachexe.main` on stage 0, so it
+  shows the hello and its refusals, not the compiled program's embedding, nor that its base is the one `program_base` took, nor
+  that, started without ARBACE_PATH (CR10-A30), it loads its tool namespaces from its image alone.
 
 The main host's runs (x86_64; each from the checkout, the musl tree by `bin/ci musl ensure`, MLIR's by `bin/repr-mlir corpus
 src`):
@@ -4009,14 +4113,21 @@ run), its entries in `arbace.attach`'s tables (`crop-dialects`, `crop-sources`, 
 `bin/lib/attach/program.bash`, its samples in `arbace.attach.check/crop-samples`, and its corpus to `bin/core-kernel attach
 corpus CROP SPEC MODE`.
 
-**The judge, since 740** (`arbace.attach.check/same`, every crop; its interface `(same CROP A B)`, nil or why not): CR6's
+**The judge, since 740** (`arbace.attach.check/same`, every crop; its interface `(same CROP A B)`, nil or why not): since queue
+786's review (M3), neither value may hold a sorted map, sorted set or record (`kind-refused`, asked first, before anything is
+compared or sorted: CR10-A15 (a), the rule queue 784 enforces in the encoder; every crop but Wasm, whose reader still builds a
+sorted map, `kind-exempt`, until 784); CR6's
 `enc/difference` (kinds, values and metadata at every depth, a double by its bits: `=` without its NaN, so `=` is not asked
 apart, review 769b's L2); the two values' CR6 encodings (one unit of the crop's dialect) byte for byte (CR10-A18); the crop's
 `.ae` text byte for byte where it has one (`ae-texts`: C's unit texts, Scheme's forms file, assembly's, Wasm's, LLVM's and the
-JVM's layouts, C++'s unit text); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
+JVM's layouts, C++'s unit text, Python's forms written by `write-forms` after the judge's sort, `python-sorted`: not the text
+`bin/repr-python read` writes for an attached value, CR10-P3 (b); Haskell's forms file written by `forms-text` after the
+judge's sort, `haskell-sorted`, metadata maps included, CR10-H4; OCaml's forms file written by `write-forms` after the judge's
+sort, `ocaml-sorted`, CR10-O4); and, since review 769b (M1), **the crop's printed output of both values** (`prints`): Wasm's
 binary encoder with the layer (a script's commands each), the JVM's class file, as hex, the text crops' `:print` with the layer,
-and C++'s `:print` of the file form and the forms (queue 773: mode `:full`'s original text, else mode `:lines`). The values and
-texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
+and C++'s `:print` of the file form and the forms (queue 773: mode `:full`'s original text, else mode `:lines`) and
+Python's (queue 786: mode `:full`'s the file's bytes, else the printer's text) and Haskell's (queue 787: mode `:full`'s the
+module's text, else the braces layout) and OCaml's (queue 788: mode `:full`'s the file's bytes, else the printer's text). The values and texts judge what the reader gave; the printed outputs judge what a consumer makes of it, where an order or a map's kind CR6 does
 not keep could still matter (H1, Wasm's). A crop absent from `prints` (C's, MLIR's) is judged without; a crop attached later adds
 its printer there.
 
@@ -4031,14 +4142,13 @@ its printer there.
 - `CROP canon-removed` (M2): the crop's `.ae` writer with CR10-A15's order undone for the run (`unordered`: Scheme's
   `layer-str`, Wasm's `canon`, the JVM's `entries`, C's layout's `form-str` for assembly and LLVM, and for C++, whose forms hold
   no map but their metadata, C's layout's `meta-str` writing a form's metadata in its map's order, its flags and entries
-  unsorted, queue 773): some sample's attached value
-  must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
+  unsorted, queue 773; Python's judge's sort `python-sorted`, queue 786, CR10-P3 (b); Haskell's `haskell-sorted`, queue 787): some sample's attached value must be refused (the `.ae` texts differ), so the `.ae` comparison is shown to see an order its writer depends on.
 - `wasm judge sees H1` (M1's control): `names-2.wasm`'s attached value is the same, and with `names-of`'s index order undone
   (e899e08f5's `names-of`) it is refused, the printed outputs differ. The reviewer's probe on e899e08f5's `names-of` and this
   judge, 2026-12-18 11:15:37 UTC: names-2-10 and names-0-11 **different** (the printed outputs), names-0-3 the same; with the fix
   (11:15:40) all three the same, each attached value encoded back to its file.
 - `CROP printed back` (H1): each sample's value, in process and attached, printed back to its input byte for byte (Wasm's
-  `:full` binary modules, the JVM's class files but the bare forms', the layered text crops', C++'s `:full` reads: queue 773).
+  `:full` binary modules, the JVM's class files but the bare forms', the layered text crops', C++'s `:full` reads: queue 773; Python's `:full` reads: queue 786; Haskell's `:full` reads: queue 787).
 - `scheme deep form` (M5): a list 20000 deep, read attached: refused with a message naming the value's depth (below).
 
 **Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
@@ -4385,13 +4495,1157 @@ beside other queues' runs; 2026-12-18 UTC), each the same count as its last run 
 No row moves: every item of every corpus reads the same both ways under the refusal, so after the conversions no reader hands a
 sorted map there.
 
+#### Python (repr/python's native reader, queue 786)
+
+- **The reader:** repr/python's native reader (PY9b, no CPython: the native lexer and the generated parser,
+  `arbace.repr.python.native/read-dump`, whose text is the helper's dump byte for byte), converted into Python forms
+  (`arbace.repr.python.convert/convert`), as `bin/repr-python read` reads a file; the helper's route (tools/pydump's, CPython's)
+  stays out, a host toolchain's (CR10-P1).
+- **The verbs** (`arbace.attach.python`): `:read` `{:path :main :full :minor}`: the file at `:path` read under the name `:main`
+  (absent, the path's last name, as `bin/repr-python read` copies it), `:full` mode `:full` (each node's `:pos`, the tokens,
+  the file's `:encoding` and `:bom` in the module's map, so that the print is the file's bytes), `:minor` the grammar (14, the
+  default, 3.14.10's; 15, 3.15.2's; another refused, thrown with `:class :minor`, the review's L2). Its value `{:forms [MODULE]}`, MODULE the `(python/module ...)` form, its map last, or
+  `{:error ERROR}`, ERROR the `(python/error ...)` form of a file `ast.parse` rejects (CR10-P2); a file the runtime cannot
+  decode is refused, thrown with its `:class`, both ways. `:print` `{:forms [MODULE]}`: the module's Python text, mode `:full`'s
+  the file's bytes (`full-bytes`) as Latin-1 characters, one a byte, mode `:lines`' the printer's (`print-module`).
+- **CR10-A15 (a), the user's rule of 2026-12-18 (no sorted map or set crosses the pipe; readers hand plain maps, printers
+  sort):** the reader's maps are plain (`read-string`'s and `convert`'s `into {}`), no sorted collection, and the judge now refuses one
+(`kind-refused`, before `python-sorted` runs; control `python judge sees a sorted map`: sample 1's module map made a sorted map,
+refused, where b136791a0's judge took it for the same). Its `.ae` writer
+  (`write-forms`) prints a map's entries in their order, and stays so; the judge's printer sorts (CR10-P3 (b), queue 786's
+  fast-forward, at main's word of 2026-12-18): `arbace.attach.check/python-sorted` rebuilds the value's maps as array maps,
+  their entries sorted by their keys' printed forms, before `write-forms` writes Python's `.ae` text for the comparison. Python's
+  forms hold maps only as attributes (keyword keys); a dict or set display is a vector in its source's order (`(dict [KEYS]
+  [VALUES])`, `(set [...])`) and is not reordered: `d = {'b': 1, 'a': 2, 'c': {'z': 0, 'y': 1}}` read, printed and run on pyi
+  prints `['b', 'a', 'c'] ['z', 'y']`. The proof is the control: with `python-sorted` undone, `type_comments.py`'s attached
+  value is refused (its module map's `:type-ignores` and `:tokens` come back from CR6 in another order); with it, every file
+  below is the same. `bin/repr-python read`'s text and every record are unchanged (442e1dcef's writer sort is undone).
+- **The samples** (`attach check`, 2026-12-18 14:11:31-14:13:17 UTC, at 442e1dcef): test/python/samples' `classes.py`, `literals.py`,
+  `type_comments.py` (`:full`), `control.py` (`:lines`) and `patterns.py` under 3.15's grammar (`:full`); test/python/errors'
+  `future-braces.py` (an error form both ways, "not a chance"); a file that is not there (thrown both ways). Twelve rows, each
+  ok: the seven samples; `python print` (five printed both ways the same, the four `:full` ones the file's bytes); `python
+  printed back` (the four `:full` samples, in process and attached); `python garbled-forms` (`:malformed` at byte 296, 103 ms);
+  `python judge controls` (sample 1's value changed five ways of the six, no double in it, each refused); `python
+  canon-removed` (442e1dcef's writer sort, `map-entries`, undone: 1 of the 7 refused, `type_comments.py`, the `.ae` texts
+  differ). 102 judged, 0 failed (90 before). After the fast-forward (CR10-P3 (b), 2026-12-18 15:04:43-15:05:40 UTC, the VM): 102 judged, 0 failed, `python
+  canon-removed` with `python-sorted` undone, 1 of 7 refused (`type_comments.py`, the `.ae` texts differ); samples, errors and
+  synthetic both ways, 226 the same of 226. After the review's fixes (15:29:59-15:30:49 UTC): 108 judged, 0 failed; four more
+  samples (M2, L2): test/core/kernel/python-315.py, 3.15-only (`lazy import`, an unpacking comprehension), under `:minor 15`
+  forms and under the default an error form; functions.py under `:main "attach/renamed.py"`; classes.py under `:minor 13`,
+  refused both ways; and two rows: `python request keys` (the 3.15 file forms with `:minor 15` and an error form without, the
+  `:main` the module map's `:file`, the `:minor 13` refusal, each in process and attached: patterns.py reads alike under both
+  grammars, so it showed nothing crossing) and `python judge sees a sorted map` (M3). `python canon-removed`: 1 of 11 refused.
+- **The corpora** (`bin/core-kernel attach corpus python python:CORPUS[@ROOT],... both`, mode `:full`, the round trip's level 4
+  read: test/python/corpora.edn's corpora by id, their files selected as tools/pydump/corpus.py selects them, each count its
+  `:files`, refused otherwise since the review's M1 (the root normalized, each path relativized against it: a root with a
+  trailing slash had cut every path's first character, a missing root read nothing, both judged rc 0), a read that throws both
+  ways reported apart, not counted the same; CPython's Lib/ extracted from the pinned tarball, the site-packages apks fetched by their pins (tools/pydump/
+  apks.sha256, aarch64) and extracted; stage 0, GOMAXPROCS=4, the large ones in three interleaved parts at once):
+
+| corpus | when (UTC) | files | the same both ways | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---|---|---|
+| samples, errors, synthetic | 14:13:52-14:14:24 | 226 (2 errors) | 226 | 2.3 s, 97.6 a second | 11.0 s, 20.5 a second (2.4 s) | 835, 858 MiB |
+| language-core (11 files, 28302 lines) | 14:14:27-14:16:58 | 11 | 11 | 11.9 s, 0.9 a second | 53.6 s, 0.2 a second (10.2 s) | 1197, 1331 MiB |
+| stdlib (335637 lines) | 14:17:17-14:25:46 | 720 | 720 | 106.2 s, 6.8 a second | 506.3 s, 1.4 a second (108.7 s) | 1067, 1195 MiB |
+| lib-test (667670 lines) | 14:26:12-14:41:08 | 1153 (4 errors) | 1153 | 200.6 s, 5.7 a second | 961.1 s, 1.2 a second (202.1 s) | 1663, 2090 MiB |
+| site-packages (330603 lines, 20 apks) | 14:41:33-14:46:07 | 921 | 921 | 64.6 s, 14.3 a second | 284.4 s, 3.2 a second (65.4 s) | 1333, 1534 MiB |
+
+  The rows above ran at 442e1dcef (its writer sorted, `map-entries`). At the tip after the review's fixes (no reader change):
+  samples, errors and synthetic both ways (15:31:17-15:31:35 UTC): 226, the same 226; stdlib and lib-test every 37th
+  (15:31:35-15:32:49): 51, the same 51, 0 thrown both ways. The reviewer's sparse runs at b136791a0 (15:20:21-15:22:28): stdlib and
+  lib-test every 37th 51 of 51, site-packages every 31st 30 of 30, the small corpora 226 of 226.
+
+  **3020 files read (every one of the corpora but language-core, which lib-test holds), every one the same both ways (CR6's
+  difference, the encodings, the `.ae` texts and the printed outputs); none classed.** The errors are the files the corpora record as `ast.parse`'s
+  rejections (`:rejected`: errors' two `__future__` programs, lib-test's four tokenizer data files), the same error form both
+  ways. lib-test holds language-core, stdlib-tests and lib-test-asyncio. Attached is about 4.8 times the in-process time: the
+  server's reader takes what the in-process read takes, the rest is CR6's encoding and decoding of a `:full` module, whose
+  tokens (a kind and a text a token) make most of its values; the wall time (stdlib's parts 421-508 s) adds the judge's two encodings,
+  `.ae` texts and prints a file.
+- **Owed:** the compiled server (`bin/heavy-lock bin/core-kernel attach build python`) and `attach check` and the corpora
+  against it; mode `:lines` over the corpora (its forms are `:full`'s without positions and tokens, `full->lines`, CR10-P4).
+
+#### Haskell (repr/haskell's native reader, queue 787)
+
+- **The reader:** repr/haskell's native reader (doc/haskell/NATIVE.md: GHC 9.14.1's lexer, its Happy grammar's tables and
+  actions, the Haddock pass; unlit and GHC's C preprocessor natively, the GHC installation read as data), its dump converted into
+  Haskell forms (`arbace.repr.haskell/convert-dump`) and written as the forms file `bin/repr-haskell read` writes
+  (`arbace.repr.haskell.write/forms-text`), as the round trip reads a module; the helper's route (tools/hsdump on GHC) stays out,
+  a host toolchain's (CR10-H2). The read is `native/dump-text`, read-files' body made a function (queue 787; the dumps byte for
+  byte HEAD's on 33 modules of the corpus, CPP, .hsc, boot and literate ones among them, in both modes: 66 reads, 2026-12-18
+  15:52 UTC), so the attached read and `bin/repr-haskell read --reader native` share it.
+- **The verbs** (`arbace.attach.haskell`): `:read` `{:path :file :flags :inst :hspp :full}`: the module's file at `:path` read
+  under `:file`, its name relative to the directory the read runs in, which is the path less it (the corpus's
+  `src/GHC/Word.hs`; absent, the path's last name), `:flags` GHC's flags as the corpus plans them (absent, none: GHC2021),
+  `:inst` the GHC installation's tree (`bin/repr-haskell target derive`'s, no GHC: its LIBDIR, its sysroot; absent, none, for a
+  module that needs no preprocessing; a module CPP turns on is then refused, `{:class :request}`, queue 787c), `:hspp` an .hsc
+  module's hsc2hs records, `:full` mode `:full`; `:inst` and `:hspp` absolute paths, a relative one refused (CR10-H7). Its value `{:forms FORMS}`,
+  FORMS the forms file's text read back by Arbace's reader (what `bin/repr-haskell print` reads), with `:misread` when that text
+  does not read back as the converter's forms, or `{:error TEXT}`, the messages `ghc -fno-code` prints for a module GHC rejects.
+  The converter's own forms hold its literals as records (`arbace.repr.haskell.syntax/Lit`, a value with its spelling and line),
+  which CR10-A15 (a) refuses; they never leave the reader (CR10-H1). `:print` `{:forms FORMS}`: the module's Haskell text
+  (`print-module`: mode `:full`'s the original text, a CPP module's module view; else the braces layout).
+- **CR10-A15 (a):** the forms' maps are the reader's, plain, no record; the judge refuses one (`kind-refused`; control `haskell
+  judge sees a record`: sample 1's converter forms, their Lits, refused; its value, the forms file's read back, the same). The
+  writer prints a map's entries in their order (the `hs/module` form's `:config`; a mode `:full` form's `:hs/text` in its
+  metadata), which CR6 does not keep, so the judge's printer sorts (`haskell-sorted`, CR10-P3 (b)'s rule, CR10-H4), the maps
+  of the metadata too (the first corpus run, with the metadata's maps unsorted, judged 6 modules' `.ae` texts different, their
+  values `=`: `:hs/text {[145 7] "0xDC80" [145 26] "0xDD00"}`; sorted, the 6 the same, 16:14:15 UTC).
+- **The samples** (`attach check`, 2026-12-18 16:44:17-16:45:36 UTC, 79 s for every crop): test/haskell's `Shape.hs` (`:full` and `:lines`),
+  `full/Space.hs`, `r6/Bird.lhs` (literate), `r6/Str.hsig` (a signature), `r6/Boot.hs-boot` (a boot file), `r6/User.hs` read
+  under `:file "r6/User.hs"`, `errors/ExtLambdaCase.hs` under Haskell2010 (the messages both ways) and with `-XLambdaCase`
+  (forms), a file that is not there (thrown both ways); none needs preprocessing, so the gate's step needs no installation (the
+  corpora's, .tmp's). Rows: the ten samples; `haskell print` (8 printed both ways the same, the `:full` ones the module's text);
+  `haskell printed back` (5); `haskell garbled-forms`; `haskell judge controls` (6 ways of 6, a double among the forms);
+  `haskell canon-removed` (`haskell-sorted` undone: 8 of 10 refused, the `.ae` texts differ); `haskell request keys` (`:file`
+  the module's `:file` both ways; `:flags` the messages without `-XLambdaCase`, forms with it, both ways); `haskell judge sees a
+  record`. 125 judged, 0 failed (108 before). Since queue 787c (CR10-H7), where the GHC installation is here (`ARBACE_HASKELL_INST`,
+  else the checkout's `.tmp/repr-haskell/target/derived`), three samples more (`crop-extra`): test/haskell/cpp/Trad.hs (`#include`,
+  `#define`, `#if`) with `:inst`, the same without (refused both ways, `{:class :request}`), and an .hsc module's hsc2hs output
+  with its record (the installation's `hsc/ghci/GHCi/Utils.hs`, ghci's flags) with `:inst` and `:hspp`; and the row `haskell
+  installation keys` (Trad.hs's options' `:cpp` both ways, the refusal both ways, Utils.hsc's options' `:hsc2hs` both ways).
+  A module CPP turned on prints its module view, so `haskell print` and `printed back` compare it both ways only
+  (`hs-original`). The gate's checkout has no installation: there the row says "not run" and the three are not read.
+- **The corpora** (`bin/core-kernel attach corpus haskell haskell:CORPUS[@ROOT],... both`, mode `:full`, the text level's read,
+  the installation `ARBACE_HASKELL_INST`, by default `bin/repr-haskell target derive`'s, made here in 8 s at 15:42 UTC, its
+  .hsc outputs the pinned pack's (BORROWED, as the round trip's)): `ghc-9.14.1` is repr/haskell's corpus, its plan's 1345
+  modules, .hsc modules and boot files under the extracted tarball, each under its package's flags, the installation's products
+  placed first (`hs-place`, never into the checkout's tree); `samples`, `synthetic`, `nofib` and `testsuite` are
+  test/haskell/eval-corpora.edn's, their files as `bin/hsi pins --count` measures them (`hs-measured`: nofib's whole tree, 628,
+  its `:where`'s seven suites holding 611), read under GHC's default flags. Refused before any read (queue 787c's additions in
+  CR10-H6): an installation without its LIBDIR and settings, a root that is not a directory, an `@ROOT` for a corpus of the
+  checkout's (samples, synthetic), a selection whose count is not the plan's or `:files` or whose digest is not `:digest`
+  (bin/hsi's files_measure), the boot libraries' tree whose extraction marker does not name the tarball's SHA-256, a planned
+  module that is not there (before `hs-place` writes anything; the .hsc modules' outputs after). Stage 0,
+  GOMAXPROCS=4, the large ones in three interleaved parts at once:
+
+| corpus | when (UTC) | files | the same both ways (of them GHC's messages) | thrown both ways, classed | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| samples, synthetic (12369 lines) | 15:52:36-15:57:18 | 63 | 63 (0) | 0 | 50.9 s, 1.2 a second | 105.6 s, 0.6 a second (49.9 s) | 1537, 1704 MiB |
+| ghc-9.14.1, the boot libraries (338146 lines) | 16:45:54-17:01:21, at f452d373a | 1345 | 1339 (0) | 6 | 490.1 s, 2.7 a second | 912.7 s, 1.5 a second (481.8 s) | 2409, 2444 MiB |
+| nofib (110659 lines) | 16:31:58-16:41:55 | 628 | 601 (21) | 27 | 126.0 s, 5.0 a second | 228.5 s, 2.7 a second (124.9 s) | 1327, 1315 MiB |
+| testsuite (311309 lines) | 16:14:24-16:31:12 | 11227 | 10608 (336) | 619 | 717.4 s, 15.6 a second | 1146.5 s, 9.8 a second (692.2 s) | 2069, 2105 MiB |
+
+  13263 files, 12611 the same both ways, 652 thrown both ways alike, 0 different. The boot libraries' row is its second run, at
+  f452d373a (the first, 16:01:49-16:13:22, before the metadata's maps were sorted: 1333 the same, the 6 above different, the 6
+  thrown; in process 368.0 s, attached 687.0 s); nofib's and the testsuite's ran with f452d373a's reader and judge before its
+  commit; samples and synthetic before the metadata's sort (none of their 63 differed).
+
+  **Every read judged is the same both ways; none differs.** A read that throws, in process and attached alike (the same
+  message), is not judged and is classed (the `THROWN` lines, `.tmp/787/classify.py`'s classes): the boot libraries' 6 are R5's
+  modules whose text is another file's (a CPP `#include` of Haskell source: bytestring's `ReadInt`, `ReadNat`, os-string's and
+  filepath's `Posix`, `Windows`), which do not convert in mode `:full` (doc/haskell/HASKELL-NOTES.md, R5;
+  roundtrip-ghc-9.14.1-text-tree-known.edn's header; `bin/repr-haskell read --full` of their native dumps fails the same way,
+  2 of 2 tried): read in mode `:lines`, the 6 are the same both ways (16:32:07 UTC). The testsuite's 619 and nofib's 27, by class:
+
+  - **Mode `:full` only, 284** (the testsuite's 257, nofib's 27): read again in mode `:lines` (16:42-16:44 UTC), each is the same
+    both ways: mode `:full`'s token check refuses the conversion (`arbace.repr.haskell.full`, "the full layout prints X where the
+    source has Y": 236, among them nofib's 14 hartel programs, generated code, and GenUtils.lhs), the converter's `not a name` in
+    `:full` (36), a literate module's places in `:full` (nofib's 12 `.lhs`, "Range [A, B) out of bounds").
+  - **In both modes, 362:** a construct the converter does not convert (332: Template Haskell quotes 166, an expression 77, a
+    statement 46, a name 20, a type 9, a GADT telescope 9, record update fields 4, a splice declaration 1), an `ANN` pragma (16,
+    "Don't know how to create ISeq from: arbace.lang.Symbol"), a forms text Arbace's reader refuses (2, `\x` escapes: printer
+    tests), the preprocessing (7 a test's own header absent, the test's Makefile or flags make it; 3 an unterminated `#if`, an
+    `#error`, unlit), the reader (a stack overflow on parsing001.hs, a range out of bounds on T3389.hs).
+
+  These are the converter's and the preprocessing's limits over a corpus repr/haskell's round trip does not hold (its corpus is
+  the boot libraries'), each the same in process as attached; none is CR10's. The `{:error}` values (the testsuite's 336, nofib's
+  21) are modules GHC rejects under the default flags (should_fail tests; programs needing their Makefile's flags), the
+  same messages both ways. Attached is about 1.9 times the in-process time on the boot libraries (1.6 on the testsuite, 1.8 on nofib): the
+  server's reader takes the in-process time, the rest is CR6's encoding and decoding of mode `:full`'s forms, whose metadata
+  (`:hs/pos`, the tokens' places) make most of a module's values.
+- **The review's findings (queue 787c, `.tmp/worktrees/q/reports/787-review.md`):** H1, a corpus run passed when every read threw
+  (a fake installation, a LIBDIR naming no tree: "0 the same both ways, 6 thrown both ways alike", status 0): the installation's
+  settings checked before any read, and a run fails when it judges no value or when a corpus's thrown reads pass their bound
+  (test/core/attach-thrown.edn, CR10-H6), for every crop's corpus run. M2, only the count checked: the digest (Haskell's eval
+  corpora and Python's corpora, `sums-digest`: the `sha256sum` lines bin/hsi and tools/pydump/corpus.py hash) and the boot
+  libraries' extraction marker. L1, a value with `:misread` counted the same: a `MISREAD` line, counted apart, the run failed.
+  L2, a CPP module without `:inst` threw a NullPointerException: refused, `{:class :request}` (`arbace.repr.haskell.native/preprocess`
+  throws `{:class :no-installation}`, the verb refuses). L3, `hs-place` wrote into a wrong root before the plan's check refused it,
+  and its guard knew the worktree only: the modules checked first, and the main checkout (`git rev-parse --git-common-dir`'s
+  parent) guarded too. L4, the gate never sent `:inst`, `:hspp` or CPP: the samples above, where the installation is. L5, the
+  record row's "kind-refused undone" detail compared a value with itself: now the converter's forms against their CR6 round trip
+  (the records become maps, which CR6's difference does not see; the printed outputs differ). L6, an `@ROOT` for samples or
+  synthetic was ignored (refused, Python's corpora too) and a relative `:hspp` resolved against the process's directory
+  (refused, CR10-H7). Each with its control, failing before and passing after (d6eabdea5's check.ae, haskell.ae and native.ae on
+  ARBACE_PATH before the tree's, 2026-12-18 17:37:15-17:44:32 UTC; `.tmp/787c/`). `attach check` at 787c: 129 judged, 0 failed
+  with the installation (17:37:15-17:38:38), 126 without (`haskell installation keys` not run, 17:44:52-17:46:13). Sparse runs
+  under the new verdict (17:46:18-17:49:32, both ways): nofib every 4th, 157 files, 151 the same, 6 thrown (bound 27);
+  ghc-9.14.1 and the testsuite every 40th, 315 files, 300 the same, 15 thrown; Python's stdlib every 30th and samples, 25 the
+  same, none thrown: each status 0.
+- **Owed:** the compiled server (`bin/heavy-lock bin/core-kernel attach build haskell`, its src/ a copy of arbace/repr/haskell,
+  a crop path) and `attach check` and the corpora against it; mode `:lines` over the corpora; the testsuite and nofib under
+  their tests' own flags (all.T's, the Makefiles').
+- **Known reader limits (decision 42, (b), the user 2026-12-19, relayed by main).** The 652 thrown reads above are neither a
+  justified rejection (no corpus expects them to fail; queue 815's rule lets a record justify only those) nor left as unjudged
+  counts: they are a class of their own, the reader's known limits, recorded with their evidence and an upper bound, apart from
+  the justified rejections, so that a new crash still fails by name. test/haskell/attach-limits.edn holds each as `[ID CLASS
+  MESSAGE]`, CLASS one of its `:classes`, each with its `:evidence` (which limit, and where): `:full-include` 6 (the boot
+  libraries' R5 modules), `:full-layout` 236, `:full-literate` 12, `:converter-not-a-name` 36 (mode `:full` only, above),
+  `:converter-construct` 332, `:converter-ann` 16, `:forms-escape` 2, `:cpp-include` 7, `:cpp-directive` 3, `:reader-crash` 2
+  (in both modes): ghc-9.14.1 6, testsuite 619, nofib 27, each corpus's count its bound in test/core/attach-thrown.edn, which
+  stays the class's upper bound. Written from a read in process on stage 0 of every file of the three corpora (2026-12-19
+  07:15:46-07:28:01 UTC: 1345, 11227 and 628 files, the derived installation of queue 787's worktree), each message classed by
+  queue 787's patterns, the 652 the 787 run's (by class, the same counts). `arbace.attach.check/known-limits` (Haskell's
+  `hs-known-limits`, which refuses a row of no class or no message, an id twice, and a corpus whose rows are not its bound): a
+  corpus run counts a thrown read whose id and message are a row's (`LIMIT ID: CLASS`, the summary's "N known limits"), fails by
+  name on any other (`UNRECORDED ID: not a recorded limit`, or the record's message where the id is a row's), and fails on a
+  recorded limit whose read now gives a value (`LIMIT PASSES NOW ID`, as Java's records judge a known failure that passes: the
+  row removed and the bound lowered with the fix). C's `:eval-limits` (item 31: stage 0's evaluated read past its stack) stays its
+  own class, a host's limit, not merged. Controls: `attach check`'s `haskell known limits` row (with a stand-in record: a thrown
+  read recorded, under its bound, passes both ways; over a bound of 0 it fails by BOUND; recorded with another message it fails
+  by name; a recorded limit whose file reads fails as passing now; and the real record loads, 652 rows); an injected crash
+  (an overlay of arbace/attach/haskell.ae throwing on nofib's imaginary/ programs; nofib every 5th, mode local): 017e1e4a0's
+  check.ae status 0 (6 thrown, within 27), this tree's status 1, the 3 injected `UNRECORDED` by name and the 3 recorded
+  `LIMIT`. Whole runs here: nofib both ways, 628 files, 601 the same, 27 known limits, status 0 (017e1e4a0's: status 0, by its
+  bound only; 07:29:02-07:39:11 UTC); the testsuite in process, 11227 files, 619 known limits, status 0 (07:41:26-07:51:28);
+  ghc-9.14.1 in process, 1345 files, 6 known limits, status 0 (08:06:36-08:12:30; its run both ways stopped at the kernel
+  script's 1500 s timeout, status 124, the host shared with other runs: both ways, as for the testsuite's, the main host's).
+  `attach check`: 217 judged, 0 failed (08:06:26-08:09:57, with the installation).
+  - **Owed reader findings among the rows (815's second review, L2).** Fourteen rows are not limits of the converter but reader
+    bugs, each owed a fix (after-tag 45): the 12 `:full-literate` rows (a literate module's unlit offsets mapped back reversed,
+    "Range [A, B) out of bounds" with B < A), T3389.hs (an index out of bounds on an empty text's range) and parsing001.hs (a
+    stack overflow). Each row carries `{:reader-bug "after-tag 45: ..."}`: still matched by id and its whole message (no
+    rejection passes silently), its `LIMIT` line naming it an owed reader finding and the summary counting them ("N known
+    limits (decision 42; R of them owed reader findings)"). parsing001.hs's row also carries `{:evaluated-only true}`: its
+    overflow is an evaluated read's (stage 0's evaluator depth, as C's `:eval-limits`), so a read of it by a compiled server
+    (`evaluated-read?`: attached only, to a compiled crop program) is not that row's and fails by name. The reader is not fixed
+    here. "LIMIT PASSES NOW" now says the read "gives a value (forms or an error form)" (L3): a recorded limit whose module now
+    gives GHC's rejection fails the same way.
+  - **Haskell's error forms (815's second review, M1).** A module the reader newly rejects is a value `{:error TEXT}`, judged by
+    equality alone while `error-records` had no `:haskell` (the review's probe: a `[d|` quote added to nofib's bernouilli,
+    "1 error ... 0 thrown", status 0, nothing named). Now `:haskell`'s record has every corpus `:unchecked` (GHC's own
+    rejections under each file's flags, the record, owed): each error form is `UNCHECKED ERROR ID` and a run without `--owed`
+    fails (no gate step runs Haskell's corpora; a run by hand passes `--owed`).
+
+#### OCaml (repr/ocaml's native reader, queue 788)
+
+- **The reader:** repr/ocaml's native reader (arbace.repr.ocaml.native, the reader of the round trip since 2026-11-07, OC170:
+  OCaml 5.5.0's lexer and parser ported, no ocamlc and no ocdump), the helper's dump text it writes
+  (`arbace.repr.ocaml.parser/dump`, and in mode `:full` the layout's, `native/layout-text`) converted into OCaml forms
+  (`arbace.repr.ocaml.convert/convert`, `convert-full`), written as the forms file `bin/repr-ocaml read` writes (`write-forms`,
+  `read-check`) and read back (CR10-O1). The helper's route (tools/ocdump on the host's compiler-libs) stays out, a host
+  toolchain's (CR10-A14 (c)).
+- **The verbs** (`arbace.attach.ocaml`): `:read` `{:path :file :full :toplevel}`: the file at `:path` read under `:file` (the
+  dump's file name, in the file form's metadata; absent, the path's last name, as `bin/repr-ocaml read` names it; a corpus's
+  path relative to its base, as the round trip's native read names it), `:full` mode `:full` (the layout in the metadata's
+  `:layout`, `bin/repr-ocaml read --full`), `:toplevel` a toplevel script (ocdump's `--use-file`; else an interface for an
+  `.mli`, an implementation otherwise). Its value `{:forms [FILE]}`, FILE the `(ocaml/impl ...)`, `(ocaml/intf ...)` or
+  `(ocaml/toplevel ...)` form, or `{:error ERROR}`, the `(ocaml/error KIND MESSAGE)` form of a file the parser (in mode
+  `:full`, or the layout's lexer) rejects. `:print` `{:forms [FILE]}`: mode `:full`'s the file's bytes (`full-text`, a byte
+  mark its byte) as Latin-1 characters, one a byte; else the printer's text (`print-file`). The contract, for a client: the
+  string's encoding follows the file form's `:mode`. When it is `:full`, encode the string as ISO-8859-1 to get the file's
+  bytes (as UTF-8 it would double every non-ASCII byte); otherwise it is decoded text, written as UTF-8. Python's crop
+  (786) has the same rule (queue 788's review, L3).
+- **CR10-A15 (a):** the forms' maps are the reader's, plain; the writer writes a map's entries in their order (the file form's
+  `{:file :ocaml :mode :layout}`, a node's attributes), which CR6 does not keep, so the judge's printer sorts (`ocaml-sorted`,
+  CR10-P3 (b), CR10-O4); the control `ocaml canon-removed` (the sort undone: 5 of 10 samples refused, the `.ae` texts differ).
+  The forms hold no double (a float constant is its text, `(float "1.5")`): the judge's controls change sample 1's value 5
+  ways of the 6, each refused.
+- **The samples** (`attach check`, 2026-12-18 18:12:36-18:14:13 UTC): test/ocaml/samples' `core.ml` (`:full` and `:lines`),
+  `core.mli`, `classes.ml`, `effects.ml` (`:full`), `modules.ml` (`:lines`), `ops.ml` read under `:file "attach/ops.ml"`
+  (`:full`), `types.ml` read as a toplevel script (`:toplevel`), test/ocaml/errors/lexer_01.ml (the lexer's error form both
+  ways), a file that is not there (thrown both ways). Rows: the ten samples; `ocaml print` (8 printed both ways the same, the
+  `:full` ones the file's bytes); `ocaml printed back` (5); `ocaml garbled-forms`; `ocaml judge controls`; `ocaml
+  canon-removed`; `ocaml request keys` (`:file` the file form's `:file` both ways, `:toplevel` an `ocaml/toplevel` form both
+  ways). 145 judged, 0 failed (129 before, with the GHC installation here).
+- **The corpora** (`bin/core-kernel attach corpus ocaml ocaml:CORPUS[@ROOT],... both`, mode `:full`, the text level's read;
+  stage 0, GOMAXPROCS=4, the three parts at once): every corpus of test/ocaml/corpora.edn, its `.ml` and `.mli` files under its
+  paths as `bin/repr-ocaml`'s corpus_list selects them, each read under its path relative to the base. Refused before any
+  read: a base that is not a directory, an `@ROOT` for the samples (the checkout's), a selection whose count is not `:files` or
+  whose digest is not test/core/attach-corpora.edn's (CR10-O2: measured from fresh extractions of the pins, the SHA-256 of
+  ocaml-5.5.0.tar.xz and the ten opam tarballs checked first, go-whim's whiml at its commit and tree hash; every count and line
+  count the corpora file's).
+
+| corpus | when (UTC) | files | the same both ways (of them error forms) | thrown | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| testsuite (179633 lines) | 18:15:54-18:22:55 | 1862 | 1862 (61) | 0 | 96.2 s, 19.3 a second | 161.4 s, 11.5 a second (95.1 s) | 1210, 1270 MiB |
+| stdlib, compiler-sources, compiler-backend (227179 lines) | 18:15:54-18:25:28 | 744 | 744 (2) | 0 | 125.9 s, 5.9 a second | 222.5 s, 3.3 a second (124.3 s) | 1215, 1233 MiB |
+| whiml, samples, the ten opam corpora (152744 lines) | 18:15:54-18:25:10 | 556 | 556 (17) | 0 | 120.2 s, 4.6 a second | 216.7 s, 2.6 a second (120.3 s) | 3422, 3631 MiB |
+
+  **3162 files (559556 lines), every one the same both ways; none thrown, none different.** The 80 error forms (the
+  testsuite's 61, yojson's 11, astring's and cmdliner's 2 each, fmt's and uutf's 1, the stdlib's 2 templates) are the files
+  test/ocaml/read-results.edn records as the native parser's rejections, each passing there by its own verdict (OC213 (a): the
+  testsuite's by their tests' references; the opam set's and the stdlib's as their builds read them, a toplevel script's or
+  a template's read); read again as a list of those 80 (18:25:55-18:26:02 UTC), each an error form both ways, so the counts per corpus
+  are the same files. OCaml's bounds in test/core/attach-thrown.edn are 0 for its 16 corpora. Attached is about 1.7 times
+  the in-process time (1.8 on the compiler's sources): the server's reader takes the in-process time, the rest is CR6's
+  encoding of mode `:full`'s layouts. The three parts ran at once on the VM's 8 cores (4 threads each): their rates are not
+  one run's alone. whiml's files (7 of 58479 lines) make the third part's peak.
+- **The controls (queue 788):** a stdlib tree of the same 150 files, `stdlib/list.ml` one line longer: refused by its digest
+  (status 1), the pinned tree's accepted (status 0; 18:26:16-18:26:18 UTC); a list of two OCaml reads that throw: `BOUND ocaml allthrow` and
+  `NOTHING JUDGED`, status 1 (18:26:18-18:26:23 UTC); a server that drops `:file` and `:toplevel` (an ARBACE_PATH overlay of
+  server.ae, 18:26:33-18:28:07): `attach check` 145 judged, 7 failed, OCaml's `request keys` and its samples 7 (`[:forms 0 2
+  :file] "attach/ops.ml" against "ops.ml"`) and 8 (`ocaml/toplevel against ocaml/impl`), and Haskell's four that send `:file`;
+  the judge's controls and `canon-removed` above; `bin/core-kernel attach embedded` (18:28:07-18:29:37): PASS, 226 embedded
+  namespaces, 214 loaded with them, none a crop path (arbace/attach/ is `excluded` and a crop path, CR10-A28 (a)).
+- **The compiled server (CR10-A28 (a)):** `bin/core-kernel attach program ocaml DIR` (18:29:37-18:29:45) copies into src/ the
+  16 files of `arbace_crop_paths` the server loads, each under one of OCaml's sources, the key's (`crop-sources*`'s `:ocaml`:
+  arbace/repr/ocaml.ae, arbace/repr/ocaml/, arbace/attach/ocaml.ae, with `server-sources`): the attach layer's three
+  (arbace/attach.ae, server.ae, ocaml.ae), the kernel's two and repr/ocaml's eleven (actions, ast, convert, doc, docstrings,
+  lex, native, parser, print, report, tables; arbace/repr/ocaml.ae, the command line, is not loaded). OCaml's key at this
+  tree: 5e166696800fc2a8e2f61eda9981316d74e495822c5a3f0b0c85d8b3362bfc16.
+- **Owed, the main host's:** `bin/heavy-lock bin/core-kernel attach build ocaml`, then `attach check` and the corpora against
+  the compiled program (`ARBACE_ATTACH_OCAML=$(bin/core-kernel attach path ocaml)`); the corpora in mode `:lines`.
+
+#### Go (repr/go's native reader through `arbace.repr.go.annotate/read`, queue 789)
+
+- **The entry** (CR10-G1, main's call, carried: the main session, 2026-12-19): attach go reaches repr/go's reader only through
+  `arbace.repr.go.annotate/read`, a public function that does not exit. It is new in queue 789; `-main read`, what
+  `bin/repr-go read` runs, is now a thin wrapper over it.
+  - `read` takes one corpus spec (a map, as `-main read` reads its SPEC file) and returns data: `read-corpus`'s
+    `{:status :corpus :dumps}`, with `:jobs`, one map per job in the spec's order. Each job map holds `:key`, `:package`,
+    `:status` (`ok`, `errors` or `fail`), `:tsv` (the job's summary line, as `DIR.tsv` holds it), `:errors` (the count of the
+    checker's errors), and `:fail`, `:rejected` and `:syntax-errors` when they apply.
+  - A converted job (no `:fail`, no `:rejected`) also has `:forms`: the package file's forms but its `load` forms, then the forms
+    of each file it loads, in order. Each file is read as `arbace.repr.go/read-all` reads it, so the forms keep their lines.
+  - `read` writes into DIR only when asked (`:out`). Without `:out`, the forms files go into a temporary directory, which is
+    removed before `read` returns.
+  - `-main read` passes `:out`, its pool and `:values false` (no forms read back), so it writes the same files and `DIR.tsv` as
+    before and exits as before.
+  - The diff to annotate.ae is three changes: the new `read` (with `(:refer-clojure :exclude [read])` in the `ns` form);
+    `read-corpus` returning its results as `:results`, which its docstring already promised; and `-main`'s read branch calling
+    `read`. No other function is renamed or reformatted, and every private function stays private.
+- **Why not a path of tamago/ or go/arbace/repr/go/internal/:** these are on CLAUDE.md's entangled list today: tamago/goroot's
+  go/parser forms, the dumper generated from them, gc's syntax for its error words, and `arbace.box.plan` in the loader. The
+  box's resolution (BX1-BX10 (a), ruled 2026-12-17) moves what repr/go reads there to golang/std and cmd after the tag and
+  the re-seed.
+  - Through the public entry, attach go names none of these. It does not pass even `:forms`; repr/go's own default stands.
+  - So the dependency moves with repr/go when the box is resolved, and attach go does not change.
+- **Stage 0 evaluates annotate.ae from the checkout.** repr/go is embedded in the base, and the checkout's annotate.ae now
+  differs from stage 0's copy. So RT.toolSource loads the checkout's file and evaluates it, until the next re-seed compiles
+  it again.
+  - Only that file is affected. The loader, the converter, the layout, goi's checker, and the dumper and go/parser of goi's
+    table stay compiled.
+  - The cost is not seen: `-main read` of the six packages below took 9.9 s before and 10.4 s after.
+- **Proof of no change** (2026-12-19 00:53-00:55 UTC): `-main read --full` was run with 650406526's annotate.ae (an
+  ARBACE_PATH overlay) and with this tree's, on two specs:
+  - six std packages for tamago/amd64 (unicode/utf8, strconv, errors, sort, container/list, encoding/hex);
+  - twelve of $GOROOT/test's programs for linux/amd64. Five of them go/parser rejects (syntax/semi1, semi3, chan1, vareq,
+    import), so their summary lines say `fail` in gc's words. syntax/typesw.go's conversion fails. Three programs have the
+    checker's errors (alias2, assign, append1), and three are plain (235, 64bit, helloworld).
+
+  In both runs, every file under DIR is the same byte for byte (22 files, and 12). `DIR.tsv` is the same byte for byte
+  apart from its column of milliseconds. The logs are the same apart from times, and the exit statuses are the same (0, and 1
+  for typesw's FAIL).
+
+  strconv was read twice in one process (`read`, no `:out`, mode `:full` and `:lines`), with fmt, net/url and encoding/json read
+  between. Its forms were the same both times, metadata included (200115 and 61705 characters printed with `*print-meta*`).
+  The job maps differ only in `:tsv`'s milliseconds, so no state of the warm sessions leaks into a later read. The first read
+  took 6.7 s and the second 0.4 s.
+
+  `read` with `:out` wrote `go/strconv.ae` and returned the same forms. Without `:out`, it left nothing in the temporary
+  directory.
+- **The verbs** (`arbace.attach.go`):
+  - `:read` reads one package or one program: `{:package | :path, :with :dir :goroot :goos :goarch :full}`.
+    - `:package` is an import path of the standard library: the loader's mode `:packages`, in GOROOT/src. A pattern (`...`,
+      `std`, `cmd`, `all`) is refused before any read (`{:class :request}`, 789's review, L3); before, the loader read every
+      package it matched and the count refused them after (std: 379 packages, 159 s).
+    - `:path` is a Go file read as a program: mode `:files`, as `bin/repr-go` reads $GOROOT/test's programs.
+      - `:with` names the program's other files, relative to the file's directory, as a test's action line names them
+        (cmplxdivide.go's `// run cmplxdivide1.go`; gocmp's rule, `go-with` in the check).
+      - `:dir` is the load's directory, by default the file's own. $GOROOT/test's programs are read from GOROOT/test, as
+        `bin/repr-go` reads them.
+      - The forms do not name the directory (a program's namespace comes from the file's path), but the conversion can depend
+        on it. codegen/fuse.go converts from GOROOT/test (57 forms) and fails from test/codegen (an empty
+        IndexOutOfBoundsException, every time, in either order). That is repr/go's, noted for it, not 789's.
+    - `:goroot` defaults to ARBACE_GOROOT, else /root/tamago-go. `:goos` and `:goarch` default to tamago and amd64. `:full`
+      is mode `:full`.
+  - Its value is one of three:
+    - `{:forms FORMS}`, with `:checker-errors N` and `:first-error MESSAGE` when goi's checker reports type errors, as the
+      summary line gives them;
+    - `{:error (go/error :syntax TEXT)}` when go/parser rejects a file, TEXT gc's syntax errors as gc prints them, else
+      go/parser's message;
+    - a throw: a conversion that fails throws (`{:class :reader}`, CR10-G3), and so does a request the loader finds no package
+      for. For an import path that does not exist, that is the loader's own NullPointerException, which is repr/go's
+      behaviour.
+  - `:print {:forms FORMS}` gives the package's Go files, `[[NAME TEXT] ...]` in their names' order (a vector, not
+    `print-forms`' sorted map, CR10-A15 (a)). In mode `:full` each text is the original; in mode `:lines` each form is on its
+    recorded line, as `bin/repr-go print` lays it out.
+- **CR10-A15 (a):** the forms are read back, so their maps are the reader's (a go/package form's `:config`, and the metadata:
+  `:line` and `:column`, `:go/comments`, `:go/pos` and the rest of mode `:full`). The judge's `.ae` text is the forms printed
+  with their metadata, one form a line, after `go-sorted` (haskell-sorted's walk; CR10-P3 (b), CR10-G5).
+  - The control `go canon-removed`: with the sort undone, 10 of 15 samples are refused, because the `.ae` texts differ (since
+    789's review, 11 of 17).
+  - The judge's controls change sample 1's value each way that applies, each refused. Sample 1 was unicode/utf8, which holds
+    no double, so they ran 5 ways of the 6. The claim that Go's forms hold no double was wrong (789's review, L1): math holds
+    200 and math/cmplx 33, the checker's constant values. Since the review, sample 1 is math/cmplx (`:full`), and all 6 ways
+    run, the double's among them.
+- **The samples** (`attach check`, 2026-12-19 01:56:27-01:59:01 UTC, 166 judged, 0 failed; 145 before):
+  - std packages: math/cmplx (`:full`, its forms with doubles, since 789's review), unicode/utf8 (`:full` and `:lines`), strconv (`:full`, five files), errors (`:lines`), and container/list
+    (`:full`) for linux/arm64;
+  - a package the loader finds nothing of (thrown both ways), and since 789's review a pattern, unicode/... (refused both
+    ways before any read);
+  - $GOROOT/test's programs, read from GOROOT/test unless said:
+    - helloworld.go (`:full` and `:lines`);
+    - cmplxdivide.go `:with ["cmplxdivide1.go"]` (mode `:lines`; its `:full` forms are the largest);
+    - codegen/fuse.go `:full`, from GOROOT/test (57 forms) and from its own directory (thrown both ways);
+    - syntax/semi1.go, a `go/error` in gc's words both ways;
+    - assign.go, whose value carries the checker's 6 errors;
+    - syntax/typesw.go, whose conversion fails (thrown both ways, `{:class :reader}`);
+    - a file that is not there (refused both ways, `{:class :request}`).
+
+  The rows:
+  - `go print`: 10 printed both ways the same, the `:full` ones the original text;
+  - `go printed back`: 5 samples printed back to their files byte for byte, from the value read in process and from the
+    attached one;
+  - `go garbled-forms`, `go judge controls` and `go canon-removed` (10 of 15);
+  - `go request keys`, each both ways: `:goos` and `:goarch` are the go/package's `:config`; `:full` gives `:positions
+    :full`, else `:lines`; `:with` gives cmplxdivide's two files; `:dir` gives fuse.go's forms, and from its own directory a
+    throw; assign.go's `:checker-errors` and semi1.go's error form match.
+
+  The program samples need $GOROOT/test (`crop-extra`), which every repr/go step reads. core-attach now declares Go's inputs
+  (`:repr-go`), the host `:go` and the two pins seed/goroot.sha256 and seed/goroot-test.sha256. The step took 154 s, against
+  63 s without Go. Go's share is about 26 s of reads in process (strconv's `:full` 6.1 s cold, assign.go's 7.9 s for linux's
+  std session), the same attached, and the judge's texts.
+- **The corpora** (`bin/core-kernel attach corpus go go:CORPUS[@GOROOT],... both`, mode `:full`, stage 0, GOMAXPROCS=4, one
+  run at a time):
+  - std: the standard library's packages for tamago/amd64.
+  - test: $GOROOT/test's programs for tamago/amd64.
+  - linux-errtest: its error tests of one program for linux/amd64.
+
+  Each corpus is test/repr/go/native-check-ids.edn's ids: bin/repr-go native-check's denominator, which needs no gocmp.
+
+  Refused before any read: a GOROOT whose VERSION and src/ do not hash to seed/goroot.sha256's pin (std), or whose test/ does
+  not hash to seed/goroot-test.sha256's (test, linux-errtest). The hash is computed as bin/lib/seed-go.bash computes it, in
+  about a second here (CR10-G4).
+
+| corpus | when (UTC) | reads | the same both ways (of them error forms) | thrown | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| std, every 10th package | 01:14:34-01:16:45 | 38 | 38 (0) | 0 | 37.8 s, 1.0 a second | 54.9 s, 0.7 a second (37.7 s) | 1977, 2034 MiB |
+| test, every 10th program | 01:28:05-01:29:48 | 171 | 171 (0) | 0 | 24.7 s, 6.9 a second | 41.3 s, 4.1 a second (24.8 s) | 2171, 2012 MiB |
+| linux-errtest, every program, in two lists (234, 425) | 01:38:04-01:46:10 | 659 | 595 (73) | 64 | 114.2 s, 5.8 a second | 196.5 s, 3.4 a second (114.4 s) | 5218, 5462 MiB |
+
+  **linux-errtest whole:** every read is the same both ways or thrown both ways alike, and none differs.
+  - It was read as two lists (`list:FILE`, mode `list`'s items), split before fixedbugs/issue13559.go. A whole run in one
+    process (01:29:48-01:35:57) ran out of memory: the client process, at 6.1 GB in use, needed a 256 MiB block while goi's
+    checker folded issue13559's `1e10000000` (a MutableBigInteger shifted 2^31 bits). Run alone, the second list peaks at 2
+    GiB. The VM's limits are `ulimit -v` 8 GiB and GOMEMLIMIT 6 GiB; the main host's whole runs have room.
+  - An earlier whole run, reading each program from its own directory instead of GOROOT/test (01:05:39-01:11:59, before
+    `:dir`), gave the same counts: 595 the same (73 error forms) and the same 64 thrown. It was faster (9.2 reads a second in
+    process), because a program at a directory's top reads no others; the run here is the one as bin/repr-go reads.
+  - The 73 error forms are the record's 73 rejected files (`:rejected 73 :rejected-agree 73`: gc's words from the native
+    reader equal to gc's own).
+  - The 64 thrown reads are test/repr/go/native-check-results.edn's linux-errtest `:raw-only` rows. Checked file by file, the
+    same 64 files have the same messages, each `:same`: the helper's conversion fails alike. These are the converter's refusals
+    of programs whose type errors leave an annotation missing ("selector: :selector-expr at ...", "not a numeric value: nil",
+    "no conversion to symbol").
+  - linux-errtest's bound in test/core/attach-thrown.edn is 64; std's and test's are 0 (their `:raw-only` is empty).
+
+  std and test were run sampled, every 10th read (the whole runs are the main host's, below). std was run before `:with` and
+  `:dir`, which a package's read does not use. The first sampled test run (01:18:51-01:19:44, before them) threw two reads
+  both ways: cmplxdivide.go without its cmplxdivide1.go, and codegen/fuse.go from its own directory. With `:with` and `:dir`,
+  as bin/repr-go reads them, the 171 are all forms. Attached took about 1.5 to 2 times the in-process time, because CR6
+  encodes mode `:full`'s metadata.
+
+  Both processes hold the checker's sessions for the reads' configurations, which is where the peaks come from (each about 5
+  GiB on linux-errtest).
+- **The controls (queue 789):**
+  - A server that drops `:goos`, `:goarch` and `:full` (an ARBACE_PATH overlay of server.ae, 01:53:12-01:55:03 UTC): `attach
+    check` gives 166 judged, 52 failed. Go's nine failures are samples 1, 3, 5, 7, 10, 11 and 13 (`[:forms 1 11] ":full against
+    :lines"`, `[:forms 1 5 :goos] "\"linux\" against \"tamago\""`, fuse.go's throw become forms: `kind :vector against
+    :map`), `go printed back` and `go request keys`. Every other crop's `:full` samples fail too.
+  - The trees, each refused by its digest, status 1, before any read (01:55:03-01:55:05): GOROOT/test copied with one byte
+    added to helloworld.go (`go:test@ALT`), and the same copy as a GOROOT for std, whose src/ it lacks (`go:std@ALT`). The
+    pinned tree lists test's and std's 2086 items, status 0 (01:55:05-01:55:07).
+  - A list of two Go reads that throw (01:55:07-01:55:09): `BOUND go allthrow` and `NOTHING JUDGED`, status 1.
+  - `bin/core-kernel attach embedded` (01:55:09-01:56:15): PASS, 226 embedded namespaces, 214 loaded with them, none a crop
+    path. For Go it shows only that the attach layer stays out of the base (789's review, L4, below).
+  - `bin/core-kernel attach program go DIR` (01:56:15-01:56:26) copies the 5 files of `arbace_crop_paths` the server loads
+    (arbace/attach.ae, arbace/attach/server.ae, arbace/attach/go.ae, arbace/kernel.ae, arbace/kernel/enc.ae), each under Go's
+    sources. repr/go is the base's.
+- **The key** (CR10-A28 (a), CR10-G6): crop-sources' `:go` is arbace/repr/go.ae, arbace/repr/go/ and arbace/attach/go.ae, with
+  `server-sources`. Since 789's review (M2) it also names the checkout's other sources that shape the forms: goi's checker
+  (arbace/go/check.ae and arbace/go/check/), the loader's arbace/box/plan.ae, the dumper's Go forms
+  (go/arbace/repr/go/godump.ae and godump/) and gc's syntax driver (go/arbace/repr/go/gcsyntax.ae and gcsyntax/).
+  - The first three are repr/go's reader as an input: its loader, native dump, raw forms, annotator and public read,
+    converter, layout and printer. No tamago/ path is among them.
+  - arbace/box/plan.ae is on CLAUDE.md's entangled list. The loader requires it, and load.ae loads the checkout's copy when it
+    differs from the embedded one. Naming it in the key adds no code dependency: no code of attach's calls it.
+  - The base embeds repr/go, so `attach program go` copies none of it. The program's own copies are the attach layer's.
+  - A control on a copy of the sources (2026-12-19, during the first linux-errtest run, 01:05:39-01:11:59 UTC):
+    - the copy's key equals the checkout's;
+    - an edit to a tamago/goroot file leaves the key as it is;
+    - an edit to arbace/repr/go/annotate.ae moves it, and a further edit to arbace/repr/go/load.ae moves it again.
+  - What the key does not cover (789's review, M2), each code that can change the forms:
+    - go/parser, go/ast, go/token and the standard library packages the dumper imports: tamago/goroot's forms, compiled into
+      the base through goi's table, or interpreted from ARBACE_PATH on an executable whose table lacks them;
+    - gc's syntax, go/arbace/repr/go/internal/syntax (tamago/cmd's renamed copy, kept equal to it by bin/generated-check),
+      which gcsyntax calls for the error forms' words;
+    - goi's interpreter and runtime (arbace/go/ but the checker: arbace.go.repl and what it loads), which runs the dumper and
+      gcsyntax where the executable's table does not list them compiled;
+    - the base's runtime and compiled code (jrt, the language), which every crop's forms rest on.
+    The first two are the box's trees, which the key does not name (CR10-G1); they move to golang/std and cmd with the
+    box's resolution after the re-seed. The Go tree a read loads is a request's `:goroot`, data outside the checkout at its
+    pins.
+  - The compiled program's store is looked up by the crop's key alone (`attach_build`, `attach_path`), for every crop, so a
+    change to the base that the key does not name leaves `attach path go` on the program built before it. That is the attach
+    layer's, not Go's, and is with main. Since CR10-A29 (queue 813, §17.9) the key names the base: of the four above, gc's
+    syntax (internal/syntax), goi's interpreter and runtime and the base's runtime are in the base's key; tamago/goroot's
+    go/parser, go/ast, go/token and standard library stay outside both parts.
+  - Go's key at 300a229a1: 753479cf7941b60b4f72d4982d713d8eb5b855db2e68cb5fcdafed3bd3847252; at this tree, below.
+- **Fixed (review 789):** Each finding failed first at 300a229a1 and passes after (2026-12-19, stage 0, GOMAXPROCS=4;
+  logs in the worktree's .tmp/789r/).
+  - **M1, Go's thrown reads checked by name.** `corpus` now checks each thrown read of a crop that has `thrown-records`
+    (Go's: `go-thrown-records`, from test/repr/go/native-check-results.edn's `:raw-only` rows of amd64, test and
+    linux-errtest) by its id and message. The message must be exactly `attach go: KEY: the conversion failed: MESSAGE`, the
+    record's. A thrown read with no row, or with another message, prints `UNRECORDED` by name, and the run fails. The count bound
+    of test/core/attach-thrown.edn stays. A sampled run therefore allows only its own sample's recorded reads.
+    - The reviewer's bound.list (helloworld.go, codegen/fuse.go from its own directory, no/such/pkg, tagged linux-errtest):
+      at 300a229a1 two THROWN, status 0 (02:18:26); after, both `UNRECORDED` ("no recorded failure of ..."), status 1
+      (02:24:23).
+    - An id that names a recorded row while the read throws another message (linux-errtest/blank1.go reading fuse.go): status
+      0 before, `UNRECORDED` with the record's message after, status 1.
+    - blank1.go itself, a recorded row: thrown and accepted, status 0, both ways and attached alone.
+    - This holds whether or not queue 812's repr/go fixes make fuse.go and the missing package read: a throw is accepted only
+      as a recorded row.
+  - **M2, Go's key widened** (above, "The key"). The control, on a copy of the sources with one comment appended to each
+    file in turn: at 300a229a1 the key stayed 753479cf... for arbace/go/check.ae, arbace/go/check/infer.ae,
+    arbace/box/plan.ae, go/arbace/repr/go/gcsyntax.ae, gcsyntax/errors.ae and godump/dump.ae; after, it moves at each of
+    the six. An edit to tamago/goroot/go/go/parser.ae or go/arbace/repr/go/internal/syntax.ae still leaves it unmoved, as the
+    key's list of what it does not cover says. The core-attach step's inputs already hold these paths (`:tools`' arbace/,
+    `:repr-go`'s go/arbace/repr/). The store's lookup by the crop key alone (`attach_build`, `attach_path`) is left as it is,
+    with main.
+  - **L1, a sample with doubles.** math/cmplx (`:full`, 60 forms, 33 doubles) is Go's sample 1. `go judge controls` now
+    changes its value 6 ways of 6, the double's sign flipped among them (`"double bits"`), each refused.
+  - **L2, no GOROOT/test is not a pass.** The program samples are listed whether GOROOT/test is there or not, and `go request
+    keys` no longer passes a clause whose sample is missing. A new row, `go tree`, checks the samples' Go tree against both
+    pins (go-tree-check!, as the corpora do: VERSION and src/ against seed/goroot.sha256, test/ against
+    seed/goroot-test.sha256). With ARBACE_GOROOT a tree of VERSION and src/ alone: at 300a229a1 every Go row passed
+    (`go request keys` said "(no GOROOT/test here)"); after, `go request keys` fails naming five clauses false, and `go tree`
+    fails ("has none of test").
+  - **L3, a pattern refused before any read.** A `:package` holding `...`, or `std`, `cmd` or `all`, is refused
+    (`{:class :request}`). At 300a229a1 `unicode/...` was refused after reading 3 packages (3.2 s) and `std` after 379
+    (159.4 s); after, in 10 ms and 0 ms. unicode/... is a sample, refused both ways, and `go request keys` checks it.
+  - **L4, what `attach embedded` covers for Go.** It shows that no namespace of `arbace_crop_paths` is in the embedded set's
+    load closure, so for Go only that arbace/attach/go.ae and the rest of the attach layer stay out of the base. It does not
+    show that the base's embedded repr/go is the code Go's key names. On stage 0, RT.toolSource loads the checkout's
+    arbace/repr/ and arbace/go/ wherever they differ from the embedded copies, load.ae loads the checkout's arbace/box/plan.ae,
+    and gcsyntax is interpreted from ARBACE_PATH when its compiled Revision differs, so the reads are the checkout's. Whether
+    the compiled program does the same is for the main host's `attach build go` (below). No cheap check of it was added.
+  - **After the fixes:** `attach check` 169 judged, 0 failed (02:26:01-02:28:31, 150 s); go:std every 10th both ways 38 the
+    same (02:28:31-02:31:01; in process 45.2 s, attached 62.8 s); go:linux-errtest every 10th both ways, 66 reads: 59 the same
+    (6 error forms), 7 thrown both ways alike, each its recorded row, none `UNRECORDED` (02:31:01-02:32:23). Go's key at this
+    tree: 76f02be4b3202674ddf8cafba86d29b1bb692b735e3f6ecbfe81461071515d95.
+- **Owed, the main host's:**
+  - `bin/heavy-lock bin/core-kernel attach build go`. Check that the program lists the dumper and go/parser in goi's table, as
+    stage 0 does; one that did not would load tamago/goroot's forms from ARBACE_PATH.
+  - Then `attach check` and the corpora against the compiled program (`ARBACE_ATTACH_GO=$(bin/core-kernel attach path go)`).
+  - The whole std and test both ways (`bin/core-kernel attach corpus go go:std both 1`, and the same for `go:test`), and
+    linux-errtest whole in one process (`go:linux-errtest`). The sampled std run of 38 packages took 129 s both ways, so std
+    whole is about 20 minutes here; test's every-10th took 103 s, so test whole is about 17 minutes. Each process peaks at about
+    5.5 GiB, and issue13559.go's constants need more beside.
+  - The corpora in mode `:lines`.
+
+#### Rust (repr/rust's native reader through `dump-forms` and `read-dump`, queue 790)
+
+- **The entry** (CR10-R1): repr/rust is a crop's tool, evaluated from the checkout and embedded in no executable (it is in
+  `arbace_crop_paths`). `bin/repr-rust read` (`--reader native`, its default) runs two public functions, and attach rust calls
+  the same two, unchanged:
+  - `arbace.repr.rust.native/dump-forms`: the native reader (ports of rustc 1.99.1's lexer and parser, no rustc), a file's dump
+    as the helper's forms. `bin/repr-rust`'s dump verb writes them one a line, `pr-str`, from the file's directory, so the
+    dump's `:file` is the name rustc is given. attach rust calls it with the absolute path and sets the configuration's `:file`
+    to that name, as the dump verb's working directory would.
+  - `arbace.repr.rust/read-dump`: the converter of one dump file, which writes the forms file, reads it back and compares (its
+    `:misread`). attach rust writes the dump and the forms file into a temporary directory of its own, removed after.
+  - Nothing of repr/rust is private to this path and nothing in repr/rust changed. The pin `tools/rsdump/RUSTC_VERSION` is read
+    as the dump verb reads it (KEY VALUE lines).
+  - **Proof:** `bin/repr-rust read -o DIR` of test/rust/sample's shapes.rs, constructs.rs, attrs.rs, space.rs and lowered.rs,
+    and `read --full` of shapes.rs and constructs.rs (02:39:23-02:39:27 UTC): each forms file read back
+    (`arbace.repr.rust.write/read-all`) equals `read-local`'s forms, metadata included (`*print-meta*`; 1095 to 30753
+    characters).
+- **The verbs** (`arbace.attach.rust`):
+  - `:read` reads one file: `{:path :dir :corpus :edition :expr :full :crate :crate-type :ns-root}`.
+    - `:dir` is the directory the file's name is relative to (the name rustc is given, every span's and the rs/file form's
+      `:path`), by default the file's own. A corpus's tree is its `:dir`.
+    - `:corpus` names a corpus of test/rust/ (test/rust/corpus-NAME.edn in the reader's checkout). Its crate that holds the
+      file gives the crate, crate type, kind, edition and namespace, as `bin/repr-rust read --corpus` converts it
+      (`arbace.repr.rust/crate-of`). Without it, `:crate` (default main), `:crate-type`, `:ns-root` and `:edition` (default
+      2024), as `bin/repr-rust read FILE.rs`. Both together are refused.
+    - `:expr` reads an expression file of include! (RR6); a corpus's `:include-expr-files` are so without it. `:full` is mode
+      `:full`.
+  - Its value is one of four:
+    - `{:forms FORMS}`, the forms file's forms read back;
+    - `{:error (rs/error MESSAGE {:message :code :span})}` when the native reader rejects the file: rustc's first error of the
+      parse, as the dump's `rsdump/error` and `rsdump/diagnostic` give it (the round trip's own verdict for such a file,
+      test/rust/roundtrip-rejects.edn);
+    - `{:misread DIFF}` when the forms file does not read back as the forms (read-dump's own check; a corpus run fails on it);
+    - a throw: a conversion that fails otherwise (`{:class :reader}`), or a request refused before any read (`{:class
+      :request}`): no `:path`, a path that is not a file (a directory: a whole tree is no request), a path not under `:dir` (by
+      its first segment), a key `:read` does not take, an `:edition` not the integer 2015, 2018, 2021 or 2024, a corpus not one
+      of the key's five, a file the corpus does not list, `:corpus` with `:expr` (review 790's L1 to L4, below).
+  - `:print {:forms FORMS}` gives the file's Rust text: mode `:full`'s the original (`print-full`), mode `:lines`' the
+    printer's layout (`print-file`).
+- **CR10-A15 (a):** the forms are read back, so their maps are the reader's (the rs/file form's `:config`, attributes' maps, the
+  metadata). The judge's `.ae` text is the forms printed with their metadata, one form a line, after `rust-sorted`
+  (haskell-sorted's walk; CR10-R5). repr/rust's writer (`forms-text`) writes the converter's forms (Lits and comments), not forms
+  read back.
+- **The samples** (`attach check`'s Rust rows; Rust's alone, 02:41:46-02:41:56 UTC, every row passing): test/rust/sample's
+  - shapes.rs `:full` (sample 1: its forms hold doubles, 5, and a character, so the judge's controls change its value each of
+    their 6 ways, the double's sign among them, each refused) and `:lines`;
+  - constructs.rs `:full`, attrs.rs, edition2015.rs `:full` `:edition 2015`, behaviour.rs `:edition 2021`;
+  - lowered_table.rs with `:expr` (its forms, `:kind :include-expr`) and without (an error form in rustc's words);
+  - space.rs under a crate of its own (`:crate`, `:crate-type`), under a namespace root (`:ns-root`), and under its name
+    relative to test/rust (`:dir`, `:path "sample/space.rs"`);
+  - attrs.rs copied where rustc-1.99.1's corpus has core's root (`.tmp/attach-check/rust/corpus/core/src/lib.rs`, `:corpus`:
+    crate core, kind `:root`, the config's `:corpus`; the copy made by `crop-prepare`, the tree the checkout's own);
+  - bad.rs, an unclosed delimiter (`crop-prepare`'s): an `rs/error` both ways;
+  - refused both ways before any read: test/rust/sample (a directory), absent.rs, `:corpus "absent"`; since review 790,
+    shapes.rs with `:edition "2021"`, `:edition 1999` and `:editon 2015`, core/src/lib.rs with `:corpus` and `:expr`, and
+    attrs.rs as core/src/notlisted.rs (a file rustc-1.99.1 does not list); and read, attrs.rs as `..x.rs` under `:dir`.
+
+  The rows: 16 samples the same both ways; `rust print` (11 printed both ways the same, the `:full` ones the original text);
+  `rust printed back` (4); `rust garbled-forms`; `rust judge controls` (6 of 6); `rust canon-removed` (10 of 16 refused);
+  `rust request keys` (each key above both ways, each clause failing when its sample gave no value). Every input is in the
+  checkout or made from it, so no row depends on a tree that may be missing. core-attach's inputs gain repr/rust's sources,
+  tools/rsdump/RUSTC_VERSION, test/rust/sample/ and the corpus file the `:corpus` sample names (not the `:rust` group: rsi, the
+  IR and LLVM's pins are not the reader's).
+- **The corpora** (`bin/core-kernel attach corpus rust rust:CORPUS[@ROOT],... both`, mode `:full`, stage 0, GOMAXPROCS=4):
+  test/rust/corpus-CORPUS.edn's files, each read with `:corpus` and `:dir` the tree, as `bin/repr-rust read --corpus` converts
+  them. Refused before any read (CR10-R4): a tree that is not a directory, a file of the corpus not there, and a selection
+  whose count, newline count or digest is not test/core/attach-corpora.edn's. The rows of rustc-1.99.1 and
+  rustc-1.99.1-library were measured from a fresh extraction of rust-src-1.99.1-r0.apk, its SHA-256 checked against
+  tools/rsdump/apks.sha256 first. rustc-1.99.1-compiler, crates-2026-10-18 and rustc-1.99.1-ui have no row: their pins (rustc-dev's
+  apk, the crate set, the UI suite's tarball) are not on this host, so a run of them is refused until the main host measures
+  them.
+
+| corpus | when (UTC) | reads | the same both ways (of them error forms) | thrown | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| rustc-1.99.1, every 10th file | 02:43:33-02:46:22 | 108 | 108 (0) | 0 | 34.8 s, 3.1 a second | 64.8 s, 1.7 a second (35.1 s) | 1339, 1330 MiB |
+| rustc-1.99.1-library, every 10th file | 02:46:22-02:59:22 | 191 | 191 (0) | 0 | 173.6 s, 1.1 a second | 308.3 s, 0.6 a second (172.0 s) | 3600, 3343 MiB |
+
+  Attached takes about 1.8 times the in-process time: CR6 encodes mode `:full`'s metadata (every token's position). The
+  library's sample holds stdarch's generated intrinsics, whose files are the largest.
+  - **Thrown reads, by name** (789's review, M1, applied from the start): `thrown-records` has Rust's corpora, each with no
+    recorded failure. repr/rust records no read of them that throws: test/rust/roundtrip-CORPUS-known.edn lists the tree and
+    interface levels' differences of files read, none a conversion that fails, and a file rustc's parser rejects is an error
+    form, a value (test/rust/roundtrip-rejects.edn). So every thrown read fails by name, and the bounds in
+    test/core/attach-thrown.edn are 0.
+- **The controls (queue 790, 2026-12-19 UTC):**
+  - A server that drops `:edition`, `:expr`, `:full`, `:corpus`, `:dir`, `:crate`, `:crate-type` and `:ns-root` (an ARBACE_PATH
+    overlay of server.ae; Rust's rows, 02:42:21-02:42:29): samples 1, 3, 5, 6, 7, 9, 10, 13, 14 and 15 fail (`":full against
+    :lines"`, `"2021 against 2024"`, `"rs.attached.space against rs.main.space"`, `"rs.core against rs.main.lib"`, ...), and so
+    do `rust printed back` and `rust request keys` (every clause but bad.rs's).
+  - The trees, each refused before any read, status 1: rustc-1.99.1 with one line added to core/src/any.rs (its lines), the same
+    file with one byte changed and no line added (its digest), a tree that is not there, and rustc-1.99.1-ui at the library's
+    tree (its first file not there). The pinned tree lists rustc-1.99.1's and the library's 2976 files, status 0.
+  - A list of two reads that throw (a file not there, a directory): `UNRECORDED` both, `BOUND`, `NOTHING JUDGED`, status 1. A
+    list of one read that gives forms and one that throws: `UNRECORDED` and `BOUND`, status 1.
+  - `attach_copy rust DIR` (bin/lib/attach/program.bash's, sourced, as 5acbf9b6c left it): 16 files of `arbace_crop_paths`
+    copied, each under Rust's sources: the attach layer, the kernel and repr/rust's 11 namespaces. Not copied:
+    arbace/repr/rust/parse/expr.ae, pat.ae and item.ae, which parse.ae loads with `load` (not namespaces, which attach_copy
+    followed). Rust is the first attached crop with such files. And `attach_crop_ok` did not list rust. Both are closed below
+    ("program.bash's two gaps").
+- **The key** (CR10-R6): crop-sources' `:rust` is arbace/repr/rust.ae, arbace/repr/rust/ (the native reader's lexer, parser and
+  dump, the converter, the writer, the full layout, the printer), arbace/attach/rust.ae, tools/rsdump/RUSTC_VERSION (the rustc
+  the reader ports, the rs/file form's `:config`) and the five corpus files of test/rust/ (a `:corpus` read's crate, kind,
+  edition and namespace), with `server-sources`.
+  - A control on a copy of the sources (02:43 UTC): the copy's key equals the checkout's, and an edit moves it at each of
+    native.ae, parse/expr.ae, convert.ae, write.ae, rust.ae, attach/rust.ae, RUSTC_VERSION, corpus-rustc-1.99.1.edn and
+    server.ae. It stays at test/rust/roundtrip-rejects.edn (a record, not read), arbace/rust/check.ae (rsi's) and
+    arbace/string.ae.
+  - What the key does not cover: arbace.string, the language and the base's runtime, which every crop's forms rest on; the file
+    a read loads, a request's, data outside the checkout (a corpus's tree, at its row's digest).
+  - Rust's source key at 5acbf9b6c: 42bcee2f61e145ece86f67119557852db5b34f53c19a026eb09dd262f462593b. Since 813's merge the
+    store's key names the base too (CR10-A29): `arbace.attach key rust` at this tree gave
+    ac0ddb2843929870a9fe6f77814c178115fd71d094bf359004ee55d1bf7c6bb9, and after review 790's fixes (attach/rust.ae)
+    b1c8dfcd72e55fba30b32d6a3f545c1a1564ed801d4053145a11b186d1f4ee05 (Go's, attach/go.ae edited too,
+    6b30ee9d248f4e79b881ebb6e209a543061776d6a1ca8079ae93f804ceb483a1).
+- **The whole check** (`attach check`, 03:01:01-03:03:51 UTC): 191 judged, 0 failed (169 before; Rust's 22 rows). `bin/core-kernel
+  attach embedded` (to 03:04:57): PASS, 226 embedded namespaces, none a crop path (arbace/attach/rust.ae and repr/rust stay out
+  of the base).
+- **program.bash's two gaps, closed** (main's word, after merging 813's tip 4ea63d787; 2026-12-19, stage 0; logs in the
+  worktree's .tmp/790b/):
+  - `attach_crop_ok` lists rust. At the merge, `bin/core-kernel attach program rust DIR` was refused ("attach: no crop rust",
+    status 2, 03:12:59).
+  - `attach_copy` follows the files the server's loads read with `load`, generically: `attach_loads` runs with RT.load's
+    ARBACE_LOADED_LOG, and each logged file of `arbace_crop_paths` that is no namespace already copied is copied too, under the
+    crop's sources as a namespace's file must be, or the program is refused. `attach_loads` itself, and so `attach embedded`,
+    is unchanged.
+  - The control, failing first. With `attach_crop_ok` alone (the old attach_copy, 03:14:35), rust's src/ holds 16 files of
+    `arbace_crop_paths` and not parse/expr.ae, pat.ae or item.ae. Stage 0 standing in for the compiled program with ARBACE_PATH
+    its src/ alone (no checkout, as CR10-A30 starts a compiled program; ARBACE_ROOT the checkout, as the client sets it),
+    `read-local` of shapes.rs `:full` fails: "Could not locate arbace/repr/rust/parse/expr__init.class,
+    arbace/repr/rust/parse/expr.ae, ..." at parse.ae:1932, status 1 (03:14:51). After (03:16:36), src/ holds the 3 more
+    ("16 files of arbace_crop_paths copied into src/, and 3 files they load"), and the same stand-in reads shapes.rs: 16
+    forms, status 0 (03:16:49).
+  - No other crop moves: `attach program CROP DIR` for c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml and
+    go, before and after, gives src/ with the same file lists and SHA-256s, every copied file byte for byte (6 to 107 files).
+    attachexe/main.ae differs only in its `(def key ...)` line: program.bash is among every crop's sources (`server-sources`),
+    so its edit moves every crop's key, as it must. No `attach build` ran.
+  - After them (2026-12-19 UTC): `attach check` 195 judged, 0 failed (03:17:13-03:20:13; 813's controls `other-base-same-key`
+    and `no-base-key` among them, Rust's 22 rows passing); `attach embedded` PASS (to 03:21:19); rustc-1.99.1 every 10th both
+    ways, 108 the same, 0 thrown (03:21:19-03:23:53; in process 31.9 s, attached 59.1 s).
+- **Fixed (review 790):** one M and five L (2026-12-19, stage 0, 4 cores; logs in the worktree's .tmp/790c/).
+  - **M1, error forms checked against a record** (CR10-R8). Before, `corpus` counted a `{:error E}` value as judged and the same
+    when both ways agreed, against no record. dump-forms turns any throw of the native lexer or parser into `rsdump/error
+    "native reader failed: ..."`, so the reader's own crash, or a valid file rejected, passed. Now `error-records` (check.ae,
+    beside `thrown-records`) gives a crop's error forms a record. In a corpus run, each error form of corpus C under id C/KEY
+    must match its row, or fail by name (`UNRECORDED ERROR ID: ...`, the run's status 1).
+    - Rust's record is test/rust/roundtrip-rejects.edn's entries of the files each corpus lists (today one, crates-2026-10-18's
+      erased-serde-0.4.10/src/features_check/error.rs). The match is the message (`error: ` cut, as
+      arbace.repr.rust's rejection-message cuts it) and the span. An error form with no diagnostic never matches.
+    - Go's: test/repr/go/native-check-results.edn counts the files go/parser rejects (`:rejected`) and names none. So std
+      and test, whose counts are 0, have the empty record: every error form fails by name. linux-errtest's 73 stay judged by
+      equality alone (`:unchecked`). Before this, Go's error forms, those 73 among them, were judged only by equality both
+      ways, never by record.
+    - Failing first: the reviewer's overlay of native.ae (an NPE on INJECT_NPE, a diagnostic on INJECT_DIAG) and its three-item
+      list. At 0474bed33: "3 the same both ways", status 0 (03:31:04). After: `UNRECORDED ERROR rustc-1.99.1/npe.rs` (no
+      diagnostic) and `.../diag.rs`, "2 error forms checked against the record, 2 not its", status 1 (03:35:26).
+    - The durable controls, rows `rust error records` and `go error records` of `attach check`, each one corpus run both
+      ways:
+      - Rust's reads bad.rs under id rustc-1.99.1/bad (not in the record), which must fail by name, and erased-serde's file
+        under crates-2026-10-18/ (its text, one string literal, made by crop-prepare), which must match its record. The matcher
+        must also refuse that rejection with its message changed or its diagnostic dropped.
+      - Go's reads semi1.go under test/bad (it must fail by name) and under linux-errtest/bad (unchecked, it must not).
+      - The same two lists under 0474bed33's check.ae (an ARBACE_PATH overlay) give status 0, "2 the same" (03:38:49,
+        03:38:52), so both rows fail there.
+  - **L1:** `:read` refuses a key it does not take (`:editon`), and an `:edition` that is not the integer 2015, 2018, 2021 or
+    2024 (`"2021"` threw a ClassCastException with no ex-data; 1999 was read). Go's `:read` refuses an unknown key too
+    (`request-keys`; the sample `{:package "errors" :gooss "linux"}`, `go request keys`).
+  - **L2:** `:corpus` with `:expr` is refused (the corpus gives the file's kind).
+  - **L3:** a `:corpus` read of a file the corpus does not list is refused before crate-of (whose longest-directory fallback
+    took any file under a crate's directory), as this section said.
+  - **L4:** "under `:dir`" is the relative path's first segment not `..`, so `..x.rs` directly under `:dir` is read. Go's
+    `:path` had the same string test and has the same fix.
+  - **L5:**
+    - A corpus file is parsed once while its path, size and modification time stay (`corpus-of`), and the same map goes to
+      crate-of, whose memo then hashes nothing again. Measured in process: rustc-1.99.1-ui's first read 118 ms, the next 100
+      0 ms, against 364 ms for 3 reads the old way; crates-2026-10-18's, 37 ms and 0 ms, against 103 ms.
+    - A server killed mid-read leaves its temporary directory. Each is now named `attach-rust-PID-...`, and when the namespace
+      loads it removes those whose PID is not running. A probe: a directory of PID 999999 was removed, one of PID 1 kept.
+    - The reviewer's note on the key: `:corpus` takes only the five corpora the key names (`corpora`), so a sixth file under
+      test/rust/ cannot shape forms outside the key.
+  - After them: `attach check` 204 judged, 0 failed (03:35:34-03:38:35; Rust's rows 22 samples, `rust error records`, and
+    `go error records`; core-attach's inputs gain the four other corpus files and roundtrip-rejects.edn, which the rows and a
+    `:corpus` read now read). rustc-1.99.1 every 10th both ways from a fresh extraction of rust-src-1.99.1-r0.apk (its SHA-256
+    checked): 108 the same, 0 error forms, 0 thrown (03:39:13-03:42:04; in process 35.4 s, attached 65.4 s).
+  - **M1 across CR10** (main's word: one CR10 task for the rest). How each attached crop's error forms are judged in a corpus
+    run:
+    - Against a record: Rust (roundtrip-rejects.edn) and Go (std's and test's, the empty record), both since this fix.
+    - By equality both ways alone, where a reader gives error values: C (`{:error [...]}`), MLIR (`{:error {:line :col
+      :msg}}`), Scheme (a value with `:error`), Wasm (a script's command with `:malformed M`, or `:crash M`, another exception's message:
+      the reader's own failure as a value, as Rust's was), Python (`{:error (python/error ...)}`),
+      Haskell (`{:error TEXT}`), OCaml (`{:error (ocaml/error ...)}`), and Go's linux-errtest.
+    - No error value (a rejection throws, judged as thrown): assembly, LLVM, the JVM, C++.
+    - None of them is one table line. Python has a record keyed by file with messages (test/python/corpora.edn's `:rejected`
+      rows), but its rows hold `:type-comments` rejections a default read does not give, and its messages need a matcher of
+      `python/error`. OCaml's corpora.edn names one corpus's `:ocdump-rejects` files without messages, and counts another's
+      61. The others have no record of rejected files keyed by id.
+- **Owed, the main host's:**
+  - `bin/heavy-lock bin/core-kernel attach build rust`.
+  - `attach check` and the corpora against the compiled program (`ARBACE_ATTACH_RUST=$(bin/core-kernel attach path rust)`).
+  - The whole corpora both ways: `bin/core-kernel attach corpus rust rust:rustc-1.99.1 both 1` (about 28 minutes here, from
+    the sample's 166 s) and rustc-1.99.1-library (about 2.2 hours here, from 775 s), with rust-src extracted
+    (`bin/repr-rust src-take`); rustc-1.99.1-compiler, crates-2026-10-18 and rustc-1.99.1-ui after their rows in
+    test/core/attach-corpora.edn, measured from their pins.
+  - The corpora in mode `:lines`.
+
+#### Java (repr/java's read without javac, queue 791)
+
+- **The entry** (CR10-J1): `bin/repr-java read --no-javac` runs `arbace.repr.java/convert-units-nojavac` (the native parser,
+  the native model's registry, each unit converted with the native provider's answers, JFS111 (b), "As built: JN9e") and
+  `arbace.repr.java/write-output`; attach java calls the same two, unchanged, on stage 0. A unit whose read needs javac's
+  answers falls back to javac's tool there, which this host has not (building it is the main host's): on stage 0 the fallback
+  is a failure naming its reason (`:javac-needed`), as the shipped program's read gives it (JN10 part 3, JFS132 (a)).
+  - The platform is the pack alone, `jdk/platform/java.base.decls` (`pf/default-platform` with no REPR_JAVA_PLATFORM, JFS131
+    (b)): java.base's declarations. This host has no `.tmp/repr-java-platform` (javac's tool makes it), so a read naming a
+    type of another module fails, by name (CR10-J6).
+  - Nothing of repr/java changed. `cv/line-numbers` (a global atom) is set for the read and restored after; `rj/*full*` and
+    `cv/*parameters*` are bound.
+  - **Proof:** `read-local` of test/repr/java/java's 26 files (2026-12-19): 23 converted, 3 needing javac (BindingField,
+    BindingField2: "a conditional's binding hiding a field, a local or a static import"; BindingImport: "a conditional's arm
+    calling with its binding"), as test/repr/java/nojavac-check-known.edn's samples' 3 fallbacks. Each converted file's forms
+    are javac's (test/repr/java/expected/java's, read back) and `bin/repr-java read --no-javac`'s output byte for byte apart
+    from line 1's origin header; mode `:full`'s print gives each Java file byte for byte (23).
+- **The verbs** (`arbace.attach.java`):
+  - `:read` reads a source set: `{:root :paths :module :full :line-numbers :parameters}`.
+    - `:root` is javac's source path (`-sourcepath`), `:paths` the files read, relative to it (CR10-J2). Names are per package
+      (repr/java's naming over the units read), so a read keeps a package whole: jdk26u's package, a test's files.
+    - `:module "java.base"` reads the files as a patch of java.base (`--patch-module java.base=DIR -implicit:none
+      --enable-preview -source 26`, read-jdk's options), copied into a temporary directory of its own; no other module (the
+      pack holds java.base alone).
+    - `:full` is mode `:full` (the original text recorded, `:java/file`, `:java/at`), `:line-numbers` repr/java's
+      `--line-numbers` (`:java/line`), `:parameters` javac's `-parameters`.
+  - Its value is `{:forms [(java/file PATH {:radix [TOKEN ...] :origin REL} FORM ...) ...]}` (CR10-J3): each written file's
+    forms read back (`arbace.repr.java.print/read-all`), PATH the written file's (`sample/Shape.ae`, the package's namespace
+    file `sample.ae` with no `:origin`), `:radix` the source's literal tokens the forms do not keep (`0x7f`, which read back is
+    127: the printer's `radix-map`), `:origin` the Java file.
+  - A throw: a read the reader does not convert (`{:class :reader :files {REL REASON}}`, the reasons counted and sorted,
+    java-check's "no javac:" form): "attach java: javac's tool needed: REASON N; ..." when each reason is repr/java's call for
+    javac (a decline, a lean on javac's choice), "attach java: the reader failed: ..." with `:crash true` when one is an
+    exception (since review 791's M2, below); or a request refused before any read (`{:class :request}`): a key `:read` does
+    not take, a `:root` that is not a directory, `:paths` not a non-empty vector of strings, a path twice, a path out of
+    `:root` (absolute, or its first segment `..`; `..Q.java` under `:root` is read, 790's L4), a path that is not a `.java`
+    file there, a `:module` other than java.base; since review 791's L1 also a boolean key not a boolean, a `:root` not
+    absolute, a path twice once normalized, a link out of `:root`, a module-info.java.
+  - `:print {:forms FORMS}` gives the Java files, `[[PATH TEXT] ...]`, repr/java's printer (`print-units`, bin/repr-java
+    print's layout) of the value with its maps sorted, which is not bin/repr-java print of the forms as written where a file
+    is not in mode `:full`: there annotations, and an annotation's elements, print in their names' order (review 791, L2): each
+    file form's unit rebuilt (package, imports, mode `:full`'s record from the in-ns's metadata, `:radix`), its maps sorted
+    first (`sorted-forms`): the Java forms hold a declaration's annotations, and an annotation's elements, in maps, which the
+    printer writes in the map's order, and CR6's decoding keeps its own. Found by sample 2's print: the attached value printed
+    `@Target(...) @Retention(...)` where the one in process printed `@Retention(...) @Target(...)`. Mode `:full`'s record is
+    hashed with maps sorted (arbace.repr.java.full/canon!), so its text is the original's either way.
+- **CR10-A15 (a):** the judge's `.ae` text is each file form printed with its metadata, one form a line, after `java-sorted`
+  (haskell-sorted's walk).
+- **The samples** (`attach check`'s Java rows, every one passing, 24 rows): test/repr/java/java's
+  - Features, Shape, Circle and Square in mode `:full` (sample 1: doubles, longs, strings, keywords and metadata, so the
+    judge's controls change it each of their 6 ways, each refused) and without;
+  - the 23 files read without javac (`java javac's forms`: each file's forms equal javac's, test/repr/java/expected/java's
+    read back, 23 in process, 23 attached; sample.ae set apart: javac's loads BindingField, BindingField2 and BindingImport
+    too);
+  - Features with `:line-numbers` and with `:parameters`;
+  - jdk26u's jdk/internal/access/foreign (MappedMemoryUtilsProxy.java, UnmapperProxy.java) with `:module "java.base"`, mode
+    `:full`, from the tree at the pin (`java tree`);
+  - BindingField.java, thrown both ways by its reason;
+  - refused both ways before any read: no file, a directory, a path out of `:root`, a `:root` not there, a file not there,
+    `:module "java.desktop"`, `:pathz`; and read, `p/..Q.java` under a root of crop-prepare's.
+
+  The rows: 15 samples the same both ways; `java print` (7 printed both ways the same, the `:full` ones the original text);
+  `java printed back` (2); `java garbled-forms`; `java judge controls` (6 of 6); `java canon-removed` (7 of 15 refused);
+  `java request keys` (each key above both ways, each clause failing when its sample gave no value); `java javac's forms`;
+  `java tree`; `java thrown records` (below). core-attach's inputs gain repr/java's sources, the pack, the samples and javac's
+  forms of them, and the corpora's records (check-nread.edn, sources.edn, ref-jdk26.edn, attach-pack-only.edn); its pins
+  jdk/javac/platform.sha256 (jdk26u's commit, the tree the corpora read).
+- **The corpora** (`bin/core-kernel attach corpus java java:CORPUS[@ROOT],... MODE`, stage 0, GOMAXPROCS=4; ROOT a jdk26u
+  tree, by default the store's at jdk/javac/platform.sha256's commit, its `.verified` stamp naming it; CR10-J4):
+  - jdk26u-java.base: src/java.base/share/classes, one read a package (190), `:module "java.base"`, as read-jdk reads it;
+    3088 files, 1157230 lines.
+  - java-tests: test/java/check-nread.edn's 3323 tests, each its files as test/java/sources.edn renames them (`package ID;`
+    before an unnamed file), written under the checkout's .tmp/attach-check/java-tests/ID, `:line-numbers`, and
+    `:parameters` where test/java/ref-jdk26.edn's javac options have it; 3639 files, 525773 lines.
+  - Refused before any read: a selection whose count, newline count or digest is not test/core/attach-corpora.edn's, a tree
+    not there. The rows were measured from the store's tree (git HEAD baf63fbe..., tree 6620560f..., status clean, as
+    bin/lib/jdk26u.bash pins them) and confirmed by find, sort and sha256sum.
+
+| corpus | when (UTC) | reads | the same both ways | thrown | in process | attached (the server's reader) | peak: server, client |
+|---|---|---:|---:|---:|---|---|---|
+| java-tests, every 10th | 04:46:55-04:49:12 | 333 | 302 | 31 (each its record's) | 52.7 s, 6.3 a second | 57.6 s, 5.8 a second (52.5 s) | 2854, 2921 MiB |
+| jdk26u-java.base, every 10th package | 04:49:15-04:50:57 | 19 (321 files) | 19 | 0 | 36.8 s | 40.5 s (36.1 s) | 1835, 1972 MiB |
+| jdk26u-java.base, whole, in process | 04:51:09-05:02:12 | 190 (3088 files) | | 0 | 657.0 s, 4.7 files a second | | 5929 MiB |
+| java-tests, whole, in process, in four parts | 04:21:02-04:43:08 | 3323 | | 312 (each its record's) | 469.0 s (117.5, 132.4, 115.9, 103.2) | | 5408-5725 MiB |
+
+  Attached costs about 10% over in process (Rust's mode `:full`, every token's position encoded, 1.8 times).
+  - **javac's forms of the tests** (05:05:21-05:05:57): test/java/forms holds javac's forms of 428 tests (880 files, java-check
+    `--forms`, the javac-attributed read). The read here gives 864 of them equal, read back both; the 16 others are the 8
+    tests whose read needs javac, each a check-nread fallback. So no file is read here to forms other than javac's, on the
+    samples or the tests: a read without javac either equals javac's or throws by reason (repr/java's own invariant,
+    nojavac-check's). Were one to differ, the judge would class it as repr/java's defect, not the crop's: nojavac-check refuses
+    it (the "native = javac" check), and a package's namespace file differing only by the loads of the files that throw (as
+    sample.ae) is that throw's consequence.
+  - **Thrown reads, by name** (CR10-J6): `thrown-records`' java-tests are check-nread's 39 fallbacks, the reasons sorted, and
+    test/java/attach-pack-only.edn's 274 tests, each a class with its evidence, their messages over check-nread's:
+    - `:pack` (273): the test names a package of a jdk26u module other than java.base (an import or a qualified name, comments
+      and strings left out), the module and packages recorded. By tests (a test may name several modules): java.management 72,
+      java.logging 37, jdk.compiler 35, java.rmi 19, java.security.jgss 16, java.xml 15, ... (corrected by review 791's L4:
+      the figures first given here, java.management 100 and the rest, counted packages). No test read to forms names one.
+    - `:reason` (1): t04829 (AccessControlTest), recorded "failed :types/operator: ... no type BiFunction 1", throws here
+      "arbace.lang.ExceptionInfo at arbace.repr.java.decls$type_of_tree.invoke 1": the same throw (type-of-tree's "no type"),
+      raised outside a converter frame (decls' import scope) where check-nread's run had the platform's 68 modules. The
+      files' order is not the cause (sources.edn's order gives the same).
+    - The bound is 312 (38 fallbacks as recorded, 1 `:reason`, 273 `:pack`), jdk26u-java.base's 0. The 312 read again
+      as a list (05:19:29): each its record's, no `UNRECORDED`.
+  - **Memory** (CR10-J7): repr/java's read without javac keeps about 2 MiB a read in a process. A probe of
+    `convert-units-nojavac` alone, the first 200 tests read twice: 762, 969, 1172, 1376 MiB every 100 reads after a GC; the
+    parser alone stays at 730 MiB. The whole java-tests list in one process ran out of memory at 6.3 GB in use (GOMEMLIMIT
+    6GiB, `ulimit -v` 8 GiB) at its 2347th test (04:10:41), so the whole runs here were in four parts. Clearing repr/java's
+    process-wide maps keyed by a run (decls' member-clones, expr's array-clones, sig-poly-cache and op-cache, resolve's
+    nregistries) after each read changed nothing (2409 against 2450 MiB after 800 reads), so attach java does not; the cause
+    is not found.
+- **The controls (2026-12-19 UTC):**
+  - A server that drops `:full`, `:line-numbers`, `:parameters` and `:module` (an ARBACE_PATH overlay of server.ae, Java's
+    rows, 05:06:12-05:06:43): samples 1, 4, 5, 6 and 13 fail ("metadata on one side only", "map sizes", "count 35 against
+    33", "kind :vector against :map"), and so do `java printed back` and `java request keys`.
+  - The trees, each refused before any read, status 1 (a copy of java.base's share/classes, 05:06:57-05:07:06): one line added
+    to java/lang/Void.java (1157231 lines), one byte changed (the digest), a tree not there; the copy as it is lists 190
+    items, status 0.
+  - A list of three (05:07:15): BindingField.java's read under t99999 ("no recorded failure") and under t05172 ("the
+    record's message is ..."), each `UNRECORDED`, and one read to forms; status 1. The durable control is the row `java
+    thrown records`, the same run: with Java's entry taken out of `thrown-records` (an overlay of check.ae) the row fails.
+  - Print, found first: sample 2's attached print differed from the one in process by annotation order (above), fixed by
+    `sorted-forms`.
+- **The program** (`attach program java DIR`): 5 files of `arbace_crop_paths` (the attach layer and the kernel); repr/java was
+  not among them (it is no crop path). *Wrong, corrected by review 791's H1 (below):* this said "the build compiles it from the
+  checkout"; `--build-program` compiles with `ARBACE_PATH=$ssrc:$src` (bin/arbace-go), no checkout, and no base embeds
+  repr/java (arbace.j2g.embed/excluded), so the program could not load its reader. And the pack: a
+  compiled program runs with no ARBACE_PATH (CR10-A30), and no executable embeds jdk/platform/ (bin/lib/version.bash), so
+  `attach_copy` now copies `attach_resources`' files into src/, which the build embeds (`--resources`): Java's pack.
+  - Failing first: stage 0 with ARBACE_PATH src/ and the checkout's arbace/ alone (a stand-in for the compiled program's
+    embedded code without the pack): "repr/java: no platform: REPR_JAVA_PLATFORM unset and no pack
+    jdk/platform/java.base.decls" (05:10:36); with the pack copied, 5 forms (05:11:05).
+  - No other crop moves: `attach program CROP DIR` for the 13 others, at HEAD's tree and after (05:11:15-05:14:39), give
+    src/ with the same file lists; the files that differ are arbace/attach.ae and arbace/attach/server.ae (this task's, in
+    every crop's program) and attachexe/main.ae's `(def key ...)` line.
+- **The key** (CR10-J8): crop-sources' `:java` is arbace/repr/java.ae, arbace/repr/java/ (the reader, the converter and
+  printer, and javac's half, which the read without javac loads when it can), arbace/attach/java.ae and the pack, with
+  `server-sources`. An edit moves it at repr/java/print.ae, decls.ae, repr/java.ae, attach/java.ae, the pack and server.ae;
+  it stays at attach-pack-only.edn, check-nread.edn and expected/java's Shape.ae (records the judge reads, not the reader).
+  `arbace.attach key java` at this tree: aa4f2afaeb150de2dc707ce054614831310618f4b6e24e5b370ed2eb90db959c.
+- **The whole check** (`attach check`, 05:14:48-05:18:36 UTC): 228 judged, 0 failed (Java's 24 rows). `attach embedded`
+  (05:20:20-05:21:25): PASS, 226 embedded namespaces, none a crop path.
+- **Fixed (review 791):** one H, three M and four L (2026-12-19, stage 0, 4 cores; logs in the worktree's .tmp/791r/). Each
+  control failed first, at 394a35afa (its java.ae and check.ae as an ARBACE_PATH overlay, or its tree).
+  - **H1, the program had no repr/java.** `attach_copy` carries every loaded file under a path no base embeds
+    (arbace.j2g.embed/excluded, less arbace/lang/, the runtime), as a file of `arbace_crop_paths`: it must lie under the
+    crop's sources, or the program is refused by name ("which none of its sources holds: neither the base nor src/ would hold
+    it"). Generic, for any crop.
+    - Stand-ins with ARBACE_PATH src/ alone (ARBACE_PATH_FIRST, ARBACE_ROOT the checkout, no checkout on the path; 06:04-06:05):
+      Java's program at 394a35afa fails, "Could not locate arbace/repr/java__init.class, arbace/repr/java.ae ..."; after, it
+      reads Features, Shape, Circle and Square, 5 forms. Rust's reads shapes.rs, 16 forms, before and after.
+    - The refusal: a tree whose crop-sources `:java` lacks repr/java's two entries refuses `attach program java`, status 1,
+      naming each of repr/java's 24 namespaces.
+    - Each crop's src/ before (394a35afa's tree) and after (06:00:18-06:04:01): c 7, mlir 108, scheme 7, asm 17, wasm 14,
+      llvm 7, jvm 12, cpp 7, python 7, haskell 27, ocaml 18, go 7, rust 21 files, each list the same; the files that differ
+      are arbace/attach.ae and arbace/attach/server.ae (this review's, in every program) and attachexe/main.ae's `(def key
+      ...)` line. Java's 8 become 32: repr/java.ae and the 23 files of arbace/repr/java/ its server loads. No other crop's
+      server loads a file no base embeds outside `arbace_crop_paths`.
+    - Whether the no-javac path compiles into a program without javac's classes: its 24 namespaces load on stage 0, which has
+      no javac class; repr/java's read closure names none (bin/repr-java closure-check, an essential gate step, passing);
+      javac's half (javac-read, javac-tree, javac-model) loads only when `Class/forName` finds javac's JCTree
+      (javac-hook/try-load-javac-half!). That c2j and j2g compile the 24 is the main host's build to show.
+  - **M1, the platform pinned** (CR10-J9).
+    - arbace.attach.java reads against the pack alone: REPR_JAVA_PLATFORM or REPR_JAVA_PACK in its environment (which
+      `default-platform` would follow) refuses each read in process and the server's start, by name, before its hello (the
+      verbs' `:start`; the client's start failure now carries the server's last "attach CROP: ..." line of stderr). Each
+      variable set, in process and attached: "attach java: the platform is the java.base pack alone (jdk/platform/java.base.decls,
+      CR10-J9); REPR_JAVA_PLATFORM=... in the environment would choose another: refused", status 1.
+    - test/java/attach-pack-only.edn names its platform (`:platform`: the pack, its SHA-256, its modules), and
+      `java-pack-record` refuses the record before a run when the checkout's pack differs from it or from
+      jdk/platform/provenance.edn, when its modules differ, or when a `:pack` row names a module the pack holds (three
+      changed copies, each refused).
+    - Java's records are exact (`exact-records`): a read under a recorded id that gives forms fails by name, `PASSES NOW`.
+      The control (main's): the record's 72 java.management tests with java.management linked into a platform (the
+      reviewer's). At 394a35afa, 58 read to forms and passed silently; with the pin, the run is refused at the server's start;
+      with the pin taken out (an overlay), 58 `PASSES NOW`, status 1.
+  - **M2, messages without generated names, and a reader's failure apart.** A reason's generated class-name parts (`__N`)
+    are left out (`plain-reason`), and `thrown-message` says "the reader failed" (`:crash true`) when a reason is an exception
+    ("failed FRAME: ...", "CLASS at FRAME", the native parser's). A file with a byte order mark (crop-prepare's p/Bom.java):
+    at 394a35afa "...$iter__15579__15583$fn__15584$fn__15585.invoke 1" against "...$iter__13207__13211$fn__13212$fn__13213...",
+    judged not the same; now "attach java: the reader failed: java.lang.IllegalArgumentException at
+    arbace.repr.java.convert$convert_unit$iter$fn$fn.invoke 1" both ways (row `java reader failures`). The record's
+    messages follow: 226 of the 274 rows and check-nread's 16 "failed" fallbacks are "the reader failed"; a crash under a
+    recorded id still fails by name unless its message is the row's.
+  - **M3, the attached server restarted.** `corpus` restarts the server between two reads after N completed reads
+    (ARBACE_ATTACH_RECYCLE=N for any crop, 0 never; Java's default 100, each crop's below, "Restarting a server"), reported
+    ("N restarted"). A read that kills its
+    server stays that read's failure: a read that exhausts memory on purpose (an overlay of java.ae, mode attached, N 2)
+    fails by name, "FAIL java-tests/t03209: attachment: ... the server died during request 2 (read) (exit status 2)", and
+    the next reads go to a fresh server, each judged. The in-process side is not restarted: a whole run in process still
+    goes in parts (after-tag item 30).
+  - **L1:** the five refusals above (samples 16 to 20 of `attach check`, each read at 394a35afa: forms 2, 2, 2, 2, 1).
+    module-info.java is refused (read-jdk reads none).
+  - **L2:** `:print`'s docstring and this section say what it prints (above).
+  - **L3:** row `java unit-of`: `unit-of` of `file-form`'s form against `arbace.repr.java.print/unit` of the written text, on
+    the samples' 29 written files (5 in mode `:full`, 24 without), each equal.
+  - **L4:** the per-module figures (above).
+  - After them (2026-12-19 UTC): `attach check` 236 judged, 0 failed (06:06:07-06:10:08; Java's 32 rows: 21 samples, `java
+    thrown records`, `java reader failures`, `java unit-of` among them); `attach embedded` PASS (06:15:23-06:16:22); every
+    10th both ways: java-tests (06:11:30-06:13:40) 333 reads, 302 the same, 31 thrown, each its record's, in process 44.3 s,
+    attached 49.9 s, 3 restarts, the server's peak 1822 MiB (2854 MiB before, unrestarted); jdk26u-java.base (to 06:15:08)
+    19 the same, 0 thrown, in process 32.0 s, attached 35.1 s. `arbace.attach key java`:
+    ff71eb499451685929ded363c32f436b9a6dc4fe8ef93b8596df8c4a937fc819. fast5 passes.
+- **Owed, the main host's:**
+  - `bin/heavy-lock bin/core-kernel attach build java`, and `attach check` and the corpora against it
+    (`ARBACE_ATTACH_JAVA=$(bin/core-kernel attach path java)`): the pack embedded from src/ is this task's reading of
+    `--resources`, unproved by a build.
+  - The javac-attributed read (CR10-J1 (b)): `:read` on javac's tool executable, its fallbacks javac's, against check-read.edn.
+  - The platform's other modules (`.tmp/repr-java-platform`, javac's tool's): then the 273 `:pack` tests read, and their record
+    retired.
+  - The whole corpora both ways: `bin/core-kernel attach corpus java java:java-tests both 1` and `java:jdk26u-java.base both
+    1` (here about 16 and 23 minutes, from the parts and the whole in process), with memory for repr/java's 2 MiB a read
+    (CR10-J7) or the list in parts.
+  - CR10-J7's cause, in repr/java.
+
+#### JavaScript (repr/js, jsi's read, queue 792)
+
+- **The entry** (CR10-JS1): `bin/repr-js read` runs jsi (`jsi dump`, the front end go/arbace/js: ECMA-262's lexer, parser and
+  early errors, TypeScript's too) and `arbace.repr.js ae` (the dump read, written as `.ae` text, `ae-text`); attach js runs the
+  same two, unchanged: jsi as bin/repr-js read runs it (its goal option, `--lines` unless mode `:full`), its dump read by
+  `arbace.repr.js/read-dump`, written by `ae-text`, and that text read back (`read-ae`): the value is the `.ae` text
+  bin/repr-js read writes, as Arbace's reader reads it (CR10-A15 (a)). Nothing of repr/js or jsi changed.
+- **What the read needs** (CR10-JS2): **jsi's built executable, and stage 0.** jsi is not in stage 0 nor in any base: its Go
+  forms are built by Go's toolchain into an executable of their own (`bin/repr-js build`, the crop's light build: about 40 s
+  and 1 GB cold, kept by `jsi_key`, the SHA-256 of its forms and Go's VERSION). arbace.repr.js (and arbace.repr.js.print) run
+  on stage 0; no base embeds them (arbace.j2g.embed/excluded). The server finds jsi once, at its start (`locate`):
+  - a compiled program's: the resources `arbace/attach/js/jsi` and `arbace/attach/js/jsi.edn` (`{:key JSI-KEY :sha256 S}`),
+    extracted into a directory of the server's own (`attach-js-PID-jsi-*`, removed when a later server finds its process
+    gone), its bytes checked against `:sha256`; on a checkout (no build key) its `:key` against the checkout's `jsi_key` too;
+  - else the checkout's `.tmp/repr-js/jsi/jsi`, whose key file must name the checkout's `jsi_key` (computed by
+    bin/lib/repr-js/build.bash, as bin/repr-js build keys it) before and after its bytes are read, copied into a directory
+    of the server's own as a program's is, and run from there, its SHA-256 in `locate`'s value (review 792's L2: before, the
+    server ran the checkout's path, which jsi_build's `mv -f` replaces under it);
+  - else the read and the server's start are refused, by name ("no jsi at ... (bin/repr-js build)", "is at key K, the
+    checkout's jsi key is K2"). `bin/core-kernel attach check` and `attach corpus js` build jsi first (`jsi_build`, nothing
+    when current).
+  jsi runs with an empty environment, stdin /dev/null, its stdout read on a daemon thread of its own (not the agent pool, which
+  kept a probe's process alive 60 s past its end), killed past 300 s.
+- **What the compiled program must carry:** src/ with the attach layer, `arbace/attach/js.ae`, `arbace/repr/js.ae` and
+  `arbace/repr/js/print.ae` (no base embeds repr/js: 791's rule, `attach_unembedded`), and jsi at the checkout's key as a
+  resource with its record (`attach_built`, new in bin/lib/attach/program.bash: jsi built by `jsi_build`, copied into
+  `src/arbace/attach/js/`, its SHA-256 and key written beside). `attach program js DIR` gives 11 files (program.edn, 10 in
+  src/, jsi among them, 11 MB); every other crop's set is unchanged (c 7, mlir 108, scheme 7, asm 17, wasm 14, llvm 7, jvm 12,
+  cpp 7, python 7, haskell 27, ocaml 18, go 7, rust 21, java 32, as after 791). crop-sources (the key): repr/js, attach/js.ae,
+  jsi's Go forms (go/arbace/js, go/arbace/jsi) and its key's scripts (bin/lib/repr-js/build.bash, corpora.bash), so an edit of
+  jsi's forms moves the program's key as it moves jsi's.
+- **The src/-only stand-in** (ARBACE_PATH DIR/src alone, ARBACE_PATH_FIRST=1, ARBACE_ROOT the checkout, from DIR): jsi found
+  as the program's (`:from :program`), arbace.repr.js loaded from src/, four reads (mode `:full`, `:strict`, `:ts`, a
+  rejection) the same in process and attached, templates.js printed back byte for byte. Its controls: src/ without
+  `arbace/repr/js/print.ae` does not load (FileNotFoundException); jsi with one byte changed is refused ("has SHA-256 ...,
+  not its record's"); jsi.edn at another key is refused on a checkout ("is at key 11ba..., the checkout's jsi key is
+  00ba..."; *the control failed first*: `locate` read `@(requiring-resolve 'arbace.attach/build-key)`, the atom, always true,
+  and took the stand-in for a program; now `@@`), and accepted under `attachexe.main` (a program trusts its record, its
+  key the program's).
+- **The verbs** (`arbace.attach.js`):
+  - `:read` reads one file (CR10-JS3): `{:root :path :goal :full}`, `:path` relative to `:root` (absolute), `:goal` jsi's goal
+    (`:script` by default, `:strict`, `:module`, `:ts`, `:dts`: bin/repr-js read's options), `:full` mode `:full` (the
+    positions and the layer, every token's text, in the metadata).
+  - Its value `{:forms [PROGRAM]}`, the `js/Program` read back, or `{:error (js/error CONSTRUCTOR MESSAGE :pos [START END])}`,
+    jsi's rejection (a SyntaxError of the grammar or an early error; a TypeScript code), a value. With `:full`, the crop's
+    round-trip checks run on the read (review 792's L1; arbace.repr.js's `round-trip-checks`, the `.ae` text's read-back
+    shared): the layer woven, its text the file's byte for byte, the `.ae` text read back the same forms with their
+    metadata; a failure is `:misread` in the value (`"full: the :full print differs from the original"`), which the corpus
+    counts apart and never judges the same.
+  - A throw (CR10-JS5): a request refused before any read (`{:class :request}`): a key `:read` does not take, `:full` not a
+    boolean, a goal not jsi's, a `:root` not absolute or not a directory, a `:path` not a string, empty, absolute, with a first
+    segment `..`, not a file under `:root`, or whose real path leads out of it (a link); a read that fails otherwise
+    (`{:class :reader :crash true}`, "attach js: the reader failed: ...": jsi's exit and its first line on stderr, a dump that
+    does not read, a dump that is no program, jsi past its deadline), never a value. One file a request: "a file twice once
+    normalized" does not arise.
+  - `:print {:forms [PROGRAM]}` is the program's text: mode `:full`'s layer (the original, byte for byte) when the program has
+    one, else mode `:lines`' layout (bin/repr-js print and print --full).
+  - The environment (CR10-JS4): JSI_EXE (which bin/repr-js read follows) refuses the read and the server's start, by name.
+- **CR10-A15 (a):** the judge's `.ae` text is `ae-text` of `js-sorted`'s value (haskell-sorted's walk), with the metadata when
+  the program has a layer. JavaScript's forms hold no map CR6 reorders (their maps are the metadata's, {:pos} and {:pos
+  :tokens}), so the generic canon-removed control has nothing to see (0 of 24 samples); `js canon-removed` changes sample 1's
+  metadata's order itself: judged the same, and with js-sorted undone refused (the `.ae` texts differ).
+- **The samples** (`attach check`'s JS rows, 40, every one passing): test/js's templates.js in mode `:full` and `:lines`
+  (sample 1: doubles, strings, keywords and metadata: 5 of the 6 mutations apply, no long in the forms), classes.js in
+  `:strict`, await-using-in-case.js as a module (an error form: a using declaration in a case clause), web/tiny/main.ts in
+  `:ts`, dt.d.ts in `:dts`; crop-prepare's files under .tmp/attach-check/js: a grammar error, an early error (a redeclared
+  let), a module's import in the script goal and as a module, a lone surrogate (`'\uD800'`: its string carried both ways, and
+  printed back), a Latin-1 file (jsi: "invalid UTF-8 in the source text", an error form both ways), `..x.js`, a with
+  statement (forms in the script goal, rejected in `:strict`), a type annotation (forms in `:ts`, rejected as a script); and
+  the eleven refusals. Rows: `js print` (10 printed both ways the same, mode `:full`'s byte for byte), `js printed back`,
+  `js garbled-forms`, `js judge controls`, `js request keys`, `js reader failures` (jsi stood in for by scripts, in process:
+  a panic, a cut dump, a dump not a program, each thrown with `:crash`; a program with an empty layer, `:misread`),
+  `js environment` (a server started with JSI_EXE refused at its start, the client's message carrying the server's line),
+  `js jsi` (the checkout's jsi at its key, run from a copy of the server's own with the checkout's bytes; the checkout's key
+  made another, refused), `js canon-removed`, `js lines round trip` (the attached `:lines` value printed and
+  read again, the same forms: the crop's own round trip), `js front matter` (block lists, flow lists over lines, a negative's
+  block and flow map, as the crop's lister reads them), `js error records` (below: .tmp/attach-check/js-t262, written afresh,
+  with a fixtures' record of its own: a parse negative rejected, two recorded fixtures rejected with their messages, a valid
+  file, all passing; rejected and UNRECORDED ERROR: a runtime negative, a resolution negative, a test with none, a fixture
+  whose importer is a parse negative; ACCEPTED NEGATIVE: a parse negative read to forms; PASSES NOW: a recorded fixture that
+  reads; UNRECORDED, thrown: a file not there).
+- **The controls failing first**, each under a mutation of the code in an overlay (`attach check`'s JS rows, one failing
+  each): JSI_EXE not checked: `js environment` ("NOT refused"); a jsi exit and an unreadable dump made error forms:
+  `js reader failures` ({:error (js/error Crash "jsi exit 2")}); the goal not passed to jsi: `js request keys` (:goal false);
+  the real path not checked: `js request keys` (the link out of `:root` read); a runtime negative accepted as a justification:
+  `js error records` (one UNRECORDED ERROR, not two). Review 792's fixes, each failing `js error records` alone: a test's
+  resolution negative accepted; a fixture's rejection inferred (every fixture not in the record taken as a parse negative's);
+  a read to forms the record requires rejected not named (`:expected` off); `js reader failures` with the round-trip checks
+  off (the empty layer read as forms); `js jsi` with the checkout's jsi run from its own path.
+- **The corpus** (CR10-JS7): `attach corpus js js:test262[@ROOT]`, test262 at its pin (test/js/corpora.edn's
+  3cd87557, the js-corpora store's stamp naming its commit and tree), test/ and harness/'s .js files as the crop's lister takes
+  them (54330, test/core/attach-corpora.edn's count, newlines and digest checked before any read):
+  - each test in the goals its flags give, as bin/lib/repr-js/test262-list.awk reads them (flow lists and block lists,
+    `- noStrict`: `js-front-matter`; the goals of every test the lister's, compared file by file, the same but for
+    line-terminator-normalisation-CR.js, whose lines end in CR alone: the lister sees no front matter there (its
+    test262.bad.tsv), `js-front-matter` reads it, no flags, both goals); a test naming a feature test/js/features.edn puts out
+    of scope (stage 3, JSS7 (a)) classed apart, not read (2597), as the crop's own check classes it; harness/'s in the
+    script goal;
+  - **the fixtures, a classing of attach's own** (review 792's L3): the crop's check reads each of the 294 in either goal
+    (`"either"`) and classes the 30 that read in neither; attach reads a fixture as a module alone (a module a test imports),
+    and classes apart a fixture every test reaching it is out of scope, by the specifiers' paths (`js-imports`: each string
+    literal of a file naming a `_FIXTURE.js` by `./` or `../`, resolved against its directory; through the fixtures importing
+    it): 87 classed, 207 read; a fixture whose specifier is built at run time has no importer found and is read. 98970 reads;
+  - every read in mode `:full`, under its id `test262/PATH#GOAL`;
+  - **error forms judged by test262's own expectation** (`error-records`, `js-error-records`; review 792's H1), both ways:
+    - a test's rejection is justified by its own negative in **phase parse alone**, its constructor the error's, and a
+      message (nil or empty never matches). A resolution negative fails at link, after the file parsed (the crop's own plan
+      expects those 34 tests to read: arbace.repr.js.check/plan's `(if (= ph "parse") ty "ok")`), a runtime one later: the
+      file's rejection is UNRECORDED ERROR, the phase named;
+    - a fixture's rejection by its row of **test/js/attach-fixture-rejects.edn**, an explicit record: the 9 in-scope fixtures
+      jsi rejects as modules (8 module-code/instn-resolve-*, whose importers' resolution negatives fail on the fixture's own
+      early error, `0++;` or `break;`; dynamic-import/catch/script-code_FIXTURE.js, `var smoosh; function smoosh() {}`, which
+      its 16 importers catch as a SyntaxError of `import()`), each with jsi's message (exact), the importer, the import naming
+      it and why its text cannot parse. No importer is inferred: a fixture not there must read;
+    - **required too** (`:expected`, review 792's M1): a test with a parse negative read to forms fails by name (ACCEPTED
+      NEGATIVE: a reader finding), in every goal it is read in (test262 runs a negative test in each mode its flags allow, and
+      expects the error in each; a negative of one mode alone is flagged onlyStrict or noStrict, so read in that goal alone);
+      a recorded fixture read to forms fails (PASSES NOW: the row is stale). The summary counts them ("N read to forms where
+      the record requires a rejection").
+    Any other error form is UNRECORDED ERROR by name: a reader finding, never a row;
+  - thrown reads: none recorded (`thrown-records` `{"test262" {}}`, the bound 0): each fails by name, a crash above all.
+- **The runs** (2026-12-19 UTC, stage 0, the VM; jsi 00ba2ddaf1989b2e at jsi_key):
+  - every 5th both ways (06:32:42-06:57:29, the selection before the fixes below): 19849 reads, all the same both ways, 1719
+    error forms, 1703 their record's; the 16 others were the judge's selection, not the reader: 10 staging/sm tests whose
+    `flags:` is a block list (`- noStrict`, `- module`), read in a goal they do not take (the strict goal's "'with' in strict
+    mode", a module's import as a script), and 6 fixtures: 5 imported only by out-of-scope tests (import-defer,
+    source-phase-imports), and dynamic-import's script-code_FIXTURE.js, its importers' evidence not yet read. Fixed:
+    `js-front-matter`, the fixtures' importers one directory up and through fixtures, the out-of-scope fixtures classed.
+    Then every fixture (208 read) both ways: all the same, 9 error forms, each its record's (8 resolution negatives of
+    module-code/instn-resolve-*, script-code's dynamic import).
+  - every 7th both ways (06:57:51-07:16:24, the selection as built): 14139 reads, all the same both ways, 1203 error forms,
+    every one its record's, 0 thrown; in process 79.3 s (178 a second), attached 411.7 s (34.3 a second, the server's reader
+    81.2 s of it), the server's start 692 ms, its peak 1222 MiB, the client's 1494 MiB, 1100.7 s in all.
+  - every 7th attached alone, the server restarted every 1000 reads (ARBACE_ATTACH_RECYCLE=1000, 06:57:51-07:05:02): 14139
+    reads, 1203 error forms each its record's, 14 restarts, the server's peak 1229 MiB.
+  - `attach check` whole (07:06:42-07:10:32): 276 judged, 0 failed, JavaScript's 40 rows among them; `attach embedded`
+    (07:12:15-07:13:26): PASS, 226 embedded namespaces, no crop's in their closure.
+  - **After review 792's fixes** (H1, M1, L1, L2, L3):
+    - the review's probes, as overlays of the new js.ae: seven wrong rejections injected (`list:inj7.list both 1`) each
+      UNRECORDED ERROR by name, rc 1 (before: rc 0, "7 error forms checked against the record, 0 not its"; the two resolution
+      tests named with their phase); S12.8_A1_T1.js, a parse negative, read to an empty program: ACCEPTED NEGATIVE in both
+      goals, and MISREAD (before: rc 0, "2 the same"); instn-iee-bndng-cls.js read to an empty layer: MISREAD (before: "1 the
+      same");
+    - the whole corpus in process (`local 1`, 07:54:09-08:03:59): 98970 reads, 8500 error forms (8491 reads of parse
+      negatives, the crop's own pass/rejected count, and the 9 recorded fixtures), every one its record's, **0
+      parse negatives read to forms** (jsi accepts no read of an in-scope parse negative), 0 misread, 0
+      thrown; 192.2 reads a second (the round-trip checks with it), the process's peak 3158 MiB;
+    - every 7th both ways (07:54:09-08:15:45): 14139 reads, all the same both ways, 1202 error forms each its record's, 0 read
+      to forms where the record requires a rejection, 0 misread; in process 91.8 s (153.9 a second: the round-trip checks
+      cost about 14%), attached 475.8 s (29.7 a second, the server's reader 97.9 s); one item fewer classed as read (the
+      fixtures' classing by specifier: dynamic-import/catch/empty_FIXTURE.js is reached only by source-phase-imports tests),
+      so the 7th's selection shifts after it: 1202 error forms, not 1203, no new failure;
+    - its server's peak 5075 MiB, its client's 5494: one file, test/staging/sm/String/string-upper-lower-mapping.js (3.2 MB,
+      selected now, not before), read both ways alone: the server's peak 5135 MiB, 153 s attached for its two reads (27 s in
+      process); the same file with 4de7646f6's js.ae, 4996 MiB and 145 s: CR6's encoding of a 3.2 MB mode `:full` value, not
+      the round-trip checks and not growth with the reads (every 200th 801 MiB, every 50th 1119 MiB);
+    - `attach check` whole (08:05:03-08:08:53): 276 judged, 0 failed, JavaScript's 40 rows among them.
+- **Speed:** in process about 200 reads a second (jsi's dump about 5 ms of it), attached about 36 (the server's reader the
+  same 5 ms; the rest CR6's encoding of mode `:full`'s values, the layer's tokens with them, the pipe and the decoding).
+- **Memory, and the server's restart:** the server's peak does not grow with its reads: 806 MiB over 497 reads (every 200th),
+  1229 MiB restarted every 1000 reads (every 7th attached, 14139 reads, 14 restarts, 06:57:51-07:05:02), 1208 MiB over
+  19849 reads unrestarted (every 5th): Go's heap settling at its target, not a leak (jsi runs in a process of its own, a read
+  at a time). JavaScript's default is 0, never (CR10-JS8).
+- **Owed, the main host's:**
+  - `bin/heavy-lock bin/core-kernel attach build js` (jsi carried as a resource: this task's reading of `--resources` for an
+    11 MB executable, unproved by a build), and `attach check` and the corpus against it (`ARBACE_ATTACH_JS=$(bin/core-kernel
+    attach path js)`).
+  - The whole corpus both ways: `bin/core-kernel attach corpus js js:test262 both 1` (98970 reads; here about 2 hours from the
+    sampled rates).
+  - QuickJS's tests, Bun's test files and TypeScript's cases (the crop's other corpora): not attached here (Bun's TypeScript
+    reads take tsc's options, `strict` and `force`, which `:read` does not; TypeScript's cases are units jsi splits).
+
+#### Restarting a server (ARBACE_ATTACH_RECYCLE)
+
+`corpus` restarts a crop's server after N completed reads (review 791's M3), N `ARBACE_ATTACH_RECYCLE`, else the crop's own
+default, `arbace.attach.check/recycle-reads`, which names only a crop whose server was measured growing with its reads:
+- **Java: 100** (repr/java keeps about 2 MiB a read, CR10-J7);
+- **JavaScript: 0, never** (queue 792, measured: the server's peak 1208 MiB over 19849 reads unrestarted, 1229 MiB restarted
+  every 1000; JavaScript's part above);
+- **every other crop: 0, never**, unless measured otherwise (a restart costs a start-up, 0.6 to 2 s, for nothing).
+
 #### Where 740 stops, and the readers after it
 
 Seven crops are attached (C, MLIR, Scheme, assembly, Wasm, LLVM, the JVM); C++ the eighth since queue 760 (§17.11's C++). The
 others, by what each needs:
 - **A native reader of a large front end, not yet tried:** Haskell's (arbace.repr.haskell's native reader; 1989 modules extracted
-  on the VM), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted), Rust's (arbace.repr.rust.native;
-  its crates here as packed crates), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here). Each fits the design
+  on the VM; *attached by queue 787*, §17.11's Haskell), Python's (arbace.repr.python.parser; CPython 3.14.10's tarball here, not extracted; *attached by queue 786*, §17.11's Python), Rust's (arbace.repr.rust.native;
+  its crates here as packed crates; *attached by queue 790*, §17.11's Rust), OCaml's (its native reader to be confirmed; the 5.5.0 tarball here; *attached by queue 788*,
+  §17.11's OCaml). Each fits the design
   (Arbace's own reader, text in) but is evaluated on stage 0 at the front ends' rates (the Rust front's 81% in the evaluator,
   CRS19), so its slices are the next task's, each with its corpus extracted first.
 - **Data the VM lacks:** C++'s native reader (`read-cpp-native`, no oracle) reads libstdc++'s headers from the tree made from gcc
@@ -4401,10 +5655,12 @@ others, by what each needs:
   tarball) at its pin; C++ is attached below. Assembly's a64-libgcc files are now readable here too.
 - **Java's, next with those:** repr/java's read on javac's tool executable is a build, but its read without javac
   (`--no-javac`, the native parser and provider, JN9e) runs on stage 0 and fits the design; its corpora (jdk26u's sources, the
-  Java checks' tests) are here, and its reads are evaluated too.
-- **A build:** JavaScript's (jsi's front end, `bin/repr-js build`), the
+  Java checks' tests) are here, and its reads are evaluated too. *Attached by queue 791* (§17.11's Java, CR10-J1).
+- **A build:** JavaScript's (jsi's front end, `bin/repr-js build`; *attached by queue 792*, §17.11's JavaScript, CR10-JS2:
+  jsi built and carried, its reader stage 0's), the
   JVM's absent corpora (bin/javac-vendor), Wasm's Go-built modules; and every crop's compiled server program (§17.9).
-- **Not by this design:** Go's native reader (entangled, CR10-A8 (b)); the helper-dump readers' oracle routes (CR10-A14 (c));
+- **Not by this design:** Go's native reader (entangled, CR10-A8 (b); *attached by queue 789 through repr/go's public
+  `arbace.repr.go.annotate/read`, CR10-G1, §17.11's Go*); the helper-dump readers' oracle routes (CR10-A14 (c));
   Clojure's, the core's own reader, in the REPL's process (CRS19 (b)).
 
 The main host's runs, beside §17.9's (each crop's program built and `attach check` against it):
@@ -4548,6 +5804,882 @@ current directory (`arbace.repr.cpp.host/gxx-dir`; `REPR_CPP_HOST`, `REPR_CPP_TA
   read proves both.
 - (b) Both modes, each file twice: twice the time for no form `:full` lacks.
 - *Recommended: (a).* Carried.
+
+#### Decisions 786 adds (CR10-P1 onwards)
+
+**DECISION CR10-P1: Python's reader, which route.** repr/python reads a file two ways: the helper's (tools/pydump/pydump.py on
+CPython, the oracle's) or the native reader's (PY9b, the default of `bin/repr-python read` since PY9), whose dump is the
+helper's text byte for byte.
+- (a) **The native reader alone**: Arbace's own, a file in and CR6's values out, no host toolchain at read time, the reader of
+  the round trip's records mode (queue 431).
+- (b) Both, the request naming the route: the helper's would be CPython's output served, the oracle tier's (CR10-A14 (c), as
+  CR10-A24 (b)).
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-P2: the value of a read.**
+- (a) **`{:forms [MODULE]}`, or `{:error ERROR}` for a file `ast.parse` rejects:** the shape the judge's tables take (`:forms`
+  for the mutations, the prints and the samples' rows; `:error` a kind of its own in the corpus's counts), the module form as
+  `bin/repr-python read` writes it.
+- (b) The module or error form bare: every table of the judge would need a Python case.
+- (c) The dump's text: a string, no forms crossing the pipe, CR10's point lost.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-P3: CR10-A15 (a) for Python's `.ae` text, where it sorts.** `write-forms` prints a map's entries in their
+order, so a value read back from CR6 (its map entries in the kernel printer's order) wrote another `.ae` text:
+`type_comments.py`'s module map.
+- (a) The writer sorts a map's entries by their keys' printed forms (`map-entries`, as 442e1dcef built it first): the text of
+  `bin/repr-python read`'s forms files changes in its maps' order (no record reads it), and repr/python's own writer changes
+  for the attach judge's sake.
+- (b) **The judge's printer sorts** (`arbace.attach.check/python-sorted`: the value's maps rebuilt as array maps, their
+  entries sorted, before `write-forms`), the writer as it was: repr/python's text and records untouched; a later crop that
+  needs the same does it in its own judge printer, not in its writer (main, 2026-12-18).
+- (c) The judge leaves Python's `.ae` text out: the writer's own text unproved, as CR10-A15 (b).
+- (d) CR6 keeps an array map's order: the encoder is queue 784's, not this one's.
+- *Recommended: (b).* Built by queue 786's fast-forward (main's word, 2026-12-18), listed for the user.
+- *Ruled (the user, 2026-12-18): (b).*
+
+**DECISION CR10-P4: Python's corpora, which reads.**
+- (a) **Mode `:full`, the round trip's level 4 read** (each node's `:pos`, the tokens, the encoding): mode `:lines`' forms are
+  `:full`'s without positions and tokens (`full->lines`, which the round trip's convert-full checks on every file), so one read
+  proves the forms of both; the samples read `:lines` too (`control.py`).
+- (b) Both modes, each file twice: a second read and judge a file (not measured) for no form `:full` lacks.
+- *Recommended: (a).* Carried; (b) owed as a run, not a decision.
+
+**DECISION CR10-P5: Python's grammars.** The native reader has two generated parsers, 3.14.10's and 3.15.2's
+(`arbace.repr.python.lex/*minor*`).
+- (a) **`:minor` in the request, 14 the default:** the read names its grammar (CR10-A12's rule), the server binds it; the corpora
+  are 3.14's, a sample reads under 3.15's.
+- (b) One grammar a server, chosen at its start: a client reading both would attach twice.
+- *Recommended: (a).* Carried.
+
+#### Decisions 787 adds (CR10-H1 onwards)
+
+**DECISION CR10-H1: the value of a Haskell read.** The converter's forms hold its literals as records
+(`arbace.repr.haskell.syntax/Lit`: the value, its spelling, its line), which CR10-A15 (a) refuses and CR6 does not encode.
+- (a) **The forms file's forms:** `forms-text`'s text read back by Arbace's reader, `{:forms FORMS}` (`:misread` beside when it
+  does not read back as the forms), or `{:error TEXT}`: what `bin/repr-haskell read` writes and `print` reads, no record; the
+  converter untouched.
+- (b) The converter's forms: refused by the judge (the control `haskell judge sees a record`), and by 784's encoder.
+- (c) The converter changed to hold no record (a literal's spelling as metadata): repr/haskell's forms and records change for
+  the attachment's sake.
+- (d) The forms file's text, a string: no forms crossing, CR10's point lost.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-H2: Haskell's reader, which route.**
+- (a) **The native reader alone** (doc/haskell/NATIVE.md, the round trip's reader since 2026-11-07), the installation read as
+  data (`:inst`, `bin/repr-haskell target derive`'s, made without GHC or a C compiler).
+- (b) Both, the request naming the route: the helper's is GHC's, the oracle tier's (CR10-A14 (c), as CR10-P1 (b)).
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-H3: the GHC installation of a read.**
+- (a) **In the request (`:inst`), absent for a module that needs no preprocessing:** the read names what it reads (CR10-A12's
+  rule); the gate's samples need none.
+- (b) One installation a server, from its environment at its start: a client reading for two installations attaches twice, and
+  a sample's read depends on the server's environment.
+- *Recommended: (a).* Carried.
+
+**DECISION CR10-H4: CR10-A15 (a) for Haskell's `.ae` text.** `forms-text` writes a map's entries in their order (the
+`hs/module` form's `:config`, a mode `:full` form's `:hs/text` in its metadata), which CR6's decoding does not keep.
+- (a) **The judge's printer sorts** (`haskell-sorted`: every map, the metadata's too, as array maps sorted by their keys'
+  printed forms), the writer as it is: CR10-P3 (b), main's rule for every crop after Python.
+- (b) The writer sorts: repr/haskell's forms files change (the round trip's records read them).
+- *Recommended: (a).* Built.
+
+**DECISION CR10-H5: Haskell's corpora, which reads.**
+- (a) **Mode `:full`, the text level's read**, over repr/haskell's corpus (the boot libraries, the round trip's) and
+  eval-corpora.edn's corpora with `:files` (samples, synthetic, nofib, the testsuite) under GHC's default flags, their
+  selection `bin/hsi pins --count`'s; a module that does not convert in `:full` classed and read in `:lines`.
+- (b) Both modes over every corpus: twice the reads for no form `:full` lacks (mode `:lines`' forms are `:full`'s less the
+  places and tokens).
+- (c) The testsuite and nofib under their tests' own flags (all.T's, the Makefiles'): a plan neither corpus has for the read
+  level yet.
+- *Recommended: (a).* Carried; (b) and (c) owed as runs.
+
+**DECISION CR10-H6: when a corpus run fails** (queue 787c, the review's H1: the shared count let a run whose every read threw
+pass).
+- (a) **A declared bound:** a run fails on any read not the same, on a value with `:misread`, when it judges no value, and when a
+  corpus's thrown reads (both ways alike in mode both, the one side's in mode local or attached) pass the bound
+  test/core/attach-thrown.edn records for it (the crop's corpus by the item's `:corpus`, else its id's first name), each
+  bound the count of a whole run whose reads are classed here; a corpus not there may throw none. Raised by hand with its run
+  and classes, lowered when a reader's fix makes reads values.
+- (b) Thrown reads never fail a run, the totals alone reporting them: 787's gap.
+- (c) Any thrown read fails a run: the testsuite's 619 classed limits of the converter would fail every run, hiding a new one.
+- *Recommended: (a).* Built: Haskell's ghc-9.14.1 6, testsuite 619, nofib 27, samples and synthetic 0; Python's corpora 0
+  (786's runs); other crops' corpora none, so a thrown read there now fails the run until its bound is recorded (C++'s
+  gxx-old-deja's 2 NullPointerExceptions of §17.11's C++ part, fixed by queue 771 on its branch, among them).
+- *Ruled (the user, 2026-12-18): (a).*
+
+**DECISION CR10-H7: the installation's keys, in the request and in the gate** (queue 787c, the review's L4 and L6).
+- (a) **`:inst` and `:hspp` absolute, a relative one refused** (the server's directory is not the client's, and the read runs in
+  the module's), **and the gate's samples read them where the installation is**: test/haskell/cpp/Trad.hs and an .hsc output with
+  `:inst` and `:hspp`, the row `haskell installation keys`; where it is not (the gate's checkout, which derives none), the row
+  says so. The trade: the gate's key does not hold `.tmp/`'s installation, so a server dropping `:inst` or `:hspp` is caught by a
+  run where the installation is (hand runs, the corpora's hosts), not by the gate's own (a control: a server that drops both
+  fails `attach check` at three rows, d6eabdea5's judge passed it).
+- (b) Relative paths resolved against the module's directory: a request's meaning then depends on `:file`.
+- (c) The gate derives the installation (8 s, the corpus's tarball fetched, about 34 MB): the gate's step would fetch.
+- *Recommended: (a).* Built.
+- *Ruled (the user, 2026-12-18): (a).*
+
+#### Decisions 788 adds (CR10-O1 onwards)
+
+**DECISION CR10-O1: the value of an OCaml read.**
+- (a) **The forms file's form:** the converter's forms written by `write-forms`, checked by `read-check` and read back,
+  `{:forms [FILE]}`, or `{:error ERROR}`: what `bin/repr-ocaml read` writes and `print` reads (CR10-H1 (a)'s rule).
+- (b) The converter's forms as they are: `read-check` makes them `=` to the read back ones, but the round trip reads the file.
+- (c) The dump's text, a string: no forms crossing.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-O2: the identity of OCaml's corpora** (787c's rule: a corpus run refuses a tree that is not its pin's).
+test/ocaml/corpora.edn records counts and lines, no digest; the tarball's tree has no marker naming its SHA-256 (its VERSION),
+an opam package's an empty `.extracted`.
+- (a) **The attach layer's table, test/core/attach-corpora.edn:** per corpus the count and the `sums-digest` of its selection,
+  measured once from fresh extractions of the pins (their SHA-256 checked first), refused when either differs.
+- (b) test/ocaml/corpora.edn gains `:digest`: repr/ocaml's record, every OCaml step's key moves, and its `corpus check` would
+  not check it.
+- (c) The count alone, and the markers: a tree of the same count and other content passes (787's M2).
+- *Recommended: (a).* Built.
+
+**DECISION CR10-O3: OCaml's corpora, which reads.**
+- (a) **Mode `:full`, the text level's read, every file of the 16 corpora** (the round trip's and the opam set's), each under its
+  path relative to the base, a file's kind by its extension.
+- (b) Both modes: twice the reads for no form `:full` lacks (`:lines`' forms are `:full`'s less the layout).
+- (c) The files the record passes by a toplevel's read (`own verdict: read as the toplevel reads ...`) read with `:toplevel`
+  too: a second read of the 9 files the record passes so (12 with the 3 it passes "as the script reads it"), whose plain
+  read the record classes already.
+- *Recommended: (a).* Carried; (b) owed as a run.
+
+**DECISION CR10-O4: CR10-A15 (a) for OCaml's `.ae` text.** `write-forms` writes a map's entries in their order.
+- (a) **The judge's printer sorts** (`ocaml-sorted`, haskell-sorted's walk), the writer as it is: CR10-P3 (b).
+- (b) The writer sorts: repr/ocaml's forms files change (its round trip's records read them).
+- *Recommended: (a).* Built.
+
+#### Decisions 789 adds (CR10-G1 onwards)
+
+**DECISION CR10-G1: how attach go reaches repr/go's reader.** `bin/repr-go read`'s entry, `arbace.repr.go.annotate -main read`,
+writes files and exits. Its work, `read-corpus`, `read-job` and `checked`, is private.
+- (a) **A public `read` in annotate.ae, non-exiting**: one spec in, data out (each job's outcome, its forms, its summary line),
+  DIR written only when asked. `-main read` becomes a thin wrapper over it, its files and `DIR.tsv` the same. attach go calls
+  `read` alone, never a tamago/ or internal/ path.
+  - The cost: annotate.ae is embedded, so the base's key moves, and stage 0 evaluates the file from the checkout until the
+    re-seed.
+- (b) The private functions through their vars: this reaches past the entry.
+- (c) The read rebuilt from public pieces (`ld/jobs`, `load-sessions`, `annotate`, `rg/convert-data`): it still needs the
+  private `checked`, and it duplicates `read-job`.
+- (d) A process per request (`bin/repr-go read`): every read cold (no warm session: strconv 6.7 s cold, 0.4 s warm), and the
+  speed both ways means nothing.
+- *Recommended: (a).* Main's call (the main session, 2026-12-19), carried, not the user's ruling; built.
+
+**DECISION CR10-G2: the unit of a Go read and its value.**
+- (a) **One package or one program a request** (a program with the files its action line names, `:with`, read from its `:dir`,
+  GOROOT/test for $GOROOT/test's, as bin/repr-go reads them), its value the forms files `read` writes, read back: the package file's forms
+  but its `load` forms, then each file's, in a flat `:forms` vector that `print`'s `collect-forms` takes as it is. Type errors
+  ride along as `:checker-errors` and `:first-error`; a file go/parser rejects is a `go/error` form in gc's words.
+- (b) A whole spec a request (several jobs): a value of several packages, with no per-package verdict.
+- (c) A file a request: the forms need the package's types (the annotations), so a file is not a unit of the reader.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G3: a conversion that fails** (linux-errtest's 64 programs: the converter refuses a program whose type errors
+leave an annotation missing, and the helper's conversion fails alike).
+- (a) **Thrown** (`{:class :reader}`, the message the converter's), counted and bounded per corpus. The bound is test/core/attach-thrown.edn's
+  64, which equals the record's `:raw-only`. Since 789's review (M1) each thrown read is also checked against the record's row
+  by its id and message, so a sampled run allows only its own sample's recorded reads.
+- (b) A value, `(go/error :convert MESSAGE)`: the reader's own failure becomes a value a client might take for the program's.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G4: the identity of Go's corpora.**
+- (a) **native-check's ids and the pins.** The ids come from test/repr/go/native-check-ids.edn (repr/go's denominator,
+  committed, so no gocmp builds a list). The tree is checked against seed/goroot.sha256 (VERSION and src/) and
+  seed/goroot-test.sha256 (test/), each hashed as bin/lib/seed-go.bash hashes it, before any read.
+- (b) A digest per corpus in test/core/attach-corpora.edn (OCaml's CR10-O2): the pins already name the trees whole.
+- (c) bin/repr-go's corpus lists (gocmp's): a build, and a TamaGo go run, for a list the ids already hold.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G5: CR10-A15 (a) for Go's `.ae` text.**
+- (a) **The judge's own text**: the forms printed with their metadata, one a line, of `go-sorted`'s value (CR10-P3 (b)).
+  repr/go's writer (`arbace.repr.go.layout`) lays out the converter's forms with their comments, not forms read back.
+- (b) repr/go's layout writer made to take forms read back: a change to repr/go for the judge alone.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G6: Go's key.**
+- (a) **repr/go's sources as the reader's input**: arbace/repr/go.ae, arbace/repr/go/ and arbace/attach/go.ae, with
+  `server-sources`, and (789's review, M2) the checkout's other sources that shape the forms: goi's checker, the loader's
+  arbace.box.plan, the dumper's Go forms and gc's syntax driver. A repr/go edit moves Go's key. The program copies none of them (the base embeds them), and no tamago/ path is
+  among them (CR10-G1).
+- (b) The tamago/ trees the reader loads when goi's table lacks the dumper: those are the box's, moving after the re-seed.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-G7: Go's forms dialect.** test/core/dialects.edn has `"go-forms"` (version 1, "the Go forms
+(doc/go/GOI-SPEC.md), tamago/"), the vocabulary repr/go writes (tamago/goroot's forms are its conversions).
+- (a) **The same dialect, version 1**: no new entry (the table is append-only, and nothing new is meant).
+- (b) A new entry, `"go-repr-forms"`: a second name for one vocabulary.
+- *Recommended: (a).* Built.
+
+#### Decisions 790 adds (CR10-R1 onwards)
+
+**DECISION CR10-R1: how attach rust reaches repr/rust's reader.** `bin/repr-rust read` runs two public functions:
+`arbace.repr.rust.native/dump-forms` (the native reader's dump) and `arbace.repr.rust/read-dump` (the converter of a dump file,
+which writes the forms file and checks it reads back).
+- (a) **The same two, through files of its own**: the dump written as the dump verb writes it, read-dump into a temporary
+  directory, the forms file read back; nothing in repr/rust changes. The value is what `bin/repr-rust read` writes, byte for byte.
+- (b) A new public `read` in arbace.repr.rust returning forms (as 789's `annotate/read`): a change to repr/rust for an entry
+  its two functions already give.
+- (c) The converter's pieces (`convert-file`, `forms-text`, `with-comments`, `check`) called in memory: it duplicates
+  read-dump's configuration (crate-of, the namespace root, the source's lines), which would drift.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R2: the unit of a Rust read and its value.**
+- (a) **One file a request**, with its corpus's crate (`:corpus`, `:dir`) or a crate of its own, its value the forms file read
+  back; a file rustc's parser rejects an `rs/error` form with rustc's diagnostic; a misread a `:misread` value.
+- (b) A crate a request: a value of many files, with no per-file verdict, and a crate is not a unit of the reader.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R3: a conversion that fails.**
+- (a) **Thrown** (`{:class :reader}`), and checked by name against repr/rust's record (`thrown-records`): no read of the
+  corpora is recorded thrown, so each fails by name, bounds 0.
+- (b) A value: the reader's failure becomes a value a client might take for the file's.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R4: the identity of Rust's corpora.**
+- (a) **test/rust/corpus-CORPUS.edn's files and a row of test/core/attach-corpora.edn** (count, newlines, digest, measured from
+  the pin's extraction), checked before any read, as OCaml's (CR10-O2).
+- (b) The apk's or tarball's SHA-256 alone: the extracted tree is what is read, and the pin does not name it.
+- *Recommended: (a).* Built for rustc-1.99.1 and rustc-1.99.1-library; the other three rows owed by the main host.
+
+**DECISION CR10-R5: CR10-A15 (a) for Rust's `.ae` text.**
+- (a) **The judge's own text**: the forms printed with their metadata, one a line, of `rust-sorted`'s value (CR10-P3 (b)).
+- (b) repr/rust's writer (`forms-text`): it writes the converter's forms (Lits, comments), not forms read back.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R6: Rust's key.**
+- (a) **repr/rust's sources and what the reader reads from the checkout**: arbace/repr/rust.ae, arbace/repr/rust/,
+  arbace/attach/rust.ae, tools/rsdump/RUSTC_VERSION and the five corpus files of test/rust/, with `server-sources`.
+- (b) repr/rust's sources alone: a pin or corpus edit would change the forms (the `:config`, a crate) with the key unmoved.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R7: Rust's forms dialect.** test/core/dialects.edn had no Rust entry.
+- (a) **A new entry, `"rust-forms"`, version 1** (appended, as `"ocaml-forms"` was): the forms file repr/rust writes, read back.
+- (b) None: CR6 refuses a unit of a dialect it does not know.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-R8: a corpus run's error forms (review 790's M1).** An error form judged the same both ways said nothing of
+whether the file is one the reader should reject.
+- (a) **Checked against a record, per crop** (`error-records`, as `thrown-records` checks throws): each error form must match
+  its file's row, or fail by name. A corpus whose record only counts is `:unchecked`.
+- (b) A bound per corpus, as attach-thrown.edn's: it counts, so one wrong rejection could hide behind another right one's
+  absence.
+- (c) Equality only, as before: the reader's own crash passes as a value.
+- *Recommended: (a).* Built for Rust and Go; the other crops listed (§17.11's Rust, "Fixed (review 790)").
+
+**DECISION CR10-R9: a killed Rust server's temporary directory (review 790's L5).**
+- (a) **Named by the server's PID and removed when the namespace next loads, if that PID is not running**: no run of its own,
+  no directory of a live server touched.
+- (b) Left to the system's temporary directory cleaning: TMPDIR is the checkout's .tmp/tmp under bin/, which nothing cleans.
+- (c) The dump kept in memory: read-dump takes a dump file and writes a forms file, and CR10-R1 (a) changes nothing in
+  repr/rust.
+- *Recommended: (a).* Built.
+
+**Queue 815: every attached crop's failures judged against a record** (CR10-R10; 790's review's M1 across CR10; branch
+cr10-error-records-815-1219 from 54c312c85; the VM, stage 0, 4 cores; logs in the worktree's .tmp/815/).
+- **The rule, every crop and corpus:** a read's failure, an error form or a throw, passes a corpus run only when a record names it
+  by its id with its message (and its span where the crop gives one); a corpus expected to read whole has the empty record (any
+  failure fails); a nil message never matches. A record's row is justified by the corpus's own expectation (an expected-error
+  file or section, a test the corpus marks invalid, the native toolchain's own rejection in the oracle records), cited in the
+  record. A failure with no such justification is not recorded: it is a finding of the reader, and the corpus run it occurs
+  in fails until it is fixed. Mechanics: `error-records` (each crop's `:records`, `:match`, and `:errors`, the error forms a
+  value holds: `{:error E}` by default) and `thrown-records`; an unmatched error is `UNRECORDED ERROR ID`, a throw `UNRECORDED
+  ID` (or over its bound, `BOUND`), each failing the run.
+
+**DECISION CR10-R10: which record judges a crop's failures (queue 815, CR10-R8 (a) across CR10).**
+- (a) **The crop's own check's record where it names the rejection with its message** (Wasm's wast-results.edn, C's round
+  trip, MLIR's read-results.edn, Scheme's Chez dumps, Python's corpora.edn, LLVM's ref-opt23.edn), a new record only where
+  none names it (Go's linux-errtest-rejects.edn), written from a run and each row justified by the corpus's expectation; a
+  record's row the crop's check does not pass (its verdict not `:pass`) never matches.
+- (b) A record of the attach layer's own for every crop (test/core/attach-errors.edn), written from a run: one place, but a
+  second copy of each crop's verdicts that can drift from its check's.
+- (c) Bounds only (attach-thrown.edn's shape, for error forms too): counts, CR10-R8 (b)'s weakness.
+- *Recommended: (a).* Built for Wasm, C, MLIR, Scheme, Go, Python, OCaml and LLVM, with Rust's (790); asm and jvm record no
+  throw (below).
+  `:unchecked` is left only where a record is owed by the main host (Scheme's chez-mats and ecraven-r7rs).
+- **Wasm** (the testsuite, `wast:`): a script's value holds each command's rejection as a value (`:malformed M`, the reader's;
+  `:crash M`, another exception's, 790's M1 shape), keyed FILE#K. The record is test/wasm/wast-results.edn: a rejection passes
+  only on a command the script expects rejected (an `assert_malformed`'s, its main row `testsuite/FILE#K` passing) with the
+  message the script expects (its msg row: M starts with the script's string, the reference runner's rule, WAS8 (a); or, where
+  the msg row is a recorded `:fail`, its recorded message, binary.wast#82 and its proposal's copy). A `:crash` never passes, nor
+  a rejection of a command the script expects read. Throws: no bound, so any fails (as before).
+  - The control `wasm error records` (`attach check`): testsuite/bad.wast (a module the reader rejects, then an
+    `assert_malformed` whose message is not the script's) fails with bad.wast#1 and bad.wast#2 by name, and binary.wast#82's
+    rejection matches its record but not as a `:crash` nor with another message; with Wasm's entry removed (54c312c85's
+    behavior) the run passes, "1 the same", and the row is false.
+  - Injected (an overlay of arbace/repr/wasm/wast.ae whose read-items throws an NPE on INJECT_NPE), a script of two modules:
+    with 54c312c85's check.ae, status 0, "1 the same both ways" (03:54:35); after, status 1, `UNRECORDED ERROR
+    testsuite/inj.wast#1: ... {:head "module", :crash "injected fault"}` (03:54:37).
+  - The testsuite whole both ways, 54c312c85's check.ae against after: 293 scripts, 8274 commands, 293 the same both ways,
+    status 0 both (03:54:44-03:55:36, 03:55:36-03:56:32); after, "2306 error forms checked against the record, 0 not its".
+    No reader finding.
+- **Scheme** (`scheme`: the corpora of test/scheme/corpora.edn that are here, whimsical by go-whim's tree, and the probes): a
+  read's `{:error {:class :message :at}}`. The record is Chez Scheme 10.3.0's own rejections, its dumps' committed subset
+  (test/scheme/records/essential, the pack scheme-chez-dumps' probes and essential corpora, read in `#!r6rs` mode as repr/scheme
+  reads), with bin/repr-scheme check's verdict (test/scheme/check-read-results.edn): a probe's row always (its reference may be
+  the report's grammar, SCS5 (b)), a corpus file's only where Chez rejects it. A rejection passes when its row's verdict is
+  `:pass`, it has a message, and its class is the reference's: `chez-class` of Chez's message, or, for a probe, the report
+  grammar's own reading of its text (arbace.repr.scheme.report's read-all, the check's `class-ok?`). The message and the offset
+  were not compared at first (the check compares neither); since the review (M1, below) both are, against the reader's own
+  recorded per id. A corpus Chez rejects
+  nothing of (every corpus file read whole, whimsical among them) has the empty record.
+  - Left for the main host: chez-mats (Chez's own dialect, 39 rejections: `#1=` labels, `1-` symbols in `#!r6rs` mode) and
+    ecraven-r7rs (R7RS, 11), corpora.edn's `:check false`, whose Chez dumps are not in the pack: `:unchecked` here until the
+    oracle tier records Chez's reads of them (the oracle toolchain, never on the VM).
+  - The control `scheme error records`: probe/bad, `(a`, fails by name both ways ("no recorded rejection"); probe/tok-0004, the
+    same text, is Chez's rejection and its record's; the matcher refuses that rejection with no message or another class. With
+    Scheme's entry removed (54c312c85's behavior) the run passes and the row is false.
+  - Injected (an overlay of arbace/repr/scheme/full.ae whose read-full answers `{:class :other :message nil}` on INJECT_REJECT),
+    probe/inj and srfi-1/inj.scm: with 54c312c85's check.ae, status 0, "2 the same both ways" (04:00:14); after, status 1, both
+    `UNRECORDED ERROR` (04:00:15).
+  - The corpora and probes whole both ways (1583 items, 795 rejections), 54c312c85's check.ae against after: 1583 the same both
+    ways, status 0 both (04:00:20-04:03:01, 04:03:01-04:05:55); after, "745 error forms checked against the record, 0 not its"
+    (690 Chez's class, 45 the report's). No reader finding.
+- **MLIR** (`tier:`, the core tier's sections, test/mlir/corpus-tier.tsv): a read's `{:error {:line :col :msg}}`, the line the
+  section's. The record is test/mlir/read-results.edn (bin/repr-mlir roundtrip's): its rows whose reason is the reader's
+  rejection of a section that expects errors, `read error at line L:C: MESSAGE (the section expects errors)` (an
+  `expected-error` in the section, or its file's RUN line under `not`: arbace.repr.mlir's `expects-errors?`, the corpus's own
+  expectation), keyed FILE#SECTION in the corpus of its first directory, the line made the section's by the tier's first line.
+  A rejection passes when its line, column and message are the record's. A rejection of a section that does not expect errors
+  is not recorded (read-results' one such row, samples/read-samples.mlir#9, is no tier section); a directory with none has the
+  empty record.
+  - The control `mlir error records`: IR/bad.mlir#0 (a use of an undeclared value) fails by name both ways; the matcher takes
+    Dialect/Affine/invalid.mlir#27's recorded rejection and refuses it with another line, another message or none. With MLIR's
+    entry removed the run passes and the row is false.
+  - Injected (an overlay of arbace/repr/mlir.ae whose read-section rejects a section holding INJECT_REJECT), IR/inj.mlir#0 and
+    Dialect/Affine/invalid.mlir#27: with 54c312c85's check.ae, status 0, "2 the same both ways" (04:07:44); after, status 1,
+    `UNRECORDED ERROR IR/inj.mlir#0: no recorded rejection` and `UNRECORDED ERROR Dialect/Affine/invalid.mlir#27: the record's
+    rejection is {:line 6, :col 78, ...}` (04:07:59).
+  - The tier whole both ways (9343 sections, 564 rejections), 54c312c85's check.ae against after: 9343 the same both ways,
+    status 0 both (04:08:44-04:14:22, 04:14:22-04:20:02); after, "564 error forms checked against the record, 0 not its". No
+    reader finding.
+- **C** (`torture:DIR`, core-kernel attach lists' torture-execute, torture-compile and torture-execute-mirror, the item's corpus
+  now the list directory's name; `musl`, corpus musl): a read's `{:error [MESSAGE ...]}` (`:class :panic` for the reader's own
+  crash) or `{:refused CLASS :message M}`. The record is test/repr/c/roundtrip-results.edn (bin/repr-c roundtrip's): its rows
+  that pass with the reader's rejection, `pass: read error, ..., gcc BASIS: DETAIL`, DETAIL the read's first error and BASIS the
+  expectation that justifies it, `both-reject` (the reference rejects it too: cc's, else gcc 15.2's recorded status,
+  test/repr/c/parse-gcc.tsv), `own-rejects` (its dg-error directive at that line, in those words) or `own-invalid` (its recorded
+  verdict, test/repr/c/print-own.edn). A rejection passes when its first message is the row's DETAIL; a panic or a refusal never
+  does. musl, read whole, has the empty record.
+  - The control `c error records`: torture-execute's bad.c (`return 1 +;`) fails by name both ways; the matcher takes
+    20020404-1.c's recorded rejection (both-reject) and refuses it as a panic, with another message or none. With C's entry
+    removed the run passes and the row is false.
+  - Injected (an overlay of arbace/attach/c.ae whose read-local answers `{:error ["panic: injected fault"] :class :panic}` for a
+    path holding INJECT), INJECT.c and 20020404-1.c in torture-execute: with 54c312c85's check.ae, status 0, "2 the same both
+    ways" (04:38:42); after, status 1, both `UNRECORDED ERROR`, 20020404-1.c's with its recorded detail (04:38:45).
+  - Local, every file (after): torture-execute 1672 files, 7 rejections, each its record's (04:23:00-04:27:46);
+    torture-execute-mirror 101, none (04:38:14-04:38:35); torture-compile 1791, 7 rejections, 3 their record's and **4 reader
+    findings** (04:27:46-04:38:14): limits-declparen.c, limits-exprparen.c, limits-pointer.c and limits-structnest.c answer
+    `panic: stack overflow` on stage 0, where the round trip's record has them read (`read ok, l1 equal, l2 equal`, gcc agree).
+    Before 815 they passed as the same panic both ways. *Corrected by the review (L1, item 31):* it is not the attached read's
+    stack. The round trip's own read on stage 0 gives the same panic; its record's "read ok" is a compiled host's. Two limits
+    stop an evaluated parse: the nesting bound `arbace.repr.c.parse/*max-nest*` (4,000 by default, where
+    bin/lib/repr-c/roundtrip:73 exports `REPR_C_MAX_NEST=20000`, which the attach path did not pass), then stage 0's
+    `Evaluator/MAX_DEPTH`, 10,000 calls (below 5,000 levels; the files nest 10,000). Their class since: below.
+  - Both ways, 54c312c85's check.ae against after (samples): torture-execute every 4th (418), the same, status 0 both
+    (04:38:52-04:41:40, 04:50:12-04:53:03); torture-execute-mirror whole (101), the same, status 0 both (04:46:26-04:47:13,
+    04:57:57-04:58:44); musl every 10th (133), the same, status 0 both (04:47:13-04:50:12, 04:58:44-05:01:48);
+    torture-compile every 8th (224), status 1 both: limits-externdecl.c past the attachment's deadline (120 s) both times, as
+    before 815, and after, the new failure only, `UNRECORDED ERROR torture-compile/limits-structnest.c` (the finding above)
+    (04:41:40-04:46:26, 04:53:03-04:57:57). The whole lists both ways are the main host's.
+- **Go's linux-errtest** (`go:linux-errtest`; 790's review had left it `:unchecked`, its error forms judged by equality only):
+  the record is test/repr/go/linux-errtest-rejects.edn, new, [KEY TEXT] for each of the 73 programs go/parser rejects, TEXT gc's
+  syntax errors as the read gives them (`(go/error :syntax TEXT)`), written from a read of every program on stage 0
+  (05:03:11-05:04:25: 659 programs, 73 rejected). Each row is justified by the program's own header (`// errorcheck`, 71;
+  `// errorcheck -d=panic`, 2: the test expects gc to reject it) and by native-check's record of gc's own rejection with the same
+  errors (test/repr/go/native-check-results.edn, `:rejected 73 :rejected-agree 73`); `go-error-records` refuses the record when
+  its count is not both. A rejection passes when it is `(go/error :syntax TEXT)` with its row's TEXT. `:unchecked` is gone.
+  - The control `go error records` now reads semi1.go under linux-errtest/syntax/semi1.go (its record's) beside test/bad (no
+    record's): exactly test/bad fails by name, and the matcher refuses semi1.go's rejection with no text or another kind. With
+    54c312c85's Go entry (linux-errtest `:unchecked`, no row matching) the row is false.
+  - linux-errtest whole, local (both ways whole runs out of the 8 GiB limit on stage 0, at 54c312c85 as after: `fatal error:
+    out of memory` in a BigInteger division, 05:09:00-05:14:41 and 05:15:03-05:20:53), 54c312c85's check.ae against after: 659
+    programs (73 rejected, 64 thrown within their bound), status 0 both (05:22:17-05:23:37, 05:24:48-05:26:21); before "0 error
+    forms checked", after "73 error forms checked against the record, 0 not its". Both ways every 10th (66): 59 the same, 7
+    thrown alike, status 0 both (05:23:37-05:24:48, 05:26:21-05:27:45); after, 6 checked, 0 not its. No reader finding. The
+    whole both ways is the main host's (its memory).
+- **Python** (`python:`; corpora.edn's :rejected had no reader): the record is test/python/corpora.edn's `:rejected` rows,
+  [REL KIND MESSAGE], tools/pydump/corpus.py's record of CPython 3.14.10's ast.parse rejecting the file (KIND its exception's
+  class; `:type-comments` where only ast.parse(type_comments=True) rejects it, a SyntaxError), per corpus by REL. A rejection
+  passes when its form `(python/error KIND MESSAGE ...)` has the row's kind and message (a HelperError, the dumper's own
+  failure, never). A corpus with no row has the empty record.
+  - The control `python error records`: errors/bad.py (`def f(:`) fails by name both ways; the matcher takes
+    errors/future-braces.py's recorded rejection (`SyntaxError "not a chance"`) and refuses it as a HelperError, with another
+    message or none. With Python's entry removed the run passes and the row is false.
+  - errors, samples and synthetic (the checkout's, 226 files, 2 rejections) both ways, 54c312c85's check.ae against after: 226
+    the same, status 0 both (05:14:41-05:14:59, 05:20:53-05:21:12); after, "2 error forms checked against the record, 0 not
+    its". Left for the main host: stdlib, lib-test (its five rows, test_tarfile.py's the `:type-comments` one), language-core
+    and site-packages, whose trees are not on the VM (CPython's tarball is, not extracted: the user's 2026-12-07 ruling).
+- **The throwers** (asm, llvm, jvm: a rejection throws, both ways; LLVM's record since, below): their bound in test/core/attach-thrown.edn is none, 0, so a
+  thrown read already failed the run by count (`BOUND`; asm's refusals kept as values since the review, H3, below); each now
+  records none in `thrown-records`, so every thrown read also
+  fails by name (`UNRECORDED ID: no record of corpus ...`), as Rust's do. The controls `asm thrown records`, `llvm thrown
+  records` and `jvm thrown records`: a read of a file that is not there fails by name both ways; with the crop's entry removed
+  it fails by count only and the row is false.
+  - test/llvm's hw.list and probes.list both ways (482 modules), 54c312c85's check.ae against after: 477 the same, 5 thrown both
+    ways alike, status 1 both, `BOUND` for each of the five (05:14:59-05:15:03, 05:21:12-05:21:16); after, each also
+    `UNRECORDED` by name. The five are probes opt 23.1.5 rejects with the same first message (test/llvm/ref-opt23.edn,
+    `:verdict :invalid`): justified rejections that fail by count since 787c, LLVM's record's since (below).
+- **OCaml** (`ocaml:`; its 80 error forms judged by equality only before): the record is test/ocaml/attach-rejects.edn, new,
+  [ID KIND MESSAGE] for each file the native parser rejects (`(ocaml/error KIND MESSAGE)`: the lexer's or the parser's words, no
+  position), written from a read of every file of the 16 corpora on stage 0 (05:28:55-05:33:01: 3162 files, 80 rejected). Each
+  row is justified by the file's own verdict in test/ocaml/read-results.edn (OC213 (a): a testsuite test whose reference holds
+  the rejection; an opam package's or the stdlib's file its build reads otherwise), the same 80 ids; `oc-error-records` refuses a
+  row with no such verdict and a count not theirs. A rejection passes when its kind and message are the row's. (30 of the 80
+  were files the corpus reads as a toplevel phrase list: the review's H1, below.)
+  - The control `ocaml error records`: samples/bad.ml (`let x = (1 +`) fails by name both ways; the matcher takes pr7847.ml's
+    recorded rejection and refuses it with another kind, another message or none. With OCaml's entry removed the run passes
+    and the row is false.
+  - Injected (an overlay of arbace/attach/ocaml.ae whose read-local answers `(ocaml/error :syntax nil)` for a path holding
+    INJECT), samples/INJECT.ml and pr7847.ml's text under its testsuite id: with 54c312c85's check.ae, status 0, "2 the same
+    both ways" (05:35:54); after, status 1, both `UNRECORDED ERROR`, pr7847.ml's with its recorded rejection (05:35:57).
+  - Local, every file of the 16 corpora (after): 3162, "80 error forms checked against the record, 0 not its", status 0
+    (05:36:12-05:40:17). Both ways every 5th, 54c312c85's check.ae against after: the testsuite's 373 (13 rejected) the same,
+    status 0 both (05:40:17-05:41:23, 05:43:47-05:44:48); the other 15 corpora's 260 (7 rejected) the same, status 0 both
+    (05:41:23-05:43:47, 05:44:48-05:47:00); after, every rejection its record's. No reader finding. The whole corpora both ways
+    are the main host's.
+- **LLVM** (`llvm:SRC:LISTS`; a rejection throws; at 7ed50bf85 every throw failed by count and by name, its corpus the id):
+  the record is test/llvm/ref-opt23.edn (bin/repr-llvm record-opt's record of opt 23.1.5 -passes=verify, the oracle's): its
+  `:verdict :invalid` entries, opt's own rejection, by name, with `:first`, opt's first message as verify-check takes it. The
+  items' corpus is now `llvm` (one record, by the lists' names), `thrown-records` takes a map `{:records :match}` (and an id
+  without its corpus is its own key), and the bound is `:llvm {"llvm" 100}` in test/core/attach-thrown.edn.
+  - **The matcher, and why not equality:** the reader throws LLParser's error as `llvm: line N: MESSAGE` (read.ae's `llerr`:
+    the line, then `:llvm/message`, LLVM's words); opt's record holds the message without its line. A throw passes when it has
+    that shape and MESSAGE equals opt's `:first` exactly: the comparison bin/repr-llvm verify-check itself makes (verify.ae's
+    verify-file takes `:llvm/message` as the first message; `sm` is `m == $3`), the line being the reader's wrapping, not a
+    normalization of the words. The reader's own refusals (`refuse`'s `(at "...")`, the lexer's `unexpected character ... at
+    offset N`) never match: they are not LLVM's words.
+  - The control `llvm thrown records` (replacing 815's missing-file row): attrs-p17 (opt's rejection, the reader's message) passes;
+    attrs-p52's id over a module the reader rejects in other words fails (`the record's message is ...`), and bad, an id opt's
+    record lacks, fails (`no recorded failure`), both ways; the matcher refuses p17's message with the reader's `(at ...)` or
+    without its line. With LLVM's entry removed (or 7ed50bf85's empty record) the row is false.
+  - Both ways, 7ed50bf85's check.ae against after: hw.list and probes.list (482, 5 thrown): status 1 before (`BOUND` and
+    `UNRECORDED` for each of the five), **status 0 after** (06:02:25-06:02:29, 06:02:38-06:02:42); llvm-test-reject.list (200,
+    46 thrown): status 1 both, before every throw, after 3 (06:02:29-06:02:32, 06:02:42-06:02:45); llvm-test-reject-opt.list
+    (446, 99 thrown): status 1 both, before every throw, after 4 (06:02:32-06:02:38, 06:02:45-06:02:51).
+  - Every list but the split sections, local, after (hw, probes, essential, valid, valid-wide, reject, reject-opt, reject-other,
+    reject-av: 1959 modules, 06:02:51-06:02:54): 166 thrown, 100 their record's (the bound), 66 by name:
+    - **4 reader findings**, a rejection in other words than opt's: Assembler-getelementptr_invalid_ptr (`expected instruction
+      opcode`; opt `base of getelementptr must be a pointer`), Bitcode-blockaddress-addrspace (`expected top-level entity`; opt a
+      constant expression's type mismatch), CodeGen-X86-GC-badwriteproto (the reader's own `expected a value (at "}")`; opt
+      `invalid cast opcode ...`) and Assembler-invalid-inline-constraint (the lexer's `unexpected character "~"`; opt `failed to
+      parse constraints`). They keep reject, reject-opt, reject-av and reject-other red until fixed.
+    - **56 owed to the oracle tier:** reject-av's 39 and reject-other's 17 modules opt rejects (their verify records say
+      invalid) with no entry in ref-opt23.edn, so no first message to name; `bin/repr-llvm record-opt` over those lists (opt at its
+      pin, the main host) adds them, and the bound then rises to the count recorded.
+    - **6 of valid-wide, reader findings or the item's:** five CodeGen-RISCV-rvv modules are templates their RUN lines pass
+      through `sed 's/iXLen/i32/g'` (the read takes the file as written, `expected type`), and tools-llubi-divrem_ub3 (`expected
+      instruction opcode`), which verify-check records valid both ways.
+- **Left** (not built in 815; the rule holds where a run fails, not where it passes by equality):
+  - **C++** (`{:refused CLASS :message M}` values judged by equality only, throws by count): its round trip's own records
+    (test/repr/cpp/roundtrip-results/own/) and the gcc testsuite's dg-error lines are the justification to read; the corpora
+    (pp-check's lists, .tmp/cpp-gcc) are not on the VM: the main host's.
+  - **Haskell** (`{:error TEXT}`, GHC's rejection, judged by equality; throws counted within bounds of 6, 619 and 27, the native
+    reader's refusals, §17.11's classes): its error forms want GHC's own rejections as a record, and its throws are converter
+    limits, which the rule does not let a record justify: by the rule they are reader findings and ghc-9.14.1, testsuite and
+    nofib go red until fixed or ruled otherwise. Ruled since: decision 42 (b), the throws a class of their own, known reader
+    limits (§17.11's Haskell, "Known reader limits"); its error forms' record still owed, every corpus `:unchecked` since the
+    second review (M1, below).
+  - Scheme's two `:unchecked` corpora (above), and the whole corpora both ways named per crop above.
+- **815's review and its fixes** (the VM's review, 2026-12-19 06:14-06:40 UTC, "not ready": H1-H3, M1-M4, L1-L6, item 31; fixed
+  on the same branch, stage 0, logs in .tmp/815/; "before" is 93d0c6680's check.ae and attach/c.ae as an overlay, "after" the
+  fixes'):
+  - **H1, OCaml:** 30 of attach-rejects.edn's 80 rows were files the corpus reads as a toplevel phrase list (their own verdict:
+    the expect tool's 18, the toplevel's 3, the script's 3, Toploop.use_file's input 1, the ocaml command's `#!` script 5), read
+    as an implementation by `oc-items`. Now `oc-items` reads a file whose own verdict is "read as the expect tool|script|toplevel
+    reads ..." with `:toplevel true` (the 25 read whole), and `oc-error-records` accepts only a verdict that is a rejection:
+    a test's expected one (ocamlc.byte's 20, the toplevel's 15, the script's 2) or a file the build reads only as another tool's
+    output (mucppo's output 8, a part of mucppo's outputs 3, sync_stdlib_docs's expansion 2: their own verdicts in
+    read-results.edn, followed as they are, no ruling needed). The record holds those 50. **The 5 `#!` scripts** (astring's,
+    cmdliner's 2, fmt's and uutf's pkg.ml or build.ml) still fail with `:toplevel` (the reader has no `Lexer.skip_hash_bang`;
+    after-tag item 32, the printer must give the line back too): unrecorded reader findings, so **OCaml's opam corpora runs are
+    red** on them. The control `ocaml error records` also checks that pr7847.ml's verdict sorts as a rejection and pr7060.ml's
+    as a toplevel read. Local, every file of the 16 corpora: 3162, 3107 forms, "55 error forms checked, 5 not its" (the five),
+    status 1 (06:41:31-06:45:35). L3: the error form `(ocaml/error KIND MESSAGE)` carries no position (the parser has one,
+    the conversion drops it); adding it changes the crop's error form, bin/repr-ocaml read's too: not done here.
+  - **H2, Python:** a module read only without type comments holds `:type-comments :rejected` in its map, inside `{:forms}`,
+    never looked at. Python's `:errors` now yields it as the error `{:type-comments :rejected}`, matched only by a
+    `:type-comments` row (corpora.edn's lib-test test_tarfile.py; kind only, the read carries no message), an error form only by
+    a row that is not. The control `python error records` reads errors/tc.py (`x = 1` / `pass  # type: int`) beside bad.py: both
+    fail by name; the matcher takes the error under test_tarfile.py's row, not under future-braces.py's.
+  - **H3, assembly:** a refused statement inside a conditional block, or under `:recover`, is kept as `(asm/unread TEXT
+    MESSAGE)` in the forms. Assembly's `:errors` (`asm-unread-errors`) now yields each, keyed `ID@LINE` (the file read again for
+    the lines), with the round trip's own reason it is expected (arbace.repr.asm's check-one): outside a block, in an error test
+    (`not llvm-mc`) at a line its CHECK lines state an error at (error-checks, or tolerated?), in an error test's input, or in a
+    file no RUN line gives llvm-mc (the round trip judges those by nothing: its kept class); inside a block, at such a line, or in
+    a block its condition leaves out (an integer literal's `.if 0`, `.ifeq 1`, the `.else` of `.if 1`; llvm-mc lexes it only).
+    Anything else (an assembled block's refusal, a condition the judge does not evaluate) fails by name. The items' corpus is
+    `asm` (its record a row `:*`, any key's, matched by that reason). **H3's size on the VM** (its corpora as `bin/repr-asm corpus
+    lists` gives them, 2042 files: amd64 810, arm64 425 without a64-libgcc, whose gcc tree is not extracted here, riscv64 807):
+    319 `asm/unread`, every one with a reason (an error the test states 205, a file no RUN line gives llvm-mc 113, an error
+    test's input 1), none in a block left out, none unjustified. The control `asm error records`: five riscv64 texts both ways,
+    `.if 1`'s refusal and a bare `:recover` refusal fail by name; `.if 0`'s, the `.else` of `.if 1`'s and an error test's at its
+    CHECK line pass.
+  - **M1, Scheme:** the matcher compared the class only. The record test/scheme/attach-rejects.edn (new) holds the reader's own
+    message and offset of each of the 745 recorded rejections ([ID MESSAGE AT]), AT Chez's wherever Chez rejects the file, the 32
+    probes where it is not marked `:chez-at` (recorded differences: the reader places the error at another character of the same
+    datum, after Chez's in 29, before it in 3); `scheme-error-records` refuses a row whose AT is not Chez's without the mark. The
+    matcher now also requires the message and the offset. Messages are the reader's words per id (Chez's in 167 of 730). The
+    control adds: tok-0004's rejection with another message or offset refused, MIT.txt's recorded rejection taken and refused with
+    its message changed. The review's injection (msg:MIT.txt, both ways): before status 0, after status 1, `UNRECORDED ERROR
+    srfi-1/LICENSES/MIT.txt`.
+  - **M2, `:unchecked`:** an error of a corpus whose record is owed (Scheme's chez-mats 39 and ecraven-r7rs 11, the main host's)
+    is now named, `UNCHECKED ERROR ID`, counted in the summary ("N unchecked (corpus :unchecked: ...)"), and the run fails
+    unless `--owed` (`bin/core-kernel attach corpus CROP SPEC MODE [STEP] --owed`) states that the record is owed. The control
+    `unchecked corpora`: chez-mats/bad both ways fails without `--owed` and passes with it, named both times. The corpora both
+    ways: status 1 without `--owed` (50 unchecked), 0 with it.
+  - **M3, LLVM:** the record keeps ref-opt23.edn's `:ll` and the matcher (`llvm-thrown-match` with the item) requires the read
+    module's SHA-256 to be it, else `UNRECORDED ID: the module is not the record's` (after its words: another message is named as
+    such). The control adds attrs-p17's id over p17's text after a comment line (opt's words, another line): it fails by name.
+    The line is not compared: record-opt would need to keep opt's first error line (its stderr's `FILE:LINE:COL: error:`) beside
+    `:first`, the main host's to re-record.
+  - **M4, MLIR:** a recorded rejection now also needs its message to hold the text of an `expected-error` directive of its
+    section aimed at its line, or the next one (an operation continued on the next line), or the section to have none (its RUN
+    line under `not`). Five recorded rejections are not (the reader rejecting for its own reason): Dialect/Arith/invalid.mlir#36,
+    Dialect/Vector/invalid.mlir#161, #162 and #234, Dialect/LLVMIR/invalid.mlir#124; they fail by name ("no expected-error
+    directive of the section aims these words at its line"), so **MLIR's tier run is red** on them, whole (local, 9343 sections,
+    "564 checked, 5 not its", 06:52:39-06:53:26) and in any sample holding them (every 4th both ways holds none: status 0).
+  - **L1, item 31:** corrected above (C). (a) Built: `arbace.attach.c/read-local` binds the request's `:max-nest` (an integer
+    from 1 to 1,000,000, else refused `{:class :request}`; absent, the default), and torture-items pass 20,000. The control `c
+    max-nest`: a declarator nested 50 levels read with `:max-nest 10` panics (by name, both ways), without it reads; `"10"`, 0
+    and 1,000,001 refused. **The four limits-*.c files** (main's word, 2026-12-19) are recorded under test/repr/c/
+    roundtrip-known.edn's `:eval-limits` class, scoped to an evaluated read: `c-eval-limits`'s rows, their cell citing the class,
+    the nesting bound (4,000 against `REPR_C_MAX_NEST=20000`) and `Evaluator/MAX_DEPTH` (10,000); the judge takes the panic only
+    when the read was an evaluated repr/c's (`:evaluated`: the in-process read always, no executable embedding a crop's code; the
+    server unless it is a compiled crop program), never a compiled server's, which must read the file whole. The control (in `c
+    error records`, judge-only, the VM building no compiled C server): the four panics taken as an evaluated read's, refused as a
+    compiled host's, and limits-blockid.c's refused. In both ways on a compiled server the in-process side still panics, so the
+    four are judged there in mode attached. torture-compile's four both ways on stage 0: before status 1 (each `UNRECORDED
+    ERROR`), after status 0.
+  - **L2:** Wasm's `:expect` only for an `assert_malformed` or `assert_malformed_custom`. **L5:** `wast-items` checks the
+    testsuite's selection against test/core/attach-corpora.edn's new `:wasm` row (293 scripts, 194,483 lines, its digest,
+    measured from a fresh extraction of the pinned tarball): a copy with one character changed is refused before any read (before
+    it read, status 0).
+  - **L4:** MLIR's `{:custom ...}` values are now errors that no row matches (none is live in the tier). Go's `:checker-errors`
+    are not: they are goi's type checker's diagnostics on a package the reader read whole (errorcheck tests expect them), not
+    the reader's rejection, and no record names them per package (native-check counts parse rejections); a record of them is
+    the main host's.
+  - **L3, OCaml's bare "Syntax error":** not tightened here. The error form is repr/ocaml's `(ocaml/error KIND MESSAGE)`, the
+    shape ocdump's dumps and the round trip compare; the parser's generic error (arbace.repr.ocaml.actions' `syntax-error`, the
+    escape of Menhir's error state) carries no location into the form, and read-results.edn records none for a rejection. A
+    position needs repr/ocaml's error form changed (a crop path, the reader's change, not the attach layer's) and the oracle's
+    dumps of the rejections re-recorded with it (the oracle tier's): owed. Until then 21 of the 50 rows match by id, kind and
+    the bare message "Syntax error", which a rejection moving within its file still passes.
+  - **Assembly's `:not-input` class** (main's word at the merge of 791 and 792, below): the 113 refusals in files no RUN line
+    gives llvm-mc are not justified by any expectation of the corpus; the round trip keeps them as its `:not-input` class.
+    `asm-unread-errors` marks them `:record-class :not-input`; they are recorded and do not fail, and the corpus run's summary
+    counts them apart from the justified rejections ("N error forms checked against the record (J justified rejections, K the
+    round trip's :not-input class: recorded, judged by no expectation, not failing), U not its"), so neither count hides the
+    other.
+    Every file of the three arches in process (09:07, the merged tree): amd64 118 (49 justified, 69 `:not-input`), arm64 93
+    (all justified), riscv64 108 (64 justified, 44 `:not-input`): 206 and 113, as H3 counted, 0 not their record's.
+  - **The merge of 791 and 792** (main's word: 815 moved onto the CR10 line's tip, cr10-js-792-1218 at 43710a2c9, by a merge
+    commit). Both sides kept: 792's `record-want` (a record's corpus a map, its row `:*` any key's, or a function, Java's and
+    JS's) serves `error-unrecorded` and the corpus run's `:expected` path (ACCEPTED NEGATIVE, PASSES NOW, NOT REJECTED); JS's
+    entry takes the default `:errors` (`value-errors`, its `{:error (js/error ...)}`); Java's `thrown-records` and
+    `exact-records` (PASSES NOW) and `recycle-reads` (`{:java 100}`) as 791 made them, beside 815's map entries (LLVM's
+    `:records`/`:match`/`:why`) and decision 42's known limits. On the merged tree (stage 0, 2026-12-19 08:49-09:07 UTC):
+    `attach check` 289 judged, 0 failed (791 and 792's rows among them; JS's jsi the checkout's key's, 00ba2dda...); JS every
+    97th both ways, 1021 reads, 83 error forms checked, status 0; 792's review's injections, ported onto the merged
+    arbace/attach/js.ae, red by name: inj7 (7 `UNRECORDED ERROR`, the 5 fixtures and the 2 resolution negatives) and neg (2
+    `ACCEPTED NEGATIVE`, `NOT REJECTED`); Java's jdk26u-java.base every 10th (19 packages) and java-tests every 40th (84
+    tests, 9 thrown, each recorded) both ways, status 0; the crops' samples both ways as before the merge (Wasm whole, MLIR
+    every 4th, Scheme with `--owed`, Python, LLVM's hw and probes, C's execute every 4th and the four limits, assembly every
+    4th, Go every 10th, OCaml's testsuite every 5th, nofib every 4th: status 0; Scheme without `--owed` status 1, its 50
+    owed); Haskell's injected crash status 1 by name; fast5 clean.
+- **815's second review and its fixes** (the VM's review, 2026-12-19 10:00-10:06 UTC, "ready with fixes": M1, L1-L3; fixed on
+  8e986dc9d, stage 0, 10:10-10:25 UTC; logs in the worktree's .tmp/815/):
+  - **M1, error forms with no record:** Haskell's (above) and C++'s: `:cpp`'s record has any corpus `:unchecked` (a record's
+    corpus `:*`, `record-corpus`), its errors `{:refused CLASS :message M}` (`cpp-value-errors`; the preprocessor's errors and
+    the parser's declines a value's `:native` holds are a read's diagnostics, as Go's `:checker-errors`, not errors). And for
+    any crop with no `error-records` entry (the JVM's class files, LLVM IR and Java, whose readers throw rather than give an
+    error value), a value `{:error ...}`, `{:refused ...}` or `{:custom ...}` is `UNCHECKED ERROR ID: CROP has no error record`
+    and fails the run without `--owed`, so no error value passes by equality alone. Controls: the review's probe (hs2.list, the
+    bernouilli module with its `[d|` quote under its real id): 8e986dc9d's check.ae status 0, nothing named; now status 1,
+    `UNCHECKED ERROR nofib/imaginary/bernouilli/Main.hs`, and status 0 with `--owed`, the line printed; `attach check`'s
+    `haskell unchecked errors` row (a module GHC's parser rejects, both ways: without `--owed` false and named, with it true).
+  - **L1, assembly's `:not-input` class bounded:** test/asm/attach-not-input.edn bounds each file of the class by its id
+    (pad-for-align-debug 69 on amd64; large-instructions.test 21, riscv-vendor-relocations2.test 8, twice.ll 15 on riscv64;
+    arm64 none; measured over every file of the three arches' lists), a file not there 0; a run past a file's bound fails by
+    name (`NOT-INPUT BOUND ID: N refusals ..., more than its bound B`). Controls: pad-for-align-debug.s with `movq %rax, )`
+    prepended, under its id: 8e986dc9d's status 0 (70 counted); now status 1, 70 against 69; the copy alone 69, status 0; the
+    review's asm.list (pad.s, pad-bad.s under ids of their own): both named, bound 0.
+  - **L2 and L3:** the owed reader findings and the wording, above (§17.11's Haskell); `attach check`'s `haskell known
+    limits` row adds an `:evaluated-only` limit read as a compiled server's (fails by name) and a `:reader-bug` row (named
+    on its LIMIT line). The review's other probes (hs.list, hs3.list, hs4.list) stay red by name.
+
+- **825: OCaml's hash-bang and MLIR's five** (the VM, 2026-12-19 11:12- UTC, cr10-red-825-1219 from f5007eb46; stage 0, logs in
+  the worktree's .tmp/825/):
+  - **OCaml's `#!` scripts (after-tag 32).** The reader now reads a toplevel script as toploop.ml's `use_lexbuf` does: lexer.mll's
+    `skip_hash_bang` (parsing/lexer.mll:905-910 of the pinned 5.5.0: the three lines `#!...`, `...`, `!#` when they match, else
+    the one line `#!...\n`, else nothing), then `Parse.use_file`. `arbace.repr.ocaml.lex`'s `hash-bang-length` and
+    `blank-hash-bang` port it (prep.ae's own-read script read now calls them, the same bytes); `arbace.attach.ocaml/read-local`
+    applies it to a `:toplevel` read only (`Parse.implementation`, `Parse.interface` and `ocdump --use-file` have no skip), holds
+    the lines in the file form's map, `:hash-bang TEXT`, and in mode `:full` in the layout's first gap from the file's bytes
+    (`native/layout-text`'s `:hash-bang N`); the printer of mode `:lines` writes them first (doc/ocaml/SPEC.md §9, S35, a
+    decision ruled as built, the user, 2026-12-19). The five files (astring's, cmdliner's pkg.ml and build.ml, fmt's, uutf's) read now:
+    the ten opam corpora both ways, 540 files, 529 forms and 11 error forms, every one the same both ways, "11 error forms checked
+    against the record, 0 not its", status 0 (11:16:11-11:19:43); before (the branch's base as an overlay), local, 16 error forms,
+    "5 not its", status 1 (11:16:11-11:17:03). The testsuite both ways: 1862, 37 error forms, 0 not its, status 0
+    (11:24:34-11:29:30); the stdlib, the compiler's sources and backend, whiml and the samples both ways: 760, 2 error forms,
+    0 not its, status 0 (11:30:03-11:40:01): the 16 corpora's 3162 files, 50 error forms, each its record's. test/ocaml/read-results.edn does not move: the round trip reads the five as implementations
+    (natively and by ocdump, neither skipping) and passes them by their own verdict, the toplevel's script read, whose skip is
+    the same. Fixtures test/ocaml/scripts/hashbang.ml (one line, mode `:full`) and hashbang3.ml (three lines, mode `:lines`)
+    among `attach check`'s OCaml samples; the control `ocaml hash-bang`: each held both ways, its print beginning with the lines
+    (`:full`'s the file's bytes, the print judge's), and its read with the skip removed (`hash-bang-length` 0) the parser's
+    error form. With the base's arbace/attach/ocaml.ae as an overlay the row fails (both read as `(ocaml/error :syntax "Syntax
+    error")`, nothing held).
+  - **MLIR's five (815's review M4).** Not the reader's own rejections: each section is ill-formed past the construct its test
+    targets (Arith/invalid#36's function is never closed before the next `// -----`; Vector/invalid#161 and #162 write `into
+    vector<1xi32>` after maskedstore's last type; #234 uses `%b : i32` where from_elements resolves `f32`; LLVMIR/invalid#124
+    defines `llvm.metadata`, an op LLVM 23.1.5 does not have), and the read level rejects it there, as mlir-opt's parser would
+    with its parse-time checks off. mlir-opt stops earlier, at a parse-time ODS check of the generated parser
+    (OpFormatGen.cpp:1631-1643, verifyInherentAttrs on the attr-dict: maskedstore's `alignment`, cmpxchg's `access_groups`;
+    :1700-1727, genParserTypeResolution: cmpi's `'lhs' must be ...`, from_elements' `'dest' must be ...`), which is what the
+    directive names. The read level (bin/repr-mlir roundtrip, ML3) makes none of those checks: they are track K's
+    (arbace.mlir.verify-ods), made through the reader's `g/op-parsed-hook` by the diag level, where all five pass
+    (test/mlir/diag-results.edn), and by the oracle judges, where mlir-opt and ours reject each at the same line and column
+    (test/mlir/oracle-results.edn). So the reader is not changed, nor its record: the judge now also takes a recorded rejection
+    after such a failure. `mlir-value-errors` gives a rejection that no directive aims at its line, in a section that has
+    directives, `:parse-time`: the section read again with K's checks through the hook (arbace.mlir.oracle-canonical's
+    `with-parse-time`, DECISION 633-M10: a reader error after one of their failures is that failure, at its place);
+    `mlir-error-match` takes the record's rejection when a directive aims that failure at its line. Decision (ruled (a), the
+    user, 2026-12-19): (a) this, the judge following MLIR's parse order with the existing hook; (b) the read level making K's
+    checks and stopping at the first failure: read-results.edn re-recorded, and the read and print cells would lose the
+    sections whose IR fails a parse-time check but reads (their round trips), which 633-M10 kept; (c) the five as a recorded
+    class of exceptions, by id: a list where a check can decide. Fixtures test/mlir/attach-parse-time.edn (the five sections at
+    the tier's offsets, each with its expected `:parse-time`), read in `mlir error records`' run under their tier ids, not named;
+    the row also checks that each one's `:parse-time` is the fixture's and that the matcher refuses the rejection without it,
+    with its message changed or two lines off. With the judge before 825 (the `:parse-time` clause removed, an overlay) the row
+    fails, the five named `UNRECORDED ERROR`. MLIR's tier whole, local: 9343 sections, 564 error forms checked, "0 not its",
+    status 0 (11:24:26-11:25:14; 815's run: "5 not its", status 1).
+    Both ways: 9343 the same, 564 error forms checked, 0 not its, status 0 (11:41:42-11:46:30).
+  - **825's review and its fixes** (the VM's review, "ready with fixes", no H: M1, L1-L3; fixed on 38236fef7, stage 0, 12:12- UTC):
+    - **M1, the `ocaml hash-bang` row proved the skip there, not right:** its expected text came from `hash-bang-length`, the
+      function under test, and no sample read a `#!` file without `:toplevel`. Now each fixture's lines are a literal
+      (`ocaml-hash-bangs`, one character a byte), which the file must begin with; the row requires, for each script read with
+      `:toplevel`, the held `:hash-bang` those bytes both ways, its forms (`:hash-bang` and `:layout` apart) both ways those of
+      the same text with the lines made empty lines (a copy under .tmp/attach-check/ocaml-hb/, which has nothing to skip), its
+      `:lines` print beginning with the bytes, and the read with the skip removed an error form; and hashbang.ml and
+      hashbang3.ml read as implementations (two new samples, no `:toplevel`; hashbang3.ml's text after its lines a valid
+      implementation) the parser's error form both ways. Under the review's mutations (its overlays ov/ma-md) the row fails
+      under each: ma (print-file without the lines: the print), mb (the skip on every read kind: hashbang3.ml read as an
+      implementation), mc (blanking stops after the first line: held, forms), md (one byte too many blanked: the forms; before,
+      mb and md passed).
+    - **L3:** the held text is compared as bytes (print.ae's `text-bytes`, a byte that is not UTF-8 a byte mark), and
+      hashbang3.ml's second line carries a Latin-1 byte (0xE9): held, printed and its forms as above, both ways.
+    - **L1, MLIR:** a parse-time failure is taken only at its directive's own line (no ±1 slack, which is for a rejection of an
+      operation continued on the next line): mlir-opt -verify-diagnostics takes a diagnostic only at the line its directive
+      names. The row's negatives add the failure one line off either way; with the slack (an overlay) each of the five's checks
+      is false. What follows a parse-time failure in the section is not judged: the read level's later rejection is the
+      record's, whatever it is, and MLIR never reaches it (the review's junk-after probes, by design).
+    - **L2:** doc/ocaml/SPEC.md §9 says that `bin/repr-ocaml read` and `print` have no toplevel mode: a `#!` script is held only
+      through attach's `:toplevel`.
+    Runs (stage 0): `attach check` 292 judged (the two new samples), 0 failed (12:16:01-12:20:17); OCaml's ocaml-read-essential
+    commands rc 0 (own-read --check, 0 rows changed); MLIR's tier whole, local, 564 error forms, 0 not its, status 0
+    (12:17:55-12:18:43); the row under ma, mb, mc and md each FAIL, at the fixes' tip ok; mlir error records ok, with the slack
+    false for each of the five. Nothing re-recorded.
+
+#### Decisions 791 adds (CR10-J1 onwards)
+
+**DECISION CR10-J1: which read of Java is attached.**
+- (a) **repr/java's read without javac on stage 0** (`convert-units-nojavac`, the platform the java.base pack alone): a unit
+  that needs javac throws by reason, as the shipped program's read gives it.
+- (b) The javac-attributed read (`bin/repr-java read`, javac's trees) on javac's tool executable: a build (bin/javac-vendor),
+  not this host's; the main host's, owed.
+- (c) (a) with the platform's 68 modules (REPR_JAVA_PLATFORM): javac's tool makes that platform, so a build too.
+- *Recommended: (a), the main session's call, carried.* Built. Where both exist, their forms are equal on every file compared
+  (the 23 samples, 864 test files); a file only javac reads throws here by reason.
+
+**DECISION CR10-J2: the unit of a Java read.**
+- (a) **A source set: `:root` (javac's source path) and the files read**, a package whole (jdk26u's, one a read, as read-jdk's
+  `--patch-module`) or a test's files: repr/java names per package over the units read, so a file's forms depend on its
+  package's files read with it.
+- (b) One file a request: its names would depend on what else was read before, not on the request.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-J3: the value.**
+- (a) **The files `bin/repr-java read --no-javac` writes, read back, each a `java/file` form** with the literal tokens the forms
+  do not keep (`:radix`) and the Java file (`:origin`); `:print` rebuilds the units and prints them, maps sorted.
+- (b) The units in memory (the converter's maps, its trees): not forms, and not what the reader writes.
+- (c) The text written: no forms to judge.
+- *Recommended: (a).* Built.
+
+**DECISION CR10-J4: the identity of Java's corpora.** (a) **A row of test/core/attach-corpora.edn each** (count, newlines,
+digest), jdk26u's tree at jdk/javac/platform.sha256's commit, its store's stamp naming it, checked before any read, as Rust's
+(CR10-R4); (b) the commit alone: the files read are the tree's, which the commit names only through the stamp. *Recommended:
+(a).* Built for both corpora.
+
+**DECISION CR10-J5: the dialect.** (a) **test/core/dialects.edn's "java-forms" v1** (the Java forms, doc/classes/SPEC.md),
+already there: the value's forms are exactly those; (b) a new entry for the `java/file` wrapper: it is the attach layer's
+envelope, as other crops' file forms are theirs. *Recommended: (a).* No entry added.
+
+**DECISION CR10-J6: tests that name a module the pack lacks.**
+- (a) **Each recorded with its class and evidence** (test/java/attach-pack-only.edn: `:pack` with the modules and packages
+  named; `:reason` with check-nread's recorded reason), its message checked by id, the bound the count; the record retired
+  when the platform's other modules are read.
+- (b) A rule judged at run time (a test naming another module's package passes whatever it throws): a message would go
+  unchecked.
+- (c) Such tests left out of the corpus: the corpus would no longer be check-nread's.
+- *Recommended: (a).* Built (274 rows).
+
+**DECISION CR10-J7: repr/java's memory over many reads.**
+- (a) **Measured and named, the whole runs here in parts, the fix repr/java's** (owed): a change to the reader's tools is not
+  this task's, and clearing its known caches did not help.
+- (b) The server re-attached every N reads: the client's machinery for one reader's defect.
+- *Recommended: (a).* Since review 791's M3, (a) and (b) for the attached side: `corpus` restarts a server between reads
+  (generic, Java's default every 100 reads); the in-process side stays in parts.
+
+**DECISION CR10-J8: Java's key and program.** (a) **crop-sources: repr/java whole (its javac half too, which the read loads
+when it can), attach/java.ae and the pack**; `attach_copy` copies the pack into src/ (`attach_resources`), the program
+embedding it as the stage-0 read finds it; (b) the pack left to the program's environment: a compiled program has none
+(CR10-A30). *Recommended: (a).* Built; the build that proves it is owed. *Corrected by review 791's H1:* (a) said the
+build compiles repr/java from the checkout; it does not, so `attach_copy` carries repr/java's loaded files too.
+
+**DECISION CR10-J9: the platform of a Java read** (review 791's M1).
+- (a) **The pack alone, pinned:** REPR_JAVA_PLATFORM or REPR_JAVA_PACK in the reader's environment refuses its reads and the
+  server's start; the thrown record names the pack (SHA-256, modules) and is refused against another.
+- (b) The platform a request key and part of the key: a second platform's reads are the main host's (javac's tool makes it),
+  and the record would need one per platform.
+- (c) The environment followed, as `bin/repr-java` follows it: the forms change with a variable no key names.
+- *Recommended: (a).* Built.
+
+#### Decisions 792 adds (CR10-JS1 onwards)
+
+**DECISION CR10-JS1: which read of JavaScript is attached.**
+- (a) **bin/repr-js read's: jsi's dump, read and written by arbace.repr.js, the `.ae` text read back**: the crop's own read,
+  unchanged.
+- (b) jsi's front end evaluated on stage 0 (goi over go/arbace/js's forms): no build, but an interpreter of a large front end
+  at the evaluator's rates, and not the reader the crop runs.
+- (c) jsi's front end compiled into a base: a base build, and repr/js is out of every base (arbace.j2g.embed/excluded).
+- *Recommended: (a).* Built.
+
+**DECISION CR10-JS2: where the server finds jsi.**
+- (a) **The checkout's `.tmp/repr-js/jsi/jsi` at the checkout's jsi_key, or a compiled program's own as a resource with its
+  SHA-256 and key, refused otherwise; `attach check` and `attach corpus js` build it first** (the crop's light build, kept by
+  key).
+- (b) Whatever `bin/repr-js build` left, or JSI_EXE: a stale jsi would read the forms of other sources than the key's.
+- (c) jsi beside the program in the store (`.tmp/attach-exe/KEY24/jsi`): `attach build` would carry a second file, and the
+  src/-only stand-in could not find it.
+- *Recommended: (a).* Built; the program's half (the resource extracted at its start) proved by the stand-in on stage 0,
+  its build the main host's.
+
+**DECISION CR10-JS3: the unit and the value of a JavaScript read.** (a) **One file, `{:root :path :goal :full}`, its value
+`{:forms [PROGRAM]}` or `{:error (js/error ...)}`, the program the `.ae` text bin/repr-js read writes, read back; `:print` the
+layer's text when the program has one, else mode `:lines`'**; (b) several files a request: jsi reads one file at a time, and a
+program's forms do not depend on another file. *Recommended: (a).* Built.
+
+**DECISION CR10-JS4: the environment.** (a) **JSI_EXE refused, by name, at each read and at the server's start; jsi run with
+an empty environment**; (b) JSI_EXE followed as bin/repr-js follows it: another executable, which no key names. *Recommended:
+(a).* Built.
+
+**DECISION CR10-JS5: a reader's failure.** (a) **Thrown, `{:class :reader :crash true}`, "attach js: the reader failed: ..."
+(jsi's exit and first stderr line, a dump that does not read or is no program, the deadline)**, apart from a rejection, which is
+jsi's own error form, a value; (b) every failure an error form: a crash would pass as a rejection where a record allows one.
+*Recommended: (a).* Built; `js reader failures` and its mutated control.
+
+**DECISION CR10-JS6: the dialect.** (a) **test/core/dialects.edn's new "js-forms" v1** (JavaScript's forms, TypeScript's among
+them, the `js/` symbols); (b) none: the forms would cross the pipe under no declared dialect. *Recommended: (a).* Added
+(appended, nothing else changed).
+
+**DECISION CR10-JS7: test262, its selection and its records** (as review 792 corrected it, H1, M1, L3).
+- (a) **test262 at its pin, its identity a row of test/core/attach-corpora.edn; each test in its flags' goals as the crop's
+  lister reads them, the out-of-scope tests classed apart as the crop's check classes them, and the fixtures every test
+  reaching them (by the specifiers' paths) is out of scope classed apart by attach's own rule; a fixture read as a module.
+  A test's rejection justified by its own negative in phase parse alone (a resolution negative fails at link, after the
+  parse; a runtime one later); a fixture's by an explicit row of test/js/attach-fixture-rejects.edn (jsi's message, the
+  importer, the import, why its text cannot parse), no importer inferred. Both required: a parse negative read to forms
+  fails (ACCEPTED NEGATIVE), a recorded fixture read to forms fails (PASSES NOW). Any other error form a reader finding, by
+  name.**
+- (b) As 4de7646f6 built it: a test's parse or resolution negative, a fixture's importer's (by its base name, two
+  directories) or a caught SyntaxError of `import()` in an importer's text: seven wrong rejections passed (review 792's
+  probe), and a parse negative read to forms passed silently.
+- (c) A record of jsi's messages, by id, from a run: 8000 and more rows the reader wrote itself, no expectation of the corpus's.
+- (d) Every file in both goals, a rejection in one justified by a read in the other: the reader justifying the reader.
+- *Recommended: (a).* Built. The other corpora of the crop (QuickJS, Bun, TypeScript's cases) not attached (above).
+
+**DECISION CR10-JS8: restarting the JS server.** (a) **Never by default (`recycle-reads` names Java alone): the server's memory
+measured, flat (1208 MiB over 19849 reads, 1229 MiB restarted every 1000)**; (b) every 100 reads, as Java: a start-up for
+nothing. *Recommended: (a).* Built.
+
+
+### 17.12 The attach layer out of the executables (queue 807)
+
+Review 787's M1: `arbace/attach/haskell.ae` was embedded (none of `arbace/j2g/embed.ae`'s `excluded`), and its namespace
+requires repr/haskell, a crop path that `bin/lib/version.bash`'s `arbace_crop_paths` keeps out of every key. The base build's
+`host_compile` (`bin/lib/program.bash`) requires every embedded namespace and c2j compiles every unit loaded, so the next base
+build would have compiled repr/haskell into `aot/` while every key left it out: an executable holding a stale reader while
+its key says it is current (CLAUDE.md, the crops' contract: a crop's "paths out of every key when no executable embeds them").
+
+**The measurement** (no base build: the build's own list, `embedded_nss`, which `host_compile` now calls, each namespace
+required in its order on stage 0 as `host_compile` requires it, `ARBACE_PATH_FIRST`, no compiled loader, no image; the files
+of the namespaces loaded matched against `arbace_crop_paths`; 2026-12-18, d6eabdea5's tree): 239 embedded namespaces, 372
+loaded with them, 145 of them crop paths, every one through the attach layer. Each attach namespace alone, in a fresh
+process (files of `arbace_crop_paths` it loads; KiB of their sources):
+
+| Namespace | Crop-path namespaces | KiB | Patterns |
+|---|---|---|---|
+| `arbace.attach` | 2 | 116 | `arbace/kernel.ae`, `arbace/kernel/*` (the kernel and CR6's encoding) |
+| `arbace.attach.server`, `arbace.attach.check` | 2 each | 116 | the same, through `arbace.attach` |
+| `arbace.attach.c`, `.cpp`, `.llvm`, `.python`, `.scheme` | 0 | 0 | their readers are embedded (repr/c since C9; repr/cpp, repr/llvm, repr/python, repr/scheme since W2) |
+| `arbace.attach.asm` | 10 | 127 | `arbace/repr/asm.ae`, `arbace/repr/asm/*` (9) |
+| `arbace.attach.wasm` | 7 | 246 | `arbace/repr/wasm/*` (6), `arbace/wasm/*` (1, the validator) |
+| `arbace.attach.jvm` | 5 | 99 | `arbace/repr/jvm.ae`, `arbace/repr/jvm/*` (4) |
+| `arbace.attach.mlir` | 101 | 2133 | `arbace/repr/mlir.ae`, `arbace/repr/mlir/*` (98), `arbace/mlir/*` (2) |
+| `arbace.attach.haskell` | 20 | 914 | `arbace/repr/haskell.ae`, `arbace/repr/haskell/*` (19) |
+
+So the finding was wider than Haskell and older than 740: MLIR's reader (the pilot, §17.8) and the kernel (`arbace.attach`
+requires `arbace.kernel` and `arbace.kernel.enc`, and the embedded `arbace.c.repl` required `arbace.attach`) were already in
+the embedded set's load closure; 740 added the assembly's, Wasm's and the JVM's readers, 787 Haskell's.
+
+**DECISION CR10-A28: the attach layer and the crops' readers it loads, embedded or not.**
+- (a) **Not embedded, loaded when used**: `arbace/attach.ae` and `arbace/attach/` (the client, the server, the check, the ten
+  adapters) join `embed.ae`'s `excluded` and `arbace_crop_paths` (and the audit's `crop-rules`, which
+  test/gate/gate-key-crops-test.bash checks alike), as the kernel they load is; `arbace.c.repl` resolves `arbace.attach/read`
+  when a header is read (`requiring-resolve`), not at load, so C's REPL and the run level's `-m arbace.c.repl run-nodes` load
+  no attach layer. The server and the in-process reads already resolve a crop's adapter by name (`crop-verbs`,
+  `local-readers`). The server as a compiled program is its own program keyed by its own sources (§17.9): its `src/` holds a
+  copy of every file of `arbace_crop_paths` the server loads (`attach_copy`: `attach_loads` over `arbace.main`,
+  `arbace.attach`, `arbace.attach.server` and the crop's adapter), each under one of the crop's `crop-sources`, or the
+  program is refused; `crop-sources` gains `server-sources`, the kernel and CR6's encoding with the client, the server and the
+  maker, so an edit to the encoding moves every crop's key (at d6eabdea5 it moved none).
+- (b) Embedded, the crops' paths leaving `arbace_crop_paths`: the attach layer, the kernel and MLIR's, assembly's, Wasm's, the
+  JVM's and Haskell's readers (145 namespaces, about 3.6 MiB of sources) compiled into every executable and hashed by every key,
+  so an edit to any of them rebuilds the executables and reruns the steps on them; the crops' readers would ship ahead of their
+  re-seed windows.
+- *Recommended: (a).* Carried; for the user.
+- *Ruled (the user, 2026-12-18): (a).*
+
+**The control** (`bin/core-kernel attach embedded`, `attach_embedded` in bin/lib/attach/program.bash; the full tier's step
+core-attach-embedded): the embedded namespaces loaded as `host_compile` loads them, status 1 when a file of
+`arbace_crop_paths` is among those they load (or one does not load). At d6eabdea5's tree (17:39:59-17:41:50 UTC, the new check
+over the old sources): FAIL, 145 namespaces, the table's. At this commit's (17:41:54-17:43:19 UTC): PASS, 226 embedded
+namespaces (the 13 of the attach layer out), 214 loaded with them, none a crop path; peak RSS 3.3 GiB. Its negative control:
+the tree with `arbace.c.repl` requiring `arbace.attach` again fails, `arbace.attach`, `arbace.kernel` and
+`arbace.kernel.enc` loaded by the embedded `arbace.c`. Every crop's program directory (`attach program CROP DIR`) made at
+this commit: 5 files copied for C, C++, LLVM, Python and Scheme (the attach layer's three and the kernel's two), 15 for the
+assembly, 12 for Wasm, 10 for the JVM, 106 for MLIR, 25 for Haskell; Haskell's and Wasm's attached evaluated on stage 0 from
+their directories (their copies first on `ARBACE_PATH`), a read the same as in process. A namespace an adapter resolves only
+when a read needs it (`requiring-resolve`: Haskell's errors, MLIR's verifier, ...) is not copied: the compiled program loads
+it from the checkout, evaluated, and the crop's sources, the key, hold it.
+
+**The main host's runs** (each from the checkout; none on the VM, the base build and the programs' builds heavy):
+
+```
+bin/heavy-lock bin/arbace-go --build          # the base: the shipped build's aot/ without the attach layer
+grep -c '"arbace/\(attach\|kernel\|mlir\|wasm\|repr/\(haskell\|mlir\|asm\|wasm\|jvm\)\)[^"]*__init"' target/arbace-go/aot/packages.edn   # 0
+bin/core-kernel attach embedded               # PASS
+for c in c mlir scheme asm wasm llvm jvm cpp python haskell; do
+  bin/core-kernel attach key $c; bin/heavy-lock bin/core-kernel attach build $c; done   # new keys: every crop's moves
+```
+
+The keys before (d6eabdea5) and after are in queue 807's report; every crop's key moves (`server-sources`), so every stored
+program of `.tmp/attach-exe` is rebuilt at its new key, and the base's aot key and gate_key move once (the attach layer
+leaves them).
 
 ## 18. The managed dialect (CR7)
 

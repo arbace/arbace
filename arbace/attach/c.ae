@@ -4,10 +4,13 @@
   :read is arbace.repr.c/read-c under the request's configuration: the host's (test/c/host) with the file's options, or
   musl's own (:musl, arbace.c.musl/config), and repr/c's dynamic settings (:include-inside, :reentry, :asm-units) bound as the
   request says, an absent one false (their defaults: the request names every setting its read needs, so that the server's value
-  never depends on a binding of the client's); :print is arbace.repr.c/print-c."
+  never depends on a binding of the client's), and the parse's nesting bound (:max-nest, arbace.repr.c.parse/*max-nest*; queue
+  815's item 31: absent, its default; the round trip's torture lists pass 20,000, as bin/lib/repr-c/roundtrip exports
+  REPR_C_MAX_NEST); :print is arbace.repr.c/print-c."
   (:require [arbace.repr.c :as rc]
             [arbace.repr.c.host :as host]
             [arbace.repr.c.convert]
+            [arbace.repr.c.parse]
             [arbace.repr.c.pp]))
 
 (set! *warn-on-reflection* true)
@@ -17,16 +20,21 @@
 (def ^:private host* (delay (host/load-host (str (root) "/test/c/host"))))
 
 (defn read-local
-  "repr/c's read of {:path :base :opts :std :full :musl :include-inside :reentry :asm-units}: read-c's map ({:ns :file-form
-  :forms :units}, {:error [...]}, {:refused C :message M})."
-  [{:keys [path base opts std full musl include-inside reentry asm-units]}]
+  "repr/c's read of {:path :base :opts :std :full :musl :include-inside :reentry :asm-units :max-nest}: read-c's map ({:ns
+  :file-form :forms :units}, {:error [...]}, {:refused C :message M}); a :max-nest that is not an integer from 1 to 1,000,000
+  refused before the read, {:class :request}."
+  [{:keys [path base opts std full musl include-inside reentry asm-units max-nest] :as req}]
+  (when (and (contains? req :max-nest) (not (and (integer? max-nest) (<= 1 (long max-nest) 1000000))))
+    (throw (ex-info (str "attach c: :max-nest is the parse's nesting bound, an integer from 1 to 1000000, not " (pr-str max-nest))
+                    {:class :request})))
   (let [h @host*
         [fc cfg] (if musl
                    ((requiring-resolve 'arbace.c.musl/config) h (root))
                    (let [fc (host/file-config (vec opts) (or std "gnu23"))] [fc (host/config h fc (or base "."))]))]
     (binding [arbace.repr.c.convert/*include-inside* (boolean include-inside)
               arbace.repr.c.pp/*reentry* (boolean reentry)
-              rc/*asm-units* (boolean asm-units)]
+              rc/*asm-units* (boolean asm-units)
+              arbace.repr.c.parse/*max-nest* (if max-nest (long max-nest) arbace.repr.c.parse/*max-nest*)]
       (rc/read-c cfg fc path (boolean full)))))
 
 (defn print-local "repr/c's print of {:file-form :forms}: the unit's C text." ^String [{:keys [file-form forms]}]

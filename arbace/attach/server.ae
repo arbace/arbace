@@ -2,7 +2,7 @@
   "CR10's server (doc/core/SPEC.md §17): `-m arbace.attach.server CROP` writes its hello on the standard output, then answers
   each request frame of its standard input with one reply frame, until the input ends. The crop's verbs are its namespace's
   (arbace.attach.c, arbace.attach.mlir, arbace.attach.scheme, arbace.attach.asm, arbace.attach.wasm, arbace.attach.llvm, arbace.attach.jvm,
-  arbace.attach.cpp: `verbs`, a map from verb to function of the request's map);
+  arbace.attach.cpp, arbace.attach.python, arbace.attach.haskell, arbace.attach.ocaml, arbace.attach.go, arbace.attach.rust: `verbs`, a map from verb to function of the request's map);
   :ping is every crop's; the controls (:sleep, :truncate, :garble, :exit, :sorted) only with ARBACE_ATTACH_CONTROLS=1 (CR10-A7); :garble
   with :of REQUEST garbles the reply to a request of the crop's own (a corrupted frame of its forms, queue 740). Nothing but frames is
   written to the standard output: the crop's own printing goes to the standard error."
@@ -11,7 +11,9 @@
 
 (set! *warn-on-reflection* true)
 
-(def crop-verbs {:c 'arbace.attach.c/verbs :mlir 'arbace.attach.mlir/verbs :scheme 'arbace.attach.scheme/verbs :asm 'arbace.attach.asm/verbs :wasm 'arbace.attach.wasm/verbs :llvm 'arbace.attach.llvm/verbs :jvm 'arbace.attach.jvm/verbs :cpp 'arbace.attach.cpp/verbs})
+(def crop-verbs {:c 'arbace.attach.c/verbs :mlir 'arbace.attach.mlir/verbs :scheme 'arbace.attach.scheme/verbs :asm 'arbace.attach.asm/verbs :wasm 'arbace.attach.wasm/verbs :llvm 'arbace.attach.llvm/verbs :jvm 'arbace.attach.jvm/verbs :cpp 'arbace.attach.cpp/verbs :python 'arbace.attach.python/verbs
+                 :haskell 'arbace.attach.haskell/verbs :ocaml 'arbace.attach.ocaml/verbs :go 'arbace.attach.go/verbs :rust 'arbace.attach.rust/verbs
+                 :java 'arbace.attach.java/verbs :js 'arbace.attach.js/verbs})
 
 (defn- controls? [] (= "1" (System/getenv "ARBACE_ATTACH_CONTROLS")))
 
@@ -42,12 +44,22 @@
   (let [root (at/root)
         reg (enc/registry root)
         verbs @(requiring-resolve (crop-verbs crop))
+        ;; a crop's check before its hello (its verbs' :start, Java's platform pinned, CR10-J9): a refusal ends the server, its
+        ;; message on stderr, which the client's start failure carries
+        _ (when-let [s (:start (meta verbs))] (s))
         msg (fn [kind head v] (at/encode-message reg crop kind head v))
-        ;; CR10-A10 (a): a compiled program sends its build's key (:key-from :build), any other server the checkout's; the
-        ;; stale program's control forges a build key (ARBACE_ATTACH_FORGE_BUILD_KEY, under the controls)
-        bkey (or (when (controls?) (System/getenv "ARBACE_ATTACH_FORGE_BUILD_KEY")) @at/build-key)
-        hello {:protocol at/protocol :crop crop :verbs (vec (sort (keys verbs))) :pid (.pid (java.lang.ProcessHandle/current))
-               :root root :key (or bkey (at/source-key crop root)) :key-from (if bkey :build :checkout)}
+        ;; CR10-A10 (a): a compiled program sends its build's key (:key-from :build), any other server the checkout's sources'
+        ;; key; the stale program's control forges a build key (ARBACE_ATTACH_FORGE_BUILD_KEY, under the controls). CR10-A29: a
+        ;; program's key names its base and :base is the base it was built on, embedded (build-base), never computed here (review
+        ;; 813, H1); a forged build key keeps it unless ARBACE_ATTACH_FORGE_BUILD_BASE forges one too (empty: none, as a program
+        ;; built before CR10-A29). Any other server sends no :base
+        fkey (when (controls?) (System/getenv "ARBACE_ATTACH_FORGE_BUILD_KEY"))
+        fbase (when fkey (System/getenv "ARBACE_ATTACH_FORGE_BUILD_BASE"))
+        bkey (or fkey @at/build-key)
+        base (cond (some? fbase) (when-not (= "" fbase) fbase) bkey @at/build-base :else nil)
+        hello (cond-> {:protocol at/protocol :crop crop :verbs (vec (sort (keys verbs))) :pid (.pid (java.lang.ProcessHandle/current))
+                       :root root :key (or bkey (at/source-key crop root)) :key-from (if bkey :build :checkout)}
+                base (assoc :base base))
         ;; the stale server's control: another key, as a server whose checkout's reader sources changed (CR10-A9)
         hello (if (and (controls?) (System/getenv "ARBACE_ATTACH_FORGE_KEY")) (assoc hello :key (System/getenv "ARBACE_ATTACH_FORGE_KEY") :key-from :checkout) hello)
         hello (if-let [v (System/getenv "ARBACE_ATTACH_FORGE_VERSION")]

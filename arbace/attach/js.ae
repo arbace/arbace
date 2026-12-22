@@ -1,0 +1,246 @@
+(ns arbace.attach.js
+  "CR10's JavaScript reader (doc/core/SPEC.md §17.11, queue 792): repr/js's read as bin/repr-js read runs it, jsi's front end
+  (go/arbace/js, ECMA-262's lexer, parser and early errors; `jsi dump`) on the file, its dump read by arbace.repr.js and written
+  as the .ae text bin/repr-js read writes (arbace.repr.js/ae-text), that text read back; and repr/js's printer (arbace.repr.js's
+  :full print and arbace.repr.js.print's :lines), as the attached server's verbs, and `read-local`, the same function in process
+  (CR10-JS1). jsi is an executable of its own (bin/repr-js build, the crop's light build: its Go forms built by Go's toolchain,
+  not into Arbace's executable), so the read needs it beside stage 0 (CR10-JS2): the checkout's .tmp/repr-js/jsi/jsi at its
+  key (bin/lib/repr-js/build.bash's jsi_key of the checkout, which its key file must name), or the one a compiled program
+  carries (the resources arbace/attach/js/jsi and jsi.edn, {:key :sha256}: extracted once a server, its bytes checked against
+  :sha256; on a checkout, :key against the checkout's key too). None of them, or one at another key, refuses the read and the
+  server's start, by name; JSI_EXE (which bin/repr-js read honours) in the environment refuses them too, since it would choose
+  another executable (CR10-JS4). jsi runs with an empty environment.
+
+  :read is one file {:root :path :goal :full} (CR10-JS3): `:path` the file's name relative to `:root` (an absolute directory),
+  `:goal` the goal it is read in, :script (default), :strict, :module, :ts or :dts (bin/repr-js read's --strict, --module, --ts
+  and --dts), `:full` mode :full (read --full: the positions and the layer, every token's text, in the metadata). Its value
+  {:forms [PROGRAM]}, the js/Program form of the .ae text read back, or {:error (js/error CONSTRUCTOR MESSAGE :pos [START
+  END])} when jsi rejects the file (the dump's own error form: a SyntaxError of ECMA-262's grammar or an early error, a
+  TypeScript code). A read that fails otherwise throws, {:class :reader :crash true}, \"attach js: the reader failed: ...\" (jsi's
+  exit and its first line on stderr, a dump that does not read, jsi past its deadline): never a value (CR10-JS5). Refused before
+  any read ({:class :request}): a key :read does not take; :full not a boolean; a :goal not one of the five; a :root not an
+  absolute path of a directory; a :path not a string, empty, absolute, with a first segment .., not a file under :root, or one
+  whose real path leads out of :root (a link). :print {:forms [PROGRAM]} is the program's text: mode :full's layer printed
+  (the original, byte for byte) when the program has one, else mode :lines' layout (bin/repr-js print and print --full)."
+  (:require [arbace.repr.js :as js]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [^String msg] (throw (ex-info (str "attach js: " msg) {:class :request})))
+
+(defn- crash [^String msg & [data]] (throw (ex-info (str "attach js: the reader failed: " msg) (merge {:class :reader :crash true} data))))
+
+(def request-keys "The keys a :read takes; any other is refused (as queue 790's review, L1)." #{:root :path :goal :full})
+
+(def goals
+  "The goals a :read takes, each jsi dump's option (bin/repr-js read's)."
+  {:script nil :strict "--strict" :module "--module" :ts "--ts" :dts "--dts"})
+
+(def env-vars
+  "The environment variables that would choose another reader: JSI_EXE (bin/lib/repr-js/build.bash's jsi_exe, another jsi)."
+  ["JSI_EXE"])
+
+(defn check-env!
+  "The reader pinned (CR10-JS4): any of env-vars set refuses, by name, the read in process and the server's start."
+  []
+  (when-let [set-vars (seq (for [v env-vars :let [x (System/getenv v)] :when (seq x)] (str v "=" x)))]
+    (throw (ex-info (str "attach js: the reader is jsi at its key (CR10-JS4); " (str/join " " set-vars)
+                         " in the environment would choose another: refused")
+                    {:class :request :env (vec set-vars)})))
+  nil)
+
+(defn request
+  "A read's file and options: {:file ABS :goal G :full F}; refused before any read."
+  [{:keys [root path goal full] :as args}]
+  (when-let [k (first (remove request-keys (keys args)))]
+    (refuse (str "a :read takes " (str/join " " (sort request-keys)) ", not " (pr-str k))))
+  (when-not (or (nil? full) (boolean? full)) (refuse (str ":full is true or false, not " (pr-str full))))
+  (when-not (contains? goals (or goal :script))
+    (refuse (str ":goal is one of " (str/join ", " (map pr-str (keys goals))) ", not " (pr-str goal))))
+  (when-not (and (string? root) (seq root)) (refuse ":root names the directory :path is under, a string"))
+  (when-not (.isAbsolute (java.io.File. ^String root)) (refuse (str ":root " (pr-str root) " is not an absolute path")))
+  (let [r (.getAbsoluteFile (java.io.File. ^String root))]
+    (when-not (.isDirectory r) (refuse (str ":root " root " is not a directory")))
+    (when-not (and (string? path) (seq path)) (refuse ":path names the file read, a string relative to :root"))
+    (let [rp (.normalize (.toPath (java.io.File. ^String path)))
+          f (.getAbsoluteFile (java.io.File. r ^String path))]
+      (when (or (.isAbsolute rp) (zero? (.getNameCount rp)) (= ".." (str (.getName rp 0))) (= "" (str rp)))
+        (refuse (str ":path " path " is not under :root " root)))
+      (when-not (.isFile f) (refuse (str ":path " path " is not a file under :root " root)))
+      (when-not (.startsWith (.toRealPath (.toPath f) (make-array java.nio.file.LinkOption 0))
+                             (.toRealPath (.toPath r) (make-array java.nio.file.LinkOption 0)))
+        (refuse (str ":path " path " leads out of :root " root " (a link)")))
+      {:file (.getPath (java.io.File. r (str rp))) :goal (or goal :script) :full (true? full)})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; jsi (CR10-JS2)
+
+(def program-resource "A compiled program's jsi, a resource (bin/lib/attach/program.bash's attach_built)." "arbace/attach/js/jsi")
+(def program-record "Its record, {:key JSI-KEY :sha256 SHA-256}." "arbace/attach/js/jsi.edn")
+
+(defn- root ^String [] (or (System/getenv "ARBACE_ROOT") (System/getProperty "user.dir")))
+
+(defn- sha256-bytes ^String [^bytes b]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest md b)))))
+
+(defn- read-resource ^bytes [^String name]
+  (when-let [in (.getResourceAsStream (arbace.lang.RT/baseLoader) name)]
+    (with-open [in in] (.readAllBytes in))))
+
+(defn jsi-key
+  "The checkout's jsi key, bin/lib/repr-js/build.bash's jsi_key (its Go forms' and Go's VERSION's SHA-256), as bin/repr-js build
+  keys its executable; it throws when it is not computed."
+  ^String [^String root]
+  (let [cmd (str "root=" (pr-str root) "; . \"$root/bin/lib/repr-js/corpora.bash\" && . \"$root/bin/lib/repr-js/build.bash\" && jsi_key")
+        ^java.util.List argv ["bash" "-c" cmd]
+        p (.start (doto (ProcessBuilder. argv) (.redirectErrorStream true)))
+        out (String. (.readAllBytes (.getInputStream p)) "UTF-8")
+        st (.waitFor p)
+        k (last (str/split-lines out))]
+    (if (and (zero? st) k (re-matches #"[0-9a-f]{64}" k))
+      k
+      (throw (ex-info (str "attach js: jsi's key is not computed at " root " (bin/lib/repr-js/build.bash's jsi_key: exit " st ", "
+                           (pr-str (str/trim out)) ")")
+                      {:class :request})))))
+
+(defn- delete-tree [^java.io.File f]
+  (when (.isDirectory f) (doseq [c (.listFiles f)] (delete-tree c)))
+  (.delete f))
+
+(defn- clean-stale!
+  "Removes the jsi copies of servers no longer running (attach-js-PID-..., PID not alive), as arbace.attach.java's; run once,
+  when the namespace loads."
+  []
+  (try
+    (doseq [^java.io.File x (or (.listFiles (java.io.File. (System/getProperty "java.io.tmpdir"))) [])
+            :let [m (re-matches #"attach-js-(\d+)-.*" (.getName x))]
+            :when (and m (.isDirectory x) (not (.isPresent (java.lang.ProcessHandle/of (Long/parseLong (second m))))))]
+      (delete-tree x))
+    (catch Throwable _ nil)))
+
+(clean-stale!)
+
+(defn- extract!
+  "jsi's bytes B (a program's, its record REC; the checkout's, nil) written into a directory of this process's, executable; its
+  path."
+  ^String [^bytes b rec]
+  (let [d (.toFile (java.nio.file.Files/createTempDirectory (str "attach-js-" (.pid (java.lang.ProcessHandle/current)) "-jsi-")
+                                                           (make-array java.nio.file.attribute.FileAttribute 0)))
+        f (java.io.File. d "jsi")]
+    (with-open [o (java.io.FileOutputStream. f)] (.write o b))
+    (.setExecutable f true false)
+    (.getPath f)))
+
+(def ^:private located (atom nil))
+
+(defn locate
+  "jsi's executable for this process, found once (CR10-JS2): {:exe PATH :key KEY :sha256 S :from :program|:checkout}. A compiled
+  program's (the resource, its bytes its record's :sha256; not in a program, its :key the checkout's key too), else the
+  checkout's .tmp/repr-js/jsi/jsi whose key file names the checkout's key before and after its bytes are read; else refused, by
+  name. Either is copied into a directory of this process's own (extract!) and run from there, :sha256 its bytes' (review 792,
+  L2)."
+  []
+  (or @located
+      (let [r (root)
+            rec-bytes (read-resource program-record)
+            v (if rec-bytes
+                (let [rec (read-string (String. ^bytes rec-bytes "UTF-8"))
+                      ^bytes b (or (read-resource program-resource)
+                                   (refuse (str "the program's jsi record " program-record " has no executable " program-resource)))
+                      s (sha256-bytes b)]
+                  (when-not (= s (:sha256 rec))
+                    (refuse (str "the program's jsi (" program-resource ") has SHA-256 " s ", not its record's " (:sha256 rec))))
+                  (when-not @@(requiring-resolve 'arbace.attach/build-key)
+                    (let [k (jsi-key r)]
+                      (when-not (= k (:key rec))
+                        (refuse (str "the jsi on the path (" program-resource ") is at key " (:key rec) ", the checkout's jsi key is " k)))))
+                  {:exe (extract! b rec) :key (:key rec) :sha256 s :from :program})
+                (let [k (jsi-key r)
+                      d (java.io.File. r ".tmp/repr-js/jsi")
+                      exe (java.io.File. d "jsi")
+                      kf (java.io.File. d "key")
+                      have (when (.isFile kf) (str/trim (slurp kf)))]
+                  (cond (not (.canExecute exe)) (refuse (str "no jsi at " (.getPath exe) " (bin/repr-js build)"))
+                        (not= k have) (refuse (str "the jsi at " (.getPath exe) " is at key " (or have "none") ", the checkout's jsi key is " k " (bin/repr-js build)"))
+                        ;; (review 792, L2) the checkout's jsi copied into this process's own directory, as a program's, and
+                        ;; hashed there: a rebuild (jsi_build's mv -f) under a running server no longer switches its binary;
+                        ;; the key file read again after the copy, so the bytes copied are the key's
+                        :else (let [^bytes b (java.nio.file.Files/readAllBytes (.toPath exe))
+                                    again (when (.isFile kf) (str/trim (slurp kf)))]
+                                (when-not (= k again)
+                                  (refuse (str "the jsi at " (.getPath exe) " changed while copied (its key file " (or again "gone") ", was " k ")")))
+                                {:exe (extract! b nil) :key k :sha256 (sha256-bytes b) :from :checkout}))))]
+        (reset! located v))))
+
+(defn start!
+  "The server's check before its hello (the verbs' :start): the environment (check-env!) and jsi found (locate)."
+  []
+  (check-env!)
+  (locate)
+  nil)
+
+(def deadline-ms "How long one jsi dump may run before it is killed (the read then fails as the reader's)." 300000)
+
+(defn- run-jsi
+  "jsi dump of the file in the goal: [EXIT STDOUT FIRST-STDERR-LINE]."
+  [{:keys [file goal full]}]
+  (let [exe (:exe (locate))
+        cmd (vec (concat [exe "dump"] (when-let [o (goals goal)] [o]) (when-not full ["--lines"]) [file]))
+        pb (ProcessBuilder. ^java.util.List cmd)
+        _ (.clear (.environment pb))
+        _ (.redirectInput pb (java.io.File. "/dev/null"))
+        err (java.io.File/createTempFile "attach-js-err-" ".txt")
+        _ (.redirectError pb err)
+        p (.start pb)
+        ;; stdout read on a daemon thread of its own (no agent pool, which would keep a process alive past its end), so that
+        ;; the deadline holds while jsi writes
+        res (object-array 1)
+        t (doto (Thread. (fn [] (aset res 0 (try (.readAllBytes (.getInputStream p)) (catch Throwable x x))))) (.setDaemon true) (.start))]
+    (try
+      (if (.waitFor p deadline-ms java.util.concurrent.TimeUnit/MILLISECONDS)
+        (let [_ (.join t)
+              b (aget res 0)
+              _ (when (instance? Throwable b) (crash (str "jsi's output not read: " (.getMessage ^Throwable b))))
+              o (String. ^bytes b "UTF-8")
+              e (first (remove str/blank? (str/split-lines (slurp err))))]
+          [(.exitValue p) o e])
+        (do (.destroyForcibly p) (.waitFor p)
+            (crash (str "jsi ran past " deadline-ms " ms"))))
+      (finally (.delete err)))))
+
+(defn read-local
+  "repr/js's read of {:root :path :goal :full}: {:forms [PROGRAM]} or {:error (js/error ...)}; with :full, :misread too when the
+  crop's round-trip checks fail (review 792, L1: the corpus counts it apart, never the same)."
+  [args]
+  (check-env!)
+  (let [{:keys [full] :as req} (request args)
+        [st out e] (run-jsi req)
+        _ (when-not (zero? (long st)) (crash (str "jsi exit " st (when e (str ": " e)))))
+        f (try (js/read-dump out) (catch Throwable x (crash (str "the dump does not read: " (or (.getMessage x) x)))))]
+    (cond (js/error? f) {:error f}
+          (and (seq? f) (= 'js/Program (first f)))
+          (let [t (js/ae-text f full)
+                back (try (js/read-ae t) (catch Throwable x (crash (str "the .ae text does not read back: " (or (.getMessage x) x)))))
+                ;; (review 792, L1) mode :full's checks, the crop's own (round-trip-checks): the layer woven, its text the
+                ;; file's byte for byte, the .ae text read back the same forms with their metadata; a failure a :misread
+                why (when full
+                      (or (when-let [w (js/weave f)] ["weave" w])
+                          (when (not= (js/full-text f) (js/slurp-text (:file req))) ["full" "the :full print differs from the original"])
+                          (when-not (js/same-meta? back f) ["ae" "the .ae text does not read back to the same forms"])))]
+            (cond-> {:forms [back]} why (assoc :misread (str (first why) ": " (second why)))))
+          :else (crash (str "the dump is not a program: " (let [s (pr-str f)] (subs s 0 (min 200 (count s)))))))))
+
+(defn print-local
+  "repr/js's print of {:forms [PROGRAM]}: mode :full's (the layer's texts, the original) when the program has a layer, else mode
+  :lines' (arbace.repr.js.print)."
+  [{:keys [forms]}]
+  (let [[p & more] forms]
+    (when (or more (not (and (seq? p) (= 'js/Program (first p)))))
+      (throw (ex-info "attach js: :print takes {:forms [PROGRAM]}, one js/Program" {:class :request})))
+    (if (js/tokens p) (js/full-text p) (js/lines-text p))))
+
+(def verbs
+  "The server's verbs; :start in the metadata, run by the server before its hello (the environment and jsi, CR10-JS2, CR10-JS4)."
+  (with-meta {:read read-local :print print-local} {:start start!}))
