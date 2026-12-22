@@ -1,0 +1,190 @@
+(ns arbace.kernel.managedc.ocaml
+  "The managed dialect's compiler for OCaml: the interface's test (doc/core/SPEC.md §32.6), a :direct target over oi's machine
+  (go/arbace/oi). A closure is a native closure of oi over a Go function, a cell a Go variable, a try oi's RunTry; an operation on
+  OCaml's representation is oi's own primitive by its name (Program.PrimOp), as go/arbace/coreocaml takes it. An effect's capture is
+  the one-shot route's: refused, by name.
+
+    emit ROOT CORE SRC PATH   CORE's unit.ocaml as the package PATH (arbace/X/Y) under SRC/go/: Init runs it on a program and a thread"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.kernel.managedc :as mc]
+            [arbace.kernel.managedc.emit :as em :refer [decl! memo! refuse tagged]]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private value 'oi/Value)
+(def ^:private th (tagged 'th '(* oi/Thread)))
+(defn- values-of [es] (list* 'lit (list 'slice value) es))
+
+(defn- leaf "oi's primitive NM over the expressions ES." [nm es]
+  (list (memo! [:prim nm (count es)] "p" 'oi/Op (list '.PrimOp 'prog 'unitName nm (count es)) true) 'th (values-of es)))
+
+(defn- helper "The package's function of name NM, FORM its declaration, declared once." [nm form]
+  (when-not (get-in @em/*u* [:memo [:helper nm]])
+    (swap! em/*u* assoc-in [:memo [:helper nm]] nm)
+    (decl! form))
+  nm)
+
+(defn- const [at]
+  (if (contains? at :datum)
+    (memo! [:datum (:datum at)] "k" value
+           (list (helper 'datum '(go/func datum "datum is a structured constant from its text.\n" ^{:tag oi/Value} [^string s]
+                                   (let [(values xs err) (oi/ReadForms (conv (slice byte) s))]
+                                     (when (!= err nil) (panic err))
+                                     (return (oi/Constant (aget xs 0))))))
+                 (k/pr-data (:datum at))))
+    (memo! [:int (:value at)] "k" value (list 'oi/BoxInt (or (:value at) (refuse "a core.const of no :value or :datum"))))))
+
+(defn- int-op [op a b]
+  (let [x (list 'oi/AsInt a) y (list 'oi/AsInt b) wrap (fn [e] (list 'oi/BoxInt (list 'oi/Int e)))]
+    (case op
+      :add (wrap (list '+ x y)) :sub (wrap (list '- x y)) :mul (wrap (list '* x y))
+      :and (list 'oi/BoxInt (list 'bit-and x y)) :or (list 'oi/BoxInt (list 'bit-or x y)) :xor (list 'oi/BoxInt (list 'bit-xor x y))
+      nil)))
+
+(def ^:private box-names '{:int32 "Int32" :int64 "Int64" :nativeint "Nativeint"})
+(def ^:private box-ops {:add "add" :sub "sub" :mul "mul" :and "and" :or "or" :xor "xor" :shl "lsl" :ushr "lsr" :shr "asr" :neg "neg"})
+(def ^:private int-prims {:shl "lsl" :ushr "lsr" :shr "asr" :neg "~"})
+(def ^:private cmp-names {:lt "<" :le "<=" :gt ">" :ge ">=" :eq "==" :ne "!="})
+(def ^:private float-names {:add "+." :sub "-." :mul "*." :div "/." :neg "~." :abs "abs."})
+
+(defn- box-of "The module of the boxed integer operation O works on: its first operand's box." [o]
+  (or (box-names (:unbox (first (:operand-attrs o)))) (refuse "no rule for " (:nm o) " on an operand of no known box")))
+
+(defn- index-raise! "An index's :raise is Invalid_argument's, as the helpers raise it." [o]
+  (when-not (or (:unsafe (:attrs o)) (= ["ocaml" "Invalid_argument" "index out of bounds"] (:raise (:attrs o))))
+    (refuse "no rule for " (:nm o) " of the :raise " (k/pr-data (:raise (:attrs o)))))
+  (boolean (:unsafe (:attrs o))))
+
+(defn- own
+  "Operation O of OCaml's own representation over ES: [FORM CLASS], or nil."
+  [{:keys [op attrs] :as o} es]
+  (let [[a b c] es at attrs call (fn [e] [e :call]) i63? (= 'i63 (:ty at))]
+    (case op
+      ;; a box on oi's machine is the value itself (CR11-8)
+      obj.box [a :pure]
+      num.int (cond (and i63? (:imm at)) [(list 'oi/BoxInt (list 'oi/Int (list '+ (list 'oi/AsInt a) (:imm at)))) :pure]
+                    (contains? #{:div :rem} (:op at))
+                    (do (when-not (= ["ocaml" "Division_by_zero"] (:raise at)) (refuse "no rule for " (:nm o) " of the :raise " (k/pr-data (:raise at))))
+                        ;; oi's own raise it on a divisor 0
+                        (call (leaf (if i63? ({:div "/" :rem "mod"} (:op at)) (str (box-of o) "." ({:div "div" :rem "mod"} (:op at)))) es)))
+                    i63? [(or (int-op (:op at) a b) (leaf (or (int-prims (:op at)) (refuse "no rule for " (:nm o) " :op " (:op at))) es)) :pure]
+                    :else [(leaf (str (box-of o) "." (or (box-ops (:op at)) (refuse "no rule for " (:nm o) " :op " (:op at)))) es) :pure])
+      num.cmp (let [s (cmp-names (:op at))]
+                (cond i63? [(list 'oi/Bool (list (symbol s) (list 'oi/AsInt a) (list 'oi/AsInt b))) :pure]
+                      (= 'f64 (:ty at)) [(leaf (str s ".") es) :pure]
+                      :else [(leaf (str (box-of o) "." s) es) :pure]))
+      num.float [(leaf (or (float-names (:op at)) (refuse "no rule for " (:nm o) " :op " (:op at))) es) :pure]
+      num.conv (if (and (= 'i63 (:from at)) (= 'f64 (:ty at))) [(leaf "float_of_int" es) :pure] (refuse "no rule for " (:nm o) " but of i63 to f64"))
+      obj.new [(leaf (str (if (contains? at :mutable) "makemutable " "makeblock ") (:tag at)) es) :alloc]
+      obj.field (call (leaf (str "field_imm " (:field at)) es))
+      obj.get (call (leaf (cond (:computed at) "field_computed" (:float at) (str "floatfield " (:field at)) (:imm at) (str "field_int " (:field at))
+                                :else (str "field_mut " (:field at))) es))
+      obj.set (call (leaf (if (:float at)
+                            (str "setfloatfield " (:field at))
+                            (str "setfield_" (name (:value at)) (when (:init at) (str "(" (:init at) ")"))
+                                 (if (:computed at) "_computed" (str " " (:field at))))) es))
+      obj.tag [(list 'oi/BoxInt (list 'oi/Tag a)) :pure]
+      obj.is (if (:immediate at)
+               [(list (helper 'isInt '(go/func isInt "isInt is whether v is an immediate.\n" ^{:tag oi/Value} [^{:tag oi/Value} v]
+                                        (let [(values _ ok) (assert int v)] (return (oi/Bool ok))))) a) :pure]
+               (refuse "no rule for " (:nm o) " but :immediate"))
+      obj.eq [(list 'oi/Bool (list (if (:not at) '== '!=) (list 'oi/PhysEqual a b) 'false)) :pure]
+      obj.array-len [(list 'oi/BoxInt (list 'oi/ArrayLength a)) :pure]
+      obj.array-get (call (if (index-raise! o)
+                            (list 'oi/ArrayGet a (list 'oi/AsInt b))
+                            (list (helper 'arrayGet '(go/func arrayGet "arrayGet is a.(i), its index checked.\n" ^{:tag oi/Value} [^{:tag oi/Value} a ^int i]
+                                                       (when (or (< i 0) (>= i (oi/ArrayLength a))) (oi/InvalidArg "index out of bounds"))
+                                                       (return (oi/ArrayGet a i)))) a (list 'oi/AsInt b))))
+      obj.array-set (call (list (helper 'arraySet '(go/func arraySet "arraySet is a.(i) <- v, its index checked unless unsafe.\n"
+                                                     ^{:tag oi/Value} [^{:tag oi/Value} a ^int i ^{:tag oi/Value} v ^bool unsafe]
+                                                     (when (and (not unsafe) (or (< i 0) (>= i (oi/ArrayLength a)))) (oi/InvalidArg "index out of bounds"))
+                                                     (oi/ArraySet a i v)
+                                                     (return oi/Unit)))
+                                a (list 'oi/AsInt b) c (index-raise! o)))
+      obj.send (call (list (helper 'send '(go/func send "send is a method of o applied to it and the arguments: by its index in the class's table, or its label's hash.\n"
+                                            ^{:tag oi/Value} [^{:tag (* oi/Thread)} th ^bool self ^{:tag oi/Value} o ^{:tag oi/Value} m & ^{:tag (slice oi/Value)} as]
+                                            (let [f (oi/Tuple)]
+                                              (if self
+                                                (set! f (aget (.-F (oi/AsBlock (aget (.-F (oi/AsBlock o)) 0))) (oi/AsInt m)))
+                                                (set! f (oi/GetPublicMethod o (oi/AsInt m))))
+                                              (return (.ApplyN th f (append (lit (slice oi/Value) o) (spread as)))))))
+                           'th (= :self (:kind at)) a b))
+      unit.global-get (call (list (memo! [:global (:name at)] "g" 'oi/Node (list '.GlobalGet 'prog (list 'oi/GlobalName (:name at))) true) 'nil))
+      unit.global-set (call (list (helper 'globalSet '(go/func globalSet "globalSet sets the unit's module block.\n"
+                                                        ^{:tag oi/Value} [^string n ^{:tag oi/Value} v]
+                                                        ((.GlobalSet prog (oi/GlobalName n)) v)
+                                                        (return oi/Unit))) (:name at) a))
+      nil)))
+
+(def ^:private effects "The primitives that suspend or resume a fiber: control, no leaf." #{"runstack" "resume" "reperform" "perform"})
+
+(def target
+  {:name "ocaml"
+   :strategy :direct
+   :rt '{undef oi/Unit}
+   :value value :env value
+   :ret (fn [e] [(list 'return e)])
+   :truth (fn [kind e] (when-not (contains? #{:ocaml nil} kind) (refuse "no rule for the truth " (pr-str kind))) (list 'oi/Truth e))
+   :const const
+   :fn-ref (fn [at] (refuse "no rule for the primitive " (k/pr-data (:prim at)) " as a value"))
+   :lazy-ref? (constantly true)
+   :prim (fn [{[_ nm] :prim} es _] (when (effects nm) (refuse "no rule for the effects' primitive " nm " under :direct: the one-shot route")) (leaf nm es))
+   :clause (fn [b _ body] (decl! (list* 'go/func b [th] :results [value] body)))
+   :call (fn [f as] (list '.CallExact 'th f (values-of as)))
+   :own own :void 'oi/Unit
+   :go-closure (fn [n body] (list 'oi/NativeFn (max 1 (long n)) (list* 'fn [th (tagged 'args (list 'slice value))] :results [value] body)))
+   :poll '(.Tick th)
+   :counter (fn [e] (list 'oi/AsInt e)) :counted (fn [i] (list 'oi/BoxInt i))
+   :switch (fn [at v sides]
+             (let [no-case ['(panic "scf.switch: no case")]
+                   cases (fn [e ks ss other] (list* 'switch e (concat (map (fn [k s] (list* 'case k s)) ks ss) [(list* 'default other)])))
+                   nc (count (:consts at)) nb (count (:blocks at)) ns (count (:cases at))
+                   other (fn [n] (if (:default at) (nth sides n) no-case))]
+               (case (:on at)
+                 :string (cases (list 'oi/GoString v) (map vec (:cases at)) (take ns sides) (other ns))
+                 :ocaml (list 'if ['(values i ok) (list 'assert 'int v)] 'ok
+                              (cases 'i (map vector (:consts at)) (take nc sides) (other (+ nc nb)))
+                              (cases (list 'oi/Tag v) (map vector (:blocks at)) (take nb (drop nc sides)) (other (+ nc nb))))
+                 (refuse "no rule for scf.switch :on " (pr-str (:on at))))))
+   :try (fn [body v x]
+          [[[:bind v nil value] [:bind x nil '(* oi/Exn)] (list 'set! (list 'values v x) (list 'oi/RunTry (list* 'fn [(tagged 'fr '(* oi/Frame))] :results [value] body) '(addr (lit oi/Frame :Th th))))]
+           (list '!= x 'nil) (list '.-V x)])
+   :raise (fn [_ e] [(list 'oi/Raise e) '(panic "raised")])
+   :thunk (fn [_ f] (leaf "makelazyblock" [f]))
+   :force (fn [at e]
+            (when-not (= :identity (:non-thunk at)) (refuse "no rule for lazy.force of the attributes " (k/pr-data at)))
+            (list (helper 'force '(go/func force "force is v's value: a forward's, a lazy block's by CamlinternalLazy, anything else itself.\n"
+                                    ^{:tag oi/Value} [^{:tag (* oi/Thread)} th ^{:tag oi/Value} v ^bool strict]
+                                    (let [t (oi/Tag v)]
+                                      (when (== t oi/TagForward)
+                                        (return (aget (.-F (oi/AsBlock v)) 0)))
+                                      (when (or (== t oi/TagLazy) (and strict (== t oi/TagForcing)))
+                                        (let [m ((.GlobalGet prog "CamlinternalLazy") nil)]
+                                          (return (.CallExact th (aget (.-F (oi/AsBlock m)) 1) (lit (slice oi/Value) v)))))
+                                      (return v))))
+                  'th e (= :raise (:reentry at))))})
+
+(defn unit-decls "Unit operation O's package's declarations." [defs o]
+  (let [{:keys [decls inits setups tops attrs]} (mc/compile-op target defs o)]
+    (concat [(list 'go/var (tagged 'prog '(* oi/Program))) (list 'go/const 'unitName (str (:module attrs)))]
+            decls
+            [(list* 'go/func 'init [] inits)
+             (list* 'go/func 'Init "Init runs the unit's initialisation in program p on thread th.\n" [(tagged 'p '(* oi/Program)) th]
+                    '(set! prog p) (concat setups (map #(list 'set! '_ (list % 'th)) tops)))])))
+
+(defn -main [& [cmd root core src path]]
+  (let [rc (try
+             (case cmd
+               "emit" (let [defs (ctl/defs root) u (k/read-unit (slurp core))
+                            o (or (first (filter #(= 'unit.ocaml (k/op-name %)) (:forms u))) (refuse "no unit.ocaml"))
+                            ds (unit-decls defs o)]
+                        (em/write-package! src path (last (str/split path #"/")) '[[oi "arbace/oi"]] "generated by arbace.kernel.managedc; do not edit" ds)
+                        (println "managedc: emitted" path (count ds) "declarations")
+                        0)
+               (do (println "usage: arbace.kernel.managedc.ocaml emit ROOT CORE SRC PATH") 2))
+             (catch arbace.lang.ExceptionInfo e
+               (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e))))]
+    (shutdown-agents)
+    (System/exit rc)))
