@@ -1420,7 +1420,7 @@
                             sym (if nm (local-sym nm) (symbol (str "l$arg" i)))
                             bt (param-attr p :byval)]
                         (if bt
-                          {:c (with-meta (symbol (str sym "$v")) {:tag (ctype bt)}) :local sym :byval true}
+                          {:c (with-meta (symbol (str sym "$v")) {:tag (ctype bt)}) :local sym :byval bt :align (param-attr p :align)}
                           {:c (with-meta sym {:tag (ctype t)})}))))
         dyn (and *ci* (boolean (some (fn [b] (some #(re-find #"llvm\.stackrestore" (pr-str %)) (drop 2 b))) blocks)))
         ;; small-tails (2026-11-21): for ci the places llvm.va_start and llvm.va_copy write, the locals passed to them; an alloca
@@ -1457,7 +1457,16 @@
                                             (for [[r _ _] (get-in @state [:phis l])] (list 'set! r (symbol (str r "$p"))))
                                             (vec (mapcat inst-stmts is)))))))))
         decls (concat
-               (for [{:keys [local byval c]} params :when byval] (list 'c/var (with-meta local {:tag '(* void)}) (list 'conv '(* void) (list 'addr (vary-meta c (constantly nil))))))
+               ;; a byval argument's address: its C type is a struct of bytes, which C gives 8 bytes' alignment at most; one the IR
+               ;; aligns more is copied at entry to an object of that alignment (c-byval-1222)
+               (mapcat (fn [{:keys [local byval c align]}]
+                         (let [v (list 'addr (vary-meta c (constantly nil))) b (symbol (str local "$b"))]
+                           (if (> (long (or align 1)) 8)
+                             (let [n (first (size-align byval))]
+                               [(list 'c/var (with-meta b {:tag (list 'array (max 1 (long n)) 'unsigned-char) :c/alignas align}))
+                                (list 'c/var (with-meta local {:tag '(* void)}) (list '__builtin_memcpy b v (int-lit n 64)))])
+                             [(list 'c/var (with-meta local {:tag '(* void)}) (list 'conv '(* void) v))])))
+                       (filter :byval params))
                (for [m (:allocas @state)] (list 'c/var m))
                (for [[s t] (sort-by (comp str key) @locals) :when (not= t 'void)] (list 'c/var (with-meta s {:tag (ctype t)})))
                (for [[_ ps] (:phis @state) [r t _] ps] (list 'c/var (with-meta (symbol (str r "$p")) {:tag (ctype t)})))
