@@ -11568,6 +11568,17 @@ the bounds nothing proved yet: memory.copy with d < s, a source out of bounds (m
 the end (memory.copy and init, table.fill, copy and init, on both sides of copy and init), two memories (copy, fill and init
 into the second, the first unchanged), and memory64's and table64's address guards (fill, copy, init at 2^64-1).
 
+**Measured (2026-12-22, this host, arm64, 10:06 UTC):** `bin/core-kernel wasm-run-sample`: 8 modules lowered and loaded,
+none with an owned instruction among its leaves; 318 assertions (testsuite 273, msg 45): 315 equal to wai's run, 3 `det-nan`
+(#234: wai i32:7fe00000; #235 and #237: wai i64:7ffc000000000000; the row 0x7fc00000 or 0x7ff8000000000000), 0 different;
+326 rows; the controls 19 and `record-own`, `record-load`, 0 failed (the judge before this change records the `own` row:
+rc 0, the record written); the speed script 0.78 s against 0.67 s (1.17x). Code mutants, each caught: a NaN second operand
+returned (MB: #229, #232, #234); the first operand's payload let through (MA: #36, #229, #234); the old rule (a) whole (#36,
+#229, #232, #234); MA with the driver's patch withheld (only #234 caught: the strict `DetNaN` is what holds #36 and #229);
+memOp's mi and si swapped (#252); memory.copy as a backward loop (#241); fill on memory 0 whatever `:memory` (#255);
+memory.init's 64-bit wrap guard dropped (#263, a crash); u64tof32's sticky bit always set (#238). tools/fmacheck over the
+printed package: every product converted, its control found; no fused instruction in arbace/corewasm.
+
 **The main host's runs:** `bin/core-kernel wasm --run --record` over the whole testsuite (test/core/kernel/wasm-run-results.edn;
 it fails on an `own` refusal); `bin/core-kernel wasm-run-sample`. On x86_64 wai's default NaN is negative (x86's "real
 indefinite"), so that run confirms the classes, not the bits: rows #234 to #237 (the two-NaN sums', 0/0's and promote's bits) may come
