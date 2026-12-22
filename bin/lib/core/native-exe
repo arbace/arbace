@@ -66,6 +66,7 @@ exe/stacks.nodes exe/stacks.out 0
 exe/atomlv.nodes exe/atomlv.out 0
 exe/atomloop.nodes exe/atomloop.out 42 --regs loop
 exe/volsig.nodes exe/volsig.out 42 --regs loop
+exe/volov.nodes exe/volov.out 42 --regs loop
 ROWS
 # volsig.c after the core's passes: what a handler writes, a loop still reads (doc/core/SPEC.md §12.10); the control volatile-merge,
 # the passes before the mark, shares the first wait's read with the one before it, and the wait never ends
@@ -78,6 +79,11 @@ for m in "" volatile-merge; do
   if [ -z "$m" ]; then if [ $st = 42 ]; then row ok "volsig after the core's passes: status 42"; else row bad "volsig after the core's passes: status $st (124: a wait that never ends)"; fi
   elif [ $st = 124 ]; then row ok "mutant $m: caught, a wait that never ends"; else row bad "mutant $m: status $st"; fi
 done
+# the control volov-read-back: the overflow's answer computed from the object read back, where the handler wrote meanwhile
+sed 's/(i2w "s128" "i32" (w2i "i32" "s128" (wld "s128" (fp 32))))/(i2w "s128" "i32" (ld "i32" (il 1)))/' "$d/exe/volov.nodes" > "$w/volov-back.nodes"
+exe_tool build "$w/volov-back.nodes" "$w/volov-back" > "$w/volov-back.log" 2>&1; ( ulimit -c 0; timeout 60 "$w/volov-back" ) > /dev/null 2>&1; st=$?
+if cmp -s "$d/exe/volov.nodes" "$w/volov-back.nodes"; then row bad "control volov-read-back: nothing changed"
+elif [ $st = 1 ] || [ $st = 2 ]; then row ok "control volov-read-back: caught, an overflow of 1 + 2 (status $st)"; else row bad "control volov-read-back: status $st"; fi
 # vollv.c built: each way C reads and writes a volatile object is as many marked nodes as its function's name says (L loads, S stores,
 # C copies, Z zeroings, counted by hand from the source); the control: the mark lost at the parts of a wide type alone
 vol_forms() {
@@ -91,7 +97,7 @@ vol_forms() {
          if (w["L"] != L || w["S"] != S || w["C"] != C || w["Z"] != Z) { print s ": L" L "S" S "C" C "Z" Z; bad++ } }
        END { print N " functions, " bad + 0 " wrong" }' "$1"
 }
-if CI_NO_MUSL=1 "$root/bin/ci" nodes -o "$w/vollv.nodes" "$d/exe/vollv.c" > "$w/vollv.log" 2>&1 && vol_forms "$w/vollv.nodes" > "$w/vollv.forms" && [ "$(cat "$w/vollv.forms")" = "102 functions, 0 wrong" ]
+if CI_NO_MUSL=1 "$root/bin/ci" nodes -o "$w/vollv.nodes" "$d/exe/vollv.c" > "$w/vollv.log" 2>&1 && vol_forms "$w/vollv.nodes" > "$w/vollv.forms" && [ "$(cat "$w/vollv.forms")" = "109 functions, 0 wrong" ]
 then row ok "vollv.c: each access of a volatile object a marked node: $(cat "$w/vollv.forms")"
 else row bad "vollv.c: $(tail -1 "$w/vollv.log"); $(head -3 "$w/vollv.forms" | tr '\n' ';')"; fi
 sed 's/(vol (wld \("[a-z0-9]*"\) \((g [0-9]*)\)))/(wld \1 \2)/g' "$w/vollv.nodes" > "$w/vollv.lost"; vol_forms "$w/vollv.lost" > "$w/vollv.forms"
@@ -196,7 +202,7 @@ fi
 # millions of turns take it minutes
 a64=${ARBACE_EXE_ARM64:-$root/bin/a64i run}
 while read -r u o want arg fl; do
-  case $u in */sig.nodes|*/thr.nodes|*/atom.nodes|*/stacks.nodes|*/volsig.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;; esac
+  case $u in */sig.nodes|*/thr.nodes|*/atom.nodes|*/stacks.nodes|*/volsig.nodes|*/volov.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;; esac
   b=$w/$(basename "${u%.nodes}").a64; case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
   # shellcheck disable=SC2086
   if ! exe_tool build "$f" "$b" --isa arm64 $fl > "$b.log"; then row bad "arm64 $u: no executable: $(tail -1 "$b.log")"; continue; fi
@@ -228,6 +234,7 @@ exe/stacks.nodes exe/stacks.out 0 -
 exe/atomlv.nodes exe/atomlv.out 0 -
 exe/atomloop.nodes exe/atomloop.out 42 - --regs loop
 exe/volsig.nodes exe/volsig.out 42 - --regs loop
+exe/volov.nodes exe/volov.out 42 - --regs loop
 ROWS
 b=$w/atom-clobber.a64; exe_tool build "$d/exe/atomloop.nodes" "$b" --isa arm64 --regs loop --mutant atom-clobber > "$b.log"
 # shellcheck disable=SC2086

@@ -2946,13 +2946,16 @@
 (defn- overflow-call
   "__builtin_OP_overflow(a, b, res): the exact result's wrap into *res's type, 1 when it does not fit;
   __builtin_OP_overflow_p(a, b, c): the same against c's type, nothing stored, c evaluated for its effects
-  alone. The exact result is computed in a signed type wide enough for it (__int128 when that is, else a
+  alone. The answer is the arithmetic's: *res is written once, a volatile one's store marked, and never read back (a handler or
+  another thread may have written it since, c-volatile-1222). The exact result is computed in a signed type wide enough for it (__int128 when that is, else a
   _BitInt: queue 126, for the wide operands and results)."
   [^String nm args]
   (let [[a b p] args
         op (cond (str/includes? nm "add") "add" (str/includes? nm "sub") "sub" :else "mul")
         pred (str/ends-with? nm "_overflow_p")
-        rt (if pred (under (unq (:t (res-of p)))) (unq (:to (chk/decay (unq (:t (res-of p)))))))
+        to (when-not pred (:to (chk/decay (unq (:t (res-of p))))))
+        rt (if pred (under (unq (:t (res-of p)))) (unq to))
+        marked (fn [n] (if (contains? (or (:q to) #{}) :volatile) (list 'vol n) n))
         ta (chk/decay (unq (:t (res-of a)))) tb (chk/decay (unq (:t (res-of b))))
         ;; wide enough for the exact result and for every value of rt, so rt's value widened back is exact (queue 154:
         ;; an unsigned _BitInt(162) result of a 39-bit exact result compared in 128 bits wrapped back to the same value)
@@ -2976,14 +2979,13 @@
       (let [s (temp-i)
             pa (:n (ex-as p :i))
             st (if (= :w (kind rt))
-                 (list 'ew (list 'wst (wty rt) (list 'il s) (narrow exact)))
-                 (list 'ei (list 'st (ity rt) (list 'il s) (narrow exact))))
-            back (if (= :w (kind rt)) (list 'wld (wty rt) (list 'il s)) (list 'ld (ity rt) (list 'il s)))]
+                 (list 'ew (marked (list 'wst (wty rt) (list 'il s) (narrow exact))))
+                 (list 'ei (marked (list 'st (ity rt) (list 'il s) (narrow exact)))))]
         {:k :i :t chk/t-bool
          :n (list 'seq [(list 'ew (list 'wst wt tmp (:n v)))
                         (list 'ei (list 'is s pa))
                         st]
-                  (list 'wcmp "ne" wt (widen back) exact))}))))
+                  (list 'wcmp "ne" wt (widen (narrow exact)) exact))}))))
 
 ;; gcc's type-generic bit builtins (gcc 14) and C23's <stdbit.h> builtins (__builtin_stdc_*, gcc 14; the rotates gcc
 ;; 15): natives of builtins.ae, called with the operand at its own type (not promoted; a bit-field's width its

@@ -110,4 +110,13 @@ int L6_reads(int v) { int x = g; long y = g; if (g) x++; switch (g) { case 1: x+
 int L6_operands(int v) { sink = -g + !g + (g && v) + (long) g + __builtin_expect(g, 0); return ({ g; }); }
 int L3S2_incdec(vi *p) { ++*p; (*p)--; return *p; }
 int L2S2_arrmember(int i, int v) { ts[i].m = v; (&ts[i])->m += v; return ts[i].m; }
+struct an { volatile struct { int f; unsigned b : 2; int e[2]; struct { int deep; }; }; volatile union { int u; float w; }; int z; } an;
+struct ch { struct ch *volatile next; struct ch *plain; volatile struct ch *v; int x; } *ch;
+int L6S6_anon(struct an *p, int v) { p->f = v; an.f = v; p->u = v; an.e[1] = v; an.deep = v; (&an)->w = v; return p->f + an.f + p->u + p->e[v] + p->deep + (int) p->w; }
+int L1S1_anonbit(struct an *p) { p->b = 1; return p->b; }
+int L0S0_anonplain(struct an *p, int v) { p->z = v; return an.z; }
+int L5_chain(struct ch *p) { return p->next->next->x + p->plain->next->x + p->v->plain->x + p->plain->v->x; }
+int S3_overflow(int a) { return __builtin_add_overflow(a, 1, &g) + __builtin_mul_overflow(a, 2, pv1) + __builtin_ssub_overflow(a, 3, &an.f); }
+int S2_overflowwide(int a) { return __builtin_add_overflow(a, 1, &vw) + __builtin_mul_overflow(a, 2, &vbi); }
+int L2_overflowarg(void) { int r; return __builtin_add_overflow(g, arr[1], &r) + __builtin_add_overflow_p(1, 2, r); }
 int main(void) { return 0; }
