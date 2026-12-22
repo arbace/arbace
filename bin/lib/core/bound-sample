@@ -38,8 +38,12 @@
 #           trio's negative controls, fallback-py and Python's own recursion limit left (py-recursion); the runtime's (cycles
 #           collected, held and dropped, another thread, the lock, OCaml's exit through Python's frames and an error out of them, the thread's state
 #           as before, a call after the end)
+#   compiled duo, trio and quartet with their managed sides compiled (§36.22; bin/core-kernel bound-build --compiled): each its
+#           expectation's, its runtime controls on compiled closures, a line a side of the functions that ran compiled held to
+#           test/core/bound/compiled.edn; the count's own control (skip-SIDE: a compiled side silently not entered) and three of
+#           the compiler's faults in every side (wind-plain, try-tail, keep-closures), each found
 # Every run of the sample has CORE_BOUND_* unset (env -u), a control's own value alone set (review 798: the caller's switch).
-# Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross|duo|trio|quartet]...   (default bzip2, mixed and sources: cross's and duo's run is a
+# Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross|duo|trio|quartet|compiled]...   (default bzip2, mixed and sources: cross's and duo's run is a
 # step designed, not added, doc/core/SPEC.md §20.12)
 # Exit status: 0 when every case holds and every control is refused with its message.
 set -uo pipefail
@@ -225,7 +229,73 @@ for p in "${parts[@]}"; do
       env "${clean[@]}" "$run" "$p" "$b/$p.core" core --controls < /dev/null 2> /dev/null | grep '^   ok   control\|^   FAIL control' > "$tw/controls.out"
       cat "$tw/controls.out"
       [ "$(grep -c '^   ok' "$tw/controls.out")" = "$nctl" ] && ! grep -q '^   FAIL' "$tw/controls.out" || { bad "the runtime's controls: $(grep -c '^   ok' "$tw/controls.out") of $nctl hold"; } ;;
-    *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross, duo, trio, quartet)" >&2; exit 2 ;;
+    compiled)
+      # doc/core/SPEC.md §36.22: duo, trio and quartet with their managed sides compiled (bound-build --compiled), each judged by its
+      # own expectation as the core run is, its runtime controls on the compiled closures, and a line a side: the functions that ran
+      # compiled against test/core/bound/compiled.edn's record, held exactly (fewer and more both fail), none elsewhere
+      echo "bound-sample compiled: $(date -u +%FT%TZ)"
+      mkdir -p "$out/compiled-runs"
+      "$root/bin/lib/core/bound-build" --compiled --ensure > "$out/compiled-runs/build.log" 2>&1 || { cat "$out/compiled-runs/build.log"; exit 1; }
+      grep -v '^kept\|^printed' "$out/compiled-runs/build.log" || true
+      b=$root/test/core/bound rec=$b/compiled.edn
+      ok() { echo "   ok   $1"; }
+      bad() { echo "   FAIL $1"; rc=1; }
+      # EXE NAME PROGRAM [VAR=VALUE]: a compiled run, its stdout, stderr, status and facts apart
+      crun() { local x=$1 nm=$2 pg=$3; shift 3
+        env "${clean[@]}" "$@" "$x" "$pg" "$b/$pg.core" compiled --facts "$cw/$nm.facts" > "$cw/$nm.out" 2> "$cw/$nm.err" < /dev/null
+        echo $? > "$cw/$nm.status"; }
+      cfact() { sed -n "s/^$2 //p" "$cw/$1.facts" 2> /dev/null; }
+      cexpected() { cmp -s "$cw/$1.out" "$cw/expect.out" && cmp -s "$cw/$1.err" "$cw/expect.err" \
+                    && [ "$(cat "$cw/$1.status")" = "$(cat "$cw/expect.status")" ] && [ "$(cfact "$1" refused)" = "$(cat "$cw/expect.refused")" ]; }
+      # NAME PROGRAM: the counts against the record, a word a side ("scheme 40/43" or "scheme 0/43 (recorded 40)"); its status 1 when one is not the record's
+      ccount() { local nm=$1 pg=$2 side want got line out="" st=0
+        for side in scheme ocaml py; do
+          line=$(cfact "$nm" "count $side") ; [ -n "$line" ] || continue
+          want=$(sed -n "s/.*:$pg .*:$side \[\([0-9]*\) \([0-9]*\)\].*/\1 \2 0/p" "$rec")
+          got=$line
+          if [ "$got" = "$want" ]; then out+="$side ${got%% *} of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere; "
+          else out+="$side $(echo "$got" | cut -d' ' -f1) of $(echo "$got" | cut -d' ' -f2) compiled, $(echo "$got" | cut -d' ' -f3) elsewhere (the record: ${want:-none}); "; st=1; fi
+        done
+        [ -z "$(cfact "$nm" "count js")" ] || out+="js on corejs's evaluator (no target yet)"
+        echo "${out%; }"; return $st; }
+      x=$out/compiled/boundrun
+      for pg in duo trio quartet; do
+        cw=$out/compiled-runs/$pg; rm -rf "$cw"; mkdir -p "$cw"
+        nctl=8; [ $pg = trio ] && nctl=6; [ $pg = quartet ] && nctl=13
+        env "${clean[@]}" "$run" expect "$b/$pg.expect" "$cw" || bad "$pg.expect unread"
+        crun "$x" compiled $pg
+        if counts=$(ccount compiled $pg) && cexpected compiled && [ "$(cfact compiled fallbacks)" = 0 ] && [ "$(cfact compiled handles-live)" = 0 ] \
+             && [ "$(cfact compiled in-flight)" != "1" ]; then
+          ok "$pg compiled ($(cfact compiled scheme); $(cfact compiled ocaml)): $pg.expect's stdout ($(wc -l < "$cw/compiled.out") lines), stderr, status $(cat "$cw/compiled.status") and refused kinds ($(cfact compiled refused)); 0 fallbacks, no handle live; $counts"
+        else bad "$pg compiled: status $(cat "$cw/compiled.status"), fallbacks $(cfact compiled fallbacks), handles live $(cfact compiled handles-live), refused $(cfact compiled refused); $counts: $(diff "$cw/expect.out" "$cw/compiled.out" | grep '^[<>]' | head -1) ($cw)"; fi
+        env "${clean[@]}" "$x" "$pg" "$b/$pg.core" compiled --controls < /dev/null 2> /dev/null | grep '^   ok   control\|^   FAIL control' > "$cw/controls.out"
+        if [ "$(grep -c '^   ok' "$cw/controls.out")" = "$nctl" ] && ! grep -q '^   FAIL' "$cw/controls.out"; then
+          ok "$pg compiled: the runtime's $nctl controls on its compiled closures ($(grep -o 'control [a-z-]*' "$cw/controls.out" | cut -d' ' -f2 | tr '\n' ' ' | sed 's/ $//'))"
+        else bad "$pg compiled: the runtime's controls, $(grep -c '^   ok' "$cw/controls.out") of $nctl hold: $(grep -m1 FAIL "$cw/controls.out")"; fi
+        # the count's own control: a compiled side silently not entered, its unit on its evaluator; every row equal, only the count finds it
+        sides="scheme ocaml"; [ $pg = quartet ] && sides="scheme ocaml py"
+        for sd in $sides; do
+          crun "$x" "skip-$sd" $pg CORE_BOUND_CONTROL=skip-$sd
+          if c=$(ccount "skip-$sd" $pg); then bad "control skip-$sd: not found by the count ($c)"
+          else ok "control skip-$sd: found by the count alone (rows $(cexpected "skip-$sd" && echo "as $pg.expect's" || echo OTHER)): $(echo "$c" | tr ';' '\n' | grep 'the record' | sed 's/^ //')"; fi
+        done
+      done
+      # the compiler's own faults put into every compiled side (MANAGEDC_MUTANT): a trap or an error that passes a compiled extent
+      # (wind-plain: Scheme's dynamic-wind; try-tail: OCaml's try), a compiled closure a package's root (keep-closures: the cycles)
+      for mt in wind-plain try-tail keep-closures; do
+        MANAGEDC_MUTANT=$mt "$root/bin/lib/core/bound-build" --compiled --ensure > "$out/compiled-runs/$mt.build.log" 2>&1 \
+          || { bad "mutant $mt: not built: $(tail -1 "$out/compiled-runs/$mt.build.log")"; continue; }
+        found=""
+        for pg in duo trio quartet; do
+          cw=$out/compiled-runs/$pg nctl=8; [ $pg = trio ] && nctl=6; [ $pg = quartet ] && nctl=13
+          crun "$out/compiled-$mt/boundrun" "$mt" $pg
+          cexpected "$mt" || found+="$pg: $( { diff "$cw/expect.out" "$cw/$mt.out" || true; } | grep '^[<>]' | head -1 | cut -c1-120) (status $(cat "$cw/$mt.status")); "
+          env "${clean[@]}" "$out/compiled-$mt/boundrun" "$pg" "$b/$pg.core" compiled --controls < /dev/null 2> /dev/null | grep '^   FAIL control' > "$cw/$mt.controls" || true
+          [ ! -s "$cw/$mt.controls" ] || found+="$pg's controls: $(sed 's/^   FAIL control //' "$cw/$mt.controls" | cut -d: -f1 | tr '\n' ' ')"
+        done
+        if [ -n "$found" ]; then ok "mutant $mt found: ${found%; }"; else bad "mutant $mt not found"; fi
+      done ;;
+    *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross, duo, trio, quartet, compiled)" >&2; exit 2 ;;
   esac
 done
 [ $rc = 0 ] && echo "core.bound sample: every case held, every control refused" || echo "core.bound sample: FAILED"
