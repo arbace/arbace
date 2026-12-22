@@ -28,6 +28,10 @@ printf 'samples/a.cpp\nruntime/b.cpp\nsamples/gone.cpp\n' > "$t/only"
 cppi_only_whole "$t/w" "$t/only" samples 2> "$t/e" && no "cppi_only_whole: ids the plan lacks passed" \
   || { grep -q 'plans: runtime/b.cpp samples/gone.cpp$' "$t/e" && ok "cppi_only_whole: an id of a corpus not run and one the corpus lacks fail by name" \
          || no "cppi_only_whole: not named: $(cat "$t/e")"; }
+# (main's review, finding 2) an empty plan: awk's first file would have been the --only list itself
+: > "$t/w/samples/list.tsv"; : > "$t/w/runtime/list.tsv"; printf 'samples/a.cpp\n' > "$t/only"
+cppi_only_whole "$t/w" "$t/only" samples runtime 2> "$t/e" && no "cppi_only_whole: an empty plan passed" \
+  || { grep -q 'the run.s plan is empty' "$t/e" && ok "cppi_only_whole: an empty plan fails" || no "cppi_only_whole: empty: $(cat "$t/e")"; }
 for f in check check-aot; do
   grep -q 'cppi_only_whole "$work" "$only" "${ids\[@\]}" || exit 1' "$here/bin/lib/cppi/$f" && ok "bin/lib/cppi/$f holds --only to the plan" || no "bin/lib/cppi/$f: no cppi_only_whole"
 done
@@ -43,6 +47,7 @@ rj; grep -q 'control _control/run/bitfields-vs-io (.*): NOT RUN' "$t/j.out" && g
 : > "$t/j/samples/list.tsv"
 rj; grep -q 'control _control/run/bitfields-vs-io (.*): left (not in the run)' "$t/j.out" \
   && ok "run-judge: a control subject outside the list is left" || no "run-judge: outside: $(grep -i control "$t/j.out" | head -3; tail -3 "$t/j.out")"
+grep -q 'no program judged' "$t/j.out" && ok "run-judge: a run of no row fails (main's review, finding 2)" || no "run-judge: 0 rows: $(tail -3 "$t/j.out")"
 
 echo "fail-open-cppi-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail

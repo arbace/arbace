@@ -30,6 +30,10 @@ printf 'torture-execute/a.c\ntorture-execute/gone.c\n%s\n' "$nb" > "$t/only"
 ci_only_whole "$t/w" "$t/only" torture-execute benchmarksgame 2> "$t/e" && no "ci_only_whole: listed ids the plan lacks passed" \
   || { grep -q 'lists torture-execute/gone.c, which the run.s corpus does not hold' "$t/e" && grep -q "lists $nb, which gcc did not build" "$t/e" \
          && ok "ci_only_whole: an id the corpus lacks and one gcc did not build fail by name" || no "ci_only_whole: not named: $(cat "$t/e")"; }
+# (main's review, finding 2) an empty plan: awk's first file would have been the --only list itself
+: > "$t/w/torture-execute/list.tsv"; : > "$t/w/benchmarksgame/list.tsv"; printf 'torture-execute/a.c\n' > "$t/only"
+ci_only_whole "$t/w" "$t/only" torture-execute benchmarksgame 2> "$t/e" && no "ci_only_whole: an empty plan passed" \
+  || { grep -q 'the run.s plan is empty' "$t/e" && ok "ci_only_whole: an empty plan fails" || no "ci_only_whole: empty: $(cat "$t/e")"; }
 for f in check check-aot; do
   grep -q 'ci_only_whole "$work" "${only:-}" "${ids\[@\]}" || exit 1' "$here/bin/lib/ci/$f" && ok "bin/lib/ci/$f holds --only to the plan" || no "bin/lib/ci/$f: no ci_only_whole"
 done
@@ -44,6 +48,11 @@ printf 'c/a.c\trefused\tclass\tno\t\n' > "$t/c/c/nodes.tsv"
 : > "$t/c/c/list.tsv"
 [ "$(cr)" = ":left" ] && ok "control-result: a subject outside the list is left" || no "control-result: outside: $(cr)"
 grep -q ':when (#{:passes :not-judged :dead} v)' "$here/arbace/c/run.ae" && ok "controls-failing fails on :dead" || no "controls-failing does not fail on :dead"
+# (main's review, finding 2) the judges of a run of no row fail: arbace.c.run's on a planted corpus of an empty list
+mkdir -p "$t/z/zz"; : > "$t/z/zz/list.tsv"; : > "$t/z/zz/nodes.tsv"; : > "$t/z/zz/run.tsv"
+(cd "$here" && arbace_tool -m arbace.c.run test/c/host judge "$t/z" test/c/ref-gcc15.edn test/c/divergences.edn "" zz) > "$t/z.out" 2>&1; zrc=$?
+[ $zrc = 1 ] && grep -q 'no program judged' "$t/z.out" && ok "arbace.c.run judge: a run of no row fails" || no "arbace.c.run judge on no row: rc $zrc, $(tail -3 "$t/z.out")"
+grep -q '(when (empty? rows) \[\["-" :fail "no program judged' "$here/arbace/c/cf2g.ae" && ok "cf2g's judge: a run of no row fails (the same row)" || no "cf2g's judge passes no row"
 
 echo "fail-open-ci-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail

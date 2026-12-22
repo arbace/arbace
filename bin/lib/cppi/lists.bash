@@ -133,7 +133,11 @@ cppi_native_libs() { # CORPUS DIR
 cppi_only_whole() {
   local work=$1 only=$2 c miss; shift 2
   [ -n "$only" ] || return 0
-  miss=$(for c; do [ -f "$work/$c/list.tsv" ] && cut -f1 "$work/$c/list.tsv"; done \
-    | awk 'FNR == NR { have[$0] = 1; next } { sub(/[ \t]*#.*/, "") } $0 != "" && !($0 in have)' - "$only" | tr '\n' ' ')
+  # (main's review, finding 2: the plan read by getline, never as awk's first file, which an empty plan would make the --only list;
+  # an empty plan refused by name)
+  local plan="$work/only-plan.txt"
+  for c; do [ -f "$work/$c/list.tsv" ] && cut -f1 "$work/$c/list.tsv"; done > "$plan"
+  [ -s "$plan" ] || { echo "cppi check: --only $only: the run's plan is empty (no program of $* in WORK/CORPUS/list.tsv)" >&2; return 1; }
+  miss=$(awk -v plan="$plan" 'BEGIN { while ((getline l < plan) > 0) have[l] = 1 } { sub(/[ \t]*#.*/, "") } $0 != "" && !($0 in have)' "$only" | tr '\n' ' ')
   [ -z "$miss" ] || { echo "cppi check: --only lists programs no corpus of the run plans: ${miss% }" >&2; return 1; }
 }
