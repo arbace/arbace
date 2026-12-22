@@ -7,8 +7,9 @@
 #
 #   rustc_pin_dir     the apks' directory: ARBACE_RUSTC_APKS, else the main checkout's .tmp/rust-VERSION (VERSION the pin's)
 #   rustc_pin_home    the extracted tree: ARBACE_RUSTC_HOME, else rustc_pin_dir's root/ (its usr/bin holds rustc, rustdoc, cargo)
-#   rustc_pin_path    PATH gains the tree's usr/bin first when its rustc is at the pin; ARBACE_RUSTC (exported) names the rustc
-#                     at the pin: the tree's, else the PATH's when it is at the pin, else rustc_pin_absent, a name no command has:
+#   rustc_pin_path [--oracle]  PATH gains the tree's usr/bin first when it is taken; ARBACE_RUSTC (exported) names the rustc
+#                     at the pin: the tree's, else a caller's, else with --oracle alone the PATH's when its apk is at the pin, else
+#                     rustc_pin_absent, a name no command has (no rustc runs here, queue 762):
 #                     bin/gate's host :rustc (test/gate/steps.edn's :host-ids) is then absent (no key, no run, no failure)
 #   rustc_pin_take    the pinned apks of rustc_pin_dir checked by their SHA-256 and extracted into rustc_pin_home (when its
 #                     marker root.extracted is not the pin file's digest); a missing apk: the message names bin/repr-rust rustc fetch
@@ -17,6 +18,14 @@
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 . "$root/bin/lib/crops/take.bash" # crop_main
+# rustc_pin_apk_version FILE: the version of the apk whose files hold FILE (its links resolved), from apk's database (ARBACE_APK_DB, default
+# /lib/apk/db/installed: its F: directory and R: file lines), read and never run (queue 762, as 759's gcc_pin_apk_version); nothing
+# when no apk holds it
+rustc_pin_apk_version() {
+  local f; f=$(readlink -f "$1" 2>"$TMPDIR/rustc-pin.err") || return 0
+  awk -v t="${f#/}" '/^V:/ { v = substr($0, 3) } /^F:/ { d = substr($0, 3) } /^R:/ && d "/" substr($0, 3) == t { print v; exit } /^$/ { d = "" }' \
+    "${ARBACE_APK_DB:-/lib/apk/db/installed}" 2>"$TMPDIR/rustc-pin.err"
+}
 rustc_pin_absent=rustc-not-at-the-pin
 rustc_pin_file=$root/tools/rsdump/rustc-apks.sha256
 rustc_pin_mirrors_default="https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64 https://mirror.latigo.net/alpine/edge/main/x86_64 http://mirror.mobinhost.com/alpine/edge/main/x86_64"
@@ -24,26 +33,35 @@ rustc_pin_mirrors_default="https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_6
 rustc_pin_of() { sed -n "s/^$1 //p" "$root/tools/rsdump/RUSTC_VERSION"; }
 rustc_pin_dir() { echo "${ARBACE_RUSTC_APKS:-$(crop_main)/.tmp/rust-$(rustc_pin_of version)}"; }
 rustc_pin_home() { echo "${ARBACE_RUSTC_HOME:-$(rustc_pin_dir)/root}"; }
-# rustc_pin_at EXE: status 0 when EXE runs and is the pinned build (its version and commit, and the pinned driver library
-# librustc_driver-DRIVER.so in its sysroot's lib/)
-rustc_pin_at() {
-  local v s
-  v=$("$1" --version 2>"$TMPDIR/rustc-pin.err") || return 1
-  case $v in "rustc $(rustc_pin_of version) ($(rustc_pin_of commit) "*) ;; *) return 1 ;; esac
-  s=$("$1" --print sysroot 2>"$TMPDIR/rustc-pin.err") || return 1
-  [ -f "$s/lib/librustc_driver-$(rustc_pin_of driver).so" ]
+# rustc_pin_tree_at HOME: status 0 when HOME is the tree rustc_pin_take extracted from exactly the pinned apks (its marker
+# HOME.extracted, the pin file's digest) with the pinned driver library in its lib/ (the sysroot of HOME/usr/bin/rustc is HOME/usr):
+# read from the tree's files, no rustc run (queue 762; before it rustc_pin_at ran its --version and --print sysroot at check time)
+rustc_pin_tree_at() {
+  [ -x "$1/usr/bin/rustc" ] && [ "$(cat "$1.extracted" 2>"$TMPDIR/rustc-pin.err")" = "$(sha256sum < "$rustc_pin_file" | cut -c1-64)" ] &&
+    [ -f "$1/usr/lib/librustc_driver-$(rustc_pin_of driver).so" ]
+}
+# rustc_pin_host_at EXE: the oracle tier's host fallback, from files: EXE installed by the apk rust at the pinned version, the pinned
+# driver library in its sysroot (EXE's ../lib); EXE is never run
+rustc_pin_host_at() {
+  local e v; e=$(readlink -f "$1" 2>"$TMPDIR/rustc-pin.err") || return 1
+  v=$(rustc_pin_apk_version "$e"); [ -n "$v" ] && [ "${v%-r[0-9]*}" = "$(rustc_pin_of version)" ] && [ -f "${e%/bin/*}/lib/librustc_driver-$(rustc_pin_of driver).so" ]
 }
 
+# rustc_pin_path [--oracle]: the tree's rustc when it is taken; else a caller's ARBACE_RUSTC at the pin (an oracle-tier parent's) is
+# kept; else, with --oracle alone (bin/gate --oracle), the PATH's when its apk is at the pin; else rustc_pin_absent
 rustc_pin_path() {
   local h p
   h=$(rustc_pin_home)
-  if [ -x "$h/usr/bin/rustc" ] && rustc_pin_at "$h/usr/bin/rustc"; then
+  if rustc_pin_tree_at "$h"; then
     case ":$PATH:" in ":$h/usr/bin:"*) ;; *) PATH=$h/usr/bin:$(printf %s ":$PATH:" | sed "s|:$h/usr/bin:|:|g; s|^:||; s|:\$||") ;; esac
     export PATH ARBACE_RUSTC=$h/usr/bin/rustc
     return 0
   fi
-  p=$(command -v rustc 2>"$TMPDIR/rustc-pin.err") || p=
-  if [ -n "$p" ] && rustc_pin_at "$p"; then export ARBACE_RUSTC=$p; else export ARBACE_RUSTC=$rustc_pin_absent; fi
+  case ${ARBACE_RUSTC:-} in ''|"$rustc_pin_absent"|"$h"/*) ;; *) export ARBACE_RUSTC; return 0 ;; esac
+  p=
+  [ "${1:-}" = --oracle ] && { p=$(command -v rustc 2>"$TMPDIR/rustc-pin.err") || p=; }
+  case $p in "$h"/*) p= ;; esac # the tree's own, left on PATH by a caller, the tree since gone
+  if [ -n "$p" ] && rustc_pin_host_at "$p"; then export ARBACE_RUSTC=$p; else export ARBACE_RUSTC=$rustc_pin_absent; fi
 }
 
 rustc_pin_take() {

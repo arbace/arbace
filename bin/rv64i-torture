@@ -48,14 +48,18 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
-. "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path # the user, 2026-12-10: LLVM, Clang and lld 23.1.5 at their pin (the tree bin/repr-llvm llvm take extracts, else the host's when at the pin)
-. "$root/bin/lib/rv64i-torture/riscv-gcc-pin.bash"; riscv_pin_path # the user, 2026-12-10: riscv-none-elf-gcc 16.2.0 at its pin (the tree bin/rv64i-torture gcc take extracts, else the host's when at the pin)
+# queue 764: the host's compilers at their pins (by their apks) for make alone, the oracle tier's verb; every other verb the trees alone
+case ${1:-} in make) torture_oracle=--oracle ;; *) torture_oracle= ;; esac
+. "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path $torture_oracle # the user, 2026-12-10: LLVM, Clang and lld 23.1.5 at their pin (the tree bin/repr-llvm llvm take extracts, else the host's when at the pin)
+. "$root/bin/lib/rv64i-torture/riscv-gcc-pin.bash"; riscv_pin_path $torture_oracle # the user, 2026-12-10: riscv-none-elf-gcc 16.2.0 at its pin (the tree bin/rv64i-torture gcc take extracts, else the host's when at the pin)
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/rv64i-torture/test-flags"
 packs=${RV64I_TORTURE_PACKS:-$root/test/asm/rv64i/packs}
 recdir=$root/test/asm/rv64i
 work=$(. "$root/bin/lib/root-guard.bash" && arbace_work_dir RV64I_TORTURE_WORK "${RV64I_TORTURE_WORK:-$root/.tmp/rv64i-torture}") || exit 2
 main=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)
+# the clean run's clone (.tmp/gate-clean/SHA) has a .git of its own: its main checkout is the one holding .tmp/gate-clean (GG5, 2026-12-16)
+case $root in */.tmp/gate-clean/*) main=${root%%/.tmp/gate-clean/*} ;; */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 export GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${GOMEMLIMIT:-2000MiB}
 jobs=${RV64I_TORTURE_JOBS:-6}
@@ -192,7 +196,7 @@ make_musl() { # the producer's musl: musl's own Makefile, its compiler wrapped t
   (cd "$cfg" && CC="$PRODUCER_BIN $PRODUCER_FLAGS $PRODUCER_MAP" "$m/configure" --target=riscv64 --disable-shared > configure.log 2>&1) || die "musl configure failed ($cfg/configure.log)"
   grep -q '^ARCH = riscv64' "$cfg/config.mak" && ! grep -q '^AOBJS' "$cfg/config.mak" || die "musl configured for something else ($cfg/config.mak)"
   (cd "$cfg" && RV64I_CC="$PRODUCER_BIN $PRODUCER_FLAGS $PRODUCER_MAP" make -j"$jobs" -k CC="$root/bin/lib/rv64i-torture/cc-wrap" AR=true RANLIB=true \
-      lib/libc.a lib/crt1.o > make.log 2>&1) || { grep -E 'error:|\*\*\*' "$cfg/make.log" | head >&2; die "musl make failed ($cfg/make.log)"; }
+      lib/libc.a lib/crt1.o > make.log 2>&1) || { grep -m 10 -E 'error:|\*\*\*' "$cfg/make.log" >&2; die "musl make failed ($cfg/make.log)"; }
   (cd "$cfg/obj" && find src crt -name '*.s' | LC_ALL=C sort | while read -r f; do mkdir -p "$out/$(dirname "$f")"; cp "$f" "$out/$f"; done)
   # the musl sources of its own riscv64 assembly, by digest: a .s as it is, a .S through the preprocessor only
   : > "$work/$PRODUCER/musl.failed"
@@ -617,7 +621,7 @@ cmd_eval() {
     g=$(awk -F'\t' -v m=$mode '$2 == m && $4 > 0' "$rows" | wc -l)
     echo "rv64i-torture: eval ($mode): $w of $n programs' forms whole (crt1's gp pair apart: $g programs, report 614's F1) and their runs the AOT's"
     echo "rv64i-torture: eval ($mode): $(awk -F'\t' -v m=$mode '$2 == m { split($3, a, " "); f += a[4]; e += a[2] } END { print e + 0 " of " f + 0 }' "$rows") forms equal to the AOT words in all"
-    [ "$w" = "$n" ] || { bad=1; awk -F'\t' -v m=$mode '$2 == m && !($3 ~ / 0 not lowered, 0 not decoded$/ && $5 == 0 && $6 == $7 && $8 == "same")' "$rows" | head -10 | sed 's/^/  /'; }
+    [ "$w" = "$n" ] || { bad=1; awk -F'\t' -v m=$mode '$2 == m && !($3 ~ / 0 not lowered, 0 not decoded$/ && $5 == 0 && $6 == $7 && $8 == "same")' "$rows" | sed -n '1,10p' | sed 's/^/  /'; } # (sed -n: head's early exit broke busybox awk's pipe under pipefail)
   done
   w=$(awk -F'\t' '$2 == "relax" { s[$1] = $6 } $2 == "no-relax" { if ($1 in s && s[$1] == $6) k++ } END { print k + 0 }' "$rows")
   echo "rv64i-torture: eval: $w of $n programs exit alike relaxed and --no-relax (AOT); $(awk -F'\t' '$2 == "relax" && $6 == 0' "$rows" | wc -l) exit 0"

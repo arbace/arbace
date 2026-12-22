@@ -22,10 +22,19 @@
   ;; mliri's light driver (ML8): go/arbace/mliri with go/arbace/libm and test/mlir/mliri-driver, printed by bin/build-go --print-only
   ;; (repr/go on stage 0) and built alone by TamaGo's go; m2g's programs (ML10) the same way, one a module
   :mliri [:mlir "go/arbace/mliri.ae" "go/arbace/mliri/" "go/arbace/libm.ae" "go/arbace/libm/"
-          "bin/build-go" "bin/lib/build-go/" "bin/lib/repr-go-host.bash" "bin/repr-go" "bin/lib/repr-go/"]
+          "bin/build-go" "bin/lib/build-go/" "bin/lib/repr-go-host.bash" "bin/repr-go" "bin/lib/repr-go/"
+          ;; llvm.inline_asm's snippets (queue 633, N13): assembled by repr/asm (arbace.mlir.mliri's inline-asm-entry) and run on x86i with
+          ;; emu and crt, printed into the driver (bin/lib/repr-mlir/eval.bash; GG5's third clean run's audit)
+          "arbace/repr/asm.ae" "arbace/repr/asm/" "arbace/asm/" "asm/amd64/" "go/arbace/x86i.ae" "go/arbace/x86i/" "go/arbace/emu.ae"
+          "go/arbace/emu/" "go/arbace/crt.ae" "go/arbace/crt/"]
   ;; Arbace's mlir-runner (ML9, R2): a module in the llvm dialect lowered by llvmi (arbace.llvm.run, a crop path) and run by ci
   ;; (bin/ci run on the tools' host: ci and arbace.cpp.lower are embedded, :tools)
-  :mlir-runner [:gcc-pin "arbace/llvm/" "bin/ci" "test/oracle-records/oracle.bash"]
+  :mlir-runner [:gcc-pin "arbace/llvm/" "bin/ci" "test/oracle-records/oracle.bash"
+                ;; GG5's pre-flight audit (2026-12-19): bin/ci run builds cirun from its sources (bin/lib/ci/cirun-build) and reads C's
+                ;; target, headers and host files, and the lowering's LLVM reader, from disk: not all embedded in :tools
+                "arbace/cpp/lower.ae" "arbace/repr/llvm.ae" "arbace/repr/llvm/" "bin/lib/ci/" "bin/lib/crops/musl-hold.bash"
+                "bin/lib/repr-c/sysroot.bash" "c/include/" "c/target/" "go/arbace/ci.ae" "go/arbace/ci/" "go/arbace/cix86.ae"
+                "go/arbace/cix86/" "test/c/corpora.edn" "test/c/host/" "tools/cirun/"]
   ;; FileCheck's port and lit's (arbace.mlir.lit) over llvm/test/FileCheck
   :mlir-filecheck [:llvm-pin "bin/filecheck" "arbace/filecheck.ae" "arbace/filecheck/" "arbace/mlir/lit.ae" "arbace/mlir/lit/" "test/mlir/"]
 ;;@ steps
@@ -152,15 +161,15 @@
   {:name mlir-translate :mem-gib 2 :phase :full :chain mlir-full :needs [mliri-aot]
    :cmd "bin/repr-mlir corpus src && bin/repr-mlir translate check && bin/repr-mlir import check"
    :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/mlir/corpora.edn"]
-   :inputs [:lib-tools :tools :mlir]
+   :inputs [:lib-tools :tools :mlir "arbace/repr/llvm/"]
    :summary ["^repr-mlir|^translate|^import|^control|^  controls|^FAIL" 16]}
   ;; FileCheck's port (MLS8 (a), shared by the crops that judge by CHECK lines) over llvm/test/FileCheck by lit's verdicts, the RUN
   ;; lines and status against real lit's record, with its controls. MEASURED 13.1 s, peak 0.89 GiB (11.9 s again in the essential
   ;; measurement); also in mlir-essential (its key alone moves this step: the planner skips it then)
-  {:name mlir-filecheck :mem-gib 1 :phase :full :chain mlir-full :needs [mlir-translate]
+  {:name mlir-filecheck :mem-gib 1.5 :phase :full :chain mlir-full :needs [mlir-translate]
    :cmd "bin/repr-mlir corpus src && bin/filecheck self-check"
    :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/mlir/corpora.edn"]
-   :inputs [:lib-tools :tools :mlir-filecheck "bin/repr-mlir" "bin/lib/repr-mlir/"]
+   :inputs [:lib-tools :tools :mlir :mlir-filecheck "bin/repr-mlir" "bin/lib/repr-mlir/"]
    :summary ["^self-check| negative controls| recorded passes|^FAIL" 8]}
   ;; ---- --weekly: the chain mlir-weekly (GD3: out of the nightly sums, the clean run's whole)
   ;; ML6: the diagnostic verifier (expected-* as mlir-opt -verify-diagnostics judges them) over the core tier's 7,430 sections
@@ -178,7 +187,8 @@
   ;; 2.03 GiB (the lexical level)
   {:name mlir-read :mem-gib 2.5 :phase :weekly :chain mlir-weekly :needs [mlir-diag]
    :cmd "bin/repr-mlir corpus src && bin/repr-mlir corpus check && bin/repr-mlir corpus classify && bin/repr-mlir check && bin/repr-mlir verifier-census && bin/repr-mlir verifier-scan && bin/repr-mlir verify-ods check"
-   :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/mlir/corpora.edn"]
+   ;; test/cpp/corpora.edn: corpus check compares the tarball's pin with C++'s entry for it (GG5's fourth clean run's audit)
+   :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/mlir/corpora.edn" "test/cpp/corpora.edn"]
    :inputs [:lib-tools :tools :mlir]
    :summary ["^repr-mlir|^verifier|^verify-ods|^control|^  control|^FAIL" 24]}
   ;; ML7: the bytecode level's weekly part: the core tier's sections written to bytecode and read back (seven processes), the samples
@@ -194,10 +204,11 @@
   ;; .td edited must give another table): ODS (mlir/ods.edn, Arbace's TableGen), the directives', the linalg named ops' (the YAML's and
   ;; the maps), the predicates' (with their cases), the bytecode's (BuiltinDialectBytecode.td's and the others), the LLVM intrinsics'.
   ;; MEASURED 224.2 s (124.2 + 1.8 + 8.6 + 7.5 + 24.2 + 14.7 + 43.2), peak 1.32 GiB (the intrinsics)
-  {:name mlir-tables :mem-gib 1.5 :phase :weekly :chain mlir-weekly :needs [mlir-bytecode-weekly]
+  {:name mlir-tables :mem-gib 4 :phase :weekly :chain mlir-weekly :needs [mlir-bytecode-weekly]
    :cmd "bin/repr-mlir corpus src && bin/repr-mlir ods check && bin/repr-mlir ods directive --check && bin/repr-mlir ods linalg-yaml --check && bin/repr-mlir linalg-named check && bin/repr-mlir linalg-named check-maps && bin/repr-mlir preds check && bin/repr-mlir preds test && bin/repr-mlir bytecode td && bin/repr-mlir translate intrinsics"
+   ;; bin/filecheck: ods linalg-yaml --check's lit test pipes the generated ODS through it (GG5's fourth clean run's audit)
    :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/mlir/corpora.edn"]
-   :inputs [:lib-tools :tools :mlir]
+   :inputs [:lib-tools :tools :mlir "bin/filecheck"]
    :summary ["^repr-mlir|^ods|^linalg|^preds|^bytecode td|^control|^FAIL" 24]}
   ;; ML10 on the synthetic corpus (S2, queue 633; doc/mlir/SYNTH.md, "The AOT level"; doc/mlir/ROW.md, DECISION 633-D18): the
   ;; 566 programs of test/mlir/synth compiled by m2g and built by TamaGo's go (each module cached by its text and mliri's key in

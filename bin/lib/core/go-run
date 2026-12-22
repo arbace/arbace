@@ -1,0 +1,346 @@
+# CR11's Go slice 2 (queue task 716; doc/core/SPEC.md §28), sourced by bin/core-kernel (its $root, $work, $main) for
+# `bin/core-kernel go --run [--step N] [--from K] [--only ID...] [--reps R] [--record]` and `go-run-sample`.
+#
+# The programs are slice 1's (bin/lib/core/go): goi's corpus linux-test as Go forms of mode :full (GO_CORE_FORMS), the
+# summary's ok rows, every Nth from the Kth, those whose action (Go's test driver's first line) is run (no -goexperiment or
+# -godebug; its -t and test/goi/timeouts.txt's limit, its arguments). Each is checked and lowered into a unit (arbace.kernel.go
+# lower-list), and run, interleaved R times (--reps, default 1), by the core's evaluator over goi's machine (arbace.kernel.corego:
+# goi's program mode with the unit's functions on the evaluator) and by goi (arbace.go.run, the same executable), as bin/goi
+# runs a run test: in $GOROOT/test, run_env's environment, stdin /dev/null, limited's limits (bin/lib/limit.bash), standard
+# output and error in one stream, as Go's test driver reads them. Each run is judged by the test's own verdict (Go's test
+# driver: status 0 and the stream the golden .out, or empty without one), and the evaluator's verdict compared with goi's run
+# here and with goi's recorded result (test/goi/check-linux-amd64.edn, judged against gc on amd64; this host may be arm64):
+# equal (the same verdict, status and output), different, timeout (both past the limit), or refused (the program not wholly on
+# the evaluator: the checker's or the lowering's class, or the evaluator's from its log, CR11-G21), every refusal counted by
+# its class. Rows in $work/go-run/rows.tsv (ID ROW CLASS CORE_VERDICT GOI_VERDICT RECORDED CORE_S GOI_S DETAIL), the speed in
+# time.tsv (the least of the R runs of each side). --record (the whole corpus: the main host's) writes
+# test/core/kernel/go-run-results.edn; without it a run is judged against the record when it exists (no recorded equal may
+# turn different).
+
+. "$root/bin/lib/limit.bash"
+
+# go_importcfg: the importcfg of std's export files Go's test driver gives a program (bin/goi check's, $root/.tmp/goi-check/importcfg,
+# or GO_RUN_IMPORTCFG), when it exists; made by `go list -export std`, a build of std this script does not run
+go_importcfg() {
+  local f=${GO_RUN_IMPORTCFG:-$root/.tmp/goi-check/importcfg}
+  [ -s "$f" ] && echo "$f"
+}
+
+# go_run_env: run_env's environment (bin/goi): Go's test driver's for a run test's program
+go_run_env() {
+  local g=${ARBACE_GOROOT:-/root/tamago-go} ic
+  ic=$(go_importcfg)
+  echo ${ic:+STDLIB_IMPORTCFG=$ic} GOENV=off GOFLAGS= GOROOT="$g" PATH="$g/bin:$PATH"
+}
+
+# go_action PROGRAM: sets the caller's tmo and args from PROGRAM's action line (bin/goi's action_of, action_parse), or
+# returns 1 with why (CLASS<TAB>REASON) when it is not run so
+go_action() {
+  local g=${ARBACE_GOROOT:-/root/tamago-go}/test act
+  tmo=10 args=()
+  act=$(awk 'NF==0{next} /^\/\/go:build/{next} /^\/\/ \+build/{next} {sub(/^\/\/ ?/, ""); print; exit}' "$g/$1")
+  [[ $act == *[\'\"]* ]] && { why="action	the action quotes: $act"; return 1; }
+  set -- $act
+  [ "${1:-}" = run ] || { why="action	not a run test: ${act:0:60}"; return 1; }
+  shift
+  while [ $# -gt 0 ] && [ "${1#-}" != "$1" ]; do
+    case $1 in
+      -t) tmo=$2; shift 2 ;;
+      -goexperiment|-godebug) why="action	the action sets ${1#-}"; return 1 ;;
+      *) shift ;;
+    esac
+  done
+  tmo=$(program_tmo "$p" "$tmo")
+  args=("$@")
+}
+
+# go_one EXE FROOT NS UNIT OUT TMO [ARG...]: one run (UNIT "": goi alone) in $GOROOT/test: "STATUS SECONDS" on stdout. OUT
+# the merged stdout and stderr (Go's test driver's stream, the test's own verdict); go_one_split set by the caller: OUT.stdout and
+# OUT.stderr apart instead (core against goi, channel by channel: queue 794c, CR11-O26 (a)). Every CORE_GO_* of the caller's
+# environment is unset first: goi's side sees none, the evaluator's only its CORE_GO_LOG (queue 794c). go_core_wrap (the
+# channel-swap control's) runs the evaluator's side through a wrapper.
+go_one() {
+  local exe=$1 froot=$2 ns=$3 unit=$4 out=$5 tmo=$6 st=0 t0 t1 g=${ARBACE_GOROOT:-/root/tamago-go}/test v o1 o2
+  local -a clean=()
+  shift 6
+  for v in $(compgen -e | grep '^CORE_GO_'); do clean+=(-u "$v"); done
+  if [ -n "${go_one_split:-}" ]; then o1=$out.stdout; o2=$out.stderr; else o1=$out; o2=$out; fi
+  t0=$(date +%s.%N)
+  if [ -n "$unit" ]; then
+    (cd "$g" && export $(go_run_env) && export ARBACE_PATH=$root GOMEMLIMIT=${GOI_GOMEMLIMIT:-1500MiB} &&
+       if [ "$o1" = "$o2" ]; then limited "$tmo" env "${clean[@]}" CORE_GO_LOG="$out.log" ${go_core_wrap:+"$go_core_wrap"} "$exe" -m arbace.kernel.corego "$froot" "$ns" "$unit" "$@" < /dev/null > "$o1" 2>&1
+       else limited "$tmo" env "${clean[@]}" CORE_GO_LOG="$out.log" ${go_core_wrap:+"$go_core_wrap"} "$exe" -m arbace.kernel.corego "$froot" "$ns" "$unit" "$@" < /dev/null > "$o1" 2> "$o2"; fi) || st=$?
+  else
+    (cd "$g" && export $(go_run_env) && export ARBACE_PATH=$root GOMEMLIMIT=${GOI_GOMEMLIMIT:-1500MiB} &&
+       if [ "$o1" = "$o2" ]; then limited "$tmo" env "${clean[@]}" "$exe" -m arbace.go.run "$froot" "$ns" "$@" < /dev/null > "$o1" 2>&1
+       else limited "$tmo" env "${clean[@]}" "$exe" -m arbace.go.run "$froot" "$ns" "$@" < /dev/null > "$o1" 2> "$o2"; fi) || st=$?
+  fi
+  case $st in 124|137|152) st=limit ;; esac
+  t1=$(date +%s.%N)
+  echo "$st $(echo "$t1 - $t0" | bc)"
+}
+
+# go_channels EXE FROOT NS UNIT D TMO [ARG...]: a run equal on the merged stream run once more on each side with stdout and
+# stderr apart (D/core.out.stdout ..., D/goi.out.stdout ...): "same", or what differs (CR11-O26 (a))
+go_channels() {
+  local exe=$1 froot=$2 ns=$3 unit=$4 d=$5 tmo=$6 r cs os c why= go_one_split=1
+  shift 6
+  # the first run's log stays the row's (CORE_GO_LOG is appended to): the run apart logs to its own
+  [ -e "$d/core.out.log" ] && mv "$d/core.out.log" "$d/core.out.log.first"
+  r=$(go_one "$exe" "$froot" "$ns" "$unit" "$d/core.out" "$tmo" "$@"); cs=${r%% *}
+  mv "$d/core.out.log" "$d/core.out.log.apart" 2>/dev/null; [ -e "$d/core.out.log.first" ] && mv "$d/core.out.log.first" "$d/core.out.log"
+  r=$(go_one "$exe" "$froot" "$ns" "" "$d/goi.out" "$tmo" "$@"); os=${r%% *}
+  [ "$cs" = "$os" ] || why="status $cs, goi $os apart"
+  for c in stdout stderr; do
+    cmp -s "$d/core.out.$c" "$d/goi.out.$c" || why="${why:+$why; }$c: core $(wc -c < "$d/core.out.$c") bytes, goi $(wc -c < "$d/goi.out.$c")"
+  done
+  echo "${why:-same}"
+}
+
+# go_verdict PROGRAM STATUS OUT: the test's own verdict (Go's test driver's for a run test): pass, or fail REASON; goi's own
+# refusals (status 125 or 126 with its goi: line) apart
+go_verdict() {
+  local p=$1 st=$2 out=$3 gold=${ARBACE_GOROOT:-/root/tamago-go}/test/${1%.go}.out
+  if [ "$st" = limit ]; then echo "fail timeout"
+  elif [ "$st" = 125 ] && grep -q '^goi: unsupported: ' "$out"; then echo "unsupported $(sed -n 's/^goi: unsupported: //p' "$out" | head -1 | cut -c1-80)"
+  elif [ "$st" = 126 ] && grep -q '^goi: error: ' "$out"; then echo "error $(sed -n 's/^goi: error: //p' "$out" | head -1 | cut -c1-80)"
+  elif [ "$st" != 0 ]; then echo "fail status $st"
+  elif [ -f "$gold" ]; then cmp -s "$out" "$gold" && echo pass || echo "fail output differs from the golden .out"
+  else [ -s "$out" ] && echo "fail output without a golden .out" || echo pass; fi
+}
+
+# go_run_list W STEP FROM ONLY: W/list.tsv (ID DIR PF UNIT NS TMO ARGS) of the programs run, W/skip.tsv (ID CLASS REASON)
+go_run_list() {
+  local w=$1 step=$2 from=$3 only=$4 forms id p f ns tmo args why
+  forms=${GO_CORE_FORMS:-$root/.tmp/repr-go/forms/linux-test-full}
+  [ -s "$forms.tsv" ] || { echo "core-kernel go --run: $forms.tsv missing (bin/repr-go read --full --corpus linux-test)" >&2; return 1; }
+  if [ -n "$only" ]; then printf '%s\n' $only
+  else awk -F'\t' '$1 == "ok" { sub(/\.go$/, "", $2); print $2 }' "$forms.tsv" | awk -v s="$step" -v f="$from" '(NR - 1) % s == f'; fi > "$w/ids"
+  : > "$w/list.tsv"; : > "$w/skip.tsv"
+  while read -r id; do
+    p=$id.go; f=$forms/go/test/${id//[.-]/_}.ae
+    [ -f "$f" ] || { printf '%s\tno-forms\t%s\n' "$id" "${f#$root/}" >> "$w/skip.tsv"; continue; }
+    go_action "$p" || { printf '%s\t%s\n' "$id" "$why" >> "$w/skip.tsv"; continue; }
+    # a program that runs Go's toolchain (os/exec) needs the importcfg: without it both runs fail alike, their outputs apart
+    if [ -z "$(go_importcfg)" ] && grep -q '"os/exec"' "${ARBACE_GOROOT:-/root/tamago-go}/test/$p"; then
+      printf '%s\tgo-command\tit runs a command (os/exec) and no importcfg of std is here (bin/goi check makes it)\n' "$id" >> "$w/skip.tsv"; continue
+    fi
+    ns=$(sed -n '1s/^(ns \([^ )]*\).*/\1/p' "$f")
+    mkdir -p "$w/run/$id"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$forms" "$f" "$w/run/$id/unit.core" "$ns" "$tmo" "${args[*]:-}" >> "$w/list.tsv"
+  done < "$w/ids"
+}
+
+run_go_run() {
+  local step=1 from=0 only= reps=1 record= w exe id froot pf unit ns tmo a i r cs os s cbest obest cv ov n cls det row rec rf rc=0 d
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --run) shift ;;
+      --step) step=$2; shift 2 ;;
+      --from) from=$2; shift 2 ;;
+      --reps) reps=$2; shift 2 ;;
+      --record) record=1; shift ;;
+      --only) shift; only="$*"; break ;;
+      *) echo "core-kernel go --run: [--step N] [--from K] [--reps R] [--record] [--only ID...]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && { [ "$step" != 1 ] || [ -n "$only" ]; } && { echo "core-kernel go --run: --record runs the whole corpus" >&2; return 2; }
+  w=$work/go-run; rm -rf "${w:?}"; mkdir -p "$w/run"
+  . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
+  go_run_list "$w" "$step" "$from" "$only" || return 1
+  cut -f1-4 "$w/list.tsv" > "$w/lower.in"
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.go lower-list "$w/lower.in" "$w/units.raw") 2> "$w/lower.err" \
+    || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$w/lower.err" >&2; return 1; }
+  rec=$root/test/goi/check-linux-amd64.edn
+  : > "$w/rows.tsv"; printf 'program\tcore_s\tgoi_s\n' > "$w/time.tsv"
+  while IFS=$'\t' read -r id froot pf unit ns tmo a; do
+    d=$w/run/$id; read -ra args <<< "$a"
+    cls=$(awk -F'\t' -v id="$id" '$1 == id && $2 == "-" { print $3 }' "$w/units.raw")
+    if [ -n "$cls" ]; then
+      det=$(awk -F'\t' -v id="$id" '$1 == id { print $4 }' "$w/units.raw" | head -c 140)
+      printf '%s\trefused\t%s\t-\t-\t-\t0\t0\t%s\n' "$id" "$cls" "$det" >> "$w/rows.tsv"; continue
+    fi
+    cbest=; obest=
+    for i in $(seq 1 "$reps"); do
+      rm -f "$d/core.out.log"
+      r=$(go_one "$exe" "$froot" "$ns" "$unit" "$d/core.out" "$tmo" ${args[@]+"${args[@]}"}); cs=${r%% *}; s=${r#* }
+      [ -z "$cbest" ] || [ "$(echo "$s < $cbest" | bc)" = 1 ] && cbest=$s
+      r=$(go_one "$exe" "$froot" "$ns" "" "$d/goi.out" "$tmo" ${args[@]+"${args[@]}"}); os=${r%% *}; s=${r#* }
+      [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
+    done
+    cv=$(go_verdict "$id.go" "$cs" "$d/core.out"); ov=$(go_verdict "$id.go" "$os" "$d/goi.out")
+    n=$(grep -F "[\"$id.go\" " "$rec" | head -1 | sed 's/^ *\["[^"]*" :\([a-z-]*\).*/\1/')
+    # wholly on the evaluator: every function its (the log's core lines), none goi's but a package variable's initializer
+    det=
+    if [ ! -s "$d/core.out.log" ]; then cls=no-log; det="the evaluator logged nothing (status $cs): $(head -c 200 "$d/core.out" | tr '\t\n' '  ' | head -c 120)"
+    # (the count read from a pipe, which every grep fills only at the input's end: under pipefail grep -vq's early exit
+    # killed the first grep, 734; a count to /dev/null held only by GNU grep's draining, 746)
+    elif grep -q '^goi ' "$d/core.out.log" && [ "$(grep '^goi ' "$d/core.out.log" | grep -vc ' var-init ')" != 0 ]; then
+      det=$(grep '^goi ' "$d/core.out.log" | grep -v ' var-init ' | head -1 | cut -d' ' -f2- | head -c 160)
+      cls=$(echo "$det" | cut -d' ' -f3)
+    else cls=core; fi
+    if [ "$cls" != core ]; then row=refused
+    elif [ "$cs" = limit ] && [ "$os" = limit ]; then row=timeout; det="both runs past the limit ($tmo s: CPU $((tmo * 5)) s, wall $((tmo * 20)) s)"
+    elif [ "$cv" = "$ov" ] && [ "$cs" = "$os" ] && cmp -s "$d/core.out" "$d/goi.out"; then
+      # equal merged: then stdout and stderr each goi's (CR11-O26 (a))
+      det=$(go_channels "$exe" "$froot" "$ns" "$unit" "$d" "$tmo" ${args[@]+"${args[@]}"})
+      if [ "$det" = same ]; then row=equal; det=; else row=different; det="the channels apart: $det"; fi
+    else row=different; det="core: $cs $(head -c 300 "$d/core.out" | tr '\t\n' '  ' | head -c 100)"; fi
+    if [ -n "$n" ] && [ "${ov%% *}" = "$n" ]; then n=agrees; fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$row" "$cls" "$cv" "$ov" "${n:-none}" "$cbest" "$obest" "$det" >> "$w/rows.tsv"
+    [ "$row" = refused ] || printf '%s\t%s\t%s\n' "$id" "$cbest" "$obest" >> "$w/time.tsv"
+    grep -c ' var-init ' "$d/core.out.log" 2>/dev/null | awk -v id="$id" '$1 > 0 { print id "\t" $1 }' >> "$w/var-init.tsv"
+  done < "$w/list.tsv"
+  awk -F'\t' '{ print $1 "\tskipped\t" $2 "\t-\t-\t-\t0\t0\t" $3 }' "$w/skip.tsv" >> "$w/rows.tsv"
+  go_run_census "$w"
+  rf=$root/test/core/kernel/go-run-results.edn
+  grep -q "	different	" "$w/rows.tsv" && rc=1
+  if [ -n "$record" ]; then
+    go_run_record_write "$rf" "$w/rows.tsv"
+    echo "core.go run: recorded test/core/kernel/go-run-results.edn"
+  elif [ -f "$rf" ]; then
+    go_run_record_check "$rf" "$w/rows.tsv" || rc=1
+  fi
+  return $rc
+}
+
+# go_run_census W: the slice's counts and the speed's sums
+go_run_census() {
+  local w=$1
+  awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused" || $2 == "skipped") c[$2 " " $3]++; if ($2 != "refused" && $2 != "skipped" && $4 ~ /^pass/) p++
+      if ($2 == "different") d = d "\n   DIFFERENT " $1 ": core " $4 ", goi " $5 ", recorded " $6 "; " $9
+      if ($2 == "timeout") d = d "\n   TIMEOUT " $1 ": " $9
+      if ($2 == "equal" || $2 == "different") { if ($6 == "agrees") a++; else if ($6 == "none") nr++; else x = x "\n   recorded " $6 ", here " $5 ": " $1 } }
+    END { printf "core.go run: %d programs: %d equal, %d different, %d timeout, %d refused, %d skipped", n, v["equal"], v["different"], v["timeout"], v["refused"], v["skipped"]
+          for (k in c) printf ", %s %d", k, c[k]
+          printf "; %d passing by their own verdict on the evaluator; goi'"'"'s record agrees on %d, %d not in it%s%s\n", p, a, nr, x, d }' "$w/rows.tsv"
+  awk -F'\t' 'NR > 1 && $2 > 0 && $3 > 0 { c += $2; o += $3; n++ } END { if (n) printf "   speed: %d programs, evaluator %.2f s, goi %.2f s, ratio %.2f\n", n, c, o, c / o }' "$w/time.tsv"
+  [ -s "$w/var-init.tsv" ] && awk -F'\t' '{ n++; s += $2 } END { printf "   package variables'"'"' initializers left to goi (CR11-G21): %d in %d programs\n", s, n }' "$w/var-init.tsv"
+  return 0
+}
+
+# go_sample_run W NAME FORMS NS UNIT: one sample on the evaluator and on goi (W/NAME): their output and status equal, every
+# function on the evaluator; prints its line, returns 1 on a failure
+go_sample_run() {
+  local w=$1/$2 nm=$2 fr=$3 ns=$4 u=$5 r cs os
+  mkdir -p "$w"
+  r=$(go_one "$exe" "$fr" "$ns" "$u" "$w/core.out" 10); cs=${r%% *}
+  r=$(go_one "$exe" "$fr" "$ns" "" "$w/goi.out" 10); os=${r%% *}
+  if ! grep -q '^core ' "$w/core.out.log" 2>/dev/null || [ "$(grep '^goi ' "$w/core.out.log" | grep -vc ' var-init ')" != 0 ]; then
+    echo "   FAIL $nm: not wholly on the evaluator: $(grep '^goi ' "$w/core.out.log" 2>/dev/null | grep -v ' var-init ' | head -1)"; return 1
+  elif [ "$cs" != 0 ] || [ "$os" != 0 ] || ! cmp -s "$w/core.out" "$w/goi.out"; then
+    echo "   FAIL $nm: the evaluator's run (status $cs) differs from goi's (status $os)"; diff "$w/goi.out" "$w/core.out" | head -5; return 1
+  elif r=$(go_channels "$exe" "$fr" "$ns" "$u" "$w" 10); [ "$r" != same ]; then
+    echo "   FAIL $nm: equal merged, but the channels apart differ: $r"; return 1
+  fi
+  echo "   ok   $nm: $(grep -c '^core ' "$w/core.out.log") functions on the evaluator$(grep -q ' var-init ' "$w/core.out.log" && echo " ($(grep -c ' var-init ' "$w/core.out.log") package variables' initializers goi's)"), the output equal to goi's (status 0): $(head -1 "$w/core.out" | cut -c1-60)"
+}
+
+# go_lower_one W NAME FORMS: NAME's unit lowered (arbace.kernel.go lower-list) into W/NAME.core
+go_lower_one() {
+  printf '%s\t%s\t%s\t%s\n' "$2" "$3" "$3/go/test/$2.ae" "$1/$2.core" > "$1/$2.lower.in"
+  (cd "$root" && arbace_tool -m arbace.kernel.go lower-list "$1/$2.lower.in" "$1/$2.raw") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) > /dev/null
+  [ -s "$1/$2.core" ] || { echo "   FAIL $2: not lowered: $(cut -f3- "$1/$2.raw" | head -c 200)"; return 1; }
+}
+
+# run_go_run_sample: slice 2's light proof: go_sample (test/core/kernel/go_sample, slice 1's unit go_sample.core) and the run
+# sample (test/core/kernel/go_run_sample, lowered here) on the evaluator and on goi, equal output and status; the controls
+# (test/core/kernel/go-run-controls.txt over the run sample's unit: changed, the evaluator's output must differ from goi's;
+# "withheld": the unit not given, the run must count it as not on the evaluator); the speed program
+# test/core/kernel/go_run_speed lowered and timed on both, interleaved, the least of five runs (CR11-16 (a): within 3)
+run_go_run_sample() {
+  local w=$work/go-run-sample exe fails=0 r cs os nm find repl doc i s cbest= obest= load kd=$root/test/core/kernel fn
+  local rf=$kd/go_run_sample/forms rns=go.test.go_run_sample sp=$kd/go_run_speed/forms
+  rm -rf "${w:?}"; mkdir -p "$w/control" "$w/speed"
+  . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
+  go_sample_run "$w" go_sample "$kd/go_sample/forms" go.test.go_sample "$kd/go_sample/go_sample.core" || fails=$((fails + 1))
+  go_lower_one "$w" go_run_sample "$rf" || return 1
+  go_sample_run "$w" go_run_sample "$rf" "$rns" "$w/go_run_sample.core" || fails=$((fails + 1))
+  while IFS=$'\t' read -r nm find repl doc; do
+    case $nm in ''|';'*) continue ;; esac
+    mkdir -p "$w/control/$nm"; fn=${doc%% *}
+    case $nm in
+      env-leak)
+        # goi's run with CORE_GO_LOG exported by its caller: it must stay goi's alone, writing no evaluator's log (queue 794c)
+        (export CORE_GO_LOG=$w/control/$nm/leak.log; go_one "$exe" "$rf" "$rns" "" "$w/control/$nm/goi.out" 10 > /dev/null)
+        if [ -e "$w/control/$nm/leak.log" ]; then echo "   FAIL control $nm: goi's run wrote the exported log"; fails=$((fails + 1))
+        elif ! cmp -s "$w/control/$nm/goi.out" "$w/go_run_sample/goi.out"; then echo "   FAIL control $nm: goi's run's output is not goi's"; fails=$((fails + 1))
+        else echo "   ok   control $nm: goi's run took none of the exported variables (no log, its output goi's)"; fi
+        continue ;;
+      channel-swap)
+        # the judge, not the unit: the evaluator's side run through a wrapper sending its stdout to stderr, the merged stream
+        # unchanged; it must be judged different on the channels apart (queue 794c)
+        printf '#!/bin/sh\nexec "$@" 1>&2\n' > "$w/control/$nm/swap"; chmod +x "$w/control/$nm/swap"
+        r=$(go_core_wrap=$w/control/$nm/swap go_one "$exe" "$rf" "$rns" "$w/go_run_sample.core" "$w/control/$nm/core.out" 10); cs=${r%% *}
+        if [ "$cs" != 0 ] || ! cmp -s "$w/control/$nm/core.out" "$w/go_run_sample/goi.out"; then
+          echo "   FAIL control $nm: the swapped run differs merged (status $cs): the control proves nothing"; fails=$((fails + 1)); continue
+        fi
+        r=$(go_core_wrap=$w/control/$nm/swap go_channels "$exe" "$rf" "$rns" "$w/go_run_sample.core" "$w/control/$nm" 10)
+        if [ "$r" = same ]; then echo "   FAIL control $nm: the channels apart judged equal"; fails=$((fails + 1))
+        else echo "   ok   control $nm: equal merged, differs on the channels apart as it must: $r"; fi
+        continue ;;
+    esac
+    if [ "$find" = - ]; then : > "$w/control/$nm/unit.core"
+    else
+      FIND=$find REPL=$repl awk 'BEGIN { f = ENVIRON["FIND"]; r = ENVIRON["REPL"]; RS = "^$" } { i = index($0, f); if (!i) exit 1
+        printf "%s%s%s", substr($0, 1, i - 1), r, substr($0, i + length(f)) }' "$w/go_run_sample.core" > "$w/control/$nm/unit.core" \
+        || { echo "   FAIL control $nm: its text is not in the unit: $find"; fails=$((fails + 1)); continue; }
+    fi
+    # the limit 1 (limited's: 5 s of CPU, 20 s of wall time): a control that blocks forever ends there
+    r=$(go_one "$exe" "$rf" "$rns" "$w/control/$nm/unit.core" "$w/control/$nm/core.out" 1); cs=${r%% *}
+    if [ "$find" = - ]; then
+      if grep -q '^core ' "$w/control/$nm/core.out.log" 2>/dev/null; then echo "   FAIL control $nm: a function counted on the evaluator"; fails=$((fails + 1))
+      else echo "   ok   control $nm: not on the evaluator, counted: $(grep '^goi ' "$w/control/$nm/core.out.log" | head -1)"; fi
+    elif [[ $nm == refused-* ]]; then
+      # (queue 743, L1) a change the evaluator refuses: the function goi's, logged once with the refusal's class (it was logged a
+      # second time as "generic" by the RunProgram hook)
+      local ls; ls=$(awk -v f="$fn" '($1 == "goi" || $1 == "core") && $2 == f' "$w/control/$nm/core.out.log" 2>/dev/null)
+      if [ "$(grep -c . <<< "$ls")" = 1 ] && [[ $ls == "goi $fn "* ]] && [[ $ls != *" generic "* ]]; then
+        echo "   ok   control $nm: refused by name, logged once: $(cut -c1-100 <<< "$ls")"
+      else echo "   FAIL control $nm: $fn logged $(grep -c . <<< "$ls") times: $(tr '\n' ';' <<< "$ls" | cut -c1-160)"; fails=$((fails + 1)); fi
+    elif ! grep -q "^core $fn " "$w/control/$nm/core.out.log" 2>/dev/null; then
+      echo "   FAIL control $nm: the changed function $fn not on the evaluator: $(grep " $fn " "$w/control/$nm/core.out.log" | head -1)"; fails=$((fails + 1))
+    elif [ "$cs" = 0 ] && cmp -s "$w/control/$nm/core.out" "$w/go_run_sample/goi.out" \
+         && [ "$(go_channels "$exe" "$rf" "$rns" "$w/control/$nm/unit.core" "$w/control/$nm" 1)" = same ]; then
+      echo "   FAIL control $nm: the evaluator's run equals goi's, merged and on each channel"; fails=$((fails + 1))
+    else echo "   ok   control $nm: differs as it must (status $cs): $( { diff "$w/go_run_sample/goi.out" "$w/control/$nm/core.out" | grep '^>' | head -1; } | cut -c1-90)"; fi
+  done < "$kd/go-run-controls.txt"
+  # the speed (CR11-16 (a)): the speed program's unit lowered, then interleaved: the evaluator, goi, five times; the least of each
+  go_lower_one "$w/speed" go_run_speed "$sp" || return 1
+  load=$(cut -d' ' -f1-3 /proc/loadavg)
+  for i in 1 2 3 4 5; do
+    rm -f "$w/speed/core.out.log"
+    r=$(go_one "$exe" "$sp" go.test.go_run_speed "$w/speed/go_run_speed.core" "$w/speed/core.out" 60); cs=${r%% *}; s=${r#* }
+    [ -z "$cbest" ] || [ "$(echo "$s < $cbest" | bc)" = 1 ] && cbest=$s
+    r=$(go_one "$exe" "$sp" go.test.go_run_speed "" "$w/speed/goi.out" 60); os=${r%% *}; s=${r#* }
+    [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
+  done
+  if grep -q '^goi ' "$w/speed/core.out.log" 2>/dev/null || ! grep -q '^core ' "$w/speed/core.out.log" 2>/dev/null \
+     || [ "$cs" != 0 ] || [ "$os" != 0 ] || ! cmp -s "$w/speed/core.out" "$w/speed/goi.out"; then
+    echo "   FAIL speed: the evaluator's run differs from goi's, or the program is not wholly on it: $(grep '^goi ' "$w/speed/core.out.log" 2>/dev/null | head -1)"; fails=$((fails + 1))
+  else
+    printf '   ok   speed: evaluator %.3f s, goi %.3f s (least of 5, interleaved), ratio %.2f; load %s\n' "$cbest" "$obest" "$(echo "$cbest / $obest" | bc -l)" "$load"
+    [ "$(echo "$cbest > 3 * $obest" | bc)" = 1 ] && { echo "   FAIL speed: beyond CR11-16's factor 3"; fails=$((fails + 1)); }
+  fi
+  echo "core.go run-sample: 2 programs, $(grep -vc '^;\|^$' "$kd/go-run-controls.txt") controls; $fails failed"
+  [ $fails = 0 ]
+}
+
+# go_run_record_check RECORD ROWS: each program the record holds equal (:equals) equal in ROWS; one recorded equal that is now
+# refused, timeout or different fails (queue 743, M3: it failed only on different, and a silent fall to the interpreter is refused)
+go_run_record_check() {
+  awk -F'\t' 'NR == FNR { if (/:equals/) on = 1; if (on && $0 ~ /^  "/) { gsub(/[] "}]/, ""); eq[$0] = 1 } next }
+    $2 != "equal" && ($1 in eq) { print "   FAIL (equal in the record, now " $2 ") " $1; e = 1 } END { exit e }' "$1" "$2"
+}
+
+# go_run_record_write RECORD ROWS (queue 754: the writer of --record, apart): RECORD from the run's ROWS, the format
+# doc/core/SPEC.md §30.3 gives
+go_run_record_write() {
+  { echo ';; CR11'"'"'s Go slice 2 (doc/core/SPEC.md §28; bin/core-kernel go --run --record): goi'"'"'s corpus linux-test'"'"'s run tests'
+    echo ';; each run by the core'"'"'s evaluator over goi'"'"'s machine and by goi, judged by the test'"'"'s own verdict; :equal the programs'
+    echo ';; whose verdicts and outputs are equal, :refused CLASS -> count, :different ids. Generated.'
+    awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "different") f = f "\n  \"" $1 "\""; if ($2 == "equal") e = e "\n  \"" $1 "\"" }
+      END { printf "{:programs %d :equal %d :different %d :timeout %d :skipped %d :refused {", n, v["equal"], v["different"], v["timeout"], v["skipped"]; s = ""
+            for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :differing [%s]\n :equals [%s]}\n", f, e }' "$2"
+  } > "$1"
+}

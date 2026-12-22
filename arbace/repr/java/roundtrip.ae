@@ -178,18 +178,28 @@
 
 
 ;;; ------------------------------------------------------------------------------------------
-;;; What the class files' differences are (javap -c, the constant pool's indices left out)
+;;; What the class files' differences are (repr/jvm's symbolic forms, the constant pool's indices left out)
 
-(defn- javap-code [^File f]
-  (let [{:keys [out]} (sh/sh "javap" "-c" "-p" "-constants" (str f))]
-    (vec (for [l (str/split-lines out)
-               :when (not (str/starts-with? l "Compiled from"))]
-           (-> l (str/replace #"#[0-9]+" "#") (str/replace #"^\s*[0-9]+: " ""))))))
+(defn- code-lines
+  "Class file `f` as repr/jvm's symbolic forms (arbace.repr.jvm/symbolic, its choices set aside), one line an instruction or
+  member, the constant pool named by its entries, not its indices: javap -c's view without a host JDK (no host toolchain at
+  check time; GG5's third clean run's re-record, 2026-12-17: javap was called once the originals compiled, and the host has
+  none). Loaded when a class file differs, not before."
+  [^File f]
+  (let [decode (requiring-resolve 'arbace.repr.jvm.full/decode)
+        symbolic (requiring-resolve 'arbace.repr.jvm/symbolic)
+        bare (requiring-resolve 'arbace.repr.jvm.symbolic/bare)
+        layout (requiring-resolve 'arbace.repr.jvm/layout)
+        text (layout (bare (symbolic (decode (java.nio.file.Files/readAllBytes (.toPath f))))))]
+    (vec (for [l (str/split-lines text)
+               :let [l (str/replace (str/trim l) #"\)+$" "")]
+               :when (not (str/blank? l))]
+           l))))
 
 (defn class-differences
   "Short reasons for the differences of class file `c` in trees `c1` and `c2`."
   [c1 c2 c]
-  (let [a (javap-code (io/file c1 c)) b (javap-code (io/file c2 c))]
+  (let [a (code-lines (io/file c1 c)) b (code-lines (io/file c2 c))]
     (if (= a b)
       ["the constant pool's order or an attribute (the same code)"]
       (let [ds (set (remove str/blank? (concat (remove (set b) a) (remove (set a) b))))

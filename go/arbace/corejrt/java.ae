@@ -1,0 +1,987 @@
+;; corejrt: the Java forms' steps (queue 722, doc/core/SPEC.md §24.9, §24.11): arbace/kernel/corejrt.ae's CR9b section in Go
+;; forms, one step for one; each names its source there (cr9b-step's case, compile-java-fn, load-java-unit,
+;; dead-values-cleared, the number rules java-num-int, java-num-float, java-num-cmp, java-num-conv). As corejrt.ae's
+;; cr9b-step, every step here is taken before CR9's (load.ae's op asks javaStep first, nil when the operation is CR9's alone),
+;; in any unit: the world's members only when the unit has a world (a Java unit, LoadJava), the number rules only in a Java
+;; unit. A Java unit's world is arbace.kernel.java's map of functions (:call :alloc :new :get :set :class :lambda), each
+;; called as an IFn at a step's first run (corejrt.ae's lazy, a delay: here lazy, a sync.Once), its attributes the runtime's
+;; data (cljOf). Labels (corejrt.ae's cx :labels) are a chain of label in cx, each break and continue a signal of its own
+;; (corejrt.ae's (Object.) markers: the loader's next number, above the four of run.ae). try-with-resources' closing (CR9b-28
+;; (a)) is the lowering's: an inner dc.wind whose after region tests an i1 place.local, so places and dc 5's wind (run.ae's
+;; stWind) are all it takes here.
+(in-ns 'go.arbace.corejrt)
+
+(go/file "java.go"
+  :imports [[fmt "fmt"] [math "math"] [os "os"] [sync "sync"] [jrt "arbace/jrt"] [lang "arbace/lang"]])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the world (corejrt.ae's cx :world), resolved at a step's first run
+
+(go/type lazy "lazy is a member of the world resolved at a step's first run, once (corejrt.ae's lazy, a delay): its function, its
+value; a throw of the function (p) thrown again at every run, as a delay's.\n"
+  (struct ^{:tag sync/Once} once ^{:tag (func [] [any])} f ^any v ^any p))
+
+(go/func newLazy ^{:tag (* lazy)} [^{:tag (func [] [any])} f]
+  (addr (lit lazy :f f)))
+
+(go/method get "get is the value, made at the first call; a refusal (a class the runtime has not) raised as corejrt.ae's refuse
+raises it, an ex-info.\n"
+  ^any [^{:tag (* lazy)} z]
+  (.Do (.-once z) (fn []
+                    (defer ((fn []
+                              (when [p (recover)] (!= p nil)
+                                (let [(values rf ok) (assert (* refusal) p)]
+                                  (if ok
+                                    (set! (.-p z) (jrt/Thrown (refused (.-msg rf))))
+                                    (set! (.-p z) p)))))))
+                    (set! (.-v z) ((.-f z)))))
+  (when (!= (.-p z) nil)
+    (panic (.-p z)))
+  (.-v z))
+
+(go/func worldFn "worldFn is the world's function k (corejrt.ae's (:k w)).\n" ^{:tag lang/IFn} [^any w ^string k]
+  (lang/IFn_Cast (lang/RT_Get_O_O__O w (kw k))))
+
+(go/func cljArray ^{:tag (* jrt/RefArray)} [^{:tag (slice any)} xs]
+  (let [a (jrt/NewRefArray jrt/Object_class (conv int32 (len xs)))]
+    (range [i x xs]
+      (aset (.-A a) i (cljOf x)))
+    a))
+
+(go/func cljOf "cljOf is reader value x as the runtime's (the attributes a world's function reads, corejrt.ae's attrs as
+arbace.kernel reads them): an integer a Long, a string a String, a keyword or symbol the runtime's, the collections the
+persistent ones.\n"
+  ^any [^any x]
+  (when (== x nil)
+    (return nil))
+  (type-switch [v x]
+    (case [bool] (return (boolv v)))
+    (case [int64] (return (lng v)))
+    (case [string] (return (.Ref (wstr v))))
+    (case [Kw] (return (kw (conv string v))))
+    (case [Sym] (return (.Ref (lang/Symbol_Intern_String__Symbol (jrt/Str (conv string v))))))
+    (case [Vec] (return (lang/RT_Vector_O1__IPersistentVector (cljArray v))))
+    (case [Set] (return (lang/RT_Set_O1__IPersistentSet (cljArray v))))
+    (case [List]
+      (when (== (len v) 0)
+        (lang/PersistentList_Init)
+        (return (.Ref lang/PersistentList_EMPTY)))
+      (return (.Ref (lang/ArraySeq_Create_O1__ArraySeq (cljArray v)))))
+    (case [Map]
+      (let [kv (make (slice any) 0 (* 2 (len (.-K v))))]
+        (range [i k (.-K v)]
+          (set! kv (append kv k (aget (.-V v) i))))
+        (return (lang/RT_Map_O1__IPersistentMap (cljArray kv))))))
+  x)
+
+(go/func truthy "truthy is an attribute's Clojure truth: present, neither nil nor false.\n" ^bool [^any v]
+  (and (!= v nil) (!= v (conv any false))))
+
+(go/func objects "objects is the operands' values in f as an Object[] (corejrt.ae's (object-array n) filled in order).\n"
+  ^{:tag (* jrt/RefArray)} [^{:tag (slice expr)} as ^{:tag (* frame)} f]
+  (let [vs (jrt/NewRefArray jrt/Object_class (conv int32 (len as)))]
+    (range [i x as]
+      (aset (.-A vs) i (.ev x f)))
+    vs))
+
+(go/type wclass "wclass is a class of the world (corejrt.ae's world-class's pair): its Class, its Klass (interp's; nil for a class
+of the runtime).\n"
+  (struct ^{:tag (* jrt/Class)} c ^{:tag (* lang/Compiler_CF_Klass)} k))
+
+(go/func primNamed "primNamed is the primitive class of name nm (corejrt.ae's prim-classes), nil for none.\n" ^{:tag (* jrt/Class)} [^string nm]
+  (switch nm
+    (case ["int"] (return jrt/Prim_int))
+    (case ["long"] (return jrt/Prim_long))
+    (case ["short"] (return jrt/Prim_short))
+    (case ["byte"] (return jrt/Prim_byte))
+    (case ["char"] (return jrt/Prim_char))
+    (case ["boolean"] (return jrt/Prim_boolean))
+    (case ["float"] (return jrt/Prim_float))
+    (case ["double"] (return jrt/Prim_double))
+    (case ["void"] (return jrt/Prim_void)))
+  nil)
+
+(go/method worldClass "worldClass is class nm (Class.getName's: java.lang.String, [I, int) in the unit's world, else the runtime's
+(corejrt.ae's world-class).\n"
+  ^{:tag (* wclass)} [^{:tag (* loader)} l ^string nm]
+  (when [p (primNamed nm)] (!= p nil)
+    (return (addr (lit wclass :c p))))
+  (when (== (.-world l) nil)
+    (return (addr (lit wclass :c (classNamed nm)))))
+  (let [v (.Invoke_O__O (worldFn (.-world l) "class") (.Ref (jrt/Str nm)))
+        w (addr (lit wclass))]
+    (when [(values c ok) (assert (* jrt/Class) (lang/RT_Nth_O_I__O v 0))] ok
+      (set! (.-c w) c))
+    (when [(values k ok) (assert (* lang/Compiler_CF_Klass) (lang/RT_Nth_O_I__O v 1))] ok
+      (set! (.-k w) k))
+    w))
+
+(go/method classOf "classOf is a lazy of class nm's Class in the world (corejrt.ae's (lazy #(first (world-class cx nm)))).\n"
+  ^{:tag (* lazy)} [^{:tag (* loader)} l ^string nm]
+  (newLazy (fn ^any [] (.-c (.worldClass l nm)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; num 6 (CR9b-4 (a)): Java's types and rules in a Java unit; the values the runtime's boxes (CR9b-5 (a)): i32 an Integer,
+;; i16 a Short, i8 a Byte, u16 a Character, f32 a Float, i1 a Boolean, i64 a Long, f64 a Double
+
+(go/func jl "jl is corejrt.ae's jl, Compiler$CF$Rt.toJ: a box's integer value.\n" ^int64 [^any x] (lang/Compiler_CF_Rt_ToJ_O__J x))
+(go/func jd "jd is corejrt.ae's jd, Compiler$CF$Rt.toD: a box's floating value.\n" ^float64 [^any x] (lang/Compiler_CF_Rt_ToD_O__D x))
+
+(go/func intTy ^bool [^string ty] (or (== ty "i8") (== ty "i16") (== ty "u16") (== ty "i32") (== ty "i64")))
+(go/func floatTy ^bool [^string ty] (or (== ty "f32") (== ty "f64")))
+
+(go/func intBox "intBox is a long as the box of integer type ty, narrowed (two's complement) (corejrt.ae's int-box).\n"
+  ^{:tag (func [int64] [any])} [^string ty]
+  (switch ty
+    (case ["i64"] (return (fn ^any [^int64 x] (lng x))))
+    (case ["i32"] (return (fn ^any [^int64 x] (.Ref (jrt/Integer_ValueOf_I__Integer (conv int32 x))))))
+    (case ["i16"] (return (fn ^any [^int64 x] (.Ref (jrt/Short_ValueOf_S__Short (conv int16 x))))))
+    (case ["i8"] (return (fn ^any [^int64 x] (.Ref (jrt/Byte_ValueOf_B__Byte (conv int8 x))))))
+    (case ["u16"] (return (fn ^any [^int64 x] (.Ref (jrt/Character_ValueOf_C__Character (conv uint16 x)))))))
+  (fail "an integer type %s" ty)
+  nil)
+
+(go/func floatBox "floatBox is a double as the box of float type ty, f32 rounded (corejrt.ae's float-box).\n"
+  ^{:tag (func [float64] [any])} [^string ty]
+  (switch ty
+    (case ["f64"] (return (fn ^any [^float64 x] (dbl x))))
+    (case ["f32"] (return (fn ^any [^float64 x] (.Ref (jrt/Float_ValueOf_F__Float (conv float32 x)))))))
+  (fail "a float type %s" ty)
+  nil)
+
+(go/func arith "arith is an ArithmeticException of message m (corejrt.ae's arith-ex).\n" ^{:tag jrt/Throwable_I} [^string m]
+  (jrt/ArithmeticException_New_String (jrt/Str m)))
+
+(go/func javaNumInt "javaNumInt is num.int at an integer type (corejrt.ae's java-num-int): i32 and i64; :overflow \"wrap\" or
+\"trap\"; a zero divisor raises ArithmeticException with :div-zero's message, else \"Divide by zero\" (Numbers'); a shift's count
+masked to the type's width (:mask true; i32 always; an i64's count to 63 as the JVM's long shift masks it, which
+bit-shift-left's Numbers.shiftLeft does); MIN / -1 wraps. Its function: of one operand (func [any] [any]) or two (func [any
+any] [any]).\n"
+  ^any [^Map a]
+  (let [op (attrStr a "op")
+        ty (attrStr a "ty")
+        trap (== (attrStr a "overflow") "trap")
+        w (intBox ty)
+        i32 (== ty "i32")
+        bits (conv int64 63)
+        zmsg (attrStr a "div-zero")
+        mask (truthy (attr a "mask"))]
+    (when i32
+      (set! bits 31))
+    (when (== zmsg "")
+      (set! zmsg "Divide by zero"))
+    (when (and (!= ty "i32") (!= ty "i64"))
+      (fail "num.int :ty %s" ty))
+    (let [fit (fn ^int64 [^int64 x]
+                (when (and trap i32 (!= x (conv int64 (conv int32 x))))
+                  (raise (arith "integer overflow")))
+                x)
+          cnt (fn ^uint64 [^any b]
+                (let [n (jl b)]
+                  (when (or mask i32)
+                    (return (conv uint64 (bit-and n bits))))
+                  (conv uint64 (bit-and n 63))))]
+      (switch op
+        (case ["add"]
+          (when (and trap (not i32))
+            (return (fn ^any [^any x ^any y] (w (lang/Numbers_Add_J_J__J (jl x) (jl y))))))
+          (return (fn ^any [^any x ^any y] (w (fit (+ (jl x) (jl y)))))))
+        (case ["sub"]
+          (when (and trap (not i32))
+            (return (fn ^any [^any x ^any y] (w (lang/Numbers_Minus_J_J__J (jl x) (jl y))))))
+          (return (fn ^any [^any x ^any y] (w (fit (- (jl x) (jl y)))))))
+        (case ["mul"]
+          (when (and trap (not i32))
+            (return (fn ^any [^any x ^any y] (w (lang/Numbers_Multiply_J_J__J (jl x) (jl y))))))
+          (return (fn ^any [^any x ^any y] (w (fit (* (jl x) (jl y)))))))
+        (case ["div"]
+          (return (fn ^any [^any x ^any y]
+                    (let [p (jl x)
+                          q (jl y)]
+                      (when (== q 0)
+                        (raise (arith zmsg)))
+                      (when (== q -1)
+                        (return (w (fit (- p)))))
+                      (w (/ p q))))))
+        (case ["rem"]
+          (return (fn ^any [^any x ^any y]
+                    (let [p (jl x)
+                          q (jl y)]
+                      (when (== q 0)
+                        (raise (arith zmsg)))
+                      (when (== q -1)
+                        (return (w 0)))
+                      (w (% p q))))))
+        (case ["neg"] (return (fn ^any [^any x] (w (fit (- (jl x)))))))
+        (case ["inc"] (return (fn ^any [^any x] (w (fit (+ (jl x) 1))))))
+        (case ["dec"] (return (fn ^any [^any x] (w (fit (- (jl x) 1))))))
+        (case ["and"] (return (fn ^any [^any x ^any y] (w (bit-and (jl x) (jl y))))))
+        (case ["or"] (return (fn ^any [^any x ^any y] (w (bit-or (jl x) (jl y))))))
+        (case ["xor"] (return (fn ^any [^any x ^any y] (w (bit-xor (jl x) (jl y))))))
+        (case ["not"] (return (fn ^any [^any x] (w (bit-not (jl x))))))
+        (case ["andnot"] (return (fn ^any [^any x ^any y] (w (bit-and-not (jl x) (jl y))))))
+        (case ["shl"] (return (fn ^any [^any x ^any y] (w (<< (jl x) (cnt y))))))
+        (case ["shr"] (return (fn ^any [^any x ^any y] (w (>> (jl x) (cnt y))))))
+        (case ["ushr"]
+          (when i32
+            (return (fn ^any [^any x ^any y] (w (>> (bit-and (jl x) 0xFFFFFFFF) (cnt y))))))
+          (return (fn ^any [^any x ^any y] (w (conv int64 (>> (conv uint64 (jl x)) (cnt y))))))))
+      (fail "num.int :op %s" op)
+      nil)))
+
+(go/func javaNumFloat "javaNumFloat is num.float at f32 or f64 (corejrt.ae's java-num-float): each operation in double, rounded to
+its type, never contracted; rem Java's, C's fmod (math.Mod: exact, its sign the dividend's, as corejrt.ae's fmod by
+BigDecimal's remainder; CR9b-32).\n"
+  ^any [^Map a]
+  (let [op (attrStr a "op")
+        w (floatBox (attrStr a "ty"))]
+    (switch op
+      (case ["add"] (return (fn ^any [^any x ^any y] (w (conv float64 (+ (jd x) (jd y)))))))
+      (case ["sub"] (return (fn ^any [^any x ^any y] (w (conv float64 (- (jd x) (jd y)))))))
+      (case ["mul"] (return (fn ^any [^any x ^any y] (w (conv float64 (* (jd x) (jd y)))))))
+      (case ["div"] (return (fn ^any [^any x ^any y] (w (conv float64 (/ (jd x) (jd y)))))))
+      (case ["rem"] (return (fn ^any [^any x ^any y] (w (math/Mod (jd x) (jd y))))))
+      (case ["neg"] (return (fn ^any [^any x] (w (- (jd x))))))
+      (case ["inc"] (return (fn ^any [^any x] (w (conv float64 (+ (jd x) 1.0))))))
+      (case ["dec"] (return (fn ^any [^any x] (w (conv float64 (- (jd x) 1.0)))))))
+    (fail "num.float :op %s" op)
+    nil))
+
+(go/func javaNumCmp "javaNumCmp is num.cmp (corejrt.ae's java-num-cmp): lt le gt ge eq ne of integers (any integer type, u16 by its
+code), floats (NaN compares false, ne true) and i1 (eq, ne); a Boolean.\n"
+  ^any [^Map a]
+  (let [op (attrStr a "op")
+        ty (attrStr a "ty")]
+    (when (intTy ty)
+      (switch op
+        (case ["lt"] (return (fn ^any [^any x ^any y] (boolv (< (jl x) (jl y))))))
+        (case ["le"] (return (fn ^any [^any x ^any y] (boolv (<= (jl x) (jl y))))))
+        (case ["gt"] (return (fn ^any [^any x ^any y] (boolv (> (jl x) (jl y))))))
+        (case ["ge"] (return (fn ^any [^any x ^any y] (boolv (>= (jl x) (jl y))))))
+        (case ["eq"] (return (fn ^any [^any x ^any y] (boolv (== (jl x) (jl y))))))
+        (case ["ne"] (return (fn ^any [^any x ^any y] (boolv (!= (jl x) (jl y)))))))
+      (fail "num.cmp :op %s" op))
+    (when (floatTy ty)
+      (switch op
+        (case ["lt"] (return (fn ^any [^any x ^any y] (boolv (< (jd x) (jd y))))))
+        (case ["le"] (return (fn ^any [^any x ^any y] (boolv (<= (jd x) (jd y))))))
+        (case ["gt"] (return (fn ^any [^any x ^any y] (boolv (> (jd x) (jd y))))))
+        (case ["ge"] (return (fn ^any [^any x ^any y] (boolv (>= (jd x) (jd y))))))
+        (case ["eq"] (return (fn ^any [^any x ^any y] (boolv (== (jd x) (jd y))))))
+        (case ["ne"] (return (fn ^any [^any x ^any y] (boolv (not (== (jd x) (jd y))))))))
+      (fail "num.cmp :op %s" op))
+    (when (== ty "i1")
+      (switch op
+        (case ["eq"] (return (fn ^any [^any x ^any y] (boolv (== (lang/RT_BooleanCast_O__Z x) (lang/RT_BooleanCast_O__Z y))))))
+        (case ["ne"] (return (fn ^any [^any x ^any y] (boolv (!= (lang/RT_BooleanCast_O__Z x) (lang/RT_BooleanCast_O__Z y)))))))
+      (fail "num.cmp :op %s :ty i1" op))
+    (fail "num.cmp :ty %s" ty)
+    nil))
+
+(go/func d2l "d2l is a double to long, saturating, NaN 0 (corejrt.ae's d2l, JLS 5.1.3).\n" ^int64 [^float64 d]
+  (switch
+    (case [(math/IsNaN d)] (return 0))
+    (case [(>= d 9.223372036854775807E18)] (return math/MaxInt64))
+    (case [(<= d -9.223372036854775808E18)] (return math/MinInt64)))
+  (conv int64 d))
+
+(go/func d2i "d2i is a double to int (as a long), saturating, NaN 0 (corejrt.ae's d2i).\n" ^int64 [^float64 d]
+  (switch
+    (case [(math/IsNaN d)] (return 0))
+    (case [(>= d 2147483647.0)] (return 2147483647))
+    (case [(<= d -2147483648.0)] (return -2147483648)))
+  (conv int64 d))
+
+(go/func javaNumConv "javaNumConv is num.conv between Java's primitive types (corejrt.ae's java-num-conv): widening and narrowing
+(two's complement), an integer to a float rounded to nearest, a float to an integer type saturating with NaN to 0 (:sat true,
+JLS 5.1.3: to int or long, then narrowed).\n"
+  ^any [^Map a]
+  (let [from (attrStr a "from")
+        ty (attrStr a "ty")]
+    (when (and (intTy from) (intTy ty))
+      (let [w (intBox ty)]
+        (return (fn ^any [^any x] (w (jl x))))))
+    (when (and (intTy from) (floatTy ty))
+      (when (== ty "f32")
+        (return (fn ^any [^any x] (.Ref (jrt/Float_ValueOf_F__Float (conv float32 (jl x)))))))
+      (return (fn ^any [^any x] (dbl (conv float64 (jl x))))))
+    (when (and (floatTy from) (floatTy ty))
+      (let [w (floatBox ty)]
+        (return (fn ^any [^any x] (w (jd x))))))
+    (when (and (floatTy from) (intTy ty))
+      (when (not (truthy (attr a "sat")))
+        (fail "num.conv %s to %s without :sat" from ty))
+      (let [w (intBox ty)]
+        (when (== ty "i64")
+          (return (fn ^any [^any x] (w (d2l (jd x))))))
+        (return (fn ^any [^any x] (w (d2i (jd x)))))))
+    (fail "num.conv %s to %s" from ty)
+    nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; labels (CR9b-6 (a)): corejrt.ae's cx :labels
+
+(go/type label "label is a labelled scf.block or scf.loop around a step (corejrt.ae's {:brk :slot :cont :args}): its name, its
+break's signal, its continue's (-1: a block), the slot a break writes (-1: none), a loop's arguments' slots (set once its
+block is loaded, as corejrt.ae's atom), the label around it.\n"
+  (struct ^string name ^int brk ^int cont ^int slot ^{:tag (slice int)} args ^{:tag (* label)} up))
+
+(go/func findLabel ^{:tag (* label)} [^{:tag (* label)} ls ^string nm]
+  (while (!= ls nil)
+    (when (== (.-name ls) nm)
+      (return ls))
+    (set! ls (.-up ls)))
+  nil)
+
+(go/func labelKey "labelKey is attribute :label's value as a name: its type and its text.\n" ^string [^any x]
+  (fmt/Sprintf "%T %v" x x))
+
+(go/method sig "sig is a new signal of the unit (corejrt.ae's (Object.) of a label), above run.ae's next, yield, return and continue
+in any unit, Clojure's too (queue 744: Load's nsig starts at 0).\n" ^int [^{:tag (* loader)} l]
+  (when (< (.-nsig l) sContinue)
+    (set! (.-nsig l) sContinue))
+  (inc! (.-nsig l))
+  (.-nsig l))
+
+(go/method at "at is c with its region's yield y.\n" ^cx [^cx c ^int y]
+  (set! (.-yield c) y)
+  c)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the steps, each cr9b-step's case of its name
+
+;; "core.const" with :class and a world: the class literal, resolved at its first run
+(go/type stClassConst (struct ^int r ^{:tag (* lazy)} z))
+(go/method run ^int [^{:tag (* stClassConst)} s ^{:tag (* frame)} f]
+  (put f (.-r s) (.get (.-z s)))
+  sNext)
+
+;; "place.local", "place.get", "place.set" (CR9b-3 (a), the flat dialect's operations): a frame slot no closure writes
+(go/type stPlaceLocal (struct ^int r ^expr x))
+(go/method run ^int [^{:tag (* stPlaceLocal)} s ^{:tag (* frame)} f]
+  (if (== (.-x s) nil)
+    (put f (.-r s) nil)
+    (put f (.-r s) (.ev (.-x s) f)))
+  sNext)
+
+(go/type stPlaceGet (struct ^int r ^expr x))
+(go/method run ^int [^{:tag (* stPlaceGet)} s ^{:tag (* frame)} f]
+  (put f (.-r s) (.ev (.-x s) f))
+  sNext)
+
+(go/type stPlaceSet "stPlaceSet writes the place's slot, d frames up (corejrt.ae's writer), and yields the value.\n"
+  (struct ^int r ^int d ^int i ^expr v))
+(go/method run ^int [^{:tag (* stPlaceSet)} s ^{:tag (* frame)} f]
+  (let [x (.ev (.-v s) f)
+        g f]
+    (for [k 0] (< k (.-d s)) (inc! k)
+      (set! g (.-up g)))
+    (aset (.-s g) (.-i s) x)
+    (put f (.-r s) x)
+    sNext))
+
+(go/method placeOf "placeOf is where value nm's slot is from scope s: its depth and slot (corejrt.ae's where, for writer).\n"
+  [^{:tag (* loader)} l ^{:tag (* scope)} s ^string nm] :results [int int]
+  (let [d 0
+        g s]
+    (while (!= g nil)
+      (when [(values i ok) (aget (.-slots g) nm)] ok
+        (return d i))
+      (set! g (.-up g))
+      (inc! d))
+    (fail "place.set of %s: no place of that name around" nm)
+    (return 0 0)))
+
+;; "scf.block" and "scf.break" (CR9b-6 (a))
+(go/type stBlockL (struct ^{:tag (* blk)} b ^int brk))
+(go/method run ^int [^{:tag (* stBlockL)} s ^{:tag (* frame)} f]
+  (let [sig (.run (.-b s) f)]
+    (when (or (== sig sYield) (== sig (.-brk s)))
+      (return sNext))
+    sig))
+
+(go/type stBreak (struct ^int slot ^expr x ^int brk))
+(go/method run ^int [^{:tag (* stBreak)} s ^{:tag (* frame)} f]
+  (when (>= (.-slot s) 0)
+    (if (== (.-x s) nil)
+      (aset (.-s f) (.-slot s) nil)
+      (aset (.-s f) (.-slot s) (.ev (.-x s) f))))
+  (.-brk s))
+
+;; "scf.loop" and "scf.continue" with :label
+(go/type stLoopL (struct ^{:tag (slice expr)} as ^{:tag (* blk)} b ^int brk ^int cont))
+(go/method run ^int [^{:tag (* stLoopL)} s ^{:tag (* frame)} f]
+  (when (> (len (.-as s)) 0)
+    (setAll (.-args (.-b s)) (.-as s) f))
+  (while true
+    (let [sig (.run (.-b s) f)]
+      (when (or (== sig sContinue) (== sig (.-cont s)))
+        (continue))
+      (when (or (== sig sYield) (== sig (.-brk s)))
+        (return sNext))
+      (return sig)))
+  sNext)
+
+(go/type stContinueL (struct ^{:tag (* label)} lb ^{:tag (slice expr)} as))
+(go/method run ^int [^{:tag (* stContinueL)} s ^{:tag (* frame)} f]
+  (let [ls (.-args (.-lb s))]
+    (when (!= (len (.-as s)) (len ls))
+      (raise (refused (fmt/Sprintf "scf.continue: %d values for %d loop arguments" (len (.-as s)) (len ls)))))
+    (when (> (len ls) 0)
+      (setAll ls (.-as s) f))
+    (.-cont (.-lb s))))
+
+;; "scf.switch" (CR9b-9 (a); :default true or a case's index since scf 7, queue 713)
+(go/type stSwitch (struct ^expr x ^{:tag (map int64 int)} m ^int dflt ^{:tag (slice (* blk))} bs))
+(go/method run ^int [^{:tag (* stSwitch)} s ^{:tag (* frame)} f]
+  (let [k (.ev (.-x s) f)
+        (values i ok) (aget (.-m s) (jl k))
+        j i]
+    (when (not ok)
+      (when (< (.-dflt s) 0)
+        (let [t ""]
+          (when (!= k nil)
+            (set! t (.String (jrt/ToString k))))
+          (raise (jrt/IllegalStateException_New_String (jrt/Str (+ "scf.switch: no case for " t))))))
+      (set! j (.-dflt s)))
+    (let [sig (.run (aget (.-bs s) j) f)]
+      (when (== sig sYield)
+        (return sNext))
+      sig)))
+
+;; "obj.eq": identical?
+(go/type stEq (struct ^int r ^expr x ^expr y))
+(go/method run ^int [^{:tag (* stEq)} s ^{:tag (* frame)} f]
+  (let [x (.ev (.-x s) f)
+        y (.ev (.-y s) f)]
+    (put f (.-r s) (boolv (lang/Util_Identical_O_O__Z x y)))
+    sNext))
+
+;; "obj.array-len", "obj.array-get", "obj.array-set" (:store-check)
+(go/type stArrayLen (struct ^int r ^expr x))
+(go/method run ^int [^{:tag (* stArrayLen)} s ^{:tag (* frame)} f]
+  (let [v (.ev (.-x s) f)]
+    (when (== v nil)
+      (raise (jrt/NPE)))
+    (put f (.-r s) (.Ref (jrt/Integer_ValueOf_I__Integer (jrt/Array_GetLength_O__I v))))
+    sNext))
+
+(go/func arrayIndex "arrayIndex is index i of array a, checked (corejrt.ae's array-index): nil raises NullPointerException, an index
+out of the bounds ArrayIndexOutOfBoundsException with Java's message.\n"
+  ^int32 [^any a ^any i]
+  (when (== a nil)
+    (raise (jrt/NPE)))
+  (let [n (conv int64 (jrt/Array_GetLength_O__I a))
+        k (jl i)]
+    (when (not (and (>= k 0) (< k n)))
+      (raise (jrt/ArrayIndexOutOfBoundsException_New_String (jrt/Str (fmt/Sprintf "Index %d out of bounds for length %d" k n)))))
+    (conv int32 k)))
+
+(go/type stArrayGet (struct ^int r ^expr x ^expr i))
+(go/method run ^int [^{:tag (* stArrayGet)} s ^{:tag (* frame)} f]
+  (let [v (.ev (.-x s) f)
+        k (arrayIndex v (.ev (.-i s) f))]
+    (put f (.-r s) (jrt/Array_Get_O_I__O v k))
+    sNext))
+
+(go/type stArraySet (struct ^int r ^expr x ^expr i ^expr y ^bool sc))
+(go/method run ^int [^{:tag (* stArraySet)} s ^{:tag (* frame)} f]
+  (let [v (.ev (.-x s) f)
+        iv (.ev (.-i s) f)
+        e (.ev (.-y s) f)
+        k (arrayIndex v iv)]
+    (when (and (.-sc s) (!= e nil))
+      (let [c (.GetComponentType__Class (jrt/GetClass v))]
+        (when (not (.IsInstance_O__Z c e))
+          (raise (jrt/ArrayStoreException_New_String (.GetName__String (jrt/GetClass e)))))))
+    (jrt/Array_Set_O_I_O__V v k e)
+    (put f (.-r s) e)
+    sNext))
+
+;; "obj.array-new" with :dims, a world, or a primitive :class
+(go/type stArrayDims (struct ^int r ^{:tag (* lazy)} c ^{:tag (slice expr)} as))
+(go/method run ^int [^{:tag (* stArrayDims)} s ^{:tag (* frame)} f]
+  (let [ds (make (slice int32) (len (.-as s)))]
+    (range [i x (.-as s)]
+      (aset ds i (conv int32 (jl (.ev x f)))))
+    (range [_ d ds]
+      (when (< d 0)
+        (raise (jrt/NegativeArraySizeException_New_String (jrt/Str (fmt/Sprintf "%d" d))))))
+    (let [c (assert (* jrt/Class) (.get (.-c s)))]
+      (if (== (len ds) 1)
+        (put f (.-r s) (jrt/Array_NewInstance_Class_I__O c (aget ds 0)))
+        (put f (.-r s) (jrt/Array_NewInstance_Class_I1__O c (jrt/IntArrayOf (spread ds))))))
+    sNext))
+
+(go/type stArrayOf (struct ^int r ^{:tag (* lazy)} c ^{:tag (slice expr)} as))
+(go/method run ^int [^{:tag (* stArrayOf)} s ^{:tag (* frame)} f]
+  (let [vs (make (slice any) (len (.-as s)))]
+    (range [i x (.-as s)]
+      (aset vs i (.ev x f)))
+    (let [arr (jrt/Array_NewInstance_Class_I__O (assert (* jrt/Class) (.get (.-c s))) (conv int32 (len vs)))]
+      (range [i v vs]
+        (jrt/Array_Set_O_I_O__V arr (conv int32 i) v))
+      (put f (.-r s) arr))
+    sNext))
+
+;; "obj.monitor" (CR9b-8 (a)): entered before the region, exited on every exit of it (Clojure's locking)
+(go/type stMonitor (struct ^expr x ^{:tag (* blk)} b))
+(go/method run ^int [^{:tag (* stMonitor)} s ^{:tag (* frame)} f]
+  (let [o (.ev (.-x s) f)]
+    (when (== o nil)
+      (raise (jrt/NPE)))
+    (jrt/MonitorEnter o)
+    (defer (jrt/MonitorExit o))
+    (let [sig (.run (.-b s) f)]
+      (when (== sig sYield)
+        (return sNext))
+      sig)))
+
+;; "obj.call", "obj.new", "obj.get", "obj.set" with a world (CR9b-1 (a), CR9b-2 (a)): resolved at the first run
+(go/type stWCall "stWCall is obj.call ((:call w) attrs n), or obj.new {:member} ((:new w) attrs): its function of the operands'
+Object[].\n"
+  (struct ^int r ^{:tag (* lazy)} z ^{:tag (slice expr)} as))
+(go/method run ^int [^{:tag (* stWCall)} s ^{:tag (* frame)} f]
+  (let [vs (objects (.-as s) f)]
+    (put f (.-r s) (.Invoke_O__O (lang/IFn_Cast (.get (.-z s))) (.Ref vs)))
+    sNext))
+
+(go/type stWAlloc "stWAlloc is obj.new {:class C} ((:alloc w) C): C's initialization, then the allocation.\n"
+  (struct ^int r ^{:tag (* lazy)} z))
+(go/method run ^int [^{:tag (* stWAlloc)} s ^{:tag (* frame)} f]
+  (put f (.-r s) (.Invoke__O (lang/IFn_Cast (.get (.-z s)))))
+  sNext)
+
+(go/type stWGet "stWGet is obj.get ((:get w) attrs), of the class when x is nil (:static).\n"
+  (struct ^int r ^{:tag (* lazy)} z ^expr x))
+(go/method run ^int [^{:tag (* stWGet)} s ^{:tag (* frame)} f]
+  (let [^any o nil]
+    (when (!= (.-x s) nil)
+      (set! o (.ev (.-x s) f)))
+    (put f (.-r s) (.Invoke_O__O (lang/IFn_Cast (.get (.-z s))) o))
+    sNext))
+
+(go/type stWSet "stWSet is obj.set ((:set w) attrs), of the class when x is nil (:static): the value its result.\n"
+  (struct ^int r ^{:tag (* lazy)} z ^expr x ^expr v))
+(go/method run ^int [^{:tag (* stWSet)} s ^{:tag (* frame)} f]
+  (let [^any o nil]
+    (when (!= (.-x s) nil)
+      (set! o (.ev (.-x s) f)))
+    (let [y (.ev (.-v s) f)]
+      (.Invoke_O_O__O (lang/IFn_Cast (.get (.-z s))) o y)
+      (put f (.-r s) y))
+    sNext))
+
+;; "obj.cast", "obj.is" with a world: the world's class (interp's Klass, else the runtime's Class), Compiler$CF$Rt's isInstance;
+;; a failed cast the host's checkCast (its ClassCastException), else one naming :class
+(go/type stWIs (struct ^int r ^{:tag (* lazy)} ck ^expr x))
+(go/method run ^int [^{:tag (* stWIs)} s ^{:tag (* frame)} f]
+  (let [w (assert (* wclass) (.get (.-ck s)))]
+    (put f (.-r s) (boolv (lang/Compiler_CF_Rt_IsInstance_Class_Compiler_CF_Klass_O__Z (.-c w) (.-k w) (.ev (.-x s) f))))
+    sNext))
+
+(go/type stWCast (struct ^int r ^{:tag (* lazy)} ck ^expr x ^bool nn ^string cn))
+(go/method run ^int [^{:tag (* stWCast)} s ^{:tag (* frame)} f]
+  (let [v (.ev (.-x s) f)
+        w (assert (* wclass) (.get (.-ck s)))]
+    (switch
+      (case [(== v nil)]
+        (when (.-nn s)
+          (raise (jrt/NPE))))
+      (case [(lang/Compiler_CF_Rt_IsInstance_Class_Compiler_CF_Klass_O__Z (.-c w) (.-k w) v)])
+      (case [(!= (.-c w) nil)]
+        (lang/Compiler_CF_Rt_Init)
+        (.CheckCast_Class_O__O lang/Compiler_CF_Rt_HOST (.-c w) v))
+      (default
+        (raise (jrt/ClassCastException_New_String
+                 (jrt/Str (+ "class " (.String (.GetName__String (jrt/GetClass v))) " cannot be cast to class " (.-cn s)))))))
+    (put f (.-r s) v)
+    sNext))
+
+;; "obj.closure" with :iface (CR9b-12 (a)): the clause a closure over a copy of its frame (CR9b-18: the captured values are
+;; effectively final, JLS 15.27.2), wrapped as an object of the interface's class by (:lambda w); the control live-frame
+;; (CR9-39): the live frame
+(go/type stJClosure (struct ^int r ^{:tag (* jfn)} k ^{:tag (* lazy)} z ^bool live))
+(go/method run ^int [^{:tag (* stJClosure)} s ^{:tag (* frame)} f]
+  (let [up f]
+    (when (not (.-live s))
+      (set! up (newFrame (.-up f) (len (.-s f))))
+      (copy (.-s up) (.-s f)))
+    (let [c (lang/Compiler_AOTRestFn_New_O_Class_IPersistentMap_I (addr (lit jlam :k (.-k s) :up up)) nil nil 0)]
+      (put f (.-r s) (.Invoke_O__O (lang/IFn_Cast (.get (.-z s))) (.Ref c))))
+    sNext))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; cr9b-step
+
+(go/method javaStep "javaStep is operation o's step when it is the Java forms' (an operation or an attribute CR9 does not take;
+corejrt.ae's cr9b-step), else nil; its results' slots already defined (r the first's, -1 none).\n"
+  ^step [^{:tag (* loader)} l ^cx c ^form o ^{:tag (slice expr)} rd ^int r]
+  (let [a (.-attrs o)
+        fs (.-fs c)
+        regs (.-regions o)
+        w (.-world l)
+        attrs (fn ^any [] (cljOf (.-attrs o)))]
+    (switch (.-name o)
+      ;; "core.return": a value-less return (a void method's)
+      (case ["core.return"]
+        (when (== (len rd) 0)
+          (return (addr (lit stReturn)))))
+
+      ;; "place.local", "place.get", "place.set"
+      (case ["place.local"]
+        (let [s (addr (lit stPlaceLocal :r r))]
+          (when (> (len rd) 0)
+            (set! (.-x s) (aget rd 0)))
+          (return s)))
+      (case ["place.get"]
+        (return (addr (lit stPlaceGet :r r :x (aget rd 0)))))
+      (case ["place.set"]
+        (let [(values d i) (.placeOf l fs (aget (.-args o) 0))]
+          (return (addr (lit stPlaceSet :r r :d d :i i :v (aget rd 1))))))
+
+      ;; "scf.block": one region and a :label (Java's), present (corejrt.ae's contains?: queue 744), whatever its value
+      (case ["scf.block"]
+        (when (or (!= (len regs) 1) (not (hasAttr a "label")))
+          (fail "scf.block: one region and a :label (Java's), not %d regions, %v" (len regs) a))
+        (let [lb (addr (lit label :name (labelKey (attr a "label")) :brk (.sig l) :cont -1 :slot r :up (.-labels c)))
+              in (.at c r)]
+          (set! (.-labels in) lb)
+          (return (addr (lit stBlockL :b (.block l in (regionBlock (aget regs 0)) false) :brk (.-brk lb))))))
+      (case ["scf.break"]
+        (let [lb (findLabel (.-labels c) (labelKey (attr a "label")))
+              s (addr (lit stBreak))]
+          (when (== lb nil)
+            (fail "scf.break to %v, no such label around" (attr a "label")))
+          (set! (.-slot s) (.-slot lb))
+          (set! (.-brk s) (.-brk lb))
+          (when (> (len rd) 0)
+            (set! (.-x s) (aget rd 0)))
+          (return s)))
+
+      ;; "scf.loop" with :label
+      (case ["scf.loop"]
+        (when (truthy (attr a "label"))
+          (let [bl (regionBlock (aget regs 0))]
+            (when (!= (len (blockArgs bl)) (len rd))
+              (fail "scf.loop: %d values for %d arguments" (len rd) (len (blockArgs bl))))
+            (let [lb (addr (lit label :name (labelKey (attr a "label")) :brk (.sig l) :cont (.sig l) :slot r :up (.-labels c)))
+                  in (.at c r)]
+              (set! (.-labels in) lb)
+              (let [b (.block l in bl true)]
+                (set! (.-args lb) (.-args b))
+                (return (addr (lit stLoopL :as rd :b b :brk (.-brk lb) :cont (.-cont lb)))))))))
+
+      ;; "scf.continue" with :label
+      (case ["scf.continue"]
+        (when (truthy (attr a "label"))
+          (let [lb (findLabel (.-labels c) (labelKey (attr a "label")))]
+            (when (== lb nil)
+              (fail "scf.continue to %v, no such loop around" (attr a "label")))
+            (when (< (.-cont lb) 0)
+              (fail "scf.continue to %v: a block, no loop" (attr a "label")))
+            (return (addr (lit stContinueL :lb lb :as rd))))))
+
+      ;; "scf.switch"
+      (case ["scf.switch"]
+        (when (!= (attr a "on") nil)
+          (fail "scf.switch :on %v: integer keys only (Java's)" (attr a "on")))
+        (let [(values cases ok) (assert Vec (attr a "cases"))
+              d (attr a "default")
+              n (len cases)
+              want n
+              dflt -1]
+          (when (not ok)
+            (fail "scf.switch: :cases is no vector"))
+          (when (== d (conv any true))
+            (inc! want))
+          (when (!= want (len regs))
+            (fail "scf.switch: %d :cases, :default %v, for %d regions" n d (len regs)))
+          (type-switch [dv d]
+            ;; true the last region; false refused, as corejrt.ae refuses it (queue 744)
+            (case [bool]
+              (when (not dv)
+                (fail "scf.switch: :default %v" d))
+              (set! dflt n))
+            (case [int64]
+              (when (or (< dv 0) (>= dv (conv int64 n)))
+                (fail "scf.switch: :default %v" d))
+              (set! dflt (conv int dv)))
+            (default
+              (when (!= d nil)
+                (fail "scf.switch: :default %v" d))))
+          (let [m (make (map int64 int))
+                bs (make (slice (* blk)) (len regs))]
+            (range [i cv cases]
+              (let [(values vs ok2) (assert Vec cv)]
+                (when (not ok2)
+                  (fail "scf.switch: a case is no vector: %v" cv))
+                (range [_ v vs]
+                  (let [(values kv ok3) (assert int64 v)]
+                    (when (not ok3)
+                      (fail "scf.switch: a case's key is no integer: %v" v))
+                    (aset m kv i)))))
+            (range [i rg regs]
+              (aset bs i (.block l (.at c r) (regionBlock rg) false)))
+            (return (addr (lit stSwitch :x (aget rd 0) :m m :dflt dflt :bs bs))))))
+
+      ;; num 6, in a Java unit
+      (case ["num.int" "num.float" "num.cmp" "num.conv"]
+        (when (.-java l)
+          (let [^any nf nil]
+            (switch (.-name o)
+              (case ["num.int"] (set! nf (javaNumInt a)))
+              (case ["num.float"] (set! nf (javaNumFloat a)))
+              (case ["num.cmp"] (set! nf (javaNumCmp a)))
+              (case ["num.conv"] (set! nf (javaNumConv a))))
+            (switch (len rd)
+              (case [1]
+                (when [(values g ok) (assert (func [any] [any]) nf)] ok
+                  (return (addr (lit stNum1 :r r :f g :a (aget rd 0))))))
+              (case [2]
+                (when [(values g ok) (assert (func [any any] [any]) nf)] ok
+                  (return (addr (lit stNum2 :r r :f g :a (aget rd 0) :b (aget rd 1)))))))
+            (fail "%s: %d operands" (.-name o) (len rd)))))
+
+      (case ["obj.eq"]
+        (return (addr (lit stEq :r r :x (aget rd 0) :y (aget rd 1)))))
+
+      (case ["obj.array-len"]
+        (return (addr (lit stArrayLen :r r :x (aget rd 0)))))
+      (case ["obj.array-get"]
+        (return (addr (lit stArrayGet :r r :x (aget rd 0) :i (aget rd 1)))))
+      (case ["obj.array-set"]
+        (return (addr (lit stArraySet :r r :x (aget rd 0) :i (aget rd 1) :y (aget rd 2) :sc (truthy (attr a "store-check"))))))
+
+      (case ["obj.array-new"]
+        (when (or (truthy (attr a "dims")) (!= w nil) (!= (primNamed (attrStr a "class")) nil))
+          (let [cn (attrStr a "class")]
+            (when (== cn "")
+              (set! cn "java.lang.Object"))
+            (when (truthy (attr a "dims"))
+              (return (addr (lit stArrayDims :r r :c (.classOf l cn) :as rd))))
+            (return (addr (lit stArrayOf :r r :c (.classOf l cn) :as rd))))))
+
+      (case ["obj.monitor"]
+        (return (addr (lit stMonitor :x (aget rd 0) :b (.block l (.at c r) (regionBlock (aget regs 0)) false)))))
+
+      ;; the world's members
+      (case ["obj.call"]
+        (when (!= w nil)
+          (let [n (len rd)]
+            (return (addr (lit stWCall :r r :as rd
+                               :z (newLazy (fn ^any [] (.Invoke_O_O__O (worldFn w "call") (attrs) (lng (conv int64 n)))))))))))
+      (case ["obj.new"]
+        (when (!= w nil)
+          (when [cn (attrStr a "class")] (!= cn "")
+            (return (addr (lit stWAlloc :r r :z (newLazy (fn ^any [] (.Invoke_O__O (worldFn w "alloc") (.Ref (jrt/Str cn)))))))))
+          (return (addr (lit stWCall :r r :as rd :z (newLazy (fn ^any [] (.Invoke_O__O (worldFn w "new") (attrs)))))))))
+      (case ["obj.get"]
+        (when (!= w nil)
+          (let [s (addr (lit stWGet :r r :z (newLazy (fn ^any [] (.Invoke_O__O (worldFn w "get") (attrs))))))]
+            (when (not (truthy (attr a "static")))
+              (set! (.-x s) (aget rd 0)))
+            (return s))))
+      (case ["obj.set"]
+        (when (!= w nil)
+          (let [s (addr (lit stWSet :r r :z (newLazy (fn ^any [] (.Invoke_O__O (worldFn w "set") (attrs))))))]
+            (if (truthy (attr a "static"))
+              (set! (.-v s) (aget rd 0))
+              (do (set! (.-x s) (aget rd 0))
+                  (set! (.-v s) (aget rd 1))))
+            (return s))))
+      (case ["obj.cast" "obj.is"]
+        (when (!= w nil)
+          (let [cn (attrStr a "class")
+                ck (newLazy (fn ^any [] (.worldClass l cn)))]
+            (when (== (.-name o) "obj.is")
+              (return (addr (lit stWIs :r r :ck ck :x (aget rd 0)))))
+            (return (addr (lit stWCast :r r :ck ck :x (aget rd 0) :nn (truthy (attr a "non-null")) :cn cn))))))
+
+      ;; "obj.closure" with :iface
+      (case ["obj.closure"]
+        (when (truthy (attr a "iface"))
+          (when (!= (len regs) 1)
+            (fail "obj.closure :iface: one region"))
+          (let [k (.javaFn l fs (regionBlock (aget regs 0)))]
+            (return (addr (lit stJClosure :r r :k k :live (.-live l)
+                               :z (newLazy (fn ^any [] (.Invoke_O__O (worldFn w "lambda") (attrs)))))))))))
+    nil))
+
+(go/method javaClassConst "javaClassConst is core.const {:class} of a unit with a world (cr9b-step's \"core.const\"): a step writing
+slot r, the class resolved at its first run.\n"
+  ^step [^{:tag (* loader)} l ^int r ^string cn]
+  (addr (lit stClassConst :r r :z (newLazy (fn ^any [] (.Ref (.-c (.worldClass l cn))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; dead values (CR9b-27 (a), queue 718): corejrt.ae's dead-values-cleared
+
+(go/type stKill "stKill is a step that, completing normally, clears the slots of the values whose last use it is.\n"
+  (struct ^step st ^{:tag (slice int)} ks))
+(go/method run ^int [^{:tag (* stKill)} k ^{:tag (* frame)} f]
+  (let [sig (.run (.-st k) f)]
+    (when (== sig sNext)
+      (range [_ i (.-ks k)]
+        (aset (.-s f) i nil)))
+    sig))
+
+(go/func symsIn "symsIn calls u with every symbol's name within x (corejrt.ae's (tree-seq coll? seq x)): lists, vectors, sets,
+maps' keys and values.\n"
+  [^any x ^{:tag (func [string])} u]
+  (type-switch [v x]
+    (case [Sym] (u (conv string v)))
+    (case [List] (range [_ e v] (symsIn e u)))
+    (case [Vec] (range [_ e v] (symsIn e u)))
+    (case [Set] (range [_ e v] (symsIn e u)))
+    (case [Map]
+      (range [_ e (.-K v)] (symsIn e u))
+      (range [_ e (.-V v)] (symsIn e u)))))
+
+(go/func deadValuesCleared "deadValuesCleared is a Java unit's block's steps (corejrt.ae's dead-values-cleared): step j, completing
+normally, clears the slots of the values the block's operations define whose last use (in an operation's operands or its
+regions', transitively) is operation j, so that a value no later operation reads keeps nothing reachable (a JVM frame's
+temporaries are popped: t05534 waits for a WeakReference cleared). The block's arguments are never cleared (scf.continue and a
+handler write them); a Java closure copies its frame at creation (CR9b-18), so a value cleared after it lives on in the copy.
+A constant has no slot here (load.ae's exLit), so none is cleared. ops the block's operations, sts their steps (nil: a
+constant).\n"
+  ^{:tag (slice step)} [^{:tag (* scope)} fs ^{:tag (slice form)} ops ^{:tag (slice step)} sts]
+  (let [defs (make (map string int))
+        lastUse (make (map string int))
+        kills (make (map int (slice int)))]
+    (range [j o ops]
+      (range [_ nm (.-res o)]
+        (aset defs nm j)
+        (aset lastUse nm j)))
+    (range [j o ops]
+      (let [jj j
+            u (fn [^string nm]
+                (when [(values _ ok) (aget defs nm)] ok
+                  (aset lastUse nm jj)))]
+        (range [_ nm (.-args o)]
+          (u nm))
+        (range [_ rg (.-regions o)]
+          (symsIn rg u))))
+    (range [nm j lastUse]
+      (when [(values i ok) (aget (.-slots fs) nm)] ok
+        (aset kills j (append (aget kills j) i))))
+    (let [out (make (slice step) (len sts))]
+      (range [j s sts]
+        (aset out j s)
+        (when [ks (aget kills j)] (and (!= s nil) (> (len ks) 0))
+          (aset out j (addr (lit stKill :st s :ks ks)))))
+      out)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a Java function (corejrt.ae's compile-java-fn) and its closures
+
+(go/type jfn "jfn is a Java method's region or a closure's clause loaded (corejrt.ae's compile-java-fn): its block's arguments'
+slots (the arguments), its frame's size, its block.\n"
+  (struct ^{:tag (slice int)} args ^int size ^{:tag (* blk)} body))
+
+(go/method javaFn "javaFn loads block bl as a function inside scope up (nil: a method's): its own scope, no yield, loop or label
+around it.\n"
+  ^{:tag (* jfn)} [^{:tag (* loader)} l ^{:tag (* scope)} up ^List bl]
+  (let [fs (newScope up)
+        b (.block l (lit cx :fs fs :yield -1) bl false)]
+    (addr (lit jfn :args (.-args b) :size (.-n fs) :body b))))
+
+(go/method invoke "invoke runs the function in a frame inside parent, its arguments vs: its core.return's value, nil when it
+ends.\n"
+  ^any [^{:tag (* jfn)} k ^{:tag (* frame)} parent ^{:tag (slice any)} vs]
+  (when (!= (len vs) (len (.-args k)))
+    (raise (refused (fmt/Sprintf "a Java region of %d arguments called with %d" (len (.-args k)) (len vs)))))
+  (let [f (newFrame parent (.-size k))]
+    (range [i s (.-args k)]
+      (aset (.-s f) s (aget vs i)))
+    (let [sig (.run (.-body k) f)]
+      (when (== sig sReturn)
+        (return (.-ret f)))
+      (when (or (== sig sNext) (== sig sYield))
+        (return nil))
+      (raise (refused (fmt/Sprintf "a Java region left by signal %d" sig)))
+      nil)))
+
+(go/type jlam "jlam is a Java closure's body inside its Compiler$AOTRestFn of no required arguments (corejrt.ae's (fn [& args] (inv
+parent (object-array args)))): its function and the frame it closes over (the first word the header jrt's objects begin
+with). Its fixed arities up to 3 skip the seq.\n"
+  (struct ^uint64 hdr ^{:tag (* jfn)} k ^{:tag (* frame)} up))
+
+(go/method DoInvoke_O_O__O ^any [^{:tag (* jlam)} c ^any self ^any rest]
+  (.invoke (.-k c) (.-up c) (.-A (lang/RT_SeqToArray_ISeq__O1 (lang/RT_Seq_O__ISeq rest)))))
+(go/method Invoke_O__O ^any [^{:tag (* jlam)} c ^any self]
+  (.invoke (.-k c) (.-up c) (lit (slice any))))
+(go/method Invoke_O_O__O ^any [^{:tag (* jlam)} c ^any self ^any a0]
+  (.invoke (.-k c) (.-up c) (lit (slice any) a0)))
+(go/method Invoke_O_O_O__O ^any [^{:tag (* jlam)} c ^any self ^any a0 ^any a1]
+  (.invoke (.-k c) (.-up c) (lit (slice any) a0 a1)))
+(go/method Invoke_O_O_O_O__O ^any [^{:tag (* jlam)} c ^any self ^any a0 ^any a1 ^any a2]
+  (.invoke (.-k c) (.-up c) (lit (slice any) a0 a1 a2)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the load (corejrt.ae's load-java-unit) and the entry arbace.kernel.corejrt-go/load-java-unit
+
+(go/type JavaUnit "JavaUnit is a loaded unit.java: its nest's name, its :methods (the reader's), its regions' functions in order.\n"
+  (struct ^string Name ^any Methods ^{:tag (slice (* jfn))} Fns))
+
+(go/func LoadJava
+  "LoadJava reads unit text s (one unit.java, arbace.kernel.java's) and loads it in world w (arbace.kernel.java's world, a map
+of IFns): each region a Java function of its method. The controls of ARBACE_CORE_CONTROL: live-frame (a closure over the live
+frame, CR9-39), keep-values (no dead value cleared, CR9b-27). A unit the evaluator does not take is refused: the error.\n"
+  [^string s ^any w] :results [^{:tag (* JavaUnit)} u ^error err]
+  (defer ((fn []
+            (when [p (recover)] (!= p nil)
+              (when [(values rf ok) (assert (* refusal) p)] ok
+                (set! u nil)
+                (set! err (fmt/Errorf "%s" (.-msg rf)))
+                (return))
+              (panic p)))))
+  (let [(values forms rerr) (Read s)]
+    (when (!= rerr nil)
+      (return nil rerr))
+    (let [^{:tag (* form)} uo nil
+          n 0]
+      (range [_ x forms]
+        (when [(values xl ok) (assert List x)] (and ok (> (len xl) 2) (== (aget xl 0) (conv any (conv Sym "op")))
+                                                    (== (aget xl 2) (conv any (conv Sym "unit.java"))))
+          (inc! n)
+          (let [f (parseOp x)]
+            (set! uo (addr f)))))
+      (when (!= n 1)
+        (fail "one unit.java expected, %d found" n))
+      (let [ctl (os/Getenv "ARBACE_CORE_CONTROL")
+            l (addr (lit loader :globals (make (map string (* lang/Var))) :dynamic (make (map string bool))
+                         :java true :world w :live (== ctl "live-frame") :keep (== ctl "keep-values")))]
+        (set! u (addr (lit JavaUnit :Name (attrStr (.-attrs uo) "name") :Methods (attr (.-attrs uo) "methods"))))
+        (range [_ rg (.-regions uo)]
+          (set! (.-Fns u) (append (.-Fns u) (.javaFn l nil (regionBlock rg)))))
+        (return u nil)))))
+
+(go/type jentry "jentry is a method's function inside its Compiler$AOTFn (corejrt.ae's (fn [^objects args] (inv nil args))).\n"
+  (struct ^uint64 hdr ^{:tag (* jfn)} k))
+
+(go/method Invoke_O_O__O ^any [^{:tag (* jentry)} e ^any self ^any a]
+  (when (== a nil)
+    (raise (jrt/NPE)))
+  (let [(values arr ok) (assert (* jrt/RefArray) a)]
+    (when (not ok)
+      (raise (jrt/ClassCast a (.ArrayType__Class jrt/Object_class))))
+    (.invoke (.-k e) nil (.-A arr))))
+
+(go/type loadJavaFn "loadJavaFn is load-java-unit's body: (load-java-unit ROOT TEXT WORLD).\n" (struct ^uint64 hdr))
+
+(go/method Invoke_O_O_O_O__O
+  "Invoke_O_O_O_O__O loads unit text t in world w: {:name C :methods [[CLASS KEY] ...] :fns [FN ...]}, as
+arbace.kernel.corejrt/load-java-unit gives it, each FN the region of the method of its index, (FN OBJECTS) its value; a unit
+refused raises the ex-info. root (the checkout, for corejrt.ae's table check) is not read: the unit reaching the twin was
+judged by the kernel (arbace.kernel.java's load-entries!, judge-unit).\n"
+  ^any [^{:tag (* loadJavaFn)} b ^any self ^any root ^any t ^any w]
+  (let [(values u err) (LoadJava (unitText t) w)]
+    (when (!= err nil)
+      (raise (refused (.Error err))))
+    (let [fs (jrt/NewRefArray jrt/Object_class (conv int32 (len (.-Fns u))))]
+      (range [i k (.-Fns u)]
+        (aset (.-A fs) i (.Ref (lang/Compiler_AOTFn_New_O_Class_IPersistentMap (addr (lit jentry :k k)) nil nil))))
+      (conv any (lang/RT_Map_O1__IPersistentMap
+              (jrt/RefArrayOf jrt/Object_class (kw "name") (.Ref (jrt/Str (.-Name u)))
+                              (kw "methods") (cljOf (.-Methods u))
+                              (kw "fns") (lang/RT_Vector_O1__IPersistentVector fs)))))))

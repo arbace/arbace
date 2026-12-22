@@ -8,7 +8,7 @@ cp -r "$root/bin" "$root/arbace" "$tree/"; cp -r "$root/test/cpp/." "$tree/test/
 # 1. a tarball that ends early (its digest pinned in the copy): tar fails, nothing is marked extracted
 # (review 018's R9: the tarball is the host's, as bin/repr-cpp finds it; the pin is read from the copy, and the copy must change,
 # else pp-check would stop at its digest check before tar and this part would pass without reaching the extraction)
-main=$root; case $root in */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
+main=$root; case $root in */.tmp/gate-clean/*) main=${root%%/.tmp/gate-clean/*} ;; */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
 tb=${REPR_CPP_GCC_TARBALL:-$main/.tmp/c1/gcc/gcc-15.2.0.tar.xz}
 head -c 2000000 "$tb" > "$t/short.tar.xz"
 sum=$(sha256sum "$t/short.tar.xz" | cut -d' ' -f1)

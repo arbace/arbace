@@ -1,0 +1,603 @@
+;; corejrt: a unit loaded (doc/core/SPEC.md §21.6), as arbace.kernel.corejrt's load-unit loads it: every operation a step of
+;; its block, a region a block, a region that runs as a procedure (a closure's clause, a top-level form) a function whose frame
+;; holds every value its operations and inline regions define, one slot each. A value is used through an expression (run.ae):
+;; a slot of its own frame, of the frame one up, or d frames up; a constant (core.const) is no step and no slot, its value made
+;; once at load and given to every use (coremanaged's exLit, CR7-E6 (a)), a name of its function's scope as a slot is
+;; (corejrt.ae's core.const writes a slot of its own function: queue 744). A region inline in its function (scf.if, scf.loop,
+;; dc.prompt's two, dc.wind's three) yields into its operation's result; scf.continue writes its loop's block arguments. The
+;; unit reaching the evaluator was judged by the kernel (arbace.kernel.clojure's judge-unit: printed, read back, the control
+;; checker); an operation the evaluator has no step for is refused at load, naming it.
+(in-ns 'go.arbace.corejrt)
+
+(go/file "load.go"
+  :imports [[fmt "fmt"] [strconv "strconv"] [strings "strings"] [jrt "arbace/jrt"] [lang "arbace/lang"]])
+
+(go/type form "form is an operation's text: results, name, operands, regions, attributes.\n"
+  (struct ^{:tag (slice string)} res ^string name ^{:tag (slice string)} args ^{:tag (slice any)} regions ^Map attrs))
+
+(go/type refusal "refusal is a unit the evaluator refuses: the message.\n" (struct ^string msg))
+
+(go/func fail "fail refuses the unit." [^string format & ^{:tag (slice any)} a]
+  (panic (addr (lit refusal :msg (fmt/Sprintf format (spread a))))))
+
+(go/func names ^{:tag (slice string)} [^any x ^string what]
+  (let [(values v ok) (assert Vec x)
+        ^{:tag (slice string)} out nil]
+    (when (not ok)
+      (fail "%s: not a vector" what))
+    (range [_ e v]
+      (let [(values s ok2) (assert Sym e)]
+        (when (not ok2)
+          (fail "%s: %v is no value's name" what e))
+        (set! out (append out (conv string s)))))
+    out))
+
+(go/func parseOp ^form [^any x]
+  (let [(values l ok) (assert List x)]
+    (when (or (not ok) (< (len l) 4) (!= (aget l 0) (conv any (conv Sym "op"))))
+      (fail "not an operation: %v" x))
+    (let [(values nm ok2) (assert Sym (aget l 2))]
+      (when (not ok2)
+        (fail "an operation's name is no symbol: %v" (aget l 2)))
+      (let [f (lit form :res (names (aget l 1) "results") :name (conv string nm) :args (names (aget l 3) "operands"))]
+        (for [i 4] (< (+ i 1) (len l)) (set! i + 2)
+          (switch (aget l i)
+            (case [(conv any (conv Kw "regions"))]
+              (let [(values rs ok3) (assert Vec (aget l (+ i 1)))]
+                (when (not ok3)
+                  (fail "%s: :regions is no vector" (.-name f)))
+                (set! (.-regions f) rs)))
+            (case [(conv any (conv Kw "attrs"))]
+              (let [(values m ok3) (assert Map (aget l (+ i 1)))]
+                (when (not ok3)
+                  (fail "%s: :attrs is no map" (.-name f)))
+                (set! (.-attrs f) m)))))
+        f))))
+
+(go/func attr "attr is the attribute k of m, nil when absent.\n" ^any [^Map m ^string k]
+  (range [i x (.-K m)]
+    (when (== x (conv any (conv Kw k)))
+      (return (aget (.-V m) i))))
+  nil)
+
+(go/func hasAttr "hasAttr is whether m has the attribute k, its value nil too (Clojure's contains?).\n" ^bool [^Map m ^string k]
+  (range [_ x (.-K m)]
+    (when (== x (conv any (conv Kw k)))
+      (return true)))
+  false)
+
+(go/func attrStr "attrStr is the attribute k of m as a string (a string, keyword or symbol), \"\" when absent.\n"
+  ^string [^Map m ^string k]
+  (let [v (attr m k)]
+    (type-switch [s v]
+      (case [string] (return s))
+      (case [Kw] (return (conv string s)))
+      (case [Sym] (return (conv string s))))
+    ""))
+
+(go/func attrTrue ^bool [^Map m ^string k] (== (attr m k) (conv any true)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scopes: a function's slots as it loads
+
+(go/type scope "scope is a function's frame as it loads: the scope around it, its values' slots, its size, its constants' values
+(queue 744: a constant is its function's, as corejrt.ae's core.const writes a slot of its function's frame; a name is in
+slots or in consts, never both).\n"
+  (struct ^{:tag (* scope)} up ^{:tag (map string int)} slots ^int n ^{:tag (map string any)} consts))
+
+(go/func newScope ^{:tag (* scope)} [^{:tag (* scope)} up]
+  (addr (lit scope :up up :slots (make (map string int)) :consts (make (map string any)))))
+
+(go/method def "def gives value nm the scope's next slot (a constant of that name before it no longer seen, as corejrt.ae's
+def-slot! rebinds the name).\n" ^int [^{:tag (* scope)} s ^string nm]
+  (let [i (.-n s)]
+    (inc! (.-n s))
+    (aset (.-slots s) nm i)
+    (delete (.-consts s) nm)
+    i))
+
+(go/method defConst "defConst makes value nm the constant v in the scope (a slot of that name before it no longer seen); a
+constant defined twice in one function is refused (CR9-26 (a)).\n" [^{:tag (* scope)} s ^string nm ^any v]
+  (when [(values _ dup) (aget (.-consts s) nm)] dup
+    (fail "core.const: %s defined twice" nm))
+  (delete (.-slots s) nm)
+  (aset (.-consts s) nm v))
+
+(go/type loader "loader is a unit's load: its own globals' vars by name (the dynamic ones' names, the names a global-set without
+:declare sets: defined, CR9-60; a defonce's: once, CR9-61), the mode;
+live: the control live-frame (CR9-39), a closure over the live frame inside a loop too. A Java unit's (java.ae, queue 722):
+java (corejrt.ae's cx :java), its world (cx :world, nil in a Clojure unit), keep (the control keep-values, CR9b-27), the
+last signal given to a label (nsig).\n"
+  (struct ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic
+          ^{:tag (map string bool)} defined ^{:tag (map string bool)} once ^bool install ^bool live
+          ^bool java ^any world ^bool keep ^int nsig))
+
+(go/type cx "cx is where an operation loads: its function's scope, the slot its region's yield writes (-1: none), its loop's
+arguments' slots (nil: outside a loop), the labels around it (java.ae; corejrt.ae's cx :labels).\n"
+  (struct ^{:tag (* scope)} fs ^int yield ^{:tag (slice int)} loop ^{:tag (* label)} labels))
+
+(go/method ref "ref is value nm's expression where scope s uses it: the innermost scope's that defines it (corejrt.ae's where), its
+constant's value or its slot d frames up.\n"
+  ^expr [^{:tag (* loader)} l ^{:tag (* scope)} s ^string nm]
+  (let [d 0
+        g s]
+    (while (!= g nil)
+      (when [(values v ok) (aget (.-consts g) nm)] ok
+        (return (addr (lit exLit :v v))))
+      (when [(values i ok) (aget (.-slots g) nm)] ok
+        (switch d
+          (case [0] (return (addr (lit exSlot :i i))))
+          (case [1] (return (addr (lit exUp :i i)))))
+        (return (addr (lit exRef :d d :i i))))
+      (set! g (.-up g))
+      (inc! d))
+    (fail "a value used where it is not defined: %s" nm)
+    nil))
+
+(go/method refs ^{:tag (slice expr)} [^{:tag (* loader)} l ^{:tag (* scope)} s ^{:tag (slice string)} nms]
+  (let [out (make (slice expr) (len nms))]
+    (range [i nm nms]
+      (aset out i (.ref l s nm)))
+    out))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the runtime's classes and members, resolved at load
+
+(go/func classNamed "classNamed is the class of binary name n (RT.classForName), refused when there is none.\n"
+  ^{:tag (* jrt/Class)} [^string n]
+  (let [c ((fn ^{:tag (* jrt/Class)} [] :results [^{:tag (* jrt/Class)} c]
+             (defer ((fn [] (when (!= (recover) nil) (set! c nil)))))
+             (return (lang/RT_ClassForName_String__Class (jrt/Str n)))))]
+    (when (== c nil)
+      (fail "no class %s" n))
+    c))
+
+(go/func primClass "primClass is the primitive class of descriptor character ch, nil for none.\n" ^{:tag (* jrt/Class)} [^byte ch]
+  (switch ch
+    (case [\B] (return jrt/Prim_byte))
+    (case [\C] (return jrt/Prim_char))
+    (case [\D] (return jrt/Prim_double))
+    (case [\F] (return jrt/Prim_float))
+    (case [\I] (return jrt/Prim_int))
+    (case [\J] (return jrt/Prim_long))
+    (case [\S] (return jrt/Prim_short))
+    (case [\Z] (return jrt/Prim_boolean))
+    (case [\V] (return jrt/Prim_void)))
+  nil)
+
+(go/func parseDesc "parseDesc is the classes of descriptor d from position i up to byte stop (or its end), and where it ended.\n"
+  [^string d ^int i ^byte stop] :results [^{:tag (slice (* jrt/Class))} out ^int end]
+  (while (and (< i (len d)) (!= (aget d i) stop))
+    (let [c (aget d i)]
+      (when [p (primClass c)] (!= p nil)
+        (set! out (append out p))
+        (inc! i)
+        (continue))
+      (switch c
+        (case [\L]
+          (let [e (+ i (strings/IndexByte (subslice d i) \;))]
+            (set! out (append out (classNamed (strings/ReplaceAll (subslice d (+ i 1) e) "/" "."))))
+            (set! i (+ e 1))))
+        (case [\[]
+          (let [j i]
+            (while (== (aget d j) \[)
+              (inc! j))
+            (let [e (+ j 1)]
+              (when (== (aget d j) \L)
+                (set! e (+ j (strings/IndexByte (subslice d j) \;) 1)))
+              (set! out (append out (classNamed (strings/ReplaceAll (subslice d i e) "/" "."))))
+              (set! i e))))
+        (default
+          (fail "a descriptor %s" d)))))
+  (return out i))
+
+(go/func methodTypes "methodTypes is \"(..)R\"'s parameter classes and return class.\n"
+  [^string d] :results [^{:tag (slice (* jrt/Class))} ps ^{:tag (* jrt/Class)} r]
+  (when (not (strings/HasPrefix d "("))
+    (fail "a method descriptor %s" d))
+  (let [(values xs e) (parseDesc d 1 \))
+        (values rs _) (parseDesc d (+ e 1) 0)]
+    (when (!= (len rs) 1)
+      (fail "a method descriptor %s" d))
+    (return xs (aget rs 0))))
+
+(go/func splitMember "splitMember is \"C/name\"'s class name and member name.\n" [^string m] :results [string string]
+  (let [i (strings/LastIndex m "/")]
+    (when (< i 0)
+      (fail "a member %s" m))
+    (return (subslice m 0 i) (subslice m (+ i 1)))))
+
+(go/func classArray ^{:tag (* jrt/RefArray)} [^{:tag (slice (* jrt/Class))} ps]
+  (let [a (jrt/NewRefArray jrt/Class_class (conv int32 (len ps)))]
+    (range [i p ps]
+      (aset (.-A a) i p))
+    a))
+
+(go/func lookup "lookup is f's result, nil when it throws (as corejrt.ae's (try ... (catch Throwable _ nil))).\n"
+  ^any [^{:tag (func [] [any])} f]
+  (defer ((fn [] (recover))))
+  (f))
+
+(go/func resolveMethod "resolveMethod is c's method nm of parameters ps: a public one (getMethod), else one c declares.\n"
+  ^{:tag (* jrt/MethodInfo)} [^{:tag (* jrt/Class)} c ^string nm ^{:tag (slice (* jrt/Class))} ps]
+  (.Info (resolveMethodOf c nm ps)))
+
+(go/func resolveMethodOf "resolveMethodOf is resolveMethod's Method (its declaring class asked by CR9-54's dispatch).\n"
+  ^{:tag (* jrt/Method)} [^{:tag (* jrt/Class)} c ^string nm ^{:tag (slice (* jrt/Class))} ps]
+  (let [m (lookup (fn ^any [] (.Ref (.GetMethod_String_Class1__Method c (jrt/Str nm) (classArray ps)))))]
+    (when (== m nil)
+      (set! m (lookup (fn ^any [] (.Ref (.GetDeclaredMethod_String_Class1__Method c (jrt/Str nm) (classArray ps)))))))
+    (when (== m nil)
+      (fail "no method %s/%s %v" (.GoName c) nm ps))
+    (assert (* jrt/Method) m)))
+
+(go/func rootMethod "rootMethod is java.lang.Object's public method nm of parameters ps, nil when it has none.\n"
+  ^{:tag (* jrt/MethodInfo)} [^string nm ^{:tag (slice (* jrt/Class))} ps]
+  (let [m (lookup (fn ^any [] (.Ref (.GetMethod_String_Class1__Method jrt/Object_class (jrt/Str nm) (classArray ps)))))]
+    (when (== m nil)
+      (return nil))
+    (.Info (assert (* jrt/Method) m))))
+
+(go/func boxMember "boxMember is whether \"C/name\" of parameters ps is a box's valueOf of its own primitive (c2j's box): the
+value as it is, every value already the box of its type.\n"
+  ^bool [^string cn ^string nm ^{:tag (slice (* jrt/Class))} ps]
+  (when (or (!= nm "valueOf") (!= (len ps) 1))
+    (return false))
+  (switch (aget ps 0)
+    (case [jrt/Prim_long] (return (== cn "java.lang.Long")))
+    (case [jrt/Prim_double] (return (== cn "java.lang.Double")))
+    (case [jrt/Prim_int] (return (== cn "java.lang.Integer")))
+    (case [jrt/Prim_boolean] (return (== cn "java.lang.Boolean")))
+    (case [jrt/Prim_char] (return (== cn "java.lang.Character"))))
+  false)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the load
+
+(go/func regionBlock "regionBlock is region r's one block.\n" ^List [^any r]
+  (let [(values rl ok) (assert List r)]
+    (when (or (not ok) (!= (len rl) 2) (!= (aget rl 0) (conv any (conv Sym "region"))))
+      (fail "a region of one block expected: %v" r))
+    (let [(values bl ok2) (assert List (aget rl 1))]
+      (when (or (not ok2) (< (len bl) 3) (!= (aget bl 0) (conv any (conv Sym "block"))))
+        (fail "a block expected: %v" (aget rl 1)))
+      bl)))
+
+(go/func blockArgs "blockArgs is block bl's arguments' names.\n" ^{:tag (slice string)} [^List bl]
+  (let [(values as ok) (assert Vec (aget bl 2))
+        ^{:tag (slice string)} out nil]
+    (when (not ok)
+      (fail "a block's arguments are no vector"))
+    (range [_ x as]
+      (let [(values av ok2) (assert Vec x)]
+        (when (or (not ok2) (== (len av) 0))
+          (fail "a block argument is [NAME TYPE]: %v" x))
+        (let [(values nm ok3) (assert Sym (aget av 0))]
+          (when (not ok3)
+            (fail "a block argument's name is no symbol: %v" x))
+          (set! out (append out (conv string nm))))))
+    out))
+
+(go/method block "block loads block bl in c: its arguments' slots (defined first), its steps; loop: a loop's block, its
+arguments the loop's.\n"
+  ^{:tag (* blk)} [^{:tag (* loader)} l ^cx c ^List bl ^bool loop]
+  (let [b (addr (lit blk))]
+    (range [_ nm (blockArgs bl)]
+      (set! (.-args b) (append (.-args b) (.def (.-fs c) nm))))
+    (when loop
+      (set! (.-loop c) (.-args b)))
+    (let [^{:tag (slice form)} ops nil
+          ^{:tag (slice step)} sts nil]
+      (for [j 3] (< j (len bl)) (inc! j)
+        (when [(values _ isKw) (assert Kw (aget bl j))] isKw
+          (inc! j)
+          (continue))
+        (let [o (parseOp (aget bl j))]
+          (set! ops (append ops o))
+          (set! sts (append sts (.op l c o)))))
+      ;; a Java unit's dead values cleared after their last use (CR9b-27 (a); corejrt.ae's compile-block, java.ae's
+      ;; deadValuesCleared), not under the control keep-values
+      (when (and (.-java l) (not (.-keep l)))
+        (set! sts (deadValuesCleared (.-fs c) ops sts)))
+      (range [_ s sts]
+        (when (!= s nil)
+          (set! (.-steps b) (append (.-steps b) s)))))
+    b))
+
+(go/method clauseOf "clauseOf loads block bl as a clause of a closure inside scope up: req parameters, a rest one when rest,
+the fn itself first when self.\n"
+  ^{:tag (* clause)} [^{:tag (* loader)} l ^{:tag (* scope)} up ^List bl ^int req ^bool rest ^bool self]
+  (let [fs (newScope up)
+        k (addr (lit clause :self -1 :rest -1 :req req))
+        b (.block l (lit cx :fs fs :yield -1) bl false)
+        as (.-args b)
+        i 0
+        want req]
+    (when self
+      (inc! want))
+    (when rest
+      (inc! want))
+    (when (!= (len as) want)
+      (fail "a clause of %d parameters (self %v, rest %v) with %d block arguments" req self rest (len as)))
+    (when self
+      (set! (.-self k) (aget as 0))
+      (set! i 1))
+    (set! (.-ps k) (subslice as i (+ i req)))
+    (when rest
+      (set! (.-rest k) (aget as (+ i req))))
+    (set! (.-body k) b)
+    (set! (.-size k) (.-n fs))
+    k))
+
+(go/method theVar "theVar is the var of name nm: the unit's own, or the runtime's.\n" ^{:tag (* lang/Var)} [^{:tag (* loader)} l ^string nm]
+  (when [(values v ok) (aget (.-globals l) nm)] ok
+    (return v))
+  (let [v (lookup (fn ^any [] (.Ref (lang/Var_Find_Symbol__Var (lang/Symbol_Intern_String__Symbol (jrt/Str nm))))))]
+    (when (== v nil)
+      (fail "no var %s" nm))
+    (assert (* lang/Var) v)))
+
+(go/func constValue "constValue is core.const's value: a :type's box of :datum, :datum read by the runtime's reader, a :class
+or a :var.\n"
+  ^any [^{:tag (* loader)} l ^Map a]
+  (let [d (attrStr a "datum")]
+    (when [t (attrStr a "type")] (!= t "")
+      (switch t
+        (case ["java.lang.Integer"]
+          (let [(values n err) (strconv/ParseInt d 10 32)]
+            (when (!= err nil) (fail "core.const %s %q" t d))
+            (return (jrt/Integer_ValueOf_I__Integer (conv int32 n)))))
+        (case ["java.lang.Short"]
+          (let [(values n err) (strconv/ParseInt d 10 16)]
+            (when (!= err nil) (fail "core.const %s %q" t d))
+            (return (jrt/Short_ValueOf_S__Short (conv int16 n)))))
+        (case ["java.lang.Byte"]
+          (let [(values n err) (strconv/ParseInt d 10 8)]
+            (when (!= err nil) (fail "core.const %s %q" t d))
+            (return (jrt/Byte_ValueOf_B__Byte (conv int8 n)))))
+        (case ["java.lang.Float"]
+          (return (jrt/Float_ValueOf_F__Float (jrt/Float_ParseFloat_String__F (jrt/Str d))))))
+      (fail "core.const :type %s" t))
+    (when (!= (attr a "datum") nil)
+      (return (lang/RT_ReadString_String__O (wstr d))))
+    (when [c (attrStr a "class")] (!= c "")
+      (return (.Ref (classNamed c))))
+    (when [v (attrStr a "var")] (!= v "")
+      (return (.Ref (.theVar l v))))
+    (fail "core.const: no :datum, :class or :var")
+    nil))
+
+(go/method op "op loads operation o in c: its step, or nil when it takes none (a constant).\n"
+  ^step [^{:tag (* loader)} l ^cx c ^form o]
+  (let [a (.-attrs o)
+        fs (.-fs c)
+        rd (.refs l fs (.-args o))
+        r -1
+        regs (.-regions o)]
+    ;; CR9b (queue 709; the twin's, queue 722): a class literal of the world's classes, a step resolved at its first run
+    ;; (corejrt.ae's cr9b-step "core.const")
+    (when (and (== (.-name o) "core.const") (!= (.-world l) nil) (!= (attrStr a "class") "") (== (len (.-res o)) 1))
+      (return (.javaClassConst l (.def fs (aget (.-res o) 0)) (attrStr a "class"))))
+    (when (== (.-name o) "core.const")
+      (when (!= (len (.-res o)) 1)
+        (fail "core.const: one result"))
+      ;; inline, a name of its function's scope (queue 744): the Java lowering numbers each method's values from %1, and a
+      ;; nest's methods are one unit
+      (.defConst fs (aget (.-res o) 0) (constValue l a))
+      (return nil))
+    (range [i nm (.-res o)]
+      (let [s (.def fs nm)]
+        (when (== i 0)
+          (set! r s))))
+    ;; CR9b: the Java forms' operations and attributes first (java.ae's javaStep, corejrt.ae's cr9b-step), else CR9's
+    (when [s (.javaStep l c o rd r)] (!= s nil)
+      (return s))
+    (switch (.-name o)
+      (case ["unit.global-get"]
+        (return (addr (lit stGlobalGet :r r :v (.theVar l (attrStr a "name")) :dyn (attrTrue a "dynamic")))))
+      (case ["unit.global-set"]
+        (let [s (addr (lit stGlobalSet :r r :v (.theVar l (attrStr a "name")) :dyn (attrTrue a "dynamic")))]
+          (switch
+            (case [(attrTrue a "meta-only")] (when (> (len rd) 0) (set! (.-mv s) (aget rd 0))))
+            (case [(attrTrue a "declare")])
+            (default
+              (when (> (len rd) 0) (set! (.-iv s) (aget rd 0)))
+              (when (> (len rd) 1) (set! (.-mv s) (aget rd 1)))))
+          (return s)))
+      (case ["core.call-indirect"]
+        (when (== (len rd) 0)
+          (fail "core.call-indirect: no callee"))
+        (return (addr (lit stCall :r r :f (aget rd 0) :as (subslice rd 1)))))
+      (case ["obj.call"] (return (callStep a rd r)))
+      (case ["obj.new"] (return (newStep a rd r)))
+      (case ["obj.get"] (return (getStep a rd r)))
+      (case ["obj.set"] (return (setStep a rd)))
+      (case ["obj.cast"]
+        (return (addr (lit stCast :r r :c (classNamed (attrStr a "class")) :x (aget rd 0) :nn (attrTrue a "non-null")))))
+      (case ["obj.is"]
+        (return (addr (lit stIs :r r :c (classNamed (attrStr a "class")) :x (aget rd 0)))))
+      (case ["obj.array-new"]
+        (when (!= (attr a "fill") nil)
+          (fail "obj.array-new :fill"))
+        (let [cn (attrStr a "class")]
+          (when (== cn "")
+            (set! cn "java.lang.Object"))
+          (return (addr (lit stArray :r r :c (classNamed cn) :as rd)))))
+      (case ["num.int" "num.float" "num.cmp"]
+        (switch (len rd)
+          (case [1] (return (addr (lit stNum1 :r r :f (num1 (.-name o) a) :a (aget rd 0)))))
+          (case [2] (return (addr (lit stNum2 :r r :f (num2 (.-name o) a) :a (aget rd 0) :b (aget rd 1))))))
+        (fail "%s: %d operands" (.-name o) (len rd)))
+      (case ["num.conv"]
+        (return (addr (lit stNum1 :r r :f (conv1 a) :a (aget rd 0)))))
+      (case ["scf.yield"]
+        (let [s (addr (lit stYield :y (.-yield c)))]
+          (when (> (len rd) 0)
+            (set! (.-x s) (aget rd 0)))
+          (return s)))
+      (case ["core.return"]
+        (return (addr (lit stReturn :x (aget rd 0)))))
+      (case ["scf.continue"]
+        (when (== (.-loop c) nil)
+          (fail "scf.continue outside a loop"))
+        (when (!= (len rd) (len (.-loop c)))
+          (fail "scf.continue: %d values for %d loop arguments" (len rd) (len (.-loop c))))
+        (return (addr (lit stContinue :ls (.-loop c) :as rd))))
+      (case ["scf.if"]
+        (when (!= (len regs) 2)
+          (fail "scf.if: two regions"))
+        (let [in (.at c r)]
+          (return (addr (lit stIf :x (aget rd 0) :b1 (.block l in (regionBlock (aget regs 0)) false)
+                             :b2 (.block l in (regionBlock (aget regs 1)) false))))))
+      (case ["scf.loop"]
+        (let [bl (regionBlock (aget regs 0))]
+          (when (!= (len (blockArgs bl)) (len rd))
+            (fail "scf.loop: %d values for %d arguments" (len rd) (len (blockArgs bl))))
+          (let [b (.block l (.at c r) bl true)]
+            (return (addr (lit stLoop :as rd :b b))))))
+      (case ["dc.prompt"]
+        (when (!= (attrStr a "tag") "jvm")
+          (fail "dc.prompt :tag %q: this evaluator's prompts are \"jvm\"" (attrStr a "tag")))
+        (when (!= (len regs) 2)
+          (fail "dc.prompt \"jvm\" with no handler"))
+        (let [in (.at c r)
+              body (.block l in (regionBlock (aget regs 0)) false)
+              h (.block l in (regionBlock (aget regs 1)) false)]
+          (when (!= (len (.-args h)) 1)
+            (fail "dc.prompt: a handler of one argument"))
+          (return (addr (lit stPrompt :body body :h h :hslot (aget (.-args h) 0))))))
+      (case ["dc.abort"]
+        (when (!= (attrStr a "tag") "jvm")
+          (fail "dc.abort :tag %q" (attrStr a "tag")))
+        (when (> (len regs) 0)
+          (fail "dc.abort with a region: not this evaluator's"))
+        (return (addr (lit stAbort :x (aget rd 0)))))
+      (case ["dc.wind"]
+        (when (!= (len regs) 3)
+          (fail "dc.wind: three regions"))
+        (return (addr (lit stWind
+                           :bb (.block l (.at c -1) (regionBlock (aget regs 0)) false)
+                           :bo (.block l (.at c r) (regionBlock (aget regs 1)) false)
+                           :ba (.block l (.at c -1) (regionBlock (aget regs 2)) false)))))
+      ;; its captures the values at its making (CR9-39 (b)): inside a loop of its function a copy of the frame, elsewhere
+      ;; the live frame (corejrt.ae's); the control live-frame the live frame always
+      (case ["obj.closure"]
+        (return (addr (lit stClosure :r r :d (.closure l fs a regs) :cp (and (!= (.-loop c) nil) (not (.-live l)))))))
+      ;; a letfn's cells (CR9-40)
+      (case ["place.cell"]
+        (let [s (addr (lit stCell :r r))]
+          (when (> (len rd) 0)
+            (set! (.-x s) (aget rd 0)))
+          (return s)))
+      (case ["place.cell-get"]
+        (return (addr (lit stCellGet :r r :x (aget rd 0)))))
+      (case ["place.cell-set"]
+        (return (addr (lit stCellSet :r r :x (aget rd 0) :v (aget rd 1))))))
+    (fail "no step for %s" (.-name o))
+    nil))
+
+(go/method closure "closure loads obj.closure's clauses (attributes :clauses [[REQ REST?] ...], :self, :class).\n"
+  ^{:tag (* cdef)} [^{:tag (* loader)} l ^{:tag (* scope)} fs ^Map a ^{:tag (slice any)} regs]
+  (let [(values cls ok) (assert Vec (attr a "clauses"))
+        d (addr (lit cdef :limit 1))
+        self (attrTrue a "self")]
+    (when (or (not ok) (!= (len cls) (len regs)))
+      (fail "obj.closure: :clauses for %d regions" (len regs)))
+    (range [i x cls]
+      (let [(values cv ok2) (assert Vec x)]
+        (when (or (not ok2) (!= (len cv) 2))
+          (fail "obj.closure: a clause is [REQ REST?]: %v" x))
+        (let [(values req ok3) (assert int64 (aget cv 0))
+              rest (== (aget cv 1) (conv any true))]
+          (when (or (not ok3) (< req 0) (> req 20))
+            (fail "obj.closure: a clause's count %v" (aget cv 0)))
+          (let [k (.clauseOf l fs (regionBlock (aget regs i)) (conv int req) rest self)]
+            ;; corejrt.ae's: the first variadic clause, the last fixed one of an arity
+            (if rest
+              (when (== (.-variadic d) nil)
+                (set! (.-variadic d) k))
+              (aset (.-fixed d) req k))
+            (when (> (+ (conv int req) 1) (.-limit d))
+              (set! (.-limit d) (+ (conv int req) 1)))))))
+    (set! (.-fname d) (demunged (attrStr a "class")))
+    d))
+
+(go/func demunged "demunged is Compiler.demunge of name n, n itself when it throws.\n" ^string [^string n]
+  (let [v (lookup (fn ^any [] (.Ref (lang/Compiler_Demunge_String__String (jrt/Str n)))))]
+    (when (== v nil)
+      (return n))
+    (.String (assert (* jrt/String) v))))
+
+(go/type Unit "Unit is a loaded unit: its namespace's name, its top-level forms in order, its own globals by name.\n"
+  (struct ^string Name ^{:tag (slice (* clause))} Forms ^{:tag (map string (* lang/Var))} Globals ^{:tag (slice string)} Order))
+
+(go/func collectNames "collectNames adds the :name of every unit.global-set within operation x's regions to l's order.\n"
+  [^{:tag (* loader)} l ^any x]
+  (let [(values xs ok) (assert List x)]
+    (when (not ok)
+      (let [(values v ok2) (assert Vec x)]
+        (when ok2
+          (range [_ e v] (collectNames l e))))
+      (return))
+    (when (and (> (len xs) 3) (== (aget xs 0) (conv any (conv Sym "op"))) (== (aget xs 2) (conv any (conv Sym "unit.global-set"))))
+      (let [f (parseOp x)
+            nm (attrStr (.-attrs f) "name")]
+        (when (attrTrue (.-attrs f) "dynamic")
+          (aset (.-dynamic l) nm true))
+        (when (not (attrTrue (.-attrs f) "declare"))
+          (aset (.-defined l) nm true))
+        (when (attrTrue (.-attrs f) "once")
+          (aset (.-once l) nm true))
+        (when [(values _ seen) (aget (.-globals l) nm)] (not seen)
+          (aset (.-globals l) nm nil)
+          (set! (.-order l) (append (.-order l) nm)))))
+    (range [_ e xs] (collectNames l e))))
+
+(go/func Load
+  "Load reads unit text s (one unit.clojure) and loads it; install: its own names the runtime's vars (interned), else each a
+var of its own, named but not interned (new Var(ns, sym), CR9-18's private globals, CR9-33), a dynamic one the runtime's (CR9-37). A unit the evaluator does not take is refused: the error.\n"
+  [^string s ^bool install ^bool live] :results [^{:tag (* Unit)} u ^error err]
+  (defer ((fn []
+            (when [p (recover)] (!= p nil)
+              (when [(values rf ok) (assert (* refusal) p)] ok
+                (set! u nil)
+                (set! err (fmt/Errorf "%s" (.-msg rf)))
+                (return))
+              (panic p)))))
+  (let [(values forms rerr) (Read s)]
+    (when (!= rerr nil)
+      (return nil rerr))
+    (let [^{:tag (* form)} uo nil]
+      (range [_ x forms]
+        (when [(values xl ok) (assert List x)] (and ok (> (len xl) 2) (== (aget xl 0) (conv any (conv Sym "op")))
+                                                    (== (aget xl 2) (conv any (conv Sym "unit.clojure"))))
+          (when (!= uo nil)
+            (fail "one unit.clojure expected, more found"))
+          (let [f (parseOp x)]
+            (set! uo (addr f)))))
+      (when (== uo nil)
+        (fail "one unit.clojure expected, none found"))
+      (let [l (addr (lit loader :globals (make (map string (* lang/Var))) :dynamic (make (map string bool)) :defined (make (map string bool)) :once (make (map string bool)) :install install :live live))]
+        (range [_ rg (.-regions uo)]
+          (collectNames l rg))
+        (range [_ nm (.-order l)]
+          (let [i (strings/Index nm "/")]
+            (when (< i 1)
+              (fail "a global's name %s is no NS/NAME" nm))
+            ;; a dynamic global the runtime's var even when private: a binding of its name is the one the unit's code sees (CR9-37);
+            ;; a name the unit only declares (every global-set of it :declare, its defining form refused and left out: arbace.spec.alpha's
+            ;; spec-impl, a reify's) the runtime's too, as the refused form's var is (CR9-60, queue 752): a var of its own stays unbound;
+            ;; a defonce's name the runtime's var, its root bound already and kept by the defonce, as a namespace loaded again keeps it
+            ;; (CR9-61: arbace.spec.alpha's registry-ref, the atom arbace.core.specs.alpha's specs are in)
+            (if (or install (aget (.-dynamic l) nm) (not (aget (.-defined l) nm)) (aget (.-once l) nm))
+              (aset (.-globals l) nm (lang/RT_Var_String_String__Var (jrt/Str (subslice nm 0 i)) (jrt/Str (subslice nm (+ i 1)))))
+              (aset (.-globals l) nm (lang/Var_New_Namespace_Symbol
+                                       (lang/Namespace_FindOrCreate_Symbol__Namespace (lang/Symbol_Intern_String__Symbol (jrt/Str (subslice nm 0 i))))
+                                       (lang/Symbol_Intern_String__Symbol (jrt/Str (subslice nm (+ i 1)))))))))
+        (set! u (addr (lit Unit :Name (attrStr (.-attrs uo) "name") :Globals (.-globals l) :Order (.-order l))))
+        (range [_ rg (.-regions uo)]
+          (let [fs (newScope nil)
+                res (.def fs "")
+                b (.block l (lit cx :fs fs :yield res) (regionBlock rg) false)]
+            (set! (.-Forms u) (append (.-Forms u) (addr (lit clause :self -1 :rest -1 :size (.-n fs) :body b :res res))))))
+        (return u nil)))))

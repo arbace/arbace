@@ -81,8 +81,8 @@ oracle_ingest() {
   local final=$dir; dir=$dir.new
   oracle_unpack_check "$file" "$dir" || return 1
   local env=$dir/env.txt kind ver ms want n nok cases runs m
-  kind=$(sed -n 's/^kind: //p' "$env" | head -1); ver=$(sed -n 's/^mlir-opt-version: //p' "$env" | head -1)
-  ms=$(sed -n 's/^bundle-manifest-sha256: //p' "$env" | head -1); want=$(oracle_sha "$oracle_stage/manifest.tsv")
+  kind=$(sed -n 's/^kind: //p' "$env" | sed -n 1p); ver=$(sed -n 's/^mlir-opt-version: //p' "$env" | sed -n 1p)
+  ms=$(sed -n 's/^bundle-manifest-sha256: //p' "$env" | sed -n 1p); want=$(oracle_sha "$oracle_stage/manifest.tsv")
   [ "$ms" = "$want" ] || { echo "repr-mlir oracle ingest: the results are of another bundle (manifest $ms, ours $want)" >&2; return 1; }
   if [ -n "$self" ]; then [ "$kind" = selftest ] || { echo "repr-mlir oracle ingest: --self-test but the results' kind is '$kind'" >&2; return 1; }
   else
@@ -90,9 +90,9 @@ oracle_ingest() {
     case $ver in *"version 23.1."*) ;; *) echo "repr-mlir oracle ingest: mlir-opt's version '$ver' is not 23.1.x" >&2; return 1 ;; esac
   fi
   n=$(($(wc -l < "$oracle_stage/manifest.tsv") - 1))
-  cases=$(sed -n 's/^cases: //p' "$env" | head -1)
+  cases=$(sed -n 's/^cases: //p' "$env" | sed -n 1p)
   # every run env.txt names (v1's g c when it names none; the bundle v2's eight, L6), one .rc a case each
-  runs=$(sed -n 's/^runs: //p' "$env" | head -1); [ -n "$runs" ] || runs="g c"
+  runs=$(sed -n 's/^runs: //p' "$env" | sed -n 1p); [ -n "$runs" ] || runs="g c"
   for m in $runs; do
     nok=$(ls "$dir" | grep -c "\.$m\.rc\$" || true)
     [ "$nok" = "$cases" ] || { echo "repr-mlir oracle ingest: $nok .$m.rc files, $cases cases declared" >&2; return 1; }

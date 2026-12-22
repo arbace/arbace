@@ -1,0 +1,901 @@
+(ns arbace.kernel.wasm
+  "WebAssembly onto the core, CR11's first slice (doc/core/SPEC.md §22; CR11-2 (a), CR11-3 (a), CR11-15 (a)): wai's module
+  forms (the items repr/wasm reads, doc/wasm/SPEC.md §2-§3) lowered into one core unit a module, flat and managed operations
+  together, every instruction one operation (wai's primitives two: a core.fn-ref and its call, CR11-6 (a)) typed as the
+  validator types it (arbace.wasm.valid: its operands the values it pops, its results the values it pushes, its :type the
+  instruction's), each structured instruction an operation whose regions are its bodies; printed, read back, checked (the
+  kernel's shape, every operation defined by a table of the core, the control checker, CR11-15's worlds, every operand defined
+  in its region before its use) and lifted back to the module's forms, whose encoding must be the input's bytes: a binary
+  module's own (its layer kept, doc/wasm/SPEC.md §5), a text module's canonical encoding.
+
+  -main sample ROOT             test/core/kernel/wasm-sample.wast's modules: the instruction table (each instruction its own
+                                operation and attributes, lifted back to itself), the first module lowered to wasm-sample.core
+                                byte for byte, each module judged, then the controls; exit 1 on a failure
+  -main judge ROOT OUT LIST [STEP]
+                                each script of LIST (NAME TAB PATH, bin/repr-wasm wast's list; STEP: every STEP-th script)
+                                read and each module of its commands judged: a row a module in OUT (ID RESULT CLASS MS
+                                DETAIL), the census of the operations in OUT.census, the totals and the refusals by class on
+                                stdout; exit 1 on a failure (a refusal is no failure: it is counted and classed)
+  -main lower FILE [K]          the K-th module (default 1) of a .wast script's commands, or a .wasm file, lowered: its unit
+  -main lift FILE               a unit's module forms, one item a line"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.repr.wasm.ops :as ops]
+            [arbace.repr.wasm.lex :as lex]
+            [arbace.repr.wasm.binary :as bin]
+            [arbace.repr.wasm.wast :as wast]
+            [arbace.wasm.valid :as valid]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [& msg] (throw (ex-info (apply str msg) {:core/wasm true})))
+
+;; the validator's typing, instruction by instruction (valid.ml's check_instr and its stack)
+(def ^:private v-instr @#'valid/check-instr)
+(def ^:private v-pop @#'valid/pop-s)
+(def ^:private v-push @#'valid/push-s)
+(def ^:private v-blocktype @#'valid/blocktype)
+(def ^:private v-init-locals @#'valid/init-locals)
+(def ^:private v-func-type @#'valid/func-type)
+(def ^:private v-tag @#'valid/tag)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the instruction table: each instruction an operation of the core and the attributes that say which (§22.2)
+
+(def ^:private int-ops #{"add" "sub" "mul" "div" "rem" "and" "or" "xor" "shl" "shr"})
+(def ^:private bit-ops #{"clz" "ctz" "popcnt" "rotl" "rotr"})
+(def ^:private cmp-ops #{"eq" "ne" "lt" "gt" "le" "ge"})
+(def ^:private float-ops #{"add" "sub" "mul" "div"})
+(def ^:private math-ops #{"abs" "neg" "ceil" "floor" "trunc" "nearest" "sqrt" "min" "max" "copysign"})
+(def ^:private shapes #{"v128" "i8x16" "i16x8" "i32x4" "i64x2" "f32x4" "f64x2"})
+
+(defn- su [^String op]
+  (cond (str/ends-with? op "_s") [(subs op 0 (- (count op) 2)) true]
+        (str/ends-with? op "_u") [(subs op 0 (- (count op) 2)) false]
+        :else [op nil]))
+
+(defn- signed [m s] (if (nil? s) m (assoc m :signed s)))
+
+(def ^:private divide-msgs
+  "eval.ml's trap messages (CR11-11 (a): a trapping operation names the crop's message)."
+  {"div_s" ["integer divide by zero" "integer overflow"] "div_u" ["integer divide by zero"]
+   "rem_s" ["integer divide by zero"] "rem_u" ["integer divide by zero"]})
+
+(def ^:private fixed
+  {"unreachable" ['core.trap {:msg "unreachable"}]
+   "nop" ['core.nop {}]
+   "drop" ['core.nop {:discard true}]
+   "select" ['core.select {}]
+   "throw" ['dc.abort {:tag "wasm"}]
+   "throw_ref" ['dc.abort {:tag "wasm" :exnref true}]
+   "rethrow" ['dc.abort {:tag "wasm" :rethrow true}]
+   "br" ['scf.break {}]
+   "br_if" ['scf.break {:if true}]
+   "br_table" ['scf.break {:switch true}]
+   "br_on_null" ['scf.break {:on :null}]
+   "br_on_non_null" ['scf.break {:on :non-null}]
+   "br_on_cast" ['scf.break {:on :cast}]
+   "br_on_cast_fail" ['scf.break {:on :cast-fail}]
+   "br_on_cast_desc_eq" ['scf.break {:on :cast-desc}]
+   "br_on_cast_desc_eq_fail" ['scf.break {:on :cast-desc-fail}]
+   "return" ['core.return {}]
+   "call" ['core.call {}]
+   "return_call" ['core.call {:tail true}]
+   "call_indirect" ['core.call-indirect {:via :table}]
+   "return_call_indirect" ['core.call-indirect {:via :table :tail true}]
+   "call_ref" ['core.call-indirect {:via :ref}]
+   "return_call_ref" ['core.call-indirect {:via :ref :tail true}]
+   "local.get" ['place.get {}]
+   "local.set" ['place.set {}]
+   "local.tee" ['place.set {:tee true}]
+   "global.get" ['unit.global-get {}]
+   "global.set" ['unit.global-set {}]
+   "table.get" ['obj.array-get {:of :table}]
+   "table.set" ['obj.array-set {:of :table}]
+   "table.size" ['obj.array-len {:of :table}]
+   "table.fill" ['obj.array-copy {:of :table :fill true}]
+   "table.copy" ['obj.array-copy {:of :table}]
+   "table.init" ['obj.array-copy {:of :table :from :elem}]
+   "table.grow" [:prim]
+   "elem.drop" [:prim]
+   "memory.size" [:prim]
+   "memory.grow" [:prim]
+   "data.drop" [:prim]
+   "memory.fill" ['flat.copy {:fill true}]
+   "memory.copy" ['flat.copy {}]
+   "memory.init" ['flat.copy {:from :data}]
+   "ref.null" ['core.const {:null true}]
+   "ref.is_null" ['obj.is {:null true}]
+   "ref.func" ['core.fn-ref {}]
+   "ref.eq" ['obj.eq {}]
+   "ref.as_non_null" ['obj.cast {:non-null true}]
+   "ref.test" ['obj.is {}]
+   "ref.cast" ['obj.cast {}]
+   "ref.cast_desc_eq" ['obj.cast {:desc true}]
+   "ref.get_desc" ['obj.get {:desc true}]
+   "ref.i31" ['obj.box {:box :i31}]
+   "i31.get_s" ['obj.box {:unbox :i31 :signed true}]
+   "i31.get_u" ['obj.box {:unbox :i31 :signed false}]
+   "any.convert_extern" ['bound.handle {:to :any}]
+   "extern.convert_any" ['bound.handle {:to :extern}]
+   "struct.new" ['obj.new {}]
+   "struct.new_default" ['obj.new {:default true}]
+   "struct.new_desc" ['obj.new {:desc true}]
+   "struct.new_default_desc" ['obj.new {:default true :desc true}]
+   "struct.get" ['obj.get {}]
+   "struct.get_s" ['obj.get {:signed true}]
+   "struct.get_u" ['obj.get {:signed false}]
+   "struct.set" ['obj.set {}]
+   "array.new" ['obj.array-new {:fill true}]
+   "array.new_default" ['obj.array-new {:default true}]
+   "array.new_fixed" ['obj.array-new {}]
+   "array.new_data" ['obj.array-new {:from :data}]
+   "array.new_elem" ['obj.array-new {:from :elem}]
+   "array.get" ['obj.array-get {}]
+   "array.get_s" ['obj.array-get {:signed true}]
+   "array.get_u" ['obj.array-get {:signed false}]
+   "array.set" ['obj.array-set {}]
+   "array.len" ['obj.array-len {}]
+   "array.fill" ['obj.array-copy {:fill true}]
+   "array.copy" ['obj.array-copy {}]
+   "array.init_data" ['obj.array-copy {:from :data}]
+   "array.init_elem" ['obj.array-copy {:from :elem}]
+   "atomic.fence" ['conc.atomic {:op :fence}]
+   "memory.atomic.notify" ['conc.atomic {:op :notify}]
+   "memory.atomic.wait32" ['conc.atomic {:op :wait :ty 'i32}]
+   "memory.atomic.wait64" ['conc.atomic {:op :wait :ty 'i64}]})
+
+(defn- num-class [^String t ^String r]
+  (let [ty (symbol t) f? (str/starts-with? t "f") [o s] (su r)]
+    (cond
+      (= r "const") ['core.const {:ty ty}]
+      (str/starts-with? r "atomic.")
+      (when-let [[_ b n op] (re-matches #"(load|store|rmw)(8|16|32)?(?:\.([a-z]+))?(?:_u)?" (subs r 7))]
+        ['conc.atomic (cond-> {:op (keyword b) :ty ty} n (assoc :size (quot (Long/parseLong n) 8)) op (assoc :rmw (keyword op)))])
+      (re-matches #"load(8|16|32)?(_[su])?" r)
+      (let [[_ n x] (re-matches #"load(8|16|32)?(_[su])?" r)]
+        ['flat.load (cond-> {:ty ty} n (assoc :size (quot (Long/parseLong n) 8)) x (assoc :signed (= x "_s")))])
+      (re-matches #"store(8|16|32)?" r)
+      (let [[_ n] (re-matches #"store(8|16|32)?" r)] ['flat.store (cond-> {:ty ty} n (assoc :size (quot (Long/parseLong n) 8)))])
+      (= r "eqz") ['num.cmp {:ty ty :pred :eqz}]
+      (cmp-ops o) ['num.cmp (signed {:ty ty :pred (keyword o)} s)]
+      (and (not f?) (int-ops o)) ['num.int (cond-> (signed {:ty ty :op (keyword o)} s) (divide-msgs r) (assoc :msg (divide-msgs r)))]
+      (and (not f?) (bit-ops r)) ['num.bits {:ty ty :op (keyword r)}]
+      (#{"add128" "sub128"} r) ['num.int {:ty ty :op (keyword r)}]
+      (= o "mul_wide") ['num.int (signed {:ty ty :op :mul-wide} s)]
+      (re-matches #"extend(8|16|32)_s" r)
+      ['num.conv {:ty ty :op :sext :width (Long/parseLong (second (re-matches #"extend(8|16|32)_s" r)))}]
+      (and f? (float-ops r)) ['num.float {:ty ty :op (keyword r)}]
+      (and f? (math-ops r)) ['num.math {:ty ty :op (keyword r)}]
+      (re-matches #"([a-z_]+)_(i32|i64|f32|f64)(_[su])?" r)
+      (let [[_ op from x] (re-matches #"([a-z_]+)_(i32|i64|f32|f64)(_[su])?" r)]
+        ['num.conv (cond-> (signed {:ty ty :op (keyword (str/replace op "_" "-")) :from (symbol from)} (when x (= x "_s")))
+                     (= op "trunc") (assoc :msg ["integer overflow" "invalid conversion to integer"]))]))))
+
+(defn- vec-class [^String t ^String r]
+  (cond
+    (= r "const") ['core.const {:ty 'v128}]
+    (and (= t "v128") (str/starts-with? r "load")) ['flat.load (cond-> {:ty 'v128} (not= r "load") (assoc :op r))]
+    (and (= t "v128") (str/starts-with? r "store")) ['flat.store (cond-> {:ty 'v128} (not= r "store") (assoc :op r))]
+    :else ['num.vector {:shape t :op r}]))
+
+(defn classify
+  "An instruction's name as its operation and the attributes that say which instruction it is: [OP ATTRS], [:prim] (a call of
+  wai's primitive, CR11-6 (a)), or nil."
+  [^String nm]
+  (or (fixed nm)
+      (let [i (.indexOf nm ".")]
+        (when (pos? i)
+          (let [t (subs nm 0 i) r (subs nm (inc i))]
+            (cond (contains? #{"i32" "i64" "f32" "f64"} t) (num-class t r)
+                  (shapes t) (vec-class t r)))))))
+
+(def ^:private kinds
+  "Each instruction's immediates' kind (doc/wasm/SPEC.md §3.2), the legacy rethrow's beside the table's."
+  (assoc (into {} (for [[_ _ n kd] ops/rows] [n kd])) "rethrow" :idx))
+
+(def ^:private idx2-keys
+  {"memory.copy" [:memory :src] "table.copy" [:table :src] "array.copy" [:typeidx :src]
+   "array.new_data" [:typeidx :data] "array.new_elem" [:typeidx :elem] "array.init_data" [:typeidx :data]
+   "array.init_elem" [:typeidx :elem] "call_indirect" [:table :typeidx] "return_call_indirect" [:table :typeidx]
+   "memory.init" [:memory :data] "table.init" [:table :elem]})
+
+(defn- idx-key [^String nm]
+  (cond (str/starts-with? nm "local.") :local
+        (str/starts-with? nm "global.") :global
+        (str/starts-with? nm "table.") :table
+        (str/starts-with? nm "memory.") :memory
+        (= nm "data.drop") :data
+        (= nm "elem.drop") :elem
+        (#{"call" "return_call" "ref.func"} nm) :func
+        (= nm "throw") :exn
+        (#{"br" "br_if" "br_on_null" "br_on_non_null" "rethrow"} nm) :depth
+        :else :typeidx))
+
+(def imm-keys
+  "The attributes that hold an instruction's immediates; the others say which instruction it is."
+  #{:local :global :table :memory :data :elem :func :exn :depth :typeidx :src :field :count :align :offset :lane :lanes :depths
+    :else :heap :ref :value :bits :hex :types :cast-from :cast-to :prim})
+
+(defn- f32-bits ^long [x] (if (seq? x) (bit-and (long (second x)) 0xffffffff) (bit-and (long (Float/floatToRawIntBits (unchecked-float (double x)))) 0xffffffff)))
+(defn- f64-bits ^long [x] (if (seq? x) (long (second x)) (Double/doubleToRawLongBits (double x))))
+(defn- f32-form [^long bits] (let [f (Float/intBitsToFloat (unchecked-int bits))] (if (Float/isNaN f) (list :nan bits) (double f))))
+(defn- f64-form [^long bits] (let [d (Double/longBitsToDouble bits)] (if (Double/isNaN d) (list :nan bits) d)))
+
+(defn- imm->attrs [^String nm e]
+  (let [[_ a b c] e]
+    (case (kinds nm)
+      (:none :zero) {}
+      :select-t (if (next e) {:types a} {})
+      :idx {(idx-key nm) a}
+      (:idx2 :idx2-rev) (let [[k1 k2] (or (idx2-keys nm) (refuse "lower: no keys for " nm "'s two indices"))] {k1 a k2 b})
+      :idx-field {:typeidx a :field b}
+      :idx-u32 {:typeidx a :count b}
+      :mem a
+      :mem-lane (assoc a :lane b)
+      :lane {:lane a}
+      :shuffle {:lanes a}
+      :br-table {:depths a :else b}
+      :heap {:heap a}
+      (:ref-test :ref-null-test) {:ref a}
+      (:i32 :i64) {:value a}
+      :f32 {:bits (f32-bits a)}
+      :f64 {:bits (f64-bits a)}
+      :v128 {:hex (second a)}
+      :br-on-cast {:depth a :cast-from b :cast-to c}
+      (refuse "lower: no immediates' kind for " nm))))
+
+(defn- attrs->imm [^String nm at]
+  (case (kinds nm)
+    (:none :zero) []
+    :select-t (if (contains? at :types) [(:types at)] [])
+    :idx [(get at (idx-key nm))]
+    (:idx2 :idx2-rev) (let [[k1 k2] (idx2-keys nm)] [(get at k1) (get at k2)])
+    :idx-field [(:typeidx at) (:field at)]
+    :idx-u32 [(:typeidx at) (:count at)]
+    :mem [(select-keys at [:align :offset :memory])]
+    :mem-lane [(select-keys at [:align :offset :memory]) (:lane at)]
+    :lane [(:lane at)]
+    :shuffle [(:lanes at)]
+    :br-table [(:depths at) (:else at)]
+    :heap [(:heap at)]
+    (:ref-test :ref-null-test) [(:ref at)]
+    (:i32 :i64) [(:value at)]
+    :f32 [(f32-form (:bits at))]
+    :f64 [(f64-form (:bits at))]
+    :v128 [(list 'hex (:hex at))]
+    :br-on-cast [(:depth at) (:cast-from at) (:cast-to at)]
+    (refuse "lift: no immediates' kind for " nm)))
+
+(def ^:private names (vec (distinct (concat (map #(nth % 2) ops/rows) ["rethrow"]))))
+
+(def ^:private inverse
+  "[OP ATTRS] -> the instruction's name; scf.continue for br and br_if to a loop's label."
+  (into {['scf.continue {}] "br" ['scf.continue {:if true}] "br_if"}
+        (for [n names :let [c (classify n)] :when (and c (not= c [:prim]))] [c n])))
+
+(defn twin-key
+  "An operation's key in the evaluator's instruction table (§22.6): its name and the attributes that say which instruction it
+  is, sorted by name, :msg aside (the evaluator raises it, CR11-11 (a)); go/arbace/corewasm's sortedKey makes the same."
+  [op at]
+  (apply str (str op) (for [[k v] (sort-by (comp name key) (apply dissoc at :msg imm-keys))] (str " " k " " (pr-str v)))))
+
+(defn twin-rows
+  "The evaluator's instruction table (go/arbace/corewasm/table.ae): KEY NAME KIND K1 K2 a line, tab-separated: an operation's
+  key (a primitive's `prim NAME`), its instruction, its immediates' kind and the attributes of its one or two indices."
+  []
+  (sort (for [n names :let [c (classify n)] :when c]
+          (let [kd (kinds n)
+                [k1 k2] (case kd :idx [(idx-key n)] (:idx2 :idx2-rev) (idx2-keys n) nil)]
+            (str/join "\t" [(if (= c [:prim]) (str "prim " n) (twin-key (first c) (second c))) n (str kd)
+                            (if k1 (name k1) "") (if k2 (name k2) "")])))))
+
+(defn twin-table-text
+  "go/arbace/corewasm/table.ae's text, generated from the instruction table."
+  []
+  (str ";; Code generated by arbace.kernel.wasm twin-table (bin/core-kernel wasm-twin-table) from the instruction table; DO NOT EDIT.\n\n"
+       "(in-ns 'go.arbace.corewasm) (go/file \"table.go\" :imports [])\n\n"
+       "(go/var ^{:doc \"twinTable is the instruction table (arbace.kernel.wasm's): an operation's key (its name and the attributes that say\\nwhich instruction it is, sorted, :msg aside; a primitive's `prim NAME`), the instruction, its immediates' kind and keys.\\n\"} twinTable (lit (slice string)\n"
+       (apply str (for [r (twin-rows)] (str "    " (pr-str r) "\n")))
+       "    ))\n"))
+
+(defn table-problems
+  "The instruction table's: an instruction with no operation, two with the same operation and attributes, an attribute that
+  says which instruction it is among the immediates' keys."
+  []
+  (vec (concat
+         (for [n names :when (nil? (classify n))] (str n ": no operation"))
+         (for [[c ns] (group-by classify names) :when (and c (not= c [:prim]) (> (count ns) 1))] (str (str/join ", " ns) ": one operation " (k/pr-data c)))
+         (for [n names :let [c (classify n)] :when (and c (not= c [:prim])) k (keys (second c)) :when (imm-keys k)] (str n ": " k " is an immediate's key")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lowering
+
+(def ^:dynamic *n* nil)
+(def ^:dynamic *fault*
+  "The controls' faulty lowerings: :drop-op (the first i32.add left out, its result still on the stack), :drop-effect (the first
+  i32.store left out), :type-changed (the first i32.add's :ty made i64)."
+  nil)
+
+(defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
+
+(defn- hform [h] (if (= h :bot) 'bot h))
+(defn- tform [t] (cond (= t :bot) 'bot
+                       (vector? t) (let [[_ n h] t] (if n (list 'ref 'null (hform h)) (list 'ref (hform h))))
+                       :else t))
+(defn- fn-type [ins outs] (list 'fn (mapv tform ins) (mapv tform outs)))
+
+(defn- mk-op [results nm operands & {:keys [regions attrs type]}]
+  (apply list (concat ['op (vec results) nm (vec operands)]
+                      (when (seq regions) [:regions (vec regions)])
+                      (when (seq attrs) [:attrs attrs])
+                      (when type [:type type]))))
+
+(defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (vec args)] ops))))
+
+(defn- take-operands
+  "The instruction's operands popped from the stack: [OPERANDS ST]. In unreachable code (the stack's unknown bottom) only the
+  values the stack holds."
+  [st ins]
+  (let [vs (:vs st) n (min (count (second ins)) (count vs))]
+    [(subvec vs (- (count vs) n))
+     (assoc st :ts (v-pop (:c st) ins (:ts st)) :vs (if (first ins) [] (subvec vs 0 (- (count vs) n))))]))
+
+(defn- give-results [st outs]
+  (let [rs (vec (repeatedly (count (second outs)) fresh))]
+    [rs (assoc st :ts (v-push outs (:ts st)) :vs (into (:vs st) rs))]))
+
+(defn- bt-attrs [bt] (if (contains? bt :bt) {:bt (:bt bt)} {}))
+
+(declare lower-instrs)
+
+(defn- lower-body
+  "A body's region: its entry block's arguments the block's parameters, its operations, its scf.yield the values left."
+  [st c ts1 es kind]
+  (let [args (vec (repeatedly (count ts1) fresh))
+        [ops st'] (lower-instrs {:c c :ts [false (vec ts1)] :vs args :kinds (conj (:kinds st) kind) :drop (:drop st)} es)]
+    (mk-region (mapv (fn [a t] [a (tform t)]) args ts1) (conj ops (mk-op [] 'scf.yield (:vs st'))))))
+
+(defn- structured [st e op ts1 ts2 ins regions attrs]
+  (let [[opnds st1] (take-operands st [false (vec ins)])
+        [rs st2] (give-results st1 [false (vec ts2)])]
+    [[(mk-op rs op opnds :regions regions :attrs attrs :type (fn-type ins ts2))] st2]))
+
+(defn- lower-instr [st e]
+  (when-not (and (seq? e) (symbol? (first e))) (refuse "lower: not an instruction: " (k/pr-data e)))
+  (let [s (name (first e)) c (:c st) a1 (second e)]
+    (case s
+      ("block" "loop")
+      (let [[ts1 ts2] (v-blocktype c a1)
+            r (lower-body st (update c :labels conj (if (= s "block") ts2 ts1)) ts1 (nth e 2) (keyword s))]
+        (structured st e (if (= s "block") 'scf.block 'scf.loop) ts1 ts2 ts1 [r] (bt-attrs a1)))
+      "if"
+      (let [[ts1 ts2] (v-blocktype c a1)
+            c' (update c :labels conj ts2)
+            rs (cond-> [(lower-body st c' ts1 (nth e 2) :block)] (> (count e) 3) (conj (lower-body st c' ts1 (nth e 3) :block)))]
+        (structured st e 'scf.if ts1 ts2 (conj (vec ts1) 'i32) rs (bt-attrs a1)))
+      "try_table"
+      (let [[ts1 ts2] (v-blocktype c a1)
+            r (lower-body st (update c :labels conj ts2) ts1 (nth e 3) :block)]
+        (structured st e 'dc.prompt ts1 ts2 ts1 [r] (merge {:tag "wasm" :catches (nth e 2)} (bt-attrs a1))))
+      "try"
+      (let [[ts1 ts2] (v-blocktype c a1)
+            hs (nth e 3)
+            body (lower-body st (update c :labels conj ts2) ts1 (nth e 2) :block)
+            c' (update c :labels conj (with-meta (vec ts2) {:catch true}))]
+        (if (vector? hs)
+          (structured st e 'dc.prompt ts1 ts2 ts1
+                      (into [body] (for [h hs]
+                                     (if (= 'catch (first h))
+                                       (lower-body st c' (first (v-func-type c (v-tag c (nth h 1)))) (nth h 2) :catch)
+                                       (lower-body st c' [] (nth h 1) :catch))))
+                      (merge {:tag "wasm" :handlers (mapv (fn [h] (if (= 'catch (first h)) ['catch (nth h 1)] ['catch_all])) hs)} (bt-attrs a1)))
+          (structured st e 'dc.prompt ts1 ts2 ts1 [body] (merge {:tag "wasm" :delegate (second hs)} (bt-attrs a1)))))
+      (let [cls (or (classify s) (refuse "lower: no core operation for " s))
+            [ins outs xs] (v-instr c e (:ts st))
+            [opnds st1] (take-operands st ins)
+            [rs st2] (give-results st1 outs)
+            st3 (assoc st2 :c (v-init-locals c xs))
+            ty (fn-type (second ins) (second outs))
+            imm (imm->attrs s e)
+            fault (when (and *fault* (= s (if (= *fault* :drop-effect) "i32.store" "i32.add")) (not @(:drop st))) (vreset! (:drop st) true) *fault*)]
+        (cond
+          (#{:drop-op :drop-effect} fault) [[] st3]
+          (= cls [:prim]) (let [f (fresh)]
+                            [[(mk-op [f] 'core.fn-ref [] :attrs (merge {:prim ["wasm" s]} imm))
+                              (mk-op rs 'core.call-indirect (into [f] opnds) :attrs {:via :prim} :type ty)] st3])
+          :else (let [[op id] cls
+                      op (if (and (#{"br" "br_if"} s) (= :loop (nth (:kinds st) a1 nil))) 'scf.continue op)
+                      id (if (= fault :type-changed) (assoc id :ty 'i64) id)]
+                  [[(mk-op rs op opnds :attrs (merge id imm) :type ty)] st3]))))))
+
+(defn- lower-instrs [st es]
+  (loop [st st es (seq es) acc []]
+    (if es
+      (let [[ops st'] (lower-instr st (first es))] (recur st' (next es) (into acc ops)))
+      [acc st])))
+
+(defn- const-region [c es drop]
+  (let [[ops st'] (lower-instrs {:c c :ts [false []] :vs [] :kinds () :drop drop} es)]
+    (mk-region [] (conj ops (mk-op [] 'scf.yield (:vs st'))))))
+
+(defn- lower-func [c it drop]
+  (let [[_ i m & body] it
+        [c' ts2] (valid/func-context c it)
+        [ts1 _] (v-func-type c (:type m))
+        args (vec (repeatedly (count ts1) fresh))
+        [ops st'] (lower-instrs {:c c' :ts [false []] :vs [] :kinds (list :block) :drop drop} body)]
+    (mk-op [] 'core.func [] :regions [(mk-region (mapv (fn [a t] [a (tform t)]) args ts1) (conj ops (mk-op [] 'scf.yield (:vs st'))))]
+           :attrs {:index i :decl m} :type (fn-type ts1 ts2))))
+
+(defn- lower-item [c it drop]
+  (case (when (seq? it) (first it))
+    wasm/func (lower-func c it drop)
+    wasm/memory (mk-op [] 'flat.memory [] :attrs {:index (nth it 1) :decl (nth it 2)})
+    wasm/table (let [[_ i m] it]
+                 (mk-op [] 'obj.array-new [] :regions (when (contains? m :init) [(const-region c (:init m) drop)]) :attrs {:index i :decl (dissoc m :init)}))
+    wasm/global (let [[_ i m e] it] (mk-op [] 'place.cell [] :regions [(const-region c e drop)] :attrs {:index i :decl m}))
+    wasm/import (let [[_ mo nm [kd i d :as desc]] it]
+                  (mk-op [] 'unit.import [] :attrs (cond-> {:module mo :name nm :kind kd :index i} (> (count desc) 2) (assoc :desc d))))
+    wasm/export (let [[_ nm [kd i]] it] (mk-op [] 'unit.export [] :attrs {:name nm :kind kd :index i}))
+    wasm/start (mk-op [] 'unit.init [] :attrs {:func (second it)})
+    wasm/elem (let [[_ i m] it
+                    off (get-in m [:active :offset])
+                    m' (cond-> m off (assoc-in [:active :offset] :region) (contains? m :exprs) (assoc :exprs (count (:exprs m))))]
+                (mk-op [] 'core.const [] :regions (vec (concat (when off [(const-region c off drop)]) (map #(const-region c % drop) (:exprs m))))
+                       :attrs {:elem i :mode m'}))
+    wasm/data (let [[_ i m [_ hx]] it
+                    off (get-in m [:active :offset])]
+                (mk-op [] 'flat.data [] :regions (when off [(const-region c off drop)])
+                       :attrs {:data i :mode (cond-> m off (assoc-in [:active :offset] :region)) :bytes hx}))
+    (mk-op [] 'unit.wasm [] :attrs {:item it})))
+
+(defn lower-module
+  "A module's items (and its binary's layer, or nil) lowered into one unit: {:header H :forms [...]}, ids in creation order."
+  [items layer id]
+  (binding [*n* (volatile! -1)]
+    (let [c (valid/context items)
+          drop (volatile! false)
+          forms (cond-> (mapv #(lower-item c % drop) items) (some? layer) (conj (mk-op [] 'unit.wasm [] :attrs {:layer layer})))
+          [fs nid] (k/assign-ids forms 1)]
+      {:header {:next-id nid :source {:crop :wasm :module id}} :forms (vec fs)})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lifting: a unit back into the module's forms
+
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+(defn- regions [o] (or (:regions (k/op-opts o)) []))
+
+(defn- build [^String s at] (apply list (symbol s) (attrs->imm s at)))
+
+(defn- instr [nm at]
+  (let [id (apply dissoc at imm-keys)
+        s (or (inverse [nm id]) (refuse "lift: no instruction is " nm " " (k/pr-data id)))]
+    (build s at)))
+
+(defn- bt-of [at] (if (contains? at :bt) {:bt (:bt at)} {}))
+
+(declare lift-region)
+
+(defn- lift-op [defs o]
+  (let [nm (k/op-name o) at (attrs o) rs (regions o)]
+    (case nm
+      scf.block [(list 'block (bt-of at) (lift-region (rs 0)))]
+      scf.loop [(list 'loop (bt-of at) (lift-region (rs 0)))]
+      scf.if [(apply list 'if (bt-of at) (map lift-region rs))]
+      dc.prompt (cond
+                  (contains? at :catches) [(list 'try_table (bt-of at) (:catches at) (lift-region (rs 0)))]
+                  (contains? at :delegate) [(list 'try (bt-of at) (lift-region (rs 0)) (list 'delegate (:delegate at)))]
+                  (contains? at :handlers)
+                  [(list 'try (bt-of at) (lift-region (rs 0))
+                         (mapv (fn [[h tg] r] (if (= 'catch h) (list 'catch tg (lift-region r)) (list 'catch_all (lift-region r))))
+                               (:handlers at) (rest rs)))]
+                  :else (refuse "lift: a dc.prompt of no Wasm handler"))
+      scf.yield (refuse "lift: an scf.yield before its region's end")
+      core.fn-ref (if (contains? at :prim) [] [(instr nm at)])
+      core.call-indirect (if (= :prim (:via at))
+                           (let [f (defs (first (nth o 3))) fa (when f (attrs f)) [w pn] (:prim fa)]
+                             (when-not (and f (= 'core.fn-ref (k/op-name f)) (= "wasm" w) (= [:prim] (classify pn)))
+                               (refuse "lift: a primitive's call whose callee is no Wasm primitive"))
+                             [(build pn (dissoc fa :prim))])
+                           [(instr nm at)])
+      [(instr nm at)])))
+
+(defn- lift-region
+  "A region's instructions: its operations but the last, which is its scf.yield; every operand defined in the region (an entry
+  block's argument or an earlier operation's result) before its use."
+  [r]
+  (let [b (second r) ops (vec (k/block-ops b)) n (count ops)]
+    (when-not (and (pos? n) (= 'scf.yield (k/op-name (peek ops)))) (refuse "lift: a region that does not end with its scf.yield"))
+    (loop [i 0 seen (set (map first (nth b 2))) defs {} out []]
+      (if (= i n)
+        out
+        (let [o (ops i)]
+          (doseq [v (nth o 3)]
+            (when-not (contains? seen v) (refuse "lift: " v " is used by " (k/op-name o) " before it is defined in its region")))
+          (recur (inc i) (into seen (nth o 1)) (into defs (for [x (nth o 1)] [x o]))
+                 (if (< i (dec n)) (into out (lift-op defs o)) out)))))))
+
+(defn- lift-item [o]
+  (let [nm (k/op-name o) at (attrs o) rs (regions o)]
+    (case nm
+      core.func (apply list 'wasm/func (:index at) (:decl at) (lift-region (rs 0)))
+      flat.memory (list 'wasm/memory (:index at) (:decl at))
+      obj.array-new (list 'wasm/table (:index at) (cond-> (:decl at) (seq rs) (assoc :init (lift-region (rs 0)))))
+      place.cell (list 'wasm/global (:index at) (:decl at) (lift-region (rs 0)))
+      unit.import (list 'wasm/import (:module at) (:name at) (if (contains? at :desc) (list (:kind at) (:index at) (:desc at)) (list (:kind at) (:index at))))
+      unit.export (list 'wasm/export (:name at) (list (:kind at) (:index at)))
+      unit.init (list 'wasm/start (:func at))
+      core.const (let [m (:mode at) rs (vec rs) off? (= :region (get-in m [:active :offset]))
+                       more (if off? (subvec rs 1) rs)]
+                   (list 'wasm/elem (:elem at)
+                         (cond-> m
+                           off? (assoc-in [:active :offset] (lift-region (rs 0)))
+                           (contains? m :exprs) (assoc :exprs (mapv lift-region (take (:exprs m) more))))))
+      flat.data (let [m (:mode at)]
+                  (list 'wasm/data (:data at) (cond-> m (= :region (get-in m [:active :offset])) (assoc-in [:active :offset] (lift-region (rs 0))))
+                        (list 'hex (:bytes at))))
+      unit.wasm (:item at)
+      (refuse "lift: no module item is a top-level " nm))))
+
+(defn lift-unit
+  "A unit lower-module made, read back into the module: {:items [...] :layer L}."
+  [{:keys [forms]}]
+  (let [ops (filter k/op? forms)
+        layer? #(and (= 'unit.wasm (k/op-name %)) (contains? (attrs %) :layer))]
+    {:items (mapv lift-item (remove layer? ops))
+     :layer (some #(when (layer? %) (:layer (attrs %))) ops)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checks and the judge (§22.3)
+
+(defn defs
+  "The core's definitions by name: the control checker's tables' and the boundary's (bound.handle)."
+  [root]
+  (merge (into {} (for [o (:ops (ctl/read-table root "test/core/bound.edn"))] [(str (:name o)) o])) (ctl/defs root)))
+
+(defn- undefined-ops [defs u]
+  (distinct (for [[_ o] (k/all-ops (filter k/op? (:forms u))) :let [n (str (k/op-name o))] :when (not (contains? defs n))] n)))
+
+(defn- worlds-problems
+  "CR11-15 (a): a unit holds flat and managed operations together while no managed reference enters flat memory, so no flat
+  operation's type names a reference."
+  [u]
+  (for [[_ o] (k/all-ops (filter k/op? (:forms u)))
+        :let [n (str (k/op-name o)) t (:type (k/op-opts o))]
+        :when (and (or (str/starts-with? n "flat.") (= n "conc.atomic")) (seq? t) (some seq? (mapcat identity (rest t))))]
+    (str n " (id " (:id (k/op-opts o)) ") carries a managed reference: " (k/pr-data t))))
+
+(defn- census [u] (frequencies (for [[_ o] (k/all-ops (filter k/op? (:forms u)))] (str (k/op-name o)))))
+
+(defn judge-text
+  "A unit's text judged against its module (ITEMS, LAYER, the input's bytes WANT): nil, or the first reason it fails. CANONICAL:
+  the unit must also be its lift's lowering, printed (a unit not made by lower-module: the controls')."
+  [defs ^String text {:keys [items layer want id canonical]}]
+  (let [ru (k/read-unit text)]
+    (cond
+      (seq (:problems ru)) (str "unit: " (first (:problems ru)))
+      (not= text (k/print-unit ru)) "unit: printed again, other bytes"
+      (seq (undefined-ops defs ru)) (str "check: " (first (undefined-ops defs ru)) " is defined by no table of the core")
+      (seq (ctl/unit-problems defs ru)) (str "control: " (first (ctl/unit-problems defs ru)))
+      (seq (worlds-problems ru)) (str "worlds: " (first (worlds-problems ru)))
+      :else
+      (let [l (try (lift-unit ru) (catch Exception e (or (.getMessage e) (str (class e)))))]
+        (cond
+          (string? l) l
+          (not= (:items l) items) "lift: other forms than the module's"
+          (not= (:layer l) layer) "lift: another layer than the module's"
+          (not (java.util.Arrays/equals ^bytes (bin/encode (:items l) (:layer l)) ^bytes want)) "bytes: other bytes than the input's"
+          (and canonical (not= text (k/print-unit (lower-module (:items l) (:layer l) id))))
+          "check: the unit is not its lift's lowering (an operation's type, name or order changed)"
+          :else nil)))))
+
+(defn- msg [^Throwable e]
+  (str/replace (or (:wasm/malformed (ex-data e)) (:wasm/invalid (ex-data e)) (.getMessage e) (str (class e))) #"[\t\n\r]" " "))
+
+(defn read-module
+  "A module command's [KIND PAYLOAD] read: {:items :layer :want} (WANT the input's bytes: a binary module's own, a text
+  module's canonical encoding), or {:refused CLASS :why MESSAGE}."
+  [[kind p :as m]]
+  (let [r (try (if (= kind :binary)
+                 (let [d (bin/decode p)] {:items (:items d) :layer (:layer d) :want p})
+                 {:items (wast/read-items m) :layer nil})
+               (catch Throwable e {:refused :not-read :why (msg e)}))]
+    (cond
+      (:refused r) r
+      :else (if-let [v (try (valid/message (:items r)) (catch Throwable e (str "crash: " (msg e))))]
+              {:refused :invalid :why v}
+              (let [w (try (bin/encode (:items r) (:layer r)) (catch Throwable e (msg e)))]
+                (cond (string? w) {:refused :input-bytes :why (str "repr/wasm does not encode it: " w)}
+                      (and (:want r) (not (java.util.Arrays/equals ^bytes w ^bytes (:want r)))) {:refused :input-bytes :why "repr/wasm prints it back with other bytes"}
+                      :else (assoc r :want w)))))))
+
+(defn judge-module
+  "One module judged through the core: [RESULT CLASS DETAIL STATS], RESULT :pass, :fail or :refused (CLASS its reason's)."
+  [defs id m]
+  (let [r (read-module m)]
+    (if (:refused r)
+      [:refused (:refused r) (:why r) nil]
+      (let [u (try (lower-module (:items r) (:layer r) id) (catch Throwable e (str "lower: " (msg e))))]
+        (if (string? u)
+          [:refused :lower u nil]
+          (let [t (k/print-unit u)
+                why (try (judge-text defs t (assoc r :id id)) (catch Throwable e (str "crash: " (msg e))))]
+            (if why
+              [:fail :core why nil]
+              [:pass :- "" (census u)])))))))
+
+(def ^:private field-heads #{"func" "memory" "type" "import" "export" "table" "global" "data" "elem" "start" "tag" "rec"})
+
+(defn script-modules
+  "The modules of a script's commands as bin/repr-wasm wast reads them (a module command, the modules of assert_unlinkable,
+  assert_uninstantiable, assert_trap and assert_exception; a script of a module's fields alone its one module): [[ID MODULE]
+  ...], MODULE [KIND PAYLOAD], or [ID nil WHY] when it does not read."
+  [^String nm ^String text]
+  (let [cmds (try (lex/read-sexps text) (catch Throwable e e))]
+    (cond
+      (instance? Throwable cmds) [[(str nm "#0") nil (str "script: " (msg cmds))]]
+      (and (seq cmds) (field-heads (lex/head (first cmds)))) [[(str nm "#1") [:text cmds]]]
+      :else
+      (vec (keep-indexed
+             (fn [i c]
+               (let [id (str nm "#" (inc i))]
+                 (case (lex/head c)
+                   "module" (try (when-let [m (wast/module-of c)] [id m]) (catch Throwable e [id nil (msg e)]))
+                   ("assert_unlinkable" "assert_uninstantiable" "assert_trap" "assert_exception")
+                   (let [m (second (:xs c))]
+                     (when (lex/list-of? m "module") (try (when-let [mm (wast/module-of m)] [id mm]) (catch Throwable e [id nil (msg e)]))))
+                   nil)))
+             cmds)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and its controls
+
+(defn- swap1 [^String s ^String a ^String b]
+  (let [i (.indexOf s a)] (when (neg? i) (refuse "control: no " a)) (str (subs s 0 i) b (subs s (+ i (count a))))))
+
+(defn- drop-line [^String s ^String sub]
+  (let [i (.indexOf s sub)
+        _ (when (neg? i) (refuse "control: no " sub))
+        a (inc (.lastIndexOf s "\n" i)) b (.indexOf s "\n" i)]
+    (str (subs s 0 a) (subs s (inc b)))))
+
+(defn check-sample
+  "The sample's checks and the controls: [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (let [wf (str root "/test/core/kernel/wasm-sample.wast")
+        cf (str root "/test/core/kernel/wasm-sample.core")
+        ds (defs root)
+        nm "wasm-sample.wast"
+        mods (wast/with-profile nm #(script-modules nm (slurp wf)))
+        judged (wast/with-profile nm #(mapv (fn [[id m why]] (if m [id (judge-module ds id m)] [id [:refused :not-read why nil]])) mods))
+        [id1 m1] (first mods)
+        r1 (read-module m1)
+        u1 (lower-module (:items r1) (:layer r1) id1)
+        t1 (k/print-unit u1)
+        want (slurp cf)
+        ctx (assoc r1 :id id1 :canonical true)
+        bmod (first (filter #(= :binary (first (second %))) mods))
+        rb (when bmod (read-module (second bmod)))
+        tb (when bmod (k/print-unit (lower-module (:items rb) (:layer rb) (first bmod))))
+        faulty (fn [f] (k/print-unit (binding [*fault* f] (lower-module (:items r1) (:layer r1) id1))))
+        controls
+        [["drop-op" "a lowering that drops an operation (the first i32.add left out)" #(judge-text ds (faulty :drop-op) ctx) "before it is defined"]
+         ["drop-effect" "a lowering that drops an operation of no result (the first i32.store left out)" #(judge-text ds (faulty :drop-effect) ctx) "lift: other forms"]
+         ["type-lowered" "a lowering that changes a type (the first i32.add's :ty i64)" #(judge-text ds (faulty :type-changed) ctx) "lift: other forms"]
+         ["type-changed" "an operation's :type changed in the unit (i32 to i64)"
+          #(judge-text ds (swap1 t1 ":type (fn [i32 i32] [i32])" ":type (fn [i64 i64] [i64])") ctx) "not its lift's lowering"]
+         ["op-removed" "an operation's line removed from the unit (the first num.int)" #(judge-text ds (drop-line t1 " num.int ") ctx) "before it is defined"]
+         ["op-undefined" "an operation renamed to one no table defines" #(judge-text ds (swap1 t1 " num.int " " num.intx ") ctx) "defined by no table"]
+         ["operand-undefined" "an operand renamed to a value defined nowhere"
+          #(judge-text ds (str/replace-first t1 #"(core\.call \[)(%\d+)" "$1%999999") ctx) "before it is defined"]
+         ["worlds" "a flat.store's type naming a managed reference (CR11-15)"
+          #(judge-text ds (str/replace-first t1 #"(flat\.store \[%\d+ %\d+\] :attrs \{[^}]*\} :type \(fn \[i32 )i32" "$1(ref null any)") ctx) "worlds: "]
+         ["offset-changed" "a memory access's offset changed" #(judge-text ds (swap1 t1 ":offset 4" ":offset 5") ctx) "lift: other forms"]
+         ["yield-removed" "a region's scf.yield removed" #(judge-text ds (drop-line t1 "scf.yield") ctx) "scf.yield"]
+         ["spacing" "a space added" #(judge-text ds (swap1 t1 "(op " "(op  ") ctx) "printed again"]
+         ["bytes" "the input's bytes with one byte more" #(judge-text ds t1 (assoc ctx :want (byte-array (concat (seq ^bytes (:want r1)) [0])))) "bytes: other bytes"]
+         ["layer-dropped" "the binary module's layer dropped from its unit"
+          #(when tb (judge-text ds (str/replace tb #"\(op \[\] unit\.wasm \[\] :attrs \{:layer [^\n]*\n" "") (assoc rb :id (first bmod) :canonical true)))
+          "lift: another layer"]]]
+    (vec (concat
+           [[:sample "the instruction table" (empty? (table-problems)) (str (count names) " instructions; " (or (first (table-problems)) "each its own operation and attributes"))]
+            [:sample "the table lifted" (every? (fn [n] (let [c (classify n)] (or (= c [:prim]) (= n (inverse c))))) names) "each instruction's operation and attributes lift back to it"]
+            [:sample "wasm-sample.core" (= t1 want) (if (= t1 want) "the first module's lowering byte for byte" "the lowering gives other bytes than wasm-sample.core")]
+            [:sample "ids' order" (let [[fs nid] (k/assign-ids (k/strip-ids (:forms u1)) 1)] (and (= (vec fs) (:forms u1)) (= nid (:next-id (:header u1)))))
+             "k/assign-ids over the forms stripped gives the same ids"]]
+           (for [[id [v cls why st]] judged]
+             [:sample id (= v :pass) (str (name v) (when (not= v :pass) (str " " (name cls) ": " why)) (when st (str " " (reduce + (vals st)) " operations")))])
+           (for [[n doc f w] controls]
+             (let [m (try (wast/with-profile nm f) (catch Exception e (str "threw: " (.getMessage e))))]
+               [:control n (boolean (and m (str/includes? m w))) (str doc ": " (or m "accepted"))]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; slice 2: the evaluator's runs judged per test (§22.6)
+
+(defn- read-rows [path]
+  (let [f (java.io.File. ^String path)]
+    (if (.exists f)
+      (let [xs (read-string (str "[" (slurp f) "\n]"))]
+        (if (and (= 1 (count xs)) (vector? (first xs)) (or (empty? (first xs)) (vector? (ffirst xs)))) (first xs) xs))
+      [])))
+
+(defn- script-of
+  "A row's script: testsuite/F#K or msg/F#K (valid/ rows are wai's validator's, not the evaluator's)."
+  [^String id]
+  (let [i (.indexOf id "/") j (.lastIndexOf id "#")]
+    (when (and (pos? i) (> j i)) (subs id (inc i) j))))
+
+(defn- tsv [path] (for [l (str/split-lines (slurp path)) :when (not (str/blank? l))] (str/split l #"\t" -1)))
+
+(defn judge-run
+  "Slice 2's judge (bin/lib/core/wasm-run): the evaluator's rows of W (rows.core) against wai's record RECORD, each assertion
+  by its verdict: equal (the record's result and reason), refused (it called a function on wai's interpreter: its module's
+  unit refused, by the refusal's class) or different; every recorded row of the run's scripts run; beside it wai's run here
+  (rows.wai) and the times (time.tsv); RECORD - judges against wai's run here alone (the sample's). Writes W/judge.tsv; the
+  counts; true when nothing differs."
+  [w record]
+  (let [scripts (set (for [[nm] (tsv (str w "/scripts.list"))] (subs nm (count "testsuite/"))))
+        slug->script (into {} (for [[nm _ md] (tsv (str w "/plans.list"))] [(.getName (java.io.File. ^String md)) (subs nm (count "testsuite/"))]))
+        refusals (reduce (fn [m [wf st cls]]
+                           (if (= st "refused")
+                             (update m (slug->script (.getName (.getParentFile (java.io.File. ^String wf)))) (fnil conj []) cls)
+                             m))
+                         {} (tsv (str w "/core.log")))
+        keep? (fn [[id]] (and (not (str/starts-with? id "valid/")) (scripts (script-of id))))
+        rec (into {} (for [r (read-rows (if (= record "-") (str w "/rows.wai") record)) :when (keep? r)] [(first r) (vec (rest r))]))
+        core (filter keep? (read-rows (str w "/rows.core")))
+        wai (into {} (for [r (read-rows (str w "/rows.wai")) :when (keep? r)] [(first r) (vec (rest r))]))
+        judged (for [[id res why :as r] core]
+                 (let [v [res why] want (rec id)]
+                   (cond
+                     (= v want) [id :equal "-" ""]
+                     (and (string? why) (re-find #"^w2g: \d+ calls on the interpreter" why))
+                     [id :refused (or (first (refusals (script-of id))) "interpreted") why]
+                     (nil? want) [id :different "unrecorded" (str (name res) " " why)]
+                     :else [id :different "verdict" (str (name res) " " why " (the record: " (name (first want)) " " (second want) ")")])))
+        seen (set (map first core))
+        missing (remove seen (keys rec))
+        times (rest (tsv (str w "/time.tsv")))
+        tc (reduce + 0.0 (map #(Double/parseDouble (nth % 1)) times))
+        tw (reduce + 0.0 (map #(Double/parseDouble (nth % 2)) times))
+        heavy (filter #(>= (Double/parseDouble (nth % 2)) 0.1) times)
+        hc (reduce + 0.0 (map #(Double/parseDouble (nth % 1)) heavy))
+        hw (reduce + 0.0 (map #(Double/parseDouble (nth % 2)) heavy))
+        cnt (frequencies (map second judged))
+        by (fn [k] (frequencies (for [[_ v c] judged :when (= v k)] c)))
+        same-wai (count (filter (fn [[id res why]] (= [res why] (wai id))) core))]
+    (spit (str w "/judge.tsv") (apply str (for [[id v c d] judged] (str id "\t" (name v) "\t" c "\t" (str/replace (str d) #"[\t\n]" " ") "\n"))))
+    (println (str "core.wasm run: " (count scripts) " scripts, " (count judged) " assertions (testsuite "
+                  (count (filter #(str/starts-with? (first %) "testsuite/") judged)) ", msg "
+                  (count (filter #(str/starts-with? (first %) "msg/") judged)) "): "
+                  (:equal cnt 0) " equal to wai's record, " (:different cnt 0) " different, " (:refused cnt 0) " refused; "
+                  (count missing) " recorded not run; " same-wai " the same as wai's run here"))
+    (doseq [[c n] (sort-by key (by :refused))] (println (str "   refused " c ": " n)))
+    (doseq [[c n] (sort-by key (by :different))] (println (str "   different " c ": " n)))
+    (doseq [[id _ _ d] (take 12 (filter #(= :different (second %)) judged))] (println (str "   DIFFERENT " id ": " (subs d 0 (min 220 (count d))))))
+    (doseq [id (take 5 missing)] (println (str "   NOT RUN " id)))
+    (println (format "core.wasm run: time %.2f s on the evaluator, %.2f s on wai (%.2fx); scripts of 0.1 s or more on wai: %d, %.2f s against %.2f s (%.2fx)"
+                     tc tw (if (pos? tw) (/ tc tw) 0.0) (count heavy) hc hw (if (pos? hw) (/ hc hw) 0.0)))
+    (and (zero? (:different cnt 0)) (empty? missing)
+         (let [rf (str w "/record")]
+           ;; bin/core-kernel wasm --run --record: the whole testsuite's counts and refused rows written to the run's record;
+           ;; else, when the record exists, a row it does not name as refused must be equal
+           (if (.exists (java.io.File. rf))
+             (let [out (str/trim (slurp rf))]
+               (if (str/starts-with? out "record ")
+                 (let [f (subs out 7)]
+                   (spit f (str ";; CR11's Wasm slice 2 (doc/core/SPEC.md §22.6; bin/core-kernel wasm --run --record): the spec testsuite's\n"
+                                ";; scripts run on the core's evaluator over wai's machine, each row judged against wai's record\n"
+                                ";; test/wasm/eval-results.edn. Generated: the counts, the refused rows by class, the times (s) of both runs.\n"
+                                (k/pr-data {:scripts (count scripts) :assertions (count judged) :equal (:equal cnt 0)
+                                            :different (:different cnt 0) :refused (into (sorted-map) (by :refused))
+                                            :refused-ids (vec (sort (for [[id v] judged :when (= v :refused)] id)))
+                                            :time-core (/ (Math/round (* 100 tc)) 100.0) :time-wai (/ (Math/round (* 100 tw)) 100.0)})
+                                "\n"))
+                   (println (str "core.wasm run: recorded " f))
+                   true)
+                 (let [ok (set (:refused-ids (read-string (slurp out))))
+                       bad (for [[id v] judged :when (and (= v :refused) (not (ok id)))] id)]
+                   (doseq [id (take 5 bad)] (println (str "   FAIL (refused, not among the record's) " id)))
+                   (empty? bad))))
+             true)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(defn -main [& args]
+  (case (first args)
+    "sample" (let [rs (check-sample (second args)) bad (remove #(nth % 2) rs)]
+               (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+               (println (str "core.wasm sample: " (count rs) " judged, " (count bad) " failed"))
+               (when (seq bad) (System/exit 1)))
+    "judge" (let [[_ root out lst step] args
+                  ds (defs root)
+                  step (if step (Long/parseLong step) 1)
+                  scripts (keep-indexed (fn [i l] (when (zero? (mod i step)) (str/split l #"\t")))
+                                        (remove str/blank? (str/split-lines (slurp lst))))
+                  sb (StringBuilder.) tot (atom {}) cls (atom {}) cen (atom {}) t00 (System/nanoTime)]
+              (doseq [[nm path] scripts]
+                (wast/with-profile nm
+                  (fn []
+                    (doseq [[id m why] (script-modules nm (slurp path))]
+                      (let [t0 (System/nanoTime)
+                            [v c d st] (if m (judge-module ds id m) [:refused :not-read why nil])
+                            ms (quot (- (System/nanoTime) t0) 1000000)]
+                        (swap! tot update v (fnil inc 0))
+                        (when (not= v :pass) (swap! cls update [v c] (fnil inc 0)))
+                        (when st (swap! cen #(merge-with + % st)))
+                        (when (= v :fail) (println (str "   FAIL " id ": " d)))
+                        (.append sb (str id "\t" (name v) "\t" (name c) "\t" ms "\t" d "\n")))))))
+              (spit out (str sb))
+              (spit (str out ".census") (apply str (for [[n c] (sort-by (comp - val) @cen)] (str n "\t" c "\n"))))
+              (println (str "core.wasm: " (count scripts) " scripts, " (reduce + (vals @tot)) " modules: " (:pass @tot 0) " equal, "
+                            (:fail @tot 0) " failed, " (:refused @tot 0) " refused; "
+                            (reduce + (vals @cen)) " operations; " (quot (- (System/nanoTime) t00) 1000000) " ms"))
+              (doseq [[[v c] n] (sort-by key @cls)] (println (str "   " (name v) " " (name c) ": " n)))
+              (when (pos? (long (:fail @tot 0))) (System/exit 1)))
+    "lower" (let [[_ f k] args
+                  k (if k (Long/parseLong k) 1)]
+              (if (str/ends-with? f ".wasm")
+                (let [b (java.nio.file.Files/readAllBytes (java.nio.file.Paths/get ^String f (make-array String 0)))
+                      d (bin/decode b)]
+                  (print (k/print-unit (lower-module (:items d) (:layer d) f))))
+                (wast/with-profile f
+                  #(let [[id m] (nth (script-modules f (slurp f)) (dec k))
+                         r (read-module m)]
+                     (when (:refused r) (refuse (name (:refused r)) ": " (:why r)))
+                     (print (k/print-unit (lower-module (:items r) (:layer r) id))))))
+              (flush))
+    "twin-table" (print (twin-table-text))
+    "judge-run" (when-not (judge-run (nth args 1) (nth args 2)) (System/exit 1))
+    "table-check" (let [f (str (second args) "/go/arbace/corewasm/table.ae")
+                        ok (= (slurp f) (twin-table-text))]
+                    (println (str "   " (if ok "ok  " "FAIL") " sample go/arbace/corewasm/table.ae: "
+                                  (if ok (str (count (twin-rows)) " rows, the generator's text") "not the generator's text (bin/core-kernel wasm-twin-table)")))
+                    (when-not ok (System/exit 1)))
+    "mutants" (let [[_ w ctl] args
+                    units (vec (tsv (str w "/units.list")))
+                    bad (atom 0)]
+                ;; each control of CTL: W/control/NAME/units.list, its module's unit changed (CTL's format: the file's header)
+                (doseq [l (str/split-lines (slurp ctl)) :when (not (or (str/blank? l) (str/starts-with? l ";")))]
+                  (let [[nm mo _ from to] (str/split l #"\t" -1)
+                        d (str w "/control/" nm)]
+                    (.mkdirs (java.io.File. d))
+                    (if (= mo "-")
+                      (spit (str d "/units.list") "")
+                      (let [[[wf cf]] (filter #(str/ends-with? (first %) (str "/" mo ".wasm")) units)
+                            t (when cf (slurp cf))
+                            m (when t (re-find (re-pattern from) t))
+                            nf (str d "/" mo ".core")]
+                        (if-not m
+                          (do (swap! bad inc) (println (str "   FAIL control " nm ": no " from " in module " mo "'s unit")))
+                          (do (spit nf (str/replace-first t (re-pattern from) to))
+                              (spit (str d "/units.list")
+                                    (apply str (for [[a b] units] (str a "\t" (if (= a wf) nf b) "\n"))))))))))
+                (when (pos? @bad) (System/exit 1)))
+    "lower-list" (let [[_ lst out] args
+                       rows (for [l (str/split-lines (slurp lst)) :when (not (str/blank? l))] (str/split l #"\t"))
+                       sb (StringBuilder.) n (atom 0) bad (atom {})]
+                   ;; each line WASM CORE SCRIPT: the planner's module lowered into CORE under its script's profile; OUT a
+                   ;; line a module: WASM CORE, or WASM - refused CLASS WHY (a module that does not lower: never instantiated
+                   ;; when assert_invalid's)
+                   (doseq [[w c nm] rows]
+                     (let [r (wast/with-profile nm
+                               #(try (let [b (java.nio.file.Files/readAllBytes (java.nio.file.Paths/get ^String w (make-array String 0)))
+                                           d (bin/decode b)]
+                                       (if-let [v (valid/message (:items d))]
+                                         (str "invalid: " v)
+                                         (do (spit c (k/print-unit (lower-module (:items d) (:layer d) w)))
+                                             nil)))
+                                     (catch Throwable e (msg e))))]
+                       (if r
+                         (do (swap! bad update (first (str/split r #":" 2)) (fnil inc 0))
+                             (.append sb (str w "\t-\trefused\t" r "\n")))
+                         (do (swap! n inc) (.append sb (str w "\t" c "\n"))))))
+                   (spit out (str sb))
+                   (println (str "core.wasm lower-list: " (count rows) " modules, " @n " lowered, " (reduce + 0 (vals @bad)) " not")))
+    "lift" (let [l (lift-unit (k/read-unit (slurp (second args))))]
+             (doseq [it (:items l)] (println (k/pr-data it)))
+             (when (:layer l) (println (str "#_" (k/pr-data (list 'wasm/layer (:layer l)))))))
+    (do (println "arbace.kernel.wasm: sample ROOT | judge ROOT OUT LIST [STEP] | lower FILE [K] | lift FILE") (System/exit 2))))

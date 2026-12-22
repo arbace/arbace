@@ -9,7 +9,8 @@
 #                               the sizes and alignments both agree on (sizes.tsv), the digests of libstdc++'s headers
 #   bin/repr-cpp host check     the host's compilers still give the recorded answers and the headers their digests
 #   bin/repr-cpp pins check     the pins of test/cpp/corpora.edn: the gcc tarball (when .tmp/c1/gcc/ holds it), the
-#                               llvm-project tarball (when .tmp/llvm/ or REPR_CPP_LLVM_TARBALL holds it), the APKBUILD (.tmp/cpp-pins/), the SHA-512 in it, the compilers' versions
+#                               llvm-project tarball (when .tmp/llvm/ or REPR_CPP_LLVM_TARBALL holds it), the APKBUILD (.tmp/cpp-pins/), the SHA-512 in it, the compilers' versions and apk's
+#                               packages with --oracle alone (queue 764)
 #   bin/repr-cpp spec-check     every ```clojure block of doc/cpp/SPEC.md read by Arbace's reader (stage 0, the tools' host)
 #   bin/repr-cpp target tree|answers|oracle [INSTALLED]
 #                               libstdc++'s headers made without g++ (CP241 (b); test/cpp/target.ae, cpp/target/libstdcxx.edn): the tree's
@@ -233,7 +234,9 @@ host_check() {
   return $bad
 }
 
-pins_check() { # the pins of test/cpp/corpora.edn against the tarballs on the host, read with stage 0's reader
+pins_check() { # [--oracle] the pins of test/cpp/corpora.edn against the tarballs on the host, read with stage 0's reader; the host's
+  # compilers' versions and apk's packages with --oracle alone (queue 764: no host toolchain runs outside the oracle tier)
+  local oracle=; [ "${1:-}" = --oracle ] && oracle=1
   local bad=0 exe=${ARBACE_HOST_EXE:-$main_checkout/target/seed/amd64/arbace} corpora=$root/test/cpp/corpora.edn
   [ -x "$exe" ] || { echo "pins: no Arbace executable ($exe; ARBACE_HOST_EXE)" >&2; return 2; }
   pinval() { GOMEMLIMIT=1GiB "$exe" -e "(print (get-in (read-string (slurp \"$corpora\")) [:pins $1 $2]))"; }
@@ -251,6 +254,10 @@ pins_check() { # the pins of test/cpp/corpora.edn against the tarballs on the ho
   want=$(pinval :llvmorg-23.1.5 :sha512)
   if [ -f "$main_checkout/.tmp/cpp-pins/APKBUILD.clang23" ] && ! grep -q "$want" "$main_checkout/.tmp/cpp-pins/APKBUILD.clang23"; then
     echo "pin llvmorg-23.1.5: the APKBUILD does not list the pinned SHA-512"; bad=1
+  fi
+  if [ -z "$oracle" ]; then
+    echo "pin: the host's clang++ 23.1.5 and g++ 15.2.0, and apk's clang23 packages: the oracle tier's (bin/repr-cpp pins check --oracle), none run here"
+    return $bad
   fi
   [ "$(clang++ --version | sed -n 1p)" = "Alpine clang version 23.1.5" ] || { echo "pin: the host's clang is not 23.1.5"; bad=1; }
   [ "$(g++ -dumpfullversion)" = "15.2.0" ] || { echo "pin: the host's g++ is not 15.2.0"; bad=1; }
@@ -391,8 +398,8 @@ case ${1:-} in
           *) echo "host: record or check" >&2; exit 2 ;;
         esac ;;
   pins) case ${2:-} in
-          check) pins_check ;;
-          *) echo "pins: check" >&2; exit 2 ;;
+          check) pins_check "${3:-}" ;;
+          *) echo "pins: check [--oracle]" >&2; exit 2 ;;
         esac ;;
   spec-check) spec_check "${2:-}" ;;
   pp|lex) cmd=$1; shift; . "$root/bin/lib/tools.bash"; arbace_tool -m arbace.repr.cpp.ppcheck "$cmd" "$@" ;;

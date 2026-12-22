@@ -177,6 +177,17 @@ jx_args=() jx_digest=
 # javac's edge; without it j2g refuses the classes naming them (J2G-SPEC §4.1, JCS69 (b)): 80 of the SAX part's 221 by
 # bin/j2g --analyze-only, SAXParserFactoryImpl, AbstractSAXParser, XMLEntityManager and JdkXmlUtils among them; with it 0
 jx_edges=(--edge "$root/jdk/edge.edn" --edge "$root/jdk/javac/edge.edn")
+# java.xml's other classes declared outside the world (A8b's --outside-classes, J2G-SPEC §4.1, "Declarations outside the
+# world"; GG5's third clean run, 2026-12-16): since java-design-1123 and JT2-7 (a) javac's tool world holds java.xml's
+# static closure (overlay/jdk/javac/closure.txt) as forms, so javac's edge no longer answers the classes the set names
+# outside itself (XML11EntityScanner, XML11Char, PrimeNumberSequenceGenerator, SAXMessageFormatter, util.SecurityManager,
+# CMAny, TransformerException, the schema validator's: 52 classes and their nested ones, every one java.xml's), and j2g
+# refused 55 classes (JCS69 (b)), XMLDocumentScannerImpl among them, whose stand-in broke the Go build. They are declared
+# from the platform's java.xml class files alone (bin/repr-java platform-dir, jdk/javac/platform.sha256's pin), as the
+# edge declared them: a use is a J2g_Missing that throws when reached, as the edge's cut call did (M3). Not :outside
+# [:platform] in the plan: that declares every module and completes java.base's world classes (A8c), the whole test
+# build's translation changed; the origin's name keeps the edge's classes' facets the edge's (outside.ae edge-fillable?)
+jx_outside_origin="java.xml (the platform's class files, beside the set)"
 # jx_wanted FILE: one of namespaces.txt's namespaces is in FILE (a list a line), and CLOJURE_TESTS_JDK_EXTRA is not 0
 jx_wanted() {
   [ "${CLOJURE_TESTS_JDK_EXTRA:-1}" != 0 ] || return 1
@@ -186,7 +197,7 @@ jx_wanted() {
 # bin/arbace-go --build-program gives a program's :java ones, and jx_edges) and jx_digest (what they are: the forms,
 # the resources, outside.args' text, the edges' bytes)
 jdk_extra_read() {
-  local d
+  local d plat
   mkdir -p "$base/jdk-extra"
   echo "== bin/java-project read $jx_plan $jx_work --no-classes --chunk ${CLOJURE_TESTS_JDK_EXTRA_CHUNK:-20}"
   "$root/bin/java-project" read "$jx_plan" "$jx_work" --no-classes --chunk "${CLOJURE_TESTS_JDK_EXTRA_CHUNK:-20}" \
@@ -198,9 +209,12 @@ jdk_extra_read() {
     [ -d "$jx_work/resources.jars/$d" ] && jx_args+=(--resources "$jx_work/resources.jars/$d")
   done
   if [ -s "$jx_work/outside.args" ]; then mapfile -t -O "${#jx_args[@]}" jx_args < "$jx_work/outside.args"; fi
-  jx_args+=("${jx_edges[@]}" --input "$jx_work/forms.all")
+  plat=$("$root/bin/repr-java" platform-dir) && [ -d "$plat/java.xml" ] \
+    || { echo "clojure-tests: no platform's java.xml (bin/repr-java platform-dir: ${plat:-none})" >&2; return 1; }
+  jx_args+=("${jx_edges[@]}" --outside-classes "$plat/java.xml=$jx_outside_origin" --input "$jx_work/forms.all")
   jx_digest=$( { (cd "$jx_work" && find forms.all resources.jars -type f | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
-                 cat "$jx_work/outside.args"; sha256sum "$root/jdk/edge.edn" "$root/jdk/javac/edge.edn"; } | sha256sum | cut -c1-64)
+                 cat "$jx_work/outside.args"; sha256sum "$root/jdk/edge.edn" "$root/jdk/javac/edge.edn" "$root/jdk/javac/platform.sha256"
+                 echo "--outside-classes java.xml=$jx_outside_origin"; } | sha256sum | cut -c1-64)
 }
 # --jdk-extra-build: the eval level's extended test executable, the test build's program (the suite's Java
 # fixtures and the gate's compiled namespaces, test/java-fixtures/forms and ARBACE_GATE_EXES/KEY20/amd64/aot, as
@@ -275,6 +289,7 @@ if [ "${1:-}" = --jdk-extra-plan ]; then
     echo "java.xml: read ($(grep -v '^#' "$jx_nss" | grep . | grep -Fx -f - "$l" | tr '\n' ' ')compiled)"
     echo "compile host: the extended test executable ($base/jdk-extra/eval-build/arbace-tests-extra)"
     echo "j2g edges: ${jx_edges[*]}"
+    echo "j2g outside: --outside-classes PLATFORM/java.xml=$jx_outside_origin (PLATFORM: bin/repr-java platform-dir)"
   else
     echo "java.xml: none"
     echo "compile host: the test build (CLOJURE_TESTS_AOT_EXES/arbace-tests)"
@@ -482,7 +497,7 @@ if [ "${1:-}" = "--run-one" ]; then
   if [ -n "$go_exe" ]; then
     # round 53 (1): at the eval level a namespace of test/clojure/jdk-extra/namespaces.txt runs on the extended test
     # executable when CLOJURE_TESTS_GO_EXTRA names it (bin/clojure-tests --jdk-extra-build), the others on CLOJURE_TESTS_GO
-    if [ -n "${CLOJURE_TESTS_GO_EXTRA:-}" ] && [ -z "${CLOJURE_TESTS_AOT:-}" ] && grep -v '^#' "$jx_nss" | grep -qFx -- "$ns"; then
+    if [ -n "${CLOJURE_TESTS_GO_EXTRA:-}" ] && [ -z "${CLOJURE_TESTS_AOT:-}" ] && grep -qFx -- "$ns" <<< "$(grep -v '^#' "$jx_nss")"; then
       go_exe=$CLOJURE_TESTS_GO_EXTRA
     fi
     start=$(date +%s%N)
@@ -720,8 +735,9 @@ aot_build() {
            (cd "$root" && sha256sum test/suite_aot_hook.ae test/run_clojure_tests.clj bin/clojure-tests bin/lib/program.bash "$expected" ${ess_list:+"$ess_list"}
             # under coverage the cover flags' and the hook's sources too (GT8.3)
             [ -z "${ARBACE_COVER_DIR:-}" ] || sha256sum bin/lib/cover.bash tools/covsubset/hook/cover.go
-            # the checkout's tools (c2j, j2g, ...), which the executables load from it when they differ
-            find arbace test/suite-go test/java-fixtures -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
+            # the checkout's tools (c2j, j2g, ...), which the executables load from it when they differ; the crops' paths left out, as
+            # every key leaves them (bin/lib/version.bash's arbace_not_crops, through bin/lib/program.bash; GG5's third clean run's audit)
+            find arbace test/suite-go test/java-fixtures -type f "${arbace_not_crops[@]}" | LC_ALL=C sort | xargs -d '\n' sha256sum
             bin/arbace-go --gate-key); } \
          | sha256sum | cut -c1-64)
   if [ -x "$ab/arbace-aot" ] && [ -f "$ab/key" ] && [ "$(cat "$ab/key")" = "$key" ]; then
@@ -767,14 +783,14 @@ aot_build() {
      ARBACE_PREPARE="$ab/compile.image" ARBACE_PATH="$(go_path):$root" ARBACE_AOT_ROOT="$root" TMPDIR=$work/tmp \
      "$texe" "$runner" compile "$ab/compile-nss.txt" "$ab/aot" "$expected") > "$ab/compile.log" 2>&1 \
     || { tail -20 "$ab/compile.log"; echo "clojure-tests --aot: the compiling failed ($ab/compile.log)" >&2; return 1; }
-  grep '^aot:' "$ab/compile.log" | head -40
+  grep -m 40 '^aot:' "$ab/compile.log"
   [ -f "$ab/aot/packages.edn" ] || { echo "clojure-tests --aot: nothing compiled ($ab/compile.log)" >&2; return 1; }
   aot_sources_check "$ab" || return 1
   echo "   compiled: $(( $(date +%s) - t0 )) s"
   t0=$(date +%s)
   program_j2g "$gexe" "$ab/j2g.log" "$ab/j2g" --input "$root/test/java-fixtures/forms" --input "$ab/aot" ${jx_args[@]+"${jx_args[@]}"} \
     || { tail -20 "$ab/j2g.log"; echo "clojure-tests --aot: j2g failed ($ab/j2g.log)" >&2; return 1; }
-  grep '^j2g: .*classes analyzed\|^j2g: error' "$ab/j2g.log" | head -20
+  grep -m 20 '^j2g: .*classes analyzed\|^j2g: error' "$ab/j2g.log"
   echo "   j2g: $(( $(date +%s) - t0 )) s"
   t0=$(date +%s)
   local cflags=() f

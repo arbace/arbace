@@ -383,9 +383,12 @@ gcc or cc: what the toolchains make is made once by hand (the oracle tier) and p
   not build, its paths written `${root}`, `${src}`) into a deterministic tar.xz (sorted, owner 0, one mtime, `xz -9e -T1`):
   `test/rust/ir/samples.tar.xz` (6 programs, 441 KiB) and `synthetic.tar.xz` (67, 961 KiB), committed; the UI corpus's in
   `.tmp/rsi/ir-packs/ui.tar.xz` (the checkout's, else the main checkout's: about 18 MB for the 3,718 programs, the every-40th's
-  452 KiB). Every file is pinned by `test/rust/ir/CORPUS.sha256`, checked when the check opens the pack (`sha256sum -c`). The
-  shim's `; ModuleID` comment names the bitcode file alone (`link-ir`), so two packs made in two places are byte for byte equal
-  (checked: the samples' and the synthetic corpus's packs made twice, the same SHA-256).
+  621 KiB since 2026-12-16). Every file is pinned by `test/rust/ir/CORPUS.sha256`, checked when the check opens the pack
+  (`sha256sum -c`). The shim's `; ModuleID` comment names the bitcode file alone (`link-ir`), and since 2026-12-16 a thin-LTO
+  program's `x.ll` too (before, the UI pin's `issue-64655-extern-rust-must-allow-unwind.rs#thin0` named the build's directory),
+  so two packs made in two places are byte for byte equal (checked: the samples' and the synthetic corpus's packs made twice, the
+  same SHA-256; the UI's every-40th made twice in two directories on 2026-12-16, the same SHA-256). The UI pin was made against
+  std before C3X-1 (b) (2026-11-23) and re-made at the current std pin on 2026-12-16 (GG5, the user's ruling).
 - **The ci leg's library keyed without the C toolchains.** `lowered_key` (the lowering's namespaces, repr/c's reader alone:
   `arbace/repr/c.ae` and its `convert`, `host`, `layout`, `lex`, `parse`, `pedantic`, `pp`, `print`, `tree`, not its checks;
   the layer, std's pins, the tools' host) keys std's lowered C, `runtime-ci` reads it when `lowered.key` is current and

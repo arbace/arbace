@@ -12,6 +12,9 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
+# the gate exports ARBACE_GOCACHE_KEEP_MIN=7200 (bin/lib/gate-run.bash): run under it, check 3 kept every entry (GG5's third
+# clean run, 2026-12-16); the cases set what they test, nothing inherited
+unset ARBACE_GOCACHE_KEEP_MIN ARBACE_GOCACHE_TRIM_DRY ARBACE_GOCACHE_MAX_GIB ARBACE_GOCACHE_FREE_GIB ARBACE_GOCACHE_MIN_GIB
 T=$TMPDIR/gocache-trim-test
 rm -rf "$T"; mkdir -p "$T"
 fail=0

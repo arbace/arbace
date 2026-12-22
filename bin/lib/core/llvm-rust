@@ -1,0 +1,106 @@
+#!/bin/bash
+# Rust on the core (CR5, doc/core/SPEC.md §13.4), the composed path at the fragment level: rsi's own programs (the samples
+# test/rust/eval/*.rs and the synthetic corpus test/rust/synthetic/*.rs, as bin/rsi list --set enumerates them, less the
+# programs the judge does not build) taken as bin/lib/rsi/check takes them by default (the IR packs test/rust/ir/CORPUS.tar.xz
+# checked against their pins, x.ll the pack's, the allocator shim Arbace's own where arbace.rust.back.shim emit-list makes it,
+# RSI_SHIM=pack the pack's), each program lowered, read and judged by arbace.kernel.rust: cstruct (the program's lowered units
+# raised into one structured unit, printed back and lowered, their fragments byte for byte the original's: std's lowered
+# runtime is not linked) and the fragment unit (each unit's fragment raised and lowered back byte for byte).
+#
+# Usage: bin/core-kernel llvm-rust [--corpus samples,synthetic] [--only LIST] [--linked [RTLIB]]
+#   --only    a file of program ids (test/rust/eval/NAME.rs ...; # comments)
+#   --linked  UNTESTED (the main host's): also each program cstruct passes linked as rsi's ci route links it (ci's ports, std's
+#             lowered units and musl: arbace.rust.run/libs; RTLIB bin/rsi runtime-ci's directory, by default what
+#             `bin/rsi runtime-ci` prints, which builds the lowered std when it is not at the checkout's key: hours), the node
+#             program of the lowered units byte for byte the original's, and CR2's judge on it; WORK/p/N/units/ID.nodes (N the batch)
+# Environment: CORE_KERNEL_BATCH (programs a process: default 1, with --linked 0, all in one), CORE_KERNEL_JOBS (processes at
+# a time, default 1; the largest programs, 3.4 to 7 MB of IR, outgrow 6 GiB),
+# GOMEMLIMIT (default 3GiB), CORE_KERNEL_WORK (default .tmp/core-kernel/rust).
+# Writes WORK/rust.tsv: ID LOWER CSTRUCT WHY FRAGMENTS WHY LINKED WHY OPERATIONS MS. Exit 0 when every program passes (linked:
+# equal too, the node program byte for byte and CR2's judge past CSTRUCT_CR2_MAX characters, default 2,000,000, not run).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+corpora=samples,synthetic only= linked= rtlib=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --corpus) corpora=$2; shift 2 ;;
+    --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+    --linked) linked=1; shift; case ${1:-} in ''|--*) ;; *) rtlib=$(cd "$1" && pwd); shift ;; esac ;;
+    *) echo "core-kernel llvm-rust: [--corpus samples,synthetic] [--only LIST] [--linked [RTLIB]]" >&2; exit 2 ;;
+  esac
+done
+w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/rust}
+t0=$(date +%s)
+# C's target as rsi's (bin/rsi: c_target_host, ARBACE_C_HOST), the asm table as ci's
+. "$root/bin/lib/repr-c/sysroot.bash"; c_target_host || exit 1
+export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+if [ -n "$linked" ]; then
+  . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
+  [ -n "$rtlib" ] || rtlib=$("$root/bin/rsi" runtime-ci) || exit 1
+fi
+rm -rf "${w:?}"; mkdir -p "$w/files"
+grep -o '{:id "[^"]*" :status :no-build' "$root/test/rust/ref-rustc-1.99.1.edn" | cut -d'"' -f2 > "$w/no-build.txt"
+: > "$w/list.tsv"
+IFS=, read -r -a cs <<< "$corpora"
+for c in "${cs[@]}"; do
+  case $c in samples) dir=eval ;; synthetic) dir=synthetic ;; *) echo "core-kernel llvm-rust: no corpus $c (samples, synthetic)" >&2; exit 2 ;; esac
+  # the pack, at its pin (bin/lib/rsi/check's pack_open)
+  mkdir -p "$w/packs/$c"; tar -xJf "$root/test/rust/ir/$c.tar.xz" -C "$w/packs/$c" || exit 1
+  (cd "$w/packs/$c" && sha256sum --quiet -c "$root/test/rust/ir/$c.sha256") || { echo "core-kernel llvm-rust: the pack $c is not its pin" >&2; exit 1; }
+  : > "$w/$c.shims.list"
+  for f in "$root"/test/rust/$dir/*.rs; do
+    id=test/rust/$dir/$(basename "$f"); k=$(printf '%s' "$id" | tr '/#' '%%')
+    grep -qxF "$id" "$w/no-build.txt" && continue
+    # (the list captured first: grep -v | grep -q under pipefail skipped a listed program once the list outgrew a pipe, 746)
+    [ -n "$only" ] && ! grep -qxF "$id" <<< "$(grep -v '^#' "$only")" && continue
+    mkdir -p "$w/files/$k"
+    if [ -d "$w/packs/$c/$k" ] && [ "$(cat "$w/packs/$c/$k/ir.status")" = 0 ]; then
+      cp -p "$w/packs/$c/$k"/x.ll "$w/packs/$c/$k"/shim.ll "$w/files/$k/" 2>"$TMPDIR/llvm-rust-cp.err"
+    fi
+    printf '%s\t%s\n' "$id" "$w/files/$k" >> "$w/list.tsv"
+    printf '%s\t%s\n' "$k" "$f" >> "$w/$c.shims.list"
+  done
+  # the allocator shims Arbace's own (RIND2 (a), bin/lib/rsi/check's default), RSI_SHIM=pack the pack's
+  if [ "${RSI_SHIM:-own}" = own ] && [ -s "$w/$c.shims.list" ]; then
+    GOMEMLIMIT=1GiB arbace_tool -m arbace.rust.back.shim emit-list "$w/$c.shims.list" "$w/shims/$c" > "$w/$c.shims.log" 2>&1 \
+      || { grep -v -E 'Reflection|recur arg|Auto-boxing' "$w/$c.shims.log" | tail -5 >&2; exit 1; }
+    while IFS=$'\t' read -r k src _; do
+      [ "$src" = own ] && [ -f "$w/files/$k/shim.ll" ] && cp "$w/shims/$c/$k/shim.ll" "$w/files/$k/shim.ll"
+    done < "$w/shims/$c/shims.tsv"
+    echo "core.kernel llvm-rust: $c: $(awk -F'\t' '$2 == "own"' "$w/shims/$c/shims.tsv" | wc -l) of $(wc -l < "$w/$c.shims.list") allocator shims Arbace's own"
+  fi
+  rm -rf "${w:?}/packs/$c"
+done
+echo "core.kernel llvm-rust: $(wc -l < "$w/list.tsv") programs of $corpora$([ -n "$linked" ] && echo ", linked with $rtlib")"
+# CORE_KERNEL_BATCH programs a process (default 1; --linked: 0, all in one), CORE_KERNEL_JOBS processes at a time. A judged
+# program's heap is not given back (two programs in one process outgrew 6 GiB on the VM), so one a process by default; a linked
+# run's process loads std's lowered runtime and musl's library once (arbace.kernel.rust -main's libs), shared by every program's
+# link, so it judges them all in one. A program whose process died has a row of its own (died, the error's first line).
+n=$(wc -l < "$w/list.tsv"); batch=${CORE_KERNEL_BATCH:-$([ -n "$linked" ] && echo 0 || echo 1)}
+[ "$batch" -gt 0 ] || batch=$n
+judge1() { # N: the list's Nth batch in WORK/p/N
+  local d=$w/p/$1; . "$root/bin/lib/tools.bash"; mkdir -p "$d"
+  sed -n "$(( ($1 - 1) * batch + 1 )),$(( $1 * batch ))p" "$w/list.tsv" > "$d/list.tsv"
+  arbace_tool -p "$root/test" -m arbace.kernel.rust judge "$root" "$d" "$d/list.tsv" 1 ${linked:+--linked "$rtlib"} > "$d/out" 2> "$d/err"
+  [ -s "$d/rust.tsv" ] || cut -f1 "$d/list.tsv" | while IFS= read -r id; do
+    printf '%s\tdied\t-\t%s\t-\t\t-\t\t0\t0\n' "$id" \
+      "$(grep -m1 -E '^fatal error|^runtime: |^panic|Exception|^Syntax error' "$d/err" | cut -c1-200 | tr '\t' ' ')"; done > "$d/rust.tsv"
+}
+export -f judge1; export w root linked rtlib batch
+seq 1 $(( (n + batch - 1) / batch )) | xargs -P "${CORE_KERNEL_JOBS:-1}" -I{} bash -c 'judge1 "$1"' _ {}
+for i in $(seq 1 $(( (n + batch - 1) / batch ))); do cat "$w/p/$i/rust.tsv"; done > "$w/rust.tsv"
+# every non-pass with its first line, and the counts
+awk -F'\t' '$2 != "ok" { print "   lower " toupper($2) " " $1 ": " $4; next }
+            $3 != "pass" { print "   cstruct " toupper($3) " " $1 ": " $4 }
+            $5 != "pass" && $5 != "-" { print "   fragments " toupper($5) " " $1 ": " $6 }
+            $7 != "pass" && $7 != "-" { print "   linked " toupper($7) " " $1 ": " $8 }' "$w/rust.tsv"
+awk -F'\t' -v secs=$(( $(date +%s) - t0 )) -v linked="$linked" '
+  function counts(a,   k, s) { s = ""; for (k in a) s = s (s == "" ? "" : ", ") a[k] " " k; return s }
+  { n++; lo[$2]++; if ($3 != "-") cs[$3]++; if ($5 != "-") fr[$5]++; if ($7 != "-") li[$7]++; ops += $9; ms += $10 }
+  END { printf "core.kernel llvm-rust: %d programs; lowered %s; cstruct %s; fragments %s%s; %d operations; %d s judging, %d s in all\n",
+               n, counts(lo), counts(cs), counts(fr), (linked ? "; linked " counts(li) : ""), ops, ms / 1000, secs }' "$w/rust.tsv"
+echo "core.kernel llvm-rust: $w/rust.tsv"
+awk -F'\t' '$3 != "pass" || $5 != "pass" || (linked && $7 != "pass" && $7 != "equal") { bad = 1 } END { exit bad }' linked="$linked" "$w/rust.tsv"

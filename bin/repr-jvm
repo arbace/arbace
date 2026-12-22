@@ -240,11 +240,13 @@ corpus_list() {
 
 # corpus_check [ID...]: a named corpus absent, not its pin or empty fails (with its maker); unnamed, the corpora present are
 # checked and the absent ones left and counted (the summary line); none present fails
+# (the selections below: `grep -qx ID <<< "$(printf ...)"`, not `printf ... | grep -qx ID`, whose early exit is safe under
+# pipefail only while the list is one write)
 corpus_check() {
   local id kind arg pin n s c st=0 checked=0 absent=0
   named_ids "corpus check" "$@"
   while read -r id kind arg pin n; do
-    [ $# = 0 ] || printf '%s\n' "$@" | grep -qx "$id" || continue
+    [ $# = 0 ] || grep -qx "$id" <<< "$(printf '%s\n' "$@")" || continue
     [ "$kind" = deferred ] && continue
     checked=$((checked + 1))
     s=$(state "$id" "$kind" "$arg" "$pin" deep)
@@ -348,15 +350,24 @@ pack_dir() {
   [ "$sha" = "$want" ] || { echo "repr-jvm pack: ${p#$root/} is $sha, not its pin ${pin#$root/}'s $want" >&2; return 1; }
   d=$work/pack/${sha:0:20}
   if [ ! -f "$d/ok" ] || ! cmp -s "$d/ok" "$man"; then
-    rm -rf "$d"; mkdir -p "$d.new"
-    xz -dc "$p" | tar -C "$d.new" -xmf - || { rm -rf "$d.new"; echo "repr-jvm pack: cannot unpack ${p#$root/}" >&2; return 1; }
-    if ! (cd "$d.new" && sha256sum --quiet -c "$man" > "$d.new.check" 2>&1); then
-      echo "repr-jvm pack: a member is not its digest in ${man#$root/}: $(head -3 "$d.new.check" | tr '\n' ' ')" >&2; rm -rf "$d.new" "$d.new.check"; return 1
-    fi
-    if [ "$(cd "$d.new" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)" != "$(awk '!/^#/ {print $2}' "$man" | LC_ALL=C sort)" ]; then
-      echo "repr-jvm pack: ${p#$root/}'s files are not ${man#$root/}'s list" >&2; rm -rf "$d.new" "$d.new.check"; return 1
-    fi
-    rm -f "$d.new.check"; mv "$d.new" "$d"; cp "$man" "$d/ok"
+    # GG5 (2026-12-16): one unpacking at a time (steps of two chains, bytecode-check and jvm-classfile, are a fresh clone's first
+    # callers together), the tree checked again once the lock is ours; a reader never sees a half-written directory
+    mkdir -p "$work/pack"
+    (
+      flock 8
+      if [ ! -f "$d/ok" ] || ! cmp -s "$d/ok" "$man"; then
+        n=$d.new.$$
+        rm -rf "$d" "$n"; mkdir -p "$n"
+        xz -dc "$p" | tar -C "$n" -xmf - || { rm -rf "$n"; echo "repr-jvm pack: cannot unpack ${p#$root/}" >&2; exit 1; }
+        if ! (cd "$n" && sha256sum --quiet -c "$man" > "$n.check" 2>&1); then
+          echo "repr-jvm pack: a member is not its digest in ${man#$root/}: $(head -3 "$n.check" | tr '\n' ' ')" >&2; rm -rf "$n" "$n.check"; exit 1
+        fi
+        if [ "$(cd "$n" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)" != "$(awk '!/^#/ {print $2}' "$man" | LC_ALL=C sort)" ]; then
+          echo "repr-jvm pack: ${p#$root/}'s files are not ${man#$root/}'s list" >&2; rm -rf "$n" "$n.check"; exit 1
+        fi
+        rm -f "$n.check"; cp "$man" "$n/ok.tmp"; mv "$n" "$d"; mv "$d/ok.tmp" "$d/ok"
+      fi
+    ) 8> "$work/pack/unpack.lock" || return 1
   fi
   echo "$d"
 }
@@ -364,7 +375,7 @@ pack_dir() {
 # pack_corpus ID: the corpus's directory in the pack, when the pack holds it (else status 1, quietly)
 pack_corpus() {
   local d
-  printf '%s\n' "${pack_corpora[@]}" | grep -qx "$1" || return 1
+  grep -qx "$1" <<< "$(printf '%s\n' "${pack_corpora[@]}")" || return 1
   d=$(pack_dir 2>/dev/null) || return 1
   [ -d "$d/$1" ] && echo "$d/$1"
 }
@@ -469,7 +480,7 @@ run_level() {
   local run=() absent=0
   while read -r id kind arg pin n; do
     [ "$kind" = deferred ] && continue
-    if [ ${#ids[@]} -gt 0 ]; then printf '%s\n' "${ids[@]}" | grep -qx "$id" || continue; fi
+    if [ ${#ids[@]} -gt 0 ]; then grep -qx "$id" <<< "$(printf '%s\n' "${ids[@]}")" || continue; fi
     ws=0; where_out=$(where "$id" "$kind" "$arg" 2>/dev/null) || ws=$?
     if [ $ws != 0 ]; then
       [ ${#ids[@]} -gt 0 ] && absent_named "$level" "$id" "$(state "$id" "$kind" "$arg" "$pin" 2>/dev/null)"
@@ -516,7 +527,7 @@ checks_corpora() {
   local run=() absent=0
   while read -r id kind arg pin n; do
     [ "$kind" = deferred ] && continue
-    if [ ${#ids[@]} -gt 0 ]; then printf '%s\n' "${ids[@]}" | grep -qx "$id" || continue; fi
+    if [ ${#ids[@]} -gt 0 ]; then grep -qx "$id" <<< "$(printf '%s\n' "${ids[@]}")" || continue; fi
     ws=0; where "$id" "$kind" "$arg" > "$w/where.out" 2>/dev/null || ws=$?
     if [ $ws != 0 ]; then
       [ ${#ids[@]} -gt 0 ] && absent_named "checks --corpora" "$id" "$(state "$id" "$kind" "$arg" "$pin" 2>/dev/null)"
@@ -592,7 +603,7 @@ case ${1:-} in
         t=$work/.new-lists.$$; mkdir -p "$t"; trap 'rm -rf "$t"' EXIT; msgs=()
         while read -r id kind arg pin n; do
           [ "$kind" = deferred ] && continue
-          if [ $# -gt 0 ]; then printf '%s\n' "$@" | grep -qx "$id" || continue; fi
+          if [ $# -gt 0 ]; then grep -qx "$id" <<< "$(printf '%s\n' "$@")" || continue; fi
           if list "$id" "$kind" "$arg" > "$t/$id.list" 2>/dev/null && [ -s "$t/$id.list" ]; then present=$((present + 1)); msgs+=("$work/lists/$id.list: $(wc -l < "$t/$id.list")")
           else rm -f "$t/$id.list"
             if [ $# -gt 0 ]; then echo "repr-jvm corpus lists: $id: named but absent or empty on this host; make it: $(made_by "$id")" >&2; st=1

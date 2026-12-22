@@ -61,7 +61,10 @@ read_forms() {
     case $src in org/*) src=test/java/${vend:+frameworks/}runner/$src ;; *) src=test/java/runner-test/$src ;; esac
     sed -i "1s|^;; Converted from .* by arbace\.repr\.java\.|;; Converted from $src by arbace.repr.java.|" "$f"
   done < "$t/forms.list"
-  if grep -rlF "$root" "$1" | head -3 | grep .; then echo "runner-test: the forms above name the checkout" >&2; return 2; fi
+  # the names captured first, then cut (734: grep -rl | head -3 | grep . under pipefail missed ~400 or more such files);
+  # judged by the names, not grep's status, which is 2 with names printed when a file could not be read (746)
+  local named
+  named=$(grep -rlF "$root" "$1") || :; if [ -n "$named" ]; then head -3 <<< "$named"; echo "runner-test: the forms above name the checkout" >&2; return 2; fi
   . "$root/bin/lib/repr-java/host.bash"
   {
     echo ";; The provenance of test/java/runner-test/forms/ (test/java/runner-test.bash --forms): the framework runner's"

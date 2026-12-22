@@ -1,0 +1,567 @@
+;; corehs: a closure's region of a unit.haskell read back into the expressions the evaluator runs (doc/core/SPEC.md §27.9): the
+;; reading arbace.kernel.haskell's lift makes (§27.3 (6)), each operation's operands taken from the operations of its region that
+;; made them (the pending ones: an atom, a name or a literal, or an expression a later operation consumes whole), the let, case and
+;; join-point structure read from :bind, scf.switch, obj.box {:unbox}, place.cell {:letrec} and scf.block. The expressions keep
+;; their operations: what the evaluator runs is read from them (tags, literals, update flags, primops, operands, cases).
+(in-ns 'go.arbace.corehs) (go/file "lift.go" :imports [
+    [strings "strings"]])
+
+(go/const
+  [xApp 0] [xEnter 1] [xJump 2] [xCon 3] [xTuple 4] [xPrim 5] [xFFI 6] [xCase 7] [xLet 8] [xLetne 9] [xTick 10] [xLit 11])
+
+(go/const
+  [aLocal 0] [aGlobal 1] [aLit 2])
+
+(go/const
+  [bThunk 0] [bFun 1] [bCon 2])
+
+(go/type xatom "xatom is an operand: a local binder's name, a global's name, or a literal (its operation: core.const, flat.global,\ncore.undef).\n" (struct
+    ^int k
+    ^string name
+    ^{:tag (* uop)} op))
+
+(go/type xexpr "xexpr is an expression of STG's shape read from the unit: its kind and operation, an application's function and\narguments (a primop's, a constructor's, a tuple's, a jump's), a case's scrutinee, binder, kind and alternatives, a let's bindings\nand body, a join point's label, arguments and body.\n" (struct
+    ^int k
+    ^{:tag (* uop)} op
+    ^xatom f
+    ^{:tag (slice xatom)} args
+    ^string prim
+    ^string tag
+    ^{:tag (* xexpr)} scrut
+    ^string binder
+    ^string on
+    ^{:tag (slice (* xalt))} alts
+    ^{:tag (* xalt)} def
+    ^bool rec
+    ^{:tag (slice (* xbind))} binds
+    ^{:tag (* xexpr)} body
+    ^string join
+    ^{:tag (slice string)} jvars
+    ^{:tag (* xexpr)} jbody
+    ^{:tag (slice (* xexpr))} group))
+
+(go/type xalt "xalt is a case's alternative: its constructor's name or literal (nil: DEFAULT), its binders, its body.\n" (struct
+    ^string con
+    ^any lit
+    ^{:tag (slice string)} binds
+    ^{:tag (* xexpr)} body))
+
+(go/type xbind "xbind is a let's binding: its binder, its operation (lazy.thunk, obj.closure, obj.new, obj.box), its kind, update flag\n('u', 'r', 's'), free variables, parameters and body, or a constructor's tag and fields.\n" (struct
+    ^string name
+    ^{:tag (* uop)} op
+    ^int kind
+    ^byte upd
+    ^{:tag (slice string)} free
+    ^{:tag (slice string)} params
+    ^{:tag (* xexpr)} body
+    ^string tag
+    ^{:tag (slice xatom)} args))
+
+(go/type envEnt "envEnt is what a value of the unit names: a binder (id), a rec group's cell (cell), a join point (join) or a recursive\none's loop (loop).\n" (struct
+    ^string id
+    ^string cell
+    ^string join
+    ^string loop))
+
+(go/type pendEnt "pendEnt is an operation's results not taken yet: an atom, an expression, a right-hand side, or a primop's reference.\n" (struct
+    ^bool isAtom
+    ^xatom a
+    ^{:tag (* xexpr)} x
+    ^{:tag (* xbind)} rhs
+    ^string fnref
+    ^{:tag (slice string)} rs))
+
+(go/type lifter "lifter reads one top-level closure's regions: env what each value of the unit names (its names are unique: a case's\nbinder renames its scrutinee's value within the case, which nothing after the case uses); at the operation being read (a\nrefusal's construct, queue 796).\n" (struct
+    ^{:tag (map string envEnt)} env
+    ^string at))
+
+(go/func liftErr [^string f & ^{:tag (slice any)} a]
+  (refuse "lift" f (spread a)))
+
+(go/func forceOK "forceOK reports a lazy.force whose attributes are STG's entry's (CR11-12 (a): blackholing, the update on unwind,\nthe freeze), :tail aside.\n" ^bool [^{:tag (* uop)} o]
+  (let [n 0]
+    (range [k v (.-attrs o)]
+      (switch k
+        (case ["non-thunk"]
+          (when (!= v (conv any (conv kw "identity")))
+            (return false)))
+        (case ["reentry"]
+          (when (!= v (conv any (conv kw "blackhole")))
+            (return false)))
+        (case ["on-raise"]
+          (when (!= v (conv any (conv kw "rethrow")))
+            (return false)))
+        (case ["on-interrupt"]
+          (when (!= v (conv any (conv kw "freeze")))
+            (return false)))
+        (case ["tail"]
+          (dec! n))
+        (default
+          (return false)))
+      (inc! n))
+    (return (== n 4))))
+
+(go/method withParams [^{:tag (* lifter)} lf ^{:tag (* ublock)} b ^{:tag (slice string)} ps]
+  (when (!= (len (.-args b)) (len ps))
+    (liftErr "a region of %d arguments for %d binders" (len (.-args b)) (len ps)))
+  (range [i a (.-args b)]
+    (aset (.-env lf) a (lit envEnt :id (aget ps i)))))
+
+(go/func binderNames "binderNames is the names of a vector of binders [[NAME REPS] ...].\n" ^{:tag (slice string)} [^any x]
+  (let [(values v _) (assert vec x)
+        out (make (slice string) 0 (len v))]
+    (range [_ b v]
+      (set! out (append out (binderName b))))
+    (return out)))
+
+(go/method takeAtom "takeAtom is operand v as an atom: the pending atom an earlier operation left, else a binder.\n" ^xatom [^{:tag (* lifter)} lf ^{:tag (map string (* pendEnt))} pend ^string v ^{:tag (* uop)} o]
+  (when [(values p ok) (aget pend v)] ok
+    (when (not (.-isAtom p))
+      (liftErr "%s is no atom, yet %s takes it as one" v (.-name o)))
+    (delete pend v)
+    (return (.-a p)))
+  (let [(values e ok) (aget (.-env lf) v)]
+    (when (not ok)
+      (liftErr "%s is used by %s before it is defined in its region" v (.-name o)))
+    (when (!= (.-id e) "")
+      (return (lit xatom :k aLocal :name (.-id e))))
+    (liftErr "%s (a cell or a join point) used as a value by %s" v (.-name o))
+    (return (lit xatom))))
+
+(go/method takeAtoms ^{:tag (slice xatom)} [^{:tag (* lifter)} lf ^{:tag (map string (* pendEnt))} pend ^{:tag (slice string)} vs ^{:tag (* uop)} o]
+  (let [out (make (slice xatom) (len vs))]
+    (range [i v vs]
+      (aset out i (.takeAtom lf pend v o)))
+    (return out)))
+
+(go/func atomExpr "atomExpr is an atom as an expression: a name entered, a literal returned.\n" ^{:tag (* xexpr)} [^xatom a]
+  (when (== (.-k a) aLit)
+    (return (addr (lit xexpr :k xLit :f a :op (.-op a)))))
+  (return (addr (lit xexpr :k xEnter :f a))))
+
+(go/method takeExpr "takeExpr is operands vs as one expression: the pending operation making exactly them (none: the latest void one),\nelse one binder entered.\n" ^{:tag (* xexpr)} [^{:tag (* lifter)} lf ^{:tag (map string (* pendEnt))} pend ^{:tag (* (slice (* xexpr)))} voids ^{:tag (slice string)} vs ^{:tag (* uop)} o]
+  (when (== (len vs) 0)
+    (let [vd (deref voids)]
+      (when (== (len vd) 0)
+        (liftErr "%s takes no value and no void operation precedes it" (.-name o)))
+      (let [x (aget vd (- (len vd) 1))]
+        (set! (deref voids) (subslice vd 0 (- (len vd) 1)))
+        (return x))))
+  (when [(values p ok) (aget pend (aget vs 0))] ok
+    (when (!= (strings/Join (.-rs p) " ") (strings/Join vs " "))
+      (liftErr "%s's operands are not one operation's results" (.-name o)))
+    (delete pend (aget vs 0))
+    (when (.-isAtom p)
+      (return (atomExpr (.-a p))))
+    (when (== (.-x p) nil)
+      (liftErr "%s takes a right-hand side or a reference as an expression" (.-name o)))
+    (return (.-x p)))
+  (when (!= (len vs) 1)
+    (liftErr "%s's operands are not one operation's results" (.-name o)))
+  (return (atomExpr (.takeAtom lf pend (aget vs 0) o))))
+
+(go/method liftRhs "liftRhs is a right-hand side's operation (lazy.thunk, obj.closure, obj.new, obj.box) as a binding.\n" ^{:tag (* xbind)} [^{:tag (* lifter)} lf ^{:tag (map string (* pendEnt))} pend ^{:tag (* uop)} o]
+  (let [b (addr (lit xbind :op o))]
+    (switch (.-name o)
+      (case ["lazy.thunk"]
+        (when (or (!= (len (.-regions o)) 1) (!= (len (.-args (aget (.-regions o) 0))) 0))
+          (liftErr "a thunk's region"))
+        (set! (.-kind b) bThunk)
+        (set! (.-upd b) \r)
+        (when (.isTrue o "update")
+          (set! (.-upd b) (conv byte 117)))
+        (when (and (not (.isTrue o "update")) (.isTrue o "single"))
+          (set! (.-upd b) \s))
+        (set! (.-free b) (strList (aget (.-attrs o) "free")))
+        (set! (.-body b) (.region lf (aget (.-regions o) 0) true 1)))
+      (case ["obj.closure"]
+        (when (or (!= (len (.-regions o)) 1) (!= (.attrKw o "apply") "eval-apply"))
+          (liftErr "a closure of no STG function"))
+        (set! (.-kind b) bFun)
+        (set! (.-upd b) \r)
+        (when (.isTrue o "single")
+          (set! (.-upd b) \s))
+        (set! (.-free b) (strList (aget (.-attrs o) "free")))
+        (set! (.-params b) (binderNames (aget (.-attrs o) "params")))
+        (let [r (aget (.-regions o) 0)]
+          (.withParams lf r (.-params b))
+          (set! (.-body b) (.region lf r true 1))))
+      (case ["obj.new" "obj.box"]
+        (set! (.-kind b) bCon)
+        (set! (.-tag b) (.attrStr o "tag"))
+        (set! (.-args b) (.takeAtoms lf pend (.-args o) o)))
+      (default
+        (liftErr "no right-hand side is %s" (.-name o))))
+    (return b)))
+
+(go/func modeOf "modeOf is a structured operation's mode: tail, else the values it makes.\n" [^{:tag (* uop)} o] :results [bool int]
+  (if (.isTrue o "tail")
+    (return true 1)
+    (return false (len (.-res o)))))
+
+(go/func primAttr "primAttr is an operation's :primop.\n" ^string [^{:tag (* uop)} o]
+  (return (.attrStr o "primop")))
+
+(go/method liftCatch "liftCatch is a dc.prompt {:tag \"haskell\"} as catch#: its body io applied to s, its handler h applied to the\nexception and s.\n" ^{:tag (* xexpr)} [^{:tag (* lifter)} lf ^{:tag (* uop)} o]
+  (when (or (!= (len (.-regions o)) 2) (!= (.attrStr o "tag") "haskell") (!= (primAttr o) "catch#") (not (.isTrue o "mask")))
+    (liftErr "a prompt of no catch#"))
+  (let [b (aget (.-regions o) 0)
+        h (aget (.-regions o) 1)
+        n (len (.-res o))
+        marker "\u0000exception"]
+    (when (!= (len (.-args h)) 1)
+      (liftErr "catch#'s handler takes no exception"))
+    (let [fb (.region lf b false n)]
+      (aset (.-env lf) (aget (.-args h) 0) (lit envEnt :id marker))
+      (let [fh (.region lf h false n)]
+        (when (or (!= (.-k fb) xApp) (!= (len (.-args fb)) 1) (!= (.-k fh) xApp) (!= (len (.-args fh)) 2)
+                  (!= (.-name (aget (.-args fh) 0)) marker) (!= (.-k (aget (.-args fh) 0)) aLocal))
+          (liftErr "catch#'s regions are not io applied to s and the handler to the exception and s"))
+        (return (addr (lit xexpr :k xPrim :op o :prim "catch#" :args (lit (slice xatom) (.-f fb) (.-f fh) (aget (.-args fb) 0)))))))))
+
+(go/method liftExpr "liftExpr is an operation that is an expression or an atom: its pending entry, its operands taken.\n" ^{:tag (* pendEnt)} [^{:tag (* lifter)} lf ^{:tag (map string (* pendEnt))} pend ^{:tag (* (slice (* xexpr)))} voids ^{:tag (* uop)} o]
+  (let [vs (.-args o)
+        atom (fn [^xatom a] :results [(* pendEnt)] (return (addr (lit pendEnt :isAtom true :a a))))
+        expr (fn [^{:tag (* xexpr)} x] :results [(* pendEnt)] (return (addr (lit pendEnt :x x))))]
+    (switch (.-name o)
+      (case ["unit.global-get"]
+        (return (atom (lit xatom :k aGlobal :name (.attrStr o "name")))))
+      (case ["core.const" "core.undef"]
+        (return (atom (lit xatom :k aLit :op o))))
+      (case ["flat.global"]
+        (when (and (not (.has o "bytes")) (not (.has o "label")))
+          (liftErr "a flat.global of no STG literal"))
+        (return (atom (lit xatom :k aLit :op o))))
+      (case ["place.cell-get"]
+        (when (== (primAttr o) "")
+          (let [(values e ok) (aget (.-env lf) (aget vs 0))]
+            (when (or (not ok) (== (.-cell e) ""))
+              (liftErr "a cell's read of no rec binder"))
+            (return (atom (lit xatom :k aLocal :name (.-cell e)))))))
+      (case ["core.fn-ref"]
+        (let [p (.attrVec o "prim")]
+          (when (or (!= (len p) 2) (!= (aget p 0) (conv any "haskell")))
+            (liftErr "a reference to no hsi primop"))
+          (let [(values nm _) (assert string (aget p 1))]
+            (return (addr (lit pendEnt :fnref nm))))))
+      (case ["lazy.force"]
+        (when (not (forceOK o))
+          (refuse "force" "a force whose attributes are not STG's entry: %v" (.-attrs o)))
+        (return (expr (addr (lit xexpr :k xEnter :op o :f (.takeAtom lf pend (aget vs 0) o))))))
+      (case ["core.call-indirect"]
+        (when (== (.attrKw o "via") "prim")
+          (let [(values p ok) (aget pend (aget vs 0))]
+            (when (or (not ok) (== (.-fnref p) ""))
+              (liftErr "a primop's call whose callee is no hsi primop"))
+            (delete pend (aget vs 0))
+            (return (expr (addr (lit xexpr :k xPrim :op o :prim (.-fnref p) :args (.takeAtoms lf pend (subslice vs 1) o)))))))
+        (when (!= (.attrKw o "apply") "eval-apply")
+          (liftErr "an application of no STG mode %v" (.-attrs o)))
+        (let [args (.takeAtoms lf pend (subslice vs 1) o)
+              f (.takeAtom lf pend (aget vs 0) o)]
+          (when (== (.-k f) aLit)
+            (liftErr "an application of a literal"))
+          (return (expr (addr (lit xexpr :k xApp :op o :f f :args args))))))
+      (case ["obj.new" "obj.box"]
+        (return (expr (addr (lit xexpr :k xCon :op o :tag (.attrStr o "tag") :args (.takeAtoms lf pend vs o))))))
+      (case ["bound.foreign-call"]
+        (return (expr (addr (lit xexpr :k xFFI :op o :args (.takeAtoms lf pend vs o))))))
+      (case ["dc.prompt"]
+        (return (expr (.liftCatch lf o))))
+      (case ["scf.switch"]
+        (return (expr (.liftSwitch lf pend voids o))))
+      (case ["scf.block"]
+        (return (expr (.liftBlock lf o))))
+      (case ["scf.scope"]
+        (let [(values tail n) (modeOf o)
+              e (.region lf (aget (.-regions o) 0) tail n)]
+          (when (.has o "tick")
+            (return (expr (addr (lit xexpr :k xTick :op o :body e)))))
+          (range [k _ (.-attrs o)]
+            (when (!= k "tail")
+              (liftErr "a scope of no STG expression: %v" (.-attrs o))))
+          (return (expr e)))))
+    (when (!= (primAttr o) "")
+      (return (expr (addr (lit xexpr :k xPrim :op o :prim (primAttr o) :args (.takeAtoms lf pend vs o))))))
+    (liftErr "no STG expression is %s" (.-name o))
+    (return nil)))
+
+(go/func caseOn "caseOn checks a switch's :on.\n" ^string [^{:tag (* uop)} o]
+  (let [on (.attrKw o "on")]
+    (switch on
+      (case ["con" "prim" "multi" "poly"]
+        (return on)))
+    (liftErr "a switch of no STG case: %v" (aget (.-attrs o) "on"))
+    (return "")))
+
+(go/func caseKey "caseKey is a case's key: a constructor's name, or a literal's datum.\n" [^any k] :results [string any]
+  (when [(values s ok) (assert string k)] ok
+    (return s nil))
+  (return "" k))
+
+(go/method liftSwitch "liftSwitch is an scf.switch of regions as a case.\n" ^{:tag (* xexpr)} [^{:tag (* lifter)} lf ^{:tag (map string (* pendEnt))} pend ^{:tag (* (slice (* xexpr)))} voids ^{:tag (* uop)} o]
+  (let [e (.takeExpr lf pend voids (.-args o) o)
+        b (binderName (aget (.-attrs o) "binder"))
+        (values tail n) (modeOf o)
+        cs (.attrVec o "cases")
+        rgs (.-regions o)
+        x (addr (lit xexpr :k xCase :op o :scrut e :on (caseOn o)))]
+    (when (not (binderVoid (aget (.-attrs o) "binder")))
+      (set! (.-binder x) b))
+    (when (> (len (.-args o)) 0)
+      (aset (.-env lf) (aget (.-args o) 0) (lit envEnt :id b)))
+    (let [nd 0]
+      (when (.isTrue o "default")
+        (set! nd 1))
+      (when (!= (len rgs) (+ (len cs) nd))
+        (liftErr "a switch's regions are not its cases"))
+      (let [(values bs _) (assert vec (aget (.-attrs o) "binders"))]
+        (when (and (!= bs nil) (!= (len bs) (len cs)))
+          (liftErr "a switch's binders are not its cases"))
+        (range [i c cs]
+          (let [(values cv _) (assert vec c)
+                a (addr (lit xalt))]
+            (when (!= (len cv) 1)
+              (liftErr "a switch's case %v" c))
+            (set! (values (.-con a) (.-lit a)) (caseKey (aget cv 0)))
+            (when (!= bs nil)
+              (set! (.-binds a) (binderNames (aget bs i))))
+            (.withParams lf (aget rgs i) (.-binds a))
+            (set! (.-body a) (.region lf (aget rgs i) tail n))
+            (set! (.-alts x) (append (.-alts x) a))))
+        (when (== nd 1)
+          (set! (.-def x) (addr (lit xalt :body (.region lf (aget rgs (len cs)) tail n)))))
+        (return x)))))
+
+(go/method liftGroup "liftGroup is an scf.block {:labels [J ...] :rec true} as a group of recursive join points (letne (rec ...), queue\n796, CR11-H26): its body, then each join point, its handler the join point's body; every label in scope in the body and in every\nhandler.\n" ^{:tag (* xexpr)} [^{:tag (* lifter)} lf ^{:tag (* uop)} o]
+  (let [(values lv _) (assert vec (aget (.-attrs o) "labels"))
+        (values vv _) (assert vec (aget (.-attrs o) "vars"))
+        (values tail n) (modeOf o)
+        x (addr (lit xexpr :k xLetne :op o :rec true))]
+    (when (or (< (len lv) 2) (!= (len vv) (len lv)) (!= (len (.-regions o)) (+ (len lv) 1)) (not (.isTrue o "rec")))
+      (liftErr "a block of no group of join points"))
+    (let [js (make (slice string) (len lv))]
+      (range [i l lv]
+        (let [(values j ok) (assert string l)]
+          (when (not ok)
+            (liftErr "a join point's label %v" l))
+          (aset js i j)
+          (aset (.-env lf) (+ "\u0000join " j) (lit envEnt :join j))))
+      (set! (.-body x) (.region lf (aget (.-regions o) 0) tail n))
+      (range [i j js]
+        (let [h (aget (.-regions o) (+ i 1))
+              ps (binderNames (aget vv i))
+              m (addr (lit xexpr :k xLetne :op o :join j :jvars ps :rec true))]
+          (.withParams lf h ps)
+          (set! (.-jbody m) (.region lf h tail n))
+          (set! (.-group x) (append (.-group x) m)))))
+    (return x)))
+
+(go/method liftBlock "liftBlock is an scf.block {:label J} as a join point (letne): its body, its handler the join point's body (a\nrecursive one's an scf.loop over its arguments).\n" ^{:tag (* xexpr)} [^{:tag (* lifter)} lf ^{:tag (* uop)} o]
+  (when [(values _ ok) (aget (.-attrs o) "labels")] ok
+    (return (.liftGroup lf o)))
+  (when (!= (len (.-regions o)) 2)
+    (liftErr "a block of no join point"))
+  (let [j (.attrStr o "label")
+        ps (binderNames (aget (.-attrs o) "vars"))
+        (values tail n) (modeOf o)
+        x (addr (lit xexpr :k xLetne :op o :join j :jvars ps :rec (.isTrue o "rec")))
+        h (aget (.-regions o) 1)]
+    (aset (.-env lf) (+ "\u0000join " j) (lit envEnt :join j))
+    (set! (.-body x) (.region lf (aget (.-regions o) 0) tail n))
+    (if (.-rec x)
+      (let [hops (.-ops h)
+            want 2]
+        (when tail
+          (set! want 1))
+        (when (or (!= (len hops) want) (!= (.-name (aget hops 0)) "scf.loop") (!= (.attrStr (aget hops 0) "label") j)
+                  (!= (len (.-regions (aget hops 0))) 1))
+          (liftErr "a recursive join point's handler is no loop over its arguments"))
+        (let [lr (aget (.-regions (aget hops 0)) 0)]
+          (.withParams lf lr ps)
+          (aset (.-env lf) (+ "\u0000loop " j) (lit envEnt :loop j))
+          (set! (.-jbody x) (.region lf lr tail n))))
+      (do
+        (.withParams lf h ps)
+        (set! (.-jbody x) (.region lf h tail n))))
+    (return x)))
+
+(go/method region "region is a region's operations as one expression (TAIL: ended by core.return, else by scf.yield of N values).\n" ^{:tag (* xexpr)} [^{:tag (* lifter)} lf ^{:tag (* ublock)} b ^bool tail ^int n]
+  (return (.ops lf (.-ops b) 0 tail n)))
+
+(go/func structured ^bool [^string nm]
+  (return (or (== nm "scf.switch") (== nm "scf.block") (== nm "scf.scope") (== nm "scf.loop"))))
+
+(go/method ops "ops is the operations of a region from i on as one expression: pending until a statement (a let's binding, a rec group,\na case of one alternative) or the region's end takes them.\n" ^{:tag (* xexpr)} [^{:tag (* lifter)} lf ^{:tag (slice (* uop))} ops ^int i ^bool tail ^int n]
+  (let [pend (lit (map string (* pendEnt)))
+        ^{:tag (slice (* xexpr))} voids nil
+        clean (fn [^string what]
+                (when (or (> (len pend) 0) (> (len voids) 0))
+                  (liftErr "a value is used by nothing before %s" what)))]
+    (for [j i] (< j (len ops)) (inc! j)
+      (let [o (aget ops j)
+            nm (.-name o)
+            vs (.-args o)
+            rs (.-res o)
+            last (== (+ j 1) (len ops))]
+        (set! (.-at lf) nm)
+        (cond
+          (.has o "bind")
+          (let [rhs (.liftRhs lf pend o)]
+            (clean "a let")
+            (set! (.-name rhs) (binderName (aget (.-attrs o) "bind")))
+            (aset (.-env lf) (aget rs 0) (lit envEnt :id (.-name rhs)))
+            (return (addr (lit xexpr :k xLet :op o :binds (lit (slice (* xbind)) rhs) :body (.ops lf ops (+ j 1) tail n)))))
+
+          (and (== nm "obj.box") (.has o "unbox"))
+          (let [e (.takeExpr lf pend (addr voids) vs o)
+                b (binderName (aget (.-attrs o) "binder"))
+                bs (.attrVec o "binders")]
+            (clean "a case")
+            (when (or (!= (len bs) 1) (!= (len rs) 1) (!= (len vs) 1))
+              (liftErr "an unboxing of no GHC box"))
+            (let [bn (binderNames (aget bs 0))]
+              (when (!= (len bn) 1)
+                (liftErr "an unboxing of no GHC box"))
+              (aset (.-env lf) (aget vs 0) (lit envEnt :id b))
+              (aset (.-env lf) (aget rs 0) (lit envEnt :id (aget bn 0)))
+              (let [x (addr (lit xexpr :k xCase :op o :scrut e :on "con"))]
+                (when (not (binderVoid (aget (.-attrs o) "binder")))
+                  (set! (.-binder x) b))
+                (set! (.-alts x) (lit (slice (* xalt)) (addr (lit xalt :con (.attrStr o "tag") :binds bn :body (.ops lf ops (+ j 1) tail n)))))
+                (return x))))
+
+          (and (== nm "scf.switch") (.isTrue o "flat"))
+          (let [e (.takeExpr lf pend (addr voids) vs o)
+                b (binderName (aget (.-attrs o) "binder"))
+                cs (.attrVec o "cases")
+                ^{:tag (slice string)} bn nil]
+            (when [(values bs ok) (assert vec (aget (.-attrs o) "binders"))] ok
+              (when (!= (len bs) 1)
+                (liftErr "a flat switch of several binders' vectors"))
+              (set! bn (binderNames (aget bs 0))))
+            (when (or (> (len (.-regions o)) 0) (!= (len bn) (len rs)))
+              (liftErr "a flat switch that is no case of one alternative"))
+            (clean "a case")
+            (let [x (addr (lit xexpr :k xCase :op o :scrut e :on (caseOn o)))]
+              (when (not (binderVoid (aget (.-attrs o) "binder")))
+                (set! (.-binder x) b))
+              (when (> (len vs) 0)
+                (aset (.-env lf) (aget vs 0) (lit envEnt :id b)))
+              (range [k r rs]
+                (aset (.-env lf) r (lit envEnt :id (aget bn k))))
+              (let [a (addr (lit xalt :binds bn))]
+                (if (.isTrue o "default")
+                  (do
+                    (when (!= (len cs) 0)
+                      (liftErr "a flat switch's default with cases"))
+                    (set! (.-body a) (.ops lf ops (+ j 1) tail n))
+                    (set! (.-def x) a))
+                  (do
+                    (when (!= (len cs) 1)
+                      (liftErr "a flat switch of %d cases" (len cs)))
+                    (let [(values cv _) (assert vec (aget cs 0))]
+                      (when (!= (len cv) 1)
+                        (liftErr "a switch's case %v" (aget cs 0)))
+                      (set! (values (.-con a) (.-lit a)) (caseKey (aget cv 0))))
+                    (set! (.-body a) (.ops lf ops (+ j 1) tail n))
+                    (set! (.-alts x) (lit (slice (* xalt)) a))))
+                (return x))))
+
+          (and (== nm "place.cell") (.has o "letrec"))
+          (let [nb (.attrInt o "letrec")
+                x (addr (lit xexpr :k xLet :op o :rec true))]
+            (when (> (+ j nb) (len ops))
+              (liftErr "a rec group's cells"))
+            (clean "a rec group")
+            (for [q 0] (< q nb) (inc! q)
+              (let [c (aget ops (+ j q))]
+                (when (or (!= (.-name c) "place.cell") (not (.isTrue c "rec")) (not (.isTrue c "unassigned")) (!= (len (.-res c)) 1))
+                  (liftErr "a rec group's cells"))
+                (aset (.-env lf) (aget (.-res c) 0) (lit envEnt :cell (.attrStr c "name")))))
+            (let [q (+ j nb)]
+              (while (< (len (.-binds x)) nb)
+                (when (>= q (len ops))
+                  (liftErr "a rec group's init missing"))
+                (let [p (aget ops q)]
+                  (if (and (== (.-name p) "place.cell-set") (.has p "init"))
+                    (let [k (len (.-binds x))
+                          c (aget ops (+ j k))]
+                      (when (or (!= (.attrInt p "init") k) (!= (len (.-args p)) 2) (!= (aget (.-args p) 0) (aget (.-res c) 0)))
+                        (liftErr "a rec group's inits out of order"))
+                      (let [(values f ok) (aget pend (aget (.-args p) 1))]
+                        (when (or (not ok) (== (.-rhs f) nil))
+                          (liftErr "a rec group's init of no right-hand side"))
+                        (delete pend (aget (.-args p) 1))
+                        (clean "a rec group's init")
+                        (set! (.-name (.-rhs f)) (.attrStr c "name"))
+                        (set! (.-binds x) (append (.-binds x) (.-rhs f)))))
+                    (do
+                      (when (== (len (.-res p)) 0)
+                        (liftErr "a rec group's operation with no result"))
+                      (switch (.-name p)
+                        (case ["lazy.thunk" "obj.closure" "obj.new" "obj.box"]
+                          (aset pend (aget (.-res p) 0) (addr (lit pendEnt :rhs (.liftRhs lf pend p) :rs (.-res p)))))
+                        (default
+                          (let [e (.liftExpr lf pend (addr voids) p)]
+                            (set! (.-rs e) (.-res p))
+                            (aset pend (aget (.-res p) 0) e))))))
+                  (inc! q)))
+              (set! (.-body x) (.ops lf ops q tail n))
+              (return x)))
+
+          (or (== nm "core.return") (== nm "scf.yield"))
+          (do
+            (when (!= (== nm "core.return") tail)
+              (liftErr "a region ended by %s" nm))
+            (when (not last)
+              (liftErr "%s before its region's end" nm))
+            (when (and (not tail) (!= (len vs) n))
+              (liftErr "a yield of %d values, %d wanted" (len vs) n))
+            (let [^{:tag (* xexpr)} f nil]
+              (if (.isTrue o "unboxed")
+                (set! f (addr (lit xexpr :k xTuple :op o :args (.takeAtoms lf pend vs o))))
+                (set! f (.takeExpr lf pend (addr voids) vs o)))
+              (clean nm)
+              (return f)))
+
+          (or (== nm "scf.break") (== nm "scf.continue"))
+          (let [j (.attrStr o "label")
+                key (+ "\u0000join " j)]
+            (when (== nm "scf.continue")
+              (set! key (+ "\u0000loop " j)))
+            (when (not last)
+              (liftErr "%s before its region's end" nm))
+            (when [(values _ ok) (aget (.-env lf) key)] (not ok)
+              (liftErr "%s to %s, no join point in scope so" nm j))
+            (let [f (addr (lit xexpr :k xJump :op o :join j :args (.takeAtoms lf pend vs o)))]
+              (clean "a jump")
+              (return f)))
+
+          (== nm "dc.abort")
+          (do
+            (when (not last)
+              (liftErr "an abort before its region's end"))
+            (when (or (!= (.attrStr o "tag") "haskell") (== (primAttr o) ""))
+              (liftErr "an abort of no raise"))
+            (let [f (addr (lit xexpr :k xPrim :op o :prim (primAttr o) :args (.takeAtoms lf pend vs o)))]
+              (clean "a raise")
+              (return f)))
+
+          :else
+          (let [e (.liftExpr lf pend (addr voids) o)]
+            (when (and last (.isTrue o "tail") (structured nm) (== (len rs) 0))
+              (when (not tail)
+                (liftErr "a tail operation in a value region"))
+              (clean nm)
+              (return (.-x e)))
+            (if (== (len rs) 0)
+              (do
+                (when (== (.-x e) nil)
+                  (liftErr "%s makes no value and is no expression" nm))
+                (set! voids (append voids (.-x e))))
+              (do
+                (set! (.-rs e) rs)
+                (aset pend (aget rs 0) e)))))))
+    (liftErr "a region with no end")
+    (return nil)))

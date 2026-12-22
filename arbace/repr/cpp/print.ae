@@ -95,7 +95,7 @@
       (and (seq? a) (= (first a) 'pack-expand) (type-arg? (second a)))
       (and (seq? a)
            (or (contains? '#{const volatile restrict array fn member-ptr typename cpp/elaborated decltype constrained atomic complex
-                             <> cpp/scope cpp/global template c/id typeof-text} (first a))
+                             <> cpp/scope cpp/global template c/id typeof-text pack-index} (first a))
                (and (contains? '#{* & &&} (first a)) (= 2 (count a)))))))
 
 (defn name-str
@@ -145,17 +145,20 @@
 
 (defn- base-str ^String [t]
   (cond
-    (symbol? t) (if (.contains (str t) "/") (name-str t) (str/replace (str t) "-" " "))
+    (symbol? t) (if (or (= t 'decltype-auto) (.contains (str t) "/")) (name-str t) (str/replace (str t) "-" " "))
     (seq? t)
     (case (first t)
       (c/id cpp/text cpp/global cpp/scope <> template) (name-str t)
       typename (str "typename " (name-str (second t)))
       cpp/elaborated (str (name (second t)) " " (name-str (nth t 2)))
       decltype (str "decltype(" (expr-str (second t) 17) ")")
-      constrained (str (name-str (second t)) " auto")
+      constrained (str (name-str (second t)) " " (base-str (nth t 2 'auto)))
       atomic (str "_Atomic(" (type-name (second t)) ")")
       complex (str "_Complex " (base-str (second t)))
       typeof-text (str "__typeof__(" (second t) ")")
+      ;; (cpp-dg-1216: C++26's pack-index-specifier, `Ts...[I]`, [dcl.type.pack.index]/1, as arbace.repr.cpp.types reads it since
+      ;; cpp-read-tail3a: (pack-index Ts (cpp/text "I")); modules/pack-index-1_a.C's `using Type = Ts...[I];`)
+      pack-index (str (name-str (second t)) "...[" (name-str (nth t 2)) "]")
       (fail "a type" t))
     :else (fail "a type" t)))
 
@@ -249,8 +252,11 @@
   "Arguments' text; with `f` and `start`, the children of `f` from index `start` (its parentheses metadata
   applies)."
   (^String [xs] (let [xs (remove blank-macro? xs)] (join-args xs (map #(if (dir-elem? %) (second %) (expr-str % 16)) xs))))
-  (^String [f start] (let [pm (meta f) v (vec f) is (remove #(blank-macro? (v %)) (range start (count v)))]
-                       (join-args (map v is) (map #(if (dir-elem? (v %)) (second (v %)) (expr-str (v %) 16 pm %)) is)))))
+  (^String [f start] (let [pm (meta f) v (vec f)
+                           ;; queue 872: a keyword is the designator of the element after it, `:x 1` is `.x = 1`
+                           des (fn [i] (when (and (> i start) (keyword? (v (dec i)))) (str "." (name (v (dec i))) " = ")))
+                           is (remove #(or (blank-macro? (v %)) (keyword? (v %))) (range start (count v)))]
+                       (join-args (map v is) (map #(if (dir-elem? (v %)) (second (v %)) (str (des %) (expr-str (v %) 16 pm %))) is)))))
 
 (defn- split-place
   "A new-expression's form without its trailing `:place [args]` and the arguments: [form args]."
@@ -353,7 +359,9 @@
               ;; (cpp-read, 2026-11-22: after a pattern ending in a number a space, `0 ...`: `0...` is one pp-number, [lex.ppnumber])
               pack-expand (let [s (a 1 16)] [(str s (when (re-find #"(?:^|[^A-Za-z0-9_.])\.?[0-9][A-Za-z0-9_.']*$" s) " ") "...") 1])
               cpp/new (let [m (meta x) [x pl] (split-place x) [_ t init] x]
-                        [(str (when (:cpp/global m) "::") "new " (place-str pl) (type-name t) (new-init init)) 2])
+                        [(str (when (:cpp/global m) "::") "new " (place-str pl)
+                              ;; a type whose declarator has parentheses, in its own (`new (int (*[1])(int))`)
+                              (let [s (type-name t)] (if (str/includes? (str (second (split-type t ""))) "(") (str "(" s ")") s)) (new-init init)) 2])
               cpp/new-array (let [m (meta x) [x pl] (split-place x) [_ t n init] x
                                   [s d] (split-type t (str "[" (when n (expr-str n 17)) "]"))]
                               [(str (when (:cpp/global m) "::") "new " (place-str pl) s d (new-init init)) 2])
@@ -395,7 +403,7 @@
                      (and (or (symbol? p) (and (seq? p) (= (first p) 'c/id))) (contains? (meta p) :tag))
                      (let [m (meta p)
                            [s d] (split-type (:tag m) (name-str p))]
-                       (str (join-sp (attrs-head m) s d) (when (contains? m :cpp/default) (str " = " (expr-str (:cpp/default m) 16)))))
+                       (str (join-sp (attrs-head m) (when (:register m) "register") s d) (when (contains? m :cpp/default) (str " = " (expr-str (:cpp/default m) 16)))))
                      :else (type-name p)))
                  ps)))
 
@@ -420,8 +428,9 @@
 
 (defn- decl-head ^String [m]
   (join-sp (attrs-head m) (when (:friend m) "friend") (when (:typedef m) "typedef")
-           (when (:extern m) "extern") (when (:static m) "static") (when (:thread_local m) "thread_local")
-           (when (:mutable m) "mutable") (when (:inline m) "inline") (when (:virtual m) "virtual") (when (:explicit m) "explicit")
+           (when (:extern m) "extern") (when (:static m) "static") (when-let [t (:thread_local m)] (if (string? t) t "thread_local"))
+           (when (:register m) "register") (when (:mutable m) "mutable") (when (:inline m) "inline") (when (:virtual m) "virtual")
+           (when-let [e (:explicit m)] (if (true? e) "explicit" (str "explicit(" (expr-str e 17) ")")))
            (when (:constexpr m) "constexpr") (when (:consteval m) "consteval") (when (:constinit m) "constinit")))
 
 (defn- init-str
@@ -441,7 +450,7 @@
         m (meta x)
         [s d] (split-type (:tag m) (name-str x))
         bits (when (contains? m :c/bits) (str " : " (expr-str (:c/bits m) 16)))]
-    [(join-sp (decl-head m) s) (str d bits (when (seq init) (init-str (first init))))]))
+    [(join-sp (decl-head m) s) (str d bits (when-let [a (:c/asm-label m)] (str " " a)) (when (seq init) (init-str (first init))))]))
 
 (defn- fn-declarator
   "A function's [specifiers declarator] from its name and parameter vector (the name's metadata holds the
@@ -507,7 +516,8 @@
   (let [m (meta f)
         kw (subs (name (first f)) 0)
         [nm bases] (if (vector? (second f)) [nil (second f)] [(second f) (nth f 2 nil)])]
-    (str (join-sp kw (attrs-head m) (when nm (name-str nm)) (when (:final m) "final"))
+    (str (join-sp (when-not nm (join-sp (decl-head (dissoc m :cpp/attrs :c/gnu-attrs :cpp/alignas)) (when (:const m) "const") (when (:volatile m) "volatile")))
+                  kw (attrs-head m) (when nm (name-str nm)) (when (:final m) "final"))
          (when (seq bases)
            (str " : " (str/join ", " (map (fn [bt] (let [bm (meta bt)]
                                                      (join-sp (when (:virtual bm) "virtual")
@@ -528,7 +538,7 @@
   (let [[h x ps] f
         m (meta x)
         [s d] (fn-declarator x ps true)]
-    (str (join-sp s d) (when (:pure m) " = 0") ";")))
+    (str (join-sp s d (:c/asm-label m)) (when (:pure m) " = 0") ";")))
 
 ;; queue 540: a text form whose text begins with `#` (or `%:`) is no directive (a directive is c/directive): a stray `#` the
 ;; original wrote after code on its line (g++.old-deja's g++.other/crash41.C, `int a; #// ...`). At a line's start the reread would
@@ -568,7 +578,9 @@
     cpp/using-enum (str "using enum " (name-str (second f)) ";")
     c/static-assert (let [[_ e msg] f] (str "static_assert(" (expr-str e 16 (meta f) 1) (when (> (count f) 2) (str ", " (expr-str msg 16 (meta f) 2))) ");"))
     cpp/text (second f)
-    cpp/decls (let [parts (map (fn [g] (case (first g) c/var (var-parts g) (fail "a declaration in a group" g))) (rest f))]
+    cpp/decls (let [parts (map (fn [g] (case (first g) c/var (var-parts g)
+                                                              c/typedef (let [[_ x t] g [s d] (split-type t (name-str x))] [(join-sp (attrs-head (meta g)) "typedef" s) d])
+                                                              (fail "a declaration in a group" g))) (rest f))]
                 (when-not (apply = (map first parts)) (fail "declarators of different specifiers" f))
                 (str (join-sp (first (first parts)) (str/join ", " (map second parts))) ";"))
     (cpp/enum cpp/enum-class cpp/enum-struct) (str (enum-text f) ";")
@@ -593,7 +605,8 @@
       ;; CX9 (SPEC §15): an exported declaration, module declaration or import
       (:export m) (let [ib (StringBuilder.)]
                     (item! ib (with-meta f (dissoc m :export)))
-                    (.append b (str (pad) "export " (str/triml (str ib)))))
+                    (let [t (str/triml (str ib)) [_ l t2] (re-find #"(?s)^(#line [^\n]*\n)(.*)$" t)]
+                      (.append b (str l (pad) "export " (if l (str/triml t2) t)))))
       :else
       (case (first f)
         c/include (.append b (str (if (some #{:next} f) "#include_next " "#include ") (second f) "\n"))
@@ -640,10 +653,11 @@
             (line b "};"))
           (line b (decl-str f)))
         cpp/namespace (let [[_ nm & items] f]
-                        (line b (str (when (:inline m) "inline ") "namespace" (when nm (str " " (let [ip (set (:cpp/inline-parts (meta nm)))]
+                        (line b (str (when (:inline m) "inline ") "namespace" (when (:cpp/attrs m) (str " " (attrs-head (dissoc m :c/gnu-attrs)))) (when nm (str " " (let [ip (set (:cpp/inline-parts (meta nm)))]
                                                                                                     (if (seq ip)
                                                                                                       (str/join "::" (map-indexed (fn [i p] (str (when (ip i) "inline ") p)) (str/split (name-str nm) #"::")))
-                                                                                                      (name-str nm)))))))
+                                                                                                      (name-str nm)))))
+                                     (when (:c/gnu-attrs m) (str " " (attrs-head (dissoc m :cpp/attrs))))))
                         (line b "{")
                         (doseq [x items] (item! b x))
                         (line b "}"))
@@ -651,7 +665,8 @@
                       (if (:cpp/single m)
                         (let [ib (StringBuilder.)]
                           (doseq [x items] (item! ib x))
-                          (.append b (str (pad) "extern \"" lang "\" " (str/triml (str ib)))))
+                          (let [t (str/triml (str ib)) [_ l t2] (re-find #"(?s)^(#line [^\n]*\n)(.*)$" t)] ; its #line before the line
+                            (.append b (str l (pad) "extern \"" lang "\" " (if l (str/triml t2) t)))))
                         (do (line b (str "extern \"" lang "\""))
                             (line b "{")
                             (doseq [x items] (item! b x))
@@ -676,7 +691,7 @@
                        (and (seq? x) (= (first x) 'cpp/text) (str/starts-with? (second x) "friend"))
                        (line b (if (.endsWith ^String (second x) ";") (second x) (str (second x) ";")))
                        :else
-                       (if (and (seq? x) ('#{c/declare c/defn cpp/ctor cpp/dtor} (first x)))
+                       (if (and (seq? x) ('#{c/declare c/defn cpp/ctor cpp/dtor c/var} (first x)))
                        (let [ib (StringBuilder.)]
                          (binding [*indent* 0] (item! ib x))
                          (.append b (str (pad) "friend " (str ib))))
@@ -704,12 +719,18 @@
 
 (defn- cond-str ^String [c pm i]
   (if (and (seq? c) (= (first c) 'cpp/decl))
-    (let [[s d] (var-parts (apply list 'c/var (rest c)))] (join-sp s d))
+    (if (string? (second c)) (second c) ; a declaration kept as its text
+    (let [[s d] (var-parts (apply list 'c/var (rest c)))] (join-sp s d)))
     (expr-str c 17 pm i)))
+
+(defn- text-decl
+  "The text of a declaration kept as one, its ; included, or nil: an init part writes no second one."
+  ^String [x]
+  (when (and (seq? x) (= (first x) 'cpp/text) (str/ends-with? (str/trimr (second x)) ";")) (str/trimr (second x))))
 
 (defn- init-prefix ^String [m]
   (when-let [is (:cpp/init m)]
-    (str (str/join " " (map (fn [x] (if (and (seq? x) (decl-heads (first x))) (decl-str x) (str (expr-str x 17) ";"))) is)) " ")))
+    (str (str/join " " (map (fn [x] (or (text-decl x) (if (and (seq? x) (decl-heads (first x))) (decl-str x) (str (expr-str x 17) ";")))) is)) " ")))
 
 (defn- branch! [^StringBuilder b s bare]
   (if bare
@@ -721,6 +742,7 @@
 (defn- for-init ^String [v]
   (cond
     (empty? v) ";"
+    (and (= 1 (count v)) (text-decl (first v))) (text-decl (first v))
     (and (= 1 (count v)) (not (and (seq? (first v)) (decl-heads (first (first v)))))) (str (expr-str (first v) 17) ";")
     ;; cpp-compl: a declaration a macro invocation writes (`for (COUNTERTYPE i = 0; ...)`, c-c++-common goacc/kernels-loop-2.c):
     ;; its text, as item! writes it (no #line inside the header)

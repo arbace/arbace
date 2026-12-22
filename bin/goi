@@ -476,13 +476,13 @@ run_tests() {
   st=0
   ARBACE_PATH=$root/test/goi/repl-pkgs${ARBACE_PATH:+:$ARBACE_PATH} "$exe" "$root/test/goi/repl.ae" > "$t/repl.txt" 2>&1 || st=$?
   tail -1 "$t/repl.txt"
-  [ "$st" = 0 ] || { grep -v '^goi repl:' "$t/repl.txt" | head -40 >&2; failn=$((failn + 1)); }
+  [ "$st" = 0 ] || { grep -v -m 40 '^goi repl:' "$t/repl.txt" >&2; failn=$((failn + 1)); }
   # every user std package importable at the REPL (GR8a: test/goi/std.ae), the packages out of
   # scope and internal ones refused
   st=0
   "$exe" "$root/test/goi/std.ae" > "$t/std.txt" 2>&1 || st=$?
   tail -1 "$t/std.txt"
-  [ "$st" = 0 ] || { grep -v '^goi std:' "$t/std.txt" | head -40 >&2; failn=$((failn + 1)); }
+  [ "$st" = 0 ] || { grep -v -m 40 '^goi std:' "$t/std.txt" >&2; failn=$((failn + 1)); }
   # GOI-SPEC.md §1.4's session typed at the REPL (GR5), against its transcript
   "$exe" < "$root/test/goi/session.in" 2>&1 | sed -e '1s/^Arbace [^ ]* ([0-9a-f]\{7\})$/Arbace DESCRIBE (HASH)/' > "$t/session.out"
   if cmp -s "$t/session.out" "$root/test/goi/session.expected"; then
@@ -767,75 +767,10 @@ controls_judged() {
 # already. program.edn's go line is the main package's language version (runindir's go.mod's).
 # A package's other files (assembly: :other-files) are copied from the test's directory ORIG,
 # where the converter left them; a package's files named *_test.go, which Go's test driver compiles
-# as any other and go build leaves out, are renamed *_test_.go
+# as any other and go build leaves out, are renamed *_test_.go. test/goi/dir_root.ae on the tools' host (hexe), since queue 762:
+# a python3 program before, the host's interpreter at check time (CLAUDE.md)
 aot_dir_root() {
-  python3 -I -c '
-import os, re, sys
-root, main, orig = sys.argv[1:4]
-files = []
-for d, _, fs in os.walk(root):
-    for x in sorted(fs):
-        if x.endswith(".ae"): files.append(os.path.join(d, x))
-text = {f: open(f, encoding="utf-8").read() for f in files}
-pkg = {f: t for f, t in text.items() if re.search(r"^\(go/package ", t, re.M)}
-mainf = os.path.join(root, main)
-for f, t in list(pkg.items()):
-    if f != mainf and re.search(r"^\(go/package main\b", t, re.M):
-        os.remove(f); del pkg[f]; del text[f]
-local = {}
-import shutil
-for f, t in pkg.items():
-    m = re.search(r"^  :other-files \[(.*)\]$", t, re.M)
-    if not m: continue
-    others = re.findall(r"\"([^\"]*)\"", m.group(1))
-    gofiles = re.findall(r"\"([^\"]*)\"", re.search(r"^  :files \[(.*)\]$", t, re.M).group(1))
-    src = next((d for d, _, fs in os.walk(orig) if all(x in fs for x in others + gofiles)), None)
-    if src is None: sys.exit("no directory of %s holds %s" % (orig, " ".join(others + gofiles)))
-    for x in others: shutil.copyfile(os.path.join(src, x), os.path.join(f[:-3], x))
-ren = lambda t: re.sub(r"\"([^\"/]*)_test\.go\"", lambda m: "\"%s_test_.go\"" % m.group(1), t)
-for f in list(text):
-    t = text[f]
-    if f in pkg:
-        t = re.sub(r"^  :files \[.*\]$", lambda m: ren(m.group(0)), t, flags=re.M)
-    else:
-        t = re.sub(r"^(\(in-ns [^)]*\) )?\(go/file \"[^\"]*\"", lambda m: ren(m.group(0)), t, flags=re.M)
-    text[f] = t
-for t in pkg.values():
-    m = re.search(r"^  :local-imports \{(.*)\}$", t, re.M)
-    if m:
-        kv = re.findall(r"\"((?:[^\"\\]|\\.)*)\"", m.group(1))
-        local.update(zip(kv[0::2], kv[1::2]))
-mt = text[mainf]
-mpath = re.search(r"^  :path \"([^\"]*)\"", mt, re.M).group(1)
-lang = re.search(r":lang \"go([0-9.]+)\"", mt)
-module = "test" if mpath == "main" else mpath
-if mpath == "main":
-    text[mainf] = re.sub(r"^  :path \"main\"", "  :path \"test\"", mt, count=1, flags=re.M)
-def imports(t):
-    # the :imports vectors of the go/file forms: their local paths resolved
-    out, i = [], 0
-    for m in re.finditer(r":imports \[", t):
-        if m.start() < i: continue
-        j, depth = m.end(), 1
-        while depth:
-            c = t[j]
-            if c == "\"":
-                j += 1
-                while t[j] != "\"": j += 2 if t[j] == "\\" else 1
-            elif c == "[": depth += 1
-            elif c == "]": depth -= 1
-            j += 1
-        seg = re.sub(r"\"(\./[^\"]*)\"", lambda s: "\"%s\"" % local.get(s.group(1), s.group(1)), t[m.end():j])
-        out.append(t[i:m.end()]); out.append(seg); i = j
-    out.append(t[i:])
-    return "".join(out)
-for f, t in text.items():
-    t2 = imports(t) if f not in pkg else t
-    if t2 != open(f, encoding="utf-8").read(): open(f, "w", encoding="utf-8").write(t2)
-with open(os.path.join(root, "program.edn"), "w", encoding="utf-8") as o:
-    o.write("{:module \"%s\"%s}\n" % (module, " :go \"%s\"" % lang.group(1) if lang else ""))
-print(module)
-' "$1" "$2" "$3"
+  ARBACE_PATH=$root:$root/test${ARBACE_PATH:+:$ARBACE_PATH} GOMEMLIMIT=${GOI_DIR_ROOT_MEM:-1GiB} "${hexe:?}" -m goi.dir-root "$1" "$2" "$3"
 }
 
 # check_dir PROGRAM: one directory test of the check (§11.2, GR4): its action rundir,

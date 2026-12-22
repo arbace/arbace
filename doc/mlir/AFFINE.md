@@ -104,8 +104,10 @@ the CHECK line after it. All 34 pass.
 **The core count (633-K3).** Before this port, `isStrided` refused a layout with one result that has a floordiv, ceildiv
 or mod. Of the core tier's 9,343 sections, 2 have such a memref type (Dialect/Affine/memref-stride-calculation.mlir#0 and
 Dialect/MemRef/normalize-memrefs.mlir#0), with 5 distinct layouts. `isStrided` is false for all 5. The memref types are
-found in each section's text and read alone, after the section's alias definitions, with aliases resolved. 2 types do
-not read. No such section names an op whose ODS constraints call `isStrided` (`AnyStridedMemRef` and its kin). So no
+found in each section's text and read alone, after the section's alias definitions, with aliases resolved. 6 types do
+not read, each in a diagnostics section whose expected-error is the reader's own error: IR/invalid-builtin-types.mlir#7
+and #9 (an undefined alias), and, since E1f's builtin checks (arbace.repr.mlir.builtin-checked), #10 and #11 (the memory
+space list), #12 and Dialect/MemRef/invalid.mlir#116 (the layout's rank). No such section names an op whose ODS constraints call `isStrided` (`AnyStridedMemRef` and its kin). So no
 verdict of the predicate table changes: `bin/repr-mlir preds cases`, `preds test` and `preds check` are the records',
 byte for byte.
 

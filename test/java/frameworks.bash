@@ -88,7 +88,10 @@ read_world() {
     sed -i "1s|^;; Converted from .* by arbace\.repr\.java\.|;; Converted from ${org[$rel]} by arbace.repr.java.|" "$f"
   done < <(find "$out" -name '*.ae' | LC_ALL=C sort)
   [ ! -f "$out/repr-java-nojavac.edn" ] || sed -i -e "s|$t/src/$w/||g" -e '/:peak-rss/d; /:ms /d; /:native-ms /d' "$out/repr-java-nojavac.edn"
-  if grep -rlF -e "$root" -e "$t" "$out" | head -3 | grep .; then echo "frameworks: the forms above name the checkout" >&2; return 2; fi
+  # the names captured first, then cut (734: grep -rl | head -3 | grep . under pipefail missed ~400 or more such files);
+  # judged by the names, not grep's status, which is 2 with names printed when a file could not be read (746)
+  local named
+  named=$(grep -rlF -e "$root" -e "$t" "$out") || :; if [ -n "$named" ]; then head -3 <<< "$named"; echo "frameworks: the forms above name the checkout" >&2; return 2; fi
   return $st
 }
 

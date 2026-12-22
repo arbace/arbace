@@ -29,8 +29,10 @@ chmod +x "$fjdk/bin/java" "$fjdk/bin/javac"
 run() { # run NAME WANT_STATUS VAR=VALUE...: frozen_jar with the variables, its status
   local name=$1 want=$2; shift 2
   local out st
-  # the gate exports GATE_EXE to every step: a case sets it only as its variables say
-  out=$(root=$root env -u GATE_EXE ARBACE_FROZEN_JAVA_HOME="$fjdk" "$@" bash -c '. "$0/bin/lib/frozen.bash"; frozen_jar' "$src" 2>&1); st=$?
+  # the gate exports GATE_EXE to every step, and a clean run FROZEN_JAR (bin/gate --clean: the main checkout's jar; GG5's third
+  # clean run, 2026-12-16): a case sets them only as its variables say
+  out=$(root=$root env -u GATE_EXE -u FROZEN_JAR -u FROZEN_TAG -u FROZEN_CP -u FROZEN_ALLOW_UNPINNED -u ARBACE_ORACLE_JAR \
+    -u ARBACE_ORACLE_TAG -u ARBACE_FROZEN_JAR_URLS -u ARBACE_FROZEN_JAR_MIRROR ARBACE_FROZEN_JAVA_HOME="$fjdk" "$@" bash -c '. "$0/bin/lib/frozen.bash"; frozen_jar' "$src" 2>&1); st=$?
   if [ "$st" = "$want" ]; then ok "$name (status $st)"; else bad "$name: status $st, wanted $want: $out"; fi
 }
 
@@ -52,7 +54,7 @@ places() { printf '# places\n'; printf '%s\n' "$@"; }
 places "file://$scratch/none/frozen-jar-$gid/good.jar" "file://$scratch/bad/frozen-jar-$gid/good.jar" "file://$scratch/rel/frozen-jar-$gid/good.jar" > "$root/test/oracle/frozen-jar.url"
 rm -f "$root/.tmp/oracle-frozen/good.jar"
 run fetched-from-places 0 FROZEN_TAG=good
-cmp -s "$root/.tmp/oracle-frozen/good.jar" "$scratch/good.jar" && ! ls "$root/.tmp/oracle-frozen" | grep -q '\.part\.' \
+cmp -s "$root/.tmp/oracle-frozen/good.jar" "$scratch/good.jar" && [ "$(ls "$root/.tmp/oracle-frozen" | grep -c '\.part\.')" = 0 ] \
   && ok "fetched: the pin's bytes, no temporary left" || bad "fetched: not the pin's bytes in .tmp/oracle-frozen/good.jar"
 rm -f "$root/.tmp/oracle-frozen/good.jar"
 run offline-builds 1 FROZEN_TAG=good ARBACE_SEED_OFFLINE=1

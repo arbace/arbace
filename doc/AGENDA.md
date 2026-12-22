@@ -1,49 +1,51 @@
 # Agenda
 
-Where the work stands, as of the cut (2026-12-14). This file is rewritten as things change. The history is in
-[JOURNAL.md](JOURNAL.md), which started over at the cut, and in arbace-2026 (the end of this file).
+Where the work stands (2026-12-22). This file is rewritten as things change. The history is in
+[JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
+(the end of this file).
 
-## Now: GG5, the proof, then the tag `arbace-reaps-18-crops-v1`
+## Now: the milestone tagged, the work after it
 
-The great-great milestone (doc/GREAT-GREAT-SURVEY.md, GGS1-GGS24 (a)), with the class-file and JavaScript crops at 100 and every
-other crop staying at 100 (the user's /goal of 2026-12-11). GG1 (the seeds out of git), GG2 (the history by pin), GG3 (the freeze,
-arbace-2026's tag `arbace-2026-final`, the readers rehearsed at it) and GG4 (this repository: the root, `3fc09232b8965f5c268b101e36567ce56a37487b`, the tree of
-`arbace-2026-final` byte for byte; the trim) are done. Left:
+The great-great milestone (doc/GREAT-GREAT-SURVEY.md, GGS1-GGS24 (a)) is reached: the tag `arbace-reaps-18-crops-v1` names the
+commit that holds the last clean run's record (`test/gate/clean-arbace-reaps-18-crops-v1.edn`; the journal, 2026-12-21). GG1-GG4
+were done before; GG5, the proof, took five whole runs, a final run stopped and restarted twice, and the last clean run of 2026-12-21
+(the user: "This should be the last clean run for now. In case of any failure, just fix it and go forward"): its record says
+`:failed` as written, its four failures and the three more its proofs found fixed forward on main, each step proven again alone
+after the run (the journal's last entries before the tag). What the tag holds as known wrong results and losses is the journal's last entry.
 
-1. **GG5, the proof** (§7, shortened by §7.2: the user, 2026-12-14, no redundant tests): `bin/gate --full --clean --from
-   https://github.com/arbace/arbace.git`, the one whole run, its record `test/gate/clean-arbace-reaps-18-crops-v1.edn`; after a fix the
-   failed steps alone (`--only`); no essential gate before it. Its steps hold `test/reap/matrix.edn` and `test/crops/scores.edn` to the
-   records, which are the final tag's.
-   - The user chose the subsets (`GATE_CLEAN_ROTATION=0`, 2026-12-14). **The first run** (`a9dadc1c9`, 2026-12-14) stopped at its
-     second build, `javac-tool` (the own platform's empty module); a failed build leaves no record, so the next run is a whole one.
-     The fixes (branch `gg5-fix-1214`): the platform, and the audit's gaps found without a run (every build's trace, the toolchains'
-     pins, the libraries the crops' scripts source; the journal, 2026-12-15). **Waiting for the user:** the fixes to GitHub's main and
-     the second run.
-   - The builds alone take about 5.5 hours, cold and one at a time; 38 hours measured for 370 of 599 steps and parts (`bin/gate --full
-     --costs`), and most of the full tier's steps have not run as gate steps for three weeks or more, so failures are to be expected.
-2. **The tag `arbace-reaps-18-crops-v1`** on the proved commit, in place of GGS2's `arbace-great-great-v1` (the user,
-   2026-12-13), only on the user's word, as every GitHub tag, upload or release.
-3. **GG6, after the cut**: the branches ported (`git rebase --onto 3fc09232b8965f5c268b101e36567ce56a37487b arbace-2026-final BRANCH`, GGS21 (a)); the old worktrees
-   removed (after the grep of the caches and run scripts for their paths); the demos' URLs (kernel-demo, ghidra-demo: an Arbace
-   ref pinned there is arbace-2026's); the old local refs deleted; the Mac's clone on the new history (GGS19, GGS20).
+Next, in this order (the merge plan is the Mac's rehearsal, mac/after-tag-trial4-1218, and its updates):
+
+Done on 2026-12-22: main and the tag pushed to GitHub's origin (05:19 UTC, the user's word), and the journal started over in the
+first commit after the tag (the user, 2026-12-20), the tag's journal kept at the tag.
+
+1. **The re-seed**: stage 0 printed again from the tag's tree (stage 0 is still c8aea390, printed at arbace-2026 a53c2f839), a new
+   seed asset and its pins, `bin/arbace-go --fixpoint` and `bin/seed --verify` on it.
+2. **The box's resolution** (BX1-BX10 (a), the user 2026-12-17; decision 92, "Remove them all"): golang/std and cmd for
+   `tamago/goroot/` and `tamago/cmd/`, goi's tamago configurations dropped, `arbace.store` for the store and spawn.
+3. **The merges**, line by line, each line's checks after it, the owed runs once at the merged head:
+   - the gate and the harness; the core through the chain and CR12; the core's follow-ups; C (the C line through
+     c-objects-885-1220, K2 and K3: k2c-merge-1221 as it is, then k3-s6-shims-865-1221); FMA and goi; JS and Wasm; AOT, repr/go
+     and WF-6; the rest;
+   - after the last merge: the C oracle rows from the pinned gcc 15.2, one `bin/reap --record`, Java's forms provenance, goi's
+     table, a stage 0 of the current pins, then the gate's plan;
+   - the declarations the last run measured and the tag did not hold: javac-tool's `:mem-gib` (its peak 37.9 GiB), and the audit
+     finding's reads (rv64i-goroot's 15 files of arbace/repr/go); the 29 below their peaks were raised at the tag (fix #5).
+4. **The gate's memory** (the user, 2026-12-15): defaults from the 56 GiB floor, a plan refused when over budget, resumable failed
+   clean runs. The definition-hash survey (started 2026-12-18) continues: per-definition hashes as build keys, c2j first.
 
 ## After the milestone, in rough order
 
-1. **The core** (doc/CORE-SURVEY.md): one representation expressive enough for every crop within bounded time and space (the user's
-   challenge, 2026-12-13); CRS1 (c) and CRS2 (b) decided, CRS3-CRS24 open. Its first input measured elsewhere is go-whim's graph (its
-   last section). The survey on definition hashes as build keys (the user, 2026-12-13) starts there.
-   **The plan** (the user's request, 2026-12-15): doc/core/PLAN.md, CR0-CR12, with the decisions in four batches (D1-D4), each before
-   the stage that needs it. **CR0, the semantic inventory** (CRS22 (a), the user 2026-12-15), runs now beside GG5's clean run: light,
-   no build, on branch `core-1215`, nothing on main before the tag.
-2. **The own native-ISA back end**, the long-term goal (the user, 2026-12-11; no Bun or Wasm back end for now).
-3. **The kernel-demo's K2** (c2r; doc/KERNEL-DEMO-SURVEY.md, KDS20-KDS24 adopted 2026-12-12); RF14a phase 3 (Rust's front compiled).
-4. **The entangled box**: its resolution discussed with the user (CLAUDE.md, "Parked and entangled"; doc/GREAT-GREAT-SURVEY.md §4.3,
-   E1-E8: a neutral name for `tamago/goroot/` and `tamago/cmd/` would untangle most of it).
-5. **j2g**: its cache (doc/go/J2G-CACHE-SURVEY.md, ruled, not built); its refusal of a class absent from the world
-   (doc/DECISION-j2g-absent-class.md, decided 2026-12-12): the method that names it refused alone, the rest of the class translated.
-6. **World code reflecting on a program's private member**: the JDK's rule (doc/classes/JAVA-CONFORMANCE-SURVEY.md).
-7. **The nine modules on Arbace** and java.base's completion (doc/go/JAVA-BASE-SURVEY.md), in spare capacity.
-8. **The Ghidra demo** as capacity allows (its own repo, `/root/ghidra-demo`, Ghidra pinned and never edited).
+1. **The core** (doc/CORE-SURVEY.md, doc/core/PLAN.md on the core branches): one representation expressive enough for every crop
+   within bounded time and space (the user's challenge, 2026-12-13). D1-D4 ruled; CR0-CR11 built on branches; left with
+   engineering: K3 (the kernel's shims, about 42%), CR12 (the own native back end, about 55%), CR3 (about 74%), CR9b (about 83%).
+2. **The own native-ISA back end**, the long-term goal (the user, 2026-12-11; no Bun or Wasm back end for now): CR12 is its start.
+3. **The kernel-demo's K2 and K3** (c2r; doc/KERNEL-DEMO-SURVEY.md, KDS20-KDS24; /root/kernel-demo, public); RF14a phase 3 (Rust's
+   front compiled).
+4. **j2g**: its cache (doc/go/J2G-CACHE-SURVEY.md, ruled, not built); its refusal of a class absent from the world
+   (doc/DECISION-j2g-absent-class.md, decided 2026-12-12).
+5. **World code reflecting on a program's private member**: the JDK's rule (doc/classes/JAVA-CONFORMANCE-SURVEY.md).
+6. **The nine modules on Arbace** and java.base's completion (doc/go/JAVA-BASE-SURVEY.md), in spare capacity.
+7. **The Ghidra demo** as capacity allows (its own repo, `/root/ghidra-demo`, Ghidra pinned and never edited).
 
 ## Left by JS11.4 for after the tag
 
@@ -56,22 +58,22 @@ arbace-2026's tag `arbace-2026-final`, the readers rehearsed at it) and GG4 (thi
 - **Speed:** the 175 rows past Bun's limit (125 only with what runs beside them, on one thread); a directory listing withFileTypes in time
   and memory; the start-up's 410 to 494 ms of a child (JSS107).
 - **Memory:** the resting heap (Go's live heap of 89 to 94 MB is the layer's lowered forms), the compiled program's own pages (JSS106).
-- **Checks:** jsi-bun-essential declares 0.5 GiB and takes 4.3 when it builds the driver (GTS215 caps an essential check at 3: build it in
-  a step of its own), and other declarations are below their recorded peaks (`bin/gate --mem-check`: java-check 5.0 against 3, suite-go
-  21.9 against 19, oi-, python-read- and rust-read-essential 4 to 4.7 against 3, ...): lanes-test fails on them once a new clean record
-  holds those peaks; `test/gate/crops/jvm.edn`'s bytecode-check fragment lacks its `:start-after` (harmless: the builds run first); no
-  `:crop-pins` line for the class-file and wasm crops; rotation-controls-test covers C, Go and Java alone; the guard on `--work` for the other crops' checks; the AOT classes that match nothing now (`:aot-unregistered`,
-  `:aot-godebug`, `:aot-memory`, `:aot-fixture`).
+- **Checks:** declarations below the store's recorded peaks (`bin/gate --mem-check`; the clean records' held since the tag); `test/gate/crops/jvm.edn`'s bytecode-check fragment
+  lacks its `:start-after`; no `:crop-pins` line for the class-file and wasm crops; rotation-controls-test covers C, Go and Java alone;
+  the guard on `--work` for the other crops' checks; the AOT classes that match nothing now.
 - **Origins:** a deeper comparison of the files only the script looked at (`.tmp/origins-1214/REPORT.md`, 2026-12-14).
 - pyi's race check over its C libraries.
+- **The Bun rows held at the tag**: the nine at eval (`:unstable`) and the eight at AOT (`:aot-load`, their cause not established)
+  measured alone; a timing rule against the host's load (a per-test budget measured in the run) in place of Bun's fixed 5 s.
 
 ## Decisions pending for the user
 
-- **GG5's second run** (above): the fixes pushed to GitHub's main, and the run started.
-- **The branches to archive and delete from `mac`**: the six of F4 (a) (doc/GREAT-GREAT-SURVEY.md §8.1), `js114-sweepu-1212`'s held Intl
-  and `js-row-1211`.
-- **The parts of the nine modules that make no sense on Arbace**, as they are measured (likely: jlink and jmod making HotSpot
-  runtime images, Unsafe's raw memory, the JVM's attach and launcher pieces).
+- **The parts of the nine modules that make no sense on Arbace**, as they are measured.
+
+Ruled on 2026-12-22 (the user, each as recommended; the journal, 2026-12-22): the essential budget's three exceptions kept as
+measured (OCaml 4, Rust 3.5, JS 3.5 GiB); item 419 refused now and built later; item 401 recorded from the pinned g++, then refused;
+CR12-P44 (c), a caller's direct callees checked at its own first entry; CR12-P43 (a)-(d), items 400 and 403 and C's SPEC notes
+§7.9, §10.3 and §11.2 confirmed as built; the eight branches bundled (`.tmp/keep/branches-gg6-1222.bundle`) and deleted from `mac`.
 
 ## Standing rules
 
@@ -82,26 +84,41 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 - **Gates.** No `bin/gate` without the user's word, but for the milestone gates the user decided. A consolidation gate never holds
   main: pass or fail, main fast-forwards and the faults are fixed in the next cycle. Day merges go to next or to an integration
   branch first.
-- **No redundant or unnecessary tests** (the user, many times; last 2026-12-14): before a run, ask what it proves that a planned run does
-  not.
+- **The pre-flight** (F4-3 (a), the user, 2026-12-18): before any clean run, and after every merge of a line, run every essential
+  step that needs no build: makefile, markers, claude-md, records-check, provenance, caches-table, reap, crops-score (`--judge
+  --strict`), repr-java-closure, jrt-derive and arm64-host (about a minute).
+- **Before a clean run** (2026-12-20/21): a branch that changes a namespace of arbace/ runs `bin/arbace-go --host-compile-check`,
+  a merge for a clean run runs go-build first, and `bin/j2g-edge verify` on its questions.
+- **A clean run's failure is fixed forward** (the user, 2026-12-21: "In case of any failure, just fix it and go forward"): the run
+  goes on, the fix lands on main and is proved with that step alone after the run.
+- **Undeclared reads are recorded findings** (the user, 2026-12-21; `GATE_AUDIT_FINDINGS=1`): reported and recorded, their passes
+  kept out of the store, the declarations corrected after.
+- **Program changes are asked first** (decision 90); declaration-only corrections may be merged without asking, each reported.
+- **Pushing main** to GitHub's origin (a fast-forward of finished, checked work) needs no asking (the user, 2026-12-22); tags,
+  releases, deletions on GitHub and force pushes are still asked first.
+- **No redundant or unnecessary tests** (the user, many times): before a run, ask what it proves that a planned run does not;
+  owed checks run once at the merged head.
 - **Runs by hand** go through a cgroup with a memory and a process limit (since 2026-12-14, after a sample started itself without end).
 - **Disk:** at least 40 GB free before a night; clean the disk when needed; never trim Go's cache while a build runs; before
   removing a worktree, grep the run scripts and caches for its absolute paths.
 - **Heavy lock:** N slots (4 on this host), each job capped by cgroup at 125% of its declaration.
 - **Branches:** work branches go to `mac`; GitHub's origin holds main.
-- **The Mac:** reviews and small tasks, and its crop lines. The host writes the journal, the agenda and tags.
+- **The Mac:** reviews, its crop lines and the core's engineering. The host writes the journal, the agenda and tags.
 - **/root/alliin and /root/jdk26slim** are the user's to retire: nothing here touches them.
 
 ## Parked lines
 
-- **The box** (parked 2026-10-26) and **the UI experiments** (the macOS UI, the iOS app): left at the trim, to become projects of
-  their own (doc/ARBACE-2026.md); the entangled rest deferred (above).
+- **The UI experiments** (the macOS UI, the iOS app): left at the trim, to become projects of their own (doc/ARBACE-2026.md). The
+  box: its remnants removed after the re-seed (above).
 - **No new crops** beyond MLIR, class files and JavaScript for a while (the user, 2026-12-08).
-- **Long-long-term crop ideas** (the user, 2026-12-12; ideas, not plans): Swift, Lean 4, Mojo.
+- **Long-long-term crop ideas** (the user, 2026-12-12; ideas, not plans): Swift, Lean 4, Mojo; Unison
+  (2026-12-13); Objective-C (2026-12-16); Metal and Rattle (2026-12-18).
 
 ## History (pointers)
 
-- [JOURNAL.md](JOURNAL.md): everything since the cut, append-only.
+- [JOURNAL.md](JOURNAL.md): everything since the tag `arbace-reaps-18-crops-v1`, append-only.
+- [`arbace-reaps-18-crops-v1`](https://github.com/arbace/arbace/blob/arbace-reaps-18-crops-v1/doc/JOURNAL.md): this repository's
+  journal from the cut, 2026-12-14, to the tag, 2026-12-22 (the cut, the trim, GG1-GG5).
 - arbace-2026 (https://github.com/arbace/arbace-2026), the whole history before the cut; an old commit is read with
   `bin/arbace-2026 show SHA:PATH`, and what the trim left there is listed in [ARBACE-2026.md](ARBACE-2026.md). Its journals:
   - [`arbace-2026-final`](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/JOURNAL.md): 2026-12-08 to the cut;

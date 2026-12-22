@@ -26,11 +26,10 @@
 (def ^:dynamic *typeids* nil)   ; atom: {typeinfo-name-or-null id}
 (def ^:dynamic *fn* nil)        ; the function being lowered: atom of its state
 ;; LL6: the lowering for ci (llvmi binds *ci* true, arbace.llvm.run; C++'s lowering for gcc leaves it false), where the C differs:
-;; - a va_list: natively the lowered C's own __builtin_va_list in the IR's va_list memory (gcc's SysV va_list is the IR's
-;;   { i32, i32, ptr, ptr }, so clang's inline va_arg code reads it); for ci, whose va_list is a pointer to the next 8-byte slot
-;;   (doc/C23-SURVEY.md §7), the IR's SysV va_list kept by the lowering: gp_offset 48 and fp_offset 176 (every register used),
-;;   overflow_arg_area that pointer, so clang's inline code reads every argument from ci's varargs area, and a va_list passed to
-;;   libc's v* functions passed as its overflow_arg_area (va-list-args);
+;; - a va_list: the lowered C's own __builtin_va_list in the IR's va_list memory, as natively: gcc's SysV va_list is the IR's
+;;   { i32, i32, ptr, ptr }, and so is ci's since after-tag 276 (doc/c/SPEC.md §7.9: its va_start writes gp_offset 48 and
+;;   fp_offset 176, every register used, and overflow_arg_area its cursor, so clang's inline code reads every argument from ci's
+;;   varargs area); a va_list passed to libc's v* functions is its address, as natively. Only va_arg differs (below);
 ;; - llvm.stacksave and llvm.stackrestore: natively nothing (gcc's alloca); for ci, in a function that restores, its dynamic
 ;;   allocas taken from the heap on a chain (cx$dyn_alloc), stackrestore freeing back to the saved head and every return to none
 ;;   (cx$dyn_restore, llvmi's layer arbace/llvm/rt/none.c.ae), so a loop's VLAs do not exhaust ci's C stack
@@ -48,8 +47,8 @@
 ;; K2 (doc/core/SPEC.md §15.5, G6): rustc's IR as rust-front's codegen writes it (arbace.rust.front.build-run binds it true):
 ;; a VaList, `#[rustc_pass_indirectly_in_non_rustic_abis]`, is passed to every function as the address of its storage (a copy's,
 ;; or a VaList parameter's, itself such an address), where clang's IR passes a va_list parameter on as the value it received. So
-;; for libc's v* functions (va-list-args), which ci builds with its own va_list (one pointer), the argument is the va_list the
-;; storage holds, as for the storage clang's IR decays (:va-lists)
+;; for libc's v* functions (va-list-args) the argument is the va_list the storage holds, as for the storage clang's IR decays
+;; (:va-lists); since after-tag 276 ci's va_list is x86-64's struct __va_list_tag[1], so that is the tag's address again
 (def ^:dynamic *va-list-storage* false)
 (defn- va-overflow "The overflow_arg_area of the SysV va_list at p (its second pointer-sized field), an lvalue." [p]
   (list 'aget (list 'conv '(* (* void)) p) 1))
@@ -112,7 +111,7 @@
 
 (def ^:private refused-externals {})
 
-(def ^:private builtin-externals
+(def builtin-externals
   "libatomic's entry points whose signature is gcc's builtin of the same name (n-llvm-indep: clang calls libatomic's
   `bool __atomic_is_lock_free(size_t, void *)` for a size known at run time; gcc's builtin takes the same arguments and ci
   answers it, go/arbace/ci/builtins.ae): the call made to the builtin itself, no prototype declared."
@@ -184,8 +183,9 @@
 (declare complex-ld?)
 
 (defn- slot-type?
-  "An LLVM type whose C type's layout in ci is not the IR's (CS35: ci's long double is 8 bytes, the IR's x86_fp80 16, and
-  _Complex long double 16 against 32): as a member or an element of an aggregate it is held in a slot union (cppi-deferred)."
+  "An LLVM type whose C type's layout in ci was not the IR's (CS35: ci's long double was 8 bytes until queue 522, the IR's
+  x86_fp80 16, and _Complex long double 16 against 32): as a member or an element of an aggregate it is held in a slot union
+  (cppi-deferred)."
   [t]
   (or (and (symbol? t) (= (name t) "x86_fp80")) (complex-ld? t)))
 
@@ -573,53 +573,30 @@
       (list 'compound-lit ct
             (apply list 'init (for [i (range n)] (mask (list 'conv (ctype et) (list '>> x (* i k))) k)))))))
 
-;; small-tails (2026-11-21): an x86_fp80's bits for ci, whose long double holds the value as binary64 (CS35). A bitcast between
-;; x86_fp80 and i80 is a value's bits, not memory's: the IR's i80 is the x87 extended encoding (sign, 15-bit exponent biased 16383,
-;; 64-bit significand with its explicit integer bit), which every binary64 value has exactly; the other way the encoding's value
-;; rounded to binary64, as ci's fptrunc would. gcc's long double is x87's own (*ci* false: the bytes copied as before). Every
-;; signbit, isnan or exponent test clang writes as `bitcast x86_fp80 to i80` (gcc's torture 20080502-1) reads the IR's bits.
+;; small-tails (2026-11-21), queue 671: an x86_fp80's bits for ci. A bitcast between x86_fp80 and i80 is a value's bits: the
+;; IR's i80 is the x87 extended encoding (sign, 15-bit exponent biased 16383, 64-bit significand with its explicit integer bit),
+;; which since queue 522 is ci's long double in memory (crt's q80: the significand's 8 bytes, then the sign and exponent's 2), so
+;; the bitcast copies the 10 bytes either way, exact. (Until 671 the value went through binary64, as CS35's long double held it:
+;; f80-bits exact only on a double's values, bits-f80 rounded to 53 bits.) gcc's long double is x87's own (*ci* false: the bytes
+;; copied as before). Every signbit, isnan or exponent test clang writes as `bitcast x86_fp80 to i80` (gcc's torture 20080502-1)
+;; reads the IR's bits.
 (defn- f80-bits
-  "The x87 encoding of the long double e (binary64 in ci) as an i80 in its container, unsigned __int128."
+  "The x87 encoding of the long double e (x87's in ci's memory) as an i80 in its container, unsigned __int128."
   [e]
-  (let [u64 (fn [n] (int-lit n 64))
-        v (fn [s t & init] (apply list 'c/var (with-meta s {:tag t}) init))]
+  (let [v (fn [s t & init] (apply list 'c/var (with-meta s {:tag t}) init))]
     (list 'stmt-expr
-          (list 'let [(v 'cx$d 'double (list 'conv 'double e)) (v 'cx$b 'unsigned-long) (v 'cx$e 'unsigned-long) (v 'cx$m 'unsigned-long)
-                      (v 'cx$k 'unsigned-long) (v 'cx$E 'unsigned-long) (v 'cx$M 'unsigned-long)]
-                (list '__builtin_memcpy '(addr cx$b) '(addr cx$d) 8)
-                (list 'set! 'cx$e (list 'bit-and (list '>> 'cx$b 52) (u64 2047)))
-                (list 'set! 'cx$m (list 'bit-and 'cx$b (u64 4503599627370495)))
-                ;; a subnormal binary64 normalized: its leading one at bit 63, the exponent 15372 - k (2^-1074's 15309 plus its position)
-                (list 'set! 'cx$k (list '? (list '== 'cx$m (u64 0)) (u64 0) (list 'conv 'unsigned-long (list '__builtin_clzll 'cx$m))))
-                (list 'set! 'cx$E (list '? (list '== 'cx$e (u64 2047)) (u64 32767)
-                                        (list '? (list '!= 'cx$e (u64 0)) (list '+ 'cx$e (u64 15360))
-                                              (list '? (list '== 'cx$m (u64 0)) (u64 0) (list '- (u64 15372) 'cx$k)))))
-                (list 'set! 'cx$M (list '? (list '!= 'cx$e (u64 0)) (list 'bit-or (u64 9223372036854775808) (list '<< 'cx$m 11))
-                                        (list '<< 'cx$m 'cx$k)))
-                (list 'bit-or (list '<< (list 'conv 'unsigned-__int128 (list 'bit-or (list '<< (list '>> 'cx$b 63) 15) 'cx$E)) 64)
-                      (list 'conv 'unsigned-__int128 'cx$M))))))
+          (list 'let [(v 'cx$d 'long-double e) (v 'cx$b 'unsigned-__int128 (list 'conv 'unsigned-__int128 0))]
+                (list '__builtin_memcpy '(addr cx$b) '(addr cx$d) 10)
+                'cx$b))))
 
 (defn- bits-f80
-  "The long double (binary64 in ci) of the x87 encoding e, an i80 in its container: the value rounded to binary64; an
-  infinity or a NaN by its bits (the NaN quiet, the payload's top bits kept)."
+  "The long double of the x87 encoding e, an i80 in its container: its 10 bytes as ci's long double (x87's in its memory)."
   [e]
-  (let [u64 (fn [n] (int-lit n 64))
-        v (fn [s t & init] (apply list 'c/var (with-meta s {:tag t}) init))]
+  (let [v (fn [s t & init] (apply list 'c/var (with-meta s {:tag t}) init))]
     (list 'stmt-expr
-          (list 'let [(v 'cx$i 'unsigned-__int128 e) (v 'cx$M 'unsigned-long) (v 'cx$x 'unsigned-long) (v 'cx$E 'unsigned-long)
-                      (v 'cx$b 'unsigned-long) (v 'cx$d 'double) (v 'cx$r 'long-double)]
-                (list 'set! 'cx$M (list 'conv 'unsigned-long 'cx$i))
-                (list 'set! 'cx$x (list 'bit-and (list 'conv 'unsigned-long (list '>> 'cx$i 64)) (u64 65535)))
-                (list 'set! 'cx$E (list 'bit-and 'cx$x (u64 32767)))
-                (list 'set! 'cx$b (list 'bit-or (list 'bit-or (list '<< (list '>> 'cx$x 15) 63) (list '<< (u64 2047) 52))
-                                        (list '? (list '== (list '<< 'cx$M 1) (u64 0)) (u64 0)
-                                              (list 'bit-or (list 'bit-and (list '>> 'cx$M 11) (u64 4503599627370495)) (u64 2251799813685248)))))
-                (list '__builtin_memcpy '(addr cx$d) '(addr cx$b) 8)
-                ;; finite: M * 2^(E - 16383 - 63), E 0 (a denormal) as 1
-                (list 'set! 'cx$r (list '? (list '== 'cx$E (u64 32767)) (list 'conv 'long-double 'cx$d)
-                                        (list '__builtin_ldexpl (list 'conv 'long-double 'cx$M)
-                                              (list '- (list 'conv 'int (list '? (list '== 'cx$E (u64 0)) (u64 1) 'cx$E)) 16446))))
-                (list '? (list 'and (list '!= 'cx$E (u64 32767)) (list '!= (list '>> 'cx$x 15) (u64 0))) (list '- 'cx$r) 'cx$r)))))
+          (list 'let [(v 'cx$i 'unsigned-__int128 e) (v 'cx$r 'long-double (list 'lit 'long-double 0.0))]
+                (list '__builtin_memcpy '(addr cx$r) '(addr cx$i) 10)
+                'cx$r))))
 
 (defn- cast-expr
   [op t1 e t2]
@@ -798,16 +775,6 @@
       (re-matches #"llvm\.is\.constant\..*" nm) (set-res (int-lit 0 1))
       (re-matches #"llvm\.objectsize\..*" nm) (set-res (int-lit (if (true? (peek (nth args 1))) 0 -1) (int-bits rt)))
       (#{"llvm.trap" "llvm.ubsantrap" "llvm.debugtrap"} nm) ['(__builtin_trap)]
-      (and *ci* (re-matches #"llvm\.va_(start|end|copy).*" nm))
-      (case (nth parts 1)
-        "va_start" [(list 'let [(list 'c/var (with-meta 'cx$va {:tag '__builtin_va_list}))]
-                          (list '__builtin_va_start 'cx$va (or (:last-param @*fn*) (refuse :va "va_start without a named parameter")))
-                          (list 'set! (list 'aget (list 'conv '(* unsigned) (a 0)) 0) (int-lit 48 32))
-                          (list 'set! (list 'aget (list 'conv '(* unsigned) (a 0)) 1) (int-lit 176 32))
-                          (list 'set! (va-overflow (a 0)) (list 'conv '(* void) 'cx$va))
-                          (list 'set! (list 'aget (list 'conv '(* (* void)) (a 0)) 2) '(conv (* void) 0)))]
-        "va_end" []
-        "va_copy" [(list '__builtin_memcpy (a 0) (a 1) 24)])
       (re-matches #"llvm\.va_start.*" nm) [(list '__builtin_va_start (list 'deref (list 'conv '(* __builtin_va_list) (a 0))) (or (:last-param @*fn*) (refuse :va "va_start without a named parameter")))]
       (re-matches #"llvm\.va_end.*" nm) [(list '__builtin_va_end (list 'deref (list 'conv '(* __builtin_va_list) (a 0))))]
       (re-matches #"llvm\.va_copy.*" nm) [(list '__builtin_va_copy (list 'deref (list 'conv '(* __builtin_va_list) (a 0))) (list 'deref (list 'conv '(* __builtin_va_list) (a 1))))]
@@ -1093,23 +1060,21 @@
         _ (when-let [c (and gname (get refused-externals gname))] (refuse c "calls " gname))
         cres (when (and res (not= rt 'void)) res)]
     (cond
-      empty-asm []
+      ;; an invoke of an intrinsic or of an empty asm never unwinds: it takes its normal edge, its phi copies with it
+      ;; (after-tag 46, queue 833: the edge was missing, so the invoke fell into the next block)
+      empty-asm (if (= h 'invoke) (edge (:to o)) [])
       (and gname (str/starts-with? gname "llvm."))
-      (intrinsic gname args cres rt)
+      (let [ss (intrinsic gname args cres rt)] (if (= h 'invoke) (into (vec ss) (edge (:to o))) ss))
       :else
       (let [info (when gname (get *globals* gname))
             arg-exprs (vec (for [a args]
                              (let [bt (param-attr a :byval) v (typed-value [(first a) (peek a)])]
                                (cond bt (list 'deref (list 'conv (list '* (ctype bt)) v))
                                      ;; a va_list's storage passed (vsnprintf's ap): the va_list, which C's array type decays to
-                                     ;; the same address for gcc, and which ci, whose va_list is a pointer of its own, needs (CX8)
-                                     ;; (not for llvmi's *ci*, which keeps the IR's SysV va_list: va-list-args below)
-                                     (and (not *ci*) (contains? (:va-lists @*fn*) v)) (list 'deref (list 'conv '(* __builtin_va_list) v))
+                                     ;; the same address, gcc's and ci's alike since after-tag 276 (CX8)
+                                     (contains? (:va-lists @*fn*) v) (list 'deref (list 'conv '(* __builtin_va_list) v))
                                      :else v))))
             call-sig [rt (vec (map first args)) (boolean variadic) (vec (map #(param-attr % :byval) args))]
-            arg-exprs (if-let [i (and *ci* gname (= (quote llvm/declare) (first (:form info))) (va-list-args gname))]
-                        (if (< i (count arg-exprs)) (update arg-exprs i va-overflow) arg-exprs)
-                        arg-exprs)
             ;; K2 (G6): rustc's VaList storage passed to libc's v* functions (*va-list-storage*): the va_list it holds
             arg-exprs (if-let [i (and *va-list-storage* (not *ci*) gname (= (quote llvm/declare) (first (:form info))) (va-list-args gname))]
                         (if (and (< i (count arg-exprs)) (not (contains? (:va-lists @*fn*) (typed-value [(first (nth args i)) (peek (nth args i))]))))
@@ -1193,17 +1158,14 @@
     (long (second (second is)))))
 
 (def va-field-macros
-  "x86-64's va_list fields as clang's inline va_arg reads them (cppi-deferred). Under gcc (the lowered C's own definitions, when
-  ci's are not given) each is the field's address. ci's va_list is one pointer to the next 8-byte slot of the variadic
-  arguments (doc/c/SPEC.md §7.9), what x86-64's overflow_arg_area is: in ci (arbace.cpp.run/opts) gp_offset and fp_offset read
-  48 and 176 (the registers used up: clang's code takes the overflow path, which reads the argument at overflow_arg_area and
-  advances it by the size rounded to 8, as ci's va_arg), overflow_arg_area is the place of the va_list's pointer (pl: the va_list's
-  storage, or for a va_list parameter, which ci passes as the pointer itself, the place it was loaded from) and reg_save_area a
-  pointer no path reads: the runtime layer's cx$va_full and cx$va_rs (arbace/cpp/rt/eh.c.ae)."
+  "x86-64's va_list fields as clang's inline va_arg reads them (cppi-deferred): each the field's address (the lowered C's own
+  definitions), under gcc and, since after-tag 276, under ci, whose va_list is x86-64's struct __va_list_tag[1] (doc/c/SPEC.md
+  §7.9: its va_start writes gp_offset 48 and fp_offset 176, the registers used up, so clang's code takes the overflow path, which
+  reads the argument at overflow_arg_area and advances it by the size rounded to 8, as ci's va_arg). Until then ci's va_list was
+  one pointer and its :ci macros read that pointer's place and the runtime layer's cx$va_full and cx$va_rs (arbace/cpp/rt/eh.c.ae,
+  now unread)."
   {:gcc [["cx$va_f0(ap,pl)" "((void *)(ap))"] ["cx$va_f1(ap,pl)" "((void *)((char *)(ap) + 4))"]
-         ["cx$va_f2(ap,pl)" "((void *)((char *)(ap) + 8))"] ["cx$va_f3(ap,pl)" "((void *)((char *)(ap) + 16))"]]
-   :ci [["cx$va_f0(ap,pl)" "((void *)&cx$va_full[0])"] ["cx$va_f1(ap,pl)" "((void *)&cx$va_full[1])"]
-        ["cx$va_f2(ap,pl)" "((void *)(pl))"] ["cx$va_f3(ap,pl)" "((void *)&cx$va_rs)"]]})
+         ["cx$va_f2(ap,pl)" "((void *)((char *)(ap) + 8))"] ["cx$va_f3(ap,pl)" "((void *)((char *)(ap) + 16))"]]})
 
 (defn- atomic-int
   "The integer type of a float's or a double's bits (i32, i64), whose _n builtins the lowering writes for an atomic of that type
@@ -1296,14 +1258,14 @@
                 (packed-vector? (first v))
                 (let [n (packed-bytes (first v)) bt (bits-type (* 8 (long n)))]
                   [(list '__builtin_memcpy (typed-value pv) (list 'addr (list 'compound-lit bt (value-bits (first v) (typed-value v)))) n)])
-                ;; ci (small-tails, 2026-11-21): an x86_fp80's store writes the IR's store size, 10 bytes: ci's long double's 8
-                ;; (binary64, CS35) and two zero bytes, so two stores of one value are equal byte for byte as in the IR (a memcmp
-                ;; of the 10 bytes, gcc's torture ieee/copysign2 at -O2), where they left two bytes of the slot as they were
-                (and *ci* (= (first v) 'x86_fp80))
-                [(list 'set! (list 'deref (list 'conv (list '* ct) (typed-value pv))) (typed-value v))
-                 (list 'set! (list 'deref (list 'conv (list '* (if (:volatile o) '(volatile unsigned-short) 'unsigned-short))
-                                                (list '+ (list 'conv '(* char) (typed-value pv)) 8)))
-                       (int-lit 0 16))]
+                ;; ci (small-tails, 2026-11-21; queue 671): an x86_fp80's store writes the IR's store size, 10 bytes. Since queue
+                ;; 522 ci's long double is x87's extended in memory (crt's q80: the significand at 0, the sign and exponent at 8),
+                ;; so the 10 bytes are the IR's own encoding; ci's long double store writes 16 (the slot's 6 padding bytes zero),
+                ;; which would overrun a packed neighbour; a volatile store stays the plain store. (Until 671: the value stored,
+                ;; then two zero bytes at 8, written for CS35's binary64 long double; on q80 they cleared the sign and exponent of
+                ;; every stored x86_fp80.)
+                (and *ci* (= (first v) 'x86_fp80) (not (:volatile o)))
+                [(list '__builtin_memcpy (typed-value pv) (list 'addr (list 'compound-lit ct0 (typed-value v))) 10)]
                 :else
                 [(list 'set! (list 'deref (list 'conv (list '* ct) (typed-value pv))) (typed-value v))]))
       getelementptr (let [[st base & idxs] args
@@ -1312,13 +1274,11 @@
                         (swap! *fn* update :va-lists conj res))
                       (if-let [k (and (not *ci*) (va-field st is))]
                         ;; a field of x86-64's va_list (clang's inline va_arg at -O0): by the macro cx$va_fK, the field's address
-                        ;; under gcc, ci's own va_list in ci (cppi-deferred; LLVM.md §11). Not under *ci* (llvmi, LL6), whose
-                        ;; va_start fills the IR's SysV va_list itself (gp_offset 48, fp_offset 176, overflow_arg_area ci's
-                        ;; pointer), so the fields are plain memory there
+                        ;; (cppi-deferred; LLVM.md §11), under gcc and ci alike since after-tag 276 (ci's va_list is x86-64's).
+                        ;; Not under *ci* (llvmi, LL6), whose fields are plain memory
                         (let [b (typed-value base)
-                              ;; where ci's va_list (one pointer) is: the va_list's own storage when the base is the va_list the
-                              ;; function allocated, else the place the base was loaded from (a va_list parameter is ci's pointer
-                              ;; itself, kept in the parameter's alloca by clang's -O0 code)
+                              ;; the macros' second operand, which the field addresses no longer read (ci's va_list was one
+                              ;; pointer until after-tag 276: the va_list's own storage, else the place the base was loaded from)
                               place (cond (contains? (:va-lists @*fn*) b) b
                                           (get-in @*fn* [:ptr-loads b]) (get-in @*fn* [:ptr-loads b])
                                           :else b)]
@@ -1759,8 +1719,8 @@
                           [init opts] (if (and (seq more) (not (keyword? (first more)))) [(first more) (rest more)] [nil more])
                           o (apply hash-map opts)
                           info (get globals s)
-                          ;; ci (small-tails): an x86_fp80 global in its slot union, the IR's 16 bytes, as a member's (ci's long double
-                          ;; takes 8, and a store writes the IR's 10: the store above)
+                          ;; ci (small-tails): an x86_fp80 global in its slot union, the IR's 16 bytes, as a member's (CS35's long double
+                          ;; took 8; since queue 522 ci's takes 16 as the IR's, and a store writes the IR's 10: the store above)
                           f80g (and *ci* (= t 'x86_fp80))
                           ct (if f80g (slot-union t) (ctype t))
                           nat (if (:align o) (try (second (size-align t)) (catch Exception _ 1)) 1)

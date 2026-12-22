@@ -42,24 +42,33 @@ shim_key() {
 }
 
 # shim_build: the driver built when its key changed ($JSI_SHIM_EXE: that executable instead); prints nothing
+# one build at a time under .tmp/jsi/shim/shim.lock, the key read again once the lock is ours (queue 723: two unlocked builds, each
+# beginning with rm -rf .tmp/jsi/shim/print, failed each other's, as rv64i's in GG5's fourth clean run)
+shim_current() { [ -x "$shim_dir/shim" ] && [ -d "$shim_dir/print/mod" ] && [ "$(cat "$shim_dir/key" 2>/dev/null)" = "$1" ]; }
 shim_build() {
   [ -z "${JSI_SHIM_EXE:-}" ] || return 0
-  local key goroot out=$shim_dir/print src=$shim_dir/print-root exe=$shim_dir/shim
+  local key; key=$(shim_key)
+  shim_current "$key" && return 0
+  mkdir -p "$shim_dir"
+  ( flock 9
+    shim_current "$key" && exit 0
+    rm -f "$shim_dir/key"
+    shim_build_locked && echo "$key" > "$shim_dir/key" ) 9> "$shim_dir/shim.lock"
+}
+shim_build_locked() {
+  local goroot out=$shim_dir/print src=$shim_dir/print-root exe=$shim_dir/shim
   goroot=$(jscorp_goroot)
-  key=$(shim_key)
-  if [ -x "$exe" ] && [ "$(cat "$shim_dir/key" 2>/dev/null)" = "$key" ]; then return 0; fi
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace/jsi"
   ln -s "$root/go/arbace/js.ae" "$root/go/arbace/wai.ae" "$root/go/arbace/wai" "$src/go/arbace/"
   cp -rs "$root/go/arbace/js" "$src/go/arbace/"
   rm -rf "$src/go/arbace/js/bun" "$src/go/arbace/js/bun.ae"
   rm -rf "$src/go/arbace/js/whatwg" "$src/go/arbace/js/whatwg.ae"
   ln -s "$root/go/arbace/jsi/shim.ae" "$root/go/arbace/jsi/shim" "$src/go/arbace/jsi/"
-  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${JSI_SHIM_GOCACHE:-$shim_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
-     "$goroot/bin/go" build -p 2 -trimpath -o "$exe.new" ./jsi/shim/)
+     "$goroot/bin/go" build -p 2 -trimpath -o "$exe.new" ./jsi/shim/) &&
   mv -f "$exe.new" "$exe"
-  echo "$key" > "$shim_dir/key"
 }
 
 # the programs: built for js/wasm by TamaGo's go, cached by their sources' and Go's hash
@@ -122,19 +131,29 @@ shim_run() {
 
 shim_clean() { head -1 "$1" | cut -c1-160 | tr '\t"\\' '  /'; }
 
-# shim_own NAME [WANT-NAME [EXTRA...]]: a program's run through wasm_exec_node.js, judged against its statement (WANT-NAME:
-# another program's, for the controls; EXTRA: more of the driver's options); a row
-shim_own() {
-  local n=$1 wd=$root/test/wasm/js/${2:-$1} exe o opts=() a st want pre=() post=()
-  shift; [ $# -gt 0 ] && shift
-  exe=$(shim_build_own "$n") || { printf 'js/%s\tfail\t%s\n' "$n" "$exe"; return; }
-  o=$work/runs/$n${1:+-ctl}; rm -rf "$o"; mkdir -p "$o/scratch"
+# shim_own_run NAME OUTDIR [EXTRA...]: a program built and run through wasm_exec_node.js with its args file's options and
+# arguments (EXTRA: more of the driver's options); 1 and the build's message on stdout when it does not build (also called by
+# bin/lib/core/js-hosts for the core's twin)
+shim_own_run() {
+  local n=$1 o=$2 exe a opts=() pre=() post=()
+  shift 2
+  exe=$(shim_build_own "$n") || { echo "$exe"; return 1; }
+  rm -rf "$o"; mkdir -p "$o/scratch"
   if [ -f "$root/test/wasm/js/$n/args" ]; then
     for a in $(cat "$root/test/wasm/js/$n/args"); do opts+=("${a//SCRATCH/$o/scratch}"); done
   fi
   while [ ${#opts[@]} -gt 0 ] && [ "${opts[0]#--}" != "${opts[0]}" ]; do pre+=("${opts[0]}" "${opts[1]}"); opts=("${opts[@]:2}"); done
   post=(${opts[@]+"${opts[@]}"})
   shim_run "$o" node ${pre[@]+"${pre[@]}"} "$@" "$goroot/lib/wasm/wasm_exec_node.js" "$exe" ${post[@]+"${post[@]}"}
+}
+
+# shim_own NAME [WANT-NAME [EXTRA...]]: a program's run through wasm_exec_node.js, judged against its statement (WANT-NAME:
+# another program's, for the controls; EXTRA: more of the driver's options); a row
+shim_own() {
+  local n=$1 wd=$root/test/wasm/js/${2:-$1} o st want msg
+  shift; [ $# -gt 0 ] && shift
+  o=$work/runs/$n${1:+-ctl}
+  msg=$(shim_own_run "$n" "$o" "$@") || { printf 'js/%s\tfail\t%s\n' "$n" "$msg"; return; }
   st=$(cat "$o/status")
   want=0; [ -f "$wd/want.status" ] && want=$(cat "$wd/want.status")
   if [ "$st" != "$want" ]; then

@@ -740,7 +740,12 @@ data, `:java`:
   (`--jdk-extra-build`, `CLOJURE_TESTS_GO_EXTRA`); the test build, `bin/arbace-go` and `bin/lib` unchanged, so `gate_key` too.
   Since queue 349 (the user's D343-1 (a), D343-2 (a), 2026-11-18) j2g takes javac's tool world's edge beside the shipped one
   (`--edge jdk/edge.edn --edge jdk/javac/edge.edn`: the classes the 246 name outside themselves, which j2g otherwise refuses the
-  classes naming, JCS69 (b)), and `--aot` compiles the suite on the extended test executable when one of those namespaces is
+  classes naming, JCS69 (b)); since GG5's third clean run (2026-12-16) also `--outside-classes PLATFORM/java.xml` (A8b; PLATFORM
+  `bin/repr-java platform-dir`): javac's tool world holds java.xml's static closure as forms since JT2-7 (a), so its edge no
+  longer answers the 52 classes the set names outside itself (XML11EntityScanner, XML11Char, PrimeNumberSequenceGenerator, the
+  schema validator's, ...), which j2g then refused, 55 classes, XMLDocumentScannerImpl's stand-in breaking the Go build; declared
+  from the platform's java.xml class files alone (not `:outside [:platform]`, which declares every module and completes
+  java.base's world classes, A8c), a use of one throws when reached, as the edge's cut call did; and `--aot` compiles the suite on the extended test executable when one of those namespaces is
   compiled (reflect's `javax.xml.stream` does not resolve on the test build); `bin/clojure-tests --jdk-extra-plan [--essential |
   --list FILE]` prints that selection without reading or building.
 - **Reflective roots by rule** (`:roots-by`, 2026-12-03, A28 of the Ghidra demo's G4 plan; doc/go/JRT-NOTES.md, "As built: G4's A28"): `:java`'s

@@ -29,9 +29,9 @@ every external pinned, the bootstrap a fixpoint, the journal and the clean run (
 ## Where the history is
 
 - This repository began with no history: its root commit is the tree of arbace-2026's tag `arbace-2026-final`
-  (https://github.com/arbace/arbace-2026), byte for byte, and its second commit is the trim (doc/JOURNAL.md, the cut's entry;
-  doc/GREAT-GREAT-SURVEY.md). arbace-2026 keeps the whole history, the frozen branches `arbace-for-java-26` and
-  `arbace-for-golang`, and every tag before the cut.
+  (https://github.com/arbace/arbace-2026), byte for byte, and its second commit is the trim (the cut's entry in doc/JOURNAL.md
+  at the tag `arbace-reaps-18-crops-v1`; doc/GREAT-GREAT-SURVEY.md). arbace-2026 keeps the whole history, the frozen branches
+  `arbace-for-java-26` and `arbace-for-golang`, and every tag before the cut.
 - A commit SHA cited in a kept document, record or comment names an arbace-2026 commit: read it at
   github.com/arbace/arbace-2026/commit/SHA or with `bin/arbace-2026 show SHA:PATH`. A cited path this tree lacks is listed in
   doc/ARBACE-2026.md.

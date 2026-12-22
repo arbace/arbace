@@ -166,6 +166,8 @@ each new crop brought its own machine, and only MLIR came in the kernel's shape.
   - ownership as distinct from compile-time garbage collection.
 - **The inputs of 2026-12-13 and 2026-12-14**, also at the end: values immutable and places explicit; the program as a graph, from
   go-whim's measurements.
+- **D1-D4 since** (the user, 2026-12-15 and 2026-12-17; "Decided" below): CRS3-CRS15, CRS17-CRS21 and CRS23 ruled, the paragraph
+  below kept as written.
 - **CRS3-CRS24 stay open.** The user's sequence: the milestone first (the eighteen crops at 100%, tagged), then the fresh
   repository's refocus on the common representation (doc/AGENDA.md, "after the milestone"). The own native-ISA back end (the long
   term) comes after that.
@@ -374,6 +376,8 @@ On Go the implementation choices are few and known (CRS7): an explicit heap stac
 goroutine per fiber (oi: one-shot, cheap enough), Go's runtime coroutines (`runtime/coro.go`'s `newcoro`/`coroswitch`, which
 `iter.Pull` uses: one-shot; Arbace already patches Go's runtime in `overlay/go/runtime`), or a CPS or state-machine transform
 in the compiler (Python's and Scheme's AOT, rustc's async).
+*Corrected (D4's brief, 2026-12-17):* `iter.Pull` reaches the runtime's coroutines without a patch; jsi runs its generators and
+async bodies on it (go/arbace/js/rt/coro.ae). CRS7's note.
 
 ### 2.3 Memory
 
@@ -474,6 +478,7 @@ operations with an explicit strictness and rounding mode.
 code points to one representation at every call would change their complexity (indexing) and their identity. At a boundary
 between crops, one interface type (a sequence of Unicode scalar values, as the component model's `string`, §3.4) with explicit
 transcoding (CRS10).
+*Corrected (D4's brief, 2026-12-17):* the interface type is WTF-8, with bytes beside it, not scalar values (CRS10's note).
 
 ### 2.9 Concurrency and memory models
 
@@ -489,6 +494,8 @@ transcoding (CRS10).
 **The core needs** threads as goroutines, atomics with C11's orderings as operations (LLVM's and MLIR's), and a per-crop lock as a
 library choice (a crop that needs a GIL takes one). A data race keeps its source language's meaning only as far as Go's memory
 model allows; that is a recorded divergence class already (J2G-SPEC V7), and stays one.
+*Corrected (D4's brief, 2026-12-17):* the C11 row's "how today" leaves out that crt runs C's threads one at a time on a
+deterministic baton (go/arbace/crt/sched.ae); CRS11's note.
 
 ### 2.10 Undefined behaviour
 
@@ -764,6 +771,10 @@ by step (§0). §6 orders them.
   - *Recommended: (a) as the rule, (b)'s pinned byte arrays as the zero-copy case for bytes.* A Go pointer stored only in a
     flat slab is invisible to Go's collector (the slab is bytes), so the object can be freed under the flat code; a handle table
     is a root. hsi's identity words are handles in all but name.
+  - *Corrected (D4's brief, 2026-12-17):* hsi's identity words are handles that are never released: each object gets "an address
+    of an unmapped region, one per object, kept for the run" (go/arbace/hs/cprog.ae, about lines 351-377), so they are handles
+    in all but name and release. D4 ruled (a) with two kinds of handle, `own` (freed explicitly) and `borrow` (released when the
+    call returns, as pyi's C API proxies already are).
 
 ### 4.3 Semantics in the core
 
@@ -778,6 +789,11 @@ by step (§0). §6 orders them.
   - *Recommended: (b).* oi's goroutine per fiber already runs OCaml's effects; pyi's AOT already compiles generators to state
     machines; si already captures multi-shot continuations in heap frames. (c) would slow every call of every crop and break
     calls into Go.
+  - *Corrected (D4's brief, 2026-12-17):* no runtime patch is needed for Go's coroutines. jsi already runs every generator and
+    async body on `iter.Pull`, the public API over `newcoro` and `coroswitch`, with release by `runtime.AddCleanup` and a stop at
+    safe points (go/arbace/js/rt/coro.ae). D4 ruled (b) with one-shot compiled on `iter.Pull`, a `:control` mark on the
+    operations' definitions, and the shots an attribute of `dc/capture`; only Scheme and Haskell are multi-shot (the inventory's
+    report counted OCaml's and C++'s captures as multi-shot until its axes were corrected the same day: doc/core/INVENTORY.md).
 - **CRS8 Types in the core.**
   - (a) Untyped, as Clojure: types only as hints.
   - (b) **Representation types checked** (what the compiler needs: widths, floats, pointers, references, handles, layouts,
@@ -802,11 +818,21 @@ by step (§0). §6 orders them.
     `string-encoding`).
   - *Recommended: (b).* (a) changes Java's and Python's indexing complexity and identity, which their conformance records would
     see.
+  - *Corrected (D4's brief, 2026-12-17):* Unicode scalar values cannot be the interface type. `jdk/forms` hold lone surrogates
+    (`EUC_TWMapping.ae`, `GB18030.ae`), which is why CR6's string table is WTF-8 (doc/core/SPEC.md §16.4); pyi keeps Python's
+    strings as WTF-8 (§2.8); and Go's strings are unvalidated bytes. D4 ruled (b) with the boundary's string type WTF-8, a
+    separate bytes type, and a defined trap when a crop that requires scalar values (Rust's `&str`) receives a lone surrogate.
 - **CRS11 Concurrency and memory models.**
   - (a) **Threads as goroutines, atomics with C11's orderings as core ops, a per-crop global lock as a library choice**; a data
     race keeps its language's meaning only as far as Go's memory model allows (a recorded class, J2G-SPEC V7).
   - (b) One global lock for the whole core.
   - *Recommended: (a).* It is what the crops do today (§2.9); (b) would serialise Go's and Java's threads.
+  - *Corrected (D4's brief, 2026-12-17):* this and §2.9 leave out crt's baton. crt runs every C thread as a goroutine, but one
+    at a time, the baton passed at waits and preemption points in a fixed round-robin so that a run is deterministic, musl's
+    atomics plain loads and stores (go/arbace/crt/sched.ae); that covers C, C++, Rust and LLVM IR on ci, and the C records depend
+    on it. pyi (the GIL), oi (its lock) and wai (one thread) serialise too; only goi and jrt (Go, Java, Clojure) and hsi with
+    `-N` above 1 run in parallel, so the argument against (b) holds for those alone. D4 ruled (a) with boundary operations that
+    declare the locks they hold and release (oicapi's rule made general), and a place shared by two crops under Go's model.
 - **CRS12 Laziness.** (a) A `thunk`/`force` pair with update and blackholing in the managed dialect, STG's case and let as
   ordinary core ops (hsi's machine as its model); (b) Haskell kept on its own machine. *Recommended: (a)*, late in the order
   (CRS23): STG is already small (about 36 heads) and explicit, so the dialect is a translation of hsi's machine, not a design.
@@ -1063,6 +1089,33 @@ protection), the STG paper and Leroy's memory-model paper (unreadable PDFs), the
     `gofmt` and `vet`).
   - **K2's timing** (doc/core/PLAN.md §5): the structured flat dialect is raised right after CR2 (CR4a), and c2r is written over
     it as core passes from its first line, beside CR3; nothing of c2r is written over C forms to be ported later.
+
+## Decided (the user, 2026-12-17)
+
+- **D3, before CR6 and CR10, every recommendation taken:**
+  - **CRS20 (b):** an own binary encoding after MLIR's bytecode (a string and symbol table, varints, back-references for shared
+    subtrees, per-unit sections decoded lazily, a version per dialect); the text stays canonical, text ↔ binary byte for byte.
+  - **CRS21 (b) now, then (c):** a content key per unit at every stage, whole-program analyses replaced by per-unit summaries;
+    structural sharing in memory (interned, hash-consed) after. Stable ids the identity, hashes the keys only (go-whim).
+  - **CRS19 (c):** readers and printers as separately compiled crop programs speaking encoded forms over a pipe; (a) kept for
+    development, (b) for the core and its evaluator, (d) research after the own back end. It is CR10.
+- **D4, before CR7-CR9, every recommendation of its decision brief taken** (written from this survey, doc/core/INVENTORY.md and
+  what CR1-CR6 built; kept in the queue as reports/d4/d4-brief-1217.md). Where the brief corrected this survey, a dated note under
+  the question says so:
+  - **CRS7 (b):** delimited control the core's one control primitive, plus a `:control` mark on the operations' definitions
+    (terminator, may unwind, may suspend, may capture) and one-shot or multi-shot an attribute of `dc/capture`; one-shot compiled
+    on Go's public `iter.Pull` (as go/arbace/js/rt/coro.ae), no runtime patch.
+  - **CRS12 (a), split:** `lazy/thunk` and `lazy/force` defined now (a thunk a write-once place) for CR7 and CR9; blackholing and
+    STG's update frames at CR11.
+  - **CRS11 (a):** Go's memory model, plus boundary operations declaring the locks they hold and release (oicapi's rule made
+    general), and a place shared by two crops under Go's model, any difference a recorded class.
+  - **CRS4 (b):** interface types at boundaries, values CR6's encoding carries, so CR8's boundary and CR10's pipe share one
+    vocabulary.
+  - **CRS5 (b):** adapters generated per signature, keyed by the declaration's unit.
+  - **CRS10 (b):** each side's encoding explicit; the boundary's string type WTF-8 with a separate bytes type; a defined trap when
+    a crop that requires scalar values receives a lone surrogate.
+  - **CRS6 (a):** handles in a boundary table, of two kinds, `own` (freed explicitly) and `borrow` (released when the call
+    returns); pinned byte arrays the zero-copy case.
 
 ## Futamura's lessons for the core (the user's request, 2026-12-12)
 

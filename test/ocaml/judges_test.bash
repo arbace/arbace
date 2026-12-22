@@ -30,7 +30,7 @@ judge_aot() { "$exe" "$root/test/ocaml/o2j_check.ae" "$@" 2>&1; }
 expect() { # NAME WANT-STATUS WANT-LINE-REGEX OUTPUT STATUS
   local name=$1 ws=$2 re=$3 out=$4 st=$5
   cases=$((cases + 1))
-  if [ "$st" = "$ws" ] && echo "$out" | grep -Eq "$re"; then echo "ok   $name"; else echo "FAIL $name: exit $st (want $ws), want /$re/"; echo "$out" | head -5; bad=1; fi
+  if [ "$st" = "$ws" ] && grep -Eq "$re" <<< "$out"; then echo "ok   $name"; else echo "FAIL $name: exit $st (want $ws), want /$re/"; echo "$out" | head -5; bad=1; fi
 }
 
 # finding 4: "d" is recorded and no longer in the corpus
@@ -103,7 +103,7 @@ rm -f "$W/cpu.log"
 T=check-native.tsv; [ "${OI_CHECK_DEFAULT:-native}" = ocdump ] && T=check.tsv
 out=$(cd "$root" && OI_TIMEOUT=1 ARBACE_CPU_LOG=$W/cpu.log bin/oi check --only 'misc/taku' 2>&1; cut -f2,6 .tmp/oi/$T; cut -f1 "$W/cpu.log")
 expect "oi: a program over the CPU limit is a timeout row" 0 '124.timeout 1s' "$out" $?
-echo "$out" | grep -Eq '^(137|152)$' || { echo "FAIL oi: the program did not run under limited_cpu (no line in ARBACE_CPU_LOG)"; bad=1; }
+grep -Eq '^(137|152)$' <<< "$out" || { echo "FAIL oi: the program did not run under limited_cpu (no line in ARBACE_CPU_LOG)"; bad=1; }
 
 # OC181 (a): the expect action runs the host's toolchain (testsuite/tools/expect.ml on the ocaml toplevel): its cases are the oracle
 # tier's (bin/oi judges-test --oracle); OI_JUDGES_NO_HOST (judges-test --fixtures) leaves them out, counted as run
@@ -178,7 +178,13 @@ out=$(cd "$root" && OI_PINS_ATTESTED=$W/pins.tampered bin/oi pins 2>&1); expect 
 out=$(cd "$root" && OI_PINS_ATTESTED=$W/pins.stale bin/oi pins 2>&1); expect "pins: an attested row with no pin is stale" 1 '^STALE aot gone/program' "$out" $?
 out=$(cd "$root" && OI_PINS_ATTESTED=$W/pins.tampered bin/oi divergences 2>&1); expect "pins: bin/oi divergences runs the pins' check" 1 '^PIN ' "$out" $?
 out=$(cd "$root" && OI_PINS_ATTESTED=$W/pins.tampered bin/oi suite divergences 2>&1); expect "pins: bin/oi suite divergences runs it too" 1 '^PIN ' "$out" $?
-head -1 "$root/test/ocaml/pins-attested.tsv" | grep -q '^# attested .*oi-program=[0-9a-f]\{12\}.*aot-suite=[0-9a-f]\{12\}' || { echo "FAIL pins-attested.tsv has no header with the commit and the runs' keys"; bad=1; }
+# (the header names the keys of the runs --attest read, those of the current key that were present, so a level's key only where the file has that
+# level's rows: no oi pin since queue 476, 2026-11-20, so bbc2af518's header names aot-program and aot-suite alone)
+h=$(head -1 "$root/test/ocaml/pins-attested.tsv")
+case $h in '# attested '*', keys of the runs: '*) ;; *) echo "FAIL pins-attested.tsv has no header with the commit and the runs' keys"; bad=1 ;; esac
+for lv in $(awk -F'\t' '$0 !~ /^#/ { print $1 }' "$root/test/ocaml/pins-attested.tsv" | sort -u); do
+  grep -q " $lv-\(program\|suite\)=[0-9a-f]\{12\}" <<< "$h" || { echo "FAIL pins-attested.tsv's header names no key of a $lv run, and the file has $lv rows"; bad=1; }
+done
 # --attest takes only rows of a run whose key file is the current key (re-review 072's finding 1: the runs are fabricated here, in $W, with a fake current
 # key: the case reads nothing of .tmp, so a fresh checkout runs it): current runs are attested and equal the committed rows, a stale one is skipped,
 # said, and refused with no file written
@@ -200,7 +206,7 @@ out=$(cd "$root" && OI_PINS_RUNS=$R OI_PINS_FAKE_KEY=fake1 OI_PINS_ATTESTED=$W/p
 expect "pins: a header key that is not the current run's is noted" 0 'note: the attested rows of the oi program run come from key bbbbbbbbbbbb, the current key is fake1' "$out" $st
 out=$(cd "$root" && OI_PINS_RUNS=$W/no-runs OI_PINS_FAKE_KEY=fake1 OI_PINS_ATTESTED=$W/pins.oldkey bin/oi pins 2>&1); st=$?
 expect "pins: with no run present nothing is compared" 0 "^oi: pins: $(grep -vc '^#' "$root/test/ocaml/pins-attested.tsv") pins, each attested" "$out" $st
-if echo "$out" | grep -q 'note:'; then echo "FAIL pins: a note with no run present"; bad=1; fi
+if grep -q 'note:' <<< "$out"; then echo "FAIL pins: a note with no run present"; bad=1; fi
 
 # the user, 2026-11-14, round 33 (night 13's lazy/lazy7): the boundary the other way. A program listed in oi-slow.edn and recorded passing
 # that the CPU limit stops ("slow") is no change; the controls: the same timeout of a program not listed changes, and a listed program
@@ -212,7 +218,7 @@ printf 'a\t0\th\t1\t1.0\t\nb\t124\tx\t0\t120\ttimeout 120s\nc\t0\th\t1\t1.0\t\n'
 printf '["b"]\n' > "$s/oi-slow.edn"
 out=$(judge_oi judge "$s/check.tsv" "$s/corpus.tsv" "$s/refs.edn" "$s/oi-results.edn" "$s/classes.edn"); st=$?
 expect "oi: a listed slow program recorded passing that the limit stops is no change" 0 'oi: 2 pass, 0 failing' "$out" $st
-if echo "$out" | grep -q '^CHANGED b'; then echo "FAIL oi: the listed slow program at the boundary was reported CHANGED"; bad=1; fi
+if grep -q '^CHANGED b' <<< "$out"; then echo "FAIL oi: the listed slow program at the boundary was reported CHANGED"; bad=1; fi
 printf '[]\n' > "$s/oi-slow.edn"
 out=$(judge_oi judge "$s/check.tsv" "$s/corpus.tsv" "$s/refs.edn" "$s/oi-results.edn" "$s/classes.edn"); st=$?
 expect "oi: control: the same timeout of a program not listed is failing" 1 'FAILING b: fail timeout 120s' "$out" $st

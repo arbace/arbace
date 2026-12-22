@@ -1,0 +1,1499 @@
+(ns arbace.kernel.enc
+  "CR6's binary encoding of forms (doc/core/SPEC.md §16; doc/core/PLAN.md §5, CR6; the user's D3, CRS20 (b), and the rulings
+  CR6-D1 to CR6-D13 of 2026-12-17): the container of an `.aeb` file after MLIR's bytecode, its units self-contained and keyed.
+
+  - varints (§16.3): MLIR's PrefixVarInt (BytecodeReader.cpp's parseVarInt and BytecodeWriter.cpp's emitVarInt at
+    llvmorg-23.1.5, as arbace.repr.mlir.bytecode-io ports them); signed values zig-zagged;
+  - the string table (§16.4): one a unit (D2 (b)), WTF-8;
+  - the values (§16.5): one tag byte and the value's fields, one grammar for every dialect (D5 (a)); maps and sets in the
+    kernel printer's order, a member out of order refused; tag 17 a back-reference to an earlier subtree of the unit of 4 bytes
+    or more (D3 (a)), tag 18 a value positioned by the unit's positions section (D4 (b));
+  - the file (§16.2): the magic AE 0xEF B, the container's version, the dialects section with each dialect's version (D6 (a),
+    test/core/dialects.edn), the index (each unit's name, flags, base line, offset, length, by-name key and content key: D10 (a),
+    SHA-256, D9 (a)) closed by its digest, the units section; a unit's section its strings, dialects, positions, header, forms
+    and layer (D1 (a): what the forms cannot say of the text, so that the text is printed back byte for byte);
+  - the unit is a top-level form per dialect (D7 (a)): a kernel unit (a `(core/unit H)` header and its forms) in a .core file,
+    a top-level form in a crop's forms file.
+
+  -main check ROOT          the samples and the edges, the dialects' versions against their definitions, the tables' entries
+                            against the keys their headers document (SPEC.md §7), and the negative controls (each refused
+                            with its own message, and not refused with its check stubbed); exit 1 on a failure
+  -main roundtrip FILE...   each file (or @LIST, a file of paths): text -> bytes -> forms the reader's, bytes -> text the
+                            text byte for byte, forms -> bytes the same bytes; a line of sizes and times; exit 1 on a failure
+  -main encode FILE OUT     the file's .aeb
+  -main print FILE.aeb      the text, byte for byte the encoded file's
+  -main verify FILE.aeb...  each decoded (every key and the digest checked) and encoded again to the same bytes
+  -main index FILE.aeb      the index: one line a unit (its name, base line, length, by-name key, content key)
+  -main dialects ROOT       the dialects' versions against their definitions (test/core/dialects.edn), and the tables' entries"
+  (:require [arbace.kernel :as k]
+            [arbace.string :as str])
+  (:import (java.util ArrayList HashMap IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the varints (§16.3)
+
+(defn emit-byte! [^java.io.ByteArrayOutputStream e ^long b] (.write e (int (bit-and b 0xff))))
+
+(defn emit-varint!
+  "An unsigned value as a PrefixVarInt: 1 byte below 2^7, n bytes below 2^(7n) for n up to 8, else 9 bytes."
+  [^java.io.ByteArrayOutputStream e ^long v]
+  (if (zero? (unsigned-bit-shift-right v 7))
+    (emit-byte! e (bit-or (bit-shift-left v 1) 1))
+    (let [n (loop [n 2 it (unsigned-bit-shift-right v 14)]
+              (cond (> n 8) 0
+                    (zero? it) n
+                    :else (recur (inc n) (unsigned-bit-shift-right it 7))))]
+      (if (zero? n)
+        (do (emit-byte! e 0) (dotimes [i 8] (emit-byte! e (unsigned-bit-shift-right v (* 8 i)))))
+        (let [w (bit-shift-left (bit-or (bit-shift-left v 1) 1) (dec n))]
+          (dotimes [i n] (emit-byte! e (unsigned-bit-shift-right w (* 8 i)))))))))
+
+(defn emit-signed! [e ^long v] (emit-varint! e (bit-xor (bit-shift-left v 1) (bit-shift-right v 63))))
+
+(defn- fail! [^String msg ^long at] (throw (ex-info (str "enc: " msg " at byte " at) {:at at})))
+
+(defn- byte! ^long [^bytes b ^longs pos ^long end]
+  (let [p (aget pos 0)]
+    (when (>= p end) (fail! "unexpected end of the data" p))
+    (aset pos 0 (inc p))
+    (bit-and 0xff (long (aget b p)))))
+
+(defn- le! ^long [^bytes b ^longs pos ^long end ^long n]
+  (let [p (aget pos 0)]
+    (when (> (+ p n) end) (fail! "unexpected end of the data" p))
+    (aset pos 0 (+ p n))
+    (loop [i 0 v 0]
+      (if (= i n) v (recur (inc i) (bit-or v (bit-shift-left (bit-and 0xff (long (aget b (+ p i)))) (* 8 i))))))))
+
+(defn read-varint!
+  "parseVarInt."
+  ^long [^bytes b ^longs pos ^long end]
+  (let [f (byte! b pos end)]
+    (cond (odd? f) (bit-shift-right f 1)
+          (zero? f) (le! b pos end 8)
+          :else (let [n (Long/numberOfTrailingZeros f)
+                      rest (le! b pos end n)]
+                  (unsigned-bit-shift-right (bit-or f (bit-shift-left rest 8)) (inc n))))))
+
+(defn read-signed! ^long [b pos end]
+  (let [u (read-varint! b pos end)] (bit-xor (unsigned-bit-shift-right u 1) (- (bit-and u 1)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the string table (§16.4)
+
+(defn new-table [] {:index (java.util.HashMap.) :texts (java.util.ArrayList.)})
+
+(defn text-index!
+  "A text's index in the table, given on first meeting."
+  ^long [{:keys [^java.util.HashMap index ^java.util.ArrayList texts]} ^String s]
+  (if-let [i (.get index s)]
+    (long i)
+    (let [i (.size texts)] (.put index s i) (.add texts s) i)))
+
+;; A Clojure string is UTF-16 and may hold an unpaired surrogate (jdk/forms' sun/nio/cs mappings do: "\ud800" in the text),
+;; which UTF-8 cannot carry (Java's encoder writes `?` for it). The table's texts are WTF-8: UTF-8, but an unpaired surrogate
+;; written as the three bytes UTF-8's form of its code unit would be; a pair is one four-byte code point, never two halves.
+
+(defn- unpaired? [^String s]
+  (let [n (.length s)]
+    (loop [i 0]
+      (if (>= i n) false
+          (let [c (.charAt s i)]
+            (cond (Character/isHighSurrogate c) (if (and (< (inc i) n) (Character/isLowSurrogate (.charAt s (inc i)))) (recur (+ i 2)) true)
+                  (Character/isLowSurrogate c) true
+                  :else (recur (inc i))))))))
+
+(defn text-bytes
+  "A text's WTF-8 bytes."
+  ^bytes [^String s]
+  (if-not (unpaired? s)
+    (.getBytes s "UTF-8")
+    (let [e (java.io.ByteArrayOutputStream.) n (.length s)]
+      (loop [i 0]
+        (when (< i n)
+          (let [c (.charAt s i)
+                pair (and (Character/isHighSurrogate c) (< (inc i) n) (Character/isLowSurrogate (.charAt s (inc i))))
+                cp (if pair (Character/toCodePoint c (.charAt s (inc i))) (long (int c)))]
+            (cond (< cp 0x80) (emit-byte! e cp)
+                  (< cp 0x800) (do (emit-byte! e (bit-or 0xc0 (bit-shift-right cp 6))) (emit-byte! e (bit-or 0x80 (bit-and cp 0x3f))))
+                  (< cp 0x10000) (do (emit-byte! e (bit-or 0xe0 (bit-shift-right cp 12))) (emit-byte! e (bit-or 0x80 (bit-and (bit-shift-right cp 6) 0x3f)))
+                                     (emit-byte! e (bit-or 0x80 (bit-and cp 0x3f))))
+                  :else (do (emit-byte! e (bit-or 0xf0 (bit-shift-right cp 18))) (emit-byte! e (bit-or 0x80 (bit-and (bit-shift-right cp 12) 0x3f)))
+                            (emit-byte! e (bit-or 0x80 (bit-and (bit-shift-right cp 6) 0x3f))) (emit-byte! e (bit-or 0x80 (bit-and cp 0x3f)))))
+            (recur (if pair (+ i 2) (inc i))))))
+      (.toByteArray e))))
+
+(defn text-of
+  "The text of WTF-8 bytes [p, p + l); refused when they are not WTF-8 as text-bytes writes it (a malformed sequence, a
+  surrogate pair written as two halves)."
+  ^String [^bytes b ^long p ^long l]
+  (let [end (+ p l)
+        bad #(fail! (str "a text that is not WTF-8: " %) p)
+        surrogate-at? (loop [i p] (cond (>= i (dec end)) false
+                                        (and (= 0xed (bit-and 0xff (long (aget b i)))) (>= (bit-and 0xff (long (aget b (inc i)))) 0xa0)) true
+                                        :else (recur (inc i))))]
+    (if-not surrogate-at?
+      (let [s (String. b (int p) (int l) "UTF-8")]
+        (when-not (java.util.Arrays/equals (.getBytes s "UTF-8") (java.util.Arrays/copyOfRange b (int p) (int end))) (bad "malformed UTF-8"))
+        s)
+      (let [sb (StringBuilder.)
+            at (fn [^long i] (when (>= i end) (bad "a sequence cut short")) (let [x (bit-and 0xff (long (aget b i)))] (when-not (= 0x80 (bit-and x 0xc0)) (bad "a continuation byte expected")) (bit-and x 0x3f)))]
+        (loop [i p]
+          (when (< i end)
+            (let [x (bit-and 0xff (long (aget b i)))
+                  [cp len] (cond (< x 0x80) [x 1]
+                                 (= 0xc0 (bit-and x 0xe0)) [(bit-or (bit-shift-left (bit-and x 0x1f) 6) (at (inc i))) 2]
+                                 (= 0xe0 (bit-and x 0xf0)) [(bit-or (bit-shift-left (bit-and x 0x0f) 12) (bit-shift-left (at (inc i)) 6) (at (+ i 2))) 3]
+                                 (= 0xf0 (bit-and x 0xf8)) [(bit-or (bit-shift-left (bit-and x 0x07) 18) (bit-shift-left (at (inc i)) 12)
+                                                                    (bit-shift-left (at (+ i 2)) 6) (at (+ i 3))) 4]
+                                 :else (bad "a lead byte expected"))]
+              (if (> (long cp) 0xffff)
+                (.appendCodePoint sb (int cp))
+                (let [c (char cp)]
+                  (when (and (Character/isLowSurrogate c) (pos? (.length sb)) (Character/isHighSurrogate (.charAt sb (dec (.length sb)))))
+                    (bad "a surrogate pair written as two halves"))
+                  (.append sb c)))
+              (recur (+ i (long len))))))
+        (let [s (.toString sb)]
+          (when-not (java.util.Arrays/equals (text-bytes s) (java.util.Arrays/copyOfRange b (int p) (int end))) (bad "not the canonical bytes"))
+          s)))))
+
+(defn emit-table! [^java.io.ByteArrayOutputStream e {:keys [^java.util.ArrayList texts]}]
+  (let [bs (mapv text-bytes texts)]
+    (emit-varint! e (count bs))
+    (doseq [^bytes x bs] (emit-varint! e (alength x)))
+    (doseq [^bytes x bs] (.write e x 0 (alength x)))))
+
+(defn read-table!
+  "The table's texts, a String array; refused when a length runs past the data."
+  ^objects [^bytes b ^longs pos ^long end]
+  (let [n (read-varint! b pos end)
+        _ (when (> n (- end (aget pos 0))) (fail! (str "a table of " n " texts in fewer bytes") (aget pos 0)))
+        lens (long-array n)]
+    (dotimes [i n] (aset lens i (read-varint! b pos end)))
+    (let [out (object-array n)]
+      (dotimes [i n]
+        (let [p (aget pos 0) l (aget lens i)]
+          (when (> (+ p l) end) (fail! (str "text " i " of " l " bytes runs past the data") p))
+          (aset out i (text-of b p l))
+          (aset pos 0 (+ p l))))
+      out)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the values (§16.5): one tag byte, then the fields
+
+(def ^:const t-nil 0) (def ^:const t-false 1) (def ^:const t-true 2) (def ^:const t-long 3) (def ^:const t-bigint 4)
+(def ^:const t-string 5) (def ^:const t-symbol 6) (def ^:const t-keyword 7) (def ^:const t-list 8) (def ^:const t-vector 9)
+(def ^:const t-map 10) (def ^:const t-set 11) (def ^:const t-meta 12) (def ^:const t-char 13) (def ^:const t-double 14)
+(def ^:const t-bigdec 15) (def ^:const t-ratio 16) (def ^:const t-int 19)
+
+(defn- ordered
+  "A map's entries or a set's members in the kernel printer's order (arbace.kernel/pr-data of each member, or key)."
+  [x]
+  (if (map? x)
+    (map (fn [[_ k v]] [k v]) (sort-by first (map (fn [[k v]] [(k/pr-data k) k v]) x)))
+    (map second (sort-by first (map (fn [m] [(k/pr-data m) m]) x)))))
+
+(defn- emit-name! [e t ^long tag x]
+  (emit-byte! e tag)
+  (emit-varint! e (if-let [n (namespace x)] (inc (text-index! t n)) 0))
+  (emit-varint! e (text-index! t (name x))))
+
+(defn emit-value!
+  "A value's encoding: its metadata first (t-meta, the map, then the value) when it has any."
+  [^java.io.ByteArrayOutputStream e t x]
+  (if-let [m (and (instance? arbace.lang.IMeta x) (seq (meta x)) (meta x))]
+    (do (emit-byte! e t-meta) (emit-value! e t m) (emit-value! e t (with-meta x nil)))
+    (cond
+      (nil? x) (emit-byte! e t-nil)
+      (false? x) (emit-byte! e t-false)
+      (true? x) (emit-byte! e t-true)
+      (instance? Long x) (do (emit-byte! e t-long) (emit-signed! e x))
+      (instance? Integer x) (do (emit-byte! e t-int) (emit-signed! e (long x)))
+      (integer? x) (let [^bytes mag (.toByteArray (biginteger x))]
+                     (emit-byte! e t-bigint) (emit-varint! e (alength mag)) (.write e mag 0 (alength mag)))
+      (string? x) (do (emit-byte! e t-string) (emit-varint! e (text-index! t x)))
+      (symbol? x) (emit-name! e t t-symbol x)
+      (keyword? x) (emit-name! e t t-keyword x)
+      (seq? x) (do (emit-byte! e t-list) (emit-varint! e (count x)) (doseq [y x] (emit-value! e t y)))
+      (vector? x) (do (emit-byte! e t-vector) (emit-varint! e (count x)) (doseq [y x] (emit-value! e t y)))
+      (map? x) (do (emit-byte! e t-map) (emit-varint! e (count x))
+                   (doseq [[kk v] (ordered x)] (emit-value! e t kk) (emit-value! e t v)))
+      (set? x) (do (emit-byte! e t-set) (emit-varint! e (count x)) (doseq [y (ordered x)] (emit-value! e t y)))
+      (char? x) (do (emit-byte! e t-char) (emit-varint! e (long (int (char x)))))
+      (instance? Double x) (do (emit-byte! e t-double)
+                               (let [v (Double/doubleToRawLongBits (double x))] (dotimes [i 8] (emit-byte! e (unsigned-bit-shift-right v (* 8 i))))))
+      (decimal? x) (let [^java.math.BigDecimal d x ^bytes mag (.toByteArray (.unscaledValue d))]
+                     (emit-byte! e t-bigdec) (emit-signed! e (.scale d)) (emit-varint! e (alength mag)) (.write e mag 0 (alength mag)))
+      (ratio? x) (let [^bytes n (.toByteArray (biginteger (numerator x))) ^bytes d (.toByteArray (biginteger (denominator x)))]
+                   (emit-byte! e t-ratio) (emit-varint! e (alength n)) (.write e n 0 (alength n))
+                   (emit-varint! e (alength d)) (.write e d 0 (alength d)))
+      :else (throw (ex-info (str "enc: no encoding for a " (class x)) {:value x})))))
+
+(defn- text-at ^String [^objects texts ^long i ^long at]
+  (when (or (neg? i) (>= i (alength texts))) (fail! (str "string index " i " past the table's " (alength texts)) at))
+  (aget texts i))
+
+(defn- count! ^long [b ^longs pos ^long end]
+  (let [at (aget pos 0) n (read-varint! b pos end)]
+    ;; every member takes a byte at least: a count above the bytes left is refused before anything is allocated
+    (when (> n (- end (aget pos 0))) (fail! (str "a count of " n " past the data") at))
+    n))
+
+(defn read-value!
+  "The value at pos."
+  [^bytes b ^longs pos ^long end ^objects texts]
+  (let [at (aget pos 0)
+        tag (byte! b pos end)
+        nm (fn [] (let [nsi (read-varint! b pos end) ni (read-varint! b pos end)]
+                    [(when (pos? nsi) (text-at texts (dec nsi) at)) (text-at texts ni at)]))]
+    (case (int tag)
+      0 nil
+      1 false
+      2 true
+      3 (read-signed! b pos end)
+      4 (let [n (count! b pos end) p (aget pos 0)]
+          (aset pos 0 (+ p n))
+          (bigint (java.math.BigInteger. (java.util.Arrays/copyOfRange b (int p) (int (+ p n))))))
+      5 (text-at texts (read-varint! b pos end) at)
+      6 (let [[n s] (nm)] (symbol n s))
+      7 (let [[n s] (nm)] (keyword n s))
+      8 (let [n (count! b pos end) v (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts)))))]
+          (if (zero? n) () (apply list v)))
+      9 (let [n (count! b pos end)] (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts))))))
+      10 (let [n (count! b pos end)]
+           (loop [i 0 acc (transient {})]
+             (if (= i n) (persistent! acc)
+                 (let [kk (read-value! b pos end texts) v (read-value! b pos end texts)] (recur (inc i) (assoc! acc kk v))))))
+      11 (let [n (count! b pos end)] (loop [i 0 acc (transient #{})] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts))))))
+      12 (let [m (read-value! b pos end texts) x (read-value! b pos end texts)]
+           (when-not (map? m) (fail! "metadata that is not a map" at))
+           (with-meta x m))
+      13 (char (read-varint! b pos end))
+      14 (Double/longBitsToDouble (le! b pos end 8))
+      15 (let [sc (read-signed! b pos end) n (count! b pos end) p (aget pos 0)]
+           (aset pos 0 (+ p n))
+           (java.math.BigDecimal. (java.math.BigInteger. (java.util.Arrays/copyOfRange b (int p) (int (+ p n)))) (int sc)))
+      16 (let [mag (fn [] (let [n (count! b pos end) p (aget pos 0)]
+                            (aset pos 0 (+ p n))
+                            (java.math.BigInteger. (java.util.Arrays/copyOfRange b (int p) (int (+ p n))))))
+               nn (mag) d (mag)]
+           (/ (bigint nn) (bigint d)))
+      19 (let [v (read-signed! b pos end)]
+           (when-not (= v (long (int v))) (fail! (str "an int out of range: " v) at))
+           (int v))
+      (fail! (str "unknown tag " tag) at))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one unit's body: the table, then the count of forms and the forms
+
+(defn encode
+  "Forms (a sequence) as bytes: the string table, the count of forms, each form."
+  ^bytes [forms]
+  (let [t (new-table) body (java.io.ByteArrayOutputStream.) out (java.io.ByteArrayOutputStream.)]
+    (emit-varint! body (count forms))
+    (doseq [x forms] (emit-value! body t x))
+    (emit-table! out t)
+    (.writeTo body out)
+    (.toByteArray out)))
+
+(defn decode
+  "The forms of encode's bytes, a vector; refused (an exception naming the byte) when they are not exactly that."
+  [^bytes b]
+  (let [end (alength b) pos (long-array 1)
+        texts (read-table! b pos end)
+        n (count! b pos end)
+        xs (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts)))))]
+    (when-not (= (aget pos 0) end) (fail! (str (- end (aget pos 0)) " trailing bytes") (aget pos 0)))
+    xs))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn- kind [x]
+  (cond (seq? x) :list (vector? x) :vector (map? x) :map (set? x) :set (symbol? x) :symbol (keyword? x) :keyword
+        (string? x) :string (instance? Long x) :long (instance? Integer x) :int (integer? x) :bigint (char? x) :char (instance? Double x) :double
+        (decimal? x) :bigdec (ratio? x) :ratio
+        (nil? x) :nil (true? x) :true (false? x) :false :else (class x)))
+
+(defn difference
+  "Where a and b differ (kind, value or metadata at any depth, a double by its bits): a path and a note, nil when the same."
+  ([a b] (difference a b []))
+  ([a b path]
+   (let [ka (kind a) kb (kind b)
+         ma (when (instance? arbace.lang.IMeta a) (meta a)) mb (when (instance? arbace.lang.IMeta b) (meta b))]
+     (cond
+       (not= ka kb) [path (str "kind " ka " against " kb)]
+       (not= (boolean (seq ma)) (boolean (seq mb))) [path "metadata on one side only"]
+       (seq ma) (or (difference ma mb (conj path :meta)) (difference (with-meta a nil) (with-meta b nil) path))
+       (#{:list :vector} ka) (if (not= (count a) (count b))
+                               [path (str "count " (count a) " against " (count b))]
+                               (some identity (map-indexed (fn [i [x y]] (difference x y (conj path i))) (map vector a b))))
+       (= :map ka) (if (not= (count a) (count b))
+                     [path "map sizes"]
+                     (some (fn [[kk v]] (if (contains? b kk) (or (difference kk (key (find b kk)) (conj path :key)) (difference v (get b kk) (conj path kk)))
+                                            [path (str "key " (pr-str kk) " on one side only")]))
+                           a))
+       (= :set ka) (if (= a b) (some (fn [m] (difference m (get b m) (conj path :member))) a) [path "set members"])
+       (= :bigdec ka) (when-not (and (= a b) (= (.scale ^java.math.BigDecimal a) (.scale ^java.math.BigDecimal b))) [path "bigdec"])
+       (= :double ka) (when-not (= (Double/doubleToRawLongBits (double a)) (Double/doubleToRawLongBits (double b))) [path "double bits"])
+       :else (when-not (= a b) [path (str (pr-str a) " against " (pr-str b))])))))
+
+(defn read-text
+  "A file's forms: a .core unit by the kernel's reader (no positions; the header first), else the Clojure reader with
+  positions (a LineNumberingPushbackReader, as the tools read sources)."
+  [^String path ^String s]
+  (if (str/ends-with? path ".core")
+    (k/read-forms s)
+    (let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. s)) eof (Object.)]
+      (binding [*read-eval* false]
+        (loop [out (transient [])] (let [x (read {:eof eof :read-cond :allow} r)] (if (identical? x eof) (persistent! out) (recur (conj! out x)))))))))
+
+
+;; ===============================================================================================================
+;; Phase 2: the container (SPEC.md §16.2), back-references (§16.5's tag 17), positions (tag 18), the layer, the keys
+;; ===============================================================================================================
+
+(def ^:dynamic *stub*
+  "The checks a negative control's stubbed run turns off (§8's practice): a set of :unit-key, :digest, :dialect-version,
+  :dialect-known, :order, :table-keys."
+  #{})
+
+(defn- stubbed? [k] (contains? *stub* k))
+
+(def ^:dynamic *disorder*
+  "A negative control's hook: when true, the encoder writes maps' and sets' members in the reverse of the printer's order."
+  false)
+
+(def ^:const container-version 1)
+(def ^{:tag "[B"} magic (byte-array (map unchecked-byte [0x41 0x45 0xEF 0x42])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; hashes and sizes
+
+(defn sha256
+  "The SHA-256 of the parts, each a string (its UTF-8 bytes) or bytes."
+  ^bytes [& parts]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (doseq [p parts] (if (string? p) (.update md (.getBytes ^String p "UTF-8")) (.update md ^bytes p)))
+    (.digest md)))
+
+(defn hex ^String [^bytes b]
+  (let [sb (StringBuilder.) d "0123456789abcdef"]
+    (dotimes [i (alength b)]
+      (let [x (bit-and 0xff (long (aget b i)))]
+        (.append sb (.charAt ^String d (int (bit-shift-right x 4)))) (.append sb (.charAt ^String d (int (bit-and x 15))))))
+    (.toString sb)))
+
+(defn vsize "A PrefixVarInt's length." ^long [^long v]
+  (if (neg? v) 9 (loop [n 1 x (unsigned-bit-shift-right v 7)] (cond (zero? x) n (= n 8) 9 :else (recur (inc n) (unsigned-bit-shift-right x 7))))))
+
+(defn- baos ^java.io.ByteArrayOutputStream [] (java.io.ByteArrayOutputStream.))
+(defn- put-bytes! [^java.io.ByteArrayOutputStream e ^bytes b] (.write e b 0 (alength b)))
+(defn- emit-text! "A text inline: its length, its WTF-8 bytes." [e ^String s] (let [b (text-bytes s)] (emit-varint! e (alength b)) (put-bytes! e b)))
+(defn- read-text! ^String [^bytes b ^longs pos ^long end]
+  (let [at (aget pos 0) l (read-varint! b pos end) p (aget pos 0)]
+    (when (> l (- end p)) (fail! (str "a text of " l " bytes runs past the data") at))
+    (aset pos 0 (+ p l))
+    (text-of b p l)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the dialects and their versions (§16.6, CR6-D6 (a)): test/core/dialects.edn, each version beside its definitions' SHA-256
+
+(def def-tables ["test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn" "test/core/control.edn"])
+
+(def def-tables-own
+  "Tables a dialect's definitions take in only when it has operations there (CR8's boundary dialect, SPEC.md §20), so that a table
+  added later moves no other dialect's SHA-256; CR11's operations, SPEC.md §22)."
+  ["test/core/bound.edn" "test/core/cr11.edn"])
+
+(defn read-edn [^String path] (first (k/read-forms (slurp path))))
+
+(defn op-prefix ^String [nm] (let [s (str nm) i (.indexOf s ".")] (when (pos? i) (subs s 0 i))))
+
+(defn dialect-defs
+  "A dialect's definitions, the text its SHA-256 is taken of: for a core dialect, the operations of the tables whose names it
+  prefixes (each table's, in the printer's order); for the kernel, the unit's grammar (arbace.kernel's op-keys, block-keys,
+  top-heads); nil for a dialect with no table here (a crop's forms, MLIR's), whose version is raised by hand alone."
+  [root ^String dname]
+  (cond
+    (= dname "kernel") (k/pr-data [k/op-keys k/block-keys k/top-heads])
+    :else (let [table (fn [t] [t (vec (sort-by k/pr-data (filter #(= dname (op-prefix (:name %))) (:ops (read-edn (str root "/" t))))))])
+                per (concat (map table def-tables) (filter (comp seq second) (map table def-tables-own)))]
+            (when (some (comp seq second) per) (k/pr-data (vec per))))))
+
+(defn dialects-form-problem
+  "test/core/dialects.edn's text holds one form, the table: a version raised is appended inside its dialect's :versions, the
+  old vector a prefix of the new (CR6-Q-D5 (a), main 2026-12-18), and a form after the table, such as a trailing [NAME VERSION
+  SHA-256], is refused by name, never merged nor skipped (read-edn reads the first form alone). nil, or the refusal."
+  [^String text]
+  (let [[_ & more] (k/read-forms text)]
+    (when (seq more)
+      (str (count more) " form(s) after the table, refused (a version raised goes inside its dialect's :versions): "
+           (k/pr-data (first more))))))
+
+(def ^:private registries (java.util.concurrent.ConcurrentHashMap.))
+
+(defn registry
+  "The dialects this reader is built for: {NAME VERSION}, each the last of its :versions in ROOT's test/core/dialects.edn."
+  [root]
+  (or (.get ^java.util.concurrent.ConcurrentHashMap registries root)
+      (let [r (into {} (for [[n {:keys [versions]}] (:dialects (read-edn (str root "/test/core/dialects.edn")))] [n (first (last versions))]))]
+        (.put ^java.util.concurrent.ConcurrentHashMap registries root r)
+        r)))
+
+(def ^:dynamic *root* ".")
+
+(defn core-dialects "The core dialects of the tables (their operations' prefixes)." [root]
+  (set (for [t (concat def-tables def-tables-own) o (:ops (read-edn (str root "/" t))) :let [p (op-prefix (:name o))] :when p] p)))
+
+(defn dialects-problems
+  "test/core/dialects.edn against the definitions: each dialect's last version's SHA-256 its definitions' now (CR6-D6 (a): an
+  edited table with its version unchanged fails), versions ascending, every core dialect of the tables registered.
+  [[NAME OK DETAIL] ...]; defs-fn (for the controls) gives a dialect's definitions."
+  ([root] (dialects-problems root #(dialect-defs root %)))
+  ([root defs-fn]
+   (let [reg (:dialects (read-edn (str root "/test/core/dialects.edn")))
+         core (core-dialects root)]
+     (vec (concat
+            [(let [p (dialects-form-problem (slurp (str root "/test/core/dialects.edn")))]
+               ["dialects.edn" (nil? p) (or p "one form, the table (CR6-Q-D5 (a))")])]
+            (for [[n {:keys [versions]}] (sort-by key reg)]
+              (let [d (defs-fn n)
+                    sha (when d (hex (sha256 d)))
+                    [v rec] (last versions)
+                    asc (and (seq versions) (apply < (map first versions)) (every? #(pos? (long (first %))) versions))]
+                (cond
+                  (not asc) [n false "its :versions are not [[VERSION SHA256] ...] with versions positive and ascending"]
+                  (and (nil? d) (nil? rec)) [n true (str "version " v "; no table here, the version raised by hand")]
+                  (nil? d) [n false (str "version " v " records a SHA-256 but its definitions are none here")]
+                  (= sha rec) [n true (str "version " v ", its definitions' SHA-256 " (subs sha 0 16) "...")]
+                  :else [n false (str "its definitions changed with its version " v " unchanged: their SHA-256 is " sha
+                                      " (recorded " rec "); raise its version, [" (inc (long v)) " \"" sha "\"]")])))
+            (for [c (sort core) :when (not (contains? reg c))] [c false "a core dialect of the tables, not in test/core/dialects.edn"]))))))
+
+;; the tables' entries (queue 721, SPEC.md §7): a :doc with a bare double quote is cut short by the reader, its rest entering
+;; the entry as stray keys and, through dialect-defs, the dialects' SHA-256s
+
+(defn header-keys
+  "The keys a table's header documents for its entries: each line `;;   :KEY ...` (three spaces: under `;; :ops`) of the
+  comment the table's text begins with."
+  [^String text]
+  (set (for [l (take-while #(str/starts-with? % ";;") (str/split-lines text))
+             :let [m (re-find #"^;;   :([a-z][a-z0-9-]*)\s" l)] :when m]
+         (keyword (second m)))))
+
+(defn known-keys
+  "The keys of the core's tables' entries (CR-T1 (a)): the union of the keys every table's header documents, each table read
+  by enc (def-tables, def-tables-own)."
+  [root]
+  (into #{} (mapcat #(header-keys (slurp (str root "/" %)))) (concat def-tables def-tables-own)))
+
+(def string-keys
+  "The keys whose value may be a string, by the headers: :doc (one line) and cstruct.edn's :forms (a description in a string).
+  The rest of a :doc cut short by a bare quote is a string, under a stray key or a known one."
+  #{:doc :forms})
+
+(defn table-problems
+  "A table's entries against the known keys: each entry a map, its keys known keywords, its :doc one string, no other value a
+  string but :forms's. [MESSAGE ...], each naming the table, the entry and the key; the table's text unreadable one message."
+  [^String t ^String text known]
+  (if (stubbed? :table-keys)
+    []
+    (let [m (try (first (k/read-forms text)) (catch Exception e {::unreadable (.getMessage e)}))
+          cut " (a :doc cut short by a bare double quote?)"]
+      (if-let [e (::unreadable m)]
+        [(str t ": not read: " e)]
+        (vec (for [o (:ops m)
+                   p (if-not (map? o)
+                       [(str t ": an entry not a map: " (k/pr-data o))]
+                       (let [nm (k/pr-data (:name o)) ks (sort-by k/pr-data (keys o))]
+                         (concat
+                           (for [kk ks :when (not (contains? known kk))]
+                             (str t ": " nm " has the key " (k/pr-data kk) ", not one the tables' headers document"
+                                  (when-not (keyword? kk) cut)))
+                           (when-not (string? (:doc o)) [(str t ": " nm "'s :doc is not one string: " (k/pr-data (:doc o)))])
+                           (for [kk ks :when (and (contains? known kk) (not (string-keys kk)) (string? (get o kk)))]
+                             (str t ": " nm "'s " (k/pr-data kk) " is a string" cut)))))]
+               p))))))
+
+(defn tables-problems
+  "Every table enc reads (def-tables, def-tables-own) against the known keys: [[TABLE OK DETAIL] ...]."
+  [root]
+  (let [known (known-keys root)]
+    (vec (for [t (concat def-tables def-tables-own)]
+           (let [text (slurp (str root "/" t)) ps (table-problems t text known)]
+             (if (seq ps)
+               [t false (str (first ps) (when (next ps) (str "; and " (dec (count ps)) " more")))]
+               [t true (str (count (:ops (first (k/read-forms text)))) " entries, their keys of the " (count known)
+                            " the headers document, each :doc one string")]))))))
+
+(def crop-attr-dialects
+  "The crops whose lowered units' attributes hold their crop's forms (CR7 to CR11; SPEC.md §16.14, CR6-P15), and the dialect
+  of those forms: a Wasm unit's :item (repr/wasm's items), a Go unit's :item and :form (the Go forms), OCaml's constants
+  (immstring, int32, block: Lambda's), Haskell's literals (int, word: STG's), Python's code objects' fields (pyi's IR),
+  Scheme's constants (si's dump), Clojure's and Java's names and descriptors. wasm-forms is one dialect with CR10's attached
+  reader's (queue 740): both are repr/wasm's items (queue 763, review 757 M2)."
+  {:scheme "scheme-dump" :clojure "clojure" :java "java-forms" :wasm "wasm-forms" :ocaml "ocaml-lambda" :go "go-forms"
+   :python "python-ir" :haskell "haskell-stg"})
+
+(defn unit-dialects
+  "A unit's dialects, [[NAME VERSION] ...] in name order: a kernel unit (a header) the kernel and its operations' prefixes, a
+  prefix that is no core dialect MLIR's, and the dialect of its crop's forms when its :source's :crop is one of
+  crop-attr-dialects (CR6-P15); a crop's forms its file's dialect."
+  [reg header forms crop-dialect]
+  (let [names (if (some? header)
+                (into (into #{"kernel"} (when-let [c (get crop-attr-dialects (:crop (:source header)))] [c]))
+                      (for [[_ op] (k/all-ops (filter k/op? forms))]
+                        (let [p (op-prefix (k/op-name op))] (if (and p (contains? reg p) (not= p "kernel")) p "mlir"))))
+                #{crop-dialect})]
+    (vec (for [n (sort names)]
+           (do (when-not (contains? reg n) (throw (ex-info (str "enc: no dialect " n " in test/core/dialects.edn") {})))
+               [n (reg n)])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a unit's values: back-references (tag 17) and positions (tag 18)
+
+(def ^:const t-ref 17)
+(def ^:const t-pos 18)
+
+(defn- imeta? [x] (instance? arbace.lang.IMeta x))
+
+(defn positioned?
+  "Whether x carries a reader position: its metadata's :line and :column, both the reader's ints (LineNumberingPushbackReader's
+  Integers; a long there is data, not a position)."
+  [x]
+  (boolean (when (imeta? x) (let [m (meta x)] (and (instance? Integer (get m :line)) (instance? Integer (get m :column)))))))
+
+(defn rest-meta "x's metadata without its position; nil when nothing is left." [x]
+  (when (imeta? x)
+    (let [m (meta x) m (if (positioned? x) (dissoc m :line :column) m)] (when (seq m) m))))
+
+(defn- coll-kind ^long [x] (cond (seq? x) 8 (vector? x) 9 (map? x) 10 (set? x) 11 :else 0))
+
+(defn- members
+  "A collection's members in the order written: a map's keys and values (its entries in the printer's order), a set's in the
+  printer's order (the reverse under *disorder*)."
+  [x]
+  (cond (map? x) (vec (mapcat identity (cond-> (vec (ordered x)) *disorder* rseq)))
+        (set? x) (vec (cond-> (vec (ordered x)) *disorder* rseq))
+        :else (vec x)))
+
+(defn- new-enc [t] {:t t :ids (HashMap.) :ann (IdentityHashMap.) :seen (HashMap.) :nref (long-array 1) :pos (ArrayList.)})
+
+(defn- intern-id ^long [^HashMap ids k] (if-let [i (.get ids k)] (long i) (let [i (.size ids)] (.put ids k i) i)))
+
+(defn- atom-bytes ^bytes [t x] (let [e (baos)] (emit-value! e t (if (imeta? x) (with-meta x nil) x)) (.toByteArray e)))
+
+(defn- info
+  "x's annotation, an object array [LONGS KIDS-OR-BYTES REST-META] with LONGS [ID PLAIN NPOS]: its identity for
+  back-references (kind, value, metadata and where positions stand, not their values), the size of its encoding without
+  back-references or positions, its count of positioned values. Memoized by identity for collections and values with
+  metadata; filling the table in the order the encoder meets the texts."
+  ^objects [st x]
+  (let [^IdentityHashMap ann (:ann st)
+        kd (coll-kind x)
+        memo? (or (pos? kd) (imeta? x))]
+    (or (when memo? (.get ann x))
+        (let [p (positioned? x)
+              m (rest-meta x)
+              ^objects mi (when m (info st m))
+              ^longs ma (when mi (aget mi 0))
+              ^HashMap ids (:ids st)
+              r (if (pos? kd)
+                  (let [ks (members x)
+                        kis (mapv #(aget ^objects (info st %) 0) ks)
+                        core-id (intern-id ids (into [kd (count x)] (map #(aget ^longs % 0) kis)))
+                        plain (+ 1 (vsize (count x)) (reduce + 0 (map #(aget ^longs % 1) kis)))
+                        np (reduce + 0 (map #(aget ^longs % 2) kis))]
+                    [ks core-id plain np])
+                  (let [b (atom-bytes (:t st) x)]
+                    [b (intern-id ids [:a (java.nio.ByteBuffer/wrap b)]) (alength b) 0]))
+              [kb core-id cplain cnp] r
+              id (intern-id ids [p (if ma (aget ma 0) -1) core-id])
+              plain (+ (long cplain) (if ma (inc (aget ma 1)) 0))
+              np (+ (long cnp) (if ma (aget ma 2) 0) (if p 1 0))
+              out (object-array [(long-array [id plain np]) kb m])]
+          (when memo? (.put ann x out))
+          out))))
+
+(defn- push-positions!
+  "Every position of x's positioned values, in the order the encoder writes them (x, its metadata, its members)."
+  [st x]
+  (let [^objects inf (info st x) ^longs a (aget inf 0)]
+    (when (pos? (aget a 2))
+      (when (positioned? x) (.add ^ArrayList (:pos st) [(:line (meta x)) (:column (meta x))]))
+      (when-let [m (aget inf 2)] (push-positions! st m))
+      (when (pos? (coll-kind x)) (doseq [y (aget inf 1)] (push-positions! st y))))))
+
+(defn- emit-u!
+  "A value of a unit: a back-reference when an equal subtree of 4 bytes or more was written before in the unit (numbered in
+  the order completed), else tag 18 when positioned, tag 12 and the metadata when it has any, and its own encoding."
+  [^java.io.ByteArrayOutputStream e st x]
+  (let [^objects inf (info st x) ^longs a (aget inf 0) id (aget a 0) plain (aget a 1) ^HashMap seen (:seen st)]
+    (if-let [r (and (>= plain 4) (.get seen id))]
+      (do (emit-byte! e t-ref) (emit-varint! e (long r)) (push-positions! st x))
+      (do (when (positioned? x) (emit-byte! e t-pos) (.add ^ArrayList (:pos st) [(:line (meta x)) (:column (meta x))]))
+          (when-let [m (aget inf 2)] (emit-byte! e t-meta) (emit-u! e st m))
+          (let [kd (coll-kind x)]
+            (if (pos? kd)
+              (do (emit-byte! e kd) (emit-varint! e (count x)) (doseq [y (aget inf 1)] (emit-u! e st y)))
+              (put-bytes! e (aget inf 1))))
+          (when (>= plain 4) (let [^longs n (:nref st)] (.put seen id (aget n 0)) (aset n 0 (inc (aget n 0)))))))))
+
+(defn- take-pos! [ds ^long at]
+  (let [^longs c (:pc ds) i (aget c 0) ^longs ls (:lines ds)]
+    (when (>= i (alength ls)) (fail! (str "a positioned value past the positions section's " (alength ls)) at))
+    (aset c 0 (inc i))
+    [(int (aget ls i)) (int (aget ^longs (:cols ds) i))]))
+
+(defn- with-positions
+  "A back-reference's subtree with the next positions put on its positioned values, in the encoder's order."
+  [ds x]
+  (let [p (when (positioned? x) (take-pos! ds -1))
+        m (rest-meta x)
+        m (when m (with-positions ds m))
+        wp #(with-positions ds %)
+        y (case (coll-kind x)
+            8 (apply list (mapv wp x))
+            9 (mapv wp x)
+            10 (reduce (fn [acc [kk v]] (let [k2 (wp kk)] (assoc acc k2 (wp v)))) {} (ordered x))
+            11 (into #{} (mapv wp (ordered x)))
+            x)
+        mm (cond-> m p (assoc :line (first p) :column (second p)))]
+    (if (imeta? y) (with-meta y mm) y)))
+
+(declare read-u!)
+
+(defn- check-order! [prev ^String s ^String what ^long at]
+  (when (and prev (not (stubbed? :order)) (>= (compare ^String prev s) 0))
+    (fail! (str what " out of the printer's order (" s " after " prev ")") at)))
+
+(defn- read-members!
+  "A collection's n members: [VALUES PLAIN NPOS]."
+  [b pos end texts ds ^longs ret ^long n]
+  (loop [i 0 acc (transient []) pl 0 np 0]
+    (if (= i n) [(persistent! acc) pl np]
+        (let [x (read-u! b pos end texts ds ret)] (recur (inc i) (conj! acc x) (+ pl (aget ret 0)) (+ np (aget ret 1)))))))
+
+(defn- read-u!
+  "The value at pos, as emit-u! writes it; ret gets [PLAIN NPOS]. Refuses a member out of order, metadata that is not a
+  non-empty map or that holds a position (tag 18's), a value positioned twice, a back-reference out of range."
+  [^bytes b ^longs pos ^long end ^objects texts ds ^longs ret]
+  (let [at (aget pos 0) tag0 (byte! b pos end)]
+    (if (= tag0 t-ref)
+      (let [i (read-varint! b pos end) ^ArrayList refs (:refs ds)]
+        (when (or (neg? i) (>= i (.size refs))) (fail! (str "back-reference " i " past the unit's " (.size refs) " subtrees") at))
+        (let [^objects r (.get refs (int i)) np (long (aget r 2))]
+          (let [v (if (zero? np) (aget r 0) (with-positions ds (aget r 0)))]
+            (aset ret 0 (long (aget r 1))) (aset ret 1 np)
+            v)))
+      (let [p (when (= tag0 t-pos) (take-pos! ds at))
+            tag1 (if p (byte! b pos end) tag0)
+            _ (when (and p (or (= tag1 t-pos) (= tag1 t-ref))) (fail! "a positioned value positioned again or referred to" at))
+            [m mpl mnp] (if (= tag1 t-meta)
+                          (let [m (read-u! b pos end texts ds ret)] [m (aget ret 0) (aget ret 1)])
+                          [nil 0 0])
+            _ (when (= tag1 t-meta)
+                (when-not (and (map? m) (seq m)) (fail! "metadata that is not a non-empty map" at))
+                (when (if p (or (contains? m :line) (contains? m :column))
+                          (and (instance? Integer (get m :line)) (instance? Integer (get m :column))))
+                  (fail! "metadata holding a position (tag 18's)" at)))
+            tag (if (= tag1 t-meta) (byte! b pos end) tag1)
+            _ (when (and (= tag1 t-meta) (contains? #{t-meta t-ref t-pos} tag)) (fail! (str "tag " tag " after metadata") at))
+            [x cpl cnp]
+            (case (int tag)
+              (8 9) (let [n (count! b pos end) [xs pl np] (read-members! b pos end texts ds ret n)]
+                      [(if (= tag 8) (if (zero? n) () (apply list xs)) xs) (+ 1 (vsize n) (long pl)) np])
+              10 (let [n (count! b pos end)]
+                   (loop [i 0 acc (transient {}) pl 0 np 0 prev nil]
+                     (if (= i n)
+                       [(persistent! acc) (+ 1 (vsize n) pl) np]
+                       (let [kat (aget pos 0)
+                             kk (read-u! b pos end texts ds ret) kpl (aget ret 0) knp (aget ret 1)
+                             s (k/pr-data kk)
+                             _ (check-order! prev s "a map's keys" kat)
+                             v (read-u! b pos end texts ds ret)]
+                         (recur (inc i) (assoc! acc kk v) (+ pl kpl (aget ret 0)) (+ np knp (aget ret 1)) s)))))
+              11 (let [n (count! b pos end)]
+                   (loop [i 0 acc (transient #{}) pl 0 np 0 prev nil]
+                     (if (= i n)
+                       [(persistent! acc) (+ 1 (vsize n) pl) np]
+                       (let [mat (aget pos 0) x (read-u! b pos end texts ds ret) s (k/pr-data x)]
+                         (check-order! prev s "a set's members" mat)
+                         (recur (inc i) (conj! acc x) (+ pl (aget ret 0)) (+ np (aget ret 1)) s)))))
+              (12 17 18) (fail! (str "tag " tag " where a value's own tag stands") (dec (aget pos 0)))
+              (let [tp (dec (aget pos 0))]
+                (aset pos 0 tp)
+                (let [x (read-value! b pos end texts)] [x (- (aget pos 0) tp) 0])))
+            _ (when (and (or m p) (not (imeta? x))) (fail! "metadata on a value that takes none" at))
+            v (if (or m p) (with-meta x (cond-> (or m {}) p (assoc :line (first p) :column (second p)))) x)
+            plain (+ (long cpl) (if m (inc (long mpl)) 0))
+            np (+ (long cnp) (long mnp) (if p 1 0))]
+        (when (>= plain 4) (.add ^ArrayList (:refs ds) (object-array [v plain np])))
+        (aset ret 0 plain) (aset ret 1 np)
+        v))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the layer (CR6-D1 (a)): the text against the printer's, token by token
+
+(def ^:private terminating (set "\";@^`~()[]{}\\"))
+(defn- ws? [c] (let [c (char c)] (or (Character/isWhitespace c) (= c \,))))
+
+(defn lex
+  "A text's tokens as the reader's lexer splits it (a string, a character, a delimiter, a reader macro's prefix, an atom),
+  the whitespace and comments between them its gaps: {:text :s :e :n}, s and e the tokens' char offsets. Any text lexes."
+  [^String s]
+  (let [n (.length s) ss (ArrayList.) es (ArrayList.)
+        at (fn [^long i] (if (< i n) (.charAt s i) \u0000))
+        constituent (fn [^long i] (and (< i n) (not (ws? (.charAt s i))) (not (terminating (.charAt s i)))))
+        atom-end (fn [^long i] (loop [j i] (if (constituent j) (recur (inc j)) j)))
+        str-end (fn [^long i] (loop [j i] (cond (>= j n) n (= \\ (.charAt s j)) (recur (+ j 2)) (= \" (.charAt s j)) (inc j) :else (recur (inc j)))))
+        eol (fn [^long i] (loop [j i] (if (or (>= j n) (= \newline (.charAt s j))) j (recur (inc j)))))]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (.charAt s i)]
+          (cond
+            (ws? c) (recur (inc i))
+            (= c \;) (recur (long (eol i)))
+            (and (= c \#) (= \! (at (inc i)))) (recur (long (eol i)))
+            :else
+            (let [j (case c
+                      \" (str-end (inc i))
+                      \# (let [d (at (inc i))]
+                           (case d
+                             \" (str-end (+ i 2))
+                             (\{ \( \' \_ \^ \=) (+ i 2)
+                             \? (if (= \@ (at (+ i 2))) (+ i 3) (+ i 2))
+                             \# (atom-end (+ i 2))
+                             (atom-end (inc i))))
+                      \\ (atom-end (min n (+ i 2)))
+                      (\( \) \[ \] \{ \} \' \` \@ \^) (inc i)
+                      \~ (if (= \@ (at (inc i))) (+ i 2) (inc i))
+                      (atom-end (inc i)))
+                  j (min n (max (long j) (inc i)))]
+              (.add ss i) (.add es j)
+              (recur j))))))
+    {:text s :s (long-array ss) :e (long-array es) :n (.size ss)}))
+
+(defn tok ^String [lx ^long i] (subs (:text lx) (aget ^longs (:s lx) i) (aget ^longs (:e lx) i)))
+(defn gap ^String [lx ^long i]
+  (let [^longs s (:s lx) ^longs e (:e lx) n (long (:n lx)) ^String t (:text lx)]
+    (subs t (if (zero? i) 0 (aget e (dec i))) (if (= i n) (.length t) (aget s i)))))
+
+(defn- tclass [^String t]
+  (cond (#{"(" "[" "{" "#{" "#("} t) :open
+        (#{")" "]" "}"} t) :close
+        (#{"^" "#^"} t) :meta
+        (= "#_" t) :discard
+        (#{"'" "`" "~" "~@" "@" "#'" "#=" "#?" "#?@"} t) :prefix
+        (and (str/starts-with? t "#") (> (count t) 1) (not (#{\" \#} (.charAt t 1)))) :prefix
+        :else :atom))
+
+(defn form-spans
+  "The top-level forms of lexed text: [[FIRST-TOKEN END-TOKEN] ...], as the reader would read them (a prefix with its form, a
+  metadata with its target, a discarded form no form)."
+  [lx]
+  (let [n (long (:n lx)) cls (object-array (map #(tclass (tok lx %)) (range n)))]
+    (letfn [(form-end [^long i]
+              (loop [i i]
+                (if (>= i n) -1
+                    (case (aget cls i)
+                      :close -1
+                      :discard (let [j (long (form-end (inc i)))] (if (neg? j) -1 (recur j)))
+                      :prefix (form-end (inc i))
+                      :meta (let [j (form-end (inc i))] (if (neg? j) -1 (form-end j)))
+                      :open (loop [j (inc i)]
+                              (cond (>= j n) n
+                                    (= :close (aget cls j)) (inc j)
+                                    :else (let [kk (long (form-end j))] (recur (if (neg? kk) (inc j) kk)))))
+                      (inc i)))))]
+      (loop [i 0 out []]
+        (if (>= i n) out
+            (case (aget cls i)
+              :close (recur (inc i) out)
+              :discard (let [j (long (form-end (inc i)))] (recur (if (neg? j) n j) out))
+              (let [j (long (form-end i)) j (if (neg? j) n j)] (recur j (conj out [i j])))))))))
+
+(declare pm-into)
+
+(defn- pm-items [^StringBuilder sb ^String open ^String close xs]
+  (.append sb open)
+  (loop [xs (seq xs) first? true]
+    (when xs (when-not first? (.append sb " ")) (pm-into sb (first xs)) (recur (next xs) false)))
+  (.append sb close))
+
+(defn pm-into
+  "A form's text as the crops write it, for the layer to start from: the printer's order, its metadata as the reader's
+  shorthands (^Sym for :tag, ^:k for true), 'x for (quote x)."
+  [^StringBuilder sb x]
+  (when-let [m (rest-meta x)]
+    (doseq [[kk v] (ordered m)]
+      (cond (and (= kk :tag) (symbol? v)) (do (.append sb "^") (.append sb (str v)) (.append sb " "))
+            (and (keyword? kk) (true? v)) (do (.append sb "^") (.append sb (str kk)) (.append sb " "))
+            :else (do (.append sb "^{") (pm-into sb kk) (.append sb " ") (pm-into sb v) (.append sb "} ")))))
+  (cond
+    (and (seq? x) (= 'quote (first x)) (= 2 (count x))) (do (.append sb "'") (pm-into sb (second x)))
+    (seq? x) (pm-items sb "(" ")" x)
+    (vector? x) (pm-items sb "[" "]" x)
+    (map? x) (pm-items sb "{" "}" (mapcat identity (ordered x)))
+    (set? x) (pm-items sb "#{" "}" (ordered x))
+    :else (.append sb (pr-str x))))
+
+(defn printed
+  "A unit's text as printed from its forms alone: a kernel unit (a header) by the kernel's printer, a crop's forms each by
+  pm-into and a newline."
+  ^String [header forms]
+  (if (some? header)
+    (k/print-unit {:header header :forms (vec forms)})
+    (let [sb (StringBuilder.)] (doseq [x forms] (pm-into sb x) (.append sb "\n")) (.toString sb))))
+
+(defn- matcher [^objects tt ^objects pt]
+  (let [nt (alength tt) np (alength pt)]
+    (fn [^long x ^long y]
+      (or (and (= x nt) (= y np))
+          (and (< x nt) (< y np) (= (aget tt x) (aget pt y))
+               (loop [q 1] (cond (= q 3) true
+                                 (or (>= (+ x q) nt) (>= (+ y q) np)) true
+                                 (= (aget tt (+ x q)) (aget pt (+ y q))) (recur (inc q))
+                                 :else false)))))))
+
+(defn- sync-at
+  "Where the text's tokens from i and the printer's from j meet again: [A B], A text tokens inserted and B printer's tokens
+  skipped; the nearest diagonals first, then an index of the printer's tokens."
+  [^objects tt ^objects pt ^long i ^long j m idx]
+  (let [nt (alength tt) np (alength pt)]
+    (or (loop [d 1]
+          (when (<= d 24)
+            (or (loop [a 0] (when (<= a d) (let [bb (- d a)]
+                                             (if (and (<= (+ i a) nt) (<= (+ j bb) np) (m (+ i a) (+ j bb))) [a bb] (recur (inc a))))))
+                (recur (inc d)))))
+        (let [^HashMap ix (or @idx (let [h (HashMap.)]
+                                     (dotimes [y np] (let [t (aget pt y)] (.put h t (conj (or (.get h t) []) y))))
+                                     (reset! idx h)))]
+          (loop [a 0]
+            (when (and (< (+ i a) nt) (<= a 4000))
+              (or (some (fn [y] (when (and (>= (long y) j) (m (+ i a) y)) [a (- (long y) j)]))
+                        (take 6 (drop-while #(< (long %) j) (.get ix (aget tt (+ i a))))))
+                  (recur (inc a))))))
+        [(- nt i) (- np j)])))
+
+(defn- default-gap
+  "The gap the layer need not write at text gap g: the printer's where the tokens around it are the printer's neighbours, else
+  none after an opener or a prefix or before a closer, else one space."
+  ^String [lt lp ^longs pj ^long g]
+  (let [nt (long (:n lt)) np (long (:n lp))]
+    (cond (and (zero? nt) (zero? np)) (gap lp 0)
+          (zero? nt) ""
+          (zero? g) (if (zero? (aget pj 0)) (gap lp 0) "")
+          (= g nt) (if (= (aget pj (dec nt)) (dec np)) (gap lp np) "")
+          :else (let [a (aget pj (dec g)) b (aget pj g)]
+                  (if (and (>= a 0) (= b (inc a)))
+                    (gap lp b)
+                    (if (or (#{:open :prefix :meta :discard} (tclass (tok lt (dec g)))) (= :close (tclass (tok lt g)))) "" " "))))))
+
+(defn layer-of
+  "The layer of a unit's text against its printed text: nil when they are the same, else {:script [[COPY SKIP [TEXT ...]] ...]
+  :gaps [[RUN TEXT] ...]}: the printer's tokens copied, skipped and the text's inserted, then the gaps that are not the
+  default, each after RUN default ones."
+  [^String text ^String ptext]
+  (when-not (= text ptext)
+    (let [lt (lex text) lp (lex ptext)
+          tt (object-array (map #(tok lt %) (range (:n lt)))) pt (object-array (map #(tok lp %) (range (:n lp))))
+          nt (alength tt) np (alength pt) pj (long-array nt -1)
+          m (matcher tt pt) idx (atom nil)
+          script (loop [i 0 j 0 out []]
+                   (let [[i j c] (loop [i i j j c 0] (if (and (< i nt) (< j np) (= (aget tt i) (aget pt j))) (do (aset pj i j) (recur (inc i) (inc j) (inc c))) [i j c]))]
+                     (if (and (= i nt) (= j np))
+                       (conj out [c 0 []])
+                       (let [[a bb] (sync-at tt pt i j m idx)]
+                         (recur (+ (long i) (long a)) (+ (long j) (long bb)) (conj out [c bb (vec (for [q (range a)] (aget tt (+ (long i) q))))]))))))
+          gaps (loop [g 0 run 0 out []]
+                 (if (> g nt) out
+                     (let [t (gap lt g)]
+                       (if (= t (default-gap lt lp pj g)) (recur (inc g) (inc run) out) (recur (inc g) 0 (conj out [run t]))))))]
+      {:script script :gaps gaps})))
+
+(defn apply-layer
+  "The text of a unit's printed text and its layer; refused when the layer does not fit the printed tokens."
+  ^String [^String ptext layer]
+  (if (nil? layer)
+    ptext
+    (let [lp (lex ptext) np (long (:n lp))
+          toks (ArrayList.) pjs (ArrayList.)
+          _ (loop [ops (:script layer) j 0]
+              (if (empty? ops)
+                (when-not (= j np) (fail! (str "the layer's script leaves " (- np j) " printed tokens") -1))
+                (let [[c bb ins] (first ops) c (long c) bb (long bb)]
+                  (when (or (neg? c) (neg? bb) (> (+ j c bb) np)) (fail! "the layer's script runs past the printed tokens" -1))
+                  (dotimes [q c] (.add toks (tok lp (+ j q))) (.add pjs (+ j q)))
+                  (doseq [t ins] (.add toks t) (.add pjs -1))
+                  (recur (rest ops) (+ j c bb)))))
+          nt (.size toks)
+          pj (long-array pjs)
+          explicit (HashMap.)
+          _ (loop [gs (:gaps layer) g 0]
+              (when (seq gs)
+                (let [[run t] (first gs) g (+ g (long run))]
+                  (when (> g nt) (fail! "the layer's gaps run past the text's tokens" -1))
+                  (.put explicit g t)
+                  (recur (rest gs) (inc g)))))
+          tokv (vec toks)
+          dflt (fn [^long g]
+                 (cond (and (zero? nt) (zero? np)) (gap lp 0)
+                       (zero? nt) ""
+                       (zero? g) (if (zero? (aget pj 0)) (gap lp 0) "")
+                       (= g nt) (if (= (aget pj (dec nt)) (dec np)) (gap lp np) "")
+                       :else (let [a (aget pj (dec g)) b (aget pj g)]
+                               (if (and (>= a 0) (= b (inc a)))
+                                 (gap lp b)
+                                 (if (or (#{:open :prefix :meta :discard} (tclass (tokv (dec g)))) (= :close (tclass (tokv g)))) "" " ")))))
+          sb (StringBuilder.)]
+      (dotimes [g (inc nt)]
+        (.append sb ^String (or (.get explicit g) (dflt g)))
+        (when (< g nt) (.append sb ^String (tokv g))))
+      (.toString sb))))
+
+(defn- emit-layer! [e t layer]
+  (if (nil? layer)
+    (emit-byte! e 0)
+    (do (emit-byte! e 1)
+        (emit-varint! e (count (:script layer)))
+        (doseq [[c bb ins] (:script layer)]
+          (emit-varint! e c) (emit-varint! e bb) (emit-varint! e (count ins))
+          (doseq [s ins] (emit-varint! e (text-index! t s))))
+        (emit-varint! e (count (:gaps layer)))
+        (doseq [[run s] (:gaps layer)] (emit-varint! e run) (emit-varint! e (text-index! t s))))))
+
+(defn- read-layer! [^bytes b ^longs pos ^long end ^objects texts]
+  (let [at (aget pos 0) f (byte! b pos end)
+        txt #(text-at texts (read-varint! b pos end) at)]
+    (case (int f)
+      0 nil
+      1 {:script (vec (for [_ (range (count! b pos end))]
+                        (let [c (read-varint! b pos end) bb (read-varint! b pos end) n (count! b pos end)]
+                          [c bb (vec (for [_ (range n)] (txt)))])))
+         :gaps (vec (for [_ (range (count! b pos end))] (let [run (read-varint! b pos end)] [run (txt)])))}
+      (fail! (str "a layer flag " f) at))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a unit's section (§16.2): strings dialects positions header count forms layer
+
+(defn encode-unit
+  "A unit's section: {:bytes :base-line}. u {:header H (nil for a crop's forms) :forms [...] :dialects [[NAME VERSION] ...]
+  :layer L}. Positions are delta-coded from the base line, the first position's line (0 without any)."
+  [{:keys [header forms dialects layer]}]
+  (let [t (new-table) st (new-enc t)]
+    (doseq [[n _] dialects] (text-index! t n))
+    (info st header)
+    (doseq [x forms] (info st x))
+    (let [body (baos) lay (baos) out (baos)]
+      (emit-u! body st header)
+      (emit-varint! body (count forms))
+      (doseq [x forms] (emit-u! body st x))
+      (emit-layer! lay t layer)
+      (emit-table! out t)
+      (emit-varint! out (count dialects))
+      (doseq [[n v] dialects] (emit-varint! out (text-index! t n)) (emit-varint! out v))
+      (let [^ArrayList ps (:pos st) base (if (pos? (.size ps)) (long (first (.get ps 0))) 0)]
+        (emit-varint! out (.size ps))
+        (reduce (fn [^long prev [l c]] (emit-signed! out (- (long l) prev)) (emit-varint! out (long c)) (long l)) base ps)
+        (.writeTo body out) (.writeTo lay out)
+        {:bytes (.toByteArray out) :base-line base}))))
+
+(defn- check-dialects! [reg ds ^long at]
+  (loop [ds (seq ds) prev nil]
+    (when ds
+      (let [[n v] (first ds)]
+        (when (and prev (>= (compare ^String prev ^String n) 0)) (fail! (str "dialects out of order (" n " after " prev ")") at))
+        (when-not (or (contains? reg n) (stubbed? :dialect-known)) (fail! (str "unknown dialect " n) at))
+        (when (and (contains? reg n) (not= v (reg n)) (not (stubbed? :dialect-version)))
+          (fail! (str "dialect " n " version " v ": this reader is built for version " (reg n)) at))
+        (recur (next ds) n)))))
+
+(defn decode-unit
+  "A unit's section [start, end) of b: {:header :forms :dialects :layer}; base-line its index's. Refuses what encode-unit does
+  not write: an unknown dialect or version, a count, an index or a reference out of range, a member out of order, positions
+  left over, trailing bytes."
+  [^bytes b ^long start ^long end ^long base-line reg]
+  (let [pos (long-array [start])
+        texts (read-table! b pos end)
+        dat (aget pos 0)
+        ds (vec (for [_ (range (count! b pos end))]
+                  (let [a (aget pos 0) n (text-at texts (read-varint! b pos end) a)] [n (read-varint! b pos end)])))
+        _ (check-dialects! reg ds dat)
+        np (count! b pos end)
+        lines (long-array np) cols (long-array np)
+        _ (loop [i 0 l base-line] (when (< i np) (let [l (+ l (read-signed! b pos end))] (aset lines i l) (aset cols i (read-varint! b pos end)) (recur (inc i) l))))
+        dst {:refs (ArrayList.) :lines lines :cols cols :pc (long-array 1)}
+        ret (long-array 2)
+        header (read-u! b pos end texts dst ret)
+        n (count! b pos end)
+        forms (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-u! b pos end texts dst ret)))))
+        layer (read-layer! b pos end texts)]
+    (when-not (= (aget ^longs (:pc dst) 0) np) (fail! (str (- np (aget ^longs (:pc dst) 0)) " positions left unused") (aget pos 0)))
+    (when-not (= (aget pos 0) end) (fail! (str (- end (aget pos 0)) " trailing bytes in a unit's section") (aget pos 0)))
+    {:header header :forms forms :dialects ds :layer layer}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the keys (§16.8, CR6-D9 (a), D10 (a))
+
+(defn by-name-key "A unit's by-name key: the SHA-256 of its section." ^bytes [^bytes section] (sha256 "arbace-unit 1\n" section))
+
+(defn- sccs
+  "The strongly connected components of the graph (n nodes, edges a vector of vectors of node indices), each a vector of
+  nodes, dependencies first (Tarjan's, iterative)."
+  [^long n edges]
+  (let [index (long-array n -1) low (long-array n) on (boolean-array n) stack (ArrayList.) out (ArrayList.) counter (long-array 1)]
+    (dotimes [s n]
+      (when (neg? (aget index s))
+        (let [work (ArrayList.)]
+          (.add work (long-array [s 0]))
+          (aset index s (aget counter 0)) (aset low s (aget counter 0)) (aset counter 0 (inc (aget counter 0)))
+          (.add stack s) (aset on s true)
+          (while (pos? (.size work))
+            (let [^longs fr (.get work (dec (.size work))) v (aget fr 0) i (aget fr 1) es (nth edges v)]
+              (if (< i (count es))
+                (let [w (long (nth es i))]
+                  (aset fr 1 (inc i))
+                  (cond (neg? (aget index w))
+                        (do (aset index w (aget counter 0)) (aset low w (aget counter 0)) (aset counter 0 (inc (aget counter 0)))
+                            (.add stack w) (aset on w true) (.add work (long-array [w 0])))
+                        (aget on w) (aset low v (min (aget low v) (aget index w)))))
+                (do (.remove work (int (dec (.size work))))
+                    (when (pos? (.size work))
+                      (let [^longs pf (.get work (dec (.size work))) u (aget pf 0)] (aset low u (min (aget low u) (aget low v)))))
+                    (when (= (aget low v) (aget index v))
+                      (let [comp (loop [acc []] (let [w (long (.remove stack (int (dec (.size stack)))))] (aset on w false)
+                                                  (if (= w v) (conj acc w) (recur (conj acc w)))))]
+                        (.add out comp)))))))))
+      )
+    (vec out)))
+
+(defn content-keys
+  "Each unit's content key, or nil when it names a unit the file does not hold (directly or through the units it names): a
+  component of the reference graph (a cycle of units taken as one) hashed from its members' names and by-name keys, in name
+  order, and the content keys of the units it names outside it; each member's key that hash and its name."
+  [names keys refs]
+  (let [n (count names)
+        ix (into {} (map-indexed (fn [i nm] [nm i]) names))
+        missing (vec (for [rs refs] (boolean (some #(not (contains? ix %)) rs))))
+        edges (vec (for [rs refs] (vec (distinct (keep ix rs)))))
+        out (object-array n)
+        bad (boolean-array n)]
+    (doseq [comp (sccs n edges)]
+      (let [members (sort-by #(k/pr-data (names %)) comp)
+            in (set comp)
+            ext (sort-by #(k/pr-data (names %)) (distinct (for [v comp w (edges v) :when (not (in w))] w)))]
+        (if (or (some #(nth missing %) comp) (some #(aget bad (int %)) ext))
+          (doseq [v comp] (aset bad (int v) true))
+          (let [h (apply sha256 "arbace-scc 1\n"
+                         (concat (mapcat (fn [v] [(str (k/pr-data (names v)) "\n") (nth keys v)]) members)
+                                 (mapcat (fn [w] [(str (k/pr-data (names w)) "\n") (aget out (int w))]) ext)))]
+            (doseq [v comp] (aset out (int v) (sha256 "arbace-content 1\n" h (k/pr-data (names v)))))))))
+    (vec (for [i (range n)] (when-not (aget bad i) (aget out i))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the file (§16.2)
+
+(defn- emit-section! [^java.io.ByteArrayOutputStream e ^long id ^bytes data]
+  (emit-byte! e id) (emit-varint! e (alength data)) (put-bytes! e data))
+
+(defn encode-file
+  "An .aeb file of units, each {:name :header :forms :dialects :layer :refs} (or {:name :section BYTES :base-line :dialects}
+  for a section made elsewhere): {:bytes :entries [{:name :offset :length :base-line :key :content}]}. refs: the names of
+  the units a unit names (its content key's graph)."
+  [units]
+  (let [secs (mapv #(if (:section %) {:bytes (:section %) :base-line (:base-line % 0)} (encode-unit %)) units)
+        names (mapv :name units)
+        _ (when-not (= (count names) (count (set names)))
+            (throw (ex-info (str "enc: a name given to two units: " (k/pr-data (first (for [[nm c] (frequencies names) :when (> (long c) 1)] nm)))) {})))
+        keys (mapv #(by-name-key (:bytes %)) secs)
+        cks (content-keys names keys (mapv #(vec (:refs %)) units))
+        dvs (reduce (fn [m [n v]] (if (and (contains? m n) (not= v (m n)))
+                                    (throw (ex-info (str "enc: dialect " n " at two versions in one file") {}))
+                                    (assoc m n v)))
+                    (sorted-map) (mapcat :dialects units))
+        dsec (let [e (baos)] (emit-varint! e (count dvs)) (doseq [[n v] dvs] (emit-text! e n) (emit-varint! e v)) (.toByteArray e))
+        offs (reductions + 0 (map #(alength ^bytes (:bytes %)) secs))
+        entries (mapv (fn [nm s kk ck off] {:name nm :offset off :length (alength ^bytes (:bytes s)) :base-line (:base-line s) :key kk :content ck})
+                      names secs keys cks offs)
+        isec (let [e (baos)]
+               (emit-varint! e (count entries))
+               (doseq [{:keys [name offset length base-line key content]} entries]
+                 (emit-text! e (k/pr-data name)) (emit-byte! e (if content 1 0)) (emit-signed! e base-line)
+                 (emit-varint! e offset) (emit-varint! e length) (put-bytes! e key) (when content (put-bytes! e content)))
+               (.toByteArray e))
+        pre (baos)
+        _ (do (put-bytes! pre magic) (emit-varint! pre container-version) (emit-section! pre 0 dsec)
+              (emit-byte! pre 1) (emit-varint! pre (+ (alength isec) 32)) (put-bytes! pre isec))
+        digest (sha256 (.toByteArray pre))
+        usec (let [e (baos)] (doseq [s secs] (put-bytes! e (:bytes s))) (.toByteArray e))]
+    (put-bytes! pre digest)
+    (emit-section! pre 2 usec)
+    {:bytes (.toByteArray pre) :entries entries}))
+
+(defn- bytes-at ^bytes [^bytes b ^longs pos ^long end ^long n]
+  (let [p (aget pos 0)] (when (> (+ p n) end) (fail! "unexpected end of the data" p)) (aset pos 0 (+ p n)) (java.util.Arrays/copyOfRange b (int p) (int (+ p n)))))
+
+(defn read-file-index
+  "An .aeb file's dialects and index: {:dialects [[NAME VERSION] ...] :entries [...] :units [START END]}; the magic, the
+  container's version, the sections' framing, the dialects and the index's digest checked."
+  [^bytes b reg]
+  (let [end (alength b) pos (long-array 1)]
+    (when (or (< end 4) (not (java.util.Arrays/equals magic (java.util.Arrays/copyOfRange b 0 4)))) (fail! "not an .aeb file (its magic)" 0))
+    (aset pos 0 4)
+    (let [v (read-varint! b pos end)]
+      (when-not (= v container-version) (fail! (str "container version " v ": this reader knows version " container-version) 4)))
+    (let [secs (loop [out {} last -1]
+                 (if (>= (aget pos 0) end) out
+                     (let [at (aget pos 0) id (byte! b pos end) len (read-varint! b pos end) p (aget pos 0)]
+                       (when (> id 2) (fail! (str "unknown section " id) at))
+                       (when (<= id last) (fail! (str "section " id " out of order") at))
+                       (when (> len (- end p)) (fail! (str "section " id " of " len " bytes runs past the data (" (- end p) " left)") at))
+                       (aset pos 0 (+ p len))
+                       (recur (assoc out id [p (+ p len) at]) id))))
+          _ (doseq [id [0 1 2]] (when-not (secs id) (fail! (str "section " id " missing") end)))
+          [ds de] (secs 0)
+          dp (long-array [ds])
+          dvs (vec (for [_ (range (count! b dp de))] (let [n (read-text! b dp de)] [n (read-varint! b dp de)])))
+          _ (check-dialects! reg dvs ds)
+          _ (when-not (= (aget dp 0) de) (fail! "trailing bytes in the dialects section" (aget dp 0)))
+          [is ie iat] (secs 1)
+          ip (long-array [is])
+          entries (vec (for [_ (range (count! b ip ie))]
+                         (let [at (aget ip 0)
+                               nm (first (k/read-forms (read-text! b ip ie)))
+                               f (byte! b ip ie)
+                               _ (when (> f 1) (fail! (str "index flags " f ": reserved bits set") at))
+                               bl (read-signed! b ip ie) off (read-varint! b ip ie) len (read-varint! b ip ie)
+                               kk (bytes-at b ip ie 32) ck (when (= f 1) (bytes-at b ip ie 32))]
+                           {:name nm :base-line bl :offset off :length len :key kk :content ck})))
+          dig-at (aget ip 0)
+          _ (when-not (= (+ dig-at 32) ie) (fail! "the index's entries and digest do not fill its section" dig-at))
+          digest (java.util.Arrays/copyOfRange b (int dig-at) (int ie))
+          _ (when-not (or (stubbed? :digest) (java.util.Arrays/equals digest (sha256 (java.util.Arrays/copyOfRange b 0 (int dig-at)))))
+              (fail! "the index's digest does not hold" dig-at))
+          [us ue] (secs 2)]
+      (loop [es entries off 0]
+        (if (empty? es)
+          (when-not (= (+ us off) ue) (fail! "the units section holds bytes no unit owns" (+ us off)))
+          (let [{:keys [offset length]} (first es)]
+            (when-not (= offset off) (fail! (str "unit " (k/pr-data (:name (first es))) " not where the one before it ends") us))
+            (when (> (+ us offset length) ue) (fail! (str "unit " (k/pr-data (:name (first es))) " runs past the units section") us))
+            (recur (rest es) (+ (long off) (long length))))))
+      {:dialects dvs :entries entries :units [us ue] :digest-at dig-at})))
+
+(defn decode-entry
+  "One unit of the file, lazily: its section alone decoded, after its bytes are checked against its by-name key."
+  [^bytes b idx entry reg]
+  (let [[us _] (:units idx) s (+ (long us) (long (:offset entry))) e (+ s (long (:length entry)))
+        sec (java.util.Arrays/copyOfRange b (int s) (int e))]
+    (when-not (or (stubbed? :unit-key) (java.util.Arrays/equals ^bytes (:key entry) (by-name-key sec)))
+      (fail! (str "unit " (k/pr-data (:name entry)) "'s bytes do not hash to its by-name key") s))
+    (let [u (decode-unit b s e (:base-line entry) reg)
+          fd (into {} (:dialects idx))]
+      (doseq [[n v] (:dialects u)]
+        (when-not (or (= v (fd n)) (stubbed? :dialect-version) (stubbed? :dialect-known))
+          (fail! (str "unit " (k/pr-data (:name entry)) "'s dialect " n " " v " is not the file's") s)))
+      (assoc u :name (:name entry)))))
+
+(defn decode-file
+  "Every unit of an .aeb file, in the index's order: {:dialects :entries :units [{:name :header :forms :dialects :layer}]}."
+  [^bytes b reg]
+  (let [idx (read-file-index b reg)]
+    (assoc idx :units (mapv #(decode-entry b idx % reg) (:entries idx)))))
+
+(defn decode-named
+  "One unit by its name, read lazily (the dialects, the index and its own section)."
+  [^bytes b nm reg]
+  (let [idx (read-file-index b reg)]
+    (when-let [e (first (filter #(= nm (:name %)) (:entries idx)))] (decode-entry b idx e reg))))
+
+(defn print-units "The text of decoded units: each unit's printed text with its layer, one after the other." ^String [units]
+  (apply str (map (fn [u] (apply-layer (printed (:header u) (:forms u)) (:layer u))) units)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a text's units (CR6-D7 (a)): a kernel unit in a .core file, a top-level form in a crop's forms file
+
+(defn crop-dialect
+  "A crop's forms file's dialect, by its tree: jdk/ the Java forms, tamago/ the Go forms, musl's forms cache C's forms, else
+  Clojure's."
+  ^String [^String path]
+  (cond (str/includes? path "jdk/") "java-forms"
+        (str/includes? path "tamago/") "go-forms"
+        (str/includes? path "ci-musl-forms") "c-forms"
+        :else "clojure"))
+
+(defn- form-name [x]
+  (if (and (seq? x) (symbol? (first x)))
+    (let [s (second x)]
+      (if (or (symbol? s) (string? s) (keyword? s) (number? s))
+        [(first x) (if (symbol? s) (with-meta s nil) s)]
+        [(first x)]))
+    [:form]))
+
+(defn- dedupe-names
+  "Names made unique in order: a name met before taken again as [NAME K], K its occurrence (2, 3, ...)."
+  [names]
+  (let [seen (HashMap.)]
+    (mapv (fn [nm] (let [c (long (or (.get seen nm) 0))] (.put seen nm (inc c)) (if (zero? c) nm [nm (inc c)]))) names)))
+
+(defn kernel-unit-name "A kernel unit's name: its :source's :unit, else its :source, else nil." [header]
+  (let [s (when (map? header) (:source header))] (or (:unit s) s)))
+
+(defn text-units
+  "A file's text as units [{:name :header :forms :text :dialects}], each unit's text the file's from its first token to the
+  next unit's (the first from the file's start), so that the units' texts are the file's one after the other. A .core file's
+  units are its (core/unit H) headers each with the forms after it; a crop's forms file's each top-level form."
+  [reg ^String path ^String text]
+  (let [core? (str/ends-with? path ".core")
+        forms (if core? (k/read-forms text) (read-text path text))
+        lx (lex text)
+        spans (form-spans lx)
+        crop (crop-dialect path)
+        header? #(and (seq? %) (= 'core/unit (first %)) (= 2 (count %)))
+        whole (fn [] [{:name [:file] :header nil :forms forms :text text :dialects [[crop (reg crop)]]}])]
+    (cond
+      (not= (count spans) (count forms)) (whole)
+      (empty? forms) (whole)
+      (and core? (not (header? (first forms)))) (whole)
+      :else
+      (let [starts (if core? (vec (keep-indexed (fn [i x] (when (header? x) i)) forms)) (vec (range (count forms))))
+            groups (map vector starts (concat (rest starts) [(count forms)]))
+            off (fn [i] (if (zero? (long i)) 0 (aget ^longs (:s lx) (long (first (spans i))))))
+            us (vec (for [[a z] groups]
+                      (let [fs (subvec forms a z)
+                            h (when core? (second (first fs)))
+                            body (if core? (vec (rest fs)) fs)]
+                        {:header h :forms body
+                         :text (subs text (off a) (if (= z (count forms)) (.length text) (off z)))
+                         :base-name (if core? (or (kernel-unit-name h) [:unit]) (form-name (first fs)))
+                         :dialects (if core? (unit-dialects reg h body crop) [[crop (reg crop)]])})))
+            names (dedupe-names (map :base-name us))]
+        (mapv (fn [u nm] (-> u (dissoc :base-name) (assoc :name nm))) us names)))))
+
+(defn with-layers "Units with their layers, each its text against its printed text." [units]
+  (mapv #(-> % (assoc :layer (layer-of (:text %) (printed (:header %) (:forms %))))) units))
+
+(def ^:dynamic *refs-fn*
+  "A unit's references, the names of the units it names, for its content key (the flat units' are arbace.kernel.units's)."
+  (fn [_] []))
+
+(defn encode-text
+  "A file's text as an .aeb: {:bytes :entries :units}."
+  [reg ^String path ^String text]
+  (let [us (with-layers (text-units reg path text))
+        us (mapv #(assoc % :refs (*refs-fn* %)) us)]
+    (assoc (encode-file us) :units us)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the round trip (§16.12, 1)
+
+(defn file-roundtrip
+  "One file: text -> units (the reader's forms and the layer) -> bytes -> units, the same forms (kind, value, metadata and
+  positions at every depth), printed the text byte for byte, encoded again the same bytes. {:ok :note :units :text-bytes
+  :enc-bytes :layer-bytes :read-ns :layer-ns :enc-ns :dec-ns :print-ns}."
+  [reg ^String path ^String s]
+  (let [t0 (System/nanoTime) us (text-units reg path s)
+        t1 (System/nanoTime) us (with-layers us) us (mapv #(assoc % :refs (*refs-fn* %)) us)
+        t2 (System/nanoTime) {:keys [^bytes bytes]} (encode-file us)
+        t3 (System/nanoTime) dec (decode-file bytes reg)
+        t4 (System/nanoTime) txt (print-units (:units dec))
+        t5 (System/nanoTime)
+        d (some (fn [[a b]] (or (difference (:header a) (:header b) [:header]) (difference (:forms a) (:forms b) [(:name a)]))) (map vector us (:units dec)))
+        again (:bytes (encode-file (mapv (fn [u r] (assoc u :refs (:refs r))) (:units dec) us)))
+        layer-bytes (reduce + 0 (for [u us :when (:layer u)] (let [e (baos)] (emit-layer! e (new-table) (:layer u)) (.size e))))]
+    {:ok (and (nil? d) (= txt s) (java.util.Arrays/equals bytes ^bytes again))
+     :note (cond d (str "decoded forms differ at " (pr-str (first d)) ": " (second d))
+                 (not= txt s) (str "printed again, other bytes (" (count txt) " chars against " (count s) ")")
+                 (not (java.util.Arrays/equals bytes ^bytes again)) "encoded again, other bytes"
+                 :else "the same forms; the text byte for byte; encoded again byte for byte")
+     :units (count us) :layers (count (filter :layer us))
+     :text-bytes (alength (.getBytes s "UTF-8")) :enc-bytes (alength bytes) :layer-bytes layer-bytes
+     :read-ns (- t1 t0) :layer-ns (- t2 t1) :enc-ns (- t3 t2) :dec-ns (- t4 t3) :print-ns (- t5 t4)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checks (§16.12, 2) and the verbs
+
+(def crop-samples
+  "Crops' forms files the check round-trips beside the kernel's samples (small; the whole trees are the proof run's)."
+  ["jdk/forms/javax/script.ae" "jdk/forms/javax/management/StandardMBean.ae" "tamago/goroot/go/bytes.ae"])
+
+(defn- varint-edges []
+  (for [[v len] [[0 1] [127 1] [128 2] [16383 2] [16384 3] [(dec (bit-shift-left 1 49)) 7] [(bit-shift-left 1 49) 8]
+                 [(dec (bit-shift-left 1 56)) 8] [(bit-shift-left 1 56) 9] [-1 9] [Long/MIN_VALUE 9]]]
+    (let [e (baos) _ (emit-varint! e v) b (.toByteArray e) pos (long-array 1)
+          back (read-varint! b pos (alength b))
+          es (baos) _ (emit-signed! es v) bs (.toByteArray es) ps (long-array 1)
+          sback (read-signed! bs ps (alength bs))]
+      [:varint (str v) (and (= len (alength b)) (= v back) (= (aget pos 0) (alength b)) (= v sback) (= (aget ps 0) (alength bs))
+                            (= len (vsize v)))
+       (str (alength b) " byte(s), signed " (alength bs))])))
+
+(defn- refused
+  "The message a decode of the bytes is refused with, or nil."
+  [f]
+  (try (f) nil (catch arbace.lang.ExceptionInfo e (.getMessage e))))
+
+(defn- control
+  "A negative control: (f) must be refused with a message holding expect; with stub, (f) under that check stubbed must not
+  be refused (or be refused by another check)."
+  [nm f ^String expect stub]
+  (let [r (refused f)
+        ok (boolean (and r (str/includes? r expect)))
+        sr (when stub (binding [*stub* #{stub}] (refused f)))
+        sok (or (nil? stub) (not (and sr (str/includes? sr expect))))]
+    [:control nm (and ok sok)
+     (str (if r (str "refused: " r) "not refused")
+          (when stub (str "; with " (name stub) " stubbed: " (if sr (str "refused: " sr) "not refused"))))]))
+
+(defn- flip ^bytes [^bytes b ^long i] (let [c (aclone b)] (aset-byte c i (unchecked-byte (bit-xor 0x01 (long (aget c i))))) c))
+
+(defn- index-of ^long [^bytes b ^bytes needle]
+  (let [n (alength b) m (alength needle)]
+    (loop [i 0] (cond (> (+ i m) n) -1
+                      (java.util.Arrays/equals (java.util.Arrays/copyOfRange b (int i) (int (+ i m))) needle) i
+                      :else (recur (inc i))))))
+
+(defn- raw-section
+  "A unit's section written by hand: no texts, no dialects, no positions (or n positions), then the bytes given."
+  ^bytes [npos & xs]
+  (let [e (baos)] (emit-varint! e 0) (emit-varint! e 0) (emit-varint! e npos) (dotimes [_ npos] (emit-signed! e 0) (emit-varint! e 1))
+    (doseq [x xs] (emit-byte! e x)) (.toByteArray e)))
+
+(defn check
+  "The samples' round trips (text -> bytes -> text byte for byte, bytes -> forms -> bytes), the dialects against their
+  definitions, the edges, back-references and positions, and the negative controls: [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (binding [*root* root]
+    (let [reg (registry root)
+          dir (str root "/test/core/kernel/")
+          fs (concat (map #(str dir %) (sort (filter #(str/ends-with? % ".core") (.list (java.io.File. dir)))))
+                     (map #(str root "/" %) crop-samples))
+          rts (for [f fs]
+                (let [r (try (file-roundtrip reg f (slurp f)) (catch Exception e {:ok false :note (str "threw: " (.getMessage e))}))]
+                  [:sample (str/replace f (str root "/") "") (:ok r)
+                   (str (:note r) "; " (:units r) " unit(s), " (:layers r) " with a layer; " (:text-bytes r) " bytes of text, " (:enc-bytes r) " encoded")]))
+          dps (for [[n ok d] (dialects-problems root)] [:dialect n ok d])
+          tps (for [[t ok d] (tables-problems root)] [:table t ok d])
+          dctl (let [ps (dialects-problems root #(if (= % "num") (str (dialect-defs root %) " ") (dialect-defs root %)))
+                     hit (some (fn [[n ok d]] (when (and (= n "num") (not ok)) d)) ps)]
+                 [:control "dialect-table-changed" (boolean (and hit (str/includes? hit "unchanged")))
+                  (if hit (str "refused: num " hit) "not refused")])
+          ;; CR6-Q-D5 (a): a version raised as a trailing form after the table is refused by name
+          dtrail (let [p (dialects-form-problem (str (slurp (str root "/test/core/dialects.edn"))
+                                                     "\n[\"unit\" 99 \"" (apply str (repeat 64 "0")) "\"]\n"))]
+                   [:control "dialect-trailing-form" (boolean (and p (str/includes? p "\"unit\" 99")))
+                    (if p (str "refused: " p) "not refused")])
+          texts ["" "a" "\u0000" "é" "€" "😀" "\ud800" "x\udc00y" "\udc00\ud800" "\ud800𐀀"]
+          tr (let [{:keys [bytes]} (encode-unit {:header nil :forms [texts] :dialects []})
+                   back (first (:forms (decode-unit bytes 0 (alength ^bytes bytes) 0 reg)))]
+               [:texts (str (count texts) " edge texts (NUL, 2, 3 and 4 bytes, unpaired surrogates)") (and (= texts back) (nil? (difference [texts] [back])))
+                (str (alength ^bytes bytes) " bytes, decoded to the same texts")])
+          ;; back-references: a subtree met thrice is written once, and decoded as one object
+          shared (list 'op [] 'flat.load ['%0] :attrs {:ty "i32"} :type (list 'fn ['i64] ['i64]))
+          br (let [plain (:bytes (encode-unit {:header nil :forms [shared] :dialects []}))
+                   {:keys [bytes]} (encode-unit {:header nil :forms [shared [shared shared]] :dialects []})
+                   [a [b c]] (:forms (decode-unit bytes 0 (alength ^bytes bytes) 0 reg))]
+               [:backref "a subtree met three times" (and (= a shared) (identical? b c) (identical? a b)
+                                                          (< (alength ^bytes bytes) (+ (alength ^bytes plain) 12)))
+                (str (alength ^bytes plain) " bytes once, " (alength ^bytes bytes) " thrice; decoded as one object")])
+          ;; positions: a back-reference to a positioned subtree gives its own positions
+          pp (let [xs (read-text "x.ae" "(a (b c) (d e))\n(a (b c)\n (d e))\n")
+                   {:keys [bytes base-line]} (encode-unit {:header nil :forms xs :dialects []})
+                   ys (:forms (decode-unit bytes 0 (alength ^bytes bytes) base-line reg))]
+               [:positions "a positioned subtree met twice, at other places" (nil? (difference xs ys))
+                (str (alength ^bytes bytes) " bytes; the second's positions its own: " (pr-str (meta (nth (second ys) 2))))])
+          ;; the controls, each on a file of the samples
+          sample (str root "/test/core/kernel/c-sample.core")
+          {sb :bytes} (encode-text reg sample (slurp sample))
+          ^bytes sb sb
+          idx (read-file-index sb reg)
+          [us _] (:units idx)
+          name-at (index-of sb (text-bytes "twice"))
+          one (fn [sec] (:bytes (encode-file [{:name [:x] :section sec :base-line 0 :dialects []}])))
+          forged (fn [dialects] (:bytes (encode-file [{:name [:x] :header nil :forms [1] :dialects dialects}])))
+          dcd #(decode-file % reg)
+          cs [(control "flipped-byte" #(dcd (flip sb name-at)) "do not hash to its by-name key" :unit-key)
+              (control "flipped-index-byte" #(dcd (flip sb (+ (long (first (:units idx))) -40))) "the index's digest does not hold" :digest)
+              (control "bad-digest" #(dcd (flip sb (+ 3 (long (:digest-at idx))))) "the index's digest does not hold" :digest)
+              (control "truncated" #(dcd (java.util.Arrays/copyOf sb (int (- (alength sb) 7)))) "runs past the data" nil)
+              (control "dialect-version" #(dcd (forged [["clojure" 99]])) "dialect clojure version 99: this reader is built for version" :dialect-version)
+              (control "dialect-unknown" #(dcd (forged [["nosuch" 1]])) "unknown dialect nosuch" :dialect-known)
+              (control "map-order" #(binding [*disorder* true] (dcd (:bytes (encode-file [{:name [:x] :header nil :forms [{:a 1 :b 2}] :dialects []}]))))
+                       "a map's keys out of the printer's order" :order)
+              (control "set-order" #(binding [*disorder* true] (dcd (:bytes (encode-file [{:name [:x] :header nil :forms [#{:a :b}] :dialects []}]))))
+                       "a set's members out of the printer's order" :order)
+              (control "unknown-tag" #(dcd (one (raw-section 0 99))) "unknown tag 99" nil)
+              ;; phase 1's controls of the table and the counts, on a section written by hand
+              (control "table-cut" #(dcd (one (byte-array (map unchecked-byte [0x03 0x0b 0x61 0x62])))) "text 0 of 5 bytes runs past the data" nil)
+              (control "string-index" #(dcd (one (raw-section 0 5 0x07))) "string index 3 past the table's 0" nil)
+              (control "surrogate-halves" #(dcd (one (byte-array (map unchecked-byte [0x03 0x0d 0xed 0xa0 0x80 0xed 0xb0 0x80 0x01 0x01 0x01 0x01 0x00]))))
+                       "a surrogate pair written as two halves" nil)
+              (control "count-past-data" #(dcd (one (raw-section 0 8 0xc9))) "a count of 100 past the data" nil)
+              (control "backref-range" #(dcd (one (raw-section 0 17 (bit-or (bit-shift-left 5 1) 1)))) "back-reference 5 past the unit's 0 subtrees" nil)
+              (control "positions-left" #(dcd (one (raw-section 1 0 1 0))) "1 positions left unused" nil)
+              (control "trailing" #(dcd (one (raw-section 0 0 1 0 0))) "trailing bytes in a unit's section" nil)
+              (control "unknown-section" #(dcd (let [e (baos)] (put-bytes! e sb) (emit-section! e 3 (byte-array 0)) (.toByteArray e))) "unknown section 3" nil)
+              (control "container-version" #(dcd (let [c (aclone sb)] (aset-byte c 4 (unchecked-byte (bit-or (bit-shift-left 2 1) 1))) c))
+                       "container version 2" nil)]
+          ;; the tables' controls (queue 721): a bare quote put back in dc.prompt's doc, an unknown key on obj.new
+          known (known-keys root)
+          tjudge (fn [t edit] #(when-let [p (first (table-problems t (edit (slurp (str root "/" t))) known))] (throw (ex-info p {}))))
+          tcs [(control "table-bare-quote" (tjudge "test/core/control.edn" #(str/replace-first % ":tag \\\"python\\\"" ":tag \"python\""))
+                        "test/core/control.edn: dc.prompt has the key python" :table-keys)
+               (control "table-unknown-key" (tjudge "test/core/managed.edn" #(str/replace-first % "{:name obj.new " "{:name obj.new :docs true "))
+                        "test/core/managed.edn: obj.new has the key :docs" :table-keys)]]
+      (vec (concat rts dps tps [dctl dtrail tr br pp] (varint-edges) cs tcs)))))
+
+(defn- args-files [xs] (vec (mapcat #(if (str/starts-with? % "@") (remove str/blank? (str/split-lines (slurp (subs % 1)))) [%]) xs)))
+
+(defn- ms [^long ns] (quot ns 1000000))
+
+(defn -main [& args]
+  (let [root (or (System/getenv "ARBACE_ROOT") ".")
+        reg #(registry root)]
+    (case (first args)
+      "roundtrip" (let [bad (atom 0) tot (atom {})]
+                    (doseq [f (args-files (rest args))]
+                      (let [r (try (file-roundtrip (reg) f (slurp f)) (catch Exception e {:ok false :note (str "threw: " (.getMessage e))}))]
+                        (when-not (:ok r) (swap! bad inc))
+                        (swap! tot (fn [t] (merge-with + (update t :files (fnil inc 0)) (select-keys r [:units :layers :text-bytes :enc-bytes :layer-bytes :read-ns :layer-ns :enc-ns :dec-ns :print-ns]))))
+                        (when (or (not (:ok r)) (System/getenv "ENC_VERBOSE"))
+                          (println (str "   " (if (:ok r) "ok  " "FAIL") " " f ": " (:note r) " (" (:text-bytes r) " -> " (:enc-bytes r) " bytes)")))))
+                    (let [t @tot]
+                      (println (str "enc roundtrip: " (:files t 0) " file(s), " @bad " failed; " (:units t 0) " units, " (:layers t 0) " with a layer; text "
+                                    (:text-bytes t 0) " bytes, encoded " (:enc-bytes t 0) " bytes (the layers' sections " (:layer-bytes t 0) "); read "
+                                    (ms (:read-ns t 0)) " ms, layer " (ms (:layer-ns t 0)) " ms, encode " (ms (:enc-ns t 0)) " ms, decode "
+                                    (ms (:dec-ns t 0)) " ms, print " (ms (:print-ns t 0)) " ms")))
+                    (when (pos? (long @bad)) (System/exit 1)))
+      "encode" (let [[_ f out] args {:keys [^bytes bytes]} (encode-text (reg) f (slurp f))]
+                 (with-open [o (java.io.FileOutputStream. ^String out)] (.write o bytes)))
+      "print" (let [b (java.nio.file.Files/readAllBytes (java.nio.file.Paths/get ^String (second args) (into-array String [])))]
+                (print (print-units (:units (decode-file b (reg))))) (flush))
+      "verify" (let [bad (atom 0)]
+                 (doseq [f (args-files (rest args))]
+                   (let [b (java.nio.file.Files/readAllBytes (java.nio.file.Paths/get ^String f (into-array String [])))
+                         r (try (let [d (decode-file b (reg))
+                                      again (:bytes (encode-file (mapv #(assoc % :refs (*refs-fn* %)) (:units d))))]
+                                  (if (java.util.Arrays/equals b ^bytes again) nil "encoded again, other bytes"))
+                                (catch Exception e (.getMessage e)))]
+                     (if r (do (swap! bad inc) (println (str "   FAIL " f ": " r))) (println (str "   ok   " f)))))
+                 (when (pos? (long @bad)) (System/exit 1)))
+      "index" (let [b (java.nio.file.Files/readAllBytes (java.nio.file.Paths/get ^String (second args) (into-array String [])))
+                    idx (read-file-index b (reg))]
+                (println (str "dialects " (k/pr-data (:dialects idx))))
+                (doseq [{:keys [name base-line length key content]} (:entries idx)]
+                  (println (str (k/pr-data name) "\t" base-line "\t" length "\t" (hex key) "\t" (if content (hex content) "-")))))
+      "dialects" (let [ps (concat (dialects-problems (second args)) (tables-problems (second args)))]
+                   (doseq [[n ok d] ps] (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)))
+                   (when (some #(not (second %)) ps) (System/exit 1)))
+      "check" (let [rs (check (second args)) bad (remove #(nth % 2) rs)]
+                (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+                (println (str "core.enc: " (count rs) " check(s), " (count bad) " failed"))
+                (when (seq bad) (System/exit 1)))
+      (do (println "usage: arbace.kernel.enc check ROOT | roundtrip FILE|@LIST... | encode FILE OUT | print FILE.aeb | verify FILE.aeb... | index FILE.aeb | dialects ROOT")
+          (System/exit 2)))))

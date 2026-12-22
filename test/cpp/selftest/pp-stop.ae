@@ -1,0 +1,58 @@
+;; queue 876: the native C++ reader's refusal of a file whose preprocessing stopped (arbace.repr.cpp.native/pp-stop), in both modes: the
+;; reader once gave the forms before a missing header, with no message. Each program of DIR (the first argument) is read; `want` is
+;; the refusal's message, or the number of top-level forms where the file is read to its end. Read with the Clojure reader.
+(ns cpp-selftest-pp-stop (:require [arbace.repr.cpp :as rc] arbace.repr.cpp.rtcheck [arbace.string :as str]))
+
+(def want
+  {"miss1.cpp" "miss1.cpp:1:10: include file not found: \"no/such_header.h\""
+   "miss2.cpp" "miss2.cpp:2:10: include file not found: \"no/such_header.h\""
+   "last.cpp" "last.cpp:2:10: include file not found: <no/such_header.h>"          ; nothing after it, and the header's text is still missing
+   "nested.cpp" "nested.h:2:10: include file not found: \"no/such_header.h\""      ; in a header of the file's
+   "embed.cpp" "embed.cpp:2:2: \"no/such_file.bin\": No such file or directory"
+   "empty.cpp" "empty.cpp:2:16: invalid argument"
+   "panic.cpp" "panic.h:3:3: unterminated argument list invoking macro 'f'"  ; the end of the header the call is in
+   "last2.cpp" "last2.cpp:2:10: include file not found: \"no/such_header.h\""      ; the stop in the last line, with no new-line
+   "said5.cpp" "said5.cpp:2:10: include file not found: \"no/such_header.h\""      ; a stop after an #error that reads as another
+   "comment.cpp" "comment.cpp:2:1: comment not terminated"                         ; the rest of the file in the comment
+   "comment2.cpp" "comment2.cpp:3:1: comment not terminated"                       ; opened in a group not taken
+   "comment3.cpp" "comment3.cpp:1:27: comment not terminated"                      ; after a raw string with a quote in it
+   "comment5.cpp" "comment5.cpp:2:27: comment not terminated"                      ; the same under another name (#line)
+   "comment7.cpp" "comment7.cpp:2:13: comment not terminated"                      ; on an #error's own line
+   "comment4.cpp" 3 "comment6.cpp" 4                                               ; a header's, and a raw string that looks like one
+   ;; queue 878: an #error whose own text reads as a stop (review 878's three, and a comment's); a raw string and an #if without their ends
+   "said1.cpp" 3 "said2.cpp" 3 "said3.cpp" 3 "said4.cpp" 3 "said6.cpp" 3 "raw.cpp" 2 "cond.cpp" 2
+   ;; read to their ends: an #error does not stop the preprocessor, nor does an include that is not run or is dropped
+   "error.cpp" 3 "guarded.cpp" 1 "found.cpp" 2 "udl.cpp" 2})
+
+(let [dir (first *command-line-args*) bad (atom 0)
+      check (fn [ok nm msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") nm msg))
+      files (sort (filter #(str/ends-with? % ".cpp") (map #(.getName ^java.io.File %) (.listFiles (java.io.File. ^String dir)))))]
+  (check (= files (sort (keys want))) "programs" (str (count files)))
+  (doseq [nm files full [false true]]
+    (let [w (want nm)
+          r (try (rc/read-cpp-native (str dir "/" nm) nm "gnu++20" [] full) (catch Throwable x {:crash (str x)}))
+          got (cond (:crash r) (str "crash: " (:crash r)) (= :pp-stopped (:refused r)) (:message r) (:refused r) (str r) :else (count (:forms r)))]
+      (check (= w got) (str nm (when full " :full")) (if (number? got) (str got " forms") (str "refused: " got)))))
+  ;; a file that embeds itself (#embed __FILE__, its name relative to DIR): refused as it is, read to its end with the option the round
+  ;; trip gives it (rtcheck/self-embed-args), and its forms without a path of this checkout
+  (let [nm "embeds/self.cpp" src (str dir "/" nm)
+        rd (fn [args full] (rc/read-cpp-native src nm "gnu++20" args full))
+        args (@#'arbace.repr.cpp.rtcheck/self-embed-args src dir [])]
+    (check (= (:message (rd [] false)) "embeds/self.cpp:3:2: \"embeds/self.cpp\": No such file or directory") nm "refused without the option")
+    (doseq [full [false true]]
+      (let [r (rd args full)]
+        (check (= 3 (count (:forms r))) (str nm (when full " :full")) (str (count (:forms r)) " forms " (or (:message r) "")))
+        (when-not (:refused r) (check (not (str/includes? (rc/unit-text r) dir)) (str nm (when full " :full")) "no path of this checkout in the forms")))))
+  ;; queue 878: the round trip's judge counts a refusal as the test's own verdict where its directives expect that error at that place
+  ;; (rtcheck/expected-stop?): each file of expects/ with whether it does; those -other.cpp name other words, another column, line,
+  ;; place or target. And the test that expects nothing, miss1.cpp.
+  (doseq [[nm expected] {"expects/words.cpp" true "expects/end.cpp" true "expects/end-main.cpp" true "expects/end-raw.cpp" true "miss1.cpp" false
+                         "expects/words-other.cpp" false "expects/column-other.cpp" false "expects/line-other.cpp" false
+                         "expects/target-other.cpp" false "expects/end-words-other.cpp" false "expects/end-place-other.cpp" false}]
+    (let [src (str dir "/" nm) r (rc/read-cpp-native src nm "gnu++20" [] false)
+          detail (str (name (:refused r :read)) ": " (:message r))]
+      (check (= expected (arbace.repr.cpp.rtcheck/expected-stop? src nm "gnu++20" [] detail)) nm
+             (str (if expected "expects: " "does not expect: ") detail))))
+  (println "pp-stop:" (count files) "programs," @bad "failing")
+  (shutdown-agents)
+  (System/exit (if (zero? @bad) 0 1)))

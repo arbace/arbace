@@ -3805,6 +3805,16 @@ already has `URL`, `URLSearchParams`, `fetch` over mounts with `Response` (`ok`,
 - **The sandbox is the default** (JSS27 (a), JSS75): checks always run sandboxed; a person running an app opens what it needs by
   flags (`--mount`, `--allow-net`, `--allow-env`, `--allow-run`), as Deno's do. It costs little because every host object is
   Arbace's.
+- **A child's signals are Bun's child's** (JS10.9, 2026-12-19): Bun's spawn resets every signal to SIG_DFL in the child before
+  its exec (oven-sh/bun at bun-v1.4.5, `src/jsc/bindings/bun-spawn.cpp`, lines 312-321, 476 and 478), so an ignore the parent
+  inherited never reaches a child. The child here is the driver, a Go program, and Go keeps an inherited SIG_IGN for SIGHUP and
+  SIGINT while os/exec cannot reset one; under the gate, whose steps run as background jobs (SIGINT and SIGQUIT ignored, SIGHUP
+  too under nohup), `spawn/caps`' children survived `killSignal: "SIGINT"` and `"SIGHUP"` (GG5's fourth clean run). So a driver
+  started as a child (`JSI_BUN_DEPTH` > 0) first sets every signal it finds ignored to SIG_DFL by a raw rt_sigaction
+  (`ResetChildSignals`, `go/arbace/js/bun/spawn.ae`; the top-level driver keeps its ignores, as Bun does). `bin/jsi bun --check`
+  starts every case with SIGHUP and SIGINT ignored (`bin/lib/jsi/bun.bash`'s `bun_sig_ignored`), the gate's dispositions by hand
+  too, so `spawn/caps` proves the reset in every run; `_control/spawn-child-signals-kept` (the driver's `--fault
+  child-signals-kept`, passed to the child, skips the reset) must fail.
 - **What stays out** (survey §10.2, unchanged): `Bun.build`, `$`, `bun:ffi`, Node-API, `Bun.Transpiler` beyond the stripper,
   `HTMLRewriter`, `Bun.WebView`, `Bun.SQL`, `Bun.redis`, S3, `Worker` and `worker_threads`, `bun install`, JSX, `bun:jsc` beyond
   its stubs, `Bun.plugin`, `Bun.password` (no bcrypt or argon2 in Go's std: a later slice with a port, or `golang.org/x/crypto` by

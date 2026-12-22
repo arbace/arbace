@@ -1,0 +1,57 @@
+# CR11's Go driver (queue task 708; doc/core/SPEC.md §25), sourced by bin/core-kernel (its $root, $work, $main) for
+# `bin/core-kernel go [--step N] [--from N] [--record] [--only ID...]`.
+#
+# The inputs are goi's corpus linux-test as Go forms of mode :full (CR11-G1 (a): bin/repr-go read --full --corpus linux-test,
+# .tmp/repr-go/forms/linux-test-full, its summary linux-test-full.tsv; GO_CORE_FORMS names another), each program's package
+# file checked by goi's checker (the standard library tamago/goroot's forms, CR11-G2 (a)), lowered into one unit, printed, read
+# back, checked, lifted to the input's forms and to the Go source's bytes (repr/go's printer, layout :full, against
+# $ARBACE_GOROOT/test), the lift's forms checked again and the unit its lift's lowering (arbace.kernel.go judge). A program the
+# checker rejects or the lowering does not take is a row of its class, never a failure. Rows in $work/go/rows.tsv (ID RESULT
+# CLASS MS DETAIL), the census of operations beside them. --step N: every Nth program of the summary's ok rows (--from N: from
+# the Nth, 0-based, so that slices --step N --from 0..N-1 cover it once); --only ID...: those programs. --record (the whole
+# corpus) writes test/core/kernel/go-results.edn; without it a run is judged against the record when it exists (no recorded
+# pass may fail). One process, the judge's GOMEMLIMIT 2GiB.
+
+run_go() {
+  local step=1 from=0 only= record= w forms src id d
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --step) step=$2; shift 2 ;;
+      --from) from=$2; shift 2 ;;
+      --record) record=1; shift ;;
+      --only) shift; only="$*"; break ;;
+      *) echo "core-kernel go: [--step N] [--from N] [--record] [--only ID...]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && { [ "$step" != 1 ] || [ -n "$only" ]; } && { echo "core-kernel go: --record records the whole corpus" >&2; return 2; }
+  forms=${GO_CORE_FORMS:-$root/.tmp/repr-go/forms/linux-test-full}
+  src=${ARBACE_GOROOT:-/root/tamago-go}/test
+  [ -s "$forms.tsv" ] || { echo "core-kernel go: $forms.tsv missing (bin/repr-go read --full --corpus linux-test)" >&2; return 1; }
+  [ -d "$src" ] || { echo "core-kernel go: $src missing (Go's test tree, ARBACE_GOROOT)" >&2; return 1; }
+  w=$work/go; rm -rf "${w:?}"; mkdir -p "$w"
+  if [ -n "$only" ]; then
+    printf '%s\n' $only
+  else
+    awk -F'\t' '$1 == "ok" { sub(/\.go$/, "", $2); print $2 }' "$forms.tsv" | awk -v s="$step" -v f="$from" '(NR - 1) % s == f'
+  fi | while read -r id; do
+    d=$(dirname "$id"); [ "$d" = . ] && d=
+    printf '%s\t%s\t%s\t%s\n' "$id" "$forms" "$forms/go/test/${id//-/_}.ae" "$src${d:+/$d}"
+  done > "$w/list.tsv"
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.go judge "$root" "$w/rows.tsv" "$w/list.tsv") 2> "$w/stderr.log"
+  local rc=$? rec=$root/test/core/kernel/go-results.edn
+  grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/stderr.log" >&2
+  [ -s "$w/rows.tsv" ] || return 1
+  if [ -n "$record" ]; then
+    { echo ';; CR11'"'"'s Go round trip (doc/core/SPEC.md §25; bin/core-kernel go --record): goi'"'"'s corpus linux-test as Go forms of mode'
+      echo ';; :full, each program checked, lowered into a unit, printed, read back, checked and lifted back to its forms and its Go'
+      echo ';; source'"'"'s bytes; every refusal counted by its class. Generated: :pass the units equal, :refused CLASS -> count, :failing ids.'
+      awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
+        END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
+              for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$w/rows.tsv"
+    } > "$rec"
+    echo "core.kernel go: recorded test/core/kernel/go-results.edn"
+  elif [ -f "$rec" ]; then
+    awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$w/rows.tsv" || rc=1
+  fi
+  return $rc
+}

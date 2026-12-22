@@ -1,0 +1,49 @@
+# The loaded closure of namespaces, for a cache's key (queue 795c; doc/core/SPEC.md §31.7): what a tool really loads when it
+# requires its namespaces, asked of the executable that runs it, never a hand list. Sourced by bin/lib/core/python-run (the
+# lowering's units) and bin/lib/core/python-build (repr/go's printer); writes nothing.
+#
+#   ns_closure_files EXE ROOT NS...   the namespaces EXE has loaded once it required NS... with ARBACE_PATH=ROOT
+#                                     (arbace.core/*loaded-libs*), each as its file under ROOT when it has one (NS a.b-c:
+#                                     a/b_c.ae), then every file those load ((load "X"): X.ae beside the loading file, or
+#                                     under ROOT when X starts with /), transitively; sorted paths, relative to ROOT. A
+#                                     namespace with no file under ROOT is EXE's own (stage 0 embeds arbace.core, arbace.string,
+#                                     arbace.walk, ...), which ns_closure_key's digest of EXE covers. Status 1 when EXE fails.
+#   ns_closure_key EXE ROOT NS...     the SHA-256 of the closure's files (each file's SHA-256 and path) and of EXE's bytes
+#   ns_closure_digest EXE ROOT FILES  the same of FILES (a file of ns_closure_files' list)
+#   ns_closure_extra ROOT FILES LOADED  the namespaces of LOADED (one a line, a run's *loaded-libs*) whose file under ROOT is not
+#                                     in FILES (ns_closure_files' list): a run that loaded more than its key covers
+ns_closure_files() {
+  local exe=$1 r=$2 nss=() n
+  shift 2
+  for n in "$@"; do nss+=("'$n"); done
+  local out
+  out=$(ARBACE_PATH=$r "$exe" -e "(require ${nss[*]})" -e "(doseq [n (sort (map str @@#'arbace.core/*loaded-libs*))] (println n))" 2>&1) ||
+    { echo "ns_closure_files: $exe failed: $(tail -1 <<< "$out")" >&2; return 1; }
+  printf '%s\n' "$out" | awk -v r="$r" '
+    function add(f) { if (!(f in seen) && (getline line < (r "/" f)) >= 0) { close(r "/" f); seen[f] = 1; q[++nq] = f } }
+    /^[a-z][a-z0-9._-]*$/ { f = $0; gsub(/\./, "/", f); gsub(/-/, "_", f); add(f ".ae") }
+    END { for (i = 1; i <= nq; i++) {
+            f = q[i]; dir = f; sub(/[^\/]*$/, "", dir)
+            while ((getline line < (r "/" f)) > 0)
+              while (match(line, /\(load "[^"]+"\)/)) { x = substr(line, RSTART + 7, RLENGTH - 9); line = substr(line, RSTART + RLENGTH)
+                                                       if (x ~ /^\//) add(substr(x, 2) ".ae"); else add(dir x ".ae") }
+            close(r "/" f) }
+          for (f in seen) print f }' | LC_ALL=C sort
+}
+
+ns_closure_key() {
+  local exe=$1 r=$2 files
+  shift 2
+  files=$(ns_closure_files "$exe" "$r" "$@") || return 1
+  ns_closure_digest "$exe" "$r" <(printf '%s\n' "$files")
+}
+
+ns_closure_digest() {
+  { (cd "$2" && xargs -d '\n' sha256sum < "$3"); printf 'exe %s\n' "$(sha256sum < "$1" | cut -c1-64)"; } | sha256sum | cut -c1-64
+}
+
+ns_closure_extra() {
+  awk -v r="$1" 'NR == FNR { have[$0] = 1; next }
+    /^[a-z][a-z0-9._-]*$/ { f = $0; gsub(/\./, "/", f); gsub(/-/, "_", f); f = f ".ae"
+                            if (!(f in have) && (getline line < (r "/" f)) >= 0) { close(r "/" f); print $0 } }' "$2" "$3"
+}

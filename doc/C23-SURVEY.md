@@ -3694,6 +3694,10 @@ assertions (from 30, 90). Commits, in order: `1f49fb5a` (CS215), `cf190c73` and 
   --aot`, `nodes` and `repl-session` call `ensure`. A cache from before the key reads as stale: the first run after this commit rereads the
   1,968 sources (about 6 minutes with 4 threads), and so does every later edit to repr/c (the key covers the whole directory, CS220).
   Test `musl-forms-cache-key` (a made-up `CI_MUSL_FORMS`: no key and a wrong key are not fresh, the checkout's is; before: no `key`).
+  Since item 408 (2026-12-22, the VM's c282: a worktree's cache of an older repr/c was linked by a caller that never ran `ensure`) the
+  reader side checks it too: `arbace.c.runtime/library` refuses a cache whose `key` is not the checkout's (`check-musl-forms!`,
+  `:ci/musl-stale`, "bin/ci musl ensure"), the key computed in Arbace as `bin/ci musl key` computes it (`musl-forms-key`: the
+  inputs above, `c/target`, and configure's two generated headers), never read. Test `musl-forms-key-checked`.
 - **CS212 (a), three judge residues.** R2: `compare-record` no longer flags a recorded `known ...` row that now passes (an `:improved`
   list, printed as "recorded failures now pass (an improvement, not a failure; re-record)"). R4: `read-file` takes the main file as the unit's
   whole name (or the path it was read as), gcc's lines by the exact name, no longer any name ending with the base name; test file
@@ -6841,3 +6845,93 @@ reads about twice as fast); KDS21 header units or a parse cache across units (ea
 lever for K2's budget, CS30 (a)); KDS22 ci's checker over the kernel's units (K1 read and printed, did not check); KDS23 stage 0's
 stack for deep nesting (torture-compile's limits-* overflow the compiled parse too); KDS24 the boot-level mutant (a printed unit's
 constant changed must change the transcript), beside the object-level controls.
+
+## As built: queue 811, a static of no name named by its place (2026-12-18, branch `c-build-names-811-1218` from main `039f5cc05`)
+
+**At the merge with the C line (task 892, 2026-12-22, branch `c-reconcile-1222`):** the C line built the same thing
+separately, queue 885's anon-static (after-tag 288: a static of no name keyed and named by its item and a count in it,
+OWNER.LABEL.N, LABEL `clit`, `temp` or the static local's name, a nested function's static by its enclosing function's
+item). By main's rule the C line's code stays and `place-name` below is not in the merged builder; the control
+`test/c/judge/static-names.c` is kept, c.judge-test's `static-names-by-place` asserting the same two properties (one node
+program from two processes, no identity in it) and the C line's names of the same places. What follows is 811's record as
+built on its branch.
+
+Review 783's L4 (CR6's review, on the core's branch): arbace.c.build named a static of no name of its own (a block-scope
+static, a temporary of a static initializer, a compound literal of static storage) `(str key)`, its key's identity,
+`"java.lang.Object@HEX"`: the static's fifth field, which the loader ignores but every printed node program carries. The text
+then depended on what the process had allocated before: one program built twice gave two node programs.
+
+### Measured first, on main's builder
+
+- **Which outputs carry them**: every node program the builder prints (`bin/ci nodes`, `bin/ci run`'s, the checks' programs,
+  the prebuilt runtime's fragments, `CI_PREBUILT=0`'s direct build), so whatever reads one: cirun and CInterp (they ignore the
+  name), cf2g's AOT (it keeps the program's data as node text), C++'s and Rust's runs through the same builder, bin/pyi-clib's
+  and jsi's ccomp's libraries (which replace each by `"anon"` before committing, for this reason), and the core's units on the
+  CR6 branch (783's 630 unit rows: M1's 48 C programs hold 630 such names, every one of the 48 at least one: musl's
+  `a_ctz_32`'s `debruijn32`, `exit`'s lock, `__simple_malloc`'s state). No key hashes a node program's text: cirun keeps no
+  program key, and the runtime's, the AOT library's and the generated libraries' keys hash sources.
+- **Committed**: `test/c/cinterp/{exit3,hello,fault}.nodes` (30 identity names; cinterp-check's fixtures, run, not compared with
+  a build) and the 8 generated libraries' `nodes.ae` (`go/arbace/clib/*/nodes.ae`, `go/arbace/js/bun/brotli/nodes.ae`: 841
+  `"anon"`s, normalized). No gate key or other record holds one (`git grep 'java\.lang\.Object@'`: besides these, two Java
+  oracle records whose test output prints an object, and jrt's own test of Object's toString).
+- **Two processes**: one program built by `arbace.c.run nodes` twice, the second process after `(vec (repeatedly 4099 #(Object.)))`:
+  the 809 sample `c-statics` (no musl) differs in its one block-scope static; `test/c/cinterp/hello.c` with musl (the fragments
+  built in each process, `CI_RUNTIME_NO_DISK=1`) in all 16 of its names; this branch's `test/c/judge/static-names.c` in all 13.
+
+### Built
+
+- `arbace/c/build.ae`: `place-name` names a static of no name of its own by its **owner**, the definition being built (a new
+  dynamic `*owner*`: the function, a nested function by its own name `OUTER$NAME$N`, the object whose initializer is built;
+  `"?"` outside any, per program or fragment), and its kind:
+  - a block-scope static `NAME`: `OWNER.NAME`, the K-th of that name in its owner from the second `OWNER.NAME.K`
+    (`shadows.n`, `shadows.n.2`), gcc's own shape for a static local (`n.0`) with the owner for the counter;
+  - a compound literal of static storage: `OWNER.__compound_literal.K` (gcc's name, its counter per owner);
+  - a temporary of a static initializer: `OWNER.__temp.K`;
+  - K from 1, in the order the builder meets them (the source's order within the owner), counted when the static is new.
+  `static-idx` takes the name as a thunk, called once; the keys stay identities (each static still its own object).
+- `arbace/c/runtime.ae`: ci's link check (`CI_LINK_CHECK=1`: the program linked from fragments against the direct build) compares
+  byte for byte, the names too: its `normalize` (identity names made equal) removed. A fragment's names are the direct build's,
+  as the owner and its counts are one definition's in both.
+- `test/c/judge/static-names.c` and `c.judge-test`'s `static-names-by-place`: every kind (two file-scope compound literals, the
+  temporaries of two static initializers, a static local, three of one name in one function, a nested function's, a static
+  compound literal in a function), built without musl in two processes, the second after other allocations: the same node
+  program, no identity in it, the places' names.
+
+**The control, before and after**: on main's builder (`039f5cc05`'s build.ae in place), `static-names-by-place` fails 3 of its
+5 assertions (the two programs differ, identities in them, none of the places' names); here 5 of 5 pass (7 s). Beyond it, by
+hand (scratch): hello and static-names.c with musl, fragments built in each process and the link check on, identical;
+M1's 48 programs (809's list: benchmarksgame, ci-run, compcert, cxgo, gcc's run groups, tcc's tests; musl linked from
+fragments cached once) built twice, the first process with the link check: 48 of 48 the same in both processes and through the
+link check, no identity left, their 630 names now places', and each program, its names taken out, the same as M1's build on
+the core's branch (620 s).
+
+### What moves (none re-recorded here)
+
+- The node programs of every C program with such a static (the names only: the commands, indices and sizes are the same,
+  `diff` with the names taken out empty for static-names.c and hello);
+- every key that hashes `arbace/c/build.ae` (as any change to it): the prebuilt runtime's and the AOT library's caches, the
+  generated libraries' keys (bin/pyi-clib's 7, jsi's ccomp's brotli), the gate's C steps;
+- on regeneration: `go/arbace/clib/*/nodes.ae` and `go/arbace/js/bun/brotli/nodes.ae` (their `"anon"`s become places' names;
+  the scripts' normalization then finds nothing and can go), `test/c/cinterp/*.nodes` (`bin/ci cinterp-check --regen`);
+- on the core's branch (after 809 and this merge): `test/core/kernel/c-statics.nodes` and `c-statics-rev.nodes` (their
+  block-scope static `bump.count`), `c-sample-units.core` if c-sample has one, and the 630 unit rows' names and keys of M1's
+  programs.
+
+### Proposed (DECISIONs for the user)
+
+- **CS330 The place's form.** (a) **Per owner (function or object), a name and an ordinal of its kind** (built): an edit in
+  another function or object moves no name; an edit adding a static or literal before another in one function renumbers that
+  function's later ones only. (b) A per-file (per translation unit) ordinal: shorter, but any static or literal added earlier in
+  the file renumbers every later one. (c) The source position (line and column): stable across functions but moved by any edit
+  above it, and a macro's expansion gives several one position. (d) A hash of the static's initializer: stable under edits
+  elsewhere, but two equal literals collide and need an ordinal anyway. *Recommended: (a).*
+- **CS331 The link check compares the names.** (a) **Byte for byte** (built: the fragments and the direct build now name alike);
+  (b) keep the normalization. *Recommended: (a).*
+- **CS332 The generated libraries' normalization.** (a) Removed at their next regeneration (the regexes match nothing now);
+  (b) kept as a guard. *Recommended: (a)*, by the main host with the regeneration, not here (it moves bin/pyi-clib's and ccomp's
+  keys a second time).
+
+**For the main host**: `bin/ci judge-test` (the new test with the rest; about 3 minutes); C's essential and full checks as the
+gate plans them (`bin/gate --plan`); the generated libraries regenerated (bin/pyi-clib build for the 7, jsi's ccomp for brotli,
+then their checks); `bin/ci cinterp-check --regen` when convenient; on the core's branch, after both merge, c-statics' two node
+programs and the CR6 measurements again.

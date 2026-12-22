@@ -1,0 +1,32 @@
+;; coreflat: the native image's region and entry on linux, arm64 and amd64 (doc/core/BACKEND-PILOT.md, CR12-P1 (a), CR12-P2 (a),
+;; CR12-A10 (a)): an anonymous private mapping written, then made read-only and executable by mprotect (wazero's method:
+;; internal/platform/mmap_linux.go, mmap_unix.go at 403749ff39e0dfbbee107d16f784595c16dfcae2), Linux making the caches coherent
+;; when the page first becomes executable on arm64; the region's rest filled with the ISA's fill (amd64's int3); a function called
+;; through a Go function value whose code pointer is its entry (Go's ABIInternal: on arm64 the context in R0, the exit code in
+;; R0, R18 and R26-R30 and SP the caller's; on amd64 the context in RAX, the exit code in RAX, RSP, RBP, R14 and X15 the
+;; caller's), no assembly and no cgo.
+(in-ns 'go.arbace.coreflat) (go/file "native_linux.go" :build ["//go:build linux && (arm64 || amd64)"] :imports [
+    [syscall "syscall"]
+    [unsafe "unsafe"]])
+
+(go/type funcval "funcval is a Go function value's object: its first word the code's address.\n" (struct ^{:tag uintptr} pc))
+
+(go/var ^{:tag (slice (slice byte)) :doc "regions keeps the mapped regions (never unmapped while the program runs).\n"} regions)
+
+(go/func mapCode "mapCode maps the code into a fresh executable region, its rest the byte fill: its address.\n" [^{:tag (slice byte)} code ^byte fill] :results [uintptr error]
+  (let [n (len code)
+        size (bit-and-not (+ n 65535) 65535)
+        (values b err) (syscall/Mmap -1 0 size (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON))]
+    (when (!= err nil)
+      (return 0 err))
+    (copy b code)
+    (range [i _ (subslice b n)]
+      (aset b (+ n i) fill))
+    (when [err (syscall/Mprotect b (bit-or syscall/PROT_READ syscall/PROT_EXEC))] (!= err nil)
+      (return 0 err))
+    (set! regions (append regions b))
+    (return (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) nil)))
+
+(go/func entryAt "entryAt is the native function at pc as a Go function value.\n" ^entryFn [^uintptr pc]
+  (let [fv (addr (lit funcval :pc pc))]
+    (return (deref (conv (* entryFn) (conv unsafe/Pointer (addr fv)))))))

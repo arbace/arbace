@@ -160,7 +160,15 @@
     (set? x) (pr-items sb "#{" "}" (map second (sort-by first (map (fn [m] [(pr-data m) m]) x))))
     :else (.append sb (pr-str x))))
 
-(defn- indent ^String [^long d] (apply str (repeat (* 2 d) \space)))
+(def indent-cap
+  "The deepest indentation the printer writes, in depths of two spaces (CR6-Q1 (b), the user 2026-12-18; SPEC.md §2): a deeper
+  line is indented as this one. The reader ignores indentation, so no form depends on it, nor a key or an .aeb made from forms
+  (unit-key, arbace.kernel.units/program-aeb, munits' aeb: no layer). A text-encoded .aeb does (arbace.kernel.enc/encode-text):
+  its layer is its text against print-unit's, so a text printed before the cap encodes with a layer (other bytes and keys),
+  and such an .aeb written before the cap prints back the capped text, not its own (review 783's M1; CR6-Q-D8, §16.16)."
+  16)
+
+(defn- indent ^String [^long d] (apply str (repeat (* 2 (min d (long indent-cap))) \space)))
 
 (defn- emit-op [^StringBuilder sb op ^long depth]
   (let [ps (op-pairs op)
@@ -410,13 +418,31 @@
           (let [u {:header (second h) :forms (vec forms)}]
             (assoc u :problems (unit-problems u))))))))
 
-(defn check-text
-  "A unit's text judged: its problems, and the judge's own when it holds but does not print back byte for byte."
+(defn read-units
+  "A text of units one after the other (SPEC.md §16.8, CR6: a program's units, each a top-level form, and its link): each
+  (core/unit H) with the forms after it up to the next, read as read-unit reads one: [{:header H :forms [...] :problems
+  [...]} ...]."
   [^String s]
-  (let [{:keys [problems] :as u} (read-unit s)]
+  (let [xs (try (read-forms s) (catch Exception e {:error (or (.getMessage e) (str (class e)))}))
+        hdr? #(and (seq? %) (= 'core/unit (first %)) (= 2 (count %)))]
+    (cond
+      (map? xs) [{:header nil :forms [] :problems [(str "read: " (:error xs))]}]
+      (not (hdr? (first xs))) [{:header nil :forms (vec (rest xs)) :problems ["the first form is not the header (core/unit {:next-id N ...})"]}]
+      :else (let [starts (vec (keep-indexed (fn [i x] (when (hdr? x) i)) xs))]
+              (vec (for [[a z] (map vector starts (concat (rest starts) [(count xs)]))]
+                     (let [u {:header (second (nth xs a)) :forms (subvec xs (inc a) z)}] (assoc u :problems (unit-problems u)))))))))
+
+(defn check-text
+  "A unit's text, or units' one after the other, judged: their problems, and the judge's own when they hold but do not print
+  back byte for byte."
+  [^String s]
+  (let [us (if (< 1 (count (re-seq #"(?m)^\(core/unit " s))) (read-units s) [(read-unit s)])
+        problems (if (= 1 (count us))
+                   (:problems (first us))
+                   (vec (for [[i u] (map-indexed vector us) p (:problems u)] (str "unit " i ": " p))))]
     (if (seq problems)
       problems
-      (let [t (print-unit u)]
+      (let [t (apply str (map print-unit us))]
         (if (= t s)
           []
           [(str "printed back differs at char " (first (filter #(not= (get t %) (get s %)) (range (inc (max (count s) (count t)))))))])))))

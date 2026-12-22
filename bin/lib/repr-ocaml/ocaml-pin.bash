@@ -15,11 +15,11 @@
 #
 #   ocaml_pin_home        the tree's home: ARBACE_OCAML_HOME, else the main checkout's .tmp/ocaml-5.5.0
 #   ocaml_pin_version     the pinned version, from tools/ocdump/OCAML_VERSION
-#   ocaml_pin_at EXE      status 0 when EXE -version prints that version
-#   ocaml_pin_env         the oracle named, PATH unchanged (bin/gate: the host :ocaml's identity alone): ARBACE_OCAMLC and
+#   ocaml_pin_at EXE      status 0 when the apk that installed EXE is at that version (apk_pin_host_at: EXE never run, queue 764)
+#   ocaml_pin_env [--oracle]  the oracle named, PATH unchanged (bin/gate: the host :ocaml's identity alone): ARBACE_OCAMLC and
 #                         ARBACE_OCAMLOPT (what to run), ARBACE_OCAMLC_BIN and ARBACE_OCAMLOPT_BIN (the executables whose bytes are
 #                         the identity's) and ARBACE_OCAML_LIB (what ocamlc -where prints: the tree's usr/lib/ocaml) when the tree
-#                         is taken, else the host's ocamlc and ocamlopt when both are at the pin (ARBACE_OCAML_LIB /usr/lib/ocaml,
+#                         is taken, else with --oracle alone the host's ocamlc and ocamlopt when both are at the pin (ARBACE_OCAML_LIB /usr/lib/ocaml,
 #                         the host's own), else the missing name ocaml-not-at-the-pin in ARBACE_OCAMLC and ARBACE_OCAMLOPT, which
 #                         makes the host :ocaml absent (no key, no run)
 #   ocaml_pin_path        the wrappers' directory first on PATH when the tree is taken, OCAMLLIB the tree's (ocdump, built on the tree's
@@ -37,7 +37,7 @@ ocaml_pin_how="bin/repr-ocaml ocaml fetch"
 
 ocaml_pin_home() { echo "${ARBACE_OCAML_HOME:-$(crop_main)/.tmp/ocaml-5.5.0}"; }
 ocaml_pin_version() { cat "$root/tools/ocdump/OCAML_VERSION"; }
-ocaml_pin_at() { [ "$("$1" -version 2>"$TMPDIR/ocaml-pin.err")" = "$(ocaml_pin_version)" ]; }
+ocaml_pin_at() { apk_pin_host_at "$1" "$(ocaml_pin_version)"; }
 ocaml_pin_taken() { local h; h=$(ocaml_pin_home); apk_pin_fresh "$ocaml_pin_file" "$h" && [ -x "$h/bin/ocamlc" ] && [ -x "$h/root/usr/bin/ocamlc.opt" ]; }
 
 ocaml_pin_env() {
@@ -49,8 +49,11 @@ ocaml_pin_env() {
     return 0
   fi
   export ARBACE_OCAML_LIB=/usr/lib/ocaml
-  c=$(type -P ocamlc 2>"$TMPDIR/ocaml-pin.err") || c=
-  o=$(type -P ocamlopt 2>"$TMPDIR/ocaml-pin.err") || o=
+  c= o= # the host's ocamlc and ocamlopt: the oracle tier's alone (queue 764)
+  if [ "${1:-}" = --oracle ]; then
+    c=$(type -P ocamlc 2>"$TMPDIR/ocaml-pin.err") || c=
+    o=$(type -P ocamlopt 2>"$TMPDIR/ocaml-pin.err") || o=
+  fi
   case $c$o in *"$h"/*) c= ;; esac # a wrapper left on PATH by a caller, its tree since gone
   if [ -n "$c" ] && [ -n "$o" ] && ocaml_pin_at "$c" && ocaml_pin_at "$o"; then
     export ARBACE_OCAMLC=$c ARBACE_OCAMLOPT=$o ARBACE_OCAMLC_BIN=$c ARBACE_OCAMLOPT_BIN=$o
@@ -68,8 +71,8 @@ ocaml_pin_path() {  # the tree's wrappers first on PATH when it is taken, and oc
 
 ocaml_pin_have() { [ -n "${ARBACE_OCAMLC:-}" ] || ocaml_pin_env; [ "$ARBACE_OCAMLC" != "$ocaml_pin_absent" ]; }
 ocaml_pin_why() {
-  local v; v=$(ocamlopt -version 2>"$TMPDIR/ocaml-pin.err") || v="no ocamlopt"
-  echo "the host's ocamlopt is $v, not tools/ocdump/OCAML_VERSION's $(ocaml_pin_version); bin/repr-ocaml ocaml take, after $ocaml_pin_how once in the main checkout"
+  local p v=; p=$(type -P ocamlopt 2>"$TMPDIR/ocaml-pin.err") && v=$(apk_pin_host_version "$p")
+  echo "OCaml's tree is not taken (the host's ocamlopt, its apk ${v:-none}, is the oracle tier's alone); tools/ocdump/OCAML_VERSION pins $(ocaml_pin_version); bin/repr-ocaml ocaml take, after $ocaml_pin_how once in the main checkout"
 }
 
 # ocaml_pin_id: :ocaml's identity (test/gate/steps.edn's :host-ids :ocaml, the recipe of gate_ocaml_id: ocamlc's and ocamlopt's

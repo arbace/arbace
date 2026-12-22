@@ -31,6 +31,15 @@
 #                               its own RSI_STD_DIR, until std.edn takes it (its IR then pinned again: the runtime's key moves);
 #                               --units (C6-2 (b)): also Cargo's unit graph (unit-graph.json) and each unit's -C metadata
 #                               (metadata.txt, from the build's -v), the oracle of bin/rust-front std-crates --native
+#   bin/rsi std-record          GG5 (2026-12-16): the std build's IR at the pin (RSI_STD_DIR, default .tmp/rsi/std) packed as the
+#                               oracle pack rust-std-ir (test/rust/records/rust-std-ir.sha256, .tsv; the store the main checkout's
+#                               .tmp/oracle-packs), by hand where rustc is; std-verify: std built afresh, its IR against the pack's
+#                               (the oracle tier's verify, test/oracle-records/kinds.edn); std-ir: the std IR the ci leg reads
+#                               (std_ir_dir: the checkout's, the main checkout's, then the pack's), checked against the pin
+#   bin/rsi std-clang fetch|take|which
+#                               GG5 (2026-12-16): std.edn's :clang at its pin (tools/rsdump/clang-apks.sha256, extracted into the
+#                               main checkout's .tmp/clang-23.1.6; bin/lib/repr-rust/clang-pin.bash), which std-build alone puts first
+#                               on PATH: the apks fetched (the main checkout), taken, or the wrapper named
 #   bin/rsi std-assemble [OUT] [--own DIR] [--cases samples[,synthetic]] [--no-builtins]
 #                               queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.md, "C6: the runtime's IR assembled from lib-unit"):
 #                               std's runtime IR from lib-unit's own tree (DIR, default LIB_UNIT_DIR's or .tmp/rust-front/lib-unit's
@@ -91,6 +100,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path # the user's ruling of 2026-12-10: gcc and g++ 15.2.0 at their pin (the tree bin/repr-c gcc take extracts, else the host's when at the pin)
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path # the pinned rustc's tree first on PATH (RIND11 (a))
+. "$root/bin/lib/repr-rust/clang-pin.bash" # GG5: std's clang at its pin (rs_clang_path, std-build's alone)
 . "$root/bin/lib/repr-rust/gomem.bash"   # queue 600k: rf_gomemlimit, rf_gogc (std-assemble's GOMEMLIMIT and GOGC)
 # RIND4 (a) (doc/rust/FRONTEND-SURVEY.md, "As built: RIND4 (a)"; RFP59 (a)): ci reads C's target description as every C reader does,
 # Arbace's own c/target by default, gcc's recorded test/c/host under ARBACE_C_TARGET=gcc (the oracle tier's): ARBACE_C_HOST, which
@@ -160,6 +170,7 @@ std_build() {
   pin() { arbace_tool -e "(let [p (read-string (slurp \"$pins\"))] $1)"; }
   want_rustc=$(pin '(print (:rustc p))')
   want_clang=$(pin '(print (:clang p))')
+  rs_clang_path # std.edn's :clang at its pin (tools/rsdump/clang-apks.sha256's tree) first on PATH, when it is taken
   [ "$(rustc --version)" = "$want_rustc" ] || { echo "rsi std-build: rustc is '$(rustc --version)', $pins pins '$want_rustc'" >&2; exit 1; }
   [ "$(clang --version | head -1)" = "$want_clang" ] || { echo "rsi std-build: clang is '$(clang --version | head -1)', $pins pins '$want_clang'" >&2; exit 1; }
   target=$(pin '(print (:target p))')
@@ -268,12 +279,74 @@ std_assemble() { # queue 600-7 (C6's assembly, the host's; doc/rust/RUST-NOTES.m
   return "$st"
 }
 
-std_ir_current() { # std's IR at the checkout's pin (the ci leg's input; no sysroot): its ir.sha256 the committed one; or (queue 586,
-  # C6 L4.1) an own copy of it, `bin/rust-front lib-unit own`'s tree: its base.sha256 the committed one, its ir.sha256 its own
-  # units' digests, which they match
-  [ -f "$1/ir.sha256" ] && [ -d "$1/ir" ] && { cmp -s "$1/ir.sha256" "$root/test/rust/runtime/ir.sha256" ||
-    { [ -f "$1/base.sha256" ] && cmp -s "$1/base.sha256" "$root/test/rust/runtime/ir.sha256" &&
-      (cd "$1/ir" && sha256sum -c --quiet ../ir.sha256 > /dev/null 2>&1); }; }
+std_ir_current() { # std's IR at the checkout's pin (the ci leg's input; no sysroot): its ir.sha256 the committed one, its units
+  # those digests and no other (GG5, 2026-12-16: the pin the trust, the units checked wherever the tree lies, about 55 MB); or
+  # (queue 586, C6 L4.1) an own copy of it, `bin/rust-front lib-unit own`'s tree: its base.sha256 the committed one, its ir.sha256
+  # its own units' digests, which they match
+  local pin=$root/test/rust/runtime/ir.sha256
+  [ -f "$1/ir.sha256" ] && [ -d "$1/ir" ] || return 1
+  if cmp -s "$1/ir.sha256" "$pin"; then
+    (cd "$1/ir" && sha256sum -c --quiet --strict "$pin" > /dev/null 2>&1 &&
+      [ "$(find . -name '*.ll' | wc -l)" = "$(grep -c . "$pin")" ])
+  else
+    [ -f "$1/base.sha256" ] && cmp -s "$1/base.sha256" "$pin" && (cd "$1/ir" && sha256sum -c --quiet ../ir.sha256 > /dev/null 2>&1)
+  fi
+}
+
+# ---- std's IR as an oracle pack (GG5, 2026-12-16; ORS12's rust-std-ir of arbace-2026's 8207db260, which acba96cd7 did not take,
+# made again for the 11-23 pin): the pack rust-std-ir, pinned by test/rust/records/rust-std-ir.sha256 and its manifest .tsv, in the
+# oracles' store (the main checkout's .tmp/oracle-packs, shared by the worktrees and the clean run's clone; bin/oracle-records fetch
+# rust-std-ir from the mirror), its members CRATE/UNIT.ll of std-build's ir/, keyed by the std pin (the apks, std.edn, ir.sha256).
+# Made by hand where rustc is (bin/rsi std-build, then std-record), read where it is not: the clean run's clone has no std build, and
+# its steps run no rustc (std-build is the oracle tier's)
+std_pack_pin() { echo "$root/test/rust/records/rust-std-ir.sha256"; }
+std_key() { cat "$root/tools/rsdump/apks.sha256" "$root/test/rust/runtime/std.edn" "$root/test/rust/runtime/ir.sha256" | sha256sum | cut -c1-64; }
+std_pack_dir() { # the pack's IR as a std tree, the checkout's .tmp/rsi/std-pack: ir a link to the store's unpacked members (each
+  # checked against the manifest at the unpack), ir.sha256 the pin's list; prints it, or says why not (unrecorded, stale, absent:
+  # bin/oracle-records fetch, refused) and exits 1
+  local pin man u d=$root/.tmp/rsi/std-pack k
+  pin=$(std_pack_pin); man=${pin%.sha256}.tsv
+  [ -f "$pin" ] && [ -f "$man" ] || { echo "rsi: UNRECORDED: no ${pin#"$root"/} (bin/rsi std-build, then bin/rsi std-record, by hand where rustc is: the oracle tier)" >&2; return 1; }
+  k=$(std_key)
+  if awk -F'\t' -v k="$k" '!/^#/ && NF && $2 != k {f = 1} END {exit !f}' "$man"; then
+    echo "rsi: STALE: ${man#"$root"/}: the apks, std.edn or ir.sha256 moved since the record (bin/rsi std-record again)" >&2; return 1
+  fi
+  . "$root/test/oracle-records/oracle.bash"
+  u=$(oracle_unpack "$pin") || return 1
+  if [ "$(readlink "$d/ir" 2>/dev/null)" != "$u/rust-std-ir" ] || ! cmp -s "$d/ir.sha256" "$root/test/rust/runtime/ir.sha256"; then
+    rm -rf "$d.$$"; mkdir -p "$d.$$"; ln -s "$u/rust-std-ir" "$d.$$/ir"; cp "$root/test/rust/runtime/ir.sha256" "$d.$$/ir.sha256"
+    rm -rf "$d"; mv -T "$d.$$" "$d" 2>/dev/null || rm -rf "$d.$$"
+  fi
+  std_ir_current "$d" || { echo "rsi: the pack ${pin#"$root"/}'s units are not test/rust/runtime/ir.sha256's: refused" >&2; return 1; }
+  echo "$d"
+}
+std_record() { # bin/rsi std-record: the std build's IR at the pin (RSI_STD_DIR, default .tmp/rsi/std: bin/rsi std-build first)
+  # packed into the store, the pin and the manifest written (by hand, a commit of its own; then bin/oracle-records mirror --push)
+  local sb=${RSI_STD_DIR:-$root/.tmp/rsi/std} pin name stage k
+  std_ir_current "$sb" && cmp -s "$sb/ir.sha256" "$root/test/rust/runtime/ir.sha256" ||
+    { echo "rsi std-record: no std build at test/rust/runtime/ir.sha256 in $sb (bin/rsi std-build)" >&2; return 1; }
+  . "$root/test/oracle-records/oracle.bash"
+  pin=$(std_pack_pin); name=$(oracle_pin_name "$pin"); stage=$root/.tmp/rsi/std-record; k=$(std_key)
+  rm -rf "$stage"; mkdir -p "$stage/$name"; cp -r "$sb/ir/." "$stage/$name/"
+  (cd "$stage/$name" && find . -type f -printf '%P\n' | LC_ALL=C sort) | while IFS= read -r f; do printf '%s\t%s\n' "$f" "$k"; done > "$stage/ids"
+  oracle_make "$pin" "$stage" "$stage/ids" "bin/rsi std-record" rustc || return 1
+  rm -rf "$stage"
+}
+std_verify() { # bin/rsi std-verify: std built afresh (the oracle tier: rustc, Cargo, clang) into .tmp/rsi/std-verify, its IR against
+  # the pack's members byte for byte (ORS6 (a)'s verdict), the crossed pair (the first unit built against the last recorded) differing
+  local sb=$root/.tmp/rsi/std-verify pin name man u nd=0 n=0 f first="" last=""
+  . "$root/test/oracle-records/oracle.bash"
+  pin=$(std_pack_pin); name=$(oracle_pin_name "$pin"); man=$(oracle_manifest "$pin")
+  u=$(oracle_unpack "$pin") || return 1
+  ( RSI_STD_DIR=$sb std_build ) > "$sb.log" 2>&1 || { tail -5 "$sb.log" >&2; return 1; }
+  while IFS= read -r f; do
+    n=$((n + 1)); [ -n "$first" ] || first=$sb/ir/$f; last=$u/$name/$f
+    if [ ! -f "$u/$name/$f" ]; then echo "verify: $name/$f: UNRECORDED"; nd=$((nd + 1))
+    elif ! cmp -s "$sb/ir/$f" "$u/$name/$f"; then echo "verify: $name/$f: DIFFERS"; nd=$((nd + 1)); fi
+  done < <(cd "$sb/ir" && find . -name '*.ll' | LC_ALL=C sort | sed 's|^\./||')
+  oracle_verdict rustc "$man" "$nd" "$n" || return 1
+  if [ "$n" -ge 2 ] && cmp -s "$first" "$last"; then echo "verify: FAILED: the crossed pair is equal: control not judged"; return 1
+  elif [ "$n" -ge 2 ]; then echo "verify: the crossed pair differs (control passed)"; fi
 }
 
 own_ir_line() { # an own copy's units' digest, a key line (none for std's pinned IR, whose keys stay as they were)
@@ -284,7 +357,8 @@ own_ir_line() { # an own copy's units' digest, a key line (none for std's pinned
 
 # std_ir_dir: the std IR the ci leg reads (gate-split, 2026-11-20; doc/GATE-DIET-SURVEY.md, "The long single steps split"):
 # RSI_STD_DIR, else the checkout's .tmp/rsi/std when at the pin, else the main checkout's when at the pin (a linked worktree's or the
-# clean run's clone: std-build is the oracle tier's, rustc and Cargo, which the gate's steps do not run), else the checkout's
+# clean run's clone: std-build is the oracle tier's, rustc and Cargo, which the gate's steps do not run), else its std-NAME builds,
+# else (GG5, 2026-12-16) the oracle pack rust-std-ir by its pin (std_pack_dir), else the checkout's
 std_ir_dir() {
   [ -z "${RSI_STD_DIR:-}" ] || { echo "$RSI_STD_DIR"; return 0; }
   local own=$root/.tmp/rsi/std m=${root%/.tmp/worktrees/*}
@@ -295,8 +369,8 @@ std_ir_dir() {
     # C3X-1 (b) (2026-11-23): std builds of other pins side by side in the main checkout (.tmp/rsi/std-NAME, RSI_STD_DIR=... bin/rsi
     # std-build), so that commits before and after a re-pin each find theirs
     local d
-    for d in "$m"/.tmp/rsi/std-*/; do d=${d%/}; std_ir_current "$d" && { echo "$d"; return 0; }; done
-    echo "$own"
+    for d in "$m"/.tmp/rsi/std-*/; do d=${d%/}; [ "$d" = "$root/.tmp/rsi/std-pack" ] && continue; std_ir_current "$d" && { echo "$d"; return 0; }; done
+    std_pack_dir 2> /dev/null || echo "$own"
   fi
 }
 
@@ -363,15 +437,17 @@ runtime_build() { # bin/rsi runtime-build [OUT] [--jobs N] [--ci]: std's IR lowe
   while [ $# -gt 0 ]; do case $1 in --jobs) jobs=$2; shift 2 ;; --ci) ci=1; shift ;; -*) echo "runtime-build: unknown option $1" >&2; exit 2 ;; *) out=$1; shift ;; esac; done
   if [ -n "$ci" ]; then
     sb=$(std_ir_dir)
-    std_ir_current "$sb" || { echo "rsi runtime-build --ci: std's IR in $sb is not at test/rust/runtime/ir.sha256 (bin/rsi std-build, the oracle tier)" >&2; exit 1; }
+    std_ir_current "$sb" || { echo "rsi runtime-build --ci: std's IR in $sb is not at test/rust/runtime/ir.sha256, nor the main checkout's .tmp/rsi/std or std-NAME, nor the oracle pack:" >&2
+                              std_pack_dir > /dev/null || true; exit 1; }
   else
     std_current "$sb" || ( std_build )
   fi
   disk_ok
   mkdir -p "$out"; out=$(cd "$out" && pwd)
   rm -rf "$out/units" "$out/lib" "$out/key" "$out/key.txt"; mkdir -p "$out/units" "$out/lib"
-  # the key of what the build starts from (an edit during the build gives a runtime stale at its end)
-  runtime_key > "$out/key.start"
+  # the key of what the build starts from (an edit during the build gives a runtime stale at its end); not under --ci, whose key is
+  # lowered_key's alone (GG5, 2026-12-16: runtime_key asks clang and gcc for their versions, which the ci leg never reads)
+  rm -f "$out/key.start"; [ -n "$ci" ] || runtime_key > "$out/key.start"
   # every unit but compiler_builtins', which stays native as libgcc does for the lowered C++ (EVAL.md §8: the C compiler's
   # builtins, f16 and f128 arithmetic and the global asm of its probestack)
   local f u c t0 t1 t2
@@ -414,7 +490,7 @@ runtime_build() { # bin/rsi runtime-build [OUT] [--jobs N] [--ci]: std's IR lowe
   done > "$out/results.tsv"
   cat "$out"/units/*/*/stubbed.tsv > "$out/stubbed.tsv" 2>/dev/null || true
   echo "runtime-build: $n units, $((n-bad)) lowered and compiled with their objects equal, $(wc -l < "$out/stubbed.tsv") functions stubbed; read, print and lower $((t1-t0)) s, gcc $((t2-t1)) s" | tee "$out/times.txt"
-  [ "$bad" = 0 ] || { awk -F'\t' '$3 != "same" || $4 != "lowered" || $5 != "0"' "$out/results.tsv" | head -20 >&2; exit 1; }
+  [ "$bad" = 0 ] || { awk -F'\t' '$3 != "same" || $4 != "lowered" || $5 != "0"' "$out/results.tsv" | sed -n '1,20p' >&2; exit 1; }
   mv "$out/key.start" "$out/key.txt"
   sha256sum < "$out/key.txt" | cut -d' ' -f1 > "$out/key"
   mv "$out/lowered.key.start" "$out/lowered.key.txt"
@@ -434,7 +510,7 @@ runtime_ci() { # runtime_ci [OUT]: OUT/ci (RE4, EVAL.md §9): std's lowered unit
   flock "$rt_lock"
   # the lowered C at the checkout's lowered_key (no C toolchain in the key: the ci leg needs none), else runtime-build --ci
   if ! lowered_current "$out" || [ ! -f "$out/rt.c" ] \
-     || cut -f3 "$out/lower.tsv" | while read -r d; do [ -f "$d/lowered.c" ] || echo missing; done | grep -q missing; then
+     || [ "$(cut -f3 "$out/lower.tsv" | while read -r d; do [ -f "$d/lowered.c" ] || echo missing; done | grep -c missing)" != 0 ]; then
     echo "runtime-ci: the lowered std in $out is not at the checkout's key (or has no lowered C): runtime-build --ci" >&2
     ( runtime_build "$out" --ci ) >&2 || exit 1
   fi
@@ -541,6 +617,11 @@ case ${1:-} in
   sets) sets ;;
   std-build) shift; std_build "$@" ;;
   std-assemble) shift; std_assemble "$@" ;;
+  std-record) std_record ;;
+  std-verify) std_verify ;;
+  std-clang) case ${2:-} in fetch) rs_clang_fetch ;; take) rs_clang_take ;; which) rs_clang_path; command -v clang ;;
+               *) echo "usage: bin/rsi std-clang fetch|take|which" >&2; exit 2 ;; esac ;;
+  std-ir) d=$(std_ir_dir); std_ir_current "$d" || { echo "rsi std-ir: no std IR at test/rust/runtime/ir.sha256 ($d)" >&2; std_pack_dir > /dev/null || true; exit 1; }; echo "$d" ;;
   runtime-build) shift; runtime_build "$@" ;;
   runtime-keys) # the ci leg's keys of the checkout: lowered_key's digest, runtime-ci's library's and its ports' (a runtime made
     # elsewhere at the same sources is current here when its lowered.key, ci/key and ci/ports/key are these)
@@ -634,6 +715,45 @@ case ${1:-} in
       echo "judge-test: record: a failing run over a record PASSES"; jbad=1
     elif grep -q 'record refused' "$jw/rec-reg.out" && cmp -s "$jw/rec.before" "$jr/check-aot-linux-test.edn"; then echo "judge-test: record: a failing run leaves the record as it was, as it must"
     else echo "judge-test: record: a failing run changed the record"; jbad=1; fi
+    # 852's review F3: a recorded link refusal that now passes is stale ("stale: ..."): a plain --record refuses it and leaves the
+    # record as it was; under RSI_RECORD_REGRESSIONS=1 it is re-recorded on purpose, as a classed regression is (the row a pass)
+    arbace_tool -m arbace.rust.check make-fake "$jw" - samples synthetic
+    sed -i 's#\["test/rust/eval/panics.rs" :pass ""\]#["test/rust/eval/panics.rs" :refused "link-unresolved: planted by the judge test (f)"]#' "$jr/check-aot-linux-test.edn"
+    cp "$jr/check-aot-linux-test.edn" "$jw/rec.stale"
+    if ! grep -q 'panics.rs" :refused "link-unresolved: planted' "$jr/check-aot-linux-test.edn"; then echo "judge-test: record: stale: the plant missed"; jbad=1
+    elif RSI_RECORD_DIR=$jr RSI_RECORD_ARCH=test arbace_tool -m arbace.rust.check run-judge "$jw" aot --record samples synthetic > "$jw/rec-stale-plain.out" 2>&1; then
+      echo "judge-test: record: a stale link refusal PASSES a plain --record"; jbad=1
+    elif ! { grep -q 'record refused' "$jw/rec-stale-plain.out" && cmp -s "$jw/rec.stale" "$jr/check-aot-linux-test.edn"; }; then
+      echo "judge-test: record: a stale link refusal changed the record under a plain --record"; jbad=1
+    elif RSI_RECORD_DIR=$jr RSI_RECORD_ARCH=test RSI_RECORD_REGRESSIONS=1 arbace_tool -m arbace.rust.check run-judge "$jw" aot --record samples synthetic > "$jw/rec-stale.out" 2>&1 \
+       && grep -q 'ACCEPTED (RSI_RECORD_REGRESSIONS=1) test/rust/eval/panics.rs stale: now passes, recorded a refusal (refused link-unresolved: planted' "$jw/rec-stale.out" \
+       && grep -q '\["test/rust/eval/panics.rs" :pass ""\]' "$jr/check-aot-linux-test.edn"; then
+      echo "judge-test: record: a stale link refusal is refused by a plain --record and re-recorded under RSI_RECORD_REGRESSIONS=1, as it must"
+    else echo "judge-test: record: a stale link refusal not re-recorded under RSI_RECORD_REGRESSIONS=1"; tail -5 "$jw/rec-stale.out"; jbad=1; fi
+    # (its control: a recorded row absent from the run is neither a regression nor stale: refused under RSI_RECORD_REGRESSIONS=1 too;
+    # the record put back after)
+    cp "$jr/check-aot-linux-test.edn" "$jw/rec.pass"
+    sed -i 's#^\(\["test/rust/eval/panics.rs" :pass ""\]\)$#\1\n["test/rust/eval/zz-absent-planted.rs" :pass ""]#' "$jr/check-aot-linux-test.edn"
+    cp "$jr/check-aot-linux-test.edn" "$jw/rec.absent"
+    if ! grep -q 'zz-absent-planted.rs' "$jr/check-aot-linux-test.edn"; then echo "judge-test: record: absent: the plant missed"; jbad=1
+    elif RSI_RECORD_DIR=$jr RSI_RECORD_ARCH=test RSI_RECORD_REGRESSIONS=1 arbace_tool -m arbace.rust.check run-judge "$jw" aot --record samples synthetic > "$jw/rec-absent.out" 2>&1; then
+      echo "judge-test: record: a recorded row absent from the run PASSES under RSI_RECORD_REGRESSIONS=1"; jbad=1
+    elif grep -q 'record refused' "$jw/rec-absent.out" && cmp -s "$jw/rec.absent" "$jr/check-aot-linux-test.edn"; then
+      echo "judge-test: record: a recorded row absent from the run is refused under RSI_RECORD_REGRESSIONS=1, as it must"
+    else echo "judge-test: record: a recorded row absent from the run changed the record"; jbad=1; fi
+    # 852's review R2: a stale row and an absent row in one record: the acceptance takes every row's reason, not any one's;
+    # refused under RSI_RECORD_REGRESSIONS=1, the record as it was (the absent row not dropped beside the stale one)
+    cp "$jw/rec.pass" "$jr/check-aot-linux-test.edn"
+    sed -i -e 's#\["test/rust/eval/panics.rs" :pass ""\]#["test/rust/eval/panics.rs" :refused "link-unresolved: planted by the judge test (f)"]\n["test/rust/eval/zz-absent-planted.rs" :pass ""]#' "$jr/check-aot-linux-test.edn"
+    cp "$jr/check-aot-linux-test.edn" "$jw/rec.both"
+    if ! { grep -q 'zz-absent-planted.rs' "$jr/check-aot-linux-test.edn" && grep -q 'panics.rs" :refused "link-unresolved: planted' "$jr/check-aot-linux-test.edn"; }; then
+      echo "judge-test: record: stale and absent: the plant missed"; jbad=1
+    elif RSI_RECORD_DIR=$jr RSI_RECORD_ARCH=test RSI_RECORD_REGRESSIONS=1 arbace_tool -m arbace.rust.check run-judge "$jw" aot --record samples synthetic > "$jw/rec-both.out" 2>&1; then
+      echo "judge-test: record: a stale row beside an absent row PASSES under RSI_RECORD_REGRESSIONS=1"; jbad=1
+    elif grep -q 'record refused' "$jw/rec-both.out" && cmp -s "$jw/rec.both" "$jr/check-aot-linux-test.edn"; then
+      echo "judge-test: record: a stale row beside an absent row is refused under RSI_RECORD_REGRESSIONS=1, as it must"
+    else echo "judge-test: record: a stale row beside an absent row changed the record"; jbad=1; fi
+    cp "$jw/rec.pass" "$jr/check-aot-linux-test.edn"
     # rust-rec-only-1206: --record --only LIST (bin/lib/rsi/check's RSI_RECORD_ONLY): the listed ids' rows alone replaced in the
     # record, its times and the case inputs, every other row kept byte for byte; a listed row that fails, or a listed id the run does
     # not hold, records nothing (the files as they were)

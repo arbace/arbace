@@ -36,6 +36,16 @@
 ;; __FILE__, __COUNTER__; a split `>`).
 (deftype T [k ^String s ^long o ^long n f mac glue scr])
 
+;; A token's fields for the other namespaces, which read them through these functions and never name the class T: on stage 0
+;; a namespace whose source differs from the executable's embedded copy is loaded from the checkout (RT/load's toolSource), its
+;; deftype a class made at run time, while a namespace equal to its embedded copy runs compiled against the executable's own T,
+;; and a cast of one to the other fails (arbace.repr.cpp.diag's atomic-builtin-args, cpp-dg-1216)
+(defn token-k [t] (.-k ^T t))
+(defn token-s ^String [t] (.-s ^T t))
+(defn token-o [t] (.-o ^T t))
+(defn token-f [t] (.-f ^T t))
+(defn token-mac [t] (.-mac ^T t))
+
 (def ^:private alt-ops
   {"and" "&&" "or" "||" "not" "!" "not_eq" "!=" "bitand" "&" "bitor" "|" "xor" "^" "compl" "~" "and_eq" "&=" "or_eq" "|="
    "xor_eq" "^="})
@@ -173,6 +183,7 @@
 (def ^:private ^:const VOIDS 17)    ; cpp-read-tail2: the names of declarations read as no function, a parameter's type no type (a HashSet)
 (def ^:private ^:const LOCS 18)    ; cpp-tmpl-c: each token's location map, made once (an objects array by token index)
 (def ^:private ^:const LOCI 19)    ; cpp-tmpl-c: the location maps made, each one value kept once (a HashMap: map -> itself)
+(def ^:private ^:const LASTELL 20) ; queue 771: the index of the stream's last `...` token, -1 when none (a Long, found once)
 (def ^:private ^:const PATTRS 10)   ; the attributes the ptr-operators of the declarator being parsed carried     ; the template header the next declaration is under: its parameters' names (for the injected class name)
 
 
@@ -1258,14 +1269,32 @@
                   (contains? #{"struct" "class" "union" "enum" "public" "protected" "private" "virtual" "final"} (.-s t))) (recur (inc k))
               :else nil)))))
 
+(defn- ellipsis-after?
+  "queue 771: whether a `...` token follows token `b` in the stream (the last one's index found once, LASTELL)."
+  [^P p ^long b]
+  (let [l (or (stv p LASTELL)
+              (let [^objects ts (.-toks p)
+                    l (loop [i (dec (.-cnt p))]
+                        (cond (neg? i) -1
+                              (let [^T t (aget ts (int i))] (and (sym? t) (.equals "..." (.-s t)))) i
+                              :else (recur (dec i))))]
+                (st! p LASTELL l)
+                l))]
+    (> (long l) b)))
+
 (defn- skip-balanced!
-  "The cursor on an opener ( [ { or <: after its closer. False when the stream ends first."
+  "The cursor on an opener ( [ { or <: after its closer. False when the stream ends first, and false with the cursor kept on
+  a token that opens nothing (queue 771: g++.oliva/ctor1.C's `A() : x;`, a constructor's mem-initializers ended by `;` with no
+  body, skimmed from the `;`: its closer was nil, a NullPointerException at the first punctuator met)."
   [^P p]
   (let [^T o (cur p)
         open (ts o)
         close ({"(" ")" "[" "]" "{" "}"} open)]
-    (if (= open "<")
+    (cond
+      (= open "<")
       (if-let [e (angle-close p (ix p))] (do (seek! p (inc (long e))) true) false)
+      (nil? close) false
+      :else
       (loop [d 0]
         (let [^T t (cur p)]
           (cond
@@ -2530,7 +2559,10 @@
                                                          :else (recur (dec i) (inc k))))))))
                                (soft-diag! p b "pedantic-w: ISO C++ forbids braced-groups within expressions"))
                              (adv! p) (let [c (binding [*in-if* false] (parse-compound-stmt p))] (expect! p ")") (node p "StmtExpr" b (last-ix p) {:inner [c]})))
-        ;; a fold expression: an operator then ... (or ... then an operator) at the parentheses' level
+        ;; a fold expression: an operator then ... (or ... then an operator) at the parentheses' level (queue 771: looked for
+        ;; only when a `...` follows; the closer's search and the walk to it cover each parenthesis' whole extent, every token
+        ;; walked once a level of nesting: parse/limits-initializer1.C's 262144 terms in 18 levels)
+        (and (ellipsis-after? p b)
         (let [e (do (let [s0 (ix p)] (skip-balanced! p) (let [e (dec (ix p))] (seek! p s0) e)))]
           (loop [j (inc b) d 0]
             (cond (>= j e) false
@@ -2541,7 +2573,7 @@
                        (or (and (> j (inc b)) (fold-op-token? (tok-at p (dec j))))
                            (and (< (inc j) e) (fold-op-token? (tok-at p (inc j))))))
                   true
-                  :else (recur (inc j) d))))
+                  :else (recur (inc j) d)))))
         (let [full? (and *full-headers* (not (skim? p)))
               f (when full?
                   (let [r (tentatively p (fn [p] (let [f (parse-fold p)] [f (ix p)])))]
@@ -10436,7 +10468,7 @@
   ([toks main src year gnu] (parse-unit toks main src year gnu nil))
   ([^objects toks ^String main ^String src ^long year gnu cache-parts]
   (let [root (sc/new-scope :ns nil {:k :ns :name ""})
-        p (P. toks (alength toks) (long-array 1) (object-array 20) main src year gnu)]
+        p (P. toks (alength toks) (long-array 1) (object-array 21) main src year gnu)]
     (st! p LOCS (object-array (alength toks))) (st! p LOCI (HashMap.))
     (st! p SCOPE root) (st! p ROOT root) (st! p SKIM false) (st! p MTMPL (HashSet.)) (st! p DECLINES 0) (st! p GTOP true)
     (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.)) (st! p VOIDS (java.util.HashSet.))

@@ -24,12 +24,23 @@ jsi_key() {
     head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
 
+# one build at a time under .tmp/repr-js/jsi/jsi.lock, the key read again once the lock is ours (queue 723: two unlocked builds,
+# each beginning with rm -rf .tmp/repr-js/jsi/print, failed each other's, as rv64i's in GG5's fourth clean run; js-full's, js-bun's
+# and js-weekly's chains all build it)
+jsi_current() { [ -x "$jsi_dir/jsi" ] && [ -d "$jsi_dir/print/mod" ] && [ "$(cat "$jsi_dir/key" 2>/dev/null)" = "$1" ]; }
 jsi_build() {
   [ -z "${JSI_EXE:-}" ] || return 0
-  local key goroot out=$jsi_dir/print src=$jsi_dir/print-root exe=$jsi_dir/jsi
+  local key; key=$(jsi_key)
+  jsi_current "$key" && return 0
+  mkdir -p "$jsi_dir"
+  ( flock 9
+    jsi_current "$key" && exit 0
+    rm -f "$jsi_dir/key"
+    jsi_build_locked && echo "$key" > "$jsi_dir/key" ) 9> "$jsi_dir/jsi.lock"
+}
+jsi_build_locked() {
+  local goroot out=$jsi_dir/print src=$jsi_dir/print-root exe=$jsi_dir/jsi
   goroot=$(jscorp_goroot)
-  key=$(jsi_key)
-  if [ -x "$exe" ] && [ "$(cat "$jsi_dir/key" 2>/dev/null)" = "$key" ]; then return 0; fi
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace"
   # a tree of links without the shim's packages (JS7.3: WebAssembly's API over wai and the shim's driver, bin/lib/jsi/shim.bash's
   # build; JS10.1: the Bun host and its driver, bin/lib/jsi/bun.bash's): jsi never prints, compiles or keys wai or the Bun host
@@ -38,12 +49,11 @@ jsi_build() {
   rm -rf "$src/go/arbace/js/page/wasm" "$src/go/arbace/js/page/wasm.ae" "$src/go/arbace/jsi/shim" "$src/go/arbace/jsi/shim.ae" \
     "$src/go/arbace/js/bun" "$src/go/arbace/js/bun.ae" "$src/go/arbace/jsi/bun" "$src/go/arbace/jsi/bun.ae"
   rm -rf "$src/go/arbace/js/whatwg" "$src/go/arbace/js/whatwg.ae"
-  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${JSI_GOCACHE:-${GOCACHE:-$jsi_dir/gocache}}" GOMAXPROCS=${GOMAXPROCS:-4} &&
-     "$goroot/bin/go" build -p 2 -trimpath -buildvcs=false -o "$exe.new" ./jsi/)
+     "$goroot/bin/go" build -p 2 -trimpath -buildvcs=false -o "$exe.new" ./jsi/) &&
   mv -f "$exe.new" "$exe"
-  echo "$key" > "$jsi_dir/key"
 }
 
 # jsi.wasm (doc/js/SPEC.md §16.2, JS8.1): jsi's engine in the page, go/arbace/jsi/web, built for js/wasm from jsi's print
@@ -62,7 +72,7 @@ jsi_wasm_link() {
     { echo "jsi build --wasm: jsi's print is not at jsi's key (JSI_EXE set? bin/jsi build first)" >&2; return 1; }
   (cd "$jsi_dir/print/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off \
      CGO_ENABLED=0 GOOS=js GOARCH=wasm GOCACHE="${JSI_GOCACHE:-${GOCACHE:-$jsi_dir/gocache}}" GOMAXPROCS=${GOMAXPROCS:-4} &&
-     "$goroot/bin/go" build -p 2 -trimpath -buildvcs=false -ldflags="-X main.key=$1" -o "$2.new" ./jsi/web/)
+     "$goroot/bin/go" build -p 2 -trimpath -buildvcs=false -ldflags="-X main.key=$1" -o "$2.new" ./jsi/web/) &&
   mv -f "$2.new" "$2"
 }
 
@@ -72,6 +82,8 @@ jsi_wasm_build() {
   jsi_build
   key=$(jsi_key)
   if [ -f "$jsi_dir/jsi.wasm" ] && [ "$(cat "$jsi_dir/jsi.wasm.key" 2>/dev/null)" = "$key" ]; then return 0; fi
-  jsi_wasm_link "$key" "$jsi_dir/jsi.wasm"
-  echo "$key" > "$jsi_dir/jsi.wasm.key"
+  # under its own lock (queue 723: two links wrote the same jsi.wasm.new), the key read again once the lock is ours
+  ( flock 9
+    [ -f "$jsi_dir/jsi.wasm" ] && [ "$(cat "$jsi_dir/jsi.wasm.key" 2>/dev/null)" = "$key" ] && exit 0
+    jsi_wasm_link "$key" "$jsi_dir/jsi.wasm" && echo "$key" > "$jsi_dir/jsi.wasm.key" ) 9> "$jsi_dir/jsi.wasm.lock"
 }

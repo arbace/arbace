@@ -1,0 +1,744 @@
+(ns arbace.kernel.c2ju
+  "CR6 over c2j's output (queue 806; doc/core/SPEC.md §16.17): the Java forms c2j emits for a namespace (its sources' loader
+  classes, its holder class, the files of its interfaces and types; arbace.c2j.main/run's tree) split per definition, one unit
+  a top-level unit c2j compiled (Compiler$AST's, the definition-hash survey's DHS2 (a)): its loader method unitK, the fn classes
+  it makes (the holder's member classes its method makes with new, their nested classes inside), and the values of the
+  constants they read (c2j's pool entries, Compiler$AOT/pool's format, as data). What makes a unit's output depend on others is
+  taken out of the unit and into the namespace's link (CR6-C1 to C6): the constants' numbers (const-N, numbered across the
+  namespace by first use: a unit's own from 0, the link mapping them back), the id space's counters (fn__1869000009,
+  eval1869000004: a unit's from its least, the link holding the base; the reader's and gensym's of the source alike), the
+  emitter's temporaries (root-33, fncls__4, na-12, a case's label :case-5: numbered across their class, from their least), the
+  source lines (from their least,
+  in the metadata, in Compiler$AOT/at and in the constants' :line), the method's name unitK (unit) and its place. The link
+  holds the namespace's files' texts outside their forms, the classes' skeletons (the forms no unit holds: the pool's and the
+  constants' fields, a split loader's parts, the load methods), each unit's bases and constant numbers; the pool's text is made
+  again from the units' constants. Linked, the units are c2j's files byte for byte.
+
+  The units' text is Java forms (one form a unit, (c2j/unit NAME {:lconsts [..] :hconsts [..]} METHOD CLASS ...), then (c2j/file
+  FILE FORM) a file kept whole (an interface's, a deftype's), (c2j/text FILE TEXT) one the Java forms compiler wrote
+  (aot_jf_*.ae, kept as text), then (c2j/link PACKAGE {...})), encoded by CR6's encoder as a crop's forms file (dialect
+  java-forms): its by-name keys are the units' keys (DHS7 (a)).
+
+  -main check ROOT OUT UNITS    every namespace of c2j's tree OUT (namespaces: a package and the packages of the sources it
+                                loads) split, its units' text written to UNITS/PACKAGE.ae, encoded and decoded (text <->
+                                .aeb byte for byte), read again and linked: c2j's files byte for byte. UNITS/keys.tsv:
+                                PACKAGE NAME KEY a unit. Exit 1 on a failure
+  -main controls ROOT OUT PACKAGE
+                                the negative controls on one namespace of OUT (a constant's value changed, two units swapped,
+                                a unit dropped, a base or a constant's number changed in the link, a byte of the .aeb):
+                                each found. Exit 1 when one is not
+  -main alone ROOT OUT          every package of OUT that holds no namespace's holder (a loaded source's loader) split and
+                                linked alone, as -main check would without namespaces' joining (review 806 H2). Exit 1 on a
+                                failure
+  -main moved A B               two keys.tsv (B one edit of A's sources): the units whose key moved, the new and the gone"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.enc :as enc]
+            [arbace.string :as str])
+  (:import (java.io File PushbackReader StringReader)
+           (java.util HashMap LinkedHashMap LinkedHashSet ArrayList)))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [& msg] (throw (ex-info (apply str msg) {:core/c2ju true})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading and printing c2j's files as c2j prints them
+
+(defn read-plain
+  "A text's forms by the Clojure reader without positions (c2j's own metadata alone), *read-eval* false."
+  [^String s]
+  (let [r (PushbackReader. (StringReader. s)) eof (Object.)]
+    (binding [*read-eval* false]
+      (loop [out (transient [])] (let [x (read r false eof)] (if (identical? x eof) (persistent! out) (recur (conj! out x))))))))
+
+(defn- tw
+  "x rebuilt, kinds and order kept: each symbol and string through (f x), each seq through (g seq) once its members are walked,
+  each metadata map through (mf m) and walked as data."
+  [f mf g x]
+  (let [m (meta x)
+        y (cond (seq? x) (g (apply list (map #(tw f mf g %) x)))
+                (vector? x) (into (with-meta [] nil) (map #(tw f mf g %)) x)
+                (map? x) (into (with-meta (empty x) nil) (map (fn [[a b]] [(tw f mf g a) (tw f mf g b)])) x)
+                (set? x) (into (with-meta (empty x) nil) (map #(tw f mf g %)) x)
+                (or (symbol? x) (string? x)) (f x)
+                :else x)]
+    (if (and m (instance? arbace.lang.IObj y))
+      (with-meta y (tw f mf g (mf m)))
+      y)))
+
+(defn- visit
+  "(f x) on every symbol and string of x, its metadata's too, in the order tw meets them."
+  [f x]
+  (tw (fn [s] (f s) s) identity identity x)
+  nil)
+
+(defn- c2j-lines
+  "Form x with each metadata's :line as :c2j/line, as c2j's emitter leaves it for its printer (arbace.c2j.main/forms->lists)."
+  [x]
+  (tw identity (fn [m] (if (contains? m :line) (-> m (dissoc :line) (assoc :c2j/line (:line m))) m)) identity x))
+
+(def ^:private form-texts
+  (delay (require 'arbace.c2j.main) @(resolve 'arbace.c2j.main/form-texts)))
+
+(defn texts
+  "The texts c2j writes for top-level Java form x (read back from its files): [main continuation ...] (form-texts, SA220)."
+  [x]
+  (@form-texts (c2j-lines x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the pool (Compiler$AOT/pool's format; arbace.c2j.emit/pool-encode): entries as data, ["TAG" ...]
+
+(defn pool-parse
+  "A pool's text as its entries, each a tree: [\"n\"] [\"T\"] [\"F\"] [\"E\"], [\"s\" TEXT], [\"i\" N] (an int), [\"l\" N], [\"d\"
+  BITS], [\"c\" CODE], [\"R\" I] (a shared entry), [\"C\" CLASS], [\"P\" C], [\"y\" NS NAME], [\"k\" NS NAME], [\"v\" NS NAME],
+  [\"N\" NS], [\"p\" REGEX], [\"r\" TEXT], [\"m\" [K V ...]], [\"V\" [...]], [\"S\" [...]], [\"L\" [...]], [\"M\" VALUE META]."
+  [^String s]
+  (let [pos (long-array 1)
+        ch (fn [] (let [i (aget pos 0)] (when (>= i (.length s)) (refuse "pool: cut short at " i)) (aset pos 0 (inc i)) (.charAt s (int i))))
+        num (fn [] (let [i (aget pos 0) j (.indexOf s "," (int i))] (when (neg? j) (refuse "pool: a number cut short at " i))
+                     (aset pos 0 (inc j)) (Long/parseLong (subs s i j))))
+        st (fn [] (let [n (num) i (aget pos 0)] (aset pos 0 (+ i n)) (subs s i (+ i n))))]
+    (letfn [(value [] (let [c (ch)] (if (= c \M) (let [v (plain (ch))] ["M" v (value)]) (plain c))))
+            (plain [c]
+              (case c
+                (\n \T \F \E) [(str c)]
+                (\s \C \N \p \r) [(str c) (st)]
+                (\i \l \d \c \R) [(str c) (num)]
+                \P ["P" (str (ch))]
+                (\y \k) (let [c2 (ch)] [(str c) (case c2 \s (st) \n nil (refuse "pool: a name's namespace " c2)) (st)])
+                \v ["v" (st) (st)]
+                (\m \V \S \L) (let [n (num)] [(str c) (loop [i 0 out (transient [])] (if (< i n) (recur (inc i) (conj! out (value))) (persistent! out)))])
+                (refuse "pool: no tag " c " at " (dec (aget pos 0)))))]
+      (loop [out (transient [])] (if (< (aget pos 0) (.length s)) (recur (conj! out (value))) (persistent! out))))))
+
+(defn- shared-entry? [t] (let [g (nth t 0)] (or (= g "k") (= g "y"))))
+
+(defn- coll-entry? [t] (contains? #{"m" "V" "S" "L"} (nth t 0)))
+
+(defn- resolve-refs [shared t]
+  (case (nth t 0)
+    "R" (shared (nth t 1))
+    "M" ["M" (resolve-refs shared (nth t 1)) (resolve-refs shared (nth t 2))]
+    ("m" "V" "S" "L") [(nth t 0) (mapv #(resolve-refs shared %) (nth t 1))]
+    t))
+
+(defn- pstr [^StringBuilder sb ^String s] (-> sb (.append (.length s)) (.append \,) (.append s)))
+
+(defn- pool-print [^StringBuilder sb t]
+  (let [g ^String (nth t 0)]
+    (case g
+      "M" (do (.append sb \M) (pool-print sb (nth t 1)) (pool-print sb (nth t 2)))
+      ("n" "T" "F" "E") (.append sb g)
+      ("s" "C" "N" "p" "r") (do (.append sb g) (pstr sb (nth t 1)))
+      ("i" "l" "d" "c" "R") (-> sb (.append g) (.append (long (nth t 1))) (.append \,))
+      "P" (-> sb (.append "P") (.append ^String (nth t 1)))
+      ("y" "k") (do (.append sb g) (if-let [n (nth t 1)] (do (.append sb \s) (pstr sb n)) (.append sb \n)) (pstr sb (nth t 2)))
+      "v" (do (.append sb \v) (pstr sb (nth t 1)) (pstr sb (nth t 2)))
+      ("m" "V" "S" "L") (do (.append sb g) (.append sb (count (nth t 1))) (.append sb \,) (doseq [x (nth t 1)] (pool-print sb x))))))
+
+(defn pool-text
+  "The pool's text of the pooled entries (refs resolved, in their fields' order) as arbace.c2j.emit/pool-fields writes it:
+  the keywords and the symbols without metadata first, as met depth first (a value's members, then its metadata), each
+  once, then each entry, a shared value by its index: [TEXT COUNT]."
+  [pooled]
+  (let [seen (LinkedHashSet.)
+        walk (fn walk [t]
+               (when (shared-entry? t) (.add seen t))
+               (case (nth t 0)
+                 "M" (let [v (nth t 1)] (when (coll-entry? v) (run! walk (nth v 1))) (walk (nth t 2)))
+                 ("m" "V" "S" "L") (run! walk (nth t 1))
+                 nil))
+        _ (run! walk pooled)
+        sh (vec seen)
+        index (into {} (map-indexed (fn [i v] [v i]) sh))
+        enc (fn enc [t]
+              (if-let [i (and (shared-entry? t) (get index t))]
+                ["R" i]
+                (case (nth t 0)
+                  "M" (let [v (nth t 1)] ["M" (if (coll-entry? v) [(nth v 0) (mapv enc (nth v 1))] v) (enc (nth t 2))])
+                  ("m" "V" "S" "L") [(nth t 0) (mapv enc (nth t 1))]
+                  t)))
+        sb (StringBuilder.)]
+    (doseq [t sh] (pool-print sb t))
+    (doseq [t pooled] (pool-print sb (enc t)))
+    [(.toString sb) (+ (count sh) (count pooled))]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a class's pool and constants' fields
+
+(def ^:private pool-sym 'arbace.lang.Compiler$AOT/pool)
+
+(defn- form-head [x] (when (and (seq? x) (symbol? (first x))) (first x)))
+
+(defn- pool-field? [x] (and (= 'field (form-head x)) (= "const-pool" (name (nth x 1)))))
+
+(defn- const-field? [x] (and (= 'field (form-head x)) (re-matches #"const-[0-9]+" (name (nth x 1)))))
+
+(defn- pool-call [f] (first (filter #(and (seq? %) (symbol? (first %)) (= (name pool-sym) (name (first %)))) (drop 2 f))))
+
+(defn- field-index
+  "A constant's field: its pool's index (aget const-pool (unchecked-int I)), else the field it aliases (a symbol)."
+  [f]
+  (let [e (nth f 2) found (volatile! nil)]
+    (if (symbol? e)
+      {:alias e}
+      (do (tw identity identity (fn [x] (when (and (= 'aget (first x)) (= 'const-pool (second x))) (vreset! found (second (nth x 2)))) x) e)
+          (if-let [i @found] {:index (long i)} (refuse "a constant's field neither pooled nor an alias: " (pr-str f)))))))
+
+(defn- class-pool
+  "A class form's pool: {:entries [TREE ...] (refs resolved, by index) :fields {N {:index I | :alias SYM}}}, nil when it has none."
+  [form]
+  (let [els (drop 2 form)
+        pf (first (filter pool-field? els))
+        fields (into {} (for [f els :when (const-field? f)] [(Long/parseLong (subs (name (nth f 1)) 6)) (field-index f)]))]
+    (when (or pf (seq fields))
+      (let [raw (if pf (let [c (pool-call pf)] (pool-parse (nth c 1))) [])
+            shared (vec (take-while shared-entry? raw))]
+        {:entries (mapv #(resolve-refs shared %) raw) :fields fields}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the numbers a unit's output takes from outside it (CR6-C2 to C5)
+
+(def ^:private idm \uE000)
+(def ^:private tmm \uE001)
+
+(defn- slot-of
+  "The id space's slot of digits d (sourceIdBase's slot*1e6: 7 to 12 digits, no leading 0), else -1. A source with no slot is
+  nil, a value this never returns (review 806 H2: -1 for both took every short number for an id)."
+  ^long [^String d]
+  (if (and (<= 7 (.length d) 12) (not= \0 (.charAt d 0))) (quot (Long/parseLong d) 1000000) -1))
+
+(defn- slot? [slot ^String d] (and (some? slot) (= (long slot) (slot-of d))))
+
+;; c2j's temporaries numbered across their class (arbace.c2j.emit's gsym): na- is numbers-fast's (review 806 H1); case- is a
+;; case's label, a keyword in (label :case-N ...) and (break :case-N ...) (case-label), a symbol nowhere
+(def ^:private gre #"^(target-|n[0-9]+-|root-|nr-|linked-|ifn-|fncls__|fnbody__|case-|arg-|na-)([0-9]+)([^0-9].*)?$")
+
+(defn- case-label
+  "The number of a case's label in form x, (label :case-N ...) or (break :case-N ...) (arbace.c2j.emit's emit-case), else nil:
+  a keyword elsewhere, a user's :case-1, is no temporary."
+  [x]
+  (when (and (seq? x) (contains? #{'label 'break} (first x)))
+    (let [k (second x)]
+      (when (and (keyword? k) (nil? (namespace k)))
+        (when-let [[_ n] (re-matches #"case-([0-9]+)" (name k))] (Long/parseLong n))))))
+(def ^:private cre #"^const-([0-9]+)$")
+
+(defn- names-of [x] (if (symbol? x) (keep identity [(namespace x) (name x)]) [x]))
+
+(defn- tree-strings [f t]
+  (case (nth t 0)
+    "M" (do (tree-strings f (nth t 1)) (tree-strings f (nth t 2)))
+    ("m" "V" "S" "L") (run! #(tree-strings f %) (nth t 1))
+    (doseq [x (rest t)] (when (string? x) (f x)))))
+
+(defn- tree-map
+  "Tree t with every string through (sf s) and every :line value (an int or a long under the key :line) through (lf n)."
+  [sf lf t]
+  (case (nth t 0)
+    "M" ["M" (tree-map sf lf (nth t 1)) (tree-map sf lf (nth t 2))]
+    "m" ["m" (vec (mapcat (fn [[a b]] [(tree-map sf lf a)
+                                       (if (and (= a ["k" nil "line"]) (contains? #{"i" "l"} (nth b 0))) [(nth b 0) (lf (nth b 1))] (tree-map sf lf b))])
+                          (partition 2 (nth t 1))))]
+    ("V" "S" "L") [(nth t 0) (mapv #(tree-map sf lf %) (nth t 1))]
+    (vec (cons (nth t 0) (map #(if (string? %) (sf %) %) (rest t))))))
+
+(defn- at-line? [x] (and (seq? x) (= 'arbace.lang.Compiler$AOT/at (first x)) (seq? (second x))))
+
+(defn- unit-bases
+  "A unit's bases: :line its least line (metadata, Compiler$AOT/at), :id its least counter of the source's slot (symbols,
+  strings, its constants' texts), :lt and :ht its least temporaries' numbers in the loader's piece and the holder's."
+  [slot method classes trees]
+  (let [mins (HashMap.)
+        see (fn [k ^long v] (let [o (.get mins k)] (when (or (nil? o) (< v (long o))) (.put mins k v))))
+        ids (fn [^String s] (when (or (str/includes? s (str idm)) (str/includes? s (str tmm))) (refuse "a name holds U+E000 or U+E001 (the markers): " s))
+              (doseq [d (re-seq #"[0-9]+" s)] (when (slot? slot d) (see :id (Long/parseLong d)))))
+        walk (fn [tk x]
+               (tw (fn [s] (run! ids (names-of s))
+                     (when (and (symbol? s) (nil? (namespace s)))
+                       (when-let [[_ _ n] (re-matches gre (name s))] (see tk (Long/parseLong n))))
+                     s)
+                   (fn [m] (when-let [l (:line m)] (see :line (long l))) m)
+                   (fn [x] (when (at-line? x) (see :line (long (second (second x)))))
+                     (when-let [n (case-label x)] (see tk n))
+                     x)
+                   x))]
+    (when method (walk :lt method))
+    (doseq [c classes] (walk :ht c))
+    (doseq [t trees] (tree-strings ids t))
+    (into {} (for [k [:line :id :lt :ht] :let [v (.get mins k)] :when v] [k v]))))
+
+(defn- shifter
+  "The rewrite of a unit's numbers by its bases b: out (dir 1) to the unit's own, back (dir -1) to the namespace's."
+  [slot b ^long dir cmap]
+  (let [lb (long (:line b 0)) ib (long (:id b 0))
+        line (fn [n] (if (instance? Integer n) (int (- (long n) (* dir lb))) (- (long n) (* dir lb))))
+        sf (fn [^String s]
+             (if (= dir 1)
+               (str/replace s #"[0-9]+" (fn [d] (if (slot? slot d) (str idm (- (Long/parseLong d) ib)) d)))
+               (str/replace s (re-pattern (str idm "([0-9]+)")) (fn [[_ n]] (str (+ ib (Long/parseLong n)))))))
+        sym (fn [tk s]
+              (let [nm (name s) ns (namespace s)
+                    tb (long (get b tk 0))
+                    nm (or (when (nil? ns)
+                             (or (when-let [[_ n] (re-matches cre nm)] (when-let [c (get cmap (Long/parseLong n))] (str "const-" c)))
+                                 (if (= dir 1)
+                                   (when-let [[_ st n r] (re-matches gre nm)] (str st tmm (- (Long/parseLong n) tb) r))
+                                   (when-let [[_ st n r] (re-matches (re-pattern (str "^(.*?)" tmm "([0-9]+)(.*)$")) nm)] (str st (+ tb (Long/parseLong n)) r)))))
+                           nm)]
+                (symbol (when ns (sf ns)) (sf nm))))
+        ;; a case's label, :case-N, as gre's case-N (out: (case-label x) is its number; back: its name holds tmm)
+        label (fn [tk x]
+                (let [k (second x) nm (name k)]
+                  (if (or (case-label x) (and (= dir -1) (str/starts-with? nm (str "case-" tmm))))
+                    (apply list (first x) (keyword (name (sym tk (symbol nm)))) (drop 2 x))
+                    x)))
+        forms (fn [tk x]
+                (tw (fn [s] (if (symbol? s) (sym tk s) (sf s)))
+                    (fn [m] (if-let [l (:line m)] (assoc m :line (line l)) m))
+                    (fn [x] (cond (at-line? x)
+                                  (let [a (second x)]
+                                    (apply list (first x) (with-meta (apply list (first a) (line (second a)) (drop 2 a)) (meta a)) (drop 2 x)))
+                                  (and (seq? x) (contains? #{'label 'break} (first x)) (keyword? (second x)) (nil? (namespace (second x))))
+                                  (label tk x)
+                                  :else x))
+                    x))]
+    {:forms forms :tree #(tree-map sf line %)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the split
+
+(defn- file-of [^String cpath] (str "aot_" (str/replace cpath "/" "_") ".ae"))
+
+(defn- read-file
+  "A file of c2j's tree: {:text TEXT :form FORM}, FORM its class's (its last form, after (in-ns 'arbace) under its comment);
+  :form nil when the file is not so (the Java forms compiler's, aot_jf_*.ae: its namespace, its imports, its classes), kept
+  whole as text."
+  [^File dir ^String f]
+  (let [t (slurp (File. dir f))
+        fs (read-plain t)]
+    {:text t :form (when (and (= 2 (count fs)) (= '(in-ns (quote arbace)) (first fs))) (second fs))}))
+
+(defn- prefix-of
+  "The text of file t before its class's text x and after it \"\\n\\n\": nil when t does not end so."
+  [^String t ^String x]
+  (let [tail (str x "\n\n")] (when (str/ends-with? t tail) (subs t 0 (- (count t) (count tail))))))
+
+(defn- join-continued [^File dir ^String f {:keys [form] :as main}]
+  (if-not form
+    (do (when-not (str/starts-with? f "aot_jf_") (refuse f ": not (in-ns 'arbace) and one class"))
+        {:form nil :files [(assoc main :file f)]})
+  (let [n (long (or (:c2j/parts (meta form)) 0))
+        stem (subs f 0 (- (count f) 3))
+        conts (for [i (range 1 (inc n))] (let [cf (str stem "." i ".ae")] (assoc (read-file dir cf) :file cf)))]
+    (doseq [{c :form cf :file} conts]
+      (when-not (and (seq? c) (= 'c2j/continue (first c))) (refuse cf ": not a continuation")))
+    {:form (with-meta (apply list (concat form (mapcat #(drop 3 (:form %)) conts))) (not-empty (dissoc (meta form) :c2j/parts)))
+     :files (vec (cons (assoc main :file f) conts))})))
+
+(def ^:dynamic *raw*
+  "The contrast (C2JU_RAW set): units split as here but their numbers left as c2j gave them (no base taken out, the constants
+  by the namespace's numbers), so that a measurement shows what CR6-C2 to C5 spare."
+  (some? (System/getenv "C2JU_RAW")))
+
+(defn- unit-k [m] (when-let [[_ n] (re-matches #"unit([0-9]+)" (name (nth m 1)))] (Long/parseLong n)))
+
+(defn- unit-method? [x] (and (= 'method (form-head x)) (symbol? (nth x 1 nil)) (unit-k x)))
+
+(defn- defclass? [x] (= 'defclass (form-head x)))
+
+(defn- news
+  "The classes form x makes with new (their names), in order."
+  [x]
+  (let [out (ArrayList.)]
+    (tw identity identity (fn [y] (when (and (= 'new (first y)) (symbol? (second y))) (.add out (str (second y)))) y) x)
+    (vec out)))
+
+(defn- child-of [^String holder ^String cname]
+  (when (str/starts-with? cname (str holder "$"))
+    (let [r (subs cname (inc (count holder))) i (.indexOf r "$")] (if (neg? i) r (subs r 0 i)))))
+
+(defn- consts-used
+  "The constants a piece reads, unqualified const-N, first met first."
+  [x]
+  (let [s (LinkedHashSet.)]
+    (visit (fn [y] (when (and (symbol? y) (nil? (namespace y))) (when-let [[_ n] (re-matches cre (name y))] (.add s (Long/parseLong n))))) x)
+    (vec s)))
+
+(defn- const-tree
+  "Constant N of pool class c's: its entry, through the aliases of a split loader's parts (pools: class name -> class-pool)."
+  [pools c n]
+  (let [p (or (get pools c) (refuse "no pool in " c))
+        f (or (get (:fields p) n) (refuse c "'s const-" n ": no field"))]
+    (if-let [a (:alias f)]
+      (let [[_ m] (re-matches cre (name a))] (const-tree pools (namespace a) (Long/parseLong m)))
+      (or (get (:entries p) (:index f)) (refuse c "'s const-" n ": pool index " (:index f) " out of range")))))
+
+(defn- unit-name
+  "A unit's name (CR6-C6): what it defines: \"def NS/NAME\" the var its method gives a root first (.bindRoot of a constant var),
+  else \"method NS/MULTI DISPATCH\" (an .addMethod: the multimethod and the dispatch value), else \"declare NS/NAME\" a var it
+  only gives metadata (.setMeta, .setMacro: declare, a def without a value), else \"form\" (taken again as [NAME K] by the
+  encoder)."
+  [method lconsts]
+  (let [root (volatile! nil) meta-var (volatile! nil) added (volatile! nil)
+        cv (fn [s] (when (symbol? s) (when-let [[_ n] (re-matches cre (name s))] (get lconsts (Long/parseLong n)))))
+        var-name (fn [t] (when (= "v" (nth t 0)) (str (nth t 1) "/" (nth t 2))))]
+    (tw identity identity
+        (fn [y]
+          (when-let [h (form-head y)]
+            (let [hn (name h)]
+              (cond
+                (contains? #{".bindRoot" "bindRoot"} hn)
+                (when-not @root (when-let [v (some-> (cv (second y)) var-name)] (vreset! root v)))
+                (contains? #{".setMeta" ".setMacro"} hn)
+                (when-not @meta-var (when-let [v (some-> (cv (second y)) var-name)] (vreset! meta-var v)))
+                (contains? #{".addMethod" "addMethod"} hn)
+                (when-not @added
+                  (let [v (volatile! nil)]
+                    (visit (fn [s] (when-not @v (when-let [t (cv s)] (vreset! v (var-name t))))) (second y))
+                    (when-let [mv @v]
+                      (let [d (cv (nth y 2 nil))]
+                        (vreset! added (str "method " mv " " (if d (pr-str d) (pr-str (nth y 2 nil))))))))))))
+          y)
+        method)
+    (cond @root (str "def " @root) @added @added @meta-var (str "declare " @meta-var) :else "form")))
+
+(defn split-package
+  "A namespace's files in c2j's tree (dir its arbace/ directory, files its class paths' file names: loaders aot_X__init.ae,
+  its holder, the files of its interfaces and types) as units: {:units [FORM ...] :link FORM}."
+  [^File dir pkg files]
+  (let [mains (vec (remove #(re-find #"\.[0-9]+\.ae$" %) files))
+        whole (into {} (for [f mains] [f (join-continued dir f (read-file dir f))]))
+        loaders (vec (sort (filter #(str/ends-with? % "__init.ae") mains)))
+        holder-f (first (filter #(str/includes? (:text (first (:files (whole %)))) "the classes of a namespace") (remove (set loaders) mains)))
+        extra (vec (sort (remove (set (cons holder-f loaders)) mains)))
+        hform (when holder-f (:form (whole holder-f)))
+        hname (when hform (str (nth hform 1)))
+        ;; the pool classes: each loader (or its parts), the holder
+        lforms (mapv #(:form (whole %)) loaders)
+        pool-classes (concat (when hform [[hname hform]])
+                             (for [lf lforms
+                                   x (cons lf (filter defclass? (drop 2 lf)))
+                                   :let [nm (if (identical? x lf) (str (nth lf 1)) (str (nth lf 1) "$" (nth x 1)))]]
+                               [nm x]))
+        pools (into {} (keep (fn [[nm x]] (when-let [p (class-pool x)] [nm p])) pool-classes))
+        ;; the units' methods, in each loader's order: [CLASS K METHOD LOADER]
+        methods (vec (for [lf lforms
+                           [cls x] (cons [(str (nth lf 1)) lf] (for [p (filter defclass? (drop 2 lf))] [(str (nth lf 1) "$" (nth p 1)) p]))
+                           m (drop 2 x) :when (unit-method? m)]
+                       [cls (unit-k m) m (str (nth lf 1))]))
+        ;; the holder's member classes, each the unit's whose method makes it first (CR6-C1)
+        owner (let [o (HashMap.)]
+                (doseq [[i [_ _ m]] (map-indexed vector methods), c (news m)]
+                  (when-let [ch (and hname (child-of hname c))] (when-not (.containsKey o ch) (.put o ch i))))
+                o)
+        children (when hform (filter defclass? (drop 2 hform)))
+        owned (group-by #(.get owner (str (nth % 1))) children)
+        orphans (get owned nil)
+        ;; each loader's slot, its source's (CR6-C3; a namespace's loaded sources each have their own, review 806 H2): the most
+        ;; frequent among the numbers of the holder's classes its units make, else of its units' methods' names; nil when none
+        slot-from (fn [names] (let [fs (frequencies (for [^String s names, d (re-seq #"[0-9]+" s) :let [v (slot-of d)] :when (pos? v)] v))]
+                                (when (seq fs) (key (apply max-key val (sort fs))))))
+        lslot (into {} (for [lf lforms :let [ln (str (nth lf 1))]]
+                         [ln (or (slot-from (for [[i [_ _ _ l]] (map-indexed vector methods) :when (= l ln), c (get owned i)] (str (nth c 1))))
+                                 (slot-from (let [a (ArrayList.)]
+                                              (doseq [[_ _ m l] methods :when (= l ln)] (visit (fn [y] (run! #(.add a %) (names-of y))) m))
+                                              (vec a))))]))
+        units (vec (for [[i [cls kk m ln]] (map-indexed vector methods)
+                         :let [slot (lslot ln)
+                               cs (vec (get owned i))
+                               lns (consts-used m) hns (vec (distinct (mapcat consts-used cs)))
+                               ltrees (mapv #(const-tree pools cls %) lns)
+                               htrees (mapv #(const-tree pools hname %) hns)
+                               b (if *raw* {} (unit-bases slot m cs (concat ltrees htrees)))
+                               lmap (if *raw* {} (into {} (map-indexed (fn [l n] [n l]) lns)))
+                               hmap (if *raw* {} (into {} (map-indexed (fn [l n] [n l]) hns)))
+                               sh-l (shifter slot b 1 lmap) sh-h (shifter slot b 1 hmap)
+                               m2 ((:forms sh-l) :lt m)
+                               m2 (with-meta (apply list (first m2) (with-meta 'unit (meta (nth m2 1))) (drop 2 m2)) (meta m2))
+                               cs2 (mapv #((:forms sh-h) :ht %) cs)
+                               lt2 (mapv (:tree sh-l) ltrees) ht2 (mapv (:tree sh-h) htrees)]]
+                     {:index i :cls cls :k kk :slot slot :bases b :lns lns :hns hns
+                      ;; its constants by the numbers m2 reads them by: the unit's own, or under C2JU_RAW the namespace's (review 806 L1)
+                      :name (unit-name m2 (if *raw* (zipmap lns lt2) lt2))
+                      :form (apply list 'c2j/unit "form" {:lconsts lt2 :hconsts ht2} m2 cs2)}))
+        units (mapv (fn [u] (assoc u :form (apply list 'c2j/unit (:name u) (drop 2 (:form u))))) units)
+        ;; the skeletons: each unit's method and classes a marker, the pools' texts emptied (made again at the link)
+        ;; a method by its class and K, not its form: two loaders of a namespace (a source and one it loads) may hold one method
+        ;; alike, unitK in each with the same constants' numbers
+        mark-of (into {} (map-indexed (fn [i [cls kk]] [[cls kk] i]) methods))
+        empty-pool (fn [x] (if (pool-field? x)
+                             (with-meta (apply list (map (fn [y] (if (and (seq? y) (= (name pool-sym) (name (first y))))
+                                                        (with-meta (list (first y) "" (with-meta (list 'unchecked-int 0) (meta (nth y 2)))) (meta y))
+                                                        y))
+                                              x)) (meta x))
+                             x))
+        skel-class (fn skel [cname x]
+                     (with-meta (apply list (map (fn [y] (cond (and (unit-method? y) (contains? mark-of [cname (unit-k y)]))
+                                                               (list 'c2j/unit-method (mark-of [cname (unit-k y)]) (unit-k y))
+                                                               (defclass? y) (skel (str cname "$" (nth y 1)) y)
+                                                               :else (empty-pool y)))
+                                                 x))
+                       (meta x)))
+        cls-index (into {} (for [u units [j c] (map-indexed vector (get owned (:index u)))] [c [(:index u) j]]))
+        hskel (when hform
+                (with-meta (apply list (map (fn [y] (if-let [[i j] (and (defclass? y) (get cls-index y))] (list 'c2j/unit-class i j) (empty-pool y))) hform))
+                  (meta hform)))
+        rest-consts (into (sorted-map)
+                          (for [[c p] pools
+                                :let [used (set (concat (for [u units :when (= c (:cls u)), n (:lns u)] n)
+                                                        (when (= c hname) (mapcat :hns units))))
+                                      left (for [[n f] (sort (:fields p)) :when (and (:index f) (not (used n)))] [n (get (:entries p) (:index f))])]
+                                :when (seq left)]
+                            [c (into (sorted-map) left)]))
+        link (list 'c2j/link pkg
+                   {:raw *raw*
+                    :files (into (sorted-map)
+                                 (for [f mains :let [{fs :files form :form} (whole f)] :when form :let [ts (texts form)]]
+                                   (do (when-not (= (count ts) (count fs)) (refuse f ": " (count ts) " parts printed again, " (count fs) " read"))
+                                       [f (mapv (fn [fl t] [(:file fl) (or (prefix-of (:text fl) t) (refuse (:file fl) ": not printed again byte for byte"))]) fs ts)])))
+                    :holder (when hform {:file holder-f :skeleton hskel})
+                    :loaders (mapv (fn [f lf] [f (skel-class (str (nth lf 1)) lf)]) loaders lforms)
+                    :units (mapv (fn [u] [(:index u) (:bases u) (:lns u) (:hns u) (:slot u)]) units)
+                    :orphans (count orphans)
+                    :rest-consts rest-consts})]
+    {:units (mapv :form units)
+     :extra (mapv (fn [f] (if-let [x (:form (whole f))] (list 'c2j/file f x) (list 'c2j/text f (:text (first (:files (whole f))))))) extra)
+     :link link}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the link: the units back into c2j's files
+
+(defn link-package
+  "The units' forms of one namespace (split-package's, read again) as c2j's files: {FILE TEXT}."
+  [unit-forms file-forms link]
+  (let [[_ _ {:keys [raw files holder loaders units rest-consts]}] link
+        uforms (vec unit-forms)
+        _ (when-not (= (count uforms) (count units)) (refuse "link: " (count uforms) " units, the link names " (count units)))
+        back (vec (for [[[i b lns hns slot] u] (map vector units uforms)]
+                    (let [[_ _ {:keys [lconsts hconsts]} m & cs] u
+                          inv (fn [ns] (if raw {} (into {} (map-indexed (fn [l n] [l n]) ns))))
+                          sl (shifter slot b -1 (inv lns)) sh (shifter slot b -1 (inv hns))]
+                      {:method ((:forms sl) :lt m) :classes (mapv #((:forms sh) :ht %) cs)
+                       :lc (zipmap lns (map (:tree sl) lconsts)) :hc (zipmap hns (map (:tree sh) hconsts))})))
+        ;; each pool class's constants by number, from the units that read them
+        cmaps (HashMap.)
+        put! (fn [c n t] (let [m (or (.get cmaps c) (let [m (HashMap.)] (.put cmaps c m) m))
+                               o (.get ^HashMap m n)]
+                           (when (and o (not= o t)) (refuse "link: " c "'s const-" n " two values"))
+                           (.put ^HashMap m n t)))
+        hname (when holder (str (nth (:skeleton holder) 1)))
+        fill-pool (fn [c x]
+                    (let [fields (for [f (drop 2 x) :when (const-field? f)] [(Long/parseLong (subs (name (nth f 1)) 6)) (field-index f)])
+                          pooled (for [[n f] (sort-by (comp :index second) (filter (comp :index second) fields))]
+                                   (or (some-> ^HashMap (.get cmaps c) (.get n)) (get-in rest-consts [c n]) (refuse "link: " c "'s const-" n ": no unit reads it")))
+                          [text cnt] (pool-text (vec pooled))]
+                      (with-meta (apply list (map (fn [y] (if (pool-field? y)
+                                                 (with-meta (apply list (map (fn [z] (if (and (seq? z) (= (name pool-sym) (name (first z))))
+                                                                            (with-meta (list (first z) text (with-meta (list 'unchecked-int cnt) (meta (nth z 2)))) (meta z))
+                                                                            z))
+                                                                  y)) (meta y))
+                                                 y))
+                                       x)) (meta x))))
+        loader-back (fn [[f sk]]
+                      (let [lname (str (nth sk 1))
+                            fill (fn fill [cls x]
+                                   (let [y (with-meta (apply list (map (fn [e] (cond (and (seq? e) (= 'c2j/unit-method (first e)))
+                                                                                     (let [[_ i kk] e {:keys [method lc]} (back i)]
+                                                                                       (doseq [[n t] lc] (put! cls n t))
+                                                                                       (with-meta (apply list (first method) (with-meta (symbol (str "unit" kk)) (meta (nth method 1))) (drop 2 method)) (meta method)))
+                                                                                     (defclass? e) (fill (str lname "$" (nth e 1)) e)
+                                                                                     :else e))
+                                                                       x))
+                                             (meta x))]
+                                     (if (some #(or (pool-field? %) (const-field? %)) (drop 2 y)) (fill-pool cls y) y)))]
+                        [f (fill lname sk)]))
+        lfiles (mapv loader-back loaders)
+        hform (when holder
+                (doseq [{:keys [hc]} back, [n t] hc] (put! hname n t))
+                (fill-pool hname (with-meta (apply list (map (fn [e] (if (and (seq? e) (= 'c2j/unit-class (first e)))
+                                                                       (let [[_ i j] e] (get-in back [i :classes j]))
+                                                                       e))
+                                                             (:skeleton holder)))
+                                   (meta (:skeleton holder)))))
+        out (LinkedHashMap.)
+        put-file (fn [f x] (doseq [[[fl p] t] (map vector (get files f) (texts x))] (.put out fl (str p t "\n\n"))))]
+    (doseq [[f x] lfiles] (put-file f x))
+    (when holder (put-file (:file holder) hform))
+    (doseq [[h f x] file-forms] (if (= 'c2j/text h) (.put out f x) (put-file f x)))
+    (into {} out)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the units' text, encoded (CR6's crop's forms file, dialect java-forms)
+
+(defn pr-units
+  "The units' text: each form printed as c2j prints (metadata, no line breaks), a blank line after it."
+  ^String [forms]
+  (binding [*print-meta* true *print-length* nil *print-level* nil *print-dup* false *print-namespace-maps* false]
+    (apply str (map #(str (pr-str %) "\n\n") forms))))
+
+(defn encode-units
+  "The units' text as an .aeb: {:bytes :entries :units}, each top-level form a unit of dialect java-forms."
+  [reg ^String text]
+  (let [us (->> (enc/text-units reg "c2j-units.ae" text)
+                (mapv #(assoc % :dialects [["java-forms" (reg "java-forms")]]))
+                enc/with-layers)]
+    (assoc (enc/encode-file us) :units us)))
+
+(defn packages
+  "c2j's tree out as its namespaces: [[PACKAGE [FILE ...]] ...] (packages.edn; a class's file aot_PATH.ae, its continuations
+  aot_PATH.K.ae)."
+  [^String out]
+  (let [pk (first (read-plain (slurp (File. out "packages.edn"))))
+        dir (File. out "arbace")]
+    (for [[p cs] (sort (group-by val pk))]
+      ;; a class of the Java forms compiler's: its file aot_jf_NAME.ae, NAME the first class's of the file (the others none)
+      [p (vec (sort (distinct (for [[c _] cs
+                                    :let [f (file-of c) jf (str "aot_jf_" (-> c (str/replace "/" "_") (str/replace "$" "_")) ".ae")]
+                                    g (cond (.isFile (File. dir ^String f))
+                                            (cons f (let [stem (subs f 0 (- (count f) 3))]
+                                                      (take-while #(.isFile (File. dir ^String %)) (map #(str stem "." % ".ae") (iterate inc 1)))))
+                                            (.isFile (File. dir ^String jf)) [jf])]
+                                g))))])))
+
+(defn- first-line ^String [^File f]
+  (with-open [r (java.io.BufferedReader. (java.io.FileReader. f))] (or (.readLine r) "")))
+
+(defn namespaces
+  "c2j's tree out as its namespaces, each split as one (review 806 H2): packages' packages, each that holds no namespace's
+  holder (a source the namespace loads has a loader of its own in a package of its own, aot_arbace_pprint_cl_format, its
+  classes in the namespace's holder) joined to the package of the holder whose classes its loaders' units make the most
+  ((new HOLDER$NAME ...); ties: the holder first by name), a package that makes none kept alone: [[PACKAGE [FILE ...]] ...]
+  sorted, PACKAGE the holder's."
+  [^String out]
+  (let [dir (File. out "arbace")
+        pk (vec (packages out))
+        holder? (fn [^String f] (and (not (re-find #"\.[0-9]+\.ae$" f)) (str/includes? (first-line (File. dir f)) "the classes of a namespace")))
+        ;; each holder's class name (packages.edn's class path, dotted) -> its package
+        cls (first (read-plain (slurp (File. out "packages.edn"))))
+        holders (into {} (for [[c p] cls :let [f (file-of c)] :when (and (.isFile (File. dir ^String f)) (holder? f))] [(str/replace c "/" ".") p]))
+        has-holder (set (vals holders))
+        target (into {} (for [[p fs] pk :when (not (has-holder p))
+                              :let [n (frequencies (for [f fs, [_ h] (re-seq #"\(new ([^\s()$]+)\$" (slurp (File. dir ^String f)))
+                                                         :when (contains? holders h)] h))]
+                              :when (seq n)]
+                          [p (holders (key (first (sort-by (fn [[h c]] [(- (long c)) h]) n))))]))
+        groups (group-by (fn [[p _]] (get target p p)) pk)]
+    (vec (for [[g ps] (sort-by key groups)] [g (vec (sort (mapcat second ps)))]))))
+
+(defn holderless
+  "The packages of c2j's tree out (packages') that hold no namespace's holder, each as c2j made it: [[PACKAGE [FILE ...]] ...]."
+  [^String out]
+  (let [dir (File. out "arbace")]
+    (vec (remove (fn [[_ fs]] (some #(and (not (re-find #"\.[0-9]+\.ae$" %)) (str/includes? (first-line (File. dir ^String %)) "the classes of a namespace")) fs))
+                 (packages out)))))
+
+(defn check-package
+  "One namespace: split, its units' text encoded and decoded (byte for byte), read again and linked (c2j's files byte for
+  byte). {:ok :note :units :files :bytes :aeb :text :keys [[NAME KEY] ...] :orphans}."
+  [reg ^File dir pkg files]
+  (try
+    (let [{:keys [units extra link]} (split-package dir pkg files)
+          text (pr-units (concat units extra [link]))
+          {:keys [^bytes bytes entries] us0 :units} (encode-units reg text)
+          dec (enc/decode-file bytes reg)
+          t2 (enc/print-units (:units dec))
+          ;; the decoded units encoded again (their forms and layers): the same bytes
+          again (:bytes (enc/encode-file (mapv (fn [u r] (assoc u :refs (:refs r))) (:units dec) us0)))
+          fs (read-plain t2)
+          [us more] (split-at (count units) fs)
+          [xs [lk]] (split-at (count extra) more)
+          linked (link-package us xs lk)
+          want (into {} (for [f files] [f (slurp (File. dir ^String f))]))
+          bad (first (for [[f t] want :when (not= t (get linked f))] f))]
+      {:ok (and (= t2 text) (java.util.Arrays/equals bytes ^bytes again) (nil? bad) (= (set (keys linked)) (set files))
+                (= (count entries) (+ (count units) (count extra) 1)))
+       :note (cond (not= (count entries) (+ (count units) (count extra) 1))
+                   ;; the encoder's units one a form (enc/text-units: else one [:file] unit, review 806 L2)
+                   (str "encoded as " (count entries) " units, not " (count units) " units, " (count extra) " files and the link")
+                   (not= t2 text) "the units' text decoded, printed again, other bytes"
+                   (not (java.util.Arrays/equals bytes ^bytes again)) "encoded again, other bytes"
+                   bad (str "linked: " bad " other bytes")
+                   (not= (set (keys linked)) (set files)) (str "linked: other files " (pr-str (sort (keys linked))))
+                   :else "byte for byte")
+       :units (count units) :files (count files) :bytes (reduce + (map #(alength (.getBytes ^String % "UTF-8")) (vals want)))
+       :aeb (alength bytes) :text (alength (.getBytes text "UTF-8")) :orphans (:orphans (nth link 2))
+       :keys (mapv (fn [e] [(:name e) (enc/hex (:key e))]) entries)
+       :unit-text text})
+    (catch arbace.lang.ExceptionInfo e {:ok false :note (.getMessage e) :keys []})))
+
+(defn controls
+  "The negative controls on one namespace (its units read again, then one thing changed before the link, or a byte of the
+  .aeb): [[NAME OK DETAIL] ...], each OK when the change is found (the link refuses, or gives other bytes, or the decoder
+  refuses)."
+  [reg ^File dir pkg files]
+  (let [{:keys [units extra link]} (split-package dir pkg files)
+        want (into {} (for [f files] [f (slurp (File. dir ^String f))]))
+        attempt (fn [us xs lk]
+                  (try (let [l (link-package us xs lk)] (if (= l want) [false "linked byte for byte: not found"] [true "linked, other bytes"]))
+                       (catch arbace.lang.ExceptionInfo e [true (str "refused: " (.getMessage e))])))
+        i (first (keep-indexed (fn [i u] (when (seq (:lconsts (nth u 2))) i)) units))
+        [_ _ m] link
+        text (pr-units (concat units extra [link]))
+        {:keys [^bytes bytes entries]} (encode-units reg text)
+        flipped (let [b (aclone bytes) e (nth entries (or i 0)) at (- (alength b) 1 (long (reduce + (map :length (drop (inc (or i 0)) entries)))))]
+                  (aset-byte b at (unchecked-byte (bit-xor 1 (long (aget b at))))) b)]
+    [(into ["const-changed"] (attempt (update units i (fn [u] (apply list (concat (take 2 u) [(assoc-in (nth u 2) [:lconsts 0] ["s" "changed"])] (drop 3 u))))) extra link))
+     (into ["units-swapped"] (attempt (assoc units 0 (units 1) 1 (units 0)) extra link))
+     (into ["unit-dropped"] (attempt (vec (rest units)) extra link))
+     (into ["line-base-moved"] (attempt units extra (list 'c2j/link pkg (update-in m [:units 1 1 :line] (fnil inc 0)))))
+     (into ["const-renumbered"] (attempt units extra (list 'c2j/link pkg (update-in m [:units i 2] #(vec (reverse %))))))
+     (into ["aeb-byte"] (try (enc/decode-file flipped reg) [false "decoded: not found"]
+                             (catch arbace.lang.ExceptionInfo e [true (str "refused: " (.getMessage e))])))]))
+
+(defn- tsv-name [nm] (k/pr-data nm))
+
+(defn -main [& args]
+  (let [[cmd a b c] args
+        ok (case cmd
+             "check" (let [root a out b udir (File. ^String c) reg (enc/registry root) dir (File. ^String out "arbace")
+                           _ (.mkdirs udir)
+                           jobs (Long/parseLong (or (System/getenv "C2JU_JOBS") "2"))
+                           pool (java.util.concurrent.Executors/newFixedThreadPool (int jobs))
+                           one (fn [[p fs]]
+                                 (let [t0 (System/nanoTime) r (check-package reg dir p fs) ms (quot (- (System/nanoTime) t0) 1000000)]
+                                   (when-let [t (:unit-text r)] (spit (File. udir (str p ".ae")) t))
+                                   (locking udir
+                                     (println (str "   " (if (:ok r) "ok  " "FAIL") " " p ": " (:units r) " units, " (:files r) " files, " (:bytes r)
+                                                   " bytes; units' text " (:text r) ", .aeb " (:aeb r) "; orphans " (:orphans r) "; " ms " ms: " (:note r))))
+                                   (-> r (dissoc :unit-text) (assoc :pkg p))))
+                           futs (mapv (fn [x] (let [o *out*] (.submit pool (reify java.util.concurrent.Callable (call [_] (binding [*out* o] (one x))))))) (namespaces out))
+                           rows (mapv #(.get ^java.util.concurrent.Future %) futs)
+                           _ (.shutdown pool)
+                           bad (count (remove :ok rows))]
+                       (spit (File. udir "keys.tsv") (apply str (for [r rows, [nm kk] (:keys r)] (str (:pkg r) "\t" (tsv-name nm) "\t" kk "\n"))))
+                       (println (str "core.kernel c2j-units: " (count rows) " namespaces, " (reduce + (keep :units rows)) " units, "
+                                     (reduce + (keep :files rows)) " files, " (reduce + (keep :bytes rows)) " bytes of c2j's text; units' text "
+                                     (reduce + (keep :text rows)) " bytes, .aeb " (reduce + (keep :aeb rows)) " bytes; " bad " failed"))
+                       (and (zero? bad) (pos? (count rows))))
+             "controls" (let [root a out b pkg c reg (enc/registry root) dir (File. ^String out "arbace")
+                              fs (or (second (first (filter #(= pkg (first %)) (namespaces out)))) (refuse "no namespace " pkg))
+                              rows (controls reg dir pkg fs)]
+                          (doseq [[nm ok d] rows] (println (str "   " (if ok "ok  " "FAIL") " control " nm ": " d)))
+                          (every? second rows))
+             "alone" (let [root a out b reg (enc/registry root) dir (File. ^String out "arbace")
+                           rows (for [[p fs] (holderless out)]
+                                  (let [r (check-package reg dir p fs)]
+                                    (println (str "   " (if (:ok r) "ok  " "FAIL") " alone " p ": " (:units r) " units, " (:files r) " files; " (:note r)))
+                                    r))
+                           bad (count (remove :ok rows))]
+                       (println (str "core.kernel c2j-units: " (count rows) " packages without a holder split alone, " bad " failed"))
+                       (zero? bad))
+             "moved" (let [rd (fn [f] (into {} (for [l (str/split-lines (slurp f)) :when (not (str/blank? l)) :let [[p n kk] (str/split l #"\t")]] [[p n] kk])))
+                           ka (rd a) kb (rd b)
+                           mv (sort (for [[n kk] kb :when (and (contains? ka n) (not= kk (ka n)))] n))
+                           nw (sort (remove #(contains? ka %) (keys kb)))
+                           gone (sort (remove #(contains? kb %) (keys ka)))]
+                       (println (str "units " (count kb) ", moved " (count mv) ", new " (count nw) ", gone " (count gone)))
+                       (doseq [[p n] mv] (println (str "   moved " p " " n)))
+                       (doseq [[p n] nw] (println (str "   new " p " " n)))
+                       (doseq [[p n] gone] (println (str "   gone " p " " n)))
+                       true)
+             (do (println "usage: arbace.kernel.c2ju check ROOT OUT UNITS | controls ROOT OUT PACKAGE | alone ROOT OUT | moved A B") false))]
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

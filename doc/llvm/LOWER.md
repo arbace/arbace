@@ -212,13 +212,14 @@ lowering alone (`bin/cppi lower-check`, §9). `arbace.cpp.run` (`arbace/cpp/run.
 - **va_arg.** A va_list passed on (to `vsnprintf`, `va_copy`, a lowered forwarder) works: the lowering passes the va_list itself
   (§7). A lowered function that reads its va_list does it as clang writes va_arg for x86-64 at `-O0`, inline, by the
   `__va_list_tag`'s fields: `gp_offset` and `fp_offset` say whether the next argument is in the register save area, else it is
-  read at `overflow_arg_area`, which is advanced by its size rounded to 8. ci's own va_list is one pointer to the next 8-byte slot
-  of the variadic arguments (`go/arbace/ci/call.ae`'s VaArg), what `overflow_arg_area` is. Since cppi-deferred the lowering writes
-  the address of each field (a GEP into `%struct.__va_list_tag` by indices 0, K) as the macro `cx$va_fK(ap)`: the lowered C defines
-  them as the fields' addresses when they are not defined (gcc), and ci's read defines them (`arbace.cpp.lower/va-field-macros`) as
-  `gp_offset` 48 and `fp_offset` 176 (the registers used up: the runtime layer's `cx$va_full`), `overflow_arg_area` the va_list's
-  pointer itself and `reg_save_area` a pointer no path reads (`cx$va_rs`): clang's code takes the overflow path, which is ci's
-  va_arg. One va_list serves both readers, so a va_list read inline and passed on, a `va_list` parameter and `va_copy` all work.
+  read at `overflow_arg_area`, which is advanced by its size rounded to 8. Since cppi-deferred the lowering writes the address of
+  each field (a GEP into `%struct.__va_list_tag` by indices 0, K) as the macro `cx$va_fK(ap)`, which the lowered C defines as the
+  field's address. ci's va_list is x86-64's `struct __va_list_tag[1]` since after-tag 276 (doc/c/SPEC.md §7.9): its `va_start`
+  writes `gp_offset` 48 and `fp_offset` 176 (the registers used up) and the next 8-byte slot of the variadic arguments at
+  `overflow_arg_area`, so clang's code takes the overflow path, which is ci's va_arg, and the fields' addresses serve ci as gcc.
+  (Until then ci's va_list was one pointer to that slot, and ci's read defined the macros onto it: `gp_offset` and `fp_offset` the
+  runtime layer's `cx$va_full`, `overflow_arg_area` the pointer's place, `reg_save_area` `cx$va_rs`.) One va_list serves both
+  readers, so a va_list read inline and passed on, a `va_list` parameter and `va_copy` all work.
   Not covered: an argument of alignment 16 (`long double`, `__int128`), which clang aligns in the overflow area and ci does not
   slot so. The build's flags still name such functions and the judge classes a fault in one (`va-arg`); queue 191's DECISION (a)
   put ci's x86-64 va_list in C++'s next round: this is it, without a change to ci. libstdc++'s `__snprintf_lite` keeps its C
@@ -252,12 +253,15 @@ Since small-tails (2026-11-21; doc/llvm/LLVM-CROP-SURVEY.md, "As built: small-ta
 - **The va_list's place.** An alloca whose address `llvm.va_start` or `llvm.va_copy` takes is at least x86-64's va_list, 24 bytes
   aligned 8 (lower-define's `:va-areas`), which ci's `va_start` above writes whole: IR written for lli's interpreter, with no target
   and `alloca ptr` as its va_list, runs as its frontend would have written it for x86-64.
-- **x86_fp80's bits.** `bitcast x86_fp80 to i80` is the x87 encoding of the value ci holds (binary64, exact in the extended format:
-  `f80-bits`), `bitcast i80 to x86_fp80` the encoding's value rounded to binary64 (`bits-f80`): a signbit, isnan or exponent test
+- **x86_fp80's bits.** `bitcast x86_fp80 to i80` is the x87 encoding of the value ci holds, `bitcast i80 to x86_fp80` the encoding's
+  value (`f80-bits`, `bits-f80`): since queue 671 the 10 bytes copied either way, exact, ci's long double being x87's extended in
+  memory since queue 522 (crt's q80; until 671 both went through binary64, CS35's long double): a signbit, isnan or exponent test
   clang writes as such a bitcast reads the IR's bits.
-- **x86_fp80's store** writes the IR's store size, 10 bytes: ci's long double's 8 and two zero bytes, so two stores of one value are
-  equal byte for byte (a memcmp of the 10 bytes); a scalar x86_fp80 global is its slot union, the IR's 16 bytes. The bytes are not the
-  x87 encoding (ci's C code shares that memory as binary64, CS35): a program that reads the encoding from memory stays `long-double`.
+- **x86_fp80's store** writes the IR's store size, 10 bytes, the x87 encoding (since queue 671 a `__builtin_memcpy` of the value's 10
+  bytes; a volatile store stays ci's plain store, 16 bytes), so two stores of one value are equal byte for byte (a memcmp of the 10
+  bytes) and a packed neighbour is not overrun; a scalar x86_fp80 global is its slot union, the IR's 16 bytes. (Until 671 the store
+  wrote the value, then two zero bytes at 8, for CS35's 8-byte binary64 long double; on queue 522's q80 those cleared the sign and
+  exponent of every stored x86_fp80: gcc's torture 20080502-1, 960513-1 and ieee/copysign2, synth's decl-type-specifiers.)
 - **Target extension types** are their layout types, as llvm/lib/IR/Type.cpp's `getTargetTypeInfo` gives them (`spirv.*` and `dx.*` a
   pointer, `spirv.Type` its array, the paddings their bytes, `amdgcn.named.barrier` `<4 x i32>`, `wasm.funcref` a pointer); a void or
   scalable layout is refused `:type` as before.

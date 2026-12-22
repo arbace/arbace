@@ -1,0 +1,88 @@
+(ns arbace.attach.wasm
+  "CR10's WebAssembly reader (doc/core/SPEC.md §17.11, queue 740): repr/wasm's readers and its text printer as the attached
+  server's verbs, and the same functions in process (`read-local`, `read-wast-local`, `read-text-local`).
+
+  :read       a binary module's file ({:path}: CR6 carries no bytes, so the server reads the file): arbace.repr.wasm.binary/decode,
+              {:forms ITEMS}, and :layer with :full (the bytes printed back from both)
+  :read-text  a module in the text format ({:text} or {:path}, UTF-8): arbace.repr.wasm.text/read-module, {:forms ITEMS}
+  both under the rules :profile names (a testsuite script's path or id, arbace.wasm.valid/profile-of: proposals/threads/'s
+  read the limits as nat32), the default rules when it is absent: the reader's bindings (arbace.wasm.valid/*profile*,
+  arbace.repr.wasm.text/*limits32*) come from the request, never from the caller's (review 769b's M4, as CR10-A20)
+  :read-wast  a testsuite script ({:path}, or {:text} with :name for its profile): every command that holds a module, read as
+              bin/repr-wasm wast reads it (arbace.repr.wasm.wast's module-of and read-items, under the script's profile,
+              with-profile), {:forms [COMMAND ...]}, a command {:k K :head H} (K its ordinal from 1, H its head) and :kind (:text,
+              :binary, :quote) with :items (a binary module's :layer beside), or :malformed M (the reader's rejection,
+              {:wasm/malformed M}), or :crash M (another exception's message); an assert_invalid_custom's own check :custom-invalid
+  :print      a module's canonical text ({:forms ITEMS}: arbace.repr.wasm.print/module-text)
+
+  A malformed binary module or text module throws, both ways (ex-info {:wasm/malformed M})."
+  (:require [arbace.repr.wasm.binary :as bin]
+            [arbace.repr.wasm.text :as text]
+            [arbace.repr.wasm.lex :as lex]
+            [arbace.repr.wasm.print :as print]
+            [arbace.repr.wasm.wast :as wast]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-bytes ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+(defn- utf8 ^String [^bytes b] (String. b java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- under-profile
+  "f called under the rules of the profile named (a script's path or id), the default rules when it is nil."
+  [profile f]
+  (wast/with-profile (str profile) f))
+
+(defn read-local
+  "A binary module's file {:path :full :profile}: {:forms ITEMS}, and :layer with :full."
+  [{:keys [path full profile]}]
+  (under-profile profile
+    #(let [{:keys [items layer]} (bin/decode (slurp-bytes path))]
+       (cond-> {:forms items} full (assoc :layer layer)))))
+
+(defn read-text-local
+  "A module in the text format {:text} or {:path}, with :profile: {:forms ITEMS}."
+  [{:keys [text path profile]}]
+  (under-profile profile #(hash-map :forms (text/read-module (or text (utf8 (slurp-bytes path)))))))
+
+(defn- command-value
+  "A module of a command, read: {:kind :items (:layer)} or {:malformed M} or {:crash M}."
+  [m]
+  (try
+    (let [[kind p :as mm] (wast/module-of m)]
+      (when mm
+        (if (= kind :binary)
+          (let [{:keys [items layer]} (bin/decode p)] {:kind kind :items items :layer layer})
+          {:kind kind :items (wast/read-items mm)})))
+    (catch Throwable e
+      (if-let [x (:wasm/malformed (ex-data e))] {:malformed x} {:crash (str (.getMessage e))}))))
+
+(defn read-wast-local
+  "A testsuite script {:path} or {:text :name}: {:forms [COMMAND ...]}, each command that holds a module read."
+  [{:keys [path text name]}]
+  (let [s (or text (utf8 (slurp-bytes path)))]
+    (wast/with-profile (or name path)
+      (fn []
+        (let [cmds (lex/read-sexps s)]
+          (if (and (seq cmds) (#{"func" "memory" "type" "import" "export" "table" "global" "data" "elem" "start" "tag" "rec"} (lex/head (first cmds))))
+            ;; a script of a module's fields alone is that module (inline-module.wast), as wast's script-rows reads it
+            {:forms [(merge {:k 1 :head "module"} (try {:kind :text :items (wast/read-items [:text cmds])}
+                                                       (catch Throwable e (if-let [x (:wasm/malformed (ex-data e))] {:malformed x} {:crash (str (.getMessage e))}))))]}
+            {:forms (vec (keep-indexed
+                           (fn [i c]
+                             (let [h (lex/head c)
+                                   one (fn [m] (when-let [v (command-value m)] (merge {:k (inc i) :head h} v)))]
+                               (case h
+                                 "module" (one c)
+                                 ("assert_malformed" "assert_malformed_custom" "assert_invalid") (one (second (:xs c)))
+                                 "assert_invalid_custom" (let [bad (atom nil)
+                                                               v (binding [text/*custom-invalid* bad] (one (second (:xs c))))]
+                                                           (cond-> v @bad (assoc :custom-invalid @bad)))
+                                 ("assert_unlinkable" "assert_uninstantiable" "assert_trap" "assert_exception")
+                                 (let [m (second (:xs c))] (when (lex/list-of? m "module") (one m)))
+                                 nil)))
+                           cmds))}))))))
+
+(defn print-local "A module's canonical text {:forms ITEMS}." ^String [{:keys [forms]}]
+  (print/module-text forms))
+
+(def verbs {:read read-local :read-text read-text-local :read-wast read-wast-local :print print-local})

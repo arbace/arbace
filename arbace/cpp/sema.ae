@@ -2990,16 +2990,31 @@
 
 (declare explicit-spec* to-bool sassert-unsure-node?)
 
+;; (cpp-explicit-1216: [dcl.fct.spec]/3 with [temp.deduct.general]/7 -- a function template's explicit-specifier is substituted
+;; with the deduced arguments, as its function type, and its constant-expression evaluated then: the specialization is explicit
+;; only when it converts to true ([over.match.copy]/1.1 and [over.match.ctor]/1 then take it as a converting constructor). The
+;; code generator's: the pattern node instantiate-fn* declares (template.ae), so that the specialization of that declaration
+;; alone, its arguments bound in its scope, has its operand the native parser kept analyzed and constant-evaluated, as the
+;; checker's; libstdc++'s C++23 `template<U1, U2>
+;; explicit(!_S_convertible<U1&, U2&>()) pair(pair<U1, U2>&)` had counted explicit, unevaluated, so 15bd7412c's copy-initialization
+;; dropped it for `auto [x, y] = p;` and took the trivial copy for clang's _ZNSt4pairIilEC2IilQ...ERS_IT_T0_E)
+(def ^:dynamic *explicit-spec-of* nil)
+;; (and an operand still not evaluated after the substitution: explicit, as before, and counted {text n}, gen-one's
+;; OUT/explicit.tsv, so that the gap is seen)
+(def ^:dynamic *explicit-unknown* nil)
+
 (defn- explicit-spec
   "A function declaration's explicit-specifier ([dcl.fct.spec]/3): `explicit`, or `explicit(constant-expression)` true
   when the expression converts to true (C++20; CP280 (a)); a value the slice cannot evaluate counts as explicit, as
-  before."
-  [scope ^String text]
-  (first (explicit-spec* scope text)))
+  before. `subst?`: the code generator's function template specialization being declared, its operand evaluated
+  (*explicit-spec-of*)."
+  ([scope ^String text] (explicit-spec scope text false))
+  ([scope ^String text subst?] (first (explicit-spec* scope text subst?))))
 
 (defn- explicit-spec*
   "explicit-spec's [explicit? sure?]: sure? false for an explicit(cond) whose value the slice could not evaluate (queue 497)."
-  [scope ^String text]
+  ([scope ^String text] (explicit-spec* scope text false))
+  ([scope ^String text subst?]
   (let [t (or text "")]
     ;; (cpp-tzdb, the code generator: the text is the source's, so a reserved macro's name may stand before `explicit`,
     ;; <bits/basic_string.h>'s `_GLIBCXX20_CONSTEXPR explicit basic_string(const _Tp&, const _Alloc& = _Alloc())`, which had
@@ -3019,7 +3034,7 @@
               ;; type bool, manifestly constant-evaluated, [dcl.fct.spec]/3, [expr.const]/20: analyzed and evaluated as such,
               ;; a class's conversion to bool and __builtin_is_constant_evaluated() among it; cpp2a/explicit5.C's
               ;; explicit(W()), is-constant-evaluated8.C)
-              v (when-let [xn (and x (checking?) (get *decltypes* (str "explicit:" (str/replace x #"\s+" ""))))]
+              v (when-let [xn (and x (or (checking?) subst?) (get *decltypes* (str "explicit:" (str/replace x #"\s+" ""))))]
                   (try (let [a (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope :statics (atom [])} xn))
                              ;; (cpp-sema-rest5: [dcl.fct.spec]/3, the constant-expression is a contextually converted constant
                              ;; expression of type bool: one the evaluator is sure is not constant ([expr.const]/5: a call to a
@@ -3038,9 +3053,11 @@
                        (catch Exception _ nil)))
               v (or v (when x (try (when-let [h (:trait-text @hooks)] (binding [*cutoff* Long/MAX_VALUE] (h scope x)))
                                    (catch arbace.lang.ExceptionInfo _ nil))))]
+          (when (and subst? (not (number? v)) *explicit-unknown*)
+            (swap! *explicit-unknown* update (str/replace (str x) #"\s+" " ") (fnil inc 0)))
           (if (number? v) [(not (zero? (double v))) true] [true false]))
         [true true])
-      [false true])))
+      [false true]))))
 
 (defn- cx-explicit-spec-check!
   "cpp-int4 (the checker): an explicit-specifier's constant-expression is a contextually converted constant expression of
@@ -3483,7 +3500,7 @@
            :inline (boolean (or (:inline n) (:constexpr n) (:_consteval n) (and cid (= scope home) (or body (:explicitlyDefaulted n)))))
            :path (:path home)
            :scope home
-           :explicit (explicit-spec scope (or (:cx-explicit-text n) (node-text n)))
+           :explicit (explicit-spec scope (or (:cx-explicit-text n) (node-text n)) (and (not (checking?)) (some? n) (identical? n *explicit-spec-of*)))
            ;; (queue 497, the checker: whether that is the program's value, not the slice's default)
            :explicit-sure (or (not (checking?)) (second (explicit-spec* scope (or (:cx-explicit-text n) (node-text n)))))
            ;; (cpp-int4: the explicit-specifier's constant expression judged once, at the declaration, reported and kept)

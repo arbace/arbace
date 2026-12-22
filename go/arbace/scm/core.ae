@@ -1,0 +1,112 @@
+;; The machine's surface for the core's evaluator of the managed and control dialects (go/arbace/coremanaged; doc/core/SPEC.md
+;; §19.8): its frames read and set (a dc.capture keeps the frames up to its prompt, a dc.resume puts them back, a dc.abort
+;; drops them), a nested run's barrier told apart, and a run swapped in and out (a one-shot prompt's coroutine runs on its own
+;; frames, iter.Pull's coroutine on its own Go stack). Nothing here changes how si runs.
+(in-ns 'go.arbace.scm)
+
+(go/file "core.go")
+
+(go/method Frames "Frames is the machine's continuation: its top frame.\n" ^{:tag (* K)} [^{:tag (* M)} m]
+  (.-k m))
+
+(go/method SetFrames "SetFrames makes k the machine's continuation.\n" [^{:tag (* M)} m ^{:tag (* K)} k]
+  (set! (.-k m) k))
+
+(go/method IsBarrier "IsBarrier is whether frame k is a nested run's barrier (a Go primitive's callback runs above it).\n"
+  ^bool [^{:tag (* K)} k]
+  (== (.-Kind k) kBarrier))
+
+(go/type RunState "RunState is a machine's run: its frames, next node and environment, dynamic state, the barriers of its nested runs
+and its depth on Go's stack.\n"
+  (struct ^{:tag (* K)} k ^Node n ^{:tag (* Env)} e ^{:tag (* Wind)} w ^{:tag (* Hs)} h ^{:tag (slice (* K))} barriers ^int depth))
+
+(go/func NewRun "NewRun is a run of no frames whose dynamic state is w and h.\n" ^RunState [^{:tag (* Wind)} w ^{:tag (* Hs)} h]
+  (lit RunState :w w :h h))
+
+(go/method SwapRun "SwapRun installs run s on the machine and gives the run it replaces.\n" ^RunState [^{:tag (* M)} m ^RunState s]
+  (let [old (lit RunState :k (.-k m) :n (.-n m) :e (.-e m) :w (.-W m) :h (.-H m) :barriers (.-barriers m) :depth (.-depth m))]
+    (set! (.-k m) (.-k s))
+    (set! (.-n m) (.-n s))
+    (set! (.-e m) (.-e s))
+    (set! (.-W m) (.-w s))
+    (set! (.-H m) (.-h s))
+    (set! (.-barriers m) (.-barriers s))
+    (set! (.-depth m) (.-depth s))
+    old))
+
+(go/method Enter "Enter runs body in e as the machine's next node (a call's transfer): on Go's stack while few entries nest, else
+by the machine's loop (enter).\n"
+  [^{:tag (* M)} m ^Node body ^{:tag (* Env)} e] :results [any bool]
+  (return (.enter m body e)))
+
+(go/method ForkRun "ForkRun is a run on the machine's current frames and dynamic state, its barriers the machine's (a copy), at
+depth 0 (a coroutine's start: its own Go stack), and the count of those barriers.\n"
+  [^{:tag (* M)} m] :results [RunState int]
+  (let [bs (append (lit (slice (* K))) (spread (.-barriers m)))]
+    (return (lit RunState :k (.-k m) :w (.-W m) :h (.-H m) :barriers bs) (len bs))))
+
+(go/method Rejoin "Rejoin puts run s, suspended where its first nb barriers were another run's, on the machine's current run: its
+barriers the machine's then its own, its dynamic state the machine's; the new count.\n"
+  ^int [^{:tag (* M)} m ^{:tag (* RunState)} s ^int nb]
+  (let [bs (append (lit (slice (* K))) (spread (.-barriers m)))]
+    (set! (.-barriers s) (append bs (spread (subslice (.-barriers s) nb))))
+    (set! (.-w s) (.-W m))
+    (set! (.-h s) (.-H m))
+    (len bs)))
+
+(go/method WindTo "WindTo runs the after thunks from the machine's wind list up to the one it shares with target, then the
+before thunks down to target (windTo), then gives no value.\n"
+  [^{:tag (* M)} m ^{:tag (* Wind)} target] :results [any bool]
+  (return (.windTo m target (fn [^{:tag (* M)} m2] :results [any bool] (return Unspec true)))))
+
+(go/func ValuesOf "ValuesOf is args delivered as one value: the one, or a *Values.\n" ^any [^{:tag (slice any)} args]
+  (valuesOf args))
+
+(go/func PrimOp "PrimOp is plain primitive p's fast path in PrimApp1 and PrimApp2 (0: none), as primNode gives it.\n"
+  ^uint8 [^{:tag (* Prim)} p]
+  (when (!= (aget prims (.-Name p)) p)
+    (return opF))
+  (aget primOps (.-Name p)))
+
+(go/func PrimApply1 "PrimApply1 is p applied to a by fast path op, as PrimApp1's evU; p has F1.\n"
+  ^any [^uint8 op ^{:tag (* Prim)} p ^any a]
+  (switch op
+    (case [opCar] (let [(values x ok) (assert (* Pair) a)] (when ok (return (.-Car x)))))
+    (case [opCdr] (let [(values x ok) (assert (* Pair) a)] (when ok (return (.-Cdr x)))))
+    (case [opNull] (return (== a (conv any Null))))
+    (case [opPair] (let [(values _ ok) (assert (* Pair) a)] (return ok)))
+    (case [opNot] (return (== a (conv any false)))))
+  ((.-F1 p) a))
+
+(go/func PrimApply2 "PrimApply2 is p applied to a and b by fast path op, as PrimApp2's evU; p has F2.\n"
+  ^any [^uint8 op ^{:tag (* Prim)} p ^any a ^any b]
+  (switch op
+    (case [opEq] (return (Eq a b)))
+    (case [opCons] (return (addr (lit Pair :Car a :Cdr b))))
+    (case [opAdd] (return (FxAdd a b p)))
+    (case [opSub] (return (FxSub a b p)))
+    (case [opLt] (return (FxLt a b p)))
+    (case [opLe] (return (FxLe a b p)))
+    (case [opGt] (return (FxGt a b p)))
+    (case [opGe] (return (FxGe a b p)))
+    (case [opNumEq] (return (FxEq a b p))))
+  ((.-F2 p) a b))
+
+(go/func WatchdogTick "WatchdogTick is the machine's step hook (watchdogTick), for a loop the core's evaluator runs in place.\n" []
+  (watchdogTick))
+
+(go/var ^{:tag int :doc "Compiles is the number of forms si's compiler compiled (Compile), every machine's: what a run left to si's
+evaluator, a measure the core's boundary reads (doc/core/SPEC.md §20.12: 0 in a core run).\n"} Compiles)
+
+(go/func IsEscape "IsEscape is whether r, a recovered panic, is a continuation's invocation leaving a nested run that does not own
+it (si's escape): the managed world's non-local exit the core's boundary refuses through a flat world's frames (§20.12).\n"
+  ^bool [^any r]
+  (let [(values _ ok) (assert (* escape) r)]
+    ok))
+
+(go/func EndsProgram "EndsProgram is whether r, a recovered panic, ends the program: a raise no handler takes, or an exit.\n"
+  ^bool [^any r]
+  (when [(values _ ok) (assert (* Uncaught) r)] ok
+    (return true))
+  (let [(values _ ok) (assert (* ExitPanic) r)]
+    ok))

@@ -29,7 +29,7 @@ if [ -n "$latest" ]; then
     for d in "$store/$st".*; do
       case $d in *.sub) continue ;; esac
       [ -d "$d" ] || continue
-      f=$(ls -td "$d"/*.out 2>/dev/null | head -1)
+      f=$(ls -td "$d"/*.out 2>/dev/null | sed -n 1p)
       if [ -n "$f" ] && [ -f "$f/results.tsv" ]; then files+=("$f/results.tsv"); echo "java-rejudge: $f/results.tsv ($(date -r "$f/results.tsv" '+%F %T'))"; fi
     done
   done

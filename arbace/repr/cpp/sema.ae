@@ -108,6 +108,13 @@
 
 (declare xclass)
 
+(defn- plain-class?
+  "queue 771: whether an expression's class (xclass's value) is :scalar or :string, by identity. A set's lookup hashed the
+  value, and [:class E] hashes the entity E, whose graph is cyclic (a class's member function whose type names the class:
+  cpp2a/paren-init38.C's `v operator|(const v &) const`): the hash recursed without end, a stack overflow."
+  [c]
+  (or (identical? c :scalar) (identical? c :string)))
+
 (defn- type-class
   "An expression of type `t`: :scalar (not a class: arithmetic, a pointer, an enumeration, an array that decays),
   [:class E] or nil."
@@ -132,7 +139,7 @@
     "UnaryOperator" (if (= "&" (:opcode x)) :scalar (when (= :scalar (xclass (first (:inner x)) year)) :scalar))
     "BinaryOperator" (if (= "," (:opcode x))
                        (xclass (second (:inner x)) year)
-                       (when (every? #(#{:scalar :string} (xclass % year)) (:inner x)) :scalar))
+                       (when (every? #(plain-class? (xclass % year)) (:inner x)) :scalar))
     ("CStyleCastExpr" "CXXStaticCastExpr" "CXXReinterpretCastExpr" "CXXConstCastExpr" "CXXFunctionalCastExpr"
      "CXXTemporaryObjectExpr" "CXXScalarValueInitExpr") (type-class (:_t x) year)
     "DeclRefExpr" (let [e (:_ent x)]
@@ -217,12 +224,22 @@
       (let [[it j2] (sub-elem of ks j year desig)]
         (recur (conj items it) (long j2) (inc c))))))
 
+(def ^:private ^:dynamic *implicit*
+  "queue 771: the classes whose brace-elided lists are open at an element, [ENT I] each: a class met again at the same element
+  before the element is taken is a member of its own type (ill-formed, incomplete: cpp0x/nsdmi-union6.C's `union U { U u[1] =
+  { 0 }; }`, U's list eliding into its member u, u's into its element U, ...), which recursed without end."
+  [])
+
 (defn- implicit-list
   "CheckImplicitInitList: a list of type `t` without braces of its own, from ks[i]: [list next-i]."
   [t ti ks i year desig]
-  (let [[items j] (case (:k ti)
-                    :array (let [n (:n ti)] (when (= n :unknown) (bail! "an array's bound")) (array-elems (:of ti) n ks i year desig))
-                    :class (let [ss (slots (:ent ti)) [items j] (elems ss ks i year desig)] [(fill ss items year) j]))
+  (let [e (:ent ti)
+        _ (when (and e (some (fn [[e2 i2]] (and (identical? e e2) (= (long i) (long i2)))) *implicit*))
+            (bail! "a member of its own class's type"))
+        [items j] (binding [*implicit* (if e (conj *implicit* [e i]) *implicit*)]
+                    (case (:k ti)
+                      :array (let [n (:n ti)] (when (= n :unknown) (bail! "an array's bound")) (array-elems (:of ti) n ks i year desig))
+                      :class (let [ss (slots (:ent ti)) [items j] (elems ss ks i year desig)] [(fill ss items year) j])))
         ;; (a class with no subobject takes no element: the element is in excess, clang's "excess elements" -- the list
         ;; left as written; CX12: init/ptrfn2.C)
         _ (when (= (long j) (long i)) (bail! "an element no subobject takes"))
@@ -246,7 +263,7 @@
       (= :array (:k ti)) (if (= :string (xclass x year)) [x (inc (long i))] (implicit-list t ti ks i year desig))
       :else (let [c (xclass x year)]
               (cond (and (vector? c) (identical? (info (second c)) (info (:ent ti)))) [x (inc (long i))]
-                    (#{:scalar :string} c) (implicit-list t ti ks i year desig)
+                    (plain-class? c) (implicit-list t ti ks i year desig)
                     :else (bail! "an element's class"))))))
 
 (defn- explicit-list

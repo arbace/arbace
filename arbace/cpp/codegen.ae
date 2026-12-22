@@ -261,12 +261,13 @@
         sgn (and (abi/signed? ty) (not (let [u (abi/unq ty)] (and (abi/enum? u) (:nonneg (abi/enm (:id u)))))))
         r (if sgn
             (let [hi (- n w shift) v (if (pos? hi) (val! (list 'shl lt v hi)) v)] (if (< w n) (val! (list 'ashr lt v (- n w))) v))
-            (let [v (if (pos? shift) (val! (list 'lshr lt v shift)) v)] (if (< w n) (val! (list 'and lt v (dec (bit-shift-left 1 w)))) v)))]
+            (let [v (if (pos? shift) (val! (list 'lshr lt v shift)) v)] (if (< w n) (val! (list 'and lt v (unchecked-dec (bit-shift-left 1 w)))) v)))]
     (if (= :bool (abi/bn (abi/underlying (abi/unq ty)))) (val! (list 'trunc lt r 'i1)) r)))
 
 (defn- bf-store! [{:keys [bf shift w ty]} v]
   (let [lt (abi/llvm-type ty) n (* 8 (abi/size-of ty)) shift (long shift) w (long w)
-        m (if (>= w 64) -1 (dec (bit-shift-left 1 w)))
+        ;; (queue 756: unchecked, a 63-bit field's 1 << 63 less one overflowed; bf-load!'s too)
+        m (if (>= w 64) -1 (unchecked-dec (bit-shift-left 1 w)))
         v (if (= :bool (abi/bn (abi/underlying (abi/unq ty)))) (if (boolean? v) (if v 1 0) (val! (list 'zext 'i1 v lt))) v)
         old (val! (list 'load lt ['ptr bf] :align (abi/align-of ty)))
         keep (bit-not (bit-shift-left m shift))
@@ -3991,8 +3992,11 @@
   (.mkdirs (java.io.File. out))
   ;; (CPP_GEN_WHERE=1: a refusal's last analyzed node's place on stderr, sema's *at* bound for it)
   ;; (CP364 (a): the header declarations dropped, by cause, into OUT/drops.tsv)
+  ;; (cpp-explicit-1216: the function template specializations' explicit-specifiers not evaluated after the substitution, counted
+  ;; by their text into OUT/explicit.tsv, nothing when none)
   (binding [sema/*at* (when (System/getenv "CPP_GEN_WHERE") (atom nil))
-            sema/*header-drops* (atom {})]
+            sema/*header-drops* (atom {})
+            sema/*explicit-unknown* (atom {})]
   (try
    (try
     (let [forms (gen-file path std (or args []))]
@@ -4009,7 +4013,12 @@
         (when-let [a sema/*at*] (binding [*out* *err*] (println "refused at" (pr-str (:range @a)) (:kind @a))
                                                      (when (= "2" (System/getenv "CPP_GEN_WHERE")) (.printStackTrace e))))
         c)))
-   (finally (write-drops (str out "/drops.tsv") @sema/*header-drops*)))))
+   (finally (write-drops (str out "/drops.tsv") @sema/*header-drops*)
+            (let [f (java.io.File. (str out "/explicit.tsv")) u @sema/*explicit-unknown*]
+              (if (empty? u)
+                (when (.exists f) (.delete f))
+                (spit f (apply str "count\texplicit-specifier not evaluated after the substitution (counted explicit)\n"
+                               (for [[x n] (sort-by (fn [[x n]] [(- (long n)) x]) u)] (str n "\t" x "\n"))))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; bin/cppi codegen-check: the judge

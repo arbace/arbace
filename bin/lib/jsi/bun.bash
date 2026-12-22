@@ -37,7 +37,15 @@
 #                                    JS10.10: test/js/essential-bun.txt's rows alone (an ID a line; test/* the bun:test suite's
 #                                    rows) with the controls whose subject is one of them, each row held to its record's row;
 #                                    records nothing (work default .tmp/jsi/bun/essential)
+#   bun --check --only LIST [--work DIR]
+#                                    as --essential, LIST's rows alone (an ID a line, as essential-bun.txt's) with the controls
+#                                    whose subject is one of them, each held to its record's row (work default .tmp/jsi/bun/only)
 #   bun --go-test                    the HTTP engine's own Go tests (go/arbace/js/bun/http, JS10.7), the package printed alone
+#
+#   Every case's driver starts with SIGHUP and SIGINT ignored (bun_sig_ignored), as the gate's steps start theirs: each runs as
+#   a background job of a non-interactive shell (SIGINT, SIGQUIT ignored), the clean run under nohup (SIGHUP too); so a run by
+#   hand sees the gate's dispositions, and spawn/caps' killSignal rows prove that a child resets them as Bun's does (spawn.go's
+#   ResetChildSignals, doc/js/SPEC.md §17.4) in every run
 #
 # The work (default .tmp/jsi/bun/check): runs/ID (out, err, status), rows.tsv, controls.tsv, results.edn. The build:
 # .tmp/jsi/bun/{print,print-root,bun,key}. Memory: the print about 1 GB, go build about 1 GB, one at a time; a run under
@@ -49,7 +57,7 @@ bun_dir=$root/.tmp/jsi/bun
 
 bun_exe() { echo "${JSI_BUN_EXE:-$bun_dir/bun}"; }
 
-bun_usage() { sed -n '7,38p' "$root/bin/lib/jsi/bun.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+bun_usage() { sed -n '7,43p' "$root/bin/lib/jsi/bun.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # bun_key: the SHA-256 of the driver's forms, js's (the Bun host among them, and since JS11.4i the page world's WebAssembly API
 # with wai, arbace/wai, which it links) and Go's VERSION; and js/bun, the TypeScript the driver embeds: bun:test's (JS10.2)
@@ -83,8 +91,8 @@ bun_go_overlay() {
       first=0
       printf '"%s":"%s"' "$goroot/src/$rel" "$f"
     done < <(cd "$ov" && find . -name '*.go' | LC_ALL=C sort | sed "s|^\\.|$ov|")
-    printf '}}\n'; } > "$json.new" || return 1
-  mv -f "$json.new" "$json"
+    printf '}}\n'; } > "$json.new.$$" || return 1
+  mv -f "$json.new.$$" "$json"   # (queue 723: a file of its own, two callers at once wrote one json.new)
   echo "-overlay=$json"
 }
 
@@ -100,12 +108,23 @@ bun_sqlite_links="go/arbace/ci.ae go/arbace/ci go/arbace/crt.ae go/arbace/crt go
 bun_tls_links="x509roots/go/arbace/x509roots/fallback/bundle.ae x509roots/go/arbace/x509roots/fallback/bundle"
 
 # bun_build: the driver built when its key changed ($JSI_BUN_EXE: that executable instead); prints nothing
+# one build at a time under .tmp/jsi/bun/bun.lock, the key read again once the lock is ours (queue 723: two unlocked builds, each
+# beginning with rm -rf .tmp/jsi/bun/print, failed each other's, as rv64i's in GG5's fourth clean run; js-full's jsi-bun and
+# js-bun's chain both build it)
+bun_current() { [ -x "$bun_dir/bun" ] && [ -d "$bun_dir/print/mod" ] && [ "$(cat "$bun_dir/key" 2>/dev/null)" = "$1" ]; }
 bun_build() {
   [ -z "${JSI_BUN_EXE:-}" ] || return 0
-  local key goroot out=$bun_dir/print src=$bun_dir/print-root exe=$bun_dir/bun ovl
+  local key; key=$(bun_key)
+  bun_current "$key" && return 0
+  mkdir -p "$bun_dir"
+  ( flock 9
+    bun_current "$key" && exit 0
+    rm -f "$bun_dir/key"
+    bun_build_locked && echo "$key" > "$bun_dir/key" ) 9> "$bun_dir/bun.lock"
+}
+bun_build_locked() {
+  local goroot out=$bun_dir/print src=$bun_dir/print-root exe=$bun_dir/bun ovl
   goroot=$(jscorp_goroot)
-  key=$(bun_key)
-  if [ -x "$exe" ] && [ "$(cat "$bun_dir/key" 2>/dev/null)" = "$key" ]; then return 0; fi
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace/jsi"
   ln -s "$root/go/arbace/js.ae" "$root/go/arbace/wai.ae" "$root/go/arbace/wai" "$src/go/arbace/"
   cp -rs "$root/go/arbace/js" "$src/go/arbace/"
@@ -117,7 +136,7 @@ bun_build() {
   mkdir -p "$src/go/arbace/x509roots/fallback"
   for f in $bun_tls_links; do ln -s "$root/$f" "$src/go/arbace/x509roots/fallback/"; done
   ovl=$(bun_go_overlay) || return 1
-  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+  ARBACE_PRINT_GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-1500MiB} "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   # the Node layer (JS10.4): js/bun embedded as the package arbace/js/bunts, made here (not forms: go:embed's files)
   mkdir -p "$out/mod/js/bunts" && cp -r "$root/js/bun" "$out/mod/js/bunts/src"
   printf '%s\n' "// Package bunts is the Node layer's TypeScript (js/bun), embedded: made by bin/lib/jsi/bun.bash." "package bunts" "" \
@@ -125,9 +144,8 @@ bun_build() {
     "// Sources is js/bun's tree." "func Sources() fs.FS { s, _ := fs.Sub(src, \"src\"); return s }" > "$out/mod/js/bunts/bunts.go"
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${JSI_BUN_GOCACHE:-${GOCACHE:-$bun_dir/gocache}}" GOMAXPROCS=${GOMAXPROCS:-4} &&
-     "$goroot/bin/go" build -p 2 -trimpath "$ovl" -o "$exe.new" ./jsi/bun/)
+     "$goroot/bin/go" build -p 2 -trimpath "$ovl" -o "$exe.new" ./jsi/bun/) &&
   mv -f "$exe.new" "$exe"
-  echo "$key" > "$bun_dir/key"
 }
 
 # bun_gotest: the HTTP engine's own Go tests (go/arbace/js/bun/http's _test files, JS10.7), the package printed alone with them
@@ -143,6 +161,11 @@ bun_gotest() {
      "$goroot/bin/go" test -count=1 -p 2 -v ./js/bun/http/)
 }
 
+# bun_sig_ignored (in a case's subshell, before its exec): SIGHUP and SIGINT ignored, the dispositions the gate's background
+# steps give their processes (an ignored disposition survives exec and timeout(1); a child the driver starts inherits it unless
+# the driver resets it: spawn.go's ResetChildSignals, the control _control/spawn-child-signals-kept)
+bun_sig_ignored() { trap '' HUP INT; }
+
 bun_clean() { grep -m1 . "$1" | cut -c1-160 | tr '\t"\\' '  /'; }
 
 # bun_row ID DIR [WANT-DIR [EXTRA...]]: DIR's sample run from DIR with its args (EXTRA: more of the driver's options, before
@@ -154,7 +177,7 @@ bun_row() {
   o=$work/runs/$(echo "$id" | tr '/' '_'); rm -rf "$o"; mkdir -p "$o"
   [ -f "$d/args" ] || { printf '%s\tfail\tno args file\n' "$id"; return; }
   st=0
-  (cd "$d" && ulimit -v 4194304 && exec timeout "${JSI_BUN_TIMEOUT:-300}" "$(bun_exe)" run "$@" $(cat args)) \
+  (bun_sig_ignored; cd "$d" && ulimit -v 4194304 && exec timeout "${JSI_BUN_TIMEOUT:-300}" "$(bun_exe)" run "$@" $(cat args)) \
     > "$o/out" 2> "$o/err" < /dev/null || st=$?
   echo "$st" > "$o/status"
   want=0; [ -f "$wd/want.status" ] && want=$(cat "$wd/want.status")
@@ -225,7 +248,7 @@ bun_control() {
 bun_tests_run() {
   local d=$1 o=$2 st=0
   rm -rf "$o"; mkdir -p "$o"
-  (cd "$d" && ulimit -v 4194304 && exec timeout "${JSI_BUN_TIMEOUT:-300}" "$(bun_exe)" test --limits shared --report "$o/report" \
+  (bun_sig_ignored; cd "$d" && ulimit -v 4194304 && exec timeout "${JSI_BUN_TIMEOUT:-300}" "$(bun_exe)" test --limits shared --report "$o/report" \
      $(ls *.test.ts | LC_ALL=C sort)) > "$o/out" 2> "$o/err" < /dev/null || st=$?
   echo "$st" > "$o/status"
   [ -f "$o/report" ] || : > "$o/report"
@@ -302,24 +325,30 @@ bun_essential_controls() {
 
 bun_check() {
   local record=check work=$bun_dir/check d n cid subj mode a b c sd cp v
-  local essential= controls=$root/test/js/controls-bun.txt
+  local essential= only= controls=$root/test/js/controls-bun.txt
   while [ $# -gt 0 ]; do
     case $1 in
       --record) record=record ;;
       --essential) essential=1 ;;
+      --only) [ -f "${2:-}" ] || bun_usage; only=$(realpath "$2"); shift ;;
       --work) work=$(realpath -m "$2"); shift ;;
       *) bun_usage ;;
     esac
     shift
   done
+  if [ -n "$essential" ] && [ -n "$only" ]; then echo "jsi bun: --essential or --only, not both" >&2; return 2; fi
+  if [ -n "$only" ]; then
+    [ "$record" = check ] || { echo "jsi bun: --only does not record" >&2; return 2; }
+    [ "$work" != "$bun_dir/check" ] || work=$bun_dir/only
+  fi
   if [ -n "$essential" ]; then
     [ "$record" = check ] || { echo "jsi bun: --essential does not record" >&2; return 2; }
     [ "$work" != "$bun_dir/check" ] || work=$bun_dir/essential
   fi
   bun_build
   jsi_work_clear "$work" || return 2; mkdir -p "$work/runs"
-  if [ -n "$essential" ]; then
-    bun_only=$root/test/js/essential-bun.txt
+  if [ -n "$essential" ] || [ -n "$only" ]; then
+    bun_only=${only:-$root/test/js/essential-bun.txt}
     record=essential
     bun_essential_controls "$bun_only" "$controls" > "$work/controls.txt"; controls=$work/controls.txt
   fi
@@ -411,7 +440,7 @@ bun_check() {
     bun_control "$cid" "$v" >> "$work/controls.tsv"
   done < "$controls"
   # bun:test's controls (JS10.2): their lines tab-separated, the rows' IDs holding spaces
-  grep -P '^_(control|check)/test-' "$controls" | while IFS=$'\t' read -r cid mode a b c d; do
+  { grep -P '^_(control|check)/test-' "$controls" || true; } | while IFS=$'\t' read -r cid mode a b c d; do
     bun_tests_control "$cid" "$mode" "$a" "$b" "$c" "$d"
   done >> "$work/controls.tsv"
   # JS10.10: every ID the essential list names has a row

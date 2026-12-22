@@ -101,7 +101,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 gcc_include() { echo "${REPR_C_GCC_INCLUDE:-$(gcc -print-file-name=include 2>"$TMPDIR/repr-c-gcc.err" || true)}"; }
 # the target (c/README.md): Arbace's c/target and sysroot by default, gcc's test/c/host under ARBACE_C_TARGET=gcc
 . "$root/bin/lib/repr-c/sysroot.bash"
-case "${1:-}" in host|target|gcc|gcc-tests|ccdump-build|corpus-dedup|"") ;; *) c_sysroot || exit 1 ;; esac
+case "${1:-}" in host|target|gcc|gcc-tests|ccdump-build|corpus-dedup|-h|--help|"") ;; *) c_sysroot || exit 1 ;; esac
 EPOCH=1793145600 # 2026-10-28 00:00:00 UTC (CS43 (a))
 host_dir=$root/test/c/host
 . "$root/bin/lib/crops/gowhim.bash" # go-whim by its pin (bin/go-whim; GOWHIM first)
@@ -120,6 +120,9 @@ ccdump_build() {
   [ "${1:-}" = --upstream ] && up=1
   out=$root/.tmp/repr-c/ccdump${up:+-upstream}
   mkdir -p "$out"
+  # GG5 (2026-12-16): one build at a time (ccdump-build is its own process; check, parse-check and annotations of a clean run's C
+  # steps call it together, and each rewrote go.work and the cc copy under the other's go build)
+  exec 8> "$out.lock"; flock 8
   if [ -n "$up" ]; then
     local u
     u=$(GOFLAGS= "$goroot/bin/go" env GOMODCACHE)/modernc.org/cc/v4@v4.29.7
@@ -161,6 +164,11 @@ gcc_tests() {
   [ -n "${REPR_C_GCC_TARBALL:-}" ] || [ -f "$tb" ] || [ ! -f "$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz" ] || tb=$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz
   if [ -f "$dir/.sha256" ] && [ "$(cat "$dir/.sha256")" = "$want" ]; then echo "$dir"; return; fi
   mkdir -p "$root/.tmp/repr-c"
+  # one unpacking at a time (2026-12-16: two callers at once, bin/core-kernel's c and flat, each removed the other's tree
+  # half-made; a clean run's concurrent C steps could do the same): the lock held to this process's end (gcc-tests is its
+  # own process), the tree checked again once it is ours
+  exec 8> "$root/.tmp/repr-c/gcc-tests.lock"; flock 8
+  if [ -f "$dir/.sha256" ] && [ "$(cat "$dir/.sha256")" = "$want" ]; then echo "$dir"; return; fi
   if [ ! -f "$tb" ]; then
     url=$(pin '[:pins :gcc-15.2.0 :url]')
     echo "== fetching $url" >&2

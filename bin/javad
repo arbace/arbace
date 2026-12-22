@@ -103,7 +103,8 @@
 #                       is final only when that class file does not store it)
 #
 # Environment: REPR_JAVA_EXE (bin/repr-java's; the source level's javac), JAVAD_EXE (javad on Arbace),
-# JAVAD_THREADS (the decompiler's --thread-count), JAVAD_DECOMPILE_GIB (javad's big-lock declaration, default 16),
+# JAVAD_THREADS (the decompiler's --thread-count), JAVAD_GOMEMLIMIT (javad's Go memory limit, default 30GiB, capped at the
+# gate's admission), JAVAD_DECOMPILE_GIB (javad's big-lock declaration, default 34),
 # JAVAD_DECOMPILE_SLICE (top-level classes per decompiler process; default 0, the module in one), JAVAD_DECOMPILE_TIMEOUT
 # (a decompiler process's wall cap in seconds, default 3600), JAVAD_STANDIN_HEAP
 # (default 6g), JAVAD_STANDIN_PATCHES=0 (the unpatched stand-in), JAVAD_PATCHES_SKIP=NNNN,... (the stand-in without those
@@ -463,7 +464,7 @@ build_options() {
 # the javac script javac on Arbace's tool runs (test/javac-platform/own.bash's)
 javac_script() { local f=$work/javac.ae; mkdir -p "$work"
   local s='(System/exit (jdk.internal.jrt.javac.Main/run (into-array String *command-line-args*)))'
-  [ "$(cat "$f" 2>/dev/null)" = "$s" ] || printf '%s\n' "$s" > "$f"; echo "$f"; }
+  [ "$(cat "$f" 2>/dev/null)" = "$s" ] || { printf '%s\n' "$s" > "$f.$$" && mv "$f.$$" "$f"; }; echo "$f"; }
 
 # variant_dir G: the platform variant's directory, by key (the pin, platform-build.edn, G, javac's tool, jdk26u's commit)
 variant_dir() {
@@ -476,16 +477,23 @@ variant_module() {
   local G=$1 m=$2 v pl e o opts
   v=$(variant_dir "$G"); pl=$(platform_root) && e=$(javac_exe) || return 1
   [ -f "$v/modules/$m.ok" ] && return 0
-  o=$v/build/$m; rm -rf -- "${o:?}" "${v:?}/modules/${m:?}"; mkdir -p "$o/classes" "$v/modules" "$v/log"
-  build_options "$m" "$pl/gensrc" "$G" > "$o/options"
-  build_files "$m" "$pl/gensrc" > "$o/files" || return 1
-  mapfile -t opts < "$o/options"
-  (cd "$o" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} /usr/bin/time -v "$e" "$(javac_script)" "${opts[@]}" -d "$o/classes" "@$o/files") > "$v/log/$m.log" 2>&1 \
-    || { tail -5 "$v/log/$m.log" >&2; echo "javad: the variant -g:$G of $m failed ($v/log/$m.log)" >&2; return 1; }
-  [ -f "$o/classes/$m/module-info.class" ] || { echo "javad: the variant of $m has no module-info.class" >&2; return 1; }
-  mv "$o/classes/$m" "$v/modules/$m"; rm -rf -- "${o:?}"
-  echo "$m $(timeof "$v/log/$m.log") $(peakof "$v/log/$m.log")" > "$v/log/$m.cost"
-  touch "$v/modules/$m.ok"
+  # GG5 (2026-12-16): one build of a module's variant at a time (jvm-source-essential and jvm-source-weekly, of two chains, start
+  # together in a clean run and each removed the other's build), the variant checked again once the lock is ours
+  mkdir -p "$v/modules" "$v/log"
+  (
+    flock 8
+    [ -f "$v/modules/$m.ok" ] && exit 0
+    o=$v/build/$m; rm -rf -- "${o:?}" "${v:?}/modules/${m:?}"; mkdir -p "$o/classes"
+    build_options "$m" "$pl/gensrc" "$G" > "$o/options"
+    build_files "$m" "$pl/gensrc" > "$o/files" || exit 1
+    mapfile -t opts < "$o/options"
+    (cd "$o" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} /usr/bin/time -v "$e" "$(javac_script)" "${opts[@]}" -d "$o/classes" "@$o/files") > "$v/log/$m.log" 2>&1 \
+      || { tail -5 "$v/log/$m.log" >&2; echo "javad: the variant -g:$G of $m failed ($v/log/$m.log)" >&2; exit 1; }
+    [ -f "$o/classes/$m/module-info.class" ] || { echo "javad: the variant of $m has no module-info.class" >&2; exit 1; }
+    mv "$o/classes/$m" "$v/modules/$m"; rm -rf -- "${o:?}"
+    echo "$m $(timeof "$v/log/$m.log") $(peakof "$v/log/$m.log")" > "$v/log/$m.cost"
+    touch "$v/modules/$m.ok"
+  ) 8> "$v/log/$m.lock"
 }
 variant() {
   local G=$1 jobs=$2 m st=0 n=0; shift 2
@@ -551,9 +559,15 @@ decompile() {
       -p "$s/mods" -m alliin.decompiler/decompiler.main.decompiler.ConsoleDecompiler "${a[@]}" "$in" "$out" > "$log" 2>&1
   else
     local exe; exe=$(javad_exe) || return 1
-    # javad on Arbace's memory over a module is not measured yet: under the big lock (JAVAD_DECOMPILE_GIB, default 16)
-    if [ -n "${ARBACE_HEAVY_HELD:-}" ]; then /usr/bin/time -v timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1
-    else HEAVY_MEM_GIB=${JAVAD_DECOMPILE_GIB:-16} /usr/bin/time -v "$root/bin/heavy-lock" timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1; fi
+    # javad on Arbace's memory over a module, measured (GG5's third clean run, 2026-12-17): with no Go memory limit the collector
+    # let java.base's heap reach 55.7 GB in 53 s (64 threads), and the run's cgroup killed it; under GOMEMLIMIT=30GiB java.base
+    # decompiles whole in 507 s at a 29.9 GB peak, every top-level class written (jdk.compiler: 11.7 GB unbounded, the rest
+    # under 2.2 GB). The limit moves no output: the decompiler's memory bailout rethrows OutOfMemoryError, and jrt throws it only
+    # for an array's or native memory's limit, never for the heap. JAVAD_GOMEMLIMIT (default 30GiB, capped at the gate's
+    # admission by bin/gate-policy mem); the big lock outside the gate (JAVAD_DECOMPILE_GIB, default 34)
+    local gml; gml=${JAVAD_GOMEMLIMIT:-$("$root/bin/gate-policy" mem 30GiB)}
+    if [ -n "${ARBACE_HEAVY_HELD:-}" ]; then GOMEMLIMIT=$gml /usr/bin/time -v timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1
+    else GOMEMLIMIT=$gml HEAVY_MEM_GIB=${JAVAD_DECOMPILE_GIB:-34} /usr/bin/time -v "$root/bin/heavy-lock" timeout "${JAVAD_DECOMPILE_TIMEOUT:-3600}" "$exe" "${a[@]}" "$in" "$out" > "$log" 2>&1; fi
   fi
 }
 # by_id: the decompiler's name in the judgment: javad KEY16, standin (the unpatched stand-in) or standin pSERIES16 (the patched one)
