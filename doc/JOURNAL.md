@@ -982,3 +982,17 @@ landing: between the two commits c2r-sample failed at this row on main. The auth
 mixed-ref-1222 (94a3fecc0; doc/core/SPEC.md, CR8-M7 (c), ruled by the user 2026-12-18): the mixed program of C and Scheme has a reference that shares none of Arbace's code: its C side compiled by the pinned gcc, its Scheme side on the pinned Chez, joined by Chez's own foreign interface (tools/boundref/run, by hand, oracle tier; no gate
 step). Of the 24 lines the hand-written expectation gives 10 have a counterpart there and all are equal, and so is the status; the other 14 depend on what the boundary refuses, each listed with its reason. A sentence of the design was wrong: Chez too refuses to
 re-enter C's frames once they returned. Run again on the merged tree, with both controls. duo and trio have no call between C and Scheme, so this reference says nothing of them.
+
+## 2026-12-22 16:35 UTC: the user's rulings of the afternoon; seven core samples in the essential gate; 21 corrections in the documents
+
+The user ruled (three rounds of questions, 16:01 to 16:29 UTC), each as recommended:
+- The assembly crops and the JVM class files go onto the core after the present goal, as the plan's next stage (CRS23 (a)). The evaluator's checked mode for undefined behaviour (CRS9 (b)) is a later item: FL5 (a) and CR5-Q3 (a) stand in its place.
+- The per-definition build cache (the hash line, DH1 to DH4) merges with every reuse switched off, its proofs right after the goal; this departs from "proofs first". The cure of Java's evaluation order in j2g merges when reviewed.
+- The heavy-job lock of the main host has 6 slots (was 4). Seven core samples enter the essential gate (CS1, CS2).
+- K3-D27: inside a compile-time assertion's condition alone, __builtin_constant_p of a local never written is 1, as gcc's at -O1 and above; K3-D4 (a) holds elsewhere.
+- The macros that made atomics plain in C++'s and Rust's lowered C go. CR12-P87 (b) is confirmed: the entry of 15:01 above called it the user's before the user had ruled it.
+- The register allocator lands switched off and becomes the default when the whole native sample passes at the final head. ci's recursion bound goes to 262,144 after the goal.
+- A small fault found in the Linux kernel's own C is reported by the user, from a draft of ours; the details are in no text of this repository.
+
+core-steps-essential-r2-1222 (b78c28e69): core-control and the Scheme, Wasm, OCaml, Go, Python and JavaScript samples are essential; CLAUDE.md and doc/LAYOUT.md name them. bin/gate --plan simulates 8:06 of wall time; these steps have never passed in a gate, so their own times count as 0 there.
+spec-fix-1222 (a97e60b85): of 23 places where the plan's audit found a document and the code apart, 21 are corrected, one was the audit's error, and one stays open: the heading of doc/core/SPEC.md §12.8 says FL7 to FL11 were ruled on 12-16, and no record of that ruling was found.

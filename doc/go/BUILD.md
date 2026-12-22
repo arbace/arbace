@@ -180,7 +180,7 @@ program of Go forms pulling `runtime.arbace_getLocal` with `//go:linkname` fails
 without the overlay (`relocation target runtime.arbace_getLocal not defined`) and builds and
 runs with it, for amd64 and for arm64 under `qemu-aarch64`.
 
-## The first build by its key (DH4, 2026-12-20, write-ahead: branch `dh4-1220`, after the reaps-18 tag)
+## The first build by its key (DH4, 2026-12-20; off by default until its owed proofs)
 
 The definition-hash survey's DH4 (doc/DEFINITION-HASH-SURVEY.md on the branch `definition-hash-survey-1218`, commit 03575be29, §2.1, §2.7, §8; DHS11 (a), the user 2026-12-18). When the
 host's runtime is not the checkout's (stage 0 after any runtime change since the seed: every gate build), the namespaces are
@@ -245,7 +245,7 @@ by their subjects 30 of those are j2g, Java forms or edge commits that the closu
 therefore small until the closure is narrowed to what the host reads from the checkout (the host's own namespaces out) or
 DH2's per-definition keys replace it.
 
-## c2j's units' lines relative to their base line (DH1, DHS5, 2026-12-20, write-ahead: branch `dh1-1220`, after the tag)
+## c2j's units' lines relative to their base line (DH1, DHS5, 2026-12-20; in every run, no switch)
 
 The definition-hash survey's DHS5 (a) (doc/DEFINITION-HASH-SURVEY.md §4.4, §8, which is on the branch `definition-hash-survey-1218`, commit 03575be29, not in this tree; the user 2026-12-18): what c2j emits for a unit
 (a top-level form: its loader method `unitK`, the classes it makes, the constants it adds to a pool) carries its source lines
@@ -327,7 +327,7 @@ output; the assembly adds the base back, and the tree is the one absolute lines 
   edit adds a constant or a fn; what DH2 stores does not (the next section). j2g's output stays per package, laid out on absolute
   lines (DH3).
 
-## c2j's units kept by their keys (DH2, 2026-12-22, write-ahead: branch `dh2-1222`, off by default)
+## c2j's units kept by their keys (DH2, 2026-12-22; off by default until its owed proofs)
 
 What c2j emits for a unit is kept in a store by a key, and a unit whose key did not move is not emitted again: the tree of kept
 and new units is a cold run's, byte for byte (doc/DEFINITION-HASH-SURVEY.md §4 to §6.1, §8; DHS3, DHS4, DHS5, DHS9, DHS10 (a),
@@ -399,7 +399,9 @@ DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; 
   whose name writes two); an entry `ARBACE_C2J_UNITS_CHECK` refuses is removed and named, the run failing as before; a store
   that cannot be written is a miss, counted, never an error.
 - Not yet: the whole tree's cold and warm runs and the build's share saved (owed, by night), after which the default may turn on.
-- **Decisions (not ruled)**, each built as recommended:
+- **With nothing set**, against main without the hash line (2026-12-22, c2j's own run over 88 sources not c2j's): 22 the same bytes, 66 equal
+  but the numbers of temporaries (above, "An epoch, once"), which move where a source is cut into parts (arbace.core 19, not 20).
+- **Decisions** (ruled as built, the user, 2026-12-22 09:09 UTC: DEFINITION-HASH-SURVEY §13):
   - **DH2-D1 Ids and constants' numbers.** (a) holes, renamed at the assembly: no change of the runtime's id allocation or of the
     pools, the tree stays a full run's; (b) DHS6 (a) as written, ids and pools per unit in the output too: an epoch, which j2g's
     per-class keys (DH3) want in some form. *Built and recommended: (a)* now; DH3's design says what remains of (b).
