@@ -166,16 +166,17 @@
 ;; the judge
 
 (defn matches?
-  "Whether a result word (unsigned hex, 16 digits) is what the token expects (doc/wasm/WAI.md §5.2)."
+  "Whether a result word (unsigned hex, 16 digits) is what the token expects (doc/wasm/WAI.md §5.2). Where the script allows a
+  class of NaNs (nan:canonical, nan:arithmetic: an instruction generated it) this side's rule gives one, and it must be that one:
+  the canonical NaN, positive (CR11-W19 (c)). wai's own row was judged by the class. Any other NaN is compared bit for bit."
   [^String tok ^String hex]
   (let [w (Long/parseUnsignedLong hex 16) [ty v] (str/split tok #":" 2)]
     (case ty
       "either" (boolean (some #(matches? % hex) (str/split v #"\|")))
       "i32" (= w (Long/parseLong v 16))
       "i64" (= w (Long/parseUnsignedLong v 16))
-      "f32" (case v "canonical" (= (bit-and w 0x7fffffff) 0x7fc00000) "arithmetic" (= (bit-and w 0x7fc00000) 0x7fc00000) (= w (Long/parseLong v 16)))
-      "f64" (case v "canonical" (= (bit-and w Long/MAX_VALUE) 0x7ff8000000000000) "arithmetic" (= (bit-and w 0x7ff8000000000000) 0x7ff8000000000000)
-                  (= w (Long/parseUnsignedLong v 16)))
+      "f32" (case v ("canonical" "arithmetic") (= w 0x7fc00000) (= w (Long/parseLong v 16)))
+      "f64" (case v ("canonical" "arithmetic") (= w 0x7ff8000000000000) (= w (Long/parseUnsignedLong v 16)))
       "null" (zero? w)
       "extern" (= w (inc (Long/parseLong v)))
       "ref" (if (= v "null") (zero? w) (not (zero? w)))
@@ -199,7 +200,8 @@
                             true (conj [(str "msg/" id) (if (str/starts-with? got msg) :pass :fail) (if (str/starts-with? got msg) "" (str "got " got))]))
                           [[t :fail (str "no trap: " l)]])
                     got [[t :fail (str "trapped: " got)]]
-                    (nil? expect) [[t :pass ""]]
+                    ;; it ran, as wai's row records; its results, when it has some, no expected value judges: a class of their own
+                    (nil? expect) (if (seq vs) [[t :unjudged (str "no expected value for " (str/join " " vs))]] [[t :pass ""]])
                     (not= (count expect) (count vs)) [[t :fail (str (count vs) " results, not " (count expect))]]
                     :else (if-let [[e g] (first (remove (fn [[e g]] (matches? e g)) (map vector expect vs)))]
                             [[t :fail (str "got " g ", not " e)]] [[t :pass ""]]))]
@@ -225,18 +227,21 @@
               :let [f (java.io.File. (str work "/" side "/" slug ".out"))
                     lines (if (.exists f) (remove str/blank? (str/split-lines (slurp f))) [])
                     rows (judge-rows (read-string (slurp (str work "/" slug ".cmds"))) lines)
-                    v (fn [[id res]] (cond (= res :refused) :refused (= record "-") (if (= res :pass) :equal :different)
+                    ;; a script of ours wai's record lacks (test/...): its own expected values alone judge it, and it says so
+                    own? (not-any? (comp rec first) rows)
+                    v (fn [[id res]] (cond (#{:refused :unjudged} res) res own? (if (= res :pass) :equal :different)
                                            (= res (rec id)) :equal :else :different))
                     c (frequencies (map v rows))
                     dif (filter #(= :different (v %)) rows)]]
         (doseq [r rows] (.write w (str (pr-str r) "\n")))
         (vswap! total #(merge-with + % c))
         (vswap! bad + (count dif))
-        (println (str "   " (if (seq dif) "FAIL" "ok  ") " " (short nm) ": " (:equal c 0) " equal, " (:different c 0) " different, " (:refused c 0) " refused"
+        (println (str "   " (if (seq dif) "FAIL" "ok  ") " " (short nm) (if own? " (not in the record: by its own values)" "") ": " (:equal c 0) " equal, " (:different c 0) " different, " (:refused c 0) " refused"
+                      (when (:unjudged c) (str ", " (:unjudged c) " unjudged"))
                       (when (:refused c) (str " (" (str/join ", " (for [[k n] (sort (frequencies (for [[_ res why] rows :when (= res :refused)] (first (str/split why #":")))))] (str n " " k))) ")"))))
         (doseq [[id res why] (take 5 dif)] (println (str "        " id " " (name res) " " why " (the record: " (some-> (rec id) name) ")")))))
     (println (str "core.wasm flat " side ": " (count us) " scripts, " (:equal @total 0) " verdicts equal to the record, " (:different @total 0) " different, "
-                  (:refused @total 0) " refused"))
+                  (:refused @total 0) " refused, " (:unjudged @total 0) " unjudged (a result no assertion expects)"))
     (zero? (long @bad))))
 
 (defn -main [& args]
