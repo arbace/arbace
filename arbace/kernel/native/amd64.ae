@@ -724,13 +724,36 @@
     (ins! (list 'movq (XM d) (R 'rax)))
     (deflabel! done)))
 
+(declare raise-rax!)
+
+(defn- f2i-invalid!
+  "FE_INVALID or'd into crt's FFlags after cvttsd2si gave d from r (the 12-22 sweep's row 5, ci's cvtt64 and cvtt32): when d is
+  the integer indefinite value (w64: 64 bits, else 32, zero-extended) and r is not above lo (the greatest double whose
+  truncation is below the width's range; a NaN unordered), the instruction's own flag being MXCSR's, which crt's word is not.
+  RAX, RDX and a float temporary the scratch."
+  [d r w64 lo]
+  (when-not (:f2i-no-invalid *abi-mutants*)
+    (let [skip (label!) k (falloc!)]
+      (mov-imm! 'rax (if w64 Long/MIN_VALUE 0x80000000))
+      (ins! (list 'cmpq (R d) (R 'rax)))
+      (jcc! "ne" skip)
+      (mov-imm! 'rax (dbits lo))
+      (ins! (list 'movq (XM k) (R 'rax)))
+      (ins! (list 'ucomisd (XM r) (XM k)))
+      (jcc! "a" skip)
+      (mov-imm! 'rax 1)
+      (raise-rax!)
+      (deflabel! skip)
+      (frelease! k))))
+
 (defn- gen-f2i
   "ci's F2IConv (x86's cvttsd2si semantics, then Norm): the instruction itself, the integer indefinite value where ci's cvtt64
-  and cvtt32 give MinInt64 and MinInt32 (a NaN, out of range); u64 and p gcc's two-step sequence (an unordered compare takes
-  the plain conversion, as ci's); _Bool the value not 0 (a NaN 1, through PF)."
+  and cvtt32 give MinInt64 and MinInt32 (a NaN, out of range), with their FE_INVALID (f2i-invalid!); u64 and p gcc's two-step
+  sequence (an unordered compare takes the plain conversion, as ci's); _Bool the value not 0 (a NaN 1, through PF)."
   [t v]
   (let [[r own] (freg! v)
-        d (alloc!)]
+        d (alloc!)
+        lo64 -9.223372036854777856E18 lo32 -2147483649.0]
     (case t
       "b" (do (ins! (list 'ucomisd (XM r) (XM 'xmm15)))
               (ins! (list 'setne (R8 'rax)))
@@ -739,6 +762,7 @@
               (ins! (list 'movzbl (R32 d) (R8 'rax))))
       ("i64" "u32")
       (do (ins! (list 'cvttsd2si (R d) (XM r)))
+          (f2i-invalid! d r true lo64)
           (when (= t "u32") (canon! :u32 d)))
       ("u64" "p")
       (let [k (falloc!) k2 (falloc!) big (label!) done (label!)]
@@ -747,17 +771,21 @@
         (ins! (list 'ucomisd (XM r) (XM k)))
         (jcc! "ae" big)
         (ins! (list 'cvttsd2si (R d) (XM r)))
+        (f2i-invalid! d r true lo64)
         (b! done)
         (deflabel! big)
         (ins! (list 'movapd (XM k2) (XM r)))
         (ins! (list 'subsd (XM k2) (XM k)))
         (ins! (list 'cvttsd2si (R d) (XM k2)))
+        ;; x - 2^63 is not negative here: the indefinite value is always out of range
+        (f2i-invalid! d k2 true Double/POSITIVE_INFINITY)
         (mov-imm! 'rax Long/MIN_VALUE)
         (ins! (list 'xorq (R d) (R 'rax)))
         (deflabel! done)
         (frelease! k2) (frelease! k))
       ("i32" "i16" "i8" "u16" "u8")
       (do (ins! (list 'cvttsd2si (R32 d) (XM r)))
+          (f2i-invalid! d r false lo32)
           (canon! ({"i32" :i32 "i16" :i16 "i8" :i8 "u16" :u16 "u8" :u8} t) d))
       (refuse "native" nil "a conversion to " t))
     (when own (frelease! r))
@@ -1309,11 +1337,14 @@
   "ci's X87Fix of the x87 value ka to the integer type ty (x86-64's rule: fistp's widths, u64 and p gcc's two steps) by fisttp,
   the truncating store whatever the control word says (SSE3's, which the loader asks CPUID for, CR12-P48); the integer
   indefinite value out of range, for a NaN and for an operand the x87 does not support, as crt's Fist and gcc's code. Only there
-  is the operand looked at, for u64 and p: a value of 2^63 or more its significand (below 2^64) or 0. No flag: crt's Fist raises none, and none is read."
+  is the operand looked at, for u64 and p: a value of 2^63 or more its significand (below 2^64) or 0. FE_INVALID as crt's Fist
+  and FistU64 raise it (the 12-22 sweep's row 5): the x87's own IE (cleared before, read after, or'd into crt's word), cleared
+  on u64's path of 2^63 to 2^64, whose fisttp gcc's code does not run; no FE_INEXACT, as crt's."
   [ty t ka]
   (when-not (x87? t) (refuse "native" nil "an x87 conversion of " (:name t)))
   (let [w (case ty ("i64" "u32" "u64" "p") 64 ("i32" "u16") 32 ("i16" "i8" "u8") 16 (refuse "native" nil "a long double's conversion to " ty))
         b (area!) oa (wslot-off ka) d (alloc!) done (label!)]
+    (ins! '(fnclex))
     (ins! (list 'fldt (M b oa)))
     (case (long w)
       64 (do (ins! (list 'fisttpll (M 'rbx x87-data))) (ins! (list 'movq (R d) (M 'rbx x87-data)))
@@ -1336,6 +1367,7 @@
         (ins! (list 'cmpq (R 'rax) (imm (+ 16383 63))))
         (jcc! "a" zero)
         (ins! (list 'movq (R d) (M b oa)))
+        (ins! '(fnclex))
         (b! done)
         (deflabel! zero)
         (let [z (label!)]
@@ -1347,6 +1379,10 @@
           (deflabel! z)
           (ins! (list 'xorl (R32 d) (R32 d))))))
     (deflabel! done)
+    (when-not (:f2i-no-invalid *abi-mutants*)
+      (ins! '(fnstsw (reg ax)))
+      (ins! (list 'andl (R32 'rax) (imm 1)))
+      (raise-rax!))
     (release! b)
     (when-let [k ({"u32" :u32 "i32" :i32 "u16" :u16 "i16" :i16 "i8" :i8 "u8" :u8} ty)] (canon! k d))
     {:r d :t :i64 :own true}))

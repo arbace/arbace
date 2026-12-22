@@ -2633,7 +2633,15 @@ Go call (the native pilot refuses the conversion, as before; c2r's own translati
 test/c/run/q128-to-int.c (its own verdict; gcc's run owed to the oracle tier). The decimal types keep crt's `Uint64` (gcc
 calls `__bid_fix*`, not modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
 emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 column, from the value's exponent and
-significand), amd64's wide class its step (CR12-A13). This is x86-64's rule on every host; an arm64 C target would need its
+significand), amd64's wide class its step (CR12-A13). Each conversion that gives its integer
+indefinite value (or the unsigned 64-bit sequence's 0 past 2^64) raises FE_INVALID, as `cvttsd2si` and `fistp` do: crt's
+FFlags, set by ci's `cvtt64` and `cvtt32` and crt's `Fist` and `FistU64` (the 12-22 sweep's row 5; before, no flag:
+`(int)1e30` with `fetestexcept(FE_INVALID)` 0, gcc's 1); a value truncated into range raises none, and FE_INEXACT is not
+raised by these conversions (nor by ci's double arithmetic). The native pilot follows: arm64's `gen-f2i` and `gen-x87-fix`
+raise it on their indefinite paths (fcvtzs never runs there); amd64's `gen-f2i` when cvttsd2si's result is the indefinite
+value and the operand is not above the width's last double below range, and its `x87-to-int!` from the x87's own IE
+(cleared on the u64 path of 2^63 to 2^64); the control `--f2i-no-invalid` drops it. Control: test/c/run/ftoi-invalid.c
+(its own verdict; gcc's run owed). This is x86-64's rule on every host; an arm64 C target would need its
 own column (A64's `fcvtzs`/`fcvtzu` saturate, a NaN 0; long double there is binary128, libgcc's `__fixtfdi`); none is made.
 
 **A constant's conversion** (decided, queue 814, review 814's H1; carried as recommended, a non-author's review to follow)
