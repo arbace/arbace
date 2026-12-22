@@ -18698,6 +18698,83 @@ The main host's runs (owed), on linux-amd64, with §29.16's: `bin/core-kernel js
 `bin/core-kernel js-run --essential` (the record: 995 equal, 42 refused no-unit), `bin/core-kernel js-run-hosts` (11 equal), and
 `bin/jsi shim --check` at the shim's new key (45 pass, 12 controls held).
 
+### 29.18 The shim's whole corpus on the core (queue 881, J-S4-D11 (c))
+
+The user's ruling on J-S4-D11 (2026-12-22, decision 83): (a) as built, and (c), the shim's whole 45-row corpus on the twin, as
+the next step. `bin/core-kernel js-run-shim [--record]` (bin/lib/core/js-shim), its record
+test/core/kernel/js-run-shim-results.edn.
+
+**The rows.** `bin/jsi shim --check`'s 45 (test/wasm/js-run.txt's runs, the IDs of test/js/shim-results.edn): syscall/js's test
+binary (`js/syscall_js`) and its 37 tests (`js/syscall_js/TestNAME`), Go's own programs (js/hello, timers, promise, files,
+callback, deadlock) and the scene (js/scene, wasm/demo through wasm/web/arbace.js in the driver's page mode). Each is run twice by
+the shim's driver, on jsi's build (the oracle) and on its twin (§29.17's shimjs), with the same functions `bin/jsi shim --check`
+runs them with (bin/lib/jsi/shim.bash: shim_own_run, shim_test, shim_scene, their judges now apart: shim_own_judge,
+shim_test_judge, shim_scene_judge; a run of the twin takes its `jsi aot:` line out of its standard error, `shim_aot`). The twin's
+units: Go's glue (wasm_exec_node.js and the wasm_exec.js it requires, sloppy scripts) and the scene's (arbace.js, the page's
+module script), lowered by arbace.kernel.js and attached; code made at run time (a program's `eval`) lowered then and judged
+after (js_run_runtime); wai, WebAssembly's API, Node's part and the page world's bindings are leaves in Go.
+
+**The judge, as 866's row and as each test's own verdict (J-S4-D10 (a)).** A row is judged three ways:
+1. jsi's run by its own statement (the shim's judge: want.out, want.status and want.err; a test's `--- PASS` line; the binary's
+   status and last line PASS; the scene's frames by test/wasm/frames.ae against wai's statements), held to its record's verdict
+   (test/js/shim-results.edn): else the row is `refused oracle`, which fails the run (jsi is no oracle for it);
+2. the twin's run by the same statement, held to jsi's verdict: else `different`;
+3. the runs themselves (js-hosts' js_hosts_verdict): a program's status, output and errors jsi's; the scene's frames.edn too; the
+   binary's output with each test's time `(N.NNs)` made `(Ns)` (the only text of a run that is not the program's); a test's own
+   lines (`=== RUN` to its `--- ` line, so timed); and the twin's counts 0 and 0 (a test's are its binary's: one process), else
+   refused in §29.16's classes (CLASS/OP, absent, unattached, run-time, nocount); and the row's glue ran on the evaluator (the
+   twin's log has its `ran` lines: Go's two scripts, or the scene's arbace.js), else `refused unran`, so that a row whose glue
+   never reached the evaluator is not equal for counting nothing.
+Every ID of the record is a row exactly once, and a row of either side's runs the record lacks fails the run.
+
+| control | the change | expected |
+|---|---|---|
+| shim-test-buffer | syscall/js's binary with the driver's `--stale-buffer` (a WebAssembly leaf answering wrongly), on the twin | `different`, its message |
+| shim-scene-buffer | the scene with `--stale-buffer`, on the twin | `different`, its message |
+| shim-scene-withheld | arbace.js's unit left out of the index | `refused absent` |
+| shim-test-lines | TestBool's `--- PASS` line changed in a copy of the twin's run | TestBool's row `different` |
+| shim-test-lines-binary | the same copy, judged as the binary's row | `different` |
+| shim-twin-vs-callback | the twin's hello judged against callback's statement | `different`, "the twin's own verdict: fail" |
+| shim-oracle-vs-callback | jsi's hello judged against callback's statement | `refused oracle` |
+| shim-scene-unran | the scene's `ran` line of arbace.js taken out of a copy of the twin's log | `refused unran` |
+
+The last five are judged again from the runs made (no run of their own). hello's three controls of §29.17 stay js-run-hosts'.
+
+Each check of the judge has its mutant (queue 881, judged again from the kept runs of a development run, 08:00 UTC): without
+the oracle's check shim-oracle-vs-callback fails; without the twin's own verdict shim-twin-vs-callback (equal); a test's row
+compared without its lines shim-test-lines; without the `ran` lines shim-scene-unran (equal). Failing first: at 685f11276 the
+verb does not exist (`core-kernel: no verb js-run-shim`, status 2), and jsi's and the shim's prints fail there (§29.18's
+first commit: repr/go's wrap-spelled refused a string's recorded spelling).
+
+**DECISIONS 881 adds, not taken: what is built carries the recommended option.**
+- **J-S4-D12, the verb.** (a) **A verb of its own, `js-run-shim`, with its own record; js-run-hosts keeps the essential
+  js/hello and its three controls.** (b) js-run-hosts runs the 45 rows (its record 55 rows; the essential gate step designed in
+  §29.16 would then run the whole corpus). *Recommended: (a).*
+- **J-S4-D13, jsi no oracle.** (a) **A row whose jsi run does not meet its own statement (its record's verdict) is `refused
+  oracle` and fails the run**, as `refused unexpected` does (J-S4-D10 (a)). (b) A FAIL line without a row (866's js/hello).
+  *Recommended: (a).*
+- **J-S4-D14, the binary's time.** (a) **`(N.NNs)` made `(Ns)` on both sides before comparing; a test's own lines compared,
+  its counts its binary's.** (b) The binary's row alone held to jsi's output, the tests by their verdicts. *Recommended: (a).*
+- **J-S4-D15, `unran`.** (a) **An equal row needs its glue's `ran` lines (a new class, `refused unran`).** (b) The counts
+  alone, as §29.17. *Recommended: (a).*
+
+**Measured** (2026-12-22, the VM: arm64, stage 0, GOMAXPROCS 4): `bin/core-kernel js-run-shim --record` at 04221d222,
+08:07:28 to 08:07:58 UTC, rc 0: 45 rows, 45 equal, 0 different, 0 refused, the eight controls ok. The twin's three units all
+lowered (none left to jsi's machine); Go's two scripts ran on the evaluator in the 44 Node rows (one process for syscall/js's 38),
+arbace.js in the scene's; code made at run time 4 units in syscall/js's run, 1 in hello's, 3 each in promise's and callback's,
+each passing J-S1's judge and the kernel's lowering. `bin/jsi shim --check` beside it, its judges now apart: 45 pass, 12
+controls held.
+
+Two faults of the merged line at 685f11276 stopped these verbs before their first run, each fixed in its own commit: repr/go's
+wrap-spelled refused a string's recorded spelling, so jsi's and the shim's prints failed (a string child is kept as its value;
+test/repr/go/print_test.ae's string-spelling), and js-build linked jsi's `js` package alone, not `libm` (every package of
+jsi's print but its command linked). A third stopped js-run-hosts' Bun build: whatwg.ae's :embed-files kept the old hashes of
+04-encoding.ts and 99-install.ts after origins-deep-1217's license notices (comments only); the hashes are the files'.
+
+The gate step (designed, not added, as §29.16's): `bin/core-kernel js-run-shim`, `:phase :full`, inputs §29.17's with
+bin/lib/core/js-shim, test/wasm/js-run.txt, test/wasm/js, test/js/shim-results.edn, wasm/web/arbace.js, wasm/demo and the
+record; about a minute here and under 4 GiB a run.
+
 ## 30. CR11's coverage accounting and the run steps (queues 743, 754)
 
 Queue 743 (branch cr11-coverage-743-1218, the review of 2026-12-18) made each run slice's `equal` prove that the evaluator ran:
