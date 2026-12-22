@@ -9,6 +9,7 @@ int added_twice(struct cell *, int);
 int fetch(struct cell *);
 int top(struct cell *);
 int swap_in(struct cell *, int);
+int size_small(int);
 int main(void) {
   struct cell c = { 9, 40 };
   printf("%d %d\n", bits_of(0xf0f1u), bits_of(0));
@@ -22,5 +23,6 @@ int main(void) {
   printf("%d %x\n", fetch(&c), top(&c));
   printf("%d\n", swap_in(&c, 9));
   printf("%d\n", c.count);
+  printf("%d %d\n", size_small(5), size_small(9));
   return 0;
 }

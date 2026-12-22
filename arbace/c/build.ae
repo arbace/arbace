@@ -45,7 +45,7 @@
   (let [s (with-types (chk/size-of (unq t)))]
     (if (nil? s) (refuse :incomplete "size of an incomplete type " (chk/tstr t)) (long s))))
 
-(defn align-of ^long [t] (long (with-types (chk/align-of (unq t)))))
+(defn align-of ^long [t] (long (with-types (chk/align-of t))))
 
 (defn- wide? [t]
   (let [t (under t)]
@@ -964,6 +964,61 @@
   [{:keys [k n]}]
   (case k :i (list 'ei n) :f (list 'ef n) :w (list 'ew n) :m (list 'ei n) :v n))
 
+(declare ex frame-temp)
+
+(defn- whole-mode
+  "How gcc 15.2 for x86-64 reads a whole object of type t, its machine mode as far as unread-volatile asks: :blk by none (its
+  BLKmode), :x an x87 value or a complex one of two, :m any other. A member of :blk or, in a union, of :x makes its record :blk;
+  a member as large as the record gives it its own; else a record or an array of 1, 2, 4, 8 or 16 bytes is read as an integer."
+  [t]
+  (let [t (under t) sized (fn [n] (if (contains? #{1 2 4 8 16} n) :m :blk))]
+    (case (:k t)
+      (:ldouble :float64x) :x
+      :complex (whole-mode (:of t))
+      :bitint (if (> (long (:n t)) 128) :blk :m)
+      :vector (if (contains? #{8 16} (size-of t)) :m :blk)
+      :array (let [m (when (integer? (:n t)) (whole-mode (:of t)))]
+               (cond (or (nil? m) (= :blk m)) :blk (= 1 (:n t)) m :else (sized (size-of t))))
+      (:struct :union)
+      (let [n (size-of t)
+            ms (for [m (.get ^HashMap (:rec t) :members)
+                     :let [mt (under (:t m)) flex (and (= :array (:k mt)) (not (integer? (:n mt))))]
+                     :when (and (not (:bits m)) (or flex (pos? (size-of mt))))]
+                 [(if flex :blk (whole-mode mt)) (if flex 0 (size-of mt))])]
+        ;; (gcc takes a record of unnamed bit-fields alone for an empty one)
+        (cond (every? #(and (:bits %) (nil? (:name %))) (.get ^HashMap (:rec t) :members)) :blk
+              (some #(or (= :blk (first %)) (and (= :union (:k t)) (= :x (first %)))) ms) :blk
+              (some #(= n (second %)) ms) (first (last (filter #(= n (second %)) ms)))
+              :else (sized n)))
+      :m)))
+
+(defn- unread-volatile
+  "The type of the volatile aggregate the expression e names, when nothing of its value is read where e stands for its effects
+  alone (its node is its address), and gcc reads it there (6.3.2.1p2's conversion of an lvalue, 5.1.2.4's access; one of BLKmode
+  gcc's gimplifier drops); else nil."
+  [e]
+  (let [r (ex-res e) t (:t r)]
+    (when (and t *f* (:lv r) (not (:bits r)) (contains? (chk/quals t) :volatile) (not (contains? (chk/quals t) :atomic))
+               (not= :array (:k (under t))) (= :m (kind t)) (not= :blk (whole-mode t)))
+      t)))
+
+(defn- reads-volatile?
+  "Does e for its effects alone read a volatile aggregate (unread-volatile), itself, as a comma's last operand or in an arm?"
+  [e]
+  (boolean (or (unread-volatile e)
+               (and (seq? e) (case (first e) comma (reads-volatile? (last e)) ? (some reads-volatile? (drop 2 e)) false)))))
+
+(defn- for-effect
+  "The node of the expression e, evaluated for its effects alone: a volatile aggregate's is a copy of it to a temporary, its read."
+  [e]
+  (let [arm (fn [a] (list 'seq [(for-effect a)] '(i 0)))]
+    (cond
+      (not (reads-volatile? e)) (effect (ex e))
+      (unread-volatile e) (let [t (unread-volatile e) a (:n (ex e))] (list 'ei (list 'copy (frame-temp t) a (size-of t))))
+      (= 'comma (first e)) (list 'ei (list 'seq (mapv for-effect (rest e)) '(i 0)))
+      (= 4 (count e)) (let [[_ c a b] e] (list 'ei (list 'if (truth (ex c)) (arm a) (arm b))))
+      :else (effect (ex e)))))
+
 (def ^:private va-offsets
   "x86-64's va_list's gp_offset 48 and fp_offset 176 as one u64 (after-tag 276): every register used up, so SysV's va_arg takes the
   overflow path, the cursor ci's va_start sets."
@@ -1180,11 +1235,39 @@
 
 (declare ex ex-as build-stmt calls-setjmp? build-init-stores call-node member-place arrow-place ex-neg seq-node-eff compound-lit-place part-effects? folded-operands effects?)
 
-(defn- place-load [{:keys [mode k a t bits bitoff unit]}]
+;; C's atomic accesses (c-atomics-1222, doc/core/BACKEND-PILOT.md §31): nodes of their own, ald ast armw acas and fence, of the types
+;; i8 ... u64 and p, each with its memory order. ci runs one thread at a time, so there each is the plain access it was; the core
+;; keeps them as operations nothing moves across, and a native executable gives them the machine's own.
+
+(defn- atomic-place?
+  "Whether a place is an object of an _Atomic type in memory (one kept in a slot has no address: nothing else can reach it)."
+  [{:keys [mode t bits]}]
+  (and (= :mem mode) (not bits) (contains? (or (:q t) #{}) :atomic) (not (#{:array :fn} (:k (unq t))))))
+
+(defn- atomic-bits
+  "The unsigned type of t's size when the machine reads and writes a t at once, nil for another (libatomic's lock in gcc)."
+  [t]
+  (let [n (size-of t)] (when (>= (align-of t) n) (case n 1 "u8" 2 "u16" 4 "u32" 8 "u64" nil))))
+
+(def ^:private atomic-wide
+  "The effect before an access to an atomic object the machine has no one instruction for: ci's is plain, an executable's refused."
+  '(fence "libatomic"))
+
+(defn- atomic-ty "The type t's atomic nodes have: its machine name, or its size's when it has a normalization of its own." [t]
+  (let [i (ity t)] (if (#{"i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "p"} i) i (atomic-bits t))))
+(defn- atomic-norm "The node n of atomic-ty's as t's value." [t n]
+  (if (= (ity t) (atomic-ty t)) n (list 'cv (ity t) n)))
+(defn- atomic-ld [t a order] (atomic-norm t (list 'ald (atomic-ty t) a order)))
+(defn- atomic-st [t a v order] (atomic-norm t (list 'ast (atomic-ty t) a (if (= "b" (ity t)) (list 'cv "b" v) v) order)))
+
+(declare new-slot! frame-temp seq-node atomic-load atomic-store)
+
+(defn- place-load [{:keys [mode k a t bits bitoff unit] :as pl}]
   (case mode
     :slot-i {:k :i :n (list 'il k) :t t}
     :slot-f {:k :f :n (list 'fl k) :t t}
     :mem (cond
+           (atomic-place? pl) (atomic-load pl)
            ;; a bit-field of a wide type (__int128, _BitInt(N > 64)): its bits read byte by byte (queue 164)
            (and bits (= :w (kind t))) {:k :w :t t :n (list 'wbld (wty t) a bitoff bits)}
            bits {:k :i :t t :n (list 'bld unit a bitoff bits (if (unsigned-ty? (ity t)) 0 1))}
@@ -1198,11 +1281,12 @@
 
 (defn- place-store
   "A store of the node v (of the place's type) into the place: the node, its value the value stored."
-  [{:keys [mode k a t bits bitoff unit vsize]} v]
+  [{:keys [mode k a t bits bitoff unit vsize] :as pl} v]
   (case mode
     :slot-i {:k :i :t t :n (list 'is k (:n v))}
     :slot-f {:k :f :t t :n (list 'fs k (:n v))}
     :mem (cond
+           (atomic-place? pl) (atomic-store pl v)
            (and bits (= :w (kind t))) {:k :w :t t :n (list 'wbst (wty t) a (:n v) bitoff bits)}
            bits {:k :i :t t :n (list 'bst unit a (:n v) bitoff bits (if (unsigned-ty? (ity t)) 0 1))}
            :else
@@ -1748,6 +1832,61 @@
                   :w (list 'wseq (vec es) (:n x))
                   :v (list 'ei (list 'seq (vec (concat es [(:n x)])) '(i 0)))))))
 
+;; an _Atomic object's accesses, sequentially consistent (C23 6.2.6.1, 6.5.17.3); its initialization is none (elem-store)
+
+(defn- plain-place "An _Atomic place as a plain one." [pl] (update pl :t unq))
+
+(defn- atomic-load
+  "The value of an _Atomic object: an integer's one node; a floating or aggregate one's by its bits, through a temporary."
+  [{:keys [a t] :as pl}]
+  (let [u (atomic-bits t) p (plain-place pl)]
+    (cond
+      (nil? u) (assoc (seq-node [atomic-wide] (place-load p)) :t t)
+      (= :i (kind t)) {:k :i :t t :n (atomic-ld t a "seq_cst")}
+      :else (let [tmp (frame-temp t)]
+              (assoc (seq-node [(list 'ei (list 'st u tmp (list 'ald u a "seq_cst")))] (place-load (assoc p :a tmp))) :t t)))))
+
+(defn- atomic-store
+  "The value v stored into an _Atomic object: the node, its value the value stored."
+  [{:keys [a t vsize] :as pl} v]
+  (let [u (when-not vsize (atomic-bits t)) p (plain-place pl)]
+    (cond
+      (nil? u) (assoc (seq-node [atomic-wide] (place-store p v)) :t t)
+      (= :i (kind t)) {:k :i :t t :n (atomic-st t a (:n v) "seq_cst")}
+      :else (let [tmp (frame-temp t) s (new-slot! :i)] ; the address first, as a plain store's
+              (assoc (seq-node [(list 'ei (list 'is s a)) (effect (place-store (assoc p :a tmp) v))
+                                (list 'ei (list 'ast u (list 'il s) (list 'ld u tmp) "seq_cst"))]
+                               (place-load (assoc p :a tmp)))
+                     :t t)))))
+
+(defn- atomic-update
+  "A read-modify-write of the _Atomic object at the place pl (its address a slot's read), of a size the machine has: the new value
+  f gives of the old one (a node read any number of times), the result the :old or the :new one. [OP N], when given, is the one
+  operation it is (armw's OP and its operand's node, of the object's machine type); without it the exchange is tried until no
+  other thread came between (6.5.17.3, note 134)."
+  [{:keys [a t] :as pl} f one want]
+  (let [u (atomic-bits t) ty (if (= :i (kind t)) (atomic-ty t) u) s (new-slot! :i)
+        p (plain-place pl)]
+    (if one
+      (let [old {:k :i :t (:t p) :n (list 'il s)}]
+        (assoc (seq-node [(list 'ei (list 'is s (list 'armw (first one) ty a (second one) "seq_cst")))]
+                         (if (= want :old) old (f old)))
+               :t t))
+      (let [ot (frame-temp t) nt (frame-temp t) c (new-slot! :i)
+            old (place-load (assoc p :a ot))]
+        (assoc (seq-node
+                 [(list 'ei (list 'is s (list 'ald u a "relaxed")))
+                  (list 'ei (list 'sx (list 'do [(list 'loop
+                                                       (list 'seq [(list 'ei (list 'st u ot (list 'il s)))
+                                                                   (effect (place-store (assoc p :a nt) (f old)))
+                                                                   (list 'ei (list 'is c (list 'acas u a (list 'il s) (list 'ld u nt) 0 "seq_cst" "seq_cst")))]
+                                                             (list 'cmp "ne" u (list 'il c) (list 'il s)))
+                                                       (list 'ei (list 'is s (list 'il c)))
+                                                       '(do []) 0)])
+                                  '(i 0)))]
+                 (place-load (assoc p :a (if (= want :old) ot nt))))
+               :t t)))))
+
 (defn- if-node [c a b t]
   (case (kind t)
     (:i :m) {:k (kind t) :t t :n (list 'if c (:n a) (:n b))}
@@ -1786,15 +1925,23 @@
             [pl pre] (if (= :mem (:mode pl))
                        (let [s (temp-i)] [(assoc pl :a (list 'il s)) (conj rpre (list 'ei (list 'is s (:a pl))))])
                        [pl rpre])
-            old (place-load pl)
-            nv (cond
-                 (or (vec-type? pt) (vec-type? (:t ev))) (vec-binary op old ev pt)
-                 (and (ptr? pt) (#{'+ '-} op))
-                 (let [i (:n (conv (if (= op '-) (ex-neg (conv ev chk/t-long)) ev) chk/t-long))]
-                   {:k :i :t pt :n (if-let [d (rt-dscale (rtt-of pl-f))] (adds-dyn (:n old) i d) (list 'adds (:n old) i (ptr-target-size pt)))})
-                 (#{'<< '>>} op) (shift op (conv old (promoted pr)) ev)
-                 :else (arith op old ev (with-types (chk/usual (promoted pr) (promoted re)))))]
-        (seq-node pre (place-store pl (conv nv pt)))))))
+            by (fn [p] (let [i (:n (conv (if (= op '-) (ex-neg (conv ev chk/t-long)) ev) chk/t-long))]
+                         (if-let [d (rt-dscale (rtt-of pl-f))] (adds-dyn p i d) (list 'adds p i (ptr-target-size pt)))))
+            nv (fn [old]
+                 (conv (cond
+                         (or (vec-type? pt) (vec-type? (:t ev))) (vec-binary op old ev pt)
+                         (and (ptr? pt) (#{'+ '-} op)) {:k :i :t pt :n (by (:n old))}
+                         (#{'<< '>>} op) (shift op (conv old (promoted pr)) ev)
+                         :else (arith op old ev (with-types (chk/usual (promoted pr) (promoted re)))))
+                       pt))]
+        (if (and (atomic-place? pl) (atomic-bits pt))
+          (seq-node pre (atomic-update pl nv
+                                       (cond (and (ptr? pt) (#{'+ '-} op)) ["add" (by '(i 0))]
+                                             ;; modulo the object's width the operation is its operands' (no fold for a _Bool or a _BitInt)
+                                             (and (#{'+ '- 'bit-and 'bit-or 'bit-xor} op) (= :i (kind pt) (:k ev)) (= (ity pt) (atomic-ty pt)))
+                                             [(op-sym op) (:n (conv ev pt))])
+                                       :new))
+          (seq-node pre (place-store pl (nv (place-load pl)))))))))
 
 (defn- incdec [f]
   (let [[h pl-f] f
@@ -1804,19 +1951,27 @@
         [pl pre] (if (= :mem (:mode pl))
                    (let [s (temp-i)] [(assoc pl :a (list 'il s)) [(list 'ei (list 'is s (:a pl)))]])
                    [pl []])
-        old (place-load pl)
         delta (if (#{'inc! 'pre-inc!} h) 1 -1)
         dsc (when (ptr? pt) (rt-dscale (rtt-of pl-f)))
         step (fn [p] (if dsc (adds-dyn p (list 'i delta) dsc) (list 'adds p (list 'i delta) (ptr-target-size pt))))
-        nv (cond
-             (ptr? pt) {:k :i :t pt :n (step (:n old))}
-             (= :bool (:k (under pt))) {:k :i :t pt :n (if (= delta 1) '(i 1) (list 'lnot (:n old)))}
-             :else (let [ot (promoted pr)]
-                     (conv (arith '+ old {:k :i :t chk/t-int :n (list 'i delta)} ot) pt)))]
-    (if (#{'pre-inc! 'pre-dec!} h)
-      (seq-node pre (place-store pl (conv nv pt)))
+        nv (fn [old]
+             (cond
+               (ptr? pt) {:k :i :t pt :n (step (:n old))}
+               (= :bool (:k (under pt))) {:k :i :t pt :n (if (= delta 1) '(i 1) (list 'lnot (:n old)))}
+               :else (let [ot (promoted pr)]
+                       (conv (arith '+ old {:k :i :t chk/t-int :n (list 'i delta)} ot) pt))))
+        pre? (#{'pre-inc! 'pre-dec!} h)]
+    (cond
+      (and (atomic-place? pl) (atomic-bits pt))
+      (seq-node pre (atomic-update pl nv
+                                   (cond (ptr? pt) ["add" (step '(i 0))]
+                                         (and (= :i (kind pt)) (= (ity pt) (atomic-ty pt))) ["add" (list 'i delta)])
+                                   (if pre? :new :old)))
+      pre? (seq-node pre (place-store pl (conv (nv (place-load pl)) pt)))
+      :else
       ;; postfix: the old value saved
       (let [k (kind pt)
+            old (place-load pl)
             ;; a wide old value is saved in a temporary of the frame (queue 164); a complex one (node kind :m, its node the
             ;; place's address) copied into one: saving the address read the place after the store, the new value (queue
             ;; 887's third round, item 310)
@@ -1827,13 +1982,8 @@
                    :w (list 'ew (list 'wst (wty pt) s (:n old)))
                    :m (list 'ei (list 'copy s (:n old) (size-of pt)))
                    (list 'ei (list 'is s (:n old))))
-            pl2 pl
-            nv2 (cond
-                  (ptr? pt) {:k :i :t pt :n (step (list 'il s))}
-                  (= :bool (:k (under pt))) {:k :i :t pt :n (if (= delta 1) '(i 1) (list 'lnot (list 'il s)))}
-                  :else (let [ot (promoted pr)]
-                          (conv (arith '+ (conv {:k k :t pt :n saved} ot) {:k :i :t chk/t-int :n (list 'i delta)} ot) pt)))]
-        (seq-node (conj pre save (effect (place-store pl2 nv2)))
+            nv2 (nv {:k k :t pt :n saved})]
+        (seq-node (conj pre save (effect (place-store pl nv2)))
                   {:k k :t pt :n saved})))))
 
 
@@ -2035,15 +2185,16 @@
                     ;; a floating, wide or complex value (c-complex-1222): evaluated once, kept, tested, then converted
                     (let [[es v] (held x)]
                       (seq-node es (if-node (truth v) (conv v t) (conv (ex b) t) t))))))
-            comma (let [xs (mapv ex args)]
-                    (seq-node (mapv effect (pop xs)) (peek xs)))
+            comma (let [es (mapv for-effect (butlast args))] (seq-node es (ex (last args))))
             set! (assign f)
             aset (let [[a i v] args
                        ra (res-of a) ri (res-of i)
                        ta (chk/decay (unq (:t ra))) ti (chk/decay (unq (:t ri)))
-                       et (cond (vec-type? ta) (unq (:of ta)) (vec-type? ti) (unq (:of ti)) :else (unq (:to (if (ptr? ta) ta ti))))
-                       pl (aget-place a i et)]
-                   (place-store pl (conv (ex v) et)))
+                       ;; the place keeps the element's qualifiers: a store into an _Atomic element is atomic (its value is not)
+                       etq (cond (vec-type? ta) (unq (:of ta)) (vec-type? ti) (unq (:of ti)) :else (:to (if (ptr? ta) ta ti)))
+                       et (unq etq)
+                       pl (aget-place a i etq)]
+                   (assoc (place-store pl (conv (ex v) et)) :t et))
             (inc! dec! pre-inc! pre-dec!) (incdec f)
             aget (let [pl (place f)
                        x (place-load pl)]
@@ -2055,8 +2206,9 @@
                        ;; a cast to a variably modified type: its sizes evaluated, its rtt kept for the expression's users
                        [es rt] (if (and *f* (vm? t)) (elab tf t false) [[] nil])
                        _ (when-let [^IdentityHashMap m (and rt (:rtts @*f*))] (.put m f rt))
-                       x (ex e)
-                       x (if (and (= :void (:k (unq t))) (unread? e)) {:k :v :t chk/t-void :n '(nop)} x)
+                       void? (= :void (:k (unq t)))
+                       x (if (and void? (reads-volatile? e)) {:k :v :t chk/t-void :n (for-effect e)} (ex e))
+                       x (if (and void? (unread? e)) {:k :v :t chk/t-void :n '(nop)} x)
                        y (if (= :array (:k (unq (:t x)))) (conv (assoc x :k :i :t (chk/decay (unq (:t x)))) t) (conv x t))]
                    (seq-node (mapv second es) y))
             (sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type has-attribute?)
@@ -2837,8 +2989,8 @@
     (native-call nm (into [xa (list 'ai (list 'i n))] extra) rt)))
 
 ;; LLS21 (a): gcc's __atomic_* builtins (the lowering of LLVM IR's atomics writes them, doc/llvm/LOWER.md §7) and the older __sync_*,
-;; lowered to plain loads and stores: ci runs one thread, so every memory order is sequential consistency (a no-op beyond it)
-;; and a read-modify-write is not interrupted. The object is an integer, a pointer or a _Bool (a wider one is refused).
+;; lowered to the atomic nodes (atomic-place?'s comment) with their memory orders; ci runs one thread, so there each is a plain
+;; access that nothing interrupts. The object is an integer, a pointer or a _Bool (a wider one is refused).
 
 (defn atomic-name
   "The operation of a builtin's name, or nil: [op generic?], op one of :load :store :xchg :cas :tas :clear :fence,
@@ -2868,13 +3020,23 @@
         (= s "lock_release") [:release false]
         (= s "synchronize") [:fence false]))))
 
+(defn- atomic-order
+  "The memory order an argument names, of those the operation takes (ok); one not constant or not taken is seq_cst, as gcc's."
+  [a ok]
+  (let [v (when a (:v (res-of a)))
+        o (when (integer? v) (get ["relaxed" "consume" "acquire" "release" "acq_rel" "seq_cst"] (bit-and (long v) 0x7fff)))] ; the hint bits are HLE's
+    (if (contains? ok o) o "seq_cst")))
+
 (defn- atomic-call
   "A call of an __atomic_* or __sync_* builtin: its nodes, the value it returns of the checker's result type."
   [^String nm args r]
   (let [[op generic?] (atomic-name nm)
         p0 (first args)
-        pt (if (= :fence op)
-             chk/t-int
+        pt (cond
+             (= :fence op) chk/t-int
+             ;; the byte at the address, whatever it points to (extend.texi; stdatomic.h's atomic_flag is a structure)
+             (#{:tas :clear} op) {:k :uchar}
+             :else
              (let [t (chk/decay (unq (:t (res-of p0))))]
                (if (ptr? t) (under (:to t)) (refuse :builder nm " of a non-pointer"))))
         ;; CS299 (b) (the Mac VM's report 269): the generic forms (__atomic_load, store, exchange, compare_exchange) move and
@@ -2897,7 +3059,14 @@
                        {:mode :mem :a (list 'il s) :t pt}))
         orders (fn [as] (doseq [a as] (add! (effect (ex a)))))
         val (fn [a] (conv (ex a) pt))
-        out (fn [pl] (place-load pl))
+        out (fn [pl] (place-load pl)) ; an operand of the generic forms, no atomic object
+        sync? (str/starts-with? nm "__sync_")
+        ord (fn [a ok] (if sync? "sync" (atomic-order a ok))) ; __sync_'s: a full barrier besides
+        rd #{"relaxed" "consume" "acquire"} wr #{"relaxed" "release"} any (into rd ["release" "acq_rel"])
+        ld (fn [pl o] {:k :i :t pt :n (atomic-ld pt (:a pl) o)})
+        st (fn [pl v o] {:k :i :t pt :n (atomic-st pt (:a pl) (:n v) o)})
+        rmw1 (fn [o pl v ord] {:k :i :t pt :n (atomic-norm pt (list 'armw o (atomic-ty pt) (:a pl) (:n v) ord))})
+        cas (fn [pl e d weak s f] {:k :i :t pt :n (atomic-norm pt (list 'acas (atomic-ty pt) (:a pl) (:n e) (:n d) weak s f))})
         save (fn [x] (let [s (temp-i)] (add! (list 'ei (list 'is s (:n x)))) {:k :i :t pt :n (list 'il s)}))
         fin (fn [x] (seq-node @pre x))
         void (fn [] {:k :v :t chk/t-void :n (list 'ei (list 'seq (vec @pre) '(i 0)))})
@@ -2907,71 +3076,72 @@
                 "or" (arith 'bit-or old v pt) "xor" (arith 'bit-xor old v pt)
                 "nand" (arith 'bit-xor (arith 'bit-and old v pt) {:k :i :t pt :n '(i -1)} pt)))]
     (case op
-      :fence (do (orders args) (void))
+      :fence (do (orders args)
+                 (add! (list 'fence (if (= nm "__atomic_signal_fence") "signal" (ord (first args) any))))
+                 (void))
       :load (if generic?
-              (let [pl (addr p0) rp (addr (second args))]
+              (let [pl (addr p0) rp (addr (second args)) o (ord (nth args 2 nil) rd)]
                 (orders (drop 2 args))
-                (add! (effect (place-store rp (out pl))))
+                (add! (effect (place-store rp (ld pl o))))
                 (void))
-              (let [pl (addr p0)] (orders (rest args)) (fin (save (out pl)))))
+              (let [pl (addr p0)] (orders (rest args)) (fin (save (ld pl (ord (second args) rd))))))
       :store (if generic?
                (let [pl (addr p0) vp (addr (second args))]
                  (orders (drop 2 args))
-                 (add! (effect (place-store pl (out vp))))
+                 (add! (effect (st pl (out vp) (ord (nth args 2 nil) wr))))
                  (void))
                (let [pl (addr p0) v (save (val (second args)))]
                  (orders (drop 2 args))
-                 (add! (effect (place-store pl v)))
+                 (add! (effect (st pl v (ord (nth args 2 nil) wr))))
                  (void)))
       :xchg
       (if generic?
-        (let [pl (addr p0) vp (addr (second args)) rp (addr (nth args 2))
-              old (save (out pl))]
+        (let [pl (addr p0) vp (addr (second args)) rp (addr (nth args 2))]
           (orders (drop 3 args))
-          (add! (effect (place-store pl (out vp))))
-          (add! (effect (place-store rp old)))
+          (add! (effect (place-store rp (rmw1 "xchg" pl (out vp) (ord (nth args 3 nil) any)))))
           (void))
-        (let [pl (addr p0) v (save (val (second args)))
-              old (save (out pl))]
+        (let [pl (addr p0) v (save (val (second args)))]
           (orders (drop 2 args))
-          (add! (effect (place-store pl v)))
-          (fin old)))
+          ;; __sync_lock_test_and_set is an acquire barrier alone (extend.texi)
+          (fin (save (rmw1 "xchg" pl v (if sync? "acquire" (ord (nth args 2 nil) any)))))))
       :cas
       (let [pl (addr p0) ep (addr (second args))
             d (save (if generic? (out (addr (nth args 2))) (val (nth args 2))))
-            cur (save (out pl)) exp (save (out ep))]
-        (orders (drop 3 args))
+            exp (save (out ep))
+            _ (orders (drop 3 args))
+            wk (:v (res-of (nth args 3)))
+            cur (save (cas pl exp d (if (and (integer? wk) (not (zero? (long wk)))) 1 0)
+                           (atomic-order (nth args 4 nil) any) (atomic-order (nth args 5 nil) rd)))]
         {:k :i :t chk/t-bool
          :n (list 'seq (vec @pre)
                   (list 'if (list 'cmp "eq" (ity pt) (:n cur) (:n exp))
-                        (list 'seq [(effect (place-store pl d))] '(i 1))
+                        '(i 1)
                         (list 'seq [(effect (place-store ep cur))] '(i 0))))})
       (:sync-bool :sync-val)
       (let [pl (addr p0) e (save (val (second args))) d (save (val (nth args 2)))
-            cur (save (out pl))
+            cur (save (cas pl e d 0 "sync" "sync"))
             hit (list 'cmp "eq" (ity pt) (:n cur) (:n e))]
-        (add! (list 'ei (list 'if hit (list 'seq [(effect (place-store pl d))] '(i 0)) '(i 0))))
         (if (= op :sync-bool)
           {:k :i :t chk/t-bool :n (list 'seq (vec @pre) hit)}
           (fin cur)))
-      :tas (let [pl (addr p0) old (save (out pl))]
-             (orders (rest args))
-             (add! (effect (place-store pl {:k :i :t pt :n '(i 1)})))
+      :tas (let [pl (addr p0)
+                 _ (orders (rest args))
+                 old (save (rmw1 "xchg" pl {:n '(i 1)} (ord (second args) any)))]
              {:k :i :t chk/t-bool :n (list 'seq (vec @pre) (list 'cmp "ne" (ity pt) (:n old) '(i 0)))})
       (:clear :release)
       (let [pl (addr p0)]
         (orders (rest args))
-        (add! (effect (place-store pl {:k :i :t pt :n '(i 0)})))
+        (add! (effect (st pl {:n '(i 0)} (if sync? "release" (ord (second args) wr))))) ; __sync_lock_release: a release barrier
         (void))
       (let [[fam o] op
-            pl (addr p0) v (save (val (second args)))
-            old (save (out pl))
-            nv (save (if bool?
-                       (conv (rmw o (conv old chk/t-int) (conv v chk/t-int)) pt)
-                       (conv (rmw o old v) pt)))]
+            pl (addr p0) v (save (val (second args)))]
         (orders (drop 2 args))
-        (add! (effect (place-store pl nv)))
-        (fin (if (= fam :fetch) old nv))))))
+        ;; a _Bool's or a _BitInt's operation is no operation of its bytes: the exchange tried until it holds
+        (if (not= (ity pt) (atomic-ty pt))
+          (fin (atomic-update pl (fn [old] (conv (if bool? (rmw o (conv old chk/t-int) (conv v chk/t-int)) (rmw o old v)) pt))
+                              nil (if (= fam :fetch) :old :new)))
+          (let [old (save (rmw1 o pl v (ord (nth args 2 nil) any)))]
+            (fin (if (= fam :fetch) old (save (conv (rmw o old v) pt))))))))))
 
 (declare builtin-calls const-free? unit-names effects?)
 
@@ -3144,7 +3314,7 @@
   [t a x mm]
   (let [pl (if (:bits mm)
              (member-place {:mode :mem :a a} mm t)
-             {:mode :mem :a a :t t})]
+             {:mode :mem :a a :t (if (contains? (or (:q t) #{}) :atomic) (unq t) t)})] ; an initialization is no atomic access
     [(effect (place-store pl (let [v (ex x) v (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)]
                                ;; 814's second review, L2: a bit-field's static initializer saturated to its width
                                (binding [*fix-bits* (:bits mm)] (conv v (:t pl))))))]))
@@ -3999,15 +4169,15 @@
               (if (some decl-cleanup ds)
                 (list 'do (in-regions ds local-decl
                                       #(let [cn (if (= c '_) 'nil (truth (ex c)))
-                                             sn (if (= step '_) 'nil (effect (ex step)))]
+                                             sn (if (= step '_) 'nil (for-effect step))]
                                          [(list 'loop cn sn (loop-body body) 0)])))
                 (let [
                   pre (cond
                         (empty? init) []
-                        (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (effect (ex (first init))))]
+                        (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (for-effect (first init)))]
                         :else (:pre (let [x (stmt* (list 'let init))] {:pre (second x)})))
                   cn (if (= c '_) 'nil (truth (ex c)))
-                  sn (if (= step '_) 'nil (effect (ex step)))]
+                  sn (if (= step '_) 'nil (for-effect step))]
               (list 'do (conj (vec pre) (list 'loop cn sn (loop-body body) 0))))))
         switch (let [[e & body] args
                      x (ex e)
@@ -4078,15 +4248,15 @@
         c/effect (list 'x (first args))
         c/stmt-value (let [[sl k t e] args
                            x (conv (ex e) t)]
-                       (list 'x (case k :m (list 'ei (list 'is sl (if (empty? *cleanups*) (:n x) (held-copy x t)))) ; before a handler changes it
+                       (list 'x (case k :m (list 'ei (list 'is sl (if (and (empty? *cleanups*) (not (unread-volatile e))) (:n x) (held-copy x t)))) ; before a handler changes it
                                         :f (list 'ef (list 'fs sl (:n x))) :w (list 'ew (list 'wst (wty t) sl (:n x))) (list 'ei (list 'is sl (:n x))))))
         (cond
           (decl-head? s) (list 'do (local-decl s))
           (builtin-return? s) (builtin-return (second s))
           (unread? s) '(do [])
-          :else (list 'x (effect (ex s))))))
+          :else (list 'x (for-effect s)))))
     (unread? s) '(do [])
-    :else (list 'x (effect (ex s)))))
+    :else (list 'x (for-effect s))))
 
 (defn- calls-setjmp?
   "Whether forms call setjmp anywhere (the function's body is then an SjBody)."
