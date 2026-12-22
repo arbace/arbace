@@ -339,11 +339,17 @@
                 :else (gap :directive "a directive out of its place")))))
     fs))
 
+(declare ^:dynamic *in-macro* mtext)
 (defn text-form
   "The node as its source text, or a refusal; `semi`: a statement's or a declaration's text, the ; after it
-  included. A node from a macro expansion is its extent's text, the invocations as written."
+  included. A node from a macro expansion is its extent's text, the invocations as written; an expression inside one whose
+  own forms are converted (after-tag 231: `b.A::v` in `E(b.A::v())`) is its tokens, the expansion's, as outside a macro: the
+  invocation's text is the outermost form's :cpp/macro."
   ([n why] (text-form n why false))
   ([n why semi]
+   (if-let [t (when (and *in-macro* (not semi) (macro-node? n)) (mtext n))]
+     (do (when *texts* (swap! *texts* update (keyword why) (fnil inc 0)))
+         (list 'cpp/text (utf8 (close-split t))))
    (if-let [[b e] (if (macro-node? n) (macro-extent n) (rng n))]
      (let [s ^String *src*
            ;; a body's } ends the text; after a macro that writes one, the ; written with it
@@ -369,7 +375,7 @@
          (if (and semi (macro-node? n)) ; a statement or declaration: the printer can put a #line before it
            (note-end! (vary-meta f assoc :cpp/line (logical-line s b)) e)
            f)))
-     (gap (keyword why) (str "no form for " why ", and its text is not plain")))))
+     (gap (keyword why) (str "no form for " why ", and its text is not plain"))))))
 
 
 (defn- whole-macro?
@@ -620,6 +626,15 @@
     (or (when (and (< i j) (tk j) (not-any? tok-mac? (range i (inc j))) (<= (tok-off i) (tok-off j)))
           (let [t (str/trim (text-at (tok-off i) (tok-off j)))] (when-not (re-find #"[\n#]|/[/*]" t) t)))
         (join-toks (map tk (range i j))))))
+
+(defn- mtext
+  "After-tag 231: a node's text; for one a macro wrote (a name in a macro's argument, `E(q::g)`), its tokens as the parser has them, the
+  expansion's, so that its qualifier and template arguments are read as outside a macro; else nil."
+  ^String [n]
+  (or (ntext n)
+      (when (and (:native? *toks*) (macro-node? n))
+        (let [b (:_b n) e (:_e n)]
+          (when (and b e (<= (long b) (long e)) (tk e)) (join-toks (map tk (range (long b) (inc (long e))))))))))
 
 (defn- directive-within?
   "True when a directive stands between the tokens `i` and `j` of the main file: between two neighbours only space, comments and directives
@@ -879,9 +894,9 @@
   [ns] (remove #(= (kind (strip %)) "CXXDefaultArgExpr") ns))
 
 (defn- ref-name
-  "A name expression: its written text read as a name, else the declaration's name."
+  "A name expression: its written text read as a name (in a macro, its tokens: mtext), else the declaration's name."
   [n]
-  (let [t (ntext n)]
+  (let [t (mtext n)]
     (or (when t (name-of t))
         ;; queue 872: a qualifier or arguments that do not read (`decltype(s)::v`) are not dropped
         (when (and t (or (str/includes? t "::") (and (str/includes? t "<") (not (str/includes? t "operator"))))) (gap :qualified-name t))
@@ -1209,7 +1224,7 @@
             (cond
               (and (= (kind sb) "CXXThisExpr") (implicit? sb)) (ref-name n)
               (not (re-matches #"[A-Za-z_$][A-Za-z0-9_$]*" nm)) (gap :member nm)
-              (let [t (ntext n)] (and t (not (re-find (re-pattern (str "(\\.|->)\\s*" nm "\\s*$")) t)))) (gap :member "a qualified member")
+              (let [t (mtext n)] (and t (not (re-find (re-pattern (str "(\\.|->)\\s*" nm "\\s*$")) t)))) (gap :member "a qualified member")
               (and arrow (= (kind sb) "CXXOperatorCallExpr") (= (operator-of sb) "->"))
               (mk '-> (ex (second (kids sb))) (ident nm))
               arrow (mk '-> (ex base) (ident nm))
@@ -1220,7 +1235,7 @@
               (not (re-matches #"[A-Za-z_$][A-Za-z0-9_$]*" (str nm))) (gap :member (str nm))
               (nil? base) (ref-name n)
               (and (implicit? (strip base)) (= (kind (strip base)) "CXXThisExpr")) (ref-name n)
-              (let [t (ntext n)] (and t (not (re-find (re-pattern (str "(\\.|->)\\s*" nm "\\s*$")) t)))) (gap :member "a qualified member")
+              (let [t (mtext n)] (and t (not (re-find (re-pattern (str "(\\.|->)\\s*" nm "\\s*$")) t)))) (gap :member "a qualified member")
               (:isArrow n) (mk '-> (ex base) (ident nm))
               :else (mk (symbol (str ".-" nm)) (ex base))))
           ("CallExpr" "CXXMemberCallExpr")

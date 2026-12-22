@@ -1,0 +1,58 @@
+;; after-tag 231 (doc/cpp/SPEC.md §3.4): a form with a macro's spelling is the macro's expansion. Each program of
+;; test/cpp/selftest/macro-expanded/*.cpp and test/cpp/selftest/forms/*.cpp is read by the native reader; its forms less every macro spelling
+;; (:cpp/macro, (cpp/macro "text" value) as its value) are printed, and the print's tokens must be those the native parser read, macros
+;; expanded, in order: the print with the spellings writes them back, so neither level 1, nor the text, nor a compiler sees a form that says
+;; another program (`E(q::g)` read as `g`). Directive lines are no tokens; `>>` is two `>`. Read with the Clojure reader.
+(ns cpp-selftest-macro-expanded (:require [arbace.repr.cpp :as rc] [arbace.repr.cpp.native :as native] [arbace.repr.cpp.parse :as ps]
+                                           [arbace.repr.cpp.types :as ty] [arbace.string :as str]))
+
+(defn strip
+  "The form less its macro spellings: :cpp/macro and :cpp/line out of every metadata map, (cpp/macro \"text\" value ...) its value."
+  [x]
+  (if (and (seq? x) (= 'cpp/macro (first x)))
+    (strip (nth x 2))
+    (let [y (cond (seq? x) (apply list (map strip x))
+                  (vector? x) (mapv strip x)
+                  (map? x) (into {} (map (fn [[k v]] [(strip k) (strip v)])) x)
+                  :else x)
+          mm (when (instance? arbace.lang.IObj x) (meta x))]
+      (if-let [mm (not-empty (into {} (map (fn [[k v]] [k (strip v)])) (dissoc mm :cpp/macro :cpp/line)))] (with-meta y mm) y))))
+
+(defn spelled
+  "Tokens with the spellings the printer chooses for them as forms-loss.ae allows them: `class` in a template header is `typename`, `__inline` and
+  `__inline__` are `inline`."
+  [ts]
+  (vec (map-indexed (fn [i t] (cond (and (= t "class") (pos? i) (#{"<" ","} (ts (dec i)))) "typename" (#{"__inline" "__inline__"} t) "inline" :else t)) ts)))
+
+(defn toks "A C++ text's tokens, a directive's lines none." [^String s]
+  (spelled (mapv second (ty/tokens (str/join "\n" (remove #(re-find #"^\s*#" %) (str/split-lines s)))))))
+
+(defn expanded "The tokens the native parser read from `f`, macros expanded." [^String f nm std]
+  (let [u (binding [native/*spellings* true] (native/parse-file f nm std []))
+        ^objects ts (:toks u)]
+    (spelled (vec (mapcat (fn [t] (map second (ty/tokens (ps/token-s t)))) (take (dec (alength ts)) ts))))))
+
+(defn differs [a b]
+  (let [i (loop [i 0] (if (and (< i (count a)) (< i (count b)) (= (a i) (b i))) (recur (inc i)) i))]
+    (when-not (= i (count a) (count b))
+      (let [at (fn [v] (str/join " " (subvec v (max 0 (- i 6)) (min (count v) (+ i 10)))))] (str "expanded: " (at a) " | form: " (at b))))))
+
+(let [bad (atom 0)
+      check (fn [ok nm msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") nm (or msg "")) (flush))]
+  (doseq [f (sort *command-line-args*)]
+    (let [src (slurp f) nm (.getName (java.io.File. ^String f))
+          std (or (second (re-find #"(?m)^// std: (\S+)" src)) "gnu++20")
+          msg (try (let [r (rc/read-cpp-native f nm std [])]
+                     (if (:refused r)
+                       (str "refused: " (:message r))
+                       (differs (expanded f nm std) (toks (rc/print-cpp (:file-form r) (mapv strip (:forms r)))))))
+                   (catch Throwable x (str "crash: " x)))]
+      (check (nil? msg) nm msg)))
+  ;; the judge itself: a lost qualifier, template argument list or spelling left in place is a difference
+  (check (some? (differs (toks "x = q::g;") (toks "x = g;"))) "control" "a lost qualifier is seen")
+  (check (some? (differs (toks "x = y<int>();") (toks "x = y();"))) "control" "lost template arguments are seen")
+  (check (= '(!= q/g 1) (strip (with-meta (list '!= 'q/g (list 'cpp/macro "ONE" 1)) {:cpp/macro "E(q::g) != ONE"}))) "control" "the spellings are stripped")
+  (check (nil? (meta (strip (with-meta (list '!= 'q/g 1) {:cpp/macro "E(q::g) != 1" :cpp/line 3})))) "control" "and their lines")
+  (println "macro-expanded:" (count *command-line-args*) "programs," @bad "failing")
+  (shutdown-agents)
+  (System/exit (if (zero? @bad) 0 1)))

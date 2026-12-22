@@ -791,7 +791,11 @@ CS70 (a)). Additions: the comment forms of C++ (`//` and `/* */` and doc comment
 raw strings' text; `export`/`module`/`import` lines as items; the items of a class body are items of their own (a member
 function's text is its item's); alternative tokens (N7) as `:c/ops`. Sub-item layers (per token) are not v1. A macro invocation that stands for declarations, statements or an expression is the form of what it expands to,
 with the invocation as written in the metadata, `^{:cpp/macro "ASSERT (x);" :cpp/line 12}` (`:cpp/line`: the line it stood at,
-for `__LINE__`): the printer writes the text; the nodes of one invocation after the first carry `:cpp/macro ""`. A value that cannot carry metadata (a number, `nullptr`
+for `__LINE__`): the printer writes the text; the nodes of one invocation after the first carry `:cpp/macro ""`. The form is the expansion's
+whole: a name in it is read from the parser's tokens of the expansion, its qualifier and template arguments with it, as outside a macro
+(`E(q::g)` is `q/g`, `E(y<int>())` `((<> y int))`; after-tag 231: they were `g` and `(y)`, which the print, writing the invocation, hid), and
+an expression in it that has no form is the text of those tokens (`(cpp/text "b.A::v")` in `E(b.A::v())`), never the invocation's; the
+check: test/cpp/selftest/macro-expanded.sh, the forms less their spellings print the tokens the parser read. A value that cannot carry metadata (a number, `nullptr`
 as `nil`, a boolean: `INT_MAX`, `NULL`, `SIGSEGV`) is wrapped, `(cpp/macro "INT_MAX" 2147483647)`: the printer writes the text (an operand of
 precedence 0), the forms keep the value (CP73 (c)); the wrapper is only for expressions. `:cpp/line` is on every
 macro form of a statement or a declaration and on an expression whose expansion depends on the place (a token spelled in the oracle's scratch
