@@ -87,6 +87,9 @@ the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
 - `bin/lib/jsi/go-overlay/crypto/x509/parser.go` (JSS100 (a), the user 2026-12-13): `src/crypto/x509/parser.go`, Copyright The Go
   Authors, kept as Go text with its notice and patched (an IPv4-mapped IPv6 iPAddress SAN, and one of another length than 4 or 16,
   load as BoringSSL loads them; matching unchanged), given to the Bun driver's own go builds the same way; `parser.go.base.sha256`.
+- `bin/lib/jsi/go-overlay/crypto/rsa/fips.go` (queue 695, DECISION 695-5 (a), not ruled): `src/crypto/rsa/fips.go`, Copyright 2024
+  The Go Authors, kept as Go text with its notice and patched (SignPSS's SaltLength -23063 signs with an empty salt), given to the
+  Bun driver's own go builds the same way; `fips.go.base.sha256`.
 - `go/arbace/pytls.ae` and `go/arbace/pytls/` (the TLS stack under pyi's `_ssl`): Go's `src/crypto/tls` with its in-GOROOT
   dependencies (`src/vendor/golang.org/x/crypto`'s cryptobyte, chacha20poly1305, chacha20, internal/poly1305 and internal/alias;
   `src/crypto/internal/fips140/tls12` and `tls13`; `src/crypto/tls/internal/fips140tls`), patched (doc/python/pytls-vendor.md,
