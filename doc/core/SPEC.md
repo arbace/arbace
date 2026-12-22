@@ -25800,7 +25800,7 @@ no fallback inside a unit (MC-7 (a)), but Python's, whose module refused is pyi'
 watches go to the loop, counted. **JavaScript** had no target when this was written (mc-js-1222, then being built on main's host):
 its side stayed the core run's, its lowered unit on corejs's evaluator over jsi's machine, said so in the output. That target
 landed (`arbace.kernel.managedc.js`, §32.40), and mc-bound-js-1222 joins JavaScript's side by the same entry (CR8-C1 (a)), its
-functions counted as the others' (§36.28). **C** stays the core run's flat unit on CR3's evaluator (the flat
+functions counted as the others' (§36.31). **C** stays the core run's flat unit on CR3's evaluator (the flat
 compiler, §12.5, is not this slice's).
 
 **The build.** `bin/core-kernel bound-build --compiled`: the core run's build first (`--ensure`), then for each program each
@@ -25865,7 +25865,7 @@ Main's review of the design (2026-12-22): build each as recommended; they stand 
 - (a) Left whole to its evaluator, named by the build and in the run's facts, and the judge fails the row unless the record says so.
 - (b) The build fails.
 - *Recommended: (a)*: the other sides still run compiled and are judged; (b) hides what they would show. JavaScript's side was
-  left so until its target (mc-js-1222) landed. Status (mc-bound-js-1222, §36.28): it has joined by CR8-C1 (a), compiled in
+  left so until its target (mc-js-1222) landed. Status (mc-bound-js-1222, §36.31): it has joined by CR8-C1 (a), compiled in
   `trio` and `quartet`, and (a) holds for it too: a JavaScript side `managedc.js` refuses is left to corejs's evaluator, named and
   counted `count js 0 0 ELSEWHERE refused` (the control `refuse-side`, which refuses JavaScript's sides beside Scheme's).
 
@@ -25988,7 +25988,7 @@ no new program, nothing the expectations judge changes. (b) A program of its own
   counted 0 elsewhere: ELSEWHERE now follows what pyi attached, the control `aot-loop` (PYI_AOT_LOOP=1: `py 0 of 75 compiled, 1
   elsewhere`). The nit: a refused side must be elsewhere at least once, the control `refused-nowhere`. Run: `bound-sample duo trio
   quartet compiled` 17:03:47 to 17:08:21 UTC rc 0, then `compiled` again with the last control 17:08:32 to 17:09:05, rc 0.
-- **Not built**: JavaScript's side compiled (mc-js-1222; built since by mc-bound-js-1222, §36.28); C's flat unit compiled (§12.5's
+- **Not built**: JavaScript's side compiled (mc-js-1222; built since by mc-bound-js-1222, §36.31); C's flat unit compiled (§12.5's
   compiler) in the program; amd64, not run.
 
 ### 36.25 Haskell, the fifth managed world (cr8-hs-1222): the design
@@ -26200,7 +26200,7 @@ beside it, compared by the check. (b) Dumped at check time: a host toolchain in 
   refused by name); a Haskell function that takes or gives a `f64`, a string or a handle as C's export (§36.2's exports to C take
   integers and booleans); a cycle across worlds through a weak pointer's key collected (CR8-H6).
 
-### 36.28 JavaScript's side compiled (mc-bound-js-1222)
+### 36.31 JavaScript's side compiled (mc-bound-js-1222)
 
 §36.22 left JavaScript's sides of `trio` and `quartet` on corejs's evaluator, since managed-compile had no JavaScript target; it
 has one now (`arbace.kernel.managedc.js`, §32.40, the functions of a unit as Go functions over jsi's frame, registered under jsi's
@@ -26240,7 +26240,7 @@ several results as an Array, and handles inside lists, options and records (OCam
 list, one kept and dead after). The three accessors those rows hand the lift are functions of the unit never entered (the lift
 reads no accessor, CR8-T8), which the count shows function by function.
 
-### 36.29 Decisions (CR8-J16 to CR8-J19), not ruled: what is built carries the recommended option
+### 36.32 Decisions (CR8-J16 to CR8-J19), not ruled: what is built carries the recommended option
 
 **DECISION CR8-J16: when a compiled JavaScript side is registered.**
 - (a) By the package's `Attach`, called by the mode compiled where corejs's `Register` would be: the evaluators' runs and jsi's
@@ -26269,7 +26269,7 @@ reads no accessor, CR8-T8), which the count shows function by function.
 - (b) A new JavaScript fault of the boundary's own.
 - *Recommended: (a).*
 
-### 36.30 As built (2026-12-22, arm64, stage 0)
+### 36.33 As built (2026-12-22, arm64, stage 0)
 
 - **The verb** compiles trio's JavaScript side whole, 132 functions (none left), and quartet's, 27; `bound-build --compiled` with
   them, the core build kept: 1 min 44 s at load about 15 (21:12:06 to 21:13:50 UTC, the queue's wait included).
