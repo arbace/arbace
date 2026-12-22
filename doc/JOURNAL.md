@@ -603,3 +603,14 @@ the review's two modules as rows and three new mutants. A cycle of calls across 
 
 wasm-flat-1222 landed (c98ad8b24) with core-kernel-help-test failing: the new verb wasm-flat was missing from bin/core-kernel's no-verb
 message. The test had been run before the landing and its result not read. Fixed here; the landing script now runs it and refuses.
+
+## 2026-12-22 11:19 UTC: clj-emit-1222 lands
+
+clj-emit-1222 (2c440e0eb, doc/core/SPEC.md §33): a Clojure unit lowered to the core is written out again as c2j's Java forms
+(arbace.kernel.cljemit; `bin/core-kernel clojure-emit`, --forms and --program), judged form by form against c2j's own over 35 namespaces.
+The non-author review (item 487) found an unbound local in a protocol call's fallback branch, calls to a compiled interface's methods
+without c2j's isDyn guard, and that the judge could not see the second, its reference being compiled outside a build's context. The judge
+was repaired first (the build's classes and events; five pairs of different meaning it took as equal are controls now), then the
+emitter: 1,999 of 2,000 forms equal, one refused by name (cr9.sample's sorted set), none different (1,990 of 1,991 by the old judge). Link
+sites of functions deeper than a definition's root (F3) follow on clj-build-1222. CLJE-1 to 9 are built as recommended, not ruled. Nothing
+calls the emitter by default.
