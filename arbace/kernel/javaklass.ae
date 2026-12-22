@@ -22,7 +22,8 @@
   What decides something outside the declarations is asked of a resolver, a map of functions:
     :klass (fn [INTERNAL-NAME]) the Klass of a crop class made before, or nil;
     :class (fn [DESC]) the Class of a descriptor that is no class of this compilation, throwing when there is none;
-    :sig   (fn [DESC]) the same for a member's type, or [:pending INTERNAL-NAME] of a class a later form defines."
+    :sig   (fn [DESC]) the same for a member's type, or [:pending INTERNAL-NAME] of a class a later form defines;
+    :apply (fn [CLOSURE & ARGS]) what a lambda's class calls with its object's closure."
   (:require [arbace.string :as str])
   (:import (arbace.lang Compiler$CF$Klass Compiler$CF$Meth Compiler$CF$Node Compiler$CF$Local Compiler$CF$VarInvoke
                         Compiler$CF$Rt Compiler$CF$Host)
@@ -104,7 +105,7 @@
 
 (defn install-body!
   "Meth mt's frame for values of types ds (the receiver's first unless static) and its body a call of a new var's function
-  with them: the var, bound by bind-region!."
+  with them: the var, for its region's function."
   [^Compiler$CF$Meth mt static? ds]
   (let [[slots r p] (slots-of 0 ds)
         v (arbace.lang.Var/create)
@@ -116,9 +117,6 @@
     (set! (.-np mt) (int p))
     (set! (.-body mt) (Compiler$CF$VarInvoke. v (locals ds slots)))
     v))
-
-(defn bind-region! "Var v's function region f's, (fn [^objects args] value)." [^arbace.lang.Var v f]
-  (.bindRoot v (fn [& xs] (f (object-array xs)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; one compilation's classes: {:ks {INTERNAL-NAME Klass} :resolve RESOLVER}
@@ -366,10 +364,10 @@
         (let [key (str (:name m) (:desc m)) ctor (= "<init>" (:name m))
               f (or (get regions [(:name d) key]) (fail "core: no region for " (:name d) "." key))
               ^Compiler$CF$Meth mt (if ctor (.get (.-ctors k) (:desc m)) (.get (.-methods k) key))]
-          (bind-region! (install-body! mt (and (not ctor) (has? (:flags m) STATIC)) (frame-types d m)) f)))
+          (.bindRoot ^arbace.lang.Var (install-body! mt (and (not ctor) (has? (:flags m) STATIC)) (frame-types d m)) f)))
       (when-let [f (get regions [(:name d) "<clinit>()V"])]
         (let [v (arbace.lang.Var/create)]
-          (bind-region! v f)
+          (.bindRoot v f)
           (set! (.-clinit k) (Compiler$CF$VarInvoke. v (make-array Compiler$CF$Node 0))))))
     (doseq [d sorted] (publish! cx (of d) d))
     (doseq [d sorted :let [k (of d)]]
@@ -383,10 +381,6 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; lambdas' classes, each made at its site's first run (as the JVM links an invokedynamic)
-
-(def ^:private dispatch-var
-  "The var whose root each lambda class's method calls: the closure (its object's field 0), then the arguments."
-  (doto (arbace.lang.Var/create) (.bindRoot (fn [clo & args] (apply clo args)))))
 
 (def ^:private serial-lambdas
   "jdk.internal.jrt.SerialLambdas when the world has it (JCS169), else nil."
@@ -432,10 +426,11 @@
     (let [cs (if serial cts ["Ljava/lang/Object;"])
           ds (concat cs (:params l))
           [slots r p] (slots-of 0 ds)
-          v (if serial
-              (doto (arbace.lang.Var/create)
-                (bind-region! (or (get regions [(:host l) (:region serial)]) (fail "core: no region for " (:name l)))))
-              dispatch-var)]
+          ;; the var's function: the region, or the closure (its object's field 0) applied to the arguments
+          v (doto (arbace.lang.Var/create)
+              (.bindRoot (if serial
+                           (or (get regions [(:host l) (:region serial)]) (fail "core: no region for " (:name l)))
+                           (:apply (:resolve cx)))))]
       (set! (.-ret mt) (char (tc (:ret l))))
       (set! (.-ptypes mt) (chars-of (:params l)))
       (set! (.-cslots mt) (int-array (take (count cs) slots)))

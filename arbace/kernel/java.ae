@@ -4,8 +4,10 @@
   arbace.classes.interp turns into its CF nodes, lowered into the managed dialect (§18), the control dialect (§19) and
   CR9b's additions, and run by the evaluator over jrt's machine (arbace.kernel.corejrt's Java unit, load-java-unit).
 
-  CR9b-1 (a), the eval level first: the classes are still interp's (define!, make-klass, vtable!, the host's Dyn); a
-  method's body, a constructor's, a class's <clinit>, a lambda's and the derived bodies (bridges, a record's members, an
+  CR9b-1 (b), the eval level: the classes are the core's own (§24.22), made by arbace.kernel.javaklass from the
+  declarations the nest's unit carries (:classes, :lambdas), over the host's Klass and Dyn; interp's (define!, make-klass,
+  vtable!) are the oracle, taken with ARBACE_CORE_KLASS=interp and for a compilation holding a kind not made, counted
+  ([:klass KIND], [:interp NAME]). A method's body, a constructor's, a class's <clinit>, a lambda's and the derived bodies (bridges, a record's members, an
   enum's values, valueOf and $values) are lowered here, each a region of its class's unit (CR9b-2 (a): one `unit.java` a
   nest, its regions its methods), judged (printed, read back, printed again, the control checker), loaded by corejrt; the
   interpreter's Meth then runs a CF$VarInvoke of the region's function, its arguments the frame's parameters. install!
@@ -30,13 +32,13 @@
     special call (CR9b-16), of a class of the world obj.new {:member \"C/<init>\"};
   - switch scf.switch on an i32, a string's and an enum's by the label's index composed of equals calls, a pattern's by a
     chain of obj.is and the guards (CR9b-9 (a)); java-str a StringBuilder's appends (CR9b-11 (a), CR9b-19);
-  - a lambda or a method reference obj.closure {:iface} (CR9b-12 (a)), its class interp's lambda class, its method
-    calling the closure;
+  - a lambda or a method reference obj.closure {:iface} (CR9b-12 (a)), :lambda its class's name, the class made at the site's
+    first run, its method calling the closure;
   - Arbace's Clojure in a Java form's body (A10, §24.21): a Clojure var's value unit.global-get :dynamic, its call
     core.call-indirect of it, a Clojure constant core.const of its printed text (CR9b-50 (a)), a Clojure fn passed for a
     functional interface interp's FiAdapter: obj.is, then the host's adaptFn for an IFn, else obj.cast (CR9b-49 (a)).
   A kind not lowered is refused by name (core-refused: KIND), a recorded class, never a skip (CR9b-13 (a)); a serializable
-  lambda or method reference is interp's (its class's fields the captured values, its body a region of the unit taking
+  lambda or method reference is an obj.new of its class (the class's fields the captured values, its body a region of the unit taking
   them: CR9b-24 (b), queue 738), so that it serializes."
   (:require [arbace.kernel :as k]
             [arbace.kernel.corejrt :as cj]
@@ -986,11 +988,11 @@
 (defonce ^:private lambda-klasses (atom {}))
 (defonce ^:private lambda-ids (atom 0))
 
-(def ^:private dispatch-var
-  "The var whose root each lambda class's method calls: the closure (its object's field 0), then the SAM's arguments."
-  (let [v (arbace.lang.Var/create)]
-    (.bindRoot v (fn [clo & args] (apply clo args)))
-    v))
+(defn- apply-closure "What each lambda class's method calls: the closure (its object's field 0), then the SAM's arguments."
+  [clo & args] (apply clo args))
+
+(def ^:private dispatch-var "The var of apply-closure, for interp's lambda classes."
+  (doto (arbace.lang.Var/create) (.bindRoot apply-closure)))
 
 (defn- tc [d] (interp/tc d))
 
@@ -1685,6 +1687,12 @@
       (throw (ex-info (str "core: the unit of " nest " judged: " p) {})))
     t))
 
+(defn- entry-fn
+  "What a Meth's body calls for a region's function f ((fn [^objects args] value)): made here (as apply-closure), so that
+  its frame is arbace.kernel.java's, which jrt drops between two Java frames (coreNamespaces, CR9b-45)."
+  [f]
+  (fn [& xs] (f (object-array xs))))
+
 (defn- load-unit [t w] ((or @twin-load-java cj/load-java-unit) *root* t w))
 
 (defn- load-entries!
@@ -1695,7 +1703,7 @@
     (write-unit! (swap! unit-count inc) nest t)
     (census!)
     (doseq [[e f] (map vector entries (:fns (load-unit t world)))]
-      (jk/bind-region! (:var e) f))))
+      (.bindRoot ^arbace.lang.Var (:var e) (entry-fn f)))))
 
 (defn load-units!
   "One compilation's units ts (texts), their classes made from their declarations alone (arbace.kernel.javaklass, no use of
@@ -1704,7 +1712,8 @@
   [ts resolve]
   (let [made (atom {})
         us (mapv #(load-unit % (world-of made)) ts)
-        regions (into {} (for [u us [m f] (map vector (:methods u) (:fns u))] [m f]))
+        regions (into {} (for [u us [m f] (map vector (:methods u) (:fns u))] [m (entry-fn f)]))
+        resolve (assoc resolve :apply apply-closure)
         ks (jk/define-classes! (vec (mapcat :classes us)) regions resolve)
         cx {:ks ks :resolve resolve}]
     (reset! made (into {} (for [u us l (:lambdas u)]
