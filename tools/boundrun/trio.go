@@ -315,18 +315,25 @@ func (t *trio) controls() bool {
 	_, msg = t.jsCall(t.ag, add5, float64(1))
 	row("no-baton-ref", strings.Contains(msg, noBaton), "a call of OCaml's function by its reference without it: "+msg)
 	d.b.Acquire("boundrun", "managed/baton")
-	// a call out of JavaScript by another agent (CR8-J11): refused before the call, a TypeError of the caller's
+	// a call out of JavaScript by another agent (CR8-J11): refused before the call, a TypeError of the caller's; scm_bump, an
+	// import with an effect (a count of Scheme's), not run, and the boundary's refusals as they were
 	ag2 := rt.NewAgent()
 	ag2.Realm = rt.NewRealm(ag2)
-	_, msg = t.jsCall(ag2, t.global("ml_succ"), float64(1))
-	row("other-agent", strings.Contains(msg, "the boundary has one thread"), "a call of an import by another agent: "+msg)
+	bumps0, refused0 := d.scheme("scm_bumps"), strings.Join(d.b.Refused(), " ")
+	_, msg = t.jsCall(ag2, t.global("scm_bump"), nil...)
+	bumps1, refused1 := d.scheme("scm_bumps"), strings.Join(d.b.Refused(), " ")
+	row("other-agent", strings.Contains(msg, "the boundary has one thread") && bumps1 == bumps0 && refused1 == refused0,
+		fmt.Sprintf("a call of an import by another agent: %s; Scheme's count %v, then %v; refused kinds the same: %v", msg, bumps0, bumps1, refused1 == refused0))
 	// a JavaScript array that is its own element, lifted at (list (list s64)): the trap, not a crash
 	a := rt.CreateArrayFromList(t.ag, []rt.Value{})
 	rt.DefinePropertyOrThrow(t.ag, a, rt.IndexKey(0), rt.DataDesc(a, true, true, true))
 	tr := trapOf(func() { t.js.Lift("boundrun", listListS64, a) })
 	row("cycle-lift", tr != nil && strings.Contains(tr.Error(), "holds itself"), fmt.Sprintf("a cyclic array lifted directly: %v", tr))
 	// Scheme's exit inside a callback under JavaScript's frames (CR8-J10): carried through them as jsi's abort, raised again where
-	// JavaScript was entered, so the exit is the program's with its code; the agent usable after it
+	// JavaScript was entered, so the exit is the program's with its code; the agent as it was after it: its depth and realm, and
+	// the depth a recursion reaches before jsi's RangeError (js_depth) the same
+	depth0, realm0 := t.ag.Depth, t.ag.Realm
+	reach0, _ := t.jsCall(t.ag, t.global("js_depth"))
 	code, other := func() (c int, other any) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -344,7 +351,10 @@ func (t *trio) controls() bool {
 		row("exit-through-js", false, fmt.Sprintf("Scheme's (exit 7) under js_apply's frames: not the exit but %v", other))
 	} else {
 		sq, msg := t.jsCall(t.ag, t.global("js_square"), float64(3))
-		row("exit-through-js", code == 7 && sq == float64(9) && msg == "", fmt.Sprintf("Scheme's (exit 7) under js_apply's frames: the exit's code %d; js_square 3 after it: %v", code, sq))
+		reach1, _ := t.jsCall(t.ag, t.global("js_depth"))
+		row("exit-through-js", code == 7 && sq == float64(9) && msg == "" && t.ag.Depth == depth0 && t.ag.Realm == realm0 && reach1 == reach0,
+			fmt.Sprintf("Scheme's (exit 7) under js_apply's frames: the exit's code %d; js_square 3 after it: %v; the agent's depth %d, then %d; its realm the same: %v; js_depth %v, then %v",
+				code, sq, depth0, t.ag.Depth, t.ag.Realm == realm0, reach0, reach1))
 	}
 	return ok
 }

@@ -33,6 +33,8 @@ function js_down(n) { return n === 0 ? 0 : scm_down(n - 1) + 1; }
 let kept = null;
 function js_hold_tally(t) { kept = t; scm_tally_add(t, 1); throw new Error("after one"); }
 function js_rethrow(f) { try { return f(0); } catch (e) { throw e; } }
+// for the control exit-through-js (tools/boundrun): the depth a recursion reaches before jsi's RangeError
+function js_depth() { let n = 0; const r = () => { n++; r(); }; try { r(); } catch (e) { } return n; }
 // for the collector's control (tools/boundrun): a closure of JavaScript's and one of OCaml's that hold each other
 function js_make_cycle() { let other = null; const mine = x => x === 0 ? 0 : other(x - 1); other = ml_wrap(mine); return mine; }
 
@@ -45,6 +47,10 @@ function js_main() {
   show(ml_succ(2 ** 53 - 2));
   show(caught(() => ml_succ(1.5)));
   show(caught(() => ml_succ(2 ** 53)));
+  show(caught(() => ml_succ(2 ** 53 - 1)));
+  show(ml_succ(-(2 ** 53 - 1)));
+  show(caught(() => ml_succ(-(2 ** 53))));
+  show(caught(() => ml_adder(-(2 ** 53 - 1))(-1)));
   show(caught(() => ml_big()));
   show(caught(() => ml_succ(undefined)));
   show(caught(() => ml_succ(null)));
