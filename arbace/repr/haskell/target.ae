@@ -22,8 +22,11 @@
     derive OUT --src TREE --musl MUSL [--libffi LIBFFI]
                                            the tree into OUT (TREE: the tarball extracted, MUSL: musl's tree, LIBFFI: libffi's
                                            release tree, whose ffi.h and ffitarget.h go to sysroot/usr/include, named in SYSTEM)
-    compare OUT PACK                       OUT's members against PACK's (the oracle tier: the pack GHC's installation made), byte
-                                           for byte; prints each differing member, exit 1 on a difference
+    compare OUT PACK [--hsc DIR] [--constants FILE]
+                                           OUT's members against PACK's (the oracle tier: the pack GHC's installation made), byte
+                                           for byte, with ci's outputs read in place at their members' paths (DIR: bin/repr-haskell
+                                           target hsc's hsc/, FILE: its DerivedConstants.h; decision 94 (b), OUT holds neither);
+                                           prints each differing member, exit 1 on a difference
     deps PKG --src TREE                    PKG's library dependencies, transitively, in dependency order: NAME TAB CABAL TAB
                                            MODULES a line (P17: lib-check --package PKG --ifaces own's pools and reexports)"
   (:require [arbace.repr.haskell.cabal :as cabal]
@@ -420,13 +423,20 @@
   (let [r (File. root) n (inc (count (str r)))]
     (into (sorted-map) (for [^File f (file-seq r) :when (.isFile f)] [(subs (str f) n) f]))))
 
-(defn compare-trees [^String out ^String pack]
+(defn compare-trees
+  "the derived tree OUT against the pack PACK member for member; decision 94 (b) (queue 889): the tree holds no member of the pack,
+  and ci's outputs, read in place, stand at their members' paths: HSC (bin/repr-haskell target hsc's hsc/, PKG/X.hs and its
+  record: the pack's hsc/PKG/...) and CONSTANTS (its DerivedConstants.h: the pack's RTS include directory's)"
+  [^String out ^String pack & {:keys [hsc constants]}]
   (let [bf (File. (str out "/BORROWED"))
         borrowed (set (when (.isFile bf) (remove str/blank? (str/split-lines (slurp bf)))))
         sf (File. (str out "/SYSTEM"))
         system (set (when (.isFile sf) (remove str/blank? (str/split-lines (slurp sf)))))
-        a (apply dissoc (dissoc (members out) "BORROWED" "SYSTEM") (concat borrowed system))
-        b (apply dissoc (members pack) borrowed)
+        pm (members pack)
+        ci (merge (when hsc (into {} (for [[m f] (members hsc) :when (str/includes? m "/")] [(str "hsc/" m) f])))
+                  (when constants (into {} (for [m (keys pm) :when (str/ends-with? m "/DerivedConstants.h")] [m (File. ^String constants)]))))
+        a (apply dissoc (merge (dissoc (members out) "BORROWED" "SYSTEM") ci) (concat borrowed system))
+        b (apply dissoc pm borrowed)
         hsc2hs-of (fn [^File f] (some #(when (and (seq? %) (= 'hsdump/config (first %))) (:hsc2hs (second %)))
                                       (read-string (str "[" (slurp f) "]"))))
         ;; an .hsc module's record: the helper's holds its whole dump configuration, the derived one the :hsc2hs the
@@ -443,7 +453,8 @@
     (doseq [m missing] (println "MISSING" m))
     (doseq [m extra] (println "EXTRA" m))
     (println (str "target compare: " (count same) " of " (count b) " derived members equal, " (count diff) " differ, "
-                  (count missing) " missing, " (count extra) " extra; " (count borrowed) " borrowed from the pack (BORROWED)"
+                  (count missing) " missing, " (count extra) " extra; " (count ci) " members ci's outputs, read in place (target hsc); "
+                  (count borrowed) " borrowed from the pack (BORROWED)"
                   (if (seq system) (str ", " (count system) " the system's (SYSTEM: libffi's headers)") "")))
     (and (empty? diff) (empty? missing) (empty? extra))))
 
@@ -454,7 +465,7 @@
         repo (or (System/getenv "ARBACE_REPO") (System/getProperty "user.dir"))]
     (case verb
       "derive" (do (derive-tree (first pos) (get opts "--src") (get opts "--musl") repo (get opts "--libffi")) (System/exit 0))
-      "compare" (System/exit (if (compare-trees (first pos) (second pos)) 0 1))
+      "compare" (System/exit (if (compare-trees (first pos) (second pos) :hsc (get opts "--hsc") :constants (get opts "--constants")) 0 1))
       ;; hackage-db OUT (hs-pkgs-1122): the Hackage packages' database, NAME-VERSION.conf each, into OUT
       "hackage-db" (let [out (first pos)]
                      (.mkdirs (File. ^String out))
@@ -464,4 +475,4 @@
       "deps" (do (doseq [{:keys [name cabal modules]} (package-deps (get opts "--src") repo (first pos))]
                    (println (str name "\t" (or cabal "-") "\t" modules)))
                  (System/exit 0))
-      (do (println "usage: -m arbace.repr.haskell.target derive OUT --src TREE --musl MUSL | compare OUT PACK | deps PKG --src TREE | hackage-db OUT") (System/exit 2)))))
+      (do (println "usage: -m arbace.repr.haskell.target derive OUT --src TREE --musl MUSL | compare OUT PACK [--hsc DIR] [--constants FILE] | deps PKG --src TREE | hackage-db OUT") (System/exit 2)))))
