@@ -104,81 +104,21 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; The main file's presumed lines (item 406): `#line` and GNU's linemarkers, as gcc's diagnostics name them
 
-(defn- directive-end
-  "The offset of the line after the directive line whose `#` is at `off` of `bs`: past the first new-line that is neither
-  spliced by a backslash nor inside a block comment, a string literal or a character constant (translation phases 2 and 3);
-  nil when the file ends first."
-  [^bytes bs ^long off]
-  (let [n (alength bs)
-        at (fn ^long [^long i] (if (< i n) (long (aget bs i)) -1))
-        ;; a backslash, CRs and the new-line it splices: the offset after them, else nil
-        splice (fn [^long i] (when (= 92 (at i))
-                               (let [j (loop [j (inc i)] (if (= 13 (at j)) (recur (inc j)) j))]
-                                 (when (= 10 (at j)) (inc j)))))]
-    (loop [i off st :code q 0]
-      (when (< i n)
-        (if-let [j (splice i)]
-          (recur (long j) st q)
-          (let [c (at i)]
-            (case st
-              :code (cond (= c 10) (inc i)
-                          (and (= c 47) (= (at (inc i)) 42)) (recur (+ i 2) :block q)
-                          (and (= c 47) (= (at (inc i)) 47)) (recur (+ i 2) :line q)
-                          (or (= c 34) (= c 39)) (recur (inc i) :quote c)
-                          :else (recur (inc i) :code q))
-              :line (if (= c 10) (inc i) (recur (inc i) :line q))
-              :block (if (and (= c 42) (= (at (inc i)) 47)) (recur (+ i 2) :code q) (recur (inc i) :block q))
-              :quote (cond (= c 10) (inc i)
-                           (= c 92) (recur (+ i 2) :quote q)
-                           (= c q) (recur (inc i) :code q)
-                           :else (recur (inc i) :quote q)))))))))
-
 (defn line-map
-  "Item 406: the main file's presumed lines, from the directives the preprocessor executed (its `layer`; a directive of an
-  inactive group is none): `#line N` and `#line N \"FILE\"` (libcpp's do_line; N a digit sequence, C23's digit separators
-  dropped) and GNU's linemarkers `# N \"FILE\" FLAGS...` (do_linemarker). A `#line`'s number may be a macro's (6.10.4p5): an
-  object-like macro the main file defined before it (the layer's #define and #undef, chained), or `__LINE__`, the directive's
-  own presumed line (main's data/c406: `#line L` then `#line __LINE__` give 900 and 901). [[RAW N] ...] in the file's order:
-  from the raw line RAW of the main file `bs` on, its lines are N, N+1, ... (`presumed`); nil when the main file executes none.
-  Not read (the numbering before it goes on): a number a header's macro, a function-like macro or a -D gives."
+  "Item 406: the main file's presumed lines: [[RAW N] ...] in the file's order, from the raw line RAW of the main file `bs` on, its
+  lines are N, N+1, ... (`presumed`); nil when the main file executes no directive that numbers them. Item 414: one source, the
+  preprocessor's own numbering, which its `layer` records on each `#line` and GNU linemarker it executed (`:next`, the offset of
+  the line after the directive's end, past a splice or a block comment that spans its new-line; `:presumed`, that line's number):
+  libcpp's do_line (6.10.4p5: the operands macro-replaced, `#line __LINE__` the directive's own presumed line) and do_linemarker.
+  A directive of an inactive group is none."
   [layer ^bytes bs]
-  (let [numbers? (fn [e] (let [d (str (:directive e))] (and (some? (:off e)) (or (= d "line") (re-matches #"[0-9]+" d)))))]
-    (when (some numbers? layer)
-      (let [es (sort-by :off (filter #(or (numbers? %) (and (some? (:off %)) (#{"define" "undef"} (:directive %)))) layer))
-            starts (let [a (java.util.ArrayList.)]
-                     (.add a (long 0))
-                     (dotimes [i (alength bs)] (when (= (aget bs i) (byte 10)) (.add a (long (inc i)))))
-                     (long-array a))
-            raw (fn ^long [^long off] (let [i (java.util.Arrays/binarySearch ^"[J" starts off)] (if (neg? i) (- (- i) 1) (inc i))))
-            ;; an object-like macro's name replaced by its replacement's first token while it names one (a bound for `#define L L`)
-            expand (fn [macros ^String a]
-                     (loop [a a k 0]
-                       (let [r (get macros a)]
-                         (if (and (string? r) (< k 32)) (recur (or (re-find #"^[^\s\"]+" r) "") (inc k)) a))))
-            out (reduce (fn [[m macros] e]
-                          (let [d (str (:directive e))
-                                t (str (:text e))
-                                off (long (:off e))]
-                            (case d
-                              "define" (if-let [[_ nm paren rep] (re-find #"^\S*?\s*define\s+([A-Za-z_$][A-Za-z_0-9$]*)(\(?)\s*(.*)$" t)]
-                                         [m (assoc macros nm (if (= paren "(") ::function-like (str/trim rep)))]
-                                         [m macros])
-                              "undef" (if-let [[_ nm] (re-find #"^\S*?\s*undef\s+([A-Za-z_$][A-Za-z_0-9$]*)" t)]
-                                        [m (dissoc macros nm)]
-                                        [m macros])
-                              (let [arg (if (= d "line") (some->> (re-find #"^\S*?\s*line\s+([^\s\"]+)" t) second (expand macros)) d)
-                                    n (cond
-                                        (nil? arg) nil
-                                        (= arg "__LINE__") (let [r (raw off)
-                                                                 [b p] (last (take-while #(<= (long (first %)) r) m))]
-                                                             (if b (+ (long p) (- r (long b))) r))
-                                        :else (let [s (.replace ^String arg "'" "")]
-                                                (when (and (seq s) (every? #(Character/isDigit ^char %) s) (< (count s) 11))
-                                                  (let [v (Long/parseLong s)] (when (< v 2147483648) v)))))
-                                    end (directive-end bs off)]
-                                [(if (and n end (< (long end) (alength bs))) (conj m [(raw end) n]) m) macros]))))
-                        [[] {}] es)]
-        (when (seq (first out)) (first out))))))
+  (when-let [es (seq (filter #(and (:presumed %) (< (long (:next %)) (alength bs))) layer))]
+    (let [starts (let [a (java.util.ArrayList.)]
+                   (.add a (long 0))
+                   (dotimes [i (alength bs)] (when (= (aget bs i) (byte 10)) (.add a (long (inc i)))))
+                   (long-array a))
+          raw (fn ^long [^long off] (let [i (java.util.Arrays/binarySearch ^"[J" starts off)] (if (neg? i) (- (- i) 1) (inc i))))]
+      (vec (for [e (sort-by :next es)] [(raw (long (:next e))) (long (:presumed e))])))))
 
 (defn presumed
   "Item 406: the presumed line of the main file's raw line `ln` under a `line-map` (nil: `ln` itself)."

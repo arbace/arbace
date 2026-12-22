@@ -1982,17 +1982,26 @@ the bytes before the first; the printer writes them in order (a form without `:c
 §10.3), so the printed directive adjusts them again in the reference.
 
 The checker's diagnostics name the presumed line, gcc's (item 406, 2026-12-22): the read carries `:line-map`
-(`arbace.repr.c/line-map`, `[[RAW N] ...]`: from the main file's raw line RAW on, its lines are N, N+1, ...), made from the
-directives the preprocessor executed (its layer): `#line N`, `#line N "FILE"` (N a digit sequence, C23's digit separators
-dropped; an object-like macro the main file defined before it, chained (6.10.4p5); or `__LINE__`, the directive's own presumed
-line: `#line L` with L 900, then `#line __LINE__`, number the lines 900 and 901, gcc's and clang's answers, data/c406) and GNU's
-linemarkers `# N "FILE" FLAGS...`, a directive ending past a block comment or a splice that spans its new-line (gcc's count;
-clang numbers from the `#line`'s first line, one more after such a comment). A directive of an inactive group numbers nothing,
-and one ci's read places no form for (between an initializer's elements, inside an expression) numbers the lines all the same.
-`arbace.c.check`'s errors of the main file and its lexical pedwarns (`arbace.repr.c.pedantic`'s notes, in the read's errors
-too) apply it; the forms' `:line`, the `__extension__` lines, the annotations' lines and `__builtin_LINE` (§7.9) stay raw. Not
-read (the numbering before it goes on): a number a header's macro, a function-like macro or a `-D` gives; and a header's own
-`#line` (a unit's errors are `FILE:LINE`, raw). c.judge-test `line-directive-presumed` (test/c/judge/line-directive/'s rows).
+(`arbace.repr.c/line-map`, `[[RAW N] ...]`: from the main file's raw line RAW on, its lines are N, N+1, ...). Since item 414 it
+has one source, the preprocessor's own numbering, which also gives `__LINE__` and `__FILE__` and the preprocessor's positions:
+the preprocessor numbers the lines after each `#line` and GNU linemarker it *executes* and records the number on the directive's
+layer entry (`:next`, the offset of the line after it; `:presumed`, that line's number), which `line-map` reads. `#line`
+is libcpp's do_line: its operands macro-replaced (6.10.4p5: `#line L`, L any macro, a header's, a function-like one's or a `-D`'s
+too; `#line __LINE__`, the directive's own presumed line: `#line L` with L 900, then `#line __LINE__`, number the lines 900 and
+901, gcc's and clang's answers, data/c406), a digit sequence (C23's digit separators dropped) and at most a string literal.
+A linemarker `# N "FILE" FLAGS...` is do_linemarker's (no macro replaced). The line numbered is the one after the directive's
+end, past a block comment or a splice that spans its new-line (gcc's count; clang numbers from the `#line`'s first line, one
+more after such a comment). A directive of an inactive group numbers nothing (6.10.1p6; data/c406's pp-line-inactive.c: `__LINE__`
+6 after `#if 0`'s `#line 700`, 701 before item 414), and one ci's read places no form for (between an initializer's elements,
+inside an expression) numbers the lines all the same. cc numbers every `#line` of a digit sequence as it parses the file, an
+inactive group's too, and reads no linemarker: the port still does so at parse time for a `#line` outside every conditional
+group whose operands are a digit sequence and at most a string literal (the same for every execution, so the parse's errors after
+it are presumed too), and numbers the rest when it executes them; a file with such a directive is parsed for each unit (its
+own positions), not shared (pp.ae's file-cache). A file entered twice in a unit keeps one numbering (one CFile, the last execution's
+at a directive). `arbace.c.check`'s errors of the main file and its lexical pedwarns (`arbace.repr.c.pedantic`'s notes, in the
+read's errors too) apply it; the forms' `:line`, the `__extension__` lines, the annotations' lines and `__builtin_LINE` (§7.9)
+stay raw. Not read: a header's own `#line` (a unit's errors are `FILE:LINE`, raw). C++'s read (repr/cpp) shares the
+preprocessor and its numbering. c.judge-test `line-directive-presumed` (test/c/judge/line-directive/'s rows).
 **Recommendation, not a ruling:** a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes
 `FILE:LINE:`), the form every judge of ci's reads as the main file's.
 

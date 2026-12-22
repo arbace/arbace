@@ -17,3 +17,7 @@ gcc is the reference (decision 86); clang's column is recorded, never followed.
   for it. ci follows gcc.
 - Under -pedantic-errors gcc and clang also refuse linemarker.c's line 3 ("style of line directive is a GCC extension"), which
   ci does not diagnose (no row: a finding of its own).
+- pp-line-inactive.c, pp-linemarker-line.c, pp-line-macro.c (item 414): data/c406's chk/ files, byte for byte; gcc and clang
+  accept each at -std=c23 (`ok`: ci's checker reports no error), `__LINE__` being 6, 1000 and 900. Their header comments are
+  the VM's reading at c406 (ci's preprocessor then numbered an inactive group's `#line` and read no linemarker's or macro's
+  number); since item 414 the preprocessor numbers the lines after the directives it executes, its operands macro-replaced.
