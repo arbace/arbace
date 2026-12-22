@@ -18,6 +18,8 @@
     (resolve-crate CRATE STD-NAMES {:source TEXT})
                                                with the root file's text, to place definitions' identifiers (the
                                                dump's identifiers carry no spans)
+    (resolve-crate CRATE STD-NAMES {:edition E ..})
+                                               of edition E (else the one its injected prelude names)
     (resolve-crate CRATE STD-NAMES {:source TEXT :dups ATOM :decl-marks MARKS})
                                                and ATOM filled with the names given twice where rustc refuses it
                                                (rust-dup-1222): [{:code \"E0428\" :words W :at [L C] :first [L C] :scope S}], MARKS the marks of
@@ -188,6 +190,7 @@
     r))
 
 (def ^:dynamic *std* {})
+(def ^:dynamic *edition-2015* false)   ; a crate of edition 2015: a `use` path and a `::` one start at the crate's root
 (def ^:dynamic *root* nil)
 
 (declare std-module-res)
@@ -243,6 +246,12 @@
 
 (declare module-get)
 
+(defn- root-get
+  "A path's name after `::`, or a 2015 `use`'s first: 2015's crate root, then the extern prelude"
+  [ns nm]
+  (or (when *edition-2015* (module-get {:mod *root*} ns nm))
+      (when (= ns :type) (get @*extern* nm))))
+
 (defn- glob-get [mres ns nm seen]
   (some (fn [g] (module-get g ns nm seen)) @(:globs (:mod mres))))
 
@@ -276,13 +285,15 @@
 ;; try_resolve_as_non_binding). Off (*dups* nil), nothing is recorded
 
 (def ^:dynamic *dups* nil)           ; atom: the errors found, [{:code :words :at [L C] :first [L C] :scope :phase N}]
+(def ^:dynamic *plain* true)         ; whether the item being collected is there before any macro is expanded (collect-items)
 (def ^:dynamic *decl-marks* #{})     ; the marks of `macro` items' expansions: their identifiers are hygienic for items too
 
 (defn decl-marks-of
   "The marks of an expansion (its *mark-crates*) whose identifiers are hygienic for items; :nested among them: a `macro` item's
-  expansion calls or defines a macro, whose output is then hygienic too, so no mark is known not to be"
+  expansion calls or defines a macro, whose output is then hygienic too, so no mark is known not to be; and [:made SPAN] of each
+  item a macro made"
   [marks]
-  (into #{} (for [[k _] marks :when (and (vector? k) (= :decl (first k)))] (second k))))
+  (into #{} (for [[k _] marks :when (and (vector? k) (#{:decl :made} (first k)))] (if (= :decl (first k)) (second k) k))))
 
 (defn- hygienic?
   "Whether an identifier of the syntax context C is hygienic for items, or not known not to be"
@@ -404,6 +415,9 @@
 
 (declare collect-items)
 
+(defn- derived? "Whether an item is a derive's" [it]
+  (some #(= "automatically_derived" (some-> (fv % :kind) second (fv :item) (fv :path) segs first seg-name)) (fv it :attrs)))
+
 (defn- define! [m ns nm r]
   (swap! (:items m) (fn [items] (if (contains? items [ns nm]) items (assoc items [ns nm] r)))))
 
@@ -412,7 +426,7 @@
   hygienic, so not known to be what the same name elsewhere is)"
   [m ns ident sp r]
   (declare! m ns ident {:span sp})
-  (define! m ns (id-name ident) (cond-> r (hygienic? (id-ctxt ident)) (assoc :hyg true))))
+  (define! m ns (id-name ident) (cond-> (assoc r :plain *plain*) (hygienic? (id-ctxt ident)) (assoc :hyg true))))
 
 (defn- chain "M and the modules around it, a block's too, innermost first" [m] (take-while some? (iterate :parent m)))
 (defn- normals "The modules around M that are not a block's, M's own first" [m] (remove #(= "Block" (:kind %)) (chain m)))
@@ -448,7 +462,8 @@
 
 (defn- seen-from
   "What the module FROM sees by NM in the namespace NS of the module MRES, by each item's, import's and glob's visibility: its
-  res, nil, or :unsure where that is not decided (a hygienic name, a visibility not followed, globs that differ)"
+  res (:ambiguous: the first of two globs', which rustc takes for `ref s`, `mut s` and `s @ _`, and refuses elsewhere, E0659), nil,
+  or :unsure where that is not decided (a hygienic name, a visibility not followed, globs that differ)"
   ([from mres ns nm] (seen-from from mres ns nm #{}))
   ([from mres ns nm seen]
    (if-let [m (:mod mres)]
@@ -456,14 +471,23 @@
        (let [sees (fn [r] (case (importable? from r) true r :unknown :unsure nil))]
          (if-let [r (get @(:items m) [ns nm])]
            (if (:hyg r) :unsure (sees r))
-           (let [rs (distinct (keep (fn [g]
-                                      (let [r (seen-from m g ns nm (conj seen (:uid m)))]
-                                        (if (map? r)
-                                          (let [r (sees r) v (importable? from {:only (:glob-only g)})]
-                                            (cond (nil? r) nil (= :unknown v) :unsure (and v (map? r)) (dissoc r :only :mod) v r))
-                                          r)))
-                                    @(:globs m)))]
-             (cond (empty? rs) nil (next rs) :unsure :else (first rs))))))
+           (let [rs (keep (fn [g]
+                            (let [r (seen-from m g ns nm (conj seen (:uid m)))]
+                              (cond (nil? r) nil
+                                    (or (= :unsure r) (:ambiguous r)) :unsure
+                                    :else (let [r (sees r) v (importable? from {:only (:glob-only g)})]
+                                            (cond (or (nil? r) (not v)) nil
+                                                  (or (= :unsure r) (= :unknown v)) :unsure
+                                                  :else (assoc (dissoc r :only :mod :plain)
+                                                               :first? (and (:plain g) (:plain (get @(:items (:mod g)) [ns nm])))))))))
+                          @(:globs m))
+                 one (fn [r] (if (map? r) (dissoc r :first?) r))]
+             (cond (empty? rs) nil
+                   (some #{:unsure} rs) :unsure
+                   (= 1 (count (distinct (map one rs)))) (one (first rs))
+                   ;; two things of one name: the first glob's is there first where every module has its own from the start
+                   (every? :first? rs) (assoc (one (first rs)) :ambiguous true)
+                   :else :unsure)))))
      (module-get mres ns nm))))
 
 (defn- collect-use [m tree prefix only]
@@ -472,7 +496,7 @@
     (case (head k)
       Simple (swap! (:imports m) conj {:path p :only only :rename (id-name (some-val (second k))) :span (fv (fv tree :prefix) :span)
                                        :ident (or (some-val (second k)) (fv (if (and (next p) (= "self" (seg-name (peek p)))) (peek (pop p)) (peek p)) :ident))})
-      Glob (swap! (:imports m) conj {:path p :glob true :only only})
+      Glob (swap! (:imports m) conj {:path p :glob true :only only :plain *plain*})
       Nested (doseq [t (fv k :items)] (collect-use m (if (= 'tuple (head t)) (second t) t) p only))
       nil)))
 
@@ -558,7 +582,14 @@
                        (declare! *root* :macro ident {:span sp})))
       nil)))
 
-(defn collect-items [m items] (doseq [it items] (collect-item m it)) m)
+(defn collect-items
+  "Each of ITEMS into M. *plain*: one of the text's own, with no attribute and no derive (its impls follow it): rustc has it
+  before its first import is resolved"
+  [m items]
+  (doseq [[it nx] (map vector items (concat (rest items) [nil]))]
+    (binding [*plain* (and *plain* (root-span? (fv it :span)) (not (contains? *decl-marks* [:made (fv it :span)])) (empty? (fv it :attrs)) (not (and nx (= 'Impl (head (fv nx :kind))) (derived? nx))))]
+      (collect-item m it)))
+  m)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Paths
@@ -642,7 +673,7 @@
               r (if (zero? i)
                   (first-seg s sns n)
                   (cond (super-seg? ss i) (super-res cur)
-                        (= :root cur) (localize (get @*extern* (seg-name s)))
+                        (= :root cur) (localize (root-get sns (seg-name s)))
                         (module-like? cur) (or (localize (module-get cur sns (seg-name s)))
                                                (when (and last? (= ns :value) (#{"Enum"} (:kind cur))) nil))
                         :else nil))]
@@ -836,6 +867,7 @@
                   plain? (= mode '(BindingMode No Not))
                   ;; (a crate that is the library's: its module's names are std's beside the file's, which lexical knows)
                   sv (if *crate-path* :unsure (scope-value nm ctxt))
+                  sv (if (and (:ambiguous sv) plain? (nil? (some-val sub))) :unsure sv)
                   r (when (and plain? (nil? (some-val sub))) (if (= :unsure sv) (lexical :value nm ctxt) sv))
                   path-like? (and r (= :def-like (cond (re-find #"^Ctor\((Struct|Variant), Const\)" (str (:kind r))) :def-like
                                                         (re-find #"^Const" (str (:kind r))) :def-like
@@ -956,7 +988,7 @@
                     Item (do (walk-item (second k)) (go (rest ss)))
                     (do (walk k) (go (rest ss)))))))]
       (if m
-        (do (resolve-imports-of m true)
+        (do (resolve-imports-of m)
             (declare-imports! m)
             (with-rib {:module m} (go stmts)))
         (go stmts)))))
@@ -1053,7 +1085,7 @@
                    self {:self-type {:t :self-ty-alias :span (lo-of sp) :of of} :self-ctor {:t :self-ctor :span (lo-of sp)}}]
                (dup-impl-items! im)
                ;; a derive's own names are hygienic (its impl's parameters are the type's, checked there)
-               (binding [*dups* (when-not (some #(= "automatically_derived" (some-> (fv % :kind) second (fv :item) (fv :path) segs first seg-name)) (fv item :attrs)) *dups*)]
+               (binding [*dups* (when-not (derived? item) *dups*)]
                (with-rib (generics-rib g)
                  ;; round 52: the generics (their where clause: `impl<R> SpecReadByte for BufReader<R> where Self: Read`),
                  ;; the trait ref's arguments and the self type under the SelfTyAlias rib too (late.rs'
@@ -1119,41 +1151,38 @@
                       "self" {:t :local-def :kind "Mod" :mod (normal-module m)}
                       "super" (super-res {:t :local-def :kind "Mod" :mod (normal-module m)})
                       "{{root}}" :root
+                      (if *edition-2015*
+                        (root-get :type nm)
                       (or (some #(module-get {:mod %} :type nm) (take-while some? (iterate (fn [mm] (when (= "Block" (:kind mm)) (:parent mm))) m)))
                           (get @*extern* nm)
-                          (when-let [p @*prelude*] (module-get p :type nm))))
+                          (when-let [p @*prelude*] (module-get p :type nm)))))
                     (cond (super-seg? path i) (super-res cur)
-                          (= :root cur) (get @*extern* nm)
+                          (= :root cur) (root-get :type nm)
                           (module-like? cur) (localize (module-get cur :type nm))
                           :else nil))]
             (when r (recur (inc i) r))))))))
 
 (defn- own-name
-  "A `use` path of one segment (2018's uniform paths): NM in the blocks and the module around M, by F over a module, then the
-  extern prelude, then std's"
+  "A `use` path of one segment. In 2015 NM of the crate's root, by F over a module, or a crate's. From 2018 on (uniform paths) NM
+  in the blocks and the module around M, then the extern prelude, then std's"
   [f m ns nm]
-  (or (some f (concat (take-while #(= "Block" (:kind %)) (chain m)) [(normal-module m)]))
-      (when (= ns :type) (get @*extern* nm))
-      (when-let [p @*prelude*] (module-get p ns nm))))
+  (if *edition-2015*
+    (or (f *root*) (root-get ns nm))
+    (or (some f (concat (take-while #(= "Block" (:kind %)) (chain m)) [(normal-module m)]))
+        (when (= ns :type) (get @*extern* nm))
+        (when-let [p @*prelude*] (module-get p ns nm)))))
 
 (defn- import-leaf [m imp]
   (let [p (:path imp) n (count p)
-        last-nm (seg-name (peek p))]
+        last-nm (seg-name (peek p))
+        in-each (fn [f] (into {} (for [ns [:type :value :macro] :let [r (f ns)] :when r] [ns r])))]
     (cond
-      (= "self" last-nm)
-      (when-let [r (resolve-import-path m (pop p))] {:type r})
-      (and (== 1 n) (not *crate-path*) (not (:outer imp)))
-      (into {} (for [ns [:type :value :macro] :let [r (own-name #(module-get {:mod %} ns last-nm) m ns last-nm)] :when r] [ns r]))
-      :else
-      (let [base (if (== 1 n) nil (resolve-import-path m (pop p)))]
-        (if (== 1 n)
-          (into {} (for [ns [:type :value :macro]
-                         :let [r (or (when (= ns :type) (get @*extern* last-nm)) (module-get {:mod (parent-module m)} ns last-nm))]
-                         :when r] [ns r]))
-          (when base
-            (into {} (for [ns [:type :value :macro]
-                           :let [r (if (= :root base) (when (= ns :type) (get @*extern* last-nm)) (localize (module-get base ns last-nm)))]
-                           :when r] [ns r]))))))))
+      (= "self" last-nm) (when-let [r (resolve-import-path m (pop p))] {:type r})
+      (next p) (when-let [base (resolve-import-path m (pop p))]
+                 (in-each #(if (= :root base) (root-get % last-nm) (localize (module-get base % last-nm)))))
+      ;; (a library's file alone: as before, the extern prelude and the parent module)
+      *crate-path* (in-each #(or (when (= % :type) (get @*extern* last-nm)) (module-get {:mod (parent-module m)} % last-nm)))
+      :else (in-each (fn [ns] (own-name #(module-get {:mod %} ns last-nm) m ns last-nm))))))
 
 (defn- import-name [imp]
   (or (:rename imp) (let [l (seg-name (peek (:path imp)))] (if (= "self" l) (seg-name (peek (pop (:path imp)))) l))))
@@ -1162,11 +1191,10 @@
   "Whether the import IMP of M surely brings a name in NS: rustc drops a namespace the importer may not see where another is
   there (a tuple struct's constructor with a private field, a private function beside a public type)"
   [m imp ns]
-  (let [p (:path imp) nm (seg-name (peek p))]
+  (let [p (:path imp) nm (seg-name (peek p)) sure? #(and (map? %) (not (:ambiguous %)))]
     (cond (= "self" nm) true
-          (:outer imp) false
-          (next p) (let [b (resolve-import-path m (pop p))] (or (= :root b) (map? (seen-from m b ns nm))))
-          :else (map? (own-name #(seen-from m {:mod %} ns nm) m ns nm)))))
+          (next p) (let [b (resolve-import-path m (pop p))] (or (= :root b) (sure? (seen-from m b ns nm))))
+          :else (sure? (own-name #(seen-from m {:mod %} ns nm) m ns nm)))))
 
 (defn- declare-imports!
   "The names M's imports bring, declared once every import is resolved"
@@ -1175,10 +1203,8 @@
     (doseq [imp @(:imports m) :when (not (:glob imp)) ns (keys (:res imp))]
       (when (import-sees? m imp ns) (declare! m ns (:ident imp) {:span (:span imp) :import true})))))
 
-(declare resolve-imports-round)
-
 (defn- import-define! [m imp ns r]
-  (define! m ns (import-name imp) (cond-> (assoc r :only (narrower (:only imp) (:only r)))
+  (define! m ns (import-name imp) (cond-> (assoc (dissoc r :plain) :only (narrower (:only imp) (:only r)))
                                     (hygienic? (id-ctxt (:ident imp))) (assoc :hyg true))))
 
 (defn- regain-imports!
@@ -1191,23 +1217,22 @@
         (swap! (:imports m) (fn [v] (mapv #(if (identical? % imp) (update % :res into new) %) v)))
         (reset! changed true)))))
 
-(defn resolve-imports-of
-  "M's imports resolved to a fixpoint. With LAST? (no other module's to come) a path of one segment not found in its own scope is
-  looked for in the parent module (:outer: 2015's paths from the root, in a module of it)"
-  [m & [last?]]
-  (resolve-imports-round m)
-  (when (and last? (not *crate-path*) (some #(and (not (:done %)) (== 1 (count (:path %)))) @(:imports m)))
-    (swap! (:imports m) (fn [v] (mapv #(if (or (:done %) (:glob %) (next (:path %))) % (assoc % :outer true)) v)))
-    (resolve-imports-round m)))
+(defn- plain-glob?
+  "Whether the module a glob import names is rustc's at its first look: the import and each module of its path *plain*, no import"
+  [m imp]
+  (let [p (:path imp)]
+    (and (:plain imp)
+         (every? (fn [k] (or (#{"crate" "self" "super"} (seg-name (nth p (dec k)))) (:plain (resolve-import-path m (subvec p 0 k)))))
+                 (range 1 (inc (count p)))))))
 
-(defn- resolve-imports-round [m]
+(defn resolve-imports-of "M's imports, to a fixpoint" [m]
   (loop [round 0]
     (let [changed (atom false)]
       (doseq [imp @(:imports m) :when (not (:done imp))]
         (if (:glob imp)
           (when-let [r (resolve-import-path m (:path imp))]
             (when (module-like? r)
-              (swap! (:globs m) conj (cond-> r (:only imp) (assoc :glob-only (:only imp))))
+              (swap! (:globs m) conj (assoc r :glob-only (:only imp) :plain (plain-glob? m imp)))
               (swap! (:imports m) (fn [v] (mapv #(if (identical? % imp) (assoc % :done true) %) v)))
               (reset! changed true)))
           (let [rs (import-leaf m imp)]
@@ -1253,10 +1278,18 @@
   (str code ": " words " --> " file (when at (str ":" (nth at 0) ":" (nth at 1)))
        (when (or scope first) (str " (" (str/join "; " (remove nil? [scope (when first (str "first at " (nth first 0) ":" (nth first 1)))])) ")"))))
 
+(defn- prelude-edition
+  "The edition of a crate by the prelude its injected `use` names (`std::prelude::rust_2015::*`)"
+  [crate]
+  (some (fn [it] (when (= 'Use (head (fv it :kind)))
+                   (some #(second (re-matches #"rust_(20\d\d)" (str (seg-name %)))) (segs (fv (second (fv it :kind)) :prefix)))))
+        (take 4 (fv crate :items))))
+
 (defn resolve-crate
   ([crate std-names] (resolve-crate crate std-names {}))
-  ([crate std-names {:keys [source dups decl-marks]}]
-   (binding [*dups* dups
+  ([crate std-names {:keys [source dups decl-marks edition]}]
+   (binding [*edition-2015* (and (not *crate-path*) (= "2015" (str (or edition (prelude-edition crate)))))
+             *dups* dups
              *decl-marks* (or decl-marks #{})
              *std* std-names
              *src* (when source (src-of source))
@@ -1267,7 +1300,7 @@
        (binding [*root* root]
          (collect-items root (fv crate :items))
          ;; the imports of every module, to a fixpoint across modules
-         (dotimes [i 3] (doseq [m (all-modules root)] (resolve-imports-of m (== i 2))))
+         (dotimes [_ 3] (doseq [m (all-modules root)] (resolve-imports-of m)))
          (doseq [m (all-modules root)] (declare-imports! m))
          (binding [*ribs* [{:module root}]]
            (doseq [it (fv crate :items)] (walk-item it)))

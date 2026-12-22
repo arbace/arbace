@@ -2,7 +2,8 @@
   "rust-dup-1222 (doc/core/SPEC.md §15.5): the judge of the names given twice (arbace.rust.front.resolve's *dups*: E0428 and its
   kin), a program's expansion and resolution alone. Each FILE's errors, a line and a code each, against its annotations: a line
   `.. //~ E0428` must have that error (two codes, two errors), any other line none, as rustc's UI tests write theirs; a file
-  with none must be accepted.
+  with none must be accepted. A file with `//= ` lines has every path's resolution in them, rustc's (tools/rsdump's --resolve): the
+  front's must be the same.
 
     STD-NAMES [--print OUT] FILE.rs...   a line a file (ok, or FAIL and the difference), then the count; exit 1 on a failure.
                                          --print: every error into OUT, `NAME L:C CODE WORDS`, for bin/rust-front dup-check --rustc"
@@ -13,14 +14,22 @@
 (set! *warn-on-reflection* true)
 
 (defn dups
-  "FILE's errors, in rustc's order"
+  "FILE's errors, in rustc's order, and its resolutions: [ERRORS RES]"
   [file macros names]
   (let [src (slurp file) mc (atom {}) acc (atom [])
         ed (or (some-> (re-find #"(?m)^// rf: edition (\d+)$" src) second parse-long) 2024)
         crate (binding [expand/*mark-crates* mc] (expand/expand-file file ed macros))]
-    (resolve/resolve-crate crate names {:source src :dups acc
-                                        :decl-marks (resolve/decl-marks-of @mc)})
-    (resolve/dup-list acc)))
+    (let [res (doall (binding [resolve/*mark-crates* @mc] (resolve/resolve-crate crate names {:source src :edition ed :dups acc
+                                        :decl-marks (resolve/decl-marks-of @mc)})))]
+      [(vec (resolve/dup-list acc)) res])))
+
+(defn- res-diff
+  "The paths of SRC's `//= ` lines resolved otherwise by RES: [SPAN WANTED GOT]"
+  [src res]
+  (let [m (fn [fs] (into {} (for [[_ s rs] fs] [s rs])))
+        ls (keep #(when (str/starts-with? % "//= ") (subs % 4)) (str/split-lines src))
+        want (m (map read-string ls)) got (m res)]
+    (when (seq ls) (for [s (sort (distinct (concat (keys want) (keys got)))) :when (not= (get want s) (get got s))] [s (get want s) (get got s)]))))
 
 (defn wanted
   "The annotations of a source: {[LINE CODE] COUNT}"
@@ -35,13 +44,16 @@
         macros (expand/load-std-macros std-file) names (resolve/load-std-names std-file)
         base (fn [f] (.getName (java.io.File. ^String f)))
         rs (doall (for [f files]
-                    (let [got (try (vec (dups f macros names)) (catch Throwable e (str e)))
+                    (let [r (try (dups f macros names) (catch Throwable e (str e)))
+                          got (if (string? r) r (first r))
+                          diff (when-not (string? r) (seq (res-diff (slurp f) (second r))))
                           want (wanted (slurp f))
                           have (when (vector? got) (frequencies (map (fn [d] [(first (:at d)) (:code d)]) got)))
-                          ok (= want have)]
+                          ok (and (= want have) (nil? diff))]
                       (println (str "   " (if ok "ok  " "FAIL") " dup " (base f) ": "
                                     (cond (string? got) got
                                           ok (if (seq got) (str (count got) " refused") "accepted")
+                                          diff (str "resolved otherwise [SPAN WANTED GOT]: " (pr-str (take 4 diff)))
                                           :else (str "wanted and not found " (pr-str (sort (remove #(= (get have (key %)) (val %)) want)))
                                                      ", found and not wanted " (pr-str (sort (remove #(= (get want (key %)) (val %)) have)))
                                                      (str/join "" (map #(str "\n        " (resolve/dup-text % (base f))) got))))))
