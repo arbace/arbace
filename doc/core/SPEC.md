@@ -24297,8 +24297,8 @@ passed unit name what it replaced, back to the crop's form. Within one unit `:fr
 kept the sequence of versions that `:from` chains over, and no id or place crossed from the structured dialect (§11) to the flat
 one (§10), nor from a flat unit to its native code. This section gives three side tables, each beside the file it is of. Each is
 written only when asked for, and each names by its key (the SHA-256 of the text) the unit it is of, so a table beside another unit is
-refused. With the tables or without, the node program, the unit's text, the passed unit's text, the image and the executable are
-the same bytes, so no key, store or record sees them. arbace.kernel.prov writes and reads them; bin/lib/core/prov drives it.
+refused; IMAGE.pc names the image or executable too (§38.3). With the tables or without, the node program, the unit's text, the passed unit's text, the image and the executable are
+the same bytes (§38.5 compares them), so no key, store or record sees them. arbace.kernel.prov writes and reads them; bin/lib/core/prov drives it.
 
 ### 38.1 The log of a run: UNIT.log
 
@@ -24337,7 +24337,7 @@ only literals (which hold no metadata) and the forms of headers have none. So th
   (`arbace.kernel.cstruct/*form-ids*`): the same table then holds the structured operation's id beside the line.
 
 ```
-(from 1 KEY ["FILE" ...])
+(from 2 KEY [["FILE" SHA] ...])                 ; SHA the source's, so that its text is shown only while it is that text
 ("FUNCTION" ID-OF-ITS-CORE.CODE FILE [[FIRST COUNT KIND LINE SID] ...])
 ```
 
@@ -24346,24 +24346,32 @@ Every operation has an origin or a class, never a guessed one:
 | KIND | what | ops | c-sample | pass-sample |
 |---|---|---|---|---|
 | `:form` | of a form; LINE nil when the form has none (a header's, or a `do` the reader made) | 1682 | 217 | 846 |
-| `:within` | of a form with no position of its own (a literal, a `for`'s name): the nearest form around it | 259 | 28 | 175 |
+| `:within` | of a literal, or a `for`'s name, which have no position of their own: the nearest form's around it | 259 | 28 | 175 |
 | `:function` | of the definition itself: the entry, main's implicit return, a static's initializing | 84 | 19 | 29 |
 | `:yield` | a region's end, for which ci has no node | 110 | 23 | 57 |
 | none | a function built with none kept: a library's (musl's come from a cache of text) | 0 | 0 | 0 |
 
-Limits: LINE is the file's own line, not the one a `#line` gives; a macro's forms have the line of its use.
+Limits: LINE is the line where the form **begins**. gcc's line is often the operator's, so the two differ in an expression over
+several lines: a division written `return k` / newline / `/ b` is at `return k`'s line here and at `/ b`'s in gcc's table. LINE is the file's own, not the one a `#line`
+gives; a macro's forms have the line of its use; a header's form has none, and is never said to be within the program's.
 
 ### 38.3 From the flat dialect to the code's addresses: IMAGE.pc
 
 `arbace.kernel.native emit ... --pc` and `bin/core-kernel native-exe build ... --pc`, both ISAs:
 
 ```
-(pc 1 KEY "amd64")
+(pc 2 KEY "amd64" IMAGE-KEY)                    ; IMAGE-KEY the SHA-256 of the image or executable it was made with
 (FN "NAME" SIZE BASE [[OFFSET ID] ...])         ; BASE its address in an executable, nil in an image
+(nil "rt.wdiv" SIZE BASE [] WAY)                ; an executable's routines of Arbace's own
 ```
 
-The emission marks each operation's beginning and end with labels, which hold no bytes. An address is of the innermost operation whose
-code it is in; ID 0 is no operation's (the entry, the last return, the ISA's routines after the body).
+- An address is of the innermost operation whose code it is in; ID 0 is no operation's (the entry, the last return, the ISA's routines after the body).
+- Each instruction of the emission's list carries its operation as metadata. Nothing is added to the list, so the peepholes that look at the last instruction, the cold
+  code moved after the body and the counts see what they see without `--pc`. (Labels were tried first: a peephole of the allocator's looks at the last
+  item, a label hid it, and `--regs loop --pc` gave other code.) An instruction that carries none is refused by name.
+- A table is held to its image: beside another, or an older build's, it is refused. A build without `--pc` removes the table that an earlier one left.
+- WAY says how the call of a routine is found from an address in it, amd64's alone. `[:stack [[OFFSET DEPTH] ...]]`: it is called on the machine's stack and has pushed DEPTH bytes from OFFSET on.
+  `[:record UPTO]`: a native, whose call's record is below the slots RSI is at, up to the first instruction that may change RSI. nil: not found.
 
 ### 38.4 The way back: `bin/core-kernel where`
 
@@ -24379,25 +24387,38 @@ operation 2694: core.const in floats
 ```
 
 WHAT is an operation's id or, with `--image FILE`, `FUNCTION+OFFSET` or an address. `--core FILE` reads where an amd64 executable
-stopped. A stop inside a routine of the executable's own (`__builtin_trap`) is placed at the call, by the return address in the call's record. A managed unit's operation answers by its `:loc`,
+stopped:
+
+- in a function's code: that address's operation;
+- in a routine of Arbace's own (`__builtin_trap`, a copy's `rt.memmove`, a division of more than 128 bits' `rt.wdiv`): the operation that called it, by the routine's WAY. When the WAY is nil, or
+  the caller is another routine, it is refused, naming the routine;
+- where there is no code (a call through NULL): refused. The executable jumps there, and nothing says where from.
+
+The core file is held to the executable: what it has of the memory that the file fills and nothing writes must be the file's bytes. By Linux's default that is the page of the headers
+alone, so two executables whose parts all have the same sizes would pass, and `where` says so; with bit 4 of `/proc/PID/coredump_filter` set the core has the code, and all of it is compared.
+The source's line is shown only while the file is the one the unit was built from. A managed unit's operation answers by its `:loc`,
 its own or the nearest around it: Python's and JavaScript's units have them, and OCaml's have its debug events. Scheme's and Haskell's units keep no place, so the answer is "no origin kept".
 
 ### 38.5 The judge: `bin/core-kernel prov sample`
 
-Three programs (test/core/exe/ops.c, test/core/kernel/c-sample.c and pass-sample.c), built by way of the structured dialect, passed with a log and compiled
-into executables, against test/core/kernel/prov-lines.edn: gcc 15.2.0's line table (`-g -O0`) and addr2line's answer for each
-fault's pc, recorded by hand (`prov record`, the oracle tier's pin). 42 rows, 0 failed:
+Four programs, built by way of the structured dialect, passed with a log and compiled into executables: test/core/exe/ops.c, test/core/kernel/c-sample.c,
+pass-sample.c, and prov-sample.c, its own. test/core/kernel/prov-lines.edn holds gcc 15.2.0's line table (`-g -O0`) and addr2line's answer for each
+fault's pc, recorded by hand (`prov record`, the oracle tier's pin). 86 rows, 0 failed:
 
 - every operation has an origin or a class, before the passes and, chained over the log, after them;
-- each of 40 functions' lines, in the order of their first code address, are gcc's in gcc's order. Two differences are allowed, each
-  checked: gcc's last line, the closing brace; and `va_end`'s operand (c-sample's line 13), named, which has code here and none in gcc;
-- 6 faults are at gcc's line and function, on the very operation that stops (a division, a store, a load, a call). One is **not judged**: a call through
-  a pointer to no code (ops n). The executable jumps there, so nothing in the stopped process says where from;
-- the text of the node program and of the passed unit equals those made with nothing kept.
+- each of the first three programs' 40 functions' lines, in the order of their first code address, are gcc's in gcc's order. Two differences are allowed, each
+  checked: gcc's last line, the closing brace; and `va_end`'s operand (c-sample's line 13), named, which has code here and none in gcc. This is so for these programs, not for
+  any: prov-sample's expressions stand over several lines and are not compared (§38.2's limit);
+- prov-sample's operations after the passes, folded, forwarded and inlined, are on the lines that prov-passed.edn has, read by eye against the source;
+- 6 faults of ops and pass-sample at gcc's line, and prov-sample's 4 at the line its comments name, with `--regs off` and `loop`, each on the very operation that stops. Three of the four
+  stop in a routine of Arbace's own; gcc's answer agrees for the three it has a line for. One is **not judged**: ops n, a call through NULL;
+- the texts of the node program and of the passed unit equal those made with nothing kept; prov-sample's images and executables equal those without `--pc`, for both ISAs, `--regs` off, block and loop.
 
-Controls, each caught: a pass that drops `:from` (`--mutate lost-from`) or a copy's source (`lost-copy`); each of the logs' 60 records
-taken out; each of 156 lines' origins off by one; the address table moved by one range (6 faults; the lines' order does not see
-it, which is why a fault asks for its operation); a log beside another unit.
+Controls, each caught: a pass that drops `:from` (`--mutate lost-from`) or a copy's source (`lost-copy`), or names the wrong one of the replaced first (`first-root`); each of the
+logs' 80 records taken out; each of 156 lines' origins off by one; the address table moved by one range (at each fault; the lines' order does not see
+it, which is why a fault asks for its operation); a log beside another unit; an old table beside a new executable, or left by a build without `--pc`; another executable's core file.
+
+Not judged: arm64 executables' faults, and images' tables beyond their bytes.
 
 ### 38.6 Decisions (built as recommended, not ruled)
 
