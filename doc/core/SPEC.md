@@ -10112,6 +10112,416 @@ without it the sample says so and leaves them out, never fetching.
 - (c) A list of such programs kept by hand: a second record to keep in step with the testsuite's.
 - *Recommended: (a).*
 
+### 27.15 The libraries on the evaluator, no silent fallback (queue 796)
+
+Built on branch cr11-haskell-eval-796-1218 from 59605a40c (this host, arm64, stage 0, GOMAXPROCS 4, GOMEMLIMIT 6 GiB, under
+`ulimit -v 8 GiB`), after OCaml's queue 794 (§23.9): every closure a run leaves to hsi's interpreter is counted, by its class
+and the STG construct it stopped at, and a row with one is never equal.
+
+**What was silent.** §27.9's evaluator took a program's own modules and nothing else: every closure of the libraries a run
+entered (ghc-internal's IO, show, exceptions, the scheduler's wrappers) ran on hsi's interpreter, and neither the log nor the
+row said so (the log named only the closures the index registered). Counted afresh from hsi's own list of the closures each
+run entered (HSI_AOT_MODULES), 59605a40c's haskell-run-sample left 65 (Nfib) to 479 (runtime-threads) closures a run to hsi
+against 3 to 17 of the program's own, 1,954 in its 9 rows; the 63 programs of samples and synthetic left 15,069, every row.
+
+**The fallbacks counted** (bin/lib/core/haskell-run's `hs_fallbacks`). Each closure the core's run entered and that ran on
+hsi's interpreter is counted once by CLASS/CONSTRUCT:
+- the evaluator's refusal: corehs's log line is now `hsi KEY CLASS CONSTRUCT WHY`, CONSTRUCT the innermost STG construct being
+  made when it refused (gen's `app`, `enter`, `jump`, `con`, `tuple`, `prim`, `ffi`, `case`, `let`, `letne`, `tick`, `lit`), or
+  `lift:OP` the unit's operation being read (the lift's refusals), or `closure` (a refusal of the whole closure: its module's
+  unit unread, `read`, no closure of its name in the unit or free variables, `unit`, whether raised or returned (queue 796c,
+  L1: a returned refusal had logged an empty construct); hs_shapes' `aot-shape` lines, `hsi KEY aot-shape closure WHY`); CLASS
+  stays the fourth word, as the controls read it;
+- `module/CLASS`: its module's lowering refused (the program's, units.tsv, or a library's, the library index's list);
+- `absent/package`: a module of a package the run's index does not list; `absent/module` (queue 796c): its module lowered, no
+  `mod` line of it in the index (corehs registers no closure of a module without one, its `fn` lines kept or not);
+  `absent/noshape`: its unit listed, the closure with no shape (no `fn` line); `aot-shape/closure`: registered, never installed
+  and not logged (hs_shapes logs these, so the class comes from the log; 796's `absent/uninstalled`, unreachable, is gone);
+- `nolog`, `nolist`: a run that left no log, or no list of the closures it entered (one each).
+- (queue 796c, L8) a closure the log names `hsi` that hsi's list lacks is counted too, by the log's class: the count does not
+  rest on the list alone.
+
+rows.tsv gains three columns after DETAIL: OWN (the program's own closures on the evaluator, its modules' `core` lines), FALLBACKS
+(`CLASS/CONSTRUCT:N,...` or `-`) and their total. hs_summary prints the census (`fallbacks: T closures on hsi's interpreter in R
+rows: CLASS/CONSTRUCT n, ...`) and the refused rows by kind (their inputs, the run hsi's alone, closures left to hsi's
+interpreter); each row's line names its fallbacks. An equal row with a fallback is refused **`fallback:CLASS`** (its commonest
+class), never equal (CR11-H27 (a)); §29's `cover:CLASS` keeps precedence, and hs_cover now asks for one of the program's own
+closures on the evaluator (a library's does not make a run the evaluator's). The record (bin/lib/core/run-record) holds them
+in the format every crop's record shares (queue 796c, CR11-H37): `:fallbacks {"ROW" {"CLASS/CONSTRUCT" N ...} ...}`, a row only
+when it has a fallback, totals derived, never stored; haskell's NORM is ID OUTCOME CLASS FALLBACKS, FALLBACKS
+`CLASS/CONSTRUCT*N,...` (empty none, `-` not counted). haskell-run-sample fails on any fallback in its rows and on a row with none of its own
+closures on the evaluator (column OWN, no longer every closure).
+
+**The libraries lowered and given to every run** (`hs_libidx`, CR11-H28 (a)). Every module of the packages
+CORE_HASKELL_LIB_PKGS names (default 20: the 18 whose modules the run corpora enter, 213 modules, and ghc-prim and ghc-bignum,
+which none enters (queue 796c, L5); ghc-internal, ghc-prim, ghc-bignum, base, containers, array,
+bytestring, deepseq, directory, exceptions, file-io, filepath, mtl, os-string, process, stm, text, time, transformers, unix; of
+the pack's 46; `none` for none) is lowered by `arbace.kernel.haskell units` into the store (by its digest and the lowering's key,
+as a program's), and every closure of the lowered modules gets its shape from one `hscore aot --modules` (a library closure's
+tree is the image's, the same in every program; the program's entry the generator adds is dropped). The index, `mod` and `fn`
+lines, and the modules' list are kept in the lowering key's store, .tmp/core-haskell/units/LKEY/lib/KEY.{idx,mods} (796:
+.tmp/core-haskell/lib), KEY the lowering's key, the pack, the packages (a set, sorted) and hscore's digest; every program's index lists them after its own. The controls that edit a unit edit the program's own units only.
+
+**What the libraries needed of the evaluator.** With the libraries given, 59605a40c's corehs and lowering left 226 closures of
+the sample's 9 runs to hsi, every one by name:
+
+| class / construct | closures (the sample's 9 runs) | why | now |
+|---|---|---|---|
+| `ffi` | 124 | a library module's foreign call read from hsi's image: the image keeps the symbol hsi resolved (`sym`) and not GHC's (`raw`), so the unit's `:symbol` was compared with "" | the symbol hsi resolved compared: compile.go's cSymbol decoding a capi wrapper (`ghczuwrapperZC..ZCname` its `name`), `rtsSupportsBoundThreads` the I/O manager's pseudo-symbol (`rtsSupportsBoundThreads/io-manager`) outside the modules asking about bound threads (CR11-H29 (a)) |
+| `module/join-group` | 98 | GHC.Internal.IO.Handle.Text's lowering refused, a group of 2 recursive join points (hPutStr's writeBlocks; every program's output) | lowered (below; CR11-H26 (a)) |
+| `shape` | 4 | a Cmm primcall in a foreign call's place (`(primcall "stg_cloneMyStackzh" ...)`, collectBacktraces'), which hsi compiles to a primop (PrimE) | made as the primop hsi's node holds, its name the call's label |
+
+**Groups of recursive join points** (CR11-H26 (a)). `(letne (rec B1 ... BN) E)`, N > 1 (each join point jumping to the others:
+GHC's mutually recursive join points) is one `scf.block {:labels [J1 ... JN] :rec true}` of N + 1 regions, the body and each
+join point's handler in `:labels`' order (its block arguments its parameters), `:vars`, `:free` and `:reps` each a vector of the
+join points'; a jump to Jk from the body or from any handler an `scf.break {:label Jk}`, no `scf.loop` (a single recursive join
+point keeps §27.1's form). The lift reads it back; corehs finds each join point in hsi's tree (hsi's `Jump`s, as for one) and
+gives each its code before any body is made, so a jump from one handler to another continues at that join point's code. Five
+modules were refused for it (Handle.Text and containers' Data.Map.Internal, Data.Map.Strict.Internal, Data.Sequence.Internal,
+Data.Set.Internal); now none. The kernel's samples gain test/core/kernel/haskell_sample_joins.stg.ae (Arbace's own: groups of
+two and three join points), which 59605a40c's lowering refuses (`a group of 2 recursive join points`) and this one lowers and
+lifts back to its bytes.
+
+**Named.** No operation added. `scf.block`'s `:labels` (new), and `:vars`, `:free`, `:reps` as vectors of a group's join points
+(test/core/managed.edn's sentence); **scf 9 to 10** (c5e02ccb..., test/core/dialects.edn's new entry; `bin/core-kernel enc` 80
+checks, 0 failed). corehs's log's fourth word (CONSTRUCT), rows.tsv's columns 9 to 11, the record's `:fallbacks`, CORE_HASKELL_LIB_PKGS, the control FIND `lib:none`.
+
+**No host toolchain.** 754 found that haskell-run-sample asked the host's gcc its version: hs_env's `bin/oracle-records
+unpack` sources bin/lib/repr-c/gcc-pin.bash, whose gcc_pin_env runs `gcc -dumpfullversion` when ARBACE_GCC is unset and the
+pinned tree (.tmp/gcc-15.2.0) is absent. The packs' unpacking wants no compiler: hs_env now names none
+(`ARBACE_GCC=gcc-not-at-the-pin`, gcc-pin.bash's own word for it, unless the caller set one). This host's runs set it in their
+environment as well; one haskell-run-sample with ARBACE_GCC and ARBACE_GXX unset and a gcc, g++ and cc first on PATH that log
+each call (15:48-15:50) logged none. The samples and synthetic programs build no C (bin/ci runs only for a program with C or stubs: the
+testsuite's, not run here).
+
+**The probes, each failing first.**
+- test/core/kernel/run-judging-test.bash's `hs-fallbacks` (7 checks: hs_fallbacks by class and construct, none, nolog, nolist,
+  the commonest class, the census, the record's line): on 59605a40c's bin/lib/core (RUN_JUDGING_LIB) it fails (no hs_fallbacks),
+  now ok; its 23 other checks ok.
+- `bin/core-kernel haskell-sample`'s haskell_sample_joins: 59605a40c's lowering throws `a group of 2 recursive join points`; now
+  pass (40 judged, 0 failed).
+- haskell-run-sample with the libraries: 59605a40c's corehs leaves the 226 closures above to hsi (by its own log); now none.
+- haskell-run-sample's control **withheld-lib** (FIND `lib:none`): Nfib with its own units and no library's: judged refused
+  `fallback:absent` (65 closures, `absent/package`), never equal.
+
+**Measured** (this host; the speed the least of one run of each side):
+
+| run | programs | equal | refused (class) | timeout | closures on the evaluator (own) | on hsi's interpreter | evaluator / hsi |
+|---|---|---|---|---|---|---|---|
+| haskell-run-sample at 59605a40c (15:00-15:02 UTC) | 9, 18 controls | 9 | 0 | 0 | 60 (60) | 1,954, silent (hs_fallbacks on its logs and lists: `absent/package`; each row now `fallback:absent`) | Nfib 3.21 / 3.12 s |
+| haskell-run-sample, 5 packages (15:27-15:29) | 9, 19 controls | 9 | 0 | 0 | 2,014 (60) | 0 | Nfib 3.02 / 2.99 s (1.01x); 4.97 / 3.57 s in all |
+| samples and synthetic, libraries withheld (15:31-15:34) | 63 | 0 | 63 `fallback:absent` | 0 | 521 (521) | 15,069 `absent/package` | 34.6 / 31.9 s |
+| samples and synthetic, 5 packages (15:34-15:35) | 63 | 51 | 11 `fallback:absent` (872 closures: unix, time, directory, bytestring, text, ...) | 1 (Loop) | 14,684 | 872 | 41.9 / 32.5 s |
+| samples and synthetic, 20 packages (15:38-15:41) | 63 | 62 | 0 | 1 (Loop) | 15,556 (521) | 0 | 41.6 / 28.4 s |
+| haskell-run-sample, 20 packages, cold (15:43-15:47) | 9, 19 controls | 9 | 0 | 0 | 2,014 (60) | 0 | Nfib 3.23 / 3.18 s (1.01x); 5.51 / 3.79 s in all |
+
+The rows with the five packages first: 11 refused `fallback:absent`, 872 closures of unix, time, directory, bytestring, text,
+filepath, process, array, os-string, stm, file-io, exceptions, deepseq, transformers and mtl, hence the default's 20 (850 modules,
+every one lowered, 44,960 closures' shapes). The evaluator's verdict against hsi's record is unchanged (the two primops programs
+fail on both sides alike, §27.9). **samples/Loop** (`foldl (+) 0 [1..3000000 :: Integer]`, then `x = x + 1`'s <<loop>>) now runs
+out of memory at the cap on the core's side in both runs: alone here, hsi's side peaks at 6.69 GB (17.3 s) and the core's stops
+at 7.08 GB in use (12.4 s), where with the libraries on hsi both passed; counted a timeout (the cap's, §27.9), its fallbacks none.
+The libraries' integer and enumeration code on the evaluator holds more of the 3,000,000 thunks' heap than hsi's tree does;
+which closure's frames keep it is not found here (a follow-up: a heap profile of the core's side).
+The small programs pay for loading the library units they enter (0.2 to 0.4 s against hsi's 0.05 to 0.15 s, the units read and
+the closures made at their first entry): of the 63, 43 are over CR11-16's factor 3 (the largest LibContainers, 0.43 / 0.05 s;
+the geometric mean 3.46, 724's 1.08), every one of them a run under 0.1 s on hsi's side, the core's fixed cost about 0.25 s; the
+three runs of a second or more are within it (Nfib 0.98x, Loop's killed run 0.84x, runtime-deep 1.58x), and Nfib, the speed
+program, 1.01x in the sample. The fixed cost is the units' reading: Classes enters 26 library modules, whose units (16 MB of
+text) corehs reads whole at a module's first entry; reading a closure's forms alone when it is entered is the follow-up
+(not done here). haskell-run-sample took 1 min 44 s warm (5 packages; 1.1 GB at most) and 4 min 24 s cold with the 20 (the
+lowering's key moved: every module lowered again; with 5 packages its process 2.4 GB at its height, GOMEMLIMIT 6 GiB), so the
+gate step's `:mem-gib` 2 to 3.
+
+### 27.16 Decisions queue 796 adds (CR11-H26 to CR11-H31), not taken: what is built carries the recommended option
+
+**DECISION CR11-H26: a group of recursive join points.**
+- (a) **One `scf.block {:labels [J ...] :rec true}` of N + 1 regions, a break to any label from the body or any handler**
+  (scf 10, `:labels` new): the group as GHC writes it, each join point a handler, no state variable.
+- (b) Nested blocks and a loop over a selector (one recursive join point taking the index of the one to run and the union of
+  their arguments): no new attribute, but the unit no longer GHC's shape, and the lift and corehs undo the encoding.
+- (c) Refused by name (`join-group`), the five modules hsi's: Handle.Text's hPutStr in every program's output stays on hsi.
+- *Recommended: (a).*
+
+**DECISION CR11-H27: a row with a closure left to hsi's interpreter.**
+- (a) **Refused `fallback:CLASS` (its commonest class), never equal, even when the program's own closures all ran on the
+  evaluator; every fallback counted by class and construct in the row, the census and the record** (OCaml's CR11-O23 (a)).
+- (b) Equal, the fallbacks counted beside: the count seen, the row's verdict not the evaluator's.
+- (c) Different: a fallback is no difference of output.
+- *Recommended: (a).*
+
+**DECISION CR11-H28: the libraries on the evaluator.**
+- (a) **Every module of the packages the run corpora enter (20 of the pack's 46, CORE_HASKELL_LIB_PKGS for others or none),
+  lowered once and kept by digest, their shapes made once by `hscore aot --modules`, listed in every program's index**
+  (OCaml's CR11-O22 (a)).
+- (b) Only the modules a program enters (hsi's list from a first run, then a second run): smaller indexes, two runs a program.
+- (c) Every package of the pack (46, Cabal's 289 modules among them): nothing a program could enter left out, about three times
+  the lowering for packages no corpus program uses.
+- *Recommended: (a)*; a package a program enters outside the list is counted (`absent/package`) and refuses its row.
+
+**DECISION CR11-H29: a foreign call read from hsi's image.**
+- (a) **The symbol hsi resolved compared, as compile.go resolves it (a capi wrapper's name decoded, the I/O manager's
+  pseudo-symbol for rtsSupportsBoundThreads), when the node keeps no `raw`**: no change to hsi's images or their keys.
+- (b) hsi's image writing `raw` too: the comparison as for a program's module, but hsi's image format and its records move.
+- (c) Refused (`ffi`), as before: 124 of the sample's closures on hsi.
+- *Recommended: (a).*
+
+**DECISION CR11-H30: naming a fallback's construct.**
+- (a) **The innermost STG construct being made when the evaluator refused (gen's kind), `lift:OP` while the unit was read,
+  `closure` for the whole closure; the log's fourth word, the class kept third after the key**: the controls' and hs_summary's
+  readers unchanged.
+- (b) The class alone (as before): a count by class cannot say which construct to lower next.
+- (c) The unit operation's id: exact, but no class of construct to count by.
+- *Recommended: (a).*
+
+**DECISION CR11-H31: the libraries' fixed cost on short runs.**
+- (a) **Kept, measured and named (43 of the 63 over the factor 3, each under 0.1 s on hsi, the core about 0.25 s more); CR11-16's
+  factor judged on the speed program and the runs of a second or more; reading only the closures a run enters the follow-up**.
+- (b) The libraries back on hsi's interpreter for speed: the fallbacks this task removes, silent again or every row refused.
+- (c) The libraries' code kept compiled between runs (an image of the evaluator's closures): the cost gone, a second format to
+  keep in step with the units.
+- *Recommended: (a)*, then the follow-up; the user's to rule whether the factor binds sub-second runs.
+- **Ruled (the user, 2026-12-18): CR11-16 (b), the factor 3 measured, not judged, below 1 s on hsi**, as built; the follow-up
+  is queue 810 (§27.20).
+
+### 27.17 The main host's runs (x86_64), queue 796
+
+- hscore rebuilt (corehs changed) and the libraries' index made once (CORE_HASKELL_LIB_PKGS's default; .tmp/core-haskell/lib).
+- `bin/core-kernel haskell-run-sample` (19 controls, no fallback; 21 since 796c), `bin/core-kernel haskell --run --record` (samples,
+  synthetic: the block now with `:fallbacks` in the shared format, §27.18, a row only with one), and `--corpus testsuite-core --own --record` and nofib's
+  where their trees are (packages those enter outside the 20 counted, `absent/package`).
+- `bin/core-kernel haskell-sample`, `enc` (scf 10), and the core's steps whose keys moved with test/core/managed.edn.
+- test/core/kernel/run-judging-test.bash.
+
+### 27.18 The review's fixes (queue 796c)
+
+On branch cr11-haskell-eval-796-1218 after 7cab4f4c9 (this host, arm64, stage 0, GOMAXPROCS 4, GOMEMLIMIT 6 GiB, under
+`ulimit -v 8 GiB`): the review of 796 (H1, L1 to L8, L10; L9 is C's) fixed, each with a control that fails on 7cab4f4c9's code
+and passes now.
+
+- **H1, the lowering's key** (`hs_lkey`, CR11-H32 (a)). 724's key hashed arbace/kernel/haskell.ae, a kernel/core.ae that does
+  not exist and arbace/kernel/*.ae: not arbace/kernel.ae (whose `k/print-unit` writes every unit), arbace/string.ae,
+  arbace/walk.ae, nor the tools' host. The key is now bin/lib/core/ns-closure's `ns_closure_key` (queue 795c's helper, copied
+  byte for byte from ddbed34f2, blob 41efd13f; python-run's key, §30.7 there): the files of every namespace the tools' host loads
+  for `(require 'arbace.kernel.haskell)` and the files they `(load ...)` (15 today), and the host's bytes; once a shell, the
+  list in .tmp/core-haskell/closure.txt. Each run of the lowering writes the namespaces it loaded (CORE_HASKELL_LOADED,
+  arbace.kernel.haskell's `units`), and one beyond the key fails the step (`ns_closure_extra`). **ns-closure is the candidate for
+  the lowering key every core driver shares after the tag.** Control: run-judging-test's `hs-lkey`, in a scratch checkout with a
+  stub lowering counting its runs: an edit to arbace/kernel.ae alone moves the key and lowers the module again, and a namespace
+  beyond the key fails; 7cab4f4c9's bin/lib/core gives `1 1 1 same 0 0` (the key unmoved, nothing lowered, the extra namespace
+  unseen), now `1 1 2 moved 1 1`.
+- **L3, the library index's key and the store** (CR11-H33 (a), CR11-H34 (a)). The packages are keyed as a set, sorted; the
+  libraries' shapes are made by hscore itself (HS_EXE, whose digest the key holds), never by HS_AOT_EXE, the controls' generator
+  for a program's own shapes (796 made them with HS_AOT_EXE and keyed them by HS_EXE). The store is one directory a lowering key,
+  .tmp/core-haskell/units/KEY (the units, and the libraries' indexes in units/KEY/lib); the first run at a new key removes every
+  other key's (and 796's flat units/ and lib/), so a moved key no longer leaves its 385 MB behind; a run beside it in the same
+  checkout with another lowering is not supported (test/gate/caches.edn's row says so).
+- **L4, an empty index.** `hscore aot` that succeeds and writes no shape for the libraries' modules is refused, the index not
+  kept; every lowering's lines must be its list's, one a module in order (`hs_lower`), so `paste` can never pair a module with
+  another's unit. Control: run-judging-test's `hs-libidx` (a generator writing nothing; a lowering one line short): 7cab4f4c9
+  keeps the empty index and pairs the short lines (`0 0 1 0 0`), now both refused (`1 1 0 1 1`).
+- **L2, a withheld module.** hs_shapes logs `aot-shape` only for a `fn` line whose module has a `mod` line (corehs registers
+  nothing else), and hs_fallbacks classes a closure of a module lowered but without a `mod` line `absent/module`, one
+  registered and never installed `aot-shape/closure` (`absent/uninstalled`, unreachable, gone; CR11-H35 (a)). Control:
+  run-judging-test (the review's V2: a module's `mod` line withheld, its `fn` lines kept): 7cab4f4c9 gives
+  `2 aot-shape/closure:2` and logs the withheld closure, now `2 absent/module:1,aot-shape/closure:1` and no log line.
+- **L8, the log beyond hsi's list** (CR11-H36 (a)): a closure the log names `hsi` that the entered list lacks is counted by
+  its class. Control: run-judging-test: 7cab4f4c9 counts `0 -` for two such lines, now `2 ffi/ffi:1,read/closure:1`.
+- **L1, the construct `closure`.** corehs's refusals returned rather than raised (the module's unit unread, `read`; no
+  closure of the name, free variables, `unit`) logged an empty construct (two spaces, the log's fields shifted); install now
+  names them `closure`, as §27.15 says. Control: haskell-run-sample's **unit-unread** (Nfib's `unit.haskell` renamed, EXPECT
+  `nfib_4 read closure`, the control's third word the construct): on 7cab4f4c9's hscore the log says
+  `hsi main:Main nfib_4 read  no unit.haskell of one region` (the control fails), now `... read closure ...` (ok).
+- **L6, CR11-H27 pinned.** run-judging-test's `hs-judge` runs hs_judge end to end on a fake hscore whose two sides print alike and
+  whose core side entered a closure nothing ran: the row is refused `fallback:absent`, not equal. With hs_judge's refusal line
+  removed (a copy of bin/lib/core) it fails (`samples/Hello equal`).
+- **L7, haskell-sample in the gate** (CR11-H38 (a)). `bin/core-kernel haskell-sample [--judged N]` fails when a
+  test/core/kernel/haskell_sample*.stg.ae is not judged or the judged count is not N; the :full step `core-haskell-sample`
+  runs it with `--judged 40` (3.6 s, 0.8 GB). Control: with 59605a40c's arbace/kernel/haskell.ae (no haskell_sample_joins in
+  its list) it fails (39 judged; haskell_sample_joins not judged), rc 1; now 40, rc 0.
+- **L10, a jump in a group of join points.** haskell-run-sample's **join-group-jump**: test/core/kernel/haskell_run_joins.stg.ae
+  (haskell_sample_joins' groups with a main that prints them, the review's probe) in a pack of the control's, planned as
+  samples/Hello; run whole first (both sides `2 1 3 False True`, `three` and `parity` on the evaluator, no fallback, else the
+  control fails), then `$ja`'s jump to `$jb` made a jump to `$jc`: the core prints `3 3 3`, caught.
+- **L5, the text**: §27.15's `closure`, `absent/module` and `aot-shape/closure`, the 20 packages (the 18 the corpora enter,
+  213 modules, and ghc-prim and ghc-bignum, which none enters), the libraries' place, and caches.edn's row.
+- **`:fallbacks` in one format for every crop** (the coordinator's decision, CR11-H37): haskell's NORM column 4 is run-record's
+  FALLBACKS, `CLASS/CONSTRUCT*N,...` (empty none, `-` a row neither side ran), and bin/lib/core/run-record is queue 795c's
+  writer byte for byte (`:fallbacks {"ROW" {"CLASS" N ...} ...}`, a row only with one, totals derived; `:fallback-rows` gone);
+  a later run's check is given its slice. run-judging-test's record check fails on 7cab4f4c9 (its `:fallback-rows` line).
+
+**Runs** (this host): run-judging-test 36 checks ok (7cab4f4c9's bin/lib/core: 6 fail; the refusal removed: `hs-judge` fails);
+haskell-sample 40 judged, 0 failed; haskell-run-sample cold at the new key (the store moved: every module lowered again,
+7 min 8 s, 2.3 GB at most): 9 programs equal, 0 fallbacks, 21 controls, 0 failed, Nfib 1.00x; warm on the final scripts 2 min 38 s, 1.1 GB, the same;
+the counts unmoved but for the two new controls.
+
+### 27.19 Decisions queue 796c adds (CR11-H32 to CR11-H38), not taken: what is built carries the recommended option
+
+**DECISION CR11-H32: the lowering's key.**
+- (a) **The loaded closure of arbace.kernel.haskell as the tools' host loads it and the host's bytes (ns-closure's
+  `ns_closure_key`), each lowering's run held to it by the namespaces it loaded**: derived, never a hand list; one helper for
+  every crop (python's since 795c).
+- (b) A hand list of files (724's): misses what the list's author did not think of (arbace/kernel.ae, string.ae, walk.ae).
+- (c) The whole arbace/ tree: never stale, but every edit anywhere lowers the 850 library modules again (minutes).
+- *Recommended: (a).*
+
+**DECISION CR11-H33: the libraries' shapes and their key.**
+- (a) **Made by hscore (HS_EXE) alone, keyed by its digest, the packages as a sorted set**: a control's HS_AOT_EXE (the
+  noaot control's failing generator) never makes or moves the libraries' index.
+- (b) Made by HS_AOT_EXE and its digest keyed too: the noaot control's key would move and the libraries be made again by a
+  generator that fails.
+- *Recommended: (a).*
+
+**DECISION CR11-H34: the store's pruning.**
+- (a) **One directory a lowering key; a new key removes the others**: bounded to one key's units (183 MB today), no
+  bookkeeping; two lowerings at once in one checkout not supported.
+- (b) Not pruned, said: 385 MB a key move, removed by hand.
+- (c) Pruned by age or size: a policy to keep and test for one checkout's store.
+- *Recommended: (a).*
+
+**DECISION CR11-H35: a closure no shape ran.**
+- (a) **`absent/module` (its module's unit not in the index), `absent/noshape` (no `fn` line), `aot-shape/closure`
+  (registered, never installed: hs_shapes' log line)**; `absent/uninstalled` dropped.
+- (b) One class `absent` for all three: the count kept, the reason lost.
+- *Recommended: (a).*
+
+**DECISION CR11-H36: refusals the list does not name.**
+- (a) **Counted, by the log's class**: the log and the list each add what the other lacks.
+- (b) The mismatch fails the run: a hard stop where the count can still be made.
+- *Recommended: (a).*
+
+**DECISION CR11-H37: the record's fallbacks** (the coordinator's, taken for every crop): `:fallbacks {"ROW" {"CLASS" N ...}
+...}`, row, then class, then count, a row only when it has one, totals derived and never stored; bin/lib/core/run-record's
+writer (queue 795c) shared.
+
+**DECISION CR11-H38: haskell-sample in the gate.**
+- (a) **A :full step with its judged count pinned (`--judged 40`) and every sample file judged**: a sample dropped from the
+  lowering's list fails; essential is the user's to rule.
+- (b) Essential: 3.6 s, but the essential gate's list is the user's.
+- (c) Not a step (as before): the round trip checked only by hand.
+- *Recommended: (a).*
+
+### 27.20 The library closures a run enters, read alone (queue 810)
+
+On branch cr11-haskell-lazy-810-1218 from 46f6108c8 (this host, arm64, stage 0, CPUs 0-3, GOMAXPROCS 4, GOMEMLIMIT 6 GiB, under
+`ulimit -v 8 GiB`): CR11-16 (b)'s follow-up (CR11-H31). corehs read a library module's whole unit at its first closure's
+compilation; timed in a build with timing lines (not kept), samples/Classes's core side spent 174 ms reading 27 units (16 MB, the
+largest 50 ms) and 42 ms registering its index's 46,000 lines, of its 0.42 s (hsi 0.26 s).
+
+**The closure index** (CR11-H39 (a)). Each library unit gets `UNIT.cix` beside it in the store (haskell-run's `hs_cix`, made
+when the libraries' index is made, kept by the unit's name): `cix 1 SIZE MAKER` (the unit's bytes; MAKER since the review, below), then `NAME TAB OFF TAB LEN TAB
+SOFF TAB SLEN` a top-level closure or thunk, its operation's bytes and its `unit.global-set`'s, found from the printer's lines
+(an operation of the unit's block starts a line; brackets counted outside strings, a string's lines carried). The libraries'
+index lists it as the `mod` line's fourth field (its key's prefix `libidx-3`); a unit it cannot index has none and is read
+whole. corehs, for a module with an index, reads the index at the module's first closure and each closure's two spans alone
+(`ReadAt`), parses the two operations and lifts that one; the 850 library units' indexes are 3.3 MB, made in 28 s. The program's
+own units are read whole as before (CR11-H41 (a)). A closure's key, the lowering's key (ns-closure's) and the units are unchanged.
+
+**The guard** (CR11-H40 (a)). A closure served by the index is refused, class `index` (construct `closure`), by name, unless the
+index's SIZE is the unit's size, the first span is one `obj.closure` or `lazy.thunk` operation of one result, and the second one
+`unit.global-set` of that result whose `:name` is the closure asked for; the refusal is a fallback (§27.15), its row never equal.
+Two controls plant a wrong index for GHC.Internal.System.IO in Nfib's index (haskell-run-sample's FIND `index:swap` and
+`index:stale`, REPL the module and closures) and pass only when `print` is refused by name, class `index`, never on a difference:
+- **index-swap**: print's and print1's places swapped. On a planted build without the guard (the size check and the span checks
+  dropped) print1's bytes are compiled for print and refused `shape let` by gen (by luck, not by name): FAIL. Now `the index
+  serves ghc-internal:GHC.Internal.System.IO/print1 at 9683, not .../print`: ok.
+- **index-stale**: a copy of the unit one line longer than its index says, every place still its closure's. Without the guard
+  the run is the evaluator's, silent: FAIL. Now `index: stale, its header "cix 1 168414", the unit 168448 bytes`: ok.
+
+**Measured**, interleaved (one process at a time, each program's three runs in a rotating order, three rounds, this host pinned to
+CPUs 0-3): hsi (no units), **new** (this hscore, the closure indexes) and **old** (46f6108c8's hscore on the same index without
+the fourth field: every library unit read whole); a program's factor its core's least run over hsi's least, the 61 short
+programs of samples and synthetic (Loop, at the memory cap, §27.15, not run; Nfib apart):
+
+| | geometric mean (median runs; slowest core run) | worst | over 3 | Nfib |
+|---|---|---|---|---|
+| old (46f6108c8) | 3.69 (3.60; 5.06) | 8.40, LibContainers 0.42 / 0.05 s | 42 | 1.08 (3.23-3.34 / 2.99-3.39 s) |
+| new | **2.11** (2.05; 2.81) | **3.00**, LibPosix 0.18 / 0.06 s | **0** | **0.99** (2.97-3.12 / 2.99-3.39 s) |
+
+The sums of the least runs: old 28.12 s, new 19.30 s, hsi 13.49 s. Every program's status is alike on the three sides (Echo,
+Exc, runtime-exceptions, Trace and runtime-loop exit non-zero as their plans expect). `bin/core-kernel haskell --run --only` the
+62 (2 min 52 s): 62 equal, 0 fallbacks, 15,135 closures on the core, 0 refused. haskell-run-sample: 9 equal, 0 fallbacks, 23
+controls (withheld-lib's unchanged: `fallback:absent 65 closures`, absent/package), 0 failed, Nfib 1.03x; run-judging-test 36 ok.
+What remains of the fixed cost is mostly the registration of the index's 46,000 lines (42 ms in Classes; CR11-H42).
+
+### 27.21 Decisions queue 810 adds (CR11-H39 to CR11-H42), not taken: what is built carries the recommended option
+
+**DECISION CR11-H39: finding a library closure's bytes.**
+- (a) **A closure index beside each library unit, made by haskell-run when the libraries' index is made, its spans read alone**:
+  a run reads only the closures it enters; the index a derived file, kept with its unit.
+- (b) corehs scans the unit's bytes at the module's first closure (no file kept): no index to go stale, but every entered
+  module's whole unit still read (16 MB for Classes), only the parsing saved.
+- (c) The lowering writes one file a closure: no index, but 44,825 files, and the printer and the unit format change.
+- *Recommended: (a).*
+
+**DECISION CR11-H40: the index's guard.**
+- (a) **Every served closure checked (the unit's size, one closure operation, its `unit.global-set` naming it), else refused
+  `index` by name, a fallback**: a wrong closure never runs (review 810, L6: a stale index whose spans still hold their own
+  closures, a +1 byte shift of same size, runs them, rightly; a span that holds another is refused).
+- (b) A digest of the unit in the index, checked at the module's first closure: catches every change, but reads the whole unit
+  again (the cost back).
+- (c) None, trusting the store's content addressing: a planted or stale index runs another closure silently (index-swap,
+  index-stale).
+- *Recommended: (a).*
+
+**DECISION CR11-H41: the program's own units.**
+- (a) **Read whole, as before**: a program's modules are small, and the controls edit copies of them (an index would have to
+  follow each edit).
+- (b) Indexed too: one path, but each edit control remakes the index of its copy.
+- *Recommended: (a).*
+
+**DECISION CR11-H42: the fixed cost left.**
+- (a) **Kept, measured and named: the index's 46,000 lines parsed and registered each run (42 ms in Classes), the follow-up a
+  faster parse (no Sscanf) or the libraries' lines registered from a binary table**; no program over the factor now.
+- (b) Done here: a further change to corehs's registration with no program over the factor to show for it.
+- *Recommended: (a).*
+
+**Fixed (review)** (review 810, 2026-12-19, on cr11-haskell-lazy-810-1218 after 7b47fd8bf; each failing first at 7b47fd8bf):
+- **M1, a unit hs_cix cannot index was refused whole, not read whole.** hs_cix ended `awk ... && mv ... || rm -f ...`, whose
+  status is rm's 0, so the libraries' index named a `.cix` that was never made and corehs refused every closure of the module
+  (`index: open ...: no such file`). hs_cix now returns 1 and leaves no index for a unit it cannot index (no block, brackets
+  unbalanced, two operations on a line, a `;` or a CR outside a string, a name with a tab or an escape other than `\\` and
+  `\"`: review L1 and L2's inputs, now read whole), and `hs_modline` lists such a module without a fourth field. Controls:
+  run-judging-test's `hs-cix` (a crafted unit with a `;` comment holding a bracket: 7b47fd8bf's hs_cix returns 0 with no index,
+  FAIL; now rc 1, no index) and haskell-run-sample's **index-uncix** (FIND `index:uncix`: GHC.Internal.System.IO's unit copied
+  with such a comment; the run must be alike, no fallback, `print` on the evaluator): with 7b47fd8bf's hs_cix, FAIL (`fallbacks
+  2 index/closure:2`, 0 of the module's closures on the evaluator); now ok, read whole.
+- **M2, the index keyed by nothing but its unit.** The header is now `cix 1 SIZE MAKER`, MAKER the digest of hs_cix's own text
+  (`hs_cix_maker`, `declare -f hs_cix`); hs_cix keeps an index only when its header is the unit's size and this maker's, else
+  makes it again, and the libraries' index's key holds the maker, so a changed hs_cix remakes every index on its next run, not
+  after a hand wipe. corehs takes `cix 1 SIZE` and `cix 1 SIZE MAKER` alike. Control: run-judging-test's `hs-cix`, a wrong index
+  planted beside a unit: 7b47fd8bf keeps it (FAIL), now it is made again. The real store gained the new indexes in place of the
+  old (the same names; 850 headers with maker 964043ddf5353a9c) and one more library index (its key moved).
+- **L3**: SIZE is the unit's bytes (`wc -c`), so a unit without a final newline is indexed at its own size (7b47fd8bf: one byte
+  more, every closure refused stale); run-judging-test's `hs-cix`. **L5**: the temporary file is mktemp's. **L4**: loadIndex
+  refuses a span beyond the unit's size before any allocation of its length. **L6**: CR11-H40 (a) reworded.
+- **No record, nothing judged** (main's addition): run-record's check returned 0 with no record, so `haskell --run` judged
+  nothing and passed even with a refused row. Its first lines are now, word for word (for the OCaml and Python lines' merge):
+
+```bash
+# run_record_check FILE NORM [SLICE]: each row NORM judges that a block of FILE records equal must be equal; prints one FAIL line
+# a row and returns 1 on one (a recorded equal now refused, timeout, lost, different or unstable: queue 743's rule); a block with
+# two :fallbacks keys fails (queue 795c, M3: the reader would refuse the map); with SLICE, each row's fallbacks against SLICE's
+# block alone (queue 795c, L3), the lines run_record_write's comment names printed. No FILE: nothing judged, said by name and
+# returns 1 (review 810, the no-silent rule: a check that passes on nothing is none; --record's path, run_record_write, never
+# asks)
+run_record_check() {
+  [ -f "$1" ] || { echo "   NOTHING JUDGED: no record $1 (run with --record)"; return 1; }
+```
+
+  the rest unchanged. Control: run-judging-test's `run-record` (a missing scratch record: 7b47fd8bf passes, now `NOTHING JUDGED`).
+  Its callers: `hs_record` (bin/lib/core/haskell-run, `haskell --run` without `--record`) and `py_record` (bin/lib/core/python-run,
+  `python --run` without `--record`); OCaml's and Go's runs have checks of their own (`ocaml_run_record_check`,
+  `go_run_record_check`), not this one. No gate step runs `haskell --run` or `python --run`, and haskell-run-sample does not call
+  hs_record; it passes. With no test/core/kernel/haskell-run-results.edn or python-run-results.edn on this line (none of the
+  `*-run-results.edn` is, nor on any local branch), every `haskell --run` and `python --run` without `--record` now fails by name
+  until main records them. Haskell's record is not ISA-independent as shown: its outcomes hold Loop's timeout at the memory cap
+  (host-bound) and hsi's floating point on Go may fuse multiply-adds on arm64 and not on amd64; it is main's to write, after the
+  tag, on its host.
+- After: haskell-run-sample 9 programs equal, 0 fallbacks, 24 controls, 0 failed, Nfib 1.01x (00:19:36-00:22:58 UTC, the
+  libraries' index made again); the reviewer's cixcheck.py (an independent reader) over the store's 850 library units' new
+  indexes: 44,960 entries, 0 bad; run-judging-test 40 ok.
+
 ## 28. CR11: Go's evaluator over goi's machine (slice 2, queue 716)
 
 Built on branch cr11-go2-716-1217 from 41edd602f (slice 1, queue 708, merged after 713 and 710), this host (arm64, stage 0,

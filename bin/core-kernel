@@ -332,11 +332,13 @@
 #                                         python_run_own.py and probe (python-run-own.txt, its control own-off), the controls of
 #                                         test/core/kernel/python-run-controls.txt, the CR11-P13 probe (python_p4.ir), the speed
 #                                         program python_run_speed.py (CR11-16's factor 3)
-#        bin/core-kernel haskell-sample   CR11's Haskell round trip (SPEC.md §27, arbace.kernel.haskell): test/core/kernel/
+#        bin/core-kernel haskell-sample [--judged N]
+#                                         CR11's Haskell round trip (SPEC.md §27, arbace.kernel.haskell): test/core/kernel/
 #                                         haskell_sample.stg.ae (GHC's STG of a module) lowered to haskell_sample.core byte for
 #                                         byte and judged (STG's printer the module's bytes; lowered, printed, read back, checked,
 #                                         lifted to the module's bytes, the unit its lift's lowering), the other samples
-#                                         haskell_sample_*.stg.ae judged, and the controls
+#                                         haskell_sample_*.stg.ae judged, and the controls; fails (queue 796c) when a sample file
+#                                         of test/core/kernel/ was not judged, or with --judged N when the judged count is not N
 #        bin/core-kernel haskell [--libs | --progs] [--own] [--step N] [--from K] [--only LIST] [--record]
 #                                         the pinned packs' modules (haskell-stg-libs-O0-ghc-9.14.1's libraries, haskell-stg-progs'
 #                                         programs; --own the programs check-hsi-own.edn runs on the own libraries) each judged as
@@ -1345,7 +1347,20 @@ case ${1:-} in
   python) shift
     case " $* " in *" --run "*) . "$root/bin/lib/core/python-run"; run_python_run $(printf '%s\n' "$@" | grep -vx -- --run) ;;
       *) . "$root/bin/lib/core/python"; run_python "$@" ;; esac ;;
-  haskell-sample) arbace_tool -m arbace.kernel.haskell sample "$root" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) ;;
+  haskell-sample)
+    # (queue 796c, L7) the samples' list lives beside the lowering in arbace/kernel/haskell.ae: every sample file on disk must be
+    # judged, and the count the gate step pins (--judged N) must be the one judged, so a sample dropped from the list fails
+    shift; hj=""; [ "${1:-}" = --judged ] && { hj=$2; shift 2; }
+    [ $# = 0 ] || { echo "core-kernel haskell-sample: [--judged N]" >&2; exit 2; }
+    hso=$(arbace_tool -m arbace.kernel.haskell sample "$root" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2)); hrc=$?
+    printf '%s\n' "$hso"
+    for hf in "$root"/test/core/kernel/haskell_sample*.stg.ae; do
+      hn=$(basename "$hf" .stg.ae)
+      grep -q "^   ok   sample $hn: \|^   FAIL sample $hn: " <<< "$hso" || { echo "   FAIL sample file $hn (test/core/kernel/$hn.stg.ae) not judged: not in arbace.kernel.haskell/samples"; hrc=1; }
+    done
+    hn=$(sed -n 's/^core.haskell sample: \([0-9]*\) judged.*/\1/p' <<< "$hso")
+    if [ -n "$hj" ] && [ "$hn" != "$hj" ]; then echo "   FAIL ${hn:-no} checks judged, the step's --judged $hj"; hrc=1; fi
+    exit $hrc ;;
   haskell-run-sample) . "$root/bin/lib/core/haskell-run"; run_haskell_run_sample ;;
   haskell) shift
     case " $* " in *" --run "*) . "$root/bin/lib/core/haskell-run"; run_haskell_run $(printf '%s\n' "$@" | grep -vx -- --run) ;;

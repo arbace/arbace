@@ -12,6 +12,9 @@
 #                refused for its shape (hsi's aotInstall, hs.AOTRefused only); a run with hscore aot failing (noaot), no
 #                index (nounits) or every closure refused for its shape (aot-shape) is not the evaluator's
 #   hs-summary   haskell-run's hs_summary counts the refusals by their class (the fourth word), not the closure's name
+#   hs-fallbacks (queue 796) haskell-run's hs_fallbacks, its census and its record: every closure a run entered and left to hsi's
+#                interpreter counted once by CLASS/CONSTRUCT (the evaluator's refusal, module/CLASS, absent/package,
+#                absent/noshape; nolog, nolist), an equal row with one refused fallback:CLASS, the record's :fallbacks
 #   records      ocaml-run's and go-run's record checks: a program the record holds equal that is now refused or timeout fails
 #   ocaml-fallbacks (queue 794) ocaml-run's ocaml_fallbacks and its census and record: every unit a run left to oi (CORE_OCAML_LOG's
 #                "oi NAME CLASS OP WHY", a missing log one nolog) counted by its class and operation, and written in the record
@@ -199,6 +202,162 @@ case_hs_summary() {
     && ok "hs-summary: the refusals counted by class (shape 1, lift 1)" || bad "hs-summary: $(grep refused <<< "$out" | tr '\n' ';')"
 }
 
+# hs-fallbacks (queue 796): no closure left to hsi's interpreter silent
+case_hs_fallbacks() {
+  local w=$T/hs-fallbacks x got
+  mkdir -p "$w/log" "$w/entered" "$w/idx"
+  declare -F hs_fallbacks > /dev/null && declare -F hs_fallback_census > /dev/null || { bad "hs-fallbacks: no hs_fallbacks or hs_fallback_census in $lib/haskell-run"; return; }
+  x=$w/idx/p.tsv
+  printf 'mod\tmain:Main\t/u.core\nfn\tmain:Main main\t0x11\nfn\tmain:Main f\t0x12\nmod\tbase:B\t/b.core\nfn\tbase:B g\t0x13\nfn\tbase:B h\t0x14\n' > "$x"
+  printf 'p\t%s\n' "$x" > "$w/map.tsv"; printf 'p\tmain:Main\tunit\n' > "$w/units.tsv"
+  printf 'base:B\tunit\nbase:C\trefused\tjoin-group: a group of 2 recursive join points\n' > "$w/libmods.tsv"
+  printf 'core main:Main main\nhsi main:Main f ffi ffi a foreign call\nhsi base:B g case case on an unevaluated scrutinee\ncore base:B h\n' > "$w/log/p"
+  printf 'main:Main main\nmain:Main f\nbase:B g\nbase:B h\nbase:C k\nbase:B z\ntext:T t\nmain:Main f\n' > "$w/entered/p"
+  got=$(hs_fallbacks "$w" p)
+  [ "$got" = "5 absent/noshape:1,absent/package:1,case/case:1,ffi/ffi:1,module/join-group:1" ] \
+    && ok "hs-fallbacks: a run's closures on hsi's interpreter by class and construct ($got)" || bad "hs-fallbacks: $got"
+  printf 'core main:Main main\n' > "$w/log/q"; printf 'main:Main main\nmain:Main main\n' > "$w/entered/q"; printf 'q\t%s\n' "$x" >> "$w/map.tsv"
+  got=$(hs_fallbacks "$w" q); [ "$got" = "0 -" ] && ok "hs-fallbacks: none in a run whole on the evaluator" || bad "hs-fallbacks: a clean run gave $got"
+  got=$(hs_fallbacks "$w" r); [ "$got" = "1 nolog/-:1" ] && ok "hs-fallbacks: a run with no log counted (nolog)" || bad "hs-fallbacks: no log gave $got"
+  : > "$w/log/s"; got=$(hs_fallbacks "$w" s); [ "$got" = "1 nolist/-:1" ] && ok "hs-fallbacks: a run with no list of the closures entered counted (nolist)" || bad "hs-fallbacks: no list gave $got"
+  got=$(hs_fallback_class "absent/package:1,ffi/ffi:2,module/join-group:1"); [ "$got" = ffi ] && ok "hs-fallbacks: the commonest class ($got)" || bad "hs-fallbacks: the commonest class $got"
+  printf 'a\tequal\tpass\tpass\tpass\t3\t0\t\t1\t-\t0\nb\trefused\tpass\tpass\tpass\t3\t1\tfallback:ffi 3 closures\t1\tffi/ffi:2,module/join-group:1\t3\n' > "$w/rows.tsv"
+  got=$(hs_fallback_census "$w/rows.tsv"); grep -q '3 closures on hsi.s interpreter in 1 rows' <<< "$got" && grep -q 'ffi/ffi 2' <<< "$got" && grep -q 'module/join-group 1' <<< "$got" \
+    && ok "hs-fallbacks: the census counts the rows' closures on hsi's interpreter" || bad "hs-fallbacks: census $got"
+  local r0=$root; root=$w/root; mkdir -p "$root/test/core/kernel" "$root/bin/lib/core"; cp "$lib/run-record" "$root/bin/lib/core/"
+  hs_record "$w" "samples,synthetic" 1 > /dev/null; got=$root/test/core/kernel/haskell-run-results.edn
+  # (queue 796c: the format every crop's record shares, row, then class, then count; the equal row with none absent)
+  grep -q '^   "b" {"ffi/ffi" 2 "module/join-group" 1}}$' "$got" && grep -q '^  :fallbacks {$' "$got" && ! grep -q '"a" {' "$got" && grep -q ':refused {"fallback:ffi" 1}$' "$got" \
+    && ok "hs-fallbacks: the record maps each row with any to its classes' counts (:fallbacks)" || bad "hs-fallbacks: record $(tr '\n' ';' < "$got" 2>&1)"
+  root=$r0
+  # (queue 796c, L2) a module whose unit the index withholds (its fn lines kept, no mod line: corehs registers none of it):
+  # absent/module, never aot-shape; hs_shapes logs none of its closures
+  x=$w/idx/p2.tsv; printf 'mod	main:Main	/u.core
+fn	main:Main main	0x11
+fn	main:Main k	0x15
+fn	base:D q	0x16
+' > "$x"
+  printf 'p2	%s
+' "$x" >> "$w/map.tsv"; printf 'p2	main:Main	unit
+' >> "$w/units.tsv"; printf 'base:D	unit
+' >> "$w/libmods.tsv"
+  printf 'core main:Main main
+' > "$w/log/p2"; printf 'main:Main main
+base:D q
+main:Main k
+' > "$w/entered/p2"
+  hs_shapes "$w" p2 "$w"
+  if grep -q 'base:D q' "$w/log/p2"; then bad "hs-fallbacks: hs_shapes logged a closure of a withheld module aot-shape ($(grep 'base:D q' "$w/log/p2"))"
+  else ok "hs-fallbacks: hs_shapes logs no closure of a module the index withholds"; fi
+  got=$(hs_fallbacks "$w" p2)
+  [ "$got" = "2 absent/module:1,aot-shape/closure:1" ] \
+    && ok "hs-fallbacks: a withheld module's closure absent/module, a registered one never installed aot-shape ($got)" || bad "hs-fallbacks: withheld module gave $got"
+  # (queue 796c, L8) a refusal the log names for a closure hsi's list lacks is counted all the same
+  printf 'core main:Main main
+hsi text:T u ffi ffi a foreign call
+hsi text:T v read closure its unit unread
+' > "$w/log/p8"; printf 'main:Main main
+' > "$w/entered/p8"
+  printf 'p8	%s
+' "$x" >> "$w/map.tsv"
+  got=$(hs_fallbacks "$w" p8)
+  [ "$got" = "2 ffi/ffi:1,read/closure:1" ] && ok "hs-fallbacks: the log's refusals of closures the list lacks counted ($got)" || bad "hs-fallbacks: the log beyond the list gave $got"
+}
+
+# hs-lkey (queue 796c, H1): the lowering's key is its loaded closure's: in a scratch checkout (bin/lib and the closure's files of
+# arbace.kernel.haskell), an edit to arbace/kernel.ae alone (no file of arbace/kernel/) moves the key, and hs_units lowers its
+# module again (the lowering a stub counting its runs); a lowering that loaded a namespace beyond the key fails the step
+case_hs_lkey() {
+  local kr=$T/lkey/root exe n0 n1 n2 k1 k2 got
+  exe=$(. "$here/bin/lib/host.bash"; arbace_host_exe 2> /dev/null) || { bad "hs-lkey: no tools host"; return; }
+  rm -rf "$T/lkey"; mkdir -p "$kr/bin" "$kr/m/p" "$T/lkey/w"; cp -r "$here/bin/lib" "$kr/bin/lib"; cp "$lib"/* "$kr/bin/lib/core/"; : > "$kr/VERSION"
+  (cd "$here" && . bin/lib/core/ns-closure && ns_closure_files "$exe" "$here" arbace.kernel.haskell) > "$T/lkey/files" || { bad "hs-lkey: no closure"; return; }
+  (cd "$here" && tar -cf - -T "$T/lkey/files") | tar -xf - -C "$kr"
+  printf '(stg/module {:unit "main" :module "Main"})\n' > "$kr/m/p/Main.stg.ae"
+  got=$( ARBACE_HOST_EXE=$exe; CORE_HASKELL_LIB_PKGS=none; HS_AOT_EXE=/bin/false; HS_EXE=/bin/false; HS_LIBS=/nonexistent; HS_IMAGE=/nonexistent
+    . "$lib/haskell-run" || exit 1; root=$kr
+    # the stub lowering: one unit a module, its run counted, the namespaces it loaded those of the key (LKEY_EXTRA one more)
+    arbace_tool() { local o=$4 l=$5 id f; echo x >> "$T/lkey/runs"
+      { sed 's/\.ae$//; s,/,.,g; s/_/-/g' "$T/lkey/files"; [ -z "${LKEY_EXTRA:-}" ] || echo "$LKEY_EXTRA"; } > "${CORE_HASKELL_LOADED:-/dev/null}"
+      while IFS=$'\t' read -r id f; do : > "$o/u.core"; printf '%s\tunit\t%s\n' "$id" "$o/u.core"; done < "$l"; }
+    hs_store=$T/lkey/store; : > "$T/lkey/runs"
+    hs_units "$T/lkey/w" <<< "p	$kr/m/p" > /dev/null 2>&1; k1=${HS_LKEY:-$(hs_lkey)}; n0=$(wc -l < "$T/lkey/runs")
+    hs_units "$T/lkey/w" <<< "p	$kr/m/p" > /dev/null 2>&1; n1=$(wc -l < "$T/lkey/runs")
+    echo ';; an edit' >> "$kr/arbace/kernel.ae"; unset HS_LKEY
+    hs_units "$T/lkey/w" <<< "p	$kr/m/p" > /dev/null 2>&1; k2=${HS_LKEY:-$(hs_lkey)}; n2=$(wc -l < "$T/lkey/runs")
+    echo ';; another' >> "$kr/arbace/kernel.ae"; unset HS_LKEY; e=0
+    printf '(ns arbace.lkey-extra)\n' > "$kr/arbace/lkey_extra.ae"; LKEY_EXTRA=arbace.lkey-extra
+    hs_units "$T/lkey/w" <<< "p	$kr/m/p" > /dev/null 2> "$T/lkey/extra.err" || e=1
+    echo "$n0 $n1 $n2 $([ "$k1" != "$k2" ] && echo moved || echo same) $e $(grep -c 'outside its key' "$T/lkey/extra.err")" )
+  [ "$got" = "1 1 2 moved 1 1" ] && ok "hs-lkey: an edit to arbace/kernel.ae alone moves the key and lowers again; a namespace beyond the key fails" \
+    || bad "hs-lkey: runs, key, beyond the key: $got (want 1 1 2 moved 1 1)"
+}
+
+# hs-libidx (queue 796c, L4): the library index made of a generator that succeeded and wrote no shape is refused, never kept
+# (it would stand for every later run at its key); a lowering that wrote fewer lines than its list's modules fails
+case_hs_libidx() {
+  local d=$T/libidx got
+  rm -rf "$d"; mkdir -p "$d/libs/p" "$d/w" "$d/store"
+  printf '(stg/module {:unit "p" :module "A"})\n' > "$d/libs/p/A.stg.ae"; printf '(stg/module {:unit "p" :module "B"})\n' > "$d/libs/p/B.stg.ae"
+  printf 'arbace/kernel/haskell.ae\n' > "$d/files"; printf '#!/bin/sh\nexit 0\n' > "$d/hscore"; chmod +x "$d/hscore"
+  printf 'x\t%s\n' "$d" > "$d/w/progs.tsv"
+  got=$( HS_EXE=$d/hscore HS_LIBS=$d/libs HS_IMAGE=/nonexistent CORE_HASKELL_LIB_PKGS=p
+    . "$lib/haskell-run" || exit 1
+    hs_store=$d/store; HS_LKEY=libidx-test; HS_LKEY_FILES=$d/files
+    arbace_tool() { local o=$4 l=$5 id f; echo arbace.kernel.haskell > "${CORE_HASKELL_LOADED:-/dev/null}"
+      while IFS=$'\t' read -r id f; do [ -n "${LIBIDX_SHORT:-}" ] && [ "${f##*/}" = B.stg.ae ] && continue
+        : > "$o/${f##*/}.core"; printf '%s\tunit\t%s\n' "$id" "$o/${f##*/}.core"; done < "$l"; }
+    LIBIDX_SHORT=1 hs_libidx "$d/w" > /dev/null 2> "$d/short.err"; a=$?
+    hs_libidx "$d/w" > /dev/null 2> "$d/empty.err"; b=$?
+    echo "$a $b $(find "$d/store" -name '*.idx' -path '*/lib/*' | wc -l) $(grep -c 'not its list' "$d/short.err") $(grep -c 'no index kept' "$d/empty.err")" )
+  [ "$got" = "1 1 0 1 1" ] && ok "hs-libidx: an index of no shape refused and not kept; a lowering short of its list fails" \
+    || bad "hs-libidx: short, empty, kept, said: $got (want 1 1 0 1 1)"
+}
+
+# hs-cix (review 810): the closure index of a crafted unit. M1: a unit hs_cix cannot index (a ; comment holding a bracket) gets
+# no index, hs_cix fails, and the libraries' index lists it without a fourth field (corehs reads it whole); M2: an index another
+# maker wrote is made again, not kept; L3: a unit without a final newline is indexed at its own size
+case_hs_cix() {
+  local d=$T/cix got a b c x
+  rm -rf "$d"; mkdir -p "$d"
+  { printf '(core/unit {:next-id 9 :source {:crop :haskell :unit "lib/p/A"}})\n(type-alias-def "any" (dialect-type "obj" "any" {}))\n'
+    printf '(op [] unit.haskell [] :regions [\n(region\n(block nil [] :id 2\n'
+    printf '(op [%%0] lazy.thunk [] :regions [\n(region\n(block nil [] :id 4\n(op [%%1] unit.global-get [] :attrs {:name "p:A/x(]"} :id 5)\n(op [] core.return [%%1] :id 6)\n)\n)\n] :attrs {:free [] :update true} :id 3)\n'
+    printf '(op [] unit.global-set [%%0] :attrs {:name "p:A/f" :reps :L} :id 7)\n)\n)\n] :id 1)\n'; } > "$d/u.core"
+  { sed -n 1,3p "$d/u.core"; printf ';; a comment with a ( in it\n'; sed -n '4,$p' "$d/u.core"; } > "$d/c.core"
+  head -c -1 "$d/u.core" > "$d/n.core"
+  hs_cix "$d/c.core"; a=$?
+  [ "$a" != 0 ] && [ ! -e "$d/c.cix" ] && ok "hs-cix: a unit it cannot index (a ; comment with a bracket) fails, no index (M1)" || bad "hs-cix: the unindexable unit gave rc $a, index $(ls "$d"/c.cix* 2>&1 | tr '\n' ' ')"
+  hs_cix "$d/u.core"; b=$(head -1 "$d/u.cix" 2>/dev/null); x=$(sed -n 2p "$d/u.cix" 2>/dev/null)
+  printf 'cix 1 %s\np:A/f\t0\t9\t0\t9\n' "$(wc -c < "$d/u.core")" > "$d/u.cix"
+  hs_cix "$d/u.core"; c=$(sed -n 2p "$d/u.cix")
+  [ -n "$x" ] && [ "$c" = "$x" ] && ok "hs-cix: an index another maker wrote is made again, not kept (M2)" || bad "hs-cix: the planted index kept: [$c] where [$x]"
+  hs_cix "$d/n.core"; got=$(head -1 "$d/n.cix" 2>/dev/null | cut -d' ' -f1-3)
+  [ "$got" = "cix 1 $(wc -c < "$d/n.core")" ] && ok "hs-cix: a unit without a final newline indexed at its size ($got) (L3)" || bad "hs-cix: no final newline: header [$got], the unit $(wc -c < "$d/n.core") bytes"
+}
+
+# hs-judge (queue 796c, L6): CR11-H27 end to end, hs_judge on a fake hscore whose two sides print alike and whose core side left a
+# closure to hsi's interpreter: the row is refused fallback:CLASS, never equal
+case_hs_judge() {
+  local w=$T/judge f=$T/judge-hscore got
+  rm -rf "$w"; mkdir -p "$w/la" "$w/res" "$w/idx"
+  printf '#!/bin/sh
+if [ -n "$CORE_HASKELL_UNITS" ]; then
+  echo "core main:Main main" >> "$CORE_HASKELL_LOG"
+  printf "main:Main main\\nbase:B g\\n" >> "$HSI_AOT_MODULES"
+fi
+printf "Hello, world!\\n"
+' > "$f"; chmod +x "$f"
+  printf 'samples/Hello\037%s\037Hello.hs\037-\037-\037Hello\037-\037plain\037-\037-\037-\037-\037-\n' "$root/test/haskell/eval/samples" > "$w/plan.tsv"
+  : > "$w/la/samples_Hello"
+  printf 'mod\tmain:Main\t/x.core\nfn\tmain:Main main\t0x1\n' > "$w/idx/p.tsv"
+  printf 'samples/Hello\t%s\n' "$w/idx/p.tsv" > "$w/map.tsv"; printf 'samples/Hello\tmain:Main\tunit\n' > "$w/units.tsv"; : > "$w/libmods.tsv"
+  ( HS_EXE=$f HS_LIBS=/nonexistent HS_IMAGE=/nonexistent HS_PROGS=/nonexistent HSI_TIMEOUT=10 HSI_CPU_CAPS=""; hs_judge "$w" 1 > /dev/null 2>&1 )
+  got=$(cut -f1,2,8,10 "$w/rows.tsv" 2>/dev/null)
+  [ "$(cut -f2 <<< "$got")" = refused ] && grep -q $'\tfallback:absent 1 closures' <<< "$got" && grep -q $'\tabsent/package:1$' <<< "$got" \
+    && ok "hs-judge: a row alike on both sides with a closure on hsi's interpreter refused fallback:absent, not equal" || bad "hs-judge: $(tr '\t\n' ' ;' <<< "$got")"
+}
+
 # records: a record's :equals, rows now refused and timeout
 case_records() {
   local d=$T/records l
@@ -230,6 +389,10 @@ case_run_record() {
     ok "run-record: a row recorded equal in either slice now timeout or refused fails; a row of no block does not"
   else bad "run-record: the check: $(tr '\n' ';' <<< "$out")"; fi
   run_record_check "$d/r.edn" "$d/n1" > /dev/null && ok "run-record: the recorded rows again pass" || bad "run-record: the recorded rows fail their own record"
+  # (review 810) no record: nothing judged, failed by name, never passed
+  if out=$(run_record_check "$d/absent.edn" "$d/n1"); then bad "run-record: no record passed ($out)"
+  elif grep -q "NOTHING JUDGED: no record $d/absent.edn (run with --record)" <<< "$out"; then ok "run-record: no record fails by name (NOTHING JUDGED)"
+  else bad "run-record: no record failed without its name: $out"; fi
   # py_record and hs_record: the rows normalized
   mkdir -p "$d/py" "$d/hs"
   printf 'p/a\trefused\tx\tx\tx\tx\tx\t0\t0\t\t0\t-\tnounit:control\n' > "$d/py/rows.tsv"
@@ -246,7 +409,7 @@ case_run_record() {
 }
 
 load python-run && { case_py_logs; case_lib_test; }
-load haskell-run && { case_hs_cover; case_hs_summary; }
+load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; case_hs_judge; case_hs_lkey; case_hs_libidx; case_hs_cix; }
 if [ -f "$lib/run-record" ]; then load run-record; fi
 case_run_record
 # ocaml-fallbacks (queue 794): no fallback to oi silent
