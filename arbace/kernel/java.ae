@@ -33,7 +33,8 @@
   - a lambda or a method reference obj.closure {:iface} (CR9b-12 (a)), its class interp's lambda class, its method
     calling the closure.
   A kind not lowered is refused by name (core-refused: KIND), a recorded class, never a skip (CR9b-13 (a)); a serializable
-  lambda written by serialization refuses at run time (CR9b-24 (a), refuse-at-run!)."
+  lambda or method reference is interp's (its class's fields the captured values, its body a region of the unit taking
+  them: CR9b-24 (b), queue 738), so that it serializes."
   (:require [arbace.kernel :as k]
             [arbace.kernel.corejrt :as cj]
             [arbace.kernel.clojure :as kc]
@@ -112,6 +113,17 @@
 ;;             probes, test/core/kernel/java_probes, catch it: lost updates, holdsLock false, wait's
 ;;             IllegalMonitorStateException, SPEC §24.12)
 ;;   break     a break out of a for-each its continue, out of a loop with no values its next turn
+;; queue 738 (CR9b's phase 3, the whole set; each found by a moved verdict of the set or a probe, SPEC §24.13):
+;;   super-clone  super.clone() (Object's) by the host's objectMethod, the pilot's: an equals, a Boolean (t03253, t03255)
+;;   field-by-name  a field no name finds (two captures of one name) refused, not read by its index (t05950 core-refused)
+;;   world-super  a method no reflective method names called without the world superclass's superCall (interp's CallV
+;;             path for a protected method of the world: AbstractMethodError, t04334 t04341 t04383 t04418 t04436 t04437)
+;;   outer-pats  a lambda's body sees no pattern binding of the function it is made in (t06349, t06357 core-refused)
+;;   serial-refuse  a serializable lambda or method reference made as any lambda, its writeReplace refusing at run time
+;;             (CR9b-24 (a), the phase 2's: t04763 t04769 t04775 t05964 t06159 t06200 t06256 t06257 t06258 core-refused)
+;; queue 802 (CR9b-42's frames, SPEC §24.16):
+;;   lines     no call's :loc (CR9b-46): the Java frames' lines unknown (-1) at core, as before (p802's Frames probe; t06142
+;;             t06143 once jrt drops the core's frames, CR9b-45)
 
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 
@@ -127,10 +139,29 @@
 
 (defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
 
-(defn- mk-op [results nm operands & {:keys [regions attrs]}]
+(defn- mk-op [results nm operands & {:keys [regions attrs loc]}]
   (apply list (concat ['op (vec results) nm (vec operands)]
                       (when (seq regions) [:regions (vec regions)])
-                      (when (seq attrs) [:attrs attrs]))))
+                      (when (seq attrs) [:attrs attrs])
+                      (when loc [:loc loc]))))
+
+(def ^:dynamic *line*
+  "The Java line of the node being lowered (:java-line: a class read with its Java lines, repr/java read --line-numbers), the
+  innermost around it, or nil: interp's *line* (CR9b-46)."
+  nil)
+
+(def ^:dynamic *java-file*
+  "The source file of the class whose bodies are lowered (interp's Rt/sourceFile: its top-level class's simple name), a
+  call's :loc's file."
+  nil)
+
+(defn- call-loc
+  "Operation nm's location: a call's (obj.call, obj.new) the Java line around it, (file-loc FILE LINE 0) as the core's
+  locations are (SPEC §5), which the evaluator sets as the Java frame's line before the call (CR9b-46); nil for another
+  operation, with no line, or under the control lines."
+  [nm]
+  (when (and *line* (or (= nm 'obj.call) (= nm 'obj.new)) (not (ctl? "lines")))
+    (list 'file-loc (or *java-file* "") (int *line*) 0)))
 
 (defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [x] [x any-t]) args)] ops))))
 
@@ -143,7 +174,7 @@
   (if (dead?)
     none
     (let [r (fresh)]
-      (vswap! *blk* update :ops conj (mk-op [r] nm (vec operands) :regions regions :attrs attrs))
+      (vswap! *blk* update :ops conj (mk-op [r] nm (vec operands) :regions regions :attrs attrs :loc (call-loc nm)))
       r)))
 
 (defn- term!
@@ -283,7 +314,8 @@
   (if (dead?)
     none
     (let [_ (when (and control (= control (str "refuse:" (name (:op an))))) (refuse (:op an) "the control " control))
-          v (lower* env an)]
+          l (:java-line an)
+          v (if (and l (not= l *line*)) (binding [*line* l] (lower* env an)) (lower* env an))]
       (count! (:op an) :lowered)
       v)))
 
@@ -313,6 +345,14 @@
     (assoc-in env [:locals (:id b)] {:place (emit! 'place.local [v])})
     (assoc-in env [:locals (:id b)] {:v v})))
 
+(defn- pat-of
+  "The place of pattern binding id in env: its function's, else an enclosing function's (queue 738: a lambda's body
+  reads a pattern binding of the function it is made in, as any captured local, through the closure's frame copy:
+  t06349, t06357), nil when none has it."
+  [env id]
+  (or (some-> (:pats env) deref (get id))
+      (when-not (ctl? "outer-pats") (some #(get @% id) (:outer-pats env)))))
+
 (defn- class-info [n] (some-> (interp/klass n) .-info))
 
 (defn- field-name
@@ -322,7 +362,10 @@
   (if (ctl? "capture-index")
     (:name (nth (:fields (class-info n)) idx))
     (or (some (fn [[nm i]] (when (= i idx) nm)) (:field-index (class-info n)))
-        (refuse :local "no field " idx " in " n))))
+        ;; queue 738: a field no name finds, interp's by its index alone: two captures of one name (two enclosing
+        ;; instances captured as this$0 by a class in a constructor's prologue, val$this$0 twice: t05950), the
+        ;; member "C/#I", which the world reads and writes by the index
+        (if (ctl? "field-by-name") (refuse :local "no field " idx " in " n) (str "#" idx)))))
 
 (defn- this-val [env] (or (:this env) (refuse :local "no receiver here")))
 
@@ -330,7 +373,7 @@
   "Binding b's value in env: its value, its place read, the receiver, or a captured value read from the receiver's
   fields (a local or anonymous class's val$x, an outer instance's this$0, through the enclosing instances)."
   [env b]
-  (let [e (or (get-in env [:locals (:id b)]) (some-> (:pats env) deref (get (:id b)) (#(hash-map :place %))))]
+  (let [e (or (get-in env [:locals (:id b)]) (some-> (pat-of env (:id b)) (#(hash-map :place %))))]
     (cond
       (:place e) (emit! 'place.get [(:place e)])
       e (:v e)
@@ -937,7 +980,7 @@
   (System/exit 125))
 
 (defn- serial-refusal!
-  "CR9b-24 (a): a serializable lambda's or method reference's class k (its Serializable marker interp's lambda-markers)
+  "CR9b-24 (a), the control serial-refuse's since queue 738 (CR9b-24 (b) is built): a serializable lambda's or method reference's class k (its Serializable marker interp's lambda-markers)
   made as any lambda's, its one field the closure; its writeReplace (as interp's serial-lambda! sets it, when the world
   has SerialLambdas) refuses at run time by name, since the closure's captures are a copy of its frame, not the
   SerializedLambda's captured arguments (JCS169 (a))."
@@ -976,15 +1019,88 @@
     (swap! lambda-klasses assoc id k)
     id))
 
-(declare fn-region)
+(declare fn-region add-entry! mutables)
+
+;; CR9b-24 (b) (queue 738): a serializable lambda or method reference as interp makes it, so that it serializes. Its
+;; class's fields are the captured values (the receiver first), its SAM's method a Meth whose frame takes them
+;; (cslots, Meth/capture) and whose body calls the implementation: a region of its own, an entry of the unit, the
+;; captured values and the SAM's arguments its block arguments (javac's lambda$m$N with its captures as parameters).
+;; The object is made by obj.new {:class} and its fields set by obj.set (C/#I), the class registered here by a name of
+;; its own; interp's serial-lambda! registers it with SerialLambdas (its factory makes the object from the captured
+;; values) and gives it the writeReplace of a SerializedLambda.
+
+(defonce ^:private serial-klasses (atom {}))
+
+(defn- serial-lambda!
+  "A serializable lambda's or method reference's object (CR9b-24 (b)): vals the captured values (the receiver first) of
+  types cts; ps the SAM's parameter types, ret its result; body-fn of the implementation's env and its block arguments
+  (the captured values', then the parameters') gives its value; impl the SerializedLambda's [kind class name signature]."
+  [env an vals cts ps ret lname impl body-fn]
+  (let [n (count vals)
+        k (#'interp/new-lambda-klass (:class env) (:fi an) (#'interp/lambda-markers an) n)
+        sam (:sam an)
+        mt (Compiler$CF$Meth. k (:name sam) (:desc sam) (int 1))
+        nr (atom 0) np (atom 0)
+        slot (fn [d] (case (interp/kind d) (\J \D) (let [i @np] (swap! np inc) i) (let [i @nr] (swap! nr inc) i)))
+        cslots (mapv slot cts)
+        pslots (mapv slot ps)
+        v (arbace.lang.Var/create)
+        cn (str (cname (:class env)) "$$SerialLambda" (swap! lambda-ids inc))
+        key (str (or lname "ref") "$" (subs cn (inc (.lastIndexOf cn "$"))) (t/method-desc (concat cts ps) ret))]
+    (when lname (set! (.-lambdaName k) lname))
+    (set! (.-ret mt) (char (tc ret)))
+    (set! (.-cslots mt) (int-array cslots))
+    (set! (.-ctypes mt) (char-array (map tc cts)))
+    (set! (.-pslots mt) (int-array pslots))
+    (set! (.-ptypes mt) (char-array (map tc ps)))
+    (set! (.-nr mt) (int @nr))
+    (set! (.-np mt) (int @np))
+    (set! (.-body mt) (Compiler$CF$VarInvoke. v (interp/nodes (map (fn [d sl] (Compiler$CF$Local. (char (tc d)) (int sl)))
+                                                                   (concat cts ps) (concat cslots pslots)))))
+    (#'interp/lambda-done! k mt (:bridges sam))
+    (#'interp/serial-lambda! k an n impl)
+    (swap! serial-klasses assoc (iname cn) k)
+    ;; the implementation: a function of its own (no frame of the enclosing one), its env's locals the captured values
+    (let [cargs (vec (repeatedly n fresh))
+          pargs (vec (repeatedly (count ps) fresh))
+          ienv (assoc env :locals {} :pats nil :outer-pats nil :targets {} :this nil)
+          r (fn-region ienv ret (into cargs pargs) (fn [fenv] (body-fn fenv cargs pargs)))]
+      (count! [(:op an) :serializable] :lowered)
+      (add-entry! (:class env) key r v))
+    (let [o (emit! 'obj.new [] :attrs {:class cn})]
+      (doseq [[i x] (map-indexed vector vals)]
+        (emit! 'obj.set [o x] :attrs {:member (member (iname cn) (str "#" i))}))
+      o)))
+
+(defn- serial? [an] (and (:serializable an) (not (ctl? "serial-refuse")) (not (ctl? "serializable"))))
+
+(defn- serial-lambda-of
+  "A serializable lambda (CR9b-24 (b)): its captures interp's (the boundary's: the receiver when it uses this, then the
+  captured locals), its implementation javac's lambda$m$N with them as its first parameters."
+  [env an]
+  (let [b (:boundary an)
+        inst? (boolean @(:uses-this b))
+        caps (vec @(:captures b))
+        params (:params an) ret (:ret an)
+        cts (concat (when inst? ["Ljava/lang/Object;"]) (map :type caps))]
+    (serial-lambda! env an (vec (concat (when inst? [(this-val env)]) (map #(local-val env %) caps)))
+                    cts (map :type params) ret (:name an)
+                    [(if inst? 7 6) (:class env) (:name an) (t/method-desc (concat (map :type caps) (map :type params)) ret)]
+                    (fn [fenv cargs pargs]
+                      (let [[this cargs] (if inst? [(first cargs) (rest cargs)] [nil cargs])
+                            fenv (cond-> fenv this (assoc :this this))
+                            fenv (reduce (fn [e [bb x]] (bind e bb x)) fenv (map vector (concat caps params) (concat cargs pargs)))]
+                        (lower (assoc fenv :mutables (mutables [(:body an)])) (:body an)))))))
 
 (defmethod lower* :lambda [env an]
+  (if (serial? an)
+    (serial-lambda-of env an)
   (let [params (:params an) ret (:ret an)
         id (lambda-klass! env an (map :type params) ret (:name an))
         args (vec (repeatedly (count params) fresh))
         r (fn-region env ret args (fn [fenv] (let [fenv (reduce (fn [e [b x]] (bind e b x)) fenv (map vector params args))]
                                                (lower (assoc fenv :mutables (into (:mutables env) (:mutables fenv))) (:body an)))))]
-    (emit! 'obj.closure [] :attrs {:iface (cname (:fi an)) :lambda id :name (:name an)} :regions [r])))
+    (emit! 'obj.closure [] :attrs {:iface (cname (:fi an)) :lambda id :name (:name an)} :regions [r]))))
 
 (defmethod lower* :method-ref [env an]
   (let [{:keys [kind owner name desc]} an
@@ -995,11 +1111,8 @@
         recv (when (= kind :bound)
                (let [r (lower env (:recv an))]
                  (if (:null-check an) (null-checked! r) r)))
-        id (lambda-klass! env an ips iret nil)
-        args (vec (repeatedly (count ips) fresh))
         conv-args (fn [vs ps tps] (mapv (fn [v p tp] (value-convert v p tp)) vs ps tps))
-        r (fn-region env iret args
-                     (fn [fenv]
+        body (fn [recv args]
                        (let [private? (and (crop-class? owner)
                                            (some #(and (= name (:name %)) (= desc (:desc %)) (pos? (bit-and (or (:flags %) 0) 2)))
                                                  (:methods (a/decl owner))))
@@ -1016,8 +1129,15 @@
                                              o)
                                            (emit! 'obj.new (conv-args args ips mps) :attrs {:member (member owner "<init>") :desc desc})))
                              rt (if (= kind :new) (t/internal->desc owner) mret)]
-                         (if (= iret "V") (do call nil) (value-convert call rt iret)))))]
-    (emit! 'obj.closure [] :attrs {:iface (cname (:fi an)) :lambda id :ref (str (cname owner) "/" name)} :regions [r])))
+                         (if (= iret "V") (do call nil) (value-convert call rt iret))))]
+    (if (serial? an)
+      (serial-lambda! env an (if recv [recv] []) (if recv ["Ljava/lang/Object;"] []) ips iret nil
+                      [(case kind :static 6 :new 8 (if (env/interface? owner) 9 5)) owner name desc]
+                      (fn [_ cargs pargs] (body (first cargs) pargs)))
+      (let [id (lambda-klass! env an ips iret nil)
+            args (vec (repeatedly (count ips) fresh))
+            r (fn-region env iret args (fn [_] (body recv args)))]
+        (emit! 'obj.closure [] :attrs {:iface (cname (:fi an)) :lambda id :ref (str (cname owner) "/" name)} :regions [r])))))
 
 (defmethod lower* :fi-adapter [env an] (refuse :fi-adapter "a Clojure fn as a functional interface"))
 (defmethod lower* :assert [env an]
@@ -1064,7 +1184,8 @@
   bindings declared at its entry."
   [env ret args f]
   (let [pats (atom {}) order (atom [])
-        fenv (assoc env :pats pats :pat-order order :targets {} :ret ret)]
+        fenv (assoc env :pats pats :pat-order order :targets {} :ret ret
+                    :outer-pats (if-let [p (:pats env)] (cons p (:outer-pats env)) (:outer-pats env)))]
     (binding [*blk* (volatile! {:ops [] :dead false})]
       (let [v (f fenv)]
         (when-not (dead?)
@@ -1294,6 +1415,24 @@
       [(interp/desc->class n) nil]
       (if-let [k (interp/klass n)] [(.-cls k) k] [(interp/internal->class n) nil]))))
 
+(defn- world-method-of
+  "A call of method key, which no reflective method of the owner names, on o (interp's CallV/reflect, its rm nil): a
+  protected method of the nearest world superclass of o's crop class (its superCall; queue 738: PrintStream's
+  clearError, ObjectOutputStream's enableReplaceObject, t04334, t04383), else o's class's public method of the key
+  (an interface of the crop on an object of the world), else a proxy's handler, else an AbstractMethodError."
+  [o ^String key ^objects args]
+  (let [h (host)
+        c (when-not (ctl? "world-super") (some-> (.klassOf h o) .worldSuper))
+        r (if c (try (.superCall h o c key args) (catch UnsupportedOperationException _ ::none)) ::none)]
+    (if-not (identical? r ::none)
+      r
+      (if-let [m2 (Compiler$CF$Rt/receiverMethod o key)]
+        (.invoke h m2 o args)
+        (if-let [pm (when (java.lang.reflect.Proxy/isProxyClass (class o)) (Compiler$CF$Rt/proxyMethod o key))]
+          (try (.invoke (java.lang.reflect.Proxy/getInvocationHandler o) o pm args)
+               (catch Throwable e (throw (Compiler$CF$Rt/unwrap e))))
+          (throw (AbstractMethodError. (str (.getName (class o)) "." key))))))))
+
 (defn- world-call [a nargs]
   (let [[owner nm] (split-member (:member a)) desc (:desc a) key (str nm desc) h (host)
         k (when-not (t/array? owner) (interp/klass owner))
@@ -1316,7 +1455,12 @@
           (fn [^objects vs] (.invoke ^Compiler$CF$Meth mt (null-check (aget vs 0)) (rest-args vs)))
           (if (and (#{"toString" "hashCode" "equals" "clone"} nm)
                    (= (interp/real-method owner nm desc) (interp/find-method Object nm desc)))
-            (fn [^objects vs] (.objectMethod h nm (null-check (aget vs 0)) (when (> (alength vs) 1) (aget vs 1))))
+            (if (and (= nm "clone") (not (ctl? "super-clone")))
+              ;; queue 738: super.clone() as interp's ObjectCall, the copy by Rt/cloneOf, else Object's clone by the host
+              ;; (the host's objectMethod answers toString, hashCode and equals: a clone there was an equals, a Boolean)
+              (fn [^objects vs] (let [o (null-check (aget vs 0))]
+                                  (or (Compiler$CF$Rt/cloneOf o) (.superCall h o Object "clone()Ljava/lang/Object;" (object-array 0)))))
+              (fn [^objects vs] (.objectMethod h nm (null-check (aget vs 0)) (when (> (alength vs) 1) (aget vs 1)))))
             (let [c (loop [kk k] (if kk (if (.-sup kk) (recur (.-sup kk)) (.-superClass kk)) (interp/internal->class owner)))]
               (fn [^objects vs] (.superCall h (null-check (aget vs 0)) c key (rest-args vs)))))))
 
@@ -1333,15 +1477,13 @@
                 (if-let [m (when-let [ok (.klassOf h o)] (.virtual ok key))]
                   (.invoke ^Compiler$CF$Meth m o args)
                   (cond
-                    (nil? rm) (if-let [m2 (Compiler$CF$Rt/receiverMethod o key)]
-                                (.invoke h m2 o args)
-                                (throw (AbstractMethodError. (str (.getName (class o)) "." key))))
+                    (nil? rm) (world-method-of o key args)
                     obj-clone (or (Compiler$CF$Rt/cloneOf o) (.invoke h rm o args))
                     :else (.invoke h rm o args))))))))
       (throw (ex-info (str "corejrt: obj.call :dispatch " (:dispatch a)) {})))))
 
 (defn- world-alloc [cn]
-  (let [k (or (interp/klass (iname cn)) (throw (ex-info (str "corejrt: no crop class " cn) {})))]
+  (let [k (or (interp/klass (iname cn)) (@serial-klasses (iname cn)) (throw (ex-info (str "corejrt: no crop class " cn) {})))]
     (fn []
       (when-not (zero? (bit-and (.-flags k) 0x0600)) (throw (InstantiationError. (.-name k))))
       (.init k)
@@ -1357,6 +1499,11 @@
 (defn- static-place [owner fname]
   (when-let [k (interp/klass owner)] (#'interp/find-static k fname)))
 
+(defn- field-at
+  "Crop class k's field fname: its index, interp's field-index, or I of a name #I (field-name's, queue 738)."
+  [k ^String fname]
+  (if (.startsWith fname "#") (Integer/parseInt (subs fname 1)) (interp/field-index k fname)))
+
 (defn- world-get [a]
   (let [[owner fname] (split-member (:member a)) h (host)
         ak (when (and (:static a) (= fname "$assertionsDisabled") (nil? (static-place owner fname))) (interp/klass owner))]
@@ -1370,7 +1517,7 @@
         (let [^java.lang.reflect.Field f (or (interp/find-field (interp/internal->class owner) fname) (throw (ex-info (str "corejrt: no field " owner "." fname) {})))]
           (fn [_] (.get f nil))))
       (if-let [k (interp/klass owner)]
-        (if-let [i (interp/field-index k fname)]
+        (if-let [i (field-at k fname)]
           (fn [o] (.field h (null-check o) (int i)))
           (fn [o] (.superField h (null-check o) fname false nil)))
         (if-let [^java.lang.reflect.Field f (interp/find-field (interp/internal->class owner) fname)]
@@ -1379,18 +1526,21 @@
 
 (defn- world-set [a]
   (let [[owner fname] (split-member (:member a)) h (host)]
+    (if-let [sk (@serial-klasses (iname owner))]
+      ;; a serializable lambda's captured value (CR9b-24 (b)), its object just made
+      (let [i (int (field-at sk fname))] (fn [o v] (.setField h o i v)))
     (if (:static a)
       (if-let [[^Compiler$CF$Klass sk i] (static-place owner fname)]
         (fn [_ v] (.init sk) (aset ^objects (.-statics sk) (int i) v))
         (let [^java.lang.reflect.Field f (or (interp/find-field (interp/internal->class owner) fname) (throw (ex-info (str "corejrt: no field " owner "." fname) {})))]
           (fn [_ v] (.set f nil v))))
       (if-let [k (interp/klass owner)]
-        (if-let [i (interp/field-index k fname)]
+        (if-let [i (field-at k fname)]
           (fn [o v] (.setField h (null-check o) (int i) v))
           (fn [o v] (.superField h (null-check o) fname true v)))
         (if-let [^java.lang.reflect.Field f (interp/find-field (interp/internal->class owner) fname)]
           (fn [o v] (.set f (null-check o) v))
-          (fn [o v] (.superField h (null-check o) fname true v)))))))
+          (fn [o v] (.superField h (null-check o) fname true v))))))))
 
 (defn- world-lambda [a]
   (let [k (or (@lambda-klasses (:lambda a)) (throw (ex-info (str "corejrt: no lambda class " (:lambda a)) {})))
@@ -1464,12 +1614,19 @@
       (swap! *units* update (nest-of n) (fnil conj []) e)
       (load-entries! (nest-of n) [e]))))
 
+(defn- source-file
+  "Class n's (internal name) source file as interp names a frame's (Rt/sourceFile)."
+  [n]
+  (Compiler$CF$Rt/sourceFile (cname n)))
+
 (defn build-method!
   "interp's build-method! on the core: Meth mt of method entry m of class k (declaration d) lowered, its body the region's."
   [^Compiler$CF$Klass k d m ^Compiler$CF$Meth mt]
   (binding [env/*compile-set* (atom (:compile-set (.-info k)))
             interp/*klasses* (:klasses (.-info k))
-            *n* (volatile! 0)]
+            *n* (volatile! 0)
+            *java-file* (source-file (:name d))
+            *line* nil]
     (let [static? (has? (:flags m) 0x0008)
           [ps r] (method-region k d m)
           v (install-body! mt (and static? (not= "<init>" (:name m))) ps)]
@@ -1481,7 +1638,7 @@
   [^Compiler$CF$Klass k n]
   (let [nodes* (when-not (ctl? "clinit") (:clinit @(:state (a/decl n))))]
     (when (seq nodes*)
-      (let [build (fn [] (binding [*n* (volatile! 0)] (second (clinit-region k n))))
+      (let [build (fn [] (binding [*n* (volatile! 0) *java-file* (source-file n) *line* nil] (second (clinit-region k n))))
             r (try (build) (catch Throwable e (if (interp/pending? e) nil (throw e))))]
         (if r
           (let [v (arbace.lang.Var/create)]

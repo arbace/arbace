@@ -778,6 +778,43 @@ traces.\n"
       (aset (.-A a) i (frameElement (.-cls f) (.-method f) (.-file f) (conv int32 (.-line f)))))
     a))
 
+(go/var ^{:tag (slice string)
+          :doc "coreNamespaces are the core's namespaces whose evaluated fns lie between two Java frames at core
+(doc/core/SPEC.md §24.16, CR9b-45): arbace.kernel.java's world (a Java unit's call, new and loads) and
+arbace.kernel.corejrt's evaluator (the unit's body). A closed list, not the prefix arbace.kernel.: a user's namespace
+of that name between two Java frames is the program's and stays (review 802's L1); the cut begins at the first of
+them below a Java frame, and these two are the only ones the core's call of a Java method enters first.\n"}
+  coreNamespaces (lit (slice string) "arbace.kernel.java" "arbace.kernel.corejrt"))
+
+(go/func isCoreFrame
+  "isCoreFrame: whether a frame is the core's own (doc/core/SPEC.md §24, CR9b-45): an evaluated frame of a class of
+coreNamespaces (cls: the namespace, or a fn of it, NS$NAME), or a Go frame of the core's twin, the package
+arbace/corejrt (fn). The core runs a Java unit's method as interp's Meth with that machinery for its body, so its
+frames lie between two Java frames.\n"
+  ^bool [^string fn ^string cls]
+  (when (strings/HasPrefix fn "arbace/corejrt.")
+    (return true))
+  (range [_ ns coreNamespaces]
+    (when (or (== cls ns) (strings/HasPrefix cls (+ ns "$")))
+      (return true)))
+  (return false))
+
+(go/func isWorldFn
+  "isWorldFn: whether an evaluated frame's class is a fn of arbace.kernel.java's world (world-call, world-new, ...): its
+interop is the core's call of a Java method for a Java unit, the reflective call above it the program's own (CR9b-45).\n"
+  ^bool [^string cls]
+  (return (strings/HasPrefix cls "arbace.kernel.java$world_")))
+
+(go/func interopPop
+  "interopPop is fs after an evaluator's interop (isEvalInterop): compiled code calls the method directly, so the
+reflective call's frames (Reflector, Method.invoke) above it are not shown; stop when the frame left is a compiled main
+the evaluator called (a launch: java-check's run.ae, the compiled level): no frame below it, as below an interpreted main
+entered from outside the interpreter and the JVM's launcher's (WalkFunction, t04618).\n"
+  [^{:tag (slice jframe)} fs] :results [^{:tag (slice jframe)} out ^bool stop]
+  (while (and (> (len fs) 0) (.-refl (aget fs (- (len fs) 1))))
+    (set! fs (subslice fs _ (- (len fs) 1))))
+  (return fs (and (> (len fs) 0) (== (.-method (aget fs (- (len fs) 1))) "main"))))
+
 (go/func stackFrames
   "stackFrames maps Go frames to Java's: the frames up to the last runtime.gopanic dropped (an
 exception made while a run-time error panics), the frames of fillInStackTrace and of the exception's
@@ -785,9 +822,13 @@ constructors dropped at the top, as HotSpot drops them, elided frames left out, 
 frame merged with the frame of the function that called it; the evaluated frames (evals), goi's (goi)
 and the interpreted Java frames (interp, queue 416) in place of the Go frames of their evaluators, the
 interpreter's reflective calls of compiled code not shown, and no frame below an interpreted
-main(String[]) entered from outside the interpreter (a launch: the JVM's launcher shows none). walk:
-StackWalker's frames (every frame's class looked up, the hidden ones and one frame a reflective call
-marked, the top's exception frames kept).\n"
+main(String[]) entered from outside the interpreter (a launch: the JVM's launcher shows none); the core's
+frames (isCoreFrame) not shown where Java frames lie on both sides of them: from the first of them after a
+Java frame (or after the top) to the next interpreted Java frame, every frame is the core's call of a Java
+method and is dropped (CR9b-45), the frames before that first one (a method the Java code called, the program's
+reflective call the world's interop made) kept; with no interpreted Java frame after them they stay (the core's
+Clojure units). walk: StackWalker's frames (every frame's class looked up, the hidden ones and one frame a
+reflective call marked, the top's exception frames kept).\n"
   ^{:tag (slice jframe)} [^{:tag (slice runtime/Frame)} raw ^{:tag (* RefArray)} evals ^{:tag (slice GoiFrame)} goi
                           ^{:tag (slice iframe)} it ^bool walk]
   (let [^{:tag (slice any)} ev nil
@@ -797,33 +838,67 @@ marked, the top's exception frames kept).\n"
         ;; the interpreter's frames since the last frame shown popped their reflective call once
         ;; (java-stack-1124: each of its frames popped again, a reflective call the program made,
         ;; m.invoke(...), went with the interpreter's own: HiddenFrames, t04613)
-        popped false]
+        popped false
+        ;; CR9b-45: an evaluator's interop seen, its pop of the reflective call's frames decided at the evaluated fn that
+        ;; made it (interopPop)
+        pend false
+        ;; CR9b-45: where the core's frames began since the last Java frame (an index of fs, -1: none), and top and
+        ;; popped there, given back when an interpreted Java frame drops them
+        cut -1
+        cutTop false
+        cutPopped false]
     (when (!= evals nil)
       (set! ev (.-A evals)))
     (range [i fr raw]
       (when stop
         (break))
-      (let [f (frameOf fr)]
+      (let [f (frameOf fr)
+            ecls ""]
+        ;; the class of the evaluated frame an evaluator's call stands for (isEvalCall's)
+        (when (and (isEvalCall (.-Function fr)) (> (len ev) 0))
+          (let [(values e ok) (assert (* StackTraceElement) (aget ev 0))]
+            (when (and ok (!= e nil) (!= (.-declaringClass e) nil))
+              (set! ecls (.String (.-declaringClass e))))))
+        ;; the interop's evaluated fn (or the first frame past the evaluator's own): the world's call of a Java method
+        ;; (isWorldFn) keeps the reflective call above it (the program's m.invoke(...): HiddenFrames, t04613), another
+        ;; pops it, the core's own reflective call among them (corejrt.ae's invoke-method: review 802's M1)
+        (when (and pend (or (isEvalCall (.-Function fr)) (not (isEvalInternal (.-Function fr)))))
+          (set! pend false)
+          (when (not (isWorldFn ecls))
+            (set! (values fs stop) (interopPop fs))
+            (when stop
+              (break))))
+        (when (and (< cut 0) (isCoreFrame (.-Function fr) ecls))
+          (set! cut (len fs))
+          (set! cutTop top)
+          (set! cutPopped popped))
         (cond
           ;; the interpreter's entry: the interpreted frames it entered, innermost first, up to the
-          ;; frame entered there (queue 416)
+          ;; frame entered there (queue 416); the core's frames before it dropped (CR9b-45)
           (isInterpEntry (.-Function fr))
-          (while (> (len it) 0)
-            (let [x (aget it 0)]
-              (set! it (subslice it 1))
-              (cond
-                (and (not walk) (!= (bit-and (.-flags x) 2) 0)) (do)
-                (and top (== (.-method x) "<init>") (!= (.-k x) nil) (.assignableFrom Throwable_class (.-k x))) (do)
-                :else
-                (do
-                  (set! top false)
-                  (set! popped false)
-                  (set! fs (append fs (lit jframe :cls (.-cls x) :method (.-method x) :file (.-file x) :line (.-line x)
-                                           :k (.-k x) :hidden (!= (bit-and (.-flags x) 2) 0))))))
-              (when (!= (bit-and (.-flags x) 1) 0)
-                (when (!= (bit-and (.-flags x) 4) 0)
-                  (set! stop true))
-                (break))))
+          (do
+            (when (and (>= cut 0) (> (len it) 0))
+              (when (< cut (len fs))
+                (set! fs (subslice fs _ cut)))
+              (set! top cutTop)
+              (set! popped cutPopped))
+            (set! cut -1)
+            (while (> (len it) 0)
+              (let [x (aget it 0)]
+                (set! it (subslice it 1))
+                (cond
+                  (and (not walk) (!= (bit-and (.-flags x) 2) 0)) (do)
+                  (and top (== (.-method x) "<init>") (!= (.-k x) nil) (.assignableFrom Throwable_class (.-k x))) (do)
+                  :else
+                  (do
+                    (set! top false)
+                    (set! popped false)
+                    (set! fs (append fs (lit jframe :cls (.-cls x) :method (.-method x) :file (.-file x) :line (.-line x)
+                                             :k (.-k x) :hidden (!= (bit-and (.-flags x) 2) 0))))))
+                (when (!= (bit-and (.-flags x) 1) 0)
+                  (when (!= (bit-and (.-flags x) 4) 0)
+                    (set! stop true))
+                  (break)))))
           ;; the evaluator's direct call of a resolved method (Evaluator.invokeDirect, java-speed-1124:
           ;; the interpreter's hinted calls of compiled code through the method's invoker, no
           ;; Method.invoke of its own): the interpreter's frames below it pop nothing, a reflective
@@ -857,15 +932,9 @@ marked, the top's exception frames kept).\n"
                                        :file file :line (conv int (.-lineNumber e)))))))
           ;; the evaluator's interop: compiled code calls the method directly, so the
           ;; reflective call's frames (Reflector, Method.invoke) above it are not shown
+          ;; (CR9b-45: decided at the evaluated fn that made the interop, interopPop)
           (isEvalInterop (.-Function fr))
-          (do
-            (while (and (> (len fs) 0) (.-refl (aget fs (- (len fs) 1))))
-              (set! fs (subslice fs _ (- (len fs) 1))))
-            ;; a compiled main the evaluator called (a launch: java-check's run.ae, the compiled
-            ;; level): no frame below it, as below an interpreted main entered from outside the
-            ;; interpreter and the JVM's launcher's (WalkFunction, t04618)
-            (when (and (> (len fs) 0) (== (.-method (aget fs (- (len fs) 1))) "main"))
-              (set! stop true)))
+          (set! pend true)
           ;; an interpreted Go function's run (goi's call body): its Go frame, goi's other
           ;; frames (its nodes) and the table's (invokers, adapters) elided (GOI-SPEC.md §10.6)
           (== (.-Function fr) "arbace/goi.run")
@@ -914,8 +983,14 @@ marked, the top's exception frames kept).\n"
                                      (strings/HasPrefix (.-cls f) "jdk.internal.jrt.Invokers")
                                      (strings/Contains (.-cls f) "$$Lambda"))))
             (set! fs (append fs f))))))
+    (when pend
+      (set! (values fs stop) (interopPop fs)))
     ;; interpreted frames whose entry's Go frame is not among the captured ones (a trace's 1024 Go
-    ;; frames end in the interpreter): the frames below the last captured, in order
+    ;; frames end in the interpreter): the frames below the last captured, in order, the core's frames
+    ;; before them dropped (CR9b-45: a Java call at core takes a hundred Go frames and more)
+    (when (and (not stop) (>= cut 0) (> (len it) 0))
+      (when (< cut (len fs))
+        (set! fs (subslice fs _ cut))))
     (while (and (not stop) (> (len it) 0))
       (let [x (aget it 0)]
         (set! it (subslice it 1))
