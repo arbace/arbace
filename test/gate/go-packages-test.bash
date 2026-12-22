@@ -24,6 +24,7 @@ the program (arbace.j2g.main)|arbace/j2g/main.ae|^ +_ \(doseq \[pk \["crt"|^ +"c
 python-build|bin/lib/core/python-build|^  for p in py libm|corepy pytls/**
 bound-build|bin/lib/core/bound-build|^pkgs=|^for p in py expat|js/** -js/bun/** -js/page/wasm/** -js/whatwg/** pytls/**
 flat-build|bin/lib/core/flat-build|^pkgs=|
+shared-place|bin/lib/core/shared|^  for p in crt ci emu|
 managed-build|bin/lib/core/managed-build|^pkgs=|
 managed-ocaml|bin/lib/core/managed-ocaml|^  for p in libm|
 managed-haskell|bin/lib/core/managed-haskell|^  for p in hs |

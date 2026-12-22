@@ -239,13 +239,17 @@
     (or (:cell v) (:cell (:info v))) (assoc :cell true)
     (:local v) (assoc :local (:local v))))
 
+(defn- cell-ids [env] (for [i (vals (:refs @(:f env))) :when (:cell i)] (:id (:p i))))
+
 (defn- unwrapped
   "Place s behind a Cell as the value it holds, for a member read out of it: `c.get().x`, the whole structure copied."
   [s]
   (if (:cell s) {:e (list '.get (:p s)) :t (:r s) :fx (:fx s)} s))
 
 (defn- member "A member's place, place-of's; :cellm when it was read out of a Cell: neither its store nor its address is the object's." [env op s]
-  (cond-> ((:place-of env) op [(unwrapped s)]) (or (:cell s) (:cellm s)) (assoc :cellm true)))
+  (let [c (or (:cell s) (:cellm s)) p ((:place-of env) op [(unwrapped s)])]
+    (when (and c (or (:vol p) (:atomic p))) (refuse (:plan env) (cell-ids env) "a volatile member read out of a Cell"))
+    (cond-> p c (assoc :cellm true))))
 
 (defn- whole
   "Place p, the first or only thing reference v points at, with v beside it: C's `&*q` and `&q[0]` are q, null or not (address-of)."
@@ -276,8 +280,6 @@
   (let [r (when (and (:p p) (not (:local p)) (not (:static p)) (not (:sstatic p)) (not (:sbase p))) (root (:p p)))]
     (boolean (and r (some #(= r (:sym %)) (vals (:refs @(:f env))))))))
 
-(defn- cell-ids [env] (for [i (vals (:refs @(:f env))) :when (:cell i)] (:id (:p i))))
-
 (defn stored
   "Place p as a store writes it: a union's member under a reference is written without unsafe (Rust asks it of a read alone). A
   member of a structure behind a Cell is refused: Cell's projection to a field is not in Rust's stable library."
@@ -291,7 +293,7 @@
   (let [t ((:rtype env) (:c.type (attrs op)))
         st (static-form? (:p p))]
     (rv t (merge {:fx (:fx p)}
-                 (if (or (nil? (:p p)) (:bit p) (:cellm p) (and (:union p) (not (fault? "ref-union"))) (and (:unsafe p) (not (and st (:smut p)))) (nil? (or (:rvalue p) (root (:p p)))))
+                 (if (or (nil? (:p p)) (:bit p) (:cellm p) (:vol p) (:atomic p) (and (:union p) (not (fault? "ref-union"))) (and (:unsafe p) (not (and st (:smut p)))) (nil? (or (:rvalue p) (root (:p p)))))
                    {:rv :bad :why "an object reached by no name of its own"}
                    (cond-> {:rv kind :form (:p p) :cell (:cell p) :static st :smut (:smut p) :local (:local p) :unsafe (boolean (:unsafe p)) :temp (boolean (:rvalue p))}
                      (= kind :elems) (assoc :ix {:c 0})))))))
