@@ -26494,3 +26494,66 @@ Not judged: arm64 executables' faults, and images' tables beyond their bytes.
   Recommendation: (a).
 - **CRS13-P7: a core file with no code in it**, Linux's default. (a) Taken when its headers are the executable's, and `where` says that only they
   were compared (**built**); (b) refused, so that every use needs coredump_filter set beforehand. Recommendation: (a).
+
+## 40. The machine level: the assembly crops' instructions on the core (CRS23)
+
+doc/core/CRS23-DESIGN.md is the plan (approved by the user with D1 to D5 as recommended, 2026-12-22) and this section what is built. The
+design's level 1, the machine dialect, is here: a file's code sections as one unit, and back byte for byte. Level 2, an instruction's
+meaning, is A5's. Class files are A4's, not in this section.
+
+### 40.1 The dialect (A1; test/core/mach.edn)
+
+One dialect for the three instruction sets. `arbace.kernel.asm` knows none of them; an instruction set is a map of functions
+(`isas`), a file of its own (`arbace/kernel/asm/riscv64.ae`).
+
+| operation | is |
+|---|---|
+| `mach.insn` | one instruction: `:insn` its record's name in the crop's table, `:ops` the operands as the record lists them |
+| `unit.asm` | what a code section holds beside instructions: `:section` begins one; `:symbol` a symbol at its place; `:data` bytes that are no instruction |
+| `core.func` | a function: `:sym_name` and its symbol's `:index :size :bind :type :other`; `:anonymous true` for what precedes the first function's symbol. One region, its blocks in the text's order |
+| `cf.br {:fall true}` | a block that runs on into the next one, no instruction (Python's use, §26); with no successor, past its function's end |
+
+The unit's `:source` is `{:crop :asm-riscv64 :arch "rv64_m_a_f_d_c"}`: the crop as test/crops/crops.edn names it, and the features the
+decoder runs under.
+
+- **Operands**: a register is its record's name as a symbol (`X12`), no register `nil`, an immediate an integer, and `:target` the
+  operand that is relative to the instruction's place.
+- **Where it goes**: `:succ` holds blocks of the same function, the target first, then the next block when the instruction may fall
+  through; `:fall :end` says that it falls through past the function's end. A target outside the function, and any call's, is `:to`:
+  `[NAME INDEX ADD]`, a function of the section by its symbol and the bytes past its start, or an integer address.
+- **Relocations**: `:relocs` on the instruction (or the data) whose bytes they are on: `{:type :sym :name :add :at}`, `:add` and `:at`
+  left out when 0. An operand that a relocation stands for keeps the number its bytes hold, which the linker overwrites; the
+  successors then come from the relocation's symbol.
+- **The layout is the text's order.** `:loc [SECTION ADDRESS]` is where the instruction was; the way back does not read it.
+- **A block starts** at a function, at a place some instruction of the section goes to, and after an instruction that ends a block. A
+  call does not end one.
+
+```
+(op [] mach.insn [] :succ [b2 b1] :attrs {:insn "C_BEQZ" :ops [X11 :target]} :loc [".text" 4] :id 6)
+(op [] mach.insn [] :attrs {:insn "C_LD" :ops [X14 X10 0]} :loc [".text" 6] :id 8)
+```
+
+**The way back** encodes each instruction from its record and operands. A record's size does not depend on where it goes, so one pass gives
+the places and a second the displacements. Each encoding is decoded again and must give the same record and operands: an immediate its
+field does not hold, or a displacement out of range, is refused by name, never cut to the field. A record is never made shorter or longer.
+
+**Refused by name**, the section never lowered in part: a function, or a target, inside an instruction (`function`, `mid-instruction`); a
+relocation past the section's end (`reloc`); a crop with no instruction set here (`crop`).
+
+### 40.2 What is fixed, and what may still move
+
+| fixed (A2, A3 and A5 build on it) | may move |
+|---|---|
+| the two operations' names, and that nothing of one instruction set is in them | `mach.insn`'s effects: `:unknown` until A5's table gives each record its own |
+| `:insn`, `:ops`, `:succ`'s order, `:to`, `:relocs`, `:fall`, `:loc` | `:enc`'s value: each instruction set's own; RISC-V has none, amd64 needs one (A2) |
+| the instruction set's map: `:decode :encode :flow :target :imm :reloc-target` | a further kind of `:flow`, or of operand, when a set needs it: a key added, none changed |
+| the text's order as the layout | how an operand that is relative but no branch (amd64's RIP, arm64's `adr`) is shown: now the plain number |
+
+**To add an instruction set**: `arbace/kernel/asm/ISA.ae` with `isa`, a line in `isas`, and a fixture
+`test/core/kernel/asm-ISA-NAME.edn` with its `.core`; `asm-sample` takes every such fixture.
+
+### 40.3 The judge
+
+`bin/core-kernel asm-sample`: each fixture (a section as data) is lowered to the unit beside it, byte for byte; that unit read, printed, its
+operations defined, and lifted to the same bytes, symbols and relocations; and the controls. `bin/core-kernel asm judge CROP OUT LIST`
+judges ELF files the same way, a row a section. `asm lower CROP FILE` prints a file's unit.
