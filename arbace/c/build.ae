@@ -157,12 +157,23 @@
 
 (defn- sph [l] (symbol (str "?s" l)))
 
+;; native-runtime-1222 (doc/core/BACKEND-PILOT.md §34): a link's fixed numbers, nil for a link that numbers by first use: {:f :s :nf :ns},
+;; (f KEY) the id of the function of the link's key, (s KEY) the index of the static ([:obj KEY], [:str ESIZE HEX] or [:n FRAGMENT L]),
+;; each nil for one that has none, which is numbered by first use from nf (the functions) or past ns (the statics). So a library's function
+;; has the same text in every program linked with it. Set for link-text alone
+(def ^:dynamic *numbers* nil)
+
+(defn- next-static
+  "The next static's index, or the fixed one of the key k (*numbers*)."
+  [k]
+  (or (when *numbers* ((:s *numbers*) k)) (swap! (:nstatic *p*) inc)))
+
 (defn- new-prog []
   {:out (ArrayList.)          ; the commands
    :fns (HashMap.)            ; key -> id (a global function by name, a static one by [unit name])
    :fn-names (ArrayList.)     ; id -> name
    :statics (HashMap.)        ; key -> idx
-   :nstatic (atom 0)
+   :nstatic (atom (long (:ns *numbers* 0)))
    :strings (HashMap.)        ; [elt-size hex] -> idx
    :inits (ArrayList.)
    :defs (HashMap.)           ; fn key -> true once defined
@@ -281,7 +292,7 @@
         _ (when *direct-refs* (.add ^ArrayList *direct-refs* [:f key]))
         [key nm] (fn-target key nm)]
     (or (.get fs key)
-        (let [id (.size ^ArrayList (:fn-names *p*))]
+        (let [id (or (when *numbers* ((:f *numbers*) key)) (+ (long (:nf *numbers* 0)) (.size ^ArrayList (:fn-names *p*))))]
           (.add ^ArrayList (:fn-names *p*) nm)
           (.put fs key id)
           (emit! (list 'fn id nm))
@@ -305,7 +316,7 @@
          (sph l))
        (let [^HashMap ss (:statics *p*)]
          (or (.get ss key)
-             (let [i (swap! (:nstatic *p*) inc)]
+             (let [i (next-static key)]
                (.put ss key i)
                (emit! (list 'static i size align (ro-code ro) nm))
                i)))))))
@@ -5916,12 +5927,12 @@
                                   (let [spec ((:sts fr) l)]
                                     (aset sm l
                                           (case (first spec)
-                                            :n (let [[_ size align ro nm] spec ix (swap! (:nstatic *p*) inc)]
+                                            :n (let [[_ size align ro nm] spec ix (next-static [:n i l])]
                                                  (emit! (list 'static ix size align ro nm))
                                                  ix)
                                             :str (let [[_ n esize hx] spec k [esize hx] ^HashMap ss (:strings *p*)]
                                                    (or (.get ss k)
-                                                       (let [ix (swap! (:nstatic *p*) inc)]
+                                                       (let [ix (next-static [:str esize hx])]
                                                          (.put ss k ix)
                                                          (emit! (list 'static ix n (max 1 esize) 1))
                                                          (when (pos? (count hx)) (emit! (list 'data ix 0 hx)))
