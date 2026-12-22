@@ -580,3 +580,26 @@ fn passed for a functional interface (fi-adapter, through the host's one adapter
 form's body, and the twin's Java-call counter (StackOverflowError past interp's Rt/MAX_DEPTH). The non-author review (item 490) found no
 fault. arbace.kernel.java compiled by c2j at the merged head: 47 sources, 0 failed. Owed after the core plan: the probes a10fi, a10var and
 p776 on the compiled twin.
+
+## 2026-12-22 11:12 UTC: cr8-managed-1222 lands
+
+cr8-managed-1222 (30cacfa55, doc/core/SPEC.md §36): two managed worlds in one program call each other through the core's boundary, C the
+third: Scheme and OCaml each implement one interface (corebound.Managed), an adapter per signature lifts and lowers the values, an
+error comes home with its identity, borrowed handles are counted, a continuation that would cross is refused. The program is
+test/core/bound/duo. The non-author review (item 489) had one finding, fixed: a cyclic list at the lift ended the process out of memory;
+it is the trap now, its text bounded at 160 bytes. `bin/core-kernel bound` at the merged head: 49 judged, 0 failed. CR8-M12 to M21 are built
+as recommended, not ruled. JavaScript's world is next (cr8-js-1222, the Mac).
+
+## 2026-12-22 11:13 UTC: wasm-flat-1222 lands
+
+wasm-flat-1222 (8dccfeb8f, doc/core/SPEC.md §22.10 to §22.12): a Wasm module lowered to the core's flat dialect, run by the core's evaluator and by
+the native templates: 17 of the testsuite's scripts, 8,721 verdicts equal to wai's record, evaluated and native, on amd64 and on arm64 (the
+Mac). The non-author review (item 488) found one fault, a memory window kept over a call that re-enters the module through a table and
+grows its memory (a wrong trap, or a write into freed memory); fixed by the conservative rule (any import may reach any function), with
+the review's two modules as rows and three new mutants. A cycle of calls across modules is counted at wai's depth (CR11-W30). Owed:
+`wasm-flat --controls` on arm64, the 10 other scripts on the fix.
+
+## 2026-12-22 11:15 UTC: a correction to wasm-flat-1222's landing
+
+wasm-flat-1222 landed (c98ad8b24) with core-kernel-help-test failing: the new verb wasm-flat was missing from bin/core-kernel's no-verb
+message. The test had been run before the landing and its result not read. Fixed here; the landing script now runs it and refuses.
