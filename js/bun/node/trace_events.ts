@@ -29,7 +29,8 @@ import { inspect } from "arbace:layer/internal/inspect";
 
 const enabledBy = new Map<Tracing, string[]>();
 
-// the state sits in symbol-keyed own properties, as Node's Tracing keeps it: an instance shows as [Tracing] past the depth option
+// the state sits in symbol-keyed own properties, as Node's Tracing kept it (kCategories, kEnabled; v26.3.0 holds private fields,
+// #categories and #enabled): an instance shows as [Tracing] past the depth option
 const kCategories = Symbol("kCategories");
 const kEnabled = Symbol("kEnabled");
 class Tracing {

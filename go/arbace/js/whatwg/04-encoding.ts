@@ -255,8 +255,31 @@ genericTransformAccessors(TextDecoderStream, "TextDecoderStream");
 idlEnumerable(TextDecoderStream);
 setToStringTag(TextDecoderStream, "TextDecoderStream");
 
-// TextEncoderStream's and TextDecoderStream's inspection (the Bun host's alone): Node's customInspect, whose receiver brand
-// check throws ERR_INVALID_THIS
+// TextEncoderStream's and TextDecoderStream's inspection (the Bun host's alone): their receiver brand check throwing
+// ERR_INVALID_THIS, then the fields Node prints, after Node's lib/internal/webstreams/encoding.js ([kInspect]) and the
+// customInspect of its util.js (nodejs/node), whose notice follows (LICENSE.md, "Node.js").
+/*
+ * Copyright Joyent, Inc. and other Node contributors.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to permit
+ * persons to whom the Software is furnished to do so, subject to the
+ * following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included
+ * in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+ * NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+ * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+ * USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
 if (host.bun) {
   const custom = $Symbol.for("nodejs.util.inspect.custom");
   for (const [C, name] of [[TextEncoderStream, "TextEncoderStream"], [TextDecoderStream, "TextDecoderStream"]] as any[]) {
