@@ -254,7 +254,7 @@ bun_tests_run() {
   local d=$1 o=$2 st=0
   shift 2
   rm -rf "$o"; mkdir -p "$o"
-  (bun_sig_ignored; cd "$d" \&\& ulimit -v 4194304 \&\& exec timeout "${JSI_BUN_TIMEOUT:-300}" "$(bun_exe)" test --limits shared --report "$o/report" \
+  (bun_sig_ignored; cd "$d" && ulimit -v 4194304 && exec timeout "${JSI_BUN_TIMEOUT:-300}" "$(bun_exe)" test --limits shared --report "$o/report" \
      "$@" $(ls *.test.ts | LC_ALL=C sort)) > "$o/out" 2> "$o/err" < /dev/null || st=$?
   echo "$st" > "$o/status"
   [ -f "$o/report" ] || : > "$o/report"
