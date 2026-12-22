@@ -6,6 +6,21 @@
 
 (define show (lambda (x) ((primitive display) x) ((primitive newline))))
 
+;; a value's text as write makes it: a character #\x, a string quoted, a symbol bare (the type rows, §36.16)
+(define showw (lambda (x) ((primitive write) x) ((primitive newline))))
+
+;; thunk's value, or what it raised: another world's error by its world and its text, an object of Scheme's by itself (duo's)
+(define caught
+  (lambda (thunk)
+    ((primitive call/cc)
+     (lambda (k)
+       ((primitive with-exception-handler)
+        (lambda (e)
+          (k (if ((primitive foreign-condition?) e)
+                 ((primitive string-append) "caught " ((primitive foreign-condition-world) e) "'s: " ((primitive condition-message) e))
+                 ((primitive list) "raised" e))))
+        thunk)))))
+
 ;; thunk's value, or what it raised (another world's error, by its world and text, or an object of Scheme's): #f
 (define catch
   (lambda (thunk)
@@ -66,6 +81,25 @@
 
 ;; a function of JavaScript's with a default parameter (its :length 1, its :params 2), imported at two parameters
 (show ((primitive js_times) 4 3))
+
+;; the interface types of cr8-types (doc/core/SPEC.md §36.16), each in Scheme's own form: JavaScript's rows (js_rows_NAME), then
+;; Scheme's calls into JavaScript and OCaml. Scalars: a u64 an exact integer (a bignum past int64), an f32 a flonum that is a
+;; float32's value, a char a character
+(define scm_u64_succ (lambda (n) ((primitive +) n 1)))
+(define scm_f32_neg (lambda (x) ((primitive -) x)))
+(define scm_char_up (lambda (c) ((primitive char-upcase) c)))
+((primitive js_rows_scalars))
+(showw ((primitive js_u64_succ) 41))
+(show (caught (lambda () ((primitive js_u64_succ) 18446744073709551615))))
+(show (caught (lambda () ((primitive js_u64_succ) -1))))
+(showw ((primitive ml_u64_succ) 4611686018427387902))
+(show (caught (lambda () ((primitive ml_u64_succ) 4611686018427387903))))
+(show (caught (lambda () ((primitive ml_u64_succ) 4611686018427387904))))
+(showw ((primitive js_f32_neg) 0.5))
+(show (caught (lambda () ((primitive js_f32_neg) 0.1))))
+(showw ((primitive js_char_up) #\λ))
+(show (caught (lambda () ((primitive js_char_up) #\ß))))
+(showw ((primitive ml_char_succ) #\a))
 
 ;; a continuation captured under JavaScript's frames (in a callback of js_map's), re-entered after js_map returned: the program
 ;; ends with the refusal (status 255)

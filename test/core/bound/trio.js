@@ -131,6 +131,40 @@ function js_main() {
   show(c_twice(5));
   show(caught(() => c_twice(-1)));
 }
+// the interface types of cr8-types (doc/core/SPEC.md §36.16), each in JavaScript's own form; a family's rows a function Scheme
+// calls (js_rows_NAME), its imports from JavaScript beside it.
+// Scalars: a u64 a Number that is a safe integer or a BigInt, a Number back (past 2^53 - 1 the trap); an f32 a Number that is
+// a float32's value; a char a string of one code point, a scalar value
+function js_u64_succ(n) { return n + 1; }
+function js_f32_neg(x) { return -x; }
+function js_char_up(c) { return c.toUpperCase(); }
+function js_rows_scalars() {
+  show(scm_u64_succ(41));
+  show(caught(() => scm_u64_succ(-1)));
+  show(caught(() => scm_u64_succ(18446744073709551614n)));
+  show(caught(() => scm_u64_succ(18446744073709551615n)));
+  show(caught(() => scm_u64_succ(18446744073709551616n)));
+  show(ml_u64_succ(2 ** 53 - 2));
+  show(caught(() => ml_u64_succ(2n ** 62n)));
+  show(caught(() => ml_u64_succ(2n ** 62n - 1n)));
+  show(scm_f32_neg(1.5));
+  show(caught(() => scm_f32_neg(0.1)));
+  show(scm_f32_neg(Math.fround(0.1)));
+  show(scm_f32_neg(-Infinity));
+  show(Number.isNaN(scm_f32_neg(NaN)));
+  show(caught(() => scm_f32_neg(2 ** 128)));
+  show(ml_f32_half(3));
+  show(caught(() => ml_f32_third(1)));
+  show(text(scm_char_up("λ")));
+  show(text(scm_char_up("😀")));
+  show(caught(() => scm_char_up("ab")));
+  show(caught(() => scm_char_up("")));
+  show(caught(() => scm_char_up("\uD800")));
+  show(text(ml_char_succ("a")));
+  show(caught(() => ml_char_succ("\uD7FF")));
+  show(caught(() => ml_char_succ("\u{10FFFF}")));
+}
+
 // whether f threw want itself (null: whether it threw a ForeignError, an Error too)
 function thrownIs(f, want) {
   try { f(); return "nothing"; } catch (e) { return want === null ? (e instanceof ForeignError) + " " + (e instanceof Error) : e === want; }

@@ -51,3 +51,10 @@ let () = register "ml_call_js" (fun n -> js_square n + 1)
 let () = register "ml_div" (fun (a : int) (b : int) -> a / b)
 let () = register "ml_guard" (fun (f : int -> int) x ->
   try f x with Foreign (w, m, _) -> scm_show ("ocaml caught " ^ w ^ "'s: " ^ m); -1)
+
+(* the interface types of cr8-types (doc/core/SPEC.md §36.16), each in OCaml's own form. Scalars: a u64 an int (63 bits, so
+   2^62 and past the trap at the lower), an f32 a float, a char an int that is a Unicode scalar value (Uchar.t's) *)
+let () = register "ml_u64_succ" (fun (n : int) -> n + 1)
+let () = register "ml_f32_half" (fun (x : float) -> x /. 2.)
+let () = register "ml_f32_third" (fun (x : float) -> x /. 3.)
+let () = register "ml_char_succ" (fun (c : int) -> c + 1)

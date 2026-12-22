@@ -17225,17 +17225,24 @@ An interface type means one thing, whatever pair of worlds stands on its two sid
 lift and its lower as a Go value (the interface value), never as bytes of a memory. "By reference" below means the receiver can
 reach the sender's own object; "copied" that it cannot.
 
-| type | crosses | interface value | Scheme | OCaml |
-|---|---|---|---|---|
-| `s8` ... `s64`, `u8` ... `u32` | copied | int64 | a fixnum in range, else the trap | an int in range; a value beyond 63 bits is the trap at the lower |
-| `bool` | copied | bool | `#t`, `#f` only | 0, 1 only |
-| `f64` | copied | float64 | a flonum | a float |
-| `string` | copied, transcoded | WTF-8 text | a string (scalar values) | a string (bytes) |
-| `bytes` | copied | a byte slice | a bytevector | a string or bytes |
-| `(list T)` | copied, each element by T | a slice | a proper list | a list |
-| `(tuple [T ...])` | copied, each item by its T | a slice | a vector of that length | a tuple |
-| `(fn [P ...] [R])` | **by reference** | a reference: home world, function, type | a procedure | a closure |
-| `(own "R")`, `(borrow "R")` | by handle (§36.3) | the handle's word | the handle | a custom block |
+The table is the whole of it, a row a type and a column a world: a world's cell is its value of the type, read at its lift and
+made at its lower, its traps there (§36.13 gives JavaScript's lift and lower apart, §36.16 the types cr8-types-1222 built). A
+world that joins later adds its column, and its `corebound.Managed` one case a row.
+
+| type | crosses | interface value | Scheme | OCaml | JavaScript |
+|---|---|---|---|---|---|
+| `s8` ... `s64`, `u8` ... `u32` | copied | int64 | an exact integer in range, else the trap | an int in range; a value beyond 63 bits the trap at the lower | a Number that is a safe integer, or a BigInt, in range; a Number back, past 2^53 − 1 the trap (CR8-J1) |
+| `u64` | copied | uint64 | an exact integer 0 to 2^64 − 1, a bignum past int64 | an int, never negative; past 2^62 − 1 the trap at the lower | as `s64`'s, never negative (CR8-T1) |
+| `bool` | copied | bool | `#t`, `#f` only | 0, 1 only | `true`, `false` only |
+| `f64` | copied | float64 | a flonum | a float | a Number |
+| `f32` | copied | float32 | a flonum that is a float32's value, else the trap at the lift (CR8-T2) | a float, the same | a Number, the same |
+| `char` | copied | a rune, a Unicode scalar value | a character | an int that is a scalar value (`Uchar.t`'s) | a string of one code point, no lone surrogate (CR8-T3) |
+| `string` | copied, transcoded | WTF-8 text | a string (scalar values) | a string (bytes) | a string (UTF-16, CR8-J2) |
+| `bytes` | copied | a byte slice | a bytevector | a string or bytes | a `Uint8Array` |
+| `(list T)` | copied, each element by T | a slice | a proper list | a list | an `Array` (CR8-J3) |
+| `(tuple [T ...])` | copied, each item by its T | a slice | a vector of that length | a tuple | an `Array` of that length |
+| `(fn [P ...] [R])` | **by reference** | a reference: home world, function, type | a procedure | a closure | a function (CR8-J7) |
+| `(own "R")`, `(borrow "R")` | by handle (§36.3) | the handle's word | the handle | a custom block | a frozen handle object |
 
 - **Copying is chosen where the two worlds disagree on the object, not where bytes are needed.** Nothing is lowered to flat memory.
   A list cannot be shared: Scheme may `set-cdr!` a pair OCaml's typer proved immutable. A string cannot be shared: the two
@@ -17253,8 +17260,9 @@ reach the sender's own object; "copied" that it cannot.
   body calls home through the adapter of the type's own signature: arguments and result convert as an import's do. Sent home, the
   very function it was comes back (`eq?`, `==` hold), no layer added; it must go home at the type it left with, since its home
   world trusts that type (another type: the trap). A reference sent on to a third world keeps its first home.
-- **Refused by name at this stage** (the check's problem, not a run's surprise): `u64`, `f32`, `char`, `cstring`, `(pinned bytes)`,
-  `record`, `option`, `result`, `enum`, more than one result, a handle inside another type.
+- **Refused by name at this stage** (the check's problem, not a run's surprise): `cstring` and `(pinned bytes)`, C's (a
+  string's address, an array's memory), which no managed world has; `record`, `option`, `result`, `enum`, more than one result, a
+  handle inside another type.
 
 ### 36.3 Handles when both sides are collected
 
@@ -17727,3 +17735,40 @@ limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes,
     yields (`[2, 10]`), and an async body after its await that calls OCaml, a job.
 - **Not built**: a second agent's realm calling in (CR8-J11 refuses it, and no import is reachable from one); modules (the side
   is a script); `trio` in a gate step (as `duo`, CR8-M20); amd64 (not run).
+
+### 36.16 The rest of the interface types (cr8-types-1222): the design
+
+§36.2 refused by name what it did not build between managed worlds. cr8-types-1222 builds the rest, each type in every managed
+world's own form (§36.2's table, a column a world), and keeps two refused: `cstring` and `(pinned bytes)`, C's. As before, a
+value crosses exactly or not at all: what the receiver cannot hold is the trap, at the lift or at the lower, never a rounding.
+Its rows are `trio`'s (§36.13), a family of types a function of JavaScript's (`js_rows_NAME`) and Scheme's calls after it.
+
+**Scalars** (CR8-T1 to CR8-T3). Each has an interface value of its own: a `u64` a uint64, an `f32` a float32, a `char` a rune that
+is a scalar value (`corebound.F32`, `corebound.Scalar`, the checks every world shares).
+
+- `u64`: Scheme's exact integer, a bignum past int64; OCaml's int, never negative, so 2^62 and past are the trap at OCaml's lower;
+  JavaScript's as `s64`'s (CR8-J1), never negative, a Number back, so past 2^53 − 1 the trap at JavaScript's lower.
+- `f32`: a flonum, a float, a Number, each of which is exactly a float32's value (NaN and the infinities are); any other value the
+  trap at the lift: `0.1` is no f32, `Math.fround(0.1)` is; 2^128 is past the largest finite float32, no f32 and not Infinity.
+- `char`: Scheme's character; OCaml's int that is a scalar value, `Uchar.t`'s representation; JavaScript's string of one code
+  point (one unit that is no surrogate, or a pair). A surrogate, a value past 0x10FFFF, a string of two code points or none: the
+  trap.
+
+### 36.17 Decisions (CR8-T1 to CR8-T3), not ruled: what is built carries the recommended option
+
+**DECISION CR8-T1: `u64` where the receiver's integers are narrower.**
+- (a) Exact both ways, the trap where the receiver cannot hold the value: OCaml's int past 2^62 − 1, JavaScript's Number past
+  2^53 − 1. (b) OCaml's `Int64.t`, boxed: holds 2^63 − 1 at most, still no u64, and the program's arithmetic changes. (c) A BigInt
+  in JavaScript past 2^53 − 1: exact, but a value's JavaScript type would depend on its size (CR8-J1 (d)'s objection).
+- *Recommended: (a)*, CR8-J1's rule for `s64`.
+
+**DECISION CR8-T2: `f32` and a value that is no float32's.**
+- (a) The trap at the lift. (b) Rounded to the nearest float32 (`Math.fround`'s way): a silent change, against §20's rule.
+- *Recommended: (a).* A world with float32s of its own (none of the three) would lift them as they are.
+
+**DECISION CR8-T3: `char` in OCaml and JavaScript.**
+- OCaml: (a) an int that is a scalar value, `Uchar.t`'s; (b) OCaml's `char`, a byte: no char past U+00FF.
+- JavaScript: (a) a string of one code point, jco's and wasm-bindgen's form; (b) a Number, the code point: a program would need
+  `String.fromCodePoint` at every use.
+- *Recommended: (a) and (a).*
+
