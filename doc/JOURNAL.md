@@ -1061,3 +1061,23 @@ comparison runs over the C, C++, LLVM IR, Rust and Rust std corpora; the review 
 
 clj-build-1222 (2ec149415; §33.9 and §33.10, doc/go/BUILD.md): with ARBACE_C2J_CORE=1 a build takes the Java forms of the namespaces that the core judges equal from the core's emitter, and c2j's store may keep them; off by default. The review found one stale answer when both switches are on (a call to a variable declared before its protocol asked the live
 variable, which no key holds): the analysis writes its answer on the call now. No namespace of the core's has run as compiled Go in a build; clj-run-1222, which did that for two programs by hand, follows. Owed before the switch goes on: that run, the whole tree's compile from the core cold and warm, the suites, the fixpoint.
+
+## 2026-12-22 17:56 UTC: cstruct-seq-1222 lands: C's sequenced operations are marked
+
+cstruct-seq-1222 (ba03dc1ef; doc/core/SPEC.md §11.2, §11.4, §11.5), CR4a's second open question: the structured unit's definitions (test/core/cstruct.edn) say of each operation that C17 sequences whether its regions run in order (&&, ||, ?:, GNU's ?:, the comma) or its operands before its body (a call), and the judge has a step that refuses a unit whose marked
+operation lost its regions. Only operators carry the mark: a statement's regions run in the order its definition gives. The flat unit has none: there the order is the order of the text, and the passes are held to it by their own judge. core is version 10, scf 13. The non-author review found the marks right and the step's reach smaller than the text said (now a
+table of ten mutants and which step refuses each), and one place where a call is no operation: inside the size of an array type in a type name, sizeof(int[f(1)]); a public function lists such leaves, for whoever computes facts over calls.
+
+With it three committed node programs of today's builder: c-sample.nodes (x86-64's va_list, 92e060fd1: `cstruct-sample` had failed on main since), ops.nodes and pass-sample.nodes (the numbered names of a function's statics, 549434149, found by building at that commit and its parent). On the merged tree: cstruct-sample passes; native-exe-sample's amd64 part, the
+new ops.nodes included, has no failing row. Owed: native-sample on amd64, the cstruct corpora with the new step.
+
+## 2026-12-22 18:04 UTC: core-prov-1222 and managed-steps-1222 land
+
+core-prov-1222 (b8b38a3ca; doc/core/SPEC.md §38), CRS13 (b): provenance across the core's stages. A unit that a pass has changed names the operations each new one replaces, back to the crop's form; an image or an executable built with --pc has a table beside it, and `bin/core-kernel where` answers for an address, a fault or a core file: the instruction, the flat operation,
+the structured one, the C form and its line. Without --pc nothing is written and the bytes are the same on both processors, with the allocator off, block and loop. The non-author review placed 33 faults against gcc's line table: 20 on gcc's line, 5 a line off (a form's line is where it begins), none wrong with a fresh table. It found that an old
+table of another image was believed (the table carries the image's SHA-256 now), and that the marks would have changed the allocator's code once merged (they are not items the passes see). Three more committed node programs that no longer were the builder's, native-shape, native-va and frame-sample, are made again, each cause named by commit in the report.
+Decisions CRS13-P1 to P7, built as recommended, not ruled. A gate step of its own, core-prov-sample.
+
+managed-steps-1222 (4e0ab3a2e): JavaScript's managed compiler has a gate step (five of its 17 mutants; the whole sample takes over ten minutes); the other four crops had theirs.
+
+On the merged tree, with cstruct-seq-1222: `prov sample` 86 rows, native-exe-sample 78 rows (before the join), both 0 failed. Owed: passes-sample, native-sample, the audits of the two new steps.
