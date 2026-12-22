@@ -853,6 +853,24 @@
     (wcount! b t kd)
     (release! b)))
 
+(defn- wdiv-rt!
+  "An executable's Div and Rem of more than 128 bits: the runtime's long division (rt.wdiv: RAX and RDX the operands' limbs,
+  RCX their count, + 32 signed, + 64 the remainder, the result's address on RSP; a divisor of 0 its own #DE), then the top
+  limb's fix."
+  [h t ka kb kd]
+  (let [b (area!) L (:limbs t)]
+    (ins! (list 'leaq (R 'rax) (M b (wo kd 0))))
+    (ins! (list 'pushq (R 'rax)))
+    (ins! (list 'leaq (R 'rax) (M b (wo ka 0))))
+    (ins! (list 'leaq (R 'rdx) (M b (wo kb 0))))
+    (ins! (list 'movl (R32 'rcx) (imm (+ L (if (:signed t) 32 0) (if (= h 'ci/WRem) 64 0)))))
+    (rt-call! "rt.wdiv")
+    (ins! (list 'popq (R 'rax)))
+    (ins! (list 'movq (R 'rax) (M b (wo kd (dec L)))))
+    (wput! b t kd (dec L) true)
+    (wcount! b t kd)
+    (release! b)))
+
 (defn- wdiv!
   "crt's Div and Rem of an integer type of at most 128 bits (truncated, the remainder the dividend's sign, signed MIN / -1
   wrapped to MIN by the fix), on the magnitudes: a divisor below 2^64 by two divq of RDX:RAX (the high limb, then the
@@ -860,7 +878,8 @@
   quotient's estimate corrected once (Hacker's Delight, udivmodti4's method, CR12-P49). A divisor of 0: the step, which
   raises crt's SIGFPE."
   [h t ka kb kd]
-  (when (> (:limbs t) 2) (refuse "native" nil "a wide body of more than 128 bits: " h))
+  (when-not (or *exe* (<= (:limbs t) 2)) (refuse "native" nil "a wide body of more than 128 bits: " h))
+  (if (> (:limbs t) 2) (wdiv-rt! h t ka kb kd)
   (let [two (= 2 (:limbs t)) rem? (= h 'ci/WRem) sg (:signed t)
         b0 (area!)
         s (alloc!) alo (alloc!) blo (alloc!) ahi (when two (alloc!)) bhi (when two (alloc!))
@@ -954,7 +973,7 @@
       (when two (ins! (list 'movq (R 'rax) (R ahi))) (wput! b t kd 1 true))
       (wcount! b t kd)
       (release! b))
-    (release! alo) (when two (release! ahi))))
+    (release! alo) (when two (release! ahi)))))
 
 (defn- wload!
   "crt's LoadWide of t at the guest address value a into kd."
@@ -1484,7 +1503,7 @@
           {:d d :t (if (= h 'crt/F32ToF64) :f64 :f32) :own true})
         (fbin-mn h)
         (let [ra (freg! (gen (first as) e env)) rb (freg! (gen (second as) e env))
-              ;; (the operands' order kept in an executable: of two NaNs the hardware answers the first, as gcc's code)
+              ;; (the operands' order kept in an executable: of two NaNs the hardware answers the first, crt's rule)
               [ra rb] (if (and (not *exe*) (#{'crt/FAdd 'crt/FMul} h) (second rb) (not (second ra))) [rb ra] [ra rb])
               d (fown! ra)]
           (ins! (list (fbin-mn h) (XM d) (XM (first rb))))

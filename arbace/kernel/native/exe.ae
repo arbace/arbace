@@ -6,14 +6,15 @@
   statics (go/arbace/crt/mem.ae's Static and Rodata), the start, ci's natives (go/arbace/ci/{natives,builtins}.ae) as templates,
   what the program reaches, the object and the checks of the finished file.
 
-  -main build UNIT OUT [--without NATIVE,...] [--rel-skew] [--leave-refused] [--sys-skew]
-                          the executable of the unit UNIT (arbace.kernel.flat's text) into OUT, and OUT.tsv, a row a function
-                          (NAME native|refused WHY); refused, by function and operation, when what the program reaches holds an
-                          operation without a template (no OUT then). Controls: --without takes a native out of the table (the
-                          refusal); --rel-skew adds one to the first call's relocation (the image's check must refuse it by the
-                          function's name); --leave-refused writes the executable in spite of the refusals (the image's check
-                          must refuse the ud2 left); --sys-skew makes write's number its neighbour's (the judge must reject
-                          the run)
+  -main build UNIT OUT [--without NATIVE,...] [--mutant NAME]
+                          the executable of the unit UNIT (arbace.kernel.flat's text) into OUT; refused, by function and
+                          operation, when what the program reaches holds an operation without a template (no OUT then). The
+                          controls: --without takes a native out of the table (the refusal); --mutant rel-skew adds one to the
+                          first call's relocation and leave-refused builds in spite of the refusals (the finished file's check
+                          must refuse both, by the function's name). The mutants the judge of a run must reject: sys-skew
+                          (write's number its neighbour's), copy-forward (an overlapping copy's direction), wdiv-abs (a long
+                          division's signs), sj-floats (longjmp leaves the float slots), flags-crt and round-crt (the SSE unit's
+                          flags, its rounding), de-segv (a division's fault)
   -main census UNIT ID    the refusals alone, for a table: a row an operation (ID FUNCTION WHY), then a row ID - REACHED REFUSED"
   (:require [arbace.asm.elf :as elf]
             [arbace.asm.link :as link]
@@ -28,7 +29,7 @@
 (set! *warn-on-reflection* true)
 
 (def ^:dynamic *without* #{}) ; natives taken out of the table (emit's --without)
-(def ^:dynamic *mutants* #{}) ; the controls of emit's -main: :rel-skew :leave-refused :sys-skew
+(def ^:dynamic *mutants* #{}) ; -main's --mutant, a keyword
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the layout (§27.2)
@@ -84,7 +85,7 @@
   "The machine's own fault (§27.1): a division by 0, a load from address 0, or a ud2 declared (:traps, counted for the finished
   file's check, §27.5)."
   [kind]
-  (case kind
+  (case (if (and (= :de kind) (:de-segv *mutants*)) :segv kind)
     :de (i! '(xorl (reg ecx) (reg ecx)) '(divl (reg ecx)))
     :segv (i! '(xorl (reg eax) (reg eax)) '(movq (reg rax) (mem {:base rax})))
     :ill (do (swap! *isa-state* update :traps (fnil inc 0)) (i! '(ud2)))))
@@ -99,13 +100,13 @@
                 :rt-call! (fn [sym] (n/rel! sym (fn [t] (list 'callq (list 'mem {:disp t}))))))))
 
 (def runtime
-  "The runtime's routines, called on RSP; they change RAX, RCX and RDX alone. rt.memmove: RCX bytes from RDX to RAX, the ranges
+  "The runtime's routines, called on RSP; they change RAX, RCX and RDX alone. rt.wdiv: a division of more than 128 bits. rt.memmove: RCX bytes from RDX to RAX, the ranges
   overlapping or not. rt.memset: RCX bytes at RAX of RDX's low byte."
   {"rt.memmove" (fn []
                   (let [back (label!) out (label!)]
                     (i! '(pushq (reg rsi)) '(pushq (reg rdi)) '(movq (reg rdi) (reg rax)) '(movq (reg rsi) (reg rdx))
                         '(subq (reg rax) (reg rsi)) '(cmpq (reg rax) (reg rcx)))
-                    (jcc! "b" back)
+                    (when-not (:copy-forward *mutants*) (jcc! "b" back))
                     (i! '(movsb {:prefix ["rep"]}))
                     (n/b! out)
                     (deflabel! back)
@@ -113,6 +114,63 @@
                         '(std) '(movsb {:prefix ["rep"]}) '(cld))
                     (deflabel! out)
                     (i! '(popq (reg rdi)) '(popq (reg rsi)) '(retq))))
+   ;; RAX = a, RDX = b, RCX = their limbs (+ 32 signed, + 64 the remainder), the result's address above the return address: the
+   ;; truncated quotient or remainder of two integers of 3 to 16 limbs, a bit at a time (its magnitudes A, B and the remainder R
+   ;; on RSP)
+   "rt.wdiv" (fn []
+               (let [mag! (fn [src at sign]
+                            ;; the magnitude of the limbs at src into RSP + at, its sign's fill in sign
+                            (let [pos (label!) l (label!)]
+                              (i! (list 'xorl (R sign) (R sign)) '(testl (reg r10d) (imm 32)))
+                              (if (:wdiv-abs *mutants*) (n/b! pos) (jcc! "e" pos))
+                              (i! (list 'movq (R ({'r8d 'r8 'r15d 'r15} sign)) (list 'mem {:base src :index 'r9 :scale 8 :disp -8})) (list 'sarq (R ({'r8d 'r8 'r15d 'r15} sign)) (imm 63)))
+                              (deflabel! pos)
+                              (i! '(xorl (reg ecx) (reg ecx)) (list 'movq (R 'r11) (R ({'r8d 'r8 'r15d 'r15} sign))) '(andl (reg r11d) (imm 1)))
+                              (deflabel! l)
+                              (i! (list 'movq (R 'rdi) (list 'mem {:base src :index 'rcx :scale 8 :disp 0})) (list 'xorq (R 'rdi) (R ({'r8d 'r8 'r15d 'r15} sign)))
+                                  '(addq (reg rdi) (reg r11)) '(setb (reg r11b)) '(movzbl (reg r11d) (reg r11b))
+                                  (list 'movq (list 'mem {:base 'rsp :index 'rcx :scale 8 :disp at}) (R 'rdi))
+                                  '(addq (reg rcx) (imm 1)) '(cmpq (reg rcx) (reg r9)))
+                              (jcc! "b" l)))
+                     ;; f over the limbs, RCX the index: f must keep CF, as leaq and decl do
+                     each! (fn [f] (let [l (label!)]
+                                     (i! '(movl (reg edi) (reg r9d)) '(leaq (reg rcx) (mem {:disp 0})))
+                                     (deflabel! l) (f) (i! '(leaq (reg rcx) (mem {:base rcx :disp 1})) '(decl (reg edi))) (jcc! "ne" l)))
+                     at (fn [d] (list 'mem {:base 'rsp :index 'rcx :scale 8 :disp d}))
+                     bit (label!) back (label!) next (label!) nz (label!) q (label!) out (label!)
+                     saved '[rdi rsi r8 r9 r10 r11 r15]]
+                 (doseq [r saved] (i! (list 'pushq (R r))))
+                 (i! '(subq (reg rsp) (imm 384)) '(movl (reg r10d) (reg ecx)) '(movl (reg r9d) (reg ecx)) '(andl (reg r9d) (imm 31)))
+                 (mag! 'rax 0 'r8d) (mag! 'rdx 128 'r15d)
+                 (i! '(xorl (reg r11d) (reg r11d)))
+                 (each! #(i! (list 'orq (R 'r11) (at 128)) (list 'movq (at 256) (imm 0))))
+                 (i! '(testq (reg r11) (reg r11))) (jcc! "ne" nz) (trap! :de)
+                 (deflabel! nz)
+                 (i! '(movl (reg esi) (reg r9d)) '(shll (reg esi) (imm 6)))
+                 (deflabel! bit)
+                 ;; (R, A) shifted left by one, the bit out of R in EAX; R - B, put back when it borrows
+                 (i! '(clc)) (each! #(i! (list 'rclq (at 0) (imm 1))))
+                 (each! #(i! (list 'rclq (at 256) (imm 1))))
+                 (i! '(setb (reg al)) '(clc))
+                 (each! #(i! (list 'movq (R 'r11) (at 128)) (list 'sbbq (at 256) (R 'r11))))
+                 (i! '(setae (reg dl)) '(orb (reg al) (reg dl))) (jcc! "e" back)
+                 (i! '(orq (mem {:base rsp}) (imm 1))) (n/b! next)
+                 (deflabel! back)
+                 (i! '(clc)) (each! #(i! (list 'movq (R 'r11) (at 128)) (list 'adcq (at 256) (R 'r11))))
+                 (deflabel! next)
+                 (i! '(decl (reg esi))) (jcc! "ne" bit)
+                 ;; the quotient's sign a's by b's, the remainder's a's
+                 (i! (list 'movq (R 'rdx) (M 'rsp (+ 384 (* 8 (count saved)) 8))) '(leaq (reg rsi) (mem {:base rsp :disp 256})) '(testl (reg r10d) (imm 64)))
+                 (jcc! "ne" out)
+                 (deflabel! q)
+                 (i! '(movq (reg rsi) (reg rsp)) '(xorq (reg r8) (reg r15)))
+                 (deflabel! out)
+                 (i! '(movq (reg rax) (reg r8)) '(andl (reg eax) (imm 1)))
+                 (each! #(i! '(movq (reg r11) (mem {:base rsi :index rcx :scale 8 :disp 0})) '(xorq (reg r11) (reg r8)) '(addq (reg r11) (reg rax))
+                             '(setb (reg al)) '(movzbl (reg eax) (reg al)) '(movq (mem {:base rdx :index rcx :scale 8 :disp 0}) (reg r11))))
+                 (i! '(addq (reg rsp) (imm 384)))
+                 (doseq [r (reverse saved)] (i! (list 'popq (R r))))
+                 (i! '(retq))))
    "rt.memset" (fn []
                  (i! '(pushq (reg rdi)) '(movq (reg rdi) (reg rax)) '(movq (reg rax) (reg rdx)) '(stosb {:prefix ["rep"]})
                      '(popq (reg rdi)) '(retq)))})
@@ -182,12 +240,26 @@
     (deflabel! l)
     (i! '(movq (reg rsi) (mem {:base rdx :disp 8})) '(movq (reg r9) (mem {:base rdx :disp 32})))
     (doseq [[at w] [[16 env-cur-base] [24 env-sp]]] (i! (list 'movq (R 'rcx) (M 'rdx at)) (list 'movq (ctx w) (R 'rcx))))
-    (part! 40) (i! (list 'movq (ctx env-fslots) (R 'rcx)))
+    (when-not (:sj-floats *mutants*) (part! 40) (i! (list 'movq (ctx env-fslots) (R 'rcx))))
     (part! 20) (i! (list 'movq (ctx env-wslots) (R 'rcx)))
     (part! 0) (i! '(movq (reg r12) (reg rcx)))
     (i! '(movq (reg rcx) (mem {:base rdx})) '(jmpq (ind (reg rcx))))))
 
 (defn- word! "The address of a word of crt's state (its context word w) in RDX." [w] (i! (list 'movq (R 'rdx) (ctx w))))
+
+(defn- mxcsr!
+  "The SSE control word changed: (f) works on it in ECX (the context's word 16 its memory)."
+  [f]
+  (i! (list 'stmxcsr (M 'rbx 128)) (list 'movl (R 'ecx) (M 'rbx 128)))
+  (f)
+  (i! (list 'movl (M 'rbx 128) (R 'ecx)) (list 'ldmxcsr (M 'rbx 128))))
+(defn- flags! "The flags raised, crt's and the SSE unit's, in RAX (less the denormal operand's bit 1, which crt does not
+  keep and the templates' own conversions of a float to its slot raise)." []
+  (word! env-fflags)
+  (i! (list 'stmxcsr (M 'rbx 128)) (list 'movl (R 'eax) (M 'rbx 128)) (list 'andl (R 'eax) (imm (if (:flags-crt *mutants*) 0 0x3d))) '(orq (reg rax) (mem {:base rdx}))))
+(defn- round! "The rounding direction RAX (crt's numbering, the x87's and MXCSR's) set in both places." []
+  (word! env-round) (i! '(movq (mem {:base rdx}) (reg rax)))
+  (when-not (:round-crt *mutants*) (mxcsr! (fn [] (i! '(andl (reg ecx) (imm -24577)) '(movl (reg edx) (reg eax)) '(shll (reg edx) (imm 13)) '(orl (reg ecx) (reg edx)))))))
 
 (defn- bits!
   "A bit builtin of arg0 (32 bits, or 64 when wide): (f A) its forms, RAX the argument zero-extended and the result."
@@ -247,27 +319,28 @@
     "sqrt" [:f :f #(do (i! (list 'movq (R 'rdx) (ctx env-fslots)) '(sqrtsd (reg xmm0) (mem {:base rdx})) '(movq (reg rax) (reg xmm0))) (ret! :rax))]
     "fabs" [:f :f #(do (i! (list 'movq (R 'rdx) (ctx env-fslots)) '(movq (reg rax) (mem {:base rdx})) '(btrq (reg rax) (imm 63))) (ret! :rax))]
     "__builtin_trap" [0 nil #(trap! :ill)] "__builtin_unreachable" [0 nil #(trap! :ill)]
-    ;; <fenv.h> over crt's two words
+    ;; <fenv.h>: the flags are crt's word (the templates raise the x87's there) and the SSE unit's own (MXCSR's bits 0 to 5,
+    ;; the same numbering); the rounding direction crt's RoundMode (the x87 templates') and MXCSR's bits 13 and 14 (P65)
     "feclearexcept" [1 :i #(do (arg! 'rax 0) (i! '(andl (reg eax) (imm 63)) '(notq (reg rax))) (word! env-fflags)
-                               (i! '(andq (mem {:base rdx}) (reg rax)) '(movl (reg eax) (imm 0))) (ret! :rax))]
+                               (i! '(andq (mem {:base rdx}) (reg rax)))
+                               (mxcsr! (fn [] (i! '(andl (reg ecx) (reg eax))))) (i! '(movl (reg eax) (imm 0))) (ret! :rax))]
     "feraiseexcept" [1 :i #(do (arg! 'rax 0) (i! '(andl (reg eax) (imm 63))) (word! env-fflags)
                                (i! '(orq (mem {:base rdx}) (reg rax)) '(movl (reg eax) (imm 0))) (ret! :rax))]
-    "fetestexcept" [1 :i #(do (arg! 'rax 0) (i! '(andl (reg eax) (imm 63))) (word! env-fflags) (i! '(andq (reg rax) (mem {:base rdx}))) (ret! :rax))]
+    "fetestexcept" [1 :i #(do (flags!) (arg! 'rcx 0) (i! '(andl (reg ecx) (imm 63)) '(andq (reg rax) (reg rcx))) (ret! :rax))]
     "fegetround" [0 :i #(do (word! env-round) (i! '(movq (reg rax) (mem {:base rdx})) '(shlq (reg rax) (imm 10))) (ret! :rax))]
-    "__fesetround" [1 :i #(do (arg! 'rax 0) (word! env-round)
-                              (i! '(shrq (reg rax) (imm 10)) '(andl (reg eax) (imm 3)) '(movq (mem {:base rdx}) (reg rax)) '(movl (reg eax) (imm 0))) (ret! :rax))]
+    "__fesetround" [1 :i #(do (arg! 'rax 0) (i! '(shrq (reg rax) (imm 10)) '(andl (reg eax) (imm 3)))
+                              (round!) (i! '(movl (reg eax) (imm 0))) (ret! :rax))]
     "fegetenv" [1 :i #(do (arg! 'rcx 0) (word! env-round)
                           (i! '(movq (reg rax) (mem {:base rdx})) '(shlq (reg rax) (imm 10)) '(orq (reg rax) (imm 0x37f)) '(movw (mem {:base rcx}) (reg ax)))
-                          (word! env-fflags)
-                          (i! '(movq (reg rax) (mem {:base rdx})) '(movw (mem {:base rcx :disp 4}) (reg ax)) '(movl (reg eax) (imm 0))) (ret! :rax))]
-    "fesetenv" [1 :i #(let [env (label!) set (label!)]
-                        (arg! 'rcx 0) (i! '(xorl (reg r8d) (reg r8d)) '(xorl (reg r9d) (reg r9d)) '(cmpq (reg rcx) (imm -1)))
+                          (flags!) (arg! 'rcx 0)
+                          (i! '(movw (mem {:base rcx :disp 4}) (reg ax)) '(movl (reg eax) (imm 0))) (ret! :rax))]
+    "fesetenv" [1 :i #(let [set (label!)]
+                        (arg! 'rcx 0) (i! '(xorl (reg eax) (reg eax)) '(xorl (reg r9d) (reg r9d)) '(cmpq (reg rcx) (imm -1)))
                         (jcc! "e" set)
-                        (deflabel! env)
-                        (i! '(movzwl (reg r8d) (mem {:base rcx})) '(shrl (reg r8d) (imm 10)) '(andl (reg r8d) (imm 3))
+                        (i! '(movzwl (reg eax) (mem {:base rcx})) '(shrl (reg eax) (imm 10)) '(andl (reg eax) (imm 3))
                             '(movzwl (reg r9d) (mem {:base rcx :disp 4})) '(andl (reg r9d) (imm 63)))
                         (deflabel! set)
-                        (word! env-round) (i! '(movq (mem {:base rdx}) (reg r8)))
+                        (round!) (mxcsr! (fn [] (i! '(andl (reg ecx) (imm -64)))))
                         (word! env-fflags) (i! '(movq (mem {:base rdx}) (reg r9)) '(movl (reg eax) (imm 0))) (ret! :rax))]
     ;; musl's own fmt_fp runs (its long double by the x87): ci's native answers so when it does not take the call
     "__ci_fmt_fp" [:fmt :i #(do (i! '(movq (reg rax) (imm -1))) (ret! :rax))]
@@ -437,15 +510,15 @@
         ;; the context and crt's two words on the page after the statics
         at (align-up (:data-end lay) page)
         ctx-at at fflags-at (+ at (* 8 (long env-words))) round-at (+ fflags-at 8)
-        wrets (n/unit-wrets (:forms p))]
-    (binding [n/*isa* @isa n/*poll* false n/*entry-poll* false n/*wrets* wrets
+        fnrefs (set (for [f reached :let [x (code f)] :when x o (n/walk-ops (:regions (k/op-opts x))) :when (= 'core.fn-ref (k/op-name o))]
+                      (lng (:fn (:attrs (k/op-opts o))))))]
+    (binding [n/*isa* @isa n/*poll* false n/*entry-poll* false n/*fnrefs* (conj fnrefs (:main p))
               n/*exe* {:statics (:statics lay) :names (:names p)}]
+      (binding [n/*wrets* (n/unit-wrets (:forms p))]
       (let [frames (into {} (for [f reached :let [c (if-let [x (code f)] (n/callee-frame x) (native-frame (native-of f)))] :when c] [f c]))
             ;; an alias's index is its target's function
-            frames (into frames (for [[f] (:alias p) :let [t (resolve-fn p f)] :when (and (not= t f) (frames t))] [f (frames t)]))
-            fnrefs (set (for [f reached :let [x (code f)] :when x o (n/walk-ops (:regions (k/op-opts x))) :when (= 'core.fn-ref (k/op-name o))]
-                          (lng (:fn (:attrs (k/op-opts o))))))]
-        (binding [n/*callees* frames n/*fnrefs* (conj fnrefs (:main p))]
+            frames (into frames (for [[f] (:alias p) :let [t (resolve-fn p f)] :when (and (not= t f) (frames t))] [f (frames t)]))]
+        (binding [n/*callees* frames]
           (let [refused (atom [])
                 refuse! (fn [f why] (swap! refused conj [((:names p) f) why]) nil)
                 fns (vec (keep (fn [f]
@@ -471,7 +544,7 @@
                 rts (when st (vec (for [[nm f] runtime] (assoc (with-emission {} -1 (f)) :sym nm))))]
             {:fns (into (if st (into [(assoc st :sym "_start")] rts) []) fns) :refused @refused :reached (count reached) :layout lay :program p
              :end (+ round-at 8)
-             :sym-of (fn [s] (if (vector? s) (sym (resolve-fn p (second s))) s))}))))))
+             :sym-of (fn [s] (if (vector? s) (sym (resolve-fn p (second s))) s))})))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the object, the link, the finished file's checks
@@ -571,11 +644,15 @@
         t0 (System/nanoTime)
         ms #(quot (- (System/nanoTime) t0) 1000000)
         clean #(str/replace (str %) #"[\t\n]" " ")]
+    (when-let [m (first (remove #{:rel-skew :leave-refused :sys-skew :copy-forward :wdiv-abs :sj-floats :flags-crt :round-crt :de-segv}
+                                (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b))))]
+      (println (str "arbace.kernel.native.exe: no mutant " (name m)))
+      (System/exit 2))
     (when-not (#{"build" "census"} verb)
-      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--rel-skew] [--leave-refused] [--sys-skew] | census UNIT ID")
+      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--mutant NAME] | census UNIT ID")
       (System/exit 2))
     (binding [*without* (or without #{})
-              *mutants* (set (keep {"--rel-skew" :rel-skew "--leave-refused" :leave-refused "--sys-skew" :sys-skew} more))]
+              *mutants* (set (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b)))]
         (if (= "census" verb)
           (let [g (emit-program (read-unit unit))]
             (doseq [[f why] (:refused g)] (println (str out "\t" f "\t" (clean why))))

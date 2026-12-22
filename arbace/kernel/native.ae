@@ -457,11 +457,21 @@
                                                 (bit-and x (unsigned-bit-shift-right -1 (- 64 r))))))]
     (update ls (dec (count ls)) fix)))
 
+(declare wjoin)
+(defn- pointer-wtype
+  "An executable's (§27): the wide type a call through a pointer returns, by the types (m: a function's) of the functions whose
+  address the program takes: theirs when they agree, else the one of the most limbs, :mixed (room for any of them: each
+  candidate's own type says how its call copies the result, whose count is the value's)."
+  [m]
+  (let [ts (keep #(get m %) *fnrefs*)] (when (seq ts) (wjoin ts))))
+
 (defn call-wtype
   "The wide type of the call o's result, its callee's declared return's (unit-wrets); nil when it has none known."
   [o]
-  (when (= 'core.call (k/op-name o))
-    (let [as (:attrs (k/op-opts o))] (when (number? (:fn as)) (get *wrets* (lng (:fn as)))))))
+  (case (str (k/op-name o))
+    "core.call" (let [as (:attrs (k/op-opts o))] (when (number? (:fn as)) (get *wrets* (lng (:fn as)))))
+    "core.call-indirect" (when (and *exe* (= :w (second (op-sig (k/op-opts o))))) (pointer-wtype *wrets*))
+    nil))
 
 (defn fn-wlimbs
   "The most limbs of a wide type the code command's operations ops name (:ty of a wide result or of an operation over wide
@@ -728,7 +738,7 @@
         [res] (nth op 1)
         args (nth op 3)]
     (when (and res (= :w rcls) *wtys*)
-      (when-let [ty (or (:ty as) (:name (call-wtype op)))] (swap! *wtys* assoc res ty)))
+      (when-let [ty (or (:ty as) (let [t (call-wtype op)] (when-not (:mixed t) (:name t))))] (swap! *wtys* assoc res ty)))
     (if-let [fw (or (some #{:f :w} ocls) (#{:f :w} rcls))]
       ;; a value of class f (step 4 of queue 686) or w (§16): a table operation's templates, with the fallback its step when they
       ;; refuse; calls and returns as class i's (queue 819, CR12-P36 (b): a natively called frame has its own wide area, so a
@@ -1058,10 +1068,11 @@
 (declare walk-ops)
 
 (defn- wjoin
-  "The one type of ts, :any (a type not known yet, unit-wrets's) aside; :any when all are; nil when two differ."
+  "The one type of ts, :any (a type not known yet, unit-wrets's) aside; :any when all are; nil when two differ (an
+  executable's: the one of the most limbs, :mixed)."
   [ts]
   (let [ts (distinct (remove #{:any} ts))]
-    (case (count ts) 0 :any 1 (first ts) nil)))
+    (case (count ts) 0 :any 1 (first ts) (when *exe* (assoc (apply max-key :limbs ts) :mixed true)))))
 
 (defn- wide-value-type
   "The wide type of the value v of a code command (prod: a value's operation): its operation's :ty, or a value operation's
@@ -1072,7 +1083,7 @@
     (when-let [o (prod v)]
       (let [opts (k/op-opts o) ty (:ty (:attrs opts))]
         (cond
-          (= 'core.call (k/op-name o)) (of-call o)
+          (or (= 'core.call (k/op-name o)) (and *exe* (= 'core.call-indirect (k/op-name o)))) (of-call o)
           (and ty (re-matches #"[suqd][0-9]+" (nm ty))) (wtype ty)
           ('#{scf.if scf.seq scf.stmt-expr} (k/op-name o))
           (let [ts (for [r (:regions opts) y (region-ops r) :when (= 'scf.yield (k/op-name y))]
@@ -1094,7 +1105,7 @@
       {}
       ;; a type, :any (no return's type known yet) or nil (of no known type)
       (loop [m (zipmap (keys known) (repeat :any))]
-        (let [of-call (fn [o] (let [f (:fn (:attrs (k/op-opts o)))] (when (number? f) (get m (lng f)))))
+        (let [of-call (fn [o] (if (= 'core.call-indirect (k/op-name o)) (pointer-wtype m) (let [f (:fn (:attrs (k/op-opts o)))] (when (number? f) (get m (lng f))))))
               m2 (into {} (for [[fid [prod rs]] known :let [ts (mapv #(wide-value-type prod % 16 of-call) rs)]]
                             [fid (when (and (get m fid) (every? some? ts)) (wjoin ts))]))]
           (if (= m m2) (into {} (filter (comp map? val) m)) (recur m2)))))))
@@ -1170,7 +1181,7 @@
                (<= (fn-wlimbs ops) max-limbs)
                (every? (fn [t] (and t (<= (:limbs t) max-limbs))) wrets)
                ;; over two limbs the caller copies as many as the one type's
-               (or (<= (count (distinct wrets)) 1) (every? (fn [t] (<= (:limbs t) 2)) wrets))
+               (or *exe* (<= (count (distinct wrets)) 1) (every? (fn [t] (<= (:limbs t) 2)) wrets))
                (every? (fn [o] (or (not= 'core.return (k/op-name o)) (empty? (:attrs (k/op-opts o))) (agg-ret? o))) ops)
                (or *exe* (not-any? (fn [o] (= 'cf.indirect-br (k/op-name o))) ops))
                ;; setjmp's prompt (CR12-P32): Go runs its activation under ci.SjRun, so it is entered from Go only
@@ -1179,7 +1190,7 @@
                (or *exe* (<= (* 8 (+ record-words NI NF)) 32760))
                (<= (* 8 (+ record-words NI NF (* NW stride))) 1048576))
       {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :NW NW :wstride stride :frame (lng (:frame as 0)) :rets rets
-       :wret (when (= 1 (count (distinct wrets))) (first wrets))
+       :wret (if *exe* (when (seq wrets) (wjoin wrets)) (when (= 1 (count (distinct wrets))) (first wrets)))
        :ret-agg (boolean (some (fn [o] (and (= 'core.return (k/op-name o)) (agg-ret? o))) ops))
        :ret-f32 (not (zero? (lng (:ret-f32 as 0)))) :variadic (not (zero? (lng (:variadic as 0))))
        :params (mapv (fn [p] (or (wide-param p max-limbs) (agg-param p) (scalar-param p)
