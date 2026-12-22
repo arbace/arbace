@@ -4482,7 +4482,7 @@ object's address is kept elsewhere: stored, returned, handed out, an external ob
 (the function or one it may reach, an unknown call reaching every function whose address is taken, names the static object itself:
 any use against a `&mut`, a write against a `&`).
 
-**The causes** (`ptr-causes`, closed; the first found is given, in this order): the printer's `:declined`; the target's type
+**The causes** (`ptr-causes`, closed; one is given, the groups in this order): the printer's `:declined`; the target's type
 (`:function-pointer`, `:void-target`, `:incomplete-target`, `:variable-size`, `:volatile`, `_Atomic` too); who calls the function
 (`:nested-functions`, `:main`, `:defined-twice`, `:variadic`, `:unprototyped`, `:symbol-attribute` (weak, alias, constructor, used
 ...), `:external`, `:library-name` (a name libc's own code or a builtin may call), `:address-taken`, `:call-unseen`); what the
@@ -4490,7 +4490,9 @@ function does (`:reassigned`, `:own-address`, `:use-unseen`, `:retyped`, `:to-in
 value), `:compared`, `:difference`, `:pass-indirect`, `:pass-builtin`, `:stored`, `:copied` (into a local), `:returned`, `:flexible`
 (a trailing array read past its structure), `:before-start`, `:may-go-back`, `:passed-out`, `:passed-to`, `:other`); what a call
 gives (`:source` with why it is unknown, `:from-parameter`, `:misaligned`, `:constant-object`, `:length-unknown`, `:row-of-array`,
-`:past-end`).
+`:past-end`). Of what the function does by itself (`:reassigned` to `:may-go-back`) the first in this order is given; of its passes
+(`:passed-out`, `:passed-to`) and of its calls, the text's first. A cause that rests on another parameter's (`:passed-to`,
+`:from-parameter`) is found a turn after that one, so one that stands alone may be given before it.
 
 **A call the unit shows no operation for.** `sizeof(int[f(p)])` is one `core.query` whose data hold the call; so do an `alignof`, a
 cast's or a local's variably modified type, a cleanup attribute and an asm operand. A function named in an operation's data is

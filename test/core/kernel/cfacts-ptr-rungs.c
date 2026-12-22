@@ -20,7 +20,7 @@ static void diag(int n, double *c, double *b) {                               //
 }
 
 // 2 and 8: a pointer stepped to an end and returned (by hand: a slice and an index)
-static char *field(char *p, char *lim, int tab) {                             //: field.p - compared, field.lim - compared
+static char *field(char *p, char *lim, int tab) {                             //: field.p - reassigned, field.lim - compared
   while (p < lim && *p != tab) ++p;
   return p;
 }
