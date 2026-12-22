@@ -21936,10 +21936,10 @@ whose value is its function's is a transfer alone.
 - Under `:direct` a closure is Go's own closure over Go's variables and a cell is a Go variable, so `env` is Go's; a parameter is copied
   out of the arguments at each turn of a self tail call, so what a turn made holds its own. A tail call of anything but itself
   is the crop's trampoline's (`:tail-call`, 32.12).
-- **How the one-shot route enters** (designed, **not built**, and OCaml did not need it: 32.12; a capture under `:direct` is refused by
-  name)**:** the coroutine is not a property of calls but of `dc.prompt`: under `:direct` a prompt whose tag's
+- **How the one-shot route would enter** (designed, **not built**; a capture under `:direct` is refused by name; measured on 2026-12-22, no unit of a crop could take
+  it, 32.17, DECISION MC-50)**:** the coroutine is not a property of calls but of `dc.prompt`: under `:direct` a prompt whose tag's
   captures are all `:one` compiles to `coremanaged`'s pooled coroutine with the region as its body; a prompt whose region captures
-  nothing (an exception handler) needs none and is the crop's try. The measured bounds are §19.3's.
+  nothing (an exception handler) needs none and is the crop's try. The bounds are §19.3's.
 - **The general `dc.*`** (Scheme's pilot has them on the heap): a prompt a marked frame, a capture the frames down to it, an abort the
   frames dropped to it and their winds run, a resume the frames put back. They are the evaluator's own functions
   (`coremanaged`), called with compiled regions.
@@ -22216,7 +22216,57 @@ Base 1c50e705e; amd64; the host shared with other agents' runs (load 30 to 65), 
 - **Not built**: the other libraries (unix, str, threads) as packages; unboxed integers and floats across operations; a known tail call
   without the trampoline.
 
-### 32.20 Python, the third crop (mc-python-1222; 32.17 to 32.19 are left to Haskell's)
+### 32.17 The one-shot route measured (oneshot-1222)
+
+32.5 designs a route for one-shot captures, `iter.Pull` at a prompt under `:direct`, which MC-4 (a) rules and nobody built. Before building it: who would use it, and what would it gain?
+`tools/oneshot/compiled.sh` builds, runs and counts what follows.
+
+**Who holds a one-shot capture.**
+
+| crop | its captures in its units | compiled today |
+|---|---|---|
+| Scheme | every one `:multi` (`call/cc`) | `:frames`; `call/cc`'s shape is si's own `Cont`, taken in constant time |
+| OCaml | none: `perform`, `runstack` and `resume` are primitives (MC-10) | oi's fibers, a goroutine a stack |
+| Python, JavaScript | a yield's and an await's, `:one` | the frame split (MC-17, MC-44) |
+| Haskell | `control0#`, `:multi` | hsi's machine |
+
+Could Scheme's lowering prove some one-shot? `census.ae` asks it of each capture of 24 programs (the 12 of si's check, 3 of srfi's, 8 of ecraven's chosen because their text names `call/cc`, `guard` or a generator, and r7rs-tests; a
+library's captures counted once):
+
+| class | captures | what it means |
+|---|---:|---|
+| one-shot by §19.3's rule | 0 | |
+| the continuation is only called, while its receiver runs | 14 | an escape: nothing is resumed, so no coroutine is wanted |
+| never named | 1 | |
+| stored, passed or returned | 1624 | may be resumed later, and again: a generator's, and every `guard`'s |
+| the receiver is no closure made there | 2 | nothing is known |
+
+A generator by `call/cc` keeps its continuation in a variable. That it is resumed once is the program's habit and no fact of its unit; and an escape inside a receiver that another continuation enters again is used twice. So the
+proof is not there to be found by a better analysis of one unit.
+
+**What it would gain** (amd64, GOMAXPROCS 2, the least of 5 runs each, interleaved, the host's load 24 to 29 from other agents; nanoseconds a suspend and a resume; D frames between the prompt and the capture):
+
+| | D = 0 | D = 20 | D = 100 | a prompt entered and left |
+|---|---:|---:|---:|---:|
+| a `:one` capture compiled under `:frames` (`gen-core.py`'s generator, written by hand on the core) | 835 | 2081 | 7032 | 224 |
+| the route at its best (`direct/main.go`: Go by hand, no crop's machine, no pool) | 266 | 299 | 234 | 494 |
+| Scheme's generator by `call/cc`, compiled | 551 | 602 | 475 | - |
+| OCaml's by effects, compiled, on oi's fibers | 2212 | 2344 | 2188 | 2320 |
+
+Go alone: `iter.Pull` 87, oi's hand-off (two channels and its lock) 834. Two Scheme coroutines in turn: 458. A suspended generator of the route holds 3.0 KB at depth 0 and 5.0 KB at 20.
+
+- The gain is real where a `:one` capture is on `:frames`: 3 times at depth 0, 30 at 100, since a resume there copies the frames (`copySeg`) and a coroutine does not. **No crop writes such a unit.**
+- Against Scheme's own generators the best case is about twice, for captures that cannot take the route.
+- **OCaml is where one-shot switches cost most**, and there the route of 32.5 is not in the way of anything: its lowering has no `dc.capture`. About 750 of its 2200 ns are the hand-off by channels, which oi's `Fiber` could make on
+  `iter.Pull`, for its interpreter, its AOT and the compiled programs at once. That is a change of `go/arbace/oi/thread.ae`, not of the walk. What it would save is an estimate from Go's two figures, **not measured in oi**.
+
+**DECISION MC-50: the one-shot route of 32.5** (a proposal, **not ruled**; MC-4 (a) and D4's CRS7 (b) stand as ruled until it is).
+- (a) **Not built: `:frames` alone for `dc.*` captures, a capture under `:direct` refused by name as today; the design kept for the first crop whose units have `:one` captures under `:direct`.**
+- (b) Built now, as MC-4 (a) says: the walk, the pool and the proof at run time, tested by units written by hand, used by no program.
+- (c) OCaml's effects lowered to `dc.*` so that the route has a user: MC-10 (b), the lowering of §23.9 redone, and no handler shared with code oi interprets.
+- *Recommended: (a)*, and **oi's hand-off on `iter.Pull` measured as a slice of its own**: it is the one place where a program of a crop would gain.
+
+### 32.20 Python, the third crop (mc-python-1222; 32.17 is the one-shot route's)
 
 Written before the code; 32.23 says what was built.
 
