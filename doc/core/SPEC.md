@@ -3830,12 +3830,14 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   mutable capture of an immutable binding `&uniq`, and rustc's error is then the closure body's); a match guard (its bindings
   reached through references for the guard); a `let` without an initializer (check_access_permissions reports only where the
   place's local was ever initialized: rustc refuses data/rf312's m3, `&raw mut x` before `x`'s assignment, with E0381 alone,
-  `used binding `x` isn't initialized on any path leading to this point`, the open E0381 below); an assignment to a binding
-  (E0384, the dataflow's); another crate's static; and constants' and inline consts' bodies (not answered yet: probe m4).
+  `used binding `x` isn't initialized on any path leading to this point`, item 424's check below); an assignment to a binding
+  (E0384, the dataflow's); another crate's static.
   **Where it runs:** in a run with no record (build's `*refuse-unresolved*`, as G10, G15 and E0133), over the program's own
   bodies alone (build-check's build-program binds `*unsafety-unit*`): a function's, a closure's and a static's initializer
   (borrow-checked as a fn's body: rustc refuses data/rf312's m1 at the initializer's `&raw mut K` with no const-checking error
-  first); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
+  first), and (item 426) a constant's initializer and an inline const's block (rustc refuses data/rf312's m4, `const P: *mut
+  i32 = &raw mut K;`, with E0596 alone at the borrow, 11:21, no const-checking or final-value error first or instead; an
+  immutable static's initializer the same, m5b's `static P: S = S(&raw mut K);` of a Sync `S`, 9:17 alone); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
   (the front's, a failure), as E0425 and E0617 are. **Controls** (c2r_mutability_controls, in c2r-controls): probes b01-b12,
   std-linked: b01 the item's program, b02 `&mut K`, b03 `addr_of_mut!(K)`, b04 a static's field, b05 a static's element, b06
   an assignment, b07 a field's compound assignment, b08 a local, b09 a local's field, b10 a parameter, b12 a method's
@@ -3849,22 +3851,88 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   The place is the borrow's or the assignment's; an expression a macro made with none takes its outermost macro call's site
   (rustc's primary span: b03's `addr_of_mut!(K)` at 11:13). **Main's rustc** (1.99.1, 2026-12-22 04:36 UTC, data/rf312's
   answers-amd64.txt): b01-b12 refused with the code, the words and the line:column written (b03 at the macro's call), b11
-  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. m4 (a constant's initializer) waits for its answer. **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
+  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. Round 2 (2026-12-22 05:55 UTC, answers-amd64-round2.txt): b13 and b14 as written; m4 E0596 alone (11:21);
+  m5b E0596 alone (9:17); m5a (m5b's shape without the Sync wrapper, `static P: *mut i32 = &raw mut K;`) E0277 first
+  (`*mut i32` cannot be shared between threads safely, 7:11), then E0596: rust-front has no check of a static's Sync bound,
+  so it refuses m5a with E0596 alone (the program refused either way, by another code first). **Item 426's controls:** b15
+  (m4's shape), b16 (m5b's), b17 (an inline const's `const { &raw mut K }`, rustc's answer asked: .tmp/for-main/rf426), each
+  held to its words and its line:column. On the base (7c5bcce6f) b15 and b17 were refused by codegen (`unsupported const
+  unevaluated const P`), not by the check, and b16 already refused (an immutable static's initializer was checked): b16 is the
+  control of the mutant "only a `static mut`'s initializer checked". **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
   unsafety check, a port of is_mutable's part that needs no dataflow; the alternative, a borrow check over rust-front's MIR
   (rustc's own place, with ever-initialized dataflow), would also reach E0384 and E0381 (below) but needs every local's
   mutability in rust-front's MIR to be rustc's. (b) No verdict of its own in c2r's judge (the front's `refused`, as E0425's and
-  E0617's); one like `unsafety` and `types` when c2r first prints such a program. The dataflow cases (E0381, E0384) come with after-tag 424.
-- **E0381, open** (after-tag 63; 818's review L2 and M1): the same class of judge gap. rust-front has no borrow checker
-  (§15.2, RFS5 (a)), so a read or drop of a possibly-uninitialized place, which rustc's borrowck refuses (E0381), runs. Not
-  queue 827's: its fix is a MIR-level initialization check (rustc_borrowck's MaybeUninitializedPlaces), not THIR's.
+  E0617's); one like `unsafety` and `types` when c2r first prints such a program. E0381 is item 424's check (below); E0384 stays open.
+- **E0381, the initialization check** (item 424; after-tag 63, 818's review L2 and M1; data/rf312's m3, main's rustc
+  2026-12-22: `let x: i32; let p = &raw mut x;` is E0381 alone at 12:13, `used binding `x` isn't initialized on any path
+  leading to this point`, and rust-front built it). arbace.rust.front.mutability's check-init ports the part of rustc_borrowck
+  that reports E0381 (lib.rs's check_if_full_path_is_moved and check_if_path_or_child_is_moved over MaybeUninitializedPlaces,
+  uninitialized_error_reported's one error a local; diagnostics/conflict_errors.rs's report_use_of_moved_or_uninitialized,
+  E0381 where no move reaches the use, else E0382, and report_use_of_uninitialized's words with is_init_reachable and
+  ConditionVisitor), over the same THIR, as a flow over its structured control instead of MIR's dataflow. **Its rule:** a
+  use of a binding declared by a `let` without an initializer, where the binding may be uninitialized on a path reaching the
+  use, is E0381 `used binding `x` WORDS`: a read or a move at the operand's place (as_operand's temporary: `x`, `s.a`, `a[i]`
+  whole), a shared, mutable or raw borrow (an autoref's too) at the borrow's; WORDS `isn't initialized` when no assignment
+  of it but one holding the use exists, `isn't initialized on any path leading to this point` when assignments exist and none
+  reaches the use, `is possibly-uninitialized` when one does (on a path to it, or later in the use's basic block: the
+  init's block dominates the use's, is_init_reachable), ConditionVisitor's filter applied (an `if` or a `match` after the use
+  with an arm assigning the binding and one not counts no reaching assignment). The flow: `if`, `match`, `&&` and `||` join
+  their arms' states, a labeled block its breaks' and its end's, a `loop` its breaks'; `return`, `break`, `continue` and an
+  expression of type `!` end the path, and code no path reaches is not judged (the dataflow's bottom). Basic blocks are
+  counted where MIR building ends one: a call, a branch, a loop, an index's bounds check, a division's and (with overflow
+  checks) an arithmetic's or a negation's Assert, inline assembly, and (the fix round's W1, W2) an assignment to a place
+  whose type needs drop (build_drop_and_replace's Drop first; its init's span the left side's) and a block's end dropping
+  its bindings that need drop; a labeled block ends one only when a break targets it (W3).
+  The errors of the mutability check and this one are ordered by their places (rustc's borrowck emits its buffered errors
+  sorted by span), the first refusing the body, `E0381: WORDS --> FILE:L:C`, raised by build-run to the program's refusal
+  (the record-less regex) as E0596's. **Decisions (not ruled; the recommended options, built):** (a) a flow over THIR's
+  structured control, not MIR's dataflow (rust-front's MIR keeps no spans, so MIR's errors would have no place); the basic
+  block count for the words is an approximation (a statement temporary's drop not counted). (b) **Left** (no judgment, a
+  miss rather than a false refusal), each named: a binding assigned anywhere inside a loop (the back edge; rustc's
+  StorageDead counts as a move there: data/rf426's n6, rustc's `is possibly-uninitialized` at 12:28), assigned in a match
+  guard (the guards' fake edges), a match's or an `if let`'s scrutinee place (n2: rustc's E0381 at the match, 11:5), a
+  destructuring `let`'s or `let _`'s initializer place (rustc reads it only by the bindings' places: PlaceMention; n1 is
+  built), a struct base `..b`, a deref's or an index's assignment, or a field's of a type that needs drop (Assignment),
+  while the binding may be uninitialized, a compound assignment of a projection while it may be uninitialized, a binding
+  moved on a path (E0382's), a `let` without an initializer whose pattern is not a by-value binding, and (the fix round's
+  FP3) every body holding inline assembly (its operands are not kept, so an `out(reg) x` assignment is unseen; such a body
+  stays the pipeline's `inline assembly` failure, as at the base). **Controls**
+  (c2r_mutability_controls, beside the mutability check's): b18 (m3's shape), b19 (a read, no assignment: `isn't
+  initialized`), b20 (an assignment on one branch: `is possibly-uninitialized`), b21 (a shared borrow), b22 (a field's read:
+  the binding named), b23 (an assignment later in the use's basic block: `is possibly-uninitialized`), each held to its words
+  and line:column; b24, the shapes initialized on every path (both arms, every match arm, a loop assigning before its break,
+  a labeled block's break, a returning and a diverging branch, a `let`-`else`, a raw borrow and a capture after the
+  assignment), ready and run (status 0). b19-b24 are read from rustc's sources; their answers are asked of main's rustc
+  (.tmp/for-main/rf426). On the base (7c5bcce6f, the VM 2026-12-22) b18-b23 were built (`ready`). The mutants (the VM,
+  2026-12-22): a borrow taken for no use (b18 and b21 fail), no assignment later in the use's block reaching (b23's words), an
+  assignment initializing nothing (b24 refused), only a binding uninitialized on every path judged (b20 ready), an
+  expression of type `!` not ending the path (b24 refused at `n`): each caught; a `return` not ending the path is
+  equivalent (a `return` is of type `!`, so the rule above ends it). **The fix round** (rf-426-1222's review,
+  q/reports/review-rf-426-1222.md; rustc 1.99.1's answers q/data/rv-rf426 and q/data/rf426): (FP4) a destructuring
+  assignment of an array, a struct or a tuple struct is lowered as destructure_assign_mut does (lower.ae: `{ let PAT = rhs;
+  a = lhs; .. }`, a slice, struct or tuple struct pattern, `..` a rest pattern), not only a tuple's, so its places are plain
+  assignments (b31-b33, ready and run; at the base they were refused with E0381); (FP1) an `if` condition's `&&`, `||`, `!`,
+  scopes and uses follow then_else_break_inner (ev-cond: the then and else states apart; b25-b28: `&&`, `||`, `!(..&&..)`, a
+  let chain, ready); (FP2) a call whose type is uninhabited ends the path (LintAndRemoveUninhabited runs in mir_built,
+  before borrowck: b29, ready; b44, an empty match on a Void, ready); (FP3) above; (W1-W4) the words: b34 (an assignment of a
+  Drop type after the use: `isn't initialized on any path leading to this point`, 15:13), b35 (an inner block's Drop value
+  between: the same, 14:13), b36 (a labeled block no break targets: `is possibly-uninitialized`, 12:21), b37
+  (ConditionVisitor's ReferencedStatementsVisitor finds only an `x = ..;` statement, not a match arm's `1 => x = 2`: `is
+  possibly-uninitialized`, 14:13); and three shapes judged now: a compound assignment `x += 1` of a binding that may be
+  uninitialized, a use at the whole (b38, `isn't initialized`, 12:5; data/rf426's n3 at 11:5), a field assignment of one
+  (check_if_assigned_path_is_moved's check_parent_of_field: `partially assigned binding `s` isn't fully initialized`, at the
+  assignment, b39; n7), and a closure's captures, each binding once in capture order at the closure's fn_decl_span (from
+  `move` through its bars: b40 `||`, b41 `move ||`, b42 two captured, `x` first; n5, n8, n9). b43 (nested labeled blocks,
+  a break out of both, `break value`) ready. Each probe's `// expect:` line is rustc's answer (b41 and b42 are n8's and n9's
+  shapes in a no_std frame, their places by the same rule).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
 2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
 3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked, its unsafety checked (E0133,
    unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`), its types compared (E0308 and its kin: queue 875's verdict
-   `types`), its places' mutability checked (E0596 and E0594: item 312) and built to MIR with no error
-   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check), and each `#[repr(C)]` type's layout by rust-front's
+   `types`), its places' mutability checked (E0596 and E0594: item 312), its bindings' initialization (E0381: item 424) and built to MIR with no error
+   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check and item 424's initialization check), and each `#[repr(C)]` type's layout by rust-front's
    mono equal to the unit's `type.layout`;
 4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the
    toolchains stubbed (no call): the status and the standard output (its SHA-256 and size) equal ci's run of the C program, a
