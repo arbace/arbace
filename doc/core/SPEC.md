@@ -5378,6 +5378,21 @@ fixture pinned refused that translates fails too. Its negative control plants a 
 with no pin. At the merge it would have named the 17 fixtures refused with no pin (item 1's and `c2r-hosted-malloc.c`), 3
 of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing else and so passed silently.
 
+*The line's review and fix round.*
+- *census-rung's barrier phrase* is appended only while `:asm` is among the causes it names. A function whose `:asm` the
+  shim, the outlining or `barrier-asms?` took is named by its other causes alone, such as `c2r-asm-goto-escape.c`'s `outer`,
+  "census M: unraised" (pinned).
+- *The guard's controls.* Two more plants on the first fixture whose state alone pins its refusal (`c2r_refusal_held`):
+  another class than its pin's, and `ok`. Each must fail, each on its own line.
+- *Fixtures.*
+  - `c2r-tu-shim-attr.c` (the reviewer's) reaches queue 831's M6 again, an attributed external object the shim may not
+    declare, which `c2r-tu-shim-aligned.c` no longer reaches.
+  - `c2r-asm-outline-by-value.c` runs `by_value`'s outlined statement: a struct parameter's members in an expression
+    operand.
+  - `c2r-asm-input-effect.c`: an empty template whose input has an effect. ci's builder evaluates such an input since the
+    user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` still keeps such a
+    statement from the barriers, since a barrier prints nothing, so the shim holds the function.
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
