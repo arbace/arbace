@@ -17669,7 +17669,7 @@ limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes,
 - `bin/core-kernel bound-sample trio`: both runs `trio.expect`'s (52 lines on the standard output, the refusal that ends it on the
   standard error, status 255, refused `escape depth error reentry`), 0 fallbacks (corejs's evaluator for every function of the
   script: `AOTCountsOf` 0), no handle live; four negative controls (`pass-escape`, `pass-reentry`, `depth-20`, `swap-args` on
-  JavaScript's `ml_div`), four fallbacks counted (`fallback-c`, `-scheme`, `-ocaml`, `-js`), seven of the runtime:
+  JavaScript's `ml_div`), four fallbacks counted (`fallback-c`, `-scheme`, `-ocaml`, `-js`), six of the runtime:
   `cycle-collected` (a JavaScript closure and an OCaml one that hold each other), `no-baton-js`, `no-baton-ref`, `other-agent`
   (CR8-J11), `cycle-lift`, `exit-through-js` (Scheme's `exit` inside a callback under JavaScript's frames: carried as jsi's
   abort and raised again as itself beyond them, CR8-J10; the agent usable after it).
@@ -17681,7 +17681,7 @@ limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes,
 - **A cyclic array needs no check to end**: a lift is directed by the interface type, whose depth is finite, so a cycle through
   arrays meets an element of the wrong kind within the type's depth. The world's own check (CR8-J3) names the cause (`holds
   itself (a cycle)`) where the type would name only the element; its mutant is caught by that row's text, not by a crash.
-- **Mutants**, each a change of the printed Go, run against `trio.expect` and the runtime's seven controls: no cycle check (the
+- **Mutants**, each a change of the printed Go, run against `trio.expect` and the runtime's six controls: no cycle check (the
   row's text), no leave on an error (the depth refusal at `scm_show`, three controls), no thread check (`other-agent`), a copy
   turned into a share (`[9, 2] true`), no job drain (the job's row missing), an error not itself at home (`caught js's:
   TypeError: late`), no `Resume` (`exit-through-js`), the lone surrogate lost (two rows): all eight caught.
