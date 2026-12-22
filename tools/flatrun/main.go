@@ -20,7 +20,9 @@
 // (CR12-P44 (a), the comparison), unchecked: its callees' native entries asked for without their checks (a control);
 // --native-checks FILE writes the checks made in order (§25). --native-windows off: the four windows' slabs fixed (the stack, the
 // data, the heap, the read-only data), every access to another mapping a step (the comparison), stale: a window kept when its
-// slab was unmapped (a control). --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
+// slab was unmapped (a control). --native-tls off: every thread's native code reads the main thread's thread-local objects
+// (coreflat.NativeTLS, §26, llvm-tls's control). --native-sse3 off: the processor taken to have no fisttp (§24.3, a control).
+// --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
 // check (a64i's for arm64, x86i's decoder, the whitelist, the boundary set and the polls for amd64) without mapping or running
 // it, on any host; one line a refused function, then the counts, status 0 when every function passed, 1 when not.
 package main
@@ -72,7 +74,7 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" ||
+	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
 		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move") {
 		switch args[0] {
 		case "--gc-probe":
@@ -135,6 +137,12 @@ func main() {
 			}
 			coreflat.NativeSSE3 = args[1] == "on"
 			args = args[1:]
+		case "--native-tls":
+			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
+				internal(nil, "--native-tls: on or off")
+			}
+			coreflat.NativeTLS = args[1] == "on"
+			args = args[1:]
 		case "--native-stack-move":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
 				internal(nil, "--native-stack-move: on or off")
@@ -170,7 +178,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off]] [--gc-probe] FILE [ARG...]")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off]] [--gc-probe] FILE [ARG...]")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {

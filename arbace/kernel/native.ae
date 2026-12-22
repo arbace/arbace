@@ -21,7 +21,8 @@
                          [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid]
                          [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew]
                          [--ldext-nan-quiet] [--ldext-special-sign] [--ldcmp-unsup-ordered] [--ldcvt-unsup-value]
-                         [--ldfix-unsup-value] [--store-cut PART]
+                         [--ldfix-unsup-value] [--tls-step] [--bits-smear] [--bits-step]
+                         [--store-cut PART]
                           the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
                           words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
                           matcher's MCInst text, CR12-A8), the exit tables, the refusals; --without takes kinds out of the
@@ -86,13 +87,17 @@
                           functions (CR12-P76's: ARBACE_NATIVE_STORE_CHECK=1 must refuse a stale one, native-entry's);
                           --alias-name a natively called frame's index after a call always its function's own, not the
                           alias's it was called by (CR12-P52, native-entry's);
+                          --tls-step (a path's control) a thread-local static's address its step, as before CR12-P55 (§26);
+                          --bits-smear (CR12-P57's) a leading-zero count's last step left out, --bits-step (a path's control)
+                          ci's bit natives called as before;
                           --ret-step (a path's control: the run must stay the evaluator's) an aggregate return's copy in a
                           natively called frame always its step (Go's RetM there, then the native return)
   -main emit-list DIR LIST [--isa arm64|amd64]
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
-  -main mutate HOW IMAGE OUT
-                          the image with one word or instruction changed (the controls; the image's header names its ISA).
+  -main mutate HOW[@FUNCTION] IMAGE OUT
+                          the image with one word or instruction changed (the controls; the image's header names its ISA), the
+                          first one that fits, or with @FUNCTION the first in that function's code (one a run is known to enter).
                           arm64: word, the first function's second word's Rd changed, its form kept (the loader's decoder
                           must refuse it), word:HEAD the first word of that head (a template's: word:stp, word:ldp);
                           semantic, the first mul made an add, word and form (the decoder takes it; the run must differ from
@@ -204,13 +209,17 @@
 (def ^:dynamic *regs* nil)    ; value name -> its slot (an integer register: :ni + k)
 (def ^:dynamic *labels* nil)  ; an atom: the label codes defined, and jumped to
 (def ^:dynamic *jumps* nil)   ; {:brk K :cont K}: the innermost loop's or switch's labels
-(def ^:dynamic *tls* #{})     ; the thread-local statics
+(def ^:dynamic *tls* #{})     ; the thread-local statics whose address is its step: none (CR12-P55: the statics' table the loader gives a
+                              ; thread holds its own objects' addresses), all of the unit's with emit --tls-step (as before, a path's control)
 (def ^:dynamic *in-value* false) ; inside a value region (ci runs its statements with their control ignored)
 (def ^:dynamic *defined* nil) ; an atom: the labels laid out so far (a branch to one of them goes backward: a back edge)
 (def ^:dynamic *poll* true)   ; the back edges' poll (false: emit --no-poll, the loader's control)
 (def ^:dynamic *callees* {})  ; fid -> a natively callable function's frame ({:NI :frame :params [SLOT ...]}): §15
 (def ^:dynamic *label-codes* []) ; the function's labels' control codes (cf.label), cf.indirect-br's targets (queue 692)
 (def ^:dynamic *refuse-fns* #{}) ; functions refused whole by name (emit --refuse F,...: a control, queue 692's review)
+(def ^:dynamic *only-fns* nil) ; the functions emitted (their indices), nil for all: a static census of a unit's own
+                               ; functions (arbace.kernel.llvm.native); the native calls' callees are decided over the whole unit
+(def ^:dynamic *natives* {})  ; fid -> name of the functions with no code command: ci's natives (bit-body)
 (def ^:dynamic *fid* nil)     ; the function being emitted
 (def ^:dynamic *aliased* #{})  ; the functions an alias names (fn-aliases): their frames' index the call's, not theirs always
 (defn aliased? "Whether the function being emitted has an alias (CR12-P52): its frame's index is then read from the context, not known at emission." [] (contains? *aliased* *fid*))
@@ -950,7 +959,74 @@
             (when (and (every? some? fixed) vas (<= (:va vas) (max-aggregate)))
               {:plan (into fixed (:plan vas)) :va (:va vas)})))))))
 
+;; ci's bit natives (go/arbace/ci/builtins.ae: __builtin_clz, ctz, popcount and parity of 32 and 64 bits, bswap; musl's
+;; a_ctz_64 and a_clz_64) as expressions of the table's body language, so every ISA's reading takes them (CR12-P57): no
+;; instruction of an ISA's own (BSF, CLZ, POPCNT, CNT), a count in about 20 instructions where the call is an exit to Go.
+;; Each value used twice is bound innermost first, so at most three temporaries are held.
+
+(defn- ones-of
+  "The count of the 1 bits of the uint64 expression x."
+  [x]
+  (list '>> (list '* (list 'let-bind :i ['?c (list 'let-bind :i ['?b (list 'let-bind :i ['?a x]
+                                                                          '(- ?a (bit-and (>> ?a 1) 0x5555555555555555)))]
+                                                   '(+ (bit-and ?b 0x3333333333333333) (bit-and (>> ?b 2) 0x3333333333333333)))]
+                           '(bit-and (+ ?c (>> ?c 4)) 0x0f0f0f0f0f0f0f0f))
+                  0x0101010101010101)
+        56))
+
+(defn- trailing-of
+  "The count of the 0 bits below the lowest 1 of x, 64 for 0: the ones of what x-1 sets below it."
+  [x]
+  (ones-of (list 'let-bind :i ['?t x] '(bit-and (bit-not ?t) (- ?t 1)))))
+
+(defn- leading-of
+  "The count of the 0 bits above the highest 1 of x, 64 for 0: the zeros left when every bit below it is set."
+  [x]
+  (ones-of (list 'bit-not (reduce (fn [x n] (list 'let-bind :i ['?l x] (list 'bit-or '?l (list '>> '?l n))))
+                                  x (if (:bits-smear *abi-mutants*) [1 2 4 8 16] [1 2 4 8 16 32])))))
+
+(defn- swapped-of
+  "The bytes of x's low n (2, 4 or 8) in the other order."
+  [x n]
+  (list '>> (reduce (fn [x [k m]] (list 'let-bind :i ['?s x] (list 'bit-or (list 'bit-and (list '>> '?s k) m) (list '<< (list 'bit-and '?s m) k))))
+                    x [[8 0x00ff00ff00ff00ff] [16 0x0000ffff0000ffff] [32 0x00000000ffffffff]])
+        (- 64 (* 8 (long n)))))
+
+(defn bit-body
+  "The body of ci's bit native nm over its operand, or nil."
+  [nm]
+  (let [u64 '(conv uint64 ($i 0)) u32 '(conv uint64 (conv uint32 ($i 0)))
+        [_ op l] (re-matches #"__builtin_(clz|ctz|popcount|parity)(l|ll)?" nm)
+        x (if l u64 u32)
+        body (case (or op nm)
+               "a_ctz_64" (trailing-of u64)
+               "a_clz_64" (leading-of u64)
+               "ctz" (trailing-of (if l x (list 'bit-or x 0x100000000)))
+               "clz" (if l (leading-of x) (list '- (leading-of x) 32))
+               "popcount" (ones-of x)
+               "parity" (list 'bit-and (ones-of x) 1)
+               "__builtin_bswap16" (swapped-of '(conv uint64 (conv uint16 ($i 0))) 2)
+               "__builtin_bswap32" (swapped-of u32 4)
+               "__builtin_bswap64" (swapped-of u64 8)
+               nil)]
+    (when body (list 'conv 'int64 body))))
+
+(declare plain-call-op!)
+
 (defn- call-op!
+  "A call: ci's bit natives their body in place (bit-body; emit --bits-step, a path's control, the call's exit as before), any
+  other plain-call-op!'s."
+  [op opname as res args ocls rcls]
+  (let [body (when (and (= 'core.call opname) res (= :i rcls) (= [:i] ocls) (= #{:fn} (set (keys as))) (number? (:fn as))
+                        *ncall* (not (:bits-step *abi-mutants*)))
+               (some-> (get *natives* (lng (:fn as))) bit-body))]
+    (if body
+      (binding [*slow* (atom nil)]
+        ((isa :table-body!) "bits" as body {:as as :in [(slot-of (first args))]} res rcls)
+        (finish-op! op))
+      (plain-call-op! op opname as res args ocls rcls))))
+
+(defn- plain-call-op!
   "A call: a native call (§15) when its callee has a native entry and takes its arguments by call-plan (queue 692: class f
   too; queue 819, CR12-P36 (b): class w; queue 832: aggregates by value, the hidden result's address, a variadic callee's
   further arguments), its result's class the callee's returns', the call's exit its slow path; else the call's exit (Go's
@@ -1378,15 +1454,15 @@
 
 (def ^:private context-vars
   "The dynamic vars the store's keys hold by the function (context-of), not as flags: what the unit's passes decided, and the ISA's
-  table, whose name and sources the key has."
-  '#{*isa* *fn-opts* *callees* *wrets* *fnrefs* *aliased* *store-cut*})
+  table, whose name and sources the key has; *only-fns* chooses functions, and changes none."
+  '#{*isa* *fn-opts* *callees* *wrets* *fnrefs* *aliased* *natives* *only-fns* *store-cut*})
 
 (defn- context-of
   "What the emission of the function x reads of its unit beside its form, by index: of itself, of each function it calls, and when it
   calls through a pointer of every function the unit takes the address of."
   [x fid fname]
   (let [ops (walk-ops (:regions (k/op-opts x)))
-        of (fn [f] [f (get *callees* f) (get *wrets* f)])
+        of (fn [f] [f (get *callees* f) (get *wrets* f) (get *natives* f)])
         calls (sort (distinct (for [o ops :when (= 'core.call (k/op-name o)) :let [f (:fn (:attrs (k/op-opts o)))] :when (number? f)] (lng f))))]
     [fid fname (contains? *aliased* fid) (of fid) (mapv of calls)
      (when (some (fn [o] (= 'core.call-indirect (k/op-name o))) ops) (mapv of (sort *fnrefs*)))]))
@@ -1405,9 +1481,9 @@
   functions are emitted side by side (each-fn), the text theirs in the unit's order whatever the number of threads."
   [u]
   (let [forms (:forms u)
-        cs (codes forms)
+        cs (cond->> (codes forms) *only-fns* (filterv (fn [x] (contains? *only-fns* (lng (:fn (:attrs (k/op-opts x))))))))
         names (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(lng (:fn a)) (:sym_name a)]))
-        tls (set (for [x forms :when (= 'flat.static (k/op-name x)) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
+        tls (set (for [x forms :when (and (:tls-step *abi-mutants*) (= 'flat.static (k/op-name x))) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
         by-fn (IdentityHashMap.)]
     (doseq [x cs] (.put by-fn x (IdentityHashMap.)))
     (binding [*fn-opts* by-fn]
@@ -1417,7 +1493,9 @@
             fnrefs (-> #{} (into (mapcat refs-of) (remove (fn [x] (= 'core.code (k/op-name x))) forms))
                        (into cat (each-fn refs-of (constantly 0) cs)))
             [st fs] (binding [*tls* tls *callees* callees *wrets* wrets *aliased* (if (:alias-name *abi-mutants*) #{} (set (vals (fn-aliases forms))))
-                              *fnrefs* fnrefs]
+                              *fnrefs* fnrefs
+                              *natives* (let [coded (into (set (map (fn [x] (lng (:fn (:attrs (k/op-opts x))))) (codes forms))) (keys (fn-aliases forms)))]
+                                          (into {} (for [[f nm] names :when (not (coded f))] [f (str nm)])))]
                       ;; opened inside every binding of the unit's, so that a var bound here is a flag of the keys if not context-vars'
                       (let [st (store-here)]
                         [st (each-fn (fn [x] (let [fid (lng (:fn (:attrs (k/op-opts x)))) fname (str (get names fid fid))]
@@ -1503,7 +1581,8 @@
                                                         "--ldfix-unsup-value" :ldfix-unsup-value
                                                         "--x87-cw-left" :x87-cw-left "--x87-stack-left" :x87-stack-left
                                                         "--x87-tiny-before" :x87-tiny-before "--x87-nan-first" :x87-nan-first
-                                                        "--wdiv-nofix" :wdiv-nofix} more))
+                                                        "--wdiv-nofix" :wdiv-nofix "--tls-step" :tls-step
+                                                        "--bits-smear" :bits-smear "--bits-step" :bits-step} more))
                               *store-cut* (opt more "--store-cut")
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
@@ -1528,10 +1607,20 @@
                   (flush)
                   (System/exit (if (every? #(= "ok" (second %)) rows) 0 1)))
     "mutate" (let [[_ how image out] args
+                   [how only] (str/split how #"@" 2)
                    [how head] (str/split how #":" 2)
                    ls (str/split-lines (slurp image))
                    isa-name (or (second (re-find #"^arbace-native \d+ (\S+)" (first ls))) "arm64")
-                   [ls2 j] (binding [*isa* (isa-table isa-name)] ((isa :mutate) ls (keyword how) head))]
+                   ;; HOW@FUNCTION: the lines of that function alone, from its fn line to the next one's
+                   fn-at? (fn [i] (str/starts-with? (ls i) "fn "))
+                   lo (if only
+                        (or (first (filter #(and (fn-at? %) (= only (nth (str/split (ls %) #" ") 6 nil))) (range (count ls))))
+                            (throw (ex-info (str "mutate: the image has no native function " only) {})))
+                        0)
+                   hi (if only (or (first (filter fn-at? (range (inc lo) (count ls)))) (count ls)) (count ls))
+                   [part j] (binding [*isa* (isa-table isa-name)] ((isa :mutate) (subvec ls lo hi) (keyword how) head))
+                   ls2 (into (into (subvec ls 0 lo) part) (subvec ls hi))
+                   j (+ lo j)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
     ;; the templates' test (queue 745; arm64's, queue 756): every form the ISA's emitter can produce, from its source, one
@@ -1549,5 +1638,5 @@
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid] [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew] [--ldext-nan-quiet] [--ldext-special-sign] [--ldcmp-unsup-ordered] [--ldcvt-unsup-value] [--ldfix-unsup-value] [--x87-cw-left] [--x87-cw-store] [--x87-stack-left] [--x87-tiny-before] [--x87-nan-first] [--wdiv-nofix] [--store-cut PART] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid] [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew] [--ldext-nan-quiet] [--ldext-special-sign] [--ldcmp-unsup-ordered] [--ldcvt-unsup-value] [--ldfix-unsup-value] [--x87-cw-left] [--x87-cw-store] [--x87-stack-left] [--x87-tiny-before] [--x87-nan-first] [--wdiv-nofix] [--tls-step] [--bits-smear] [--bits-step] [--store-cut PART] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
         (System/exit 2))))

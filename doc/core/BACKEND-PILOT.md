@@ -3168,6 +3168,159 @@ held. c2j's check of the four changed namespaces: 0 failed. No new reference to 
 
 Not run here: the whole of native-sample, on either ISA; anything of arm64's code; the corpora at the tip.
 
+## 26. LLVM IR's, C++'s and Rust's units on the native path (cr12-llvm-1222), as built
+
+2026-12-22, branch cr12-llvm-1222 from 685f11276. CR5's direct emission (SPEC.md §13) gives flat units; until here only C's went
+through this back end. Four commits: the road and the thread-local objects (4af5039b8), the windows on mapped memory
+(85db9b2de), the bit natives (914b54f87), rustc's intrinsics in the direct emission (5703e788f). The wide class on amd64 is
+§24's and the call path §25's: neither is touched here.
+
+### 26.1 The road: `bin/core-kernel llvm-native`
+
+`arbace.kernel.llvm.native` emits a module directly, links it with the layer and musl as `llvm-direct` does, raises the linked
+program into its flat unit and emits that unit's machine code. `bin/lib/core/llvm-native` runs each unit twice, on CR3's
+evaluator and by `flatrun --native`, and asks that status, output and error output are the same; then each side is judged:
+llvmi's modules by llvmi's own judge against its recorded verdicts, a fixture by its header's lines, a Rust program by rustc's
+recorded status and output. The direct emission's own judges (the round trips, the bar) stay `llvm-direct`'s and are not run
+again. `--corpus` takes whole corpora, `--only` a list; the default is a list of 30 (test/core/kernel/llvm-native-sample.txt).
+
+What the native path does with the languages' runtimes:
+
+- **§13.10's exceptions** need nothing of their own: the pending flag is a thread-local word tested after a call, so with
+  CR12-P55 a call that may unwind costs a native load and a branch. The fixtures `llvm-eh-*` run natively, throws included.
+- **C++'s lowered runtime and Rust's lowered std** are linked programs of their own, hours to build and not on this host. A
+  module naming them is refused by that name (`unresolved: C++'s lowered runtime (9: _ZdaPv ...)`); its own functions are
+  counted by the census all the same. Not established: any run linked with them.
+- **Rust's small programs** (the pack test/rust/ir/synthetic.tar.xz) run with test/core/kernel/llvm-rust-std.ll, a std of about
+  the dozen functions they name, in IR: the entry, printing, the panics (raised as Rust's exception class and caught by the
+  entry, status 101). It is a fixture, not a runtime: what it lacks exits 99.
+
+### 26.2 The static census
+
+`llvm-native --census` emits and runs nothing: each module's own functions, then each of musl's sources once, for both ISAs.
+
+| | modules | not emitted | own functions | refused | own operations | amd64: always steps | arm64: always steps |
+|---|---|---|---|---|---|---|---|
+| LLVM IR and C++ (ee, c-O0, c-O2, cpp, tx-O0, tx-O2), before | 562 | 0 | 3518 | 0 | 394,626 | 26,581 | not taken |
+| the same, with CR12-P55 | 562 | 0 | 3518 | 0 | 394,626 | 24,575 | 148 |
+| Rust (the packs' modules under 1.2 MB), before | 64 | 19 | 5648 | 0 | 292,649 | 75 | 0 |
+| the 19, with CR12-P58 | 19 | 0 | 4711 | 0 | 328,823 | 5512 | 43 |
+
+No function is refused whole, on either ISA. What is left, by class:
+
+- **amd64's wide class**: all 24,575 (20,122 of them in one module, c-O0.run.builtin-stdc) and all but 14 of Rust's 5512: §24's.
+- **arm64**: 148 divisions, remainders and products of more than 128 bits; in Rust 28 conversions between a float and 128 bits
+  (crt's rounding) and 15 expressions too deep for the temporaries.
+- **Calls with no native path**: `__builtin_trap` (1001 in LLVM's and C++'s, 4513 in Rust's: rustc's `unreachable`), and one
+  `exit` a module at main's end (133, no plan): each runs at most once a program, so a step is right. The bit natives (1228) are
+  CR12-P57's. musl's `a_cas`, `a_or` and their kin and the system calls are ci's, as in §23.3.
+
+The first form of the census put all of musl in one unit and did not end in its 25 minutes: the cost is not linear in a unit's
+functions. It now takes a source at a time. The Rust packs' nine largest modules (1.7 to 7.1 MB of IR) are not counted.
+
+### 26.3 The refused classes closed
+
+1. **Thread-local objects** (CR12-P55): 2006 steps. A template reads a static's address from the table the context's word 2
+   names; for a thread's native code that is now a table of the thread's own, its thread-local entries its block's.
+2. **Mapped memory** (CR12-P56, withdrawn at the merge: §25's CR12-P53 serves it). No static census shows it: a load is native, and steps when its address is in no window. Only
+   the stack, one slab of static data, the break and the read-only data had one, so what musl's malloc maps, large static
+   objects and a thread's stack always stepped. The windows are read at every access, so Go repoints them when a step
+   shows where the program is; no template changes, and both ISAs gain.
+3. **ci's bit natives** (CR12-P57): `clz`, `ctz`, `popcount`, `parity`, `bswap` and musl's `a_ctz_64` and `a_clz_64` in place, as
+   expressions of the table's body language in the shared half.
+4. **rustc's intrinsics** (CR12-P58), in the direct emission: `bitreverse`, `bswap.i128`, `fpto[su]i.sat`, overflow and
+   saturation past 64 bits, `minimumnum`, `maximumnum`; `powi` by its runtime's name. Each had refused its module whole.
+
+| run | steps before | after |
+|---|---|---|
+| tx-O0.vla-dealloc-1 (P56) | 8,031,171 | 3981 |
+| llvm-time-matmul (P56) | 24,704,154 | 230,600 |
+| llvm-time-sieve (P56) | 12,893,077 | 55 |
+| fixture llvm-tls (P56, after P55) | 3828 | 827 |
+| fixture llvm-bits (P57) | 30,031 | 60 |
+
+The table is cr12-llvm-1222's, with P56's code; §26.5 has P53's steps for the same images. Before is the same image and binary
+with the rule off (`--native-maps off`, now `--native-windows off`; `--bits-step`). matmul's rest is its third matrix:
+two windows follow memory, and three mappings are in use.
+
+### 26.4 The controls
+
+| rule | control | caught |
+|---|---|---|
+| the judge | a register add made a sub in a function the run enters (`mutate semantic@add`) | llvm-tls's output |
+| P55 | `flatrun --native-tls off`: every thread the main thread's table | llvm-tls's output |
+| P53 | `flatrun --native-windows stale`: a window kept on a slab a call unmapped | llvm-maps reads the old mapping's bytes |
+| P57 | emit `--bits-smear`: a leading-zero count without its last step | llvm-bits's clzl and clzll lines |
+| P58 | three rules broken in one emission | llvm-rust-intrin: bitreverse 5 lines, fptosi 10, ssub 2, no other |
+
+Two of them were not caught at first. The mutant that takes the image's first register add changed a function no run
+enters and passed, hence `mutate HOW@FUNCTION`. And `--bits-smear` passed over dense random values, whose low half hides the
+missing step; half of the fixture's values are now single bits. The fixtures' expected lines are computed apart, over
+Python's integers. The arm64 images of llvm-bits, llvm-rust-intrin and llvm-tls pass `flatrun --native-check` (the decoder, the
+whitelist); their runs are owed to an arm64 host.
+
+### 26.5 Decisions (CR12-P55, CR12-P57 to CR12-P59, none ruled, each built as recommended; CR12-P56 withdrawn, P53 serves)
+
+> **CR12-P55. A thread's thread-local objects.** (a) A table of statics a thread, the context's word 2 naming it, as built;
+> (b) a second table and a template of its own for a thread-local's address; (c) the step, as before. **Recommendation: (a)**:
+> no template changes and the main thread pays nothing; the cost is one table of 8 bytes a static for each thread.
+
+> **CR12-P56. Memory outside the windows. Withdrawn at the merge (cr12-merge-1222): CR12-P53 serves.** As it was: (a) The windows repointed after a step: the stack's at the running thread's, the
+> heap's at the slab last stepped on, the static data's lent to a second slab used in turn with it and given back on the
+> first step on static data (then not lent again for a number of misses that doubles), as built; (b) a fifth and sixth
+> window in both ISAs' templates; (c) as before. **Recommendation: (a)**, and (b) if programs with three or more live
+> mappings matter: it costs a compare and a branch at every access that misses the others. A window is looked up again
+> after every call's step, the only steps that unmap; a load's or a store's step that returned has unmapped nothing.
+
+CR12-P56 and §25's CR12-P53 are the same idea built twice on the same day, on two branches that did not see each other. Both
+executables ran the same six images, once each:
+
+| image | steps, P56 | steps, P53 (at ae98b476d) | output, P53 |
+|---|---|---|---|
+| llvm-time-matmul | 230,600 | 230,448 | the evaluator's |
+| llvm-time-sieve | 55 | 33 | the evaluator's |
+| llvm-bits at 200,000 values | 60 | 17 | the evaluator's |
+| tx-O0.vla-dealloc-1 | 3981 | 3561 | the evaluator's |
+| llvm-maps | 285 | 255 | the evaluator's |
+| llvm-tls | 827 | 803 | differs: that branch has no CR12-P55 |
+
+The step counts of P53's side hold §25's other changes too. **The merge kept P53 and dropped P56's code** (native_win.ae,
+`--native-maps`, `crt.LastSlab`): one mechanism is enough, and P53's is the smaller. CR12-P55 stays, with native_tls.ae. The fixture llvm-maps stays as well: P53 passes it, and `--native-windows stale` is caught on it.
+
+> **CR12-P57. ci's bit natives.** (a) Their bodies in the shared half, about 20 plain instructions, as built; (b) each ISA's own
+> instructions (BSF, BSR, POPCNT; CLZ, RBIT, CNT); (c) the call, as before. **Recommendation: (a)** now, (b) later as a template
+> of the ISA's file: (b) is faster but adds forms to each whitelist, and POPCNT is not in amd64's baseline v1.
+
+> **CR12-P58. rustc's intrinsics.** (a) In the direct emission by the C++ lowering's definitions, `powi` left to the runtime that
+> has its body, as built; (b) refused by name, as before, the modules left to the composed path. **Recommendation: (a)**.
+
+> **CR12-P59. Programs that need a lowered runtime.** (a) Refused by the runtime's name where it is not built, Rust's small
+> programs on a small std in IR, as built; (b) the lowered runtimes linked in, on a host that has them, by the same verb;
+> (c) the runtimes emitted natively once as a library image of their own. **Recommendation: (a)** by day and (b) next, owed
+> below; (c) only when a unit's emission time asks for it.
+
+### 26.6 The proofs and the times
+
+On amd64, 2026-12-22, at 317001f2d: `bin/core-kernel llvm-native` over its 30, status 0 in 565 s under 12 GiB. 29 modules ran
+natively, each equal to the evaluator: llvmi's 15 pass by llvmi's judge on both sides, 9 fixtures print their header's lines, 5
+Rust programs end with rustc's recorded status (37, 134 and three 101). The thirtieth, cpp.samples.classes, is refused by the
+name of C++'s lowered runtime, as expected. Every control of §26.4 was caught. The runs' seconds, all 29 together: the
+evaluator 14.1, native 15.0. c2j's check of the four changed namespaces: 0 failed.
+
+Three programs that compute, run once each on this host (amd64, other jobs beside), wall seconds with start-up:
+
+| program | ci | the evaluator | native, P56 off | native |
+|---|---|---|---|---|
+| llvm-time-matmul: a product of 160 x 160 doubles on malloc's memory, 3 times | 4.19 | 5.31 | 5.08 | 1.18 |
+| llvm-time-sieve: the primes below 4,000,000, static memory | 2.83 | 3.65 | 1.07 | 0.73 |
+| llvm-bits, 200,000 values in place of 2000 | 1.38 | 2.13 | 0.57 | 0.63 |
+
+llvmi's corpora have no program that computes for long: their runs are start-up, where the native path loses (about 0.2 s more
+to load the image of a program linked with musl). The first two programs are files of test/core/kernel in no sample.
+
+Owed: the whole corpora natively (`bin/core-kernel llvm-native --corpus ee,c-O0,c-O2,cpp,tx-O0,tx-O2`), `llvm-direct`'s sample
+over the changed emission, the arm64 host's runs, and C++'s and Rust's programs linked with their lowered runtimes.
+
 ## 27. The first executable Arbace compiles alone (cr12-exe-1222): the design
 
 Until here a unit's native code runs inside a Go process (`flatrun --native`): Go maps it, holds C's memory behind windows,
