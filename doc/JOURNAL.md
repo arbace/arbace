@@ -641,3 +641,14 @@ keyed by the closure of files arbace.kernel.ocaml loads, as every other core dri
 review (item 494) had two findings, fixed: a merged run is no longer made for a timed out or refused row, and a fixture where one side
 alone writes both streams. run-judging-test at the merged head: ok. Not built, open: CR11-O-D-key (a check of the namespaces a lowering
 loaded against the key's closure, for OCaml as for Python and Haskell; recommended, later).
+
+## 2026-12-22 11:40 UTC: core-go-generics-1222 lands
+
+core-go-generics-1222 (1604637d5; doc/core/SPEC.md §28.9 to §28.11): on the core's Go evaluator now run generic functions and generic
+types' methods (one builder an instance), the conversions of several values written by the lowering (CR11-G25 (b)), method expressions,
+package unsafe's builtins, ranges over functions, composite literals of a type parameter's core type, and package variables'
+initializers (CR11-G21 (b)): about 617 of the 628 generic rows. The non-author review (item 496) found two wrong outputs, fixed: a type
+parameter's spelling won over an inner type of the same name, and two blank variables of one line took one initializer; both are now
+refused by name and their function or initializer stays goi's. A new sample, go_refuse_sample, names the functions the evaluator must
+refuse. go-run-sample on the Mac at the tip: 6 programs, 31 controls, 0 failed; run-judging-test at the merged head: ok. CR11-G26 (b) is
+built as recommended, not ruled. Owed: go-run-sample once at the merged head, and the records of `go --run`.
