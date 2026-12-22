@@ -171,6 +171,21 @@ si_key() {
       find "$root/arbace/repr/go.ae" "$root/arbace/repr/go" "$root/arbace/repr/scheme.ae" "$root/arbace/repr/scheme" -name '*.ae' -type f
       find "$root/bin/lib/build-go" -type f; } | LC_ALL=C sort | xargs sha256sum; } | sha256sum | cut -c1-64
 }
+# si_runs_key: what the interpreted runs read (fail-open-1222): the light driver's key, test/scheme/si/programs.edn and scheme/lib's
+# files; si_runs_stamp DIR IDS...: written into DIR/runs.of after check_runs, the key and the ids run (ALL for the whole list)
+si_runs_key() {
+  { si_key; sha256sum < "$root/test/scheme/si/programs.edn"; find "$root/scheme/lib" -type f | LC_ALL=C sort | xargs -d '\n' sha256sum; } | sha256sum | cut -c1-64
+}
+si_runs_stamp() { local d=$1; shift; { si_runs_key; if [ $# = 0 ]; then echo ALL; else printf '%s\n' "$@"; fi; } > "$d/runs.of"; }
+# si_runs_of DIR IDS...: DIR's interpreted runs are of this key and hold IDS (every program when none: a run of ALL), 1 else; the
+# AOT check's comparison takes them only then (until fail-open-1222 it compared whatever .tmp/si/runs held, and passed without it)
+si_runs_of() {
+  local d=$1 id; shift
+  [ -f "$d/runs.of" ] && [ "$(head -1 "$d/runs.of")" = "$(si_runs_key)" ] || return 1
+  grep -qx ALL "$d/runs.of" && return 0
+  [ $# -gt 0 ] || return 1
+  for id; do grep -qxF -- "$id" "$d/runs.of" || return 1; done
+}
 si_current() { [ -x "$si_light" ] && [ -s "$light_dir/psyntax.pp.ss" ] && [ -d "$light_dir/print/mod" ] && [ "$(cat "$light_dir/si-light.key" 2>"$TMPDIR/si-key.err")" = "$1" ]; }
 # si_locked CMD...: CMD under the lock (never from under it: flock's lock is not reentrant)
 si_locked() { mkdir -p "$light_dir"; ( flock 9; "$@" ) 9> "$light_dir/si.lock"; }
@@ -751,8 +766,13 @@ case $cmd in
       rm -rf "$aot_dir/runs"; check_runs_aot "$aot_dir/runs" ${only[@]+"${only[@]}"}
       oargs=(); for i in ${only[@]+"${only[@]}"}; do oargs+=(--only "$i"); done
       rc=0; arbace_tool -m arbace.scheme.check judge "$aot_dir/runs" --aot ${rec[@]+"${rec[@]}"} ${oargs[@]+"${oargs[@]}"} || rc=$?
-      if [ -d "$root/.tmp/si/runs" ]; then arbace_tool -m arbace.scheme.check compare "$root/.tmp/si/runs" "$aot_dir/runs" ${oargs[@]+"${oargs[@]}"} || rc=1
-      else echo "si aot: no interpreted runs to compare with (bin/si check first)"; fi
+      # (fail-open-1222) the interpreted runs compared with are this key's and hold the programs, else made here
+      sruns=$root/.tmp/si/runs
+      if ! si_runs_of "$sruns" ${only[@]+"${only[@]}"}; then
+        echo "si aot: .tmp/si/runs is not this key's run of these programs: the interpreted runs made here, $aot_dir/si-runs"
+        sruns=$aot_dir/si-runs; rm -rf "$sruns"; check_runs si "$sruns" ${only[@]+"${only[@]}"}; si_runs_stamp "$sruns" ${only[@]+"${only[@]}"}
+      fi
+      arbace_tool -m arbace.scheme.check compare "$sruns" "$aot_dir/runs" ${oargs[@]+"${oargs[@]}"} || rc=1
       exit $rc
     fi
     mkdir -p "$light_dir"; "$root/bin/repr-scheme" corpus fetch racket-r6rs larceny-r6rs > "$light_dir/fetch.log"
@@ -762,7 +782,7 @@ case $cmd in
       arbace_tool -m arbace.scheme.check record-ref "$root/.tmp/si/ref" || exit $?   # a refused record (Q5) stops the check
     fi
     light
-    rm -rf "$root/.tmp/si/runs"; check_runs si "$root/.tmp/si/runs" ${only[@]+"${only[@]}"}
+    rm -rf "$root/.tmp/si/runs"; check_runs si "$root/.tmp/si/runs" ${only[@]+"${only[@]}"}; si_runs_stamp "$root/.tmp/si/runs" ${only[@]+"${only[@]}"}
     oargs=(); for i in ${only[@]+"${only[@]}"}; do oargs+=(--only "$i"); done
     arbace_tool -m arbace.scheme.check judge "$root/.tmp/si/runs" ${rec[@]+"${rec[@]}"} ${oargs[@]+"${oargs[@]}"} ;;
   bench)
