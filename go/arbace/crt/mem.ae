@@ -511,7 +511,7 @@
         (return v)))
     (math/Float64frombits (bit-or s (bit-or (<< (conv uint64 (+ (- e 15) 1023)) 52) (<< m 42))))))
 
-(go/func F64ToF16 "F64ToF16 is f rounded to the IEEE binary16 bits nearest it, ties to even (an infinity beyond 65504's range,\na NaN quiet with its payload's top bits).\n" ^uint16 [^float64 f]
+(go/func F64ToF16 "F64ToF16 is f rounded to the IEEE binary16 bits nearest it, ties to even (an infinity beyond 65504's range,\na NaN with its payload's top bits, a signaling NaN kept signaling, as F64ToF32).\n" ^uint16 [^float64 f]
   (let [b (math/Float64bits f)
         s (bit-and (conv uint16 (>> b 48)) 32768)
         e (conv int (bit-and (>> b 52) 2047))
@@ -519,7 +519,13 @@
     (when (== e 2047)
       (when (== m 0)
         (return (bit-or s 31744)))
-      (return (bit-or s (bit-or 32256 (conv uint16 (bit-and (>> m 42) 511))))))
+      ;; queue 678: the fraction's top 10 bits, the quiet bit among them, so that a signaling _Float16 held as a double (F16ToF64
+      ;; keeps it) stays signaling through its stores, arguments and returns, as queue 522 made F64ToF32; a payload wholly below
+      ;; them gives the quiet NaN, as F64ToF32 does (and soft-fp's __truncdfhf2: the fraction shifted, the quiet bit set)
+      (let [q (conv uint16 (bit-and (>> m 42) 1023))]
+        (when (== q 0)
+          (set! q 512))
+        (return (bit-or s (bit-or 31744 q)))))
     (when (== e 0)
       (return s))
     (let [mm (bit-or m 4503599627370496)
