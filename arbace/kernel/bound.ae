@@ -11,7 +11,8 @@
   adapter keyed by the declaration's unit, CRS5 (b): a stale key refused), its code's parameters the classes its signature
   lowers to; each export's name declared by the flat world without code; each operation's locks balanced and taken in order
   (CRS11 (a)); the program's text, its adapter unit and adapters.ae the generator's, byte for byte; the program's text CR6's
-  encoding round-trips (CRS4 (b)); a managed side's dump through CR7's judge (§20.12). Then the static negative controls.
+  encoding round-trips (CRS4 (b)); a managed side's dump through CR7's, CR11's OCaml or CR11's JavaScript judge (§20.12,
+  §36.13). Then the static negative controls.
 
   -main gen ROOT                 test/core/bound/NAME.core (keys refreshed, a committed flat unit raised again, a managed
                                  side lowered again from its dump, §20.12),
@@ -22,6 +23,8 @@
             [arbace.kernel.c :as kc]
             [arbace.kernel.enc :as enc]
             [arbace.kernel.ocaml :as ocaml]
+            [arbace.kernel.js :as kjs]
+            [arbace.js.dialect :as jd]
             [arbace.kernel.scheme :as scheme]
             [arbace.kernel.units :as units]
             [arbace.string :as str]))
@@ -32,7 +35,8 @@
   [{:name "bzip2" :file "test/core/bound/bzip2.core"}
    {:name "mixed" :file "test/core/bound/mixed.core"}
    {:name "cross" :file "test/core/bound/cross.core"}
-   {:name "duo" :file "test/core/bound/duo.core"}])
+   {:name "duo" :file "test/core/bound/duo.core"}
+   {:name "trio" :file "test/core/bound/trio.core"}])
 
 (def adapters-file "go/arbace/corebound/adapters.ae")
 
@@ -907,25 +911,33 @@
 (defn- side-dump "World w's :dump's text, nil without one." [root w]
   (when (and (:dump w) (.exists (java.io.File. (str root "/" (:dump w))))) (slurp (str root "/" (:dump w)))))
 
+(defn- js-forms "A JavaScript side's dump (jsi's IR print of its :side) read: [HEADER JS.FUNC ...]." [text] (read-string (str "[" text "\n]")))
+
+(defn- side-bytes "World w's :side's bytes." ^bytes [root w] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str root "/" (:side w))))))
+
 (defn lower-side
   "A managed world's side lowered onto the core (§20.12, §36.9): its :dump, si's dumper's text of its :side, lowered by CR7
   (arbace.kernel.scheme; its unit's :source {:crop :scheme :dump NAME}, NAME the program's), or the native OCaml typer's Lambda of
-  it, by CR11 (arbace.kernel.ocaml; {:crop :ocaml :unit NAME}); nil for a world without :dump."
+  it, by CR11 (arbace.kernel.ocaml; {:crop :ocaml :unit NAME}), or jsi's IR print of it, by CR11's JavaScript (arbace.kernel.js;
+  {:crop :js :unit NAME ...}, its :key the side's, §36.13 CR8-J13); nil for a world without :dump."
   [root nm w]
   (when-let [text (side-dump root w)]
     (case (:crop w)
       :scheme (scheme/lower-dump (scheme/read-dump text) nm)
       :ocaml (ocaml/lower-dump (first (k/read-forms text)) nm)
+      :js (let [forms (js-forms text)]
+            (kjs/lower-unit (first forms) (jd/verify-unit (jd/read-table (str root "/test/js/dialect.edn")) forms) nm (side-bytes root w)))
       nil)))
 
 (defn side-defs
   "What managed world w's side defines for the boundary to find by name (§36.5): {NAME ARITY}, an arity nil when the definition is
   no literal function: a Scheme program's globals (its dump's setg), the names an OCaml unit registers (caml_register_named_value
-  of a constant); nil for a world without :dump."
+  of a constant), a JavaScript script's function declarations (its top level's js.global-declare, each with its js.func's :length);
+  nil for a world without :dump."
   [root w]
   (when-let [text (side-dump root w)]
     (let [is? (fn [x h] (and (seq? x) (= h (first x))))
-          nodes (tree-seq coll? seq (if (= :scheme (:crop w)) (:units (scheme/read-dump text)) (k/read-forms text)))]
+          nodes (tree-seq coll? seq (case (:crop w) :scheme (:units (scheme/read-dump text)) :js nil (k/read-forms text)))]
       (case (:crop w)
         :scheme (into {} (for [x nodes :when (and (is? x 'setg) (is? (second x) 'g))
                                :let [f (nth x 2) c (when (and (is? f 'lam) (= 2 (count f))) (second f))]]
@@ -933,6 +945,14 @@
         :ocaml (into {} (for [x nodes :when (and (is? x 'prim) (= "caml_register_named_value" (second x)))
                               :let [[c f] (nth x 2)] :when (and (is? c 'const) (is? (second c) 'immstring))]
                           [(second (second c)) (when (is? f 'function) (count (nth f 2)))]))
+        ;; the script's function f0: its closures by result, its declaration's functions in its operands' order
+        :js (let [forms (js-forms text)
+                  attrs-of (fn [x] (second (drop-while #(not= :attrs %) x)))
+                  fns (into {} (for [x (rest forms) :let [a (attrs-of x)]] [(:sym a) a]))
+                  top (tree-seq coll? seq (second forms))
+                  clos (into {} (for [x top :when (is? x 'js.closure)] [(first (second x)) (:func (attrs-of x))]))
+                  gd (first (filter #(is? % 'js.global-declare) top))]
+              (into {} (map (fn [nm v] [nm (:length (get fns (get clos v)))]) (:functions (attrs-of gd)) (nth gd 2))))
         nil))))
 
 (defn load-program
@@ -955,23 +975,25 @@
 (defn regen-text
   "Program p's text as bound-gen writes it: every import's :decl-key its declaration's by-name key now; a flat world's unit the
   text holds (:source {:crop :c :nodes NAME}) its program raised again; the managed worlds' sides lowered again from their dumps, the
-  program's last units (:source {:crop :scheme :dump NAME}, {:crop :ocaml :unit NAME})."
+  program's last units (:source {:crop :scheme :dump NAME}, {:crop :ocaml :unit NAME}, {:crop :js :unit NAME ...}). Each lone
+  surrogate (a JavaScript string's) written as its escape \\uXXXX, which UTF-8 cannot carry (arbace.kernel.js/escape-lone)."
   ^String [reg {:keys [us b raised wus lowered]}]
   (let [fix (fn [op] (if (= 'bound.import (k/op-name op))
                        (let [at (attrs op) dk (decl-key reg wus [:fn (:sym_name at)])]
                          (apply list (map (fn [x] (if (and (map? x) (contains? x :sym_name)) (cond-> x dk (assoc :decl-key dk)) x)) op)))
                        op))]
-    (apply str (concat
-                 (when (and raised (:keep (first (filter flat-world? (:worlds b)))) (not-any? #(= :c (:crop (src %))) us))
-                   [(k/print-unit raised)])
-                 (for [u us]
-                   (cond
-                     (and raised (= :c (:crop (src u)))) (k/print-unit raised)
-                     (= :bound (:crop (src u))) (k/print-unit (update u :forms #(mapv fix %)))
-                     (get lowered (:crop (src u))) (k/print-unit (get lowered (:crop (src u))))
-                     :else (k/print-unit u)))
-                 (for [c [:scheme :ocaml] :when (and (get lowered c) (not-any? #(= c (:crop (src %))) us))]
-                   (k/print-unit (get lowered c)))))))
+    (kjs/escape-lone
+      (apply str (concat
+                   (when (and raised (:keep (first (filter flat-world? (:worlds b)))) (not-any? #(= :c (:crop (src %))) us))
+                     [(k/print-unit raised)])
+                   (for [u us]
+                     (cond
+                       (and raised (= :c (:crop (src u)))) (k/print-unit raised)
+                       (= :bound (:crop (src u))) (k/print-unit (update u :forms #(mapv fix %)))
+                       (get lowered (:crop (src u))) (k/print-unit (get lowered (:crop (src u))))
+                       :else (k/print-unit u)))
+                   (for [c [:scheme :ocaml :js] :when (and (get lowered c) (not-any? #(= c (:crop (src %))) us))]
+                     (k/print-unit (get lowered c))))))))
 
 (defn gen-all "Every program loaded; the texts bound-gen writes: {PATH TEXT}." [root]
   (let [reg (enc/registry root)
@@ -1048,10 +1070,20 @@
             :when ow]
       (let [[v c d] (ocaml/judge-dump (ocaml/defs root) (:name p) (slurp (str root "/" (:dump ow))))]
         (row (str (:dump ow) " (CR11)") (= v :pass) (str (name v) (when c (str " " (k/pr-data c))) (when d (str ": " d))))))
+    ;; a JavaScript side's IR through CR11's JavaScript judge (§29.4, §36.13): lowered, printed, read back, lifted to the IR's
+    ;; bytes, its key the side's; run as a script (sloppy, strict by its own directive when it has one)
+    (doseq [p programs
+            :let [{:keys [b]} (get @loaded (:name p))
+                  jw (first (filter #(and (= :js (:crop %)) (:dump %)) (:worlds b)))]
+            :when jw]
+      (let [src (side-bytes root jw)
+            [v c d] (kjs/judge-ir (jd/read-table (str root "/test/js/dialect.edn")) (kjs/defs root) (:name p) (slurp (str root "/" (:dump jw))) src "sloppy")]
+        (row (str (:dump jw) " (CR11's JavaScript)") (= v :pass) (str (name v) (when c (str " " (k/pr-data c))) (when d (str ": " d))))))
     (let [{bz-us :us bz-wus :wus} (get @loaded "bzip2")
           {mx-us :us mx-wus :wus} (get @loaded "mixed")
           {cx-us :us cx-wus :wus} (get @loaded "cross")
           {du-us :us du-wus :wus du-defs :defs} (get @loaded "duo")
+          {tr-us :us tr-wus :wus tr-defs :defs} (get @loaded "trio")
           probs (fn [us wus] (boundary-problems reg (parse (boundary-unit us)) wus))
           control (fn [nm ps expect]
                     (row (str "control " nm) (boolean (some #(str/includes? % expect) ps))
@@ -1114,6 +1146,12 @@
                ["duo-wrong-adapter" "ml_div" #(assoc % :adapter "man_s64__s64") "bound.import ml_div: its :adapter is man_s64__s64, its signature's man_s64_s64__s64"]
                ["duo-lock" "ml_div" #(assoc-in % [:locks :enter] [[:acquire "managed/baton"]]) "acquires lock managed/baton, already held"]]]
         (control nm (boundary-problems reg (parse (boundary-unit (swap-op du-us 'bound.import im f))) du-wus du-defs) expect))
+      ;; trio (§36.13): a function JavaScript's script does not declare, one of another length
+      (doseq [[nm im f expect]
+              [["trio-no-callee" "js_square" #(assoc % :sym_name "js_lost") "bound.import js_lost: the world js defines no js_lost"]
+               ["trio-arity" "js_apply" #(assoc % :sig '(fn [(fn [s64] [s64])] [s64]) :adapter "man_F1_s64_s64__s64")
+                "its signature has 1 parameters, js's js_apply takes 2"]]]
+        (control nm (boundary-problems reg (parse (boundary-unit (swap-op tr-us 'bound.import im f))) tr-wus tr-defs) expect))
       (let [sw (first (filter #(= :scheme (:crop %)) (:worlds (parse (boundary-unit cx-us)))))
             dump (slurp (str root "/" (:dump sw)))
             dump' (str/replace dump "\"41\"" "\"40\"")

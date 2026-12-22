@@ -21688,7 +21688,48 @@ limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes,
   not forge or change it. (b) The handle's word as a Number or a BigInt: forgeable, and a word past 2^53 would not fit (J1).
 - *Recommended: (a).*
 
-### 36.15 Python, the fourth managed world (cr8-py-1222): the design
+### 36.15 As built (2026-12-22, arm64, stage 0)
+
+- `go/arbace/coreworlds/js.ae`: the world, `corebound.Managed` over one agent and its realm (`NewJS`), with `ForeignError`
+  defined on the realm's global object. `go/arbace/corejs/twin.ae` gained `Register` (a unit registered by a program that is not
+  jsi's command, its line of what it registered to a file of the caller's). `bin/lib/core/bound-build` builds jsi's print first
+  (`jsi_build`, its key in the build's) and links its module into the build (`go/js`). corebound and the other two worlds
+  unchanged.
+- `arbace.kernel.bound`: `trio` in the programs; a JavaScript side lowered from its `:dump` by `arbace.kernel.js/lower-unit`
+  (its `:key` the side's bytes'); `side-defs` of a script (its top level's `js.global-declare`, each function's `:length`); the
+  unit through CR11's JavaScript judge (`judge-ir`, run as a script); two static controls, `trio-no-callee` and `trio-arity`. A
+  program's text is written with each lone surrogate as its escape `\uXXXX` (`arbace.kernel.js/escape-lone`): before it, the
+  lowered unit's `"a\uD800"` was written as `"a?"` by UTF-8 and the core run's row differed from the composed run's (found by the
+  first run of both). The dialect `bound` is unchanged (version 6): no operation and no attribute was added.
+- **The program**: `trio.core`, 40 imports (13 of Scheme's and 16 of OCaml's functions by JavaScript, 7 of JavaScript's by Scheme,
+  1 of OCaml's by Scheme, 1 of Scheme's and 1 of JavaScript's by OCaml, 1 of C's by JavaScript) and one export to C (`js_inc`,
+  JavaScript's). As built, Scheme's side is the main program and JavaScript's script defines functions only: OCaml's unit runs
+  first, then JavaScript's script, then Scheme's side, which calls `js_main` (the rows) and then re-enters a continuation captured
+  under `js_map`'s frames (the program's end, status 255). The design's order (JavaScript's script last, the main program) would
+  have put the re-entry, which needs a continuation, in JavaScript, which has none.
+- `bin/core-kernel bound-sample trio`: both runs `trio.expect`'s (52 lines on the standard output, the refusal that ends it on the
+  standard error, status 255, refused `escape depth error reentry`), 0 fallbacks (corejs's evaluator for every function of the
+  script: `AOTCountsOf` 0), no handle live; four negative controls (`pass-escape`, `pass-reentry`, `depth-20`, `swap-args` on
+  JavaScript's `ml_div`), four fallbacks counted (`fallback-c`, `-scheme`, `-ocaml`, `-js`), six of the runtime:
+  `cycle-collected` (a JavaScript closure and an OCaml one that hold each other), `no-baton-js`, `no-baton-ref`, `other-agent`
+  (CR8-J11), `cycle-lift`, `exit-through-js` (Scheme's `exit` inside a callback under JavaScript's frames: carried as jsi's
+  abort and raised again as itself beyond them, CR8-J10; the agent usable after it).
+- **Different from the design** (§36.13): the job queue runs when the outermost call into JavaScript returns (JavaScript's stack
+  empty then, Go's and Scheme's frames below it), not after the main script, since the script is not the main program; a job's
+  throw is that call's error when it had none. A rejected Promise read at a call's return is not marked handled: jsi's machine
+  tracks no unhandled rejections, so there is nothing to mark. The other agent's error reads `... of js (another agent): the
+  boundary has one thread`. The arity trap of a proxy reads `bound.fn TYPE of WORLD: called with N arguments`, the proxy's own.
+- **A cyclic array needs no check to end**: a lift is directed by the interface type, whose depth is finite, so a cycle through
+  arrays meets an element of the wrong kind within the type's depth. The world's own check (CR8-J3) names the cause (`holds
+  itself (a cycle)`) where the type would name only the element; its mutant is caught by that row's text, not by a crash.
+- **Mutants**, each a change of the printed Go, run against `trio.expect` and the runtime's six controls: no cycle check (the
+  row's text), no leave on an error (the depth refusal at `scm_show`, three controls), no thread check (`other-agent`), a copy
+  turned into a share (`[9, 2] true`), no job drain (the job's row missing), an error not itself at home (`caught js's:
+  TypeError: late`), no `Resume` (`exit-through-js`), the lone surrogate lost (two rows): all eight caught.
+- **Not built**: a second agent's realm calling in (CR8-J11 refuses it, and no import is reachable from one); modules (the side
+  is a script); `trio` in a gate step (as `duo`, CR8-M20); amd64 (not run).
+
+### 36.16 Python, the fourth managed world (cr8-py-1222): the design
 
 Python joins C, Scheme, OCaml and JavaScript through the same boundary and by the same rules (§36.2-§36.8): strings, bytes,
 lists and tuples copied both ways; functions by reference, a proxy a crossing (CR8-M14); resources by handle; escapes and
@@ -21697,7 +21738,7 @@ included. It is one more implementation of `corebound.Managed`, `go/arbace/corew
 (`go/arbace/py`) and, on the core, corepy's evaluator (`go/arbace/corepy`, §26.9): no change to `corebound`, none to the other
 worlds, one exported function added to pyi (CR8-P16). Read from pyi's Go forms, not built (Python is held on the VM; the build
 is main's host's). What follows is what Python's values and control need on top of §36, and where they part from JavaScript's
-(§36.13); each open choice is a decision of §36.16, to be built as recommended.
+(§36.13); each open choice is a decision of §36.17, to be built as recommended.
 
 **What pyi gives.** An object is a Go pointer (`py.Object`, identity Go's), so §36.1 and §36.4 hold as they are: a proxy's
 reference to another world's function lives in the proxy. An `int` is `py.Int` (an int64, or a `*big.Int` past it), a `bool`
@@ -21852,7 +21893,7 @@ a call out of another Python thread refused (from a thread started inside a call
 a handle dropped by a `__del__` at `gc.collect()`; and, last, `sys.exit(3)` raised in a Python callback under OCaml's and
 Scheme's frames, which their catch-alls do not stop: Python's `finally` row, then status 3.
 
-### 36.16 Decisions (CR8-P1 to CR8-P21), not ruled: what is built carries the recommended option
+### 36.17 Decisions (CR8-P1 to CR8-P21), not ruled: what is built carries the recommended option
 
 Each names the decision of JavaScript's (§36.14) that asks the same question, and says where Python's answer differs.
 
@@ -22049,13 +22090,13 @@ own commit; times and rc recorded.
 3. **The build**: `bin/lib/core/bound-build` runs `bin/lib/core/python-build`'s print (`--ensure`), links its `py`, `expat`,
    `pyexpat`, `pytls` into the module beside jsi's, adds `corepy` to its packages, its key python-build's `rt.key`.
 4. **The kernel**: `arbace/kernel/bound.ae`: `quartet` in `programs`; `lower-side` for `:python` (the dump read,
-   `arbace.kernel.python/lower-module`); `side-defs` for `:python` (the counts and keyword-only parameters of §36.15's check, the
+   `arbace.kernel.python/lower-module`); `side-defs` for `:python` (the counts and keyword-only parameters of §36.16's check, the
    `bound` names imported); the judge row of the side's IR through CR11's Python (`arbace.kernel.python/judge-ir`); static
    controls `quartet-no-callee`, `quartet-arity`, `quartet-kwonly`, `quartet-import` (a Lib module), `quartet-bound-name` (a name
    imported from `bound` the program does not declare). `bin/core-kernel bound-dump` writes `quartet.dump`, `quartet.jsir` and
    `quartet.pyir` (`bin/pyi ir`).
 5. **The program**, written by hand, the expect file before the first run: `test/core/bound/quartet.{py,scm,ml,js,c}`,
-   `quartet.expect` (each row's cause, §36.15's list); then `bin/core-kernel bound-dump` and `bin/core-kernel bound-gen`
+   `quartet.expect` (each row's cause, §36.16's list); then `bin/core-kernel bound-dump` and `bin/core-kernel bound-gen`
    (`quartet.core`, `quartet-adapters.core`, `corebound/adapters.ae`'s `Quartet`), and `tools/boundrun/quartet.go` (the five worlds
    opened, the recursion limit 20,000, the runtime's controls) with its dispatch in `main.go`; `bin/lib/core/bound-sample` gains
    the part `quartet`, checking its sources byte for byte, both runs against `quartet.expect`, 0 fallbacks, no handle live, no
@@ -22076,7 +22117,7 @@ own commit; times and rc recorded.
    exception not itself at home; `SystemExit` as an error (a catch-all stops it: the status); `ForeignExit` not raised again (the
    program goes on); a coroutine not driven at a no-result signature (its row missing); a pending coroutine not closed (its
    `finally` row missing); proxies kept in a table (cycle-collected); keyword arguments passed through (the keyword row).
-9. **As built**: SPEC §36.17 (what was built, measured, corrected by hand), and the decisions' recommendations confirmed or
+9. **As built**: SPEC §36.18 (what was built, measured, corrected by hand), and the decisions' recommendations confirmed or
    revised there; doc/AGENDA.md and the journal are main's.
 
 Not in the plan: a free-threaded Python, Lib's modules in a side, a second Python unit in one program, `quartet` in a gate step

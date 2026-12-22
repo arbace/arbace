@@ -1,0 +1,450 @@
+;; coreworlds: JavaScript's world at the boundary between managed worlds (doc/core/SPEC.md §36.13, CR8-J1 to CR8-J15), over jsi's
+;; machine (arbace/js/rt): one agent, its main realm.
+(in-ns 'go.arbace.coreworlds)
+
+(go/file "js.go"
+  :imports [[fmt "fmt"] [math "math"] [strings "strings"] [utf16 "unicode/utf16"] [utf8 "unicode/utf8"]
+            [corebound "arbace/corebound"] [rt "arbace/js/rt"]])
+
+(go/type JS "JS is a JavaScript world: one agent of jsi's, its one thread (§36.8), and its main realm, whose global object holds the
+imports and ForeignError; pending is another world's panic carried through JavaScript's frames as jsi's abort (CR8-J10); active
+the arrays a lift is reading (CR8-J3); calls the calls into JavaScript in flight (the job queue runs when the outermost returns).\n"
+  (struct ^string name ^{:tag (* rt/Agent)} Ag ^{:tag (* rt/Realm)} Realm ^{:tag (* corebound/Join)} j
+          ^rt/Object foreignProto ^rt/Object handleProto ^any pending ^{:tag (map rt/Object bool)} active ^int calls))
+
+(go/func NewJS "NewJS is the JavaScript world name over the agent ag and its realm r: ForeignError defined on r's global object, a
+built-in function whose instances the boundary alone makes, their prototype inheriting Error.prototype (CR8-J8).\n"
+  ^{:tag (* JS)} [^string name ^{:tag (* rt/Agent)} ag ^{:tag (* rt/Realm)} r]
+  (let [w (addr (lit JS :name name :Ag ag :Realm r :active (make (map rt/Object bool))))
+        proto (rt/OrdinaryObjectCreate ag (.Intrinsic r rt/IntrinsicErrorPrototype))
+        ctor (rt/CreateBuiltinFunction ag r
+               (fn [^{:tag (* rt/Agent)} ag2 ^rt/Value _ ^{:tag (slice rt/Value)} _ ^rt/Object _] :results [rt/Value]
+                 (return (.Throw ag2 rt/TypeError "ForeignError: another world's error, made by the boundary only")))
+               0 (rt/NewString "ForeignError") nil false)]
+    (rt/DefinePropertyOrThrow ag proto (rt/KeyOf "name") (rt/DataDesc (rt/NewString "ForeignError") true false true))
+    (rt/DefinePropertyOrThrow ag proto (rt/KeyOf "constructor") (rt/DataDesc ctor true false true))
+    (rt/DefinePropertyOrThrow ag ctor (rt/KeyOf "prototype") (rt/DataDesc proto false false false))
+    (rt/DefinePropertyOrThrow ag (.-Global r) (rt/KeyOf "ForeignError") (rt/DataDesc ctor true false true))
+    (set! (.-foreignProto w) proto)
+    (set! (.-handleProto w) (rt/OrdinaryObjectCreate ag (.Intrinsic r rt/IntrinsicObjectPrototype)))
+    w))
+
+(go/method Name ^string [^{:tag (* JS)} w] (.-name w))
+
+(go/method Ends "Ends is false: nothing of JavaScript's ends the program (an abort of jsi's is an internal failure here).\n"
+  ^bool [^{:tag (* JS)} w ^any r] false)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; errors (CR8-J8)
+
+(go/type jsForeign "jsForeign is another world's error inside the ForeignError made of it (of): that very object thrown out of
+JavaScript is the error itself again.\n"
+  (struct ^{:tag (* corebound/Thrown)} t ^rt/Object of))
+
+(go/method errorOf "errorOf is t as the value JavaScript throws: the value itself when JavaScript threw it, else a ForeignError of
+its world and text.\n"
+  ^rt/Value [^{:tag (* JS)} w ^{:tag (* corebound/Thrown)} t]
+  (when (== (.-World t) (.-name w))
+    (return (.-V t)))
+  (let [ag (.-Ag w)
+        o (rt/OrdinaryObjectCreate ag (.-foreignProto w))]
+    (set! (.-Class o) rt/ClassError)
+    (set! (.-Data o) (addr (lit jsForeign :t t :of o)))
+    (rt/DefinePropertyOrThrow ag o (rt/KeyOf "message") (rt/DataDesc (rt/NewString (.-Msg t)) true false true))
+    (rt/DefinePropertyOrThrow ag o (rt/KeyOf "world") (rt/DataDesc (rt/NewString (.-World t)) false false true))
+    o))
+
+(go/method thrown "thrown is the value v thrown out of JavaScript as an error of the boundary's: another world's error again when v is
+the ForeignError made of it, else JavaScript's, v itself.\n"
+  ^{:tag (* corebound/Thrown)} [^{:tag (* JS)} w ^rt/Value v]
+  (when [(values ob isObj) (assert rt/Object v)] isObj
+    (when [o (rt/OrdinaryOf ob)] (!= o nil)
+      (when [(values f ok) (assert (* jsForeign) (.-Data o))] (and ok (== (.-of f) ob))
+        (return (.-t f)))))
+  (addr (lit corebound/Thrown :World (.-name w) :V v :Msg (.messageOf w v))))
+
+(go/method ownData "ownData is o's own data property k, read without running code (a Proxy's never): its value and whether it is one.\n"
+  [^{:tag (* JS)} w ^rt/Object o ^rt/Key k] :results [rt/Value bool]
+  (when [(values _ ok) (assert (* rt/Proxy) o)] ok
+    (return nil false))
+  (let [(values d ok) (.GetOwnProperty o (.-Ag w) k)]
+    (when (or (not ok) (== (bit-and (.-Fields d) rt/HasValue) 0))
+      (return nil false))
+    (return (.-Value d) true)))
+
+(go/method messageOf "messageOf is a thrown value's text: NAME: MESSAGE for an object whose message is an own data property (NAME the
+first data property name up its prototype chain), else the value's text; read without running code, bounded.\n"
+  ^string [^{:tag (* JS)} w ^rt/Value v]
+  (when [(values o ok) (assert rt/Object v)] ok
+    (when [(values m ok2) (.ownData w o (rt/KeyOf "message"))] ok2
+      (when [(values s ok3) (assert (* rt/String) m)] ok3
+        (let [name "Error"
+              ^rt/Object p o]
+          (for [i 0] (and (!= p nil) (< i 32)) (inc! i)
+            (when [(values n ok4) (.ownData w p (rt/KeyOf "name"))] ok4
+              (when [(values ns ok5) (assert (* rt/String) n)] ok5
+                (set! name (.GoString ns))
+                (break)))
+            (when [(values _ isProxy) (assert (* rt/Proxy) p)] isProxy
+              (break))
+            (set! p (.GetPrototypeOf p (.-Ag w))))
+          (return (cutText (+ (+ name ": ") (quoteUnits (.Units s) false))))))))
+  (.textOf w v))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; calls out of JavaScript (an import, a proxy) and into it
+
+(go/func catching "catching runs f: its value, or the boundary's error a panic out of it is (corebound.TrapOf), or any other panic.\n"
+  [^{:tag (func [] [any])} f] :results [^any v ^{:tag (* corebound/Thrown)} t ^any p]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (set! t (corebound/TrapOf r))
+              (when (== t nil)
+                (set! p r))))))
+  (return (f) nil nil))
+
+(go/method out "out runs f, a call out of JavaScript by the agent ag (op's): another agent refused before anything is armed (CR8-J11);
+an error of the boundary's or of another world's thrown in JavaScript (CR8-J8); any other panic carried through JavaScript's frames
+as jsi's abort, raised again where JavaScript was entered (CR8-J10); undefined for a call of no result.\n"
+  ^rt/Value [^{:tag (* JS)} w ^{:tag (* rt/Agent)} ag ^string op ^{:tag (func [] [any])} f ^bool void]
+  (when (!= ag (.-Ag w))
+    (return (.Throw ag rt/Error (+ op ": called from another thread of js (another agent): the boundary has one thread"))))
+  (let [(values v t p) (catching f)]
+    (when (!= t nil)
+      (return (.ThrowValue ag (.errorOf w t))))
+    (when (!= p nil)
+      (set! (.-pending w) p)
+      (panic (addr (lit rt/Abort :Reason (+ op ": another world's non-local exit through js's frames")))))
+    (when void
+      (return (lit rt/Undefined)))
+    v))
+
+(go/method Resume "Resume raises again the panic carried through JavaScript's frames, if one is (after jsi's abort ended a run).\n"
+  [^{:tag (* JS)} w]
+  (when [p (.-pending w)] (!= p nil)
+    (set! (.-pending w) nil)
+    (panic p)))
+
+(go/func argsOf ^{:tag (slice any)} [^{:tag (slice rt/Value)} args]
+  (let [xs (make (slice any) (len args))]
+    (range [i a args]
+      (aset xs i a))
+    xs))
+
+(go/method Install "Install defines the import im on the realm's global object: a built-in function of its name and count.\n"
+  [^{:tag (* JS)} w ^{:tag (* corebound/Join)} j ^{:tag (* corebound/Import)} im]
+  (set! (.-j w) j)
+  (let [op (+ "bound.import " (.-Name im))
+        void (== (len (.-R im)) 0)
+        f (rt/CreateBuiltinFunction (.-Ag w) (.-Realm w)
+            (fn [^{:tag (* rt/Agent)} ag ^rt/Value _ ^{:tag (slice rt/Value)} args ^rt/Object _] :results [rt/Value]
+              (return (.out w ag op (fn [] :results [any] (return (.Do j im (argsOf args)))) void)))
+            (len (.-P im)) (rt/NewString (.-Name im)) nil false)]
+    (rt/DefinePropertyOrThrow (.-Ag w) (.-Global (.-Realm w)) (rt/KeyOf (.-Name im)) (rt/DataDesc f true false true))))
+
+(go/method Named "Named is the function the script defined as name: a data property of the global object (a function declaration's),
+read without running code.\n"
+  ^any [^{:tag (* JS)} w ^string op ^string name]
+  (let [(values v ok) (.ownData w (.-Global (.-Realm w)) (rt/KeyOf name))]
+    (when (or (not ok) (not (rt/IsCallable v)))
+      (corebound/Wrong op "the world %s defines no %s" (.-name w) name))
+    v))
+
+(go/method Call "Call calls the JavaScript function f for the call e, this undefined (CR8-J7): a value it throws is the call's error,
+itself (CR8-J8); a Promise it returns read once, fulfilled its value, rejected its reason the error, pending the trap (CR8-J9);
+another world's panic carried through its frames raised again, the agent's frames and depth restored by rt.Protect (CR8-J10).
+When it is the outermost call into JavaScript, the job queue runs after it, on an empty stack: a job's throw is the call's error
+when the call had none (CR8-J9).\n"
+  [^{:tag (* JS)} w ^{:tag (* corebound/Entry)} e ^any f ^{:tag (slice any)} args] :results [any (* corebound/Thrown)]
+  (let [ag (.-Ag w)
+        xs (make (slice rt/Value) (len args))
+        ^rt/Value res nil
+        ^{:tag (* corebound/Thrown)} t nil
+        pending false]
+    (range [i a args]
+      (aset xs i a))
+    (set! (.-calls w) (+ (.-calls w) 1))
+    (let [ab (rt/Protect ag (fn [] (set! res (rt/Call ag f (lit rt/Undefined) xs))))]
+      (set! (.-calls w) (- (.-calls w) 1))
+      (when (!= ab nil)
+        (.Resume w)
+        (panic (addr (lit corebound/Internal :Op "bound.foreign-call" :World (.-name w) :R (.-Reason ab))))))
+    (if (.Abrupt ag)
+      (set! t (.thrown w (.Catch ag)))
+      (when [(values p ok) (rt/IsPromise res)] ok
+        (let [(values st v) (.PromiseState p)]
+          (switch st
+            (case ["fulfilled"] (set! res v))
+            (case ["rejected"] (set! t (.thrown w v)))
+            (default (set! pending true))))))
+    (when (== (.-calls w) 0)
+      (let [o (.RunJobs ag nil)]
+        (when (!= (.-Abort o) nil)
+          (.Resume w)
+          (panic (addr (lit corebound/Internal :Op "bound.foreign-call" :World (.-name w) :R (.-Reason (.-Abort o))))))
+        (when (and (.-Threw o) (== t nil) (not pending))
+          (set! t (.thrown w (.-Thrown o))))))
+    (when pending
+      (corebound/Wrong "bound.foreign-call" "a pending Promise of %s's: the rest of the async function would run after the call returned" (.-name w)))
+    (when (!= t nil)
+      (return nil t))
+    (return res nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; functions of another world (§36.4, CR8-J7)
+
+(go/type jsProxy "jsProxy is the internal data of a built-in function that is another world's function in JavaScript: the reference
+it calls, held by the function alone (§36.4).\n"
+  (struct ^{:tag (* corebound/Ref)} r))
+
+(go/method proxy "proxy is another world's function r as a JavaScript built-in function: its count the signature's, this ignored, no
+constructor.\n"
+  ^rt/Object [^{:tag (* JS)} w ^{:tag (* corebound/Ref)} r]
+  (let [t (.-T r)
+        op (+ "bound.fn " (.-Text t))
+        void (== (len (.-R t)) 0)
+        f (rt/CreateBuiltinFunction (.-Ag w) (.-Realm w)
+            (fn [^{:tag (* rt/Agent)} ag ^rt/Value _ ^{:tag (slice rt/Value)} args ^rt/Object _] :results [rt/Value]
+              (return (.out w ag op (fn [] :results [any] (return (.CallRef (.-j w) r w (argsOf args)))) void)))
+            (len (.-A t)) (rt/NewString (+ (.Name (.-Home r)) "-function")) nil false)]
+    (set! (.-Data (rt/OrdinaryOf f)) (addr (lit jsProxy :r r)))
+    f))
+
+(go/func jsProxyOf "jsProxyOf is the reference the function v holds, nil for JavaScript's own.\n" ^{:tag (* corebound/Ref)} [^any v]
+  (when [(values b ok) (assert (* rt/Builtin) v)] ok
+    (when [(values p ok2) (assert (* jsProxy) (.-Data b))] ok2
+      (return (.-r p))))
+  nil)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values (CR8-J1 to CR8-J6, CR8-J15)
+
+(go/const [^float64 maxSafe 9007199254740991] [^int64 maxSafeInt 9007199254740991])
+
+(go/func intOf "intOf is v as an integer (CR8-J1, CR8-J6): a Number that is an integer and a safe one (|n| <= 2^53 - 1), or a BigInt
+in int64's range; the type's own range is the caller's check.\n"
+  [^any v] :results [int64 bool]
+  (type-switch [x v]
+    (case [float64]
+      (when (and (== x (math/Trunc x)) (<= (math/Abs x) maxSafe))
+        (return (conv int64 x) true)))
+    (case [(* rt/BigInt)]
+      (when (.IsInt64 (.Int x))
+        (return (.Int64 (.Int x)) true))))
+  (return 0 false))
+
+(go/method Lift ^any [^{:tag (* JS)} w ^string op ^{:tag (* corebound/Itype)} t ^any v]
+  (switch (.-K t)
+    (case ["int"]
+      (when [(values n ok) (intOf v)] ok
+        (return (corebound/LowerInt op (.-Text t) n (.-Bits t) (.-Signed t)))))
+    (case ["bool"]
+      (when [(values b ok) (assert bool v)] ok
+        (return b)))
+    (case ["float"]
+      (when [(values f ok) (assert float64 v)] ok
+        (return f)))
+    (case ["string"]
+      (when [(values s ok) (assert (* rt/String) v)] ok
+        (return (wtf8Of (.Units s)))))
+    (case ["bytes"]
+      (when [(values a ok) (assert (* rt/TypedArray) v)] (and ok (== (.Name a) "Uint8Array") (not (rt/IsDetachedBuffer (.Buffer a))))
+        (let [out (lit (slice byte))]
+          (for [i 0] (rt/IsValidIntegerIndex a (conv float64 i)) (inc! i)
+            (set! out (append out (conv byte (assert float64 (rt/TypedArrayGetElement a (conv float64 i)))))))
+          (return out))))
+    (case ["list"]
+      (when [(values a ok) (assert (* rt/Array) v)] ok
+        (return (.elems w op t a))))
+    (case ["tuple"]
+      (when [(values a ok) (assert (* rt/Array) v)] (and ok (== (conv int (.Length a)) (len (.-A t))))
+        (return (.elems w op t a))))
+    (case ["fn"]
+      (when [r (jsProxyOf v)] (!= r nil)
+        (return (.At r op t)))
+      (when (rt/IsCallable v)
+        (return (addr (lit corebound/Ref :Home w :F v :T t)))))
+    (case ["own" "borrow"]
+      (when [(values ob isObj) (assert rt/Object v)] isObj
+        (when [o (rt/OrdinaryOf ob)] (and (!= o nil) (== (.GetPrototypeOf o (.-Ag w)) (.-handleProto w)))
+          (when [(values h ok) (assert corebound/Handle (.-Data o))] ok
+            (return h))))))
+  (corebound/NoValue op t (.-name w) (.textOf w v))
+  (return nil))
+
+(go/method elems "elems is the Array a's elements lifted at t's (a list's one type, a tuple's each), read without running code: a
+hole, an accessor, or an array already on the lift's path (a cycle) the trap (CR8-J3).\n"
+  ^{:tag (slice any)} [^{:tag (* JS)} w ^string op ^{:tag (* corebound/Itype)} t ^{:tag (* rt/Array)} a]
+  (when (aget (.-active w) a)
+    (corebound/Wrong op "%s's array holds itself (a cycle): no %s" (.-name w) (.-Text t)))
+  (aset (.-active w) a true)
+  (defer (delete (.-active w) a))
+  (let [n (conv int (.Length a))
+        out (make (slice any) n)]
+    (for [i 0] (< i n) (inc! i)
+      (let [(values d ok) (.GetOwnProperty a (.-Ag w) (rt/IndexKey (conv uint32 i)))
+            et (aget (.-A t) 0)]
+        (when (== (.-K t) "tuple")
+          (set! et (aget (.-A t) i)))
+        (when (not ok)
+          (corebound/Wrong op "%s's array has a hole at %d: no %s" (.-name w) i (.-Text t)))
+        (when (== (bit-and (.-Fields d) rt/HasValue) 0)
+          (corebound/Wrong op "%s's array has an accessor at %d: no %s" (.-name w) i (.-Text t)))
+        (aset out i (.Lift w op et (.-Value d)))))
+    out))
+
+(go/method Lower ^any [^{:tag (* JS)} w ^string op ^{:tag (* corebound/Itype)} t ^any x]
+  (let [ag (.-Ag w)]
+    (switch (.-K t)
+      (case ["int"]
+        (let [n (assert int64 x)]
+          (when (or (> n maxSafeInt) (< n (- maxSafeInt)))
+            (corebound/Wrong op "%d: no Number of %s's holds it exactly (past 2^53 - 1)" n (.-name w)))
+          (return (conv float64 n))))
+      (case ["bool" "float"]
+        (return x))
+      (case ["string"]
+        (return (rt/StringFromUnits (unitsOf (corebound/LiftString op (.-name w) "utf16" (conv (slice byte) (assert string x)))))))
+      (case ["bytes"]
+        (let [b (assert (slice byte) x)
+              a (rt/TypedArrayCreateFromConstructor ag (.Intrinsic (.-Realm w) rt/IntrinsicUint8Array) (lit (slice rt/Value) (conv float64 (len b))))]
+          (range [i c b]
+            (rt/TypedArraySetElement ag a (conv float64 i) (conv float64 c)))
+          (return a)))
+      (case ["list" "tuple"]
+        (let [xs (assert (slice any) x)
+              out (make (slice rt/Value) (len xs))]
+          (range [i y xs]
+            (let [et (aget (.-A t) 0)]
+              (when (== (.-K t) "tuple")
+                (set! et (aget (.-A t) i)))
+              (aset out i (.Lower w op et y))))
+          (return (rt/CreateArrayFromList ag out))))
+      (case ["fn"]
+        (let [r (assert (* corebound/Ref) x)]
+          (when (== (.-Home r) (conv corebound/Managed w))
+            (return (.-F r)))
+          (return (.proxy w r))))
+      (case ["own" "borrow"]
+        (let [o (rt/OrdinaryObjectCreate ag (.-handleProto w))]
+          (set! (.-Data o) (assert corebound/Handle x))
+          (rt/SetIntegrityLevel ag o rt/Frozen)
+          (return o)))))
+  (corebound/Wrong op "%s: no value of the world %s" (.-Text t) (.-name w))
+  (return nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; text (CR8-J2) and a value's text for a trap's message
+
+(go/func wtf8Of "wtf8Of is UTF-16 code units as WTF-8 (CR8-J2): a surrogate pair one code point, a lone surrogate its own three bytes.\n"
+  ^string [^{:tag (slice uint16)} u]
+  (let [b (lit (slice byte))]
+    (for [i 0] (< i (len u)) (inc! i)
+      (let [c (conv rune (aget u i))]
+        (cond
+          (and (>= c 0xD800) (< c 0xDC00) (< (+ i 1) (len u)) (>= (aget u (+ i 1)) 0xDC00) (< (aget u (+ i 1)) 0xE000))
+          (do (set! b (utf8/AppendRune b (utf16/DecodeRune c (conv rune (aget u (+ i 1))))))
+              (inc! i))
+          (and (>= c 0xD800) (< c 0xE000))
+          (set! b (append b (conv byte (bit-or 0xE0 (>> c 12))) (conv byte (bit-or 0x80 (bit-and (>> c 6) 0x3F)))
+                          (conv byte (bit-or 0x80 (bit-and c 0x3F)))))
+          :else (set! b (utf8/AppendRune b c)))))
+    (conv string b)))
+
+(go/func unitsOf "unitsOf is well-formed WTF-8 as UTF-16 code units (CR8-J2): a surrogate's three bytes its own unit.\n"
+  ^{:tag (slice uint16)} [^string s]
+  (let [u (lit (slice uint16))
+        i 0]
+    (while (< i (len s))
+      (let [c (aget s i)]
+        (if (and (== c 0xED) (< (+ i 2) (len s)) (>= (aget s (+ i 1)) 0xA0))
+          (do (set! u (append u (conv uint16 (bit-or (bit-or 0xD000 (<< (conv uint16 (bit-and (aget s (+ i 1)) 0x3F)) 6))
+                                                       (conv uint16 (bit-and (aget s (+ i 2)) 0x3F))))))
+              (set! i (+ i 3)))
+          (let [(values r n) (utf8/DecodeRuneInString (subslice s i))]
+            (set! u (utf16/AppendRune u r))
+            (set! i (+ i n))))))
+    u))
+
+(go/func quoteUnits "quoteUnits is code units as JavaScript writes a string's text: between quotes when quoted, a lone surrogate and
+a control as \\uXXXX.\n"
+  ^string [^{:tag (slice uint16)} u ^bool quoted]
+  (let [b (addr (lit strings/Builder))]
+    (when quoted
+      (.WriteByte b \"))
+    (for [i 0] (and (< i (len u)) (<= (.Len b) TextBound)) (inc! i)
+      (let [c (conv rune (aget u i))]
+        (cond
+          (and (>= c 0xD800) (< c 0xDC00) (< (+ i 1) (len u)) (>= (aget u (+ i 1)) 0xDC00) (< (aget u (+ i 1)) 0xE000))
+          (do (.WriteRune b (utf16/DecodeRune c (conv rune (aget u (+ i 1)))))
+              (inc! i))
+          (or (and (>= c 0xD800) (< c 0xE000)) (and quoted (< c 0x20)))
+          (fmt/Fprintf b "\\u%04X" c)
+          (and quoted (or (== c \") (== c \\)))
+          (do (.WriteByte b \\)
+              (.WriteRune b c))
+          :else (.WriteRune b c))))
+    (when quoted
+      (.WriteByte b \"))
+    (.String b)))
+
+(go/func cutText "cutText is x cut at TextBound bytes (at a character's start, \" ...\" after it), §36.2's bound on a trap's text.\n"
+  ^string [^string x]
+  (when (<= (len x) TextBound)
+    (return x))
+  (let [cut TextBound]
+    (while (and (> cut 0) (not (utf8/RuneStart (aget x cut))))
+      (set! cut (- cut 1)))
+    (+ (subslice x 0 cut) " ...")))
+
+(go/method textOf "textOf is v's text for a trap's message: an array's elements (a cycle <cycle>, a hole <hole>, an accessor
+<accessor>), read without running code, cut at TextBound bytes (CR8-J3).\n"
+  ^string [^{:tag (* JS)} w ^any v]
+  (let [b (addr (lit strings/Builder))]
+    (.write w b v (make (map rt/Object bool)) 0)
+    (cutText (.String b))))
+
+(go/method write [^{:tag (* JS)} w ^{:tag (* strings/Builder)} b ^any v ^{:tag (map rt/Object bool)} on ^int depth]
+  (when (> (.Len b) TextBound)
+    (return))
+  (type-switch [x v]
+    (case [rt/Undefined] (.WriteString b "undefined"))
+    (case [rt/Null] (.WriteString b "null"))
+    (case [bool] (if x (.WriteString b "true") (.WriteString b "false")))
+    (case [float64] (.WriteString b (.GoString (rt/ToString (.-Ag w) x))))
+    (case [(* rt/BigInt)] (.WriteString b (.String (.Int x))) (.WriteString b "n"))
+    (case [(* rt/String)] (.WriteString b (quoteUnits (.Units x) true)))
+    (case [(* rt/Symbol)] (.WriteString b "a Symbol"))
+    (case [(* rt/Array)]
+      (when (or (aget on x) (> depth 8))
+        (.WriteString b "<cycle>")
+        (return))
+      (aset on x true)
+      (defer (delete on x))
+      (.WriteString b "[")
+      (for [i 0] (and (< i (conv int (.Length x))) (<= (.Len b) TextBound)) (inc! i)
+        (when (> i 0)
+          (.WriteString b ", "))
+        (let [(values d ok) (.GetOwnProperty x (.-Ag w) (rt/IndexKey (conv uint32 i)))]
+          (cond
+            (not ok) (.WriteString b "<hole>")
+            (== (bit-and (.-Fields d) rt/HasValue) 0) (.WriteString b "<accessor>")
+            :else (.write w b (.-Value d) on (+ depth 1)))))
+      (.WriteString b "]"))
+    (case [(* rt/Promise)] (.WriteString b "a Promise"))
+    (case [(* rt/Generator)] (.WriteString b "a Generator"))
+    (case [(* rt/Proxy)] (.WriteString b "a Proxy"))
+    (case [rt/Object]
+      (cond
+        (rt/IsCallable x)
+        (do (.WriteString b "function")
+            (when [(values n ok) (.ownData w x (rt/KeyOf "name"))] ok
+              (when [(values s ok2) (assert (* rt/String) n)] (and ok2 (> (.Len s) 0))
+                (.WriteString b " ")
+                (.WriteString b (quoteUnits (.Units s) false)))))
+        (== (.GetPrototypeOf x (.-Ag w)) (.-handleProto w)) (.WriteString b "a handle")
+        :else
+        (if [(values _ ok) (.ownData w x (rt/KeyOf "message"))] ok
+          (.WriteString b (.messageOf w x))
+          (.WriteString b "an object"))))
+    (default (.WriteString b "a value of no JavaScript type"))))

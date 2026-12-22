@@ -1,0 +1,67 @@
+;; CR8 between managed worlds (doc/core/SPEC.md §36.13): the Scheme side of the program trio, si's core forms (no macro, every
+;; primitive written (primitive NAME)), dumped by si's dumper into trio.dump and lowered by CR7 into trio.core. It is the program:
+;; OCaml's unit (trio.ml) and JavaScript's script (trio.js) are run before it, which define functions only; it calls js_main, the
+;; rows, then re-enters a continuation captured under JavaScript's frames. The ml_ and js_ primitives are its imports; the scm_
+;; procedures are JavaScript's imports from it (and scm_show OCaml's).
+
+(define show (lambda (x) ((primitive display) x) ((primitive newline))))
+
+;; thunk's value, or what it raised (another world's error, by its world and text, or an object of Scheme's): #f
+(define catch
+  (lambda (thunk)
+    ((primitive call/cc)
+     (lambda (k)
+       ((primitive with-exception-handler)
+        (lambda (e) (k ((primitive list) e)))
+        thunk)))))
+
+;; JavaScript's and OCaml's imports
+(define scm_show (lambda (s) (show s)))
+(define scm_upcase (lambda (s) ((primitive string-upcase) s)))
+(define scm_scale
+  (lambda (k l)
+    (if ((primitive null?) l)
+        '()
+        ((primitive cons)
+         ((lambda (v) ((primitive vector) ((primitive string-append) ((primitive vector-ref) v 0) "'")
+                                          ((primitive *) k ((primitive vector-ref) v 1))))
+          ((primitive car) l))
+         (scm_scale k ((primitive cdr) l))))))
+(define scm_apply (lambda (f x) (f x)))
+(define scm_same_list (lambda (l) l))
+(define scm_call_js (lambda (x) ((primitive +) ((primitive js_square) x) 1)))
+(define scm_relay (lambda (f x) ((primitive ml_apply) f x)))
+(define scm_fail (lambda (s) ((primitive error) 'scm_fail s)))
+(define scm_tally_add (lambda (t n) ((primitive set-car!) t ((primitive +) ((primitive car) t) n)) ((primitive car) t)))
+;; a pair of Scheme's lent to JavaScript, whose callback keeps it, adds 1 and throws: the error caught here, the pair's count back
+(define scm_lend
+  (lambda ()
+    ((lambda (t)
+       (catch (lambda () ((primitive js_hold_tally) t)))
+       ((primitive car) t))
+     ((primitive list) 0))))
+;; an object of Scheme's raised through JavaScript, which catches and throws it again: home it is itself (eq?)
+(define scm_home
+  (lambda ()
+    ((lambda (x)
+       (if ((primitive eq?) ((primitive car) (catch (lambda () ((primitive js_rethrow) (lambda (y) ((primitive raise) x)))))) x) 1 0))
+     ((primitive list) 'mine))))
+;; a continuation of Scheme's taken outside a call into JavaScript and invoked inside a callback it makes: an escape
+(define scm_escape
+  (lambda ()
+    ((primitive call/cc) (lambda (out) ((primitive js_apply) (lambda (x) (out 0)) 1)))))
+;; a chain across the two worlds: no tail call
+(define scm_down (lambda (n) (if ((primitive =) n 0) 0 ((primitive +) ((primitive js_down) ((primitive -) n 1)) 1))))
+
+;; for the control exit-through-js (tools/boundrun): Scheme's exit inside a callback under JavaScript's frames, carried through them
+(define scm_exit_via_js (lambda () ((primitive js_apply) (lambda (x) ((primitive exit) x)) 7)))
+
+;; the rows: JavaScript's
+((primitive js_main))
+
+;; a continuation captured under JavaScript's frames (in a callback of js_map's), re-entered after js_map returned: the program
+;; ends with the refusal (status 255)
+(define again #f)
+(show ((primitive js_map) (lambda (x) ((primitive call/cc) (lambda (k) (if ((primitive =) x 2) (set! again k)) x))) '(1 2 3)))
+(if again ((lambda (k) (set! again #f) (k '100)) again))
+(show "not reached")
