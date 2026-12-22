@@ -12071,6 +12071,9 @@ wall time) and `bin/core-kernel go --run --record` when it is next recorded; the
   both caught.
   Review R1 (2026-12-22): a fifth fixture, half (oi's or goi's side alone writes both streams), makes the merged runs too; the
   mutant reading the evaluator's side alone (its merged stream stdout then stderr, judged different merged in two runs) caught.
+  Review R2 (2026-12-22): no merged runs for a row they cannot change, both sides past the limit (a timeout) or the row refused
+  by the evaluator's log (ocaml-run's `ocaml_row_class` given the row's ID, go-run's `go_log_class`), so such a row runs once a
+  side; run-judging-test's streams-decided (slow, nolog, on both crops), its mutant (the merged runs made as before) caught.
 
 **DECISION CR11-O27: the record's fallbacks** (the coordinator's shape for every crop's run record, 2026-12-18).
 - (a) **`:fallbacks {"ROW-ID" {"CLASS" N ...} ...}`, a row only when it left a unit to oi; totals and per-class sums derived,

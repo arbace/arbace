@@ -26,6 +26,8 @@
 #   streams      (after-tag item 2) ocaml-run's ocaml_pair and go-run's go_pair: each row run apart first, merged once more only
 #                when a side wrote to both streams; every fixture judged as the merged runs and the channels apart judged it before;
 #                (review R1) one side alone writing both streams makes the merged runs too
+#   streams-decided (review R2) ocaml_pair and go_pair make no merged runs for a row they cannot change, though both sides wrote
+#                to both streams: both sides past the limit (a timeout), the evaluator's log not its own (a refused row)
 #   run-record   (queue 754) run-record's writer and check, python --run's and haskell --run's records: a slice's block written,
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
 #                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
@@ -545,12 +547,47 @@ FAKE
   done
 }
 
+# streams-decided (review R2): a row both sides of which wrote to both streams runs merged once more only when that can change it:
+# not when both sides ran past the limit (slow: the row a timeout), nor when the evaluator's log makes it refused (nolog: no log,
+# ocaml_row_class's nolog, go_log_class's no-log); each judged by its two runs apart alone, no merged run (before, four runs)
+case_streams_decided() {
+  local d=$T/streams-decided crop k n got cs os csa osa cb ob m
+  mkdir -p "$d"; : > "$d/raw"
+  declare -F ocaml_pair > /dev/null && declare -F go_pair > /dev/null || { bad "streams-decided: no ocaml_pair or go_pair in $lib"; return; }
+  cat > "$d/fake" <<'FAKE'
+#!/bin/sh
+# both sides write to both streams; slow then runs past its CPU limit, nolog's evaluator writes no log
+side=ref; [ -n "${CORE_OCAML_UNITS:-}" ] && side=core; [ "${2:-}" = arbace.kernel.corego ] && side=core
+echo "$side" >> "$FAKE_COUNT"
+[ "$side" = core ] && [ "$FAKE_KIND" != nolog ] && [ -n "${CORE_OCAML_LOG:-}${CORE_GO_LOG:-}" ] && echo "core Main" >> "${CORE_OCAML_LOG:-$CORE_GO_LOG}"
+echo out1; echo err1 >&2
+[ "$FAKE_KIND" = slow ] && while :; do :; done
+exit 0
+FAKE
+  chmod +x "$d/fake"
+  for crop in ocaml go; do
+    for k in slow nolog; do
+      n=$d/$crop-$k; mkdir -p "$n"; : > "$n/count"
+      if [ $crop = ocaml ]; then
+        read -r cs os csa osa cb ob m <<< "$(FAKE_KIND=$k FAKE_COUNT=$n/count ocaml_pair "$d/fake" "$d" "$n" Main "$d/units" 1 1 p "$d/raw")"
+      else
+        read -r cs os csa osa cb ob m <<< "$(FAKE_KIND=$k FAKE_COUNT=$n/count go_pair "$d/fake" "$d" go.test.x "$d/unit.core" "$n" 1 1)"
+      fi
+      got="$m $(wc -l < "$n/count")"
+      if [ "$got" = "0 2" ] && { [ $k = nolog ] || { [ "$csa" = limit ] && [ "$osa" = limit ]; }; }; then
+        ok "streams-decided: $crop $k: no merged run, its two runs apart alone (statuses $csa $osa)"
+      else bad "streams-decided: $crop $k: merged $m in $(wc -l < "$n/count") runs, statuses apart $csa $osa (want no merged run, 2 runs)"; fi
+    done
+  done
+}
+
 case_fallbacks
 for f in ocaml-run go-run; do load $f; done
 case_ocaml_fallbacks
 case_ocaml_row_class
 case_ocaml_lib_key
 case_streams
+case_streams_decided
 declare -F ocaml_run_record_check > /dev/null && declare -F go_run_record_check > /dev/null || bad "records: no ocaml_run_record_check or go_run_record_check in $lib"
 case_records
 [ $fail = 0 ] && echo "run-judging-test: ok" || echo "run-judging-test: FAILED"

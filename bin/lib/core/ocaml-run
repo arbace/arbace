@@ -150,9 +150,11 @@ ocaml_apart_diff() {
 # each side kept; then the merged stream each side's own verdict reads (DIR/core.out, DIR/oi.out): when neither side wrote to
 # both streams, the one it wrote (no interleaving that could differ), else one run more on each side, stdout and stderr in one
 # stream (its log core.log.merged: the first run's stays the row's). Prints "CS OS CSA OSA CBEST OBEST MERGED": the statuses
-# merged and apart, MERGED 1 when the merged runs were made. The judging is 794c's: merged equal, then each stream apart
+# merged and apart, MERGED 1 when the merged runs were made. The judging is 794c's: merged equal, then each stream apart. No
+# merged runs for a row they cannot change (review R2): both sides past the limit (a timeout row), or, given ID and RAW (the
+# lowering's lines), a row whose class by the evaluator's log is not core (ocaml_row_class: a refused row)
 ocaml_pair() {
-  local exe=$1 lib=$2 d=$3 u=$4 units=$5 cap=$6 reps=${7:-1} i r s cs os csa osa cbest= obest= m=0
+  local exe=$1 lib=$2 d=$3 u=$4 units=$5 cap=$6 reps=${7:-1} id=${8:-} raw=${9:-} i r s cs os csa osa cbest= obest= m=0 decided=
   for i in $(seq 1 "$reps"); do
     rm -f "$d/core.log"
     r=$(ocaml_one "$exe" "$lib" "$d" "$u" "$units" "$d/core.out" "$cap" split); csa=${r%% *}; s=${r#* }
@@ -161,7 +163,9 @@ ocaml_pair() {
     [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
   done
   cs=$csa; os=$osa
-  if { [ -s "$d/core.out.stdout" ] && [ -s "$d/core.out.stderr" ]; } || { [ -s "$d/oi.out.stdout" ] && [ -s "$d/oi.out.stderr" ]; }; then
+  if [ "$csa" = limit ] && [ "$osa" = limit ]; then decided=1
+  elif [ -n "$id" ] && [ "$(ocaml_row_class "$d/core.log" "$u" "$id" "$raw" | cut -f1)" != core ]; then decided=1; fi
+  if [ -z "$decided" ] && { { [ -s "$d/core.out.stdout" ] && [ -s "$d/core.out.stderr" ]; } || { [ -s "$d/oi.out.stdout" ] && [ -s "$d/oi.out.stderr" ]; }; }; then
     m=1
     [ -e "$d/core.log" ] && mv "$d/core.log" "$d/core.log.first"
     r=$(ocaml_one "$exe" "$lib" "$d" "$u" "$units" "$d/core.out" "$cap"); cs=${r%% *}
@@ -227,8 +231,8 @@ run_ocaml_run() {
   while IFS=$'\t' read -r id u dump d; do
     { grep -v "^$u	" "$w/lib.list"; awk -F'\t' -v id="$id" -v u="$u" 'BEGIN { OFS = "\t" } $1 == id { $1 = u; print }' "$w/units.raw" | cut -f1-5; } > "$d/units.list"
     cap=$(awk -F'\t' -v id="$id" -v t="${OCAML_RUN_TIMEOUT:-120}" '!/^#/ && $1 == id && $2 + 0 > t { t = $2 + 0 } END { print t }' "$root/test/ocaml/oi-cpu-caps.tsv")
-    # apart first, merged once more only when a side wrote to both streams (ocaml_pair)
-    read -r cs os csa osa cbest obest merged <<< "$(ocaml_pair "$exe" "$lib" "$d" "$u" "$d/units.list" "$cap" "$reps")"
+    # apart first, merged once more only when a side wrote to both streams and the row is neither a timeout nor refused (ocaml_pair)
+    read -r cs os csa osa cbest obest merged <<< "$(ocaml_pair "$exe" "$lib" "$d" "$u" "$d/units.list" "$cap" "$reps" "$id" "$w/units.raw")"
     [ "$merged" = 1 ] && printf '%s\n' "$id" >> "$w/merged.txt"
     cv=$(ocaml_verdict "$own" "$id" "$cs" "$d/core.out"); ov=$(ocaml_verdict "$own" "$id" "$os" "$d/oi.out")
     [ "$cs" = limit ] && cv="fail timeout $cap s"; [ "$os" = limit ] && ov="fail timeout $cap s"

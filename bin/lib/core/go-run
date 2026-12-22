@@ -106,14 +106,29 @@ go_apart_diff() {
   echo "${why:-same}"
 }
 
+# go_log_class LOG: a run's class by the evaluator's log, "CLASS<TAB>DETAIL": core (wholly on the evaluator: every function its,
+# none goi's but a package variable's initializer), no-log (no log), else the class of its first goi line (the detail that line)
+go_log_class() {
+  local log=$1 det
+  if [ ! -s "$log" ]; then printf 'no-log\t\n'
+  # (the count read from a pipe, which every grep fills only at the input's end: under pipefail grep -vq's early exit
+  # killed the first grep, 734; a count to /dev/null held only by GNU grep's draining, 746)
+  elif grep -q '^goi ' "$log" && [ "$(grep '^goi ' "$log" | grep -vc ' var-init ')" != 0 ]; then
+    det=$(grep '^goi ' "$log" | grep -v ' var-init ' | head -1 | cut -d' ' -f2- | head -c 160)
+    printf '%s\t%s\n' "$(echo "$det" | cut -d' ' -f3)" "$det"
+  else printf 'core\t\n'; fi
+}
+
 # go_pair EXE FROOT NS UNIT D TMO REPS [ARG...]: a --run row's runs, apart first (after-tag item 2, O26's doubled cost): REPS
 # times interleaved, each side with stdout and stderr apart (D/core.out.stdout ..., D/goi.out.stdout ...), the least seconds of
 # each side kept; then the merged stream Go's test driver reads (D/core.out, D/goi.out): when neither side wrote to both
 # streams, the one it wrote (no interleaving that could differ), else one run more on each side, stdout and stderr in one stream
 # (its log core.out.log.merged: the first run's stays the row's). Prints "CS OS CSA OSA CBEST OBEST MERGED": the statuses
-# merged and apart, MERGED 1 when the merged runs were made. The judging is 794c's: merged equal, then each stream apart
+# merged and apart, MERGED 1 when the merged runs were made. The judging is 794c's: merged equal, then each stream apart. No
+# merged runs for a row they cannot change (review R2): both sides past the limit (a timeout row), or a row whose evaluator's
+# log is not wholly the evaluator's (go_log_class: a refused row)
 go_pair() {
-  local exe=$1 froot=$2 ns=$3 unit=$4 d=$5 tmo=$6 reps=${7:-1} i r s cs os csa osa cbest= obest= m=0
+  local exe=$1 froot=$2 ns=$3 unit=$4 d=$5 tmo=$6 reps=${7:-1} i r s cs os csa osa cbest= obest= m=0 decided=
   shift 7
   for i in $(seq 1 "$reps"); do
     rm -f "$d/core.out.log"
@@ -123,7 +138,8 @@ go_pair() {
     [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
   done
   cs=$csa; os=$osa
-  if { [ -s "$d/core.out.stdout" ] && [ -s "$d/core.out.stderr" ]; } || { [ -s "$d/goi.out.stdout" ] && [ -s "$d/goi.out.stderr" ]; }; then
+  if { [ "$csa" = limit ] && [ "$osa" = limit ]; } || [ "$(go_log_class "$d/core.out.log" | cut -f1)" != core ]; then decided=1; fi
+  if [ -z "$decided" ] && { { [ -s "$d/core.out.stdout" ] && [ -s "$d/core.out.stderr" ]; } || { [ -s "$d/goi.out.stdout" ] && [ -s "$d/goi.out.stderr" ]; }; }; then
     m=1
     [ -e "$d/core.out.log" ] && mv "$d/core.out.log" "$d/core.out.log.first"
     r=$(go_one_split= go_one "$exe" "$froot" "$ns" "$unit" "$d/core.out" "$tmo" "$@"); cs=${r%% *}
@@ -198,20 +214,14 @@ run_go_run() {
       det=$(awk -F'\t' -v id="$id" '$1 == id { print $4 }' "$w/units.raw" | head -c 140)
       printf '%s\trefused\t%s\t-\t-\t-\t0\t0\t%s\n' "$id" "$cls" "$det" >> "$w/rows.tsv"; continue
     fi
-    # apart first, merged once more only when a side wrote to both streams (go_pair)
+    # apart first, merged once more only when a side wrote to both streams and the row is neither a timeout nor refused (go_pair)
     read -r cs os csa osa cbest obest merged <<< "$(go_pair "$exe" "$froot" "$ns" "$unit" "$d" "$tmo" "$reps" ${args[@]+"${args[@]}"})"
     [ "$merged" = 1 ] && printf '%s\n' "$id" >> "$w/merged.txt"
     cv=$(go_verdict "$id.go" "$cs" "$d/core.out"); ov=$(go_verdict "$id.go" "$os" "$d/goi.out")
     n=$(grep -F "[\"$id.go\" " "$rec" | head -1 | sed 's/^ *\["[^"]*" :\([a-z-]*\).*/\1/')
     # wholly on the evaluator: every function its (the log's core lines), none goi's but a package variable's initializer
-    det=
-    if [ ! -s "$d/core.out.log" ]; then cls=no-log; det="the evaluator logged nothing (status $cs): $(head -c 200 "$d/core.out" | tr '\t\n' '  ' | head -c 120)"
-    # (the count read from a pipe, which every grep fills only at the input's end: under pipefail grep -vq's early exit
-    # killed the first grep, 734; a count to /dev/null held only by GNU grep's draining, 746)
-    elif grep -q '^goi ' "$d/core.out.log" && [ "$(grep '^goi ' "$d/core.out.log" | grep -vc ' var-init ')" != 0 ]; then
-      det=$(grep '^goi ' "$d/core.out.log" | grep -v ' var-init ' | head -1 | cut -d' ' -f2- | head -c 160)
-      cls=$(echo "$det" | cut -d' ' -f3)
-    else cls=core; fi
+    IFS=$'\t' read -r cls det <<< "$(go_log_class "$d/core.out.log")"
+    [ "$cls" = no-log ] && det="the evaluator logged nothing (status $cs): $(head -c 200 "$d/core.out" | tr '\t\n' '  ' | head -c 120)"
     if [ "$cls" != core ]; then row=refused
     elif [ "$cs" = limit ] && [ "$os" = limit ]; then row=timeout; det="both runs past the limit ($tmo s: CPU $((tmo * 5)) s, wall $((tmo * 20)) s)"
     elif [ "$cv" = "$ov" ] && [ "$cs" = "$os" ] && cmp -s "$d/core.out" "$d/goi.out"; then
