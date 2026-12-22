@@ -26561,8 +26561,19 @@ a branch that does not pass the stack, and a fall that is not into the next bloc
 
 ### 43.4 The judge
 
-`bin/core-kernel jvm-sample`: each fixture's class file is lowered, printed, read back, its operations defined, lifted and assembled to the same
-bytes, and lowered again to the same unit. The hand-made method's unit is `test/core/kernel/jvm_sample/hand.core`, byte for byte.
+`bin/core-kernel jvm-sample` lowers each fixture's class file and requires that the unit is printed, read back and printed the same, that its
+operations are defined, that it lifts and assembles to the same bytes, and that those bytes lower to the same unit. The fixtures:
+
+- `hand.ae`: the design's method; its unit is `hand.core`, byte for byte;
+- `insns.ae` and `attrs.ae`: each of the JVM's 202 instructions and each of the 36 attributes repr/jvm reads (the sample checks that none is
+  missing), encodings and frame forms no assembler would choose, ranges entered in their middle, a pool and an order of the methods' code to keep;
+- repr/jvm's own (`test/jvm/fixtures/b2j`, `J.ae`): subroutines, uninitialized objects, dynamic constants, monitors.
+
+`bin/core-kernel jvm-jar` does so for the frozen jar's class files, without the last requirement: the unit was just made from those bytes.
+
+38 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
+out, and 7 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
+forms, no pieces. Each must fail with its own reason.
 
 ### 43.5 What is fixed, and what may still move
 
