@@ -2,7 +2,7 @@
    rounded (fold-const.cc's const_binop), where the same operation at run time rounds each step: (1.1 + 2.2i) * (3.3 + 4.7i) differs in
    both parts' last bits. ci computed every constant expression as at run time, a static object's initializer too. A product
    that overflows and a quotient by 0 are not folded: the run time's. And an imaginary constant's own value: a long double's and
-   a 64-bit integer's exact (item 333; asked here).
+   a 64-bit integer's exact (item 333; asked here). A part that is 0 has its sign (-1.0i * 1.0i is 1 - 0i).
    Status 0 when ci agrees with gcc 15.2 (x86-64, -O0 and -O2, 2026-12-22), else the first check that failed. */
 #include <stdio.h>
 #include <string.h>
@@ -25,6 +25,8 @@ static void check(const char *s, double re, double im, const char *want) {
 
 static cd sp = (0.1 + 0.2i) * (0.3 + 0.7i), sq = (1.3 + 2.9i) / (7.1 + 0.3i);
 static cl slp = (0.1L + 0.2Li) * (0.3L + 0.7Li);
+static cd s1 = -1.0i * 1.0i, s2 = -1.0i / (1.0 + 0.0i);
+static cl s3 = -1.0Li * 1.0Li;
 static int calls;
 static double side(void) { calls++; return 5; }
 static const double k = 1.1;
@@ -54,6 +56,29 @@ int main(void) {
   C((k + 2.2i) * (3.3 + 4.7i), "-6.7100000000000017 12.43");
   /* an operand's effect made */
   C(({ calls = 0; cd r = (__imag__ side() + 2i) * (3.0 + 4i); __real__ r += 100 * calls; r; }), "92 6");
+  /* a 0's sign: that of the sum of its two products (MPC's) */
+  C(-1.0i * 1.0i, "1 -0");
+  C(-1.0i * (1.0 + 0.0i), "0 -1");
+  C(-(0.0 - 1.0i) * (1.0 + 0.0i), "-0 1");
+  C(-1.0i / (1.0 + 0.0i), "-0 -1");
+  C(-1.0i / 1.0i, "-1 0");
+  C(1.0 / -1.0i, "-0 1");
+  C((-1.0 - (0.0 + 0.0i)) * (1.0 + 0.0i), "-1 -0");
+  C(-1.0fi * 1.0fi, "1 -0");
+  C(-1.0fi / (1.0f + 0.0fi), "-0 -1");
+  C(-1.0Li * 1.0Li, "1 -0");
+  C(-1.0Li / (1.0L + 0.0Li), "-0 -1");
+  C((1.0 + 1i) * (1.0 + 1i), "0 2");
+  C((1.0 - 1i) * (-1.0 - 1i), "-2 0");
+  C((1.0 + 1i) / (1.0 + 1i), "1 0");
+  C(s1, "1 -0");
+  C(s2, "-0 -1");
+  C(s3, "1 -0");
+  /* the parts given one by one */
+  C(__builtin_complex(1.1, 2.2) * (3.3 + 4.7i), "-6.7100000000000009 12.430000000000001");
+  C((1.3 + 2.9i) / __builtin_complex(7.1, 0.3), "0.20000000000000001 0.40000000000000002");
+  C(({ calls = 0; cd r = __builtin_complex(side(), 2.0) * (3.0 + 4i); __real__ r += 100 * calls; r; }), "107 26");
+  C(({ calls = 0; double r = __imag__ __builtin_complex(side(), 2.0); r + 100 * calls; }), "102 0");
   /* imaginary constants */
   C(__imag__ 0.1Li - 0.1L, "0 0");
   C(__imag__ 1e-400Li > 0, "1 0");

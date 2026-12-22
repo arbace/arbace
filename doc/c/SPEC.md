@@ -2258,10 +2258,19 @@ judge test of `bin/ci judge-test`, test/c/judge/):
 - **A product or a quotient of constants** is folded, each part correctly rounded (complex-const-run: MPC's in const_binop, the
   checker's `complex-arith-cv`; the builder takes it when the operands read no object and have no effect), in a static
   initializer too: `(1.1 + 2.2i) * (3.3 + 4.7i)` differs from the run time's in both parts' last bits. One that overflows or
-  divides by 0 is computed at run time. An imaginary constant of a wider format is its decimal rounded once, as a real one is:
+  divides by 0 is computed at run time. A part that is 0 has the sign MPC gives it, IEEE's sum of its two products: `-1.0i * 1.0i`
+  is 1 - 0i, `-1.0i / (1.0 + 0.0i)` is -0 - 1i. `__builtin_complex(..)` is its parts, no call. An imaginary constant of a wider format is its decimal rounded once, as a real one is:
   `0.1Li` was 0.1's double (`imaginary-cv`).
 - **GNU's `a ?: b`** of a complex, floating or wide operand (complex-elvis-run): evaluated once, tested as its own type (a complex
   by either part), converted to the result's type. It was refused by name.
+- **The operands' order** (complex-order-run; C leaves it open, ci keeps gcc's -O0 order, §13.3): the left operand is read before the
+  right one is evaluated, `G * setg (z)` with G's old value. One exception is gcc's own (fold-const.cc's tree_swap_operands_p, a
+  variable last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and
+  `!=` of two complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are
+  read first. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
+  operand is evaluated, and its value kept, before the left one is read: a complex and a wide one as the others.
+- **An integer beside `_Complex _Float16`** is converted to float, in which the operation is computed (complex-mixed-run: `h + 2049` is
+  2050 as gcc's, not 2048).
 - **A function named only in an array size of a declared name** (vla-size-link-run), `char text[strlen (s) + 1]`, is linked:
   `arbace.c.musl/refs` reads the array sizes in a declared name's type and in a definition's parameters'.
 

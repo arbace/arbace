@@ -10,6 +10,7 @@ typedef _Complex double cd;
 typedef _Complex float cf;
 typedef _Complex long double cl;
 typedef _Complex int ci;
+typedef _Complex _Float16 ch;
 
 static int fails, n;
 static const char *num(char *b, double x) { if (x != x) return "nan"; sprintf(b, "%.17g", x); return b; }
@@ -62,7 +63,13 @@ int main(void) {
   C(z + 2.0L, "3 -0");
   C(w / 2.0L, "inf 0.5");
   C(q + 9007199254740993LL, "9007199254740992 2");
-  /* parts of the other formats */
+  /* parts of the other formats; an integer beside _Float16 parts goes to float, in which gcc computes them */
+  C(({ ch h = 1.0f16; __imag__ h = -0.0f16; h + 2049; }), "2050 -0");
+  C(({ ch h = 1.5f16 + 0.5f16 * 1i; 4097 - h; }), "4096 -0.5");
+  C(({ ch h = 1.5f16 + 0.5f16 * 1i; h * 2049; }), "3074 1024");
+  C(({ ch h = 1.5f16 + 0.5f16 * 1i; h / 2049; }), "0.00073194503784179688 0.00024402141571044922");
+  C(({ ch h = 1.5f16 + 0.5f16 * 1i; 2049 / h; }), "1229 -409.75");
+  C(({ ch h = 1.5f16; h += 2049; h; }), "2050 0");
   C(({ cf f = 1.5f; __imag__ f = -0.0f; f + 1.0f; }), "2.5 -0");
   C(({ cf f = 1.5f; __imag__ f = -0.0f; f + 1.0; }), "2.5 -0");
   C(({ cf f = 0.1f + 0.7fi; f * 0.1; }), "0.010000000149011612 0.06999999880790711");
