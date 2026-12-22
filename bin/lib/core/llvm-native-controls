@@ -1,0 +1,35 @@
+# The controls of bin/core-kernel llvm-native (sourced by bin/lib/core/llvm-native; doc/core/BACKEND-PILOT.md §26): each is a run
+# that must be told from the evaluator's. They use the units and images of this run's fixtures
+# llvm-tls, llvm-maps, llvm-bits and llvm-rust-intrin (no emission of their own).
+if [ "$(grep -cxF -e fixture:llvm-tls -e fixture:llvm-maps -e fixture:llvm-bits -e fixture:llvm-rust-intrin "$lw/ok.txt")" != 4 ]; then
+  echo "   the controls need the fixtures llvm-tls, llvm-maps, llvm-bits and llvm-rust-intrin in the list: not run"; [ -n "$only$corpora" ] || rc=1
+else
+  mkdir -p "$lw/controls"
+  # control NAME FIXTURE IMAGE [FLAG...]: the native run with IMAGE, caught when its output or status differs from the evaluator's
+  control() {
+    local name=$1 c=$2 img=$3 st; shift 3
+    timeout 40 "$flat_exe" --native "$img" "$@" "$lw/nodes/$c.core" < /dev/null > "$lw/controls/out" 2> "$lw/controls/err"; st=$?
+    if [ "$st" = 0 ] && cmp -s "$lw/controls/out" "$lw/eval/out/$c.out"; then echo "   FAIL control $name: not caught"; rc=1; else echo "   ok   control $name: caught (status $st)"; fi
+  }
+  # a wrong template: a function the run is known to enter, its first register add a sub (amd64), its first mul an add (arm64)
+  case $isa in amd64) fn=add ;; *) fn=worker ;; esac
+  if arbace_tool -m arbace.kernel.native mutate "semantic@$fn" "$lw/nodes/fixture:llvm-tls.img" "$lw/controls/semantic.img" > "$lw/controls/semantic.log" 2>&1; then
+    control "a wrong template in $fn" fixture:llvm-tls "$lw/controls/semantic.img"
+  else tail -3 "$lw/controls/semantic.log"; echo "   FAIL control a wrong template in $fn: not planted"; rc=1; fi
+  # CR12-P55's rule off: every thread's native code given the main thread's objects
+  control "one table of statics for every thread" fixture:llvm-tls "$lw/nodes/fixture:llvm-tls.img" --native-tls off
+  # CR12-P53's second look left out: a window kept on a slab a call unmapped
+  control "the window of an unmapped slab" fixture:llvm-maps "$lw/nodes/fixture:llvm-maps.img" --native-windows stale
+  # CR12-P57's rule broken: a leading-zero count whose last step is left out
+  control "a leading-zero count without its last step" fixture:llvm-bits "$lw/nodes/fixture:llvm-bits.bits-smear.img"
+  # and not built: the calls as before, the run the same with more steps
+  timeout 40 "$flat_exe" --native "$lw/nodes/fixture:llvm-bits.bits-step.img" --native-census "$lw/controls/bits-step.census" "$lw/nodes/fixture:llvm-bits.core" < /dev/null > "$lw/controls/out" 2> "$lw/controls/err"
+  n=$(awk -F'\t' '{ s += $5 } END { print s + 0 }' "$lw/controls/bits-step.census") w=$(awk -F'\t' '{ s += $5 } END { print s + 0 }' "$lw/nodes/fixture:llvm-bits.census")
+  if cmp -s "$lw/controls/out" "$lw/eval/out/fixture:llvm-bits.out" && [ "$n" -gt $((w + 10000)) ]; then echo "   ok   the bit natives as calls: the same run, $n steps for $w"
+  else echo "   FAIL the bit natives as calls: $n steps for $w, or another run"; rc=1; fi
+  # CR12-P58's three rules broken in one emission: each caught in its own lines, and in no other
+  timeout 40 "$flat_exe" "$lw/nodes/fixture:llvm-rust-intrin.mutant.core" < /dev/null > "$lw/controls/intrin.out" 2> "$lw/controls/err"
+  got=$(diff "$lw/eval/out/fixture:llvm-rust-intrin.out" "$lw/controls/intrin.out" | sed -n 's/^> \([a-z]*\).*/\1/p' | sort | uniq -c | awk '{ printf "%s %s, ", $2, $1 }')
+  if [ "$got" = "bitreverse 5, fptosi 10, ssub 2, " ]; then echo "   ok   controls bitrev-pairs, fpsat-max, wide-ssub: caught in $got each its own lines"
+  else echo "   FAIL controls bitrev-pairs, fpsat-max, wide-ssub: the lines changed: $got"; rc=1; fi
+fi
