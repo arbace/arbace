@@ -12234,8 +12234,8 @@ access of no recorded class, or another count, fails the check.
 | Java `volatile` (by reading) | sequentially consistent | the same (J2G-SPEC §8.2) | none |
 | Java plain, raced (by reading) | a value some write wrote; a `long` may tear (JLS 17.7) | a 64-bit word does not tear; an interface may (V7) | defined |
 
-The flat unit does not tell a `volatile` access from a plain one yet, so the check takes C's `volatile` from `:c.type`, which
-nothing holds against the source.
+A `volatile` access of C carries its mark since flat 6 (§12.11), and the check reads it; a place whose `:c.type` says `volatile` counts
+as such too, and the two are not compared.
 
 **The litmus programs** (`test/core/bound/shared`): store buffering, message passing (each side the writer), load buffering,
 coherence of reads, an atomic add from both sides, a wait on a value from both sides, and two races, each for every order C asks. A

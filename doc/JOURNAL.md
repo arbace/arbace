@@ -1115,3 +1115,31 @@ cfacts-1222 at c90971c46 (§15.7), K2-Q11 (a), steps 1 and 2: arbace.kernel.cfac
 the same but for docstrings, a class name written out and rec-of's second arity. c2r's own copies go in step 3.
 
 On the merged tree: bound 109 judged and shared 28 of 28, 0 failed; the classes' namespaces 0 failed; two of cgo-sample's programs, raised, built and run. Owed: shared run and ref on arm64, cgo-census, cgo-sample --controls, c2r-sample, core-clojure-emit and the whole clojure-sample list with the twin, the audits of core-bound and core-clojure-classes.
+
+## 2026-12-22 19:50 UTC: the user's rulings of the evening, on the core plan's open choices
+
+Asked and answered between 19:30 and 19:44 UTC; the plan's documents say "not ruled" at these places until their next edit, this entry counts.
+
+- K2-Q10 (a), the tools: rustfmt and clippy 1.99.1, Alpine's packages of edge main/x86_64, downloaded once, their signatures and checksums checked against Alpine's index of 2026-11-18, to be pinned beside rustc's and never installed; they judge the Rust that c2r prints, in the oracle tier (branch rust-tools-1222).
+- CS-volatile-6: `usize::is_power_of_two` joins the exported pack rust-c2r-core; then c2r's programs, like its modules, print volatile accesses.
+- A character given to a `^long`, a `^double` or a primitive field: ClassCastException, as the frozen reference throws. Today stage 0's closure compiler, c2j and the core all convert it (`((fn [^long x] x) \b)` is 98). To be cured in the three together after the goal and before the next seed, since c2j's text moves.
+- The depth's shape n (BACKEND-PILOT.md §33): the bound stays 1<<18, the shape stays named.
+- MC-50: no compiled route of its own for one-shot captures now; none of the 1,641 captures of 24 Scheme programs could take it. The design stays. This changes MC-4 (a) and CRS7 (b) to that extent.
+- RUNGS-BY-HAND.md §11: two pointers that may point to one object are printed as `&Cell<T>`, a fifth form, now; owned fields (Box) are a stage of their own later; the other questions as recommended.
+- The store of units: whole-program summaries come after the goal, after the final proofs and after the store is switched on.
+- The choices built as recommended and marked "not ruled" (about 200: FL7 to FL16, MC-51, CR8-*, CRS11-S*, CRS13-P*, CR6-S*, US-D*, IDM-D*, 226-D*, CS-volatile-1 to 8, PP1 to PP4, CLJE-*, J2G-O*, CR9-9-D*) are confirmed as built; each can be reopened.
+- The final proofs start on the user's word only; the new seed is made after the build, the fixpoint and the essential gate; whether there is a milestone tag is decided after the proofs.
+
+## 2026-12-22 19:54 UTC: cr8-mc-1222, c-volatile-1222, rungs-by-hand-1222 and the last of core-imports-1222 land
+
+cr8-mc-1222 (d02013415; doc/core/SPEC.md §36.22 to §36.24): the mixed programs with their Scheme, OCaml and Python sides compiled to Go, beside the runs on the evaluators: the same output, status and refusals, and a count of the functions each side ran compiled, held to a record, so that a side which fell back to its evaluator is found by the count (it was, once).
+JavaScript's sides stay on the evaluator and say so. The runtime's controls (cycles, handles, ends) hold with compiled closures.
+
+c-volatile-1222 (1e10d4051; §12.11, flat 6): a volatile access carries a mark from C's text to the flat unit, and every stage after keeps it: made once, in order, never merged or dropped by a pass; LLVM IR's volatile loads and stores are the same marks; c2r prints read_volatile and write_volatile in a module, a volatile bit-field by its whole unit (rustc had split it into bytes: 643 of
+3,000 reads torn, none now). The non-author review found three wrong results (anonymous members, the overflow builtins' read back, the torn bit-fields); each has a control now. c2r's programs, unlike its modules, still print plain accesses until the Rust core's pack holds one more function (CS-volatile-6, asked of the user), and an _Atomic access is refused by name.
+
+rungs-by-hand-1222 (20c68296a; doc/core/RUNGS-BY-HAND.md, test/core/kernel/rungs): eight C functions of the samples' shapes, each written by hand as the Rust and the Go a good programmer would keep, with references and slices in place of raw pointers; rustc 1.99.1 and Go's vet take all of them and each prints ci's output. Two printers are being written to reach them.
+
+core-imports-m-1222's last commit (cbcc265dc): a lazy module of Python, such as _bz2's clib/bzip2, is loaded from the checkout's source when the runtime is, where it used to come from the executable. The gate's shared input list of the flat back end (:core-flatrun) names go/arbace/corecheck too, a package of its own since 361d5ebee and compiled by that build; without it a change of the checks would have rerun nothing.
+
+On the merged tree: bound 109 judged and shared 28 of 28, 0 failed; the mixed programs on the evaluators, cross-built and compiled, every case held and every control refused; c2r-objects-judge with its mutants; three programs of c2r-sample (volatile, bit-fields, atomics) equal, the plain accesses of the control refused. Owed: the whole c-sample, native-sample, llvm-sample and c2r-sample, bound-sample on arm64, `bin/pyi-clib aot-forms ctypestest` made again.
