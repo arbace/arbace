@@ -43,9 +43,19 @@ var (_ = note("c"); _ = note("d"))
 
 var x, y = note("e"), note("f")
 
+const down = 2
+
+// An array literal's key a local constant of the package's constant's name: the evaluator takes only the package's,
+// so the function is goi's.
+func shadowKey() [3]uint8 {
+	const down = 0
+	return [3]uint8{down: 9}
+}
+
 func main() {
 	fmt.Println(order, x, y)
 	fmt.Println(picked, pick([]uint16{3}, 0))
+	fmt.Println(shadowKey(), [3]uint8{down: 8})
 	fmt.Println(Shadow(int64(7)))
 	fmt.Println(Shadow(int8(7)))
 	fmt.Println(Count([]int8{1, 2}))

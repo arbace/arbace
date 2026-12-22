@@ -15993,6 +15993,16 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
   `pick line` and `var 14005 line`; mutants: the refusal disabled (pick on the evaluator), the key's line not looked up
   (`absent`): both caught.
 
+- **lit-key: an array literal's key spelled as a constant** (typeparam/graph's initializer `zork`, `[10]int{north: 11,
+  ...}`). The unit gives an array's or a slice's keys as their forms (`:keys`, which the printer spells back), and
+  lit-elems took only an integer literal. A key that is a name now takes the package constant's value (the checked
+  package's const declarations by name, the `:pconsts` table), unless the function (or initializer) declares that name
+  itself (its checked tree's objects, `*local-names*`): such a key stays refused, class `lit-key`. Fixtures:
+  go_more_vars.go's `steps` (`[4]int{down: 20, up: 10}`) and an `init`'s `[3]string{down: "d"}`; go_refuse_sample's
+  `shadowKey` (a local `const down = 0`, refused.txt's `shadowKey lit-key`) beside main's `[3]uint8{down: 8}`. Control:
+  steps' key `down` made `up`; mutants: the guard removed (shadowKey on the evaluator, `[0 0 9]`), the lookup removed
+  (`init` refused): both caught.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

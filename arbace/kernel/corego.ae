@@ -210,9 +210,13 @@
             :when (and (e/obj? x) (not= "_" (e/o x :name)))]
       (when-not (.get gs (e/o x :name))
         (.put gs (e/o x :name) {:op :global :obj x :type (e/o x :type) :mode :variable})))
+    ;; the package's constants by name (an array literal's key, which the unit spells: lit-elems)
+    (when-let [^HashMap pc (:pconsts ix)]
+      (doseq [d decls :when (= :const (:kind d)) :let [x (:obj d)] :when (and (e/obj? x) (not= "_" (e/o x :name)))]
+        (.put pc (e/o x :name) x)))
     ix))
 
-(defn- new-ix [] {:types (HashMap.) :funcs (HashMap.) :globals (HashMap.) :sels (HashMap.) :consts (HashMap.)})
+(defn- new-ix [] {:types (HashMap.) :funcs (HashMap.) :globals (HashMap.) :sels (HashMap.) :consts (HashMap.) :pconsts (HashMap.)})
 
 (def ^:dynamic *local-types* "The types of the function's own checked tree by spelling (its local types first: CR11-G19)." nil)
 (def ^:dynamic *own-types* "A generic declaration's own type parameters by spelling (SPEC §28.9), named before the rest." nil)
@@ -429,6 +433,16 @@
     (= :call (:op n)) (results-of-call rs n)
     :else (refuse :shape "an operation of " (count rs) " results the evaluator cannot bind")))
 
+(def ^:dynamic *local-names* "The names the function's (or initializer's) checked tree declares (a set), or nil." nil)
+
+(defn- const-key
+  "An array literal's key spelled as a name: the package constant's integer value, unless the function declares that name
+  (typeparam/graph's [10]int{north: 11}; SPEC §28.12), else nil."
+  [d]
+  (when (and (symbol? d) (nil? (namespace d)) (not (contains? *local-names* (name d))))
+    (when-let [x (some-> ^HashMap (:pconsts *ix*) (.get (name d)))]
+      (let [v (e/o x :val)] (when (integer? v) (long v))))))
+
 (defn- lit-elems
   "An array's or a slice's literal elements: [{:index :value}] from values vs and :keys ks (each nil, or an index's form)."
   [vs ks]
@@ -436,8 +450,10 @@
     (if (empty? vs)
       acc
       (let [kf (first ks)
+            d (when kf (kg/dec-form kf))
             j (cond (nil? kf) i
-                    (integer? (kg/dec-form kf)) (long (kg/dec-form kf))
+                    (integer? d) (long d)
+                    (const-key d) (const-key d)
                     :else (refuse :lit-key "a literal's key the unit gives no value of: " (pr-str kf)))]
         (recur (rest vs) (rest ks) (inc j) (conj acc {:index j :value (first vs)}))))))
 
@@ -1175,6 +1191,7 @@
               *own-types* (:own lix)
               *local-sels* (:sels lix)
               *decl-types* (decl-types tree)
+              *local-names* (set (map first (keys (decl-types tree))))
               *rtypes* (mapv :type (:results tree))
               *f* (assoc (facts fop) :lang122 (lang122? lang))]
       (doseq [[a p] (map vector args params)] (bind! a {:param p}))
@@ -1350,6 +1367,7 @@
     (binding [*env* (volatile! {})
               *local-types* (:types (local-ix {:body (:rhs tr)}))
               *own-types* nil *local-sels* nil *decl-types* nil *rtypes* nil
+              *local-names* (set (map first (keys (decl-types {:body (:rhs tr)}))))
               *f* (assoc (facts v) :lang122 (lang122? (:lang (:unit @state))))]
       (let [xs (mapv region-yield rgs)
             lhs (:lhs tr)
