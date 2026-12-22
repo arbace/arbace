@@ -11,10 +11,14 @@
    c: a native of ci in the callee's place, with one wide register (its step checks nothing, so the stack does not grow);
    d: the value loaded before the step and kept across it (three wide registers: the heap's).
 
+   e: (item 453, review rv12's L1) f entered from Go loops with no step, only its back edges' yields, then loads the long
+      double into its one wide register and returns it: the stack moved at a yield's Gosched, never after a step, so
+      flatrun --native-stack-move must move it at the yields too to catch the area made as before.
+
    A C program built without musl (CI_NO_MUSL=1 bin/ci nodes) into native-wlstack.nodes, raised into native-wlstack.core
    (arbace.kernel.cstruct/flat-text, unit name native-wlstack); its output goes through write(2). bin/core-kernel
-   native-sample runs each case natively against the evaluator, and case a with flatrun --native-wlheap off (the area made as
-   before) as its control. */
+   native-sample runs each case natively against the evaluator, and cases a and e with flatrun --native-wlheap off (the area
+   made as before) and --native-stack-move on as their controls. */
 long __syscall3(long, long, long, long);
 int feclearexcept(int);
 static void say(const char *tag, unsigned long v) {
@@ -36,12 +40,17 @@ static long double fb(void) {
 }
 static long double fc(void) { union L u; feclearexcept(0); u.m[0] = 0x800000000000000ful; u.m[1] = 0x3fff; return u.l; }
 static long double fd(void) { union L u; u.m[0] = 0x8000000000000011ul; u.m[1] = 0x3fff; long double x = u.l; gd(); return x; }
+static long double fe(long n) {
+  union L u; unsigned long s = 0;
+  for (long i = 0; i < n; i++) s += i ^ (s >> 3);
+  u.m[0] = 0x8000000000000013ul | (s & 0); u.m[1] = 0x3fff; return u.l;
+}
 int main(int argc, char **argv) {
   char c = argc > 1 ? argv[1][0] : 'a';
   for (int i = 0; i < 3; i++) {
     union L u;
-    u.l = c == 'b' ? fb() : c == 'c' ? fc() : c == 'd' ? fd() : fa();
-    say(c == 'b' ? "b" : c == 'c' ? "c" : c == 'd' ? "d" : "a", u.m[0]);
+    u.l = c == 'b' ? fb() : c == 'c' ? fc() : c == 'd' ? fd() : c == 'e' ? fe(100000) : fa();
+    say(c == 'b' ? "b" : c == 'c' ? "c" : c == 'd' ? "d" : c == 'e' ? "e" : "a", u.m[0]);
   }
   return 0;
 }

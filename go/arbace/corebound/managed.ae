@@ -1,0 +1,203 @@
+;; corebound: the boundary between managed worlds (doc/core/SPEC.md §36). Two worlds on Go's one heap call each other through an
+;; adapter a signature, as a flat world is called (§20.4), but nothing is lowered to bytes: each world reads its own value as an
+;; interface value (Lift) and makes its own value of one (Lower), N worlds and not N² pairs. A function crosses by reference (Ref),
+;; a resource as a handle of the boundary's table, everything else as a copy; an error crosses as itself (Thrown), and goes home as
+;; the object it was. Hand-written; the worlds are go/arbace/coreworlds's, the adapters generated (adapters.ae).
+(in-ns 'go.arbace.corebound)
+
+(go/file "managed.go"
+  :imports [[fmt "fmt"]])
+
+(go/type Itype "Itype is an interface type (§20.2, §36.2) as the adapters name it: its kind K (int, bool, float, string, bytes, list, tuple,
+fn, own, borrow), its text, an integer's bits and sign, a list's element, a tuple's items or a function's parameters (A), a
+function's results (R), a handle's resource (Res), and for a function the adapter its calls take (Ad).\n"
+  (struct ^string K ^string Text ^int Bits ^bool Signed ^{:tag (slice (* Itype))} A ^{:tag (slice (* Itype))} R ^string Res ^Adapter Ad))
+
+(go/type Adapter "Adapter is a signature's adapter between managed worlds: for operation op, world from calls f, a function of
+world to, with its own values a, and gets its own value of the result.\n"
+  (func [(* Join) string Managed Managed any (slice any)] [any]))
+
+(go/type Ref "Ref is a function crossed by reference (§36.2): the world it lives in, itself, and the type it crossed at. A world that
+receives it makes a function of its own that holds the Ref; the Ref back in its home world is the function itself.\n"
+  (struct ^Managed Home ^any F ^{:tag (* Itype)} T))
+
+(go/type Thrown "Thrown is an error crossing the boundary (§36.5): the world it was raised in (\"bound\": the boundary's own trap),
+the object raised there, and that world's text of it. A Go panic between an adapter and the glue of the world that called.\n"
+  (struct ^string World ^any V ^string Msg))
+
+(go/method Error ^string [^{:tag (* Thrown)} t] (+ (.-World t) ": " (.-Msg t)))
+
+(go/type Managed "Managed is a managed world as the boundary sees it: its runtime's half of every signature. Lift reads one of its
+values as an interface value of type t (int64, bool, float64, string, []byte, []any for a list or a tuple, *Ref, Handle), Lower
+makes one of its values from such a value; each raises op's trap for a value the type or the world has not. Named is its function
+of a name; Call calls it for the call in flight e, whose error is given as a Thrown and whose non-local exit is e's refusal; Install
+makes the import im a function of the world; Ends is whether a panic ends the program.\n"
+  (interface
+    (Name ^string [])
+    (Lift ^any [^string op ^{:tag (* Itype)} t ^any v])
+    (Lower ^any [^string op ^{:tag (* Itype)} t ^any x])
+    (Named ^any [^string op ^string name])
+    (Call [^{:tag (* Entry)} e ^any f ^{:tag (slice any)} args] :results [any (* Thrown)])
+    (Install [^{:tag (* Join)} j ^{:tag (* Import)} im])
+    (Ends ^bool [^any r])))
+
+(go/type Import "Import is an import a managed world calls (the generated unit's table): its name, the calling and the called world, its
+parameters' and results' types, whether the called world is flat, and its call: over a flat world with interface values, over a
+managed one with the caller's own values (its adapter converts them).\n"
+  (struct ^string Name ^string From ^string World ^{:tag (slice (* Itype))} P ^{:tag (slice (* Itype))} R ^bool Flat
+          ^{:tag (func [(slice any)] [any])} Call))
+
+(go/type Export "Export is an export of a managed world to the flat one (the generated unit's table) and its installer.\n"
+  (struct ^string Name ^string World ^{:tag (slice (* Itype))} P ^{:tag (slice (* Itype))} R
+          ^{:tag (func [(func [(slice any)] [any])])} Install))
+
+(go/type Join "Join is a boundary with managed worlds: the worlds by name, the world each resource lives in, the locks a call
+between them holds, and how many calls into managed worlds may nest (each holds Go's stack, §36.7).\n"
+  (struct ^{:tag (* Boundary)} B ^int Max ^{:tag (map string Managed)} worlds ^{:tag (map string string)} res ^{:tag (slice string)} locks))
+
+(go/func NewJoin "NewJoin joins the worlds ws at the boundary b; the boundary's Ends any of theirs.\n"
+  ^{:tag (* Join)} [^{:tag (* Boundary)} b ^{:tag (slice string)} locks ^{:tag (slice Managed)} ws]
+  (let [j (addr (lit Join :B b :Max 10000 :worlds (make (map string Managed)) :res (make (map string string)) :locks locks))]
+    (range [_ w ws]
+      (aset (.-worlds j) (.Name w) w))
+    (set! (.-Ends b) (fn [^any r] :results [bool]
+                       (range [_ w ws]
+                         (when (.Ends w r)
+                           (return true)))
+                       (return false)))
+    j))
+
+(go/method World "World is the joined managed world name.\n" ^Managed [^{:tag (* Join)} j ^string name]
+  (let [w (aget (.-worlds j) name)]
+    (when (== w nil)
+      (trap "bound.world" "no managed world %s is joined" name))
+    w))
+
+(go/method Declare "Declare declares the managed resource res of world world.\n" [^{:tag (* Join)} j ^string res ^string world]
+  (aset (.-res j) res world))
+
+(go/method Install "Install gives each world its imports, and the flat world the managed worlds' exports.\n"
+  [^{:tag (* Join)} j ^{:tag (slice (* Import))} ims ^{:tag (slice (* Export))} exs]
+  (range [_ im ims]
+    (.Install (.World j (.-From im)) j im))
+  (range [_ ex exs]
+    (.export j ex)))
+
+(go/method Enter "Enter opens a call of world from into world to: a frame of the table (its borrows released, §20.5) and an Entry in
+flight; past Max calls in flight the trap (kind depth).\n"
+  ^{:tag (* Entry)} [^{:tag (* Join)} j ^string op ^Managed from ^Managed to]
+  (let [b (.-B j)]
+    (when (>= (len (.-entries b)) (.-Max j))
+      (.refuse b op "depth" "a call into %s nested %d calls deep across the boundary: refused" (.Name to) (len (.-entries b))))
+    (let [e (addr (lit Entry :op op :from (.Name from) :managed true :live true :b b))]
+      (.Enter b)
+      (set! (.-entries b) (append (.-entries b) e))
+      e)))
+
+(go/method Leave "Leave closes the call e, the innermost.\n" [^{:tag (* Join)} j ^{:tag (* Entry)} e]
+  (let [b (.-B j)]
+    (set! (.-live e) false)
+    (set! (.-entries b) (subslice (.-entries b) 0 (- (len (.-entries b)) 1)))
+    (.Leave b)))
+
+(go/method Apply "Apply is bound.foreign-call into the managed world to: its value, or its error thrown at the caller.\n"
+  ^any [^{:tag (* Join)} j ^{:tag (* Entry)} e ^Managed to ^any f ^{:tag (slice any)} args]
+  (let [(values r t) (.Call to e f args)]
+    (when (!= t nil)
+      (panic t))
+    r))
+
+(go/method CallRef "CallRef is a call by world from of the function r of another world, through its type's adapter; the boundary's
+locks held, as an import's.\n"
+  ^any [^{:tag (* Join)} j ^{:tag (* Ref)} r ^Managed from ^{:tag (slice any)} args]
+  (let [op (+ (+ (+ "bound.fn " (.-Text (.-T r))) " of ") (.Name (.-Home r)))]
+    (range [_ l (.-locks j)]
+      (.MustHold (.-B j) op l))
+    (when (!= (len args) (len (.-A (.-T r))))
+      (trap op "called with %d arguments" (len args)))
+    (return ((.-Ad (.-T r)) j op from (.-Home r) (.-F r) args))))
+
+(go/method Do "Do is a world's call of its import im with its own values, its own value the result (nil: no result): a managed world's
+import by its adapter, a flat world's lifted and lowered here (an object lent by a borrow of the caller's own resource goes as it
+is: the flat adapter lends it).\n"
+  ^any [^{:tag (* Join)} j ^{:tag (* Import)} im ^{:tag (slice any)} a]
+  (let [op (+ "bound.import " (.-Name im))]
+    (when (!= (len a) (len (.-P im)))
+      (trap op "called with %d arguments, it takes %d" (len a) (len (.-P im))))
+    (when (not (.-Flat im))
+      (return ((.-Call im) a)))
+    (let [from (.World j (.-From im))
+          xs (make (slice any) (len a))]
+      (range [i v a]
+        (if (.home j (aget (.-P im) i) (.-From im))
+          (aset xs i v)
+          (aset xs i (.Lift from op (aget (.-P im) i) v))))
+      (let [r ((.-Call im) xs)]
+        (when (== (len (.-R im)) 0)
+          (return nil))
+        (return (.Lower from op (aget (.-R im) 0) r))))))
+
+(go/method home "home is whether t is a handle of a resource of world world.\n" ^bool [^{:tag (* Join)} j ^{:tag (* Itype)} t ^string world]
+  (and (!= (.-Res t) "") (== (aget (.-res j) (.-Res t)) world)))
+
+(go/method export "export answers the flat world's declared function by the managed world's of its name: an error or a non-local exit out of
+it refused, since the flat world's frames would be abandoned (CR8-M2).\n"
+  [^{:tag (* Join)} j ^{:tag (* Export)} ex]
+  (let [w (.World j (.-World ex))
+        op (+ "bound.export " (.-Name ex))]
+    ((.-Install ex)
+      (fn [^{:tag (slice any)} a] :results [any]
+        (let [e (.Entry (.-B j))
+              xs (make (slice any) (len a))]
+          (range [i v a]
+            (if (.home j (aget (.-P ex) i) (.-World ex))
+              (aset xs i v)
+              (aset xs i (.Lower w op (aget (.-P ex) i) v))))
+          (let [(values r t) (.Call w e (.Named w op (.-Name ex)) xs)]
+            (when (!= t nil)
+              (.refuse (.-B j) op "error" "an error of %s's procedure would cross %s: refused (%s)" (.Name w) (.frames e) (.-Msg t)))
+            (when (== (len (.-R ex)) 0)
+              (return nil))
+            (return (.Lift w op (aget (.-R ex) 0) r))))))))
+
+(go/method Escape "Escape refuses a non-local exit of world world's out of the call e (CR8-M2, §36.6).\n" [^{:tag (* Entry)} e ^string world]
+  (.refuse (.-b e) (.-op e) "escape" "a non-local exit out of %s's procedure would cross %s: refused" world (.frames e)))
+
+(go/method DropManaged "DropManaged frees the own handle h of the managed resource res (bound.handle :drop): its cell freed, then its
+world to's function drop called once with the object (\"\": none).\n"
+  [^{:tag (* Join)} j ^string op ^Managed from ^Managed to ^Handle h ^string res ^string drop]
+  (.Droppable (.-B j) op h res)
+  (let [o (.-obj (.get (.-B j) op h res))
+        e (.Enter j op from to)]
+    (defer (.Leave j e))
+    (.Drop (.-B j) op h res)
+    (when (!= drop "")
+      (.Apply j e to (.Named to op drop) (lit (slice any) o)))))
+
+(go/method Handles "Handles is the live own handles of the resource res.\n" ^{:tag (slice Handle)} [^{:tag (* Boundary)} b ^string res]
+  (let [^{:tag (slice Handle)} out nil]
+    (range [i c (.-cells b)]
+      (when (and (.-live c) (== (.-kind c) kOwn) (== (.-res c) res))
+        (set! out (append out (conv Handle (bit-or (<< (conv uint64 (.-gen c)) 32) (conv uint64 i)))))))
+    out))
+
+(go/func NoValue "NoValue is op's trap for a value that is none of type t: what, its world's text.\n" [^string op ^{:tag (* Itype)} t ^string world ^string what]
+  (trap op "%s's %s is no %s" world what (.-Text t)))
+
+(go/method At "At is r leaving a world again at type t, which must be the type it entered at: its home trusts that type (op's trap
+else).\n"
+  ^{:tag (* Ref)} [^{:tag (* Ref)} r ^string op ^{:tag (* Itype)} t]
+  (when (!= (.-Text (.-T r)) (.-Text t))
+    (trap op "a function that crossed as %s is no %s" (.-Text (.-T r)) (.-Text t)))
+  r)
+
+(go/func TrapOf "TrapOf is a recovered panic r as an error a managed world's program may catch: the boundary's trap (its world
+\"bound\") or another world's error; nil for any other panic, which goes on.\n"
+  ^{:tag (* Thrown)} [^any r]
+  (type-switch [x r]
+    (case [(* Trap)] (return (addr (lit Thrown :World "bound" :V x :Msg (.Error x)))))
+    (case [(* Thrown)] (return x)))
+  nil)
+
+(go/func Wrong "Wrong raises op's trap, its message format's (a managed world's glue's).\n" [^string op ^string format & ^{:tag (slice any)} a]
+  (trap op "%s" (fmt/Sprintf format (spread a))))
