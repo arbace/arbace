@@ -76,7 +76,8 @@ func (t *trio) newJS() {
 }
 
 // initJS runs the JavaScript side's script, which defines functions only: its lowered unit (trio.core's) attached to jsi's
-// machine by corejs (core) or jsi's IR on the machine alone (composed). Its status: 0, or the run's failure.
+// machine by corejs (core), or its compiled package (the mode compiled), or jsi's IR on the machine alone (composed). Its status:
+// 0, or the run's failure.
 func (t *trio) initJS(core bool) int {
 	side := t.root + "/" + attrOf(t.text, "js", ":side")
 	src, err := os.ReadFile(side)
@@ -84,7 +85,12 @@ func (t *trio) initJS(core bool) int {
 		fmt.Fprintln(os.Stderr, "boundrun:", err)
 		return 70
 	}
-	if core {
+	attach := jsCompiled()
+	if core && attach != nil {
+		// the program run compiled (doc/core/SPEC.md §36.22, CR8-J16): managedc.js's package registered for jsi's unit in the place
+		// of corejs's evaluator, its functions attached by NewUnitCode below
+		attach()
+	} else if core {
 		cu, err := os.CreateTemp("", "trio-js-*.core")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "boundrun:", err)
@@ -113,6 +119,7 @@ func (t *trio) initJS(core bool) int {
 	}
 	t.jsUnit = rt.NewUnitCode(u, string(src))
 	t.coreJS = core && t.jsUnit.AOTAttached()
+	leftElsewhere("js", core && attach != nil && t.coreJS)
 	// the script's evaluation an entry into JavaScript (JS.Script): no call it makes drains the job queue
 	var o rt.Outcome
 	t.js.Script(func() { o = rt.ScriptEvaluation(t.ag, t.jsUnit) })
@@ -124,6 +131,28 @@ func (t *trio) initJS(core bool) int {
 	if o.Threw {
 		fmt.Fprintln(os.Stderr, "boundrun: js threw at its script")
 		return 2
+	}
+	// the machine's own controls (CORE_BOUND_CONTROL=js-static, js-dynamic; the review of mc-bound-js, M1): a second script, its one
+	// function called, which no package compiled, run on jsi's machine: marked known at build (AOTKnown: interp-static) or made at
+	// run time (interp-dynamic). The mode compiled counts the functions it ran there elsewhere (jsMachine), two, which the record
+	// finds on js's count alone.
+	if c := os.Getenv("CORE_BOUND_CONTROL"); core && (c == "js-static" || c == "js-dynamic") {
+		text := "(function () { return 1; })();\n"
+		u2, err := jsLower(text)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "boundrun:", err)
+			return 70
+		}
+		uc := rt.NewUnitCode(u2, text)
+		if c == "js-static" {
+			uc.AOTKnown()
+		}
+		var o2 rt.Outcome
+		t.js.Script(func() { o2 = rt.ScriptEvaluation(t.ag, uc) })
+		if o2.Abort != nil || o2.Threw {
+			fmt.Fprintln(os.Stderr, "boundrun: the control's script failed:", c)
+			return 70
+		}
 	}
 	return 0
 }
@@ -195,6 +224,7 @@ func runTrio(path, mode, facts string, controls bool) int {
 		// what the core run left to a reference machine: duo's, and JavaScript's functions entered on jsi's machine (its unit
 		// not attached, or a function of it run by the machine: AOTCounts)
 		ac := t.ag.AOTCountsOf()
+		jsMachine(ac.Static, ac.Dynamic)
 		fb := 0
 		if core {
 			fb = scm.Compiles - compiles0 + ac.Static + ac.Dynamic
