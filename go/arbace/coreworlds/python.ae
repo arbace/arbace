@@ -1,0 +1,459 @@
+;; coreworlds: Python's world at the boundary between managed worlds (doc/core/SPEC.md §36.16, CR8-P1 to CR8-P21), over pyi's
+;; machine (arbace/py): one interpreter, its main thread.
+(in-ns 'go.arbace.coreworlds)
+
+(go/file "python.go"
+  :imports [[errors "errors"] [fmt "fmt"] [strings "strings"] [corebound "arbace/corebound"] [py "arbace/py"]])
+
+(go/type Python "Python is a Python world: one interpreter of pyi's, its one thread the interpreter's main one (ident, CR8-P12), the built-in
+module bound its imports are functions of (CR8-P15), and the globals of the side's module (nil until Load starts it), what it defines for others;
+pending is another world's end carried through Python's frames (CR8-P10); active the lists a lift is reading (CR8-P4); ended
+whether the program has ended (what runs then, atexit's functions and __del__, may not cross).\n"
+  (struct ^string name ^{:tag (* py/Interp)} In ^int64 ident ^{:tag (* py/Module)} bound ^{:tag (* py/Dict)} globals
+          ^{:tag (* corebound/Join)} j ^any pending ^{:tag (map py/Object bool)} active ^bool ended))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the module bound's types, made by the boundary only (CR8-P8, CR8-P10, CR8-P19)
+
+(go/type pyHandle "pyHandle is bound.Handle: a handle, immutable, equal by identity.\n" (struct ^{:tag corebound/Handle} h))
+
+(go/type pyRef "pyRef is bound.Ref: the reference to another world's function that the built-in function of holds as its Self, by which
+the lift knows it again (CR8-P7).\n"
+  (struct ^{:tag (* corebound/Ref)} r ^{:tag (* py/Builtin)} of))
+
+(go/type pyForeign "pyForeign is another world's error inside the ForeignError made of it (of): that very object raised out of Python is
+the error itself again.\n"
+  (struct ^{:tag (* corebound/Thrown)} t ^{:tag (* py/Exception)} of))
+
+(go/func boundType "boundType is a type of the module bound: no base of a class, its instances made by the boundary only.\n"
+  ^{:tag (* py/Type)} [^string name ^{:tag (* py/Type)} base ^string what]
+  (let [t (py/NewBuiltinType name base 0)]
+    (set! (.-Module t) "bound")
+    (py/HideTypeName name)
+    (set! (.-New (.-Slots t))
+          (fn [^{:tag (* py/Type)} _ ^{:tag (slice py/Object)} _ ^{:tag (slice (* py/Str))} _] :results [py/Object error]
+            (return nil (py/Raise py/TypeErrorType (+ (+ (+ name ": ") what) ", made by the boundary only")))))
+    t))
+
+(go/var [pyForeignError (boundType "ForeignError" py/ExceptionType "another world's error")]
+        [pyForeignExit (boundType "ForeignExit" py/BaseExceptionType "another world's end")]
+        [pyHandleType (boundType "Handle" nil "a handle of the boundary's")]
+        [pyRefType (boundType "Ref" nil "a reference to another world's function")])
+
+(go/func init []
+  (range [_ t (lit (slice (* py/Type)) pyHandleType pyRefType)]
+    (range [_ nm (lit (slice string) "__reduce__" "__reduce_ex__")]
+      (.SetStr (.-Dict t) nm
+               (addr (lit py/Builtin :Name nm :Owner t
+                          :Fn (fn [^{:tag (slice py/Object)} _ ^{:tag (slice (* py/Str))} _] :results [py/Object error]
+                                (return nil (py/Raise py/TypeErrorType (+ (+ "cannot pickle 'bound." (.-Name t)) "' object"))))))))))
+
+(go/method Type ^{:tag (* py/Type)} [^{:tag (* pyHandle)} _] pyHandleType)
+(go/method Type ^{:tag (* py/Type)} [^{:tag (* pyRef)} _] pyRefType)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the world
+
+(go/func NewPython "NewPython is the Python world name over the interpreter in, whose module bound it makes: ForeignError, ForeignExit,
+Handle, Ref and, as they are installed, the world's imports; in a subinterpreter bound is an ImportError (CR8-P12).\n"
+  ^{:tag (* Python)} [^string name ^{:tag (* py/Interp)} in]
+  (let [w (addr (lit Python :name name :In in :active (make (map py/Object bool))
+                     :bound (addr (lit py/Module :Name "bound" :Dict (py/ExtModNS "bound")))))]
+    (range [_ t (lit (slice (* py/Type)) pyForeignError pyForeignExit pyHandleType pyRefType)]
+      (.SetStr (.-Dict (.-bound w)) (.-Name t) t))
+    (py/RegisterBuiltinModule "bound"
+      (fn [^{:tag (* py/Interp)} in2] :results [(* py/Module) error]
+        (when (!= in2 in)
+          (return nil (py/Raise py/ImportErrorType "bound is the main interpreter's module: the boundary has one thread")))
+        (return (.-bound w) nil)))
+    (py/Enter in (fn [] (set! (.-ident w) (py/ExtThreadIdent))))
+    w))
+
+(go/method Name ^string [^{:tag (* Python)} w] (.-name w))
+
+(go/type PyExit "PyExit is Python's end of the program, a panic (CR8-P9): the SystemExit that left a call into Python.\n"
+  (struct ^{:tag (* Python)} w ^{:tag (* py/Exception)} Exc))
+
+(go/method Ends "Ends is whether r is Python's end of the program.\n" ^bool [^{:tag (* Python)} w ^any r]
+  (let [(values x ok) (assert (* PyExit) r)]
+    (and ok (== (.-w x) w))))
+
+(go/method Code "Code is the exit's status, pyi's own (py.ExitStatus, handle_system_exit): None 0, an int itself, any other value written on
+sys.stderr and 1.\n"
+  ^int [^{:tag (* PyExit)} x]
+  (let [st 0]
+    (py/Enter (.-In (.-w x)) (fn [] (set! st (py/ExitStatus (.-In (.-w x)) (.-Exc x)))))
+    st))
+
+(go/method End "End ends the world with the program, its status st: no crossing from here on, the interpreter finalized (atexit's functions,
+its streams), its status.\n"
+  ^int [^{:tag (* Python)} w ^int st]
+  (set! (.-ended w) true)
+  (.Finalize (.-In w) st))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; errors and ends (CR8-P8 to CR8-P10)
+
+(go/method errorOf "errorOf is t as the exception Python raises: the exception itself when Python raised it, else a ForeignError of its
+world and text.\n"
+  ^{:tag (* py/Exception)} [^{:tag (* Python)} w ^{:tag (* corebound/Thrown)} t]
+  (when (== (.-World t) (.-name w))
+    (return (assert (* py/Exception) (.-V t))))
+  (let [e (py/NewException pyForeignError (py/NewStr (.-Msg t)))]
+    (set! (.-Ext e) (addr (lit pyForeign :t t :of e)))
+    (set! (.-Dict e) (py/NewDict))
+    (.SetStr (.-Dict e) "world" (py/NewStr (.-World t)))
+    e))
+
+(go/method thrown "thrown is the exception e raised out of Python as an error of the boundary's: another world's error again when e is
+the ForeignError made of it, else Python's, e itself.\n"
+  ^{:tag (* corebound/Thrown)} [^{:tag (* Python)} w ^{:tag (* py/Exception)} e]
+  (when [(values f ok) (assert (* pyForeign) (.-Ext e))] (and ok (== (.-of f) e))
+    (return (.-t f)))
+  (addr (lit corebound/Thrown :World (.-name w) :V e :Msg (.messageOf w e))))
+
+(go/func plain "plain is whether v is a value whose text runs no code of the program's: None, or a built-in number's or text's own type.\n"
+  ^bool [^py/Object v]
+  (type-switch v
+    (case [(* py/Int) (* py/Bool) (* py/Float) (* py/Str) (* py/Bytes)] (return true)))
+  (== v py/None))
+
+(go/type textField "textField is a built-in exception class and the fields its text writes.\n"
+  (struct ^{:tag (* py/Type)} t ^{:tag (slice string)} names))
+
+(go/var ^{:doc "textFields are the classes whose text reads fields beside its arguments, the whole of pyi's exceptionText: a program may set
+such a field to an object of its own, whose code str or repr would run. A UnicodeError's object, start and end, and a SyntaxError's
+filename and lineno, are read there only as the plain values they must be.\n"} textFields
+  (lit (slice textField)
+       (lit textField py/OSErrorType (lit (slice string) "filename" "filename2"))
+       (lit textField py/SyntaxErrorType (lit (slice string) "msg"))
+       (lit textField py/UnicodeErrorType (lit (slice string) "reason" "encoding"))))
+
+(go/method messageOf "messageOf is Python's last traceback line of e, QUALNAME: TEXT: the text pyi's str(e) gives, but its
+arguments' where the class defines a __str__ of its own, or an argument or a field that text reads is no plain value; read without
+running code, bounded.\n"
+  ^string [^{:tag (* Python)} w ^{:tag (* py/Exception)} e]
+  (let [text ""]
+    (py/Enter (.-In w)
+      (fn []
+        (let [(values _ defined) (assert (* py/Function) (.Lookup (.-T e) "__str__"))
+              own (not defined)
+              args (.-Items (.-Args e))]
+          (range [_ a args]
+            (when (not (plain a))
+              (set! own false)))
+          (range [_ c textFields]
+            (when (.IsSubtype (.-T e) (.-t c))
+              (range [_ n (.-names c)]
+                (let [v (.Field e n)]
+                  (when (and (!= v nil) (not (plain v)))
+                    (set! own false))))))
+          (if own
+            (set! text (strings/TrimPrefix (.Error (addr (lit py/Raised :Exc e))) (+ (.-Name (.-T e)) ": ")))
+            (let [b (addr (lit strings/Builder))]
+              (if (== (len args) 1)
+                (.write w b (aget args 0) (make (map py/Object bool)) 0)
+                (.write w b (.-Args e) (make (map py/Object bool)) 0))
+              (set! text (.String b)))))))
+    (if (== text "")
+      (return (.-Qualname (.-T e))))
+    (cutText (escapeLone (+ (+ (.-Qualname (.-T e)) ": ") text)))))
+
+(go/func escapeLone "escapeLone is a str's WTF-8 as a message shows it: a surrogate as \\uXXXX.\n" ^string [^string s]
+  (let [b (addr (lit strings/Builder))]
+    (for [i 0] (< i (len s)) (inc! i)
+      (if (and (== (aget s i) 0xED) (< (+ i 2) (len s)) (>= (aget s (+ i 1)) 0xA0))
+        (do (fmt/Fprintf b "\\u%04x" (surrogateAt s i))
+            (set! i (+ i 2)))
+        (.WriteByte b (aget s i))))
+    (.String b)))
+
+(go/func surrogateAt "surrogateAt is the surrogate whose three bytes are s's at i.\n" ^int [^string s ^int i]
+  (bit-or 0xD000 (bit-or (<< (conv int (bit-and (aget s (+ i 1)) 0x3F)) 6) (conv int (bit-and (aget s (+ i 2)) 0x3F)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; calls out of Python (an import, a proxy) and into it
+
+(go/method out "out runs f, a call out of Python (op's). First of all, before anything is armed, the thread that runs is the world's, or the
+trap is raised in it (CR8-P12); then the program has not ended (CR8-P9) and no argument is a keyword's (CR8-P7). An error of the
+boundary's or of another world's is raised in Python (CR8-P8). Any other panic is kept, raised in Python as a ForeignExit, or as
+the SystemExit it is when it is Python's own end, and again as itself where the call into Python returns (CR8-P10). None for a
+call of no result.\n"
+  [^{:tag (* Python)} w ^string op ^{:tag (slice (* py/Str))} kw ^{:tag (func [] [any])} f ^bool void] :results [py/Object error]
+  (let [id (py/ExtThreadIdent)
+        refuse (fn [^string msg] :results [py/Object error]
+                 (return nil (py/ExtRaise (.errorOf w (addr (lit corebound/Thrown :World "bound" :Msg (+ (+ op ": ") msg)))))))]
+    (when (!= id (.-ident w))
+      (return (refuse (fmt/Sprintf "called from another thread of %s (thread %d): the boundary has one thread" (.-name w) id))))
+    (when (.-ended w)
+      (return (refuse "called after the program's end")))
+    (when (> (len kw) 0)
+      (return (refuse "takes no keyword arguments"))))
+  (let [(values v t p) (catching f)]
+    (when (!= t nil)
+      (return nil (py/ExtRaise (.errorOf w t))))
+    (when (!= p nil)
+      (when (== (.-pending w) nil)
+        (set! (.-pending w) p))
+      (when [(values x ok) (assert (* PyExit) p)] (and ok (== (.-w x) w))
+        (return nil (py/ExtRaise (.-Exc x))))
+      (return nil (py/ExtRaise (py/NewException pyForeignExit (py/NewStr (+ op ": another world's end"))))))
+    (when void
+      (return py/None nil))
+    (return (assert py/Object v) nil)))
+
+(go/func pyArgs ^{:tag (slice any)} [^{:tag (slice py/Object)} args]
+  (let [xs (make (slice any) (len args))]
+    (range [i a args]
+      (aset xs i a))
+    xs))
+
+(go/method Install "Install makes the import im a built-in function of the module bound.\n"
+  [^{:tag (* Python)} w ^{:tag (* corebound/Join)} j ^{:tag (* corebound/Import)} im]
+  (set! (.-j w) j)
+  (let [op (+ "bound.import " (.-Name im))
+        void (== (len (.-R im)) 0)]
+    (.SetStr (.-Dict (.-bound w)) (.-Name im)
+             (addr (lit py/Builtin :Name (.-Name im)
+                        :Fn (fn [^{:tag (slice py/Object)} args ^{:tag (slice (* py/Str))} kw] :results [py/Object error]
+                              (return (.out w op kw (fn [] :results [any] (return (.Do j im (pyArgs args)))) void))))))))
+
+(go/method enter "enter runs f, Python code, on the world's thread: its value, or its error; Python's end when it is a SystemExit (CR8-P9),
+the end another world made under it when one was (CR8-P10), whatever Python's code did with it.\n"
+  [^{:tag (* Python)} w ^string op ^{:tag (func [] [py/Object error])} f] :results [py/Object (* corebound/Thrown)]
+  (let [saved (.-pending w)
+        ^py/Object r nil
+        ^error err nil]
+    (set! (.-pending w) nil)
+    (py/Enter (.-In w) (fn [] (set! (values r err) (f))))
+    (let [p (.-pending w)]
+      (set! (.-pending w) saved)
+      (when (!= p nil)
+        (panic p)))
+    (when (== err nil)
+      (return r nil))
+    (let [^{:tag (* py/Raised)} x nil]
+      (when (not (errors/As err (addr x)))
+        (panic (addr (lit corebound/Internal :Op op :World (.-name w) :R (.Error err)))))
+      (when (.IsSubtype (.-T (.-Exc x)) py/SystemExitType)
+        (panic (addr (lit PyExit :w w :Exc (.-Exc x)))))
+      (return nil (.thrown w (.-Exc x))))))
+
+(go/method Load "Load runs the side, the module of code named name: its error. Its globals are what Python defines for others from the
+moment its code binds each, so a call into Python that the module itself makes finds what stands above it.\n"
+  ^{:tag (* corebound/Thrown)} [^{:tag (* Python)} w ^{:tag (* py/Code)} code ^string name]
+  (let [(values _ t) (.enter w "bound.world"
+                       (fn [] :results [py/Object error]
+                         (set! (.-globals w) (py/NewDict))
+                         (return py/None (.ExecModuleIn (.-In w) code name (.-globals w)))))]
+    t))
+
+(go/method Named "Named is what the side's module binds name to, read from its dictionary without running code.\n"
+  ^any [^{:tag (* Python)} w ^string op ^string name]
+  (when (== (.-globals w) nil)
+    (corebound/Wrong op "the world %s has not started" (.-name w)))
+  (let [v (.GetStr (.-globals w) name)]
+    (when (== v nil)
+      (corebound/Wrong op "the world %s defines no %s" (.-name w) name))
+    v))
+
+(go/method Call "Call calls the Python callable f for the call e with args by position (CR8-P7): an exception that leaves it is the call's
+error (CR8-P8); a coroutine it returns is driven (CR8-P11).\n"
+  [^{:tag (* Python)} w ^{:tag (* corebound/Entry)} e ^any f ^{:tag (slice any)} args] :results [any (* corebound/Thrown)]
+  (let [xs (make (slice py/Object) (len args))
+        ^py/Object waits nil]
+    (range [i a args]
+      (aset xs i (assert py/Object a)))
+    (let [(values r t) (.enter w "bound.foreign-call"
+                         (fn [] :results [py/Object error]
+                           (let [(values r err) (py/Call (assert py/Object f) xs nil)]
+                             (when (and (== err nil) (== (.Type r) py/CoroutineType))
+                               (set! (values r waits err) (drive r)))
+                             (return r err))))]
+      (when (!= t nil)
+        (return nil t))
+      (when (!= waits nil)
+        (corebound/Wrong "bound.foreign-call" "a coroutine of %s's waits for %s: no event loop runs in a call" (.-name w) (.textOf w waits)))
+      (return r nil))))
+
+(go/func drive "drive runs the coroutine c to its end without an event loop, None sent whenever it yields None (CR8-P11): its value; a
+yield of anything else what it waits for, the coroutine closed first (its finally clauses run, their exception the error).\n"
+  [^py/Object c] :results [^py/Object v ^py/Object waits ^error err]
+  (let [(values send err) (py/GetAttr c (py/NewStr "send"))]
+    (when (!= err nil)
+      (return nil nil err))
+    (while true
+      (let [(values y err) (py/Call send (lit (slice py/Object) py/None) nil)]
+        (when (!= err nil)
+          (let [^{:tag (* py/Raised)} x nil]
+            (when (and (errors/As err (addr x)) (.IsSubtype (.-T (.-Exc x)) py/StopIterationType))
+              (return (.Field (.-Exc x) "value") nil nil)))
+          (return nil nil err))
+        (when (!= y py/None)
+          (let [(values close err) (py/GetAttr c (py/NewStr "close"))]
+            (when (== err nil)
+              (set! (values _ err) (py/Call close nil nil)))
+            (return nil y err)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; functions of another world (§36.4, CR8-P7)
+
+(go/method proxy "proxy is another world's function r as a Python built-in function, its Self the reference.\n"
+  ^py/Object [^{:tag (* Python)} w ^{:tag (* corebound/Ref)} r]
+  (let [op (+ (+ (+ "bound.fn " (.-Text (.-T r))) " of ") (.Name (.-Home r)))
+        void (== (len (.-R (.-T r))) 0)
+        self (addr (lit pyRef :r r))
+        b (addr (lit py/Builtin :Name (+ (.Name (.-Home r)) "_function") :Self self
+                     :Fn (fn [^{:tag (slice py/Object)} args ^{:tag (slice (* py/Str))} kw] :results [py/Object error]
+                           (return (.out w op kw (fn [] :results [any] (return (.CallRef (.-j w) r w (pyArgs (subslice args 1))))) void)))))]
+    (set! (.-of self) b)
+    b))
+
+(go/func pyRefOf "pyRefOf is the reference the built-in function v holds, nil for any other object.\n" ^{:tag (* corebound/Ref)} [^any v]
+  (when [(values b ok) (assert (* py/Builtin) v)] ok
+    (when [(values s ok2) (assert (* pyRef) (.-Self b))] (and ok2 (== (.-of s) b))
+      (return (.-r s))))
+  nil)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values (CR8-P1 to CR8-P6, CR8-P19). A lift reads a value as pyi stores it and runs no code of Python's.
+
+(go/method Lift ^any [^{:tag (* Python)} w ^string op ^{:tag (* corebound/Itype)} t ^any v]
+  (let [o (assert py/Object v)
+        (values b isBool) (assert (* py/Bool) o)
+        base (py/ExtBuiltinValue o)]
+    (switch (.-K t)
+      (case ["int"]
+        (when (not isBool)
+          (when [(values i ok) (py/ExtAsInt o)] ok
+            (when [(values n fits) (.Int64 i)] fits
+              (return (corebound/LowerInt op (.-Text t) n (.-Bits t) (.-Signed t)))))))
+      (case ["bool"]
+        (when isBool
+          (return (== b py/True))))
+      (case ["float"]
+        (when [(values f ok) (assert (* py/Float) base)] ok
+          (return (.Value f))))
+      (case ["string"]
+        (when [(values s ok) (py/ExtAsStr o)] ok
+          (return (.strOf w op s))))
+      (case ["bytes"]
+        (type-switch [x base]
+          (case [(* py/Bytes)] (return (append (lit (slice byte)) (spread (.Data x)))))
+          (case [(* py/ByteArray)] (return (append (lit (slice byte)) (spread (.BytesLike x)))))))
+      (case ["list"]
+        (when [(values l ok) (assert (* py/List) base)] ok
+          (return (.items w op t l (.-Items l)))))
+      (case ["tuple"]
+        (when [(values l ok) (assert (interface (BaseTuple ^{:tag (* py/Tuple)} [])) base)] (and ok (== (len (.-Items (.BaseTuple l))) (len (.-A t))))
+          (return (.items w op t base (.-Items (.BaseTuple l))))))
+      (case ["fn"]
+        (when [r (pyRefOf v)] (!= r nil)
+          (return (.At r op t)))
+        (when (!= (.-Call (.-Slots (.Type o))) nil)
+          (return (addr (lit corebound/Ref :Home w :F o :T t)))))
+      (case ["own" "borrow"]
+        (when [(values h ok) (assert (* pyHandle) o)] ok
+          (return (.-h h)))))
+    (corebound/NoValue op t (.-name w) (.textOf w o)))
+  (return nil))
+
+(go/method items "items is the elements xs of the list or tuple o lifted at t's (a list's one type, a tuple's each); o already on the
+lift's path (a cycle) the trap (CR8-P4).\n"
+  ^{:tag (slice any)} [^{:tag (* Python)} w ^string op ^{:tag (* corebound/Itype)} t ^py/Object o ^{:tag (slice py/Object)} xs]
+  (when (aget (.-active w) o)
+    (corebound/Wrong op "%s's list holds itself (a cycle): no %s" (.-name w) (.-Text t)))
+  (aset (.-active w) o true)
+  (defer (delete (.-active w) o))
+  (let [out (make (slice any) (len xs))]
+    (range [i x xs]
+      (let [et (aget (.-A t) 0)]
+        (when (== (.-K t) "tuple")
+          (set! et (aget (.-A t) i)))
+        (aset out i (.Lift w op et x))))
+    out))
+
+(go/method strOf "strOf is a str's WTF-8 as pyi holds it, a lone surrogate kept; a surrogate pair of two code points, which WTF-8 would write
+as one, the trap (CR8-P2).\n"
+  ^string [^{:tag (* Python)} w ^string op ^{:tag (* py/Str)} s]
+  (let [x (.String s)
+        at 0]
+    (for [i 0] (< i (len x)) (inc! i)
+      (when (and (== (aget x i) 0xED) (< (+ i 5) (len x)) (== (bit-and (aget x (+ i 1)) 0xF0) 0xA0)
+                 (== (aget x (+ i 3)) 0xED) (>= (aget x (+ i 4)) 0xB0))
+        (corebound/Wrong op "%s's str has U+%04X U+%04X at index %d, a surrogate pair of two code points: no WTF-8 text holds it"
+                         (.-name w) (surrogateAt x i) (surrogateAt x (+ i 3)) at))
+      (when (!= (bit-and (aget x i) 0xC0) 0x80)
+        (inc! at)))
+    x))
+
+(go/method Lower ^any [^{:tag (* Python)} w ^string op ^{:tag (* corebound/Itype)} t ^any x]
+  (switch (.-K t)
+    (case ["int"] (return (py/NewInt (assert int64 x))))
+    (case ["bool"] (return (py/NewBool (assert bool x))))
+    (case ["float"] (return (py/NewFloat (assert float64 x))))
+    (case ["string"]
+      (return (py/NewStr (corebound/LiftString op (.-name w) "wtf8" (conv (slice byte) (assert string x))))))
+    (case ["bytes"] (return (py/NewBytes (assert (slice byte) x))))
+    (case ["list" "tuple"]
+      (let [xs (assert (slice any) x)
+            out (make (slice py/Object) (len xs))]
+        (range [i y xs]
+          (let [et (aget (.-A t) 0)]
+            (when (== (.-K t) "tuple")
+              (set! et (aget (.-A t) i)))
+            (aset out i (assert py/Object (.Lower w op et y)))))
+        (when (== (.-K t) "tuple")
+          (return (py/NewTuple (spread out))))
+        (return (py/NewList (spread out)))))
+    (case ["fn"]
+      (let [r (assert (* corebound/Ref) x)]
+        (when (== (.-Home r) (conv corebound/Managed w))
+          (return (.-F r)))
+        (return (.proxy w r))))
+    (case ["own" "borrow"]
+      (return (addr (lit pyHandle :h (assert corebound/Handle x))))))
+  (corebound/Wrong op "%s: no value of the world %s" (.-Text t) (.-name w))
+  (return nil))
+
+(go/method textOf "textOf is v's text for a trap's message: a plain value's repr, a list's or a tuple's elements' (a cycle Python's own
+[...]), any other object <NAME object>; read without running code, cut at TextBound bytes.\n"
+  ^string [^{:tag (* Python)} w ^py/Object v]
+  (let [b (addr (lit strings/Builder))]
+    (py/Enter (.-In w) (fn [] (.write w b v (make (map py/Object bool)) 0)))
+    (cutText (.String b))))
+
+(go/method write [^{:tag (* Python)} w ^{:tag (* strings/Builder)} b ^py/Object v ^{:tag (map py/Object bool)} on ^int depth]
+  (when (> (.Len b) TextBound)
+    (return))
+  (when (plain v)
+    (when [(values s err) (py/Repr v)] (== err nil)
+      (.WriteString b (.String s))
+      (return)))
+  (let [^{:tag (slice py/Object)} xs nil
+        open "["
+        close "]"]
+    (type-switch [x v]
+      (case [(* py/List)] (set! xs (.-Items x)))
+      (case [(* py/Tuple)]
+        (set! xs (.-Items x))
+        (set! open "(")
+        (set! close ")")
+        (when (== (len xs) 1)
+          (set! close ",)")))
+      (default
+        (.WriteString b (+ (+ "<" (.-Name (.Type v))) " object>"))
+        (return)))
+    (when (or (aget on v) (> depth 8))
+      (.WriteString b (+ (+ (subslice open 0 1) "...") (subslice close (- (len close) 1))))
+      (return))
+    (aset on v true)
+    (defer (delete on v))
+    (.WriteString b open)
+    (range [i x xs]
+      (when (> (.Len b) TextBound)
+        (break))
+      (when (> i 0)
+        (.WriteString b ", "))
+      (.write w b x on (+ depth 1)))
+    (.WriteString b close)))

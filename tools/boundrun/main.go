@@ -39,6 +39,13 @@
 //	                                    duo's and fallback-js
 //	boundrun trio-dump CORE SCMOUT JSOUT
 //	                                    its Scheme side dumped, as dump-side, and its JavaScript side's IR (jsi lower's print)
+//	boundrun quartet CORE MODE [--facts FILE] [--controls]
+//	                                    the program test/core/bound/quartet.core (doc/core/SPEC.md §36.16): trio's worlds and
+//	                                    Python's, on one interpreter of pyi's machine (quartet.go); MODE core (its lowered unit
+//	                                    on corepy's evaluator) or composed (pyi's loop); the controls trio's, fallback-py and
+//	                                    py-recursion
+//	boundrun quartet-dump CORE SCMOUT JSOUT
+//	                                    trio-dump's of quartet
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
 //	                                    status,refused}, the texts a run's are compared with
@@ -119,6 +126,28 @@ func main() {
 			os.Exit(2)
 		}
 		ok = dumpTrio(os.Args[2], os.Args[3], os.Args[4])
+	case "quartet":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "boundrun quartet CORE MODE [--facts FILE] [--controls]")
+			os.Exit(2)
+		}
+		facts, controls := "", false
+		for i := 4; i < len(os.Args); i++ {
+			switch {
+			case os.Args[i] == "--controls":
+				controls = true
+			case os.Args[i] == "--facts" && i+1 < len(os.Args):
+				i++
+				facts = os.Args[i]
+			}
+		}
+		os.Exit(runQuartet(os.Args[2], os.Args[3], facts, controls))
+	case "quartet-dump":
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "boundrun quartet-dump CORE SCMOUT JSOUT")
+			os.Exit(2)
+		}
+		ok = dumpQuartet(os.Args[2], os.Args[3], os.Args[4])
 	case "duo-dump":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun duo-dump CORE OUT")
