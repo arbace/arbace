@@ -849,3 +849,13 @@ refused by name. The non-author review found two faults in callstacks taken insi
 wrong continuation passed (F4), all fixed. Found on the way, on oi's fibers too: an unhandled effect's backtrace named the caller for the primitive (c08e0b4fc). The sample on
 arm64: four programs three ways, 0 failed, every mutant caught. On the merged tree on amd64 the boundary's programs duo and trio pass with every control (40 rows).
 Owed: ocaml-o24-sample, ocaml-run-sample, bin/oi's essential checks and tools/oneshot/o24.sh on amd64, and the OCaml corpus's backtrace rows, which may move toward oi's.
+
+## 2026-12-22 14:03 UTC: cr12-regs-1222 lands
+
+cr12-regs-1222 (49481e16e; doc/core/BACKEND-PILOT.md §30, P61 (b)): a register allocator over the native back end's templates, on amd64 and arm64. A region's (a block's or
+a loop's) most used variables live in registers, written back where the evaluator's machine must see them (a call, a trap, a slow path). Off by default
+(`--regs off|block|loop`): off emits what it emitted before, byte for byte. Measured on the benchmarks: n-body 1080 ms to 405, fft 701 to 264. The non-author review ran 445 random
+programs in 1,906 native runs, 0 differing from the evaluator, and found no wrong result; two MEDIUM, both before loop can be a default: a function that passes a struct or an
+__int128 by value in a register loop is refused whole, and loop's planning grows with the square of a function's jumps (a 512-case switch: 128 s against 22). They are cured in
+cr12-regs2-1222, with slow paths out of line and compares joined to their branches. The decisions P100 and after are built as recommended, not ruled. Owed: native-sample whole with the 28
+rows, LIST8, the run corpora with loop, arm64 on hardware (running on the Mac).
