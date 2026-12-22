@@ -766,3 +766,15 @@ type ending its path, a body with inline asm left to the older refusal). Fixture
 rustc at its pin was asked for the places of b15 to b24, n1 to n9 and b41 to b44 (the queue's data/rf426, rf426b): all as the front answers but n2 and
 n6, left unjudged by name in the SPEC. rust-front-essential and rust-core-essential passed at the tip on arm64 (62, 34 and 7; 566 equal). Owed: both
 once on amd64 at the final head.
+
+## 2026-12-22 13:17 UTC: cr8-js-1222 lands
+
+cr8-js-1222 (43aba77ba; doc/core/SPEC.md §36.13 to §36.15), written on the Mac: JavaScript as the third managed world at the core's boundary.
+A program of Scheme, OCaml, JavaScript and C (test/core/bound/trio.*) exchanges numbers, strings, lists, functions, errors, promises and handles through
+one adapter a signature, on the crops' own machines and on the core's evaluators alike: 65 lines, 0 fallbacks. The non-author review found four
+defects, each by a run: the job queue drained inside a running job; a sparse array's length allocated whole; valid functions with default or
+rest parameters refused by the static count (now a range, shared with Python's world: cr8-arity-1222); four mutants no control caught. All fixed, 15 of 15
+mutants caught. CR8-J1 to CR8-J15 and the review's five questions are built as recommended, not ruled. On the merged tree bound-gen changes nothing;
+duo and trio ran at the branch's tip on arm64 (rc 0) and run again with the four-world program on cr8-py-1222's merged head. Two process notes: one
+commit of the branch has no trailers (1377f1ec9), one is a cherry-pick of main's 618ecb402 (328445b4f). Next: Python as the fourth world; records,
+options, results and handles inside types (cr8-types-1222).
