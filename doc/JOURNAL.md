@@ -542,3 +542,19 @@ The user's goal since 09:17 UTC: "having all the engineering done for the core p
 3 days for good ... it is an excellent opportunity to work out the core plan. heavy tests should come after the /goal". So the night shift
 of proofs planned for 19:00 UTC does not start; the owed lists wait and run once, at the head that holds every slice. The slices that
 finished today go through a non-author review and then the second pass of merges.
+
+## 2026-12-22 09:59 UTC: continuous merging (the user); java-loader-1220, java-javac-1220 and core-passes-1222 land
+
+The user: "it is a good idea to do continuous merging and clean up the obsoleted resources frequently". So a branch lands as soon as its
+non-author review is closed and its findings fixed, with the light checks its files need, and its worktree, builds and branch go right
+after. 371 branches whose tips were in main were deleted (312 on mac, 59 here; names and commits in .tmp/keep/branches-merged-1222.txt).
+
+- **java-loader-1220** (71eedd952): the class-file loader's MethodHandles.lookup, a world superclass's protected and unlisted methods,
+  serializable lambdas, type annotations, the line table. Reviewed; M1 ruled (07:26 UTC). Owed: `bin/jvmi check --corpus b2j`.
+- **java-javac-1220** (5202a8161): javac on Arbace refuses and takes options and operands as javac does. Reviewed. Its Main.java and
+  FileManager.java compiled here for the first time, by Arbace's own javac over a patched jdk.compiler (rc 0). Ruled once "after their heavy runs"; those now
+  follow the goal. Owed: javac-tool's build, corpora-test.
+- **core-passes-1222** (772840fcc): inline, dead, forward, fold and sink over the flat dialect (doc/core/SPEC.md §34). The review's high
+  finding (`forward` kept a value into a loop entered by `goto *` through a static label table) fixed, with a fixture and two mutants.
+- Checks here: `core-kernel check` (39 samples, 46 controls, 0 failed), passes-sample (17 judged, 0 bad), 48 namespaces compiled by c2j (0
+  failed), reap and crops-score recorded again.
