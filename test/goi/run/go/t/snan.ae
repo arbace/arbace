@@ -1,0 +1,73 @@
+;; goi's interpreter tests (bin/goi test): a float32 signaling NaN keeps its bits wherever gc only
+;; moves it (a value, an argument and a result, an assignment, a field, an element, a map's value,
+;; an interface's content, a channel, a closure, a pointer, a conversion between float32 types, a
+;; complex64's parts, a negation), and is quieted where gc converts or computes (float64(f), f+f);
+;; a quiet NaN and ordinary values as controls (queue 761: goi held a float32 as float64(f)).
+(ns go.t.snan (:require [arbace.go :as go]))
+(go/package main :path "main")
+(go/file "snan.go" :imports [[fmt "fmt"] [math "math"]])
+
+(go/type F32 float32)
+
+(go/type box (struct ^float32 f))
+
+(go/func id32 ^float32 [^float32 f] f)
+
+(go/func idF32 ^F32 [^F32 f] f)
+
+(go/func two [^float32 f] :results [^float32 a ^int b] (return f 1))
+
+(go/func bits ^uint32 [^float32 f] (math/Float32bits f))
+
+(go/func show [^string what ^float32 f]
+  (fmt/Printf "%s %08x\n" what (math/Float32bits f)))
+
+(go/func moves [^float32 f]
+  (show "value" f)
+  (show "call" (id32 f))
+  (let [^float32 h f]
+    (show "assign" h)
+    (let [p (addr h)]
+      (show "pointer" @p)
+      (set! @p (id32 f))
+      (show "store" h)))
+  (let [(values a _) (two f)]
+    (show "results" a))
+  (show "field" (.-f (lit box :f f)))
+  (let [s (lit (slice float32) 0 f)]
+    (show "element" (aget s 1))
+    (aset s 0 f)
+    (show "element-store" (aget s 0)))
+  (let [m (lit (map int float32) [1 f])]
+    (show "map" (aget m 1)))
+  (let [^any i f]
+    (show "iface" (assert float32 i)))
+  (let [ch (make (chan float32) 1)]
+    (>! ch f)
+    (show "chan" (<! ch)))
+  (show "closure" ((fn ^float32 [] f)))
+  (show "named" (conv float32 (idF32 (conv F32 f))))
+  (let [c (complex f f)]
+    (show "real" (real c))
+    (show "imag" (imag c)))
+  (fmt/Printf "bits %08x\n" (bits f)))
+
+(go/func main []
+  (let [f (math/Float32frombits 0x7fa00000)]
+    (moves f)
+    (show "neg" (- f))
+    (show "add" (+ f f))
+    (let [^float32 g f]
+      (set! g + g)
+      (show "add=" g))
+    (fmt/Printf "float64 %016x\n" (math/Float64bits (conv float64 f)))
+    (show "float32(float64)" (conv float32 (conv float64 f)))
+    (fmt/Println "isnan" (!= f f) (math/IsNaN (conv float64 f))))
+  (fmt/Println "quiet")
+  (moves (math/Float32frombits 0x7fc00001))
+  (fmt/Println "ordinary")
+  (show "1.5" (id32 1.5))
+  (show "-0" (id32 (math/Float32frombits 0x80000000)))
+  (show "denormal" (id32 (math/Float32frombits 1)))
+  (show "inf" (id32 (conv float32 (math/Inf -1))))
+  (show "third" (/ (id32 1) 3)))

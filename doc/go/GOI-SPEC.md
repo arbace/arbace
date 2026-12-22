@@ -654,6 +654,19 @@ Nodes are typed Go closures over one frame (G2, survey §2.7). Their Go types, i
   as Go does (the node performs Go's operation at the type: `int8(a) / int8(b)`, so gc's
   semantics, `MinInt8 / -1` included, come from gc itself).
 - **Floats**: an `F` of `float32` holds the value rounded to `float32` after every operation.
+  A NaN's sign and payload are kept bit for bit (queue 761): a float32 enters an `F` slot by
+  `goi.W32` and leaves it by `goi.N32` (loads and stores, compiled calls' arguments and results,
+  the table's invokers and adapters, interfaces, complex64's parts), so a signaling NaN stays
+  signaling wherever gc only moves the float32. Go's `float32(f)` and `float64(f)` conversions
+  quiet it: goi uses them only where gc converts (`CvF32` of a float64, `CvF64` of a float32;
+  between float32 types no node), and its float32 arithmetic and `min`/`max` (`MinMaxF`) take
+  their operands by `N32` and run Go's float32 operation, so a NaN result is gc's own on the
+  architecture. reflect's `Float` and `SetFloat` quiet it too: `floatOfValue` and `setFloat` use
+  them for every value but a float32 NaN, which they read and write through its address, else by
+  `Convert` between float32 types; only a float32 NaN that is neither addressable nor
+  interfaceable (an unexported field of a struct value, which goi never reads) is still quieted.
+  A builder newer than its back end (the checkout's `arbace/go/` on an older executable) finds no
+  `CvF64` and emits no node, as before 761, where every float32 was held quieted.
 - `R` nodes return the representations of §5.1; `P` nodes the address of a place, from which
   typed loads and stores are made (§4.4).
 

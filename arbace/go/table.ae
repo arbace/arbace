@@ -376,15 +376,24 @@
 ;; ---------------------------------------------------------------------------------------
 ;; The listed members of one configuration (the checker's objects)
 
+(defn- float32-type?
+  "Is the checker's type ct of underlying type float32 (an F slot holding it by goi's W32 and N32)?"
+  [ct]
+  (= :float32 (t/under ct)))
+
 (defn- sig-kinds
   "The slot kinds of the checker's func type cft's parameters (the variadic one's slice: :R)
-  and results, or nil when one is invalid."
+  and results, or nil when one is invalid; :p32 and :r32 mark the float32 ones (queue 761: an F
+  slot's float32 moved to and from Go by goi's N32 and W32, which keep a signaling NaN's bits)."
   [cft]
   (let [[_ ps rs va] cft
-        pk (map-indexed (fn [i p] (if (and va (= i (dec (count ps)))) :R (slot-kind p))) ps)
+        vi? (fn [i] (and va (= i (dec (count ps)))))
+        pk (map-indexed (fn [i p] (if (vi? i) :R (slot-kind p))) ps)
         rk (map slot-kind rs)]
     (when (and (every? some? pk) (every? some? rk))
-      {:params (vec pk) :results (vec rk)})))
+      {:params (vec pk) :results (vec rk)
+       :p32 (vec (map-indexed (fn [i p] (and (not (vi? i)) (float32-type? p))) ps))
+       :r32 (mapv float32-type? rs)})))
 
 (defn package-members
   "The members of listed package p in env: {:funcs [{:name :value :ftype :cft}] :vars [...]
@@ -468,20 +477,25 @@
         fr (with-meta 'fr {:tag '(* goi/Frame)})
         pkinds (:params kinds)
         rkinds (:results kinds)
+        p32 (:p32 kinds)
+        r32 (:r32 kinds)
         arg-expr (fn [i]
                    (let [t (nth tps i) k (nth pkinds i) a (list (nth args i) 'fr)]
                      (cond
                        (and va (= i (dec n))) (list 'spread (list (list 'inst 'goi/As t) a))
                        (= k :I) (if (= t 'bool) (list '!= a 0) (if (= t 'int64) a (list 'conv t a)))
+                       (and (= k :F) (nth p32 i)) (if (= t 'float32) (list 'goi/N32 a) (list 'conv t (list 'goi/N32 a)))
                        (= k :F) (if (= t 'float64) a (list 'conv t a))
                        (= k :S) (if (= t 'string) a (list 'conv t a))
                        (= t 'any) a
                        :else (list (list 'inst 'goi/As t) a))))
         call (apply list 'g (map arg-expr (range n)))
-        to-slot (fn [k t x]
+        to-slot (fn [k t x f32]
                   (case k
                     :I (cond (= t 'bool) (list 'goi/B2I x) (= t 'int64) x :else (list 'conv 'int64 x))
-                    :F (if (= t 'float64) x (list 'conv 'float64 x))
+                    :F (cond f32 (list 'goi/W32 (if (= t 'float32) x (list 'conv 'float32 x)))
+                             (= t 'float64) x
+                             :else (list 'conv 'float64 x))
                     :S (if (= t 'string) x (list 'conv 'string x))
                     :R x))
         ftype (if (seq trs) (list 'func (vec (if va (concat (butlast tps) ['&] [(last tps)]) tps)) trs)
@@ -491,13 +505,13 @@
                1 (let [k (first rkinds) t (first trs)]
                    (list 'conv (node-type k)
                          (list 'fn (with-meta [fr] {:tag ({:I 'int64 :F 'float64 :S 'string :R 'any} k)})
-                               (to-slot k t call))))
+                               (to-slot k t call (first r32)))))
                (list 'conv 'goi/T
                      (list 'fn [fr]
                            (concat (list 'let [(apply list 'values outs) call])
                                    (for [i (range (count trs))]
                                      (list 'aset (list (slot-field (nth rkinds i)) 'fr) (nth res i)
-                                           (to-slot (nth rkinds i) (nth trs i) (nth outs i))))))))
+                                           (to-slot (nth rkinds i) (nth trs i) (nth outs i) (nth r32 i))))))))
         bindings (vec (concat ['g (list 'assert ftype 'f)]
                               (mapcat (fn [i] [(nth args i) (list 'assert (node-type (if (and va (= i (dec n))) :R (nth pkinds i))) (list 'aget 'a i))]) (range n))
                               (mapcat (fn [i] [(nth res i) (list 'aget 'r i)]) (when (> (count trs) 1) (range (count trs))))))]
@@ -527,7 +541,7 @@ the arguments args (written types tps, kinds and booleans of cft) written to the
 run, the results (written types trs) read and returned."
   [enter args tps trs cft]
   (let [[_ ps rs] cft
-        {pk :params rk :results} (sig-kinds cft)
+        {pk :params rk :results p32 :p32 r32 :r32} (sig-kinds cft)
         [pslots rslots] (slot-numbers pk rk)
         fr 'fr
         writes (for [i (range (count tps))]
@@ -536,7 +550,9 @@ run, the results (written types trs) read and returned."
                      :I (list 'aset (list '.-I fr) sl (if (bool-type? (nth ps i))
                                                         (list 'goi/B2I (if (= t 'bool) a (list 'conv 'bool a)))
                                                         (list 'conv 'int64 a)))
-                     :F (list 'aset (list '.-F fr) sl (list 'conv 'float64 a))
+                     :F (list 'aset (list '.-F fr) sl (if (nth p32 i)
+                                                        (list 'goi/W32 (if (= t 'float32) a (list 'conv 'float32 a)))
+                                                        (list 'conv 'float64 a)))
                      :S (list 'aset (list '.-S fr) sl (list 'conv 'string a))
                      :R (list 'goi/SetArgR fr i sl a))))
         outs (vec (for [i (range (count trs))] (symbol (str "x" i))))
@@ -547,7 +563,9 @@ run, the results (written types trs) read and returned."
                               (if (bool-type? (nth rs i))
                                 (if (= t 'bool) (list '!= x 0) (list 'conv t (list '!= x 0)))
                                 (list 'conv t x)))
-                         :F (list 'conv t (list 'aget (list '.-F fr) sl))
+                         :F (if (nth r32 i)
+                              (let [x (list 'goi/N32 (list 'aget (list '.-F fr) sl))] (if (= t 'float32) x (list 'conv t x)))
+                              (list 'conv t (list 'aget (list '.-F fr) sl)))
                          :S (list 'conv t (list 'aget (list '.-S fr) sl))
                          :R (list (list 'inst 'goi/As t) (list 'goi/ResR fr i sl))))))
         tail (case (count trs)
@@ -1424,7 +1442,7 @@ of function types, elements of composites), each with its data."
                           tps (mapv #(emit-type env al %) ps)
                           trs (mapv #(emit-type env al %) rs)
                           [tps kinds] (if (:method e)
-                                        [(vec (cons 'Rcv tps)) (update (sig-kinds (:cft e)) :params #(vec (cons :R %)))]
+                                        [(vec (cons 'Rcv tps)) (-> (sig-kinds (:cft e)) (update :params #(vec (cons :R %))) (update :p32 #(vec (cons false %))))]
                                         [tps (sig-kinds (:cft e))])]
                       [(:cfgs e) (invoker-form (inv-name k) (:method e) tps trs kinds va)]))
         ;; the adapters' forms and their registration, grouped by the configurations that have them
