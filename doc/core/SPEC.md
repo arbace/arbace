@@ -14152,11 +14152,15 @@ and 6,808), 233 refused, 0 thrown.
 
 | Class | Modules | Why, and what it would take |
 |---|---|---|
-| gc | 200 | Half are recursion groups, half declare structs, arrays, declared supertypes or i31. The managed dialect has the objects (`obj.new`, `obj.get`, `obj.set`, `obj.cast`, arrays) and a collector; the flat one has neither. To take them: (1) types compared by recursion group with their supertypes, in place of W37's text, and a subtype test at run time (a display of supertypes, constant time); alone, on this path, it gains the modules whose groups hold functions only; (2) the bodies on the managed dialect's compiler (as Python's, §32.23), a reference a managed object, i31 unboxed; (3) linear memory and tables beside them, where a module has both: the flat accesses are not the managed dialect's, so this is its own decision. Large; (1) is small and stands alone |
+| gc | 200: 129 of the standard's own scripts, 67 of custom-descriptors, 4 of extended-name-section | Half are recursion groups, half declare structs, arrays, declared supertypes or i31. The managed dialect has the objects (`obj.new`, `obj.get`, `obj.set`, `obj.cast`, arrays) and a collector; the flat one has neither. To take them: (1) types compared by recursion group with their supertypes, in place of W37's text, and a subtype test at run time (a display of supertypes, constant time); alone, on this path, it gains the modules whose groups hold functions only; (2) the bodies on the managed dialect's compiler (as Python's, §32.23), a reference a managed object, i31 unboxed; (3) linear memory and tables beside them, where a module has both: the flat accesses are not the managed dialect's, so this is its own decision. Large; (1) is small and stands alone |
 | atomics | 12 | c-atomics-1222's operations are what these need: `flat.atomic-load`, `-store`, `-rmw`, `-cas` and `flat.fence`, each with its `:order` (Wasm's are all sequentially consistent), over addresses this lowering makes already, with an alignment trap before each. wait and notify need a futex, and threads of one module's instances need the layer's globals (`wf$depth`, `wf$exn`, `wf$tail`, `wf$targs`) a thread's own. A shared memory cannot move, so it is reserved at its largest size. Medium, after that branch lands |
 | import | 21 | `module definition`s importing what no module gives: read and validated, never linked. Nothing |
 
-**Judged.** @JUDGED@
+**Judged.** Evaluator, while building: the 66 SIMD scripts 24,942 verdicts, 48 of them different at first (trunc_sat's unsigned
+lanes read signed; a negated NaN), none in the three scripts after their fix; nine scripts of exceptions, eleven of pages, limits,
+wide arithmetic, instances and imports. The run of all of them at the tip, on the evaluator and natively: not finished when this was written.
+Against wai, the two fixtures' expected values and those of wasm-flat-more.wast and wasm-flat-deep.wast: 142 rows pass and 3 differ,
+simd#15 and 18, whose NaN is W19's here and the operand's there, and exn#24, a message's words.
 
 **Controls**: wasm-flat-simd.wast's 20 verdicts and wasm-flat-exn.wast's 26, on both sides, every function native, and nine
 mutants more (nan-raw fails simd#15 and 18 besides its own):
