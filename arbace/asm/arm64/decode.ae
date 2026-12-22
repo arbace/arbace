@@ -81,6 +81,25 @@
   [ty]
   (and ty (or (pcrel? ty) (str/starts-with? ty "simm"))))
 
+(defn- xform
+  "An operand's field and the value LLVM's MCInst holds, where its EncoderMethod maps one to the other (AArch64MCCodeEmitter;
+  the decoder's method the inverse): [DECODE ENCODE] functions of a long, or nil. getFixedPointScaleOpValue (64 - fbits),
+  getVecShiftR<N>OpValue (N - shift), getVecShiftL<N>OpValue (shift - N, in the field's bits), getSVEIncDecImm (imm - 1) and
+  getVecShifterOpValue (lsl #0, 8, 16, 24 as 0-3), getMoveVecShifterOpValue (msl #8 and #16 as 0-1, the MC value MSL above
+  the amount's six bits); getImm8OptLsl keeps its field. A fixed
+  point scale of a 32-bit integer below 32 is none (DecodeFixedPointScaleImm32 refuses it)."
+  [ty]
+  (when-let [em (:encoder (get (:operands (table)) ty))]
+    (or (when-let [[_ n] (re-matches #"getVecShiftR(\d+)OpValue" em)] (let [b (Long/parseLong n)] [(fn [^long v] (- b v)) (fn [^long v] (- b v))]))
+        (when-let [[_ n] (re-matches #"getVecShiftL(\d+)OpValue" em)] (let [b (Long/parseLong n)] [(fn [^long v] v) (fn [^long v] (when (< -1 v b) v))]))
+        (case em
+          "getFixedPointScaleOpValue" [(fn [^long v] (- 64 v)) (fn [^long v] (- 64 v))]
+          "getSVEIncDecImm" [(fn [^long v] (inc v)) (fn [^long v] (dec v))]
+          "getVecShifterOpValue" [(fn [^long v] (* 8 v)) (fn [^long v] (when (zero? (rem v 8)) (quot v 8)))]
+          ;; MSL #8 or #16: the shifter (MSL, 4, above the amount's six bits)
+          "getMoveVecShifterOpValue" [(fn [^long v] (+ 264 (* 8 v))) (fn [^long v] (when (#{264 272} v) (quot (- v 264) 8)))]
+          nil))))
+
 (defn- logical-width
   "32 or 64 when the operand is a logical immediate (logical_imm32, logical_imm64), else nil."
   [ty]
@@ -100,8 +119,9 @@
 
 (def ^:private operand-bits
   "The bits of an operand's value that its record's fixed bits hold, not its field, which LLVM's decoder puts in the MCInst all the
-  same: arith_extendlsl64's extension (UXTX or SXTX, option<1:0> fixed 11, DecodeAddSubERegInstruction's six bits)."
-  {"arith_extendlsl64" 0x18})
+  same: arith_extendlsl64's extension (UXTX or SXTX, option<1:0> fixed 11, DecodeAddSubERegInstruction's six bits) and
+  tbz_imm32_63's bit 5 (b5, fixed 1 in TBZX and TBNZX: DecodeTestAndBranch's bit)."
+  {"arith_extendlsl64" 0x18 "tbz_imm32_63" 0x20})
 
 (defn- word-bits
   "The word's bits that hold the bits M of field FLD."
@@ -157,7 +177,9 @@
           v)
         (if-let [lw (logical-width type)]
           (if-let [ign (logical-ignored v lw)] (bit-and v (bit-not (long ign))) ::fail)
-          (if (signed? type) (sext v (field-width rec field)) (bit-or v (long (operand-bits type 0)))))))))
+          (cond (signed? type) (sext v (field-width rec field))
+                (xform type) (if (and (re-matches #"fixedpoint_.*_i32" type) (< v 32)) ::fail ((first (xform type)) v))
+                :else (bit-or v (long (operand-bits type 0)))))))))
 
 (defn- ignored-bits
   "The word's bits of record REC's logical immediates that their element's size ignores, in word W (CRS23-A3-B5)."
@@ -183,12 +205,26 @@
                               (and (pstate? :pstate15 f) (not (and (#{3 4 25} f) (> (long (vs "imm")) 1))))))
    "MSRpstateImm1" (fn [vs] (pstate? :pstate1 (long (vs "pstatefield"))))})
 
+(defn- reserved
+  "The shifted and extended register records' reserved operands, which LLVM's DecodeThreeAddrSRegInstruction and
+  DecodeAddSubERegInstruction refuse (the Arm ARM's UNDEFINED and reserved values): an add or subtract shifted by ROR, a W
+  record's shift of 32 or more, an extension's shift above 4. A test as `incomplete`'s, or nil (CRS23-A3-B4)."
+  [insn]
+  (cond
+    (re-matches #"(ADD|ADDS|SUB|SUBS)[WX]rs" insn)
+    (let [w? (= \W (nth insn (- (count insn) 3)))]
+      (fn [vs] (let [k (long (vs "shift"))] (and (not= 3 (bit-shift-right k 6)) (not (and w? (>= (bit-and k 0x3f) 32)))))))
+    (re-matches #"(AND|ANDS|BIC|BICS|EON|EOR|ORN|ORR)Wrs" insn)
+    (fn [vs] (< (bit-and (long (vs "shift")) 0x3f) 32))
+    (re-matches #"(ADD|ADDS|SUB|SUBS)[WX]rx(64)?" insn)
+    (fn [vs] (<= (bit-and (long (or (vs "extend") (vs "ext"))) 7) 4))))
+
 (defn- decode-as [{:keys [rec name]} ^long w]
   (let [ss (slots-of name)
         vals (reduce (fn [vals s] (if (:tie s) vals
                                       (let [v (decode-slot rec vals s w)] (if (= v ::fail) (reduced nil) (assoc vals (:name s) v)))))
                      {} ss)
-        vals (when (and vals (if-let [f (incomplete name)] (f vals) true)) vals)]
+        vals (when (and vals (if-let [f (or (incomplete name) (reserved name))] (f vals) true)) vals)]
     (when vals
       (let [out (mapv (fn [s] (if (:tie s) (get vals (:tie s)) (get vals (:name s)))) ss)
             rest-bits (bit-or (bit-and w (bit-not (bit-or (long (first (:enc rec))) (covered rec))) 0xffffffff) (ignored-bits rec ss w))]
@@ -245,13 +281,18 @@
         (if (and (integer? v) (<= 0 (long v)) (< (long v) (bit-shift-left 1 width)))
           (long v)
           (refuse :operand insn "'s " name " " (pr-str v) " is no number of " c)))
-      (let [v (if (integer? v) (long v) (refuse :operand insn "'s " name " is " (pr-str v) ", no integer"))
+      (let [v0 (if (integer? v) (long v) (refuse :operand insn "'s " name " is " (pr-str v) ", no integer"))
+            v (if-let [[_ enc] (xform type)]
+                (or (enc v0) (refuse :operand insn "'s " name " " v0 " is no value of " type))
+                v0)
+            v (if-let [b (operand-bits type)]
+                (if (= (long b) (bit-and v (long b))) (bit-and v (bit-not (long b)))
+                    (refuse :operand insn "'s " name " " v " lacks the bits " b " its record fixes"))
+                v)
             fits (if (signed? type)
                    (and (<= (- (bit-shift-left 1 (dec width))) v) (< v (bit-shift-left 1 (dec width))))
                    (and (<= 0 v) (< v (bit-shift-left 1 width))))]
-        (when-not fits (refuse :operand insn "'s " name " " v " is beyond its field of " width " bits"))
-        (when-let [b (operand-bits type)]
-          (when-not (= (long b) (bit-and v (long b))) (refuse :operand insn "'s " name " " v " lacks the bits " b " its record fixes")))
+        (when-not fits (refuse :operand insn "'s " name " " v0 " is beyond its field of " width " bits"))
         (when-let [lw (logical-width type)]
           (let [ign (logical-ignored v lw)]
             (cond (nil? ign) (refuse :operand insn "'s " name " " v " is no logical immediate of " lw " bits")

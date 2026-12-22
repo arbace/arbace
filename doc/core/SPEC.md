@@ -26639,7 +26639,12 @@ each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) 
 operands and encoded back to the same word; every class with a word; twelve controls, each failing by name: a register changed, a
 wrong width (sf flipped: ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word
 claimed, a tie broken, stp's offset as its field's bits (126, not -2), a logical immediate that is none, a logical immediate with
-the bits its element ignores, an immediate beyond its field, a W register in an X record, a class left out.
+the bits its element ignores, an immediate beyond its field, a W register in an X record, a class left out. Then a64i judges
+(CRS23-A3-B7): each fixture word's record printed (`arbace.asm.arm64.print`, the table's asm strings filled by LLVM's printer
+methods), read by a64i's `FromForm` and held to a64i's own `Decode` of the word (`Inst.Key`), and the same for a sample of the
+tools' host's code (stage 0's .text, every 997th word: 64,518 words, 2026-12-22: all decoded and encoded back to their bytes, 64,514
+equal to a64i's, 4 not printed, none different, none a64i decodes and Arbace not); its control sets each sampled word against the
+next one's form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB).
 
 ### 42.2 On the core
 
@@ -26663,7 +26668,10 @@ have.
   option<<3 | amount, a register offset's extension (signed<<1) | S), signed where LLVM's decoder signs it: the operands relative
   to the instruction's place (OPERAND_PCREL: branches, ldr's literal, adr, adrp, the PAuth returns' offset) and the simm types
   (simm9, simm7s8, ...), in the field's units (stp's -16 is -2 of simm7s8); the bits an operand's value has from its record's
-  fixed bits where LLVM's decoder puts them in (arith_extendlsl64's UXTX and SXTX); a tied operand its tie's value again; an
+  fixed bits where LLVM's decoder puts them in (arith_extendlsl64's UXTX and SXTX, tbz_imm32_63's b5 of TBZX and TBNZX); the
+  value the encoder's method takes where it is not the field's (a fixed point's scale 64 - field, refused under 32 in the W
+  records; a vector's right shift BITS - field; the SVE inc/dec's field + 1; a vector shifter's amount 8 field; MOVI's and MVNI's
+  msl as 264 + 8 field, LLVM's MSL above the amount); a tied operand its tie's value again; an
   operand with no field 0; Rm_and_shift and Rm_and_extend (no type in the table) as two, the register first (a shifted one of
   Rn's class, an extended one GPR32).
 - **CRS23-A3-B2, no features.** Every record is a candidate whatever its predicates; the unit's `:arch` asks nothing yet.
@@ -26674,8 +26682,10 @@ have.
   most fixed bits), then the names' order; a candidate is passed over when a register operand has no register at its number, when
   its logical immediate is none (isValidDecodeLogicalImmediate), and where LLVM's decoder method can fail (hasCompleteDecoder =
   0): PRFMroX and PRFMroW with Rt 11xxx (RPRFM's), MSRpstateImm4 and MSRpstateImm1 with a PSTATE field the table's :sysops does
-  not list (PAN, UAO and SSBS with an immediate of 0 or 1). LLVM's other operand decoders that refuse (an odd register of a pair,
-  ...) are not rebuilt: such words decode here.
+  not list (PAN, UAO and SSBS with an immediate of 0 or 1), and the reserved encodings LLVM's operand decoders refuse: a shifted
+  register add or sub with shift type 11 or (W) an amount of 32 or more, a shifted register logical of W registers with an amount
+  of 32 or more, an extended register add or sub with an amount above 4 (found by a64i's judge). LLVM's other operand decoders
+  that refuse (an odd register of a pair, ...) are not rebuilt: such words decode here.
 - **CRS23-A3-B5, `:enc` and no `:mods`.** `:enc` is the integer the word's bits make that are neither fixed nor in a field (16
   records: the Arm ARM's should-be and ignored bits, FCMP's Rm, DUP's imm5 above its lowest set bit) and the bits of a logical
   immediate's immr its element's size ignores (main's rule, 2026-12-22: the operand holds the immediate without them), only when
@@ -26684,3 +26694,7 @@ have.
 - **CRS23-A3-B6, which operand is `:target`.** The branches' alone (am_b_target, am_bl_target, am_brcond, am_tbrcond,
   am_brcmpcond). adr, adrp, ldr's literal and the PAuth returns' offset stay plain numbers (§40.2), in the field's units (bytes,
   pages, words).
+- **CRS23-A3-B7, a64i as the second judge.** a64i decodes the base instructions alone (no SIMD beyond its own, no SVE, SME or
+  system registers' names): a word a64i calls undefined that Arbace decodes is counted as "a64i has not", never a pass; the
+  system records (MRS, MSR, MRRS, MSRR, SYS*, MSRpstate*) and those with features (`:preds`) are marked so, and a word a64i
+  decodes but Arbace does not is a disagreement that fails. A record the printer cannot spell yet (`?`) is counted, not judged.
