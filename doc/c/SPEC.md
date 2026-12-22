@@ -1368,6 +1368,41 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   conditional `abort` (u19), a `const` object's condition (s04, s09), the address of a weak object (x06), and what a plain static
   function that dead code alone names calls (g01: gcc emits the function, queue 869). A `static inline` one is not emitted (g02,
   g03, g04).
+- **Where gcc 15.2 drops a constant statement's dead code** (item 134, decision 86; the user, 2026-12-22: "ci folds what gcc
+  -O0 folds in constant statements (`if (0)`, `if (sizeof (int) == 8)`, a constant switch, ...)"). Not in the C front end,
+  which keeps both arms: c-typeck.cc:13112 c_finish_if_stmt builds the COND_EXPR unfolded, and gimplify.cc:5464
+  gimplify_cond_expr emits a GIMPLE_COND with both arms, a constant condition too. The front end folds only the condition
+  itself (c_fully_fold: `sizeof (int) == 8` is 0) and a switch's index (c-typeck.cc:13011, c_start_switch). gcc drops the code
+  when it builds the CFG, a pass every level runs (passes.def:41, pass_build_cfg, no gate): tree-cfg.cc:369
+  execute_build_cfg calls cleanup_tree_cfg, whose cleanup_control_flow_pre (tree-cfgcleanup.cc:892) walks the blocks from the
+  entry and folds each block's last statement (cleanup_control_flow_bb, :252):
+  - **`if` on a constant** (`if (0)`, `if (sizeof (int) == 8)`): cleanup_control_expr_graph (:129) folds the GIMPLE_COND by
+    gimple_simplify to an INTEGER_CST (:151-157), and find_taken_edge_cond_expr (tree-cfg.cc:2510) keeps one edge. The other
+    is removed (remove_edge_and_dominated_blocks, :189).
+  - **A constant `switch`**: the GIMPLE_SWITCH's index is an INTEGER_CST (:161); find_taken_edge_switch_expr (tree-cfg.cc:2540,
+    find_case_label_for_value) keeps the selected case's edge, or default's. What precedes the first label has no edge in
+    (make_gimple_switch_edges, tree-cfg.cc:1428).
+  - **Code after `unreachable ()`** (`<stddef.h>`'s `__builtin_unreachable ()`, builtins.def:1108
+    ATTR_CONST_NORETURN_NOTHROW_LEAF_COLD_LIST) and after any call that does not return: such a call ends its block
+    (tree-cfg.cc:501 gimple_call_initialize_ctrl_altering, ECF_NORETURN), and make_edges_bb (tree-cfg.cc:909) gives it no
+    fallthru edge.
+  - **`__builtin_constant_p` of a parameter** (20030330-1.c): builtins.cc:10649-10658 fold_builtin_1 gives 0 when not
+    optimizing ("To avoid link error types of regressions, return false now"), so its `if` is on a constant.
+  - **An `if (0)` body entered by a label** (medce-1.c's `case 1:`): the label's block keeps the switch's edge, and only the code
+    before it loses its one way in.
+
+  What no edge reaches is then deleted: tree-cfgcleanup.cc:988-999, "Remove all now (and previously) unreachable blocks".
+  Only then does pass_build_cgraph_edges (passes.def:45) record the calls, so a dropped call is no reference of the object.
+  ci builds the same reading from its forms (dead-forms, above). The three rows the class `:link-test` held since queue 837
+  pass: torture-execute/20030330-1.c and medce-1.c since queue 880 (3e549f8f1's records), and gcc-c23-run's c23-unreachable-1.c
+  since item 134 recorded it. Its `<stddef.h>` is Arbace's c/include/stddef.h (`#define unreachable() (__builtin_unreachable())`),
+  so the row runs on any host. The class is retired. `c.judge-test/link-134` holds each shape, the ruling's three beside them,
+  and the class's control: the same call in live code is the link's refusal by name.
+  **Not built, gcc's answers owed** (probes q01 to q14, the VM's .tmp/for-main/c134/): a switch whose index folds but is no
+  integer constant expression (`n * 0`, `n & 0`, `(n, 2)`, `!&gv`, `__builtin_constant_p (n)`, `n == n`, `live (1) * 0`).
+  c_start_switch's c_fully_fold and the gimplifier make each an INTEGER_CST, but ci's switch reads only the checker's constant
+  (its `if` reads cfold, which folds each of them). Also `__builtin_longjmp` and `__builtin_return`, which do not return
+  (builtins.def:1079 and :1096; tree-cfg.cc:902-909). ci keeps what follows each.
 - **What gcc emits of a static function** (`static-lazy`, queue 869; 884's after-tags 252 and 273): every one, called or not, but
   one declared `inline` or `always_inline` up to its definition and made a constructor, a destructor or `used` by no declaration.
   Of `always_inline` and `noinline` the first given counts and the other is ignored (attribs.cc's exclusions, over the
