@@ -17121,7 +17121,7 @@ emitter. Each of these builds or runs a corpus: Owed, by night.
 - **CR9b-60, shapes.** (a) Recognised by the emitter; (b) kept by the lowering as Java operations of the unit. Evidence: CLJE-5; an
   operation of its own would have to be known by every reader of the core. Recommended (a).
 
-### 24.27 As built (branch cr9b-emit-1222, 2026-12-22, stage 0, nothing built)
+### 24.27 As built (branch cr9b-emit-1222, 2026-12-22; stage 0, and one small program compiled)
 
 - `arbace.kernel.javaemit`: a region of a `unit.java`, read back from its text, as Go forms: methods, constructors, `<clinit>`,
   lambdas, serializable lambdas; its docstring says how.
@@ -17173,7 +17173,7 @@ initializer is emitted in independent runs of operations, so that `split-clinit`
 and `java.util.function`, 2538 bodies the core's, none refused; `java.util.concurrent` and its `atomic`, 385 bodies: 0 differences outside the bodies in
 both. The bodies themselves are not judged there: a difference would show at the build.
 
-**Controls**: nine of the judge (`null-check devirtualise widen clinit late-read new-init as-nn typed-null lines`), three of the world (`frames varhandle dropped`).
+**Controls**: eleven of the judge (`null-check devirtualise widen clinit late-read new-init as-nn typed-null unread wide-member lines`), three of the world (`frames varhandle dropped`).
 **Mutants** (`java-emit mutants`, a call lost, a constant one more, a branch or a comparison turned, two statements exchanged, in
 each equal body): 77 found, none missed, on p5k, t03209, t03218 and p738.
 
@@ -17199,30 +17199,30 @@ was written on Go's untyped `nil`, which does not compile: it has its type now (
   its own. Evidence: the world, the reach and the declarations are j2g's (CR9b-56), and one switch gives both outputs of one
   world. Recommended (a) until j2g retires.
 - **CR9b-62, a record's `equals`, `hashCode` and `toString`.** (a) j2g's form, a declaration's; (b) the core's regions (by
-  `ObjectMethods`' semantics as the lowering has them; `J2G_CORE_RECORDS=1`). Evidence: read, not yet run: the core's
-  `toString` appends to a `StringBuilder` and boxes each primitive component, its `equals` and `hashCode` call `Float.compare`,
-  `Objects.equals` and the like, calls j2g's reach takes from no node (below); j2g's form calls the runtime's helpers. Recommended (a).
+  `ObjectMethods`' semantics as the lowering has them; `J2G_CORE_RECORDS=1`). Evidence: compiled and run, (b) prints what the JVM does
+  on the nine methods of four records that ran (t03208's `Line`, `Named` and `Point`, t03218's `Rect`); but its `toString` appends to a `StringBuilder` and boxes each primitive component, where j2g's calls the
+  runtime's helpers. No speed was measured. Recommended (a), for what (b) is likely to cost, not for a fault of (b).
 - **CR9b-63, a body refused in a run.** (a) j2g's own, named and counted; (b) an error. Evidence: none was refused in the worlds above,
   but in one without `SerialLambdas`. Recommended (a), with (b) in a gate step.
 - **CR9b-64, a call's line where the forms have no Java line.** (a) The lowering writes the forms file's line in `:loc`, as j2g, in the
   units made for the emitter alone; (b) in the evaluator's too; (c) none. Evidence: 335 calls had none; (b) would give the eval
   level's stack traces a line where interp gives none. Recommended and built: (a).
 - **CR9b-65, the bodies' order against j2g's.** (a) The unit's, Java's, where j2g differs; (b) j2g's until it retires. Recommended (a):
-  each is named; static-order, check-order, string-order, new-init, element-early and finally-variable are, by the texts cited above, faults of j2g's (no JVM was asked here).
+  each is named; static-order, check-order, string-order, new-init, element-early and finally-variable are, by the texts cited above, faults of j2g's
+  (the JVM 26 prints for rv9e, which has new-init and finally-variable, what the core's bodies print; it was not asked of the others).
 
-**What comes next**: (1) the 428 tests below; (2) `arbace.lang`, then `jdk/forms`, by prefixes of `J2G_CORE`. That the core's
+**What comes next**: (1) the runs owed below; (2) `arbace.lang`, then `jdk/forms`, by prefixes of `J2G_CORE`. That the core's
 bodies become a build's default only when the evaluator's records hold is the brief's recommendation, not a ruling; the command
 and the run are off unless named.
 
-**With j2g's door and its store of translated classes** (DH3a, DH3b, doc/DEFINITION-HASH-SURVEY.md §14; not on main here, tried on
-dh3b-1222's code at c6a7e2626 merged in a scratch tree): a class's translation there reads the world by questions alone, and its
-result may be kept by a key of j2g's own code. The core's body is written with the door open (its reads are no question of the
-class's) and computed whole before the door closes; the store is set aside for the run, so that no entry made without the core is
-read by it and none of its own is written (CR9b-66). Without the first the run stops by name (control `emit:door`), without the
-second it takes every body from the store and writes none (control `emit:store`: the census empty). Should
-the store be loaded and `open-store`, by which it is set aside, not be there, the run stops (control `emit:store-name`). `java-emit world`
-has the check and the three controls, and skips them by name in a checkout without `arbace/j2g/store.ae`. One name had moved (`enum-ordinal`, now
-`arbace.j2g.model`'s): the emitter finds it in either.
+**With j2g's door and its store of translated classes** (DH3a, DH3b, doc/DEFINITION-HASH-SURVEY.md §14): a class's translation
+there reads the world by questions alone, and its result may be kept by a key of j2g's own code. The core's body is written with
+the door open (its reads are no question of the class's) and computed whole before the door closes; the store is set aside for the
+run, so that no entry made without the core is read by it and none of its own is written (CR9b-66). Without the first the run
+stops by name (control `emit:door`), without the second it takes every body from the store and writes none (control `emit:store`:
+the census empty). Should the store be loaded and `open-store`, by which it is set aside, not be there, the run stops (control
+`emit:store-name`). `java-emit world` has the check and the three controls, and skips them by name in a checkout without
+`arbace/j2g/store.ae`. One name had moved (`enum-ordinal`, now `arbace.j2g.model`'s): the emitter finds it in either.
 
 - **CR9b-66, the store under `J2G_CORE`.** (a) Set aside; (b) the emitter's sources, the prefixes and the controls in its key, and the
   emitter's reads questions. Recommended (a) while the run is a check: (b) when the core's bodies are a build's.
@@ -17231,18 +17231,34 @@ has the check and the three controls, and skips them by name in a checkout witho
 calls one is j2g's own, by name (`javaemit-j2g`'s `unreached`: a static method or a constructor by its declaration, a virtual one
 when no class's of its name and descriptor is reached).
 
-**Compiled and run: pending.** `bin/core-kernel java-emit compiled` builds and runs two programs: `jls`, the 8 jls programs by
-`bin/java-check --levels compiled` with `J2G_CORE=t0` (a partial run from the committed forms, never recorded, no program of it kept or
-taken by key), java-check's own judgement; `probes`, the probes but p776's (which print the evaluators' limits) in one program,
-each beside its recorded output, with `emit:late-read` in t03209 alone: a body that compiles and is wrong, whose output must differ.
-With `J2G_CORE_MARK=1` each of the core's bodies says its name on stderr when it runs. At this commit neither has run: no body of
-the core's has been compiled by Go.
+**Compiled by Go and run.** `HEAVY_MEM_GIB=14 J2G_GOMEMLIMIT=9GiB bin/heavy-lock bin/core-kernel java-emit run`, one small program:
+j2g over `jdk/forms` with the mains as its roots and no compiled namespace, the core's bodies for p725, p738, the fixtures p750 and rv9a
+to rv9f and the 8 jls programs, Go's build, then each main beside its recorded output (the JVM's; p750's by the JLS, no JVM
+asked). With `J2G_CORE_MARK=1` each of the core's bodies says its name on stderr when it runs. On
+2026-12-22, 15:28 UTC: 364 bodies written by the core (62 `<clinit>`, 86 constructors, 46 derived, 170 methods), none j2g's; 330 ran;
+the 27 mains printed what is recorded. The largest compile was seen at 11.8 GiB
+(that run had declared 12).
+Three copies of a package have a fault that compiles, and their outputs must differ: `emit:late-read` (t03209), `emit:widen` and
+`emit:new-init` (p750). Not in it, because it lacks what they need: p5k, p748 and p802 (reflection's tables of members nothing
+calls, a program's Java lines) and a10fi and a10var (`arbace.core`).
 
-**Owed (built or whole runs):**
-1. The other converted tests of jdk26u (428 in all): `J2G_CORE=t0 bin/java-check --levels compiled --list FILE` with a `JAVA_CHECK_WORK` of its own, each test's
-   verdict as j2g's; and the 8 and the probes again on compiled namespaces of the checkout's own runtime.
-2. The same with `J2G_CORE=arbace.lang.`, then `all`; then `suite-aot-essential` and `bin/arbace-go --fixpoint` with it.
-3. `bin/core-kernel java-emit judge` over all 428 converted tests in one run.
+**What only Go had found.** Its type checker over the printed program: 61 locals nothing reads, which Go refuses (now `(set! _ S)`, as j2g
+has it), and 25 members taken of a value whose Go type is wider than the member's class, a record's `equals` of its argument and a
+sealed interface's arm past the test (now converted). The judge's normal form has neither, so the judge looks for both in the
+forms themselves and fails the body (controls `emit:unread`, `emit:wide-member`); a wider type it knows only of a local or a
+parameter, not of an expression.
+
+**Owed (whole runs), at the final head, 23 GiB each,** `JAVA_CHECK_EXE` and `JAVA_CHECK_AOT` a build of the checkout's own runtime:
+1. `HEAVY_MEM_GIB=23 bin/heavy-lock bin/core-kernel java-emit compiled jls`: the 8 jls programs by `bin/java-check --levels compiled`
+   with `J2G_CORE=t0` (a partial run from the committed forms, never recorded, no program of it kept or taken by key), java-check's own
+   judgement. Expected: `ok   compiled jls: 8 programs pass`, no body j2g's own.
+2. `HEAVY_MEM_GIB=23 bin/heavy-lock bin/core-kernel java-emit compiled probes`: the probes but p776's (which print the evaluators'
+   limits) in one program with the compiled namespaces, p5k, p748, p802, a10fi and a10var among them. Expected: `ok` for each main, for
+   t03208 with the core's record methods and for `emit:late-read`. A difference is likeliest in p802's Java lines.
+3. The other converted tests of jdk26u (428 in all): `J2G_CORE=t0 bin/java-check --levels compiled --list FILE` with a `JAVA_CHECK_WORK` of its
+   own, each test's verdict as j2g's.
+4. The same with `J2G_CORE=arbace.lang.`, then `all`; then `suite-aot-essential` and `bin/arbace-go --fixpoint` with it.
+5. `bin/core-kernel java-emit judge` over all 428 converted tests in one run.
 
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
