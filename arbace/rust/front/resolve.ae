@@ -252,8 +252,17 @@
   (or (when *edition-2015* (module-get {:mod *root*} ns nm))
       (when (= ns :type) (get @*extern* nm))))
 
-(defn- glob-get [mres ns nm seen]
-  (some (fn [g] (module-get g ns nm seen)) @(:globs (:mod mres))))
+(declare importable? narrower)
+
+(defn- glob-get
+  "NM by the globs of a module: only what the module may see of each, and no wider than the glob's own visibility (a library's file
+  alone: as it is, its names' visibility not asked)"
+  [mres ns nm seen]
+  (some (fn [g]
+          (when-let [r (module-get g ns nm seen)]
+            (cond *crate-path* r
+                  (importable? (:mod mres) r) (assoc r :only (narrower (:glob-only g) (:only r))))))
+        @(:globs (:mod mres))))
 
 (defn module-get
   "A name in a module's namespace (a local module's items, then its globs; an extern module's children)"
@@ -516,13 +525,14 @@
       Enum
       (let [[_ ident _ edef] k nm (id-name ident) s (ident-span-at sp ident)
             em (new-module m "Enum")
+            only (restricted-to m (fv item :vis))   ; the variants' too
             r {:t :local-def :kind "Enum" :span s :mod em}]
         (doseq [v (fv edef :variants)]
           (let [vs (ident-span-at (fv v :span) (fv v :ident))]
-            (define-item! em :type (fv v :ident) (fv v :span) {:t :local-def :kind "Variant" :span vs})
+            (define-item! em :type (fv v :ident) (fv v :span) {:t :local-def :kind "Variant" :span vs :only only})
             (when-let [ck (ctor-kind (fv v :data))]
-              (define-item! em :value (fv v :ident) (fv v :span) {:t :local-def :kind (str "Ctor(Variant, " ck ")") :span vs}))))
-        (define-item! m :type ident sp (assoc r :only (restricted-to m (fv item :vis)))))
+              (define-item! em :value (fv v :ident) (fv v :span) {:t :local-def :kind (str "Ctor(Variant, " ck ")") :span vs :only only}))))
+        (define-item! m :type ident sp (assoc r :only only)))
       Trait
       (let [t (second k) s (ident-span-at sp (fv t :ident))
             tm (new-module m :assoc)]
@@ -555,7 +565,8 @@
                       ;; and globs shadow it (miniz_oxide's inflate/core.rs: `use super::*;` brings the module `core`, and
                       ;; `core::State` is inflate::core's State, rustc's resolution); gated on the backtrace crates by 572,
                       ;; ungated by queue 581 (572-1 (a))
-                      (when-not (and (nil? sp) *crate-path* (str/includes? *crate-path* "::"))
+                      ;; rust-dup-1222: from 2018 on a crate's root does not have it either: `mod std` there is the root's `std`
+                      (when-not (and (nil? sp) (if *crate-path* (str/includes? *crate-path* "::") (not *edition-2015*)))
                         (define! m :type nm (assoc r :only (restricted-to m (fv item :vis)))))))
       ;; RF13b: a foreign block's types (`extern { type VTable; }`), ForeignTy in the type namespace (rustc's
       ;; build_reduced_graph_for_foreign_item); its functions and statics are not defined yet
@@ -632,7 +643,8 @@
   "The nearest module that is not a block's (self:: in a block names the enclosing module)"
   [m]
   (if (and (= "Block" (:kind m)) (:parent m)) (recur (:parent m)) m))
-(defn- parent-module [m] (let [n (normal-module m)] (or (:parent n) n)))
+(defn- parent-module "The module `super` names in M: around a module of a block, the block's" [m]
+  (let [n (normal-module m)] (if-let [p (:parent n)] (normal-module p) n)))
 
 (defn- parent-path [^String p] (subs p 0 (max 0 (.lastIndexOf p "::"))))
 
@@ -724,7 +736,7 @@
           [l c l (+ (long end) 2)]
           :else [l c (nth sp 2) end])))))
 
-(declare walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use resolve-imports-of declare-imports!)
+(declare walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use resolve-imports-of declare-imports! all-modules)
 
 (defn- walk-seg-args [path]
   (doseq [s (segs path)]
@@ -988,8 +1000,9 @@
                     Item (do (walk-item (second k)) (go (rest ss)))
                     (do (walk k) (go (rest ss)))))))]
       (if m
-        (do (resolve-imports-of m)
-            (declare-imports! m)
+        ;; (its modules' imports with its own, as the crate's)
+        (do (dotimes [_ (if (next (all-modules m)) 3 1)] (doseq [mm (all-modules m)] (resolve-imports-of mm)))
+            (doseq [mm (all-modules m)] (declare-imports! mm))
             (with-rib {:module m} (go stmts)))
         (go stmts)))))
 
@@ -1164,13 +1177,14 @@
 
 (defn- own-name
   "A `use` path of one segment. In 2015 NM of the crate's root, by F over a module, or a crate's. From 2018 on (uniform paths) NM
-  in the blocks and the module around M, then the extern prelude, then std's"
+  in the blocks and the module around M, then the extern prelude, std's and the builtin types"
   [f m ns nm]
   (if *edition-2015*
     (or (f *root*) (root-get ns nm))
     (or (some f (concat (take-while #(= "Block" (:kind %)) (chain m)) [(normal-module m)]))
         (when (= ns :type) (get @*extern* nm))
-        (when-let [p @*prelude*] (module-get p ns nm)))))
+        (when-let [p @*prelude*] (module-get p ns nm))
+        (when (and (= ns :type) (contains? prims nm)) {:t :prim :name nm}))))
 
 (defn- import-leaf [m imp]
   (let [p (:path imp) n (count p)

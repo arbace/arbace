@@ -4420,7 +4420,11 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   macro's or a derive's text says nothing; where a `macro` item's body calls or defines a macro, every macro's name of the crate
   is taken as hygienic.
   **The edition** (review R1): a `use` path of edition 2015 starts at the crate's root, one of 2018 on in its own scope (`own-name`,
-  `root-get`); the resolver takes the edition from its caller, else from the prelude the crate's injected `use` names. The program is refused in build-check's with-program, before
+  `root-get`); the resolver takes the edition from its caller, else from the prelude the crate's injected `use` names.
+  **A path's names** (the review's older faults): a glob brings only what its module may see, no wider than the glob; the injected
+  `extern crate std` is no item of the root from 2018 on, so `mod std` there is the root's; `use u8 as byte` names the builtin type;
+  `super` in a module of a block is the module around the block, and such a module's imports are resolved. A library's file
+  alone (*crate-path*) keeps the older reading of globs, its names' visibility not asked. The program is refused in build-check's with-program, before
   lowering: `E0428: the name `f` is defined multiple times --> FILE:L:C (the value namespace of this module; first at L:C)`,
   `(and N more)`; c2r's judges give it the verdict `refused`. **The judge:** `bin/rust-front dup-check`, test/rust/front/dup/*.rs
   against their `//~ CODE` annotations, legal.rs accepted, programs-accepted.rs (small programs, a crate each from a `//# NAME`
