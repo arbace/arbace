@@ -12069,6 +12069,8 @@ wall time) and `bin/core-kernel go --run --record` when it is next recorded; the
   on a fake executable each judged as the merged runs and the channels apart judged it, an equal one-stream row in two runs;
   the mutants "never merged" (a row interleaving the two streams otherwise judged equal) and "always merged" (four runs)
   both caught.
+  Review R1 (2026-12-22): a fifth fixture, half (oi's or goi's side alone writes both streams), makes the merged runs too; the
+  mutant reading the evaluator's side alone (its merged stream stdout then stderr, judged different merged in two runs) caught.
 
 **DECISION CR11-O27: the record's fallbacks** (the coordinator's shape for every crop's run record, 2026-12-18).
 - (a) **`:fallbacks {"ROW-ID" {"CLASS" N ...} ...}`, a row only when it left a unit to oi; totals and per-class sums derived,

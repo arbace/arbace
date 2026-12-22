@@ -24,7 +24,8 @@
 #   ocaml-lib-key (queue 794c) ocaml-run's ocaml_lib_key: another tool host or a unit renamed moves the library cache's key;
 #                (after-tag item 1) the key is the lowering's loaded closure's (ns-closure): a file in it moves it, one outside not
 #   streams      (after-tag item 2) ocaml-run's ocaml_pair and go-run's go_pair: each row run apart first, merged once more only
-#                when a side wrote to both streams; every fixture judged as the merged runs and the channels apart judged it before
+#                when a side wrote to both streams; every fixture judged as the merged runs and the channels apart judged it before;
+#                (review R1) one side alone writing both streams makes the merged runs too
 #   run-record   (queue 754) run-record's writer and check, python --run's and haskell --run's records: a slice's block written,
 #                another slice's kept and a slice written again in place; a row recorded equal in any block now refused, timeout
 #                or lost fails, a row of no block passes; py_record and hs_record normalize their rows (a refused row's class:
@@ -486,7 +487,9 @@ case_ocaml_lib_key() {
 # with ocaml_channels' or go_channels' runs apart after an equal one), here beside it on a fake executable that counts its runs:
 # out (stdout alone on both sides: equal, one run a side), both (stdout and stderr on both, alike: equal, merged once more),
 # swap (one line, stdout on oi's side and stderr on the evaluator's: equal merged, different apart), order (stdout and stderr
-# alike apart, interleaved otherwise: different merged, which only the merged runs show)
+# alike apart, interleaved otherwise: different merged, which only the merged runs show), half (review R1: oi's or goi's side alone
+# writes both streams, out1, err1 to stderr, out2, the evaluator's the three lines to stdout: merged once more, different apart;
+# a condition reading the evaluator's side alone takes stdout then stderr for oi's merged stream, different merged in 2 runs)
 case_streams() {
   local d=$T/streams crop k exe got want nr no
   mkdir -p "$d"
@@ -502,6 +505,7 @@ case $FAKE_KIND:$side in
   both:*) echo out1; echo err1 >&2; echo out2 ;;
   swap:core) echo one >&2 ;; swap:ref) echo one ;;
   order:core) echo err1 >&2; echo out1 ;; order:ref) echo out1; echo err1 >&2 ;;
+  half:core) echo out1; echo err1; echo out2 ;; half:ref) echo out1; echo err1 >&2; echo out2 ;;
 esac
 exit 0
 FAKE
@@ -511,7 +515,7 @@ FAKE
               [ "$(if [ "$6" = oi ]; then ocaml_apart_diff "$1" "$4" "$5"; else go_apart_diff "$1" "$4" "$5"; fi)" = same ] && echo equal || echo different-apart
             else echo different-merged; fi; }
   for crop in ocaml go; do
-    for k in out both swap order; do
+    for k in out both swap order half; do
       local n=$d/$crop-$k o=$d/$crop-$k-old cs os csa osa cb ob m r
       mkdir -p "$n" "$o"; : > "$n/count"; : > "$o/count"
       if [ $crop = ocaml ]; then
