@@ -675,8 +675,23 @@ frame, label codes, the conversions' nodes, ci's order) are the lowering's. The 
 - **Values** follow §10.3's first rule: a value is used once, in the block that defines it, by the operation that consumes
   its form, and an operation's operands are the values last pending in its block. **The order is the form's (Q2, taken)**:
   operands left to right as the form writes them, a callee before its arguments. C leaves the order of most operands
-  unspecified (6.5p3). The definitions do not yet mark C's sequenced operations (`scf.and`, `scf.or`, `scf.select`, `scf.comma`, a call's
-  sequence point); the lowering takes ci's order (CS31 (a): a call's arguments right to left), as the builder does.
+  unspecified (6.5p3). The definitions mark C's sequenced operations with `:sequenced` (cstruct-seq-1222): `:regions` on
+  `scf.and`, `scf.or`, `scf.if`, `scf.elvis` and `scf.comma` (the operand, a sequence point, then the regions in order, each
+  only as the form says); `:call` on `core.call`, `core.call-indirect` and `core.builtin` (callee and arguments unsequenced
+  among themselves, a sequence point, the call). No mark: the operands unsequenced, the form's order recorded only. The lowering
+  takes ci's order (CS31 (a): a call's arguments right to left), as the builder does. Who reads the marks: the table's check
+  (`sequenced-problems`: every operation raised from a sequenced form carries its mark) and the judge's sixth step (§11.5).
+  - **The operators are marked, the statements are not** (the user, 2026-12-22, review F3). A statement's regions run in the
+    order its definition says, and a full expression ends where its region ends, so a statement needs no mark: `scf.switch`,
+    `scf.for`'s clauses and `place.local`'s VLA bound carry none. `scf.if` carries the mark only because it shares the
+    operation with `?:`; its statement form is held by its definition's order as the others are.
+  - **The one place where a call is not an operation** (review F1). An array type's size inside a type name is evaluated
+    (C17 6.5.3.4p2, 6.7.6.2p5: `sizeof(int[f(1)])`, `alignof` and `offsetof` over a VLA type, a cast to a VLA type), yet the
+    raise keeps the type name whole in a leaf's data (`core.query`'s `:c.form`, `num.conv`'s `:c.data`), so a call, an
+    assignment or an increment there makes no operation and carries no mark. `arbace.kernel.cstruct/evaluated-leaves` lists a
+    unit's leaves whose data hold one, with their paths; the judge counts them per unit (the census's `:evaluated-leaves`,
+    `cstruct-musl`'s and `cstruct`'s reports a line `evaluated leaves ID: N` each), and a reader of a unit's calls (cfacts)
+    asks it. `cstruct-sample`'s row `cstruct-seq.c` requires its two (lines 24 and 30) and none in `c-sample.c`.
 - **Places (Q4, taken).** A declared object's place is the value its declaration defines (`place.local`, `place.param`). It
   is the one exception to single use: every reference in its scope uses it, through `place.ref`, which makes a single-use
   place of it. A file-scope object or function is named by its symbol, `(sym TU NAME)`, `TU` its translation unit's
@@ -746,7 +761,7 @@ c2r. Any other callee is an operand of `core.call-indirect`.
     and `cf.label`, `cf.br`, `scf.case` and `scf.default` take label codes.
   - The implicit conversions become ci's conversion nodes or nothing, when the class does not change.
 - **§10.3's rules are kept.** Values are block-local and used once (except a declaration's place, §11.2). The order becomes
-  ci's in the lowering. A loop is never removed. Labels stand mid-region.
+  ci's in the lowering; what holds C's sequence points before it, step by step, is §11.5's table. A loop is never removed. Labels stand mid-region.
 - **The lowering (Q5, taken)** rebuilds, from the unit alone, the C forms ci's check would check (the reader's, with ci's two
   rewrites, `build/lower-asms` and `run/patch-fmt-fp`, which the unit holds) and the checker's results (identity included:
   the declarators' entries, the tags' records). It then runs the builder (`build/unit-fragment`, `build/link-text`). The
@@ -768,6 +783,29 @@ For a program, in order:
    says, after the explicit conversions: an arithmetic operation's operands and result one type, a store's value the
    place's unqualified type, a call's arguments the callee's parameter types or promoted. The checker's types end every
    chain.
+6. **C's sequence points** (Q2 (a)): an operation marked `:sequenced :regions` has its definition's operands alone, what C
+   evaluates before the sequence point, and its regions; one marked `:call` has no region (`sequence-problems`, after 5).
+   Step 6 is the one that holds a marked operation's regions as regions: a raise that makes a region's value an operand, its
+   operations before the operation, reads back, prints back and lowers to the same node program, its ids its own. Its
+   controls, both refused by `sequence:`: `seq-hoisted` (a `&&` or `||` whose second operand is hoisted before it in the
+   unit's text, on `c-sample.c`; with step 6 off the ids still refuse it, the text having lost a block) and `comma-hoist` (a
+   control of the raise, `raise-controls`: the comma's first operand raised before it as an operand, on `cstruct-seq.c`),
+   which passes every other step with step 6 off (`*seq-step*`), as `cstruct-sample`'s row `cstruct-seq.c` requires. Its row
+   `sequence marks` checks the table, and its control removes `scf.and`'s mark.
+
+What each step refuses of a sequenced operation changed (the review of cstruct-seq-1222, its ten mutants over `cstruct-seq.c`):
+
+| mutant | refused by |
+|---|---|
+| a region hoisted as an operand (`comma-hoist`, `?:`'s then-region, `seq-hoisted`) | step 6 (`sequence:`) alone; in the text, the ids too |
+| a region's operations hoisted, its `scf.yield` left (`&&`, `\|\|`, GNU's `?:`) | step 3 (print back) |
+| an operation moved across a call, a call's two arguments' operations swapped | the ids (creation order) |
+| a call given a region | step 2 (read back) |
+| an operation moved into a `&&`'s region; `({...})`'s operations hoisted | no mutant (the probe's; the latter's forms are the same) |
+
+The flat dialect carries no marks (the user, 2026-12-22, review F2): a flat unit's order is explicit, its operations a
+sequence in their blocks, so its passes are held elsewhere, by `passes-sample`'s mutants run on the evaluator (§34.6;
+`test/core/flat.edn`, read by `arbace.kernel.c/defs`). The mark is needed only where the order is a tree's.
 
 The ids follow creation order (`k/assign-ids` over the stripped forms gives the same forms), and the unit read back holds as
 a later version of the raised one (`k/succession-problems`). The census counts operations by family where they stand (§7),
@@ -882,7 +920,8 @@ options stay below as they were put.
   - an assignment's, an initializer's and a return's value, to the place's, the object's and the function's type;
   - a call's arguments, to the prototype's parameter types, or by the default argument promotions.
   A condition's comparison with zero is not raised yet. A fold's inner steps take their types from `chk/usual` and
-  `chk/promote`, since the checker types only the whole form. C's sequenced operations are not marked yet (Q2).
+  `chk/promote`, since the checker types only the whole form. C's sequenced operations are marked (Q2, §11.2's values;
+  cstruct-seq-1222).
 - **The lowering to the flat dialect (slice 3).** The lowered units go on two ways.
   - Without musl (the sample, built as `CI_NO_MUSL=1 bin/ci nodes` built `c-sample.nodes`): the node program is the
     committed `c-sample.nodes` byte for byte, and CR2's raising of it (`arbace.kernel.c/raise`) is the committed
@@ -1165,6 +1204,115 @@ cf2g's byte for byte expected. ESTIMATED from the eight: about 10-13 thread-s a 
 about 32,000-39,000 thread-s: **about 2 to 2.7 h on 4 threads (CORE_KERNEL_THREADS=4, GOMEMLIMIT=4GiB), peak about 4.5 GiB**; the units' step is `flat`'s, so a run beside `flat` could reuse its nodes (FL10). A
 program whose forms differ is a fault of the compiler or of a body, fixed or classified; an unexpected refusal
 (`flatc-unit`, `flatc-node`) the same.
+
+### 12.10 The C crop's AOT from the unit: the flat route (2026-12-22, branch c-flat-aot-1222)
+
+FL11 (a)'s second half: "then the C crop's AOT compiles from the unit". The route is built beside cf2g and switched; cf2g stays the
+default. The corpus record FL11 waits for was made once, on 2026-12-16, before atomics, `volatile` and the later `_Complex`: 2,279 of 2,280
+programs cf2g's byte for byte, one error of loading (a race on a namespace, worked around since: `flatc/compare-list`'s comment), whole programs with
+musl's code in them; it is in that night's notes, not in `test/`.
+
+**The switch**: `bin/ci aot --route flat NODES OUT`, `bin/ci check --aot --route flat ...`, `bin/ci aot-lib build --route flat`, or
+`CI_AOT_ROUTE=flat`; `--route cf2g` names the default. An unknown route is refused.
+
+**The way of a program**: read, checked, built and linked as before; each code and init command of its own raised into the flat dialect
+(`arbace.kernel.c`), no pass run, compiled (`arbace.kernel.flatc/compile-functions`); the package around them cf2g's. Nothing of the
+package is copied: cf2g's `translate` already takes functions that another package compiled (`pre`'s `:items`, a library's), so
+the route (`arbace.kernel.flataot`) gives it every function as one of those. What comes back is the layout alone: the data text, the
+loader's calls, the initializers' order, `Main`, the libraries' `Bind`. The compiled functions are put where cf2g's stand. crt's entry,
+the statics, functions called by address, signal handlers, threads and the libc's forms are the runtime's and the layout's, so the
+route has nothing of its own for them.
+
+**A library's units** (musl's 1,330) go the same way: a unit's fragment names its functions and statics by placeholders (`?fL`,
+`?sL`), which the raising carries as the attributes `:fn` and `:static` and the compiler reads through the unit's tables R and S; the
+package around them is cf2g's `translate-unit` over the fragment with its items taken out.
+
+**The keys.** cf2g's sources are in the key of a library's Go, and every file of `arbace/c/` in the key of the fragments, so none is
+changed and the new namespace is the kernel's; `bin/lib/ci/` is in the javac tool's key, so `check-aot` is unchanged too and runs on a host
+that sends cf2g's verbs to the route (`bin/lib/crops/ci-route.bash`). So with the switch off no key of a product moves: a library's, a
+runtime's, the javac tool's, an executable's. The gate's step keys do move, as with any change to `bin/ci`, `bin/core-kernel` and
+`arbace/kernel/` (the review of 2026-12-22 counted 69 of 79 essential steps). A library's directory under the route is `flat_musl_KEY`, its
+key holding the route and the digests of `route-sources`. `bin/gate` drops `CI_AOT_ROUTE` and the other switches of ci and of
+core-kernel that change what is compiled or judged, so that no pass of one is stored at a key that does not say it.
+
+**The count, and whose runs they are.** The Go is cf2g's by design, so its text cannot say which compiler wrote it. The compiler counts
+what it made (`flatc/*made*`), and the route holds that against the functions and initializers of the program's own commands: `bin/ci
+aot` prints `flat route: 580 of 580 functions and 54 of 54 initializers ...` (threads.c) and refuses another number; a library unit's manifest holds its count, checked when it
+is read; `check --aot` writes each program's into `CORPUS/flat.tsv` as it compiles it, beside `nodes.tsv` and before it, and the judge
+fails a program with no line there, or with unequal numbers, before it judges anything. The same file says that the runs are the
+flat route's: it is made with them and goes with them, so no mark can outlive or precede what it marks. `--resume` and `--judge` by the
+other route are refused by name; `--record` is cf2g's alone.
+
+**What the route refuses that cf2g compiles: nothing found.** `bin/core-kernel flat-aot` compiles a program by both and compares the
+forms with their tags, no Go built, musl prebuilt by the route (so a program costs its own code, not musl's):
+
+| run | same forms | differ, or by one route alone | time, peak |
+|---|---|---|---|
+| 159 programs: one in 16 of the recorded passes, and every one named for atomics, `volatile` or nested functions | 159 | 0 | 181 s, 4 threads, 2.4 GB |
+| `--musl`: each of musl's units, its manifest too | 1,330 of 1,330 | 0 | 341 s, 4 threads, 4.3 GB |
+| two whole node programs of `go/arbace/clib`, bzip2 and sqlite, musl in them (by hand, `compare-program`) | 2 (1.2 and 19.4 million characters of forms) | 0 | cf2g 3 and 42 s, the route 9 and 156 s; 5.5 GB |
+| 13 LLVM IR modules of llvmi's corpora (`--crop llvm`; one in 40 of the recorded passes, the one that needs the C++ runtime left out) | 13 | 0 | 159 s, 2 threads, 2.6 GB |
+
+Forms that are the same without every function made by the compiler are the verdict `fallback`, a failure.
+A refusal, if one comes, is cf2g's kind (`aot-*`; `aot-raise`: a node the raising does not take), and the judge's as cf2g's are.
+
+**The sample** (`bin/core-kernel flat-aot-sample`, 417 s with musl's forms read, on a busy host, 2.0 GB): twelve programs of
+`test/core/kernel/flat-aot-sample.list` (setjmp and longjmp; structures through `va_arg`; long double; `_Complex`; a structure returned; a
+signal; threads; atomics; a function pointer; variable length arrays; bit-fields; a switch), each cf2g's forms byte for byte, built and
+run by the route: 12 pass by `check --aot`'s own judge. `test/rust/ci/threads.c` (thread-locals) through `bin/ci aot`: 921,436 bytes of Go,
+cf2g's. Since the text is one, so is the program: the runs are both routes'. Controls, each caught: the body of `adds` made a
+subtraction (other forms); cf2g's `translate` put in the route's place (a copy of the namespace with one line more), its text the same, which
+`check --aot --route flat` and `bin/ci aot --route flat` each fail by the count, `0 of N functions`; `kernel/flat.ae` changed with the
+route's sources left out of a library's key (the directory stays, where the key as it is moves); the route's runs judged, and resumed, as
+cf2g's (refused); and the marks over made work directories, a run stopped before its corpus's directory was there among them.
+
+**Size and speed**: compcert's aes and fft built by each route separately, the output and status of the
+two the same.
+
+| program | executable, cf2g's route and this one's | machine code, both | run, seconds |
+|---|---|---|---|
+| compcert/aes.c | 6,128,993 and 6,138,576 bytes | 2,145,045 bytes | 1.5 to 2.0 and 1.5 to 2.4 |
+| compcert/fft.c | 6,673,363 and 6,685,039 bytes | 2,346,561 bytes | 1.2 and 1.1 to 1.2 |
+
+The files differ by the names of the libraries' packages (`flat_musl_KEY`), the runs by the host's other work.
+
+**The cost of the route on stage 0**: compiling the 159 programs' own code 107 s against cf2g's 36 (thread-seconds), since stage 0 runs
+cf2g compiled and the kernel evaluated; of a program's whole cost (reading, checking, linking, printing) it is the smaller part.
+
+Decisions, not ruled:
+
+- **FL12. Where the route lives.** (a) Outside `arbace/c/`, taking cf2g's layout through `pre` (built: no product's key moves while cf2g is the
+  default); (b) a switch inside cf2g and check-aot (plainer, and every fragment, library, javac tool and gate key moves for a route nobody
+  uses yet). Recommended: (a) until the retirement, which removes the route's code.
+- **FL13. A library's units.** (a) Compiled by the route as well (built: the whole of a program's code is then the unit's, and FL9's
+  comparison without prebuilt units is no longer needed for the AOT); (b) cf2g's units under the route's programs. Recommended: (a).
+- **FL14. The runs' mark.** (a) The route's own file among a corpus's runs, its counts (built); (b) a work directory a route (a run by one route then says
+  nothing of the other's, and both keep their disk). Recommended: (a).
+
+**The run that lands the retirement** (FL11 (a)'s corpus record, after the goal; not run). At the head that holds this section, each by
+both routes, no Go built. The retirement removes the only comparison there is, so every crop that lowers to C and compiles by cf2g is in it:
+
+| what | command, after `bin/heavy-lock` | memory (`HEAVY_MEM_GIB`), time |
+|---|---|---|
+| C's 15 run corpora, about 2,280 programs | `env CORE_KERNEL_THREADS=4 GOMEMLIMIT=4GiB bin/core-kernel flat-aot` | 6; about 45 min (measured: 159 programs in 181 s, 2.4 GB) |
+| musl's 1,330 units | `env CORE_KERNEL_THREADS=4 GOMEMLIMIT=4GiB bin/core-kernel flat-aot --musl` | 6; 341 s, 4.3 GB measured |
+| LLVM IR's 562 modules | `env LLVMI_THREADS=4 GOMEMLIMIT=4GiB bin/core-kernel flat-aot --crop llvm` | 6; about 20 min (measured: 13 modules in 159 s, 2.6 GB, 1.6 s of compiling each), the C++ runtime below first |
+| C++'s 15 programs | `env CPPI_THREADS=1 bin/core-kernel flat-aot --crop cpp` | 8; about 30 min, estimated: 4 MB of Go each, sqlite's 19.4 million characters of forms taking 198 s and 5.5 GB; the runtime's read (`bin/cppi runtime-ci`) before it where not at its key: 19 min, 6.4 GB as CPP-SURVEY.md records it |
+| Rust's std, compiler_builtins and the ports, 95 units | `env CORE_KERNEL_THREADS=2 GOMEMLIMIT=9GiB bin/core-kernel flat-aot --crop rust-std` | 12; about 70 min, estimated: cf2g's 1,663 s for 74 of them (RUST-EVAL-SURVEY.md) and the route's three to four times that, two threads; memory estimated from sqlite's; musl's units again in it |
+| Rust's 6 programs | `env RSI_THREADS=2 bin/core-kernel flat-aot --crop rust --corpus samples` | 8; about 60 min, estimated, nearly all of it the route's own compiling of the std units they link |
+
+Rust's two need `bin/rsi runtime-ci` at its key (2.4 to 5.5 hours in the night where it is not, GATE-DIET-SURVEY.md), so they follow a night that
+made it. C++'s and Rust's rows are estimates: neither runtime was built when this was written, and no program of either was compared.
+
+C's programs and Rust's take their libraries' units prebuilt, so the units have runs of their own; C++'s programs, and LLVM IR's that
+unwind, hold the C++ runtime's linked part themselves (`arbace.cpp.run` gives cf2g no prebuilt units), so theirs are compared whole. The verb
+runs the crop's own check on a host that hands its `compile-list` to the comparison (`arbace.kernel.flataot compare-crop`); a program compared
+ends as the refusal `aot-compared`, so the check builds nothing, and the check's verdict is not read, only the comparison's.
+
+To land: exit 0 of each, every program and unit `the same forms by both routes`; `refused by both` only programs whose compiled row
+(`test/c/check-aot-linux-amd64.edn` and its kin) is a refusal today; `not built` only those whose row is one. A difference, or a refusal by
+one route alone, is a fault of the raising or of the compiler, fixed before the retirement. Equal forms are equal programs, so `check --aot`
+is not run for it (FL8 (a)).
 
 ## 13. LLVM IR, C++ and Rust on the core (CR5)
 
@@ -22793,6 +22941,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.held` | a var's root read into a local, or by more than the var's name: a call of it is no call of the var |
 | `:clojure.taken` | the conversion a primitive place makes of a call's value, `(+ (f x) 1.5)`, not one the source writes, `(long (f x))` |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
+| `:clojure.proto [MEMBER DESC]` | a call the analysis found a protocol fn's: the interface's method. A var called before its protocol is defined has none |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
 
 With the facts two operations also exist, a region a method:
@@ -22968,20 +23117,23 @@ arbace.spec.gen.alpha also by forms refused before.
 Run (2026-12-22, `bin/core-kernel clojure-sample --no-twin`, corejrt.ae on stage 0): arbace.zip, arbace.xml, cr9.sample,
 cr9.unchecked, arbace.spec.gen.alpha and arbace.spec.test.alpha, every probe equal to the reference's, every control found, 0 failed.
 
+With dh1-1220's and dh2-1222's c2j (units kept by their keys): §33.9.
+
 Owed: those namespaces' `clojure-sample` where not run above, and the twin's; one namespace through j2g and Go with its upstream
 tests (§33.6); arbace.pprint's census after the next seed; the two operations in the evaluators (CLJE-2).
 
-### 33.9 A unit's code from the core in c2j's run (clj-links-1222)
+### 33.9 A unit's code from the core in c2j's run (clj-build-1222)
 
-`arbace.c2j.emit/unit-method` makes every unit: its line, its namespace's events, its proxies. For a source `*unit-code*` takes,
-the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where that answers nil. Nothing is wrapped.
+`arbace.c2j.emit/unit-method` makes every unit: its line, its base (DHS5), its namespace's events, its proxies, its temporaries'
+numbers and the logs its store reads. For a source `*unit-code*` takes, the code between them is
+`arbace.kernel.cljemit/unit-code`'s, or c2j's own where that answers nil. Nothing is wrapped.
 
 - **Lines** are relative as c2j's: the emitter's class records go through `unit-record`, its code is shifted with the method, a
   constant's entry by its kind. Two constants of a def keep a kind of their own: its metadata map (`:def`: the metadata operand of a
   `unit.global-set`) and the line of one made by code (`:line`: marked `:clojure.line`, a fact).
-- **Identity.** c2j's pools hold one entry an object, its links know a fn by its FnExpr. A unit is text and has none, so a build
-  gives the emitter a table beside the unit, from the lowering's names to the analyzer's objects
-  (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
+- **Identity.** c2j's pools hold one entry an object, its links know a fn by its FnExpr, its store a constant by the tree's object. A
+  unit is text and has none, so a build gives the emitter a table beside the unit, from the lowering's names to the analyzer's
+  objects (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
 - **Sites.** F5 and F6 as c2j's: the var, the unboxed entry's arguments and value, the longs a worker takes. A root held by a local
   is called as any value, as c2j calls it, and so is a var called by more than its name (`((do f) x)`, a one-clause `condp`'s test:
   the fact `:clojure.held`); a call's value is given unboxed only where the place converts it, not where the source does
@@ -23001,8 +23153,10 @@ the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where
 - **The packages' graph.** c2j.main's `form-refs` reads every value of a site but its var. It named the keys, `:parts` among them,
   which the sites had stopped setting: with the switch off too, a class named in an argument of a primitive's or worker's call was
   no edge of the graph, and two packages could import each other (the review's F1).
-- **The units' store** (DH2) is not used while the switch is on, and says so: its key does not name the emitter yet (clj-build-1222
-  adds it). A unit from the core is emitted at each run.
+- **The store** (doc/go/BUILD.md, DH2) holds core-made units. The unit's text says it is the core's and names the digest of the
+  emitter's sources (the closure of arbace.kernel.cljemit on `ARBACE_PATH`), which c2j's code key does not hold; without the switch
+  no key moves. The sources are those the run loaded: one edited since the run started, and the store is not used, said (bin/lib/code-stamp.bash).
+  So too when one of them does not read without its namespace: what it requires would be in no key. A unit the core refuses is never kept, so each build says it again.
 - **Refused before, compiled now**: a sorted set of the default order as a constant (made by `PersistentTreeSet/create`; its
   print-dup text, which c2j's code reads at run time, does not read back on this host, in c2j's build either); a primitive local
   whose value a `case` gives (the arms of its class, no longer boxed: arbace.repr.go.lit's `decode-rune`); a `case` whose arms all
@@ -23020,15 +23174,21 @@ the conversion of each site, the kinds of a def's constants and the base of ever
 
 `operands-swapped` and `effects-exchanged` are found at a `link` now, not at an `IFn/invoke` or a cast.
 
+`test/c2j/core-units-test.bash` (by hand, about ten minutes on a loaded host, one process) proves the store: core-made units kept and
+restored to the storeless tree, none taken for c2j's, none kept once the emitter changes, none taken whose class constant two classes
+have the name of (DH2's review; a fn held in a constant collection, its other fault, the core refuses), a var called before its
+protocol is defined emitted as c2j does and kept rightly when the protocol changes. Its mutant leaves the emitter's sources out of the key:
+every unit is kept stale, and `ARBACE_C2J_UNITS_CHECK` refuses the run.
+
 ### 33.10 The switch
 
 `ARBACE_C2J_CORE`, read by `arbace.c2j.main`: unset, empty or 0, c2j's own (the default); 1, every source of `arbace/`; else paths or
-their beginnings, separated by commas. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
+their beginnings, separated by commas; any other value fails the run. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
 units are read, so none of its own is compiled in; not there, the run fails and says so.
 
 - The run says how many units came from the core and names each left to c2j. One that is not in `test/core/c2j-core.edn`
   (`ARBACE_C2J_CORE_KNOWN` another file) with the same refusal's class fails it; one listed and no longer refused is said.
-- The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch and the kernel's sources when it is
+- The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch, the kernel's sources and the list of known units when it is
   on (`arbace_core_key`, bin/lib/version.bash), so a tree made from the core is never taken for the default one. Off, no key moves.
 
 ### 33.11 Decisions of the build (CLJE-10 to CLJE-15), not ruled: what is built carries the recommended option
@@ -23041,7 +23201,8 @@ base, events and temporaries. (b) c2j's vars wrapped from outside, as first buil
 (b) identities written in the unit: they mean nothing to another reader; (c) by value: two equal constants become one, and a fn's
 class is found by no caller. *Recommended: (a).*
 
-**DECISION CLJE-12** is the units' store's (clj-build-1222).
+**DECISION CLJE-12: the emitter in a unit's key.** (a) **The digest of its sources in the unit's text, for core-made units alone**:
+c2j's keys stay. (b) In the code key: every unit emitted again when the emitter changes, c2j's too. *Recommended: (a).*
 
 **DECISION CLJE-13: a unit left to c2j.** (a) **Fails the run unless listed by source, name and the refusal's class**; (b) a number that
 may not grow: one unit gained hides another lost. *Recommended: (a).*
@@ -24979,3 +25140,152 @@ small on stubs:
   directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
   (F3). test/gate/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
   test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
+
+## 38. Provenance across the stages (core-prov-1222)
+
+A new section number, §38; main renumbers it if another branch takes it. CRS13 (b) (doc/CORE-SURVEY.md, the user's D1) asks that a
+passed unit name what it replaced, back to the crop's form. Within one unit `:from` did that (§6). Two things were missing: nothing
+kept the sequence of versions that `:from` chains over, and no id or place crossed from the structured dialect (§11) to the flat
+one (§10), nor from a flat unit to its native code. This section gives three side tables, each beside the file it is of. Each is
+written only when asked for, and each names by its key (the SHA-256 of the text) the unit it is of, so a table beside another unit is
+refused; IMAGE.pc names the image or executable too (§38.3). With the tables or without, the node program, the unit's text, the passed unit's text, the image and the executable are
+the same bytes (§38.5 compares them), so no key, store or record sees them. arbace.kernel.prov writes and reads them; bin/lib/core/prov drives it.
+
+### 38.1 The log of a run: UNIT.log
+
+`bin/core-kernel passes run ... --log`, `run-list ... --log`, and `flat` and `native` `--passes LIST --pass-log`.
+
+```
+(log 1)
+(unit KEY SHA NEXT)                             ; a version with a text: SHA the text's
+(pass N "fold/1" BEFORE AFTER NEXT {:from [[NEW OLD ...] ...] :copy [[NEW OLD ...] ...] :made [[A B] ...] :gone [[A B] ...]})
+...
+(unit KEY SHA NEXT)                             ; the passed unit
+```
+
+- **A record a pass**: its name and version, the version's key before it and after, the unit's `:next-id` after it. A version between
+  two passes of one step is never written, so its key is a derivation's: the SHA-256 of the key before and the pass's name and version.
+- **:from** the operations it gave with those of the version before that each replaced, the one it stands for first (the root of the
+  replacement; the rest are its operands' and regions'). The unit's own `:from` stays the whole step's, as without a log: ascending and against the step's
+  input. **:copy** an inlined operation and the callee's that it is a copy of: the callee's is not superseded, so §6 has no `:from` for it.
+- **:made** the operations a pass made from nothing. Only a constant, a slot given a value, a wrap or truth of a value, a scope and a
+  sequence may be (`from-nothing`, passes.ae). Any other operation with neither a `:from` nor a source is **refused**, so a pass that
+  drops one cannot write a log. **:gone** the ids live before the pass and not after, that nothing replaced.
+- The scopes and yields that writing a unit adds are a last record, `write/1`.
+- A unit passed again keeps its log: UNIT.log is read, held to the unit, and the new records follow the old.
+- The reader holds each record to the one before (number, key, ids below `:next-id`), so a version missing or moved is refused.
+
+### 38.2 From the structured dialect, or C's form, to the flat one: UNIT.from
+
+What C's builder kept, read before building (the brief asked): nothing itself, but every form it is given carries `:line`, symbols included, and
+only literals (which hold no metadata) and the forms of headers have none. So the whole is one mechanism, not a table of the operations made one for one:
+
+- A checked unit with `:origin` (a function of a form) makes the builder put the origin on each node a form gives, as metadata, which no
+  text prints. A node keeps the innermost form's. The link and its caches pass text, so a command's origins become a table over
+  its lists in the text's order (`origins-of`), and are put back on the lists of the linked text (`attach-origins`), which refuses a table that is not
+  the command's length. The raising gives each operation its node's (`arbace.kernel.c/*from*`).
+- By way of the structured dialect the lowering rebuilds C's forms from the operations (§11) and keeps which operation gave which form
+  (`arbace.kernel.cstruct/*form-ids*`): the same table then holds the structured operation's id beside the line.
+
+```
+(from 2 KEY [["FILE" SHA] ...])                 ; SHA the source's, so that its text is shown only while it is that text
+("FUNCTION" ID-OF-ITS-CORE.CODE FILE [[FIRST COUNT KIND LINE SID] ...])
+```
+
+Every operation has an origin or a class, never a guessed one:
+
+| KIND | what | ops | c-sample | pass-sample |
+|---|---|---|---|---|
+| `:form` | of a form; LINE nil when the form has none (a header's, or a `do` the reader made) | 1682 | 217 | 846 |
+| `:within` | of a literal, or a `for`'s name, which have no position of their own: the nearest form's around it | 259 | 28 | 175 |
+| `:function` | of the definition itself: the entry, main's implicit return, a static's initializing | 84 | 19 | 29 |
+| `:yield` | a region's end, for which ci has no node | 110 | 23 | 57 |
+| none | a function built with none kept: a library's (musl's come from a cache of text) | 0 | 0 | 0 |
+
+Limits: LINE is the line where the form **begins**. gcc's line is often the operator's, so the two differ in an expression over
+several lines: a division written `return k` / newline / `/ b` is at `return k`'s line here and at `/ b`'s in gcc's table. LINE is the file's own, not the one a `#line`
+gives; a macro's forms have the line of its use; a header's form has none, and is never said to be within the program's.
+
+### 38.3 From the flat dialect to the code's addresses: IMAGE.pc
+
+`arbace.kernel.native emit ... --pc` and `bin/core-kernel native-exe build ... --pc`, both ISAs:
+
+```
+(pc 2 KEY "amd64" IMAGE-KEY)                    ; IMAGE-KEY the SHA-256 of the image or executable it was made with
+(FN "NAME" SIZE BASE [[OFFSET ID] ...])         ; BASE its address in an executable, nil in an image
+(nil "rt.wdiv" SIZE BASE [] WAY)                ; an executable's routines of Arbace's own
+```
+
+- An address is of the innermost operation whose code it is in; ID 0 is no operation's (the entry, the last return, the ISA's routines after the body).
+- Each instruction of the emission's list carries its operation as metadata. Nothing is added to the list, so the peepholes that look at the last instruction, the cold
+  code moved after the body and the counts see what they see without `--pc`. (Labels were tried first: a peephole of the allocator's looks at the last
+  item, a label hid it, and `--regs loop --pc` gave other code.) An instruction that carries none is refused by name.
+- A table is held to its image: beside another, or an older build's, it is refused. A build without `--pc` removes the table that an earlier one left.
+- WAY says how the call of a routine is found from an address in it, amd64's alone. `[:stack [[OFFSET DEPTH] ...]]`: it is called on the machine's stack and has pushed DEPTH bytes from OFFSET on.
+  `[:record UPTO]`: a native, whose call's record is below the slots RSI is at, up to the first instruction that may change RSI. nil: not found.
+
+### 38.4 The way back: `bin/core-kernel where`
+
+```
+$ bin/core-kernel where pass-sample.passed.core --image pass-sample.passed.core.exe --core core
+quot+84:
+operation 1327: num.int in quot
+  from structured operation 239, test/core/kernel/pass-sample.c:27   static int quot(int a, int b) { return a / b; }
+$ bin/core-kernel where ops.passed.core 2694
+operation 2694: core.const in floats
+  pass 8, fold/1: replaced 1034 (and 2643 2644)
+  from structured operation 1861, test/core/exe/ops.c:105   x = 1; y = 3; ...
+```
+
+WHAT is an operation's id or, with `--image FILE`, `FUNCTION+OFFSET` or an address. `--core FILE` reads where an amd64 executable
+stopped:
+
+- in a function's code: that address's operation;
+- in a routine of Arbace's own (`__builtin_trap`, a copy's `rt.memmove`, a division of more than 128 bits' `rt.wdiv`): the operation that called it, by the routine's WAY. When the WAY is nil, or
+  the caller is another routine, it is refused, naming the routine;
+- where there is no code (a call through NULL): refused. The executable jumps there, and nothing says where from.
+
+The core file is held to the executable: what it has of the memory that the file fills and nothing writes must be the file's bytes. By Linux's default that is the page of the headers
+alone, so two executables whose parts all have the same sizes would pass, and `where` says so; with bit 4 of `/proc/PID/coredump_filter` set the core has the code, and all of it is compared.
+The source's line is shown only while the file is the one the unit was built from. A managed unit's operation answers by its `:loc`,
+its own or the nearest around it: Python's and JavaScript's units have them, and OCaml's have its debug events. Scheme's and Haskell's units keep no place, so the answer is "no origin kept".
+
+### 38.5 The judge: `bin/core-kernel prov sample`
+
+Four programs, built by way of the structured dialect, passed with a log and compiled into executables: test/core/exe/ops.c, test/core/kernel/c-sample.c,
+pass-sample.c, and prov-sample.c, its own. test/core/kernel/prov-lines.edn holds gcc 15.2.0's line table (`-g -O0`) and addr2line's answer for each
+fault's pc, recorded by hand (`prov record`, the oracle tier's pin). 86 rows, 0 failed:
+
+- every operation has an origin or a class, before the passes and, chained over the log, after them;
+- each of the first three programs' 40 functions' lines, in the order of their first code address, are gcc's in gcc's order. Two differences are allowed, each
+  checked: gcc's last line, the closing brace; and `va_end`'s operand (c-sample's line 13), named, which has code here and none in gcc. This is so for these programs, not for
+  any: prov-sample's expressions stand over several lines and are not compared (§38.2's limit);
+- prov-sample's operations after the passes, folded, forwarded and inlined, are on the lines that prov-passed.edn has, read by eye against the source;
+- 6 faults of ops and pass-sample at gcc's line, and prov-sample's 4 at the line its comments name, with `--regs off` and `loop`, each on the very operation that stops. Three of the four
+  stop in a routine of Arbace's own; gcc's answer agrees for the three it has a line for. One is **not judged**: ops n, a call through NULL;
+- the texts of the node program and of the passed unit equal those made with nothing kept; prov-sample's images and executables equal those without `--pc`, for both ISAs, `--regs` off, block and loop.
+
+Controls, each caught: a pass that drops `:from` (`--mutate lost-from`) or a copy's source (`lost-copy`), or names the wrong one of the replaced first (`first-root`); each of the
+logs' 80 records taken out; each of 156 lines' origins off by one; the address table moved by one range (at each fault; the lines' order does not see
+it, which is why a fault asks for its operation); a log beside another unit; an old table beside a new executable, or left by a build without `--pc`; another executable's core file.
+
+Not judged: arm64 executables' faults, and images' tables beyond their bytes.
+
+### 38.6 Decisions (built as recommended, not ruled)
+
+- **CRS13-P1: where the provenance is kept.** (a) Side tables beside each file, off by default (**built**); (b) keys in the operations
+  (`:from` over all versions, an `:origin`). (b) changes every unit's text and key and grows the text: ops's table is 36 KB and its log 8 KB,
+  beside a unit of 289 KB. Recommendation: (a).
+- **CRS13-P2: a version between two passes.** (a) A derived key, the version not written (**built**); (b) every version written, 20 a run.
+  (a) cannot be checked against a text, but its chain can. Recommendation: (a).
+- **CRS13-P3: an operation a pass makes from nothing.** (a) Refused in a logged run unless its kind is on a short list (**built**); (b) counted.
+  With (b) a dropped `:from` is a count nobody reads. Recommendation: (a). An unlogged run is as before.
+- **CRS13-P4: an inlined copy.** (a) `:copy` in the log alone (**built**); (b) the copy names the callee's operation in `:from`. (b) would say
+  that the callee's operation is superseded while it is still live, which §6 refuses. Recommendation: (a).
+- **CRS13-P5: a call through a pointer to no code.** (a) Left as it is, not placed (**built**); (b) the template keeps the call's address first.
+  (b) changes the code of every indirect call. Recommendation: (a) until someone needs it.
+- **CRS13-P6: a fault inside one of Arbace's own routines.** (a) The address table says how each routine's call is found, from its own
+  instructions (**built**, amd64); (b) every routine keeps its caller at a fixed place. (b) costs an instruction or more in every copy and division.
+  Recommendation: (a).
+- **CRS13-P7: a core file with no code in it**, Linux's default. (a) Taken when its headers are the executable's, and `where` says that only they
+  were compared (**built**); (b) refused, so that every use needs coredump_filter set beforehand. Recommendation: (a).

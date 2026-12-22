@@ -23,6 +23,7 @@
                          [--ldext-nan-quiet] [--ldext-special-sign] [--ldcmp-unsup-ordered] [--ldcvt-unsup-value]
                          [--ldfix-unsup-value] [--ldtest-unsup-quiet] [--tls-step] [--bits-smear] [--bits-step]
                          [--store-cut PART] [--regs off|block|loop] [--regs-MUTANT]
+                          (--pc: IMAGE.pc beside it, the operation each address of the code is of, SPEC.md §38.3)
                           the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
                           words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
                           matcher's MCInst text, CR12-A8), the exit tables, the refusals; --without takes kinds out of the
@@ -188,7 +189,8 @@
 ;; base, 19 its function, 20 the arena's top; 21 the arena's limit (0: no native call), 22 the C stack's pointer, 23 its
 ;; lowest address, 24 the table of native entries by function; 25 the float slots of the frame Go entered (step 4); 26 the
 ;; wide registers' native area of the frame Go entered (queue 692, §16); 27 the address of crt's FFlags, 28 of crt's RoundMode
-;; (queue 737: the software formats' fast paths read the rounding direction and raise FE_INEXACT as crt's do).
+;; (queue 737: the software formats' fast paths read the rounding direction and raise FE_INEXACT as crt's do); 29-34 the spare
+;; windows (§32); 35 the depth's budget (env-depth).
 
 (def env-words 29)
 (def env-resume 15)
@@ -206,6 +208,10 @@
 (def env-fflags 27)
 (def env-round 28)
 (def env-tls 29)              ; an executable's alone (§29.1): the thread's thread-locals less their addresses in the file
+(def env-depth 35)            ; the calls a native frame may still make (cr12-depth-1222, BACKEND-PILOT.md §15): the program's
+                              ; MaxDepth less ci's t.Depth and the native frames above Go's, set by Go at each entry; a native
+                              ; call takes its evaluator step when it is 0, and counts it down; a native return counts it up.
+                              ; The in-process image's alone: an executable's context (exe.ae) has its own word 35, no MaxDepth
 (def record-words
   "A native call's record at the arena's top, below the callee's slots: the return address, the caller's slots, base,
   function and C stack pointer, its float slots (the context's word 25, queue 692) and its wide registers' native area (the
@@ -306,6 +312,10 @@
 (def ^:dynamic *dead* #{})     ; the values nothing reads
 (def ^:dynamic *steady* #{})   ; the held values that are a variable's register while it is in one (regs/steady)
 (def ^:dynamic *held* nil)     ; the values held where the table operation being emitted began (its slow path stores them)
+;; core-prov-1222 (SPEC.md §38.3): the code's addresses by the operation they are of, asked for (emit --pc). *at* then is the pre-order
+;; index of the operation being emitted (-1 none, the function's own code), and each instruction's item carries it as metadata
+;; (::at): the items are the same list, whatever looks at the last one, counts or moves them
+(def ^:dynamic *pcs* false)
 (def ^:dynamic *fused* #{})    ; the conditions the next operation alone tests: their compare's flags are kept, not a value (regs/fused)
 (def ^:dynamic *cold* nil)     ; an atom, the code laid out after the function's body (cold!): {:items [...] :from ITEMS-BEFORE-IT}; nil it stays in line
 (def ^:dynamic *origins* nil)  ; an atom: a value, or a variable's [:slot K] -> the window its address was made in (origin!)
@@ -346,15 +356,19 @@
   (+ 48 (long (reduce + 0 (for [[kd _ x] (:plan c)]
                             (case kd (:m :vm) (quot (lng x) 4) (:w :vw) (* 4 (long (:limbs x 2))) 0))))))
 
-(defn ins! [f] (swap! *items* conj [:ins f]))
+;; the operation being emitted, marked on its instructions when the addresses are asked for (*pcs*); nil otherwise
+(def ^:dynamic *at* nil)
+(defn- at-op "The item it of the operation being emitted." [it] (if *at* (with-meta it {::at *at*}) it))
+(defn ins! [f] (swap! *items* conj (at-op [:ins f])))
+(defn reins! "The last item, an instruction, made form; it stays its operation's." [form] (swap! *items* (fn [is] (conj (pop is) (with-meta [:ins form] (meta (peek is)))))))
 (defn label! [] (keyword (str "L" (swap! *nlab* inc))))
 (defn deflabel! [l] (swap! *defined* conj l) (swap! *items* conj [:label l]))
-(defn br! [l f] (swap! *items* conj [:br l f]))
+(defn br! [l f] (swap! *items* conj (at-op [:br l f])))
 (defn rel!
   "An item whose form (f TARGET) names the symbol sym of the executable ([:fn FID], a function's entry, or a name of the
   runtime's): a relocation of the linker's, not a fixup of the layout's (§27)."
   [sym f]
-  (swap! *items* conj [:rel sym f]))
+  (swap! *items* conj (at-op [:rel sym f])))
 (defn back? [l] (contains? @*defined* l))
 
 (defn alloc! [] (let [[r & more] @*free*] (when-not r (refuse "native" nil "an expression too deep for the temporaries")) (reset! *free* more) r))
@@ -1140,7 +1154,26 @@
     (catch java.lang.NullPointerException x (refuse (k/op-name op) nil "a value of another class (" (.getMessage x) ")"))
     (catch java.lang.ClassCastException x (refuse (k/op-name op) nil "a value of another class (" (.getMessage x) ")"))))
 
-(defn- op!
+(defn- pc-ranges
+  "The function's items and their code as laid out, as {:size BYTES :at [[OFFSET INDEX] ...]}: each range to the next one's OFFSET, INDEX the
+  operation's its instructions are of (-1: none's, the entry, the last return and the ISA's routines after the body)."
+  [items code]
+  (let [is (filterv #(not= :label (first %)) items)]
+    (when-not (= (count is) (count code)) (refuse "native" nil "--pc: " (count is) " instructions laid out as " (count code)))
+    (loop [n 0 pc 0 out []]
+      (if (= n (count is))
+        {:size pc :at out}
+        (let [i (::at (meta (is n))) c (code n)]
+          (when-not i (refuse "native" nil "--pc: an instruction of no operation said: " (pr-str (second (is n)))))
+          (recur (inc n) (+ pc (if (map? c) (count (:bytes c)) 4)) (if (= i (second (peek out))) out (conj out [pc i]))))))))
+
+(declare emit-op!)
+(defn- op! "The operation op's native code (emit-op!), its instructions marked when the addresses are asked for." [op]
+  (if *at*
+    (binding [*at* (long (.get ^IdentityHashMap *index* op))] (emit-op! op))
+    (emit-op! op)))
+
+(defn- emit-op!
   "The operation op's native code. An executable's (§27.5): one refused is a refusal collected with its reason, whatever it was,
   its partial code taken back, so that one build names them all."
   [op]
@@ -1866,7 +1899,7 @@
               *pending* (when (or *regvals* (regs?)) (atom {})) *pendable* (cond (regs?) held *regvals* (pendable rs) :else #{})
               *label-codes* (vec (distinct (for [o ops :when (= 'cf.label (k/op-name o))] (lng (:label (:attrs (k/op-opts o)))))))
               *fregs* fregs *ffree* (atom (isa :ftemps)) *wregs* wregs *wtys* (atom {}) *frame* (lng (:frame as 0))
-              *isa-state* (atom {}) *wstride* (fn-wstride ops (get *isa* :max-limbs 2))]
+              *isa-state* (atom {}) *wstride* (fn-wstride ops (get *isa* :max-limbs 2)) *at* (when *pcs* -1)]
       (let [body (label!)
             me (get *callees* (lng (:fn as)))]
         ;; the prologue (:start, every entry from Go) and the native entry (:nentry, §15) when the function has one
@@ -1881,7 +1914,7 @@
         (let [{:keys [defs used]} @*labels*]
           (when-let [m (seq (remove defs used))] (refuse "cf.br" nil "a jump to the label " (first m) " not in the unit")))
         (let [[code offs relocs] ((isa :assemble) @*items*)]
-          {:relocs relocs :traps (:traps @*isa-state* 0) :fn (lng (:fn as)) :ni ni :nI @nI :body (offs body) :nentry (if me (offs :nentry) -1) :NF (if me (:NF me) -1)
+          {:pcs (when *pcs* (pc-ranges @*items* code)) :relocs relocs :traps (:traps @*isa-state* 0) :fn (lng (:fn as)) :ni ni :nI @nI :body (offs body) :nentry (if me (offs :nentry) -1) :NF (if me (:NF me) -1)
            :wstride *wstride* :NW (if me (:NW me) 0)
            :code code
            :exits (mapv (fn [x] (assoc x :resume (when (:resume x) (offs (:resume x))))) @*exits*)})))))))
@@ -1925,7 +1958,7 @@
                            (when win (str " w" (str/join "," win) "/" (or wout -1)))
                            (when cut (str " cut" cut)) "\n")))
         (.append sb "end\n")
-        {:text (.toString sb) :words (count (:code f)) :steps (:steps f) :cuts (:cuts f)
+        {:text (.toString sb) :pcs (:pcs f) :words (count (:code f)) :steps (:steps f) :cuts (:cuts f)
          :rows (-> [[fid fname "native" (str (count (:code f)) " " unit ", " (count (:exits f)) " exits"
                                              (when (seq (:steps f)) (str ", " (count (:steps f)) " operations their steps")))]]
                    (into (map (fn [why] [fid fname "step" why])) (:steps f))
@@ -1959,6 +1992,12 @@
     (when-not (and (identical? flat/*bodies* flat/bodies) (identical? flat/*body-macros* flat/body-macros))
       (throw (ex-info "ARBACE_NATIVE_STORE: the bodies are a control's, not the table's: no store" {})))
     st))
+
+(defn pc-row
+  "A function's addresses with its operations' ids (arbace.kernel.prov): {:fn :name :size :at [[OFFSET ID] ...]}, 0 for no operation."
+  [x fname {:keys [size at]}]
+  (let [ids (mapv #(:id (k/op-opts %)) (walk-ops (:regions (k/op-opts x))))]
+    {:fn (lng (:fn (:attrs (k/op-opts x)))) :name fname :size size :at (mapv (fn [[o i]] [o (if (neg? (long i)) 0 (ids i))]) at)}))
 
 (defn emit-unit
   "Every core.code of the unit u: [IMAGE-TEXT {:accepted N :refused N :by-op {OP N} :rows [[FN NAME VERDICT WHY] ...] :words N}]. Its
@@ -2000,6 +2039,7 @@
           :rows (into [] (mapcat :rows) fs) :words (reduce + 0 (map :words native))
           :steps (count steps) :steps-by-op (frequencies (map (fn [why] (first (str/split why #"[ :]" 2))) steps))
           :cuts (reduce + 0 (map (comp count :cuts) native))
+          :pcs (when *pcs* (vec (for [[x f] (map vector cs fs) :when (:pcs f)] (pc-row x (str (get names (lng (:fn (:attrs (k/op-opts x)))))) (:pcs f)))))
           :store (when st (store/report st))}]))))
 
 (defn- summary [{:keys [accepted refused by-op words steps steps-by-op cuts store]}]
@@ -2009,7 +2049,7 @@
        (when (pos? cuts) (str "; " cuts " calls through pointers with candidates left out"))
        (when store (str "; " store))))
 
-(defn- reading "The unit's file read by a thread of its own: a delay." [unit] (k/in-thread #(k/read-unit (slurp unit))))
+(defn- reading "The unit's file read by a thread of its own: a delay." [unit] (let [pcs *pcs*] (k/in-thread #(let [t (slurp unit)] (cond-> (k/read-unit t) pcs (assoc :text t))))))
 
 (defn- write-image!
   "The unit's file, its reading begun (reading), emitted into IMAGE and IMAGE.tsv (a row a code command: FN NAME VERDICT WHY): its
@@ -2017,19 +2057,23 @@
   [unit image without]
   ;; the ISA's encoder's table, read beside the unit (with a store, when a function needs it)
   (when-let [w (when-not (System/getenv "ARBACE_NATIVE_STORE") (get *isa* :warm))] (k/in-thread w))
-  (let [u @unit]
+  (let [u @unit unit-text (:text u)]
     (when (seq (:problems u)) (refuse "native" nil "the unit: " (first (:problems u))))
     (when-let [w (seq (remove accepted without))] (throw (ex-info (str "emit: --without " (first w) ": no kind of the template set") {})))
     (let [[text st] (binding [*accepted* (if without (reduce disj accepted without) accepted)] (emit-unit u))]
       (when-let [f (seq (remove (set (map second (:rows st))) *refuse-fns*))] (throw (ex-info (str "emit: --refuse " (first f) ": no function of the unit") {})))
       (spit image text)
+      ;; the addresses' table, of this image by its key; an older one is of an older image
+      (if *pcs*
+        (spit (str image ".pc") ((requiring-resolve 'arbace.kernel.prov/pc-text) unit-text (:name *isa*) (.getBytes ^String text "UTF-8") (:pcs st)))
+        (.delete (java.io.File. (str image ".pc"))))
       (spit (str image ".tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (str/replace (str why) #"[\t\n]" " ") "\n"))))
       st)))
 
 ;; emit's flags, each named once here: a flag of none of these is refused by name (check-flags!), so that a mistyped one is never the
 ;; default's image in silence
 (def ^:private switch-flags
-  #{"--cold-near" "--no-poll" "--no-entry-poll" "--no-ncall" "--no-fallback" "--no-regs" "--no-spill" "--no-wsync" "--f32-fcvt"
+  #{"--cold-near" "--pc" "--no-poll" "--no-entry-poll" "--no-ncall" "--no-fallback" "--no-regs" "--no-spill" "--no-wsync" "--f32-fcvt"
     "--no-warea" "--no-ycopy" "--no-va-store" "--bits-unsigned" "--no-vla-sp" "--igoto-first" "--andor-hold" "--x87-trunc"
     "--wide-nocarry" "--sj-after" "--wdiv-nosign" "--x87-any-mode" "--x87-no-inexact"})
 (def ^:private control-flags {"--red-zone" :red-zone "--write-r14" :write-r14 "--x87-cw-store" :x87-cw-store})
@@ -2055,7 +2099,9 @@
    "--x87-cw-left" :x87-cw-left "--x87-stack-left" :x87-stack-left
    "--x87-tiny-before" :x87-tiny-before "--x87-nan-first" :x87-nan-first
    "--wdiv-nofix" :wdiv-nofix "--tls-step" :tls-step
-   "--bits-smear" :bits-smear "--bits-step" :bits-step})
+   "--bits-smear" :bits-smear "--bits-step" :bits-step
+   ;; cr12-depth-1222's control: a native call neither tested against nor counted in the depth's budget (env-depth)
+   "--depth-uncounted" :depth-uncounted})
 (def ^:private regs-flags
   {"--regs-no-store" :no-store "--regs-no-load" :no-load "--regs-no-reload" :no-reload "--regs-share" :share
    "--regs-edge" :edge "--regs-jump" :jump "--regs-alias" :alias "--regs-cc" :cc
@@ -2090,8 +2136,9 @@
                  _ (check-flags! "emit" emit-flags emit-values more)
                  without (when-let [w (opt more "--without")] (set (map symbol (str/split w #","))))
                  t0 (System/nanoTime)
-                 unit (reading unit) ; while the ISA's namespaces load
-                 st (binding [*isa* (isa-table (or (opt more "--isa") "arm64"))
+                 pcs (boolean (some #{"--pc"} more))
+                 unit (binding [*pcs* pcs] (reading unit)) ; while the ISA's namespaces load
+                 st (binding [*pcs* pcs *isa* (isa-table (or (opt more "--isa") "arm64"))
                               *poll* (not (some #{"--no-poll"} more)) *entry-poll* (not (some #{"--no-entry-poll"} more))
                               *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))
                               *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))

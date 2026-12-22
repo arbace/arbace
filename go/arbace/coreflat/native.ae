@@ -740,6 +740,12 @@
     ;; crt's FFlags and RoundMode (queue 737): the software formats' routines read the rounding direction and raise FE_INEXACT
     (aset env 27 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/FFlags)))))
     (aset env 28 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/RoundMode)))))
+    ;; the depth's budget (cr12-depth-1222, the context's word 35): the calls the native code may make before ci's MaxDepth, which
+    ;; t.Depth counts to this frame; each native call counts it down, each native return up. A step from a natively called frame
+    ;; counts the native frames above this one, budget less the word, in t.Depth while it runs, so that the step's calls fault at
+    ;; the evaluator's depth
+    (let [budget (max 0 (- (.-MaxDepth p) (.-Depth t)))]
+      (aset env 35 (conv uint64 budget)))
     (let [base arenaTop
           ^{:tag uint64} a0 0
           ;; a natively called frame's wide step's frame while it runs, its entry in wfr (queue 819)
@@ -857,9 +863,13 @@
                   (when (!= a0 0)
                     (set! arenaTop base))
                   (return (.Run (.-S st) fr)))
-                (if (!= (.-E st) nil)
-                  ((.-E st) sfr)
-                  (.Run (.-S st) sfr))
+                (let [depth (.-Depth t)]
+                  (when nested
+                    (set! (.-Depth t) (+ depth (- (max 0 (- (.-MaxDepth p) depth)) (conv int (aget env 35))))))
+                  (if (!= (.-E st) nil)
+                    ((.-E st) sfr)
+                    (.Run (.-S st) sfr))
+                  (set! (.-Depth t) depth))
                 (when NativeStackMove
                   (moveStack))
                 (when (>= (.-WOut x) 0)
@@ -908,7 +918,7 @@
     ^{:tag int} turn
     ^{:tag int} spare))
 
-(go/const ^{:doc "ctxWords is the words of the context (native.ae's env-words, then the spare windows' six); both image checks refuse code\nthat reaches past them.\n"} ctxWords 35)
+(go/const ^{:doc "ctxWords is the words of the context (native.ae's env-words, then the spare windows' six, then the depth's budget:\ncr12-depth-1222); both image checks refuse code that reaches past them.\n"} ctxWords 36)
 
 (go/const ^{:doc "CtxWords is ctxWords, for the checks outside the package (arbace/corecheck).\n"} CtxWords ctxWords)
 
