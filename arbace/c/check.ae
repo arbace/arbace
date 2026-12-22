@@ -2169,12 +2169,16 @@
 (defn- imaginary-cv
   "Item 327: an imaginary constant's :cv (complex-cv), x its number (`(imaginary 2.0)`, `(lit (complex float) (imaginary 2.0))`)
   or a lit of it (`(imaginary (lit float 2.0))`), ct its complex type: the real part 0, the imaginary part x (a BigDecimal its
-  exact value)."
+  exact value; a double of a wider format's constant the decimal it prints as, as lit-form takes `0.1L`: c-complex-1222, 0.1Li
+  was 0.1's double)."
   [ct x]
   (let [x (if (and (seq? x) (= 'lit (first x))) (nth x 2 nil) x)]
     (when (number? x)
       (complex-cv (lit-type 0)
-                  (if (instance? java.math.BigDecimal x) {:t t-double :v (.doubleValue ^java.math.BigDecimal x) :ld x} (lit-type x))
+                  (cond (instance? java.math.BigDecimal x) {:t t-double :v (.doubleValue ^java.math.BigDecimal x) :ld x}
+                        (and (instance? Double x) (wide-formats (:k (unq (:of (unq ct))))) (not (Double/isNaN x)) (not (Double/isInfinite x)))
+                        {:t t-double :v x :ld (java.math.BigDecimal. (Double/toString x))}
+                        :else (lit-type x))
                   (:of (unq ct))))))
 
 (defn- with-cv
@@ -4234,7 +4238,11 @@
                           ;; the complex type of the constant's part (GNU's 2i is _Complex int, 2.0fi _Complex float, CS105)
                           (let [ct {:k :complex :of (let [a (first args)]
                                                       (cond
-                                                        (integer? a) (if (<= -2147483648 a 2147483647) t-int t-long)
+                                                        (integer? a) (cond (<= -2147483648 a 2147483647) t-int
+                                                                           (instance? Long a) t-long
+                                                                           ;; past long, _Complex __int128, gcc's (sizeof 32), refused by the
+                                                                           ;; builder by name (a long part's -1 before: c-complex-1222)
+                                                                           :else {:k :int128})
                                                         (and (seq? a) (= 'lit (first a))) (unq (parse-type (second a)))
                                                         :else t-double))}]
                             ;; its parts (item 327), cfold's
