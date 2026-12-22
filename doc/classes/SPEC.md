@@ -160,7 +160,10 @@ the code it must reproduce:
   the forms' marker only, no package). A dotted symbol is a full class
   name: `(defclass clojure.lang.Keyword ...)`. A Java form nested in another class body names
   a member class, `Outer$Name`. The class name itself is not munged; characters the JVM forbids
-  (`. ; [ / < >`) are an error.
+  (`. ; [ / < >`) are an error. A dollar sign may be the name's own (`A$B`, of a top-level, member or
+  local class). The simple name (`arbace.classes.parse/simple-name`, what a record's derived
+  `toString` prints) is `Class.getSimpleName`'s: the inner name of `:class-data`'s `InnerClasses`
+  entry where the form has one, else the name given, of a dotted symbol its last segment.
 - **Kind.** Metadata on the name selects the kind, which in the class file is just flags and
   attributes:
 
