@@ -26,6 +26,7 @@
     ^{:tag string} Name
     ^{:tag bool} Call
     ^{:tag bool :doc "Yield: a back edge's poll ran out (CR12-P9): no step; Go reaches a safe point and resumes the code.\n"} Yield
+    ^{:tag bool :doc "WCopy: a wide yield's copy (queue 737, CR12-P23 (b)): no step; Go copies its wide register WIn[0] into WOut.\n"} WCopy
     ^{:tag (slice int) :doc "WIn are the wide registers the step reads, made from the native area before it (BACKEND-PILOT.md §16).\n"} WIn
     ^{:tag int :doc "WOut is the wide register the step writes, copied into the native area after it; -1 for none.\n"} WOut))
 
@@ -47,6 +48,7 @@
     ^{:tag bool} bad
     ^{:tag int :doc "NEntry is the native entry's offset (a native call's callee starts there, BACKEND-PILOT.md §15), -1 for none.\n"} NEntry
     ^{:tag int :doc "NF is the float slots of a natively called frame (queue 692: after its integer slots in the arena), -1 for none given.\n"} NF
+    ^{:tag int :doc "WStride is the words a wide register takes in the native area (queue 737: its limbs, as many as the function's largest\nwide type has, then their count): the fn line's tenth field, 3 when it has none.\n"} WStride
     ^{:tag (* nativeBody) :doc "body is the function's attached body: its exits' evaluator steps.\n"} body
     ^{:tag int64 :doc "Nested counts the function's exits from a natively called frame (§15).\n"} Nested
     ^{:tag (slice byte) :doc "Code is an amd64 function's bytes (CR12-A11 (a): its instructions' lines in order).\n"} Code
@@ -95,13 +97,18 @@
             (let [(values fid _) (strconv/Atoi (aget fs 1))
                   (values ni _) (strconv/Atoi (aget fs 2))
                   (values body _) (strconv/Atoi (aget fs 4))]
-              (set! cur (addr (lit nativeFn :Fn fid :NI ni :Body body :Name (aget fs 6) :NEntry -1 :NF -1)))
+              (set! cur (addr (lit nativeFn :Fn fid :NI ni :Body body :Name (aget fs 6) :NEntry -1 :NF -1 :WStride 3)))
               (when (>= (len fs) 8)
                 (let [(values ne _) (strconv/Atoi (aget fs 7))]
                   (set! (.-NEntry cur) ne)))
               (when (>= (len fs) 9)
                 (let [(values nf _) (strconv/Atoi (aget fs 8))]
-                  (set! (.-NF cur) nf)))))
+                  (set! (.-NF cur) nf)))
+              (when (>= (len fs) 10)
+                (let [(values ws err) (strconv/Atoi (aget fs 9))]
+                  (when (or (!= err nil) (< ws 3) (> ws 65))
+                    (return nil (fmt/Errorf "native: line %d: fn's wide stride" (+ i 2))))
+                  (set! (.-WStride cur) ws)))))
           (case ["i"]
             ;; an amd64 instruction (CR12-A11 (a)): i OFF HEX FORM | TEXT
             (let [bar (strings/Index l " | ")]
@@ -126,7 +133,7 @@
             (let [(values code _) (strconv/Atoi (aget fs 1))
                   (values op _) (strconv/Atoi (aget fs 3))
                   (values res _) (strconv/ParseInt (aget fs 4) 10 64)]
-              (let [x (lit nativeExit :Code code :Ret (== (aget fs 2) "ret") :Op op :Resume (conv uint64 res) :Name (aget fs 5) :Call (strings/HasPrefix (aget fs 5) "core.call") :Yield (== (aget fs 2) "yield") :WOut -1)]
+              (let [x (lit nativeExit :Code code :Ret (== (aget fs 2) "ret") :Op op :Resume (conv uint64 res) :Name (aget fs 5) :Call (strings/HasPrefix (aget fs 5) "core.call") :Yield (== (aget fs 2) "yield") :WCopy (== (aget fs 2) "wcopy") :WOut -1)]
                 ;; the wide registers' lists (§16): w IN,IN.../OUT
                 (when (and (>= (len fs) 7) (strings/HasPrefix (aget fs 6) "w"))
                   (let [io (strings/SplitN (subslice (aget fs 6) 1) "/" 2)]
@@ -314,6 +321,12 @@
     (range [_ x (.-Exits f)]
       (when (.-Yield x)
         (continue))
+      ;; a wide yield's copy (queue 737): its two registers the frame's
+      (when (.-WCopy x)
+        (when (or (!= (len (.-WIn x)) 1) (< (aget (.-WIn x) 0) 0) (>= (aget (.-WIn x) 0) (.-nW c)) (< (.-WOut x) 0) (>= (.-WOut x) (.-nW c)))
+          (.refuse im f (fmt/Sprintf "exit %d: a wide copy of registers outside the frame's %d" (.-Code x) (.-nW c)))
+          (return s))
+        (continue))
       (when (or (< (.-Op x) 0) (>= (.-Op x) (len pre)) (!= (.-Name (aget pre (.-Op x))) (.-Name x)))
         (.refuse im f (fmt/Sprintf "exit %d: operation %d is not %s" (.-Code x) (.-Op x) (.-Name x)))
         (return s))
@@ -383,8 +396,9 @@
         m (.-M p)
         im Native
         ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
-        ^{:tag (array 27 uint64)} env (zero (array 27 uint64))
-        ;; the wide registers' native area (§16): three words a register, its limbs and its count of limbs (0: Go's register)
+        ^{:tag (array 29 uint64)} env (zero (array 29 uint64))
+        ;; the wide registers' native area (§16): three words a register, its limbs and its count of limbs (0: Go's register); as
+        ;; many limbs as the function's largest wide type has (queue 737: WStride words a register)
         ^{:tag (slice uint64)} wl nil]
     (when (not (.-checked f))
       (set! (.-checked f) true)
@@ -401,7 +415,7 @@
       (.enter (.-wb b) fr)
       (defer (.leave (.-wb b) fr))
       (when (> (.-N (.-wb b)) 0)
-        (set! wl (make (slice uint64) (* 3 (.-N (.-wb b)))))
+        (set! wl (make (slice uint64) (* (.-WStride f) (.-N (.-wb b)))))
         (aset env 26 (addrOf (addr (aget wl 0))))))
     (inc! (.-Entries f))
     (when (> (len (.-I fr)) 0)
@@ -420,8 +434,16 @@
     (aset env 19 (conv uint64 (.-Fn f)))
     (aset env 22 (.-SP t))
     (aset env 23 (.-Lo t))
+    ;; crt's FFlags and RoundMode (queue 737): the software formats' routines read the rounding direction and raise FE_INEXACT
+    (aset env 27 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/FFlags)))))
+    (aset env 28 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr crt/RoundMode)))))
     (let [base arenaTop
           ^{:tag uint64} a0 0]
+      ;; a step's longjmp is a Go panic that unwinds this Run past its returns' restores: the arena's top back to the
+      ;; activation's base on every way out, so the native calls' arena does not leak (review 775's M2)
+      (defer ((fn []
+                (when (!= a0 0)
+                  (set! arenaTop base)))))
       (when (and NativeCalls (== (.-Sched (.-Sys p)) nil) (> (len (.-fntab im)) 0) (< base (- arenaWords 4096)))
         (when (== arena nil)
           (set! arena (make (slice uint64) arenaWords)))
@@ -459,6 +481,19 @@
                   (runtime/Gosched))
                 (aset env 15 (.-Resume x))
                 (continue))
+              ;; a wide yield's copy (queue 737, CR12-P23 (b)): Go's value of the yield's register (made from the area when it
+              ;; holds it) copied into the result's, and that into the area (only the frame Go entered has wide registers)
+              (when (.-WCopy x)
+                (when nested
+                  (panic "coreflat: native: a wide copy in a natively called frame"))
+                (inc! (.-Steps cur))
+                (inc! (aget (.-counts cur) (- (conv int code) 2)))
+                (let [ws (wregs fr)]
+                  (wsyncIn wl ws (.-WIn x) (.-WStride cur))
+                  (aset ws (.-WOut x) (append (lit crt/Wide) (spread (aget ws (aget (.-WIn x) 0)))))
+                  (wsyncOut wl ws (.-WOut x) (.-WStride cur)))
+                (aset env 15 (.-Resume x))
+                (continue))
               (let [st (aget (.-steps (.-body cur)) (.-Op x))
                     sfr fr]
                 (when nested
@@ -476,14 +511,14 @@
                 (when (or (> (len (.-WIn x)) 0) (>= (.-WOut x) 0))
                   (when nested
                     (panic "coreflat: native: a wide register in a natively called frame"))
-                  (wsyncIn wl (wregs fr) (.-WIn x)))
+                  (wsyncIn wl (wregs fr) (.-WIn x) (.-WStride cur)))
                 (when (.-Ret x)
                   (when (!= a0 0)
                     (set! arenaTop base))
                   (return (.Run (.-S st) fr)))
                 ((.-E st) sfr)
                 (when (>= (.-WOut x) 0)
-                  (wsyncOut wl (wregs fr) (.-WOut x)))
+                  (wsyncOut wl (wregs fr) (.-WOut x) (.-WStride cur)))
                 (aset env 22 (.-SP t))
                 (set! (.-Top t) fr)
                 ;; a call may have mapped memory or moved the heap: the windows again (a load's or store's step maps nothing); a
@@ -495,25 +530,24 @@
                 (aset env 15 (.-Resume x))))))))
     (return ci/CNext)))
 
-(go/func wsyncIn "wsyncIn makes each wide register of ks that the native code wrote (its count of limbs not 0) Go's, a fresh value from\nthe native area wl (§16).\n" [^{:tag (slice uint64)} wl ^{:tag (slice crt/Wide)} ws ^{:tag (slice int)} ks]
+(go/func wsyncIn "wsyncIn makes each wide register of ks that the native code wrote (its count of limbs not 0) Go's, a fresh value from\nthe native area wl (§16), s words a register (queue 737).\n" [^{:tag (slice uint64)} wl ^{:tag (slice crt/Wide)} ws ^{:tag (slice int)} ks ^int s]
   (range [_ k ks]
-    (let [n (conv int (aget wl (+ (* 3 k) 2)))]
+    (let [n (conv int (aget wl (+ (* s k) (- s 1))))]
       (when (> n 0)
         (let [w (make crt/Wide n)]
-          (copy w (subslice wl (* 3 k) (+ (* 3 k) n)))
+          (copy w (subslice wl (* s k) (+ (* s k) n)))
           (aset ws k w))))))
 
-(go/func wsyncOut "wsyncOut copies Go's wide register k into the native area wl (§16): its limbs, the second 0 for one, and their count;\n0 for none or more than two (Go's register is then the value).\n" [^{:tag (slice uint64)} wl ^{:tag (slice crt/Wide)} ws ^int k]
+(go/func wsyncOut "wsyncOut copies Go's wide register k into the native area wl (§16), s words a register (queue 737): its limbs, the rest\nof the register's limbs 0, and their count; 0 for none or more than s-1 (Go's register is then the value).\n" [^{:tag (slice uint64)} wl ^{:tag (slice crt/Wide)} ws ^int k ^int s]
   (let [w (aget ws k)
-        i (* 3 k)]
-    (if (or (== (len w) 0) (> (len w) 2))
-      (aset wl (+ i 2) 0)
+        i (* s k)]
+    (if (or (== (len w) 0) (> (len w) (- s 1)))
+      (aset wl (+ i (- s 1)) 0)
       (do
-        (aset wl i (aget w 0))
-        (aset wl (+ i 1) 0)
-        (when (== (len w) 2)
-          (aset wl (+ i 1) (aget w 1)))
-        (aset wl (+ i 2) (conv uint64 (len w)))))))
+        (copy (subslice wl i (+ i (- s 1))) w)
+        (range [j _ (subslice wl (+ i (len w)) (+ i (- s 1)))]
+          (aset wl (+ i (len w) j) 0))
+        (aset wl (+ i (- s 1)) (conv uint64 (len w)))))))
 
 (go/func windows "windows sets the context's four windows from the memory m: the stack's, the data's, the heap's, the read-only data's.\n" [^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m]
   (window env 0 (.-Stack m) true)

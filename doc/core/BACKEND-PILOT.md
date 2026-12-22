@@ -1207,6 +1207,22 @@ templates, and a `pushq`). At 745: 253 sites, 882 forms, each name of x86Allowed
 127-bit type on arm64) no longer use checked arithmetic, which threw. native-sample gains fill6, copy200, bits63 and
 wmask127, with the edges row.
 
+**Queue 756** (745's method on arm64). arm64's check had no whitelist: checkWords compared each word's a64i decode with its
+form's lowering, so any instruction a64i decodes passed (svc, bl, msr, a write of x28 or sp: the templates row's controls,
+all five taken at 08:50 UTC before the change). check_a64.go now has one, as amd64's: `a64Allowed`, the forms' names (78:
+the integer, float and branch templates, each b.COND by its condition), and `a64Kept`, the registers no template names
+(x18, x28, x29, x30, sp, in both widths), judged after the decode at a function's first entry and by `--native-check`. The
+enumeration is one engine for both ISAs (`arbace.kernel.native.templates`; amd64's image byte for byte 745's, its lines
+apart), arm64's half in `arbace.kernel.native.arm64-templates` (its tables and constants read from the namespace, a local
+function called in a form evaluated, mem-access!'s float register taken from its callers): 334 sites, 12349 forms, 4803
+encodable, each decoded and in the whitelist; the whitelist is the forms' names exactly (the row fails on a name missing
+or a dead entry). `native-sample --isa arm64 --decode-only` runs on any host: the images, the templates row with its five
+controls (svc by the names, x18, x28, x30 and sp by the registers), a word changed (one of 18 heads too), the polls left
+out, and the mul made an add (taken). On 737's merge (§18): 548 sites, 16887 forms, 6006 encodable, none unresolved (a wide
+register's limb, `limb-mem`, area!'s state at emission, taken as its base x17 or a page's temporary and its offsets' bounds,
+0 to 32760 by 8); the whitelist 83 names (adcs, b.cc, csel, ngcs and tbnz added: the x87 routines' and the wide values'),
+the kept set unchanged (x15, the routines' return, and x17, the area's base, are the templates' own), and the heads 22.
+
 ### 17.4 Decisions (CR12-A13 to CR12-A19; none ruled; each carried as recommended)
 
 > **CR12-A13. The wide class in amd64's first set.** (a) Every wide operation its step on amd64 (refused by its template,
@@ -1257,3 +1273,206 @@ From a checkout of the branch on the x86_64 host (`bin/core-kernel`'s ISA is the
 - `bin/core-kernel native --only LIST8` (the eight, §16.9), `bin/core-kernel native --only TORTURE62` (every 25th of
   ref-gcc15.edn's torture-execute), `bin/core-kernel native --cstruct --corpus ci-run` (CR4a's 23).
 - `bin/repr-asm x86i-decode-check` (x86i's decoder against the crop's).
+
+## 18. CR12 on arm64 (queue 737): long double's arithmetic and wide values over 128 bits, as built
+
+Queue 737 brings arm64's steps left at 405ace641 (§16.9: 333, 10 and 1793) native, in the order of the steps each saves,
+on cr12-arm64-wide-737-1218 from cc2ee9bd9. At cc2ee9bd9 CR4a's 1793 were long double's and `_Float128`'s software
+arithmetic (1179: crt's `CmpOp` 796, mul 162, sub 89, add 88, the conversion to an integer 44; every mul, add, sub and
+conversion of the 80-bit format), the wide types of more than 128 bits (611) and three others (`ci/WDiv` 2, va_pack_len
+1), with 6 units refused (five wide yields of more than 128 bits or of no known type, one setjmp). The decisions are
+§18.5's, CR12-P25 to CR12-P31.
+
+### 18.1 Long double's arithmetic (CR12-P25, P26)
+
+- **Compares** (crt's `CmpOp` of x87's 80 bits and of binary128) inline: an operand whose exponent is all ones (an infinity
+  or a NaN) is the operation's slow exit (its step); else each operand's sign-magnitude key (x87: the significand, then the
+  exponent, at least 1 for a significand not 0 since §18.7; binary128: the high word without its sign) made a two's
+  complement key by its sign, the keys compared by `cmp`/`sbcs` (equality by `eor`/`orr`, so +0 = -0), the condition
+  crt's.
+- **The conversion to an integer** (crt's `Uint64` of an x87 value, its truncation, no flag) inline: the exponent rebased,
+  outside (-64, 64) or a NaN or infinity 0 (crt's), the significand shifted, negated by the sign.
+- **Add, sub and mul** as native calls of the image's own routines (CR12-P25 (a)): crt's fast paths `xadd`, `xsub`,
+  `xmul` written in A64 once per function that uses them, after its body (the function's `epilogue!`), entered by `b`
+  with the return address in x15 (`adr`) and the operands' and result's addresses in the area (x1, x2, x3), returning
+  x0 = 0 with the result stored (two limbs and the count) or x0 = 1, after which the call site takes the slow exit: the
+  operation's step. As crt's fast path, the routine refuses (x0 = 1) a rounding mode not to nearest, an operand not finite
+  and normal (the explicit integer bit, the exponent neither 0 nor all ones) and a result out of the normal range (0 or
+  denormal or overflow); it rounds to nearest even on a sticky bit kept through the alignment (sub's: a borrow from the
+  sticky bits below the aligned 64), and or's FE_INEXACT into crt's FFlags when it drops a bit (CR12-P26). Every branch
+  of the routines is forward (no poll: checkPolls is unchanged).
+- **The context** (CR12-P26): words 27 and 28 are the addresses of crt's `FFlags` and `RoundMode` (Go sets them at each
+  `Run`); the context has 29 words on both ISAs.
+- **What stays the step.** Division (`ci/WDiv`) and the remainder, `_Float128`'s add, sub and mul (crt has no fast path
+  for binary128: its arithmetic is big.Int's, exact, CR12-P31), every slow path above.
+- **native-sample.c's `ldops` and `ldround`**: long double's add, sub, mul, the compares and truncations in a loop, the
+  halving of a value down to the last bits of the significand, zeros, an infinity, a NaN, an underflow and an overflow
+  (the slow paths), each value's bits hashed by `ldh`; `ldround` (ctl `XL`) the rounding of two additions and a product. Both native, no static step but division's.
+- **Controls.** `emit --x87-trunc` (the routines truncate where crt rounds to nearest even): the judge rejects the run (XL:
+  15 against the evaluator's 3). The wrong word of the routines' return (`br x15`): refused by the decoder. Before the
+  change (07:59:26 UTC, cc2ee9bd9's emitter on the same unit) native-sample's ldops, ldround and ctl had 54 static steps
+  (num.int 33, num.cmp 12, num.conv 9); after (07:59:39) 4, every one `ci/WDiv`.
+- **Probes** (the queue's own, `.tmp/w737/sf/` in the worktree, linked with musl so `<fenv.h>` is ci's): `ldstress.c`
+  (6000 rounds of random x87 operands, specials among them, some rounds rounding downward, `fetestexcept` printed each
+  round) and `ld2.c` (30000 rounds, another seed): native as the evaluator, byte for byte (their slow paths run as steps:
+  7,067 and 35,380 of num.int).
+
+### 18.2 Wide values of more than 128 bits (CR12-P27, P28, P29)
+
+- **The area's stride** (CR12-P27 (a)). A function's wide registers take S words each in the native area: one more than the
+  most limbs of a wide type its operations name, at least 3 (§16.1's), at most 17 (16 limbs, 1024 bits); the `fn` line's
+  tenth field when it is not 3, which the loader reads (`WStride`) for the area's size and for `wsyncIn`/`wsyncOut` (a
+  value of more than S-1 limbs stays Go's, count 0). amd64 has no `:max-limbs`, so its stride is always 3 and its images
+  for the functions it emitted before are byte for byte the same (c-sample, native-oob, native-sample at cc2ee9bd9, a probe
+  of 347 units: checked with cc2ee9bd9's emitter).
+- **Templates** for the integer types of more than two limbs, memory to memory through the area, limb by limb (no value
+  held in registers): constants, loads and stores (crt's fix of the top limb, sbfx/ubfx), add and sub (adds/adcs,
+  subs/sbcs: the carry kept in the flags across the loads and stores between), and, or, xor, not, neg (negs/ngcs),
+  conversions between wide types (sign or zero extension) and from and to the integers, compares (eor/orr for equality,
+  cmp/sbcs over every limb for the orders, signed or not), truth (orr of the limbs), and the shifts by a value (crt's Shl
+  and Shr, unrolled over the result's limbs, no loop and so no poll: the count clamped to 64 L when N or more, each result
+  limb its source limb, the index clamped to the register's count word and replaced by the fill outside the operand,
+  or'ed with its neighbour's bits by A64's shifts modulo 64 and the `(x << 1) << ~n` trick). Mul, division and remainder
+  stay their steps (CR12-P29).
+- **Far registers.** A function with many registers at a wide stride puts some past 32,760 bytes, out of an ldr's reach:
+  area! moves x17 by the 4 KiB pages that bring them within it (`add x17, x17, #P, lsl 12`), and a template's registers of
+  another page get a temporary of their own; the offsets are bounded at 16 MiB.
+- **Yields** (CR12-P28, P23 (b) taken): a yield of a type of at most S-1 limbs is the area's copy (S words); of more limbs, or
+  of no known type on amd64, a copy exit (`x CODE wcopy -1 RESUME wcopy wIN/OUT`): Go makes the source register from the
+  area when it holds it, copies Go's value into the result's register and writes it back to the area; counted as a step.
+  On arm64 a yield of no known type (a call's result) copies the area's words when its count is not 0, else takes the copy
+  exit. The loader refuses a copy exit whose registers are not the frame's.
+- **native-sample.c's `bigs` and `bigq`**: `_BitInt(256)`, `unsigned _BitInt(200)` and `_BitInt(130)` in loops: constants,
+  globals' loads and stores, add, sub, xor, not, neg, the compares, truth, conversions between the three and to `long`, and
+  a conditional yield; `bigq` (ctl `XQ`) the carries of 256-bit sums and shifts by 64, 70, 128 and 192. Both native (stride
+  5), their one step a multiplication.
+- **Controls.** `emit --wide-nocarry` (the limbs added and subtracted without their carries): the judge rejects the run
+  (XQ: 0 against 119). The wrong word of `ngcs`: refused by the decoder. Before the change (08:12:30 UTC, cc2ee9bd9's
+  emitter) native-sample had 76 static steps and `bigs` was refused (its 256-bit yield); after (08:12:36) 10 steps, 0
+  refused.
+- **Probes** (`.tmp/w737/sf/`): `bigstress.c` (4000 rounds of every operation above over random 256-, 200-, 130- and 193-bit
+  values, a call's result yielded among them) and `shstress.c` (3000 rounds of Shl and Shr over 130-, 200-, 256- and 575-bit
+  values, signed and unsigned, by counts up to 700, multiples of 64 among them): native as the evaluator, byte for byte
+  (the first version of the shifts addressed its loads through x17, the area's base, and stored the result elsewhere:
+  shstress's judge rejected it at 09:04:00 UTC; fixed, it passed at 09:04:34); `hugestress.c` (`_BitInt(1500)`,
+  more limbs than the stride's 16: its yields the copy exit, 80 run); `far.c` (a function of 2104 operations over 575-bit
+  values, 2907 page moves): refused at cc2ee9bd9 (08:40:41 UTC), native with no static step after (08:41:00), its output
+  the evaluator's.
+
+### 18.3 setjmp (CR12-P30)
+
+CR4a lowers setjmp as `dc.prompt` and `dc.capture` (ci's `SjBody` and `SjStmt`): longjmp is a Go panic that `SjBody`
+recovers around its body, not an abort of the flat dialect that a native body could take as an exit. A panic cannot pass
+the native code's frames (CR12-P2 (a): Go's unwinder does not know them), so the unit stays refused by name, with that
+reason in the image (CR12-P22 unchanged): one unit of CR4a.
+
+### 18.4 The proofs
+
+As §16.9 (a snapshot of the working tree, two threads, judged against CR3's evaluator; "units" native and refused,
+"steps" the operations native units run as their steps, as emitted, static): every run as the evaluator, 0 differ.
+
+| item (state) | the eight | torture's 62 | CR4a's 23 |
+|---|---|---|---|
+| before (cc2ee9bd9) | 2749, 0; 333 steps | 8697, 0; 10 | 8415, 6; 1793 |
+| long double and the stride (no page moves, no shifts) | 2749, 0; 2 | 8697, 0; 0 | 8418, 3; 349 |
+| far registers by pages | 2749, 0; 2 | 8697, 0; 0 | 8420, 1; 412 |
+| the shifts (as committed) | 2749, 0; 2 | 8697, 0; 0 | 8420, 1; 19 |
+
+Each cell: units native, refused; steps. The second row's CR4a kept 327 operations as steps for "a wide register too
+far" and refused two units by a yield there; the page moves make them native, and their units bring their own shifts
+(388 `.Shr`, 5 `.Shl`), which the last row takes. What stays: the eight's 2 (a division and a remainder of more than 128
+bits), CR4a's 19 (16 products over 128 bits, `ci/WDiv` 2, va_pack_len 1) and its one unit refused by setjmp (§18.3).
+Times (UTC): before 07:52:19 to 08:06:33 (native-sample 07:50:46 to 07:52:19, 67 judged, 0 failed); the second row
+08:18:16 to 08:35:36; the third 08:41:51 to 08:59:42; the last 09:05:09 to 09:22:23. The logs and tables are in the
+worktree's `.tmp/w737/proof-{base,c12,c12b,c12c}/`.
+
+The checks on the final tree (09:23:58 to 09:29:27 UTC, the worktree's `.tmp/w737/checks/`), 0 failed in each:
+native-sample 73 judged (§16.9's 67, then the rows `ldops` and `bigs`, the controls `x87-trunc` and `wide-nocarry`, the
+wrong words of `br x15` and `ngcs`); `native-sample --isa amd64 --decode-only` 35 judged; check: 9 samples, 2 pairs, 46
+controls; enc: 61 checks; flat-sample 5; flat-compile-sample 4; c-sample 20; cstruct-sample 13 rows; and the essential
+gate's steps that need no build (makefile, markers, claude-md, records-check, provenance, caches-table, reap, crops-score,
+repr-java-closure, jrt-derive, arm64-host).
+
+### 18.5 Decisions (CR12-P25 to CR12-P31; none ruled; each carried as recommended)
+
+> **CR12-P25. Long double's add, sub and mul on arm64** (P18 (a) revisited for x87's format). (a) Native calls of routines
+> the image carries, crt's fast paths in A64, one copy a function after its body, the slow path the operation's step, as
+> built; (b) the same code inline at each site (a routine's words at every operation); (c) one copy an image, called across functions
+> (a new kind of line, and checkPolls and the loader's branch checks extended past a function's words). **Recommendation:
+> (a)**: the code is checked as every word of a function is, and a function pays only for the routines it calls.
+> **Carried: (a).**
+
+> **CR12-P26. crt's floating state in native code.** (a) The context's words 27 and 28 the addresses of `FFlags` and
+> `RoundMode`: the routines read the mode (not to nearest: the step) and or FE_INEXACT into the flags, as built; (b) every
+> routine's result its step when the flags would change (most products); (c) the mode and flags passed at each exit.
+> **Recommendation: (a)**: two words of data, and crt's state is the one the evaluator reads. **Carried: (a).**
+
+> **CR12-P27. Where a value of more than 128 bits lives.** (a) The area, a register taking the function's stride (its
+> largest type's limbs and their count, up to 16 limbs), as built; (b) a second area of variable size, a register's words
+> found through a table; (c) Go's registers only, every operation its step (as before). **Recommendation: (a)**: §16.1's
+> area and lists unchanged in kind, one more field on the `fn` line, Go's code a stride for a 3. **Carried: (a).**
+
+> **CR12-P28. The yields the area cannot hold** (P23 (b) taken). (a) A copy exit, counted as a step, as built; (b) the unit
+> refused (P23 (a), as before). **Recommendation: (a)**: one exit instead of a whole unit on the evaluator. **Carried:
+> (a).**
+
+> **CR12-P29. Mul, division and remainder over more than 128 bits.** (a) Their steps, as built (the shifts, 393 of CR4a's
+> steps once its units over 128 bits were native, are templates, §18.2); (b) templates (a schoolbook product over the
+> limbs, L² umulh/madd pairs); (c) routines as P25's. **Recommendation: (a)** now: CR4a has 16 products and 2 divisions
+> of these types, and crt's code is exact. **Carried: (a).**
+
+> **CR12-P30. setjmp.** (a) Refused by name, P22's reason in the image, as built; (b) longjmp an exit that unwinds natively
+> called frames (none may lie between the prompt and the abort: a function with a prompt gets no native call); (c) a
+> lowering to an abort of the flat dialect (a change of the dialect, outside this queue). **Recommendation: (a)**: one unit
+> of CR4a, and (c) is the dialect's to decide. **Carried: (a).**
+
+> **CR12-P31. `_Float128`'s arithmetic.** (a) Its step (crt's big.Int code), as built; (b) a binary128 routine written for
+> native code (113-bit significands in two limbs), judged by runs alone since crt has no fast path to follow.
+> **Recommendation: (a)**: every mul, add, sub and conversion among CR4a's steps was x87's. **Carried: (a).**
+
+### 18.6 What runs only on amd64 (the main host)
+
+amd64's templates are unchanged (A13: the wide class its steps); what changes there is shared: the context's 29 words, the
+`fn` line's stride (always 3 on amd64), the copy exit (a yield of more than 128 bits or of no known type, refused before,
+now an exit: its first runs are amd64's), and native-sample's new functions (`ldops`, `ldround`, `bigs`, `bigq`; on amd64
+their wide operations are steps and `bigs`'s two yields copy exits). Owed: `bin/core-kernel native-sample` (the new rows
+`ldops` and `bigs` accept amd64's steps), `native --only LIST8`, `native --only TORTURE62` and `native --cstruct --corpus
+ci-run`, and `native-sample --isa amd64 --decode-only` (also checked here).
+
+### 18.7 Review 775's findings fixed (queue 737's author)
+
+Review 775 (a non-author's, of 737 merged with 756 at 68b9fea03) found no H and six M. Fixed here, on
+cr12-arm64-756-on-737-1218: M1, M5, M3 and M2, and L5 (§18.1 cited CR12-P28 for `_Float128`'s arithmetic; P31 is meant).
+M4 (crt's NaN results are the default NaN, an x87's the operand's) and M6 (ci's setjmp inside a loop restarts the loop)
+are left for a later task.
+
+- **A correction of 737's record (L6).** The queue's report said that a NaN or an infinity in the truncation to an integer
+  takes the slow exit; it does not: the inline code gives 0 there, as crt's `qtrunc` does and as §18.1 says.
+- **M1: native-sample's "control unsupported" on amd64.** With `--without bin --no-fallback` amd64 refuses every unit with a
+  wide operation by "the wide class on amd64 is its step" (CR12-A13) before any num.int: at 12:25:04 UTC, 36 refused, 10 of
+  them so (wmask127, ldround, fctl, ldops, bigs, bigq, ctl, ldh, wides, wbench). The row accepts exactly those refusals on
+  amd64 and names them; on arm64 it is as before.
+- **M5: the routines' rounding-mode test and FE_INEXACT.** `test/core/kernel/native-fenv.c`, built with musl (bin/ci's
+  fesetround, feclearexcept and fetestexcept are crt's RoundMode and FFlags) into native-fenv.nodes and native-fenv.core:
+  long double's add, sub and mul under the four modes, FE_INEXACT read after each, its status a hash of every value and
+  flag. native-sample runs it natively against the evaluator (12:28:20 UTC: status 59 both; main native, its 320 dynamic
+  num.int the slow paths of the three modes not to nearest and the divisions). Its controls, emit flags: `--x87-any-mode`
+  (the routines' RoundMode test left out: status 39 against 59, 12:28:24) and `--x87-no-inexact` (their FE_INEXACT left
+  out: 179 against 59, 12:28:27), each rejected by the judge.
+- **M3: x87 pseudo-denormals compared by their bits.** An x87 scales exponent 0 as exponent 1, so a pseudo-denormal (exponent
+  0, integer bit 1) equals the normal of exponent 1 with its significand. crt's `qmag` and the inline key now take
+  max(exponent, 1) for a significand not 0 (a denormal's order is unchanged; zero's key stays 0, so +0 = -0). Review 775's
+  ldt.c: `010 010` before (`pd == mn`, `pd5 > mn` false); at 12:26:29 UTC the new inline compare against the old crt
+  (flatrun not rebuilt) disagreed, native `100 001`, the evaluator `010 010`; after flatrun's rebuild with the new crt
+  (12:29:43), SAME at 12:30:15, `100 001`, as an x87. ldx.c changes in its two lines of pd5 against the minimum normal
+  (12:30:31, SAME). A Go test of crt's printed `qmag`/`Cmp`/`CmpOp` (10 orders, 6 compares, on the pinned go) passes with the
+  change and fails 9 ways without it (12:27:10, 12:27:21). No C record moves: the only pseudo-denormals in gcc 15.2's
+  testsuite are gcc.target/i386/builtin-issignaling-1.c's, which no record runs, and arithmetic never makes one. Stage 0
+  embeds the old crt: its evaluator (bin/ci, the oracle side's node programs) keeps the old order until the main host
+  rebuilds it; flatrun, built from the checkout, has the new.
+- **M2: a longjmp leaked the native calls' arena.** A step's longjmp is a Go panic that unwound coreflat's Run past its
+  restores of `arenaTop`; after about 12,000 a Go-entered Run had no native calls. Run now restores `arenaTop` to its base
+  in a `defer`. Review 775's sjx.c (60,000 longjmps out of natively called frames, then 2,000 calls through a refused
+  function): with 68b9fea03's coreflat (12:30:09 UTC) `mid` ran 17,659 calls as steps and `leaf2` was entered 16,000 times
+  from Go; with the defer (12:29:48) 1 and 1; the output the evaluator's in both.
+

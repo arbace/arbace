@@ -15,6 +15,14 @@
    compared, a 64-bit field, and a packed struct's fields.
    vlas: VLAs and alloca (queue 692): an array of i ints a loop's iteration, an alloca beside it, the array read after.
    igo: GNU's goto *e (queue 692) over three labels, a back edge's goto between.
+   ldops: long double's arithmetic, compares and truncations (queue 737): x87's addition, subtraction and multiplication
+   native calls of the runtime's routines (crt's fast paths: finite normal operands and results, to nearest), their compares
+   and truncations templates; a zero result, a denormal, an infinity, a NaN or another rounding direction the operation's
+   step (L: ldround's rounded bits; FE_INEXACT and the rounding directions are judged by a program with musl, the queue's
+   probe, since this one has no <fenv.h>).
+   bigs: wide values of more than 128 bits (queue 737, the three-word scheme extended): _BitInt(256), unsigned _BitInt(200)
+   and _BitInt(130) in the native area, their constants, loads, stores, carries, compares, conversions and conditional
+   yields natively (Q: bigq's 256-bit carries).
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -355,6 +363,62 @@ static int vsecond(int n, ...) {
   __builtin_va_end(ap);
   return n == 2 ? b : a;
 }
+/* ldops, ldround (queue 737): long double's software arithmetic natively. */
+static long double ldv[4];
+static long ldh(long double v) {
+  union { long double l; unsigned long long m[2]; } u;
+  u.m[1] = 0; u.l = v;
+  return (long)(u.m[0] ^ (u.m[0] >> 29) ^ (u.m[0] >> 50) ^ (u.m[1] & 0xffff) * 31);
+}
+static long ldops(int n) {
+  long s = 0;
+  long double x = 1.0L + n, y = 0.1L * n, t = 1.0L;
+  for (int i = 0; i < 12; i++) {
+    x = x * 1.1L + y;
+    y = y - x * 0.01L;
+    ldv[i & 3] = x;
+    s += (x > y) + 2 * (x < y) + 4 * (x == y) + 8 * (x != y) + 16 * (x >= y) + 32 * (x <= y) + 64 * (-x < y);
+    s += (long)x ^ (long)(y * 1000) ^ (long)(unsigned long)(x * 3) ^ ldh(x) ^ ldh(y);
+  }
+  for (int d = 0; d < 140; d += 3) {
+    s += ldh(1.5L + t) * 3 + ldh(1.5L - t) + ldh(-t - 1.75L) + ldh(t * 0.75L);
+    t = t * 0.5L;
+  }
+  long double z = x - x, inf = 1.0L / z, nan = z / z;
+  s += ldh(z) + ldh(-z * x) + ldh(inf + x) + ldh(inf * z) + (nan < x) + (nan != nan) + (inf > x) + (long)nan + (long)inf;
+  s += ldh(1e-4930L * 1e-10L) + ldh(1e4930L * 1e10L) + (long)(1e30L * x);
+  return s;
+}
+static int ldround(int x) {
+  long double v = 1.0L + x;
+  unsigned s = 0;
+  for (int i = 0; i < 24; i++) { v = v * 1.1L + 0.3L; s += (unsigned)ldh(v); }
+  return (int)((s ^ (s >> 7) ^ (s >> 14)) & 0x7f);
+}
+/* bigs, bigq (queue 737): wide values of more than 128 bits natively. */
+static _BitInt(256) b256[3];
+static unsigned _BitInt(200) u200[2];
+static long bigs(int n) {
+  _BitInt(256) a = (_BitInt(256))n * 0x123456789abcdef0123456789abcdefwb, b = -a + 7;
+  unsigned _BitInt(200) u = (unsigned _BitInt(200))~0ull << 3;
+  _BitInt(130) c = (_BitInt(130))-n;
+  long s = 0;
+  for (int i = 0; i < 6; i++) {
+    a = a + b; b = (b ^ a) - (_BitInt(256))c; u = u + (unsigned _BitInt(200))a; u = ~u & (u | 0x55);
+    b256[i % 3] = a; u200[i & 1] = u;
+    c = (_BitInt(130))b - c;
+    _BitInt(256) m = (i & 1) ? a : -b;
+    s += (a < b) + 2 * (a >= b) + 4 * (u > (unsigned _BitInt(200))b) + 8 * (a == b256[0]) + 16 * (u != 0) + 32 * (c < 0);
+    s += (long)m ^ (long)(a >> 0) ^ (long)u ^ (long)c ^ (long)(_BitInt(64))b256[(i + 1) % 3] ^ (long)(unsigned long)u200[0];
+    s += (long)(__int128)a + (b ? 1 : 0) + (!c ? 2 : 0);
+  }
+  return s;
+}
+static int bigq(int x) {
+  _BitInt(256) a = (_BitInt(256))~0ull, b = (_BitInt(256))x;
+  for (int i = 0; i < 5; i++) { a = a + a + b; b = b - a; }
+  return (int)(((long)(a >> 64) ^ (long)(a >> 128) ^ (long)(a >> 192) ^ (long)(b >> 70)) & 0x7f);
+}
 static double ysel(int i) { double r = 1.0; double t = (i & 1) ? r * 3 : r - 7; return t; }
 static int ctl(int k, int x) {
   switch (k) {
@@ -365,6 +429,8 @@ static int ctl(int k, int x) {
   case 'V': return vsecond(2, 5, 9);
   case 'S': { int a[x]; a[0] = 1; char *p = __builtin_alloca(32); for (int j = 0; j < 32; j++) p[j] = 7; return a[0]; }
   case 'G': return igo(3) & 0x7f;
+  case 'L': return ldround(x);
+  case 'Q': return bigq(x);
   }
   return 0;
 }
@@ -444,6 +510,8 @@ int main(int argc, char **argv) {
   s += wbench(1) + (long)cbench(1);
   s += ctl('W', 3);
   s += fill6(5) + copy200(3) + bits63(7) + wmask127(9);
+  s += ldops(5) + ldround(2);
+  s += bigs(5) + bigq(4);
   s += (long)vsum(3, 2, 1.5, 7ll, -3, 0.25, 1000000000000ll, 5, -2.0, -9ll);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }

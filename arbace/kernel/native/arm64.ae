@@ -11,7 +11,9 @@
                                                 env-cur-base env-cur-fn env-arena env-arena-lim env-sp env-lo env-fntab env-fslots
                                                 env-wslots *items* *free* *exits* *defined* *poll* *callees* *label-codes* *fid*
                                                 *entry-poll* *callable* *pendable* *pending* *steps* *wregs* *f32-nan* *ret-f32*
-                                                *va-store* *bits-sign* *vla-sp* *igoto-cmp* *frame* *slow* *ffree* *fregs* *labels* *tls*]]
+                                                *va-store* *bits-sign* *vla-sp* *igoto-cmp* *frame* *slow* *ffree* *fregs* *labels* *tls*
+                                                env-fflags env-round *isa-state* *x87-round* *wstride* wcount-off wconst-all *wcarry*
+                                                *x87-mode* *x87-inexact*]]
             [arbace.repr.asm.arm64.enc :as enc]
             [arbace.string :as str]))
 
@@ -93,7 +95,7 @@
 
 (defn- ctx [w] (mem (X 19) (imm (* 8 w))))
 
-(declare fslot! f32-round! D)
+(declare fslot! f32-round! D x87-call! area! area-done! limb-mem)
 
 (defn- return!
   "A return: to Go when the frame is the one Go entered (the context's word 0 is its slots), by how (:next the body's end,
@@ -519,10 +521,11 @@
                  (do (when (:own v) (release! hi)) {:w [lo nil] :own (:own v)})
                  v))
       (contains? v :wslot)
-      (let [off (wslot-off (:wslot v)) lo (alloc!) hi (when two (alloc!))]
-        (ins! (list 'ldr (X 17) (ctx env-wslots)))
-        (ins! (list 'ldr (X lo) (mem (X 17) (imm off))))
-        (when hi (ins! (list 'ldr (X hi) (mem (X 17) (imm (+ off 8))))))
+      (let [k (:wslot v) lo (alloc!) hi (when two (alloc!))]
+        (area! k)
+        (ins! (list 'ldr (X lo) (limb-mem k 0)))
+        (when hi (ins! (list 'ldr (X hi) (limb-mem k 1))))
+        (area-done!)
         {:w [lo hi] :own true})
       (contains? v :wc)
       (let [[l h] (:wc v) lo (alloc!) hi (when two (alloc!))]
@@ -541,12 +544,13 @@
 (defn- wslot-st!
   "The wide value v of type t into the native area's register k: its limbs (the second 0 for one limb) and its count."
   [k v t]
-  (let [off (wslot-off k) {[lo hi] :w :as r} (wreg! v t)]
-    (ins! (list 'ldr (X 17) (ctx env-wslots)))
-    (ins! (list 'str (X lo) (mem (X 17) (imm off))))
-    (ins! (list 'str (if hi (X hi) '(reg xzr)) (mem (X 17) (imm (+ off 8)))))
+  (let [{[lo hi] :w :as r} (wreg! v t)]
+    (area! k)
+    (ins! (list 'str (X lo) (limb-mem k 0)))
+    (ins! (list 'str (if hi (X hi) '(reg xzr)) (limb-mem k 1)))
     (ins! (list 'movz (X 16) (imm (:limbs t))))
-    (ins! (list 'str (X 16) (mem (X 17) (imm (+ off 16)))))
+    (ins! (list 'str (X 16) (limb-mem k (dec *wstride*))))
+    (area-done!)
     (wdone! r)))
 
 (defn- wdest!
@@ -558,7 +562,7 @@
 
 (defn- wfree-rest! [d vs] (doseq [v vs :when (:own v) r (:w v) :when (and r (not (some #{r} d)))] (release! r)))
 
-(declare gen-wide-int)
+(declare gen-wide-int gen-x87-int mcheck!)
 
 (defn- wt [x e env] (or (:wt (gen x e env)) (refuse "native" nil "not a wide type: " (pr-str x))))
 
@@ -680,9 +684,20 @@
       (fix! t [lo hi])
       {:w [lo hi] :own true})
     .Conv
-    (let [[tx w fx] as t (wt tx e env) f (wt fx e env)]
-      (wcheck! t true "a conversion") (wcheck! f true "a conversion")
-      (let [v (wreg! (gen w e env) f) [lo hi] (:w v)
+    (let [[tx w fx] as t (wt tx e env) f (wt fx e env)
+          wv (gen w e env)]
+      (wcheck! t true "a conversion")
+      ;; from more than 128 bits (queue 737): its low limbs from the area
+      (if (and (> (:limbs f) 2) (contains? wv :wslot))
+        (let [_ (mcheck! f) lo (alloc!) hi (when (= 2 (:limbs t)) (alloc!))]
+          (area! (:wslot wv))
+          (ins! (list 'ldr (X lo) (limb-mem (:wslot wv) 0)))
+          (when hi (ins! (list 'ldr (X hi) (limb-mem (:wslot wv) 1))))
+          (area-done!)
+          (fix! t [lo hi])
+          {:w [lo hi] :own true})
+      (let [_ (wcheck! f true "a conversion")
+            v (wreg! wv f) [lo hi] (:w v)
             dlo (alloc!) dhi (when (= 2 (:limbs t)) (alloc!))]
         (ins! (list 'mov (X dlo) (X lo)))
         (when dhi
@@ -691,7 +706,7 @@
                 :else (ins! (list 'movz (X dhi) (imm 0)))))
         (wdone! v)
         (fix! t [dlo dhi])
-        {:w [dlo dhi] :own true}))
+        {:w [dlo dhi] :own true})))
     (crt/WFromInt64 crt/WFromUint64)
     (let [[tx v] as t (wt tx e env)]
       (if (and (:float t) (= 80 (:n t)))
@@ -769,10 +784,17 @@
           {:d d :t (if f64 :f64 :f32) :own true})))
     .Uint64
     (let [[tx w] as t (wt tx e env)
-          _ (wcheck! t true "a conversion to an integer")
-          v (wreg! (gen w e env) t) [lo hi] (:w v)]
-      (when (and hi (:own v)) (release! hi))
-      {:r lo :t :u64 :own (:own v)})
+          wv (gen w e env)
+          big (and (> (:limbs t) 2) (contains? wv :wslot))
+          v (when-not (or big (and (:float t) (= 80 (:n t)))) (wcheck! t true "a conversion to an integer") (wreg! wv t))]
+      (cond
+        ;; more than 128 bits (queue 737): its first limb from the area
+        big (let [_ (mcheck! t) d (alloc!)] (area! (:wslot wv)) (ins! (list 'ldr (X d) (limb-mem (:wslot wv) 0))) (area-done!) {:r d :t :u64 :own true})
+        v
+        (let [[lo hi] (:w v)]
+          (when (and hi (:own v)) (release! hi))
+          {:r lo :t :u64 :own (:own v)})
+        :else (gen-x87-int t wv)))
     (refuse "native" nil "the body's " h)))
 
 (defn- gen-wide-int
@@ -821,6 +843,541 @@
     (ins! (list 'cset (X d) (symbol (case op == "eq" != "ne" (< >) (if (:signed t) "lt" "lo") (>= <=) (if (:signed t) "ge" "hs")))))
     {:r d :t :bool :own true}))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the software floating formats (queue 737, BACKEND-PILOT.md §18): long double (x87's 80 bits: the significand in the first
+;; limb, its integer bit explicit; the sign and the 15-bit exponent in the second limb's low 16 bits) and _Float128 (IEEE's
+;; binary128 in the two limbs). Their compares are templates (crt's qCmp on two values neither of which is an infinity or a
+;; NaN: the sign-magnitude keys compared as 128-bit integers, no flag; an exponent of all ones the step, which raises crt's
+;; FE_INVALID). x87's addition, subtraction and multiplication are native calls into the runtime's routines: crt's fast paths
+;; (xadd, xmul, xround: finite normal operands and results, to nearest even, FE_INEXACT raised) as A64 code emitted once in
+;; each function that calls them, after its body (`epilogue!`), called with adr x15 and b, returning by br x15 with x0 0 (the
+;; result written to its register in the native area, crt's FFlags raised) or 1 (anything else: the operation's step, nothing
+;; written, crt's exact path computing it as the evaluator does). x87 to a 64-bit integer (crt's Uint64: qtrunc) is a template.
+
+(defn- gen-qcmp
+  "crt's CmpOp of the software format t (op eq ne lt le gt ge) over a and b, as 0 or 1: an operand of an exponent all ones (an
+  infinity or a NaN) the slow exit (the operation's step); else each operand's sign-magnitude key (the magnitude, negated for
+  a negative value: +0 and -0 equal; x87's exponent at least 1 for a significand not 0) compared as a signed 128-bit
+  integer."
+  [t op a b]
+  (when-not (:float t) (refuse "native" nil "a comparison of " (:name t) ": a decimal type's (crt's)"))
+  (wcheck! t false "a comparison")
+  (let [x87 (= 80 (:n t))
+        va (wown! (wreg! a t)) vb (wown! (wreg! b t))
+        slow (slow-label!)
+        key! (fn [[lo hi]]
+               (let [pos (label!)]
+                 (if x87
+                   (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
+                   (ins! (list 'ubfx (X 16) (X hi) (imm 48) (imm 15))))
+                 (ins! (list 'movz (X 17) (imm 0x7fff)))
+                 (ins! (list 'cmp (X 16) (X 17)))
+                 (bcond! "eq" slow)
+                 ;; x87's exponent at least 1 for a significand not 0: a denormal's or a pseudo-denormal's 0 scales as 1
+                 ;; does (crt's qmag, review 775's M3)
+                 (when x87
+                   (ins! (list 'cmp (X lo) (imm 0)))
+                   (ins! (list 'cset (X 17) 'ne))
+                   (ins! (list 'cmp (X 16) (X 17)))
+                   (ins! (list 'csel (X 16) (X 16) (X 17) 'hs)))
+                 (when-not x87 (ins! (list 'and (X 16) (X hi) (imm Long/MAX_VALUE))))
+                 (br! pos (fn [off] (list 'tbz (X hi) (imm (if x87 15 63)) (imm off))))
+                 (ins! (list 'negs (X lo) (X lo)))
+                 (ins! (list 'ngc (X 16) (X 16)))
+                 (deflabel! pos)
+                 (ins! (list 'mov (X hi) (X 16)))))
+        _ (key! (:w va))
+        _ (key! (:w vb))
+        [alo ahi] (:w va) [blo bhi] (:w vb)
+        d (alloc!)]
+    (case op
+      ("eq" "ne") (do (ins! (list 'eor (X 16) (X alo) (X blo))) (ins! (list 'eor (X 17) (X ahi) (X bhi)))
+                      (ins! (list 'orr (X 16) (X 16) (X 17))) (ins! (list 'cmp (X 16) (imm 0))))
+      ("lt" "ge") (do (ins! (list 'cmp (X alo) (X blo))) (ins! (list 'sbcs '(reg xzr) (X ahi) (X bhi))))
+      ("gt" "le") (do (ins! (list 'cmp (X blo) (X alo))) (ins! (list 'sbcs '(reg xzr) (X bhi) (X ahi))))
+      (refuse "native" nil "a comparison " op))
+    (wdone! va) (wdone! vb)
+    (ins! (list 'cset (X d) (symbol ({"eq" "eq" "ne" "ne" "lt" "lt" "gt" "lt" "ge" "ge" "le" "ge"} op))))
+    {:r d :t :bool :own true}))
+
+(defn- gen-x87-int
+  "crt's Uint64 of an x87 value (qtrunc: truncated toward zero, then its low 64 bits): the significand shifted by the exponent
+  of its last bit, e = max(ex, 1) - 16446, nothing left for e outside (-64, 64); an infinity or a NaN 0; negated for a negative
+  value. No flag: exact."
+  [t w]
+  (let [v (wreg! w t) [lo hi] (:w v) d (alloc!) zero (label!) right (label!) sgn (label!) done (label!)]
+    (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
+    (ins! (list 'movz (X 17) (imm 0x7fff)))
+    (ins! (list 'cmp (X 16) (X 17)))
+    (bcond! "eq" zero)
+    (ins! (list 'movz (X 17) (imm 16446)))
+    (ins! (list 'sub (X 16) (X 16) (X 17)))
+    (ins! (list 'cmn (X 16) (imm 63)))
+    (bcond! "lt" zero)
+    (ins! (list 'cmp (X 16) (imm 63)))
+    (bcond! "gt" zero)
+    (br! right (fn [off] (list 'tbnz (X 16) (imm 63) (imm off))))
+    (ins! (list 'lsl (X d) (X lo) (X 16)))
+    (b! sgn)
+    (deflabel! right)
+    (ins! (list 'neg (X 17) (X 16)))
+    (ins! (list 'lsr (X d) (X lo) (X 17)))
+    (deflabel! sgn)
+    (br! done (fn [off] (list 'tbz (X hi) (imm 15) (imm off))))
+    (ins! (list 'neg (X d) (X d)))
+    (b! done)
+    (deflabel! zero)
+    (ins! (list 'movz (X d) (imm 0)))
+    (deflabel! done)
+    (wdone! v)
+    {:r d :t :u64 :own true}))
+
+;; the runtime's x87 routines (crt's xadd, xmul and xround as A64): x1 and x2 the operands' registers in the native area, x3
+;; the result's, x15 the return address; they may change x0-x4, x8-x11, x16 and x17 (a wide operation's site holds nothing in
+;; them: every held value is spilled before an operation with an exit, P7 (b)), and branch forward only (no loop, no poll).
+
+(defn- rt-label!
+  "The routine k's entry label, the routine marked as called (epilogue! emits it once)."
+  [k]
+  (or (get-in @*isa-state* [:rt k])
+      (let [l (label!)] (swap! *isa-state* assoc-in [:rt k] l) l)))
+
+(defn- area-addr!
+  "r = the native area's address of the wide register k."
+  [r k]
+  (let [off (wslot-off k)]
+    (if (<= off 4095)
+      (ins! (list 'add (X r) (X 17) (imm off)))
+      (do (mov-imm! r off) (ins! (list 'add (X r) (X 17) (X r)))))))
+
+(defn- x87-call!
+  "The x87 operation h (.Add .Sub .Mul) of the wide registers ka and kb into kd: a native call of the runtime's routine, its
+  failure the slow exit (the operation's step)."
+  [h ka kb kd]
+  (let [entry (rt-label! ({'.Add :xadd '.Sub :xsub '.Mul :xmul} h)) back (label!)]
+    (ins! (list 'ldr (X 17) (ctx env-wslots)))
+    (area-addr! 1 ka) (area-addr! 2 kb) (area-addr! 3 kd)
+    (br! back (fn [off] (list 'adr (X 15) (imm off))))
+    (b! entry)
+    (deflabel! back)
+    (cbnz! 0 (slow-label!))))
+
+(defn- x87-operands!
+  "The routine's start: RoundMode not 0 (crt's fast paths are to nearest's) fails; the operands loaded (a: x8 the significand,
+  x9 the sign and exponent; b: x10, x11, its sign flipped by x4), each finite and normal (xnorm: the integer bit set, the
+  exponent neither 0 nor all ones) or fail; their biased exponents in x16 and x0."
+  [fail]
+  (when *x87-mode*
+    (ins! (list 'ldr (X 16) (ctx env-round)))
+    (ins! (list 'ldr (X 16) (mem (X 16) (imm 0))))
+    (cbnz! 16 fail))
+  (ins! (list 'ldr (X 8) (mem (X 1) (imm 0))))
+  (ins! (list 'ldr (X 9) (mem (X 1) (imm 8))))
+  (ins! (list 'ldr (X 10) (mem (X 2) (imm 0))))
+  (ins! (list 'ldr (X 11) (mem (X 2) (imm 8))))
+  (ins! (list 'eor (X 11) (X 11) (X 4)))
+  (ins! (list 'movz (X 17) (imm 0x7fff)))
+  (doseq [[m se ex] [[8 9 16] [10 11 0]]]
+    (br! fail (fn [off] (list 'tbz (X m) (imm 63) (imm off))))
+    (ins! (list 'and (X ex) (X se) (imm 0x7fff)))
+    (cbz! ex fail)
+    (ins! (list 'cmp (X ex) (X 17)))
+    (bcond! "eq" fail)))
+
+(defn- epilogue!
+  "The runtime's routines the function's sites call, once each, after its body (queue 737)."
+  []
+  (when-let [rt (seq (:rt @*isa-state*))]
+    (let [rt (into {} rt)
+          fail (label!) rnd (label!)]
+      ;; xmul: neg = sa ^ sb; ex = exa + exb - 16446; (hi:lo) = ma * mb; no sticky
+      (when-let [l (:xmul rt)]
+        (deflabel! l)
+        (ins! (list 'movz (X 4) (imm 0)))
+        (x87-operands! fail)
+        (ins! (list 'eor (X 4) (X 9) (X 11)))
+        (ins! (list 'and (X 4) (X 4) (imm 0x8000)))
+        (ins! (list 'add (X 16) (X 16) (X 0)))
+        (ins! (list 'movz (X 17) (imm 16446)))
+        (ins! (list 'sub (X 16) (X 16) (X 17)))
+        (ins! (list 'umulh (X 9) (X 8) (X 10)))
+        (ins! (list 'mul (X 8) (X 8) (X 10)))
+        (ins! (list 'movz (X 1) (imm 0)))
+        (b! rnd))
+      ;; xadd (xsub: b's sign flipped): |a| >= |b| by swapping, b aligned to a in 128 bits with a sticky bit, added or
+      ;; subtracted (less one when sticky), ex = exa - 62
+      (when (or (:xadd rt) (:xsub rt))
+        (let [start (label!) noswap (label!) small (label!) huge (label!) aligned (label!) diff (label!)]
+          (when-let [l (:xsub rt)] (deflabel! l) (ins! (list 'movz (X 4) (imm 0x8000))) (b! start))
+          (when-let [l (:xadd rt)] (deflabel! l) (ins! (list 'movz (X 4) (imm 0))))
+          (deflabel! start)
+          (x87-operands! fail)
+          (ins! (list 'cmp (X 8) (X 10)))
+          (ins! (list 'sbcs '(reg xzr) (X 16) (X 0)))
+          (bcond! "hs" noswap)
+          (doseq [[p q] [[8 10] [9 11] [16 0]]]
+            (ins! (list 'mov (X 1) (X p))) (ins! (list 'mov (X p) (X q))) (ins! (list 'mov (X q) (X 1))))
+          (deflabel! noswap)
+          (ins! (list 'and (X 4) (X 9) (imm 0x8000)))
+          (ins! (list 'eor (X 2) (X 9) (X 11)))
+          (ins! (list 'and (X 2) (X 2) (imm 0x8000)))
+          (ins! (list 'sub (X 0) (X 16) (X 0)))
+          (ins! (list 'sub (X 16) (X 16) (imm 62)))
+          (ins! (list 'lsr (X 9) (X 8) (imm 2)))
+          (ins! (list 'lsl (X 8) (X 8) (imm 62)))
+          (ins! (list 'lsr (X 11) (X 10) (imm 2)))
+          (ins! (list 'lsl (X 10) (X 10) (imm 62)))
+          (ins! (list 'movz (X 1) (imm 0)))
+          (cbz! 0 aligned)
+          (ins! (list 'cmp (X 0) (imm 64)))
+          (bcond! "lo" small)
+          (ins! (list 'cmp (X 0) (imm 126)))
+          (bcond! "hi" huge)
+          ;; 64 <= d <= 126: sticky = ((d = 64 ? 0 : bhi << (128 - d)) | blo) != 0; blo = bhi >> (d - 64); bhi = 0
+          (ins! (list 'neg (X 17) (X 0)))
+          (ins! (list 'lsl (X 17) (X 11) (X 17)))
+          (ins! (list 'cmp (X 0) (imm 64)))
+          (ins! (list 'csel (X 17) '(reg xzr) (X 17) 'eq))
+          (ins! (list 'orr (X 17) (X 17) (X 10)))
+          (ins! (list 'cmp (X 17) (imm 0)))
+          (ins! (list 'cset (X 1) 'ne))
+          (ins! (list 'sub (X 17) (X 0) (imm 64)))
+          (ins! (list 'lsr (X 10) (X 11) (X 17)))
+          (ins! (list 'movz (X 11) (imm 0)))
+          (b! aligned)
+          ;; 0 < d < 64: sticky = (blo << (64 - d)) != 0; blo = (blo >> d) | (bhi << (64 - d)); bhi >>= d
+          (deflabel! small)
+          (ins! (list 'neg (X 17) (X 0)))
+          (ins! (list 'lsl (X 1) (X 10) (X 17)))
+          (ins! (list 'lsr (X 10) (X 10) (X 0)))
+          (ins! (list 'lsl (X 17) (X 11) (X 17)))
+          (ins! (list 'orr (X 10) (X 10) (X 17)))
+          (ins! (list 'lsr (X 11) (X 11) (X 0)))
+          (ins! (list 'cmp (X 1) (imm 0)))
+          (ins! (list 'cset (X 1) 'ne))
+          (b! aligned)
+          ;; d > 126: b is all sticky
+          (deflabel! huge)
+          (ins! (list 'movz (X 1) (imm 1)))
+          (ins! (list 'movz (X 10) (imm 0)))
+          (ins! (list 'movz (X 11) (imm 0)))
+          (deflabel! aligned)
+          (cbnz! 2 diff)
+          (ins! (list 'adds (X 8) (X 8) (X 10)))
+          (ins! (list 'adc (X 9) (X 9) (X 11)))
+          (b! rnd)
+          (deflabel! diff)
+          (ins! (list 'subs (X 8) (X 8) (X 10)))
+          (ins! (list 'sbc (X 9) (X 9) (X 11)))
+          (ins! (list 'subs (X 8) (X 8) (X 1)))
+          (ins! (list 'sbc (X 9) (X 9) '(reg xzr)))))
+      ;; xround: (hi:lo) x9:x8 normalized (its top bit at 127, k its leading zeros: s = 64 - k), n the top 64 bits, the rest
+      ;; with the sticky bit or-ed in its last; to nearest even; ex = x16 + s in [1, 0x7ffe] or fail; then FE_INEXACT when
+      ;; inexact, the result's limbs and count 2 into x3's register; x0 0
+      (let [khigh (label!) knorm (label!) up (label!) noup (label!) exact (label!)]
+        (deflabel! rnd)
+        (ins! (list 'orr (X 17) (X 9) (X 8)))
+        (cbz! 17 fail)
+        (cbz! 9 khigh)
+        (ins! (list 'clz (X 0) (X 9)))
+        (ins! (list 'lsl (X 9) (X 9) (X 0)))
+        (ins! (list 'lsr (X 17) (X 8) (imm 1)))
+        (ins! (list 'mvn (X 2) (X 0)))
+        (ins! (list 'lsr (X 17) (X 17) (X 2)))
+        (ins! (list 'orr (X 9) (X 9) (X 17)))
+        (ins! (list 'lsl (X 8) (X 8) (X 0)))
+        (b! knorm)
+        (deflabel! khigh)
+        (ins! (list 'clz (X 0) (X 8)))
+        (ins! (list 'lsl (X 9) (X 8) (X 0)))
+        (ins! (list 'movz (X 8) (imm 0)))
+        (ins! (list 'add (X 0) (X 0) (imm 64)))
+        (deflabel! knorm)
+        (ins! (list 'movz (X 17) (imm 64)))
+        (ins! (list 'sub (X 0) (X 17) (X 0)))
+        (ins! (list 'add (X 16) (X 16) (X 0)))
+        (ins! (list 'orr (X 8) (X 8) (X 1)))
+        (when *x87-round*
+          (ins! (list 'movz (X 17) (imm 0x8000) '(shift lsl (imm 48))))
+          (ins! (list 'cmp (X 8) (X 17)))
+          (bcond! "lo" noup)
+          (bcond! "hi" up)
+          (br! noup (fn [off] (list 'tbz (X 9) (imm 0) (imm off))))
+          (deflabel! up)
+          (ins! (list 'adds (X 9) (X 9) (imm 1)))
+          (bcond! "cc" noup)
+          (ins! (list 'movz (X 9) (imm 0x8000) '(shift lsl (imm 48))))
+          (ins! (list 'add (X 16) (X 16) (imm 1))))
+        (deflabel! noup)
+        (ins! (list 'cmp (X 16) (imm 1)))
+        (bcond! "lt" fail)
+        (ins! (list 'movz (X 17) (imm 0x7ffe)))
+        (ins! (list 'cmp (X 16) (X 17)))
+        (bcond! "gt" fail)
+        (cbz! 8 exact)
+        (when *x87-inexact*
+          (ins! (list 'ldr (X 17) (ctx env-fflags)))
+          (ins! (list 'ldr (X 0) (mem (X 17) (imm 0))))
+          (ins! (list 'orr (X 0) (X 0) (imm 32)))
+          (ins! (list 'str (X 0) (mem (X 17) (imm 0)))))
+        (deflabel! exact)
+        (ins! (list 'orr (X 16) (X 16) (X 4)))
+        (ins! (list 'str (X 9) (mem (X 3) (imm 0))))
+        (ins! (list 'str (X 16) (mem (X 3) (imm 8))))
+        (ins! (list 'movz (X 17) (imm 2)))
+        (ins! (list 'str (X 17) (mem (X 3) (imm (wcount-off)))))
+        (ins! (list 'movz (X 0) (imm 0)))
+        (ins! (list 'br (X 15))))
+      (deflabel! fail)
+      (ins! (list 'movz (X 0) (imm 1)))
+      (ins! (list 'br (X 15))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; wide values of more than 128 bits (queue 737, the three-word scheme extended): a register of the native area takes the
+;; function's stride (its largest wide type's limbs and their count, *wstride*), so such a value lives there too, written
+;; natively or by an exit's copy back. Their templates go limb by limb through the area, never holding a value in registers:
+;; constants, loads and stores, add, sub (the carry chain over flags kept by the loads and stores between), and, or, xor, not,
+;; neg, conversions between wide types and from and to the integers, compares and truth; multiplication, division and shifts
+;; stay their steps.
+
+(defn- area!
+  "The native area's address for the wide registers ks (queue 737): x17, moved by the 4 KiB pages that bring a register's words
+  within an ldr's reach (its offset past 32760 bytes: many registers of a wide stride); registers of another page through
+  a temporary of their own. limb-mem then addresses their limbs; area-done! frees the temporaries."
+  [& ks]
+  (let [ks (distinct ks)
+        pg (fn [k] (let [o (wslot-off k)] (if (<= (+ o (wcount-off)) 32760) 0 (bit-and o -4096))))
+        pages (distinct (map pg ks))
+        regs (into {} (map-indexed (fn [i p] [p (if (zero? i) 17 (alloc!))]) pages))]
+    (doseq [p pages :let [r (regs p)]]
+      (ins! (list 'ldr (X r) (ctx env-wslots)))
+      (when (pos? p)
+        (when (> (bit-shift-right p 12) 4095) (refuse "native" nil "a wide register too far"))
+        (ins! (list 'add (X r) (X r) (imm (bit-shift-right p 12)) '(shift lsl (imm 12))))))
+    (swap! *isa-state* assoc :wp (into {} (map (fn [k] [k [(regs (pg k)) (- (wslot-off k) (pg k))]]) ks))
+           :wp-temps (vec (remove #{17} (vals regs))))))
+
+(defn- area-done! []
+  (doseq [r (:wp-temps @*isa-state*)] (release! r))
+  (swap! *isa-state* dissoc :wp :wp-temps))
+
+(defn- limb-mem
+  "The i-th word of the wide register k, as area! addressed it."
+  [k i]
+  (let [[r o] (or (get-in @*isa-state* [:wp k]) (refuse "native" nil "the wide register " k " not addressed"))]
+    (mem (X r) (imm (+ o (* 8 i))))))
+
+(defn- mfix!
+  "crt's fix of the top limb in r of a value of t (its bits above N sign-extended or cleared)."
+  [t r]
+  (let [b (mod (:n t) 64)]
+    (when (pos? b) (ins! (list (if (:signed t) 'sbfx 'ubfx) (X r) (X r) (imm 0) (imm b))))))
+
+(defn- mcount! [t kd]
+  (ins! (list 'movz (X 16) (imm (:limbs t))))
+  (ins! (list 'str (X 16) (limb-mem kd (dec *wstride*)))))
+
+(defn- mcheck! [t]
+  (when (> (:limbs t) (dec *wstride*)) (refuse "native" nil "a wide type of more limbs than the area's (" (:name t) ")"))
+  (when-not (wint? t) (refuse "native" nil "a wide type of more than 128 bits of a floating format (" (:name t) ")")))
+
+(defn- wk
+  "The wide operand x (a ($w I) hole) of the operation e: its register in the native area."
+  [x e]
+  (let [a (when (and (flat/hole? x) (= '$w (first x))) ((:in e) (second x)))]
+    (when-not (and (vector? a) (= :w (first a))) (refuse "native" nil "a wide operand not a register: " (pr-str x)))
+    (second a)))
+
+(defn- mem-shift!
+  "crt's Shl or Shr (h) of the area's register ka of t (more than two limbs) by the count value cv into kd, unrolled over the
+  limbs (no loop: no poll): the count n (N or more: 64 L, every limb shifted out), its limbs ls = n >> 6, its bits n mod 64
+  (A64's shifts by a register take it modulo 64). Result limb i is the operand's limb j = i + ls (Shr) or i - ls (Shl)
+  shifted by the bits, or'ed with its neighbour's (j + 1 or j - 1) shifted the other way by 64 minus the bits ((x << 1) <<
+  ~n, (x >> 1) >> ~n: 0 for no bits). A limb outside the operand is the fill (Shr: the sign's, or 0; Shl: 0); its index is
+  clamped to L first, the register's count word, so every load stays in the register's words."
+  [h t ka kd cv r1 r2]
+  (when (= ka kd) (refuse "native" nil "a shift into its operand's register"))
+  (let [L (:limbs t) shl (= h '.Shl)
+        [c cown] (reg! cv)
+        n (alloc!) ls (alloc!) pa (alloc!) fill (alloc!) j (alloc!)]
+    (area! ka kd)
+    ;; pa = the operand's first limb's address
+    (let [[ra oa] (get-in @*isa-state* [:wp ka])]
+      (mov-imm! 16 oa)
+      (ins! (list 'add (X pa) (X ra) (X 16))))
+    ;; n = c, or 64 L when c >= N
+    (mov-imm! 16 (:n t))
+    (ins! (list 'cmp (X c) (X 16)))
+    (mov-imm! 16 (* 64 L))
+    (ins! (list 'csel (X n) (X c) (X 16) 'lo))
+    (when cown (release! c))
+    (ins! (list 'lsr (X ls) (X n) (imm 6)))
+    (if (and (not shl) (:signed t))
+      (do (ins! (list 'ldr (X fill) (mem (X pa) (imm (* 8 (dec L))))))
+          (ins! (list 'asr (X fill) (X fill) (imm 63))))
+      (ins! (list 'movz (X fill) (imm 0))))
+    (let [limb! (fn [dst i d]
+                  ;; dst = the operand's limb i + d + ls (Shr) or i + d - ls (Shl), or the fill outside it
+                  (if shl
+                    (do (mov-imm! j (+ i d))
+                        (ins! (list 'subs (X j) (X j) (X ls)))
+                        (ins! (list 'movz (X 16) (imm L)))
+                        (ins! (list 'csel (X j) (X j) (X 16) 'ge)))
+                    (do (ins! (list 'add (X j) (X ls) (imm (+ i d))))
+                        (ins! (list 'cmp (X j) (imm L)))
+                        (ins! (list 'movz (X 16) (imm L)))
+                        (ins! (list 'csel (X j) (X j) (X 16) 'lo))))
+                  (ins! (list 'add (X 16) (X pa) (X j) '(shift lsl (imm 3))))
+                  (ins! (list 'ldr (X dst) (mem (X 16) (imm 0))))
+                  (ins! (list 'cmp (X j) (imm L)))
+                  (ins! (list 'csel (X dst) (X fill) (X dst) 'eq)))]
+      (doseq [i (range L)]
+        (limb! r1 i 0)
+        (limb! r2 i (if shl -1 1))
+        (ins! (list 'mvn (X 16) (X n)))
+        (if shl
+          (do (ins! (list 'lsl (X r1) (X r1) (X n)))
+              (ins! (list 'lsr (X r2) (X r2) (imm 1)))
+              (ins! (list 'lsr (X r2) (X r2) (X 16))))
+          (do (ins! (list 'lsr (X r1) (X r1) (X n)))
+              (ins! (list 'lsl (X r2) (X r2) (imm 1)))
+              (ins! (list 'lsl (X r2) (X r2) (X 16)))))
+        (ins! (list 'orr (X r1) (X r1) (X r2)))
+        (when (= i (dec L)) (mfix! t r1))
+        (ins! (list 'str (X r1) (limb-mem kd i)))))
+    (doseq [r [n ls pa fill j]] (release! r))))
+
+(defn- wide-mem!
+  "A table operation's resolved body whose result, of type t, has more than two limbs (or reads such a value): its template
+  into the area's register kd, or a refusal (the operation's step)."
+  [kd t body e]
+  (mcheck! t)
+  (let [L (:limbs t) h (when (seq? body) (first body))
+        r1 (alloc!) r2 (alloc!)]
+    (cond
+      (and (flat/hole? body) (= '$wconst (first body)))
+      (let [[_ tk vk] body ls (wconst-all (wtype (get (:as e) tk)) (nm (get (:as e) vk)))]
+        (area! kd)
+        (doseq [[i l] (map-indexed vector ls)] (mov-imm! r1 l) (ins! (list 'str (X r1) (limb-mem kd i)))))
+      (= h '.LoadWide)
+      (let [[_ m a tx] body]
+        (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+        (let [[r own] (reg! (gen a e {})) hp (host-range! r (:size t) false)]
+          (when own (release! r))
+          (area! kd)
+          (doseq [i (range L)]
+            (ins! (list 'ldr (X r1) (mem (X hp) (imm (* 8 i)))))
+            (when (= i (dec L)) (mfix! t r1))
+            (ins! (list 'str (X r1) (limb-mem kd i))))
+          (release! hp)))
+      (= h 'let-bind)
+      ;; crt's StoreWide of the value normalized (wst): its limbs into memory and into the result's register
+      (let [[_ _k [v nx] [th sx rv]] body
+            [_ m a tx vv] (when (seq? sx) sx)]
+        (when-not (and (seq? nx) (= '.Norm (first nx)) (= 'then th) (= v rv) (seq? sx) (= '.StoreWide (first sx)) (= v vv) (= '($M) m))
+          (refuse "native" nil "a wide body " (pr-str body)))
+        (let [ks (wk (nth nx 2) e)
+              [r own] (reg! (gen a e {})) hp (host-range! r (:size t) true)]
+          (when own (release! r))
+          (area! ks kd)
+          (doseq [i (range L)]
+            (ins! (list 'ldr (X r1) (limb-mem ks i)))
+            (when (= i (dec L)) (mfix! t r1))
+            (ins! (list 'str (X r1) (mem (X hp) (imm (* 8 i)))))
+            (ins! (list 'str (X r1) (limb-mem kd i))))
+          (release! hp)))
+      ('#{.Add .Sub .And .Or .Xor} h)
+      (let [[_ _ a b] body ka (wk a e) kb (wk b e)
+            [m0 mi] ('{.Add [adds adcs] .Sub [subs sbcs] .And [and and] .Or [orr orr] .Xor [eor eor]} h)]
+        (area! ka kb kd)
+        (doseq [i (range L)]
+          (ins! (list 'ldr (X r1) (limb-mem ka i)))
+          (ins! (list 'ldr (X r2) (limb-mem kb i)))
+          (ins! (list (if (or (zero? i) (not *wcarry*)) m0 mi) (X r1) (X r1) (X r2)))
+          (when (= i (dec L)) (mfix! t r1))
+          (ins! (list 'str (X r1) (limb-mem kd i)))))
+      ('#{.Neg .Not} h)
+      (let [ka (wk (nth body 2) e)]
+        (area! ka kd)
+        (doseq [i (range L)]
+          (ins! (list 'ldr (X r1) (limb-mem ka i)))
+          (ins! (if (= h '.Not) (list 'mvn (X r1) (X r1)) (list (if (zero? i) 'negs 'ngcs) (X r1) (X r1))))
+          (when (= i (dec L)) (mfix! t r1))
+          (ins! (list 'str (X r1) (limb-mem kd i)))))
+      (= h '.Conv)
+      ;; from any integer type (its limbs in the area), extended by its signedness (its top limb's sign: the area's values are
+      ;; fixed), to t
+      (let [[_ _ a fx] body f (wtype (get (:as e) (flat/hole-key fx))) ka (wk a e)]
+        (when-not (wint? f) (refuse "native" nil "a conversion of " (:name f)))
+        (mcheck! f)
+        (area! ka kd)
+        (let [Lf (:limbs f)]
+          (when (< Lf L)
+            (if (:signed f)
+              (do (ins! (list 'ldr (X r2) (limb-mem ka (dec Lf)))) (ins! (list 'asr (X r2) (X r2) (imm 63))))
+              (ins! (list 'movz (X r2) (imm 0)))))
+          (doseq [i (range L)]
+            (let [r (if (< i Lf) (do (ins! (list 'ldr (X r1) (limb-mem ka i))) r1) r2)]
+              (if (= i (dec L))
+                (do (when (not= r r1) (ins! (list 'mov (X r1) (X r)))) (mfix! t r1) (ins! (list 'str (X r1) (limb-mem kd i))))
+                (ins! (list 'str (X r) (limb-mem kd i))))))))
+      ('#{crt/WFromInt64 crt/WFromUint64} h)
+      (let [[r own] (reg! (gen (nth body 2) e {}))]
+        (if (= h 'crt/WFromInt64) (ins! (list 'asr (X r2) (X r) (imm 63))) (ins! (list 'movz (X r2) (imm 0))))
+        (area! kd)
+        (ins! (list 'str (X r) (limb-mem kd 0)))
+        (when own (release! r))
+        (doseq [i (range 1 L)]
+          (if (= i (dec L))
+            (do (ins! (list 'mov (X r1) (X r2))) (mfix! t r1) (ins! (list 'str (X r1) (limb-mem kd i))))
+            (ins! (list 'str (X r2) (limb-mem kd i))))))
+      ('#{.Shl .Shr} h)
+      (mem-shift! h t (wk (nth body 2) e) kd (gen (nth body 3) e {}) r1 r2)
+      :else (refuse "native" nil "a wide body of more than 128 bits: " (if h (str h) (pr-str body))))
+    (release! r1) (release! r2)
+    (mcount! t kd)
+    (area-done!)))
+
+(defn- mem-wtest
+  "crt's IsZero of the area's register k of t (more than two limbs), its truth when truth, as 0 or 1."
+  [t k truth]
+  (mcheck! t)
+  (let [d (alloc!)]
+    (area! k)
+    (ins! (list 'ldr (X 16) (limb-mem k 0)))
+    (doseq [i (range 1 (:limbs t))]
+      (ins! (list 'ldr (X d) (limb-mem k i)))
+      (ins! (list 'orr (X 16) (X 16) (X d))))
+    (area-done!)
+    (ins! (list 'cmp (X 16) (imm 0)))
+    (ins! (list 'cset (X d) (if truth 'ne 'eq)))
+    {:r d :t :bool :own true}))
+
+(defn- mem-wcmp
+  "(op (crt's Cmp t a b) 0) over the area's registers ka and kb of t (more than two limbs), as 0 or 1: equality by the limbs'
+  exclusive ors, an order by the subtraction's flags over all limbs (b - a for > and <=)."
+  [op t ka kb]
+  (mcheck! t)
+  (let [d (alloc!) r (alloc!)]
+    (area! ka kb)
+    (if (#{'== '!=} op)
+      (do (ins! (list 'movz (X 16) (imm 0)))
+          (doseq [i (range (:limbs t))]
+            (ins! (list 'ldr (X d) (limb-mem ka i)))
+            (ins! (list 'ldr (X r) (limb-mem kb i)))
+            (ins! (list 'eor (X d) (X d) (X r)))
+            (ins! (list 'orr (X 16) (X 16) (X d))))
+          (ins! (list 'cmp (X 16) (imm 0))))
+      (let [[x y] (if (#{'< '>=} op) [ka kb] [kb ka])]
+        (doseq [i (range (:limbs t))]
+          (ins! (list 'ldr (X d) (limb-mem x i)))
+          (ins! (list 'ldr (X r) (limb-mem y i)))
+          (ins! (if (zero? i) (list 'cmp (X d) (X r)) (list 'sbcs '(reg xzr) (X d) (X r)))))))
+    (release! r)
+    (area-done!)
+    (ins! (list 'cset (X d) (symbol (case op == "eq" != "ne" (< >) (if (:signed t) "lt" "lo") (>= <=) (if (:signed t) "ge" "hs")))))
+    {:r d :t :bool :own true}))
+
 
 (defn- gen
   "The value of a resolved body's expression x: e the operation ({:as :in}), env the bound ?names."
@@ -866,12 +1423,19 @@
       (cond
         (or (wide-heads h) ('#{.Uint64 .Float64 .Float32} h)) (gen-wide h as e env)
         (and (= h 'not) (seq? (first as)) (= '.IsZero (ffirst as)))
-        (let [[_ tx w] (first as)] (gen-wtest (wt tx e env) (gen w e env) true))
-        (= h '.IsZero) (let [[tx w] as] (gen-wtest (wt tx e env) (gen w e env) false))
+        (let [[_ tx w] (first as) t (wt tx e env) v (gen w e env)]
+          (if (and (> (:limbs t) 2) (contains? v :wslot)) (mem-wtest t (:wslot v) true) (gen-wtest t v true)))
+        (= h '.IsZero) (let [[tx w] as t (wt tx e env) v (gen w e env)]
+                         (if (and (> (:limbs t) 2) (contains? v :wslot)) (mem-wtest t (:wslot v) false) (gen-wtest t v false)))
+        (= h '.CmpOp) (let [[tx opx a b] as]
+                        (gen-qcmp (wt tx e env) (if (string? opx) opx (nm (hole-attr (:as e) opx))) (gen a e env) (gen b e env)))
         (and (cmp-conds h) (seq? (first as)) (= '.Cmp (ffirst as)))
         (let [[_ tx a b] (first as)]
           (when-not (= 0 (second as)) (refuse "native" nil "a wide comparison with " (pr-str (second as))))
-          (gen-wcmp h (wt tx e env) (gen a e env) (gen b e env)))
+          (let [t (wt tx e env) va (gen a e env) vb (gen b e env)]
+            (if (and (> (:limbs t) 2) (contains? va :wslot) (contains? vb :wslot))
+              (mem-wcmp h t (:wslot va) (:wslot vb))
+              (gen-wcmp h t va vb))))
         (and (#{'let-stable 'let-bind} h) (wexpr? (first (rest (second as)))))
         ;; a wide value bound: its registers (or its constant, or its register not loaded) while the body runs
         (let [[_k [v ex] body] as
@@ -1292,9 +1856,22 @@
       (fslot! 'str d (or (get *fregs* res) (refuse "native" nil "the value " res " has no float register")))
       (when own (frelease! d)))
     (and res (= :w rcls))
-    (let [t (wtype (or (:ty as) (refuse "native" nil "a wide result without its type")))]
-      (wcheck! t false "a result")
-      (wslot-st! (or (get *wregs* res) (refuse "native" nil "the value " res " has no wide register")) (gen body e {}) t))
+    (let [t (wtype (or (:ty as) (refuse "native" nil "a wide result without its type")))
+          kw (or (get *wregs* res) (refuse "native" nil "the value " res " has no wide register"))]
+      (when (<= (:limbs t) 2) (wcheck! t false "a result"))
+      (cond
+        ;; more than 128 bits: through the area, limb by limb (queue 737)
+        (> (:limbs t) 2) (wide-mem! kw t body e)
+        (and (seq? body) ('#{.Add .Sub .Mul} (first body)) (:float t) (= 80 (:n t))
+             (every? #(and (flat/hole? %) (= '$w (first %))) (drop 2 body)))
+        ;; x87's addition, subtraction, multiplication: a native call of the runtime's routine (queue 737)
+        (let [[ka kb] (map (fn [h] (let [a ((:in e) (second h))]
+                                     (when-not (and (vector? a) (= :w (first a))) (refuse "native" nil "the wide operand " (second h) " not wide"))
+                                     (second a)))
+                           (drop 2 body))]
+          (when-not (= (wtype (get as (flat/hole-key (second body)))) t) (refuse "native" nil "an x87 operation of another type"))
+          (x87-call! (first body) ka kb kw))
+        :else (wslot-st! kw (gen body e {}) t)))
     res
     (let [v (gen body e {})]
       (if (and *pending* (*pendable* res) (nil? @*slow*)
@@ -1371,12 +1948,30 @@
   (ins! (list 'str (X 16) (mem (X 17) (imm (* 8 b))))))
 
 (defn- copy-w!
-  "The wide register at the native area's offset oa copied to ob, its three words (control of class w's yield, queue 692)."
+  "The wide register at the native area's offset oa copied to ob, its words (its limbs and their count: control of class w's
+  yield, queue 692; as many as the function's stride, queue 737)."
   [oa ob]
-  (ins! (list 'ldr (X 17) (ctx env-wslots)))
-  (doseq [i [0 8 16]]
-    (ins! (list 'ldr (X 16) (mem (X 17) (imm (+ oa i)))))
-    (ins! (list 'str (X 16) (mem (X 17) (imm (+ ob i)))))))
+  (let [ka (quot oa (* 8 *wstride*)) kb (quot ob (* 8 *wstride*))]
+    (area! ka kb)
+    (doseq [i (range *wstride*)]
+      (ins! (list 'ldr (X 16) (limb-mem ka i)))
+      (ins! (list 'str (X 16) (limb-mem kb i))))
+    (area-done!)))
+
+(defn- copy-w-checked!
+  "A yield of no known type (queue 737): the wide register at oa copied to ob when the area holds it (its count not 0), else
+  the copy exit code (Go copies its value)."
+  [oa ob code]
+  (let [go (label!) done (label!) ka (quot oa (* 8 *wstride*))]
+    (area! ka)
+    (ins! (list 'ldr (X 16) (limb-mem ka (dec *wstride*))))
+    (area-done!)
+    (cbz! 16 go)
+    (copy-w! oa ob)
+    (b! done)
+    (deflabel! go)
+    (exit! code)
+    (deflabel! done)))
 
 (defn- assemble
   "The items laid out and encoded: [[[WORD FORM] ...] LABEL-OFFSETS]."
@@ -1392,5 +1987,5 @@
   {:name "arm64" :header "arbace-native 1 arm64" :unit "words" :temps temps :ftemps ftemps
    :b! b! :bcond! bcond! :cbz! cbz! :cbnz! cbnz! :mov-imm! mov-imm! :slot-ld! slot-ld! :slot-st! slot-st! :exit! exit!
    :return! return! :cmp-rr! (fn [a b] (ins! (list 'cmp (X a) (X b))))
-   :table-body! table-body! :spill-forms spill-forms :direct-call! direct-call! :igoto! igoto! :copy-f! copy-f! :copy-w! copy-w!
-   :prologue! prologue! :assemble assemble :code-lines code-lines :mutate mutate-lines})
+   :table-body! table-body! :spill-forms spill-forms :direct-call! direct-call! :igoto! igoto! :copy-f! copy-f! :copy-w! copy-w! :copy-w-checked! copy-w-checked! :max-limbs 16
+   :prologue! prologue! :epilogue! epilogue! :assemble assemble :code-lines code-lines :mutate mutate-lines})
