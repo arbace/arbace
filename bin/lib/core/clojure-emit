@@ -93,12 +93,16 @@ run_tree() {
   sed -i "s|NAMESPACES|$imp|" "$m/cljrun/main.ae"; sed -i "s|RESOURCES|$res|" "$m/cljrun.ae"
 }
 
-# run_check PROG NAME: the oracle's recorded forms and zip's test on PROG
+# run_cases_on PROG FORMS...: the oracle's recorded cases on PROG
+run_cases_on() { local p=$1 f=; shift; f=$(printf ",$root/test/oracle/expected/forms/%s.edn" "$@"); RUN_CASES=${f#,} timeout 300 "$p" "$root/test/core/clojure/run/cases.ae" 2>&1; }
+
+# run_check PROG NAME: the oracle's recorded cases and zip's test on PROG
 run_check() {
   local st=0 o
-  o=$(cd "$root" && bin/oracle check "$1 /dev/stdin" $run_forms 2>&1) || st=1
-  printf '%s\n' "$o" | tail -"${RUN_TAIL:-3}" | sed "s/^/$2: oracle: /"
-  o=$("$1" "$root/test/core/clojure/run/zip.ae" 2>&1) || st=1
+  o=$(run_cases_on "$1" $run_cases) || st=1
+  printf '%s\n' "$o" | tail -"${RUN_TAIL:-8}" | sed "s/^/$2: /"
+  [ "$(printf '%s\n' "$o" | tail -1)" = "cases: 223 of 223" ] || st=1
+  o=$(timeout 300 "$1" "$root/test/core/clojure/run/zip.ae" 2>&1) || st=1
   printf '%s\n' "$o" | sed "s/^/$2: /" | head -5
   [ "$(printf '%s\n' "$o" | tail -1)" = "zip: 24 of 24" ] || st=1
   [ $st = 0 ] && echo "$2: ok" || echo "$2: FAILED"
@@ -108,16 +112,15 @@ run_check() {
 # run_mutant DIR: the core's program with test/core/clojure/run/mutant.edn's function, Go's build alone: Clojure's test of walk must
 # fail on it, and pass on the program itself
 run_mutant() {
-  local w=$1/core o st
+  local w=$1/core o
   . "$root/bin/lib/repr-go-host.bash"; o=$(cd "$root" && bin/jrt overlay | tail -1) || return 1
-  (cd "$root" && HEAVY_MEM_GIB=12 heavy_run bin/build-go --line-file --print-cache "$1/print-cache" --work "$w/work-mutant" -o "$w/prog-mutant" --overlay "$o" \
+  (cd "$root" && HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-12} heavy_run bin/build-go --line-file --print-cache "$1/print-cache" --work "$w/work-mutant" -o "$w/prog-mutant" --overlay "$o" \
      --root "$root/x509roots" --mutant "$root/test/core/clojure/run/mutant.edn" --main arbace/cmd/cljrun "$w/j2g/prog") > "$w/mutant.log" 2>&1 \
     || { tail -5 "$w/mutant.log"; echo "run: FAILED: the mutant's build ($w/mutant.log)"; return 1; }
-  (cd "$root" && bin/oracle check "$w/prog /dev/stdin" harvest/clojure_walk) > "$w/unmutated.txt" 2>&1 || { tail -3 "$w/unmutated.txt"; echo "mutant: FAILED: the program itself fails the test"; return 1; }
-  st=0; (cd "$root" && bin/oracle check "$w/prog-mutant /dev/stdin" harvest/clojure_walk) > "$w/mutant.txt" 2>&1 || st=$?
-  # a program that does not start proves nothing: the case of the function must be the only one to fail
-  o=$(grep -oE '[0-9]+ mismatches' "$w/mutant.txt" | head -1); grep '^== ' "$w/mutant.txt" | head -1 | sed 's/^/mutant: /'
-  if [ $st != 0 ] && [ "$o" = "1 mismatches" ] && grep -q stringify "$root/.tmp/oracle/check.txt"; then echo "mutant: caught"; return 0; fi
+  [ "$(run_cases_on "$w/prog" harvest/clojure_walk | tail -1)" = "cases: 8 of 8" ] || { echo "mutant: FAILED: the program itself fails the test"; return 1; }
+  # a program that does not start proves nothing: the function's case must be the only one to fail
+  o=$(run_cases_on "$w/prog-mutant" harvest/clojure_walk); printf '%s\n' "$o" | sed 's/^/mutant: /' | head -5
+  if [ "$(printf '%s\n' "$o" | tail -1)" = "cases: 7 of 8" ] && printf '%s\n' "$o" | grep -q "^cases: .*stringify-keys"; then echo "mutant: caught"; return 0; fi
   echo "mutant: MISSED"; return 1
 }
 
@@ -125,7 +128,8 @@ run_mutant() {
 run_nss="arbace.walk arbace.set arbace.string arbace.zip"
 # what they load of the source: arbace.core and its files, and no tool of the run that compiles them
 run_sources="core core/protocols core_bean core_classes core_deftype core_print core_proxy genclass gvec instant java/io set string uuid walk zip"
-run_forms="harvest/clojure_walk harvest/clojure_set harvest/string forms/strings forms/collections forms/polymorphism forms/destructuring_macros"
+# the oracle's records of Clojure's tests of them (its driver needs reflection the program does not hold: test/core/clojure/run/cases.ae)
+run_cases="harvest/clojure_walk harvest/clojure_set harvest/string"
 run() {
   local dir=$1 st=0 s x w sw exe n m res imp pk; shift
   mkdir -p "$dir" && dir=$(cd "$dir" && pwd) || return 1
@@ -145,7 +149,7 @@ run() {
       j2g) for x in ${RUN_SIDES:-c2j core}; do w=$dir/$x; local roots=()
           for n in $run_sources; do roots+=(--root "arbace.${n//\//.}__init"); done
           rm -rf "$w/j2g"
-          (cd "$root" && J2G_MEM=1 J2G_WINDOW=512 J2G_STREAM=1 GOMAXPROCS=${RUN_PROCS:-6} J2G_JOBS=${RUN_PROCS:-6} GOMEMLIMIT=7GiB HEAVY_MEM_GIB=9 heavy_run bin/j2g \
+          (cd "$root" && J2G_MEM=1 J2G_WINDOW=512 J2G_STREAM=1 GOMAXPROCS=${RUN_PROCS:-6} J2G_JOBS=${RUN_PROCS:-6} GOMEMLIMIT=7GiB HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-9} heavy_run bin/j2g \
              --lang --jdk jdk/forms --input "$w/aot" --root arbace.lang.RT --root 'arbace.lang.Compiler#loadFile' --root 'java.util.Properties#setProperty' \
              "${roots[@]}" --main "$w/main" --out "$w/j2g") > "$w/j2g.log" 2>&1 || { tail -3 "$w/j2g.log"; echo "run: FAILED: $x's j2g ($w/j2g.log)"; return 1; }
           # a class j2g cannot analyze is made a stub, and the run goes on: a failure here, named
@@ -155,7 +159,7 @@ run() {
       forms) GOFORMS_KNOWN=$root/test/core/clojure/run/goforms.edn GOFORMS_A=$dir/c2j/j2g/prog GOFORMS_B=$dir/core/j2g/prog arbace_tool "$root/test/core/clojure/run/goforms.ae" || st=1 ;;
       build) . "$root/bin/lib/repr-go-host.bash"; x=$(cd "$root" && ARBACE_HOST_EXE=$exe bin/jrt overlay | tail -1) || return 1
         for n in ${RUN_SIDES:-c2j core}; do w=$dir/$n; rm -rf "$w/work"
-          (cd "$root" && HEAVY_MEM_GIB=12 heavy_run bin/build-go --line-file --print-cache "$dir/print-cache" --work "$w/work" -o "$w/prog" --overlay "$x" \
+          (cd "$root" && HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-12} heavy_run bin/build-go --line-file --print-cache "$dir/print-cache" --work "$w/work" -o "$w/prog" --overlay "$x" \
              --root "$root/x509roots" --main arbace/cmd/cljrun "$w/j2g/prog") > "$w/build.log" 2>&1 || { tail -5 "$w/build.log"; echo "run: FAILED: $n's build ($w/build.log)"; return 1; }
           echo "$n: $(wc -c < "$w/prog") bytes"
         done ;;

@@ -1,13 +1,25 @@
 ;; bin/core-kernel clojure-emit --run's main package (doc/core/SPEC.md §33.12): the runtime, the compiled namespaces it imports, and
 ;; no more of the JDK than they reach. It loads the file its first argument names, evaluated, on the thread main; a namespace the
-;; file requires is its compiled code, for RT.load finds its source among the resources and its loader in the program.
+;; file requires is its compiled code (RT's own initializer first: entered by Compiler's, RT/load would read a LOADER not yet made), for RT.load finds its source among the resources and its loader in the program.
 (in-ns 'go.arbace.cmd.cljrun)
 
 (go/file "main.go" :imports [[embed "embed"] [fs "io/fs"] [os "os"] [jrt "arbace/jrt"] [lang "arbace/lang"] NAMESPACES])
 
 (go/var ^{:go/embed ["res"] :tag embed/FS :doc "resources are the compiled namespaces' sources.\n"} resources)
 
+;; Four classes the compiled namespaces import by name and none uses here: no root of j2g's reaches them, so the program has the names
+;; and no code of theirs (a proxy, or reflection on an array, does not work in it).
+(go/func named "named defines a class of the name alone.\n" [^string name ^int32 mods ^jrt/Kind kind]
+  (when (== (jrt/ForName name) nil)
+    (let [info (addr (lit jrt/ClassInfo :Name name :Modifiers mods :Kind kind :IsInstance (fn ^bool [^any x] (return false))))]
+      (when (!= kind jrt/KindInterface) (set! (.-Super info) jrt/Object_class))
+      (jrt/Define info))))
+
 (go/func main []
   (let [(values sub err) (fs/Sub resources "res")]
     (when (== err nil) (jrt/SetHost (jrt/ProgramHost sub))))
-  (os/Exit (jrt/RunMain (fn [] (lang/Compiler_LoadFile_String__O (jrt/Str (aget os/Args 1)))))))
+  (named "arbace.lang.IProxy" 1537 jrt/KindInterface)
+  (range [_ n (lit (slice string) "java.lang.reflect.Array" "java.lang.reflect.Constructor" "java.util.Date")] (named n 1 jrt/KindClass))
+  ;; arbace.spec is no part of the program: a macro's form is not checked
+  (jrt/System_SetProperty_String_String__String (jrt/Str "arbace.spec.skip-macros") (jrt/Str "true"))
+  (os/Exit (jrt/RunMain (fn [] (lang/RT_Init) (lang/Compiler_LoadFile_String__O (jrt/Str (aget os/Args 1)))))))

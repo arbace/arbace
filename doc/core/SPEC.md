@@ -21877,7 +21877,7 @@ sources are embedded; they are not evaluated.
 What is judged: the Java forms (§33.3); the Go forms, declaration by declaration, by signature and by what each body uses and how often
 (`test/core/clojure/run/goforms.ae`: names of locals and nesting are each side's own); the run, against the oracle's recorded results
 of the assertions of Clojure's tests of walk, set and string and four files of Arbace's own forms, and 24 cases of zip by hand.
-The mutant (`test/core/clojure/run/mutant.edn`) is one function of the core's compiled arbace.walk that gives its argument back: the case
+The mutant (`test/core/clojure/run/mutant.edn`) is one function of the core's compiled arbace.walk that gives nil: the case
 of that function, and no other, must fail.
 
 @@RESULTS@@
