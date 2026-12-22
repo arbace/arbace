@@ -996,3 +996,26 @@ The user ruled (three rounds of questions, 16:01 to 16:29 UTC), each as recommen
 
 core-steps-essential-r2-1222 (b78c28e69): core-control and the Scheme, Wasm, OCaml, Go, Python and JavaScript samples are essential; CLAUDE.md and doc/LAYOUT.md name them. bin/gate --plan simulates 8:06 of wall time; these steps have never passed in a gate, so their own times count as 0 there.
 spec-fix-1222 (a97e60b85): of 23 places where the plan's audit found a document and the code apart, 21 are corrected, one was the audit's error, and one stays open: the heading of doc/core/SPEC.md §12.8 says FL7 to FL11 were ruled on 12-16, and no record of that ruling was found.
+
+## 2026-12-22 16:48 UTC: the dialects flat and scf take their new versions
+
+Two landings of today had changed a dialect's definitions with its version unchanged, so `bin/core-kernel enc dialects` failed on main: flat by C's atomics (56826617d, the entry of 15:01) and scf by the cleanup scope of the kernel slices (967ecb54f). flat is 5 and scf 12 now
+(test/core/dialects.edn), and the check passes. Keys that hold a dialect's version move; every record over them is owed at the final head already. The local landing script runs the check from now on. The first was found by the author of cr8-types-1222, the second by running the check.
+
+## 2026-12-22 16:57 UTC: cr12-regs2-1222 and rt-controls-1222 land
+
+cr12-regs2-1222 (bdb252b2e; doc/core/BACKEND-PILOT.md §32): the register allocator's second step, still switched off by default (by the user's word it becomes the default when the whole native sample passes at the final head): slow paths out of line, a compare joined to its branch, windows for writable slabs.
+On arm64 hardware the benchmark binary-trees went from 7,010 to 670 ms, 46 rows passed and 800 random programs gave the same results two ways. The non-author review found no wrong result on amd64 (239 new random programs, 948 runs; windows under threads, signals and longjmp) and three small gaps in the checks, closed: the registers' check now follows the leaf register, and
+two rules have tests that see them broken. One case the check cannot see is written down in §32. The slice also cures the templates' check, which failed on main for both processors since cr12-exe2-1222: an executable's own instruction forms are enumerated apart from the loader's, whose list did not grow. On the merged tree
+that check gives 4 judged, 0 failed, for each processor. core-native-sample and core-native-decode name bin/lib/core/regs among their inputs now. Owed at the final head: native-sample whole on both processors, off and loop. Merged later: the cure of arm64's float slots (mlir-native-1222).
+
+rt-controls-1222 (9232c112f): three negative controls of C's print round trip paired files of two corpora while each part of the step runs one, so they never judged anything. They judge now, each found on stage 0; two of them change the reference's own text by a stated edit, because their corpus has no honest partner. rotation-controls-test fails on a
+C control that no part can judge. One C++ control is paired again (not run). Not cured: C's :gcc-digest control and C++'s no-elide2-vs-io, which no step judges. Found by the review of the crops' steps (fail-open-1222).
+
+## 2026-12-22 17:03 UTC: fail-open-1222 and mlir-mask-1222 land
+
+fail-open-1222 (2233239e2; test/gate/fail-open-*-test.bash, 15 of them): gate steps of eleven crops could pass without judging anything: a listed test that the corpus lacks was dropped without a word, a run of no rows gave status 0, a control whose subject never ran was not missed. Each case fails by name now, with a small test of its own. No record changed. The
+non-author review found no right run that would now fail, and four more holes of the same kind, cured. The sweep behind it (its report is in the queue) lists others, which fail-open-2-1222 takes. The 15 tests pass on the merged tree; the changed steps have not run in a gate yet, so a wrong new refusal would show there first.
+
+mlir-mask-1222 (63c67bbf3; doc/core/SPEC.md §35.11): a wrong result on main, on the core's evaluator: MLIR's vector.constant_mask of no dimensions was always on, [0] as well as [1]. It came with the sparse and scalable vectors of this morning (4f8ace8b3) and was found when that slice's programs were run natively. The other operations that walk an attribute's list beside a type's dimensions were read and are sound. The new
+program passes on both FileCheck and its mutant fails (arm64). Owed: the whole mlir-flat sample.

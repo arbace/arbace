@@ -3,8 +3,9 @@
 ;; text the image records (x86i's Inst.Text), inside a whitelist of the templates' instructions and amd64's ABI rules (no write
 ;; of RSP, RBP, R14 or X15, no RSP- or RBP-based access: no red zone; R15 only in a -buildmode=exe executable); then the boundary
 ;; set: every direct branch's target, every RIP-relative lea's, the body's offset, the native entry and every exit's resume an
-;; instruction start of the sweep; a backward branch only a poll's jne (dec r13 before it, mov eax, YIELD and ret after it, the
-;; yield resuming at its target); the native entry the 15-byte poll; the indirect jumps only jmp *%rcx in its three fixed
+;; instruction start of the sweep; no loop without a poll's jne (dec r13 before it, mov eax, YIELD and ret after it, the
+;; yield resuming at its target) or an exit to Go: any other backward branch only where no way through the code comes round again
+;; (unpolled: a cold path laid out after the code it goes back to, §32); the native entry the 15-byte poll; the indirect jumps only jmp *%rcx in its three fixed
 ;; templates. Pure Go, built on every host (the file's name names no GOARCH): the VM (arm64) checks amd64's images statically
 ;; (tools/flatrun --native-check).
 (in-ns 'go.arbace.coreflat) (go/file "check_x86.go" :imports [
@@ -126,6 +127,40 @@
                  (or (and (== (aget f 0) "MOV64rm") (== (aget f 2) "RSI") (!= (aget f 1) "RSI") (!= (aget f 1) "RBX") (!= (aget f 1) "R13"))
                      (and (== (aget f 0) "MOVSDrm") (== (aget f 2) "RDX")))))))
 
+(go/func unpolled "unpolled looks for a loop of the code without a poll or an exit to Go: a and b are each instruction's two ways on (the next\ninstruction, a branch's target; -1 none), a poll's jne without its target and nothing after an exit, so that a cycle of them is\nsuch a loop. A backward branch on one, -1 when there is none.\n" ^int [^{:tag (slice int)} a ^{:tag (slice int)} b]
+  (let [state (make (slice uint8) (len a)) ; 0 not seen, 1 on the path, 2 done
+        taken (make (slice uint8) (len a))
+        path (make (slice int) 0 (len a))]
+    (for [r 0] (< r (len a)) (inc! r)
+      (when (!= (aget state r) 0)
+        (continue))
+      (aset state r 1)
+      (set! path (append path r))
+      (while (> (len path) 0)
+        (let [i (aget path (- (len path) 1))
+              j -1]
+          (when (== (aget taken i) 2)
+            (aset state i 2)
+            (set! path (subslice path 0 (- (len path) 1)))
+            (continue))
+          (if (== (aget taken i) 0) (set! j (aget a i)) (set! j (aget b i)))
+          (aset taken i (+ (aget taken i) 1))
+          (when (< j 0)
+            (continue))
+          (when (== (aget state j) 0)
+            (aset state j 1)
+            (set! path (append path j))
+            (continue))
+          ;; round again: the cycle is the path from j to i and the way back to j; one of its ways goes backward
+          (when (== (aget state j) 1)
+            (let [k (- (len path) 1)
+                  to j]
+              (while (< (aget path k) to)
+                (set! to (aget path k))
+                (set! k (- k 1)))
+              (return (aget path k)))))))
+    (return -1)))
+
 (go/func isYieldTo "isYieldTo is whether the exit code is a yield of f resuming at off.\n" ^bool [^{:tag (* nativeFn)} f ^int code ^int off]
   (let [k (- code 2)]
     (return (and (>= k 0) (< k (len (.-Exits f))) (.-Yield (aget (.-Exits f) k)) (== (conv int (.-Resume (aget (.-Exits f) k))) off)))))
@@ -146,6 +181,14 @@
     (when (== (.-Name d) "ST_FP80m")
       (set! from 111))
     (return (or (!= err nil) (!= (aget (.-MI d) 2) "") (and (>= at from) (< at 124))))))
+
+(go/func ctxInX86 "ctxInX86 is whether an instruction's memory at the context (RBX) stays inside its words (§32): the operand is its base, a\nscale, an index (none) and an offset.\n" ^bool [^{:tag (* x86i/Inst)} d]
+  (range [j o (.-MI d)]
+    (when (and (== o "RBX") (< (+ j 4) (len (.-MI d))) (== (aget (.-MI d) (+ j 1)) "1"))
+      (let [(values at err) (strconv/Atoi (aget (.-MI d) (+ j 3)))]
+        (when (or (!= err nil) (!= (aget (.-MI d) (+ j 2)) "") (< at 0) (> (+ at 8) (* 8 ctxWords)))
+          (return false)))))
+  (return true))
 
 (go/func x87Check "x87Check is the x87's discipline (cr12-x87-1222, CR12-P45): the x87 stack is empty and the control word Go's wherever the\ncode leaves (a return, an indirect jump), is entered or goes back (a back edge), so that no path of a template leaves\neither changed. Go's control word is the one fnstcw stored: no other instruction may write its place or the operation's by
 the context's register (a store through another register is not seen here, as no store is). The state (the stack's depth, whether fldcw set the operation's control word) follows the code in its\norder, a branch's target taking its own: the same on every way into an instruction, each operation's operands on the\nstack, never more than two. Its refusal, \"\" when it holds.\n" ^string [^{:tag (* nativeFn)} f ^{:tag (slice (* x86i/Inst))} ds ^{:tag (map int int)} starts]
@@ -194,7 +237,7 @@ the context's register (a store through another register is not seen here, as no
         (when [(values rel ok) (x86Rel d)] ok
           (let [j (- (aget starts (+ (.-Off (aget ins i)) (.-Len (aget ins i)) rel)) 1)]
             (cond
-              (<= j i) (when (!= st 1)
+              (<= j i) (when (or (!= st 1) (!= (aget at j) 1))
                          (return (fmt/Sprintf "x87: instruction %d at %d (%s) goes back with the x87's stack or control word changed" i (.-Off (aget ins i)) t)))
               (== (aget at j) 0) (aset at j st)
               (!= (aget at j) st)
@@ -202,6 +245,8 @@ the context's register (a store through another register is not seen here, as no
           (when (== (.-Name d) "JMP_4")
             (set! st 0)))))
     (return "")))
+
+(go/const ^{:doc "x86Results are the registers a native call's results come in beside rax: r8, r9 (a wide one's) and xmm0.\n"} x86Results 0x100000300)
 
 (go/func checkX86 "checkX86 is amd64's check of a function (CR12-A8 (a), A9 (a)): its refusal, \"\" when it passed, and what it counted.\n" [^{:tag (* nativeFn)} f] :results [string x86Stats]
   (let [^x86Stats st (zero x86Stats)
@@ -233,17 +278,36 @@ the context's register (a store through another register is not seen here, as no
     (set! (.-Insts st) (len ins))
     (set! (.-Bytes st) (len code))
     (let [isStart (fn ^bool [^int off] (return (> (aget starts off) 0)))
-          textAt (fn ^string [^int i] (when (or (< i 0) (>= i (len ins))) (return "")) (return (.-Text (aget ins i))))]
+          textAt (fn ^string [^int i] (when (or (< i 0) (>= i (len ins))) (return "")) (return (.-Text (aget ins i))))
+          ;; each instruction's ways on, for unpolled; loose, whether a backward branch is no poll's
+          next (make (slice int) (len ins))
+          other (make (slice int) (len ins))
+          ;; for lostReg: each branch's target, each instruction's registers, and where none holds a value but a native call's results
+          to (make (slice int) (len ins))
+          regs (make (slice regSets) (len ins))
+          at (make (map int uint64))
+          loose false]
       (range [i d ds]
         (let [off (.-Off (aget ins i))
               end (+ off (.-Len (aget ins i)))]
+          (aset next i (+ i 1))
+          (aset other i -1)
+          (aset to i -1)
+          (aset regs i (regsX86 d))
+          (when (or (== (.-Name d) "RET64") (== (.-Name d) "JMP64r") (== (.-Name d) "JMP_4") (== i (- (len ins) 1)))
+            (aset next i -1))
           ;; a direct branch: its target an instruction start; a backward one a poll's jne
           (when [(values rel ok) (x86Rel d)] ok
             (let [target (+ end rel)]
               (inc! (.-Branches st))
               (when (not (isStart target))
                 (return (fmt/Sprintf "boundary: instruction %d at %d (%s) jumps to %d, not an instruction's start" i off (.-Text (aget ins i)) target) st))
-              (when (<= target off)
+              (aset other i (- (aget starts target) 1))
+              (aset to i (- (aget starts target) 1))
+              (when (and (<= target off) (!= (textAt (- i 1)) "DEC64r R13 R13"))
+                (set! loose true))
+              (when (and (<= target off) (== (textAt (- i 1)) "DEC64r R13 R13"))
+                (aset other i -1)
                 ;; the poll's stub (§30.3): stores into the frame's slots before the yield, which resumes at the target or at
                 ;; loads from the frame's slots that run into it
                 (let [y (+ i 1)]
@@ -253,18 +317,24 @@ the context's register (a store through another register is not seen here, as no
                         to target]
                     (when (and (>= c 2) (< (- c 2) (len (.-Exits f))))
                       (set! to (conv int (.-Resume (aget (.-Exits f) (- c 2))))))
-                    (when (or (!= (.-Text (aget ins i)) (fmt/Sprintf "JCC_4 %d 5" rel)) (!= (textAt (- i 1)) "DEC64r R13 R13")
+                    (when (or (!= (.-Text (aget ins i)) (fmt/Sprintf "JCC_4 %d 5" rel))
                               (!= (textAt (+ y 1)) "RET64") (not (isYieldTo f c to)) (> to target) (not (isStart to)))
                       (return (fmt/Sprintf "poll: instruction %d at %d (%s), a back edge to %d, without its poll" i off (.-Text (aget ins i)) target) st))
                     (for [k (- (aget starts to) 1)] (< k (- (aget starts target) 1)) (inc! k)
                       (when (not (slotMove (textAt k) false))
                         (return (fmt/Sprintf "poll: instruction %d at %d (%s), between a yield's resume at %d and its back edge's target %d, is no load of a slot" k (.-Off (aget ins k)) (textAt k) to target) st)))))
                 (inc! (.-Polls st)))))
+          (when (not (ctxInX86 d))
+            (return (fmt/Sprintf "context: instruction %d at %d (%s) reaches past the context's %d words" i off (.-Text (aget ins i)) ctxWords) st))
           ;; a RIP-relative lea: the prologue's start, a native call's return address
           (when (and (== (.-Name d) "LEA64r") (>= (len (.-MI d)) 5) (== (aget (.-MI d) 1) "RIP"))
             (let [(values disp err) (strconv/Atoi (aget (.-MI d) 4))]
               (when (or (!= err nil) (not (isStart (+ end disp))))
                 (return (fmt/Sprintf "boundary: instruction %d at %d (%s) takes the address %d, not an instruction's start" i off (.-Text (aget ins i)) (+ end disp)) st))
+              ;; a native call comes back there: a way on, for unpolled
+              (when (> disp 0)
+                (aset other i (- (aget starts (+ end disp)) 1))
+                (aset at (- (aget starts (+ end disp)) 1) x86Results))
               (inc! (.-Leas st))))
           ;; the indirect jumps: jmp *%rcx in its fixed templates only, the instruction before it the prologue's add (RCX the
           ;; resume offset plus the start), a native call's last context store (RCX the callee's entry from fntab, checked not
@@ -275,7 +345,19 @@ the context's register (a store through another register is not seen here, as no
                         (not (or (== p "ADD64rr RCX RCX RDX") (== p "MOV64mr RBX 1 - 160 - R12") (== p "MOV64mr RBX 1 - 200 - RAX")
                                  (== p "MOV64mr RBX 1 - 200 - RDX"))))
                 (return (fmt/Sprintf "jump: instruction %d at %d (%s after %s) outside its fixed templates" i off (.Text d) p) st))
-              (inc! (.-Jumps st)))))))
+              (inc! (.-Jumps st))))))
+      (range [_ x (.-Exits f)]
+        (when [k (aget starts (conv int (.-Resume x)))] (and (not (.-Ret x)) (> k 0))
+          (aset at (- k 1) 0)))
+      (when [k (aget starts (.-Body f))] (> k 0)
+        (aset at (- k 1) 0))
+      (when [(values i b) (lostReg regs next to at)] (and (>= i 0) (> (len (.-Exits f)) 0)) ; (the enumeration's forms have none)
+        (return (fmt/Sprintf "register: %s is read after instruction %d at %d, where Go or a native call comes back, and nothing has loaded it" (regName b "r" "xmm") i (.-Off (aget ins i))) st))
+      (when [i (lostLeaf regs next to at (lit (slice int) 0 (- (aget starts (.-NEntry f)) 1)))] (and (>= i 0) (> (len (.-Exits f)) 0))
+        (return (fmt/Sprintf "register: r12 is read by instruction %d at %d (%s), on some way the arena's top still, and nothing has loaded it" i (.-Off (aget ins i)) (.-Text (aget ins i))) st))
+      (when loose
+        (when [i (unpolled next other)] (>= i 0)
+          (return (fmt/Sprintf "poll: instruction %d at %d (%s), a back edge to %d, without its poll" i (.-Off (aget ins i)) (.-Text (aget ins i)) (.-Off (aget ins (aget other i)))) st))))
     ;; the x87's stack and control word (after the branches: each target is an instruction's start)
     (when [w (x87Check f ds starts)] (!= w "")
       (return w st))
