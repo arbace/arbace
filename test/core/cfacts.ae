@@ -1,0 +1,87 @@
+(ns core.cfacts
+  "The check of arbace.kernel.cfacts' pointer parameters (doc/core/SPEC.md §15.7.1), for bin/core-kernel cfacts.
+
+  -main ROOT    test/core/kernel/cfacts-ptr-params.c raised and read as a whole program: each //: answer beside a function against
+                pointer-params', every pointer parameter answered once, and cfacts-ptr-rungs.c (rungs-by-hand's shapes) the
+                same; the first read as one unit of several, every external function's
+                parameter - external; then a mutant a cause of ptr-causes and a rule of rule-rows, turned off: each must change
+                every row that names it, and no other but one resting on it."
+  (:require [arbace.string :as str]
+            [arbace.kernel :as k]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.kernel.cfacts :as facts]
+            [arbace.repr.c.host :as host]))
+
+(def ^:private fixture "test/core/kernel/cfacts-ptr-params.c")
+(def ^:private rungs "test/core/kernel/cfacts-ptr-rungs.c")
+
+(defn- answer "A parameter's answer as the fixture writes it." [{:keys [shape cause length borrow] nul :null}]
+  (if cause
+    (str "- " (name (first cause)) (when (and (#{:passed-out :passed-to :pass-builtin :source} (first cause)) (second cause))
+                                     (str " " (let [d (second cause)] (if (keyword? d) (name d) d)))))
+    (str (name shape) (when nul " null") (when length (str " len " (:name length) (when (:inclusive length) "="))) (when borrow (str " borrow " (name (first borrow)))))))
+
+(defn- answers [u opts] (into (sorted-map) (for [p (facts/pointer-params u opts)] [(str (:fn p) "." (:name p)) (answer p)])))
+
+(defn- expected [text]
+  (into (sorted-map) (for [l (str/split-lines text) :let [[_ a] (re-find #"//: (.*)$" l)] :when a x (str/split a #", ")
+                           :let [[_ k v] (re-find #"^(\S+) (.*\S)\s*$" x)]] [k v])))
+
+(defn- raised [root ^String path]
+  (let [h (host/load-host (str root "/test/c/host")) t (cs/read-tu h ["-std=gnu23"] root path)]
+    (when-not (= :ok (:status t)) (throw (ex-info (str path ": " (:message t)) {})))
+    (cs/raise [t] path)))
+
+(defn- differences [want got] (vec (for [k (sort (set (concat (keys want) (keys got)))) :when (not= (want k) (got k))] [k (want k) (got k)])))
+
+(def ^:private rule-rows
+  "The rules that are no cause, and the rows each holds: turned off, these and no other change."
+  {:out ["give_late.p" "give_maybe.p"], :leaf ["asks.p" "asks_cast.p" "sized.p" "undo.p"], :words ["in_asm.p"]})
+
+(def ^:private no-row
+  "The causes no row of one whole program can show: :declined and :external (their own readings, below), :defined-twice (two units' definitions
+  of a name, a link error but for weak ones), :other (a consumer the flow does not know)."
+  #{:declined :external :defined-twice :other})
+
+(defn- cause-of [a] (when a (some-> (or (re-find #"^- (\S+)" a) (re-find #" borrow (\S+)" a)) second keyword)))
+
+(defn- check! [root]
+  (let [u (raised root fixture) want (expected (slurp (str root "/" fixture)))
+        ru (raised root rungs) rwant (expected (slurp (str root "/" rungs)))
+        fail (atom 0)
+        say (fn [ok? msg] (when-not ok? (swap! fail inc)) (println (str "   " (if ok? "ok   " "FAIL ") msg)))
+        judge (fn [f u want] (let [d (differences want (answers u {:whole? true}))]
+                               (doseq [[k w g] d] (println (str "        " k ": want " (or w "nothing") ", got " (or g "nothing"))))
+                               (say (empty? d) (str f ": " (count want) " parameters"))))]
+    (judge fixture u want)
+    (judge rungs ru rwant)
+    (let [g (answers u {})]
+      (say (and (= "- external" (g "called.p")) (= "slice" (g "third.p"))) "one unit of several: an external function's parameter - external"))
+    ;; :calls names each call by its operation, and where its argument points
+    (let [ops (into {} (for [o (facts/ops-of (:forms u))] [(:id (k/op-opts o)) o]))
+          ps (facts/pointer-params u {:whole? true})
+          bump (first (filter #(= "bump" (:fn %)) ps)) ahead (first (filter #(= "ahead" (:fn %)) ps))]
+      (say (and (every? (fn [p] (every? #(let [o (ops (:op %))] (and o (= 'core.call (facts/op-nm o)) (= (:fn p) (facts/callee o)))) (:calls p))) ps)
+                (= ["main" :auto [] {:c 0} 1] ((juxt :caller (comp first :root :from) (comp :path :from) (comp :pos :from) (comp :n :from)) (first (:calls bump))))
+                (= [{:c 2} 4] ((juxt (comp :pos :from) (comp :n :from)) (first (:calls ahead)))))
+           (str (reduce + (map (comp count :calls) ps)) " calls, each by its operation; an object's address, an element's")))
+    (let [g (answers ru {:whole? true :decline #(when (= ["pairs" "base"] [(:fn %) (:name %)]) "no slice yet")})
+          h (answers u {:whole? true :decline #(when (= ["sturm" "c"] [(:fn %) (:name %)]) "no slice yet")})]
+      (say (and (= "- declined" (g "pairs.base")) (= "- from-parameter" (g "swap.a"))) "a parameter declined: what it gives falls with it")
+      (say (= ["- declined" "- passed-to sturm" "- passed-to bisect" "slice len n"] (map h ["sturm.c" "bisect.c" "halve.c" "bisect.b"]))
+           "a parameter declined: what is passed to it falls with it, around the cycle"))
+    (let [base (answers u {:whole? true})
+          off (fn [r] (mapv first (differences base (binding [facts/*ptr-rule-off* r] (answers u {:whole? true})))))
+          line (fn [r rows c]
+                 ;; a row that changes though it names another cause rests on one of the mutant's (passed to it, given from it, the address it
+                 ;; kept)
+                 (let [more (remove (set rows) c) rests #{:passed-to :from-parameter :address-kept}
+                       ok (and (seq rows) (empty? (remove (set c) rows)) (every? #(rests (cause-of (want %))) more))]
+                   (say ok (str "without " (name r) ": " (if ok (str/join " " (sort c)) (str "want " (pr-str (sort rows)) ", changed " (pr-str (sort c))))))))]
+      (doseq [[r rows] (sort rule-rows)] (line r rows (off r)))
+      (doseq [r facts/ptr-causes :when (not (no-row r))]
+        (line r (vec (for [[k a] want :when (= r (cause-of a))] k)) (off r))))
+    (println (str "cfacts: " (if (zero? (long @fail)) "ok" (str @fail " FAIL"))))
+    (when (pos? (long @fail)) (System/exit 1))))
+
+(defn -main [root] (check! root))
