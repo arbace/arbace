@@ -2511,8 +2511,8 @@ L3; read from gcc's source, its -fsyntax-only owed to the oracle tier). Until th
 the checker folded every such constant modulo 2^w (`(int)1e10` 1410065408 everywhere), which neither gcc's fold nor its run
 gives. The controls: test/c/run/ftoi-static.c, ftoi-auto.c and ftoi-vla.c (their own verdicts, gcc's values from its source),
 and test/c/refused/ftoi-enum.c, ftoi-case.c, ftoi-constexpr.c and ftoi-file-array.c (gcc's refusals as dg-error directives, judged by bin/ci dg
-as test/c/corpora.edn's :ci-refused, in test/c/essential-dg.txt; ftoi-file-array.c's refusal the builder's, test/c/dg-wording.edn's
-:builder-refusals; test/c/refused/README); gcc's runs and -fsyntax-only of all seven are owed to the oracle tier. Other integer
+as test/c/corpora.edn's :ci-refused, in test/c/essential-dg.txt; ftoi-file-array.c's refusal the builder's until queue 838's file-scope variably
+modified check made it the checker's, in gcc's words, at task 892's merge; test/c/refused/README); gcc's runs and -fsyntax-only of all seven are owed to the oracle tier. Other integer
 constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
 nil there, which its own rules take.
 
