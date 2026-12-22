@@ -124,6 +124,7 @@
             [arbace.kernel.cstruct :as cs]
             [arbace.kernel.cgo.census :as census]
             [arbace.kernel.cgo :as cgo]
+            [arbace.kernel.c2r.refs :as refs]
             [arbace.repr.c.host :as host]
             [arbace.c.build :as build]
             [arbace.repr.rust.print :as rpr]
@@ -188,6 +189,10 @@
 ;; test/core/kernel/c2r-controls.c and refused by the judge it names (bin/lib/core/c2r's c2r_faults)
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [nm] (= fault nm))
+
+;; the reference rungs (K2-Q8 (a), SPEC §15.7.2; arbace.kernel.c2r.refs): C2R_REFS=1 prints them; off, today's text byte for byte
+(def ^:dynamic *refs* (= "1" (System/getenv "C2R_REFS")))
+(def ^:dynamic *declined* {})   ; the parameters a printing of the program refused, [FN I] -> why (translate-program)
 
 (def ^:dynamic *wrap* :method)   ; SPEC §15.3 (K2-Q3): wrapping_*; :widen (C2R_WRAP=widen) the casts through a wider type, the run judge's interim (G1)
 
@@ -809,6 +814,7 @@
 (defn- cnd "v as a Rust bool." [v]
   (cond
     (= 'bool (:t v)) (:e v)
+    (:rv v) (refs/truth v)
     (vec-t? (:t v)) (machine! :vector "a vector as a condition")
     (va-t? (:t v)) (machine! :va "a va_list as a condition")
     (f80-t? (:t v)) (list '! (:e (f80-rel '== v f80-zero)))
@@ -1029,7 +1035,7 @@
   literal, named in the order of their first use), the pointer `&raw const STR_n as T` (G2 and G3 closed: rust-front runs it)."
   [v t]
   (let [;; a wide string (L\"..\", u\"..\", U\"..\": 20010325-1) its units, a static [T; N] of its element type
-        s (if (vector? (:str v)) [:w (:et v) (conj (:str v) 0)] (str (:str v) "\u0000"))
+        s (cond (vector? (:str v)) [:w (:et v) (conj (:str v) 0)] (:chars v) [:chars (str (:str v) "\u0000")] :else (str (:str v) "\u0000"))
         strs (:strs *p*)
         sym (or (some (fn [[b y]] (when (= b s) y)) @strs)
                 (let [taken (set (map str (vals (:rname *p*))))
@@ -1469,6 +1475,18 @@
 (declare enclose read-place block-stmts value-of-region value-of-region* effect-region stmt-forms init-value fold-heads function-uses call-value*
          const-init? bare-addrs compound-lit)
 
+(declare place-of)
+(defn- refs-env
+  "What arbace.kernel.c2r.refs takes of the printer: the function's state, and the printer's functions it calls."
+  []
+  {:f *f* :plan (:refs *p*) :prod *prod* :cons *cons* :rtype rtype :to-int to-int :fresh! fresh! :in-unsafe in-unsafe :place-of place-of
+   :read-place read-place
+   ;; a compound literal as the value it is (its consumers' loads)
+   :literal (fn [op args] (binding [*cons* (assoc *cons* (first (results op)) [["flat.load" 0]])] (compound-lit op args)))
+   ;; a string literal as an array of C's char: a wide one's its units, a char's c2r_rt::chars of its bytes when char is signed
+   :chars (fn [v] (if (or (vector? (:str v)) (:uchar *p*)) (nth (second (:e (str-ptr v (str-type v)))) 2)
+                    (nth (second (:e (str-ptr (assoc v :chars true) (str-type v)))) 2)))})
+
 (defn- addr-form
   "A pointer value's or a constant's address as usize (§15.3: pointers compared and subtracted as addresses, r02's spelling); a
   function pointer's by its bits (reinterp)."
@@ -1829,10 +1847,11 @@
   [p]
   (if-not (:fx p)
     [nil p]
+    (or (when (:refs *p*) (refs/bind-place (refs-env) p))
     (let [q (fresh! "q")
           f (list '&raw 'mut (:p p))]
       [(list 'let q (if (:unsafe p) (in-unsafe f) f))
-       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)))])))
+       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)))]))))
 
 (declare update-place*)
 (defn- update-place
@@ -2083,7 +2102,8 @@
         ;; 818-D1: a C function's long double parameter or result is x87's in the psABI's classes, no Rust type's
         _ (when (and (not own) (some #(#{:ldouble :float64x :complex} (:k (ct %))) (cons (:ret ft) (:params ft))))
             (machine! :wide (str "a long double or complex value to or from the C function " cname)))
-        [forms binds bound] (bound-args args params nil own)
+        [forms binds bound] (or (when (:refs *p*) (refs/call (refs-env) op args (fn [i v] (arg-for v (get params i) own))))
+                                (bound-args args params nil own))
         f (if own (get (:rname *p*) cname) (symbol cname))
         _ (when own (swap! *f* update :callees conj cname))
         _ (when-not (or own sh) (weak-ref! cname))
@@ -2659,8 +2679,10 @@
 (defn- op-value
   "An operation's value from its operands' values."
   [op]
-  (let [n (oname op) a (attrs op) args (if (= n "place.ref") [] (mapv take-val (operands op)))]
-    (case n
+  (let [n (oname op) a (attrs op) args (if (= n "place.ref") [] (mapv take-val (operands op)))
+        rv (when (:refs *p*) (refs/value (refs-env) op args))]
+    (case (if rv "ref" n)
+      "ref" rv
       "core.lit" (let [t (:c.type a) t (if (and (map? (un t)) (:k (un t))) t (:c.lit-type a))
                        c (when-not (cplx-t? (scalar-t t)) (lit-const op))]
                    (cond
@@ -4437,6 +4459,7 @@
               ;; a `va_list *` parameter (818-D5): a *mut VaList
               _ (doseq [[i p] (map-indexed vector params) :when (va-ptr-tag? (get (va-proto t) i))]
                   (swap! *f* update :vap (fnil conj #{}) (first (results p))))
+              _ (swap! *f* merge (refs/fn-state (:refs *p*) name (:names @*f*) params *prod* (map second (k/all-ops [op]))))
               stmts (block-stmts (remove #(= "place.param" (oname %)) ops))
               ;; a function body that is one block: its statements
               stmts (if (and (= 1 (count stmts)) (seq? (first stmts)) (= 'do (ffirst stmts))
@@ -4470,7 +4493,8 @@
                         pds params)
               pset (vec (for [d pds :when (:frame d)] (set-form {:sbase (:frame d) :unsafe true} (:sym d))))
               stmts (if (seq pset) (into pset stmts) stmts)
-              ps (vec (mapcat (fn [{:keys [pv sym type]}] [(if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type)]) pds))
+              _ (refs/check (:refs *p*) (:refs @*f*) name stmts (map second (k/all-ops [op])))
+              ps (vec (mapcat (fn [{:keys [pv sym type] :as d}] (or (refs/param (:refs @*f*) d ty-form (contains? (:mut @*f*) pv)) [(if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type)])) pds))
               fname (get (:rname *p*) name)
               ;; C's main as musl's crt starts it (§15.1): argc and argv, unnamed in C
               ps (if (and main? (empty? ps)) ['_argc 'i32 '_argv (list '*mut (list '*mut 'i8))] ps)
@@ -4821,7 +4845,7 @@
 (defn- static-muts
   "The file-scope statics the unit writes or lets the address of out (stored, updated, addressed, decayed into anything but an
   index): each a static mut (§15.3), the rest Rust statics."
-  [unit]
+  [unit & [lent]]
   (let [ops (vec (for [[_ o] (k/all-ops (:forms unit))] o))
         prod (into {} (for [o ops r (results o)] [r o]))
         cons (let [m (HashMap.)]
@@ -4834,7 +4858,8 @@
                    ("place.index" "place.member" "flat.decay" "num.part") (root (first (operands o)))
                    nil)))]
     (set (keep identity
-               (for [o ops]
+               ;; (lent: the addresses refs/plan gives as shared references alone)
+               (for [o ops :when (not (contains? lent (:id (k/op-opts o))))]
                  (case (oname o)
                    ("flat.store" "flat.update" "flat.addr") (root (first (operands o)))
                    "flat.decay" (when-not (every? #(= ["place.index" 0] %) (.get cons (first (results o)))) (root (first (operands o))))
@@ -5271,6 +5296,12 @@
                                    (.wrapping_add p 16)))
                    "vla_size" '(pub fn vla_size [p (*mut u8)] -> usize (unsafe (.read (as (.wrapping_sub p 16) (*mut usize)))))
                    "vla_free" '(pub fn vla_free [p (*mut u8)] (unsafe (if (!= (as p usize) 0) (free p))))
+                   ;; (SPEC §15.7.2) a string literal's bytes as C's signed char
+                   "chars" '(pub const fn (chars (const N usize)) [s (& [u8 N])] -> [i8 N]
+                              (let (mut r) (:repeat 0 N))
+                              (let (mut i) 0)
+                              (while (< i N) (= (:index r i) (as (:index s i) i8)) (= i (+ i 1)))
+                              r)
                    "alloca_mark" '(pub fn alloca_mark [] -> (*mut u8) (unsafe (.read (&raw const ALLOCA))))
                    "alloca_release" '(pub fn alloca_release [m (*mut u8)]
                                        (unsafe
@@ -5510,7 +5541,7 @@
       (list 'rs/macro-call 'core.arch/global_asm!
           (list :tt (str "(" (str/join ", " (concat [lit] (map #(str "sym " %) syms) ["options(att_syntax)"])) ")"))))))
 
-(defn translate-program
+(defn- translate-program*
   "A raised unit's Rust file: {:forms :ok bool :rungs {name :S|:V|:U|:D|:refused} :why {name [class why]} :census {name rung}
   :reached [names] :unsafe N :raw N}."
   [unit id uchar & [no-builtin shape link]]
@@ -5740,6 +5771,8 @@
                             :let [[_ m] (asm-parts o)] op (concat (:outputs m) (:inputs m)) n (c-names (operand-expr op))
                             :when (and (contains? vars n) (not (reg-vars n)))]
                         n))
+        ;; (SPEC §15.7.2) the parameters printed as references
+        rplan (when *refs* (refs/plan unit {:whole? (nil? shape) :declined *declined* :skip #(when (contains? shims %) "a C shim's function")}))
         shim-why (into {} (for [[n w] shim-why] [n (if-let [[k v] (outl n)] (if (= k :why) v w) w)]))
         shim-why (apply dissoc shim-why (keys outline))
         ;; (865's fix round, the review's F9 and F3) the type names a function declares (block-scope typedefs, struct, union
@@ -5837,7 +5870,7 @@
         own-abort (own-abort? fns defined vars)
         statics (atom (vec (concat (sort ext-vars) (sort (remove #(or (ext-vars %) (and (shim-own %) (not (fault? "shim-static-dup")))) (into used-vars asm-vars))))))
         rt (atom #{})]
-    (binding [*p* {:enames (when (:object link) (set (mapcat #(obj-refs (:op %)) fns))) :imms imms :imm-refs imm-refs :u u :outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :dtags dtags :benums benums :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
+    (binding [*p* {:refs rplan :enames (when (:object link) (set (mapcat #(obj-refs (:op %)) fns))) :imms imms :imm-refs imm-refs :u u :outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :dtags dtags :benums benums :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
                    ;; (weak-ref!) the names an object alone declares weak, or a weakref, and does not define
                    :weak-refs (when (and (:object link) (not (fault? "weak-ref")))
                                 (set (for [[nm ga] gattrs :when (or (contains? ga "weakref")
@@ -5845,7 +5878,7 @@
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
                    :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (:object link) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
+                   :snames (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
@@ -5919,7 +5952,8 @@
                                           [(symbol-attr n (and ext? (weak-printed? shape (get gattrs n)))) item]
                                           [item]))])))
             ;; U: census's P1, an object escaping as &raw mut; V: an unsafe fn; S: safe
-            u? (fn [n] (seq (remove #{:union-object :union-value :variadic-definition} (:p2 (crung n)))))
+            ;; (with the reference rungs, the text's own answer besides: an address lent as a reference is no raw one)
+            u? (fn [n] (and (or (nil? rplan) (nil? (get printed n)) (refs/own-raw? (:ps (get printed n)) (:tail (get printed n)))) (seq (remove #{:union-object :union-value :variadic-definition} (:p2 (crung n))))))
             rungs (into {} (for [[f r] results]
                              [(:name f) (cond (not (:fname r)) (:rung r) (:dispatch r) :D (u? (:name f)) :U (contains? v-set (:name f)) :V :else :S)]))
             ;; the union check (816's review, H1): a safe fn holds no unsafe block, so a union's member it reads or writes (the C
@@ -5970,9 +6004,12 @@
                                   (list 'rs/static 'mut sym (ty-form r) (zero-form r))))
             ;; the string literals' statics (§15.3), read only: after every function and static is translated
             strforms (vec (for [[b y] @(:strs *p*)]
-                            (if (vector? b)
+                            (cond
+                              ;; (SPEC §15.7.2) lent as `&[i8]`: C's char is signed, a byte string's elements are not
+                              (and (vector? b) (= :chars (first b))) (list 'rs/static y ['i8 (count (second b))] (list (rt! "chars") (list :bytes (second b))))
+                              (vector? b)
                               (let [[_ et us] b] (list 'rs/static y [et (count us)] (mapv #(lit-form % et) us)))
-                              (list 'rs/static y [(symbol "u8") (count b)] (list '* (list :bytes b))))))
+                              :else (list 'rs/static y [(symbol "u8") (count b)] (list '* (list :bytes b))))))
             ;; K3-S5 (queue 831; KDS §4.7): `weak` and `alias` through global_asm!, as Rust has no attribute for either: a weak
             ;; definition `.weak NAME`, an alias's declaration `.globl NAME` and `.set NAME, TARGET`, each NAME and TARGET a
             ;; symbol the unit defines under its C name (no_mangle); one of internal linkage (a mangled Rust symbol) not yet. A
@@ -6094,7 +6131,7 @@
                           fn-forms
                           asm-forms
                           fasm-forms)))))]
-        {:forms forms :ok (boolean ok)
+        {:forms forms :ok (boolean ok) :refs (:rows rplan) :refs-failed (some-> rplan :failed deref)
          ;; K3-S1: the records printed, by their C content (c-sig), for the names judge of a program of two units
          :snames (into {} (for [[k nm] @(:snames *p*)] [(c-sig k) (str nm)]))
          :exports (into ext-vars (filter printed ext-fns))
@@ -6160,6 +6197,15 @@
          :reached (mapv :name fns)
          :unsafe (unsafe-blocks fn-forms)
          :raw (+ (count-raw fn-forms) (count-raw (when (vector? sforms) sforms)) (count-raw bforms) (count-raw (when (vector? tforms) tforms)))}))))
+
+(defn translate-program
+  "translate-program*'s, printed again while a parameter it took as a reference has no form there (its declined parameters grow,
+  *declined*): with the reference rungs off, once."
+  [unit id uchar & more]
+  (loop [declined {}]
+    (let [r (binding [*declined* declined] (apply translate-program* unit id uchar more))
+          failed (remove #(contains? declined (key %)) (:refs-failed r))]
+      (if (seq failed) (recur (into declined failed)) r))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; printing, the round trip
@@ -6695,7 +6741,8 @@
                                                         :else "same")
                                                   (if (= :same rt) "same" (str (name (first rt)) " " (second rt)))
                                                   census rr (if (seq g) (str/join "," g) "-")
-                                                  (str "functions: " (str/join " " (for [x reached] (str x ":" (name (get (:rungs r) x))))))])))))
+                                                  (str "functions: " (str/join " " (for [x reached] (str x ":" (name (get (:rungs r) x)))))
+                                                       (when *refs* (str "; pointer parameters: " (str/join ", " (for [[f p w] (:refs r) :when (some #{f} reached)] (str f "." p " " w))))))])))))
                                        (catch Throwable e
                                          (when (System/getenv "C2R_DEBUG") (.printStackTrace e))
                                          ["error" "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))]
