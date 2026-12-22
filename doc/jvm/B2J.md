@@ -343,7 +343,8 @@ stdout and stderr equal (the stack frames set aside); where the loader departs f
 run, which b2j's is judged against. The fixtures track's `test/jvm/fixtures/b2j/` against `expected.edn` (the JVMS's; a fixture
 the JVMS rejects passes when b2j's run throws the rejection or refuses `verify`; one whose bootstrap the loader does not resolve
 is REFUSED, classed, not a failure; where the lifted forms keep less than the class file and the spec allows their run, the
-fixture's `:b2j-differs` states it and b2j's run is judged against it: line-numbers, §11). The negative controls: each case's lifted run judged against the next case's loader run
+fixture's `:b2j-differs` states it and b2j's run is judged against it when it misses the plain expectation, a run that meets
+the plain one passing with a request to drop the key: line-numbers, §11). The negative controls: each case's lifted run judged against the next case's loader run
 must fail.
 
 | case | covers |
