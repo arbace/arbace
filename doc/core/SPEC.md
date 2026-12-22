@@ -26593,3 +26593,33 @@ forms, no pieces. Each must fail with its own reason.
   methods that nest properly. Recommendation: (a).
 - **CRS23-A4-B3: encodings.** (a) `:enc` only where the assembler would choose otherwise (**built**); (b) on every instruction. (b) repeats in
   every line what the operands say. Recommendation: (a).
+
+### 43.7 What an evaluator or a lowering of these units must know
+
+Met in the fixtures and the frozen jar's classes; `NAME` in brackets is the fixture that has it.
+
+- **One slot, many types.** A local's slot is untyped and is used again: an int, later a reference. A long or a double takes two slots, and a
+  store into the second ends the first's value. `iinc` is a `place.set` with no operand: it reads the slot, adds `:add` and writes it. A
+  local above 255 has no mark of its own: `:enc "wide"` is there only where the plain form would have done.
+- **`jsr` and `ret`** (version 50 and older) [insns.ae `subs`, jsr.ae]. `jsr`'s `:succ` is the subroutine, then the return place; only the first
+  is a jump, and the subroutine's block has the return address as its last argument, an `(addr)`. It is stored by `place.set {:ty "ref"}` and
+  `ret` reads the slot: `cf.indirect-br`'s `:succ` lists every place it may return to, so the address must say which. A subroutine that
+  never returns leaves by a return or a branch, and its `jsr`'s second successor is then never reached.
+- **An uninitialized object** [uninit.ae, attrs.ae `frames`]. `obj.new` makes the object and `obj.call :special C/<init>` fills it. The object
+  is most often on the stack twice (`dup`), it may be stored in a local, and it may pass a branch, both copies as arguments of type
+  `(uninit L)`, L the label of the `obj.new`, or its index where nothing names it. The call returns nothing: all the copies are the object
+  from then on, and the types written on values made before the call are not changed. In a constructor `this` is `(uninit-this)` until
+  its own `<init>` call.
+- **A constant loaded by `ldc` may run code** [condy.ae]. `core.const {:dynamic [:dynamic BSM NAME DESC]}` is linked once, by the class's
+  bootstrap method, and may throw; a bootstrap method's arguments may be dynamic constants too. `:class`, `:method-type` and `:handle` resolve a
+  name and may throw. `:string` is the interned string.
+- **A handler may cover itself** [insns.ae `entered`]. Its prompt names its own block as a handler: `(block p13 ...)` holds a
+  `dc.prompt :succ [p13]`. Entering it is a jump out of the prompt, then into it again, with the new exception.
+- **A prompt is not an instruction.** The state is the locals, which the handler sees as they were at the throwing operation, and the stack is
+  dropped: the handler's block takes the exception alone. A prompt's rows are tried in `:catch`'s order, `nil` catching all; an exception that
+  none takes goes to the prompt around it. A range cut in pieces is several prompts with the same `:rows`, never two that both catch.
+- **Monitors need not pair** [monitors.ae]. The jar has more `jvm.monitor-exit` than `jvm.monitor-enter`, the handler's copy of the exit.
+- **Types are descriptors, not proofs.** `"I"` stands for boolean, byte, char and short on the stack; `(ref)` is a reference whose class
+  neither a frame nor an instruction states, as where two classes meet in a file with no frames.
+- **What only the way back needs**: `:enc`, `:ord`, `:pad`, `:count`, `:zero`, `:itf`, `:label`, the frames, `:pins`. An evaluator may pass
+  over them, `:itf` aside: it says whether the member is looked up in an interface.
