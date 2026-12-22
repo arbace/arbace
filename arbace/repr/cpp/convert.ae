@@ -2649,17 +2649,28 @@
           (= h 'cpp/structured) (with-meta (list 'cpp/structured (second f)) m)
           ('#{c/typedef cpp/alias cpp/text} h) (with-meta f m))))))
 
+(def ^:dynamic *head-scans*
+  "after-tag 245: a read's scans from a declaration's first token, a HashMap ([:commas b] and [:invocations b] to where a scan may resume),
+  or nil. Each declarator of a declaration scanned all the declarators before it again (400 declarators read in 8.7 s); a scan is a
+  function of its first token and its bound alone, so the next declarator resumes it where it was known to be the same."
+  nil)
+
 (defn- invocations
   "The macro invocations among the tokens `b` to before `e`: {their tokens as written, their expansion's}."
   [^long b ^long e]
   (when (:native? *toks*)
-    (loop [i b out {}]
-      (if (>= i e) out
-        (if-not (tok-mac? i) (recur (inc i) out)
-          (let [o (tok-off i)
-                j (long (loop [j i] (if (and (< j e) (tok-mac? j) (= o (tok-off j))) (recur (inc j)) j)))
-                w (invocation-tokens i)]
-            (recur j (assoc out (mapv #(utf8 (nth % 1)) w) (mapv #(utf8 (tk %)) (range i j))))))))))
+    (let [^HashMap m *head-scans* k [:invocations b]
+          ;; [i out]: the scan's state at i, which a bound below i would not reach
+          [i0 out0] (or (when m (let [c (.get m k)] (when (and c (<= (long (first c)) e)) c))) [b {}])]
+      (loop [i (long i0) out out0]
+        (if (>= i e) (do (when m (.put m k [i out])) out)
+          (if-not (tok-mac? i) (recur (inc i) out)
+            (let [o (tok-off i)
+                  j (long (loop [j i] (if (and (< j e) (tok-mac? j) (= o (tok-off j))) (recur (inc j)) j)))
+                  w (invocation-tokens i)
+                  out2 (assoc out (mapv #(utf8 (nth % 1)) w) (mapv #(utf8 (tk %)) (range i j)))]
+              ;; an invocation the bound cut may go on under a larger one: the scan resumes at its beginning
+              (if (and (>= j e) m) (do (.put m k [i out]) out2) (recur j out2)))))))))
 
 (defn- expand-print [v invs]
   (if (empty? invs) v
@@ -2683,14 +2694,30 @@
       (when (and r (not= a b)) (doseq [k head-norms] (when-not (binding [*head-norms* (disj head-norms k)] (eq)) (swap! *head-stats* update k (fnil inc 0))))))
     r))
 
+(defn- earlier-commas
+  "The commas that end the declarators before the name at token `ni` of the declaration that begins at token `b`. A step of the scan that
+  read no token at `ni` or past it is the same under any bound past the last token it read, so the next declarator of the declaration
+  resumes there (*head-scans*: [:commas b] to [i commas last-read])."
+  [b ni]
+  (let [ni (long ni) ^HashMap m *head-scans* k [:commas b]
+        [i0 cs0 hi0] (or (when m (let [c (.get m k)] (when (and c (< (long (nth c 2)) ni)) c))) [(skip-headers tk b) [] -1])]
+    (loop [i (long i0) cs cs0 hi (long hi0) keep? (some? m)]
+      (let [last-read (long-array [hi]) past? (boolean-array 1)
+            e (long (head-end (fn [j] (let [j (long j)] (if (< j ni) (do (when (> j (aget last-read 0)) (aset last-read 0 j)) (tk j)) (do (aset past? 0 true) nil))))
+                              i #{"," ";"}))]
+        (if (and (= "," (tk e)) (< e ni))
+          (let [keep? (and keep? (not (aget past? 0)))]
+            (when keep? (.put m k [(inc e) (conj cs e) (aget last-read 0)]))
+            (recur (inc e) (conj cs e) (aget last-read 0) keep?))
+          cs)))))
+
 (defn- head-tokens
   "The source tokens of a declaration's head: those from `b` to the first of `stops`, the specifiers and type alone of the earlier
   declarators before the name at `ni` (`const int a = 1, *b;`)."
   [inner k b ni stops]
   (let [b (long b) str8 (fn [i j] (mapv #(utf8 (tk %)) (range i j)))
         cs (if (and ni (#{"VarDecl" "FieldDecl" "TypedefDecl" "FunctionDecl" "CXXMethodDecl"} k))
-             (loop [i (long (skip-headers tk b)) cs []]
-               (let [e (long (head-end (fn [i] (when (< (long i) (long ni)) (tk i))) i #{"," ";"}))] (if (and (= "," (tk e)) (< e (long ni))) (recur (inc e) (conj cs e)) cs)))
+             (earlier-commas b ni)
              [])
         s (long (if (seq cs) (inc (long (peek cs))) b))
         e (long (head-end tk s stops))
@@ -3475,6 +3502,7 @@
                                      :let [m (re-find #"^#\s*line\s+(\d[\d']*)" (:text d))] :when m]
                                  [(:end d) (Long/parseLong (str/replace (second m) "'" ""))]))]
       (binding [*text-ends* (java.util.IdentityHashMap.)
+                *head-scans* (HashMap.)
                 *module-lines* (filter :module *directives*)
                 *all-directives* (into (sorted-map) (map (juxt :off identity) (remove :module *directives*)))
                 *conditionals* (into (sorted-map) (comp (filter #(#{"if" "ifdef" "ifndef" "elif" "elifdef" "elifndef" "else" "endif"} (:verb %))) (map (juxt :off identity))) (directive-lines src))]

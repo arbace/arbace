@@ -209,6 +209,9 @@ difference in both directions. The two kinds it counts: `requires`, a requires-c
 declarator), and `unaccounted`, anything else. The rule reads namespace members, class members, local declarations and the declaration of a
 range-for. A class or an enumeration defined inside a declaration's type is compared by itself; a deduction guide and a concept are always
 text; a lambda's form keeps the whole lambda as text when its head has more than `mutable` and a return type.
+Each declarator of a declaration resumes the rule's scans of the declarators before it (their commas, their macro invocations), where the
+scan is known to read the same tokens, so the rule's time is linear in a declaration's declarators (after-tag 245: 3,000 declarators read
+in 13.1 s, now 1.2 s; `test/cpp/selftest/head-linear.sh`).
 
 What it lets differ, and nothing else (`head-norms`; `test/cpp/selftest/head-rule.sh` shows each where it holds and where it must not):
 `:spelling` (`__inline__`, `1U`), `:order` (of the specifiers in one run, of `override final`), `:cv-order` (`int const`, `const volatile`,
