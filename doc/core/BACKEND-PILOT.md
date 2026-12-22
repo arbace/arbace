@@ -2934,16 +2934,16 @@ host (64 processors, load 25 to 55), so they are good for proportions, not for a
 One small program of LIST8 (torture-execute/20000112-1, 145 functions, 29693 instructions, amd64), by timers around the phases and by
 every function of the emitter wrapped in a clock; the emitter runs evaluated in stage 0, not compiled:
 
-| phase | before | after |
-|---|---|---|
-| the ISA's namespaces loaded | 4.9 s | the same, the unit read meanwhile |
-| the unit read and checked | 1.8 s | see 85_asm below |
-| the passes that decide callees and wide returns | 1.1 s | in the emission's |
-| the emission | 17.5 s | 2.5 s |
+| phase, before | time |
+|---|---|
+| the ISA's namespaces loaded | 4.9 s |
+| the unit read and checked | 1.8 s |
+| the passes that decide callees and wide returns | 1.1 s |
+| the emission | 17.5 s |
 
-Of the emission with the clocks on (31.7 s): the macros of a kind's body expanded again for each operation, 11.1 s for 4021 operations
-of some 50 kinds; amd64's table, 16 MB of text read by one thread, 5.2 s; the bytes printed by `format`, 2.7 s; an operation's
-keys made into a map, 2.8 s, asked some 20 times an operation.
+Of the emission with the clocks on, which slow it (31.7 s): the macros of a kind's body expanded again for each operation, 11.1 s for
+4021 operations; amd64's table, 16 MB of text read by one thread, 5.2 s; the bytes printed by `format`, 2.7 s; an operation's keys made
+into a map, 2.8 s, asked 115819 times.
 
 ### 28.2 What was built (CR12-P75)
 
@@ -2971,10 +2971,17 @@ threads), `arbace/asm/amd64/asm.ae` (the table's reading), and one line's making
 | c23-float-7a, arm64 | 9.4 s | 0.7 s |
 | 85_asm, reading and checking the unit | 7.1 s | 1.6 s |
 | 85_asm, one process from start to end | not measured | 10.6 s amd64, 8.6 s arm64; with one thread 21.0 s and 19.8 s |
-| LIST8's eight units, amd64, one `emit-list` | not measured | 38.0 s, peak 2.8 GiB |
+| LIST8's eight units, amd64, one `emit-list` | five of them: 4 min 19 s | all eight: 38.0 s, peak 2.7 GiB |
+| `native --only LIST8` natively: units built and raised, emitted, run | stopped at 1200 s | 118 s, 8 as the evaluator, 0 differ |
 
-thread-abort's 161911 instructions took 80.4 s before (amd64). LIST8's run that stopped at 1200 s included building the units and
-waiting for locks; how much of it was emission is not established.
+LIST8's run that stopped at 1200 s included building the units and may have waited for a lock; how much of it was emission is not
+established, so 1200 s against 118 s is not the emission's gain alone.
+
+**LIST8's census** (amd64, `arbace.kernel.native.census`), the one §25 owed: 1051 steps in the eight. 967 are mir/lacc/long-double-load's,
+nearly all on `q80`; the other seven step 84 times: 7, 11, 13, 5, 13, 14 and 21. By construct: `q80` operations 964, ci's natives 55,
+calls through a pointer 20, the rest 12. binary-trees says little here: the list gives it no argument, so `atol(NULL)` faults at once,
+with status 139 in the evaluator, natively and in gcc's record alike. That fault is the `flat.load i8` step whose cause §25 left open.
+With the argument 8 the evaluator and the native run print the same.
 
 What is left of a single program's 9 to 11 s is mostly loading: about 3 s for stage 0 and the driver, 3 to 5 s for amd64's namespaces, of
 which 2.4 s is `arbace.asm.amd64.obj`, needed for one function. An emitter compiled ahead of time would take most of it away; not built.
