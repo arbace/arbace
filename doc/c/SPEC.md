@@ -2376,11 +2376,14 @@ judge test of `bin/ci judge-test`, test/c/judge/):
   `0.1Li` was 0.1's double (`imaginary-cv`).
 - **GNU's `a ?: b`** of a complex, floating or wide operand (complex-elvis-run): evaluated once, tested as its own type (a complex
   by either part), converted to the result's type. It was refused by name.
-- **The operands' order** (complex-order-run; C leaves it open, ci keeps gcc's -O0 order, §13.3): the left operand is read before the
-  right one is evaluated, `G * setg (z)` with G's old value. One exception is gcc's own (fold-const.cc's tree_swap_operands_p, a
-  variable last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and
-  `!=` of two complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are
-  read first. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
+- **The operands' order** (complex-order-run; C leaves it open, §13.3): ci and cgo read the left operand before the right one is
+  evaluated, `G * setg (z)` with G's old value, with one exception, gcc's own (fold-const.cc's tree_swap_operands_p, a variable
+  last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and `!=` of two
+  complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are read first.
+  That is gcc's -O0 order for these forms, not for all: a unary operator before the variable (`-G + setg (5)`, `+G + setg (5)`,
+  `-(-G) + setg (5)`, which gcc folds to an operation of G itself) and a local a nested function changes (`l - set (5)`, `l / set (5)`)
+  gcc reads last, ours first; and `setg (5) / -G` has an imaginary part of +0 in gcc (its sign likely moved to the dividend: not
+  established), of -0 here. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
   operand is evaluated, and its value kept, before the left one is read: a complex and a wide one as the others.
 - **An integer beside `_Complex _Float16`** is converted to float, in which the operation is computed (complex-mixed-run: `h + 2049` is
   2050 as gcc's, not 2048).

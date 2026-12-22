@@ -3162,6 +3162,23 @@ checker's `:cv`); an integer quotient's |c| < |d| in the part type; `z ?: w`; gc
 - A nested function that is a constructor or destructor: the start code calls it by its id, where cgo printed a panic
   (`test/c/run/ctor-nested.c`). Its outermost function stays machine.
 
+**The review's round** (2026-12-22; four faults, the first in every earlier cgo too):
+
+- **An effect beside a constant was lost**: `(in (), 2.0) * 3.0` never called `in`, `(i++, 2) * 3` left `i`. A folded value has no
+  statements, and conversions, folds, unary operators and comparisons took the constant alone. `settled`, at the one exit of every
+  operation (`op-value`), makes such a value no constant: its statements, then a variable of it. So no rule that asks for a
+  constant can lose one, `r + (i++, 1i)` among them, whose Go did not build. A scan of the text of the 15 C lists' 2,586 files (no
+  macro expanded, no run) finds a constant after an effect in 12 places of 7 programs, one of them an operand of a fold:
+  string-opt-5's `foo + (x++, 6)`.
+  c2r had the same fault for a long double's, a complex's and a string's constant alone (`block-expr` dropped the others'); cured,
+  `test/core/kernel/c2r-effects.c`. wasmflat and the Wasm lowering (`arbace/kernel/wasmflat.ae`, `wasm.ae`) have no such value: a
+  constant there is an operation of its own, an effect another.
+- **A jump past a nested function's definition** left its closure unset. gcc makes the chain and the trampoline at the function's
+  entry: where gotos hoist the declarations (`hoist-decls`), what sets a closure stands before the body.
+- **Alignment above 16** of a VLA, an object of variable size and `__builtin_alloca_with_align`: the room is that much larger and
+  its address rounded up (`room-size`, `room-addr`), as ci's `vla-alloc`.
+- `-D + f ()` of a real `D` took `-D` for a variable gcc reads last (`cx-late?`); ci and cgo read it first now.
+
 **Decisions CR4b-Q35 to Q38, none ruled**, each built on its recommendation:
 
 35. **CR4b-Q35, what a nested function's address is.** gcc 15.2 -O0 makes a trampoline an activation, always: two activations'
@@ -3193,9 +3210,10 @@ check gcc's bits themselves; `cgo-frame-room.c`'s two runs each other's, since i
 
 | fixture | plain | faults, each refused by the run |
 |---|---|---|
-| `cgo-nested-live.c` | 14 / 15 (`longjumps`: `setjmp`) | `nested-stale` |
-| `cgo-nested-out.c` | 11 / 11 | `exit-label`, `exit-mark` |
-| `cgo-var-struct.c` | 10 / 10 | `var-offset`, `var-copy` |
+| `cgo-nested-live.c` | 15 / 17 (`longjumps`, `jumped`: `setjmp`) | `nested-stale`, `nested-keep` |
+| `cgo-nested-out.c` | 16 / 16 | `exit-label`, `exit-mark`, `nested-first` |
+| `cgo-var-struct.c` | 11 / 11 | `var-offset`, `var-copy`, `vla-align` |
+| `cgo-effects.c` | 40 / 40 | `const-effect` |
 | `cgo-frame-room.c` | 14 / 14 (§14.14: 9 / 10) | `vla-value`, `var-elem` |
 | `cgo-complex.c` | 29 / 29 | §14.14's four, `cx-real` |
 | `test/c/judge/complex-bits-run.c`, `complex-annexg-run.c` | 3 / 3, 14 / 14 | `cx-annex`, `cx-scale` |
@@ -3204,8 +3222,8 @@ check gcc's bits themselves; `cgo-frame-room.c`'s two runs each other's, since i
 
 **Mutants**, each once: in ci, the chain's place of a nested function that returns a struct (`nested-addr`) and `goto-marks` left
 out, both refused by gcc's output; in cgo, the call's value not taken first (`s += 10 * middle (i)`), refused by the run, and
-`uncounted` left out, by a function left machine. An address never given back (`DropClosure` left out) has no fixture: nothing
-prints it.
+`uncounted` left out, by a function left machine. An address never given back (`DropClosure` left out) is the fault `nested-keep`:
+`cgo-nested-live.c`'s `ended` compares successive activations' addresses.
 
 **Owed at the merged head** (x86_64): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo-census --record`;
 `bin/core-kernel cgo --jobs 4 --record`; `bin/ci check` and `bin/ci check --aot` (every nested function's code changed).
