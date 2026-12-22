@@ -2911,3 +2911,125 @@ NaN keep it signaling, which `cvtss2sd` and `cvtsd2ss` would not, so it was the 
 > **CR12-P49. 128-bit division and products of any width natively.** (a) As built: only a divisor of 0, and a division over 128
 > bits, step; (b) arm64's limits (P29, P35: a large divisor and a product over 128 bits step). Recommended: (a). `divq` gives
 > the 128 by 64 bit division arm64 has no instruction for.
+
+## 27. The first executable Arbace compiles alone (cr12-exe-1222): the design
+
+Until here a unit's native code runs inside a Go process (`flatrun --native`): Go maps it, holds C's memory behind windows,
+enters each activation, and runs every operation the templates refuse as the evaluator's own step. This section is the other
+way to use the same templates: a **static ELF executable for linux/amd64 with no Go runtime in it**, made by Arbace alone.
+
+    C forms -> the core's flat dialect -> arbace.kernel.native's templates -> arbace.asm.amd64's encoder
+            -> one ELF object (arbace.asm.elf) -> arbace.asm.link -> the executable
+
+No cgo, no host toolchain, no libc but musl's own C, compiled the same way from the unit. There is no step: **an operation that
+has no template is refused when the executable is built**, by the function's and the operation's names.
+
+### 27.1 What is shared with the pilot, and what differs
+
+The emitter stays one. `*exe*` (nil: the loader's image) is a flag of `arbace.kernel.native` and of `arbace.kernel.native.amd64`;
+`arbace.kernel.native.exe` holds what only an executable has: the layout, the start, ci's natives, the closure of what the
+program reaches, the object and its checks. Shared as they are: the reading of CR3's bodies, the integer, float, wide and x87
+templates, control, the held values, the call's plan (ci's convention: slots, C frames, aggregates, variadic areas). Different:
+
+| the site | the image under Go | the executable |
+|---|---|---|
+| an address in memory | a guest address: a window's test, its delta | the machine's address, used as it is |
+| a static's address | a load from Go's table (context word 2) | a constant, known when the executable is laid out |
+| a call | the callee's entry read from a table; 0 the step | `jmp` to the callee, a relocation the linker resolves |
+| a return | to Go when Go entered the frame | always through the call's record |
+| a loop's back edge, an entry | a countdown, then a yield to Go | nothing (the kernel preempts) |
+| a trap (a division by 0, `__builtin_trap`) | the step, which raises crt's fault | the machine's own: `#DE`, `ud2`, a load from address 0 |
+| a large or overlapping copy, a large fill | the step | the runtime's `memmove` and `memset` (`rep movsb`, `rep stosb`) |
+| a NaN's or x87's corner where crt and the hardware differ | the step (crt's answer) | the hardware's answer, which is gcc's (P65) |
+| setjmp | the evaluator's, a Go panic for longjmp | two natives over the frame's state (P66) |
+| an operation without a template | the step | the build is refused |
+
+### 27.2 The address space
+
+ci fixes C's addresses (go/arbace/crt/mem.ae), and the bodies hold some of them as constants. The executable keeps ci's:
+
+| from | what | how |
+|---|---|---|
+| 0x200000 | the ELF header and program headers | a load segment (musl reads them through `AT_PHDR`) |
+| 0x400000 + 16 f | the address of the function f | `.fnaddr`: 16 bytes a function (P62) |
+| 0x600000 + c | the address of the label c (`&&l`) | constants alone, compared by `goto *e` |
+| 0x1000000 | read-only data (`:ro 1`) | `.rodata`, writable while the initializers run, then `mprotect` |
+| 0x5000000 | the code | `.text`, at most 48 MiB |
+| 0x8000000 | data (`:ro 0`, and the main thread's thread-locals) | `.data`, then `.bss`; the context and the runtime's words at its end |
+| after it | the heap | the kernel's `brk` |
+| the kernel's | `mmap`, the stack | the kernel's |
+
+The statics get their addresses by ci's own allocation (`Static`, `Rodata`: slabs of at least 1 MiB), run at build time by
+`arbace.kernel.native.exe`. A program that prints an address prints ci's.
+
+### 27.3 The start
+
+`_start` is ours: it clears X15 (the templates' zero), sets RBX to the context (a static), maps the frames' arena (1 GiB,
+`MAP_NORESERVE`), and splits the kernel's stack: RSP stays where the kernel left it, for the runtime's own calls and a signal's
+frame, and the C stack begins 64 KiB lower, 8 MiB long as ci's. Then the unit's initializers run (`unit.init`, native
+functions as any other), `.rodata` is sealed, and the unit's entry is called as ci calls it:
+`__libc_start_main(main, argc, argv, 0, 0, 0)` with the kernel's own argv, environment and auxiliary vector, or `main` and
+then `exit_group` when the unit has no start. musl's own C does the rest: its TLS setup, its `exit`, its stdio.
+
+### 27.4 ci's natives
+
+ci replaces the functions of musl whose bodies are assembly. Each becomes a template of the same name, a native function with
+the callee's frame of §15, so a call of one is a call like any other: `__syscall0` to `__syscall6` and the cancellation
+point's (`syscall`), musl's atomics (`lock`ed operations, `xchg`), `__get_tp` (`%fs:0`, musl's own reading) and
+`__set_thread_area` (`arch_prctl`), the setjmp family, `sqrt`, `fabs`, the fenv natives over crt's two words (`FFlags`,
+`RoundMode`: two words of `.bss`), `__ci_fmt_fp` (answers -1: musl's own `fmt_fp` runs, by x87), the traps, `_init` and `_fini`.
+A native without a template is refused by name.
+
+### 27.5 What is refused, and by what rule
+
+The build walks what the program reaches: the start, `main`, the initializers, and from each function its calls and the
+functions whose address it takes. Every reached function is emitted; every reason why one cannot be is collected (the census,
+§27.8), and one reason is enough to write no executable. What nothing reaches is left out, its address slot a trap.
+
+Three checks stand behind the refusal, each on the finished file and not on the emitter's word:
+
+- no function has an exit left, and every `ud2` of the code is a trap the emitter declared;
+- each jump between functions, read back from the linked bytes, lands on the entry of the function it names;
+- each entry of `.fnaddr` holds the trap or the function's own jump.
+
+### 27.6 Decisions (CR12-P60 to CR12-P69; none ruled)
+
+> **CR12-P60. The addresses.** (a) ci's own, kept in the ELF (as built); (b) the linker's, every address a relocation.
+> Recommended: (a). The bodies hold function and label addresses as constants, a program's output that prints an address stays
+> ci's, and the judge needs no exception. The price is a fixed layout: no static PIE.
+>
+> **CR12-P61. The frames.** (a) The emitter's convention: the context in RBX, integer slots at RSI, an arena of frames at R12,
+> C's memory on a second stack (as built); (b) System V's frames and registers. Recommended: (a) now, since every template
+> depends on it and it is proven; (b) belongs to a register allocator, a slice of its own.
+>
+> **CR12-P62. A function's address.** (a) A 16-byte place at ci's address; a call through a pointer compares it with the
+> functions the program takes the address of and jumps to the match (as built); (b) a jump to the address itself, every
+> function with one convention for its arguments. Recommended: (a) for the pilot, as P39 and P42 (e) already do it. In (a) a
+> pointer that matches nothing is jumped to, so NULL faults as it does in gcc's code. (b) is needed for code that is not ours
+> to call a function: a signal handler.
+>
+> **CR12-P63. The natives.** (a) ci's names, each a template (as built); (b) musl's own x86-64 assembly through repr/asm.
+> Recommended: (a). musl's assembly expects System V's registers (P61); (b) follows P61 (b).
+>
+> **CR12-P64. No template.** (a) Refused at build by function and operation, for all that is reachable (as built); (b) a trap
+> at run time that names itself. Recommended: (a), the brief's.
+>
+> **CR12-P65. Where crt and the hardware differ** (§24.2: a result tiny before its rounding, two NaNs of one payload, an
+> operand the x87 does not support; an SSE operation's NaN). (a) The hardware's answer (as built); (b) crt's, written as
+> templates. Recommended: (a): it is what gcc's program gives, and P47 asks the same of crt.
+>
+> **CR12-P66. setjmp.** (a) The frame's state in the jmp_buf: return address, slots, base, C stack pointer, and the three
+> areas' offsets packed in one word, five words in all, so `__builtin_setjmp`'s buffer holds it too (as built); (b) as ci, through an
+> unwinding. Recommended: (a). Every value is in memory at a call, so nothing else is live. `sigsetjmp` does not save the
+> signal mask, as ci's does not.
+>
+> **CR12-P67. Threads, processes and signal handlers.** (a) Refused by name for now: `__clone`, `fork`'s, and
+> `__restore_rt` (the address `sigaction` gives the kernel) have no template (as built); (b) built at once. Recommended: (a). A
+> thread needs its own context, arena and thread-locals; a handler needs P62 (b)'s entry.
+>
+> **CR12-P68. What is compiled.** (a) What the program reaches (as built); (b) every function of the unit. Recommended: (a):
+> smaller, and a refusal in code nothing calls does not matter. A static's initializer that takes a function's address
+> reaches it, whether or not the static is used.
+>
+> **CR12-P69. The arena.** (a) 1 GiB reserved, not committed; past it, or past the C stack's 8 MiB, the call's own test
+> faults (SIGSEGV), as ci's stack overflow does (as built); (b) grown on a fault. Recommended: (a).
