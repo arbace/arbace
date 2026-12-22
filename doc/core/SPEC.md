@@ -4773,6 +4773,14 @@ way that never returns and needs no order between the out value and the result. 
 kept raw. *Built: (a).* **RR5, a written static lent.** (a) One `unsafe` at the call; (b) the parameter left raw. *Built: (a).* **RR6, a member written through a
 Cell.** (a) The raw pointer; (b) the structure read, changed and set whole. *Built: (a)*: (b) writes bytes C does not.
 
+**A cursor as an index: not built, by measure** (2026-12-22). `while (p < e) *p++` could be printed as a slice and an index. Counted over
+the 65 programs of cgo-sample with the facts at f30c66f18, the cause `:reassigned` lifted and the facts asked again: it would win at
+most 4 of 169 pointer parameters, all four in Arbace's own fixtures (cgo-case-block.c's `duff`, two; cgo-goto-computed.c's `run_table`
+and `counted`), and none of the 64 in the 23 corpus programs. An upper bound, and of parameters alone: a cursor kept in a local (`q = p`)
+is held by `:stored` or `:copied`. What holds the 64 back, each followed to the parameter it starts at: an `__atomic` builtin 17, a
+pointer read from memory 10, `void *` 9, main's `argv` 6, a libc function 5, stored 4, misaligned at a call 3, retyped 2, unprototyped 1;
+7 are references. One program, ci-run/atomic-gcc.c, has 25 of the 64.
+
 **The check**: `bin/core-kernel c2r-refs` (a quarter of an hour; `--faults none` a third of it): test/core/kernel/c2r-refs.c, each parameter's word
 pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given twice; c2r-refs-nullable.c, null-able parameters written; c2r-refs-names.c, a program's own Option;
 c2r-refs-order.c, a read beside a
