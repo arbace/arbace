@@ -12,7 +12,7 @@
 #               (in arbace/walk.ae and the line-shift fixture's two files): the units emitted are exactly those
 #               test/c2j/units/oracle.ae reads from the text (of the lines alone none, but the fixture's units whose code holds a
 #               line of another file, from which they moved apart: fnf, a macro's fn, and the three top-level forms that are no
-#               lists, "line 1", the driver's); the tree the edited sources' storeless one
+#               lists, "line 1", the driver's; and the five definitions given a line of 0 or less, whose lines are absolute); the tree the edited sources' storeless one
 #   (4) mutants of the key, both edges cut (sed over a copy of units.ae): a unit's text its definition's own (the macros' edge) and
 #               the calls' interfaces left out: the units (3) emits for those edits are kept, their namespaces' trees
 #               not the storeless ones, and ARBACE_C2J_UNITS_CHECK refuses the run
@@ -60,7 +60,9 @@ awk '{print} /^;; units-test: lines inserted here$/ {print "\n(defn inserted [m]
 awk '/^\(defn prewalk$/ && !d {print "\n\n"; d=1} {print}' "$root/arbace/walk.ae" > "$edit/walk.ae"
 awk '{print} /^;; line-shift-test: lines inserted here$/ {print "\n\n"}' "$base/line_shift_fixture.ae" > "$edit/line_shift_fixture.ae"
 awk '{print} /^;; line-shift-test: lines inserted here$/ {print "\n"}' "$base/line_shift_fixture_m.ae" > "$edit/line_shift_fixture_m.ae"
-for f in units_fx_body units_fx_iface units_fx_macro units_fx_shift line_shift_fixture line_shift_fixture_m; do
+# (a definition at the head of the fixture of more than 100 units: the units after it move over the loader's parts)
+awk '{print} /^\(ns / {n=1} n && /\)$/ {print "\n(defn inserted-big [] {:big (fn [] \"b\")})"; n=0}' "$base/line_shift_fixture_big.ae" > "$edit/line_shift_fixture_big.ae"
+for f in units_fx_body units_fx_iface units_fx_macro units_fx_shift line_shift_fixture line_shift_fixture_m line_shift_fixture_big; do
   cmp -s "$base/$f.ae" "$edit/$f.ae" && { bad "$f.ae: not edited"; exit 1; }
 done
 cmp -s "$root/arbace/walk.ae" "$edit/walk.ae" && { bad "walk.ae: not edited"; exit 1; }
@@ -69,8 +71,10 @@ oracle() { "$exe" "$fx/oracle.ae" "$edit/$1.ae" "${@:2}" 2>> "$W/oracle.err"; }
   oracle units_fx_iface interface primitive interface speculated body inner
   oracle units_fx_macro macro step
   oracle units_fx_shift body inserted
+  oracle line_shift_fixture_big body inserted-big
+  sed -n 's|^^{:line [-0-9]* .*(defn \([a-z0-9]*\) .*|arbace.line-shift-fixture-big/\1|p' "$base/line_shift_fixture_big.ae"
   printf '%s\n' arbace.line-shift-fixture/fnf 'line 1' 'line 1' 'line 1'; } | sort > "$W/oracle"
-want=15
+want=21
 [ "$(wc -l < "$W/oracle")" = $want ] || bad "the oracle names $(wc -l < "$W/oracle") units, $want expected: $(tr '\n' ' ' < "$W/oracle") $(head -3 "$W/oracle.err")"
 
 must run base "$W/base-src"

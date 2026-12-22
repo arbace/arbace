@@ -338,13 +338,13 @@ DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; 
   that a unit's text does not depend on those before it; c2j's tree changes in those numbers alone, with the store or without.
 - **Proof**: `test/c2j/units-test.bash` (by hand, about two and a half minutes on stage 0; not a gate step): small namespaces and the fixtures
   `test/c2j/units/`, 281 units. Cold (two builds at once into one store) and warm trees equal to the storeless one; of a definition's body, two link interfaces, a macro
-  used through another, an inserted definition and shifted lines edited together, exactly the 15 units test/c2j/units/oracle.ae
-  reads from the text are emitted, the tree a storeless run's; both edges cut from the key (a mutant), the users stay stale and the tree
+  used through another, an inserted definition and shifted lines edited together, exactly the 21 units the text names (test/c2j/units/oracle.ae)
+  are emitted, the tree a storeless run's; both edges cut from the key (a mutant), the users stay stale and the tree
   differs in those two namespaces alone, and the check refuses it; a changed byte refused by the digest.
   It found one real loss while this was built: the keys, moved before the emission, were read outside the binding `site-key`
   asks, so no call's mask was in them (`calls-speculated` stale); prepare now refuses to run there.
 - **Known costs in precision** (kept sound): a unit whose code holds a line of elsewhere (a macro's fn from its own file; a
-  top-level vector, map or set, whose own line is another form's) is emitted again when the two move apart.
+  top-level vector, map or set, whose own line is another form's; a form given a line of 0 or less, whose lines stay absolute) is emitted again when the two move apart.
 - **Numbers** (arbace.walk's and c2j's own closure by `--host-compile-check`, stage 0, one run each, one after another, 2026-12-22;
   34 sources, 2,797 units, 3,882 classes; the three trees equal, 144 files): the units 29.3 s without a store, 28.7 s cold (the keys 2.6 s,
   the entries written 2.3 s, within them), **6.0 s warm** (the keys 2.9 s, the entries read 1.4 s); c2j's whole run (`the emission` of the log) 53.4, 50.1
