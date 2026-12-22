@@ -7,7 +7,8 @@
 
   A line of LIST is ID PATH[,PATH...] [MUTANT,...]: more than one module are fragments of their own, linked as units (a Rust
   program and the small std of the fixtures); a MUTANT (units) is a control of arbace.kernel.native emit's by its keyword
-  (bits-smear), the module's own functions emitted with it into nodes/ID.MUTANT.img, every other function the evaluator's.
+  (bits-smear), the module's own functions emitted with it into nodes/ID.MUTANT.img, every other function the evaluator's; or
+  emit:NAME[+NAME...], the module's direct emission with those of emit/*rust-mutants*, its unit nodes/ID.mutant.core.
 
   -main units ROOT WORK LIST THREADS ISA
         WORK/nodes/ID.core, ID.nodes and ID.img (its table ID.img.tsv); WORK/units.tsv: ID STATUS REASON NATIVE REFUSED STEPS MS.
@@ -17,7 +18,7 @@
         no run and no image: each module's own functions emitted for each ISA, the module linked with the layer alone (a
         module that names a runtime this host has not is counted too); then the layer's and musl's functions the modules take,
         each source once.
-        WORK/census-own.tsv (the modules' rows before the libc's), WORK/census-units.tsv (as units.tsv, its REASON the class of the names left), WORK/census-rows.tsv:
+        WORK/census-own.tsv (the modules' rows as each is done, before the libc's), WORK/census-units.tsv (as units.tsv, its REASON the class of the names left), WORK/census-rows.tsv:
         ISA ID own|lib FUNCTION VERDICT OPERATIONS WHY, VERDICT native, refused, step (an operation that is always its evaluator
         step), call (a call with no native path, WHY its construct: arbace.kernel.native.census) or cut"
   (:require [arbace.kernel :as k]
@@ -106,8 +107,11 @@
       (let [f (str work "/nodes/" id) text (flat-text nodes id) unit (k/read-unit text) [img st] (n/emit-unit unit)]
         (doseq [m (when-not (str/blank? mutants) (str/split mutants #","))]
           (let [names (into {} (for [x (:forms unit) :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(n/lng (:fn a)) (str (:sym_name a))]))]
-            (binding [n/*abi-mutants* #{(keyword m)} n/*only-fns* (set (for [[fid nm] names :when (own nm)] fid))]
-              (spit (str f "." m ".img") (first (n/emit-unit unit))))))
+            (if (str/starts-with? m "emit:")
+              (binding [emit/*rust-mutants* (set (map keyword (str/split (subs m 5) #"\+")))]
+                (spit (str f ".mutant.core") (flat-text (:nodes (module-link ctx paths false)) id)))
+              (binding [n/*abi-mutants* #{(keyword m)} n/*only-fns* (set (for [[fid nm] names :when (own nm)] fid))]
+                (spit (str f "." m ".img") (first (n/emit-unit unit)))))))
         (spit (str f ".nodes") nodes)
         (spit (str f ".core") text)
         (spit (str f ".img") img)
@@ -173,13 +177,22 @@
              :when (not (and callee (entry callee)))]
          (if (and callee (names callee)) [isa id where f v c (str "core.call: no native entry: libc's " callee)] r))))
 
-(defn- run-list [work file lines threads f]
+(defn- append! [work file rows]
+  (locking append! (with-open [w (java.io.FileWriter. (str work "/" file) true)] (doseq [x rows] (.write w (str (str/join "\t" (map esc x)) "\n"))))))
+
+(defn- run-list
+  "f on every line: its unit's row and its census rows are on disk as soon as it is done (FILE.part, census-own.tsv), so a run
+  stopped by its time keeps what it measured; FILE at the end, in the list's order."
+  [work file lines threads f]
   (let [t0 (System/currentTimeMillis)
         rows (par lines threads
                   (fn [[id paths mutants]]
                     (let [t (System/currentTimeMillis)
                           r (try (f id paths mutants) (catch Throwable e {:unit [id "throw" (str (.getName (class e)) ": " (.getMessage e)) 0 0 0]}))]
-                      (update r :unit conj (- (System/currentTimeMillis) t)))))
+                      (let [r (update r :unit conj (- (System/currentTimeMillis) t))]
+                        (append! work (str file ".part") [(:unit r)])
+                        (when (seq (:rows r)) (append! work "census-own.tsv" (:rows r)))
+                        r))))
         us (map :unit rows)]
     (spit (str work "/" file) (apply str (for [u us] (str (str/join "\t" (map esc u)) "\n"))))
     (doseq [[id v why] us :when (not= "ok" v)] (println (str "   " (str/upper-case v) " " id ": " why)))
@@ -199,11 +212,8 @@
                 (System/exit (if (some #(#{"throw" "link"} (second (:unit %))) rows) 1 0)))
       "census" (let [ctx (emit/context root work) isas (str/split isa #",") srcs (atom #{})
                      rows (run-list work "census-units.tsv" (lines-of list) (parse-long threads) (fn [id paths _] (census-one ctx id paths isas srcs)))
-                     put (fn [f xs] (with-open [w (java.io.FileWriter. (str work "/" f))] (doseq [x xs] (.write w (str (str/join "\t" x) "\n")))))
-                     ;; the modules' rows are on disk before the libc's unit, the longest emission of the run
-                     _ (put "census-own.tsv" (mapcat :rows rows))
                      libc (census-lib ctx isas @srcs (parse-long threads))]
-                 (put "census-rows.tsv" (concat (mapcat #(against-libc libc (:rows %)) rows) (against-libc libc (:rows libc))))
+                 (append! work "census-rows.tsv" (concat (mapcat #(against-libc libc (:rows %)) rows) (against-libc libc (:rows libc))))
                  (flush)
                  (System/exit (if (some #(= "throw" (second (:unit %))) rows) 1 0)))
       (do (println "usage: arbace.kernel.llvm.native units ROOT WORK LIST THREADS ISA | census ROOT WORK LIST THREADS ISA[,ISA...]")
