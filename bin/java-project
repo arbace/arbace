@@ -131,10 +131,12 @@ else mfile=$model; [ -n "$base" ] || base=$(dirname "$model"); fi
 [ -f "$mfile" ] || { echo "java-project: no model $mfile" >&2; exit 2; }
 mfile=$(cd "$(dirname "$mfile")" && pwd)/$(basename "$mfile")
 base=$(cd "$base" && pwd)
-printf '%s\n' "${plan_opts[@]}" | grep -q '^maven-pins=' || plan_opts+=(--root "maven-pins=$(pins_store)")
-printf '%s\n' "${plan_opts[@]}" | grep -q '^jdk26u=' || plan_opts+=(--root "jdk26u=$(jdk26u_dir)")
-printf '%s\n' "${plan_opts[@]}" | grep -q '^arbace=' || plan_opts+=(--root "arbace=$root")
-[ -n "${ARBACE_MAVEN_REPO:-}" ] && ! printf '%s\n' "${plan_opts[@]}" | grep -qx -- --repository \
+# (the lists by here-strings, not `printf | grep -q`: bash's printf writes once per element, and grep -q's exit on the first match
+# broke the pipe under pipefail when a later element was still to be written, flipping the test)
+grep -q '^maven-pins=' <<< "$(printf '%s\n' "${plan_opts[@]}")" || plan_opts+=(--root "maven-pins=$(pins_store)")
+grep -q '^jdk26u=' <<< "$(printf '%s\n' "${plan_opts[@]}")" || plan_opts+=(--root "jdk26u=$(jdk26u_dir)")
+grep -q '^arbace=' <<< "$(printf '%s\n' "${plan_opts[@]}")" || plan_opts+=(--root "arbace=$root")
+[ -n "${ARBACE_MAVEN_REPO:-}" ] && ! grep -qx -- --repository <<< "$(printf '%s\n' "${plan_opts[@]}")" \
   && plan_opts+=(--repository "$ARBACE_MAVEN_REPO")
 
 jp() { arbace_tool -p "$root/test" -m java.project "$@"; }
@@ -163,7 +165,7 @@ want=()
 for m in "${mods[@]}"; do
   if selected "$m"; then want+=("$m"); continue; fi
   for o in "${mods[@]}"; do
-    if selected "$o" && vals "$o" deps | grep -qx "$m"; then want+=("$m"); break; fi
+    if selected "$o" && grep -qx "$m" <<< "$(vals "$o" deps)"; then want+=("$m"); break; fi
   done
 done
 [ ${#want[@]} -gt 0 ] || { echo "java-project: no module of $only in the plan" >&2; exit 2; }
@@ -256,7 +258,7 @@ closure() {
     [ $round -le 50 ] || { echo "java-project: $m: the closure does not settle in 50 rounds" >&2; return 1; }
     mapfile -t pats < "$c/roots.txt"
     mapfile -t hard < <(resolve_roots "$c/tree" "${pats[@]}")
-    if printf '%s\n' "${hard[@]}" | grep -q '^MISSING:'; then
+    if grep -q '^MISSING:' <<< "$(printf '%s\n' "${hard[@]}")"; then
       echo "java-project: $m: roots with no file (or left out): $(printf '%s\n' "${hard[@]}" | sed -n 's/^MISSING://p' | paste -sd' ' -)" >&2; return 1
     fi
     mapfile -t pats < <(vals "$m" optional)
@@ -279,7 +281,7 @@ closure() {
       printf '%s\t%s\t%s\t%s\t%s\n' "$round" "$f" "$cause" "$nm" "$msg" >> "$c/left.tsv"
     done
     for f in $(awk -F'\t' -v r=$round '$1 == r {print $2}' "$c/left.tsv"); do
-      if printf '%s\n' "${hard[@]}" | grep -qx "$f"; then
+      if grep -qx "$f" <<< "$(printf '%s\n' "${hard[@]}")"; then
         echo "java-project: $m: the root $f does not resolve: $(awk -F'\t' -v f="$f" '$2 == f {print $3 " " $4 ": " $5}' "$c/left.tsv" | tail -1)" >&2
         : > "$c/kept.txt"
         jp closure-report "$c/report.edn" "$m" "$round" "$c/left.tsv" "$c/kept.txt" "$c/roots.txt" || true

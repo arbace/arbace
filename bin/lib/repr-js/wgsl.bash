@@ -80,7 +80,7 @@ wgsl_check() {
   done
   t0=$(date -u +%s)
   jsi_build; exe=$(jsi_exe)
-  rm -rf "$work"; mkdir -p "$work/dump" "$work/lines" "$work/relines"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/dump" "$work/lines" "$work/relines"
   wgsl_cases "$work" || return 1
   awk -F'\t' -v w="$work" '{ printf "wgsl\t%s\t%s/dump/%s.dump\n", $4, w, $1 }' "$work/cases.tsv" > "$work/dump.list"
   "$exe" dump --batch "$work/dump.list"

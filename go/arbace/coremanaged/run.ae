@@ -1,0 +1,671 @@
+;; coremanaged: the steps run (doc/core/SPEC.md §18, §19; §19.8). A function's frame is an scm.Env: its slots its values, Up the
+;; frame its closure was made in. A block's steps run in order; a step that calls pushes a frame of its own (resumeCall: the
+;; value delivered to its result, the block continued) unless it is in tail position, then transfers by the machine's Apply,
+;; so si's primitives, its procedures, its continuations and the core's closures call one another on one machine. A frame
+;; resumed a second time (a continuation re-entered) copies the function's frame first, as si's frames copy their values.
+;;
+;; The control dialect on the machine's frames: dc.prompt pushes a prompt frame (promptMark: the tag, the wind list and handler
+;; stack at the prompt); dc.capture keeps the frames from its own to the nearest prompt of its tag (DCont), left in place;
+;; dc.abort drops the frames to the prompt, its winds' afters run (the machine's windTo), then runs its region on the prompt;
+;; dc.resume puts the kept frames back on the current ones (copied unless they are the prompt's own) and winds into them, a
+;; :one continuation resumed twice a trap; dc.wind is the machine's dynamic-wind over its three regions as procedures.
+;; lazy.thunk is si's promise of its region; lazy.force si's forceStep's rule (a force within that wrote first wins).
+(in-ns 'go.arbace.coremanaged)
+
+(go/file "run.go"
+  :imports [[fmt "fmt"] [scm "arbace/scm"]])
+
+(go/type Trap "Trap is a trap of the dialects (a one-shot continuation resumed twice, a field out of range, no prompt of a tag):
+the run ends, the message on the standard error.\n"
+  (struct ^string Msg))
+
+(go/func trap [^string format & ^{:tag (slice any)} a]
+  (panic (addr (lit Trap :Msg (fmt/Sprintf format (spread a))))))
+
+(go/type Cell "Cell is a place.cell: an assigned variable, a letrec's before its init holds scm.Unbound.\n" (struct ^any V))
+
+(go/type Object "Object is an obj.new's object: its class, its fields, which of them obj.set may write.\n"
+  (struct ^string Class ^{:tag (slice any)} F ^{:tag (slice bool)} mut))
+
+(go/type Array "Array is an obj.array-new's managed array.\n" (struct ^{:tag (slice any)} V))
+
+(go/type promptMark "promptMark is a dc.prompt's frame: its tag, the wind list and handler stack where it stands, its coroutine
+on the one-shot route (nil: on the machine's frames); dead once an abort left it on that route (coro.ae).\n"
+  (struct ^string tag ^{:tag (* scm/Wind)} w ^{:tag (* scm/Hs)} h ^{:tag (* coro)} co ^bool dead))
+
+(go/type DCont "DCont is a dc.capture's continuation: the frames from the capture's to its prompt (p, not included), the wind
+list and handler stack there; one: :shots :one, used once resumed; cross: a Go primitive's callback among its frames (a nested
+run's barrier between the capture and its prompt, its coroutine's own aside), so a :one continuation is refused when resumed
+(queue 748); on the one-shot route, its prompt's coroutine and the prompt's wind list and handler stack at the capture (pw, ph).\n"
+  (struct ^{:tag (* scm/K)} top ^{:tag (* scm/K)} p ^{:tag (* scm/Wind)} w ^{:tag (* scm/Hs)} h ^bool one ^bool used
+          ^bool cross ^{:tag (slice (* coro))} cos ^{:tag (* scm/Wind)} pw ^{:tag (* scm/Hs)} ph))
+
+(go/var ^{:tag bool :doc "ControlCrossOK resumes a :one continuation captured inside a Go primitive's callback (the review's
+MEDIUM 3 brought back), for a negative control (bin/core-kernel managed-sample's grid).\n"} ControlCrossOK)
+
+(go/func crossesCallback "crossesCallback is whether a nested run's barrier lies among the frames from top down to p (not
+included), other than those the coroutines' regions run behind (each right on its one-shot prompt's frame): a Go primitive's
+callback (list-sort's comparator, a hashtable's hash, a custom port) between a capture and its prompt.\n"
+  ^bool [^{:tag (* scm/K)} top ^{:tag (* scm/K)} p]
+  (for [x top] (and (!= x nil) (!= x p)) (set! x (.-Next x))
+    (when (and (.IsBarrier x) (not (coroBase (.-Next x))))
+      (return true)))
+  false)
+
+(go/func coroBase "coroBase is whether frame k is a one-shot prompt's frame on the coroutines (its region's barrier above it).\n"
+  ^bool [^{:tag (* scm/K)} k]
+  (when (== k nil)
+    (return false))
+  (let [(values pm ok) (assert (* promptMark) (.-A k))]
+    (and ok (!= (.-co pm) nil))))
+
+(go/type clauseNode "clauseNode is a function's body as si's machine runs it: a closure's clause, a wind's region, a thunk's.\n"
+  (struct ^{:tag (* fnc)} fn))
+
+(go/method Run [^{:tag (* clauseNode)} n ^{:tag (* scm/M)} m ^{:tag (* scm/Env)} e] :results [any bool]
+  (let [size (.-size (.-fn n))]
+    (when (!= (len (.-V e)) size)
+      (let [v (.-V (newFrame size nil))]
+        (copy v (.-V e))
+        (set! (.-V e) v)))
+    (return (run m e (.-entry (.-fn n)) 0))))
+
+(go/type topNode "topNode is a unit's form: its frame made, the unit's prompt \"scheme\" pushed, its block run.\n"
+  (struct ^{:tag (* fnc)} fn))
+
+(go/method Run [^{:tag (* topNode)} n ^{:tag (* scm/M)} m ^{:tag (* scm/Env)} e] :results [any bool]
+  (let [f (newFrame (.-size (.-fn n)) nil)]
+    (.PushK m promptFrame nil (addr (lit promptMark :tag "scheme" :w (.-W m) :h (.-H m))) nil)
+    (return (run m f (.-entry (.-fn n)) 0))))
+
+(go/func get "get is the value at r from frame e.\n" ^any [^{:tag (* scm/Env)} e ^ref r]
+  (for [d (.-d r)] (> d 0) (dec! d)
+    (set! e (.-Up e)))
+  (aget (.-V e) (.-i r)))
+
+(go/func arg "arg is step c's operand j: a slot's value, an outer frame's, or its fused steps' (ex).\n"
+  ^any [^{:tag (* scm/Env)} f ^{:tag (* opc)} c ^int j]
+  (.ev (aget (.-ex c) j) f))
+
+;; a frame and its slots in one allocation, up to 16 slots (si's newEnv's way)
+(go/type frame1 (struct ^scm/Env e ^{:tag (array 1 any)} a))
+(go/type frame2 (struct ^scm/Env e ^{:tag (array 2 any)} a))
+(go/type frame3 (struct ^scm/Env e ^{:tag (array 3 any)} a))
+(go/type frame4 (struct ^scm/Env e ^{:tag (array 4 any)} a))
+(go/type frame5 (struct ^scm/Env e ^{:tag (array 5 any)} a))
+(go/type frame6 (struct ^scm/Env e ^{:tag (array 6 any)} a))
+(go/type frame7 (struct ^scm/Env e ^{:tag (array 7 any)} a))
+(go/type frame8 (struct ^scm/Env e ^{:tag (array 8 any)} a))
+(go/type frame9 (struct ^scm/Env e ^{:tag (array 9 any)} a))
+(go/type frame10 (struct ^scm/Env e ^{:tag (array 10 any)} a))
+(go/type frame11 (struct ^scm/Env e ^{:tag (array 11 any)} a))
+(go/type frame12 (struct ^scm/Env e ^{:tag (array 12 any)} a))
+(go/type frame13 (struct ^scm/Env e ^{:tag (array 13 any)} a))
+(go/type frame14 (struct ^scm/Env e ^{:tag (array 14 any)} a))
+(go/type frame15 (struct ^scm/Env e ^{:tag (array 15 any)} a))
+(go/type frame16 (struct ^scm/Env e ^{:tag (array 16 any)} a))
+
+(go/func newFrame "newFrame is a function's frame of n slots (nil until set) below up: one allocation up to 16 slots.\n"
+  ^{:tag (* scm/Env)} [^int n ^{:tag (* scm/Env)} up]
+  (switch n
+    (case [1] (let [x (addr (lit frame1))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [2] (let [x (addr (lit frame2))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [3] (let [x (addr (lit frame3))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [4] (let [x (addr (lit frame4))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [5] (let [x (addr (lit frame5))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [6] (let [x (addr (lit frame6))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [7] (let [x (addr (lit frame7))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [8] (let [x (addr (lit frame8))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [9] (let [x (addr (lit frame9))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [10] (let [x (addr (lit frame10))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [11] (let [x (addr (lit frame11))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [12] (let [x (addr (lit frame12))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [13] (let [x (addr (lit frame13))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [14] (let [x (addr (lit frame14))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [15] (let [x (addr (lit frame15))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x)))))
+    (case [16] (let [x (addr (lit frame16))]
+                (set! (.-V (.-e x)) (subslice (.-a x) 0))
+                (set! (.-Up (.-e x)) up)
+                (return (addr (.-e x))))))
+  (addr (lit scm/Env :V (make (slice any) n) :Up up)))
+
+(go/func proc "proc is function fn's region as a procedure of no arguments closed over frame f.\n"
+  ^any [^{:tag (* fnc)} fn ^{:tag (* scm/Env)} f]
+  (addr (lit scm/Closure :L (.-lam fn) :E f)))
+
+(go/func direct "direct is closure p's body when the core's and of one clause taking n arguments, else nil.\n"
+  ^{:tag (* clauseNode)} [^{:tag (* scm/Closure)} p ^int n]
+  (let [cs (.-Clauses (.-L p))]
+    (when (!= (len cs) 1)
+      (return nil))
+    (let [c (aget cs 0)]
+      (when (or (.-Rest c) (!= (.-Req c) n))
+        (return nil))
+      (let [(values cn ok) (assert (* clauseNode) (.-Body c))]
+        (when (not ok)
+          (return nil))
+        cn))))
+
+(go/func callPrim "callPrim applies plain primitive p to step c's operands after the first, its arity checked.\n"
+  ^any [^{:tag (* scm/Prim)} p ^{:tag (* scm/Env)} f ^{:tag (* opc)} c]
+  (let [n (- (len (.-args c)) 1)]
+    (when (or (< n (.-Min p)) (and (>= (.-Max p) 0) (> n (.-Max p))))
+      (scm/ArityError p n))
+    (when (!= (.-fp c) p)
+      (set! (.-fp c) p)
+      (set! (.-fop c) (scm/PrimOp p)))
+    (switch n
+      (case [1] (when (!= (.-F1 p) nil) (return (scm/PrimApply1 (.-fop c) p (arg f c 1)))))
+      (case [2] (when (!= (.-F2 p) nil) (return (scm/PrimApply2 (.-fop c) p (arg f c 1) (arg f c 2)))))
+      (case [3] (when (!= (.-F3 p) nil) (return ((.-F3 p) (arg f c 1) (arg f c 2) (arg f c 3))))))
+    (when (== (.-Fn p) nil)
+      (scm/ArityError p n))
+    (let [args (make (slice any) n)]
+      (for [j 0] (< j n) (inc! j)
+        (aset args j (arg f c (+ j 1))))
+      ((.-Fn p) args))))
+
+(go/func resumeCall "resumeCall is a step's frame: the value delivered to its result, its block continued (the function's frame
+copied when the frame is resumed a second time).\n"
+  [^{:tag (* scm/M)} m ^any v ^{:tag (* scm/K)} k] :results [any bool]
+  (let [c (assert (* opc) (.-A k))
+        f (.-E k)]
+    (if (.-Used k)
+      (let [nf (addr (lit scm/Env :V (make (slice any) (len (.-V f))) :Up (.-Up f)))]
+        (copy (.-V nf) (.-V f))
+        (set! f nf))
+      (set! (.-Used k) true))
+    (when (.-single c)
+      (scm/Single v))
+    (aset (.-V f) (.-res c) v)
+    (return (run m f (.-b c) (+ (.-i c) 1)))))
+
+(go/func promptFrame "promptFrame is a prompt's frame: the value passes.\n" [^{:tag (* scm/M)} m ^any v ^{:tag (* scm/K)} k] :results [any bool]
+  (return v true))
+
+(go/func abortFrame "abortFrame is an abort's region run on its prompt.\n" [^{:tag (* scm/M)} m ^any v ^{:tag (* scm/K)} k] :results [any bool]
+  (let [c (assert (* opc) (.-A k))]
+    (return (run m (.-E k) (aget (.-regs c) 0) 0))))
+
+(go/var ^{:tag bool :doc "ControlForceOverwrite breaks §19.5's rule for a negative control (bin/core-kernel managed-sample): a
+force's value written over the one a force within wrote first.\n"} ControlForceOverwrite)
+
+(go/func forceFrame "forceFrame writes the thunk with its code's value unless a force within wrote it first; the value written.\n"
+  [^{:tag (* scm/M)} m ^any v ^{:tag (* scm/K)} k] :results [any bool]
+  (let [p (assert (* scm/Promise) (.-A k))]
+    (when (or (not (.-Done p)) ControlForceOverwrite)
+      (set! (.-Done p) true)
+      (set! (.-V p) v))
+    (return (.-V p) true)))
+
+(go/func findPrompt "findPrompt is the nearest prompt frame of tag on frames k.\n" ^{:tag (* scm/K)} [^{:tag (* scm/K)} k ^string tag]
+  (for [x k] (!= x nil) (set! x (.-Next x))
+    (when [(values pm ok) (assert (* promptMark) (.-A x))] (and ok (== (.-tag pm) tag) (not (.-dead pm)))
+      (return x)))
+  (trap "no prompt tagged %q" tag)
+  nil)
+
+(go/func copySeg "copySeg is the frames from top down to p (not included) copied onto base, each marked used (its values copied
+when resumed).\n"
+  ^{:tag (* scm/K)} [^{:tag (* scm/K)} top ^{:tag (* scm/K)} p ^{:tag (* scm/K)} base]
+  (let [^{:tag (slice (* scm/K))} fs nil]
+    (for [x top] (!= x p) (set! x (.-Next x))
+      (when (== x nil)
+        (trap "a continuation's frames do not reach their prompt"))
+      (set! fs (append fs x)))
+    (let [prev base]
+      (for [j (- (len fs) 1)] (>= j 0) (dec! j)
+        (let [nk (deref (aget fs j))]
+          (set! (.-Next nk) prev)
+          (set! (.-Used nk) true)
+          (set! prev (addr nk))))
+      prev)))
+
+(go/func rebaseW "rebaseW is wind list w's entries above from put on to instead (w itself when from is not below it).\n"
+  ^{:tag (* scm/Wind)} [^{:tag (* scm/Wind)} w ^{:tag (* scm/Wind)} from ^{:tag (* scm/Wind)} to]
+  (let [^{:tag (slice (* scm/Wind))} ws nil]
+    (for [x w] (!= x from) (set! x (.-Up x))
+      (when (== x nil)
+        (return w))
+      (set! ws (append ws x)))
+    (let [prev to]
+      (for [j (- (len ws) 1)] (>= j 0) (dec! j)
+        (let [d 1]
+          (when (!= prev nil)
+            (set! d (+ (.-Depth prev) 1)))
+          (set! prev (addr (lit scm/Wind :Before (.-Before (aget ws j)) :After (.-After (aget ws j)) :Up prev :Depth d)))))
+      prev)))
+
+(go/func rebaseH "rebaseH is handler stack h's entries above from put on to instead (h itself when from is not below it).\n"
+  ^{:tag (* scm/Hs)} [^{:tag (* scm/Hs)} h ^{:tag (* scm/Hs)} from ^{:tag (* scm/Hs)} to]
+  (let [^{:tag (slice (* scm/Hs))} hs nil]
+    (for [x h] (!= x from) (set! x (.-Up x))
+      (when (== x nil)
+        (return h))
+      (set! hs (append hs x)))
+    (let [prev to]
+      (for [j (- (len hs) 1)] (>= j 0) (dec! j)
+        (set! prev (addr (lit scm/Hs :H (.-H (aget hs j)) :Up prev))))
+      prev)))
+
+(go/var ^{:tag bool :doc "ControlKeepUsed keeps a used :one continuation's frames (the heap route's retention before 711) for a
+negative control (tools/oneshot/oneshot.sh retain).\n"} ControlKeepUsed)
+
+(go/func resumeK "resumeK reinstates continuation dk on frames base (whose wind list and handler stack are w0 and h0) with vals
+as its capture's value: its frames copied onto base unless base is their prompt, its winds and handlers put on w0 and h0, and
+the machine's reinstate winds from the current list to that one (only the difference runs, as R6RS's).\n"
+  [^{:tag (* scm/M)} m ^{:tag (* DCont)} dk ^{:tag (slice any)} vals ^{:tag (* scm/K)} base ^{:tag (* scm/Wind)} w0 ^{:tag (* scm/Hs)} h0]
+  :results [any bool]
+  (when (> (len (.-cos dk)) 0)
+    (when (!= (aget (.-cos dk) 0) cur)
+      (return (coroResume m dk vals)))
+    (return (resumeRunning m dk vals base w0 h0)))
+  (let [pm (assert (* promptMark) (.-A (.-p dk)))
+        top (.-top dk)
+        w (.-w dk)
+        h (.-h dk)]
+    (when (!= (.-p dk) base)
+      (set! top (copySeg (.-top dk) (.-p dk) base)))
+    (when (!= w0 (.-w pm))
+      (set! w (rebaseW (.-w dk) (.-w pm) w0)))
+    (when (!= h0 (.-h pm))
+      (set! h (rebaseH (.-h dk) (.-h pm) h0)))
+    (releaseUsed dk)
+    (when ControlLeakWord
+      (set! leakWords (append leakWords 0)))
+    (return (.Apply m (addr (lit scm/Cont :K top :W w :H h)) vals))))
+
+(go/var ^{:tag bool :doc "ControlLeakWord keeps one word a heap resume (an int appended to leakWords), for the negative control
+of managed-sample's retention threshold (queue 779, L5: a one-pointer-a-resume leak must fail the flat rows).\n"}
+  ControlLeakWord)
+
+(go/var ^{:tag (slice int) :doc "leakWords is ControlLeakWord's words.\n"} leakWords)
+
+(go/func releaseUsed "releaseUsed lets a used :one continuation's frames, wind list and handler stack go once its resume has read
+them: its prompt's frame links on to the frames that resumed it, which hold the continuation before it, and so on back (a
+generator's every resume kept, 704-4, CR7-OS1); its winds' thunks and handlers are closures over the resumer's frames, so the
+same chain runs through them (queue 779, H2). A second resume traps before it reads any.\n"
+  [^{:tag (* DCont)} dk]
+  (when (and (.-one dk) (not ControlKeepUsed))
+    (set! (.-top dk) nil)
+    (set! (.-p dk) nil)
+    (set! (.-w dk) nil)
+    (set! (.-h dk) nil)
+    (set! (.-pw dk) nil)
+    (set! (.-ph dk) nil)))
+
+(go/func resumeArgs "resumeArgs is dc.resume c's continuation and the values it sends (a :one continuation's use counted).\n"
+  [^{:tag (* scm/Env)} f ^{:tag (* opc)} c] :results [^{:tag (* DCont)} dk ^{:tag (slice any)} vals]
+  (let [(values k ok) (assert (* DCont) (arg f c 0))]
+    (when (not ok)
+      (trap "dc.resume of a value that is no continuation"))
+    (when (.-one k)
+      (when (.-used k)
+        (trap "a one-shot continuation resumed twice"))
+      ;; si's refused class (§19.3): the callback's Go frames are gone (the heap frames would return into its stale
+      ;; barrier, the coroutines keep a Go stack the compiled route would not), so both routes refuse it (queue 748)
+      (when (and (.-cross k) (not ControlCrossOK))
+        (trap "a one-shot continuation captured inside a Go primitive's callback (si's refused class)"))
+      (set! (.-used k) true))
+    (let [n (len (.-args c))]
+      (for [j 1] (< j n) (inc! j)
+        (if (and (== (.-n c) 1) (== j (- n 1)))
+          (let [(values xs ok2) (scm/ListSlice (arg f c j))]
+            (when (not ok2)
+              (trap "dc.resume :spread of a value that is no list"))
+            (set! vals (append vals (spread xs))))
+          (set! vals (append vals (arg f c j))))))
+    (return k vals)))
+
+(go/func objOf ^{:tag (* Object)} [^any v ^string op]
+  (let [(values o ok) (assert (* Object) v)]
+    (when (not ok)
+      (trap "%s of a value that is no object" op))
+    o))
+
+(go/func arrOf ^{:tag (* Array)} [^any v ^string op]
+  (let [(values a ok) (assert (* Array) v)]
+    (when (not ok)
+      (trap "%s of a value that is no array" op))
+    a))
+
+(go/func index ^int [^any v ^int n ^string op]
+  (let [(values i ok) (assert int64 v)]
+    (when (or (not ok) (< i 0) (>= i (conv int64 n)))
+      (trap "%s: index %v out of range (length %d)" op v n))
+    (conv int i)))
+
+(go/func cellOf ^{:tag (* Cell)} [^any v]
+  (let [(values c ok) (assert (* Cell) v)]
+    (when (not ok)
+      (trap "a place.cell operand that is no cell"))
+    c))
+
+(go/func run
+  "run runs block b of the function whose frame is f from step i: the value and true when the function or the machine region
+returns it, or what the machine's Apply gives after a call's transfer.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* scm/Env)} f ^{:tag (* blk)} b ^int i] :results [any bool]
+  (while true
+    (let [c (addr (aget (.-ops b) i))]
+      (switch (.-kind c)
+        (case [kConst] (aset (.-V f) (.-res c) (aget (.-K (.-u c)) (.-n c))))
+        (case [kLit] (aset (.-V f) (.-res c) (.-x c)))
+        (case [kPl kGlobalGet] (aset (.-V f) (.-res c) (scm/GlobalRef (.-loc c))))
+        (case [kMissing] (aset (.-V f) (.-res c) (scm/MissingPrim (.-s c))))
+        (case [kUndef] (aset (.-V f) (.-res c) scm/Unspec))
+        (case [kGlobalSet]
+          (set! (.-V (.-loc c)) (arg f c 0))
+          (aset (.-V f) (.-res c) scm/Unspec))
+        (case [kCell]
+          (if (== (.-n c) 1)
+            (aset (.-V f) (.-res c) (addr (lit Cell :V scm/Unbound)))
+            (aset (.-V f) (.-res c) (addr (lit Cell :V (arg f c 0))))))
+        (case [kCellGet]
+          (let [v (.-V (cellOf (arg f c 0)))]
+            (when (>= (.-n c) 0)
+              (scm/RefChecked v (aget (.-K (.-u c)) (.-n c))))
+            (aset (.-V f) (.-res c) v)))
+        (case [kCellSet]
+          (set! (.-V (cellOf (arg f c 0))) (arg f c 1))
+          (aset (.-V f) (.-res c) scm/Unspec))
+        (case [kClosure] (aset (.-V f) (.-res c) (addr (lit scm/Closure :L (assert (* scm/Lambda) (.-x c)) :E f))))
+        (case [kIf]
+          (if (scm/Truthy (arg f c 0))
+            (set! b (aget (.-regs c) 0))
+            (set! b (aget (.-regs c) 1)))
+          (set! i 0)
+          (continue))
+        (case [kElvis]
+          (let [v (arg f c 0)]
+            (when (scm/Truthy v)
+              (aset (.-V f) (.-res c) v)
+              (inc! i)
+              (continue))
+            (set! b (aget (.-regs c) 0))
+            (set! i 0)
+            (continue)))
+        (case [kSeq kScope]
+          (set! b (aget (.-regs c) 0))
+          (set! i 0)
+          (continue))
+        (case [kYield]
+          (let [v (arg f c 0)]
+            (while true
+              (let [p (.-parent b)]
+                (when (== p nil)
+                  (return v true))
+                (let [o (addr (aget (.-ops p) (.-pidx b)))]
+                  (when (and (== (.-kind o) kSeq) (< (.-ridx b) (- (len (.-regs o)) 1)))
+                    (set! b (aget (.-regs o) (+ (.-ridx b) 1)))
+                    (set! i 0)
+                    (break))
+                  ;; a step whose value is the function's or the region's return (tail): returned at once, no slot
+                  (when (and (.-tail o) (!= (.-kind o) kElvis))
+                    (return v true))
+                  (aset (.-V f) (.-res o) v)
+                  (set! i (+ (.-pidx b) 1))
+                  (set! b p)
+                  (break))))
+            (continue)))
+        (case [kReturn] (return (arg f c 0) true))
+        (case [kPrim]
+          (let [v (.ev (.-pe c) f)]
+            (when (.-tail c)
+              (return v true))
+            (aset (.-V f) (.-res c) v)))
+        (case [kCall]
+          (let [fv (arg f c 0)
+                na (- (len (.-args c)) 1)]
+            (when [(values p ok) (assert (* scm/Prim) fv)] (and ok (== (.-Ctl p) nil))
+              (let [v (callPrim p f c)]
+                (when (.-tail c)
+                  (return v true))
+                (when (.-single c)
+                  (scm/Single v))
+                (aset (.-V f) (.-res c) v)
+                (inc! i)
+                (continue)))
+            (when (not (.-tail c))
+              (.PushK m resumeCall f c nil))
+            (when [(values cl ok) (assert (* scm/Closure) fv)] ok
+              (when [cn (direct cl na)] (!= cn nil)
+                ;; the function's own tail call from a body that leaves no reference to its frame: the frame taken over, its
+                ;; parameters replaced once every operand is evaluated (si's markSelf), its body run again in place (the
+                ;; machine's step hook ticked, as si's loop ticks it)
+                (when (and (.-tail c) (== (.-fn cn) (.-fn b)) (.-self (.-fn b)) (== (.-E cl) (.-Up f)))
+                  (let [v (.-V f)]
+                    (switch na
+                      (case [1] (aset v 0 (arg f c 1)))
+                      (case [2] (let [a0 (arg f c 1) a1 (arg f c 2)]
+                                  (aset v 0 a0) (aset v 1 a1)))
+                      (case [3] (let [a0 (arg f c 1) a1 (arg f c 2) a2 (arg f c 3)]
+                                  (aset v 0 a0) (aset v 1 a1) (aset v 2 a2)))
+                      (case [4] (let [a0 (arg f c 1) a1 (arg f c 2) a2 (arg f c 3) a3 (arg f c 4)]
+                                  (aset v 0 a0) (aset v 1 a1) (aset v 2 a2) (aset v 3 a3))))
+                    (scm/WatchdogTick)
+                    (set! b (.-entry (.-fn cn)))
+                    (set! i 0)
+                    (continue)))
+                (let [nf (newFrame (.-size (.-fn cn)) (.-E cl))
+                      v (.-V nf)]
+                  (for [j 0] (< j na) (inc! j)
+                    (aset v j (arg f c (+ j 1))))
+                  (return (.Enter m cn nf)))))
+            (let [args (make (slice any) na)]
+              (for [j 0] (< j na) (inc! j)
+                (aset args j (arg f c (+ j 1))))
+              (return (.Apply m fv args)))))
+        (case [kPrompt]
+          (when (not (.-tail c))
+            (.PushK m resumeCall f c nil))
+          (when (coroTag (.-s c))
+            (return (coroPrompt m f c)))
+          (.PushK m promptFrame nil (addr (lit promptMark :tag (.-s c) :w (.-W m) :h (.-H m))) nil)
+          (return (run m f (aget (.-regs c) 0) 0)))
+        (case [kCapture]
+          (when (not (.-tail c))
+            (.PushK m resumeCall f c nil))
+          (let [top (.Frames m)
+                p (findPrompt top (.-s c))]
+            (aset (.-V f) (.-n2 c) (addr (lit DCont :top top :p p :w (.-W m) :h (.-H m) :one (== (.-n c) 1)
+                                              :cross (and (== (.-n c) 1) (crossesCallback top p)))))
+            (when [pm (assert (* promptMark) (.-A p))] (!= (.-co pm) nil)
+              (aset (.-V f) (.-n2 c) (coroCapture m top p (== (.-n c) 1))))
+            (return (run m f (aget (.-regs c) 0) 0))))
+        (case [kAbort]
+          (let [p (findPrompt (.Frames m) (.-s c))
+                pm (assert (* promptMark) (.-A p))]
+            (when (!= (.-co pm) nil)
+              (return (coroAbort m f c p)))
+            ;; an abort whose region resumes a continuation at once is one transfer: the frames to the prompt dropped and the
+            ;; continuation's put on it, the winds between the two lists alone run (R6RS's call/cc, si's reinstate)
+            (let [r0 (addr (aget (.-ops (aget (.-regs c) 0)) 0))]
+              (when (and (== (.-kind r0) kResume) (.-tail r0))
+                (let [(values dk vals) (resumeArgs f r0)]
+                  (return (resumeK m dk vals p (.-w pm) (.-h pm))))))
+            (.PushK m abortFrame f c nil)
+            (let [k2 (.Frames m)]
+              (.SetFrames m (.-Next k2))
+              (set! (.-Next k2) p)
+              (return (.Apply m (addr (lit scm/Cont :K k2 :W (.-w pm) :H (.-h pm))) (lit (slice any) scm/Unspec))))))
+        (case [kResume]
+          (let [(values dk vals) (resumeArgs f c)]
+            (when (not (.-tail c))
+              (.PushK m resumeCall f c nil))
+            (return (resumeK m dk vals (.Frames m) (.-W m) (.-H m)))))
+        (case [kWind]
+          (when (not (.-tail c))
+            (.PushK m resumeCall f c nil))
+          (let [fs (.-fns c)]
+            (return (.DynamicWind m (proc (aget fs 0) f) (proc (aget fs 1) f) (proc (aget fs 2) f)))))
+        (case [kThunk] (aset (.-V f) (.-res c) (addr (lit scm/Promise :V (proc (aget (.-fns c) 0) f)))))
+        (case [kValue] (aset (.-V f) (.-res c) (addr (lit scm/Promise :Done true :V (arg f c 0)))))
+        (case [kForce]
+          (let [pv (arg f c 0)
+                (values p ok) (assert (* scm/Promise) pv)]
+            (when (not ok)
+              (when (== (.-n c) 1)
+                (trap "lazy.force of a value that is no thunk"))
+              (aset (.-V f) (.-res c) pv)
+              (inc! i)
+              (continue))
+            (when (.-Done p)
+              (aset (.-V f) (.-res c) (.-V p))
+              (inc! i)
+              (continue))
+            (when (not (.-tail c))
+              (.PushK m resumeCall f c nil))
+            (.PushK m forceFrame nil p nil)
+            (return (.Apply m (.-V p) nil))))
+        (case [kNew]
+          (let [n (len (.-args c))
+                o (addr (lit Object :Class (.-s c) :F (make (slice any) n) :mut (assert (slice bool) (.-x c))))]
+            (for [j 0] (< j n) (inc! j)
+              (aset (.-F o) j (arg f c j)))
+            (aset (.-V f) (.-res c) o)))
+        (case [kGet kField]
+          (let [o (objOf (arg f c 0) (.-name c))]
+            (aset (.-V f) (.-res c) (aget (.-F o) (index (conv int64 (.-n c)) (len (.-F o)) (.-name c))))))
+        (case [kSet]
+          (let [o (objOf (arg f c 0) "obj.set")
+                j (index (conv int64 (.-n c)) (len (.-F o)) "obj.set")]
+            (when (not (aget (.-mut o) j))
+              (trap "obj.set of field %d of %s, which is not mutable" j (.-Class o)))
+            (aset (.-F o) j (arg f c 1))
+            (aset (.-V f) (.-res c) scm/Unspec)))
+        (case [kArrayNew]
+          (if (== (.-n c) 1)
+            (let [(values n ok) (assert int64 (arg f c 0))]
+              (when (or (not ok) (< n 0))
+                (trap "obj.array-new: a length %v" (arg f c 0)))
+              (let [v (make (slice any) n)
+                    x (arg f c 1)]
+                (range [j _ v]
+                  (aset v j x))
+                (aset (.-V f) (.-res c) (addr (lit Array :V v)))))
+            (let [v (make (slice any) (len (.-args c)))]
+              (range [j _ v]
+                (aset v j (arg f c j)))
+              (aset (.-V f) (.-res c) (addr (lit Array :V v))))))
+        (case [kArrayGet]
+          (let [a (arrOf (arg f c 0) "obj.array-get")]
+            (aset (.-V f) (.-res c) (aget (.-V a) (index (arg f c 1) (len (.-V a)) "obj.array-get")))))
+        (case [kArraySet]
+          (let [a (arrOf (arg f c 0) "obj.array-set")]
+            (aset (.-V a) (index (arg f c 1) (len (.-V a)) "obj.array-set") (arg f c 2))
+            (aset (.-V f) (.-res c) scm/Unspec)))
+        (case [kArrayLen] (aset (.-V f) (.-res c) (conv int64 (len (.-V (arrOf (arg f c 0) "obj.array-len"))))))
+        (case [kIs]
+          (let [v (arg f c 0)
+                r false]
+            (type-switch [x v]
+              (case [(* Object)] (set! r (== (.-Class x) (.-s c))))
+              (case [(* Array)] (set! r (== (.-s c) "array"))))
+            (aset (.-V f) (.-res c) r)))
+        (case [kEq] (aset (.-V f) (.-res c) (scm/Eq (arg f c 0) (arg f c 1))))
+        (default (trap "no step for %s" (.-name c))))
+      (inc! i)))
+  (return nil true))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a unit's run
+
+(go/func setup "setup finds the unit's locations (its globals by name, a gensym's by uid as si's AOT does; psyntax's locations)
+and builds its late constants.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* SUnit)} su]
+  (range [_ c (.-locs su)]
+    (if (!= (.-s2 c) "")
+      (set! (.-loc c) (scm/AotLoc m (.-s c) (.-s2 c)))
+      (set! (.-loc c) (.LocOf m (scm/Intern (.-s c))))))
+  (when (!= (.-Late su) "")
+    (scm/ReadLate (.-K su) (.-Late su))))
+
+(go/func runUnit "runUnit runs a dumped unit's forms in order, each under its prompt.\n" [^{:tag (* scm/M)} m ^{:tag (* SUnit)} su]
+  (setup m su)
+  (range [_ fn (.-Forms su)]
+    (.Exec m (addr (lit topNode :fn fn)) nil)))
+
+(go/func Run
+  "Run runs unit u as si's AOT runs a program's units (arbace.scheme.aot's main): psyntax booted first when u needs it (pp its
+text, libs its library path), the libraries' units, their install in psyntax (their visit code run when psyntax visits them),
+then the program's. cmdline is (command-line); the exit status, as scm.Report gives it.\n"
+  ^int [^{:tag (* Unit)} u ^string pp ^{:tag (slice string)} libs ^{:tag (slice string)} cmdline]
+  (set! scm/CommandLine cmdline)
+  (set! coroTags (.-CoroTags u))
+  (scm/GCTune)
+  (let [m (scm/NewM)
+        n (len (.-Units u))
+        status (scm/Report (fn []
+                 (when (.-NeedsPsyntax u)
+                   (.Boot m (scm/ReadAllString pp))
+                   (.SetLibraryPath m libs))
+                 (set! scm/R7RS (.-R7RS u))
+                 (set! scm/R7RSExpSign (.-ExpSign u))
+                 (range [_ su (subslice (.-Units u) 0 (- n 1))]
+                   (runUnit m su))
+                 (when (.-NeedsPsyntax u)
+                   (range [_ su (subslice (.-Units u) 0 (- n 1))]
+                     (when (>= (.-Info su) 0)
+                       (let [vs (.-Visit su)
+                             ^{:tag (func [(* scm/M)])} visit nil]
+                         (when (> (len vs) 0)
+                           (set! visit (fn [^{:tag (* scm/M)} m2]
+                                         (range [_ fn vs]
+                                           (.Exec m2 (addr (lit topNode :fn fn)) nil)))))
+                         (scm/InstallAOTLibrary m (aget (.-K su) (.-Info su)) visit)))))
+                 (runUnit m (aget (.-Units u) (- n 1)))))]
+    (when (!= scm/AtExit nil)
+      (scm/AtExit))
+    (ReleaseCoroutines m)
+    status))
+
+(go/func Refused "Refused is the first refusal among u's units (the dumper's :refused), else empty.\n" ^string [^{:tag (* Unit)} u]
+  (range [_ su (.-Units u)]
+    (when (!= (.-Refused su) "")
+      (return (.-Refused su))))
+  "")

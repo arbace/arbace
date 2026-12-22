@@ -1,0 +1,214 @@
+;; The definition-hash survey's analysis (doc/DEFINITION-HASH-SURVEY.md, "Measured"): reads census.ae's tables of the
+;; base (039f5cc05's 246 compiled sources) and of the history (each commit's changed sources, before and after), and
+;; prints the census, the graph's strongly connected components, the cascades and the history's table.
+;; Usage: arbace analyze.ae BASE.tsv HIST.tsv COMMITS.txt
+(ns dhs.analyze
+  (:require [arbace.string :as str] [arbace.set])
+  (:import [java.util BitSet]))
+
+(defn rows [path]
+  (vec (for [l (str/split-lines (slurp path))
+             :let [[file ns i head nm line end hash macro sig refs] (str/split l #"\t" -1)]]
+         {:file file :ns ns :i (Long/parseLong i) :head head :name nm
+          :line (if (str/blank? line) 0 (Long/parseLong line)) :end (Long/parseLong end)
+          :hash hash :macro (= macro "1") :sig sig
+          :refs (if (str/blank? refs) [] (str/split refs #" "))})))
+
+(defn local-head [h] (let [k (str/last-index-of h "/")] (if (and k (pos? k)) (subs h (inc k)) h)))
+
+(def env-heads #{"ns" "in-ns" "load" "import" "require" "alias" "declare" "comment" "use" "refer"})
+
+(defn kind [r]
+  (let [h (local-head (:head r))]
+    (cond
+      (env-heads h) :env
+      (and (str/starts-with? h "def") (not= h "defmethod") (not (str/blank? (:name r))) (not (str/includes? (:name r) " "))) :def
+      :else :effect)))
+
+(defn ukey [r]
+  (if (= :def (kind r)) [(:ns r) (:head r) (:name r)] [(:ns r) (:head r) (:name r) (:hash r)]))
+
+(defn pct [a b] (if (zero? b) "-" (format "%.1f%%" (* 100.0 (/ (double a) b)))))
+
+(defn quantiles [xs]
+  (let [v (vec (sort xs)) n (count v)
+        q (fn [p] (v (min (dec n) (long (Math/floor (* p n))))))]
+    {:n n :mean (format "%.1f" (/ (double (reduce + v)) n)) :median (q 0.5) :p90 (q 0.9) :p99 (q 0.99) :max (peek v)}))
+
+(defn tarjan
+  "SCCs of the graph (deps: vector of int vectors), sinks first (a component after every component it reaches)."
+  [deps]
+  (let [n (count deps)
+        index (int-array n -1) low (int-array n 0) on (boolean-array n)
+        stack (java.util.ArrayDeque.) out (java.util.ArrayList.)
+        counter (atom 0)]
+    (dotimes [s n]
+      (when (neg? (aget index s))
+        ;; iterative DFS: frames [v next-edge-index]
+        (let [frames (java.util.ArrayDeque.)]
+          (aset index s (int @counter)) (aset low s (int @counter)) (swap! counter inc)
+          (.push stack s) (aset on s true)
+          (.push frames (long-array [s 0]))
+          (while (not (.isEmpty frames))
+            (let [^longs fr (.peek frames)
+                  v (int (aget fr 0)) k (int (aget fr 1))
+                  ds (deps v)]
+              (if (< k (count ds))
+                (let [w (int (ds k))]
+                  (aset fr 1 (long (inc k)))
+                  (cond
+                    (neg? (aget index w))
+                    (do (aset index w (int @counter)) (aset low w (int @counter)) (swap! counter inc)
+                        (.push stack w) (aset on w true)
+                        (.push frames (long-array [w 0])))
+                    (aget on w) (aset low v (int (min (aget low v) (aget index w))))))
+                (do
+                  (.pop frames)
+                  (when-not (.isEmpty frames)
+                    (let [u (int (aget ^longs (.peek frames) 0))]
+                      (aset low u (int (min (aget low u) (aget low v))))))
+                  (when (= (aget low v) (aget index v))
+                    (let [comp (java.util.ArrayList.)]
+                      (loop []
+                        (let [w (int (.pop stack))]
+                          (aset on w false)
+                          (.add comp w)
+                          (when-not (= w v) (recur))))
+                      (.add out (vec comp)))))))))))
+    (vec out)))
+
+(defn -main [base-path hist-path commits-path]
+  (let [base (rows base-path)
+        n (count base)
+        kinds (frequencies (map kind base))
+        named (filter #(= :def (kind %)) base)
+        by-name (reduce (fn [m [i r]] (if (= :def (kind r)) (update m (str (:ns r) "/" (:name r)) (fnil conj []) i) m))
+                        {} (map-indexed vector base))
+        deps (vec (for [[i r] (map-indexed vector base)]
+                    (vec (sort (disj (set (mapcat #(get by-name % []) (:refs r))) i)))))
+        users (let [a (object-array n)]
+                (dotimes [i n] (aset a i (BitSet. n)))
+                (doseq [[i ds] (map-indexed vector deps), d ds] (.set ^BitSet (aget a d) i))
+                a)
+        edges (reduce + (map count deps))
+        sccs (tarjan deps)
+        comp-of (let [a (int-array n)] (doseq [[c ms] (map-indexed vector sccs), m ms] (aset a m (int c))) a)
+        nc (count sccs)
+        ;; forward closures (dependencies), sinks first
+        fwd (let [a (object-array nc)]
+              (doseq [c (range nc)]
+                (let [b (BitSet. n)]
+                  (doseq [m (sccs c)] (.set b (int m)))
+                  (doseq [m (sccs c), d (deps m) :let [cd (aget comp-of d)] :when (not= cd c)]
+                    (.or b ^BitSet (aget a cd)))
+                  (aset a c b)))
+              a)
+        ;; dependents closures, sources first
+        dep-of (let [a (object-array nc)]
+                 (doseq [c (reverse (range nc))]
+                   (let [b (BitSet. n)]
+                     (doseq [m (sccs c)]
+                       (.set b (int m))
+                       (let [^BitSet us (aget users m)]
+                         (loop [u (.nextSetBit us 0)]
+                           (when (>= u 0)
+                             (let [cu (aget comp-of u)]
+                               (when (not= cu c) (.or b ^BitSet (aget a cu))))
+                             (recur (.nextSetBit us (inc u)))))))
+                     (aset a c b)))
+                 a)
+        macros (vec (keep-indexed (fn [i r] (when (:macro r) i)) base))
+        ;; late-bound cascade per node: X with the users of every macro whose closure holds X
+        late (let [a (object-array n)]
+               (dotimes [i n] (let [b (BitSet. n)] (.set b (int i)) (aset a i b)))
+               (doseq [m macros
+                       :let [^BitSet f (aget fwd (aget comp-of m)) ^BitSet us (aget users m)]]
+                 (loop [x (.nextSetBit f 0)]
+                   (when (>= x 0)
+                     (.or ^BitSet (aget a x) us)
+                     (recur (.nextSetBit f (inc x))))))
+               a)
+        content-size (fn [i] (.cardinality ^BitSet (aget dep-of (aget comp-of i))))
+        late-size (fn [i] (.cardinality ^BitSet (aget late i)))
+        by-key (into {} (map-indexed (fn [i r] [(ukey r) i]) base))
+        ns-units (frequencies (map :ns base))]
+    (println "== census (039f5cc05, the 246 compiled sources)")
+    (println "top-level forms:" n " namespaces:" (count ns-units) " kinds:" kinds)
+    (println "named definitions:" (count named) " macros (defmacro, definline):" (count macros))
+    (println "edges (syntactic, resolved to a definition of the 246):" edges " mean out-degree:" (format "%.2f" (/ (double edges) n)))
+    (println "forms per namespace:" (quantiles (vals ns-units)))
+    (let [big (filter #(> (count %) 1) sccs)]
+      (println "== SCCs:" nc " of more than one form:" (count big) " forms in them:" (reduce + (map count big)))
+      (doseq [c (take 8 (sort-by (comp - count) big))]
+        (println "  size" (count c) ":" (str/join " " (take 6 (map #(str (:ns (base %)) "/" (:name (base %))) c)))
+                 (str "... namespaces " (count (distinct (map #(:ns (base %)) c))))))
+      (println "  sizes of the nontrivial:" (frequencies (map count big))))
+    (println "== content cascade (Unison: a form and every form reaching it), per form:" (quantiles (map content-size (range n))))
+    (println "   forms whose cascade exceeds 1,000:" (count (filter #(> (content-size %) 1000) (range n)))
+             " 5,000:" (count (filter #(> (content-size %) 5000) (range n))))
+    (println "== late-bound cascade (a form and the users of every macro reaching it), per form:" (quantiles (map late-size (range n))))
+    (println "   forms whose late cascade exceeds 100:" (count (filter #(> (late-size %) 100) (range n)))
+             " 1,000:" (count (filter #(> (late-size %) 1000) (range n))))
+    (println "   macros' users (direct):" (quantiles (map #(.cardinality ^BitSet (aget users %)) macros)))
+    (println "   the macros most used:" (str/join ", " (for [m (take 10 (sort-by #(- (.cardinality ^BitSet (aget users %))) macros))]
+                                                       (str (:ns (base m)) "/" (:name (base m)) " " (.cardinality ^BitSet (aget users m))))))
+    ;; history
+    (let [hist (rows hist-path)
+          commits (for [l (str/split-lines (slurp commits-path))] (subs (second (str/split l #" ")) 0 9))
+          parse (fn [f] (let [[_ c side p] (re-matches #".*/hist/([0-9a-f]+)/(old|new)/(.*)" f)] [c side p]))
+          grouped (group-by (fn [r] (let [[c side p] (parse (:file r))] [c p])) hist)
+          sides (fn [rs side] (filter #(= side (second (parse (:file %)))) rs))
+          results
+          (for [c commits
+                :let [files (filter #(= c (first %)) (keys grouped))
+                      per (for [k files
+                                :let [rs (grouped k)
+                                      o (into {} (map (fn [r] [(ukey r) r]) (sides rs "old")))
+                                      nw (into {} (map (fn [r] [(ukey r) r]) (sides rs "new")))
+                                      both (filter o (keys nw))]]
+                            {:ns (set (map :ns (concat (vals o) (vals nw))))
+                             :changed (vec (filter #(not= (:hash (o %)) (:hash (nw %))) both))
+                             :added (vec (remove o (keys nw)))
+                             :removed (vec (remove nw (keys o)))
+                             :moved (vec (filter #(and (= (:hash (o %)) (:hash (nw %))) (not= (:line (o %)) (:line (nw %)))) both))
+                             :sig (vec (filter #(and (not= (:hash (o %)) (:hash (nw %))) (not= (:sig (o %)) (:sig (nw %)))
+                                                     (not (str/blank? (:sig (o %))))) both))
+                             :ns-form (some #(= "ns" (:head (or (o %) (nw %)))) (concat (filter #(not= (:hash (o %)) (:hash (nw %))) both)
+                                                                                         (remove o (keys nw))))})
+                      nss (apply arbace.set/union #{} (map :ns per))
+                      ch (mapcat :changed per) ad (mapcat :added per) rm (mapcat :removed per) mv (mapcat :moved per)
+                      sg (mapcat :sig per)
+                      ;; unnamed forms (effects) appear as an added and a removed: counted once each pair
+                      touched (concat ch ad rm)
+                      idx (keep by-key (concat ch rm))
+                      unmapped (- (count touched) (count idx))
+                      content (let [b (BitSet. n)] (doseq [i idx] (.or b ^BitSet (aget dep-of (aget comp-of i)))) (+ (.cardinality b) unmapped))
+                      late-b (let [b (BitSet. n)]
+                               (doseq [i idx] (.or b ^BitSet (aget late i)))
+                               (doseq [k sg :let [i (by-key k)] :when i] (.or b ^BitSet (aget users i)))
+                               b)
+                      late-n (+ (.cardinality late-b) unmapped)
+                      mv-idx (keep by-key mv)
+                      late-pos (let [b (.clone late-b)] (doseq [i mv-idx] (.set ^BitSet b (int i))) (+ (.cardinality ^BitSet b) unmapped (- (count mv) (count mv-idx))))
+                      per-ns (reduce + (map #(get ns-units % 0) nss))]]
+            {:c c :files (count files) :nss (count nss) :changed (count ch) :added (count ad) :removed (count rm)
+             :moved (count mv) :sig (count sg) :ns-form (boolean (some :ns-form per))
+             :per-ns per-ns :content content :late late-n :late-pos late-pos})]
+      (println "== history: per commit (units rebuilt of" n "under each key)")
+      (println (str/join "\t" ["commit" "files" "nss" "changed" "added" "removed" "moved-only" "sig" "ns-form"
+                               "per-ns" "content" "late" "late+lines"]))
+      (doseq [r results]
+        (println (str/join "\t" (map r [:c :files :nss :changed :added :removed :moved :sig :ns-form :per-ns :content :late :late-pos]))))
+      (let [tot (fn [k] (reduce + (map k results)))
+            m (count results)]
+        (println "totals over" m "commits: forms changed" (tot :changed) "added" (tot :added) "removed" (tot :removed)
+                 "moved only" (tot :moved) "signatures changed" (tot :sig) "; ns forms changed in" (count (filter :ns-form results)) "commits")
+        (println "rebuilt units, sum (share of" (* m n) "= every commit a whole rebuild):"
+                 "per-ns" (tot :per-ns) (pct (tot :per-ns) (* m n))
+                 " content" (tot :content) (pct (tot :content) (* m n))
+                 " late" (tot :late) (pct (tot :late) (* m n))
+                 " late+lines" (tot :late-pos) (pct (tot :late-pos) (* m n)))
+        (doseq [k [:changed :per-ns :content :late :late-pos]]
+          (println " " k (quantiles (map k results))))))))
+
+(apply -main *command-line-args*)

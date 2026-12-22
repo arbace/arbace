@@ -4,7 +4,8 @@
   are the oracle's reading of the file, CP23) and the native parser (arbace.repr.cpp.parse), whose tree is clang's AST
   as tools/cxxdump writes it, so that arbace.repr.cpp.convert makes the forms from it as from the dump. `parse-file`
   gives the main file's nodes and the lines of its directives the preprocessor ran (cxxdump's `{:executed ...}`)."
-  (:require [arbace.repr.c.pp :as pp]
+  (:require [arbace.repr.c.lex :as lex]
+            [arbace.repr.c.pp :as pp]
             [arbace.repr.cpp.host :as host]
             [arbace.repr.cpp.lit :as lit]
             [arbace.repr.cpp.parse :as ps]
@@ -62,6 +63,85 @@
                :when (and (:directive d) (= (:file d) path) (:off d))]
            (line-of starts (long (:off d)))))))
 
+(defn- unterminated-call
+  "Queue 878: where the file at PATH (called SHOWN) ends inside a call, GCC's place and words for an unterminated macro invocation
+  (\"FILE:LINE:COL: unterminated argument list invoking macro 'NAME'\"), or nil: its outermost parenthesis still open, the name before it
+  one that TEXTS define as a function-like macro. FEATS: the lexer's features (raw strings among them)."
+  [^String path ^String shown texts feats]
+  (when (.exists (java.io.File. path))
+    (let [f (lex/new-file shown (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+          ts (remove #(contains? #{\space \newline} (lex/tok-kind %)) (first (lex/tokens f feats)))
+          open (loop [ts ts prev nil st []]
+                 (if-let [t (first ts)]
+                   (recur (next ts) t (case (lex/tok-kind t) \( (conj st prev) \) (if (seq st) (pop st) st) st))
+                   st))
+          macro? (fn [nm] (some #(re-find (re-pattern (str "(?m)^[ \\t]*#[ \\t]*define[ \\t]+" (java.util.regex.Pattern/quote nm) "\\(")) %) texts))
+          nm (first (filter macro? (keep #(when (and % (= :IDENTIFIER (lex/tok-kind %))) (str (.-src ^arbace.repr.c.lex.Tok %))) open)))]
+      (when nm
+        (str (lex/position-string (lex/position f (dec (.-size f)))) ": unterminated argument list invoking macro '" nm "'")))))
+
+(defn- whole?
+  "Queue 878: whether the preprocessor reads the main file NM to its end under CFG: the stream goes on into one more source after it. Two
+  tokens there, both asked for, as a stop in the file's last line still hands out the token after it. No message is looked at: an #error
+  may say anything."
+  [cfg ^String nm]
+  (let [end "<pp-stop: the end>"
+        s (pp/stream cfg [["<predefined>" (:predefined cfg)] [nm nil] [end "arbace arbace\n"]] nm)]
+    (try
+      (loop [n 0]
+        (let [^arbace.repr.c.lex.Tok t ((:next s))]
+          (cond (= :eof (lex/tok-kind t)) (= n 2)
+                (and (= :IDENTIFIER (lex/tok-kind t)) (when-let [^arbace.repr.c.lex.CFile f (.-pf t)] (= end (.-name f)))) (recur (inc n))
+                :else (recur n))))
+      (catch Exception e (if (:panic (ex-data e)) false (throw e))))))
+
+(defn- open-comment
+  "Queue 878: the error of a comment that the main file (its text at PATH, called SHOWN) does not end, nil when there is none; a header's
+  is not the main file's. The preprocessor's own error has the place, and the main file's / stands there (an #error may have the words).
+  Where a #line or a linemarker renames places, the lexer is asked instead, with the file's own features (CFG's: raw strings)."
+  [r cfg ^String path ^String shown]
+  (let [words ": comment not terminated"
+        at (fn [e] (when-let [[_ f l c] (re-matches #"(?s)(.*):(\d+):(\d+): comment not terminated" e)] [f (Long/parseLong l) (Long/parseLong c)]))
+        bytes (fn [] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))]
+    (when (some #(str/ends-with? (str %) words) (:errors r))
+      (if (some #(re-matches #"line|\d+" (str (:directive %))) (:layer r))
+        (first (filter #(str/ends-with? % words) (map str (second (lex/tokens (lex/new-file shown (bytes)) (:trigraphs cfg))))))
+        (let [lines (str/split (latin1 path) #"\n" -1)]
+          (first (filter (fn [e] (when-let [[f l c] (at e)]
+                                   (and (= f shown) (<= l (count lines)) (str/starts-with? (subs (nth lines (dec l)) (min (dec c) (count (nth lines (dec l))))) "/"))))
+                         (map str (:errors r)))))))))
+
+(defn pp-stop
+  "Queue 876: the error at which the preprocessor left the main file, nil when it read it to its end (R, its result; CFG, its
+  configuration): a header or an #embed's file not found, an #include of no header name or nested too deep, a panic; and a comment that
+  the file does not end, which takes the rest of it. What follows in the file was read by no one, so a unit of what precedes it is not
+  the file's. An #error is not one: the preprocessor goes on after it, and so do clang and GCC. Whether it stopped is the stream's answer
+  (whole?, asked only where there is an error); the messages only name the stop. PATH and SHOWN: the main file and its name."
+  [r cfg ^String path ^String shown]
+  (let [es (map str (:errors r))
+        ;; an #error's own line and text, which may read as a stop
+        said (set (for [d (:layer r) :when (and (= "error" (:directive d)) (:pos d))] (let [[f l] (:pos d)] (str f ":" l ":"))))
+        es (remove (fn [e] (some #(str/starts-with? e %) said)) es)
+        stop #"^.*?:\d+:\d+: (?:include file not found: [\"<]|[\"<].*[\">]: No such file or directory$|#include nested depth \d+ exceeds maximum$|#include expects \"FILENAME\" or <FILENAME>$|invalid argument$)"
+        ;; a panic has no place: an unterminated call's is the end of the file it is in, the one entered last or the main one (queue
+        ;; 878); any other's, the last directive's, the nearest known
+        panic (fn []
+                (let [why (or (first (filter #(str/starts-with? % "panic: ") (map str (:warnings r)))) (last es) "panic")
+                      in (:path (last (filter #(= "enter" (:directive %)) (:layer r))))
+                      [file line col] (:pos (last (filter :pos (:layer r))))]
+                  (or (when (str/includes? why "unterminated argument list")
+                        (let [base (when (str/ends-with? path (str "/" shown)) (subs path 0 (- (count path) (count shown) 1)))
+                              f (when in (if (and base (not (str/starts-with? in "/"))) (str base "/" in) in))
+                              files (cond->> [[path shown]] (and f (.exists (java.io.File. ^String f))) (cons [f in]))
+                              texts (map #(latin1 (first %)) files)]
+                          (first (keep (fn [[p nm]] (unterminated-call p nm texts (:trigraphs cfg))) files))))
+                      (str (when file (str file ":" line ":" col ": after this directive, ")) why))))]
+    (cond (:panic r) (panic)
+          (and (empty? (:errors r)) (not (:closed-token r))) nil
+          ;; the last of them: an `#include ""_x` the preprocessor drops and reads on has a stop's words too
+          (not (whole? cfg shown)) (or (last (filter #(re-find stop %) es)) (last es) "the preprocessor stopped")
+          :else (open-comment r cfg path shown))))
+
 (def ^:dynamic *spellings*
   "queue 577: true keeps the tokens and their spellings in parse-file's result (:toks, :spell), for the front end's checks of
   a diagnostic GCC gives at a macro's definition line."
@@ -70,7 +150,7 @@
 (defn parse-file
   "The main file at `path`, named `main` as the oracle names it, read at the standard `std` with the compiler options
   `args` (-D, -U, -I, ...): {:nodes [clang's nodes of the main file's declarations] :executed #{line ...} :declines n
-  :reasons {why n} :pp-errors [...]}."
+  :reasons {why n} :pp-errors [...] :pp-stop error-or-nil}."
   [^String path ^String main ^String std args]
   (let [h (host/load-host (host-dir) "clang")
         std (or (host/canonical-std std) std)
@@ -140,10 +220,14 @@
       (binding [*out* *err*]
         (println (format "repr/cpp native: %s: %d tokens, preprocess %.2f s, parse %.2f s, skim cache %s" main (alength ^objects toks)
                          (/ (- t1 t0) 1e9) (/ (- t2 t1) 1e9) (or (:skim-cache u) "-")))))
-    (assoc u :executed (executed-lines (:layer r) nm src) :pp-errors (:errors r)
+    (assoc u :executed (executed-lines (:layer r) nm src) :pp-errors (:errors r) :pp-stop (pp-stop r cfg path nm)
            ;; (queue 577: with *spellings*, the parser's tokens and their spelling offsets in the main file, -1 where none)
            :toks (when (and spa *spellings*) toks) :spell (when (and spa *spellings*) @spa)
            ;; (cpp-gnu, 2026-11-22: the main file's #pragma directives, their offsets and texts, for the front end's pragma rules,
            ;; arbace.repr.cpp.diag/pragmas)
            :pragmas (vec (for [d (:layer r) :when (and (= "pragma" (:directive d)) (= (:file d) nm) (:off d))]
-                           {:off (:off d) :text (:text d)})))))
+                           {:off (:off d) :text (:text d)}))
+           ;; (after-tag 249: the main file's _Pragma operators, written or from a macro invoked there, at their offsets: the
+           ;; operator's, or the invocation's; their texts the #pragma lines they make)
+           :pragma-ops (vec (for [d (:layer r) :when (and (= "_Pragma" (:directive d)) (= (:file d) nm) (:off d))]
+                              {:off (:off d) :text (:text d)})))))

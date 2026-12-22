@@ -365,6 +365,35 @@
 (deftest struct-conditional-run
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/struct-conditional-run.c"))))
 
+;; queue 838 (after-tag 59): C23 6.7.7.3p2's constraint, as gcc 15.2's c-decl.cc diagnoses it: a variably modified object,
+;; typedef or member at file scope, a block-scope extern one, a block-scope static or thread-local object of variable size,
+;; each refused by the checker on its line (the 2898b8cb8 checker refused none: the builder's "incomplete" or nothing);
+;; what the constraint allows still read with no error and run
+
+(defn- static-vla-judged
+  "A fixture of queue 838 judged as bin/ci dg judges it: its verdict, every line's dg-error regexes against that line's
+  messages (dg/msg-mismatch, CS193's check: the verdict counts lines alone, the fix round's M3), and as many errors on a
+  line as it has directives."
+  [file opts n-lines]
+  (let [d (dg/analyze (slurp (str judge-dir "/" file)))
+        r (read-one file :compile opts)]
+    (is (not (:unsupported d)))
+    (is (= n-lines (count (:msgs d))))
+    (is (= [:pass] (dg/verdict d r)))
+    (is (= [] (dg/msg-mismatch d r)))
+    (is (= (into (sorted-map) (for [[l res] (:msgs d)] [l (count res)])) (into (sorted-map) (:lines r))))))
+
+(deftest static-vla-refused
+  (static-vla-judged "static-vla.c" ["-std=gnu23"] 29))
+
+;; the fix round's H1: a size folded from an address constant (the offsetof idiom), gcc's pedwarn at file scope alone,
+;; an error under -pedantic-errors (gcc.dg/vla-18.c); static-vla.c has the same sizes accepted without it
+(deftest static-vla-folded-pedantic
+  (static-vla-judged "static-vla-pedantic.c" ["-std=gnu23" "-pedantic-errors"] 2))
+
+(deftest static-vla-allowed-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/static-vla-ok-run.c"))))
+
 ;; queue 178 (CX8's finding 3): <math.h>'s functions in __builtin_ spellings cc's Builtin does not declare (an undeclared
 ;; builtin's int result: __builtin_log2(2.75) was 0, __builtin_exp2f an undefined function), every prototype shape and
 ;; spelling with no header; the program checks itself
@@ -1130,6 +1159,40 @@
     (is (= :not-judged (dg/control-result w dgs rds (assoc c :reference "g/z.c"))))
     (is (= :left (dg/control-result w (dissoc dgs "g") rds c)))))
 
+;; Queue 814: test/c/refused/'s programs. The control _control/ftoi-enum-mutated's rule on the real file and its real read: ftoi-enum's
+;; read passes against its own directives and fails, by its message, against them with one word changed; a FROM not once in the text
+;; is no mutation. The builder's refusals (test/c/dg-wording.edn's :builder-refusals): the refusal in the entry's words passes, a build
+;; not refused or refused in other words fails, and a checker's error on the line makes the entry stale.
+
+(deftest refused-mutated-message
+  (let [refused (str (System/getProperty "user.dir") "/test/c/refused")
+        h (host/load-host "test/c/host")
+        text (slurp (str refused "/ftoi-enum.c"))
+        d (dg/analyze text)
+        r (dg/read-file h refused {:name "ftoi-enum.c" :read (str refused "/ftoi-enum.c") :fc (host/file-config [] "gnu23")} :compile)
+        w (dg/load-wording)
+        md (dg/mutated-directives text ["is not an integer constant" "is not an integral constant"])]
+    (is (= [:pass] (dg/verdict d r)))
+    (is (nil? (dg/message-verdict w "ci-refused/ftoi-enum.c" d r)))
+    (is (= [:pass] (dg/verdict md r)))
+    (is (= :message (first (dg/message-verdict w "ci-refused/ftoi-enum.c" md r))))
+    (is (nil? (dg/mutated-directives text ["is not an octal constant" "is not an integral constant"])))
+    (is (nil? (dg/mutated-directives "a x a" ["a" "b"])))))
+
+(deftest builder-refusals
+  (let [d (dg/analyze "/* { dg-do compile } */\nint a[n]; /* { dg-error \"variably modified\" } */\nint b;\n")
+        e {:lines [2] :builder "^size of an incomplete type "}
+        refused {:status :refused :class :incomplete :message "size of an incomplete type [*]int"}]
+    (is (= [:pass "refused by the builder: size of an incomplete type [*]int"] (dg/builder-verdict e d (assoc (ok {}) :build refused))))
+    (is (= :builder (second (dg/builder-verdict e d (assoc (ok {}) :build {:status :built})))))
+    (is (= :builder (second (dg/builder-verdict e d (ok {})))))
+    (is (= :builder (second (dg/builder-verdict e d (assoc (ok {}) :build (assoc refused :message "an incomplete type"))))))
+    (is (= :stale (second (dg/builder-verdict e d (assoc (ok {2 1}) :texts {2 "2: variably modified 'a' at file scope"} :build refused)))))
+    ;; an error on a line no directive expects still fails
+    (is (= :extra (second (dg/builder-verdict e d (assoc (ok {3 1}) :texts {3 "3: e"} :build refused)))))
+    ;; a read that failed is judged as any file's
+    (is (= :crash (second (dg/builder-verdict e d nil))))))
+
 (deftest run-controls
   (let [dir (java.io.File. (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-controls/c"))
         _ (.mkdirs dir)
@@ -1501,7 +1564,7 @@
     (put-files w {"c/files.tsv" (str "a.c\tpass\tok\tequal\tequal\tequal\tsame\tagree\t\t\n"
                                      "k.c\tknown\tok\tequal\tequal\tdiffer\t-\tagree\tobjects\tx\n"
                                      "f.c\tfail\tok\tdiffer\tequal\t-\t-\tagree\t\tform 1\n")
-                  "known.edn" (pr-str {:classes {:objects "o"} :roundtrip {:c {"k.c" {:class :objects} "s.c" {:class :objects}}}})})
+                  "known.edn" (pr-str {:classes {:objects {:levels [:l3] :what "o"}} :roundtrip {:c {"k.c" {:class :objects} "s.c" {:class :objects}}}})})
     (is (= 1 (rec w ["c"] kf)))
     (is (= {"k.c" {:class :objects}} (get-in (read-string (slurp kf)) [:roundtrip :c])))
     (is (not (re-find #"unclassified" (slurp kf))))))
@@ -1515,7 +1578,8 @@
   (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-rt-time-dependent")
         kf (str w "/known.edn")
         td {:class :eval-limits :time-dependent true}
-        known (fn [es] (pr-str {:classes {:eval-limits "e"} :roundtrip {:c es}}))
+        ;; queue 871's decision (e): a class names the failing levels it accounts for, its :levels (the known file's)
+        known (fn [es] (pr-str {:classes {:eval-limits {:levels [:read :l1 :l2 :accept] :what "e"}} :roundtrip {:c es}}))
         forms "t1.c\tok\tequal\tequal\t\t\nt2.c\ttimeout\t-\t-\tbudget\t\nt3.c\tok\tequal\tequal\t\t\n"]
     (put-files w {"c/forms.tsv" forms "gcc.tsv" "# hdr\n# hdr\n0\tc/t1.c\n0\tc/t2.c\n0\tc/t3.c\n"
                   "known.edn" (known {"t1.c" td "t2.c" td "t3.c" {:class :eval-limits}})})
@@ -1555,7 +1619,10 @@
                                              "d.c\tok\tequal\tequal\t\t\ne.c\tok\tequal\tequal\t\t\nf.c\tok\tequal\tequal\t\t\ng.c\tok\tequal\tequal\t\t\n"
                                              "h.c\tok\tequal\tequal\t\t\n")
                   "gcc.tsv" (str "# hdr\n# hdr\n0\t" id "/a.c\n0\t" id "/b.c\n0\t" id "/c.c\n0\t" id "/e.c\n0\t" id "/f.c\n0\t" id "/g.c\n0\t" id "/h.c\n")
-                  "known.edn" (pr-str {:classes {:objects "o" :objects-macro-body "m" :k "k" :reexpansion "r"}
+                  ;; queue 871's decision (e): each class's :levels, the failing levels it accounts for (c.c's :k its acceptance;
+                  ;; until 871's round 3 rtcheck's table, which named no :k, so c.c failed: the test's two assertions on it)
+                  "known.edn" (pr-str {:classes {:objects {:levels [:l3] :what "o"} :objects-macro-body {:levels [:l3] :what "m"}
+                                                 :k {:levels [:read :accept] :what "k"} :reexpansion {:levels [:l1 :l2 :l3 :l4] :what "r"}}
                                        :roundtrip {(keyword id) {"a.c" {:class :objects} "c.c" {:class :k} "gone.c" {:class :k}
                                                                  "f.c" {:class :objects-macro-body}}}})
                   "rt.edn" (pr-str [(row "a.c" :known "known: read ok, l1 equal, l2 equal, l3 differ, l4 -, gcc agree, class objects: x")
@@ -1704,7 +1771,7 @@
         (is (re-find #"(?m)^FAIL c/f\.c\tannotations differ" out))))
     ;; the round trip: the same rule
     (put-files w {"c/forms.tsv" "a.c\tok\tequal\tequal\t\t\n"
-                  "known.edn" (pr-str {:classes {:k "k"} :roundtrip {:c {"s.c" {:class :k}}}})})
+                  "known.edn" (pr-str {:classes {:k {:levels [:l1] :what "k"}} :roundtrip {:c {"s.c" {:class :k}}}})})
     (with-redefs [rt/known-file kf]
       (whole)
       (is (= 1 (rt/judge w "c")))
@@ -1981,3 +2048,62 @@
       (is (re-find #"3:1: '#embed' not supported in traditional C" (first (get ts 3)))))
     (let [r (rd "trad2.c" "#if __has_embed(__FILE__ limit(6))\n#endif\n" [] :preprocess)]
       (is (= :ok (:status r)) "C23's __has_embed without -traditional-cpp"))))
+
+;; queue 811 (review 783's L4): a static of no name of its own (a block-scope static, a temporary, a compound literal) was
+;; named by its key's identity ("java.lang.Object@HEX"), so one program built twice gave two node programs as the process had
+;; allocated before; now by its place (arbace.c.build's place-name). Built without musl in two processes, the second after
+;; other allocations: the same node program, no identity in it, the names the places'.
+
+(deftest static-names-by-place
+  (let [root (System/getProperty "user.dir")
+        work (doto (java.io.File. (str root "/.tmp/judge-test-static-names")) (.mkdirs))
+        out-a (str work "/a.nodes") out-b (str work "/b.nodes")
+        run (fn [out pre]
+              (sh-status {"CI_NO_MUSL" "1" "root" root}
+                         "bash" "-c" (str "set -u; . \"$root/bin/lib/tools.bash\"; arbace_tool " pre
+                                          " -m arbace.c.run test/c/host nodes -o \"$0\" test/c/judge/static-names.c")
+                         out))]
+    (try
+      (is (= 0 (run out-a "")))
+      (is (= 0 (run out-b "-e '(do (def junk (vec (repeatedly 4099 (fn [] (Object.))))) (str (Object.)))'")))
+      (let [a (slurp out-a) b (slurp out-b)
+            names (set (map second (re-seq #"(?m)^\(static \d+ \d+ \d+ \d+ \"(.*)\"\)$" a)))]
+        (is (= a b) "the same node program from both processes")
+        (is (not (re-find #"Object@" a)) "no identity's name")
+        (is (every? names ["origin.__compound_literal.1" "nums.__compound_literal.1" "z.__temp.1" "u.__temp.1" "counter.n"
+                           "shadows.n" "shadows.n.2" "shadows.n.3" "outer$inner$0.calls" "lit.__compound_literal.1"])
+            (str "the places' names: " (pr-str (sort names)))))
+      (finally
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
+;; CR4a (2026-12-16): a function type's :proto is the boolean check.ae documents, not the parameter forms, so one function-pointer
+;; type declared twice gives two EQUAL type maps
+
+(deftest fn-type-proto-is-boolean
+  (let [mk (fn [] (binding [chk/*cx* (#'chk/new-cx :c23 {})]
+                    (#'chk/push-scope!)
+                    (chk/parse-type '(* (fn [int long] int)))))
+        a (mk) b (mk)]
+    (is (= :ptr (:k a)))
+    (is (true? (:proto (:to a))) ":proto is a boolean")
+    (is (= a b) "the same function-pointer type declared twice: equal type maps")))
+
+;; 777's M2 (queue 767) and review 803's M1 and M2: ci's builder takes an empty-template asm for a barrier, built as nothing,
+;; only when its operands have no effect (gcc evaluates each operand once): every call expression is one, whatever its
+;; callee's spelling, and operands asm-operands cannot parse are one too. test/c/judge/asm-effects.c, one asm a function
+
+(deftest asm-effects
+  (let [h (host/load-host "test/c/host")
+        fc (host/file-config ["-std=gnu23"] "gnu23")
+        rd (rc/read-c (host/config h fc judge-dir) fc "asm-effects.c" false)
+        asms (atom [])
+        walk (fn walk [x] (cond (and (seq? x) (= 'c/asm (first x))) (swap! asms conj x)
+                                (or (seq? x) (vector? x)) (run! walk x)))
+        barrier? (requiring-resolve 'arbace.c.build/empty-asm?)]
+    (run! walk (:forms rd))
+    (is (= [;; an identifier's call (777's M2), through a pointer, an index, a member, a pointer's member, a cast's result, a
+            ;; call's result (review 803's M1), and a statement expression's (asm-operands cannot parse it: review 803's M2)
+            false false false false false false false false
+            ;; a pure input, a cast to a keyword type of a parenthesized operand, and no operand: barriers
+            true true true]
+           (mapv #(boolean (barrier? %)) @asms)))))

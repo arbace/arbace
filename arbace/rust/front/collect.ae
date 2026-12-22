@@ -2311,7 +2311,8 @@
     (in-def id
       (binding [*late* (:late (generics-of id)) *elided* :anon]
         (let [self-ty (or *self-ty* [:param 0 "Self"])
-              inputs (vec (for [p (:params f)] (lower-ty (:ty p))))
+              ;; K2 (G6): a C-variadic definition's `...` is no input of its signature (FnSig::c_variadic)
+              inputs (vec (for [p (:params f) :when (not (:c-variadic p))] (lower-ty (:ty p))))
               ;; RF9b: lifetime elision (resolve_fn_signature): the output's elided lifetimes are the reference
               ;; receiver's, else the inputs' one lifetime position's
               ;; round 52: a by-value `self` (its type the implicit Self) has no elision candidates (resolve_fn_params:
@@ -2324,8 +2325,20 @@
            :output (if (:output f) (binding [*elided* (or fixed :anon)] (lower-ty (:output f))) unit)
            :safety (:safety (:header f))
            :abi (:abi (:header f))
-           ;; queue 542: a foreign function's `...` (C-variadic: its calls take more arguments than its inputs)
+           ;; queue 542: a foreign function's `...` (C-variadic: its calls take more arguments than its inputs); K2 (G6): a
+           ;; definition's too
            :variadic (boolean (:variadic f))})))))
+
+(def va-list-ty
+  "K2 (G6): the type of a C-variadic definition's `...` in its body, core::ffi::VaList<'_> (the lang item va_list), as typeck's
+  check_fn and THIR's explicit_params give it"
+  [:adt "core::ffi::va_list::VaList" [[:re-erased]]])
+
+(defn body-inputs
+  "The types of a function body's parameters: its signature's inputs, and VaList after them for a C-variadic definition (its
+  `...`, the last of the body's params)"
+  [n sig]
+  (if (some :c-variadic (:params n)) (conj (vec (:inputs sig)) va-list-ty) (:inputs sig)))
 
 (defn ext-ctor-sig
   "A std constructor's signature: its variant's fields to its ADT at the ADT's identity arguments"

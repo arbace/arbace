@@ -1,0 +1,906 @@
+(ns arbace.kernel.python
+  "Python onto the core, CR11's Python slice 1 (doc/core/SPEC.md §26; CR11-3 (a), CR11-5, CR11-6, CR11-7, CR11-10, CR11-11): pyi's
+  IR (arbace.python.ir, doc/python/PYI-SPEC.md §3: the code objects arbace.python.compile makes, as arbace.python/ir-text prints
+  them) lowered into one core unit a module, each code object one unit.python operation (test/core/cr11.edn) whose region holds
+  its instructions as blocks (CR11-10 (a)):
+
+  - the operand stack made SSA values: an instruction's operands the values it reads (those it leaves below, then those it pops),
+    its results the values it pushes; copy and swap rename the stack and leave a core.nop {:copy N}/{:swap N}, so every
+    instruction keeps an operation carrying its index, line and columns as its :loc [:py INDEX LINE POSITION] (CRS13);
+  - unstructured control as blocks: a block a run of instructions entered at its first, its arguments the stack there; jumps
+    cf.br and cf.cond-br {:on :true :false :none :not-none :exhausted} to the blocks they name, a fall into the next block a
+    cf.br {:fall true}; every region entered by a block of no name that branches to the first instruction's;
+  - the exception table as prompts: each row's range a dc.prompt {:tag \"python\" :row R :depth D :lasti L} over its blocks, in
+    pieces (a piece a run of the range entered only at its first instruction and leaving the stack below D as it found it); the
+    prompt's operands the stack at the piece's entry, its region's blocks taking the values above D, an abort to it branching to
+    its :succ (the handler) with the first D operands, the lasti when the row keeps it, and the exception; branches out of a
+    piece go to the blocks of the region around it;
+  - calls core.call-indirect {:apply :python} (CR11-7), functions obj.closure {:apply :python} of a nested unit.python, the
+    dunder protocol obj.send {:msg ...}, names and attributes by their tables' indices, raises dc.abort {:tag \"python\"}, a
+    yield dc.capture {:shots :one} aborting to the generator's prompt \"python-gen\" with the continuation (§19.1's suspend),
+    and the rest calls of pyi's runtime (CR11-6 (a): core.fn-ref {:prim [\"python\" NAME]} and core.call-indirect {:via :prim}).
+
+  The judge: lowered, printed, read back, printed again, every operation defined by a table of the core, the control checker,
+  every operand defined in its block or around it and every branch to a block of its region or around it with as many values
+  as the block takes, lifted back to the code objects, printed the input's bytes, and the unit its lift's lowering.
+
+  -main sample ROOT             test/core/kernel/python_sample.ir lowered to python_sample.core byte for byte and judged, the
+                                table one to one, then the controls; exit 1 on a failure
+  -main ir LIST RAW             each source of LIST (ID TAB SOURCE TAB OUT a line) compiled to its IR text in OUT as bin/pyi ir
+                                writes it; RAW a row a source (ID OUT ok, or ID - no-ir WHY)
+  -main judge ROOT OUT LIST     each IR text of LIST (ID TAB FILE a line) judged: a row a module in OUT (ID RESULT CLASS MS
+                                DETAIL), the census in OUT.census, the totals and the refusals by class on stdout; exit 1 on a
+                                failure
+  -main lower FILE [ID]         an IR text's unit
+  -main lift FILE               a unit's IR text"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.python.ir :as ir]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls & msg] (throw (ex-info (apply str msg) {:core/python cls})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the instruction table (§26.2): each of arbace.python.ir/ops an operation, the attributes that say which instruction it is,
+;; its ARG kept as attributes, and how it reads the stack
+
+(def ^:private unbound-local ["python" "UnboundLocalError"])
+(def ^:private name-error ["python" "NameError"])
+
+(defn- stk
+  "An instruction's stack access: it pops POP values, reads the values PEEK names (positions from the top after the pops, 1 the
+  top) and pushes PUSH."
+  ([pop push] {:pop pop :push push :peek []})
+  ([pop push peek] {:pop pop :push push :peek peek}))
+
+;; ARG kinds: [enc dec keys]: enc ARG -> attributes, dec ATTRS OPERANDS RESULTS -> ARG, keys the attributes enc writes
+(def ^:private no-arg [(fn [_] {}) (fn [_ _ _] nil) #{}])
+(defn- key-arg [kk] [(fn [a] {kk a}) (fn [at _ _] (get at kk)) #{kk}])
+(defn- opt-arg [kk] [(fn [a] (if (nil? a) {} {kk a})) (fn [at _ _] (get at kk)) #{}])
+(def ^:private sym-arg [(fn [a] {:op a}) (fn [at _ _] (:op at)) #{:op}])
+(def ^:private not-arg [(fn [a] (if a {:not true} {})) (fn [at _ _] (boolean (:not at))) #{}])
+(def ^:private n-in [(fn [_] {}) (fn [_ nin _] nin) #{}])
+(def ^:private n-out [(fn [_] {}) (fn [_ _ nout] nout) #{}])
+(def ^:private conv-arg [(fn [[c s]] {:conv c :spec s}) (fn [at _ _] [(:conv at) (:spec at)]) #{:conv :spec}])
+
+(defn- sp
+  "A table entry: OP lowered to CORE with the FIXED attributes, its ARG kept by ARGK, its stack access STACK (a map, or a function
+  of ARG); :shape :one (one operation), :prim (a call of pyi's runtime), :copy, :swap, :br, :cond, :for-iter, :yield."
+  [op core fixed argk stack & {:keys [shape opt] :or {shape :one}}]
+  (let [[enc dec ks] argk]
+    {:op op :core core :fixed fixed :enc enc :dec dec :req ks :opt (or opt #{}) :shape shape
+     :stack (if (fn? stack) stack (constantly stack))}))
+
+(defn- prim [op argk stack] (sp op 'core.call-indirect {:via :prim} argk stack :shape :prim))
+
+(def table
+  "pyi's 99 operations (arbace.python.ir/ops), each its operation and attributes (§26.2)."
+  [(sp :nop 'core.nop {} no-arg (stk 0 0))
+   (sp :pop 'core.nop {:discard true} no-arg (stk 1 0))
+   (sp :copy 'core.nop {} (key-arg :copy) nil :shape :copy)
+   (sp :swap 'core.nop {} (key-arg :swap) nil :shape :swap)
+   (sp :const 'core.const {} (key-arg :k) (stk 0 1))
+   ;; the frame's slots (as Wasm's locals, §22.1): fast locals, cells and frees by their index
+   (sp :load-fast 'place.get {:raise unbound-local} (key-arg :local) (stk 0 1))
+   (sp :store-fast 'place.set {} (key-arg :local) (stk 1 0))
+   (sp :delete-fast 'place.set {:delete true :raise unbound-local} (key-arg :local) (stk 0 0))
+   (sp :load-fast-and-clear 'place.get {:clear true} (key-arg :local) (stk 0 1))
+   (sp :load-cell-and-clear 'place.get {:clear true} (key-arg :cell) (stk 0 1))
+   (sp :store-cell 'place.set {} (key-arg :cell) (stk 1 0))
+   (sp :load-deref 'place.get {} (key-arg :deref) (stk 0 1) :opt #{:raise})
+   (sp :store-deref 'place.set {} (key-arg :deref) (stk 1 0))
+   (sp :delete-deref 'place.set {:delete true} (key-arg :deref) (stk 0 0) :opt #{:raise})
+   (sp :load-closure 'place.get {} (key-arg :closure) (stk 0 1))
+   (sp :load-dict-or-deref 'place.get {:dict true} (key-arg :deref) (stk 1 1) :opt #{:raise})
+   (sp :load-locals 'place.get {:locals true} no-arg (stk 0 1))
+   ;; names: the globals, the builtins, a class body's or a module's namespace (:locals true)
+   (sp :load-global 'unit.global-get {:builtins true :raise name-error} (key-arg :names) (stk 0 1))
+   (sp :store-global 'unit.global-set {} (key-arg :names) (stk 1 0))
+   (sp :delete-global 'unit.global-set {:delete true :raise name-error} (key-arg :names) (stk 0 0))
+   (sp :load-name 'unit.global-get {:locals true :builtins true :raise name-error} (key-arg :names) (stk 0 1))
+   (sp :store-name 'unit.global-set {:locals true} (key-arg :names) (stk 1 0))
+   (sp :delete-name 'unit.global-set {:locals true :delete true :raise name-error} (key-arg :names) (stk 0 0))
+   (sp :load-dict-or-global 'unit.global-get {:dict true :builtins true :raise name-error} (key-arg :names) (stk 1 1))
+   (sp :load-build-class 'unit.global-get {:builtin "__build_class__" :raise ["python" "NameError" "__build_class__ not found"]} no-arg (stk 0 1))
+   ;; the dunder protocol (obj.send, CR11-5: 5 crops)
+   (sp :binary 'obj.send {:msg :binary} sym-arg (stk 2 1))
+   (sp :inplace 'obj.send {:msg :inplace} sym-arg (stk 2 1))
+   (sp :unary 'obj.send {:msg :unary} sym-arg (stk 1 1))
+   (sp :not 'obj.send {:msg :not} no-arg (stk 1 1))
+   (sp :to-bool 'obj.send {:msg :bool} no-arg (stk 1 1))
+   (sp :compare 'obj.send {:msg :compare} sym-arg (stk 2 1))
+   (sp :is 'obj.eq {:python true} not-arg (stk 2 1) :opt #{:not})
+   (sp :contains 'obj.send {:msg :contains} not-arg (stk 2 1) :opt #{:not})
+   (sp :build-tuple 'core.tuple {} n-in (fn [k] (stk k 1)))
+   (sp :build-list 'obj.new {:class "list"} n-in (fn [k] (stk k 1)))
+   (sp :build-set 'obj.new {:class "set"} n-in (fn [k] (stk k 1)))
+   (sp :build-map 'obj.new {:class "dict"} [(fn [_] {}) (fn [_ nin _] (quot nin 2)) #{}] (fn [k] (stk (* 2 k) 1)))
+   (sp :build-slice 'obj.new {:class "slice"} n-in (fn [k] (stk k 1)))
+   (sp :list-append 'obj.send {:msg :append} (key-arg :depth) (fn [a] (stk 1 0 [a])))
+   (sp :set-add 'obj.send {:msg :add} (key-arg :depth) (fn [a] (stk 1 0 [a])))
+   (sp :map-add 'obj.send {:msg :setitem} (key-arg :depth) (fn [a] (stk 2 0 [a])))
+   (sp :list-extend 'obj.send {:msg :extend} (key-arg :depth) (fn [a] (stk 1 0 [a])))
+   (sp :set-update 'obj.send {:msg :update :of "set"} (key-arg :depth) (fn [a] (stk 1 0 [a])))
+   (sp :dict-update 'obj.send {:msg :update :of "dict"} (key-arg :depth) (fn [a] (stk 1 0 [a])))
+   (sp :dict-merge 'obj.send {:msg :merge} (key-arg :depth) (fn [a] (stk 1 0 [(+ a 2) a])))
+   (sp :list-to-tuple 'core.tuple {:spread true} no-arg (stk 1 1))
+   (sp :unpack-sequence 'obj.send {:msg :unpack} n-out (fn [k] (stk 1 k)))
+   (sp :unpack-ex 'obj.send {:msg :unpack} [(fn [[b a]] {:before b :after a}) (fn [at _ _] [(:before at) (:after at)]) #{:before :after}]
+       (fn [[b a]] (stk 1 (+ b a 1))))
+   (sp :load-attr 'obj.send {:msg :getattr} (key-arg :names) (stk 1 1))
+   (sp :store-attr 'obj.send {:msg :setattr} (key-arg :names) (stk 2 0))
+   (sp :delete-attr 'obj.send {:msg :delattr} (key-arg :names) (stk 1 0))
+   (sp :subscr 'obj.send {:msg :getitem} no-arg (stk 2 1))
+   (sp :store-subscr 'obj.send {:msg :setitem} no-arg (stk 3 0))
+   (sp :delete-subscr 'obj.send {:msg :delitem} no-arg (stk 2 0))
+   ;; calls (CR11-7 :apply :python), functions
+   (sp :call 'core.call-indirect {:apply :python} [(fn [[_ kw]] (if (nil? kw) {} {:kw kw})) (fn [at nin _] [(dec nin) (:kw at)]) #{}]
+       (fn [[k _]] (stk (inc k) 1)) :opt #{:kw})
+   (sp :call-ex 'core.call-indirect {:apply :python :spread true} [(fn [kw] (if kw {:kw-dict true} {})) (fn [at _ _] (boolean (:kw-dict at))) #{}]
+       (fn [kw] (stk (if kw 3 2) 1)) :opt #{:kw-dict})
+   (sp :call-intrinsic 'core.call-indirect {:via :prim} [(fn [_] {}) (fn [_ nin _] nin) #{}] (fn [[_ k]] (stk k 1)) :shape :prim)
+   (sp :make-function 'obj.closure {:apply :python} [(fn [[c parts]] {:k c :parts parts}) (fn [at _ _] [(:k at) (:parts at)]) #{:k :parts}]
+       (fn [[_ parts]] (stk (count parts) 1)) :opt #{:code})
+   ;; control
+   (sp :jump 'cf.br {} nil (stk 0 0) :shape :br)
+   (sp :jump-if-false 'cf.cond-br {:on :false :truth :python} nil (stk 1 0) :shape :cond)
+   (sp :jump-if-true 'cf.cond-br {:on :true :truth :python} nil (stk 1 0) :shape :cond)
+   (sp :jump-if-none 'cf.cond-br {:on :none} nil (stk 1 0) :shape :cond)
+   (sp :jump-if-not-none 'cf.cond-br {:on :not-none} nil (stk 1 0) :shape :cond)
+   (sp :for-iter 'cf.cond-br {:on :exhausted} nil (stk 0 1 [1]) :shape :for-iter)
+   (sp :get-iter 'obj.send {:msg :iter} no-arg (stk 1 1))
+   (sp :get-aiter 'obj.send {:msg :aiter} no-arg (stk 1 1))
+   (sp :get-anext 'obj.send {:msg :anext} no-arg (stk 0 1 [1]))
+   (prim :end-async-for no-arg (stk 2 0))
+   (sp :get-awaitable 'obj.send {:msg :await} (opt-arg :where) (stk 1 1) :opt #{:where})
+   (prim :get-yield-from-iter no-arg (stk 1 1))
+   (prim :yield-from no-arg (stk 2 1))
+   (sp :yield-value 'dc.capture {:shots :one :tag "python-gen"} no-arg (stk 1 1) :shape :yield)
+   (sp :return 'core.return {} no-arg (stk 1 0))
+   (sp :raise 'dc.abort {:tag "python" :raise :raise} [(fn [_] {}) (fn [_ nin _] nin) #{}] (fn [k] (stk k 0)))
+   (sp :reraise 'dc.abort {:tag "python" :raise :reraise} (opt-arg :lasti) (stk 1 0) :opt #{:lasti})
+   (prim :push-exc-info no-arg (stk 1 2))
+   (prim :pop-except no-arg (stk 1 0))
+   (sp :check-exc-match 'obj.is {:except true} no-arg (stk 1 1 [1]))
+   (prim :check-eg-match no-arg (stk 2 2))
+   (prim :prep-reraise-star no-arg (stk 2 1))
+   (sp :with-enter 'obj.send {:msg :enter} no-arg (stk 1 2))
+   (sp :async-with-enter 'obj.send {:msg :aenter} no-arg (stk 1 2))
+   (sp :with-except 'obj.send {:msg :exit} no-arg (stk 0 1 [4 3 2 1]))
+   ;; imports (unit.import, Python's executed import)
+   (sp :import-name 'unit.import {:python true} [(fn [a] (if (vector? a) {:names (first a) :lazy (second a)} {:names a}))
+                                                 (fn [at _ _] (if (contains? at :lazy) [(:names at) (:lazy at)] (:names at))) #{:names}]
+       (stk 2 1) :opt #{:lazy})
+   (sp :import-from 'unit.import {:from true} (key-arg :names) (stk 0 1 [1]))
+   (sp :import-star 'unit.import {:star true} no-arg (stk 1 0))
+   ;; strings, templates
+   (sp :format 'obj.send {:msg :format} conv-arg (fn [[_ s]] (stk (if s 2 1) 1)))
+   (sp :build-string 'str.concat {} n-in (fn [k] (stk k 1)))
+   (sp :build-interpolation 'obj.new {:class "Interpolation"} conv-arg (fn [[_ s]] (stk (if s 3 2) 1)))
+   (sp :build-template 'obj.new {:class "Template"} n-in (fn [k] (stk k 1)))
+   ;; pattern matching
+   (sp :match-class 'obj.send {:msg :match-class} (key-arg :n) (stk 3 1))
+   (sp :match-mapping 'obj.is {:mapping true} no-arg (stk 0 1 [1]))
+   (sp :match-sequence 'obj.is {:sequence true} no-arg (stk 0 1 [1]))
+   (sp :get-len 'obj.send {:msg :len} no-arg (stk 0 1 [1]))
+   (sp :match-keys 'obj.send {:msg :match-keys} no-arg (stk 0 1 [2 1]))
+   (sp :copy-dict-without-keys 'obj.send {:msg :copy-without} no-arg (stk 1 1 [1]))
+   (prim :setup-annotations no-arg (stk 0 0))
+   (prim :print-expr no-arg (stk 1 0))
+   (prim :exit-init-check no-arg (stk 1 0))])
+
+(def by-op (into {} (map (juxt :op identity) table)))
+
+(defn- match-spec
+  "The table entry of a one-operation instruction: its operation NM and attributes AT; nil when none, a vector when several."
+  [nm at]
+  (let [ms (filter (fn [s] (and (= nm (:core s)) (#{:one :copy :swap} (:shape s))
+                                (every? (fn [[kk v]] (= v (get at kk))) (:fixed s))
+                                (every? #(contains? at %) (:req s))
+                                (every? #(or (contains? (:fixed s) %) (contains? (:req s) %) (contains? (:opt s) %)) (keys at))))
+                   table)]
+    (case (count ms) 0 nil 1 (first ms) (vec ms))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; constants: the kernel's data has no doubles (§1); a float is (float TEXT f64), TEXT its printed text
+
+(defn- enc-data [x]
+  (cond (instance? Double x) (list 'float (pr-str x) 'f64)
+        (map? x) (if (and (> (count x) 1) (not= (keys x) (sort-by k/pr-data (keys x))))
+                   (refuse :data "a constant map whose keys the unit's printer would reorder: " (pr-str (keys x)))
+                   (into (empty x) (map (fn [[kk v]] [(enc-data kk) (enc-data v)]) x)))
+        (vector? x) (mapv enc-data x)
+        (set? x) (if (and (> (count x) 1) (not= (seq x) (sort-by k/pr-data x)))
+                   (refuse :data "a constant set whose members the unit's printer would reorder: " (pr-str x))
+                   (into #{} (map enc-data x)))
+        (seq? x) (refuse :data "a list among the constants: " (pr-str x))
+        :else x))
+
+(defn- dec-data [x]
+  (cond (and (seq? x) (= 'float (first x))) (let [v (read-string (second x))] (if (instance? Double v) v (refuse :lift "lift: a float of no double")))
+        (map? x) (into (empty x) (map (fn [[kk v]] [(dec-data kk) (dec-data v)]) x))
+        (vector? x) (mapv dec-data x)
+        (set? x) (into #{} (map dec-data x))
+        :else x))
+
+(def ir-keys
+  "A code object's keys in the order arbace.python.compile writes them (its maps keep their keys' order, so the text does too)."
+  [:name :qualname :kind :flags :argcount :posonly :kwonly :locals :cells :frees :names :consts :docstring :code :handlers :lines
+   :positions :firstlineno :threaded])
+
+(defn ir-print
+  "A code object's text as arbace.python/ir-text prints it (pr-str, no print limits)."
+  ^String [co]
+  (binding [*print-length* nil *print-level* nil *print-meta* false *print-namespace-maps* false] (pr-str co)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lowering (§26.1)
+
+(def ^:dynamic *n* nil)
+(def ^:dynamic *fault*
+  "The controls' faulty lowerings: :drop-op (the first obj.send left out), :swap-args (a call's arguments reversed), :edge (each
+  prompt's handler one block later)."
+  nil)
+
+(def ^:private any-t '(type-alias "any"))
+(def any-alias (list 'type-alias-def "any" '(dialect-type "obj" "any" {})))
+
+(defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
+(defn- bname [c i] (symbol (str c i)))
+(defn- bidx [b] (when (and (symbol? b) (re-matches #"[bp]\d+" (name b))) (Long/parseLong (subs (name b) 1))))
+
+(defn- mk-op [results nm operands & {:keys [succ regions attrs loc]}]
+  (apply list (concat ['op (vec results) nm (vec operands)]
+                      (when (seq succ) [:succ (vec succ)])
+                      (when (seq regions) [:regions (vec regions)])
+                      (when (seq attrs) [:attrs attrs])
+                      (when loc [:loc loc]))))
+
+(defn- mk-block [nm args ops] (apply list 'block nm (mapv (fn [a] [a any-t]) args) ops))
+
+(defn- stack-of [s arg] ((:stack s) arg))
+
+(defn- analyse
+  "The code object's control: {:n :specs :depth :row :low :succs}, each instruction's depth before it (unreachable code given
+  the least depth its constraints allow, CR11-P5), its handler row, the lowest stack position it changes, its successors."
+  [co]
+  (let [code (:code co) n (count code) hs (:handlers co)
+        _ (when-not (and (vector? code) (pos? n)) (refuse :shape "no instructions"))
+        _ (doseq [h hs] (when-not (and (vector? h) (<= 4 (count h) 5) (every? integer? (subvec h 0 4))) (refuse :handler "a handler row " (pr-str h))))
+        specs (mapv (fn [[op _]] (or (by-op op) (refuse :op "an operation of no table: " op))) code)
+        row (int-array n -1)
+        _ (doseq [[r [s e]] (map-indexed vector hs) i (range s (min e n))]
+            (when (>= (aget row i) 0) (refuse :handler "overlapping handler rows at " i))
+            (aset row i (int r)))
+        hrow (fn [i] (let [r (aget row i)] (when (>= r 0) (nth hs r))))
+        lasti? (fn [h] (true? (nth h 4 nil)))
+        succs (fn [i d]
+                (let [[op arg] (nth code i) o (ir/ops op)]
+                  (concat (when-not (:ends o) [[(inc i) (+ d ((:effect o) arg)) :fall]])
+                          (when-let [j (:jump o)] [[arg (+ d (j arg)) :jump]])
+                          (when-let [h (hrow i)] [[(nth h 2) (+ (nth h 3) 1 (if (lasti? h) 1 0)) :handler]]))))
+        need (fn [i]
+               (let [[op arg] (nth code i) s (specs i)]
+                 (case (:shape s)
+                   :copy arg :swap arg
+                   (let [{:keys [pop peek]} (stack-of s arg)] (+ pop (reduce max 0 peek))))))
+        depth (int-array n -1)
+        ok? (fn [i d tent]
+              (and (< -1 i n) (>= d (need i)) (if-let [h (hrow i)] (>= d (nth h 3)) true)
+                   (let [have (get tent i (let [x (aget depth i)] (when (>= x 0) x)))] (or (nil? have) (= have d)))))
+        walk (fn [start d0]
+               ;; a worklist from start at depth d0: the depths it gives, or nil on a conflict
+               (loop [tent {start d0} work [start]]
+                 (if (empty? work)
+                   tent
+                   (let [i (peek work) work (pop work) d (tent i)
+                         [tent work bad] (reduce (fn [[t w bad] [j dj]]
+                                                   (cond bad [t w bad]
+                                                         (not (ok? j dj t)) [t w true]
+                                                         (or (contains? t j) (>= (aget depth j) 0)) [t w false]
+                                                         :else [(assoc t j dj) (conj w j) false]))
+                                                 [tent work false] (succs i d))]
+                     (when-not bad (recur tent work))))))]
+    (if-let [t (and (ok? 0 0 {}) (walk 0 0))]
+      (doseq [[i d] t] (aset depth i (int d)))
+      (refuse :depth "the stack's depths conflict (arbace.python.ir/verify)"))
+    (doseq [i (range n) :when (neg? (aget depth i))]
+      (if-let [t (some (fn [d] (when (ok? i d {}) (walk i d))) (range 0 64))]
+        (doseq [[j d] t] (aset depth j (int d)))
+        (refuse :unreachable "unreachable code at " i " has no depth its constraints allow")))
+    (let [low (int-array n)]
+      (doseq [i (range n) :let [[op arg] (nth code i) s (specs i) d (aget depth i)]]
+        (aset low i (int (case (:shape s)
+                           :copy d :swap (- d arg) :for-iter (dec d)
+                           (- d (:pop (stack-of s arg)))))))
+      {:n n :code code :hs hs :specs specs :depth depth :row row :low low :hrow hrow :lasti? lasti? :succs succs})))
+
+(defn- pieces
+  "The prompts' pieces (CR11-10 (a), §26.1): the set of instructions that start one. A range is cut where control enters it other
+  than by a branch from inside its piece, and after an instruction that changes the stack below the row's depth."
+  [{:keys [n hs row low depth succs]}]
+  (loop [starts (into (sorted-set) (map first hs))]
+    (let [piece (fn [i] (when (>= (aget ^ints row i) 0) (first (rsubseq starts <= i))))
+          internal? (fn [i j] (and (>= (aget ^ints row i) 0) (= (piece i) (piece j))
+                                   (>= (aget ^ints low i) (nth (nth hs (aget ^ints row i)) 3))))
+          add (for [i (range n) [j _ kind] (succs i (aget ^ints depth i))
+                    :when (and (< j n) (>= (aget ^ints row j) 0) (not (contains? starts j))
+                               (or (= kind :handler) (not (internal? i j))))]
+                j)]
+      (if (empty? add) starts (recur (into starts add))))))
+
+(defn lower-code
+  "One code object (SYM its name in the unit) lowered: its unit.python operation (its nested code objects are their own)."
+  [co sym]
+  (when-not (= (vec (keys co)) (filterv (set (keys co)) ir-keys))
+    (refuse :keys "a code object's keys not in the compiler's order: " (pr-str (keys co))))
+  (let [{:keys [n code hs specs depth row hrow lasti? succs] :as an} (analyse co)
+        depth ^ints depth row ^ints row low ^ints (:low an)
+        lines (:lines co) pos (:positions co)
+        _ (when-not (and (vector? lines) (= n (count lines))) (refuse :lines "the lines are not one an instruction"))
+        poss (when (some? pos)
+               (let [ps (vec (.split ^String (str pos) ";" -1))]
+                 (when-not (and (string? pos) (= n (count ps))) (refuse :positions "the positions are not one an instruction"))
+                 ps))
+        starts (pieces an)
+        piece (fn [i] (when (>= (aget row i) 0) (first (rsubseq starts <= i))))
+        dof (fn [i] (nth (nth hs (aget row i)) 3))
+        internal? (fn [i j] (and (>= (aget row i) 0) (= (piece i) (piece j)) (>= (aget low i) (dof i))))
+        leaders (into (sorted-set 0)
+                      (filter #(< % n))
+                      (concat starts (map second hs) (map #(nth % 2) hs)
+                              (for [i (range n) :let [[op arg] (code i) o (ir/ops op)]
+                                    x (concat (when (or (:ends o) (:jump o)) [(inc i)]) (when (:jump o) [arg]))]
+                                x)))
+        bend (fn [a] (or (first (subseq leaders > a)) n))
+        ;; the names: a piece's prompt block takes the whole stack, every other block the values above its base
+        base (fn [a] (if (piece a) (dof a) 0))
+        pargs (into {} (for [s starts] [s (vec (repeatedly (aget depth s) fresh))]))
+        bargs (into {} (for [a leaders] [a (vec (repeatedly (- (aget depth a) (base a)) fresh))]))
+        ;; a branch from instruction i (nil: from outside every piece) to j: [BLOCK VALUES]
+        target (fn [i j stack]
+                 (cond (and i (piece j) (internal? i j)) [(bname "b" j) (subvec stack (dof j))]
+                       (contains? starts j) [(bname "p" j) stack]
+                       (piece j) (refuse :lower "a branch into a piece at " j)
+                       :else [(bname "b" j) stack]))
+        loc (fn [i] (if poss [:py i (nth lines i) (nth poss i)] [:py i (nth lines i)]))
+        dropped (volatile! false)
+        lower-ins
+        (fn [i stack]
+          ;; [OPS STACK END?]: instruction i's operations on the stack, the stack after it, whether it ended its block
+          (let [[op arg] (code i) s (specs i) L (loc i) cnt (count stack)]
+            (case (:shape s)
+              :copy [[(mk-op [] 'core.nop [] :attrs {:copy arg} :loc L)] (conj stack (nth stack (- cnt arg))) false]
+              :swap [[(mk-op [] 'core.nop [] :attrs {:swap arg} :loc L)]
+                     (let [a (dec cnt) b (- cnt arg)] (assoc stack a (stack b) b (stack a))) false]
+              :br (let [[b vs] (target i arg stack)] [[(mk-op [] 'cf.br vs :succ [b] :loc L)] stack true])
+              :cond (let [c (peek stack) st (pop stack) [b1 v1] (target i arg st) [b2 v2] (target i (inc i) st)]
+                      [[(mk-op [] 'cf.cond-br (into (into [c] v1) v2) :succ [b1 b2] :attrs (assoc (:fixed s) :args [(count v1) (count v2)]) :loc L)] st true])
+              :for-iter (let [it (peek stack) x (fresh) st1 (pop stack) st2 (conj stack x)
+                              [b1 v1] (target i arg st1) [b2 v2] (target i (inc i) st2)]
+                          [[(mk-op [x] 'obj.send [it] :attrs {:msg :next :end true} :loc L)
+                            (mk-op [] 'cf.cond-br (into (into [x] v1) v2) :succ [b1 b2] :attrs (assoc (:fixed s) :args [(count v1) (count v2)]) :loc L)]
+                           st2 true])
+              (let [{:keys [pop push peek]} (stack-of s arg)
+                    _ (when (> pop cnt) (refuse :depth op " at " i " pops " pop " of " cnt))
+                    rest (subvec stack 0 (- cnt pop)) popped (subvec stack (- cnt pop))
+                    _ (when (some #(> % (count rest)) peek) (refuse :depth op " at " i " reads below the stack"))
+                    ins (into (mapv #(nth rest (- (count rest) %)) peek) popped)
+                    ins (if (and (= *fault* :swap-args) (= :call op)) (into [(first ins)] (reverse (subvec ins 1))) ins)
+                    outs (vec (repeatedly push fresh))
+                    at (merge (:fixed s) ((:enc s) arg))
+                    at (case op
+                         (:load-deref :delete-deref :load-dict-or-deref)
+                         (if (= op :delete-deref) at (assoc at :raise (if (< arg (count (:cells co))) unbound-local name-error)))
+                         :make-function (let [c (nth (:consts co) (first arg) nil)]
+                                          (if (and (map? c) (:code c)) (assoc at :code (list 'sym (str sym "." (first arg)))) at))
+                         at)
+                    _ (when-not (= arg (cond-> ((:dec s) at (count ins) (count outs)) (= op :call-intrinsic) (->> (vector (first arg))))) (refuse :arg op "'s ARG " (pr-str arg) " is not kept by the table"))
+                    ops (case (:shape s)
+                          :prim (let [f (fresh)
+                                      p (if (= op :call-intrinsic) ["python" "intrinsic" (first arg)] ["python" (name op)])]
+                                  [(mk-op [f] 'core.fn-ref [] :attrs {:prim p} :loc L)
+                                   (mk-op outs 'core.call-indirect (into [f] ins) :attrs {:via :prim} :loc L)])
+                          :yield (let [kk (fresh) p (fresh)]
+                                   [(mk-op outs 'dc.capture []
+                                           :regions [(list 'region (mk-block nil [kk]
+                                                                             [(mk-op [] 'dc.abort [] :regions [(list 'region (mk-block nil []
+                                                                                                                                         [(mk-op [p] 'obj.new [kk (first ins)] :attrs {:class "python-yield"})
+                                                                                                                                          (mk-op [] 'scf.yield [p])]))]
+                                                                                     :attrs {:tag "python-gen"})]))]
+                                           :attrs (:fixed s) :loc L)])
+                          [(mk-op outs (:core s) ins :attrs at :loc L)])
+                    ops (if (and (= *fault* :drop-op) (not @dropped) (= 'obj.send (:core s)))
+                          (do (vreset! dropped true) []) ops)]
+                [ops (into rest outs) (boolean (:ends (ir/ops op)))]))))
+        lower-block
+        (fn [a]
+          ;; block a: its operations, a fall into the next block when it does not end
+          (let [b (bend a)
+                stack (into (if (piece a) (subvec (pargs (piece a)) 0 (base a)) []) (bargs a))]
+            (loop [i a stack stack out []]
+              (if (= i b)
+                (let [[t vs] (if (< b n) (target (dec b) b stack) (refuse :lower "control falls off the end"))]
+                  (mk-block (bname "b" a) (bargs a) (conj out (mk-op [] 'cf.br vs :succ [t] :attrs {:fall true}))))
+                (let [[ops st end?] (lower-ins i stack)]
+                  (if end?
+                    (do (when-not (= (inc i) b) (refuse :lower "a block goes on after its end at " i))
+                        (mk-block (bname "b" a) (bargs a) (into out ops)))
+                    (recur (inc i) st (into out ops))))))))
+        entry (fn [j vs] (mk-block nil vs [(mk-op [] 'cf.br vs :succ [j] :attrs {:fall true})]))
+        prompt-block
+        (fn [s]
+          (let [h (hrow s) d (nth h 3) ps (pargs s) inner (filter #(= s (piece %)) leaders)
+                iargs (vec (repeatedly (- (count ps) d) fresh))
+                t (nth h 2) t (if (= *fault* :edge) (or (first (subseq leaders > t)) t) t)
+                [hb _] (target nil t [])]
+            (mk-block (bname "p" s) ps
+                      [(mk-op [] 'dc.prompt ps :succ [hb]
+                              :regions [(apply list 'region (entry (bname "b" s) iargs) (map lower-block inner))]
+                              :attrs (cond-> {:tag "python" :row (aget row s) :depth d} (> (count h) 4) (assoc :lasti (nth h 4))))])))
+        [b0 _] (target nil 0 [])
+        blocks (for [a leaders :when (or (nil? (piece a)) (contains? starts a))]
+                 (if (piece a) (prompt-block a) (lower-block a)))
+        consts (mapv (fn [i c] (if (and (map? c) (:code c)) {:code (list 'sym (str sym "." i))} (enc-data c))) (range) (:consts co))]
+    (mk-op [] 'unit.python [] :regions [(apply list 'region (entry b0 []) blocks)]
+           :attrs (-> co (dissoc :code :handlers :lines) (cond-> (some? pos) (dissoc :positions)) (assoc :consts consts :sym sym) (update :flags #(if (set? %) (vec %) (refuse :shape "flags of no set")))))))
+
+(defn- code-objects
+  "The code objects of CO in preorder: [[CO SYM] ...], SYM the path of constants' indices from \"co\"."
+  [co sym]
+  (cons [co sym] (mapcat (fn [i c] (when (and (map? c) (map? (:code c))) (code-objects (:code c) (str sym "." i)))) (range) (:consts co))))
+
+(defn lower-module
+  "A module's code object lowered into one unit: {:header H :forms [...]}, ids in creation order."
+  [co id]
+  (when-not (and (map? co) (vector? (:code co))) (refuse :shape "not a code object"))
+  (binding [*n* (volatile! -1)]
+    (let [ops (mapv (fn [[c s]] (lower-code c s)) (code-objects co "co"))
+          [fs nid] (k/assign-ids (into [any-alias] ops) 1)]
+      {:header {:next-id nid :source {:crop :python :unit id}} :forms (vec fs)})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lifting: a unit back into the module's code object
+
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+(defn- regions [o] (or (:regions (k/op-opts o)) []))
+(defn- succ [o] (or (:succ (k/op-opts o)) []))
+(defn- oloc [o] (let [l (:loc (k/op-opts o))] (when (and (vector? l) (= :py (first l))) l)))
+
+(defn- lift-err [& msg] (throw (ex-info (apply str "lift: " msg) {:core/python :lift})))
+
+(defn- scan
+  "The block-level operations of a unit.python's region by instruction: [GROUPS PROMPTS], GROUPS {INDEX [OP ...]} in order,
+  PROMPTS [{:attrs :succ :ins #{INDEX ...}} ...]."
+  [region]
+  (let [groups (volatile! (sorted-map)) prompts (volatile! [])]
+    (letfn [(walk [r]
+              (let [seen (volatile! #{})]
+                (doseq [b (rest r) o (k/block-ops b)]
+                  (cond
+                    (oloc o) (let [i (second (oloc o))]
+                               (when-not (integer? i) (lift-err "a location of no instruction index"))
+                               (when (and (contains? @groups i) (not (contains? @seen i))) (lift-err "instruction " i " twice"))
+                               (vswap! seen conj i)
+                               (vswap! groups update i (fnil conj []) o))
+                    (= 'dc.prompt (k/op-name o))
+                    (let [before (set (keys @groups))]
+                      (doseq [ri (regions o)] (walk ri))
+                      (vswap! prompts conj {:attrs (attrs o) :succ (succ o) :ins (remove before (keys @groups))}))
+                    (and (= 'cf.br (k/op-name o)) (= {:fall true} (attrs o))) nil
+                    :else (lift-err "an operation of no instruction: " (k/op-name o))))))]
+      (walk region))
+    [@groups @prompts]))
+
+(defn- target-of [b] (or (bidx b) (lift-err "a branch to a block of no instruction: " (pr-str b))))
+
+(defn- decode
+  "Instruction i's [OP ARG] from its operations."
+  [i ops]
+  (let [o (first ops) nm (k/op-name o) at (attrs o)
+        one (fn [] (when-not (= 1 (count ops)) (lift-err "instruction " i ": " (count ops) " operations")))]
+    (cond
+      (and (= 'core.fn-ref nm) (= 2 (count ops)))
+      (let [p (:prim at) c (second ops)]
+        (when-not (and (= 'core.call-indirect (k/op-name c)) (= {:via :prim} (attrs c)) (vector? p) (= "python" (first p))
+                       (= (first (nth c 3)) (first (nth o 1))))
+          (lift-err "instruction " i ": a primitive's reference and its call"))
+        (if (= "intrinsic" (second p))
+          [:call-intrinsic [(nth p 2) (dec (count (nth c 3)))]]
+          (let [op (keyword (second p)) s (by-op op)]
+            (when-not (and s (= :prim (:shape s)) (= 2 (count p))) (lift-err "instruction " i ": no runtime call " (pr-str p)))
+            [op nil])))
+      (= 'dc.capture nm) (do (one) (when-not (= (:fixed (by-op :yield-value)) at) (lift-err "instruction " i ": a capture of no yield")) [:yield-value nil])
+      (and (= 'obj.send nm) (= {:msg :next :end true} at))
+      (let [c (second ops)]
+        (when-not (and (= 2 (count ops)) (= 'cf.cond-br (k/op-name c)) (= :exhausted (:on (attrs c)))) (lift-err "instruction " i ": a next of no for-iter"))
+        (when-not (= (inc i) (target-of (second (succ c)))) (lift-err "instruction " i ": the for-iter's second successor is not the next instruction"))
+        [:for-iter (target-of (first (succ c)))])
+      (= 'cf.br nm) (do (one) [:jump (target-of (first (succ o)))])
+      (= 'cf.cond-br nm)
+      (let [s (first (filter #(and (= :cond (:shape %)) (= (:fixed %) (dissoc at :args))) table))]
+        (one)
+        (when-not s (lift-err "instruction " i ": a conditional branch of no jump " (k/pr-data at)))
+        (when-not (= (inc i) (target-of (second (succ o)))) (lift-err "instruction " i ": the branch's second successor is not the next instruction"))
+        [(:op s) (target-of (first (succ o)))])
+      :else
+      (let [s (match-spec nm at)]
+        (one)
+        (cond (nil? s) (lift-err "instruction " i ": no instruction of the table is " nm " " (k/pr-data at))
+              (vector? s) (lift-err "instruction " i ": " nm " " (k/pr-data at) " is " (count s) " instructions")
+              :else [(:op s) ((:dec s) at (count (nth o 3)) (count (nth o 1)))])))))
+
+(defn- lift-code
+  "A unit.python operation's code object, its nested ones taken from BY-SYM."
+  [o by-sym]
+  (let [at (attrs o)
+        [groups prompts] (scan (first (regions o)))
+        n (count groups)
+        _ (when-not (= (vec (keys groups)) (vec (range n)))
+            (lift-err "instruction " (first (remove (set (keys groups)) (range (inc n)))) " is missing"))
+        code (mapv (fn [[i ops]] (decode i ops)) groups)
+        locs (mapv (fn [[_ ops]] (oloc (first ops))) groups)
+        _ (when-not (every? (fn [[i ops]] (apply = (map oloc ops))) groups) (lift-err "an instruction's operations at other locations"))
+        _ (when-not (or (every? #(= 4 (count %)) locs) (every? #(= 3 (count %)) locs)) (lift-err "locations with and without columns"))
+        rows (group-by #(:row (:attrs %)) prompts)
+        _ (when-not (= (set (keys rows)) (set (range (count rows)))) (lift-err "the prompts' rows are not 0 to " (dec (count rows))))
+        handlers (vec (for [r (range (count rows))]
+                        (let [ps (rows r) a (:attrs (first ps)) ins (sort (mapcat :ins ps))
+                              s (first ins) e (inc (last ins)) t (target-of (first (:succ (first ps))))]
+                          (when-not (= ins (range s e)) (lift-err "row " r "'s range has a gap"))
+                          (when-not (apply = (map (fn [p] [(dissoc (:attrs p) :tag) (:succ p)]) (cons {:attrs (dissoc a :tag) :succ (:succ (first ps))} ps)))
+                            (lift-err "row " r "'s pieces differ"))
+                          (when-not (= "python" (:tag a)) (lift-err "a prompt of no Python handler"))
+                          (cond-> [s e t (:depth a)] (contains? a :lasti) (conj (:lasti a))))))
+        consts (mapv (fn [c] (if (and (map? c) (seq? (:code c)) (= 'sym (first (:code c))))
+                               {:code (lift-code (or (by-sym (second (:code c))) (lift-err "no code object " (second (:code c)))) by-sym)}
+                               (dec-data c)))
+                     (:consts at))]
+    (let [m (cond-> (assoc (dissoc at :sym) :consts consts :code code :handlers handlers :lines (mapv #(nth % 2) locs) :flags (into #{} (:flags at)))
+              (= 4 (count (first locs))) (assoc :positions (str/join ";" (map #(nth % 3) locs))))]
+      (when-not (every? (set ir-keys) (keys m)) (lift-err "a code object's key of no IR: " (pr-str (remove (set ir-keys) (keys m)))))
+      (apply array-map (mapcat (fn [kk] (when (contains? m kk) [kk (m kk)])) ir-keys)))))
+
+(defn lift-unit
+  "A unit lower-module made, read back into its module's code object."
+  [{:keys [forms]}]
+  (let [ops (filter k/op? forms)
+        _ (when-not (and (seq ops) (every? #(= 'unit.python (k/op-name %)) ops)) (lift-err "a unit of other operations than unit.python"))
+        by-sym (into {} (map (fn [o] [(:sym (attrs o)) o]) ops))]
+    (when-not (= "co" (:sym (attrs (first ops)))) (lift-err "the first unit.python is not the module's"))
+    (lift-code (first ops) by-sym)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the input: a module's IR text, as bin/pyi ir writes it (arbace.python's do-ir: the native reader in mode :full, the forms
+;; converted, compiled in mode :exec, printed by arbace.python/ir-text), made in this process for a list of sources
+
+(defn ir-of
+  "A Python source file's IR text, as `bin/pyi ir FILE OUT` writes it; throws when the reader or the compiler refuses it."
+  ^String [^String file]
+  (let [run-dump @(requiring-resolve 'arbace.python/run-dump)
+        convert (requiring-resolve 'arbace.repr.python.convert/convert)
+        error? (requiring-resolve 'arbace.repr.python.convert/error-form?)
+        compile-module (requiring-resolve 'arbace.python.compile/compile-module)
+        ir-text (requiring-resolve 'arbace.python/ir-text)
+        d (convert (run-dump {"--file" file}))]
+    (when (error? d) (throw (ex-info (str "not read: " (subs (pr-str d) 0 (min 160 (count (pr-str d))))) {})))
+    (ir-text (compile-module d))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checks and the judge (§26.3)
+
+(defn defs [root] (ctl/defs root))
+
+(defn- undefined-ops [defs u]
+  (distinct (for [[_ o] (k/all-ops (filter k/op? (:forms u))) :let [nm (str (k/op-name o))] :when (not (contains? defs nm))] nm)))
+
+(defn census [u] (frequencies (for [[_ o] (k/all-ops (filter k/op? (:forms u)))] (str (k/op-name o)))))
+
+(defn- names [v] (if (and (symbol? v) (re-find #":\d+$" (name v))) (let [[_ b c] (re-matches #"(.*):(\d+)" (name v))] (map #(symbol (str b "#" %)) (range (Long/parseLong c)))) [v]))
+
+(def ^:private terminators
+  "What may end a block of a Python unit: a branch, a return, a raise, a prompt (its piece's region left by branches only), a
+  region's value."
+  '#{cf.br cf.cond-br core.return dc.abort dc.prompt scf.yield})
+
+(defn flow-problems
+  "The unit's values and branches (§26.3, step 4): every operand defined before its use in its block or in a block around it
+  (an enclosing block's earlier values and arguments), every branch to a block of its region or of a region around it, passing
+  as many values as the block takes (a cf.cond-br's :args saying how many go to each, a prompt's handler its depth, the lasti
+  and the exception)."
+  [u]
+  (let [out (transient [])]
+    (letfn [(region [r defs visible]
+              (let [bs (rest r)
+                    vis (merge visible (into {} (for [b bs :when (second b)] [(second b) (count (nth b 2))])))]
+                (doseq [b bs]
+                  (when-not (terminators (k/op-name (last (k/block-ops b))))
+                    (conj! out (str "block " (pr-str (second b)) " ends with no terminator")))
+                  (loop [defs (into defs (map first (nth b 2))) os (k/block-ops b)]
+                    (when-let [o (first os)]
+                      (let [nm (k/op-name o) at (attrs o) ins (nth o 3) ss (succ o)]
+                        (doseq [v ins :when (not (contains? defs v))]
+                          (conj! out (str (k/op-name o) " (id " (:id (k/op-opts o)) "): " v " is used before it is defined")))
+                        (doseq [t ss :when (not (contains? vis t))] (conj! out (str nm ": a branch to " t ", a block of no region around it")))
+                        (when (every? #(contains? vis %) ss)
+                          (let [want (map vis ss)
+                                give (case nm
+                                       cf.br [(count ins)]
+                                       cf.cond-br (or (:args at) [-1 -1])
+                                       dc.prompt [(+ (:depth at 0) (if (true? (:lasti at)) 1 0) 1)]
+                                       nil)]
+                            (when (and give (not= (vec want) (vec give)))
+                              (conj! out (str nm " (id " (:id (k/op-opts o)) "): passes " (k/pr-data give) " values to blocks of " (k/pr-data (vec want)) " arguments")))
+                            (when (and (= nm 'cf.cond-br) (not= (count ins) (inc (reduce + 0 give))))
+                              (conj! out (str nm " (id " (:id (k/op-opts o)) "): its operands are not its condition and its :args")))))
+                        (doseq [ri (regions o)] (region ri defs vis))
+                        (recur (into defs (mapcat names (nth o 1))) (rest os))))))))]
+      (doseq [o (filter k/op? (:forms u)) ri (regions o)] (region ri #{} {})))
+    (persistent! out)))
+
+(defn- msg [^Throwable e] (str/replace (or (.getMessage e) (str (class e))) #"[\t\n\r]" " "))
+
+(defn judge-text
+  "A unit's text judged against its module (FORM, the input's TEXT): nil, or the first reason it fails."
+  [defs ^String text form ^String input id]
+  (let [ru (k/read-unit text)]
+    (cond
+      (seq (:problems ru)) (str "unit: " (first (:problems ru)))
+      (not= text (k/print-unit ru)) "unit: printed again, other bytes"
+      (seq (undefined-ops defs ru)) (str "check: " (first (undefined-ops defs ru)) " is defined by no table of the core")
+      (seq (ctl/unit-problems defs ru)) (str "control: " (first (ctl/unit-problems defs ru)))
+      (seq (flow-problems ru)) (str "flow: " (first (flow-problems ru)))
+      :else
+      (let [l (try (lift-unit ru) (catch Exception e (msg e)))]
+        (cond
+          (string? l) l
+          (not= (ir-print l) input) (if (= l form) "bytes: other bytes than the IR's" "lift: other IR than the input's")
+          (not= text (k/print-unit (lower-module l id))) "check: the unit is not its lift's lowering (an operand's order, a value or an attribute changed)"
+          :else nil)))))
+
+(defn judge-ir
+  "One IR text judged through the core: [RESULT CLASS DETAIL CENSUS], RESULT :pass, :fail or :refused (CLASS its reason's)."
+  [defs id ^String input]
+  (let [form (try (read-string input) (catch Throwable e (str "read: " (msg e))))]
+    (cond
+      (string? form) [:refused :not-read form nil]
+      (not (and (map? form) (vector? (:code form)))) [:refused :not-read "not a code object" nil]
+      (ir/verify form) [:refused :invalid (str (ir/verify form)) nil]
+      (not= input (ir-print form)) [:refused :not-read "the text is not its code object's printed text" nil]
+      :else
+      (let [u (try (lower-module form id) (catch Throwable e (if-let [c (:core/python (ex-data e))] [c (msg e)] [:lower (msg e)])))]
+        (if (vector? u)
+          [:refused (first u) (second u) nil]
+          (let [t (k/print-unit u)
+                why (try (judge-text defs t form input id) (catch Throwable e (str "crash: " (msg e))))]
+            (if why [:fail :core why nil] [:pass :- "" (census u)])))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and its controls
+
+(defn- swap1 [^String s ^String a ^String b]
+  (let [i (.indexOf s a)] (when (neg? i) (refuse :control "control: no " a)) (str (subs s 0 i) b (subs s (+ i (count a))))))
+
+(defn- drop-line [^String s ^String sub]
+  (let [i (.indexOf s sub)
+        _ (when (neg? i) (refuse :control "control: no " sub))
+        a (inc (.lastIndexOf s "\n" i)) b (.indexOf s "\n" i)]
+    (str (subs s 0 a) (subs s (inc b)))))
+
+(defn- re1 [^String s re f]
+  (let [m (re-matcher re s)]
+    (when-not (.find m) (refuse :control "control: no " re))
+    (str (subs s 0 (.start m)) (f (re-groups m)) (subs s (.end m)))))
+
+(defn table-problems
+  "The table one to one (§26.2): every operation of arbace.python.ir/ops an entry, every one-operation entry's attributes found
+  back as that entry alone."
+  []
+  (concat
+    (for [op (sort (keys ir/ops)) :when (not (by-op op))] (str op " has no entry"))
+    (for [op (sort (keys by-op)) :when (not (ir/ops op))] (str op " is no operation of the IR"))
+    (for [s table :when (#{:one :copy :swap} (:shape s))
+          :let [at (merge (:fixed s) (zipmap (:req s) (repeat 0))) m (match-spec (:core s) at)]
+          :when (not= s m)]
+      (str (:op s) " is found back as " (if (vector? m) (mapv :op m) (:op m))))))
+
+(defn check-sample
+  "The sample's checks and the controls: [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (let [irf (str root "/test/core/kernel/python_sample.ir")
+        cf (str root "/test/core/kernel/python_sample.core")
+        ds (defs root)
+        input (slurp irf)
+        form (read-string input)
+        fresh-ir (try (ir-of (str root "/test/core/kernel/python_sample.py")) (catch Throwable e (str "threw: " (msg e))))
+        id "python_sample"
+        u (lower-module form id)
+        t (k/print-unit u)
+        want (slurp cf)
+        judged (judge-ir ds id input)
+        tp (table-problems)
+        jt (fn [s] (judge-text ds s form input id))
+        faulty (fn [f] (k/print-unit (binding [*fault* f] (lower-module form id))))
+        used (set (for [[_ o] (k/all-ops (filter k/op? (:forms u)))] (str (k/op-name o))))
+        controls
+        [["drop-op" "a lowering that drops an operation (the first obj.send)" #(jt (faulty :drop-op)) "used before it is defined"]
+         ["swap-args" "a lowering that passes a call's arguments reversed" #(jt (faulty :swap-args)) "not its lift's lowering"]
+         ["edge-lowered" "a lowering that sends each prompt's handler a block later" #(jt (faulty :edge)) "passes"]
+         ["op-removed" "an operation's line removed from the unit (the first obj.send)" #(jt (drop-line t " obj.send ")) "used before it is defined"]
+         ["op-undefined" "an operation renamed to one no table defines" #(jt (swap1 t " obj.send " " obj.sendx ")) "defined by no table"]
+         ["operand-undefined" "an operand renamed to a value defined nowhere"
+          #(jt (re1 t #"(core\.call-indirect \[)(%\d+)" (fn [[_ a _]] (str a "%999999")))) "used before it is defined"]
+         ["operands-swapped" "a binary operation's operands swapped"
+          #(jt (re1 t #"obj\.send \[(%\d+) (%\d+)\] :attrs \{:msg :binary" (fn [[_ a b]] (str "obj.send [" b " " a "] :attrs {:msg :binary")))) "not its lift's lowering"]
+         ["branch-swapped" "a conditional branch's successors swapped"
+          #(jt (re1 t #"cf\.cond-br (\[[^\]]*\]) :succ \[(\S+) (\S+)\]" (fn [[_ v a b]] (str "cf.cond-br " v " :succ [" b " " a "]")))) "successor is not the next instruction"]
+         ["branch-sense" "a conditional branch's :on :false made :true" #(jt (swap1 t ":on :false" ":on :true")) "lift: other IR"]
+         ["edge-changed" "a prompt's handler moved to another block of as many arguments"
+          #(jt (re1 t #"(dc\.prompt \[[^\]]*\] :succ \[)(p|b)(\d+)\]" (fn [[_ a p i]] (str a p (Long/parseLong i) "x]")))) "a block of no region around it"]
+         ["edge-into" "a prompt's handler made a block inside another prompt"
+          #(jt (let [m (re-find #"\(block (b\d+) \[\[%\d+ \(type-alias \"any\"\)\] \[%\d+ \(type-alias \"any\"\)\]\]" (subs t (.indexOf t "dc.prompt")))]
+                 (re1 t #"(dc\.prompt \[[^\]]*\] :succ \[)(\S+)\]" (fn [[_ a _]] (str a (second m) "]"))))) "lift"]
+         ["depth-changed" "a prompt's :depth one more" #(jt (re1 t #":depth (\d+)" (fn [[_ d]] (str ":depth " (inc (Long/parseLong d)))))) "passes"]
+         ["row-changed" "two prompts' rows exchanged (the exception table's order)"
+          #(jt (-> t (str/replace-first ":row 0 " ":row X ") (str/replace-first ":row 1 " ":row 0 ") (str/replace-first ":row X " ":row 1 "))) "lift: other IR"]
+         ["apply-mode" "a call's :apply :python made :exact" #(jt (swap1 t ":attrs {:apply :python}" ":attrs {:apply :exact}")) "no instruction of the table"]
+         ["closure-mode" "a function's :apply :python made :curried" #(jt (swap1 t "obj.closure [] :attrs {:apply :python" "obj.closure [] :attrs {:apply :curried")) "no instruction of the table"]
+         ["index-moved" "an instruction's index changed in its :loc" #(jt (re1 t #":loc \[:py (\d+) " (fn [[_ i]] (str ":loc [:py " (+ 1000 (Long/parseLong i)) " ")))) "lift: instruction"]
+         ["line-changed" "an instruction's line changed in its :loc" #(jt (re1 t #"(:loc \[:py \d+ )(\d+)" (fn [[_ a l]] (str a (inc (Long/parseLong l)))))) "lift: other IR"]
+         ["const-moved" "a constant's index changed" #(jt (re1 t #":attrs \{:k (\d+)\}" (fn [[_ c]] (str ":attrs {:k " (inc (Long/parseLong c)) "}")))) "lift: other IR"]
+         ["shots-multi" "a yield's capture made :shots :multi" #(jt (swap1 t ":shots :one :tag \"python-gen\"" ":shots :multi :tag \"python-gen\"")) "a capture of no yield"]
+         ["raise-tag" "a raise's abort to another prompt (:tag \"ocaml\")" #(jt (swap1 t ":raise :raise :tag \"python\"" ":raise :raise :tag \"ocaml\"")) "no instruction of the table"]
+         ["fall-dropped" "a fall into the next block removed" #(jt (drop-line t ":attrs {:fall true}")) "no terminator"]
+         ["spacing" "a space added" #(jt (swap1 t "(op " "(op  ")) "printed again"]
+         ["bytes" "the IR's text with a space more (its forms equal)" #(judge-text ds t form (str/replace-first input ", " ",  ") id) "bytes: other bytes"]]]
+    (vec (concat
+           [[:sample "python_sample.ir" (= fresh-ir input) (if (= fresh-ir input) "the compiler's IR of python_sample.py byte for byte" (str "python_sample.py compiles to other IR: " (subs (str fresh-ir) 0 (min 120 (count (str fresh-ir))))))]
+           [:sample "python_sample.core" (= t want) (if (= t want) "the sample's lowering byte for byte" "the lowering gives other bytes than python_sample.core")]
+            [:sample "the table" (empty? tp) (str (count table) " entries for " (count ir/ops) " operations; " (or (first tp) "one to one"))]
+            [:sample "ids' order" (let [[fs nid] (k/assign-ids (k/strip-ids (:forms u)) 1)] (and (= (vec fs) (:forms u)) (= nid (:next-id (:header u)))))
+             "k/assign-ids over the forms stripped gives the same ids"]
+            (let [[v c d st] judged] [:sample id (= v :pass) (str (name v) (when (not= v :pass) (str " " (name c) ": " d)) (when st (str " " (reduce + (vals st)) " operations, " (count (filter #(= 'unit.python (k/op-name %)) (:forms u))) " code objects")))])
+            [:sample "operations used" (every? ds used) (str (count used) " operations of the core's tables: " (str/join " " (sort used)))]]
+           (for [[nn doc f w] controls]
+             (let [m (try (f) (catch Exception e (str "threw: " (.getMessage e))))]
+               [:control nn (boolean (and m (str/includes? m w))) (str doc ": " (or m "accepted"))]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; slice 2's judge (queue 717, §26.9): each program run by corepy (the core's evaluator over pyi's machine) and by pyi's loop,
+;; each run judged by the program's own verdict
+
+(defn- name-or-str [x] (if (keyword? x) (name x) (str x)))
+
+(defn- edn-lines [f] (for [l (str/split-lines (slurp f)) :when (str/starts-with? l "{")] (read-string l)))
+
+(defn- run-outcome [rc sha err]
+  {:status (if (re-matches #"[0-9]+" rc) (Long/parseLong rc) (keyword rc)) :stdout sha :stderr-last err})
+
+(defn- run-verdict
+  "A run's verdict by its reference REF (the golden text's, else CPython's record): :pass, :fail, :no-ref or :excluded."
+  [o ref]
+  (cond (nil? ref) :no-ref
+        (:excluded ref) :excluded
+        (let [e (:stderr-last ref)]
+          (and (= (:status o) (:status ref)) (= (:stdout o) (:stdout ref)) (or (= e :any) (= (:stderr-last o) (or e "")))))
+        :pass
+        :else :fail))
+
+(defn fallback-class
+  "Queue 795c (CR11-P-D6): the class a row with fallbacks to pyi is refused by, from py_fallbacks' FALLBACKS (a number, uncounted
+  or -) and FALLBACK-OPS (NAME*N, the most first): fallback:uncounted (a count lost), fallback:trace (a tracing tool seen: the
+  frames it started not counted), else fallback:NAME of the commonest operation; nil for a row with none."
+  [fb fbo]
+  (cond (= fb "uncounted") "fallback:uncounted"
+        (empty? fbo) nil
+        (re-find #"(^|,)trace\*" fbo) "fallback:trace"
+        :else (str "fallback:" (first (str/split (first (str/split fbo #",")) #"\*")))))
+
+(defn run-judge
+  "RUNS (ID CORE-RC CORE-SHA CORE-ERR LOOP-RC LOOP-SHA LOOP-ERR CORE-MS LOOP-MS CORE-N PYI-N REFUSALS OWN-N LOOP-N OWN-STATE
+  [FALLBACKS FALLBACK-OPS]) judged into OUT (ID ROW CORE-VERDICT LOOP-VERDICT RECORDED CORE-MS LOOP-MS CORE-N PYI-N REFUSALS OWN-N
+  LOOP-N CLASS FALLBACKS FALLBACK-OPS; queue 795: the evaluator's fallbacks to pyi, python-run's py_fallbacks, \"-\" none logged):
+  ROW equal (the two verdicts and the outcomes equal, the program's own IR text on the evaluator, OWN-STATE ok, and no fallback to
+  pyi), refused (the verdicts and the outcomes equal, CLASS why the run is not the evaluator's: its own text not on it, OWN-STATE
+  nounit:CLASS, noattach, nocore or nolog, python-run's py_logs, queue 743: such a run is pyi's loop's twice; or, queue 795c,
+  CR11-P-D6, a fallback to pyi, fallback-class's), different, or timeout (either side's); CLASS ok for a row not refused; RECORDED
+  the record's :result (pyi's AOT, test/python/check-aot-linux-amd64.edn). Prints the counts and the refused by class; 1 when a
+  row is different."
+  [runs ref golden record out]
+  (let [refs (merge (into {} (map (juxt :id identity)) (edn-lines ref))
+                    ((requiring-resolve 'arbace.python.aot/golden-refs) golden))
+        rec (into {} (map (juxt :id identity)) (edn-lines record))
+        rows (for [l (str/split-lines (slurp runs)) :when (seq l)
+                   :let [[id crc csha cerr lrc lsha lerr cms lms cn pn refs* on lp own fb fbo] (str/split l #"\t" -1)
+                         own (if (seq own) own "nolog")
+                         fb (if (seq fb) fb "-") fbo (or fbo "")
+                         co (run-outcome crc csha cerr) lo (run-outcome lrc lsha lerr)
+                         cv (run-verdict co (refs id)) lv (run-verdict lo (refs id))
+                         cls (if (not= own "ok") own (or (fallback-class fb fbo) "ok"))
+                         row (cond (or (= crc "timeout") (= lrc "timeout")) :timeout
+                                   (and (= cv lv) (= co lo)) (if (= cls "ok") :equal :refused)
+                                   :else :different)
+                         r (get-in rec [id :result] :none)]]
+               [id row cv lv r cms lms cn pn (or refs* "") (or on "0") (or lp "-") cls fb fbo])
+        n (frequencies (map second rows))
+        agree (count (filter (fn [[_ _ cv _ r]] (= (= cv :pass) (= r :pass))) rows))]
+    (spit out (apply str (for [r rows] (str (str/join "\t" (map name-or-str r)) "\n"))))
+    (doseq [[id row cv lv r _ _ cn pn _ _ _ cls fb fbo] rows :when (not= row :equal)]
+      (println (str "   " (name row) " " id ": core " (name cv) ", pyi's loop " (name lv) ", recorded " (name r)
+                    (when (= row :refused)
+                      (if (str/starts-with? cls "fallback:")
+                        (str "; " cls ": fallbacks to pyi " fb (when (seq fbo) (str " (" fbo ")")))
+                        (str "; its own code objects not on the evaluator: " cls ", " cn " on it, " pn " refused"))))))
+    (println (str "core.python run: " (count rows) " programs: " (:equal n 0) " equal, " (:refused n 0) " refused "
+                  (into (sorted-map) (frequencies (keep (fn [[_ row _ _ _ _ _ _ _ _ _ _ cls]] (when (= row :refused) cls)) rows)))
+                  ", " (:different n 0) " different, " (:timeout n 0) " timeout; the core's verdict as pyi's record's (pass or not) for "
+                  agree " of " (count rows) "; verdicts: core " (into (sorted-map) (frequencies (map #(nth % 2) rows)))
+                  ", loop " (into (sorted-map) (frequencies (map #(nth % 3) rows)))))
+    (if (pos? (:different n 0)) 1 0)))
+
+
+(defn -main [& args]
+  (case (first args)
+    "sample" (let [rs (check-sample (second args)) bad (remove #(nth % 2) rs)]
+               (doseq [[kk nn ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " nn ": " d)))
+               (println (str "core.python sample: " (count rs) " judged, " (count bad) " failed"))
+               (when (seq bad) (System/exit 1)))
+    "judge" (let [[_ root out lst] args
+                  ds (defs root)
+                  rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+                  sb (StringBuilder.) tot (atom {}) cls (atom {}) cen (atom {}) t00 (System/nanoTime)]
+              (doseq [[id path] rows]
+                (let [t0 (System/nanoTime)
+                      [v c d st] (judge-ir ds id (slurp path))
+                      ms (quot (- (System/nanoTime) t0) 1000000)]
+                  (swap! tot update v (fnil inc 0))
+                  (when (not= v :pass) (swap! cls update [v c] (fnil inc 0)))
+                  (when st (swap! cen #(merge-with + % st)))
+                  (when (= v :fail) (println (str "   FAIL " id ": " d)))
+                  (.append sb (str id "\t" (name v) "\t" (name c) "\t" ms "\t" d "\n"))))
+              (spit out (str sb))
+              (spit (str out ".census") (apply str (for [[nn c] (sort-by (comp - val) @cen)] (str nn "\t" c "\n"))))
+              (println (str "core.python: " (reduce + (vals @tot)) " units: " (:pass @tot 0) " equal, "
+                            (:fail @tot 0) " failed, " (:refused @tot 0) " refused; "
+                            (reduce + (vals @cen)) " operations; " (quot (- (System/nanoTime) t00) 1000000) " ms"))
+              (doseq [[[v c] nn] (sort-by key @cls)] (println (str "   " (name v) " " (name c) ": " nn)))
+              (when (pos? (long (:fail @tot 0))) (System/exit 1)))
+    "ir" (let [[_ lst raw] args
+               rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+               sb (StringBuilder.) tot (atom {})]
+           ;; each source of LIST (ID TAB SOURCE TAB OUT) compiled to its IR text in OUT; RAW a row a source: ID OUT ok, or
+           ;; ID - no-ir WHY (the reader or the compiler refused it: no unit exists)
+           (doseq [[id src out] rows]
+             (let [t (try (ir-of src) (catch Throwable e (msg e)))]
+               (if (and (string? t) (str/starts-with? t "{"))
+                 (do (spit out t) (swap! tot update :ok (fnil inc 0)) (.append sb (str id "\t" out "\tok\t\n")))
+                 (do (swap! tot update :no-ir (fnil inc 0)) (.append sb (str id "\t-\tno-ir\t" (subs t 0 (min 200 (count t))) "\n"))))))
+           (spit raw (str sb))
+           (println (str "core.python ir: " (count rows) " sources: " (:ok @tot 0) " compiled, " (:no-ir @tot 0) " refused no-ir")))
+    "lower" (do (print (k/print-unit (lower-module (read-string (slurp (second args))) (or (nth args 2 nil) (second args))))) (flush))
+    "units" (let [[_ lst fault] args
+                  rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+                  tot (atom {})]
+              ;; queue 717 (§26.9): each IR text of LIST (IN TAB OUT TAB ID) lowered into its unit's text OUT for corepy, the
+              ;; evaluator over pyi's machine; a refusal OUT.refused (CLASS TAB WHY). FAULT, a keyword's name, binds *fault*
+              ;; (the controls' faulty lowerings)
+              (binding [*fault* (when (seq fault) (keyword fault))]
+                (doseq [[in out id] rows]
+                  (let [r (try (k/print-unit (lower-module (read-string (slurp in)) (or id in)))
+                               (catch Throwable e [(name (or (:core/python (ex-data e)) :lower)) (msg e)]))]
+                    (if (string? r)
+                      (do (spit out r) (swap! tot update :ok (fnil inc 0)))
+                      (do (spit (str out ".refused") (str (first r) "\t" (second r) "\n")) (swap! tot update :refused (fnil inc 0)))))))
+              ;; queue 795c: the namespaces this run loaded (CORE_PYTHON_LOADED), which python-run's key must cover
+              (when-let [lf (System/getenv "CORE_PYTHON_LOADED")]
+                (spit lf (apply str (for [n (sort (map str @@#'arbace.core/*loaded-libs*))] (str n "\n")))))
+              (println (str "core.python units: " (count rows) " IR texts: " (:ok @tot 0) " lowered, " (:refused @tot 0) " refused")))
+    "run-judge" (let [[_ runs ref golden record out] args]
+                  (System/exit (run-judge runs ref golden record out)))
+    "lift" (println (ir-print (lift-unit (k/read-unit (slurp (second args))))))
+    (do (println "arbace.kernel.python: sample ROOT | ir LIST RAW | judge ROOT OUT LIST | lower FILE [ID] | units LIST [FAULT] | lift FILE")
+        (System/exit 2))))

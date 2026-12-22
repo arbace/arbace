@@ -29,6 +29,10 @@
 
 (def ^:dynamic *cx* nil)
 (def ^:dynamic *line* 0)
+;; queue 838's fix round: the name the declarator being parsed declares (an object's, a member's, a typedef's, a
+;; parameter's, a function's), for grokdeclarator's messages that name it (gcc 15.2's c-decl.cc:7339-7344); nil in a
+;; type name (a cast's, sizeof's), gcc's "unnamed"
+(def ^:dynamic *decl-name* nil)
 ;; the included unit whose forms are being checked (its name, as the read keys it), nil for the main file's: its
 ;; errors are FILE:LINE: (review 006, finding 7)
 (def ^:dynamic *unit* nil)
@@ -43,6 +47,14 @@
   "CS214 (R5): whether the unit being checked is a system header (its file under a directory of the host's search list):
   gcc gives no pedwarn there." false)
 (def ^:dynamic *switch* nil) ; the innermost switch's {:t promoted type :seen atom of [lo hi]}
+(def ^:dynamic *sx-scope*
+  "The GNU statement expressions (an object each) that enclose the statement being checked: a goto's label or a switch's
+  case in one its goto or switch is not in is a jump into it, an error (gcc's c-decl.cc: \"jump into statement
+  expression\", \"switch jumps into statement expression\"; queue 680). A jump out of one is allowed." #{})
+
+(def ^:dynamic *switch-sx*
+  "The innermost switch's *sx-scope* (nil outside a switch): a case or default label in a statement expression the switch
+  is not in is an error (c-decl.cc's c_check_switch_jump_warnings)." nil)
 
 (defn- cx [k] (get *cx* k))
 
@@ -205,7 +217,7 @@
 
 (defn- ldouble-size [] (long (or (cx :ldouble-size) 16)))
 
-(declare size-of align-of complete-record! vla? var-size?)
+(declare size-of align-of complete-record! vla? var-size? vm-type? pv-of vm-recover)
 
 (defn- bitint-size [n] (cond (<= n 8) 1 (<= n 16) 2 (<= n 32) 4 (<= n 64) 8 :else (* 8 (quot (+ n 63) 64))))
 
@@ -966,6 +978,14 @@
       (> v 65535) (do (err! (str "'_BitInt' argument '" v "' is larger than 'BITINT_MAXWIDTH' '65535'")) 32)
       :else v)))
 
+(def ^:dynamic *static-init*
+  "Whether the initializer of an object of static storage duration, or of a constexpr object, is being checked: gcc folds it
+  with trapping math off (gcc-15.2.0's gcc/c/c-typeck.cc:8899-8901, digest_init's require_constant TREE_STATIC (decl) ||
+  constexpr_p, and 9304, c_fully_fold's in_init; gcc/c/c-fold.cc:502-504, fold_build1_initializer_loc; gcc/fold-const.cc:
+  14085-14095, START_FOLD_INIT), so an out-of-range floating-to-integer conversion saturates there (`fix-val`; queue 814,
+  review 814's H1)."
+  false)
+
 (declare vm-type?)
 
 (def ^:dynamic *uses*
@@ -1015,10 +1035,24 @@
                 (do (type-pos-attrs! (:c/attrs (meta f)) :array) false) nil
                 (= a '*) (assoc (arr (parse-type b) nil) :vla true)
                 (= 2 (count f)) (arr (parse-type a) nil)
-                :else (let [r (ex a) n (:v r) el (parse-type b)]
+                ;; 814's second review, L1: an array's size is folded with in_init false (c-decl.cc:7361), in a static
+                ;; initializer's sizeof too
+                :else (let [r (binding [*static-init* false *decl-name* nil] (ex a)) n (:v r) el (parse-type b)
+                            st (some-> (:t r) unq)]
                         (cond
+                          ;; queue 838: a size of a type not integral (6.7.7.3p1), grokdeclarator's error, its size 1 as
+                          ;; gcc's, not a VLA (no "variably modified" after it at file scope: gcc.dg/pr93573-2.c's dg-bogus)
+                          (and st (not (or (int-type? st) (#{:invalid :enum :bool} (:k (decay st))))))
+                          (do (err! (if *decl-name* (str "size of array '" *decl-name* "' has non-integer type") "size of unnamed array has non-integer type"))
+                              (arr el 1))
                           ;; an array of a variably modified element is itself a VLA (6.7.7.3)
-                          (and (integer? n) (not (:vla-expr r)) (not (vla? el))) (arr el (long n))
+                          (and (integer? n) (not (:vla-expr r)) (not (vla? el)))
+                          (do ;; queue 838's fix round (H1): a size folded from an address constant (:nice, no integer constant
+                              ;; expression) at file scope, gcc's pedwarn (c-decl.cc:7385-7398), the size kept; an error under
+                              ;; -pedantic-errors (gcc.dg/vla-18.c); a parameter's is in a scope of its own
+                              (when (and (:nice r) *decl-name* (file-scope?))
+                                (pedwarn! (str "variably modified '" *decl-name* "' at file scope")))
+                              (arr el (long n)))
                           :else (assoc (arr el nil) :vla true))))
         fn (let [ps a _ (type-pos-attrs! (:c/attrs (meta f)) :function)
                  ret (parse-type (if (> (count f) 2) b (or (:tag (meta ps)) 'int)))
@@ -1030,14 +1064,15 @@
                  pts (vec (keep (fn [p]
                                   (let [pm (meta p)
                                         nm (ident p)
-                                        t (cond (and nm (not (seq? p)) (or (:tag pm) (and kr (:c/implicit-int pm))))
+                                        t (binding [*decl-name* nm]
+                                            (cond (and nm (not (seq? p)) (or (:tag pm) (and kr (:c/implicit-int pm))))
                                                 (parse-type (or (:tag pm) 'int))
                                                 (and nm (seq? p) (= 'c/id (first p)))
                                                 (parse-type (:tag pm))
                                                 kr t-int
                                                 :else (do (when-let [sp (and (instance? arbace.lang.IMeta p) (:c/spec (meta p)))]
                                                             (type-pos-attrs! (:c/decl-attrs sp) :type)) ; CS160: `int g ([[x]] int);`
-                                                          (parse-type p)))
+                                                          (parse-type p))))
                                         _ (when (and nm pm) (binding [*line* (or (:line pm) *line*)] (decl-position-attrs! pm :param t)))
                                         ;; c-tails: c-decl.cc's grokdeclarator, a parameter's storage class other than register
                                         _ (when (and pm (some #(or (get pm %) (get (:c/spec pm) %)) [:auto :static :extern :thread_local :constexpr :typedef]))
@@ -1054,7 +1089,7 @@
                                 ps))
                  _ (pop-scope!)]
              {:k :fn :ret ret :params (if kr [] pts) :variadic variadic
-              :proto (and (not kr) (or (seq ps) variadic (c23?)))
+              :proto (boolean (and (not kr) (or (seq ps) variadic (c23?))))
               :empty-list (and (not kr) (empty? ps) (not variadic))})
         (struct union) (check-struct f (keyword (name h)))
         enum (check-enum f)
@@ -1095,8 +1130,15 @@
              (ident m)
              (let [mm (meta m)
                    _ (attr-args! mm)
-                   t (vectorize (parse-type (:tag mm)) mm)
+                   t (vectorize (binding [*decl-name* (ident m)] (parse-type (:tag mm))) mm)
                    _ (binding [*line* (or (:line mm) *line*)] (decl-position-attrs! mm :member t))
+                   ;; queue 838: a member of a structure or union defined at file scope may not be variably modified
+                   ;; (grokdeclarator's FIELD context at file scope; in a block GNU's, CS106)
+                   ;; the fix round (M1): its size then 1, as gcc's, so the structure is not variably modified after it
+                   t (if (and (file-scope?) (vm-type? (unq t)))
+                       (do (binding [*line* (or (:line mm) *line*)] (err! (str "variably modified '" (ident m) "' at file scope")))
+                           (vm-recover t))
+                       t)
                    bits (when (contains? mm :c/bits) (:v (binding [*line* (or (:line mm) *line*)] (exi (:c/bits mm)))))
                    as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
                    al (some #(when (= "aligned" (first %)) (aligned-value (second %))) as)
@@ -1139,6 +1181,19 @@
      (:struct :union) (and (< (long depth) 3)
                            (boolean (some #(vm-type? (:t %) (inc (long depth))) (.get ^HashMap (:rec t) :members))))
      false)))
+
+(defn- vm-recover
+  "Queue 838's fix round (M1): gcc's recovery after \"variably modified 'x' at file scope\" (c-decl.cc:7405-7409, each
+  array declarator's size 1; :6984-6991, a variably modified type from the specifiers int): every variable length
+  array's size 1, so a later use of the declaration is not refused again. An array that is variable only through its
+  element gets size 1 too (the checker does not keep its own constant size)."
+  [t]
+  (case (:k t)
+    :array (let [e (vm-recover (:of t))] (if (:vla t) (-> t (dissoc :vla) (assoc :n 1 :of e)) (assoc t :of e)))
+    :ptr (assoc t :to (vm-recover (:to t)))
+    :fn (assoc t :ret (vm-recover (:ret t)))
+    (:struct :union) (if (vm-type? t) (merge t-int (select-keys t [:q])) t)
+    t))
 
 ;; CS152: a struct or union with a variable-length array member is itself of variable size (gcc: it may not be initialized
 ;; but with an empty initializer)
@@ -1236,13 +1291,20 @@
           t)))))
 
 (defn- enum-type-of
-  "gcc's compatible type of an enumerated type from its values (§12.3)."
+  "gcc's compatible type of an enumerated type from its values (§12.3). Wider than int: gcc 15.2's c-decl.cc finish_enum
+  (10143) takes the precision the least and greatest values need, signed when the least is negative (10175-10176, tree.cc's
+  tree_int_cst_min_precision, 6634), and c-common.cc's c_common_type_for_size (2343) for it (10205): long or unsigned long
+  up to 64 bits, __int128 or unsigned __int128 up to 128 (its widest literal type; past 128 bits, where no type holds both
+  signs, the signed one), the enumeration's underlying type that type again by its precision (10233-10234). Queue 826
+  (after-tag 42): `enum { A = -1, B = 0x8000000000000000 }` was long."
   [vals]
   (let [neg (some neg? vals)
         fits (fn [lo hi] (every? #(and (<= (compare lo %) 0) (<= (compare % hi) 0)) vals))]
     (cond
       (and (not neg) (fits 0 4294967295)) t-uint
       (fits -2147483648 2147483647) t-int
+      (and (not neg) (not (fits 0 18446744073709551615))) {:k :uint128}
+      (and neg (not (fits -9223372036854775808 9223372036854775807))) {:k :int128}
       (not neg) t-ulong
       :else t-long)))
 
@@ -1328,7 +1390,12 @@
                   [nm vf] (if (vector? e) [(ident (first e)) (second e)] [(ident e) nil])
                   has-vf (and (vector? e) (>= (count e) 2)) ; `X = nullptr` has the value nil in the forms
                   _ (binding [*line* (or (:line (meta e)) *line*)] (tag-attrs! (:c/attrs (meta e)) true))
-                  rv (when has-vf (exi vf))
+                  ;; 814's second review, L1: gcc folds an enumerator's value with in_init false wherever it stands (c-decl.cc:
+                  ;; 10373-10386), a static initializer's sizeof(enum {...}) too
+                  rv (when has-vf (binding [*static-init* false] (exi vf)))
+                  ;; queue 814 (review 814's H1): a floating constant out of range converted to an integer is not folded,
+                  ;; so gcc refuses the enumerator (gcc/c/c-decl.cc:10373-10386, build_enumerator: c_fully_fold, then the error)
+                  _ (when (and rv (nil? (:v rv)) (:fixov rv)) (err! (str "enumerator value for '" nm "' is not an integer constant")))
                   v (if has-vf (when (integer? (:v rv)) (:v rv)) nxt)
                   _ (when (and under (some? v) (integer? v) (not= :bitint (:k (unq under))) (not= (wrap v under) v))
                       (err! (if vf "enumerator value outside the range of underlying type" "overflow in enumeration values")))
@@ -1347,9 +1414,16 @@
                            (or (nil? v) (<= -2147483648 v 2147483647)) t-int
                            vf (let [et (unq (:t rv))] (if (int-type? et) (promote et) (enum-type-of [v])))
                            :else (let [[bits signed] (int-bits pt)]
-                                   ;; the previous constant plus one overflowing a 64-bit (or wider) type (gcc: an error)
-                                   (when (and (>= (long bits) 64) (not= (wrap v pt) v)) (err! "overflow in enumeration values"))
-                                   (cond (= (wrap v pt) v) pt signed t-long :else t-ulong)))]
+                                   ;; the previous constant plus one past its type: gcc's build_enumerator (c-decl.cc
+                                   ;; 10506-10530) takes long or unsigned long, else the widest literal type of the same
+                                   ;; signedness (__int128, queue 826's review, p5b); past 128 bits an error (10402)
+                                   (cond (= (wrap v pt) v) pt
+                                         (< (long bits) 64) (if signed t-long t-ulong)
+                                         ;; a type wider than intmax_t: gcc's pedwarn (10437-10456; c23-enum-2)
+                                         (< (long bits) 128) (do (pedwarn! (str "enumerator value outside the range of '"
+                                                                                (if signed "intmax_t" "uintmax_t") "'"))
+                                                                 (if signed {:k :int128} {:k :uint128}))
+                                         :else (do (err! "overflow in enumeration values") pt))))]
               (ann! (str "n " nm " " (if (some? v) v "?")))
               ;; a constant a repeated definition repeats is the same declaration (C23 6.7.3.3)
               (when-not (and redef (not nested-under) (not (.get r :nested-seen)) (let [oc (.get redef :consts)] (and (contains? oc nm) (= (get oc nm) v))))
@@ -1455,6 +1529,44 @@
         r (round-exact x p emin)]
     (when (neg? (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax)))))) r)))
 
+(defn- wide-exact
+  "The exact value of the operand result `r` converted to the wide kind `k` (`wide-formats`): its own exact value (:ld), a
+  double's or an integer's, rounded to k's format; nil for a wide value with no exact value (arithmetic on an identifier, ?:;
+  review 079's finding 1a), a NaN, an infinity, or one past k's range."
+  [r k]
+  (let [v (:v r)
+        e (cond (:ld r) (:ld r)
+                (wide-kinds (:k (unq (:t r)))) nil
+                (and (instance? Double v) (not (Double/isNaN v)) (not (Double/isInfinite v))) (java.math.BigDecimal. (double v))
+                (integer? v) (java.math.BigDecimal. (biginteger v)))]
+    (when e (exact-of e k))))
+
+(defn- quotient-of
+  "The quotient a / b of two exact decimals (b not 0) rounded once (half to even) to the format of the wide kind `k`, as
+  `exact-of` rounds an exact value: the binary exponent of |a/b| found from the integers' bit lengths, the significand the
+  integer quotient of p bits with its remainder deciding the rounding; nil past the format's range."
+  [^java.math.BigDecimal a ^java.math.BigDecimal b k]
+  (let [[p emin emax] (wide-formats k)
+        ten (fn [n] (.pow (biginteger 10) (int n)))
+        d (- (.scale b) (.scale a))
+        num (.unscaledValue a) den (.unscaledValue b)
+        [num den] (if (neg? d) [num (.multiply den (ten (- d)))] [(.multiply num (ten d)) den])
+        neg (neg? (* (.signum num) (.signum den)))
+        n (.abs num) dd (.abs den)
+        shl (fn [^java.math.BigInteger x s] (if (neg? s) x (.shiftLeft x (int s))))
+        e0 (- (.bitLength n) (.bitLength dd))
+        ;; |a/b| is in [2^(e0-1), 2^(e0+1)): e0 when n >= dd * 2^e0
+        e (if (>= (.compareTo (shl n (- e0)) (shl dd e0)) 0) e0 (dec e0))
+        e (max e emin)
+        sh (- (dec p) e)
+        [^java.math.BigInteger q ^java.math.BigInteger r] (let [qr (.divideAndRemainder (shl n sh) (shl dd (- sh)))] [(aget qr 0) (aget qr 1)])
+        c (.compareTo (.shiftLeft r 1) (shl dd (- sh)))
+        m (if (or (pos? c) (and (zero? c) (.testBit q 0))) (.add q java.math.BigInteger/ONE) q)
+        two (fn [s] (java.math.BigDecimal. (.pow (biginteger 2) (int s))))
+        x (if (neg? sh) (.multiply (java.math.BigDecimal. m) (two (- sh))) (.divide (java.math.BigDecimal. m) (two sh)))
+        x (if neg (.negate x) x)]
+    (when (neg? (.compareTo (.abs x) (two (inc (long emax))))) x)))
+
 (def ^:private binary-formats
   ;; [significand bits, smallest normal exponent, largest exponent] of the binary object kinds
   {:float [24 -126 127] :float32 [24 -126 127] :double [53 -1022 1023] :float64 [53 -1022 1023] :float32x [53 -1022 1023]
@@ -1492,6 +1604,48 @@
   [t]
   (if (#{:float16 :bf16} (:k (unq t))) t-float t))
 
+(defn fix-val
+  "A floating constant `x` (a Double, or the exact BigDecimal of a wide one) converted to the integer type `t` (not _Bool) as
+  gcc 15.2 folds it (gcc/fold-const.cc:2201-2276, fold_convert_const_int_from_real): truncated toward zero, the value when t
+  holds it; else (a NaN, an infinity, a value out of t's range) saturated, a NaN 0, when `sat` (*static-init*: gcc's folding
+  of a static initializer), and nil otherwise: under -ftrapping-math gcc does not fold it (fold-const.cc:2274-2276), the
+  conversion runs, x86-64's table (doc/c/SPEC.md §13.1)."
+  ([x t] (fix-val x t *static-init*))
+  ([x t sat]
+   (let [[bits signed] (int-bits t)
+         lo (if signed (.negate (.shiftLeft BigInteger/ONE (int (dec bits)))) BigInteger/ZERO)
+         hi (.subtract (.shiftLeft BigInteger/ONE (int (if signed (dec bits) bits))) BigInteger/ONE)
+         d (when (instance? Double x) (double x))
+         nan (and d (Double/isNaN d))
+         ex (cond (instance? java.math.BigDecimal x) x
+                  (and d (not nan) (not (Double/isInfinite d))) (java.math.BigDecimal. (double d)))
+         ^BigInteger tr (when ex (.toBigInteger ^java.math.BigDecimal ex))]
+     (cond
+       (and tr (<= (.compareTo lo tr) 0) (<= (.compareTo tr hi) 0)) (wrap tr t)
+       (not sat) nil
+       nan 0
+       (or (and tr (neg? (.signum tr))) (and d (= d Double/NEGATIVE_INFINITY))) (wrap lo t)
+       :else (wrap hi t)))))
+
+(defn- fix-overflow?
+  "Whether converting the floating constant x to the integer type t is out of range (a NaN, an infinity, a value t cannot
+  hold): gcc does not fold it outside a static initializer."
+  [x t]
+  (let [t (unq t)]
+    (boolean (and (int-type? t) (not= :bool (:k t)) (or (instance? Double x) (instance? java.math.BigDecimal x))
+                  (nil? (fix-val x t false))))))
+
+(defn- cond-arm
+  "A constant conditional's result r (its type t) with the chosen arm's exact value (queue 814, review 814's M3): a wide
+  type's (:ld) as a cast rounds it (`wide-exact`: the arm's own, a double's or an integer's), a decimal type's (:dec) when
+  the arm has t's decimal type; until then only the double (:v) was kept, so `1 ? 2.0L/3.0L : 0.0L` had the double's
+  significand."
+  [r arm]
+  (let [k (:k (unq (:t r)))]
+    (cond-> r
+      (and arm (wide-formats k)) (assoc :ld (wide-exact arm k))
+      (and arm (:dec arm) (= k (:k (unq (:t arm))))) (assoc :dec (:dec arm)))))
+
 (defn- conv-val
   "A constant converted to type `t`."
   [v t]
@@ -1499,14 +1653,15 @@
     (cond
       (nil? v) nil
       (int-type? t) (cond (integer? v) (wrap v t)
-                          (instance? Double v) (let [d (double v)]
-                                                 (feat! :cc-float-fold)
-                                                 (cond
-                                                   ;; 6.3.1.2: to bool, 0 when the value compares equal to 0, else 1 (a NaN
-                                                   ;; and an infinity too); never truncated first ((bool)0.5 is 1, queue 173)
-                                                   (= :bool (:k t)) (if (zero? d) 0 1)
-                                                   (or (Double/isNaN d) (Double/isInfinite d)) nil
-                                                   :else (wrap (bigint (.toBigInteger (java.math.BigDecimal. d))) t)))
+                          (or (instance? Double v) (instance? java.math.BigDecimal v))
+                          (do (feat! :cc-float-fold)
+                              (cond
+                                ;; 6.3.1.2: to bool, 0 when the value compares equal to 0, else 1 (a NaN and an infinity
+                                ;; too); never truncated first ((bool)0.5 is 1, queue 173)
+                                (= :bool (:k t)) (if (instance? Double v) (if (zero? (double v)) 0 1) (if (zero? (.signum ^java.math.BigDecimal v)) 0 1))
+                                ;; queue 814 (review 814's H1): gcc's folding, saturated in a static initializer, else none
+                                ;; out of range (until then: wrapped modulo 2^w, which neither gcc's fold nor its run gives)
+                                :else (fix-val v t)))
                           :else nil)
       ;; review 057's finding 4: an integer is rounded once to float, not through a double (2^53 + 2^29 + 1)
       (and (integer? v) (#{:float :float32 :float16 :bf16} (:k t))) (round-big (java.math.BigDecimal. (biginteger v)) (:k t))
@@ -1568,16 +1723,55 @@
         bit-xor (wrap (.xor a b) t)
         nil))))
 
-(defn- float-op [op a b]
-  (when (and (number? a) (number? b))
+(def ^:dynamic *const-init*
+  "Whether an initializer gcc requires to be constant is being checked (queue 673): c-parser.cc's start_init's
+  require_constant_value, a file-scope, static or constexpr object's or compound literal's (C23 auto's at file scope too).
+  c_fully_fold folds it as fold-const.cc's START_FOLD_INIT does, trapping math off, so an invalid operation folds to real.cc's
+  canonical NaN; anywhere else (code, an integer constant expression's operands) gcc -O0's default -ftrapping-math leaves it
+  to run time."
+  false)
+
+(defn- quiet-nan
+  "The NaN d with its quiet bit set, its sign and payload kept (a float's NaN as a double holds its payload at the top, so its
+  quiet bit too)."
+  [d]
+  (Double/longBitsToDouble (bit-or (Double/doubleToRawLongBits (double d)) 0x0008000000000000)))
+
+(defn- canonical-nan
+  "real.cc's canonical quiet NaN (payload zero) of an invalid operation a op b of non-NaN operands, at its sign: do_divide's
+  0/0 and inf/inf and do_multiply's 0*inf the operands' signs' exclusive or, do_add's inf-inf (any effective subtraction of
+  infinities) always positive."
+  [op a b]
+  (let [neg (case op
+              (* /) (not= (neg? (Double/doubleToRawLongBits (double a))) (neg? (Double/doubleToRawLongBits (double b))))
+              false)]
+    (Double/longBitsToDouble (if neg (unchecked-long 0xfff8000000000000) 0x7ff8000000000000))))
+
+(defn- float-op
+  "A floating operator's value: the host's IEEE double arithmetic for every result that is not a NaN (+ - * / are correctly
+  rounded on every host Go targets, and each is computed alone, so nothing fuses them), a NaN's bits by gcc's rule, never the
+  host's (queue 673: arm64's default NaN is positive, x86-64's negative). fold-const.cc's const_binop: a NaN operand is the
+  result, the first one quieted, in code as in an initializer (SSE computes the same bits); an invalid operation of non-NaN
+  operands folds only in a constant initializer (*const-init*), to real.cc's canonical NaN, else it is left to run time (crt)."
+  [op a b]
+  (when (and (number? a) (number? b) (contains? '#{+ - * /} op))
     (let [a (double a) b (double b)]
-      (case op + (+ a b) - (- a b) * (* a b) / (/ a b) nil))))
+      (cond
+        (Double/isNaN a) (quiet-nan a)
+        (Double/isNaN b) (quiet-nan b)
+        :else (let [r (case op + (+ a b) - (- a b) * (* a b) / (/ a b))]
+                (cond (not (Double/isNaN r)) r
+                      *const-init* (canonical-nan op a b)
+                      :else nil))))))
 
 (defn- cmp-val [op a b]
   (when (and (number? a) (number? b))
     (when (or (instance? Double a) (instance? Double b)) (feat! :cc-float-fold))
-    (let [c (compare a b)]
-      (if (case op == (zero? c) != (not (zero? c)) < (neg? c) <= (<= c 0) > (pos? c) >= (>= c 0)) 1 0))))
+    (if (or (and (instance? Double a) (Double/isNaN (double a))) (and (instance? Double b) (Double/isNaN (double b))))
+      ;; a NaN is unordered: only != holds (compare would call it equal)
+      (if (= op '!=) 1 0)
+      (let [c (compare a b)]
+        (if (case op == (zero? c) != (not (zero? c)) < (neg? c) <= (<= c 0) > (pos? c) >= (>= c 0)) 1 0)))))
 
 (defn- null-const? [r]
   (and (some? (:v r)) (integer? (:v r)) (zero? (:v r))
@@ -1625,13 +1819,7 @@
                             ;; finding 2: in any wide type (long double, _Float64x, _Float128), each operand converted to it exactly
                             ;; (an integer beyond its significand rounded: ((unsigned __int128)1 << 120) + 1 == 0x1p120L)
                             wk (wide-formats (:k t))
-                            ex (fn [r] (let [v (:v r)
-                                             e (cond (:ld r) (:ld r)
-                                                     ;; a wide value with no exact value (arithmetic, ?:, an identifier) is not exact (review 079's finding 1a)
-                                                     (wide-kinds (:k (unq (:t r)))) nil
-                                                     (and (instance? Double v) (not (Double/isNaN v)) (not (Double/isInfinite v))) (java.math.BigDecimal. (double v))
-                                                     (integer? v) (java.math.BigDecimal. (biginteger v)))]
-                                         (when e (exact-of e (:k t)))))
+                            ex (fn [r] (wide-exact r (:k t)))
                             ea (when (and wk (or (:ld ra) (:ld rb))) (ex ra)) eb (when ea (ex rb))]
                         (if (and ea eb)
                           (cmp-val op (.compareTo ^java.math.BigDecimal ea ^java.math.BigDecimal eb) 0)
@@ -1661,8 +1849,10 @@
       (and (= op '+) (int-type? ta) (ptr-type? tb)) (res tb)
       (and (= op '-) (ptr-type? ta) (int-type? tb)) (res ta)
       (and (= op '-) (ptr-type? ta) (ptr-type? tb))
-      (res t-long :v (when (and (integer? (:v ra)) (integer? (:v rb)))
-                       (let [s (long (or (size-of (unq (:to ta))) 1))] (when (pos? s) (quot (- (:v ra) (:v rb)) s)))))
+      ;; queue 838's fix round (H1): two address constants' difference folded too (pv-of: a pointer constant's value as before)
+      (res t-long :nice true :v (let [a (pv-of ra) b (pv-of rb)]
+                       (when (and (integer? a) (integer? b))
+                         (let [s (long (or (size-of (unq (:to ta))) 1))] (when (pos? s) (quot (-' a b) s))))))
       (and (arith-type? ta) (arith-type? tb))
       (let [t (usual pa pb)
             et (eval-type t)
@@ -1671,10 +1861,33 @@
           (err! (str "invalid operands to binary " op)))
         ;; C23 evaluates float op float in float (FLT_EVAL_METHOD 0): the double result rounded to float, as conv-val rounds
         ;; a constant (review 027's finding 1: 0.1f + 0.2f is a float, constexpr's exactness rule compares against it)
-        (res t :v (if (int-type? t) (int-op op a b t)
-                    (when (float-type? t)
-                      (let [v (float-op op a b)]
-                        (if v (round-to-format v (:k et)) v))))))
+        ;; queue 814 (review 805's P3): in a wide type (long double, _Float64x: x87's 64-bit significand on the target;
+        ;; _Float128) + - * / of exact operands fold in the type's own format, rounded once from the exact result as gcc folds
+        ;; them (2.0L/3.0L's significand 0xaaaaaaaaaaaaaaab, not the double's), the result keeping its exact value (:ld); an
+        ;; operand with none, a division by 0, a zero result (its sign the double's) or one past the range: the double's
+        (let [k (:k et)
+              ea (when (and (float-type? t) ('#{+ - * /} op) (wide-formats k)) (wide-exact ra k))
+              eb (when ea (wide-exact rb k))
+              ld (when (and ea eb)
+                   (let [^java.math.BigDecimal ea ea ^java.math.BigDecimal eb eb]
+                     (case op
+                       + (exact-of (.add ea eb) k)
+                       - (exact-of (.subtract ea eb) k)
+                       * (exact-of (.multiply ea eb) k)
+                       / (when-not (zero? (.signum eb)) (quotient-of ea eb k)))))
+              ld (when (and ld (not (zero? (.signum ^java.math.BigDecimal ld)))) ld)]
+          ;; 814's second review, L3: gcc folds x * 0 to 0 for an integer x with no side effects (gcc/match.pd:303-304), so
+          ;; `(int)1e10 * 0` is the integer constant 0 (an enumerator's value, a case label), its :fixov dropped
+          (let [z? (fn [x] (and (integer? (:v x)) (zero? (:v x)) (not (:fixov x))))
+                zf (and (= op '*) (int-type? t) (or (and (:fixov ra) (z? rb)) (and (:fixov rb) (z? ra))))]
+            (cond-> (if ld
+                      (res t :v (.doubleValue ^java.math.BigDecimal ld) :ld ld)
+                      (res t :v (if (int-type? t) (int-op op a b t)
+                                  (when (float-type? t)
+                                    (let [v (float-op op a b)]
+                                      (if v (round-to-format v (:k et)) v))))))
+              zf (assoc :v 0)
+              (and (not zf) (or (:fixov ra) (:fixov rb))) (assoc :fixov true)))))
       :else
       (do (when (and (#{:struct :union} (:k ta)) (not= :invalid (:k tb))) (err! (str "invalid operands to binary " op)))
           (res (if (ptr-type? ta) ta (if (ptr-type? tb) tb t-int)))))))
@@ -1774,6 +1987,21 @@
   (let [t (decay (unq t))]
     (cond (ptr-type? t) (:to t) :else (do (when-not (= :invalid (:k t)) (err! "invalid type argument of unary '*'")) t-invalid))))
 
+;; queue 838's fix round (H1): an address constant of an integer, as gcc folds it (c-fold.cc, fold's pointer
+;; arithmetic): the offsetof idiom `(char *) &((T *) 0)->m - (char *) 0`, `(size_t) &((T *) K)->m`. A member's or an
+;; element's lvalue keeps its address (:at) when its base's is known; `&` gives it as the pointer's (:pv); a cast to an
+;; integer type and a pointer difference fold it into a value (:v). A member of variable offset (GNU's, CS106) or a
+;; bit-field has none.
+
+(defn- pv-of
+  "The address constant a result stands for: an address-of's (:pv), a decayed array's (:at), a pointer constant's
+  integer value ((T *) K); nil else."
+  [r]
+  (let [t (unq (:t r))]
+    (cond (integer? (:pv r)) (:pv r)
+          (= :array (:k t)) (:at r)
+          (and (ptr-type? t) (integer? (:v r))) (:v r))))
+
 (defn- member-of [r ^String m arrow]
   (let [t (unq (:t r))
         t (if arrow (let [d (decay t)] (if (ptr-type? d) (unq (:to d)) t-invalid)) t)]
@@ -1785,7 +2013,10 @@
             (let [q (quals (if arrow (:to (decay (unq (:t r)))) (:t r)))
                   mt (if (seq q) (reduce qual (:t mm) q) (:t mm))]
               (do (when (:attr-mode (:t mm)) (feat! :cc-attr-mode))
-                  (res mt :lv true :bits (:bits mm) :malign (:align mm) :member mm)))
+                  (res mt :lv true :bits (:bits mm) :malign (:align mm) :member mm
+                       :at (let [b (if arrow (pv-of r) (:at r))]
+                             (when (and (integer? b) (integer? (:off mm)) (not (:voff mm)) (not (:bits mm)))
+                               (+' b (:off mm)))))))
             (do (err! (str "no member named '" m "' in '" (tstr t) "'")) (res t-invalid)))))
       (do (when-not (= :invalid (:k t)) (err! (str "request for member '" m "' in something not a structure or union"))) (res t-invalid)))))
 
@@ -2126,6 +2357,57 @@
     (when a (record! a :chosen))
     r))
 
+(defn- probe-type-form
+  "A type name's type when it is a base type, a pointer, a typedef or a struct or union named by its tag, read without
+  checking it (no definition made, no diagnostic); nil otherwise."
+  [tf]
+  (cond
+    (symbol? tf) (if-let [k (base-syms tf)]
+                   (if (= k :char) t-char {:k k})
+                   (let [e (lookup (name tf))] (when (and e (= :typedef (:kind e))) (:t e))))
+    (and (seq? tf) (= '* (first tf))) {:k :ptr :to t-int}
+    (and (seq? tf) ('#{struct union} (first tf)) (= 2 (count tf)) (not (vector? (second tf))))
+    (when-let [r (lookup-tag (ident (second tf)))] {:k (keyword (name (first tf))) :rec r})
+    :else nil))
+
+(defn- probe-type
+  "An initializer value's type as init-count needs it, read without checking the form (no diagnostic, no record, no
+  definition): a type, :string (a string literal of any prefix), :braced, or nil when the form does not tell (queue 826,
+  review's F1: a struct-typed expression or a compound literal writes a whole subobject, 6.7.9p13)."
+  [f]
+  (let [rec-t (fn [x] (let [t (probe-type x)] (when (map? t) (unq t))))
+        mem (fn [t m] (let [t (when t (unq t))]
+                        (when (and (#{:struct :union} (:k t)) (.get ^HashMap (:rec t) :complete))
+                          (:t (member t m)))))]
+    (cond
+      (or (number? f) (char? f) (boolean? f) (nil? f)) t-int
+      (string? f) :string
+      (symbol? f) (let [e (lookup (name f))] (when (and e (not= :typedef (:kind e))) (:t e)))
+      (not (seq? f)) nil
+      :else
+      (let [h (first f)]
+        (cond
+          (= 'init h) :braced
+          (= 'byte-string h) :string
+          (= 'lit h) (let [v (nth f 2 nil)] (if (or (string? v) (seq? v)) :string t-int))
+          ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not and or not == != < <= > >= addr inc! dec! pre-inc! pre-dec!
+              sizeof sizeof-type alignof alignof-type label-addr real imag} h) t-int
+          ('#{conv compound-lit} h) (probe-type-form (second f))
+          (= 'aget h) (let [a (rec-t (second f)) i (rec-t (nth f 2 nil))
+                            t (if (#{:array :ptr} (:k a)) a i)]
+                        (case (:k t) :array (:of t) :ptr (:to t) nil))
+          (= 'arbace.core/deref h) (let [t (rec-t (second f))] (case (:k t) :ptr (:to t) :array (:of t) nil))
+          (= '-> h) (let [p (rec-t (second f))]
+                      (reduce (fn [t m] (mem t (ident m))) (when (= :ptr (:k p)) (:to p)) (nnext f)))
+          (and (symbol? h) (.startsWith (name h) ".-")) (mem (rec-t (second f)) (subs (name h) 2))
+          ('#{? comma stmt-expr} h) (probe-type (last f))
+          (= 'set! h) (probe-type (second f))
+          (or (symbol? h) (seq? h) (= 'c/call h))
+          (let [ft (if (= 'c/call h) (rec-t (second f)) (rec-t h))
+                ft (if (= :ptr (:k ft)) (unq (:to ft)) ft)]
+            (when (= :fn (:k ft)) (:ret ft)))
+          :else nil)))))
+
 (defn- init-count
   "The number of elements an initializer gives an array of element type `et` (6.7.11)."
   [et init]
@@ -2145,7 +2427,60 @@
                             :struct (let [^HashMap r (:rec t)] (max 1 (reduce + (map #(if (and (:bits %) (nil? (:name %))) 0 (per (:t %))) (.get r :members)))))
                             :union 1
                             1))
-          ps (long (per (unq et)))]
+          ps (long (per (unq et)))
+          ;; a designator path's rest within an element: [its subobject's first scalar's position among the element's, the
+          ;; subobject's type], or nil (an anonymous member's members found through it; a range's last index)
+          leaf-at (fn leaf-at [t ds]
+                    (let [t (unq t) d (first ds)]
+                      (cond
+                        (empty? ds) [0 t]
+                        (keyword? d)
+                        (when (#{:struct :union} (:k t))
+                          (loop [ms (seq (.get ^HashMap (:rec t) :members)) off 0]
+                            (when-let [m (first ms)]
+                              (let [anon (and (nil? (:name m)) (not (:bits m)) (#{:struct :union} (:k (unq (:t m))))
+                                              (leaf-at (:t m) ds))
+                                    hit (if (= (name d) (:name m)) (leaf-at (:t m) (rest ds)) anon)]
+                                (if hit
+                                  [(+ off (long (first hit))) (second hit)]
+                                  (recur (next ms) (if (= :union (:k t)) 0
+                                                     (+ off (if (and (:bits m) (nil? (:name m))) 0 (long (per (unq (:t m)))))))))))))
+                        :else
+                        (when (= :array (:k t))
+                          (let [i (cond (integer? d) d (vector? d) (const-int (second d)) :else (const-int d))]
+                            (when (integer? i)
+                              (when-let [[o st] (leaf-at (:of t) (rest ds))]
+                                [(+ (* (long i) (long (per (unq (:of t))))) (long o)) st])))))))
+          ;; the aggregates that begin at scalar position pos of an object of type t, outermost first (t's own when pos is 0)
+          agg-chain (fn agg-chain [t pos]
+                      (let [t (unq t) pos (long pos)]
+                        (concat (when (and (zero? pos) (#{:struct :union :array} (:k t))) [t])
+                                (case (:k t)
+                                  :array (let [pe (long (per (unq (:of t))))] (when (pos? pe) (agg-chain (:of t) (mod pos pe))))
+                                  :struct (loop [ms (seq (.get ^HashMap (:rec t) :members)) off 0]
+                                            (when-let [m (first ms)]
+                                              (if (and (:bits m) (nil? (:name m)))
+                                                (recur (next ms) off)
+                                                (let [w (long (per (unq (:t m))))]
+                                                  (if (< pos (+ off w)) (agg-chain (:t m) (- pos off)) (recur (next ms) (+ off w)))))))
+                                  nil))))
+          ;; the scalars a value that is not braced takes at scalar position pos of an object of type t (6.7.9p13, p20): a
+          ;; string the outermost character array beginning there; an expression of a struct or union type the outermost
+          ;; compatible aggregate; a scalar one; a value whose type the form does not tell the outermost aggregate (counting
+          ;; high, never low: the builder refuses an element past the count)
+          char-arr? (fn [a] (and (= :array (:k a)) (#{:char :schar :uchar :short :ushort :int :uint :long :ulong} (:k (unq (:of a))))))
+          take-at (fn [t pos v]
+                    (let [ch (agg-chain t pos)
+                          vt (probe-type v)
+                          vt (if (map? vt) (unq vt) vt)]
+                      (long
+                        (cond
+                          (empty? ch) 1
+                          (= vt :string) (if-let [a (first (filter char-arr? ch))] (per a) 1)
+                          (map? vt) (if (#{:struct :union} (:k vt))
+                                      (if-let [a (first (filter #(compatible? (unq %) vt) ch))] (per a) 1)
+                                      1)
+                          :else (per (first ch))))))]
       (loop [els (seq els) idx 0 sub 0 mx 0]
         (if-not els
           (max mx (if (pos? sub) (inc idx) idx))
@@ -2157,18 +2492,21 @@
                             (vector? d) (const-int (second d))
                             (keyword? d) nil
                             :else (const-int d))
-                    lo (if (vector? d) (const-int (first d)) i)]
-                (if (integer? i)
-                  (recur (nnext els) (inc (long i)) 0 (max mx (inc (long i))))
-                  (recur (nnext els) (inc idx) 0 (max mx (inc idx)))))
+                    lo (if (vector? d) (const-int (first d)) i)
+                    ;; the elements after go on after the subobject the path names (6.7.9p17, queue 826): a value for an
+                    ;; aggregate's first scalar leaves the element's next scalars to them (brace elision, p20)
+                    v (second els)
+                    [o st] (when (integer? i) (leaf-at et (nnext e)))
+                    s (when o (+ (long o) (long (if (and (seq? v) (= 'init (first v))) (per (unq st)) (take-at st 0 v)))))]
+                (cond
+                  (and s (< (long s) ps)) (recur (nnext els) (long i) (long s) (max mx (inc (long i))))
+                  (integer? i) (recur (nnext els) (inc (long i)) 0 (max mx (inc (long i))))
+                  :else (recur (nnext els) (inc idx) 0 (max mx (inc idx)))))
               (keyword? e) (recur (nnext els) (inc idx) 0 (max mx (inc idx)))
-              (or (and (seq? e) (= 'init (first e)))
-                  (= 1 ps)
-                  (and (string? e) (= :array (:k (unq et))))
-                  (and (seq? e) ('#{compound-lit} (first e))))
+              (or (and (seq? e) (= 'init (first e))) (= 1 ps))
               (let [i (if (pos? sub) (inc idx) idx)] (recur (next els) (inc i) 0 (max mx (inc i))))
               :else
-              (let [s (inc sub)]
+              (let [s (+ sub (take-at et sub e))]
                 (if (>= s ps) (recur (next els) (inc idx) 0 (max mx (inc idx))) (recur (next els) idx s mx))))))))
     (and (seq? init) (= 'lit (first init)) (or (string? (nth init 2)) (seq? (nth init 2))))
     (inc (code-unit-count (unq (parse-type (second init))) (nth init 2)))
@@ -2307,10 +2645,10 @@
                   (err! (str "wrong type argument to unary " h)))
                 (emit! (case h
                          ;; a signaling NaN stays one under + and - (the sign alone changes; review 027's finding 8)
-                         + (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :ld (:ld r))
+                         + (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :ld (:ld r) :fixov (:fixov r))
                          - (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
                                 :dec (when-let [d (:dec r)] (.negate ^java.math.BigDecimal d)) :snan (:snan r)
-                                :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)))
+                                :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)) :fixov (:fixov r))
                          (res pt))))
               (loop [acc (ex (first args)) xs (next args)]
                 (if xs
@@ -2331,14 +2669,16 @@
                                  (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-") (= 2 (count x))) (recur (second x))
                                  :else false))
                      (err! "address of register compound literal requested"))
-                   (emit! (res (ptr (:t r)) :addr true)))
+                   (emit! (res (ptr (:t r)) :addr true :pv (:at r))))
             arbace.core/deref (let [r (ex (first args))] (emit! (res (deref-type (:t r)) :lv true)))
             ? (if (= 3 n)
                 (let [c (ex (first args)) a (ex (second args)) b (ex (nth args 2)) cv (:v c)
                       t (cond-type a b)]
-                  (emit! (res t :v (when (number? cv) (conv-val (:v (if (zero? cv) b a)) (eval-type t))))))
-                (let [a (ex (first args)) b (ex (second args))]
-                  (emit! (res (cond-type a b) :v (when (number? (:v a)) (if (zero? (:v a)) (:v b) (:v a)))))))
+                  (emit! (cond-arm (res t :v (when (number? cv) (conv-val (:v (if (zero? cv) b a)) (eval-type t))))
+                                   (when (number? cv) (if (zero? cv) b a)))))
+                (let [a (ex (first args)) b (ex (second args)) t (cond-type a b)]
+                  (emit! (cond-arm (res t :v (when (number? (:v a)) (if (zero? (:v a)) (:v b) (:v a))))
+                                   (when (number? (:v a)) (if (zero? (:v a)) b a))))))
             comma (let [rs (mapv ex args) l (peek rs)]
                     ;; cc gives a comma the value of its last operand when that is constant (:av)
                     (emit! (res (decay (unq (:t l))) :v (when (every? #(some? (:v %)) rs) (:v l)) :av (or (:v l) (:av l)))))
@@ -2361,8 +2701,13 @@
                                             (when (complex-type? (unq (:t r))) (pedwarn-c2y! "ISO C does not support '++' and '--' on complex types before C2Y"))
                                             (assign-check r nil) (emit! (res (unq (:t r)) :bits (:bits r))))
             aget (let [[a i] args
-                       ra (ex a) ri (ex i)]
-                   (emit! (res (deref-type (binary-index-type ra ri)) :lv true)))
+                       ra (ex a) ri (ex i)
+                       et (deref-type (binary-index-type ra ri))]
+                   (emit! (res et :lv true
+                               ;; queue 838's fix round (H1): an element of an address constant's array, a constant index
+                               :at (let [b (pv-of ra) k (:v ri)]
+                                     (when (and (integer? b) (integer? k) (not (var-size? et)))
+                                       (when-let [sz (size-of (unq et))] (+' b (*' k sz))))))))
             -> (let [[p & ms] args] (nested-arrow p ms))
             conv (let [[tf e] args t (parse-type tf) r (ex e)
                        _ (when (and (= :nullptr (:k (unq t))) (not (#{:nullptr :invalid} (:k (decay (unq (:t r))))))
@@ -2370,7 +2715,21 @@
                            (err! (str "conversion of " (tstr (decay (unq (:t r)))) " to nullptr_t")))
                        _ (when (and (= :nullptr (:k (decay (unq (:t r))))) (not (#{:ptr :nullptr :bool :invalid :void} (if (= :enum (:k (unq t))) (:k (enum-under (unq t))) (:k (unq t))))))
                            (err! (str "conversion of nullptr_t to " (tstr (unq t)))))]
-                   (emit! (res (unq t) :v (conv-val (:v r) t) :vla-expr (:vla-expr r)
+                   (emit! (res (unq t) :v (let [v (conv-val (if (and (:ld r) (int-type? (unq t))) (:ld r) (:v r)) t)]
+                                            ;; queue 838's fix round (H1): an address constant cast to an integer type, its value
+                                            (if (and (nil? v) (int-type? (unq t)) (not= :bool (:k (unq t))))
+                                              (some-> (pv-of r) (conv-val t))
+                                              v))
+                               :pv (when (ptr-type? (unq t)) (pv-of r))
+                               ;; a pointer's value as an integer is no integer constant expression (6.6p8)
+                               :nice (or (:nice r) (and (int-type? (unq t)) (some? (pv-of r))))
+                               :vla-expr (:vla-expr r)
+                               ;; queue 814 (review 814's H1): a floating constant out of t's range, not folded outside a
+                               ;; static initializer: an integer constant expression's context refuses it, as gcc does;
+                               ;; marked in a static initializer too (814's second review, M1), whose value is saturated:
+                               ;; a constexpr object's initializer is no integer constant expression (gcc/c/c-typeck.cc:
+                               ;; 8891-8893, judged before the fold)
+                               :fixov (or (:fixov r) (fix-overflow? (if (and (:ld r) (int-type? (unq t))) (:ld r) (:v r)) t))
                                ;; CS235 (a): a long double keeps its exact value through a cast to long double (a double's or an integer's is exact);
                                ;; review 110's finding 2: through a cast to any wide kind, rounded to its format ((long double)0.1F128 is 0.1L)
                                :ld (let [k (:k (unq t))]
@@ -2404,12 +2763,14 @@
                                _ (when (and (empty? els) (= :array (:k t)) (nil? (:n t)) (not (:vla t)))
                                    (err! "array of unknown size with empty initializer"))
                                t (if (and (= :array (:k t)) (nil? (:n t)))
-                                   (assoc t :n (init-count (:of t) (apply list 'init els))) t)
+                                   (vary-meta (assoc t :n (init-count (:of t) (apply list 'init els))) assoc :c/counted true) t)
                                ;; CS174 (b): a single plain element's result, for the constexpr check
                                one (when (and (= 1 (count els)) (not (keyword? (first els)))
                                               (not (and (seq? (first els)) ('#{init at c/embed} (first (first els))))))
                                      (first els))
-                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)]
+                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)
+                                            ;; queue 673: start_init's require_constant_value, as c_parser_compound_literal's
+                                            *const-init* (boolean (or (file-scope?) (:static (meta f)) cx?))]
                                     (if one (check-init one) (do (check-init (apply list 'init els)) nil)))
                                _ (when rs (when (and one r1) (.put rs one r1)) (constexpr-walk! t (apply list 'init els) rs))]
                            (when (vla? t) (err! "compound literal has variable size"))
@@ -2427,7 +2788,7 @@
                            (when (:constexpr (meta f)) (constexpr-check! t (first els) r1))
                            (emit! (res t :lv true :av (when (and (scalar-type? (unq t)) (= 1 (count els)))
                                                         (let [e (first els)] (cond (integer? e) e (instance? Character e) (long (int (char e))) :else nil))))))
-            stmt-expr (let [r (with-scope (check-block-items args))]
+            stmt-expr (let [r (binding [*sx-scope* (conj *sx-scope* (Object.))] (with-scope (check-block-items args)))]
                         (emit! (res (if r (decay (unq (:t r))) t-void))))
             lit (emit! (lit-form f))
             byte-string (emit! (res (arr t-char (inc (byte-string-len args))) :str true))
@@ -2519,7 +2880,7 @@
 
 (defn- complete-array [t init]
   (if (and (= :array (:k (unq t))) (nil? (:n t)) (not (:vla t)) (some? init))
-    (if-let [n (init-count (:of t) init)] (assoc t :n (long n)) t)
+    (if-let [n (init-count (:of t) init)] (vary-meta (assoc t :n (long n)) assoc :c/counted true) t)
     t))
 
 (defn- composite
@@ -2783,6 +3144,11 @@
       ;; check_constexpr_init: the folded initializer an integer constant zero ((int *) 0 and a constexpr null pointer's name too)
       (when (and r (some? (:v r)) (not (and (number? (:v r)) (zero? (:v r)))) (not= :nullptr (:k (unq (:t r)))))
         (err! "'constexpr' pointer initializer is not null"))
+      ;; 814's second review, M1: an out-of-range floating constant converted to an integer type ((int)1e10, (unsigned)-1.0) is
+      ;; no integer constant expression: gcc judges int_const_expr on the initializer before it folds it (gcc/c/c-typeck.cc:
+      ;; 8891-8893), then check_constexpr_init refuses it (9172-9173)
+      (and r (:fixov r) (int-type? ut) (not= :bool (:k ut)))
+      (err! "'constexpr' integer initializer is not an integer constant expression")
       (and (int-type? ut) (not (#{:bool :enum} (:k ut))))
       (cond
         ;; (int) (double) 1.0: a cast's operand of floating type that is not a floating constant
@@ -2842,10 +3208,50 @@
   "A function body's gotos into the scope of a variably modified identifier (gcc's c_check_switch_jump_warnings' goto twin,
   check_earlier_gotos / c_release_switch_bindings: an error)."
   [^HashMap labels ^ArrayList gotos]
-  (doseq [[ln l gs] gotos]
-    (when-let [ls (.get labels l)]
+  (doseq [[ln l gs gx] gotos]
+    (when-let [[ls lx] (.get labels l)]
       (when (some #(not (contains? gs %)) ls)
-        (binding [*line* ln] (err! "jump into scope of identifier with variably modified type"))))))
+        (binding [*line* ln] (err! "jump into scope of identifier with variably modified type")))
+      (when (some #(not (contains? gx %)) lx)
+        (binding [*line* ln] (err! "jump into statement expression"))))))
+
+(defn- static-vla-check!
+  "Queue 838 (after-tag 59): C23 6.7.7.3p2's constraint (C11 6.7.6.2p2), as gcc's c-decl.cc diagnoses it. An object
+  declared at file scope may not be variably modified, a pointer to a VLA too (grokdeclarator: \"variably modified 'n' at
+  file scope\"); a block-scope `extern` one has linkage (\"object with variably modified type must have no linkage\"); a
+  block-scope `static` or thread-local one may not have a type of variable size (finish_decl: \"storage size of 'n' isn't
+  constant\"), a VLA, an array of them or a structure with one (GNU's), a pointer to one allowed."
+  ;; the fix round: returns the type the object keeps, gcc's recovery at file scope (M1); a block-scope extern of variable
+  ;; size gets finish_decl's error too (L2, c-decl.cc:5981-5990: is_global_var covers an external); a block-scope
+  ;; thread-local without static or extern is gcc's \"implicitly auto\" (L1, after-tag 140, c-decl.cc:7176-7182), an
+  ;; automatic object after it, whatever its type
+  [n t m]
+  (let [ut (unq t)]
+    (cond
+      (= :fn (:k ut)) t
+      (file-scope?) (if (vm-type? ut) (do (err! (str "variably modified '" n "' at file scope")) (vm-recover t)) t)
+      (and (:thread_local m) (not (:static m)) (not (:extern m)))
+      (do (err! (str "function-scope '" n "' implicitly auto and declared '_Thread_local'")) t)
+      (:extern m) (do (when (vm-type? ut)
+                        (err! "object with variably modified type must have no linkage")
+                        (when (var-size? ut) (err! (str "storage size of '" n "' isn't constant"))))
+                      t)
+      (:static m) (do (when (var-size? ut) (err! (str "storage size of '" n "' isn't constant"))) t)
+      :else t)))
+
+(defn- fn-vm-check!
+  "Queue 838's fix round (M2, after-tag 142): a function declared with a variably modified type (its return type's,
+  gcc's c_type_variably_modified_p): at file scope grokdeclarator's \"variably modified 'n' at file scope\" for the array
+  declarator (c-decl.cc:7405-7409), its size then 1; in a block, a declaration with no storage class or extern, \"non-nested
+  function with variably modified type\" (c-decl.cc:8337-8344, the branch beside the object's no-linkage error). A GNU
+  nested function's definition is neither. Returns the type the function keeps."
+  [n t m]
+  (let [ut (unq t)]
+    (cond
+      (not (and (= :fn (:k ut)) (vm-type? ut))) t
+      (file-scope?) (do (err! (str "variably modified '" n "' at file scope")) (vm-recover ut))
+      (:static m) t
+      :else (do (err! "non-nested function with variably modified type") t))))
 
 (defn- check-var
   "(c/var name init?)."
@@ -2864,7 +3270,7 @@
                 (when (and (not (file-scope?)) (:extern (:m prev)))
                   (err! (str "declaration of '" n "' with no linkage follows extern declaration"))))
             _ (when (and (seq? init) (= 'init (first init))) (err! "expected expression before '{' token"))
-            r (binding [*auto-init* true *underspec* n] (ex init)) t (decay (unq (:t r)))
+            r (binding [*auto-init* true *underspec* n *const-init* (file-scope?)] (ex init)) t (decay (unq (:t r)))
             ;; kernel-demo K1: gcc's `const __auto_type x = ...` (:c/auto-quals): the initializer's type so qualified
             t (reduce (fn [t q] (qual t (keyword (name q)))) t (:c/auto-quals m))]
         (feat! :cc-auto)
@@ -2882,8 +3288,9 @@
                   (when (and (not (file-scope?)) (:extern (:m prev)))
                     (err! (str "declaration of '" n "' with no linkage follows extern declaration")))))
             t (binding [*tag-context* (if cx? "underspecified object declaration" *tag-context*)]
-                (vectorize (parse-type (or (:tag m) 'int)) m))
+                (vectorize (binding [*decl-name* n] (parse-type (or (:tag m) 'int))) m))
             _ (when cx? (constexpr-object-check! t))
+            t (static-vla-check! n t m)
             ;; the alignment specifiers' alignment (6.7.6; 0 none), kept in the entry's :m for the builder's layout (queue 173:
             ;; it laid every object out at its type's alignment)
             alv (when (contains? m :c/alignas) (:v (exi (:c/alignas m))))
@@ -2919,7 +3326,11 @@
         (when has-init
           (let [rs (when (:constexpr m) (IdentityHashMap.))
                 r (binding [*auto-init* (if (:constexpr m) true *auto-init*) *underspec* (if (:constexpr m) n *underspec*)
-                            *init-results* (or rs *init-results*)]
+                            *init-results* (or rs *init-results*)
+                            ;; queue 673: start_init's require_constant_value (TREE_STATIC or constexpr)
+                            *const-init* (boolean (or (file-scope?) (:static m) (:constexpr m)))
+                            ;; queue 814 (review 814's H1): gcc's require_constant, static storage or constexpr
+                            *static-init* (boolean (or (file-scope?) (:static m) (:thread_local m) (:constexpr m)))]
                     (if (and (seq? init) (= 'init (first init))) (do (check-init init (let [ut (unq t)]
                                                                                         (when (and (= :array (:k ut)) (let [k (:k (unq (:of ut)))] (or (int-type? (unq (:of ut))) (#{:float :double :ptr :nullptr} k))))
                                                                                           (unq (:of ut))))) nil) (ex init)))
@@ -2946,7 +3357,7 @@
         named (vec (keep (fn [p]
                            (let [pm (meta p) nm (ident p)]
                              (if (and nm (or (:tag pm) (:c/implicit-int pm) (seq? p) kr))
-                               (let [t (parse-type (or (:tag pm) 'int))]
+                               (let [t (binding [*decl-name* nm] (parse-type (or (:tag pm) 'int)))]
                                  (declare! nm {:kind :obj :t (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t) :linkage :n})
                                  [nm t pm p])
                                (let [t (parse-type p)]
@@ -2954,7 +3365,7 @@
                          ps))
         adj (fn [t] (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t))]
     [named {:k :fn :ret ret :params (mapv (comp adj second) named) :variadic variadic
-            :proto (and (not kr) (or (seq ps) variadic (c23?)))
+            :proto (boolean (and (not kr) (or (seq ps) variadic (c23?))))
             :empty-list (and (not kr) (empty? ps) (not variadic))}]))
 
 (declare check-stmt)
@@ -2982,7 +3393,9 @@
         _ (when (and kr (seq ps) (>= (std-num) 123))
             (binding [*line* (or (:line (meta ps)) *line*)] (pedwarn! "old-style function definition")))
         ;; the result type first: a struct it defines is the enclosing scope's
-        ret (parse-type (or (:tag (meta ps)) 'int))
+        ret (binding [*decl-name* n] (parse-type (or (:tag (meta ps)) 'int)))
+        ;; queue 838's fix round (M2): a file-scope definition returning a variably modified type, as its declaration
+        ret (if (and (file-scope?) (vm-type? (unq ret))) (do (err! (str "variably modified '" n "' at file scope")) (vm-recover ret)) ret)
         ;; c-tails: c-parser.cc, constexpr declares no function (a definition's `{` is no initializer)
         _ (when (:constexpr m) (err! "'constexpr' requires an initialized data declaration"))
         inline-ext (volatile! nil)]
@@ -3023,17 +3436,17 @@
         m (meta nm)
         n (ident nm)]
     (if (vector? ps)
-      (let [t (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))]
+      (let [t (fn-vm-check! n (binding [*decl-name* n] (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))) m)]
         (when (:thread_local m) (err! "storage class specifier '_Thread_local' in a function declaration"))
         (record! nm (declare-object! n t m :fn nil false)))
-      (let [t (parse-type (:tag m))]
+      (let [t (fn-vm-check! n (binding [*decl-name* n] (parse-type (:tag m))) m)]
         (record! nm (declare-object! n t m :fn nil false))))))
 
 (defn- check-typedef [f]
   (let [[_ nm tf] f
         n (ident nm)
         m (meta nm)
-        t (vectorize (parse-type tf) m)
+        t (vectorize (binding [*decl-name* n] (parse-type tf)) m)
         t (if-let [al (some #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs))]
             (assoc t :talign al) t)
         ;; transparent_union on a typedef: a transparent copy of a complete union (c-attribs.cc)
@@ -3050,9 +3463,12 @@
     (let [prev (.get ^HashMap (:ord (top-scope)) n)]
       (when (and prev (= :typedef (:kind prev)) (not (type-eq (:t prev) t)))
         (err! (str "conflicting types for '" n "'"))))
-    (ann! (str "d " n " n " (tstr t)))
-    (note-vm-decl! t)
-    (record! nm (declare! n {:kind :typedef :t t}))))
+    ;; queue 838: a file-scope typedef of a variably modified type (grokdeclarator's, as for an object), its sizes then 1
+    ;; (the fix round, M1)
+    (let [t (if (and (file-scope?) (vm-type? (unq t))) (do (err! (str "variably modified '" n "' at file scope")) (vm-recover t)) t)]
+      (ann! (str "d " n " n " (tstr t)))
+      (note-vm-decl! t)
+      (record! nm (declare! n {:kind :typedef :t t})))))
 
 (defn check-decl
   "A declaration form (§6)."
@@ -3109,6 +3525,12 @@
           (do (check-decl (with-meta (list 'c/var x (second xs)) (meta x))) (recur (nnext xs))))))))
 
 (def ^:dynamic *in-switch* false)
+
+(defn- switch-into-sx!
+  "A case or default label: in a statement expression its switch is not in, an error (queue 680)."
+  []
+  (when (and *switch-sx* (some #(not (contains? *switch-sx* %)) *sx-scope*))
+    (err! "switch jumps into statement expression")))
 
 (defn- attr-decl-check!
   "An attribute declaration `[[...]];` (C23 6.7.13.1): the standard attributes in it are ignored (a pedwarn), except
@@ -3185,7 +3607,8 @@
                        ct (promote (unq (:t rc)))
                        _ (when (or (= :nullptr (:k ct)) (float-type? ct) (ptr-type? ct) (record-type? ct)) (err! "switch quantity not an integer"))]
                    (binding [*switch* (when (and (int-type? ct) (not= :bool (:k ct))) {:t ct :seen (atom [])})
-                             *in-switch* true]
+                             *in-switch* true
+                             *switch-sx* *sx-scope*]
                      (with-scope (check-block-items (rest args))))
                    nil)
           (while do-while) (do (ex (first args)) (with-scope (check-block-items (rest args))) nil)
@@ -3199,7 +3622,12 @@
                 nil)
           case (let [[a b] args
                      has-b (> (count args) 1) ; `nullptr` is nil in the forms
-                     ra (exi a) rb (when has-b (exi b))]
+                     ;; 814's second review, L1: a case label is folded with in_init false (c-typeck.cc:13043)
+                     [ra rb] (binding [*static-init* false] [(exi a) (when has-b (exi b))])]
+                 (switch-into-sx!)
+                 ;; queue 814 (review 814's H1): not folded, gcc refuses it (gcc/c-family/c-common.cc's check_case_value,
+                 ;; 2319-2330, after gcc/c/c-typeck.cc:13043, do_case's c_fully_fold under -ftrapping-math)
+                 (when (some #(and % (nil? (:v %)) (:fixov %)) [ra rb]) (err! "case label does not reduce to an integer constant"))
                  ;; a duplicate case value, ranges overlapping (gcc converts the labels to the controlling type)
                  (when-let [{:keys [t seen]} *switch*]
                    (let [iv (fn [r] (let [v (:v r)] (when (integer? v) (wrap v t))))
@@ -3222,9 +3650,10 @@
           (continue break) (do (when (seq args)
                                  (pedwarn-c2y! (str "ISO C does not support '" (name h) "' statement with an identifier operand before C2Y")))
                                nil)
-          label (do (when-let [^HashMap ls (cx :labels)] (.put ls (first args) *vm-scope*)) nil)
-          goto (do (when-let [^ArrayList gs (cx :gotos)] (.add gs [*line* (first args) *vm-scope*])) nil)
-          (default c/local-labels c/attr-decl) nil
+          label (do (when-let [^HashMap ls (cx :labels)] (.put ls (first args) [*vm-scope* *sx-scope*])) nil)
+          goto (do (when-let [^ArrayList gs (cx :gotos)] (.add gs [*line* (first args) *vm-scope* *sx-scope*])) nil)
+          default (do (switch-into-sx!) nil)
+          (c/local-labels c/attr-decl) nil
           goto* (do (ex (first args)) nil)
           return (when (seq args)
                    (let [r (ex (first args))]

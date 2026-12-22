@@ -453,6 +453,8 @@
           (macro-scope-dir parent)
           own)))))
 
+(declare rustc-src-prefix)
+
 (defn macros-for
   "The macro table as the expansion's std macros for a file: each name's definition from the nearest file (the same file
   excluded: the file's own are its user macros), by the longest common directory prefix"
@@ -1438,7 +1440,11 @@
                   (spit (str d "/" (str/replace path "::" "-") ".vtext.rs") vtext)
                   (spit (str d "/" (str/replace path "::" "-") ".res.edn") (with-out-str (doseq [r res] (prn r)))))
               hir (stage stages :lower #(lower/lower-crate crate res-map {:file rel-file :mark-crates @mc :std-generics (lower/load-std-generics std-file)}))]
-          (binding [tc/*root-file* rel-file build/*root-file* rel-file build/*expn-sites* @sites build/*span-origin* ex/virtual-origin]
+          (binding [tc/*root-file* rel-file build/*root-file* rel-file build/*expn-sites* @sites build/*span-origin* ex/virtual-origin
+                    ;; K2: core's own macros read through std's names (a macro_rules! out of its textual scope, used by its
+                    ;; path: hint.rs' `ub_checks::assert_unsafe_precondition!`) at core's own place, `library/core/src/..`,
+                    ;; as rustc building core writes them (rust-core-built: precondition_check's `Arguments::from_str`)
+                    build/*own-src-prefix* (when (= "core" *crate*) rustc-src-prefix)]
             (stage stages :collect
                    #(collect/with-crate hir res-map std {:source vtext :edition (crate-edition) :si si}
                       (fn []
@@ -2074,7 +2080,12 @@
   ;; queue 462: core-export --rsi-outside's bodies (CORE_EXPORT_KEYS: no oracle, each judged against rsi's record at the
   ;; instance) are built as rsi's std build builds core, without debug assertions; 479-2 (a): core-export --rsi's too
   ;; (CORE_DEBUG_ASSERTIONS=0, bin/lib/repr-rust/core-build.bash's core_export)
-  (binding [*debug-assertions* (and (nil? (System/getenv "CORE_EXPORT_KEYS")) (not= "0" (System/getenv "CORE_DEBUG_ASSERTIONS")))]
+  ;; (K2: CORE_DEBUG_ASSERTIONS=1 keeps them for an export at keys too, rust-core-built's own setting: bin/rust-front c2r-core
+  ;; export's C2R_CORE_DEBUG=1, the evidence that a body differs from rustc's by the setting alone)
+  (binding [*debug-assertions* (case (System/getenv "CORE_DEBUG_ASSERTIONS")
+                                 "1" true
+                                 "0" false
+                                 (nil? (System/getenv "CORE_EXPORT_KEYS")))]
   (binding [ex/*cfg-names* (crate-cfg)]
     (case (first args)
       ;; RF19: --attrs FRONT-DIR CACHE-DIR MODULES-FILE OUT FILE...: the interface pass over FILEs (core's index from CACHE-DIR,

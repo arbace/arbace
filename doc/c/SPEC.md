@@ -530,6 +530,62 @@ constant expression) or `:c/alignas-type` (a type): `alignas(16) char buf[64]` i
 Whether a `c/var` is a definition, a tentative definition or a declaration, and its linkage, are C's
 rules over its storage class and scope (6.2.2, 6.9.2), derived.
 
+**Variably modified objects** (queue 838, after-tag 59; its fix round). C23 6.7.7.3p2 (C11 6.7.6.2p2) is a constraint:
+an identifier of variably modified type has no linkage and block or function prototype scope, and an object of static or
+thread storage duration has no variable length array type. The checker refuses its breaches, each on its line with gcc
+15.2's words (c-decl.cc), once where gcc gives one:
+- grokdeclarator's `variably modified 'x' at file scope`: a file-scope object (`static`, `extern`, `_Thread_local`,
+  `thread_local` or none), a pointer to a VLA too, a file-scope `typedef`, a member of a structure or union defined at
+  file scope, a function declared or defined at file scope with a variably modified return type (after-tag 142). As gcc
+  does, each VLA in the declared type then gets size 1, so a later use of the typedef, structure or object is not
+  refused again, and an initializer is no "variable-sized object" (an array variable only through its element gets size
+  1 too, where gcc keeps its own constant size);
+- `object with variably modified type must have no linkage`: a block-scope `extern` object, and beside it finish_decl's
+  `storage size of 'x' isn't constant` when its size is not constant (`extern int a[k];`, not `extern int (*p)[k];`);
+- `non-nested function with variably modified type`: a block-scope function declaration, with no storage class or
+  `extern`, whose return type is variably modified (a GNU nested function's definition is not one);
+- finish_decl's `storage size of 'x' isn't constant`: a block-scope `static` object of variable size (a VLA, an array
+  of them, a structure with a VLA member: GNU's);
+- `function-scope 'x' implicitly auto and declared '_Thread_local'`: a block-scope `_Thread_local` or `thread_local`
+  object with neither `static` nor `extern`, whatever its type, an automatic object after it (after-tag 140; gcc names
+  `__thread` for that spelling, which the forms do not keep);
+- grokdeclarator's `size of array 'x' has non-integer type` (`size of unnamed array ...` in a type name): a size whose
+  type is not integral (6.7.7.3p1), its size then 1 as gcc's, not a VLA, so no "variably modified" follows it
+  (gcc.dg/pr93573-2.c's dg-bogus).
+
+**A size gcc folds.** gcc folds an address constant to an integer (c-fold.cc): the offsetof idiom `(char *) &((T *)
+0)->m - (char *) 0`, `(size_t) &((T *) K)->m`. Such a size is no integer constant expression. At file scope gcc keeps it
+constant with a pedwarn "variably modified 'x' at file scope" (c-decl.cc:7385-7398), an error under `-pedantic-errors`
+(gcc.dg/vla-18.c), a warning otherwise (gcc.dg/pr25682.c). The checker folds what gcc folds of these forms: a member
+(`->`, `.`, at a constant offset) or an element (a constant index) of a pointer constant `(T *) K`, its address, that
+address cast to an integer type, and two such addresses' difference, with the arithmetic over the folded integer after
+it. Such a size is constant, with the pedwarn at file scope when the size is the cast or the difference itself (the
+pedwarn is not carried through arithmetic on it). A floating constant's cast (`(int)(3.0 + 0.5)`) was already folded,
+with no pedwarn. What gcc also folds and the checker does not: the difference of two addresses of one named object (`&a[3]
+- &a[1]`, `(char *) &s.b - (char *) &s`) and comparisons of addresses. Such a size is a VLA to the checker, refused at
+file scope, where gcc only pedwarns. In a block, gcc takes a folded size that is no integer constant expression for a
+variable one (c-decl.cc:7399-7400, 7463-7465), so by this reading of c-decl.cc gcc refuses a block-scope `static` of
+such a size. The checker takes it as constant and accepts it (owed to a gcc run).
+
+A block-scope `static` pointer to a VLA, an automatic VLA and a parameter's VLA stay as they were. Before, the checker
+let these declarations through: the builder refused a static VLA ("size of an incomplete type"), and a pointer, a typedef
+or a member at file scope ran. test/c/judge/static-vla.c holds the refusals and the cases that stay accepted,
+static-vla-pedantic.c the folded sizes under `-pedantic-errors`, and static-vla-ok-run.c runs what the constraint
+allows. c.judge-test pins every line's messages. Three choices, built as recommended, **not ruled**:
+
+> **Q838-D1. A block-scope static's test.** (a) Its size is not constant (gcc's DECL_SIZE: a structure with a VLA member
+> too); built. (b) Its type is a VLA (the constraint's words, a GNU structure of variable size let through).
+> **Recommendation: (a)**: it is gcc's, and the builder could not lay such a static out anyway.
+
+> **Q838-D2. Beyond objects.** (a) A file-scope `typedef`, a file-scope structure's member and a function's return type
+> of variably modified type refused too, as gcc refuses them; built. (b) Objects alone (the item's words).
+> **Recommendation: (a)**: the same grokdeclarator test in gcc, one diagnostic family.
+
+> **Q838-D3. A size gcc folds from an address constant.** (a) Folded as gcc folds it, constant, gcc's pedwarn at file
+> scope; built. (b) A VLA as before, with a pedwarn instead of the error where the size reads no object (the review's
+> second option). **Recommendation: (a)**: the size and every `sizeof` after it are gcc's values, and a `static` of it
+> runs; (b) would keep such a structure or typedef variable in size. The block-scope difference above is (a)'s.
+
 ### 6.3 `c/declare`: functions
 
 ```
@@ -645,6 +701,40 @@ designator = :member | index-expr | [lo hi]
 Elements keep source order; brace elision is written as the source elides (the checker fills the
 aggregate as 6.7.11 says). `(c/embed ...)` may stand among the elements (§9.3), and directives (§9.2: an `#include`
 inside a table, the `#define` and `#undef` around it, CS329 (a)).
+
+**After a designator** (queue 826, after-tag 40; `test/c/run/desig-continue.c`). The elements after `(at D1 ... Dn) v` go on
+with the next subobject after the one the path names, at the path's innermost level (C11 6.7.9p17), as gcc's `set_designator`
+pushes an implicit level for each component but the last (c-typeck.cc): `{ [0].x = 1, 5 }` gives `[0].y` 5, `{ .a.b = 1, 2 }`
+gives `.a.c` 2, `{ [1][2] = 3, 4 }` gives `[1][3]` 4, and past the subobject's end they go on in the enclosing ones (`{
+[0].z = 1, 2 }` gives `[1].x` 2). A designator's value for an aggregate starts its brace elision (6.7.9p20: `{ [2] = 10, 11,
+12 }` of `struct { int B; short C[2]; }` fills element 2). The next designator starts again at the braces' level (gcc pops the
+implicit levels). The builder (`fill-list`'s `:path`) and the checker's count of an incomplete array's elements (`init-count`)
+walk the same way; AOT takes the builder's stores. Before, ci went on at the braces' level (`[1].x` 5), so gcc.dg/c99-init-1.c
+aborted. Two choices, ruled (the user, 2026-12-19: (a) both, D2 as restated with F2's converse and F3's union exception):
+
+> **Q826-D1. A GNU range followed by a path and more elements** (`{ [0 ... 2].x = 7, 8 }`). (a) The value goes to each element
+> of the range and the elements after go on in the range's last (8 is `[2].y`), as gcc's `process_init_element` keeps the
+> levels of the range's last index; built. (b) They go on after the range at the braces' level (8 is `[3].x`), ci's before.
+> **Recommendation: (a)**, gcc's (C has no ranges).
+
+> **Q826-D2. A designated value reaching an element already written by brace elision** (`{ { 1, { 2, 3 } }, [0] = 9 }`). (a)
+> It writes only the subobjects it reaches, the element's other earlier values kept (`{ 9, { 2, 3 } }`): 6.7.9p19 overrides
+> "the same subobject", and gcc's `push_init_level` takes the subobject's earlier value for an implicit level
+> (`find_init_member`); built, and a string's braces write the whole array, its rest zeroed (`[0].I = { "a" }` over `"foo"`,
+> c99-init-1's `n`). Two limits, both gcc's and built (queue 826's review, F2 and F3): **explicit braces take no earlier value**
+> (gcc calls `find_init_member` for an implicit level only): `{ [0].y = 9, [0] = { 1 } }` gives `{ 1, 0, 0 }`, the braced
+> value's subobject zeroed first; and **a union keeps an earlier value only for the same member** (`find_init_member`'s union
+> case): `{ [0].c = 5, [0].s.b = 7 }` of `union { struct { int a, b; } s; int c; }` gives `s.a` 0, the union zeroed when a
+> path or an element chooses another member than the initializer's last write of it (`{ [0].s.a = 1, [0].s.b = 7 }` keeps
+> `s.a`). (b) The whole element replaced (`{ 9, { 0, 0 } }`), ci's before. **Recommendation: (a)**.
+
+The checker's count of an unsized array's elements (`init-count`) reads a value that is not braced by its form, unchecked: a
+string, an expression of struct or union type (a name, a call, a member, a subscript, a compound literal or cast of a named
+type) writes the outermost subobject it can whole (6.7.9p13, p14), a scalar one; a value whose type the form does not tell
+counts the outermost aggregate beginning there, high and never low (queue 826's review, F1). The builder refuses an element
+past that count by name, "initializer element past the counted size", and never writes it; one walker for both is
+after-tag 49. Still counted high (F4): a union counts as one scalar, so `union { struct { int a, b; } s; int c; } c[] = {
+[0].s.a = 1, 2, 3 }` gets 3 elements where gcc gives 2.
 
 ## 7. Code
 
@@ -811,6 +901,26 @@ A compound literal is an lvalue with storage (6.5.3.6), not a constant: `lit` (�
 - A label's scope is the function (6.2.1); GNU's `__label__` narrows it to a block.
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
+- **A longjmp resumes at its setjmp's statement** (the node program's `sj`, entered again by its code), never at the
+  function's start. Decided (queue 814, review 805's P1; carried as recommended, a non-author's review to follow): a
+  declaration whose initializer calls setjmp (`int r = setjmp(b);`, signal-sync.c's `sigsetjmp`; outside 7.13.1.1's
+  contexts, but gcc and the corpora accept it) is such a statement itself, each declarator of its own, so the block's
+  earlier declarations are not run again and their objects keep their values (C11 7.13.2.1: the values at the longjmp for
+  the volatile ones; a non-volatile one changed after setjmp is indeterminate). Until then such a declaration had no `sj`
+  of its own and the whole body ran again from its start, every initializer before it with it (p/sj3.c's `a` looped
+  forever). One change in the builder (arbace.c.build's local-decl) serves ci, cf2g's compiled programs and the core's
+  evaluator, which all run the node program; test/c/run/setjmp-decl.c is the control. Every declarator whose initializer
+  calls setjmp is wrapped, the first, the only and the last of a block alike (the builder tests the initializer's
+  presence, `(seq more)`, and the call). The `sj` statement runs again whole on a longjmp: a setjmp outside 7.13.1.1's
+  contexts (`int r = (side++, setjmp(b));`, `x = f() + setjmp(b);`) has the rest of its statement's expression evaluated
+  again (side++ twice), where gcc resumes at the call; that call is undefined (7.13.1.1p5), so this is the model's rule,
+  not a divergence classed.
+- **A setjmp inside a statement expression** (queue 814, review 814's M2) is no `sj` of its own: ci's SjStmt and the
+  evaluator find a longjmp's code among statements, never inside an expression, so the statement enclosing the
+  statement expression (a declaration or an expression statement, whose expressions call setjmp) is the setjmp statement,
+  run again whole (the builder's `*in-sx*`; a nested function defined there builds its own statements). Until then a
+  declaration in it was wrapped (since queue 814's item 11: ci and the evaluator fell off the body's end, "0" where AOT gave
+  32), and so was an expression statement in it (before 814 too). test/c/run/setjmp-sx.c is the control.
 
 ### 7.9 Builtins and GNU expression forms
 
@@ -919,6 +1029,24 @@ line (the value is 0 of type T); the printer writes the spelling back.
   80 characters (Go forms' rule). For `long double` "its type" is the reference's (x87, a 64-bit
   significand), so the `:lines` print gives gcc the constant it read; a consumer rounds the value once
   to `double`, which is `long double` in Arbace (§12.5, CS35).
+- **A wide type's constant expressions fold in its own format** (decided, queue 814, review 805's P3; carried as
+  recommended, a non-author's review to follow). `+`, `-`, `*` and `/` whose evaluation type is `long double` or
+  `_Float64x` (x87's extended format on x86-64: a 64-bit significand, exponents to ±16383) or `_Float128` (binary128), on
+  operands that have exact values (a constant, a cast of one, a double or an integer converted, an earlier such result),
+  fold to the exact result rounded once to that format, to nearest even at the smallest exponent too (subnormals), as gcc
+  15.2 folds them (gcc/real.cc: the operation on a 160-bit significand with a sticky bit, then rounded to the mode's
+  format; read at the tarball's pin) and as the program computes them at run time; the result
+  keeps its exact value (the checker's `:ld`), which the builder emits. So `2.0L/3.0L` has the significand
+  0xaaaaaaaaaaaaaaab (the double's 0xaaaaaaaaaaaaa800) and `1.0L + 0x1p-63L` is 1 + 2^-63 (the double's 1); the control
+  test/c/run/ldfold-q80.c compares each folded constant, in a function and in a static initializer, with the same
+  operation at run time. Until then such a constant was folded in double and rounded to the wide format after. An operand
+  with no exact value, a division by zero, a zero result (its sign the double's) and a result past the format's range keep
+  the double's folding (an infinity or a NaN there is the same). A constant conditional, `c ? a : b` and GNU's `a ?: b`,
+  keeps its chosen arm's exact value, converted to the result's type as a cast converts it (review 814's M3: until then
+  only the double, so `1 ? 2.0L/3.0L : 0.0L` was 0xaaaaaaaaaaaaa800 and `1 ? 0.1L : 0.2L` 0xccccccccccccd000). The rounding is to nearest whatever `<fenv.h>`'s mode, as
+  gcc's folding without `-frounding-math`. This is x86-64's rule on every host; an arm64 C target, whose `long double` is
+  binary128, would need the checker's `wide-formats` entry for it made binary128's (113 bits, as `_Float128`'s); none is
+  made.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
   `__builtin_nanf("")` with their macro recorded (§9.4).
@@ -1257,7 +1385,12 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   unit); `T : 0` ends the unit; an unnamed bit-field does not affect the struct's alignment; plain `int`
   bit-fields are signed. Measured: `struct { char a; int b : 3; char c; }` has size 4, `c` at 2.
 - A **flexible array member** adds no size beyond the alignment it imposes.
-- **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values:
+- **Enumerated types**: with a fixed underlying type, that type; else gcc's choice from the values (values needing 65 to 128
+  bits: `unsigned __int128`, or `__int128` when one is negative, gcc 15.2's c-decl.cc finish_enum 10175-10205 with
+  c-common.cc's c_common_type_for_size; queue 826, after-tag 42, `test/c/run/enum-wide.c`: `enum { A = -1, B =
+  0x8000000000000000 }`, `long` in ci before, is `__int128`; an implicit value past a 64-bit predecessor's type is computed
+  in `__int128` or `unsigned __int128` of the predecessor's signedness, as build_enumerator does (10506-10530; refused
+  before); up to 64 bits):
   `unsigned int` when none is negative and all fit, `int` when some is negative and all fit, else
   `unsigned long` or `long` (measured: `enum { A0, A1 }` is `unsigned`, its constants `int`;
   `enum { X = 1, Y = 0x100000000 }` is `unsigned long`, C23's constants of the enumerated type).
@@ -1335,8 +1468,86 @@ undefined behaviour is a class `ub` (by design).
 | `abort()`, an `assert` failure | `SIGABRT`: status 134 (musl's `abort`) | status 134 |
 | stack exhaustion | `SIGSEGV` at 8 MiB | |
 | floating division by zero, overflow, invalid | IEEE results (Annex F: not undefined) | |
-| a floating value out of a signed integer type's range converted to it | the "integer indefinite" value (`INT_MIN` for `int`, `LONG_MIN` for `long`), as `cvttsd2si` | `(int)1e20` is `INT_MIN` |
-| the same to an unsigned type | as gcc's `-O0` sequence gives (`(unsigned)1e20` and `(unsigned long)1e20` are 0; clang 23 gives `9223372036854775808` for the latter): the classes take what the corpora show | |
+| a floating value out of a signed integer type's range converted to it | the "integer indefinite" value of the conversion's width (`INT_MIN` for `int`, `LONG_MIN` for `long`; `SHRT_MIN` for a `long double` to `short`), as `cvttsd2si` and `fistp`: the table below | `(int)1e20` is `INT_MIN` |
+| the same to an unsigned type | as gcc's `-O0` sequence gives (`(unsigned)1e20` and `(unsigned long)1e20` are 0; clang 23 gives `9223372036854775808` for the latter): the table below | |
+
+**Floating to integer conversions** (decided, queue 814, review 805's P2; carried as recommended, a non-author's review to
+follow). Every source type (float, double, long double) to every integer type follows one table, x86-64's as gcc 15.2's `-O0`
+code makes it: gcc/optabs.cc's `expand_fix` over i386.md's patterns (read at gcc-15.2.0.tar.xz's pin, test/c/corpora.edn's
+`:gcc-15.2.0`) takes, for a target type, the narrowest signed conversion the source's unit has at least the target's width
+(for an unsigned target, wider than it), the target's value its low bits; an unsigned 64-bit target takes the two-step
+sequence `x >= 2^63 ? conv(x - 2^63) ^ 2^63 : conv(x)` (an unordered compare, a NaN, takes the second). SSE (float, double)
+has `cvttss2si`/`cvttsd2si` to 32 and 64 bits, x87 (long double) `fistp` to 16, 32 and 64. A NaN, an infinity or a value
+whose truncation is out of the conversion's range gives its integer indefinite value, -2^(w-1) (Intel's SDM). Its one place
+is ci's `fixWidth` (go/arbace/ci/expr.ae), read by ci's `f2i` (float, double) and `X87Fix` (long double, over crt's `Fist`
+and `FistU64`), which cf2g's programs, the core's evaluator (the flat table's `w2i`) and cgo's Go call:
+
+| target | float, double (SSE) | long double (x87) |
+|---|---|---|
+| `long long`, `long` | 64 | 64 |
+| `unsigned long long`, `unsigned long` | the two-step sequence | the two-step sequence |
+| `int` | 32 | 32 |
+| `unsigned` | 64, its low 32 bits | 64, its low 32 bits |
+| `short` | 32, its low 16 bits | 16 |
+| `unsigned short` | 32, its low 16 bits | 32, its low 16 bits |
+| `signed char`, `unsigned char` | 32, its low 8 bits | 16, its low 8 bits |
+| `_Bool` | `x != 0` | `x != 0` |
+
+So `(short)40000.0L` is -32768 where `(short)40000.0` is -25536, `(long long)-9223372036854775809.0L` and `(long long)1e4000L`
+are `LONG_MIN`, `(int)9223372036854774784.0L` is `INT_MIN`. Until then a long double's conversion was crt's `Uint64` (the
+truncated value modulo 2^64, a NaN or an infinity 0), where float and double were x86's already (test/c/run/nan-to-unsigned.c,
+gcc's run recorded). The oracle tier's C records (test/c/ref-gcc15.edn: gcc's runs, their status, output digest and
+first line) hold no run of a program made to show a long double's conversion out of range, so the long double column is
+read from gcc's source, not its output; its run is owed to the oracle tier (test/c/run/ftoi-x86.c under gcc 15.2 -O0).
+`_Float128` and the decimal types keep crt's `Uint64` (gcc calls libgcc's `__fixtf*` and `__bid_fix*` for them, not
+modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
+emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 column, from the value's exponent and
+significand), amd64's wide class its step (CR12-A13). This is x86-64's rule on every host; an arm64 C target would need its
+own column (A64's `fcvtzs`/`fcvtzu` saturate, a NaN 0; long double there is binary128, libgcc's `__fixtfdi`); none is made.
+
+**A constant's conversion** (decided, queue 814, review 814's H1; carried as recommended, a non-author's review to follow)
+follows gcc 15.2's folding by context, read from its source at the pin. gcc's `fold_convert_const_int_from_real`
+(gcc/fold-const.cc:2201-2276) truncates a floating constant and gives the value when the type holds it; else (a NaN, an
+infinity, a value out of range) it saturates (the bound, a NaN 0) when trapping math is off, and folds nothing when it is
+on (2274-2276, -ftrapping-math the default). The checker's `fix-val` (arbace/c/check.ae) is that rule:
+
+| context | gcc 15.2 | Arbace |
+|---|---|---|
+| an initializer of static storage, explicit cast or implicit conversion | folded with trapping math off (c-typeck.cc:8899-8901 and 9304, c-fold.cc:502-504, fold-const.cc:14085-14095's START_FOLD_INIT): saturated, `(int)1e10` 2147483647, `(unsigned long long)1e20` 18446744073709551615, a NaN 0; a bit-field's to its width (its narrow type, c-decl.cc:9727-9736, c-typeck.cc:12056 and 12167: `int a:3` from 1e10 is 3) | the same: the checker under `*static-init*`, the builder's `static-fix` for an implicit conversion (`static int s = 1e10;`) of a double, q80 or q128 constant (the decimal types' not decoded: they convert as the table above), a bit-field's to its width |
+| a constexpr object's initializer | refused: "'constexpr' integer initializer is not an integer constant expression", judged before the fold (c-typeck.cc:8891-8893, check_constexpr_init 9172-9173) | the checker's same error (814's second review, M1: until then saturated as a static initializer's) |
+| an automatic object's initializer, any other expression | not folded: the conversion runs, the table above (`(int)1e10` -2147483648) | the same: no value, the conversion's node |
+| an enumerator's value | refused: "enumerator value for 'E' is not an integer constant" (c-decl.cc:10373-10386) | the checker's same error |
+| a case label | refused: "case label does not reduce to an integer constant" (c-typeck.cc:13043, c-common.cc:2319-2330) | the checker's same error |
+| a block's array size | not an integer constant: a variable-length array, its size converted at run time (c-decl.cc:7361, 7409-7416) | the same |
+| an enumerator, an array size or a case label inside a static initializer (`static int s = sizeof(enum { Q = (int)1e10 });`) | folded with in_init false, as anywhere | the same: `*static-init*` bound false there (814's second review, L1) |
+| a file-scope array's size | refused: "variably modified 'a' at file scope" (c-decl.cc:7404-7408) | refused by the builder ("size of an incomplete type"): the checker has no file-scope variably modified error |
+
+A value in range is folded in every context, a wide one from its exact value (`(long long)9223372036854775807.0L`). A product
+by an integer 0 is 0 whatever the other operand (gcc/match.pd:303-304 folds `x * 0` for an x with no side effects in GENERIC):
+`enum { E = (int)1e10 * 0 }` and `case (int)1e10 * 0:` are the constant 0, gcc's -Wpedantic pedwarn apart (814's second review,
+L3; read from gcc's source, its -fsyntax-only owed to the oracle tier). Until then
+the checker folded every such constant modulo 2^w (`(int)1e10` 1410065408 everywhere), which neither gcc's fold nor its run
+gives. The controls: test/c/run/ftoi-static.c, ftoi-auto.c and ftoi-vla.c (their own verdicts, gcc's values from its source),
+and test/c/refused/ftoi-enum.c, ftoi-case.c, ftoi-constexpr.c and ftoi-file-array.c (gcc's refusals as dg-error directives, judged by bin/ci dg
+as test/c/corpora.edn's :ci-refused, in test/c/essential-dg.txt; ftoi-file-array.c's refusal the builder's, test/c/dg-wording.edn's
+:builder-refusals; test/c/refused/README); gcc's runs and -fsyntax-only of all seven are owed to the oracle tier. Other integer
+constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
+nil there, which its own rules take.
+
+**A bit-field** converts at run time through its declared type's column, a known difference (review 814's L1): gcc gives a bit-field
+the narrow type of its width (gcc/c/c-decl.cc:9734-9736), so `expand_fix` picks the mode of that width. `unsigned u:12`
+(HImode) from 3e9L is x87's `fistp` to 32 bits, the indefinite value's low 12 bits 0, and from the double 3e9
+`fixuns_truncdfhi2`, a 32-bit conversion, 0; `int s:5` (QImode) from 40001.0L is `fistp` to 16 bits, 0x8000, its low 5
+bits 0. Arbace gives 3584, 3584 and 1 (the declared types' columns: unsigned 64 bits, int 32), only for values out of the
+narrow mode's range (review 814's p/b1.c).
+
+**`__int128` and `unsigned __int128` targets** are not modelled after gcc (review 814's L3): gcc calls libgcc's
+`__fixdfti`, `__fixunsdfti`, `__fixsfti`, `__fixxfti` and their kin, which x86-64 builds from gcc/libgcc/libgcc2.c's
+`__fixunsdfDI` and `__fixdfdi` (2135-2163: the high and low 64-bit halves each converted to `unsigned long` by the
+two-step sequence, a negative value through the magnitude), so an out-of-range value has no single rule there (by the
+source, `(__int128)1e40` would be 0 and a NaN 0x8000000000000000 in both halves; owed to the oracle tier). Arbace converts
+through crt's `f2w`, which saturates (`(__int128)1e40` 2^127-1, -1e40 -2^127, a NaN 2^127-1, `(unsigned __int128)-1.0` 0,
+1e40 2^128-1); a value in range is the same in both.
 
 ### 13.2 Undefined behaviour ci does not define
 

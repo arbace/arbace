@@ -6841,3 +6841,140 @@ reads about twice as fast); KDS21 header units or a parse cache across units (ea
 lever for K2's budget, CS30 (a)); KDS22 ci's checker over the kernel's units (K1 read and printed, did not check); KDS23 stage 0's
 stack for deep nesting (torture-compile's limits-* overflow the compiled parse too); KDS24 the boot-level mutant (a printed unit's
 constant changed must change the transcript), beside the object-level controls.
+
+## As built: queue 811, a static of no name named by its place (2026-12-18, branch `c-build-names-811-1218` from main `039f5cc05`)
+
+Review 783's L4 (CR6's review, on the core's branch): arbace.c.build named a static of no name of its own (a block-scope
+static, a temporary of a static initializer, a compound literal of static storage) `(str key)`, its key's identity,
+`"java.lang.Object@HEX"`: the static's fifth field, which the loader ignores but every printed node program carries. The text
+then depended on what the process had allocated before: one program built twice gave two node programs.
+
+### Measured first, on main's builder
+
+- **Which outputs carry them**: every node program the builder prints (`bin/ci nodes`, `bin/ci run`'s, the checks' programs,
+  the prebuilt runtime's fragments, `CI_PREBUILT=0`'s direct build), so whatever reads one: cirun and CInterp (they ignore the
+  name), cf2g's AOT (it keeps the program's data as node text), C++'s and Rust's runs through the same builder, bin/pyi-clib's
+  and jsi's ccomp's libraries (which replace each by `"anon"` before committing, for this reason), and the core's units on the
+  CR6 branch (783's 630 unit rows: M1's 48 C programs hold 630 such names, every one of the 48 at least one: musl's
+  `a_ctz_32`'s `debruijn32`, `exit`'s lock, `__simple_malloc`'s state). No key hashes a node program's text: cirun keeps no
+  program key, and the runtime's, the AOT library's and the generated libraries' keys hash sources.
+- **Committed**: `test/c/cinterp/{exit3,hello,fault}.nodes` (30 identity names; cinterp-check's fixtures, run, not compared with
+  a build) and the 8 generated libraries' `nodes.ae` (`go/arbace/clib/*/nodes.ae`, `go/arbace/js/bun/brotli/nodes.ae`: 841
+  `"anon"`s, normalized). No gate key or other record holds one (`git grep 'java\.lang\.Object@'`: besides these, two Java
+  oracle records whose test output prints an object, and jrt's own test of Object's toString).
+- **Two processes**: one program built by `arbace.c.run nodes` twice, the second process after `(vec (repeatedly 4099 #(Object.)))`:
+  the 809 sample `c-statics` (no musl) differs in its one block-scope static; `test/c/cinterp/hello.c` with musl (the fragments
+  built in each process, `CI_RUNTIME_NO_DISK=1`) in all 16 of its names; this branch's `test/c/judge/static-names.c` in all 13.
+
+### Built
+
+- `arbace/c/build.ae`: `place-name` names a static of no name of its own by its **owner**, the definition being built (a new
+  dynamic `*owner*`: the function, a nested function by its own name `OUTER$NAME$N`, the object whose initializer is built;
+  `"?"` outside any, per program or fragment), and its kind:
+  - a block-scope static `NAME`: `OWNER.NAME`, the K-th of that name in its owner from the second `OWNER.NAME.K`
+    (`shadows.n`, `shadows.n.2`), gcc's own shape for a static local (`n.0`) with the owner for the counter;
+  - a compound literal of static storage: `OWNER.__compound_literal.K` (gcc's name, its counter per owner);
+  - a temporary of a static initializer: `OWNER.__temp.K`;
+  - K from 1, in the order the builder meets them (the source's order within the owner), counted when the static is new.
+  `static-idx` takes the name as a thunk, called once; the keys stay identities (each static still its own object).
+- `arbace/c/runtime.ae`: ci's link check (`CI_LINK_CHECK=1`: the program linked from fragments against the direct build) compares
+  byte for byte, the names too: its `normalize` (identity names made equal) removed. A fragment's names are the direct build's,
+  as the owner and its counts are one definition's in both.
+- `test/c/judge/static-names.c` and `c.judge-test`'s `static-names-by-place`: every kind (two file-scope compound literals, the
+  temporaries of two static initializers, a static local, three of one name in one function, a nested function's, a static
+  compound literal in a function), built without musl in two processes, the second after other allocations: the same node
+  program, no identity in it, the places' names.
+
+**The control, before and after**: on main's builder (`039f5cc05`'s build.ae in place), `static-names-by-place` fails 3 of its
+5 assertions (the two programs differ, identities in them, none of the places' names); here 5 of 5 pass (7 s). Beyond it, by
+hand (scratch): hello and static-names.c with musl, fragments built in each process and the link check on, identical;
+M1's 48 programs (809's list: benchmarksgame, ci-run, compcert, cxgo, gcc's run groups, tcc's tests; musl linked from
+fragments cached once) built twice, the first process with the link check: 48 of 48 the same in both processes and through the
+link check, no identity left, their 630 names now places', and each program, its names taken out, the same as M1's build on
+the core's branch (620 s).
+
+### What moves (none re-recorded here)
+
+- The node programs of every C program with such a static (the names only: the commands, indices and sizes are the same,
+  `diff` with the names taken out empty for static-names.c and hello);
+- every key that hashes `arbace/c/build.ae` (as any change to it): the prebuilt runtime's and the AOT library's caches, the
+  generated libraries' keys (bin/pyi-clib's 7, jsi's ccomp's brotli), the gate's C steps;
+- on regeneration: `go/arbace/clib/*/nodes.ae` and `go/arbace/js/bun/brotli/nodes.ae` (their `"anon"`s become places' names;
+  the scripts' normalization then finds nothing and can go), `test/c/cinterp/*.nodes` (`bin/ci cinterp-check --regen`);
+- on the core's branch (after 809 and this merge): `test/core/kernel/c-statics.nodes` and `c-statics-rev.nodes` (their
+  block-scope static `bump.count`), `c-sample-units.core` if c-sample has one, and the 630 unit rows' names and keys of M1's
+  programs.
+
+### Proposed (DECISIONs for the user)
+
+- **CS330 The place's form.** (a) **Per owner (function or object), a name and an ordinal of its kind** (built): an edit in
+  another function or object moves no name; an edit adding a static or literal before another in one function renumbers that
+  function's later ones only. (b) A per-file (per translation unit) ordinal: shorter, but any static or literal added earlier in
+  the file renumbers every later one. (c) The source position (line and column): stable across functions but moved by any edit
+  above it, and a macro's expansion gives several one position. (d) A hash of the static's initializer: stable under edits
+  elsewhere, but two equal literals collide and need an ordinal anyway. *Recommended: (a).*
+- **CS331 The link check compares the names.** (a) **Byte for byte** (built: the fragments and the direct build now name alike);
+  (b) keep the normalization. *Recommended: (a).*
+- **CS332 The generated libraries' normalization.** (a) Removed at their next regeneration (the regexes match nothing now);
+  (b) kept as a guard. *Recommended: (a)*, by the main host with the regeneration, not here (it moves bin/pyi-clib's and ccomp's
+  keys a second time).
+
+**For the main host**: `bin/ci judge-test` (the new test with the rest; about 3 minutes); C's essential and full checks as the
+gate plans them (`bin/gate --plan`); the generated libraries regenerated (bin/pyi-clib build for the 7, jsi's ccomp for brotli,
+then their checks); `bin/ci cinterp-check --regen` when convenient; on the core's branch, after both merge, c-statics' two node
+programs and the CR6 measurements again.
+
+## As built: queue 871's rules in C's round-trip judges (the VM, 2026-12-21; branch `judges-871-1220` from main `3bf08310f`)
+
+Queue 871's step 5 (after-tag items 212 to 215) holds every crop's round-trip judge to three rules. In C:
+
+- **Rule 1** (two empty or missing sides never compare equal): C's levels 1 and 2 compare in-process (the source read, printed
+  and read again by one process, `rtcheck/check-file`): no side another step wrote, so nothing changes. An empty source is an
+  empty translation unit and its round trip is judged as any other. Levels 3 and 4 compare gcc's objects and runs only when gcc
+  exited 0 on both sides.
+- **Rule 2** (a job that dies without its line fails the count):
+  - C23's judges (`arbace.repr.c.c23check/judge`, `test/c/c23records.ae`) plan the corpus's files, `test/c/c23/*.c`. A planned
+    file with no row in forms.tsv answers `0 no line` and fails. Before, a round trip that died before writing forms.tsv judged
+    0 files and passed.
+  - The corpora's levels 3 and 4 (the oracle tier's xargs jobs) hold their rows to gcc3.list. A planned file without its row is
+    `no-line`, a failing level no class accounts for.
+  - The fix round (the review's F7): the driver writes `run.tsv` only when level 4 runs (a `:run` corpus, not `--no-run`), so
+    an empty one is every run job dead (each file compiled on both sides `no-line`), and no `run.tsv` is level 4 not run.
+    Before, an empty `run.tsv` read as level 4 not run.
+- **Rule 3** (a known row names the status it expects):
+  - An expected C23 failure's reason names its judge, the leading number of its reason (`"1: musl ..."`). The file is expected
+    only at that judge, and any other fails.
+  - A known file of the corpora's round trip is known only when every level it fails is one its class accounts for: since
+    871's round 3 (decision (e)) the class's `:levels` in test/repr/c/roundtrip-known.edn, each class `{:levels [...] :what
+    TEXT}` (`rtcheck/class-levels` reads them; a table in rtcheck before). A class of no `:levels`, or one in the form
+    before (its text alone), accounts for none; `--record` keeps the `:levels` it does not write; bin/reap's C reader takes
+    a class's `:what` as its text.
+  - No record changes form.
+
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/c.bash` runs as the gate step `c-rt-judges` (test/gate/steps.edn, beside c-c2j; C has no fragment), when the crop's
+paths change. Here: (e) is built above (871-C3); 871-C1 to C4 below are the crop's part of (a)-(f).
+
+**Ruled by the user (2026-12-21, "accept with the additions"; built as recommended, with the additions):**
+- **871-C1:** C23's plan is the directory's `*.c` (corpus c23's `:select`), not forms.tsv's rows.
+- **871-C2:** an expected failure's judge is its reason's leading number.
+- **871-C3:** the classes' levels, each class's `:levels` in the known file (in `rtcheck/class-levels` until 871's round 3):
+  - `:objects`, `:objects-layout`, `:objects-macro-body`: level 3;
+  - `:run-address`: level 4;
+  - `:eval-limits` and `:converter-gap`: the read, the acceptance and levels 1-2;
+  - `:assembler`, `:cc-grammar`, `:self-include`, `:split-declaration`: the read and the acceptance;
+  - `:print-grammar`: levels 1 and 3;
+  - `:macro-context` and `:reexpansion`: levels 1 to 4.
+
+  Only `:eval-limits` (6 entries) and `:objects-layout` (2) are used today. Both results rows recorded `:known` (shell.c,
+  sqlite3.c: l3 differ) fit.
+- **871-C4:** a missing level-3 or level-4 row fails as `no-line`.
+
+The planted cases are in `test/judges/c.bash`. arbace/repr/c/ and bin/lib/repr-c/ are embedded (gate_key), so main's next build
+rekeys.

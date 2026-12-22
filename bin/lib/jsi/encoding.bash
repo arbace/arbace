@@ -99,7 +99,7 @@ enc_main() {
   case $verb in
     gen) "$tool" "$d" "$(enc_commit)" "$enc_out" && echo "jsi encoding gen: $enc_out ($(wc -c < "$enc_out") bytes)" ;;
     check)
-      rm -rf "$work"; mkdir -p "$work"
+      jsi_work_clear "$work" || return 2; mkdir -p "$work"
       "$tool" "$d" "$(enc_commit)" "$work/encoding-indexes.txt" || exit 1
       if cmp -s "$work/encoding-indexes.txt" "$enc_out"; then echo "jsi encoding check: $enc_out is the generation, byte for byte"
       else echo "jsi encoding check: $enc_out differs from the generation ($work/encoding-indexes.txt)"; status=1; fi

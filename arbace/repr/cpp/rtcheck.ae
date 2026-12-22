@@ -5,6 +5,8 @@
   (WORK/forms2/NAME.ae), level 1's other side. The levels are judged by the driver (cmp of the .ae texts, of the
   normalized dumps, of the objects)."
   (:require [arbace.repr.cpp :as rc]
+            [arbace.repr.cpp.host :as host]
+            [arbace.repr.cpp.stack :as stk]
             [arbace.string :as str])
   (:import [java.util.concurrent Executors Callable Future]))
 
@@ -33,6 +35,16 @@
 (def ^:dynamic *native*
   "CPR1 (doc/cpp/PRINT-DESIGN-REVIEW.md): true while a file the oracle rejects is read, natively whatever the reader."
   false)
+
+(defn- self-embed-args
+  "Queue 876: --embed-dir=ROOT for a file `src` that embeds itself (#embed __FILE__): its name is relative to ROOT, where its resource is
+  then found; GCC's harness gives an absolute name, which would put this checkout's place in __FILE__ and so in the forms. Not for a file
+  with #embed <...> and no --embed-dir of its own, for which having none is an error of its own (libcpp's)."
+  [^String src ^String root args]
+  (let [t (if (.exists (java.io.File. src)) (slurp src :encoding "ISO-8859-1") "")] ; a refused file has no print
+    (when (and (re-find #"embed[ \t(]+__FILE__" t)
+               (or (some #(re-find #"^--?embed-dir" (str %)) args) (not (re-find #"embed[ \t(]+<" t))))
+      [(str "--embed-dir=" root)])))
 
 (defn- read-file
   "The file `src` (named `nm`) read from its dump, or natively with the options `args` (the native reader, or a file the oracle
@@ -100,7 +112,7 @@
                        (let [native (rej? nm)]
                          (.submit pool ^Callable (fn [] (binding [*native* native]
                                                           (one nil nm std (str dumps "/" nm ".edn") (str src-root "/" nm) forms-dir
-                                                               (when-not (= print-dir "-") print-dir) args)))))))
+                                                               (when-not (= print-dir "-") print-dir) (into args (self-embed-args (str src-root "/" nm) src-root args)))))))))
                    rows)
         ;; a file's read and print in at most REPR_CPP_FILE_SECONDS (default 300, the dumps' timeout): past it the file is a crash
         ;; (timeout), its thread abandoned (the run exits once written, -main's System/exit)
@@ -120,8 +132,26 @@
 (defn- bytes-of ^bytes [^String p]
   (let [f (java.io.File. p)] (when (.exists f) (java.nio.file.Files/readAllBytes (.toPath f)))))
 
-(defn- same? [^String a ^String b]
-  (let [x (bytes-of a) y (bytes-of b)] (boolean (and x y (java.util.Arrays/equals ^bytes x ^bytes y)))))
+(defn- same?
+  "Two files' bytes equal. A missing or empty side is no reading (a read, dump or compiler that died as it wrote it) and equal
+  to nothing, the other side's empty file included (queue 871, rule 1): a read's forms file holds at least the unit's in-ns
+  and cpp/file, an empty source's too; a dump or an object file is never empty."
+  [^String a ^String b]
+  (let [x (bytes-of a) y (bytes-of b)]
+    (boolean (and x y (pos? (alength ^bytes x)) (pos? (alength ^bytes y)) (java.util.Arrays/equals ^bytes x ^bytes y)))))
+
+(defn unit-forms?
+  "Whether the forms file P holds its unit's wrapper, the in-ns that opens it and its cpp/file form (rc/unit-text writes both
+  for every unit: an empty or comment-only source's too, checked 2026-12-21): a forms file with text and no unit is no
+  reading (queue 871's decision (c) with its addition, the user 2026-12-21: the \"no form\" guard, rule 1 in process)"
+  [^String p]
+  (let [b (bytes-of p)]
+    (boolean (when b (let [t (String. ^bytes b "UTF-8")] (and (re-find #"\A\s*\(in-ns\s" t) (re-find #"\(cpp/file[\s)]" t)))))))
+
+(defn- same-forms?
+  "Level 1's comparison: two forms files the same (same?), each holding its unit (unit-forms?)"
+  [^String a ^String b]
+  (and (unit-forms? a) (unit-forms? b) (same? a b)))
 
 (defn- status [^String p] (let [b (bytes-of p)] (when b (str/trim (String. ^bytes b "UTF-8")))))
 
@@ -224,7 +254,8 @@
   original's), level 4 (the subject's print's object against the reference's original's, each compiler), level 5 (the subject's :full
   print against the reference's source, byte for byte). A control that is the same at a level (the comparison passes what differs)
   prints `control passed:`; one that was compared at no level while its subject was in the run prints `control not judged:`; one
-  whose subject or reference the run does not have is left; each failing one counts. Prints `control ID fails as it must` and returns
+  whose subject or reference the run does not have is left, and so is a level one of whose sides is empty (no reading, queue
+  871's rule 1: the file's own row fails it), the control too when no other level has both sides; each failing one counts. Prints `control ID fails as it must` and returns
   the number of failing controls. NAMES: the run's names; QUAL: the name as the known file qualifies it."
   [^String work ^String controls-file names qual]
   (if-not (and (seq controls-file) (.exists (java.io.File. controls-file)))
@@ -249,23 +280,338 @@
             :else
             (let [obj (fn [side who nm] (str work "/obj/" side "/" who "/" nm ".o"))
                   st (fn [side who nm] (status (str work "/obj/" side "/" who "/" nm ".status")))
+                  ;; queue 871's rule 1 (the review's F9): a level one of whose sides is empty or missing is no reading, not a
+                  ;; difference: :empty, the level left (the file's own row fails it); else whether the two differ
+                  differ (fn [^String a ^String b]
+                           (let [x (bytes-of a) y (bytes-of b)]
+                             (if (and x y (pos? (alength ^bytes x)) (pos? (alength ^bytes y))) (not (same? a b)) :empty)))
                   l4 (fn [who] (when (and (= "0" (st "print" who s)) (= "0" (st "orig" who r)))
-                                 (not (same? (obj "print" who s) (obj "orig" who r)))))
+                                 (differ (obj "print" who s) (obj "orig" who r))))
                   l5 (when srcroot
                        (let [a (full-bytes (str work "/orig/" s ".edn") (str srcroot "/" s) s (nth (get rows s) 1) (nargs s))
                              b (bytes-of (str srcroot "/" r))]
                          (when (and a b) (not (java.util.Arrays/equals ^bytes a ^bytes b)))))
                   lv [[:l1 (when (and (.exists (java.io.File. (str work "/forms2/" s ".ae"))) (.exists (java.io.File. (str work "/forms/" r ".ae"))))
-                             (not (same? (str work "/forms2/" s ".ae") (str work "/forms/" r ".ae"))))]
+                             ;; decision (c)'s guard: a forms file with no unit is no reading, as an empty one
+                             (if (and (unit-forms? (str work "/forms2/" s ".ae")) (unit-forms? (str work "/forms/" r ".ae")))
+                               (differ (str work "/forms2/" s ".ae") (str work "/forms/" r ".ae"))
+                               :empty))]
                       [:l3 (when (and (= "0" (status (str work "/dump2/" s ".status"))) (= "0" (status (str work "/orig/" r ".norm.status"))))
-                             (not (same? (str work "/dump2/" s ".norm") (str work "/orig/" r ".norm"))))]
+                             (differ (str work "/dump2/" s ".norm") (str work "/orig/" r ".norm")))]
                       [:l4-gxx (l4 "gxx")] [:l4-clang (l4 "clang")] [:l5 l5]]
-                  judged (remove (comp nil? second) lv)
+                  empties (map first (filter #(= :empty (second %)) lv))
+                  judged (remove #(or (nil? (second %)) (= :empty (second %))) lv)
                   same (map first (filter (comp false? second) judged))]
-              (cond (empty? judged) (do (swap! bad inc) (println (str "control not judged: " id " (" subject " against " reference ": no level had both sides)")))
+              (cond (and (empty? judged) (seq empties))
+                    (println (str "control " id " left: " subject " against " reference ": an empty side at " (str/join " " (map name empties))
+                                  " (no reading; the file's own row fails it)"))
+                    (empty? judged) (do (swap! bad inc) (println (str "control not judged: " id " (" subject " against " reference ": no level had both sides)")))
                     (seq same) (do (swap! bad inc) (println (str "control passed: " id " (" subject " against " reference ") is the same at " (str/join " " (map name same)))))
                     :else (println (str "control " id " fails as it must (" (str/join " " (map (comp name first) judged)) " differ)")))))))
       @bad)))
+
+(defn gcc-words
+  "The words of GCC 15.2's fatal error for a preprocessor's stop MSG (native/pp-stop's, in cc's words), [KIND WORDS]: a header or an
+  embed's file not found. Another message is GCC's as it is, an error."
+  [^String msg]
+  (if-let [[_ f] (or (re-matches #"include file not found: [\"<](.*)[\">]" msg) (re-matches #"[\"<](.*)[\">]: No such file or directory" msg))]
+    ["fatal error" (str f ": No such file or directory")]
+    ["error" msg]))
+
+(defn expected-stop?
+  "Queue 878: whether the file at PATH, an error test refused because the preprocessor stopped (DETAIL, \"pp-stopped: FILE:LINE:COL:
+  MESSAGE\"), expects that very error there: each test judged by its own verdict (the user, 2026-11-07), as C's round trip judges a file
+  the reader rejects (arbace.repr.c.rtcheck/own-rejects?). Its directives as the dg check reads them (arbace.repr.cpp.dg: at the standard
+  STD, its selectors on the target): a dg-error of the error's line in the main file NM whose regexp finds the message (a leading column
+  held to the error's), or a dg-regexp that finds the whole diagnostic, its file, line, column and words, as GCC prints it. The message is
+  compared as it is and in GCC's words (gcc-words). Another place or other words, a test that expects no error: not expected."
+  [^String path ^String nm ^String std args ^String detail]
+  (boolean
+    (when-let [[_ file line col msg] (and path (.exists (java.io.File. path)) (re-matches #"(?s)pp-stopped: (.*?):(\d+):(\d+): (.*)" (str detail)))]
+      (let [dg (fn [x] @(requiring-resolve (symbol "arbace.repr.cpp.dg" x))) ; loaded for a stopped file alone
+            finds? @(requiring-resolve 'arbace.repr.c.rtcheck/dg-message-finds?)
+            text (slurp path :encoding "ISO-8859-1")
+            y (host/std-year (or (host/canonical-std std) std))
+            [kind words] (gcc-words msg)
+            res (when (= file nm) (get (:msgs ((dg "analyze") text y (vec args))) (Long/parseLong line)))
+            shown (str file ":" line ":" col ": " kind ": " words "\n")]
+        (or (some (fn [re] (some #(finds? re (str " " %) col) [msg words])) res) ; GCC's line has a space before the message, which "10: ..." names
+            (some (fn [{:keys [name words]}]
+                    (and (= name "regexp") (seq words)
+                         (let [{:keys [applies xfail]} ((dg "holds?") y (second words))] (and applies (not xfail)))
+                         (try (re-find (re-pattern ((dg "tcl-are->java") (first words))) shown) (catch IllegalArgumentException _ nil))))
+                  ((dg "directives") text)))))))
+
+(defn enum-header-test
+  "855's review, M1 and M2 (doc/cpp/SPEC.md §18.4): a class template's member enumeration defined outside it ([temp.mem.enum]) keeps
+  its template header, read as the round trip reads from files written under WORK/enum. A header the form cannot hold, with a template
+  template parameter, a requires-clause or a parameter no form is written for, is the whole declaration's text, the header with it, and
+  so is the text of an enumeration from a macro under a header outside it; the others are the form
+  (cpp/template [...] (enum ...)), the word `requires` in a comment or an attribute's string no requires-clause. Each print read
+  again gives the same forms. Prints a line a check (`enum-header: ... ok` or `enum-header FAIL ...`); returns the number failing."
+  [^String work]
+  (let [dir (str work "/enum")
+        _ (.mkdirs (java.io.File. dir))
+        pre (str "template <class T> struct A { enum E : T; };\ntemplate <template <class> class X> struct TT { enum E : int; };\n"
+                 "template <class T> concept C = true;\ntemplate <class T> requires C<T> struct R { enum E : int; };\n"
+                 "template <auto... Ns> struct VV { enum E : int; };\n#define CON C\n#define EN enum TT<X>::E\n")
+        rd (fn [^String text]
+             (spit-utf8 (str dir "/e.cpp") text)
+             (try (rc/read-cpp-native (str dir "/e.cpp") "e.cpp" "c++20" []) (catch Throwable t {:thrown (str t)})))
+        bad (atom 0)]
+    (doseq [[what head decl] [["a template template parameter" 'cpp/text "template <template <class> class X> enum TT<X>::E : int { e };"]
+                              ["a requires-clause" 'cpp/text "template <class T> requires C<T> enum R<T>::E : int { e };"]
+                              ["a requires-clause's fold" 'cpp/text "template <class T, class... Ts> requires (C<T> && ...) enum A<T>::E : int { e };"]
+                              ["a pack of auto parameters" 'cpp/text "template <auto... Ns> enum VV<Ns...>::E : int { e };"]
+                              ["a constraint from a macro" 'cpp/text "template <CON T> enum A<T>::E : T { e };"]
+                              ["the enumeration from a macro" 'cpp/text "template <template <class> class X> EN : int { e };"]
+                              ["a type parameter" 'cpp/template "template <class T> enum A<T>::E : T { e };"]
+                              ["a constrained parameter" 'cpp/template "template <C T> enum A<T>::E : T { e };"]
+                              ["the word in a comment" 'cpp/template "template <class T> /* requires C */ enum A<T>::E : T { e };"]
+                              ["the word in an attribute's string" 'cpp/template "template <class T> enum [[deprecated(\"requires C\")]] A<T>::E : T { e };"]]]
+      (let [r (rd (str pre decl "\n"))
+            f (last (:forms r))
+            back (when (:forms r) (rd (try (rc/print-cpp (:file-form r) (:forms r)) (catch Throwable t (str t)))))
+            ok (and (seq? f) (= head (first f)) (or (not= head 'cpp/text) (= decl (second f))) (= (:forms r) (:forms back)))]
+        (println (str "enum-header" (if ok ": " " FAIL ") what (if ok " ok" (str ": " (pr-str (or f (:thrown r))) " read again " (pr-str (last (:forms back)))))))
+        (when-not ok (swap! bad inc))))
+    @bad))
+
+(defn deep-shapes
+  "queue 855 (after-tag 170): [fast slow], the paths whose evaluated read overflowed the evaluator below the parse's nesting bound
+  (doc/cpp/SPEC.md §18.4), name -> (fn [k] a file's text k deep); slow: the ones whose evaluated parse is quadratic, test/cpp/
+  selftest/nest-deep.sh's at 1,990."
+  []
+  (let [rep (fn [^String s k] (let [b (StringBuilder.)] (dotimes [_ k] (.append b s)) (str b)))]
+    [{"namespaces" (fn [k] (str (rep "namespace n { " k) (rep "}" k) "\n"))
+      "linkage specifications" (fn [k] (str (rep "extern \"C\" { " k) (rep "} " k) "\n"))
+      "linkage specifications without braces" (fn [k] (str (rep "extern \"C\" " k) "int x;\n"))
+      "blocks" (fn [k] (str "void f() " (rep "{" k) (rep "}" k) "\n"))
+      "blocks with a declaration" (fn [k] (str "void f() " (rep "{ int a; " k) (rep "}" k) "\n"))
+      "try blocks" (fn [k] (str "void f() { " (rep "try { " k) (rep "} catch (...) { } " k) "}\n"))
+      ;; (a lambda is three levels, its tree a dozen nodes deep)
+      "lambdas, a third as many," (fn [k] (let [k (quot (long k) 3)] (str "auto x = " (rep "[] { return " k) "1" (rep "; }()" k) ";\n")))
+      "braced lists" (fn [k] (str "int x[1] = " (rep "{" k) "1" (rep "}" k) ";\n"))
+      "conditionals" (fn [k] (str "int c; int x = " (rep "c ? 1 : " k) "1;\n"))
+      "assignments" (fn [k] (str "void f() { int a; " (rep "a = " k) "1; }\n"))
+      "prefix operators" (fn [k] (str "int x = " (rep "- " k) "1;\n"))
+      "template template parameter lists" (fn [k] (str "template <" (rep "template <" k) "class" (rep "> class" k) "> struct X;\n"))}
+     ;; (855's review, L3: 1,990 classes took 20 to 29 minutes, each class's parse walking what is in it. 660 hold a class's own
+     ;; wrap, but only from below the red zone: 1,330 namespaces leave the thread about 6,700 evaluated calls deep. Inside 1,400 or
+     ;; more the namespaces have just taken a new thread, and 500 classes read on it with their own wrap taken out)
+     {"classes in namespaces" (fn [k] (let [o (- (long k) 660)] (str (rep "namespace n { " o) (rep "struct S { " 660) (rep "};" 660) (rep "}" o) "\n")))
+      ;; (two levels each since 855's review, M4: the declarator and its pointer)
+      "function-pointer parameter lists" (fn [k] (let [k (quot (long k) 2)] (str "void f(" (rep "void (*)(" k) (rep ")" k) ");\n")))
+      "template argument lists" (fn [k] (str "template <class T> struct A {};\n" (rep "A<" k) "int" (rep ">" k) " a;\n"))
+      "if-statements" (fn [k] (str "void f(int c) { " (rep "if (c) " k) "; }\n"))}]))
+
+(defn deepest-shapes
+  "855's review, M3 and M4: [[name units (fn [k] text)]], the shapes of pointers and array bounds, each ptr-operator and bound a
+  level of the parse's nesting bound to its outermost declarator's end (arbace.repr.cpp.parse/pieces), at the most units the
+  default bound, 2,000 levels, admits: read, converted, printed, written as .ae text and read back there, refused by name one
+  unit past it. The last two are M3's: a level of them is two nested lists of the form, which the writer (arbace.repr.c.layout,
+  under no red zone) walks about 1,246 levels deep, evaluated; each is two levels of the count, the declarator and its pointer."
+  []
+  (let [rep (fn [^String s k] (let [b (StringBuilder.)] (dotimes [_ k] (.append b s)) (str b)))]
+    [["pointers" 1999 (fn [k] (str "int " (rep "*" k) "x;\n"))]
+     ["array bounds" 1997 (fn [k] (str "int x" (rep "[1]" k) ";\n"))]
+     ["pointers to arrays" 998 (fn [k] (str "int " (rep "(*" k) "x" (rep ")[1]" k) ";\n"))]
+     ["pointers to arrays of pointers" 665 (fn [k] (str "int " (rep "*(*" k) "x" (rep ")[1]" k) ";\n"))]
+     ["pointers in 1,000 blocks" 999 (fn [k] (str "void f() " (rep "{" 1000) "int " (rep "*" k) "x;" (rep "}" 1000) "\n"))]
+     ["array bounds in 1,000 blocks" 997 (fn [k] (str "void f() " (rep "{" 1000) "int x" (rep "[1]" k) ";" (rep "}" 1000) "\n"))]
+     ["functions returning function pointers" 999 (fn [k] (str "int " (rep "(*" k) "x" (rep ")()" k) ";\n"))]
+     ["trailing return types" 999 (fn [k] (str "auto f()" (rep " -> auto (*)()" k) " -> int;\n"))]]))
+
+(defn- red-zone-room?
+  "855's review, L2: whether a body under the red zone has the 3,000 evaluated calls its comment promises, less 100 for the calls
+  between, at any depth: from 500 to 9,500 evaluated calls deep, ensure-sufficient-stack's body goes 2,900 calls deeper. A red zone
+  of 7,600 or more leaves one of those depths less (the evaluator stops at 10,000). Compiled, the calls are not counted."
+  []
+  (let [down (fn down [n f] (if (zero? (long n)) (f) (down (dec (long n)) f)))
+        on (fn [f] (deref (future (try (f) (catch StackOverflowError _ false)))))]
+    (every? (fn [d] (on (fn [] (down d (fn [] (stk/ensure-sufficient-stack (down 2900 (fn [] true))))))))
+            (range 500 9501 500))))
+
+(defn nest-test
+  "queue 843 (after-tag 69; doc/cpp/SPEC.md, \"The parse's nesting bound\"): the native parse's nesting bound
+  (arbace.repr.cpp.parse/*max-nest*), read as the round trip reads (arbace.repr.cpp/read-cpp-native) from files it writes under
+  WORK/nest. At a bound of 40 levels: 38 prefix operators (`- - ... 1`) read and 39 are refused by name (:nest-limit), 19 parentheses read and
+  20 are refused (a parenthesis two levels: its assignment-expression and its cast-expression); each other counted path (nested
+  blocks, if-statements, braced lists, declarators, template arguments, namespaces, classes, lambdas, conditional and assignment
+  chains) reads 3 deep and is refused 120 deep; the four recursions 843's review found uncounted (H1), at their edges: template
+  template parameter lists and stacked template headers 38 read and 39 refused, nested linkage specifications 40 read and 41
+  refused (39 and 40 chained without braces), a decline's recovery (skip-rec!) over 40 parentheses or braces read and over 41
+  refused; 300 declines in one file read (L1: a level a decline throws out of is given back); a file reads after a refusal. At
+  the bound itself: 300,000 prefix operators and 100,000 parentheses refused by name, each within 60 s (about a second on the VM's
+  stage 0, evaluated; before the bound the compiled parse died of Go's stack overflow on the first and spent over 300 s on the
+  second, quadratic). At the default bound (queue 855, after-tag 170, which replaced L2's leave to the evaluator's own
+  StackOverflowError): each path deep-shapes holds reads 1,990 deep, converted and printed, and is refused by name 2,010 deep,
+  evaluated too (the red zone, arbace.repr.cpp.stack). The refusal's classifier (nest-refusal, M1) and REPR_CPP_MAX_NEST's values (max-nest-of, L3). The
+  fold guard (L6): folds in parentheses, in a template argument as cpp1z/fold-mangle.C's and in a generic lambda, read with no
+  decline (with the guard always off they decline). Prints a line a check (`nest-test: ... ok` or `nest-test FAIL ...`); returns
+  the number failing. The parse's own refusal is a StackOverflowError (the review's m8, an ex-info, fails)."
+  [^String work]
+  (let [dir (str work "/nest")
+        _ (.mkdirs (java.io.File. dir))
+        mx (resolve 'arbace.repr.cpp.parse/*max-nest*)
+        refusal (resolve 'arbace.repr.cpp.parse/nest-refusal)
+        nest-of (resolve 'arbace.repr.cpp.parse/max-nest-of)
+        rep (fn [^String s k] (let [b (StringBuilder.)] (dotimes [_ k] (.append b s)) (str b)))
+        rd (fn [^String nm ^String text]
+             (spit-utf8 (str dir "/" nm) text)
+             (try (rc/read-cpp-native (str dir "/" nm) nm "c++17" [])
+                  (catch Throwable t {:thrown (str (.getName (class t)) ": " (.getMessage t)) :class (.getName (class t)) :message (.getMessage t)})))
+        refused? (fn [r] (= :nest-limit (:refused r)))
+        read? (fn [r] (and (map? r) (:forms r) (not (:refused r)) (not (:thrown r))))
+        declines (fn [r] (get-in r [:native :declines]))
+        show (fn [r] (if (read? r) (str "read, " (declines r) " declines") (pr-str (select-keys r [:refused :message :thrown]))))
+        bad (atom 0)
+        check (fn [ok what r] (if ok (println (str "nest-test: " what " ok")) (do (swap! bad inc) (println (str "nest-test FAIL " what ": " (show r))))))
+        neg (fn [k] (str "int x = " (rep "- " k) "1;\n"))
+        paren (fn [k] (str "int x = " (rep "(" k) "1" (rep ")" k) ";\n"))
+        shapes {"blocks" (fn [k] (str "void f() " (rep "{" k) (rep "}" k) "\n"))
+                "if-statements" (fn [k] (str "void f(int c) { " (rep "if (c) " k) "; }\n"))
+                "braced lists" (fn [k] (str "int x[1] = " (rep "{" k) "1" (rep "}" k) ";\n"))
+                "declarators" (fn [k] (str "int " (rep "(" k) "x" (rep ")" k) ";\n"))
+                "template arguments" (fn [k] (str "template <class T> struct A {};\n" (rep "A<" k) "int" (rep ">" k) " a;\n"))
+                "namespaces" (fn [k] (str (rep "namespace n { " k) (rep "}" k) "\n"))
+                "classes" (fn [k] (str (rep "struct S { " k) (rep "};" k) "\n"))
+                "lambdas" (fn [k] (str "auto x = " (rep "[] { return " k) "1" (rep "; }()" k) ";\n"))
+                "conditionals" (fn [k] (str "int c; int x = " (rep "c ? 1 : " k) "1;\n"))
+                "assignments" (fn [k] (str "void f() { int a; " (rep "a = " k) "1; }\n"))}
+        ;; 843's review, H1: [the deepest read at a bound of 40, the shape] (one more is refused)
+        edges {"template template parameter lists" [38 (fn [k] (str "template <" (rep "template <" k) "class" (rep "> class" k) "> struct X;\n"))]
+               "template headers" [38 (fn [k] (str "struct A { " (rep "template <class T> " k) "void f(); };\n"))]
+               ;; 855's review, M4: the ptr-operators and the array bounds
+               "pointers" [39 (fn [k] (str "int " (rep "*" k) "x;\n"))]
+               "references and pointers to member" [19 (fn [k] (str "struct S; int " (rep "S::* &" k) "x;\n"))]
+               "array bounds" [37 (fn [k] (str "int x" (rep "[1]" k) ";\n"))]
+               "pointers to arrays" [18 (fn [k] (str "int " (rep "(*" k) "x" (rep ")[1]" k) ";\n"))]
+               "array bounds in parentheses" [18 (fn [k] (str "int " (rep "(" k) "x" (rep "[1][1])" k) ";\n"))]
+               "pointers in a conversion function's name" [38 (fn [k] (str "struct S { operator int " (rep "*" k) "(); };\n"))]
+               "pointers in a new-expression" [37 (fn [k] (str "void f() { new int" (rep "*" k) "; }\n"))]
+               "array bounds in a new-expression" [35 (fn [k] (str "void f() { new int" (rep "[1]" k) "; }\n"))]
+               "linkage specifications" [40 (fn [k] (str (rep "extern \"C\" { " k) (rep "} " k) "\n"))]
+               "linkage specifications without braces" [39 (fn [k] (str (rep "extern \"C\" " k) "int x;\n"))]
+               "a decline's recovery over parentheses" [40 (fn [k] (str "void f() { 1 1 " (rep "(" k) (rep ")" k) "; }\nint ok;\n"))]
+               "a decline's recovery over braces" [40 (fn [k] (str "int x y " (rep "{" k) (rep "}" k) ";\nint ok;\n"))]}
+        ;; queue 855: the paths at the default bound (arbace.repr.cpp.rtcheck/deep-shapes)
+        [deep] (deep-shapes)
+        ;; within: f's result in at most 60 s (or ms), else {:thrown "not done in N s"}, its future cancelled (843's review, L5)
+        within (fn within ([f] (within f 60000))
+                 ([f ^long ms] (let [fu (future (f)) r (deref fu ms ::late)]
+                                 (if (= r ::late) (do (future-cancel fu) {:thrown (str "not done in " (quot ms 1000) " s")}) r))))]
+    (if (or (nil? mx) (nil? refusal) (nil? nest-of))
+      (check false "the bound arbace.repr.cpp.parse/*max-nest*, nest-refusal and max-nest-of" {:thrown "not defined"})
+      (do
+        (with-bindings {mx 40}
+          (let [r (rd "neg38.cpp" (neg 38))] (check (read? r) "38 prefix operators read at a bound of 40" r))
+          (let [r (rd "neg39.cpp" (neg 39))] (check (refused? r) "39 prefix operators refused by name at a bound of 40" r))
+          (let [r (rd "paren19.cpp" (paren 19))] (check (read? r) "19 parentheses read at a bound of 40" r))
+          (let [r (rd "paren20.cpp" (paren 20))] (check (refused? r) "20 parentheses refused by name at a bound of 40" r))
+          (doseq [[what f] (sort shapes)]
+            (let [nm (str/replace what " " "-")
+                  r3 (rd (str nm "-3.cpp") (f 3)) r120 (rd (str nm "-120.cpp") (f 120))]
+              (check (read? r3) (str what ": 3 deep read at a bound of 40") r3)
+              (check (refused? r120) (str what ": 120 deep refused by name at a bound of 40") r120)))
+          (doseq [[what [k f]] (sort edges)]
+            (let [nm (str/replace (str/replace what " " "-") "'" "")
+                  r (rd (str nm "-" k ".cpp") (f k)) r1 (rd (str nm "-" (inc k) ".cpp") (f (inc k)))]
+              (check (read? r) (str what ": " k " deep read at a bound of 40") r)
+              (check (refused? r1) (str what ": " (inc k) " deep refused by name at a bound of 40") r1)))
+          (let [r (rd "declines300.cpp" (str (rep "void f() { 1 1; }\n" 300) "int ok;\n"))]
+            (check (and (read? r) (= 300 (declines r))) "300 declines in one file read at a bound of 40 (each level given back)" r))
+          ;; (the review's m8: the refusal's form, which main kept, 2026-12-20: an ex-info would be caught by the parse's tentative
+          ;; parses and declines, which catch ExceptionInfo, a bound hit there taken as a wrong disambiguation)
+          (let [pf (resolve 'arbace.repr.cpp.native/parse-file)
+                t (try (pf (str dir "/neg39.cpp") "neg39.cpp" "c++17" []) nil (catch Throwable t t))]
+            (check (and (instance? StackOverflowError t) (str/starts-with? (str (.getMessage ^Throwable t)) (deref (resolve 'arbace.repr.cpp.parse/nest-message))))
+                   "the parse's refusal is a StackOverflowError naming the bound (not an ex-info, which its tentative parses catch)" {:thrown (str t)}))
+          (let [r (rd "after.cpp" (neg 3))] (check (read? r) "a file read after the refusals" r)))
+        ;; (run without the bound too: before it, the evaluated parse threw the evaluator's StackOverflowError)
+        (doseq [[what nm text] [["300,000 prefix operators" "neg300k.cpp" (neg 300000)] ["100,000 parentheses" "paren100k.cpp" (paren 100000)]
+                                ;; (855's review, M4: the bounds' types, printed under the red zone, took the process's memory)
+                                ["100,000 array bounds" "bounds100k.cpp" (str "int x" (rep "[1]" 100000) ";\n")]
+                                ["100,000 pointers" "pointers100k.cpp" (str "int " (rep "*" 100000) "x;\n")]]]
+          (let [t0 (System/nanoTime)
+                r (within #(rd nm text))]
+            (check (refused? r) (format "%s refused by name at the bound (%s levels) within 60 s (%.1f s)" what (deref mx) (/ (- (System/nanoTime) t0) 1e9)) r)))
+        ;; queue 855 (after-tag 170; L2 before it, which let the evaluator's own StackOverflowError pass): at the default bound
+        ;; each path whose evaluated read overflowed the evaluator below the bound, the parse's (namespaces, braced linkage
+        ;; specifications) or the converter's (the others), reads 1,990 deep, converted, and 2,010 deep (past the bound on every
+        ;; path: each unit is at least a level, and at most one of them is not one, the function body of 2,001 nested blocks) is
+        ;; refused by name: the red zone (arbace.repr.cpp.stack) under each counted level and the converter's walks. Nested
+        ;; classes, function-pointer parameter lists, template argument lists and if-statements, whose evaluated parse is
+        ;; quadratic (minutes at 1,990, and nearly one to refuse 2,010 template arguments or if-statements), are
+        ;; test/cpp/selftest/nest-deep.sh's (the full tier)
+        (when (= 2000 (long (deref mx)))
+          (doseq [[what f] (sort deep)]
+            (let [nm (str/replace what " " "-")
+                  t0 (System/nanoTime)
+                  r (within #(rd (str nm "-1990.cpp") (f 1990)) 300000)
+                  t1 (System/nanoTime)
+                  r1 (within #(rd (str nm "-2010.cpp") (f 2010)) 300000)
+                  t2 (System/nanoTime)]
+              (check (read? r) (format "%s: 1,990 deep read and converted at the bound (%.1f s)" what (/ (- t1 t0) 1e9)) r)
+              (when (read? r)
+                (let [p (within #(try (do (rc/print-cpp (:file-form r) (:forms r)) {:printed true})
+                                      (catch Throwable t {:thrown (str (.getName (class t)) ": " (.getMessage t))}))
+                                300000)]
+                  (check (:printed p) (str what ": 1,990 deep printed (the printer's walks under the red zone too)") p)))
+              (check (refused? r1) (format "%s: 2,010 deep refused by name at the bound (%.1f s)" what (/ (- t2 t1) 1e9)) r1))))
+        (when (= 2000 (long (deref mx)))
+          ;; 855's review, M3 and M4: the deepest the bound admits, through the writer too, each stage on a thread of its own
+          (doseq [[what k f] (deepest-shapes)]
+            (let [nm (str/replace (str/replace what " " "-") "," "")
+                  on (fn [g] (within #(try (g) (catch Throwable t {:thrown (str (.getName (class t)) ": " (.getMessage t))})) 300000))
+                  r (on #(rd (str nm "-deepest.cpp") (f k)))
+                  p (when (read? r) (on #(rc/print-cpp (:file-form r) (:forms r))))
+                  t (when (read? r) (on #(rc/unit-text r)))
+                  b (when (string? t) (on #(let [[ff forms] (rc/read-unit-text t)] (if (= (rc/print-cpp ff forms) p) {:forms forms} {:thrown "prints otherwise"}))))
+                  r1 (on #(rd (str nm "-past.cpp") (f (inc (long k)))))]
+              (check (read? r) (str what ": " k " read and converted at the bound") r)
+              (check (and (string? p) (string? t) (read? b)) (str what ": " k " printed, written and read back") (first (filter :thrown [p t b])))
+              (check (refused? r1) (str what ": " (inc (long k)) " refused by name at the bound") r1)))
+          ;; 855's review, L1: the bindings go with the body to its new thread (grow's bound-fn*): a print's length is a quadratic of
+          ;; its nesting (the indentation), the text's too, so 1,900 blocks' is what 10, 20 and 30 give; with the bindings lost the
+          ;; print was 7,801,929 characters for 14,462,877, with no error, and the round trip's comparison equal
+          (let [deep (fn [k] (str "struct S { int a; }; void f(int x) { " (rep "{" k) " x = __builtin_offsetof(S, a); " (rep "}" k) " }\n"))
+                lens (fn [k] (within #(let [r (rd "offsetof.cpp" (deep k))]
+                                        (if (read? r) [(count (rc/print-cpp (:file-form r) (:forms r))) (count (rc/unit-text r))] r)) 300000))
+                [a b c d] (map lens [10 20 30 1900])
+                ;; the quadratic through (10, a) (20, b) (30, c), at 1,900: Newton's form, u = (1900 - 10) / 10
+                at (fn [a b c] (let [u 189] (+ a (* u (- b a)) (* (quot (* u (dec u)) 2) (+ (- c b) (- a b))))))]
+            (check (and (every? vector? [a b c d]) (= d (mapv at a b c)))
+                   "1,900 blocks around an offsetof print and write at their length (the bindings conveyed)" {:thrown (pr-str [d (when (every? vector? [a b c]) (mapv at a b c))])}))
+          ;; (855's second review: the parse's type printer, whose wrap no text the bound admits needs since the pointers count: a
+          ;; type made by hand, 1,990 function pointers each the parameter of the next, 10 characters a level)
+          (let [t (reduce (fn [t _] {:t :p :of {:t :f :ps [t] :r {:t :n :s "void"}}}) {:t :n :s "T"} (range 1990))
+                s (deref (future (try (arbace.repr.cpp.parse/qt t) (catch Throwable e (str e)))))]
+            (check (= 19901 (count s)) "a type 1,990 function pointers deep printed (qt*'s own wrap)" {:thrown s}))
+          (check (red-zone-room?) "a body under the red zone has 2,900 evaluated calls at every depth" {:thrown "the evaluator's StackOverflowError"}))
+        ;; M1: the classifier each caller of the native parse uses
+        (let [msg (str (deref (resolve 'arbace.repr.cpp.parse/nest-message)) " (40 levels, REPR_CPP_MAX_NEST)")]
+          (check (= {:refused :nest-limit :message msg} (refusal (StackOverflowError. msg))) "nest-refusal: the bound's StackOverflowError is :nest-limit" nil)
+          (check (nil? (refusal (StackOverflowError.))) "nest-refusal: the evaluator's own StackOverflowError (no message) stays one" nil)
+          (check (nil? (refusal (StackOverflowError. "stack overflow"))) "nest-refusal: another message stays one" nil)
+          (check (nil? (refusal (RuntimeException. msg))) "nest-refusal: an Exception with the bound's message is none" nil))
+        ;; L3: REPR_CPP_MAX_NEST's values
+        (doseq [v ["abc" "0" "-5" "" "2000x"]]
+          (let [r (try [:bound (nest-of v)] (catch Exception e [(:cpp/gap (ex-data e)) (ex-message e)]))]
+            (check (and (= :max-nest (first r)) (str/includes? (str (second r)) "REPR_CPP_MAX_NEST"))
+                   (str "REPR_CPP_MAX_NEST=" (pr-str v) " refused by name") {:thrown (pr-str r)})))
+        (let [r (nest-of "40")] (check (= 40 r) "REPR_CPP_MAX_NEST=40 is the bound 40" {:thrown (pr-str r)}))
+        ;; L6: the fold guard (ellipses-between): folds in parentheses read with no decline
+        (let [r (rd "folds.cpp" (str "template < int > struct A {};\n"
+                                     "template < int ... N > void unary_left (A < (... + N) >);\n"
+                                     "template < int ... N > void unary_right (A < (N + ...) >);\n"
+                                     "template < int ... N > void binary_left (A < (42 + ... + N) >);\n"
+                                     "template < int ... N > void binary_right (A < (N + ... + 42) >);\n"
+                                     "int g(...);\n"
+                                     "template <class... T> int f(T... t) { return ((t + ...)) + (0 + ... + t) + g((t)...); }\n"
+                                     "auto l = [](auto... t) { return ((t + ...)) * (1 * ... * t); };\n"))]
+          (check (and (read? r) (= 0 (declines r))) "folds in parentheses (cpp1z/fold-mangle.C's, a template's, a generic lambda's) read with no decline" r))))
+    @bad))
 
 (defn judge
   "The levels of each file of WORK's list, against the known file: WORK/results.tsv (name, verdict, class, read, l1,
@@ -306,13 +652,19 @@
         objects? (not= objects "no-objects")
         ofails (:orig-fails known {})
         names (for [l (str/split-lines (slurp (str work "/list.tsv"))) :when (seq l)] (first (str/split l #"\t")))
+        ltsv (tsv (str work "/list.tsv"))
         r1 (tsv (str work "/read.tsv"))
         r2 (tsv (str work "/read2.tsv"))
         obj (fn [side who nm] (status (str work "/obj/" side "/" who "/" nm ".status")))
         rows (for [nm names]
                (let [o (status (str work "/orig/" nm ".status"))
                      [_ rs texts detail full] (get r1 nm)
-                     read (cond own (if (nil? rs) "no-read" rs)
+                     read (cond own (cond (nil? rs) "no-read"
+                                          ;; queue 878: an error test refused for the error it expects, as C's round trip calls it
+                                          (and (= rs "refused") (str/starts-with? (str detail) "pp-stopped: ")
+                                               (let [[_ std _ path cargs] (get ltsv nm)]
+                                                 (expected-stop? path nm std (remove str/blank? (str/split (or cargs "") #"\s+")) detail))) "own-rejects"
+                                          :else rs)
                                 (= o "0") (if (nil? rs) "no-read" rs)
                                 (oracle-rejects? o (some-> (bytes-of (str work "/orig/" nm ".err")) (String. "UTF-8"))) "oracle-rejects"
                                 (nil? o) "no-dump"
@@ -339,7 +691,7 @@
                      ;; with native) and level R (the print's diagnostics the original's), no AST nor objects to compare
                      native-rej (and (= read "oracle-rejects") (= rs "ok"))
                      [lr lr-detail] (if native-rej (level-r work nm) [nil nil])
-                     l1 (when (or (= read "ok") native-rej) (and (= "ok" (second (get r2 nm))) (same? (str work "/forms/" nm ".ae") (str work "/forms2/" nm ".ae"))))
+                     l1 (when (or (= read "ok") native-rej) (and (= "ok" (second (get r2 nm))) (same-forms? (str work "/forms/" nm ".ae") (str work "/forms2/" nm ".ae"))))
                      l3 (when (= read "ok") (or own (and (= "0" (status (str work "/dump2/" nm ".status"))) (same? (str work "/orig/" nm ".norm") (str work "/dump2/" nm ".norm")))))
                      l4 (fn [who]
                           (when (= read "ok")
@@ -351,7 +703,8 @@
                      g (l4 "gxx") c (l4 "clang")
                      ok4? (fn [x] (or (true? x) (nil? x) (= x :orig-fails)))
                      l5 (or full "-")
-                     pass (or (and (= read "ok") l1 l3 (contains? #{"same" "-"} l5) (ok4? g) (ok4? c))
+                     pass (or (= read "own-rejects")
+                              (and (= read "ok") l1 l3 (contains? #{"same" "-"} l5) (ok4? g) (ok4? c))
                               (boolean (and native-rej l1 lr (contains? #{"same" "-"} l5))))
                      q (qual nm)
                      k (get kfiles q)
@@ -359,7 +712,11 @@
                      ;; cpp-compl: so is a file the known file classes at a level the own judge does not judge (print-rejected's
                      ;; clang rejection of the print, ast-differs' AST, the objects): its own levels' first failure decides
                      k (if (and own k (not pass) (#{:print-rejected :ast-differs :objects-differ :gxx-objects-location} k)) nil k)
-                     k (if (and own (nil? k) (not pass))
+                     ;; queue 871, rule 3 (a known row names the status it expects): the own judge's invented class has no known
+                     ;; row to name it; the record of a keyed list names it ([:known CLASS], held below: a changed class fails), and
+                     ;; with no record (a keyless list, samples' before 871) nothing does, so the file fails
+                     invented (and own (nil? k) (not pass))
+                     k (if invented
                          (cond (= read "refused") :native-refused
                                (and (= read "ok") (not l1)) :forms-differ
                                (= read "ok") :full-differs)
@@ -387,7 +744,8 @@
                                    (= read "oracle-rejects") "oracle-rejects" (= read "oracle-fails") "oracle-fails"
                                    (= read "oracle-rejects-new") "fail"
                                    (or (= read "no-dump") (str/starts-with? read "dump-error")) "fail"
-                                   (and k (contains? fits first)) "known" :else "fail")
+                                   (and k (contains? fits first)) (if (and invented (nil? rrec)) "fail" "known") :else "fail")
+                     unheld-class (and invented k (nil? rrec) (= verdict "fail") (contains? fits first))
                      regression (and (= :pass (rv (get rec-files q))) (not= verdict "pass"))
                      ;; report 043's F5: a recorded :known, :oracle-rejects or :oracle-fails that is now another non-pass verdict is
                      ;; a change (a pass is an improvement, counted): the record holds every verdict
@@ -398,7 +756,7 @@
                      verdict (if (or regression changed) "fail" verdict)
                      read (if native-rej (str "rejected-native" (when-not (or lr (not l1)) (str ":" lr-detail))) read)]
                  [q verdict (if k (name k) "-") read (str l1) (str l3) (str g) (str c) (or texts "-") (or full "-") (if first (name first) "-")
-                  (cond regression "regression" changed (str "changed:" (name (rv (get rec-files q))) (when (rc (get rec-files q)) (str ":" (name (rc (get rec-files q))))) ">" verdict0
+                  (cond unheld-class "unrecorded-class" regression "regression" changed (str "changed:" (name (rv (get rec-files q))) (when (rc (get rec-files q)) (str ":" (name (rc (get rec-files q))))) ">" verdict0
                                                        (when (and (= verdict0 "known") k) (str ":" (name k)))) :else "-")]))
         rows (vec rows)
         cnt (fn [pred] (count (filter pred rows)))
@@ -412,6 +770,7 @@
                  :verdicts (frequencies (map second rows))
                  :read-ok (cnt #(= (nth % 3) "ok"))
                  :refused (cnt #(= (nth % 3) "refused"))
+                 :own-rejects (cnt #(= (nth % 3) "own-rejects"))
                  :crash (cnt #(= (nth % 3) "crash"))
                  :oracle-rejects (cnt #(= (nth % 3) "oracle-rejects"))
                  ;; CPR1: the recorded rejections read natively, and of them those whose level R holds
@@ -465,6 +824,7 @@
           shrinks (and rec-names (not= mode-replace true) (not= rec-names (set (map first rows))))]
       (when (seq fails)
         (println (str (count fails) " failing: " (str/join " " (map #(str (first %) (when (= "regression" (nth % 11)) " (recorded :pass)")
+                                                                          (when (= "unrecorded-class" (nth % 11)) " (the own judge's class, held by no known row or record)")
                                                                           (when (str/starts-with? (nth % 11) "changed:") (let [[a b] (str/split (subs (nth % 11) 8) #">")] (str " (recorded :" a ", now " b ")")))
                                                                           (when (not= "-" (nth % 2)) (str " (known as " (nth % 2) ", fails at " (nth % 10) ")"))) (take 12 fails))))))
       (when held-bad
@@ -495,7 +855,8 @@
                                          (str/join (for [r (sort-by first rows)] (str "  " (pr-str (first r)) " " (if (and (= (second r) "known") (not= (nth r 2) "-")) (pr-str [:known (keyword (nth r 2))]) (keyword (second r))) "\n")))
                                          " }}\n"))
                         (println (str "rtcheck: recorded " (count rows) " results of " okey " in " rfile)))))
-      (let [ctl-bad (if (and (not record?) (seq controls-file)) (controls work controls-file names qual) 0)]
+      ;; queue 843: the parse's nesting bound held with the controls (nest-test)
+      (let [ctl-bad (if (and (not record?) (seq controls-file)) (+ (controls work controls-file names qual) (enum-header-test work) (nest-test work)) 0)]
         (System/exit (if (or (seq fails) held-bad unheld shrinks (seq stale) unknown improved-fail (pos? ctl-bad)) 1 0))))))
 
 (defn known-rejected

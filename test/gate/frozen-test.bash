@@ -54,7 +54,7 @@ places() { printf '# places\n'; printf '%s\n' "$@"; }
 places "file://$scratch/none/frozen-jar-$gid/good.jar" "file://$scratch/bad/frozen-jar-$gid/good.jar" "file://$scratch/rel/frozen-jar-$gid/good.jar" > "$root/test/oracle/frozen-jar.url"
 rm -f "$root/.tmp/oracle-frozen/good.jar"
 run fetched-from-places 0 FROZEN_TAG=good
-cmp -s "$root/.tmp/oracle-frozen/good.jar" "$scratch/good.jar" && ! ls "$root/.tmp/oracle-frozen" | grep -q '\.part\.' \
+cmp -s "$root/.tmp/oracle-frozen/good.jar" "$scratch/good.jar" && [ "$(ls "$root/.tmp/oracle-frozen" | grep -c '\.part\.')" = 0 ] \
   && ok "fetched: the pin's bytes, no temporary left" || bad "fetched: not the pin's bytes in .tmp/oracle-frozen/good.jar"
 rm -f "$root/.tmp/oracle-frozen/good.jar"
 run offline-builds 1 FROZEN_TAG=good ARBACE_SEED_OFFLINE=1

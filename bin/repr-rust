@@ -527,6 +527,14 @@ dump_corpus() {
   rm -f "$pl"
 }
 
+# same_trees REF NATIVE: rsdump tree's REF.tree and REF.lines byte for byte the native reader's NATIVE.tree and
+# NATIVE.lines, none of the four empty (queue 871, after-tag 213: an empty tree or lines is no reading, a process
+# that died as it wrote it, and equal to nothing; a missing one fails cmp)
+same_trees() {
+  [ -s "$1.tree" ] && [ -s "$1.lines" ] && [ -s "$2.tree" ] && [ -s "$2.lines" ] &&
+    cmp -s "$1.tree" "$2.tree" && cmp -s "$1.lines" "$2.lines"
+}
+
 # native_check [--full] [--edition E] [FILE...]: the native reader against the helper: the files
 # (relative to the current directory, edition E) or test/rust/native-check.txt's, by group
 # of root and edition, each group's files dumped by the helper into ref/N/ and by the native reader
@@ -570,7 +578,7 @@ native_check() {
       (cd "$dir" && run_native_tree "$nc/native/$i" "$e" $fs) 2>> "$nc/native.err" || true
       local f q=0 dd=0
       for f in $fs; do
-        if cmp -s "$nc/ref/$i/$f.tree" "$nc/native/$i/$f.tree" && cmp -s "$nc/ref/$i/$f.lines" "$nc/native/$i/$f.lines"; then q=$((q + 1))
+        if same_trees "$nc/ref/$i/$f" "$nc/native/$i/$f"; then q=$((q + 1))
         else dd=$((dd + 1)); echo "differs        $f"; fi
       done | tee "$nc/$i.log"
       [ -n "$(grep -l '^differs' "$nc/$i.log")" ] && rc=1
@@ -635,11 +643,21 @@ pins_check() {
   # tree that is there is checked file by file against tools/rsdump/rustc-apks.sha256
   if [ "$ARBACE_RUSTC" = "$rustc_pin_absent" ]; then
     host=absent
-    echo "  rustc at the pin absent ($(command -v rustc 2>"$TMPDIR/rustc-pin.err" || echo none): $(rustc --version 2>"$TMPDIR/rustc-pin.err" || true)): the host :rustc absent; bin/repr-rust rustc fetch"
+    # queue 764: the PATH's rustc named, not run (a host's is the oracle tier's: rustc_pin_path --oracle, by its apk)
+    echo "  rustc at the pin absent (the PATH's: $(command -v rustc 2>"$TMPDIR/rustc-pin.err" || echo none), not run): the host :rustc absent; bin/repr-rust rustc fetch"
   else
-    rustc_check || bad=1
-    have=$(rustdoc --version 2>"$TMPDIR/rustc-pin.err" | sed -n 's/^rustdoc \([0-9.]*\) (\([0-9a-f]*\) .*$/\1 \2/p')
-    [ "$have" = "$(pin version) $(pin commit)" ] || { echo "  PIN rustdoc is '$have', RUSTC_VERSION pins $(pin version) $(pin commit)"; bad=1; }
+    if [ "$ARBACE_RUSTC" = "$(rustc_pin_home)/usr/bin/rustc" ]; then
+      # queue 764: the pinned tree known by its files, none run: its rustc, rustdoc and the pinned driver library there, the tree
+      # extracted from tools/rsdump/rustc-apks.sha256's apks (its marker, checked below); a host's rustc (the oracle tier's) answers
+      for f in usr/bin/rustc usr/bin/rustdoc "usr/lib/librustc_driver-$(pin driver).so"; do
+        [ -e "$(rustc_pin_home)/$f" ] || { echo "  PIN the pinned tree $(rustc_pin_home) has no $f"; bad=1; }
+      done
+      [ -f "$(rustc_pin_home).extracted" ] || { echo "  PIN the pinned tree $(rustc_pin_home) has no marker"; bad=1; }
+    else
+      rustc_check || bad=1
+      have=$(rustdoc --version 2>"$TMPDIR/rustc-pin.err" | sed -n 's/^rustdoc \([0-9.]*\) (\([0-9a-f]*\) .*$/\1 \2/p')
+      [ "$have" = "$(pin version) $(pin commit)" ] || { echo "  PIN rustdoc is '$have', RUSTC_VERSION pins $(pin version) $(pin commit)"; bad=1; }
+    fi
   fi
   if [ -f "$(rustc_pin_home).extracted" ] && [ "$(cat "$(rustc_pin_home).extracted")" != "$(sha256sum < "$rustc_pin_file" | cut -c1-64)" ]; then
     echo "  PIN $(rustc_pin_home): extracted from other apks than tools/rsdump/rustc-apks.sha256's (bin/repr-rust rustc take)"; bad=1
@@ -862,7 +880,7 @@ run_level() {
     "orig:$srcroot:" "${sides[@]}" > "$rb/results.tsv"
   t1=$(date +%s)
   rm -rf "$rb/jobs" "${names[@]/#/$rb/}"
-  arbace_tool -m arbace.repr.rust compare-run --results "$rb/results.tsv" --known "$root/test/rust/roundtrip-$c-run" \
+  arbace_tool -m arbace.repr.rust compare-run --results "$rb/results.tsv" --plan "$rb/plan.tsv" --known "$root/test/rust/roundtrip-$c-run" \
     --sides "$(IFS=,; echo "${names[*]}")" --report "$rb.report.edn" --times "build and run $((t1 - t0))"
 }
 
@@ -935,7 +953,7 @@ code_level() {
   seq 1 "$n" | xargs -P "$cj" -I{} "$root/bin/lib/repr-rust/code-unit" "$cb/plan.tsv" {} "$cb/jobs" "orig:$srcroot" "${sides[@]}" > "$cb/results.tsv"
   t1=$(date +%s)
   rm -rf "$cb/jobs" "${names[@]/#/$cb/}"
-  arbace_tool -m arbace.repr.rust compare-code --results "$cb/results.tsv" --known "$root/test/rust/roundtrip-$c-code" \
+  arbace_tool -m arbace.repr.rust compare-code --results "$cb/results.tsv" --plan "$cb/plan.tsv" --known "$root/test/rust/roundtrip-$c-code" \
     --sides "$(IFS=,; echo "${names[*]}")" --report "$cb.report.edn" --times "build $((t1 - t0))"
 }
 
@@ -1013,7 +1031,7 @@ std_level() {
   seq 1 "$n" | xargs -P "$jobs" -I{} "$root/bin/lib/repr-rust/run-program" "$rb/plan.tsv" {} "$rb/jobs" "$rb/empty" \
     "orig:$srcroot:$sb/orig" "std:$srcroot:$sb/printed:cols" > "$rb/results.tsv"
   rm -rf "$rb/jobs"
-  arbace_tool -m arbace.repr.rust compare-run --results "$rb/results.tsv" --known "$root/test/rust/roundtrip-rustc-1.99.1-std" \
+  arbace_tool -m arbace.repr.rust compare-run --results "$rb/results.tsv" --plan "$rb/plan.tsv" --known "$root/test/rust/roundtrip-rustc-1.99.1-std" \
     --sides std --level "behaviour level, std built from its printed files" --report "$rb.report.edn" \
     --times "std $((t1 - t0)) and $((t2 - t1)), programs $(( $(date +%s) - t2 ))"
 }

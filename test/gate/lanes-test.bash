@@ -10,7 +10,7 @@
 #     measured before a step's command changed, test/gate/mem-since.edn, passed over and only those), then on
 #     test/gate/steps.edn and the committed clean records (test/gate/clean-*.edn): every step declares one and holds them
 #  5. the planner: a step of 16 GiB or more without :heavy refused
-#  6. the view: a made-up plan simulated (the lanes, the wall), and bin/gate's options (--concurrent with --only refused)
+#  6. the view: a made-up plan simulated (the lanes, the wall), and bin/gate's options (--only without --clean refused)
 #  7. the essential memory lane (bin/gate without --concurrent, GATE_LANES=free; "As built: the essential memory lane"):
 #     its rule in both implementations (free memory, the running steps' RSS, two big steps when they fit, the head big
 #     one never starved, a small one beside a big one); four big steps whose sum exceeds the free memory admitted in turn,
@@ -240,10 +240,11 @@ if [ $st = 0 ] && grep -q 'simulated wall 0:51 (the pre steps and builds 0:02)' 
    && grep -qE '^ +0:41 +0:49 +1 +20 +g1 ' "$t/view.txt" && grep -q 'at most 56 GiB at once' "$t/view.txt"; then
   ok "the view simulates the lanes (j2 then g1 beside c2; wall 0:51)"
 else no "the view: status $st: $(cat "$t/view.txt")"; fi
-# bin/gate: --concurrent with --only refused; GATE_LANES=0 with --clean refused
-(cd "$here" && bin/gate --full --clean --concurrent --only x) > "$t/opt1.txt" 2>&1; st1=$?
+# bin/gate: --only without --clean refused (--concurrent with --clean --only allowed since 2026-12-20: not run here, it would take the
+# host's big lock); GATE_LANES=0 with --clean refused
+(cd "$here" && bin/gate --full --concurrent --only x) > "$t/opt1.txt" 2>&1; st1=$?
 (cd "$here" && GATE_LOADS=$t/no-loads.edn GATE_LANES=0 bin/gate --full --clean --concurrent --plan) > "$t/opt2.txt" 2>&1; st2=$?
-if [ $st1 = 2 ] && [ $st2 = 2 ]; then ok "bin/gate: --concurrent --only and --clean with GATE_LANES=0 refused"
+if [ $st1 = 2 ] && [ $st2 = 2 ]; then ok "bin/gate: --concurrent --only without --clean and --clean with GATE_LANES=0 refused"
 else no "bin/gate's options: $st1 $st2: $(head -2 "$t/opt1.txt" "$t/opt2.txt")"; fi
 
 # ---- 7. the essential memory lane

@@ -44,8 +44,13 @@
   with (user style, Unicode quotes, no Unicode syntax, lines of 100 columns and 1.5 ribbons).
 
   A Doc is :empty, :nodoc, [:nil-above d], [:text s width d] (TextBeside), [:nest k d], [:union p q],
-  [:beside p space? q] or [:above p no-overlap? q]; a union's arguments may be delays (forced where
-  matched), Haskell's laziness where the alternatives are built.
+  [:beside p space? q] or [:above p no-overlap? q]; a union's arguments, and the rest of a document the
+  reductions make (a TextBeside's, a Nest's or a NilAbove's: beside, above-nest, one-liner, sep1,
+  fill1), are delays forced where matched: Haskell's laziness, so that best and display force the one
+  layout chosen and fits looks at its first line alone (after-tag 207: a head of n arrows, sep within
+  sep, was built eagerly with each level's one-line alternative whole, n^2 in time and memory and an
+  evaluated recursion n deep; now linear in n, the text GHC's, 1.5 n^2 characters, the staircase
+  GHC prints).
 
   (render d) is the text printSDoc writes for d (no final newline)."
   (:refer-clojure :exclude [empty])
@@ -153,11 +158,11 @@
       :nodoc :nodoc
       :union (union_ (delay (above-nest (nth p 1) g k q)) (delay (above-nest (nth p 2) g k q)))
       :empty (mk-nest k q)
-      :nest (let [k1 (long (nth p 1))] (nest_ k1 (above-nest (nth p 2) g (- k k1) q)))
-      :nil-above (nil-above_ (above-nest (nth p 1) g k q))
+      :nest (let [k1 (long (nth p 1))] (nest_ k1 (delay (above-nest (nth p 2) g (- k k1) q))))
+      :nil-above (nil-above_ (delay (above-nest (nth p 1) g k q)))
       :text (let [[_ s sl r] p
                   k1 (- k (long sl))]
-              (text-beside s sl (if (= :empty (fd r)) (nil-above-nest g k1 q) (above-nest r g k1 q)))))))
+              (text-beside s sl (delay (if (= :empty (fd r)) (nil-above-nest g k1 q) (above-nest r g k1 q))))))))
 
 (defn above [p g q]
   (let [p (fd p)]
@@ -198,13 +203,13 @@
       :nodoc :nodoc
       :union (union_ (delay (beside (nth p 1) g q)) (delay (beside (nth p 2) g q)))
       :empty q
-      :nest (nest_ (nth p 1) (beside (nth p 2) g q))
+      :nest (nest_ (nth p 1) (delay (beside (nth p 2) g q)))
       :beside (let [[_ p1 g1 q1] p]
                 (if (= g1 g) (beside p1 g1 (beside q1 g q)) (beside (reduce-doc p) g q)))
       :above (beside (reduce-doc p) g q)
-      :nil-above (nil-above_ (beside (nth p 1) g q))
+      :nil-above (nil-above_ (delay (beside (nth p 1) g q)))
       :text (let [[_ s sl r] p]
-              (text-beside s sl (if (= :empty (fd r)) (nil-beside g q) (beside r g q)))))))
+              (text-beside s sl (delay (if (= :empty (fd r)) (nil-beside g q) (beside r g q))))))))
 
 ;;; ------------------------------------------------------------------------------------------
 ;;; sep, cat, fsep, fcat
@@ -215,9 +220,9 @@
       :nodoc :nodoc
       :empty :empty
       :nil-above :nodoc
-      :text (let [[_ s sl r] p] (text-beside s sl (one-liner r)))
-      :nest (nest_ (nth p 1) (one-liner (nth p 2)))
-      :union (one-liner (nth p 1)))))
+      :text (let [[_ s sl r] p] (text-beside s sl (delay (one-liner r))))
+      :nest (nest_ (nth p 1) (delay (one-liner (nth p 2))))
+      :union (recur (nth p 1)))))
 
 (declare sep-x sep1)
 
@@ -236,9 +241,9 @@
       :union (union_ (delay (sep1 g (nth p 1) k ys))
                      (delay (above-nest (nth p 2) false k (reduce-doc (vcat ys)))))
       :empty (mk-nest k (sep-x g ys))
-      :nest (let [n (long (nth p 1))] (nest_ n (sep1 g (nth p 2) (- k n) ys)))
-      :nil-above (nil-above_ (above-nest (nth p 1) false k (reduce-doc (vcat ys))))
-      :text (let [[_ s sl r] p] (text-beside s sl (sep-nb g r (- k (long sl)) ys))))))
+      :nest (let [n (long (nth p 1))] (nest_ n (delay (sep1 g (nth p 2) (- k n) ys))))
+      :nil-above (nil-above_ (delay (above-nest (nth p 1) false k (reduce-doc (vcat ys)))))
+      :text (let [[_ s sl r] p] (text-beside s sl (delay (sep-nb g r (- k (long sl)) ys)))))))
 
 (defn- sep-x [g ps]
   (if (empty? ps) :empty (sep1 g (reduce-doc (first ps)) 0 (rest ps))))
@@ -270,9 +275,9 @@
       :nodoc :nodoc
       :union (union_ (delay (fill1 g (nth p 1) k ys)) (delay (above-nest (nth p 2) false k (fill g ys))))
       :empty (mk-nest k (fill g ys))
-      :nest (let [n (long (nth p 1))] (nest_ n (fill1 g (nth p 2) (- k n) ys)))
-      :nil-above (nil-above_ (above-nest (nth p 1) false k (fill g ys)))
-      :text (let [[_ s sl r] p] (text-beside s sl (fill-nb g r (- k (long sl)) ys))))))
+      :nest (let [n (long (nth p 1))] (nest_ n (delay (fill1 g (nth p 2) (- k n) ys))))
+      :nil-above (nil-above_ (delay (above-nest (nth p 1) false k (fill g ys))))
+      :text (let [[_ s sl r] p] (text-beside s sl (delay (fill-nb g r (- k (long sl)) ys)))))))
 
 (defn- fill [g ps]
   (let [ps (seq ps)]
@@ -306,6 +311,13 @@
         :union (let [p (fd (nth d 1))]
                  (recur n sl (if (fits-first? (- (min w r) sl) w r sl p) p (fd (nth d 2)))))))))
 
+(defn- indent "col spaces appended (display's indent), at once" [^StringBuilder sb ^long col]
+  (loop [col col]
+    (when (pos? col)
+      (let [n (min col 64)]
+        (.append sb "                                                                " 0 (int n))
+        (recur (- col n))))))
+
 (defn render
   "The text of a doc as printDoc_ writes it in PageMode at line-length (default 100) and 1.5
   ribbons a line, without the final newline printDoc adds: best's choices (nicest: an
@@ -328,7 +340,7 @@
                           (recur (fd (nth d 1)) false (- w sl) col 0)
                           (recur (fd (nth d 1)) false w col 0)))
          :text (let [[_ s tl p] d tl (long tl)]
-                 (when-not mid (dotimes [_ col] (.append sb \space)))
+                 (when-not mid (indent sb col))
                  (.append sb ^String s)
                  (recur (fd p) true w (+ col tl) (+ (if mid sl 0) tl)))
          :union (let [p (fd (nth d 1))

@@ -83,6 +83,23 @@
 
   (field ^:static ^:final ^Keyword EOF (Keyword/intern nil "eof"))
 
+  ;; queue 829 (after-tag 39; doc/VENDOR-NOTES.md, hand change 40): the nesting bound, LispReader's MAX_NEST. Each
+  ;; macro reader read or readDelimitedList dispatches to nests one level; past the bound the reader refuses with
+  ;; LispReader/nestError's ExceptionInfo, where it recursed until Go's fatal stack overflow
+  (field ^:static ^:final ^ThreadLocal NEST (ThreadLocal.))
+
+  ;; macroFn's form, one level deeper (the thread's count in NEST: an int/1)
+  (method ^:private ^:static nested [^IFn macroFn ^PushbackReader r ^char ch opts]
+    (let [^:mutable ^int/1 n (cast int/1 (.get NEST))]
+      (when (nil? n)
+        (set! n (new int/1 1))
+        (.set NEST n))
+      (let [d (aget n 0)]
+        (when (>= d LispReader/MAX_NEST) (throw (LispReader/nestError (unchecked-inc-int d))))
+        (aset n 0 (unchecked-inc-int d))
+        (try (.invoke macroFn r ch opts)
+             (finally (aset n 0 d))))))
+
   (method ^:public ^:static read [^PushbackReader r ^IPersistentMap opts]
     (EdnReader/read r (not (.containsKey opts EOF)) (.valAt opts EOF) false opts))
 
@@ -101,7 +118,7 @@
               (return n)))
           (let [macroFn (EdnReader/getMacro ch)]
             (when (some? macroFn)
-              (let [ret (.invoke macroFn r (unchecked-char ch) opts)]
+              (let [ret (EdnReader/nested macroFn r (unchecked-char ch) opts)]
                 (when (RT/suppressRead) (return nil))
                 (when (identical? ret r) (continue))
                 (return ret)))
@@ -532,7 +549,7 @@
           (when (== ch delim) (break))
           (let [macroFn (EdnReader/getMacro ch)]
             (if (some? macroFn)
-                (let [mret (.invoke macroFn r (unchecked-char ch) opts)]
+                (let [mret (EdnReader/nested macroFn r (unchecked-char ch) opts)]
                   (when-not (identical? mret r) (.add a mret)))
                 (do
                   (EdnReader/unread r ch)

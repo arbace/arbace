@@ -58,6 +58,14 @@
 
 (defn- unsupported [what & [x]] (throw (ex-info (str "build: unsupported " what) {:what what :x x})))
 
+(def ^:dynamic *refuse-unresolved*
+  "K2 (doc/core/SPEC.md §15.5, G10): within a run with no record (build-run's native-run of c2r's programs), a value path that
+  neither the resolver nor collect's fallbacks resolve (res-def's [:unresolved ..]) refuses its body as rustc's resolver refuses
+  the program (rustc_resolve's smart_resolve_report_errors, E0425 `cannot find value `x` in this scope`), the error's words
+  :what beside {:refused :e0425 :name}, which build-run raises to the program's refusal; elsewhere `unsupported a path`, as
+  before (a record's run keeps its refused bodies' classes)"
+  false)
+
 ;; ---------------------------------------------------------------------------------------------
 ;; Types: the type checker's types as MIR's type forms (ty TEXT STRUCT)
 
@@ -665,7 +673,45 @@
           ;; RF13d: a const parameter used as a value (ExprKind::ConstParam): the constant `const N` (Const::Ty of the param)
           (and (= :param (first rd)) (= :const (:kind (second rd))))
           (mk e :const-param ty :name (:name (second rd)) :index (:index (second rd)))
+          ;; K2 (G10): a value path resolved nowhere (`&raw mut missing` in a static's initializer, a function body's
+          ;; `missing = 6`, a constant's `missing + 1`): E0425 in a run with no record, which build-run raises to the program
+          (and *refuse-unresolved* (= :unresolved (first rd)) (not (:lang path)) (seq (:segs path)))
+          (let [names (mapv :ident (:segs path))
+                names (if (= "{{root}}" (first names)) (subvec names 1) names)
+                what (str "E0425: cannot find value `" (peek names) "` in "
+                          (if (> (count names) 1) (str "`" (str/join "::" (pop names)) "`") "this scope"))]
+            (throw (ex-info what {:what what :refused :e0425 :name (peek names) :x (pr-str names)})))
           :else (unsupported "a path" (pr-str [rd (mapv :ident (:segs path)) (boolean (:lang path)) (first ty)])))))))
+
+(defn- variadic-arg-refusal
+  "K2 (doc/core/SPEC.md §15.5, G15): rustc_hir_typeck's check_argument_types for a C-variadic callee's argument past its fixed
+  ones, of type T (unadjusted): the words of rustc's E0617 for a type C's default argument promotions would widen (f32 to
+  c_double; i8, i16 and bool to c_int; u8 and u16 to c_uint) or a function item, else nil"
+  [t]
+  (let [cast (fn [nm to] (str "E0617: can't pass `" nm "` to variadic function (cast the value to `" to "`)"))]
+    (case (first t)
+      :float (when (#{"f16" "f32"} (second t)) (cast (second t) "c_double"))
+      :int (when (#{"i8" "i16"} (second t)) (cast (second t) "c_int"))
+      :uint (when (#{"u8" "u16"} (second t)) (cast (second t) "c_uint"))
+      :bool (cast "bool" "c_int")
+      :fndef "E0617: can't pass a function item to a variadic function"
+      nil)))
+
+(defn- check-variadic-args!
+  "K2 (G15): within a run with no record (*refuse-unresolved*), a call of a C-variadic function (a function item's signature
+  or a function pointer's) whose arguments past the fixed ones rustc refuses (variadic-arg-refusal) refuses the body, E0617, the
+  words :what beside {:refused :e0617}, which build-run raises to the program's refusal"
+  [f args]
+  (when *refuse-unresolved*
+    (let [ft (:ty (r-of f))
+          nfix (case (first ft)
+                 :fndef (let [sig (try (c/fndef-sig (second ft)) (catch Throwable _ nil))] (when (:variadic sig) (count (:inputs sig))))
+                 :fnptr (let [m (second ft)] (when (and (map? m) (:c-variadic m)) (count (:inputs m))))
+                 nil)]
+      (when nfix
+        (doseq [a (drop nfix args)]
+          (when-let [what (some-> (:ty (r-of a)) variadic-arg-refusal)]
+            (throw (ex-info what {:what what :refused :e0617}))))))))
 
 (def ^:private op-methods
   {"+" ["core::ops::arith::Add" "add"] "-" ["core::ops::arith::Sub" "sub"] "*" ["core::ops::arith::Mul" "mul"]
@@ -854,6 +900,11 @@
                                     :rhs lit}
                                    lit)]
                       (mk e :cast ty :source source))
+                    ;; K2 (G3): a reference operand's cast that is no coercion cast, typeck's array-pointer cast (its operand
+                    ;; adjusted to a raw pointer to the array): PointerCoercion(ArrayToPointer), from a cast
+                    (and (= :ref (first (ty-of src))) (= :ptr (first ty))
+                         (let [st (adjusted-ty src)] (and (= :ptr (first st)) (= :array (first (last st))))))
+                    (mk e :pointer-coercion ty :cast "ArrayToPointer" :from-cast true :source (mirror-expr src))
                     :else (mk e :cast ty :source (mirror-expr src)))]
               ;; RF12: a cast's user-provided type (ValueTypeAscription over the cast; RF13b: over a coercion cast's Use too)
               (if-let [u (:cast-user-ty (r-of e))]
@@ -908,7 +959,8 @@
                                  (mirror-expr f))
                                {:k :tuple :ty tt :fields (mapv mirror-expr (:args e)) :span (:span e) :tsi (:hir-id e)}]
                         :from-hir true :fn-span (:span e)))
-                  (mk e :call ty :fun (mirror-expr f) :args (mapv mirror-expr (:args e)) :from-hir true :fn-span (:span e)))))
+                  (do (check-variadic-args! f (:args e))
+                      (mk e :call ty :fun (mirror-expr f) :args (mapv mirror-expr (:args e)) :from-hir true :fn-span (:span e))))))
       :method (let [[def args] (or (:callee (r-of e)) (unsupported (str "a method call without its callee: " (:ident (:seg e)))))
                     fty [:fndef def args]]
                 (mk e :call ty :fun {:k :zst-literal :ty fty :span (or (method-ident-span e) (:span e)) :tsi (:hir-id e) :user-ty (:user-ty (r-of e))}
@@ -1493,13 +1545,20 @@
   such a body names the static's symbol alone), and the static's definition stays the library unit's to make (CTFE not ported)"
   false)
 
+(def ^:dynamic *static-bytes-defer-own*
+  "K2 (doc/core/SPEC.md §15.5, G2): within a run with no record (build-run's native-run of c2r's programs), a static of the
+  program whose initializer static-bytes does not evaluate (an address, `&raw mut COUNTER`; a function pointer, `Some(f)`; a
+  struct) deferred as *static-bytes-deferred* defers a library's (named by its def path, no bytes), its value the run's CTFE of
+  the static's own built body (build-run's :static-value); the statics static-bytes evaluates named and laid out as before"
+  false)
+
 (defn- intern-static-alloc!
   "reserve_and_set_static_alloc: a static's allocation (its evaluated bytes, its name), one per static; its id"
   [def]
   (when *allocs*
     (let [k [:static def]
           id (or (get-in @*allocs* [:ids k])
-                 (let [[bs align] (if *static-bytes-deferred*
+                 (let [[bs align] (if (or *static-bytes-deferred* *static-bytes-defer-own*)
                                     (try (static-bytes def)
                                          (catch arbace.lang.ExceptionInfo e
                                            (if (str/starts-with? (str (.getMessage e)) "build: unsupported a static's value")
@@ -2183,7 +2242,22 @@
                         [bb (list 'cast (str "PointerCoercion(" (:cast x) (if (:from-cast x) ", AsCast)" ", Implicit)")) (op-form s) (ty-form (:ty x)))])
     :repeat (let [n (c/print-const (:count x))]
               (if (= "0" (str n))
-                (unsupported "a zero-length repeat")
+                ;; K2 (G11): build_zero_repeat (rustc_mir_build's as_rvalue, 1.99.1): a constant operand nothing; else the operand
+                ;; evaluated, a moved one dropped (Drop, unwind Continue, its cleanup diverged), and recorded as moved; the value
+                ;; the empty array `Aggregate(Array(T), [])`
+                (let [v (:value x)
+                      bb (if (= :constant (category v))
+                           bb
+                           (let [[bb o] (as-operand bb scope v :no)
+                                 bb (if (= :move (first o))
+                                      (let [ok (start-new-block!)]
+                                        (terminate! bb (list 'drop (place-form (second o)) ok '(continue) false nil))
+                                        (diverge-from! bb)
+                                        ok)
+                                      bb)]
+                             (record-operands-moved! [o])
+                             bb))]
+                  [bb (list 'aggregate (list 'array (ty-form (:ty v))) [])])
                 (let [[bb o] (as-operand bb scope (:value x) :no)]
                   ;; RF15: the count's constant kept for an instance's substitution (a const parameter: `[0; R]`)
                   [bb (with-meta (list 'repeat (op-form o) (str n)) {:count (:count x)})])))
@@ -3635,12 +3709,21 @@
 
 (def ^:dynamic *span-origin* nil)   ; RF12: a span of a macro's output -> its place (arbace.rust.front.expand/virtual-origin)
 
+(def ^:dynamic *own-src-prefix*
+  "K2: the prefix a macro's file takes in std's names (`/rustc/HASH/`, the sysroot's remapped sources) where the crate being
+  built is that macro's own (core-check's core: rustc builds it from `library/`, core_flags' --remap-path-prefix), dropped from a
+  span's file; nil keeps every file"
+  nil)
+
+(defn- span-file [^String f]
+  (if (and *own-src-prefix* (str/starts-with? f *own-src-prefix*)) (subs f (count *own-src-prefix*)) f))
+
 (defn- span-text [sp]
   (cond (and *span-origin* (vector? sp) (= 4 (count sp)) (*span-origin* sp)) (span-text (*span-origin* sp))
-        (and (vector? sp) (= 5 (count sp))) (let [[f l1 c1 l2 c2] sp] (str f ":" l1 ":" c1 ": " l2 ":" c2))
+        (and (vector? sp) (= 5 (count sp))) (let [[f l1 c1 l2 c2] sp] (str (span-file f) ":" l1 ":" c1 ": " l2 ":" c2))
         ;; RF12: a place in a macro's definition as the expansion writes it ((span FILE l1 c1 l2 c2 MARK))
         (and (seq? sp) (= 'span (first sp)) (string? (second sp)) (not (str/starts-with? (second sp) "<")))
-        (let [[_ f l1 c1 l2 c2] sp] (str f ":" l1 ":" c1 ": " l2 ":" c2))
+        (let [[_ f l1 c1 l2 c2] sp] (str (span-file f) ":" l1 ":" c1 ": " l2 ":" c2))
         (vector? sp) (let [[l1 c1 l2 c2] sp] (str *root-file* ":" l1 ":" c1 ": " l2 ":" c2))
         :else (if (System/getenv "SPAN_DEBUG") (str "?" (pr-str sp)) "?")))
 
@@ -3672,6 +3755,8 @@
         ;; queue 600c: construct_fn's spread_arg, an `extern "rust-call"` function's last argument (not a closure's: the HACK that
         ;; makes a closure's ABI Rust), untupled by codegen (core's `impl FnOnce<A> for &mut F`'s call_once in a dependency's unit)
         b (if (and (map? (:node d)) (not= "Closure" (str (:kind d))) (= "rust-call" (get-in (:node d) [:header :abi]))) (assoc b :spread-arg n-args) b)
+        ;; K2 (G6): a C-variadic definition (FnSig::c_variadic): its last argument the VaList of its `...`, which codegen starts
+        b (if (and (map? (:node d)) (not= "Closure" (str (:kind d))) (some :c-variadic (:params (:node d)))) (assoc b :c-variadic true) b)
         ;; queue 565: the values' drop spans by local (schedule-drop!'s), for ElaborateDrops' Drop::drop calls
         b (if-let [ds (not-empty (:drop-spans (st)))] (assoc b :drop-spans ds) b)
         b (if (and *uninit-drops?* (*uninit-drops?* d)) (assoc b :uninit-drops true) b)
@@ -4056,7 +4141,7 @@
                              :block-context [] :check-overflow (boolean (or (:overflow-checks opts)
                                                                                ;; Builder::new: `#[rustc_inherit_overflow_checks]` checks too
                                                                                (some #(= "rustc_inherit_overflow_checks" (:unparsed %)) (:attrs (:node d)))))})]
-          (let [params (mapv (fn [p t] {:pat (lower-pattern (:pat p)) :ty t}) (:params n) (:inputs sig))
+          (let [params (mapv (fn [p t] {:pat (lower-pattern (:pat p)) :ty t}) (:params n) (if closure? (:inputs sig) (c/body-inputs n sig)))
                 params (if closure? (into [{:pat nil :ty env-ty}] params) params)
                 ;; (thir/cx's coroutine without parameters: a `()` resume argument)
                 params (if (and co (= 1 (count params))) (conj params {:pat nil :ty unit-ty}) params)

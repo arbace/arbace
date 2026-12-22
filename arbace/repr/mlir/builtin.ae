@@ -94,13 +94,16 @@
     (if (and (not trailing) (not pretty))
       (let [^java.util.HashSet as (if (= what :attr) (l/attr-aliases st) (l/type-aliases st))]
         (when-not (.contains as ident) (l/wrong-token! st (str "undefined symbol alias id '" ident "'")))
-        (list (if (= what :attr) 'attr-alias 'type-alias) ident))
+        ;; the use's place, for a refusal of what the alias expands to (lex/alias-at; 857's review, R5)
+        (with-meta (list (if (= what :attr) 'attr-alias 'type-alias) ident) {:mlir/at start}))
       (let [body-end (when trailing
-                       (let [b (l/dialect-body-end s end)]
+                       (let [b (l/body-end-in st end)]
                          (if (vector? b) (l/fail! st (b 2)) b)))
-            data (cond (not pretty) (subs s (inc end) (dec (long body-end)))
-                       trailing (subs s (+ start 2 dot) (long body-end))
-                       :else (subs ident (inc dot)))]
+            ;; the data's text made when the symbol stays opaque, not before the dialect's parser runs (queue 847's review:
+            ;; a dialect type nested a million deep copied its whole body at each level, out of memory before the bound)
+            data-of (fn [] (cond (not pretty) (subs s (inc end) (dec (long body-end)))
+                                 trailing (subs s (+ start 2 dot) (long body-end))
+                                 :else (subs ident (inc dot))))]
         (when body-end (l/reset-at! st body-end))
         (let [data-start (long (cond (not pretty) (inc end) :else (+ start 2 dot)))
               hook (if-let [dd (get *dynamic-dialects* dialect)] (fn [st what _ ds t] ((:parse dd) st what dialect ds t)) @dialect-hook)
@@ -114,12 +117,14 @@
                                     (catch arbace.lang.ExceptionInfo e (l/reset-at! st cur) (l/set-prev-end! st pe) (throw e)))]
                          (l/reset-at! st cur) (l/set-prev-end! st pe)
                          v))]
-          (when-not custom
-            ;; parseExtendedSymbol's loc: the symbol data's start in the pretty form, else the `#`/`!` token's
-            (check-opaque! st what dialect data t (if pretty data-start start)))
-          (cond custom custom
-                (= what :attr) (if t (list 'opaque-attr dialect data t) (list 'opaque-attr dialect data))
-                :else (list 'opaque-type dialect data))))))))
+          (if custom
+            custom
+            (let [data (data-of)]
+              ;; parseExtendedSymbol's loc: the symbol data's start in the pretty form, else the `#`/`!` token's
+              (check-opaque! st what dialect data t (if pretty data-start start))
+              (if (= what :attr)
+                (if t (list 'opaque-attr dialect data t) (list 'opaque-attr dialect data))
+                (list 'opaque-type dialect data))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; types (TypeParser.cpp)
@@ -238,7 +243,9 @@
 (defn parse-type
   "Parser::parseType."
   [st]
-  (if (l/is? st :lparen) (parse-function-type st) (parse-non-fn-type st)))
+  ;; charged 2 (queue 847's review, H1: a type's level costs 6 or 7 evaluated calls)
+  (l/charged st 2
+  (if (l/is? st :lparen) (parse-function-type st) (parse-non-fn-type st))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; attributes (AttributeParser.cpp)
@@ -317,7 +324,8 @@
   i64; a float type refuses a decimal literal (parseFloatFromIntegerLiteral), an integer type one out of its range."
   [st v type pos neg]
   (let [r (typed 'int v st type)
-        t (nth r 2 nil)]
+        ;; the type seen through its aliases (193's review, finding 4: `300 : !u`, `!u = i8`, passed); the form keeps the alias
+        t (l/resolve-type-alias st (nth r 2 nil))]
     (when (and (contains? float-types t) (not (string? v)))
       (l/fail! st "unexpected decimal integer literal for a floating point value" pos
                [[pos "add a trailing dot to make the literal a float"]]))
@@ -329,6 +337,7 @@
   "TensorLiteralParser::parseElement: a number (decimal), `(int \"0x..\")`, `(float \"1.5\")`, a boolean, a string,
   `(cplx A B)`."
   [st]
+  (l/nested st
   (case (l/kind st)
     :kw (cond (l/kw? st "true") (do (l/consume! st) true)
               (l/kw? st "false") (do (l/consume! st) false)
@@ -347,14 +356,15 @@
                   (let [b (element st)]
                     (l/expect! st :rparen "expected ')' after complex elements")
                     (list 'cplx a b))))
-    (l/fail! st "expected element literal of primitive type")))
+    (l/fail! st "expected element literal of primitive type"))))
 
 (defn- tensor-list [st]
+  (l/nested st
   (let [first-dims (volatile! ::ck/none)]
     (l/comma-list st :lsquare :rsquare ""
                   #(let [x (if (l/is? st :lsquare) (tensor-list st) (element st))]
                      (ck/check-list-dims! st first-dims (ck/literal-shape x))
-                     x))))
+                     x)))))
 
 (defn- tensor-literal
   "TensorLiteralParser::parse: a string (with `allow-hex`: the hex blob or a string splat), a nested vector, an element."
@@ -372,20 +382,15 @@
   (when (and (seq? t) (#{'tensor 'vector 'memref} (first t)) (vector? (second t)))
     (mapv #(if (vector? %) (first %) %) (second t))))
 
-(defn- resolve-type-alias [st t]
-  (if (and (seq? t) (= 'type-alias (first t))) (or (.get (l/type-alias-values st) (second t)) t) t))
-
-(defn- resolve-attr-alias [st a]
-  (if (and (seq? a) (= 'attr-alias (first a))) (or (.get (l/attr-alias-values st) (second a)) a) a))
-
 (defn- dense-element-ok?
   "DenseElementTypeInterface::convertFromAttribute's test for a builtin element type `et` (BuiltinTypes.cpp:142, :166,
   BuiltinTypeInterfaces.cpp:42, :81): an integer or index type takes an IntegerAttr of that type, a float type a FloatAttr of
   it, a complex type a two-element array of its element's; true, false, or nil (a dialect element type: not checked)."
   [st et a]
-  (let [a (resolve-attr-alias st a)
-        et (resolve-type-alias st et)
-        attr-type (fn [h] (cond (and (seq? a) (= h (first a))) (nth a 2 (if (= h 'int) 'i64 'f64))
+  (let [a (l/resolve-attr-alias st a)
+        et (l/resolve-type-alias st et)
+        ;; the attribute's own type seen through its aliases too (193's review, finding 6: `[1 : !e, 2 : !e]` refused)
+        attr-type (fn [h] (cond (and (seq? a) (= h (first a))) (l/resolve-type-alias st (nth a 2 (if (= h 'int) 'i64 'f64)))
                                 (and (= h 'int) (boolean? a)) 'i1
                                 :else ::none))]
     (cond
@@ -444,7 +449,7 @@
     ;; parseDenseElementsAttrTyped: dense<TYPE : ELEMENTS>, the elements attributes nested by the type's shape
     (let [tpos (l/tstart st)
           t (parse-type st)
-          rt (resolve-type-alias st t)
+          rt (l/resolve-type-alias st t)
           builtin-shaped (and (seq? rt) (contains? '#{tensor vector memref} (first rt)))
           _ (when (and (not builtin-shaped) (or (symbol? rt) (and (seq? rt) (contains? '#{fn complex tuple} (first rt)))))
               ;; a builtin type that is no ShapedType (AttributeParser.cpp:980)
@@ -541,6 +546,8 @@
   dialect attribute, and the value takes the type)."
   ([st] (parse-attr st nil))
   ([st type]
+  ;; charged 2 (queue 847's review, H1: an attribute's level costs 6 evaluated calls)
+  (l/charged st 2
   (case (l/kind st)
     :kw (let [w (l/spelling st)]
           (case w
@@ -594,7 +601,7 @@
                            (let [t (elements-type st type)]
                              (when-let [rt (ck/elements-literal-type! st loc t)]
                                (ck/check-sparse-literals! st ifrom ito ind vfrom vto vals rt))
-                             (check-sparse! st loc ind vals (resolve-type-alias st t))
+                             (check-sparse! st loc ind vals (l/resolve-type-alias st t))
                              (list 'sparse ind vals t)))))
             "strided" (parse-strided st)
             "distinct" (let [dloc (l/tstart st)]
@@ -631,7 +638,7 @@
               (let [t (cond type type (l/consume-if! st :colon) (parse-type st))]
                 (if (and t (not= t 'none)) (list 'str v t) v)))
     :at (parse-symbol-ref st)
-    (if (type-start? st) (parse-type st) (l/wrong-token! st "expected attribute value")))))
+    (if (type-start? st) (parse-type st) (l/wrong-token! st "expected attribute value"))))))
 
 (defn parse-optional-attr
   "Parser::parseOptionalAttribute: an attribute, a type, or nil when neither starts here."
@@ -678,6 +685,7 @@
 (defn parse-location
   "Parser::parseLocationInstance."
   [st]
+  (l/nested st
   (case (l/kind st)
     :hash (parse-extended st :attr)
     :string (parse-name-or-file st)
@@ -697,4 +705,4 @@
                           (if meta (list 'fused-loc locs meta) (list 'fused-loc locs))))
             "unknown" (do (l/consume! st) 'unknown-loc)
             (l/wrong-token! st "expected location instance"))
-    (l/wrong-token! st "expected location instance")))
+    (l/wrong-token! st "expected location instance"))))

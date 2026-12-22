@@ -75,6 +75,12 @@
 #                                 os.Exit exits, an uncaught panic is reported as gc's (status 2).
 #                                 goi: unsupported: REASON (status 125) for what goi does not run
 #                                 yet, goi: error: MESSAGE (126) for its failures
+#                                 An import neither listed nor interpretable from the digest is
+#                                 read from ROOT/go/PATH.ae; GOI_CHECK_CACHE=DIR: a package whose
+#                                 whole check passed before under the same key checked without
+#                                 its plain functions' bodies, each checked on its first call
+#                                 (GOI-SPEC.md §2.7, queue 766: none for a package importing one
+#                                 from ARBACE_PATH; GOI_CHECK_CACHE_TRACE: hit, miss or off)
 #   bin/goi check [--record] [--jobs N] [--essential] [--only REGEX] [--list FILE]
 #                                 the check (§11): the run programs of $GOROOT/test (repr/go's
 #                                 conversion, the corpus linux-test: bin/repr-go read --corpus
@@ -127,6 +133,13 @@
 #                                 program in no class) is also printed on a line of its own, `   failing: ID`
 #                                 (read with sed -nE 's/^   failing: (.+)$/\1/p'). --essential: the
 #                                 programs of test/goi/essential.txt (GS12, the essential gate's).
+#                                 675: goi evaluates for its target, linux/amd64 (gc's references
+#                                 too, by target_env); a host that does not run the target's
+#                                 executables (not x86_64; GOI_REF=gc|golden forces either) judges
+#                                 each run program by its test's own verdict instead of gc's run
+#                                 (status 0, stdout and stderr together the golden .out, or
+#                                 nothing), says so, and records nothing (GOI-SPEC.md, "Since v1:
+#                                 one target on every host")
 #                                 GR7b: and its errorcheck programs (the corpus linux-errtest:
 #                                 bin/repr-go read --corpus linux-errtest when missing), each
 #                                 checked by goi's checker without running (arbace.go.run
@@ -208,7 +221,9 @@
 # generator instead), ARBACE_GOROOT (TamaGo's Go tree, for --gc and the linux corpora's
 # conversion), GOI_GCFLAGS (a run's go build flags, as check passes a run action's: -gcflags=-d=maymorestack=PKG.FN
 # calls FN at each function's entry as gc's prologue hook does, arbace.go.run), GOI_DIGEST (a table's digest file read by goi in place of the executable's: a new list's
-# interpretable packages checked before a build; GOI-SPEC.md, "Since v1: weak and unique, type literals written whole").
+# interpretable packages checked before a build; GOI-SPEC.md, "Since v1: weak and unique, type literals written whole"),
+# GOI_REF (gc: run programs judged against gc's runs of the target's executables, golden: against their tests' golden output;
+# default gc on an x86_64 host, else golden).
 set -euo pipefail
 export CGO_ENABLED=0 # Go's builds never use cgo (doc/go/BOX-NOTES.md, "... cgo dropped", 2026-10-16)
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -370,10 +385,68 @@ run_exe() {
   echo "$exe"
 }
 
-# gc_env: Go's environment for gc's builds of printed forms (TamaGo's go1.27.1, GOPATH mode)
+# goi's target (675, the user 2026-12-16): the configuration goi evaluates programs for on every host (arbace.go.repl/config:
+# linux/amd64, GOAMD64=v1), the records' (check-linux-amd64.edn, check-aot-linux-amd64.edn); gc's references are built for it
+target_env="GOOS=linux GOARCH=amd64 GOAMD64=v1"
+
+# target_runs: whether this host runs the target's executables (gc's references): an x86_64 host. GOI_REF=gc requires gc's
+# runs, GOI_REF=golden judges by the tests' golden output (gc_ref) on any host
+target_runs() {
+  case ${GOI_REF:-} in
+    gc) return 0 ;;
+    golden) return 1 ;;
+  esac
+  [ "$(uname -m)" = x86_64 ]
+}
+
+# fma_tests, target_fma (675-M6 (d)): goi's math is gc's linux/amd64 math on a CPU with AVX and FMA, the records' host
+# (go/arbace/gomath/gcamd64); gc's own Exp takes exp_amd64.s's other path on an amd64 without them (exp_amd64.go's useFMA),
+# so the tests of test/goi/run whose expected output is that math's last bits are gc's only on such a CPU. Elsewhere gc's
+# run of them differs by design: test/goi/divergences.edn's :gc-amd64-no-fma, never a failure nor regenerated
+fma_tests=" mathbits "
+target_fma() {
+  grep -qw fma /proc/cpuinfo 2>/dev/null && grep -qw avx /proc/cpuinfo 2>/dev/null \
+    && ! printf '%s\n' "${GODEBUG:-}" | tr , '\n' | grep -qx 'cpu\.\(fma\|avx\)=off'
+}
+
+# gc's reference of a run program, the arch it is built for (after-tag items 285, 412), gc_ref's here and wai's gorun_ref's
+# (bin/lib/wai/go-run.bash takes these definitions from this text, as it takes stderr_head and run_env: one key for both;
+# here rather than in a library of bin/lib/ so that the gate's inputs of goi and wai-go, which name bin/goi, cover them):
+#   gcref_arch         the GOARCH gc's reference is built for: the host's (uname -m; else `go env GOHOSTARCH` of $goroot), or
+#                      GCREF_GOARCH's (the fixtures' exec-format case, test/wasm/gcref-test.bash). A linux/amd64 reference
+#                      cannot be executed on the arm64 host (status 126, "Exec format error")
+#   gcref_goarch_env   the GOARCH word of gc's environment, with amd64's GOAMD64=v1
+#   gcref_key_arch     the key's arch line: nothing for amd64 (its key stays the one goi's and the main host's stores hold),
+#                      "goarch: ARCH" for another
+#   gcref_noexec REF   status 0 when the reference REF (its exit, err.raw) holds no verdict: gc's program could not be executed
+#                      here (status 126, or the shell's "cannot execute binary file" / ENOEXEC's "Exec format error"). Such a
+#                      reference is never cached, and a cached one is not taken
+gcref_arch() {
+  [ -z "${GCREF_GOARCH:-}" ] || { echo "$GCREF_GOARCH"; return 0; }
+  case $(uname -m) in x86_64|amd64) echo amd64 ;; aarch64|arm64) echo arm64 ;; *) env GOROOT="$goroot" "$goroot/bin/go" env GOHOSTARCH ;; esac
+}
+
+gcref_goarch_env() {
+  local a; a=$(gcref_arch)
+  echo GOARCH="$a"
+  [ "$a" != amd64 ] || echo GOAMD64=v1
+}
+
+gcref_key_arch() {
+  local a; a=$(gcref_arch)
+  [ "$a" = amd64 ] || echo "goarch: $a"
+}
+
+gcref_noexec() {
+  { [ -f "$1/exit" ] && [ "$(cat "$1/exit")" = 126 ]; } || grep -qs 'cannot execute binary file\|Exec format error' "$1/err.raw"
+}
+# goi does not use them: its references are built for goi's target, linux/amd64 (target_env above; 675, the user
+# 2026-12-16), so 285/412's goi half is superseded by 675; bin/lib/wai/go-run.bash takes them from this text for wai alone
+
+# gc_env: Go's environment for gc's builds of printed forms (TamaGo's go1.27.1, GOPATH mode), for goi's target
 gc_env() {
   echo GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GO111MODULE=off GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 \
-    GOOS=linux GOARCH=amd64 GOAMD64=v1 GOCACHE="${GOI_GOCACHE:-$(env GOROOT="$goroot" "$goroot/bin/go" env GOCACHE)}"
+    $target_env GOCACHE="${GOI_GOCACHE:-$(env GOROOT="$goroot" "$goroot/bin/go" env GOCACHE)}"
 }
 
 # run_env: the environment Go's test driver gives a run test's program (cmd/internal/testdir's runcmd:
@@ -436,6 +509,10 @@ fatal error: stack overflow'
 run_tests() {
   local gc="" regen="" exe t n f pass=0 failn=0 st
   for a in "$@"; do case $a in --gc) gc=1 ;; --regen) regen=1; gc=1 ;; esac; done
+  # 675: the expected outputs are gc's runs on goi's target; a host that does not run its executables cannot make them
+  if [ -n "$gc" ] && ! target_runs; then
+    echo "goi test: --gc and --regen run gc's builds for goi's target ($target_env): this host ($(uname -m)) does not run them" >&2; return 1
+  fi
   exe=$(run_exe) || return 1
   t=$root/.tmp/goi-test/run
   mkdir -p "$t"
@@ -452,7 +529,14 @@ run_tests() {
       st=0; (cd "$goroot/test" && timeout 60 "$t/$n.gc/exe" > "$t/$n.gc/out" 2> "$t/$n.gc/err.raw") || st=$?
       echo $st > "$t/$n.gc/exit"
       stderr_head "$t/$n.gc/err.raw" > "$t/$n.gc/err"
-      if [ -n "$regen" ]; then
+      if [[ $fma_tests == *" $n "* ]] && ! target_fma; then
+        # 675-M6 (d): gc's math here is not the records' host's; goi's run below is still judged by the expected output
+        if cmp -s "$t/$n.gc/out" "${f%.ae}.out"; then
+          echo "goi test: gc's run of $n equals its expected output on a CPU without AVX and FMA (:gc-amd64-no-fma expects it to differ)" >&2
+        else
+          echo "goi test: gc's run of $n differs from its expected output in $(diff "$t/$n.gc/out" "${f%.ae}.out" | grep -c '^<') lines: this CPU has no AVX and FMA, test/goi/divergences.edn's :gc-amd64-no-fma (not regenerated)" >&2
+        fi
+      elif [ -n "$regen" ]; then
         cp "$t/$n.gc/out" "${f%.ae}.out"; cp "$t/$n.gc/err" "${f%.ae}.err"; cp "$t/$n.gc/exit" "${f%.ae}.exit"
       elif ! cmp -s "$t/$n.gc/out" "${f%.ae}.out" || ! cmp -s "$t/$n.gc/err" "${f%.ae}.err" || ! cmp -s "$t/$n.gc/exit" "${f%.ae}.exit"; then
         echo "goi test: gc's run of $n differs from its expected output (bin/goi test --regen)" >&2; failn=$((failn + 1)); continue
@@ -476,13 +560,13 @@ run_tests() {
   st=0
   ARBACE_PATH=$root/test/goi/repl-pkgs${ARBACE_PATH:+:$ARBACE_PATH} "$exe" "$root/test/goi/repl.ae" > "$t/repl.txt" 2>&1 || st=$?
   tail -1 "$t/repl.txt"
-  [ "$st" = 0 ] || { grep -v '^goi repl:' "$t/repl.txt" | head -40 >&2; failn=$((failn + 1)); }
+  [ "$st" = 0 ] || { grep -v -m 40 '^goi repl:' "$t/repl.txt" >&2; failn=$((failn + 1)); }
   # every user std package importable at the REPL (GR8a: test/goi/std.ae), the packages out of
   # scope and internal ones refused
   st=0
   "$exe" "$root/test/goi/std.ae" > "$t/std.txt" 2>&1 || st=$?
   tail -1 "$t/std.txt"
-  [ "$st" = 0 ] || { grep -v '^goi std:' "$t/std.txt" | head -40 >&2; failn=$((failn + 1)); }
+  [ "$st" = 0 ] || { grep -v -m 40 '^goi std:' "$t/std.txt" >&2; failn=$((failn + 1)); }
   # GOI-SPEC.md §1.4's session typed at the REPL (GR5), against its transcript
   "$exe" < "$root/test/goi/session.in" 2>&1 | sed -e '1s/^Arbace [^ ]* ([0-9a-f]\{7\})$/Arbace DESCRIBE (HASH)/' > "$t/session.out"
   if cmp -s "$t/session.out" "$root/test/goi/session.expected"; then
@@ -536,9 +620,12 @@ gc_ref() {
   local p=$1 f=$2 tmo=$3 g=$goroot/test/$1 files=() x key gst
   for x in $(sed -n 's/^ *:files \[\(.*\)\]$/\1/p' "$f" | tr -d '"'); do files+=("$x"); done
   [ ${#files[@]} -gt 0 ] || files=("$(basename "$p")")
+  # 675: the target (gc_env's GOOS, GOARCH, GOAMD64) in the key, so that a reference built for another is never taken for it
   key=$( { cat "$goroot/VERSION"; for x in "${files[@]}"; do echo "$x"; cat "$(dirname "$g")/$x"; done
            echo "flags:"; printf '%s\n' ${bflags[@]+"${bflags[@]}"}; echo "args:"; printf '%s\n' ${args[@]+"${args[@]}"}
-           declare -f stderr_head run_env; } | sha256sum | cut -c1-24)
+           echo "target: $target_env"; declare -f stderr_head run_env; } | sha256sum | cut -c1-24)
+  # a host that does not run the target's executables (target_runs: check's goi_golden): the test's own verdict instead
+  if [ -n "${goi_golden:-}" ]; then golden_ref "$p" "$key"; return; fi
   ref=$gcwork/gcref/$key
   [ -f "$ref/exit" ] && return 0
   rt=$ref.tmp.$$; rm -rf "$rt"; mkdir -p "$rt"
@@ -557,6 +644,36 @@ gc_ref() {
   fi
   rm -f "$rt/exe"
   ref_commit "$rt" "$ref" exit
+}
+
+# golden_ref PROGRAM KEY (675): on a host that does not run goi's target's executables (an arm64 host, the target linux/amd64:
+# no binfmt or emulator is assumed), the reference of a run program is its test's own verdict as Go's test driver judges gc's
+# run (cmd/internal/testdir's run action): status 0, and standard output and error read together the golden .out, or nothing
+# without one. The reference made of it (ref, a DERIVED marker in it): exit 0, out the golden output (or empty), err empty;
+# run_verdict judges a run against it with its two streams together. It cannot tell standard output from standard error, nor
+# a test gc's own run fails on the target (none in check-linux-amd64.edn: its 4 skips are errorcheck programs, judged by gc's
+# compile, which any host runs). In $gcwork/golden (remade by each check), by gc_ref's key
+golden_ref() {
+  local p=$1 rt
+  ref=$gcwork/golden/$2
+  [ -f "$ref/exit" ] && return 0
+  rt=$ref.tmp.$$; rm -rf "$rt"; mkdir -p "$rt"
+  if [ -f "$goroot/test/${p%.go}.out" ]; then cp "$goroot/test/${p%.go}.out" "$rt/out"; echo ok > "$rt/golden"; else : > "$rt/out"; echo none > "$rt/golden"; fi
+  : > "$rt/err"; : > "$rt/err.raw"; : > "$rt/DERIVED"
+  echo 0 > "$rt/exit"
+  ref_commit "$rt" "$ref" exit
+}
+
+# interleaves A B C (675): whether C's lines are A's and B's interleaved, each in its order (the test driver reads standard
+# output and error as one stream); up to a million pairs of lines, else no
+interleaves() {
+  awk 'FNR == 1 { n++ } n == 1 { a[++na] = $0; next } n == 2 { b[++nb] = $0; next } { c[++nc] = $0 }
+       END { if (na + nb != nc || (na + 1) * (nb + 1) > 1000000) exit 1
+             ok[0, 0] = 1
+             for (i = 0; i <= na; i++) for (j = 0; j <= nb; j++) {
+               if (i == 0 && j == 0) continue
+               v = (i > 0 && ok[i - 1, j] && a[i] == c[i + j]) || (j > 0 && ok[i, j - 1] && b[j] == c[i + j]); ok[i, j] = v }
+             exit !ok[na, nb] }' "$@"
 }
 
 # gc_ref_fails REF: why gc's own run, the reference REF (gc_ref's), does not pass the test as Go's
@@ -718,6 +835,17 @@ check_one() {
 # exit, out, err): ID<TAB>pass, or fail and the reason
 run_verdict() {
   local id=$1 st=$2 r=$3 rd=$4 reason
+  # 675: a reference derived from the test's golden output (golden_ref): the run's two streams together against it
+  if [ -f "$rd/DERIVED" ]; then
+    if [ "$st" = 0 ] && { cat "$r.out" "$r.err.raw" | cmp -s - "$rd/out" \
+         || { [ -s "$r.out" ] && [ -s "$r.err.raw" ] && interleaves "$r.out" "$r.err.raw" "$rd/out"; }; }; then
+      printf '%s\tpass\t\n' "$id"
+    else
+      printf '%s\tfail\tstatus %s (the test'"'"'s 0), standard output and error %s the golden output (no gc run: the target'"'"'s)\n' \
+        "$id" "$st" "$(cat "$r.out" "$r.err.raw" | cmp -s - "$rd/out" && echo "as" || echo "not")"
+    fi
+    return
+  fi
   if [ "$st" = "$(cat "$rd/exit")" ] && cmp -s "$r.out" "$rd/out" && cmp -s "$r.err" "$rd/err"; then
     printf '%s\tpass\t\n' "$id"
   else
@@ -767,75 +895,10 @@ controls_judged() {
 # already. program.edn's go line is the main package's language version (runindir's go.mod's).
 # A package's other files (assembly: :other-files) are copied from the test's directory ORIG,
 # where the converter left them; a package's files named *_test.go, which Go's test driver compiles
-# as any other and go build leaves out, are renamed *_test_.go
+# as any other and go build leaves out, are renamed *_test_.go. test/goi/dir_root.ae on the tools' host (hexe), since queue 762:
+# a python3 program before, the host's interpreter at check time (CLAUDE.md)
 aot_dir_root() {
-  python3 -I -c '
-import os, re, sys
-root, main, orig = sys.argv[1:4]
-files = []
-for d, _, fs in os.walk(root):
-    for x in sorted(fs):
-        if x.endswith(".ae"): files.append(os.path.join(d, x))
-text = {f: open(f, encoding="utf-8").read() for f in files}
-pkg = {f: t for f, t in text.items() if re.search(r"^\(go/package ", t, re.M)}
-mainf = os.path.join(root, main)
-for f, t in list(pkg.items()):
-    if f != mainf and re.search(r"^\(go/package main\b", t, re.M):
-        os.remove(f); del pkg[f]; del text[f]
-local = {}
-import shutil
-for f, t in pkg.items():
-    m = re.search(r"^  :other-files \[(.*)\]$", t, re.M)
-    if not m: continue
-    others = re.findall(r"\"([^\"]*)\"", m.group(1))
-    gofiles = re.findall(r"\"([^\"]*)\"", re.search(r"^  :files \[(.*)\]$", t, re.M).group(1))
-    src = next((d for d, _, fs in os.walk(orig) if all(x in fs for x in others + gofiles)), None)
-    if src is None: sys.exit("no directory of %s holds %s" % (orig, " ".join(others + gofiles)))
-    for x in others: shutil.copyfile(os.path.join(src, x), os.path.join(f[:-3], x))
-ren = lambda t: re.sub(r"\"([^\"/]*)_test\.go\"", lambda m: "\"%s_test_.go\"" % m.group(1), t)
-for f in list(text):
-    t = text[f]
-    if f in pkg:
-        t = re.sub(r"^  :files \[.*\]$", lambda m: ren(m.group(0)), t, flags=re.M)
-    else:
-        t = re.sub(r"^(\(in-ns [^)]*\) )?\(go/file \"[^\"]*\"", lambda m: ren(m.group(0)), t, flags=re.M)
-    text[f] = t
-for t in pkg.values():
-    m = re.search(r"^  :local-imports \{(.*)\}$", t, re.M)
-    if m:
-        kv = re.findall(r"\"((?:[^\"\\]|\\.)*)\"", m.group(1))
-        local.update(zip(kv[0::2], kv[1::2]))
-mt = text[mainf]
-mpath = re.search(r"^  :path \"([^\"]*)\"", mt, re.M).group(1)
-lang = re.search(r":lang \"go([0-9.]+)\"", mt)
-module = "test" if mpath == "main" else mpath
-if mpath == "main":
-    text[mainf] = re.sub(r"^  :path \"main\"", "  :path \"test\"", mt, count=1, flags=re.M)
-def imports(t):
-    # the :imports vectors of the go/file forms: their local paths resolved
-    out, i = [], 0
-    for m in re.finditer(r":imports \[", t):
-        if m.start() < i: continue
-        j, depth = m.end(), 1
-        while depth:
-            c = t[j]
-            if c == "\"":
-                j += 1
-                while t[j] != "\"": j += 2 if t[j] == "\\" else 1
-            elif c == "[": depth += 1
-            elif c == "]": depth -= 1
-            j += 1
-        seg = re.sub(r"\"(\./[^\"]*)\"", lambda s: "\"%s\"" % local.get(s.group(1), s.group(1)), t[m.end():j])
-        out.append(t[i:m.end()]); out.append(seg); i = j
-    out.append(t[i:])
-    return "".join(out)
-for f, t in text.items():
-    t2 = imports(t) if f not in pkg else t
-    if t2 != open(f, encoding="utf-8").read(): open(f, "w", encoding="utf-8").write(t2)
-with open(os.path.join(root, "program.edn"), "w", encoding="utf-8") as o:
-    o.write("{:module \"%s\"%s}\n" % (module, " :go \"%s\"" % lang.group(1) if lang else ""))
-print(module)
-' "$1" "$2" "$3"
+  ARBACE_PATH=$root:$root/test${ARBACE_PATH:+:$ARBACE_PATH} GOMEMLIMIT=${GOI_DIR_ROOT_MEM:-1GiB} "${hexe:?}" -m goi.dir-root "$1" "$2" "$3"
 }
 
 # check_dir PROGRAM: one directory test of the check (§11.2, GR4): its action rundir,
@@ -1452,6 +1515,15 @@ check() {
   etsv=$eforms.tsv
   mkdir -p "$cwork/gcref" "$cwork/run" "$cwork/bin"
   : > "$empty"
+  # 675: goi evaluates for its target (linux/amd64) on every host and one record judges every host; a host that does not
+  # run the target's executables judges each run program by its test's own verdict (golden_ref), and records nothing
+  goi_golden=""
+  if ! target_runs; then
+    goi_golden=1
+    [ -z "$record" ] || { echo "bin/goi check: --record needs gc's runs of goi's target ($target_env): this host ($(uname -m)) does not run them" >&2; return 2; }
+    rm -rf "$gcwork/golden"
+    echo "== goi check: this host ($(uname -m)) does not run goi's target's executables ($target_env): each run program judged by its test's own verdict (status 0, standard output and error together the golden .out, or nothing), as Go's test driver judges gc's run, not against gc's run (GOI_REF=gc to require it)" >&2
+  fi
   # the AOT level's runs apart too
   [ -z "$aot" ] || { mkdir -p "$cwork/aot"; cwork=$cwork/aot; }
   mkdir -p "$cwork/bin"
@@ -1553,8 +1625,8 @@ check() {
     fi
   fi
   echo "== goi check: $(wc -l < "$list") programs, $jobs at a time" >&2
-  export -f cover_env cover_settle forms_rel no_forms_row limited limited_cpu program_tmo ref_commit action_parse check_one check_dir check_err check_err_gc check_err_aot run_verdict dir_verdict syn_verdict err_verdict err_aot_verdict controls_of action_of action_words gc_ref gc_ref_fails aot_build aot_dir_root stderr_head gc_env run_env
-  export root goroot rexe hexe cforms cfull dforms cwork gcwork empty aot eforms efull edumps etsv gocmp gocmp_key esyntax eraw
+  export -f cover_env cover_settle forms_rel no_forms_row limited limited_cpu program_tmo ref_commit action_parse check_one check_dir check_err check_err_gc check_err_aot run_verdict dir_verdict syn_verdict err_verdict err_aot_verdict controls_of action_of action_words gc_ref gc_ref_fails golden_ref interleaves aot_build aot_dir_root stderr_head gc_env run_env
+  export root goroot rexe hexe cforms cfull dforms cwork gcwork empty aot eforms efull edumps etsv gocmp gocmp_key esyntax eraw target_env goi_golden
   local t0=$SECONDS
   rm -rf "$cwork"/fail-once.*
   # a job that dies prints no row: xargs's status is not the check's (missing_rows reports the program)
@@ -1622,6 +1694,7 @@ check() {
   err=$(awk -F'\t' '$2=="error"' "$cwork/results.tsv" | wc -l); uns=$(awk -F'\t' '$2=="unsupported"' "$cwork/results.tsv" | wc -l)
   kn=$(awk -F'\t' '$2=="known"' "$cwork/results.tsv" | wc -l); skip=$(awk -F'\t' '$2=="skip"' "$cwork/results.tsv" | wc -l)
   echo "goi check${aot:+ --aot}: $total programs: $pass pass, $fail fail, $err error, $uns unsupported, $kn known, $skip skipped; $((SECONDS - t0)) s"
+  [ -z "$goi_golden" ] || echo "   the run programs judged by their tests' golden output, not gc's runs: this host ($(uname -m)) does not run $target_env's executables"
   { awk -F'\t' '$2=="fail" || $2=="error"' "$cwork/results.tsv" | head -30 | sed 's/^/   /'; } || true
   # the programs with no row (report 002, finding 3): a listed program whose job printed none, and in
   # a whole check (not --essential) a program of the reference this run did not list
@@ -1691,7 +1764,7 @@ check_divergences() {
 # nethttp_gc_env: Go's environment for gc's builds of test/nethttp (a module: the programs import only std)
 nethttp_gc_env() {
   echo GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS=-mod=mod GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 \
-    GOOS=linux GOARCH=amd64 GOAMD64=v1 GOCACHE="${GOI_GOCACHE:-$(env GOROOT="$goroot" "$goroot/bin/go" env GOCACHE)}"
+    $target_env GOCACHE="${GOI_GOCACHE:-$(env GOROOT="$goroot" "$goroot/bin/go" env GOCACHE)}"
 }
 
 # nethttp_one NAME: one program of the net/http corpus (NH1, doc/go/NET-HTTP-SURVEY.md, "As built: NH1"),

@@ -45,6 +45,12 @@
   "libc's functions that take a va_list, by name: the index of that argument (C11 7.21.6, 7.29.2, POSIX, BSD's err.h)."
   {"vprintf" 1 "vfprintf" 2 "vsprintf" 2 "vsnprintf" 3 "vasprintf" 2 "vdprintf" 2 "vscanf" 1 "vfscanf" 2 "vsscanf" 2
    "vwprintf" 1 "vfwprintf" 2 "vswprintf" 3 "vwscanf" 1 "vfwscanf" 2 "vswscanf" 2 "vsyslog" 2 "verr" 2 "verrx" 2 "vwarn" 1 "vwarnx" 1})
+;; K2 (doc/core/SPEC.md §15.5, G6): rustc's IR as rust-front's codegen writes it (arbace.rust.front.build-run binds it true):
+;; a VaList, `#[rustc_pass_indirectly_in_non_rustic_abis]`, is passed to every function as the address of its storage (a copy's,
+;; or a VaList parameter's, itself such an address), where clang's IR passes a va_list parameter on as the value it received. So
+;; for libc's v* functions (va-list-args), which ci builds with its own va_list (one pointer), the argument is the va_list the
+;; storage holds, as for the storage clang's IR decays (:va-lists)
+(def ^:dynamic *va-list-storage* false)
 (defn- va-overflow "The overflow_arg_area of the SysV va_list at p (its second pointer-sized field), an lvalue." [p]
   (list 'aget (list 'conv '(* (* void)) p) 1))
 
@@ -106,7 +112,7 @@
 
 (def ^:private refused-externals {})
 
-(def ^:private builtin-externals
+(def builtin-externals
   "libatomic's entry points whose signature is gcc's builtin of the same name (n-llvm-indep: clang calls libatomic's
   `bool __atomic_is_lock_free(size_t, void *)` for a size known at run time; gcc's builtin takes the same arguments and ci
   answers it, go/arbace/ci/builtins.ae): the call made to the builtin itself, no prototype declared."
@@ -343,6 +349,12 @@
             body (cond (= k "inf") (list (symbol (str "__builtin_inf" sfx)))
                        (= k "qnan") (list (symbol (str "__builtin_nan" sfx)) "")
                        (= k "snan") (list (symbol (str "__builtin_nans" sfx)) "")
+                       ;; LLVM 23's NaN with a payload, `+nan(0x1)` (the payload less the quiet bit; rust-front's codegen
+                       ;; writes it, fp-form): the builtin with the payload's text, as the hex spelling's below (K2's G4; ci's
+                       ;; __builtin_nan drops the payload today, a NaN all the same)
+                       (and (re-matches #"s?nan\(0x[0-9A-Fa-f]+\)" k) (#{"float" "double"} tn))
+                       (let [[_ s p] (re-matches #"(s?)nan\((0x[0-9A-Fa-f]+)\)" k)]
+                         (list (symbol (str "__builtin_nan" s sfx)) p))
                        :else (refuse :float-format "the NaN " text))]
         (if neg (list '- body) body))
       (and (str/starts-with? text "f0x") (= 20 (- (count text) 3))) (fp80-value (subs text 3))
@@ -884,7 +896,11 @@
                        (list 'conv 'unsigned-__int128 (list '__builtin_bswap64 (list 'conv 'unsigned-long (list '>> x 64)))))))
       (re-matches #"llvm\.fpto[su]i\.sat\.i[0-9]+\.(f32|f64|f80)" nm)
       (let [sgn (= \s (nth nm 9)) rw (int-bits rt) x (a 0)
-            p2 (fn [k] (list '__builtin_ldexpl (list 'lit 'long-double 1.0) k))]
+            ;; the bounds 2^k (k < 129) as double constants (K2's G4: ci has no __builtin_ldexpl): exact in binary64, compared
+            ;; with a float, a double or a long double x without rounding; printed as their shortest digits, which any C reader
+            ;; takes back as 2^k (an `L` constant of the same digits is their decimal to gcc, not 2^k); no long double in the
+            ;; comparison of a float or a double (ci's long double is x87's, in software)
+            p2 (fn [k] (.doubleValue (.shiftLeft BigInteger/ONE (int k))))]
         (when-not (#{8 16 32 64 128} rw) (refuse :intrinsic nm))
         (set-res (if sgn
                    (list '? (list '!= x x) (int-lit 0 rw)
@@ -1055,9 +1071,11 @@
         _ (when-let [c (and gname (get refused-externals gname))] (refuse c "calls " gname))
         cres (when (and res (not= rt 'void)) res)]
     (cond
-      empty-asm []
+      ;; an invoke of an intrinsic or of an empty asm never unwinds: it takes its normal edge, its phi copies with it
+      ;; (after-tag 46, queue 833: the edge was missing, so the invoke fell into the next block)
+      empty-asm (if (= h 'invoke) (edge (:to o)) [])
       (and gname (str/starts-with? gname "llvm."))
-      (intrinsic gname args cres rt)
+      (let [ss (intrinsic gname args cres rt)] (if (= h 'invoke) (into (vec ss) (edge (:to o))) ss))
       :else
       (let [info (when gname (get *globals* gname))
             arg-exprs (vec (for [a args]
@@ -1071,6 +1089,12 @@
             call-sig [rt (vec (map first args)) (boolean variadic) (vec (map #(param-attr % :byval) args))]
             arg-exprs (if-let [i (and *ci* gname (= (quote llvm/declare) (first (:form info))) (va-list-args gname))]
                         (if (< i (count arg-exprs)) (update arg-exprs i va-overflow) arg-exprs)
+                        arg-exprs)
+            ;; K2 (G6): rustc's VaList storage passed to libc's v* functions (*va-list-storage*): the va_list it holds
+            arg-exprs (if-let [i (and *va-list-storage* (not *ci*) gname (= (quote llvm/declare) (first (:form info))) (va-list-args gname))]
+                        (if (and (< i (count arg-exprs)) (not (contains? (:va-lists @*fn*) (typed-value [(first (nth args i)) (peek (nth args i))]))))
+                          (update arg-exprs i #(list 'deref (list 'conv '(* __builtin_va_list) %)))
+                          arg-exprs)
                         arg-exprs)
             direct (and info (= (:kind info) :fn)
                         (let [[drt dps dvar dbv] (:sig info)]

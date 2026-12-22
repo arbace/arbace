@@ -1,0 +1,134 @@
+#!/bin/bash
+# CR8's light proof (doc/core/SPEC.md §20.8): the boundary programs of test/core/bound run by tools/boundrun.
+#   bzip2   bzip2 1.0.8's make-test cases (its tarball fetched by its pin, bin/pyi-clib fetch bzip2) and clib's test case
+#           through today's bridge (clib) and through the boundary unit bzip2 over the library's node program raised to a
+#           flat unit (bin/core-kernel bound-raise, kept by the node program's SHA-256) on CR3's evaluator, byte for byte
+#           against each other and against the tarball's files; the table's controls; BOUND_VIA adds nodes (the boundary
+#           over the node program on ci)
+#   mixed   test/core/bound/mixed.core, C + Scheme as one core program: its flat unit on CR3's evaluator and its node program
+#           on ci, each output test/core/bound/mixed.out byte for byte; the runtime's controls
+#   sources test/core/bound/cross's sources against what the program is made from (review 798 M6): cross.c built again
+#           by ci's builder (CI_NO_MUSL=1 bin/ci nodes) cross.nodes byte for byte, cross.scm dumped by si's dumper
+#           (boundrun dump-side) cross.dump byte for byte (bound, the check, holds cross.core to those two)
+#   cross   test/core/bound/cross.core (§20.12), C + Scheme as one core program, the Scheme side lowered by CR7: si's dump of
+#           cross.scm cross.dump byte for byte; the core run (the flat unit on CR3's evaluator, the lowered unit on CR7's)
+#           and the composed run (cross.nodes on ci, cross.scm on si's evaluator), each judged against the hand-written
+#           expectation test/core/bound/cross.expect (every line with its cause, the status 255, the kinds of the refused
+#           exits) and against cross.out, cross.err (the composed run's record): stdout and stderr apart, the refused kinds
+#           the same in both runs, nothing left to a reference machine (0 fallbacks, 0 forms si compiled) and no handle
+#           live; then the negative controls, each found: a refusal turned off (pass-escape, pass-longjmp, pass-reentry:
+#           the output differs from the expectation), the managed world failing as it delivers an escape (crash-escape:
+#           an internal failure, status 70, never the refusal), a side left to its reference machine (fallback-c,
+#           fallback-scheme: counted), and the runtime's controls (a handle crossing the wrong way, the locks misused, a
+#           longjmp to a returned frame, adoptions refused, a drop outside its locks, the leak check)
+# Every run of the sample has CORE_BOUND_* unset (env -u), a control's own value alone set (review 798: the caller's switch).
+# Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross]...   (default bzip2, mixed and sources: cross's run is a
+# step designed, not added, doc/core/SPEC.md §20.12)
+# Exit status: 0 when every case holds and every control is refused with its message.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+out=$root/.tmp/core-bound
+# the runs in a directory of the sample's own, not the caller's (queue 730)
+mkdir -p "$out/cwd" && cd "$out/cwd" || exit 1
+"$root/bin/lib/core/bound-build" --ensure || exit 1
+run=$out/boundrun
+# the caller's CORE_BOUND_* never reaches a run of the sample's (review 798): each run's env drops them all
+clean=(); for v in $(compgen -e | grep '^CORE_BOUND_' || true); do clean+=(-u "$v"); done
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(bzip2 mixed sources)
+rc=0
+for p in "${parts[@]}"; do
+  case $p in
+    bzip2)
+      "$root/bin/pyi-clib" fetch bzip2 || exit 1
+      . "$root/tools/pyi/clib/bzip2/lib.conf"
+      cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
+      tb=${PYI_CLIB_CACHE:-$cmain/.tmp/cache/clib}/$(basename "$url")
+      s=$out/bzip2-samples
+      if [ ! -f "$s/.sha256" ] || [ "$(cat "$s/.sha256")" != "$sha256" ]; then
+        rm -rf "$s"; mkdir -p "$s"
+        tar -xzf "$tb" -C "$s" --strip-components=1 \
+          "$top/sample1.ref" "$top/sample2.ref" "$top/sample3.ref" "$top/sample1.bz2" "$top/sample2.bz2" "$top/sample3.bz2" || exit 1
+        printf '%s\n' "$sha256" > "$s/.sha256"
+      fi
+      k=$(sha256sum "$root/go/arbace/clib/bzip2/nodes.ae" "$root/arbace/kernel/c.ae" | sha256sum | cut -c1-64)
+      if [ ! -f "$out/bzip2.core" ] || [ "$(cat "$out/bzip2.core.key" 2>"$TMPDIR/bound-sample.err")" != "$k" ]; then
+        "$root/bin/core-kernel" bound-raise bzip2 "$out/bzip2.core" 2>&1 | grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true
+        [ -s "$out/bzip2.core" ] || { echo "bound-sample: raising bzip2 failed" >&2; exit 1; }
+        printf '%s\n' "$k" > "$out/bzip2.core.key"
+      fi
+      echo "bound-sample bzip2: $(date -u +%FT%TZ)"
+      env "${clean[@]}" "$run" bzip2 "$out/bzip2.core" "$s" "${BOUND_VIA:-clib,unit}" || rc=1 ;;
+    mixed)
+      echo "bound-sample mixed: $(date -u +%FT%TZ)"
+      for v in unit nodes; do
+        if env "${clean[@]}" "$run" mixed "$root/test/core/bound/mixed.core" $v > "$out/mixed-$v.out" 2> "$out/mixed-$v.err" \
+           && cmp -s "$out/mixed-$v.out" "$root/test/core/bound/mixed.out"; then
+          echo "   ok   mixed via $v: $(wc -l < "$out/mixed-$v.out") lines, test/core/bound/mixed.out byte for byte"
+        else
+          echo "   FAIL mixed via $v: not test/core/bound/mixed.out ($out/mixed-$v.out, $out/mixed-$v.err)"; rc=1
+        fi
+      done
+      env "${clean[@]}" "$run" mixed "$root/test/core/bound/mixed.core" unit --controls | grep '^   ' || rc=1 ;;
+    sources)
+      echo "bound-sample sources: $(date -u +%FT%TZ)"
+      b=$root/test/core/bound sw=$out/sources; rm -rf "$sw"; mkdir -p "$sw"
+      # ci's builder from inside the program's directory, as cross.nodes was built (its names relative)
+      if (cd "$b" && CI_NO_MUSL=1 "$root/bin/ci" nodes cross.c -o "$sw/cross.nodes") > "$sw/nodes.log" 2>&1 \
+         && cmp -s "$sw/cross.nodes" "$b/cross.nodes"; then
+        echo "   ok   cross.c built by ci's builder: test/core/bound/cross.nodes byte for byte"
+      else echo "   FAIL cross.c's node program is not test/core/bound/cross.nodes ($sw/cross.nodes, $sw/nodes.log)"; rc=1; fi
+      if env "${clean[@]}" "$run" dump-side "$b/cross.core" "$sw/cross.dump" 2> "$sw/dump.err" && cmp -s "$sw/cross.dump" "$b/cross.dump"; then
+        echo "   ok   cross.scm dumped by si's dumper: test/core/bound/cross.dump byte for byte"
+      else echo "   FAIL cross.scm's dump is not test/core/bound/cross.dump ($sw/cross.dump, $sw/dump.err)"; rc=1; fi ;;
+    cross)
+      echo "bound-sample cross: $(date -u +%FT%TZ)"
+      b=$root/test/core/bound cw=$out/cross; rm -rf "$cw"; mkdir -p "$cw"
+      ok() { echo "   ok   $1"; }
+      bad() { echo "   FAIL $1"; rc=1; }
+      if env "${clean[@]}" "$run" dump-side "$b/cross.core" "$cw/cross.dump" 2> "$cw/dump.err" && cmp -s "$cw/cross.dump" "$b/cross.dump"; then
+        ok "cross.scm dumped by si's dumper: test/core/bound/cross.dump byte for byte"
+      else bad "cross.scm's dump is not test/core/bound/cross.dump ($cw/cross.dump, $cw/dump.err)"; fi
+      # the hand-written expectation's texts
+      env "${clean[@]}" "$run" expect "$b/cross.expect" "$cw" || { bad "cross.expect unread"; }
+      # one run: NAME MODE [VAR=VALUE]: stdout, stderr, status and facts apart
+      xrun() { local nm=$1 mode=$2; shift 2
+        env "${clean[@]}" "$@" "$run" cross "$b/cross.core" "$mode" --facts "$cw/$nm.facts" > "$cw/$nm.out" 2> "$cw/$nm.err" < /dev/null
+        echo $? > "$cw/$nm.status"; }
+      fact() { sed -n "s/^$2 //p" "$cw/$1.facts" 2> /dev/null; }
+      # NAME: its output, status and refused kinds the expectation's
+      expected() { cmp -s "$cw/$1.out" "$cw/expect.out" && cmp -s "$cw/$1.err" "$cw/expect.err" \
+                   && [ "$(cat "$cw/$1.status")" = "$(cat "$cw/expect.status")" ] && [ "$(fact "$1" refused)" = "$(cat "$cw/expect.refused")" ]; }
+      xrun composed composed
+      xrun core core
+      if expected core && expected composed && [ "$(fact core fallbacks)" = 0 ] && [ "$(fact core si-compiles)" = 0 ] \
+         && [ "$(fact core handles-live)" = 0 ] && [ "$(fact composed handles-live)" = 0 ] \
+         && cmp -s "$cw/core.out" "$b/cross.out" && cmp -s "$cw/core.err" "$b/cross.err"; then
+        ok "cross as one core program ($(fact core c); $(fact core scheme)) and composed ($(fact composed c); $(fact composed scheme)): each test/core/bound/cross.expect's (stdout $(wc -l < "$cw/core.out") lines and stderr $(wc -l < "$cw/core.err") apart, status $(cat "$cw/core.status"), refused $(fact core refused)) and cross.{out,err} byte for byte; 0 fallbacks, 0 forms si compiled, no handle live"
+      else
+        bad "cross: core status $(cat "$cw/core.status"), composed $(cat "$cw/composed.status"), fallbacks $(fact core fallbacks), si-compiles $(fact core si-compiles), handles live $(fact core handles-live)/$(fact composed handles-live); core $(expected core && echo as || echo NOT as) cross.expect, composed $(expected composed && echo as || echo NOT as) cross.expect, refused [$(fact core refused)] [$(fact composed refused)]; the record $(cmp -s "$cw/core.out" "$b/cross.out" && cmp -s "$cw/core.err" "$b/cross.err" && echo equal || echo DIFFERENT) ($cw)"
+      fi
+      for c in pass-escape pass-longjmp pass-reentry crash-escape; do
+        xrun "$c" core CORE_BOUND_CONTROL=$c
+        if ! expected "$c"; then
+          ok "control $c: found, the run is not cross.expect's (status $(cat "$cw/$c.status"), refused $(fact "$c" refused)): $(diff "$cw/expect.out" "$cw/$c.out" | grep '^[<>]' | head -1)"
+        else bad "control $c: not found, the run as cross.expect's"; fi
+      done
+      st=$(cat "$cw/crash-escape.status")
+      if [ "$st" = 70 ] && grep -q 'internal failure' "$cw/crash-escape.err"; then
+        ok "control crash-escape: an internal failure (status 70: $(head -1 "$cw/crash-escape.err")), never the refusal"
+      else bad "control crash-escape: status $st, not an internal failure"; fi
+      for c in fallback-c fallback-scheme; do
+        xrun "$c" core CORE_BOUND_CONTROL=$c
+        f=$(fact "$c" fallbacks)
+        if [ "${f:-0}" -gt 0 ]; then ok "control $c: found, $f left to a reference machine, so the row is not equal (its output $(cmp -s "$cw/$c.out" "$cw/expect.out" && echo "the same" || echo "other"))"
+        else bad "control $c: not counted"; fi
+      done
+      env "${clean[@]}" "$run" cross "$b/cross.core" core --controls < /dev/null 2> /dev/null | grep '^   ' > "$cw/controls.out"
+      cat "$cw/controls.out"
+      [ "$(grep -c '^   ok' "$cw/controls.out")" = 9 ] && ! grep -q '^   FAIL' "$cw/controls.out" || rc=1 ;;
+    *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross)" >&2; exit 2 ;;
+  esac
+done
+[ $rc = 0 ] && echo "core.bound sample: every case held, every control refused" || echo "core.bound sample: FAILED"
+exit $rc

@@ -72,6 +72,14 @@ arbace_crop_paths=(
   go/arbace/cix86.ae 'go/arbace/cix86/*'
   # wai's (the Wasm engine, a light driver; WAS6 (a), WA4)
   go/arbace/wai.ae 'go/arbace/wai/*'
+  # the core's evaluator over wai's machine (CR11 slice 2, doc/core/SPEC.md §22.6): built into wai's light driver alone
+  go/arbace/corewasm.ae 'go/arbace/corewasm/*'
+  # the core's evaluator over oi's machine (CR11's OCaml slice 2, doc/core/SPEC.md §23.7): built into oi's driver alone
+  go/arbace/coreocaml.ae 'go/arbace/coreocaml/*'
+  # the core's evaluator over pyi's machine (CR11's Python slice 2, doc/core/SPEC.md §26.9): built into its own driver alone
+  go/arbace/corepy.ae 'go/arbace/corepy/*'
+  # the core's evaluator over hsi's machine (CR11's Haskell slice 2, doc/core/SPEC.md §27.9): built into its own driver alone
+  go/arbace/corehs.ae 'go/arbace/corehs/*'
   # pyi's lazy modules (queue 208, 209, 215: _bz2's, _lzma's, _zstd's, _ssl's and _sqlite3's glue; W-P6 (a)). Queue 521
   # (DECISION 521-2 (b)): the C library host go/arbace/clib (its worlds and their compiled packages) and _ctypes's package
   # go/arbace/pyctypes are listed in goi's table, so they leave the list (out of the runtime key by arbace_runtime_not);
@@ -96,6 +104,13 @@ arbace_crop_paths=(
   # interpreter's Go forms (go/arbace/js, go/arbace/jsi) and the scripts' libraries; js/, test/js/ and doc/js/ are outside every key already
   arbace/repr/js.ae 'arbace/repr/js/*' arbace/js.ae 'arbace/js/*' go/arbace/js.ae 'go/arbace/js/*' go/arbace/jsi.ae 'go/arbace/jsi/*'
   'bin/lib/repr-js/*' 'bin/lib/jsi/*'
+  # the core's kernel (doc/core/SPEC.md, CR1): arbace.kernel and arbace.kernel.*, evaluated from the checkout by bin/core-kernel,
+  # no executable's until a stage embeds them
+  arbace/kernel.ae 'arbace/kernel/*'
+  # CR10's attach layer (doc/core/SPEC.md §17.12, CR10-A28 (a), queue 807): the client, the server, the check and the crops'
+  # adapters, which load the kernel and the crops' readers; no executable embeds them (a crop's compiled server program copies
+  # them, keyed by arbace.attach/source-key), loaded from the checkout as the kernel is
+  arbace/attach.ae 'arbace/attach/*'
 )
 # W-P3 (a) (doc/W-WINDOW.md, PYS30 (a)'s reason): the embedded crops' Go forms, which c2j's compilation of the namespaces never
 # depends on (it analyzes the runtime's classes, not their Go natives), stay out of arbace_runtime_key alone
@@ -104,7 +119,8 @@ arbace_runtime_not=(! -path go/arbace/oi.ae ! -path 'go/arbace/oi/*' ! -path go/
                     ! -path go/arbace/libm.ae ! -path 'go/arbace/libm/*' ! -path go/arbace/clib.ae ! -path 'go/arbace/clib/*'
                     ! -path go/arbace/pyctypes.ae ! -path 'go/arbace/pyctypes/*'
                     ! -path go/arbace/pybz2.ae ! -path 'go/arbace/pybz2/*' ! -path go/arbace/pylzma.ae ! -path 'go/arbace/pylzma/*'
-                    ! -path go/arbace/pyzstd.ae ! -path 'go/arbace/pyzstd/*' ! -path go/arbace/pytls.ae ! -path 'go/arbace/pytls/*')
+                    ! -path go/arbace/pyzstd.ae ! -path 'go/arbace/pyzstd/*' ! -path go/arbace/pytls.ae ! -path 'go/arbace/pytls/*'
+                    ! -path go/arbace/gomath.ae ! -path 'go/arbace/gomath/*')
 arbace_not_crops=()
 for _p in "${arbace_crop_paths[@]}"; do arbace_not_crops+=(! -path "$_p"); done
 unset _p
@@ -123,8 +139,9 @@ unset _p
 # a provenance rewritten keeps the gate's executables and their runtime the checkout's); nor jdk/platform/ (JN10
 # part 2, the java.base pack of repr/java's shipped reader: no program embeds it until the read closure is
 # embedded, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN10 (write-ahead)", JFS147); nor the crops' Go forms
-# (go/arbace/{oi,scm,scminterp,py,libm,pytls}{.ae,/}: oi's, si's, pyi's, the libm port hsi and pyi import and the crypto/tls
-# _ssl imports (queue 552); the user, 2026-11-03,
+# (go/arbace/{oi,scm,scminterp,py,libm,pytls,gomath}{.ae,/}: oi's, si's, pyi's, the libm port hsi and pyi import and the crypto/tls
+# _ssl imports (queue 552), go1.27.1's math/cmplx vendored that scm imports (queue 675's slice 6) and goi's math
+# gomath/gcamd64 that goi's table names (slice 9); the user, 2026-11-03,
 # before the re-seed after the backlog: a crop's Go change reruns no compile of the runtime's namespaces; c2j analyzes
 # the runtime's classes, not their Go natives; ci's, cinterp's and crt's stay, C's embedded runtime). Two programs of one runtime key
 # analyze a checkout's namespaces alike, so a build's host of that key compiles them (one j2g
@@ -151,7 +168,7 @@ arbace_version() {
       # a version map given (bin/seed --verify: the seed's own, so that a clone with other tags prints the
       # same seed; queue 037, finding 1, CS255 (a)): honoured only for this commit, clean, of this runtime
       local want="{:describe \"[^\"]*\" :commit \"$c\" :dirty false :runtime \"$(arbace_runtime_key "$r")\"}"
-      if [ "$dirty" = true ] || ! printf '%s\n' "$ARBACE_VERSION" | grep -qx -- "$want"; then
+      if [ "$dirty" = true ] || ! grep -qx -- "$want" <<< "$ARBACE_VERSION"; then
         echo "arbace_version: ARBACE_VERSION $ARBACE_VERSION is not a version map of $r (commit $c, dirty $dirty, its runtime key)" >&2
         return 1
       fi

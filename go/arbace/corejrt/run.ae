@@ -1,0 +1,609 @@
+;; corejrt: the steps (doc/core/SPEC.md §21.6), arbace.kernel.corejrt's compile-op's in Go. A frame is one allocation (its
+;; slots inline when they fit, coremanaged's frame1..16 as CR7-E7 (a)); an operand is an expression (a slot here, one frame up,
+;; d frames up, or a constant's value: coremanaged's exSlot, exUp, exRef, exLit); a step returns a signal: next, a region's
+;; yield, the function's return, a loop's continue. The runtime's code is called as compiled code calls it: RT's casts, Numbers'
+;; operations, a member through its class's member table (jrt.MethodInfo, the arguments converted as Method.invoke converts
+;; them), an IFn's invoke of its arity; a Java exception is a Go panic, a "jvm" prompt the runtime's try (jrt.Catch: a Go
+;; run-time error made its Java exception, as compiled code's catch makes it).
+(in-ns 'go.arbace.corejrt)
+
+(go/file "run.go"
+  :imports [[jrt "arbace/jrt"] [lang "arbace/lang"]])
+
+(go/const [^{:tag int} sNext iota] [sYield] [sReturn] [sContinue])
+
+(go/type frame "frame is a function's call: the frame around it, its slots (buf when they fit), its return value.\n"
+  (struct ^{:tag (* frame)} up ^{:tag (slice any)} s ^any ret ^{:tag (array 6 any)} buf))
+
+(go/func newFrame ^{:tag (* frame)} [^{:tag (* frame)} up ^int n]
+  (let [f (addr (lit frame :up up))]
+    (if (<= n 6)
+      (set! (.-s f) (subslice (.-buf f) 0 n))
+      (set! (.-s f) (make (slice any) n)))
+    f))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; operands
+
+(go/type expr "expr is an operand: its value in frame f.\n" (interface (ev ^any [^{:tag (* frame)} f])))
+
+(go/type exSlot "exSlot is a slot of the step's own frame.\n" (struct ^int i))
+(go/method ev ^any [^{:tag (* exSlot)} n ^{:tag (* frame)} f] (aget (.-s f) (.-i n)))
+
+(go/type exUp "exUp is a slot of the frame one up (a closure's over its function's).\n" (struct ^int i))
+(go/method ev ^any [^{:tag (* exUp)} n ^{:tag (* frame)} f] (aget (.-s (.-up f)) (.-i n)))
+
+(go/type exRef "exRef is a slot d frames up.\n" (struct ^int d ^int i))
+(go/method ev ^any [^{:tag (* exRef)} n ^{:tag (* frame)} f]
+  (let [g f]
+    (for [k 0] (< k (.-d n)) (inc! k)
+      (set! g (.-up g)))
+    (aget (.-s g) (.-i n))))
+
+(go/type exLit "exLit is a constant's value, made at load.\n" (struct ^any v))
+(go/method ev ^any [^{:tag (* exLit)} n ^{:tag (* frame)} f] (.-v n))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; steps and blocks
+
+(go/type step "step is an operation loaded: run it in frame f, its signal.\n" (interface (run ^int [^{:tag (* frame)} f])))
+
+(go/type blk "blk is a region's block: its steps, its arguments' slots.\n"
+  (struct ^{:tag (slice step)} steps ^{:tag (slice int)} args))
+
+(go/method run "run runs the block's steps: the first signal one gives, or sNext.\n" ^int [^{:tag (* blk)} b ^{:tag (* frame)} f]
+  (range [_ s (.-steps b)]
+    (when [sig (.run s f)] (!= sig sNext)
+      (return sig)))
+  sNext)
+
+(go/func put "put writes v into slot r of f (r < 0: no result).\n" [^{:tag (* frame)} f ^int r ^any v]
+  (when (>= r 0)
+    (aset (.-s f) r v)))
+
+(go/func truth "truth is Clojure's: nil and false are false.\n" ^bool [^any v]
+  (and (!= v nil) (!= v (conv any jrt/Boolean_FALSE))))
+
+(go/func boolv "boolv is b as Boolean.TRUE or Boolean.FALSE.\n" ^any [^bool b]
+  (.Ref (jrt/Boolean_ValueOf_Z__Boolean b)))
+
+(go/func raise "raise throws t, a Java exception, as j2g writes a throw (jrt.Thrown).\n" [^{:tag jrt/Throwable_I} t] (panic (jrt/Thrown t)))
+
+;; unit.global-get, unit.global-set
+(go/type stGlobalGet (struct ^int r ^{:tag (* lang/Var)} v ^bool dyn))
+(go/method run ^int [^{:tag (* stGlobalGet)} s ^{:tag (* frame)} f]
+  (if (.-dyn s)
+    (put f (.-r s) (.Deref__O (.-v s)))
+    (put f (.-r s) (.GetRawRoot__O (.-v s))))
+  sNext)
+
+(go/type stGlobalSet (struct ^int r ^{:tag (* lang/Var)} v ^expr iv ^expr mv ^bool dyn))
+(go/method run ^int [^{:tag (* stGlobalSet)} s ^{:tag (* frame)} f]
+  (when (!= (.-iv s) nil)
+    (.BindRoot_O__V (.-v s) (.ev (.-iv s) f)))
+  (when (!= (.-mv s) nil)
+    (.SetMeta_IPersistentMap__V (.-v s) (lang/IPersistentMap_Cast (.ev (.-mv s) f))))
+  (when (.-dyn s)
+    (.SetDynamic_Z__Var (.-v s) true))
+  (put f (.-r s) (.Ref (.-v s)))
+  sNext)
+
+;; core.call-indirect: the callee an IFn (nil: NullPointerException; else ClassCastException), invoked by its arity
+(go/type stCall (struct ^int r ^expr f ^{:tag (slice expr)} as))
+(go/method run ^int [^{:tag (* stCall)} s ^{:tag (* frame)} f]
+  (let [g (.ev (.-f s) f)]
+    (when (== g nil)
+      (raise (jrt/NPE)))
+    (when (not (lang/IFn_InstanceOf g))
+      (raise (jrt/ClassCast g lang/IFn_class)))
+    (put f (.-r s) (invoke (lang/IFn_Cast g) (.-as s) f))
+    sNext))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; host members (obj.call, obj.new, obj.get, obj.set): resolved at load by their descriptors, called through jrt's member tables
+
+(go/func checkArg "checkArg: an argument of a public reference type that is not an instance of it raises jrt's ClassCastException
+(compiled code's checked cast).\n"
+  [^{:tag (* jrt/Class)} p ^any a]
+  (when (and (!= a nil) (not (.IsPrimitive__Z p)) (!= p jrt/Object_class)
+             (!= (bit-and (.GetModifiers__I p) 1) 0) (not (.IsInstance_O__Z p a)))
+    (raise (jrt/ClassCast a p))))
+
+(go/func convertArg "convertArg converts argument x for parameter class p as Method.invoke does (jrt's convertArg):
+IllegalArgumentException for a null primitive or a mismatch.\n"
+  ^any [^{:tag (* jrt/Class)} p ^any x]
+  (when (.IsPrimitive__Z p)
+    (when (== x nil)
+      (raise (jrt/IllegalArgumentException_New_Throwable (jrt/NPE))))
+    (let [(values v ok) (jrt/Unbox p x)]
+      (when (not ok)
+        (raise (jrt/IllegalArgumentException_New_String (jrt/Str "argument type mismatch"))))
+      (return v)))
+  (when (and (!= x nil) (!= p jrt/Object_class) (not (.IsInstance_O__Z p x)))
+    (raise (jrt/IllegalArgumentException_New_String (jrt/Str "argument type mismatch"))))
+  x)
+
+(go/func checkedArgs "checkedArgs evaluates operands as in f, each checked (checkArg) for its parameter.\n"
+  ^{:tag (slice any)} [^{:tag (slice (* jrt/Class))} ps ^{:tag (slice expr)} as ^{:tag (* frame)} f]
+  (let [out (make (slice any) (len as))]
+    (range [i x as]
+      (let [v (.ev x f)]
+        (checkArg (aget ps i) v)
+        (aset out i v)))
+    out))
+
+(go/func convertArgs "convertArgs converts checked arguments vs for their parameters (convertArg), in place.\n"
+  ^{:tag (slice any)} [^{:tag (slice (* jrt/Class))} ps ^{:tag (slice any)} vs]
+  (range [i p ps]
+    (aset vs i (convertArg p (aget vs i))))
+  vs)
+
+(go/func args "args evaluates operands as in f, each checked (checkArg) and converted (convertArg) for its parameter.\n"
+  ^{:tag (slice any)} [^{:tag (slice (* jrt/Class))} ps ^{:tag (slice expr)} as ^{:tag (* frame)} f]
+  (convertArgs ps (checkedArgs ps as f)))
+
+(go/type stStatic "stStatic is obj.call :dispatch :static.\n"
+  (struct ^int r ^{:tag (* jrt/MethodInfo)} m ^{:tag (slice (* jrt/Class))} ps ^{:tag (slice expr)} as))
+(go/method run ^int [^{:tag (* stStatic)} s ^{:tag (* frame)} f]
+  (put f (.-r s) (jrt/Box ((.-Invoke (.-m s)) nil (args (.-ps s) (.-as s) f))))
+  sNext)
+
+(go/type stBox "stBox is a box's valueOf of its own primitive: the operand as it is.\n" (struct ^int r ^expr a))
+(go/method run ^int [^{:tag (* stBox)} s ^{:tag (* frame)} f]
+  (put f (.-r s) (.ev (.-a s) f))
+  sNext)
+
+(go/type stVirtual "stVirtual is obj.call :dispatch :virtual or :interface (iface), checked as compiled code checks (CR9-35): a
+class's member, a nil receiver raises NullPointerException at once; then a receiver not of c raises jrt's ClassCastException,
+unless java.lang.Object declares the member too (root); then the arguments' casts; then an interface's nil receiver raises
+NullPointerException. ifm: m is an interface's method, called on an object of a class made at run time as Method.invoke
+calls it, the class's method (dynMethod: CR9-54, queue 801's CR9-77).\n"
+  (struct ^int r ^{:tag (* jrt/Class)} c ^{:tag (* jrt/MethodInfo)} m ^{:tag (* jrt/MethodInfo)} root
+          ^{:tag (slice (* jrt/Class))} ps ^expr t ^{:tag (slice expr)} as ^bool iface ^bool ifm))
+(go/method run ^int [^{:tag (* stVirtual)} s ^{:tag (* frame)} f]
+  (let [tv (.ev (.-t s) f)
+        m (.-m s)]
+    (when (and (== tv nil) (not (.-iface s)))
+      (raise (jrt/NPE)))
+    (when (and (!= tv nil) (not (.IsInstance_O__Z (.-c s) tv)))
+      (when (== (.-root s) nil)
+        (raise (jrt/ClassCast tv (.-c s))))
+      (set! m (.-root s)))
+    (let [vs (checkedArgs (.-ps s) (.-as s) f)]
+      (when (== tv nil)
+        (raise (jrt/NPE)))
+      (when (and (.-ifm s) (== m (.-m s)) (lang/Compiler_AOT_IsDyn_O__Z tv))
+        (set! m (dynMethod m (.-ps s) tv)))
+      (put f (.-r s) (jrt/Box ((.-Invoke m) tv (convertArgs (.-ps s) vs))))
+      sNext)))
+
+(go/func dynMethod "dynMethod is interface method m (parameters ps) as Method.invoke calls it on tv, an object of a class made at
+run time (CR9-54 (a); queue 801's CR9-77, its review's H1): of tv's class's public methods (getMethods) of m's name and
+parameters, the instance methods whose return is assignable to m's, the most specific (the last of equals); it when a class
+declares it, with an invoker, not abstract unless a compiled class declares it (CR9-76), else m; m itself when static or
+private. It is jrt's dynReceiverOf (jrt.DynReceiver) written with what the pinned seed's jrt has, as corejrt-build builds the
+twin over the seed: at the seed that carries DynReceiver the twin calls it (its cache) and this goes. Not cached: a
+getMethods a call.\n"
+  ^{:tag (* jrt/MethodInfo)} [^{:tag (* jrt/MethodInfo)} m ^{:tag (slice (* jrt/Class))} ps ^any tv]
+  (when (!= (bit-and (.-Modifiers m) (bit-or jrt/AccStatic jrt/AccPrivate)) 0)
+    (return m))
+  (let [^{:tag (* jrt/Method)} best nil]
+    (range [_ x (.-A (.GetMethods__Method1 (jrt/GetClass tv)))]
+      (let [c (assert (* jrt/Method) x)
+            ci (.Info c)]
+        (when (and (== (.-Name ci) (.-Name m)) (== (bit-and (.GetModifiers__I c) jrt/AccStatic) 0)
+                   (.IsAssignableFrom_Class__Z (.-Return m) (.-Return ci)) (sameClasses (.-Params ci) ps)
+                   (or (== best nil) (.IsAssignableFrom_Class__Z (.-Return (.Info best)) (.-Return ci))))
+          (set! best c))))
+    (when (== best nil)
+      (return m))
+    (let [bi (.Info best)
+          d (.GetDeclaringClass__Class best)]
+      (when (or (== bi m) (== (.-Invoke bi) nil) (.IsInterface__Z d)
+                (and (!= (bit-and (.GetModifiers__I best) jrt/AccAbstract) 0) (jrt/Compiler_AST_Dynamic_Class__Z_native d)))
+        (return m))
+      bi)))
+
+(go/func sameClasses "sameClasses: whether a and b are the same classes in the same order.\n"
+  ^bool [^{:tag (slice (* jrt/Class))} a ^{:tag (slice (* jrt/Class))} b]
+  (when (!= (len a) (len b))
+    (return false))
+  (range [i x a]
+    (when (!= x (aget b i))
+      (return false)))
+  true)
+
+(go/func callStep "callStep loads obj.call {:member \"C/name\" :desc :dispatch} (CR9-5 (a)).\n"
+  ^step [^Map a ^{:tag (slice expr)} rd ^int r]
+  (let [(values cn nm) (splitMember (attrStr a "member"))
+        (values ps _) (methodTypes (attrStr a "desc"))
+        c (classNamed cn)
+        n (len ps)]
+    (switch (attrStr a "dispatch")
+      (case ["static"]
+        (when (boxMember cn nm ps)
+          (return (addr (lit stBox :r r :a (aget rd 0)))))
+        (when (!= n (len rd))
+          (fail "obj.call %s: %d operands for %d parameters" (attrStr a "member") (len rd) n))
+        (return (addr (lit stStatic :r r :m (resolveMethod c nm ps) :ps ps :as rd))))
+      (case ["virtual" "interface"]
+        (when (!= n (- (len rd) 1))
+          (fail "obj.call %s: %d arguments for %d parameters" (attrStr a "member") (- (len rd) 1) n))
+        (let [jm (resolveMethodOf c nm ps)]
+          (return (addr (lit stVirtual :r r :c c :m (.Info jm) :root (rootMethod nm ps) :ps ps
+                             :t (aget rd 0) :as (subslice rd 1) :iface (== (attrStr a "dispatch") "interface")
+                             :ifm (.IsInterface__Z (.GetDeclaringClass__Class jm))))))))
+    (fail "obj.call %s: :dispatch %s" (attrStr a "member") (attrStr a "dispatch"))
+    nil))
+
+(go/type stNew "stNew is obj.new {:member \"C/<init>\" :desc}.\n"
+  (struct ^int r ^{:tag (* jrt/CtorInfo)} k ^{:tag (slice (* jrt/Class))} ps ^{:tag (slice expr)} as))
+(go/method run ^int [^{:tag (* stNew)} s ^{:tag (* frame)} f]
+  (put f (.-r s) ((.-New (.-k s)) (args (.-ps s) (.-as s) f)))
+  sNext)
+
+(go/func newStep ^step [^Map a ^{:tag (slice expr)} rd ^int r]
+  (when (== (attrStr a "member") "")
+    (fail "obj.new of a managed object (no :member): not this evaluator's"))
+  (let [(values cn _) (splitMember (attrStr a "member"))
+        (values ps _) (methodTypes (attrStr a "desc"))
+        c (classNamed cn)
+        k (lookup (fn ^any [] (.Ref (.GetConstructor_Class1__Constructor c (classArray ps)))))]
+    (when (== k nil)
+      (fail "no constructor %s%s" (attrStr a "member") (attrStr a "desc")))
+    (when (!= (len ps) (len rd))
+      (fail "obj.new %s: %d operands for %d parameters" (attrStr a "member") (len rd) (len ps)))
+    (addr (lit stNew :r r :k (.Info (assert (* jrt/Constructor) k)) :ps ps :as rd))))
+
+(go/type stGet "stGet is obj.get {:member :desc}, of a static field when t is nil: java.lang.reflect.Field's get, as corejrt.ae
+reads it (a static field's class initialized first, a primitive boxed).\n"
+  (struct ^int r ^{:tag (* jrt/Class)} c ^{:tag (* jrt/Field)} fl ^expr t))
+(go/method run ^int [^{:tag (* stGet)} s ^{:tag (* frame)} f]
+  (if (== (.-t s) nil)
+    (put f (.-r s) (.Get_O__O (.-fl s) nil))
+    (let [tv (.ev (.-t s) f)]
+      (when (== tv nil)
+        (raise (jrt/NPE)))
+      (when (not (.IsInstance_O__Z (.-c s) tv))
+        (raise (jrt/ClassCast tv (.-c s))))
+      (put f (.-r s) (.Get_O__O (.-fl s) tv))))
+  sNext)
+
+(go/func getStep ^step [^Map a ^{:tag (slice expr)} rd ^int r]
+  (let [(values cn nm) (splitMember (attrStr a "member"))
+        c (classNamed cn)
+        fl (lookup (fn ^any [] (.Ref (.GetField_String__Field c (jrt/Str nm)))))]
+    (when (== fl nil)
+      (fail "no field %s" (attrStr a "member")))
+    (let [s (addr (lit stGet :r r :c c :fl (assert (* jrt/Field) fl)))]
+      (when (not (attrTrue a "static"))
+        (set! (.-t s) (aget rd 0)))
+      s)))
+
+(go/type stSet "stSet is obj.set {:member :desc} of a host field (CR9-30), of a static field when t is nil: the target's class
+checked (nil passing), the value as the field's type (checkArg), then a nil target raises NullPointerException;
+java.lang.reflect.Field's set, as corejrt.ae writes it. No result.\n"
+  (struct ^{:tag (* jrt/Class)} c ^{:tag (* jrt/Field)} fl ^{:tag (* jrt/Class)} ft ^expr t ^expr x))
+(go/method run ^int [^{:tag (* stSet)} s ^{:tag (* frame)} f]
+  (if (== (.-t s) nil)
+    (let [v (.ev (.-x s) f)]
+      (checkArg (.-ft s) v)
+      (.Set_O_O__V (.-fl s) nil v))
+    (let [tv (.ev (.-t s) f)
+          v (.ev (.-x s) f)]
+      (when (and (!= tv nil) (not (.IsInstance_O__Z (.-c s) tv)))
+        (raise (jrt/ClassCast tv (.-c s))))
+      (checkArg (.-ft s) v)
+      (when (== tv nil)
+        (raise (jrt/NPE)))
+      (.Set_O_O__V (.-fl s) tv v)))
+  sNext)
+
+(go/func setStep ^step [^Map a ^{:tag (slice expr)} rd]
+  (when (== (attrStr a "member") "")
+    (fail "obj.set of a managed object (no :member): not this evaluator's"))
+  (let [(values cn nm) (splitMember (attrStr a "member"))
+        c (classNamed cn)
+        fl (lookup (fn ^any [] (.Ref (.GetField_String__Field c (jrt/Str nm)))))]
+    (when (== fl nil)
+      (fail "no field %s" (attrStr a "member")))
+    (let [jf (assert (* jrt/Field) fl)
+          s (addr (lit stSet :c c :fl jf :ft (.GetType__Class jf)))]
+      (if (attrTrue a "static")
+        (set! (.-x s) (aget rd 0))
+        (do (set! (.-t s) (aget rd 0))
+            (set! (.-x s) (aget rd 1))))
+      s)))
+
+;; obj.cast, obj.is, obj.array-new
+(go/type stCast (struct ^int r ^{:tag (* jrt/Class)} c ^expr x ^bool nn))
+(go/method run ^int [^{:tag (* stCast)} s ^{:tag (* frame)} f]
+  (let [v (.ev (.-x s) f)]
+    (if (== v nil)
+      (when (.-nn s)
+        (raise (jrt/NPE)))
+      (when (not (.IsInstance_O__Z (.-c s) v))
+        (raise (jrt/ClassCast v (.-c s)))))
+    (put f (.-r s) v)
+    sNext))
+
+(go/type stIs (struct ^int r ^{:tag (* jrt/Class)} c ^expr x))
+(go/method run ^int [^{:tag (* stIs)} s ^{:tag (* frame)} f]
+  (put f (.-r s) (boolv (.IsInstance_O__Z (.-c s) (.ev (.-x s) f))))
+  sNext)
+
+(go/type stArray "stArray is obj.array-new: java.lang.reflect.Array's newInstance and set, as corejrt.ae makes it.\n"
+  (struct ^int r ^{:tag (* jrt/Class)} c ^{:tag (slice expr)} as))
+(go/method run ^int [^{:tag (* stArray)} s ^{:tag (* frame)} f]
+  (let [arr (jrt/Array_NewInstance_Class_I__O (.-c s) (conv int32 (len (.-as s))))]
+    (range [i x (.-as s)]
+      (jrt/Array_Set_O_I_O__V arr (conv int32 i) (.ev x f)))
+    (put f (.-r s) arr)
+    sNext))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; num (CR9-6): the operands boxes, cast as corejrt.ae's (long a), (double a) cast them (RT's casts), the results boxed
+
+(go/type stNum1 (struct ^int r ^{:tag (func [any] [any])} f ^expr a))
+(go/method run ^int [^{:tag (* stNum1)} s ^{:tag (* frame)} f]
+  (put f (.-r s) ((.-f s) (.ev (.-a s) f)))
+  sNext)
+
+(go/type stNum2 (struct ^int r ^{:tag (func [any any] [any])} f ^expr a ^expr b))
+(go/method run ^int [^{:tag (* stNum2)} s ^{:tag (* frame)} f]
+  (let [a (.ev (.-a s) f)
+        b (.ev (.-b s) f)]
+    (put f (.-r s) ((.-f s) a b))
+    sNext))
+
+(go/func lng ^any [^int64 x] (.Ref (jrt/Long_ValueOf_J__Long x)))
+(go/func dbl ^any [^float64 x] (.Ref (jrt/Double_ValueOf_D__Double x)))
+(go/func lc ^int64 [^any x] (lang/RT_LongCast_O__J x))
+(go/func dc ^float64 [^any x] (lang/RT_DoubleCast_O__D x))
+
+(go/func num1 "num1 is num.int's, num.float's one-operand operation.\n" ^{:tag (func [any] [any])} [^string nm ^Map a]
+  (let [op (attrStr a "op")
+        trap (== (attrStr a "overflow") "trap")]
+    (switch nm
+      (case ["num.int"]
+        (when (!= (attrStr a "ty") "i64")
+          (fail "num.int :ty %s" (attrStr a "ty")))
+        (switch op
+          (case ["neg"] (if trap (return (fn ^any [^any x] (lng (lang/Numbers_Minus_J__J (lc x)))))
+                              (return (fn ^any [^any x] (lng (lang/Numbers_Unchecked_minus_J__J (lc x)))))))
+          (case ["inc"] (if trap (return (fn ^any [^any x] (lng (lang/Numbers_Inc_J__J (lc x)))))
+                              (return (fn ^any [^any x] (lng (lang/Numbers_Unchecked_inc_J__J (lc x)))))))
+          (case ["dec"] (if trap (return (fn ^any [^any x] (lng (lang/Numbers_Dec_J__J (lc x)))))
+                              (return (fn ^any [^any x] (lng (lang/Numbers_Unchecked_dec_J__J (lc x)))))))))
+      (case ["num.float"]
+        (switch op
+          (case ["neg"] (return (fn ^any [^any x] (dbl (- (dc x))))))
+          (case ["inc"] (return (fn ^any [^any x] (dbl (+ (dc x) 1.0)))))
+          (case ["dec"] (return (fn ^any [^any x] (dbl (- (dc x) 1.0))))))))
+    (fail "%s :op %s of one operand" nm op)
+    nil))
+
+(go/func num2 "num2 is num.int's, num.float's or num.cmp's two-operand operation.\n" ^{:tag (func [any any] [any])} [^string nm ^Map a]
+  (let [op (attrStr a "op")
+        ty (attrStr a "ty")
+        trap (== (attrStr a "overflow") "trap")]
+    (switch nm
+      (case ["num.int"]
+        (when (!= ty "i64")
+          (fail "num.int :ty %s" ty))
+        (switch op
+          (case ["add"] (if trap (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Add_J_J__J (lc x) (lc y)))))
+                              (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Unchecked_add_J_J__J (lc x) (lc y)))))))
+          (case ["sub"] (if trap (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Minus_J_J__J (lc x) (lc y)))))
+                              (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Unchecked_minus_J_J__J (lc x) (lc y)))))))
+          (case ["mul"] (if trap (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Multiply_J_J__J (lc x) (lc y)))))
+                              (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Unchecked_multiply_J_J__J (lc x) (lc y)))))))
+          (case ["div"] (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Quotient_J_J__J (lc x) (lc y))))))
+          (case ["rem"] (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Remainder_J_J__J (lc x) (lc y))))))
+          (case ["and"] (return (fn ^any [^any x ^any y] (lng (lang/Numbers_And_J_J__J (lc x) (lc y))))))
+          (case ["or"] (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Or_J_J__J (lc x) (lc y))))))
+          (case ["xor"] (return (fn ^any [^any x ^any y] (lng (lang/Numbers_Xor_J_J__J (lc x) (lc y))))))
+          (case ["shl"] (return (fn ^any [^any x ^any y] (lng (lang/Numbers_ShiftLeft_J_J__J (lc x) (lc y))))))
+          (case ["shr"] (return (fn ^any [^any x ^any y] (lng (lang/Numbers_ShiftRight_J_J__J (lc x) (lc y))))))
+          (case ["ushr"] (return (fn ^any [^any x ^any y] (lng (lang/Numbers_UnsignedShiftRight_J_J__J (lc x) (lc y))))))))
+      (case ["num.float"]
+        (switch op
+          ;; corejrt.ae's: (unchecked-add a (unchecked-negate b)), a NaN's sign as it gives it
+          (case ["add"] (return (fn ^any [^any x ^any y] (dbl (+ (dc x) (dc y))))))
+          (case ["sub"] (return (fn ^any [^any x ^any y] (dbl (+ (dc x) (- (dc y)))))))
+          (case ["mul"] (return (fn ^any [^any x ^any y] (dbl (* (dc x) (dc y))))))
+          (case ["div"] (return (fn ^any [^any x ^any y] (dbl (/ (dc x) (dc y))))))))
+      (case ["num.cmp"]
+        (switch ty
+          (case ["i64"]
+            (switch op
+              (case ["lt"] (return (fn ^any [^any x ^any y] (boolv (< (lc x) (lc y))))))
+              (case ["le"] (return (fn ^any [^any x ^any y] (boolv (<= (lc x) (lc y))))))
+              (case ["gt"] (return (fn ^any [^any x ^any y] (boolv (> (lc x) (lc y))))))
+              (case ["ge"] (return (fn ^any [^any x ^any y] (boolv (>= (lc x) (lc y))))))
+              (case ["eq"] (return (fn ^any [^any x ^any y] (boolv (== (lc x) (lc y))))))))
+          (case ["f64"]
+            (switch op
+              (case ["lt"] (return (fn ^any [^any x ^any y] (boolv (< (dc x) (dc y))))))
+              (case ["le"] (return (fn ^any [^any x ^any y] (boolv (<= (dc x) (dc y))))))
+              (case ["gt"] (return (fn ^any [^any x ^any y] (boolv (> (dc x) (dc y))))))
+              (case ["ge"] (return (fn ^any [^any x ^any y] (boolv (>= (dc x) (dc y))))))
+              (case ["eq"] (return (fn ^any [^any x ^any y] (boolv (== (dc x) (dc y))))))))
+          (case ["u16"]
+            (when (== op "eq")
+              (return (fn ^any [^any x ^any y] (boolv (== (lang/RT_CharCast_O__C x) (lang/RT_CharCast_O__C y)))))))
+          (case ["i1"]
+            (when (== op "eq")
+              (return (fn ^any [^any x ^any y] (boolv (== (lang/RT_BooleanCast_O__Z x) (lang/RT_BooleanCast_O__Z y))))))))))
+    (fail "%s :op %s :ty %s of two operands" nm op ty)
+    nil))
+
+(go/func charOf "charOf is (.charValue ^Character x): compiled code's checked cast.\n" ^uint16 [^any x]
+  (when (== x nil)
+    (raise (jrt/NPE)))
+  (let [(values c ok) (assert (* jrt/Character) x)]
+    (when (not ok)
+      (raise (jrt/ClassCast x jrt/Character_class)))
+    (.-F_value c)))
+
+(go/func conv1 "conv1 is num.conv {:from :ty} as corejrt.ae's conv-fn.\n" ^{:tag (func [any] [any])} [^Map a]
+  (let [from (attrStr a "from")
+        ty (attrStr a "ty")]
+    (switch (+ from ">" ty)
+      (case ["i32>i64"] (return (fn ^any [^any x] (lng (conv int64 (lang/RT_IntCast_O__I x))))))
+      (case ["i64>i32"] (return (fn ^any [^any x] (.Ref (jrt/Integer_ValueOf_I__Integer (conv int32 (lc x)))))))
+      (case ["i64>f64"] (return (fn ^any [^any x] (dbl (conv float64 (lc x))))))
+      (case ["i32>f64"] (return (fn ^any [^any x] (dbl (conv float64 (lang/RT_IntCast_O__I x))))))
+      (case ["u16>i32"] (return (fn ^any [^any x] (.Ref (jrt/Integer_ValueOf_I__Integer (conv int32 (charOf x)))))))
+      (case ["u16>i64"] (return (fn ^any [^any x] (lng (conv int64 (charOf x))))))
+      (case ["f32>f64"] (return (fn ^any [^any x] (dbl (conv float64 (lang/RT_FloatCast_O__F x))))))
+      ;; a double as a float parameter or a float loop's recur: (Float/valueOf (unchecked-float (double a))) (CR9-73, queue 752)
+      (case ["f64>f32"] (return (fn ^any [^any x] (.Ref (jrt/Float_ValueOf_F__Float (conv float32 (lang/RT_DoubleCast_O__D x))))))))
+    (fail "num.conv %s to %s" from ty)
+    nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; structured control: yield, return, continue, if, loop
+
+(go/type stYield (struct ^int y ^expr x))
+(go/method run ^int [^{:tag (* stYield)} s ^{:tag (* frame)} f]
+  (when (>= (.-y s) 0)
+    (if (== (.-x s) nil)
+      (aset (.-s f) (.-y s) nil)
+      (aset (.-s f) (.-y s) (.ev (.-x s) f))))
+  sYield)
+
+(go/type stReturn "stReturn is core.return: its value, nil when it has none (a void method's, corejrt.ae's cr9b-step \"core.return\").\n"
+  (struct ^expr x))
+(go/method run ^int [^{:tag (* stReturn)} s ^{:tag (* frame)} f]
+  (if (== (.-x s) nil)
+    (set! (.-ret f) nil)
+    (set! (.-ret f) (.ev (.-x s) f)))
+  sReturn)
+
+(go/func setAll "setAll writes the values of as into slots ls of f, every value read first.\n"
+  [^{:tag (slice int)} ls ^{:tag (slice expr)} as ^{:tag (* frame)} f]
+  (when (== (len as) 1)
+    (aset (.-s f) (aget ls 0) (.ev (aget as 0) f))
+    (return))
+  (let [^{:tag (array 8 any)} tmp (zero (array 8 any))
+        vs (subslice tmp 0)]
+    (when (> (len as) 8)
+      (set! vs (make (slice any) (len as))))
+    (range [i x as]
+      (aset vs i (.ev x f)))
+    (range [i l ls]
+      (aset (.-s f) l (aget vs i)))))
+
+(go/type stContinue (struct ^{:tag (slice int)} ls ^{:tag (slice expr)} as))
+(go/method run ^int [^{:tag (* stContinue)} s ^{:tag (* frame)} f]
+  (setAll (.-ls s) (.-as s) f)
+  sContinue)
+
+(go/type stIf (struct ^expr x ^{:tag (* blk)} b1 ^{:tag (* blk)} b2))
+(go/method run ^int [^{:tag (* stIf)} s ^{:tag (* frame)} f]
+  (let [b (.-b2 s)]
+    (when (truth (.ev (.-x s) f))
+      (set! b (.-b1 s)))
+    (when [sig (.run b f)] (!= sig sYield)
+      (return sig))
+    sNext))
+
+(go/type stLoop (struct ^{:tag (slice expr)} as ^{:tag (* blk)} b))
+(go/method run ^int [^{:tag (* stLoop)} s ^{:tag (* frame)} f]
+  (when (> (len (.-as s)) 0)
+    (setAll (.-args (.-b s)) (.-as s) f))
+  (while true
+    (let [sig (.run (.-b s) f)]
+      (switch sig
+        (case [sContinue] (continue))
+        (case [sYield] (return sNext)))
+      (return sig)))
+  sNext)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; dc (CR9-7, CR9-15): a "jvm" prompt the runtime's try, its handler run after the region's frames are gone; an abort a
+;; throw; a wind a try-finally, dc 5's (queue 722: corejrt.ae's since queue 709)
+
+(go/type stPrompt (struct ^{:tag (* blk)} body ^{:tag (* blk)} h ^int hslot))
+(go/method guarded "guarded runs the prompt's region: its signal, or the throwable it raised.\n"
+  [^{:tag (* stPrompt)} s ^{:tag (* frame)} f] :results [^int sig ^{:tag jrt/Throwable_I} exc]
+  (defer (jrt/Catch (addr exc)))
+  (set! sig (.run (.-body s) f))
+  (return))
+(go/method run ^int [^{:tag (* stPrompt)} s ^{:tag (* frame)} f]
+  (let [(values sig exc) (.guarded s f)]
+    (when (!= exc nil)
+      (aset (.-s f) (.-hslot s) exc)
+      (set! sig (.run (.-h s) f)))
+    (when (== sig sYield)
+      (return sNext))
+    sig))
+
+(go/type stAbort (struct ^expr x))
+(go/method run ^int [^{:tag (* stAbort)} s ^{:tag (* frame)} f]
+  (let [t (.ev (.-x s) f)]
+    (when (== t nil)
+      (raise (jrt/NPE)))
+    (let [(values e ok) (assert jrt/Throwable_I t)]
+      (when (not ok)
+        (raise (jrt/ClassCast t jrt/Throwable_class)))
+      (raise e))
+    sNext))
+
+;; dc.wind, dc 5 (CR9b-7 (a); corejrt.ae's "dc.wind"): the before region, then the body; the after region runs on every exit of
+;; the body (a yield, an abort, a return, a break or a continue out of it); an exit of the after region's own (a return, a
+;; break, a continue) replaces the pending one, the body's exception included (JLS 14.20.2), and an abort out of it replaces
+;; it as the throw does
+(go/type stWind (struct ^{:tag (* blk)} bb ^{:tag (* blk)} bo ^{:tag (* blk)} ba))
+(go/method guarded "guarded runs the wind's body: its signal, or the throwable it raised.\n"
+  [^{:tag (* stWind)} s ^{:tag (* frame)} f] :results [^int sig ^{:tag jrt/Throwable_I} exc]
+  (defer (jrt/Catch (addr exc)))
+  (set! sig (.run (.-bo s) f))
+  (return))
+(go/func exitSig "exitSig is whether signal s leaves its region (corejrt.ae's exit?): neither the next step nor a yield.\n"
+  ^bool [^int s]
+  (and (!= s sNext) (!= s sYield)))
+(go/method run ^int [^{:tag (* stWind)} s ^{:tag (* frame)} f]
+  (.run (.-bb s) f)
+  (let [(values sig exc) (.guarded s f)]
+    (when (!= exc nil)
+      (let [sa (.run (.-ba s) f)]
+        (when (exitSig sa)
+          (return sa))
+        (raise exc)))
+    (let [sa (.run (.-ba s) f)]
+      (when (exitSig sa)
+        (return sa))
+      (when (== sig sYield)
+        (return sNext))
+      sig)))
+
+;; obj.closure (CR9-9): an IFn of the runtime (fn.ae); cp: over a copy of the frame (CR9-39 (b), a closure inside a loop)
+(go/type stClosure (struct ^int r ^{:tag (* cdef)} d ^bool cp))
+(go/method run ^int [^{:tag (* stClosure)} s ^{:tag (* frame)} f]
+  (let [up f]
+    (when (.-cp s)
+      (set! up (newFrame (.-up f) (len (.-s f))))
+      (copy (.-s up) (.-s f)))
+    (put f (.-r s) (newFn (.-d s) up)))
+  sNext)
+
+;; place.cell, place.cell-get, place.cell-set (CR9-40): a letfn's cells, never a value the unit's code sees
+(go/type cell (struct ^any v))
+(go/type stCell (struct ^int r ^expr x))
+(go/method run ^int [^{:tag (* stCell)} s ^{:tag (* frame)} f]
+  (let [c (addr (lit cell))]
+    (when (!= (.-x s) nil)
+      (set! (.-v c) (.ev (.-x s) f)))
+    (put f (.-r s) c))
+  sNext)
+(go/type stCellGet (struct ^int r ^expr x))
+(go/method run ^int [^{:tag (* stCellGet)} s ^{:tag (* frame)} f]
+  (put f (.-r s) (.-v (assert (* cell) (.ev (.-x s) f))))
+  sNext)
+(go/type stCellSet (struct ^int r ^expr x ^expr v))
+(go/method run ^int [^{:tag (* stCellSet)} s ^{:tag (* frame)} f]
+  (set! (.-v (assert (* cell) (.ev (.-x s) f))) (.ev (.-v s) f))
+  (put f (.-r s) nil)
+  sNext)

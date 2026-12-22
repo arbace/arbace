@@ -46,20 +46,31 @@ jsi_aot_go() {
      GOCACHE="${JSI_AOT_GOCACHE:-$jsi_aot_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} && "$goroot/bin/go" "$@")
 }
 
-# jsi_aot_module: the programs' module made again from bin/jsi build's print (jsi built first when its forms changed)
+# jsi_aot_module: the programs' module made again from bin/jsi build's print (jsi built first when its forms changed), one remake at a
+# time under .tmp/jsi/aot/mod.lock (queue 742, the review of 723's L6: two remakes ran rm -rf of js and aotjsi under each other). The
+# remake writes aotjsi beside (aotjsi.new) and replaces it, go.mod and the js link, only when they differ: a remake at the same print
+# (every remake of a gate's run, jsi's key unchanged) removes nothing under another step's go build. The builds do not hold the lock: a
+# shared lock held across each caller's program builds, which call jsi_aot_module again, would deadlock against its exclusive one.
 jsi_aot_module() {
-  local pm=$jsi_dir/print/mod m=$jsi_aot_dir/mod f
+  local pm=$jsi_dir/print/mod m=$jsi_aot_dir/mod
   jsi_build
   [ -d "$pm/js" ] && [ -d "$pm/jsi" ] || { echo "jsi aot: no print of jsi's module at $pm" >&2; return 1; }
-  mkdir -p "$m"
-  printf 'module arbace\n\ngo 1.27\n' > "$m/go.mod"
-  rm -rf "$m/js" "$m/aotjsi"
-  ln -s "$pm/js" "$m/js"
-  mkdir -p "$m/aotjsi"
+  mkdir -p "$m" || return 1
+  ( flock 9; jsi_aot_module_locked "$pm" "$m" ) 9> "$jsi_aot_dir/mod.lock"
+}
+jsi_aot_module_locked() {
+  local pm=$1 m=$2 f
+  [ "$(cat "$m/go.mod" 2>/dev/null)" = "$(printf 'module arbace\n\ngo 1.27')" ] || printf 'module arbace\n\ngo 1.27\n' > "$m/go.mod" || return 1
+  if ! [ -L "$m/js" ] || [ "$(readlink "$m/js")" != "$pm/js" ]; then rm -rf "$m/js" && ln -s "$pm/js" "$m/js" || return 1; fi
+  # queue 675: musl's libm port, whose pow arbace/js/jsmath calls
+  if ! [ -L "$m/libm" ] || [ "$(readlink "$m/libm")" != "$pm/libm" ]; then rm -rf "$m/libm" && ln -s "$pm/libm" "$m/libm" || return 1; fi
+  rm -rf "$m/aotjsi.new"; mkdir -p "$m/aotjsi.new" || return 1
   for f in "$pm"/jsi/*.go; do
-    sed -e '0,/^package main$/s//package aotjsi/' -e 's/^func main() {$/func Main() {/' "$f" > "$m/aotjsi/$(basename "$f")"
+    sed -e '0,/^package main$/s//package aotjsi/' -e 's/^func main() {$/func Main() {/' "$f" > "$m/aotjsi.new/$(basename "$f")" || return 1
   done
-  grep -q '^func Main() {$' "$m"/aotjsi/*.go || { echo "jsi aot: jsi's main not found in its print" >&2; return 1; }
+  grep -q '^func Main() {$' "$m"/aotjsi.new/*.go || { echo "jsi aot: jsi's main not found in its print" >&2; rm -rf "$m/aotjsi.new"; return 1; }
+  if diff -rq "$m/aotjsi.new" "$m/aotjsi" > /dev/null 2>&1; then rm -rf "$m/aotjsi.new"
+  else rm -rf "$m/aotjsi" && mv "$m/aotjsi.new" "$m/aotjsi"; fi
 }
 
 # jsi_aot_roots: js2g's --root options, so a unit is named relative to its corpus' root (test262's, QuickJS's, the checkout's)
@@ -123,7 +134,7 @@ jsi_aot_own() {
   done
   case $work in /*) ;; *) work=$PWD/$work ;; esac
   t0=$(date -u +%s)
-  rm -rf "$work"; mkdir -p "$work"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work"
   jsi_aot_module || return 1
   q=$(jscorp_quickjs_root)
   : > "$work/list.tsv"
@@ -313,7 +324,7 @@ jsi_aot_check() {
   [ "$free0" -ge $((10 * 1024 * 1024)) ] || { echo "jsi check --aot: $((free0 / 1024 / 1024)) GiB free, 10 needed" >&2; return 1; }
   jsi_aot_module || return 1
   t262=$(jscorp_root test262)
-  rm -rf "$work"; mkdir -p "$work/s"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/s"
   jsi_check_plan "$t262" > "$work/plan.tsv"
   if [ -n "$only" ]; then
     awk -F'\t' 'NR == FNR { want[$1] = 1; next } ($3 in want)' "$only" "$work/plan.tsv" > "$work/plan.only" &&

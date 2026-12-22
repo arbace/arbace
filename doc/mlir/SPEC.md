@@ -107,6 +107,125 @@ A file's `.ae` (`bin/repr-mlir read`): the header `(mlir/unit {:format :text :se
 `(mlir/section I)`, its forms one a line (an operation with regions over lines, indented), and in mode `:full` a last line
 `#_(mlir/layer {...})` (§6), which the Clojure reader skips: the forms read alone are the forms.
 
+The parse's nesting is bounded (queue 847, after-tag 74): each of these opens a level in the parser's state, given back
+however it ends: a region's body (the generic and the custom forms' regions alike), an attribute, a type, a location, a dense
+literal's nested list or complex element, an affine expression's operand and each operator of its chains (upstream's
+recursive descent: `d0 + d0 + ...` nests one level an operator), and LLVM's types (dispatchParse). Past `lex/*max-nest*`,
+1,000, the parse is refused by name: an ex-info "L:C: the parse nests D deep, past MAX-NEST (M)", ex-data
+`{:mlir/refused :nest :depth D :max-nest M :at P :line L :col C}`, never an `:mlir/error` (MLIR has no such error).
+`REPR_MLIR_MAX_NEST` names another bound: decimal digits naming 1 to 2^63-1, anything else refused naming the variable at the
+namespace's load. The bound only refuses: a text it reads reads to the forms it read to before.
+
+A level is charged what it costs the evaluated reader (queue 847's review, H1; `lex/charged`, as 835 charges repr/clojure's
+syntax-quote levels): a region's body, an attribute, a type and an LLVM type (dispatchParse) 2, a dialect type's or
+attribute's custom parse (the `!emitc.ptr<...>` kind) 2, the test dialect's recursive type in itself (`test_rec<a, test_rec<b, ...>>`, 3 calls) 1, a custom operation 1 beside its region's 2; a dense list, a
+location, an affine operand or operator 1. The two margins, measured on this tree:
+
+- From the corpus to the bound: the deepest charged nesting of mlir/test's 2,937 files (21,126 sections) is 56
+  (Dialect/OpenACC/acc-specialize-for-host-deep-nesting.mlir), 18 times under 1,000; every section reads to the same forms,
+  the same errors and the same messages as before the bound.
+- From the bound to the evaluator's stack (10,000 evaluated calls): each kind's calls a level against its charge, the
+  ratio the levels the stack holds over the levels the bound takes: dialect types (`!emitc.ptr<`) 17 calls for 4, 2.35;
+  dense lists, fused locations and sparse literals 4 for 1, 2.50; function types 7 for 2, 2.85; custom modules
+  (`builtin.module {`) 10 for 3, 3.00; generic operations in custom regions 16 for 5, 3.12; `func.func` in modules 19 for
+  6, 3.15; regions, arrays, dictionaries, types and typed attributes 6 for 2, 3.33; `scf.if` and `scf.execute_region` 8 for
+  3, 3.74; LLVM arrays (`!llvm.array<`) 17 for 8, 4.70; affine expressions 4.99 or more; locations, LLVM structs and
+  shaped types 6.65 or more; a dialect attribute's parameter parsed by its own definition's parser (below) 22 for 6 a loop
+annotation's level (2 parses), 2.72, and 11 for 3 a nested alias's, 2.72; an alias chain's link (each alias a form
+  of the last, below) 3 for 1, 3.33, a `tuple<>`, an array or a dictionary, 7 for 2, 2.86, an LLVM struct, and 4 for 1, 2.50, the least
+  (LLVM arrays, `!emitc.ptr`, loop annotations); `test_rec` 3 for 1, 3.34. Every kind is refused by name at the bound with at least twice the stack's room; the review's
+  1,200 nested modules and 1,200 generic regions through `bin/repr-mlir read` are refused, "the parse nests 1002 deep".
+
+The open levels are counted on the thread as well as in the state: a text parsed again from a string through a fresh state
+(format's dialect-type parameters, wrap-dialect-type, smt's function parts) starts at the levels open around it, and a
+refusal inside such a re-parse propagates (format's catches rethrow it) rather than falling back to an opaque form. A
+dialect symbol's `<...>` body is scanned once (the ends of the brackets it passes kept in the state), so that a million
+nested dialect types are refused in seconds.
+
+The custom forms' recursions and the aliases (queue 857, after-tag 166):
+
+- A dialect attribute's or type's parameter written stripped is parsed by the definition the schema names (attrs'
+  `parse-field`), which may be its own (test's `nested_alias`) or one that names it back (LLVM's `loop_annotation` and its
+  `loop_vectorize`, `loop_unroll`, `loop_unroll_and_jam` and `loop_distribute`, the `followup*` parameters): such a parse is
+  charged 3, so that `#llvm.loop_annotation<vectorize = <followupAll = <...>>>` (6 a level) and `#test.nested_alias<"a", <...>>`
+  (3 a level), which died of the evaluator's StackOverflowError at 2,000 deep, are refused by name. The other recursions on a
+  schema (props' values, parse-field's lists and optional attributes) are bounded by the schema itself: of the 537 definitions
+  and the properties' families, the deepest nests 3 (props) and 2 (fields), no text deeper.
+- names/canon, which compares a type through its aliases (a function type's alias checked against its use), opens a level a
+  list of the form it expands, the vectors and maps directly in it with it, and a level any other vector or map (a nested array, a
+  struct's body, a dictionary): a chain of N aliases each wrapping the last (`!tK = tuple<!tK-1>`), which overflowed at 20,000,
+  nests N + 1 and is refused at the bound. No kind of type or attribute is charged more there than its parse charged it (with every
+  map and vector charged, four were: LLVM structs 332 to 495 deep, data layouts, fused locations and `test_rec` were refused through
+  an alias and read when written), so a type that reads where an alias of it stands is not refused for the alias; bounds_test's
+  written-and-by-alias holds it kind by kind.
+- An alias whose value is another alias (`!t2 = !t1`) is followed in a loop by one resolver, `lex/alias-end` (after-tag 193), up to
+  `lex/*max-nest*` links; past that, the refusal by name "L:C: an alias chain of more than MAX-NEST (M) links (!NAME)", ex-data
+  `{:mlir/refused :alias-chain :links N :max-nest M :at P :line L :col C}`: the alias the text uses, at its use, where a nesting
+  refused in canon's expansion stands too (the alias's form has its place as metadata, `:mlir/at`); a printer's refusal has no place. A
+  chain cannot cycle (an alias is defined before its use). Every path that looks through an alias goes by it (`lex/resolve-alias`,
+  and `resolve-type-alias` and `resolve-attr-alias` of lex, asm and ops/common); each had its own loop, which stopped silently, after 64
+  links (names, ops/common, ops/build), 32 (builtin_checked), 16 (format's transformers, ops/infer) or 1 (builtin's type-first dense
+  and sparse literals, format's and attrs' checks of a kind or a class, format's functional type, the generic tail of a custom
+  operation, xegpu's layouts, a map printed bare): two links were enough for a valid text's wrong error, or for a wrong text
+  read. The walks that apply a whole section's definitions go by it too (the `resolve-aliases` of asmprinter, bytecode_write and
+  ops/verify_util, and arbace.mlir.verify's, which stopped at 64): they recursed a link at a time and died of the evaluator's stack between
+  4,000 and 12,000 links.
+- Where a type or an attribute is looked at, it is seen through its aliases (task 876; 193's review, findings 1 to 6, and the places
+  the task lists); the forms keep the alias as written. The aliases in scope are the parser's while a section is read
+  (`lex/*alias-scope*`, bound by generic's `parse-section`), and the section's definitions while its forms are walked or verified
+  (asm's `section-items` and `verify-result`). `lex/seen` sees one form through its chain (a check of a kind, a width, a shape);
+  `lex/seen-all` sees the whole form (two types compared as MLIR's uniqued objects compare, `ops/common/same-type?`). An opaque
+  dialect body's `!name` and `#name` are expanded by the section walks (`print/opaque-aliases-expanded`; MLIR's dialect parser
+  sees the aliases' values), not in the forms. Proposed by the author, not ruled: the scope as a dynamic binding rather than an
+  argument through every check (the checks' signatures unchanged); the judge's PRINT differences of `emitc.load : !w` and
+  `async.runtime.store : !v` are the judge's substitution, not the reader's (MLIR prints the alias where the forms keep it).
+- A custom form's trailing function type through an alias (after-tag 218; proposed, not ruled; MLIR's sources read, not an
+  oracle's answer): llvm.alloca, tosa.while_loop,
+  tosa.cond_if and the ops of parseWithEnumHandling (tosa.argmax), test.pretty_printed_region's `start` form and generic tail
+  and toy's binary ops read since task 876 (ops/common's `fn-type?`, `fn-inputs` and `fn-results` through `lex/seen`), as the
+  format's `functional-type`, spirv's one-result ops in parentheses, emitc.expression, scf.while, transform's
+  MultitileSizesTypes and func.call_indirect did before (bounds_test's rows "218 C" and "218 R"). The op's form holds the
+  operand and result types its parse takes from the function type (getInputs, getResults: MLIR's OperationState holds no
+  function type), not the alias; the alias is the layer's spelling (§6), so the text prints back byte for byte. MLIR's
+  printer keeps no alias of the text (its aliases are the dialects' getAlias, and BuiltinDialect.cpp:61-69 gives one only to
+  a tuple of more than 16 types): by AllocaOp::print (LLVMDialect.cpp:391-407, building `FunctionType::get` from the operand's
+  and the result's types), mlir-opt prints `llvm.alloca %arg0 x i32 : (i32) -> !llvm.ptr`, as the canonical print does. Holding
+  `(type-alias "q")` as the op's `:type`, as the generic form does, would need the ports of toy's printBinaryOp and spirv's
+  printOneResultOp to print otherwise than MLIR's (`!q` for their one type, the parenthesized form); the author recommends
+  against it. The sources cited are LLVM 23.1.5's (`mlir/`, the pinned extraction); no mlir-opt ran (MLS18 (b)). The
+  bundle of after-tag 218's 15 probes for the by-hand oracle (doc/mlir/ORACLE.md; `mlir-oracle-bundle-218.tar.xz`, SHA-256
+  `ff40aaac831d83bb8673af647489e91f03ed641ed6b7f0de5ec7e80b636dce40`, the cases' expectations in its README) is not run
+  yet: this note and the next stand on the sources until its results, the pin winning where 23.1.7 differs (class
+  `:version-23.1.7`). Open for that run: whether Homebrew's mlir-opt registers the test dialect (mlir/test/lib), which the
+  probes of test.pretty_printed_region need.
+- An attribute or a type the form keeps as an alias is printed as written where MLIR's printer writes a value taken from it
+  (after-tag 218; proposed, not ruled; MLIR's sources read, not an oracle's answer, pending the bundle above):
+  spirv.GlobalVariable's `built_in(#q)` (MLIR writes the string's value: SPIRVOps.cpp:133-154, printVariableDecorations, and
+  SPIRVParsingUtils.cpp:42-48 parses a string attribute there, an alias too) and a quant type's storage `!q` (MLIR writes
+  `i8`, from the width: Quant/IR/TypeParser.cpp:558-563, printStorageType; its parseStorageType takes any type, :28), as the
+  generic print writes them; else the round trip's canonical print reads again to another form. Where MLIR's printer leaves
+  out a default seen through its alias (task 876's genNonDefaultValueCheck, OpFormatGen.cpp:1987, comparing the attribute's
+  value), the round trip's judge takes the alias as the default (format's `drop-elided-defaults`, DECISION 633-D2).
+  bounds_test's `:plain` rows pass the round trip (bin/repr-mlir roundtrip's judge) at 1 and 1,000 links.
+- One expansion for every walk (after-tag 194, 219, 220; proposed, not ruled): `lex/expand-aliases` expands each alias once a call
+  and shares it, counts the levels inside the aliases' expansions and refuses past `lex/*max-nest*` by name
+  (`{:mlir/refused :nest}`), a memo's hit charged its height. names/canon keeps its own walk, its expansions memoized in the
+  parser's state (slot 17, `lex/alias-memo`) with their heights: `!tN = tuple<!tN-1, !tN-1>`, which doubled at every alias (16
+  in 1.6 s, 22 in about 100 s at 2b57210ca), reads 40 in 28 ms. asmprinter's, verify_util's, bytecode_write's and
+  arbace.mlir.verify's walks, and arbace.mlir.llvm's, verify-ods's, held-ir's and def-invariants' resolvers go by it (the last
+  three stopped at 64 links or levels, a cycle or `::unresolved` for a valid text).
+- The bytecode reader's regions (after-tag 198; proposed, not ruled) are charged as the text reader charges a region's body, 2
+  against `lex/*max-nest*`, so that the bytecode of every text the reader reads reads back (mlir-opt's module around 499
+  nested regions is the 500th, 1,000 charged); past it, "repr/mlir bytecode: the regions nest D deep, past MAX-NEST (M)",
+  ex-data `{:mlir/refused :nest :depth D :max-nest M :at BYTE :bc/refuse {:what :nest ...}}`. They recursed uncounted and died
+  of StackOverflowError between 1,600 and 1,800 nested regions (3.2 to 3.6 times the bound). A lazily loaded op's regions are
+  read at its depth. MLIR's reader keeps its own stack and has no bound.
+
+Every section of mlir/test reads to the same forms, errors and messages with these as before them (21,126 sections). Held by
+`bin/repr-mlir bounds`
+(test/mlir/bounds_test.ae: every kind 1,000,000 deep refused, as deep as the bound takes read, one level more refused),
+which mlir-essential runs.
+
 ## 6. Mode :full
 
 Mode `:full` keeps beside the forms what makes the text byte for byte, as repr/llvm's and repr/wasm's do. The canonical
@@ -131,6 +250,11 @@ file layer's.
 
 `bin/repr-mlir print --generic` (the default) prints the forms without the layer; `--full` with it.
 
+Metadata is no part of the forms. The reader marks the operations it builds in their forms' metadata (`:mlir/form`, which
+`asm/op-flags` reads into the layer's `:ops`), but a printer asks the flags (`asm/written-as`), never the metadata: forms read back
+from text (the `.ae` text; the core's units, doc/core/SPEC.md) have none, and must print as the reader's forms do (CR1 found
+`linalg.map`'s and `linalg.reduce`'s short forms chosen by metadata, doc/core/SPEC.md §9).
+
 ## 7. The levels and their verdicts
 
 Each section of a corpus is a case `FILE#N` (test/mlir/corpus-tier.tsv's file and 0-based index; the samples
@@ -139,6 +263,23 @@ first `:match` on the reason); the judge is test/mlir/read_judge.ae (wasm's shap
 recorded, `--record` rewrites the run's corpora's rows).
 Since queue 633's D5 the core conversions' inputs are a corpus of the read level's default too, `Conversion/FILE#N`
 (test/mlir/corpus-conversion.tsv's; DECISION 633-D8 in doc/mlir/FORMAT.md).
+
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/mlir.bash` runs as the gate step `mlir-rt-judges` (test/gate/crops/mlir.edn and test/gate/steps.edn), when the
+crop's paths change.
+
+Queue 871's rules (after-tag 214 and 215; ruled by the user (2026-12-21, "accept with the additions")): every planned case has
+its row (the run's list, read.bash's run.tsv, and the ids of `--only`'s list: an id the corpora's lists lack, or a check
+that died without its line, fails as `no line: ID`; a run that planned cases and wrote no row fails; `--record` writes no
+record from such a run), and a recorded non-pass keeps its class (the class of its recorded reason): a non-pass of another
+class fails as `recorded as C, now C2`. Two empty sides cannot meet here: the judge compares in one process the source
+section with its print and reread, and an empty section is an empty program. Planted cases: test/judges/mlir.bash.
 
 ### 7.1 The read level (`bin/repr-mlir roundtrip`)
 

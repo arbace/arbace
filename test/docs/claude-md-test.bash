@@ -61,8 +61,9 @@ same() {  # same WHAT DOC-LIST CODE-LIST: the two lists (one name a line) equal 
 v=$here/bin/lib/version.bash steps=$here/test/gate/steps.edn
 # the essential gate's core: test/gate/steps.edn's :pre, :build and :essential steps but the crops' (:essential-when-changed)
 # and cpp-runtime (C++'s build, run when a C++ check needs it), pyi-aot-runtime likewise (pyi's AOT runtime, when a Python check
-# needs it: python.edn spliced, queue 428), cpp-ppref likewise (pp-ref's libcpp reference build, when a C++ or C token check needs it)
-core=$(grep -E '^  \{:name ' "$steps" | grep -E ':phase :(pre|build|essential)\b' | grep -v ':essential-when-changed' | awk '{print $2}' | grep -vxE 'cpp-runtime|pyi-aot-runtime|cpp-ppref')
+# needs it: python.edn spliced, queue 428), cpp-ppref likewise (pp-ref's libcpp reference build, when a C++ or C token check needs it),
+# jsi-bun-build likewise (the Bun driver's build, when a JavaScript check on it needs it, 2026-12-17)
+core=$(grep -E '^  \{:name ' "$steps" | grep -E ':phase :(pre|build|essential)\b' | grep -v ':essential-when-changed' | awk '{print $2}' | grep -vxE 'cpp-runtime|pyi-aot-runtime|cpp-ppref|jsi-bun-build')
 same "CLAUDE.md: the essential gate's core" \
   "$(flat_of CLAUDE.md | grep -o 'The essential gate is the core ([^)]*)' | sed 's/.*core (//; s/)$//' | tr -d ' ' | tr ',' '\n')" "$core"
 words=(zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty)
@@ -178,7 +179,7 @@ CLAUDE.md	s/`doc\/JOURNAL.md` is append-only./`doc\/JOURNAL.md` is rewritten fre
 CLAUDE.md	s/^- No new code may depend on/- New code may depend on/
 CLAUDE.md	$a\- `bin/box-vendor` checks the box's forms.
 doc/LAYOUT.md	s/,repr-wasm,wai}`)/,wai}`)/
-doc/LAYOUT.md	s/a64i,wai,cix86}`, pyi's/a64i,wai}`, pyi's/
+doc/LAYOUT.md	s/wai,cix86,corewasm,coreocaml,corepy,corehs}`, pyi's/wai,cix86,corewasm,coreocaml,corepy}`, pyi's/
 doc/LAYOUT.md	s/`jdk\/provenance.edn`, `jdk\/platform\/`, /`jdk\/provenance.edn`, /
 doc/LAYOUT.md	s/claude-md,$/claude-md, gate-tests,/
 doc/LAYOUT.md	s/`wasm-essential`, `llvm-essential`,/`wasm-check-essential`, `llvm-essential`,/

@@ -6,6 +6,7 @@
   text has no syntax for (the binary's data count section, an imported function's or a local's name) is not printed:
   `print-items` names the forms the text keeps, and the print level compares those."
   (:require [arbace.repr.wasm.binary :as bin]
+            [arbace.repr.wasm.lex :as lex]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -91,35 +92,45 @@
         (and (seq a) (map? (first a))) (str nm (memarg (first a)) (when (second a) (str " " (second a))))
         :else (str nm (apply str (map #(str " " (if (symbol? %) (str %) (pr-str %))) a)))))))
 
-(defn- emit [^StringBuilder sb xs ^long depth]
+(defn- emit
+  "The instructions xs, flat, one a line at the indentation DEPTH; LVL the structured instructions open around them.
+  after-tag 167 (queue 857): emit recurses a level each (2 evaluated calls, doc/wasm/SPEC.md §7), so instructions
+  nested past lex/*max-nest* (REPR_WASM_MAX_NEST, 1,000: the readers' bound, text and binary, so that what they read
+  prints) are refused by name, ex-data {:wasm/refused :nest :depth D :max-nest M} (forms made otherwise, 1,000,000 nested
+  blocks, died of the evaluator's StackOverflowError)."
+  ([sb xs depth] (emit sb xs depth 0))
+  ([^StringBuilder sb xs ^long depth ^long lvl]
+  (when (> lvl (long lex/*max-nest*))
+    (throw (ex-info (str "wasm: the printed instructions nest " lvl " deep, past MAX-NEST (" lex/*max-nest* ")")
+                    {:wasm/refused :nest :depth lvl :max-nest lex/*max-nest*})))
   (let [ind (apply str (repeat (min 40 (* 2 depth)) " "))]
     (doseq [x xs]
       (case (first x)
         (block loop) (do (.append sb (str ind (first x) (bt (second x)) "\n"))
-                         (emit sb (nth x 2) (inc depth))
+                         (emit sb (nth x 2) (inc depth) (inc lvl))
                          (.append sb (str ind "end\n")))
         if (do (.append sb (str ind "if" (bt (second x)) "\n"))
-               (emit sb (nth x 2) (inc depth))
+               (emit sb (nth x 2) (inc depth) (inc lvl))
                (when (> (count x) 3)
                  (.append sb (str ind "else\n"))
-                 (emit sb (nth x 3) (inc depth)))
+                 (emit sb (nth x 3) (inc depth) (inc lvl)))
                (.append sb (str ind "end\n")))
         try_table (do (.append sb (str ind "try_table" (bt (second x))
                                        (apply str (map (fn [c] (str " (" (str/join " " c) ")")) (nth x 2))) "\n"))
-                      (emit sb (nth x 3) (inc depth))
+                      (emit sb (nth x 3) (inc depth) (inc lvl))
                       (.append sb (str ind "end\n")))
         ;; the legacy exceptions (WA8): try ... catch TAG ... catch_all ... end, try ... delegate L
         try (do (.append sb (str ind "try" (bt (second x)) "\n"))
-                (emit sb (nth x 2) (inc depth))
+                (emit sb (nth x 2) (inc depth) (inc lvl))
                 (let [hs (nth x 3)]
                   (if (seq? hs)
                     (.append sb (str ind "delegate " (second hs) "\n"))
                     (do (doseq [h hs]
                           (if (= 'catch (first h))
-                            (do (.append sb (str ind "catch " (nth h 1) "\n")) (emit sb (nth h 2) (inc depth)))
-                            (do (.append sb (str ind "catch_all\n")) (emit sb (nth h 1) (inc depth)))))
+                            (do (.append sb (str ind "catch " (nth h 1) "\n")) (emit sb (nth h 2) (inc depth) (inc lvl)))
+                            (do (.append sb (str ind "catch_all\n")) (emit sb (nth h 1) (inc depth) (inc lvl)))))
                         (.append sb (str ind "end\n"))))))
-        (.append sb (str ind (instr-line x) "\n"))))))
+        (.append sb (str ind (instr-line x) "\n")))))))
 
 (defn- expr-text ^String [xs]
   (let [sb (StringBuilder.)] (emit sb xs 0) (str/trim (str/replace (str sb) "\n" " "))))

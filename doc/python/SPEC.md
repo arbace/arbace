@@ -839,6 +839,25 @@ PY2's (the survey's "As built: PY2"):
   elements sorted (the helper runs `-I`, which ignores `PYTHONHASHSEED`); the names, flags and nested code likewise.
   The survey's E7 ("code objects equal without positions") holds only after this normalization: on `Lib/` with
   `ast.unparse` as the printer, 395 of 1,869 files gave equal raw code without positions, 1,859 normalized.
+- **The round trip's judge, queue 871** (after-tag 212 to 215; *ruled by the user (2026-12-21, "accept with the
+  additions")*: 871's decisions (a)-(f), each with the review's addition, (e) built here; and F5, "in each crop's
+  fragment": `test/judges/python.bash` is the gate step `python-rt-judges` of test/gate/crops/python.edn and
+  test/gate/steps.edn, run when the crop's paths change): a known entry names the
+  level it expects, through its class (`:rejected` the read's rejection, `:code-lines` and `:own-code-lines` level 3,
+  `:charset` the convert step) or, for any other class, its own `:level` (the record's writer adds it); a failure at
+  another level fails, where the bare class met any level with no message (ast, code, text, marshal). Decision (e), 871's
+  round 3: a class's level is the known file's, each class's `:levels` in `:classes` (roundtrip-known.edn,
+  roundtrip-own-known.edn and full-known.edn; python.ae's `class-levels` table before), over the writer's rule class of
+  its name (`rule-classes`, which carries the same `:levels` and is written with the first file it classes); a class of
+  no `:levels` accounts for none, its files failing, and `--record` keeps the `:levels` it does not write (planted:
+  test/judges/python.bash). The rows are
+  held to the plan: `compare --list`, the corpus's list less the files the native reader refuses, and a planned file
+  with no row of the original's dump is `:no-row`, a failure (a reader that died mid-list left its files out of the
+  totals); a list that names no file plans nothing, and the run fails (the review of 871, F7). An empty dump is refused
+  by the dump's reader, and the file is `:unreadable` alone, a failure of no class, the judge going on to its summary
+  (the review of 871, F9: it crashed whole, with no summary and no FAIL line for the rotation); the text level's sides
+  are the files' own bytes, so an empty source printed empty is an empty module's round trip (the source itself is
+  never "no reading").
 
 PY3: the tokens and `:full`.
 

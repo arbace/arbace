@@ -21,6 +21,14 @@ test("the next test is not blamed", async () => {
   expect(ended).toBe(2);
 });
 
+// the promise waited for where the matcher is called, the event loop run (its timers and I/O), as Bun's waitForPromise (JSS96):
+// the statement after the matcher sees it settled
+test("toThrow waits through the event loop where it is called", () => {
+  let settled = false;
+  expect(async () => { await wait(20); settled = true; throw new Error("waited"); }).toThrow("waited");
+  expect(settled).toBe(true);
+});
+
 // of tests that run at once, the one that ends first does not wait for an assertion that another test awaits
 test.concurrent("awaits an assertion that takes long", async () => {
   await wait(5);

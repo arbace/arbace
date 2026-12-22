@@ -29,9 +29,9 @@ every external pinned, the bootstrap a fixpoint, the journal and the clean run (
 ## Where the history is
 
 - This repository began with no history: its root commit is the tree of arbace-2026's tag `arbace-2026-final`
-  (https://github.com/arbace/arbace-2026), byte for byte, and its second commit is the trim (doc/JOURNAL.md, the cut's entry;
-  doc/GREAT-GREAT-SURVEY.md). arbace-2026 keeps the whole history, the frozen branches `arbace-for-java-26` and
-  `arbace-for-golang`, and every tag before the cut.
+  (https://github.com/arbace/arbace-2026), byte for byte, and its second commit is the trim (the cut's entry in doc/JOURNAL.md
+  at the tag `arbace-reaps-18-crops-v1`; doc/GREAT-GREAT-SURVEY.md). arbace-2026 keeps the whole history, the frozen branches
+  `arbace-for-java-26` and `arbace-for-golang`, and every tag before the cut.
 - A commit SHA cited in a kept document, record or comment names an arbace-2026 commit: read it at
   github.com/arbace/arbace-2026/commit/SHA or with `bin/arbace-2026 show SHA:PATH`. A cited path this tree lacks is listed in
   doc/ARBACE-2026.md.
@@ -93,7 +93,7 @@ There are eighteen crops (`test/crops/crops.edn`); the REAP matrix has eighteen 
 - The essential gate is the core (makefile, markers, seed, stage0, go-build, go-smoke, diffcheck, suite-go, oracle-go,
   goi-check, goi-aot-essential, java-check, java-check-judge, java-compiled, suite-aot-essential, programs, generated,
   jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md, caches-table,
-  arm64-host) and the crops' essential subsets, each run when its crop's paths changed.
+  arm64-host, repr-go-carry) and the crops' essential subsets, each run when its crop's paths changed.
 - Heavy steps run under the host's big-job lock (`bin/heavy-lock`); run a heavy command by hand as `bin/heavy-lock CMD`, or with
   `ARBACE_HEAVY_CMD="$PWD/bin/heavy-lock"`, an absolute path.
 - Who runs which gate, and when, is the user's rule (doc/AGENDA.md, "Standing rules"). The mechanics: doc/GATE-SURVEY.md,

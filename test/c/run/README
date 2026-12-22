@@ -5,6 +5,18 @@ bin/ci check --corpus ci-run and bin/ci check --aot --corpus ci-run. Arbace's ow
 
 - ptr-sub-unsigned.c, ptr-sub-narrow.c: pointer minus an integer narrower than 64 bits (unsigned int, unsigned char,
   unsigned short, _Bool, signed char's minimum), review 006's finding 2.
+- nan-sign.c: the bits of the NaN double and float arithmetic make, as x86-64's SSE makes them (queue 672: on arm64 ci gave
+  the host's positive default NaN and its preference for a signaling operand): the default NaN of 0/0, inf-inf, 0*inf and
+  sqrt(-1), a NaN operand's propagation (one NaN, two in both orders, a signaling one quieted), float's, and a quiet NaN
+  narrowed from double (Intel's SDM vol. 1, §4.8.3.5 and Table 4-7). Checks itself against the bits worked out by hand from
+  the SDM (derived; gcc 15.2's run on x86-64 to confirm them).
+- nan-fold.c: NaN-making expressions folded and not folded, in code and in constant initializers (queue 673: ci's checker
+  folded them with the tools' host's arithmetic, 0.0/0.0 in a function 7ff8... on arm64, fff8... on amd64): in code no invalid
+  operation folded (gcc's -ftrapping-math; SSE's, x87's and soft-fp's default NaNs at run time), a NaN operand folded as
+  fold-const.cc's const_binop does; in a file-scope, static or constexpr initializer real.cc's canonical NaN and its sign
+  rule; a comparison with a NaN unordered; x87's and _Float128's NaN operands propagated (the SDM's x87 column, libgcc's
+  soft-fp) and kept through their conversions. Checks itself against bits derived from gcc-15.2.0's sources and the SDM (gcc
+  15.2's run on x86-64 to confirm them).
 - nan-to-unsigned.c: a NaN converted to unsigned long and unsigned int (gcc -O0's comisd 2^63 is unordered, so its
   plain cvttsd2si gives 0x8000000000000000), review 006's finding 10.
 - builtin-bitg.c, builtin-stdc.c: gcc's type-generic bit builtins (popcountg, parityg, clzg, ctzg, ffsg, clrsbg)
@@ -14,6 +26,13 @@ bin/ci check --corpus ci-run and bin/ci check --aot --corpus ci-run. Arbace's ow
   unsigned operands mixed, the third argument's effects once, their folding; the storing forms on wide types, queue 126.
 - builtin-fpclass-fl.c: __builtin_isinff, isinfl, isnanf, isnanl, finitef, finitel (no LDBL_MAX: long double is
   double, CS35), queue 126.
+- builtin-nan.c: __builtin_nan and __builtin_nans with a payload (queue 676: ci gave each the default payload), as gcc
+  folds them (fold-const-call.cc's fold_const_builtin_nan, real.cc's real_nan and encode_ieee_*): the string's base,
+  white space and sign, a string not folded, a payload wider than the fraction, the quiet bit forced, an empty signaling
+  fraction given the bit below it; double, float, x87's long double, _Float128, _Float16 and the _FloatN and _FloatNx
+  spellings, nan, nanf and nanl of a string literal, static initializers; and __builtin_ldexp, ldexpf and ldexpl (musl's,
+  ldexpf and ldexpl were undefined). Checks itself against bits derived from gcc-15.2.0's sources (gcc 15.2's run on
+  x86-64 to confirm them).
 - builtin-atomic.c: gcc's __atomic_* and __sync_* builtins (the _n and generic forms, every read-modify-write, compare-exchange,
   test-and-set, the fences) and fmodf and fmodl, LLS21 (a).
 - fnptr-result-width.c: a call through a function pointer reads the result at the pointer's return type (qsort's comparator
@@ -23,6 +42,11 @@ bin/ci check --corpus ci-run and bin/ci check --aot --corpus ci-run. Arbace's ow
 - builtin-assoc-barrier.c: __builtin_assoc_barrier over _BitInt(255), double and narrow operands, queue 126.
 - builtin-clear-padding.c: __builtin_clear_padding over structures with padding, bit-fields (unnamed, zero-width),
   a union, nested and anonymous members and arrays, queue 126.
+- rodata-tail.c: a string literal as the program's last static (queue 781, review 780): crt's read-only data ended at its
+  last byte, and musl's word-at-a-time readers (memchr under printf's %s, strlen) read the aligned word holding the
+  terminator whole, so the bytes past the end faulted (status 139); 16 more literals, of 0 to 15 characters. The literal is
+  last by its function's name (java.util.HashMap's last bucket in ci's link) and starts on a multiple of 4 after a char32_t
+  literal, so it never ends on a word's end. Checks itself: printf's, strlen's and memchr's lengths ("ci-run verdict: exit 0").
 - vla-types.c: variably modified types at run time (queue 165): sizeof of a VLA typedef and through a pointer to a
   VLA, pointer arithmetic and subscripts over VLA rows, a parameter's array size evaluated at entry with its effects,
   an unnamed parameter (its argument was dropped), a pointer-to-VLA parameter, typeof and auto of a variably modified
@@ -35,6 +59,21 @@ bin/ci check --corpus ci-run and bin/ci check --aot --corpus ci-run. Arbace's ow
   negation, conjugation.
 - signal-sync.c: synchronous faults delivered to the program's handlers (review 006's signals, 2026-11-06): SIGFPE
   twice through siglongjmp, SIGSEGV to an SA_SIGINFO handler, then SIG_DFL ending the run with 136.
+- setjmp-loop.c: setjmp in a loop, its result stored by a declaration's initializer (`int r = setjmp(jb);`, queue 778, review
+  775's M6): the call was in no setjmp statement of ci's builder, so a longjmp ran the function's body again from its start and
+  the loop never ended (a run that times out is the failure); a volatile counter in the for's first clause and before it, a
+  while loop, nested loops, setjmp in a for's controlling expression and in a do-while's (review 780's M2: the body ran again
+  before the rest of the condition), a non-volatile local changed before the longjmp. Checks itself against the values C11
+  7.13.2.1 gives ("ci-run verdict: exit 0").
+- x87-nan.c: the bits of the NaN long double arithmetic makes, as x86-64's x87 makes them (queue 778, review 775's M4: crt gave
+  the indefinite for every NaN result): a NaN operand's propagation for + - * / (one NaN on either side, two in both orders,
+  a signaling one quieted with FE_INVALID), the indefinite of the invalid operations and of a pseudo-NaN operand (review
+  780's L1), the conversions to and from _Float128 (L2), and NAN + 1.0L printed (Intel's SDM vol. 1, §4.8.3.5 and Table 4-7,
+  the x87 column). Checks itself against the bits worked out by hand (derived; gcc 15.2's run on x86-64 to confirm them).
+- pending/x87-nan-tie.c: not of the corpus (its select is test/c/run/*.c) nor of the records: the two NaNs of equal
+  significands and opposite signs, on which Table 4-7 is silent (review 780's M1). crt takes libgcc's soft-fp choice; the
+  program prints the bits with no verdict of its own, to be judged by gcc 15.2's -O0 run on x86-64 hardware once the main
+  host records it (then moved beside the others, as a ci-run program without a verdict line).
 - va-arg-pack.c: __builtin_va_arg_pack and __builtin_va_arg_pack_len (CS277, 2026-11-06): always_inline variadic
   functions forwarding their variadic arguments (integers, doubles, strings, none) to variadic callees and printf.
 - ms-struct.c: GNU's ms_struct attribute (the Mac VM's report 244, item 4; 2026-11-09): the Microsoft bit-field layout as
@@ -52,3 +91,50 @@ bin/ci check --corpus ci-run and bin/ci check --aot --corpus ci-run. Arbace's ow
 - thread-abort.c: abort() on a thread other than the main one ends the process by SIGABRT, status 134 (crt's tkill refused
   every thread's id but the process's, so musl's abort fell to a_crash, status 139: CS327 (a), n-ci-thread, 2026-11-17). Its
   first line "ci-run verdict: exit 134." states its own status (test/c/selfref.ae's "exit N", CS328 (a)).
+- stmt-expr-jumps.c: jumps out of GNU statement expressions (queue 680: ci ran a statement expression's body and dropped
+  its result, so a return, break, continue or goto taken in one was lost and the expression went on with its slot's stale
+  value; 1 + ({ if (n < 0) return -100; n * 2; }) gave 1 for n = -1, a struct's gave a fault, a for's step an endless
+  loop): return from an operand, an initializer, return's operand, if's condition, && and ?:; the values' kinds (int,
+  double, long double, __int128, void, a structure); break and continue out of a loop's body and a switch's; goto forward,
+  backward and computed; nested statement expressions; jumps that stay inside; a loop's controlling expressions (while's,
+  do's and for's condition, for's step) and switch's, whose break and continue belong to the statement around them, as
+  gcc's parser reads them (c-parser.cc); a call's argument; a function that calls setjmp. Each taken and not taken.
+  Checks itself against values derived by hand; the pinned RISC-V gcc 16.2.0 folds 70 of its 75 rows to the same
+  constants at -O2 (goto *p's two rows, the 100000-turn loop and the setjmp rows stay code); gcc 15.2's run on x86-64
+  to confirm the rest (bin/ci record-ref --corpus ci-run --only, the main host).
+- setjmp-decl.c: a longjmp back to a setjmp called in a declaration's initializer (`int r = setjmp(b);`, signal-sync.c's shape;
+  queue 814, review 805's P1) resumes at that declaration, the block's earlier declarations not run again (the builder made
+  the whole body run again from its start: review 805's p/sj3.c `a` looped forever); a volatile declarator before the setjmp in
+  the same declaration, one after it, and a non-volatile object whose indeterminate value is never read. Its own verdict.
+- ftoi-x86.c: float, double and long double converted to each integer type as gcc 15.2's -O0 code does on x86-64 (queue 814,
+  review 805's P2; doc/c/SPEC.md §13.1's table): a row a source type and a target type, 44 values each (NaNs, infinities, the
+  ranges' edges) against the table's model, then results worked out by hand (x87's 16-bit fistp against SSE's 32-bit
+  conversion, the review's long double cases). Its own verdict.
+- ldfold-q80.c: long double constant expressions folded in x87's extended format, as gcc folds them (queue 814, review
+  805's P3; doc/c/SPEC.md §8.3): each folded constant, in a function and in a static initializer, against the same
+  operation at run time (2.0L/3.0L, sums and a quotient whose double folding differs in the last places, a negative
+  quotient, subnormal results). Its own verdict.
+- setjmp-sx.c: setjmp inside a statement expression, a declaration's and an expression statement's, the statement
+  expression an automatic object's initializer or an assignment's operand (queue 814, review 814's M2; doc/c/SPEC.md §7.8):
+  the enclosing statement runs again on a longjmp, the earlier declarations keeping their values. Its own verdict.
+- ftoi-static.c, ftoi-auto.c, ftoi-vla.c: a floating constant converted to an integer type out of range, by gcc 15.2's
+  context (queue 814, review 814's H1; doc/c/SPEC.md §13.1's constant conversions): saturated in a static initializer (an
+  explicit cast and an implicit conversion, at file scope and in a block), not folded in an automatic initializer or an
+  expression (the run-time table), and a block's array size variable-length, converted at run time. Their own verdicts,
+  gcc's values read from its source (gcc's runs owed to the oracle tier); the contexts gcc refuses are test/c/refused/'s.
+- f16-x87-edges.c: _Float16's signaling and quiet NaNs and x87's subnormals through ldexpl (queue 678: crt's F64ToF16
+  quieted every NaN, so __builtin_nansf16 ("") was 7f00 and a signaling _Float16 lost its signal through each store,
+  argument and return; the C front folded long double and _Float128 constant arithmetic in double, so musl's scalbnl
+  multiplied by 0 and ldexpl gave 0 for every subnormal result): the NaN builtins stored, static and volatile; NaN bits
+  through memory, an argument and a return; quiet NaNs narrowed to and widened from _Float16; _Float16 arithmetic of a
+  signaling or quiet operand; ldexpl at x87's smallest normal, largest and smallest subnormal, the tie and the underflow
+  to 0, both signs; long double and _Float128 constant products and quotients rounded once. Checks itself against bits
+  derived by hand from gcc-15.2.0's sources, libgcc's soft-fp and musl's scalbnl (the IEEE rows' constant forms folded to
+  the same bits by the pinned RISC-V gcc 16.2.0; gcc 15.2's run on x86-64 to confirm the rest).
+- desig-continue.c, func-static.c, enum-wide.c (queue 826, after-tags 40, 41 and 42): the positional initializers after a
+  designator going on at its innermost level (C11 6.7.9p17; arrays of structures, structures of arrays, nested member and
+  index designators, braces after a designator, GNU's range designators, anonymous members, bit-fields, incomplete arrays'
+  sizes, C11 6.7.9's examples and gcc.dg/c99-init-1.c's cases restated); __func__ in a block-scope static's initializer;
+  enumerations of 65 to 128 bits as __int128 or unsigned __int128 (gcc 15.2's finish_enum, cited in the file). Each checks
+  itself ("ci-run verdict: exit 0", test/c/selfref.ae); gcc 15.2's runs are owed to the oracle tier (bin/ci record-ref
+  --corpus ci-run --only, the main host).

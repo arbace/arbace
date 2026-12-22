@@ -1,0 +1,58 @@
+;; Queue 704's probes (tools/oneshot/oneshot.sh): a generator on call/cc, run by si (go/arbace/scm: call/cc's continuations are si's heap frames).
+;; gen.sps KIND N M DEPTH: switch (one generator, M round trips), mem (N generators suspended at their first yield),
+;; rr (N generators live, M rounds over them). "T wall_us cpu_ms count" for the timed part; (watchdog 0) is the probe
+;; driver's measure (the Go heap after two collections, the stacks, the RSS: an "M" line on stderr).
+(import (chezscheme) (only (psyntax system $all) watchdog current-microseconds))
+
+(define sink 0)
+
+(define (make-gen depth)
+  (define return #f)
+  (define resume-k #f)
+  (define (yield v) (call/cc (lambda (k) (set! resume-k k) (return v))))
+  (define (dp d)
+    (if (> d 0)
+        (begin (dp (- d 1)) (set! sink (+ sink 1)))
+        (let loop ((i 0)) (yield i) (loop (+ i 1)))))
+  (lambda ()
+    (call/cc (lambda (r)
+               (set! return r)
+               (if resume-k (resume-k #f) (dp depth))))))
+
+(define args (cdr (command-line)))
+(define kind (car args))
+(define n (string->number (cadr args)))
+(define m (string->number (caddr args)))
+(define depth (string->number (cadddr args)))
+
+(define (timed count thunk)
+  (let ((t0 (current-microseconds)) (c0 (cpu-time)))
+    (thunk)
+    (let ((t1 (current-microseconds)) (c1 (cpu-time)))
+      (display "T ") (display (- t1 t0)) (display " ") (display (- c1 c0)) (display " ") (display count) (newline))))
+
+(cond
+ ((string=? kind "switch")
+  (let ((g (make-gen depth)))
+    (g)
+    (watchdog 0)
+    (timed m (lambda () (let loop ((i 0)) (when (< i m) (g) (loop (+ i 1))))))
+    (watchdog 0)
+    (display (g)) (newline)))
+ ((string=? kind "mem")
+  (let ((v (make-vector n #f)))
+    (watchdog 0)
+    (timed n (lambda () (let loop ((j 0)) (when (< j n) (let ((g (make-gen depth))) (g) (vector-set! v j g)) (loop (+ j 1))))))
+    (watchdog 0)
+    (display (vector-length v)) (newline)))
+ ((string=? kind "rr")
+  (let ((v (make-vector n #f)))
+    (let loop ((j 0)) (when (< j n) (let ((g (make-gen depth))) (g) (vector-set! v j g)) (loop (+ j 1))))
+    (watchdog 0)
+    (timed (* n m) (lambda ()
+                     (let rounds ((r 0))
+                       (when (< r m)
+                         (let loop ((j 0)) (when (< j n) ((vector-ref v j)) (loop (+ j 1))))
+                         (rounds (+ r 1))))))
+    (watchdog 0)
+    (display (vector-length v)) (newline))))

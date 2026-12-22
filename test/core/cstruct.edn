@@ -1,0 +1,237 @@
+;; The structured dialect's definitions (doc/core/PLAN.md, CR4a; doc/core/SPEC.md §7's shape, §11): every operation
+;; arbace.kernel.cstruct's raising emits from C's forms and the C checker's results, its family and effects (D1: values pure,
+;; places with declared effects), the C forms it comes from and its typing rule. Read with the Clojure reader by
+;; arbace.kernel.cstruct (bin/core-kernel cstruct-sample checks it against the raising's table and against the C printer's
+;; universe of heads, test/core/inventory/c.edn's :expressions, :statements and :declarations levels).
+;;
+;; A name the flat dialect has (test/core/flat.edn) names the same rule and family at this level (SPEC.md §11.3, Q6); this table
+;; gives its attributes here. A unit's level is its header's :source (:program here, :nodes for the flat dialect).
+;;
+;; :types       the representation types (CRS8 (b), SPEC.md §11.2, Q8): a function of the C type, which every operation carries
+;;              as :c.type (the checker's :t, resolved)
+;; :attrs       the attributes every operation may carry
+;; :ops         one definition an operation:
+;;   :name        DIALECT.OP, its dialect a candidate's (test/core/candidates.edn)
+;;   :candidates  the ruled vocabulary's operations it realises ([] for a terminator and the data fallback)
+;;   :forms       the C forms it comes from: heads (symbols), or a description in a string
+;;   :family      :value or :place (SPEC.md §7)
+;;   :control     the control mark (SPEC.md §19.2, CR7): a set of :terminator :unwind :suspend :capture :join; #{} none
+;;   :effects     a place operation's: :unknown, or [[KIND RESOURCE ON] ...]: RESOURCE :default (C's one flat memory: every object,
+;;                whatever its storage, a va_list included); ON :op or [:operand I]; every effect partial (§7)
+;;   :recursive   true: its regions' effects are its own, and it has none besides
+;;   :definition  true: a declaration or a translation unit; it runs nothing where it stands
+;;   :operands    the operands, in the form's order: a vector of roles, [:rest ROLE] for any number
+;;   :result      :value (the form's value at :c.type), :place (an lvalue, !flat.place), :none, or :value-or-none (void gives none)
+;;   :regions     the regions, in order: a vector of roles, [:rest ROLE] for any number
+;;   :rule        the typing rule the judge checks (SPEC.md §11.5, judge 5): a keyword the namespace implements
+;;   :doc         one line
+{:types {(i8 i16 i32 i64 i128) "C's integer types by size: _Bool (i8), char, short, int, long, long long, __int128, an enumeration's compatible type"
+         iN "_BitInt(N) and unsigned _BitInt(N): N bits"
+         (f16 bf16 f32 f64 f80 f128) "_Float16, __bf16, float, double, long double (x87's extended), _Float128"
+         (dialect-type "num" "dec" {:bits N}) "_Decimal32, _Decimal64, _Decimal128 (BID)"
+         (complex T) "_Complex T"
+         (vector [N] T) "GNU's vector types"
+         (dialect-type "flat" "ptr" {}) "a pointer of any type, nullptr_t"
+         (dialect-type "flat" "place" {}) "an lvalue: an object's (or a function's) address, its type the operation's :c.type"
+         (dialect-type "flat" "agg" {}) "a struct, union or array as a value"}
+ :attrs {:c.type "the checker's type of the form's result (:t), as the checker's map (a tag's record (d/rec N), a type.layout)"
+         :value "the checker's constant value (:v), as a datum"
+         :c.res "the checker's result's other keys (:lv :bits :member :entry :linkage :kind ...), as a datum"
+         :c.sub "{PATH RES}: the results under the form's data (its metadata's, its head's, its data positions')"
+         :c.form "a form kept whole as data (a leaf: an identifier, a literal, a declaration, a label, a directive)"
+         :c.head "the form's head, when it is data"
+         :c.data "{POSITION DATUM}: the form's positions that are data (a type name, an operator, a designator, _)"
+         :c.n "the form's length: its positions are its head, its data and its kids (operands, then regions' items) in order"
+         :c.meta "the form's metadata (:line, :tag, :c/paren, :c/macro, ...), as a datum, kept when empty"
+         :c.read "on a top-level form ci's check-read rewrote (build/lower-asms, patch-fmt-fp): the reader's form, as data"
+         :c.inserted "on a top-level form ci's check-read added (patch-fmt-fp's declaration of __ci_fmt_fp): no reader's form"
+         :c.wrap "on an expression statement's operation: its c/expr form's attributes"
+         :c.var "on a place.local of a c/var form: the form's attributes (place.local's own are the declarator's)"
+         :c.pair "on a place.local of a binding pair (a declarator and its initializer)"
+         :c.bind "on a let's scf.scope: its binding vector's length, the first items of its region"
+         :c.vmeta "a binding vector's metadata (let's, for's)"
+         :c.vsub "a binding vector's results"
+         :c.clause "on an scf.if of a cond's later clause (in the earlier one's else region): no form of its own"
+         :c.op-type "the type a compound assignment or a comparison computes in"
+         :c.tu "unit.tu: its program's file, in link order" :c.kind "unit.tu: :main or :header"
+         :c.unit "unit.tu: a header unit's key" :c.unit-data "unit.tu: a header unit's other keys"
+         :c.std "unit.tu: the standard" :c.unsigned-char "unit.tu: -funsigned-char" :c.no-builtin "unit.tu: -fno-builtin"
+         :c.ns "unit.tu: the file's namespace" :c.file "unit.tu: its c/file form"
+         :c.key "type.layout: its record's number" :c.rec "type.layout: the record"
+         :c.name "place.param: the parameter's name"
+         :c.assoc "core.generic: each association's type name (:c.type-name), metadata and results"
+         :c.builtin "on a core.lit of a builtin's name used as a value"
+         :implicit "true on a load, a decay or a conversion C applies implicitly: the printers drop it"
+         :c.fold "true on an inner step of an operator's fold (a + b + c): no form of its own, its operands the outer form's"
+         :c.part "true on aset's place.index: no form of its own, its operands the aset form's"}
+ :ops
+ [;; definitions: a translation unit and its top-level forms
+  {:name unit.tu :candidates [unit/import] :forms "a file: the main file, or a header unit its c/include names" :family :place :control #{} :effects :unknown
+   :definition true :operands [] :result :none :regions [:items] :rule :none
+   :doc "a translation unit: :c.file its c/file form, :c.ns its namespace, :c.unit a header unit's key; its region its top-level forms in order"}
+  {:name unit.directive :candidates [] :forms [c/include c/define c/undef c/pragma c/directive c/line] :family :place :control #{} :effects :unknown
+   :definition true :operands [] :result :none :regions [] :rule :none
+   :doc "a preprocessing directive kept where it stands (doc/c/SPEC.md §9.2), the form as a datum (:c.form)"}
+  {:name unit.defn :candidates [core/func unit/symbol] :forms [c/defn] :family :place :control #{} :effects :unknown :definition true
+   :operands [] :result :none :regions [:body] :rule :fn
+   :doc "a function's definition: :sym, its type and entry; its body's block opens with a place.param a parameter"}
+  {:name unit.declare :candidates [unit/import] :forms [c/declare] :family :place :control #{} :effects :unknown :definition true
+   :operands [] :result :none :regions [] :rule :none :doc "a function declared"}
+  {:name unit.var :candidates [flat/global] :forms ["c/var at file scope"] :family :place :control #{} :effects :unknown :definition true
+   :operands [] :result :none :regions [[:optional :initializer]] :rule :init
+   :doc "an object of static storage (or a thread's): :sym, its type, linkage and entry; its initializer a region that yields its value"}
+  {:name type.tag :candidates [type/struct type/int] :forms [c/struct c/union c/enum] :family :place :control #{} :effects :unknown :definition true
+   :operands [] :result :none :regions [] :rule :none
+   :doc "a tag's declaration or definition as written (:c.form); its layout is its record's type.layout"}
+  {:name unit.link :candidates [unit/module unit/symbol] :forms "no form: CR6's link of a program's units (arbace.kernel.units)"
+   :family :place :control #{} :effects :unknown :definition true :operands [] :result :none :regions [] :rule :none
+   :doc "the program's link (CR6, SPEC.md §16.8): :units its units' names (one a top-level operation, a unit.tu or a type.layout) in the program's order; its unit's :source {:link S} the program's. A managed program's (SPEC.md §16.14, arbace.kernel.munits): :header the program's header but its :next-id; :units its top-level forms in order, each [:form J] (the link unit's own J-th form, an alias definition), [NAME BASE] (a unit a top-level operation, or one of region-ops without :regions; BASE its bases {:values V :lines L :path P}, each left out when 0 or none, P a Python code object's path of constants' indices, CR6-P24), [NAME BASE [[RNAME RBASE] ...]] (a shell, the operation without its :regions, and its regions' units, unit.region) or [NAME BASE [[SNAME SBASE] ...] :slices] (a shell and its one block's bindings' units, unit.region); :counters NAME the unit of the program's process counters (CR6-P25), itself one unit.link whose :classes [[NAME C] ...] give each unit's least counter (c2j's class names' __N, the reader's gensyms'), so that the program's link holds no counter"}
+  {:name type.layout :candidates [type/struct type/int] :forms "the checker's record of a tag (a struct, a union, an enumeration)"
+   :family :place :control #{} :effects :unknown :definition true :operands [] :result :none :regions [] :rule :none
+   :doc "a record (:c.rec): :tag, :members (each one's name, type, offset, bit-field width and bit offset), :size, :align, :complete, :packed, an enumeration's :under; every type naming it says (d/rec :c.key)"}
+  {:name type.typedef :candidates [] :forms [c/typedef] :family :place :control #{} :effects :unknown :definition true
+   :operands [] :result :none :regions [] :rule :none :doc "a typedef name and its type"}
+  {:name unit.group :candidates [] :forms [c/group] :family :place :control #{} :effects :unknown :definition true
+   :operands [] :result :none :regions [:declarations] :rule :none
+   :doc "declarators that share a defined type, as written (doc/c/SPEC.md §6.7)"}
+  {:name unit.static-assert :candidates [] :forms [c/static-assert] :family :place :control #{} :effects :unknown :definition true
+   :operands [] :result :none :regions [:constant] :rule :none :doc "a static assertion: its constant expression's region and :value"}
+  ;; values
+  {:name core.lit :candidates [core/const] :forms ["a number, a character, true, false, nil" lit c/bad-lit imaginary] :family :value :control #{}
+   :operands [] :result :value :regions [] :rule :lit :doc "a constant: :value its value, as written"}
+  {:name core.enum-ref :candidates [core/const] :forms ["an enumerator's identifier"] :family :value :control #{}
+   :operands [] :result :value :regions [] :rule :lit :doc "an enumeration constant: its value and type"}
+  {:name num.conv :candidates [num/conv flat/ptr-int flat/int-ptr] :forms [conv "an implicit conversion"] :family :value :control #{}
+   :operands [[:optional :value]] :result :value-or-none :regions [[:optional :operand]] :rule :conv
+   :doc "a conversion to :c.type: a cast (conv; to void: its operand in a region), or with :implicit one C applies (promotion, usual arithmetic, as if by assignment, default argument promotion)"}
+  {:name num.arith :candidates [num/int num/float] :forms [+ - * / % << >> bit-and bit-or bit-xor] :family :value :control #{:unwind} :overflow :wrap
+   :operands [:value :value] :result :value :regions [] :rule :arith
+   :doc "a binary operator at the operation's type (:c.type): both operands of that type (a shift's count any integer type); signed overflow wraps (gcc -O0's, CRS9 (b)); integer division by zero traps"}
+  {:name num.unary :candidates [num/int num/float] :forms ["- and + with one operand" bit-not] :family :value :control #{}
+   :operands [:value] :result :value :regions [] :rule :unary :doc "-x, +x, ~x at the promoted type"}
+  {:name num.not :candidates [num/cmp] :forms [not] :family :value :control #{} :operands [:value] :result :value :regions [] :rule :not
+   :doc "!x: an int, 1 or 0"}
+  {:name num.cmp :candidates [num/cmp] :forms [== != < <= > >=] :family :value :control #{} :operands [:value :value] :result :value :regions []
+   :rule :cmp :doc "a comparison of two operands of one type (arithmetic, after the usual conversions, or pointers): an int, 1 or 0"}
+  {:name flat.offset :candidates [flat/offset] :forms ["+ and - of a pointer and an integer"] :family :value :control #{}
+   :operands [:value :value] :result :value :regions [] :rule :offset
+   :doc "a pointer plus (or, :c.op -, minus) an integer times :scale, the pointee's size (a VLA's at run time: :scale nil)"}
+  {:name flat.ptr-diff :candidates [flat/ptr-int num/int] :forms ["- of two pointers"] :family :value :control #{:unwind}
+   :operands [:value :value] :result :value :regions [] :rule :ptr-diff :doc "two pointers' difference in elements of :scale: a ptrdiff_t"}
+  {:name flat.addr :candidates [flat/offset] :forms [addr] :family :value :control #{} :operands [:place] :result :value :regions [] :rule :addr
+   :doc "&x: a place's address as a pointer"}
+  {:name flat.decay :candidates [flat/offset] :forms ["an array or a function designator where its value is used"] :family :value :control #{}
+   :operands [:place] :result :value :regions [] :rule :decay :doc "implicit: an array's first element's address, a function's address"}
+  {:name core.query :candidates [core/const] :forms [sizeof alignof sizeof-type alignof-type offsetof types-compatible? classify-type has-attribute?]
+   :family :value :control #{} :operands [] :result :value :regions [[:optional :unevaluated]] :rule :lit
+   :doc "a constant the checker computed from a type or an unevaluated operand (:value; a VLA's sizeof evaluates its region)"}
+  {:name core.generic :candidates [] :forms [generic] :family :value :control #{} :operands [] :result :value-or-none
+   :regions [:controlling [:rest :association]] :recursive true :rule :generic
+   :doc "_Generic: its controlling expression's region (unevaluated; none when a type name controls), then each association's value's region; :c.assoc each association's type name and metadata; the checker's choice its result"}
+  {:name core.init-list :candidates [core/tuple] :forms [init] :family :value :control #{} :operands [[:rest :value]] :result :value :regions []
+   :rule :init-list :doc "an initializer list: its elements' values in order, :c.designators where the form writes them"}
+  {:name core.label-addr :candidates [core/const] :forms [label-addr] :family :value :control #{} :operands [] :result :value :regions []
+   :rule :lit :doc "GNU's &&label: a void pointer"}
+  {:name num.bit-cast :candidates [num/conv] :forms [bit-cast] :family :value :control #{} :operands [:value] :result :value :regions []
+   :rule :bit-cast :doc "__builtin_bit_cast: the bits read as :c.type"}
+  {:name num.part :candidates [num/complex] :forms [real imag] :family :value :control #{} :operands [:any] :result :value :regions [] :rule :part
+   :doc "__real__, __imag__: a complex value's part (a place's part when its operand is a place)"}
+  ;; places computed: no effect
+  {:name place.ref :candidates [flat/global flat/stack-alloc] :forms ["an identifier of an object or a function" c/id] :family :value :control #{}
+   :operands [[:optional :declaration]] :result :place :regions [] :rule :ref
+   :doc "a declared object's or function's place: a local's by its declaration's value, a file-scope one's by :sym"}
+  {:name flat.deref :candidates [flat/load] :forms [deref arbace.core/deref clojure.core/deref] :family :value :control #{} :operands [:value]
+   :result :place :regions [] :rule :deref :doc "*p: the place a pointer designates"}
+  {:name place.index :candidates [flat/offset] :forms [aget] :family :value :control #{} :operands [:value :value] :result :place :regions []
+   :rule :index :doc "a[i]: *(a + i), its scale the element's size"}
+  {:name place.member :candidates [flat/offset] :forms [".-member"] :family :value :control #{} :operands [:place] :result :place :regions []
+   :rule :member :doc "s.f: the member's place at its offset (a bit-field's width and bit offset with it)"}
+  {:name place.arrow :candidates [flat/offset flat/load] :forms [->] :family :value :control #{} :operands [:value] :result :place :regions []
+   :rule :member :doc "p->a->b: each step a load of the pointer and a member's place (:path)"}
+  {:name flat.string :candidates [str/const flat/global] :forms ["a string" byte-string code-units "lit of a string"] :family :value :control #{}
+   :operands [] :result :place :regions [] :rule :lit :doc "a string literal: an array of static storage, its bytes (:value)"}
+  ;; places declared
+  {:name flat.load :candidates [flat/load] :forms ["an lvalue whose value is used" va-arg] :family :place :control #{:unwind}
+   :effects [[:read :default [:operand 0]]] :operands [:place] :result :value :regions [] :rule :load
+   :doc "implicit (lvalue conversion): the place's value; volatile when :c.type says so; a bit-field's bits"}
+  {:name flat.store :candidates [flat/store] :forms [set! aset] :family :place :control #{:unwind} :effects [[:write :default [:operand 0]]]
+   :operands [:place :value] :result :value :regions [] :rule :store
+   :doc "an assignment: the value, converted as if by assignment, written; the value written its result"}
+  {:name flat.update :candidates [flat/load num/int flat/store] :forms ["set! with an operator" inc! dec! pre-inc! pre-dec!] :family :place :control #{:unwind}
+   :effects [[:read :default [:operand 0]] [:write :default [:operand 0]]] :operands [:place [:optional :value]] :result :value
+   :regions [] :rule :update
+   :doc "a compound assignment or an increment: the place read once, :c.op at the operation type :c.op-type, converted back, written; the result the new value (:post: the old)"}
+  {:name place.local :candidates [flat/stack-alloc] :forms ["c/var in a block" "a let binding"] :family :place :control #{}
+   :effects [[:alloc :default :op]] :operands [] :result :place :regions [] :rule :decl
+   :doc "a block's object: its storage (:c.storage auto, static, register, thread_local), its type and entry; its place a value its scope's references use"}
+  {:name place.param :candidates [flat/stack-alloc core/params] :forms ["a parameter"] :family :place :control #{}
+   :effects [[:alloc :default :op] [:write :default :op]] :operands [] :result :place :regions [] :rule :decl
+   :doc "a parameter's object, holding the argument (the entry block's argument :c.arg)"}
+  {:name place.init :candidates [flat/store] :forms ["a declaration's initializer"] :family :place :control #{}
+   :effects [[:write :default [:operand 0]]] :operands [:place :value] :result :none :regions [] :rule :init
+   :doc "the initializer's value stored in its object (aggregates by the checker's filling, 6.7.11)"}
+  {:name place.compound-lit :candidates [flat/stack-alloc core/tuple] :forms [compound-lit] :family :place :control #{}
+   :effects [[:alloc :default :op] [:write :default :op]] :operands [[:rest :value]] :result :place :regions [] :rule :init
+   :doc "(T){...}: an object initialized by its list (static storage at file scope or with :static)"}
+  {:name core.va-arg :candidates [core/varargs] :forms [va-arg] :family :place :control #{:unwind}
+   :effects [[:read :default [:operand 0]] [:write :default [:operand 0]]] :operands [:place] :result :place :regions [] :rule :va-arg
+   :doc "the next variadic argument's place at :c.type, the va_list advanced; its value is flat.load's"}
+  ;; unknown
+  {:name core.call :candidates [core/call] :forms ["a call of a function by its name"] :family :place :control #{:capture :suspend :unwind} :effects :unknown
+   :operands [[:rest :value]] :result :value-or-none :regions [] :rule :call
+   :doc "f(args): :sym the callee, its identifier's form the call's data; the arguments converted to the parameters' types or promoted"}
+  {:name core.call-indirect :candidates [core/call-indirect] :forms ["a call through a pointer" c/call] :family :place :control #{:capture :suspend :unwind} :effects :unknown
+   :operands [:value [:rest :value]] :result :value-or-none :regions [] :rule :call
+   :doc "a call whose callee is an expression: a pointer to a function, the first operand"}
+  {:name core.builtin :candidates [core/call core/hint core/varargs] :forms ["a call of a builtin (__builtin_*, gcc's)"] :family :place :control #{:capture :suspend :unwind}
+   :effects :unknown :operands [[:rest :any]] :result :value-or-none :regions [] :rule :builtin
+   :doc "a builtin called: :name, the checker's result (:builtin-call); its arguments as C writes them"}
+  {:name mach.asm :candidates [mach/inline-asm] :forms [c/asm] :family :place :control #{:capture :suspend :unwind} :effects :unknown :operands [] :result :none
+   :regions [[:optional :lowered]] :rule :none
+   :doc "an asm statement, the form as a datum; ci's lowering of an empty template (build/lower-asm) its region"}
+  {:name core.hint :candidates [core/hint] :forms [c/attr-decl] :family :place :control #{} :effects :unknown :operands [] :result :none :regions []
+   :rule :none :doc "an attribute declaration ([[fallthrough]], [[assume(e)]]), as data; JavaScript's (SPEC §29): a debugger statement"}
+  {:name core.form :candidates [] :forms "any form without a structural raising yet (SPEC.md §11.2, Q7)" :family :place :control #{:capture :suspend :unwind} :effects :unknown
+   :operands [] :result :value-or-none :regions [] :rule :none
+   :doc "a form kept as data (:c.form), its sub-forms' results in :c.sub; counted apart"}
+  ;; structured control
+  {:name scf.scope :candidates [scf/scope] :forms [let do] :family :value :control #{} :recursive true :operands [] :result :none :regions [:block]
+   :rule :none :doc "a block: its declarations (place.local) and statements in order"}
+  {:name scf.if :candidates [scf/if core/select] :forms [if when cond "? with three operands"] :family :value :control #{} :recursive true
+   :operands [:value] :result :value-or-none :regions [:then [:optional :else]] :rule :if
+   :doc "a branch on its operand: statements (when; if; cond, its later clauses an scf.if in the else region), or two value regions (?)"}
+  {:name scf.for :candidates [scf/loop] :forms [for while do-while] :family :value :control #{} :recursive true :operands [] :result :none
+   :regions [:init :condition :step :body] :rule :for
+   :doc "a loop: for's init (a scope's declarations or an expression), its condition (an empty region: none, always true), its step, its body; :c.head while and do-while (tested after the body) use the condition and the body"}
+  {:name scf.switch :candidates [scf/switch] :forms [switch] :family :value :control #{} :recursive true :operands [:value] :result :none
+   :regions [:body] :rule :switch :doc "a multiway jump on the promoted operand to the body's scf.case and scf.default"}
+  {:name scf.and :candidates [scf/if] :forms [and] :family :value :control #{} :recursive true :operands [:value] :result :value
+   :regions [[:rest :operand]] :rule :logic :doc "a && b ...: each region evaluated while the values so far are nonzero; an int"}
+  {:name scf.or :candidates [scf/if] :forms [or] :family :value :control #{} :recursive true :operands [:value] :result :value
+   :regions [[:rest :operand]] :rule :logic :doc "a || b ..."}
+  {:name scf.elvis :candidates [scf/if core/select] :forms ["? with two operands"] :family :value :control #{} :recursive true :operands [:value]
+   :result :value :regions [:else] :rule :elvis :doc "GNU's a ?: b, a evaluated once"}
+  {:name scf.comma :candidates [scf/seq] :forms [comma] :family :value :control #{} :recursive true :operands [] :result :value-or-none
+   :regions [[:rest :operand]] :rule :comma :doc "a, b, ...: each region in order, the last one's value the result"}
+  {:name scf.stmt-expr :candidates [scf/seq scf/scope] :forms [stmt-expr] :family :value :control #{} :recursive true :operands []
+   :result :value-or-none :regions [:block] :rule :stmt-expr :doc "GNU's ({ ... }): a block whose last expression statement's value is its value"}
+  {:name scf.yield :candidates [] :forms [] :family :value :control #{:terminator} :operands [[:optional :value]] :result :none :regions [] :rule :none
+   :doc "a value region's value: its terminator"}
+  ;; control: places with unknown effects, as the flat dialect's (SPEC.md §10.3)
+  {:name core.return :candidates [core/return] :forms [return] :family :place :control #{:terminator} :effects :unknown :operands [[:optional :value]]
+   :result :none :regions [] :rule :return
+   :doc "return, its value converted to the function's return type; a void expression returned (SPEC.md §11.7, Q9) is the statement before it, :c.return-void-expr"}
+  {:name cf.label :candidates [cf/br] :forms [label] :family :place :control #{:join} :effects :unknown :operands [] :result :none :regions []
+   :rule :none :doc "a label by its name (:label)"}
+  {:name cf.br :candidates [cf/br] :forms [goto] :family :place :control #{:terminator} :effects :unknown :operands [] :result :none :regions [] :rule :none
+   :doc "goto a label of the function, by its name"}
+  {:name cf.indirect-br :candidates [cf/indirect-br] :forms [goto*] :family :place :control #{:terminator} :effects :unknown :operands [:value] :result :none
+   :regions [] :rule :none :doc "goto *p"}
+  {:name scf.break :candidates [scf/break] :forms [break] :family :place :control #{:terminator} :effects :unknown :operands [] :result :none :regions []
+   :rule :none :doc "leaves the innermost loop or switch"}
+  {:name scf.continue :candidates [scf/continue] :forms [continue] :family :place :control #{:terminator} :effects :unknown :operands [] :result :none
+   :regions [] :rule :none :doc "the innermost loop's next iteration"}
+  {:name scf.case :candidates [scf/switch] :forms [case] :family :place :control #{:join} :effects :unknown :operands [] :result :none
+   :regions [:constant [:optional :constant]] :rule :case :doc "a switch's label: its constant (GNU's range: two), :value the checker's"}
+  {:name scf.default :candidates [scf/switch] :forms [default] :family :place :control #{:join} :effects :unknown :operands [] :result :none :regions []
+   :rule :none :doc "the switch's default label"}]}

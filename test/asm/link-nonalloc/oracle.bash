@@ -9,7 +9,7 @@
 set -u
 cd "$(dirname "$0")/../../.."
 export TMPDIR=${TMPDIR:-$PWD/.tmp/tmp}; mkdir -p "$TMPDIR"
-root=$PWD; . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path # the user, 2026-12-10: LLVM 23.1.5 at its pin
+root=$PWD; . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path --oracle # the user, 2026-12-10: LLVM 23.1.5 at its pin (queue 764: the host's by its apk, this oracle's alone)
 L=${REPR_ASM_LLVM:-${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}}; t=test/asm/link-nonalloc; d=.tmp/repr-asm/link-nonalloc; mkdir -p $d; bad=0
 for a in x a r; do
   case $a in x) tr=x86_64-linux-musl arch=amd64 m=elf_x86_64 mo=;; a) tr=aarch64-linux-musl arch=arm64 m=aarch64linux mo=;;

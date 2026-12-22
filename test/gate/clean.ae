@@ -25,17 +25,36 @@
       an error line per such run naming its index, commit, date and the missing directory, exit 2: its steps
       are not counted changed. A step's own plan/NAME.inputs missing in a run whose logs are there still
       counts as changed.
+      needed (the user, 2026-12-20: the run before arbace-reaps-18-crops-v1 shortened): the steps that have something left to prove,
+      by what each READ in the run it passed at, where changed goes by what it declares. Selected: a step that did not pass at the base
+      (its status, or absent there), whose command, environment, :uses, rotated list, pin or toolchain host differs, or that opened
+      (its audit's log, gate/NAME.paths: read, run or hashed), listed (a directory a file came to or left) or loaded (gate/NAME.loaded)
+      a file of the checkout whose content is not that run's (the runs' gate/files.sha256). A program host that differs (gate, prog,
+      javac, javac-prog, javad) is no reason by itself: its namespaces are judged by what the step loaded, its other sources by what
+      its build opened. Every other step stands, the reason in its line and in LOGS/only-stands.edn; one whose only fault was its
+      audit (undeclared reads) stands when the audit, judged again on its kept log against this checkout's declarations, is ok. A
+      step with no path log is compared by its material, as changed. ROOT/test/gate/clean-accept.edn names the steps that stand
+      although they opened changed files, with the files and why (accepted); an entry that holds no step up is an error, so that
+      the table cannot outlive its reason.
 
-  merge BASE-RECORD NEW-RECORD ONLY LOGS OUT [ROOT]
+  merge BASE-RECORD NEW-RECORD ONLY LOGS OUT [ROOT [RUN-LOGS]]
       the record of every run: the base's steps with the rerun's in their place (the steps it ran: not
       :skip, :not-needed), each step marking the run it passed at (:run, an index of :runs, which names
       each run's commit, date, mode, status, ONLY and logs); :status passed when every step passed
-      with its audit ok; :commit the latest run's. ROOT (queue 023, report 022 finding 10): the base's steps
-      that ROOT's table no longer has (a step removed, a part renamed) are dropped and named."
+      with its audit ok (a step absent on this host, :exit absent, is no failure, as in a whole clean run); :commit the latest run's. A
+      step LOGS/only-stands.edn (beside NEW-RECORD) holds up keeps its run and gets :stands, why; one whose audit was judged
+      again :audit :ok, :audit-was and :audit-rejudged, the commit whose declarations judged it. ROOT (queue 023, report 022 finding 10): the base's steps
+      that ROOT's table no longer has (a step removed, a part renamed) are dropped and named. RUN-LOGS (the review
+      of 2026-12-17, G2): this run's logs (plan.tsv's :uses); a base pass that this run did not rerun and whose
+      uses name a producer this run ran (passed or failed: its output made again) is no longer a pass: :not-run,
+      this run's, :stale naming the run it passed at and those producers, so that --only failed reruns it against
+      the new output (a run stopped before the consumers the selection closed over, GTS150's down, ran)."
   (:require [arbace.string :as str]
             [arbace.java.io :as io]
+            [gate.audit :as audit]
             [gate.plan :as plan])
-  (:import (java.io File PushbackReader)))
+  (:import (java.io BufferedReader File PushbackReader)
+           (java.util HashMap)))
 
 (defn- read-file [^String f]
   (with-open [r (PushbackReader. (io/reader f))]
@@ -54,8 +73,9 @@
 (defn- runs-of
   "the record's runs: :runs, or the one run a first record is"
   [rec]
-  (or (:runs rec) [{:commit (:commit rec) :date (:date rec) :mode (:mode rec) :status (:status rec)
-                    :wall-s (:wall-s rec) :only "all" :logs (str (:commit rec) ".logs") :hosts (:hosts rec)}]))
+  (or (:runs rec) [(cond-> {:commit (:commit rec) :date (:date rec) :mode (:mode rec) :status (:status rec)
+                            :wall-s (:wall-s rec) :only "all" :logs (str (:commit rec) ".logs") :hosts (:hosts rec)}
+                     (:stopped rec) (assoc :stopped (:stopped rec)))]))
 
 (defn- material
   "a step's key material without the producers' output digests (uses lines), or nil"
@@ -85,7 +105,101 @@
     [(mapv first out) (vec (keep second out))]))
 
 (defn- passed? [e]
-  (and (= :pass (:status e)) (contains? #{:ok :none} (:audit e))))
+  ;; :audit-finding (GATE_AUDIT_FINDINGS=1, the user 2026-12-21): a pass whose audit found undeclared reads alone, recorded as a
+  ;; finding and not a failure in GG5's final run; the audit's line stays in :audit
+  (and (= :pass (:status e)) (or (contains? #{:ok :none} (:audit e)) (true? (:audit-finding e)))))
+
+;; ---- needed (the docstring): what a step's base run read, against what changed since
+(def ^:private program-hosts #{"gate" "prog" "javac" "javac-prog" "javad"})
+(def ^:private files-table @#'gate.plan/files-table)
+
+(defn- changed-files
+  "{path :changed|:added|:removed} from the base run's files THEN to this checkout's NOW ({path sha})"
+  [then now]
+  (into (sorted-map)
+        (concat (for [[p h] now :let [t (get then p)] :when (not= t h)] [p (if t :changed :added)])
+                (for [[p _] then :when (not (contains? now p))] [p :removed]))))
+
+(defn- parent [^String p] (let [i (.lastIndexOf p "/")] (if (pos? i) (subs p 0 i) "")))
+
+(defn- asked-lines
+  "the lines of a path log (OP<TAB>PATH, below the run's clone PREFIX) that ask for a changed file, each with the file: read, run or
+  hashed; a file that came or went also by any other operation but a write, and by the listing of its directory"
+  [^String prefix changed]
+  (let [m (HashMap.)]
+    (doseq [[p k] changed]
+      (doseq [op (if (= k :changed) ["R" "X" "H"] ["R" "X" "H" "S" "D"])] (.put m (str op "\t" prefix p) p))
+      (when-not (= k :changed) (.put m (str "D\t" prefix (parent p)) p)))
+    m))
+
+(defn- opened
+  "the changed files the path log F asked for (ASKED: asked-lines)"
+  [^String f ^HashMap asked]
+  (with-open [r (BufferedReader. (io/reader f))]
+    (loop [l (.readLine r) s (sorted-set)]
+      (if (nil? l) s (recur (.readLine r) (if-let [p (.get asked l)] (conj s p) s))))))
+
+(defn- loaded-files
+  "the changed namespaces' files among the ones the step loaded (F: a scriptbase a line)"
+  [^String f changed]
+  (if (.isFile (File. f))
+    (into (sorted-set) (for [l (str/split-lines (slurp f)) e [".ae"] :let [p (str (str/trim l) e)] :when (contains? changed p)] p))
+    (sorted-set)))
+
+(defn- lines-of
+  "{name value} of the lines of KIND in a step's material: host NAME VALUE, env NAME..., pin SHA PATH as {PATH SHA}"
+  [material kind]
+  (into {} (for [l material :when (str/starts-with? l (str kind " "))
+                 :let [[_ a b] (str/split l #" " 3)]]
+             (if (= kind "pin") [b a] [a (or b "")]))))
+
+(defn- decl-of
+  "what of a step's declaration its run is a function of (its :inputs, :pins and :hosts are compared by content; its place in the
+  plan and its summary decide nothing)"
+  [material]
+  (when-let [l (first (filter #(str/starts-with? % "decl ") material))]
+    (select-keys (read-string (subs l 5)) [:cmd :env :uses :outputs :list :audit-cmd :judges])))
+
+(defn- other-reason
+  "why a step's pass does not stand whatever it read: its command, environment, pins, toolchain hosts or rotated list; nil: none.
+  HOSTS-NOW, HOSTS-THEN: the runs' hosts.edn, for a host only one of the two declarations names"
+  [now then hosts-now hosts-then changed]
+  (let [diff (fn [kind] (let [a (lines-of now kind) b (lines-of then kind)] (for [k (sort (keys a)) :when (not= (a k) (b k))] k)))
+        host-value (fn [m hs h] (or (get m h) (some-> (get hs (keyword h)) str)))
+        hn (lines-of now "host") ht (lines-of then "host")
+        hosts (for [h (sort (keys hn)) :when (not (program-hosts h))
+                    :when (not= (host-value hn hosts-now h) (host-value ht hosts-then h))] h)
+        pins (for [[p v] (lines-of now "pin") :when (or (contains? changed p) (let [t (get (lines-of then "pin") p)] (and t (not= t v))))] p)]
+    (cond
+      (not= (decl-of now) (decl-of then)) "its command, environment, :uses or outputs are not the ones it passed with"
+      (seq (diff "logic")) "the gate's epoch changed"
+      (seq (diff "env")) (str "its environment changed: " (str/join ", " (diff "env")))
+      (seq (diff "list")) "its rotated list is another"
+      (seq hosts) (str "its host changed: " (str/join ", " hosts))
+      (seq pins) (str "its pin changed: " (str/join ", " pins)))))
+
+(defn- accept-table [root]
+  (let [f (File. (str root "/test/gate/clean-accept.edn"))]
+    (if (.isFile f) (vec (:accept (read-file (.getPath f)))) [])))
+
+(defn- names-step? [pat n]
+  (let [p (str pat)] (if (str/ends-with? p ".*") (str/starts-with? n (subs p 0 (dec (count p)))) (= p n))))
+
+(defn- accepted
+  "the index of the first entry of TABLE that names the step N and all of FILES, the changed files it opened or loaded; nil: none"
+  [table n files]
+  (first (keep-indexed (fn [i e] (when (and (some #(names-step? % n) (:steps e)) (every? (set (map str (:files e))) files)) i)) table)))
+
+(defn- stale-entries
+  "what of TABLE holds no step up: USED [[index step files]...]"
+  [table used]
+  (for [[i e] (map-indexed vector table)
+        :let [u (filter #(= i (first %)) used)
+              steps (remove (fn [p] (some #(names-step? p (second %)) u)) (:steps e))
+              files (remove (set (mapcat #(nth % 2) u)) (map str (:files e)))]
+        x (concat (map #(str "step " %) steps) (map #(str "file " %) files)
+                  (when (str/blank? (str (:why e))) ["no :why"]))]
+    (str "entry " (inc i) " (" (str/join " " (take 3 (:steps e))) "): " x)))
 
 (defn- select [root logs base-file logs-root only mode]
   (let [rows (plan-rows logs)
@@ -112,7 +226,8 @@
         changed? (fn [n] (not= (base-material n) (first (compared n))))
         toks (remove str/blank? (str/split only #","))
         named (fn [t] (filter #(or (= % t) (str/starts-with? % (str t "."))) names))
-        bad (remove #(or (#{"failed" "changed"} %) (seq (named %))) toks)
+        needed? (boolean (some #{"needed"} toks))
+        bad (remove #(or (#{"failed" "changed" "needed"} %) (seq (named %))) toks)
         _ (when (seq bad)
             (println (str "error\t-\tgate --only: no step " (str/join ", " bad)))
             (System/exit 2))
@@ -136,13 +251,75 @@
                                           (count ss) " steps cannot be compared (restore the directory, or select those"
                                           " steps by name: " (str/join "," (sort ss)) "; GTS103)")))
                           (System/exit 2))))
-        _ (when (some #{"changed"} toks) (refuse-gone names))
+        _ (when (some #{"changed" "needed"} toks) (refuse-gone names))
+        ;; needed: each step [:run why] or [:stand why {:audit-rejudged true} files-opened entry]
+        table (when needed? (accept-table root))
+        base-of (memoize (fn [i] (let [r (nth runs i) d (str logs-root "/" (:logs r) "/gate")
+                                       ch (when (.isFile (File. (str d "/files.sha256")))
+                                            (changed-files (files-table (str d "/files.sha256")) (files-table (str logs "/files.sha256"))))]
+                                   {:dir d :run r :changed ch :prefix (str logs-root "/" (:commit r) "/")
+                                    :asked (when ch (asked-lines (str logs-root "/" (:commit r) "/") ch))})))
+        ;; the changed files, no namespace, that a program host's builds opened: the host's own (its namespaces are the loads')
+        build-opened (memoize (fn [i b] (let [{:keys [dir asked]} (base-of i) f (str dir "/" b ".paths")]
+                                          (if (.isFile (File. f)) (into #{} (remove #(re-find #"^arbace/.*\.ae$" %)) (opened f asked)) #{}))))
+        build-names (set (map :name (filter #(= "build" (:kind %)) rows)))
+        row (into {} (map (juxt :name identity) rows))
+        rejudge (fn [n {:keys [dir prefix]}]
+                  (let [d (str logs "/rejudge") p (str d "/" n ".paths") ^String own (str root "/") pre (subs prefix 0 (dec (count prefix)))]
+                    (.mkdirs (File. d))
+                    (with-open [r (BufferedReader. (io/reader (str dir "/" n ".paths"))) w (io/writer p)]
+                      (loop [l (.readLine r)]
+                        (when l
+                          (let [[op ^String q] (str/split l #"\t" 2)]
+                            (.write w (str op "\t" (cond (nil? q) "" (str/starts-with? q prefix) (str own (subs q (count prefix))) (= q pre) root :else q) "\n")))
+                          (recur (.readLine r)))))
+                    (let [ok (atom nil)]
+                      (spit (str d "/" n ".audit") (with-out-str (reset! ok (audit/judge root logs n p (str dir "/" n ".loaded")))))
+                      (.delete (File. p))
+                      @ok)))
+        need (memoize
+               (fn [n]
+                 (let [e (entries n) i (or (:run e) 0)
+                       now (material (str logs "/plan/" n ".inputs")) then (base-material n)]
+                   (cond
+                     (nil? e) [:run "not at the base"]
+                     (= 'absent (:exit e)) [:run "absent on the base's host"]
+                     (not= :pass (:status e)) [:run "failed or not run at the base"]
+                     (or (nil? now) (nil? then)) [:run "no key material to compare"]
+                     (and (passed? e) (not (changed? n))) [:stand nil]
+                     :else
+                     (let [{:keys [dir asked changed] :as b} (base-of i) c (subs (str (:commit (:run b))) 0 (min 8 (count (str (:commit (:run b))))))
+                           log (str dir "/" n ".paths")]
+                       (cond
+                         (or (nil? changed) (not (.isFile (File. log))))
+                         (if (changed? n) [:run "its material changed since its pass, and no log says what it read"] [:run "its audit was not ok, and no log is left to judge"])
+                         (other-reason now then hosts-now (base-hosts n) changed) [:run (other-reason now then hosts-now (base-hosts n) changed)]
+                         :else
+                         (let [hn (lines-of now "host") ht (lines-of then "host")
+                               progs (filter #(and (program-hosts %) (not= (hn %) (ht %))) (keys hn))
+                               files (into (into (opened log asked) (loaded-files (str dir "/" n ".loaded") changed))
+                                           (when (seq progs) (mapcat #(build-opened i %) (filter build-names (:needs (row n))))))
+                               k (when (seq files) (accepted table n files))]
+                           (cond
+                             (and (seq files) (nil? k)) [:run (str "it opened or loaded " (count files) " changed since: " (str/join ", " (take 4 files)) (when (> (count files) 4) ", ..."))]
+                             (and (not (passed? e)) (not (rejudge n b))) [:run (str "its audit, judged again, is not ok (" logs "/rejudge/" n ".audit)")]
+                             :else [:stand (str "stands: " (if k (str "accepted (test/gate/clean-accept.edn): " (:why (table k)) " [" (str/join ", " files) "]")
+                                                               (str "of the " (count changed) " files changed since " c " it opened and loaded none"))
+                                                (when-not (passed? e) "; its audit judged again on its kept log: ok"))
+                                    (not (passed? e)) files k]))))))))
+        _ (when needed?
+            (let [st (doall (for [n (sort names) :let [[d w rj fs k] (need n)] :when (and (= :stand d) k)] [k n fs]))]
+              (when-let [x (seq (stale-entries table st))]
+                (println (str "error\t-\tgate --only: test/gate/clean-accept.edn holds what it does not need: " (str/join "; " x)))
+                (System/exit 2))))
+        stands (fn [n] (and needed? (= :stand (first (need n)))))
         why (atom {})
         pick (fn [ns w] (doseq [n ns] (swap! why update n #(or % w))))
         _ (doseq [t toks]
             (case t
               "failed" (pick (filter #(not (some-> (entries %) passed?)) names) "failed or not run clean at the base")
               "changed" (pick (filter changed? names) "its material changed since its clean pass")
+              "needed" (doseq [n names :let [[d w] (need n)] :when (= :run d)] (pick [n] w))
               (pick (named t) "named")))
         by-name (into {} (map (juxt :name identity) checks))
         producer (fn [u] (let [p (first (str/split u #"/" 2))] (filter #(or (= % p) (str/starts-with? % (str p "."))) names)))
@@ -160,8 +337,8 @@
                          got (delay (plan/out-digest (File. (str (out-dir p) "/" u))))]
                      (cond
                        (not= [p] (vec (producer u))) "a producer with parts"
-                       (not (some-> (entries p) passed?)) "it did not pass clean at the base"
-                       (changed? p) "its material changed since its clean pass"
+                       (not (or (stands p) (some-> (entries p) passed?))) "it did not pass clean at the base"
+                       (and (changed? p) (not (stands p))) "its material changed since its clean pass"
                        (nil? want) (str c "'s base material has no line uses " u)
                        (= "missing" @got) (str (out-dir p) "/" u " is missing")
                        (not= want @got) (str (out-dir p) "/" u "'s digest " (subs @got 0 12) " is not the base's " (subs (str want) 0 (min 12 (count (str want)))))
@@ -182,16 +359,26 @@
                                 [p (sort (distinct (map second us)))]))
         _ (refuse-gone (remove closure names))]
     (case mode
-      "builds" (doseq [r rows :when (= "build" (:kind r))]
-                 (println (str (if (some #(some #{(:name r)} (:needs (by-name %))) closure) "run" "none")
-                               "\t" (:name r) "\t-")))
-      "checks" (let [stale (sort (filter #(and (not (closure %)) (changed? %)) names))]
+      ;; (GM-3 (b), 2026-12-17: and the builds those builds need, closed: a check behind javad-build alone made javad-build and
+      ;; not javac-tool, which it needs, so that javad-build was not run behind a build declared none)
+      "builds" (let [row (into {} (map (juxt :name identity) rows))
+                     build? (fn [x] (= "build" (:kind (row x))))
+                     want (loop [w (set (filter build? (mapcat #(:needs (by-name %)) closure)))]
+                            (let [w2 (into w (filter build? (mapcat #(:needs (row %)) w)))]
+                              (if (= w w2) w (recur w2))))]
+                 (doseq [r rows :when (= "build" (:kind r))]
+                   (println (str (if (want (:name r)) "run" "none") "\t" (:name r) "\t-"))))
+      "checks" (let [stale (sort (filter #(and (not (closure %)) (changed? %) (not (stands %))) names))]
+                 (when needed?
+                   (spit (str logs "/only-stands.edn")
+                         (pr-str (into (sorted-map) (for [n names :when (not (closure n)) :let [[d w rj] (need n)] :when (and (= :stand d) w)]
+                                                      [n (cond-> {:stands w} rj (assoc :audit-rejudged true))])))))
                  (doseq [c checks :let [n (:name c)]]
                    (if (closure n)
                      (println (str "run\t" n "\t" (@why n)))
                      (let [e (entries n) r (nth runs (or (:run e) 0)) us (some #(when (= n (first %)) (second %)) reused)]
                        (println (str (if us "reuse" "skip") "\t" n "\tpassed clean at " (subs (str (:commit r)) 0 (min 8 (count (str (:commit r)))))
-                                     ", its key unchanged (" (:only r) " run of " (:date r) ")"
+                                     (if-let [w (when (stands n) (second (need n)))] (str ", " w) ", its key unchanged") " (" (:only r) " run of " (:date r) ")"
                                      (when-let [hs (seq (second (compared n)))]
                                        (str "; " (str/join ", " (map #(str "host " % " not built, its build's key "
                                                                            (subs (str (get hosts-now (first (prog-build %)))) 0 12)
@@ -222,7 +409,21 @@
     (let [{:keys [steps]} (read-file (or (System/getenv "GATE_STEPS") (str root "/test/gate/steps.edn")))]
       (into #{"pins"} (for [s steps p (or (:parts s) [nil])] (str (:name s) (when p (str "." (:part p)))))))))
 
-(defn- merge-records [base-file new-file only logs out & [root]]
+(defn stale-passes
+  "the review of 2026-12-17, G2: the base's steps OLD (each with its :run) with every pass this run did not rerun
+  (RAN-NAMES) whose :uses (USES-OF, this run's plan) name a producer MADE (the steps this run ran to a pass or a
+  failure, parts by their step's name) turned :not-run at run I, :stale {:passed-at RUN :producers [P...]}"
+  [old ran-names uses-of made i]
+  (let [made-for (fn [n] (seq (distinct (for [u (uses-of n) :let [p (first (str/split u #"/" 2))]
+                                              q (sort made) :when (or (= q p) (str/starts-with? q (str p "."))) :when (not= q n)]
+                                          q))))]
+    (map (fn [e]
+           (if-let [ps (and (not (ran-names (:step e))) (= :pass (:status e)) (made-for (:step e)))]
+             (assoc e :status :not-run :run i :stale {:passed-at (:run e) :producers (vec ps)})
+             e))
+         old)))
+
+(defn- merge-records [base-file new-file only logs out & [root run-logs]]
   (let [base (read-file base-file)
         [kept-steps dropped] (current-steps (:steps base) (table-names root))
         base (assoc base :steps kept-steps)
@@ -232,16 +433,30 @@
         run {:commit (:commit new) :date (:date new) :mode (:mode new) :status (:status new) :wall-s (:wall-s new)
              :only only :logs logs :pins (:pins new) :hosts (:hosts new)}
         run (cond-> run (seq (:reused new)) (assoc :reused (:reused new)))
+        ;; (the user's ruling 3 of 2026-12-15: a run that stopped before its end says where, bin/gate's clean_stop)
+        run (cond-> run (:stopped new) (assoc :stopped (:stopped new)))
         runs (conj (vec (map-indexed (fn [k r] (cond-> r (and (zero? k) (not (:runs base)))
                                                   (assoc :pins (:pins base) :hosts (:hosts base))))
                                      runs))
                    run)
         ran (filter #(not (#{:skip :not-needed} (:status %))) (:steps new))
         ran-names (set (map :step ran))
-        old (map #(if (:run %) % (assoc % :run 0)) (:steps base))
+        stands (let [f (File. (.getParentFile (.getAbsoluteFile (File. ^String new-file))) "only-stands.edn")] (if (.isFile f) (read-file (.getPath f)) {}))
+        old (map #(let [s (if (:run %) % (assoc % :run 0)) w (get stands (str (:step s)))]
+                    (cond-> s
+                      w (assoc :stands (:stands w))
+                      (:audit-rejudged w) (assoc :audit :ok :audit-was (:audit s) :audit-rejudged (:commit new))))
+                 (:steps base))
+        ;; G2: the base's passes whose producers this run made again, stale (a run stopped before their rerun)
+        rows (when (and (seq run-logs) (.isFile (File. (str run-logs "/plan.tsv")))) (plan-rows run-logs))
+        uses-of (into {} (map (juxt :name :uses) rows))
+        made (set (map :step (filter #(#{:pass :fail} (:status %)) ran)))
+        old (stale-passes old ran-names uses-of made i)
+        stale (filter :stale (filter #(= i (:run %)) old))
         steps (concat (map #(if (ran-names (:step %)) (assoc (first (filter (fn [r] (= (:step r) (:step %))) ran)) :run i) %) old)
                       (for [r ran :when (not (some #(= (:step %) (:step r)) old))] (assoc r :run i)))
-        ok (every? passed? steps)]
+        held? #(or (passed? %) (= 'absent (:exit %)))
+        ok (every? held? steps)]
     (spit out
           (str ";; bin/gate --clean's record (doc/GATE-SURVEY.md, §7, GT7, \"As built: GT7 (tooling)\", \"As built: GT7's fix round\"):\n"
                ";; every step run in a fresh clone with empty caches and audited. A step passed clean in the run its :run\n"
@@ -249,14 +464,19 @@
                ";; the steps that failed or changed, at a commit where every other step's key is the one it passed at\n"
                ";; (the selection checked it); a run's :reused names the producers not rerun whose clean outputs, from the\n"
                ";; run they passed at, its consumers read, their digests the base's (GTS150). :status passed: every step\n"
-               ";; passed clean, some at a later run. Written by bin/gate.\n"
+               ";; passed clean, some at a later run. A step with :stands (--only needed) keeps its earlier run's pass at another key:\n"
+               ";; nothing it read changed since, or the changed files it read are accepted (test/gate/clean-accept.edn), the reason there.\n"
+               ";; Written by bin/gate.\n"
                "{:tag " (edn-str (:tag base)) "\n :commit " (edn-str (:commit new)) "\n :date " (edn-str (:date new))
                "\n :mode " (edn-str (:mode new)) "\n :status " (if ok ":passed" ":failed")
                "\n :host " (edn-str (:host new)) "\n :env " (edn-str (:env new))
                "\n :runs\n [" (str/join "\n  " (map edn-str runs)) "]"
                "\n :steps\n [" (str/join "\n  " (map edn-str steps)) "]}\n"))
     (println (str "gate --only: the record merged: " (count ran) " steps of this run, " (- (count steps) (count ran))
-                  " of earlier runs; " (if ok "every step passed clean" (str (count (remove passed? steps)) " steps not passed clean"))
+                  " of earlier runs; " (if ok "every step passed clean" (str (count (remove held? steps)) " steps not passed clean"))
+                  (when (seq stale)
+                    (str "; " (count stale) " passes of earlier runs stale, their producers made again here and they not rerun"
+                         " (not run now: --only failed reruns them): " (str/join " " (map #(str (:step %)) stale))))
                   (when (seq dropped)
                     (str "; " (count dropped) " of the base record no longer in the table, dropped: "
                          (str/join " " (map #(str (:step %)) dropped))))))
@@ -265,6 +485,6 @@
 (defn -main [cmd & args]
   (case cmd
     "select" (let [[root logs base logs-root only mode] args] (select root logs base logs-root only mode))
-    "merge" (let [[base new only logs out root] args] (merge-records base new only logs out root)))
+    "merge" (let [[base new only logs out root run-logs] args] (merge-records base new only logs out root run-logs)))
   (shutdown-agents)
   (System/exit 0))

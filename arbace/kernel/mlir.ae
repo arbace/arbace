@@ -1,0 +1,326 @@
+(ns arbace.kernel.mlir
+  "MLIR's forms as the kernel's units and back (doc/core/SPEC.md §1, §6, §8; doc/core/PLAN.md, CR1's proof), and MLIR's dialects'
+  definitions from ODS by the two families (SPEC.md §7). A section MLIR's reader reads (arbace.repr.mlir, mode :full) becomes a
+  unit: its operations given ids in the text's order, the header naming the section; the unit is printed, read back, printed
+  again; its ids dropped give MLIR's forms, which print with the section's layer to its text.
+
+  -main mlir ROOT OUT [--record] LIST...
+                                each section of the lists (lines ID FILE START END [EXPECTS], as bin/repr-mlir's) judged, the
+                                rows into OUT (ID RESULT REASON OPS), the operations' names counted into OUT.ops.edn (and the
+                                recursive ones whose regions hold a place operation into OUT.held.edn), MLIR's definitions
+                                derived; every section the read level passes (test/mlir/read-results.edn) must
+                                pass, and the counts must equal test/core/kernel/mlir-results.edn (--record writes it); exit 1
+                                otherwise
+  -main defs ROOT [OPS.edn [HELD.edn]]
+                                MLIR's definitions from mlir/ods.edn (SPEC.md §7's table), counted by family; with a census of
+                                the corpus's operations (OUT.ops.edn, OUT.held.edn), the operations counted by their family
+                                where they stand"
+  (:require [arbace.kernel :as k]
+            [arbace.repr.mlir :as rm]
+            [arbace.repr.mlir.full :as full]
+            [arbace.repr.mlir.tools :as tools]
+            [arbace.string :as str])
+  (:import [java.util.concurrent Executors Callable Future]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; units and back
+
+(defn unit-of
+  "MLIR's forms as a unit: every operation and block given an id in creation order (an operation, then its regions' blocks,
+  each before its operations), from 1."
+  [forms source]
+  (let [[fs n] (k/assign-ids forms 1)]
+    {:header (cond-> {:next-id n} source (assoc :source source)) :forms fs}))
+
+(defn forms-of "A unit's forms as MLIR's: the ids dropped." [unit] (k/strip-ids (:forms unit)))
+
+(def controls
+  "The negative controls (SPEC.md §8): a mutation of a passing section's unit text, or of its layer, the judge that must reject
+  it, and the message only that judge gives (each control fails when its judge is stubbed: SPEC.md §8, §9)."
+  [[:renamed "an operation renamed in the unit's text" "judge-forms" "unit: read back, other forms"]
+   [:next-id "the header's :next-id lowered to 1" "arbace.kernel/identity-problems" ": id 1 is not below :next-id 1"]
+   [:spacing "a space added in the unit's text" "judge-bytes" "unit: printed again, other bytes"]
+   [:layer "the section's layer dropped" "judge-mlir-text" "mlir: printed with its layer, other bytes"]])
+
+(defn- mutate-text ^String [kind ^String t]
+  (case kind
+    :renamed (str/replace-first t #"\(op (\[[^\]]*\]) (\S+)" "(op $1 ctl.renamed")
+    :next-id (str/replace-first t #"\{:next-id \d+" "{:next-id 1")
+    :spacing (str/replace-first t "(op " "(op  ")
+    t))
+
+(defn holds-place?
+  "Whether an operation's regions hold a place operation where they stand (SPEC.md §7): an operation of its regions whose
+  definition is a place operation's or that has none, or such an operation in the regions of a recursive one among them. A
+  definition (a symbol that runs nothing where it stands) is not counted, nor are its regions entered; a value operation's
+  regions are its definition's business, not entered either."
+  [defs op]
+  (boolean
+    (some (fn [o] (let [d (get defs (str (k/op-name o)))]
+                    (cond (nil? d) true
+                          (= :definition (:why d)) false
+                          (= :place (:family d)) true
+                          (:recursive d) (holds-place? defs o)
+                          :else false)))
+          (for [r (:regions (k/op-opts op)) b (rest r) o (k/block-ops b) :when (k/op? o)] o))))
+
+;; the judges of a section's unit, in order, each nil or its message; vars, so that a control's judge can be stubbed
+(defn judge-read [{:keys [u2]}] (when (seq (:problems u2)) (str "unit: " (first (:problems u2)))))
+(defn judge-header [{:keys [u u2]}] (when (not= (:header u) (:header u2)) "unit: read back, another header"))
+(defn judge-forms [{:keys [u u2]}] (when (not= (:forms u) (:forms u2)) "unit: read back, other forms"))
+(defn judge-bytes [{:keys [t u2]}] (when (not= t (k/print-unit u2)) "unit: printed again, other bytes"))
+(defn judge-mlir-forms [{:keys [forms f2]}] (when (not= forms @f2) "mlir: the ids dropped, other forms than MLIR's reader gave"))
+(defn judge-mlir-text [{:keys [s layer f2]}]
+  (when (not= s (full/print-full @f2 layer)) "mlir: printed with its layer, other bytes than the section's"))
+
+(def judges [#'judge-read #'judge-header #'judge-forms #'judge-bytes #'judge-mlir-forms #'judge-mlir-text])
+
+(defn check-section
+  "A section judged as a unit: [:pass \"\" {NAME COUNT} {NAME COUNT}] (every operation's name counted, then those of the
+  recursive operations whose regions hold a place operation, holds-place? by DEFS), [:unread WHY] when MLIR's reader does not
+  read it, or [:fail WHY]. With a control's kind (controls), the unit's text or the layer mutated so."
+  ([id ^String s] (check-section id s nil nil))
+  ([id ^String s kind] (check-section id s kind nil))
+  ([id ^String s kind defs]
+  (let [r (try (rm/read-section s) (catch Exception e {:throws (or (.getMessage e) (str (class e)))}))]
+    (if-not (:forms r)
+      [:unread (cond (:custom r) "custom" (:error r) "error" :else (str "throws: " (:throws r)))]
+      (let [{:keys [forms]} r
+            u (unit-of forms {:crop :mlir :id id})
+            t (mutate-text kind (k/print-unit u))
+            u2 (k/read-unit t)
+            ctx {:s s :forms forms :layer (if (= kind :layer) nil (:layer r)) :u u :t t :u2 u2 :f2 (delay (forms-of u2))}]
+        (if-let [why (some #(% ctx) judges)]
+          [:fail why]
+          (let [ops (map second (k/all-ops (:forms u2)))
+                nm #(str (k/op-name %))]
+            [:pass "" (frequencies (map nm ops))
+             (frequencies (for [op ops :when (= :recursive (:why (get defs (nm op)))) :when (holds-place? defs op)] (nm op)))])))))))
+
+(defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n]" " "))
+
+(defn run-lists
+  "Every section of the lists judged, `threads` at once: [[ID RESULT REASON OPS-MAP LINE HELD-MAP] ...], in the lists' order
+  (HELD-MAP: the recursive operations whose regions hold a place operation, by DEFS)."
+  [list-paths threads defs]
+  (let [lines (vec (for [p list-paths l (str/split-lines (slurp p)) :when (not (str/blank? l))] l))
+        cache (java.util.concurrent.ConcurrentHashMap.)
+        text-of (fn [^String f] (or (.get cache f) (let [t (rm/slurp-latin1 f)] (.put cache f t) t)))
+        pool (Executors/newFixedThreadPool (int threads))
+        job (fn [^String line]
+              (let [[id f a b] (str/split line #"\t")
+                    ^String txt (text-of f)
+                    s (subs txt (Long/parseLong a) (Long/parseLong b))
+                    r (try (tools/call-with-file-tool txt #(check-section id s nil defs))
+                           (catch Throwable e [:fail (str "internal: " (.getMessage e))]))]
+                [id (r 0) (r 1) (if (map? (nth r 2 nil)) (nth r 2) {}) line (if (map? (nth r 3 nil)) (nth r 3) {})]))
+        futs (mapv (fn [line] (.submit pool ^Callable (fn [] (job line)))) lines)
+        rows (mapv (fn [^Future f] (.get f)) futs)]
+    (.shutdown pool)
+    rows))
+
+(defn run-controls
+  "Each control on the first three passing rows' sections: [[ID KIND OK DETAIL] ...], OK when the named judge rejects it with
+  its own message."
+  [rows]
+  (vec (for [[id _ _ _ ^String line] (take 3 (filter #(= :pass (second %)) rows))
+             [kind _ _ expect] controls]
+         (let [[_ f a b] (str/split line #"\t")
+               txt (rm/slurp-latin1 f)
+               s (subs txt (Long/parseLong a) (Long/parseLong b))
+               [v why] (tools/call-with-file-tool txt #(check-section id s kind))]
+           [id kind (and (= v :fail) (str/includes? why expect)) (str (name v) ": " why)]))))
+
+(def control-stubs
+  "Each control's judge stubbed (SPEC.md §8): the var and what replaces it, under which the control must not be rejected as it
+  names (its message is its judge's alone)."
+  {:renamed [#'judge-forms (constantly nil)]
+   :next-id [#'k/identity-problems (constantly [])]
+   :spacing [#'judge-bytes (constantly nil)]
+   :layer [#'judge-mlir-text (constantly nil)]})
+
+(defn run-stubbed
+  "Each control on the first passing row's section with its judge stubbed: [[ID KIND OK DETAIL] ...], OK when the control is then
+  not rejected as it names. Run after run-lists, alone: the stub is the var's root while it runs."
+  [rows]
+  (vec (for [[id _ _ _ ^String line] (take 1 (filter #(= :pass (second %)) rows))
+             [kind _ _ expect] controls]
+         (let [[_ f a b] (str/split line #"\t")
+               txt (rm/slurp-latin1 f)
+               s (subs txt (Long/parseLong a) (Long/parseLong b))
+               [v why] (with-redefs-fn (apply hash-map (control-stubs kind))
+                         #(tools/call-with-file-tool txt (fn [] (check-section id s kind))))]
+           [id kind (not (and (= v :fail) (str/includes? (str why) expect))) (str "judge stubbed, " (name v) (when (seq why) (str ": " why)))]))))
+
+(defn- read-level-passes
+  "The ids test/mlir/read-results.edn records :pass."
+  [root]
+  (set (for [[id v] (first (k/read-forms (slurp (str root "/test/mlir/read-results.edn")))) :when (= v :pass)] id)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; MLIR's definitions by the two families (SPEC.md §7)
+
+(defn- effects-in
+  "The effects a trait's or a decorator's text names, each [KIND RESOURCE ON] or [KIND RESOURCE ON {:stage N :full true}]: ODS's
+  MemRead<Resource, stage, range> and MemReadAt<stage, range> (each part optional; stage 0 and PartialEffect, the defaults, not
+  written)."
+  [^String s on]
+  (vec (for [[_ kind at args] (re-seq #"Mem(Read|Write|Alloc|Free)(At)?(?:<([^<>]*)>)?" s)
+             :let [as (if args (mapv str/trim (str/split args #",")) [])
+                   [res stage rng] (if at (into [nil] as) as)
+                   opts (cond-> {}
+                          (and stage (not= stage "0")) (assoc :stage (Long/parseLong stage))
+                          (= rng "FullEffect") (assoc :full true))]]
+         (cond-> [(keyword (str/lower-case kind)) (if (or (nil? res) (= res "DefaultResource")) :default (keyword res)) on]
+           (seq opts) (conj opts)))))
+
+(defn ods-def
+  "An ODS operation's definition: {:name :family [:effects] [:recursive] [:speculatable] :why}, :why the rule of SPEC.md §7's
+  table that gave it."
+  [op]
+  (let [ts (map #(str (:def %)) (:traits op))
+        has? (fn [d] (some #(= d %) ts))
+        declares? (some #(str/starts-with? % "DeclareOpInterfaceMethods<MemoryEffectsOpInterface") ts)
+        effects (vec (distinct (concat
+                                 (mapcat #(when (str/starts-with? % "MemoryEffects<") (effects-in % :op)) ts)
+                                 (apply concat (map-indexed (fn [i o] (mapcat #(effects-in % [:operand i]) (:decorators o))) (:operands op)))
+                                 (apply concat (map-indexed (fn [i o] (mapcat #(effects-in % [:result i]) (:decorators o))) (:results op))))))
+        recursive? (has? "RecursiveMemoryEffects")
+        none? (or (has? "NoMemoryEffect") (has? "MemoryEffects<[]>"))
+        ;; the interface named alone, with no decorated operand or result: its getEffects is C++ (a trait's or the op's own)
+        computed? (or declares? (and (has? "MemoryEffectsOpInterface") (empty? effects)))]
+    (cond-> (cond
+              computed? {:name (:name op) :family :place :effects :unknown :why :computed}
+              (seq effects) {:name (:name op) :family :place :effects effects :why :declared}
+              recursive? {:name (:name op) :family :value :why :recursive}
+              none? {:name (:name op) :family :value :why :none}
+              ;; a symbol that runs nothing where it stands: isolated from above (a function, a module), a symbol table (its
+              ;; region holds symbols), or with no operand, no result and no region (a global, a declaration): MLIR's rule
+              ;; makes it unknown; counted apart
+              (and (has? "Symbol")
+                   (or (has? "IsolatedFromAbove") (has? "SymbolTable")
+                       (and (empty? (:operands op)) (empty? (:results op)) (empty? (:regions op)))))
+              {:name (:name op) :family :place :effects :unknown :why :definition}
+              :else {:name (:name op) :family :place :effects :unknown :why :undeclared})
+      recursive? (assoc :recursive true)
+      (has? "AlwaysSpeculatableImplTrait") (assoc :speculatable true))))
+
+(defn ods-defs
+  "MLIR's definitions from mlir/ods.edn: {NAME DEF}."
+  [root]
+  (let [ods (first (k/read-forms (slurp (str root "/mlir/ods.edn"))))]
+    (into {} (for [op (:ops ods) :let [d (ods-def op)]] [(:name d) d]))))
+
+(defn- pct [n d] (if (zero? (long d)) "0" (format "%.1f" (/ (* 100.0 (double n)) (double d)))))
+
+(defn census-by
+  "The corpus's operations by [FAMILY RULE] (:unregistered: no definition), from a census {NAME COUNT} and HELD {NAME COUNT}
+  (the recursive operations whose regions hold a place operation): a recursive operation is [:value :recursive] where its
+  regions hold none, [:place :recursive] where they do (SPEC.md §7). [OCCURRENCES NAMES], each {[FAMILY RULE] COUNT}."
+  [defs census held]
+  (let [fam (fn [nm] (if-let [d (get defs nm)] [(:family d) (:why d)] [:place :unregistered]))
+        rows (for [[nm c] census
+                   :let [h (long (get held nm 0)) k (fam nm)]
+                   row (if (pos? h)
+                         (cond-> [[[:place :recursive] nm h]] (< h (long c)) (conj [k nm (- (long c) h)]))
+                         [[k nm c]])]
+               row)]
+    [(reduce (fn [m [k _ c]] (update m k (fnil + 0) c)) {} rows)
+     (frequencies (map first rows))]))
+
+(defn defs-report
+  "The definitions counted by family and rule, and (with a census {NAME COUNT} and HELD, census-by's) the corpus's operations by
+  their family where they stand."
+  [defs census held]
+  (let [ds (vals defs)
+        by (frequencies (map (juxt :family :why) ds))
+        lines (concat
+                [(str "definitions: " (count ds) " operations of mlir/ods.edn")]
+                (for [[[f w] n] (sort-by (comp str key) by)] (str "   " (name f) " (" (name w) "): " n))
+                [(str "   value " (count (filter #(= :value (:family %)) ds)) ", of them speculatable "
+                      (count (filter #(and (= :value (:family %)) (:speculatable %)) ds)) "; place "
+                      (count (filter #(= :place (:family %)) ds)))])]
+    (if-not census
+      lines
+      (let [[occ names] (census-by defs census held)
+            total (reduce + 0 (vals census))]
+        (concat lines
+                [(str "census: " total " operations in the corpus, " (count census) " names")]
+                (for [[[f w] n] (sort-by (comp str key) occ)]
+                  (str "   " (name f) " (" (name w) "): " n " (" (pct n total) "%), " (get names [f w]) " names"))
+                (let [v (reduce + 0 (for [[[f _] n] occ :when (= f :value)] n))]
+                  [(str "   value " v " (" (pct v total) "%), place " (- total v) " (" (pct (- total v) total) "%)")]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(defn summary
+  "The run's record: the sections' counts, and the definitions and the corpus's operations counted by family and rule."
+  [rows defs census held]
+  (let [by (group-by second rows)]
+    {:sections (count rows) :pass (count (:pass by)) :unread (count (:unread by)) :fail (count (:fail by))
+     :operations (reduce + 0 (vals census)) :names (count census)
+     :definitions (into (sorted-map) (frequencies (map (juxt :family :why) (vals defs))))
+     :census (into (sorted-map) (first (census-by defs census held)))}))
+
+(defn- record-text ^String [m]
+  (str ";; The core's kernel over MLIR's read corpora (doc/core/SPEC.md §8, §9; bin/core-kernel mlir --record): the sections, those that\n"
+       ";; pass as units (read back, printed again the same, MLIR's text byte for byte), those MLIR's reader does not read, those that\n"
+       ";; fail; the operations of the passing sections and their names; MLIR's definitions (mlir/ods.edn) by [family rule], SPEC.md\n"
+       ";; §7's table; the corpus's operations by their definition's [family rule] (:unregistered: no definition) where they stand\n"
+       ";; (a recursive operation [:place :recursive] where its regions hold a place operation). Generated; read with the Clojure\n"
+       ";; reader.\n"
+       "{:sections " (:sections m) " :pass " (:pass m) " :unread " (:unread m) " :fail " (:fail m) "\n"
+       " :operations " (:operations m) " :names " (:names m) "\n"
+       " :definitions {" (str/join "\n               " (for [[k v] (:definitions m)] (str (k/pr-data k) " " v))) "}\n"
+       " :census {" (str/join "\n          " (for [[k v] (:census m)] (str (k/pr-data k) " " v))) "}}\n"))
+
+(defn -main [& args]
+  (case (first args)
+    "mlir" (let [[_ root out & more] args
+                 record? (some #{"--record"} more)
+                 lists (remove #{"--record"} more)
+                 t0 (System/currentTimeMillis)
+                 defs (ods-defs root)
+                 rows (run-lists lists 4 defs)
+                 by (group-by second rows)
+                 passes (read-level-passes root)
+                 here (set (map first (:pass by)))
+                 missing (sort (remove here (filter (set (map first rows)) passes)))
+                 census (apply merge-with + {} (map #(nth % 3) (:pass by)))
+                 held (apply merge-with + {} (map #(nth % 5) (:pass by)))
+                 secs (quot (- (System/currentTimeMillis) t0) 1000)
+                 m (summary rows defs census held)
+                 rec-path (str root "/test/core/kernel/mlir-results.edn")
+                 rec (when-not record? (first (k/read-forms (slurp rec-path))))
+                 control-rows (run-controls rows)
+                 stub-rows (run-stubbed rows)]
+             (spit out (apply str (for [[id r why ops] rows] (str id "\t" (name r) "\t" (tsv-esc why) "\t" (reduce + 0 (vals ops)) "\n"))))
+             (spit (str out ".ops.edn") (str "{" (str/join "\n " (for [[n c] (sort-by key census)] (str (pr-str n) " " c))) "}\n"))
+             (spit (str out ".held.edn") (str "{" (str/join "\n " (for [[n c] (sort-by key held)] (str (pr-str n) " " c))) "}\n"))
+             (doseq [[id _ why] (:fail by)] (println (str "   FAIL " id ": " why)))
+             (doseq [id (take 20 missing)] (println (str "   MISSING " id ": the read level passes it")))
+             (println (str "core.kernel mlir: " (count rows) " sections, " (count (:pass by)) " pass (" (:operations m)
+                           " operations), " (count (:unread by)) " not read by MLIR's reader ("
+                           (str/join ", " (for [[w n] (sort-by key (frequencies (map #(first (str/split (nth % 2) #":")) (:unread by))))] (str n " " w)))
+                           "), " (count (:fail by)) " fail; the read level's " (count (filter (set (map first rows)) passes))
+                           " passes: " (count missing) " not passing here; " secs " s"))
+             (doseq [l (defs-report defs census held)] (println (str "   " l)))
+             (if record?
+               (do (spit rec-path (record-text m)) (println (str "core.kernel mlir: recorded " rec-path)))
+               (doseq [k (sort (set (concat (keys m) (keys rec)))) :when (not= (get m k) (get rec k))]
+                 (println (str "   DIFFERS " k ": the record " (k/pr-data (get rec k)) ", the run " (k/pr-data (get m k))))))
+             (doseq [[id kind ok d] control-rows] (println (str "   " (if ok "ok  " "FAIL") " control " (name kind) " on " id ": " d)))
+             (doseq [[id kind ok d] stub-rows] (println (str "   " (if ok "ok  " "FAIL") " control " (name kind) " on " id ", " d)))
+             (println (str "core.kernel mlir controls: " (count (remove #(nth % 2) control-rows)) " failed of " (count control-rows)
+                           "; with their judges stubbed, " (count (remove #(nth % 2) stub-rows)) " still rejected of " (count stub-rows)))
+             (when (or (seq (:fail by)) (seq missing) (and (not record?) (not= m rec))
+                       (empty? control-rows) (some #(not (nth % 2)) control-rows)
+                       (empty? stub-rows) (some #(not (nth % 2)) stub-rows))
+               (System/exit 1)))
+    "defs" (let [[_ root ops held] args
+                 census (when ops (into {} (first (k/read-forms (slurp ops)))))
+                 held (when held (into {} (first (k/read-forms (slurp held)))))]
+             (doseq [l (defs-report (ods-defs root) census held)] (println l)))
+    (do (println "usage: arbace.kernel.mlir mlir ROOT OUT [--record] LIST... | defs ROOT [OPS.edn [HELD.edn]]") (System/exit 2))))

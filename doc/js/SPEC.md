@@ -420,6 +420,16 @@ call with other arguments than an ImportExpression holds, and an export of what 
 
 ### 9.6 The check
 
+**Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
+review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
+match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
+does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
+reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
+`test/judges/js.bash` runs as the gate step `js-rt-judges` (test/gate/crops/js.edn and test/gate/steps.edn), when the crop's
+paths change. Here: (a) with `:detail` on `:strip-known` is built below.
+
 `bin/repr-js check typescript` reads every unit in its goal (jsi's dumps), round trips it in both modes, holds its verdict to §9.4's
 expectation, and strips each `.ts` unit that reads (`jsi strip --batch`): jsi's strip against the mirror's, form for form (a refusal
 the same StripError), the stripped forms printed in mode `:lines` and read again by JS1's reader to the same forms. A stripped print
@@ -433,7 +443,14 @@ is the unit's, not the line's (the stripped print's lines are not the original's
 satisfies it. The table's `:refused` lists the pairs seen on the units and not accepted, with the reason. A refusal both strippers
 give is classed `invalid-ts` when tsc reports, on the unit, a code the table's `:strip` pairs with the refusal's message: the construct
 the strip does not lower is one tsc rejects (JSS42, queue 663); the decorators' refusals stay `strip-error` (n/a, JSS42 (i)), and
-`:strip-known` holds a refusal too (tsc's own emit invalid JavaScript, with the reason). A unit whose source uses the deferred-imports
+`:strip-known` holds a refusal too (tsc's own emit invalid JavaScript, with the reason). Each `:strip-known` row names the status
+it expects, `{:status "reread" :reason R}` or `{:status "strip-error" :reason R}`, and a unit listed there with the other status fails
+as `known-changed` (queue 871, rule 3, after-tag 214: a known row names the status it expects; a bare reason names none). A row
+may also name the strip's message, `:detail RE` (a string or a `#"..."` pattern, found by `re-find`): a unit listed with its status
+but another message is `known-changed` too (871's round 3, F4, item 300); the `known` row prints the message, as before. *Ruled by the user
+(2026-12-21, "accept with the additions"):* the read level's `:known` rows keep their form, held to the status they expect by the record's counts by corpus,
+verdict and outcome (`fail/read`, `fail/rejected`; a known case that dies is `fail/fail` and the counts differ); what that leaves open
+is two known rows exchanging their outcomes in one run, and the `roundtrip` verb over files, which has no record. A unit whose source uses the deferred-imports
 proposal (`import defer`, `import.defer`; features.edn's import-defer, outside the pin) has its strip classed `import-defer`, not
 recorded (§6's rule for an excluded feature). The negative controls are data (queue 663): `test/js/controls-read.txt` (the read level's: a mutated original, a
 unit that reads presented as rejected, a fixture judged without JSS40's rule, a unit that passes by its rejection judged as if its
@@ -5397,6 +5414,29 @@ those 4 s. Nothing is closed while JavaScript runs: the server asks the loop for
 so that a piece whose timer fell due in the stall still goes out. The idle time itself stays exact, where Bun's is a multiple of its
 sweep. Own case bun-serve-busy-loop, its controls the faults idle-counts-stalls (a stall counts whole) and idle-leaves-stalls (the rule
 before).
+
+**As built: a connection that waits for a request** (queue 677, 2026-12-17). The same rule holds before a request: a connection that
+waits for its first request, or its next, is not closed while JavaScript runs. At its idle time the server asks the loop for its turns
+(one, and one more when that came late), then a byte that comes within 100 ms (`turnBytes`) begins the request and the head has the
+idle time again; a TLS connection's first wait is for its ClientHello in the socket, not taken, as a deadline that falls in Go's
+handshake ends it for good (http/idle.ae's `waitRequest`, `wait`, `socketByte`). Until then the wait closed at the world's idle time:
+serve.test.ts's two TLS rows of `idleTimeout: 1`, their clients in the program and the loop held by the tests beside them (their
+secureConnect heard after 1.1 to 1.6 s under load), were closed before their requests came, so no handler ran, no abort came and each
+timed out at 15 s (7 of 32 whole-file runs at a load of 14 to 17); a client whose handshake the stall held back failed instead
+(ECONNRESET, 1 of 32). The http package's tests TestIdleWaitStall and TestIdleWaitHandshakeStall, each with its fault leg
+(`IdleWaitAtOnce`, the wait as before). Own case bun-serve-idle-wait (677-D3 (a)): requests written after a timer's and a handler's
+stalls of 2 s, twice the idle time, are served; its control the driver's fault idle-wait-at-once (the wait as before).
+
+**As built, pending the user's ruling: a due timer is not held by the sockets** (queue 677, 2026-12-17). The loop took a posted
+completion first whenever one was queued, and looked at its timers only when none was: completions that come as fast as the loop takes
+them held every timer and immediate for as long as they came (64 node:net connections echoing a byte: a timeout of 200 ms fired after
+13.8 s, the loop taking 8,000 completions a second meanwhile). Node's and Bun's loops run their due timers once a turn. Now a timer due
+for 100 ms (`timerLate`, net.ae) runs before the next completion; of a timer just due and a completion, the completion still goes first.
+It was serve.test.ts's "should allow use of custom timeout": its stream's "Hello," is flushed by an immediate (the writes of one tick go
+out together), which the uploads of the tests beside it held for 2 to 3 s, so its idle time of 8 s, counted from that late write,
+outlasted the stream's own sleep of 10 s, counted from the enqueue. Own case bun-loop-late-timer (677-D3 (a)), judged by order: 16
+reads queued in a stall of 400 ms run after a timer of 1 ms; its control the driver's fault timers-behind-io (every queued completion
+first, as before).
 
 **As built: the errors of a file that does not load** (JS11.4, 2026-12-14; build-error.test.ts). A file that imports by a statement,
 exports nothing, awaits nothing at its top level and uses the free name `module` or `exports` is CommonJS to Bun's parser whatever its

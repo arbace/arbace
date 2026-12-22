@@ -56,6 +56,11 @@
 #                                         (.tmp/wai-go/aot)
 #   bin/wai w2g gen DIR|check             w2g's instruction bodies (wai/w2gcases.go) and wai's exports (wai/w2gexports.go) generated from
 #                                         the interpreter's exec.go; check compares them with the committed ones, entry by entry
+#   bin/wai fma-check                     queue 675 (slice 8; as si's, pyi's, oi's and jsi's fma-check): no floating-point multiply and
+#                                         add of wai fused, so that its floats are the same on every host: tools/fmacheck over the light
+#                                         build's printed wai and waidriver (every product a conversion of itself), its negative control
+#                                         (fma32's product unconverted in a copy must be found), and the driver disassembled: no FMA
+#                                         instruction in arbace/wai's functions but at a math.FMA line (on arm64 gc fuses otherwise)
 #   bin/wai ops gen|check                 go/arbace/wai's instruction table (optab.go) from repr/wasm's arbace/repr/wasm/ops.ae
 #                                         (test/wasm/gen_wai_ops.awk, gofmt'd: gen prints it, to be converted by repr/go's native
 #                                         reader with the package); check compares the driver's table (waidriver ops) with ops.ae
@@ -89,19 +94,61 @@ srcs_key() {
 }
 
 # the light driver: go/arbace/wai and test/wasm/wai-driver printed by repr/go (bin/build-go --print-only), built by TamaGo's go
+# when its key is stale, one build at a time under .tmp/wai/wai.lock, the key read again once the lock is ours (queue 723: two
+# unlocked lights each began with rm -rf .tmp/wai/print and failed the other's build, as rv64i's in GG5's fourth clean run)
+wai_current() { [ -x "$wai_exe" ] && [ -d "$wai_dir/print/mod" ] && [ "$(cat "$wai_dir/key" 2>"$TMPDIR/wai-key.err")" = "$1" ]; }
 light() {
   [ -z "${WAI_EXE:-}" ] || return 0
-  local key out=$wai_dir/print src=$wai_dir/print-root
-  key=$(srcs_key)
-  if [ -x "$wai_exe" ] && [ "$(cat "$wai_dir/key" 2>"$TMPDIR/wai-key.err")" = "$key" ]; then return 0; fi
+  local key; key=$(srcs_key)
+  wai_current "$key" && return 0
+  mkdir -p "$wai_dir"
+  ( flock 9
+    wai_current "$key" && exit 0
+    rm -f "$wai_dir/key"
+    light_build && echo "$key" > "$wai_dir/key" ) 9> "$wai_dir/wai.lock"
+}
+light_build() {
+  local out=$wai_dir/print src=$wai_dir/print-root
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace"
   ln -s "$root/go/arbace/wai.ae" "$root/go/arbace/wai" "$root/test/wasm/wai-driver/go/arbace/waidriver.ae" \
-    "$root/test/wasm/wai-driver/go/arbace/waidriver" "$src/go/arbace/"
-  "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+    "$root/test/wasm/wai-driver/go/arbace/waidriver" "$src/go/arbace/" || return 1
+  "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2 || return 1
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${WAI_GOCACHE:-$wai_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
      "$goroot/bin/go" build -p 2 -trimpath -o "$wai_exe" ./waidriver/)
-  echo "$key" > "$wai_dir/key"
+}
+
+# fma_check: bin/wai fma-check (queue 675, slice 8; si's fma-check's way): the light driver built from the tree, tools/fmacheck over its
+# printed wai and waidriver, a control, and the driver's fused instructions in arbace/wai's functions, each at a math.FMA line
+fma_check() {
+  [ -z "${WAI_EXE:-}" ] || { echo "wai fma-check: needs the light build (WAI_EXE unset)" >&2; return 2; }
+  light
+  local m=$wai_dir/print/mod d=$wai_dir/fma p n e file line src bad=0 allowed=""
+  local genv=(GOROOT="$goroot" GOFLAGS= GOWORK=off GOPROXY=off GOTOOLCHAIN=local)
+  rm -rf "$d"; mkdir -p "$d/control"
+  (cd "$root/tools/fmacheck" && env "${genv[@]}" GOCACHE="${WAI_GOCACHE:-$wai_dir/gocache}" CGO_ENABLED=0 GOENV=off \
+     "$goroot/bin/go" build -o "$d/fmacheck" .) || { echo "wai fma-check: building tools/fmacheck" >&2; return 1; }
+  for p in wai waidriver; do
+    (cd "$m" && env "${genv[@]}" "$d/fmacheck" "./$p") > "$d/fmacheck-$p.log" 2>&1 \
+      || { cat "$d/fmacheck-$p.log" >&2; echo "FAIL: wai fma-check: a product of arbace/$p may fuse (tools/fmacheck -w on the printed Go, the forms edited to match)" >&2; return 1; }
+  done
+  # the control: fma32's p := float64(x * y) as p := x * y (fused into FMADDD, FMSUBD and FNMSUBD on arm64 before 675) must be found
+  cp "$m/go.mod" "$d/control/"; cp -r "$m/wai" "$d/control/wai"
+  sed -i 's/^\tp := float64(x \* y)$/\tp := x * y/' "$d/control/wai/simd.go"
+  cmp -s "$d/control/wai/simd.go" "$m/wai/simd.go" && { echo "FAIL: wai fma-check: the control's change was not made (simd.go)" >&2; return 1; }
+  if (cd "$d/control" && env "${genv[@]}" "$d/fmacheck" ./wai > "$d/control.log" 2>&1); then
+    echo "FAIL: wai fma-check: the control passed: fmacheck did not find fma32's unconverted product" >&2; return 1; fi
+  grep -q 'simd.go:.*x \* y$' "$d/control.log" || { echo "FAIL: wai fma-check: the control failed otherwise ($d/control.log)" >&2; return 1; }
+  echo "wai fma-check: the control (fma32's product unconverted) found by fmacheck, as it must"
+  # the driver's FMA instructions (objdump's FILE:LINE, the print's files): none in arbace/wai but at math.FMA's lines
+  "$goroot/bin/go" tool objdump -s '^arbace/wai[./]' "$wai_exe" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' \
+    | sort | uniq -c > "$d/fma.txt" || true
+  while read -r n e; do
+    file=${e%:*}; line=${e##*:}; src=$(sed -n "${line}p" "$m/wai/$(basename "$file")" 2>"$d/sed.err" || true)
+    if [[ $src == *math.FMA\(* ]]; then allowed+=" $e ($n)"; else echo "wai fma-check: $n fused instructions at $e: $src" >&2; bad=1; fi
+  done < "$d/fma.txt"
+  [ $bad = 0 ] || { echo "FAIL: wai fma-check: fused multiply-adds in $wai_exe's arbace/wai functions ($d/fma.txt)" >&2; return 1; }
+  echo "wai fma-check: tools/fmacheck finds every product of arbace/wai and arbace/waidriver converted; the driver has no FMA instruction in arbace/wai's functions${allowed:+ but at math.FMA lines:$allowed}"
 }
 
 judge() { # RESULTS ROWS CLASSES RECORD IDS [KIND]
@@ -180,6 +227,7 @@ check() {
 
 case ${1:-} in
   light) light; echo "wai: $wai_exe" ;;
+  fma-check) fma_check ;;
   run) shift; light; exec "$wai_exe" run "$@" ;;
   scene-build) web_build_scene ;;
   shim-check)
@@ -234,5 +282,5 @@ case ${1:-} in
         else echo "FAIL: wai ops check: the driver's table is not ops.ae's (bin/wai ops gen, then convert)"; exit 1; fi ;;
       *) echo "wai ops gen|check" >&2; exit 2 ;;
     esac ;;
-  *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
 esac

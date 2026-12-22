@@ -1,0 +1,84 @@
+;; queue 872 (doc/cpp/SPEC.md §3.4): a directive keeps its place among the tokens. Each kind of statement and declaration below gets a
+;; directive before it, after it and between each two of its tokens, in each kind of list; the print's tokens, each directive's line
+;; one token, must be the source's in the source's order. The same with conditionals, which the print may leave out: less those lines and the
+;; groups not taken, the two are the same.
+(ns cpp-selftest-directive-place (:require [arbace.repr.cpp :as rc] [arbace.repr.cpp.types :as ty] [arbace.string :as str]))
+
+(defn toks "The tokens, a directive's line one token." [s]
+  (vec (mapcat (fn [ls] (if (str/starts-with? (str/triml (first ls)) "#") (map #(str/replace (str/trim %) #"\s+" " ") ls) (map second (ty/tokens (str/join "\n" ls)))))
+               (partition-by #(str/starts-with? (str/triml %) "#") (remove #(re-find #"^\s*#\s*line .*arbace" %) (str/split-lines s))))))
+
+(defn less-conditionals [s] (-> s (str/replace #"(?m)^\s*#if 0\n(?s:.*?)\n\s*#endif$" "") (str/replace #"(?m)^\s*#(?:if 1|endif)$" "")))
+
+(defn differs [a b]
+  (let [i (loop [i 0] (if (and (< i (count a)) (< i (count b)) (= (a i) (b i))) (recur (inc i)) i))]
+    (when-not (= i (count a) (count b))
+      (let [at (fn [v] (str/join " " (subvec v (max 0 (- i 6)) (min (count v) (+ i 10)))))] (str "source: " (at a) " | print: " (at b))))))
+
+(defn read-print "[print error texts]; `same?`: another read of the print gives the same forms." [src nm same?]
+  (let [f (java.io.File/createTempFile "place" ".cpp")]
+    (try (spit f src)
+         (let [r (rc/read-cpp-native (str f) nm "gnu++20" [])]
+           (cond (:refused r) [nil (str "refused " (:message r))]
+                 (pos? (long (:declines (:native r)))) [nil (str "declines " (:reasons (:native r)))]
+                 :else (let [p (rc/print-cpp (:file-form r) (:forms r))]
+                         (spit f p)
+                         (let [r2 (rc/read-cpp-native (str f) nm "gnu++20" [])]
+                           (if (or (not same?) (= (:forms r) (:forms r2))) [p nil (reduce + 0 (vals (:texts r)))] [p "another read gives other forms"])))))
+         (finally (.delete f)))))
+
+(def bad (atom 0))
+(defn judge [src f nm] (let [[p e n] (read-print src nm (not (re-find #" cut " nm)))] [(or e (differs (toks (f src)) (toks (f p)))) n]))
+
+(defn run
+  "`programs` (texts; `wrap` gives each a scope of its own) in files of 50; of a file that fails each alone, to name the first that do."
+  [nm wrap f programs]
+  (let [parts (partition-all 50 programs)
+        rs (map (fn [ps] (conj (judge (str/join "\n" (map-indexed wrap ps)) f nm) ps)) parts)
+        ng (filterv first rs)]
+    (println (if (seq ng) "BAD " "ok  ") nm (count programs) "places," (reduce + 0 (keep second rs)) "texts") (flush)
+    (when (seq ng)
+      (swap! bad inc)
+      (doseq [[d _ ps] (take 4 ng) x (or (seq (take 6 (remove nil? (map-indexed (fn [i p] (when-let [d (first (judge (wrap i p) f nm))] (str (pr-str p) " " d))) ps)))) [(str "together only: " d)])]
+        (println "     " x) (flush)))))
+
+(defn gaps "The text with `d` on a line of its own before its first token, after its last, and between each two." [s d]
+  (let [ts (ty/tokens s) n (count s)]
+    (for [at (cons 0 (concat (map #(nth % 2) (rest ts)) [n]))] (str (subs s 0 at) "\n" d "\n" (subs s at)))))
+
+(def decls ["int a;" "int a = 1, *b, c[2];" "int a[2] = {1, 2};" "int a{1};" "int f(int x, int y);" "struct a { int b; };" "struct a { int b; } c;" "struct a *b;"
+            "enum a { b, c = 2 };" "typedef int a;" "using a = int;" "static_assert(true);" "__attribute__((unused)) int a;" "[[maybe_unused]] int a;" "[[gnu::nonnull(1, 2)]] void f(int *x, int *y);"
+            "static const int a = 1;" "auto a = [](int x) { return x; };"])
+(def members (concat (remove #(re-find #"auto a|= \{1|c\[2\]" %) decls)
+                     ["W();" "explicit W(int x) : m(x) { }" "~W() { }" "virtual int f() const;" "int f() { return 1; }" "friend void g();" "int b : 3;" "public:" "static int s;"
+                      "template <typename T> T t(T x) { return x; }" "operator int() { return 1; }" "union { int u; float v; };" "int f() = delete;"
+                      "__attribute__((noreturn)) void f() { for (;;) ; }"]))
+;; (several declarators outside a class and a block are a declaration each)
+(def tops (concat (remove #(re-find #"\*b, c" %) decls) ["int f(int x) { return x; }" "template <typename T> T t(T x) { return x; }" "template <typename T> struct t { T v; };" "namespace b { int a; }"
+                         "extern \"C\" { int a; }" "extern \"C\" int a;" "asm(\"nop\");" "namespace b = std2;" "using namespace std2;" "struct a { a(); }; a::a() { }"
+                         "__attribute__((noreturn)) void f() { for (;;) ; }"]))
+(def stmts (concat decls ["x = 1;" "g(x, 2);" ";" "return;" "{ x = 1; x = 2; }" "if (x) x = 1;" "if (x) { x = 1; } else { x = 2; }" "if (x) x = 1; else if (g(1, 2)) x = 2; else x = 3;"
+                          "for (int i = 0; i < 2; i++) x = i;" "for (int i = 0; i < 2; i++) { x = i; }" "for (int i : y) x = i;" "while (x) x--;" "do x--; while (x);" "do { x--; } while (x);"
+                          "switch (x) { case 1: x = 2; break; default: x = 3; }" "switch (x) case 1: x = 2;" "L: x = 1;" "try { x = 1; } catch (int e) { x = e; }"
+                          "asm(\"nop\");" "x = x ? 1 : 2;" "int a = g(1, 2);" "[[likely]] x = 1;" "{ int a = 1; { int b = 2; } int c = 3; }"]))
+
+(def contexts
+  [["a block" (fn [i s] (str "int g(int, int);\nvoid f" i "(int x, int (&y)[2])\n{\n" s "\n}")) stmts]
+   ["a class" (fn [i s] (str "struct W" i "\n{\nint m;\n" (str/replace s "W" (str "W" i)) "\n};")) members]
+   ["a namespace" (fn [i s] (str "namespace std2 { }\nnamespace n" i "\n{\n" s "\n}")) tops]
+   ["a linkage block" (fn [i s] (str "namespace m" i " {\nextern \"C\"\n{\n" s "\n}\n}")) (remove #(re-find #"template|namespace|f\(|^asm|a::a" %) tops)]])
+
+(doseq [[nm wrap items] contexts]
+  (run (str "a #pragma in " nm) wrap identity (mapcat #(gaps % "#pragma acc loop") items))
+  ;; several in a row, one of them twice
+  (run (str "several in " nm) wrap identity (mapcat #(gaps % "#undef Q\n#define Q 2\n#undef Q\n#define Q 3") items))
+  (run (str "a conditional in " nm) wrap less-conditionals (mapcat #(gaps % "#if 1\n#define Q 1\n#endif\n#if 0\nint no;\n#define Q 4\n#endif") items))
+  (run (str "a conditional around each in " nm) wrap less-conditionals (map #(str "#if 1\n" % "\n#endif") items))
+  ;; its end inside the declaration or the statement (a text cut there is not the source's own: it may be a form when read again)
+  (run (str "a conditional cut in " nm) wrap less-conditionals (mapcat (fn [s] (map #(str "#if 1\n" %) (gaps s "#endif"))) items)))
+;; the judge itself
+(let [src "int a;\n#define Q 1\nint b;\n"]
+  (doseq [[w p] [["lost" "int a;\nint b;\n"] ["moved" "int a;\nint b;\n#define Q 1\n"] ["joined" "int a; #define Q 1\nint b;\n"] ["twice" "#define Q 1\nint a;\n#define Q 1\nint b;\n"]]]
+    (when-not (differs (toks src) (toks p)) (swap! bad inc) (println "BAD  the judge passes a directive" w))))
+(println "directive-place:" @bad "failing")
+(System/exit (if (zero? (long @bad)) 0 1))

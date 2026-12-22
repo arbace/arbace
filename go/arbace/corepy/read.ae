@@ -1,0 +1,309 @@
+;; corepy: a unit's text as operations, blocks and regions (doc/core/SPEC.md §1-§4), read by a reader of the subset of the Clojure
+;; reader's syntax the core's printer writes (oi's sexp.ae's, go/arbace/oi/sexp.ae, with sets read as vectors and an integer too
+;; large for 64 bits, a float or a ratio kept as its token).
+(in-ns 'go.arbace.corepy) (go/file "read.go" :imports [
+    [fmt "fmt"]
+    [strconv "strconv"]
+    [utf8 "unicode/utf8"]])
+
+(go/type "The forms: a list is an lst, a vector or a set a vec, a map an smap (its keyword keys' names), a keyword a kw, a symbol a
+sym, a string a Go string, an integer an int, nil nil.\n"
+  [lst (slice any)]
+  [vec (slice any)]
+  [smap (map string any)]
+  [kw string]
+  [sym string]
+  [numTok string])
+
+(go/type reader (struct
+    ^{:tag (slice byte)} s
+    ^int pos))
+
+(go/method skip [^{:tag (* reader)} r]
+  (while (< (.-pos r) (len (.-s r)))
+    (let [c (aget (.-s r) (.-pos r))]
+      (when (== c \;)
+        (while (and (< (.-pos r) (len (.-s r))) (!= (aget (.-s r) (.-pos r)) \newline))
+          (inc! (.-pos r)))
+        (continue))
+      (when (or (== c \space) (== c \newline) (== c \tab) (== c \return) (== c \,))
+        (inc! (.-pos r))
+        (continue))
+      (return))))
+
+(go/method errf ^error [^{:tag (* reader)} r ^string format & ^{:tag (slice any)} args]
+  (return (fmt/Errorf "unit: offset %d: %s" (.-pos r) (fmt/Sprintf format (spread args)))))
+
+(go/method form [^{:tag (* reader)} r] :results [any error]
+  (.skip r)
+  (when (>= (.-pos r) (len (.-s r)))
+    (return nil (.errf r "unexpected end")))
+  (let [c (aget (.-s r) (.-pos r))
+        isSet false]
+    (when (and (== c \#) (< (+ (.-pos r) 1) (len (.-s r))) (== (aget (.-s r) (+ (.-pos r) 1)) \{))
+      (inc! (.-pos r))
+      (set! c \[)
+      (set! isSet true))
+    (switch c
+      (case [\( \[ \{]
+        (let [^{:tag byte} end \)]
+          (when (== c \[)
+            (set! end \]))
+          (when (or (== c \{) isSet)
+            (set! end \}))
+          (inc! (.-pos r))
+          (let [^{:tag (slice any)} items (zero (slice any))]
+            (while true
+              (.skip r)
+              (when (>= (.-pos r) (len (.-s r)))
+                (return nil (.errf r "unclosed %c" c)))
+              (when (== (aget (.-s r) (.-pos r)) end)
+                (inc! (.-pos r))
+                (break))
+              (let [(values f err) (.form r)]
+                (when (!= err nil)
+                  (return nil err))
+                (set! items (append items f))))
+            (switch c
+              (case [\(]
+                (return (conv lst items) nil))
+              (case [\[]
+                (return (conv vec items) nil)))
+            (let [m (lit smap)]
+              (for [i 0] (< (+ i 1) (len items)) (set! i + 2)
+                (when [(values k ok) (assert kw (aget items i))] ok
+                  (aset m (conv string k) (aget items (+ i 1)))))
+              (return m nil)))))
+      (case [\"]
+        (return (.str r))))
+    (let [start (.-pos r)]
+      (while (< (.-pos r) (len (.-s r)))
+        (let [c (aget (.-s r) (.-pos r))]
+          (when (or (== c \space) (== c \newline) (== c \tab) (== c \return) (== c \,) (== c \() (== c \)) (== c \[) (== c \]) (== c \{) (== c \}) (== c \"))
+            (break))
+          (inc! (.-pos r))))
+      (let [tok (conv string (subslice (.-s r) start (.-pos r)))]
+        (when (== tok "")
+          (return nil (.errf r "unexpected %q" c)))
+        (when (== tok "nil")
+          (return nil nil))
+        (when (or (== tok "true") (== tok "false"))
+          (return (== tok "true") nil))
+        (when (== (aget tok 0) \:)
+          (return (conv kw (subslice tok 1)) nil))
+        (when (or ^:go/paren (and (>= (aget tok 0) \0) (<= (aget tok 0) \9)) ^:go/paren (and (> (len tok) 1) ^:go/paren (or (== (aget tok 0) \-) (== (aget tok 0) \+)) (>= (aget tok 1) \0) (<= (aget tok 1) \9)))
+          (let [(values n err) (strconv/ParseInt tok 10 64)]
+            (when (!= err nil)
+              (return (conv numTok tok) nil))
+            (return (conv int n) nil)))
+        (return (conv sym tok) nil)))))
+
+(go/method str [^{:tag (* reader)} r] :results [any error]
+  (inc! (.-pos r))
+  (let [^{:tag (slice byte)} b (zero (slice byte))]
+    (while true
+      (when (>= (.-pos r) (len (.-s r)))
+        (return nil (.errf r "unclosed string")))
+      (let [c (aget (.-s r) (.-pos r))]
+        (when (== c \")
+          (inc! (.-pos r))
+          (return (conv string b) nil))
+        (when (!= c \\)
+          (set! b (append b c))
+          (inc! (.-pos r))
+          (continue))
+        (inc! (.-pos r))
+        (when (>= (.-pos r) (len (.-s r)))
+          (return nil (.errf r "bad escape")))
+        (let [e (aget (.-s r) (.-pos r))]
+          (inc! (.-pos r))
+          (switch e
+            (case [\n]
+              (set! b (append b \newline)))
+            (case [\t]
+              (set! b (append b \tab)))
+            (case [\r]
+              (set! b (append b \return)))
+            (case [\b]
+              (set! b (append b \backspace)))
+            (case [\f]
+              (set! b (append b \formfeed)))
+            (case [\" \\ \']
+              (set! b (append b e)))
+            (case [\u]
+              (when (> (+ (.-pos r) 4) (len (.-s r)))
+                (return nil (.errf r "bad \\u")))
+              (let [(values n err) (strconv/ParseUint (conv string (subslice (.-s r) (.-pos r) (+ (.-pos r) 4))) 16 32)]
+                (when (!= err nil)
+                  (return nil (.errf r "bad \\u")))
+                (set! (.-pos r) + 4)
+                (set! b (utf8/AppendRune b (conv rune n)))))
+            (default
+              (return nil (.errf r "bad escape \\%c" e)))))))))
+
+(go/func readForms "readForms reads every form of src.\n" [^{:tag (slice byte)} src] :results [(slice any) error]
+  (let [r (addr (lit reader :s src))
+        ^{:tag (slice any)} out (zero (slice any))]
+    (while true
+      (.skip r)
+      (when (>= (.-pos r) (len (.-s r)))
+        (return out nil))
+      (let [(values f err) (.form r)]
+        (when (!= err nil)
+          (return nil err))
+        (set! out (append out f))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------------
+;; the unit's operations
+
+(go/type uop "uop is an operation of a unit: its results, name, operands, successors, regions (each its blocks), attributes, and its
+:loc's instruction index (-1 without one) and line (0 for nil).\n" (struct
+    ^{:tag (slice string)} res
+    ^string name
+    ^{:tag (slice string)} args
+    ^{:tag (slice string)} succ
+    ^{:tag (slice (slice (* ublock)))} regions
+    ^smap attrs
+    ^int idx
+    ^int line))
+
+(go/type ublock "ublock is a block of a region: its name (\"\" for nil), arguments and operations.\n" (struct
+    ^string name
+    ^{:tag (slice string)} args
+    ^{:tag (slice (* uop))} ops))
+
+(go/type refusal "refusal is a unit the evaluator does not take: its class and why (the unit then runs on pyi's loop).\n" (struct ^string class ^string why))
+
+(go/method Error ^string [^{:tag (* refusal)} r] (return (+ (.-class r) ": " (.-why r))))
+
+(go/func refuse "refuse stops the load with a refusal of class.\n" [^string class ^string f & ^{:tag (slice any)} a]
+  (panic (addr (lit refusal :class class :why (fmt/Sprintf f (spread a))))))
+
+(go/func names ^{:tag (slice string)} [^any x]
+  (let [(values v ok) (assert vec x)]
+    (when (not ok)
+      (refuse "read" "not a vector of names: %v" x))
+    (let [out (make (slice string) (len v))]
+      (range [i e v]
+        (let [(values s ok) (assert sym e)]
+          (when (not ok)
+            (refuse "read" "not a name: %v" e))
+          (aset out i (conv string s))))
+      (return out))))
+
+(go/func parseOp "parseOp reads (op [RESULTS] NAME [OPERANDS] :succ [...] :regions [...] :attrs {...} :loc [:py I LINE POS] :id N).\n" ^{:tag (* uop)} [^any x]
+  (let [(values l ok) (assert lst x)]
+    (when (or (not ok) (< (len l) 4) (!= (aget l 0) (conv any (conv sym "op"))))
+      (refuse "read" "not an operation: %v" x))
+    (let [o (addr (lit uop :attrs (lit smap) :idx -1))]
+      (set! (.-res o) (names (aget l 1)))
+      (let [(values nm ok2) (assert sym (aget l 2))]
+        (when (not ok2)
+          (refuse "read" "an operation's name: %v" (aget l 2)))
+        (set! (.-name o) (conv string nm))
+        (set! (.-args o) (names (aget l 3)))
+        (for [i 4] (< (+ i 1) (len l)) (set! i + 2)
+          (let [(values k _) (assert kw (aget l i))]
+            (switch k
+              (case ["succ"]
+                (set! (.-succ o) (names (aget l (+ i 1)))))
+              (case ["regions"]
+                (let [(values rs ok) (assert vec (aget l (+ i 1)))]
+                  (when (not ok)
+                    (refuse "read" "%s: regions not a vector" (.-name o)))
+                  (range [_ r rs]
+                    (set! (.-regions o) (append (.-regions o) (parseRegion r))))))
+              (case ["attrs"]
+                (let [(values m ok) (assert smap (aget l (+ i 1)))]
+                  (when (not ok)
+                    (refuse "read" "%s: attrs not a map" (.-name o)))
+                  (set! (.-attrs o) m)))
+              (case ["loc"]
+                (when [(values v ok) (assert vec (aget l (+ i 1)))] (and ok (>= (len v) 3) (== (aget v 0) (conv any (conv kw "py"))))
+                  (when [(values n ok) (assert int (aget v 1))] ok
+                    (set! (.-idx o) n))
+                  (when [(values n ok) (assert int (aget v 2))] ok
+                    (set! (.-line o) n)))))))
+        (return o)))))
+
+(go/func parseRegion "parseRegion reads (region BLOCK...), each (block NAME [[%a T] ...] :id N OP...).\n" ^{:tag (slice (* ublock))} [^any x]
+  (let [(values l ok) (assert lst x)]
+    (when (or (not ok) (< (len l) 2) (!= (aget l 0) (conv any (conv sym "region"))))
+      (refuse "read" "not a region: %v" x))
+    (let [^{:tag (slice (* ublock))} out (zero (slice (* ublock)))]
+      (range [_ bx (subslice l 1)]
+        (let [(values b ok) (assert lst bx)]
+          (when (or (not ok) (< (len b) 3) (!= (aget b 0) (conv any (conv sym "block"))))
+            (refuse "read" "not a block: %v" bx))
+          (let [g (addr (lit ublock))]
+            (when [(values s ok) (assert sym (aget b 1))] ok
+              (set! (.-name g) (conv string s)))
+            (let [(values as ok) (assert vec (aget b 2))]
+              (when (not ok)
+                (refuse "read" "a block's arguments"))
+              (range [_ a as]
+                (let [(values p ok) (assert vec a)]
+                  (when (or (not ok) (!= (len p) 2))
+                    (refuse "read" "a block's argument: %v" a))
+                  (let [(values s _) (assert sym (aget p 0))]
+                    (set! (.-args g) (append (.-args g) (conv string s)))))))
+            (for [i 3] (< i (len b)) (inc! i)
+              (when [(values _ ok) (assert kw (aget b i))] ok
+                (inc! i)
+                (continue))
+              (set! (.-ops g) (append (.-ops g) (parseOp (aget b i)))))
+            (set! out (append out g)))))
+      (return out))))
+
+;; the attributes
+
+(go/method has ^bool [^{:tag (* uop)} o ^string k]
+  (let [(values _ ok) (aget (.-attrs o) k)]
+    (return ok)))
+
+(go/method isTrue ^bool [^{:tag (* uop)} o ^string k]
+  (return (== (aget (.-attrs o) k) (conv any true))))
+
+(go/method attrInt "attrInt is the integer attribute k (refused when absent or not an integer).\n" ^int [^{:tag (* uop)} o ^string k]
+  (let [(values v ok) (assert int (aget (.-attrs o) k))]
+    (when (not ok)
+      (refuse "attr" "%s: :%s is not an integer (%v)" (.-name o) k (aget (.-attrs o) k)))
+    (return v)))
+
+(go/method attrKw ^string [^{:tag (* uop)} o ^string k]
+  (let [(values v _) (assert kw (aget (.-attrs o) k))]
+    (return (conv string v))))
+
+(go/method attrStr ^string [^{:tag (* uop)} o ^string k]
+  (let [(values v _) (assert string (aget (.-attrs o) k))]
+    (return v)))
+
+(go/func topForms "topForms is the offsets of the top-level forms of s, each its start and end.\n" ^{:tag (slice int)} [^{:tag (slice byte)} s]
+  (let [^{:tag (slice int)} out nil
+        depth 0
+        start 0
+        i 0]
+    (while (< i (len s))
+      (let [c (aget s i)]
+        (switch c
+          (case [\"]
+            (inc! i)
+            (while (and (< i (len s)) (!= (aget s i) \"))
+              (when (== (aget s i) \\)
+                (inc! i))
+              (inc! i)))
+          (case [\;]
+            (while (and (< i (len s)) (!= (aget s i) \newline))
+              (inc! i)))
+          (case [\\]
+            (inc! i))
+          (case [\( \[ \{]
+            (when (== depth 0)
+              (set! start i))
+            (inc! depth))
+          (case [\) \] \}]
+            (dec! depth)
+            (when (== depth 0)
+              (set! out (append out start (+ i 1)))))))
+      (inc! i))
+    (return out)))

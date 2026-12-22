@@ -453,3 +453,82 @@ position, and `\n` as `\012` in a string from a macro: the converter reads the e
 
 Every list passes the judgment (the files' classes are in the known file). Forms level, unchanged by the fixes: samples 9 of 9, native 1 of
 1, gxx-a 62 of 62, gxx-26 38 of 38, gxx-mod 109 of 109, gxx-b 162 of 163 (1 known), the 977-file sample 976 of 977 (1 known), 0 declines.
+
+## A file the preprocessor leaves before its end (queue 876, 2026-12-20)
+
+A missing header ends the preprocessor's stream (clang's fatal error), and so do a missing `#embed` resource, an `#include` without a
+header name and a panic. `read-cpp-native` gave the forms of what came before, with the error only in `:native :pp-errors`, which no
+one read: 41 recorded passes of the round trip were files read in part, their rests lost on both sides of every comparison. Such a
+file is now `{:refused :pp-stopped :message ...}`, the error with its place (`arbace.repr.cpp.native/pp-stop`; a panic, which has no
+place, gives the last directive's). An `#error` does not stop the preprocessor and refuses nothing. `test/cpp/selftest/pp-stop.sh`
+holds both.
+
+With 872 and 878 merged, nine recorded passes of the round trip change (2026-12-20, the whole lists run at 47a6da9ef): eight rows are
+`native-refused` for a header that is not there (seven files: g++.dg's mangle-arm-crypto.C, arm-neon-1.C, asan_mem_test.cc and
+comment_plugin.cc, target-aarch64-1_a.C and _1_b.C, the latter in two lists, and c-c++-common's alloca_instruments_all_paddings.c), and
+c-c++-common/cpp/embed-12.c is `forms-differ`: its last `#embed` line, outside any initializer, is cut in the print, as before 878, when
+the embedded file was not found. The lists: 3,881 of 3,890 recorded files pass.
+
+An `#embed` line outside any initializer (after-tag 263) is now kept whole: its tokens stand at the line's `#` with their own lengths,
+so a text the parser's decline kept had ended inside the line (`#e`); an end inside an active directive's line is now the line's end, a
+text of directive lines alone is no item (the directives are placed as forms), the line's tokens are no unplaced text, and a text that
+begins with a directive begins its own line in the print (`^:cpp/directive-first`). `test/cpp/selftest/embed-line.sh` holds it;
+c-c++-common/cpp/embed-12.c passes again: 3,882 of the 3,890 recorded files pass (the eight rows below), every list held to its record
+by the own judge (2026-12-20/21, cpp-print-1220).
+An `#embed` line inside an attribute's arguments (after-tag 243, g++.dg cpp/embed-12.C, an essential file: `__attribute__((nonnull (`,
+the line, `)))`) makes its declaration a kept text, printed as written: each line once, whole and on its own line, the print read to the
+same forms. 872's e7663de48 made it so (the rule "in an attribute or a name"); at its parent 0ea4743cc the line was written in the middle
+of the attribute's line. Three later rules keep it text as well (a directive inside that no form places, the head rule's attributes,
+attrs-accounted): only the four off together bring the fault back. `test/cpp/selftest/embed/e6.cpp` holds it (2026-12-22).
+
+The eight `native-refused` rows (2026-12-20, cpp-print-1220): none of their headers is one the reader's target should provide and does
+not, so they stay. `arm_neon.h` (mangle-arm-crypto.C, arm-neon-1.C) and `arm_sve.h` (target-aarch64-1_a.C, _1_b.C) are AArch64's: g++'s
+include directory for x86_64 has neither; clang's installed resource directory has both, but as TableGen products (NeonEmitter,
+SveEmitter: `cpp/target/clang.edn`'s `:not-made`), which the tree from the llvm-project tarball cannot make without clang-tblgen (the
+tests are ARM's and AArch64's: `arm_neon_ok`, `arm_crypto_ok`, `target aarch64*-*-*`). `gtest/gtest.h` (asan_mem_test.cc) is googletest's, no compiler's. `c-family/c-pragma.h`
+(comment_plugin.cc, first of seven: gcc-plugin.h, config.h, ...) is GCC's plugin headers, on no compiler's search list (the plugin
+tests add `-I` the plugin directory). `sanitizer/asan_interface.h` (alloca_instruments_all_paddings.c) is in gcc's own include
+directory, which the target tree has (`cpp/target/libstdcxx.edn`'s `:compiler-include`), but the native reader searches clang's list,
+and clang's resource directory has it only with compiler-rt, which the pins do not hold (`tools/llvm/llvm-apks.sha256`: clang23-headers,
+no compiler-rt): clang at the pin refuses the file too. To bring it back is the user's choice: compiler-rt's public headers in the
+tree's resource directory (from the pinned tarball's `compiler-rt/include/sanitizer`, as Alpine's compiler-rt package installs them),
+and compiler-rt among the oracle's pins.
+
+Queue 890 (decision 97 (a), the user 2026-12-21): the target tree's clang resource directory now holds compiler-rt's public
+headers, made from the pinned llvm-project tarball as its `compiler-rt/include/CMakeLists.txt` installs them, each pinned by its
+sha256 (doc/cpp/SPEC.md §10; `cpp/target/clang.edn`'s `:compiler-rt-include`). No package was added to the pins: the oracle tier
+holds the 18 headers to those pins until a compiler-rt package is pinned. c-c++-common/asan/alloca_instruments_all_paddings.c
+reads, prints and passes: **3,883 of the 3,890 recorded files pass**. Seven `native-refused` rows stay, for the reasons above
+(`arm_neon.h` 2, `arm_sve.h` 3, `gtest/gtest.h` 1, `c-family/c-pragma.h` 1). Four more files of gcc's c-c++-common/asan include
+`sanitizer/asan_interface.h` but are in no recorded list: asan-interface-1.c, pr62089.c, strlen-overflow-1.c and
+alloca_loop_unpoisoning.c. Before, each was refused for the header; now each passes the own judge (a run not held to a record,
+2026-12-21). No other file of the corpora includes a header of `sanitizer/`, `fuzzer/`, `xray/`, `orc/` or `profile/`. libstdc++'s
+`bits/shared_ptr_atomic.h` asks `__has_include(<sanitizer/tsan_interface.h>)`, but only under `_GLIBCXX_TSAN`, which needs
+`-fsanitize=thread`, and no list has that option.
+
+Two causes of the stops were the round trip's own and are gone: the files of gcc.dg that tests of g++.dg and c-c++-common include
+were not extracted (`test/cpp/gcc-dg-files.txt`, extracted by `pp-check`), and a file that embeds itself (`#embed __FILE__`) has a name
+relative to its corpus, where nothing looked for it (`rtcheck/self-embed-args`: the corpus's directory as an `--embed-dir`, so that
+`__FILE__` stays relative and no form holds a path of the checkout).
+
+Queue 878: a test may expect the very error the file is refused for. Each test is judged by its own verdict (the user, 2026-11-07),
+so the round trip counts such a refusal as a pass, its read cell `own-rejects` as C's round trip has it (`:own-rejects` in the
+summary): `rtcheck/expected-stop?`, the directives read as the dg check reads them (the standard, the selectors). Either a
+`dg-error` of the error's own line whose regexp finds the message (a column in it held to the error's), or a `dg-regexp` that finds
+the whole diagnostic as GCC prints it, file, line, column and words. Another place or other words, and the file stays refused. Of
+the recorded lists only `c-c++-common/cpp/eof-2.c` is such a file. An unterminated macro call now has GCC's place and words, the end
+of the file it is in and the macro's name (`native/unterminated-call`). What the pass means there: the reader refused the file for
+the reason the test states; nothing was read or printed, so it says nothing of a round trip. The checks: `pp-stop.sh`'s `expects/`,
+where each `-other.cpp` is a directive of another line, column, place, target or wording. The namespaces that read the directives
+are loaded only when a file is refused so.
+
+Whether the preprocessor stopped is the stream's answer, not a message's (the review of 878): where there is an error, the file is
+preprocessed once more with another source of two tokens after it, and both must come (`native/whole?`; two, as a stop in the last
+line still hands out the token after it). An `#error` may say "include file not found", and did refuse a file that was read whole.
+The messages only name the stop. A comment that the main file does not end takes the rest of the file, and the stream goes on after
+it: refused too (`native/open-comment`), as C's reader refuses it, by the preprocessor's own error where its place is in the main
+file, and where a `#line` renames the places by the lexer's, run with the file's features. A raw string without its end and an `#if`
+without its `#endif` lose nothing, and are read. An unended comment of a header is not a stop: the main file is read to its end.
+
+`pp-check` unpacks the gcc.dg files into a directory of its own and moves each into place, and copies `g++.dg/pch`'s NAME.Hs to the
+NAME.H its tests include, as GCC's driver does: `pch/pr98343.C` and `pch/main-file-warnings.C` are read whole.

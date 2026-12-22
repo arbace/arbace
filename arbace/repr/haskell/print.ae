@@ -16,7 +16,8 @@
   (:hs/brace) keeps its braces; a block that a token on the line of its end would continue
   (anything but ) ] , then else of in and the like, which GHC's parse-error(t) rule closes it
   on) is braced after the fact (layout-close!)."
-  (:require [arbace.repr.haskell.syntax :as sx]
+  (:require [arbace.repr.haskell.stack :as stk]
+            [arbace.repr.haskell.syntax :as sx]
             [arbace.string :as str])
   (:import [java.lang StringBuilder]))
 
@@ -319,13 +320,15 @@
 (defn- lift-all
   "Every :hs/breaks of the forms lifted into Lits"
   [x]
+  ;; under the red zone (queue 859)
+  (stk/ensure-sufficient-stack
   (cond
     (sx/lit? x) x
     (seq? x) (let [y (breaks-lifted x)]
                (with-meta (apply list (map lift-all y)) (meta y)))
     (vector? x) (let [y (breaks-lifted x)]
                   (with-meta (mapv lift-all y) (meta y)))
-    :else x))
+    :else x)))
 
 (defn- exts [] (:exts *o*))
 (defn- ext? [e] (contains? (exts) e))
@@ -561,6 +564,8 @@
 (defn- field-wrapper!
   "!T ~T {-# UNPACK #-} T %1 T, else the type at pos"
   [x pos]
+  ;; under the red zone (queue 859): {-# UNPACK #-} on {-# UNPACK #-}
+  (stk/ensure-sufficient-stack
   (let [v (lv x)]
     (if (seq? v)
       (case (lv (first v))
@@ -569,7 +574,7 @@
         :unpack (do (at! x) (toks! ["{-# UNPACK" "#-}"] "{-# UNPACK #-}") (field-wrapper! (second v) :arg))
         :nounpack (do (at! x) (toks! ["{-# NOUNPACK" "#-}"] "{-# NOUNPACK #-}") (field-wrapper! (second v) :arg))
         (type! x pos))
-      (type! x pos))))
+      (type! x pos)))))
 
 (defn- arrow!
   "(-> a b ... r): arguments at :arrow-arg, documentation between; (:mod m a) an argument whose
@@ -683,10 +688,12 @@
   (t! s))
 
 (defn type! [x pos]
+  ;; under the red zone (queue 859): on every cycle of the types' walk (type*!, arrow!, field-wrapper!)
+  (stk/ensure-sufficient-stack
   (let [v (lv x)]
     (if (sx/type-needs-parens? (if (= pos :op-last) :op pos) v)
       (do (goto! (or (paren-line v) (line-of x))) (t! "(") (at! x) (type*! x :elem) (close! v) (t! ")"))
-      (do (at! x) (type*! x pos)))))
+      (do (at! x) (type*! x pos))))))
 
 ;;; Expressions
 
@@ -794,13 +801,15 @@
 (defn stmt!
   "A statement: (<- p e), (let b+), (rec s+), an expression"
   [s ctx]
+  ;; under the red zone (queue 859): rec inside rec
+  (stk/ensure-sufficient-stack
   (at! s)
   (let [v (lv s)]
     (cond
       (and (seq? v) (= '<- (lv (first v)))) (do (pat! (second v) :top) (t! "<-") (expr! (nth v 2) :top))
       (let-stmt? s) (do (t! "let") (decls-block! (rest v) false :body))
       (and (seq? v) (= 'rec (lv (first v))) (ext? "RecursiveDo")) (do (t! "rec") (stmts! (rest v)))
-      :else (expr! s :top))))
+      :else (expr! s :top)))))
 
 (defn- quals!
   "Comprehension qualifiers, | groups"
@@ -960,12 +969,14 @@
       :else (throw (ex-info (str "not an expression: " (pr-str v)) {})))))
 
 (defn expr! [x pos]
+  ;; under the red zone (queue 859): on every cycle through expr*!
+  (stk/ensure-sufficient-stack
   (let [v (lv x)]
     (if (or (sx/exp-needs-parens? (exts) pos v)
             ;; a negative literal after a negation
             (and (= pos :neg) (number? v) (neg? v)))
       (do (goto! (or (paren-line v) (line-of x))) (t! "(") (at! x) (expr*! x :top) (t! ")"))
-      (do (at! x) (expr*! x pos)))))
+      (do (at! x) (expr*! x pos))))))
 
 ;;; Patterns
 
@@ -1019,10 +1030,12 @@
       :else (throw (ex-info (str "not a pattern: " (pr-str v)) {})))))
 
 (defn pat! [x pos]
+  ;; under the red zone (queue 859): on every cycle through pat*!
+  (stk/ensure-sufficient-stack
   (let [v (lv x)]
     (if (sx/pat-needs-parens? (exts) (if (= pos :op-last) :op pos) v)
       (do (goto! (or (paren-line v) (line-of x))) (t! "(") (at! x) (pat*! x :top) (t! ")"))
-      (do (at! x) (pat*! x pos)))))
+      (do (at! x) (pat*! x pos))))))
 
 ;;; Declarations
 
@@ -1190,13 +1203,15 @@
   (t! "#-}"))
 
 (defn- bf! [b]
+  ;; under the red zone (queue 859): parentheses in parentheses
+  (stk/ensure-sufficient-stack
   (at! b)
   (let [v (lv b)]
     (cond
       (and (seq? v) (= :or (first v))) (doseq [[i x] (map-indexed vector (rest v))] (when (pos? i) (t! "|")) (bf! x))
       (and (seq? v) (= :and (first v))) (comma-sep (rest v) bf!)
       (and (seq? v) (= :paren (first v))) (do (t! "(") (bf! (second v)) (t! ")"))
-      :else (name! b))))
+      :else (name! b)))))
 
 (defn- fam-eqn! [e]
   (at! e)
@@ -1320,6 +1335,8 @@
 (defn decl!
   "A declaration: top? with hs/ heads; ctx :top, :body"
   [d top? ctx]
+  ;; under the red zone (queue 859): a where's declarations' where, no expression between
+  (stk/ensure-sufficient-stack
   (at! d)
   (let [v (lv d)
         h0 (lv (first v))
@@ -1446,7 +1463,7 @@
                      (t! "#-}"))
       (= h 'splice) (do (t! "$") (glue!) (expr! (first args) :atom))
       (= h 'naked-splice) (expr! (first args) :top)
-      :else (throw (ex-info (str "not a declaration: " (pr-str v)) {})))))
+      :else (throw (ex-info (str "not a declaration: " (pr-str v)) {}))))))
 
 (defn decls-block!
   "Declarations in braces, ; between them (not after the last: an empty case ends a block
@@ -1657,7 +1674,8 @@
                   (when-let [p (:hs/pos m)] (vswap! toks into (:toks p)))
                   (when-let [p (:hs/punct m)] (vswap! punct into p))
                   (when-let [t (:hs/text m)] (vswap! texts merge t))))
-              (when (or (seq? x) (vector? x)) (doseq [c x] (walk c))))]
+              ;; under the red zone (queue 859)
+              (when (or (seq? x) (vector? x)) (stk/ensure-sufficient-stack (doseq [c x] (walk c)))))]
       (doseq [f forms] (walk f)))
     (let [mod (first (filter #(= 'hs/module (lv (first (lv %)))) forms))
           mm (meta mod)]

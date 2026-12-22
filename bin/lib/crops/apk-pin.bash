@@ -21,6 +21,13 @@
 #                            the missing apks downloaded into the store (the main checkout only: a worktree and the clean run's
 #                            clone never download) from ARBACE_APK_MIRRORS, each by its SHA-256 (another file is never
 #                            taken), then apk_pin_take
+#   apk_pin_host_version FILE
+#                            the version (23.1.5-r0) of the installed apk whose files hold FILE (an absolute path, its links
+#                            resolved), from apk's database (ARBACE_APK_DB, default /lib/apk/db/installed: its F: directory and R:
+#                            file lines), read and never run; nothing when no apk holds it (queue 764, after 759's and 762's)
+#   apk_pin_host_at FILE VER status 0 when that apk's version, its release (-rN) aside, is VER or VER.N: the pin libraries' host
+#                            fallback, the oracle tier's alone (CLAUDE.md: no host toolchain at check time), knows a host tool's
+#                            version by its apk, never by running it
 # Mirrors (ARBACE_APK_MIRRORS, Alpine edge bases; a file is BASE/REPO/ARCH/FILE): dl-cdn first, then mirror.latigo.net, which
 # keeps the files dl-cdn's edge drops (report 635: dl-cdn had dropped chez-scheme-10.3.0-r2, latigo still served it).
 
@@ -81,4 +88,14 @@ apk_pin_fetch() {
     [ -n "$ok" ] || { echo "$name pin: ${rel##*/} at $sha on none of the mirrors (ARBACE_APK_MIRRORS): another file is never taken" >&2; return 1; }
   done < <(apk_pin_lines "$pin")
   apk_pin_take "$pin" "$h" "$name" "$how"
+}
+
+apk_pin_host_version() {
+  local f; f=$(readlink -f "$1" 2>"$TMPDIR/apk-pin.err") || return 0
+  awk -v t="${f#/}" '/^V:/ { v = substr($0, 3) } /^F:/ { d = substr($0, 3) } /^R:/ && d "/" substr($0, 3) == t { print v; exit } /^$/ { d = "" }' \
+    "${ARBACE_APK_DB:-/lib/apk/db/installed}" 2>"$TMPDIR/apk-pin.err"
+}
+apk_pin_host_at() {
+  local v; v=$(apk_pin_host_version "$1"); v=${v%-r[0-9]*}
+  [ -n "$v" ] && { [ "$v" = "$2" ] || [ "${v#"$2".}" != "$v" ]; }
 }

@@ -1,0 +1,64 @@
+#!/bin/bash
+# The core's evaluator over pyi's machine (doc/core/SPEC.md §26.9; CR11-4 (a)) built into one driver with pyi's runtime: the
+# runtime's packages (go/arbace/py, libm, expat, pyexpat) printed by repr/go as bin/pyi's runtime print prints them (unchanged:
+# the evaluator needs no surface of pyi's beyond what its AOT already exports), the Go forms of go/arbace/corepy printed beside
+# them, a main package of three lines calling corepy.Main, built by TamaGo's go (CGO_ENABLED=0) into .tmp/core-python/pycore:
+# `pycore IR FILE [ARGS...]` runs FILE's module from its IR text as a program compiled by pyi's AOT runs it (py.AotMain), every
+# code object on pyi's loop unless CORE_PYTHON_UNITS names its unit (go/arbace/corepy/twin.ae). The C libraries' modules (_bz2,
+# _lzma, _zstd, _sqlite3, _ctypes, _ssl) are not linked (CR11-P13): both sides of every run lack them alike.
+# Keyed: .tmp/core-python/rt.key the printed runtime's (its forms and repr/go), .tmp/core-python/key the whole build's;
+# --ensure keeps a build whose key is the checkout's. GOCACHE .tmp/core-python/gocache (the worktree's own).
+# Usage: bin/lib/core/python-build [--ensure]
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+out=$root/.tmp/core-python
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+go=$goroot/bin/go
+mkdir -p "$out"; exec 9>"$out/build.lock"; flock 9
+digest() {
+  (cd "$root" && {
+     find "$@" -type f 2>"$TMPDIR/python-key.err" | LC_ALL=C sort | xargs -d '\n' sha256sum
+     printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/python-key.err")"; } | sha256sum | cut -c1-64)
+}
+rt_inputs=(go/arbace/py.ae go/arbace/py go/arbace/libm.ae go/arbace/libm go/arbace/expat.ae go/arbace/expat go/arbace/pyexpat.ae
+           go/arbace/pyexpat go/arbace/pytls.ae go/arbace/pytls bin/repr-go bin/lib/repr-go-host.bash arbace/repr/go.ae arbace/repr/go)
+# (queue 795c; doc/core/SPEC.md §31.7) and repr/go's printer as it runs: its loaded closure on its executable and that executable's
+# bytes (bin/lib/core/ns-closure), not only the listed sources
+. "$root/bin/lib/host.bash"; . "$root/bin/lib/core/ns-closure"
+pexe=${REPR_GO_EXE:-$(arbace_host_exe)}
+pkey=$(ns_closure_key "$pexe" "$root" arbace.repr.go.print)
+key() { { digest "${rt_inputs[@]}" go/arbace/corepy.ae go/arbace/corepy bin/lib/core/python-build bin/lib/core/ns-closure; echo "printer $pkey"; } | sha256sum | cut -c1-64; }
+if [ "${1:-}" = --ensure ]; then
+  if [ -x "$out/pycore" ] && [ "$(cat "$out/key" 2>"$TMPDIR/python-key.err")" = "$(key)" ]; then
+    echo "kept $out/pycore (its key the checkout's)" >&2; exit 0
+  fi
+elif [ -n "${1:-}" ]; then echo "usage: bin/lib/core/python-build [--ensure]" >&2; exit 2
+fi
+k=$(key); rk=$( { digest "${rt_inputs[@]}"; echo "printer $pkey"; } | sha256sum | cut -c1-64)
+rm -f "$out/key"
+mod=$out/mod
+mkdir -p "$mod"
+printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
+: > "$out/print.log"
+if [ "$(cat "$out/rt.key" 2>"$TMPDIR/python-key.err")" != "$rk" ]; then
+  rm -f "$out/rt.key"
+  # the runtime's packages and the vendored crypto/tls _ssl imports (bin/pyi's pytls_pkgs)
+  rm -rf "${mod:?}/pytls"
+  for p in py libm expat pyexpat pytls $(cd "$root/go/arbace" && find pytls -name '*.ae' | while read -r f; do [ -d "${f%.ae}" ] && echo "${f%.ae}"; done | LC_ALL=C sort); do
+    rm -rf "${mod:?}/$p"; mkdir -p "$mod/$p"
+    ARBACE_PATH="$root" "$root/bin/repr-go" print "$root/go/arbace/$p.ae" "$mod/$p" >> "$out/print.log" 2>&1 \
+      || { cat "$out/print.log" >&2; exit 1; }
+    rm -f "$mod/$p"/*_test.go
+  done
+  printf '%s\n' "$rk" > "$out/rt.key"
+fi
+rm -rf "$mod/corepy" "$mod/cmd"; mkdir -p "$mod/corepy" "$mod/cmd/pycore"
+ARBACE_PATH="$root" "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/corepy.ae" "$mod/corepy" >> "$out/print.log" 2>&1 \
+  || { cat "$out/print.log" >&2; exit 1; }
+printf 'package main\n\nimport (\n\t"arbace/corepy"\n\t_ "arbace/pyexpat"\n)\n\nfunc main() { corepy.Main() }\n' > "$mod/cmd/pycore/main.go"
+(cd "$mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 GOENV=off \
+   GOCACHE="${CORE_PYTHON_GOCACHE:-$out/gocache}" GOMAXPROCS=${GOMAXPROCS:-2} &&
+   "$go" build -p 2 -trimpath -o "$out/pycore" ./cmd/pycore)
+printf '%s\n' "$k" > "$out/key"
+echo "built $out/pycore" >&2

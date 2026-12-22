@@ -1,0 +1,81 @@
+# CR11's Haskell driver (queue task 715; doc/core/SPEC.md §27), sourced by bin/core-kernel (its $root, $work) for
+# `bin/core-kernel haskell [--libs | --progs] [--own] [--step N] [--from K] [--only LIST] [--record]`.
+#
+# The inputs are STG forms (CR11-2 (a): GHC's final STG, doc/haskell/STG-SPEC.md, what hsi's compiler and loader take), one
+# module a unit, from two pinned packs (bin/oracle-records unpack, the store's members checked by their manifests):
+#   the libraries: haskell-stg-libs-O0-ghc-9.14.1 (ghc-internal, base, ghc-prim, ghc-bignum at -O0: the reference the native
+#     front end's lib-stg is judged against, test/haskell/lib-stg-own-results.edn), every module;
+#   the programs: haskell-stg-progs (the run corpora's programs, each a directory of modules); --own keeps the programs
+#     test/haskell/check-hsi-own.edn runs on the own libraries (:libs :own), the `--libs own` set.
+# Every module is judged in one process (arbace.kernel.haskell judge: STG's printer gives the module's bytes, lowered, printed,
+# read back, checked, lifted to the module's forms and bytes, the unit its lift's lowering). Rows in $work/haskell/rows.tsv (ID
+# RESULT CLASS MS DETAIL), the census beside them. --step N: every Nth module of each list from the Kth (--from, 0-based);
+# --only LIST: the ids of LIST (lib/PKG/MODULE or prog/CORPUS/.../MODULE). --record (both lists whole, no --own) writes
+# test/core/kernel/haskell-results.edn; without it a run is judged against the record when it exists (no recorded pass may
+# fail). The judge: GOMEMLIMIT 2GiB unless set.
+
+run_haskell() {
+  local which=both step=1 from=0 own= only= record= libs progs pins d rc
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --libs) which=libs; shift ;;
+      --progs) which=progs; shift ;;
+      --own) own=1; shift ;;
+      --step) step=$2; shift 2 ;;
+      --from) from=$2; shift 2 ;;
+      --only) only=$2; shift 2 ;;
+      --record) record=1; shift ;;
+      *) echo "core-kernel haskell: [--libs | --progs] [--own] [--step N] [--from K] [--only LIST] [--record]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && { [ "$which" != both ] || [ "$step" != 1 ] || [ -n "$own" ] || [ -n "$only" ]; } &&
+    { echo "core-kernel haskell: --record records both lists whole" >&2; return 2; }
+  pins=$("$root/bin/oracle-records" unpack "$root/test/haskell/records/haskell-stg-libs-O0-ghc-9.14.1.sha256" \
+           "$root/test/haskell/records/haskell-stg-progs.sha256") || { echo "core-kernel haskell: the STG packs (bin/oracle-records fetch haskell-stg-progs haskell-stg-libs-O0-ghc-9.14.1)" >&2; return 1; }
+  libs=$(echo "$pins" | sed -n 1p)/haskell-stg-libs-O0-ghc-9.14.1
+  progs=$(echo "$pins" | sed -n 2p)/haskell-stg-progs
+  [ -d "$libs" ] && [ -d "$progs" ] || { echo "core-kernel haskell: no $libs or $progs" >&2; return 1; }
+  d=$work/haskell; rm -rf "${d:?}"; mkdir -p "$d"; : > "$d/all.tsv"
+  if [ "$which" != progs ]; then
+    (cd "$libs" && find . -name '*.stg.ae' | LC_ALL=C sort) | sed 's|^\./||' |
+      awk -v p="$libs" '{ id = $0; sub(/\.stg\.ae$/, "", id); printf "lib/%s\t%s/%s\n", id, p, $0 }' |
+      awk -v s="$step" -v f="$from" '(NR - 1 - f) % s == 0 && NR - 1 >= f' >> "$d/all.tsv"
+  fi
+  if [ "$which" != libs ]; then
+    if [ -n "$own" ]; then
+      grep ':libs :own' "$root/test/haskell/check-hsi-own.edn" | sed 's/^{:id "\([^"]*\)".*/\1/' | LC_ALL=C sort -u > "$d/own.txt"
+    fi
+    (cd "$progs" && find . -name '*.stg.ae' | LC_ALL=C sort) | sed 's|^\./||' |
+      awk -v p="$progs" -v ownf="${own:+$d/own.txt}" '
+        BEGIN { if (ownf != "") while ((getline l < ownf) > 0) keep[l] = 1 }
+        { prog = $0; sub(/\/stg\/[^\/]*$/, "", prog); if (ownf != "" && !(prog in keep)) next
+          id = $0; sub(/\.stg\.ae$/, "", id); sub(/\/stg\//, "/", id); printf "prog/%s\t%s/%s\n", id, p, $0 }' |
+      awk -v s="$step" -v f="$from" '(NR - 1 - f) % s == 0 && NR - 1 >= f' >> "$d/all.tsv"
+  fi
+  if [ -n "$only" ]; then
+    awk -F'\t' 'NR == FNR { k[$1] = 1; next } $1 in k' "$only" "$d/all.tsv" > "$d/list.tsv"
+  else
+    cp "$d/all.tsv" "$d/list.tsv"
+  fi
+  echo "core.haskell: $(wc -l < "$d/list.tsv") modules ($(grep -c '^lib/' "$d/list.tsv") of the libraries, $(grep -c '^prog/' "$d/list.tsv") of the programs)"
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.haskell judge "$root" "$d/rows.tsv" "$d/list.tsv") 2> "$d/stderr.log"
+  rc=$?
+  local rec=$root/test/core/kernel/haskell-results.edn
+  grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$d/stderr.log" >&2
+  [ -s "$d/rows.tsv" ] || return 1
+  awk -F'\t' '{ split($1, a, "/"); n[a[1]]++; v[a[1] "\t" $2]++ } END { for (k in v) { split(k, b, "\t"); printf "   %s: %s %d of %d\n", b[1], b[2], v[k], n[b[1]] } }' "$d/rows.tsv" | sort
+  if [ -n "$record" ]; then
+    { echo ';; CR11'"'"'s Haskell round trip (doc/core/SPEC.md §27; bin/core-kernel haskell --record): every module of the packs'
+      echo ';; haskell-stg-libs-O0-ghc-9.14.1 and haskell-stg-progs, its STG forms lowered into a unit, printed, read back, checked'
+      echo ';; and lifted back to the module'"'"'s bytes; every refusal counted by its class. Generated: :pass the units equal, :refused'
+      echo ';; CLASS -> count, :failing ids.'
+      awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
+        END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
+              for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$d/rows.tsv"
+    } > "$rec"
+    echo "core.kernel haskell: recorded test/core/kernel/haskell-results.edn"
+  elif [ -f "$rec" ]; then
+    awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$d/rows.tsv" || rc=1
+  fi
+  return $rc
+}

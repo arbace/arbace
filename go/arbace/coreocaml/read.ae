@@ -1,0 +1,128 @@
+;; coreocaml: a unit's text as operations and regions (doc/core/SPEC.md §1-§4), read by oi's reader of forms (oi.ReadForms: lists,
+;; vectors, maps by their keywords, symbols, strings, integers, true, false and nil).
+(in-ns 'go.arbace.coreocaml) (go/file "read.go" :imports [
+    [fmt "fmt"]
+    [oi "arbace/oi"]])
+
+(go/type op "op is an operation of a unit: its result (\"\" when it has none), name, operands, regions, attributes and event; the\nloader's marks beside them.\n" (struct
+    ^string res
+    ^string name
+    ^{:tag (slice string)} args
+    ^{:tag (slice (* region))} regions
+    ^{:tag oi/SMap} attrs
+    ^any info ; its :loc's event information, nil without one
+    ^bool raise ; its event is a raise's (the event at a RAISE: its value is a dc.abort's operand)
+    ^bool dropLoc ; its event stands for the raise alone (an operand that is no call)
+    ^{:tag (* oi/BtSlot)} slot))
+
+(go/type region "region is a region's block: its arguments and operations.\n" (struct
+    ^{:tag (slice string)} args
+    ^{:tag (slice (* op))} ops))
+
+(go/type refusal "refusal is a unit the evaluator does not take: its class, the operation it stopped at (\"-\" none) and why (the unit\nis then oi's, logged and counted: queue 794).\n" (struct ^string class ^string op ^string why))
+
+(go/method Error ^string [^{:tag (* refusal)} r] (+ (.-class r) " " (.-op r) ": " (.-why r)))
+
+(go/var
+  [^{:tag (slice string) :doc "loading is the operations being loaded, the innermost last: a refusal's operation is the last (the load runs\nin one goroutine, oi's link)\n"} loading])
+
+(go/func refuse "refuse stops the load with a refusal of class, at the operation being loaded.\n" [^string class ^string f & ^{:tag (slice any)} a]
+  (let [o "-"]
+    (when (> (len loading) 0)
+      (set! o (aget loading (- (len loading) 1))))
+    (panic (addr (lit refusal class o (fmt/Sprintf f (spread a)))))))
+
+(go/func refuseAt "refuseAt stops the load with a refusal of class at the operation op, named by its caller (one judged after its
+load returned, or before it starts: the stack of operations being loaded no longer, or not yet, holds it; queue 794c).
+" [^string class ^string op ^string f & ^{:tag (slice any)} a]
+  (panic (addr (lit refusal class op (fmt/Sprintf f (spread a))))))
+
+(go/func names ^{:tag (slice string)} [^any x]
+  (let [(values v ok) (assert oi/SVec x)]
+    (when (not ok)
+      (refuse "read" "not a vector of values: %v" x))
+    (let [out (make (slice string) (len v))]
+      (range [i e v]
+        (let [(values s ok) (assert oi/Sym e)]
+          (when (not ok)
+            (refuse "read" "not a value: %v" e))
+          (aset out i (conv string s))))
+      out)))
+
+(go/func parseOp "parseOp reads (op [RESULT] NAME [OPERANDS] :regions [...] :attrs {...} :loc [:event INFO] :id N).\n" ^{:tag (* op)} [^any x]
+  (let [(values l ok) (assert oi/SList x)]
+    (when (or (not ok) (< (len l) 4) (!= (aget l 0) (conv any (conv oi/Sym "op"))))
+      (refuse "read" "not an operation: %v" x))
+    (let [o (addr (lit op :attrs (lit oi/SMap)))
+          rs (names (aget l 1))]
+      (when (> (len rs) 1)
+        (refuse "read" "an operation of %d results" (len rs)))
+      (when (== (len rs) 1)
+        (set! (.-res o) (aget rs 0)))
+      (let [(values nm ^:assign ok) (assert oi/Sym (aget l 2))]
+        (when (not ok)
+          (refuse "read" "an operation's name: %v" (aget l 2)))
+        (set! (.-name o) (conv string nm))
+        (set! (.-args o) (names (aget l 3)))
+        (for [i 4] (< (+ i 1) (len l)) (set! i + 2)
+          (let [(values k _) (assert oi/Kw (aget l i))]
+            (switch k
+              (case ["regions"]
+                (let [(values rs ok) (assert oi/SVec (aget l (+ i 1)))]
+                  (when (not ok)
+                    (refuse "read" "%s: regions not a vector" (.-name o)))
+                  (range [_ r rs]
+                    (set! (.-regions o) (append (.-regions o) (parseRegion r))))))
+              (case ["attrs"]
+                (when [(set! (values (.-attrs o) ok) (assert oi/SMap (aget l (+ i 1))))] (not ok)
+                  (refuse "read" "%s: attrs not a map" (.-name o))))
+              (case ["loc"]
+                (when [(values v ok) (assert oi/SVec (aget l (+ i 1)))] (and ok (>= (len v) 2) (== (aget v 0) (conv any (conv oi/Kw "event"))))
+                  (when [(values info ok) (assert oi/SVec (aget v 1))] (and ok (>= (len info) 8))
+                    (set! (.-info o) info)))))))
+        o))))
+
+(go/func parseRegion "parseRegion reads (region (block nil [[%a T] ...] :id N OP...)).\n" ^{:tag (* region)} [^any x]
+  (let [(values l ok) (assert oi/SList x)]
+    (when (or (not ok) (!= (len l) 2) (!= (aget l 0) (conv any (conv oi/Sym "region"))))
+      (refuse "read" "not a region: %v" x))
+    (let [(values b ^:assign ok) (assert oi/SList (aget l 1))]
+      (when (or (not ok) (< (len b) 3) (!= (aget b 0) (conv any (conv oi/Sym "block"))))
+        (refuse "read" "not a block: %v" (aget l 1)))
+      (let [g (addr (lit region))
+            (values as ^:assign ok) (assert oi/SVec (aget b 2))]
+        (when (not ok)
+          (refuse "read" "a block's arguments"))
+        (range [_ a as]
+          (let [(values p ok) (assert oi/SVec a)]
+            (when (or (not ok) (!= (len p) 2))
+              (refuse "read" "a block's argument: %v" a))
+            (let [(values s _) (assert oi/Sym (aget p 0))]
+              (set! (.-args g) (append (.-args g) (conv string s))))))
+        (for [i 3] (< i (len b)) (inc! i)
+          (when [(values _ ok) (assert oi/Kw (aget b i))] ok
+            (inc! i)
+            (continue))
+          (set! (.-ops g) (append (.-ops g) (parseOp (aget b i)))))
+        g))))
+
+;; the attributes
+
+(go/func attrInt [^{:tag (* op)} o ^string k] :results [int bool]
+  (let [(values v ok) (assert int (aget (.-attrs o) k))]
+    (return v ok)))
+
+(go/func attrKw ^string [^{:tag (* op)} o ^string k]
+  (let [(values v _) (assert oi/Kw (aget (.-attrs o) k))]
+    (conv string v)))
+
+(go/func attrStr ^string [^{:tag (* op)} o ^string k]
+  (let [(values v _) (assert string (aget (.-attrs o) k))]
+    v))
+
+(go/func has ^bool [^{:tag (* op)} o ^string k]
+  (let [(values _ ok) (aget (.-attrs o) k)]
+    ok))
+
+(go/func isTrue ^bool [^{:tag (* op)} o ^string k]
+  (== (aget (.-attrs o) k) (conv any true)))

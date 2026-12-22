@@ -1,0 +1,93 @@
+;; queue 872 (doc/cpp/SPEC.md §3.4): a declaration kept as its text is printed whole and once, wherever it stands. Each program of
+;; test/cpp/selftest/forms-kept/*.cpp is read once for each of its declarations with that one alone kept (arbace.repr.cpp.convert/*keep-text*),
+;; and the print's tokens must be the source's: no specifier, attribute, label or ; lost or doubled, nothing that does not print. A
+;; And its neighbours: each kind of declaration kept, with each kind after it, and each kind of statement kept (by a directive inside it) with
+;; each kind after it, the tokens again the source's: a text that ran on into the next one would print that twice. A
+;; parameter, a catch clause's declaration and a lambda's parameter have no text of their own: what they stand in is kept.
+(ns cpp-selftest-kept-text (:require [arbace.repr.cpp :as rc] [arbace.repr.cpp.convert :as cv] [arbace.repr.cpp.types :as ty] [arbace.string :as str]))
+
+(defn toks [s]
+  (let [ts (mapv second (ty/tokens s))]
+    (vec (map-indexed (fn [i t] (if (and (= t "class") (pos? i) (#{"<" ","} (ts (dec i)))) "typename" t)) ts))))
+
+(defn differs [a b]
+  (let [i (loop [i 0] (if (and (< i (count a)) (< i (count b)) (= (a i) (b i))) (recur (inc i)) i))]
+    (when-not (= i (count a) (count b))
+      (let [at (fn [v] (str/join " " (subvec v (max 0 (- i 6)) (min (count v) (+ i 10)))))] (str "source: " (at a) " | print: " (at b))))))
+
+(def bad (atom 0))
+(defn check [ok nm msg] (when-not ok (swap! bad inc) (println "BAD " nm msg)))
+
+(doseq [f (sort *command-line-args*)]
+  (let [src (slurp f) nm (.getName (java.io.File. ^String f)) std (or (second (re-find #"(?m)^// std: (\S+)" src)) "gnu++20")
+        want (toks src)
+        ;; the print with the declarations `keep?` says kept, and how many the rule reads
+        run (fn [keep?]
+              (let [seen (java.util.IdentityHashMap.) kept (atom [])
+                    p (binding [cv/*keep-text* (fn [n] (when-not (.containsKey seen n) (.put seen n (.size seen)))
+                                                 (let [k (keep? (.get seen n))] (when k (swap! kept conj (str (:kind n) " " (:name n)))) k))]
+                        (let [r (rc/read-cpp-native f nm std [])] (if (:refused r) (str "refused " (:message r)) (rc/print-cpp (:file-form r) (:forms r)))))]
+                [p (.size seen) (distinct @kept)]))
+        [p0 n] (run (constantly false))
+        d0 (differs want (toks p0))]
+    (check (nil? d0) nm (str "with none kept: " d0))
+    (doseq [i (range n)]
+      (let [[p _ kept] (try (run #(= i %)) (catch Throwable x [nil 0 [(str "crash " x)]]))
+            d (if p (differs want (toks p)) "no print")]
+        (check (nil? d) nm (str (str/join ", " kept) " kept: " d))))
+    (check (pos? (long n)) nm "no declaration read")
+    (println (if (zero? (long @bad)) "ok  " "BAD ") nm n "declarations, each kept alone")))
+;; neighbours: each of `as`, kept (its name kA), before each of `bs`, each pair in a scope of its own
+(defn- pairs-text
+  "A file of pairs read (with the declarations named kA kept) and printed: [difference texts kept]."
+  [src nm keep?]
+  (let [f (java.io.File/createTempFile "pairs" ".cpp") kept (atom #{})]
+    (try
+      (spit f src)
+      (let [r (binding [cv/*keep-text* (fn [n] (when (and keep? (or (= "kA" (:name n)) (and (= "FriendDecl" (:kind n)) (= "kA" (:name (first (:inner n)))))))
+                                                 (swap! kept conj (get-in n [:range :begin :offset])) true))]
+                (rc/read-cpp-native (str f) nm "gnu++20" []))
+            p (when-not (:refused r) (rc/print-cpp (:file-form r) (:forms r)))]
+        [(cond (:refused r) (str "refused " (:message r)) (pos? (long (:declines (:native r)))) (str "declines " (:reasons (:native r))) :else (differs (toks src) (toks p))) (:texts r) (if keep? (max (count @kept) (long (reduce + 0 (vals (:texts r))))) 0)])
+      (finally (.delete f)))))
+
+(defn pairs [nm wrap as bs keep?]
+  (let [ps (for [a as b bs] (str a "\n" b)) n (count ps)
+        [d texts kept] (pairs-text (str/join "\n" (map-indexed wrap ps)) nm keep?)
+        ok (and (nil? d) (or (not keep?) (>= (long kept) n)))]
+    (println (if ok "ok  " "BAD ") nm n "pairs," kept "kept," (reduce + 0 (vals texts)) "texts")
+    (when-not ok
+      (swap! bad inc)
+      ;; which: each alone
+      (doseq [[i s] (take 12 (filter second (map-indexed (fn [i p] [i (let [[d _ k] (pairs-text (wrap i p) nm keep?)] (cond d (str (pr-str p) " " d) (and keep? (zero? (long k))) (str (pr-str p) " not kept")))]) ps)))]
+        (println "     " i s)))))
+
+(def types ["struct kA { int a; };" "struct kA { int a; } __attribute__((packed));" "enum kA { zz };" "typedef int kA;" "using kA = int;" "struct kA;"])
+(def after ["int b;" "void b();" "__declspec(dllimport) void b();" "__attribute__((cold)) void b();" "[[noreturn]] void b();" "alignas(8) int b;" "struct b { };"
+            "enum b { yy };" "static_assert(true);" "using b = int;" "typedef int b;" "template <typename T> void b();" "template <typename T> struct b { };"])
+(pairs "pairs in a namespace" (fn [i s] (str "namespace n" i "\n{\n" s "\n}"))
+       (into types ["void kA() { for (;;) ; }" "__attribute__((noreturn)) void kA() { for (;;) ; }" "template <typename T> void kA() { }" "int kA = 1;" "int kA;" "int kA{1};"
+                    "int kA[] = {1, 2};" "int kA() asm(\"x\");" "void kA() __attribute__((cold));" "template <typename T> struct kA { };" "auto kA = []() { return 1; };"
+                    "extern \"C\" void kA() { }" "void kA() try { } catch (...) { }" "void kA() = delete;"])
+       (into after ["void b() { }" "asm(\"nop\");" "__asm(\"nop\");" "extern \"C\" int b;" "extern \"C\" { int b; }" "namespace b { }" "[[gnu::cold]] void b() { }" ";"
+                    "__attribute__((cold)) void b() { }" "auto b = 1;" "#pragma pack(1)"])
+       true)
+(pairs "pairs in a class" (fn [i s] (str "struct W" i "\n{\n" (str/replace s "W" (str "W" i)) "\n};"))
+       (into types ["void kA() { }" "__attribute__((noreturn)) void kA() { for (;;) ; }" "int kA = 1;" "int kA;" "int kA{1};" "int kA : 3;" "static int kA;" "virtual void kA() = 0;"
+                    "template <typename T> void kA() { }" "void kA() const { }" "int kA() const = delete;" "friend void kA() { }"])
+       (into after ["W();" "~W();" "operator int();" "void b() { }" "friend void b();" "public: int b;" "union { int u; };" "static int b;" "__attribute__((cold)) void b() { }"])
+       true)
+(let [in (fn [a b] (str a "\n#define Q 1\n" b))
+      wrap (fn [i s] (str "void f" i "(int x)\n{\n" s "\n}"))
+      bs ["int b;" "x = 2;" "asm(\"nop\");" "__asm(\"nop\");" "__attribute__((unused)) int b;" "[[maybe_unused]] int b;" "{ }" ";" "return;" "if (x) { }" "struct b { };" "static int b;" "[[likely]] x = 3;"]]
+  (pairs "pairs in a block, a statement" wrap
+         [(in "for (;;)" "{ }") (in "if (x)" "{ }") (in "if (x) { } else" "{ }") (in "while (x)" "{ }") (in "do" "{ } while (x);") (in "switch (x)" "{ }") (in "try" "{ } catch (...) { }")
+          (in "x = 1 +" "1;") (in "return" ";") (in "for (int i : {1, 2})" "{ }") (in "L:" "{ }") (in "if (x)" "x = 1;") (in "int c =" "1;") (in "struct c" "{ };")]
+         bs false)
+  (pairs "pairs in a block, a declaration" wrap (into types ["int kA = 1;" "int kA;" "int kA{1};" "auto kA = []() { return 1; };" "void kA();" "extern int kA;"]) bs true))
+;; the judge itself
+(check (some? (differs (toks "for (int i;;)") (toks "for (int i;;;)"))) "control" "a second ; is not seen")
+(check (some? (differs (toks "[[a]] int i;") (toks "int i;"))) "control" "a lost attribute is not seen")
+(println "kept-text:" (count *command-line-args*) "programs," @bad "failing")
+(shutdown-agents)
+(System/exit (if (zero? (long @bad)) 0 1))

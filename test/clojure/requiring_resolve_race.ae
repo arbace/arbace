@@ -1,0 +1,51 @@
+;; requiring-resolve on two threads while one loads the namespace (CLJ-2735; core-fix-1216's 3c31c879a, flat-compile's two workers:
+;; "Attempting to call unbound fn: #'arbace.c.cf2g/read-nodes"). Run by test/clojure/requiring-resolve-race.bash.
+(ns clojure.requiring-resolve-race
+  "Each round: thread A requiring-resolves a var of clojure.requiring-resolve-race-fixture, whose load pauses with later interned
+  and unbound; while it pauses, thread B requiring-resolves the same var and calls it at once. B must get the var only once the load
+  has ended: later (the var itself unbound) and early (bound, calling later). Deterministic: the load is released after B returns,
+  or after a wait B cannot return in when it waits for the load.")
+
+(def hooks "The round's promises, read by the fixture's load: {:started p :release p}." (atom nil))
+
+(def ^:private fixture 'clojure.requiring-resolve-race-fixture)
+
+(defn- unload! []
+  (remove-ns fixture)
+  (dosync (commute @#'arbace.core/*loaded-libs* disj fixture)))
+
+(defn- resolve-and-call [sym]
+  (let [v (requiring-resolve sym)]
+    (try [(bound? v) (v)]
+         (catch Throwable e [(bound? v) (str (.getName (class e)) ": " (.getMessage e))]))))
+
+(defn round
+  "One round over sym: nil when it held, else what B saw."
+  [sym]
+  (unload!)
+  (let [started (promise) release (promise)]
+    (reset! hooks {:started started :release release})
+    (let [a (future (resolve-and-call sym))]
+      (if-not (deref started 10000 false)
+        (do (deliver release true) (str "the fixture's load never started: " (deref a 10000 :timeout)))
+        (let [b (future (resolve-and-call sym))]
+          (deref b 150 nil)
+          (deliver release true)
+          (let [ra (deref a 10000 :timeout) rb (deref b 10000 :timeout)]
+            (when-not (= [true :bound] ra rb)
+              (str "A " (pr-str ra) ", B " (pr-str rb)))))))))
+
+(defn -main
+  "N rounds (default 100) of each of later and early; exit status 1 when one did not hold."
+  [& [n]]
+  (let [n (if n (Long/parseLong n) 100)
+        syms '[clojure.requiring-resolve-race-fixture/later clojure.requiring-resolve-race-fixture/early]
+        bad (atom 0)]
+    (doseq [sym syms]
+      (let [fails (keep (fn [i] (when-let [d (round sym)] [i d])) (range n))
+            fails (vec fails)]
+        (doseq [[i d] (take 3 fails)] (println (str "  " sym " round " i ": " d)))
+        (swap! bad + (count fails))
+        (println (str "requiring-resolve race " (name sym) ": " n " rounds, " (- n (count fails)) " held, " (count fails) " not"))))
+    (shutdown-agents)
+    (System/exit (if (zero? @bad) 0 1))))

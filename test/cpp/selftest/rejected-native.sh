@@ -12,7 +12,7 @@ rej() {
   echo 1 > "$w/dump2/$n.status"; printf '%s:9:7: error: %s\n' "$n" "$3" > "$w/dump2/$n.err"
   for d in orig print; do echo 1 > "$w/diag/$d/$n.gxx.status"; done
   printf '%s:3:5: error: %s\n' "$n" "$4" > "$w/diag/orig/$n.gxx.log"; printf '%s:8:1: error: %s\n' "$n" "$5" > "$w/diag/print/$n.gxx.log"
-  echo "(forms)" > "$w/forms/$n.ae"; echo "(forms)" > "$w/forms2/$n.ae"
+  echo "(in-ns (quote cpp.t)) (cpp/file \"t.C\") (forms)" > "$w/forms/$n.ae"; echo "(in-ns (quote cpp.t)) (cpp/file \"t.C\") (forms)" > "$w/forms2/$n.ae"
   if [ "${6:-}" = unread ]; then printf '%s\trefused\t0\tx: y\n' "$n" >> "$w/read.tsv"
   else printf '%s\tok\t0\t{}\tsame\n' "$n" >> "$w/read.tsv"; printf '%s\tok\t0\t{}\t-\n' "$n" >> "$w/read2.tsv"; fi
   printf '%s\tc++23\t\tP\t\n' "$n" >> "$w/list.tsv"

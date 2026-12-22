@@ -18,7 +18,10 @@
 #   audit_reducer DIR, audit_reduce FIFO, audit_compare NAME STATUS
 #                        the audit's reducer and comparison; with audit_all set (bin/gate --clean, GT7)
 #                        every step's own run is traced (step's audit_step) and compared: an undeclared
-#                        read fails it (NAME.audit, NAME.audit-status) and its pass is not recorded; a
+#                        read fails it (NAME.audit, NAME.audit-status) and its pass is not recorded; with
+#                        GATE_AUDIT_FINDINGS=1 (the user, 2026-12-21, GG5's final run) undeclared reads alone are a
+#                        recorded finding, not a failure (audit_finding): the step's pass stands in the run and its
+#                        record (:audit-finding true beside the audit's line), never in the store; a
 #                        pass of the clean run (GATE_CLEAN_INNER) is marked :clean; GATE_CPU_LOG: each
 #                        limited program's CPU time in NAME.cpu.tsv (ARBACE_CPU_LOG, bin/lib/limit.bash)
 #
@@ -523,14 +526,16 @@ fail_source() {
 # (rotation_note's fail: a run of its slice that failed, its files into the subset), since the producer's own run,
 # which judges nothing (Java's levels' --save), passed
 judge_note() {
-  local n=$1 j=$logs/rotation/$1.judges re as p
+  local n=$1 j=$logs/rotation/$1.judges re as p ids
   [ -f "$j" ] && [ -f "$logs/$n.log" ] || return 0
   re=$(awk -F'\t' '$1 == "failed-re" {print $2}' "$j") as=$(awk -F'\t' '$1 == "failed-as" {print $2}' "$j"); as=${as:-\\1}
   [ -n "$re" ] || return 0
   local src; src=$(fail_source "$n")
   for p in $(awk -F'\t' '$1 == "producer" {print $2}' "$j"); do
     [ -f "$logs/rotation/$p.rot" ] || continue
-    sed -nE "s"$'\001'"$re"$'\001'"$as"$'\001''p' "$src" | grep -qFxf "$logs/rotation/$p.list" || continue
+    # the ids captured first (734: sed | grep -q under pipefail lost the match once sed wrote again after it)
+    ids=$(sed -nE "s"$'\001'"$re"$'\001'"$as"$'\001''p' "$src") || continue
+    [ -n "$ids" ] && grep -qFxf "$logs/rotation/$p.list" <<< "$ids" || continue
     rotation_note "$p" fail "$src" "$re" "$as"
     echo "   $n: failed ids of $p's list noted as its failure (judge_note)" >> "$logs/$n.log"
   done
@@ -582,7 +587,9 @@ report() {  # report NAME: a step's outcome, times, memory and summary lines
     case $(cat "$logs/$n.audit-status") in
       ok) au=", audit ok" ;;
       step-failed) au=", not audited (the step failed)" ;;
-      *) au=", AUDIT $(cat "$logs/$n.audit-status") ($logs/$n.audit)"; status=1 ;;
+      *) if [ "$st" = 0 ] && audit_finding "$(cat "$logs/$n.audit-status")" && [ ! -f "$logs/$n.reduce.stalled" ]; then
+           au=", AUDIT FINDING $(cat "$logs/$n.audit-status") ($logs/$n.audit): recorded, not a failure (GATE_AUDIT_FINDINGS=1)"
+         else au=", AUDIT $(cat "$logs/$n.audit-status") ($logs/$n.audit)"; status=1; fi ;;
     esac
   fi
   local ns=
@@ -1069,9 +1076,13 @@ worktrees_list() {
 # gate_cache_cap: the table's cheap rules before a step, at most every GATE_CACHE_CAP_EVERY seconds (300) and by one step at a
 # time (flock -n: a concurrent step skips it): Go's build cache held to its size between the night's builds, not a 90-minute wipe
 gate_cache_cap() {
-  local st=$logs/cache-cap.at now
+  local st=$logs/cache-cap.at now last
   now=$(date +%s)
-  [ $(( now - $(cat "$st" 2>"$logs/count.err" || echo 0) )) -ge "${GATE_CACHE_CAP_EVERY:-300}" ] || return 0
+  # an empty or non-numeric cache-cap.at (a concurrent writer's echo > truncates before it writes, GG5's fourth run) reads as 0:
+  # the step goes on to flock -n, which a writer holding the lock refuses
+  last=$(cat "$st" 2>"$logs/count.err" || echo 0)
+  case $last in ''|*[!0-9]*) last=0 ;; esac
+  [ $(( now - last )) -ge "${GATE_CACHE_CAP_EVERY:-300}" ] || return 0
   { flock -n 9 || return 0; echo "$now" > "$st"; caches_prune "" cheap >> "$logs/cache-cap.log" 2>&1; } 9>>"$logs/cache-cap.lock"
 }
 
@@ -1137,6 +1148,13 @@ audit_reducer() {
 audit_reduce() {  # audit_reduce FIFO
   if [ ${#red[@]} -gt 0 ]; then "${red[@]}" ${GATE_AUDIT_SIGNALS:+-signals "$1.signals"} "$1"
   else awk -v root="$root" -v dbg="${GATE_AUDIT_SIGNALS:+$1.signals}" -f "$root/test/gate/audit.awk" "$1"; fi
+}
+# audit_finding AUDIT-STATUS: with GATE_AUDIT_FINDINGS=1 (the user, 2026-12-21: undeclared reads a recorded finding, not a
+# failure, in GG5's final run), true when the audit's status names undeclared reads alone (in the checkout or outside it): a
+# checked-in file written, a :never-loads namespace loaded, a stalled reducer or the audit's own error stay failures
+audit_finding() {
+  [ "${GATE_AUDIT_FINDINGS:-}" = 1 ] || return 1
+  [[ $1 =~ ^[0-9]+\ undeclared(,\ [0-9]+\ outside\ trees\ undeclared)?$ ]]
 }
 # audit_compare NAME STATUS (GT7: a step run under the audit, audit_all): its reads against its declared
 # inputs (gate.audit, the plan's files.sha256 in $logs); NAME.audit the report, NAME.audit-status ok,

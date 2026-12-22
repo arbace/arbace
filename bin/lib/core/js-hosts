@@ -1,0 +1,313 @@
+# CR11's JavaScript evaluator on the core with the hosts' worlds (J-S4's first slice, queue 821; doc/core/SPEC.md §29.16),
+# sourced by bin/core-kernel after bin/lib/core/js and bin/lib/core/js-run for `bin/core-kernel js-run-hosts [--record]`.
+#
+# The essential page rows (test/js/essential-page.txt: the page's apps and the shim's programs) and Bun rows
+# (test/js/essential-bun.txt) on the evaluator: each program run by its host's driver twice, on jsi (the oracle) and on the twin
+# (the driver with corejs: jscore for jsi's page world, bin/lib/core/js-shim-build's shimjs for the shim (queue 866, §29.17),
+# bin/lib/core/js-bun-build's bunjs for the Bun driver), the host's APIs leaves (the page world's WebIDL bindings, the Bun
+# host's modules and Bun's layer's Go, Go), the event loop the host's (CR11-J7: the page's frames, the Bun host's timers, I/O
+# and jobs run by the driver around the core's code), every unit the program's host compiles from its files lowered by
+# arbace.kernel.js and attached (Bun's: the units jsi's Bun driver compiles in the essential check, traced by its AOT level's
+# JSI_BUN_UNITS_LOG, TypeScript and Bun's layer with them, and the WHATWG classes' script; lowered as the Bun host lowers them),
+# code made at run time lowered then (§29.15), dumped (CORE_JS_DUMP, a child's too) and judged after the twin's runs by J-S1's judge
+# and the kernel's lowering (js-run's js_run_runtime; 1 on a failure; JS_RUN_LOWER_FAULT the by-hand mutant's). A page row is equal when everything the run writes (its status, its output, its
+# errors, its frames and its IDL census) is jsi's and no function ran on jsi's machine (the driver's `jsi aot:` counts 0 and
+# 0); a shim row (js/NAME, a Go js/wasm program through Go's own glue, WebAssembly over wai a leaf) when its status, its output
+# and its errors are jsi's, its counts 0 and 0 and jsi's output the program's want.out; a Bun row (an ID of the list: test/* the bun:test suite's rows) when its check rows are jsi's, the check's controls held
+# as on jsi, the units the twin compiled the ones traced on jsi, every child the host spawned a twin with its variables (its
+# line in the twin's log, unless a signal ended it before: JSI_BUN_SPAWN_LOG; else refused child) and the twin's processes'
+# counts (JSI_BUN_AOT_COUNTS, a line a process, children included) 0 and 0; different when anything differs; refused, in a class, when a unit or a function was left
+# to jsi's machine (CLASS/OP, absent/-, unattached/-, run-time/-, nocount/-) or when no driver here runs
+# the row's program (driver/-). The controls: a leaf answering wrongly (the page: a binding dropped, a
+# binding's call refused; the shim: a WebAssembly memory's buffer not made again at a grow; Bun: the check's own controls of a leaf's deliberate fault, run on the twin and held), a unit
+# withheld and code made at run time left to jsi's machine (CORE_JS_RUNTIME=off), each run on the twin alone, must fail the
+# row. Rows in $work/js-run-hosts/rows.tsv (ID RESULT CLASS DETAIL); the record test/core/kernel/js-run-hosts-results.edn
+# ({:rows {"ID" "RESULT[ CLASS]"}}): --record writes it after a run with no difference, else the run is held to it. Every Bun
+# sample runs under the check's caps (ulimit -v 4 GiB, its timeouts) and the whole check under a timeout of 30 minutes. 1 on a
+# difference, a failed control or the record.
+
+js_hosts_page_run() { # OUT EXE PAGE [INDEX] -- ARGS...: one run of the page verb, OUT/{status,out,err,frames.edn,census.tsv}
+  local o=$1 exe=$2 pg=$3 idx=${4:-} st=0; shift 4; [ "${1:-}" = -- ] && shift
+  rm -rf "$o"; mkdir -p "$o/rt"
+  ( ulimit -v 4194304; js_run_clean; [ -z "$idx" ] || { export CORE_JS_UNITS=$idx CORE_JS_LOG=$o/units.log; JS_RUN_DUMP=$o/rt js_run_dump_env; }
+    exec timeout -s KILL 600 "$exe" page --record "$o/frames.edn" --census "$o/census.tsv" "$@" "$pg" ) > "$o/out" 2> "$o/err.all" < /dev/null || st=$?
+  echo "$st" > "$o/status"
+  grep -v '^jsi aot: ' "$o/err.all" > "$o/err" || true
+  sed -n 's/^jsi aot: interp-static \([0-9]*\) interp-dynamic \([0-9]*\) unit \(.*\)$/\1\t\2\t\3/p' "$o/err.all" | tail -1 > "$o/counts"
+}
+
+js_hosts_verdict() { # JSI CORE [FILES]: a row's RESULT CLASS DETAIL from two runs' directories (js_hosts_page_run's; FILES the
+  # outputs held to jsi's, js_hosts_shim_run's fewer)
+  local j=$1 c=$2 f st dy u
+  for f in ${3:-status out err frames.edn census.tsv}; do
+    cmp -s "$j/$f" "$c/$f" || { printf 'different\t-\t%s differs: %s\n' "$f" "$(diff "$j/$f" "$c/$f" | grep -m1 '^[<>]' | cut -c1-120)"; return; }
+  done
+  [ -s "$c/counts" ] || { printf 'refused\tnocount\tno count (the twin registered nothing)\n'; return; }
+  IFS=$'\t' read -r st dy u < "$c/counts"
+  if [ "$st" -gt 0 ]; then
+    case $u in
+      "jsi "*) set -- $u; printf 'refused\t%s\t%s functions on jsi'"'"'s machine, %s/%s\n' "$2" "$st" "$2" "$3" ;;
+      "a unit not registered") printf 'refused\tabsent\t%s functions of a unit no index entry holds\n' "$st" ;;
+      *) printf 'refused\tunattached\t%s functions of %s\n' "$st" "$u" ;;
+    esac; return
+  fi
+  [ "$dy" -gt 0 ] && { printf 'refused\trun-time\t%s functions of code made at run time on jsi'"'"'s machine\n' "$dy"; return; }
+  printf 'equal\t-\t%s units on the evaluator\n' "$(grep -c '^core ' "$c/units.log" 2>/dev/null || echo 0)"
+}
+
+js_hosts_control() { # NAME RES EXPECT PHRASE OUT: a control's line: ok when its verdict RES begins with EXPECT and its run wrote
+  # PHRASE (the fault's own message, in OUT/out or OUT/err; none when empty), so that a run failing otherwise (an option the
+  # driver does not know) never holds it; 1 otherwise
+  local name=$1 res=$2 expect=$3 phrase=$4 o=$5 m="[$3${4:+, $4}]"
+  if [ "${res#"$expect"}" = "$res" ]; then printf '   FAIL control %s: %s %s\n' "$name" "$res" "$m"; return 1; fi
+  if [ -n "$phrase" ] && ! grep -qF -- "$phrase" "$o/out" "$o/err"; then
+    printf '   FAIL control %s: %s, without its message: %s %s\n' "$name" "$res" "$(head -1 "$o/err" | cut -c1-120)" "$m"; return 1; fi
+  printf '   ok   control %s: %s %s\n' "$name" "$res" "$m"
+}
+
+js_hosts_shim_run() { # OUT EXE NAME INDEX WASM-ARGS [VAR=VALUE...]: one run of test/wasm/js/NAME by the shim's driver EXE
+  # (bin/lib/jsi/shim.bash's shim_own_run, under its own ulimit -v 4 GiB and 10 minutes), WASM-ARGS more of its options: OUT/{status,
+  # out,err} (err less the counts' line), OUT/counts, OUT/rt; 1 when the program does not build
+  local o=$1 exe=$2 n=$3 idx=$4 more=$5 d msg; shift 5
+  rm -rf "$o" "$o.rt" "$o.log"; mkdir -p "$o.rt"
+  msg=$( js_run_clean; export JSI_SHIM_EXE=$exe
+    [ -z "$idx" ] || { export CORE_JS_UNITS=$idx CORE_JS_LOG=$o.log; JS_RUN_DUMP=$o.rt js_run_dump_env; }
+    [ $# = 0 ] || export "$@"
+    shim_own_run "$n" "$o" $more ) || { echo "   FAIL js/$n: $msg"; return 1; }
+  mv "$o.rt" "$o/rt"; [ ! -f "$o.log" ] || mv "$o.log" "$o/units.log"
+  mv "$o/err" "$o/err.all"
+  grep -v '^jsi aot: ' "$o/err.all" > "$o/err" || true
+  sed -n 's/^jsi aot: interp-static \([0-9]*\) interp-dynamic \([0-9]*\) unit \(.*\)$/\1\t\2\t\3/p' "$o/err.all" | tail -1 > "$o/counts"
+}
+
+js_hosts_shim() { # W LIST: the shim's rows (LIST's js/NAME) into W/rows.tsv and their controls (§29.17); 1 on a failed control or step
+  local w=$1 h=$1/shim rc=0 n shimjs goroot name how expect phrase res more idx
+  local -a names=() vars
+  mapfile -t names < <(awk '$1 ~ /^js\// { sub(/^js\//, "", $1); print $1 }' "$2")
+  [ ${#names[@]} -gt 0 ] || return 0
+  goroot=$(jscorp_goroot)
+  ( unset JSI_SHIM_EXE; export ARBACE_PRINT_JOBS=${ARBACE_PRINT_JOBS:-2}; shim_build ) || return 1
+  if [ -n "${CORE_JS_SHIM_EXE:-}" ]; then shimjs=$CORE_JS_SHIM_EXE
+  else "$root/bin/lib/core/js-shim-build" --ensure || return 1; shimjs=$root/.tmp/core-js/shim/shimjs; fi
+  mkdir -p "$h/s" "$h/runs"
+  # the units: Go's glue, the script the driver runs as Node would and the one it requires (both sloppy scripts), lowered by jsi
+  printf 'g1\tsloppy\t%s\ng2\tsloppy\t%s\n' "$goroot/lib/wasm/wasm_exec_node.js" "$goroot/lib/wasm/wasm_exec.js" > "$h/units.tsv"
+  js_shards "$h" 1 "$h/core" || return 1
+  js_run_index "$h"
+  echo "core.js hosts: the shim: $(wc -l < "$h/units.tsv") units of Go's glue: $(grep -c $'\t-\t' "$h/index.tsv" || true) left to jsi's machine by the lowering"
+  for n in "${names[@]}"; do
+    [ -f "$root/test/wasm/js/$n/main.go" ] && [ "$n" != scene ] ||
+      { printf 'js/%s\trefused\tdriver\tnot a program of test/wasm/js run by wasm_exec_node.js\n' "$n" >> "$w/rows.tsv"; continue; }
+    js_hosts_shim_run "$h/runs/$n.jsi" "$shim_dir/shim" "$n" "" "" || return 1
+    js_hosts_shim_run "$h/runs/$n.core" "$shimjs" "$n" "$h/index.tsv" "" || return 1
+    # jsi's run is the oracle only when it meets wai's own statement of the program
+    cmp -s "$h/runs/$n.jsi/out" "$root/test/wasm/js/$n/want.out" || { echo "   FAIL js/$n: jsi's output is not its want.out"; rc=1; }
+    js_run_runtime "$h/runs/$n.core" "$shimjs" > "$h/runs/$n.core/runtime.txt" || rc=1
+    sed "s|^core\.js run: |core.js hosts: js/$n: |" "$h/runs/$n.core/runtime.txt"
+    printf 'js/%s\t%s\n' "$n" "$(js_hosts_verdict "$h/runs/$n.jsi" "$h/runs/$n.core" "status out err")" >> "$w/rows.tsv"
+  done
+  # the controls, on the twin alone: a leaf that answers wrongly (WebAssembly's memory: its buffer not made again at a grow), a
+  # unit withheld (the required glue's) and code made at run time (the program's eval) left to jsi's machine
+  while IFS='|' read -r name n how expect phrase; do
+    [[ " ${names[*]} " == *" $n "* ]] || continue
+    idx=$h/index.tsv; more=; vars=()
+    case $how in
+      withheld) awk -F'\t' '$1 !~ /\/wasm_exec\.js$/' "$h/index.tsv" > "$h/withheld.idx"; idx=$h/withheld.idx ;;
+      --*) more=$how ;;
+      *) vars=("$how") ;;
+    esac
+    js_hosts_shim_run "$h/runs/ctl-$name" "$shimjs" "$n" "$idx" "$more" ${vars[@]+"${vars[@]}"} || { rc=1; continue; }
+    res=$(js_hosts_verdict "$h/runs/$n.jsi" "$h/runs/ctl-$name" "status out err" | tr '\t' ' ')
+    js_hosts_control "$name" "$res" "$expect" "$phrase" "$h/runs/ctl-$name" || rc=1
+  done <<'CONTROLS'
+shim-leaf-buffer|hello|--stale-buffer|different|RangeError: the length is past the ArrayBuffer's end
+shim-withheld|hello|withheld|refused absent
+shim-runtime-off|hello|CORE_JS_RUNTIME=off|refused run-time
+CONTROLS
+  return $rc
+}
+
+js_hosts_bun_check() { # OUT EXE INDEX [VAR=VALUE...]: the essential Bun check on EXE (INDEX: the twin's units, else jsi's own
+  # run with its units traced): OUT/work (rows.tsv, controls.tsv), OUT/counts, OUT/core.log, OUT/trace.log, OUT/rt (the units
+  # made at run time, CORE_JS_DUMP's, a child's too); OUT/status. The check under the verb's own cap (ulimit -v 8 GiB: a process
+  # of its own, each sample's 4 GiB of bun-check.bash within it) and a timeout of 30 minutes
+  local o=$1 exe=$2 idx=$3 st=0; shift 3
+  rm -rf "$o"; mkdir -p "$o/store" "$o/rt"
+  ( ulimit -v 8388608; js_run_clean; export JSI_BUN_EXE="$exe" JSI_BUN_UNITS_LOG="$o/trace.log" JSI_BUN_UNITS_STORE="$o/store"
+    [ -z "$idx" ] || { export CORE_JS_UNITS="$idx" CORE_JS_LOG="$o/core.log" JSI_BUN_AOT_COUNTS="$o/counts" JSI_BUN_SPAWN_LOG="$o/spawned"
+                       JS_RUN_DUMP=$o/rt js_run_dump_env; }
+    [ $# = 0 ] || export "$@"
+    exec timeout -s KILL 1800 "$root/bin/jsi" bun --check --essential --work "$o/work" ) > "$o/log" 2>&1 < /dev/null || st=$?
+  echo "$st" > "$o/status"
+}
+
+js_hosts_bun_verdict() { # JSI CORE ROW: a Bun row's RESULT CLASS DETAIL (ROW an ID of the list; test/* the suite's rows)
+  local j=$1 c=$2 row=$3 pat s d u
+  case $row in *'*') pat="^${row%\*}" ;; *) pat="^$row"$'\t' ;; esac
+  [ "$(cat "$c/status")" = 0 ] || { printf 'different\t-\tthe check on the twin: exit %s (%s)\n' "$(cat "$c/status")" "$(tail -1 "$c/log")"; return; }
+  cmp -s <(grep "$pat" "$j/work/rows.tsv") <(grep "$pat" "$c/work/rows.tsv") ||
+    { printf 'different\t-\trows differ: %s\n' "$(diff <(grep "$pat" "$j/work/rows.tsv") <(grep "$pat" "$c/work/rows.tsv") | grep -m1 '^>' | cut -c1-120)"; return; }
+  cmp -s "$j/work/controls.tsv" "$c/work/controls.tsv" ||
+    { printf 'different\t-\tthe check'"'"'s controls differ: %s\n' "$(diff "$j/work/controls.tsv" "$c/work/controls.tsv" | grep -m1 '^>' | cut -c1-120)"; return; }
+  cmp -s <(cut -f1 "$j/trace.log" | LC_ALL=C sort -u) <(cut -f1 "$c/trace.log" | LC_ALL=C sort -u) ||
+    { printf 'different\t-\tthe twin compiled other units than jsi\n'; return; }
+  [ -s "$c/counts" ] || { printf 'refused\tnocount\tno count (the twin registered nothing)\n'; return; }
+  # every child the host spawned (JSI_BUN_SPAWN_LOG's "PARENT CHILD start") is a twin with its variables: its "process PID PPID"
+  # line in the twin's log (queue 821's review, L2), unless a signal ended it before its log opened (its "end CODE SIGNAL" line);
+  # a child with neither ran its code, if any, on jsi's machine uncounted
+  s=$(js_hosts_children "$c" | awk '$2 == "lost"' | wc -l)
+  [ "$s" = 0 ] || { printf 'refused\tchild\t%s children spawned with no line in the twin'"'"'s log (the twin'"'"'s variables lost)\n' "$s"; return; }
+  read -r s d < <(awk -F'\t' '{ s += $2; d += $3 } END { print s + 0, d + 0 }' "$c/counts")
+  u=$(awk -F'\t' '$2 > 0 && $4 != "" { print $4; exit }' "$c/counts")
+  if [ "$s" -gt 0 ]; then
+    case $u in
+      "jsi "*) set -- $u; printf 'refused\t%s\t%s functions on jsi'"'"'s machine in the check, %s/%s\n' "$2" "$s" "$2" "$3" ;;
+      "a unit not registered") printf 'refused\tabsent\t%s functions of a unit no index entry holds, in the check\n' "$s" ;;
+      *) printf 'refused\tunattached\t%s functions of %s, in the check\n' "$s" "$u" ;;
+    esac; return
+  fi
+  [ "$d" -gt 0 ] && { printf 'refused\trun-time\t%s functions of code made at run time on jsi'"'"'s machine, in the check\n' "$d"; return; }
+  printf 'equal\t-\t%s rows jsi'"'"'s, %s processes counted 0 and 0\n' "$(grep -c "$pat" "$c/work/rows.tsv")" "$(wc -l < "$c/counts")"
+}
+
+js_hosts_children() { # OUT: each child a twin's Bun check spawned, CHILD twin (its line in the twin's log), killed (a signal
+  # ended it before its log opened) or lost
+  awk 'NR == FNR { if ($1 == "process") reg[$2] = 1; next }
+       $3 == "start" { kids[$2] = 1 } $3 == "end" && $5 != "" { sig[$2] = 1 }
+       END { for (k in kids) print k, (k in reg ? "twin" : k in sig ? "killed" : "lost") }' "$1/core.log" "$1/spawned" 2>/dev/null
+}
+
+js_hosts_bun() { # W: the Bun rows into W/rows.tsv and the Bun controls; 1 on a failed control or step
+  local w=$1 b=$1/bun bunjs k m l rc=0 row name how expect res
+  ( unset JSI_BUN_EXE; export ARBACE_PRINT_JOBS=${ARBACE_PRINT_JOBS:-2}; bun_build ) || return 1
+  "$root/bin/lib/core/js-bun-build" --ensure || return 1
+  bunjs=$root/.tmp/core-js/bun/bunjs
+  mkdir -p "$b/u" "$b/s"
+  # jsi's run, its units traced (text, goal, TypeScript or not): the units of the twin, each lowered as the Bun host lowers it
+  js_hosts_bun_check "$b/jsi" "$bun_dir/bun" ""
+  [ "$(cat "$b/jsi/status")" = 0 ] || { echo "   FAIL the essential Bun check on jsi: exit $(cat "$b/jsi/status") ($(tail -1 "$b/jsi/log"))"; return 1; }
+  awk -F'\t' '!s[$1]++ { print $1 "\t" $2 "\t" $3 }' "$b/jsi/trace.log" | while IFS=$'\t' read -r k m l; do
+    cp "$b/jsi/store/$k" "$b/u/$k.$l"; printf '%s\t%s\n' "$([ "$m" = module ] && echo module || echo sloppy)" "$b/u/$k.$l"
+  done | awk -F'\t' '{ print "b" NR "\t" $1 "\t" $2 }' > "$b/units.tsv"
+  "$bunjs" whatwg-source > "$b/u/whatwg.ts"; printf 'whatwg\tstrict\t%s\n' "$b/u/whatwg.ts" >> "$b/units.tsv"
+  JSI_EXE=$bunjs js_shards "$b" 2 "$b/core" || return 1
+  js_run_index "$b"
+  echo "core.js hosts: Bun: $(wc -l < "$b/units.tsv") units ($(grep -c '\.ts$' "$b/units.tsv") TypeScript), $(grep -c $'\t-\t' "$b/index.tsv" || true) left to jsi's machine by the lowering"
+  js_hosts_bun_check "$b/twin" "$bunjs" "$b/index.tsv"
+  # the units the twin made at run time (the Bun host's CommonJS and data modules' texts, a child's too), each distinct one judged
+  # by J-S1's judge and held to the kernel's lowering (queue 821's review, M1)
+  # the processes (L2 of 821's review): the twin's, its children's, the count lines (a process that ends before its agent does,
+  # a refused command line or a killed child, writes none: a child that ran code and wrote no count is not checked yet)
+  js_hosts_children "$b/twin" > "$b/twin/children.txt"
+  echo "core.js hosts: Bun: $(grep -c '^process ' "$b/twin/core.log") processes on the twin; $(wc -l < "$b/twin/children.txt") children its host spawned: $(grep -c ' twin$' "$b/twin/children.txt") with the twin's variables, $(grep -c ' killed$' "$b/twin/children.txt") killed before their log opened, $(grep -c ' lost$' "$b/twin/children.txt") lost; $(wc -l < "$b/twin/counts") count lines"
+  js_run_runtime "$b/twin" "$bunjs" > "$b/twin/runtime.txt" || rc=1
+  sed 's/^core\.js run: /core.js hosts: Bun: /' "$b/twin/runtime.txt"
+  while read -r row; do
+    printf 'bun/%s\t%s\n' "$row" "$(js_hosts_bun_verdict "$b/jsi" "$b/twin" "$row")" >> "$w/rows.tsv"
+  done < <(grep -v '^#' "$root/test/js/essential-bun.txt" | awk 'NF { print $1 }')
+  # the leaves' controls: the check's own controls of a leaf's deliberate fault (bun:sqlite's, the HTTP engine's, WHATWG
+  # streams', the server's), run on the twin, each held (its subject's row failing)
+  for name in _control/sqlite-get-last _control/wire-canonicalized-names _control/streams-pull-before-start \
+              _control/server-chunk-boundary-dropped; do
+    res=$(awk -F'\t' -v n="$name" '$1 == n { print $2 ": " $3 }' "$b/twin/work/controls.tsv")
+    case $res in held:*) printf '   ok   control leaf %s on the twin: %s\n' "$name" "$res" ;;
+      *) printf '   FAIL control leaf %s on the twin: %s\n' "$name" "${res:-not run}"; rc=1 ;; esac
+  done
+  # a child that lost the twin's variables (the verdict's rule, L2 of 821's review): the twin's run with a child no log line holds
+  rm -rf "$b/ctl-child"; cp -r "$b/twin" "$b/ctl-child"; printf '%s 999999999 start\n%s 999999999 end 0 \n' "$$" "$$" >> "$b/ctl-child/spawned"
+  res=$(js_hosts_bun_verdict "$b/jsi" "$b/ctl-child" spawn/refusals | tr '\t' ' ')
+  case $res in "refused child "*) printf '   ok   control bun-child-lost: %s [refused child]\n' "$res" ;;
+    *) printf '   FAIL control bun-child-lost: %s [refused child]\n' "$res"; rc=1 ;; esac
+  # a unit withheld (the WHATWG classes' script) and code made at run time left to jsi's machine: the subject's row refused
+  while IFS='|' read -r name row how expect; do
+    case $how in
+      withheld) grep -v '/whatwg\.ts'$'\t' "$b/index.tsv" > "$b/withheld.idx"; js_hosts_bun_check "$b/ctl-$name" "$bunjs" "$b/withheld.idx" ;;
+      *) js_hosts_bun_check "$b/ctl-$name" "$bunjs" "$b/index.tsv" $how ;;
+    esac
+    res=$(js_hosts_bun_verdict "$b/jsi" "$b/ctl-$name" "$row" | tr '\t' ' ')
+    if [ "${res#"$expect"}" != "$res" ]; then printf '   ok   control %s: %s [%s]\n' "$name" "$res" "$expect"
+    else printf '   FAIL control %s: %s [%s]\n' "$name" "$res" "$expect"; rc=1; fi
+  done <<'CONTROLS'
+bun-withheld|web/streams|withheld|refused absent
+bun-runtime-off|node/buffer|CORE_JS_RUNTIME=off|refused run-time
+CONTROLS
+  return $rc
+}
+
+run_js_run_hosts() {
+  local record= w exe core rc=0 rec=$root/test/core/kernel/js-run-hosts-results.edn id app got n list
+  local -a args apps=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --record) record=1; shift ;;
+      *) echo "core-kernel js-run-hosts: [--record]" >&2; return 2 ;;
+    esac
+  done
+  . "$root/bin/lib/repr-js/corpora.bash"
+  . "$root/bin/lib/repr-js/build.bash"
+  . "$root/bin/lib/jsi/page.bash"
+  . "$root/bin/lib/jsi/bun.bash"
+  . "$root/bin/lib/jsi/shim.bash"
+  jsi_build || return 1; exe=$(jsi_exe)
+  if [ -n "${CORE_JS_EXE:-}" ]; then core=$CORE_JS_EXE; else "$root/bin/lib/core/js-build" --ensure || return 1; core=$root/.tmp/core-js/jscore; fi
+  w=$work/js-run-hosts; rm -rf "${w:?}"; mkdir -p "$w/s" "$w/build" "$w/runs"
+  list=$root/test/js/essential-page.txt
+  mapfile -t apps < <(awk '$1 ~ /^page\// { sub(/^page\//, "", $1); print $1 }' "$list")
+  # the pages (bin/js page), their units: every module of the page's app/ (the page world compiles each it imports, goal module)
+  : > "$w/units0.tsv"
+  for app in "${apps[@]}"; do
+    jsi_page_build "$root/test/js/web/$app" "$w/build/$app" || return 1
+    find "$w/build/$app/app" -name '*.js' | LC_ALL=C sort | while read -r f; do printf 'page/%s\tmodule\t%s\n' "$app" "$f"; done >> "$w/units0.tsv"
+  done
+  cut -f2,3 "$w/units0.tsv" | LC_ALL=C sort -u | awk -F'\t' '{ print "u" NR "\t" $1 "\t" $2 }' > "$w/units.tsv"
+  js_shards "$w" 2 "$w/core" || return 1
+  js_run_index "$w"
+  echo "core.js hosts: $(wc -l < "$w/units.tsv") units of ${#apps[@]} pages: $(grep -c $'\t-\t' "$w/index.tsv" || true) left to jsi's machine by the lowering"
+  : > "$w/rows.tsv"
+  for app in "${apps[@]}"; do
+    mapfile -t args < <(jsi_page_args "$app")
+    js_hosts_page_run "$w/runs/page-$app.jsi" "$exe" "$w/build/$app" "" -- ${args[@]+"${args[@]}"}
+    js_hosts_page_run "$w/runs/page-$app.core" "$core" "$w/build/$app" "$w/index.tsv" -- ${args[@]+"${args[@]}"}
+    js_run_runtime "$w/runs/page-$app.core" "$core" > "$w/runs/page-$app.core/runtime.txt" || rc=1
+    sed "s|^core\.js run: |core.js hosts: page/$app: |" "$w/runs/page-$app.core/runtime.txt"
+    printf 'page/%s\t%s\n' "$app" "$(js_hosts_verdict "$w/runs/page-$app.jsi" "$w/runs/page-$app.core")" >> "$w/rows.tsv"
+  done
+  # the shim's rows (js/NAME): the shim's driver (go/arbace/jsi/shim), a build of its own, and its twin
+  js_hosts_shim "$w" "$list" || rc=1
+  # Bun's rows: the Bun driver's essential check on jsi and on its twin
+  js_hosts_bun "$w" || rc=1
+  awk -F'\t' '{ printf "   %s %s%s: %s\n", $2, $1, ($3 == "-" ? "" : " (" $3 ")"), $4 }' "$w/rows.tsv"
+  # the controls (each on the twin alone, its subject's jsi run the reference): a leaf that answers wrongly fails its row (the
+  # page world's binding dropped, a binding's call refused), and a unit withheld is found
+  local name subj how expect phrase res
+  while IFS='|' read -r name subj how expect phrase; do
+    app=${subj#page/}; mapfile -t args < <(jsi_page_args "$app")
+    case $how in
+      withheld) awk -F'\t' '$1 !~ /\/app\/main\.js$/' "$w/index.tsv" > "$w/withheld.idx"
+                js_hosts_page_run "$w/runs/ctl-$name" "$core" "$w/build/$app" "$w/withheld.idx" -- ${args[@]+"${args[@]}"} ;;
+      *) read -r -a extra <<< "$how"
+         js_hosts_page_run "$w/runs/ctl-$name" "$core" "$w/build/$app" "$w/index.tsv" -- ${args[@]+"${args[@]}"} "${extra[@]}" ;;
+    esac
+    res=$(js_hosts_verdict "$w/runs/page-$app.jsi" "$w/runs/ctl-$name" | tr '\t' ' ')
+    js_hosts_control "$name" "$res" "$expect" "$phrase" "$w/runs/ctl-$name" || rc=1
+  done <<'CONTROLS'
+leaf-drop|page/scene|--drop GPURenderPassEncoder.setVertexBuffer|different|TypeError: pass.setVertexBuffer is not a function
+leaf-bad-call|page/scene|--bad-call GPUQueue.writeBuffer=arg|different|Failed to execute 'writeBuffer' on 'GPUQueue'
+withheld|page/scene|withheld|refused absent
+CONTROLS
+  n=$(wc -l < "$w/rows.tsv")
+  echo "core.js hosts: $n rows: $(grep -c $'\tequal\t' "$w/rows.tsv") equal, $(grep -c $'\tdifferent\t' "$w/rows.tsv") different, $(grep -c $'\trefused\t' "$w/rows.tsv") refused"
+  grep -q $'\tdifferent\t' "$w/rows.tsv" && rc=1
+  got=$(awk -F'\t' 'BEGIN { printf "{:rows {" } { printf "%s\n  \"%s\" \"%s%s\"", (NR > 1 ? "" : ""), $1, $2, ($3 == "-" ? "" : " " $3) } END { print "}}" }' "$w/rows.tsv")
+  if [ -n "$record" ]; then
+    [ $rc = 0 ] || { echo "core.kernel js-run-hosts: not recorded: the run failed"; return 1; }
+    { printf '%s\n' ";; CR11's JavaScript evaluator on the core with the hosts' worlds (doc/core/SPEC.md §29.16, §29.17; bin/core-kernel" \
+        ";; js-run-hosts --record): the essential page, shim and Bun rows, each run by its host's driver on jsi and on the twin," \
+        ";; judged by jsi's run; generated: each row's result, and a refused row's class."
+      echo "$got"; } > "$rec"
+    echo "core.kernel js-run-hosts: recorded test/core/kernel/js-run-hosts-results.edn"
+  else
+    js_run_record_hold "$got" "$rec" || rc=1
+  fi
+  return $rc
+}

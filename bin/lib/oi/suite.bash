@@ -497,8 +497,10 @@ cmd_suite_check_aot() {
     if [ -f "$d/error" ]; then printf '%s\t-\t-\t0\t0\tdump: %s\n' "$id" "$(cat "$d/error")" >> "$out.new"; continue; fi
     local r; r=$(grep -m1 -F "refused	$A/out/$id	" "$A/translate.log" | cut -f3 || true)
     if [ -n "$r" ]; then printf '%s\t-\t-\t0\t0\trefused: %s\n' "$id" "$r" >> "$out.new"; continue; fi
-    st=$(awk -F'\t' -v id="$id" '$1 == id {print $2}' "$A/results.tsv" | head -1)
-    secs=$(awk -F'\t' -v id="$id" '$1 == id {print $3}' "$A/results.tsv" | head -1)
+    # (the first row's fields by awk's exit, not `| head -1`: busybox awk writes a line at a time, and head's early exit would break
+    # its pipe under pipefail were an id's row ever twice)
+    st=$(awk -F'\t' -v id="$id" '$1 == id {print $2; exit}' "$A/results.tsv")
+    secs=$(awk -F'\t' -v id="$id" '$1 == id {print $3; exit}' "$A/results.tsv")
     [ -f "$d/o2j.out" ] || : > "$d/o2j.out"
     note=$(grep -a -m1 -o 'o2j: .*' "$d/o2j.out" | head -c 300 | tr '\t' ' ' || true)
     case $st in timeout) note="timeout ${TIMEOUT}s of CPU"; st=124 ;; crash*) note="$st"; st=125 ;; "") note="no result"; st=125 ;; esac

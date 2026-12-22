@@ -1,0 +1,72 @@
+#!/bin/bash
+# bin/ci fma-check (queue 675, slice 10; bin/wai fma-check's way, 675-W8-2 (a)): no multiply and add of ci's back end fused into
+# an FMA. gc fuses x*y + z on arm64 (and on amd64 at GOAMD64=v3) but never across a conversion, so every floating-point product of
+# go/arbace/ci and go/arbace/crt is written as one (the user's every-product rule, 675-P4, O3, J6); since slice 11 also cix86's, and
+# cirun's instructions in x86i's functions, which cirun links (x86i's products: bin/repr-asm x86i fma-check). Three parts:
+#   1. tools/fmacheck's filter control: a package of two files under opposite //go:build lines, each declaring the same function,
+#      the excluded one's product unconverted: fmacheck must judge the package and not report that product (it read every file
+#      before slice 10, and crt's spawn_linux.go and spawn_other.go each declare DieBy);
+#   2. tools/fmacheck over ci, crt and cix86 as bin/ci cirun-build prints them (.tmp/ci/go), for the host's target; and the control,
+#      natives.go's fr*2 unconverted in a copy, which fmacheck must find;
+#   3. tools/cirun's executable (.tmp/ci/cirun) disassembled: every FMA instruction of an arbace/ci, crt, cix86 or x86i function
+#      must sit on a math.FMA( line of the print.
+# crt's spawn_other.go and sys_other.go (//go:build !linux, TamaGo's) are judged by no target: crt does not build for GOOS=tamago
+# (syscall.go's syscall.Dup3), and the two files hold no floating-point value.
+# Usage: bin/ci fma-check
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+go=$goroot/bin/go
+out=$root/.tmp/ci
+d=$out/fma
+fail() { echo "FAIL: ci fma-check: $*" >&2; exit 1; }
+genv=(GOROOT="$goroot" GOFLAGS= GOWORK=off GOPROXY=off GOTOOLCHAIN=local CGO_ENABLED=0)
+"$root/bin/ci" cirun-build --ensure >&2
+rm -rf "$d"; mkdir -p "$d/filter/p" "$d/control"
+(cd "$root/tools/fmacheck" && env "${genv[@]}" GOCACHE="$out/gocache" GOENV=off "$go" build -o "$d/fmacheck" .) \
+  || fail "building tools/fmacheck"
+
+# 1. the filter control: f's product in the file the target excludes is neither a redeclaration nor reported
+printf 'module fc\n\ngo 1.27\n' > "$d/filter/go.mod"
+printf '//go:build linux\n\npackage p\n\nfunc f(a, b float64) float64 { return float64(a * b) }\n' > "$d/filter/p/f_linux.go"
+printf '//go:build !linux\n\npackage p\n\nfunc f(a, b float64) float64 { return a * b }\n' > "$d/filter/p/f_other.go"
+(cd "$d/filter" && env "${genv[@]}" GOOS=linux "$d/fmacheck" ./p) > "$d/filter-linux.log" 2>&1 \
+  || { cat "$d/filter-linux.log" >&2; fail "the filter control: fmacheck did not judge a package whose files build for different targets"; }
+grep -q 'every floating-point product of p converted' "$d/filter-linux.log" || fail "the filter control: unexpected output ($d/filter-linux.log)"
+# the other way round the excluded file is the judged one: its product must be found, so the filter follows the target
+if (cd "$d/filter" && env "${genv[@]}" GOOS=darwin "$d/fmacheck" ./p) > "$d/filter-other.log" 2>&1; then
+  fail "the filter control: under GOOS=darwin fmacheck did not find f_other.go's product"; fi
+grep -q '^p/f_other.go:5:.*a \* b$' "$d/filter-other.log" || fail "the filter control failed otherwise ($d/filter-other.log)"
+echo "ci fma-check: fmacheck's build filter control: f_other.go's product unjudged for linux, found for darwin, as it must"
+
+# 2. ci's, crt's and cix86's products, and the control
+m=$out/go
+for p in ci crt cix86; do
+  (cd "$m" && env "${genv[@]}" "$d/fmacheck" "./$p") > "$d/fmacheck-$p.log" 2>&1 \
+    || { cat "$d/fmacheck-$p.log" >&2; fail "a product of arbace/$p may fuse (tools/fmacheck -w on the printed Go, the forms edited to match)"; }
+done
+cp "$m/go.mod" "$d/control/"; cp -r "$m/ci" "$m/crt" "$d/control/"
+sed -i 's/^\ty = float64(fr \* 2)$/\ty = fr * 2/' "$d/control/ci/natives.go"
+cmp -s "$d/control/ci/natives.go" "$m/ci/natives.go" && fail "the control's change was not made (natives.go)"
+if (cd "$d/control" && env "${genv[@]}" "$d/fmacheck" ./ci) > "$d/control.log" 2>&1; then
+  fail "the control passed: fmacheck did not find natives.go's fr*2 unconverted"; fi
+grep -q '^ci/natives.go:.*fr \* 2$' "$d/control.log" || fail "the control failed otherwise ($d/control.log)"
+echo "ci fma-check: the control (natives.go's fr*2 unconverted) found by fmacheck, as it must"
+
+# 3. cirun's FMA instructions (objdump's FILE:LINE, the print's files): none in arbace/ci, crt, cix86 and x86i but at math.FMA's lines
+bad=0 allowed=""
+pk="ci crt cix86 x86i"
+# objdump names an instruction's file alone (-trimpath; ci and cix86 both have a call.go): its function's package (the TEXT line's
+# file) first, then the others (code inlined from them)
+"$go" tool objdump -s '^arbace/(ci|crt|cix86|x86i)[./]' "$out/cirun" \
+  | awk '/^TEXT /{ n = split($3, a, "/"); dir = (n >= 2) ? a[n-1] : "-"; next } tolower($0) ~ /[[:space:]]v?fn?m(add|sub)[0-9a-z]*[[:space:]]/{ print dir "/" $1 }' \
+  | sort | uniq -c > "$d/fma.txt" || true
+while read -r n e; do
+  dir=${e%%/*}; e=${e#*/}; file=$(basename "${e%:*}"); line=${e##*:}; f=$m/$dir/$file
+  for p in $pk; do [ -f "$f" ] && break; f=$m/$p/$file; done
+  src=$(sed -n "${line}p" "$f" 2>"$d/sed.err" || true)
+  if [[ $src == *math.FMA\(* ]]; then allowed+=" $e ($n)"; else echo "ci fma-check: $n fused instructions at $e: $src" >&2; bad=1; fi
+done < "$d/fma.txt"
+[ $bad = 0 ] || fail "fused multiply-adds in $out/cirun's arbace/ci, crt, cix86 and x86i functions ($d/fma.txt)"
+echo "ci fma-check: tools/fmacheck finds every product of arbace/ci, crt and cix86 converted; cirun has no FMA instruction in their and x86i's functions${allowed:+ but at math.FMA lines:$allowed}"

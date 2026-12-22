@@ -1,0 +1,79 @@
+# CR11's Python driver (queue task 710; doc/core/SPEC.md §26), sourced by bin/core-kernel (its $root, $work, $main) for
+# `bin/core-kernel python [--essential | --aot | --stdlib | --lib-test] [--step N] [--record]`.
+#
+# The inputs are pyi's IR texts (CR11-P1 (a): the code objects arbace.python.compile makes, as `bin/pyi ir` writes them), made in
+# one process (arbace.kernel.python ir: the native reader in mode :full, converted, compiled, printed) from four lists:
+# --essential the programs of pyi-aot-essential (test/python/essential-aot.txt, 21); --aot (the default) the AOT corpus, every
+# program of test/python/samples and test/python/synth (151, bin/pyi check --aot's); --stdlib the stdlib corpus of
+# test/python/corpora.edn (the pinned tarball's Lib less Lib/test, 720 modules); --lib-test Lib/test's .py files (1,153; its
+# badsyntax_ and bad-coding files refused by the reader or the compiler). Lib is read where the tarball is extracted (the
+# checkout's or the main checkout's .tmp/repr-python/Python-3.14.10, or CORE_PYTHON_SRC). A source the reader or the compiler
+# refuses has no IR: a row of class no-ir, never a failure. Every IR text is then judged in one process (arbace.kernel.python
+# judge: lowered, printed, read back, checked, lifted to the IR's bytes, the unit its lift's lowering). Rows in
+# $work/python/rows.tsv (ID RESULT CLASS MS DETAIL), the census beside them. --step N: every Nth source. --record (the AOT
+# corpus and all of Lib, whole) writes test/core/kernel/python-results.edn; without it a run is judged against the record when
+# it exists (no recorded failure is required, none other allowed). GOMEMLIMIT 2GiB, GOMAXPROCS as the caller's.
+
+run_python() {
+  local which=aot step=1 record= w src lib n
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --essential) which=essential; shift ;;
+      --aot) which=aot; shift ;;
+      --stdlib) which=stdlib; shift ;;
+      --lib-test) which=lib-test; shift ;;
+      --step) step=$2; shift 2 ;;
+      --record) record=1; which=all; shift ;;
+      *) echo "core-kernel python: [--essential | --aot | --stdlib | --lib-test] [--step N] [--record]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && [ "$step" != 1 ] && { echo "core-kernel python: --record records the AOT corpus and all of Lib whole" >&2; return 2; }
+  w=$work/python; rm -rf "${w:?}"; mkdir -p "$w/ir"; : > "$w/sources.tsv"
+  case $which in
+    essential) grep -v '^#' "$root/test/python/essential-aot.txt" | grep . ;;
+    aot|all) (cd "$root/test/python" && find samples synth -name '*.py' | LC_ALL=C sort) ;;
+  esac | awk -v s="$step" '(NR - 1) % s == 0' | while read -r src; do
+    printf '%s\t%s\t%s\n' "$src" "$root/test/python/$src" "$w/ir/$(echo "$src" | tr / _).ir"
+  done >> "$w/sources.tsv"
+  if [ "$which" = stdlib ] || [ "$which" = lib-test ] || [ "$which" = all ]; then
+    lib=
+    for d in "${CORE_PYTHON_SRC:-}" "$root/.tmp/repr-python/Python-3.14.10" "$main/.tmp/repr-python/Python-3.14.10"; do
+      [ -n "$d" ] && [ -d "$d/Lib" ] && { lib=$d; break; }
+    done
+    [ -n "$lib" ] || { echo "core-kernel python: no extracted Lib/ (bin/repr-python pins --fetch, or CORE_PYTHON_SRC)" >&2; return 1; }
+    (cd "$lib" && case $which in
+       lib-test) find Lib/test -name '*.py' ;;
+       all) find Lib -name '*.py' ;;
+       *) find Lib -name '*.py' -not -path 'Lib/test/*' ;;
+     esac | LC_ALL=C sort) | awk -v s="$step" '(NR - 1) % s == 0' |
+      while read -r src; do printf '%s\t%s\t%s\n' "$src" "$lib/$src" "$w/ir/$(echo "$src" | tr / _).ir"; done >> "$w/sources.tsv"
+  fi
+  n=$(wc -l < "$w/sources.tsv")
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.python ir "$w/sources.tsv" "$w/raw.tsv") 2> "$w/ir-stderr.log" ||
+    { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/ir-stderr.log" >&2; return 1; }
+  awk -F'\t' '$3 == "ok" { print $1 "\t" $2 }' "$w/raw.tsv" > "$w/list.tsv"
+  awk -F'\t' '$3 != "ok" { print $1 "\trefused\t" $3 "\t0\t" $4 }' "$w/raw.tsv" > "$w/noir.tsv"
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.python judge "$root" "$w/rows.tsv" "$w/list.tsv") 2> "$w/stderr.log"
+  local rc=$? rec=$root/test/core/kernel/python-results.edn
+  grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/stderr.log" >&2
+  [ -f "$w/rows.tsv" ] || return 1
+  cat "$w/noir.tsv" >> "$w/rows.tsv"
+  [ -s "$w/noir.tsv" ] && echo "   refused no-ir: $(wc -l < "$w/noir.tsv") (the reader or the compiler refused the source: no unit exists)"
+  echo "core.python: $n sources ($which, step $step)"
+  if [ -n "$record" ]; then
+    { printf '%s\n' ";; CR11's Python round trip (doc/core/SPEC.md §26; bin/core-kernel python --record): the AOT corpus" \
+        ";; (test/python/samples and synth) and all of the pinned tarball's Lib (the stdlib and Lib/test), each module's IR text" \
+        ";; lowered into a unit, printed, read back, checked and lifted back to the IR's bytes; every refusal counted by its class." \
+        ";; Generated: :units, :pass (equal), :fail, :refused CLASS -> count (no-ir: no IR to lower), :failing ids."
+      awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
+        END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
+              k = ""; for (x in c) k = k " " x; m = split(substr(k, 2), ks, " ")
+              for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (ks[j] < ks[i]) { t = ks[i]; ks[i] = ks[j]; ks[j] = t }
+              for (i = 1; i <= m; i++) { printf "%s:%s %d", s, ks[i], c[ks[i]]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$w/rows.tsv"
+    } > "$rec"
+    echo "core.kernel python: recorded test/core/kernel/python-results.edn"
+  elif [ -f "$rec" ]; then
+    awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$w/rows.tsv" && rc=0 || rc=1
+  fi
+  return $rc
+}

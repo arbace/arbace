@@ -224,12 +224,21 @@
 (defn- round-binary
   "The exact rational nearest (ties to even) to x among the binary floats of mbits bits of
   mantissa and minimum normal exponent emin (float64: 53, -1022; float32: 24, -126), or nil
-  when it overflows to infinity (beyond emax)."
+  when it overflows to infinity (beyond emax). A binary float beyond the target's range is
+  answered by its exponent e (bf-exp - 1) alone, as math/big's Float.Float64 answers (float.go:981-1033,
+  Float32 alike: e > emax overflows, a precision p = mbits - emin + e below 0 underflows to 0),
+  never through the exact rational, whose integer may have 2^31 bits (queue 812: 1e646456992 of
+  GOROOT/test's fixedbugs/issue13471.go and issue11326.go, 2 GB more and a 256 MB division)."
   [x mbits emin emax]
-  (let [r (if (bf? x) (bf->rat x) x)
-        [^BigInteger p ^BigInteger q] (rat-num-den r)]
-    (if (zero? (.signum p))
+  (let [be (when (bf? x) (dec (bf-exp x)))
+        r (if (and (bf? x) (<= (- emin mbits) (long be) emax)) (bf->rat x) x)
+        [^BigInteger p ^BigInteger q] (if (bf? r) [BigInteger/ONE BigInteger/ONE] (rat-num-den r))]
+    (cond
+      (and be (> (long be) emax)) nil
+      (and be (< (long be) (- emin mbits))) 0
+      (zero? (.signum p))
       0
+      :else
       (let [neg (neg? (.signum p))
             p (.abs p)
             ;; e: 2^e <= p/q < 2^(e+1)

@@ -202,7 +202,7 @@ jsi_pbun_build() {
   [ "$goal" = module ] || { echo "jsi program --bun: $name: :goal :module (the Bun host runs the entry as a module)" >&2; return 1; }
   case $entry in *.ts) ejs=${entry%.ts}.js ;; *.mts) ejs=${entry%.mts}.mjs ;; *) ejs=$entry ;; esac
   work=$jsi_program_dir/bun-$name
-  rm -rf "$work"; mkdir -p "$work/app"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/app"
   # the sources: JavaScript and JSON copied, TypeScript stripped into its JavaScript name
   while IFS= read -r rel; do
     case $rel in *.ts) to=${rel%.ts}.js ;; *.mts) to=${rel%.mts}.mjs ;; *) to=$rel ;; esac

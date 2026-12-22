@@ -254,7 +254,20 @@
       (when (== cls 2)
         (when (qsnan from w)
           (set! FFlags bit-or 1))
-        (return (qnan t)))
+        ;; queue 673: its sign and payload kept, quieted (soft-fp's FP_EXTEND and FP_TRUNC, __extendxftf2 and __trunctfxf2):
+        ;; x87's 63 fraction bits at binary128's top, or binary128's top 63 under x87's integer bit
+        (let [r (make Wide 2)]
+          (if (x87 t)
+            (do (aset r 0 (bit-or 0xc000000000000000 (.Uint64 (.Rsh (new big/Int) m 49))))
+                (aset r 1 0x7fff)
+                (when neg
+                  (set! (aget r 1) bit-or 0x8000)))
+            (let [f (.Lsh (new big/Int) m 49)]
+              (aset r 0 (.Uint64 (.And (new big/Int) f (.SetUint64 (new big/Int) (bit-not (conv uint64 0))))))
+              (aset r 1 (bit-or 0x7fff800000000000 (.Uint64 (.Rsh (new big/Int) f 64))))
+              (when neg
+                (set! (aget r 1) bit-or 0x8000000000000000))))
+          (return r)))
       (return (qpk t neg m e))))
   (when (.-Float t)
     (return (qOfBig t (.toBig from w))))
@@ -722,12 +735,38 @@
   (and (== (bit-and (aget w 1) 0x7fff000000000000) 0x7fff000000000000) (== (bit-and (aget w 1) 0x0000800000000000) 0)
        (or (!= (bit-and (aget w 1) 0x00007fffffffffff) 0) (!= (aget w 0) 0))))
 
-(go/func qnan "qnan is the default quiet NaN of t's format (x87's indefinite: negative).\n" ^Wide [^WType t]
+(go/func qnan "qnan is the default quiet NaN of t's format, negative: x87's indefinite, and libgcc's soft-fp's binary128 on x86-64\n(config/i386/sfp-machine.h's _FP_NANSIGN_Q 1, _FP_NANFRAC_Q the quiet bit; queue 673).\n" ^Wide [^WType t]
   (let [r (make Wide 2)]
     (if (x87 t)
       (do (aset r 0 0xc000000000000000) (aset r 1 0xffff))
-      (aset r 1 0x7fff800000000000))
+      (aset r 1 0xffff800000000000))
     r))
+
+(go/func qquiet "qquiet is the NaN w of t's format quieted: its quiet bit set, its sign and payload kept.\n" ^Wide [^WType t ^Wide w]
+  (let [r (make Wide 2)]
+    (aset r 0 (aget w 0))
+    (aset r 1 (aget w 1))
+    (if (x87 t)
+      (set! (aget r 0) bit-or 0x4000000000000000)
+      (set! (aget r 1) bit-or 0x0000800000000000))
+    r))
+
+;; A NaN operand's result (queue 673): x87's by Intel's SDM vol. 1, Table 4-7, the x87 FPU column, binary128's by libgcc's
+;; soft-fp on x86-64 (op-common.h's _FP_ADD_INTERNAL, _FP_MUL, _FP_DIV; config/i386/sfp-machine.h's _FP_CHOOSENAN and
+;; _FP_KEEPNANFRACP): one NaN, it quieted, its sign and payload kept; two, the one of the larger significand (the quiet bit
+;; counted, so a quiet one over a signaling one, Table 4-7's "SNaN and QNaN"), quieted; equal significands, the first for + and
+;; *, the second for - and / (_FP_CHOOSENAN's; the SDM leaves x87's tie open). FE_INVALID for a signaling operand.
+(go/func qnanop "qnanop is the NaN result of a op b, a of class ac and b of bc (qun's; one of them 2, a NaN); first: a wins a tie\n(+ and *).\n" ^Wide [^WType t ^Wide a ^Wide b ^int ac ^int bc ^bool first]
+  (when (or (qsnan t a) (qsnan t b))
+    (set! FFlags bit-or 1))
+  (when (!= bc 2)
+    (return (qquiet t a)))
+  (when (!= ac 2)
+    (return (qquiet t b)))
+  (let [c (.Cmp (qmag t a) (qmag t b))]
+    (when (or (> c 0) (and (== c 0) first))
+      (return (qquiet t a)))
+    (qquiet t b)))
 
 (go/func qinf "qinf is the infinity of binary128 of the sign neg.\n" ^Wide [^WType t ^bool neg]
   (let [r (make Wide 2)]
@@ -752,9 +791,7 @@
     (when sub
       (set! bn (not bn)))
     (when (or (== ac 2) (== bc 2))
-      (when (or (qsnan t a) (qsnan t b))
-        (set! FFlags bit-or 1))
-      (return (qnan t)))
+      (return (qnanop t a b ac bc (not sub))))
     (when (== ac 1)
       (when (and (== bc 1) (!= an bn))
         (set! FFlags bit-or 1)
@@ -787,9 +824,7 @@
         (values bn bc bm be) (qun t b)
         neg (!= an bn)]
     (when (or (== ac 2) (== bc 2))
-      (when (or (qsnan t a) (qsnan t b))
-        (set! FFlags bit-or 1))
-      (return (qnan t)))
+      (return (qnanop t a b ac bc true)))
     (when (or (== ac 1) (== bc 1))
       (when (or (and (== ac 0) (== (.Sign am) 0)) (and (== bc 0) (== (.Sign bm) 0)))
         (set! FFlags bit-or 1)
@@ -806,9 +841,7 @@
         (values bn bc bm be) (qun t b)
         neg (!= an bn)]
     (when (or (== ac 2) (== bc 2))
-      (when (or (qsnan t a) (qsnan t b))
-        (set! FFlags bit-or 1))
-      (return (qnan t)))
+      (return (qnanop t a b ac bc false)))
     (when (== ac 1)
       (when (== bc 1)
         (set! FFlags bit-or 1)
@@ -833,11 +866,14 @@
           (.SetBit qq qq 0 1))
         (qpk t neg qq (- (- (- ae be) k) 1))))))
 
-(go/func qmag "qmag is a software format's magnitude bits, ordered as the magnitudes are (the sign dropped).\n" ^{:tag (* big/Int)} [^WType t ^Wide w]
+(go/func qmag "qmag is a software format's magnitude bits, ordered as the magnitudes are (the sign dropped). x87's: its exponent at\nleast 1 for a significand not 0, since a denormal's or a pseudo-denormal's exponent 0 scales as 1 does (review 775's M3).\n" ^{:tag (* big/Int)} [^WType t ^Wide w]
   (when (x87 t)
-    (let [b (.SetUint64 (new big/Int) (bit-and (aget w 1) 0x7fff))]
-      (.Lsh b b 64)
-      (return (.Or b b (.SetUint64 (new big/Int) (aget w 0))))))
+    (let [ex (bit-and (aget w 1) 0x7fff)]
+      (when (and (== ex 0) (!= (aget w 0) 0))
+        (set! ex 1))
+      (let [b (.SetUint64 (new big/Int) ex)]
+        (.Lsh b b 64)
+        (return (.Or b b (.SetUint64 (new big/Int) (aget w 0)))))))
   (let [b (qbig w)
         mask (.SetUint64 (new big/Int) 0x7fffffffffffffff)]
     (.Lsh mask mask 64)
@@ -889,6 +925,34 @@
     (when neg
       (.Neg m m))
     m))
+
+(go/method X87 "X87 reports whether t is x87's extended format (long double, _Float64x).\n" ^bool [^WType t]
+  (and (.-Float t) (x87 t)))
+
+(go/method Fist "Fist is x87's fistp of w (of t, x87's extended format) to a signed integer of bits 16, 32 or 64 under truncation, as\ngcc 15.2's -O0 code on x86-64 converts a long double (queue 814): w truncated toward zero when it fits, else (a NaN, an\ninfinity, a value out of the width's range) the integer indefinite value -2^(bits-1) (Intel's SDM, FIST/FISTP, the invalid\nexception masked).\n" ^int64 [^WType t ^Wide w ^int bits]
+  (let [ind (<< (conv int64 -1) (conv uint (- bits 1)))
+        (values _ cls _ _) (qun t w)]
+    (when (!= cls 0)
+      (return ind))
+    (let [b (qtrunc t w)
+          lim (.Lsh (new big/Int) (big/NewInt 1) (conv uint (- bits 1)))]
+      (when (or (>= (.Cmp b lim) 0) (< (.Cmp b (.Neg (new big/Int) lim)) 0))
+        (return ind))
+      (.Int64 b))))
+
+(go/method FistU64 "FistU64 is gcc 15.2's x86-64 sequence for w (of t, x87's extended format) to an unsigned 64-bit integer\n(gcc/optabs.cc's expand_fix, queue 814): w >= 2^63 ? fistp(w - 2^63) xor 2^63 : fistp(w), an unordered compare (a NaN)\ntaking the second; its bits.\n" ^uint64 [^WType t ^Wide w]
+  (let [(values neg cls _ _) (qun t w)]
+    (when (or (== cls 2) (and (== cls 1) neg))
+      (return 0x8000000000000000))
+    (when (== cls 1)
+      (return 0))
+    (let [b (qtrunc t w)]
+      (when (>= (.Cmp b (.Lsh (new big/Int) (big/NewInt 1) 63)) 0)
+        ;; w - 2^63 is exact below 2^64; at 2^64 or more it is past fistp's range: the indefinite value, xor 2^63, 0
+        (when (< (.Cmp b (.Lsh (new big/Int) (big/NewInt 1) 64)) 0)
+          (return (.Uint64 b)))
+        (return 0))
+      (conv uint64 (.Fist t w 64)))))
 
 (go/func qfrac "qfrac reports whether a finite binary128 has a nonzero fraction.\n" ^bool [^WType t ^Wide w]
   (let [(values _ _ m e) (qun t w)]
@@ -960,37 +1024,59 @@
 ;; The hardware formats' signaling NaNs and invalid operations (queue 522): float and double arithmetic stays Go's; only a
 ;; NaN result is looked at (an invalid operation of non-NaN operands, or a signaling operand: FE_INVALID), and float's
 ;; conversions keep a signaling NaN signaling (Go's conversions quiet it), so that -fsignaling-nans' tests see FE_INVALID.
+;; A NaN result's bits are SSE's, whatever the host's (queue 672: arm64's default NaN is positive, and its FADD prefers a
+;; signaling operand), by Intel's SDM vol. 1, §4.8.3.5 and Table 4-7, the SSE/AVX column: one source a NaN, the result is
+;; that NaN, quieted (a signaling one's quiet bit set, its sign and payload kept); both NaNs (two QNaNs, two SNaNs, an SNaN
+;; and a QNaN in either order), the first source operand, quieted; neither a NaN (an invalid operation: 0/0, inf-inf,
+;; 0*inf, sqrt of a negative), the default QNaN, the "real indefinite": sign set, quiet, payload zero (fff8000000000000;
+;; float's ffc00000 when narrowed). The first source is x of x op y: gcc -O0 computes it as movsd x, %xmm0; OPsd y, %xmm0
+;; (the destination, x, is the first source), and ci's FBin evaluates a then b into x and y. Float arithmetic, done in
+;; double and narrowed (FRound32), gives ADDSS's bits: a float NaN widens with its payload at the top (F32ToF64) and
+;; narrows back with it (F64ToF32), the default NaN to ffc00000. On amd64 the same bits as before for every case the
+;; hardware decides alone (one NaN, or none: SSE's own rule), and SSE's first-operand rule for two NaNs, which Go's
+;; ADDSD/MULSD gave only when its register allocation kept x as the destination; nothing changes off the NaN branch.
 
 (go/func snan64 "snan64 reports whether x is a signaling NaN.\n" ^bool [^float64 x]
   (let [b (math/Float64bits x)]
     (and (== (bit-and b 0x7ff0000000000000) 0x7ff0000000000000) (== (bit-and b 0x0008000000000000) 0) (!= (bit-and b 0x000fffffffffffff) 0))))
 
-(go/func fnan "fnan raises FE_INVALID for the NaN result r of operands x and y when it is an invalid operation or an operand is\nsignaling.\n" [^float64 x ^float64 y]
+(go/func fnan "fnan is the NaN result of operands x and y as SSE makes it (Table 4-7: x's NaN quieted, else y's, else the\ndefault NaN), FE_INVALID raised when it is an invalid operation or an operand is signaling.\n" ^float64 [^float64 x ^float64 y]
   (when (or (and (== x x) (== y y)) (snan64 x) (snan64 y))
-    (set! FFlags bit-or 1)))
+    (set! FFlags bit-or 1))
+  (when (!= x x)
+    (return (math/Float64frombits (bit-or (math/Float64bits x) 0x0008000000000000))))
+  (when (!= y y)
+    (return (math/Float64frombits (bit-or (math/Float64bits y) 0x0008000000000000))))
+  (math/Float64frombits 0xfff8000000000000))
 
-(go/func FAdd "FAdd is x+y (a NaN result looked at).\n" ^float64 [^float64 x ^float64 y]
+(go/func FAdd "FAdd is x+y (a NaN result SSE's, fnan).\n" ^float64 [^float64 x ^float64 y]
   (let [r (conv float64 (+ x y))]
     (when (!= r r)
-      (fnan x y))
+      (return (fnan x y)))
     r))
 
 (go/func FSub "FSub is x-y.\n" ^float64 [^float64 x ^float64 y]
   (let [r (conv float64 (- x y))]
     (when (!= r r)
-      (fnan x y))
+      (return (fnan x y)))
     r))
 
 (go/func FMul "FMul is x*y.\n" ^float64 [^float64 x ^float64 y]
   (let [r (conv float64 (* x y))]
     (when (!= r r)
-      (fnan x y))
+      (return (fnan x y)))
     r))
 
 (go/func FDiv "FDiv is x/y.\n" ^float64 [^float64 x ^float64 y]
   (let [r (conv float64 (/ x y))]
     (when (!= r r)
-      (fnan x y))
+      (return (fnan x y)))
+    r))
+
+(go/func FSqrt "FSqrt is sqrt(x) as SSE2's sqrtsd (one source: Table 4-7's single-operand rows, fnan of x and x): a NaN x\nquieted, a negative x the default NaN with FE_INVALID.\n" ^float64 [^float64 x]
+  (let [r (math/Sqrt x)]
+    (when (!= r r)
+      (return (fnan x x)))
     r))
 
 (go/func F32ToF64 "F32ToF64 is f as a double, a signaling NaN kept signaling.\n" ^float64 [^float32 f]
