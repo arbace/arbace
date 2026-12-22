@@ -4705,7 +4705,8 @@ the task's, and each construct has its fixture, refused at the base and equal to
    range. *Recommended and taken: (a).* C leaves an out-of-range conversion undefined; gcc (libgcc's __fixxfti) agrees with
    both in range only. A constant operand takes the checker's fold (818-D3), as before. Fixture c2r-ldouble-int128.c (every
    value at run time: 2^64, 2^126, 2^127, the largest below 2^128, 2^128, 1e40, the infinities, the default NaN, a
-   subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated).
+   subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated). *Amended by
+   item 481 (§15.20, 3): libgcc's __fixxfti, as ci's since CR12-P72; control `f80-i128-sat`.*
    *gcc 15.2's run of the fixture* (main, 2026-12-21, the queue's data/864p2/answers-amd64.txt; -O0 and -O2 the same): every
    in-range half equal to crt's, and out of range libgcc's values are neither crt's saturation nor the low bits, the signed
    and the unsigned conversion giving the same 128 bits:
@@ -5392,6 +5393,33 @@ of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing
   - `c2r-asm-input-effect.c`: an empty template whose input has an effect. ci's builder evaluates such an input since the
     user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` still keeps such a
     statement from the barriers, since a barrier prints nothing, so the shim holds the function.
+
+### 15.20 Item 481: long double and `_Complex` as ci's again (c2r-481-1222)
+
+c2r-ldouble.c and c2r-complex.c differed from ci's run since ci followed gcc 15.2 (doc/c/SPEC.md: queue 814's conversions,
+queue 836's folds, queue 840's sign builtins, c-complex-1222's complex arithmetic, CR12-P72's `__fixxfti`), and
+c2r-ldouble-int128.c since CR12-P72 too. gcc 15.2 on x86-64 decided each line for ci's side, at -O0 and -O2 (main,
+2026-12-22, the queue's data/c481: seven programs, every prediction but the `class` line's -O0 signbit, below). c2r moves
+with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
+
+1. **The constant fold** (818-D3's (c), now ci's): a long double constant expression the checker folds keeps its exact value
+   (`:ld` in `:c.res`, folded in x87's format and rounded once), which c2r takes as ci's builder does (`res-ld`: num.arith's
+   fold and `f80-folded`; cgo's `wide-folded` the same). `static long double third = 1.0L / 3;` is aaaaaaaaaaaaaaab. Control
+   `f80-fold-double` (the double's value: `third` a800, `third==t` 0). `f80-fold` (the run time's) no longer differs on
+   c2r-ldouble.c where the exact fold and one rounding at run time agree (below, the proof's count).
+2. **Long double to an integer of 64 bits or less**: doc/c/SPEC.md's table (fixWidth's x87 column, ci's `X87Fix` over crt's
+   `Fist` and `FistU64`): `c2r_rt::f80_fist(x, w)`, x87's fistp to 16, 32 or 64 bits under truncation (a NaN, an infinity, an
+   unsupported encoding or a value past the width's range the integer indefinite -2^(w-1)), the type's value its low bits,
+   and `f80_fistu64`, gcc's unsigned 64-bit sequence. Out-of-range values are undefined in C; gcc gives the hardware's
+   answer at both levels, and the fixture pins it with that reason beside it (main's default, built, not ruled by the user).
+   Controls `f80-fist-width` (every width fistp 64's low bits) and `f80-fistu64` (no two-step sequence).
+3. **Long double to `__int128`** (864-D3 amended): libgcc's `__fixxfti` and `__fixunsxfti` in x87's arithmetic, crt's
+   `fixxfti` and `fixunsxfti` (CR12-P72): `f80_fixti`, `f80_fixunsti`. Control `f80-i128-sat` (864's saturation, still
+   `f80_to_u128`); 864's `f80-i128-wrap` is retired with the saturation it mutated.
+4. **fabs and signbit of a long double** are bit operations on the sign (queue 840 in ci: IEEE 754's abs), `-0`'s and a
+   NaN's too. Control `f80-fabs-cmp` (818-D1's comparisons: `fabs nz` keeps its sign).
+5. **The fixture's `class` line** prints `!!` of `__builtin_signbitl` and `__builtin_signbit`: gcc's -O0 value is 512 (main's
+   run), -O2's and ci's 1; C asks only for a nonzero value.
 
 ## 16. CR6: the binary encoding and keys per unit
 
