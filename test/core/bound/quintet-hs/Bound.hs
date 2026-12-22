@@ -11,9 +11,10 @@ module Bound
   ( Edge, Prim, imported, Export, exported
   , Own, Borrow, borrow, Obj, Give (..), Lend (..)
   , ForeignError, foreignWorld, foreignText, ForeignExit
-  , enterExport, verdict, raiseForeign, foreignExit, kit
+  , enterExport, verdict, raiseForeign, refuse, foreignExit, endCall, kit
   ) where
 
+import Control.Concurrent (myThreadId)
 import Control.Exception hiding (TypeError, handle)
 import Data.Array.Byte (ByteArray)
 import Data.Char (ord)
@@ -23,6 +24,7 @@ import Data.Text (Text)
 import qualified Data.Text
 import Data.Typeable
 import Data.Word
+import GHC.Conc (ThreadId (..))
 import GHC.Exts
 import GHC.IO (IO (..))
 import GHC.Int (Int64 (..))
@@ -41,6 +43,7 @@ foreign import prim "boundary.home" home# :: Any -> Any -> State# RealWorld -> (
 foreign import prim "boundary.function" function# :: Any -> Any -> State# RealWorld -> (# State# RealWorld, Any #)
 foreign import prim "boundary.op" op# :: Any -> State# RealWorld -> (# State# RealWorld, Any #)
 foreign import prim "boundary.call" call# :: Any -> Any -> State# RealWorld -> (# State# RealWorld, Any #)
+foreign import prim "boundary.mine" mine# :: Any -> Any -> State# RealWorld -> (# State# RealWorld, Any #)
 foreign import prim "boundary.quiet" quiet# :: Any -> State# RealWorld -> (# State# RealWorld, Any #)
 
 -- | A crossing under way, the world's: what a trap names.
@@ -219,14 +222,18 @@ type family Obj (r :: Symbol) :: Type
 newtype Give r = Give (Obj r)
 newtype Lend r = Lend (Obj r)
 
+-- | An object of Haskell's own come in; the trap for a handle, another world's resource that the side declares as its own.
+mine :: Op -> Any -> IO Any
+mine (Op !o) c = prim (\p x -> mine# p x) o c
+
 instance KnownSymbol r => Edge (Give r) where
   ty = handle "own" (symbolVal (Proxy @r))
   put _ (Give x) = ret x
-  get _ c = pure (Give (unsafeCoerce c))
+  get op c = Give . unsafeCoerce <$> mine op c
 instance KnownSymbol r => Edge (Lend r) where
   ty = handle "borrow" (symbolVal (Proxy @r))
   put _ (Lend x) = ret x
-  get _ c = pure (Lend (unsafeCoerce c))
+  get op c = Lend . unsafeCoerce <$> mine op c
 
 -- | What Haskell gives out by name: its type's text, forced, and its call with carriers.
 data Export = Export String (Op -> [Any] -> IO Any)
@@ -325,10 +332,22 @@ foreignWorld (ForeignError w _ _) = w
 foreignText (ForeignError _ t _) = t
 
 raiseForeign :: Any -> Any -> Any -> IO a
-raiseForeign w t e = do
+raiseForeign w t e = foreignError w t e >>= throwIO
+
+foreignError :: Any -> Any -> Any -> IO ForeignError
+foreignError w t e = do
   w' <- get (Op e) w
   t' <- get (Op e) t
-  throwIO (ForeignError w' t' e)
+  pure (ForeignError w' t' e)
+
+-- | A call refused where it is made (an exception's text read, a transaction), its error raised as an asynchronous exception: what
+-- is under evaluation is put off, not failed, and goes on with the call (@again@) when it is asked for next.
+refuse :: Any -> Any -> Any -> IO Any -> IO Any
+refuse w t e again = do
+  x <- foreignError w t e
+  me <- myThreadId
+  throwTo me x
+  again
 
 -- | The program ends in another world, under Haskell's frames: an asynchronous exception, so that a handler of errors passes it
 -- by; one that takes it does not keep it.
@@ -340,6 +359,11 @@ instance Exception ForeignExit where
 
 foreignExit :: IO a
 foreignExit = throwIO ForeignExit
+
+-- | The end met by a thread that is not the running call's own (t): that one gets it, when it takes an exception; this one is killed,
+-- which forkIO's handler says nothing of.
+endCall :: ThreadId# -> IO a
+endCall t = throwTo (ThreadId t) ForeignExit >> throwIO ThreadKilled
 
 -- | What an exception that left a call is: another world's error, that world's end, Haskell's own exit, or an error by its text.
 data Verdict = Theirs Any | Ending | Exiting | Mine Str

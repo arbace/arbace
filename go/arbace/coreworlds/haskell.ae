@@ -18,7 +18,7 @@
     ^{:tag (slice hsSig)} sigs
     ^{:tag (map string (* hs/Con))} exports
 
-    ^{:tag hs/Value :doc "the edge module's functions, and its constructors by the kit's order\n"} enterF ^hs/Value verdictF ^hs/Value raiseF ^hs/Value exitF
+    ^{:tag hs/Value :doc "the edge module's functions, and its constructors by the kit's order\n"} enterF ^hs/Value verdictF ^hs/Value raiseF ^hs/Value refuseF ^hs/Value exitF ^hs/Value endF
     ^hs/Value true_ ^hs/Value false_
     ^{:tag (* hs/DataCon)} i64 ^{:tag (* hs/DataCon)} f64 ^{:tag (* hs/DataCon)} char ^{:tag (* hs/DataCon)} bytes ^{:tag (* hs/DataCon)} text ^{:tag (* hs/DataCon)} cons ^{:tag (* hs/DataCon)} raw ^{:tag (* hs/DataCon)} abroad
     ^hs/Value null))
@@ -73,7 +73,13 @@
 
     (hs/Primcall "boundary.call" (fn [^{:tag (* hs/Machine)} _ ^{:tag (slice hs/Value)} a] :results [hs/Expr (slice hs/Value)]
         (let [r (assert (* corebound/Ref) (hs/Whnf (aget a 0)))]
-          (.out w (+ "bound.fn " (.-Text (.-T r)) " of " (.Name (.-Home r))) (fn ^any [] (.CallRef (.-j w) r w (.given w (.-A (.-T r)) (aget a 1))))))))
+          (.out w (+ "bound.fn " (.-Text (.-T r)) " of " (.Name (.-Home r))) (aget a 1) (fn ^any [^hs/Value v] (.CallRef (.-j w) r w (.given w (.-A (.-T r)) v)))))))
+
+    (hs/Primcall "boundary.mine" (fn [^{:tag (* hs/Machine)} _ ^{:tag (slice hs/Value)} a] :results [hs/Expr (slice hs/Value)]
+        (when [(values _ ok) (assert corebound/Handle (hs/Whnf (aget a 1)))] ok
+          (return (.trap w (opOf (aget a 0)) (+ "a handle of another world's resource, its type in " (.-name w) " one of " (.-name w) "'s own objects (Give or Lend)"))))
+
+        (give (aget a 1))))
 
     (hs/Primcall "boundary.quiet" (fn [^{:tag (* hs/Machine)} _ ^{:tag (slice hs/Value)} a] :results [hs/Expr (slice hs/Value)]
         (.Quiet m)
@@ -156,7 +162,8 @@
         (range [_ f (lit (slice (struct
                   ^{:tag (* hs/Value)} at
                   ^string name))
-              (lit _ (addr (.-enterF w)) "enterExport") (lit _ (addr (.-verdictF w)) "verdict") (lit _ (addr (.-raiseF w)) "raiseForeign") (lit _ (addr (.-exitF w)) "foreignExit"))]
+              (lit _ (addr (.-enterF w)) "enterExport") (lit _ (addr (.-verdictF w)) "verdict") (lit _ (addr (.-raiseF w)) "raiseForeign") (lit _ (addr (.-exitF w)) "foreignExit")
+              (lit _ (addr (.-endF w)) "endCall") (lit _ (addr (.-refuseF w)) "refuse"))]
           (set! (values @(.-at f) _) (.global w (.-edge w) (.-name f)))
           (.root w @(.-at f)))
 
@@ -191,6 +198,9 @@
   (when (not (.-started w))
     (corebound/Wrong op "the world %s has not started" (.-name w)))
 
+  (when (.-ended w)
+    (corebound/Wrong op "%s's %s called after the program's end" (.-name w) name))
+
   (.export w op name))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -207,7 +217,7 @@
           (.Ret1 m (addr (lit hsOp op)))
           (return nil nil))
 
-        (.out w op (fn ^any [] (.Do (.-j w) im (.given w (.-P im) (aget a 1)))))))))
+        (.out w op (aget a 1) (fn ^any [^hs/Value v] (.Do (.-j w) im (.given w (.-P im) v))))))))
 
 (go/method given "given is a call's settled arguments, an object of Haskell's own resource held for the world it goes to (CR8-H6).\n" ^{:tag (slice any)} [^{:tag (* Haskell)} w ^{:tag (slice (* corebound/Itype))} ts ^hs/Value v]
   (let [xs (.items w v)
@@ -228,23 +238,26 @@
     (set! (.-Res h) res)
     h))
 
-(go/method out "out runs f, a call out of Haskell (op's) by the running thread. An error of the boundary's or of another world's is raised in\nHaskell (CR8-H7). Any other panic, another world's end, is kept, the first of them, raised in Haskell as a ForeignExit (or as\nthe ExitCode it is when it is Haskell's own), and again as itself where the call into Haskell returns.\n" [^{:tag (* Haskell)} w ^string op ^{:tag (func [] [any])} f] :results [hs/Expr (slice hs/Value)]
+(go/method out "out runs f of a, a call out of Haskell (op's) by the running thread. An error of the boundary's or of another world's is raised in\nHaskell (CR8-H7). Any other panic, another world's end, is kept, the first of them, raised in Haskell as a ForeignExit (or as\nthe ExitCode it is when it is Haskell's own), and again as itself where the call into Haskell returns. An end met by a thread\nthat call only forked ends the call too: its own thread gets the ForeignExit, the forked one is killed (Bound.hs's endCall).\n" [^{:tag (* Haskell)} w ^string op ^hs/Value a ^{:tag (func [hs/Value] [any])} f] :results [hs/Expr (slice hs/Value)]
   (let [m (.-M w)]
     (switch
       (case [(.-ended w)]
         (return (.trap w op "called after the program's end")))
       (case [(.IsQuiet m)]
-        (return (.trap w op "called while the text of an exception is read")))
+        (return (.refuse w op "called while the text of an exception is read" a f)))
       (case [(.InTransaction m)]
-        (return (.trap w op "called inside atomically: a transaction may run again, a call cannot be taken back"))))
+        (return (.refuse w op "called inside atomically: a transaction may run again, a call cannot be taken back" a f))))
 
-    (let [(values v t p) (catching f)]
+    (let [(values v t p) (catching (fn ^any [] (f a)))]
       (when (!= t nil)
         (return (.raise w t)))
 
       (when (!= p nil)
         (when (== (.-pending w) nil)
           (set! (.-pending w) p))
+
+        (when [(values t own) (.CallThread m)] (not own)
+          (return (.Tail m (.-endF w) t nil)))
 
         (when [(values x ok) (assert (* HsExit) p)] (and ok (== (.-w x) w))
           (return (.Raise m (.-V (.-Exc x)))))
@@ -263,11 +276,19 @@
   (.Tail (.-M w) (.-raiseF w) (con (.-raw w) (.-World t)) (con (.-raw w) (.-Msg t)) t nil))
 
 (go/method trap "trap raises op's trap in Haskell.\n" [^{:tag (* Haskell)} w ^string op ^string msg] :results [hs/Expr (slice hs/Value)]
+  (.raise w (trapOf op msg)))
+
+(go/method refuse "refuse raises op's trap for a call that may be made elsewhere, as an asynchronous exception: a lazy value whose evaluation the\ncall is part of goes on with the call when it is next asked for, where trap would leave it the error for good.\n" [^{:tag (* Haskell)} w ^string op ^string msg ^hs/Value a ^{:tag (func [hs/Value] [any])} f] :results [hs/Expr (slice hs/Value)]
+  (let [t (trapOf op msg)
+      again (hs/NewAction (fn [^{:tag (* hs/Machine)} _ ^hs/Value a] :results [hs/Expr (slice hs/Value)] (.out w op a f)) a)]
+    (.Tail (.-M w) (.-refuseF w) (con (.-raw w) (.-World t)) (con (.-raw w) (.-Msg t)) t again nil)))
+
+(go/func trapOf ^{:tag (* corebound/Thrown)} [^string op ^string msg]
   (let [(values _ t _) (catching (fn ^any []
           (corebound/Wrong op "%s" msg)
           nil))]
 
-    (.raise w t)))
+    t))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; calls into Haskell
@@ -320,6 +341,9 @@
       (return nil (mine (.textOf w (aget (.-F c) 0)))))))
 
 (go/method Call "Call calls f, an export of the side's or a function of Haskell's that crossed, on a new thread of the machine (CR8-H5).\n" [^{:tag (* Haskell)} w ^{:tag (* corebound/Entry)} e ^any f ^{:tag (slice any)} args] :results [any (* corebound/Thrown)]
+  (when (.-ended w)
+    (return nil (trapOf (.Op e) (+ "a function of " (.-name w) "'s called after the program's end"))))
+
   (let [x (.exportOf w f)
       text (hsString (aget (.-F x) 0))
       as (make (slice hs/Value) (len args))]
@@ -448,7 +472,10 @@
   (switch (.-K t)
     (case ["own" "borrow"]
       (when [(values h ok) (assert corebound/Handle v)] ok
-        (return h))))
+        (return h))
+
+      (when [(values _ ok) (assert (* hs/Held) v)] ok
+        (corebound/Wrong op "an object of %s's own, where the resource is another world's: no %s" (.-name w) (.-Text t)))))
 
   (let [(values c ok) (assert (* hs/Con) v)]
     (when (not ok)

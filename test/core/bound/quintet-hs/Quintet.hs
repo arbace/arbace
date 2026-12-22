@@ -405,6 +405,13 @@ rows = do
   row (scm_down 3)
   -- transactions
   row (atomically (unsafeIOToSTM (ml_succ 1)))
+  -- a lazy value whose call was refused there, or while an exception's text was read, is put off, not failed
+  let p = unsafePerformIO (ml_succ 1)
+      msg = unsafePerformIO (show <$> ml_succ 41)
+  row (atomically (pure $! p))
+  row (pure p)
+  row (scm_said (\_ -> throwIO (userError msg)) 1)
+  row (pure msg)
   -- threads: one of its own calls out; one runs while a callback does; an exception waits for the return of the call it finds
   row (do { v <- newEmptyMVar; _ <- forkIO (ml_succ 9 >>= putMVar v); takeMVar v })
   row (do
@@ -453,6 +460,37 @@ hs_exit_twice = exported ((\n -> ml_exit n `catch` (\e -> const (ml_exit (n + 1)
 hs_exit_then_call = exported ((\n -> ml_exit n `catch` (\e -> const (ml_call_hs n) (e :: SomeException))) :: Int -> IO Int)
 hs_exit_success = exported ((\_ -> exitSuccess) :: Int -> IO Int)
 hs_exit_forked = exported ((\n -> do { v <- newEmptyMVar; _ <- forkIO (void (ml_exit n `catch` ignore) >> putMVar v 5); takeMVar v }) :: Int -> IO Int)
+-- the end met by a forked thread while the call's own never waits for it: 1 in looped when that one was left to run on
+hs_exit_loop = exported ((\n -> do
+  _ <- forkIO (void (ml_exit n))
+  let loop :: Int -> IO ()
+      loop i = if i == 0 then writeIORef looped 1 else threadDelay 5000 >> loop (i - 1)
+  loop 400
+  pure 0) :: Int -> IO Int)
+hs_looped = exported (readIORef looped :: IO Int)
+looped :: IORef Int
+looped = unsafePerformIO (newIORef 0)
+{-# NOINLINE looped #-}
+-- a cycle through Scheme and OCaml, with (1) and without (0) a weak pointer on Haskell's object in it
+hs_cycle = exported ((\weak -> do
+  r <- newIORef pure
+  if weak == 1 then void (mkWeakIORef r (pure ())) else pure ()
+  let f x = do { g <- readIORef r; if x > 100 then pure x else g (x + 50) }
+  (_, _, _, h) <- scm_via ((1, True, 1), ("", fromList []), [1], f)
+  (_, _, _, k) <- ml_via ((1, True, 1), ("", fromList []), [1], h)
+  writeIORef r k
+  k 1) :: Int -> IO Int)
+-- a resource of OCaml's declared as Haskell's own
+type instance Obj "box" = IORef Int
+hs_give_box = exported ((\n -> do { Give b <- box_give n; readIORef b }) :: Int -> IO Int)
+box_give :: Int -> IO (Give "box")
+box_give = imported ml_new#
+hs_send_box = exported ((\n -> newIORef n >>= box_drop . Give) :: Int -> IO ())
+box_drop :: Give "box" -> IO ()
+box_drop = imported drop_box#
+-- a call out by the machine itself, once the program has ended: whether it was refused as such
+afterEnd :: IO Bool
+afterEnd = (False <$ ml_succ 1) `catch` (\e -> evaluate (foreignText e == "bound.import ml_succ: called after the program's end"))
 hs_call_ml = exported ((fmap fromInteger . ml_succ . toInteger) :: Int -> IO Int)
 hs_make = exported ((\n -> pure (\x -> pure (x + n))) :: Int -> IO (Int -> IO Int))
 

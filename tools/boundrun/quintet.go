@@ -285,9 +285,10 @@ func (q *quintet) controls() bool {
 			return -1, q.hs.Ends(x), x
 		}
 	}
+	var v any
 	code, _, other := exitOf("hs_exit_via", 7)
 	row("exit-through-hs", code == 7, fmt.Sprintf("OCaml's exit 7 under a handler of every exception: the exit's code %d (%v)", code, other))
-	v, _ := q.callHs("hs_asynchronous")
+	v, _ = q.callHs("hs_asynchronous")
 	row("end-asynchronous", v != nil && q.hs.Lift("boundrun", s64, v) == any(int64(1)), fmt.Sprintf("that end in Haskell's handler, an asynchronous exception (1), an error (0): %v", q.hs.Lift("boundrun", s64, v)))
 	code, _, other = exitOf("hs_exit_twice", 7)
 	row("first-end", code == 7, fmt.Sprintf("OCaml's exit 7, then its exit 8 from the handler that caught it: the exit's code %d (%v)", code, other))
@@ -295,6 +296,9 @@ func (q *quintet) controls() bool {
 	row("end-kept", code == 7, fmt.Sprintf("OCaml's exit 7, its handler's call into OCaml and Haskell after it: the exit's code %d (%v)", code, other))
 	code, _, other = exitOf("hs_exit_forked", 7)
 	row("end-forked", code == 7, fmt.Sprintf("OCaml's exit 7 in a thread the call forked: the exit's code %d (%v)", code, other))
+	code, _, other = exitOf("hs_exit_loop", 6)
+	v, _ = q.callHs("hs_looped")
+	row("end-forked-loop", code == 6 && q.hs.Lift("boundrun", s64, v) == any(int64(0)), fmt.Sprintf("OCaml's exit 6 in a forked thread, the call's own in a loop: the exit's code %d (%v), the loop run out: %v", code, other, q.hs.Lift("boundrun", s64, v)))
 	_, own, _ := exitOf("hs_exit_success", 0)
 	row("exit-success", own, fmt.Sprintf("exitSuccess out of a call: Haskell's end of the program %v", own))
 	v, msg := q.callHs("hs_call_ml", 1)
@@ -332,14 +336,41 @@ func (q *quintet) controls() bool {
 		_ = held.(*corebound.Ref).F
 	}()
 	row("let-go", q.m.HeldLive() == before, fmt.Sprintf("the reference dropped: %d held values, as before (%d)", q.m.HeldLive(), before))
+	// a cycle through three worlds is Go's collector's, but for one hsi's weak pointer has a key in (CR8-H6)
+	round := 0
+	cycles := func(weak int64) int {
+		q.callHs("hs_cycle", weak) // the export's own root, before the count
+		n := q.m.HeldLive()
+		for i := 0; i < 20; i++ {
+			if v, msg := q.callHs("hs_cycle", weak); msg == "" && q.hs.Lift("boundrun", s64, v) == any(int64(119)) {
+				round++ // called around the cycle until past 100: x + 118 for an x to 50, each via adding 1 at each of its two calls
+			}
+		}
+		return q.m.HeldLive() - n
+	}
+	plain := cycles(0)
+	good := plain < 5 && round == 20
+	weak := cycles(1)
+	row("cycle", good, fmt.Sprintf("20 cycles through Scheme and OCaml: %d held values left; with a weak pointer on each %d (the limit stated in CR8-H6)", plain, weak))
+	_, msg = q.callHs("hs_give_box", 9)
+	_, sent := q.callHs("hs_send_box", 9)
+	row("own-of-another", strings.Contains(msg, "bound.import ml_new: a handle of another world's resource") && strings.Contains(sent, "an object of hs's own"),
+		"OCaml's box declared Haskell's own, received and sent: "+msg+"; "+sent)
 	// a constant that only an export reaches, through a collection of the machine's constants
 	q.callHs("hs_tick", 1)
 	again := q.m.CollectCAFs()
 	v, msg = q.callHs("hs_tick", 1)
 	row("export-state", again > 0 && msg == "" && q.hs.Lift("boundrun", s64, v) == any(int64(2)), fmt.Sprintf("a top-level IORef counted to 1, %d constants made anew, counted again: %v %s", again, q.hs.Lift("boundrun", s64, v), msg))
-	// after the program's end: a call out is refused
+	// after the program's end: a call out is refused, a call in by name or by a function kept from before
+	after, _ := q.m.ReplGlobal("main:Quintet/afterEnd")
+	kept := q.hs.Named("boundrun", "hs_square")
 	q.hs.End(nil, 0)
-	_, msg = q.callHs("hs_call_ml", 1)
-	row("after-end", strings.Contains(msg, "called after the program's end"), "a call out after the end: "+msg)
+	x, _, raised := q.m.InCall(after)
+	refused, isCon := hs.Whnf(x).(*hs.Con)
+	row("after-end", !raised && isCon && strings.HasSuffix(refused.DC.Name, "/True"), fmt.Sprintf("a call out after the end, refused as such: %s", hs.ShowShallow(hs.Whnf(x))))
+	_, t := q.hs.Call(nil, kept, []any{q.hs.Lower("boundrun", s64, int64(1))})
+	r = caught(func() { q.hs.Named("boundrun", "hs_square") })
+	row("after-end-in", t != nil && strings.Contains(t.Error(), "called after the program's end") && r != nil && strings.Contains(fmt.Sprint(r), "called after the program's end"),
+		fmt.Sprintf("a call in after the end: %v; by name: %v", t, r))
 	return ok
 }
