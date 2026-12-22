@@ -4,9 +4,11 @@
    alias. gcc makes the alias thread-local too, and ld refuses the Rust's plain reference of it ("TLS definition ...
    mismatches non-TLS reference", main's gcc answer to the review's r12). The shim no longer owns a thread-local object, so
    a function naming one is outlined, the object the Rust's; shim_t's operand is an expression (a unary plus, which ci's
-   lowering of fsqrt takes), so shim_t is refused, the reason naming both. ci prints `8.000`. Expected: refused c2r-asm,
-   shim_t's reason pinned.
-   c2r-expect: shim_t c2r-asm asm, no C shim: it names the file-scope object t_cal, thread-local, the Rust's reference of its alias not; not outlined: the asm operand (+ t_cal) not a name
+   lowering of fsqrt takes), so shim_t was refused, the reason naming both. Item 480: since K3-S7 (§15.19 item 10) the shim
+   evaluates an operand that is an expression of names as written, `"0" (+*c2r_p1)`, t_cal passed by address and still the
+   Rust's (a plain static, as any thread-local object c2r prints today: ci's one thread), so shim_t is outlined and the
+   program translates and runs as ci runs it. ci prints `8.000`.
+   c2r-run: equal
    Arbace's own, EPL-1.0. */
 #include <stdio.h>
 

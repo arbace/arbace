@@ -420,3 +420,30 @@ reports/804-k3-answers.md. kernel-demo has no remote. Moving its files or the st
     27 `.S` and these two `.pi.o`. Each compiles with `-fPIC` and the usual `-include` set into NAME.o, then
     `objcopy --prefix-symbols=__pi_` makes NAME.pi.o; `tus()` kept only members whose `.cmd` compiles a `.c` directly. They can
     join the ladder by that post-step (§5's note). `la57toggle` is a `.S`.
+
+## 8. K3-S7: the first ten, measured (k3-first10-1222, 2026-12-22)
+
+The ten units of K3-D8 print whole, compile, link and boot, all ten in one kernel (the demo's `bin/run-k3 rung r03`): 92 of the
+transcript's 129 lines byte for byte, 37 in their recorded classes, no problem. No function of the ten is refused. c2r's rules,
+their fixtures and the decisions K3-D9 to K3-D13: SPEC §15.19; the driver and its records: the demo's `plan/K3.md`.
+
+| unit | functions | S | V | U | C (the shim's) | statements outlined | file-scope asm | .text, Rust's / gcc's |
+|---|---|---|---|---|---|---|---|---|
+| lib/ctype.c | 0 | | | | | | 1 | data alone |
+| lib/hexdump.c | 7 | 1 | 4 | 2 | 0 | 0 | 7 | 1709 / 1213 |
+| lib/cmdline.c | 7 | 1 | 3 | 3 | 0 | 0 | 4 | 1036 / 863 |
+| lib/sort.c | 15 | 4 | 8 | 2 | 1 | 0 | 4 | 910 / 837 |
+| lib/string.c | 35 | 2 | 29 | 2 | 2 | 1 | 27 | 1859 / 1645 |
+| lib/kstrtox.c | 37 | 4 | 8 | 24 | 1 | 0 | 24 | 2620 / 2365 |
+| lib/bitmap.c | 70 | 8 | 53 | 2 | 7 | 2 | 32 | 2999 / 2836 |
+| kernel/printk/printk_ringbuffer.c | 91 | 10 | 54 | 21 | 6 | 1 | 0 | 5095 / 4116 |
+| init/do_mounts.c | 40 | 15 | 20 | 3 | 2 | 1 | 0 | 1842 / 1870 (.init.text) |
+| kernel/panic.c | 111 | 23 | 71 | 7 | 10 | 6 | 15 | 1814 / 1336 |
+
+Three rungs: r01 (ctype), r02 (the first eight), r03 (the ten). Two mutants of a unit are refused by the boot's judge (a digit
+table's entries exchanged in hexdump, string's bounded copy one byte short); a third, cmdline splitting no `name=value`,
+**passes**: the boot takes its console without it. So a rung proves what the boot runs and prints, no more (K3-Q5's executed set
+is still not measured); below it stand gcc's and rustc's types, objtool, and the symbols' comparison.
+
+What S7 leaves: the executed set; the `.pi` objects (K3-Q11); a const object in .rodata (K3-D12); the objtool warning of
+`__kmalloc_index`'s outlined statement (an unreachable instruction after its trap, in do_mounts and panic).

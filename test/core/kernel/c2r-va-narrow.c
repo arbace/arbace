@@ -2,7 +2,9 @@
    unsigned short, float; gcc's build traps when it is reached), read as ci reads it (queue 864, round 15): ci's va_arg is a
    place of the type at the next 8-byte slot (build.ae's va-arg), its low bytes, so the promoted int's narrowed value, and a
    float the low 32 bits of the promoted double. c2r reads the slot VaList passes (next_arg of i32, or f64) and narrows it the
-   same way: `as i8`, `as u16`, f32::from_bits of the double's low half. */
+   same way: `as i8`, `as u16`, f32::from_bits of the double's low half.
+   Item 423: every function translated and run as ci runs it, pinned (c2r-sample refused none of it silently):
+   c2r-run: equal */
 #include <stdarg.h>
 #include <stdio.h>
 
