@@ -157,7 +157,7 @@
                (into (set (keys fixed)) (for [f fields :when (vector? f)] (second f)))])
             c/kinds))
 
-(defn- kind-of [opname ocls rcls as]
+(defn kind-of [opname ocls rcls as]
   (let [cands (filter (fn [[_ _ _ _ fixed]] (every? (fn [[kk v]] (= v (get as kk))) fixed))
                       (by-sig [opname ocls rcls (set (keys as))]))]
     (when (= 1 (count cands)) (first cands))))
@@ -198,6 +198,7 @@
 (def env-wslots 26)
 (def env-fflags 27)
 (def env-round 28)
+(def env-tls 29)              ; an executable's alone (§29.1): the thread's thread-locals less their addresses in the file
 (def record-words
   "A native call's record at the arena's top, below the callee's slots: the return address, the caller's slots, base,
   function and C stack pointer, its float slots (the context's word 25, queue 692) and its wide registers' native area (the
@@ -284,7 +285,7 @@
 (def ^:dynamic *wrets* {})     ; a function whose every wide return's type is known -> that type (unit-wrets, queue 862)
 
 ;; cr12-regs-1222 (BACKEND-PILOT.md §30): the register allocator
-(defn- regs-of [m] (or ({"off" :off "block" :block "loop" :loop} m) (throw (ex-info (str "--regs " m ": off, block or loop") {}))))
+(defn regs-of [m] (or ({"off" :off "block" :block "loop" :loop} m) (throw (ex-info (str "--regs " m ": off, block or loop") {}))))
 (def ^:dynamic *regs-mode* (regs-of (or (System/getenv "CORE_KERNEL_REGS") "off")))
                                ; emit --regs, or where nothing says it CORE_KERNEL_REGS: off (every slot in memory, P7 (b)'s held values), block (values held across exits
                                ; within a block), loop (and each loop's slots in registers)
@@ -722,7 +723,7 @@
           (swap! *pending* dissoc a))
         (finish-op! op)))))
 
-(defn- spill-all!
+(defn spill-all!
   "Every held value into its slot, its register freed: before control, a label, a call, a return."
   []
   (when-let [held (and *pending* (seq @*pending*))]
@@ -778,6 +779,8 @@
   "A table operation's template, or (P6 (b)) when the reading refuses it, its step, the template's partial code taken back."
   [op opts]
   (cond
+    ;; an executable's own: a format the ISA has no instructions for (§29.3), a pack's count (§29.4)
+    (and *exe* ((:own *exe*) op)) nil
     (regs?) (regs-table! op opts)
     (not *fallback*) (table-op! op opts)
     :else
@@ -1045,7 +1048,10 @@
                        (let [yes (label!) no (label!) end (label!) r (alloc!)]
                          (slot-ld! r (slot-of (first args)))
                          (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes))
+                         ;; (an executable's region has every temporary: a call in it has no step to fall back on)
+                         (when *exe* (release! r))
                          (let [y (value-region! opname (rs 0))]
+                           (when *exe* (swap! *free* (fn [l] (apply list (remove #{r} l))))) ; r itself again
                            (slot-ld! r y)
                            (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes)))
                          (if (= opname 'scf.and) (b! yes) (b! no))
@@ -1157,7 +1163,10 @@
   known type or of more limbs than the area's registers)."
   [c as args ocls]
   (let [sret (when-let [[sv off] (:sret as)] (when-not (zero? (lng sv)) (lng off)))
-        marks (:args as)]
+        marks (:args as)
+        ;; an executable's __builtin_va_arg_pack, the last argument (§29.4): the caller's own further arguments copied as they lie
+        pack (and *exe* (= :pack (last marks)) (:variadic c))
+        marks (if pack (vec (butlast marks)) marks)]
     (when (and (or (nil? marks) (= (count marks) (count args))) (not-any? keyword? marks))
       (let [xs (mapv vector args (or marks (repeat nil)) ocls)
             xs (if sret (into [[nil nil :sret]] xs) xs)
@@ -1188,7 +1197,7 @@
                                   :else nil)))
                             {:plan [] :va 0} extra)]
             (when (and (every? some? fixed) vas (<= (:va vas) (max-aggregate)))
-              {:plan (into fixed (:plan vas)) :va (:va vas)})))))))
+              {:plan (into fixed (:plan vas)) :va (:va vas) :vn (count extra) :pack-arg pack})))))))
 
 ;; ci's bit natives (go/arbace/ci/builtins.ae: __builtin_clz, ctz, popcount and parity of 32 and 64 bits, bswap; musl's
 ;; a_ctz_64 and a_clz_64) as expressions of the table's body language, so every ISA's reading takes them (CR12-P57): no
@@ -1582,7 +1591,7 @@
                ;; not one reading ci's own list of them (Frame.VArgs: __builtin_va_arg_pack and its length), which a natively
                ;; called frame has not
                ;; (emit --vargs-any, a control, leaves the test out)
-               (or (:vargs-any *abi-mutants*)
+               (or (:vargs-any *abi-mutants*) *exe*
                    (not-any? (fn [o] (or (= 'core.va-pack-len (k/op-name o))
                                          (some #{:pack} (:args (:attrs (k/op-opts o))))))
                              ops))
@@ -1601,6 +1610,8 @@
       {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :NW NW :wstride stride :frame (lng (:frame as 0)) :rets rets
        :wret (if *exe* (when (seq wrets) (wjoin wrets)) (when (= 1 (count (distinct wrets))) (first wrets)))
        :ret-agg (boolean (some (fn [o] (and (= 'core.return (k/op-name o)) (agg-ret? o))) ops))
+       ;; whether it reads its own further arguments as a pack: an executable's caller leaves their bytes and count (§29.4)
+       :pack (boolean (some (fn [o] (or (= 'core.va-pack-len (k/op-name o)) (some #{:pack} (:args (:attrs (k/op-opts o)))))) ops))
        :ret-f32 (not (zero? (lng (:ret-f32 as 0)))) :variadic (not (zero? (lng (:variadic as 0))))
        :params (mapv (fn [p] (or (wide-param p max-limbs) (agg-param p) (scalar-param p)
                                  (if (= 3 (count p))
