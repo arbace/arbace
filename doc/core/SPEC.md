@@ -26642,9 +26642,13 @@ claimed, a tie broken, stp's offset as its field's bits (126, not -2), a logical
 the bits its element ignores, an immediate beyond its field, a W register in an X record, a class left out. Then a64i judges
 (CRS23-A3-B7): each fixture word's record printed (`arbace.asm.arm64.print`, the table's asm strings filled by LLVM's printer
 methods), read by a64i's `FromForm` and held to a64i's own `Decode` of the word (`Inst.Key`), and the same for a sample of the
-tools' host's code (stage 0's .text, every 997th word: 64,518 words, 2026-12-22: all decoded and encoded back to their bytes, 64,514
-equal to a64i's, 4 not printed, none different, none a64i decodes and Arbace not); its control sets each sampled word against the
-next one's form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB).
+tools' host's code (stage 0's .text, every 997th word). words-check's line names every kind, and they add up to the words: equal,
+different, not lowered (a64i decodes the word but cannot read Arbace's form), not printed (Arbace's printer cannot spell the
+record), a64i has not (a64i calls it undefined; never a pass), and the unallocated words where the two agree or disagree. On
+2026-12-22 the classes' 284 words: 61 equal, 1 not lowered (RPRFM: a64i takes it for a hint and has no `rprfm` form), 222 a64i
+has not, none different or unprinted; stage 0's 64,518 words: all decoded and encoded back to their bytes, all 64,518 equal to
+a64i's (FMOV's immediates among them, printed #%.8f as LLVM does). Its control sets each sampled word against the next one's
+form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB).
 
 ### 42.2 On the core
 
@@ -26697,4 +26701,5 @@ have.
 - **CRS23-A3-B7, a64i as the second judge.** a64i decodes the base instructions alone (no SIMD beyond its own, no SVE, SME or
   system registers' names): a word a64i calls undefined that Arbace decodes is counted as "a64i has not", never a pass; the
   system records (MRS, MSR, MRRS, MSRR, SYS*, MSRpstate*) and those with features (`:preds`) are marked so, and a word a64i
-  decodes but Arbace does not is a disagreement that fails. A record the printer cannot spell yet (`?`) is counted, not judged.
+  decodes but Arbace does not is a disagreement that fails. A record the printer cannot spell (`?`, none on 2026-12-22) and a form
+  a64i cannot read (not lowered) are counted by name, not judged.

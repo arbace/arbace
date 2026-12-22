@@ -2,7 +2,9 @@
   "A decoded arm64 instruction (arbace.asm.arm64.decode's record and operands) as GNU text, for a64i's judge (CRS23 A3; doc/core/SPEC.md
   §42): the record's :asm, its first variant, with each operand as LLVM 23.1.5's AArch64InstPrinter prints it (printOperand,
   printImm, printImmHex, printImmScale, printUImm12Offset, printAddSubImm, printLogicalImm, printShifter, printShiftedRegister,
-  printArithExtend, printMemExtend, printAlignedLabel, printAdrAdrpLabel, printCondCode, printBarrierOption, printPrefetchOp;
+  printArithExtend, printMemExtend, printAlignedLabel, printAdrAdrpLabel, printCondCode, printBarrierOption, printPrefetchOp,
+  printVectorIndex, printTypedVectorList of one register, printPostIncOperand, printComplexRotationOp, printFPImmOperand (#%.8f),
+  printRPRFMOperand;
   written again from the printer's behaviour, no code copied), in the record's own spelling, never an alias's (`orr x0, xzr, x1`,
   not `mov x0, x1`). A branch's or adr's label is a byte offset from the instruction (`b #-16`), adrp's the pages' bytes. An
   operand whose printer is not here gives nil: the instruction is not printed, and the judge counts it apart."
@@ -33,6 +35,14 @@
         (if (= width 64) p (bit-and p 0xffffffff))
         (recur (bit-or p (bit-shift-left p sz)) (* 2 sz))))))
 
+(defn fp-imm
+  "An 8-bit FP immediate's value (the Arm ARM's VFPExpandImm): (-1)^a (16 + efgh)/16 2^n, n from bcd (000 1, ..., 011 4,
+  100 -3, ..., 111 0)."
+  ^double [^long v]
+  (let [s (bit-and (bit-shift-right v 7) 1) e (- (bit-xor (bit-and (bit-shift-right v 4) 7) 4) 3) m (bit-and v 15)
+        x (* (/ (+ 16.0 m) 16.0) (Math/pow 2.0 (double e)))]
+    (if (= s 1) (- x) x)))
+
 (defn- arg-of [^String p]
   (when-let [[_ a] (re-find #"<([^>]*)>" p)] (mapv str/trim (str/split (str/replace a "'" "") #","))))
 
@@ -41,9 +51,13 @@
   [insn ty v sp?]
   (let [o (get (:operands (d/table)) ty) p (or (:print o) "")]
     (cond
-      (#{:rc :regop} (:kind o)) (case p
+      (#{:rc :regop} (:kind o)) (case (first (str/split p #"<"))
                                   ("" "printOperand") (reg-name v)
                                   "printVRegOperand" (when-let [n (reg-name v)] (str "v" (subs n 1)))
+                                  "printPostIncOperand" (if (= 'XZR v) (str "#" (first (arg-of p))) (reg-name v))
+                                  "printTypedVectorList" (let [[n k] (arg-of p)]
+                                                           (when-let [r (reg-name v)]
+                                                             (when (= n "0") (str "{v" (subs r 1) "." (str/replace k "'" "") "}"))))
                                   nil)
       (not (integer? v)) nil
       :else
@@ -67,6 +81,10 @@
                                (str (if signed "sxt" "uxt") k (when shift (str " #" amt)))))
           "printBarrierOption" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :db])) (str "#" v))
           "printPrefetchOp" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :prfm])) (str "#" v))
+          "printVectorIndex" (str "[" v "]")
+          "printComplexRotationOp" (let [[a r] (arg-of p)] (str "#" (+ (* v (Long/parseLong a)) (Long/parseLong r))))
+          "printFPImmOperand" (str "#" (format "%.8f" (fp-imm v)))
+          "printRPRFMOperand" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :rprfm])) (str "#" v))
           nil)))))
 
 (defn- complex-text
