@@ -22294,7 +22294,7 @@ The census of 2026-12-22, after the second slice, by run (1,240 of the three cor
 Lowered is not run, and not passed: 1,203 counts the programs the lowering takes. Of them 242 have run on the evaluator and been
 judged by their own CHECK lines (200 eval, 7 runner, 35 synth; every one of the 104 sparse files at least once), and 242 end as mliri's
 record; two of these, ArmSME's outerproduct-f32.mlir#17 and outerproduct-f64.mlir#17, failed in the non-author review's sixty and were cured
-after it. Most ran before the last changes and were not run again; the 35 those changes can reach were. The other 961 have been run by
+after it. Most ran before the last changes and were not run again; 35 were, one a file the changes can reach. The other 961 have been run by
 nobody: owed. As machine code (amd64, arbace.kernel.native as it stands): three
 runs of the first slice's sample, every function native, the output and the status the evaluator's.
 
