@@ -24213,9 +24213,12 @@ no new program, nothing the expectations judge changes. (b) A program of its own
   (`bound-sample duo trio quartet compiled`, 15:36:31 to 15:41:40 UTC, rc 0, both executables built again): every row, count, control
   and mutant as above; `test/gate/go-packages-test.bash` rc 0 (19 lists closed under imports). The build links the core build's
   packages by name, so the move needed nothing of it.
-- **Not built**: JavaScript's side compiled (mc-js-1222); C's flat unit compiled (§12.5's compiler) in the program; the step in the gate
-  (CR8-M20, not built for the core runs either: it would be `bound-sample duo trio quartet compiled` in core-bound's command, its inputs
-  gaining go/arbace/{oi,coreocaml,coreworlds,corejs,corepy,py} and arbace/kernel/managedc's, with jsi's and pyi's builds); amd64, not run.
+- **The step** (after main's core-steps-1222, §37): `core-bound-compiled`, `:full`, `:needs [core-bound]`, `bound-sample compiled`,
+  its inputs core-bound's (whose build it links) with `bin/build-go` and `bin/lib/build-go/`; its controls waived as the verb's own
+  (the count's three and the three mutants), §37.1's row. core-bound names quartet with the other worlds (CS3, P5: `bound_worlds`
+  gains quartet, whose .expect cr8-py-1222 added) and its inputs gain what quartet's build hashes (coreunits, corepy, pyi's runtime
+  and python-build's key).
+- **Not built**: JavaScript's side compiled (mc-js-1222); C's flat unit compiled (§12.5's compiler) in the program; amd64, not run.
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 
@@ -24263,6 +24266,7 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
 | core-js-run-shim | `js-run-shim` | :full | MEASURED: 30 s with --record (js-shim-881-1222) | not measured | 3 |
 | core-kernel-flat | `flat` | :weekly heavy | ESTIMATED: hours, from about 50 s a musl-linked program (core-passes-1222) | GOMEMLIMIT 3 GiB a worker | 6 |
 | core-bound (widened) | `bound`, `bound-sample bzip2 mixed sources` and every world | :full (as before) | MEASURED: duo 8 s, trio 7 s with the build kept (cr8-js-1222); cross not measured alone | ESTIMATED 4 GiB | 4 |
+| core-bound-compiled (cr8-mc-1222, §36.24) | `bound-sample compiled`: the worlds' managed sides compiled, the count held, the controls and three mutants | :full, after core-bound | MEASURED: 2 min 37 s with its four builds, 26 s with them kept (cr8-mc-1222, load 15) | not measured | 4 |
 
 - **:mem-gib**: the last column is the data's figure, the memory lanes' reservation and the cap `bin/gate-policy mem` gives a
   verb's own GOMEMLIMIT default (java-klass's, core-steps-1222's fix round). It is at or above every figure measured in the
