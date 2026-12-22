@@ -2257,8 +2257,9 @@ arbace.cpp.lower lowers it for ci (llvmi's `*ci*`), its node program the same co
   ci: gp_offset 48 and fp_offset 176 (every register used, so clang's inline va_arg code takes the overflow path),
   overflow_arg_area ci's own va_list (`vastart` at offset 8: the frame's first variadic slot) and reg_save_area none;
   `llvm.va_copy` copies its 24 bytes; `llvm.va_end` is nothing. The `va_arg` instruction is `vaarg` at the overflow area (the
-  next slot, the area advanced by the size rounded to 8). A va_list given to libc's v* functions (the lowering's
-  `va-list-args`) is passed as its overflow area, ci's va_list. A place given to va_start or va_copy takes at least 24 bytes
+  next slot, the area advanced by the size rounded to 8). A va_list given to libc's v* functions
+  is passed as its address, ci's va_list being the same struct since after-tag 276 (native-runtime-1222; its overflow area was
+  passed before, which C's `vsnprintf` then read as the struct). A place given to va_start or va_copy takes at least 24 bytes
   aligned 8 (the lowering's small-tails: IR written for lli's interpreter allocates one pointer).
 - **blockaddress and indirectbr.** A block's address is a token, a small integer distinct for each (function, block) of the
   module, numbered from 1 over the globals then the defines in the module's order (the composed path's order in 20041214-1,
@@ -2297,8 +2298,8 @@ layout) on the three sides, each its header's lines; llvm-dl32-ptr.ll (i686's la
 
 **The controls** (`*eh-mutant*`, set by `DIRECT_EH_MUTANT` in llvm-direct's control loop, 820-eh-5): `fpclass-quiet` (a NaN's
 quiet bit read inverted), `frexp-no-exp` (the exponent written over the fraction's field), `sat-wraps` (uadd.sat not
-saturated) on llvm-intrin.ll; `va-overflow-at-0` (ci's va_list written at the va_list's start), `vlist-struct` (vprintf given
-the va_list's address) on llvm-va.ll; `indirectbr-next` (each destination's token one off), `ptrtoint-whole` (the truncation
+saturated) on llvm-intrin.ll; `va-overflow-at-0` (ci's va_list written at the va_list's start), `vlist-area` (vprintf given
+the va_list's overflow area) on llvm-va.ll; `indirectbr-next` (each destination's token one off), `ptrtoint-whole` (the truncation
 dropped: caught by a zext of a truncated address, every other use wrapping it again), `odd-container` (an i24's store writing its container's 4 bytes) on llvm-misc.ll: each run must fail its fixture on ci
 and on the evaluator; `layout-any` (another layout taken whatever the module observes): llvm-dl32-ptr.ll must then be emitted.
 The rules without a control of their own: returnaddress (0 at every call site compares equal, as LLVM's same site does: the
