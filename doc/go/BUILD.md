@@ -189,33 +189,61 @@ c2j's tree (SA144). That first build took 2,018 of the 5,125 s of GG5's fourth c
 and `go build` 884 s), and it was made again on every change of `gate_key`, a namespace's included, though what it does there
 depends on the runtime and not on the namespaces.
 
-- **Its key**, `bin/arbace-go --first-key` (`first_key`): the host's bytes (stage 0, or `J2G_GO_EXE`), the runtime key
-  (`arbace_runtime_key`), `gate_rest_key` (the build's scripts, `bin/lib`, `overlay/go`, `x509roots`, the pins, Go's version),
-  the program's generated resources (`arbace_embedded_resources`), what goi's table is made from beside its namespaces
-  (`tamago/goroot`, `tools/godump`) and the architecture. Not the namespaces, the translators' among them (j2g, the Java
-  forms' front end, repr/go, goi's generator) nor `jdk/edge.edn`: SA147 (a) keeps them out of the runtime key for the same
-  reason.
+- **Its key**, `bin/arbace-go --first-key` (`first_key`; goi's table is made first): everything the first build is made from
+  but the namespaces it compiles, by their bytes. The hosts that run its tools (j2g's and goi's; repr/go's printer,
+  `REPR_GO_EXE` or the tools' host, when its bytes differ: one host keys once whichever variable names it), the runtime key
+  (`arbace_runtime_key`), `gate_rest_key` less its `ARBACE_HOST_EXE` line (the build's scripts, `bin/lib`, `overlay/go`,
+  `x509roots`, the pins, Go's version), `first_data` (the Java API `arbace/java/api`, which j2g translates with `arbace/lang`;
+  all of `go/` and `jdk/` less javac's forms, `jdk/provenance.edn` and the crops' paths, `jdk/edge.edn` and the embedded crops'
+  Go forms among them; the generated resources; `tamago/goroot`, `tools/godump`), goi's table as the build reads it
+  (`target/arbace-go/gotable`, by its content), the architecture, and **the translators' load closure** (`first_closure`):
+  the namespaces `arbace.j2g.main`, `arbace.build.go` and `arbace.repr.go.print` load on each host (RT.load's
+  `ARBACE_LOADED_LOG`, about 7 s on stage 0; today 59 files: j2g, the Java forms' analyzer, repr/go's printer, the build's
+  printer, and the host's own namespaces they require, `arbace/core.ae` and `arbace/walk.ae` among them, an
+  over-approximation: the host runs its own copies of those), each file hashed, as `reader_key` keys repr/java's reader. A
+  first build that loads a namespace beyond that closure (a require at run time) is not kept. Until review dh4-1220 (H1, D1
+  (b)) the translators and `jdk/edge.edn` were left out under SA147 (a)'s trust that a translation never changes how c2j
+  compiles; nothing checked that trust where a reused first build depended on it.
 - **Its store**: `ARBACE_GATE_EXES/first-KEY20/` (the main checkout's `.tmp/gate-exe`, shared by the worktrees): `key`,
-  `runtime`, `ARCH/arbace` and `ARCH/arbace.sha256`, verified on every read (a damaged entry is built again, never used), one
-  build of a key at a time (`.first-KEY20.lock`), the newest 3 kept by `bin/gate --prune` as a kind of their own. A key that
-  moved while the first build ran keeps nothing (the executable is used from `target/arbace-go/first-host`).
+  `closure`, `runtime`, `ARCH/arbace` and `ARCH/arbace.sha256`, verified on every read (a damaged entry is built again, never
+  used), one build of a key at a time (`.first-KEY20.lock`), the newest 3 kept by `bin/gate --prune` as a kind of their own;
+  the executable moved into the entry, none left in `target/arbace-go`. Not kept, used once from
+  `target/arbace-go/first-host`: a first build whose key moved while it ran, one that loaded beyond its closure, one made with
+  a variable of `first_env_vars` set (`JRT_CONV`, `J2G_SOURCES`, `J2G_MISSING`, `J2G_DEFAULT_SUID`, `J2G_SPLIT*`, `ARBACE_PATH`,
+  `ARBACE_PATH_FIRST`, `ARBACE_NO_AOT`: the store is then neither read nor written), and one whose store cannot be written (a
+  warning; the build goes on).
 - **Its use**: the namespaces are compiled on it as on a host of the checkout's runtime (`host_compile`: the checkout's sources,
   `ARBACE_PATH_FIRST`, no compiled loader, no image), then one j2g run on the host. Before DH4 the first program compiled them by
   its own `prepare` from the sources embedded in it; SA144 (a) holds the two ways to the same tree. The shipped build alone:
   `--build-tests` and `--build-java` keep their own first builds (their j2g inputs are not the runtime's alone), and so does a
-  host without id spaces.
-- `ARBACE_FIRST_BUILD`: `cache` (the default), `fresh` (built again and kept), `off` (the build before DH4). The clean run's
-  clone starts with an empty store, so its first build is always cold: the periodic cold comparison.
+  host without id spaces. A kept first build embeds the sources of its own time, so nothing of the compile may read those:
+  RT.load reads the checkout's under `ARBACE_PATH_FIRST`; the Java forms' lazy import (`arbace.classes.analyze`'s
+  `source-resource`: `source-stream`, `package-files`, `enter-from-source!`) now does too (review M2: through
+  `RT/resourceAsStream` it read the executable's copy first, shown on stage 0 with a marked copy of `arbace/walk.ae`); and
+  `host_compile` fails when it loaded a namespace no source directory has (`host_compile_unsourced`: a namespace the checkout
+  removed, which a build from scratch cannot load, would otherwise come from the kept build's copy).
+- `ARBACE_FIRST_BUILD`: `off` (the default until the owed proofs below pass: the build before DH4), `cache` (reused by its key),
+  `fresh` (built again and kept); `bin/gate` passes it through (`gate_keep_env`). **The cold comparison**: the clean run's clone starts with an empty store, so its gate build's
+  namespaces are compiled on a first build made from scratch; where the shared store already holds a gate build at the same
+  key, `clean_cold_compare` compares the two `amd64/aot` trees (c2j's output: no path or time in it) and a difference fails
+  the clean run. The fixpoint compares nothing of the kind (it fails on G2 != G3 alone, and G2 is compiled by G1 under
+  `ARBACE_PATH_FIRST`).
 
-Owed before it lands (a build each; not while a clean run holds the host): the gate's executable built at a commit with
-`ARBACE_FIRST_BUILD=fresh` equal byte for byte to the one built after a namespace-only commit reused the first build, both
-against a cold build at that commit (its aot/ and j2g/ trees `diff -r` equal), and `ARBACE_FIRST_BUILD=off` against `fresh`
-at one commit (SA144's claim, measured again). Measured without a build (2026-12-20): computing the key takes about 2 s (the
-host's 849 MB read once); on `main`'s 104 non-merge commits after the trim, 7 moved `gate_key` and none `first_key`; on
-arbace-2026's 1,260 commits from 2026-12-06 to its final tag that touched the keys' paths, 124 moved `gate_key`, 90 of them
-`first_key` too (73 by the runtime's own work of those days: jrt, the bytecode loader, `jdk/`; 17 by scripts alone, mostly
-`bin/lib` files no build reads, such as `frozen.bash`, `gate-run.bash` and the crop list in `version.bash`), 34 would have
-reused the first build.
+Owed before the default is `cache` (a build each; not while a clean run holds the host), each in fresh `ARBACE_GATE_EXES` directories: `off`
+against `fresh` at the tip (SA144 for this way); `off` at the tip against the base `a1877324e` (aot/ and j2g/ equal); a
+namespace-only commit (a namespace outside the closure, e.g. `arbace/zip.ae`) reuses the first build and its executable equals
+a cold build's (`cmp`, aot/ and j2g/ `diff -r`); warm against cold after an edit of `jdk/edge.edn`, of a j2g namespace and of a
+Java forms namespace (`arbace/gvec.ae`): the first two must miss, the third reuse and equal the cold build; a damaged entry
+built again; the fixpoint; the audit of the new path's reads (`test/gate/gate-reads-test.bash`).
+
+Measured without a build (2026-12-20): the key takes about 9 s on stage 0 (the closure's run about 7 s, the host's 849 MB
+read once); on `main`'s 104 non-merge commits after the trim, 7 moved `gate_key`, 4 of them `first_key` too (the pyi Go forms
+the program carries, two j2g commits and an edge re-record) and 3 would have reused the first build (C++ and llvmi namespaces).
+On arbace-2026's sample (124 commits from 2026-12-06 to its final tag that moved `gate_key`) the first key definition kept 34;
+by their subjects 30 of those are j2g, Java forms or edge commits that the closure now misses, and 4 kernel-demo K1 commits
+(repr/c) would still reuse: about 3%, from subjects alone, since the local arbace-2026 store is shallow now. DH4's gain is
+therefore small until the closure is narrowed to what the host reads from the checkout (the host's own namespaces out) or
+DH2's per-definition keys replace it.
 
 ## c2j's units' lines relative to their base line (DH1, DHS5, 2026-12-20, write-ahead: branch `dh1-1220`, after the tag)
 
