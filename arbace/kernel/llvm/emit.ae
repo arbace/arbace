@@ -542,6 +542,20 @@
 
 (defn- store-stmt [t a v] (list 'x (store-enode t a v)))
 
+(defn- as-volatile
+  "The node or statements X of an access at the address a with each node of memory at a itself marked when the instruction's
+  options o say :volatile (doc/core/SPEC.md §12.11): the access, not the frame temporary an odd size goes through."
+  [o a x]
+  (if-not (:volatile o)
+    x
+    ((fn mark [x]
+       (cond (vector? x) (mapv mark x)
+             (not (seq? x)) x
+             :else (let [y (apply list (first x) (map mark (rest x)))]
+                     (if (case (first x) (ld fld wld st fst wst) (identical? a (nth x 2)) copy (or (identical? a (second x)) (identical? a (nth x 2))) false)
+                       (list 'vol y) y))))
+     x)))
+
 ;; the atomic instructions (c-atomics-1222, doc/core/BACKEND-PILOT.md §31): the flat dialect's atomic operations by the C crop's
 ;; nodes, each with its ordering (unordered and monotonic C's relaxed)
 
@@ -1463,12 +1477,17 @@
                    ;; the frame's base is aligned at 16: a wider alignment by the address rounded up within al more bytes
                    (setv (list 'bin "and" "u64" (list 'bin "add" "u64" (list 'fp (frame-alloc! (+ n al) 16)) (list 'i (dec al))) (list 'i (- al))))))))
       load (let [t (second x) pv (nth x 2)]
-             (if (and (:atomic o) (not (agg? t))) (atomic-load-stmts res t (tval pv) o) (setv (if (agg? t) (tval pv) (load-node t (tval pv))))))
+             (cond (and (:atomic o) (not (agg? t))) (atomic-load-stmts res t (tval pv) o)
+                   ;; a volatile aggregate read here, once; another's value is its address
+                   (and (agg? t) (:volatile o)) (let [n (first (size-align t)) off (frame-alloc! n 16)]
+                                                  [(list 'x (list 'ei (list 'vol (list 'copy (list 'fp off) (tval pv) n)))) (set-stmt res (list 'fp off))])
+                   (agg? t) (setv (tval pv))
+                   :else (let [a (tval pv)] (setv (as-volatile o a (load-node t a))))))
       store (let [[t & more] (second x) pv (nth x 2)]
               (cond
-                (agg? t) [(list 'x (list 'ei (list 'copy (tval pv) (opnd (last more) t) (first (size-align t)))))]
+                (agg? t) (let [a (tval pv)] (as-volatile o a [(list 'x (list 'ei (list 'copy a (opnd (last more) t) (first (size-align t)))))]))
                 (:atomic o) (atomic-store-stmts t (tval pv) (opnd (last more) t) o)
-                :else [(store-stmt t (tval pv) (opnd (last more) t))]))
+                :else (let [a (tval pv)] (as-volatile o a [(store-stmt t a (opnd (last more) t))]))))
       getelementptr (let [[sty base & idxs] args
                           is (take-while vector? idxs)
                           [c terms] (gep-parts sty is false)]

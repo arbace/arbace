@@ -49,5 +49,17 @@ rj; grep -q 'control _control/run/bitfields-vs-io (.*): left (not in the run)' "
   && ok "run-judge: a control subject outside the list is left" || no "run-judge: outside: $(grep -i control "$t/j.out" | head -3; tail -3 "$t/j.out")"
 grep -q 'no program judged' "$t/j.out" && ok "run-judge: a run of no row fails (main's review, finding 2)" || no "run-judge: 0 rows: $(tail -3 "$t/j.out")"
 
+# ---- runtime-build --update (small-cures-1222): a unit with no oracle IR leaves the committed record
+printf 'u/a.cc\ta.cc\tc++20\t\nu/b.cc\tb.cc\tc++20\t\n' > "$t/units.tsv"
+printf '00ff  u/a.cc\n11ee  u/b.cc\n' > "$t/ir"
+cppi_update_whole "$t/units.tsv" "$t/ir" 2> "$t/e" && ok "cppi_update_whole: a record of every unit passes" || no "cppi_update_whole: $(cat "$t/e")"
+printf '00ff  u/a.cc\n' > "$t/ir"
+cppi_update_whole "$t/units.tsv" "$t/ir" 2> "$t/e" && no "cppi_update_whole: a short record passed" \
+  || { grep -q 'for 1 unit(s).*: u/b.cc $' "$t/e" && ok "cppi_update_whole: a short record is refused, the unit named" || no "cppi_update_whole: $(cat "$t/e")"; }
+: > "$t/units.tsv"
+cppi_update_whole "$t/units.tsv" "$t/ir" 2> "$t/e" && no "cppi_update_whole: no units passed" || ok "cppi_update_whole: no units is refused"
+grep -B1 'cp "$rt/ir.sha256" "$root/test/cpp/runtime/ir.sha256"' "$here/bin/cppi" | grep -q 'cppi_update_whole "$rt/units.tsv" "$rt/ir.sha256" || exit 1' \
+  && ok "bin/cppi holds --update to every unit, before the copy" || no "bin/cppi: no cppi_update_whole before the copy"
+
 echo "fail-open-cppi-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail
