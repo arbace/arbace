@@ -875,11 +875,11 @@ the questions in their order and stops at the first that differs. The answers of
 
 **Two wrong hits the review of DH3a foresaw**, both now programs of the fixture, each stale under the old rule (its mutant): D8, corrected in 14.10.
 
-**The proof.** `test/j2g/store.ae` (in `bin/j2g-unit`), on thirteen small sources: after each of its edits the texts are those of a run without the store, and
-exactly the classes named are translated again. Mutants, each caught: with the answers that moved taken as right, every edit leaves a class stale (five kinds of question are caught each alone, five only
+**The proof** (its round after the review: 14.13). `test/j2g/store.ae` (in `bin/j2g-unit`), on fourteen small sources: after each of its edits the texts are those of a run without the store, and
+exactly the classes named are translated again. Mutants, each caught: with the answers that moved taken as right, every edit leaves a class stale (five kinds of question are caught each alone, twelve only
 with others that move in the same edit: `alone` and `moved-with-others` name them); a question not recorded; captured locals without their ids; one mark for every absent id. Controls: an entry of other sources or facts, cut, changed, empty; a whole entry that is wrong, which the check refuses; two writers at once; no translation reads
 what `left-out` leaves out (each class translated with those fields taken away), and with a field that is read (`:type`) taken away the texts differ.
-**Not covered by an edit of their own**: 26 kinds the fixture asks and no edit moves, listed there by name (`unmoved`), and the kinds it never asks. For them stands only the one rule all kinds share, and the sixteenth checked in every run.
+**Not covered by an edit of their own**: 20 kinds the fixture asks and no edit moves, listed there by name (`unmoved`), and the kinds it never asks. For them stands only the one rule all kinds share, and the sixteenth checked in every run.
 
 **The slice** (14.9's 1,388 classes, 4 jobs, the host shared, one run each; every tree byte for byte the one without the store, 2,824 files with edge-asked.edn, but for report.edn's times):
 
@@ -909,3 +909,18 @@ indication, not a measurement of the store. The gate's build with the store on d
   `ARBACE_J2G_CLASSES_CHECK`. It compares what the restore makes, value for value with its metadata, and the entry. Its cost: a sixteenth of the translation.
 - **DH3-D14 The place and the bound.** (a) The main checkout's `.tmp/j2g-classes`, 3 GiB by last use; (b) one a worktree. *Built: (a)*, as c2j's units. The bound is a guess from the slice's 19 MB; the whole program's entries are not measured.
 - **DH3-D15 The run's facts.** (a) In the key; (b) each a question. *Built: (a)*, D6's price: a namespace added or removed misses every class.
+
+### 14.13 The review's round (2026-12-22; the review of `c6a7e2626`)
+
+- **H1, a wrong hit.** The sources were read for the key when the store opened, after the load: an edit in between filed what the old code made under the new code's key. *Cure:* **the key names
+  the code that runs.** `bin/j2g` takes a stamp before the program starts (`bin/lib/code-stamp.bash`: each source's ctime and inode); `arbace.build.running` reads the sources when the store opens and
+  gives them only if none has moved since the stamp, and is asked again before the writes. No stamp, or a source that moved: no store, or nothing more written, said in one line. The ctime and not a
+  digest, because a digest does not show an edit that was loaded and then put back. **What it does not see**: a file whose ctime is set by hand (root, moving the clock).
+  c2j's store had the same fault and takes the same two files (branch `dh-line-1222`; doc/go/BUILD.md).
+- **M1, a wrong hit.** A quotation mark was not escaped in the key's text, so one string could write what lies between two. It is escaped now, in the questions' text too; symbols, keywords and vars, whose names
+  code may make of any characters, are written between marks, namespace and name apart.
+- **M2.** An entry the check found wrong stayed, taken by the next runs. It is removed and named, and the run stops as before. The others of that store may be wrong too: the message says to remove it.
+- **Low.** A store that cannot be written is a miss, counted. The real key has tests: its sources, and the seven facts of the run, each moving it. The seven kinds of question the reviewer's edits moved are moved by the fixture's
+  now. The core the executable embeds is among the sources where it differs from the checkout's.
+- **The fixture itself was weaker than 14.11 said.** Its world had no scan of jrt, so a method with a String in its descriptor was dropped, and its edit changed nothing; one edit ("a static initializer that does something") did not analyze at all. The world has the
+  scan now, and its initializers count as reached. The store gave the right texts in the repaired world without a change of its own.
