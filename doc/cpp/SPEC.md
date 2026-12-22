@@ -209,6 +209,9 @@ difference in both directions. The two kinds it counts: `requires`, a requires-c
 declarator), and `unaccounted`, anything else. The rule reads namespace members, class members, local declarations and the declaration of a
 range-for. A class or an enumeration defined inside a declaration's type is compared by itself; a deduction guide and a concept are always
 text; a lambda's form keeps the whole lambda as text when its head has more than `mutable` and a return type.
+Each declarator of a declaration resumes the rule's scans of the declarators before it (their commas, their macro invocations), where the
+scan is known to read the same tokens, so the rule's time is linear in a declaration's declarators (after-tag 245: 3,000 declarators read
+in 13.1 s, now 1.2 s; `test/cpp/selftest/head-linear.sh`).
 
 What it lets differ, and nothing else (`head-norms`; `test/cpp/selftest/head-rule.sh` shows each where it holds and where it must not):
 `:spelling` (`__inline__`, `1U`), `:order` (of the specifiers in one run, of `override final`), `:cv-order` (`int const`, `const volatile`,
@@ -411,7 +414,12 @@ and a declarator they do not read (`auto (*f())()`) keeps the declaration as its
 
 C's §5.3 holds, with these additions:
 
-- **Default arguments** are metadata on the parameter's name: `^{:tag int :cpp/default 4} n`.
+- **Default arguments** are metadata on the parameter's name: `^{:tag int :cpp/default 4} n`; a literal's parentheses, which it cannot
+  hold, are a count beside it: `int n = (4)` is `^{:tag int :cpp/default 4 :cpp/default-paren 1} n` (after-tag 255; a variable's
+  literal initializer has its declaration's `:c/aparen`, as in C).
+- **Spellings that are C++11's keywords' older names** stay as written (after-tag 269): GNU's `__decltype(e)` is
+  `^{:spelling "__decltype"} (decltype ...)`, C11's `_Static_assert` is `^{:spelling "_Static_assert"} (c/static-assert ...)`: below
+  C++11, where `decltype` and `static_assert` are no keywords, g++ and clang take `__decltype`, and clang `_Static_assert`.
 - **A parameter pack** is `^{:tag (pack-expand Ts)} ts`; **an explicit object parameter** (C++23's deducing this) is
   `^{:tag (& Self) :cpp/this true} self`.
 - **No parameters** is `[]` in a C++ unit (`f()` and `f(void)` are the same C++ declaration; the converter writes `[]`
@@ -756,6 +764,13 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
 - **Additions.** `__cplusplus`, `__has_cpp_attribute`, `__has_include`, `#include_next`, `__VA_OPT__`, raw string literals
   `R"d(...)d"` (a raw string never has directives inside), `import` and `module` and `export` as pp-tokens at the start of a
   line (C++20's module directives: `(cpp/import <h>)` forms, §15), `#pragma once` and `#pragma GCC ...` (C's), `_Pragma`.
+- **The `_Pragma` operator** (after-tag 249) is C's form, `^:c/operator (c/pragma "pack(push, 1)")`, its text the `#pragma` line
+  the preprocessor makes of it, placed by its offset between the items, members and statements as a `#pragma` line is, and
+  printed as the operator, `_Pragma("pack(push, 1)")`, on its own line; one inside an item makes that item its text, which keeps it.
+  Before, the reader dropped it, written or through a macro, and `pack`'s changed the sizes. **Open for the user (the author's
+  recommendation, as built):** a macro invoked between the items whose expansion is only `_Pragma` operators is the operators it
+  makes, at the invocation: the macro's name is not kept, its pragmas are. The alternative, the invocation as its text, keeps the
+  name but makes the pragma a text the forms do not read.
 - **Search list.** The C++ list has the compiler's own include directory **last** (g++ and clang agree on the first five
   entries: libstdc++'s three directories, `/usr/include/fortify`, `/usr/include`; then `/usr/lib/gcc/.../15.2.0/include` for g++
   and `/usr/lib/llvm23/lib/clang/23/include` for clang); in C, CS32 (a) puts the compiler's directory first. The host data
@@ -768,6 +783,11 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   `gxx-clang`). The date macros are the fixed epoch's (2026-10-28 00:00:00 UTC, C's CS43 (a)).
 - **`__has_*` answers** (`test/cpp/host/has.tsv`): `__has_cpp_attribute(n)`, `__has_attribute(n)`, `__has_include(<h>)`
   for both compilers (e.g. `likely` 201803L in clang; `carries_dependency` 0 in g++ and 200809L in clang).
+  Outside a directive `__has_builtin`, `__has_attribute` and `__has_cpp_attribute` are answered as in an `#if`, as g++ answers
+  them (GCC 15.2's libcpp/macro.cc and c-family/c-lex.cc; only `__has_include` and `__has_embed` are refused there, "used outside
+  of preprocessing directive"): the form is the answer, a number, and the print writes the number, not the operator (after-tag
+  222, test/cpp/selftest/forms-head/has-outside-if.cpp; built on the recommendation, not ruled: the spelling could be kept as a
+  macro's is, `(cpp/macro "__has_builtin(n)" 1)`, so that the print asks the compiler that reads it).
 
 ## 11. Positions, comments and mode `:full`
 
@@ -777,7 +797,11 @@ CS70 (a)). Additions: the comment forms of C++ (`//` and `/* */` and doc comment
 raw strings' text; `export`/`module`/`import` lines as items; the items of a class body are items of their own (a member
 function's text is its item's); alternative tokens (N7) as `:c/ops`. Sub-item layers (per token) are not v1. A macro invocation that stands for declarations, statements or an expression is the form of what it expands to,
 with the invocation as written in the metadata, `^{:cpp/macro "ASSERT (x);" :cpp/line 12}` (`:cpp/line`: the line it stood at,
-for `__LINE__`): the printer writes the text; the nodes of one invocation after the first carry `:cpp/macro ""`. A value that cannot carry metadata (a number, `nullptr`
+for `__LINE__`): the printer writes the text; the nodes of one invocation after the first carry `:cpp/macro ""`. The form is the expansion's
+whole: a name in it is read from the parser's tokens of the expansion, its qualifier and template arguments with it, as outside a macro
+(`E(q::g)` is `q/g`, `E(y<int>())` `((<> y int))`; after-tag 231: they were `g` and `(y)`, which the print, writing the invocation, hid), and
+an expression in it that has no form is the text of those tokens (`(cpp/text "b.A::v")` in `E(b.A::v())`), never the invocation's; the
+check: test/cpp/selftest/macro-expanded.sh, the forms less their spellings print the tokens the parser read. A value that cannot carry metadata (a number, `nullptr`
 as `nil`, a boolean: `INT_MAX`, `NULL`, `SIGSEGV`) is wrapped, `(cpp/macro "INT_MAX" 2147483647)`: the printer writes the text (an operand of
 precedence 0), the forms keep the value (CP73 (c)); the wrapper is only for expressions. `:cpp/line` is on every
 macro form of a statement or a declaration and on an expression whose expansion depends on the place (a token spelled in the oracle's scratch
@@ -1301,7 +1325,9 @@ CX4b (the fix round after CX4, survey "As built: CX4b, CX5a") adds:
 - **A member initializer that is a pack expansion** (`T(args)...`) has `^:pack` on its form.
 - **Placement new** is `(cpp/new T init? :place [p*])` and `(cpp/new-array T n init? :place [p*])` (§9.4, as the table's row).
 - **Explicit instantiations** are `(cpp/instantiate decl)` with `^:extern` for `extern template`; the declaration is `(c/declare
-  name ^ret [params])`, `(c/var ^T name)` or `(cpp/class (<> W int))` (§8), read from the text.
+  name ^ret [params])`, `(c/var ^T name)` or `(cpp/class (<> W int))` (§8), read from the text; a constructor's or a destructor's,
+  which has no declared type, is the member's declaration, `^:cpp/declare (cpp/ctor (cpp/scope (<> V int) V) [int])` or
+  `^:cpp/declare (cpp/dtor (cpp/scope (<> V int) V))` (`extern template V<int>::V(int);`, after-tag 222/233).
 - **Structured bindings** are `(cpp/structured ^{:tag T} [a b] init?)` (§9.4's table), `T` the written specifiers
   (`auto`, `(& (const auto))`, ...), `init` as a variable's (`^:cpp/expr`, `(cpp/paren e)`, `(cpp/brace e*)`).
 - **Partial specializations** are `(cpp/template [params] (cpp/struct (<> V T *) [bases] members))` with the written template-id

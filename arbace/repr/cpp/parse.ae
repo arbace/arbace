@@ -630,7 +630,7 @@
                 :tt (:s t)
                 :elab (str (:kw t) " " (:s t))
                 :tn (str "typename " (:s t))
-                :dt (str "decltype(" (:s t) ")")
+                :dt (str (:kw t "decltype") "(" (:s t) ")") ; (after-tag 269: GNU's __decltype as written, C++98's spelling)
                 :auto (if (:cn t) (str (:cn t) " auto") "auto")
                 :dta (if (:cn t) (str (:cn t) " decltype(auto)") "decltype(auto)")
                 :unnamed (:s t))]
@@ -728,7 +728,7 @@
                    (if (and (#{:str :udls} (tk t)) (or (empty? acc) (identical? :str (tk (tok-at p (dec (ix p)))))))
                      (do (adv! p) (recur (conj acc [(ix p) (ts t) (tk t)])))
                      acc)))
-        parts (for [[_ s _] pieces] (re-matches #"(?s)(u8|u|U|L)?[\"](.*)[\"]([A-Za-z_][A-Za-z0-9_]*)?" s))
+        parts (for [[_ s _] pieces] (re-matches #"(?s)(u8|u|U|L)?[\"](.*)[\"]([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)?" s))
         sfx (some #(nth % 3) parts)]
     (when diag?
       (when-not (every? #(and % (= "" (nth % 2))) parts)
@@ -1599,6 +1599,10 @@
                          ;; (cpp-decl2: a class template's template-id is a type, no declarator-id here -- clang's annotated
                          ;; type token, not an identifier: `A<int, int>(A<int, int>());` an expression, template/crash126.C)
                          (and (:args (peek (:parts qn))) (type-ent? (:ent qn)) (not (:g qn)) (= 1 (count (:parts qn)))) :false
+                         ;; (after-tag 238: g++'s reading, using-enum-10.C: in a function's body a qualified or global declarator-id makes
+                         ;; no declarator, so `Hog (Hog::OINK);` is a temporary, an expression; clang refuses it per [stmt.ambig],
+                         ;; whose disambiguation is syntactic; it had read as a declaration of Hog::OINK)
+                         (and *this-ok* (or (:g qn) (> (count (:parts qn)) 1))) :false
                          :else :go))
                  (is? p "(")
                  (do (adv! p)
@@ -2426,15 +2430,16 @@
                 (if (and pre enc (not= pre enc))
                   (soft-diag! p i "unsupported non-standard concatenation of string literals")
                   (recur (inc i) (or enc pre))))))]
-    (if (some #(re-find #"[\"][A-Za-z_][A-Za-z0-9_]*$" %) ss)
+    (if (some #(re-find #"[\"][A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*$" %) ss)
+      ;; (queue 872: a suffix with letters outside ASCII too, one char a byte: `"abc"_σ` had read as `"abc"`)
       ;; (G5: the literal and its ud-suffix for the code generator's literal operator call, [lex.ext]/5)
-      (let [sfx (some #(second (re-find #"[\"]([A-Za-z_][A-Za-z0-9_]*)$" %)) ss)
+      (let [sfx (some #(second (re-find #"[\"]([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)$" %)) ss)
             ;; (cpp-read-indep: [lex.ext]/8, the concatenated literals' ud-suffixes are one: two different ones are GCC's
             ;; "inconsistent user-defined literal suffixes '_xxx' and '_yyy' in string literal", cpp0x/udlit-concat-neg.C)
-            _ (let [sfxs (distinct (keep #(second (re-find #"[\"]([A-Za-z_][A-Za-z0-9_]*)$" %)) ss))]
+            _ (let [sfxs (distinct (keep #(second (re-find #"[\"]([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)$" %)) ss))]
                 (when (and (> (count sfxs) 1) (not (skim? p)) (main-tok? p b))
                   (soft-diag! p b (str "inconsistent user-defined literal suffixes '" (first sfxs) "' and '" (second sfxs) "' in string literal"))))
-            plain (mapv #(str/replace % #"([\"])[A-Za-z_][A-Za-z0-9_]*$" "$1") ss)
+            plain (mapv #(str/replace % #"([\"])[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*$" "$1") ss)
             [v ty n] (try (lit/string-literal plain (.-year p)) (catch Exception _ nil))]
         (node p "UserDefinedLiteral" b e (if v {:_udl {:k :str :suffix sfx :value v :ty ty :n n}} {})))
       (let [[v ty n] (lit/string-literal ss (.-year p))]
@@ -2628,7 +2633,7 @@
       (identical? k :num) (parse-number p)
       (identical? k :chr) (let [[v ty] (lit/char-literal s (.-year p))] (adv! p) (node p "CharacterLiteral" b b {:value v :type {:qualType ty} :valueCategory "prvalue"}))
       (identical? k :udlc) (do (adv! p)
-                               (let [[_ lit sfx] (re-find #"^(.*')([A-Za-z_][A-Za-z0-9_]*)$" s)
+                               (let [[_ lit sfx] (re-find #"^(.*')([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)$" s)
                                      [v ty] (when lit (try (lit/char-literal lit (.-year p)) (catch Exception _ nil)))]
                                  (node p "UserDefinedLiteral" b b (if v {:_udl {:k :chr :suffix sfx :value v :ty ty}} {}))))
       (or (identical? k :str) (identical? k :udls)) (parse-string-literal p)
@@ -3525,9 +3530,12 @@
           (identical? :eof (.-k t)) [(last-ix p) false]
           (t= t ";") (let [e (last-ix p)] (adv! p) [e true])
           (t= t "}") [(last-ix p) false]
+          ;; (after-tag 241: GNU's `__transaction_atomic { ... }` and `__transaction_relaxed { ... }` open a block, no braced
+          ;; initializer: the decline ends at its }, not at the first ; inside, whose } then closed the function)
           (t= t "{") (do (skip-rec! p (if (and (not classy) (> (ix p) b)
                                                (let [^T pv (tok-at p (dec (ix p)))]
-                                                 (or (t= pv "=") (t= pv ",") (t= pv "(") (t= pv "return") (identical? :id (.-k pv)))))
+                                                 (and (or (t= pv "=") (t= pv ",") (t= pv "(") (t= pv "return") (identical? :id (.-k pv)))
+                                                      (not (#{"__transaction_atomic" "__transaction_relaxed"} (.-s pv))))))
                                         :init true))
                          (if (or classy (is? p "else") (is? p "catch") (is? p "while") (is? p ",") (is? p ")") (is? p ";"))
                            (recur)
@@ -3684,6 +3692,11 @@
   (let [^T t (cur p) b (ix p)]
     (cond
       (t= t "{") (parse-compound-stmt p)
+      ;; after-tag 241: GNU's transactional memory statements (`__transaction_atomic { ... }`, -fgnu-tm), which the parser does not
+      ;; read: declined from their first token, the block skipped whole (read as `x { ... }` before, the decline ended at the first ;
+      ;; inside and the block's } closed the function)
+      (and (or (id-is? p "__transaction_atomic") (id-is? p "__transaction_relaxed")) (not (is-at? p 1 "(")))
+      (perr p (str "GNU's " (ts t) " statement"))
       (t= t ";") (do (adv! p) (node p "NullStmt" b b {}))
       (t= t "if") (parse-if p)
       (t= t "switch")
@@ -4465,7 +4478,7 @@
                             (when (map? x) (dt-put! p (str/replace (tok-text p (inc ob) (dec (long (or (some-> (angle-paren-close p ob) long) ob))))
                                                                  #"\s+" "") x))))
                         (skip-balanced! p)
-                        (recur (assoc ds :type {:t :dt :s (tok-text p (inc ob) (- (ix p) 2))}) words))))))
+                        (recur (assoc ds :type (cond-> {:t :dt :s (tok-text p (inc ob) (- (ix p) 2))} (= s "__decltype") (assoc :kw s))) words))))))
             ;; (cpp-gnu, 2026-11-22: GNU's typeof after unsigned, signed, short or long, no type of GNU's: GCC's "'unsigned' specified
             ;; with 'typeof'", at the keyword, the typeof taken, ext/typeof13.C)
             (and (#{"__typeof__" "__typeof" "typeof"} s) (nil? (:type ds)) (seq words) (is-at? p 1 "(")
