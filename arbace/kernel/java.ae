@@ -991,6 +991,15 @@
 (defn- apply-closure "What each lambda class's method calls: the closure (its object's field 0), then the SAM's arguments."
   [clo & args] (apply clo args))
 
+(def ^:private host-fns
+  "The functions of the core's classes the host calls (arbace.kernel.javaklass's resolver): made here, as apply-closure is, so
+  that their frames are this namespace's (coreNamespaces, CR9b-45)."
+  {:apply apply-closure
+   :serial-new (fn [k plan] (fn [] (Compiler$CF$Rt/serialNew k plan)))
+   :factory (fn [make] (fn [caps] (make caps)))
+   :replace (fn [replaced] (fn [this] (replaced this)))
+   :stub (fn [message] (fn [& _] (throw (UnsupportedOperationException. ^String message))))})
+
 (def ^:private dispatch-var "The var of apply-closure, for interp's lambda classes."
   (doto (arbace.lang.Var/create) (.bindRoot apply-closure)))
 
@@ -1713,11 +1722,12 @@
   (let [made (atom {})
         us (mapv #(load-unit % (world-of made)) ts)
         regions (into {} (for [u us [m f] (map vector (:methods u) (:fns u))] [m (entry-fn f)]))
-        resolve (assoc resolve :apply apply-closure)
+        resolve (merge resolve host-fns)
         ks (jk/define-classes! (vec (mapcat :classes us)) regions resolve)
         cx {:ks ks :resolve resolve}]
-    (reset! made (into {} (for [u us l (:lambdas u)]
-                            [(:name l) (delay (jk/lambda-klass cx l regions))])))
+    (reset! made (into {} (for [u us l (:lambdas u)
+                                :let [site (volatile! nil) k (delay (jk/lambda-klass cx l regions @site))]]
+                            (do (when (:serial l) (vreset! site (jk/register-lambda! cx l k))) [(:name l) k]))))
     (swap! interp/registry merge ks)
     {:ks ks :lambda (fn [n] (deref (get @made n)))}))
 

@@ -14,7 +14,8 @@
             [arbace.classes.env :as env]
             [arbace.classes.suid :as suid]
             [arbace.classes.interp :as interp])
-  (:import (arbace.lang Compiler$CF$Klass Compiler$CF$Meth)
+  (:import (arbace.lang Compiler$CF$Klass Compiler$CF$Meth Compiler$CF$Node Compiler$CF$Rt Compiler$CF$VarInvoke)
+           (java.lang.invoke SerializedLambda)
            (java.lang.reflect Method Constructor Field Executable)))
 
 (set! *warn-on-reflection* false)
@@ -49,10 +50,51 @@
                      (assoc :parameters (mapv annotated (.getParameters ^Executable x))
                             :names (mapv str (.getParameters ^Executable x))))])))
 
+(defn- default [^String d] (case d "Z" false "C" (char 0) "J" (long 0) "D" (double 0) "F" (float 0) "I" (int 0) "S" (short 0) "B" (byte 0) nil))
+
+(defn- lambda-view
+  "What a serializable lambda's object, given its class k, writes in its place: the fields of its writeReplace's SerializedLambda."
+  [^Compiler$CF$Klass k fields]
+  (let [o (.alloc Compiler$CF$Rt/HOST k)
+        _ (doseq [[i d] (map-indexed vector fields)] (.setField Compiler$CF$Rt/HOST o (int i) (default d)))
+        ^Method m (.getDeclaredMethod (.-cls k) "writeReplace" (make-array Class 0))
+        _ (.setAccessible m true)
+        ^SerializedLambda s (.invoke m o (object-array 0))]
+    {:capturing (.getCapturingClass s) :iface (.getFunctionalInterfaceClass s) :sam (.getFunctionalInterfaceMethodName s)
+     :sam-desc (.getFunctionalInterfaceMethodSignature s) :kind (.getImplMethodKind s) :impl (.getImplClass s)
+     :impl-name (.getImplMethodName s) :impl-desc (.getImplMethodSignature s) :inst-desc (.getInstantiatedMethodType s)
+     :captured (.getCapturedArgCount s)}))
+
+(defn- read-back
+  "The class of the object a SerializedLambda of view v (the oracle's lambda-view) is read back as, or the exception, by name:
+  SerialLambdas' last registration of the site."
+  [v ^Class capturing fields]
+  (try (class (arbace.lang.Reflector/invokeStaticMethod
+                (Class/forName "jdk.internal.jrt.SerialLambdas") "deserialize"
+                (object-array [(SerializedLambda. capturing (:iface v) (:sam v) (:sam-desc v) (int (:kind v)) (:impl v) (:impl-name v)
+                                                  (:impl-desc v) (:inst-desc v) (object-array (map default fields)))])))
+       (catch Throwable e (str (last (take-while some? (iterate #(.getCause ^Throwable %) e)))))))
+
+(defn- enum-view
+  "The class and length of getEnumConstants of enum class k, its values() made to answer an empty array and its initializer none:
+  whether the host was given that method, no program run."
+  [^Compiler$CF$Klass k]
+  (when-let [^Compiler$CF$Meth m (.declared k (str "values()[L" (.-iname k) ";"))]
+    ;; (the oracle's body is stubbed, its frame not set)
+    (set! (.-ret m) \L)
+    (set! (.-pslots m) (int-array 0))
+    (set! (.-clinit k) nil)
+    (set! (.-body m) (Compiler$CF$VarInvoke. (doto (arbace.lang.Var/create) (.bindRoot (fn [& _] (make-array (.-cls k) 0))))
+                                             (make-array Compiler$CF$Node 0)))
+    (try (let [a (.getEnumConstants (.-cls k))] [(cn (class a)) (count a)])
+         (catch Throwable e (str e)))))
+
 (defn- class-view [^Class c]
   (let [generic (fn [f] (try (f) (catch TypeNotPresentException e (str e))))]
     {:name (.getName c) :modifiers (.getModifiers c) :super (cn (.getSuperclass c)) :interfaces (mapv cn (.getInterfaces c))
      :kind [(.isInterface c) (.isEnum c) (.isRecord c) (.isAnnotation c)]
+     ;; a host without permits (the seed's) has neither method: said by the judge's last line
+     :sealed (when @jk/permits? [(.isSealed c) (mapv cn (.getPermittedSubclasses c))])
      :simple (.getSimpleName c) :declaring (cn (.getDeclaringClass c)) :enclosing (cn (.getEnclosingClass c))
      :generic (generic #(.toGenericString c)) :generic-super (generic #(str (.getGenericSuperclass c)))
      :generic-interfaces (generic #(mapv str (.getGenericInterfaces c)))
@@ -128,7 +170,13 @@
                                       kind (cond (:serial l) :lambda-serializable (:body l) :lambda :else :method-ref)]]
                 (if (= o :pending)
                   (line! "pending" kind (:name l))
-                  (judge! kind (:name l) (view o) (view (lambda (:name l))))))
+                  ;; a serializable one read back first, before the core has made its class, then as the other
+                  (let [v (when (:serial l) (lambda-view o (:fields l)))
+                        back (when v (read-back v (Class/forName (:capturing (:serial l))) (:fields l)))
+                        k (lambda (:name l))]
+                    (judge! kind (:name l) (cond-> (view o) v (assoc :writes v :read-back true))
+                            (cond-> (view k) v (assoc :writes (try (lambda-view k (:fields l)) (catch Throwable e (str e)))
+                                                      :read-back (or (identical? back (.-cls ^Compiler$CF$Klass k)) (str back))))))))
               (swap! oracle dissoc :lambdas))})
 
 (defn- judge [root out pkgs]
@@ -141,11 +189,13 @@
   ;; the classes a later form's definition gave to the host again (SA90 (b))
   (doseq [[kind o k] @pairs :let [d (difference (view o) (view k))] :when d]
     (line! "DIFFERENT" kind (kn k) " at the end: " (pr-str d)))
+  (doseq [[kind o ^Compiler$CF$Klass k] @pairs :when (.isEnum (.-cls k)) :let [d (difference (enum-view o) (enum-view k))] :when d]
+    (line! "DIFFERENT" kind (kn k) " getEnumConstants: " (pr-str d)))
   (doseq [[k v] @j/census :when (and (vector? k) (= :klass (first k))) [w _] v :when (vector? w)]
     (line! "interp" (second k) (second w)))
   (spit out (str/join "\n" (conj @lines "")))
   (doseq [l @lines :when (not (str/starts-with? l "equal"))] (println l))
-  (println (str "javaklass-check: " (str/join ", " (for [[[v k] n] @counts] (str v " " (name k) " " n)))))
+  (println (str "javaklass-check: " (when-not @jk/permits? "(sealed classes' permits not compared: this host has none) ") (str/join ", " (for [[[v k] n] @counts] (str v " " (name k) " " n)))))
   (and (seq @lines) (not-any? (fn [[v _]] (contains? #{"DIFFERENT" "FAILED"} v)) (keys @counts))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
