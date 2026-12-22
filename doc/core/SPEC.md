@@ -3223,6 +3223,55 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   ready with it on, the p, q, r, s, u and h probes as without it, the six programs rustc refused and nine written for the
   task each refused with the code expected; core-essential's 567 bodies, 0 lines reported (34 lines over core::bool's five
   bodies with every comparison made false, so the bodies are reached).
+- **E0596 and E0594, the mutability check** (item 312; found by queue 865's author, 2026-12-21: q/data/865/rustc/
+  raw_static_mut.rs, `let p = &raw mut K;` of an immutable `static K`, which rust-front's route ran, printing `4`, and rustc
+  1.99.1 refuses, `error[E0596]: cannot borrow immutable static item `K` as mutable`, main's rustc 2026-12-21 08:49 UTC; c2r
+  printed that shape before 865 and no judge saw it). arbace.rust.front.mutability ports the part of rustc's borrow checker
+  that needs no dataflow: check_access_permissions for a mutable borrow and a mutation, is_mutable over the place, and
+  report_mutability_error's words (rustc_borrowck's lib.rs, diagnostics/mutability_errors.rs, diagnostics/mod.rs's
+  describe_place_with_options, borrowck_errors.rs; rust-lang/rust at 58cf8f9c35b355199727627d07ae34a4e2846d67), over the THIR
+  the unsafety check reads, after it and the types check, before MIR is built. **Its rules:** a mutable borrow (`&mut`,
+  `&raw mut`, `core::ptr::addr_of_mut!`'s, a mutable autoref: a method's `&mut self`, an overloaded index's, deref's or compound
+  assignment's) of a place of field and array-element projections over an immutable static of the crate (an extern block's
+  too, its StaticRef a `*const T`) is E0596 (`cannot
+  borrow immutable static item `K` as mutable`; with a projection `cannot borrow `S.b` as mutable, as `S` is an immutable
+  static item`, an element `T[_]`: MIR's index is a temporary, as_temp in lower_index_expression); the same over a binding not
+  declared `mut` and initialized where it is bound (a parameter, a `let` with an initializer, a match arm's or an `if let`'s
+  pattern) is E0596 (`cannot borrow `x` as mutable, as it is not declared as mutable`, `cannot borrow `s.a` as mutable, as `s`
+  is not declared as mutable`); an assignment or a compound assignment to such a place over an immutable static is E0594
+  (`cannot assign to immutable static item `K``, `cannot assign to `S.a`, as `S` is an immutable static item`). The static's
+  StaticRef is a `&T` (static_ptr_ty; an extern block's a `*const T`), whose deref is never mutable, interior mutability or
+  not. The refusal carries the code,
+  the words and the borrow's or the assignment's place (`E0596: WORDS --> FILE:L:C`), the program refused as G10's E0425 is.
+  **Left alone** (a miss is better than a false refusal): a place through any other deref (a reference's, a raw pointer's, a
+  Box's: `&mut *r`, `&raw mut *p`); a closure's captured variables and its capture borrows (limit_capture_mutability makes a
+  mutable capture of an immutable binding `&uniq`, and rustc's error is then the closure body's); a match guard (its bindings
+  reached through references for the guard); a `let` without an initializer (check_access_permissions reports only where the
+  place's local was ever initialized: rustc refuses data/rf312's m3, `&raw mut x` before `x`'s assignment, with E0381 alone,
+  `used binding `x` isn't initialized on any path leading to this point`, the open E0381 below); an assignment to a binding
+  (E0384, the dataflow's); another crate's static; and constants' and inline consts' bodies (not answered yet: probe m4).
+  **Where it runs:** in a run with no record (build's `*refuse-unresolved*`, as G10, G15 and E0133), over the program's own
+  bodies alone (build-check's build-program binds `*unsafety-unit*`): a function's, a closure's and a static's initializer
+  (borrow-checked as a fn's body: rustc refuses data/rf312's m1 at the initializer's `&raw mut K` with no const-checking error
+  first); a record's run refuses nothing. In c2r's judge a program it refuses is the verdict `refused`
+  (the front's, a failure), as E0425 and E0617 are. **Controls** (c2r_mutability_controls, in c2r-controls): probes b01-b12,
+  std-linked: b01 the item's program, b02 `&mut K`, b03 `addr_of_mut!(K)`, b04 a static's field, b05 a static's element, b06
+  an assignment, b07 a field's compound assignment, b08 a local, b09 a local's field, b10 a parameter, b12 a method's
+  autoref (`a.as_mut_ptr()`), b13 a static's initializer (m1) and b14 an extern block's static (m2), each refused with rustc's
+  code and words; b11, the places left alone, ready and run (status 0).
+  On the base (3c020f741, the VM 2026-12-22) the route built the negative probes b01-b12 (`ready`), and b13 and b14 before
+  their rule (e7886312f); with the check each is refused as written and b11 runs, status 0. The mutants: a `static mut` taken
+  for an immutable static (static-name without its mutability test) refuses b11 (`&raw mut M`), caught; no static's
+  initializer checked leaves b13 ready, caught (only a `static mut`'s initializer checked passes every probe: an immutable
+  static's initializer borrowing mutably wants a Sync type holding a mutable pointer, a shape rustc's answer is not known for).
+  The place is the borrow's or the assignment's; an expression a macro made with none takes its outermost macro call's site
+  (rustc's primary span: b03's `addr_of_mut!(K)` at 11:13). **Main's rustc** (1.99.1, 2026-12-22 04:36 UTC, data/rf312's
+  answers-amd64.txt): b01-b12 refused with the code, the words and the line:column written (b03 at the macro's call), b11
+  built, status 0; m1 and m2 E0596 (b13 and b14 since); m3 E0381 alone. m4 (a constant's initializer) waits for its answer. **Decisions, ruled by the user as built (2026-12-22, after-tag 425):** (a) the check is THIR-level, beside the
+  unsafety check, a port of is_mutable's part that needs no dataflow; the alternative, a borrow check over rust-front's MIR
+  (rustc's own place, with ever-initialized dataflow), would also reach E0384 and E0381 (below) but needs every local's
+  mutability in rust-front's MIR to be rustc's. (b) No verdict of its own in c2r's judge (the front's `refused`, as E0425's and
+  E0617's); one like `unsafety` and `types` when c2r first prints such a program. The dataflow cases (E0381, E0384) come with after-tag 424.
 - **E0381, open** (after-tag 63; 818's review L2 and M1): the same class of judge gap. rust-front has no borrow checker
   (§15.2, RFS5 (a)), so a read or drop of a possibly-uninitialized place, which rustc's borrowck refuses (E0381), runs. Not
   queue 827's: its fix is a MIR-level initialization check (rustc_borrowck's MaybeUninitializedPlaces), not THIR's.
@@ -3232,8 +3281,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
 2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
 3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked, its unsafety checked (E0133,
    unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`), its types compared (E0308 and its kin: queue 875's verdict
-   `types`) and built to MIR with no error
-   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2), and each `#[repr(C)]` type's layout by rust-front's
+   `types`), its places' mutability checked (E0596 and E0594: item 312) and built to MIR with no error
+   (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check), and each `#[repr(C)]` type's layout by rust-front's
    mono equal to the unit's `type.layout`;
 4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the
    toolchains stubbed (no call): the status and the standard output (its SHA-256 and size) equal ci's run of the C program, a
