@@ -267,7 +267,7 @@
     (when-let [r (when (symbol? t) (get (:records (:file ctx)) (name t)))]
       [(get (:fields r) (keyword (name f))) (:union r)])))
 
-(declare ex body! raw-addr! static-mut-place?)
+(declare ex body! raw-addr! static-mut-place? bind-pattern)
 
 (defn- name-type
   "A name's (or a field chain's) type, and its unsafe uses (rustc 1.99.1, 58cf8f9c3, edition 2024, asked 12-22): a static mut's
@@ -350,6 +350,21 @@
     (when (and (fault? :static-mut-ref) (= :static (:kind b)) (:mut b)) (lint! ctx :static-mut-ref (pr-str x)))
     (op! ctx (list (if (= 'const q) '*const '*mut) t))))
 
+(defn- bind-pattern
+  "ctx with a match arm's or a for loop's pattern names bound, untyped (review F9: `Some(x) => x as i64` binds a new x over an
+  outer one): every plain symbol of the pattern but a constructor's head, `_`, `mut`, `ref`, `..` and a path. Not locals."
+  [ctx pat]
+  (if (fault? :pattern-unbound)
+    ctx
+    (let [names (fn names [p]
+                  (cond (symbol? p) (let [n (name p)]
+                                      (when-not (or (contains? #{"_" "mut" "ref" ".." "|" "@"} n) (str/includes? n "/") (str/includes? n "."))
+                                        [p]))
+                        (seq? p) (mapcat names (rest p))
+                        (vector? p) (mapcat names p)
+                        :else nil))]
+      (reduce (fn [c nm] (assoc-in c [:env nm] {:t nil :kind :pattern})) ctx (names pat)))))
+
 (defn- place-indexed? "A place with an index on its path (`&SA[1]`)." [x]
   (cond (and (seq? x) (= :index (first x))) true
         (and (seq? x) (contains? '#{. :paren} (first x))) (place-indexed? (second x))
@@ -411,6 +426,7 @@
         (= 'match h) (do (ex ctx (first args))
                          (doseq [arm (rest args) :when (and (seq? arm) (= '=> (first arm)))]
                            (let [r (drop 2 arm)
+                                 ctx (bind-pattern ctx (second arm))
                                  [g r] (if (and (seq? (first r)) (= 'if (ffirst r)) (= 2 (count (first r))) (next r)) [(second (first r)) (rest r)] [nil r])]
                              (when g (ex ctx g))
                              (block-type ctx r)))
@@ -431,7 +447,7 @@
         (= 'for h) (let [L (label-name (first args)) r (if L (rest args) args)]
                      (when L (labelled! ctx :loop L (drop 2 r)))
                      (ex ctx (second r))
-                     (block-type ctx (drop 2 r))
+                     (block-type (bind-pattern ctx (first r)) (drop 2 r))
                      nil)
         (contains? '#{break continue return} h) (do (doseq [a args :when (not (label-name a))] (ex ctx a)) '!)
         (= :semi h) (do (doseq [a args] (ex ctx a)) nil)
@@ -683,7 +699,7 @@
    :foreign-safe-unsafe :smr-amp-only :every-block :nr-unsafe
    ;; this round's
    :no-plain :ref-peel :unit-untyped :va-param :addr-of-value :extern-static-safe :raw-swap-safe :raw-add-untyped
-   :next-arg-unknown :impl-unknown :smr-index :smr-autoref-none])
+   :next-arg-unknown :impl-unknown :smr-index :smr-autoref-none :pattern-unbound])
 
 (declare fixture-rows*)
 
@@ -761,64 +777,95 @@
          :forms (when (:ok r) (:forms r)) :reached (:reached r) :rungs (:rungs r) :why (:why r)}))))
 
 (def ^:private worse-keys
-  "The counts whose rise is more unsafe (fails): operations inside unsafe, unsafe operations bare, unsafe fns, raw-pointer
-  items, static muts, lint findings."
-  [:ops-unsafe :bare :unsafe-fns :raw :statics-mut :lint-total])
+  "The counts whose rise is more unsafe (fails), each judged on its own (review F2, F3; main's rulings 12-22): operations inside
+  unsafe, unsafe operations and those bare, unsafe blocks, unsafe fns, each part of the raw-pointer share (operations,
+  parameters, locals, statics), static muts, and each lint rule's findings (:lint/RULE). Sums are printed, never judged."
+  (into [:ops-unsafe :unsafe-ops :bare :unsafe-blocks :unsafe-fns :ops-raw :params-raw :locals-raw :statics-raw :statics-mut]
+        (map #(keyword "lint" (name %)) rules)))
 
-(defn- judged "A program's counts with the sums the judge compares." [c]
-  (assoc c :raw (+ (long (:ops-raw c 0)) (long (:params-raw c 0)) (long (:locals-raw c 0)) (long (:statics-raw c 0)))
-           :lint-total (reduce + 0 (vals (:lint c)))))
+(defn- judged "A program's counts with each lint rule's findings as :lint/RULE." [c]
+  (into c (for [r rules] [(keyword "lint" (name r)) (get (:lint c) r 0)])))
 
 (defn judge
-  "The new record against the recorded one: [failing? LINES]."
-  [rec new]
-  (let [rp (:programs rec) np (:programs new)
-        lines (atom []) fail (atom false) ask (atom 0)]
-    (doseq [id (sort (into (set (keys rp)) (keys np)))]
-      (let [a (get rp id) b (get np id)]
-        (cond
-          (nil? a) (do (swap! ask inc) (swap! lines conj (str "   new " id ": asks for a new record")))
-          (nil? b) (do (swap! ask inc) (swap! lines conj (str "   gone " id ": asks for a new record")))
-          (not= a b)
-          (let [ja (judged a) jb (judged b)
-                more (filter #(> (long (get jb % 0)) (long (get ja % 0))) worse-keys)
-                less (filter #(< (long (get jb % 0)) (long (get ja % 0))) worse-keys)]
-            (if (seq more)
-              (do (reset! fail true)
-                  (swap! lines conj (str "   FAIL " id ": more unsafe than recorded: "
-                                         (str/join ", " (for [k more] (str (name k) " " (get ja k 0) " -> " (get jb k 0)))))))
-              (do (swap! ask inc)
-                  (swap! lines conj (str "   " (if (seq less) "less unsafe" "differs") " " id ": asks for a new record"
-                                         (when (seq less) (str " (" (str/join ", " (for [k less] (str (name k) " " (get ja k 0) " -> " (get jb k 0)))) ")"))
-                                         (when-not (seq less)
-                                           (str " (" (str/join ", " (for [k (sort (into (set (keys a)) (keys b))) :when (not= (get a k) (get b k))]
-                                                                   (str (name k) " " (pr-str (get a k)) " -> " (pr-str (get b k))))) ")"))))))))))
-    [@fail (conj @lines (format "   %s record: %d programs recorded, %d now; %s" (if @fail "FAIL" "ok  ") (count rp) (count np)
-                                (cond @fail "more unsafe than recorded"
-                                      (pos? @ask) (str @ask " program(s) less unsafe or changed: write a new record (bin/core-kernel c2r-idiom --record)")
-                                      :else "the same")))]))
+  "The new record against the recorded one: [failing? LINES HARD-IDS]. Fails: a count of worse-keys risen (more unsafe); a
+  program whose state leaves ok, or is an error, or a recorded program missing from the run (HARD-IDS: --record refuses
+  them unless each is named, --accept ID). part: an --only run, its programs judged alone (the record's others not missed)."
+  ([rec new] (judge rec new nil))
+  ([rec new part]
+   (let [rp (:programs rec) np (:programs new)
+         lines (atom []) fail (atom false) ask (atom 0) hard (atom [])
+         hard! (fn [id why] (reset! fail true) (swap! hard conj id) (swap! lines conj (str "   FAIL " id ": " why)))
+         ids (sort (into (set (if part (filter #(contains? np %) (keys rp)) (keys rp))) (keys np)))]
+     (doseq [id ids]
+       (let [a (get rp id) b (get np id)]
+         (cond
+           (and b (= "error" (:state b))) (hard! id "an error (the run's error line names it)")
+           (nil? b) (hard! id "recorded, missing from the run")
+           (nil? a) (do (swap! ask inc) (swap! lines conj (str "   new " id ": asks for a new record")))
+           (and (= "ok" (:state a)) (not= "ok" (:state b))) (hard! id (str "its state leaves ok: " (:state a) " -> " (:state b)))
+           (not= a b)
+           (let [ja (judged a) jb (judged b)
+                 more (filter #(> (long (get jb % 0)) (long (get ja % 0))) worse-keys)
+                 less (filter #(< (long (get jb % 0)) (long (get ja % 0))) worse-keys)
+                 show (fn [ks] (str/join ", " (for [k ks] (str (if (namespace k) (str (namespace k) "/" (name k)) (name k)) " " (get ja k 0) " -> " (get jb k 0)))))]
+             (if (seq more)
+               (do (reset! fail true)
+                   (swap! lines conj (str "   FAIL " id ": more unsafe than recorded: " (show more)
+                                          (when (seq less) (str " (less: " (show less) ")")))))
+               (do (swap! ask inc)
+                   (swap! lines conj (str "   " (if (seq less) "less unsafe" "differs") " " id ": asks for a new record"
+                                          (when (seq less) (str " (" (show less) ")"))
+                                          (when-not (seq less)
+                                            (str " (" (str/join ", " (for [k (sort (into (set (keys a)) (keys b))) :when (not= (get a k) (get b k))]
+                                                                    (str (name k) " " (pr-str (get a k)) " -> " (pr-str (get b k))))) ")"))))))))))
+     [@fail
+      (conj @lines (format "   %s record: %d programs recorded, %d now%s; %s" (if @fail "FAIL" "ok  ") (count rp) (count np)
+                           (if part (format " (--only %s: its %d judged alone)" part (count ids)) "")
+                           (cond (seq @hard) (str (count @hard) " program(s) failing by name, the rest " (if (some #(str/includes? % "more unsafe") @lines) "more unsafe in part" "as judged"))
+                                 @fail "more unsafe than recorded"
+                                 (pos? @ask) (str @ask " program(s) less unsafe or changed: write a new record (bin/core-kernel c2r-idiom --record)")
+                                 :else "the same")))
+      @hard])))
 
 (defn judge-controls
-  "The judge's negative controls on this run's programs: a record planted one operation inside unsafe below a program's (the
-  program now more unsafe) must fail; one planted above (now less unsafe) must ask, not fail. Prints a line each; true when
-  both hold."
+  "The judge's negative controls on this run's programs, each a record planted against the run: one operation inside unsafe
+  fewer (the program now more unsafe) fails; one more (less unsafe) asks, not fails; a part of the raw share risen while
+  another falls (the sum the same) fails; a lint rule risen while another falls fails; a program recorded ok now an error, a
+  program recorded ok now not-yet, a recorded program missing from the run each fail by name. Prints a line each; true when
+  all hold."
   [programs]
   (if-let [id (first (for [[id c] (sort-by key programs) :when (pos? (long (:ops-unsafe c 0)))] id))]
-    (let [plant (fn [d] {:programs (update-in programs [id :ops-unsafe] + d)})
-          [more-fail _] (judge (plant -1) {:programs programs})
-          [less-fail ls] (judge (plant 1) {:programs programs})
-          ok1 (boolean more-fail)
-          ok2 (and (not less-fail) (boolean (some #(str/includes? % "less unsafe") ls)))]
-      (println (format "   %s control more-unsafe (%s's operations inside unsafe recorded one fewer): %s" (if ok1 "ok  " "FAIL") id (if ok1 "fails" "passes")))
-      (println (format "   %s control less-unsafe (recorded one more): %s" (if ok2 "ok  " "FAIL") (if ok2 "asks for a new record, passing" "not as designed")))
-      (and ok1 ok2))
+    (let [run {:programs programs}
+          rec (fn [f] {:programs (f programs)})
+          j (fn [r] (judge r run))
+          [more-fail] (j (rec #(update-in % [id :ops-unsafe] dec)))
+          [less-fail ls] (j (rec #(update-in % [id :ops-unsafe] inc)))
+          ;; the record: the run's raw operations one fewer, its raw locals one more (the old sum the same)
+          [raw-fail] (j (rec #(-> % (update-in [id :ops-raw] (fnil dec 0)) (update-in [id :locals-raw] (fnil inc 0)))))
+          [lint-fail] (j (rec #(-> % (update-in [id :lint :same-cast] (fnil dec 0)) (update-in [id :lint :zero-ptr] (fnil inc 0)))))
+          [err-fail _ err-hard] (judge {:programs programs} {:programs (assoc-in programs [id :state] "error")})
+          [ny-fail _ ny-hard] (judge {:programs programs} {:programs (assoc-in programs [id :state] "not-yet")})
+          [gone-fail _ gone-hard] (judge {:programs programs} {:programs (dissoc programs id)})
+          [part-fail] (judge {:programs programs} {:programs (select-keys programs [id])} "part")
+          checks [[(str "more-unsafe (" id "'s operations inside unsafe recorded one fewer)") "" (boolean more-fail) "fails"]
+                  ["less-unsafe (recorded one more)" "" (and (not less-fail) (boolean (some #(str/includes? % "less unsafe") ls))) "asks for a new record, passing"]
+                  ["raw-part (raw operations risen, raw locals fallen: the sum the same)" "" (boolean raw-fail) "fails"]
+                  ["lint-rule (same-cast risen, zero-ptr fallen)" "" (boolean lint-fail) "fails"]
+                  ["error (recorded ok, now an error)" "" (and err-fail (= [id] err-hard)) "fails by name"]
+                  ["leaves-ok (recorded ok, now not-yet)" "" (and ny-fail (= [id] ny-hard)) "fails by name"]
+                  ["missing (recorded, not in the run)" "" (and gone-fail (= [id] gone-hard)) "fails by name"]
+                  ["part (an --only run of one program)" "" (not part-fail) "judged alone, passing"]]]
+      (doseq [[what x ok how] checks]
+        (println (format "   %s control %s%s: %s" (if ok "ok  " "FAIL") what x (if ok how "not as designed"))))
+      (every? #(nth % 2) checks))
     (do (println "   FAIL controls: no program with an operation inside unsafe to plant on") false)))
 
 (defn- record-text "The record's text: a program a line, the corpora and the total." [{:keys [programs corpora total]}]
   (str ";; K2-Q10 (a)'s idiom of c2r's Rust (doc/core/SPEC.md §15.6, §15.6.1-§15.6.5): c2r-sample's programs and c2r's own fixtures, each\n"
        ";; translated by c2r and counted on its Rust forms by arbace.kernel.c2r.idiom. Written by bin/core-kernel c2r-idiom --record,\n"
-       ";; never by hand. A program's rise in unsafety (operations inside unsafe, bare unsafe operations, unsafe fns, raw-pointer\n"
-       ";; operations, parameters, locals and statics, static muts, lint findings) fails the check; any other change asks for this\n"
+       ";; never by hand. A program's rise in any one of its unsafe counts (operations inside unsafe, unsafe operations and bare ones,\n"
+       ";; unsafe blocks, unsafe fns, raw-pointer operations, parameters, locals and statics, static muts, each lint rule's findings)\n"
+       ";; fails the check, as does its state leaving ok, an error, or its absence from the run; any other change asks for this\n"
        ";; record again.\n"
        "{:programs\n {"
        (str/join "\n  " (for [[id c] (sort-by key programs)] (str (pr-str id) " " (pr-str c))))
@@ -833,10 +880,44 @@
                          [(str/join "," (for [[k v] (:lint r) :when (pos? (long v))] (str (name k) "=" v)))
                           (str/join "; " (map (fn [[k w]] (str (name k) " " (clip w))) (:findings r)))])))
 
+(defn two-path-diffs
+  "c2r's forms' counts (a) against its printed text's read back (b): a line a difference (a function only in one, a count of
+  a function, the statics), none when the two paths agree (review F1's two-path row). The findings' text is not compared."
+  [a b]
+  (let [ka (into {} (for [x (:fns a)] [(:name x) (dissoc x :findings)]))
+        kb (into {} (for [x (:fns b)] [(:name x) (dissoc x :findings)]))
+        st (fn [c] (select-keys c [:statics :statics-mut :statics-raw]))]
+    (concat
+     (when (not= (st a) (st b)) [(str "statics " (pr-str (st a)) " -> " (pr-str (st b)))])
+     (for [k (sort (into (set (keys ka)) (keys kb)))
+           :let [x (get ka k) y (get kb k)]
+           :when (not= x y)]
+       (cond (nil? x) (str k " only in the text")
+             (nil? y) (str k " only in the forms")
+             :else (str k " " (pr-str (into (sorted-map) (for [c (into (set (keys x)) (keys y)) :when (not= (get x c) (get y c))]
+                                                          [c [(get x c) (get y c)]])))))))))
+
+(defn- two-paths
+  "r's forms (c2r's) counted, then printed by c2r's printer into OUT/rs/, read back by repr/rust's reader and counted again:
+  r with :counts, made an error by name when c2r's forms hold a record or the two paths differ."
+  [root out r]
+  (let [forms (:forms r)
+        left (records-left forms)]
+    (if (seq left)
+      (assoc r :state "error" :error (str "c2r's forms hold records: " (str/join ", " left)))
+      (let [c (count-forms forms)
+            f (str out "/rs/" (str/replace (:id r) #"[^A-Za-z0-9._-]" "_") ".rs")
+            _ (spit f (c2r/rust-text forms))
+            d (try (two-path-diffs c (count-forms (read-rs root f)))
+                   (catch Throwable e [(str "the text read back: " (.getMessage e))]))]
+        (cond-> (assoc r :counts c)
+          (seq d) (assoc :state "error" :error (str "two paths differ (" f "): " (str/join "; " d))))))))
+
 (defn run-sample
-  "Each program of list translated and counted (THREADS at once): writes OUT/fns.tsv, OUT/programs.tsv, OUT/idiom.edn; the
-  record's map."
+  "Each program of list translated and counted on both paths (THREADS at once; two-paths): writes OUT/fns.tsv,
+  OUT/programs.tsv, OUT/rs/ (c2r's text of each), OUT/idiom.edn; the record's map."
   [root ^String out ^String list threads]
+  (.mkdirs (java.io.File. (str out "/rs")))
   (let [h (host/load-host (str root "/test/c/host"))
         lines (vec (remove str/blank? (str/split-lines (slurp list))))
         q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (map-indexed vector lines))
@@ -846,13 +927,11 @@
                            (loop []
                              (when-let [[i l] (.poll q)]
                                (let [t0 (System/currentTimeMillis)
-                                     r (try (translate h root l)
-                                            (catch Throwable e {:id (first (str/split l #"\t")) :state "error" :error (str (.getName (class e)) ": " (.getMessage e))}))
-                                     c (when (:forms r) (count-forms (:forms r)))]
-                                 (.put res i (assoc r :counts c :ms (- (System/currentTimeMillis) t0))))
+                                     r (try (let [r (translate h root l)] (if (:forms r) (two-paths root out r) r))
+                                            (catch Throwable e {:id (first (str/split l #"\t")) :state "error" :error (str (.getName (class e)) ": " (.getMessage e))}))]
+                                 (.put res i (assoc r :ms (- (System/currentTimeMillis) t0))))
                                (recur))))))]
     (doseq [w workers] @w)
-    (.mkdirs (java.io.File. out))
     (let [rs (mapv #(.get res %) (range (count lines)))
           programs (into (sorted-map)
                          (for [{:keys [id state counts reached rungs why]} rs]
@@ -893,8 +972,12 @@
 (defn -main [& args]
   (case (first args)
     "run"
+    ;; flags: --record (write the record), --accept ID (a program failing by name the record may hold: its state left ok, an
+    ;; error, missing; one --accept a program), --part NAME (an --only run: its programs judged alone, never recorded)
     (let [[_ root out list threads recf fixdir & flags] args
           record? (some #{"--record"} flags)
+          accept (set (for [[a b] (partition 2 1 flags) :when (= "--accept" a)] b))
+          part (some (fn [[a b]] (when (= "--part" a) b)) (partition 2 1 flags))
           fx (check-fixtures root fixdir)
           {:keys [programs corpora total rs]} (run-sample root out list (Long/parseLong threads))
           text (record-text {:programs programs :corpora corpora :total total})
@@ -904,25 +987,39 @@
                      r (:fns counts)
                      :let [c (some #(when (= (strip-raw %) (strip-raw (:name r))) %) reached) g (get rungs c)]
                      :when (and c (contains? #{:S :V :U :D} g) (not= g (:rung r)))]
-                 (str id " " (:name r) ": c2r " (name g) ", the forms " (name (:rung r))))]
+                 (str id " " (:name r) ": c2r " (name g) ", the forms " (name (:rung r))))
+          ;; the two paths' control: a count planted in one function of the first program counted must be named
+          tp (when-let [c (some :counts rs)]
+               (let [f (:name (first (:fns c)))
+                     d (two-path-diffs c (update-in c [:fns 0 :ops] inc))]
+                 (println (format "   %s control two-paths (%s's operations one more on the text's side): %s"
+                                  (if (and (= 1 (count d)) (str/includes? (first d) f)) "ok  " "FAIL") f (if (seq d) "named" "not seen")))
+                 (and (= 1 (count d)) (str/includes? (first d) f))))]
       (doseq [[k c] corpora] (println "  " (summary-line k c)))
       (println "  " (summary-line "total" total))
       (doseq [{:keys [id state error]} rs :when (= "error" state)] (println "   error" id error))
       (println (format "   rungs: %d function(s) whose forms' rung is not c2r's" (count mism)))
       (doseq [m mism] (println "     " m))
-      (let [jc (judge-controls programs)
-            none? (= "-" recf)
-            rec (when (and (not none?) (.exists (java.io.File. ^String recf))) (read-string (slurp recf)))
-            [fail lines] (cond rec (judge rec {:programs programs})
-                               none? [false ["   no record compared (--only)"]]
-                               :else [(not record?) ["   FAIL no record: write one (bin/core-kernel c2r-idiom --record)"]])]
+      (let [jc (and (judge-controls programs) (boolean tp))
+            rec (when (.exists (java.io.File. ^String recf)) (read-string (slurp recf)))
+            [fail lines hard] (if rec (judge rec {:programs programs} part) [(not record?) ["   FAIL no record: write one (bin/core-kernel c2r-idiom --record)"] []])
+            refused (remove accept hard)
+            ;; F11: no record from a run whose fixtures or controls fail, or with a program failing by name not accepted
+            why-not (cond (not record?) nil
+                          part "an --only run"
+                          (not fx) "the fixtures fail"
+                          (not jc) "the judge's controls fail"
+                          (seq refused) (str "program(s) failing by name: " (str/join " " refused) " (--accept ID each, if meant)"))]
         (doseq [l lines] (println l))
-        (when (and record? (not none?)) (spit recf text) (println "   wrote" recf))
+        (if (and record? (not why-not))
+          (do (spit recf text) (println "   wrote" recf))
+          (when why-not (println "   FAIL --record refused:" why-not)))
         (println (format "core.kernel c2r-idiom: %d programs, %d translated; fixtures %s; the judge's controls %s; record %s"
                          (count programs) (long (:translated total 0)) (if fx "ok" "FAIL") (if jc "ok" "FAIL")
-                         (cond record? "written" none? "not compared" (nil? rec) "FAIL (absent)" fail "FAIL (more unsafe)" :else "ok")))
+                         (cond (and record? (not why-not)) "written" record? "FAIL (not written)" (nil? rec) "FAIL (absent)"
+                               fail "FAIL" part (str "ok (--only " part ")") :else "ok")))
         (shutdown-agents)
-        (System/exit (if (or (not fx) (not jc) (and fail (not record?))) 1 0))))
+        (System/exit (if (or (not fx) (not jc) (and record? why-not) (and fail (not (and record? (not why-not))))) 1 0))))
     "judge"
     ;; judge RECORD NEW: two records' texts compared as run compares them
     (let [[_ a b] args [fail lines] (judge (read-string (slurp a)) (read-string (slurp b)))]
@@ -937,4 +1034,4 @@
       (System/exit 0))
     "fixtures"
     (let [[_ root dir] args ok (check-fixtures root dir)] (shutdown-agents) (System/exit (if ok 0 1)))
-    (do (println "c2r.idiom: run ROOT OUT LIST THREADS RECORD|- FIXDIR [--record] | judge RECORD NEW | files ROOT FILE.rs... | fixtures ROOT DIR") (System/exit 2))))
+    (do (println "c2r.idiom: run ROOT OUT LIST THREADS RECORD FIXDIR [--record] [--accept ID]... [--part NAME] | judge RECORD NEW | files ROOT FILE.rs... | fixtures ROOT DIR") (System/exit 2))))

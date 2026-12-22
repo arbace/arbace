@@ -38,3 +38,24 @@ pub fn calls_unit() {
 pub unsafe extern "C" fn varargs(n: i32, mut c2r_va: ...) -> i32 {
     n
 }
+pub fn neg_lit() -> i32 {
+    -1
+}
+pub fn neg_suffixed() -> i32 {
+    -1i32
+}
+pub fn shadow_cast(v: Option<i32>) -> i64 {
+    let x: i64 = 5;
+    match v {
+        Some(x) => x as i64,
+        None => x,
+    }
+}
+pub fn shadow_for(n: i64) -> i64 {
+    let mut s: i64 = 0;
+    let i: i64 = 1;
+    for i in 0..n as i32 {
+        s = s.wrapping_add(i as i64);
+    }
+    s + i
+}
