@@ -9,3 +9,6 @@ each by name instead (read, checked, then the builder's refusal of the unit, `ar
 - u227-initarr.c: `__attribute__ ((section (".init_array"), used)) static void (*p) (void) = init;`, "the attribute section
   (\".init_array\") on an object" (gcc's start code calls `init` before main); `.fini_array` and `.preinit_array` likewise.
   The control section-plain.c, an object in a section of another name, is built (not refused).
+- u227-rsp.c: `register void *sp __asm__ ("rsp");` in a block, "a register variable bound to the stack pointer (rsp)" (gcc reads
+  rsp there; ci read an unset local, null). Also `esp`, `sp` and a leading `%`, gcc's names of the same register. The control
+  register-rbx.c, a block's register variable bound to rbx, written before it is read, is built (not refused).

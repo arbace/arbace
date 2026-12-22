@@ -1627,14 +1627,15 @@ above, `weakref` and `ifunc` were ignored without a word and are refused now, cl
 an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
 row of §14 (found by the same probes, not ruled): the `scalar_storage_order` attribute (a refusal moves six `:pass` rows, the
-three torture tests that use it: main's and the user's choice); a `register` variable bound to `rsp`; and a declaration's asm
-name. Loud since: an undefined weak function's reference (the link names it;
+three torture tests that use it: main's and the user's choice); and a declaration's asm name. Loud since: an undefined weak function's reference (the link names it;
 gcc gives a null address, as an object's) and `__start_SEC` and `__stop_SEC` (the link names them). Refused by name since
 main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
 `hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built); an object put in
 `.init_array`, `.fini_array` or `.preinit_array` (or a numbered one, `.init_array.NNNNN`) by `section` ("the attribute section
 (\".init_array\") on an object"; the start and exit code does not run what it holds), an object in a section of another name
-built as before. `_Pragma` was another (`_Pragma ("pack (1)")` packed
+built as before; a block's `register` variable bound to the stack pointer (`rsp`, `esp`, `sp`, a leading `%` allowed: "a
+register variable bound to the stack pointer (rsp)"; gcc reads the register there, ci read an unset local), one bound to another
+register built as before. `_Pragma` was another (`_Pragma ("pack (1)")` packed
 nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused by name.
 
 **A wide fabs and signbit are bit operations** (queue 840, after-tag 61). `__builtin_fabsl`, `fabsf128`, `fabsf64x` and the
