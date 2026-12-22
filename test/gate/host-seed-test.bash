@@ -128,4 +128,12 @@ for h in "phrase-native $m 1" "ocamlrun ocamlc -warn-help"; do
     && ok "$n with no stage 0: what to export" || bad "$n: status $st, $(head -c 300 "$m/o")"
 done
 
+# 15. a package of bin/jrt's overlay that does not print leaves no overlay.json and no key (the function itself, its callers' $(...) without
+# set -e, and a bin/repr-go that fails): until small-cures-1222's landing the broken overlay was written, keyed and used from then on
+o=$m/ovl; mkdir -p "$o/bin"; printf '#!/bin/sh\necho "no such form" >&2\nexit 1\n' > "$o/bin/repr-go"; chmod +x "$o/bin/repr-go"
+sed -n '/^make_overlay()/,/^}/p' "$here/bin/jrt" > "$o/fn"
+st=0; (cd "$o" && bash -c 'set -euo pipefail; . ./fn; overlay_key() { echo k; }; work=$PWD/w overlay_pkgs="runtime reflect" goroot=/g; ovl=$(make_overlay); echo "went on with $ovl"') > "$o/out" 2>&1 || st=$?
+[ -s "$o/fn" ] && [ "$st" != 0 ] && grep -q 'runtime does not print' "$o/out" && [ ! -e "$o/w/overlay/overlay.json" ] && [ ! -e "$o/w/overlay/overlay.key" ] \
+  && ok "bin/jrt: a package that does not print keeps no overlay" || bad "bin/jrt's failed overlay: status $st, $(tail -3 "$o/out" | tr '\n' ' '), $(ls "$o/w/overlay" 2>&1 | tr '\n' ' ')"
+
 exit $fail

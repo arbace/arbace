@@ -1143,3 +1143,15 @@ rungs-by-hand-1222 (20c68296a; doc/core/RUNGS-BY-HAND.md, test/core/kernel/rungs
 core-imports-m-1222's last commit (cbcc265dc): a lazy module of Python, such as _bz2's clib/bzip2, is loaded from the checkout's source when the runtime is, where it used to come from the executable. The gate's shared input list of the flat back end (:core-flatrun) names go/arbace/corecheck too, a package of its own since 361d5ebee and compiled by that build; without it a change of the checks would have rerun nothing.
 
 On the merged tree: bound 109 judged and shared 28 of 28, 0 failed; the mixed programs on the evaluators, cross-built and compiled, every case held and every control refused; c2r-objects-judge with its mutants; three programs of c2r-sample (volatile, bit-fields, atomics) equal, the plain accesses of the control refused. Owed: the whole c-sample, native-sample, llvm-sample and c2r-sample, bound-sample on arm64, `bin/pyi-clib aot-forms ctypestest` made again. test/gate/go-packages-test.bash had been red on main since shared-place-1222: its build had no row there; it has one now, and each landing runs that test.
+
+## 2026-12-22 20:02 UTC: small-cures-1222 lands
+
+Four faults that other slices' authors had seen and left (bb049c846, a commit each; read by the main session as its reviewer), and one more at the landing:
+
+- A writer of a committed record whose tool is refused writes nothing now: `bin/clojure-tests --java-fixtures update` had written an empty `:host` and exited 0 with a stale javac tool; `bin/jrt-convert update`, `bin/javad vendor convert` and `bin/cppi runtime-build --update` had the same hole.
+- `bin/pyi run`, `repl` and `python` read no network: without CPython's tree they take it from what the host holds by pin, or refuse and name the fetch; before, they called curl and went on without the tree when that failed. The checks' verbs still fetch by pin.
+- The committed C worlds (ctypestest, brotli, zstdc, translated by cf2g) name in their second line the files of the translator that made them, with their digest; `bin/pyi-clib forms-check` (the full tier's pyi-runtime) names a world stale whose translator has changed. All three are stale today and are made again at the final head, so pyi-runtime is red until then.
+- Two of OCaml's helpers say which executable to export in a worktree without a stage 0.
+- `bin/jrt overlay`: a package that does not print keeps no overlay; the broken one had been written with its key and used from then on.
+
+On the merged tree: the five tests that hold these, 0 failed; each control fails with the scripts as they were. Choices as built: the verify verbs still take a stale tool as before (SC-1), the line lists the files loaded and not all of arbace/c (SC-2), the verdict sits in pyi-runtime (SC-3). Owed: the three worlds made again; pyi-runtime's loads taken again.
