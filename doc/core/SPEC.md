@@ -23389,6 +23389,21 @@ leaves it undefined); the address of a function that depends on a length that ch
   at run time, every lane loop's bound and every frame's size with it. (a) refuses what (b) would run (a length from an input); no
   program of the corpora does that. Built (a), its start 512 bits, the record's.
 
+**A 0-d constant_mask (mlir-mask-1222).** `vector.constant_mask [N] : vector<i1>` lowered all on whatever N was. The lowering
+walked mask_dim_sizes beside the type's dimensions, which a 0-d vector does not have, so the size was lost and mask-of! took its
+no-size arm. Integration/Dialect/Vector/CPU/0-d-vectors.mlir#1, recorded pass, failed its CHECK at line 75. Found by
+mlir-native-1222's runs. A 0-d mask now takes its one size from the attribute.
+- Fixture: test/core/kernel/mlir-flat/masks.mlir, 0-d constant and created masks beside 1-d and 2-d ones, and a 0-d select
+  by one. It is in mlir-flat-sample.list, with 0-d-vectors.mlir#1.
+- Control: the mutant `:mask-0d`, the old walk, rejected by masks.mlir's CHECK lines.
+- The other walks of an attribute's list beside a vector's shape were read for the same fault and keep their lists whole:
+  - create_mask: its sizes are its operands;
+  - extract and insert: `position` zips the shape only to check the range;
+  - transpose: the permutation beside the index, both empty at 0-d;
+  - bitcast: no list;
+  - broadcast: the source's shape beside the result's index, cut to the same length;
+  - extract_strided_slice and insert_strided_slice: by index.
+
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
 §20's boundary stands between a managed world and a flat one: §20.4's adapters lower an interface value to bytes and words, §20.5's
