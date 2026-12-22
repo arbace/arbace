@@ -1932,8 +1932,9 @@ What the structured unit holds as structure, and Go has with the same meaning:
 - **Bit-fields**: in crt memory, crt's load and store of the storage unit with the field's bit offset and width, as cf2g; in a
   Go-value struct, a field masked and sign-extended on every store (`x.flag = v & 7`), read as it stands.
 - **Varargs.** A call to a variadic function (printf) is a ci call, its arguments promoted (the unit holds the default argument
-  promotions) and passed as `ci.Arg`s; a variadic definition reads its arguments from ci's frame (`va_list` in the VA area) and
-  is machine (§14.4). `va_copy`, `__builtin_va_arg_pack` likewise.
+  promotions) and passed as `ci.Arg`s; a variadic definition reads its arguments from ci's frame (`va_list` in the VA area):
+  since queue 803 a plain function whose arguments past its parameters are a Go `...ci.Arg` given to `ci.Enter` (CR4b-Q14,
+  §14.11); `__builtin_va_arg_pack` stays machine (a frame builtin).
 - **setjmp and longjmp.** A function that calls setjmp is machine (cf2g's `ci.SjRun`, which re-enters the body at the setjmp's
   code). longjmp is ci's Go panic, recovered by the SjRun of the frame that set the buffer, which restores the thread's stack
   pointer, depth and top (`sjTry`): plain Go frames between them unwind as any Go frames, their C frames released with it.
@@ -1966,15 +1967,26 @@ the checker's types (`:c.type`) and results (`:c.res`), and the tags' layouts.
   `flat.update` or `place.init`, or a `flat.decay` whose every use is a `place.index` on it (an array indexed). Any other use lets
   its address out: `flat.addr` (address-taken), a decay into anything but an index (array-decayed: passed, assigned, offset),
   `core.va-arg` or a builtin (a `va_list`), a region's yield.
-- **M, machine** (cf2g's function), when the function holds any of: `core.form` (unraised); `mach.asm`; `cf.indirect-br` or
-  `core.label-addr` (computed goto); a variadic definition (its type's `:variadic`); a call of setjmp (`setjmp`, `_setjmp`,
-  `sigsetjmp`, `__builtin_setjmp`, `vfork`, `getcontext`); a frame builtin (`__builtin_alloca`, `__builtin_frame_address`,
-  `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack*`); an `scf.case` or `scf.default` whose parent is not
-  its `scf.switch` (a case in a nested block); a `cf.br` whose `cf.label` stands in no C block enclosing it (a let
-  scope's block, a declaration after statements, continues the C block it stands in: the raiser hoists the declarations); a
-  return, goto, or a break or continue leaving an `scf.stmt-expr`.
+- **M, machine** (cf2g's function), when the function holds any of: `core.form` (unraised; since queue 863, CR4b-Q28, not a
+  `__label__` declaration, whose labels are a cause, `:local-label`, only when a nested function jumps to one or two blocks label
+  one name); `mach.asm` of a template that is
+  not empty (since queue 803, CR4b-Q15: an empty one, the only one ci's builder takes, is nothing), or of an empty one whose
+  input operand names an object of a volatile type or holding one (since queue 822, CR4b-Q17: `census/asm-volatile-ops`);
+  `cf.indirect-br` or `core.label-addr` (computed goto; since queue 822, CR4b-Q22, only beside a nested function or for a
+  label not the function's own); a call of setjmp (`setjmp`, `_setjmp`,
+  `sigsetjmp`, `__builtin_setjmp`, `vfork`, `getcontext`); a frame builtin (`__builtin_apply*`, `__builtin_return`,
+  `__builtin_va_arg_pack*`, `__builtin_setjmp`, `__builtin_longjmp`; since queue 822 alloca and a frame's or a return address
+  are not, CR4b-Q18 and Q19); an `scf.case` or `scf.default` whose parent is not its `scf.switch` (a case in a nested block); a
+  `cf.br` whose `cf.label` stands in a C block not enclosing it that is not an `scf.if`'s branch or a plain block (a let
+  scope's block, a declaration after statements, continues the C block it stands in: the raiser hoists the declarations;
+  since queue 822, CR4b-Q20 and Q21, an if's or a plain block, and a loop whose init declares nothing, is opened into the
+  list enclosing both: a switch's block, a statement expression's or a declaring loop's stays the cause; a `goto *` counts
+  as a goto to each address-taken label); a return, goto, or a break or continue leaving an `scf.stmt-expr`.
 - **P1, structured over crt** (no machine cause): Go's control and Go locals for the objects that do not escape; the escaping
-  ones in the C frame, pointers and crt statics through crt's accessors, calls out of the plain set through ci.
+  ones in the C frame, pointers and crt statics through crt's accessors, calls out of the plain set through ci. A variadic
+  definition (its type's `:variadic`) is P1 at most: its frame holds the VA area (machine before queue 803, CR4b-Q14). So is a
+  function calling alloca (`:alloca`, ci's `AllocaT` on the thread's C stack) or asking its frame's address (`:frame-address`,
+  the frame's base), machine before queue 822 (CR4b-Q18, Q19).
 - **P2, Go values**: P1, and every own object (local and parameter) is a Go value: none escapes, none is or holds a union, no
   operation's value is a union.
 - **P3, pure Go**: P2, and nothing of crt or ci: no operation whose value is a pointer (but a decay only indexed), no
@@ -2014,6 +2026,9 @@ through ci, statics in crt unless the ladder makes them Go variables, libc musl'
    package's data. FL11 (a) holds: when cf2g's expression cases retire, flatc's forms replace them.
 
 ### 14.6 The census (measured, `arbace.kernel.cgo.census`, 2026-12-16)
+
+Since queue 822 the census over the torture lists is a record, `test/core/kernel/cgo-census.edn`, written by
+`bin/core-kernel cgo-census --record` and compared by `bin/core-kernel cgo-census` (§14.12).
 
 `arbace.kernel.cgo.census` raises each program with `arbace.kernel.cstruct` (`read-tu` with the list's options, `raise`) and
 places each function on the ladder by §14.4's rules, with the causes that keep it below each rung. `-main files ROOT FILE...` takes
@@ -2183,6 +2198,169 @@ Raised by round 2 (the value side, b85f83730); CR4b-Q13 (a) ruled as recommended
     breaks the raiser at load, not silently); (c) copied into the raiser (two sources of one rule). *Recommended and ruled:
     (a)*, in a commit of `arbace/c/build.ae` alone.
 
+Raised by queue 803 (the machine-only functions, §14.11), taken as recommended until the user rules:
+
+14. **CR4b-Q14, varargs definitions.** The census's largest machine cause on the sample (c-sample.c's `sum`, cgo-frames.c's
+    `shift`) and on the stratified list (8 of 15). (a) Plain: the arguments past the parameters a Go `...ci.Arg`, given to
+    `ci.Enter` with a Code of the builder's frame size, `Variadic` and no `Params` (every argument it is given is then a
+    variadic one: the VA area and every address are ci's call's); `va_start` the frame's `VA` stored in the `va_list`, `va_arg`
+    the builder's `vaarg` (the `va_list`'s pointer read and advanced by the slot, an aggregate's slot its size, a scalar's at
+    least 8 bytes, rounded to 8: `ci.VaArgAt` where the `va_list` is in crt memory, a Go local's read and advance where no address
+    leaves it), `va_end` nothing, `va_copy` the header's assignment; every caller calls it through ci (its adapter `cfID`, the
+    arguments `ci.Arg`s as the caller promotes them), so a call of it from plain code is the call it was from machine code;
+    (b) cxgo's `...interface{}`, `va_arg` a type assertion: no VA area, so a `va_list` handed to musl's `vprintf` and a `%p` of
+    the frame are not ci's; (c) left machine (the ladder's M since slice 1). *Recommended and taken: (a)*: the runs equal ci's
+    on the sample and the fixture `cgo-varargs.c` (a `%p` of a variadic definition's local included); a direct plain call with Go
+    values for the fixed parameters is a later step (the adapter's `[]ci.Arg` is built by the caller either way).
+15. **CR4b-Q15, asm statements.** ci's builder takes only an asm statement whose template is empty (`build/empty-asm?`: an
+    optimization barrier, or one `lower-asm` made into C statements, `:ci/lowered`) and emits nothing for it; the statements
+    `lower-asm` made of a tied output stand beside it in the unit as their own operations. (a) Such a `mach.asm` is nothing in a
+    plain function, the census's `:asm` cause only for a template that is not empty, both by `build/empty-asm?`, made public
+    (Q13 (a)'s way, a commit of `arbace/c/build.ae` alone, no behaviour change); (b) the census's own copy of the rule (two
+    sources, Q13 (c)'s objection); (c) left machine. *Recommended and taken: (a)*: the stratified list's second machine cause (5
+    of 15, every template empty), fixture `cgo-asm.c`. **An operand of an effect** (777's M2 of queue 767, 08a288e85 on the K2
+    line): an empty template whose operands, not lowered by `lower-asm`, call, assign, `++` or `--` is no barrier, since gcc
+    evaluates each operand once and a barrier evaluates none. `empty-asm?`'s `asm-effects?` clause is taken onto this branch word
+    for word (no C record moves: 777's scan of every C corpus), so ci's builder refuses such a statement, the census ranks its
+    function M (`:asm`) and cgo leaves it machine, on both sides of the K2 merge. Its case is `cgo-asm-effect.c`'s `in_effect`,
+    outside the sample (ci builds no node program of it), judged by cgo-controls' `asm-effect`; `cgo-asm.c`'s `in_only` keeps
+    operands of no effect. **Fixed (review 803's M1 and M2, 2026-12-18):** the rule is any call expression, whatever its
+    callee's spelling (`asm-callee?`: an identifier, a `]` or a `)` before the `(`, a cast to a type of keywords aside), and
+    operands `asm-operands` cannot parse (a statement expression printed over lines) count as an effect. It was fixed once on
+    the K2 line (k2-round13-799-1218, 685ef3627, with ci's judge test `asm-effects`) and taken here word for word.
+
+Raised by queue 822 (review 803's L1 and L2, and the census of the torture lists, §14.12), taken as recommended until the user
+rules:
+
+16. **CR4b-Q16, a volatile object held as a Go value.** A function's own volatile object whose address never leaves it (the
+    escape rule) is a Go value today, as any other: `volatile struct S s; s.f;` dropped its read (review 803's L1: and left `s`
+    declared and not used). ci's builder keeps such an object where it keeps any (`bind-local!` reads no qualifier: a scalar
+    in a slot, an aggregate in the frame) and reads it for an lvalue statement as its effect evaluation does. (a) It stays a
+    Go value, every access of the C text a Go access: a read for its effect alone printed `_ = s.f` (`unused-stmts`, the
+    same rule that makes a member or an element of any Go value read into `_` after its indices' effects); no run can tell,
+    since no address leaves it and a function calling setjmp is machine; (b) every volatile object in crt memory (a P1 cause,
+    `:volatile-object`), each access a crt load or store: C 5.1.2.3's accesses to volatile objects literally, at the cost of
+    the rung (the census counts 41 volatile own objects held as Go values in the torture lists' plain-ranked functions,
+    `:volatile-objects-plain`); (c) a function holding one machine. *Recommended and taken: (a)*: the access is kept in the
+    Go text, as ci's builder keeps it in its slot or frame; gc may drop a dead read of a local, which no observer can see. Its
+    fixture is `cgo-lvalues.c` (`vstruct`).
+17. **CR4b-Q17, an empty asm template whose input reads a volatile object** (review 803's L2: `asm("" : : "r"(vol))`). ci's
+    builder takes it for a barrier (`build/empty-asm?`, the K2 line's `asm-effects?` region byte for byte) and evaluates no
+    input; gcc reads `vol` once. (a) cgo's rule counts such an operand as an effect: the census's `:asm` cause
+    (`census/asm-volatile-ops`: an input naming an object whose type is volatile or holds one, a member, an element or a
+    pointer's target; a name resolved to the function's own objects first, then the file scope's) and the function machine,
+    ci's form, the deviation ci's own (one place to fix, ci's builder); (b) classed: plain, ci's run equal, a note that both
+    drop the read; (c) cgo prints the read (`_ = vol`), more faithful than its reference, which no run can tell from ci's.
+    *Recommended and taken: (a)*: `build.ae` stays as it is; no torture function moves (pr64242's `bar` reads a parameter
+    `p` beside a file-scope volatile `p`: the name resolves to the parameter). Fixture `cgo-asm-volatile.c`, control
+    `asm-volatile`. After 822's review (L2): an input spelling a volatile qualifier counts too (a cast,
+    `*(volatile int *)&g`), and a name resolves to the own objects visible at the asm (a parameter, or a local whose C block
+    encloses it), so a local of a block beside the asm no longer hides the file-scope volatile the asm reads; two visible
+    own objects of a name, or a local declared after the asm in its block, err toward machine. The unit's asm carries no
+    checker entries for its operands (only its C form), so names are resolved by the blocks, not by entry. The control
+    checks every volatile shape's `:asm` and Q17's own reason where `plain-only` has no other.
+18. **CR4b-Q18, a frame's queries.** ci's builder lowers `__builtin_frame_address(N)` to its frame's base (`(fp 0)`, any N)
+    and `__builtin_return_address(N)` to the constant 0 (ci's machine has no return address; gcc gives a code address, so a
+    run printing it is ci's own deviation). (a) Plain as the builder lowers them: the frame's base (the function then takes
+    `t` and enters its frame at ci's address, `spDown`'s or `Enter`'s base, CR4b-Q11), a P1 cause `:frame-address`; a return
+    address the constant 0, no cause; (b) left machine (the ladder's M since slice 1); (c) Go's own (`runtime.Callers`, a Go
+    frame pointer): not ci's values, and a run comparing them with crt addresses would differ. *Recommended and taken: (a)*.
+19. **CR4b-Q19, alloca.** ci's builder lowers `__builtin_alloca`, `__builtin_alloca_with_align` (its alignment ignored) and
+    `alloca` to its alloca node: n bytes below the stack pointer on the thread's C stack, 16-aligned, freed when the function
+    returns; cf2g calls `ci.AllocaT(t, n)`. (a) Plain the same: `ci.AllocaT(t, n)`, the function taking `t` (its `Leave` or
+    `spUp` restores the stack pointer), a P1 cause `:alloca`, so the frames below are at ci's addresses; (b) a Go slice
+    (`make([]byte, n)`): no crt address, so the block could not be passed to C or compared with the frame's addresses;
+    (c) left machine. *Recommended and taken: (a)*. Fixture `cgo-frame.c` (Q18 and Q19), faults `alloca-size`,
+    `frame-address`, `return-address`. K2's c2r still refuses the three builtins (`c2r-frame`): the census's fact
+    `:frame-taken` gives `c2r-facts` its old cause, as `:asm-barrier` does for Q15.
+20. **CR4b-Q20, a goto into a block.** Go's goto cannot enter a block; C's can (20030909-1 into else blocks, pr17078-1 into
+    `if (0)`'s body, pr43269 back into an if's body from a loop). (a) The raiser opens each `if`'s or plain block between the
+    label and the innermost statement list enclosing both into that list, outermost first (`flatten-into-blocks`, after
+    `hoist-decls`): `if e A else B` as `if !e { goto else }`, A, `goto end` (unless A ends in a jump), `else:`, B, `end:`,
+    each condition evaluated once where it was; the statements after a goto up to the next label that hold no label are left
+    out (never reached; Go's vet would find them unreachable), and a label no goto names then; a loop's body, a switch's or a
+    statement expression's on the way stays the census's `:goto-into-block`; (b) c2r's dispatch (§15.2's D: a state variable
+    and a loop over the function's blocks) for every such function: general, loops' bodies included, but the whole function
+    leaves Go's structured control; (c) left machine. *Recommended and taken: (a)*: the structure outside the opened blocks
+    stays Go's, and the census's rule names exactly what the raiser opens. Fixture `cgo-goto-block.c` (`into_switch`, a goto
+    into a switch's block, stays machine), fault `open-else`.
+21. **CR4b-Q21, a goto into a loop's body** (Q20's class left with loops: 20040704-1, pr77766, vla-dealloc-1, pr38051). (a)
+    Q20's opening extended to a loop: `for init; c; step { S }` as init, `top: if !c { goto brk }`, S with its own breaks
+    `goto brk` and continues `goto cont` (a nested loop's are its own, a switch's break its own, its continue the loop's),
+    `cont: step`, `goto top` (left out when S ends in a jump no continue passes), `brk:`; a while's the same with no step, a
+    do-while's its `for {}`'s; a loop whose init declares its variable (`for (int k = ...)`, Go's for would own it) stays
+    machine, in the census too (`openable?`: an `scf.for` whose init region holds no `place.local`); (b) c2r's dispatch for
+    the function (Q20 (b)); (c) left machine. *Recommended and taken: (a)*, the loop's control printed as C's own jumps only
+    where a goto enters it, the rest of the function Go's. Fixture `cgo-goto-loop.c` (`declares` stays machine), fault
+    `open-loop` (an opened loop's breaks kept: refused by goi's checker, a break outside a loop).
+22. **CR4b-Q22, labels as values** (GNU's `&&l` and `goto *e`: 920302-1, 920501-3 to -5, pr70460, 990208-1, 20071220-1).
+    ci's builder gives each label a code (`label-code!`, in the order the function first names it, cases and defaults
+    among them) and a label's address is `crt.LabelBase` plus its code; `igoto` jumps to the code `e - LabelBase`. (a) Plain
+    with ci's values: the codes read off the linked program's code command (its `(lab N)` nodes in order, paired with the
+    unit's labels, cases and defaults in order; a count differing is machine), `&&l` the constant, `goto *e` a Go switch on
+    `e` over the function's address-taken labels, each case a goto (opened into blocks by Q20 and Q21), its default a panic;
+    a static table of label addresses (ci's data) and label differences are then ci's; beside a nested function, or for an
+    enclosing function's label, machine (`:computed-goto`); (b) Go's own codes (0, 1, 2, ...): the same text, but a label's
+    address in a crt static (`static void *tab[] = {&&x}`, ci's codes) would not match the switch; (c) left machine.
+    *Recommended and taken: (a)*. Fixture `cgo-goto-computed.c` (`nested` stays machine), fault `label-code` (a label's
+    code one off, refused by the run). Two rules came with it: a `return;` in a function of a value (K&R's implicit int,
+    920302-1's `execute`) returns ci's zero, as a fall off its end does; and K2's c2r keeps its own dispatch tier for them
+    (the census's fact `:labels-taken`, read by `c2r-facts`, as `:frame-taken` for Q19). **Where ci and cgo part**
+    (822's review L3): `goto *` to a value none of the function's taken labels has (another function's label, a stale
+    pointer; undefined in GNU C) makes ci's igoto find no label and leave the function (a value's 0, the caller going on),
+    while cgo's switch default panics ("goto * of no label's address", status 70): a corpus program hitting it takes
+    `test/core/cgo-divergences.edn`'s class `:cgo-goto-no-label`.
+
+**CR4b-Q23 to Q29** (queue 863, 2026-12-20: the raiser's own limits, §14.13; each built on its recommendation): **Q29 ruled
+by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's merge:
+
+23. **CR4b-Q23, an aggregate of no Go struct read whole** (a union of mixed members, a struct holding one, an unnamed member, a
+    flexible array: §14.4 keeps its objects in crt's memory). (a) Its value is its bytes, a Go array type of its own
+    (`type M [12]uint8`), `M_load` and `M_store` copying them between the value and crt's memory; a member of a value (`f().x`)
+    is read from a copy in the frame; an aggregate read from memory and passed on through ci passes its address, as the
+    builder does; (b) an address with a copy at each read: C's value semantics by hand at every assignment; (c) left machine.
+    *Recommended and taken: (a)*. Fixture `cgo-agg-whole.c`, fault `opaque-store` (a store leaves the last byte out).
+24. **CR4b-Q24, initializer lists.** (a) A list is filled into its type as ci's builder fills it (designators, nested, ranges,
+    going back; braces elided; a string literal for a character array; a union's member; an anonymous member's members), as a
+    tree; a Go value is the tree's composite literal, an object of the C frame its bytes zero and a store a leaf, the values
+    evaluated in the list's order; an initializer with effects that a later one overwrites, and a range over a list or over
+    effects, stay machine; (b) only lists in order with every brace written (the raiser before). *Recommended and taken: (a)*.
+    Fixture `cgo-inits.c`, fault `init-designator`.
+25. **CR4b-Q25, compound literals.** (a) One only read (assigned, passed, returned, a member or an element of it read) is a Go
+    composite literal; one whose address is used is an object with room of its own in the function's frame, in bytes no object
+    of the C frame holds, kept while the function runs and initialized where it is evaluated. Its address is then not ci's: a
+    run can tell only by printing it, or by comparing addresses of two objects (undefined in C); (b) ci's own offset, read off
+    the builder's temporaries (the frame's record names none of them); (c) left machine. *Recommended and taken: (a)*. Fixture
+    `cgo-inits.c`, fault `literal-room` (its room taken again by the next literal).
+26. **CR4b-Q26, GNU vectors.** (a) A vector is a Go array of its lanes (`type vec4xint32 [4]int32`), an operator a loop over
+    the lanes with the scalar operator's Go at the promoted lane type, a scalar operand every lane's, a comparison's lanes 0 or
+    -1, a cast its bits, `__builtin_shuffle` and `__builtin_shufflevector` as the builder's; in crt's memory and crossing into
+    ci, its bytes; a vector as a condition and lanes of wide types stay machine; (b) left machine, refused by name. *Recommended and taken: (a)*: the loops are what ci's builder does, one lane after another. Fixture
+    `cgo-vectors.c`, fault `vec-lane`.
+27. **CR4b-Q27, a block-scope static no Go variable holds** (its address taken, its array decayed, a type of no Go value, an
+    initializer of addresses). (a) The program's static in crt's memory, as a file-scope one (§14.4's static rule), found by
+    the linked program's index of the builder's static, initialized by the loader; (b) left machine. *Recommended and taken:
+    (a)*. Fixture `cgo-block-statics.c`, fault `block-static` (the static beside it).
+28. **CR4b-Q28, GNU's `__label__`** (cstruct's only `core.form` in the torture lists, 12 functions). (a) The declaration emits
+    nothing, the labels being the function's; the census's cause `:unraised` then falls on other forms alone, and a new
+    cause, `:local-label`, names the functions Go's one label space a function cannot hold: a nested function jumps to the
+    enclosing one's label (ci's longjmp out of its frame), or two blocks label one name; c2r refuses the declaration still
+    (the census's fact `:local-labels`, read by `c2r-facts`); (b) an operation of its own in cstruct: cleaner for every reader
+    of the unit, and it changes cstruct's recorded counts; (c) left machine. *Recommended and taken: (a)*. Fixture
+    `cgo-local-labels.c` (`outer` stays machine). Two blocks labelling one name have no fixture: cf2g's own Go of such a
+    function labels it twice, and gc refuses it (found here, cf2g's to fix). Fault `label-decl` (the declaration leaves the
+    function).
+29. **CR4b-Q29, C's own statements nothing reaches** (20020529-1's `foo`: `return d;` after an endless `for (;;)`; `return k;
+    k = 0;`). Go's vet finds them in a plain function, where the idiom bar (Q12 (b)) allows no finding, and the corpus judge
+    fails on one. (a) A rule: what follows a statement that does not go on (a return, a break, a goto, a loop Go calls endless)
+    is left out up to the next label, as Q20 (a) leaves out what follows a goto; when a variable would then be assigned and
+    never read (Go refuses it) the statements stay, and the finding with them; a loop whose every break went is endless; (b) a
+    class of `test/core/cgo-divergences.edn`, an idiom gap beside `:cgo-vet-machine`, its evidence the finding's line: the text
+    stays nearer to C's, and the judge must then tell C's dead statement from one the raiser made dead itself, which the bar is
+    there to find; (c) as it was, the program failing the corpus judge. *Recommended, and built so that it can be judged: (a)*;
+    **ruled by the user, 2026-12-21 (decision 88): (a)**.
+    Fixture `cgo-loops.c` (`endless`, `dead_break`, `left`), fault `dead-tail` (a loop a break leaves taken for an endless one).
+
 ### 14.10 As built (slices 1 to 4, 2026-12-16, branch core-cr4b-1216 at e9e47827a)
 
 **What was built, and where.**
@@ -2315,12 +2493,273 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 - A vector rung (LD7): lanes as a Go array, lane-wise operators, masks as integer lanes.
 - Q9 (c)'s later part: musl's linked functions raised too, after which the package's vet count is below cf2g's (§14.7's first
   bar).
-- The five machine causes: varargs definitions (a Go `...ci.Arg` rung), GNU vectors, and the no-`main` unit's statics and
-  strings.
+- The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors, and the
+  no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
 - The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
   core-k2-1216).
 - §11.7's Q9 and CR4b-Q1-Q13 are ruled.
+
+### 14.11 As built (queue 803, 2026-12-18): the machine-only functions
+
+The census's machine functions by cause, before (335e703a6) and after, on the sample and on a light list of gcc's torture
+tests holding the two causes (45 `torture-execute` ids, 32 with `va_start`, 13 with an empty asm; MEASURED, the VM, arm64,
+stage 0). A function under each of its causes; the census's M is §14.4's rule, the raiser's the functions it left
+to cf2g with the reason it recorded (its own limits beside the ladder's).
+
+| list | census M before → after | the raiser's M before → after |
+|---|---|---|
+| cgo-sample's 31 | 2 → 0: variadic definition 2 → 0 | 5 → 3: varargs 2 → 0; a GNU vector 1, a no-`main` unit's static and string 2, unchanged |
+| the fixtures `cgo-varargs.c`, `cgo-asm.c` | 16 → 0: variadic 10 → 0, asm 6 → 0 | 18 → 0: varargs 10, a `va_arg` outside one 2 (a `va_list` parameter, a file-scope one), asm 6 |
+| the light list (45) | 109 → 1: variadic 93 → 0, asm 18 → 0, frame builtin 1 → 1 | 136 → 25 (below) |
+
+- **The rules taken.** A varargs definition is plain (CR4b-Q14 (a)): P1 in the census (`:variadic-definition`, its frame
+  holds the VA area), no longer M. An asm statement of an empty template is no cause (CR4b-Q15 (a)); the census's fact
+  `:asm-barrier` names it for K2's c2r, which still refuses one (c2r-asm) and reads the new P1 cause as no U of its own: c2r's
+  rungs, reasons and Rust text are unchanged on eleven programs (both fixtures, c-sample.c, cgo-frames.c, c2r-variadic.c and
+  six torture tests), only its census column moves.
+- **The raiser's faults the risen functions showed**, each now a line of a fixture: a switch clause ending in a block's break,
+  or in a break before a preprocessing directive's marker (`#undef`, an `#include`'s end: vprintf-1), printed a fallthrough
+  after it (vet's unreachable code, and a run into `default`); an lvalue as a statement dropped its place's effects
+  (990130-1's `*bar()` in a read-write asm operand: the call and the read are kept, as the builder's effect evaluates them); a
+  `va_list` only started and ended was declared and not used in Go (stdarg-1); a bound temporary of no use (`__builtin_expect`'s
+  `z++`, pr85156, a goi error before 803 too) is given to `_`.
+- **The runs.** cgo-sample (`--controls`): 33 programs, 306 of 309 functions plain, every run ci's (cstruct-cases.c none);
+  gofmt 0, goi 0, unreachable code 0; on the 31 vet 202 against cf2g's 231 and the own functions' 0 against 29, as before;
+  `cgo-vet-machine` 0 before and after; the 8 controls (with `asm-effect`) and the 6 raiser faults refused, their 6 bases passed. The plain-finding control's machine function is now
+  `sum`'s adapter (a `cfN` of the package's own, which the driver counts with the machine functions): c-sample.c has no
+  machine function left. The light list with the fixtures (47 programs): before 45 of 199 functions plain, 46 runs ci's and
+  pr85156 a goi error, `cgo-vet-machine` 10; after 174 of 199, every run ci's, goi 0, `cgo-vet-machine` 6.
+- **The causes left** (the light list's 25, the raiser's own): no room in the frame for a struct crossing into ci 11 (each a
+  `main` passing a struct to a variadic function: §14.10's frame never grows), an aggregate read whole 3, a block-scope static
+  or extern 3, an object of the C frame the builder does not place 2, a nested function 1, a complex value 1, a frame
+  aggregate initialized from a value 1, a block-scope static of no constant initializer 1, `__builtin_va_arg_pack` 1 (a frame
+  builtin, the census's M), a gcc N-bit bit-field 1. On the sample: GNU vectors (LD7) and the no-`main` unit's static and
+  string, as §14.10.
+- **The whole corpora are the main host's run** (x86_64): `bin/core-kernel cgo --jobs 4 --record`, and the census over C's
+  run corpora; the gate's `core-kernel-cgo-sample` and `core-kernel-c2r-sample`; C's essential check for `build.ae` (Q13's
+  rule for `empty-asm?` made public).
+- **The asm of an effect (803's fix, the coordinator's word after a trial merge with the K2 line).** `cgo-asm.c`'s `in_only`
+  held `asm("" : : "r"(u), "r"(next()))`: ci and cgo both dropped `next()` and agreed, gcc calls it once. With the K2 line's
+  `asm-effects?` (Q15 above) ci refuses the statement, so the fixture's program would not build after the merge. `in_only`
+  keeps operands of no effect; `in_effect` moved to `cgo-asm-effect.c`, and cgo-controls gains its eighth control, `asm-effect`:
+  the census must give `in_effect` the cause `:asm` and cgo's rule leave it machine, `in_pure` beside it (an operand of no
+  effect) passing with no cause. c2r's reason for an empty template no longer reads "census M: asm" (the census has no such
+  cause since Q15): "an empty asm template (census :asm-barrier, CR4b-Q15)".
+
+### 14.12 As built (queue 822, 2026-12-19): the census of the torture lists, and four rungs
+
+**The census, recorded.** `bin/core-kernel cgo-census [--corpus C,...] [--only LIST] [--jobs N] [--record]` runs
+`arbace.kernel.cgo.census` over every program of C's torture lists that ci builds a node program of (bin/ci check's
+enumeration, `c_list`: `torture-execute` 1,532 and `torture-execute-mirror` 100; `torture-compile` is never run) and compares
+its result with `test/core/kernel/cgo-census.edn` (exit 1 when it differs or is missing); only `--record`, with the default
+lists, writes the file. The record holds the lists, the counts per rung (functions and operations), the machine causes (each
+function under each, and alone), P1's and P2's causes, the statics, the volatile objects of plain-ranked functions
+(`:volatile-objects-plain`, Q16), the programs not raised, and a row a program with each function's rung and causes. Light: the
+VM, arm64, stage 0, three threads, 155 to 171 s. MEASURED, 1,632 programs, 5,834 functions, none not raised:
+
+| step | P3 / P2 / P1 / M | machine causes (a function under each; alone) |
+|---|---|---|
+| 4421b2b75 | 2,131 / 2,924 / 695 / 84 | frame builtin 38 (33), computed goto 22 (15), goto into a block 17 (16), unraised 12 (5), setjmp 6 (1), case in a nested block 1 (1), jump out of a statement expression 1 |
+| Q16, Q17 (L1, L2) | the same | the same (Q17's rule moves no torture function) |
+| Q18, Q19 (frame queries, alloca) | 2,131 / 2,942 / 703 / 58 | frame builtin 38 → 12 (7) |
+| Q20 (into an if's or a plain block; alloca declared) | 2,134 / 2,930 / 717 / 53 | goto into a block 17 → 12 (11) |
+| Q21 (into a loop's body) | 2,135 / 2,933 / 717 / 49 | goto into a block 12 → 8 |
+| Q22 (labels as values) | 2,135 / 2,945 / 717 / 37 | computed goto 22 → 8 (3) |
+
+What M holds now (37): nested functions' nonlocal gotos and labels (comp-goto-2, nestfunc-5 and -6, 920428-2, 920501-7,
+920721-4, pr24135, pr51447's `main`), `__builtin_apply`, `__builtin_return`, `__builtin_va_arg_pack`, `__builtin_setjmp` and
+`__builtin_longjmp` (va-arg-pack-1, built-in-setjmp, pr60003, pr64242), setjmp, and cstruct's `core.form` (12, unraised):
+none a rung of Go's control. P1's largest cause is still the address-taken local (345), P2's the pointer value (1,205).
+
+**The raiser's own limits** (a census's P function left to cf2g): on every eighth program of the two lists (204, raised
+without a build, the Q21 step) the raiser took 117 / 278 / 70 / 80 where the census allows 120 / 327 / 95 / 3; its largest
+reasons an aggregate read whole (`flat.load`, 29), a compound literal (6), `__builtin_mul_overflow` (6), GNU vectors (4 and the
+size of `:vector` 3), `__builtin_prefetch` (4), no room in the frame for an aggregate crossing into ci (4), a frame aggregate
+initialized (4); two programs not raised (ieee/compare-fp-4: "Value out of range for float: Infinity"; pr69691: "fn needs a
+parameter vector", a nested function's adapter). They are the next rungs' list, below the ladder's.
+
+**Review 803's L1 and L2.** L1: an lvalue statement on a member or an element of a Go value (`s.a;`, `v[i++].a[2];`) printed
+an unused expression (goi: "is not used"), and dropped the indices' effects (`i++`); `unused-stmts` now evaluates the place's
+values in order and reads it into `_` (`_ = v[t].a[2]`), and a volatile local's read is kept the same way (Q16). Fixture
+`cgo-lvalues.c`: at 4421b2b75 goi 5 errors, no build; after 7 of 7 plain, the run ci's. L2: Q17; fixture
+`cgo-asm-volatile.c`: at 4421b2b75 5 of 5 plain (the three volatile reads dropped, the census silent); after 3 of 6 plain
+(`in_volatile`, `in_volatile_ptr`, `in_volatile_member` machine, "an empty asm template reading a volatile object
+(CR4b-Q17)"), the run ci's; control `asm-volatile`. `build.ae` is unchanged (its `empty-asm?` and `asm-effects?` region the
+K2 line's 685ef3627 byte for byte); ci's judge test `asm-effects` passes.
+
+**The rungs' fixtures**, before (4421b2b75) and after, each run ci's: `cgo-frame.c` 2 of 9 → 10 of 10 (`declared`, alloca
+declared, added after); `cgo-goto-block.c` 2 of 8 → 7 of 8 (`into_switch` machine); `cgo-goto-loop.c` 1 of 6 → 5 of 6
+(`declares` machine); `cgo-goto-computed.c` 1 of 7 → 6 of 7 (`nested` machine). The raiser's faults added: `alloca-size`,
+`frame-address`, `return-address`, `open-else`, `open-loop`, `label-code` (twelve with 803's six); each refused, by the run
+against ci's or (frame-address, open-loop) by goi's checker. On the torture programs the rungs moved: the 16 of Q18 to Q20 and
+the three of Q21 (19 programs), 29 of 72 functions plain before, 66 after; the 18 with labels as values, 36 of 46 plain after
+(10 machine: nested functions, the raiser's address-taken local, cstruct's `core.form`), every run ci's.
+
+**K2's c2r** reads the census's rungs (§15.7): the three facts `:asm-barrier` (803), `:frame-taken` (Q19) and `:labels-taken`
+(Q22) give `c2r-facts` the causes c2r still refuses or dispatches itself. On 17 programs (the fixtures, and torture tests of
+every rung, against 4421b2b75) c2r's verdicts, reasons and Rust are unchanged but for the census column, and one reason's
+text: an empty asm template reading a volatile object reads "census M: asm" again (`cgo-asm-volatile.c`). `cgo-lvalues.c`
+is not c2r's yet: "repr-rust print: an expression form: nil", at 4421b2b75 the same.
+
+**The main host's runs** (x86_64, owed): `bin/core-kernel cgo --jobs 4 --record`; `bin/core-kernel cgo-census --corpus C`
+for each of C's fifteen run corpora (no `--record`: the verb records the torture lists alone and refuses `--record` with
+`--corpus`, exit 2), its numbers read off `$work/cgo-census/census.edn`; the gate's steps for `cgo-sample` and `c2r-sample`;
+`cgo-sample --controls` at the merged head.
+
+**822's review, fixed** (ready with fixes, no H; 2026-12-19):
+- **L1.** A `return;` in a function returning a struct crashed the raiser for the whole program (`(zero S)`, which repr/go's
+  printer takes only in a declaration), and so did a fall off the end of one (defined C when the caller does not use the
+  value; since 7b3f1353f). A fall off its end now returns a variable declared zero at the function's start
+  (`zero-return`); a `return;` in such a function is machine, since ci's gives its caller no struct (a caller using it faults
+  at address 0, ci's own run). A struct's call as a statement is the call alone, its result not loaded (a plain caller
+  loaded the result of a machine callee that returned none). Fixture `cgo-return-struct.c`: at 8efb61517 the raiser's
+  error, no function raised; after 4 of 5 plain (`h` machine), the run ci's; fault `zero-ret`.
+- **The guard** (main's word). `raise-fn` raises each function under a guard: any exception raising it, or a form repr/go's
+  printer refuses (its `go/func` printed alone), leaves that function machine with the reason "the raiser failed: ...", the
+  rest of the program raised. Its control (cgo-controls' `guard`): the fault `raise-throw` (the old `(zero S)` again) must
+  leave `cgo-return-struct.c`'s `fall` alone machine, by name, one plain fewer than unfaulted, the run ci's.
+- **L2.** Q17's two holes (above): `cgo-asm-volatile.c`'s `in_cast` and `in_shadow` machine (plain at 8efb61517), `in_hidden`
+  (an own local hiding the volatile) plain.
+- **L3.** Q22's difference stated (above), its class `:cgo-goto-no-label`.
+- **L4.** Each control bites through its own judge. `frame-address` plants `base + 16` (refused by the run; goi's unused
+  `base` before); `open-loop` has its fixture `cgo-goto-inner.c` (opened loops inside an outer Go loop, so a kept break
+  compiles and the run refuses it); `asm-volatile` checks every volatile shape's census `:asm` and Q17's own machine reason
+  for `in_volatile_ptr` and `in_volatile_member` (with Q17's rule emptied in the census, or in cgo's statement, the control
+  fails). Every fault must now be refused by the run against ci's: goi's checker or the build refusing one fails its
+  control.
+- **L5, a designed gate step for main to wire** (not in `test/gate/steps.edn`): `core-kernel-cgo-census`, the census
+  compared with its record (MEASURED here 161 to 171 s, three threads; its memory not measured, `:mem-gib 4` ESTIMATED):
+  `{:name core-kernel-cgo-census :mem-gib 4 :phase :full :needs [core-kernel-cstruct-sample] :start-after
+  core-kernel-cstruct-sample :cmd "bin/core-kernel cgo-census --jobs 3" :hosts [:stage0] :never-loads [arbace.j2g] :pins
+  ["test/c/corpora.edn"] :inputs [:lib-tools :tools :c "bin/core-kernel" "bin/lib/core/cgo" "arbace/kernel.ae"
+  "arbace/kernel/" "test/core/kernel/cgo-census.edn"] :summary ["^core-kernel cgo-census" 4]}` (`:c` holds `arbace/c/`,
+  build.ae; `arbace/kernel/` cstruct and the census; the torture lists by the corpora's pin).
+- **L6.** The main-host line above.
+- **The raiser's own limits** (a census P function the raiser leaves machine) add: "a loop's step of several statements", "a
+  do-while with continue", and `return;` in a function returning an aggregate (L1).
+
+### 14.13 As built (queue 863, 2026-12-20): the raiser's own limits
+
+§14.12 left functions the census allows on a plain rung that the raiser still left to cf2g. This slice measured them over the
+whole of C's torture lists (1,632 programs; the raiser's reasons a function, nothing built), took the reasons up, the largest
+first, and measured the lists again.
+
+| the whole list, 1,632 programs | census P3 / P2 / P1 / M | raiser P3 / P2 / P1 / M | machine where the census says plain | programs not raised |
+|---|---|---|---|---|
+| 64c03b27c | 2,118 / 2,930 / 713 / 27 | 1,998 / 2,575 / 578 / 637 | 610 | 2 (ieee/fp-cmp-2, pr69691) |
+| this slice | 2,118 / 2,935 / 716 / 26 | 2,078 / 2,867 / 690 / 160 | 134 | 0 |
+
+(The counts are of the functions the link keeps; the census's record counts 5,834, M 37 → 36.) 477 functions went from machine
+to plain, seven more came with the two programs, and none went from plain to machine. 1,341 programs' own Go is the same text; the
+other 291 are the ones to build and run (below). The reasons, functions each (a function has the first the raiser meets, so one taken can show
+another):
+
+| reason | before | after |
+|---|---|---|
+| `__builtin_classify_type`; the quiet comparisons | 78; 53 | 0; 0 |
+| a complex value, or its size | 71 | 72 |
+| an aggregate read whole, or of no Go value; no room in the frame for one | 92; 19 | 7 (5 complex); 1 |
+| an initializer list or a compound literal | 65 | 0 |
+| a GNU vector | 48 | 1 (a cast to another size) |
+| `__builtin_prefetch`; the overflow builtins | 42; 24 | 0; 1 (more than 128 bits) |
+| an address-taken local of no frame place, a block-scope static | 33 | 0 |
+| a nested function | 19 | 19 |
+| a loop's step of several statements | 15 | 0 |
+| a VLA whose address leaves it, an object the frame does not place or aligned past it | 13 | 13 |
+| a block's typedef, group or declaration; a block's static, extern or `__func__` named | 10; 5 | 3 (of a variable type); 2 |
+| a bit-field of gcc's N-bit type, a bit-field assignment's value | 7 | 7 |
+| others | 16 | 8 |
+
+**What was taken**, a commit a reason, `arbace/kernel/cgo.ae`:
+
+- **Aggregates read whole** (CR4b-Q23): `opaque-info`, `TAG_load` and `TAG_store` over the bytes; `f().x` (`member-of-value`);
+  an aggregate read from memory passed on by its address (`ci-agg-arg`); the frame's room an aggregate crosses into ci by is
+  one C statement's, then free again ("no room in the frame" before).
+- **Initializers and compound literals** (CR4b-Q24, Q25): `init-node` (the builder's fill as a tree), `init-expr` (a Go composite
+  literal; a list that designates its members in another order than Go's text evaluates them has its values bound first),
+  `frame-init` (a store a leaf), `solid` and `literal-value`; an object its own initializer names (`struct s x = {&x}`).
+- **`__builtin_OP_overflow`**, its typed kin and its predicates: the exact result in `int64` where 64 bits hold it, else in
+  crt's `s128`, narrowed, stored, and compared widened back; **`__builtin_prefetch`**: its operands evaluated.
+- **GNU vectors** (CR4b-Q26): `vec-info`, `vec-loop`, `vec-binary`, `vec-unary`, `vec-bits`, `vec-shuffle`, `vec-lane-place`.
+- **Block-scope statics** no Go variable holds (CR4b-Q27): `crt-static-place`.
+- **Two programs the raiser did not raise, or whose `main` it failed on**: pr69691 has a C function named `fn`, whose call read
+  as a head of Arbace's Go forms: a call of such a name stands under `go/call` (`call-of`; 20000917-1's `zero` too), and the
+  guard now prints a function's adapter as well as its body; ieee/compare-fp-4 (and fp-cmp-2, compare-fp-1): Arbace's `float`
+  refuses an infinity (`f32`).
+- **Loops**: a step of several statements (Go's one parallel assignment when they are independent), a `do-while` with a
+  `continue`, and a `continue` that must pass statements: `for first := true; ; first = false { if !first { ... } ... }`.
+- **cstruct's `core.form`** (CR4b-Q28): the 12 functions' is `__label__`, each of them; 980526-1's `doit` is plain, the others
+  are refused by name: the census's `:local-label` (a nested function jumps to the label), or the causes they had beside it.
+  A block's `typedef` and a declaration of several objects (`unit.group`) came with it.
+- **Builtins**: `__builtin_classify_type` (the largest reason of all), `__builtin_isgreater` and its kin, `__func__`, `true`, a
+  block's declarations.
+
+**Three wrong plain functions found**, each in every function of its shape before this slice, each shown by a
+fixture whose run at 64c03b27c differs from ci's:
+
+- **A chain of arrows.** `p->a->b` is one operation of the unit, `(-> p a b)`, its result the last member's; the raiser read `b`
+  at `p`, so `bi->elt1->indx` was the word at `bi` plus `indx`'s offset. Each member before the last is now loaded from its
+  struct (`arrow-steps`, the builder's `arrow-place`; c2r had met it in pr41750). Found by running the programs whose Go had
+  changed: 20090113-2 aborted and 20090113-3 ran on. Fixture `cgo-arrows.c`, fault `arrow-step`.
+- A block's `extern int g;` was raised as a variable of the function's own, zero, where C names the file's object. It is now the
+  file's, in crt's memory (`block-extern`), the object then no Go variable. Fixture `cgo-builtins.c`'s `plain_extern`, fault
+  `block-extern`.
+- A designated initializer was filled in position: `struct P p = {.y = 4, .x = 5};` gave x 4 and y 5. The raiser's refusal of
+  designators read the list's `:c.form`, which the unit does not hold; they stand in its `:c.data`, which `init-els` reads.
+  Fixture `cgo-inits.c`'s `order`, fault `init-designator`.
+
+**Refused by name**, what the second table's rows leave: complex values (the largest: a rung of their own, two parts a value,
+with gcc's formulas as `build.ae`'s `carith` has them); a nested function (its static chain and its parent's frame); a VLA whose
+address leaves it, and an object aligned past the frame's alignment; a bit-field of gcc's N-bit type as an operand at its own
+width (§14.11's reason); a case label inside a block.
+
+**Refused or changed by those runs**: a constant index past its array's end (20180921-1's `a[7]` of seven, never reached: Go
+refuses it, ci reads the bytes there) is machine by name; a negative 64-bit constant stored in a bit-field is written as one
+(20040709-1 to -3 did not build); a constant that decides nothing in a `&&` or `||` is left out (vet's redundant or); a statement expression that
+ends in an object's name is read there (20001203-2 did not build: the unit gives the place).
+
+**Where ci and gcc part, found beside this** (not changed, `build.ae`'s): an element after a nested designator (`{.hi.x = 1, 9}`)
+goes on at the outer aggregate's next member, where C (6.7.11) goes on inside `hi`.
+
+**The fixtures** (each of them in `cgo-sample`, its faults in `cgo-controls`), plain functions before (64c03b27c) and after,
+each run ci's unless said:
+
+| fixture | before | after | faults |
+|---|---|---|---|
+| `cgo-agg-whole.c` | 0 / 11 | 11 / 11 | `opaque-store` |
+| `cgo-inits.c` | 7 / 16, the run wrong | 16 / 16 | `init-designator`, `literal-room` |
+| `cgo-overflow.c` | 2 / 9 | 9 / 9 | `overflow-narrow` |
+| `cgo-vectors.c` | 0 / 13 | 13 / 13 | `vec-lane` |
+| `cgo-block-statics.c` | 2 / 8 | 8 / 8 | `block-static` |
+| `cgo-names.c` | not raised | 10 / 10 | `reserved-head` (the guard's) |
+| `cgo-loops.c` | 5 / 13 (3 vet findings) | 13 / 13 | `do-continue`, `step-parallel`, `dead-tail` |
+| `cgo-local-labels.c` | 1 / 4 | 3 / 4 (`outer` by name) | `label-decl` |
+| `cgo-builtins.c` | 8 / 14, not built (`plain_extern` alone: the run wrong) | 14 / 14 | `classify-float`, `block-extern` |
+| `cgo-arrows.c` | 8 / 9, the run endless | 9 / 9 | `arrow-step` |
+
+**Mutants of the rules**, beside the planted faults, each refused on its fixture: the positional element after a
+designator put back on it, a list's values in the text's order, a literal's room not zeroed first, a member read at offset 0, the
+room not freed after a statement (the function then machine), an overflow computed in 64 bits where it needs more (machine),
+prefetch's operands dropped, a comparison's lanes 0 or 1, a lane written in a copy, a pointer's string a constant, a static's index
+one on, `float`'s Java range (machine), the loop's condition lost beside a `continue`, a group's first declaration alone (machine),
+a struct's class a union's, `<>` as `!=` beside a NaN, the block's extern a local again, a step's compound assignment read as
+plain. "Machine": the run stays ci's and the fixture's count of plain functions falls.
+
+**Built and run of the programs whose Go changed** (arm64, the pinned Go, `bin/core-kernel cgo --only`): all 316, each ci's
+outcome after the fixes, no finding in a plain function. What they found, each a defect until fixed: the arrow chain, three
+programs that did not build and the array index (the first 77), the statement expression (the next 10), a loop's end (950906-1,
+"missing return": the raiser's own `break` on a condition with statements was not counted as one), and in the last round an object
+only `sizeof` names (bswap-1), an argument of a definition without a prototype (920501-2, and the programs like it), a
+conditional as a statement (strlen-5, strlen-6), a shift by a truth value (pr91635). Of these bswap-1, 920501-2 and the strlen
+pair did not build at 64c03b27c either. 20020529-1's `foo` (plain at 64c03b27c too) held the one vet finding: CR4b-Q29.
+At 64c03b27c goi refuses 23 of the 316 and the raiser throws on two (fp-cmp-2, pr69691); raised and checked there, not built: the
+above and 20001203-2; an argument of no prototype (920603-1, 920612-1, 941015-1, 950605-1, cmpdi-1, tstdi-1); a "missing return"
+(921013-1, loop-2d, loop-3, loop-3b, loop-3c, the mirror's loop-3); a member array's store typed as its whole struct (20071219-1,
+pr43784, pr65401, pr89369); 20020320-1 (nil in arithmetic); builtin-constant. Each passes now.
+
+**The main host's runs** (x86_64, owed, at the merged head): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo --jobs 4
+--record`.
 
 ## 15. C → Rust from the structured dialect (K2, c2r)
 
