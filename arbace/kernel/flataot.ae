@@ -7,14 +7,22 @@
   library's units (musl's) are compiled the same way, over cf2g's translate-unit, into packages of their own directory: the
   key of a library's Go (arbace.c.aotlib) holds the route.
 
+  The Go is cf2g's by design, so the text cannot say which compiler wrote it. The route counts what arbace.kernel.flatc made
+  (flatc/*made*) against the program's own functions and initializers: `translate` prints the count and refuses another number;
+  compile-list writes it for each program into CORPUS/flat.tsv beside the runs (LIST's directory: ID, functions and initializers
+  made, functions and initializers the program has), which is also what says that the runs are this route's; `judge` fails a
+  program without its line or with unequal numbers; a library unit's manifest holds its count, checked when read.
+
   The switch is bin/ci's: `bin/ci aot --route flat`, `bin/ci check --aot --route flat`, `bin/ci aot-lib build --route flat`, or
   CI_AOT_ROUTE=flat. cf2g's route is the default, and neither its sources nor its keys know this one.
 
   -main takes cf2g's own verbs (translate, translate-list, compile-list, judge), each on this route, and
     translate-musl THREADS                every unit of musl compiled into the prebuilt libraries' cache
     compare-list HOST OUT LIST THREADS    compile-list's programs by both routes, no Go written: OUT/routes.tsv, a line a
-                                          program: ID same|differs|both-refused|cf2g-only|flat-only FUNCTIONS CF2G-MS FLAT-MS WHY
+                                          program: ID same|differs|both-refused|cf2g-only|flat-only|fallback FUNCTIONS CF2G-MS
+                                          FLAT-MS WHY (fallback: not every function was made by arbace.kernel.flatc)
     compare-musl OUT THREADS              musl's units by both routes: OUT/routes-musl.tsv, a line a unit
+    compare-crop OUT NS VERB ARG...       another crop's compile-list or translate-libs by both routes: OUT/routes.tsv, OUT/routes-units.tsv
     controls NODES PROG.GO                a program's Go text by this route (bin/ci aot's) against cf2g's, and the controls
                                           (check-controls)"
   (:require [arbace.c.aotlib :as aotlib]
@@ -75,6 +83,28 @@
         [forms] (cf2g-translate cmds pkg path (update pre :items merge items))]
     [(splice forms vars (apply concat decls)) {:functions (count (filter code? own))}]))
 
+(defn- own-counts
+  "The program's own functions and initializers: its commands that no library's unit has."
+  [cmds pre]
+  (let [n (frequencies (keep-indexed (fn [i c] (when-not (get (:items pre) i) (head c))) cmds))]
+    {:fns (get n "code" 0) :inits (get n "init" 0)}))
+
+(defn- made-by
+  "[F's value, what arbace.kernel.flatc made in it]."
+  [f]
+  (let [made (atom {:fns 0 :inits 0}) r (binding [flatc/*made* made] (f))] [r @made]))
+
+(defn- made-text [made own]
+  (str (:fns made) " of " (:fns own) " functions and " (:inits made) " of " (:inits own) " initializers compiled by arbace.kernel.flatc"))
+
+(defn- checked-translate
+  "translate, its count said and required."
+  [cmds pkg path & [pre]]
+  (let [[r made] (made-by #(translate cmds pkg path pre)) own (own-counts cmds pre)]
+    (when (not= made own) (throw (ex-info (str "the flat route: " (made-text made own)) {:made made :own own})))
+    (println (str "flat route: " (made-text made own)))
+    r))
+
 ;; ---------------------------------------------------------------------------------------------
 ;; A library's units
 
@@ -110,21 +140,23 @@
   ["arbace/kernel.ae" "arbace/kernel/c.ae" "arbace/kernel/flat.ae" "arbace/kernel/flatc.ae" "arbace/kernel/flataot.ae"])
 
 (def ^:dynamic *route-in-key*
-  "Whether a library's key holds the route (the control route-not-in-key: false, cf2g's units would be taken for this one's)." true)
+  "Whether a library's key holds the route's sources (the control route-not-in-key: false, a unit made before a change of the
+  compiler would be taken after it)." true)
+
+(defn- source-line
+  "The key's line of a source: the bytes this process loaded it as."
+  [root f]
+  (let [[how b] (@#'rtm/source-bytes root f)] (str f " " how " " (@#'aotlib/bytes-hex b) "\n")))
 
 (defn route-lib
   "The library as this route's: arbace.c.aotlib names a library's directory by its fragments' directory and keys it by their key, so
   both say the route here, the key with route-sources' digests as this process loaded them. Its fragments are read by the
   library itself."
   [^String root lib]
-  (if-not *route-in-key*
-    lib
-    (let [fd (File. ^String (:frag-dir lib))
-          digest @#'aotlib/bytes-hex
-          loaded @#'rtm/source-bytes]
-      (assoc lib :frag-dir (str (File. (.getParentFile fd) (str "flat_" (.getName fd))))
-                 :runtime-key (str (:runtime-key lib) "\nroute flat\n"
-                                   (str/join (for [f route-sources :let [[how b] (loaded root f)]] (str f " " how " " (digest b) "\n"))))))))
+  (let [fd (File. ^String (:frag-dir lib))]
+    (assoc lib :frag-dir (str (File. (.getParentFile fd) (str "flat_" (.getName fd))))
+               :runtime-key (str (:runtime-key lib) "\nroute flat\n"
+                                 (when *route-in-key* (str/join (map #(source-line root %) route-sources)))))))
 
 (def ^:private route-libs (ConcurrentHashMap.))   ; a library's fragments' directory -> route-lib's, once a process
 
@@ -139,12 +171,16 @@
         pkg (aotlib/unit-pkg src)
         dir (File. (str (aotlib/cache-root root) "/" ld "/" pkg))
         mf (File. dir "manifest.edn")
-        write-atomic @#'aotlib/write-atomic]
-    (or (when (.exists mf) (try (read-string (slurp mf)) (catch Exception _ nil)))
+        write-atomic @#'aotlib/write-atomic
+        flat? (fn [m] (= (:made m) {:fns (count (:fns m)) :inits (count (:inits m))}))]
+    (or (when-let [m (when (.exists mf) (try (read-string (slurp mf)) (catch Exception _ nil)))]
+          (when-not (flat? m) (throw (ex-info (str "the flat route: " mf ": not every function was compiled by arbace.kernel.flatc") {:made (:made m)})))
+          m)
         (let [path (str "arbace/cilib/" ld "/" pkg)
-              [forms info] (translate-unit (rtm/lib-fragment lib src) pkg path)
+              [[forms info] made] (made-by #(translate-unit (rtm/lib-fragment lib src) pkg path))
               text (cf2g-go-text forms)
-              m (assoc info :src src :pkg pkg :path path :bytes (count text))]
+              m (assoc info :src src :pkg pkg :path path :bytes (count text) :made made)
+              _ (when-not (flat? m) (throw (ex-info (str "the flat route: the unit " src ": " (made-text made {:fns (count (:fns m)) :inits (count (:inits m))})) {:made made})))]
           (write-atomic (File. dir "unit.go") text)
           (write-atomic mf (binding [*print-length* nil *print-level* nil] (pr-str m)))
           m))))
@@ -171,6 +207,41 @@
     (aotlib/translate-lib root rl srcs threads)))
 
 ;; ---------------------------------------------------------------------------------------------
+;; The runs' counts: CORPUS/flat.tsv
+
+(defn- row [xs] (str (str/join "\t" (map #(str/replace (str %) #"[\t\n\r]" " ") xs)) "\n"))
+
+(defn- ids-of "A compile-list's programs: PKG -> ID." [list]
+  (into {} (for [l (str/split-lines (slurp list)) :when (not (str/blank? l)) :let [f (str/split l #"\t" -1)]] [(nth f 5) (nth f 0)])))
+
+(defn- counted-compile-list
+  "cf2g's compile-list by this route, each program's count written beside LIST, in its corpus's directory, before its runs are."
+  [[_ _ list :as args]]
+  (let [ids (ids-of list) f (File. (.getParentFile (.getAbsoluteFile (File. ^String list))) "flat.tsv")]
+    (with-redefs [cf2g/translate (fn [cmds pkg path & [pre]]
+                                   (let [[r made] (made-by #(translate cmds pkg path pre)) own (own-counts cmds pre)]
+                                     (locking f (spit f (row [(ids pkg) (:fns made) (:inits made) (:fns own) (:inits own)]) :append true))
+                                     r))]
+      (@#'cf2g/compile-list args))))
+
+(defn- tsv [f] (if (.exists (File. ^String f)) (mapv #(str/split % #"\t" -1) (remove str/blank? (str/split-lines (slurp f)))) []))
+
+(defn- judge-counts
+  "Whether every program WORK's corpora compiled was compiled by arbace.kernel.flatc, function for function; the counts printed."
+  [work corpora]
+  (every? identity
+          (doall
+           (for [c corpora
+                 :let [rows (into {} (map (juxt first identity)) (tsv (str work "/" c "/flat.tsv")))
+                       built (for [[id st] (tsv (str work "/" c "/nodes.tsv")) :when (#{"ok" "go-error"} st)] id)
+                       n (fn [i] (reduce + (map #(Long/parseLong (nth (rows %) i "0")) built)))
+                       bad (for [id built :let [[_ mf mi f i] (rows id)] :when (not (and mf (= [mf mi] [f i])))]
+                             [id (if mf (made-text {:fns mf :inits mi} {:fns f :inits i}) "no count of the flat route (flat.tsv)")])]]
+             (do (println (str "flat route: " c ": " (count built) " programs, " (made-text {:fns (n 1) :inits (n 2)} {:fns (n 3) :inits (n 4)})))
+                 (doseq [[id why] bad] (println "FAIL" id why))
+                 (empty? bad))))))
+
+;; ---------------------------------------------------------------------------------------------
 ;; Both routes
 
 (defn- attempt "[FORMS MS] or [{:refused CLASS :message M} MS]." [f]
@@ -190,59 +261,94 @@
                               (if (= ta tb) ["same" (str (count ta) " characters")] ["differs" (flatc/first-diff ta tb)])))]
     [v ams bms why]))
 
-(defn- row [xs] (str (str/join "\t" (map #(str/replace (str %) #"[\t\n\r]" " ") xs)) "\n"))
-
 (defn compare-program
-  "compare-forms of one program's package: both by the units `pre` names (this route's: the same imports)."
+  "compare-forms of one program's package: both by the units `pre` names (this route's: the same imports); fallback when the forms
+  are the same and arbace.kernel.flatc did not make every function."
   [cmds pkg path pre]
-  (compare-forms (attempt #(cf2g-translate cmds pkg path pre)) (attempt #(translate cmds pkg path pre))))
+  (let [a (attempt #(cf2g-translate cmds pkg path pre))
+        [b made] (made-by (fn [] (attempt #(translate cmds pkg path pre))))
+        own (own-counts cmds pre)
+        [v ams bms why] (compare-forms a b)]
+    (if (and (= v "same") (not= made own)) ["fallback" ams bms (made-text made own)] [v ams bms why])))
+
+(defn- compared
+  "What stands in cf2g/translate's place where both routes are compared: a line of the file F a program, IDS its PKG -> ID; the
+  result KEPT's, called with the line's verdict."
+  [ids ^File f kept]
+  (fn [cmds pkg path & [pre]]
+    (let [[v a b why] (compare-program cmds pkg path pre)
+          l (row [(ids (str pkg)) v (:fns (own-counts cmds pre)) a b why])]
+      (locking f (spit f l :append true))
+      (kept v))))
 
 (defn- compare-list
   "cf2g's compile-list over the programs of LIST with both routes in translate's place; its nodes.tsv has the programs not built."
   [[_ out list :as args]]
-  (let [ids (into {} (for [l (str/split-lines (slurp list)) :when (not (str/blank? l))
-                           :let [f (str/split l #"\t" -1)]] [(nth f 5) (nth f 0)]))
-        f (File. (str out "/routes.tsv"))]
+  (let [f (File. (str out "/routes.tsv"))]
     (.mkdirs (File. ^String out))
     (spit f "")
     (with-redefs [aotlib/program-pre program-pre
                   cf2g/go-text (fn [_] "")
-                  cf2g/translate (fn [cmds pkg path & [pre]]
-                                   (let [[v a b why] (compare-program cmds pkg path pre)
-                                         n (count (keep-indexed (fn [i x] (when (and (= "code" (head x)) (not (get (:items pre) i))) i)) cmds))
-                                         l (row [(ids pkg) v n a b why])]
-                                     (locking f (spit f l :append true))
-                                     [nil]))]
+                  cf2g/translate (compared (ids-of list) f (fn [_] [nil]))]
       (@#'cf2g/compile-list args))))
 
 (defn- musl-lib [host root] (rtm/library ((requiring-resolve 'arbace.repr.c.host/load-host) host) root))
 
-(defn- compare-musl [root [out threads]]
-  (let [lib (musl-lib "test/c/host" root)
-        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (sort (keys (:index lib)))))
+(defn- compare-units
+  "The units SRCS of a library by both routes, a line of the file F each: SRC same|differs|cf2g-only|flat-only|fallback FUNCTIONS
+  CF2G-MS FLAT-MS WHY; the counts of the verdicts."
+  [lib srcs threads ^File f]
+  (let [q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec srcs))
         rows (ConcurrentHashMap.)
-        ws (doall (for [_ (range (Long/parseLong (or threads "2")))]
+        ws (doall (for [_ (range threads)]
                     (future
                       (loop []
                         (when-let [src (.poll q)]
                           (let [fr (rtm/lib-fragment lib src)
                                 info (atom {})
                                 go (fn [k f] (attempt #(let [[forms m] (f fr "u" "u")] (swap! info assoc k (dissoc m :refused)) (swap! info assoc [k :r] (keys (:refused m))) [forms])))
-                                [v a b why] (compare-forms (go :cf2g cf2g-translate-unit) (go :flat translate-unit))
+                                by-cf2g (go :cf2g cf2g-translate-unit)
+                                [by-flat made] (made-by #(go :flat translate-unit))
+                                [v a b why] (compare-forms by-cf2g by-flat)
                                 i @info
+                                v (if (and (= v "same") (not= made {:fns (count (:fns (:flat i))) :inits (count (:inits (:flat i)))})) "fallback" v)
                                 v (if (and (= v "same") (not= [(:cf2g i) (set (i [:cf2g :r]))] [(:flat i) (set (i [:flat :r]))])) "differs" v)]
                             (.put rows src (row [src v (:functions (:flat i)) a b (str why (when-let [r (seq (i [:flat :r]))] (str "; refused by both " (vec r))))]))
                             (.remove ^ConcurrentHashMap (:frags lib) src))
                           (recur))))))]
     (doseq [w ws] @w)
+    (.mkdirs (.getParentFile f))
+    (spit f (str/join (map val (sort-by key rows))) :append true)
+    (frequencies (map #(second (str/split % #"\t")) (vals rows)))))
+
+(defn- compare-musl [root [out threads]]
+  (let [lib (musl-lib "test/c/host" root) f (File. (str out "/routes-musl.tsv"))]
     (.mkdirs (File. ^String out))
-    (spit (str out "/routes-musl.tsv") (str/join (map val (sort-by key rows))))
-    (println "core.kernel flat-aot: musl's units by both routes:" (frequencies (map #(second (str/split % #"\t")) (vals rows))))))
+    (spit f "")
+    (println "core.kernel flat-aot: musl's units by both routes:"
+             (compare-units lib (sort (keys (:index lib))) (Long/parseLong (or threads "2")) f))))
+
+(defn- compare-crop
+  "Another crop's own verb with both routes in cf2g's place, OUT/routes.tsv its programs' lines and OUT/routes-units.tsv its
+  libraries' units': NS compile-list (arbace.cpp.run, arbace.rust.run, arbace.c.cf2g; each program ends refused as aot-compared,
+  so that the crop's check builds no Go), or arbace.rust.run translate-libs (every unit of std, the ports and musl)."
+  [[out ns verb & args]]
+  (require (symbol ns))
+  (let [list (nth args (if (= ns "arbace.c.cf2g") 2 1) nil)
+        ids (when (= verb "compile-list")
+              (into {} (for [l (str/split-lines (slurp list)) :when (not (str/blank? l)) :let [f (str/split l #"\t" -1)]] [(peek f) (first f)])))]
+    (.mkdirs (File. ^String out))
+    (with-redefs [aotlib/program-pre program-pre
+                  aotlib/translate-lib (fn [_ lib srcs threads] (compare-units lib srcs threads (File. (str out "/routes-units.tsv"))))
+                  cf2g/translate (compared ids (File. (str out "/routes.tsv"))
+                                           (fn [v] (throw (ex-info v {:cf2g/refused :aot-compared}))))]
+      (apply (requiring-resolve (symbol ns "-main")) verb args))))
 
 (defn check-controls
   "PROG (bin/ci aot --route flat's prog.go of NODES) against cf2g's text, and the negative controls: a body of the compiler's table
-  altered must give other forms, and a library's directory whose key lost the route must be cf2g's (where a stale unit would be
-  taken), the route's own never. [[NAME OK DETAIL] ...]."
+  altered must give other forms; cf2g's translate in the route's place must be named a fallback, its forms the same; a change of
+  the compiler's table must move a library's directory, and must not once the key lost the route's sources (where the units made
+  before it would be taken). [[NAME OK DETAIL] ...]."
   [root nodes prog]
   (let [cmds (cf2g/read-nodes (slurp nodes))
         want (cf2g-go-text (first (cf2g-translate cmds "main" "ciprog")))
@@ -250,24 +356,37 @@
         [v _ _ why] (binding [flat/*bodies* (assoc flat/bodies 'adds '(- ($i 0) (* ($i 1) ($n :scale))))]
                       (compare-program cmds "main" "ciprog" nil))
         lib (musl-lib "test/c/host" root)
-        dir #(aotlib/lib-dir-name root %)
-        [cf ours lost] [(dir lib) (dir (route-lib root lib)) (binding [*route-in-key* false] (dir (route-lib root lib)))]]
+        [fv _ _ fwhy] (with-redefs [translate cf2g-translate] (compare-program cmds "main" "ciprog" nil))
+        dir (fn [l] (with-redefs [aotlib/lib-key @#'aotlib/lib-key*] (aotlib/lib-dir-name root l)))   ; not the process's kept key
+        line source-line
+        moved (fn [] [(dir (route-lib root lib))
+                      (with-redefs [source-line (fn [r f] (if (= f "arbace/kernel/flat.ae") (str f " changed\n") (line r f)))] (dir (route-lib root lib)))])
+        cf (dir lib)
+        [ours ours2] (moved)
+        [lost lost2] (binding [*route-in-key* false] (moved))]
     [["bin/ci aot" (= want have) (if (= want have) (str (count have) " bytes of Go, cf2g's byte for byte") (flatc/first-diff want have))]
-     ["the library's key" (not= cf ours) (str cf " cf2g's, " ours " this route's")]
+     ["the library's key" (and (not= cf ours) (not= ours ours2)) (str cf " cf2g's, " ours " this route's, " ours2 " with kernel/flat.ae changed")]
+     ["control fallback" (= fv "fallback") (str "cf2g's translate in the route's place: " fv ", " fwhy)]
      ["control body-changed" (= v "differs") (str "the body of adds a subtraction: " v ", " why)]
-     ["control route-not-in-key" (= cf lost) (str "the key without the route names " lost ", cf2g's units")]]))
+     ["control route-not-in-key" (= lost lost2) (str "the key without the route's sources: " lost " before kernel/flat.ae's change and " lost2 " after")]]))
 
 (defn -main [verb & args]
   (let [root (System/getProperty "user.dir")]
     (case verb
       "compare-list" (compare-list args)
       "compare-musl" (compare-musl root args)
+      "compare-crop" (compare-crop args)
       "controls" (let [rs (check-controls root (first args) (second args))]
                    (doseq [[n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)))
                    (flush)
                    (System/exit (if (every? second rs) 0 1)))
       "translate-musl" (let [lib (musl-lib "test/c/host" root)]
                          (println (translate-lib root lib (keys (:index lib)) (Long/parseLong (or (first args) "2")))))
-      (with-redefs [cf2g/translate translate aotlib/program-pre program-pre] (apply cf2g/-main verb args)))
+      "judge" (let [[work _ _ _ _ & more] args]
+                (if (judge-counts work (remove #{"--record" ""} more))
+                  (apply cf2g/-main "judge" args)
+                  (do (println "ci aot judge: not every run is the flat route's; nothing judged") (flush) (System/exit 1))))
+      "compile-list" (with-redefs [aotlib/program-pre program-pre] (counted-compile-list args))
+      (with-redefs [cf2g/translate checked-translate aotlib/program-pre program-pre] (apply cf2g/-main verb args)))
     (shutdown-agents)
     (System/exit 0)))

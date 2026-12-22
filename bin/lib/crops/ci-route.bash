@@ -7,9 +7,10 @@
 #   ci_route_host          on the flat route, ARBACE_HOST_EXE exported as a host that runs `-m arbace.c.cf2g` as `-m
 #                          arbace.kernel.flataot` and all else unchanged: bin/lib/ci's scripts (in the javac tool's key) stay as they
 #                          are and know no route
-#   ci_route_mark ARG...   check --aot's work directory (CI_AOT_WORK) belongs to one route, a corpus at a time: WORK/route.CORPUS
-#                          names it (none: cf2g's). A run writes it; --resume and --judge on another route's runs are refused, and
-#                          so is --record on the flat route (the record is cf2g's until FL11's retirement)
+#   ci_route_check ARG...  check --aot's work directory (CI_AOT_WORK) holds one route's runs a corpus: CORPUS/flat.tsv, which the
+#                          flat route's compile-list writes beside the runs it makes (each program's count of functions), and
+#                          which goes with them, says they are the flat route's. --resume and --judge on another route's runs
+#                          are refused, and so is --record on the flat route (the record is cf2g's until FL11's retirement)
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1
 
 ci_route() {
@@ -44,7 +45,7 @@ ci_route_host() {
   export ARBACE_HOST_EXE=$d/flat-host
 }
 
-ci_route_mark() {
+ci_route_check() {
   local w corpora= keep= c have rc=0
   w=$(arbace_work_dir CI_AOT_WORK "${CI_AOT_WORK:-$root/.tmp/ci-aot}") || return 1
   while [ $# -gt 0 ]; do
@@ -55,21 +56,13 @@ ci_route_mark() {
     esac
     shift
   done
+  [ -n "$keep" ] || return 0   # check-aot makes each corpus's directory anew
   # every corpus when none is named: bin/lib/ci/check-aot's own list
   [ -n "$corpora" ] || corpora=$(sed -n 's/^all=//p' "$root/bin/lib/ci/check-aot")
   [ -n "$corpora" ] || { echo "bin/ci check --aot: no list of corpora in bin/lib/ci/check-aot" >&2; return 1; }
   for c in ${corpora//,/ }; do
-    have=cf2g; [ -f "$w/route.$c" ] && have=$(cat "$w/route.$c")
-    if [ -n "$keep" ]; then
-      if [ -d "$w/$c" ] && [ "$have" != "$ci_route" ]; then
-        echo "bin/ci check --aot: $keep: $w/$c holds runs of the $have route, not of $ci_route's" >&2; rc=1
-      elif [ ! -d "$w/$c" ] && [ "$ci_route" = flat ]; then mkdir -p "$w"; echo flat > "$w/route.$c"
-      fi
-    # the last route's runs go with its mark, so that a run stopped before it reached the corpus leaves none under the other's
-    elif [ "$have" != "$ci_route" ]; then
-      rm -rf "${w:?}/$c" "$w/route.$c"
-      [ "$ci_route" = cf2g ] || { mkdir -p "$w"; echo "$ci_route" > "$w/route.$c"; }
-    fi
+    if [ -f "$w/$c/flat.tsv" ]; then have=flat; elif [ -f "$w/$c/nodes.tsv" ]; then have=cf2g; else continue; fi
+    [ "$have" = "$ci_route" ] || { echo "bin/ci check --aot: $keep: $w/$c holds runs of the $have route, not of $ci_route's" >&2; rc=1; }
   done
   return $rc
 }

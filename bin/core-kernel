@@ -77,6 +77,9 @@
 #                                         the C crop's AOT by both its routes (SPEC.md §12.10, arbace.kernel.flataot), cf2g's
 #                                         and the flat dialect's, no Go built: a program's own code, musl's units prebuilt;
 #                                         --musl: musl's units themselves. $work/flat-aot/routes.tsv, routes-musl.tsv
+#        bin/core-kernel flat-aot --crop cpp|llvm|rust [the options of the crop's check --aot] | --crop rust-std [--cached]
+#                                         the same over the programs of the crops that lower to C, as their own checks build
+#                                         them, no Go built, and over every unit of Rust's std, the ports and musl: $work/flat-aot-CROP/
 #        bin/core-kernel flat-aot-sample  twelve programs by both routes, built and run by bin/ci check --aot --route flat, and
 #                                         the route's controls (bin/lib/crops/flat-aot-sample)
 #        bin/core-kernel llvm [--corpus C,...] [--only LIST] [--linked RTLIB]
@@ -864,8 +867,51 @@ run_flat_compile() {
 # dialect's (arbace.kernel.flataot), no Go built: each program read, checked and linked as bin/ci check --aot does, musl's units
 # prebuilt by the flat route, the program's own code by both; --musl: every unit of musl's by both, no program.
 # WORK/flat-aot/routes.tsv (routes-musl.tsv): a line a program, same, both-refused, cf2g-only, flat-only or differs, and why
+run_flat_aot_crop() { # CROP [ARG...]: cpp, llvm or rust, ARGs its check's; rust-std [--cached]: std's, the ports' and musl's units
+  local crop=${1:-} fw exe t0 bad=0 st rt
+  [ $# -gt 0 ] && shift
+  fw=$work/flat-aot-$crop; t0=$(date +%s)
+  case $crop in cpp|llvm|rust|rust-std) ;; *) echo "core-kernel flat-aot --crop cpp|llvm|rust [the crop's check --aot's options] | rust-std [--cached]" >&2; return 2 ;; esac
+  rm -rf "$fw"; mkdir -p "$fw"
+  export CI_AOT_LIB=${CI_AOT_LIB:-$main/.tmp/ci-aot-lib}
+  # a host that hands the crop's compile-list and translate-libs to arbace.kernel.flataot compare-crop, all else as it is
+  exe=$(. "$root/bin/lib/host.bash" && arbace_host_exe) || return 1
+  {
+    printf '#!/bin/bash\nargs=()\nwhile [ $# -gt 0 ]; do\n  case "$1 ${2:-} ${3:-}" in\n'
+    printf '    "-m arbace.cpp.run compile-list"|"-m arbace.rust.run compile-list"|"-m arbace.c.cf2g compile-list"|"-m arbace.rust.run translate-libs")\n'
+    printf '      args+=(-m arbace.kernel.flataot compare-crop %q "$2"); shift 2; args+=("$@"); break ;;\n' "$fw"
+    printf '  esac\n  args+=("$1"); shift\ndone\nexec %q "${args[@]}"\n' "$exe"
+  } > "$fw/host"; chmod +x "$fw/host"
+  # the crop's own check, its judge's verdict not read: every program compared ends as the refusal aot-compared
+  case $crop in
+    cpp) ARBACE_HOST_EXE=$fw/host CPPI_AOT_WORK=$fw/work "$root/bin/cppi" check --aot "$@" > "$fw/check.log" 2>&1 ;;
+    rust) ARBACE_HOST_EXE=$fw/host RSI_CHECK_WORK=$fw/work "$root/bin/rsi" check --aot "$@" > "$fw/check.log" 2>&1 ;;
+    llvm) ARBACE_HOST_EXE=$fw/host LLVMI_WORK=$fw/work LLVMI_AOT_HEAVY=1 "$root/bin/llvmi" check --aot "$@" > "$fw/check.log" 2>&1 ;;
+    rust-std) rt=$("$root/bin/rsi" runtime-ci) && . "$root/bin/lib/crops/musl-hold.bash" && ci_musl_hold \
+      && ARBACE_HOST_EXE=$fw/host arbace_tool -m arbace.rust.run translate-libs "$rt" "${CORE_KERNEL_THREADS:-2}" "$@" > "$fw/check.log" 2>&1; st=$?
+      [ "$st" = 0 ] || { grep -v 'Reflection\|recur arg\|Auto-box' "$fw/check.log" | tail -5; echo "   FAIL translate-libs: exit $st"; bad=1; } ;;
+  esac
+  touch "$fw/routes.tsv" "$fw/routes-units.tsv"
+  if [ "$crop" = rust-std ]; then
+    awk -F'\t' -v s="$(( $(date +%s) - t0 ))" '{ n[$2]++; if ($2 != "same") { print "   FAIL " $1 ": " $2 ": " $6; bad++ } }
+      END { printf "core.kernel flat-aot: rust-std: %d units, %d the same forms by both routes, %d not; %d s in all\n", NR, n["same"], bad, s; exit (bad > 0 || NR == 0) }' "$fw/routes-units.tsv" || bad=1
+    return "$bad"
+  fi
+  # every program its builder saw (nodes.tsv; llvmi: build.tsv) has a line, or never reached the compiler
+  cat "$fw"/work/*/nodes.tsv "$fw/work/build.tsv" > "$fw/nodes.tsv" 2> "$fw/nodes.err"
+  awk -F'\t' -v c="$crop" -v s="$(( $(date +%s) - t0 ))" '
+    FILENAME == ARGV[1] { v[$1] = $2; n[$2]++; a += $4; b += $5; if ($2 != "same" && $2 != "both-refused") { print "   FAIL " $1 ": " $2 ": " $6; bad++ } next }
+    $1 == "" || seen[$1]++ { next } { all++ } $1 in v { next }   # (the last shard is in the module too)
+    { nb++; print "   not built " $1 ": " $2 " " $3 ": " substr($4, 1, 160); if ($3 ~ /^aot-/) bad++ }
+    END { for (k in v) have++
+          printf "core.kernel flat-aot: %s: %d programs, %d the same forms by both routes, %d refused by both, %d not or by one route, %d not built; translating %d s by cf2g, %d s by the flat route; %d s in all\n",
+                 c, all, n["same"], n["both-refused"], bad, nb, a / 1000, b / 1000, s
+          if (have == 0 || have + nb != all) { print "   FAIL " have + 0 " programs compared and " nb + 0 " not built of " all + 0 " (" ARGV[1] ")"; bad++ }
+          exit bad > 0 }' "$fw/routes.tsv" "$fw/nodes.tsv" || { tail -3 "$fw/check.log"; return 1; }
+}
 run_flat_aot() {
   local corpora=$flat_corpora only= musl= fw t0 want
+  if [ "${1:-}" = --crop ]; then shift; run_flat_aot_crop "$@"; return; fi
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;

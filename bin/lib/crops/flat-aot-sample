@@ -5,7 +5,11 @@
 #   2. the same twelve built and run by `bin/ci check --aot --route flat`: its judge, against gcc 15.2's runs
 #   3. test/rust/ci/threads.c (thread-locals, a mutex, a condition) through `bin/ci nodes` and `bin/ci aot --route flat`, no library
 #      prebuilt: cf2g's text byte for byte, and the controls (arbace.kernel.flataot controls)
-#   4. control: the runs of 2 judged as cf2g's are refused by name
+#   4. control: the runs of 2 judged, and resumed, as cf2g's are refused by name
+#   5. control: a route that falls back to cf2g (a copy of arbace.kernel.flataot whose translate is cf2g's): its text is cf2g's
+#      too, and `check --aot --route flat` and `bin/ci aot --route flat` must fail by the count of functions
+#   6. the marks (bin/lib/crops/ci-route.bash) over made work directories: a run stopped before its corpus's directory was there
+#      leaves none; runs of either route are taken by that route alone
 # Where a program's forms are cf2g's byte for byte its executable is one, whichever route wrote it: 2 runs both routes' program.
 # Everything under WORK (.tmp/core-kernel/flat-aot-sample). CI_AOT_LIB: the prebuilt units' cache, as bin/ci's.
 set -uo pipefail
@@ -35,7 +39,26 @@ bin/ci nodes -o "$w/threads.nodes" test/rust/ci/threads.c > "$w/nodes.log" 2>&1 
 grep '^   ok\|^   FAIL' "$w/controls.log"
 judge $st "3. bin/ci aot and the controls"
 
-CI_AOT_WORK=$w/ci-aot bin/ci check --aot --judge --corpus "$corpora" > "$w/stale.log" 2>&1; st=$?
-[ "$st" = 2 ] && grep -q "holds runs of the flat route, not of cf2g's" "$w/stale.log"; judge $? "4. control stale-route: exit $st, $(head -1 "$w/stale.log")"
+for v in --judge --resume; do
+  CI_AOT_WORK=$w/ci-aot bin/ci check --aot $v --corpus "$corpora" > "$w/stale.log" 2>&1; st=$?
+  [ "$st" = 2 ] && grep -q "holds runs of the flat route, not of cf2g's" "$w/stale.log"; judge $? "4. control stale-route: exit $st, $(head -1 "$w/stale.log")"
+done
+
+f=$w/fallback; rm -rf "$f"; mkdir -p "$f/arbace/kernel"
+{ cat arbace/kernel/flataot.ae; echo "(alter-var-root #'translate (constantly cf2g-translate))"; } > "$f/arbace/kernel/flataot.ae"
+exe=$(. bin/lib/host.bash && arbace_host_exe) || exit 1
+printf '#!/bin/bash\nARBACE_PATH=%q:$ARBACE_PATH exec %q "$@"\n' "$f" "$exe" > "$f/host"; chmod +x "$f/host"
+one=$(grep func-ptr-1 "$list"); printf '%s\n' "$one" > "$f/one.ids"
+ARBACE_HOST_EXE=$f/host CI_AOT_LIB=$f/lib CI_AOT_WORK=$f/ci-aot bin/ci check --aot --route flat --only "$f/one.ids" --corpus "${one%%/*}" > "$f/check.log" 2>&1; st=$?
+[ "$st" = 1 ] && grep -q "^FAIL $one 0 of [1-9][0-9]* functions" "$f/check.log"; judge $? "5. control fallback: check --aot exit $st, $(grep -m1 '^FAIL' "$f/check.log")"
+ARBACE_HOST_EXE=$f/host bin/ci aot --route flat "$w/threads.nodes" "$f/threads" > "$f/aot.log" 2>&1; st=$?
+[ "$st" != 0 ] && grep -q 'flat route: 0 of [1-9][0-9]* functions' "$f/aot.log"; judge $? "5. control fallback: bin/ci aot exit $st, $(grep -m1 -o 'flat route: 0 of.*' "$f/aot.log" | cut -c1-120)"
+
+# 6: ROUTE VERB on a made work directory: what ci_route_check answers
+m=$w/marks; rm -rf "$m"; mkdir -p "$m/cf2g/ci-run" "$m/flat/ci-run" "$m/stopped"
+: > "$m/cf2g/ci-run/nodes.tsv"; : > "$m/flat/ci-run/flat.tsv"
+mark() { (. bin/lib/crops/ci-route.bash; export CI_AOT_WORK=$m/$1; ci_route --route "$2" --corpus ci-run ${3:+"$3"} && ci_route_check "${ci_args[@]}" 2> "$m/log"; echo $?); }
+got=$(for d in cf2g flat stopped; do for r in cf2g flat; do for v in "" --resume --judge; do printf '%s' "$(mark $d $r $v)"; done; done; printf ' '; done; ls "$m/stopped")
+[ "$got" = "000011 011000 000000 " ]; judge $? "6. the marks: $got(a work directory of cf2g's, of flat's, of neither; by cf2g, by flat: a new run, --resume, --judge)"
 echo "core.kernel flat-aot sample: $n judged, $bad failed"
 [ "$bad" = 0 ]
