@@ -21559,6 +21559,74 @@ amd64; the host shared with other agents' runs (load about 28 to 45).
   the walk refuses is named with it and left to pyi's loop whole; the build's other modules are compiled.
 - **Early events** (32.12's, asked by OCaml's review): none here. The line is one store at the instruction, after its operands, and is never left.
 
+### 32.40 JavaScript, the fifth crop (mc-js-1222; 32.30 to 32.32 are Haskell's)
+
+Written before the code; 32.43 says what was built.
+
+**The unit is not a graph.** Python's is one, read from a machine's code; JavaScript's (§29) is jsi's IR, which is structured: `scf.if`, `scf.loop`,
+`scf.switch`, a try as a `dc.prompt` with a handler region and a `dc.wind`, breaks by label. What asks for a graph is not its shape but
+its suspensions: a `yield` inside a `finally` inside a `for-of` has to be entered again in the middle, and Go can jump to a label only in a flat
+function. So the target **flattens** a function's regions into blocks and gives them to the graph walk (32.20): one form for a function that
+waits and one that does not (MC-40).
+
+**A function** is one Go function of jsi's `Region` type, `func(f *rt.Frame, _ rt.Value) (rt.Value, rt.Ctl)`, attached to jsi's unit by the unit's key, as js2g's
+and the evaluator's are. Frames, cells, calls, the trampoline, the job queue, the inspector's positions stay jsi's.
+
+| what | where | why |
+|---|---|---|
+| an SSA value | the variable `sK` of its depth among the values alive around it; a value is dropped at its last use | the walk's layouts; expressions nest, so few variables serve a long function and a branch moves nothing |
+| a static binding's slot | a Go variable when only `place.get` and `place.set` name it; else the frame's `Slots` | no one else can see such a slot; its empty state is Go's nil, which is no JavaScript value |
+| a captured binding | jsi's `Cell` in the frame's slot, a new one where the unit says so (`place.cell`, a block's `:fresh`, a loop's `:per-iteration`) | the closures hold the cell; the lowering already made a cell only for what a closure captures |
+| the dead zone | a test only where the unit has `:tdz` | jsi's lowering proves the others; a second proof here would be a second text of it |
+| `this` before `super()`, `arguments`, `new.target` | the unit's: `%this` is a slot with `:tdz` and `:bind-this`; `obj.new {:class "Arguments" :mapped}`; `place.get {:frame}` | nothing left to decide |
+| a wait's values, and the entry's number | `f.Regs`, `f.PC`, written only when the function is left to be entered again | 32.20's |
+
+**An operation** without regions is jsi's own case, called by value: `rt.AOTCase_NAME(ag, f, &statics, operands...)`, the shape of the call read from jsi's
+table of its cases (`rt.AOTCases`, the data js2g reads). Its statics are made from **the unit's operation**, by the evaluator's reader (corejs), not from jsi's IR: what
+runs is the unit's. Three kinds are written here because they are the core's and not a case's: constants, slots and cells read and written (without `:const`), and all control.
+The position (`f.AOTAt(op)`) is stored before each operation that may throw, call or make a function.
+
+**Exceptions: jsi's route.** A throw is the agent's register, tested after each operation whose case may throw; the test is an edge to the handler's block or out of the function
+(`CtlThrow`). An abort (the step limit, a stop, an internal fault) is a Go panic, which no edge catches: the two cannot be taken for each other.
+
+**`finally` is a block** with two more values, the completion's kind and its value; each way into it (the end, a throw, a return, a break or continue of a target outside) is an edge
+with its own number, and after the region a chain of tests goes on to what the number says. The body is written once. A completion of the region itself drops the two values. The other
+things to be done on the way out (an iterator closed, `with`'s and a scope's record left, a `using` scope disposed) are one call each and are written on each edge that leaves, and in a handler's block.
+
+**Suspensions: a split, not a goroutine.** jsi runs a generator's body on `iter.Pull`; its object, state, queue and resumption (`coro.go`, `async.go`, `asyncgen.go`) do not depend on that: they
+call `next` and look at what was handed out. A compiled body's `next` is the function itself: at a suspension it writes its values and `f.PC` and returns `CtlSuspend`, and the next `next` enters
+it there. A goroutine would keep jsi's code as it is, but it costs two switches a value, holds a stack a generator dropped half way, and needs the collector's help to be released
+(jsi's `gone`, `drain`).
+What suspends more than once (`yield*`, an async generator's `yield`, `for await`'s next and close, `await using`) is in jsi a Go function that waits in the middle. It becomes a **step**: a small object
+whose `next` runs to the next suspension. jsi's machine runs the same steps on its coroutine, so there is one text of each.
+
+**Left to the evaluator**: code made while the program runs (a direct or indirect `eval`'s text, `Function`'s), which no build has seen: corejs lowers and runs it (§29.15), and the run counts it. `with`, a sloppy direct eval's
+caller and scopes by name are compiled: their records are run-time objects and jsi's cases look names up in them; only entering and leaving a record is control. A unit the compiler refuses is registered under the
+refusal's name, runs on jsi's machine, and is counted there (`interp-static`); a program that must be whole fails if the count is not zero.
+
+**Numbers and properties**: jsi's cases, without a specialised path, until a measurement asks for one (MC-47, MC-48).
+
+### 32.41 Decisions (JavaScript; not ruled, what is built carries the recommendation)
+
+**DECISION MC-40: the walk.** (a) **The regions flattened by the target, then the graph walk**; (b) the structured walk of 32.4 under `:direct`: `if` and `for` in Go, but a suspension inside a region then needs a goroutine, or a
+second form of every construct; (c) regions as function literals given to jsi's cases (js2g's): no control of its own, a closure call a region. *Recommended: (a).*
+
+**DECISION MC-41: static slots.** (a) **Go variables when no other operation names the slot**; (b) always the frame's. *Recommended: (a)*: a loop's counter is then a register.
+
+**DECISION MC-42: exceptions.** (a) **The agent's register tested after each case that may throw**; (b) Go panics: a `try` costs a deferred function and every case would have to raise. *Recommended: (a).*
+
+**DECISION MC-43: `finally`.** (a) **One block, the completion two values**; (b) the region copied to each exit: no test after it, code that doubles with each nesting. *Recommended: (a).*
+
+**DECISION MC-44: suspensions.** (a) **A split over jsi's own generator objects, its waiting functions made steps both sides run**; (b) `iter.Pull` as jsi's machine. *Recommended: (a).*
+
+**DECISION MC-45: `with`, direct eval's callers, scopes by name.** (a) **Compiled over jsi's records**; (b) the unit left to the evaluator. *Recommended: (a)*: (b) leaves a whole script for one `eval`.
+
+**DECISION MC-46: a case's statics.** (a) **From the unit's operation, through corejs's reader, when the unit is attached**; (b) from the live jsi operation: less to link, and a fault of the lowering's attributes would be hidden. *Recommended: (a).*
+
+**DECISION MC-47: numbers.** (a) **jsi's generic cases, a fast path only where a profile of the samples shows it**; (b) types inferred first. *Recommended: (a).*
+
+**DECISION MC-48: property access.** (a) **jsi's cases as they are** (they hold no inline cache: `getValue` walks shapes each time); (b) a cache a site. It belongs in jsi, where its machine and js2g would have it too. *Recommended: (a).*
+
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
