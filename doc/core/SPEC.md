@@ -5075,7 +5075,7 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    it); (c) an alias as a Rust function calling its target (another address and another symbol: code comparing the two
    addresses, or a table of them, sees two). *Recommended and taken: (a)*, KDS §4.7's. **Changed by 831's fix round (H1),
    item 11:** `.weak NAME` before a no_mangle definition of NAME is an error in rustc's LLVM, so a weak function is now
-   defined under `__c2r_weak_NAME` and NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`.
+   defined under `NAME.c2r_weak` (§15.24) and NAME is `.weak NAME` with `.set NAME, NAME.c2r_weak`.
 3. **831-D2, the attributes judge.** One run cannot see a section or a binding, so a judge reads what the link would: c2r
    writes each attribute's fact from the C alone (pN/attrs.tsv: section, used, weak, alias, fnattr, noreturn, and since
    the fix round (item 11) bind and fnattrs, for unattributed items too; what the
@@ -5184,8 +5184,8 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
      binding to STB_GLOBAL", .local included). So item 2's `.weak hook` before a no_mangle `hook` is refused by rustc's LLVM.
      The skeleton now has LLVM's order (asm, functions, globals, aliases); Arbace's assembler refuses `.globl` of a symbol
      bound weak or local, as MC does (arbace/asm/obj.ae; test/asm/obj-err/weak-globl.s and local-globl.s, their
-     diagnostics hand-derived); a weak function is defined under `__c2r_weak_NAME` (`#[unsafe(export_name = ...)]`) and
-     NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`; an alias of a weak function `.set`s to its definition, as gcc's
+     diagnostics hand-derived); a weak function is defined under `NAME.c2r_weak` (`#[unsafe(export_name = ...)]`) and
+     NAME is `.weak NAME` with `.set NAME, NAME.c2r_weak`; an alias of a weak function `.set`s to its definition, as gcc's
      alias of a weak function binds to that definition. A call inside the unit names the Rust function, so it binds to the
      unit's own definition even when another unit's strong one overrides NAME (gcc calls through the symbol); routing those
      calls through NAME is proposed. A weak object is not yet (ci's lowering takes an alias of a function alone). Control
@@ -5868,7 +5868,7 @@ handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtin
 | kernel/panic.c | 111 | 23 | 71 | 7 | 10 | 6 | 15 | 1814 / 1336 |
 
 Each object defines the reference object's global symbols, none missing; `kernel/panic.c`'s has three more, c2r's
-`__c2r_weak_NAME` (its weak functions' bodies). A folded builtin differs where gcc's inlining sees a constant c2r does not
+`NAME.c2r_weak` (its weak functions' bodies). A folded builtin differs where gcc's inlining sees a constant c2r does not
 (K3-BRIEF's R8): `kmalloc` of a constant size calls `__kmalloc_noprof`, not the cache's; `udelay` calls `__udelay`.
 
 Refused by name: none, of 413. So of the reasons §15.18 waits a count for: an operand of a type a function's definition declares
@@ -5995,7 +5995,7 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
     functions, of which c2r reached a hundred after reading them all.
 14. *A weak function used in its own unit* (o) (`weak-own`): every call and address of it names an extern function NAME, which the
     linker binds to another unit's strong definition where there is one; its body is a Rust item of its own name under
-    `__c2r_weak_NAME` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
+    `NAME.c2r_weak` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
     k3-boot-1222's boot, by no check of this slice.
 15. *A compile-time assertion on a local's constant* (o): K3-D27, off unless the environment's `C2R_ASSERT_FOLD` is 1.
 
@@ -6224,6 +6224,38 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    `acc-names`.
    (f) *gz+gf* (finding 6, LOW, ci's): c2r-complex-order.c keeps the row at ci's 5 4, where gcc prints 14 22: ci's
    reads-late? asks the right operand's part type too, which c2r ports.
+
+### 15.24 C's names in Rust, one-to-one (c2r-left-1222)
+
+`rust-name` mapped `self` and `self_` both to `self_`. As two locals that was silent, Rust's shadowing being legal: `int self = 1,
+self_ = 2; self++; self_++;` printed 4 4 for gcc's 2 3 (rust-dup-1222's audit, 32 shapes). Each name c2r prints is now of one
+of two kinds, and says which:
+
+1. *Out of C's reach* (no C name is printed so):
+   - a C name itself, by `rust-name`, one-to-one over every name a C program can have (C23's identifiers with `$` and universal
+     character names): a name in c2r's own prefix, `c2r_` or `_c2r_`, is `c2r_c_NAME`; a word no raw identifier spells or the
+     text needs (self, Self, super, crate, main, core, std, alloc, `_`, c2r_rt and its like, and the prelude's Some, None, Ok, Err),
+     or one with underscores after it, gets one `_` more (self self_, self_ self__); a name with a character other than Rust's
+     ASCII ones is `c2r_u_` and its spelling (`_` as `__`, any other as `_HEX_`: Rust has no `$` and reads two spellings of a letter
+     as one); any other keyword is a raw identifier. Locals, parameters, members, tags, enumerators, statics and functions take it;
+   - the temporaries `c2r_XN`, the guards `_c2r_gN`, `c2r_l_NAME`, `c2r_mark`, `c2r_vbN`, the shims' and outlined statements' functions;
+   - the labels, a namespace of their own in Rust: a C label `'go_NAME`, c2r's `'l1`, `'c2`;
+   - a weak function's body, the symbol `NAME.c2r_weak` (it was `__c2r_weak_NAME`, which C can write, in any unit).
+2. *Fresh against the unit's names* (`free-name`, an `_` more until free): the string statics `STR_N`, the accessors `S_get_f`, `S_set_f`
+   (one a member: two structs' may be one word), the vector helpers `vec_..`, a block static's and a captured object's `F_NAME`; and against the
+   struct's members, `_bfN` and `_padN`; a tag of the name of a type the text writes (`struct i32`, `struct Option`) is given
+   another as two tags of one name are.
+
+A symbol of another object is printed under its Rust name with `#[link_name = "NAME"]` where the two differ, an external
+definition with `#[unsafe(export_name = "NAME")]` (it was refused before), and a local over any extern item is renamed (`c2r_l_`: E0530; only the kernel's
+objects had it). cgo's `go-name` had the same map at package level and among members and labels (two functions func and func_ both
+func_, refused by Go, so never silent; its locals are made unique a function); it takes the family rule, and `$`, U+A7A9 its escape
+and that letter itself are three names.
+
+Proof: test/core/c2r_names.ae, every pair of about 17,700 names for Rust and 12,000 for Go (the escaped words, their images and
+images of images, with prefixes, suffixes and C23's characters): no two of one image, none an invalid name, none of the
+printer's own. Fixtures c2r-names.c (the silent two), c2r-names-words.c, c2r-names-own.c, c2r-names-chars.c, c2r-tu-names.c and cgo-c-names.c;
+controls `names-suffix` (the old map, in both raisers), `names-own`, `names-extern`, `names-export`.
 
 ## 16. CR6: the binary encoding and keys per unit
 

@@ -717,12 +717,30 @@
     "close" "complex" "copy" "delete" "imag" "len" "make" "max" "min" "new" "panic" "print" "println" "real" "recover"
     "main" "init" "Main" "P" "M" "F" "G" "math" "os" "ci" "crt" "b2i" "argI" "argF" "argM" "spDown" "spUp" "vlaDown" "t" "args" "sp" "fr" "base" "_"})
 
-(defn- go-name
-  "A C identifier as a Go one: itself, unless Go or the package reserves it (then NAME_). A `$` (a GNU identifier character, no Go
-  one) is the letter U+A7A9 (an s with a stroke): Go's letter, and no ASCII name's, so the name stays unique."
+(defn- go-taken? "Whether Go or the package reserves the name S." [^String s]
+  (boolean (or (go-reserved s) (re-matches #"(cf|CC|in|D|WT|t|base|nested)[0-9]+" s) (str/starts-with? s "WT") (re-matches #"vec[0-9]+x.*|cplx_.*|complex(64|128)_.*" s))))
+
+(defn- go-chars
+  "A C name with characters other than Go's letters, digits and `_` in Go's, one-to-one: a `$` (a GNU identifier character) the
+  letter U+A7A9 (an s with a stroke), that letter itself U+A7A8 and S, U+A7A8 itself U+A7A8 and E, any other (a combining mark,
+  which C23 takes) U+A7A8, its hex number and x."
   [^String s]
-  (cond (str/includes? s "$") (str/replace s "$" "\uA7A9")
-        (or (go-reserved s) (re-matches #"(cf|CC|in|D|WT|t|base|nested)[0-9]+" s) (str/starts-with? s "WT") (re-matches #"vec[0-9]+x.*|cplx_.*|complex(64|128)_.*" s)) (str s "_")
+  (apply str (map (fn [cp] (let [cp (long cp)]
+                             (cond (= cp 36) "\uA7A9" (= cp 0xA7A9) "\uA7A8S" (= cp 0xA7A8) "\uA7A8E"
+                                   (or (= cp 95) (Character/isLetterOrDigit (int cp))) (String. (Character/toChars (int cp)))
+                                   :else (str "\uA7A8" (Long/toHexString cp) "x"))))
+                  (loop [i 0 out []]
+                    (if (< i (.length s)) (let [cp (.codePointAt s (int i))] (recur (+ i (Character/charCount cp)) (conj out cp))) out)))))
+
+(defn go-name
+  "A C identifier as a Go one, one-to-one over C's names (test/core/c2r_names.ae's proof): itself, but one Go or the package
+  reserves, or one with underscores after such a name, gets one `_` more (func func_, func_ func__: two functions of the unit
+  were both func_), and one of other characters is go-chars'. Fault names-suffix (cgo-controls, cgo-c-names.c): the reserved name
+  alone gets it."
+  [^String s]
+  (cond (re-find #"[^A-Za-z0-9_]" s) (if (fault? "names-suffix") (str/replace s "$" "\uA7A9") (go-chars s))
+        (go-taken? s) (str s "_")
+        (and (not (fault? "names-suffix")) (let [w (str/replace s #"_+$" "")] (go-taken? (if (= "" w) "_" w)))) (str s "_")
         :else s))
 
 (defn- call-of

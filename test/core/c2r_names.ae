@@ -1,0 +1,56 @@
+(ns core.c2r-names
+  "The proof that a C name's Rust name (arbace.kernel.c2r/rust-name) and its Go name (arbace.kernel.cgo/go-name) are one-to-one, and
+  none of them a name the printer makes itself or the language takes otherwise (doc/core/SPEC.md §15.24). `-m core.c2r-names`,
+  run by bin/core-kernel c2r-controls; there C2R_FAULT=names-suffix and CGO_FAULT=names-suffix bring the old suffix back, and
+  must fail."
+  (:require [arbace.string :as str]
+            [arbace.kernel.c2r :as c2r]
+            [arbace.kernel.cgo :as cgo]))
+
+(def rust-kw '#{as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self
+                Self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro
+                override priv typeof unsized virtual yield try gen _})
+
+(defn- images
+  "The names X and what F makes of them, again: the closure under F, N times (an image is a C name too, r# dropped)."
+  [f xs n]
+  (loop [s (set xs) i 0] (if (= i n) s (recur (into s (map #(str/replace (str (f %)) #"^r#" "") s)) (inc i)))))
+
+(defn- names
+  "C names to try: the words W, bare and with underscores after or before, with the printers' prefixes, digits, a `$`, C23's letters
+  in both spellings (a letter whole, a letter and its mark), the escapes' own letters; and F's images of images."
+  [w f]
+  (let [base (set (concat (map str w) ["x" "a" "_" "__" "___" "a1" "q1" "v3" "t1" "st" "STR_0" "_bf0" "_pad0" "S_get_x" "u8" "i32"
+                                       "c2r_" "c2r_a1" "c2r_v3" "c2r_q1" "c2r_mark" "c2r_r" "c2r_l_x" "c2r_c_x" "c2r_u_x" "c2r_c" "c2r_vb1"
+                                       "_c2r_g1" "__c2r_weak_x" "C2R_INIT"
+                                       "\uA7A9" "\uA7A8" "\uA7A8S" "\uA7A8E" "\u00e9" "e\u0301" "e9" "_e9_" "\u5b57" "\ud835\udc9c" "$" "$$" "a$b" "a_24_b"]))
+        dress (for [b base p ["" "_" "c2r_" "_c2r_" "c2r_c_" "c2r_u_"] s ["" "_" "__" "___" "$" "\u0301" "\uA7A9" "1"]] (str p b s))]
+    (images f (into base dress) 3)))
+
+(defn- judge
+  "F over NAMES: the pairs F makes one, the images VALID? refuses, the images among OWN: a message each, at most five a kind."
+  [what f names valid? own]
+  (let [by (group-by #(str (f %)) names)
+        dup (for [[y xs] by :when (next xs)] (str what ": " (str/join " and " (map pr-str (sort xs))) " are both " (pr-str y)))
+        bad (for [n names :when (not (valid? (str (f n))))] (str what ": " (pr-str n) " is " (pr-str (str (f n))) ", no name of the language's"))
+        ours (for [n names :let [y (str (f n))] :when (own y)] (str what ": " (pr-str n) " is " (pr-str y) ", the printer's own"))]
+    (println (str "   " what ": " (count names) " C names, " (quot (* (count names) (dec (count names))) 2) " pairs, " (count dup) " images of two or more, "
+                  (count bad) " no name, " (count ours) " the printer's own"))
+    (mapcat #(take 5 (sort %)) [dup bad ours])))
+
+(defn -main [& _]
+  (let [rust-valid? (fn [y] (boolean (and (re-matches #"(r#)?[A-Za-z_][A-Za-z0-9_]*" y)
+                                          (or (str/starts-with? y "r#") (not (rust-kw (symbol y))))
+                                          (not (and (str/starts-with? y "r#") ('#{self Self super crate _} (symbol (subs y 2))))))))
+        rust-own? (fn [y] (boolean (or (re-matches #"_?c2r_[a-z]+[0-9]+" y)
+                                       (#{"c2r_mark" "c2r_r" "c2r_va" "c2r_b" "c2r_v" "c2r_c" "c2r_w" "c2r_rt" "c2r_panic" "main" "core" "std" "alloc"
+                                          "Some" "None" "Ok" "Err"} y)
+                                       (re-find #"^c2r_(l|weak|asm|stmt|imm|obj)_" y))))
+        go-valid? (fn [y] (boolean (re-matches #"[\p{L}_][\p{L}\p{Nd}_]*" y)))
+        go-own? (fn [y] (boolean (or (@#'cgo/go-reserved y) (re-matches #"(cf|CC|in|D|t|base|nested)[0-9]+" y))))
+        bad (concat (judge "c2r's rust-name" c2r/rust-name (names (concat @#'c2r/rust-words @#'c2r/suffixed) c2r/rust-name) rust-valid? rust-own?)
+                    (judge "cgo's go-name" cgo/go-name (names @#'cgo/go-reserved cgo/go-name) go-valid? go-own?))]
+    (doseq [b bad] (println (str "   FAIL " b)))
+    (println (str "core.kernel names: " (if (seq bad) "FAILED" "one-to-one")))
+    (flush)
+    (System/exit (if (seq bad) 1 0))))
