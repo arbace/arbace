@@ -109,7 +109,7 @@
   (if-not (seq? f) f
     (case (first f)
       if (with-meta (apply list 'if (second f) (map unused (drop 2 f))) (meta f))
-      (do let) (with-meta (concat (butlast f) [(unused (last f))]) (meta f))
+      (do let when loop) (with-meta (concat (butlast f) [(unused (last f))]) (meta f))
       (java.lang.Boolean/valueOf java.lang.Long/valueOf java.lang.Integer/valueOf java.lang.Double/valueOf java.lang.Character/valueOf) (unused (second f))
       f)))
 
@@ -139,7 +139,15 @@
 (defn- bind [S s t]
   (let [g (str (:tag (meta s)))]
     (when (and (contains? #{"long" "double" "int" "float" "char" "short" "byte" "boolean"} g) (not= :lit (first t))) (vswap! (:prim S) assoc t g))
-    (assoc-in S [:env s] t)))
+    (assoc-in (assoc-in S [:tags s] g) [:env s] t)))
+
+(defn- untyped!
+  "A step of its own where class c (a name, nil: some class not said, m its member) is needed of x, a local that is only an Object: code
+  the Java forms' compiler refuses, in no normal form of c2j's (the locals' types are otherwise not compared)."
+  [S f x c m]
+  (when (and (symbol? x) (contains? (:env S) x) (contains? #{"" "java.lang.Object"} (get (:tags S) x ""))
+             (if c (not (or (= c "java.lang.Object") (prim-desc (symbol c)))) (not-any? #(= m (.getName ^java.lang.reflect.Method %)) (.getMethods Object))))
+    (step S f :untyped (str (or c m)))))
 
 (defn- in-method
   "S for a method of nesting level l: its steps numbered from none, its parameters ps by level and place, nothing known of the
@@ -209,6 +217,7 @@
   "A call's arguments' terms and the parameters' types they are for (its tags', else the one overload's: N5)."
   [S f c m args]
   (let [ts (or (:param-tags (meta (first f))) (when c (overload (str c) m (count args))))
+        _ (when (sequential? ts) (dorun (map #(untyped! S f %1 (str %2) nil) args ts)))
         as (vals-nf S args)]
     ;; j2g resolves an overload no tag tells by the arguments' types: what is known of them here (nil: nothing)
     [as (if (= :many ts) [:untold (mapv (fn [a t] (if (and (seq? a) (= 'cast (first a))) (str (second a)) (class-of-term S t))) args as)] (some-> ts vec))]))
@@ -246,7 +255,7 @@
     v))
 
 (defn- instance-call [S f c m recv args]
-  (let [r (nf S recv) c (or (some-> c str) (when (= recv 'this) :this) (when (and (seq? recv) (= 'cast (first recv))) (str (second recv))) (class-of-term S r))
+  (let [_ (untyped! S f recv nil m) r (nf S recv) c (or (some-> c str) (when (= :const (first r)) (class-of-term S r)) (when (= recv 'this) :this) (when (and (seq? recv) (= 'cast (first recv))) (str (second recv))) (class-of-term S r))
         [as ts] (member-args S f (when (string? c) c) m args)]
     (if (some #{none} (cons r as)) none (returned S (step S f :call c m ts r as) c m (count args) ts))))
 
@@ -258,7 +267,11 @@
       (and (= m "valueOf") (boxes c) d (prim-desc (first ts))) (let [a (first as)] (if (and (= :lit (first a)) (= (str c) (.getName (class (second a))))) (konst (second a)) [:box (str c) a]))
       (= :identity (:op in)) (first as)
       in (let [{:keys [op attrs zero]} in]
-           (cond (= op 'num.conv) (if (#{["i32" "i64"] ["f32" "f64"] ["u16" "i32"] ["u16" "i64"]} [(:from attrs) (:ty attrs)]) (first as) [:conv (:ty attrs) (:from attrs) (first as)])
+           (cond (= op 'num.conv) (if (or (#{["i32" "i64"] ["f32" "f64"] ["u16" "i32"] ["u16" "i64"]} [(:from attrs) (:ty attrs)])
+                                          ;; an int widened is itself (N5), so its int too
+                                          (and (= ["i64" "i32"] [(:from attrs) (:ty attrs)]) (not= :lit (ffirst as))
+                                               (or (contains? (:ints S) (first as)) (= "int" (prim-of S (first as))))))
+                                    (first as) [:conv (:ty attrs) (:from attrs) (first as)])
                  zero [:num (:op attrs) (:ty attrs) [(first as) [:lit (if (= "f64" (:ty attrs)) 0.0 0)]]]
                  (= "trap" (:overflow attrs)) (step S f :num (:op attrs) (:ty attrs) as)
                  :else [:num (:op attrs) (:ty attrs) as]))
@@ -312,7 +325,7 @@
                               (vec (for [[_ c e & h] cs] [(str c) (block S (fn [S] (let [n (vswap! (:n S) inc)] (seq-nf (bind S e [:caught (:lvl S) n]) h))))])))
                         (seq-nf S body)))]
     (if fin
-      (let [[ss t] (block S #(seq-nf % (rest fin)))] (step S f :finally (block S inner) [ss (if (= t none) none [:lit nil])]))
+      (let [[ss t] (block S #(seq-nf % (map unused (rest fin))))] (step S f :finally (block S inner) [ss (if (= t none) none [:lit nil])]))
       (inner S))))
 
 (defn- box-field
@@ -398,7 +411,8 @@
           let (let [[bs & body] as [S body] (fellows S bs body)]
                 (loop [bs (partition 2 bs) S S]
                   (if-let [[[s x] & more] (seq bs)]
-                    (let [t (nf S x) t (if (and (= :arr (first t)) (< 1 (reads s (list more body)))) (own-array S t) t)]
+                    (let [x (cond-> x (and (seq? x) ('#{if let do when loop} (first x)) (zero? (long (reads s (list more body))))) unused)
+                          t (nf S x) t (if (and (= :arr (first t)) (< 1 (reads s (list more body)))) (own-array S t) t)]
                       (cond (= t none) none
                             (:mutable (meta s)) (recur more (bind S s [:mut (step S f :mut t)]))
                             :else (recur more (cond-> (bind S s t) (= 'int (:tag (meta s))) (update :ints (fnil conj #{}) t)))))
@@ -429,7 +443,7 @@
           double (nf S (first as))
           long (let [t (nf S (first as)) p (prim-of S t)]
                  (cond (= t none) none (#{"double" "float"} p) [:conv "i64" p t] (or p (contains? (:ints S) t)) t :else [:long t]))
-          unchecked-int (let [t (nf S (first as))] (cond (contains? (:ints S) t) t (= :lit (first t)) [:int (second t)] :else [:conv "i32" "i64" t]))
+          unchecked-int (let [t (nf S (first as))] (cond (= :lit (first t)) [:int (second t)] (or (contains? (:ints S) t) (= "int" (prim-of S t))) t :else [:conv "i32" "i64" t]))
           unchecked-float [:conv "f32" "f64" (nf S (first as))]
           unchecked-char [:lit (char (first as))]
           label (let [[l sw d] as] (step S f :label (blk (assoc S :lbl l) sw) (blk S d)))

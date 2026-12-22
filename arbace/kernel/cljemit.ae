@@ -376,6 +376,7 @@
                                    scf.if (doseq [x rs] (blk-ops x r loop))
                                    scf.loop (let [args (:args (first rs))]
                                               (doseq [[x y] (map vector in args)] (tie x y))
+                                              (doseq [[y p] (map vector args (:clojure.prims a)) :when p] (put y p))
                                               (blk-ops (first rs) r args))
                                    scf.continue (doseq [[x y] (map vector in loop)] (tie x y))
                                    scf.yield (doseq [v in] (tie v yield))
@@ -544,7 +545,9 @@
     (loop [i (dec (count items)) body ret]
       (if (neg? i)
         body
-        (let [{:keys [v form ty bound sym]} (items i) sym (when bound (or sym (tag (vsym v) ty)))]
+        (let [{:keys [v form ty bound sym]} (items i)
+              ;; a cast's local of the class it is cast to: what is called on it, or given it, casts it no more (CLJE-18)
+              sym (when bound (or sym (if (and (seq? form) (= 'cast (first form))) (with-meta (vsym v) {:tag (second form)}) (tag (vsym v) ty))))]
           (recur (dec i)
                  (if bound
                    (if (and (seq? body) (= 'let (first body)) (::let (meta body)))
@@ -1211,10 +1214,10 @@
                    :else
                    (push ctx st o (cast-to ctx x (class-named c)) "L" true {:cls c})))
       obj.is (let [{[x] :xs eff :eff} (take-ops ctx st in) c (class-named (:class a))]
-               (push ctx st o (if (runtime-class? ctx c)
-                                (list '.isInstance (@#'e/constant ctx c) (:form x))
-                                (list 'instance? (e/type-sym c) (:form x)))
-                     "Z" eff))
+               ;; a class found by its name may not be there yet: in its place among the effects
+               (if (runtime-class? ctx c)
+                 (push ctx st o (list '.isInstance (@#'e/constant ctx c) (:form x)) "Z" true)
+                 (push ctx st o (list 'instance? (e/type-sym c) (:form x)) "Z" eff)))
       obj.get (let [[cn nm] (split-member (:member a))]
                 (if (:static a)
                   (push ctx st o (symbol (str (e/type-sym (class-named cn))) nm) t true)
@@ -1294,7 +1297,7 @@
         ctx (assoc ctx :cls (or (:cls c) (@#'e/pool ctx lname))
                    ;; a def alone at the top of its form: one or two sets of one var, the form's value the last's
                    :top (let [sets (filterv #(= 'unit.global-set (:op %)) (:ops region)) l (peek sets)]
-                          (and l (= (:r l) (yields region)) (= 1 (count (distinct (map #(:name (:a %)) sets))))
+                          (and l (not (:clojure.within (:a l))) (= (:r l) (yields region)) (= 1 (count (distinct (map #(:name (:a %)) sets))))
                                (or (= 2 (count (:in l))) (= 1 (count sets)) (not (:meta-only (:a (first sets))))))))]
     (let [code (@#'e/deep (region-form ctx region))
 ]
