@@ -885,11 +885,49 @@ around it.\n"
         b (.block l (lit cx :fs fs :yield -1) bl false)]
     (addr (lit jfn :args (.-args b) :size (.-n fs) :body b))))
 
+;; the thread's Java calls (CR9b-44 (b), doc/core/SPEC.md §24.14 and §24.20): a Java call of the twin is a Go call, and Go's
+;; stack overflow is fatal, so the twin counts its Java calls on each thread and throws StackOverflowError past interp's
+;; Rt/MAX_DEPTH (arbace/lang/Compiler.ae, Thr.acquire and Frame's constructor), as interp does
+(go/const ^{:tag int32} maxJavaDepth 10000)
+
+(go/var ^{:doc "javaDepthCap is the depth past which a Java call throws: maxJavaDepth; 100 under the control java-depth
+(ARBACE_CORE_CONTROL, read once at the start), which shows the twin's own counter answering before the evaluator's and interp's
+counters on the path between two Java calls (§24.20).\n"} javaDepthCap (depthCap))
+
+(go/func depthCap ^int32 []
+  (when (== (os/Getenv "ARBACE_CORE_CONTROL") "java-depth")
+    (return 100))
+  maxJavaDepth)
+
+(go/type jthread "jthread is the twin's state of a thread (javaThreads' value): its Java calls running (jfn.invoke's), the
+outermost one 1.\n"
+  (struct ^int32 depth))
+
+(go/var ^{:doc "javaThreads holds each thread's jthread (a ThreadLocal: a field of jrt's Thread, read by the thread itself
+only).\n"} javaThreads (jrt/ThreadLocal_New))
+
+(go/func javaThread "javaThread is the current thread's jthread, made at its first Java call.\n" ^{:tag (* jthread)} []
+  (when [(values t ok) (assert (* jthread) (.Get__O javaThreads))] ok
+    (return t))
+  (let [t (addr (lit jthread))]
+    (.Set_O__V javaThreads t)
+    t))
+
+(go/method leave "leave ends a Java call of the thread (deferred by jfn.invoke: a return, a throw, a refusal).\n"
+  [^{:tag (* jthread)} t]
+  (dec! (.-depth t)))
+
 (go/method invoke "invoke runs the function in a frame inside parent, its arguments vs: its core.return's value, nil when it
-ends.\n"
+ends. It is a Java call of the thread (jthread): one deeper than javaDepthCap raises StackOverflowError before its frame is made,
+as interp's Frame does (a call at depth d+1 > Rt/MAX_DEPTH), and its depth is given back on every exit.\n"
   ^any [^{:tag (* jfn)} k ^{:tag (* frame)} parent ^{:tag (slice any)} vs]
   (when (!= (len vs) (len (.-args k)))
     (raise (refused (fmt/Sprintf "a Java region of %d arguments called with %d" (len (.-args k)) (len vs)))))
+  (let [th (javaThread)]
+    (when (>= (.-depth th) javaDepthCap)
+      (raise (jrt/StackOverflowError_New)))
+    (inc! (.-depth th))
+    (defer (.leave th)))
   (let [f (newFrame parent (.-size k))]
     (range [i s (.-args k)]
       (aset (.-s f) s (aget vs i)))
@@ -920,13 +958,15 @@ with). Its fixed arities up to 3 skip the seq.\n"
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the load (corejrt.ae's load-java-unit) and the entry arbace.kernel.corejrt-go/load-java-unit
 
-(go/type JavaUnit "JavaUnit is a loaded unit.java: its nest's name, its :methods (the reader's), its regions' functions in order.\n"
-  (struct ^string Name ^any Methods ^{:tag (slice (* jfn))} Fns))
+(go/type JavaUnit "JavaUnit is a loaded unit.java: its nest's name, its :methods, :classes and :lambdas (the reader's; the
+last two, nil when absent, are the declarations arbace.kernel.javaklass makes its classes of), its regions' functions in order.\n"
+  (struct ^string Name ^any Methods ^any Classes ^any Lambdas ^{:tag (slice (* jfn))} Fns))
 
 (go/func LoadJava
   "LoadJava reads unit text s (one unit.java, arbace.kernel.java's) and loads it in world w (arbace.kernel.java's world, a map
 of IFns): each region a Java function of its method. The controls of ARBACE_CORE_CONTROL: live-frame (a closure over the live
-frame, CR9-39), keep-values (no dead value cleared, CR9b-27). A unit the evaluator does not take is refused: the error.\n"
+frame, CR9-39), keep-values (no dead value cleared, CR9b-27); java-depth (javaDepthCap 100, CR9b-44) is read once at the
+start. A unit the evaluator does not take is refused: the error.\n"
   [^string s ^any w] :results [^{:tag (* JavaUnit)} u ^error err]
   (defer ((fn []
             (when [p (recover)] (!= p nil)
@@ -951,7 +991,8 @@ frame, CR9-39), keep-values (no dead value cleared, CR9b-27). A unit the evaluat
       (let [ctl (os/Getenv "ARBACE_CORE_CONTROL")
             l (addr (lit loader :globals (make (map string (* lang/Var))) :dynamic (make (map string bool))
                          :java true :world w :live (== ctl "live-frame") :keep (== ctl "keep-values")))]
-        (set! u (addr (lit JavaUnit :Name (attrStr (.-attrs uo) "name") :Methods (attr (.-attrs uo) "methods"))))
+        (set! u (addr (lit JavaUnit :Name (attrStr (.-attrs uo) "name") :Methods (attr (.-attrs uo) "methods")
+                           :Classes (attr (.-attrs uo) "classes") :Lambdas (attr (.-attrs uo) "lambdas"))))
         (range [_ rg (.-regions uo)]
           (set! (.-Fns u) (append (.-Fns u) (.javaFn l nil (regionBlock rg)))))
         (return u nil)))))
@@ -970,7 +1011,7 @@ frame, CR9-39), keep-values (no dead value cleared, CR9b-27). A unit the evaluat
 (go/type loadJavaFn "loadJavaFn is load-java-unit's body: (load-java-unit ROOT TEXT WORLD).\n" (struct ^uint64 hdr))
 
 (go/method Invoke_O_O_O_O__O
-  "Invoke_O_O_O_O__O loads unit text t in world w: {:name C :methods [[CLASS KEY] ...] :fns [FN ...]}, as
+  "Invoke_O_O_O_O__O loads unit text t in world w: {:name C :methods [[CLASS KEY] ...] :classes :lambdas :fns [FN ...]}, as
 arbace.kernel.corejrt/load-java-unit gives it, each FN the region of the method of its index, (FN OBJECTS) its value; a unit
 refused raises the ex-info. root (the checkout, for corejrt.ae's table check) is not read: the unit reaching the twin was
 judged by the kernel (arbace.kernel.java's load-entries!, judge-unit).\n"
@@ -984,4 +1025,6 @@ judged by the kernel (arbace.kernel.java's load-entries!, judge-unit).\n"
       (conv any (lang/RT_Map_O1__IPersistentMap
               (jrt/RefArrayOf jrt/Object_class (kw "name") (.Ref (jrt/Str (.-Name u)))
                               (kw "methods") (cljOf (.-Methods u))
+                              (kw "classes") (cljOf (.-Classes u))
+                              (kw "lambdas") (cljOf (.-Lambdas u))
                               (kw "fns") (lang/RT_Vector_O1__IPersistentVector fs)))))))

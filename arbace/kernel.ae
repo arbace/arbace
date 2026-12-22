@@ -38,7 +38,15 @@
 (defn op-pairs "An operation's keys after the operands with their values: [[K V] ...], as written." [op]
   (mapv vec (partition 2 (drop 4 op))))
 
-(defn op-opts "An operation's keys after the operands as a map." [op] (into {} (op-pairs op)))
+(def ^:dynamic *op-opts*
+  "nil, or an IdentityHashMap of one thread's: the operations' op-opts already made (a pass over a unit that asks each operation
+  many times binds it: arbace.kernel.native's emission, CR12-P75). The operations are immutable; the map is dropped with the pass."
+  nil)
+
+(defn op-opts "An operation's keys after the operands as a map." [op]
+  (if-let [^java.util.IdentityHashMap m *op-opts*]
+    (or (.get m op) (let [o (into {} (op-pairs op))] (.put m op o) o))
+    (into {} (op-pairs op))))
 
 (defn op-name [op] (nth op 2 nil))
 
@@ -96,10 +104,15 @@
         (walk (str "form " i " (" (op-name x) ")") x)))
     (persistent! out)))
 
+(declare id-items-of)
+
 (defn id-items
   "Every operation and block of FORMS with its path, in creation order (SPEC.md §6: an operation, then each of its regions'
   blocks followed by the block's operations): [[PATH NODE] ...], NODE an operation or a block, PATH a string naming where it is."
   [forms]
+  (into [] (mapcat (fn [[i x]] (id-items-of i x))) (filter (fn [[_ x]] (op? x)) (map-indexed vector forms))))
+
+(defn- id-items-of "id-items of the operation x, its unit's form i." [i x]
   (let [out (transient [])]
     (letfn [(walk [path op]
               (conj! out [path op])
@@ -110,8 +123,7 @@
                 (conj! out [bp b])
                 (doseq [[oi o] (map-indexed vector (block-ops b)) :when (op? o)]
                   (walk (str bp ", op " oi " (" (op-name o) ")") o))))]
-      (doseq [[i x] (map-indexed vector forms) :when (op? x)]
-        (walk (str "form " i " (" (op-name x) ")") x)))
+      (walk (str "form " i " (" (op-name x) ")") x))
     (persistent! out)))
 
 (defn node-opts "An operation's or a block's keys as a map." [x] (if (op? x) (op-opts x) (block-opts x)))
@@ -201,13 +213,64 @@
     (.toString sb)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; work side by side (CR12-P75, BACKEND-PILOT.md §28): a pure function over many forms on several threads
+
+(defn jobs
+  "The threads side-by-side takes at most: ARBACE_KERNEL_JOBS, else the processors, at most 8."
+  ^long []
+  (if-let [j (System/getenv "ARBACE_KERNEL_JOBS")] (max 1 (Long/parseLong j)) (min 8 (.availableProcessors (Runtime/getRuntime)))))
+
+(defn in-thread
+  "f's value from a thread of its own with this one's bindings: a delay to be forced for it. Not a future, whose pool keeps the
+  program alive for a minute after its end."
+  [f]
+  (let [p (promise) t (Thread. ^Runnable (bound-fn* (fn [] (deliver p (try [(f) nil] (catch Throwable e [nil e]))))))]
+    (.setDaemon t true)
+    (.start t)
+    (delay (let [[v e] @p] (if e (throw e) v)))))
+
+(defn side-by-side
+  "(f x) for each x of xs by up to (jobs) threads, those of the greatest (size x) first: a vector in xs's order, whatever the
+  number of threads. Of the exceptions the first in xs's order is thrown. f gives a value with nothing lazy in it that reads a binding."
+  ([f xs] (side-by-side f nil xs))
+  ([f size xs]
+   (let [xs (vec xs) n (count xs) k (min (jobs) n)]
+     (if (<= k 1)
+       (mapv f xs)
+       (let [order (if size (vec (sort-by (fn [i] (- (long (size (nth xs i))))) (range n))) (vec (range n)))
+             nxt (atom -1)
+             run (fn [] (loop [out []]
+                          (let [i (long (swap! nxt inc))]
+                            (if (< i n)
+                              (let [j (nth order i)] (recur (conj out [j (try [(f (nth xs j)) nil] (catch Throwable e [nil e]))])))
+                              out))))
+             parts (mapv (fn [_] (in-thread run)) (range k))]
+         (mapv (fn [[_ [v e]]] (if e (throw e) v)) (sort-by first (into [] (mapcat deref) parts))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the reader and its checks
 
-(defn read-forms "Every form of a text, by the Clojure reader (no evaluation)." [^String s]
+(defn- read-forms1 [^String s]
   (let [r (java.io.PushbackReader. (java.io.StringReader. s))
         eof (Object.)]
     (binding [*read-eval* false]
       (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x))))))))
+
+(def ^:private read-piece "The least characters read-forms cuts a text into." 131072)
+
+(defn read-forms
+  "Every form of a text, by the Clojure reader (no evaluation). A long text is cut at lines that begin with `(` and its pieces
+  read side by side. A piece that begins between two forms and is read to its end without an error ends between two forms (a cut
+  inside a string or a list leaves it open, the reader's error), so by induction pieces all read are the text's forms; if any is
+  not, the text is read whole, its forms or its error the reader's."
+  [^String s]
+  (let [n (.length s)
+        ps (when (and (> n (* 2 (long read-piece))) (> (jobs) 1))
+             (loop [a 0 out []]
+               (let [b (long (if (< (+ a (long read-piece)) n) (.indexOf s "\n(" (int (+ a (long read-piece)))) -1))]
+                 (if (neg? b) (conj out (subs s a)) (recur (inc b) (conj out (subs s a (inc b))))))))
+        xs (when (next ps) (side-by-side (fn [p] (try (read-forms1 p) (catch Exception _ nil))) ps))]
+    (if (and xs (every? some? xs)) (into [] cat xs) (read-forms1 s))))
 
 (defn- value-name? [x] (and (symbol? x) (nil? (namespace x)) (str/starts-with? (name x) "%") (> (count (name x)) 1)))
 (defn- block-name? [x] (or (string? x) (and (symbol? x) (not (value-name? x)))))
@@ -336,16 +399,21 @@
       (for [k (keys h) :when (not (#{:next-id :source} k))] (str "the header's key " (pr-data k) " is not :next-id or :source"))
       (when (contains? h :source) (source-problems "the header's :source" (:source h))))))
 
+(defn- over-runs
+  "(f I FORM) of each of the forms, those that are not nil, in order: runs of 64 forms side by side."
+  [f forms]
+  (let [fs (vec forms) n (count fs)]
+    (into [] cat (side-by-side (fn [a] (into [] (keep (fn [i] (f i (nth fs i)))) (range a (min n (+ (long a) 64))))) (range 0 n 64)))))
+
 (defn identity-problems
   "The identity rules of SPEC.md §6 over a unit whose shape holds: operations and blocks share the unit's ids."
   [{:keys [header forms]}]
   (let [next-id (:next-id header)
-        ops (id-items forms)
-        live (reduce (fn [m [path x]] (if-let [i (:id (node-opts x))] (if (contains? m i) m (assoc m i path)) m)) {} ops)]
+        ops (into [] cat (over-runs (fn [i x] (when (op? x) (mapv (fn [[path n]] (let [o (node-opts n)] [path (:id o) (:from o)])) (id-items-of i x)))) forms))
+        live (persistent! (reduce (fn [m [path i]] (if (or (nil? i) (get m i)) m (assoc! m i path))) (transient {}) ops))]
     (vec
       (concat
-        (for [[path op] ops
-              :let [{:keys [id from]} (node-opts op)]
+        (for [[path id from] ops
               p (concat
                   (cond (nil? id) [(str path ": no id")]
                         (not= path (live id)) [(str path ": id " id " given twice (first at " (live id) ")")])
@@ -362,13 +430,14 @@
   [{:keys [header forms] :as u}]
   (let [shape (vec (concat
                      (header-problems header)
-                     (for [[i x] (map-indexed vector forms)
-                           p (cond (op? x) (op-problems (str "form " i " (" (op-name x) ")") x)
-                                   (and (seq? x) (top-heads (first x))) nil
-                                   :else [(str "form " i ": not an operation nor " (str/join ", " (sort (map str top-heads)))
-                                               ": " (pr-data x))])]
-                       p)
-                     (when-let [[v why] (not-data (cons header forms))]
+                     (mapcat identity
+                             (over-runs (fn [i x]
+                                          (cond (op? x) (op-problems (str "form " i " (" (op-name x) ")") x)
+                                                (and (seq? x) (top-heads (first x))) nil
+                                                :else [(str "form " i ": not an operation nor " (str/join ", " (sort (map str top-heads)))
+                                                            ": " (pr-data x))]))
+                                        forms))
+                     (when-let [[v why] (or (not-data header) (first (over-runs (fn [_ x] (not-data x)) forms)))]
                        [(str "not plain data: " (pr-str v) " (" why ")")])))]
     (if (seq shape) shape (identity-problems u))))
 
