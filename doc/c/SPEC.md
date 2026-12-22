@@ -2001,7 +2001,13 @@ own positions), not shared (pp.ae's file-cache). A file entered twice in a unit 
 at a directive). `arbace.c.check`'s errors of the main file and its lexical pedwarns (`arbace.repr.c.pedantic`'s notes, in the
 read's errors too) apply it; the forms' `:line`, the `__extension__` lines and the annotations' lines stay raw; the builder's
 `__builtin_LINE` applies it to a main-file call (§7.9, item 415). Not read: a header's own `#line` (a unit's errors are `FILE:LINE`, raw). C++'s read (repr/cpp) shares the
-preprocessor and its numbering. c.judge-test `line-directive-presumed` (test/c/judge/line-directive/'s rows).
+preprocessor and its numbering. In the checker's `-pedantic-errors` mode each linemarker the main file executes is also
+libcpp's pedwarn at its own line, "style of line directive is a GCC extension" (item 416, gcc's and clang's answers data/c406;
+`arbace.repr.c`'s linemarker-notes, among the lexical notes; clang says "this style of line directive is a GNU extension",
+recorded, not followed). **Recommendation, not a ruling:** the new message takes gcc's words, since the checker had none; the
+'0o' pedwarn keeps the checker's "'0o' prefixed constants are a C2Y feature" where gcc 15.2 adds "or GCC extension" (its line
+agrees), as dg-wording.edn's rule keeps the checker's wording. c.judge-test `line-directive-presumed`
+(test/c/judge/line-directive/'s rows).
 **Recommendation, not a ruling:** a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes
 `FILE:LINE:`), the form every judge of ci's reads as the main file's.
 

@@ -104,6 +104,15 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; The main file's presumed lines (item 406): `#line` and GNU's linemarkers, as gcc's diagnostics name them
 
+(defn- raw-line
+  "The raw line of an offset of the main file `bs`, a function."
+  [^bytes bs]
+  (let [starts (let [a (java.util.ArrayList.)]
+                 (.add a (long 0))
+                 (dotimes [i (alength bs)] (when (= (aget bs i) (byte 10)) (.add a (long (inc i)))))
+                 (long-array a))]
+    (fn ^long [^long off] (let [i (java.util.Arrays/binarySearch ^"[J" starts off)] (if (neg? i) (- (- i) 1) (inc i))))))
+
 (defn line-map
   "Item 406: the main file's presumed lines: [[RAW N] ...] in the file's order, from the raw line RAW of the main file `bs` on, its
   lines are N, N+1, ... (`presumed`); nil when the main file executes no directive that numbers them. Item 414: one source, the
@@ -113,12 +122,18 @@
   A directive of an inactive group is none."
   [layer ^bytes bs]
   (when-let [es (seq (filter #(and (:presumed %) (< (long (:next %)) (alength bs))) layer))]
-    (let [starts (let [a (java.util.ArrayList.)]
-                   (.add a (long 0))
-                   (dotimes [i (alength bs)] (when (= (aget bs i) (byte 10)) (.add a (long (inc i)))))
-                   (long-array a))
-          raw (fn ^long [^long off] (let [i (java.util.Arrays/binarySearch ^"[J" starts off)] (if (neg? i) (- (- i) 1) (inc i))))]
+    (let [raw (raw-line bs)]
       (vec (for [e (sort-by :next es)] [(raw (long (:next e))) (long (:presumed e))])))))
+
+(defn- linemarker-notes
+  "Item 416 (gcc's and clang's answers data/c406: linemarker.c and pp-linemarker-line.c at line 3 under -pedantic-errors): libcpp's
+  pedwarn on each GNU linemarker the main file executed (_cpp_handle_directive: a directive name that is a number, not in a skipped
+  group), at the directive's line, in gcc's words (clang's \"this style of line directive is a GNU extension\" recorded, not
+  followed): the checker's lexical notes [RAW-LINE MSG], errors in its -pedantic-errors mode."
+  [layer ^bytes bs]
+  (when-let [es (seq (filter #(and (some? (:off %)) (re-find #"^\.?[0-9]" (str (:directive %)))) layer))]
+    (let [raw (raw-line bs)]
+      (for [e es] [(raw (long (:off e))) "style of line directive is a GCC extension"]))))
 
 (defn presumed
   "Item 406: the presumed line of the main file's raw line `ln` under a `line-map` (nil: `ln` itself)."
@@ -153,7 +168,8 @@
       {:error (vec (concat (:errors r)
                            (when (= :errors (:pedantic fc))
                              (map (let [lm (line-map (:layer r) bytes)] (fn [[l m]] (str (presumed lm l) ": " m)))
-                                  (pedantic/notes name bytes (keyword (:std fc)) (:no-c2y-compat fc) (:no-c23-compat fc))))))}
+                                  (concat (pedantic/notes name bytes (keyword (:std fc)) (:no-c2y-compat fc) (:no-c23-compat fc))
+                                          (linemarker-notes (:layer r) bytes))))))}
       :else
       (let [soft (when parse/*recover* (java.util.ArrayList.))
             c (binding [convert/*soft-errors* soft] (convert/convert r name bytes (keyword (:std fc))
@@ -171,6 +187,8 @@
             c (if-let [lm (when-not (or (:refused c) (:error c)) (line-map (:layer r) bytes))] (assoc c :line-map lm) c)
             c (if (and (= :errors (:pedantic fc)) (not (:refused c)))
                 (assoc c :notes (concat (pedantic/notes name bytes (keyword (:std fc)) (:no-c2y-compat fc) (:no-c23-compat fc))
+                                        ;; item 416: the executed linemarkers' pedwarn
+                                        (linemarker-notes (:layer r) bytes)
                                         ;; CS150: gcc takes the first `__extension__` of `[[...]]` as its own and the second as an
                                         ;; attribute's name, ignored (the preprocessor drops both): [line msg :always], on lines
                                         ;; with `__extension__` too

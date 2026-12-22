@@ -15,8 +15,10 @@ gcc is the reference (decision 86); clang's column is recorded, never followed.
 - line-file.c: the oracles split. gcc numbers 200 the line after the directive's end, past the block comment that spans a
   new-line inside it; clang numbers 200 the line after the `#line`'s own first line, so the assertion after the comment is 201
   for it. ci follows gcc.
-- Under -pedantic-errors gcc and clang also refuse linemarker.c's line 3 ("style of line directive is a GCC extension"), which
-  ci does not diagnose (no row: a finding of its own).
+- Under -pedantic-errors gcc and clang also refuse linemarker.c's line 3 ("style of line directive is a GCC extension"; clang's
+  "this style of line directive is a GNU extension"), and pp-linemarker-line.c's: item 416's rows, ci's checker in gcc's words
+  since then (its -pedantic-errors mode), and the two `#line` programs under -pedantic-errors, which gcc and clang accept. The
+  test takes ci's lines in their order (the checker gives its lexical notes after its other errors).
 - pp-line-inactive.c, pp-linemarker-line.c, pp-line-macro.c (item 414): data/c406's chk/ files, byte for byte; gcc and clang
   accept each at -std=c23 (`ok`: ci's checker reports no error), `__LINE__` being 6, 1000 and 900. Their header comments are
   the VM's reading at c406 (ci's preprocessor then numbered an inactive group's `#line` and read no linemarker's or macro's
