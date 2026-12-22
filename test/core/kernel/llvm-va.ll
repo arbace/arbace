@@ -1,4 +1,4 @@
-; Variadic functions in the direct emission (queue 867, doc/core/SPEC.md §13.12): llvm.va_start, llvm.va_copy, llvm.va_end and
+; Variadic functions in the direct emission (queue 867, doc/core/SPEC.md §13.13): llvm.va_start, llvm.va_copy, llvm.va_end and
 ; the va_arg instruction over x86-64's va_list, and a va_list passed to libc's vprintf. The base's emission refuses the module
 ; (direct/va). The emission keeps the IR's SysV va_list as arbace.cpp.lower keeps it for ci (gp_offset 48, fp_offset 176,
 ; overflow_arg_area ci's own va_list), so va_arg reads each argument from ci's variadic slots and vprintf is given the

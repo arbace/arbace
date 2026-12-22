@@ -1,4 +1,4 @@
-; A module of another data layout (queue 867, doc/core/SPEC.md §13.12): i686's, 32-bit pointers and i64 aligned 4, written as
+; A module of another data layout (queue 867, doc/core/SPEC.md §13.13): i686's, 32-bit pointers and i64 aligned 4, written as
 ; ExecutionEngine's MCJIT/2008-06-05-APInt-OverAShr is. It observes nothing the two layouts lay out otherwise (no pointer in
 ; memory, no ptrtoint, no aggregate laid out otherwise: arbace.cpp.lower's layout-neutral?), so the direct emission takes it as
 ; the lowering does for ci; the base's refuses it (direct/datalayout). Its counterpart llvm-dl32-ptr.ll, which stores a pointer,

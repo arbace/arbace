@@ -513,7 +513,13 @@
                     :else ["" s])]
     [p (unraw q)]))
 
-(defn- char-form [^long v] (if (and (>= v 0) (< v 0xD800)) (char v) v))
+(defn- char-form [v] (if (and (integer? v) (<= 0 (long v)) (< (long v) 0xD800)) (char (long v)) v))
+
+(defn- int-bits
+  "The int whose 32 bits `v` has: a value from 0x80000000 is negative. INT_MIN keeps its type in a lit: -2147483648 is C's
+  unary minus of a long (SPEC §8.1), a character constant an int."
+  [^long v]
+  (cond (= v 0x80000000) (list 'lit 'int -2147483648) (> v 0x80000000) (- v 0x100000000) :else v))
 
 (defn- bad-u8-char
   "CS291 (a): gcc's diagnostic for a u8 character constant (C23 6.4.4.5) that libcpp's lexer and cpp_interpret_charconst
@@ -544,14 +550,14 @@
               ;; n_tty's `c == '\\377'` is 255 there, gcc's cpp_interpret_charconst with unsigned_char)
               (let [b (long (first bytes))] (if (or (< b 0x80) (and *cx* (:unsigned-char *cx*))) (if (< b 0x80) (char b) b) (- b 256)))
               (let [v (reduce (fn [acc b] (bit-and (bit-or (bit-shift-left (long acc) 8) (long b)) 0xffffffff)) 0 bytes)]
-                (if (>= v 0x80000000) (- v 0x100000000) v))))
+                (int-bits v))))
       ("L" "u" "U" "u8")
       (let [us (escape-units body true)
             _ (when (empty? us) (refuse :literal "empty character constant"))
             v (let [x (last us)] (if (vector? x) (second x) x))
             v (long v)]
         (case pfx
-          "L" (char-form v)
+          "L" (char-form (int-bits v)) ; wchar_t is the target's int (after-tag 224)
           "u8" (list 'lit 'unsigned-char (if (< v 0x80) (char v) v))
           "u" (list 'lit 'unsigned-short (char-form v))
           "U" (list 'lit 'unsigned (char-form v))))))))
@@ -663,16 +669,12 @@
   (when-let [^java.util.TreeMap t (some-> ^HashMap (cx :fn-macros) (.get nm))]
     (when-let [e (.lowerEntry t (Long/valueOf po))] (true? (.getValue e)))))
 
-(def ^:private c23-constants {"nullptr" nil "true" true "false" false})
-
 (defn- recovered [n f]
   (let [t (group-of n) form (f)]
     (cond
       (nil? t) form
       ;; cc's Builtin's own macros the printer writes as gcc's builtins (va-arg, offsetof, ...)
       (re-find #"^__builtin_(va_arg|offsetof|types_compatible_p)\b" t) form
-      ;; C23's constants, which cc's Builtin defines as macros (§8.5)
-      (and (contains? c23-constants t) (#{:c23 :gnu23 :c2y :gnu2y} (cx :std))) (get c23-constants t)
       :else (addm form {:c/macro t}))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -880,9 +882,13 @@
         :DeclarationSpecifiersFunc (.put m (if (= (cs (g e :FunctionSpecifier)) :FunctionSpecifierNoreturn) :noreturn :inline) true)
         (:DeclarationSpecifiersAlignSpec :SpecifierQualifierListAlignSpec)
         (let [a (g e :AlignmentSpecifier)]
-          (if (= (cs a) :AlignmentSpecifierType)
-            (.put m :c/alignas-type (type-name-form (g a :TypeName)))
-            (.put m :c/alignas (value (expr (g a :ConstantExpression))))))
+          ;; queue 873: the strictest counts (6.7.6), and which it is the checker knows: the first in its key, the others in order in
+          ;; :c/alignas-more (the last replaced the others: `_Alignas(16) _Alignas(8) int x;` was aligned to 8)
+          (let [type? (= (cs a) :AlignmentSpecifierType)
+                x (if type? (type-name-form (g a :TypeName)) (value (expr (g a :ConstantExpression))))]
+            (if (or (.containsKey m :c/alignas) (.containsKey m :c/alignas-type))
+              (.put m :c/alignas-more (conj (or (.get m :c/alignas-more) []) [(if type? :type :value) x]))
+              (.put m (if type? :c/alignas-type :c/alignas) x))))
         :DeclarationSpecifiersAttr (add-attrs (attrs (g e :AttributeSpecifierList)))
         nil)))
     (let [b (base-type (vec tspecs) ds)
@@ -926,6 +932,28 @@
 
 (declare params-vector)
 
+(defn- paren-type
+  "queue 873: the type `t` a parenthesized declarator (the node `dd`) is applied to, with the GNU attributes that stood after the
+  `(`: `void (__attribute__((ms_abi)) *r)(int)`, the function type's. They are metadata on the type's form, :c/paren-attrs, a
+  vector of attribute vectors, one a pair of parentheses, the outermost first (`int (A (B x))`)."
+  [t dd]
+  (if-let [a (attrs (g dd :ParenAttributes))]
+    (addm t {:c/paren-attrs (conj (or (:c/paren-attrs (meta t)) []) a)})
+    t))
+
+(defn- add-lead-attrs
+  "queue 873: a declaration's metadata `m` with the attributes `as` after its leading ones: in :c/decl-attrs before those that
+  stood after the specifiers, its end (:c/type-attrs; print.ae's lead-attrs). After them, `int A a, B b;` printed b with A twice."
+  [m as]
+  (let [da (vec (:c/decl-attrs m)) n (max 0 (- (count da) (count (:c/type-attrs m))))]
+    (assoc m :c/decl-attrs (-> (subvec da 0 n) (into as) (into (subvec da n))))))
+
+(defn- name-fn-attrs
+  "queue 873: a declared or defined function's name's metadata `m` with the parentheses' attributes of its type `t`, whose form
+  c/declare and c/defn take apart."
+  [m t]
+  (if-let [a (:c/paren-attrs (meta t))] (assoc m :c/paren-attrs a) m))
+
 (defn- array-type [t dd size-field]
   (let [[qs as] (type-quals (g dd :TypeQualifiers))
         size (when-let [e (g dd size-field)] (expr e))
@@ -935,7 +963,7 @@
         a (cond star (list 'array '* t)
                 size (L 'array size t)
                 :else (list 'array t))]
-    (addm a (cond-> {} (seq qs) (assoc :c/quals qs) st (assoc :c/static true)
+    (addm a (cond-> {} (seq qs) (assoc :c/quals qs) (seq as) (assoc :c/index-attrs as) st (assoc :c/static true)
                     (g dd :AttributeSpecifierList) (assoc :c/attrs (attrs (g dd :AttributeSpecifierList)))))))
 
 (defn- fn-type [params t dd]
@@ -958,7 +986,7 @@
     (case (cs dd)
       :DirectDeclaratorIdent [(g dd :Token) t (attrs (g dd :AttributeSpecifierList))]
       :DirectDeclaratorDecl (let [d2 (g dd :Declarator)]
-                              (recur (pointer-type t (g d2 :Pointer)) (g d2 :DirectDeclarator) out-attrs))
+                              (recur (pointer-type (paren-type t dd) (g d2 :Pointer)) (g d2 :DirectDeclarator) out-attrs))
       (:DirectDeclaratorArr :DirectDeclaratorStaticArr :DirectDeclaratorArrStatic :DirectDeclaratorStar)
       (recur (array-type t dd :AssignmentExpression) (g dd :DirectDeclarator) out-attrs)
       :DirectDeclaratorFuncParam (recur (fn-type (params-vector (g dd :ParameterTypeList)) t dd) (g dd :DirectDeclarator) out-attrs)
@@ -978,7 +1006,7 @@
         (case (cs dad)
           :DirectAbstractDeclaratorDecl (let [a2 (g dad :AbstractDeclarator)]
                                           (if a2
-                                            (recur (pointer-type t (g a2 :Pointer)) (g a2 :DirectAbstractDeclarator))
+                                            (recur (pointer-type (paren-type t dad) (g a2 :Pointer)) (g a2 :DirectAbstractDeclarator))
                                             t))
           (:DirectAbstractDeclaratorArr :DirectAbstractDeclaratorStaticArr :DirectAbstractDeclaratorArrStar)
           (recur (array-type t dad :AssignmentExpression) (g dad :DirectAbstractDeclarator))
@@ -1003,12 +1031,16 @@
 (defn params-vector
   "A ParameterTypeList as a parameter vector (§5.3)."
   [ptl]
-  (if (nil? ptl)
-    []
+  (cond
+    (nil? ptl) []
+    (= (cs ptl) :ParameterTypeListLone) (with-meta [] {:c/lone-attrs (attrs (g ptl :LoneAttributes))}) ; queue 873: `f(__attribute__((x)))`
+    :else
     (let [ps (mapv (fn [pl]
                      (let [pd (g pl :ParameterDeclaration)
                            {type :type sm :meta implicit-int :implicit-int} (specifiers (g pd :DeclarationSpecifiers))
-                           sm (cond-> sm implicit-int (assoc :c/implicit-int true))]
+                           ;; queue 873: the first parameter's of a function without a name (parse.ae's :FirstAttributes)
+                           fas (when (identical? pl (g ptl :ParameterList)) (attrs (g ptl :FirstAttributes)))
+                           sm (cond-> sm implicit-int (assoc :c/implicit-int true) (seq fas) (update :c/decl-attrs #(into (vec fas) %)))]
                        (case (cs pd)
                          :ParameterDeclarationDecl
                          (let [[nt t as] (declarator type (g pd :Declarator))
@@ -1041,17 +1073,24 @@
                      base (if group 'c/base type)
                      forms (mapv (fn [sdl]
                                    (let [sdr (g sdl :StructDeclarator)
+                                         ;; queue 873: a declarator's own attributes among several
+                                         own (attrs (g sdr :MemberAttributes))
+                                         mattrs (fn [nm d]
+                                                  (cond-> nm
+                                                    own (addm {:c/after-attrs own})
+                                                    (and own (trailing-pos d)) (addm {:c/after-at (trailing-pos d)})))
                                          bits (when (= (cs sdr) :StructDeclaratorBitField) (expr (g sdr :ConstantExpression)))]
                                      (if-let [d (g sdr :Declarator)]
                                        (let [[nt t as] (declarator base d)
                                              m (cond-> sm as (assoc :c/attrs as))
-                                             nm (at d (name-with nt t m))]
+                                             nm (mattrs (at d (name-with nt t m)) d)]
                                          (if (some? bits)
                                            (if (instance? Lit bits)
                                              (addm nm {:c/bits (value bits) :c/bits-meta (.-m ^Lit bits)})
                                              (addm nm {:c/bits bits}))
                                            nm))
-                                       (at sdr (L 'c/bits base bits)))))
+                                       ;; queue 873: a nameless bit-field's specifiers' attributes on its form
+                                       (mattrs (addm (at sdr (L 'c/bits base bits)) (select-keys sm [:c/decl-attrs :c/type-attrs])) nil))))
                                  decls)
                      forms (if (and (seq after) (seq forms))
                              (conj (pop forms) (addm (peek forms)
@@ -1164,9 +1203,14 @@
           call (g c :CastExpression)]
       (when (and (= (cs call) :PostfixExpressionCall)
                  (= "__builtin_va_arg_impl" (tsrc (g (g call :PostfixExpression) :Token))))
-        (let [t (type-name-form (g c :TypeName))]
-          (when (and (seq? t) (= (first t) '*))
-            (L 'va-arg (expr (g (g call :ArgumentExpressionList) :AssignmentExpression)) (second t))))))))
+        (let [tn (g c :TypeName) t (type-name-form tn)
+              ;; the parser left the `*` beside a type that ends in a function's or an array's suffix (queue 874); else it is the
+              ;; form's, with the attributes of the type name's specifiers (`int __attribute__((x))`, queue 873)
+              t (if (g tn :VaArgStar) t
+                  (when (and (seq? t) (= (first t) '*))
+                    (if-let [sm (:c/spec (meta t))] (addm (second t) {:c/spec sm}) (second t))))]
+          (when t
+            (L 'va-arg (expr (g (g call :ArgumentExpressionList) :AssignmentExpression)) t)))))))
 
 (defn- offsetof-pattern
   "cc's Builtin's __builtin_offsetof(type, member), ((__SIZE_TYPE__)&(((type*)0)->member)): (offsetof T path...)."
@@ -1292,6 +1336,10 @@
                 (case c
                   :PrimaryExpressionIdent (ident-tok (g n :Token))
                   :PrimaryExpressionInt (int-literal (tsrc (g n :Token)))
+                  ;; C23's constants (§8.5)
+                  :PrimaryExpressionTrue true
+                  :PrimaryExpressionFalse false
+                  :PrimaryExpressionNullptr nil
                   :PrimaryExpressionFloat (float-literal (tsrc (g n :Token)))
                   (:PrimaryExpressionChar :PrimaryExpressionLChar) (char-literal (tsrc (g n :Token)))
                   (:PrimaryExpressionString :PrimaryExpressionLString)
@@ -1458,7 +1506,7 @@
       ;; builtins/memops-asm.c and strstr-asm.c: the print's object called memcpy, the class :objects)
       (fn-type? t)
       (let [[_ ps r] t
-            m (if asm (assoc m :c/asm-label asm) m)]
+            m (name-fn-attrs (if asm (assoc m :c/asm-label asm) m) t)]
         (L 'c/declare (if (seq? nm) (addm nm m) (with-meta nm m)) (addm ps {:tag r})))
       (typedef-fn? t)
       (L 'c/declare (let [x (name-with nt t m)] (if asm (addm x {:c/asm-label asm}) x)))
@@ -1620,7 +1668,10 @@
                                ;; GNU's attributes before a declarator after a comma appertain to it alone: the declaration of
                                ;; it alone (its form, printed alone) has them as its leading attributes, after the shared ones
                                ;; (CS83's class: :c/list-attrs, printed at the head, read again as such, differed)
-                               m (if-let [a (attrs (g idl :AttributeSpecifierList))] (update m :c/decl-attrs (fnil into []) a) m)
+                               m (if-let [a (attrs (g idl :AttributeSpecifierList))]
+                                   ;; queue 873: in a group (one printed declaration), :c/list-attrs, before its own declarator
+                                   (if shared (assoc m :c/list-attrs a) (add-lead-attrs m a))
+                                   m)
                                init (if (= (cs id) :InitDeclaratorInit) (initializer (g id :Initializer)) ::none)
                                f (decl-form spec nt t m init (when-let [a (g id :Asm)] (tokens-text (node-tokens a))))]
                            ;; c-tails: under the dg check's recovering read (*soft-errors*), an initializer that holds no line of
@@ -1783,7 +1834,8 @@
                            (doseq [f (if (and t (= 1 (count fs))) [(addm (first fs) {:c/macro-stmt t})] fs)]
                              (.add out [:decl (at d f)])))
           :BlockItemStmt (doseq [s (stmt-items (g bi :Statement))] (.add out [(if (and (seq? s) (= (first s) 'c/attr-decl)) :stmt :stmt) s]))
-          :BlockItemLabel (.add out [:decl (Lv (cons 'c/local-labels (map #(keyword (tsrc (g % :Token2))) (chain (g (g bi :LabelDeclaration) :IdentifierList) :IdentifierList))))])
+          ;; item 389: the declaration's line (the checker's "duplicate label declaration" and "used but not defined" are there)
+          :BlockItemLabel (.add out [:decl (at bi (Lv (cons 'c/local-labels (map #(keyword (tsrc (g % :Token2))) (chain (g (g bi :LabelDeclaration) :IdentifierList) :IdentifierList)))))])
           :BlockItemFuncDef (.add out [:decl (function-definition (g bi :DeclarationSpecifiers) (g bi :Declarator) nil (g bi :CompoundStatement) nil bi)])))
       (when-let [[from t j] @pending]
         (when (= i j) (mark! from t) (reset! pending nil))))
@@ -1901,6 +1953,7 @@
                                  :LabeledStatementRange (L 'case (expr (g ls :ConstantExpression)) (expr (g ls :ConstantExpression2)))
                                  :LabeledStatementDefault (list 'default)))
                     lbl (with-attrs lbl :c/attrs (g st :AttributeSpecifierList))
+                    lbl (with-attrs lbl :c/attrs (g ls :LabelAttributes)) ; queue 873: GNU's after the colon, the label's
                     inner (g ls :Statement)
                     lbl (if (and inner (= (cs inner) :StatementExpr)) ; GNU attributes after the label before `}` (CS144)
                           (with-attrs lbl :c/attrs (g (g inner :ExpressionStatement) :LabelAttributeSpecifierList))
@@ -1917,7 +1970,7 @@
           :StatementCompound [(at st (Lv (cons 'do (compound-items (g st :CompoundStatement)))))]
           :StatementExpr
           (let [es (g st :ExpressionStatement)
-                as (concat (attrs (g st :AttributeSpecifierList)) (attrs (g es :AttributeSpecifierList))
+                as (concat (attrs (g st :AttributeSpecifierList)) (attrs (g es :AttributeSpecifierList)) (attrs (g es :StatementAttributes))
                            (when-let [ds (g es :declarationSpecifiers)] (get-in (specifiers ds) [:meta :c/decl-attrs])))]
             (cond
               (g es :ExpressionList) (let [it (at st (expr-stmt (g es :ExpressionList)))] ; CS140: the attributes the statement stood with
@@ -2006,14 +2059,15 @@
                                         :let [f (value f)]
                                         :when (and (seq? f) (#{'c/var 'c/declare} (first f)))]
                                     (let [x (second f)
-                                          x (if (= (first f) 'c/declare) (with-meta x (assoc (meta x) :tag (list 'fn (nth f 2) (:tag (meta (nth f 2)))))) x)]
+                                          x (if (= (first f) 'c/declare) (with-meta x (assoc (dissoc (meta x) :c/paren-attrs) :tag (cond-> (list 'fn (nth f 2) (:tag (meta (nth f 2))))
+                                                                                                                                (:c/paren-attrs (meta x)) (with-meta {:c/paren-attrs (:c/paren-attrs (meta x))})))) x)]
                                       [(name x) x])))]
                (with-meta (mapv (fn [p] (or (when-let [x (get decls (name p))] (vary-meta x dissoc :c/grouped))
                                             (with-meta p {:tag 'int :c/implicit-int true})))
                                 ps)
                  {:c/kr true}))
              ps)
-        m (cond-> sm as (assoc :c/attrs as) def-attrs (assoc :c/def-attrs def-attrs)
+        m (cond-> (name-fn-attrs sm t) as (assoc :c/attrs as) def-attrs (assoc :c/def-attrs def-attrs)
             ;; CS160, CS172 (a): a definition's diagnostics are at the declarator's line, not the definition's first (`void` on a line of its own)
             (and (instance? PTok nt) (has-main? node)) (assoc :line (line-of (.-po ^PTok nt))))
         nm (ident-tok nt)
@@ -2026,12 +2080,18 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; The main file's directives (§9.2)
 
+(defn- main-tokens
+  "The main file's preprocessing tokens, without phase 1's trigraphs: its raw strings (after-tag 267: a `#` at a line's start in one
+  is no directive, and a #define's body holds one whole)."
+  []
+  (first (lex/tokens (lex/new-file "m" (cx :main-bytes)) (if (cx :raw-strings) lex/F-RAW false))))
+
 (defn- directive-lines
   "The main file's directive lines, active or not: [{:off :end :tokens}], each line's tokens (the port's
   lexer, comments in the separators) from its # to its new-line."
   []
   (let [^CFile f (cx :main-file)
-        [ts _] (lex/tokens (lex/new-file "m" (cx :main-bytes)))
+        ts (main-tokens)
         out (ArrayList.)]
     (loop [ts (seq ts) start true cur nil]
       (if-not ts
@@ -2153,6 +2213,29 @@
         (if (> (aget los m) off) (recur a m) (recur (inc m) b)))
       a)))
 
+(defn- pragma-operator-text
+  "A `_Pragma` layer entry's pragma (the preprocessor's :text is the #pragma line it destringized into, `#pragma` joined to the
+  rest): the text after `#pragma`, single spaces as a #pragma line's form has them."
+  ^String [e]
+  (str/trim (subs ^String (:text e) (min 7 (count (:text e))))))
+
+(defn- pragma-operators
+  "After-tag 227: the main file's executed `_Pragma` operators written in it (the layer's \"_Pragma\" entries whose offset, their
+  `(`'s, follows the word `_Pragma` in the main file's bytes; one a macro's expansion made is placed at the invocation, not here),
+  as directives to place (§9.2: `^:c/operator (c/pragma TEXT)`): [{:off :pragma-op}]."
+  [layer]
+  (let [^bytes src (cx :main-bytes)
+        main (cx :main-name)]
+    (for [e layer
+          :when (and src (= "_Pragma" (:directive e)) (= main (:file e)) (:off e))
+          :let [off (long (:off e))]
+          :when (and (< off (alength src)) (== 40 (aget src off))
+                     (let [b (fn [^long k] (char (bit-and 0xff (long (aget src k)))))
+                           k (loop [k (dec off)] (if (and (>= k 0) (Character/isWhitespace (char (b k)))) (recur (dec k)) k))]
+                       (and (>= k 6) (= "_Pragma" (String. src (int (- k 6)) 7 "ISO-8859-1"))
+                            (or (< k 7) (not (let [c (char (b (- k 7)))] (or (Character/isLetterOrDigit c) (= c \_))))))))]
+      {:off off :pragma-op (pragma-operator-text e)})))
+
 (defn- place-directives!
   "Places the main file's active directives (those the preprocessor executed: the layer's offsets, and
   every directive of an executed conditional family) between the items of the statement lists of `tu`
@@ -2198,6 +2281,8 @@
         ;; CS275 (a): an executed family's group the main pass skipped, kept as its text (a c/directive of the lines between
         ;; the family's two lines), for a file that includes itself, whose second pass takes it: placed with its family
         active (sort-by :off (concat active
+                       ;; after-tag 227: the main file's own _Pragma operators, placed as its #pragma lines are
+                       (pragma-operators layer)
                        (for [[a b] inactive-ranges
                              :let [la (first (filter #(= (:off %) a) dls))
                                    start (long (or (:end la) b))
@@ -2306,7 +2391,7 @@
       ;; 378 item 2: an executed directive of a span that is not a conditional family's line (#define, #undef, #pragma, ...):
       ;; kept only when an invocation holding it is printed as its text (judged after the conversion: macro-directives!)
       (doseq [d active
-              :when (and (not (:inactive d)) (not (.get fam (:off d))) (contains? executed (:off d)) (in-span? (:off d)))]
+              :when (and (not (:inactive d)) (not (:pragma-op d)) (not (.get fam (:off d))) (contains? executed (:off d)) (in-span? (:off d)))]
         (.add ^ArrayList (cx :span-dirs) (:off d))))
     ;; a conditional family's lines all in one list, else none of them
     (let [drop (HashSet.)]
@@ -2319,7 +2404,10 @@
               :when (and w (not (.contains drop (:off d))))]
         (let [[owner idx] w
               ^HashMap m (or (.get placed owner) (let [m (HashMap.)] (.put placed owner m) m))]
-          (.put m idx (conj (or (.get m idx) []) [(:off d) (vary-meta (if-let [t (:inactive d)] (list 'c/directive t) (directive-form d))
+          (.put m idx (conj (or (.get m idx) []) [(:off d) (vary-meta (cond
+                                                                         (:inactive d) (list 'c/directive (:inactive d))
+                                                                         (:pragma-op d) (with-meta (list 'c/pragma (:pragma-op d)) {:c/operator true})
+                                                                         :else (directive-form d))
                                                                          assoc :line (line-of (:off d)))])))))
     placed))
 
@@ -2424,11 +2512,16 @@
   [all-toks bodies]
   (let [^bytes src (cx :main-bytes)
         n (alength src)
+        ;; a raw string's new-line may be a CRLF in the file (lex's raw-string)
         src-at (fn [^long po ^String s]
-                 (and (<= (+ po (count s)) n)
-                      (loop [i 0] (or (= i (count s)) (and (= (bit-and (aget src (int (+ po i))) 0xff) (int (.charAt s i))) (recur (inc i)))))))
-        [sts _] (lex/tokens (lex/new-file "m" src))
-        sts (vec (remove #(= (.-ch ^Tok %) \newline) sts))
+                 (loop [i 0 p po]
+                   (cond
+                     (= i (count s)) true
+                     (>= p n) false
+                     (= (bit-and (aget src (int p)) 0xff) (int (.charAt s i))) (recur (inc i) (inc p))
+                     (and (= (.charAt s i) \newline) (= (aget src (int p)) 13) (< (inc p) n) (= (aget src (int (inc p))) 10)) (recur (inc i) (+ p 2))
+                     :else false)))
+        sts (vec (remove #(= (.-ch ^Tok %) \newline) (main-tokens)))
         starts (long-array (map #(.-po ^Tok %) sts))
         ;; an invocation on a directive's line (an #embed's if_empty, prefix or suffix: embed-1.c's XIFEMPTY3, defined inside the
         ;; initializer, whose #define the print does not keep) is printed expanded
@@ -2646,7 +2739,7 @@
       (when (and (not *include-inside*) (not arbace.repr.c.pp/*reentry*)
                  (some #(and (= (:directive %) "enter") (= (:path %) main-name)) (:layer r)))
         (refuse :self-include "the main file includes itself: its tokens are the main file's twice"))
-      (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts))
+      (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts)) :raw-strings (:raw-strings opts)
                       :pieces parse/strlit-pieces :piece-toks parse/strlit-toks
                       :fn-macros (macro-table (:layer r) main-name) :typedefs (atom {}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)
@@ -2755,7 +2848,15 @@
                             e (:layer r)
                             :when (and (= "enter" (:directive e)) (= main-name (:from e)) (<= lo (long (:off e)) hi))]
                       (when-not (contains? placed-offs (:off e))
-                        (refuse :split-declaration "a declaration that begins in one file and ends in another" ed)))]
+                        (refuse :split-declaration "a declaration that begins in one file and ends in another" ed)))
+                  ;; after-tag 227: a main-file `_Pragma ("pack ...")` the forms hold no place for (a macro's expansion, inside a
+                  ;; declaration or an expression) would lay out the records after it unpacked, silently: refused by name
+                  _ (doseq [e (:layer r)
+                            :when (and (= "_Pragma" (:directive e)) (= main-name (:file e)) (:off e)
+                                       (re-find #"^pack\b" (pragma-operator-text e))
+                                       (not (contains? placed-offs (:off e))))]
+                      (refuse :pragma-operator (str "_Pragma (\"" (pragma-operator-text e) "\") where the forms hold no place for it"
+                                                    " (a macro's expansion, or inside a declaration)")))]
               (binding [*cx* (assoc *cx* :placed placed
                                     ;; D342-1 (a): the offsets of the main file's #include lines placed between a list's elements
                                     ;; or a body's items (straddles?)

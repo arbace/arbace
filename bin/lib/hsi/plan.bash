@@ -130,14 +130,15 @@ hsi_run_native() {
   # the stubs' headers, and a capi stub's #include of the test's own header (its directory)
   [ -d "$prog/stubs" ] && cflags+=(-I"$prog/stubs" -I"$src")
   if [ ${#cfiles[@]} -gt 0 ]; then
-    if [ ! -f "$prog/c.ok" ]; then
+    # (837's review: c.ok holds arbace/c's hash, c_hash, so a program's C node program is rebuilt when C's builder changes)
+    if [ "$(cat "$prog/c.ok" 2>/dev/null)" != "${c_hash:-}" ]; then
       # the C functions the Haskell calls: those musl defines linked too (cnodes --refs)
       grep -oh '(ffi (static "[^"]*"' "$stg"/*.ae 2> "$prog/refs.err" | sed 's/.*"\([^"]*\)"$/\1/' | sort -u > "$prog/c.refs" || true
       if ! (cd "$src" && "$root/bin/hsi" cnodes "$prog/c.nodes" --refs "$prog/c.refs" ${cflags[@]+"${cflags[@]}"} -I"$rtsinc" "${cfiles[@]}") > "$prog/c.log" 2>&1; then
         local e; e=$(grep -v '^==\|^Reflection\|^$' "$prog/c.log" | tail -n 1 | cut -c1-160 | sed 's/\\/\\\\/g; s/"/\\"/g')
         echo "{:id \"$id\" :result :hsi :status 3 :message \"hsi: ci: $e\" :reason :c-build :dump $td :run 0}" > "$res"; return 1
       fi
-      touch "$prog/c.ok"
+      echo "${c_hash:-}" > "$prog/c.ok"
     fi
     la+=(--c "$prog/c.nodes")
     # a -no-hs-main program: its C's main is the entry (hsi run --c-main)

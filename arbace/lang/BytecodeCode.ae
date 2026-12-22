@@ -62,6 +62,9 @@
   (field ^:public ^int slots)
   (field ^:public ^boolean hasThis)
   (field ^:public ^boolean iface)
+  ;; kind 1 resolved to a method of the nearest superclass of the world that its reflection does not list (a protected
+  ;; one): the NoSuchMethodError's message when the call finds no implementation of the key either
+  (field ^:public ^String missing)
   (constructor ^:public [this]))
 
 ;; a resolved invokedynamic call site or dynamic constant: kind 0 a lambda (its class: k), 1 string concatenation
@@ -123,6 +126,12 @@
   (field ^boolean liveDone)
   ;; the method's return type char (\V when none: a lambda's), ireturn's narrowing
   (field ^:public ^:final ^char rt)
+  ;; by pc, the LineNumberTable's line (JVMS 4.7.12, read as HotSpot's Method::line_number_from_bci: lineTable; 0 none),
+  ;; which exec keeps in the frame's line at each instruction, as Node.at keeps a forms' frame's: a stack trace's line of the
+  ;; frame (Rt/snapshot reads it; 0 shows as -1, so a recorded line 0 does too, where HotSpot shows 0). Before
+  ;; jv-loader-1220 a class file's frame kept none (eval's :line-numbers). Made at the method's first run (exec), not at its
+  ;; definition (main's review of java-loader-1220, L2): a method never run costs no table
+  (field ^int/1 lineTab)
 
   (constructor ^:public [this ^BytecodeClass bc ^BytecodeMember mm ^Compiler$CF$Meth meth]
     (set! (.-bc this) bc)
@@ -133,6 +142,35 @@
                           (.charAt (.-desc mm) (unchecked-inc-int (.lastIndexOf (.-desc mm) ")")))
                           \V))
     (set! (.-sites this) (new Object/1 (if (and (some? mm) (some? (.-code mm))) (alength (.-code mm)) 0))))
+
+  ;; the line of each pc in one pass over the code and one over the table (main's review of java-loader-1220, L2: an entry
+  ;; filled every pc from its start_pc on, O(code x entries)), by HotSpot's rule (jdk26u method.cpp,
+  ;; Method::line_number_from_bci; L3): at a pc that is an entry's start_pc, the first such entry of the table; past it, the
+  ;; last entry (in table order) of the greatest start_pc below the pc; before every start_pc, none (0)
+  (method ^:private ^:static lineTable ^int/1 [^BytecodeMember mm]
+    (let [n (if (and (some? mm) (some? (.-code mm))) (alength (.-code mm)) 0)
+          t (new int/1 n)
+          ls (if (some? mm) (.-lines mm) nil)]
+      (when (and (some? ls) (> n 0))
+        (let [last (new int/1 n)
+              at (new boolean/1 n)]
+          (loop [^int i 0]
+            (when (< (unchecked-inc-int i) (alength ls))
+              (let [s0 (aget ls i)
+                    ln (aget ls (unchecked-inc-int i))]
+                (when (and (>= s0 0) (< s0 n))
+                  (when (not (aget at s0))
+                    (aset t s0 ln)
+                    (aset at s0 true))
+                  (aset last s0 ln)))
+              (recur (unchecked-add-int i 2))))
+          (loop [^int pc 0 ^int cur 0]
+            (when (< pc n)
+              (if (aget at pc)
+                  (recur (unchecked-inc-int pc) (aget last pc))
+                  (do (aset t pc cur)
+                      (recur (unchecked-inc-int pc) cur)))))))
+      t))
 
   ;; ---------------------------------------------------------------------------------------------
   ;; values
@@ -271,6 +309,7 @@
   (method ^:private exec [this ^Compiler$CF$Frame f ^BytecodeAct a]
     (let [s (.-s a)
           r (.-r a)
+          lt (let [x lineTab] (if (some? x) x (let [y (BytecodeCode/lineTable mm)] (set! (.-lineTab this) y) y)))
           lp (.-p f)
           lr (.-r f)
           cf (.-cf bc)
@@ -278,6 +317,7 @@
           ^:mutable ^int sp (.-sp a)]
       (while true
         (set! (.-pc a) pc)
+        (set! (.-line f) (aget lt pc))
         (let [op (bit-and-int (aget code pc) 0xFF)]
           (switch op
             0 (set! pc (unchecked-inc-int pc))
@@ -970,10 +1010,24 @@
                 ;; and when none of the world interfaces above it declares it either, resolution fails (JVMS 5.4.3.3,
                 ;; 5.4.3.4: NoSuchMethodError, not an AbstractMethodError at the call)
                 (and (nil? rm) (some? k))
-                  (if (BytecodeCode/worldIfaceDeclares c name pcs)
-                      (do (set! (.-kind mr) 1) mr)
-                      (throw (Bytecode/error 5 (java-str "'" (BytecodeCode/javaRet desc) " " (.getName c) "." name
-                                                         (BytecodeCode/javaParams desc) "'"))))
+                  (cond
+                    (BytecodeCode/worldIfaceDeclares c name pcs) (do (set! (.-kind mr) 1) mr)
+                    ;; a method of the nearest superclass of the world (not Object, whose members reflection lists) that
+                    ;; jrt's reflection does not list, a protected one (Observable.setChanged, ClassLoader.definePackage,
+                    ;; AbstractQueuedSynchronizer.getState): a virtual call, selected at the call from the receiver's classes,
+                    ;; then the host's superCall by key on the receiver's world superclass (its DynSub's, as the forms'
+                    ;; interpreter's CallV reaches it, JC4b); when neither has it, NoSuchMethodError then (eval's
+                    ;; :world-protected, GG5's fourth clean run). Only when that superclass has the key (worldSuperHas):
+                    ;; resolution looks in c's superclasses alone (JVMS 5.4.3.3), so a method only a subclass of c declares
+                    ;; fails it, NoSuchMethodError before the receiver is looked at (a null one too), never that subclass's
+                    ;; method selected (main's review of java-loader-1220, M1)
+                    (and (not (identical? wc Object)) (not (.isInterface wc)) (BytecodeCode/worldSuperHas wc key))
+                      (do (set! (.-kind mr) 1)
+                          (set! (.-missing mr) (java-str "'" (BytecodeCode/javaRet desc) " " (.getName c) "." name
+                                                         (BytecodeCode/javaParams desc) "'"))
+                          mr)
+                    :else (throw (Bytecode/error 5 (java-str "'" (BytecodeCode/javaRet desc) " " (.getName c) "." name
+                                                             (BytecodeCode/javaParams desc) "'"))))
                 (nil? rm)
                   (if (.isAssignableFrom wc (.-cls bc))
                       (do (set! (.-kind mr) 3) (set! (.-c mr) wc) mr)
@@ -982,6 +1036,19 @@
                           (throw (Bytecode/error 5 (java-str "'" (BytecodeCode/javaRet desc) " " (.getName c) "." name
                                                              (BytecodeCode/javaParams desc) "'")))))
                 :else (do (set! (.-kind mr) 1) mr)))))))
+
+  ;; does superclass wc of the world (an interpreted class's nearest) have virtual method key (name and descriptor) for the
+  ;; host's superCall, a member jrt's reflection does not list (a protected one): the host's superCall by key on a plain
+  ;; Object, which is no object of wc's DynSub, so that nothing runs: the DynSub's implementation of the key rejects the
+  ;; receiver before it reads an argument (its type assertion: ClassCastException), where a key it lacks is the host's
+  ;; UnsupportedOperationException (dyncf's superCall; a host without DynSubs: every key's, so none). Any other throwable
+  ;; is taken as the key held, the call's own check (missing) still behind it
+  (method ^:private ^:static worldSuperHas ^boolean [^Class wc ^String key]
+    (try
+      (.superCall (Bytecode/host) (Object.) wc key (new Object/1 0))
+      true
+      (catch UnsupportedOperationException _ false)
+      (catch Throwable _ true)))
 
   ;; does a world interface of interpreted class or interface c (its own, its interpreted superclasses' and superinterfaces',
   ;; transitively) declare or inherit the method name of parameter classes pcs (JVMS 5.4.3.3 step 3, 5.4.3.4 step 3)
@@ -1109,15 +1176,7 @@
                         5 (.invokeWithArguments (cast java.lang.invoke.MethodHandle o) vs)
                         (let [rm (.-rm mr)]
                           (when (nil? rm)
-                            ;; the nearest superclass of the world's implementation, else (none: a default method of a world
-                            ;; interface the interpreted class implements, Iterable.forEach) the receiver's class's method, as the
-                            ;; forms' interpreter's reflect falls through (JV4: langtools' scope/RemoveSymbolTest)
-                            (when (and (some? (.klassOf (Bytecode/host) o)) (some? (.worldSuper (.klassOf (Bytecode/host) o))))
-                              (try
-                                (return (BytecodeCode/pushObj a (.-ret mr)
-                                                              (.superCall (Bytecode/host) o (.worldSuper (.klassOf (Bytecode/host) o)) (.-key mr) vs)))
-                                (catch UnsupportedOperationException _ nil)))
-                            (return (BytecodeCode/pushObj a (.-ret mr) (BytecodeCode/receiverCall o mr vs))))
+                            (return (BytecodeCode/pushObj a (.-ret mr) (BytecodeCode/unlistedCall o mr vs))))
                           ;; Object.clone of an interpreted object by invokevirtual (o.clone() on a Cloneable class that does not
                           ;; declare it): Rt/cloneOf, as invokespecial's superCall makes it; the world's reflected clone sees no
                           ;; Cloneable in an interpreted class (JV4: compiler/arraycopy/TestEliminatedCloneBadMemEdge)
@@ -1131,6 +1190,14 @@
                           (when (and (== (.-kind mr) 2) (some? (.-loader bc)) (identical? (.getDeclaringClass rm) Class)
                                      (.equals (.getName rm) "forName") (== (alength vs) 1))
                             (return (BytecodeCode/pushObj a (.-ret mr) (Class/forName (cast String (aget vs 0)) true (.-loader bc)))))
+                          ;; MethodHandles.lookup() is caller-sensitive (its Javadoc: a Lookup on the caller's class with full
+                          ;; privilege): Invokers.lookup of this class, as the forms' analyzer writes it (analyze.ae's
+                          ;; invokers-lookup) and as bsmCall gives a bootstrap method its Lookup; jrt's own lookup() answers the
+                          ;; public lookup, on which a private member is inaccessible and LambdaMetafactory and StringConcatFactory
+                          ;; refuse the caller Object (eval's :caller-lookup, GG5's fourth clean run)
+                          (when (and (== (.-kind mr) 2) (identical? (.getDeclaringClass rm) java.lang.invoke.MethodHandles)
+                                     (.equals (.getName rm) "lookup") (== (alength vs) 0))
+                            (return (BytecodeCode/pushObj a (.-ret mr) (jdk.internal.jrt.Invokers/lookup (.-cls bc)))))
                           (try
                             (if (== (.-kind mr) 2) (.invoke rm nil vs) (.invoke rm o vs))
                             (catch InvocationTargetException e (throw (.getCause e))))))]
@@ -1927,12 +1994,15 @@
           k (Compiler$CF$Klass. (java-str (.getName (.-cls owner)) "$$Lambda/0x" (Integer/toHexString n)))
           ik (Bytecode/klassOf iface)
           extra (java.util.ArrayList.)
-          bridges (java.util.ArrayList.)]
+          bridges (java.util.ArrayList.)
+          ^:mutable ^boolean serializable false]
       ;; altMetafactory's flags: serializable, markers, bridges
       (when alt
         (let [flags (.intValue (cast Integer (.bsmArg code (aget e 4))))
               ^:mutable ^int j 5]
-          (when (not (== 0 (bit-and-int flags 1))) (.add extra java.io.Serializable))
+          (when (not (== 0 (bit-and-int flags 1)))
+            (set! serializable true)
+            (.add extra java.io.Serializable))
           (when (not (== 0 (bit-and-int flags 2)))
             (let [mc (.intValue (cast Integer (.bsmArg code (aget e j))))]
               (set! j (unchecked-inc-int j))
@@ -2019,6 +2089,7 @@
         ;; DECISION 2)
         (Compiler$CFGo/setDefiningLoader c (.-loader owner))
         ;; @dev-strip-end
+        (when serializable (BytecodeCode/serialLambda k c owner iface name samDesc impl e))
         (Bytecode/vtable k)
         (let [seen (java.util.HashSet.)
               it (.iterator (.entrySet (.-vtable k)))]
@@ -2029,6 +2100,43 @@
                 (Bytecode/lambdaClasses (.-loader owner) m)
                 (.method h k (if (identical? (.-k m) k) m (Bytecode/dispatchOnly m))))))))
       k))
+
+  ;; a serializable lambda's class k (altMetafactory's FLAG_SERIALIZABLE; c its class, owner the capturing class's, fi the
+  ;; functional interface), as the forms' interpreter makes one (arbace.classes.interp's serial-lambda!, JCS169 (a)): its site
+  ;; registered with jrt's SerialLambdas as javac's $deserializeLambda$ would find it (the capturing class, the functional
+  ;; interface's class, method and erased signature, the implementation method's kind, class, name and signature, the
+  ;; instantiated method type: the constant pool's, as InnerClassLambdaMetafactory's SerializedLambda holds them), its factory
+  ;; making an object of k from captured values, and k's writeReplace (private final, as InnerClassLambdaMetafactory's class
+  ;; has it) answering the SerializedLambda of an object's fields; SerializedLambda's readResolve (jrt's variant) makes the
+  ;; lambda again by the site's factory. Before jv-loader-1220 ObjectOutputStream wrote the lambda's own class, which no
+  ;; serialization constructor reads back (eval's :serializable-lambda)
+  (method ^:private ^:static serialLambda ^void [^Compiler$CF$Klass k ^Class c ^BytecodeClass owner ^Class fi ^String name
+                                                ^String samDesc ^int/1 impl ^int/1 e]
+    (let [cf (.-cf owner)
+          h (Bytecode/host)
+          site (jdk.internal.jrt.SerialLambdas/register
+                 (.-cls owner) (.replace (.getName fi) \. \/) name samDesc (aget impl 0)
+                 (.refClass cf (aget impl 1)) (.refName cf (aget impl 1)) (.refDesc cf (aget impl 1))
+                 (.utf8 cf (.intValue (cast Integer (aget (.-vals cf) (aget e 3)))))
+                 (anon jdk.internal.jrt.SerialLambdas$Factory []
+                   (method ^:public make [this ^Object/1 caps]
+                     (.init k)
+                     (let [o (.alloc h k)]
+                       (loop [^int j 0]
+                         (when (< j (alength caps))
+                           (.setField h o j (aget caps j))
+                           (recur (unchecked-inc-int j))))
+                       o))))]
+      (Compiler$CFGo/setMethod c "writeReplace" (new Class/1 0) Object 0x12
+                               (anon AFn []
+                                 (method ^:public invoke [this o]
+                                   (let [n (.-nfields k)
+                                         vs (new Object/1 n)]
+                                     (loop [^int j 0]
+                                       (when (< j n)
+                                         (aset vs j (.field h o j))
+                                         (recur (unchecked-inc-int j))))
+                                     (jdk.internal.jrt.SerialLambdas/replace (jdk.internal.jrt.SerialLambdas/instance site vs))))))))
 
   ;; a lambda's method: the captured values (the object's fields) and the arguments to the implementation method,
   ;; converted as LambdaMetafactory adapts them (boxing, unboxing, widening by Meth.invoke and reflection)
@@ -2085,7 +2193,7 @@
                   (if (== (.-kind mr) 3)
                       (BytecodeCode/superCall o (.-c mr) mr args)
                       (let [rm (.-rm mr)]
-                        (when (nil? rm) (return (BytecodeCode/receiverCall o mr args)))
+                        (when (nil? rm) (return (BytecodeCode/unlistedCall o mr args)))
                         (.setAccessible rm true)
                         (try (.invoke rm o args) (catch InvocationTargetException e (throw (.getCause e))))))))))))
 
@@ -2127,6 +2235,22 @@
   (method ^:private ^:static castable ^boolean [^Class c o]
     (try (do (.checkCast (Bytecode/host) c o) true)
          (catch ClassCastException _ false)))
+
+  ;; a virtual call (kind 1) of a method no interpreted class of the receiver's has and reflection does not list (rm nil), by
+  ;; invokevirtual or a method handle (callHandle: a lambda's implementation, main's review of java-loader-1220, L1): the
+  ;; nearest superclass of the world's implementation by the host's superCall (a protected method, Observable.setChanged),
+  ;; else the resolution's NoSuchMethodError when it found the key only there (missing), else (a default method of a world
+  ;; interface the interpreted class implements, Iterable.forEach) the receiver's class's method, as the forms'
+  ;; interpreter's reflect falls through (JV4: langtools' scope/RemoveSymbolTest)
+  (method ^:private ^:static unlistedCall [o ^BytecodeMethodRef mr ^Object/1 vs]
+    (let [h (Bytecode/host)
+          k (.klassOf h o)]
+      (when (and (some? k) (some? (.worldSuper k)))
+        (try
+          (return (.superCall h o (.worldSuper k) (.-key mr) vs))
+          (catch UnsupportedOperationException _ nil)))
+      (when (some? (.-missing mr)) (throw (Bytecode/error 5 (.-missing mr))))
+      (BytecodeCode/receiverCall o mr vs)))
 
   (method ^:private ^:static receiverCall [o ^BytecodeMethodRef mr ^Object/1 vs]
     (let [key (.-key mr)

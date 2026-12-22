@@ -81,6 +81,40 @@
                               (checkout-c-lines root))
                          "UTF-8")))
 
+(def musl-key-inputs
+  "What musl's forms depend on, relative to the checkout (bin/lib/ci/musl's key, CS211): repr/c, the libc's reader, the host and
+  the target; configure's two generated headers besides (musl-forms-key)."
+  ["arbace/repr/c.ae" "arbace/repr/c" "arbace/c/musl.ae" "test/c/host" "c/target"])
+
+(defn musl-forms-key
+  "Item 408: the checkout's key of musl's forms cache, bin/lib/ci/musl's `key` computed here: the SHA-256 of sha256sum's lines
+  (`HEX  PATH`) over every regular file under musl-key-inputs in byte order, then `HEX  -` for each of musl's
+  obj/include/bits/alltypes.h and syscall.h that is there. The shared store .tmp/shared/ci-musl-forms/KEY is named by it."
+  ^String [^String root]
+  (let [files (fn files [^String rel]
+                (let [f (File. root rel)]
+                  (cond (.isDirectory f) (mapcat #(files (str rel "/" (.getName ^File %))) (.listFiles f))
+                        (.isFile f) [rel])))
+        bytes-of (fn [^File f] (java.nio.file.Files/readAllBytes (.toPath f)))
+        m (str root "/.tmp/ci-musl/musl-1.2.6/obj/include/bits/")]
+    (sha256-hex (.getBytes (str (str/join (for [r (sort (mapcat files musl-key-inputs))] (str (sha256-hex (bytes-of (File. root ^String r))) "  " r "\n")))
+                                (str/join (for [h ["alltypes.h" "syscall.h"] :let [f (File. (str m h))] :when (.isFile f)]
+                                            (str (sha256-hex (bytes-of f)) "  -\n"))))
+                           "UTF-8"))))
+
+(defn check-musl-forms!
+  "Item 408: musl's forms cache at `forms` trusted only when its key (forms/key, bin/lib/ci/musl's) is the checkout's
+  (musl-forms-key): a cache read by another repr/c, host or target, or by another checkout, is refused, never read (`bin/ci
+  musl ensure` rereads it, or takes the shared store's copy at the checkout's key)."
+  [^String forms ^String root]
+  (let [k (File. forms "key")
+        have (when (.isFile k) (str/trim (slurp k)))
+        want (musl-forms-key root)]
+    (when-not (= have want)
+      (throw (ex-info (str "musl's forms cache " forms " is not the checkout's (its key " (or have "absent") ", the checkout's "
+                           want "): bin/ci musl ensure")
+                      {:ci/musl-stale {:forms forms :key have :want want}})))))
+
 (defn- musl-key
   "The forms cache's key (bin/lib/ci/musl's forms/key), else its index's digest."
   ^String [^String root]
@@ -141,33 +175,162 @@
     @d))
 
 (defn library
-  "musl as a prebuilt library: arbace.c.musl/library's {:root :index :by-name :checked} with prebuilt's keys."
+  "musl as a prebuilt library: arbace.c.musl/library's {:root :index :by-name :checked} with prebuilt's keys, its forms cache's
+  key the checkout's (check-musl-forms!, item 408)."
   [h ^String root]
+  (check-musl-forms! (musl/forms-root root) root)
   (let [lib (musl/library h root)]
     (prebuilt lib root "musl" (musl-key root) #(check-unit lib %))))
+
+(def link-classes
+  "The classes of test/c/link-unresolved.edn's rows (837's review, L2): :refused, the link refuses the function (LLVM's direct
+  emission requires each such refusal recorded); :compiler-rt-uncalled, the link takes it (a compiler-rt function the program
+  names and never calls). A new class is added here, with its meaning."
+  #{:refused :compiler-rt-uncalled})
+
+(defn unresolved-table
+  "test/c/link-unresolved.edn read strictly (833's review, L1; 837's, L2): {[ID NAME] CLASS}, each row [ID NAME CLASS EVIDENCE]
+  of three strings and a keyword of link-classes, its evidence not blank, no two rows of one ID and NAME; any other row throws.
+  A row records a function that program ID references and nothing defines: CLASS :refused, the link refuses it; any other
+  class, the link accepts it (an uncalled function: `link-rows`)."
+  [^String path]
+  (let [rows (read-string (slurp path))]
+    (when-not (vector? rows) (throw (ex-info (str path ": not a vector of rows") {})))
+    (reduce (fn [m r]
+              (when-not (and (vector? r) (= 4 (count r)) (string? (r 0)) (string? (r 1)) (keyword? (r 2)) (string? (r 3))
+                             (not (str/blank? (r 3))))
+                (throw (ex-info (str path ": a row not [ID NAME CLASS EVIDENCE]: " (pr-str r)) {})))
+              (when-not (contains? link-classes (r 2))
+                (throw (ex-info (str path ": a row's class not one of " (pr-str (sort link-classes)) ": " (pr-str r)) {})))
+              (when (contains? m [(r 0) (r 1)]) (throw (ex-info (str path ": two rows of " (pr-str [(r 0) (r 1)])) {})))
+              (assoc m [(r 0) (r 1)] (r 2)))
+            {} rows)))
+
+(def ^:dynamic *link-id*
+  "The id of the program linked (test/c/link-unresolved.edn's ID: a check's list's, bin/ci check's CORPUS/NAME, llvmi's module
+  id), bound by the lists' builders (arbace.c.run's nodes-list, arbace.c.cf2g's compile-list, arbace.kernel.c's and
+  arbace.kernel.flat's, LLVM's direct emission's composed side). Bound, C's link applies the rule of an unresolved function
+  (check-unresolved); unbound, it does not (837's review, H1): bin/ci nodes, and the other crops' C linked by link-text
+  (OCaml's stubs, Haskell's C, pyi's and Bun's C libraries, the MLIR runner), whose functions their crop's Go registers in
+  ci's natives table at run time (after-tag 133)."
+  nil)
+
+(def ^:private tables (atom {}))
+
+(def ^:dynamic *link-table*
+  "The path of the table link-rows reads, when bound (a control's table: arbace.kernel.llvm/check-sample); else ROOT's
+  test/c/link-unresolved.edn."
+  nil)
+
+(defn link-rows
+  "The rows of program *link-id* in ROOT's test/c/link-unresolved.edn, or *link-table*'s (a table read once a process):
+  {NAME CLASS}."
+  [^String root]
+  (let [path (or *link-table* (str root "/test/c/link-unresolved.edn"))
+        t (or (get @tables path)
+              (let [t (if (.exists (File. path)) (unresolved-table path) {})] (swap! tables assoc path t) t))]
+    (into {} (for [[[id nm] c] t :when (= id *link-id*)] [nm c]))))
+
+(defn- text-names
+  "A node program's function names, [UNDEFINED DEFINED], each a set. Undefined, those no command defines: ci resolves each by
+  its name at its first call, a native of
+  its table or the fault \"undefined function NAME\". A function is defined by code, native or mcode, or by a fnalias whose
+  chain of targets ends at one (837's review, L1: an alias of an undefined function faults as that function does). Since item
+  281 C's link writes no fnalias: an alias is its target's function, and an undefined target is named alone."
+  [^String text]
+  (let [names (into {} (map (fn [[_ i n]] [i n]) (re-seq #"(?m)^\(fn (\d+) \"([^\"]*)\"\)" text)))
+        defd (set (map #(nth % 2) (re-seq #"(?m)^\((code|native|mcode) (\d+)" text)))
+        al (into {} (map (fn [[_ a b]] [a b]) (re-seq #"(?m)^\(fnalias (\d+) (\d+)\)" text)))
+        defined? (fn [i] (loop [i i n 0] (cond (contains? defd i) true (and (al i) (< n 64)) (recur (al i) (inc n)) :else false)))]
+    [(set (for [[i n] names :when (not (defined? i))] n)) (set (for [[i n] names :when (defined? i)] n))]))
+
+(def ^:private linker-objects
+  "The objects the static link defines (GNU ld's PROVIDE_HIDDEN of the arrays' bounds), which ci's link makes of the program's
+  constructors and destructors (arbace.c.build's cdtor-arrays!), both at address 0 when there are none: an empty array, as ld's.
+  C's link does not ask for them."
+  #{"__init_array_start" "__init_array_end" "__fini_array_start" "__fini_array_end" "__preinit_array_start" "__preinit_array_end"})
+
+(defn- text-undefined-objects
+  "Queue 885 (after-tag 296): a node program's objects nothing defines, by name: a static the link put at address 0 ((at IDX 0):
+  an object no unit defines) that no alias places elsewhere, but the bounds the static link defines (linker-objects)."
+  [^String text]
+  (let [names (into {} (map (fn [[_ i n]] [i n]) (re-seq #"(?m)^\(static (\d+) \d+ \d+ \d+ \"([^\"]*)\"\)$" text)))
+        aliased (set (map second (re-seq #"(?m)^\(alias (\d+) " text)))]
+    (set (for [[_ i] (re-seq #"(?m)^\(at (\d+) 0\)$" text) :when (not (aliased i)) :let [n (names i)] :when (and n (not (linker-objects n)))] n))))
+
+(defn check-unresolved
+  "C's link, for a program linked under its id (*link-id* bound), refuses a function the program's own units reference (a
+  call or an address, of what gcc -O0 keeps of each unit, an uncalled static function that is not inline too:
+  arbace.c.build/kept-refs) that neither the program, musl nor ci's
+  natives define (arbace.c.build/unresolved-fns, LLVM's direct emission's rule; after-tag 82, queue 837): the refusal
+  :link-unresolved naming each. So, since queue 885 (after-tag 296), an object of external linkage they reference from what gcc
+  -O0 keeps (arbace.c.build/kept-obj-refs) that neither the program nor musl defines (the text leaves it at address 0,
+  text-undefined-objects), but one a declaration of its unit makes weak (arbace.c.build/weak-names: gcc's link leaves it at 0
+  too). Its exceptions are the id's rows of test/c/link-unresolved.edn not of class :refused; a row
+  whose function the program does not leave unresolved is stale, and the link refuses the program naming it (837's review,
+  L2). `units` the program's units and `frags` their fragments, in order: a unit marked :link-layer (a layer linked as a
+  unit of its own, the emitter's protocol layer) is a library's, its references not asked, as musl's are not. `text` the
+  linked node program, returned. Unbound, the text is returned as it is (837's review, H1)."
+  ^String [lib units frags ^String text]
+  (if (nil? *link-id*)
+    text
+    (let [own (for [[u fr] (map vector units frags) :when (not (:link-layer u))] [u fr])
+          refs (set (for [[_ fr] own k (build/kept-refs fr)] k))
+          [undef defd] (text-names text)
+          ;; a name the program does not spell (a __builtin_X's X) is defined when the text defines it
+          raw (build/unresolved-fns refs #(if (contains? refs %) (not (contains? undef %)) (contains? defd %)) #{})
+          oundef (text-undefined-objects text)
+          oraw (vec (sort (set (for [[u fr] own
+                                     :let [ks (filter oundef (build/kept-obj-refs fr))]
+                                     :when (seq ks)
+                                     :let [weak (build/weak-names u)]
+                                     k ks :when (not (weak k))]
+                                 k))))
+          rows (link-rows (:root lib))
+          stale (sort (remove (set (concat raw oraw)) (keys rows)))
+          allowed? #(let [c (rows %)] (and c (not= c :refused)))
+          un (vec (remove allowed? raw))
+          oun (vec (remove allowed? oraw))]
+      (when (seq stale)
+        (throw (ex-info (str "the link: test/c/link-unresolved.edn's row" (when (next stale) "s") " of " *link-id* " stale, the program"
+                             " leaving no such function unresolved (" (str/join " " stale) ")")
+                        {:ci/refused :link-unresolved})))
+      (when (or (seq un) (seq oun))
+        (throw (ex-info (str "the link: "
+                             (str/join "; " (concat (when (seq un)
+                                                      [(str (count un) " function" (when (next un) "s") " that neither the program, musl nor ci's natives"
+                                                            " define (" (str/join " " un) ")")])
+                                                    (when (seq oun)
+                                                      [(str (count oun) " object" (when (next oun) "s") " that neither the program nor musl defines ("
+                                                            (str/join " " oun) ")")]))))
+                        {:ci/refused :link-unresolved})))
+      text)))
 
 (defn link-text
   "The node program's text of the program's units linked with what they need of musl: the program's units built into
   fragments, musl's prebuilt (lib-fragment). CI_PREBUILT=0: every unit checked and built together, as before
-  (arbace.c.build/build-program-direct); CI_LINK_CHECK=1: both, their texts required equal."
+  (arbace.c.build/build-program-direct); CI_LINK_CHECK=1: both, their texts required equal. Either refuses a function the
+  program references and nothing defines (check-unresolved)."
   ^String [lib units]
   (let [pdefs (set (mapcat #(keys (musl/unit-defs (:forms (:rd %)))) units))
         prefs (set (mapcat #(musl/refs (concat (:forms (:rd %)) (mapcat :forms (vals (:units (:rd %)))))) units))
         ;; a builtin's library function (__builtin_memset is memset's call)
-        prefs (into prefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) prefs))
+        prefs (into prefs (keep #(when (str/starts-with? % "__builtin_") (build/builtin-lib %)) prefs))
         srcs (musl/closure lib pdefs prefs)
         _ (when (System/getenv "CI_TRACE") (binding [*out* *err*] (println "musl: linked" (count srcs) srcs)))
-        direct #(build/program-text (build/build-program-direct (into (vec units) (map (fn [s] (musl/checked-unit lib s)) srcs))
-                                                                :libc-start true))
-        linked #(build/link-text (into (mapv build/unit-fragment units) (map (fn [s] (lib-fragment lib s)) srcs))
-                                 :libc-start true)]
+        pfrags (delay (mapv build/unit-fragment units))
+        direct #(check-unresolved lib units @pfrags
+                                  (build/program-text (build/build-program-direct (into (vec units) (map (fn [s] (musl/checked-unit lib s)) srcs))
+                                                                                  :libc-start true)))
+        linked #(check-unresolved lib units @pfrags
+                                  (build/link-text (into @pfrags (map (fn [s] (lib-fragment lib s)) srcs))
+                                                   :libc-start true))]
     (cond
       (= "0" (System/getenv "CI_PREBUILT")) (direct)
       (System/getenv "CI_LINK_CHECK")
       (let [a (try [:ok (direct)] (catch arbace.lang.ExceptionInfo x [:ex (.getMessage x) (:ci/refused (ex-data x))]))
             b (try [:ok (linked)] (catch arbace.lang.ExceptionInfo x [:ex (.getMessage x) (:ci/refused (ex-data x))]))]
-        ;; byte for byte, the names of statics of no name too (by their place since queue 811: an identity's print before,
-        ;; which this comparison made equal)
+        ;; the texts as they are: a static of no name of its own is named by its item's count (queue 885, after-tag 288)
         (when-not (= a b)
           (throw (ex-info (str "ci link check: the linked program differs from the direct build ("
                                (if (= :ok (first a)) (count (second a)) (second a)) " / "
@@ -179,17 +342,18 @@
 (defn link-traced
   "link-text's prebuilt link with its provenance (arbace.c.build/*link-trace*): {:text :trace :frag-libs}, :frag-libs a vector
   parallel to the link's fragments, [lib unit] for a library unit's, nil for a program's (arbace.c.aotlib's prebuilt
-  translation)."
+  translation). It refuses as link-text does (check-unresolved)."
   [lib units]
   (let [pdefs (set (mapcat #(keys (musl/unit-defs (:forms (:rd %)))) units))
         prefs (set (mapcat #(musl/refs (concat (:forms (:rd %)) (mapcat :forms (vals (:units (:rd %)))))) units))
-        prefs (into prefs (keep #(when (str/starts-with? % "__builtin_") (subs % 10)) prefs))
+        prefs (into prefs (keep #(when (str/starts-with? % "__builtin_") (build/builtin-lib %)) prefs))
         srcs (musl/closure lib pdefs prefs)
         tr (atom nil)
+        pfrags (mapv build/unit-fragment units)
         text (binding [build/*link-trace* tr]
-               (build/link-text (into (mapv build/unit-fragment units) (map (fn [s] (lib-fragment lib s)) srcs))
+               (build/link-text (into pfrags (map (fn [s] (lib-fragment lib s)) srcs))
                                 :libc-start true))]
-    {:text text :trace @tr :frag-libs (into (vec (repeat (count units) nil)) (map (fn [s] [lib s]) srcs))}))
+    {:text (check-unresolved lib units pfrags text) :trace @tr :frag-libs (into (vec (repeat (count units) nil)) (map (fn [s] [lib s]) srcs))}))
 
 (defn build-linked
   "The node program of the program's units linked with what they need of musl (its commands)."
