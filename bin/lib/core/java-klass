@@ -8,14 +8,23 @@
 #             refused (klass-refuse:enum) must be counted interp's, by name
 #   units     MAIN (p5k.Kinds, p5k.Sib, p748.Des by default) run at core with its units written, then again from the units alone, the
 #             analyzer and interp's define! made to throw: each output its .out
-# Work in a new directory of .tmp a run. Exit 1 on a failure.
+# Work in a new directory of TMPDIR a run, removed at exit when all passed, kept (and named) on a failure. Exit 1 on a failure.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
-export GOMEMLIMIT=${GOMEMLIMIT:-6GiB}
+# 6 GiB alone; under the gate capped at the step's :mem-gib (bin/gate-policy mem, GD4), as the lanes admit it
+export GOMEMLIMIT=${GOMEMLIMIT:-$("$root/bin/gate-policy" mem 6GiB)}
 probes=$root/test/core/kernel/java_probes
 work=$(mktemp -d "$TMPDIR/java-klass.XXXXXX") || exit 1
+trap 'if [ "${st:-1}" = 0 ]; then rm -rf "$work"; else echo "java-klass: its work kept, $work" >&2; fi' EXIT
+# klass_skip NAME WHY: a control this host cannot run (core-steps-1222's P4): a skip line alone; under the gate (a step's
+# GATE_OUT set) a FAIL unless the step lists NAME in CORE_KERNEL_SKIPS (its own data, its reason beside it in the step's comment)
+klass_skip() {
+  if [ -z "${GATE_OUT:-}" ]; then echo "skip $1: $2"
+  elif [[ " ${CORE_KERNEL_SKIPS:-} " == *" $1 "* ]]; then echo "skip $1 (the step lists it, CORE_KERNEL_SKIPS): $2"
+  else echo "FAIL $1: skipped under the gate and not listed in the step's CORE_KERNEL_SKIPS: $2"; return 1; fi
+}
 judge() { # OUT PATH PACKAGE...
   local out=$1 path=$2; shift 2
   ARBACE_PATH=$path arbace_tool -m arbace.kernel.javaklass-check judge "$root" "$out" "$@"
@@ -40,7 +49,7 @@ case $cmd in
     done
     # a sealed class's list: t03218's Shape, on a host that has permits
     if ARBACE_CORE_CONTROL=klass:permits judge "$work/permits.txt" "$probes:$root/test/java/forms/t03218" t03218 > "$work/permits.log" 2>&1; then
-      if grep -q "this host has none" "$work/permits.log"; then echo "skip klass:permits: this host has no permits (the seed's runtime): the gate's executable"
+      if grep -q "this host has none" "$work/permits.log"; then klass_skip klass:permits "this host has no permits (the seed's runtime): the gate's executable" || st=1
       else echo "FAIL klass:permits: not found"; st=1; fi
     elif grep -aq '^DIFFERENT.*:sealed' "$work/permits.txt"; then echo "ok   klass:permits: $(grep -am1 '^DIFFERENT' "$work/permits.txt" | cut -c1-150)"
     else echo "FAIL klass:permits: no difference named: $(tail -1 "$work/permits.log" | cut -c1-200)"; st=1; fi
