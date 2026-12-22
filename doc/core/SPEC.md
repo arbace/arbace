@@ -24526,15 +24526,259 @@ rough. "Edit" is one function's body changed: the storeless time, then the store
 
 - **flatc and native gain with the program's size**: over 23 to 59 units a warm run is 1.7 to 6 times faster. At 4 to 8 units reading
   the entries costs what the stage does. An edit of flatc's 25 took half the storeless time, one of native's 23 twice it.
-- **cgo gains 29 to 42% warm, 14 to 43% at an edit**: what is kept, the raising and the printing, is that much of it. The rest is §39.10's.
+- **cgo gains 29 to 42% warm, 14 to 43% at an edit**: what is kept, the raising and the printing, is that much of it. The rest is §39.11's.
 - **c2r gains nothing at these sizes**: its functions are a sixth of its time, and asking costs what translating them does.
 - A callee's type makes again the callee and its callers; a record's member, in cgo the one function that reads its layout, in c2r
   every function; a static's type, the functions that use it (in c2r also the first translated, which reads every object).
 
-### 39.10 What is still made for the whole program: the next slice's plan
+### 39.10 Decisions (none ruled by the user)
 
-Measured in one process with every function that translate-program calls timed once (nested calls in their caller's time), the store
-off, at a loaded host; cgo-ops-arith.c (31 functions) and pass-sample.c (16). CR6's ruling asks a summary a unit for these.
+- **CR6-S1, facts by asking.** (a) a list of what a stage reads; (b) the whole program's facts in the key; (c) questions recorded and asked
+  again. Built (c): (a) goes stale at the next change of the stage, (b) makes everything again at any change.
+- **CR6-S2, a program's numbers.** (a) exact numbers in the key; (b) marks or own numbers, trusted by a rule on the text; (c) the same, kept only
+  when equal to the real result. Built (c): (b) gave a wrong program (§39.4), and (a) makes every later function again at a new local. Its
+  price is a second making, only of the units made.
+- **CR6-S3, the code in the key.** (a) the stage's namespaces; (b) every namespace loaded. Built (b), with the start's stamp: a change
+  anywhere in the tools empties the store, never the other way round.
+- **CR6-S4, where it lives and how large.** Off by default, a directory named by the caller, no bound. Recommended when a default is ruled:
+  `.tmp/core-kernel/unit-store`, trimmed as c2j's units are (the layout, two levels, fits that trim; not run on it here).
+- **CR6-S5, the environment.** The tools' prefixes but a named few, against a list of the variables a stage reads. Built the first; a variable of
+  another prefix that a stage came to read would not be seen.
+- **CR6-S6, c2r's store.** It is right, and at these sizes it saves nothing (§39.9). Recommended: keep it for the kernel's translation units,
+  where it is not measured, and leave it out of any default until §39.11's analyses have theirs.
+
+### 39.11 The ruling's second half: summaries in place of whole-program analyses (the plan, no code)
+
+CRS21 (b)'s second half, written and measured by the slice unit-summaries-1222. The rules are CR6-S7 to CR6-S26; US-D1 to US-D7 are proposals, not
+ruled. Its file:line references are at main 50d11f2d1e. §39.11.8 holds it against what §39.1 to §39.8 built.
+
+#### 39.11.1 The rule
+
+1. **No analysis reads another unit's body.** An analysis that needs facts of other units reads their **summaries**: a map of
+   facts derived from one unit alone, by a stage of its own (`summary/ANALYSIS`), keyed as §16.8 keys a stage that reads only
+   its unit (by name). The program-wide result is **recomposed from summaries alone**: a fixpoint over the summaries' graph,
+   never over bodies. (CR6-S7)
+2. **A summary holds what the program's step reads, nothing else.** Each field is named by the analysis that reads it; a field no
+   recomposition and no consumer reads is left out, so a body edit that leaves those facts alone leaves the summary's bytes
+   alone (the early cut-off below). (CR6-S8)
+3. **A consumer declares what it read of the recomposed result** (native's `context-of` and j2g's door are the two in-tree
+   precedents): a unit's later stage is keyed by its by-name key and the digest of the recomposed facts it read, its own and
+   its named units', not by the §16.8 content key. A change elsewhere that does not change those facts moves nothing. (CR6-S9)
+4. **The whole-program analysis stays, as the oracle and the fallback.** Each analysis keeps today's whole-program form
+   (`:whole`). The judge of a summary analysis is that its recomposed result equals the whole form's on every sample and corpus
+   it runs on, byte for byte as data; an analysis with no summary yet, or a summary refused (CR6-S23), runs whole. (CR6-S10)
+
+#### 39.11.2 What reads the whole program today
+
+| # | analysis | where | what it reads of the program | how it iterates |
+|---|---|---|---|---|
+| A1 | CR4b's census: the statics' classes and the P3 rung | `arbace/kernel/cgo/census.ae:436` (`census`), facts at `:268` (`function-facts`), classes `:454-467`, rungs `:472-484` | every function's facts (callees, statics' fates, causes) and every `unit.var`'s initializer walk | the P3 fixpoint over facts (already summaries) |
+| A2 | cgo's plain tier | `arbace/kernel/cgo.ae:4540` (`translate-program`): `run` `:4581-4590`, the gvars loop `:4592-4595`, needs-t `:4597-4599`, `gvar-candidates` `:4473` | every function's **body**, raised again at each turn (`try-all` = `raise-fn` on every definition) | **a fixpoint over bodies**: up to 9 raises of every function a turn of the gvars loop, up to 7 turns, then 2 more raises |
+| A3 | c2r's reach | `arbace/kernel/c2r.ae:4631` (`reachable`), roots `:5552` | the census's callees, every function's fn-refs and obj-refs, every `unit.var`'s initializer | a walk over edges (summary-shaped) |
+| A4 | c2r's escapes | `arbace/kernel/c2r.ae:5299-5352` (`escapes`), used by `nested-frames` `:5377` and the fesc `:5815` | **every operation of every translation unit** in one list | **a dataflow over all bodies together**, up to 8 passes over the whole list |
+| A5 | c2r's nested frames | `arbace/kernel/c2r.ae:5354` (`nested-frames`: `succ` `:5365-5370`, `reenters?` `:5371-5376`) | the census's call graph, the address-taken set | a walk per top over edges |
+| A6 | c2r's V set, statics, structs | V `:5890-5899`, statics `:5881-5888`, structs `:5930`, va_list names `:256` | printed functions' callees; statics' initializers; types | fixpoints over per-item facts |
+| A7 | cf2g's statics | `arbace/c/cf2g.ae:780` (`translate`): `:tls` `:786`, `:compiled` `:787`, data runs and inits numbered in program order, `G[index]` | the whole node program's commands and the link's indices | one pass, but every function's code names indices the link gave |
+| A8 | the passes' inline | `arbace/kernel/passes.ae:1184` (`inline-pass-unit`), leaf `:1107`, `discharges` `:1126`; the unit-wide thread flag `:1276` | each callee's passed body (a leaf's value form) | callees first, recursively (a recursion refused) |
+| A9 | native's unit facts | `arbace/kernel/native.ae`: `unit-wrets` `:1687-1708`, `unit-callees` `:1898`, `fn-aliases` `:1673`, the address-taken set `:1975-1978`; `context-of` `:1944` | every returning function's yields (`wide-value-type` again at each turn), every function's frame, every fn-ref | a least fixpoint over calls whose step reads bodies |
+| A10 | native's image (the executable) | `arbace/kernel/native/exe.ae`: `layout` `:85`, `reach` `:671`, `emit-program` `:991` (handlers, threads, symbol names counted over the reached functions, the soft-float closure `:1050`) | every static in the program's order; every reached function | the layout is a fold in program order: an address depends on every static before it |
+| A11 | the managed compilers' closures | `arbace/kernel/managedc.ae:1023` (`compile-op`, one unit operation a package, its key `unit-key` `:1043`); OCaml `managedc/ocaml.ae:247` (`needs`) and `:277` (`program`); Haskell `managedc/haskell.ae:530` (`all-refs`, within a module); Scheme `managedc/scheme.ae:239` (`imports-of`); Python and JavaScript packages by key | another unit: its name and key only (OCaml's `.unit` file: name, key, the units it names) | the program's closure over `.unit` files (OCaml); none in the compiler |
+| A12 | j2g's closed world (not in this slice's list; found by the sweep) | `arbace/j2g/prune.ae:177` (class reach, conditions to a fixpoint), `arbace/j2g/reach.ae` (RTA over the analyzed code), leaf classes (J2G-SPEC §5.3), `arbace/j2g/split.ae` (SCCs), `arbace/j2g/main.ae:1712` (stand-ins' roots) | every class's analyzed code | a worklist over the world; its store (`arbace/j2g/store.ae`, DH3b) keys a class by its text and the questions it asked of the world |
+
+Local fixpoints are not in the table: javaemit's types (`arbace/kernel/javaemit.ae:476`, one method), Haskell's `all-refs` (one
+module), the passes' flow (one command).
+
+#### 39.11.3 The summaries
+
+5. **A summary is EDN, one map a unit**, printed as §2 prints a map (keys in their text's order), held as a `.aeb` section when
+   CRS20's store holds the unit (US-D1). Its header names the unit, the analysis and the analysis's version:
+   `{:unit NAME :analysis :c-fn :version 1 :facts {...}}`. Names are §16.8's unit names; references to other units are by
+   name, never by index or id. (CR6-S11)
+6. **The C function's summary** (`:c-fn`, the structured dialect's `unit.defn`; read by A1-A6): (CR6-S12)
+
+   | field | from | read by |
+   |---|---|---|
+   | `:causes {:machine #{} :p2 #{} :p3 #{}}` | census's `function-facts` | A1, A2, c2r's rungs |
+   | `:callees #{NAME}` `:indirect-call bool` | the same | A1, A3, A5, A6 |
+   | `:fn-refs #{NAME}` `:obj-refs #{NAME}` | c2r's `fn-refs`, `obj-refs` | A3, A5 (the address-taken set is their union) |
+   | `:static-fates [[KEY FATE] ...]` | census | A1, A2's gvars |
+   | `:unsafe-own bool` `:variadic bool` | c2r's printing (an unsafe block of its own) | A6's V set |
+   | `:escapes #{[TAG :return] [TAG :global] [TAG :atexit]}` with `:param-returns #{I}` | A4 made per function (CR6-S15) | A4's consumers |
+   | `:plain-cond {:own :if-plain :if-needs-t :if-gvar :uses-t :calls :static-refs}` (CR6-S14) | cgo's `raise-fn` split (CR6-S14) | A2 |
+
+7. **The static's summary** (`:c-static`, a `unit.var` or a flat static): `{:key :t :size :align :ro :tls bool :address-init bool
+   :init-refs {:f #{} :v #{}}}`; read by A1's classes, A3, A6's statics, A10's layout. (CR6-S13)
+8. **cgo's plain tier from summaries.** A function's raise reads the program in three things only: whether a callee is plain
+   (`cgo.ae:1541`, `:2441-2444`: a plain callee is called directly, and a call of one with another number of arguments makes
+   the caller machine), which callees take t (`:1518`, `:1567`, `:4215`: a VLA in a nested block beside a callee that takes t
+   makes it machine) and which statics are Go variables (`:2151`, `:4179`). The split: `raise-fn` run once under the answers
+   "every callee plain, none takes t, every candidate a Go variable", the reasons that hold only under one of those answers
+   recorded instead of thrown, as `:plain-cond {:own CAUSE-or-nil :if-plain #{CALLEE} :if-needs-t bool :if-gvar #{STATIC}
+   :uses-t bool :calls #{NAME} :static-refs #{NAME}}`. Recomposed: `gvars` and `plain` the greatest fixpoint, from every
+   candidate and every function, of `plain = {f | own(f) nil, if-plain(f) ∩ plain empty, if-gvar(f) ∩ gvars empty, not
+   (if-needs-t(f) and calls(f) ∩ needs-t non-empty)}`, `gvars = candidates − ∪{static-refs(f) | f ∉ plain}`, `needs-t` the
+   least fixpoint `{f ∈ plain | uses-t(f) or calls(f) ∩ needs-t}`: the loops of `:4581-4600` with their sets, over summaries.
+   Each function is then raised **once**, with the answers. Until the split is built, A2 keeps its loop (the fallback, CR6-S10).
+   Its judge (CR6-S10): the plain set, the gvars, needs-t and the package's forms equal to the loop's. (CR6-S14)
+9. **c2r's escapes per function.** `escapes` follows a tag through one function's operations (the parents' innermost
+   `unit.defn` names the function of a return); its fixpoint is over values within a function, and its 8 passes over the
+   program's whole list are only the shape of the code. Made per function: the tags seeded in it, where they go
+   (`:return`, `:global`, `:atexit`), and which parameters flow to a return (`:param-returns`), so that a tag passed to a
+   function and returned is followed through the summary. (CR6-S15)
+10. **The flat function's summary** (`:flat-fn`, a `core.code`; read by A8-A10): `{:frame (callee-frame) :wret-local [TYPE |
+    [:call NAME] | :indirect ...] :calls #{NAME} :fn-refs #{NAME} :indirect-call bool :thread-maker bool :leaf (nil | {:why W} |
+    {:value FORM :needs [...] :attrs {...}})}`. The leaf's value form is the body itself, small by `max-inline-ops`; a caller's
+    inline reads it, so inline stays a stage keyed by its callees' leaf summaries (CR6-S9), as its `:content` declaration says. (CR6-S16)
+11. **The image's relocations.** A10's layout gives each static its address in the program's order, and native's code holds
+    indices and addresses as immediates (BACKEND-PILOT §28.4: a second program kept 1 of 145 of musl's functions). A
+    function's emitted code is per unit only when its indices and statics' addresses are relocations, resolved at the link (the
+    executable's target already relocates calls by symbol: `exe.ae`'s `:relocs`); this is CR12-P76 (b), and this plan
+    recommends it at the same time as the layout's summary (US-D4). The layout itself stays a program-wide fold over the
+    statics' summaries (size, align, ro, tls) in link order: cheap, and the one recomposition whose result moves with any
+    insertion, which is why no code may hold its result as an immediate. (CR6-S17)
+12. **The managed crops' summaries already exist**, as their units' keys and names: OCaml's `.unit` file (name, key, the units
+    it names) is a summary and its program's closure a walk over summaries; Scheme's packages by key (§32.7) share racket/base
+    between programs; Python and JavaScript compile one module a package by key. What they lack is only the store's place
+    (CR6-S20) and, for Haskell, the selection of closures (hsi's dump's, the program's) made per module: a module's exported
+    closures and what each reaches of other modules' (its `all-refs` restricted to the module's globals, US-D5). (CR6-S18)
+13. **j2g** is out of this plan's build but in its rule: its reach (RTA) is a fixpoint over the world's classes; a class's summary
+    would hold its declared supertypes, its methods' call and allocation sites by name (the RTA's edges), its constant strings'
+    class names (prune's tokens) and its metadata roots; leafness is a recomposed fact (no class of the world extends it) and
+    enters a class's translation as one of the store's questions (DH3b's door already asks it). (CR6-S19)
+
+#### 39.11.4 Recomposition and what an edit redoes
+
+14. **The summaries' graph** is §16.8's reference graph, its strongly connected components by Tarjan's (`units.ae`'s
+    `content-keys` computes them already). Each recomposition is a monotone fixpoint on a finite lattice, solved component by
+    component in reverse topological order, within a component by iteration: the P3 rung (descending), V (ascending), needs-t
+    (ascending), reach (ascending, from the roots), the plain set (descending), the wide returns (`:any` → type → nil). A
+    component's result is stored with the digest of its members' summaries and its successors' results. (CR6-S20)
+15. **An edit** (CR6-S21):
+    - *a body edit whose summary is equal* (byte for byte): that unit's per-unit stages again, nothing else. The summary stage
+      runs on the edited unit (its by-name key moved), its output compares equal, and every consumer's key (CR6-S9) is unchanged;
+    - *a summary change*: the component holding the unit recomposed, then each component after it in the order whose inputs
+      changed, until a result compares equal (the early cut-off); each consumer whose declared reads changed runs again: for
+      the rungs and V its callers, transitively, but only where the rung moves; for native's emission its direct callers
+      (their call plan reads its frame) and, when its address is taken, the functions that call through a pointer; for inline
+      its direct callers;
+    - *a new unit*: its summary, the components it joins or links, and the link (numbering, layout); with relocations (CR6-S17)
+      no other function's code moves.
+16. **The link and the layout run whole, over summaries**, as §16.8 says of `link-commands`: they are the cheap recompositions
+    and the ones every insertion moves. (CR6-S22)
+17. **What is not compositional, and its answer** (CR6-S23):
+    - mutual recursion across units: one component, one fixpoint over its members' summaries (never their bodies); the
+      component is the unit of recomputation;
+    - cgo's plain loop as it stands (A2): its inputs are not a summary until `raise-fn` records `:plain-cond` (CR6-S14); until then
+      the whole fallback;
+    - a fact of the whole program that no unit owns: the thread flag (PS6: a program naming `__clone` inlines nothing) and the
+      executable's handlers (`__restore_rt`): a summary bit OR'd over the reached units, recomposed;
+    - order: the layout's addresses and the link's indices (CR6-S17, CR6-S22);
+    - Clojure's late binding and macros (doc/CORE-SURVEY.md, "What Arbace has to add"): a var's value and a macro's expansion are
+      read across units; their summaries are the read sets (the edge a compiled use needs), not in this plan;
+    - an analysis that refuses a summary (an operation its summary stage has no rule for): `{:refused WHY}`, and the program's
+      analysis runs whole, counted.
+
+#### 39.11.5 Where summaries sit in §39's stores
+
+18. **The key** of a summary is the SHA-256 of `"arbace-summary 1\n"`, the analysis's name and version, the digest of its stage's
+    code K(S) (§16.8's rule: the namespaces it loads, as the native store's emitter part), and the unit's by-name key. The store
+    is `STORE/summary-ANALYSIS/K(S)/KEY.edn` (§16.8's layout for `flat-lower`), one summary a file, written beside its place
+    and renamed (the native store's rule). A recomposed component's result: `STORE/recompose-ANALYSIS/K(S)/DIGEST.edn`. (CR6-S24)
+19. **Nothing of it reaches the gate's planner** (CR6-D11 (a)'s rule): a step is keyed by its declared inputs, never by a store's
+    contents; a store makes a step faster, never decides whether it runs. The caches table gets one row a store, as
+    j2g-classes': `{:path ".tmp/unit-summaries" :where :main :owner "arbace.kernel.units (summaries)" :rule [:size 2 :lru]
+    :cheap true :shared true :doc "..."}` (US-D6 for the size). (CR6-S25)
+20. **The proof of a store** is the native store's: `..._CHECK=1` derives each kept summary again and refuses a difference by
+    name; and the judge of CR6-S10 (recomposed = whole). Each gets its negative controls: a summary field left out (the judge
+    must name the analysis and the unit), a stale summary kept under a moved key (the check must refuse it), a consumer that
+    reads a fact it did not declare (the stage's own check, as §16.8's "declared by name" check). (CR6-S26)
+
+#### 39.11.6 Measured (2026-12-22, 17:42-17:46 UTC, the VM: arm64, stage 0, one thread `ARBACE_KERNEL_JOBS=1`, under heavy-lock)
+
+The probe (`.tmp/usum/probe.ae`, not committed) times each analysis inside one process with `System/nanoTime` and counts the calls
+into bodies by wrapping their vars. Three programs: **c-sample** (test/core/kernel/c-sample.c, and its flat unit c-sample.core),
+**c2r-sxj** (test/core/kernel/c2r-sxj.c, c2r-sample's largest file, 11,080 bytes), **bzip2** (the bound sample's flat world, bzip2
+with musl linked, `.tmp/core-bound/bzip2.core`, 7,503,018 bytes, key 5b3d8f6b…). Memory is the runs' peak, 2.30 GB (the C
+programs) and 3.29 GB (all four), of which stage 0 and the loaded namespaces hold about 1.4 GB of heap before the first program;
+the heap after each program moved by less than 30 MB, so no analysis's own memory is told apart.
+
+| program | analysis | today, whole | one function's share with summaries | the summaries |
+|---|---|---:|---|---:|
+| c-sample (4 functions) | census | 33 ms (function-facts 15 ms, asm-volatile 6 ms) | 1 + 0.5 callers on average (37.5%: four functions) | 623 bytes, 1.1% of the unit's text |
+| | cgo, one turn of the plain loop | 161 ms; raise-fn 4 calls, 55 ms; census twice, 63 ms | one raise of 4 | (with census's) |
+| | c2r | 206 ms: translate-fn 4 calls 38 ms, census 32, nested-frames 15, escapes 2 calls 11, reach 11 | | |
+| | native's facts (c-sample.core) | wrets 3 ms, callees 6 ms | 1.75 of 4 (43.8%) | 704 bytes, 2.0% |
+| | passes | inline 107 ms (nothing inlined); the pipeline 134 ms | | |
+| c2r-sxj (43 functions) | census | 432 ms (function-facts 160 ms, asm-volatile 64 ms) | 2.07 of 43 on average (4.8%), at most 5 | 5,642 bytes, 1.0% of 590,539 |
+| | cgo, one turn | 1,382 ms; raise-fn 43 calls, 437 ms; census twice, 614 ms | one raise of 43: 10 ms of the turn's 437 | |
+| | c2r | 1,822 ms: translate-fn 43 calls 332 ms, census 367, nested-frames 123, reach 85, escapes 2 calls 80; the rest (about 835 ms) the unit's other scans (attributes, shims, types) | translate-fn of one: 7.7 ms on average | |
+| bzip2 (246 code commands, 813 functions) | reading the unit | 4,226 ms | (CR6's per-unit reading) | |
+| | the call graph | 434 ms | inline and wrets: 3.8 of 246 on average (1.5%), at most 37 | |
+| | native's facts | wrets 453 ms (no wide return: a walk of every function), callees 1,029 ms | native's context: 5.4 of 246 (2.2%), at most 44 | 49,659 bytes, 0.66% |
+| | the executable's program, layout, reach | 28 ms, 9 ms, 83 ms; 49 of 268 code commands reached | one static grown 16 bytes moves 5 of 49 statics' addresses | |
+| | native code's indices | 201 of 246 code commands name a function or a static by its index | a renumbering moves 82% of the emitted functions without relocations (CR6-S17) | |
+| | passes | inline 22.2 s over the whole unit (122 leaf tests 429 ms; nothing inlined: setjmp 290, no code or a recursion 202, a frame in memory 38) | | |
+| cgo-ops-arith.c (31 functions; amd64) | cgo's whole `translate-program` | 20.7 s; raise-fn 93 calls, 3 a function, 6.3 s | one raise of 31 | |
+| pass-sample.c (15 functions; amd64) | the same | 8.2 s; raise-fn 60 calls, 4 a function, 4.1 s | one raise of 15 | |
+| OCaml's library (an earlier run's output, jl1220's `.tmp/core-mcocaml`, not run here) | managedc's `.unit` summaries | the program's closure over them | a body edit: its unit's package; the names it needs move the program's main only | 575 units, 69,740 bytes (121 a unit), 3.3 references a unit, at most 14 |
+
+"One function's share" is 1 plus its transitive callers (a summary change that moves the caller's result too, the worst case),
+averaged over the functions; "direct callers" alone are 1.0 to 1.1 on average. A body edit that leaves the summary equal redoes 1.
+
+**cgo's whole `translate-program`**, the row the VM could not run: measured on the amd64 host, at a load of about 30, the store off, with
+musl's library at the checkout's key (§39.11.8's table is of the same runs).
+
+**What the numbers say.** The program steps proper (rungs, V, reach, the layout) are milliseconds over facts; the cost of the
+whole analyses today is the walks over every body that make those facts again on each run (census, escapes twice, census twice
+in cgo, wrets' walk, callees' frames) and the re-raising in cgo's loop. A summary is about 1% of its unit's text. One function's
+edit would redo 2 to 5% of the functions of the two larger programs at worst, and 1 when its summary does not move.
+
+#### 39.11.7 Decisions for the user (not ruled; the plan carries the recommendation)
+
+- **US-D1. The summary's form.** (a) EDN text, one file a summary; (b) a `.aeb` section beside the unit's. *Recommended: (a)
+  first* (summaries are small; §39's store holds text), (b) when CRS20's store holds units encoded.
+- **US-D2. The grain.** (a) a function (a structured `unit.defn`, a flat `core.code`); (b) a translation unit. *Recommended:
+  (a)*: §16.8's units are top-level forms, and a translation unit's summary moves with any function of it.
+- **US-D3. cgo's plain loop.** (a) split `raise-fn` (CR6-S14) as the first build; (b) keep the loop whole and cache its result by the
+  program's content key. *Recommended: (a)*: the loop is the one analysis that raises bodies again, and its cost grows with the
+  number of turns (39.11.6: 3 and 4 turns on the two programs measured).
+- **US-D4. Relocations for native's code** (CR12-P76 (b)) with the layout's summary. *Recommended: yes, when the store of
+  emitted functions is turned on*; until then the store stays off, as CR12-P76 recommends.
+- **US-D5. Haskell's selection per module.** (a) per module (CR6-S18); (b) per program, as now. *Recommended: (a)* when the
+  Haskell crop's compiled units go into the store.
+- **US-D6. The store's cap.** (a) 2 GiB, LRU, shared by the worktrees; (b) per worktree. *Recommended: (a)*, as j2g-classes.
+- **US-D7. The order of building.** *Recommended:* the census's summary and A1/A3/A5/A6 recomposed (the facts exist), then c2r's
+  escapes per function (CR6-S15), then cgo's split (CR6-S14), then native's (CR6-S16, CR6-S17), j2g's last (its own store first).
+
+#### 39.11.8 The plan against what is built
+
+**They agree** on the grain (US-D2: a function; the judge's edits make one again, and its callers when its type or its frame moves), on the entry
+(written beside its place and moved), on the proof (made again and compared, refused by name) and its controls, and on the rule that a store
+never decides whether a step runs.
+
+**They differ**, and where they do a summary stage should take what is built:
+
+- **The code in the key** (CR6-S24). The plan puts the stage's code K(S) in the path, STORE/summary-ANALYSIS/K(S)/KEY.edn, and has it name the
+  namespaces the stage loads. Built: DIR/STAGE/KK/KEY, the code inside the key, all loaded namespaces with the executable, the
+  switches and the environment, under the start's stamp. The plan names no stamp and no switches; without the stamp a summary has H1's fault. A
+  summary is `(store/open "summary-ANALYSIS" ...)`, with nothing of its own.
+- **What a consumer read** (CR6-S9). The plan has it declared, and checks a read not declared. Built: it is asked and recorded (CR6-S1), so none
+  is undeclared. The entries show what a declaration would have to list: over c-sample and pass-sample cgo's functions asked 20 kinds of
+  facts, c2r's 32.
+- **cgo's three facts** (CR6-S14) are the three that move between the turns of its loop, as the plan needs. They are not all a raise reads of the
+  program: the other 16 (records, the callees' types, frames, the names taken; :gvar-names moves with the loop) belong in the key of the raise that follows.
+- **The unit's own key** (CR6-S24: the by-name key). cgo and c2r do not have one: they key a function by its text in its own numbers (§39.6), flatc
+  by its references' first appearance (§39.4). A `:c-fn` summary read off the structured unit must renumber it so, or every
+  function after an edit gets a new key.
+- **Indices** (A7, CR6-S17). flatc's text no longer holds them: they are marks, filled at the link, so a renumbering moves none of its entries but
+  those kept exactly. The plan's relocations are still needed for native's code, and for A7 when cf2g writes.
+- **The place and the cap** (US-D6, CR6-S4). `.tmp/unit-summaries` beside `.tmp/core-kernel/unit-store` would be two stores with two caps. Recommended: one
+  directory, a stage each, one row in the caches table. Neither row exists: this store has no default place yet.
+- **cgo's loop with the store on** (US-D3). Its later turns take the entries of the earlier ones when no answer moved (in the judge's cold run of
+  pass-sample.c 30 of 60 were), so the split saves less than the table says there. It does not change the recommendation.
+
+What the plan's table does not name, from the timing of the functions that translate-program calls, each once (nested calls in
+their caller's time), on the amd64 host with the store off:
 
 | analysis | cgo-ops-arith | pass-sample | a unit's summary would hold |
 |---|---|---|---|
@@ -24557,19 +24801,3 @@ off, at a loaded host; cgo-ops-arith.c (31 functions) and pass-sample.c (16). CR
 
 A program that calls printf has more of musl to link and print: this section's own fixture took 28.7 s with one printf and 6.0 s
 without (two runs, the host loaded). The parts of that were not timed. The largest above is no analysis but a repeated walk (uses-sym?), which one set of names would end without any store.
-
-### 39.11 Decisions (none ruled by the user)
-
-- **CR6-S1, facts by asking.** (a) a list of what a stage reads; (b) the whole program's facts in the key; (c) questions recorded and asked
-  again. Built (c): (a) goes stale at the next change of the stage, (b) makes everything again at any change.
-- **CR6-S2, a program's numbers.** (a) exact numbers in the key; (b) marks or own numbers, trusted by a rule on the text; (c) the same, kept only
-  when equal to the real result. Built (c): (b) gave a wrong program (§39.4), and (a) makes every later function again at a new local. Its
-  price is a second making, only of the units made.
-- **CR6-S3, the code in the key.** (a) the stage's namespaces; (b) every namespace loaded. Built (b), with the start's stamp: a change
-  anywhere in the tools empties the store, never the other way round.
-- **CR6-S4, where it lives and how large.** Off by default, a directory named by the caller, no bound. Recommended when a default is ruled:
-  `.tmp/core-kernel/unit-store`, trimmed as c2j's units are (the layout, two levels, fits that trim; not run on it here).
-- **CR6-S5, the environment.** The tools' prefixes but a named few, against a list of the variables a stage reads. Built the first; a variable of
-  another prefix that a stage came to read would not be seen.
-- **CR6-S6, c2r's store.** It is right, and at these sizes it saves nothing (§39.9). Recommended: keep it for the kernel's translation units,
-  where it is not measured, and leave it out of any default until §39.10's analyses have theirs.
