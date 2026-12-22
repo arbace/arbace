@@ -1521,7 +1521,7 @@ that name, the unit's own static one first, and C's link refuses an undefined on
 c/target/has.tsv is gcc 15.2's answers (gcc's `names_builtin_p`, gcc/c/c-decl.cc: 1 for every builtin function gcc declares), so
 the builder builds the builtins that answer 1: `__builtin_extract_return_addr` and `__builtin_frob_return_addr` (the address
 unchanged, x86-64), `__builtin_ia32_pause` (no effect), `__builtin_return` (the function returns the value its `__builtin_apply`
-block holds, its own return type's class), `__builtin_LINE` (the call's source line: a `#line` before it is not seen),
+block holds, its own return type's class), `__builtin_LINE` (the call's presumed line, as `__LINE__`'s: a main-file call's line under the read's `:line-map`, §10.3, item 415; gcc's and clang's "100 100" for data/c406's run/builtin-line.c),
 `__builtin__Exit` (musl's `_Exit`), `__builtin_complex` (the complex value of its parts). One is not: `__builtin_has_attribute`
 (gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. A name has.tsv does not hold
 answers 0 (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
@@ -1999,8 +1999,8 @@ group whose operands are a digit sequence and at most a string literal (the same
 it are presumed too), and numbers the rest when it executes them; a file with such a directive is parsed for each unit (its
 own positions), not shared (pp.ae's file-cache). A file entered twice in a unit keeps one numbering (one CFile, the last execution's
 at a directive). `arbace.c.check`'s errors of the main file and its lexical pedwarns (`arbace.repr.c.pedantic`'s notes, in the
-read's errors too) apply it; the forms' `:line`, the `__extension__` lines, the annotations' lines and `__builtin_LINE` (§7.9)
-stay raw. Not read: a header's own `#line` (a unit's errors are `FILE:LINE`, raw). C++'s read (repr/cpp) shares the
+read's errors too) apply it; the forms' `:line`, the `__extension__` lines and the annotations' lines stay raw; the builder's
+`__builtin_LINE` applies it to a main-file call (§7.9, item 415). Not read: a header's own `#line` (a unit's errors are `FILE:LINE`, raw). C++'s read (repr/cpp) shares the
 preprocessor and its numbering. c.judge-test `line-directive-presumed` (test/c/judge/line-directive/'s rows).
 **Recommendation, not a ruling:** a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes
 `FILE:LINE:`), the form every judge of ci's reads as the main file's.

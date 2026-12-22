@@ -3477,6 +3477,37 @@
       ;; macro's and a linemarker's number the lines after them (data/c406's pp-*.c: gcc and clang accept each)
       (is (= [nil [[5 900]] [[4 1000]]] (mapv #(:line-map (rd %)) ["pp-line-inactive.c" "pp-line-macro.c" "pp-linemarker-line.c"]))))))
 
+;; item 415 (c406's finding, main 2026-12-22): __builtin_LINE is the call's presumed line, as __LINE__'s (gcc's fold_builtin_LINE), not
+;; the form's raw line (8 before). test/c/judge/line-directive/run/: data/c406's run/builtin-line.c byte for byte, read, linked with
+;; musl and run on cirun as link-884-run's programs; answers.tsv's gcc 15.2 and clang 23 columns (x86_64, gnu23 -O0) and ci's
+(deftest builtin-line-presumed
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (let [h (host/load-host "test/c/host")
+        root (System/getProperty "user.dir")
+        lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+        dir "test/c/judge/line-directive/run"
+        w (str root "/.tmp/ci-judge-test-builtin-line")
+        rows (for [l (rest (str/split-lines (slurp (str dir "/answers.tsv"))))] (str/split l #"\t"))
+        answer (fn [p sd]
+                 (let [u (run/read-unit h [(str "-std=" sd) "-w"] dir (str p ".c"))
+                       r (when (= :ok (:status u))
+                           (with-bindings {(resolve 'arbace.c.run/*musl*) lib
+                                           (resolve 'arbace.c.runtime/*link-id*) (str "judge/line-directive/" p "/" sd)}
+                             (run/nodes [u])))]
+                   (if (not= :ok (:status r))
+                     (str "error: " (or (:message r) (:errors u)))
+                     (let [nodes (str w "/" p "." sd ".nodes")
+                           _ (put-files w {(str p "." sd ".nodes") (:text r)})
+                           pb (ProcessBuilder. ^java.util.List [(or (System/getenv "CIRUN") ".tmp/ci/cirun") nodes])]
+                       (.directory pb (java.io.File. ^String root))
+                       (.redirectError pb (java.io.File. "/dev/null"))
+                       (let [pr (.start pb) out (slurp (.getInputStream pr)) st (.waitFor pr)]
+                         (str (pr-str (str/replace out #"\n$" "")) " status " st))))))]
+    (is (= 1 (count rows)))
+    (doseq [[p sd gcc clang ci] rows]
+      (is (= gcc clang ci) (str p ": ci's column is gcc's"))
+      (is (= ci (answer p sd)) p))))
+
 ;; item 405 (c282's finding, main 2026-12-22): a `const char *` passed to a `char *` parameter. gcc 15.2 and clang 23 (data/c282's
 ;; chk/, discarded-const.c byte for byte) warn at line 5 and refuse it under -pedantic-errors. ci's checker has that mode (its
 ;; pedwarns, errors under -pedantic-errors: the dg judge's and the annotations' reads) and diagnoses it there already (ptr-conv!'s
