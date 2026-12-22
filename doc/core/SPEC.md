@@ -15753,7 +15753,10 @@ passes a caller's CORE_OCAML_FIBERS to the evaluator's side alone, every other C
 ocaml-fibers-env case, failing on 710c62691's ocaml-run, where the switch never reached a run, and on a mutant that gives it
 to the reference's side too).
 
-### 23.14 The decision o24 adds (CR11-O29), not taken: what is built carries the recommended option
+### 23.14 The decision o24 adds (CR11-O29): (a), the user, 2026-12-22, an exception to 704-1 (b)
+
+Ruling 704-1 (b) gives OCaml's effects the heap route in the evaluator (§19.3, §19.8); under `CORE_OCAML_FIBERS=core` they run on
+coroutines all the same, since oi's machine keeps no frames on the heap. The user allowed it as an exception (2026-12-22 21:28 UTC).
 
 The brief named it CR11-O27; that number is §23.12's (the record's fallbacks), so it is CR11-O29.
 
