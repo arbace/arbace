@@ -2,6 +2,8 @@
 # each with its errors, run by the core's evaluator over pyi's machine and by pyi's loop (bin/core-kernel python-run-sample), whose
 # outputs must be equal, and none of whose code objects may leave one of them to pyi's loop. Every instruction of the
 # list but print-expr and exit-init-check, which no module compiled whole holds (python_run_ir.ir has them), is below.
+# py-own-f-1222: where pyi itself was not CPython 3.14.10, the program checks CPython's answer (expect) and ends with status 1
+# when one differs (python-run-sample requires status 0).
 from __future__ import annotations
 
 import collections.abc as abc
@@ -9,6 +11,13 @@ from collections import OrderedDict as Ordered, deque
 from string import *
 
 flag: int = 1
+cpython_differs = []
+
+
+def expect(what, got, want):
+    """CPython 3.14.10's answer want for what, by reading its source (py-own-f-1222): a difference kept for the end"""
+    if got != want:
+        cpython_differs.append((what, got, want))
 
 
 class Point:
@@ -190,6 +199,33 @@ try:
     g.send(1)
 except StopIteration as e:
     print("chain", e.value)
+
+
+class NoThrow:
+    """a receiver without throw: an exception thrown in is raised at the yield-from (py-own-f-1222, the review's F2)"""
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return "nt"
+
+
+def thrown_end():
+    r = yield from NoThrow()
+    return r
+
+
+g = thrown_end()
+next(g)
+stop = StopIteration(1)
+stop.value = 99
+try:
+    g.throw(stop)
+except StopIteration as e:
+    print("thrown end", e.value)
+    # CLEANUP_THROW (Python/bytecodes.c): the value is the exception's value member, not its first argument
+    expect("a StopIteration thrown into a yield-from", e.value, 99)
 
 
 def wrong():
@@ -526,3 +562,8 @@ for value in (box, 5):
         del value.a
     except AttributeError as e:
         print("del", e)
+
+if cpython_differs:
+    for what, got, want in cpython_differs:
+        print("not CPython's answer:", what, "is", repr(got), "where CPython gives", repr(want))
+    raise SystemExit(1)

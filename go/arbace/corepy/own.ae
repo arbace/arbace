@@ -2,7 +2,7 @@
 ;; the count of its fallbacks named them, now run by the evaluator itself from the unit's operation. Each step takes its operands
 ;; from the slots the unit's operation names, puts its results where the unit has them and decides where the frame goes on; the
 ;; work on the operands' values is pyi's, the one function pyi's own instruction calls too (py's Aot* over values; py-own-f-1222:
-;; get-yield-from-iter the last spelled here). yield-value is run.ae's.
+;; none spelled here). yield-value is run.ae's.
 (in-ns 'go.arbace.corepy) (go/file "own.go" :imports [
     [py "arbace/py"]])
 
@@ -58,18 +58,17 @@ its order.\n" ^error [^{:tag (* py/Frame)} f ^int before ^int after]
 the receiver (py.AotSendTo); one the receiver yields is handed out (yielded), the frame suspended at this same instruction
 (PC set back to it, the receiver kept), which runs again when it is resumed; the receiver's end leaves its value in its place.
 Entered again it may find the send done (py.AotDelegated: pyi's resume runs a chain's innermost generator itself) or an
-exception thrown into it (py.AotThrown: a StopIteration is the receiver's end, any other raised here).\n"
+exception thrown into it (py.AotThrown; py.AotThrownEnd: a StopIteration is the receiver's end, its value the expression's,
+any other raised here).\n"
          [^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f] :results [^py/Object yielded ^error err]
   (let [(values y r done derr) (py/AotDelegated f)
         v (py/AotPop f)]
     (when (not done)
       (if [thrown (py/AotThrown t f)] (!= thrown nil)
-        (let [(values x ok) (assert (* py/Raised) thrown)]
-          (when (or (not ok) (not (py/IsInstance (.-Exc x) py/StopIterationType)))
+        (let [(values x ok) (py/AotThrownEnd thrown)]
+          (when (not ok)
             (return nil thrown))
-          (set! r py/None)
-          (when (> (len (.-Items (.-Args (.-Exc x)))) 0)
-            (set! r (aget (.-Items (.-Args (.-Exc x))) 0))))
+          (set! r x))
         (set! (values y r derr) (py/AotSendTo (top f 1) v))))
     (when (!= derr nil)
       (return nil derr))
@@ -83,16 +82,13 @@ exception thrown into it (py.AotThrown: a StopIteration is the receiver's end, a
     (py/AotPush f r)
     (return nil nil)))
 
-(go/func ownYieldFromIter "ownYieldFromIter is get-yield-from-iter ([o] -> what yield-from delegates to): a generator or a coroutine as it is (a
-coroutine only in a coroutine's code), else iter(o); pyi's opGetYieldFromIter (gen.go).\n" ^error [^{:tag (* py/Frame)} f]
-  (let [o (top f 1)]
-    (when [(values _ ok) (assert (* py/Generator) o)] ok
-      (when (and (== (.Type o) py/CoroutineType) (== (bit-and (.-Flags (.-Code f)) (bit-or py/CodeCoroutine py/CodeIterableCoroutine)) 0))
-        (return (py/Raise py/TypeErrorType "cannot 'yield from' a coroutine object in a non-coroutine generator")))
-      (when (!= (.Type o) py/AsyncGeneratorType)
-        (return nil)))
-    (let [(values it err) (py/GetIter (py/AotPop f))]
-      (return (result f it err)))))
+(go/func ownYieldFromIter "ownYieldFromIter is get-yield-from-iter ([o] -> what yield-from delegates to): py.AotYieldFromIter, o replaced
+unless it is kept.\n" ^error [^{:tag (* py/Frame)} f]
+  (let [(values it kept err) (py/AotYieldFromIter f (top f 1))]
+    (when kept
+      (return err))
+    (py/AotPop f)
+    (return (result f it err))))
 
 (go/func ownCallEx "ownCallEx is call-ex KW ([callable args kwargs?] -> the call's value, or the callee's frame to push).\n" ^error [^{:tag (* py/Thread)} t ^{:tag (* py/Frame)} f ^int kw]
   (let [^{:tag (* py/Dict)} d nil]
