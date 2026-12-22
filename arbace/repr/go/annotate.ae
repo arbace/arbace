@@ -942,6 +942,15 @@
                          ", which the loader cannot find (:mode " (:mode l) ", :cwd " (:cwd l) "): " (:msg r))
                     {:refused :not-found :packages (mapv (comp :not-found second) nf) :msg (:msg r)}))))
 
+(defn only-unheld
+  "fail-open-3-1222: the ids NAME/KEY of the --only set (nil: none) of corpus nm whose KEY neither the helper's dumps (hkeys) nor
+  the loader's jobs (jkeys) hold, as missing results {:key :missing}."
+  [nm only hkeys jkeys]
+  (let [pre (str nm "/")]
+    (vec (for [id (sort only) :when (str/starts-with? id pre)
+               :let [k (subs id (count pre))] :when (not (or (contains? hkeys k) (contains? jkeys k)))]
+           {:key k :missing "an --only id with no dump (neither the helper's nor the loader's)"}))))
+
 (defn- check-corpus
   "per dump of corpus spec: E-tree, raw, E-ann, E-forms (-main's check). only (GT8, --only): nil, or the set
   of ids NAME/KEY the check is restricted to (the others' dumps neither checked nor missing; a selected
@@ -977,10 +986,14 @@
                    work)
         rs (mapv #(.get ^java.util.concurrent.Future %) futs)
         jkeys (set (map :key js))
-        missing (vec (for [[k p] (sort helper) :when (not (jkeys k))]
-                       {:key k :path p :missing (if-let [r (some #(when (= k (:key %)) %) results)]
-                                                  (str "the loader: " (:status r) " " (:msg r))
-                                                  "no such dump from the loader")}))
+        missing (vec (concat
+                       (for [[k p] (sort helper) :when (not (jkeys k))]
+                         {:key k :path p :missing (if-let [r (some #(when (= k (:key %)) %) results)]
+                                                    (str "the loader: " (:status r) " " (:msg r))
+                                                    "no such dump from the loader")})
+                       ;; fail-open-3-1222: an --only id of this corpus with no dump, the helper's nor the loader's (a dump gone or
+                       ;; renamed, a stale subset), was dropped unsaid
+                       (only-unheld nm only (set (keys helper)) jkeys)))
         helper-failed? (fn [r] (= "fail" (first (get hres (or (:tsv-key (some #(when (= (:key r) (:key %)) %) js)) (:key r))))))
         known? (fn [r] (known-difference? known r))
         by (fn [k] (filter k rs))
