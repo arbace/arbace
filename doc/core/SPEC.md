@@ -22861,7 +22861,32 @@ emitted for both ISAs and none was run. All 195 were built and emitted, with no 
 - amd64: 110 of the 195 programs had a function refused, all of the temporaries' class: musl's atan2 and atan2f in 110, and
   fmodl and decfloat in 22 (the sparse ones). 264 functions in all.
 - arm64: 3 programs (the complex ones above), main alone.
-After the two cures, none of those programs has a function refused on either ISA (below, "The proof").
+After the two cures the 112 programs that had a refusal were emitted again on both ISAs, at b5b3e5cdb (15:17 to 16:42 UTC):
+112 programs, no function refused on either ISA, and no emitter error. fmodl and decfloat were the same class as atan2. fmodl
+has `y == 0 || isnan(y) || ...`, and isnan of a long double is a call of __fpclassifyl. decfloat (floatscan) has
+`... >= 2 && !fmodl(frac, 1)`. With `--andor-hold`, a sparse program's amd64 emission refuses fmodl, decfloat, atan2 and
+atan2f again.
+
+**The runs** (arm64 hardware, at b5b3e5cdb, `mlir-flat run LIST native`, 16:44 to 17:12 UTC). 60 programs from the census's
+195, spread across its directories, 12 of them sparse. Each was emitted with every function native, main included.
+- 59 equal the evaluator in output and status.
+- The other, Async/CPU/microbench-linalg-async-parallel-for.mlir#1, prints a measured time (rtclock): 9.89 on the evaluator,
+  29.9 natively. Its other lines and its status are equal.
+- 0-d-vectors.mlir#1 failed the judge on the evaluator and natively alike: a 0-d constant_mask, cured by mlir-mask-1222.
+
+The 12 sparse programs were also emitted with `--regs loop` and run in both modes. In every one:
+- every function is native, and output and status equal the evaluator's;
+- loop's code is 3.4% fewer words than off's;
+- wall time is the same within noise (about 1 s each, against the evaluator's 0.4 s: loading and checking an image of 1.2
+  million words dominates programs this short).
+
+**Decisions not ruled** (mlir-native-1222, recorded here and not ruled):
+- The cure frees the left side's temporary in one place, scf.and's and scf.or's allocator-off branch, and nowhere else. A
+  call of a long double needs all six temporaries, so any other construct that holds one across a call is still refused
+  on amd64. The census found none.
+- A far float slot costs two instructions (mov-imm and add) at every access past the reach. The alternative, a second base
+  register for the far half, was not taken: it would cost a register in every function to serve MLIR's mains alone.
+- The census covered 195 of 851 lowered files, an even sample by directory, not all of them.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
