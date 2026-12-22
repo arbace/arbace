@@ -1404,7 +1404,8 @@ own_verdicts() {
     # native-only test (`native;`, no `bytecode`) is judged at oi's level by its .reference too, those that test what the native
     # back end alone does listed in test/ocaml/own-verdict.edn
     hdr=$(awk '!t && /^\(\* TEST([ \t]|$)/ { t = 1 } t { print } t && /\*\)/ { exit }' "$(test_src "$id")")
-    st=$(printf '%s\n' "$hdr" | awk '/exit_status *= *"[0-9]+"/ { match($0, /"[0-9]+"/); print substr($0, RSTART + 1, RLENGTH - 2); exit }')
+    # (a here-string, not `printf | awk`: awk's exit broke the pipe under pipefail when printf wrote a block over 1 KB in two writes)
+    st=$(awk '/exit_status *= *"[0-9]+"/ { match($0, /"[0-9]+"/); print substr($0, RSTART + 1, RLENGTH - 2); exit }' <<< "$hdr")
     ref=$TESTS/$id.reference
     # a test whose check is its hook (OC203 (a)): the hook's pass, as hook_check writes it
     if [ -f "$TESTS/$id.check-program-output" ]; then
@@ -1830,7 +1831,7 @@ o2j_shard() {
     if [ "$st" = 3 ]; then
       local tid; tid=$(awk -F'\t' '$2 == "timeout" { id = $1 } END { print id }' "$res")
       if [ -n "$tid" ]; then
-        local tl; tl=$(awk -F'\t' -v id="$tid" '$1 == id' "$list" | head -1)
+        local tl; tl=$(awk -F'\t' -v id="$tid" '$1 == id { print; exit }' "$list")
         grep -v -F "$tid$(printf '\t')timeout" "$res" > "$res.new" || true; mv "$res.new" "$res"
         local tid2 out files argv0 args
         IFS=$'\t' read -r tid2 out files argv0 args <<< "$tl"
@@ -1956,8 +1957,8 @@ cmd_check_aot() {
     fi
     if [ -n "$hw" ]; then printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$hw" >> "$out.new"; continue; fi
     if [ -s "$d/cstubs.why" ]; then printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$(cat "$d/cstubs.why")" >> "$out.new"; continue; fi
-    st=$(awk -F'\t' -v id="$id" '$1 == id {print $2}' "$O2J/results.tsv" | head -1)
-    secs=$(awk -F'\t' -v id="$id" '$1 == id {print $3}' "$O2J/results.tsv" | head -1)
+    st=$(awk -F'\t' -v id="$id" '$1 == id {print $2; exit}' "$O2J/results.tsv")
+    secs=$(awk -F'\t' -v id="$id" '$1 == id {print $3; exit}' "$O2J/results.tsv")
     [ -f "$d/o2j.out" ] || : > "$d/o2j.out"
     note=$(grep -a -m1 -o 'o2j: .*' "$d/o2j.out" | head -c 300 | tr '\t' ' ' || true)
     case $st in timeout) note="timeout ${TIMEOUT}s of CPU"; st=124 ;; crash*) note="$st"; st=125 ;; "") note="no result"; st=125 ;; esac
@@ -2125,15 +2126,15 @@ c2_programs() {
   while IFS=$'\037' read -r id p d args env a0 hasu hps capi; do
     if [ -s "$d/helper.why" ]; then printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$(cat "$d/helper.why")" >> "$outnew"; continue; fi
     r=$(grep -m1 -F "refused	$d/out	" "$C2/translate.log" | cut -f3 || true)
-    [ -n "$r" ] || r=$(awk -F'\t' -v p="$p" '$1 == p {print $2}' "$C2/refused.tsv" | head -1)
+    [ -n "$r" ] || r=$(awk -F'\t' -v p="$p" '$1 == p {print $2; exit}' "$C2/refused.tsv")
     for hp in $hps; do
       [ -n "$r" ] && break
       r=$(grep -m1 -F "refused	$d/helper/${hp#*:}/out	" "$C2/translate.log" | cut -f3 || true)
-      [ -n "$r" ] || r=$(awk -F'\t' -v p="${hp%%:*}" '$1 == p {print $2}' "$C2/refused.tsv" | head -1)
+      [ -n "$r" ] || r=$(awk -F'\t' -v p="${hp%%:*}" '$1 == p {print $2; exit}' "$C2/refused.tsv")
       [ -n "$r" ] && r="helper ${hp#*:}: $r"
     done
     if [ -n "$r" ]; then printf '%s\t-\t-\t0\t0\trefused: %s\n' "$id" "$r" >> "$outnew"; continue; fi
-    prog=$(awk -F'\t' -v p="$p" '{ n = split($2, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) print $1 }' "$C2/built.tsv" | head -1)
+    prog=$(awk -F'\t' -v p="$p" '{ n = split($2, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) { print $1; exit } }' "$C2/built.tsv")
     # each helper the test's directory's executable: the shard's program, O2J_PROG naming the helper's package (OC206 (a))
     for hp in $hps; do
       printf '#!/bin/sh\nO2J_ARGV0=$0; export O2J_ARGV0\nexec env O2J_PROG=%q GOMAXPROCS=1 GOMEMLIMIT=%q %q "$@"\n' "${hp%%:*}" "${O2J_GOMEMLIMIT:-900MiB}" "$prog" > "$d/${hp#*:}"

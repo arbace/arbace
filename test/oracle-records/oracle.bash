@@ -258,7 +258,7 @@ oracle_record_header() {  # PREFIX TOOL CMD
   echo "$p date: $(date -u +%Y-%m-%d)"
 }
 oracle_record_host() {  # FILE: the identity a record's header names ("none" when it names none)
-  sed -n 's/^[;#]* *host: :[a-z]* \([0-9a-f]\{64\}\).*/\1/p' "$1" | head -1 | grep . || echo none
+  sed -n 's/^[;#]* *host: :[a-z]* \([0-9a-f]\{64\}\).*/\1/p' "$1" | sed -n 1p | grep . || echo none
 }
 
 # ORS6 (a): a verify's outcome. oracle_verdict TOOL RECORD DIFFERING TOTAL: prints the verdict; exit 1 when entries differ
