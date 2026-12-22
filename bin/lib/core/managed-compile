@@ -3,7 +3,10 @@
 # target for Scheme): FILE.sps dumped by si's light driver and lowered (arbace.kernel.scheme), or a unit UNIT.core as it is, to Go
 # forms, printed by repr/go into the module si's AOT builds in (.tmp/si/aot/mod: arbace/scm and psyntax's package as bin/si aot
 # leaves them, arbace/coremanaged beside them) and built by TamaGo's go (CGO_ENABLED=0) into .tmp/core-managedc/bin/NAME.
-#   managed-compile [--keep] [--lib DIR]... [-o OUT] FILE.sps|UNIT.core   built; MANAGEDC_MUTANT=NAME a control's fault
+#   managed-compile [--keep] [--lib DIR]... [-o OUT] [--name FILE] FILE.sps|UNIT.core
+#                                             built; FILE (command-line)'s; MANAGEDC_MUTANT=NAME a control's fault
+#   managed-compile sample                    the table's check, the fixtures compiled and run against their recorded outputs, the
+#                                             mutants of §32.9 each found in managed-compile.sps's
 #   managed-compile gen | check | census UNIT.core...                     the evaluator's table; what is refused, not built
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -25,16 +28,48 @@ mc_module() {
   printf '%s\n' "$k" > "$aot_mod/coremanaged/key"
 }
 
+# mc_run EXE OUT: EXE's output in OUT, its status printed; 2 GiB of address space, so 10^7 frames kept on the heap end it
+mc_run() { local st=0; (ulimit -v $((2 << 20)); GOMEMLIMIT=1500MiB timeout 60 "$1") > "$2" 2> "$2.err" < /dev/null || st=$?; echo "$st"; }
+mc_sample() {
+  local d=$root/test/core/kernel bad=0 x n st m
+  mkdir -p "$mcw/log" "$mcw/run"
+  mc_tool check "$root" || bad=1
+  for x in managed-sample.sps scheme-sample.sps managed-oneshot.core managed-compile.sps; do
+    n=${x%.*} st=0
+    "$0" --lib "$d/scheme-lib" -o "$mcw/bin/s_$n" "$d/$x" > "$mcw/run/$n.log" 2>&1 || { bad=1; echo "   FAIL $n: not built: $(tail -1 "$mcw/run/$n.log")"; continue; }
+    st=$(mc_run "$mcw/bin/s_$n" "$mcw/run/$n.out")
+    if [ "$st" = 0 ] && cmp -s "$mcw/run/$n.out" "$d/$n.out"; then echo "   ok   $n compiled: its output"; else bad=1; echo "   FAIL $n compiled: status $st, its output not $n.out"; fi
+    rm -f "$mcw/bin/s_$n"
+  done
+  for m in drop-live reuse-frame tail-push wind-plain unchecked no-order; do
+    st=0; MANAGEDC_MUTANT=$m "$0" -o "$mcw/bin/s_mutant" "$d/managed-compile.sps" > "$mcw/run/$m.log" 2>&1 || st=$?
+    if [ "$m" = no-order ]; then
+      if [ "$st" = 3 ] && grep -q "would move across" "$mcw/run/$m.log"; then echo "   ok   mutant $m found: $(grep -m1 refused "$mcw/run/$m.log")"
+      else bad=1; echo "   FAIL mutant $m: not refused by the control checker's rule (status $st)"; fi
+      continue
+    fi
+    [ "$st" = 0 ] || { bad=1; echo "   FAIL mutant $m: not built: $(tail -1 "$mcw/run/$m.log")"; continue; }
+    st=$(mc_run "$mcw/bin/s_mutant" "$mcw/run/$m.out")
+    if [ "$st" = 0 ] && cmp -s "$mcw/run/$m.out" "$d/managed-compile.out"; then bad=1; echo "   FAIL mutant $m not found"
+    else echo "   ok   mutant $m found: status $st, $( { diff "$mcw/run/$m.out" "$d/managed-compile.out" || true; } | grep '^[<>]' | head -1) $(grep -m1 memory "$mcw/run/$m.out.err" || true)"; fi
+  done
+  rm -f "$mcw/bin/s_mutant"
+  [ "$bad" = 0 ] || { echo "managed-compile sample: failed"; return 1; }
+  echo "managed-compile sample: the table, 4 fixtures, 6 mutants"
+}
+
 case ${1:-} in
   gen|check) mc_tool "$1" "$root"; exit ;;
+  sample) shift; mc_sample; exit ;;
   census) shift; mc_tool census "$root" "$@"; exit ;;
 esac
-keep="" out="" libs=()
+keep="" out="" name="" libs=()
 while [ $# -gt 1 ]; do
   case $1 in
     --keep) keep=1; shift ;;
     --lib) libs+=("$(cd "$2" && pwd)"); shift 2 ;;
     -o) out=$2; shift 2 ;;
+    --name) name=$2; shift 2 ;;
     *) break ;;
   esac
 done
@@ -54,7 +89,7 @@ if [ "${f##*.}" != core ]; then
   core=$w/unit.core
   arbace_tool -m arbace.kernel.scheme lower "$w/dump" > "$core" 2> "$log.lower" || { tail -3 "$log.lower" >&2; exit 1; }
 fi
-mc_tool program "$root" "$core" "$w/src" "$pkg" "$(basename "$f")" ${libs[@]+"${libs[@]}"} > "$log.compile" 2>&1 || { st=$?; tail -20 "$log.compile" >&2; exit "$st"; }
+mc_tool program "$root" "$core" "$w/src" "$pkg" "${name:-$(basename "$f")}" ${libs[@]+"${libs[@]}"} > "$log.compile" 2>&1 || { st=$?; tail -20 "$log.compile" >&2; exit "$st"; }
 "$root/bin/build-go" --print-only --module arbace --layout lines --work "$w/print" "$w/src" > "$log.print" 2>&1 || { tail -5 "$log.print" >&2; exit 1; }
 mkdir -p "$aot_mod/scmaot/$pkg"; cp -r "$w/print/mod/scmaot/$pkg/." "$aot_mod/scmaot/$pkg/"
 st=0

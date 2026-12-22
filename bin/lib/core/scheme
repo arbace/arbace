@@ -15,6 +15,10 @@
 # judged by si's own judges against si's records (arbace.scheme.check judge, arbace.scheme.corpora srfi|r7rs|ecraven: each
 # test by its verdict, every non-pass in a recorded class, the regressions against the record). si's light driver runs each
 # program too, timed, into run-si/ (the speed and the outputs compared: time.tsv, same-out).
+#
+# --compiled (doc/core/SPEC.md §32): --run with each unit compiled (bin/lib/core/managed-compile) and its program run in the
+# evaluator's place; a unit the compiler refuses is status 3 with the reason, a non-pass. --census: the dumps lowered and compiled
+# to Go forms, not built: what the compiler refuses.
 
 scheme_corpora=${ARBACE_SCHEME_CORPORA:-$main/.tmp/scheme/corpora}
 
@@ -72,7 +76,8 @@ run_scheme() {
       --only) only=$2; shift 2 ;;
       --step) step=$2; shift 2 ;;
       --run) runit=1; shift ;;
-      *) echo "core-kernel scheme: [--corpus check|srfi|r7rs|ecraven] [--only IDS] [--step N] [--run]" >&2; return 2 ;;
+      --compiled|--census) runit=${1#--}; shift ;;
+      *) echo "core-kernel scheme: [--corpus check|srfi|r7rs|ecraven] [--only IDS] [--step N] [--run|--compiled|--census]" >&2; return 2 ;;
     esac
   done
   # the corpus names a directory under $work/scheme that the rm below clears: only the four, before anything else (queue 730)
@@ -102,18 +107,19 @@ run_scheme() {
   done < "$w/list.tsv"
   echo "core-kernel scheme $corpus: $(wc -l < "$w/dumps.list") dumps, $nodump without (the expansion fails; $w/no-dump.tsv)"
   [ -s "$w/dumps.list" ] || return 0
-  if [ -n "$runit" ]; then scheme_run "$corpus" "$w"; return; fi
+  if [ -n "$runit" ]; then scheme_run "$corpus" "$w" "$runit"; return; fi
   CORE_SCHEME_RECORD=$(cat "$w/record") arbace_tool -m arbace.kernel.scheme judge "$root" "$w/judge.tsv" "@$w/dumps.list"
 }
 
 # scheme_run CORPUS W: --run's half: W's dumps lowered, each run by the evaluator and by si (timed), the evaluator's runs judged
 # by si's judges against si's records
 scheme_run() {
-  local corpus=$1 w=$2 mr=$root/.tmp/core-managed/managedrun pp=$root/.tmp/si/psyntax.pp.ss si=$root/.tmp/si/si-light
-  "$root/bin/lib/core/managed-build" --ensure >&2 || return 1
+  local corpus=$1 w=$2 how=$3 exe=$2/prog mr=$root/.tmp/core-managed/managedrun pp=$root/.tmp/si/psyntax.pp.ss si=$root/.tmp/si/si-light
+  [ "$how" != 1 ] || "$root/bin/lib/core/managed-build" --ensure >&2 || return 1
   rm -rf "$w/core" "$w/run" "$w/run-si" "$w/ecdir"; mkdir -p "$w/core" "$w/run" "$w/run-si"
   arbace_tool -m arbace.kernel.scheme lower-all "$w/core" "@$w/dumps.list" || return 1
-  local key; key=managed-$(cut -c1-16 "$root/.tmp/core-managed/key")
+  if [ "$how" = census ]; then "$root/bin/lib/core/managed-compile" census "$w"/core/*.core; return; fi
+  local key=managedc; [ "$how" = compiled ] || key=managed-$(cut -c1-16 "$root/.tmp/core-managed/key")
   local id d f libs input nm o in lim t0 t1 t2 largs ids=() same=0 n=0 to=${SI_TIMEOUT:-600}
   printf 'id\tcore_s\tsi_s\tcore_rc\tsi_rc\tsame_out\tdump_s\n' > "$w/time.tsv"
   : > "$w/empty.in"
@@ -129,9 +135,15 @@ scheme_run() {
     o=$w/run/$nm; in=$input; [ "$in" = - ] && in=$w/empty.in
     largs=(); IFS=: read -r -a ls <<< "$libs"; for l in "${ls[@]}"; do largs+=(--lib "$l"); done
     lim=${SI_GOMEMLIMIT:-1500MiB}; [ "$nm" = earley ] && lim=${SI_GOMEMLIMIT_EARLEY:-3GiB}
+    local cmd=("$mr" --pp "$pp" "${largs[@]}" "$w/core/${id//\//__}.core" "$f")
+    if [ "$how" = compiled ]; then
+      cmd=("$exe")
+      "$root/bin/lib/core/managed-compile" --name "$f" "${largs[@]}" -o "$exe" "$w/core/${id//\//__}.core" > "$o.build" 2>&1 \
+        || cmd=(sh -c 'tail -1 "$1" >&2; exit 3' refused "$o.build")
+    fi
     t0=$(date +%s.%N)
     (cd "$d" && timeout "$to" env GOMEMLIMIT="$lim" GOMAXPROCS=${GOMAXPROCS:-2} \
-       "$mr" --pp "$pp" "${largs[@]}" "$w/core/${id//\//__}.core" "$f" < "$in" > "$o.out" 2> "$o.err"; echo $? > "$o.rc") || true
+       "${cmd[@]}" < "$in" > "$o.out" 2> "$o.err"; echo $? > "$o.rc") || true
     t1=$(date +%s.%N)
     (cd "$d" && timeout "$to" env GOMEMLIMIT="$lim" GOMAXPROCS=${GOMAXPROCS:-2} \
        "$si" --pp "$pp" "${largs[@]}" "$f" < "$in" > "$w/run-si/$nm.out" 2> "$w/run-si/$nm.err"; echo $? > "$w/run-si/$nm.rc") || true

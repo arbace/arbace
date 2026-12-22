@@ -210,9 +210,9 @@
                 (or (last (keep-indexed (fn [i v] (when (and (mine v) (not (in-place v))) i)) line)) -1)
                 (dec (count line)))
          first-bound (set (remove in-place (take (inc (long upto)) line)))
-         [ss env] (if (and (= :cross mode) (not (mutant? "no-order")))
-                    (bind-pending env #(or (in-place %) (= :pure (cls %))))
-                    (bind-pending env #(not (first-bound %))))
+         [ss env] (cond (not= :cross mode) (bind-pending env #(not (first-bound %)))
+                        (mutant? "no-order") [[] env]
+                        :else (bind-pending env #(or (in-place %) (= :pure (cls %)))))
          es (mapv #(expr-of env %) vs)
          c (worst (map cls (filter in-place vs)))
          env (update env :pend #(vec (remove in-place %)))]
@@ -514,7 +514,22 @@
          (-> env (assoc :chain (conj ch {:sym s}))
              (update :vals into (map-indexed (fn [i c] [c {:cell-at [l i]}]) cs)))]))))
 
-(defn walk
+(def ^:private ^:dynamic *depth* "The walk's nesting: a long body is one continuation inside another." 0)
+
+(defn- on-new-stack "F's value, run on a thread of its own: its stack is not the caller's." [f]
+  (let [out (volatile! nil) g (bound-fn [] (vreset! out (try [(f) nil] (catch Throwable e [nil e]))))
+        t (Thread. ^Runnable g)]
+    (.start t)
+    (.join t)
+    (let [[v e] @out] (if e (throw e) v))))
+
+(declare walk1)
+
+(defn walk [ops env k]
+  (binding [*depth* (inc (long *depth*))]
+    (if (zero? (rem (long *depth*) 100)) (on-new-stack #(walk1 ops env k)) (walk1 ops env k))))
+
+(defn- walk1
   "The statements of a block's operations OPS from environment ENV, the block's value given to K."
   [ops env k]
   (let [o (first ops) rst (rest ops) at (:attrs o)
