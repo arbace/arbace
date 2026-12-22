@@ -939,3 +939,13 @@ seven more. The core's Haskell images had been written into hsi's own directory;
 Seven samples are proposed for the essential tier (core-steps-essential-r2-1222; CLAUDE.md's list would name them): the user's decision, so they stay in --full. The crops' older steps have the same shapes in
 places; fail-open-1222 cures them.
 The entry of c-atomics-1222 above names doc/core/BACKEND-PILOT.md §30 for the executables; it is §29 (§30 is the register allocator's).
+
+## 2026-12-22 15:32 UTC: enum-header-1222's second round and c-volatile-1222's first commit land
+
+enum-header-1222 (389be6ef2; doc/cpp/SPEC.md §8.3; queue 507): the two findings of its non-author review on C++'s enum headers, each with its fixture and mutant: what stands between a class head's text and its members is printed once, and the
+order of a packed enum's attributes is the text's. The round trips of gxx-dg-essential and of the samples ran on the merged tree, rc 0.
+
+c-volatile-1222's first commit (c84fa1803; doc/c/SPEC.md, CS-volatile-1): an expression statement that only names a volatile struct, union or complex object (`*p;`, a comma's operand, a conditional's arm) read nothing in ci and in every level
+after it; gcc 15.2.0 reads it. A copy to a temporary now does, for the records gcc reads: 90 of 91 shapes agree, the last a volatile `_BitInt(200)`, which ci reads and gcc does not. None of torture-execute's 142
+programs that say volatile changes its node text. The main session read the change as the non-author. The mark for volatile in the core itself follows in the same branch: with the passes on, one of them (cse) shares a
+volatile load today. Owed at the final head: C's run and dg corpora, bin/ci check --aot.
