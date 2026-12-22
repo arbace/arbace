@@ -565,6 +565,36 @@
       (finally
         (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
 
+;; item 408 (the VM's c282 finding: a worktree's cache read by an older repr/c was linked): arbace.c.runtime/library trusts musl's
+;; forms cache only at the checkout's key, musl-forms-key, which is bin/ci musl key's; another key, or none, is refused
+;; (:ci/musl-stale) before anything of the cache is read
+
+(deftest musl-forms-key-checked
+  (let [root (System/getProperty "user.dir")
+        musl-key (requiring-resolve 'arbace.c.runtime/musl-forms-key)
+        check! (requiring-resolve 'arbace.c.runtime/check-musl-forms!)
+        library (requiring-resolve 'arbace.c.runtime/library)
+        work (java.io.File. (str root "/.tmp/judge-test-musl-key-checked"))
+        forms (doto (java.io.File. work ".tmp/ci-musl/forms") (.mkdirs))
+        kf (java.io.File. forms "key")
+        taken (fn [f] (try (f) :taken
+                           (catch arbace.lang.ExceptionInfo x
+                             (if-let [st (:ci/musl-stale (ex-data x))] [:refused (:key st)] (throw x)))))]
+    (try
+      ;; the shell's key and the library's are one
+      (is (= (str/trim (:out (sh-out "bin/ci" "musl" "key"))) (musl-key root)))
+      (spit kf (str (musl-key root) "\n"))
+      (is (= :taken (taken #(check! (.getPath forms) root))))
+      (spit kf "0000\n")
+      (is (= [:refused "0000"] (taken #(check! (.getPath forms) root))))
+      (.delete kf)
+      (is (= [:refused nil] (taken #(check! (.getPath forms) root))))
+      ;; through rt/library: the scratch directory as a checkout whose cache is another's, refused before its index is read
+      (spit kf "0000\n")
+      (is (= [:refused "0000"] (taken #(library (host/load-host "test/c/host") (.getPath work)))))
+      (finally
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
 ;; CS212: the judges' residues of review 027. R2: a known row that now passes is an improvement; R4: the main file is the whole
 ;; relative path; R7: a parser panic is a crash
 
