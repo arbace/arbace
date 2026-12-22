@@ -7,7 +7,9 @@
     psyntax ROOT CORE SRC                   psyntax's own unit (--aot-boot's, lowered) as the package arbace/scmaot/mpsyntax, what a
                                             program that names eval links
     gen ROOT | check ROOT                   the evaluator's half of the table written, or compared
-    census ROOT CORE...                     each unit compiled and not written: its count of packages, or what refuses it"
+    census ROOT CORE...                     each unit compiled and not written: its count of packages, or what refuses it
+    bound ROOT CORE SRC PATH                a boundary program's Scheme side (its one unit.scheme) as the package PATH: Main(m) runs it,
+                                            its primitives looked up when it runs, its functions counted (Entered; SPEC §36.22)"
   (:require [arbace.kernel :as k]
             [arbace.kernel.control :as ctl]
             [arbace.kernel.managedc :as mc]
@@ -26,8 +28,12 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; names of the unit's package
 
-(defn- prim-sym [nm] (memo! [:prim nm] "p" '(* scm/Prim) (list 'scm/PrimProc nm)))
-(defn- pval-sym [nm] (memo! [:pval nm] "v" 'any (list 'scm/PrimValue nm)))
+(def ^:private ^:dynamic *late*
+  "Whether the unit's primitives are looked up when it runs (its setup), not when its package is initialised: a unit compiled for a
+  boundary, whose imports are primitives the boundary defines before the unit runs (doc/core/SPEC.md §36.22, CR8-C2)."
+  false)
+(defn- prim-sym [nm] (memo! [:prim nm] "p" '(* scm/Prim) (list 'scm/PrimProc nm) *late*))
+(defn- pval-sym [nm] (memo! [:pval nm] "v" 'any (list 'scm/PrimValue nm) *late*))
 (defn- shared-loc [nm] (memo! [:shared nm] "s" '(* scm/Loc) (list '.LocOf 'm (list 'scm/Intern nm)) true))
 
 (defn- loc [{nm :name uid :uid}]
@@ -287,6 +293,18 @@
                              (em/write-package! src "arbace/scmaot/mpsyntax" "mpsyntax" (imports-of ds) (head-of (digest root) o) ds)
                              (println "managedc: psyntax's package")
                              0)
+                 "bound" (let [[core src path] args defs (ctl/defs root)
+                               u (checked-file defs core) {:keys [r7rs exp-sign]} (attrs-of (first (filter #(= 'unit.scheme-dump (k/op-name %)) (:forms u))))
+                               [o & more] (unit-ops u)
+                               _ (when (or (nil? o) more) (refuse "a boundary's Scheme side is one unit.scheme, not " (count (unit-ops u))))
+                               ds (binding [*late* true em/*count* true] (doall (unit-decls defs o false)))
+                               _ (when (some #(contains? (ref-kinds %) "pl") [o]) (refuse "a boundary's Scheme side that names eval (psyntax)"))
+                               ds (concat ds [(list 'go/func 'Main "Main runs the side on machine m, the dump's reader flags set first.\n" [m-param]
+                                                    (list 'set! 'scm/R7RS (boolean r7rs)) (list 'set! 'scm/R7RSExpSign (boolean exp-sign)) '(Run m))])]
+                           (em/write-package! src path (last (str/split path #"/")) (imports-of ds)
+                                              (binding [em/*count* true] (head-of (digest root) o)) ds)
+                           (println "managedc: the boundary's Scheme side" path)
+                           0)
                  "gen" (do (spit (str root "/" tb/table-file) (tb/table-text (:rt target))) (println "wrote" tb/table-file) 0)
                  "refused" (let [defs (ctl/defs root)] (mc/refusals (first args) :scheme #(program-packages root defs (checked defs %) "p" "u" nil)))
                  "check" (let [rs (conj (tb/check root (:rt target))
@@ -302,7 +320,7 @@
                                               (println (str f "\t" r)) r)))]
                             (println (str "managedc census: " (count rs) " programs, " (count (filter #(str/starts-with? % "refused") rs)) " refused"))
                             0)
-                 (do (println "usage: arbace.kernel.managedc.scheme program ROOT CORE SRC PKG FILE LIB... | gen ROOT | check ROOT | census ROOT CORE... | refused ROOT FILE") 2)))
+                 (do (println "usage: arbace.kernel.managedc.scheme program ROOT CORE SRC PKG FILE LIB... | bound ROOT CORE SRC PATH | gen ROOT | check ROOT | census ROOT CORE... | refused ROOT FILE") 2)))
              (catch arbace.lang.ExceptionInfo e
                (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e))))]
     (shutdown-agents)
