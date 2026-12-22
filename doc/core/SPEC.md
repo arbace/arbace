@@ -24052,3 +24052,126 @@ small on stubs:
   directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
   (F3). test/gate/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
   test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
+
+## 38. Provenance across the stages (core-prov-1222)
+
+A new section number, §38; main renumbers it if another branch takes it. CRS13 (b) (doc/CORE-SURVEY.md, the user's D1) asks that a
+passed unit name what it replaced, back to the crop's form. Within one unit `:from` did that (§6). Two things were missing: nothing
+kept the sequence of versions that `:from` chains over, and no id or place crossed from the structured dialect (§11) to the flat
+one (§10), nor from a flat unit to its native code. This section gives three side tables, each beside the file it is of. Each is
+written only when asked for, and each names by its key (the SHA-256 of the text) the unit it is of, so a table beside another unit is
+refused. With the tables or without, the node program, the unit's text, the passed unit's text, the image and the executable are
+the same bytes, so no key, store or record sees them. arbace.kernel.prov writes and reads them; bin/lib/core/prov drives it.
+
+### 38.1 The log of a run: UNIT.log
+
+`bin/core-kernel passes run ... --log`, `run-list ... --log`, and `flat` and `native` `--passes LIST --pass-log`.
+
+```
+(log 1)
+(unit KEY SHA NEXT)                             ; a version with a text: SHA the text's
+(pass N "fold/1" BEFORE AFTER NEXT {:from [[NEW OLD ...] ...] :copy [[NEW OLD ...] ...] :made [[A B] ...] :gone [[A B] ...]})
+...
+(unit KEY SHA NEXT)                             ; the passed unit
+```
+
+- **A record a pass**: its name and version, the version's key before it and after, the unit's `:next-id` after it. A version between
+  two passes of one step is never written, so its key is a derivation's: the SHA-256 of the key before and the pass's name and version.
+- **:from** the operations it gave with those of the version before that each replaced, the one it stands for first (the root of the
+  replacement; the rest are its operands' and regions'). The unit's own `:from` stays the whole step's, as without a log: ascending and against the step's
+  input. **:copy** an inlined operation and the callee's that it is a copy of: the callee's is not superseded, so §6 has no `:from` for it.
+- **:made** the operations a pass made from nothing. Only a constant, a slot given a value, a wrap or truth of a value, a scope and a
+  sequence may be (`from-nothing`, passes.ae). Any other operation with neither a `:from` nor a source is **refused**, so a pass that
+  drops one cannot write a log. **:gone** the ids live before the pass and not after, that nothing replaced.
+- The scopes and yields that writing a unit adds are a last record, `write/1`.
+- A unit passed again keeps its log: UNIT.log is read, held to the unit, and the new records follow the old.
+- The reader holds each record to the one before (number, key, ids below `:next-id`), so a version missing or moved is refused.
+
+### 38.2 From the structured dialect, or C's form, to the flat one: UNIT.from
+
+What C's builder kept, read before building (the brief asked): nothing itself, but every form it is given carries `:line`, symbols included, and
+only literals (which hold no metadata) and the forms of headers have none. So the whole is one mechanism, not a table of the operations made one for one:
+
+- A checked unit with `:origin` (a function of a form) makes the builder put the origin on each node a form gives, as metadata, which no
+  text prints. A node keeps the innermost form's. The link and its caches pass text, so a command's origins become a table over
+  its lists in the text's order (`origins-of`), and are put back on the lists of the linked text (`attach-origins`), which refuses a table that is not
+  the command's length. The raising gives each operation its node's (`arbace.kernel.c/*from*`).
+- By way of the structured dialect the lowering rebuilds C's forms from the operations (§11) and keeps which operation gave which form
+  (`arbace.kernel.cstruct/*form-ids*`): the same table then holds the structured operation's id beside the line.
+
+```
+(from 1 KEY ["FILE" ...])
+("FUNCTION" ID-OF-ITS-CORE.CODE FILE [[FIRST COUNT KIND LINE SID] ...])
+```
+
+Every operation has an origin or a class, never a guessed one:
+
+| KIND | what | ops | c-sample | pass-sample |
+|---|---|---|---|---|
+| `:form` | of a form; LINE nil when the form has none (a header's, or a `do` the reader made) | 1682 | 217 | 846 |
+| `:within` | of a form with no position of its own (a literal, a `for`'s name): the nearest form around it | 259 | 28 | 175 |
+| `:function` | of the definition itself: the entry, main's implicit return, a static's initializing | 84 | 19 | 29 |
+| `:yield` | a region's end, for which ci has no node | 110 | 23 | 57 |
+| none | a function built with none kept: a library's (musl's come from a cache of text) | 0 | 0 | 0 |
+
+Limits: LINE is the file's own line, not the one a `#line` gives; a macro's forms have the line of its use.
+
+### 38.3 From the flat dialect to the code's addresses: IMAGE.pc
+
+`arbace.kernel.native emit ... --pc` and `bin/core-kernel native-exe build ... --pc`, both ISAs:
+
+```
+(pc 1 KEY "amd64")
+(FN "NAME" SIZE BASE [[OFFSET ID] ...])         ; BASE its address in an executable, nil in an image
+```
+
+The emission marks each operation's beginning and end with labels, which hold no bytes. An address is of the innermost operation whose
+code it is in; ID 0 is no operation's (the entry, the last return, the ISA's routines after the body).
+
+### 38.4 The way back: `bin/core-kernel where`
+
+```
+$ bin/core-kernel where pass-sample.passed.core --image pass-sample.passed.core.exe --core core
+quot+84:
+operation 1327: num.int in quot
+  from structured operation 239, test/core/kernel/pass-sample.c:27   static int quot(int a, int b) { return a / b; }
+$ bin/core-kernel where ops.passed.core 2694
+operation 2694: core.const in floats
+  pass 8, fold/1: replaced 1034 (and 2643 2644)
+  from structured operation 1861, test/core/exe/ops.c:105   x = 1; y = 3; ...
+```
+
+WHAT is an operation's id or, with `--image FILE`, `FUNCTION+OFFSET` or an address. `--core FILE` reads where an amd64 executable
+stopped. A stop inside a routine of the executable's own (`__builtin_trap`) is placed at the call, by the return address in the call's record. A managed unit's operation answers by its `:loc`,
+its own or the nearest around it: Python's and JavaScript's units have them, and OCaml's have its debug events. Scheme's and Haskell's units keep no place, so the answer is "no origin kept".
+
+### 38.5 The judge: `bin/core-kernel prov sample`
+
+Three programs (test/core/exe/ops.c, test/core/kernel/c-sample.c and pass-sample.c), built by way of the structured dialect, passed with a log and compiled
+into executables, against test/core/kernel/prov-lines.edn: gcc 15.2.0's line table (`-g -O0`) and addr2line's answer for each
+fault's pc, recorded by hand (`prov record`, the oracle tier's pin). 42 rows, 0 failed:
+
+- every operation has an origin or a class, before the passes and, chained over the log, after them;
+- each of 40 functions' lines, in the order of their first code address, are gcc's in gcc's order. Two differences are allowed, each
+  checked: gcc's last line, the closing brace; and `va_end`'s operand (c-sample's line 13), named, which has code here and none in gcc;
+- 6 faults are at gcc's line and function, on the very operation that stops (a division, a store, a load, a call). One is **not judged**: a call through
+  a pointer to no code (ops n). The executable jumps there, so nothing in the stopped process says where from;
+- the text of the node program and of the passed unit equals those made with nothing kept.
+
+Controls, each caught: a pass that drops `:from` (`--mutate lost-from`) or a copy's source (`lost-copy`); each of the logs' 60 records
+taken out; each of 156 lines' origins off by one; the address table moved by one range (6 faults; the lines' order does not see
+it, which is why a fault asks for its operation); a log beside another unit.
+
+### 38.6 Decisions (built as recommended, not ruled)
+
+- **CRS13-P1: where the provenance is kept.** (a) Side tables beside each file, off by default (**built**); (b) keys in the operations
+  (`:from` over all versions, an `:origin`). (b) changes every unit's text and key and grows the text: ops's table is 36 KB and its log 8 KB,
+  beside a unit of 289 KB. Recommendation: (a).
+- **CRS13-P2: a version between two passes.** (a) A derived key, the version not written (**built**); (b) every version written, 20 a run.
+  (a) cannot be checked against a text, but its chain can. Recommendation: (a).
+- **CRS13-P3: an operation a pass makes from nothing.** (a) Refused in a logged run unless its kind is on a short list (**built**); (b) counted.
+  With (b) a dropped `:from` is a count nobody reads. Recommendation: (a). An unlogged run is as before.
+- **CRS13-P4: an inlined copy.** (a) `:copy` in the log alone (**built**); (b) the copy names the callee's operation in `:from`. (b) would say
+  that the callee's operation is superseded while it is still live, which §6 refuses. Recommendation: (a).
+- **CRS13-P5: a call through a pointer to no code.** (a) Left as it is, not placed (**built**); (b) the template keeps the call's address first.
+  (b) changes the code of every indirect call. Recommendation: (a) until someone needs it.

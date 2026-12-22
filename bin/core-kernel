@@ -193,7 +193,11 @@
 #        bin/core-kernel passes run ROOT UNIT OUT [--passes LIST] | run-list ROOT DIR LIST [--passes LIST] | folds ROOT OUT | check ROOT
 #                                         the core's passes over the flat dialect (SPEC.md §34, arbace.kernel.passes; its
 #                                         namespace's text the usage), off everywhere else: LIST names joined by commas, or
-#                                         all. flat's and native's --passes LIST: every unit passed before it runs
+#                                         all. flat's and native's --passes LIST: every unit passed before it runs. run's and
+#                                         run-list's --log, flat's and native's --pass-log: UNIT.log, what each pass replaced
+#        bin/core-kernel where UNIT WHAT... [--image FILE] [--core CORE]   an operation, a native address or a stopped executable
+#                                         back to the crop's form (doc/core/SPEC.md §38; bin/lib/core/prov)
+#        bin/core-kernel prov build OUT [--structured] FILE.c... | census UNIT | sample | record   its tables, its judge
 #        bin/core-kernel passes-sample    their judge: pass-sample.core, pass2-sample.core, frame-sample.core, rv-*.core and native-sample.core run on the
 #                                         evaluator before and after, the folds against the evaluator's values, each broken rule
 #                                         (passes mutants) caught
@@ -779,10 +783,11 @@ run_flat_sample() {
 # recorded one (test/c/ref-gcc15.edn) beside it. WORK/flat/flat.tsv: ID VERDICT CI-STATUS CORE-STATUS GCC CI-S CORE-S CI-KB CORE-KB
 # DETAIL, judged by arbace.kernel.flat results against test/core/flat-divergences.edn (each difference classed with its evidence,
 # the class checked against the row; only an unclassed one fails)
-# pass_units DIR LIST: every unit DIR/units.tsv built passed in place (arbace.kernel.passes; SPEC.md §34), --passes's one step
+# pass_units DIR LIST [1]: every unit DIR/units.tsv built passed in place (arbace.kernel.passes; SPEC.md §34), --passes's one step;
+# 1 (--pass-log): UNIT.core.log beside each, what each pass replaced (SPEC.md §38.1)
 pass_units() {
   awk -F'\t' '$2 == "ok" { print $1 }' "$1/units.tsv" > "$1/passed.list"
-  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.passes run-list "$root" "$1/nodes" "$1/passed.list" --passes "$2") > "$1/passes.log" \
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.passes run-list "$root" "$1/nodes" "$1/passed.list" --passes "$2" ${3:+--log}) > "$1/passes.log" \
     || { echo "core-kernel --passes $2: failed at the unit after $(tail -1 "$1/passes.log")" >&2; return 1; }
 }
 # flat_units_whole FW: the units' run left a row for every program of FW/list.tsv, and the list is not empty; 1 naming which
@@ -801,14 +806,15 @@ flat_corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo
 
 run_flat() {
   local corpora=$flat_corpora
-  local record= only= passes= fw t0
+  local record= only= passes= plog= fw t0
   while [ $# -gt 0 ]; do
     case $1 in
       --record) record=1; shift ;;
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
       --corpus) corpora=$2; shift 2 ;;
       --passes) passes=$2; shift 2 ;;
-      *) echo "core-kernel flat: [--record] [--only LIST] [--corpus C,...] [--passes LIST]" >&2; return 2 ;;
+      --pass-log) plog=1; shift ;;
+      *) echo "core-kernel flat: [--record] [--only LIST] [--corpus C,...] [--passes LIST [--pass-log]]" >&2; return 2 ;;
     esac
   done
   [ -n "$record" ] && [ -n "$only" ] && { echo "core-kernel flat: --record records whole corpora, not --only's subset" >&2; return 2; }
@@ -818,7 +824,7 @@ run_flat() {
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$fw" "$fw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
   flat_units_whole "$fw" || return 1
-  [ -z "$passes" ] || pass_units "$fw" "$passes" || return 1
+  [ -z "$passes" ] || pass_units "$fw" "$passes" "$plog" || return 1
   . "$root/bin/lib/ci/budget.bash"
   awk -F'\t' '$2 != "ok" { printf "%s\tnot-built\t\t\t\t\t\t\t\t%s\n", $1, $2 }' "$fw/units.tsv" > "$fw/rows.tsv"
   export -f flat_one flat_row ci_budget; export flat_exe fw root TMPDIR
@@ -2130,7 +2136,7 @@ run_native_decode() {
 # as their evaluator steps (CR12-P6 (b)) by operation
 run_native() {
   local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
-  local only= passes= nw t0 from=flat sm=() smx=1
+  local only= passes= plog= nw t0 from=flat sm=() smx=1
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
@@ -2138,7 +2144,8 @@ run_native() {
       --cstruct) from=cstruct; shift ;;
       --stack-move) sm=(--native-stack-move on); smx=10; shift ;;
       --passes) passes=$2; shift 2 ;;
-      *) echo "core-kernel native: [--only LIST] [--corpus C,...] [--cstruct] [--stack-move] [--passes LIST]" >&2; return 2 ;;
+      --pass-log) plog=1; shift ;;
+      *) echo "core-kernel native: [--only LIST] [--corpus C,...] [--cstruct] [--stack-move] [--passes LIST [--pass-log]]" >&2; return 2 ;;
     esac
   done
   t0=$(date +%s)
@@ -2152,7 +2159,7 @@ run_native() {
     (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$nw" "$nw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
   fi
   awk -F'\t' '$2 == "ok" { print $1 }' "$nw/units.tsv" > "$nw/built.list"
-  [ -z "$passes" ] || pass_units "$nw" "$passes" || return 1
+  [ -z "$passes" ] || pass_units "$nw" "$passes" "$plog" || return 1
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.native emit-list "$nw/nodes" "$nw/built.list" --isa "$native_isa")
   . "$root/bin/lib/ci/budget.bash"
   : > "$nw/rows.tsv"
@@ -2217,6 +2224,8 @@ case ${1:-} in
   native-sample) shift; run_native_sample "$@" ;;
   passes) shift; arbace_tool -p "$root/test" -m arbace.kernel.passes "$@" ;;
   passes-sample) . "$root/bin/lib/core/passes"; run_passes_sample ;;
+  where) exec "$root/bin/lib/core/prov" "$@" ;;
+  prov) shift; exec "$root/bin/lib/core/prov" "$@" ;;
   native-exe) shift; exec "$root/bin/lib/core/native-exe" "$@" ;;
   native-exe-sample) shift; exec "$root/bin/lib/core/native-exe" --sample "$@" ;;
   native) shift; run_native "$@" ;;
@@ -2374,5 +2383,5 @@ case ${1:-} in
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
       arbace_tool -m arbace.kernel.units sample "$root" || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, cgo-sample, cgo-controls, cgo, cgo-census, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
+  *) echo "core-kernel: no verb $1 (check, where, prov, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, cgo-sample, cgo-controls, cgo, cgo-census, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
 esac
