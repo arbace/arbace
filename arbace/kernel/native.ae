@@ -20,7 +20,7 @@
                          [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround]
                          [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid]
                          [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew]
-                         [--ldext-nan-quiet] [--ldext-special-sign] [--tls-step]
+                         [--ldext-nan-quiet] [--ldext-special-sign] [--tls-step] [--bits-smear] [--bits-step]
                           the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
                           words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
                           matcher's MCInst text, CR12-A8), the exit tables, the refusals; --without takes kinds out of the
@@ -78,6 +78,8 @@
                           subnormal double to a long double one binade high, --ldext-nan-quiet no FE_INVALID for a
                           signaling NaN there, --ldext-special-sign its zeros', infinities' and NaNs' sign dropped;
                           --tls-step (a path's control) a thread-local static's address its step, as before CR12-P55 (§26);
+                          --bits-smear (CR12-P57's) a leading-zero count's last step left out, --bits-step (a path's control)
+                          ci's bit natives called as before;
                           --ret-step (a path's control: the run must stay the evaluator's) an aggregate return's copy in a
                           natively called frame always its step (Go's RetM there, then the native return)
   -main emit-list DIR LIST [--isa arm64|amd64]
@@ -200,6 +202,7 @@
 (def ^:dynamic *refuse-fns* #{}) ; functions refused whole by name (emit --refuse F,...: a control, queue 692's review)
 (def ^:dynamic *only-fns* nil) ; the functions emitted (their indices), nil for all: a static census of a unit's own
                                ; functions (arbace.kernel.llvm.native); the native calls' callees are decided over the whole unit
+(def ^:dynamic *natives* {})  ; fid -> name of the functions with no code command: ci's natives (bit-body)
 (def ^:dynamic *fid* nil)     ; the function being emitted
 (def ^:dynamic *entry-poll* true) ; the native entry's poll (false: emit --no-entry-poll, the loader's control)
 (def ^:dynamic *ncall* true)  ; native calls within the unit (false: emit --no-ncall, every call an exit as before)
@@ -867,7 +870,74 @@
             (when (and (every? some? fixed) vas (<= (:va vas) max-inline))
               {:plan (into fixed (:plan vas)) :va (:va vas)})))))))
 
+;; ci's bit natives (go/arbace/ci/builtins.ae: __builtin_clz, ctz, popcount and parity of 32 and 64 bits, bswap; musl's
+;; a_ctz_64 and a_clz_64) as expressions of the table's body language, so every ISA's reading takes them (CR12-P57): no
+;; instruction of an ISA's own (BSF, CLZ, POPCNT, CNT), a count in about 20 instructions where the call is an exit to Go.
+;; Each value used twice is bound innermost first, so at most three temporaries are held.
+
+(defn- ones-of
+  "The count of the 1 bits of the uint64 expression x."
+  [x]
+  (list '>> (list '* (list 'let-bind :i ['?c (list 'let-bind :i ['?b (list 'let-bind :i ['?a x]
+                                                                          '(- ?a (bit-and (>> ?a 1) 0x5555555555555555)))]
+                                                   '(+ (bit-and ?b 0x3333333333333333) (bit-and (>> ?b 2) 0x3333333333333333)))]
+                           '(bit-and (+ ?c (>> ?c 4)) 0x0f0f0f0f0f0f0f0f))
+                  0x0101010101010101)
+        56))
+
+(defn- trailing-of
+  "The count of the 0 bits below the lowest 1 of x, 64 for 0: the ones of what x-1 sets below it."
+  [x]
+  (ones-of (list 'let-bind :i ['?t x] '(bit-and (bit-not ?t) (- ?t 1)))))
+
+(defn- leading-of
+  "The count of the 0 bits above the highest 1 of x, 64 for 0: the zeros left when every bit below it is set."
+  [x]
+  (ones-of (list 'bit-not (reduce (fn [x n] (list 'let-bind :i ['?l x] (list 'bit-or '?l (list '>> '?l n))))
+                                  x (if (:bits-smear *abi-mutants*) [1 2 4 8 16] [1 2 4 8 16 32])))))
+
+(defn- swapped-of
+  "The bytes of x's low n (2, 4 or 8) in the other order."
+  [x n]
+  (list '>> (reduce (fn [x [k m]] (list 'let-bind :i ['?s x] (list 'bit-or (list 'bit-and (list '>> '?s k) m) (list '<< (list 'bit-and '?s m) k))))
+                    x [[8 0x00ff00ff00ff00ff] [16 0x0000ffff0000ffff] [32 0x00000000ffffffff]])
+        (- 64 (* 8 (long n)))))
+
+(defn bit-body
+  "The body of ci's bit native nm over its operand, or nil."
+  [nm]
+  (let [u64 '(conv uint64 ($i 0)) u32 '(conv uint64 (conv uint32 ($i 0)))
+        [_ op l] (re-matches #"__builtin_(clz|ctz|popcount|parity)(l|ll)?" nm)
+        x (if l u64 u32)
+        body (case (or op nm)
+               "a_ctz_64" (trailing-of u64)
+               "a_clz_64" (leading-of u64)
+               "ctz" (trailing-of (if l x (list 'bit-or x 0x100000000)))
+               "clz" (if l (leading-of x) (list '- (leading-of x) 32))
+               "popcount" (ones-of x)
+               "parity" (list 'bit-and (ones-of x) 1)
+               "__builtin_bswap16" (swapped-of '(conv uint64 (conv uint16 ($i 0))) 2)
+               "__builtin_bswap32" (swapped-of u32 4)
+               "__builtin_bswap64" (swapped-of u64 8)
+               nil)]
+    (when body (list 'conv 'int64 body))))
+
+(declare plain-call-op!)
+
 (defn- call-op!
+  "A call: ci's bit natives their body in place (bit-body; emit --bits-step, a path's control, the call's exit as before), any
+  other plain-call-op!'s."
+  [op opname as res args ocls rcls]
+  (let [body (when (and (= 'core.call opname) res (= :i rcls) (= [:i] ocls) (= #{:fn} (set (keys as))) (number? (:fn as))
+                        *ncall* (not (:bits-step *abi-mutants*)))
+               (some-> (get *natives* (lng (:fn as))) bit-body))]
+    (if body
+      (binding [*slow* (atom nil)]
+        ((isa :table-body!) "bits" as body {:as as :in [(slot-of (first args))]} res rcls)
+        (finish-op! op))
+      (plain-call-op! op opname as res args ocls rcls))))
+
+(defn- plain-call-op!
   "A call: a native call (§15) when its callee has a native entry and takes its arguments by call-plan (queue 692: class f
   too; queue 819, CR12-P36 (b): class w; queue 832: aggregates by value, the hidden result's address, a variadic callee's
   further arguments), its result's class the callee's returns', the call's exit its slow path; else the call's exit (Go's
@@ -1221,6 +1291,8 @@
     ;; callee refused whole after callees was decided (no fn line) has its entry, 0, in the table: its calls take the slow path
     (.append sb (str "callees " (if (seq callees) (inc (apply max (keys callees))) 0) "\n"))
     (binding [*tls* tls *callees* callees *wrets* wrets
+              *natives* (let [coded (set (for [x forms :when (= 'core.code (k/op-name x))] (lng (:fn (:attrs (k/op-opts x))))))]
+                          (into {} (for [[fid fname] names :when (not (coded fid))] [fid (str fname)])))
               *fnrefs* (set (for [x forms o (cons x (walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))]
                               (lng (:fn (:attrs (k/op-opts o))))))]
       (doseq [x forms :when (= 'core.code (k/op-name x))
@@ -1310,7 +1382,8 @@
                                                         "--ldcvt-trunc" :ldcvt-trunc "--ldcvt-no-inexact" :ldcvt-no-inexact
                                                         "--ldcvt-nan-raw" :ldcvt-nan-raw "--ldcvt-special-sign" :ldcvt-special-sign
                                                         "--ldext-sub-skew" :ldext-sub-skew "--ldext-nan-quiet" :ldext-nan-quiet
-                                                        "--ldext-special-sign" :ldext-special-sign "--tls-step" :tls-step} more))
+                                                        "--ldext-special-sign" :ldext-special-sign "--tls-step" :tls-step "--bits-smear" :bits-smear
+                                                        "--bits-step" :bits-step} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -1359,5 +1432,5 @@
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid] [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew] [--ldext-nan-quiet] [--ldext-special-sign] [--tls-step] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid] [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew] [--ldext-nan-quiet] [--ldext-special-sign] [--tls-step] [--bits-smear] [--bits-step] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
         (System/exit 2))))

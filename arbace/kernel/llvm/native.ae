@@ -5,8 +5,9 @@
   emitted as machine code (arbace.kernel.native). The judges of the direct emission (the unit's round trip, CR2's, the bar) are
   llvm-direct's and are not run again here.
 
-  A line of LIST is ID PATH[,PATH...]: more than one module are fragments of their own, linked as units (a Rust program and
-  the small std of the fixtures).
+  A line of LIST is ID PATH[,PATH...] [MUTANT,...]: more than one module are fragments of their own, linked as units (a Rust
+  program and the small std of the fixtures); a MUTANT (units) is a control of arbace.kernel.native emit's by its keyword
+  (bits-smear), the module's own functions emitted with it into nodes/ID.MUTANT.img, every other function the evaluator's.
 
   -main units ROOT WORK LIST THREADS ISA
         WORK/nodes/ID.core, ID.nodes and ID.img (its table ID.img.tsv); WORK/units.tsv: ID STATUS REASON NATIVE REFUSED STEPS MS.
@@ -90,19 +91,23 @@
     (mapv #(.get out %) (range (count items)))))
 
 (defn- lines-of [list]
-  (vec (for [l (str/split-lines (slurp list)) :when (not (str/blank? l)) :let [[id ps] (str/split l #"\t")]] [id (str/split ps #",")])))
+  (vec (for [l (str/split-lines (slurp list)) :when (not (str/blank? l)) :let [[id ps ms] (str/split l #"\t")]] [id (str/split ps #",") ms])))
 
 (defn- units-row
   "One module of the run's road: its files written; [ID STATUS REASON NATIVE REFUSED STEPS]."
-  [ctx work id paths]
-  (let [{:keys [refused nodes left]} (module-link ctx paths false)
+  [ctx work id paths mutants]
+  (let [{:keys [refused nodes left own]} (module-link ctx paths false)
         cap (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) 2000000))]
     (cond
       refused [id "refused" refused 0 0 0]
       (seq left) [id "unresolved" (left-class left) 0 0 0]
       (> (count nodes) cap) [id "heavy" (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES") 0 0 0]
       :else
-      (let [f (str work "/nodes/" id) text (flat-text nodes id) [img st] (n/emit-unit (k/read-unit text))]
+      (let [f (str work "/nodes/" id) text (flat-text nodes id) unit (k/read-unit text) [img st] (n/emit-unit unit)]
+        (doseq [m (when-not (str/blank? mutants) (str/split mutants #","))]
+          (let [names (into {} (for [x (:forms unit) :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(n/lng (:fn a)) (str (:sym_name a))]))]
+            (binding [n/*abi-mutants* #{(keyword m)} n/*only-fns* (set (for [[fid nm] names :when (own nm)] fid))]
+              (spit (str f "." m ".img") (first (n/emit-unit unit))))))
         (spit (str f ".nodes") nodes)
         (spit (str f ".core") text)
         (spit (str f ".img") img)
@@ -171,9 +176,9 @@
 (defn- run-list [work file lines threads f]
   (let [t0 (System/currentTimeMillis)
         rows (par lines threads
-                  (fn [[id paths]]
+                  (fn [[id paths mutants]]
                     (let [t (System/currentTimeMillis)
-                          r (try (f id paths) (catch Throwable e {:unit [id "throw" (str (.getName (class e)) ": " (.getMessage e)) 0 0 0]}))]
+                          r (try (f id paths mutants) (catch Throwable e {:unit [id "throw" (str (.getName (class e)) ": " (.getMessage e)) 0 0 0]}))]
                       (update r :unit conj (- (System/currentTimeMillis) t)))))
         us (map :unit rows)]
     (spit (str work "/" file) (apply str (for [u us] (str (str/join "\t" (map esc u)) "\n"))))
@@ -189,11 +194,11 @@
     (case verb
       "units" (let [ctx (emit/context root work)
                     rows (binding [n/*isa* (n/isa-table isa)]
-                           (run-list work "units.tsv" (lines-of list) (parse-long threads) (fn [id paths] {:unit (units-row ctx work id paths)})))]
+                           (run-list work "units.tsv" (lines-of list) (parse-long threads) (fn [id paths mutants] {:unit (units-row ctx work id paths mutants)})))]
                 (flush)
                 (System/exit (if (some #(#{"throw" "link"} (second (:unit %))) rows) 1 0)))
       "census" (let [ctx (emit/context root work) isas (str/split isa #",") srcs (atom #{})
-                     rows (run-list work "census-units.tsv" (lines-of list) (parse-long threads) (fn [id paths] (census-one ctx id paths isas srcs)))
+                     rows (run-list work "census-units.tsv" (lines-of list) (parse-long threads) (fn [id paths _] (census-one ctx id paths isas srcs)))
                      put (fn [f xs] (with-open [w (java.io.FileWriter. (str work "/" f))] (doseq [x xs] (.write w (str (str/join "\t" x) "\n")))))
                      ;; the modules' rows are on disk before the libc's unit, the longest emission of the run
                      _ (put "census-own.tsv" (mapcat :rows rows))
