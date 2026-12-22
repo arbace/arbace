@@ -1,0 +1,155 @@
+#!/bin/bash
+# LLVM IR's, C++'s and Rust's units run through the core's own native back end (CR12 on CR5's units, doc/core/BACKEND-PILOT.md
+# §26): each module emitted directly (arbace.kernel.llvm.emit), linked with the layer and musl, its flat unit's code commands
+# emitted as the host's machine code (arbace.kernel.llvm.native), run in process by tools/flatrun --native and by CR3's
+# evaluator, the two runs compared (status, output, error output), and each side judged by llvmi's own judge against
+# test/llvm/check-eval-linux-amd64.edn. The Rust programs (rust:NAME, a member of the committed pack test/rust/ir/synthetic.tar.xz)
+# are linked with test/core/kernel/llvm-rust-std.ll, and held to rustc's recorded status and standard output
+# (test/rust/ref-rustc-1.99.1.edn). A module that names C++'s or Rust's lowered runtime is refused by that name (unresolved).
+#
+# Usage: bin/core-kernel llvm-native [--corpus C,...] [--only LIST] [--no-controls]
+#          the runs: LIST a file of ids (default test/core/kernel/llvm-native-sample.txt; with --corpus, the whole corpora), then
+#          the controls
+#        bin/core-kernel llvm-native --census [--isa ISA,...] [--corpus C,...] [--only LIST] [--rust]
+#          no run: what the emitter takes, refuses and steps, over the corpora (default all of llvmi's), --rust the packs of
+#          Rust's programs in place of them; writes census-rows.tsv, census-units.tsv, census.tsv
+# Environment: CORE_KERNEL_THREADS (default 1: the emission, about 4 GiB for musl's forms and 1 a thread), CORE_KERNEL_JOBS (default 2: the runs), GOMEMLIMIT (default 6GiB),
+# CORE_KERNEL_ISA, CORE_KERNEL_WORK (the directory written, .tmp/core-kernel/llvm-native).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+lw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/llvm-native} th=${CORE_KERNEL_THREADS:-1} jobs=${CORE_KERNEL_JOBS:-2} rc=0
+corpora= only= census= isas= rust= controls=1
+flat_exe=$root/.tmp/core-flat/flatrun
+case $(uname -m) in x86_64) isa=${CORE_KERNEL_ISA:-amd64} ;; *) isa=${CORE_KERNEL_ISA:-arm64} ;; esac
+while [ $# -gt 0 ]; do
+  case $1 in
+    --corpus) corpora=$2; shift 2 ;;
+    --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+    --census) census=1; shift ;;
+    --isa) isas=$2; shift 2 ;;
+    --rust) rust=1; shift ;;
+    --no-controls) controls=; shift ;;
+    *) sed -n '12,22p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  esac
+done
+export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-6GiB}
+. "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
+. "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
+rm -rf "${lw:?}"; mkdir -p "$lw"
+nat() { arbace_tool -p "$root/test" -m arbace.kernel.llvm.native "$@"; }
+
+# rust_pack CORPUS: the committed pack unpacked at its pin into $lw/rs/CORPUS
+rust_pack() {
+  mkdir -p "$lw/rs/$1"; tar -xJf "$root/test/rust/ir/$1.tar.xz" -C "$lw/rs/$1" || return 1
+  (cd "$lw/rs/$1" && sha256sum --quiet -c "$root/test/rust/ir/$1.sha256") || { echo "core-kernel llvm-native: the pack $1 is not its pin" >&2; return 1; }
+}
+
+if [ -n "$census" ]; then
+  if [ -n "$rust" ]; then
+    rust_pack samples || exit 1; rust_pack synthetic || exit 1
+    for f in "$lw"/rs/*/*/x.ll; do printf 'rust:%s\t%s\n' "$(basename "$(dirname "$f")" .rs | sed 's/.*%//')" "$f"; done > "$lw/modules.tsv"
+  else
+    "$root/bin/llvmi" modules --corpus "${corpora:-ee,c-O0,c-O2,cpp,tx-O0,tx-O2}" "$lw/mods" > "$lw/modules.log" 2>&1 || { cat "$lw/modules.log" >&2; exit 1; }
+    cp "$lw/mods/modules.tsv" "$lw/modules.tsv"
+  fi
+  [ -z "$only" ] || { awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$only" "$lw/modules.tsv" > "$lw/m.tsv" && mv "$lw/m.tsv" "$lw/modules.tsv"; }
+  nat census "$root" "$lw" "$lw/modules.tsv" "$th" "${isas:-$isa}" || rc=1
+  # each class, its numbers as N: ISA, own or lib, verdict, operations or calls, functions, modules, the class
+  awk -F'\t' '$5 == "native" { next } { k = $7; gsub(/[0-9]+/, "N", k); if ($5 == "call" && k !~ /a native of ci/) sub(/ \(.*$/, "", k); i = $1 "\t" $3 "\t" $5 "\t" substr(k, 1, 110)
+      n[i]++; if (!((i, $2, $4) in f)) { f[i, $2, $4] = 1; fn[i]++ } if (!((i, $2) in m)) { m[i, $2] = 1; mn[i]++ } }
+    END { for (i in n) { split(i, a, "\t"); print a[1] "\t" a[2] "\t" a[3] "\t" n[i] "\t" fn[i] "\t" mn[i] "\t" a[4] } }' "$lw/census-rows.tsv" \
+    | sort -t"$(printf '\t')" -k1,1 -k2,2r -k3,3 -k4,4nr > "$lw/census.tsv"
+  awk -F'\t' '{ i = $1 " " $3; if ($5 == "native") { n[i]++; o[i] += $6 } else if ($5 == "refused") { r[i]++; ro[i] += $6 } else s[i]++ }
+    END { for (i in n) printf "core.kernel llvm-native census: %s functions: %d native (%d operations), %d refused (%d), %d operations and calls always their steps\n", i, n[i], o[i], r[i], ro[i], s[i] }' "$lw/census-rows.tsv" | sort
+  echo "core.kernel llvm-native census: $lw/census.tsv"
+  exit $rc
+fi
+
+"$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
+if [ -z "$only" ] && [ -z "$corpora" ]; then only=$root/test/core/kernel/llvm-native-sample.txt; fi
+if [ -n "$only" ]; then awk '!/^#/ && NF { print $1 }' "$only" > "$lw/only"; awk '!/^#/ && NF > 1 { print $1 "\t" $2 }' "$only" > "$lw/expect"; else : > "$lw/expect"; fi
+# the modules: llvmi's by its packs, a fixture (fixture:NAME, test/core/kernel/NAME.ll), a Rust program (rust:NAME)
+: > "$lw/modules.tsv"
+if [ -n "$corpora" ] || grep -qv '^\(rust\|fixture\):' "$lw/only"; then
+  "$root/bin/llvmi" modules --corpus "${corpora:-ee,c-O0,c-O2,cpp,tx-O0,tx-O2}" "$lw/mods" > "$lw/modules.log" 2>&1 || { cat "$lw/modules.log" >&2; exit 1; }
+  if [ -n "$only" ]; then awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/only" "$lw/mods/modules.tsv"
+  else cat "$lw/mods/modules.tsv"; fi > "$lw/llvmi.tsv"
+else : > "$lw/llvmi.tsv"; fi
+cut -f1,2 "$lw/llvmi.tsv" >> "$lw/modules.tsv"
+if [ -n "$only" ]; then
+  if grep -q '^rust:' "$lw/only"; then rust_pack synthetic || exit 1; fi
+  while IFS= read -r id; do
+    case $id in
+      rust:*) printf '%s\t%s,%s\n' "$id" "$lw/rs/synthetic/test%rust%synthetic%${id#rust:}.rs/x.ll" "$root/test/core/kernel/llvm-rust-std.ll" ;;
+      fixture:*) printf '%s\t%s\n' "$id" "$root/test/core/kernel/${id#fixture:}.ll" ;;
+    esac
+  done < "$lw/only" >> "$lw/modules.tsv"
+  while IFS= read -r id; do
+    cut -f1 "$lw/modules.tsv" | grep -qxF "$id" || { echo "   FAIL $id: no such module"; rc=1; }
+  done < "$lw/only"
+fi
+t0=$(date +%s)
+nat units "$root" "$lw" "$lw/modules.tsv" "$th" "$isa" || rc=1
+awk -F'\t' '$2 == "ok" { print $1 }' "$lw/units.tsv" > "$lw/ok.txt"
+# a module the list says is refused, by its status
+while IFS=$(printf '\t') read -r id w; do
+  g=$(awk -F'\t' -v i="$id" '$1 == i { print $2 ": " $3 }' "$lw/units.tsv")
+  if [ "${g%%:*}" = "$w" ]; then echo "   ok   $id: $g"; else echo "   FAIL $id: not $w: $g"; rc=1; fi
+done < "$lw/expect"
+
+# run1 SIDE ID OUT-DIR [FLAG...]: one run as bin/llvmi's run1 does it (an empty standard input, llvmi's environment and arguments)
+run1() {
+  local side=$1 id=$2 od=$3 rd st pre=() env=() a b=40; shift 3
+  rd=$(mktemp -d "$TMPDIR/llvm-nat.XXXXXX"); : > "$rd/in"
+  a=$(awk -F'\t' -v i="$id" '$1 == i { print $2; exit }' "$lw/args.tsv")
+  if [ "$(awk -F'\t' -v i="$id" '$1 == i { print $3; exit }' "$lw/args.tsv")" = env ]; then pre=(env -i $LLVM_ENV); env=(--env); fi
+  # shellcheck disable=SC2086 # the arguments are plain words (arbace.llvm.check run-args)
+  (cd "$rd" && /usr/bin/time -f '%e' -o "$rd/time" timeout "$b" "${pre[@]}" "$flat_exe" "${env[@]}" "$@" "$lw/nodes/$id.core" $a < in > out 2> err); st=$?
+  [ $st = 124 ] && st=timeout
+  mkdir -p "$od/out"; head -c 65536 "$rd/out" > "$od/out/$id.out"; head -c 65536 "$rd/err" > "$od/out/$id.err"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
+    "$(sha256sum < "$rd/err" | cut -d' ' -f1)" "$(wc -c < "$rd/err")" "$(head -1 "$rd/err" | cut -c1-200 | tr '\t' ' ')" "$(tail -1 "$rd/time")"
+  rm -rf "$rd"
+}
+side1() { # SIDE ID
+  if [ "$1" = native ]; then run1 native "$2" "$lw/native" --native "$lw/nodes/$2.img" --native-report "$lw/nodes/$2.report" --native-census "$lw/nodes/$2.census"
+  else run1 eval "$2" "$lw/eval"; fi
+}
+awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/ok.txt" "$lw/llvmi.tsv" > "$lw/taken.tsv"
+arbace_tool -m arbace.llvm.check run-args "$lw/taken.tsv" > "$lw/args.tsv" || exit 1
+export LLVM_ENV="PATH=/usr/bin:/bin HOME=/ LANG=C GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=1500MiB" lw flat_exe TMPDIR
+export -f run1 side1
+for side in eval native; do
+  mkdir -p "$lw/$side/out" "$lw/$side/c"
+  xargs -d '\n' -P "$jobs" -I{} bash -c 'side1 "$1" "$2"' _ $side {} < "$lw/ok.txt" > "$lw/$side/all.tsv"
+  # llvmi's judge over its own modules
+  cp "$lw/taken.tsv" "$lw/$side/modules.tsv"; : > "$lw/$side/subset"
+  awk -F'\t' '{ print $1 "\tok\t\t" }' "$lw/taken.tsv" | tee "$lw/$side/c/lower.tsv" > "$lw/$side/build.tsv"
+  awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/taken.tsv" "$lw/$side/all.tsv" > "$lw/$side/run.tsv"
+  [ -s "$lw/taken.tsv" ] || continue
+  arbace_tool -m arbace.llvm.check judge "$lw/$side" eval test/llvm/ref-lli23.edn test/llvm/check-eval-linux-amd64.edn test/llvm/controls.edn \
+    > "$lw/$side/judge.out" 2>&1 || rc=1
+  echo "core.kernel llvm-native: $side, by llvmi's judge:"; sed 's/^/   /' "$lw/$side/judge.out"
+done
+# each native run against the evaluator's (status, output, error output), and a Rust program's or a fixture's against its own record
+while IFS= read -r id; do
+  e=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/eval/all.tsv") n=$(awk -F'\t' -v i="$id" '$1 == i { print $2 "\t" $3 "\t" $5 }' "$lw/native/all.tsv")
+  steps=$(awk -F'\t' '{ s += $5 } END { print s + 0 }' "$lw/nodes/$id.census") fns=$(awk -F'\t' '$3 == "native" && $4 !~ /; 0 entries/' "$lw/nodes/$id.report" | wc -l)
+  bad=$(awk -F'\t' '$3 == "refused-load"' "$lw/nodes/$id.report" | wc -l)
+  v=ok; [ "$e" = "$n" ] && [ -n "$e" ] || v="differs: native $(tr '\t' ' ' <<< "$n"), the evaluator $(tr '\t' ' ' <<< "$e")"
+  [ "$bad" = 0 ] || v="$bad functions refused by the loader's check"
+  case $id in
+    rust:*) w=$(grep -F "\"test/rust/synthetic/${id#rust:}.rs\"" "$root/test/rust/ref-rustc-1.99.1.edn" | sed 's/.*:status \([^ ]*\) :stdout "\([0-9a-f]*\)".*/\1 \2/')
+            [ "$(cut -f1,2 <<< "$n" | tr '\t' ' ')" = "$w" ] || v="not rustc's recorded run ($w): $(cut -f1,2 <<< "$n" | tr '\t' ' ')" ;;
+    fixture:*) sed -n 's/^;   //p' "$root/test/core/kernel/${id#fixture:}.ll" | cmp -s - "$lw/native/out/$id.out" && [ "$(cut -f1 <<< "$n")" = 0 ] || v="not the fixture's own lines" ;;
+  esac
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(cut -f1 <<< "$n")" "$fns" "$steps" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/eval/all.tsv")" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/native/all.tsv")" >> "$lw/native.tsv"
+  if [ "$v" = ok ]; then echo "   ok   $id: status $(cut -f1 <<< "$n"), $fns functions run natively, $steps steps"; else echo "   FAIL $id: $v"; rc=1; fi
+done < "$lw/ok.txt"
+[ -z "$controls" ] || . "$root/bin/lib/core/llvm-native-controls"
+awk -F'\t' '{ n++; s += $4; e += $5; t += $6 } END { printf "core.kernel llvm-native: %d modules run natively, %d steps; seconds the evaluator %.1f, native %.1f\n", n, s, e, t }' "$lw/native.tsv"
+echo "core.kernel llvm-native: $(( $(date +%s) - t0 )) s"
+exit $rc

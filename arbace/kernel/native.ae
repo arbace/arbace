@@ -20,7 +20,7 @@
                          [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround]
                          [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid]
                          [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew]
-                         [--ldext-nan-quiet] [--ldext-special-sign]
+                         [--ldext-nan-quiet] [--ldext-special-sign] [--tls-step]
                           the unit's code commands emitted into the native image IMAGE for the ISA (arm64 by default: its
                           words, each with its form; amd64: its instructions, each with its offset, bytes, form and the
                           matcher's MCInst text, CR12-A8), the exit tables, the refusals; --without takes kinds out of the
@@ -77,13 +77,15 @@
                           set, --ldcvt-special-sign its zeros', infinities' and NaNs' sign dropped, --ldext-sub-skew a
                           subnormal double to a long double one binade high, --ldext-nan-quiet no FE_INVALID for a
                           signaling NaN there, --ldext-special-sign its zeros', infinities' and NaNs' sign dropped;
+                          --tls-step (a path's control) a thread-local static's address its step, as before CR12-P55 (§26);
                           --ret-step (a path's control: the run must stay the evaluator's) an aggregate return's copy in a
                           natively called frame always its step (Go's RetM there, then the native return)
   -main emit-list DIR LIST [--isa arm64|amd64]
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
-  -main mutate HOW IMAGE OUT
-                          the image with one word or instruction changed (the controls; the image's header names its ISA).
+  -main mutate HOW[@FUNCTION] IMAGE OUT
+                          the image with one word or instruction changed (the controls; the image's header names its ISA), the
+                          first one that fits, or with @FUNCTION the first in that function's code (one a run is known to enter).
                           arm64: word, the first function's second word's Rd changed, its form kept (the loader's decoder
                           must refuse it), word:HEAD the first word of that head (a template's: word:stp, word:ldp);
                           semantic, the first mul made an add, word and form (the decoder takes it; the run must differ from
@@ -188,13 +190,16 @@
 (def ^:dynamic *regs* nil)    ; value name -> its slot (an integer register: :ni + k)
 (def ^:dynamic *labels* nil)  ; an atom: the label codes defined, and jumped to
 (def ^:dynamic *jumps* nil)   ; {:brk K :cont K}: the innermost loop's or switch's labels
-(def ^:dynamic *tls* #{})     ; the thread-local statics
+(def ^:dynamic *tls* #{})     ; the thread-local statics whose address is its step: none (CR12-P55: the statics' table the loader gives a
+                              ; thread holds its own objects' addresses), all of the unit's with emit --tls-step (as before, a path's control)
 (def ^:dynamic *in-value* false) ; inside a value region (ci runs its statements with their control ignored)
 (def ^:dynamic *defined* nil) ; an atom: the labels laid out so far (a branch to one of them goes backward: a back edge)
 (def ^:dynamic *poll* true)   ; the back edges' poll (false: emit --no-poll, the loader's control)
 (def ^:dynamic *callees* {})  ; fid -> a natively callable function's frame ({:NI :frame :params [SLOT ...]}): §15
 (def ^:dynamic *label-codes* []) ; the function's labels' control codes (cf.label), cf.indirect-br's targets (queue 692)
 (def ^:dynamic *refuse-fns* #{}) ; functions refused whole by name (emit --refuse F,...: a control, queue 692's review)
+(def ^:dynamic *only-fns* nil) ; the functions emitted (their indices), nil for all: a static census of a unit's own
+                               ; functions (arbace.kernel.llvm.native); the native calls' callees are decided over the whole unit
 (def ^:dynamic *fid* nil)     ; the function being emitted
 (def ^:dynamic *entry-poll* true) ; the native entry's poll (false: emit --no-entry-poll, the loader's control)
 (def ^:dynamic *ncall* true)  ; native calls within the unit (false: emit --no-ncall, every call an exit as before)
@@ -1206,7 +1211,7 @@
   [u]
   (let [forms (:forms u)
         names (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(lng (:fn a)) (:sym_name a)]))
-        tls (set (for [x forms :when (= 'flat.static (k/op-name x)) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
+        tls (set (for [x forms :when (and (:tls-step *abi-mutants*) (= 'flat.static (k/op-name x))) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
         sb (StringBuilder. (str (isa :header) "\n"))
         unit (isa :unit)
         stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0 :steps 0 :steps-by-op {} :cuts 0})
@@ -1218,7 +1223,8 @@
     (binding [*tls* tls *callees* callees *wrets* wrets
               *fnrefs* (set (for [x forms o (cons x (walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))]
                               (lng (:fn (:attrs (k/op-opts o))))))]
-      (doseq [x forms :when (= 'core.code (k/op-name x))]
+      (doseq [x forms :when (= 'core.code (k/op-name x))
+              :when (or (nil? *only-fns*) (contains? *only-fns* (lng (:fn (:attrs (k/op-opts x))))))]
         (let [fid (lng (:fn (:attrs (k/op-opts x)))) fname (str (get names fid fid))]
           (try
             (when (*refuse-fns* fname) (refuse "native" nil "refused whole by emit --refuse (a control)"))
@@ -1304,7 +1310,7 @@
                                                         "--ldcvt-trunc" :ldcvt-trunc "--ldcvt-no-inexact" :ldcvt-no-inexact
                                                         "--ldcvt-nan-raw" :ldcvt-nan-raw "--ldcvt-special-sign" :ldcvt-special-sign
                                                         "--ldext-sub-skew" :ldext-sub-skew "--ldext-nan-quiet" :ldext-nan-quiet
-                                                        "--ldext-special-sign" :ldext-special-sign} more))
+                                                        "--ldext-special-sign" :ldext-special-sign "--tls-step" :tls-step} more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
                       (summary (write-image! unit image without)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -1322,10 +1328,20 @@
                   (flush)
                   (System/exit (if (every? #(= "ok" (second %)) rows) 0 1)))
     "mutate" (let [[_ how image out] args
+                   [how only] (str/split how #"@" 2)
                    [how head] (str/split how #":" 2)
                    ls (str/split-lines (slurp image))
                    isa-name (or (second (re-find #"^arbace-native \d+ (\S+)" (first ls))) "arm64")
-                   [ls2 j] (binding [*isa* (isa-table isa-name)] ((isa :mutate) ls (keyword how) head))]
+                   ;; HOW@FUNCTION: the lines of that function alone, from its fn line to the next one's
+                   fn-at? (fn [i] (str/starts-with? (ls i) "fn "))
+                   lo (if only
+                        (or (first (filter #(and (fn-at? %) (= only (nth (str/split (ls %) #" ") 6 nil))) (range (count ls))))
+                            (throw (ex-info (str "mutate: the image has no native function " only) {})))
+                        0)
+                   hi (if only (or (first (filter fn-at? (range (inc lo) (count ls)))) (count ls)) (count ls))
+                   [part j] (binding [*isa* (isa-table isa-name)] ((isa :mutate) (subvec ls lo hi) (keyword how) head))
+                   ls2 (into (into (subvec ls 0 lo) part) (subvec ls hi))
+                   j (+ lo j)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
     ;; the templates' test (queue 745; arm64's, queue 756): every form the ISA's emitter can produce, from its source, one
@@ -1343,5 +1359,5 @@
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid] [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew] [--ldext-nan-quiet] [--ldext-special-sign] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--isa arm64|amd64] [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--no-warea] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] [--igoto-first] [--x87-trunc] [--wide-nocarry] [--x87-any-mode] [--x87-no-inexact] [--sj-after] [--wdiv-nosign] [--red-zone] [--write-r14] [--agg-off] [--agg-byref] [--agg-short] [--sret-off] [--ret-nocopy] [--va-skew] [--icall-first] [--ret-step] [--wide-notop] [--rets-any] [--shape-any] [--va-noround] [--vargs-any] [--sret-skew] [--ldcmp-nan-key] [--ldcmp-inf-nan] [--ldcmp-quiet] [--ldcmp-eq-invalid] [--ldcvt-trunc] [--ldcvt-no-inexact] [--ldcvt-nan-raw] [--ldcvt-special-sign] [--ldext-sub-skew] [--ldext-nan-quiet] [--ldext-special-sign] [--tls-step] | emit-list DIR LIST [--isa arm64|amd64] | mutate HOW IMAGE OUT | templates SOURCE IMAGE [--isa arm64|amd64]")
         (System/exit 2))))
