@@ -68,14 +68,12 @@ first commit after the tag (the user, 2026-12-20), the tag's journal kept at the
 
 ## Decisions pending for the user
 
-- **The pushes**: main and the tag to GitHub's origin.
-- **The essential budget's three exceptions** (fix #5, PROVISIONAL in test/gate/steps.edn): oi-essential 4 GiB, rust-read-essential
-  3.5, jsi-bun-essential 3.5 above GTS215's 3 as the last run measured them: (a) keep them (recommended), or (b) slim the three checks.
-- **CR12-P43 and P44** (item 391): P43 (a)-(d) built as recommended, to confirm; P44, the first entries' checks: (c) a caller's
-  direct callees checked at its own first entry, or (d) a check exit that resumes natively (recommended one of the two).
-- **The branches to archive and delete from `mac`**: the six of F4 (a) (doc/GREAT-GREAT-SURVEY.md §8.1), `js114-sweepu-1212`'s held Intl
-  and `js-row-1211`.
 - **The parts of the nine modules that make no sense on Arbace**, as they are measured.
+
+Ruled on 2026-12-22 (the user, each as recommended; the journal, 2026-12-22): the essential budget's three exceptions kept as
+measured (OCaml 4, Rust 3.5, JS 3.5 GiB); item 419 refused now and built later; item 401 recorded from the pinned g++, then refused;
+CR12-P44 (c), a caller's direct callees checked at its own first entry; CR12-P43 (a)-(d), items 400 and 403 and C's SPEC notes
+§7.9, §10.3 and §11.2 confirmed as built; the eight branches bundled (`.tmp/keep/branches-gg6-1222.bundle`) and deleted from `mac`.
 
 ## Standing rules
 

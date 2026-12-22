@@ -30,3 +30,27 @@ tag's journal (975 lines, 2026-12-14 to 2026-12-22) kept at the tag; the places 
 was not taken: the user's rule is a journal per milestone (CLAUDE.md, "Records"). Owed at the first core merge (step 4): the core
 branches carry nine entries of their own (core-1215 on, 322 lines) on top of the old journal; that merge's conflict in doc/JOURNAL.md
 is resolved once, this journal with those nine entries appended, so the later core merges have them in their base.
+
+## 2026-12-22 05:28 UTC: the journal's reset pushed; the user's rulings of the morning; eight branches bundled and deleted from mac
+
+The reset (824aac318) pushed to GitHub's origin on the user's word ("Yes, then ask decidables"), 94f191a57..824aac318. Then eight
+decidables asked, each ruled as recommended (the questions and answers in .tmp/gg3/decisions-for-user-1218.md, "RULED ... 2026-12-22"):
+- **The essential budget's three exceptions kept as measured**: `:essential-mem-gib-by {:cpp 5 :ocaml 4 :rust 3.5 :js 3.5}` in
+  test/gate/steps.edn's `:budgets`, held PROVISIONAL at the tag (fix #5), now ruled; the alternative, slimming oi-essential,
+  rust-read-essential and jsi-bun-essential under GTS215's 3 GiB, not taken.
+- **Item 419** (ci ignores `scalar_storage_order`: 8 where gcc gives 0): refused by name now under queue 870's rule, the six rows that
+  pass without reading the bytes (pr86659-1, pr86659-2, pr87623 at eval and AOT) a refusal class with evidence, the attribute built
+  after; the alternatives, refusing for good or building at once, not taken.
+- **Item 401** (the native C++ reader's silent 0 for an unrecorded `__has_*` name): the corpora's names recorded from the pinned g++
+  (`bin/repr-cpp has-add`), then an unrecorded name refused by name after a census.
+- **CR12-P44** (first entries, 1427 steps in 98 programs): (c), a caller's direct callees checked and their `fntab` entries filled at
+  the caller's own first entry, no new exit kind; not (d)'s check exit, (b)'s check at load or (a) as now.
+- **Confirmed as built**: CR12-P43 (a)-(d) (long double's compares and conversions natively on arm64, cr12-next-1221 c85b057da);
+  items 400 (C++: `__has_*` outside `#if` prints its answer) and 403 (MLIR: an alias in an op's custom form expanded in the form);
+  C's SPEC notes §7.9, §10.3 (gcc's words for a main-file linemarker under -pedantic-errors) and §11.2.
+- **GG6's branches**: the six of F4 (a) (doc/GREAT-GREAT-SURVEY.md §8.1, their tips as its table lists them), `js114-sweepu-1212`
+  (f06e302f7, the en-US Intl commit held by JSS8 (a)) and `js-row-1211` (4c4e3d4c2) bundled in `.tmp/keep/branches-gg6-1222.bundle`
+  (8 heads, `git bundle verify` okay, prerequisite `arbace-2026-final`), their tips listed in `.tmp/keep/deleted-branches-gg6-1222.txt`,
+  then deleted from `mac` each with `--force-with-lease` at its bundled tip, and the local ones removed.
+Left for the user: the parts of the nine modules that make no sense on Arbace, as they are measured; the MLIR oracle bundle (data/218)
+on the host Mac when they choose.
