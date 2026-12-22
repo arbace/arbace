@@ -54,10 +54,13 @@ let () = register "ml_kept" (fun x -> !kept x)
 (* errors: OCaml's own out, a foreign one caught, one passed on, a finally on its way *)
 let () = register "ml_div" (fun (a : int) (b : int) -> a / b)
 let () = register "ml_break" (fun (s : string) : int -> raise (Broken s))
+(* a match with exception cases: the value's case after the try, reached by a static exit out of it (cr8-mc's review F3: the
+   compiled try's exit mark) *)
 let guard f =
-  try f () with
-  | Foreign (w, m, _) -> scm_show ("ocaml caught " ^ w ^ "'s: " ^ m); -1
-  | Broken s -> scm_show ("ocaml caught its own Broken " ^ s); -2
+  match f () with
+  | v -> v
+  | exception Foreign (w, m, _) -> scm_show ("ocaml caught " ^ w ^ "'s: " ^ m); -1
+  | exception Broken s -> scm_show ("ocaml caught its own Broken " ^ s); -2
 let () = register "ml_guard" (fun (f : int -> int) x -> guard (fun () -> f x))
 let () = register "ml_finally" (fun (f : int -> int) x ->
   try let r = f x in scm_show "finally, after a value"; r with e -> scm_show "finally, after an error"; raise e)

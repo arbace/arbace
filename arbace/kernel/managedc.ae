@@ -410,6 +410,23 @@
 (defn- located "Operation O with what a target's event of it needs: its result's use, whether it is a tail call." [o k]
   (assoc o :user (first (uses-of (first (:res o)))) :tail (called-back? k) :debug (.get (hm :ctl) :debug)))
 
+(defn- counted
+  "BODY, the statements of a function the compiler made, marking its entry in the package's Entered when the unit is compiled for a
+  boundary (em/*count*, doc/core/SPEC.md §36.22, CR8-C5): one flag a function, its index the function's number in the package."
+  [body]
+  (if em/*count*
+    (let [i (dec (long (:fns (swap! em/*u* update :fns (fnil inc 0)))))]
+      (into [(list 'aset 'Entered i true)] body))
+    body))
+
+(defn- kept
+  "Closure value E, kept by the package as well under the mutant keep-closures (§36.22's control): a root no compiled closure may have."
+  [e]
+  (if (mutant? "keep-closures")
+    (do (when-not (get-in @em/*u* [:memo ::kept]) (swap! em/*u* assoc-in [:memo ::kept] 'Kept) (em/decl! (list 'go/var (em/tagged 'Kept '(slice any)))))
+        (list (list 'fn [] :results '[any] (list 'let ['kv e] '(set! Kept (append Kept kv)) '(return kv)))))
+    e))
+
 (defn- go-closure
   "Region R of a closure O of one clause as Go's own closure (:direct): the values it uses are Go's variables, its parameters its own
   each turn, so what the body makes holds its own. A closure called with its own number of arguments is a Go function in a
@@ -433,11 +450,11 @@
         body (em/block (if (and known? (not own?)) body (into (mapv (fn [[_ s] f] [:bind s f]) ps formal) body)))
         l (keyword (str "l" (fresh "")))
         turn (fn [[_ & as]] (list 'do (list 'set! (list* 'values formal) (list* 'values as)) (:poll *t*) (list 'continue l)))
-        body (if loop? [(list 'label l (list* 'while true (mapv #(em/replace-heads 'mc/turn turn %) body)))] body)]
+        body (counted (if loop? [(list 'label l (list* 'while true (mapv #(em/replace-heads 'mc/turn turn %) body)))] body))]
     (if known?
       (let [c (or cell (fresh "c")) f ((:go-fn *t*) formal body)]
-        [(conj ss (if cell (list 'set! c f) [:bind c f])) {:e ((:go-box *t*) n c) :cls :alloc :fn {:sym c :n n}} env])
-      [ss {:e ((:go-closure *t*) n body) :cls :alloc} env])))
+        [(conj ss (if cell (list 'set! c f) [:bind c f])) {:e (kept ((:go-box *t*) n c)) :cls :alloc :fn {:sym c :n n}} env])
+      [ss {:e (kept ((:go-closure *t*) n body)) :cls :alloc} env])))
 
 (defn- frame-closure
   "Regions RS (a closure's clauses CS, or the regions a wind or a thunk runs later) closed over the values they use from outside:
@@ -467,11 +484,11 @@
                               self {:closure o :lambda lam :env ev :n n :rest rest? :clauses (count rs) :loops (atom 0)}
                               env2 {:vals (into vals (map-indexed (fn [i p] [p {:at [l i]}]) (:params r))) :pend [] :chain (conj chain {:sym ev})}
                               body (binding [*fn* self] (em/block (walk (:ops r) env2 :tail)))]
-                          ((:clause *t*) b ev (if (pos? (long @(:loops self))) (finish-loops self body) body))
+                          ((:clause *t*) b ev (counted (if (pos? (long @(:loops self))) (finish-loops self body) body)))
                           {:req req :rest rest? :body b}))
                       rs cs)]
     ((:lambda *t*) lam clauses)
-    [ss {:e ((:closure *t*) lam e) :cls :alloc} env]))
+    [ss {:e (kept ((:closure *t*) lam e)) :cls :alloc} env]))
 
 (defn- convert "The closure of clauses CS over regions RS by the strategy: [STATEMENTS V ENV]." [env o rs cs]
   (cond (:function *t*) (lifted-closure env o)
@@ -1037,6 +1054,8 @@
                             ((:clause t) b ev body)
                             b)))]
           (doseq [c (:conts @em/*u*)] ((:cont t) c (get-in @em/*u* [:cont-uses (:name c)])))
+          (when em/*count*
+            (em/decl! (list 'go/var ['Entered (list 'make '(slice bool) (long (or (:fns @em/*u*) 0)))])))
           (assoc @em/*u* :tops tops :attrs (:attrs o)))))))
 
 (defn digest "The compiler's namespaces, a target's FILES and the tables they read, as a digest." [root files]
@@ -1048,7 +1067,7 @@
   target T, the compiler's digest DIG."
   [t dig o]
   (let [f (k/strip-ids [o])]
-    (mu/forms-key {:forms [(mu/shift-values f (- (mu/value-base f))) (:name t) dig (or em/*mutant* "")]})))
+    (mu/forms-key {:forms (cond-> [(mu/shift-values f (- (mu/value-base f))) (:name t) dig (or em/*mutant* "")] em/*count* (conj "count"))})))
 
 (defn refusals
   "FILE's units of CROP (test/core/kernel/managed-refused.edn's rows, [CROP MESSAGE FORM...]) through COMPILE, each to be refused with MESSAGE
