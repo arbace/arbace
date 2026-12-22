@@ -216,15 +216,17 @@
   "A letfn's code objects' fields set after they are made: {CLASS {INDEX [:fellow K]}}, and the let's body without the sets."
   [S bs body]
   (let [objs (into {} (for [[s x] (partition 2 bs) :when (str/starts-with? (name s) "body-")] [s (str (second x))]))
-        fns (into {} (map-indexed (fn [i [s]] [s i]) (remove (fn [[s]] (str/starts-with? (name s) "body-")) (partition 2 bs))))]
+        set? (fn [x] (and (seq? x) (= 'set! (first x)) (seq? (second x)) (contains? objs (second (second x)))))
+        ;; numbered among themselves: the let may bind more before them (N2)
+        given (set (map #(nth % 2) (filter set? (tree-seq #(and (seq? %) (= 'do (first %))) rest (last body)))))
+        fns (into {} (map-indexed (fn [i s] [s i]) (filter given (map first (partition 2 bs)))))]
     (if (empty? objs) [S body]
-      (let [set? (fn [x] (and (seq? x) (= 'set! (first x)) (seq? (second x)) (contains? objs (second (second x)))))
-            sets (atom {})
+      (let [sets (atom {})
             strip (fn strip [x] (cond (and (seq? x) (= 'do (first x)))
                                       (let [ys (remove (fn [y] (when (set? y)
                                                                  (let [[_ [fld o] v] y c (objs o) rec (get (:classes S) c)
                                                                        names (for [[h nm] (filter seq? (:members rec)) :when (and (= 'field h) (not (:static (meta nm))))] (str ".-" nm))]
-                                                                   (swap! sets assoc-in [c (.indexOf ^java.util.List (vec names) (str fld))] [:fellow (fns v)]) true)))
+                                                                   (swap! sets assoc-in [c (.indexOf ^java.util.List (vec names) (str fld))] [:fellow (or (fns v) (throw (ex-info (str "the judge: no fn " v " of the letfn") {})))]) true)))
                                                        x)]
                                         (with-meta (apply list ys) (meta x)))
                                       :else x))
@@ -527,11 +529,11 @@
    ["operands-swapped" 'arbace.set "subset?" "a call's two arguments exchanged"
     (at (fn [os i] (and ((opn? 'core.call-indirect) (os i)) (= 3 (count (nth (os i) 3))))) 1
         (fn [[o]] (let [[f a b] (nth o 3)] [(apply list (assoc (vec o) 3 [f b a]))])))
-    "call arbace.lang.IFn/invoke: v | param"]
+    "link: v | param"]
    ["effects-exchanged" 'arbace.walk "walk" "a var read after the call before it"
     (at (fn [os i] (and ((opn? 'core.call-indirect) (os i)) (some-> (get os (inc i)) ((opn? 'unit.global-get))))) 2
         (fn [[a b]] [b a]))
-    "if: cast arbace.lang.IFn | call arbace.lang.Var/getRawRoot"]
+    "if: link | call arbace.lang.Var/getRawRoot"]
    ["reify-arguments-swapped" 'arbace.core.reducers "reducer" "a call's last two arguments exchanged in a reify's method"
     (at (fn [os i] (and ((opn? 'core.call-indirect) (os i)) (= 4 (count (nth (os i) 3))))) 1
         (fn [[o]] (let [[f a b c] (nth o 3)] [(apply list (assoc (vec o) 3 [f a c b]))])))
@@ -539,7 +541,26 @@
    ["field-not-final" 'arbace.core.reducers "->Cat" "a deftype's fields mutable"
     (at (fn [os i] ((opn? 'unit.class) (os i))) 1
         (fn [[o]] [(apply list (assoc (vec o) 7 (update (nth o 7) :fields (partial mapv (fn [[f d]] [f d "mutable"])))))]))
-    "{:final true, :public true} | {}"]])
+    "{:final true, :public true} | {}"]
+   ["link-lost" 'arbace.set "bubble-max-key" "a called var's root read for more than the call"
+    (at (fn [os i] ((opn? 'core.call-indirect) (os i))) 1
+        (fn [[o]] [(mop '%m1 'obj.is [(first (nth o 3))] {:class "java.lang.Object"}) o]))
+    "new: call arbace.lang.Var/getRawRoot | cast arbace.lang.IFn"]
+   ["argument-boxed" 'cr9.sample "prim-calls" "a long given to a primitive fn boxed where it is made"
+    (at (fn [os i] (let [o (os i)]
+                     (and ((opn? 'obj.call box-long) o)
+                          (some #(and (= (nth o 3) (nth % 1)) (not ((opn? 'core.const) %))) os)
+                          (some #(and ((opn? 'core.call-indirect) %) (some #{(first (nth o 1))} (nth % 3))) os)))) 1
+        (fn [[o]] [(mop (first (nth o 1)) 'obj.call (nth o 3) (assoc box-long :clojure.leaves true))]))
+    "link: nothing | static arbace.lang.RT/longCast"]
+   ["conversion-other" 'cr9.sample "prim-calls" "a primitive fn's value converted as *unchecked-math* does"
+    (at (fn [os i] ((opn? 'obj.call {:member "arbace.lang.RT/longCast"}) (os i))) 1
+        (fn [[o]] [(mop (first (nth o 1)) 'obj.call (nth o 3) (assoc (:attrs (k/op-opts o)) :member "arbace.lang.RT/uncheckedLongCast"))]))
+    "link: :unbox | :unbox-unchecked"]
+   ["line-as-number" 'arbace.math "sin" "the line of a def's metadata made by code a number as any other"
+    (at (fn [os i] ((opn? 'core.const {:clojure.line true}) (os i))) 1
+        (fn [[o]] [(mop (first (nth o 1)) 'core.const [] (dissoc (:attrs (k/op-opts o)) :clojure.line))]))
+    "static arbace.lang.RT/map: const | const"]])
 
 (defn- expected "test/core/cljemit.edn: {NS {:forms N :equal N :refused {CLASS N}}}." [root]
   (:census (read-string (slurp (str root "/test/core/cljemit.edn")))))

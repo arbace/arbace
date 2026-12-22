@@ -17200,8 +17200,7 @@ control.ae case fails (the key the hand list's).
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
 emitter takes a `unit.clojure` (§21), printed and read back, and writes the Java forms j2g takes, in the shape `arbace.c2j.emit`
 writes them. The proof is form by form against c2j's own, on the tools' host, with no j2g and no build. As built (2026-12-22): 35
-namespaces, 1991 top-level forms, 1990 equal, 1 refused, none different (§33.5). Built on that and not yet run: the forms of one
-namespace through j2g and Go (§33.6).
+namespaces, 1991 top-level forms, 1990 equal, 1 refused, none different (§33.5). In a build: §33.9 on.
 
 ### 33.1 What the core already decided, and what an emitter still decides
 
@@ -17322,11 +17321,10 @@ The controls make a unit wrong between the lowering and the emitter; each must b
 
 ### 33.6 Into a build
 
-`(arbace.kernel.cljemit/install! SRCS)` puts the emitter in c2j's own run: for the sources named, `unit-method`'s code comes from
-the core, one unit at a time; what c2j adds to a unit (its line, its namespace's events), its classes' printing, pools and link plan
-stay c2j's. A unit the core refuses is c2j's whole, and counted by its class: never silently. Calls of vars are link sites as c2j's
-are (F5), though not all: with arbace.walk, zip, string and set from the core, a run links 16502 calls where c2j's own links 16729.
-A primitive fn's direct call (F6) is not made. Neither changes what the code does, and the judge, run without links, sees neither.
+The emitter runs in c2j's own run: for the sources named, a unit's code comes from the core, one unit at a time; what c2j adds to a
+unit (its line, its namespace's events), its classes' printing, pools and link plan stay c2j's. A unit the core refuses is c2j's
+whole, and counted by its class: never silently. (As first built, by wrapping `unit-method`, without F6 and with fewer link sites
+than c2j's own; §33.9 replaces that.)
 
 - `clojure-emit --forms OUT NS...`: that run on stage 0, the forms into OUT. The census's 33 namespaces of `arbace/`, arbace.core
   among them: 61 sources compiled, 4756 classes, 0 failed; of the 33 sources' 2162 units 2161 from the core, one c2j's, the `ns`
@@ -17388,12 +17386,7 @@ arbace.spec.gen.alpha also by forms refused before.
 Run (2026-12-22, `bin/core-kernel clojure-sample --no-twin`, corejrt.ae on stage 0): arbace.zip, arbace.xml, cr9.sample,
 cr9.unchecked, arbace.spec.gen.alpha and arbace.spec.test.alpha, every probe equal to the reference's, every control found, 0 failed.
 
-With dh1-1220's and dh2-1222's c2j (units kept by their keys) the emitter needs one more step, not built: that c2j writes a unit's
-lines, and the `:line` of its constants, relative to the unit's first line, and adds it back when it assembles the source; this
-emitter writes them absolute. A trial merge with dh2-1222 (6d7a6e962), in scratch: with the judge's `:line` values and Integer
-constants masked, arbace.math, arbace.core.reducers and arbace.core all equal (47, 32, 997); unmasked, 45 of arbace.math's 47 differ.
-Whichever merges second: the emitted code and constants made relative (its `map-lines`, `entry-map-lines`) in `through-core`, and the
-judge comparing under the base.
+With dh1-1220's and dh2-1222's c2j (units kept by their keys): §33.9.
 
 Owed: those namespaces' `clojure-sample` where not run above, and the twin's; one namespace through j2g and Go with its upstream
-tests (§33.6); arbace.pprint's census after the next seed; F6's direct calls; the two operations in the evaluators (CLJE-2).
+tests (§33.6); arbace.pprint's census after the next seed; the two operations in the evaluators (CLJE-2).
