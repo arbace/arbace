@@ -2951,7 +2951,7 @@ ci fixes C's addresses (go/arbace/crt/mem.ae), and the bodies hold some of them 
 | from | what | how |
 |---|---|---|
 | 0x200000 | the ELF header and program headers | a load segment (musl reads them through `AT_PHDR`) |
-| 0x400000 + 16 f | the address of the function f | `.fnaddr`: 16 bytes a function (P62) |
+| 0x400000 + 16 f | the address of the function f | constants alone, compared by a call through a pointer; not mapped (P62) |
 | 0x600000 + c | the address of the label c (`&&l`) | constants alone, compared by `goto *e` |
 | 0x1000000 | read-only data (`:ro 1`) | `.rodata`, writable while the initializers run, then `mprotect` |
 | 0x5000000 | the code | `.text`, at most 48 MiB |
@@ -2984,13 +2984,13 @@ A native without a template is refused by name.
 
 The build walks what the program reaches: the start, `main`, the initializers, and from each function its calls and the
 functions whose address it takes. Every reached function is emitted; every reason why one cannot be is collected (the census,
-§27.8), and one reason is enough to write no executable. What nothing reaches is left out, its address slot a trap.
+§27.8), and one reason is enough to write no executable. What nothing reaches is left out.
 
 Three checks stand behind the refusal, each on the finished file and not on the emitter's word:
 
 - no function has an exit left, and every `ud2` of the code is a trap the emitter declared;
 - each jump between functions, read back from the linked bytes, lands on the entry of the function it names;
-- each entry of `.fnaddr` holds the trap or the function's own jump.
+- the load segments the kernel will map are at the addresses the code holds as constants.
 
 ### 27.6 Decisions (CR12-P60 to CR12-P69; none ruled)
 
@@ -3002,7 +3002,7 @@ Three checks stand behind the refusal, each on the finished file and not on the 
 > C's memory on a second stack (as built); (b) System V's frames and registers. Recommended: (a) now, since every template
 > depends on it and it is proven; (b) belongs to a register allocator, a slice of its own.
 >
-> **CR12-P62. A function's address.** (a) A 16-byte place at ci's address; a call through a pointer compares it with the
+> **CR12-P62. A function's address.** (a) ci's constant, with nothing there; a call through a pointer compares it with the
 > functions the program takes the address of and jumps to the match (as built); (b) a jump to the address itself, every
 > function with one convention for its arguments. Recommended: (a) for the pilot, as P39 and P42 (e) already do it. In (a) a
 > pointer that matches nothing is jumped to, so NULL faults as it does in gcc's code. (b) is needed for code that is not ours

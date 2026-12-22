@@ -242,6 +242,10 @@
                                ; --ldext-*, the long double templates'; cr12-x87-1222's --x87-cw-left, --x87-stack-left,
                                ; --x87-tiny-hw, --x87-nan-hw and --wdiv-nofix, amd64's): each a rule broken, the judge must
                                ; reject (the first two the loader's check)
+(def ^:dynamic *exe* nil)      ; cr12-exe-1222 (BACKEND-PILOT.md §27): the static executable's target (arbace.kernel.native.exe), nil the
+                               ; loader's image. {:statics {STATIC ADDRESS} :names {FID NAME} :alias {FID FID}}: no exit to Go is
+                               ; left; what would be one is the machine's own (a trap, the runtime's copy) or a refusal, collected
+                               ; in *steps* with a ud2 in its place
 (def ^:dynamic *wrets* {})     ; a function whose every wide return's type is known -> that type (unit-wrets, queue 862)
 (def max-icands
   "The most candidates an indirect call compares its pointer with (queue 832, CR12-P39): more, and the rest are its step."
@@ -276,6 +280,11 @@
 (defn label! [] (keyword (str "L" (swap! *nlab* inc))))
 (defn deflabel! [l] (swap! *defined* conj l) (swap! *items* conj [:label l]))
 (defn br! [l f] (swap! *items* conj [:br l f]))
+(defn rel!
+  "An item whose form (f TARGET) names the symbol sym of the executable ([:fn FID], a function's entry, or a name of the
+  runtime's): a relocation of the linker's, not a fixup of the layout's (§27)."
+  [sym f]
+  (swap! *items* conj [:rel sym f]))
 (defn back? [l] (contains? @*defined* l))
 
 (defn alloc! [] (let [[r & more] @*free*] (when-not r (refuse "native" nil "an expression too deep for the temporaries")) (reset! *free* more) r))
@@ -285,19 +294,27 @@
 
 (defn slow-label! [] (or @*slow* (reset! *slow* (label!))))
 
+(declare max-inline)
+(defn max-aggregate
+  "The largest aggregate argument, result or varargs area copied by a native call: max-inline, the executable's any (its
+  runtime's copy, §27.1)."
+  ^long []
+  (if *exe* 0x7fffffff max-inline))
+
 (defn new-exit!
   "An exit to the evaluator's step of the operation op: its code (2 + its index); resume nil for a return. Its wide operands'
   registers (:win) Go makes from the native area before the step, its wide result's (:wout) it copies back after (§16). cut:
   \"L/N\", a call through a pointer's L of N candidates left out (call-op!), nil when none is."
   ([kind op resume] (new-exit! kind op resume nil))
   ([kind op resume cut]
+   (if *exe* -1 ; an executable has no exit: exit! refuses the code (§27)
    (let [i (count @*exits*)
          win (vec (keep *wregs* (nth op 3)))
          wout (get *wregs* (first (nth op 1)))]
      (swap! *exits* conj (cond-> {:kind kind :op (.get ^IdentityHashMap *index* op) :resume resume :name (str (k/op-name op))}
                            (and *wsync* (or (seq win) wout)) (assoc :win win :wout wout)
                            cut (assoc :cut cut)))
-     (+ 2 i))))
+     (+ 2 i)))))
 
 (defn wcopy-exit!
   "A copy exit (queue 737, CR12-P23 (b)): Go makes the wide register a from the native area when it holds it, copies Go's
@@ -326,6 +343,11 @@
 (defn slot-st! [r slot] ((isa :slot-st!) r slot))
 (defn exit! [code] ((isa :exit!) code))
 (defn return! [how vslot] ((isa :return!) how vslot))
+(defn rt-call! "The executable's runtime routine sym, called (it changes the ISA's scratch registers alone)." [sym] ((isa :rt-call!) sym))
+(defn trap!
+  "The executable's trap (§27.1), one the machine raises: :segv, :de (a division's error) or :ill."
+  [kind]
+  ((isa :trap!) kind))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the bodies' reading: what both ISAs' readings share (a value is {:r REG :t TYPE :own BOOL} or {:c LONG :t TYPE-OR-NIL}; a
@@ -495,7 +517,10 @@
     (let [end (label!)]
       (b! end)
       (deflabel! slow)
-      (exit! (new-exit! :step op end))
+      (if *exe*
+        ;; §27.1: the slow path of a template that traps (:trap, the template's word: a division's), else a stack exhausted
+        (do (trap! (:trap @*isa-state* :segv)) (swap! *isa-state* dissoc :trap))
+        (exit! (new-exit! :step op end)))
       (deflabel! end))))
 
 (defn- table-op! [op opts]
@@ -538,7 +563,9 @@
   "The operation run as its evaluator step (CR12-P6 (b), BACKEND-PILOT.md §15): an exit resuming after it."
   [op why]
   (swap! *steps* conj why)
-  (let [end (label!)] (exit! (new-exit! :step op end)) (deflabel! end)))
+  (if *exe*
+    ((isa :refused!)) ; no executable is written with one (arbace.kernel.native.exe)
+    (let [end (label!)] (exit! (new-exit! :step op end)) (deflabel! end))))
 
 (defn- table-or-step!
   "A table operation's template, or (P6 (b)) when the reading refuses it, its step, the template's partial code taken back."
@@ -616,9 +643,12 @@
            ;; the area holds it (queue 737: its limbs, as many as the function's stride allows)
            (and t (<= (:limbs t) (dec *wstride*))) ((isa :copy-w!) (wslot-off a) (wslot-off b))
            ;; Go holds it (more limbs than the stride: the area's count 0): Go copies it, an exit counted as a step (CR12-P23 (b))
+           (and t *exe*) (refuse opname nil "a wide yield of more limbs than the area's (" (:name t) ")")
            t (wcopy! (str "a wide yield of more limbs than the area's (" (:name t) ")"))
            ;; of no known type (a call's result): the area's words copied when it holds the value (its count not 0), else the
            ;; copy exit; an ISA without the check its copy exit
+           ;; (an executable's area holds every value: no operation leaves one elsewhere)
+           (and ck *exe*) ((isa :copy-w!) (wslot-off a) (wslot-off b))
            ck (let [end (label!)] (ck (wslot-off a) (wslot-off b) (wcopy-exit! a b end)) (deflabel! end))
            :else (wcopy! "a wide yield of no known type")))))
 
@@ -652,7 +682,7 @@
   (let [opts (k/op-opts o) [oc rc] (op-sig opts)]
     (and (not (special-ops (k/op-name o))) (empty? (:regions opts)) (not-any? #{:f :w} oc) (not (#{:f :w} rc)))))
 
-(defn- op! [op]
+(defn- op1! [op]
   (try
     (if (or (nil? *pending*) (not (table-op? op)))
       (do (spill-all!) (op!* op))
@@ -673,6 +703,21 @@
     ;; queue 692): the operation refused, not the emitter's error
     (catch java.lang.NullPointerException x (refuse (k/op-name op) nil "a value of another class (" (.getMessage x) ")"))
     (catch java.lang.ClassCastException x (refuse (k/op-name op) nil "a value of another class (" (.getMessage x) ")"))))
+
+(defn- op!
+  "The operation op's native code. An executable's (§27.5): one refused is a refusal collected with its reason, whatever it was,
+  its partial code taken back, so that one build names them all."
+  [op]
+  (if-not *exe*
+    (op1! op)
+    (let [items @*items* free @*free* ffree @*ffree* defined @*defined* ist @*isa-state* pending (some-> *pending* deref)]
+      (try (op1! op)
+           (catch arbace.lang.ExceptionInfo x
+             (if-let [o (:native/op (ex-data x))]
+               (do (reset! *items* items) (reset! *free* free) (reset! *ffree* ffree) (reset! *defined* defined) (reset! *isa-state* ist)
+                   (when *pending* (reset! *pending* pending))
+                   (step-op! op (str o (when-let [kd (:native/kind (ex-data x))] (str " (" kd ")")) ": " (.getMessage x))))
+               (throw x)))))))
 
 (defn- op!* [op]
   (let [opname (k/op-name op)
@@ -799,11 +844,14 @@
       ;; region's setjmp, its call's step, then returns longjmp's value (ci's sjResume), as SjStmt's Enter runs it again. Go sets
       ;; the frame's setjmp statement (ci's SjSet) before each step, the innermost capture around its operation, as SjStmt's Run
       ;; does around its region.
-      dc.prompt (if (or *in-value* *callable*)
+      ;; (an executable's setjmp keeps its caller's frame in the jmp_buf: neither needs anything, CR12-P66)
+      dc.prompt (if (and (not *exe*) (or *in-value* *callable*))
                   (refuse opname nil "setjmp's prompt in a value region or a natively callable function")
                   (stmts! (rs 0)))
-      dc.capture (if *in-value*
-                   (refuse opname nil "setjmp's capture in a value region")
+      dc.capture (cond
+                   *exe* (stmts! (rs 0))
+                   *in-value* (refuse opname nil "setjmp's capture in a value region")
+                   :else
                    (let [l (label!)]
                      (swap! *exits* conj {:kind :sj :op (.get ^IdentityHashMap *index* op) :resume l :name "dc.capture"})
                      (if *sj-entry*
@@ -861,7 +909,7 @@
                                                (-> acc (update :plan conj [:vw off t a]) (update :va + (* 8 (:limbs t))))))
                                   :else nil)))
                             {:plan [] :va 0} extra)]
-            (when (and (every? some? fixed) vas (<= (:va vas) max-inline))
+            (when (and (every? some? fixed) vas (<= (:va vas) (max-aggregate)))
               {:plan (into fixed (:plan vas)) :va (:va vas)})))))))
 
 (defn- call-op!
@@ -891,14 +939,18 @@
         fit (fn [c]
               (when (and (every? known (keys as))
                          (or (nil? res) (and (#{:i :f :w} rcls)
-                                             (or (seq (:rets c)) (:rets-any *abi-mutants*))
+                                             ;; (an executable's void callee gives RAX 0: a function that falls off its
+                                             ;; end, its result used)
+                                             (or (seq (:rets c)) (:rets-any *abi-mutants*) (and *exe* (not= :w rcls)))
                                              (every? #{rcls} (:rets c))
                                              (or (not= :w rcls) (and (contains? *wregs* res)
                                                                      ;; emit --wret-any: whatever its limbs (a control)
                                                                      (or (<= (:limbs (:wret c) 2) (dec *wstride*))
                                                                          (:wret-any *abi-mutants*))))))
                          (or (not indirect) (:shape-any *abi-mutants*)
-                             (and (if (:variadic c) (>= nx (count (:params c))) (= nx (count (:params c))))
+                             ;; (an executable has no step to fall back on: more arguments than parameters are ci's call too,
+                             ;; __libc_start_main's of a main of none)
+                             (and (if (or *exe* (:variadic c)) (>= nx (count (:params c))) (= nx (count (:params c))))
                                   (= sret? (boolean (:ret-agg c))))))
                 (call-plan c as args ocls)))
         all (when *ncall*
@@ -914,7 +966,7 @@
                         (when-let [pl (fit c)] [[fid (merge c pl)]]))))))
         costs (when indirect (rest (reductions + 0 (map (comp site-cost second) all))))
         ;; emit --icall-nobound leaves max-site-code out (a control)
-        cands (if indirect
+        cands (if (and indirect (not *exe*))
                 (mapv first (take-while (fn [[_ s]] (or (<= (long s) (long max-site-code)) (:icall-nobound *abi-mutants*)))
                                         (map vector (take (if (:icall-max8 *abi-mutants*) max-icands max-tcands) all) costs)))
                 all)
@@ -922,7 +974,13 @@
         cut (when (pos? left) (str left "/" (count all)))
         size #(count (remove (fn [x] (= :label (first x))) @*items*))
         n0 (if cut (size) 0)
-        slow (label!)]
+        slow (label!)
+        ;; an executable's pointer equal to no candidate's address: jumped to, as gcc's code does (NULL faults)
+        nomatch (if *exe* (label!) slow)]
+    (when (and *exe* (not indirect) (empty? cands))
+      (refuse opname nil "a call of " (if (number? (:fn as)) (get-in *exe* [:names (lng (:fn as))] (:fn as)) (:fn as)) ": "
+              (if (and (number? (:fn as)) (get *callees* (lng (:fn as)))) "its arguments or result by a class its frame does not take" "it has no native entry")))
+    (when (and *exe* indirect (not= :i fpk)) (refuse opname nil "a pointer not an integer"))
     (if (seq cands)
       (do
         (if (> (count cands) max-icands)
@@ -934,7 +992,7 @@
                         (let [[l [fid]] (first ls)]
                           ;; emit --icall-near leaves the leaf's test out (a control: an address of no candidate calls one)
                           (when-not (:icall-near *abi-mutants*)
-                            (mov-imm! t (at fid)) ((isa :cmp-rr!) r t) (bcond! "ne" slow))
+                            (mov-imm! t (at fid)) ((isa :cmp-rr!) r t) (bcond! "ne" nomatch))
                           (b! l))
                         (let [m (quot (count ls) 2) lower (label!)]
                           (mov-imm! t (at (first (second (nth ls m))))) ((isa :cmp-rr!) r t) (bcond! "lo" lower)
@@ -961,9 +1019,15 @@
             ((isa :direct-call!) c fid (when res [rcls res]) args slow)
             (b! end)
             (deflabel! nxt))))
-        (deflabel! slow)
-        (exit! (new-exit! :step op end cut)))
-      (exit! (new-exit! :step op end cut)))
+        (if *exe*
+          (do (when indirect (deflabel! nomatch) ((isa :jump-ptr!) (slot-of fp)))
+              ;; the arena or the C stack exhausted (CR12-P69)
+              (deflabel! slow) (trap! :segv))
+          (do (deflabel! slow)
+              (exit! (new-exit! :step op end cut)))))
+      (if *exe*
+        ((isa :jump-ptr!) (slot-of fp))
+        (exit! (new-exit! :step op end cut))))
     (deflabel! end)
     (when (and cut *cuts*)
       (swap! *cuts* conj (str opname ": " left " of " (count all) " candidates left out; the " (count cands) " taken: "
@@ -1050,7 +1114,7 @@
   "An aggregate parameter (ci's Param of K m, T \"\": [:mem OFF \"\" SIZE]) its caller copies into the C frame (queue 832): [:m OFF
   SIZE], of at most max-inline bytes (the copy inline); else nil."
   [p]
-  (when (and (= 4 (count p)) (= :mem (first p)) (= "" (nm (nth p 2))) (<= 1 (lng (nth p 3)) max-inline))
+  (when (and (= 4 (count p)) (= :mem (first p)) (= "" (nm (nth p 2))) (<= 1 (lng (nth p 3)) (max-aggregate)))
     [:m (lng (second p)) (lng (nth p 3))]))
 
 (defn- scalar-param
@@ -1070,7 +1134,7 @@
   max-inline bytes (queue 832)."
   [o]
   (let [a (:attrs (k/op-opts o))]
-    (and (= #{:slot :size} (set (keys a))) (<= 1 (lng (:size a)) max-inline))))
+    (and (= #{:slot :size} (set (keys a))) (<= 1 (lng (:size a)) (max-aggregate)))))
 
 (defn callee-frame
   "A code command's frame when it can be called natively (§15): every parameter a slot, integer or float (queue 692), a wide
@@ -1108,11 +1172,11 @@
                ;; over two limbs the caller copies as many as the one type's
                (or (<= (count (distinct wrets)) 1) (every? (fn [t] (<= (:limbs t) 2)) wrets))
                (every? (fn [o] (or (not= 'core.return (k/op-name o)) (empty? (:attrs (k/op-opts o))) (agg-ret? o))) ops)
-               (not-any? (fn [o] (= 'cf.indirect-br (k/op-name o))) ops)
+               (or *exe* (not-any? (fn [o] (= 'cf.indirect-br (k/op-name o))) ops))
                ;; setjmp's prompt (CR12-P32): Go runs its activation under ci.SjRun, so it is entered from Go only
-               (not-any? (fn [o] ('#{dc.prompt dc.capture} (k/op-name o))) ops)
+               (or *exe* (not-any? (fn [o] ('#{dc.prompt dc.capture} (k/op-name o))) ops))
                (every? #{:i :f :w} rets)
-               (<= (* 8 (+ record-words NI NF)) 32760)
+               (or *exe* (<= (* 8 (+ record-words NI NF)) 32760))
                (<= (* 8 (+ record-words NI NF (* NW stride))) 1048576))
       {:NI NI :ni (lng (:ni as)) :NF NF :nf (lng (:nf as 0)) :NW NW :wstride stride :frame (lng (:frame as 0)) :rets rets
        :wret (when (= 1 (count (distinct wrets))) (first wrets))
@@ -1182,8 +1246,8 @@
         (when-let [ep (get *isa* :epilogue!)] (ep))
         (let [{:keys [defs used]} @*labels*]
           (when-let [m (seq (remove defs used))] (refuse "cf.br" nil "a jump to the label " (first m) " not in the unit")))
-        (let [[code offs] ((isa :assemble) @*items*)]
-          {:fn (lng (:fn as)) :ni ni :nI @nI :body (offs body) :nentry (if me (offs :nentry) -1) :NF (if me (:NF me) -1)
+        (let [[code offs relocs] ((isa :assemble) @*items*)]
+          {:relocs relocs :traps (:traps @*isa-state* 0) :fn (lng (:fn as)) :ni ni :nI @nI :body (offs body) :nentry (if me (offs :nentry) -1) :NF (if me (:NF me) -1)
            :wstride *wstride* :NW (if me (:NW me) 0)
            :code code
            :exits (mapv (fn [x] (assoc x :resume (when (:resume x) (offs (:resume x))))) @*exits*)})))))
