@@ -561,6 +561,34 @@
 
 (defn- clip [x n] (let [s (pr-str x)] (if (> (count s) n) (str (subs s 0 n) "...") s)))
 
+(def ^:private log-max-lines
+  "after-tag 411 (main's rule, 2026-12-22): a message of more lines than this is cut where a log shows it; where it is
+  the result (the errors check's comparison and its report) it stays whole"
+  40)
+(def ^:private log-head-lines "the lines of a cut message a log shows" 20)
+
+(defn- line-count "The lines of s, a last line without its newline counted" ^long [^String s]
+  (loop [i 0 n 0]
+    (let [j (.indexOf s "\n" (int i))]
+      (if (neg? j) (if (< i (.length s)) (inc n) n) (recur (inc j) (inc n))))))
+
+(defn log-text
+  "A message as a log shows it (after-tag 411): whole when it has at most log-max-lines lines; else its first
+  log-head-lines lines and the named cut `... (N more lines; the whole in FILE)`, FILE holding it whole (written
+  here unless written? says it is there already). A deep type head's message is GHC's staircase, 24 MB at the
+  bound's deepest (after-tag 207), which a log must not take whole"
+  ([^String text ^String file] (log-text text file false))
+  ([^String text ^String file written?]
+   (let [n (line-count text)]
+     (if (<= n (long log-max-lines))
+       text
+       (let [end (loop [i 0 k 0] (if (= k (long log-head-lines)) i (recur (inc (.indexOf text "\n" (int i))) (inc k))))]
+         (when-not written?
+           (let [f (File. file)]
+             (when-let [d (.getParentFile f)] (.mkdirs d))
+             (spit f text)))
+         (str (subs text 0 end) "... (" (- n (long log-head-lines)) " more lines; the whole in " file ")\n"))))))
+
 (defn- convert-text
   "The converter's forms of a dump, as the forms text (arbace.repr.haskell.write)"
   [forms file]
@@ -733,7 +761,7 @@
                                          :pragmas (str "\n    helper " (:ref r) "\n    native " (:native r))
                                          (:pp :text :print) (str "\n    " (:where r))
                                          :tokens (str "\n    at " (:path r) "\n    helper " (:ref r) "\n    native " (:native r))
-                                         :error (str "\n    " (:error r) " " (pr-str (:span r)) " " (:at r))
+                                         :error (str "\n    " (log-text (str (:error r)) (str dump ".native-errors")) " " (pr-str (:span r)) " " (:at r))
                                          :converter (str " (the trees equal; the converter rejects the helper's dump: "
                                                          (clip (:error r) 200) ")")
                                          "")))
@@ -789,9 +817,9 @@
                          (when-not (and quiet (#{:accepted :equal} (:status r)))
                            (println (str (name (:status r)) " " srcdir "/" mfile " " (:ms r) " ms"
                                          (case (:status r)
-                                           :differs (str "\n--- ghc\n" (:ref r) "--- native\n" (:native r))
-                                           :native-rejects (str "\n--- native\n" (:native r))
-                                           :native-accepts (str "\n--- ghc\n" (:ref r))
+                                           :differs (str "\n--- ghc\n" (log-text (:ref r) ef true) "--- native\n" (log-text (:native r) (str ef ".native")))
+                                           :native-rejects (str "\n--- native\n" (log-text (:native r) (str ef ".native")))
+                                           :native-accepts (str "\n--- ghc\n" (log-text (:ref r) ef true))
                                            (:error :helper) (str "\n    " (:error r) " " (:at r))
                                            ""))))
                          (flush)
@@ -816,7 +844,8 @@
   "Reads modules natively into OUT/FILE.edn (the dump's form), each preprocessed natively; an .hsc
   module's hsc2hs output X.hs (the helper's), with its :hsc2hs record from HSPP/X.hs.hspp.edn. A
   module that does not read is reported, its dump not written; returns the number read. A module
-  whose read overflows the stack is that module's failure alone (after-tag 207)"
+  whose read overflows the stack is that module's failure alone (after-tag 207). A rejected module's message is
+  printed whole up to 40 lines, else cut to its first 20 and written whole to OUT/FILE.errors (after-tag 411)"
   [out flags files & {:keys [hspp libdir full]}]
   (let [inst (drv/installation libdir)]
     (count
@@ -826,13 +855,16 @@
                      f (if hsc (subs f0 0 (dec (count f0))) f0)
                      base (when (and hsc hspp)
                             (dumped (read-string (str "[" (slurp (str hspp "/" f ".hspp.edn")) "]")) 'hsdump/config))
-                     o (File. (str out "/" f ".edn"))]
+                     o (File. (str out "/" f ".edn"))
+                     ef (str out "/" f ".errors")]
+                 (.delete (File. ef))
                  (try
                    (let [pre (preprocess inst flags f)
                          r (read-text (:text pre) f flags :signature (str/ends-with? f ".hsig") :raw (not full))
                          _ (when (:messages r)
-                             (throw (ex-info (str "rejected\n" (messages-text r ((requiring-resolve 'arbace.repr.haskell.errors/text-lines)
-                                                                                 (fn [g] (file-text (File. ^String g))))))
+                             (throw (ex-info (str "rejected\n" (log-text (messages-text r ((requiring-resolve 'arbace.repr.haskell.errors/text-lines)
+                                                                                           (fn [g] (file-text (File. ^String g)))))
+                                                                        ef))
                                              {})))
                          fd (when full (full-data r pre f (String. (file-bytes f) "UTF-8")))
                          pre (cond-> pre (seq (:view-markers fd)) (assoc-in [:cpp :view-markers] (:view-markers fd)))

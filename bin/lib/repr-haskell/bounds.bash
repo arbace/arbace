@@ -108,21 +108,26 @@ fi
 # a job outlives one module's failure (after-tag 207): a head of 3,900 arrows, inside the bound (one level of parentheses; the
 # arrows a flat chain, 2 of the parser's 8,000 stack entries each), first, then a plain module: the first refused by name with
 # GHC's message, the second read and converted, rc 1. Before 207 the message's layout overflowed (doc/one-liner) and the
-# StackOverflowError ended the job; the layout is lazy now (doc.ae), the message GHC's staircase (sep within sep: each arrow's
-# line 3 columns right of the one before, the first at 50, the last 11,747 spaces and `-> a)`), 3,906 lines and 23 M characters
-# in about a second
+# StackOverflowError ended the job; the layout is lazy now (doc.ae), the message GHC's staircase, 3,906 lines and 23 M
+# characters in about a second. After-tag 411 (main's rule): the log shows its first 20 lines and `... (3886 more lines; the
+# whole in OUT/FILE.errors)`, the log about 2 KB (23 MB before); the file holds it whole: GHC 9.14.1's own text, its SHA-256
+# as GHC printed it for the same module named TArrows3900.hs (the main host, 2026-12-22 02:41 UTC, data/207), the path in the
+# first line aside
 { echo 'module TArrows3900 where'; echo; echo "type (a$(rep ' -> a' 3900)) = b"; } > "$bw/TArrows3900.hs"
 { echo 'module Plain where'; echo; echo 'x :: Int'; echo 'x = 1'; } > "$bw/Plain.hs"
 { echo 'module Overflow where'; echo; echo 'y = 2'; } > "$bw/Overflow.hs"
 rc=0; "$root/bin/repr-haskell" read --reader native -o "$bw/job" "$bw/TArrows3900.hs" "$bw/Plain.hs" > "$bw/job.log" 2>&1 || rc=$?
+ghc3900=0d1ab0975a3e640674ce2a3fc3dc6c6f8a1f0c6236651057377c33246238ce2a
 if [ $rc != 0 ] && grep -q -x -F "repr-haskell: native read: $bw/TArrows3900.hs: rejected" "$bw/job.log" \
   && grep -q -x -F '    Malformed head of type or class declaration: (a' "$bw/job.log" \
-  && [ "$(grep -c -x -E '( {3})+ {47}-> a' "$bw/job.log")" = 3899 ] && grep -q -x -E ' {11747}-> a\)' "$bw/job.log" \
+  && grep -q -x -F "... (3886 more lines; the whole in $bw/job/$bw/TArrows3900.hs.errors)" "$bw/job.log" \
+  && [ "$(wc -c < "$bw/job.log")" -lt 20000 ] \
+  && [ "$(sed "1s|^$bw/||" "$bw/job/$bw/TArrows3900.hs.errors" | sha256sum | cut -c1-64)" = $ghc3900 ] \
   && grep -q -x -F "read $bw/Plain.hs" "$bw/job.log" && grep -q -F 'repr-haskell read: 1 dumps, 1 converted, 0 misread, 0 failed' "$bw/job.log" \
-  && [ -f "$bw/job/forms/hs/Plain.ae" ]; then
-  echo "ok   the real tool: a job of two modules, the first refused by name with GHC's message (a head of 3,900 arrows), the second read, rc $rc"
+  && [ -f "$bw/job/forms/hs/Plain.ae" ] && [ ! -e "$bw/job/$bw/Plain.hs.errors" ]; then
+  echo "ok   the real tool: a job of two modules, the first refused by name with GHC's message (a head of 3,900 arrows: the log its first lines and the named cut, the file GHC's text), the second read, rc $rc"
 else
-  echo "FAIL the real tool on the job of two modules (rc $rc): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *-> a' "$bw/job.log" | cut -c1-300 | tail -4)"; st=1
+  echo "FAIL the real tool on the job of two modules (rc $rc, the log $(wc -c < "$bw/job.log") bytes): $(grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *-> a' "$bw/job.log" | cut -c1-300 | tail -4)"; st=1
 fi
 # and a module whose read overflows the stack (thrown in its read-text, as the 3,900 arrows' message did before) is that
 # module's failure by name, the next module read: read-files itself, in one process

@@ -785,8 +785,18 @@ the message alone, `read-text` then `messages-text`):
 The message's size stays GHC's, quadratic in the arrows; the work is linear. A module whose read still overflows the stack is
 that module's failure by name, the job's other modules read (`native/read-files`, after-tag 207's first part).
 `bin/repr-haskell bounds` holds both: a job of the 3,900-arrow head and a plain module (GHC's staircase checked line by line,
-the plain module read) and read-files over a module whose read throws StackOverflowError. GHC's own text for the head is the
-main host's to confirm, `ghc -fno-code` at the pinned GHC (not run on the VM).
+the plain module read) and read-files over a module whose read throws StackOverflowError. GHC 9.14.1 confirmed the text (the main
+host, 2026-12-22 02:41 UTC, `ghc -fno-code` at the pin on x86_64): its standard error equals the native reader's message by
+SHA-256 for 500, 3,900 and 3,993 arrows (406,875, 23,062,776 and 24,169,755 characters), each under 0.6 s, and the plain
+module's is empty in both.
+
+**In the logs, a named cut (after-tag 411, main's rule of 2026-12-22).** The message stays whole where it is the result: the
+errors check compares GHC's text with the whole, and its report holds both. Where a log shows it (`read-files`' rejection line,
+the errors check's `--- ghc` and `--- native` blocks, `check`'s error line), a message of more than 40 lines is cut to its
+first 20 and `... (N more lines; the whole in FILE)`. FILE holds the whole message: the read's OUT/FILE.errors (a stale one is
+removed when the module is read again), the errors check's own reference file for GHC's side and ERRORS.native for the native
+reader's, DUMP.native-errors for `check`. The bounds job's log went from 23,064,370 bytes to about 3 KB. The cut counts lines
+only: a message of few but very long lines is still shown whole.
 
 ## Speed (2026-11-04, branch `parsers-speed`)
 
