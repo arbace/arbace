@@ -685,3 +685,14 @@ or more to __int128 (low); on main before this, a struct aligned above 16 and pa
 cr12-exe2-1222. The merge with main: bin/core-kernel's verbs; core-kernel-help-test ok; passes-sample's first 39 rows ok, then my
 time limit. CR12-P55, P57 to P73, P75 and P76 are built as recommended, not ruled. Owed: the list in reports/cr12-merge-1222.md (native-sample
 whole on both hosts, llvm-native, the corpora, go-build with c2j and j2g's run, ci-run's records).
+
+## 2026-12-22 11:55 UTC: hs-index-h42-1222 lands
+
+hs-index-h42-1222 (e52fb4a73; doc/core/SPEC.md §27.22, §27.23): the index of Haskell's closures that the core's evaluator registers at start is read
+in one pass (corehs's parseIndex) where two splits and fmt.Sscanf read it: 13 to 15 ms from 47 to 60, the same 44,960 keys; the old parser
+stays as the reference (`CORE_HASKELL_REGISTER=sscanf`). The reader is stricter: hex digits followed by other text are refused. The
+non-author review (item 497) found the parsers alike on every line the writers can make, and two faults of main's, fixed here:
+`haskell --run` never set the hash that says when a program's C is built (from the merge dbc67951f), so programs with C were refused on both
+sides; and the `\\\\` operators' keys were copied in Go's quoted spelling, which no lookup asks for. haskell-run-sample on the Mac: 11
+programs equal, 0 fallbacks, 26 controls, 0 failed. CR11-H43 (a) is built as recommended, not ruled. Owed: haskell-run-sample once here at
+the final head.
