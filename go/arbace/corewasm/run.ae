@@ -665,6 +665,13 @@
 ^{:go/end 787} (go/method native "native loads the operations the evaluator runs itself: constants, locals, globals, integers' arithmetic, comparisons and\nconversions, the trapping ones by their :msg (CR11-11 (a)), integer loads and stores, select; nil for the others.\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
   (let [a (.-attrs o)
       ^{:line 667} ty (attrSym a "ty")]
+    ;; the floats, bulk memory and the tables are the evaluator's own (CR11-W18 (a)), each with its instruction's operands
+    ;; and results, else refused (CR11-W15 (a))
+    (when (own o)
+      (let [(values k nr) (shape o)]
+        (when (or (!= (len (.-args o)) k) (!= (len (.-res o)) nr))
+          (return nil (refuse "own" "%s %d: %d operands and %d results, not its instruction's %d and %d" (.-name o) (.-id o) (len (.-args o)) (len (.-res o)) k nr)))))
+
     (switch (.-name o)
       (case ["core.const"]
         (when (or (!= (len (.-res o)) 1) (!= (len (.-args o)) 0) (!= (len (.-regions o)) 0))
@@ -780,6 +787,13 @@
         (return (.numCmp c o ty)))
       (case ["num.conv"]
         (return (.numConv c o ty)))
+      (case ["num.float" "num.math"]
+        (return (.numFloat c o ty)))
+      (case ["flat.copy"]
+        (return (.memOp c o)))
+      (case ["obj.array-get" "obj.array-set" "obj.array-len" "obj.array-copy"]
+        (when (own o)
+          (return (.tableOp c o))))
       (case ["flat.load" "flat.store"]
         (return (.flat c o ty))))
 
@@ -956,6 +970,9 @@
 
 ^{:go/end 1049} (go/method numCmp [^{:tag (* lc)} c ^{:tag (* op)} o ^string ty] :results [step error]
   (let [a (.-attrs o)]
+    (when (or (== ty "f32") (== ty "f64"))
+      (return (.numFCmp c o ty)))
+
     (when (or (and (!= ty "i32") (!= ty "i64")) (!= (len (.-res o)) 1))
       (return nil nil))
 
@@ -1106,7 +1123,11 @@
                       (conv uint64 (conv int64 (truncChk (fl v) -9223372036854777856.0M 9223372036854775808.0M ms))))))
 
                 (case [(== ty "i64")]
-                  (set! fn ^{:go/end 1109} (fn ^uint64 [^uint64 v] (conv uint64 (truncChk (fl v) -1.0 18446744073709551616.0M ms))))))))))
+                  (set! fn ^{:go/end 1109} (fn ^uint64 [^uint64 v] (conv uint64 (truncChk (fl v) -1.0 18446744073709551616.0M ms)))))))))
+
+        ;; the others the floats' (float.go, CR11-W18 (a))
+        (default
+          (set! fn (convOf (attrKw a "op") ty from signed (attrInt a "width" 0)))))
 
 
       (when (== fn nil)

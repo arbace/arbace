@@ -11478,6 +11478,98 @@ recorded SHA moves (CR11-5's rule and CR11-W9 untouched).
 - (b) No record of its own: wai's alone, every refusal a failure.
 - *Recommended: (a)*, as slice 1's wasm-results.edn.
 
+### 22.8 The floats, bulk memory and the tables as the evaluator's own steps (CR11 A6, 2026-12-22)
+
+Built on branch core-wasm-floats-1222 from 685f11276, this host (arm64, stage 0, light runs). It moves CR11-W11 (a)'s line
+(§22.7): the operations below were leaves (§22.6), each run by wai's machine as a one-instruction code; they are now steps of
+the evaluator, by the Wasm specification's rules (Wasm 3.0: §4.3.3 Floating-Point Operations, §4.3.4 Conversions, §4.4.6
+Table Instructions, §4.4.7 Memory Instructions), with no call into wai's library but its store and its trap. No operation of
+the core is added and no table of test/core/ changes, so no dialect's version moves.
+
+| operation | instructions | the rule (go/arbace/corewasm) |
+|---|---|---|
+| `num.float` `:ty f32`/`f64` | `add sub mul div` | IEEE 754 binary32/binary64, round to nearest even on each operation; a NaN result by Wasm's NaN propagation, made deterministic: the first NaN operand quieted (a canonical NaN stays canonical, an arithmetic one arithmetic), else the canonical NaN, positive (float.ae `arith32`, `arith64`) |
+| `num.math` | `min max` | a NaN operand's NaN quieted; of two zeros `min` -0, `max` +0 |
+| | `abs neg copysign` | the sign bit alone, a NaN's payload kept (non-arithmetic) |
+| | `ceil floor trunc nearest` | a NaN quieted; else the integral value (`nearest` to even, -0 kept) |
+| | `sqrt` | as `num.float` (sqrt of a negative: the canonical NaN; of -0: -0) |
+| `num.cmp` `:ty f32`/`f64` | `eq ne lt gt le ge` | IEEE's: a NaN unordered (only `ne` true), -0 equal to +0 |
+| `num.conv` | `convert` (`:from i32`/`i64`, `:signed`) | rounded once to nearest even (an unsigned i64 past int64's range halved with its low bit sticky) |
+| | `demote`, `promote` | rounded to nearest even; a NaN keeps its sign and its payload's leading bits, quieted (canonical stays canonical) |
+| | `reinterpret` | the bits |
+| | `trunc-sat` | NaN 0, out of range the bound, else truncated |
+| | `sext` (`:width 8 16 32`) | sign extension (integers, but `num.conv`'s) |
+| `flat.copy` | `memory.fill` (`:fill true`), `memory.init` (`:from :data`), `memory.copy` (`:src`) | the whole range checked before a byte is written (else "out of bounds memory access", nothing changed); length 0 at the end in bounds; copy as through a buffer; a dropped segment of length 0 |
+| `obj.array-get/-set/-len/-copy` `:of :table` | `table.get set size`, `table.fill` (`:fill true`), `table.init` (`:from :elem`), `table.copy` (`:src`) | as memory's, "out of bounds table access" |
+
+The trapping `num.conv` `trunc` and wrap and extend were the evaluator's already (§22.6). `memory.size`, `memory.grow`,
+`table.grow`, `data.drop` and `elem.drop` stay calls of wai's primitives (CR11-W3 (a)); SIMD (`num.vector`), the GC
+dialect's operations, `obj.is`/`obj.cast`, `dc.abort`'s `throw` and the atomics stay leaves.
+
+**The rule made strict.** An operation the evaluator owns (own.ae's `own`) with operands or results other than its
+instruction's, or with attributes it has no step for, is refused (class `own`), and the leaf refuses one too: the unit is
+not registered and its commands count as refused (CR11-W15 (a)), never run by wai in silence. Unreachable code (after a
+terminal operation, where the validator's stack may hold fewer operands) is never loaded (load.ae's `terminal`), so it
+needs no rule of its own.
+
+**The census.** Each module's log line (CORE_WASM_LOG) carries its leaves by wai's instruction name, `ok N
+INSTR:K,...` (`-` for none). `bin/core-kernel wasm-run-sample` fails when a loaded module's line has no census or when a
+float, bulk-memory or table instruction is among the leaves.
+
+**Products.** Every float product is converted explicitly (`float32(x*y)`, `float64(x*y)`), so that none is fused into a
+multiply-add (queue 675's rule, wai's fma-check).
+
+**The sample** (test/core/kernel/wasm-run-sample.wast) gains two modules: every f32 and f64 instruction of `num.float`,
+`num.math`, `num.cmp` and `num.conv` (67 functions; NaN propagation, the canonical NaN, -0, ties to even, subnormals,
+the saturating bounds, i64 conversions rounded once), with 148 assertions; and bulk memory and two tables (memory.fill, copy
+and init, table.get, set, size, fill, copy and init, data.drop and elem.drop, the bounds and their no-write traps), with 44.
+Each module has owned operations in unreachable code. The controls gain four (f32.min made max; an i64 convert made signed;
+memory.copy's operands swapped; table.copy's source changed) and a decoy (a memory.fill given two operands: the unit must
+be refused).
+
+**Measured (2026-12-22, this host):** `bin/core-kernel wasm-run-sample`: see the report of branch core-wasm-floats-1222 for
+the counts. The rows, controls and the speed script's float sum are recorded there; the whole testsuite is the main host's.
+
+**The main host's runs:** `bin/core-kernel wasm --run --record` over the whole testsuite (test/core/kernel/wasm-run-results.edn:
+an `own` refusal there is a float, bulk-memory or table instruction the evaluator does not take, to be fixed, not recorded);
+`bin/core-kernel wasm-run-sample`.
+
+### 22.9 Decisions A6 adds (CR11-W18 to CR11-W21), not taken: what is built carries the recommended option
+
+**DECISION CR11-W18: which operations leave wai's leaves.**
+- (a) **The floats (`num.float`, `num.math`, `num.cmp` at f32 and f64, every `num.conv`), bulk memory (`flat.copy`) and the
+  tables (`obj.array-*` `:of :table`) are the evaluator's own steps; a leaf of one is refused (`own`).** The five
+  instructions of Wasm alone stay wai's primitives (CR11-W3 (a)); SIMD, GC and the atomics stay leaves.
+- (b) As (a), with `memory.grow`, `memory.size`, `table.grow` and the drops natively too: their limits (wai's maxPages,
+  maxTableSize) would be exported from wai, whose key then moves, and CR11-W3 (a) would be reopened.
+- (c) CR11-W11 (a) as it stands: the floats wai's leaves.
+- *Recommended: (a).* What the core says about numbers and memory ranges is the evaluator's, as the integers already are;
+  SIMD's lanes and GC's subtyping stay the crop's library (CR11-W11's reason, unchanged for them).
+
+**DECISION CR11-W19: a NaN result.**
+- (a) **Wasm's propagation made deterministic: the first NaN operand quieted, else the canonical NaN, positive** (the
+  same bits on every host).
+- (b) The host's arithmetic (Go's float operations, as wai's machine): within the specification, but a default NaN's sign
+  is the host's (positive on arm64, negative on amd64).
+- (c) Always the canonical NaN: also within the specification (a canonical NaN is arithmetic), but an operand's payload
+  is lost.
+- *Recommended: (a).* The evaluator's values do not depend on the host; the testsuite's `nan:canonical` and
+  `nan:arithmetic` hold either way.
+
+**DECISION CR11-W20: an owned operation whose operands are not its instruction's.**
+- (a) **Refused (`own`), the unit not registered** (CR11-W15 (a)).
+- (b) A step that traps when run: unreachable code is never loaded (load.ae's `terminal`), so such a step could only
+  hide a lowering's mistake.
+- *Recommended: (a).*
+
+**DECISION CR11-W21: the leaves' census.**
+- (a) **Each module's leaves counted by instruction in the load's log line; the sample fails on a missing census or an
+  owned instruction among them.**
+- (b) No census: the rule shown only by the `own` refusals.
+- *Recommended: (a):* it is also the failing-first fixture (before A6 the sample's float, bulk-memory and table
+  instructions were leaves and the log had no census), and a whole run's census shows what the evaluator still leaves to
+  wai.
+
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
 OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):

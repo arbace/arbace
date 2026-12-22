@@ -117,6 +117,19 @@ run_wasm_run_sample() {
     echo "   FAIL sample: a row of the evaluator's run does not pass"; grep -v '^\["valid/' "$w/rows.core" | grep -v ' :pass ""\]$' | head -5
     fails=$((fails + 1))
   else echo "   ok   sample: $(grep -vc '^\["valid/' "$w/rows.core") rows, each passing on the evaluator and on wai"; fi
+  # the evaluator's own steps (doc/core/SPEC.md §22.8, CR11-W18 (a)): no float, bulk-memory or table instruction is a leaf
+  # (wai's one-instruction code). Each loaded module's log line carries its leaves' census, INSTRUCTION:N,... (- for none)
+  local own='^(f32|f64)\.|_f(32|64)(_[su])?$|^i(32|64)\.extend(8|16|32)_s$|^(memory|table)\.(fill|copy|init)$|^table\.(get|set|size)$'
+  local nok nocensus bad leaves
+  nok=$(awk -F'\t' '$2 == "ok" { n++ } END { print n + 0 }' "$w/core.log")
+  nocensus=$(awk -F'\t' '$2 == "ok" && NF < 4 { n++ } END { print n + 0 }' "$w/core.log")
+  leaves=$(awk -F'\t' '$2 == "ok" && $4 != "-" { n = split($4, l, ","); for (i = 1; i <= n; i++) { split(l[i], p, ":"); print p[1] } }' "$w/core.log" | sort -u)
+  bad=$(printf '%s\n' "$leaves" | grep -E "$own" | tr '\n' ' ' || true)
+  if [ "$nok" = 0 ] || [ "$nocensus" != 0 ]; then
+    echo "   FAIL own steps: $nocensus of $nok loaded modules without the census of their leaves"; fails=$((fails + 1))
+  elif [ -n "$bad" ]; then
+    echo "   FAIL own steps: the evaluator's own instructions run as leaves: $bad"; fails=$((fails + 1))
+  else echo "   ok   own steps: $nok modules loaded, no float, bulk-memory or table instruction a leaf (the leaves: $(printf '%s' "$leaves" | tr '\n' ' '))"; fi
   (cd "$root" && arbace_tool -m arbace.kernel.wasm mutants "$w" "$root/test/core/kernel/wasm-run-controls.txt") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2) || fails=$((fails + 1))
   while IFS=$'\t' read -r nm mo row _; do
     case $nm in ''|';'*) continue ;; esac
