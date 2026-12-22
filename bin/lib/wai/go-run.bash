@@ -3,7 +3,7 @@
 # small programs of test/wasm/go-run.txt, each built for GOOS=wasip1 GOARCH=wasm by TamaGo's go (GOPATH mode in its directory with
 # its action's build flags, as goi's gc reference is built; cached by the source's, the flags' and the toolchain's hashes) and run
 # by wai's light driver (`waidriver run`: WASI preview 1, $GOROOT preopened read-only at its own path, $GOROOT/test the working
-# directory, /tmp a scratch directory), judged against gc's linux/amd64 build and run of the original as goi's check judges goi:
+# directory, /tmp a scratch directory), judged against gc's linux build (the host's arch: item 285) and run of the original as goi's check judges goi:
 # exit status, standard output byte for byte, standard error up to the goroutines' traces (goi's gc references, the main
 # checkout's .tmp/goi-check/gcref, read by goi's own key; a missing one made the same way into .tmp/wai-go/gcref); a program gc's
 # own run does not pass is a skip, as goi's. Rows [go/ID RESULT REASON] against test/wasm/go-results.edn, classes
@@ -64,9 +64,24 @@ gorun_parse() {
   args=("$@")
 }
 
+# gorun_gc_arch: the GOARCH of gc's reference, the host's (after-tag item 285: a linux/amd64 reference cannot run on the arm64
+# host, status 126); WAI_GO_GCARCH names another (the fixture's exec-format case, test/wasm/gcref-test.bash)
+gorun_gc_arch() {
+  [ -z "${WAI_GO_GCARCH:-}" ] || { echo "$WAI_GO_GCARCH"; return 0; }
+  case $(uname -m) in x86_64|amd64) echo amd64 ;; aarch64|arm64) echo arm64 ;; *) env GOROOT="$goroot" "$goroot/bin/go" env GOHOSTARCH ;; esac
+}
+
 gorun_gc_env() {
+  local a; a=$(gorun_gc_arch)
   echo GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GO111MODULE=off GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 \
-    GOOS=linux GOARCH=amd64 GOAMD64=v1 GOCACHE="$gorun_dir/gocache-linux"
+    GOOS=linux GOARCH="$a" $([ "$a" != amd64 ] || echo GOAMD64=v1) GOCACHE="$gorun_dir/gocache-linux"
+}
+
+# gorun_ref_noexec REF: whether the reference REF holds no verdict: gc's program could not be executed here (status 126, or the
+# shell's "cannot execute binary file" / ENOEXEC's "Exec format error": a binary for another arch). Such a reference is never
+# cached, and a cached one is not taken (after-tag item 285: 41 linux/amd64 references cached on the arm64 host as gc's status 126)
+gorun_ref_noexec() {
+  [ "$(cat "$1/exit" 2>"$TMPDIR/gcref-exit.err")" = 126 ] || grep -qs 'cannot execute binary file\|Exec format error' "$1/err.raw"
 }
 
 # gorun_ref PROGRAM: gc's reference (goi's gc_ref: the same key, layout and judgment), sets ref; 1 with a row printed when gc's
@@ -75,11 +90,16 @@ gorun_ref() {
   local p=$1 g=$goroot/test/$1 key rt gst x
   key=$( { cat "$goroot/VERSION"; for x in "${files[@]}"; do echo "$x"; cat "$(dirname "$g")/$x"; done
            echo "flags:"; printf '%s\n' ${bflags[@]+"${bflags[@]}"}; echo "args:"; printf '%s\n' ${args[@]+"${args[@]}"}
-           declare -f stderr_head run_env; } | sha256sum | cut -c1-24)
-  ref=$main/.tmp/goi-check/gcref/$key
-  [ -f "$ref/exit" ] && return 0
+           declare -f stderr_head run_env
+           # the arch (item 285): linux/amd64's key stays goi's (its store and the main host's are shared), another's holds it
+           [ "$(gorun_gc_arch)" = amd64 ] || echo "goarch: $(gorun_gc_arch)"; } | sha256sum | cut -c1-24)
+  # goi's references are linux/amd64's (bin/goi's gc_env): read for an amd64 reference only
+  if [ "$(gorun_gc_arch)" = amd64 ]; then
+    ref=$main/.tmp/goi-check/gcref/$key
+    [ -f "$ref/exit" ] && ! gorun_ref_noexec "$ref" && return 0
+  fi
   ref=$gorun_dir/gcref/$key
-  [ -f "$ref/exit" ] && return 0
+  [ -f "$ref/exit" ] && ! gorun_ref_noexec "$ref" && return 0
   rt=$ref.tmp.$$; rm -rf "$rt"; mkdir -p "$rt"
   if ! (cd "$(dirname "$g")" && env $(gorun_gc_env) "$goroot/bin/go" build ${bflags[@]+"${bflags[@]}"} -o "$rt/exe" "${files[@]}") > "$rt/build.log" 2>&1; then
     printf '%s\tfail\tgc reference: the original'"'"'s build failed: %s\n' "go/$p" "$(head -1 "$rt/build.log" | cut -c1-200)"; rm -rf "$rt"; return 1
@@ -89,12 +109,19 @@ gorun_ref() {
   case $gst in 124|137|152) rm -rf "$rt"; printf '%s\tfail\tgc reference: the original timed out\n' "go/$p"; return 1 ;; esac
   stderr_head "$rt/err.raw" > "$rt/err"
   echo $gst > "$rt/exit"
+  # an exec-format failure is no verdict (item 285): never cached, the program a fail row
+  if gorun_ref_noexec "$rt"; then
+    printf '%s\tfail\tgc reference: the original cannot be executed here (linux/%s, status %s): %s\n' "go/$p" "$(gorun_gc_arch)" "$gst" \
+      "$(head -1 "$rt/err.raw" | sed "s|$rt/||" | cut -c1-160 | tr '\t' ' ')"; rm -rf "$rt"; return 1
+  fi
   if [ -f "$goroot/test/${p%.go}.out" ]; then
     if cat "$rt/out" "$rt/err.raw" | cmp -s - "$goroot/test/${p%.go}.out"; then echo ok; else echo differs; fi > "$rt/golden"
   else
     echo none > "$rt/golden"
   fi
   rm -f "$rt/exe"
+  # a cached entry with no verdict (an older run's exec-format failure) is replaced
+  if [ -d "$ref" ] && gorun_ref_noexec "$ref"; then rm -rf "${ref:?}"; fi
   mkdir -p "${ref%/*}"; mv -T "$rt" "$ref" 2>"$rt.mv.err" || rm -rf "$rt"; rm -f "$rt.mv.err"
 }
 
