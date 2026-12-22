@@ -1,11 +1,14 @@
 ;; after-tag 444 and 443: the operand of a __has_* operator in the native C++ reader (arbace.repr.c.pp/parse-has), as libcpp reads
 ;; it: c_common_has_attribute and c_common_lex_availability_macro (gcc-15.2.0's gcc/c-family/c-lex.cc) take each token through
 ;; get_token_no_padding, cpp_get_token, which knows no new-line outside a directive (444: the reader asked "\n  unused\n", no name,
-;; answered 0 with no word) and expands macros (443). Each program of DIR (the first argument) is read in both modes; `want` is the
-;; read's top-level forms, printed and joined by a space, or the refusal's message (a name with no recorded answer, after-tag 401).
-;; Read with the Clojure reader.
+;; answered 0 with no word) and expands macros (443); review 495: it is judged by its tokens (F1: one name, or for the attribute
+;; operators a name, a scope and a name; anything else gcc's error and 0 with no lookup), and a __has_* its expansion gives is
+;; answered (question 3). Each program of DIR (the first argument) is read in both modes; `want` is the read's top-level forms,
+;; printed and joined by a space, then the preprocessor's errors when there are any, or the refusal's message (a name with no
+;; recorded answer, after-tag 401). Each C program of DIR (`want-c`) is preprocessed with C's configuration (c/target, gnu17):
+;; the text, then the errors. Read with the Clojure reader.
 (ns cpp-selftest-has-operand
-  (:require [arbace.repr.cpp :as rc] [arbace.string :as str]))
+  (:require [arbace.repr.cpp :as rc] [arbace.repr.c.pp :as pp] [arbace.repr.c.host :as chost] [arbace.string :as str]))
 
 (defn- refusal [where op nm k]
   (str where ": " op "(" nm ") has no recorded answer (bin/repr-cpp has-add " k ":" nm ")"))
@@ -28,7 +31,37 @@
                          "(c/directive \"#define BI __add_pointer\") (c/directive \"#define FE __enumerator_attributes__\") "
                          "(c/var i) (c/var a 1) (c/var b (+ (+ 1 1) 1)) (c/var c 0) (c/var e 1) (c/var f 1) (c/var g 1) (c/var h 1) "
                          "(c/var j 1)")
-   "macro-unrecorded.cpp" (refusal "macro-unrecorded.cpp:3:5" "__has_builtin" "__builtin_arbace_unrecorded_443" "__has_builtin")})
+   "macro-unrecorded.cpp" (refusal "macro-unrecorded.cpp:3:5" "__has_builtin" "__builtin_arbace_unrecorded_443" "__has_builtin")
+   ;; review 495's F1: two names, written or from a macro, gcc's "missing ')'" and 0 (the reader read 201907, 1, 1, 201907; the
+   ;; #if's 0 alike, now with the error)
+   "two-names.cpp" (str "(c/var a 0) (c/var b 0) (c/var c 0) (c/directive \"#define N nodis card\") (c/var d 0) "
+                        "(c/directive \"#define F cxx_rtti && 1\") (c/var z) ; "
+                        "[\"two-names.cpp:4:28: missing ')' after \\\"__has_cpp_attribute\\\"\" "
+                        "\"two-names.cpp:5:22: missing ')' after \\\"__has_builtin\\\"\" "
+                        "\"two-names.cpp:6:24: missing ')' after \\\"__has_attribute\\\"\" "
+                        "\"two-names.cpp:8:28: missing ')' after \\\"__has_cpp_attribute\\\"\" "
+                        "\"two-names.cpp:10:18: missing ')' after \\\"__has_feature\\\"\"]")
+   ;; F1 and question 1: `: :` no scope in C++; `::` with blanks around it one; __has_builtin takes no scope (refused by the
+   ;; joined name before)
+   "colons.cpp" (str "(c/var a 0) (c/var b 1) (c/var c 0) ; "
+                     "[\"colons.cpp:3:28: missing ')' after \\\"__has_cpp_attribute\\\"\" "
+                     "\"colons.cpp:5:22: missing ')' after \\\"__has_builtin\\\"\"]")
+   ;; F4: no name, gcc's "requires an identifier" and 0 (no error for any of them before)
+   "malformed.cpp" (str "(c/directive \"#define S \\\"unused\\\"\") (c/directive \"#define E\") (c/var a 0) (c/var b 0) (c/var c 0) (c/var d 0) ; "
+                        "[\"malformed.cpp:5:24: operator \\\"__has_attribute\\\" requires an identifier\" "
+                        "\"malformed.cpp:6:22: operator \\\"__has_builtin\\\" requires an identifier\" "
+                        "\"malformed.cpp:7:24: operator \\\"__has_attribute\\\" requires an identifier\" "
+                        "\"malformed.cpp:8:22: operator \\\"__has_builtin\\\" requires an identifier\"]")
+   ;; question 3: __has_feature answered outside a directive (text before), and inside an operand, its 1 no name
+   "outside-feature.cpp" (str "(c/var q 1) (c/directive \"#define H __has_feature(cxx_rtti)\") (c/var n 0) ; "
+                              "[\"outside-feature.cpp:6:24: operator \\\"__has_attribute\\\" requires an identifier\"]")})
+
+(def want-c
+  {;; F1 in C: `gnu::` and `gnu :: ` scopes, `gnu: :` none, `un used` two names (before: 1 1 1 1, the last two silently)
+   "colons.c" (str "int a = 1;\nint b = 1;\nint c = 0;\nint d = 0;\nint e = 0; ; "
+                   "[\"colons.c:6:24: missing ')' after \\\"__has_attribute\\\"\" "
+                   "\"colons.c:7:24: missing ')' after \\\"__has_attribute\\\"\" "
+                   "\"colons.c:8:26: attribute identifier required after scope\"]")})
 
 (let [dir (first *command-line-args*) bad (atom 0)
       check (fn [ok nm msg] (when-not ok (swap! bad inc)) (println (if ok "ok  " "BAD ") nm msg))
@@ -37,9 +70,17 @@
   (doseq [nm files full [false true]]
     (let [w (want nm)
           r (try (rc/read-cpp-native (str dir "/" nm) nm "gnu++20" [] full) (catch Throwable x {:crash (str x)}))
+          errs (:pp-errors (:native r))
           got (cond (:crash r) (str "crash: " (:crash r)) (:refused r) (or (:message r) (str r))
-                    :else (str/join " " (map pr-str (:forms r))))]
+                    :else (str (str/join " " (map pr-str (:forms r))) (when (seq errs) (str " ; " (pr-str (vec errs))))))]
       (check (= w got) (str nm (when full " :full")) got)))
-  (println "has-operand:" (count files) "programs," @bad "failing")
+  (let [cfiles (sort (filter #(str/ends-with? % ".c") (map #(.getName ^java.io.File %) (.listFiles (java.io.File. ^String dir)))))
+        cfg (chost/config (chost/load-host "c/target") (chost/file-config [] "gnu17") dir)]
+    (check (= cfiles (sort (keys want-c))) "C programs" (str (count cfiles)))
+    (doseq [nm cfiles]
+      (let [r (try (pp/preprocess cfg nm) (catch Throwable x {:crash (str x)}))
+            got (if (:crash r) (str "crash: " (:crash r)) (str (str/trim (pp/text r)) " ; " (pr-str (vec (:errors r)))))]
+        (check (= (want-c nm) got) (str nm " (C)") (pr-str got)))))
+  (println "has-operand:" (count files) "C++ programs and" (count want-c) "C," @bad "failing")
   (shutdown-agents)
   (System/exit (if (zero? @bad) 0 1)))

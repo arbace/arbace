@@ -781,7 +781,15 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   them (GCC 15.2's libcpp/macro.cc and c-family/c-lex.cc; only `__has_include` and `__has_embed` are refused there, "used outside
   of preprocessing directive"): the form is the answer, a number, and the print writes the number, not the operator (after-tag
   222, test/cpp/selftest/forms-head/has-outside-if.cpp; built on the recommendation, not ruled: the spelling could be kept as a
-  macro's is, `(cpp/macro "__has_builtin(n)" 1)`, so that the print asks the compiler that reads it).
+  macro's is, `(cpp/macro "__has_builtin(n)" 1)`, so that the print asks the compiler that reads it). `__has_feature` and
+  `__has_extension` too since review 495's question 3: libcpp makes all six builtin macros of every line (init.cc:462-470,
+  macro.cc:738-769; clang's alike), so `static_assert(__has_feature(cxx_rtti), "")` reads `(c/static-assert 1 "")`, and a
+  `__has_*` an operand's expansion gives is answered there, its number no name (gcc's "requires an identifier"); the reader
+  left them as text before. No recorded list's file writes either outside a directive (clang's SemaCXX has two
+  `static_assert(__has_extension(...))`).
+  `__has_warning`, `__is_identifier` and `__has_declspec_attribute` are clang's alone: the reader, which reads GCC's dialect
+  of the preprocessor, takes them for plain identifiers, as g++ does (`defined(__is_identifier)` false, so libstdc++'s
+  c++config takes the branch g++ takes), though the predefined macros and the `__has_*` answers are clang's.
   **A name with no recorded answer is refused by name** (after-tag 401, the user's ruling of 2026-12-22: "first record the
   corpora's missing `__has_*` answers from the pinned g++, then refuse an unrecorded name by name, after a census"): the read is
   `{:refused :has-unrecorded :message "FILE:L:C: __has_builtin(__builtin_abs) has no recorded answer (bin/repr-cpp has-add
@@ -792,8 +800,19 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   trip reads them, the preprocessor's own lookup instrumented; test/cpp/host/has-extra.tsv and cpp/target/probes.tsv). The rule
   is C++'s configuration's (`:has-refuse`, arbace.repr.cpp.host/config); C's reader keeps its 0. pp-check's collector
   (`--add-missing`, its `:missing` set) still gathers such names instead of refusing. `__has_extension(n)` asks the table's
-  `__has_feature` row, so has-add's key is `__has_feature:n`. An operand the reader does not take for a name (a syntax test's
-  `__has_builtin(1+2)`, which g++ refuses) keeps its answer 0 and its error, if any. **Open for the user (the author's
+  `__has_feature` row, so has-add's key is `__has_feature:n`. **The operand is judged by its tokens** (review 495's F1, as
+  c-lex.cc's c_common_has_attribute and c_common_lex_availability_macro read it): a name; for the three attribute operators also
+  a name, the scope and a name, the scope `::` one token, or in C's configuration two `:` with nothing between them (libcpp's
+  COLON_SCOPE below C23; never in C++, where `gnu: :noreturn` is no scope). Anything else is gcc's error, answered 0 with no
+  lookup: no name first (`operator "OP" requires an identifier`: a string, an empty expansion, `__has_attribute()`,
+  `__has_builtin(1+2)`), no name after the scope ("attribute identifier required after scope"), another token before the
+  closing parenthesis or none (`missing ')' after "OP"`: `nodis card`, `cxx_rtti && 1`, `__has_builtin(gnu::x)`). The
+  reader once judged the joined text, so `__has_cpp_attribute(nodis card)` read 201907 with no word. The reader reads the
+  operand to the first closing parenthesis in every case (gcc's attribute operators stop at the token in error, leaving the rest
+  in the line; the program is in error either way). **Open for the user (the author's recommendation, as built):** a malformed
+  operand has the error and 0 and is not refused under `:has-refuse`: the refusal says the reader lacks a recorded answer, and
+  there no answer is asked; the error is the compiler's own, which the checks see as any preprocessing error (the alternative:
+  refuse it too, so that no read gives a form for an operand gcc rejects). **Open for the user (the author's
   recommendations, as built):** (a) the operand is answered as its line is expanded, before `||` and `&&` are evaluated
   (libcpp answers it as it expands the line too), so `#if 1 || __has_builtin(n)` refuses too; (b) the refusal covers every C++ preprocessing made with
   arbace.repr.cpp.host/config (the native reader's, so the round trip's and the dg checks' and the own front end's; the dg
