@@ -1,11 +1,44 @@
 ;; ci-atomics-1222 (test/cpp/selftest/ci-atomics.sh): the C file FILE (ci-atomics.c) read and checked with each crop's own options,
-;; arbace.cpp.run/opts and arbace.rust.run/opts, as their lowered C is read on ci, and built into nodes: OUT/CROP.nodes the unit
-;; alone (its functions' atomic nodes counted by the script), OUT/CROP-run.nodes linked with musl's forms (run by tools/cirun). And
-;; LL (test/cpp/selftest/atomics.ll, every atomic form clang writes) lowered by arbace.cpp.lower and read with C++'s options:
-;; OUT/ll.c (a main naming f added), OUT/ll.nodes. A read or check that fails prints its message and exits 1.
+;; arbace.cpp.run/opts and arbace.rust.run/opts, as their lowered C is read on ci, and with C's own (bin/ci nodes' none), and built
+;; into nodes: OUT/CROP.nodes the unit alone, OUT/CROP.ops its functions' atomic nodes (ops below), OUT/CROP-run.nodes linked with
+;; musl's forms (run by tools/cirun). And LL (test/cpp/selftest/atomics.ll, every atomic form clang writes) lowered by
+;; arbace.cpp.lower and read with C++'s options: OUT/ll.c (a main naming f added), OUT/ll.nodes, OUT/ll.ops. A read or check that
+;; fails prints its message and exits 1.
 (ns cpp-selftest-ci-atomics
-  (:require [arbace.repr.c.host :as host] [arbace.c.build :as build] [arbace.c.run :as crun] [arbace.cpp.lower :as lower]
-            [arbace.cpp.run] [arbace.rust.run] [arbace.repr.llvm]))
+  (:require [arbace.repr.c.host :as host] [arbace.c.run :as crun] [arbace.cpp.lower :as lower]
+            [arbace.cpp.run] [arbace.rust.run] [arbace.repr.llvm] [arbace.string :as str]))
+
+(defn- forms
+  "The node program's text as its forms, one a line."
+  [^String text]
+  (let [r (java.io.PushbackReader. (java.io.StringReader. text)) eof (Object.)]
+    (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x)))))))
+
+(defn ops
+  "Each function whose name begins with f (the fixture's, atomics.ll's f) and its atomic nodes in the order the code holds them,
+  with what the machines emit from: `ald ORDER`, `ast ORDER`, `armw OP ORDER`, `acas WEAK SUCCESS FAILURE`, `fence ORDER`, and
+  `call NAME` for a call of a builtin left (__atomic_is_lock_free's native): a line `NAME TOKEN, TOKEN, ...`, sorted."
+  [^String text]
+  (let [fs (forms text)
+        names (into {} (for [f fs :when (and (seq? f) (= 'fn (first f)))] [(second f) (nth f 2)]))
+        node (fn [x]
+               (when (seq? x)
+                 (case (first x)
+                   ald (str "ald " (nth x 3))
+                   ast (str "ast " (nth x 4))
+                   armw (str "armw " (nth x 1) " " (nth x 5))
+                   acas (let [[_ _ _ _ _ w s f] x] (str "acas " w " " s " " f))
+                   fence (str "fence " (second x))
+                   fnref (let [n (names (second x))] (when (and n (str/starts-with? n "__atomic_")) (str "call " n)))
+                   nil)))
+        toks (fn [code] (let [acc (java.util.ArrayList.)]
+                          (letfn [(walk [x] (when-let [t (node x)] (.add acc t))
+                                    (when (or (seq? x) (vector? x)) (doseq [y x] (walk y))))]
+                            (walk code))
+                          (vec acc)))]
+    (sort (for [f fs :when (and (seq? f) (= 'code (first f)))
+                :let [n (names (second f))] :when (and n (re-find #"^f(_|$)" n))]
+            (str/trimr (str n " " (str/join ", " (toks f))))))))
 
 (let [[file ll out] *command-line-args*
       root (System/getProperty "user.dir")
@@ -20,17 +53,19 @@
               (let [r (binding [crun/*musl* (when musl? musl)] (crun/nodes [u]))]
                 (when-not (= :ok (:status r))
                   (println "ci-atomics:" f "refused:" (:message r)) (System/exit 1))
-                (spit f (:text r))))]
-  (doseq [[crop opts] [["cpp" arbace.cpp.run/opts] ["rust" arbace.rust.run/opts]]]
+                (spit f (:text r))
+                (:text r)))
+      spit-ops (fn [^String f lines] (spit f (str (str/join "\n" lines) "\n")))]
+  (doseq [[crop opts] [["cpp" arbace.cpp.run/opts] ["rust" arbace.rust.run/opts] ["c" []]]]
     (let [u (unit opts file)]
-      (nodes u (str out "/" crop ".nodes") false)
+      (spit-ops (str out "/" crop ".ops") (ops (nodes u (str out "/" crop ".nodes") false)))
       (nodes u (str out "/" crop "-run.nodes") true)
       (println "ci-atomics:" crop "read, checked and built with" (count opts) "options")))
   (let [r (lower/lower-file ll "ll.c")]
     (when (:refused r) (println "ci-atomics: atomics.ll refused by the lowering:" (:message r)) (System/exit 1))
     ;; a main that names f, so that the node program is built (link-text requires a main) and keeps f
     (arbace.repr.llvm/spit-latin1 (str out "/ll.c") (str (:c r) "\nint main(void) { return f != 0; }\n"))
-    (nodes (unit arbace.cpp.run/opts (str out "/ll.c")) (str out "/ll.nodes") false)
+    (spit-ops (str out "/ll.ops") (map #(str "ll " %) (ops (nodes (unit arbace.cpp.run/opts (str out "/ll.c")) (str out "/ll.nodes") false))))
     (println "ci-atomics: atomics.ll lowered, read with C++'s options and built"))
   (shutdown-agents)
   (System/exit 0))
