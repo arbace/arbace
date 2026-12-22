@@ -38,9 +38,17 @@
 #           trio's negative controls, fallback-py and Python's own recursion limit left (py-recursion); the runtime's (cycles
 #           collected, held and dropped, another thread, the lock, OCaml's exit through Python's frames and an error out of them, the thread's state
 #           as before, a call after the end)
+#   quintet test/core/bound/quintet.core (§36.25), quartet's worlds and Haskell's, each calling it and called by it: as quartet; its
+#           Haskell side's STG is GHC's, dumped ahead (bin/core-kernel bound-hs, the oracle tier), its sources held to their digests
+#           (sources.sha256), its lowered units on corehs's evaluator (core) or hsi's interpreter (composed), the library's STG (the
+#           pack bin/hsi libs-pack) on hsi in both; trio's negative controls, fallback-hs, another width at Haskell's edge refused at
+#           its start (hs-wrong-width), what another world holds no root of hsi's collector (hs-lost-root), nor what the world calls
+#           by name (hs-lost-export); the runtime's (another world's ends through Haskell's frames, as an asynchronous exception, two, in a forked thread that is waited for or not, a call
+#           after them, the lock, a value not evaluated, a resource held, its end's type, a function held and let go, a cycle collected,
+#           another world's resource declared Haskell's, an export's state, a call out and in after the end)
 # Every run of the sample has CORE_BOUND_* unset (env -u), a control's own value alone set (review 798: the caller's switch).
-# Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross|duo|trio|quartet]...   (default bzip2, mixed and sources; the gate's
-# core-bound names every part, the worlds included, doc/core/SPEC.md §37.2 CS3). Whatever the parts, the worlds ($bound_worlds)
+# Usage: bin/core-kernel bound-sample [bzip2|mixed|sources|cross|duo|trio|quartet|quintet]...   (default bzip2, mixed and sources; the
+# gate's core-bound names its parts, the worlds included, doc/core/SPEC.md §37.2 CS3). Whatever the parts, the worlds ($bound_worlds)
 # and test/core/bound/*.expect are held to each other first: a world without its .expect, or an .expect without its part, fails.
 # Exit status: 0 when every case holds and every control is refused with its message.
 set -uo pipefail
@@ -55,7 +63,7 @@ run=$out/boundrun
 clean=(); for v in $(compgen -e | grep '^CORE_BOUND_' || true); do clean+=(-u "$v"); done
 parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(bzip2 mixed sources)
 # the worlds: the parts judged against a hand-written expectation test/core/bound/NAME.expect (core-steps-1222's P5)
-bound_worlds="cross duo trio quartet"
+bound_worlds="cross duo trio quartet quintet"
 # bound_worlds_whole DIR WORLDS: every world of WORLDS has its DIR/NAME.expect and every DIR/*.expect is a world's; 1 naming each
 # that is not (a world without its expectation is not judged, an expectation without its part is never run)
 bound_worlds_whole() {
@@ -198,23 +206,30 @@ for p in "${parts[@]}"; do
       env "${clean[@]}" "$run" duo "$b/duo.core" core --controls < /dev/null 2> /dev/null | grep '^   ok   control\|^   FAIL control' > "$dw/controls.out"
       cat "$dw/controls.out"
       [ "$(grep -c '^   ok' "$dw/controls.out")" = 8 ] && ! grep -q '^   FAIL' "$dw/controls.out" || { bad "the runtime's controls: $(grep -c '^   ok' "$dw/controls.out") of 8 hold"; } ;;
-    trio|quartet)
+    trio|quartet|quintet)
       echo "bound-sample $p: $(date -u +%FT%TZ)"
       b=$root/test/core/bound tw=$out/$p; rm -rf "$tw"; mkdir -p "$tw"
-      # the program's own: its side beside trio's, its fallback and its limit, its runtime controls
-      py=() only=() nctl=6
-      if [ "$p" = quartet ]; then py=(fallback-py) only=(py-recursion) nctl=13; fi
       ok() { echo "   ok   $1"; }
       bad() { echo "   FAIL $1"; rc=1; }
+      # the program's own: its side beside trio's, its fallback and its limit, its runtime controls
+      py=() only=() opts=() nctl=6
+      case $p in
+        quartet) py=(fallback-py) only=(py-recursion) nctl=13 ;;
+        quintet) py=(fallback-py fallback-hs) only=(hs-wrong-width hs-lost-root) nctl=19
+          libs=$("$root/bin/hsi" libs-pack 2> "$tw/libs.log" | tail -1); opts=(--libs "$libs")
+          [ -d "$libs" ] || { cat "$tw/libs.log" >&2; bad "no library's STG (bin/hsi libs-pack)"; continue; } ;;
+      esac
       same() { cmp -s "$tw/$1" "$b/$1" && ok "$1 made again from its source: byte for byte" || bad "$1 is not its source's ($tw/$1, $tw/$1.log)"; }
       env "${clean[@]}" "$run" "$p-dump" "$b/$p.core" "$tw/$p.dump" "$tw/$p.jsir" > "$tw/$p.dump.log" 2>&1; same "$p.dump"; same "$p.jsir"
-      if [ "$p" = quartet ]; then "$root/bin/pyi" ir "$b/$p.py" "$tw/$p.pyir" > "$tw/$p.pyir.log" 2>&1; same "$p.pyir"; fi
+      if [ "$p" != trio ]; then "$root/bin/pyi" ir "$b/$p.py" "$tw/$p.pyir" > "$tw/$p.pyir.log" 2>&1; same "$p.pyir"; fi
       (cd "$b" && CI_NO_MUSL=1 "$root/bin/ci" nodes "$p.c" -o "$tw/$p.nodes") > "$tw/$p.nodes.log" 2>&1; same "$p.nodes"
       (. "$root/bin/lib/tools.bash"; cd "$b" && arbace_tool -m arbace.repr.ocaml.typer lambda --simplify --stdlib duo-stdlib --file "$p.ml" "$p.ml") \
         > "$tw/$p.ae" 2> "$tw/$p.ae.log"; same "$p.ae"
+      if [ "$p" = quintet ]; then (cd "$b/quintet-hs" && sha256sum -c sources.sha256) > "$tw/sources.log" 2>&1 \
+        && ok "quintet-hs's sources are those its STG was dumped from" || bad "quintet-hs changed since its STG was dumped: bin/core-kernel bound-hs ($tw/sources.log)"; fi
       env "${clean[@]}" "$run" expect "$b/$p.expect" "$tw" || bad "$p.expect unread"
       trun() { local nm=$1 mode=$2; shift 2
-        env "${clean[@]}" "$@" "$run" "$p" "$b/$p.core" "$mode" --facts "$tw/$nm.facts" > "$tw/$nm.out" 2> "$tw/$nm.err" < /dev/null
+        env "${clean[@]}" "$@" "$run" "$p" "$b/$p.core" "$mode" "${opts[@]}" --facts "$tw/$nm.facts" > "$tw/$nm.out" 2> "$tw/$nm.err" < /dev/null
         echo $? > "$tw/$nm.status"; }
       tfact() { sed -n "s/^$2 //p" "$tw/$1.facts" 2> /dev/null; }
       texpected() { cmp -s "$tw/$1.out" "$tw/expect.out" && cmp -s "$tw/$1.err" "$tw/expect.err" \
@@ -223,7 +238,7 @@ for p in "${parts[@]}"; do
         trun $m $m
         if texpected $m && [ "$(tfact $m fallbacks)" = 0 ] && [ "$(tfact $m handles-live)" = 0 ] \
              && [ "$(tfact $m in-flight)" = 0 ]; then
-          ok "$p $m ($(tfact $m py)${py:+; }$(tfact $m js); $(tfact $m scheme); $(tfact $m ocaml); $(tfact $m c)): $p.expect's stdout ($(wc -l < "$tw/$m.out") lines), stderr, status $(cat "$tw/$m.status") and refused kinds ($(tfact $m refused)); 0 fallbacks, no handle live, no call in flight"
+          ok "$p $m ($([ "$p" != quintet ] || echo "$(tfact $m hs); ")$(tfact $m py)${py:+; }$(tfact $m js); $(tfact $m scheme); $(tfact $m ocaml); $(tfact $m c)): $p.expect's stdout ($(wc -l < "$tw/$m.out") lines), stderr, status $(cat "$tw/$m.status") and refused kinds ($(tfact $m refused)); 0 fallbacks, no handle live, no call in flight"
         else bad "$p $m: status $(cat "$tw/$m.status"), fallbacks $(tfact $m fallbacks), handles live $(tfact $m handles-live), in flight $(tfact $m in-flight), refused $(tfact $m refused): $(diff "$tw/expect.out" "$tw/$m.out" | grep '^[<>]' | head -1) ($tw)"; fi
       done
       for c in pass-escape pass-reentry depth-20 swap-args "${only[@]}"; do
@@ -237,10 +252,18 @@ for p in "${parts[@]}"; do
         if [ "${f:-0}" -gt 0 ]; then ok "control $c: found, $f left to a reference machine, so the row is not equal (its output $(cmp -s "$tw/$c.out" "$tw/expect.out" && echo "the same" || echo "other"))"
         else bad "control $c: not counted"; fi
       done
-      env "${clean[@]}" "$run" "$p" "$b/$p.core" core --controls < /dev/null 2> /dev/null | grep '^   ok   control\|^   FAIL control' > "$tw/controls.out"
+      env "${clean[@]}" "$run" "$p" "$b/$p.core" core "${opts[@]}" --controls < /dev/null 2> "$tw/controls.err" | grep -a '^   ok   control\|^   FAIL control' > "$tw/controls.out"
       cat "$tw/controls.out"
-      [ "$(grep -c '^   ok' "$tw/controls.out")" = "$nctl" ] && ! grep -q '^   FAIL' "$tw/controls.out" || { bad "the runtime's controls: $(grep -c '^   ok' "$tw/controls.out") of $nctl hold"; } ;;
-    *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross, duo, trio, quartet)" >&2; exit 2 ;;
+      [ "$(grep -c '^   ok' "$tw/controls.out")" = "$nctl" ] && ! grep -q '^   FAIL' "$tw/controls.out" || { bad "the runtime's controls: $(grep -c '^   ok' "$tw/controls.out") of $nctl hold"; }
+      if [ "$p" = quintet ]; then
+        # an end met by a forked Haskell thread is no uncaught exception of that thread's
+        [ ! -s "$tw/controls.err" ] || bad "the runtime's controls wrote on the standard error: $(head -c 200 "$tw/controls.err") ($tw/controls.err)"
+        # a mutant of the runtime's own: the state only an export reaches is lost, its row no longer holds
+        env "${clean[@]}" CORE_BOUND_CONTROL=hs-lost-export "$run" "$p" "$b/$p.core" core "${opts[@]}" --controls < /dev/null 2> /dev/null | grep -a '^   FAIL control' > "$tw/hs-lost-export.out"
+        [ "$(wc -l < "$tw/hs-lost-export.out")" = 1 ] && grep -q '^   FAIL control export-state: ' "$tw/hs-lost-export.out" \
+          && ok "control hs-lost-export: found, $(sed 's/^   FAIL control //' "$tw/hs-lost-export.out")" || bad "control hs-lost-export: not found ($tw/hs-lost-export.out)"
+      fi ;;
+    *) echo "bound-sample: no part $p (bzip2, mixed, sources, cross, duo, trio, quartet, quintet)" >&2; exit 2 ;;
   esac
 done
 [ $rc = 0 ] && echo "core.bound sample: every case held, every control refused" || echo "core.bound sample: FAILED"

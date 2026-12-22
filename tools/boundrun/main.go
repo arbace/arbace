@@ -46,6 +46,13 @@
 //	                                    py-recursion
 //	boundrun quartet-dump CORE SCMOUT JSOUT
 //	                                    trio-dump's of quartet
+//	boundrun quintet CORE MODE --libs DIR --image DIR [--facts FILE] [--controls]
+//	                                    the program test/core/bound/quintet.core (doc/core/SPEC.md §36.25): quartet's worlds and
+//	                                    Haskell's, hsi's machine over the library's STG (--libs: the pack haskell-stg-libs, a
+//	                                    directory a package; --image: their images, bin/hsi's) (quintet.go); MODE core (its lowered
+//	                                    units on the evaluators, Haskell's on corehs's) or composed
+//	boundrun quintet-dump CORE SCMOUT JSOUT
+//	                                    trio-dump's of quintet
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
 //	                                    status,refused}, the texts a run's are compared with
@@ -149,6 +156,32 @@ func main() {
 			os.Exit(2)
 		}
 		ok = dumpQuartet(os.Args[2], os.Args[3], os.Args[4])
+	case "quintet":
+		if len(os.Args) < 4 {
+			fmt.Fprintln(os.Stderr, "boundrun quintet CORE MODE --libs DIR --image DIR [--facts FILE] [--controls]")
+			os.Exit(2)
+		}
+		var o quintetRun
+		for i := 4; i < len(os.Args); i++ {
+			at := map[string]*string{"--libs": &o.libs, "--image": &o.image, "--facts": &o.facts}[os.Args[i]]
+			switch {
+			case os.Args[i] == "--controls":
+				o.controls = true
+			case at != nil && i+1 < len(os.Args):
+				i++
+				*at = os.Args[i]
+			default:
+				fmt.Fprintln(os.Stderr, "boundrun quintet: no option", os.Args[i])
+				os.Exit(2)
+			}
+		}
+		os.Exit(runQuintet(os.Args[2], os.Args[3], o))
+	case "quintet-dump":
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "boundrun quintet-dump CORE SCMOUT JSOUT")
+			os.Exit(2)
+		}
+		ok = dumpQuintet(os.Args[2], os.Args[3], os.Args[4])
 	case "duo-dump":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun duo-dump CORE OUT")
