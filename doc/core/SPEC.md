@@ -22883,6 +22883,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.held` | a var's root read into a local, or by more than the var's name: a call of it is no call of the var |
 | `:clojure.taken` | the conversion a primitive place makes of a call's value, `(+ (f x) 1.5)`, not one the source writes, `(long (f x))` |
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
+| `:clojure.proto [MEMBER DESC]` | a call the analysis found a protocol fn's: the interface's method. A var called before its protocol is defined has none |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
 
 With the facts two operations also exist, a region a method:
@@ -23058,20 +23059,23 @@ arbace.spec.gen.alpha also by forms refused before.
 Run (2026-12-22, `bin/core-kernel clojure-sample --no-twin`, corejrt.ae on stage 0): arbace.zip, arbace.xml, cr9.sample,
 cr9.unchecked, arbace.spec.gen.alpha and arbace.spec.test.alpha, every probe equal to the reference's, every control found, 0 failed.
 
+With dh1-1220's and dh2-1222's c2j (units kept by their keys): §33.9.
+
 Owed: those namespaces' `clojure-sample` where not run above, and the twin's; one namespace through j2g and Go with its upstream
 tests (§33.6); arbace.pprint's census after the next seed; the two operations in the evaluators (CLJE-2).
 
-### 33.9 A unit's code from the core in c2j's run (clj-links-1222)
+### 33.9 A unit's code from the core in c2j's run (clj-build-1222)
 
-`arbace.c2j.emit/unit-method` makes every unit: its line, its namespace's events, its proxies. For a source `*unit-code*` takes,
-the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where that answers nil. Nothing is wrapped.
+`arbace.c2j.emit/unit-method` makes every unit: its line, its base (DHS5), its namespace's events, its proxies, its temporaries'
+numbers and the logs its store reads. For a source `*unit-code*` takes, the code between them is
+`arbace.kernel.cljemit/unit-code`'s, or c2j's own where that answers nil. Nothing is wrapped.
 
 - **Lines** are relative as c2j's: the emitter's class records go through `unit-record`, its code is shifted with the method, a
   constant's entry by its kind. Two constants of a def keep a kind of their own: its metadata map (`:def`: the metadata operand of a
   `unit.global-set`) and the line of one made by code (`:line`: marked `:clojure.line`, a fact).
-- **Identity.** c2j's pools hold one entry an object, its links know a fn by its FnExpr. A unit is text and has none, so a build
-  gives the emitter a table beside the unit, from the lowering's names to the analyzer's objects
-  (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
+- **Identity.** c2j's pools hold one entry an object, its links know a fn by its FnExpr, its store a constant by the tree's object. A
+  unit is text and has none, so a build gives the emitter a table beside the unit, from the lowering's names to the analyzer's
+  objects (`arbace.kernel.clojure/*live*`). It says which object, never which value: the judge works without it.
 - **Sites.** F5 and F6 as c2j's: the var, the unboxed entry's arguments and value, the longs a worker takes. A root held by a local
   is called as any value, as c2j calls it, and so is a var called by more than its name (`((do f) x)`, a one-clause `condp`'s test:
   the fact `:clojure.held`); a call's value is given unboxed only where the place converts it, not where the source does
@@ -23091,8 +23095,10 @@ the code between them is `arbace.kernel.cljemit/unit-code`'s, or c2j's own where
 - **The packages' graph.** c2j.main's `form-refs` reads every value of a site but its var. It named the keys, `:parts` among them,
   which the sites had stopped setting: with the switch off too, a class named in an argument of a primitive's or worker's call was
   no edge of the graph, and two packages could import each other (the review's F1).
-- **The units' store** (DH2) is not used while the switch is on, and says so: its key does not name the emitter yet (clj-build-1222
-  adds it). A unit from the core is emitted at each run.
+- **The store** (doc/go/BUILD.md, DH2) holds core-made units. The unit's text says it is the core's and names the digest of the
+  emitter's sources (the closure of arbace.kernel.cljemit on `ARBACE_PATH`), which c2j's code key does not hold; without the switch
+  no key moves. The sources are those the run loaded: one edited since the run started, and the store is not used, said (bin/lib/code-stamp.bash).
+  So too when one of them does not read without its namespace: what it requires would be in no key. A unit the core refuses is never kept, so each build says it again.
 - **Refused before, compiled now**: a sorted set of the default order as a constant (made by `PersistentTreeSet/create`; its
   print-dup text, which c2j's code reads at run time, does not read back on this host, in c2j's build either); a primitive local
   whose value a `case` gives (the arms of its class, no longer boxed: arbace.repr.go.lit's `decode-rune`); a `case` whose arms all
@@ -23110,15 +23116,21 @@ the conversion of each site, the kinds of a def's constants and the base of ever
 
 `operands-swapped` and `effects-exchanged` are found at a `link` now, not at an `IFn/invoke` or a cast.
 
+`test/c2j/core-units-test.bash` (by hand, about ten minutes on a loaded host, one process) proves the store: core-made units kept and
+restored to the storeless tree, none taken for c2j's, none kept once the emitter changes, none taken whose class constant two classes
+have the name of (DH2's review; a fn held in a constant collection, its other fault, the core refuses), a var called before its
+protocol is defined emitted as c2j does and kept rightly when the protocol changes. Its mutant leaves the emitter's sources out of the key:
+every unit is kept stale, and `ARBACE_C2J_UNITS_CHECK` refuses the run.
+
 ### 33.10 The switch
 
 `ARBACE_C2J_CORE`, read by `arbace.c2j.main`: unset, empty or 0, c2j's own (the default); 1, every source of `arbace/`; else paths or
-their beginnings, separated by commas. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
+their beginnings, separated by commas; any other value fails the run. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
 units are read, so none of its own is compiled in; not there, the run fails and says so.
 
 - The run says how many units came from the core and names each left to c2j. One that is not in `test/core/c2j-core.edn`
   (`ARBACE_C2J_CORE_KNOWN` another file) with the same refusal's class fails it; one listed and no longer refused is said.
-- The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch and the kernel's sources when it is
+- The keys of what a build makes (`arbace_aot_key`, `gate_key`, a program's) take in the switch, the kernel's sources and the list of known units when it is
   on (`arbace_core_key`, bin/lib/version.bash), so a tree made from the core is never taken for the default one. Off, no key moves.
 
 ### 33.11 Decisions of the build (CLJE-10 to CLJE-15), not ruled: what is built carries the recommended option
@@ -23131,7 +23143,8 @@ base, events and temporaries. (b) c2j's vars wrapped from outside, as first buil
 (b) identities written in the unit: they mean nothing to another reader; (c) by value: two equal constants become one, and a fn's
 class is found by no caller. *Recommended: (a).*
 
-**DECISION CLJE-12** is the units' store's (clj-build-1222).
+**DECISION CLJE-12: the emitter in a unit's key.** (a) **The digest of its sources in the unit's text, for core-made units alone**:
+c2j's keys stay. (b) In the code key: every unit emitted again when the emitter changes, c2j's too. *Recommended: (a).*
 
 **DECISION CLJE-13: a unit left to c2j.** (a) **Fails the run unless listed by source, name and the refusal's class**; (b) a number that
 may not grow: one unit gained hides another lost. *Recommended: (a).*
