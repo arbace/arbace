@@ -148,9 +148,11 @@
 
 (defn managed-kind
   "The kind of interface type t between managed worlds: itype-kind's, an aggregate its own (:list, :tuple, :option, :result,
-  :enum, :record), a function :fn, a char :char (§36.16); an aggregate of no such form stays :aggregate."
+  :enum, :record), a function :fn, a char :char, a call's several results (a vector of their types) :results (§36.16); an
+  aggregate of no such form stays :aggregate."
   [t]
   (cond (and (seq? t) (= 3 (count t)) (= 'fn (first t)) (vector? (second t)) (vector? (nth t 2))) :fn
+        (vector? t) :results
         (= t 'char) :char
         (and (seq? t) (= 2 (count t)) (= 'list (first t))) :list
         (and (seq? t) (= 2 (count t)) (= 'tuple (first t)) (vector? (second t))) :tuple
@@ -182,8 +184,7 @@
     :enum (name-problems t "case" (second t))
     :record (concat (name-problems t "field" (map first (second t))) (mapcat #(type-problems (second %) true) (second t)))
     :aggregate [(str (k/pr-data t) " is no interface type's form")]
-    :fn (concat (mapcat #(type-problems % true) (concat (second t) (nth t 2)))
-                (when (> (count (nth t 2)) 1) [(str "more than one result: " (k/pr-data t))]))
+    :fn (mapcat #(type-problems % true) (concat (second t) (nth t 2)))
     :handle (when inner? [(str (k/pr-data t) ": a handle inside another type, not built between managed worlds")])
     nil [(str (k/pr-data t) " is not an interface type")]
     [(str (k/pr-data t) ": not built between managed worlds")]))
@@ -197,7 +198,6 @@
           handles (fn [ts] (filter #(= :handle (managed-kind %)) ts))]
       (vec (concat
              (mapcat #(type-problems % false) (concat ps rs))
-             (when (> (count rs) 1) [(str "more than one result: " (k/pr-data rs))])
              (for [t (handles (concat ps rs)) :when (nil? (home (second t)))] (str (k/pr-data t) " names no resource of the boundary"))
              (for [t (handles ps) :when (= 'own (first t))] (str (k/pr-data t) ": an own handle as a parameter, not built between managed worlds"))
              (for [t (handles ps) :let [h (home (second t))] :when (and h (not (contains? #{from to} h)))]
@@ -216,7 +216,9 @@
     ;; a name written with its length, so that no two types' names read alike
     :enum (str "E" (count (second t)) (apply str (map #(str "_" (count (str %)) %) (second t))))
     :record (str "C" (count (second t)) (apply str (map (fn [[n ft]] (str "_" (count (str n)) n "_" (mangle ft))) (second t))))
-    :fn (str "F" (count (second t)) (apply str (map #(str "_" (mangle %)) (second t))) "_" (if-let [r (first (nth t 2))] (mangle r) "v"))
+    :fn (str "F" (count (second t)) (apply str (map #(str "_" (mangle %)) (second t))) "_"
+             (let [rs (nth t 2)] (case (count rs) 0 "v" 1 (mangle (first rs)) (mangle rs))))
+    :results (str "M" (count t) (apply str (map #(str "_" (mangle %)) t)))
     (mangle1 t)))
 
 (defn managed-adapter-name
@@ -315,7 +317,7 @@
   (let [n (max 1 (count ps)) r (first rs)]
     (into #{n} (when (= :fn (managed-kind r)) (map #(+ n %) (curried-counts r))))))
 
-(declare subtypes)
+(declare subtypes results-types)
 
 (def world-forms
   "What a managed world has no form of its own for, by crop (§36.16): [[PRED TEXT] ...], PRED of an interface type; the check's
@@ -529,7 +531,8 @@
                                  (add [h] 'bound.handle [a] {:op :lend :kind (first t) :resource (second t)} (list 'fn [ty] [(ity t)]))
                                  (add [v] 'bound.lower [h] {:itype t :side :to} (list 'fn [(ity t)] [ty]))
                                  v))))
-        rt (first rs)
+        ;; several results cross as one value, their vector's (§36.16)
+        rt (first (results-types rs))
         r (when rt (fresh))
         _ (add (if r [r] []) 'bound.foreign-call lowered {:callee :managed} (list 'fn (mapv obj ps) (if rt [(obj rt)] [])))
         l (when rt
@@ -543,8 +546,13 @@
     (kc/mk-op [] 'bound.adapter [] :regions [(list 'region (apply list 'block nil args (vec ops)))]
               :attrs {:dir :managed :sig sig :sym_name (managed-adapter-name sig from to)})))
 
+(defn- results-types "A signature's results as types: none, the one, or the vector of several (:results)." [rs]
+  (if (> (count rs) 1) [rs] rs))
+
 (defn- subtypes "Interface type t's parts, then t (a function type's parts before it)." [t]
-  (concat (mapcat subtypes (case (managed-kind t) (:list :option) [(second t)] :tuple (second t) :result (rest t) :record (map second (second t)) :fn (concat (second t) (nth t 2)) nil)) [t]))
+  (concat (mapcat subtypes (case (managed-kind t) (:list :option) [(second t)] (:tuple :results) (seq (if (vector? t) t (second t)))
+                                 :result (rest t) :record (map second (second t)) :fn (concat (second t) (results-types (nth t 2))) nil))
+          [t]))
 
 (defn- managed-signatures
   "The [SIG FROM TO] of boundary b's calls between managed worlds, each adapter's once in the unit's order: its managed imports',
@@ -696,6 +704,7 @@
            (:list :option) (str " :A " (vars [(second t)]))
            :tuple (str " :A " (vars (second t)))
            :result (str " :A " (vars (rest t)))
+           :results (str " :A " (vars t))
            :enum (str " :Names (lit (slice string)" (apply str (map #(str " " (gq %)) (second t))) ")")
            :record (str " :A " (vars (map second (second t))) " :Names (lit (slice string)" (apply str (map #(str " " (gq (first %))) (second t))) ")")
            :fn (str " :A " (vars (second t)) " :R " (vars (nth t 2)) " :Ad " (managed-adapter-name t nil nil))
@@ -785,7 +794,7 @@
 
 (defn- itypes "The interface types boundary b's joined calls name, each once, a type's parts before it." [b]
   (when (joined? b)
-    (distinct (concat (mapcat (fn [x] (mapcat subtypes (concat (second (:sig x)) (nth (:sig x) 2)))) (concat (:imports b) (:exports b)))))))
+    (distinct (concat (mapcat (fn [x] (mapcat subtypes (concat (second (:sig x)) (results-types (nth (:sig x) 2))))) (concat (:imports b) (:exports b)))))))
 
 (defn- go-type-name "A boundary unit's Go type: its name capitalized." [nm] (str (str/upper-case (subs nm 0 1)) (subs nm 1)))
 

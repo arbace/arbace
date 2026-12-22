@@ -17245,7 +17245,8 @@ world that joins later adds its column, and its `corebound.Managed` one case a r
 | `(result T E)` | copied, its value by T or E | `Result` (ok or err, its value) | a pair `(ok . v)` or `(err . e)` (CR8-T5) | `Ok v` or `Error e` | an object of the own keys `tag` (`"ok"`, `"err"`) and `val` (CR8-T5, CR8-T8) |
 | `(enum [NAME ...])` | copied | `Case`, the case's index | a symbol, the case's name (CR8-T6) | a variant of constant constructors in the enum's order | a string, the case's name |
 | `(record [[NAME T] ...])` | copied, each field by its T | a slice, the fields in order | an association list `((NAME . v) ...)`, any order (CR8-T7) | a record by position, the type's fields in the interface's order; a record of floats a float array | an ordinary object of the fields' own keys (CR8-T7, CR8-T8) |
-| `(fn [P ...] [R])` | **by reference** | a reference: home world, function, type | a procedure | a closure | a function (CR8-J7) |
+| `[R ...]`, a call's several results | copied, each by its R | a slice | Scheme's values (`values`, CR8-T9) | a tuple | an `Array` of that length |
+| `(fn [P ...] [R ...])` | **by reference** | a reference: home world, function, type | a procedure | a closure | a function (CR8-J7) |
 | `(own "R")`, `(borrow "R")` | by handle (§36.3) | the handle's word | the handle | a custom block | a frozen handle object |
 
 - **Copying is chosen where the two worlds disagree on the object, not where bytes are needed.** Nothing is lowered to flat memory.
@@ -17265,7 +17266,7 @@ world that joins later adds its column, and its `corebound.Managed` one case a r
   very function it was comes back (`eq?`, `==` hold), no layer added; it must go home at the type it left with, since its home
   world trusts that type (another type: the trap). A reference sent on to a third world keeps its first home.
 - **Refused by name at this stage** (the check's problem, not a run's surprise): `cstring` and `(pinned bytes)`, C's (a
-  string's address, an array's memory), which no managed world has; more than one result, a handle inside another type.
+  string's address, an array's memory), which no managed world has; a handle inside another type.
   A type a world has no form for is refused where that world is a side of the call (`world-forms`, CR8-T4).
 
 ### 36.3 Handles when both sides are collected
@@ -17788,7 +17789,12 @@ its own type, so its traps are its type's.
 - The check: a record's fields are names, none twice, at least one; an adapter's name writes each field's name with its length
   (`C2_1x_s64_5label_str`).
 
-### 36.17 Decisions (CR8-T1 to CR8-T8), not ruled: what is built carries the recommended option
+**Several results** (CR8-T9). A signature of more than one result, an import's or a function type's, crosses its results as one
+value of the type `[R ...]` (`:results`, `ty_M2_s64_s64`), a slice: Scheme's multiple values (`(values q r)`, received by
+`call-with-values`), OCaml's tuple, JavaScript's Array of exactly that length. Any other count is the trap at the lift (one value
+of Scheme's where two are due, an Array of one). A flat world's import or export still has one result at most (§20).
+
+### 36.17 Decisions (CR8-T1 to CR8-T9), not ruled: what is built carries the recommended option
 
 **DECISION CR8-T1: `u64` where the receiver's integers are narrower.**
 - (a) Exact both ways, the trap where the receiver cannot hold the value: OCaml's int past 2^62 − 1, JavaScript's Number past
@@ -17840,4 +17846,9 @@ its own type, so its traps are its type's.
   two fields of one type is not seen; (c) a record type of R7RS's `define-record-type`: the boundary would need the program's
   type, which a crossing value cannot name.
 - *Recommended: (a) and (a).*
+
+**DECISION CR8-T9: several results.**
+- (a) Scheme's values, OCaml's tuple, JavaScript's Array. (b) A list in Scheme: one value where R7RS has a form for several.
+  (c) An object of keys in JavaScript: the results have no names.
+- *Recommended: (a).*
 

@@ -134,6 +134,13 @@
 (show (caught (lambda () ((primitive ml_point_move) '(x 1)))))
 (showw ((primitive ml_greet) '((name . "Bo"))))
 (showw ((primitive ml_vec_scale) '((a . 0.5) (b . 1.0))))
+;; several results: Scheme's values (CR8-T9)
+(define scm_divmod (lambda (a b) ((primitive values) ((primitive quotient) a b) ((primitive remainder) a b))))
+(define scm_one_value (lambda (a) a))
+((primitive js_rows_results))
+(showw ((primitive call-with-values) (lambda () ((primitive ml_divmod) 7 2)) (primitive list)))
+(showw ((primitive call-with-values) (lambda () ((primitive js_divmod) 9 4)) (primitive list)))
+(show (caught (lambda () ((primitive js_pair_bad)))))
 
 ;; a continuation captured under JavaScript's frames (in a callback of js_map's), re-entered after js_map returned: the program
 ;; ends with the refusal (status 255)

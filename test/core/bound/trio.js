@@ -215,6 +215,17 @@ function js_rows_records() {
   show(text(scm_point_move(new P())));
 }
 
+// several results: an Array of them (CR8-T9)
+function js_divmod(a, b) { return [Math.trunc(a / b), a % b]; }
+function js_pair_bad() { return [1]; }
+function js_rows_results() {
+  show(text(ml_divmod(7, 2)));
+  show(text(scm_divmod(-7, 2)));
+  show(ml_apply2(x => [x, x * x], 3));
+  show(caught(() => ml_apply2(x => [x], 3)));
+  show(caught(() => scm_one_value(1)));
+}
+
 // whether f threw want itself (null: whether it threw a ForeignError, an Error too)
 function thrownIs(f, want) {
   try { f(); return "nothing"; } catch (e) { return want === null ? (e instanceof ForeignError) + " " + (e instanceof Error) : e === want; }

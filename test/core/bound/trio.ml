@@ -16,6 +16,7 @@ external ( lsl ) : int -> int -> int = "%lslint"
 external float_of_int : int -> float = "%floatofint"
 external ( /. ) : float -> float -> float = "%divfloat"
 external ( *. ) : float -> float -> float = "%mulfloat"
+external ( mod ) : int -> int -> int = "%modint"
 
 (* the imports *)
 external scm_show : string -> unit = "scm_show"
@@ -78,3 +79,7 @@ type vec = { a : float; b : float }
 let () = register "ml_vec_scale" (fun (v : vec) -> { a = v.a *. 2.; b = v.b *. 2. })
 type person = { name : string; nick : string option }
 let () = register "ml_greet" (fun (p : person) -> match p.nick with None -> p.name | Some n -> n)
+
+(* several results: a tuple, a function's too *)
+let () = register "ml_divmod" (fun (a : int) (b : int) -> (a / b, a mod b))
+let () = register "ml_apply2" (fun (f : int -> int * int) (x : int) -> let (a, b) = f x in a + b)
