@@ -12089,7 +12089,8 @@ boundary's own, and every adapter has them.
   lifted for the managed world, its procedure called, the result lowered.
 - **The adapter unit** (`(core/unit {:source {:crop :bound :adapters NAME}})`) is generated, committed beside the boundary unit
   and checked byte for byte; the Go forms are generated from its operations, one template an operation (as §12.1's bodies, a
-  second reading of the same forms), into `go/arbace/corebound/adapters.ae`, also checked byte for byte.
+  second reading of the same forms), into `go/arbace/corebound/adapters.ae`, also checked byte for byte (a unit with a machine's side
+  into `go/arbace/coreunits/units.ae` since §20.13).
 - **Keyed by the declaration's unit.** An import's `:decl` names the flat function's declaration unit, `[:fn NAME]` (the
   `core.func` command, §16.8), and `:decl-key` records its by-name key. The checker splits the flat world's program into its
   units (`arbace.kernel.units/split`), computes each named declaration's by-name key, and refuses an import whose key moved
@@ -12704,6 +12705,24 @@ cross`), the steps keyed on `go/arbace/scm` and the essential gate; the merge wi
 
 **For the user**: CR8-M2 (a)'s extents left up to the export (M1, carried as recommended); CR8-M7 (c), an independent gcc + Chez
 reference in the oracle tier.
+
+### 20.13 The core's packages without the crops' machines (core-imports-1222)
+
+pyi's executable links `corebound` and `coreflat` (`_bz2`, §20.11), and by 2026-12-22 the two had come to import Scheme's machine
+(the adapters of the test programs, generated beside bzip2's) and the decoders of arm64 and amd64 (the checks of native images):
+`bin/pyi`'s AOT module and the program's own copy of the packages no longer compiled. What each imports now is a rule:
+
+- **`corebound`** imports `ci`, `crt` and `coreflat`. The generated forms go by what a unit's sides are: C and Go themselves alone
+  (bzip2) stay in `corebound/adapters.ae`; a unit with a machine's side (mixed, cross, duo, trio, quartet) goes, with its adapters,
+  to the package `coreunits` (`units.ae`), which calls `corebound` by its exported names. An adapter that both need is in both.
+  `bin/core-kernel bound` holds the first file's imports to `ci`.
+- **`coreflat`** imports `ci` and `crt`. The checks (`check_a64.ae`, `check_x86.ae`) are the package `corecheck`, whose `init` sets
+  `coreflat.CheckA64` and `CheckX86`. A program that does not link it refuses every native function (`check: no check of native
+  images is linked`), and the evaluator runs it: the control `entry-unlinked` of `native-sample --only entry` (`flatrun
+  --native-unlinked`).
+- **`test/gate/go-packages-test.bash`** (3 s, no Go): the 19 lists of packages that scripts of `bin/` and `arbace.j2g.main` print or
+  copy into a module are closed under the forms' `:imports`; a list that moved, or a script that prints a package and is no row,
+  fails by name. On main at 6db375b59 it names the three missing packages in five lists.
 
 ## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700; phase 3, queue 705; phase 4, queue 733)
 
@@ -24381,6 +24400,677 @@ limit through JavaScript; numbers at 2^53, strings with a lone surrogate, holes,
 - **Not built**: a second agent's realm calling in (CR8-J11 refuses it, and no import is reachable from one); modules (the side
   is a script); `trio` in a gate step (as `duo`, CR8-M20); amd64 (not run).
 
+### 36.16 Python, the fourth managed world (cr8-py-1222): the design
+
+Python joins C, Scheme, OCaml and JavaScript through the same boundary and by the same rules (§36.2-§36.8): strings, bytes,
+lists and tuples copied both ways; functions by reference, a proxy a crossing (CR8-M14); resources by handle; escapes and
+re-entries refused by name; the depth limit of 10,000 calls in flight; borrows released when the call ends, an error's way
+included. It is one more implementation of `corebound.Managed`, `go/arbace/coreworlds/python.ae`, over pyi's machine
+(`go/arbace/py`) and, on the core, corepy's evaluator (`go/arbace/corepy`, §26.9): no change to `corebound`, none to the other
+worlds, one exported function added to pyi (CR8-P16). Read from pyi's Go forms, not built (Python is held on the VM; the build
+is main's host's). What follows is what Python's values and control need on top of §36, and where they part from JavaScript's
+(§36.13); each open choice is a decision of §36.17, to be built as recommended.
+
+**What pyi gives.** An object is a Go pointer (`py.Object`, identity Go's), so §36.1 and §36.4 hold as they are: a proxy's
+reference to another world's function lives in the proxy. An `int` is `py.Int` (an int64, or a `*big.Int` past it), a `bool`
+a `py.Bool` that embeds its `Int` (bool is int's subclass); a `str` is `py.Str`, its text **already WTF-8** (`Str.String()`:
+code points, a surrogate as its three bytes); `bytes`, `list`, `tuple` are `py.Bytes`, `py.List`, `py.Tuple`, a subclass's
+instance reaching its value by `BaseInt`, `BaseStr`, `BaseList`, `BaseTuple`. A raise is a Go `error`, `*py.Raised` holding a
+`*py.Exception` whose `Ext` field is a subtype's own data: the slot ForeignError needs, as JavaScript's object had `Data`. A
+built-in function is `py.Builtin`, whose `Self` is prepended to its arguments: a proxy's reference can live there. A Go panic
+inside a step of pyi's loop is turned into `SystemError: pyi: Go panic: ...` (`guardedStep`), so nothing of another world's
+may reach pyi's loop as a panic: every call out of Python catches all. One Python thread runs at a time (the GIL, `thread_gil`;
+pyi has no free-threaded build: `Py_GIL_DISABLED` 0), the running one a package variable (`current`) that pyi's own entries set
+and restore (`Interp.ExecModule`), not exported. Finalization is Go's collector's finding, queued and run by the GIL's holder at
+the eval breaker, at a frame's return or by `gc.collect()` (`finalize`, PYS9 (a)).
+
+**Values** (CR8-P1 to CR8-P6):
+
+| interface type | Python, lift (Python's value to the boundary's) | Python, lower (the boundary's to Python's) |
+|---|---|---|
+| `s8` ... `u32`, `s64` | an `int` or an int subclass's instance (`BaseInt`), in the type's range; a `bool` the trap (CR8-P1) | an `int`, always exact (no range to leave) |
+| `bool` | `True` or `False` (no truthiness, no 0 or 1) | `True` or `False` |
+| `f64` | a `float` or a float subclass's instance; an `int` the trap, as JavaScript's BigInt (CR8-J6) | a `float` |
+| `string` | a `str` (`BaseStr`): its WTF-8 as it is; a lone surrogate kept; a surrogate **pair of two code points** the trap (CR8-P2) | a `str`, a lone surrogate its own code point |
+| `bytes` | `bytes` or `bytearray` (copied; any other buffer the trap) | `bytes` |
+| `(list T)` | a `list` (`BaseList`: its items as stored, no method of a subclass called); a tuple, an iterator, a generator the trap; a list already being lifted (a cycle) the trap | a new `list` |
+| `(tuple [T ...])` | a `tuple` (`BaseTuple`) of exactly the tuple's length, the same rules | a new `tuple` |
+| `(fn [...] [...])` | a proxy of another world's function its reference again (checked at its type); any other callable (`callable()`: a function, a bound method, a built-in, a class, an object with `__call__`) a new reference | the function itself at home; abroad a `py.Builtin` whose `Self` holds the reference (CR8-P7) |
+| `(own R)`, `(borrow R)` | the handle object the world made | a `bound.Handle`: immutable, not constructible, the handle in its Go field (CR8-P19) |
+
+- **The lift runs no code of Python's**: no `__index__`, `__float__`, `__bool__`, `__iter__`, `__getitem__`, `__buffer__` or
+  `__str__`, so (CR8-J3's reason) no Python code runs between a lend and its call, and no list changes under its own lift: the
+  lifting thread holds the GIL and reaches no eval breaker, so no other Python thread runs either (CR8-P4).
+- **Nothing else crosses**: `None`, a `dict`, a `set`, a `complex`, an instance of a class of the program's, a generator, a
+  coroutine (but as a function's result, below) are no value of a built type: the trap, its text bounded (§36.2's rule, at
+  most 160 bytes, written without running code: a built-in value as its `repr`, an instance `<NAME object>`, a cycle Python's
+  own `[...]`).
+- **A call into Python** passes exactly the signature's arguments, positionally, no keyword: a bound method keeps its `self`
+  (Python binds it at the attribute's reading, unlike JavaScript's `this`, CR8-J7); a callee whose parameters cannot take that
+  count (a keyword-only one without a default, too few or too many positional ones) is found by the check where its `def` is
+  a module's literal, else raises Python's own `TypeError`, the call's error. A no-result signature ignores the function's value.
+  **A call out of Python** (an import, a proxy) takes exactly the signature's count; another count, or any keyword argument, is
+  the trap (`bound.import X: called with N arguments, it takes M`; `... takes no keyword arguments`).
+
+**Text** (CR8-P2). pyi's `str` is code points, so a lone surrogate is a character of its own and crosses as JavaScript's does
+(WTF-8's three bytes; the trap only at Scheme's lower, CR8-B7). What is Python's alone: `'\ud83d\ude00'` is a str of **two**
+code points, not `'\U0001F600'`; WTF-8 writes a pair as the one code point (a pair as two halves is malformed, `CheckWTF8`),
+so crossing would join them and come back of length 1. That one str is the trap at Python's lift, named
+(`py's str has U+D83D U+DE00 at index I, a surrogate pair of two code points: no WTF-8 text holds it`), not the generic
+malformed-WTF-8 one. From JavaScript the pair is one code point and arrives as one.
+
+**Errors** (CR8-P8 to CR8-P10). Any exception that leaves a call into Python, a `BaseException`'s instance (`KeyboardInterrupt`
+and `GeneratorExit` among them), is the call's error: its world `py`, the exception object itself, its text Python's last
+traceback line (`QUALNAME: TEXT`, the text `str(exc)` where the class keeps BaseException's `__str__`, else its arguments'
+bounded text: read without running code). **But `SystemExit`**: it is Python's way to end a program, as OCaml's `exit` and
+Scheme's `exit` are theirs, so when it leaves a call into Python it ends the program (`Ends`): through the other worlds' frames
+as their ends pass (§36.5), its status Python's (`code` None 0, an int itself, another value printed on the standard error and
+1). Inside Python it was an exception until then: `finally`, `with` and `except SystemExit` ran in Python's frames, as
+`sys.exit()` runs them.
+
+In Python another world's error is a `bound.ForeignError`: a subclass of `Exception` made in Go (`py.NewBuiltinType`, its
+module `bound`, so not a builtin), whose instances the boundary alone makes (`ForeignError(...)` is a `TypeError`), the error
+carried in the exception's `Ext`; `e.world` its world, `e.args` its text alone, `str(e)` the text. So `except Exception`,
+`except bound.ForeignError` and a bare `raise` work unchanged. As in Scheme, OCaml and JavaScript (§36.5), that very object
+raised out of Python again is the error itself, and a Python exception that comes home is itself (`is`), its `__traceback__`
+grown by the frames it passed in Python (Python's own rule for a raised object). A trap of the boundary's is a `ForeignError`
+of world `bound`.
+
+**Another world's end through Python's frames** (CR8-P10). A Go panic that is no error (OCaml's `exit`, Scheme's, an internal
+failure) caught where Python called out is kept by the world (`pending`) and raised in Python as a `bound.ForeignExit`, a
+subclass of `BaseException` (as `SystemExit`: `except Exception` passes it by) that the boundary alone makes. Python's
+`finally` and `with` run on the way, as for an end of Python's own; a handler that catches it cannot keep it: when the call into
+Python returns, by any way, the pending panic is raised again as itself. pyi has no unwinding that skips handlers (jsi's abort,
+CR8-J10), and its loop would make any panic a `SystemError` that `except Exception` stops.
+
+**Control** (CR8-P11). Python has no non-local exit of its own: `yield` and `await` suspend their own frame, lexically, never a
+caller's, so no Python frame object ever holds another world's frames, and the world refuses nothing itself; Scheme's escapes
+and re-entries through Python's frames are refused by Scheme's adapter (kinds `escape` and `reentry`, §36.6). Where Python
+parts from JavaScript: **calling an `async def` runs nothing** (a JavaScript async function runs to its first `await` at the
+call). So a coroutine as a function's result is **driven at the call's return, once, without an event loop** (`py.RunCoroutine`'s
+way: `None` sent until it returns): it returns, its value; it raises, the call's error; it yields anything but `None` (a future
+an event loop would wait on), the trap, the coroutine closed first (`close()`: its `finally` runs, within the call). A coroutine
+is driven at a no-result signature too, else its body would never run. A generator is a value like another (no type: the trap);
+an async generator too.
+
+**Threads** (CR8-P12; the review's Q3). The world's thread is the Python thread that started it (the interpreter's main
+thread). It holds the GIL from the world's start to the program's end and lets it go only where Python itself does (the eval
+breaker, a blocking call with the GIL released): so another Python thread runs only while the world's thread runs Python code,
+never during a lift, a lower, or another world's code; while other worlds run, Python's other threads wait, as under a C
+extension that keeps the GIL. A call out by another Python thread (`_thread.start_new_thread`'s, a subinterpreter's) is refused
+**before anything is armed**: the first statement of every call out compares the running thread (`py.ExtThreadIdent`) with the
+world's, before `Join.Enter`, before any field of the world's (`pending`, the lift's set), before any lock is looked at, and
+raises in that thread the boundary's trap (`called from another thread of py (thread N): the boundary has one thread`). The
+check is the only guard, for the boundary's locks are no thread's: a lock's `held` is a flag of the boundary's
+(`Boundary.MustHold`), which another goroutine finds set while the program holds `managed/baton`. The module `bound` is the main
+interpreter's: imported in a subinterpreter it is an `ImportError`. A free-threaded Python (PEP 703) would keep the rule with
+the thread read from the calling goroutine's own state and each list read under its own lock (CPython's critical sections):
+designed, not built, as pyi has none.
+
+**Depth** (CR8-P13). The boundary's 10,000 calls in flight hold through Python. pyi's own limits: the recursion limit (frames,
+`Interp.RecursionLimit`, 1,000 by default), and its count of Go's entries into the loop with the guarded built-in levels
+(`Thread.cdepth`, 10,000, `cStackLevels`). At most every other crossing of a chain enters Python, each with a frame or more, so
+1,000 frames end a chain at about 2,000 crossings with Python's `RecursionError`; the program's host sets the recursion limit to
+20,000, so the boundary's refusal is the one a chain meets, and `RecursionError` stays past it. The C-level count stays at
+10,000, met at the earliest past 20,000 crossings.
+
+**Finalization** (CR8-P14). A handle is released by its drop, never by the collector (§36.3: the collector gives no moment):
+`bound.Handle` has no finalizer, and an own handle a collected Python object held is a leak, counted (`handles-live`). A
+`__del__` of the program's that drops one is a call out like another: it runs on whichever thread drains pyi's queue (the GIL's
+holder), so on another thread it is refused by the thread check; its error, as any error of a `__del__`, is unraisable
+(`sys.unraisablehook`), the handle left live and counted. The program's control makes the moment deterministic by `del` and
+`gc.collect()` (pyi's moment at del, queue 222).
+
+**The world's entries** (CR8-P15, CR8-P16, CR8-P18). Python's imports are the functions of a built-in module `bound`
+(`py.RegisterBuiltinModule`), made when the world starts: each import of world `py` a built-in function of its name and count,
+with `ForeignError`, `ForeignExit`, `Handle` and the proxies' holder type `Ref`. The side imports what it calls, `from bound
+import ml_div, ForeignError`; what Python defines for others is its side module's global of that name, read from the module's
+dictionary without running code. pyi exports no way into its machine from outside it (`current` is set by its own entries), so
+the build adds one function to pyi, `py.Enter(in, f)`: f run with the interpreter's main thread current, the previous one
+restored, ExecModule's own prologue made public; every call into Python is made through it. The side imports only pyi's
+built-in modules (`bound`, `sys`, `gc`, `_thread`; no module of Lib's), found by the check from its IR (an `import-name` of any
+other: the check's problem), so the program's executable needs no Python compiler at run time.
+
+**On the core** (CR8-P17). The Python side is lowered ahead as the others are: its `:dump` is pyi's IR of its `:side`
+(`bin/pyi ir`, §26.1), lowered by CR11's Python (`arbace.kernel.python/lower-module`, the unit's id the side's) into the
+program's last unit, `{:crop :python :unit NAME}`; the core run reads it with corepy's reader and registers it for the side's IR
+text (`py.AotRegister`, as `pycore` does, §26.9), so the side module's code objects run on corepy's evaluator. A code object
+left on pyi's loop (corepy's `handler-stack` refusal, a tracing tool) is a fallback, counted from corepy's log
+(`CORE_PYTHON_LOG`'s `pyi QUAL` lines). The composed run: the side on pyi's loop, no unit registered.
+
+**The static check** (CR8-M19 for Python). `side-defs` of a Python side: each top-level `def` of its module (the IR's
+`store-name` of a `make-function`'s value) with the counts it takes positionally, from its code object (`:argcount`, the
+VARARGS flag) and its defaults (the `build-tuple N` before `make-function`'s `:defaults`), and its keyword-only parameters
+without a default (`:kwonly` less the `build-map` of its `:kwdefaults`); a name bound otherwise (a lambda assigned, a class, a
+decorated `def`) defined with no count, checked at the call. A signature's count outside the def's range, or a keyword-only
+parameter without a default, is the check's problem; so is an `import-from` of `bound` of a name the program does not import for
+world `py`.
+
+**The program** (CR8-P20): `quartet`, a new program, `duo` and `trio` unchanged, built after cr8-js-1222 lands (it needs
+the JavaScript world). Its worlds: C (`quartet.c`), Scheme (`quartet.scm`, its definitions, and the top level that calls the
+program's main), OCaml (`quartet.ml`, its registrations), JavaScript (`quartet.js`, its declarations) and Python (`quartet.py`,
+`py_main` the program's main); OCaml's unit runs first, then Scheme's definitions, JavaScript's script, Python's module,
+then Scheme's top level calls `py_main`; JavaScript's jobs run after each outermost call into JavaScript. Every row prints
+through Scheme's `scm_show`, one output stream (Python's `print` is not used: its `sys.stdout` buffers apart). It shows:
+Python calling Scheme, OCaml, JavaScript and C, and each of them calling Python (C through an export Python answers); OCaml's
+`1 lsl 60` exact in Python where JavaScript traps, a Python `int` past 2^63 refused, a `bool` at `s64` and an `int` at `f64`
+refused; a str with a lone surrogate through OCaml and JavaScript and back, the two-code-point pair refused, JavaScript's pair
+arriving as one code point; a list subclass lifted by its items, a cyclic list (`[[...]]`), a list sent and changed after (a
+copy); a bound method keeping `self`; an exception of Python's through Scheme, OCaml and JavaScript and home again, itself;
+another world's error caught as `ForeignError`; `ForeignError()` refused; a coroutine settled, one raising, one awaiting
+a future (the trap, its `finally` run); a borrowed handle of Scheme's kept by a Python callback past an error, dead after;
+Scheme's escape through Python's frames and a re-entry after they returned, each refused; the depth limit through Python;
+a call out of another Python thread refused (from a thread started inside a callback, while Scheme's frames are below);
+a handle dropped by a `__del__` at `gc.collect()`; and, last, `sys.exit(3)` raised in a Python callback under OCaml's and
+Scheme's frames, which their catch-alls do not stop: Python's `finally` row, then status 3.
+
+### 36.17 Decisions (CR8-P1 to CR8-P21), not ruled: what is built carries the recommended option
+
+Each names the decision of JavaScript's (§36.14) that asks the same question, and says where Python's answer differs.
+
+**DECISION CR8-P1: numbers** (CR8-J1, CR8-J6).
+- (a) At the integer types an `int` or an int subclass's instance (an `IntEnum`'s member is its value) in the type's range, a
+  `bool` the trap; at `bool` `True` or `False` only; at `f64` a `float` only, an `int` the trap; lowered, an integer is always an
+  exact `int` (Python's are unbounded: no trap at Python's lower, where JavaScript's and OCaml's have one). (b) Python's numeric
+  tower: a `bool` at the integer types (`isinstance(True, int)`), an `int` at `f64` when a double holds it exactly: no value
+  changes, but a `bool` where an integer is meant is the mistake the boundary is there to name, and JavaScript's BigInt is not
+  taken at `f64` either (CR8-J6). (c) Python's conversions (`__index__`, `__float__`, `__bool__`, truthiness): code of the
+  program's run in the middle of an adapter (CR8-J3 (b)'s objection).
+- *Recommended: (a).* JavaScript's question of 2^53 does not arise: Python's `int` is exact both ways; `s64`'s range is the only
+  limit, an `int` past it the trap at the lift.
+
+**DECISION CR8-P2: text** (CR8-J2).
+- (a) A `str`'s WTF-8 as pyi holds it; a lone surrogate kept; a surrogate pair of two code points (`'\ud83d\ude00'`) the trap at
+  Python's lift, named. (b) The pair joined into its one code point (WTF-8's normal form; what `encode('utf-16',
+  'surrogatepass')` does): no trap, but a str of length 2 crosses and comes back of length 1, against §20's rule that a value
+  crosses exactly or not at all. (c) Every surrogate the trap at Python's lift: `surrogateescape`'s lone surrogates (a file name
+  of bytes that are no UTF-8, `os.fsdecode`'s) could not reach OCaml, which takes them.
+- *Recommended: (a).* Where JavaScript has no trap at its own lift (a UTF-16 pair is one code point there), Python has this one.
+
+**DECISION CR8-P3: bytes.**
+- (a) `bytes` or `bytearray` (a subclass's instance too), copied; lowered, `bytes`. (b) Any buffer (`memoryview`, `array.array`,
+  a class's `__buffer__`): the last runs the program's code (PEP 688), and a memoryview's format and strides need a rule of their
+  own. (c) `bytes` alone: a `bytearray`, Python's mutable bytes and as plain, refused for nothing.
+- *Recommended: (a).* JavaScript's one type is `Uint8Array`; Python has the two.
+
+**DECISION CR8-P4: lists and tuples** (CR8-J3).
+- (a) `(list T)` a `list`, `(tuple [T ...])` a `tuple` of its length, each with a subclass's instance read by its items as stored
+  (as CPython's C API reads one: `PyList_GET_ITEM`), no method of the program's called; a list already on the lift's path the
+  trap (the world's own check, as CR8-J3's); lowered, a new `list` or `tuple`. (b) Either sequence at either type: no harm in
+  reading, but a list that comes back a tuple is a change the program did not ask for. (c) Python's iteration (`list(x)`):
+  any iterable, the program's code run in the middle of an adapter (CR8-J3 (b)).
+- *Recommended: (a).* **A list changed during its own lift** cannot happen: the lift runs no Python code, holds the GIL and
+  reaches no eval breaker, so neither its thread nor another changes the list; a free-threaded Python would read it under its own
+  lock (CR8-P12). The trap's text writes the cycle as Python's own `repr` does, `[[...]]`.
+
+**DECISION CR8-P5: dicts, sets and objects** (CR8-J4).
+- (a) Refused at the lift: no record type between managed worlds (§36.2); an object crosses as a resource, by handle, when a
+  program declares one. (b) A `dict` of str keys to a `record`: needs `record` in every world first. (c) A dict to a list of
+  pairs, `(list (tuple [K V]))`: well defined (a dict keeps its insertion order), but a conversion the program does not write;
+  `list(d.items())` is one call away.
+- *Recommended: (a).*
+
+**DECISION CR8-P6: `None`** (CR8-J5).
+- (a) No value of any built type: the trap at a lift; `None` is what an import or a proxy of no result returns in Python, and a
+  Python function's value is ignored at a no-result signature. (b) `None` as `option`'s none: `option` is not built (§36.2).
+- *Recommended: (a).* Python has one such value where JavaScript has two.
+
+**DECISION CR8-P7: functions, `self` and arity** (CR8-J7).
+- (a) Any callable lifted as a reference; a call into Python passes exactly the signature's arguments positionally, a bound
+  method keeping its `self`; a proxy in Python a `py.Builtin` whose `Self` holds the reference (known again by it, no table:
+  §36.4), its count the signature's, another count or any keyword argument the trap; a callee whose `def` cannot take the
+  count found by the check, else Python's `TypeError` at the call. (b) Functions only (`def`, `lambda`, their bound methods): a
+  class, a `functools.partial` or an object with `__call__` refused, for no gain. (c) A proxy a type of the world's own with a
+  call slot: no `__self__` to show the holder, but names, `repr` and `inspect` to write again for a type pyi's `Builtin` already
+  covers. (d) A call out of Python with keyword arguments matched to the signature's parameters by name: a signature has no names.
+- *Recommended: (a).* Where JavaScript passes `this` undefined (CR8-J7), Python has no receiver to drop: a method is bound when
+  it is read, so `obj.m` crosses as a function that keeps `obj`.
+
+**DECISION CR8-P8: an error into and out of Python** (CR8-J8).
+- (a) Any exception leaving a call into Python (`SystemExit` aside, CR8-P9) the call's error, itself; another world's error a
+  `bound.ForeignError`, a subclass of `Exception`, its instances made by the boundary only (the error in its `Ext`), `world` and
+  `args`; that very object raised out again the error itself; the text without running code. (b) A plain `RuntimeError` with the
+  other world's text: `except` cannot tell another world's error, and identity is lost through Python. (c) `ForeignError` a
+  subclass of `BaseException`: `except Exception` would not catch an ordinary error of another world, which is an error.
+- *Recommended: (a)*, as Scheme's `&foreign`, OCaml's `Foreign` and JavaScript's `ForeignError`. `KeyboardInterrupt` crosses as an
+  error like another (Python raises it only at its own eval breaker, never while another world runs, and CPython hands it to a
+  C caller as an error too).
+
+**DECISION CR8-P9: `SystemExit` leaving a call into Python.**
+- (a) The program's end (`Ends`), through the other worlds' frames as their ends pass (§36.5), its status Python's (`code`: None
+  0, an int itself, another value printed and 1); inside Python an exception until it leaves. (b) An error like another: a
+  Scheme `guard` with an `else` clause or an OCaml `with _ ->` would stop `sys.exit()`, the very harm CR8-M16 (c) names. (c)
+  `SystemExit` and `KeyboardInterrupt` both ends: an interrupt is no request to end, and Python itself lets a program catch it.
+- *Recommended: (a).* JavaScript has no such exception; OCaml's `exit` and Scheme's are their worlds' (a) already. At the program's
+  end the host finalizes Python's interpreter (its `atexit` functions, its streams flushed: `Interp.Finalize`); a crossing from an
+  `atexit` function then is the trap (the program has ended), unraisable.
+
+**DECISION CR8-P10: another world's end through Python's frames** (CR8-J10).
+- (a) Caught where Python called out, kept, raised in Python as a `bound.ForeignExit` (a `BaseException`, made by the boundary
+  only): `finally` and `with` run, `except Exception` passes it by, and when the call into Python returns, by any way, the kept
+  panic is raised again as itself, so no handler of Python's can stop it. (b) Carried as a `SystemExit`: the same, but Python
+  could not tell its own `sys.exit()` from another world's end. (c) An unwinding that runs no handler (jsi's abort): needs a new
+  kind of raise in pyi's loop, and Python's `finally` is how its programs release what they hold at an end. (d) Let the panic
+  through: pyi's loop makes it a `SystemError` (`guardedStep`), which `except Exception` stops.
+- *Recommended: (a).* Where JavaScript's end runs no `finally` (CR8-J10 (a), jsi's abort), Python's runs them, as `sys.exit()`
+  does.
+
+**DECISION CR8-P11: generators and coroutines** (CR8-J9).
+- (a) A coroutine as a function's result driven at the call's return without an event loop (`py.RunCoroutine`'s way: `None` sent
+  until it returns): its value; its exception the call's error; a yield of anything but `None` the trap, the coroutine closed
+  first; driven at a no-result signature too. A generator, an async generator, a coroutine elsewhere: no value of a built type.
+  (b) Every coroutine refused: an `async def` that awaits nothing could not cross. (c) An event loop run inside the call
+  (`asyncio.run`): a new loop on top of another world's frames, its other tasks run there, and a Lib module the program's
+  executable would need compiled at run time (CR8-P18). (d) A coroutine left undriven at a no-result signature (JavaScript's
+  "the value is ignored"): its body would never run.
+- *Recommended: (a).* The difference from CR8-J9: JavaScript's async function has run to its first `await` when the call
+  returns; Python's has not started, so the boundary drives it, still within the call.
+
+**DECISION CR8-P12: threads** (CR8-J11, CR8-M18; the review's Q3).
+- (a) One Python thread, the one that started the world, holding the GIL from the start to the end except where Python lets it go;
+  a call out of another thread refused before anything is armed (the check the first statement of every call out, by
+  `py.ExtThreadIdent`), raised as the boundary's trap in that thread; `bound` the main interpreter's module only. (b) Any Python
+  thread may call out, the managed worlds' lock then taken at each call (the GIL let go while waiting): Scheme's machine and
+  OCaml's world (`o.Th`) are one thread's, and a call would hand the baton between goroutines in the middle of a program
+  (CR8-M18 (c)). (c) The GIL let go when the outermost call into Python returns (PyGILState's way): Python's other threads would
+  run beside other worlds, and beside the adapter's lift and lower, which run outside the world's `Call`; a race on the lifted
+  list unless every adapter took a world's lock around its lower, call and lift (a change to corebound).
+- *Recommended: (a).* What Python adds to JavaScript's rule: its other threads exist and do run, during the world thread's Python
+  code; they may do anything but cross, and the check, not the baton (a flag of the boundary's, set for every goroutine while the
+  program holds it), is what stops them.
+
+**DECISION CR8-P13: Python's own depth** (CR8-J12).
+- (a) The program's host sets the recursion limit to 20,000: the boundary's limit is met first, `RecursionError` still past it;
+  pyi's C-level count stays 10,000, met at the earliest past 20,000 crossings. (b) pyi's 1,000: a chain through Python ends at
+  `RecursionError` after about 2,000 crossings, an error and not the boundary's refusal.
+- *Recommended: (a).*
+
+**DECISION CR8-P14: finalization of what holds a handle.**
+- (a) No finalizer on a handle: an own handle ends by its drop; one a collected object held is a leak, counted; a `__del__` that
+  drops is an ordinary call out (the thread check applies; its error unraisable). (b) `bound.Handle` given a `tp_finalize`
+  (`py.TrackFinalizer`) that drops it, queued to the next crossing on the world's thread (pybz2's way for its streams, 688-3): a
+  drop at a moment the collector picks, a cycle through a handle (§36.4) collected by Go and dropped later, and the leak check
+  blind to the program's forgotten drops. (c) A `__del__` that crosses refused outright: a program's natural way to tie a
+  resource to an object, taken away.
+- *Recommended: (a)*, as §36.3 says of both collected sides: the collector gives no moment.
+
+**DECISION CR8-P15: where Python finds its imports.**
+- (a) A built-in module `bound` made when the world starts (the imports, `ForeignError`, `ForeignExit`, `Handle`, `Ref`): the side
+  imports what it calls by name, which the check reads from its IR. (b) Put in the side module's globals before it runs: no
+  import line, but names appearing in a module from nowhere, and none the check can see used. (c) In `builtins`: every module of
+  the interpreter, the standard library's too, would see them.
+- *Recommended: (a).* JavaScript's imports are its global object's properties (a script's only namespace); Python has modules.
+
+**DECISION CR8-P16: entering pyi's machine from another world.**
+- (a) One function added to pyi, `py.Enter(in, f)`: f run with the interpreter's main thread current, the previous one restored
+  (`Interp.ExecModule`'s own prologue made public); pyi's key moves, and main's host re-runs pyi's checks once. (b) No change to
+  pyi: the whole program run inside pyi's own entry, the side module's last statement handing control to the host
+  (`bound.run()`), so every later call into Python is within it: Python then must be the program's outermost world, its module
+  the last to start, in every program. (c) corepy's twin to set it: `current` is pyi's unexported variable, out of corepy's reach
+  without the same change.
+- *Recommended: (a)*: a symmetric boundary needs no world to be outermost. CR11-P13 (a) kept pyi unchanged because its registry
+  gave what corepy needed; nothing of pyi's gives this.
+
+**DECISION CR8-P17: the Python side on the core** (CR8-J13).
+- (a) Lowered ahead into the program's last unit (pyi's IR the `:dump`, `arbace.kernel.python/lower-module`), read by corepy and
+  registered for the side's IR text (`py.AotRegister`), as `pycore` runs a program: the same path as the other sides'. (b) The
+  side compiled by pyi's AOT (`arbace.python.aot`, Go): a Go build a program, and no unit for `bound-gen` to keep byte for byte.
+  (c) The side on pyi's loop in both runs: nothing of Python's on the core.
+- *Recommended: (a).*
+
+**DECISION CR8-P18: what the side may import.**
+- (a) pyi's built-in modules only (`bound`, `sys`, `gc`, `_thread`, ...), an `import-name` of any other the check's problem: the
+  program's executable then needs no Python compiler at run time. (b) Lib's modules (`threading`, `asyncio`) as well: the
+  executable gains pyi's compile server or an IR cache of Lib's, and its key Lib's tree.
+- *Recommended: (a).* JavaScript's side has no imports at all; Python's needs `_thread` for the control of threads and `gc` for
+  finalization's.
+
+**DECISION CR8-P19: a handle in Python** (CR8-J15).
+- (a) A `bound.Handle`: immutable (no `__dict__`, no attribute set), not constructible (`TypeError`), not picklable or copyable
+  (`__reduce__` a `TypeError`), equal by identity, the handle in its Go field. (b) The handle's word as an `int`: forgeable.
+- *Recommended: (a).*
+
+**DECISION CR8-P20: the program** (CR8-J14).
+- (a) A new program, `quartet`, the five worlds, built after cr8-js-1222 lands: `duo` and `trio` unchanged, baselines; the pairs
+  Python and JavaScript (two string models, the pair's two answers) shown. (b) A program of four worlds, Python with `duo`'s
+  (C, Scheme, OCaml), independent of JavaScript's landing: Python and JavaScript never meet. (c) `trio` extended to five worlds:
+  its 52 rows, expect file and controls all change.
+- *Recommended: (a)*, (b) if cr8-js-1222 has not landed when the build starts.
+
+**DECISION CR8-P21: where the world lives.**
+- (a) `go/arbace/coreworlds/python.ae`, in coreworlds beside the others; `tools/boundrun` links pyi's runtime and corepy
+  (bound-build links python-build's printed runtime, as it links jsi's print): one executable for every boundary program, its
+  build grown by pyi's runtime. (b) A package of its own (`go/arbace/coreworldpy`) and a second driver for the programs with
+  Python: `duo` and `trio` keep a small driver, but two drivers' keys, builds and dispatch, and the boundary's code compiled
+  twice.
+- *Recommended: (a)*, as CR8-M12's one interface and N implementations; the cost is build time, counted at the build.
+
+**The build's plan (main's host), on these recommendations.** One branch from main after cr8-js-1222 has landed; each step its
+own commit; times and rc recorded.
+
+1. **pyi's entry** (CR8-P16): `go/arbace/py/interp.ae` gains `Enter` (ExecModule's prologue, exported). pyi's key moves: once,
+   `bin/pyi runtime vet` and the gate's essential python steps (`bin/gate --plan` names them). No other pyi file changes.
+2. **The world**: `go/arbace/coreworlds/python.ae` (about 450 lines, js.ae's shape): `Python` (the interpreter, its main thread's
+   ident, the module `bound`, `pending`, the lift's set), `NewPython`; the types made at the package's init, their module `bound`
+   (`ForeignError`, `ForeignExit`, `Handle`, `Ref`); `Name`, `Ends` (the world's exit of `SystemExit`); `errorOf` and `thrown`
+   (the `Ext` slot), `textOf` (no code run, 160 bytes, `[...]`); `out` (the thread check first, keywords, `catching`, the pending
+   end); `Install` (into `bound`), `Named` (the module's dictionary), `Call` (through `py.Enter`; the coroutine driven; the end
+   raised again); `Lift`, `Lower`, the proxy (`Builtin.Self`), the surrogate-pair check. `go/arbace/coreworlds.ae` lists it.
+   `go/arbace/corepy/twin.ae` gains a registration of one unit for one IR text if the driver's own does not serve (as corejs's
+   `Register`).
+3. **The build**: `bin/lib/core/bound-build` runs `bin/lib/core/python-build`'s print (`--ensure`), links its `py`, `expat`,
+   `pyexpat`, `pytls` into the module beside jsi's, adds `corepy` to its packages, its key python-build's `rt.key`.
+4. **The kernel**: `arbace/kernel/bound.ae`: `quartet` in `programs`; `lower-side` for `:python` (the dump read,
+   `arbace.kernel.python/lower-module`); `side-defs` for `:python` (the counts and keyword-only parameters of §36.16's check, the
+   `bound` names imported); the judge row of the side's IR through CR11's Python (`arbace.kernel.python/judge-ir`); static
+   controls `quartet-no-callee`, `quartet-arity`, `quartet-kwonly`, `quartet-import` (a Lib module), `quartet-bound-name` (a name
+   imported from `bound` the program does not declare). `bin/core-kernel bound-dump` writes `quartet.dump`, `quartet.jsir` and
+   `quartet.pyir` (`bin/pyi ir`).
+5. **The program**, written by hand, the expect file before the first run: `test/core/bound/quartet.{py,scm,ml,js,c}`,
+   `quartet.expect` (each row's cause, §36.16's list); then `bin/core-kernel bound-dump` and `bin/core-kernel bound-gen`
+   (`quartet.core`, `quartet-adapters.core`, `corebound/adapters.ae`'s `Quartet`), and `tools/boundrun/quartet.go` (the five worlds
+   opened, the recursion limit 20,000, the runtime's controls) with its dispatch in `main.go`; `bin/lib/core/bound-sample` gains
+   the part `quartet`, checking its sources byte for byte, both runs against `quartet.expect`, 0 fallbacks, no handle live, no
+   call in flight (a new fact, `in-flight`).
+6. **The runtime's controls** (each a row of boundrun's, each found): a cycle through a Python closure and a Scheme one collected;
+   one through an own handle kept until its drop; a call out of another Python thread, outside any call and inside a callback,
+   refused; a call without `managed/baton`; OCaml's `exit` through Python's frames (Python's `finally` run, `except
+   BaseException: pass` overruled, OCaml's status); a coroutine awaiting a future (closed, its `finally` run); the recursion limit
+   left at 1,000 (`CORE_BOUND_CONTROL=py-recursion`: `RecursionError`, not the depth refusal).
+7. **The runs**, each once: `bin/core-kernel bound-build`; `bin/core-kernel bound` (the static rows, the new controls refused with
+   their messages); `bin/core-kernel bound-sample duo trio quartet` (duo's 58 and trio's 52 lines of standard output
+   unchanged; quartet both runs its expect, 0 fallbacks, no handle live, no call in flight, the refused kinds `quartet.expect`
+   lists; the controls); the c2j check over `arbace.kernel.bound` (`bin/arbace-go --host-compile-check`).
+8. **The mutants**, each a change of the printed Go (`.tmp/core-bound/go/coreworlds/python.go`), rebuilt and run against
+   `quartet.expect` and the controls, each caught: the thread check after `Join.Enter` (a call left in flight: `in-flight`); the
+   thread check removed (other-thread: no trap); a `bool` taken at `s64`; an `int` taken at `f64`; the surrogate-pair check off
+   (the pair's row: length 1); the lift by iteration (the list subclass's row); `ForeignError` not itself at home; Python's
+   exception not itself at home; `SystemExit` as an error (a catch-all stops it: the status); `ForeignExit` not raised again (the
+   program goes on); a coroutine not driven at a no-result signature (its row missing); a pending coroutine not closed (its
+   `finally` row missing); proxies kept in a table (cycle-collected); keyword arguments passed through (the keyword row).
+9. **As built**: SPEC §36.18 (what was built, measured, corrected by hand), and the decisions' recommendations confirmed or
+   revised there; doc/AGENDA.md and the journal are main's.
+
+Not in the plan: a free-threaded Python, Lib's modules in a side, a second Python unit in one program, `quartet` in a gate step
+(CR8-M20: core-bound's inputs would gain `go/arbace/{py,corepy}` and python-build's), and arm64 (the VM holds Python).
+
+### 36.18 As built (2026-12-22, amd64, stage 0)
+
+- **pyi**: `go/arbace/py/enter.ae`, `Enter` (CR8-P16); nothing else of pyi's changed, its key moves.
+- **The world**: `go/arbace/coreworlds/python.ae`: `NewPython` (the interpreter, its main thread's ident, the module `bound`),
+  `Load` (the side's module run), `End` (no crossing from there on, then the interpreter finalized: its status) and
+  `corebound.Managed`'s methods. corebound gained one accessor, `Boundary.InFlight` (the calls in flight, which a run's facts give
+  and bound-sample requires to be 0); the other worlds are unchanged.
+- **corepy**: `Register` (a unit registered for an IR text by a program that runs pyi's machine itself) and `Left` (the code
+  objects refused, and the code objects, instructions and frames left to pyi's loop): the core run's fallbacks for Python, in
+  place of a log read back.
+- **The kernel** (`arbace.kernel.bound`): `quartet` in the programs; a Python side lowered from its `:dump` (`bin/pyi ir`'s text)
+  and judged by CR11's Python. A side's definition may be a **range of counts**, `{:min :max :required}`: Python's from the module's
+  top level read in order (the parameters without a default to all positional ones, no bound with `*args`, the keyword-only ones
+  without a default by name), JavaScript's since cr8-arity-1222 too (`:length` to `:params`). What a side imports is checked over
+  all its code objects: a built-in module of `_interpreters`, `_thread`, `atexit`, `bound`, `gc`, `sys`, and from `bound` only what
+  the program imports for it.
+- **The program**: `quartet.core`, 63 imports (48 of the other worlds' functions by Python, 10 of Python's by the others, five
+  among the others) and one export to C, `py_inc`, Python's. OCaml's unit runs, then JavaScript's script, Python's module (its
+  definitions), then Scheme's side, which calls `py_main` and at the end `py_finish`, whose `sys.exit(3)` under OCaml's and
+  JavaScript's frames ends the program. 94 rows, written by hand before the first run; two of them were wrong where the program
+  was right: pyi quotes no `str` argument in an exception's text (`ValueError: boom`: the world's fault, mended), and
+  `OSError(2, ...)` is a `FileNotFoundError` (the row's, mended).
+- `bin/core-kernel bound-sample quartet`: both runs `quartet.expect`'s (94 lines, nothing on the standard error, status 3, refused
+  `escape depth error reentry`), 0 fallbacks, no handle live, no call in flight. Six negative controls (trio's and `py-recursion`:
+  with pyi's own limit of 1,000 the chain ends at `RecursionError`), five fallbacks counted, thirteen of the runtime:
+  `cycle-collected` (a Python closure and a Scheme one), `cycle-held` and `cycle-dropped` (a cycle through an own handle, before and
+  after Python drops it), `other-thread`, `no-baton-py`, `no-baton-ref`, `exit-through-py`, `first-end`, `end-kept`, `exit-status`,
+  `subinterpreter`, `error-out-of-py`, `after-end`. With `duo` and `trio`, both as expected on the head merged with main
+  at 445cf05cf, 70 rows in 1m45.151s at load 20.
+- **Different from the design** (§36.16):
+  - Python's own `SystemExit` that comes back through another world's frames into Python is raised there as **itself**, not as a
+    `ForeignExit`; the end is kept all the same, so a handler that catches it does not stop it.
+  - **DECISION (not ruled): of two ends under one call into Python the first is kept**, as the program was ending when the second
+    was asked for. The other way (the last wins, as a second `sys.exit` does within one language) lets a handler change the status
+    of another world's end.
+  - An error's text runs no code of the program's where a built-in class's text reads fields, which a program may set to objects of
+    its own: `OSError`'s `filename` and `filename2`, `SyntaxError`'s `msg`, a `UnicodeError`'s `reason` and `encoding` (all that
+    pyi's `exceptionText` reads so). Such an exception, and one whose class defines `__str__`, shows its arguments.
+  - Python's globals are what it defines for others **from the moment its module binds each**: a call into Python that the module
+    itself makes, through another world, finds the `def`s above it, and a name not yet bound is the trap (`the world py defines no
+    X`); before the module starts, every name is (`the world py has not started`, as Scheme's and OCaml's).
+  - The program's status and its text at Python's end are pyi's own (`py.ExitStatus`: the text by `sys.stderr`, with its error
+    handler), not the world's.
+  - A name bound by more than one `def` (an `if`'s arms, a `try`'s) has the widest range of theirs in the static check, and a name a
+    function binds (`global`) no count: which one stands is known at the call, where a wrong count is Python's `TypeError`. A name
+    made otherwise (`globals()[...]`, `exec`) is not seen: the check says the module defines none.
+  - A ForeignError that Python raises again `from` another exception is, abroad and home again, a new ForeignError: the error
+    itself, without Python's `__cause__`. A Python exception, itself at home, keeps its own.
+  - A closed coroutine's own error (its `finally` raises) is the call's error, in place of the trap that names what it waited for.
+  - Python's imports are its executable's: `atexit` is among them, for the crossing after the end.
+- **From the review of JavaScript's side**: nothing runs when an outermost call into Python returns, so no such count exists (its
+  F1); a list is read by its stored items, and a subclass whose `__len__` says 2**40, or 0, lifts its two items (F2); the counts
+  above (F3); and three controls that look at the thing itself (F4): the interpreter's thread state before and after an exit and an
+  error (frame, exception handled, the three depths, the levels resumed from, the containers being written) compared directly; the
+  other thread's call is `scm_show`, whose line would be seen had it run; `s64`'s two ends and one past each, lifted and lowered.
+- **Mutants**, each a change of the printed Go, run against `quartet.expect` and the runtime's controls: the thread check after the
+  call, or none; no check of the end; keywords dropped; a `bool` at `s64`; an `int` at `f64`; `s64` wrapped; the surrogate pair
+  passed; a list by iteration; no cycle check; a ForeignError not its error at home; a Python exception not itself; `SystemExit` an
+  error; an end not raised again; an end let through as a panic; the last of two ends; a coroutine not driven, not closed; proxies
+  kept in a table; a `__str__` class's text; a field's: all 21 caught (`first-end` was written because the last of two ends was
+  not). In the review's round 16 more, all caught (its own ten in nine, the exit's text and status being one call now): no check
+  that Python has started; its globals the world's only after the load; each of the five fields left out of what an error's text may
+  read; `pending` not restored; the lift's `active` not cleared; a function's signature not compared; a tuple's length not checked;
+  the exit's status dropped; a `float` subclass refused; what is no callable taken for a function; a closed coroutine's own error
+  dropped; `bound` in a subinterpreter.
+- **Not established**: a finalizer that crosses on another thread; arm64.
+- **Not built**: `quartet` in a gate step (CR8-M20). Its inputs would gain `go/arbace/{py,corepy}` and python-build's.
+
+### 36.25 Haskell, the fifth managed world (cr8-hs-1222): the design
+
+Haskell joins through the same boundary and by the same rules (§36.2-§36.8), over hsi's machine (`go/arbace/hs`) and, on the
+core, corehs's evaluator (`go/arbace/corehs`, §32): one more `corebound.Managed`, `go/arbace/coreworlds/haskell.ae`, no change to
+the other worlds. What is Haskell's alone: a value may be a computation not yet run; a function has types, and the boundary
+sees none at run time (a `newtype` is gone, a `Char` and an `Int` are one Go type); many threads on one goroutine; a collector
+that raises exceptions in what it finds unreachable. Each choice below is a decision of §36.26.
+
+**The edge is typed in Haskell** (CR8-H1, CR8-H2). The side imports a module `Bound` (`test/core/bound/quintet-hs/Bound.hs`),
+whose class `Edge a` gives a type's interface type as text and the two conversions, to a *settled* carrier and back. An import is
+declared `foreign import prim "bound.NAME" name# :: Prim` and used as `name = imported name# :: Int -> Int -> IO Int`; what Haskell
+gives out is `hs_name = exported (...)`. GHC's checker holds each function to its Haskell type; the world compares that type's
+text with the signature's, once for each function: what is given out at the world's start, an import at its first use (the trap,
+the call not made), so no word is ever read at another type. The text of a resource names no home: a side that declares another
+world's resource its own (`Give`, `Lend`) is found at the value, by the trap, a handle where an object is due or an object where a handle
+is (the handle received is then the caller's leak, counted). `Maybe`, `Either` and a lone `Char` are refused by name as the side is
+compiled (an instance whose context is GHC's `TypeError`); `Word` and `Word64` (`u64`), `Float`, a record and an enum have no
+instance (GHC's own message). Options, results, records and enums are cr8-types-1222's, for Haskell a later slice's.
+
+| interface type | Haskell types | lift | lower |
+|---|---|---|---|
+| `s8` ... `u32`, `s64` | `Int8` ... `Word32`, `Int`, `Int64`; `Integer` at `s64` | forced; an `Integer` past `s64` the trap, never wrapped | exact: a 64-bit `Int` holds all of `s64` |
+| `bool`, `f64` | `Bool`, `Double` | forced | itself |
+| `string` | `String`, `Text` | forced whole; a surrogate pair of two `Char`s the trap (CR8-P2) | a lone surrogate a `Char` of a `String`; the trap at `Text`, which holds scalar values only |
+| `bytes` | `ByteArray` | copied | copied |
+| `(list T)`, `(tuple [...])` | `[a]`, tuples of 2 to 4 | forced whole, element by element; a cyclic list the trap, one longer than 2^20 elements the trap (a `String` too, a list of its characters; a `Text` has no limit) | a new list, a tuple |
+| `(fn [...] [...])` | `a -> ... -> IO r` | a reference; another world's function its reference again | itself at home; else an `IO` function that calls out |
+| `(own R)`, `(borrow R)` | `Own R`, `Borrow R` (opaque); a resource of Haskell's own `Give R`, `Lend R` over the type `Obj R` | the handle, the object | the same |
+
+**Laziness** (CR8-H3). A value going out is forced to what its type says, **by the Haskell thread that sends it, before the
+crossing**: a scalar, a string, a list to its last element; a function, a handle or a resource to weak head normal form. So the lift
+runs no Haskell code (CR8-J3's rule), and an exception while forcing is an ordinary exception: an argument's is raised in
+Haskell at the call, which never happens; a result's is the call's error, and the caller sees no half value. A computation that
+does not end does not end in its own world. A value coming in is a value already.
+
+**Purity and IO** (CR8-H4). An import is an `IO` function: another world may do anything. A function declared pure is Haskell's
+own `unsafePerformIO` around the call, written by the program: run at most once a thunk, by the thread that forces it. What is
+given out runs in `IO`, on a new Haskell thread of the call. A call out inside `atomically` is refused by name (a transaction may
+run again, a call cannot be taken back); one inside `unsafePerformIO` or under `mask` is a call like another. This refusal, and that of a
+call while an exception's text is read, is raised as an **asynchronous** exception, since neither is the call's own fault but its place's: a
+lazy value whose evaluation asked for the call is put off and goes on with it when it is next asked for (GHC's rule for an evaluation
+interrupted), where an ordinary exception would be that value for good. So `catchSTM` does not take it; a handler outside
+`atomically` does.
+
+**Threads** (CR8-H5). hsi's threads are all on one goroutine, so any of them may call out, and the call stops them all until it
+returns (as GHC's non-threaded runtime under a `safe` call). Each call in runs hsi's scheduler until its own thread ends: other
+Haskell threads run then, and only then, and may call out too, always nested on the one Go stack. An asynchronous exception
+sent to a thread that is out waits for its return (GHC's rule for a foreign call); a call in starts unmasked. A deadlock found
+inside a call in raises first in what the collector finds unreachable, else `NonTermination` in the call's own thread, its error. So a
+call that waits for what its caller's caller would do after that call returns gets `NonTermination` (`<<loop>>`): its frames are on top
+of the stack, nothing below them can run; the call fails, the rest of the program goes on (the review's row; GHC's own
+non-threaded runtime reads the same, not run).
+
+**The collector** (CR8-H6). What another world holds of Haskell's (a function, an exception, a resource) is a root of hsi's
+collector for as long as Go's collector finds that world holding it: a Go object `Held`, registered in the machine by a weak
+pointer, marked while alive, never a strong table (§36.4: a cycle across worlds is still collected). So a thread blocked on an
+`MVar` whose only other end is in another world's closure is not `BlockedIndefinitelyOnMVar`; a CAF, a `StableName` or a weak
+pointer it reaches stays. hsi's collector asks Go's first, so its answer is one run's as the next's. What the world itself calls
+by name (the side's exports, the edge's functions) is held while the world lives: hsi makes a constant that nothing reaches anew
+(its collection of CAFs), and a top-level `IORef` behind an export is one that only the world reaches. A resource is given back once,
+by its drop; a second drop is the boundary's trap (§36.3).
+
+**Exceptions** (CR8-H7, CR8-H8). A Haskell exception that leaves a call, asynchronous ones too, is the call's error: world `hs`,
+the exception itself, its text `TYPE: displayException`, computed by the machine under a handler, cut at 160 bytes: `show` may
+itself throw (the text says so in its place). Another world's error is a `ForeignError world text` in Haskell, an instance of
+`Exception`; raised out again it is that error itself, and a Haskell exception home again is itself. `ExitCode` leaving a call
+ends the program, as `SystemExit` does (CR8-P9): `finally` and `bracket` have run in Haskell's frames, the status is Haskell's, its
+`stdout` is flushed at the end. Another world's end passing through Haskell is a `ForeignExit` exception, kept by the world and
+raised again as itself when the call returns, however it returns (CR8-P10). An end met by a thread that the call only forked is the
+program's all the same: the innermost call's own thread is thrown the `ForeignExit`, when it takes an exception, and the forked one
+is killed as by `killThread` (its handlers run, nothing is printed). A thread that masks exceptions for ever, or catches this one
+and goes on for ever, keeps the program, as it keeps it from GHC's `throwTo`. After the end a call into Haskell is the trap, as one out is.
+
+**Control**: Haskell's control operators (`prompt#`, `control0#`) reach no further than their thread, and a call in is a thread
+of its own: no continuation of Haskell's holds another world's frames. Scheme's escapes and re-entries through Haskell's
+frames are refused by Scheme's adapter, as elsewhere.
+
+**One machine a process** (CR8-H9). hsi's state is its package's, so a program has one Haskell world; two Haskell units are two
+modules of it, calling each other directly, not across the boundary. **Compiled units** are not taken by the boundary for any
+world (§36.12's machines are the interpreter and the core's evaluator); Haskell's libraries run on hsi in both runs, counted
+apart from the side's own closures.
+
+**The static check**: `side-defs` of a Haskell side reads its modules' STG: the names it gives out, the top-level values made by
+`exported`; the imports it uses, from its `primcall "bound.NAME"`s, each of which the program must import for it; the modules of
+the program's own it names, each one of the world's `:modules`; and its sources' digests against those its STG was dumped from
+(CR8-H12). Types are compared by the world, not by the check: they are Haskell's, and STG has none.
+
+**The program**: `quintet`, a new file set beside `quartet`: Haskell calls and is called by each of C, Scheme, OCaml, JavaScript
+and Python, at each class of type, then the hard cases above, each a row.
+
+### 36.26 Decisions (CR8-H1 to CR8-H12), not ruled: what is built carries the recommended option
+
+**DECISION CR8-H1: who knows a Haskell value's type.**
+- (a) Haskell: a class `Edge a` in a module the side imports, the type's text compared with the signature's at each crossing. (b)
+  The boundary, from the signature alone: an `Int` where a `Char` is meant is one Go type, a one-field `Con` could be any; a wrong
+  signature is a wrong answer, not a trap. (c) GHC's `foreign export`: C's types only, no list, string or function.
+- *Recommended: (a).* One comparison of texts, and GHC's checker does the rest.
+
+**DECISION CR8-H2: how an import is written.**
+- (a) `foreign import prim "bound.NAME"` at one type, wrapped by `imported`: hsi resolves a primcall by its label, the STG names
+  it for the static check. (b) `foreign import ccall`: hsi's C imports are its own C runtime's names, scalars only. (c) One
+  primitive that takes the name as a string: the check could not see what a side uses.
+- *Recommended: (a).*
+
+**DECISION CR8-H3: when a value is forced.**
+- (a) By the sending Haskell thread, before the crossing, as far as its type says. (b) By the adapter's lift: Haskell code in the
+  middle of an adapter, after a lend (CR8-J3 (b)'s objection), and an argument's exception raised as the boundary's. (c) Not at
+  all, a thunk crossing as an opaque value: other worlds have no operation on one.
+- *Recommended: (a).* **An endless list** (`[1 ..]`): (i) a limit of 2^20 elements (characters of a `String`), the trap past it; (ii) none, the memory ends the
+  program. Built: (i); the number is a constant of the world's.
+
+**DECISION CR8-H4: purity.**
+- (a) Imports are `IO`; pure is the program's `unsafePerformIO`; refused inside `atomically`. (b) A `:pure` attribute of the
+  import that drops the `IO`: the boundary cannot check it, and the program can already say it. (c) A call out in `atomically`
+  allowed: run again with the transaction.
+- *Recommended: (a).*
+
+**DECISION CR8-H5: threads.**
+- (a) Any Haskell thread calls out; the call stops them all; a call in is a new thread, run by a nested scheduler. (b) The main
+  thread only, as Python's (CR8-P12): hsi has one goroutine, so there is nothing to protect. (c) A call out on another goroutine
+  while Haskell runs on (GHC's threaded runtime): the other worlds are one thread's (CR8-M18).
+- *Recommended: (a).*
+
+**DECISION CR8-H6: what another world holds.**
+- (a) Weak registration: a root while Go's collector finds the holder alive. (b) A table of `StablePtr`s, freed by a finalizer or by
+  hand: a cycle across worlds is never freed. (c) Nothing: a blocked thread another world could wake gets
+  `BlockedIndefinitelyOnMVar`.
+- *Recommended: (a).* Its cost: one Go collection before each of hsi's own that decides a deadlock or runs finalizers. Its
+  limits: a cycle across worlds is kept when it goes through a *blocked Haskell thread*, or through an object with a *weak pointer or a
+  finalizer* (`mkWeakIORef`, a `ForeignPtr`'s): hsi's table of weak pointers holds each key by a Go pointer, so Go's collector finds the
+  cycle alive, and the finalizer never runs. The review's 50 such cycles through Scheme and OCaml left 150 held values for good, 0 of 50
+  finalized; without the weak pointer the same cycle is collected (the control `cycle`: 0 left of 20, against 60), and a weak pointer
+  on an object in no such cycle is finalized as before (50 of 50). A cure needs the two collectors to agree on what only a weak table
+  holds (the value and the finalizer kept only while the key is, an ephemeron Go does not have): not built.
+
+**DECISION CR8-H7: exceptions.**
+- (a) Any exception the call's error, itself; another world's a `ForeignError`; the text by `displayException`, a throw inside it
+  named. (b) The type's name alone: runs no code, says little. Unlike Python's and JavaScript's, the text of a Haskell exception
+  exists only as code; it runs under a handler, with calls out refused. *Not bounded: a `displayException` that never ends.*
+- *Recommended: (a).*
+
+**DECISION CR8-H8: `ExitCode` leaving a call.** (a) The program's end (CR8-P9 (a)). (b) An error like another. *Recommended: (a).*
+
+**DECISION CR8-H9: two Haskell units.** (a) One world, its units modules of one machine. (b) hsi's state made an instance: the
+whole of `go/arbace/hs` moves. *Recommended: (a).*
+
+**DECISION CR8-H10: integers.** (a) `Int` and `Int64` at `s64`, `Integer` at `s64` with the trap past it, the narrow types at
+theirs; no `Edge` for `Word64`. (b) `Integer` a type of its own, a big integer: no other world's signature has one yet.
+*Recommended: (a).*
+
+**DECISION CR8-H11: text.** (a) `String` keeps a lone surrogate, `Text` traps on one coming in. (b) `Text`'s own replacement by
+U+FFFD (`T.pack`): a silent change. *Recommended: (a).*
+
+**DECISION CR8-H12: the side's STG.** (a) Dumped ahead by the pinned GHC (the oracle tier), committed, its sources' digests
+beside it, compared by the check. (b) Dumped at check time: a host toolchain in a gate step. *Recommended: (a).*
+
+### 36.27 As built (2026-12-22, amd64, stage 0)
+
+- **hsi** (`go/arbace/hs/bound.ae`, new; nothing of hsi's own uses it, its key moves): `Primcall` (a primcall registered from outside),
+  `InCall` and `InForce` (a call into the machine on a thread of its own, the machine's state as before afterwards), `Held`, `Hold` and
+  `HeldLive` (what another world holds: a weak registration both collectors mark), `Returned` (a call's return, where an exception that
+  waited for the thread is delivered), `Quiet` (a thread barred from calling out, and those it forks), `Finish` and `ExitOf` (the
+  program's end), `CollectCAFs`, `NewAction` (an `IO` action made in Go) and `CallThread` (the innermost call's
+  thread); and `AOTRegisterTree`, an installer that checks the closure's tree itself.
+- **corehs**: `Register` (a module's lowered unit given as text by a program that links it) and `Taken` (the closures the evaluator
+  took, and those it refused, by name).
+- **corebound**: `Join.Install` tells a world that knows its functions' types the signatures they are called at (`Expects`); a
+  resource's drop is told none, its end's type being compared when it is called. `Entry.Op`. The other worlds are unchanged.
+- **The world**: `go/arbace/coreworlds/haskell.ae`. **The edge**: `test/core/bound/quintet-hs/Bound.hs`, Haskell, about 400 lines.
+- **The kernel** (`arbace.kernel.bound`): a side of several modules, a unit each (`{:crop :haskell :unit "quintet/Quintet"}`), judged by
+  CR11's Haskell; `bin/core-kernel bound-hs` dumps the side again (the oracle tier). Its `bound.world` has `:modules`, the side's
+  modules in load order, the one that gives its names out last, and a directory as `:side` and `:dump`; the dialect's table
+  (`test/core/bound.edn`) does not say so yet, as cr8-types-1222 raises its version at the same time.
+- **The program**: `quintet.core`, 8 units, 1.9 MB of text, most of it Haskell's two modules at `-O0`. 102 rows. Its texts were first
+  seen in a run and then derived by hand from the sources, each with its cause: not written before it, as quartet's were.
+- `bin/core-kernel bound-sample quintet`: both runs `quintet.expect`'s, nothing on the standard error, status 3, refused `error escape
+  depth reentry`, 0 fallbacks (all of the side's closures on corehs's evaluator; the library's run on hsi in both runs, and are not
+  counted), no handle live, no call in flight. Controls: trio's four, `hs-wrong-width`, `hs-lost-root`, six fallbacks counted, nineteen of
+  the runtime (nothing on the standard error), `hs-lost-export`. With `duo`, `trio` and `quartet`, whose files and output are unchanged, 106 rows in 220 s at load 21.
+- **Found while building**: a collection of hsi's constants made a side's top-level `IORef` anew when only an export reached it, so a
+  Haskell side would have lost its state once the heap passed hsi's floor (1 GiB): the exports are roots now (`export-state`, and its
+  mutant `hs-lost-export`).
+- **Mutants**, each run against `quintet.expect` and the runtime's controls. Of the world and of hsi's part, 21 of 22 caught: an end not
+  kept, the last of two kept, the one before not restored; an exit an error; an exception, or another world's error, not itself again;
+  no check of the end, of a text being read, of a transaction, of the start, of an import's type, of an end's type; a trap swallowed; a
+  lone surrogate let into a `Text`; a function not itself at home; a text uncut; a resource given out, or lent, not held; an exception
+  not delivered at the return; what is held no root of the one collector or of the other. The one not caught changes nothing: the
+  integer's width in the lift, since a value of a type whose text is the signature's is in its range (a side at another width is refused
+  at its start, `hs-wrong-width`). Of the edge, 9 of 9: a call's arguments, or a list's elements, not forced; no cycle check; no limit;
+  a surrogate pair passed; an `Integer` wrapped; an exception's text read with no handler; another world's end an error; a function
+  taken at another type (hsi's interpreter only). Five of the 31 were missed at first: four of them got a row or a control
+  (`resource-held`, `end-type`, `end-asynchronous`, the counter lent through a collection), the fifth is the width's.
+- **The review's round** (2026-12-22): an end met by a forked thread while the call's own loops never ended the program, and forkIO's
+  handler printed it (`end-forked-loop`); the two refusals of a call for its place left a shared lazy value the refusal for good (four
+  rows); a call in after the end was answered (`after-end-in`); another world's resource declared Haskell's own ended in a failure of
+  the evaluator's (`own-of-another`). Nine more mutants, all caught: the end not thrown to the call's thread (in the world, in the
+  edge), or printed by the forked one; the refusals an ordinary exception, or the put-off call not made again; each of the two checks
+  of a resource's home, and of the end (called, named), left out.
+- **The gate step** `core-bound-worlds` (`:full`): `bound-sample quartet quintet`, beside core-bound, whose build it uses. MEASURED at load
+  about 35 (2026-12-22): both 135 s with the build kept, the build 111 s. In the first round duo, trio and quartet took 88 s together,
+  quintet 132 s, hence a step of its own.
+- **Not established**: a thread forked while an exception's text is read, which is barred too, has no control; a `displayException` that
+  does not end (CR8-H7); hsi's threaded
+  runtime (`-threaded`) under a call in; arm64; a side compiled by mc-haskell (the closure Scheme alone holds, which a thread waits
+  on, is a row on corehs's evaluator and on hsi's interpreter, not on compiled code).
+- **Not built**: options, results, records, enums, several results and a handle inside another type at Haskell's edge (cr8-types-1222's,
+  refused by name); a Haskell function that takes or gives a `f64`, a string or a handle as C's export (§36.2's exports to C take
+  integers and booleans); a cycle across worlds through a weak pointer's key collected (CR8-H6).
+
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 
 A new section number, §37; main renumbers it if another branch takes it. bin/core-kernel had gained verbs that no gate step
@@ -24459,7 +25149,7 @@ copy of the list follows.
 them. Built so: core-bound runs `bound-sample bzip2 mixed sources cross duo trio`, naming the worlds. The review's P5 (main's
 ruling) replaced the first build's glob over test/core/bound/*.expect, under which a deleted expectation silently dropped
 its world. bound-sample refuses a world without its .expect and an .expect without its part (`bound_worlds_whole`), so a
-new world (cr8-py-1222's quartet) joins by name, with its file and its part. The alternative was a step of its own for the
+new world joins by name, with its file and its part: quartet and quintet do in a step of their own, core-bound-worlds (§36.27). The alternative was a step of its own for the
 worlds.
 
 **DECISION CS4: an :amd64 host.** native-exe-sample's subject is a linux/amd64 executable run on this CPU, and the verb
