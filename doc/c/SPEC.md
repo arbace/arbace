@@ -1482,11 +1482,37 @@ knows gcc's builtins the corpora and musl's headers use (122 distinct in c-tortu
 
 `va_start`, `va_end`, `va_copy` and C23's one-argument `va_start` (`__builtin_c23_va_start`) are calls
 of their builtins. `__builtin_va_copy (d, s)` is never `d = s`, which cc's prelude makes of it and gcc refuses, `va_list` being an
-array. ci's `va_list` is the cursor itself, though, not x86-64's one-element array: a `va_list` parameter is a copy, not a pointer to
-the caller's, so `va_copy` into one writes the callee's copy and a caller that reads its own `va_list` afterwards faults (after-tag
-276, 879's review 4: data/879/review/va4.c, gcc 0, ci 139). Refusing `va_copy` into a parameter would refuse gcc's va-arg-14.c,
-which ci passes (its caller never reads the `va_list` again); the cure is the model, `va_list` as the array (the builtins taking
-the decayed address), left open. `__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
+array.
+
+**`va_list` is x86-64's array** (after-tag 276, 879's review 4). The checker's `__builtin_va_list` is gcc's x86-64 type
+(i386.cc's `ix86_build_builtin_va_list_64`), `struct __va_list_tag { unsigned int gp_offset; unsigned int fp_offset; void
+*overflow_arg_area; void *reg_save_area; }[1]`, in place of cc's prelude typedef `void *__builtin_va_list` (repr/c's text and the
+forms it reads are unchanged: `check-unit` puts the type in place of that one builtin typedef, `va-list-forms`). So, as gcc:
+`sizeof (va_list)` is 24 and its alignment 8; a `va_list` parameter is adjusted to `struct __va_list_tag *` and a `va_list` object
+decays to it (`_Generic` on a `va_list` object sees the pointer); `&ap` is a `va_list *`, and a function given `ap` works on the
+caller's `va_list`, not on a copy. The builtins take the operand's decayed value, the tag's address A:
+- `va_start (ap, …)` (and C23's one-argument form) stores gp_offset 48 and fp_offset 176 at A (every register used up: SysV's
+  overflow path, which is what ci's cursor is) and the frame's first variadic slot at A+8, overflow_arg_area (the node `vastart`);
+  reg_save_area is left as it was (no path reads it once gp_offset is 48 and fp_offset 176);
+- `va_arg (ap, T)` reads the slot at the cursor at A+8 and advances it (the node `vaarg`, a slot of 8 bytes or the type's size
+  rounded to 8, as before);
+- `va_copy (d, s)` copies the 24 bytes of s's tag to d's, so `va_copy` into a `va_list` parameter writes the caller's `va_list`
+  (data/879/review/va4.c: gcc 0, ci 139 before the model, 0 since; gcc's va-arg-14.c, `va_copy (param, local)`, stays a pass);
+- `va_end (ap)` evaluates its operand.
+
+The nodes are those of the cursor model with their address operand moved to A+8, so cirun and AOT (cf2g) are unchanged. musl's
+`va_list` is the same type (its `<stdarg.h>`: `__builtin_va_list`), so its `vfprintf`'s `va_copy (ap2, ap)` and `printf_core (…,
+&ap2, …)` take the array and its address as under gcc. Where ci's layout cannot be gcc's it is not: the variadic arguments are
+not in registers (no reg_save_area of ci's), so a program that reads gp_offset or reg_save_area itself sees ci's values above,
+not gcc's (one that compares them is undefined anyway). The crops whose lowered C runs on ci held ci's `va_list` as the cursor:
+LLVM's lowering for llvmi (arbace.cpp.lower's `*ci*`) wrote its own `va_start` (a `void *` cursor copied into the IR's SysV
+`va_list`) and passed a `va_list` to libc's v* functions as its overflow_arg_area; C++'s (cppi) read clang's inline va_arg
+fields through `cx$va_f0` .. `cx$va_f3` defined onto that cursor. Both now take ci's `va_list` as the IR's own SysV `va_list`:
+llvmi lowers `llvm.va_start`, `va_end` and `va_copy` to the builtins and passes a `va_list` as its address, as for gcc, and
+cppi's macros are the fields' addresses, as for gcc. cc's checker types `va_list` as `void *`, so the annotations of a file
+whose items print a `va_list`'s type differ from cc's there: the class `cc-va-list` (`bin/ci annotations`).
+
+`__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
 musl's); a builtin outside it is a class `builtin` (deferred): since queue 854 (after-tag 151) the builder refuses a call of a
 `__builtin_` name it has no implementation of by name, before the program runs (`refused builtin: the builtin NAME (not
 implemented by ci)`, the records' class `missing-builtin`), where cirun faulted on the undefined function at its first call
