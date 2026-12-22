@@ -864,8 +864,9 @@ carry the notice where they port code):
     `rustc_trait_selection/src/traits/{select,project,fulfill}.rs`, `rustc_middle/src/ty/{typeck_results,adjustment}.rs`; judge
     `typeck_check.ae`.
   - `arbace/rust/front/unsafety.ae` (queue 827): `rustc_mir_build/src/{check_unsafety,diagnostics}.rs`.
-  - `arbace/rust/front/mutability.ae` (item 312): `rustc_borrowck/src/{lib,borrowck_errors}.rs`,
-    `rustc_borrowck/src/diagnostics/{mutability_errors,mod}.rs`.
+  - `arbace/rust/front/mutability.ae` (items 312 and 424): `rustc_borrowck/src/{lib,borrowck_errors}.rs`,
+    `rustc_borrowck/src/diagnostics/{mutability_errors,mod,conflict_errors}.rs`,
+    `rustc_mir_build/src/builder/{expr/as_operand,matches/mod}.rs`.
   - `arbace/rust/front/build.ae`, `arbace/rust/front/build_run.ae`, `arbace/rust/front/passes.ae`,
     `arbace/rust/front/capture_check.ae` and the helper's `--captures`: `rustc_hir_analysis/src/check/region.rs`,
     `rustc_middle/src/middle/region.rs`, `rustc_mir_build/src/{thir/cx,thir/pattern,builder}/`,
@@ -1324,6 +1325,11 @@ stored. Files named "own" are Arbace's own (EPL 1.0).
   coefficients are the LLVM Project's, Cephes' and Eigen's as `PolynomialApproximation.cpp` credits them), with
   `test/mlir/math_passes_check.ae` (the driver built from track L's port of `7b83bcd66`); `test/mlir/math-passes.edn` and
   `test/mlir/math-passes/` are own.
+- MLIR on the core: `arbace/kernel/mlirflat/rt.c.ae` (`mlir/include/mlir/ExecutionEngine/RunnerUtils.h`,
+  `mlir/lib/ExecutionEngine/RunnerUtils.cpp`, `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`,
+  `mlir/lib/Conversion/ComplexCommon/DivisionConverter.cpp`) and the runtime verification's checks in `arbace/kernel/mlirflat.ae`
+  (`mlir/lib/Transforms/GenerateRuntimeVerification.cpp` and the dialects' `RuntimeOpVerification.cpp`), whose lowering is Arbace's
+  own.
 - m2g, mliri's AOT level: `go/arbace/mliri/m2g.ae`, `test/mlir/mliri-driver/go/arbace/mliridriver/m2gcases.ae`,
   `bin/lib/repr-mlir/aot.bash`, `test/mlir/mliri-own/branches.mlir` and
   `test/mlir/{controls-eval-aot.edn,controls-m2g.tsv,divergences-eval-aot.edn,eval-aot-essential.txt}` are Arbace's own;

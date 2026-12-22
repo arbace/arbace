@@ -195,15 +195,10 @@
 (defn- code-func
   "Code object c as the Go function NAME: the entry switch on f.PC, then each instruction under its label"
   [nm c]
+  ;; no method's pair here (method-calls): every instruction is a place where a tracing tool's loop takes the frame, and
+  ;; its load-attr leaves one value
   (let [ins (vec (:code c))
-        mcalls (method-calls c ins)
-        mcall-at (into {} (map (fn [[n m]] [m n]) mcalls))
-        bodies (vec (map-indexed (fn [n [op arg :as i]]
-                                   (cond
-                                     (contains? mcalls n) [(chk (list 'py/AotLoadMethod 'f n arg))]
-                                     (contains? mcall-at n) [(set-pc n) (chk (list 'py/AotCallMethod 't 'f (first arg)))]
-                                     :else (or (fused ins n i) (instr n i))))
-                                 ins))
+        bodies (vec (map-indexed (fn [n i] (or (fused ins n i) (instr n i))) ins))
         exec? (some #(:exec (meta %)) bodies)
         sw (list* 'switch '(.-PC f) (for [n (range (count ins))] (list 'case [n] (list 'goto (lbl n)))))]
     (list* 'go/func nm [go-thread go-frame] :results '[py/Object error]
@@ -267,7 +262,9 @@
         depth0 (flow-depths c ins)]
     (when (and depth0 (pos? nc))
       (let [handlers (:handlers c)
-            mcalls (method-calls c ins)
+            ;; no pair waits over an instruction of AotExec's, a block start, where the loop may take the frame
+            mcalls (into {} (remove (fn [[n m]] (some #(not (contains? reg-ops (first (nth ins %)))) (range (inc n) m)))
+                                    (method-calls c ins)))
             mcall-at (into {} (map (fn [[n m]] [m n]) mcalls))
             ;; a method call's load-attr pushes the callable and self: one item more up to its call
             depth (vec (for [j (range nc)]
@@ -307,6 +304,20 @@
                              (emit! (list 'py/AotDrop 'f lo))
                              (vreset! m lo)))
             spill-stmts (fn [from to] (when (< from to) [(list* 'py/AotSpill 'f (map sv (range from to)))]))
+            ;; the method calls begun, {the callable's slot, its name}: a frame that waits or goes to the loop has one value
+            ;; there, the method bound (AotBindMethod), and a frame that comes back AotNoSelf beside it
+            pairs (volatile! (sorted-map))
+            one-values (fn [from to]
+                         (loop [k from acc []]
+                           (cond (>= k to) acc
+                                 (contains? @pairs k) (recur (+ k 2) (conj acc (list 'py/AotBindMethod 'f (get @pairs k) (sv k) (sv (inc k)))))
+                                 :else (recur (inc k) (conj acc (sv k))))))
+            read-back (fn [from to]
+                        (loop [k from j from acc []]
+                          (cond (>= k to) acc
+                                (contains? @pairs k) (recur (+ k 2) (inc j) (conj acc (list 'set! (sv k) (list 'aget '(.-Stack f) j))
+                                                                                  (list 'set! (sv (inc k)) 'py/AotNoSelf)))
+                                :else (recur (inc k) (inc j) (conj acc (list 'set! (sv k) (list 'aget '(.-Stack f) j)))))))
             spill-all! (fn [] (doseq [s (spill-stmts @m @d)] (emit! s)) (vreset! m @d))
             lasti (fn [n] (list 'set! '(.-Lasti f) n))
             ;; on an error at n after P pops: the handler's slots written back, the error returned
@@ -338,6 +349,7 @@
                           nxt (inc n)]
                       (when-not (or (contains? reentries nxt) (start? nxt)) (fail! (str "no re-entry after " n)))
                       (take! lo)
+                      (vswap! pairs (fn [ps] (into (sorted-map) (filter (fn [[k _]] (< k lo))) ps)))
                       (emit! (lasti n))
                       (let [m0 @m d0 @d
                             xs (map sv (range lo d0))]
@@ -347,7 +359,7 @@
                                        (list* 'py/AotCallMethodV 't 'f xs)
                                        (list* 'py/AotCallV 't 'f (if (integer? kw) kw -1) xs))))
                         (emit! (list* 'when '(== err py/AotStackCall)
-                                      (concat (spill-stmts m0 d0)
+                                      (concat (when (< m0 d0) [(list* 'py/AotSpill 'f (concat (one-values m0 lo) xs))])
                                               [(set-pc n)
                                                (list 'set! 'err (if method?
                                                                   (list 'py/AotCallMethod 't 'f k)
@@ -360,15 +372,15 @@
                         (vreset! d (inc lo))
                         ;; while tracing (queue 219t): written back, the frame to the loop at the call's next instruction
                         (emit! (list* 'when '(py/AotTracing)
-                                      (concat (spill-stmts @m @d) [(list 'set! '(.-PC f) nxt) '(return nil py/AotToLoop)])))
+                                      [(list* 'py/AotSpill 'f (one-values @m @d)) (list 'set! '(.-PC f) nxt) '(return nil py/AotToLoop)]))
                         (when (contains? reentries nxt)
                           (let [after (keyword (str "A" nxt))]
                             (emit! (list 'goto after))
                             (emit! (list 'label (keyword (str "C" nxt))))
                             (when check-depths
-                              (emit! (list 'when (list '!= '(.-SP f) (inc lo))
+                              (emit! (list 'when (list '!= '(.-SP f) (- (inc lo) (count @pairs)))
                                            (list 'panic (str "aot regs: " (:qualname c) " re-entered at " nxt " depth " (inc lo))))))
-                            (doseq [j (range m0 (inc lo))] (emit! (list 'set! (sv j) (list 'aget '(.-Stack f) j))))
+                            (doseq [s (read-back m0 (inc lo))] (emit! s))
                             (emit! (list 'py/AotDrop 'f m0))
                             (emit! (list 'label after)))))))
             truth! (fn [n neg target]
@@ -422,7 +434,8 @@
                         (let [o (sv (dec @d))]
                           (vswap! d dec)
                           (chk! n false (list 'set! (list 'values o (sv (inc @d)) 'err) (list 'py/AotLoadMethodV 'f n arg o)))
-                          (vswap! d + 2))
+                          (vswap! d + 2)
+                          (vswap! pairs assoc (- @d 2) arg))
                         (recur (inc n)))
 
                     (fuse? n)
@@ -436,10 +449,12 @@
                       (case op
                         :nop nil
                         :const (emit! (list 'set! (push!) (list 'aget 'consts arg)))
-                        :pop (do (when (< (dec @d) @m) (emit! (list 'py/AotDrop 'f (dec @d))) (vreset! m (dec @d)))
+                        ;; the line first: a loop left closes its generator (AotDrop), whose finally sees this frame's
+                        :pop (do (when (< (dec @d) @m) (emit! (lasti n)) (emit! (list 'py/AotDrop 'f (dec @d))) (vreset! m (dec @d)))
                                  (vswap! d dec))
                         :copy (let [x (slot (- @d arg))] (emit! (list 'set! (push!) x)))
-                        :swap (do (take! (- @d arg))
+                        :swap (do (when (< (- @d arg) @m) (emit! (lasti n)))
+                                  (take! (- @d arg))
                                   (let [a (sv (dec @d)) b (sv (- @d arg))]
                                     (when (not= a b)
                                       (emit! (list 'set! 'tmp a)) (emit! (list 'set! a b)) (emit! (list 'set! b 'tmp)))))
