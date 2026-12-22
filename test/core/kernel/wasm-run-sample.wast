@@ -397,3 +397,15 @@
 (assert_trap (invoke "init" (i32.const 0) (i32.const 0) (i32.const 1)) "out of bounds memory access")
 (assert_return (invoke "init" (i32.const 0) (i32.const 0) (i32.const 0)))
 (assert_trap (invoke "dead-bulk") "unreachable")
+
+;; review A6 (CR11-W19): a NaN result's bits when a quiet NaN meets a signalling one. The evaluator's rule (float.ae arith32,
+;; arith64: the first NaN operand quieted) answers the first operand; wai's machine answers by the host's arithmetic (arm64,
+;; 2026-12-22: the signalling operand first, f32:7fe00000 and f64:7ffc000000000000). Both are within Wasm 3.0 §4.3.3
+;; (nans{z1, z2}: any arithmetic NaN); the deterministic profile (Appendix, Profiles) answers the positive canonical NaN. The
+;; rows assert the evaluator's bits: they pass on the evaluator and fail on wai, so the sample's judge fails (2 different).
+(module
+  (func (export "f32.add") (param f32 f32) (result f32) (f32.add (local.get 0) (local.get 1)))
+  (func (export "f64.add") (param f64 f64) (result f64) (f64.add (local.get 0) (local.get 1))))
+
+(assert_return (invoke "f32.add" (f32.const nan:0x600001) (f32.const nan:0x200000)) (f32.const nan:0x600001))
+(assert_return (invoke "f64.add" (f64.const nan:0xc000000000001) (f64.const nan:0x4000000000000)) (f64.const nan:0xc000000000001))
