@@ -776,6 +776,19 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   and `/usr/lib/llvm23/lib/clang/23/include` for clang); in C, CS32 (a) puts the compiler's directory first. The host data
   records both lists (`test/cpp/host/search-gxx.txt`, `search-clang.txt`). Which compiler's list the preprocessor uses is
   the oracle's: clang's, since the AST is clang's (proposal CP23).
+- **compiler-rt's public headers** (decision 97 (a), the user 2026-12-21; queue 890). The target tree's clang resource directory,
+  the list's last entry, holds compiler-rt's public headers beside clang's own, so that `<sanitizer/asan_interface.h>` is found
+  as clang finds it with compiler-rt installed. They are made from the same pinned llvm-project-23.1.5 tarball, as
+  `compiler-rt/include/CMakeLists.txt` installs its component `compiler-rt-headers` (`test/cpp/target.ae`'s `compiler-rt-plan`;
+  `cpp/target/clang.edn`'s `:compiler-rt-include`, each file's sha256 pinned there, a file off its pin refusing the tree): the 17
+  `sanitizer/` headers of `COMPILER_RT_BUILD_SANITIZERS` and `fuzzer/FuzzedDataProvider.h`, which the same option installs (the
+  tarball's `sanitizer/nsan_interface.h` is installed by no command). **Ruled by the user (2026-12-21, "the 18, sanitizers
+  only"):** the build's options are the sanitizers' alone; memprof's `sanitizer/memprof_interface.h`, xray's three headers,
+  orc's `orc/c_api.h` and profile's two are not taken. No read of the corpora reaches them. CMake's defaults (every option on),
+  which would add those seven, are not taken. **Ruled by the user (2026-12-21, "no download"):** Alpine's compiler-rt package
+  is not pinned, so which of these headers it installs is not read here, and `bin/repr-cpp target oracle` has no package to
+  compare the 18 with. The oracle's clang keeps the asan row rejected (`test/repr/cpp/roundtrip-oracle.edn`, `--judge
+  clang`) while it has no compiler-rt.
 - **Predefined macros.** `test/cpp/host/predefined/{gxx,clang}/STD.h`: g++'s 495 (c++23) and clang's 502; the two sets differ
   (compiler-specific `__GNUC__`/`__clang__`, `__VERSION__`, `__cpp_*` feature macros of different dates, `__STDC_UTF_16__`
   and so on). The preprocessor uses **clang's** (the oracle's AST is made with them); the judge's set is data for the
