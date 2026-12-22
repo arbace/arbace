@@ -26704,16 +26704,24 @@ samples keep short; an edit of one unit of a program makes that one again (39.12
 - **F3, the controls judge the real lists.** Python's code object goes through `stored-func` and JavaScript's file through `stored-package`,
   the functions `funcs` and `emit` call, so the controls run them rather than a copy of the parts. A further row puts one code object at
   two places of a module: two entries, each function its own name (`code3`, `code5`).
-- **F4, the tables of OCaml and Haskell.** No table names core.const (flat.edn and managed.edn renamed). The digest is cut, and the check
-  refuses the stale units; with the digest, the storeless refusal.
+- **F4, the tables of OCaml and Haskell.** No table names core.const (flat.edn and managed.edn renamed). Neither compiler refuses then:
+  what moves is the digest in each package's header key (§32.7). With the digest cut, the check refuses the stale units; with it, the
+  storeless packages. The review's mutant N (the tables out of the digest) leaves the change moving nothing, a FAIL.
 - **F5, a wrong entry stops the run.** The check (ARBACE_UNIT_STORE_CHECK) runs in the managed layer (`through*`): each unit is made again
   outside the store, a refusal as its text, and any difference throws the store's ::wrong, naming the unit and the two texts' first
-  difference. `keyed` passes everything but never up. `judged` accepts only that refusal, no longer "made again by the check".
-  store.ae's own check names the unit and removes the entry, but not the first difference: the shared code needs that if the two are to
-  say the same.
+  difference. `keyed` passes everything but never up. `judged` accepts only that refusal, no longer "made again by the check". The entry
+  is removed as §39.1 says: through* hands the store's own check a value no entry holds, and the store finds the entry wrong and
+  removes it. A row asks the unit again without the check: it is made, its own. store.ae's own check names the unit but not the first
+  difference: the shared code needs that if the two are to say the same.
 - **F6, numbers moved under a unit kept as it stands, or refused.** Python's code object 0 (a value naming an id), and scheme-sample's
   library refused under tables with no scf.if: each is made, then asked with its ids moved by 1000, and must give the moved one's value
   and refusal.
+- **O1, every part from the function -main uses.** Each crop's parts come from one function that -main and the judge both call: OCaml's,
+  Python's and Haskell's `digest`, JavaScript's `dialect-part` (with `files`, its digest's list), Haskell's `kinds-part`, Scheme's
+  `stored-decls`, Python's `stored-func`, JavaScript's `stored-package`. The judge's controls run these; none copies a list.
+- **O4:** value-order's last key is the whole text, so `%07` and `%7` (equal numbers) have an order of their own.
+- **The tables' digest for Scheme** (`tables-part`) is memoized per root for the process: a table edited during a run is seen by the next
+  run, as the code is (§39.2's stamp).
 - **The keys' switches** (unit-stores' cure): `:known` names are qualified (`known-of`: the compiler's namespaces' vars of those names, and
   emit's `*mutant*`). The store's own `*mutant*` is a switch.
 

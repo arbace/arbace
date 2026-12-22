@@ -53,17 +53,17 @@
 
 (defn- ocaml-name [f] (let [b (base f)] (str (str/upper-case (subs b 0 1)) (subs b 1))))
 (defn- ocaml-emit [root files src]
-  (let [defs (ctl/defs root) dig (mc/digest root ["arbace/kernel/managedc/ocaml.ae"])]
+  (let [defs (ctl/defs root) dig (@#'oc/digest root)]
     (doseq [f files] (@#'oc/emit-unit defs dig src "arbace/mcprog/p" (ocaml-name f) f))))
 
 (defn- python-emit [root files src]
-  (let [dig (mc/digest root ["arbace/kernel/managedc/graph.ae" "arbace/kernel/managedc/python.ae" "arbace/kernel/python.ae"])]
+  (let [dig (@#'py/digest root)]
     (binding [em/*u* (em/new-unit)]
       (doseq [[ir core] (partition 2 files)]
         (with-out-str (@#'py/emit dig src [ir core] (@#'py/funcs (@#'py/unit-of core))))))))
 
 (defn- js-emit [root files src]
-  (let [dig (mc/digest root @#'js/files) dialect (ms/file-part "dialect" (str root "/test/js/dialect.edn"))]
+  (let [dig (mc/digest root @#'js/files) dialect (@#'js/dialect-part root)]
     (binding [js/*table* (jd/read-table (str root "/test/js/dialect.edn")) em/*u* (em/new-unit)]
       (let [out (with-out-str (doseq [f files] (@#'js/emit dig dialect src [(str (base f) ".js") "script" f])))]
         (when (str/includes? out "refused") (throw (ex-info (str "js: " out) {})))))))
@@ -75,9 +75,9 @@
 (def ^:dynamic ^:private *hs-mk* "The fixtures' module's name." "main:Main")
 (def ^:dynamic ^:private *kinds-moved* "A control's: :all-ctl, every primop a transition." nil)
 (defn- haskell-emit [root files src]
-  (let [defs (ctl/defs root) dig (mc/digest root ["arbace/kernel/managedc/haskell.ae" "arbace/kernel/haskell.ae"])]
+  (let [defs (ctl/defs root) dig (@#'hs/digest root)]
     (binding [hs/*kinds* (if (= :all-ctl *kinds-moved*) (into {} (for [[n _] (:kinds @hs-kinds)] [n "ctl"])) (:kinds @hs-kinds))]
-      (let [kp ["kinds" (store/text (vec (sort hs/*kinds*)))]]
+      (let [kp (@#'hs/kinds-part)]
         (doseq [[dump sel] (partition 2 files)]
           (with-out-str (@#'hs/emit-module defs dig kp src (str "arbace/hsmcp/" (str/replace (base dump) #"[^A-Za-z0-9]" "_")) [*hs-mk* dump sel])))))))
 
@@ -340,6 +340,12 @@
                                    [(@#'em/pf (@#'py/stored-func "python_sample" i o)) ms/*st*]))
             ]
         (judged "control python cut name" (fn [m dir opts] (run (if m 1 0) (:dir opts) opts)) (str work "/cut/python-name") "name")
+        ;; the check removes the wrong entry it found: asked again without the check, the unit is made, its own (§39.1)
+        (let [d (str work "/check-removes") _ (run 0 d {:cut "name"})
+              wrong (try (run 1 d {:cut "name" :check true}) nil (catch arbace.lang.ExceptionInfo e (when (store/wrong? e) (.getMessage e))))
+              [again st] (run 1 d {:cut "name"})]
+          (say! (and wrong (str/includes? again "code1") (zero? (long (:kept @(:n st))))) "the check removes the wrong entry"
+                (str (if wrong (subs wrong 0 (min 160 (count wrong))) "no wrong entry found") "; then " (store/report st))))
         ;; one code object's text at two places of a module (their own texts the same): two entries, each function its own name
         (let [d (str work "/python-twice") st (ms/open "python" {:why true :dir d})
               [f3 f5] (binding [ms/*st* st] [(@#'em/pf (@#'py/stored-func "python_sample" 3 o)) (@#'em/pf (@#'py/stored-func "python_sample" 5 o))])]
@@ -431,7 +437,7 @@
     (when (want? "js")
       (let [core (str root "/test/core/kernel/js_sample_wind.core") d (str work "/surrogate/js") f (str d "/js_sample_wind.core")
             _ (.mkdirs (io/file d)) _ (spit f ((replaced "{:js :const :value \"closed\"}" "{:js :const :value \"\\ud800\"}") (slurp core)))
-            u (k/read-unit (slurp f)) dialect (ms/file-part "dialect" (str root "/test/js/dialect.edn"))
+            u (k/read-unit (slurp f)) dialect (@#'js/dialect-part root)
             pkg #(@#'js/package-of u (get-in u [:header :source :key] "") "js_sample_wind.js")
             run (fn [] (binding [ms/*st* (ms/open "js" {:why true :dir (str d "/s")}) js/*table* (jd/read-table (str root "/test/js/dialect.edn")) em/*u* (em/new-unit)]
                          [(@#'js/stored-package dialect "js_sample_wind.js" f (volatile! nil)) ms/*st*]))
@@ -457,7 +463,9 @@
 
 (defn -main [& [cmd root work & only]]
   (when-not (= cmd "check") (println "core.managed-units: check ROOT WORK [CROP ...]") (System/exit 2))
-  ;; MANAGED_UNITS_MUTANT: the samples' rows under a compiler's mutant (that the rows catch it: free-by-text and the numbers' crossings)
+  ;; MANAGED_UNITS_MUTANT: the samples' rows under a compiler's mutant, to see which rows catch it (free-by-text: none of the samples' rows,
+  ;; the numbers' crossings included, since no closure of the samples has free values on both sides of a count of digits; the row of the
+  ;; free values %9 %10 after %33 %34 does)
   (binding [em/*mutant* (not-empty (System/getenv "MANAGED_UNITS_MUTANT"))]
     (doseq [c (or (seq only) ["scheme" "ocaml" "python" "js" "haskell"])]
       (try (judge-crop root work c)
