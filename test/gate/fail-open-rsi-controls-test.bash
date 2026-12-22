@@ -1,8 +1,10 @@
 #!/bin/bash
-# rsi's controls can fail on what they did not run (fail-open-1222, main's rule: every step of the final proof must be able to fail):
+# rsi's controls and lists can fail on what they did not run (fail-open-1222, main's rule: every step of the final proof must be able to fail):
 # arbace.rust.check/run-judge's :run control whose subject is in the run's list (CORPUS/ids.txt) and was not built or not run is
 # :dead, a failure (it was left); one outside the list is left. The steps rust-check-essential (`bin/rsi check --essential`), the
-# rsi-check parts and --aot. A planted work directory, the real judge on stage 0, no program run.
+# rsi-check parts and --aot. Main's review (finding 1): bin/lib/rsi/check's rsi_only_whole holds the --only list (rsi-essential's
+# test/rust/essential.txt) to the run's lists, an empty plan refused, and run-judge fails a run of no row. A planted work directory,
+# the real judge on stage 0, no program run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -23,5 +25,18 @@ rj; grep -q 'control _control/run/std-vs-panics (.*): NOT RUN' "$t/j.out" && gre
 : > "$t/j/samples/ids.txt"
 rj; grep -q 'control _control/run/std-vs-panics (.*): left (not in the run)' "$t/j.out" \
   && ok "run-judge: a control subject outside the list is left" || no "run-judge: outside: $(grep -i control "$t/j.out" | head -3; tail -3 "$t/j.out")"
+# (main's review, finding 1) the run of no row above fails, and the --only list is held to the run's lists
+grep -q '^FAIL - no program judged' "$t/j.out" && ok "run-judge: a run of no row fails" || no "run-judge: 0 rows: $(tail -3 "$t/j.out")"
+eval "$(sed -n '/^rsi_only_whole() {/,/^}/p' "$here/bin/lib/rsi/check")"
+mkdir -p "$t/w/samples" "$t/w/synthetic"; echo test/rust/eval/std.rs > "$t/w/samples/ids.txt"; echo test/rust/synthetic/trap.rs > "$t/w/synthetic/ids.txt"
+printf '# a list\ntest/rust/eval/std.rs\ntest/rust/synthetic/trap.rs\n' > "$t/only"
+rsi_only_whole "$t/w" "$t/only" samples synthetic 2> "$t/e" && ok "rsi_only_whole: a list the run's lists hold passes" || no "rsi_only_whole: $(cat "$t/e")"
+echo test/rust/synthetic/gone.rs >> "$t/only"
+rsi_only_whole "$t/w" "$t/only" samples synthetic 2> "$t/e" && no "rsi_only_whole: a listed id no list holds passed" \
+  || { grep -q 'plans: test/rust/synthetic/gone.rs$' "$t/e" && ok "rsi_only_whole: a listed id no list holds fails by name" || no "rsi_only_whole: $(cat "$t/e")"; }
+: > "$t/w/samples/ids.txt"; : > "$t/w/synthetic/ids.txt"
+rsi_only_whole "$t/w" "$t/only" samples synthetic 2> "$t/e" && no "rsi_only_whole: an empty plan passed (awk's first file)" \
+  || { grep -q 'the run.s plan is empty' "$t/e" && ok "rsi_only_whole: an empty plan fails" || no "rsi_only_whole: empty: $(cat "$t/e")"; }
+grep -q '^rsi_only_whole "$work" "${only:-}" "${ids\[@\]}" || exit 1$' "$here/bin/lib/rsi/check" && ok "bin/lib/rsi/check holds --only before run-judge" || no "bin/lib/rsi/check: no rsi_only_whole"
 echo "fail-open-rsi-controls-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail
