@@ -2030,6 +2030,16 @@ per `:std`. cc's checker is the oracle where it succeeds (`bin/ci annotations`, 
 gaps (`_BitInt`, `typeof(type-name)`, `constexpr`'s values, a VLA's `= {}`) are the checker's to fill,
 the reference's acceptance their judge.
 
+gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
+(`arbace.c.dg`) and the annotations' (`arbace.repr.c.annot/port-dump`) pass the file's `-pedantic-errors`, with the lexical
+notes. ci's run path (`arbace.c.run/check-read`: `bin/ci check`, `run`, the link's judges) passes neither, so no pedwarn is an
+error there whatever the options say (item 405, 2026-12-22: a `const char *` passed to a `char *` parameter is the dg judge's
+error at gcc's line, `passing argument 1 discards qualifier from pointer target type`, and ci's run accepts it under
+`-pedantic-errors`; c.judge-test `discarded-qualifier-pedantic`). **What the run path's mode would need (open, not built):**
+check-read passing the file's `:pedantic` and the read's `:notes` and `:ext-lines`; a census of every record read with a
+`-pedantic*` option (the gcc.dg files at their dg-options), each new refusal gcc's; and the user's word on the wording, since
+the checker keeps its own (test/c/dg-wording.edn's `:qualifier-discard`: gcc names the qualifier and the function).
+
 ## 12. The memory model
 
 CS9 (a): one flat 64-bit virtual address space per program, the same in eval and AOT. This section
