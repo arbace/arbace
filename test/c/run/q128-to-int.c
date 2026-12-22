@@ -4,7 +4,9 @@
    converted to SImode first, its signedness kept), __fixtfdi or __fixunstfdi for 64 bits; the result's low bits are the
    target's. Those are soft-fp's _FP_TO_INT: truncation toward zero; out of the conversion's range, an infinity or a NaN gives
    the end of the range on the operand's sign (an unsigned conversion's: 0 for a negative operand) with FE_INVALID; else
-   FE_INEXACT when a fraction is dropped. Checks itself: a difference prints BAD and returns 1. */
+   FE_INEXACT when a fraction is dropped. Checks itself: a difference prints BAD and returns 1. gcc -O0 is the judge: gcc
+   15.2's run on x86-64 (main's host, 2026-12-22 21:53) gives status 0 at -O0; at -O2 the 14 out-of-range cases print BAD
+   "invalid 0, want invalid 1", their values agreeing: gcc folds the conversion and drops the flag. */
 #include <stdio.h>
 #include <fenv.h>
 static int bad;
