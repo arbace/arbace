@@ -4527,7 +4527,9 @@ anywhere else: a pointer in a local, a structure or a static stays what it is. N
 - The result is a vector, a map a named pointer parameter, in the text's order: `:fn` (the name), `:key` (`static-key`'s: the name,
   or `[TU NAME]` for a static function, TU the `:c.tu` of its unit.tu), `:i` (its place among all the parameters, from 0, those
   without a name counted: a call's operand), `:name`, `:t` (the C type); `:shape`, or `:cause [KIND DETAIL ...]`, never both;
-  `:borrow [KIND DETAIL ...]` beside a shape or absent; `:null`, `:write`, `:elems` (booleans); `:length {:param I :name N}`, with
+  `:borrow [KIND DETAIL ...]` beside a shape or absent, and with it `:obstacles`, the set of every kind it rests on, at any call, the
+  parameter's own or one's it is given from or passed to (`:borrow` names the first alone; `#{:two-names}` is what a Rust `Cell`
+  takes); `:null`, `:write`, `:elems` (booleans); `:length {:param I :name N}`, with
   `:inclusive true` for `<=`, or absent; `:least` with `:elems`; `:uses` and `:gives` for the counts; and `:calls`, a map a call:
   `:caller` (a key), `:op` (the core.call's `:id`; the argument is its operand `:i`), `:from` where the argument points.
 - `:from` is `{:null true}`, `{:unknown WHY}` (only under a cause), or `{:root :path :pos :n}`: element `:pos` (`{:c N}`, or `{:var
