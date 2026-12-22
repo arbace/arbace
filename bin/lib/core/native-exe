@@ -20,7 +20,13 @@ if [ "${1:-}" != --sample ]; then
   case ${1:-} in build|census|census-list) ;; *) echo "core-kernel native-exe: build UNIT OUT [--isa ISA] [--no-atomics] [--without NATIVE,...] [--mutant NAME] | census UNIT ID | census-list FILE" >&2; exit 2 ;; esac
   exe_tool "$@"; exit
 fi
-if [ "$(uname -s)/$(uname -m)" != Linux/x86_64 ]; then echo "core-kernel native-exe-sample: the executables are linux/amd64's; this host is not" >&2; exit 2; fi
+# an arm64 host runs arm64's programs alone, itself; x86-64's runs all, arm64's under a64i
+host=$(uname -s)/$(uname -m)
+case $host in
+  Linux/x86_64) ;;
+  Linux/aarch64) ARBACE_EXE_ARM64=${ARBACE_EXE_ARM64:-env} ;;
+  *) echo "core-kernel native-exe-sample: the executables are linux/amd64's and linux/arm64's; this host is $host" >&2; exit 2 ;;
+esac
 
 w=$root/.tmp/core-kernel/native-exe d=$root/test/core n=0 bad=0
 rm -rf "${w:?}"; mkdir -p "$w"
@@ -30,6 +36,7 @@ exe_run() { local e=$1 o=$2; shift 2; ( ulimit -c 0; timeout 60 "$e" "$@" > "$o"
 # part GOT WANT: the first line of WANT that GOT lacks or changes, by its tag
 part() { diff "$1" "$2" | sed -n 's/^> \([^ ]*\).*/\1/p' | head -1; }
 
+if [ "$host" = Linux/x86_64 ]; then
 # the programs: UNIT OUTPUT-FILE STATUS FLAG...
 while read -r u o want fl; do
   b=$w/$(basename "${u%.nodes}"); case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
@@ -119,6 +126,8 @@ thr tls-shared - threads
 ROWS
 exe_tool build "$d/exe/ops.core" "$w/arena-once" --mutant arena-once > "$w/arena-once.log"; lim 1048576 "$w/arena-once"; st=$?
 if [ "$st" = 127 ]; then row ok "mutant arena-once: caught in 1 GiB of address space"; else row bad "mutant arena-once: status $st in 1 GiB of address space"; fi
+fi
+
 # arm64's (§29.5): the same programs, built here and run on a64i (its own machine, no arm64 host), against the same outputs but
 # one part, floats, whose NaNs are arm64's own. ARBACE_EXE_ARM64: another way to run them (on an arm64 host: env; qemu-aarch64),
 # which runs sig and thr too: under a64i no timer interrupts a read, and it has no fork with a memory of its own
@@ -135,6 +144,12 @@ while read -r u o want arg fl; do
   [ -n "${ARBACE_EXE_ARM64:-}" ] || sed -i 's/^cpu 1 clock/cpu 0 clock/' "$b.want" # a64i has no getcpu
   if [ "$st" = "$want" ] && cmp -s "$b.out" "$b.want"; then row ok "arm64 $u: status $st, output as recorded"
   else row bad "arm64 $u: status $st (want $want), the first part that differs: $(part "$b.out" "$b.want")"; fi
+  [ "$u" = exe/ops ] || continue
+  for f in d:136 w:136 n:139 r:139 s:139 t:132; do
+    # shellcheck disable=SC2086
+    ( ulimit -c 0; timeout 60 $a64 "$b" "${f%:*}" < /dev/null > /dev/null 2>&1 ) 2> /dev/null; st=$?
+    if [ "$st" = "${f#*:}" ]; then row ok "arm64 ops ${f%:*}: $st"; else row bad "arm64 ops ${f%:*}: $st, not ${f#*:}"; fi
+  done
 done << 'ROWS'
 exe/ops exe/ops.out 41 -
 exe/calls.nodes exe/calls.out 21 -
