@@ -600,7 +600,31 @@
 
 (go/var ^{:tag int :doc "RoundMode is the rounding direction of the software formats: 0 to nearest (ties to even), 1 downward, 2 upward,\n3 toward zero.\n"} RoundMode)
 
-(go/func fpack "fpack is (-1)^neg * m * 2^e rounded to the binary format of p significant bits, exponent bias emax and ebits exponent\nbits (by RoundMode): its bits, the sign at bit ebits+p-1.\n" ^{:tag (* big/Int)} [^bool neg ^{:tag (* big/Int)} m ^int e ^int p ^int emax ^int ebits]
+(go/func fpack "fpack is (-1)^neg * m * 2^e rounded to the binary format of p significant bits, exponent bias emax and ebits exponent\nbits (by RoundMode): its bits, the sign at bit ebits+p-1. Tininess is detected before rounding (soft-fp's binary128).\n" ^{:tag (* big/Int)} [^bool neg ^{:tag (* big/Int)} m ^int e ^int p ^int emax ^int ebits]
+  (fpackt neg m e p emax ebits false))
+
+(go/func roundsUp "roundsUp reports whether m * 2^e, rounded by RoundMode to p significant bits with no exponent bound, carries to the\nnext power of two (its bit length grows).\n" ^bool [^bool neg ^{:tag (* big/Int)} m ^int p]
+  (let [s (- (.BitLen m) p)]
+    (when (<= s 0)
+      (return false))
+    (let [mm (.Rsh (new big/Int) m (conv uint s))
+          rem (.Sub (new big/Int) m (.Lsh (new big/Int) mm (conv uint s)))
+          up false]
+      (when (== (.Sign rem) 0)
+        (return false))
+      (switch RoundMode
+        (case [0]
+          (let [c (.Cmp rem (.Lsh (new big/Int) (big/NewInt 1) (conv uint (- s 1))))]
+            (set! up (or (> c 0) (and (== c 0) (== (.Bit mm 0) 1))))))
+        (case [1]
+          (set! up neg))
+        (case [2]
+          (set! up (not neg))))
+      (when up
+        (.Add mm mm (big/NewInt 1)))
+      (> (.BitLen mm) p))))
+
+(go/func fpackt "fpackt is fpack, tininess detected after rounding when after: a result below the smallest normal before rounding that\nrounds (with the exponent unbounded) to the smallest normal is not tiny, FE_INEXACT alone, as the x87 detects it (gcc 15.2's\nbytes on x86-64, data/x87a, cr12-x87-1222; Intel's SDM vol. 1, §4.9.1.5).\n" ^{:tag (* big/Int)} [^bool neg ^{:tag (* big/Int)} m ^int e ^int p ^int emax ^int ebits ^bool after]
   (let [r (new big/Int)
         one (big/NewInt 1)]
     (when (== (.Sign m) 0)
@@ -620,8 +644,8 @@
             (let [rem (.Sub (new big/Int) m (.Lsh (new big/Int) mm (conv uint s)))]
               (when (!= (.Sign rem) 0)
                 (set! FFlags bit-or 32)
-                (when (< ee (- 1 emax))
-                  ;; tiny (below the smallest normal before rounding) and inexact
+                (when (and (< ee (- 1 emax)) (not (and after (== ee (- emax)) (roundsUp neg m p))))
+                  ;; tiny (below the smallest normal before rounding; after, unless it rounds to it) and inexact
                   (set! FFlags bit-or 16))
                 (let [c (.Cmp rem (.Lsh (new big/Int) one (conv uint (- s 1))))
                       up false]
@@ -721,7 +745,7 @@
 
 (go/func qpk "qpk is fpack to t's format.\n" ^Wide [^WType t ^bool neg ^{:tag (* big/Int)} m ^int e]
   (let [(values p emax ebits) (qfmt t)]
-    (qOfFmt t (fpack neg m e p emax ebits))))
+    (qOfFmt t (fpackt neg m e p emax ebits (x87 t)))))
 
 (go/func qsnan "qsnan reports whether w is a signaling NaN of t's format, or an x87 encoding the 387 does not support (xunsup):\nan operand that raises FE_INVALID wherever a signaling NaN does (item 454).\n" ^bool [^WType t ^Wide w]
   (when (x87 t)
@@ -987,7 +1011,7 @@
         (when neg
           (set! r bit-or (<< (conv uint64 1) (conv uint (+ ebits p -1)))))
         (return r)))
-    (.Uint64 (fpack neg m e p emax ebits))))
+    (.Uint64 (fpackt neg m e p emax ebits (x87 t)))))
 
 (go/func qOfBits "qOfBits is the value of the bits b of the format of p bits, bias emax, ebits exponent bits, as binary128 (exact).\n" ^Wide [^WType t ^uint64 b ^int p ^int emax ^int ebits]
   (let [(values neg cls m e) (funpack (.SetUint64 (new big/Int) b) p emax ebits)]

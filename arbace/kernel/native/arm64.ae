@@ -1243,13 +1243,17 @@
 (defn- gen-x87-int
   "crt's Uint64 of an x87 value (qtrunc: truncated toward zero, then its low 64 bits): the significand shifted by the exponent
   of its last bit, e = max(ex, 1) - 16446, nothing left for e outside (-64, 64); an infinity or a NaN 0; negated for a negative
-  value. No flag: exact."
+  value; an unsupported encoding (the exponent not 0, the integer bit clear: a NaN to crt's qun since item 454) 0. No flag:
+  exact."
   [t w]
-  (let [v (wreg! w t) [lo hi] (:w v) d (alloc!) zero (label!) right (label!) sgn (label!) done (label!)]
+  (let [v (wreg! w t) [lo hi] (:w v) d (alloc!) zero (label!) right (label!) sgn (label!) done (label!) ok0 (label!)]
     (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
     (ins! (list 'movz (X 17) (imm 0x7fff)))
     (ins! (list 'cmp (X 16) (X 17)))
     (bcond! "eq" zero)
+    (cbz! 16 ok0)
+    (br! zero (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))
+    (deflabel! ok0)
     (ins! (list 'movz (X 17) (imm 16446)))
     (ins! (list 'sub (X 16) (X 16) (X 17)))
     (ins! (list 'cmn (X 16) (imm 63)))
@@ -1278,19 +1282,26 @@
   The magnitude M is the significand shifted right by -e (e = ex - 16446, the exponent of its last bit: below -63 M is 0;
   above 0 M is 2^64 or more); a negative value is -M when M <= 2^(w-1), a positive one M when M < 2^(w-1) (u64: any M below
   2^64), anything else (a NaN, an infinity, out of range) the integer indefinite value -2^(w-1); to u64 a positive value of
-  2^64 or more, and +infinity, 0 (2^63 subtracted, still out of range, its top bit flipped back). No flag: crt's Fist and
-  FistU64 raise none."
+  2^64 or more, and +infinity, 0 (2^63 subtracted, still out of range, its top bit flipped back). An unsupported encoding
+  (the exponent not 0 nor all ones, the integer bit clear: an unnormal, a pseudo-zero; item 465, crt's qun since item 454)
+  the indefinite value, as a NaN (u64 too: gcc's compare unordered, fistp of it); a pseudo-infinity's and a pseudo-NaN's
+  exponent of all ones takes the NaN's path already. Its control --ldfix-unsup-value converts one as a value. No flag: crt's
+  Fist and FistU64 raise none."
   [t tw w]
   (let [bits (case t ("i64" "u32") 64 ("i32" "u16") 32 ("i16" "i8" "u8") 16 ("u64" "p") 0
                  (refuse "native" nil "a long double's conversion to " t))
         u64 (zero? bits)
         v (wreg! w tw) [lo hi] (:w v) d (alloc!)
-        special (label!) over (label!) zero (label!) neg (label!) ind (label!) done (label!)
+        special (label!) over (label!) zero (label!) neg (label!) ind (label!) done (label!) ok0 (label!)
         lim! (fn [] (mov-imm! 17 (bit-shift-left 1 (dec (if u64 64 bits)))))]
     (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
     (ins! (list 'movz (X 17) (imm 0x7fff)))
     (ins! (list 'cmp (X 16) (X 17)))
     (bcond! "eq" special)
+    (when-not (:ldfix-unsup-value *abi-mutants*)
+      (cbz! 16 ok0)
+      (br! ind (fn [off] (list 'tbz (X lo) (imm 63) (imm off))))
+      (deflabel! ok0))
     (ins! (list 'movz (X 17) (imm 16446)))
     (ins! (list 'sub (X 16) (X 16) (X 17)))
     (ins! (list 'cmn (X 16) (imm 63)))
