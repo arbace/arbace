@@ -1,0 +1,319 @@
+(ns arbace.kernel.managedc.ocaml
+  "The managed dialect's compiler for OCaml (doc/core/SPEC.md §32.12): a :direct target over oi's machine (go/arbace/oi). A closure is
+  a native closure of oi over a Go function, a cell a Go variable, a try oi's RunTry; a tail call leaves its callee and its
+  arguments to oi's trampoline (Thread.TailTo); an operation on OCaml's representation is a Go expression over oi's values, or oi's own primitive by its
+  name (Program.PrimOp), as go/arbace/coreocaml takes it; a call's, a primitive's and a raise's debugging event enters oi's slots
+  where the evaluator enters them (§23.7), so a backtrace is oi's; the effects' primitives are oi's fibers.
+
+    emit ROOT SRC PATH-PREFIX LIST       each unit of LIST (NAME TAB CORE a line) as the package PREFIX/NAME (arbace/X/NAME) under SRC/go/,
+                                         its key and what it needs in SRC/NAME.unit (NAME, KEY, the units it names)
+    program ROOT SRC LIBS PATH ORDER UNITS PROG
+                                         a program's main, PATH/prog: the units PROG (comma-separated, packages under PATH) and what they need
+                                         of the library's (packages under LIBS, ORDER its units in link order, UNITS the .unit files' directory)
+    census ROOT LIST                     each unit of LIST: ok, or why it is refused; nothing written"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.kernel.managedc :as mc]
+            [arbace.kernel.managedc.emit :as em :refer [memo! refuse tagged mutant?]]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private value 'oi/Value)
+(def ^:private th (tagged 'th '(* oi/Thread)))
+(defn- values-of [es] (list* 'lit (list 'slice value) es))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; events (§23.7, OC217 (a)): the slot an operation enters, as go/arbace/coreocaml takes it from the unit
+
+(def ^:private prim-ops "The operations that are one of Lambda's primitives: an event of theirs is a primitive's."
+  '#{obj.new obj.field obj.get obj.set obj.tag obj.is obj.eq num.int num.cmp num.float num.conv obj.array-get obj.array-set obj.array-len lazy.thunk})
+
+(defn- info-of "Operation O's event: its own, or that of the box its result goes in (the box is the value itself here)." [o]
+  (or (:info o) (let [u (:user o)] (when (and (= 'obj.box (:op u)) (contains? (:attrs (k/op-opts (:raw u))) :box)) (:info u)))))
+
+(defn- slot-of "The package's slot of operation O's event, or nil." [{:keys [id op user] :as o}]
+  (when-let [[_ def file l1 c1 eoff l2 c2 :as info] (info-of o)]
+    (when (>= (count info) 8)
+      (memo! [:slot id] "s" '(* oi/BtSlot) (list 'oi/NewEventSlot def file l1 c1 eoff l2 c2 (= 'dc.abort (:op user)) (contains? prim-ops op))))))
+
+(defn- unknown-slot "The slot of a call no event names, in a unit compiled with events." [o]
+  (when (:debug o) (memo! [:slot :unknown] "s" '(* oi/BtSlot) '(oi/BtUnknown false))))
+
+(defn- prim-slot "The slot entered around O, a primitive: none when the event stands for the raise of its value." [o]
+  (when-not (and (= 'dc.abort (:op (:user o))) (not (contains? prim-ops (:op o)))) (slot-of o)))
+
+(defn- lets? "Whether a region is a let's in value position (its first statement binds): oi enters no event around it." [r]
+  (let [o (first (drop-while #(not (or (and (= 'scf.scope (:op %)) (empty? (:regs %))) (contains? '#{place.cell core.nop place.cell-set scf.yield scf.break dc.abort} (:op %)))) (:ops r)))]
+    (contains? '#{scf.scope place.cell} (:op o))))
+
+(defn- inner-event? "Whether the operation a region yields has its own event." [r]
+  (let [[l t] (take-last 2 (:ops r))] (boolean (and t (= (:args t) (:res l)) (:info l)))))
+
+(defn- slot "The event of O as the walk asks for it (managedc's :slot)." [{:keys [op args attrs] :as o} kind]
+  (case kind
+    :call (when-not (= :prim (:via attrs))
+            (if (info-of o) [(slot-of o) (>= (count args) 5)] (when-let [s (unknown-slot o)] [s false])))
+    :region (when-not (or (= 'dc.abort (:op (:user o)))
+                          (and (= 'scf.scope op) (or (empty? (:regs o)) (lets? (first (:regs o))) (inner-event? (first (:regs o))))))
+              [(slot-of o) true])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the operations of OCaml's representation
+
+(defn- leaf "oi's primitive NM over the expressions ES, SLOT entered around it." ([nm es] (leaf nm es nil))
+  ([nm es slot]
+   (let [p (memo! [:prim nm (count es)] "p" 'oi/Op (list '.PrimOp 'prog 'unitName nm (count es)))]
+     (if slot (list 'co/PrimAt 'th slot p (values-of es)) (list p 'th (values-of es))))))
+
+(defn- const [at]
+  (if (contains? at :datum)
+    ;; a block of its own, as each of a unit's constants is
+    (memo! [:datum (when-not (mutant? "one-const") (:id (meta at))) (:datum at)] "k" value (list 'co/Datum (k/pr-data (:datum at))))
+    (memo! [:int (:value at)] "k" value (list 'oi/BoxInt (or (:value at) (refuse "a core.const of no :value or :datum"))))))
+
+(defn- unwrapped "E without the call of HEAD around it, or nil." [head e] (when (and (seq? e) (= head (first e))) (last e)))
+(defn- as-int [e] (or (unwrapped 'oi/BoxInt e) (list 'oi/AsInt e)))
+(defn- as-float [e] (list 'oi/AsFloat e))
+(defn- box-float [e] (list '.BoxFloat 'th e))
+
+(defn- int-op [op a b]
+  (let [x (as-int a) wrap (fn [e] (list 'oi/BoxInt (list 'oi/Int e)))]
+    (case op
+      :add (wrap (list '+ x (as-int b))) :sub (wrap (list '- x (as-int b))) :mul (wrap (list '* x (as-int b)))
+      :and (list 'oi/BoxInt (list 'bit-and x (as-int b))) :or (list 'oi/BoxInt (list 'bit-or x (as-int b))) :xor (list 'oi/BoxInt (list 'bit-xor x (as-int b)))
+      :shl (list 'co/Lsl x (as-int b)) :ushr (list 'co/Lsr x (as-int b)) :shr (list 'co/Asr x (as-int b)) :neg (wrap (list '- x))
+      nil)))
+
+(defn- float-op [op a b]
+  (let [x (as-float a)]
+    (case op
+      :add (list '+ x (as-float b)) :sub (list '- x (as-float b)) :div (list '/ x (as-float b))
+      ;; the product converted: Go may fuse it with an addition else
+      :mul (list 'conv 'float64 (list '* x (as-float b)))
+      :neg (list '- x)
+      nil)))
+
+(def ^:private box-names '{:int32 "Int32" :int64 "Int64" :nativeint "Nativeint"})
+(def ^:private box-ops {:add "add" :sub "sub" :mul "mul" :and "and" :or "or" :xor "xor" :shl "lsl" :ushr "lsr" :shr "asr" :neg "neg"})
+(def ^:private cmp-names {:lt "<" :le "<=" :gt ">" :ge ">=" :eq "==" :ne "!="})
+
+(defn- box-of "The module of the boxed integer operation O works on: its first operand's box." [o]
+  (or (box-names (:unbox (first (:operand-attrs o)))) (refuse "no rule for " (:nm o) " on an operand of no known box")))
+
+(defn- index-raise! "An index's :raise is Invalid_argument's, as the helpers raise it." [o]
+  (when-not (or (:unsafe (:attrs o)) (= ["ocaml" "Invalid_argument" "index out of bounds"] (:raise (:attrs o))))
+    (refuse "no rule for " (:nm o) " of the :raise " (k/pr-data (:raise (:attrs o)))))
+  (boolean (:unsafe (:attrs o))))
+
+(defn- own
+  "Operation O of OCaml's own representation over ES: [FORM CLASS], or nil."
+  [{:keys [op attrs] :as o} es]
+  (let [[a b c] es at attrs call (fn [e] [e :call]) i63? (= 'i63 (:ty at)) sl (prim-slot o) sl-or-nil (or sl 'nil)]
+    (case op
+      ;; a box on oi's machine is the value itself (CR11-8)
+      obj.box [a :pure]
+      num.int (cond (and i63? (:imm at)) [(list 'oi/BoxInt (list 'oi/Int (list '+ (as-int a) (:imm at)))) :pure]
+                    (contains? #{:div :rem} (:op at))
+                    (do (when-not (= ["ocaml" "Division_by_zero"] (:raise at)) (refuse "no rule for " (:nm o) " of the :raise " (k/pr-data (:raise at))))
+                        ;; oi's own raise it on a divisor 0
+                        (call (if i63? (list 'co/Div 'th sl-or-nil (as-int a) (as-int b) (= :rem (:op at)))
+                                (leaf (str (box-of o) "." ({:div "div" :rem "mod"} (:op at))) es sl))))
+                    i63? [(or (int-op (:op at) a b) (refuse "no rule for " (:nm o) " :op " (:op at))) :pure]
+                    :else [(leaf (str (box-of o) "." (or (box-ops (:op at)) (refuse "no rule for " (:nm o) " :op " (:op at)))) es) :pure])
+      num.cmp (let [s (or (cmp-names (:op at)) (refuse "no rule for " (:nm o) " :op " (:op at)))]
+                (cond i63? [(list 'oi/Bool (list (symbol s) (as-int a) (as-int b))) :pure]
+                      (= 'f64 (:ty at)) [(list 'oi/Bool (list (symbol s) (as-float a) (as-float b))) :pure]
+                      :else [(leaf (str (box-of o) "." s) es) :pure]))
+      num.float [(if (= :abs (:op at)) (leaf "abs." es)
+                   (box-float (or (float-op (:op at) a b) (refuse "no rule for " (:nm o) " :op " (:op at))))) :pure]
+      num.conv (if (and (= 'i63 (:from at)) (= 'f64 (:ty at))) [(box-float (list 'conv 'float64 (as-int a))) :pure] (refuse "no rule for " (:nm o) " but of i63 to f64"))
+      obj.new [(leaf (str (if (contains? at :mutable) "makemutable " "makeblock ") (:tag at)) es) :alloc]
+      obj.field [(list 'oi/Field a (:field at)) :read]
+      obj.get (cond (:float at) (call (leaf (str "floatfield " (:field at)) es))
+                    (:computed at) [(list 'oi/Field a (as-int b)) :read]
+                    :else [(list 'oi/Field a (:field at)) :read])
+      obj.set (call (cond (:float at) (leaf (str "setfloatfield " (:field at)) es)
+                          (:computed at) (list 'oi/SetField a (as-int b) c)
+                          :else (list 'oi/SetField a (:field at) b)))
+      obj.tag [(list 'oi/BoxInt (list 'oi/Tag a)) :read]
+      obj.is (if (:immediate at) [(list 'co/IsInt a) :pure] (refuse "no rule for " (:nm o) " but :immediate"))
+      obj.eq [(list 'oi/Bool (if (:not at) (list 'not (list 'oi/PhysEqual a b)) (list 'oi/PhysEqual a b))) :pure]
+      obj.array-len [(list 'oi/BoxInt (list 'oi/ArrayLength a)) :pure]
+      obj.array-get (let [unsafe (index-raise! o)] (call (list 'co/ArrayGet 'th sl-or-nil a (as-int b) unsafe)))
+      obj.array-set (let [unsafe (index-raise! o)] (call (list 'co/ArraySet 'th sl-or-nil a (as-int b) c unsafe)))
+      obj.send (call (list* 'co/Send 'th (= :self (:kind at)) (boolean (:tail o)) es))
+      unit.global-get [(list (memo! [:global (:name at)] "g" 'oi/Node (list '.GlobalGet 'prog (list 'oi/GlobalName (:name at)))) 'nil) :read]
+      unit.global-set (call (list 'co/SetGlobal 'prog (:name at) a))
+      nil)))
+
+(def ^:private effects "The effects' primitives applied as closures of oi, their handler's resume a tail call (§23.9)." #{"runstack" "resume" "reperform"})
+
+(defn- go-type [n] (list 'func (into ['(* oi/Thread)] (repeat n value)) [value]))
+(defn- at-slot "The call HEAD, a method of the thread, of ARGS; with SLOT the function NAME of go/arbace/coreocaml." [slot nm args]
+  (if slot (list* (symbol "co" (str nm "At")) 'th slot args) (list* (symbol (str "." nm)) 'th args)))
+
+(def ^:private attrs
+  "The attributes an operation of OCaml's lowering takes here (§32.8). Those that change nothing on oi's machine are in it too: names,
+  the layouts and kinds oi's values carry themselves (:shape, :kind, :params, :ret, :vk, :unbox), a store's barrier (:value, :init),
+  wrapping integers. A set beside a name is what it may be here. The evaluator's loader reads the same names (attrs-text, MC-14)."
+  '{core.call-indirect {:apply #{:curried} :via #{:prim}} core.const #{:value :datum :char} core.fn-ref #{:prim} core.nop #{:discard} core.return #{} scf.yield #{}
+    dc.abort {:raise #{:raise :reraise :raise_notrace} :tag #{"ocaml"}} dc.prompt {:tag #{"ocaml"} :name :any}
+    lazy.force {:non-thunk #{:identity} :reentry #{:raise} :tag-var :any}
+    lazy.thunk {:prim #{"makelazyblock"}} num.cmp #{:op :ty} num.conv #{:from :ty} num.float #{:op :ty}
+    num.int {:op :any :ty :any :imm :any :raise :any :overflow #{"wrap"}}
+    obj.array-get {:kind :any :raise :any :unsafe #{true}} obj.array-set {:kind :any :raise :any :unsafe #{true}} obj.array-len #{:kind} obj.box #{:box :unbox}
+    obj.closure {:apply #{:curried} :clauses :any :params :any :ret :any} obj.eq {:not #{true} :ocaml #{true}} obj.field #{:field}
+    obj.get {:computed #{true} :field :any :float #{true} :imm #{true}} obj.is {:immediate #{true}} obj.new #{:tag :mutable :shape} obj.send #{:kind}
+    obj.set {:computed #{true} :field :any :float #{true} :init :any :value :any} obj.tag {:ocaml #{true}}
+    place.cell #{:letrec :mutlet :name :rec :unassigned :vk} place.cell-get #{:var} place.cell-set #{:init}
+    scf.and {:truth #{:ocaml}} scf.or {:truth #{:ocaml}} scf.if {:truth #{:ocaml}} scf.block #{:label :vars} scf.break #{:label} scf.loop {:for #{:to :downto} :while #{true} :name :any}
+    scf.scope #{:let :name :vk :ifused} scf.switch {:on #{:ocaml :string} :cases :any :consts :any :blocks :any :default #{true} :numconsts :any :numblocks :any}
+    unit.global-get #{:name :local} unit.global-set #{:name :local} unit.ocaml #{:meta :module :required :size}})
+
+(def attrs-file "go/arbace/coreocaml/attrs.ae")
+
+(defn- attrs-text "The attributes' names as the evaluator's loader reads them (go/arbace/coreocaml's read.ae); it judges their values itself." ^String []
+  (str ";; coreocaml: the attributes each operation takes (doc/core/SPEC.md §32.8, MC-14), generated from arbace/kernel/managedc/ocaml.ae by\n"
+       ";; `bin/core-kernel managed-compile ocaml gen`; do not edit.\n"
+       "(in-ns 'go.arbace.coreocaml) (go/file \"attrs.go\")\n\n"
+       "(go/var \"opAttrs is the attributes each operation takes; the loader refuses another.\\n\" [opAttrs (lit (map string (slice string))"
+       (apply str (for [[op as] (sort-by (comp str key) attrs)]
+                    (str "\n  [" (pr-str (str op)) " (lit (slice string)" (apply str (map #(str " " (pr-str (name %))) (sort (if (map? as) (keys as) as)))) ")]")))
+       ")])\n"))
+
+(def target
+  {:name "ocaml"
+   :attrs attrs
+   :strategy :direct
+   :rt '{undef oi/Unit}
+   :value value :env value
+   :ret (fn [e] [(list 'return e)])
+   :truth (fn [kind e] (when-not (contains? #{:ocaml nil} kind) (refuse "no rule for the truth " (pr-str kind)))
+            (or (unwrapped 'oi/Bool e) (list 'oi/Truth e)))
+   :const const
+   :fn-ref (fn [at] (let [[_ nm] (:prim at)]
+                      (when-not (effects nm) (refuse "no rule for the primitive " (k/pr-data (:prim at)) " as a value"))
+                      [(memo! [:effect nm] "g" value (list 'oi/EffectFn nm)) :pure]))
+   :lazy-ref? (constantly true)
+   :prim (fn [{[_ nm] :prim} es _ & [o]] (when-not (effects nm) (leaf nm es (when o (slot-of o)))))
+   :clause (fn [b _ body] (em/decl! (list* 'go/func b [th] :results [value] body)))
+   :call (fn [f as & [slot]] (if slot (list 'co/CallAt 'th slot f (values-of as)) (list '.CallN 'th f (values-of as))))
+   :tail-call (fn [f as] (if (mutant? "plain-tail") (list '.CallN 'th f (values-of as)) (list '.TailTo 'th f (values-of as))))
+   :known 4 :go-type go-type
+   :go-fn (fn [ps body] (list* 'fn (into [th] (map #(tagged % value) ps)) :results [value] body))
+   :go-box (fn [n f] (list (symbol "co" (str "Fn" n)) f))
+   :call-known (fn [f as slot] (at-slot slot (str "Call" (count as)) (cons f as)))
+   ;; a thunk is a function of () in oi
+   :go-closure (fn [n body] (list 'oi/NativeFn (max 1 (long n)) (list* 'fn [th (tagged 'args (list 'slice value))] :results [value] body)))
+   :slot (fn [o kind] (when-not (mutant? "no-slot") (slot o kind)))
+   :enter (fn [s] (list '.BtPush 'th s)) :leave '(.BtPop th)
+   :own own :void 'oi/Unit
+   :poll '(.Tick th)
+   :counter as-int :counted (fn [i] (list 'oi/BoxInt i))
+   :switch (fn [at v sides]
+             (let [no-case ['(panic "scf.switch: no case")]
+                   cases (fn [e ks ss other] (list* 'switch e (concat (map (fn [k s] (list* 'case k s)) ks ss) [(list* 'default other)])))
+                   nc (count (:consts at)) nb (count (:blocks at)) ns (count (:cases at))
+                   other (fn [n] (if (:default at) (nth sides n) no-case))]
+               (case (:on at)
+                 :string (cases (list 'oi/GoString v) (map vec (:cases at)) (take ns sides) (other ns))
+                 :ocaml (list 'if ['(values i ok) (list 'assert 'int v)] 'ok
+                              (cases 'i (map vector (:consts at)) (take nc sides) (other (+ nc nb)))
+                              (cases (list 'oi/Tag v) (map vector (:blocks at)) (take nb (drop nc sides)) (other (+ nc nb))))
+                 (refuse "no rule for scf.switch :on " (pr-str (:on at))))))
+   :try (fn [body v x]
+          [[[:bind v nil value] [:bind x nil '(* oi/Exn)] (list 'set! (list 'values v x) (list 'oi/RunTry (list* 'fn [(tagged '_ '(* oi/Frame))] :results [value] body) '(addr (lit oi/Frame :Th th))))]
+           (list '!= x 'nil) (list '.-V x)])
+   :raise (fn [at e d]
+            (when-not (= "ocaml" (:tag at)) (refuse "no rule for an abort to the prompt " (pr-str (:tag at))))
+            (when-not (contains? #{:raise :reraise :raise_notrace} (:raise at)) (refuse "no rule for dc.abort :raise " (pr-str (:raise at))))
+            [(list 'co/RaiseAt e (or (slot-of (assoc d :user {:op 'dc.abort})) 'nil) (= :reraise (:raise at)) (= :raise_notrace (:raise at)))
+             '(panic "raised")])
+   :thunk (fn [_ f] (leaf "makelazyblock" [f]))
+   :force (fn [at e o]
+            (when-not (= :identity (:non-thunk at)) (refuse "no rule for lazy.force of the attributes " (k/pr-data at)))
+            (list 'co/Force 'prog 'th (or (when-not (:tail o) (unknown-slot o)) 'nil) e (= :raise (:reentry at)) (boolean (:tail o))))})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a unit as a package, a program as its main
+
+(defn- global-of "A global's name without its marks, as oi's linker reads it." [nm] (str/replace (str nm) #"(/.*|!)$" ""))
+
+(def ^:private predefs "oi's predefined exceptions: globals no unit sets."
+  #{"Out_of_memory" "Sys_error" "Failure" "Invalid_argument" "End_of_file" "Division_by_zero" "Not_found" "Match_failure" "Stack_overflow"
+    "Sys_blocked_io" "Assert_failure" "Undefined_recursive_module"})
+
+(defn- needs "The units operation O's code names: its globals, and the one a lazy value is forced by." [o]
+  (let [ops (map second (k/all-ops [o])) at #(:attrs (k/op-opts %))
+        gets (map #(global-of (:name (at %))) (filter #(= 'unit.global-get (k/op-name %)) ops))]
+    (vec (sort (remove predefs (into (set gets) (when (some #(= 'lazy.force (k/op-name %)) ops) ["CamlinternalLazy"])))))))
+
+(defn- unit-of [core]
+  (let [os (filter #(= 'unit.ocaml (k/op-name %)) (filter seq? (:forms (k/read-unit (slurp core)))))]
+    (when (not= 1 (count os)) (refuse core " holds " (count os) " unit.ocaml"))
+    (first os)))
+
+(defn- unit-decls "Unit operation O's package's declarations, NM its global." [defs o nm refs]
+  (let [{:keys [decls inits tops attrs]} (mc/compile-op target defs o)]
+    (concat [(list 'go/var (tagged 'prog '(* oi/Program))) (list 'go/const 'unitName nm)]
+            decls
+            [(list 'go/func 'init []
+                   (list 'co/Register (list 'addr (list 'lit 'oi/CompUnit :Module (:module attrs) :Name nm :Size (:size attrs)
+                                                        :Required (list* 'lit '(slice string) (:required attrs)) :Refs (list* 'lit '(slice string) refs)))
+                         'run))
+             (list* 'go/func 'run "run is the unit's initialisation in program p on thread th.\n" [(tagged 'p '(* oi/Program)) th] :results [value]
+                    '(set! prog p) (concat inits (map #(list 'set! '_ (list % 'th)) tops) ['(return oi/Unit)]))])))
+
+(defn- lines [f] (map #(str/split % #"\t") (remove str/blank? (str/split-lines (slurp f)))))
+(def ^:private imports '[^:alias [co "arbace/coreocaml"] [oi "arbace/oi"]])
+
+(defn- emit-unit [defs dig src prefix nm core]
+  (let [o (unit-of core) refs (vec (remove #{nm} (needs o))) key (mc/unit-key target dig o)]
+    (em/write-package! src (str prefix "/" nm) (str/lower-case nm) imports (str "generated by arbace.kernel.managedc from unit " key "; do not edit")
+                       (unit-decls defs o nm refs))
+    (spit (str src "/" nm ".unit") (str nm "\t" key "\t" (str/join " " (distinct (into (vec (:required (:attrs (k/op-opts o)))) refs))) "\n"))))
+
+(defn- program [src libs path order units prog]
+  (let [order (vec (remove str/blank? (str/split-lines (slurp order))))
+        info (fn [u] (let [f (java.io.File. (str units "/" u ".unit"))]
+                       (when-not (.exists f) (refuse "the program needs " u ", which is no compiled unit"))
+                       (remove str/blank? (str/split (or (nth (first (lines f)) 2 nil) "") #" "))))
+        need (loop [seen #{} todo (vec prog)]
+               (if (empty? todo) seen (let [u (peek todo) todo (pop todo)] (if (seen u) (recur seen todo) (recur (conj seen u) (into todo (info u)))))))
+        lib (filter (reduce disj need prog) order)
+        strs (fn [xs] (list* 'lit '(slice string) xs))]
+    (when-let [m (seq (remove (into (set prog) order) need))] (refuse "the program needs " (str/join ", " (sort m)) ", no unit of the library"))
+    (em/write-package! src (str path "/prog") "main"
+                       (into '[^:alias [co "arbace/coreocaml"]] (concat (map (fn [u] ['_ (str libs "/" u)]) lib) (map (fn [u] ['_ (str path "/" u)]) prog)))
+                       "generated by arbace.kernel.managedc.ocaml; do not edit"
+                       [(list 'go/func 'main [] (list 'co/Main (strs lib) (strs prog)))])
+    (println (str "managedc: " (count prog) " units over " (count lib) " of the library's"))))
+
+(defn -main [& [cmd root & args]]
+  (let [rc (binding [em/*mutant* (not-empty (System/getenv "MANAGEDC_MUTANT"))]
+             (try
+               (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
+               (case cmd
+                 "emit" (let [[src prefix lst] args defs (ctl/defs root) dig (mc/digest root ["arbace/kernel/managedc/ocaml.ae"]) rows (lines lst)]
+                          (doseq [[nm core] rows] (emit-unit defs dig src prefix nm core))
+                          (println "managedc:" (count rows) "units emitted")
+                          0)
+                 "program" (let [[src libs path order units prog] args] (program src libs path order units (str/split prog #",")) 0)
+                 "census" (let [defs (ctl/defs root)
+                                bad (reduce (fn [n [nm core]]
+                                              (let [why (try (unit-decls defs (unit-of core) nm []) nil
+                                                             (catch arbace.lang.ExceptionInfo e (if (:core/managedc (ex-data e)) (.getMessage e) (throw e))))]
+                                                (println (str nm "\t" (or why "ok"))) (if why (inc (long n)) n)))
+                                            0 (lines (first args)))]
+                            (if (zero? (long bad)) 0 1))
+                 "gen" (do (spit (str root "/" attrs-file) (attrs-text)) (println "wrote" attrs-file) 0)
+                 "check" (let [f (java.io.File. (str root "/" attrs-file)) ok (and (.exists f) (= (attrs-text) (slurp f)))]
+                           (println (str "   " (if ok "ok   " "FAIL ") attrs-file ": the generator's text byte for byte"))
+                           (if ok 0 1))
+                 "refused" (let [defs (ctl/defs root)] (mc/refusals (first args) :ocaml (fn [u] (doall (unit-decls defs (first (filter k/op? (:forms u))) "U" [])))))
+                 (do (println "usage: arbace.kernel.managedc.ocaml emit ROOT SRC PREFIX LIST | program ROOT SRC LIBS PATH ORDER UNITS PROG | census ROOT LIST | gen ROOT | check ROOT | refused ROOT FILE") 2))
+               (catch arbace.lang.ExceptionInfo e
+                 (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
+    (shutdown-agents)
+    (System/exit rc)))

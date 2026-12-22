@@ -14329,6 +14329,23 @@ wall time) and `bin/core-kernel go --run --record` when it is next recorded; the
 - (c) The two apart only, the merged file their concatenation: the own verdict wrong for any test interleaving them.
 - *Recommended: (a).* A row whose runs differ from run to run (domains, goroutines) could differ apart while equal merged:
   it is counted different, its detail `the channels apart: ...`.
+- **Its cost, cut (after-tag item 2, CR11 open item 8, 2026-12-22):** (a) as built doubled `ocaml --run`'s wall time (4:49
+  against 2:30), every equal row run twice a side. `--run`'s rows (`ocaml_pair`, `go_pair`) now run apart first (stdout and
+  stderr each a file, REPS times, the least seconds kept) and run merged once more on each side only when a side wrote to both
+  streams, since only then can the interleaving differ; otherwise each side's merged stream is the one stream it wrote. The
+  judging is (a)'s unchanged: the merged stream (the own verdict's and the comparison's), then each stream apart, now read
+  from the first runs (`ocaml_apart_diff`, `go_apart_diff`). An equal row of one stream runs once a side; a row writing both
+  runs twice a side, as before when equal and once more than before when different merged. The row's log is the first
+  run's (the merged run's `core.log.merged`, `core.out.log.merged`). The samples' rows and controls keep `ocaml_channels`
+  and `go_channels` (a merged run, then apart). The control, test/core/kernel/run-judging-test.bash's streams: four fixtures
+  on a fake executable each judged as the merged runs and the channels apart judged it, an equal one-stream row in two runs;
+  the mutants "never merged" (a row interleaving the two streams otherwise judged equal) and "always merged" (four runs)
+  both caught.
+  Review R1 (2026-12-22): a fifth fixture, half (oi's or goi's side alone writes both streams), makes the merged runs too; the
+  mutant reading the evaluator's side alone (its merged stream stdout then stderr, judged different merged in two runs) caught.
+  Review R2 (2026-12-22): no merged runs for a row they cannot change, both sides past the limit (a timeout) or the row refused
+  by the evaluator's log (ocaml-run's `ocaml_row_class` given the row's ID, go-run's `go_log_class`), so such a row runs once a
+  side; run-judging-test's streams-decided (slow, nolog, on both crops), its mutant (the merged runs made as before) caught.
 
 **DECISION CR11-O27: the record's fallbacks** (the coordinator's shape for every crop's run record, 2026-12-18).
 - (a) **`:fallbacks {"ROW-ID" {"CLASS" N ...} ...}`, a row only when it left a unit to oi; totals and per-class sums derived,
@@ -17939,7 +17956,7 @@ The sums of the least runs: old 28.12 s, new 19.30 s, hsi 13.49 s. Every program
 Exc, runtime-exceptions, Trace and runtime-loop exit non-zero as their plans expect). `bin/core-kernel haskell --run --only` the
 62 (2 min 52 s): 62 equal, 0 fallbacks, 15,135 closures on the core, 0 refused. haskell-run-sample: 9 equal, 0 fallbacks, 23
 controls (withheld-lib's unchanged: `fallback:absent 65 closures`, absent/package), 0 failed, Nfib 1.03x; run-judging-test 36 ok.
-What remains of the fixed cost is mostly the registration of the index's 46,000 lines (42 ms in Classes; CR11-H42).
+What remains of the fixed cost is mostly the registration of the index's 46,000 lines (42 ms in Classes; CR11-H42). (Since §27.22, CR11-H43 (a): 13 ms.)
 
 ### 27.21 Decisions queue 810 adds (CR11-H39 to CR11-H42), not taken: what is built carries the recommended option
 
@@ -18019,6 +18036,105 @@ run_record_check() {
   libraries' index made again); the reviewer's cixcheck.py (an independent reader) over the store's 850 library units' new
   indexes: 44,960 entries, 0 bad; run-judging-test 40 ok.
 
+### 27.22 The index's registration, its fixed cost (CR11-H42's follow-up, CR11-H43)
+
+On branch hs-index-h42-1222 from 710c62691 (this host, arm64, stage 0, GOMAXPROCS 4, `ulimit -v 8 GiB`). Every core run
+registers its program's index in corehs's `init` (`register`, go/arbace/corehs/twin.ae): the program's own `mod` and `fn` lines,
+then the libraries' (hs_libidx's, the 20 packages): for samples/Classes 45,855 lines (5.4 MB), 851 modules and 45,004 closures,
+each given to hs.AOTRegister with its shape, whether the run enters it or not.
+
+**Measured first** (the register of 710c62691 cut into its steps in a test of corehs's printed package, not kept: one fresh
+process a sample, as `init` meets it, a small heap; Classes's index; 5 samples, ms; each column one run of its own, its rows the
+same samples, 710c62691's by its steps, the built one by its parse and its registration):
+
+| step | 710c62691 | built |
+|---|---|---|
+| the index read (os/ReadFile) | 0.8-0.9 | 0.8-1.0 |
+| its lines and fields: strings/Split twice over the text (the mod pass, the fn pass), a slice of fields a line | 4.3-6.1 + 5.7-8.5 | one pass, `parseIndex` |
+| the shapes: fmt/Sscanf `0x%x`, 45,004 calls | **25.8-29.2** | (in the pass) |
+| (the parse in all) | 35.9-42.4 | **5.5-8.3** |
+| the closures (strings/Cut, the module looked up, a `closure` and its `install` method value) | 2.0-2.3 | unchanged |
+| hs's table (45,004 inserts into `aotTable`) | 3.0-4.1 | unchanged |
+| register in all | **41.7-48.8** (45.5 MB allocated, 2 collections) | **12.6-14.7** |
+
+Six tenths of the cost were fmt/Sscanf (its reflection and its reader state, a call a shape), a quarter the two passes of
+strings/Split (a string header a field, a slice a line, both passes over 5.4 MB); the file's read is under 1 ms and what the
+registration itself must do (a closure a key and hs's map) 5-6 ms.
+
+**The change** (CR11-H43 (a)). `parseIndex` reads the index's text once: a line is cut at its newline and its fields at their tabs
+in place (strings/IndexByte, substrings of the one string, no slice of fields), a `mod` line of three or four fields gives its
+module (a later line of the same name replacing it), an `fn` line of three fields its key and its shape, `hexShape`: "0x" then hex
+digits (strconv/ParseUint, base 16, at most 64 bits) and nothing else. `registerAll` then registers the fn lines of a listed
+module in the index's order, as before (an fn line before its module's mod line still registered: the modules are all read
+first). The index stays the text it was, made by the same code (hs_units, hs_libidx), the same key; the `.cix` and M1's and
+M2's guarantees are untouched (a unit hs_cix cannot index is listed without a fourth field and read whole; a changed hs_cix
+remakes every index). `scanIndex`, the parse as it was (strings/Split, fmt/Sscanf), stays as the reference
+(`CORE_HASKELL_REGISTER=sscanf`); `CORE_HASKELL_REGDUMP=FILE` writes the map registered (KEY TAB SHAPE TAB NAME TAB UNIT TAB
+INDEX, a key's last line, sorted) and ends the process, for the control. One difference, by design: fmt/Sscanf took a shape
+with text after its digits ("0x1fz" as 0x1f) or spaces after "0x"; parseIndex refuses such a line (status 125, `corehs: index line
+"..."`, the message an unscannable shape had) where the reference registered a prefix. hsi aot's `%#x` writes neither.
+
+**The control**, haskell-run-sample's **index-register** (FIND `index:register`, Nfib: no run; `hs_index_register`,
+bin/lib/core/haskell-run): the program's whole index (Nfib's own closures, then the libraries') registered by both parsers, the
+two maps equal key for key and as many keys as the index's fn lines of a listed module (awk's count, never none); a crafted index
+of the format's corner lines (an fn line before its mod line, a module listed twice, a key twice, upper case hex with leading
+zeros, a key with no name, lines of two, four and five fields, an empty line, no final newline: 6 keys) alike; and `0x1fz`
+refused by name. Failing first: 710c62691's hscore has no dump (its run of `--prog /regdump/stg` panics, status 2): FAIL. Four
+mutants of parseIndex, each built by hand (the printed twin.go patched) and each caught on Classes's index: a mod line's fourth
+field dropped (the maps differ: 89,920 lines), the last line skipped when it has no newline (the crafted index: 5 keys where
+6), an fn line before its module's mod line skipped (5 where 6), an fn line right after a mod line skipped (the maps differ, 2
+keys).
+
+**Classes's run** (its core side as hs_one runs it, `date +%s.%N` around the process; the same index, Classes's own lines and
+the libraries' of the store; the four sides rotated, 5 rounds, 11:23:45-11:24:32 UTC): hsi alone best 0.179 s; the core with
+710c62691's hscore **0.243 s**, with this one **0.216 s**, with this one and `CORE_HASKELL_REGISTER=sscanf` 0.246 s (the
+difference the parse's alone); the core's fixed cost over hsi from 64 ms to 37 ms, the outputs alike (163 closures on the
+evaluator). What is left of the registration, about 13 ms, is a third parse and two thirds closures and hs's table.
+The proof, `bin/core-kernel haskell-run-sample` once at 3091b9efd (11:26:49-11:32:32 UTC, the lowering's key new to this
+worktree, so every unit lowered and the libraries' index made again): 9 programs equal (Classes 0.23 s / hsi 0.20 s), 0
+fallbacks, 2,014 closures on the core, 26 controls, 0 failed (index-register: 44,964 keys alike from Nfib's 45,815 lines); the
+speed line Nfib core 3.10 s, hsi 3.26 s, ratio 0.95. Its status 1 is the testsuite's two programs (ffi014 and conc040, run
+because this worktree has the testsuite's tree), refused cover:nocore on both sides alike before any Haskell ran: hsi_run_native
+(bin/lib/hsi/plan.bash) skips the C node program's build when neither `c.ok` nor `c_hash` is there (haskell-run never sets
+c_hash, bin/lib/hsi/check does), so `--c c.nodes` names no file; untouched here, a finding for its own slice. run-judging-test: 68
+ok.
+
+**Fixed (review)** (the non-author review of 09d3f7c78, 2026-12-22, each failing first at the commit before it):
+- **F1, no testsuite program's C built by haskell-run.** Merge dbc67951f wrote `[ "$(cat c.ok)" != "${c_hash:-}" ]` into
+  hsi_run_native (its parent 71aaeab67 had `[ ! -f c.ok ]`), and only bin/lib/hsi/check set c_hash: haskell-run's empty c_hash
+  equalled the missing c.ok (hs_prep removes the program's directory), no C node program was made, and ffi014 and conc040 failed
+  on both sides (`c.nodes: no such file`). bin/lib/hsi/plan.bash's `hsi_c_hash` is check's expression byte for byte (check's
+  c.ok unchanged); check and hs_env set c_hash from it, and hsi_run_native builds whenever c_hash is empty. Control: the sample's
+  two testsuite programs, refused cover:nocore at 09d3f7c78 (rc 1), now equal (100 and 119 closures on the core).
+- **L1, the control's reference engaged.** index-register also reads `0x1fz` by `CORE_HASKELL_REGISTER=sscanf` and requires
+  status 0 and `m:A f 0x1f f /u/a.core`; a mutant whose sscanf branch calls parseIndex passed the control before, now FAIL (the
+  reference not engaged: status 125).
+- **O2, the `\\` operators' keys in Go's quoted spelling.** hs_units and hs_libidx copied hsi aot's `hs.AOTRegister(%q, ...)`
+  keys with sed, so the 8 closures of `\\` (Data.OldList; Data.Set, Map, IntSet and IntMap.Internal, IntMap's `\\1` and
+  `\\_$spoly_go`, `\\_$spoly_go1`) were indexed as `.../\\\\` where hsi's aotKey asks for `.../\\`: never served. `hs_aot_fn`
+  unquotes `\\` and `\"` (as hs_cix does names) and leaves out, by name, a key with any other escape; the libraries' index's key
+  prefix is `libidx-4` (the index made again once: its text differs from libidx-3's in exactly those 8 lines). Controls:
+  run-judging-test's **hs-aot-fn** (no hs_aot_fn before: FAIL; a mutant without the unescape: FAIL) and index-register's check
+  that Data.OldList's `\\` is registered as hsi spells it (FAIL on the index made before, ok on the same index unquoted). No
+  sample program enters a `\\` operator, so no run shows it served.
+- **The nit**: the table's columns each from one run (the parse's row of 710c62691 was another run's).
+- After: haskell-run-sample at 36e9daa68 (11:44:51-11:52:23 UTC): 11 programs equal (ffi014 and conc040 among them), 0
+  fallbacks, 26 controls, 0 failed, Nfib 0.89x, rc 0; run-judging-test 69 ok, rc 0.
+
+### 27.23 Decisions H42's follow-up adds (CR11-H43), not taken: what is built carries the recommended option
+
+**DECISION CR11-H43: the index's registration.**
+- (a) **A hand-written parse of the same text, one pass, no fmt/Sscanf and no slice of fields** (built): 42 ms to 13 ms (the parse
+  6 ms), the index the text humans read and haskell-run writes, nothing new to key or to keep; the old parse kept as the
+  control's reference.
+- (b) A binary table of the libraries' lines made once with the libraries' index (hs_libidx) and keyed as M2 keys the `.cix` (its
+  maker's digest, the unit's size): saves at most the parse's 6 ms more (the closures and hs's table, 6 ms, stay), at the price of
+  a second derived file, its writer and its staleness rules, and an index no longer read as written.
+- (c) Lazy registration: hs's registry asks corehs for a key when hsi compiles a closure, in place of 45,000 entries made each run
+  (both the parse and the table gone for the closures a run never enters): a change to hsi's own runtime (go/arbace/hs, its
+  records' key), outside this slice; the follow-up if the 13 ms left ever matter.
+- *Recommended: (a).*
+
 ## 28. CR11: Go's evaluator over goi's machine (slice 2, queue 716)
 
 Built on branch cr11-go2-716-1217 from 41edd602f (slice 1, queue 708, merged after 713 and 710), this host (arm64, stage 0,
@@ -18068,6 +18184,8 @@ variables' initializers (`unit.go {:var true}`'s regions, built by goi from its 
 their instances (a call of one names its callee, the type arguments only in the surface), and every function the evaluator
 refuses (an operation or a shape it does not take, a type the package does not spell once, CR11-G19). A row of the run is
 `core` when every function of the program is the evaluator's; the variables' initializers are counted beside.
+(Since §28.9, A1 of 2026-12-22: generic functions and their instances are the evaluator's too; since §28.11, the package
+variables' initializers.)
 
 ### 28.2 The run (`bin/core-kernel go --run`) and the verdicts (CR11-G22)
 
@@ -18259,6 +18377,246 @@ chain. What changed against the text above:
   (no key added, none refused), and the chain's escaped quotes elsewhere in managed.edn stay.
 - **bin/core-kernel.** Both sides' verbs and help kept (`go --run`, `go-run-sample` beside `python --run`,
   `python-run-sample`, `haskell-sample`, `haskell`), the no-verb list their union, and `-h` printing the whole header again.
+
+### 28.9 As built: generic functions on the evaluator (A1 of the open list, 2026-12-22, branch core-go-generics-1222)
+
+From 685f11276. CR11-G21 (a) left a generic function's body and its instances goi's, its type arguments in the surface alone:
+100 of the 127 refused rows of §28.3's run. Now:
+
+- **The lowering writes the type arguments** (`arbace.kernel.go`'s `targs-attrs`): a call of a generic function `core.call
+  {:callee F :targs [T ...]}`, an instantiation `core.fn-ref {:go :inst :fn F :targs [...]}` (F the instantiated
+  function's name, which the unit did not hold), a generic function as a value of a typed target `core.fn-ref {:fn F :targs
+  [...]}`, a generic method's own `core.call {:method M :targs [...]}`; each T the checker's type argument (written or
+  inferred) by its Go spelling (types.TypeString, as `:type`). Inside a generic body a type argument may be the body's own
+  type parameter ("T"). An untyped constant at a type parameter's type (`Sum(xs) * 2`, its `2` of type T, not constant in
+  the body) now gets its `:val` at its value's kind (CR11-G18 (a)'s rule, the type the instance's).
+- **The evaluator takes the instances** (`arbace.kernel.corego`): a call or a value of a generic function is the checker's
+  instantiated node (the function by name, its `:targs` by spelling, its signature substituted), and goi's builder makes the
+  instance's cell of it as of its own (instance-cell, one per type-argument list). goi's `build-instance` is held as
+  `build-func` is (CR11-G17 (a)): an instance's body is the evaluator's tree of the generic declaration (its `core.func`
+  compiled once, its spellings resolved through the declaration's own type parameters first, then its checked tree's types
+  and selections, then the package's), instantiated by goi's `inst-tree` for the type arguments goi's instance carries (the
+  type parameters substituted, a method selected on a type parameter resolved for the type argument, a constant at a type
+  parameter's type represented at the argument's, unsafe's sizes made constant), then built by goi's builder. A spelling
+  naming another declaration's type parameter (a generic callee's `T` beside the body's own) is left out of the body's tables.
+  A value of a type parameter's type assigned to an interface (`v, ok = <-ch` into `any`) is converted as a
+  non-interface's (by CR11-G25 (a) in this commit; by the unit's `obj.box {:ifaces}` since §28.10).
+- **The log**: `core NAME LINE` once for a generic function whose instances are the evaluator's; `goi NAME LINE CLASS WHY`
+  once when its body is refused (the class of the operation, or `build`); a call of no `:targs` is class `targs`; a generic
+  function no instance was built of has its body compiled all the same (`core NAME LINE uninstantiated`, or the class); an
+  instance goi built without asking the evaluator is `goi NAME LINE generic` (the hook's own check).
+
+**DECISION CR11-G26: how a generic instance's type arguments reach the evaluator.** Not ruled: built on (b).
+- (a) From goi's instances alone: the evaluator's generic body instantiated when goi builds an instance (its type arguments
+  goi's), and a call of a generic function from the evaluator's code given its type arguments by the caller's checked tree
+  (goi's inference), matched by the call's line and callee. No unit changes; but what a call instantiates is then read from
+  the checker's tree beside the unit, by position, against §28.1's rule that the operations say what runs.
+- (b) **From the lowering: `:targs` on the call or instantiation (the checker's type arguments by spelling, as `:type`);
+  the evaluator names the instance from the unit, goi's machine makes and caches the instance (instance-cell) and asks the
+  evaluator for its body, which the evaluator compiles once from the generic `core.func` and goi's `inst-tree` instantiates.**
+  The unit says which instance runs; the body is one core function per generic declaration (Go's own model, gc's shapes
+  aside); slice 1's units gain `:targs` where they call a generic function.
+- (c) Monomorphized by the lowering: one `core.func` per instance, the types substituted in the unit. The unit grows by every
+  instance, the lowering repeats goi's instantiation (inst-tree's method resolution, constants' representation, local
+  types' copies), and the round trip's lift must fold the copies back into one declaration.
+- *Recommended: (b).* The control: a unit's `:targs` changed (`Sum[float64]` given `["int"]`) runs the other instance
+  (go-generic-controls.txt's generic-instance-targs: the evaluator's run then panics where goi's passes); a call with its
+  `:targs` dropped is refused by name, class `targs`.
+
+**CR11-G25 (b)** (the lowering writing `obj.box` per value of several values): §28.10.
+
+**The fixture** (failing first): test/core/kernel/go_generic_sample (a constraint's arithmetic, two type parameters and a
+function argument, an instantiation as a value, a generic type's pointer methods, a type parameter's method through its
+constraint, a generic function calling another with its own T, a constant at T, a comma-ok receive of T into `any`), its forms
+read by the native reader (mode `:full`, as go_run_sample's), on the evaluator and on goi in `bin/core-kernel go-run-sample`:
+9 functions on the evaluator, the output goi's. At 685f11276 its run logs `goi main 56 generic ... a call of the generic
+function Sum` and every generic body `goi ... generic`. Its controls (test/core/kernel/go-generic-controls.txt): Twice's
+constant at T made 3 (`9°C`), Join's separator `;`, `Sum[float64]`'s `:targs` made `["int"]` (status 2), and Twice's call
+of Sum with no `:targs` (refused by name, `targs`, logged once). The mutants of the rule, each caught: the lowering's `:targs`
+dropped (the controls' texts gone, Twice refused); the `build-instance` hook removed (the bodies goi's, logged `generic`); the
+constant at T given no `:val` (Twice refused, `const`); the type parameter's value into an interface left unconverted (First
+refused, `build`: a :I node where a :R is wanted).
+
+**What stays goi's** after this slice (the 100 rows' probe on this host, the evaluator's side alone, before the run): a
+generic method's own instantiation as a value (`x.m[int]`, go1.27's generic methods: `:inst` of no `:fn`), a local generic
+type inside a generic body (issue72063, its spelling unresolved: `build`), an index into a type parameter of no core type
+(`[]int | [5]int`: `type`), a method expression (`fn-ref`, A4's class), unsafe's Sizeof and Offsetof of a type parameter's
+value (`prim`, A4's class), and the three programs the lowering refuses (`make` or a composite literal of a type parameter's
+type). §28.11 takes the method expressions, unsafe's builtins, the core types (`make`, literals, ranges, indexes) and
+issue49659b's index; what is left after its run is listed there.
+
+### 28.10 As built: CR11-G25 (b), the conversions written by the lowering (2026-12-22, branch core-go-generics-1222)
+
+CR11-G25 recommended (b) "when slice 1's lowering is next changed"; §28.9 changes it, so (b) is carried here.
+
+- **The lowering** (`arbace.kernel.go`'s `value-ifaces`): an operation of several values (a call's results, a comma-ok
+  receive, map index or assertion) whose values the checker converts to interfaces (its convert-iface of each `:result`, of
+  the comma-ok value and of its ok) is followed by one `obj.box` of them all, `{:ifaces [T-or-nil ...] :implicit true}`, each
+  value converted to its T (nil: left as it is), its results the values the assignment, the return or the binding takes; a
+  call of several results passed as the arguments of another (`fmt.Println(two())`, one value in the unit) is boxed the same
+  way, `obj.box [TUPLE] {:ifaces [...]}`, which replaces the single `:iface` such a box had (every result converted to one
+  interface, the format string of `fmt.Sprintf(fmter())` among them). The lift reads it as the operand's form (`(core.go/arg
+  0)`, its later values seconds of the first), so the round trip holds (the box sample: pass).
+- **The evaluator** (`arbace.kernel.corego`) converts what an `obj.box {:ifaces}` says and nothing else: where a return, an
+  assignment of several values or a call's argument meets an interface target with a value of a non-interface type (a type
+  parameter's included) the unit did not box, the function is refused, class `implicit` (CR11-G25 (a)'s conversion is no
+  longer made there). One case keeps (a): a select's receive assigned to interface targets (`case i, ok = <-ch`), whose
+  values come from the select's runtime call, no operation of the unit's to box.
+- **The fixture** (failing first): test/core/kernel/go_box_sample (a call's two results printed, passed to `fmt.Sprint`,
+  assigned to two `any`, returned as `(fmt.Stringer, any)`; a comma-ok receive, map index and assertion into interfaces),
+  on the evaluator and on goi in `bin/core-kernel go-run-sample`, and its controls (test/core/kernel/go-box-controls.txt):
+  pair's box emptied (refused by name, `implicit`, logged once), main's box of two()'s results passed to Println emptied
+  (the same), pair's box's operands swapped (its output differs). At e60fa93bd (§28.9) the lowering writes no `:ifaces`
+  (the controls' texts are not in the unit) and the evaluator converts the values itself. The mutants, each caught: the
+  lowering's `value-ifaces` giving nil (the three controls' texts gone); the evaluator converting an unboxed value again (both
+  refused-* controls then on the evaluator); `:ifaces` read but not converted (the sample refused, `implicit`).
+- No new operation, no new dialect version: `obj.box` and its `:implicit` are core 9's; `:ifaces` is an attribute of the
+  Go crop's, as `:targs` (§28.9). The tables' docs (test/core/managed.edn) are left as they are (a doc change moves core's
+  SHA, the boundary units' keys with it): main adds the two attributes to `obj.box`'s, `core.call`'s and `core.fn-ref`'s docs
+  at its second pass, with core's next version, if it wants them there.
+
+### 28.11 As built: Go's smaller refusal classes (A4 of the open list, 2026-12-22, branch core-go-generics-1222)
+
+§28.3's run refused, beside `generic`, `fn-ref` 7, `prim` 5, `type` 4, `shape` 2 and `range` 1, and left the package
+variables' initializers goi's (CR11-G21 (b) the next step). One commit a class; their fixture test/core/kernel/go_more_sample
+(grown a class a commit) and its controls (test/core/kernel/go-more-controls.txt) in `bin/core-kernel go-run-sample`.
+
+- **fn-ref: a method expression `T.M`.** The lowering writes `core.fn-ref {:go :method-expr :recv T :method M}` (the
+  checker's receiver type by spelling and the method's name; a generic method's own `:targs`); the evaluator selects M on T
+  as the checker does (go/types' LookupFieldOrMethod, goi's `t/lookup`) and gives goi's builder the checker's
+  `:method-expr` node (its function of the receiver first). The 7 rows, and 6 more among §28.9's generic rows (a method
+  expression in a generic body), are the evaluator's (probe). Controls: `:method "sum"` made `"area"` (main prints `600
+  600`); a method of none (`shrink`: main refused by name, `sel`). The mutant (no `:recv`/`:method` written) fails the
+  sample (main refused, `fn-ref`) and both controls.
+
+- **prim: package unsafe's builtins.** A call of goi's runtime `unsafe/Add`, `Slice`, `SliceData`, `String`,
+  `StringData`, `Sizeof`, `Alignof` or `Offsetof` (core.fn-ref {:prim ["go" "unsafe/NAME"]}, CR11-6 (a)) is the checker's
+  builtin call of NAME (`:unsafe true`), which goi's builder takes; Sizeof, Alignof and Offsetof of a type parameter's value
+  (not constant in a generic body) are made constant in each instance by goi's inst-tree. The 5 rows and 4 of §28.9's are
+  the evaluator's (probe). Controls: unsafe.String's length 4 made 2 (`he`), unsafe.Add's offset 1 made 3 (`l`), a runtime
+  name goi has not (`unsafe/SliceDatum`: main refused by name, `prim`). The mutant (the names not mapped) fails the sample.
+
+- **type: a composite literal's type, a promoted field's key, a type parameter's element.** An elided pointer literal
+  (`[]*pt{{1, 2}}`, `[10]*T{{x}}`) now has its literal's `:type` written by the lowering (its pointer's element type; the
+  `place.cell {:addr :elided}` keeps the pointer's), as every other literal (complit, issue46725). A struct literal's key
+  naming a promoted field (go1.27: `A{a: 1, b: "foo"}`, b of an embedded B) is the checker's field of the checker's path
+  (`t/lookup`, complit2). The element of a type parameter of no core type (`[]int64 | [3]int64`) is the one every type of
+  its type set shares (issue49659b). Left: bigmap (`map[T]V` spelling local types of two blocks of one function: CR11-G19
+  (a)'s rule, a spelling two types share is refused) and typeparam/index2 (an index read of such a type parameter, which the
+  lowering makes a call of goi's runtime `index`). Controls: the promoted key `:b` made `:c` (o.b empty). The mutants (the
+  elided literal's `:type` not written, the promoted key not looked up, the shared element not taken) each fail the sample.
+
+- **range: a range over a function** (go1.23's iterators). The evaluator's range of `:range :func` has its iteration
+  values' types from the function's yield's parameters, the checker's (range-types); goi's builder takes it as it takes the
+  checker's (range4). Control: the loop's break past k 0, not 4 (`0p0`). The mutant (`:func` refused) fails the sample.
+- **shape: `(go/id "true")`** (rename, interface/convert), a package-level name spelled as a predeclared one it shadows
+  (doc/go/SPEC.md §4.4). The lowering refused it as a value; a function's, a variable's or a constant's is now a name like a
+  symbol (`go-name`: `core.func :name "true"`, `core.fn-ref :fn`, `unit.global-get :name`), the form kept for the lift; the
+  evaluator's tables index such a name by its spelling (`form-name`), and an initializer's names read it. A local one
+  stays refused where it is bound (a parameter named by go/id). Fixture: go_more_sample's `func true() int { return nil + 1
+  }` and `var nil = 41`; control: true's read of nil made late's (`63`); the mutants (the lowering refusing it: the sample
+  not lowered; the tables by the form's text: `no function true`) caught.
+
+- **The package variables' initializers (CR11-G21 (b)).** goi's `build-inits` is held: each var-init tree of the
+  program's package takes its values from the unit's `unit.go {:var true}` operation of its line (each region a value, read
+  as an expression region; goi's tree of one variable of `var a, b = 1, "two"` the region of its name's place in the
+  declaration, read from the surface as a location; a call of several values one region, the checker's one node), compiled
+  by the evaluator as a function's expressions (`boxed` targets, CR11-G25 (b)); goi keeps its initialization order, frames and
+  files. The log: `core var LINE`, or `goi var LINE var-init CLASS WHY` (goi's tree kept); a declaration of no value logs
+  nothing (nothing runs). A row is `core` as before (CR11-G21 (a)'s count): the initializers goi keeps are counted beside,
+  `var-init`. Fixture: go_more_sample's `var late = early * 2` and `var early, scaled = 31, pt{1, 2}.sum() * 10` (the order
+  goi's, the values the unit's); control: 31 made 32 (`32 64 30`); the mutants (the hook removed: the control's initializer
+  goi's; every variable given its declaration's first region: the sample's output differs) caught. go_sample's `var a, b = 1,
+  "two"` is now the evaluator's too (its run: 9 functions and 1 declaration's initializers).
+
+- **generic: a type parameter's core type in the lowering.** `make(S, n)`, a composite literal `W{V: v}`, a range and an
+  index of a type parameter whose type set shares one underlying type (its core type) are lowered as of that type (the
+  lowering's `core-kind`, `range-kind`), where they were refused (`generic`) or made a call of goi's runtime; the evaluator
+  reads a struct literal's fields and a range's values through the core type (typeparam/double, absdiff2, issue48453).
+  Fixture: go_generic_sample's Double, Copy and Wrap; control: Double's `+` made `*` (`[1°C 25°C]`); the mutants (the core
+  kind not taken: the sample not lowered; the range's not taken: Double refused, `range`) caught.
+
+- **A function goi never builds** (a blank method `func (s *S) _()`, interface/fail): it was logged `generic` by the
+  RunProgram hook (every unit function goi never asked for). Now every function declaration's checked tree is kept by name
+  and line, and one goi built none of has its body compiled by the evaluator at RunProgram, `core NAME LINE unbuilt` (a
+  generic one's `uninstantiated`), or the class. Fixture: go_more_sample's `func (p pt) _()`; the mutant (generic
+  declarations' trees only) logs it `generic` and fails the sample.
+
+**The run at 14d1994b6** (2026-12-22, this host, under one take of the big-job lock, `ulimit -v` 8 GiB, GOMAXPROCS 4; the
+other slot busy, so both sides' times about twice §28.3's): `bin/core-kernel go-run-sample` 5 programs, 28 controls, 0
+failed, speed ratio 1.32 (175 s); the round trip `bin/core-kernel go --step 5 --from K`, 1,029 programs, 1,021 equal, 0
+failed, 8 refused (not-checked 7, shape 1: gcc61253's select assignment), against the record; the run `bin/core-kernel go
+--run --step 5 --from K`:
+
+| slice | programs | equal | different | timeout | refused | skipped (action, go-command) | wall | peak RSS | speed (sum) |
+|---|---|---|---|---|---|---|---|---|---|
+| `--from 0` | 343 | 212 | 0 | 0 | 2 | 129 (126, 3) | 1,605 s | 1.46 GB | 1.37 |
+| `--from 1` | 343 | 199 | 1 | 0 | 2 | 141 (136, 5) | 1,820 s | 2.31 GB | 1.31 |
+| `--from 2` | 343 | 205 | 0 | 0 | 7 | 131 (127, 4) | 1,665 s | 1.72 GB | 1.35 |
+| all three | 1029 | 616 | 1 | 0 | 11 | 401 (389, 12) | | | |
+
+Against §28.3's rows, program by program: every equal row stays equal (500); 97 generic, 7 fn-ref, 5 prim, 3 type, 2
+shape and 1 range rows are now equal, and finprofiled (§28.3's speed row) equal. Refused, 11: not-checked 6 (goi's checker),
+type 1 (bigmap, a spelling two types share), prim 1 (typeparam/index2, an index of a type parameter of no core type, goi's
+runtime `index`), generic 1 (genmeth2, a generic method's instance as a value), no-log 1 (noinit), absent 1 (issue29504's
+line 20001). **Different, 1: typeparam/nested** (§28.3: refused generic): local types declared in a generic body (F's `type
+Int int`, its `type T[B intish] struct{}`) and type arguments that are main's local types (`F[Int]`, `F[U[int]]`): the
+evaluator's instances give `T[Int]` the identity of `T[int]` (`[int int] != [main.Int int], but main.T[int] ...`) where
+goi's are distinct. A spelling the body's local types and the package's share is not refused there as CR11-G19 (a) refuses
+it elsewhere: the next fix is to refuse (class `type`) a generic body that declares a local type whose spelling another type
+of the program shares, until a spelling carries the declaration's identity. The package variables' initializers: 96 on the
+evaluator in slice 2 (`core var`), and left to goi, logged, 21 in 5 programs, 48 in 9 and 24 in 9 by slice, nearly all
+`absent`: a `var ( ... )` group's operation is at the group's line and goi's trees at each spec's (const4, convert4,
+zerodivide), which the line match misses; a few `shape` (a call of two values in a group's spec), `type`, `lit-key`. The
+match is by line alone: a program of two files whose variables share a line in both is matched by the first's line (no
+row so far differs); matching by file, line and name, and a group's specs by name, is the next step.
+
+- **typeparam/nested's cure: a generic body's local types, one per instance** (the follow-up, 2026-12-22). The
+  evaluator's tree of a generic body has no `:local-type` statement (a local type declaration is no operation of the unit's),
+  so goi's inst-tree, which makes one copy of each local named type per instance (gc's `T[A;B]`, its runtime name the
+  instance's type arguments), found none, and every instance shared the declaration's own: `T[Int]` the identity of
+  `T[int]`. The evaluator's tree now begins with the checked tree's local type declarations (`local-type-decls`, in order,
+  function literals' included; goi's builder makes each a `Nop`), so inst-tree copies them as for goi's own instances.
+  Rather than §28.11's proposed refusal: the cure makes the row equal (typeparam/nested's output goi's golden `.out`, the
+  probe). Fixture: go_generic_sample's `Local[A any]() any { type mark int; return mark(1) }`, printed `%T` for int and
+  string and compared (`main.mark[int] main.mark[string] false`); control: the compared call's `:targs ["string"]` made
+  `["int"]` (`true`); the mutant (the declarations not prepended: `true`, the sample's output differs from goi's) caught.
+
+- **The initializers by file, line and name** (the follow-up, 2026-12-22). The line match above missed a `var ( ... )`
+  group (its operation at the group's line, goi's trees at each spec's) and could not tell two files' variables of one line
+  apart. Now each unit.go {:var true} operation knows its file (the `unit.go {:file F}` that starts its file's operations,
+  by stem), and its surface is read as locations (`var-specs`): each spec of a group, each name with its line (`:name-pos`)
+  and its value's region (`(core.go/yield I)`; a call of several values every name's one region). goi's var-init tree takes
+  the operation of its variables' file that declares each of them by name at its line, `absent` or `ambiguous` else; the
+  RunProgram log names a region no tree took. Fixture: go_more_sample's second file go_more_vars.go (the forms of the two
+  files one package, read as `go_more_sample.go,go_more_vars.go`): a group (`gSecond = gFirst * 3`, `gThird, gFourth = 5,
+  "four"`) and a blank variable `var _ = note("vars")` at line 81, the line of the first file's `var _ = note("main")`.
+  Controls: main's note made `"mine"` (`[mine vars]`: the file told), gSecond's `3` made `4` (`28`: the group's spec); the
+  mutants (the file ignored: both blanks ambiguous, goi's; a group read as no specs: absent, goi's) each fail their control.
+
+- **The review's F1: a type parameter's spelling shared** (the follow-up, 2026-12-22). `ty` named the declaration's own
+  type parameter first, with no look at the body's other types: a local type `T` in a nested block of `Shadow[T any]`
+  (goi `int64 main.T[int64] 6`, the evaluator `int64 int64 6`) and a type parameter named `int` beside len's int
+  (`Count[int any]`: goi `int 2`, the evaluator `int8 2`). The own type parameter is now taken only when the function's
+  table holds no other type of its spelling (`::ambiguous` there: add-type! puts the type parameter in it too, and
+  foreign-tparam? keeps another declaration's out); else the function is refused, class `type`, as CR11-G19 (a) refuses a
+  spelling two types share. A generic method's `:targs` resolve through the same `ty`. The 100 generic rows of §28.3 lose
+  none (the probe: all on the evaluator but genmeth2 and index2, as before). A type parameter named `any`, `string` or
+  `error` that a body uses beside the predeclared type is the same case; one the package's other functions name (main
+  converting to `any`) makes the package's spelling ambiguous, and that function is refused (CR11-G19 (a)). Fixture: the
+  refusals' sample test/core/kernel/go_refuse_sample (Shadow, Count, and `Fails[error any]` beside fmt.Errorf's error),
+  whose refused.txt names the functions the evaluator must refuse and their class: go-run-sample checks exactly those are
+  goi's, the rest the evaluator's, the output goi's. The mutant (the own type parameter taken unchecked) fails it: Shadow
+  and Count on the evaluator.
+
+- **The review's F2: two blank variables of one line** (the follow-up, 2026-12-22). `var _, _ = note("a"), note("b")`
+  (and a group's two `_` specs written on one line) gave both of goi's trees the first entry of name `_` at that line:
+  goi `[a b c d] 3 4`, the evaluator `[a a c d] 3 4`. goi's tree of a package variable carries no column (pkg-obj's `:pos`
+  is the resolve mode's only), and the order of goi's trees is the initialization order, not the declaration's, so
+  neither tells two entries of one name and line apart: such a variable is now `ambiguous`, its initializer goi's, logged.
+  Fixture: go_refuse_sample's two lines (its refused.txt gains `var LINE CLASS` entries: `var 40 ambiguous`, `var 42
+  ambiguous`; go_sample_run checks the initializers goi keeps too, a region no tree took, `-`, aside); the mutant (the
+  first entry taken) fails it.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
@@ -19593,7 +19951,7 @@ the shape every crop now shares (CR11-P-D8). The units' cache is keyed by the lo
   handed over at its next block start (`toloop`), and whether the evaluator ever saw a tracing tool set (`traced 1`, at a hand-over
   or at the run's end). A row with either has the class `trace` (`trace*N`, N the hand-overs, `trace*0` when only seen) and is
   refused `fallback:trace`, its count a lower bound. Counting the frames themselves needs pyi's step to report them: CR11-P-D7
-  (a), not built.
+  (a), not built. (Built since: §31.8, `tframes N`, the row's `trace*N` the hand-overs and those entries.)
 - **A row's fallbacks** (bin/lib/core/python-run's `py_fallbacks`): the `execs` and `toloop` totals of its evaluator's run, every
   process's summed, by operation (`trace` the hand-overs); `-` when no process logged a start (no log). runs.tsv gains
   FALLBACKS and FALLBACK-OPS (columns 16 and 17), rows.tsv (arbace.kernel.python run-judge) the same as 14 and 15; the run
@@ -19614,6 +19972,8 @@ the shape every crop now shares (CR11-P-D8). The units' cache is keyed by the lo
   stdlib's modules outside `--stdlib`): 743's columns, counted already.
 
 ### 31.2 The evaluator's own operations
+
+(Queue 795's seven. Since py-own-1222 the evaluator runs every instruction itself, yield-value's two cases too: §31.8.)
 
 Seven instructions run as the evaluator's own steps (go/arbace/corepy/own.ae and run.ae; step kinds xYieldValue, xFormat,
 xBuildString, xGetLen, xLoadBuildClass, xUnpackEx, xGetAwaitable), each a transcription of pyi's instruction over pyi's
@@ -19687,8 +20047,10 @@ host's to count (§31.6). The essential slice's block in the new shape (CR11-P-D
 
 ### 31.4 The classes left to pyi
 
-Each instruction below stays on pyi's code because what it does reads state or helpers pyi keeps unexported (examined in pyi's
-printed Go, .tmp/core-python/mod/py):
+(Until py-own-1222: §31.8 exports what these instructions read, and `trace` is the one class left,
+test/core/kernel/python-fallback-classes.txt. The table is why the change of pyi was needed.) Each instruction below stays on
+pyi's code because what it does reads state or helpers pyi keeps unexported (examined in pyi's printed Go,
+.tmp/core-python/mod/py):
 
 | instruction | AOT corpus | what pyi's instruction reads |
 |---|---|---|
@@ -19810,6 +20172,523 @@ The control, test/core/kernel/python-units-key-test.bash (run by python-run-samp
 edit to arbace/kernel.ae alone, and one to arbace/kernel/control.ae, each move the key and make the store again; an edit to a
 namespace not loaded (arbace/kernel/haskell.ae) moves nothing; another host's bytes move the digest. Before 795c the
 control.ae case fails (the key the hand list's).
+
+ocaml-run's library cache (`ocaml_lib_key`, `.tmp/core-ocaml/lib`, the stdlib's units) moved onto the same helper (after-tag item
+1, CR11 open item 7, 2026-12-22): its key was a hand list (arbace/kernel/ocaml.ae, kernel.ae, string.ae, walk.ae) beside the
+host's bytes and the units' names and digests, and left out arbace/kernel/control.ae and the other files of arbace.kernel.ocaml's
+fifteen-file closure; it is now `ns_closure_key` of arbace.kernel.ocaml (the closure's files and the host's bytes) beside the units'
+names and digests. Every core driver's lowering cache is then keyed by ns-closure. The control, test/core/kernel/run-judging-test.bash's
+ocaml-lib-key, on a copy of the closure under .tmp/: the key is the digest of exactly ns_closure_files' list, an edit to
+arbace/kernel/control.ae moves it, one to arbace/kernel/haskell.ae does not; the base's key fails the first two. Built with
+mc-ocaml-1222 (CR11-O-D-key, as recommended, not ruled): the check python-run and haskell-run make after a lowering, here too: the
+namespaces it loaded (`CORE_OCAML_LOADED`, written by arbace/kernel/ocaml.ae's lower-list) must be inside the key's closure, or the
+library is refused and removed.
+
+### 31.8 pyi's unexported instructions on the evaluator (py-own-1222, 2026-12-22)
+
+Branch py-own-1222 from 685f11276, this host (x86_64, stage 0, light runs). The user ruled CR11-P-D2 (b) with CR11-P-D7 (a) for
+after the tag, in one rebuild of pyi (2026-12-18 20:51 UTC); this is that one change of `go/arbace/py`, and the evaluator's side of
+it. No dialect, operation or lowering changes: the units already hold each operation, their key and texts stay.
+
+**The line between the two.** An instruction is its operands and results (the unit's), where control goes on (the unit's, the
+suspension included) and its work on the operands' values (Python's object model, pyi's: CR11-P15 (a)). `AotExec` did all three
+on pyi's stack from pyi's own instruction. Now pyi exports the third alone, **by value**: a function of the operands that touches
+neither the frame's value stack nor its PC; pyi's own instruction (its `RegisterOp`, `AotExec`'s case) is that function between a
+pop and a push, so there is one copy of each, and what pyi does is unchanged (CR11-P-D9). Two reach the frame by contract, as
+their exported kin do: `AotCallEx` pushes the call's value or answers with the callee's frame, exactly `AotCall`'s contract, and
+`AotEgMatch` sets the exception the clause handles.
+
+| instructions | the unit's operation | pyi's export (its file) | the evaluator's part |
+|---|---|---|---|
+| yield-value (thrown into, or an async generator's) | `dc.capture` | `AotThrown`, `AotAsyncYield` (gen.go) | the throw raised at the capture; the value out, the frame suspended |
+| yield-from | `:prim yield-from` | `AotDelegated`, `AotThrown`, `AotSendTo`, `AotDelegateEnd` (gen.go) | the delegation: which of the three a resumption is, the suspension at the same instruction, the delegate's end |
+| get-yield-from-iter | `:prim` | none | the whole (gen.go `opGetYieldFromIter`) |
+| match-mapping, match-sequence, match-keys, match-class, copy-dict-without-keys | `obj.is`, `obj.send` | `AotMatchMapping`, `AotMatchSequence`, `AotMatchKeys`, `AotMatchClass`, `AotCopyWithoutKeys` (match.go) | operands, results |
+| with-enter, async-with-enter; with-except | `obj.send :enter`, `:aenter`; `:exit` | `AotEnter` (with.go); none | the exit below the value; the whole of with-except |
+| get-aiter, get-anext, end-async-for | `obj.send :aiter`, `:anext`; `:prim` | `AotAiter`, `AotAnext`, `AotAsyncForEnd` (coro.go) | operands, results |
+| check-eg-match, prep-reraise-star | `:prim` | `AotEgMatch`, `AotPrepReraise` (excgroup.go) | operands, results |
+| import-name, import-from, import-star | `unit.import` | `AotImportName`, `AotImportFrom`, `AotImportStar` (import.go) | operands, results |
+| load-dict-or-global, load-dict-or-deref; setup-annotations | `unit.global-get :dict`, `place.get :dict`; `:prim` | `AotLoadDictGlobal`, `AotLoadDictDeref` (aot.go); none | operands, results; the whole of setup-annotations |
+| call-ex; call-intrinsic | `core.call-indirect :spread`; `:prim intrinsic` | `AotCallEx` (aot.go); `AotIntrinsic` (typing.go) | operands; results |
+| list-extend, set-update, dict-update, dict-merge | `obj.send :extend`, `:update`, `:merge` | none, none, `AotDictUpdate`, `AotDictMerge` (aot.go) | the first two whole |
+| build-interpolation, build-template | `obj.new` | none, `AotTemplate` (format.go) | the first whole |
+| delete-attr; print-expr; exit-init-check | `obj.send :delattr`; `:prim` | `AotDeleteAttr` (attr.go); `AotPrintExpr` (repl.go); none | exit-init-check whole |
+
+28 functions and one counter, `AotTracedFrames`. `load.ae`'s kinds now name every instruction of `arbace.python.ir/ops` but the
+jumps and for-iter (which are branches), so `AotExec` runs only under `CORE_PYTHON_OWN=off`, the control. The evaluator's
+condition for a throw (PC and Lasti both at the yield, CR11-P-D3) is gone: `AotThrown` answers for the frame itself.
+
+**Tracing** (CR11-P-D7 (a)). `guardedStep` adds one to `AotTracedFrames` each time it enters a frame of a code object with a
+native function that it runs itself because a tracing tool is set: one test on that path, none elsewhere. corepy logs it
+(`tframes N`); `py_fallbacks` adds it to the row's `trace*N`, which is now the hand-overs and those entries: 0 exactly when
+the evaluator ran every frame. The row stays refused `fallback:trace`: tracing's frames are pyi's by CR11-P17 (a).
+
+**The class list** is `trace` alone: any instruction logged as a fallback now fails the run (`py_fallback_check`).
+
+**The probes.** test/core/kernel/python_run_own.py holds 37 of the 39 listed instructions, each with its errors (delegation to a
+generator, a class's iterator with a StopIteration's value and a list, thrown into and closed, a chain of 51; the patterns over
+dicts, a registered mapping, classes, built-in classes; the managers' missing methods; async with, async for, asend, athrow,
+aclose; except* split, re-raised and raised anew; imports that fail; a class's lazy aliases; the spreads and their errors;
+type parameters; t-strings). The other two are in no module compiled whole (print-expr is an interactive statement's,
+exit-init-check is emitted by nothing: pyi's calls check an `__init__` themselves), so python_run_ir.ir, a module's IR written by
+hand, holds them. Control own-off requires the probe to find each of the 39 left to pyi in one of the two.
+
+**Results** (2026-12-22 09:09-09:32 UTC, this host, load average about 35, light runs):
+
+| run | rows | before (§31.3) | after |
+|---|---|---|---|
+| `python --run --essential` | 21 | 13 equal, 8 refused `fallback:*`, 146 fallbacks | 21 equal, 0 refused, 0 fallbacks; 277 code objects on the evaluator; geomean 0.69 against pyi's loop, the most 1.43 |
+| python-run-sample's sample | 1 | refused fallback:match-class, 32 fallbacks | equal, 0 |
+| python_run_own.py (16 code objects then; 90 now, 85 of them called) | 1 | refused fallback:match-sequence, 23 | equal, 0 |
+| python_run_ir.ir | 1 | (new) | equal, 0 |
+| os._exit (python_run_osexit.py) | 1 | refused fallback:import-name | equal, 0 |
+| the trace control | 1 | refused fallback:trace, 1 hand-over, its other frames uncounted | refused fallback:trace, 1 hand-over and 6,023 entries (`trace*6024`, the tracer's own frames among them) |
+| the speed program (least of 5) | 1 | 1.07x | 1.10x (522 / 475 ms) |
+
+The AOT corpus's 36 refused rows (320 fallbacks, each of an instruction now the evaluator's) and `--lib-test` were not run: the
+main host's, below; the AOT corpus's expected result is 151 equal.
+
+**Mutants**, each built into the printed evaluator or runtime and run once: yield-from's suspension without its PC set back (the
+own program's output differs, status 1), an async generator's yield not wrapped (differs: no end within 30 s), a throw not taken at
+a yield (differs, status 1), dict-merge's step left out of the table (the output equal, `dict-merge*9` logged: the row refused and
+the class list failing the run), `AotTracedFrames` not counted (`trace*1`: the trace control requires 6 or more).
+
+**Decisions, not ruled; what is built carries the recommended option.**
+
+**DECISION CR11-P-D9: the level of pyi's exports.**
+- (a) **By value: the work on the operands, no stack and no PC; the evaluator's steps take, place, suspend and go on; an
+  instruction whose work is a few calls of what pyi already exports is spelled in corepy (CR11-P-D2 (a)'s rule), any other is
+  pyi's one function, called by pyi's own instruction too**.
+- (b) By instruction over the frame (`AotYieldFrom(t, f)`, ...): fewer lines, but each is `AotExec`'s case under another name;
+  the evaluator would run nothing it did not run before, and the count would say it does.
+- (c) The parts below (`d5LookupSpecial`, `collectionFlag`, `genSendTo`, `asDict`, ...): a smaller step for pyi, but the
+  instructions' bodies copied into corepy, CR11-P15 (c)'s second object model.
+- *Recommended: (a).*
+
+**DECISION CR11-P-D10: what `AotTracedFrames` counts.**
+- (a) **The loop's entries into such a frame (its start, its resumption, its going on after a call or at a handler)**: exact on
+  the question asked (0 or not), no new state in a frame.
+- (b) Each frame once: a mark in `Frame`, set and cleared with the frame's reuse, for a number nothing reads.
+- *Recommended: (a).*
+
+**The main host's.** pyi's key moved (`go/arbace/py`): until the next stage 0 its programs run from source under goi. Owed: the
+gate build at the key; bin/pyi's runtime check and records at it (`runtime check`, `check --aot`, `check-lib-test`);
+core-python-run-sample and core-run-judging; `python --run --record` for `--essential`, `--aot` and `--lib-test` (§31.6: still the
+first record, now without these refusals).
+
+## 32. The managed and control dialects' compiler (queue 868, Scheme first)
+
+Seven crops run on §18's managed dialect and §19's control dialect, each on an evaluator over its own machine; until here none
+compiled through the core (the flat dialect alone had a compiler, §12.5). This section is the design of the one compiler CRS18 (a)
+asks for, core → Go forms, for managed code; its pilot is Scheme, whose AOT (`arbace.scheme.aot`) stays the AOT and the oracle. No
+decision below is ruled: the user's word (2026-12-21) is "build on the leanings", each returning here with its evidence.
+
+### 32.1 The pipeline
+
+```
+unit (§18, §19) ── checked (§19.2, §19.3) ── analysed ── walked, split at control points ── Go forms ── repr/go ── TamaGo's go
+                                                 │                     │
+                                      uses, captures, control    the table (32.2) and the target (32.3)
+```
+
+- `arbace.kernel.managedc` (arbace/kernel/managedc.ae): the analysis, the walk and the splitting. It names no crop and no Go
+  identifier of a crop's runtime.
+- `arbace.kernel.managedc.table`: one body an operation without control effects, read by the compiler and by the evaluator
+  (`go/arbace/coremanaged/table.ae`, generated).
+- `arbace.kernel.managedc.CROP`: a crop's **target**, the interface of 32.3 filled (`scheme`; `ocaml` as the interface's test).
+- `bin/core-kernel managed-compile` drives it; the programs build in si's AOT module (.tmp/si/aot/mod), over the same runtime.
+
+The input is the unit as lowered (§19.6), not its lifting: what the compiled program does is the unit's.
+
+### 32.2 The table
+
+§12.1's rule for the managed dialect: an operation that neither transfers control nor holds regions has **one body**, a Go form
+over holes, and both halves read it: `($ N)` is operand N, `($ ...)` every operand as a slice, `($place N)` the storage of the
+cell that is operand N, `($a K)` attribute K, `($k K)` a constant by its number, `($loc)` a global's location, `($rt NAME)` a name
+of the crop's runtime (32.3's `:rt`). A row may have variants chosen by an attribute (`place.cell-get` with and without `:checked`): the choice is made when the unit loads
+or compiles, never when the operation runs.
+
+- **The compiler** puts the operands' Go expressions in the holes and the body in its own output.
+- **The evaluator's** half is generated: a Go function a variant, its parameters the holes. `coremanaged`'s step (run.ae) and its
+  fused operand (expr.ae) call the same function, so an operation has no second text; Go inlines them.
+- The table is checked (`managed-compile check`): a row names an operation of the core's tables whose mark transfers no control and
+  which is not also by hand (the control list, as §12.1's: closures, calls, returns, `scf.*`, `dc.*`, `lazy.*`), and the
+  generated file is the generator's text. An operation in neither list is refused by name when a unit holds it.
+- An operation on a representation only one crop has is not a row: the target gives it (`:own`, 32.3), before the table is asked.
+
+### 32.3 The runtime interface: a target
+
+The compiled code runs on the crop's own machine (MC-2). What the walk needs of it is a target: a map whose entries are data or
+functions from Go expressions to Go forms. Every entry has a meaning for each crop; the table says what fills it (Scheme's is
+built; the others' columns name what the crops' machines export today, read at this base).
+
+| entry | what it is | Scheme (scm) | OCaml (oi) | Python (pyi) | Haskell (hsi) |
+|---|---|---|---|---|---|
+| `:strategy` | how a function waits for a call (32.5) | `:frames` | `:direct` | `:frames`, a frame a PC | `:frames` |
+| `:state` | the parameter every compiled function takes | `m *scm.M` | `th *oi.Thread` | `f *py.Frame` | `m *hs.Machine` |
+| `:value` | the type of `(type-alias "any")` | `any` | `oi.Value` | `py.Object` | `hs.Value` |
+| `:unwind` | how an operation that may trap leaves | `:panic` (a `*Raise`) | `:panic` (an `*Exn`) | `:result` (a Go error, checked after the operation) | `:panic` |
+| `truth` | a value as a Go condition, by `:truth` | `Truthy` | not the immediate 0 | the truth protocol, a control point (`__bool__`) | a case on a constructor (`scf.switch`) |
+| `const` | a constant, a package variable once a unit | `K[i]`, read back from its text | `oi.Constant` | the code object's constants | a literal, a static closure |
+| `undef` | `core.undef` | `Unspec` | the unit value | `None` | none in its units |
+| `fn-ref`, `prim` | a primitive as a value; applied: an expression, or nil when it is a control point | `PrimProc`; `F1`, `F2`, `Fn` | `Program.PrimOp` | `AotExec`'s helpers | a primop's function |
+| `global-get`, `global-set` | a unit's late-bound global | a `*Loc` | the module's block | the frame's globals | a top-level closure |
+| `env` | how a closure holds what it captures: `:chain` (frames linked, a function's own first) or `:flat` (a slice) | `Env` | `Closure.Env` | the cells of the code object | a closure's free variables |
+| `closure` | a closure over an environment, its clauses and arities | `Closure`, `Lambda` | `Closure`, curried | a function object | `AllocClosure`, its update flag |
+| `call` | a call of a value: a transfer (`:frames`) or a value (`:direct`), its arity rule in the operation (`:apply`) | `Apply0` ... `Apply4`, `Apply` | `ApplyN`, `TailCall` | `AotCall` | `AotCallG` |
+| `return` | a value given to whoever waits | `return v, true` | `return v` | the frame's return | `Ret1`, `RetN` |
+| `push` | a frame that waits: its continuation and its live values | `PushK` | none (`:direct`) | the frame itself, its PC set | `PushCase` |
+| `single` | a value due as one, checked (a crop with several values) | `Single` | none | none | `RetN`'s arity, static |
+| `checked` | a cell's read before its write | `RefChecked` | none in its units | `UnboundLocalError` | `<<loop>>` (blackholing) |
+| `tick` | a loop's turn (a poll point) | `WatchdogTick` | `Tick` | the eval breaker | the scheduler's |
+| `capture` | the crop's own capture idioms, matched before the general `dc.*` (32.5) | call/cc: a `Cont` | `perform`: an effect | `yield`: the frame suspended | `control0#` |
+| `wind` | `dc.wind` | `DynamicWind` | none | `with` and `finally` are its exception table's | `catch#`'s frames |
+| `thunk`, `force` | §19.5 | `Promise` | `makelazyblock`, CamlinternalLazy | none | an updatable closure, `Enter` |
+| `:rt` | the table's runtime names: `undef`, `global`, `unassigned`, `checked`, `eq`, `promise` | six names | `undef` alone | not established | not established |
+| `:own` | an operation of the crop's own representation, to a Go expression and its order class | none needed | blocks, boxes, arithmetic, arrays, methods: `Program.PrimOp` by name | attributes, items, the protocols | primops, constructors |
+| `unit` | the package around the code: constants, set-up, the forms' order, the main | `Exec` a form | the unit's `Code` | `AotRegister` | `AOTRegister` |
+
+The keys are the target map's (`arbace.kernel.managedc`'s documentation lists each with its arguments); `:unwind` and a `truth`
+that is a control point are Python's and **not built**: a target that needs them has no walk for them yet.
+
+**The test of an entry** (the brief: "an entry only Scheme could fill is a design fault"): each row has at least two crops that
+fill it. Three needed changing to pass it. `truth` was an expression; Python's calls `__bool__`, so an entry may answer "a control
+point" and the walk then treats the test as a call. `push` took an environment and a value because `PushK` does; it takes the
+list of live values, and packing them is the target's. A closure's environment was si's chain of frames; it is the list of
+captured values, and `env` says how they are kept.
+
+### 32.4 Splitting at control points
+
+An operation is a **control point** when its mark (§19.2) has `:suspend` or `:capture`: control may leave it and come back. Under
+`:frames` nothing of the Go function that ran up to it may be needed to go on, so the function is split there: what follows the
+operation is a **continuation function** `kN(state, value, live...)`, pushed with its live values before the transfer. A call
+whose value is its function's is a transfer alone.
+
+1. **Analysis, once a unit**, bottom up: each value's definition and uses; whether an operation or a region of it holds a control
+   point (a closure's, a thunk's and a wind's regions run elsewhere and do not count); the values a closure's regions use from
+   outside, computed (CR7-M2); the cells no closure or continuation needs boxed.
+2. **The walk** goes forward through a block's operations with what is to be done with the block's value, one of: return it, assign
+   it to a variable (both sides of an `if` without a control point), jump to a continuation function, or go on with the enclosing
+   operation. A region operation holding a control point makes what follows it a continuation function first, which each side jumps
+   to, so no code is written twice.
+3. **Order.** A value used once is written in its use's expression, else bound to a variable. An expression that reads or runs
+   anything stays in the unit's order: it is written in the use only when nothing that orders against it stands between, else bound
+   where it stands. The rule is §19.2's, and is **asked of its checker**: at each control point every value still pending must be one
+   `arbace.kernel.control/pure?` lets move, or the unit is refused, naming the operation.
+4. **Liveness** is read off the code: the live values of `kN` are the free variables of its body. It is exact over regions (a
+   value only one side uses is live in that side alone), and needs no second model of what the walk emits. A constant, a primitive
+   and a value the environment holds are never live by themselves: they are read again.
+5. **A frame's slots.** A continuation's live values are **copied into the frame when it is pushed**, and a pushed frame is never
+   written. So a multi-shot re-entry copies nothing: each entry gives `kN` the values as they stood, in new Go variables. The
+   evaluator shares one frame between a function's values and copies it when it is entered again (§19.8's `resumeCall`), with a
+   linear scan of slots; here Go's own register allocator does that work within a `kN`, and there are no slots to share.
+   What re-entries do share is what the unit says they share: cells, objects, a wind's list.
+6. **The environment.** A parameter lives in the frame its call made, a captured value in the closure's environment; both are read
+   through the function's environment variable, so ten live parameters are one live variable. They are never written (an assigned
+   variable is a cell, CR7-M3), which is why sharing them with a closure or a frame is safe, and why the one thing that writes them
+   needs a proof: **a self tail call that takes its frame over**. It may only when nothing kept a reference to the frame: the
+   walk finds the environment variable used for anything but a read of a slot or of the frame it is linked to (`.-Up`), and then
+   makes a new one for the next turn: a turn writes slots, never `Up`.
+7. **A letrec's cells** become slots of one frame of the environment when every use is a read or a write of the cell; a cell used
+   as a value stays a cell (`coremanaged.Cell`).
+8. **Known calls.** A closure called where it is made (`let`) is its body in place, its parameters its arguments. A tail call of
+   the function by itself is a jump to its start: known from the unit when the callee is a letrec's cell written once with the
+   closure, tested when the program runs when the callee is a global. The first needs no test because the cell read there is the one
+   of this very closure: a letrec's cells are made anew each time its scope is entered and written before they are read, so
+   within the body the name can only be the instance that runs. That is a property of the lowering (a cell `:unassigned` and
+   written in the scope that makes it), not one the walk proves.
+
+### 32.5 Captures: two strategies, one walk
+
+| strategy | a call is | a capture | for |
+|---|---|---|---|
+| `:frames` | a split: push, transfer | the machine's list of frames, as often as asked | Scheme (call/cc), Haskell (`control0#`, and its deep recursion), Python (its generators are frames already) |
+| `:direct` | a Go call, its value an expression | `:one` only: the prompt's region on an `iter.Pull` coroutine (704-1), a capture and abort its yield, a resume its next | OCaml (effects), JavaScript (generators) |
+
+- The walk is one: at a control point it asks the strategy. `:direct` binds the call's value and goes on in the same function, no
+  `kN`; loops, ifs and lets are the same code. A unit with a `:multi` capture under a `:direct` target is refused by name.
+- Under `:direct` a closure is Go's own closure over Go's variables and a cell is a Go variable, so `env` is Go's; a parameter is copied
+  out of the arguments at each turn of a self tail call, so what a turn made holds its own. A tail call of anything but itself
+  is the crop's trampoline's (`:tail-call`, 32.12).
+- **How the one-shot route enters** (designed, **not built**, and OCaml did not need it: 32.12; a capture under `:direct` is refused by
+  name)**:** the coroutine is not a property of calls but of `dc.prompt`: under `:direct` a prompt whose tag's
+  captures are all `:one` compiles to `coremanaged`'s pooled coroutine with the region as its body; a prompt whose region captures
+  nothing (an exception handler) needs none and is the crop's try. The measured bounds are §19.3's.
+- **The general `dc.*`** (Scheme's pilot has them on the heap): a prompt a marked frame, a capture the frames down to it, an abort the
+  frames dropped to it and their winds run, a resume the frames put back. They are the evaluator's own functions
+  (`coremanaged`), called with compiled regions.
+- **The idioms.** A crop's lowering writes one shape for its own capture, and the crop's machine has it natively, without the search
+  for a prompt: §19.6's call/cc is a capture to the program's prompt whose `%k` only its `:continuation` closure uses, which aborts to
+  that prompt and resumes `%k`; si's machine makes that value in constant time (`Cont`). The target's `capture` matches the
+  whole shape or nothing; a shape one attribute off takes the general path.
+
+### 32.6 eval in a compiled program
+
+As today (SM7): a program that names eval links psyntax, whose own unit (`--aot-boot`'s) goes through **the same emitter** into the
+package `arbace/scmaot/psyntax`, booted at start; code eval makes at run time runs on si's evaluator, on the same machine, so
+compiled and evaluated procedures call each other. Nothing in the core changes for it. As built the package is
+`arbace/scmaot/mpsyntax`, beside the AOT's, made once for its input and the compiler.
+
+### 32.7 The unit of compilation and its key
+
+A `unit.scheme` operation (a library's invoke code, or the program) is a Go package, as `arbace.scheme.aot`'s; a crop's module in
+general. Its key is what the package is made from: the operation's text without its ids, its values numbered from its own least
+(§16.14's canonical form at a package's grain, so a library's key does not move with its place in a program), the target's name, and
+the digest of the compiler's namespaces and the core's tables. The key is written in the package's
+header, so a store of compiled packages (DH2) can be asked by it: two programs that import one library then share its package. The
+runtime is not in the key: the package is Go text, and Go's own cache keys the build. Finer than a package (a Go file a definition)
+waits for a measure that shows Go's build, not ours, is the cost.
+
+### 32.8 Refused, by name
+
+- A capture across a Go primitive's callback: the machine's own rule at run time (§19.3), unchanged.
+- What the dumper refuses (`:refused`), as `arbace.scheme.aot`.
+- An operation no row and no hand-written case takes, and an attribute the operation's rule does not take: `no rule for OP of the
+  attribute K`, never skipped. The attributes are lists (`managedc.table`: a row's are its holes' and its `:when`, a hand-written
+  case's `hand-attrs`), a target's own where its lowering writes others (`:attrs`); the evaluator's loader reads the same lists,
+  generated, and refuses the same (until the review's F1, 2026-12-22, both skipped them: `obj.eq :not` was compiled and
+  evaluated as `obj.eq`). A list says that the attribute is known, not that each value of it is: a value is checked where it is read, or by the
+  target's list (`{:for #{:to :downto}}`). OCaml's evaluator (`coreocaml`) reads the names of its target's list, generated
+  (`managed-compile ocaml gen`), and judges the values itself, as it runs some the compiler does not (`:apply :exact`, a prompt of another tag).
+- A capture under `:direct`; a loop, a block or a closure of several clauses under a strategy that has no case for it.
+- A `:tail true` call that does not stand in tail position, a value used where its definition does not reach, a unit the control
+  checker faults (§19.2, §19.3).
+
+### 32.9 The judge and the controls
+
+A program compiled through the core must give the evaluator's stdout and status and the AOT's, which are si's records; the Go forms
+need not be `arbace.scheme.aot`'s. `bin/core-kernel scheme --corpus C --compiled` runs a corpus compiled, judged by si's judges against
+its records (§19.8's `--run` with the compiled program in the evaluator's place), and `--census` says what is refused without a
+build. `bin/core-kernel managed-compile sample` runs the fixtures and then the mutants, each a fault put
+in the compiler by name (`MANAGEDC_MUTANT`), each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `drop-live` | a live value left out of a pushed frame | another output |
+| `reuse-frame` | a self tail call takes its frame over though the body gave it to a closure | the closures of three turns see the last one's value |
+| `tail-push` | a tail call pushes a frame | a loop of 10^7 turns outgrows its memory bound |
+| `wind-plain` | a wind's thunks called in turn, no entry in the wind list | an escape skips the after |
+| `unchecked` | a `:checked` read without its check | the letrec's error is not raised |
+| `no-order` | a pending read not bound before a control point | refused by §19.2's checker, naming the operation |
+| `cross-lax` | the same, and the checker takes it | a variable read before a call that writes it shows the new value |
+| `drop-env` | the environment left out of a pushed frame | the parameter read after the call |
+| `self-untested` | a global's name taken for the procedure that runs, without the test | a global set to another procedure by a turn (`managed-global.core`: an R6RS program's own names are cells) |
+| `known-any` | any letrec cell's closure taken for the one that runs | two procedures of one letrec in turn |
+| `slot-shift` | a letrec's cells in one slot | the same |
+| `no-single` | several values taken where one is due | a procedure of two values as an argument |
+| `idiom-loose` | call/cc's idiom matched without its `:spread` | a unit whose continuation is resumed with the list of its arguments gives them singly |
+
+The rule that no read stands before a call in one Go expression (`take-args`) has no mutant: neither crop's lowering gives a unit that needs it
+(Scheme's calls are control points, OCaml's operands are computed right to left).
+
+### 32.10 Decisions (ruled by the user on 2026-12-22, 09:09 UTC: MC-1 to MC-9 as recommended)
+
+**DECISION MC-1: the table.**
+- (a) **§12.1's bodies extended to the managed operations without control, read by the evaluator and the compiler; control by hand on
+  both sides.**
+- (b) The compiler's templates by hand: less now, and two texts of each operation to keep alike for every crop that follows.
+- *Recommended: (a)*, the leaning. The evidence: the operations are few (20 rows) and short, and the evaluator held three of them
+  twice already (its step and its fused operand).
+
+**DECISION MC-2: the runtime.**
+- (a) **The crop's own machine behind 32.3's target.**
+- (b) One managed runtime for every crop.
+- *Recommended: (a)*, the leaning: the crops' records judge the compiled programs directly, and compiled and evaluated code share one
+  machine (32.6 depends on it). (b)'s gain, one closure and one call convention across crops, is what a mixed program (§20.12) would
+  want; the boundary gives it at the edges.
+
+**DECISION MC-3: a frame's live values.**
+- (a) **Copied into the frame when pushed; the frame never written** (32.4, 5).
+- (b) A function's values in one heap frame, shared by its continuations and copied on a second entry (the evaluator's, §19.8).
+- *Recommended: (a)*: no `Used` test on every return, no pinning rule to get wrong, and the frame keeps alive only what is live.
+  Its cost is one slice when more than an environment and one value are live.
+
+**DECISION MC-4: one-shot captures.** (a) **By strategy, per target: `:direct` with iter.Pull at prompts, `:frames` otherwise**;
+(b) per tag inside one unit (a unit half split, half direct): two calling conventions in one program, each call between them
+an adapter. *Recommended: (a).*
+
+**DECISION MC-5: eval.** (a) **psyntax through the same emitter, linked when named**; (b) eval refused in compiled programs.
+*Recommended: (a)*, today's behaviour.
+
+**DECISION MC-6: the unit and its key.** (a) **A package a `unit.*` operation, keyed by its CR6 unit keys, the target and the
+compiler**; (b) a package a program, keyed by the program's text. *Recommended: (a)*: a library is compiled once.
+
+**DECISION MC-7: what is refused.** (a) **32.8's list, by name**; (b) an operation without a rule left to the evaluator inside the
+compiled program. *Recommended: (a)*: (b) is a silent fallback.
+
+**DECISION MC-8: how a closure keeps its captures under `:chain`.**
+- (a) **Values the function's environment already holds stay there and the closure links to it; the others go into one new frame
+  linked in front.**
+- (b) Flat: every captured value copied into the closure.
+- *Recommended: (a)* for si's machine, whose calls make an environment frame anyway: most closures then allocate nothing but
+  themselves. It keeps a frame alive as long as a closure made in it, as si and its AOT do; (b) is safe for space and is `:flat`
+  targets' (OCaml).
+
+**DECISION MC-9: the crop's capture idiom.** (a) **Matched whole by the target, the general `dc.*` otherwise**; (b) the general path
+only: each call/cc then walks the frames to its prompt, a cost that grows with the depth of the stack. *Recommended: (a).*
+
+### 32.11 As built
+
+The pilot (base 685f11276; amd64; the host shared with other agents' runs, so the times are given as interleaved pairs):
+
+- **Whole**: the walk, the table with the evaluator's half generated from it, the general `dc.*` on the heap, call/cc's idiom (its
+  procedure written at the capture is compiled in place, without a closure), winds, thunks, letrec cells as slots, self tail
+  calls, eval over psyntax compiled by the same emitter. The six mutants of 32.9 are each found.
+- **What it refuses on Scheme**: nothing of si's check: its 51 programs with a dump compile to Go forms whole (4 more have none: si
+  rejects their expansion), and so do r7rs-tests and every eighth of ecraven's programs (8); these nine were not built or run.
+  So the "largest refused class" has no candidate there.
+- **Run**: `managed-sample`, `scheme-sample`, `managed-oneshot` (the general `dc.*`, one-shot captures on the heap), `managed-compile`,
+  and ten of the check's programs (racket/control, eval, exceptions, records/syntactic; larceny/cpointR6, nboyer; si/amb,
+  deep-recursion, eval-library, generators): si's stdout and status byte for byte, and si's judges' verdicts as recorded.
+- **Speed** (ecraven, count 1, run seconds as the program prints them, two interleaved runs each):
+
+| program | the AOT | through the core | ratio | executable, bytes |
+|---|---:|---:|---:|---:|
+| nqueens 13 | 11.60, 10.32 | 9.67, 9.50 | 0.87 | 5,336,703 / 5,327,448 |
+| ctak 32 16 8 | 21.26, 21.98 | 13.24, 13.09 | 0.61 | 5,331,381 / 5,321,046 |
+
+  nqueens gains by lets in Go's variables (the AOT makes a frame a let), ctak by the capture in place; the causes are read off the
+  code, not profiled. The build is slower: nqueens 10.5 s against 5.9 s, the difference the lowering and the unit written and
+  read as text (racket/base's 4.5 MB: 9 s to read, 7 s for its key, 7 s to compile, on namespaces the host evaluates).
+- **OCaml** (the interface's test): `ocaml_sample.core` (24 kinds of operation Scheme's units do not hold: exceptions with a
+  handler, loops, blocks, switches, boxed arithmetic, arrays, methods) is emitted whole under `:direct` and accepted by Go's
+  compiler over oi; the pilot did not run it (32.12 does). What it cost: 190 lines of target, and the walk's cases Scheme does not use
+  (lets by name, `and`, `switch`, loops, blocks, a Go closure, a prompt with a handler).
+- **Not built**: `:unwind :result` and a test that is a control point (Python); a loop or a block around a control point under
+  `:frames` (refused; Python and JavaScript have them, Scheme's loops are calls).
+
+### 32.12 OCaml, the second crop
+
+An OCaml program is compiled through the core whole: each unit of it, and each of the stdlib's it needs, is typed (its Lambda), lowered
+(§23), emitted under `:direct` as a Go package, and linked over oi's machine (`go/arbace/oi`) by a main of its own.
+`bin/core-kernel managed-compile ocaml FILE.ml` (`bin/lib/core/managed-ocaml`) builds one; output and status are oi's. No unit is
+interpreted: one that is not compiled is refused when the program is linked, and `Main` ends before it starts if one is not registered.
+
+- **A compiled unit in place of its dump.** oi's linker reads a dump for the unit's name, its size, what it requires and which globals
+  its code names, and takes its code from `Program.Compile`. The package's `init` registers the first (`coreocaml.Register`, a
+  `CompUnit`), and `coreocaml.Main` puts the package's `run` where `Compile` asks for code (`oi.TwinCompile`). oi's linker then orders,
+  checks and runs the units as it does an interpreted program's. Constants, primitives and events are set up when the unit
+  runs, not in Go's `init`: they need the program.
+- **Tail calls.** Go's stack may grow by OCaml's depth, not by its loops. A call in tail position of its function returns oi's mark
+  with callee and arguments in the thread (`Thread.TailTo`), and the call that waits makes it (`Thread.land`), as for oi's own native closures; a function's tail
+  call of itself is a jump. Inside a `try`'s body no call is a tail call, as in OCaml.
+- **Known calls.** A closure of up to four parameters that is called with exactly that many is a Go function in a Go variable, and
+  oi's closure is made of it (`co.Fn1` to `Fn4`); an exact call takes the variable (`Thread.Call1` to `Call4`): no closure is opened and no slice of
+  arguments made. A letrec's cell has such a variable beside it. A tail call of a known function still goes by the trampoline.
+- **Exceptions.** A prompt with a handler is `oi.RunTry` over the region as a Go function. A break to a block around the `try` (a static
+  catch left from inside) sets a mark in that function's frame, returns, and is made after the `try`; through two, twice.
+- **Backtraces.** An operation's `:loc` event becomes a slot of oi's debugging information, entered and left where §23.7's evaluator does:
+  a call's once its arguments are evaluated (before them from four on), a region's around the region, a raise's with the raise. The walk asks the
+  target for an operation's slot (`:slot`) and knows only that a slot is entered (`:enter`), left (`:leave`), and never for a tail call.
+  - **A slot entered before the operands is entered at the first of them.** The evaluator computes a value used once inside the operation
+    that uses it. The walk writes such a value there only when it is an expression; an `if`, a `match` or a `try` makes statements
+    where it stands. So the walk looks, at each operation, along the uses of its value for the ones that enter early, and enters them there, the
+    outermost first (`enter-waiting`). What waited before that operation is bound before the slot, as the evaluator computes it before too:
+    pending values run in the order their computations start.
+  - **A break leaves the slots entered since its block**: they are counted, and the break leaves as many. A raise needs nothing, `RunTry` cuts the
+    list back.
+- **Who owns an argument slice.** A function that is not known writes its parameters of the next turn over the slice it was called with. Every
+  caller gives one it does not use again: compiled calls make it, `ApplyN` "may keep" it by its contract, `Apply` is variadic, and `applyLoop`
+  copies a borrowed one and makes a new one for a partial application.
+- **Effects.** CR11's lowering has `perform`, `runstack`, `resume` and `reperform` as primitives of oi's, not as `dc.*` operations, and oi's
+  fibers (a goroutine a stack) are already one-shot captures of Go's stack. So the one-shot route is a call: `perform` waits on Go's stack like any
+  primitive, the three others are closures of oi applied, so that a handler's resume in tail position is a tail call.
+  32.5's coroutines at a prompt are not used.
+- **Refused by name**: a unit of another library than the stdlib that is not given as a file, a `dc.capture`, a prompt without a
+  handler and an abort of a region (OCaml's lowering writes neither: a `try` has its handler, a `raise` its value), an attribute
+  or a value of one that 32.8's lists lack. An external oi does not have fails when it is called, as on oi.
+
+### 32.13 What the interface had to change for a second crop
+
+The question of the slice, for Python and Haskell. The walk's middle (analysis, order, regions, blocks, switches) stayed; **of
+32.3's entries, the four about calls and closures did not carry over and are now asked differently under `:direct`**:
+
+| what 32.3 said | what a running second crop needed |
+|---|---|
+| `call` is one entry, a transfer or a value | two: `:call` (its value, with an event's slot) and `:tail-call` (nothing waits). Whether a call is a tail call is the walk's to know, and under `:direct` it is so only in the function's own Go function, not in a `try`'s |
+| `closure` is made of a lambda and an environment | the walk also decides **which closures are known** and hands the target a Go function and its calls (`:known`, `:go-type`, `:go-fn`, `:go-box`, `:call-known`): the one entry a target cannot supply alone, as it needs every use of the closure |
+| `fn-ref`, `prim` take the primitive's attributes | they need the **operation** (its event, what uses its result, whether it is in tail position); so do `:own`, `:force`, `:raise`. The walk passes it, located (`:info`, `:user`, `:tail`, `:debug`) |
+| nothing about debugging | `:slot`, `:enter`, `:leave`. An event's place in the order of evaluation is semantics: a backtrace prints it |
+| `const` is keyed by its text | by its operation when the crop can compare blocks by identity (`==`) |
+| the table's attributes are the operation's | each target lists its own (`:attrs`): two lowerings write different attributes on one operation |
+
+`:state`, `:truth`, `undef`, `global-*`, `tick` and `:rt` held as written. `push`, `return` with several values, `env`, `single`, `checked`,
+`capture` and `wind` were not tested: OCaml has no use of them.
+
+- **For Python**: it is `:frames`, so it needs Scheme's half and OCaml's `:slot` (a traceback's line is an event). Its two missing entries are still
+  `:unwind :result` and a test that is a control point (32.11); neither crop exercised them. Its calls take keywords and a star, so
+  `core.call-indirect`'s attribute list will be its own.
+- **For Haskell**: also `:frames`; known calls matter most there (an exact call of a known function), and the analysis (`called-exactly?`) is
+  the walk's and does not depend on the strategy, but the typed function it leads to is built for `:direct` alone.
+- **For both**: an operation's attributes and a call's position should be given to the target from the start.
+
+### 32.14 The controls
+
+`bin/core-kernel managed-compile ocaml sample`: `ocaml_sample`, `ocaml_run_fx` (effects), `managed_ocaml` and `managed_ocaml_exits` (a dump
+with events added by hand, which no source gives today: exits out of operations with an event, through a `try` too, a thousand
+times) compiled, their stdout, stderr and status against oi's interpreter on the same dumps; then `managed_ocaml`, for `slot-kept` the
+exits', with a fault in the compiler, each to be found:
+
+| mutant | the fault | found by |
+|---|---|---|
+| `plain-tail` | a tail call is a plain call | two functions in turn, 3 * 10^6 calls |
+| `no-slot` | no event is entered | the backtraces |
+| `late-enter` | an early slot entered at its call, after an argument that branches | the backtraces of five such calls lack the call's line |
+| `slot-kept` | a break leaves no slot | a backtrace longer by a line a turn |
+| `try-tail` | a call in a `try`'s body is a tail call | a handler that is gone when its call raises |
+| `one-turn` | the parameters of a self tail call are one variable for all turns | the closures of four turns |
+| `no-exit` | a break out of a `try` is not made after it | `match` with an `exception` case |
+| `one-const` | constants of equal text are one block | `==` of two functions' lists |
+
+A known call of another number of arguments needs no mutant: Go's own compiler refuses it.
+
+`bin/core-kernel managed-compile sample` has 32.8's: a unit with `obj.eq :not` is refused by the compiler and by the evaluator, and the mutant
+`any-attr` compiles it; OCaml's evaluator has the control `attr-unknown` (`ocaml-run-sample`). Both samples hold the refusals,
+`test/core/kernel/managed-refused.edn`: seventeen units, one a message, each refused with it (the review's F5). A force of a value that is no thunk traps where `:non-thunk :trap` says so: Scheme's target had the attribute the wrong
+way round, found by checking the attribute's values, and si's lowering writes only `:identity`, so no program showed it. A trap in a compiled Scheme program now ends it as the evaluator's driver does, `trap: MESSAGE` and status 72
+(`coremanaged.Traps`); it was a Go panic.
+
+### 32.15 Decisions (not ruled; what is built carries the recommendation)
+
+**DECISION MC-10: the one-shot route of OCaml.** (a) **oi's fibers, the effects' primitives called**; (b) `dc.*` operations and 32.5's coroutines at a
+prompt: the lowering of §23.9 redone, and compiled code could not share a handler with code oi interprets. *Recommended: (a).*
+
+**DECISION MC-11: a tail call under `:direct`.** (a) **Always by the crop's trampoline, but for a function's call of itself**; (b) a Go call
+where the callee is known not to loop: faster, and it needs an analysis of the call graph to be right. *Recommended: (a)*, (b) when a
+measure asks for it.
+
+**DECISION MC-12: known calls.** (a) **The walk finds them and the target gives a typed function up to `:known` parameters**; (b) every
+call through the crop's closure: a slice and a test a call. *Recommended: (a).*
+
+**DECISION MC-13: the library.** (a) **Its units compiled as the program's are, packages kept by a key, registered in place of their
+dumps**; (b) the library on oi's interpreter: each unit a silent fallback, and most of a program's time in it. *Recommended: (a).*
+
+**DECISION MC-14: an attribute no rule takes.** (a) **Refused by both halves from one list, for OCaml as for Scheme (names; 32.8)**; (b) refused by the compiler alone: the
+evaluator then stays the judge of what it does not read. *Recommended: (a).*
+
+### 32.16 As built (OCaml)
+
+Base 1c50e705e; amd64; the host shared with other agents' runs (load 30 to 65), so the times are of one evening's pairs, not of a quiet host.
+
+- **Whole**: the stdlib's 71 units compile, none refused, and a program links those it needs (`ocaml_sample` 20 of them).
+- **Run, output and status oi's**: `ocaml_sample`, `ocaml_run_fx`, `ocaml_run_speed`, `managed_ocaml`; the five mutants found.
+- **oi's recorded programs** (the testsuite's of OCaml 5.5.0, against the digest and status recorded for oi's own run): basic/tailcalls,
+  basic/patmatch, basic/recvalues, backtrace/backtrace2 (`-g`), effects/backtrace (`-g`), effects/sched, lib-hashtbl/htbl (functors), lazy/lazy3 (two
+  domains), misc/bdd, misc/nucleic: 10 of 10. Not a corpus: the others are not established.
+- **Speed**, against oi's **interpreter** on the same dump (no AOT executable of oi's is kept, so the ratio to it is **not measured**), seconds:
+
+| program | oi's interpreter | through the core |
+|---|---:|---:|
+| misc/bdd | 8.75, 8.19 | 4.83, 1.73 (1.91 alone) |
+| misc/nucleic | 1.34, 1.28 | 0.51, 0.53 |
+| ocaml_run_speed | 2.50 | 0.68 |
+| basic/tailcalls (10^7 turns, up to 32 parameters) | 68 | 41 |
+
+- **Where the time goes**: in basic/tailcalls half is Go's allocation of boxed integers (`runtime.convT64` 46%, a profile). oi's value is a Go
+  interface, so an integer outside the small ones is a heap word; the compiled code keeps every parameter and local a value. Integers known
+  to be integers held as Go's `int` (the unit's `num.*` operations say which) are the next step for speed, **not built**.
+- **Not built**: the other libraries (unix, str, threads) as packages; unboxed integers and floats across operations; a known tail call
+  without the trampoline.
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
