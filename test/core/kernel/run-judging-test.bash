@@ -77,14 +77,14 @@ case_fallbacks() {
   local d=$T/fallbacks got out
   mkdir -p "$d"
   declare -F py_fallbacks > /dev/null || { bad "fallbacks: no py_fallbacks (bin/lib/core/python-run)"; return; }
-  printf 'start 1\ncore <module> aaaa\nexec <module> aaaa match-class*2,format*1\nstart 2\nexecs 7 match-class*5,format*2\ntoloop 0\ntraced 0\nend 2\nexecs 3 match-class*1,with-enter*2\ntoloop 4\ntraced 1\nend 1\n' > "$d/two.log"
+  printf 'start 1\ncore <module> aaaa\nexec <module> aaaa match-class*2,format*1\nstart 2\nexecs 7 match-class*5,format*2\ntoloop 0\ntframes 0\ntraced 0\nend 2\nexecs 3 match-class*1,with-enter*2\ntoloop 4\ntframes 3\ntraced 1\nend 1\n' > "$d/two.log"
   printf 'start 1\ncore <module> aaaa\nstats native 1 loop 2\n' > "$d/lost.log"
   printf 'core <module> aaaa\n' > "$d/none.log"
   printf 'start 1\nexecs x match-class*1\ntoloop 0\ntraced 0\nend 1\n' > "$d/garbled.log"
   printf 'start 1\nexecs 3 match-class*1\ntoloop 0\ntraced 0\nend 1\n' > "$d/short.log"
   printf 'start 1\nexecs 0 \ntoloop 0\ntraced 1\nend 1\n' > "$d/traced.log"
-  got=$(py_fallbacks "$d" two); [ "$got" = "$(printf '14\tmatch-class*6,trace*4,format*2,with-enter*2')" ] \
-    && ok "fallbacks: two processes' execs and hand-overs summed, by operation, the most first" || bad "fallbacks: two gave '$got'"
+  got=$(py_fallbacks "$d" two); [ "$got" = "$(printf '17\ttrace*7,match-class*6,format*2,with-enter*2')" ] \
+    && ok "fallbacks: two processes' execs, hand-overs and traced frames summed, by operation, the most first" || bad "fallbacks: two gave '$got'"
   got=$(py_fallbacks "$d" none); [ "$(cut -f1 <<< "$got")" = - ] \
     && ok "fallbacks: a log with no start line is -, not 0" || bad "fallbacks: none gave '$got'"
   got=$(py_fallbacks "$d" lost); [ "$(cut -f1 <<< "$got")" = uncounted ] \
@@ -96,8 +96,8 @@ case_fallbacks() {
     && ok "fallbacks (H2): a process that saw a tracing tool set has a trace class, with no hand-over too" || bad "fallbacks: traced gave '$got'"
   # the class list (CR11-P-D6): an operation outside it, or an uncounted run, fails
   declare -F py_fallback_check > /dev/null || { bad "fallbacks: no py_fallback_check"; return; }
-  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t3\tmatch-class*2,trace*1\n' > "$d/runs-ok.tsv"
-  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t3\tmatch-class*2,new-op*1\np/b\t0\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\tuncounted\t\n' > "$d/runs-bad.tsv"
+  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t1\ttrace*1\n' > "$d/runs-ok.tsv"
+  printf 'p/a\tx\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\t3\ttrace*2,new-op*1\np/b\t0\t\t\t\t\t\t0\t0\t0\t0\t\t0\t0\tok\tuncounted\t\n' > "$d/runs-bad.tsv"
   if py_fallback_check "$d/runs-ok.tsv" 16 17 > /dev/null && out=$(py_fallback_check "$d/runs-bad.tsv" 16 17); then bad "fallbacks: the class check passed new-op and an uncounted run"
   elif grep -q 'p/a: the fallback new-op is in no class' <<< "$out" && grep -q 'p/b: its fallbacks to pyi not counted' <<< "$out"; then
     ok "fallbacks (CR11-P-D6, M2): an operation outside python-fallback-classes.txt and an uncounted run fail; listed ones pass"
