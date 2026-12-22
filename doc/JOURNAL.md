@@ -755,3 +755,14 @@ host). The non-author review found no wrong value and two MEDIUM (two instructio
 fallbacks not counted), fixed with a mutant each; ten mutants in all, all found. Known and stated: a line event lost when a trace starts inside
 an operator (§32.20). MC-15 to MC-18 are built as recommended, not ruled. Owed: pyi's AOT's records (arbace/python/aot.ae changed); the sample and
 the essential list once at the final head. Haskell follows on mc-haskell-1222.
+
+## 2026-12-22 13:08 UTC: rf-426-1222 lands
+
+rf-426-1222 (dee9de8bb; doc/core/SPEC.md §15.5): items 424 and 426 of the Rust front, written on the Mac. rust-front refuses what rustc 1.99.1
+refuses for an uninitialized binding (E0381), a second assignment (E0384) and a borrow or an assignment of what is not mutable (E0596, E0594), with
+rustc's words at rustc's places, and accepts what it accepts. The non-author review found four false refusals (one a regression) and four wrong
+places; cured by following rustc's own rules (destructuring assignments desugared, then and else states through && and ||, a call of uninhabited
+type ending its path, a body with inline asm left to the older refusal). Fixtures b01 to b44, each new one failing first, each mutant caught;
+rustc at its pin was asked for the places of b15 to b24, n1 to n9 and b41 to b44 (the queue's data/rf426, rf426b): all as the front answers but n2 and
+n6, left unjudged by name in the SPEC. rust-front-essential and rust-core-essential passed at the tip on arm64 (62, 34 and 7; 566 equal). Owed: both
+once on amd64 at the final head.
