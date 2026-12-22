@@ -1,7 +1,7 @@
 #!/bin/bash
 # Places two worlds share under Go's memory model (doc/core/SPEC.md §20.7.1; D4's CRS11 (a)): the program test/core/bound/shared
-# (shared.core the declarations, shared.c the flat world, shared.go the Go world), C's one thread and Go's goroutine at once.
-#   check         shared.c built again by ci's builder is shared.nodes, the Go world's forms print shared.go; arbace.kernel.shared:
+# (shared.core the declarations, shared.c the flat world, shared.go the Go world; escape.c what the check refuses), C's one thread and Go's goroutine at once.
+#   check         shared.c and escape.c built again by ci's builder, the Go world's forms print shared.go; arbace.kernel.shared:
 #                 each access of both worlds as its place is declared, the classes' counts classes.edn's, the static controls refused
 #   run [N]       the pair as core programs: the flat unit on CR3's evaluator, the Go unit on corego (every function: none left to
 #                 goi), the litmus tests N times each (default 5000), stdout shared.expect's: every forbidden outcome 0 times
@@ -23,7 +23,7 @@ fails=0
 ok() { echo "   ok   $1"; }
 fail() { echo "   FAIL $1"; fails=$((fails + 1)); }
 
-nodes() { (cd "$d" && CI_NO_MUSL=1 "$root/bin/ci" nodes shared.c -o "$1") > "$out/nodes.log" 2>&1 || { cat "$out/nodes.log" >&2; return 1; }; }
+nodes() { (cd "$d" && CI_NO_MUSL=1 "$root/bin/ci" nodes "$1.c" -o "$2") > "$out/nodes.log" 2>&1 || { cat "$out/nodes.log" >&2; return 1; }; }
 lowered() { arbace_tool -m arbace.kernel.shared lower "$root" "$out/c.core" > "$out/lower.log" 2>&1 || { quiet < "$out/lower.log" >&2; return 1; }; }
 
 # the module the Go side builds in: the runtime's packages printed, each kept while its forms are the same
@@ -45,10 +45,12 @@ build() { # build DIR OUT
 }
 
 check() {
-  local st
-  if nodes "$out/shared.nodes"; then
-    if cmp -s "$out/shared.nodes" "$d/shared.nodes"; then ok "shared.nodes: shared.c by ci's builder"; else fail "shared.nodes is not shared.c's (bin/core-kernel shared gen)"; fi
-  else fail "shared.c does not build"; fi
+  local st n
+  for n in shared escape; do
+    if nodes $n "$out/$n.nodes"; then
+      if cmp -s "$out/$n.nodes" "$d/$n.nodes"; then ok "$n.nodes: $n.c by ci's builder"; else fail "$n.nodes is not $n.c's (bin/core-kernel shared gen)"; fi
+    else fail "$n.c does not build"; fi
+  done
   rm -rf "${out:?}/back"
   if "$root/bin/repr-go" print "$d/forms/go/arbace/shared.ae" "$out/back" > "$out/back.log" 2>&1 && cmp -s "$out/back/shared.go" "$d/shared.go"; then
     ok "forms: shared.go's text, byte for byte"
@@ -107,7 +109,7 @@ ref() {
 }
 
 gen() {
-  nodes "$d/shared.nodes" && module || return 1
+  nodes shared "$d/shared.nodes" && nodes escape "$d/escape.nodes" && module || return 1
   rm -rf "${mod:?}/shared" "${out:?}/forms"; mkdir -p "$mod/shared"; cp "$d/shared.go" "$mod/shared/"
   (cd "$mod" && "$root/bin/repr-go" read --full --goos linux --goarch amd64 --out "$out/forms" ./shared) > "$out/read.log" 2>&1 || { quiet < "$out/read.log" >&2; return 1; }
   mkdir -p "$d/forms/go/arbace/shared"

@@ -11968,12 +11968,18 @@ nothing holds against the source.
 **The litmus programs** (`test/core/bound/shared`): store buffering, message passing (each side the writer), load buffering,
 coherence of reads, an atomic add from both sides, a wait on a value from both sides, and two races, each for every order C asks.
 Go's side follows the delay at which the two bodies meet, so that both orders occur. `bin/core-kernel shared run` runs them as core
-programs, C on CR3's evaluator and Go on corego in one process; `shared ref` runs the same `shared.go` compiled. The numbers are
-in the slice's report; a forbidden outcome was seen 0 times in both.
+programs, C on CR3's evaluator and Go on corego in one process; `shared ref` runs the same `shared.go` compiled. On amd64:
 
-**The controls.** The static ones are `arbace.kernel.shared/controls`. An order lowered to plain on **C's** side is refused by the
+| run | rounds a test | rounds with both sides inside | torn pairs | forbidden outcomes |
+|---|---|---|---|---|
+| the two evaluators | 5,000 | 2,424 | 52 | 0 |
+| Go compiled | 200,000 | 107,949 | 271 | 0 |
+
+**The controls.** The static ones are `arbace.kernel.shared/controls` and `escape.c`, eleven C functions that each let an address
+out and are each refused. An order lowered to plain on **C's** side is refused by the
 check and not shown by a run: the evaluator's steps between two accesses outlast the store buffer. On **Go's** side it is refused
-too, and, let through in the compiled run, shows store buffering's forbidden outcome on amd64.
+too, and, let through in the compiled run, shows store buffering's forbidden outcome on amd64 (19 times in 2,000,000 rounds). A
+wait that reads its value before its lock stops both sides for ever.
 
 **The native back end** is not run: a lowered access is a call out of the image to the runtime, so a native image would test the
 same `sync/atomic` operations and not its own atomic instructions. An access in the image's own code needs templates for a place

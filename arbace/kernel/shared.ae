@@ -86,29 +86,31 @@
       "flat.atomic-cas" {:kind :rmw :ty ty :asked order :op :cas}
       nil)))
 
+;; the operations whose one result is what their regions yield
+(def ^:private yielding #{"scf.seq" "scf.if"})
+
+(defn- yields-of "The values op's regions' blocks yield." [op]
+  (for [g (:regions (k/op-opts op)) b (rest g) :let [y (last (k/block-ops b))] :when (and y (= "scf.yield" (str (k/op-name y)))) x (nth y 3)] x))
+
 (defn- flow
-  "Which values and slots of one code's operations ops hold a shared place's address: {VALUE PLACE}, a slot written with one only.
-  params the slots its parameters fill. A value or a slot that may hold a place's address or something else is ::mixed."
+  "Which values of one code's operations ops hold a shared place's address: {VALUE PLACE}, ::mixed one that may hold a place's
+  address or anything else. A fixpoint over the values and the slots (params the slots its parameters fill): nothing known yet,
+  then a place or ::other, then ::mixed."
   [ops params place-of]
-  (loop [vals {} slots (into {} (map (fn [s] [s ::other]) params))]
-    (let [join (fn [m k p] (let [q (get m k)] (assoc m k (cond (or (nil? q) (= p q)) p :else ::mixed))))
-          [v s] (reduce
-                  (fn [[v s] op]
-                    (let [r (first (nth op 1)) xs (nth op 3) at (bound/attrs op)
-                          yields (fn [] (for [g (:regions (k/op-opts op)) :let [y (last (k/block-ops (second g)))]
-                                              :when (= "scf.yield" (str (k/op-name y)))]
-                                          (get v (first (nth y 3)) ::other)))]
-                      (case (str (k/op-name op))
-                        "flat.global" (if-let [p (place-of (:static at))] [(assoc v r p) s] [v s])
-                        "place.set" (let [p (get v (first xs) ::other)] [(if (= p ::other) v (assoc v r p)) (join s (:slot at) p)])
-                        "place.get" (let [p (get s (:slot at) ::other)] [(if (= p ::other) v (assoc v r p)) s])
-                        ("scf.seq" "scf.if") (let [ps (when r (set (yields)))]
-                                               (cond (or (empty? ps) (= ps #{::other})) [v s]
-                                                     (= 1 (count ps)) [(assoc v r (first ps)) s]
-                                                     :else [(assoc v r ::mixed) s]))
-                        [v s])))
-                  [vals slots] ops)]
-      (if (= [v s] [vals slots]) v (recur v s)))))
+  (let [join (fn [m k p] (if (nil? p) m (let [q (get m k)] (assoc m k (if (or (nil? q) (= p q)) p ::mixed)))))]
+    (loop [vals {} slots (into {} (map (fn [s] [s ::other]) params))]
+      (let [[v s] (reduce
+                    (fn [[v s] op]
+                      (let [rs (nth op 1) r (first rs) xs (nth op 3) at (bound/attrs op) nm (str (k/op-name op))]
+                        (cond
+                          (= "flat.global" nm) [(join v r (or (place-of (:static at)) ::other)) s]
+                          (= "place.set" nm) (let [p (get v (first xs))] [(if r (join v r p) v) (join s (:slot at) p)])
+                          (= "place.get" nm) [(join v r (get s (:slot at))) s]
+                          (contains? yielding nm) [(if r (reduce #(join %1 r (get v %2)) v (yields-of op)) v) s]
+                          :else (let [p (if (some #(not (contains? #{nil ::other} (get v %))) (yields-of op)) ::mixed ::other)]
+                                  [(reduce #(join %1 %2 p) v rs) s]))))
+                    [vals slots] ops)]
+        (if (= [v s] [vals slots]) (into {} (remove #(= ::other (val %))) v) (recur v s))))))
 
 (defn lower-flat
   "The flat unit u of world w with its accesses to the places (a bound.shared's attributes each) the boundary's: {:unit :accesses
@@ -127,6 +129,8 @@
         code (fn [op]
                (let [fname (get fns (:fn (bound/attrs op)))
                      ops (mapv second (k/all-ops [op]))
+                     ;; the yields that leave into an operation flow does not follow
+                     lost (set (for [q ops :when (not (contains? yielding (str (k/op-name q)))) x (yields-of q)] x))
                      vals (flow ops (keep (fn [q] (when (= :slot (first q)) (second q))) (:params (bound/attrs op))) place-of)
                      bad (fn [p why] (.add ps (str "bound.shared " (if (map? p) (:sym_name p) "?") ": " fname " (" (where op) "): " why)))]
                  (first
@@ -144,6 +148,8 @@
                                  a (or (op-kinds o)
                                        (when-let [kd (and (= nm "core.call") (waits (get fns (:fn at))))] (when (map? p) {:kind kd :ty (str (:type p)) :asked "seq_cst"})))]
                              (cond
+                               (and (= "scf.yield" nm) (some #(contains? lost %) xs))
+                               (do (bad p "its address is yielded where the check cannot follow it") o)
                                (contains? #{"place.set" "scf.yield"} nm) o
                                (= ::mixed p) (do (bad p (str nm " of a value that may be a shared place's address or another's")) o)
                                (or (next held) (not= 0 i) (nil? a))
@@ -220,7 +226,10 @@
                             (not= (:type p) (getters (:method at)))
                             (.add ps (str "bound.shared " nm ": " w " (" (line call) "): " (:method at) " of a place declared " (:type p))))
                           [(:id (k/op-opts call)) [v p]])))
-        vars (into {} (keep (fn [[v p]] (when p [v p]))) (vals made))]
+        vars (into {} (keep (fn [[v p]] (when p [v p]))) (vals made))
+        ;; the variables that hold the flat world itself
+        flats (set (for [[_ o] (k/all-ops forms) :let [at (bound/attrs o)]
+                         :when (and (= "unit.global-get" (str (k/op-name o))) (string? (:type at)) (str/includes? (:type at) "coreshared."))] (:name at)))]
     (doseq [f forms
             :let [fname (if (= "core.func" (str (k/op-name f))) (str (second (surface (:form (bound/attrs f))))) "a declaration")
                   ops (mapv second (k/all-ops [f]))
@@ -240,6 +249,8 @@
                          (or (contains? #{"Call" "Wait32" "Wake32"} (:method xa)) (contains? made (:id (k/op-opts x)))))
             (.add ps (str "bound.shared: " fname " (" w ":" (line x) "): the flat world goes to " (k/op-name x)
                           (when (:method xa) (str " (" (:method xa) ")")) ", where the check cannot follow it")))))
+      (when (contains? flats (:global at))
+        (.add ps (str "bound.shared: " fname " (" w ":" (line o) "): the flat world's variable goes to " nm ", where the check cannot follow it")))
       ;; a place's variable
       (when-let [p (and (not= "unit.global-get" nm) (get vars (or (:global at) (when (str/starts-with? nm "unit.global") (:name at)))))]
         (bad p o (str "its pointer's variable goes to " nm ", where the check cannot follow it")))
@@ -377,11 +388,38 @@
    ["escape-go" "Go gives x's pointer to a function of its own"
     #(update % :go-unit edit-first (fn [o] (if (= "atomic/LoadInt32" (:callee (bound/attrs o))) (with-attrs o (fn [a] (assoc a :callee "leak"))) o)))
     #"bound.shared ready: rounds \(go:.*\): its address goes to core.call \(leak\), where the check cannot follow it"]
+   ["escape-go-variable" "Go takes the address of x's variable"
+    #(update % :go-unit edit-first (fn [o] (if (= "failed" (:global (bound/attrs o))) (with-attrs o (fn [a] (assoc a :global "x"))) o)))
+    #"bound.shared x: judge \(go:.*\): its pointer's variable goes to place.ref, where the check cannot follow it"]
+   ["go-world-variable" "Go sets the variable that holds the flat world"
+    #(update % :go-unit edit-first (fn [o] (if (= "failed" (:global (bound/attrs o))) (with-attrs o (fn [a] (assoc a :global "c"))) o)))
+    #"bound.shared: judge \(go:.*\): the flat world's variable goes to place.ref, where the check cannot follow it"]
    ["go-world" "Go calls a method of the flat world the check does not know"
     #(update % :go-unit edit-first (fn [o] (if (= "Call" (:method (bound/attrs o))) (with-attrs o (fn [a] (assoc a :method "Place"))) o)))
     #"the flat world goes to core.call \(Place\), where the check cannot follow it"]
    ["undeclared" "v declared by no bound.shared" (fn [p] (update p :places (fn [ps] (filterv #(not= "v" (:sym_name %)) ps))))
     #"bound.shared \"v\": go \(\d+\): declared by no bound.shared"]])
+
+(def escapes
+  "test/core/bound/shared/escape.nodes (escape.c by ci's builder): C's ways out, each function refused, and what is no way out."
+  {:file "test/core/bound/shared/escape.nodes" :places #{"x" "turn"} :fine {"fine" 2}})
+
+(defn- escape-rows [root p]
+  (let [u (kc/raise (kc/read-program (slurp (str root "/" (:file escapes)))) "escape.nodes" {:crop :c :nodes "escape"})
+        given {:load :seq-cst :store :seq-cst :wait :seq-cst}
+        judged (fn [u] (lower-flat u "c" (for [q (:places p) :when (contains? (:places escapes) (:sym_name q))] (assoc q :access {"c" given}))))
+        r (judged u)
+        ;; a control: every conditional an operation the check does not follow
+        looped (judged (assoc u :forms (k/map-ops (fn [o] (if (= "scf.if" (str (k/op-name o))) (apply list (assoc (vec o) 2 'scf.other)) o)) (:forms u))))
+        lost (first (filter #(re-find #": fine \(.*yielded where the check cannot follow it" %) (:problems looped)))
+        names (sort (for [op (:forms u) :let [n (:sym_name (bound/attrs op))] :when (and n (str/starts-with? n "esc_"))] n))
+        missed (remove (fn [n] (some #(str/includes? % (str " " n " (")) (:problems r))) names)
+        fine (into {} (filter #(contains? (:fine escapes) (key %))) (frequencies (map :fn (:accesses r))))
+        wrong (filter (fn [q] (some #(str/includes? q (str " " % " (")) (keys (:fine escapes)))) (:problems r))]
+    [["escapes" (and (seq names) (empty? missed)) (if (seq missed) (str "not refused: " (str/join " " missed)) (str (count names) " functions of escape.c, each refused by name"))]
+     ["escape static" (boolean (some #(str/includes? % "its address is a static object's initial value") (:problems r))) "a static whose initial value is a place's address refused"]
+     ["no escape" (and (= fine (:fine escapes)) (empty? wrong)) (if (seq wrong) (first wrong) (str "one place through a variable and a conditional: " (k/pr-data fine) " accesses"))]
+     ["control escape-yield" (boolean lost) (or lost "not refused")]]))
 
 (defn check "The rows [NAME OK? TEXT] of the check." [root]
   (let [p (load-shared root) j (judge p)
@@ -390,6 +428,7 @@
         cp (class-problems (:classes j) record)
         dropped (class-problems (:classes j) (vec (remove #(= :c-relaxed (:class %)) record)))]
     (concat
+      (escape-rows root p)
       [["unit" (and (= (:text p) (k/print-unit (:unit p))) (every? #(contains? known (k/op-name %)) (:forms (:unit p))))
         (str (:file program) ": its text canonical, its operations defined (test/core/bound.edn)")]
        ["accesses" (empty? (:problems j)) (if (seq (:problems j)) (str/join "\n        " (:problems j))
