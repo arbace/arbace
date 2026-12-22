@@ -3160,3 +3160,347 @@ and the comments before a form are the form's predecessor's layer.
   units' (about 30% of their text).
 - *Recommended and carried: (a).*
 
+
+## 17. CR10: attachment, a crop's reader and printer over a pipe
+
+CR10 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17): **CRS19 (c)**, readers and printers as separately compiled crop
+programs attached as processes that speak CR6's encoded forms over a pipe; (a), the evaluated namespaces in the REPL's own
+process, kept for development; (b), compiled into the executable, for the core and its evaluator (doc/CORE-SURVEY.md §4.6).
+Queue 681. This section is the protocol (§17.1-§17.7), written before the pilot, then the pilot's record (§17.8 onwards).
+**Nothing in a DECISION block (§17.7) is taken**: what is built carries the recommendations, marked with their names.
+
+### 17.1 The parts
+
+- **The server**: a crop program, a process whose entry is `arbace.attach.server` with the crop's name (`-m arbace.attach.server
+  c`). It serves one crop's verbs, one request after the other, for as long as its standard input is open. Its standard output
+  carries the protocol and nothing else; its standard error is its log.
+- **The client**: `arbace.attach` in the REPL's process. `(attach :c)` starts a server and checks its hello; `(detach :c)`
+  stops it; `(attached)` lists the attachments; `(request :c REQ)` sends one request and returns its reply's value or throws.
+  `arbace.attach/read` routes a crop's read through its attachment when there is one, else runs the crop's reader in process
+  (§17.6).
+- **Which executable serves** (CR10-A4, ruled (a)): the crop's compiled program when `ARBACE_ATTACH_<CROP>` names one (the
+  main host's build, stored by its key, §17.9; `bin/core-kernel attach path CROP` prints the store's program at the checkout's
+  key), else the client's own executable (`ARBACE_HOST_EXE`, else `/proc/self/exe`) run with the server's entry: the same
+  protocol, the crop's namespaces as that executable loads them (compiled when it embeds them and the checkout's sources are
+  the same, else evaluated: `RT.load`'s `toolSource`). A compiled program built from other sources than the checkout's is
+  refused at its hello (CR10-A10).
+
+### 17.2 The frames
+
+```
+stream  := frame*
+frame   := length:u32 (little-endian) aeb:byte{length}        length ≥ 4, at most 2^30; an .aeb file of CR6 (§16.2)
+```
+
+Every message is one CR6 `.aeb` file (container 1), its units named as below, its dialects section naming the dialect
+`attach` at its version and the crop's forms dialect at its version (`c-forms`, `mlir`; `test/core/dialects.edn`). The length
+says where the message ends without parsing it (CR10-A1); the reader of a frame refuses a length out of range and a stream that
+ends inside a frame.
+
+### 17.3 The messages (dialect `attach`, version 1)
+
+Each message's first unit holds one map, its head; the units after it hold the large values, so that a crop's forms are units by
+CR6's rule (each with its keys) and a reader can decode one without the others (CR10-A5).
+
+| message | from | units |
+|---|---|---|
+| hello | server, once, first | `[:hello]` `{:protocol 1 :crop :c :verbs [:read :print] :pid N :root ROOT :key K}` |
+| request | client | `[:request]` `{:id N :verb V ...arguments}`, then the arguments' units (§17.4) |
+| reply | server | `[:reply]` `{:id N :status S ...}`, then the value's units (§17.4) |
+
+- `:id` counts the client's requests from 1; a reply answers the request just sent (one request at a time, CR10-A2), and a reply
+  whose `:id` is not that request's is refused (`:protocol`).
+- `:status :ok`: the verb's value, whole: a reader's error (C's `{:error [...]}`, `{:refused CLASS :message M}`, MLIR's
+  `{:error {:line :col :msg}}`, `{:custom ...}`) is a value like its forms, given as the in-process reader gives it.
+  `:status :thrown`: the verb threw; `{:message M :class C :data D}`, D the exception's data when it encodes, and the client
+  throws `ex-info` with M and D (CR10-A3 for what follows). `:status :unknown-verb`.
+- `:key` is the SHA-256 of the crop's reader's and printer's sources (`arbace.attach/crop-sources`: the crop's reader,
+  `arbace/attach*`, `bin/lib/attach/program.bash`; each file's path and bytes, in path order), and `:key-from` says whose:
+  `:build`, a compiled program's own key, embedded when it was built (CR10-A10 (a)); `:checkout`, computed at start from the
+  checkout the server reads (`:root`), by any other executable. The client computes the checkout's key and refuses at the
+  hello, as a version mismatch, a server whose key or root differs (CR10-A9); a `:build` key that differs is a stale program,
+  refused with both keys and the command that builds the current one.
+
+### 17.4 A value as units
+
+A map value V of a reply (or a request's argument map) is written as: the head holds V without its `:forms` and `:units`;
+V's `:forms` (a vector of forms) is the unit `[:forms]`, its forms that unit's forms; each entry `NAME → U` of V's `:units` (C's
+header units) is the unit `[:unit NAME]`, whose forms are `U` without its `:forms` followed by `U`'s forms, and the head's
+`:attach/units` names them in order (an empty vector for an empty `:units`, absent when V has none: §17.8). The receiver puts V
+back from the head and those units. Every value keeps its metadata at every depth and its positions (CR6's tags 12 and 18), so
+the forms are the in-process reader's, `=` and printed, metadata included. A value that is not a map is the head's `:value`.
+
+The verbs of the pilots:
+
+| crop | verb | arguments | value |
+|---|---|---|---|
+| C | `:read` | `:path` (absolute, or relative to `:base`), `:base`, `:opts` (gcc's options as repr/c's `file-config` takes them), `:std` (the default standard), `:full`, `:musl` (musl's own configuration, `arbace.c.musl/config`), `:include-inside`, `:reentry`, `:asm-units` (repr/c's dynamic settings) | `arbace.repr.c/read-c`'s map |
+| C | `:print` | `:file-form`, `:forms` | the unit's C text (`arbace.repr.c/print-c`) |
+| MLIR | `:read-section` | `:text` | `arbace.repr.mlir/read-section`'s map (`:forms`, `:layer`; or `:custom`, `:error`) |
+| MLIR | `:print-section` | `:forms` | the section's generic print |
+| any | `:ping` | none | `:pong` |
+
+The server's controls (§17.5), refused unless the server runs with `ARBACE_ATTACH_CONTROLS=1` (CR10-A7): `:sleep` (`:ms`, then
+`:pong`), `:truncate` (half a reply's frame, then exit), `:garble` (a reply with one byte of its unit flipped), `:exit` (exit 3
+without a reply); and under the same variable two forged hellos, `ARBACE_ATTACH_FORGE_VERSION=N` (the `attach` dialect at
+version N), `ARBACE_ATTACH_FORGE_KEY=K` (another `:key` from the checkout, a stale server) and
+`ARBACE_ATTACH_FORGE_BUILD_KEY=K` (the hello a compiled program built at key K sends, `:key-from :build`).
+
+### 17.5 Failures: refused, never a hang
+
+Every failure throws `ex-info` whose message begins `attach :CROP:` and whose data holds `:attach/crop`, `:attach/class`, the
+request's `:attach/id` and verb, and the server's last standard error (at most 4 KiB, kept by a thread that drains it):
+
+| class | when |
+|---|---|
+| `:start` | the server cannot be started, or no hello within the start-up deadline |
+| `:version` | the hello's container or dialect versions are not this client's (CR6's refusal, `enc/decode-file`), or its `:protocol`, `:crop`, `:root` or `:key` |
+| `:died` | the server's output ends between frames (its exit status named) |
+| `:truncated` | the output ends inside a frame (the bytes read and the length announced) |
+| `:malformed` | a frame's length out of range, or bytes CR6 refuses (a key, the digest, a tag, ...): CR6's message |
+| `:protocol` | a reply's `:id` not the request's, a unit a reply must have missing |
+| `:deadline` | no reply within the request's deadline (`:deadline-ms`, default 120 s; start-up 60 s; CR10-A6) |
+| `:detached` | a request to a crop with no attachment, or one closed after a failure |
+| `:unknown-verb` | the reply's status `:unknown-verb` (the server goes on: not a failure of the attachment) |
+
+A thread reads the server's output frame by frame into a queue; the client waits on the queue with the deadline, so a server
+that hangs or writes half a frame costs the deadline, never more. After any failure the client stops the server (its process
+destroyed) and closes the attachment: a later request refuses (`:detached`) until `(attach :CROP)` again (CR10-A3). A request's
+`:thrown` is not a failure of the attachment: the server goes on.
+
+### 17.6 At the REPL
+
+`(arbace.attach/attach :c)` (options `{:exe PATH :deadline-ms N :start-ms N :env {...}}`), `(detach :c)`, `(attached)`.
+`(arbace.attach/read :c ARGS)` reads through the attachment when `:c` is attached, else in process with the same function the
+server runs (`arbace.attach.c/read-local`), so the two paths' values are comparable by construction. C's REPL reads its headers
+(`c/include`, `arbace.c.repl/include!`) through `arbace.attach/read`, so `(attach :c)` routes the REPL's C reads through the
+server.
+
+### 17.7 Decisions for the user (CR10-A1 to CR10-A9)
+
+Ruled (the user, 2026-12-17): A1 to A9 as carried, each (a).
+
+**DECISION CR10-A1: the frame.**
+- (a) **A 4-byte little-endian length, then one `.aeb`**: the reader knows where a message ends before it decodes it, a
+  truncated message is told from a malformed one, and a corrupt message never desynchronizes the stream past its frame.
+- (b) No frame: the `.aeb`'s own header and section lengths delimit it (the reader parses the sections' framing as it reads).
+- (c) Text: one encoded message a line, base64.
+- *Recommended: (a).*
+
+**DECISION CR10-A2: requests in flight.**
+- (a) **One at a time**: a request, its reply, the next; `:id` checks the pairing. A crop program serves one REPL.
+- (b) Pipelined: several requests in flight, replies by `:id`, a server's own threads: faster for a corpus, more states.
+- *Recommended: (a)*; (b) when a corpus run measures the pipe's idle time worth it (run N servers instead, one per thread).
+
+**DECISION CR10-A3: after a failure.**
+- (a) **The server stopped and the attachment closed**; a later request refused until `(attach :CROP)` again. No request is
+  retried and no read silently changes path.
+- (b) A fresh server started on the next request (the failed request still refused).
+- (c) The in-process reader used for the failed request: never a refusal at the REPL, but two paths behind one name.
+- *Recommended: (a).* A corpus run attaches again itself, and says so in its counts.
+
+**DECISION CR10-A4: which executable serves.**
+- (a) **The crop's compiled program when `ARBACE_ATTACH_<CROP>` names one, else the REPL's own executable** running
+  `arbace.attach.server`: the protocol is the same, the light host serves while the compiled program is the main host's build.
+- (b) Only a compiled crop program: no attachment without the build.
+- *Recommended: (a).* **Ruled (a)**; the program named by its path, stored by its key (CR10-A10, A13).
+
+**DECISION CR10-A5: a value's units.**
+- (a) **The head and the large values as units** (§17.4): a C read's header units are units by CR6's rule, keyed, decodable one
+  at a time.
+- (b) One unit holding the whole value: simplest, a large read one unit.
+- *Recommended: (a).*
+
+**DECISION CR10-A6: the deadlines.**
+- (a) **Start-up 60 s, a request 120 s, both per attachment and per request (`:deadline-ms`)**, the environment's
+  `ARBACE_ATTACH_DEADLINE_MS` and `ARBACE_ATTACH_START_MS` over the defaults.
+- (b) A deadline proportional to the request's size (bytes of the file).
+- *Recommended: (a)*; (b) if a corpus's largest files need it.
+
+**DECISION CR10-A7: the server's controls.**
+- (a) **Verbs of the server (`:sleep`, `:truncate`, `:garble`, `:exit`), refused unless `ARBACE_ATTACH_CONTROLS=1`**: the
+  negative controls run the real server and client.
+- (b) A separate fake server for the controls: the real server has no control verbs; the controls test a program that is not
+  the one attached.
+- *Recommended: (a).*
+
+**DECISION CR10-A8: the second crop.**
+- (a) **MLIR's reader** (`arbace.repr.mlir/read-section`): a reader of another kind than C's: text in (a section, no file
+  system, no preprocessor, no host configuration), its errors positions (`{:line :col :msg}`), its value a layer beside the
+  forms. (Corrected by the pilot, §17.8: repr/mlir is not one of `arbace_crop_paths`, as this line said; stage 0 evaluates it
+  here because the checkout's sources are not the seed's.)
+- (b) Go's native reader: Go's `go/parser` compiled into the executable with goi's checker, its packages loaded through
+  `tamago/goroot` and `arbace.box.plan` (entangled, CLAUDE.md "Parked and entangled": no new code may depend on them).
+- *Recommended: (a).*
+
+**DECISION CR10-A9: a stale server.**
+- (a) **The hello's `:root` and `:key` (the SHA-256 of the crop's reader's sources) the client's own, else refused as
+  `:version`**: a server of another checkout, or of other sources, is refused. (As first written, a compiled program's key was
+  the checkout's it reads, on the reasoning that it reloads changed sources from the checkout; `toolSource` does not cover
+  `arbace/mlir/` or `arbace/attach*`, so a compiled program sends its build's key instead: CR10-A10.)
+- (b) No check beyond the dialects' versions.
+- *Recommended: (a).* **Ruled (a).**
+
+### 17.8 The pilot (C, then MLIR), and its light proof
+
+**What is built.** `arbace/attach.ae` (the client and the protocol's frames and messages), `arbace/attach/server.ae` (the
+server's loop, its controls), `arbace/attach/c.ae` and `arbace/attach/mlir.ae` (each crop's verbs: `read-local` and
+`print-local`, the one function both paths run), `arbace/attach/check.ae` (the proof), `bin/core-kernel attach` (its verbs),
+`bin/lib/attach/program.bash` (the compiled program's directory, §17.9), the dialect `attach` 1 in `test/core/dialects.edn`, the
+gate step `core-attach` (`:full`, CR10-A11). C's REPL reads its headers through `arbace.attach/read` (`arbace.c.repl/include!`):
+with no attachment the same `read-c` call in process as before (`bin/ci repl-session` passes), with `(attach :c)` through the
+server. A request names every reader setting it needs: an absent `:include-inside`, `:reentry` or `:asm-units` is false, the
+settings' defaults, so the server's value never depends on a binding of the client's (CR10-A12).
+
+**The second crop: MLIR** (CR10-A8 (a)). Its reader differs from C's in kind: text in (a section; no file system, no
+preprocessor, no host configuration), errors as values with positions (`{:error {:line :col :msg}}`), a layer beside the forms
+that prints the section back byte for byte. Go's native reader (b) stays out: it needs `tamago/goroot` and `arbace.box.plan`.
+
+**The values travel whole.** The first slice found one difference: a C read whose `:units` map was empty came back without
+`:units` (`{}` against `nil`), since §17.4's units cannot say "an empty map". The head now carries `:attach/units`, the units'
+names in order (an empty vector for `{}`), and the receiver refuses a named unit that is missing (`:protocol`); with it every
+item of every slice is the same both ways.
+
+**The proof's judge.** Each item read in process (`read-local`) and through the server (`arbace.attach/read` over the pipe),
+then: `=`; CR6's `enc/difference` (kinds and metadata at every depth, so positions included); for C, `rc/unit-texts`, the `.ae`
+texts of the unit and its header units, byte for byte. An item whose read throws is judged by its message both ways.
+
+**The light proof** (the VM, arm64, 8 cores shared, at most two jobs; stage 0 serving, `ARBACE_HOST_EXE`; 2026-12-17 UTC):
+
+| what | when (UTC) | items | same both ways |
+|---|---|---|---|
+| `bin/core-kernel attach check`: the samples, C's REPL, the ten controls | 13:21:02-13:21:32 | 16 judged | 16 ok |
+| torture-execute, every 10th of 1672 (`attach lists`: repr/c's ppcheck lists) | 13:18:48-13:19:50 | 168 (167 forms, 1 error) | 168 |
+| torture-compile, every 40th of 1791 | 13:22:24-13:22:46 | 45 forms | 45 |
+| torture-execute-mirror, every 10th of 101 | 13:22:24-13:22:46 | 11 forms | 11 |
+| musl 1.2.6's sources, every 20th of 1330 (musl's own configuration, `:include-inside` as ci reads them) | 13:17:29-13:18:44 | 67 forms | 67 |
+| MLIR's core tier, every 40th section of 9343 (`test/mlir/corpus-tier.tsv`, llvm-project 23.1.5's `mlir/test`) | 13:23:28-13:24:06 | 234 (222 forms, 12 errors) | 234 |
+
+The controls (`attach check`; each refused with its class, its message beginning `attach :c:`, within its bound):
+
+| control | class | message (after `attach :c: `) | time |
+|---|---|---|---|
+| a killed server (`kill -9` its pid, then a request) | `:died` | the server died before request 1 (ping) (Stream closed, exit status 137) | 1 ms |
+| a truncated reply (`:truncate`) | `:truncated` | a truncated reply to request 1 (truncate): 115 of 227 bytes, then the end (exit status 4) | 8 ms |
+| a version mismatch (`ARBACE_ATTACH_FORGE_VERSION=2`) | `:version` | version mismatch: the start-up (its hello): enc: dialect attach version 2: this reader is built for version 1 at byte 7 | 1.2 s (the server's start) |
+| a stale server (`ARBACE_ATTACH_FORGE_KEY=0000`) | `:version` | version mismatch: the server's key is "0000", this client's "2a0fc3..." | 1.3 s |
+| a stale program (`ARBACE_ATTACH_FORGE_BUILD_KEY=1111`, CR10-A10; added after the pilot) | `:version` | version mismatch: a stale program, EXE: built from sources at key 1111, the checkout's are at key 1aa514... (bin/core-kernel attach build c) | 1.2 s |
+| then a program at the checkout's key (the same variable, the key `attach key c` prints) | (none) | attached, `:key-from :build` | 1.2 s |
+| a request past its deadline (`:sleep` 30 s, `:deadline-ms` 500) | `:deadline` | request 1 (sleep) past its deadline of 500 ms: the server stopped | 505 ms |
+| a garbled reply (`:garble`) | `:malformed` | a malformed reply: request 1 (garble): enc: unit [:reply]'s bytes do not hash to its by-name key at byte 139 | 10 ms |
+| an exit mid-request (`:exit`) | `:died` | the server died during request 1 (exit) (exit status 3) | 6 ms |
+| a request after a failure | `:detached` | closed after a failure (died): (attach :c) again | 0 ms |
+| a control verb with the controls off | `:unknown-verb` | the server has no verb :sleep | 3 ms |
+| then a `:ping` on the same attachment | (none) | `:pong`: an unknown verb does not close it | 1 ms |
+
+**Speed, both ways** (one path a process, so that each peak is its own: `corpus ... local` and `corpus ... attached`, the
+attached run's client given a list so that it loads no crop; files a second over the reads alone; start-up: the in-process
+reader's namespaces loaded, or the server started to its hello; peak: VmHWM). Runs 13:13:24-13:16:00 and 13:22:59-13:24:06:
+
+| slice | in process | attached (the server's reader / the rest) | start-up: in process, server | peak: in process; server, client |
+|---|---|---|---|---|
+| torture-execute, 168 | 27.2 s, 6.2 a second | 31.3 s, 5.4 a second (28.0 s / 3.2 s: 19 ms a file) | 0.66 s, 1.16 s | 952 MiB; 952 MiB, 726 MiB |
+| musl, 67 | 37.5 s, 1.8 a second | 39.8 s, 1.7 a second (35.2 s / 4.6 s: 69 ms a file) | 0.66 s, 1.11 s | 1190 MiB; 1176 MiB, 773 MiB |
+| MLIR core tier, 234 sections | 1.37 s, 171 a second | 3.7 s, 63 a second (1.66 s / 2.1 s: 9 ms a section) | 5.1 s, 6.1 s | 1357 MiB; 1469 MiB, 723 MiB |
+
+What the numbers say. The reader's own time is the same on both paths (the server is the same executable running the same
+namespaces). The attachment's cost is the messages: encoding the reply's units (a C read's header units are most of its bytes),
+the pipe, and decoding with CR6's checks (keys, digest): 19 ms a torture file, 69 ms a musl source (its many header units),
+9 ms an MLIR section, so a fast reader (MLIR's 6 ms a section) runs at about a third of its in-process rate, a slow one (C's)
+at 87-95 %. The empty stage-0 process's peak is about 663 MiB (`corpus c list:/dev/null local`), so the client's share of an
+attached run is 60-110 MiB over it, while the server holds the reader's memory: the REPL's process no longer grows with the
+crop's reader. Start-up: C's namespaces load in 0.66 s (by that time stage 0's compiled image; the server's 1.1 s is the
+process's start and its hello on top), MLIR's in 5.1 s (repr/mlir and `arbace/mlir/` evaluated: the checkout's are not the
+seed's), paid once an attachment. A compiled crop program (§17.9) changes the server's columns only; its numbers are the main host's.
+
+### 17.9 The compiled crop program, and the main host's runs
+
+The server as a crop program of its own is a user's program of `bin/arbace-go --build-program` (REAP7, doc/go/BUILD.md, "A
+user's program"; RF14a's machinery, `bin/lib/repr-rust/compiled.bash`): `bin/core-kernel attach program CROP DIR` writes its
+directory (`program.edn` `{:main attachexe.main :name "attach-CROP"}`, `src/attachexe/main.ae` requiring the attachment's
+namespaces, its `-main` arbace.main's, so the program runs `-m arbace.attach.server CROP` as the arbace executable does), and
+`bin/core-kernel attach build CROP` builds it. No source is copied: C's and MLIR's readers and `arbace/attach*` are none of
+`arbace_crop_paths`, so the shipped build of the checkout compiles them. The client runs it with `ARBACE_ATTACH_<CROP>` naming
+it (CR10-A4). Not built on the VM (a base build, c2j, j2g and Go's build are heavy).
+
+**Stored by key** (CR10-A10 (a), the user 2026-12-17), as RF14a stores the Rust front (`rf_exe_store`, `rf_exe_build`,
+`rf_exe_path`): the key is the crop's `arbace.attach/source-key` (`bin/core-kernel attach key CROP`), the one a server's hello
+compares; `attach build CROP` builds into the main checkout's `.tmp/attach-exe/KEY24/attach-CROP`, with `KEY24.key` (the whole
+key) and `KEY24.build.log` beside, and keeps a program already there at the checkout's key; `attach path CROP` prints the
+store's program at the checkout's key, or fails naming the build command. The key is embedded: the program's
+`src/attachexe/main.ae` holds it and sets `arbace.attach/build-key` before the server starts, so its hello sends `:key K
+:key-from :build`, and a program whose sources were since edited is refused as a stale program (§17.3). On the VM the program
+directory's entry was run evaluated on stage 0 (`-p DIR/src -m attachexe.main -m arbace.attach.server c`): at the checkout's
+key it attached and read; at a key of zeros it was refused, `version mismatch: a stale program, EXE: built from sources at key
+000...0, the checkout's are at key 1aa514... (bin/core-kernel attach build c)`. The gate's control forges the build key
+(`ARBACE_ATTACH_FORGE_BUILD_KEY`): stale refused, current attached (§17.8's table).
+
+The main host's runs (x86_64; each from the checkout, the musl tree by `bin/ci musl ensure`, MLIR's by `bin/repr-mlir corpus
+src`):
+
+```
+bin/core-kernel attach check
+bin/core-kernel attach lists .tmp/attach-lists
+for id in torture-execute torture-execute-mirror torture-compile; do
+  bin/core-kernel attach corpus c torture:.tmp/attach-lists/$id both 1; done
+bin/core-kernel attach corpus c list:.tmp/attach-lists/musl.list both 1
+bin/core-kernel attach corpus mlir tier:.tmp/mlir/src/llvm-project-23.1.5.src/mlir both 1
+# the compiled programs into the store by key (kept when there), then every corpus again attached to them
+bin/heavy-lock bin/core-kernel attach build c
+bin/heavy-lock bin/core-kernel attach build mlir
+export ARBACE_ATTACH_C=$(bin/core-kernel attach path c) ARBACE_ATTACH_MLIR=$(bin/core-kernel attach path mlir)
+bin/core-kernel attach check
+for id in torture-execute torture-execute-mirror torture-compile; do
+  bin/core-kernel attach corpus c torture:.tmp/attach-lists/$id both 1; done
+bin/core-kernel attach corpus c list:.tmp/attach-lists/musl.list both 1
+bin/core-kernel attach corpus mlir tier:.tmp/mlir/src/llvm-project-23.1.5.src/mlir both 1
+bin/core-kernel attach corpus c list:.tmp/attach-lists/musl.list attached 1     # the speed's third column: compiled server
+bin/core-kernel attach corpus mlir tier:.tmp/mlir/src/llvm-project-23.1.5.src/mlir attached 1
+```
+
+With `ARBACE_ATTACH_C` set, `attach check`'s controls run the compiled program (`ARBACE_ATTACH_CONTROLS=1` reaches it as any
+server); its forged-key controls then test the compiled program's hello.
+
+ESTIMATED from the VM's rates, one thread: torture's 3564 files about 20 min both ways, musl's 1330 about 25 min, MLIR's 9343
+sections about 4 min.
+
+### 17.10 Decisions the pilot adds (CR10-A10 to CR10-A13)
+
+Ruled (the user, 2026-12-17): A10 (a), built as §17.9 says; A11 and A12 as carried. A13 is open.
+
+**DECISION CR10-A10: a stale compiled program.** As the pilot first built it, the hello's `:key` was computed by the server
+from the checkout's files at start. For the namespaces `RT.load`'s `toolSource` reloads (`arbace/repr/`, `arbace/c/`) that is what the server runs; for
+`arbace/mlir/` and `arbace/attach*` a compiled program runs its own, so a program built before an edit would pass the check.
+- (a) **The program stored by its sources' key** (as RF14a's `rf_exe_store`: the key of `arbace/attach*` and the crop's
+  reader's sources, the program built into `KEY24/attach-CROP` with `KEY24.key` beside), its key embedded at the build and
+  sent in the hello; the client refuses a program whose key is not the checkout's.
+- (b) As built: the key computed at start from the checkout (right on stage 0, which evaluates every changed namespace here).
+- (c) `toolSource` extended to `arbace/mlir/` and `arbace/attach/` (RT's loader changes: keyed, every executable rebuilt).
+- *Recommended: (a)*, with the compiled program's first build on the main host. **Ruled (a)** (the user, 2026-12-17: before
+  the first program is built); built in §17.9.
+
+**DECISION CR10-A11: the attachment in the gate.**
+- (a) **Its own step, `core-attach`, `:full`** (`bin/core-kernel attach check`: seconds; inputs the attachment's sources, C's
+  and MLIR's, the encoding and its dialects), the whole corpora both ways a night's.
+- (b) Inside `core-kernel`'s default run.
+- (c) None until the compiled program is built.
+- *Recommended: (a).* **Ruled (a)**: the step in `test/gate/steps.edn` (no night step yet).
+
+**DECISION CR10-A12: a request's reader settings.**
+- (a) **The request names every setting its read needs; an absent one is false (the defaults)**: the server's value never
+  depends on the client's bindings, and the REPL's read is the same request whichever path serves it.
+- (b) The client's current bindings of repr/c's dynamic settings sent with every read.
+- *Recommended: (a).* **Ruled (a).**
+
+**DECISION CR10-A13: which compiled program, when `ARBACE_ATTACH_<CROP>` is unset.** The client could find the store's program
+at the checkout's key itself: it computes that key for the hello already, and the store's layout is fixed.
+- (a) **The variable names a path, as now; `bin/core-kernel attach path CROP` prints the store's one**
+  (`ARBACE_ATTACH_C=$(bin/core-kernel attach path c)`): the client never looks for a program, and an unset variable is always
+  the REPL's own executable.
+- (b) `ARBACE_ATTACH_<CROP>=compiled`, as RF14a's `RF_EXE=compiled`: the client takes the store's program at the checkout's
+  key, and refuses (`:start`) when there is none. The client then knows the store's place (the main checkout's `.tmp/`, from
+  git's common directory).
+- (c) The store's program whenever it is there and the variable is unset, else the REPL's own executable: the fastest server
+  without a setting, but which executable serves changes with the store's contents, silently (against A3's "no read silently
+  changes path").
+- *Recommended: (a)*, then (b) if the REPL is to attach compiled programs routinely. Carried: (a).

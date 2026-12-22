@@ -1,0 +1,35 @@
+(ns arbace.attach.c
+  "CR10's C pilot (doc/core/SPEC.md §17.4): repr/c's reader and printer as the attached server's verbs, and the same
+  functions in process (`read-local`), so that the attached reader's value and the in-process one come from one function.
+  :read is arbace.repr.c/read-c under the request's configuration: the host's (test/c/host) with the file's options, or
+  musl's own (:musl, arbace.c.musl/config), and repr/c's dynamic settings (:include-inside, :reentry, :asm-units) bound as the
+  request says, an absent one false (their defaults: the request names every setting its read needs, so that the server's value
+  never depends on a binding of the client's); :print is arbace.repr.c/print-c."
+  (:require [arbace.repr.c :as rc]
+            [arbace.repr.c.host :as host]
+            [arbace.repr.c.convert]
+            [arbace.repr.c.pp]))
+
+(set! *warn-on-reflection* true)
+
+(defn- root ^String [] (or (System/getenv "ARBACE_ROOT") (System/getProperty "user.dir")))
+
+(def ^:private host* (delay (host/load-host (str (root) "/test/c/host"))))
+
+(defn read-local
+  "repr/c's read of {:path :base :opts :std :full :musl :include-inside :reentry :asm-units}: read-c's map ({:ns :file-form
+  :forms :units}, {:error [...]}, {:refused C :message M})."
+  [{:keys [path base opts std full musl include-inside reentry asm-units]}]
+  (let [h @host*
+        [fc cfg] (if musl
+                   ((requiring-resolve 'arbace.c.musl/config) h (root))
+                   (let [fc (host/file-config (vec opts) (or std "gnu23"))] [fc (host/config h fc (or base "."))]))]
+    (binding [arbace.repr.c.convert/*include-inside* (boolean include-inside)
+              arbace.repr.c.pp/*reentry* (boolean reentry)
+              rc/*asm-units* (boolean asm-units)]
+      (rc/read-c cfg fc path (boolean full)))))
+
+(defn print-local "repr/c's print of {:file-form :forms}: the unit's C text." ^String [{:keys [file-form forms]}]
+  (rc/print-c file-form forms))
+
+(def verbs {:read read-local :print print-local})

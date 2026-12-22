@@ -1,0 +1,264 @@
+(ns arbace.attach.check
+  "CR10's proof (doc/core/SPEC.md §17.8): bin/core-kernel attach.
+
+  check ROOT            the samples read in process and through the attached server, the same values (=, and CR6's judge:
+                        metadata at every depth) and C's .ae texts byte for byte; the printers both ways; an error both ways
+                        the same; C's REPL reading its header through the attachment; the negative controls (a killed server, a
+                        truncated reply, a version mismatch, a stale program and a current one, a stale server, a request past
+                        its deadline, a garbled reply, a server that exits mid-request, a request after a failure, a control
+                        verb with the controls off), each refused with its class and message within its bound
+  key CROP              the crop's key (CR10-A10): its sources' SHA-256, a compiled program's store key and build key
+  corpus CROP SPEC MODE [STEP]
+                        a read corpus: C's torture:DIR (bin/repr-c's ppcheck lists: DIR/base.txt, DIR/gcc.list) or musl
+                        (arbace.c.musl/sources), MLIR's tier:SRC (test/mlir/corpus-tier.tsv's sections under SRC); every
+                        STEP-th item, or list:FILE (one {:id :args} a line, as MODE list prints them); MODE both (each read
+                        both ways and judged), local or attached (one path, for its speed and memory), list (the items printed,
+                        so that an attached run's process loads no crop to list them). One line a failure, then the totals:
+                        items, judged the same, files a second each way, the server's start-up, the processes' peak memory"
+  (:require [arbace.attach :as at]
+            [arbace.kernel.enc :as enc]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- ms ^long [^long t0] (quot (- (System/nanoTime) t0) 1000000))
+
+(defn- vm-hwm
+  "A process's peak resident memory (/proc/PID/status's VmHWM), in KiB, or nil."
+  [pid]
+  (try (when-let [[_ v] (re-find #"VmHWM:\s*(\d+)" (slurp (str "/proc/" pid "/status")))] (Long/parseLong v))
+       (catch Throwable _ nil)))
+
+(defn- outcome
+  "f's value, or [:thrown MESSAGE] (the thrown message, as the in-process reader's caller would see it)."
+  [f]
+  (try (f) (catch Throwable e [:thrown (.getMessage e)])))
+
+(defn- same
+  "nil when the two values are the same (=, CR6's difference: kinds and metadata at every depth, and for C the .ae texts
+  byte for byte), else why not."
+  [crop a b]
+  (cond
+    (not= a b) "not ="
+    :else (or (when-let [d (enc/difference a b)] (str "CR6's judge: " (pr-str d)))
+              (when (and (= crop :c) (map? a) (:file-form a))
+                (let [ut (requiring-resolve 'arbace.repr.c/unit-texts)]
+                  (when-not (= (ut a "f") (ut b "f")) "the .ae texts differ"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the controls (§17.5)
+
+(defn- refusal
+  "f run: [CLASS MESSAGE ELAPSED-MS] of its refusal, or [nil VALUE ELAPSED-MS]."
+  [f]
+  (let [t0 (System/nanoTime)]
+    (try (let [v (f)] [nil v (ms t0)])
+         (catch arbace.lang.ExceptionInfo e [(:attach/class (ex-data e)) (.getMessage e) (ms t0)]))))
+
+(def ctl-env {"ARBACE_ATTACH_CONTROLS" "1"})
+
+(defn- kill9 [pid]
+  (.waitFor (.start (ProcessBuilder. ^java.util.List ["kill" "-9" (str pid)]))))
+
+(defn controls
+  "[[NAME OK DETAIL] ...]."
+  []
+  (let [row (fn [nm [cls msg t] want-cls ^String want-msg bound]
+              [nm (and (= cls want-cls) (str/includes? (str msg) want-msg) (< (long t) (long bound)))
+               (str (if cls (str (name cls) ": " msg) (str "not refused: " (pr-str msg))) " (" t " ms)")])]
+    [(do (at/attach :c {:env ctl-env})
+         (let [pid (:pid (get @at/attachments :c))]
+           (kill9 pid)
+           (Thread/sleep 200)
+           (row "killed-server" (refusal #(at/request :c {:verb :ping})) :died "the server died" 5000)))
+     (do (at/attach :c {:env ctl-env})
+         (row "truncated-reply" (refusal #(at/request :c {:verb :truncate})) :truncated "a truncated reply to request 1" 5000))
+     (row "version-mismatch"
+          (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_VERSION" "2")}))
+          :version "version mismatch: the start-up (its hello): enc: dialect attach version 2: this reader is built for version 1" 60000)
+     (row "stale-program"
+          (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_BUILD_KEY" "1111")}))
+          :version (str "version mismatch: a stale program, " (at/crop-exe :c) ": built from sources at key 1111, the checkout's are at key "
+                        (at/source-key :c (at/root)) " (bin/core-kernel attach build c)") 60000)
+     (let [k (at/source-key :c (at/root))
+           [cls v t] (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_BUILD_KEY" k)}))]
+       (at/detach :c)
+       ["current-program" (and (nil? cls) (= :build (:key-from v)) (= k (:key v)))
+        (str "a program whose build key is the checkout's: attached, " (if cls (str (name cls) ": " v) (str ":key-from " (:key-from v))) " (" t " ms)")])
+     (row "stale-server"
+          (refusal #(at/attach :c {:env (assoc ctl-env "ARBACE_ATTACH_FORGE_KEY" "0000")}))
+          :version "version mismatch: the server's key is \"0000\"" 60000)
+     (do (at/attach :c {:env ctl-env})
+         (row "past-deadline" (refusal #(at/request :c {:verb :sleep :ms 30000 :deadline-ms 500})) :deadline "past its deadline of 500 ms" 3000))
+     (do (at/attach :c {:env ctl-env})
+         (row "garbled-reply" (refusal #(at/request :c {:verb :garble})) :malformed "do not hash to its by-name key" 5000))
+     (do (at/attach :c {:env ctl-env})
+         (row "exit-mid-request" (refusal #(at/request :c {:verb :exit})) :died "exit status 3" 5000))
+     (row "after-a-failure" (refusal #(at/request :c {:verb :ping})) :detached "closed after a failure (died)" 1000)
+     (do (at/attach :c)
+         (row "controls-off" (refusal #(try (at/request :c {:verb :sleep :ms 1})
+                                           (catch arbace.lang.ExceptionInfo e (throw (ex-info (.getMessage e) {:attach/class (:attach/class (ex-data e))})))))
+              :unknown-verb "the server has no verb :sleep" 5000))
+     (let [[cls v t] (refusal #(at/request :c {:verb :ping}))]
+       (at/detach :c)
+       ["goes-on" (and (nil? cls) (= :pong v)) (str "after the unknown verb, the attachment kept: " (pr-str v) " (" t " ms)")])]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the samples (§17.8)
+
+(defn- mlir-sections
+  "A file's sections as MLIR's reader splits it: [TEXT ...]."
+  [^String path]
+  (let [s ((requiring-resolve 'arbace.repr.mlir/slurp-latin1) path)
+        marker ((requiring-resolve 'arbace.repr.mlir/split-marker) s)
+        {:keys [sections]} ((requiring-resolve 'arbace.repr.mlir/split) s marker)]
+    (mapv (fn [[a b]] (subs s a b)) sections)))
+
+(defn samples
+  "[[NAME OK DETAIL] ...]: the samples both ways."
+  [^String root]
+  (let [c-args {:path "test/core/kernel/c-sample.c" :base root}
+        c-local (at/read :c c-args)
+        h (at/attach :c)
+        c-rem (at/read :c c-args)
+        c-print (at/request :c {:verb :print :file-form (:file-form c-local) :forms (:forms c-local)})
+        bad-args {:path "test/core/kernel/no-such-file.c" :base root}
+        e-local (outcome #(at/read :c bad-args))
+        _ (at/detach :c)
+        e-loc2 (outcome #((requiring-resolve 'arbace.attach.c/read-local) bad-args))
+        _ (at/attach :c)
+        e-rem (outcome #(at/read :c bad-args))
+        ;; C's REPL: its header read through the attachment
+        id0 (:id (get @at/attachments :c))
+        inc! (requiring-resolve 'arbace.c.repl/include!)
+        units (requiring-resolve 'arbace.c.repl/units)
+        _ (reset! @units {})
+        _ (inc! "<stddef.h>" 'c.attach-a)
+        id1 (:id (get @at/attachments :c))
+        u-rem (get @@units 'c.attach-a)
+        _ (at/detach :c)
+        _ (inc! "<stddef.h>" 'c.attach-b)
+        u-loc (get @@units 'c.attach-b)
+        _ (reset! @units {})
+        ;; MLIR's samples, each section both ways
+        secs (mlir-sections (str root "/test/mlir/read-samples.mlir"))
+        m-loc (mapv #(at/read :mlir {:text %}) secs)
+        mh (at/attach :mlir)
+        m-rem (mapv #(at/read :mlir {:text %}) secs)
+        m-bad (keep-indexed (fn [i [a b]] (when-let [w (same :mlir a b)] [i w])) (map vector m-loc m-rem))
+        m-pr (every? true? (for [r m-loc :when (:forms r)]
+                             (= (at/request :mlir {:verb :print-section :forms (:forms r)})
+                                ((requiring-resolve 'arbace.attach.mlir/print-local) {:forms (:forms r)}))))
+        m-full (every? true? (for [[r s] (map vector m-loc secs) :when (:forms r)]
+                               (= s (at/request :mlir {:verb :print-section :forms (:forms r) :layer (:layer r)}))))]
+    (at/detach :mlir)
+    [["c-sample.c" (nil? (same :c c-local c-rem))
+      (str "read in process and through the server: " (or (same :c c-local c-rem) "the same value, metadata included, the .ae texts byte for byte")
+           "; the server started in " (:start-ms h) " ms")]
+     ["c-sample.c print" (= c-print ((requiring-resolve 'arbace.repr.c/print-c) (:file-form c-local) (:forms c-local)))
+      (str "the printer both ways: " (count c-print) " characters, the same")]
+     ["an error" (and (= e-local e-loc2) (= e-loc2 e-rem))
+      (str "a file that does not exist, both ways: " (pr-str e-rem))]
+     ["C's REPL" (and (= 1 (- (long id1) (long id0))) (= u-rem u-loc) (seq (:units u-rem)))
+      (str "(c/include \"<stddef.h>\") through the attachment: request " id1 ", the unit the in-process one (" (count (:units u-rem)) " header unit)")]
+     ["read-samples.mlir" (empty? m-bad)
+      (str (count secs) " sections both ways: " (if (seq m-bad) (pr-str (first m-bad)) "the same values") "; the server started in " (:start-ms mh) " ms")]
+     ["read-samples.mlir print" (and m-pr m-full)
+      (str "each section's generic print both ways the same; printed with its layer, the section's text byte for byte")]]))
+
+(defn check [^String root]
+  (let [rows (concat (samples root) (controls))
+        bad (remove second rows)]
+    (doseq [[nm ok d] rows] (println (str "   " (if ok "ok  " "FAIL") " " nm ": " d)))
+    (println (str "core.attach: " (count rows) " judged, " (count bad) " failed"))
+    (empty? bad)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a read corpus (§17.8)
+
+(defn- torture-items [^String dir]
+  (let [base (str/trim (slurp (str dir "/base.txt")))]
+    (vec (for [l (str/split-lines (slurp (str dir "/gcc.list"))) :when (not (str/blank? l))
+               :let [[_ std args rdn] (str/split l #"\t" -1)]]
+           {:id rdn :args {:path rdn :base base :std std
+                           :opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or args "") #" "))))}}))))
+
+(defn- musl-items [^String root]
+  (vec (for [src ((requiring-resolve 'arbace.c.musl/sources) root)]
+         {:id src :args {:path src :musl true :include-inside true}})))
+
+(defn- mlir-items [^String root ^String src]
+  (let [rows (rest (str/split-lines (slurp (str root "/test/mlir/corpus-tier.tsv"))))
+        cache (java.util.HashMap.)]
+    (vec (for [l rows :let [[f sec _ a b] (str/split l #"\t" -1)]]
+           {:id (str f "#" sec)
+            :args (delay (let [s (or (.get cache f)
+                                     (let [t (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str src "/test/" f))))
+                                                      java.nio.charset.StandardCharsets/ISO_8859_1)]
+                                       (.clear cache) (.put cache f t) t))]
+                           {:text (subs s (Integer/parseInt a) (Integer/parseInt b))}))}))))
+
+(defn corpus [^String root crop ^String spec ^String mode step]
+  (let [items (cond (str/starts-with? spec "torture:") (torture-items (subs spec 8))
+                    (= spec "musl") (musl-items root)
+                    ;; a list written by mode list: one item a line, {:id :args}
+                    (str/starts-with? spec "list:") (vec (for [l (str/split-lines (slurp (subs spec 5))) :when (not (str/blank? l))] (read-string l)))
+                    (str/starts-with? spec "tier:") (mlir-items root (subs spec 5))
+                    :else (throw (ex-info (str "attach corpus: no spec " spec) {})))
+        items (vec (take-nth (long step) items))
+        both? (= mode "both") loc? (or both? (= mode "local")) rem? (or both? (= mode "attached"))
+        args-of #(let [a (:args %)] (if (delay? a) @a a))
+        _ (when (= mode "list")
+            (doseq [it items] (println (pr-str (assoc it :args (args-of it)))))
+            (flush) (shutdown-agents) (System/exit 0))
+        kinds (atom (sorted-map))
+        kind-of (fn [v] (cond (and (map? v) (:forms v)) :forms (and (map? v) (:error v)) :error (and (map? v) (:refused v)) :refused
+                              (and (map? v) (:custom v)) :custom (vector? v) (first v) :else :other))
+        tl (atom 0) tr (atom 0) tv (atom 0) bad (atom 0) restarts (atom 0) start (atom nil) server-hwm (atom 0) bytes (atom 0)
+        attach! (fn [] (let [h (at/attach crop)] (when (nil? @start) (reset! start (:start-ms h))) h))
+        ;; the in-process reader loaded before the first read, its time the in-process path's start-up (the server's is its hello)
+        load-ms (when loc? (let [t0 (System/nanoTime)] (requiring-resolve (at/local-readers crop)) (ms t0)))
+        t00 (System/nanoTime)]
+    (when rem? (attach!))
+    (doseq [it items]
+      (let [args (args-of it)
+            a (when loc? (let [t0 (System/nanoTime) v (outcome #((requiring-resolve (at/local-readers crop)) args))] (swap! tl + (ms t0)) v))
+            b (when rem? (let [t0 (System/nanoTime)
+                               v (try (at/read crop args)
+                                      (catch arbace.lang.ExceptionInfo e
+                                        (if (:attach/class (ex-data e))
+                                          (do (swap! restarts inc)
+                                              (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0)))
+                                              (attach!) [:attach (:attach/class (ex-data e)) (.getMessage e)])
+                                          [:thrown (.getMessage e)])))]
+                           (swap! tr + (ms t0))
+                           (swap! tv + (long (or (:verb-us (:last (get @at/attachments crop))) 0)))
+                           v))
+            _ (swap! kinds update (kind-of (if rem? b a)) (fnil inc 0))
+            why (cond (and (vector? b) (= :attach (first b))) (str "attachment: " (nth b 2))
+                      both? (same crop a b))]
+        (when why (swap! bad inc) (println (str "   FAIL " (:id it) ": " why)))))
+    (when rem? (when-let [p (:pid (get @at/attachments crop))] (swap! server-hwm max (or (vm-hwm p) 0))) (at/detach crop))
+    (let [n (count items) wall (ms t00)
+          fps (fn [t] (if (pos? (long t)) (format "%.1f" (/ (* 1000.0 n) (double t))) "-"))]
+      (println (str "core.attach corpus " (name crop) " " spec " every " step ": " n " items, mode " mode
+                    " (" (str/join ", " (for [[k c] @kinds] (str c " " (name k)))) ")"
+                    (when both? (str ", " (- n @bad) " the same both ways, " @bad " not"))
+                    (when (and rem? (not both?)) (str ", " @bad " failed"))
+                    (when loc? (str "; in process " @tl " ms (" (fps @tl) " a second), the reader's load " load-ms " ms"))
+                    (when rem? (str "; attached " @tr " ms (" (fps @tr) " a second; the server's reader " (quot (long @tv) 1000)
+                                    " ms of it, the rest the messages' encoding, the pipe and their decoding), the server's start-up " @start " ms, "
+                                    @restarts " re-attached, the server's peak " (quot (long @server-hwm) 1024) " MiB"))
+                    "; this process's peak " (quot (long (or (vm-hwm "self") 0)) 1024) " MiB; " wall " ms"))
+      (zero? (long @bad)))))
+
+(defn main [& args]
+  (let [root (at/root)
+        ok (case (first args)
+             "check" (check (or (second args) root))
+             ;; a crop's key (CR10-A10): the compiled program's store key, the one its hello must send
+             "key" (do (println (at/source-key (keyword (second args)) root)) true)
+             "corpus" (let [[_ crop spec mode step] args] (corpus root (keyword crop) spec (or mode "both") (Long/parseLong (or step "1"))))
+             (do (println "usage: arbace.attach check [ROOT] | key CROP | corpus CROP SPEC both|local|attached [STEP]") false))]
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

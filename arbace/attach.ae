@@ -1,0 +1,319 @@
+(ns arbace.attach
+  "CR10 (doc/core/SPEC.md §17; doc/core/PLAN.md §5; CRS19 (c)): a crop's reader and printer attached as a process that speaks
+  CR6's encoded units over a pipe. The frames (§17.2): a 4-byte little-endian length, then one .aeb (arbace.kernel.enc). The
+  messages (§17.3, the dialect attach): hello, request, reply, each a head unit and its large values' units (§17.4). The
+  client: `attach` starts a server (arbace.attach.server) and checks its hello; `request` sends one request and waits for its
+  reply under a deadline, a thread reading the server's frames into a queue, so that a dead, hung or garbled server is refused
+  with the crop named, never a hang (§17.5); `read` routes a crop's read through its attachment, else in process (§17.6).
+
+  -main: the checks (bin/core-kernel attach, arbace.attach.check)."
+  (:refer-clojure :exclude [read])
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.enc :as enc]
+            [arbace.string :as str])
+  (:import (java.util.concurrent LinkedBlockingQueue TimeUnit)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:const protocol 1)
+
+(def crop-dialects
+  "Each crop's forms dialect, in test/core/dialects.edn."
+  {:c "c-forms" :mlir "mlir"})
+
+(def crop-sources
+  "Each crop's reader's and printer's sources, the hello's :key (CR10-A9) and a compiled program's store key (CR10-A10):
+  files and directories of the checkout, the program's maker bin/lib/attach/program.bash among them (as RF14a's key holds
+  bin/lib/repr-rust/compiled.bash)."
+  {:c ["arbace/repr/c.ae" "arbace/repr/c" "arbace/attach.ae" "arbace/attach/server.ae" "arbace/attach/c.ae" "bin/lib/attach/program.bash"]
+   :mlir ["arbace/repr/mlir.ae" "arbace/repr/mlir" "arbace/mlir" "arbace/attach.ae" "arbace/attach/server.ae" "arbace/attach/mlir.ae"
+          "bin/lib/attach/program.bash"]})
+
+(def build-key
+  "A compiled crop program's key (CR10-A10 (a), the user 2026-12-17): its sources' source-key when it was built, set by the
+  program's entry (bin/lib/attach/program.bash's attachexe.main) before the server starts; nil on any other executable, whose
+  server computes the key from the checkout it reads."
+  (atom nil))
+
+(defn root ^String [] (or (System/getenv "ARBACE_ROOT") (System/getProperty "user.dir")))
+
+(defn- files-under [^java.io.File f]
+  (cond (.isFile f) [f]
+        (.isDirectory f) (mapcat files-under (sort-by #(.getName ^java.io.File %) (seq (.listFiles f))))
+        :else []))
+
+(defn source-key
+  "The SHA-256 (hex) of a crop's sources in the checkout at root: each file's path relative to root and its bytes, in path
+  order."
+  ^String [crop ^String root]
+  (let [fs (sort-by first (for [p (crop-sources crop) ^java.io.File f (files-under (java.io.File. root ^String p))]
+                            [(subs (.getPath f) (inc (count root))) f]))]
+    (enc/hex (apply enc/sha256 (mapcat (fn [[p ^java.io.File f]]
+                                         [(str p "\n") (java.nio.file.Files/readAllBytes (.toPath f))])
+                                       fs)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; failures (§17.5)
+
+(defn refuse [crop cls ^String msg & [data]]
+  (throw (ex-info (str "attach " crop ": " msg) (merge {:attach/crop crop :attach/class cls} data))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the frames (§17.2)
+
+(def ^:const max-frame (bit-shift-left 1 30))
+
+(defn write-frame! [^java.io.OutputStream out ^bytes b]
+  (let [n (alength b)]
+    (.write out (byte-array (map unchecked-byte [(bit-and n 0xff) (bit-and (bit-shift-right n 8) 0xff)
+                                                 (bit-and (bit-shift-right n 16) 0xff) (bit-and (bit-shift-right n 24) 0xff)])))
+    (.write out b)
+    (.flush out)))
+
+(defn- read-fully
+  "n bytes of in, or [:short got] when the stream ends before."
+  [^java.io.InputStream in ^long n]
+  (let [b (byte-array n)]
+    (loop [off 0]
+      (if (= off n)
+        b
+        (let [r (.read in b (int off) (int (- n off)))]
+          (if (neg? r) [:short off] (recur (+ off r))))))))
+
+(defn read-frame
+  "The next frame of in: its bytes, :eof when the stream ends between frames, or [:truncated GOT WANT] / [:bad-length N]."
+  [^java.io.InputStream in]
+  (let [h (read-fully in 4)]
+    (cond
+      (and (vector? h) (zero? (long (second h)))) :eof
+      (vector? h) [:truncated (second h) 4]
+      :else (let [^bytes h h
+                  n (bit-or (bit-and (long (aget h 0)) 0xff) (bit-shift-left (bit-and (long (aget h 1)) 0xff) 8)
+                            (bit-shift-left (bit-and (long (aget h 2)) 0xff) 16) (bit-shift-left (bit-and (long (aget h 3)) 0xff) 24))]
+              (if (or (< n 4) (> n max-frame))
+                [:bad-length n]
+                (let [b (read-fully in n)]
+                  (if (vector? b) [:truncated (+ 4 (long (second b))) (+ 4 n)] b)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the messages (§17.3, §17.4)
+
+(defn dialects-of [reg crop]
+  (vec (sort-by first [["attach" (reg "attach")] [(crop-dialects crop) (reg (crop-dialects crop))]])))
+
+(defn value-units
+  "A value as its head and units (§17.4): [HEAD [[NAME FORMS] ...]]."
+  [v]
+  (if (map? v)
+    [(cond-> (dissoc v :forms :units)
+       (contains? v :units) (assoc :attach/units (vec (keys (:units v)))))
+     (vec (concat (when (contains? v :forms) [[[:forms] (vec (:forms v))]])
+                  (for [[nm u] (:units v)] [[:unit nm] (into [(dissoc u :forms)] (:forms u))])))]
+    [{:value v} []]))
+
+(defn units-value
+  "value-units' inverse: the head and the units {NAME FORMS}."
+  [head named]
+  (if (and (contains? head :value) (= 1 (count head)) (empty? named))
+    (:value head)
+    (let [v (if-let [fs (get named [:forms])] (assoc (dissoc head :attach/units) :forms fs) (dissoc head :attach/units))
+          us (into {} (for [nm (:attach/units head)
+                            :let [fs (or (get named [:unit nm]) (throw (ex-info (str "the unit " (k/pr-data [:unit nm]) " is missing") {})))]]
+                        [nm (assoc (first fs) :forms (vec (rest fs)))]))]
+      (if (contains? head :attach/units) (assoc v :units us) v))))
+
+(defn encode-message
+  "A message: its kind (:hello :request :reply), its head map and value, as one .aeb's bytes."
+  ^bytes [reg crop kind head v]
+  (let [ds (dialects-of reg crop)
+        [vh named] (value-units v)
+        us (into [{:name [kind] :header nil :forms [(assoc head :value-head vh)] :dialects ds}]
+                 (for [[nm fs] named] {:name nm :header nil :forms fs :dialects ds}))]
+    (:bytes (enc/encode-file us))))
+
+(defn decode-message
+  "An .aeb message: [KIND HEAD VALUE]; CR6's refusals thrown as they are (ExceptionInfo)."
+  [reg ^bytes b]
+  (let [{:keys [units]} (enc/decode-file b reg)
+        [u & more] units
+        nm (:name u)]
+    (when-not (and (vector? nm) (#{:hello :request :reply} (first nm)) (map? (first (:forms u))))
+      (throw (ex-info (str "the first unit is " (k/pr-data nm) ", not a head") {:attach/head nm})))
+    (let [head (first (:forms u))]
+      [(first nm) (dissoc head :value-head) (units-value (:value-head head) (into {} (map (juxt :name :forms) more)))])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the client (§17.1, §17.5, §17.6)
+
+(defonce ^{:doc "The attachments: {CROP {:proc :out :queue :err :id :crop :exe :closed}}."} attachments (atom {}))
+
+(defn- env-long [^String k ^long dflt] (if-let [v (System/getenv k)] (Long/parseLong v) dflt))
+
+(defn default-deadline ^long [] (env-long "ARBACE_ATTACH_DEADLINE_MS" 120000))
+(defn default-start ^long [] (env-long "ARBACE_ATTACH_START_MS" 60000))
+
+(defn self-exe ^String []
+  (or (System/getenv "ARBACE_HOST_EXE")
+      (str (.toRealPath (.toPath (java.io.File. "/proc/self/exe")) (make-array java.nio.file.LinkOption 0)))))
+
+(defn crop-exe
+  "The executable that serves crop (CR10-A4): ARBACE_ATTACH_<CROP> (a compiled crop program), else this process's own."
+  ^String [crop]
+  (or (System/getenv (str "ARBACE_ATTACH_" (str/upper-case (name crop)))) (self-exe)))
+
+(defn- tail-buffer [] (StringBuilder.))
+
+(defn- drain-err!
+  "A thread keeping the last 4 KiB of the server's standard error."
+  [^java.io.InputStream es ^StringBuilder sb]
+  (doto (Thread. ^Runnable (fn []
+                             (let [b (byte-array 4096)]
+                               (loop []
+                                 (let [n (try (.read es b) (catch java.io.IOException _ -1))]
+                                   (when (pos? n)
+                                     (locking sb
+                                       (.append sb (String. b 0 (int n) java.nio.charset.StandardCharsets/ISO_8859_1))
+                                       (when (> (.length sb) 4096) (.delete sb 0 (- (.length sb) 4096))))
+                                     (recur)))))))
+    (.setDaemon true)
+    (.start)))
+
+(defn- read-frames!
+  "A thread reading the server's frames into the queue: bytes, then one of :eof, [:truncated ...], [:bad-length N], [:io M]."
+  [^java.io.InputStream in ^LinkedBlockingQueue q]
+  (doto (Thread. ^Runnable (fn []
+                             (loop []
+                               (let [f (try (read-frame in) (catch java.io.IOException e [:io (.getMessage e)]))]
+                                 (.put q f)
+                                 (when (bytes? f) (recur))))))
+    (.setDaemon true)
+    (.start)))
+
+(defn- err-tail ^String [a] (let [^StringBuilder sb (:err a)] (locking sb (.toString sb))))
+
+(defn- stop! [a]
+  (when-let [^Process p (:proc a)]
+    (try (.close ^java.io.OutputStream (:out a)) (catch Throwable _ nil))
+    (.destroyForcibly p)
+    (.waitFor p 2000 TimeUnit/MILLISECONDS)))
+
+(defn- exit-status [a]
+  (let [^Process p (:proc a)]
+    (when (.waitFor p 2000 TimeUnit/MILLISECONDS) (.exitValue p))))
+
+(defn- fail!
+  "The attachment stopped and closed (CR10-A3), then the refusal thrown."
+  [a cls ^String msg data]
+  (stop! a)
+  (swap! attachments (fn [m] (if (identical? (:proc (get m (:crop a))) (:proc a)) (assoc-in m [(:crop a) :closed] cls) m)))
+  (refuse (:crop a) cls msg (merge {:attach/stderr (err-tail a)} data)))
+
+(defn- next-message
+  "The server's next message within ms: [KIND HEAD VALUE], or the attachment failed and refused."
+  [a ^long ms what data]
+  (let [^LinkedBlockingQueue q (:queue a)
+        f (.poll q ms TimeUnit/MILLISECONDS)]
+    (cond
+      (nil? f) (fail! a :deadline (str what " past its deadline of " ms " ms: the server stopped") data)
+      (= :eof f) (fail! a :died (str "the server died during " what " (exit status " (exit-status a) ")") data)
+      (bytes? f) (try (decode-message (:reg a) f)
+                      (catch arbace.lang.ExceptionInfo e
+                        (if (:attach/class (ex-data e))
+                          (throw e)
+                          (fail! a (if (= :hello (:kind data)) :version :malformed)
+                                 (str (if (= :hello (:kind data)) "version mismatch: " "a malformed reply: ") what ": " (.getMessage e)) data))))
+      :else (let [[t x y] f]
+              (case t
+                :truncated (fail! a :truncated (str "a truncated reply to " what ": " x " of " y " bytes, then the end (exit status " (exit-status a) ")") data)
+                :bad-length (fail! a :malformed (str "a malformed reply to " what ": a frame of " x " bytes") data)
+                (fail! a :died (str "the server's output failed during " what ": " x) data))))))
+
+(defn detach
+  "The crop's server stopped (its standard input closed, then the process destroyed) and its attachment removed."
+  [crop]
+  (when-let [a (get @attachments crop)] (stop! a) (swap! attachments dissoc crop) true))
+
+(defn attached "The attachments: {CROP {:exe :pid :id :closed}}." []
+  (into {} (for [[c a] @attachments] [c (select-keys a [:exe :pid :id :closed :start-ms])])))
+
+(defn attach
+  "(attach :c) or (attach :c {:exe PATH :deadline-ms N :start-ms N :env {K V} :args [...]}): the crop's server started and its
+  hello checked (§17.3, CR10-A9); an attachment already there is stopped first. Returns the hello's head."
+  ([crop] (attach crop {}))
+  ([crop opts]
+   (detach crop)
+   (let [reg (enc/registry (root))
+         exe (or (:exe opts) (crop-exe crop))
+         start-ms (long (or (:start-ms opts) (default-start)))
+         pb (ProcessBuilder. ^java.util.List (into [exe "-m" "arbace.attach.server" (name crop)] (:args opts)))
+         _ (doseq [[kk v] (:env opts)] (.put (.environment pb) (str kk) (str v)))
+         _ (.put (.environment pb) "ARBACE_ROOT" (root))
+         t0 (System/nanoTime)
+         ^Process p (try (.start pb) (catch java.io.IOException e (refuse crop :start (str "the server " exe " does not start: " (.getMessage e)))))
+         q (LinkedBlockingQueue.)
+         err (tail-buffer)
+         a {:crop crop :proc p :out (.getOutputStream p) :queue q :err err :reg reg :exe exe :pid (.pid p) :id 0
+            :deadline-ms (long (or (:deadline-ms opts) (default-deadline)))}]
+     (drain-err! (.getErrorStream p) err)
+     (read-frames! (.getInputStream p) q)
+     (swap! attachments assoc crop a)
+     (let [[kind head _] (next-message a start-ms "the start-up (its hello)" {:kind :hello})
+           want {:protocol protocol :crop crop :root (root) :key (source-key crop (root))}
+           bad (first (for [[kk v] want :when (not= v (get head kk))] kk))]
+       (cond
+         (not= kind :hello) (fail! a :protocol (str "its first message is a " (name kind) ", not a hello") {})
+         ;; CR10-A10 (a): a compiled program's key is its build's; another than the checkout's is a stale program
+         (and (= bad :key) (= :build (:key-from head)))
+           (fail! a :version (str "version mismatch: a stale program, " exe ": built from sources at key " (:key head)
+                                  ", the checkout's are at key " (:key want) " (bin/core-kernel attach build " (name crop) ")")
+                  {:attach/stale {:build (:key head) :checkout (:key want)}})
+         bad (fail! a :version (str "version mismatch: the server's " (name bad) " is " (pr-str (get head bad)) ", this client's " (pr-str (get want bad))) {})
+         :else (let [ms (quot (- (System/nanoTime) t0) 1000000)]
+                 (swap! attachments assoc-in [crop :start-ms] ms)
+                 (assoc head :start-ms ms)))))))
+
+(defn request
+  "One request to the crop's server (§17.3): req {:verb V ...arguments} with an optional :deadline-ms; the reply's value, or
+  ex-info thrown: the verb's own exception (:status :thrown, the attachment kept), or a failure of the attachment (§17.5)."
+  [crop req]
+  (let [a (get @attachments crop)]
+    (when-not a (refuse crop :detached "not attached"))
+    (when-let [c (:closed a)] (refuse crop :detached (str "closed after a failure (" (name c) "): (attach " crop ") again")))
+    (let [id (inc (long (:id a)))
+          _ (swap! attachments assoc-in [crop :id] id)
+          ms (long (or (:deadline-ms req) (:deadline-ms a)))
+          what (str "request " id " (" (name (:verb req)) ")")
+          data {:attach/id id :attach/verb (:verb req)}
+          [args v] [(dissoc req :deadline-ms :value) (:value req)]
+          b (encode-message (:reg a) crop :request (assoc args :id id) v)]
+      (try (write-frame! (:out a) b)
+           (catch java.io.IOException e (fail! a :died (str "the server died before " what " (" (.getMessage e) ", exit status " (exit-status a) ")") data)))
+      (let [[kind head v] (next-message a ms what data)
+            _ (swap! attachments update crop #(when % (assoc % :last {:verb-us (:verb-us head)})))]
+        (cond
+          (not= kind :reply) (fail! a :protocol (str "a " (name kind) " in reply to " what) data)
+          (not= id (:id head)) (fail! a :protocol (str "a reply to request " (:id head) " in place of " what) data)
+          :else
+          (case (:status head)
+            :ok v
+            :thrown (throw (ex-info (str (:message head)) (merge (:data head) {:attach/crop crop :attach/thrown (:class head)} data)))
+            :unknown-verb (throw (ex-info (str "attach " crop ": the server has no verb " (:verb req)) (merge {:attach/crop crop :attach/class :unknown-verb} data)))
+            (fail! a :protocol (str "a reply of status " (pr-str (:status head)) " to " what) data)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading at the REPL (§17.6)
+
+(def local-readers
+  "Each crop's in-process reader: the function the server runs, by name."
+  {:c 'arbace.attach.c/read-local :mlir 'arbace.attach.mlir/read-local})
+
+(defn read
+  "A crop's read: through its attachment when it is attached, else in process with the server's own function. args the
+  verb's map (§17.4's table): C's {:path :base :opts ...}, MLIR's {:text}."
+  [crop args]
+  (if (get @attachments crop)
+    (request crop (assoc args :verb (if (= crop :mlir) :read-section :read)))
+    ((requiring-resolve (local-readers crop)) args)))
+
+(defn -main [& args]
+  (apply (requiring-resolve 'arbace.attach.check/main) args))

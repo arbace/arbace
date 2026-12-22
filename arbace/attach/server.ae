@@ -1,0 +1,90 @@
+(ns arbace.attach.server
+  "CR10's server (doc/core/SPEC.md §17): `-m arbace.attach.server CROP` writes its hello on the standard output, then answers
+  each request frame of its standard input with one reply frame, until the input ends. The crop's verbs are its namespace's
+  (arbace.attach.c, arbace.attach.mlir: `verbs`, a map from verb to function of the request's map); :ping is every crop's;
+  the controls (:sleep, :truncate, :garble, :exit) only with ARBACE_ATTACH_CONTROLS=1 (CR10-A7). Nothing but frames is
+  written to the standard output: the crop's own printing goes to the standard error."
+  (:require [arbace.attach :as at]
+            [arbace.kernel.enc :as enc]))
+
+(set! *warn-on-reflection* true)
+
+(def crop-verbs {:c 'arbace.attach.c/verbs :mlir 'arbace.attach.mlir/verbs})
+
+(defn- controls? [] (= "1" (System/getenv "ARBACE_ATTACH_CONTROLS")))
+
+(defn- thrown-head [^Throwable e]
+  {:status :thrown :message (or (.getMessage e) (str e)) :class (.getName (class e)) :data (ex-data e)})
+
+(defn serve
+  "The loop: the hello, then a reply to each request; returns when the input ends."
+  [crop ^java.io.InputStream in ^java.io.OutputStream out]
+  (let [root (at/root)
+        reg (enc/registry root)
+        verbs @(requiring-resolve (crop-verbs crop))
+        msg (fn [kind head v] (at/encode-message reg crop kind head v))
+        ;; CR10-A10 (a): a compiled program sends its build's key (:key-from :build), any other server the checkout's; the
+        ;; stale program's control forges a build key (ARBACE_ATTACH_FORGE_BUILD_KEY, under the controls)
+        bkey (or (when (controls?) (System/getenv "ARBACE_ATTACH_FORGE_BUILD_KEY")) @at/build-key)
+        hello {:protocol at/protocol :crop crop :verbs (vec (sort (keys verbs))) :pid (.pid (java.lang.ProcessHandle/current))
+               :root root :key (or bkey (at/source-key crop root)) :key-from (if bkey :build :checkout)}
+        ;; the stale server's control: another key, as a server whose checkout's reader sources changed (CR10-A9)
+        hello (if (and (controls?) (System/getenv "ARBACE_ATTACH_FORGE_KEY")) (assoc hello :key (System/getenv "ARBACE_ATTACH_FORGE_KEY") :key-from :checkout) hello)
+        hello (if-let [v (System/getenv "ARBACE_ATTACH_FORGE_VERSION")]
+                ;; the version mismatch's control: the hello's attach dialect at another version (§17.5)
+                (if (controls?) (assoc hello :forge v) hello)
+                hello)]
+    (if-let [v (:forge hello)]
+      (at/write-frame! out (:bytes (enc/encode-file [{:name [:hello] :header nil :forms [(assoc (dissoc hello :forge) :value-head {:value nil})]
+                                                      :dialects [["attach" (Long/parseLong v)] [(at/crop-dialects crop) (reg (at/crop-dialects crop))]]}])))
+      (at/write-frame! out (msg :hello hello nil)))
+    (loop []
+      (let [f (at/read-frame in)]
+        (when (bytes? f)
+          (let [[kind head v] (at/decode-message reg f)
+                id (:id head)
+                verb (:verb head)
+                args (cond-> (dissoc head :id :verb) (some? v) (assoc :value v))
+                reply (fn [h v]
+                        ;; a value or an exception's data that does not encode: the reply says so, the server goes on
+                        (let [b (try (msg :reply (assoc h :id id) v)
+                                     (catch Throwable e
+                                       (msg :reply {:id id :status :thrown :class (.getName (class e))
+                                                    :message (str "the reply does not encode: " (.getMessage e)
+                                                                  (when (= :thrown (:status h)) (str "; the verb threw: " (:message h))))} nil)))]
+                          (at/write-frame! out b)))]
+            (cond
+              (not= kind :request) (reply {:status :thrown :message (str "a " (name kind) ", not a request") :class "protocol"} nil)
+              (= verb :ping) (reply {:status :ok} :pong)
+              (#{:sleep :truncate :garble :exit} verb)
+              (if-not (controls?)
+                (reply {:status :unknown-verb} nil)
+                (case verb
+                  :sleep (do (Thread/sleep (long (:ms args))) (reply {:status :ok} :pong))
+                  :truncate (let [^bytes b (msg :reply {:status :ok :id id} :pong)
+                                  n (alength b)]
+                              (.write out (byte-array (map unchecked-byte [(bit-and n 0xff) (bit-and (bit-shift-right n 8) 0xff) 0 0])))
+                              (.write out b 0 (quot n 2)) (.flush out)
+                              (System/exit 4))
+                  :garble (let [^bytes b (msg :reply {:status :ok :id id} :pong)
+                                i (- (alength b) 3)]
+                            (aset-byte b i (unchecked-byte (bit-xor 0x01 (long (aget b i)))))
+                            (at/write-frame! out b))
+                  :exit (System/exit 3)))
+              (contains? verbs verb)
+              (let [t0 (System/nanoTime)
+                    r (try [:ok ((verbs verb) args)] (catch Throwable e [:thrown e]))
+                    vms (quot (- (System/nanoTime) t0) 1000)]
+                (if (= :ok (first r))
+                  (reply {:status :ok :verb-us vms} (second r))
+                  (reply (assoc (thrown-head (second r)) :verb-us vms) nil)))
+              :else (reply {:status :unknown-verb} nil))
+            (recur)))))))
+
+(defn -main [crop & _]
+  (let [out (java.io.BufferedOutputStream. (java.io.FileOutputStream. java.io.FileDescriptor/out) 65536)]
+    ;; the crop's own printing on the standard error: the standard output is the protocol's
+    (binding [*out* *err*]
+      (serve (keyword crop) (java.io.BufferedInputStream. System/in 65536) out))
+    (.flush out)
+    (System/exit 0)))
