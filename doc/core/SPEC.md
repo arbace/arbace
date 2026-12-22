@@ -4577,7 +4577,7 @@ seven calls the generated `I_` methods, its stream an own `bz_stream`, its block
 compiled, `bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`, against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5
 `:pyio-size-type`), once on the node program on ci (`OpenNodes`) and once on the raised unit (`OpenUnit`).
 
-## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700; phase 3, queue 705)
+## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697; the Go-forms twin, queue 700; phase 3, queue 705; phase 4, queue 733)
 
 CR9 runs Clojure, then the Java forms, on the core: `Compiler`'s Expr trees lowered into the core's dialects, as c2j's
 successor. Its brief (queue 693, 2026-12-17) set decisions CR9-1 to CR9-13 and the pilot's P1-P3; the user ruled them all as
@@ -4701,6 +4701,13 @@ arbace.math, arbace.string, arbace.set and arbace.walk as c2j compiled them):
   out of a catch, a finally alone, a fn's own name, three arities with a rest parameter, closures, keyword invokes, the
   literals, a `^long` loop. Its reference is the same source loaded by the tools' host's closure compiler (no c2j build
   holds it); it has no test file.
+- **A loop's inits in order** (queue 733): a loop's inits are lowered as let's are, each local bound to its init's value
+  for the inits after it (Clojure's `loop` binds sequentially). The lowering before lowered them all in the loop's outer
+  scope, so an init naming an earlier local was refused as "a local outside its scope" (pprint's justify-clauses).
+  cr9.sample's `loop-inits` holds it (b's init `(inc a)` under an outer `a` of its own, f's init a fn closing over the
+  loop's a and b, called in the body); its control `loop-init-outer` makes b's init read the outer a, as an outer-scope
+  lowering would (3 probes differ). Its texts are found by the form's shape, not ids written in (the loop's first two operands,
+  the let's init): a control's FROM may be a fn of the unit's text giving [FROM TO]. On the earlier lowering the form is refused and the control's text is not in the unit.
 
 The results (2026-12-17, this host):
 
@@ -5190,6 +5197,228 @@ and `managed-sample` on linux-amd64.
   stage 0's); the forms' code is the closure compiler's, the namespace's code c2j's.
 - (b) The forms in the namespaces' sources, c2j-compiled: needs a stage 0 built from them (the main host's).
 - *Recommended: (a)*; (b) if the forms move into a namespace c2j compiles.
+
+### 21.14 Phase 4: the rest of Clojure's namespaces (queue 733, branch cr9-phase4-733-1218 from 0304f56c0, this host: arm64, light runs)
+
+After phase 2's four and phase 3's seven, the vendored namespaces left, one a commit, smallest and likeliest first, each by
+`bin/core-kernel clojure-sample NS` as phase 3 judges one: the unit lowered and judged, its probes (the grid, the extra ones,
+the test files' calls) equal to c2j's compiled namespace (stage 0 holds every one of them compiled: each `require` a few ms),
+its upstream test files (clojure/clojure 98d735fab, by pin `test/core/clojure/NAME-test.pin`, the record test/arbace-go-results.edn's)
+each test's verdict the same on both sides, the seven loop-closure forms (§21.12) over one of its targets and the control
+live-frame, and three controls of its own, each found and each moving a test's verdict where there is a test file.
+
+| namespace | forms (lowered, refused) | vars, effects | targets | probes (grid + extra + test files') | equal | tests, assertions | loop probes | controls found |
+|---|---|---|---|---|---|---|---|---|
+| arbace.data | 14, 0 | 9, 2 | 21 | 5,056 (4,957 + 0 + 99) | 5,056 | 1 test, 17 pass (record 1, 17, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.zip | 29, 0 | 28, 0 | 28 | 6,029 (4,973 + 1,056 + 0) | 6,029 | no test file (upstream's clojure_zip.clj has no test) | 7 of 7, live-frame found | 3 of 3 |
+| arbace.edn | 2, 0 | 2, 0 | 2 | 1,315 (785 + 530 + 0) | 1,315 | no test file (upstream's edn.clj is generative, test.generative's) | 7 of 7, live-frame found | 3 of 3 |
+| arbace.datafy | 4, 0 | 3, 2 | 11 | 1,069 (1,009 + 60 + 0) | 1,069 | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
+| arbace.core.reducers | 27, 3 (new-instance: reducer, folder, deftype Cat) | 25, 1 | 30 | 17,940 (14,608 + 0 + 3,332) | 17,940 | 8 tests, 18 pass (record 9, 19, 0, 0 less test-closed-over-clearing, left out: class retention), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.repl | 15, 2 (reflective-field: source-fn, pst) | 15, 0 | 15 | 525 (437 + 88 + 0) | 525 | 7 tests, 22 pass (record 7, 22, 0, 0), the same | 7 of 7, live-frame found | 3 of 3 |
+| arbace.xml | 16, 0 | 16, 0 | 16 | 1,269 (1,217 + 52 + 0) | 1,269 | not run here: upstream's clojure_xml.clj (1 test) parses, class host-lacks | 7 of 7, live-frame found | 3 of 3 |
+| arbace.test.tap | 12, 0 | 7, 5 | 12 | 451 (373 + 78 + 0) | 451 | no test file (upstream's tap.clj tests clojure.core's tap>) | 7 of 7, live-frame found | 3 of 3 |
+| arbace.test.junit | 28, 0 | 20, 8 | 28 | 4,999 (4,832 + 167 + 0) | 3,677, and 1,322 class stack | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
+| arbace.reflect (with reflect/java.ae, loaded) | 24, 5 (new-instance: defrecord Constructor, Method, Field; deftype JavaReflector, AsmReflector) | 21, 3 | 28 | 3,612 (3,420 + 192 + 0) | 3,612 | not run here: upstream's reflect.clj imports the suite's Java class reflector.IBar$Factory, class host-lacks | 7 of 7, live-frame found | 3 of 3 |
+| arbace.inspector | 27, 0 | 13, 0 | 26 | 2,257 (2,126 + 131 + 0) | 2,257 | no test file upstream | 7 of 7, live-frame found | 3 of 3 |
+| arbace.spec.gen.alpha | 21, 1 (monitor-enter: dynaload's locking) | 61, 0 | 61 | 1,819 (1,819 + 0 + 0) | 1,819 | no test file upstream | 7 of 7, live-frame found (5 of 7 differ) | 3 of 3 |
+
+- **arbace.data** (its target `diff` in the loop probes): the two protocols' extensions (`extend` of nil and Object,
+  `extend-protocol` of Set, List, Map) are the run's effects on its own protocols, probed implementation by implementation
+  (NAME@CLASS#METHOD). Its controls: the Set diff's set/difference made set/intersection (147 probes), an array's equality
+  partition :sequential made :atom (1), diff-associative's merge made conj (401); each moves diff-test's verdict.
+- **arbace.zip** (its target `vector-zip`): the grid's values are no locations, so its extra probes (`zip-probes`) are every
+  location `next` reaches in six trees of the three zippers, the end's too, made by c2j's constructors (a location's metadata
+  holds its zipper's fns, which each side's navigation calls): each navigation over each, each edit with a node, a vector or a
+  fn. Its controls: down's and up's roots swapped (241), a path's first :l made :r (20), next's test of the end marker :end made
+  :done (6).
+- **arbace.edn** (its target `read-string`): its extra probes (`edn-probes`) are 39 texts, valid and not (tags known, unknown
+  and namespaced, reader conditionals, `#=`, discards, numbers past a long, the end of the text), read by read-string and by read
+  over a fresh PushbackReader, without options and with each of six option maps (an :eof value, a tag's reader, a default).
+  `read` of no argument reads `*in*`: each probe now runs with `*in*` an empty reader of its own (CR9-42), never the process's
+  stdin. Its controls: read-string's default options {:eof nil} made {:eof :eof} (1), read's {} made {:eof nil} (2: no
+  exception at the end), read-string of nil: nil made "" (20).
+- **arbace.datafy** (its target `datafy`): its `extend-protocol` of arbace.core.protocols' Datafiable (Throwable, IRef,
+  Namespace, Class) is an effect on the runtime's protocol, put back after the run, each implementation probed. Its extra probes
+  (`datafy-probes`): throwables with data and causes (their traces set by the check), references of each kind, a namespace made
+  for the probes and arbace.edn's, classes (reflected through arbace.reflect, which it requires at run time), each datafied;
+  nav over collections, keys and values. Its controls: the metadata key ::obj made ::object (8), an IRef's deref made identity
+  (31), sortmap's sorted-map made hash-map (10).
+- **arbace.core.reducers** (its target `reduce`): three forms refused, class `new-instance` (reducer's and folder's reify, the
+  deftype Cat: CR9-9's classes are not lowered yet); their vars stay the runtime's (c2j's), so the core's map, filter, take, ...
+  hand their closures to c2j's reify, which calls them. A reducible is no collection: its text is now its class and what it
+  reduces to (`into []`, CR9-45), so the probes see the core's transformers at work. Upstream's reducers.clj needs
+  test.generative and data.generators, which the tools' host lacks: the check gives them as stubs (CR9-43). Its
+  test-closed-over-clearing is left out by name on both sides, class `retention` (CR9-44): it reduces `(range 1e8)`, a
+  Range that keeps its chunks, through r/map; the core's xf closure keeps r/map's frame, its `coll` (CR9-39 (b): the live frame
+  outside a loop), so the range's head stays reachable while the reduction runs: 490 MB more than c2j's live at the peak over
+  8e6 elements (a GC'd sample every 2e6), the check out of memory at 1e8 (6 GiB). The recorder of the test files' calls now
+  keys an argument whose text throws (test-mapcat-obeys-reduced's lazy seq) by its identity. Its controls: reduce's
+  java.util.Map test made java.util.List (3,340 probes; 3 tests), mapcat's reduced? test of a value made a truth test (7;
+  test-mapcat), take's counter (atom n) made (volatile! n) (191; test-mapcat-obeys-reduced).
+- **arbace.repl** (its target `demunge`): source-fn and pst refused, class `reflective-field` (a field c2j reaches by
+  reflection: `.source` of a CompilerException, `.-line`); their vars stay the runtime's. The diffcheck found that a quoted
+  constant lost its metadata: special-doc-map's quoted lists keep the reader's `{:line :column}` in compiled code, and the
+  core's `core.const` printed none; a constant is now printed with its metadata (CR9-46), so the units of every namespace
+  with a quoted list carry it. Upstream's repl.clj (by pin, with test-helper and its sample namespace repl/example.clj, a pin
+  of no tests) needs: arbace.pprint loaded (test-doc expands `(doc clojure.pprint)`, a namespace's doc only when loaded; the
+  check's `test-requires`), and the sample namespace loaded as a source on the path (`NS/path`, `-p`; the check's
+  `test-resources`), so that source-fn reads `foo`'s source as the suite's does. Its extra probes (`repl-probes`): special
+  forms' and namespaces' docs, printed; fn class names demunged; stack elements as text; CompilerExceptions' and others' root
+  causes; apropos and dir-fn over names and patterns. find-doc walks `all-ns`, whose order moves as namespaces come and go (a
+  test run makes some: test-dynamic-ns): its printed blocks are compared as a set (CR9-47). Its controls: doc's special names
+  `{catch try}` made `{catch do}` (1; test-doc), apropos' string match contains made contentEquals (9; test-apropos), dir's
+  expansion's println made print (32; test-dir).
+- **arbace.xml** (its target `emit-element`): the tools' host has no `javax.xml.parsers` (stage 0's build: "SAXParserFactory.newInstance
+  is not in the Go build"), so every parse raises that UnsupportedOperationException on both sides, equal but empty: the
+  content handler's proxy, parse and the safe parser's features are lowered and loaded but not exercised here, and upstream's
+  clojure_xml.clj (CLJ-2611, 1 test, 1 pass on the suite's build, which has the parsers) errs on both sides: no pin, class
+  `host-lacks`; the main host's suite judges it. A var declared and never bound (`*stack*`, `*current*`, `*state*`, `*sb*`)
+  is now unbound on the core's side as on c2j's (the check read the runtime var's raw root, an Unbound object). Its extra
+  probes (`xml-probes`): eleven documents parsed both ways, elements and strings emitted (plain maps: a struct map made by one
+  side's `element` is no struct of the other's). Its controls: emit-element's println of a string made print (18), (name (:tag
+  e)) made (str (:tag e)) (58), an attribute's opening quote =' made =" (4).
+- **arbace.test.tap** (its target `print-tap-plan`): `tap-report` is a dynamic multimethod, so the runtime's var (CR9-37);
+  its five methods are the run's effects, each probed with arbace.test's reports (`report-maps`: each type, a throwable's
+  trace the check's own) as `[data]` (`method-arglists`), and with what it counts. Its controls: print-tap-pass's "ok" made
+  "OK" (72), print-diagnostics' `(= :pass (:type data))` made `:fail` (8: a passing report whose actual value is a
+  throwable), print-tap-diagnostic's split at \n made at a space (196).
+- **arbace.test.junit** (its target `package-class`): its fns `set!` and read `*depth*` and `*var-context*`, which
+  with-junit-output binds; each probe now runs with the bindings its namespace's macro makes (`probe-bindings-of`, the
+  runtime's dynamic vars, made anew each probe), so they print rather than fail. `junit-report`'s eight methods are effects,
+  probed with `report-maps`. message-el prints `at: FILE:LINE` from `file-position 5`, a frame of the stack the probe runs on
+  (the evaluator's on the core): 1,322 probes are equal once it is taken out, class `stack` (CR9-37's, the pattern added).
+  Its controls: escape-xml-map's entities lt and gt swapped (17), package-class's lastIndexOf made indexOf (38; c2j reaches
+  it by reflection, CR9-36, so the method's name is a Reflector call's constant), test-name's reverse made seq (2).
+- **arbace.reflect** (its target `field-descriptor->class-symbol`): its source ends in `(load "reflect/java")`; the lowering
+  now reads a loaded file's forms into the namespace's unit after the load form, which is a setup form (CR9-48), as is
+  `import`. The diffcheck found that analysis itself changed the runtime: defprotocol's `gen-interface` defined a new
+  interface `arbace.reflect.Reflector` in place of c2j's, which c2j's JavaReflector implements, so the core's `do-reflect`
+  found no implementation (107 probes); and analysing a deftype or defrecord, even one then refused, defined its class anew.
+  Now gen-interface gives the compiled interface of the name during the lowering, and a deftype or defrecord is refused
+  before it is analysed (CR9-49): the classes stay c2j's. arbace.core.reducers had the same two (its CollFold interface, the
+  deftype Cat), masked: fold of c2j's folder fell to CollFold's extension to Object, whose result is the same; it stays 0
+  failed with its counts. Upstream's reflect.clj imports `reflector.IBar$Factory`, a Java class of the suite's build: not
+  pinned here, class `host-lacks`. Its extra probes (`reflect-probes`): typerefs of each kind reflected with and without
+  ancestors, descriptors and internal names converted, flags parsed in each context. Its controls: typename of a symbol, `<>`
+  made `()` (1), access-flag's contexts made symbols (38), descriptor-class-name's I made long (5: case's default, its copy
+  for a key past the last test, CR9-31).
+- **arbace.inspector** (its target `collection-tag`): the tools' host has no Swing (JFrame's constructor "is not in the Go
+  build"): inspect, inspect-tree and inspect-table raise the same UnsupportedOperationException on both sides, the proxies
+  of TreeModel and AbstractTableModel are made but not shown. Its multimethods are the unit's own (none dynamic), each method
+  probed (`method-arglists`); its extra probes (`inspector-probes`): map entries, maps, sets, seqs, vectors, Java collections
+  and atoms by tag, leaf, child and count. Its controls: collection-tag's :entry made :seq (9), is-leaf :seqable's false made
+  true (53), atom?'s coll? made seq? (41).
+- **arbace.spec.gen.alpha** (its target `quick-check`): dynaload is refused, class `monitor-enter` (its `locking`), so it
+  stays c2j's. Its generators load test.check, which the tools' host lacks: every generator's probe is the same
+  FileNotFoundException on both sides, so the grid judges the unit's own code around them (the refs' delays, the macros'
+  expansions: `delay`, `lazy-combinators`, `lazy-prims`). The loop probes' target throws whatever its argument, so the control
+  live-frame moves 5 of the 7 (loop-recur's and doseq's outcomes do not show the loop's variable). Its controls:
+  quick-check-ref's namespace made clojure.test.chek (32), for-all*-ref's made clojure.test.check.propertys (32), the delay
+  macro's expansion's delay-impl made delay-impl2 (32).
+
+**The namespaces not brought on in this phase, classed** (each loads in the tools' host, compiled by c2j; the lowering's
+refusals as `bin/core-kernel`'s lowering reports them):
+- **arbace.pprint** (with its seven loaded files, CR9-48): lowered and judged, a unit of 2.0 MB; refused: definterface
+  PrettyFlush (class `import`, its ImportExpr), five deftypes (`new-instance`, CR9-49). The lowering refused justify-clauses
+  (cl_format.ae) as "a local outside its scope": a loop's inits were lowered all in the loop's outer scope, while Clojure's are
+  sequential (its `pad-only` reads the loop's `strs`); they are now lowered in order, each local bound to its init's value
+  for the inits after it, as let's are. Its probes are not run: the grid's arguments make c2j's own parse-lb-options (a
+  private fn) allocate without end, out of memory at 6 GiB in 14 s; class `grid-diverges`. Owed (a phase 4b): arguments of
+  pprint's own for its private parsers (cl-format's directives, pretty-writer's state), its test files (pprint.clj and the
+  files it loads, 58 tests, 474 pass on the suite).
+- **arbace.spec.alpha**: the lowering stops (no refusal): analysing its reify at line 968, `if-let`'s macroexpansion fails
+  its spec check ("did not conform to spec"), though the form is well formed: analysing spec.alpha's own earlier forms
+  changes the spec machinery the macroexpansion runs on; class `analysis-state`, to be found in 4b.
+  **arbace.core.specs.alpha** and **arbace.spec.test.alpha** lower (spec.test.alpha with two `monitor-enter`) but register
+  specs in spec.alpha's registry, an atom's contents the run's capture does not put back (CR9-33 captures var roots and
+  multimethods); class `registry-state`, after spec.alpha.
+- **arbace.main**, **arbace.core.server**, **arbace.java.shell**, **arbace.java.process**, **arbace.java.browse**,
+  **arbace.java.javadoc** lower (main with two `reflective-field`, server with a `monitor-enter`, process with three
+  `new-instance`), but their fns act outside the process: main's options exit it (`System/exit`), the server opens sockets,
+  shell and process start processes, browse and javadoc a browser. The grid would call them with any argument: class
+  `outside-effects` (CR9-50).
+- **arbace.java.api** is no Clojure: its loaded file is a Java forms class (`defclass Clojure`), its one form refused at its
+  import; the Java forms are CR9b's.
+- arbace/core_*.ae, gvec.ae and genclass.ae are arbace.core's own files (`in-ns 'arbace.core`), not namespaces of their own.
+
+### 21.15 Decisions phase 4 adds (CR9-42 on), not taken: what is built carries the recommended option
+
+**DECISION CR9-42: what a probe reads from `*in*`.**
+- (a) **An empty reader of its own** (a `LineNumberingPushbackReader` over ""), bound for each probe as `*out*` and `*err*` are:
+  a read of `*in*` (arbace.edn/read of no argument, a repl's reader) ends at once, the same on both sides, whatever the run's
+  stdin (a terminal, a pipe, the gate's).
+- (b) The process's stdin: a probe could block on a terminal or consume a pipe's input meant for another, and its outcome
+  depends on how the check was started.
+- *Recommended: (a).* No outcome of the twelve earlier namespaces moves (none reads `*in*`).
+
+**DECISION CR9-43: a test file's libraries the tools' host lacks (test.generative, data.generators).**
+- (a) **Stubs of the check's own:** `defspec` defines nothing and a generator is a fn no deftest calls; a spec is no deftest
+  (the suite runs the specs in a phase of their own) and a record counts deftests, so the file's deftests run as upstream's.
+- (b) The libraries' jars by pin, translated by repr/clojure as bin/clojure-tests does, and loaded: the specs' namespaces whole,
+  a fetch and a translation for each check.
+- (c) The test file left out (the grid alone judges the namespace).
+- *Recommended: (a)*; (b) if a spec is ever to be judged per side.
+
+**DECISION CR9-44: a test the core cannot pass for a reason of its own, known and measured.**
+- (a) **Left out by name on both sides, with its class** (the pin's `:left-out {NAME {:class :record}}`; the record's sums
+  less its record): reducers' test-closed-over-clearing, class `retention`, the first namespace whose run needs a closure to
+  hold less than its frame (CR9-20's and CR9-38's open (b), CR9-39 (c)).
+- (b) Explicit captures now (CR9-39 (c): a closure holds the values its regions use, not its maker's frame), in corejrt.ae and
+  the twin: the test would pass; a change to both evaluators and the twin's build (the main host's), beyond this phase.
+- (c) Run as it is: the check dies out of memory, every other verdict of the namespace lost with it.
+- *Recommended: (a) now*; (b) as its own queue, which takes the test back.
+
+**DECISION CR9-45: a reducible's text.**
+- (a) **Its class and what it reduces to** (`into []` of it; an exception's text when the reduction throws): a reducer or
+  folder (an object implementing `CollReduce` itself, never a collection) is judged by what it does.
+- (b) Its class alone (phase 3's `:else`): every reducers transformer's probe equal whatever its closure does (the controls on
+  take and mapcat found nothing).
+- *Recommended: (a).* No earlier namespace's outcome holds such an object.
+
+**DECISION CR9-46: a constant's metadata.**
+- (a) **Printed with it** (`*print-meta*`; read back with it, its text the same printed again): a quoted list's `{:line
+  :column}` and any `^{...}` of a quoted form are the constant's, as compiled code's constant keeps them (emitValue's
+  withMeta).
+- (b) Dropped (phases 2 and 3): equal by `=`, but a probe that sees metadata (special-doc-map's lists) differs from c2j's.
+- *Recommended: (a).* The twelve earlier namespaces' probes stay equal with it (their units change where they quote a list).
+
+**DECISION CR9-47: a probe whose output's order is the runtime's.**
+- (a) **Compared as a set of its printed blocks** (arbace.repl/find-doc: its order `all-ns`'s, a table whose order moves as a
+  test run adds namespaces; the numbers of gensyms taken out of each block), every other probe byte for byte.
+- (b) Byte for byte: equal on the main run (the two sides' outcomes taken back to back), but a control's outcomes, taken after
+  test runs, differ by order alone: a control "found" by noise.
+- (c) find-doc left out of the probes.
+- *Recommended: (a).*
+
+**DECISION CR9-48: a namespace's loaded files, and import.**
+- (a) **Read into the namespace's unit:** a top-level `(load "PATH" ...)` is a setup form (not lowered, recorded in
+  `:setup`), the forms of its files following it, read in the namespace (PATH relative to its directory), as the closure
+  compiler's load evaluates them there; `import` a setup form as `ns` and `require` are (CR9-16): the runtime's namespace
+  has c2j's imports.
+- (b) The load lowered as a call of `arbace.core/load`: the core's run would load the files through the closure compiler,
+  redefining c2j's vars of the namespace in the runtime, the reference changed under the check.
+- (c) The namespace refused: arbace.reflect and arbace.pprint (seven files) left out.
+- *Recommended: (a).*
+
+**DECISION CR9-49: what analysis may define.**
+- (a) **Nothing c2j has already:** during the lowering `gen-interface` (defprotocol's, definterface's) gives the class of
+  its name when it exists, and a top-level deftype or defrecord is refused before analysis (class `new-instance`, CR9-9's
+  classes not lowered yet), so the runtime's classes stay c2j's for the unit's code and for c2j's.
+- (b) As before: analysis defines a new interface or class of the name, which every lookup by name then finds; the core's
+  protocol dispatch misses c2j's implementations (arbace.reflect's 107 probes).
+- (c) Each check in a fresh process, the lowering in another: the classes are still the runtime's anew in the check.
+- *Recommended: (a)*, until deftype and reify lower (CR9-9), when the unit defines its classes itself.
+
+**DECISION CR9-50: a namespace whose fns act outside the process.**
+- (a) **Not on the grid:** brought on with probes of their own only (no grid for those targets): commands of the check's own
+  in its working directory, a server on port 0 stopped by the probe, main's options that return (no exit), no browser;
+  arbace.main, arbace.core.server, arbace.java.shell, arbace.java.process, arbace.java.browse and arbace.java.javadoc wait for
+  that (a phase 4b).
+- (b) The grid as for the others: the check's process would exit at main's help option, and start processes and sockets
+  from arbitrary arguments.
+- (c) Refused as namespaces, left to the suite's tests on the main host.
+- *Recommended: (a).*
+
 
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)
 
@@ -7716,9 +7945,15 @@ none.
 ### 27.11 The main host's runs (x86_64), slice 2
 
 - `bin/core-kernel haskell-run-sample` and `bin/core-kernel haskell --run --reps 5` (the 63 programs, the speed).
-- The testsuite's and nofib's programs (check-hsi-own.edn's `:libs :own`, 894 more, and check-hsi.edn's): their trees fetched
-  (`bin/hsi pins --fetch testsuite nofib`); `haskell --run` plans only the corpora the tree holds, so this asks for its plan to
-  take bin/hsi check's (its `one`'s arguments, stdin and C stubs) first.
+- The testsuite's and nofib's 894 programs (check-hsi-own.edn's `:libs :own` of those corpora; since queue 732, §27.13, the run
+  plans them as bin/hsi check does, by its own code, with their arguments, stdin and C stubs). This host ran the testsuite's 737
+  and every third of nofib's 157 (§27.13). On the main host, after `bin/hsi pins --fetch testsuite nofib`: `bin/core-kernel
+  haskell --run --corpus nofib --own` (the 157, or `--step 3 --from 1` and `--step 3 --from 2` for the 104 this host did not run),
+  `--corpus testsuite-core --own` again on x86_64 (T16846, out of this host's 8 GiB, and the arm64 references' programs judged by
+  the amd64 record there), and `--corpus testsuite-core,nofib` (every program of the two corpora, check-hsi.edn's). The pack
+  haskell-stg-progs holds the STG of 784 of the 894 (47 with their foreign stubs, which the run builds with ci as check does), 47
+  a dump failure and 63 no entry: refused by name (`no-dump`, `unrecorded`). Here the testsuite's 737 took 19 min and nofib's 53
+  11 min; check-hsi.edn's `:run` of nofib's 157 sum to 1,300 s of hsi, so the 104 left about 30 min on this host's pace.
 
 ### 27.12 The merge
 
@@ -7729,6 +7964,118 @@ test/docs/claude-md-test.bash's one control on that phrase drops corehs from the
 verbs and help (`haskell --run` and `haskell-run-sample` beside `go --run`, `go-run-sample`, `python --run` and
 `python-run-sample`), the no-verb list their union, and `-h` printed by its end marker (727); test/gate/core-kernel-help-test.bash
 holds on it. §27.9 to §27.11 keep their numbers, inside §27 before §28. No dialect moves: `bin/core-kernel enc` names none.
+
+### 27.13 The plan: bin/hsi check's arguments, stdin and C stubs (queue 732)
+
+Built on branch haskell-run-plan-732-1218 from 0304f56c0 (this host, arm64, CPUs 0-3, GOMAXPROCS 2, under `ulimit -v 8 GiB`).
+
+**What changed.** `bin/core-kernel haskell --run` planned the samples and the synthetic corpus by a copy of bin/hsi check's
+loop (each NAME.args and NAME.stdin read again) and ran each program with none of the rest of check's inputs, so the
+testsuite's and nofib's programs could not run. Now the plan is check's own: its plan loop and the parts of its `one` that make
+a program's run inputs moved, as they were, from bin/lib/hsi/check into **bin/lib/hsi/plan.bash**, which check and
+bin/lib/core/haskell-run both source; check calls each function where its code stood (the moved text compared with check's
+before the move: equal but each `return 0` after a result line, now `return 1` with check's `|| return 0`), and the plan both
+make of samples, synthetic and the testsuite (on a tree of its tests' files as testsuite-run.edn's `:files` name them, nofib
+absent then; made before the trees were fetched) is the same 806 rows byte for byte. What the core's plan carries, from that code:
+
+- `hsi_plan_corpus` (check's rows ID SRC MAIN FLAGS RUN-OPTS NAME STDIN KIND): **the arguments** (a sample's NAME.args, a test's
+  extra_run_opts as test/haskell/eval/run_plan.ae plans them from testsuite-run.edn, nofib's PROG_ARGS and FAST_OPTS), **the
+  stdin** (NAME.stdin, nofib's .faststdin, boot.edn's made input) and the flags (all.T's, nofib's SRC_HC_OPTS and its C);
+- `hsi_run_flags`, `hsi_run_stubs` (**the foreign stubs** haskell-stg-progs records with the program's STG, taken when its source
+  exports a function or imports a wrapper or a capi function; the pack lacking them: refused by name, check's `:unrecorded`),
+  `hsi_run_native` (its own C and its stubs' built by ci, `--c`, `--c-main`; its Cmm, `--cmm`; its assembly, `--asm`),
+  `hsi_run_rts` (`--threaded`, `--with-rtsopts`), `hsi_run_io` (the run's stdin and arguments in its directory: a made stdin
+  copied in, /dev/null as the empty file, a `<` in the arguments the stdin's);
+- `hsi_skipped`, `cpu_limit` and `wall_cap` (with `hsi_cpu_caps`: test/haskell/cpu-caps.tsv, CORE_HASKELL_TIMEOUT for
+  HSI_TIMEOUT), `own_ref` and `ignore_stdout` (the judge, CR11-H22).
+
+`--corpus C,...` names the corpora (default samples,synthetic); `--own` keeps check-hsi-own.edn's `:libs :own` among them. The
+run guard of `hs_one` (§27.9's incident) admits the three trees' directories (test/haskell/eval, the testsuite's tests, nofib)
+and the run's copy under the run's own work directory; `hs_prep` makes each program's inputs once (W/la/ID, W/stubs/ID) under
+its work directory.
+
+**The fix of queue 732's second commit.** The testsuite's ffi014 was refused (`c-build`: ci given `ffi014_cbits.c`, read from
+the checkout's root). The cause was bin/hsi's, on a path only `haskell --run` takes: since the pinned GHC tree is taken
+(bin/lib/repr-haskell/ghc-pin.bash), bin/hsi runs itself again in a mount namespace (`ghc_pin_ns`) and did so after its
+`cd "$root"`, so a bin/hsi called outside the namespace (ARBACE_GHC_NS unset: bin/core-kernel's `hs_prep`) read `cnodes`' and
+`cmm`'s relative files from $root. bin/hsi check is not affected: its own bin/hsi enters the namespace first, and its nested
+`cnodes` and `cmm` calls inherit ARBACE_GHC_NS=1, which never re-runs (with ffi014's kept node program removed, check passes it
+with bin/hsi before and after the fix; `haskell --run` refuses it before and is equal after). The fix is the Haskell crop's,
+branch hsi-pin-cwd-1218, merged here: bin/hsi enters the namespace from the caller's directory, `$root/bin/hsi` its path, with
+test/haskell/hsi/pin-cwd-test.bash (`bin/hsi cmm` from a scratch directory outside the namespace: fails before, passes after).
+Two judging fixes beside it: a program whose stdout all.T ignores
+(ignore_stdout) is equal without its stdout (conc065 and conc066 print "alive" as often as their timing allows); and a row whose
+verdicts and statuses are alike but whose outputs are not has hsi's side run again: when hsi's own two runs differ it is
+`unstable`, counted apart, not a failure (CR11-H25). `haskell --run`'s status no longer reads its rows through `grep -q` (under
+pipefail awk's SIGPIPE let a different row pass; 724's code).
+
+**Measured here** (the pinned trees fetched into the main checkout, 2026-12-18; GHC's source tree too, so the C is built):
+
+| run (UTC) | programs | equal | different | unstable | timeout | refused (class) | evaluator / hsi |
+|---|---|---|---|---|---|---|---|
+| `haskell-run-sample` (05:09-05:10) | 11 (Echo, runtime-textio: arguments, stdin; ffi014: its C; conc040: its stub), 16 controls | 11 | 0 | 0 | 0 | 0 | Nfib 3.03 / 2.95 s (1.02x) |
+| `haskell --run` (04:07-04:08, first commit) | the 63 | 62 | 0 | - | 1 (samples/Loop, the core's side out of memory at the 8 GiB cap, §27.9's) | 0 | 32.6 / 36.4 s |
+| `--corpus testsuite-core --only` the essential list's 73 (04:20) | 73 | 73 | 0 | - | 0 | 0 (ffi014 equal) | 3.44 / 3.38 s |
+| `--corpus testsuite-core --own` (04:20-04:40) | 737 | 691 | 5 | - | 1 (T16846: 9.7 GB, past the cap) | 40 `unrecorded` | 324.7 / 314.6 s (1.03x) |
+| its 5 different again, with the fixes (04:53-04:58) | 5 | 2 (conc065, conc066: stdout ignored) | 0 | 3 (T21651, setnumcapabilities001: their stderr's count of warnings; T21305: an undefined behaviour's stack) | 0 | 0 | |
+| `--corpus nofib --own --step 3` (04:58-05:09) | 53 | 29 | 0 | 0 | 1 (threads007, both sides; the record's fail) | 15 `no-dump`, 8 `unrecorded` | 332.4 / 318.7 s (1.04x) |
+| the plans | 806 rows (63 and the testsuite's 743, on a tree of its `:files`) | check's plan before the move and plan.bash's equal byte for byte | | | | | |
+
+The testsuite's core verdicts equal check-hsi.edn's result on 722 of the 737 (the 40 refused carry none; the arm64 references'
+programs judged here by the arm64 run); hsi's three outputs that do not repeat were confirmed by hsi's side run twice alone
+(T21651, setnumcapabilities001, T21305 differ in stderr between its own runs; conc065, conc066 repeat).
+
+**The plan's controls** (test/core/kernel/haskell-run-controls.txt, `plan:`): `stdin-withheld` (Echo's stdin: its verdict fail,
+status 3, where pass), `stdin-withheld-textio` (runtime-textio's: fail where pass), `arg-dropped` (Echo's `y`: its stderr
+`Echo ["x"]`, fail where pass), each alike on both sides; `stubs-withheld` (a module with a foreign export, its pack holding its
+STG and no stubs: refused by name, `control/stubs: its foreign stubs are not in haskell-stg-progs`) and `stubs-withheld-conc040`
+(conc040's "wrapper" stub withheld from its pack entry: refused by name). The testsuite's programs (`;; testsuite programs:`
+ffi014 and conc040) and controls run only when its pinned tree is here (bin/hsi pins --fetch testsuite's marker); on a host
+without it the sample says so and leaves them out, never fetching.
+
+### 27.14 Decisions queue 732 adds (CR11-H21 to CR11-H25), not taken: what is built carries the recommended option
+
+**DECISION CR11-H21: where the run's plan comes from.**
+- (a) **bin/hsi check's own code, moved into a library both source (bin/lib/hsi/plan.bash): its plan loop and the run inputs of
+  its `one`, check calling them where they stood**: one code for the arguments, stdin, flags, stubs, C, RTS and limits. Its cost:
+  bin/lib/hsi/ is in hsi's gate key (test/gate/crops/haskell.edn's `:hsi`), so hsi's steps run again once on the main host;
+  hscore's key (bin/lib/core/haskell-build's) is unchanged.
+- (b) A mode of bin/hsi check that writes each program's run line (its `hsi run` arguments, stdin, directory) for the core to read:
+  hsi's plan exactly, but check's prelude (hsi's build, its libraries and images, GHC's source tree for the RTS headers) even for
+  the samples, and the core's runs tied to check's work directory.
+- (c) The core restating check's plan (as 724 did for the samples): two copies to keep in step, which this task's rule forbids.
+- *Recommended: (a).*
+
+**DECISION CR11-H22: the judge of a program.**
+- (a) **As bin/hsi check judges it, by its moved code: on an arm64 host the arm64 reference, then `own_ref` (the golden files,
+  `golden:`, `boot:`, `ignore`, a pending test's last newline), then GHC's record, all.T's ignore_stdout; no reference the verdict
+  `no-ref`**; equal (§27.9) unchanged: the verdicts and the outputs both sides', byte for byte.
+- (b) own-verdicts.tsv alone (724's, the samples'): the testsuite's and nofib's golden, boot, ignore and pending rows misread.
+- *Recommended: (a).*
+
+**DECISION CR11-H23: a program whose inputs cannot be made.**
+- (a) **Refused by name before either side runs, a row `refused` with its class (`no-dump`, `unrecorded`, `stubs`, `c-build`,
+  `cmm-main`, `skipped`), counted apart and not a failure**: as check's `:no-dump`, `:unrecorded`, `:hsi` (c-build) and
+  `:skipped` results.
+- (b) Run on hsi alone: a verdict nothing of the core made.
+- (c) The run fails: 110 of the 894 have no STG in the pack today.
+- *Recommended: (a).*
+
+**DECISION CR11-H24: the plan's controls.**
+- (a) **In haskell-run-sample, on the samples: a stdin withheld (Echo, runtime-textio) and an argument dropped (Echo), each
+  verdict changed alike on both sides; a missing stub on a fixture (a module with a foreign export, its pack the STG and no
+  stubs) refused by name**: a fixture runs on any host, the testsuite's stub programs only where its tree is.
+- (b) The stub control on the testsuite's stub programs alone: no control on a host without the tree.
+- *Recommended: (a)*, and (b) beside it where the testsuite's tree is (conc040's stub withheld, since the second commit).
+
+**DECISION CR11-H25: outputs hsi itself does not repeat.**
+- (a) **A row whose verdicts and statuses are alike and whose outputs are not has hsi's side run again; hsi's own two runs
+  differing, the row is `unstable`, counted apart, not a failure; a stdout all.T ignores (ignore_stdout) not compared**: the core
+  answers for what hsi repeats (T21651's and setnumcapabilities001's warnings counted by their timing, T21305's stack of an
+  undefined behaviour do not repeat on hsi alone).
+- (b) Every output byte for byte, always: these five fail the run on what neither side decides.
+- (c) A list of such programs kept by hand: a second record to keep in step with the testsuite's.
+- *Recommended: (a).*
 
 ## 28. CR11: Go's evaluator over goi's machine (slice 2, queue 716)
 
