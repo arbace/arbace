@@ -1564,8 +1564,8 @@ Nine take a `FILE *` the prelude and `lib-builtin-fns` spell `void *` (`fprintf`
 `fwrite`, `putc`, `vfprintf`, `vfscanf`; gcc's builtin-types.def has `fileptr_type_node` for it), and `nan`, `nanf` and `nanl`
 take a `char *` where gcc 15.2 (builtins.def:580-582, `BT_FN_DOUBLE_CONST_STRING`) and musl take a `const char *`. The prelude is
 cc's Builtin, which the annotation check's reference (tools/ccdump) reads too, and no diagnostic of ci's tells the two apart
-(ci gives none for a discarded `const`), so it stays as it is: **the recommendation, for the user**, is a `const char *` in the
-checker's own tables over the prelude's once ci diagnoses a discarded qualifier. Before queue 870 the control failed on its 29
+(ci gives none for a discarded `const`), so it stays as it is, a `const char *` in the checker's own tables over the prelude's to
+come once ci diagnoses a discarded qualifier: **ruled as built** by the user, 2026-12-22. Before queue 870 the control failed on its 29
 names (no prototype).
 
 **Constructors and destructors** (queue 870, after-tag 201). The functions a `constructor` or `destructor` attribute
@@ -2043,11 +2043,11 @@ read's errors too) apply it; the forms' `:line`, the `__extension__` lines and t
 preprocessor and its numbering. In the checker's `-pedantic-errors` mode each linemarker the main file executes is also
 libcpp's pedwarn at its own line, "style of line directive is a GCC extension" (item 416, gcc's and clang's answers data/c406;
 `arbace.repr.c`'s linemarker-notes, among the lexical notes; clang says "this style of line directive is a GNU extension",
-recorded, not followed). **Recommendation, not a ruling:** the new message takes gcc's words, since the checker had none; the
+recorded, not followed). **Ruled as built** by the user, 2026-12-22: the new message takes gcc's words, since the checker had none; the
 '0o' pedwarn keeps the checker's "'0o' prefixed constants are a C2Y feature" where gcc 15.2 adds "or GCC extension" (its line
 agrees), as dg-wording.edn's rule keeps the checker's wording. c.judge-test `line-directive-presumed`
 (test/c/judge/line-directive/'s rows).
-**Recommendation, not a ruling:** a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes
+**Ruled as built** by the user, 2026-12-22: a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes
 `FILE:LINE:`), the form every judge of ci's reads as the main file's.
 
 A raw string literal (gnu99's and later GNU modes') is read as the file's characters, but a CRLF line end in it is one new-line,
