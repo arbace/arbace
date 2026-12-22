@@ -901,6 +901,13 @@
                    :else [it]))
                items)))
 
+(defn- calls-macro?
+  "Whether a macro's transcriber holds a `!`: a macro called or a macro_rules! defined there (or a `macro` item)"
+  [x]
+  (cond (instance? Tok x) (let [^Tok t x] (or (= :Bang (.-kind t)) (= "macro" (.-sym t))))
+        (map? x) (some calls-macro? (vals x))
+        (coll? x) (some calls-macro? x)))
+
 (defn expand-rules
   "A macro_rules! call: the first arm whose matcher matches all of the input, transcribed with a fresh mark"
   [mac input]
@@ -914,8 +921,11 @@
       (swap! *mark-crates* assoc mark (let [n (str (:name mac))] (if (str/includes? n "::") (first (str/split n #"::")) "crate")))
       ;; RF12: a macro 2.0's tokens resolve at its definition (def-site hygiene)
       (when-let [m (:def-site mac)] (swap! *mark-crates* assoc [:def-site mark] m))
-      ;; rust-dup-1222: a crate's own `macro` item's expansion: its items' names are hygienic (resolve's *decl-marks*)
-      (when (:decl mac) (swap! *mark-crates* assoc [:decl mark] true))
+      ;; rust-dup-1222: a `macro` item's expansion: its items' names are hygienic (resolve's *decl-marks*); one that calls or
+      ;; defines another macro gives its hygiene to that one's output too, which the marks here do not tell: [:decl :nested]
+      (when (:decl mac)
+        (swap! *mark-crates* assoc [:decl mark] true)
+        (when (calls-macro? (map second (:arms mac))) (swap! *mark-crates* assoc [:decl :nested] true)))
       ;; queue 600c: a macro a statement defines: its expansion's mark -> the definition's context (resolve's lexical)
       (when (contains? mac :def-ctxt) (swap! *mark-crates* assoc [:local-def mark] (:def-ctxt mac))))
     (or (some (fn [[m t]]
@@ -1409,7 +1419,7 @@
                            (= path "std::panic::panic_2015")
                            (assoc m path {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})
                            (contains? m nm) m
-                           :else (assoc m nm {:name path :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})))
+                           :else (assoc m nm {:name path :decl (= false (fget body :macro_rules)) :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})))
                    m)))))))
 
 (defn- collect-user-macros [crate]

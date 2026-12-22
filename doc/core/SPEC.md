@@ -4408,10 +4408,19 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   pattern's** E0416 (an or-pattern's alternatives bind the same names); **fields** E0124; **an impl's items** E0201 (a trait's)
   and E0592 (one inherent impl's); and **a binding over a static, a constant or a constructor** E0530. Legal and left alone: `_`,
   textually scoped macro_rules!, an item over a glob import, a `macro` item's hygienic items, macro_rules! locals of another
-  context, a private constructor beside its type's import. The program is refused in build-check's with-program, before
+  context, a private constructor beside its type's import, a name of another module's, a derive's own names, an item with
+  #[test], #[bench] or #[test_case] (dropped by the expansion, as rustc's outside a test build).
+  **A false refusal is the worse side:** the check says nothing where it does not decide what a name is. It asks one question of
+  its own (`seen-from`: what a module sees of another by each item's, import's and glob's visibility), answered by an item,
+  by nothing, or by :unsure: a hygienic name, a `pub(in path)` not followed, globs that differ. A binding is looked for in its
+  blocks, its module and the std prelude, never in the crate's root from another module (`scope-value`; the pattern's
+  resolution too); a name an import brings is declared once every import is resolved, and only if surely seen; a name from a std
+  macro's or a derive's text says nothing; where a `macro` item's body calls or defines a macro, every macro's name of the crate
+  is taken as hygienic. The program is refused in build-check's with-program, before
   lowering: `E0428: the name `f` is defined multiple times --> FILE:L:C (the value namespace of this module; first at L:C)`,
   `(and N more)`; c2r's judges give it the verdict `refused`. **The judge:** `bin/rust-front dup-check`, test/rust/front/dup/*.rs
-  against their `//~ CODE` annotations, legal.rs accepted, in rust-front essential; `--rustc` (the oracle tier) holds the errors'
+  against their `//~ CODE` annotations, legal.rs accepted, programs-accepted.rs (small programs, a crate each from a `//# NAME`
+  line on: what must be accepted) and programs-refused.rs (the other side), in rust-front essential; `--rustc` (the oracle tier) holds the errors'
   places and words to rustc's. b45 and b46 (c2r_mutability_controls) are the route's.
   **Decisions (not ruled; the recommended options, built):** (a) the check in the resolver, always on in with-program, not only in
   a run with no record: a record is of a program rustc accepted, so a refusal there is a fault of the check and must be seen;
@@ -4420,8 +4429,9 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   two inherent impls of one type (E0592 across impls: needs the impls' overlap), a lifetime parameter shadowing an outer one
   (E0496) and a `for<'a, 'a>` binder's, a binding missing in an alternative (E0408), a macro import against a #[macro_export]
   macro (E0255), the injected `extern crate std` of edition 2015 (E0260), a glob import's ambiguity (E0659), and two exported
-  symbols of one name (`no_mangle`, `export_name`: rustc's codegen and the linker). An import the resolver does not resolve
-  (edition 2015's `use a::f` in a nested module) is not seen.
+  symbols of one name (`no_mangle`, `export_name`: rustc's codegen and the linker), a trait alias, a binding in a std macro's text
+  over a static (`assert_eq!` with a `static left_val`, E0530), a binding in a `macro` item's text over a static of its
+  definition's (E0530). An import the resolver does not resolve (edition 2015's `use a::f` in a nested module) is not seen.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

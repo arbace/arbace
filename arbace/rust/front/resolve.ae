@@ -164,7 +164,7 @@
   {})
 
 (defn- new-module [parent kind & [std-path]]
-  {:items (atom {}) :decls (atom {}) :globs (atom []) :imports (atom []) :parent parent :kind kind :uid (Object.) :std-path std-path})
+  {:items (atom {}) :decls (atom {}) :globs (atom []) :imports (atom []) :declared (atom false) :parent parent :kind kind :uid (Object.) :std-path std-path})
 
 (def ^:private value-kinds #{"Fn" "Const" "Static" "AssocFn" "AssocConst" "Ctor"})
 (declare ^:dynamic *root*)
@@ -278,6 +278,17 @@
 (def ^:dynamic *dups* nil)           ; atom: the errors found, [{:code :words :at [L C] :first [L C] :scope :phase N}]
 (def ^:dynamic *decl-marks* #{})     ; the marks of `macro` items' expansions: their identifiers are hygienic for items too
 
+(defn decl-marks-of
+  "The marks of an expansion (its *mark-crates*) whose identifiers are hygienic for items; :nested among them: a `macro` item's
+  expansion calls or defines a macro, whose output is then hygienic too, so no mark is known not to be"
+  [marks]
+  (into #{} (for [[k _] marks :when (and (vector? k) (= :decl (first k)))] (second k))))
+
+(defn- hygienic?
+  "Whether an identifier of the syntax context C is hygienic for items, or not known not to be"
+  [c]
+  (or (contains? *decl-marks* c) (and (contains? *decl-marks* :nested) (not= 0 (or c 0)))))
+
 (defn- place
   "A span's start in the root file's text, a user macro's body's place included; nil for a foreign one"
   [sp]
@@ -290,14 +301,15 @@
   "normalize_to_macros_2_0: a name for items, generic parameters and fields: a macro_rules! expansion's context is nothing to it"
   [ident]
   (let [nm (if (seq? ident) (id-name ident) ident) c (id-ctxt ident)]
-    (if (contains? *decl-marks* c) [nm c] nm)))
+    (if (hygienic? c) [nm c] nm)))
 
 (defn- dup!
-  "The error CODE at span SP with rustc's WORDS, of rustc's PHASE (0 the modules' graph, 1 late resolution, 2 the types'
-  collection), once a place and name; PREV the first one's span"
-  [phase code nm sp words & [prev scope]]
-  (when *dups*
-    (let [at (place sp) e {:code code :phase phase :name nm :at at
+  "The error CODE of the name IDENT at span SP with rustc's WORDS, of rustc's PHASE (0 the modules' graph, 1 late resolution, 2
+  the types' collection), once a place and name; PREV the first one's span. An identifier of a macro's that is not the root
+  file's (std's, a derive's) says nothing: its hygiene is not known here"
+  [phase code ident sp words & [prev scope]]
+  (when (and *dups* (or (place sp) (= 0 (or (id-ctxt ident) 0))))
+    (let [nm (if (seq? ident) (id-name ident) ident) at (place sp) e {:code code :phase phase :name nm :at at
                            :words words :first (place prev) :scope scope}]
       (swap! *dups* (fn [v] (if (and at (some #(and (= at (:at %)) (= nm (:name %)) (= code (:code %))) v)) v (conj v e)))))))
 
@@ -320,7 +332,7 @@
                             (and (:import old) (:import new)) "E0252"
                             (or (:import old) (:import new)) "E0255"
                             :else "E0428")
-                    nm (:span new)
+                    ident (:span new)
                     (str "the name `" nm "` is defined multiple times") (:span old) (str "the " (name ns) " namespace of this " (container m))))))))
 
 (defn- dup-names!
@@ -330,16 +342,38 @@
     (reduce (fn [seen [ident sp]]
               (let [k (item-key ident)]
                 (if (contains? seen k)
-                  (do (dup! phase code (id-name ident) sp (words (id-name ident)) (get seen k)) seen)
+                  (do (dup! phase code ident sp (words (id-name ident)) (get seen k)) seen)
                   (assoc seen k sp))))
             (or seen {}) entries)))
+
+(defn- macro-var-before
+  "The place of the `$name` written before `: TYPE`, TYPE at [l c] of the root file's text; nil when there is none"
+  [l c]
+  (when *src*
+    (let [{:keys [^ints cps lines]} *src*
+          back (fn [i ok?] (loop [i (long i)] (if (and (>= i 0) (ok? (aget cps (int i)))) (recur (dec i)) i)))
+          space? #(Character/isWhitespace (int %))
+          i (long (back (+ (long (nth lines (dec (long l)) 0)) (- (long c) 2)) space?))]
+      (when (and (>= i 0) (== 58 (aget cps (int i))))
+        (let [e (long (back (dec i) space?)) b (long (back e word-char?))]
+          (when (and (>= b 0) (< b e) (== 36 (aget cps (int b))))
+            (let [k (count (take-while #(<= (long %) b) lines))]
+              [k (inc (- b (long (nth lines (dec k)))))])))))))
+
+(defn- field-span
+  "A field's span; of one a macro_rules! writes about its argument (`$a: u8`, no place of its own) the `$a` before its type"
+  [f]
+  (let [sp (fv f :span)]
+    (or (when (place sp) sp)
+        (when-let [[l c] (place (fv (fv f :ty) :span))] (macro-var-before l c))
+        sp)))
 
 (defn- dup-fields!
   "E0124: the fields of a struct's, a union's or a variant's data"
   [data]
   (when (and *dups* (= 'Struct (head data)))
     (dup-names! 2 "E0124" #(str "field `" % "` is already declared")
-                (for [f (fv data :fields) :let [i (some-val (fv f :ident))] :when i] [i (fv f :span)]))))
+                (for [f (fv data :fields) :let [i (some-val (fv f :ident))] :when i] [i (field-span f)]))))
 
 (defn- dup-impl-items!
   "The items of one impl: a trait's impl E0201, a name twice in a namespace; an inherent one E0592"
@@ -374,27 +408,72 @@
   (swap! (:items m) (fn [items] (if (contains? items [ns nm]) items (assoc items [ns nm] r)))))
 
 (defn- define-item!
-  "An item's (a variant's, an associated item's) name IDENT, the whole of it at span SP, defined in the module M"
+  "An item's (a variant's, an associated item's) name IDENT, the whole of it at span SP, defined in the module M (:hyg: its name
+  hygienic, so not known to be what the same name elsewhere is)"
   [m ns ident sp r]
   (declare! m ns ident {:span sp})
-  (define! m ns (id-name ident) r))
+  (define! m ns (id-name ident) (cond-> r (hygienic? (id-ctxt ident)) (assoc :hyg true))))
+
+(defn- chain "M and the modules around it, a block's too, innermost first" [m] (take-while some? (iterate :parent m)))
+(defn- normals "The modules around M that are not a block's, M's own first" [m] (remove #(= "Block" (:kind %)) (chain m)))
 
 (defn- restricted-to
-  "The module a visibility VIS written in M keeps its item to: nil for `pub`, `pub(crate)` and a path not followed here"
+  "The module a visibility VIS written in M keeps its item to: nil for `pub` and `pub(crate)`; :unknown for a path not followed"
   [m vis]
-  (case (let [k (fv vis :kind)] (if (seq? k) (head k) k))
-    Inherited m
-    Restricted (case (some-> (fv (fv vis :kind) :path) segs first seg-name) "self" m "super" (or (:parent m) m) nil)
-    nil))
+  (let [k (fv vis :kind) ns (vec (normals m))]
+    (case (if (seq? k) (head k) k)
+      Inherited (first ns)
+      Restricted (let [[a & more] (map seg-name (segs (fv k :path)))]
+                   (case a
+                     "self" (if more :unknown (first ns))
+                     "super" (if (every? #(= "super" %) more) (nth ns (inc (count more)) :unknown) :unknown)
+                     "crate" (when more
+                               (let [o (nth ns (- (count ns) 1 (count more)) nil)]
+                                 (if (and o (= more (keep :name (reverse (normals o))))) o :unknown)))
+                     :unknown))
+      nil)))
 
-(defn- collect-use [m tree prefix]
+(defn- importable?
+  "Whether the module M may see R (rustc's is_accessible_from); :unknown when its visibility is not known"
+  [m r]
+  (let [o (:only r)]
+    (cond (nil? o) true (= :unknown o) :unknown
+          :else (boolean (some #(identical? (:uid %) (:uid o)) (chain m))))))
+
+(defn- narrower
+  "The narrower of two visibilities (nil, a module, :unknown), one's module within the other's; else :unknown"
+  [a b]
+  (cond (nil? a) b (nil? b) a (or (= :unknown a) (= :unknown b)) :unknown
+        (true? (importable? a {:only b})) a (true? (importable? b {:only a})) b :else :unknown))
+
+(defn- seen-from
+  "What the module FROM sees by NM in the namespace NS of the module MRES, by each item's, import's and glob's visibility: its
+  res, nil, or :unsure where that is not decided (a hygienic name, a visibility not followed, globs that differ)"
+  ([from mres ns nm] (seen-from from mres ns nm #{}))
+  ([from mres ns nm seen]
+   (if-let [m (:mod mres)]
+     (when-not (contains? seen (:uid m))
+       (let [sees (fn [r] (case (importable? from r) true r :unknown :unsure nil))]
+         (if-let [r (get @(:items m) [ns nm])]
+           (if (:hyg r) :unsure (sees r))
+           (let [rs (distinct (keep (fn [g]
+                                      (let [r (seen-from m g ns nm (conj seen (:uid m)))]
+                                        (if (map? r)
+                                          (let [r (sees r) v (importable? from {:only (:glob-only g)})]
+                                            (cond (nil? r) nil (= :unknown v) :unsure (and v (map? r)) (dissoc r :only :mod) v r))
+                                          r)))
+                                    @(:globs m)))]
+             (cond (empty? rs) nil (next rs) :unsure :else (first rs))))))
+     (module-get mres ns nm))))
+
+(defn- collect-use [m tree prefix only]
   (let [p (into prefix (segs (fv tree :prefix)))
         k (fv tree :kind)]
     (case (head k)
-      Simple (swap! (:imports m) conj {:path p :rename (id-name (some-val (second k))) :span (fv (fv tree :prefix) :span)
+      Simple (swap! (:imports m) conj {:path p :only only :rename (id-name (some-val (second k))) :span (fv (fv tree :prefix) :span)
                                        :ident (or (some-val (second k)) (fv (if (and (next p) (= "self" (seg-name (peek p)))) (peek (pop p)) (peek p)) :ident))})
-      Glob (swap! (:imports m) conj {:path p :glob true})
-      Nested (doseq [t (fv k :items)] (collect-use m (if (= 'tuple (head t)) (second t) t) p))
+      Glob (swap! (:imports m) conj {:path p :glob true :only only})
+      Nested (doseq [t (fv k :items)] (collect-use m (if (= 'tuple (head t)) (second t) t) p only))
       nil)))
 
 (defn- collect-item [m item]
@@ -436,7 +515,7 @@
       Static (let [st (second k)
                    mut (if (= 'Mut (fv st :mutability)) "Mut" "Not")]
                (define-item! m :value (fv st :ident) sp {:t :local-def :kind (str "Static { safety: Safe, mutability: " mut ", nested: false }") :span (ident-span-at sp (fv st :ident)) :only (restricted-to m (fv item :vis))}))
-      Mod (let [[_ _safety ident mk] k nm (id-name ident) mm (new-module m "Mod" (when (:std-path m) (str (:std-path m) "::" nm)))]
+      Mod (let [[_ _safety ident mk] k nm (id-name ident) mm (assoc (new-module m "Mod" (when (:std-path m) (str (:std-path m) "::" nm))) :name nm)]
             (if (and (not= 'Loaded (head mk)) (:std-path m) (std-module-res (:std-path mm)))
               ;; RF12: core's module of another file: std's names
               (define! m :type nm (std-module-res (:std-path mm)))
@@ -453,16 +532,16 @@
                       ;; `core::State` is inflate::core's State, rustc's resolution); gated on the backtrace crates by 572,
                       ;; ungated by queue 581 (572-1 (a))
                       (when-not (and (nil? sp) *crate-path* (str/includes? *crate-path* "::"))
-                        (define! m :type nm r))))
+                        (define! m :type nm (assoc r :only (restricted-to m (fv item :vis)))))))
       ;; RF13b: a foreign block's types (`extern { type VTable; }`), ForeignTy in the type namespace (rustc's
       ;; build_reduced_graph_for_foreign_item); its functions and statics are not defined yet
       ;; queue 542 (C6): its functions (DefKind::Fn) and statics in the value namespace too
       ForeignMod (doseq [fi (fv (second k) :items) :let [fk (fv fi :kind)]]
                    (let [idf (fv (second fk) :ident)]
                      (case (head fk)
-                       TyAlias (define-item! m :type idf (fv fi :span) {:t :local-def :kind "ForeignTy" :span (ident-span-at (fv fi :span) idf)})
-                       Fn (define-item! m :value idf (fv fi :span) {:t :local-def :kind "Fn" :span (ident-span-at (fv fi :span) idf)})
-                       Static (define-item! m :value idf (fv fi :span) {:t :local-def :span (ident-span-at (fv fi :span) idf)
+                       TyAlias (define-item! m :type idf (fv fi :span) {:t :local-def :kind "ForeignTy" :only (restricted-to m (fv fi :vis)) :span (ident-span-at (fv fi :span) idf)})
+                       Fn (define-item! m :value idf (fv fi :span) {:t :local-def :kind "Fn" :only (restricted-to m (fv fi :vis)) :span (ident-span-at (fv fi :span) idf)})
+                       Static (define-item! m :value idf (fv fi :span) {:t :local-def :only (restricted-to m (fv fi :vis)) :span (ident-span-at (fv fi :span) idf)
                                                     :kind (str "Static { safety: " (let [sf (fv (second fk) :safety)] (if (and (seq? sf) (= 'Safe (first sf))) "Safe" "Unsafe"))
                                                                ", mutability: " (if (= 'Mut (fv (second fk) :mutability)) "Mut" "Not") ", nested: false }")})
                        nil)))
@@ -470,7 +549,7 @@
             (if (some #(= "prelude_import" (some-> % (fv :kind) second (fv :item) (fv :path) segs first seg-name)) (fv item :attrs))
               ;; (queue 600 H5: a 2015 crate's `use {{root}}::std::prelude::rust_2015::*`, the path from its crate)
               (reset! *prelude* (std-module-res (str/join "::" (remove #{"{{root}}"} (map seg-name (segs (fv tree :prefix)))))))
-              (collect-use m tree [])))
+              (collect-use m tree [] (restricted-to m (fv item :vis)))))
       ;; the macro namespace, for names given twice alone (paths to macros are the expansion's): a `macro` item its module's, a
       ;; #[macro_export] macro_rules! the crate root's; any other macro_rules! is textually scoped, a second one shadows
       MacroDef (let [[_ ident md] k]
@@ -489,17 +568,20 @@
 (defn- module-scope []
   (or (some #(when (:module %) (:module %)) (rseq *ribs*)) *root*))
 
+(defn- lexical-local
+  "The local NM of a rib. queue 600c: an identifier of a macro a statement defined (expand's [:local-def MARK]) also sees the
+  locals of its definition's context (late.rs' MacroDefinition rib removing the mark), innermost first"
+  [rib nm ctxt]
+  (or (get (:locals rib) [nm ctxt])
+      (loop [c (get *mark-crates* [:local-def ctxt])]
+        (when c (or (get (:locals rib) [nm c]) (recur (get *mark-crates* [:local-def c])))))))
+
 (defn- lexical
   "resolve_ident_in_lexical_scope: ribs (locals and generics), the block and module items, the extern prelude,
   the std prelude, builtin types"
   [ns nm ctxt]
   (or (some (fn [rib]
-              (cond (and (= ns :value) (:locals rib))
-                    ;; queue 600c: an identifier of a macro a statement defined (expand's [:local-def MARK]) also sees the locals
-                    ;; of its definition's context (late.rs' MacroDefinition rib removing the mark), innermost first
-                    (or (get (:locals rib) [nm ctxt])
-                        (loop [c (get *mark-crates* [:local-def ctxt])]
-                          (when c (or (get (:locals rib) [nm c]) (recur (get *mark-crates* [:local-def c]))))))
+              (cond (and (= ns :value) (:locals rib)) (lexical-local rib nm ctxt)
                     (and (= ns :type) (:types rib)) (get (:types rib) nm)
                     (and (= ns :type) (= nm "Self") (:self-type rib)) (:self-type rib)
                     (and (= ns :value) (= nm "Self") (:self-ctor rib)) (:self-ctor rib)
@@ -609,7 +691,7 @@
           [l c l (+ (long end) 2)]
           :else [l c (nth sp 2) end])))))
 
-(declare walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use resolve-imports-of)
+(declare walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use resolve-imports-of declare-imports!)
 
 (defn- walk-seg-args [path]
   (doseq [s (segs path)]
@@ -695,6 +777,19 @@
     :else nil))
 
 ;; Patterns: bindings into the current pattern's map, paths reported
+(defn- scope-value
+  "What the value NM is where a pattern writes it (resolve_ident_in_lexical_scope): a local or a const parameter, an item the
+  scope's blocks and its module see, the std prelude's; nil, or :unsure where hygiene or visibility is not decided"
+  [nm ctxt]
+  (if (hygienic? ctxt)
+    :unsure
+    (or (loop [ribs (rseq *ribs*)]
+          (when-let [rib (first ribs)]
+            (or (when (:locals rib) (lexical-local rib nm ctxt))
+                (when-let [m (:module rib)] (seen-from m {:mod m} :value nm))
+                (when-not (and (:module rib) (not= "Block" (:kind (:module rib)))) (recur (next ribs))))))
+        (when-let [p @*prelude*] (module-get p :value nm)))))
+
 (def ^:dynamic *bindings* nil)   ; atom {[name ctxt] res} of the pattern being walked
 (def ^:dynamic *pat-src* nil)    ; what binds: "let binding", "match binding", "for binding", "function parameter"; nil: no check
 (def ^:dynamic *pat-ctx* nil)    ; atom: rustc's PatternBindings, a stack of [:product|:or {[name ctxt] span}]
@@ -706,8 +801,8 @@
   (when (and *dups* *pat-ctx* *pat-src*)
     (when-let [prev (some (fn [[k m]] (and (= :product k) (get m key))) @*pat-ctx*)]
       (if (= "function parameter" *pat-src*)
-        (dup! 1 "E0415" (first key) sp (str "identifier `" (first key) "` is bound more than once in this parameter list") prev)
-        (dup! 1 "E0416" (first key) sp (str "identifier `" (first key) "` is bound more than once in the same pattern") prev)))
+        (dup! 1 "E0415" (cons 'id key) sp (str "identifier `" (first key) "` is bound more than once in this parameter list") prev)
+        (dup! 1 "E0416" (cons 'id key) sp (str "identifier `" (first key) "` is bound more than once in the same pattern") prev)))
     (swap! *pat-ctx* (fn [v] (conj (pop v) (update (peek v) 1 #(if (contains? % key) % (assoc % key (or sp true)))))))))
 
 (defn- pat-push! [k] (when *pat-ctx* (swap! *pat-ctx* conj [k {}])))
@@ -724,7 +819,10 @@
 
 (defn- binding-span [pat nm]
   (let [s (fv pat :span) k (count nm)]
-    (cond (and (root-span? s) (nil? (some-val (nth (fv pat :kind) 3 nil))))
+    (cond (and (root-span? s) (re-find #"[^\x00-\x7f]" nm) (= '(BindingMode No Not) (second (fv pat :kind))))
+          ;; the dump's name is normalized (NFC), the text may not be: the pattern is the identifier alone
+          (raw-extend [(nth s 0) (nth s 1) (nth s 2) (nth s 3)])
+          (and (root-span? s) (nil? (some-val (nth (fv pat :kind) 3 nil))))
           (raw-extend [(nth s 2) (- (long (nth s 3)) k) (nth s 2) (nth s 3)])
           (root-span? s) (or (find-ident (lo-of s) nm) s)
           :else s)))
@@ -734,15 +832,17 @@
     (case (head k)
       Ident (let [[_ mode ident sub] k nm (id-name ident) ctxt (id-ctxt ident)
                   plain? (= mode '(BindingMode No Not))
-                  r (when (and plain? (nil? (some-val sub))) (lexical :value nm ctxt))
+                  ;; (a crate that is the library's: its module's names are std's beside the file's, which lexical knows)
+                  sv (if *crate-path* :unsure (scope-value nm ctxt))
+                  r (when (and plain? (nil? (some-val sub))) (if (= :unsure sv) (lexical :value nm ctxt) sv))
                   path-like? (and r (= :def-like (cond (re-find #"^Ctor\((Struct|Variant), Const\)" (str (:kind r))) :def-like
                                                         (re-find #"^Const" (str (:kind r))) :def-like
                                                         :else nil)))]
               (if path-like?
                 (emit! (fv p :span) r)
                 (do (when (and *dups* *pat-src*)
-                      (when-let [w (shadowed (lexical :value nm ctxt))]
-                        (dup! 1 "E0530" nm (binding-span p nm) (str *pat-src* "s cannot shadow " w "s"))))
+                      (when-let [w (when (map? sv) (shadowed sv))]
+                        (dup! 1 "E0530" ident (binding-span p nm) (str *pat-src* "s cannot shadow " w "s"))))
                     (when *bindings*
                       (let [key [nm ctxt]]
                         (bound! key (binding-span p nm))
@@ -854,7 +954,8 @@
                     Item (do (walk-item (second k)) (go (rest ss)))
                     (do (walk k) (go (rest ss)))))))]
       (if m
-        (do (resolve-imports-of m)
+        (do (resolve-imports-of m true)
+            (declare-imports! m)
             (with-rib {:module m} (go stmts)))
         (go stmts)))))
 
@@ -878,7 +979,7 @@
                     (if-let [p (first ps)]
                       (let [i (fv p :ident) sp (or (id-span i) (when lc (find-ident lc (id-name i))) (fv g :span))]
                         (recur (rest ps) (if (and lc (root-span? sp) (neg? (compare lc (vec (drop 2 sp))))) (vec (drop 2 sp)) lc)
-                               (if (#{"'_" "'static"} (id-name i)) out (conj out [i sp]))))
+                               (conj out [i sp])))
                       out))
                   outer))))
 
@@ -949,6 +1050,8 @@
                    of (when (= 'Path (head (fv st :kind))) (:res (resolve-path (nth (fv st :kind) 2) :type)))
                    self {:self-type {:t :self-ty-alias :span (lo-of sp) :of of} :self-ctor {:t :self-ctor :span (lo-of sp)}}]
                (dup-impl-items! im)
+               ;; a derive's own names are hygienic (its impl's parameters are the type's, checked there)
+               (binding [*dups* (when-not (some #(= "automatically_derived" (some-> (fv % :kind) second (fv :item) (fv :path) segs first seg-name)) (fv item :attrs)) *dups*)]
                (with-rib (generics-rib g)
                  ;; round 52: the generics (their where clause: `impl<R> SpecReadByte for BufReader<R> where Self: Read`),
                  ;; the trait ref's arguments and the self type under the SelfTyAlias rib too (late.rs'
@@ -958,7 +1061,7 @@
                    (walk-generics g)
                    (when-let [h (some-val (fv im :of_trait))] (report-path (fv (fv h :trait_ref) :path) :type))
                    (walk-ty (fv im :self_ty))
-                   (doseq [it (fv im :items)] (walk-assoc it)))))
+                   (doseq [it (fv im :items)] (walk-assoc it))))))
         Trait (let [t (second k) g (fv t :generics)]
                 (with-rib (generics-rib g)
                   ;; with_self_rib around the generics too (a default `Rhs = Self`, late.rs' resolve_item)
@@ -1023,11 +1126,23 @@
                           :else nil))]
             (when r (recur (inc i) r))))))))
 
+(defn- own-name
+  "A `use` path of one segment (2018's uniform paths): NM in the blocks and the module around M, by F over a module, then the
+  extern prelude, then std's"
+  [f m ns nm]
+  (or (some f (concat (take-while #(= "Block" (:kind %)) (chain m)) [(normal-module m)]))
+      (when (= ns :type) (get @*extern* nm))
+      (when-let [p @*prelude*] (module-get p ns nm))))
+
 (defn- import-leaf [m imp]
   (let [p (:path imp) n (count p)
         last-nm (seg-name (peek p))]
-    (if (= "self" last-nm)
+    (cond
+      (= "self" last-nm)
       (when-let [r (resolve-import-path m (pop p))] {:type r})
+      (and (== 1 n) (not *crate-path*) (not (:outer imp)))
+      (into {} (for [ns [:type :value :macro] :let [r (own-name #(module-get {:mod %} ns last-nm) m ns last-nm)] :when r] [ns r]))
+      :else
       (let [base (if (== 1 n) nil (resolve-import-path m (pop p)))]
         (if (== 1 n)
           (into {} (for [ns [:type :value :macro]
@@ -1038,30 +1153,67 @@
                            :let [r (if (= :root base) (when (= ns :type) (get @*extern* last-nm)) (localize (module-get base ns last-nm)))]
                            :when r] [ns r]))))))))
 
-(defn- importable?
-  "Whether the module M may import R: rustc drops the namespaces of a name it may not see where another is there (a tuple
-  struct's constructor with a private field)"
-  [m r]
-  (or (nil? (:only r)) (some #(identical? (:uid %) (:uid (:only r))) (take-while some? (iterate :parent m)))))
+(defn- import-name [imp]
+  (or (:rename imp) (let [l (seg-name (peek (:path imp)))] (if (= "self" l) (seg-name (peek (pop (:path imp)))) l))))
 
-(defn resolve-imports-of [m]
+(defn- import-sees?
+  "Whether the import IMP of M surely brings a name in NS: rustc drops a namespace the importer may not see where another is
+  there (a tuple struct's constructor with a private field, a private function beside a public type)"
+  [m imp ns]
+  (let [p (:path imp) nm (seg-name (peek p))]
+    (cond (= "self" nm) true
+          (:outer imp) false
+          (next p) (let [b (resolve-import-path m (pop p))] (or (= :root b) (map? (seen-from m b ns nm))))
+          :else (map? (own-name #(seen-from m {:mod %} ns nm) m ns nm)))))
+
+(defn- declare-imports!
+  "The names M's imports bring, declared once every import is resolved"
+  [m]
+  (when (and *dups* (compare-and-set! (:declared m) false true))
+    (doseq [imp @(:imports m) :when (not (:glob imp)) ns (keys (:res imp))]
+      (when (import-sees? m imp ns) (declare! m ns (:ident imp) {:span (:span imp) :import true})))))
+
+(declare resolve-imports-round)
+
+(defn- import-define! [m imp ns r]
+  (define! m ns (import-name imp) (cond-> (assoc r :only (narrower (:only imp) (:only r)))
+                                    (hygienic? (id-ctxt (:ident imp))) (assoc :hyg true))))
+
+(defn- regain-imports!
+  "The namespaces of a name an import finds only now: a re-export its module had not resolved (`pub use c::T` beside `fn T`)"
+  [m changed]
+  (when-not *crate-path*
+    (doseq [imp @(:imports m) :when (and (:done imp) (not (:glob imp)) (next (:path imp)) (not= "self" (seg-name (peek (:path imp)))))]
+      (when-let [new (seq (remove #(contains? (:res imp) (key %)) (import-leaf m imp)))]
+        (doseq [[ns r] new] (import-define! m imp ns r))
+        (swap! (:imports m) (fn [v] (mapv #(if (identical? % imp) (update % :res into new) %) v)))
+        (reset! changed true)))))
+
+(defn resolve-imports-of
+  "M's imports resolved to a fixpoint. With LAST? (no other module's to come) a path of one segment not found in its own scope is
+  looked for in the parent module (:outer: 2015's paths from the root, in a module of it)"
+  [m & [last?]]
+  (resolve-imports-round m)
+  (when (and last? (not *crate-path*) (some #(and (not (:done %)) (== 1 (count (:path %)))) @(:imports m)))
+    (swap! (:imports m) (fn [v] (mapv #(if (or (:done %) (:glob %) (next (:path %))) % (assoc % :outer true)) v)))
+    (resolve-imports-round m)))
+
+(defn- resolve-imports-round [m]
   (loop [round 0]
     (let [changed (atom false)]
       (doseq [imp @(:imports m) :when (not (:done imp))]
         (if (:glob imp)
           (when-let [r (resolve-import-path m (:path imp))]
             (when (module-like? r)
-              (swap! (:globs m) conj r)
+              (swap! (:globs m) conj (cond-> r (:only imp) (assoc :glob-only (:only imp))))
               (swap! (:imports m) (fn [v] (mapv #(if (identical? % imp) (assoc % :done true) %) v)))
               (reset! changed true)))
           (let [rs (import-leaf m imp)]
             (when (seq rs)
-              (let [nm (or (:rename imp) (let [l (seg-name (peek (:path imp)))] (if (= "self" l) (seg-name (peek (pop (:path imp)))) l)))]
-                (doseq [[ns r] rs]
-                  (when (importable? m r) (declare! m ns (:ident imp) {:span (:span imp) :import true}))
-                  (define! m ns nm r)))
+              (doseq [[ns r] rs] (import-define! m imp ns r))
               (swap! (:imports m) (fn [v] (mapv #(if (identical? % imp) (assoc % :done true :res rs) %) v)))
               (reset! changed true)))))
+      (regain-imports! m changed)
       (when (and @changed (< round 20)) (recur (inc round))))))
 
 (defn- all-modules [m]
@@ -1113,7 +1265,8 @@
        (binding [*root* root]
          (collect-items root (fv crate :items))
          ;; the imports of every module, to a fixpoint across modules
-         (dotimes [_ 3] (doseq [m (all-modules root)] (resolve-imports-of m)))
+         (dotimes [i 3] (doseq [m (all-modules root)] (resolve-imports-of m (== i 2))))
+         (doseq [m (all-modules root)] (declare-imports! m))
          (binding [*ribs* [{:module root}]]
            (doseq [it (fv crate :items)] (walk-item it)))
          (->> @*acc*
