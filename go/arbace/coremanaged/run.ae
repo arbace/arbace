@@ -87,6 +87,12 @@ callback (list-sort's comparator, a hashtable's hash, a custom port) between a c
   ^any [^{:tag (* scm/Env)} f ^{:tag (* opc)} c ^int j]
   (.ev (aget (.-ex c) j) f))
 
+(go/func argSlice "argSlice is step c's operands as a new slice.\n" ^{:tag (slice any)} [^{:tag (* scm/Env)} f ^{:tag (* opc)} c]
+  (let [v (make (slice any) (len (.-args c)))]
+    (range [j _ v]
+      (aset v j (arg f c j)))
+    v))
+
 ;; a frame and its slots in one allocation, up to 16 slots (si's newEnv's way)
 (go/type frame1 (struct ^scm/Env e ^{:tag (array 1 any)} a))
 (go/type frame2 (struct ^scm/Env e ^{:tag (array 2 any)} a))
@@ -339,9 +345,9 @@ same chain runs through them (queue 779, H2). A second resume traps before it re
     (set! (.-pw dk) nil)
     (set! (.-ph dk) nil)))
 
-(go/func resumeArgs "resumeArgs is dc.resume c's continuation and the values it sends (a :one continuation's use counted).\n"
-  [^{:tag (* scm/Env)} f ^{:tag (* opc)} c] :results [^{:tag (* DCont)} dk ^{:tag (slice any)} vals]
-  (let [(values k ok) (assert (* DCont) (arg f c 0))]
+(go/func useCont "useCont is v as a continuation about to be resumed: a :one continuation's use counted, its second a trap.\n"
+  ^{:tag (* DCont)} [^any v]
+  (let [(values k ok) (assert (* DCont) v)]
     (when (not ok)
       (trap "dc.resume of a value that is no continuation"))
     (when (.-one k)
@@ -352,6 +358,24 @@ same chain runs through them (queue 779, H2). A second resume traps before it re
       (when (and (.-cross k) (not ControlCrossOK))
         (trap "a one-shot continuation captured inside a Go primitive's callback (si's refused class)"))
       (set! (.-used k) true))
+    k))
+
+(go/func capture "capture is the continuation from the machine's current frames to prompt p on the heap frames.\n"
+  ^{:tag (* DCont)} [^{:tag (* scm/M)} m ^{:tag (* scm/K)} p ^bool one]
+  (let [top (.Frames m)]
+    (addr (lit DCont :top top :p p :w (.-W m) :h (.-H m) :one one :cross (and one (crossesCallback top p))))))
+
+(go/func abortTop "abortTop drops the frames below the top one to prompt p, whose winds' afters run, then runs the top frame on it.\n"
+  [^{:tag (* scm/M)} m ^{:tag (* scm/K)} p] :results [any bool]
+  (let [k2 (.Frames m)
+        pm (assert (* promptMark) (.-A p))]
+    (.SetFrames m (.-Next k2))
+    (set! (.-Next k2) p)
+    (return (.Apply m (addr (lit scm/Cont :K k2 :W (.-w pm) :H (.-h pm))) (lit (slice any) scm/Unspec)))))
+
+(go/func resumeArgs "resumeArgs is dc.resume c's continuation and the values it sends (a :one continuation's use counted).\n"
+  [^{:tag (* scm/Env)} f ^{:tag (* opc)} c] :results [^{:tag (* DCont)} dk ^{:tag (slice any)} vals]
+  (let [k (useCont (arg f c 0))]
     (let [n (len (.-args c))]
       (for [j 1] (< j n) (inc! j)
         (if (and (== (.-n c) 1) (== j (- n 1)))
@@ -395,24 +419,20 @@ returns it, or what the machine's Apply gives after a call's transfer.\n"
       (switch (.-kind c)
         (case [kConst] (aset (.-V f) (.-res c) (aget (.-K (.-u c)) (.-n c))))
         (case [kLit] (aset (.-V f) (.-res c) (.-x c)))
-        (case [kPl kGlobalGet] (aset (.-V f) (.-res c) (scm/GlobalRef (.-loc c))))
+        (case [kPl kGlobalGet] (aset (.-V f) (.-res c) (OpGlobalGet (.-loc c))))
         (case [kMissing] (aset (.-V f) (.-res c) (scm/MissingPrim (.-s c))))
-        (case [kUndef] (aset (.-V f) (.-res c) scm/Unspec))
-        (case [kGlobalSet]
-          (set! (.-V (.-loc c)) (arg f c 0))
-          (aset (.-V f) (.-res c) scm/Unspec))
+        ;; the operations without control effects: the table's bodies (table.ae, §32.2)
+        (case [kUndef] (aset (.-V f) (.-res c) (OpUndef)))
+        (case [kGlobalSet] (aset (.-V f) (.-res c) (OpGlobalSet (arg f c 0) (.-loc c))))
         (case [kCell]
           (if (== (.-n c) 1)
-            (aset (.-V f) (.-res c) (addr (lit Cell :V scm/Unbound)))
-            (aset (.-V f) (.-res c) (addr (lit Cell :V (arg f c 0))))))
+            (aset (.-V f) (.-res c) (OpCellUnassigned))
+            (aset (.-V f) (.-res c) (OpCell (arg f c 0)))))
         (case [kCellGet]
-          (let [v (.-V (cellOf (arg f c 0)))]
-            (when (>= (.-n c) 0)
-              (scm/RefChecked v (aget (.-K (.-u c)) (.-n c))))
-            (aset (.-V f) (.-res c) v)))
-        (case [kCellSet]
-          (set! (.-V (cellOf (arg f c 0))) (arg f c 1))
-          (aset (.-V f) (.-res c) scm/Unspec))
+          (if (>= (.-n c) 0)
+            (aset (.-V f) (.-res c) (OpCellGetChecked (cellOf (arg f c 0)) (aget (.-K (.-u c)) (.-n c))))
+            (aset (.-V f) (.-res c) (OpCellGet (cellOf (arg f c 0))))))
+        (case [kCellSet] (aset (.-V f) (.-res c) (OpCellSet (cellOf (arg f c 0)) (arg f c 1))))
         (case [kClosure] (aset (.-V f) (.-res c) (addr (lit scm/Closure :L (assert (* scm/Lambda) (.-x c)) :E f))))
         (case [kIf]
           (if (scm/Truthy (arg f c 0))
@@ -512,10 +532,9 @@ returns it, or what the machine's Apply gives after a call's transfer.\n"
             (.PushK m resumeCall f c nil))
           (let [top (.Frames m)
                 p (findPrompt top (.-s c))]
-            (aset (.-V f) (.-n2 c) (addr (lit DCont :top top :p p :w (.-W m) :h (.-H m) :one (== (.-n c) 1)
-                                              :cross (and (== (.-n c) 1) (crossesCallback top p)))))
-            (when [pm (assert (* promptMark) (.-A p))] (!= (.-co pm) nil)
-              (aset (.-V f) (.-n2 c) (coroCapture m top p (== (.-n c) 1))))
+            (if [pm (assert (* promptMark) (.-A p))] (!= (.-co pm) nil)
+              (aset (.-V f) (.-n2 c) (coroCapture m top p (== (.-n c) 1)))
+              (aset (.-V f) (.-n2 c) (capture m p (== (.-n c) 1))))
             (return (run m f (aget (.-regs c) 0) 0))))
         (case [kAbort]
           (let [p (findPrompt (.Frames m) (.-s c))
@@ -529,10 +548,7 @@ returns it, or what the machine's Apply gives after a call's transfer.\n"
                 (let [(values dk vals) (resumeArgs f r0)]
                   (return (resumeK m dk vals p (.-w pm) (.-h pm))))))
             (.PushK m abortFrame f c nil)
-            (let [k2 (.Frames m)]
-              (.SetFrames m (.-Next k2))
-              (set! (.-Next k2) p)
-              (return (.Apply m (addr (lit scm/Cont :K k2 :W (.-w pm) :H (.-h pm))) (lit (slice any) scm/Unspec))))))
+            (return (abortTop m p))))
         (case [kResume]
           (let [(values dk vals) (resumeArgs f c)]
             (when (not (.-tail c))
@@ -544,7 +560,7 @@ returns it, or what the machine's Apply gives after a call's transfer.\n"
           (let [fs (.-fns c)]
             (return (.DynamicWind m (proc (aget fs 0) f) (proc (aget fs 1) f) (proc (aget fs 2) f)))))
         (case [kThunk] (aset (.-V f) (.-res c) (addr (lit scm/Promise :V (proc (aget (.-fns c) 0) f)))))
-        (case [kValue] (aset (.-V f) (.-res c) (addr (lit scm/Promise :Done true :V (arg f c 0)))))
+        (case [kValue] (aset (.-V f) (.-res c) (OpLazyValue (arg f c 0))))
         (case [kForce]
           (let [pv (arg f c 0)
                 (values p ok) (assert (* scm/Promise) pv)]
@@ -562,52 +578,19 @@ returns it, or what the machine's Apply gives after a call's transfer.\n"
               (.PushK m resumeCall f c nil))
             (.PushK m forceFrame nil p nil)
             (return (.Apply m (.-V p) nil))))
-        (case [kNew]
-          (let [n (len (.-args c))
-                o (addr (lit Object :Class (.-s c) :F (make (slice any) n) :mut (assert (slice bool) (.-x c))))]
-            (for [j 0] (< j n) (inc! j)
-              (aset (.-F o) j (arg f c j)))
-            (aset (.-V f) (.-res c) o)))
-        (case [kGet kField]
-          (let [o (objOf (arg f c 0) (.-name c))]
-            (aset (.-V f) (.-res c) (aget (.-F o) (index (conv int64 (.-n c)) (len (.-F o)) (.-name c))))))
-        (case [kSet]
-          (let [o (objOf (arg f c 0) "obj.set")
-                j (index (conv int64 (.-n c)) (len (.-F o)) "obj.set")]
-            (when (not (aget (.-mut o) j))
-              (trap "obj.set of field %d of %s, which is not mutable" j (.-Class o)))
-            (aset (.-F o) j (arg f c 1))
-            (aset (.-V f) (.-res c) scm/Unspec)))
+        (case [kNew] (aset (.-V f) (.-res c) (OpNew (argSlice f c) (.-s c) (assert (slice bool) (.-x c)))))
+        (case [kGet] (aset (.-V f) (.-res c) (OpGet (arg f c 0) (.-n c))))
+        (case [kField] (aset (.-V f) (.-res c) (OpField (arg f c 0) (.-n c))))
+        (case [kSet] (aset (.-V f) (.-res c) (OpSet (arg f c 0) (arg f c 1) (.-n c))))
         (case [kArrayNew]
           (if (== (.-n c) 1)
-            (let [(values n ok) (assert int64 (arg f c 0))]
-              (when (or (not ok) (< n 0))
-                (trap "obj.array-new: a length %v" (arg f c 0)))
-              (let [v (make (slice any) n)
-                    x (arg f c 1)]
-                (range [j _ v]
-                  (aset v j x))
-                (aset (.-V f) (.-res c) (addr (lit Array :V v)))))
-            (let [v (make (slice any) (len (.-args c)))]
-              (range [j _ v]
-                (aset v j (arg f c j)))
-              (aset (.-V f) (.-res c) (addr (lit Array :V v))))))
-        (case [kArrayGet]
-          (let [a (arrOf (arg f c 0) "obj.array-get")]
-            (aset (.-V f) (.-res c) (aget (.-V a) (index (arg f c 1) (len (.-V a)) "obj.array-get")))))
-        (case [kArraySet]
-          (let [a (arrOf (arg f c 0) "obj.array-set")]
-            (aset (.-V a) (index (arg f c 1) (len (.-V a)) "obj.array-set") (arg f c 2))
-            (aset (.-V f) (.-res c) scm/Unspec)))
-        (case [kArrayLen] (aset (.-V f) (.-res c) (conv int64 (len (.-V (arrOf (arg f c 0) "obj.array-len"))))))
-        (case [kIs]
-          (let [v (arg f c 0)
-                r false]
-            (type-switch [x v]
-              (case [(* Object)] (set! r (== (.-Class x) (.-s c))))
-              (case [(* Array)] (set! r (== (.-s c) "array"))))
-            (aset (.-V f) (.-res c) r)))
-        (case [kEq] (aset (.-V f) (.-res c) (scm/Eq (arg f c 0) (arg f c 1))))
+            (aset (.-V f) (.-res c) (OpArrayFill (arg f c 0) (arg f c 1)))
+            (aset (.-V f) (.-res c) (OpArrayNew (argSlice f c)))))
+        (case [kArrayGet] (aset (.-V f) (.-res c) (OpArrayGet (arg f c 0) (arg f c 1))))
+        (case [kArraySet] (aset (.-V f) (.-res c) (OpArraySet (arg f c 0) (arg f c 1) (arg f c 2))))
+        (case [kArrayLen] (aset (.-V f) (.-res c) (OpArrayLen (arg f c 0))))
+        (case [kIs] (aset (.-V f) (.-res c) (OpIs (arg f c 0) (.-s c))))
+        (case [kEq] (aset (.-V f) (.-res c) (OpEq (arg f c 0) (arg f c 1))))
         (default (trap "no step for %s" (.-name c))))
       (inc! i)))
   (return nil true))

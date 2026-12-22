@@ -1,0 +1,328 @@
+(in-ns 'c.arbace.kernel.mlirflat) (c/file "mlirflat_rt.c" :std :gnu23)
+;; What arbace.kernel.mlirflat's lowering (doc/core/SPEC.md §35) calls and musl does not have, linked with the lowered module:
+;; - the narrow floats (f16, bf16, tf32, f8*, f6*, f4*): a value is held as its double and rounded to its format after each
+;;   operation, its bits in memory. mlirflat_put is the double's bits in a format, mlirflat_get the bits' double; a format is its
+;;   precision P, its least and greatest exponents MN and MX, its BITS and its non-finite encoding NF (0 IEEE's; 1 no infinity,
+;;   its NaN all ones; 2 no infinity, its NaN the negative zero's bits; 3 neither), as arbace.repr.mlir.apfloat's table has them;
+;; - arith's operations that are not one of §10's: the saturating conversions, maximumf and its three;
+;; - mlir_runner_utils' printMemref*, printMemrefShape* and verifyMemRef*: a port of mlir/include/mlir/ExecutionEngine/
+;;   RunnerUtils.h and mlir/lib/ExecutionEngine/RunnerUtils.cpp at llvmorg-23.1.5 (Apache-2.0 WITH LLVM-exception, LICENSE.md),
+;;   an unranked memref's elements of one of the kinds K below in place of the C++ templates' type.
+;; C forms written by hand, printed by repr/c.
+
+(c/var ^:extern ^{:tag (const (* (struct _IO_FILE)))} stdout)
+(c/var ^:extern ^{:tag (const (* (struct _IO_FILE)))} stderr)
+(c/declare fprintf ^int [^{:tag (* (struct _IO_FILE))} f ^{:tag (* (const char))} fmt &])
+(c/declare fputs ^int [^{:tag (* (const char))} s ^{:tag (* (struct _IO_FILE))} f])
+(c/declare fputc ^int [^int c ^{:tag (* (struct _IO_FILE))} f])
+(c/declare memcpy ^{:tag (* void)} [^{:tag (* void)} d ^{:tag (* (const void))} s ^unsigned-long n])
+(c/declare calloc ^{:tag (* void)} [^unsigned-long n ^unsigned-long m])
+(c/declare abort ^void [void])
+(c/declare ldexp ^double [^double x ^int e])
+(c/declare fma ^double [^double a ^double b ^double c])
+(c/declare trunc ^double [^double a])
+
+(c/defn ^:static bits_of ^unsigned-long [^double x]
+  (let [(c/var ^unsigned-long b)] (memcpy (addr b) (addr x) 8) (return b)))
+(c/defn ^:static of_bits ^double [^unsigned-long b]
+  (let [(c/var ^double x)] (memcpy (addr x) (addr b) 8) (return x)))
+(c/defn ^:static is_nan ^int [^double x] (return (!= x x)))
+(c/defn ^:static sign_of ^int [^double x] (return (conv int (>> (bits_of x) 63))))
+(c/defn ^:static abs_of ^double [^double x] (return (of_bits (bit-and (bits_of x) 9223372036854775807))))
+
+;; x in a format, rounded once; MODE 0 to nearest, ties to even; 1 downward; 2 upward; 3 toward zero; 4 to nearest, ties away
+(c/defn mlirflat_put ^unsigned-long [^double x ^int p ^int mn ^int mx ^int bits ^int nf ^int mode]
+  (let [^unsigned-long b (bits_of x)
+        ^unsigned-long neg (>> b 63)
+        ^unsigned-long sign (<< neg (- bits 1))
+        ^unsigned-long mant (- (<< (conv unsigned-long 1) (- p 1)) 1)
+        ^unsigned-long expall (<< (- (<< (conv unsigned-long 1) (- bits p)) 1) (- p 1))
+        ^unsigned-long nan (? (== nf 0) (bit-or sign expall (<< (conv unsigned-long 1) (- p 2)))
+                              (? (== nf 1) (bit-or sign expall mant) (<< (conv unsigned-long 1) (- bits 1))))
+        ^unsigned-long largest (- (bit-or (<< (conv unsigned-long (+ (- mx mn) 1)) (- p 1)) mant) (? (== nf 1) 1 0))
+        ^unsigned-long m (bit-and b 4503599627370495)
+        ^int e (conv int (bit-and (>> b 52) 2047))]
+    ;; a NaN keeps its payload's high bits, quiet when none is left
+    (when (and (== e 2047) (!= m 0)) (return (? (and (== nf 0) (!= (>> m (- 53 p)) 0)) (bit-or sign expall (>> m (- 53 p))) nan)))
+    (when (== e 2047)
+      (return (? (== nf 0) (bit-or sign expall) (? (== nf 3) (bit-or sign largest) nan))))
+    (when (and (== e 0) (== m 0)) (return (? (== nf 2) 0 sign)))
+    (if (== e 0) (set! e 1) (set! m bit-or 4503599627370496))
+    ;; x is m * 2^(e - 1075); its leading bit's exponent
+    (while (== (bit-and m 4503599627370496) 0) (set! m << 1) (set! e - 1))
+    (let [^int ex (- e 1023)
+          ^int s (+ (- 53 p) (? (< ex mn) (- mn ex) 0))]
+      (when (> s 60) (set! s 60))
+      (let [^unsigned-long r (>> m s)
+            ^unsigned-long rem (bit-and m (- (<< (conv unsigned-long 1) s) 1))
+            ^unsigned-long half (? (== s 0) 0 (<< (conv unsigned-long 1) (- s 1)))
+            ^int up 0]
+        (when (!= rem 0)
+          (cond (== mode 0) (set! up (or (> rem half) (and (== rem half) (== (bit-and r 1) 1))))
+                (== mode 1) (set! up (!= neg 0))
+                (== mode 2) (set! up (== neg 0))
+                (== mode 4) (set! up (>= rem half))))
+        (set! r + (conv unsigned-long up))
+        (when (>= ex mn) (set! r + (<< (conv unsigned-long (- ex mn)) (- p 1))))
+        (when (> r largest)
+          (when (or (== nf 3) (== mode 3) (and (== mode 1) (== neg 0)) (and (== mode 2) (!= neg 0))) (return (bit-or sign largest)))
+          (return (? (== nf 0) (bit-or sign expall) nan)))
+        (when (and (== r 0) (== nf 2)) (return 0))
+        (return (bit-or sign r))))))
+
+(c/defn mlirflat_get ^double [^unsigned-long b ^int p ^int mn ^int mx ^int bits ^int nf]
+  (let [^unsigned-long neg (bit-and (>> b (- bits 1)) 1)
+        ^unsigned-long mag (bit-and b (- (<< (conv unsigned-long 1) (- bits 1)) 1))
+        ^unsigned-long mant (bit-and mag (- (<< (conv unsigned-long 1) (- p 1)) 1))
+        ^int e (conv int (>> mag (- p 1)))
+        ^double r 0.0
+        ^double nan (of_bits (bit-or (<< neg 63) 9221120237041090560))]
+    (cond (and (== nf 0) (> e (+ (- mx mn) 1))) (do (when (!= mant 0) (return (of_bits (bit-or (<< neg 63) 9218868437227405312 (<< mant (- 53 p)))))) (set! r (of_bits 9218868437227405312)))
+          (and (== nf 1) (== mag (- (<< (conv unsigned-long 1) (- bits 1)) 1))) (return nan)
+          (and (== nf 2) (== mag 0) (!= neg 0)) (return nan)
+          (== e 0) (set! r (ldexp (conv double (conv long mant)) (- mn (- p 1))))
+          :else (set! r (ldexp (conv double (conv long (bit-or mant (<< (conv unsigned-long 1) (- p 1))))) (+ (- e 1) (- mn (- p 1))))))
+    (return (? (!= neg 0) (- r) r))))
+
+(c/defn mlirflat_round ^double [^double x ^int p ^int mn ^int mx ^int bits ^int nf ^int mode]
+  (return (mlirflat_get (mlirflat_put x p mn mx bits nf mode) p mn mx bits nf)))
+
+;; a OP b (0 +, 1 -, 2 *, 3 /) of a format no wider than f32, rounded once at a mode: the double's result, moved to its odd neighbour
+;; on the error's side when it is not exact (odd rounding: 53 bits are more than 2 * 24 + 2, so the second rounding is the only one).
+;; A sum that is zero from operands of unlike signs is -0 when rounding down (IEEE 754-2019, 6.3).
+(c/defn mlirflat_farith ^double [^double a ^double b ^int op ^int p ^int mn ^int mx ^int bits ^int nf ^int mode]
+  (let [^double r 0.0
+        ^double err 0.0]
+    (when (== op 1) (set! b (- b)))
+    (cond (<= op 1) (do (set! r (+ a b))
+                        (let [^double bb (- r a)] (set! err (+ (- a (- r bb)) (- b bb))))
+                        (when (and (== r 0.0) (== mode 1) (!= (sign_of a) (sign_of b))) (return -0.0)))
+          (== op 2) (set! r (* a b))
+          :else (do (set! r (/ a b)) (set! err (- (fma r b (- a)))) (when (< b 0.0) (set! err (- err)))))
+    (when (and (== (- r r) 0.0) (== (- err err) 0.0) (!= err 0.0) (== (bit-and (bits_of r) 1) 0))
+      (set! r (of_bits (? (== (> err 0.0) (> r 0.0)) (+ (bits_of r) 1) (- (bits_of r) 1)))))
+    (return (mlirflat_round r p mn mx bits nf mode))))
+
+;; a * b + c for a narrow float, to be rounded once more: the product is exact in a double, the sum rounded to odd
+(c/defn mlirflat_fma ^double [^double a ^double b ^double c]
+  (let [^double x (* a b)
+        ^double s (+ x c)
+        ^double bb (- s x)
+        ^double err (+ (- x (- s bb)) (- c bb))
+        ^unsigned-long u (bits_of s)]
+    (when (or (is_nan s) (== err 0.0) (is_nan err) (!= (bit-and u 1) 0) (== (bit-and u 9218868437227405312) 9218868437227405312)) (return s))
+    (return (of_bits (? (== (> err 0.0) (> s 0.0)) (+ u 1) (- u 1))))))
+
+;; an integer as a double that rounds to any narrow float as the integer does (rounded to odd past 53 bits)
+(c/defn mlirflat_i2d ^double [^unsigned-long a ^int is_signed]
+  (let [^int neg (and is_signed (!= (>> a 63) 0))]
+    (when neg (set! a (- 0 a)))
+    (when (!= (>> a 53) 0) (set! a (bit-or (bit-and a (bit-not (conv unsigned-long 4095))) (? (!= (bit-and a 4095) 0) 2048 0))))
+    (let [^double r (conv double a)] (return (? neg (- r) r)))))
+
+;; arith.fptosi and fptoui: truncated, saturated at the width W, a NaN 0 (mliri's answer for what LLVM leaves poison)
+(c/defn mlirflat_f2i ^unsigned-long [^double x ^int w ^int is_signed]
+  (let [^unsigned-long mask (? (== w 64) (bit-not (conv unsigned-long 0)) (- (<< (conv unsigned-long 1) w) 1))]
+    (when (is_nan x) (return 0))
+    (set! x (trunc x))
+    (when is_signed
+      (when (< x (- (ldexp 1.0 (- w 1)))) (return (<< (conv unsigned-long 1) (- w 1))))
+      (when (>= x (ldexp 1.0 (- w 1))) (return (>> mask 1)))
+      (return (bit-and (conv unsigned-long (conv long x)) mask)))
+    (when (<= x 0.0) (return 0))
+    (when (>= x (ldexp 1.0 w)) (return mask))
+    (return (bit-and (conv unsigned-long x) mask))))
+
+(c/defn mlirflat_maximumf ^double [^double a ^double b]
+  (when (or (is_nan a) (is_nan b)) (return (of_bits 9221120237041090560)))
+  (when (and (== a 0.0) (== b 0.0)) (return (? (sign_of a) b a)))
+  (return (? (> a b) a b)))
+(c/defn mlirflat_minimumf ^double [^double a ^double b]
+  (when (or (is_nan a) (is_nan b)) (return (of_bits 9221120237041090560)))
+  (when (and (== a 0.0) (== b 0.0)) (return (? (sign_of a) a b)))
+  (return (? (< a b) a b)))
+(c/defn mlirflat_maxnumf ^double [^double a ^double b]
+  (when (is_nan a) (return b)) (when (is_nan b) (return a)) (return (mlirflat_maximumf a b)))
+(c/defn mlirflat_minnumf ^double [^double a ^double b]
+  (when (is_nan a) (return b)) (when (is_nan b) (return a)) (return (mlirflat_minimumf a b)))
+
+;; an allocation of N bytes at the alignment AL, zeroed: P[0] the block, the result its aligned address
+(c/defn mlirflat_alloc ^{:tag (* void)} [^unsigned-long n ^unsigned-long al ^{:tag (* (* void))} p]
+  (let [^{:tag (* char)} b (calloc (+ n (? (> al 16) al 1)) 1)]
+    (when (== b nil) (abort))
+    (aset p 0 b)
+    (when (<= al 16) (return b))
+    (return (conv (* void) (bit-and (+ (conv unsigned-long b) (- al 1)) (bit-not (- al 1)))))))
+
+;; cf.assert's failure: its message as puts writes it, then abort unless GO_ON (-test-cf-assert)
+(c/defn mlirflat_assert ^void [^{:tag (* (const char))} msg ^int go_on]
+  (fputs msg stdout) (fputc \newline stdout)
+  (when (not go_on) (abort)))
+
+;; ---- mlir_runner_utils ----
+(c/struct unranked [^long rank ^{:tag (* void)} descriptor])
+(c/struct strided [^{:tag (* char)} basePtr ^{:tag (* char)} data ^long offset ^{:tag (array long)} sizes])
+;; the kinds K: 0 i8 (an int8_t, which std::ostream writes as a character), 1 i16, 2 i32, 3 i64, 4 index, 5 f32, 6 f64,
+;; 7 complex f32, 8 complex f64, 9 f16, 10 bf16, 11 vector<4x4xf32> (printed only)
+(c/defn ^:static ksize ^long [^int k]
+  (return (? (== k 11) 64 (? (== k 0) 1 (? (or (== k 1) (>= k 9)) 2 (? (or (== k 2) (== k 5)) 4 (? (== k 8) 16 8)))))))
+(c/defn ^:static fnum ^double [^{:tag (* char)} a ^int k]
+  (cond (== k 9) (let [(c/var ^unsigned-short h)] (memcpy (addr h) a 2) (return (mlirflat_get h 11 -14 15 16 0)))
+        (== k 10) (let [(c/var ^unsigned-short h)] (memcpy (addr h) a 2) (return (mlirflat_get h 8 -126 127 16 0)))
+        (or (== k 5) (== k 7)) (let [(c/var ^float f)] (memcpy (addr f) a 4) (return f))
+        :else (let [(c/var ^double d)] (memcpy (addr d) a 8) (return d))))
+(c/defn ^:static inum ^long [^{:tag (* char)} a ^int k]
+  (cond (== k 0) (let [(c/var ^signed-char c)] (memcpy (addr c) a 1) (return c))
+        (== k 1) (let [(c/var ^short s)] (memcpy (addr s) a 2) (return s))
+        (== k 2) (let [(c/var ^int i)] (memcpy (addr i) a 4) (return i))
+        :else (let [(c/var ^long l)] (memcpy (addr l) a 8) (return l))))
+(c/defn ^:static put_elem ^void [^{:tag (* (struct _IO_FILE))} os ^{:tag (* char)} a ^int k]
+  (cond (== k 0) (fputc (conv int (inum a k)) os)
+        (== k 11) (do (fputs "(" os)
+                      (for [^int r 0] (< r 4) (pre-inc! r)
+                        (fputs (? (== r 0) "(" (? (== r 3) " (" "  (")) os)
+                        (for [^int c 0] (< c 4) (pre-inc! c) (fprintf os (? (== c 3) "%g)" "%g, ") (fnum (+ a (* 4 (+ (* 4 r) c))) 5)))
+                        (when (< r 3) (fputs ", " os)))
+                      (fputs ")" os))
+        (== k 4) (fprintf os "%lu" (conv unsigned-long (inum a k)))
+        (< k 4) (fprintf os "%ld" (inum a k))
+        (or (== k 7) (== k 8)) (fprintf os "(%g,%g)" (fnum a k) (fnum (+ a (/ (ksize k) 2)) k))
+        :else (fprintf os "%g" (fnum a k))))
+(c/defn ^:static put_list ^void [^{:tag (* (struct _IO_FILE))} os ^{:tag (* long)} p ^long n]
+  (for [^long i 0] (< i n) (pre-inc! i) (fprintf os (? (== i 0) "%ld" ", %ld") (aget p i))))
+(c/defn ^:static meta_of ^void [^{:tag (* (struct _IO_FILE))} os ^long rank ^{:tag (* (struct strided))} d]
+  (if (== (-> d data) nil) (fprintf os "base@ = 0") (fprintf os "base@ = 0x%lx" (conv unsigned-long (-> d data))))
+  (fprintf os " rank = %ld offset = %ld sizes = [" rank (-> d offset))
+  (put_list os (-> d sizes) rank)
+  (fputs "] strides = [" os)
+  (put_list os (+ (-> d sizes) rank) rank)
+  (fputs "]" os))
+(c/defn ^:static spaces ^void [^long n] (for [^long i 0] (< i n) (pre-inc! i) (fputc \space stdout)))
+(c/defn ^:static put_data ^void [^{:tag (* char)} base ^int k ^long dim ^long rank ^long offset ^{:tag (* long)} sizes ^{:tag (* long)} strides]
+  (when (== dim 0) (put_elem stdout (+ base (* offset (ksize k))) k) (return))
+  (fputs "[" stdout)
+  (put_data base k (- dim 1) rank offset (+ sizes 1) (+ strides 1))
+  (when (<= (aget sizes 0) 1) (fputs "]" stdout) (return))
+  (fputs ", " stdout)
+  (when (> dim 1) (fputs "\n" stdout))
+  (for [^long i 1] (< (+ i 1) (aget sizes 0)) (pre-inc! i)
+    (spaces (+ (- rank dim) 1))
+    (put_data base k (- dim 1) rank (+ offset (* i (aget strides 0))) (+ sizes 1) (+ strides 1))
+    (fputs ", " stdout)
+    (when (> dim 1) (fputs "\n" stdout)))
+  (spaces (+ (- rank dim) 1))
+  (put_data base k (- dim 1) rank (+ offset (* (- (aget sizes 0) 1) (aget strides 0))) (+ sizes 1) (+ strides 1))
+  (fputs "]" stdout))
+(c/defn mlirflat_print ^void [^long rank ^{:tag (* (struct strided))} d ^int k ^int shape_only ^int unranked]
+  (fputs (? unranked "Unranked Memref " "Memref ") stdout)
+  (meta_of stdout rank d)
+  (when shape_only (fputs "\n" stdout) (return))
+  (fputs " data = \n" stdout)
+  (when (== rank 0) (fputs "[" stdout))
+  (put_data (-> d data) k rank rank (-> d offset) (-> d sizes) (+ (-> d sizes) rank))
+  (when (== rank 0) (fputs "]" stdout))
+  (fputc \newline stdout))
+
+(c/defn ^:static near ^int [^double a ^double b ^double eps]
+  (when (or (is_nan a) (is_nan b) (is_nan (- a a)) (is_nan (- b b))) (return 0))
+  (return (<= (abs_of (- a b)) (* eps (abs_of b)))))
+(c/defn ^:static same_elem ^int [^{:tag (* char)} a ^{:tag (* char)} b ^int k]
+  (cond (< k 5) (return (== (inum a k) (inum b k)))
+        (== k 5) (return (near (fnum a k) (fnum b k) (conv float 1.0E-6)))
+        (== k 6) (return (near (fnum a k) (fnum b k) 1.0E-12))
+        (or (== k 7) (== k 8)) (let [^long h (/ (ksize k) 2)]
+                                 (return (and (== (fnum a k) (fnum b k)) (== (fnum (+ a h) k) (fnum (+ b h) k)))))
+        :else (return (== (fnum a k) (fnum b k)))))
+(c/defn ^:static verify ^long [^{:tag (* char)} a ^{:tag (* char)} b ^int k ^long dim ^long offset ^{:tag (* long)} sizes ^{:tag (* long)} strides ^{:tag (* long)} shown]
+  (let [^long errors 0]
+    (if (== dim 0)
+      (let [^{:tag (* char)} x (+ a (* offset (ksize k))) ^{:tag (* char)} y (+ b (* offset (ksize k)))]
+        (when (not (same_elem x y k))
+          (when (< (aget shown 0) 10)
+            (put_elem stderr x k) (fputs " != " stderr) (put_elem stderr y k) (fprintf stderr " offset = %ld\n" offset)
+            (set! (aget shown 0) + 1))
+          (set! errors + 1)))
+      (for [^long i 0] (< i (aget sizes 0)) (pre-inc! i)
+        (set! errors + (verify a b k (- dim 1) (+ offset (* i (aget strides 0))) (+ sizes 1) (+ strides 1) shown))))
+    (return errors)))
+(c/defn mlirflat_verify ^long [^long ra ^{:tag (* (struct strided))} a ^long rb ^{:tag (* (struct strided))} b ^int k]
+  (for [^long i 0] (< i ra) (pre-inc! i)
+    (when (or (!= ra rb) (!= (-> a offset) (-> b offset)) (!= (aget (-> a sizes) i) (aget (-> b sizes) i))
+              (!= (aget (-> a sizes) (+ ra i)) (aget (-> b sizes) (+ rb i))))
+      (meta_of stderr ra a) (meta_of stderr rb b)
+      (return -1)))
+  (let [^long shown 0]
+    (return (verify (-> a data) (-> b data) k ra (-> a offset) (-> a sizes) (+ (-> a sizes) ra) (addr shown)))))
+
+;; math's integer operations and fpowi (rounded to the format after each product, as mliri's loop; P 0: a double)
+(c/defn mlirflat_ctlz ^unsigned-long [^unsigned-long a ^int w]
+  (let [^int n 0] (while (and (< n w) (== (bit-and (>> a (- (- w 1) n)) 1) 0)) (set! n + 1)) (return n)))
+(c/defn mlirflat_cttz ^unsigned-long [^unsigned-long a ^int w]
+  (let [^int n 0] (while (and (< n w) (== (bit-and (>> a n) 1) 0)) (set! n + 1)) (return n)))
+(c/defn mlirflat_ctpop ^unsigned-long [^unsigned-long a]
+  (let [^int n 0] (while (!= a 0) (set! a (bit-and a (- a 1))) (set! n + 1)) (return n)))
+(c/defn mlirflat_ipowi ^unsigned-long [^long x ^long n]
+  (when (< n 0)
+    (when (== x 1) (return 1))
+    (when (== x -1) (return (? (== (% n 2) 0) 1 -1)))
+    (return (/ 1 (? (== x 0) 0 2))))
+  (let [^unsigned-long r 1 ^unsigned-long b x]
+    (while (!= n 0) (when (bit-and n 1) (set! r * b)) (set! b * b) (set! n >> 1))
+    (return r)))
+(c/defn mlirflat_fpowi ^double [^double x ^long n ^int p ^int mn ^int mx ^int bits ^int nf]
+  (let [^double r 1.0 ^int neg (< n 0)]
+    (when neg (set! n (- n)))
+    (while (> n 0) (set! r * x) (when (!= p 0) (set! r (mlirflat_round r p mn mx bits nf 0))) (set! n - 1))
+    (when neg (set! r (/ 1.0 r)) (when (!= p 0) (set! r (mlirflat_round r p mn mx bits nf 0))))
+    (return r)))
+(c/defn mlirflat_mulh ^unsigned-long [^unsigned-long a ^unsigned-long b ^int is_signed]
+  (let [^unsigned-long m 4294967295
+        ^unsigned-long p0 (* (bit-and a m) (bit-and b m))
+        ^unsigned-long p1 (* (>> a 32) (bit-and b m))
+        ^unsigned-long p2 (* (bit-and a m) (>> b 32))
+        ^unsigned-long mid (+ (>> p0 32) (bit-and p1 m) (bit-and p2 m))
+        ^unsigned-long hi (+ (* (>> a 32) (>> b 32)) (>> p1 32) (>> p2 32) (>> mid 32))]
+    (when is_signed
+      (when (!= (>> a 63) 0) (set! hi - b))
+      (when (!= (>> b 63) 0) (set! hi - a)))
+    (return hi)))
+
+;; complex.mul, div and abs as -convert-complex-to-standard lowers them: ports of MulOpConversion, computeAbs (ComplexToStandard.cpp)
+;; and convertDivToStandardUsingRangeReduction (ComplexCommon/DivisionConverter.cpp) of mlir/lib/Conversion at llvmorg-23.1.5, each
+;; operation rounded to the element type (S: f32)
+(c/declare sqrt ^double [^double a])
+(c/defn ^:static cr ^double [^int s ^double x] (return (? (!= s 0) (conv double (conv float x)) x)))
+(c/defn ^:static with_sign ^double [^double x ^double y]
+  (return (of_bits (bit-or (bits_of (abs_of x)) (<< (>> (bits_of y) 63) 63)))))
+(c/defn ^:static is_inf ^int [^double x] (return (== (bits_of (abs_of x)) 9218868437227405312)))
+(c/defn ^:static finite ^int [^double x] (return (< (bits_of (abs_of x)) 9218868437227405312)))
+(c/defn mlirflat_cmul ^void [^double a ^double b ^double c ^double d ^int s ^{:tag (* double)} out]
+  (set! (aget out 0) (cr s (- (cr s (* a c)) (cr s (* b d)))))
+  (set! (aget out 1) (cr s (+ (cr s (* b c)) (cr s (* a d))))))
+(c/defn mlirflat_cabs ^void [^double re ^double im ^int s ^{:tag (* double)} out]
+  (let [^double a (abs_of re) ^double b (abs_of im)
+        ^double mx (? (is_nan a) a (? (is_nan b) b (? (> a b) a b)))
+        ^double mn (? (is_nan a) a (? (is_nan b) b (? (< a b) a b)))
+        ^double q (cr s (/ mn mx))
+        ^double r (cr s (* mx (cr s (sqrt (cr s (+ (cr s (* q q)) 1.0))))))]
+    (set! (aget out 0) (? (is_nan r) mn r))))
+(c/defn mlirflat_cdiv ^void [^double a ^double b ^double c ^double d ^int s ^{:tag (* double)} out]
+  (let [^double inf (of_bits 9218868437227405312)
+        ^double q1 (cr s (/ c d)) ^double n1 (cr s (+ d (cr s (* q1 c))))
+        ^double re1 (cr s (/ (cr s (+ (cr s (* a q1)) b)) n1)) ^double im1 (cr s (/ (cr s (- (cr s (* b q1)) a)) n1))
+        ^double q2 (cr s (/ d c)) ^double n2 (cr s (+ c (cr s (* q2 d))))
+        ^double re2 (cr s (/ (cr s (+ a (cr s (* b q2)))) n2)) ^double im2 (cr s (/ (cr s (- b (cr s (* a q2)))) n2))
+        ^int less (< (abs_of c) (abs_of d))
+        ^double re (? less re1 re2) ^double im (? less im1 im2)]
+    (when (and (is_nan re) (is_nan im))
+      (cond (and (or (not (is_nan a)) (not (is_nan b))) (== c 0.0) (== d 0.0))
+            (let [^double i (with_sign inf c)] (set! re (cr s (* i a))) (set! im (cr s (* i b))))
+            (and (or (is_inf a) (is_inf b)) (finite c) (finite d))
+            (let [^double x (with_sign (? (is_inf a) 1.0 0.0) a) ^double y (with_sign (? (is_inf b) 1.0 0.0) b)]
+              (set! re (cr s (* inf (cr s (+ (cr s (* x c)) (cr s (* y d)))))))
+              (set! im (cr s (* inf (cr s (- (cr s (* y c)) (cr s (* x d))))))))
+            (and (finite a) (finite b) (or (is_inf c) (is_inf d)))
+            (let [^double x (with_sign (? (is_inf c) 1.0 0.0) c) ^double y (with_sign (? (is_inf d) 1.0 0.0) d)]
+              (set! re (cr s (* 0.0 (cr s (+ (cr s (* a x)) (cr s (* b y)))))))
+              (set! im (cr s (* 0.0 (cr s (- (cr s (* b x)) (cr s (* a y))))))))))
+    (set! (aget out 0) re) (set! (aget out 1) im)))
