@@ -137,6 +137,7 @@
    :sts (ArrayList.)          ; L -> [:obj key] | [:n size align ro name] | [:str n esize hex]
    :anon (atom 0)             ; anon-static's count outside an item
    :entries (HashMap.)
+   :convs (ArrayList.)        ; N -> [L SLOT DECLARED]: a call's width the link decides (call-conv, ?yN)
    :weak-fns (java.util.HashSet.)}) ; the Ls of the weak functions whose address is taken (fn-addr)
 
 (defn- item-ref!
@@ -3599,6 +3600,77 @@
     (let [sd (:std *u*) ps (:params (under (:t e)))]
       (and (or (not gnu?) (nil? sd) (str/starts-with? (name sd) "gnu")) (= [k] (mapv #(:k (under %)) ps))))))
 
+(def ^:private narrow-itys #{"i8" "u8" "i16" "u16" "i32" "u32"})
+
+(defn fn-sig
+  "ci-call-types-1223: a function type's integer widths, as a call between units holds them: [RET [PARAM ...]], each the ity of an
+  integer type that is no pointer, else nil."
+  [ft]
+  (let [ft (under ft)
+        it (fn [t] (when (and t (= :i (kind t)) (not (ptr? t))) (let [s (ity t)] (when (or (narrow-itys s) (#{"i64" "u64"} s)) s))))]
+    [(it (:ret ft)) (mapv it (:params ft))]))
+
+(defn call-width
+  "ci-call-types-1223 (built as recommended by main, 2026-12-23, not ruled by the user): ci's call holds a value's width as the
+  x86-64 ABI does. A unit may declare a function with other integer types than the one that defines it (an IR module's i32 lowered
+  as unsigned, a library's int signed): the caller reads a narrow result at its own type (gcc reads eax at the declared type), and
+  the callee a narrow parameter at its own. SLOT :ret or a parameter's index, DECL the caller's ity there, SIG the definition's
+  fn-sig (link-sig: nil when the link takes no C definition: a native, an undefined function). The width the call converts to:
+  the caller's for a narrow result the definition does not return as it, the definition's for a narrow parameter the caller does
+  not pass as it, else \"i64\": no conversion (call-conv and conv-widths leave the call as it was). A native's widths are not
+  known here: its call is left as it was."
+  [sig slot decl]
+  (if (= slot :ret)
+    (let [d (first sig)] (if (and sig (narrow-itys decl) (not= d decl)) decl "i64"))
+    (let [d (get (second sig) slot)] (if (and d (narrow-itys d) (not= d decl)) d "i64"))))
+
+(defn- link-sig
+  "The fn-sig of the C definition the link takes for the function key: an alias followed to its target by fn-target, as the call's
+  own id is (musl's weak_alias(getc_unlocked, fgetc_unlocked), a unit's alias attribute); nil for a native, a file-scope asm's
+  function or one no unit defines. link-text's and build-program-direct's one resolution, so their texts agree."
+  [key]
+  (let [[k] (fn-target key nil)
+        c (.get ^HashMap (:chosen *p*) k)]
+    (when (and c (not (:alias c)) (not (:asm c)))
+      (or (:sig c) (when-let [e (:e c)] (when (= :fn (:kind e)) (fn-sig (:t e))))))))
+
+(defn- call-conv
+  "The width a direct call of e (its id fid) converts at SLOT (call-width): decided where the call is resolved, at the link (a fragment's
+  ?yN, link-text's subst, which drops the conversion where it is \"i64\": conv-widths) or here (build-program-direct, the link's
+  chosen function: nil for \"i64\", no conversion), so a call of equal widths keeps the text it had."
+  [key fid slot decl]
+  (if (:frag *p*)
+    (let [^ArrayList cs (:convs *p*) n (.size cs)]
+      (.add cs [(Long/parseLong (subs (name fid) 2)) slot decl])
+      (symbol (str "?y" n)))
+    (let [w (call-width (link-sig key) slot decl)]
+      (when (not= "i64" w) w))))
+
+(defn- conv-widths
+  "A fragment's item text s with each `(cv ?yN X)` decided (call-width by (width N)): `(cv \"W\" X)`, or X alone where W is
+  \"i64\". From the last to the first, so an inner one is decided before the one around it; X's end found by its parentheses,
+  string literals skipped."
+  ^String [^String s width]
+  (let [m (re-matcher #"\(cv \?y(\d+) " s)
+        found (loop [acc ()] (if (.find m) (recur (conj acc [(.start m) (.end m) (Integer/parseInt (.group m 1))])) acc))
+        close (fn [^StringBuilder b ^long from]
+                ;; the index of the parenthesis that closes the form opened before `from`
+                (loop [i from depth 0 in-str false]
+                  (let [c (.charAt b i)]
+                    (cond
+                      in-str (cond (= c \\) (recur (+ i 2) depth true) (= c \") (recur (inc i) depth false) :else (recur (inc i) depth true))
+                      (= c \") (recur (inc i) depth true)
+                      (= c \() (recur (inc i) (inc depth) false)
+                      (= c \)) (if (zero? depth) i (recur (inc i) (dec depth) false))
+                      :else (recur (inc i) depth false)))))
+        b (StringBuilder. s)]
+    (doseq [[st en n] found]
+      (let [w (width n)]
+        (if (= "i64" w)
+          (let [e (close b en)] (.deleteCharAt b (int e)) (.delete b (int st) (int en)))
+          (.replace b (int st) (int en) (str "(cv " (pr-str w) " ")))))
+    (str b)))
+
 (defn call-node [f h args r]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
         hr (ex-res h)
@@ -3705,14 +3777,41 @@
             ;; a nested function's static chain, its parent's frame base, its hidden first argument (CS321 (a); after a hidden
             ;; result's address, which the call itself puts first)
             nf (when (and direct e (not lib)) (nested-of e))
+            ;; ci-call-types-1223: a call of a function another unit may define with other integer widths (call-width)
+            ;; an implicit declaration's call (e nil, gnu89) is one by name, as direct's
+            cc (and direct (not lib)
+                    (or (and (nil? e) nm (not (str/starts-with? nm "__builtin_")))
+                        (and e (= :fn (:kind e)) (not= :i (:linkage e)) (not (nested-of e))
+                             (not (contains? (:own-bodies *u*) (:name e))))))
+            ckey (when cc (if e (global-key e) (if (in-place-builtins nm) nm (sym-of nm))))
+            fid (when cc (second direct))
+            ;; without a prototype (an unprototyped or implicit declaration, a variadic tail) an argument is passed at its
+            ;; promoted type, which the definition's own parameter may differ from (arg-node's promotion)
+            argns (if cc
+                    (vec (map-indexed (fn [i a]
+                                        (let [pt (if (and (:proto ft) (< i np))
+                                                   (nth ps i)
+                                                   (when (< i (count args))
+                                                     (let [ra (res-of (nth args i)) at (some-> (:t ra) unq chk/decay)]
+                                                       (when (and at (= :i (kind at)) (not (ptr? at))) (with-types (chk/promote at (:bits ra)))))))
+                                              d (when (and pt (= :i (kind pt)) (not (ptr? pt))) (ity pt))]
+                                          (if (and d (seq? a) (= 'ai (first a)) (or (narrow-itys d) (#{"i64" "u64"} d)))
+                                            (if-let [w (call-conv ckey fid i d)] (list 'ai (list 'cv w (second a))) a)
+                                            a)))
+                                      argns))
+                    argns)
             argns (if nf (into [(list 'ai (chain-to (dec (long (:depth nf)))))] argns) argns)]
         (case rk
           ;; LLS21 (a), abi-punning: a call through a function pointer reads the result at the pointer's return type, as the
           ;; register holds it (gcc's code reads eax whatever the callee's own type): the callee's wider or other-signed
           ;; result is truncated to that width
-          :i {:k :i :t t :n (if (and (nil? direct) (#{"i8" "u8" "i16" "u16" "i32" "u32"} (ity t)))
+          :i {:k :i :t t :n (cond
+                              (and (nil? direct) (#{"i8" "u8" "i16" "u16" "i32" "u32"} (ity t)))
                               (list 'cv (ity t) (list 'call callee argns))
-                              (list 'call callee argns))}
+                              ;; ci-call-types-1223: a direct call's narrow result at the caller's width (call-width)
+                              (and cc (narrow-itys (ity t)) (not (ptr? t)))
+                              (let [c (list 'call callee argns)] (if-let [w (call-conv ckey fid :ret (ity t))] (list 'cv w c) c))
+                              :else (list 'call callee argns))}
           :f {:k :f :t t :n (list 'fcall callee argns)}
           :w {:k :w :t t :n (list 'wcall callee argns)}
           :v {:k :v :t t :n (list 'ecall callee argns)}
@@ -5979,8 +6078,9 @@
 (def fragment-version
   "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key). 2 since queue 854's fix round: an item's
   [:b NAME], an unimplemented builtin it calls (builtin-ref!). 3 since queue 870: :cdtors, the unit's constructors and
-  destructors (unit-cdtors)."
-  3)
+  destructors (unit-cdtors). 4 since ci-call-types-1223: :convs, the widths a call between units holds (call-conv), and a
+  function candidate's :sig (fn-sig)."
+  4)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -6420,7 +6520,7 @@
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
                                 {:k (global-key e) :weak (weak-entry? e) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
                               (let [k (body-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
-                                (cond-> {:k k :weak (weak-entry? e)}
+                                (cond-> {:k k :weak (weak-entry? e) :sig (when (= :fn (:kind e)) (fn-sig (:t e)))}
                                   (or (contains? inl (global-key e)) (contains? lazy k)) (assoc :inline true)
                                   un (assoc :unreached (vec un))
                                   true (assoc :item item)))))))
@@ -6430,6 +6530,7 @@
                                 :let [e (let [x (sym-entry u (:name af))] (when (= :fn (:kind x)) x))]]
                             {:k (if e (global-key e) (:name af)) :weak (:weak af) :item (frag-item #(mcode-cmd af e))})))]
         (cond-> {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}
+          (pos? (.size ^ArrayList (:convs *p*))) (assoc :convs (vec (:convs *p*)))
           (seq (:weak-fns *p*)) (assoc :weak-fns (vec (sort (:weak-fns *p*))))
           (seq cdtors) (assoc :cdtors cdtors))))))
 
@@ -6594,7 +6695,14 @@
           subst (fn [i ^String s]
                   (let [^objects fm (fmaps i) ^objects sm (smaps i)
                         w0 @(weak0 i)
-                        s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))]
+                        s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))
+                        ;; ci-call-types-1223: a call's width (call-width), by the function the link takes
+                        s (if (neg? (.indexOf s "?y")) s
+                              (let [fr (frags i)]
+                                (conv-widths s (fn [n]
+                                                 (let [[l slot decl] ((:convs fr) n)
+                                                       [k _] ((:fns fr) (int l))]
+                                                   (call-width (link-sig (rk i k)) slot decl))))))]
                     (str/replace s #"\?([fs])(\d+)"
                                  (fn [[_ k n]]
                                    (str (or (aget (if (= k "f") fm sm) (Integer/parseInt n))
