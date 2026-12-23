@@ -195,7 +195,8 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 					return fmt.Sprintf("%d %d %d", ranOf(cs.jsFns), len(cs.jsFns), elsewhere["js"])
 				})
 			}
-			if prog == "quartet" || prog == "quintet" {
+			// Python's side: quartet's, quintet's and bound-diff's generated programs' (bdiffUnits)
+			if prog == "quartet" || prog == "quintet" || bdiffUnits[prog] != nil {
 				side("py", "corepy's evaluator", "the compiled module on pyi's machine", func() string {
 					return fmt.Sprintf("%d %d %d", corepy.Ran(), pyCodes, int(corepy.Left())+elsewhere["py"])
 				})
