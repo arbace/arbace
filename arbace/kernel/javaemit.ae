@@ -415,6 +415,9 @@
         (= y :null) x
         (and (t/prim? x) (t/prim? y)) (if (some #{"D" "F" "J"} [x y]) (some #{x y} ["D" "F" "J"]) "I")
         (or (t/prim? x) (t/prim? y)) OBJ
+        ;; two arrays of references: an array of what both hold (JLS 4.10.3), whose elements can still be taken
+        (and (t/array? x) (t/array? y) (not (t/prim? (t/elem-type x))) (not (t/prim? (t/elem-type y))) (not (ctl? "array-join")))
+        (str "[" (join (t/elem-type x) (t/elem-type y)))
         :else (env/lub x y)))
 
 (defn types
@@ -526,12 +529,18 @@
 
 (defn- as-type [v to] (let [x (if (map? v) v (val-of v))] (if (or (= (:t x) to) (nil? to)) x {:x (as x to) :t to :nn (:nn x)})))
 
+(defn- null-const?
+  "Is v the constant null, cast or not? Its Go form is an untyped nil, which names no member and compares with no other."
+  [v]
+  (let [{:keys [x t str] :as k} (if (map? v) v (val-of v))]
+    (or (= :null t) (and (nil? x) (string? t) (not= "V" t) (not (t/prim? t)) (nil? str) (not-any? k [:node :late :sb :place :new])))))
+
 (defn- typed
   "Value v as an operand a member of a class of descriptor to is taken of: the constant null with that type, which Go needs; a value
   the unit knows to be one of the class, past its test, but whose own type is wider, converted."
   [v to]
   (let [{:keys [t node]} (val-of v)]
-    (cond (= :null t) (if (ctl? "typed-null") v {:x (list 'conv (c/gotype to) nil) :t to})
+    (cond (null-const? v) (if (ctl? "typed-null") v {:x (list 'conv (c/gotype to) nil) :t to})
           (and (not node) (string? t) (not= t to) (t/class-desc? t) (m/in-world? (t/desc->internal to)) (not (env/assignable? t to)) (not (ctl? "wide-member")))
           (as-type v to)
           :else v)))
@@ -554,6 +563,22 @@
             (set-val! r {:x nil :t "V"}))
         (or (symbol? (:x x)) (c/literal? (:x x)) (nil? (:x x))) (set-val! r x)
         :else (set-val! r (temp! x))))
+
+(defn- kval
+  "The number a primitive constant is, or nil: gc refuses an operation of constants it would overflow or cannot type
+  (Integer.MIN_VALUE - 1, nil == nil), so what the unit computes of constants alone is computed here (java-diff-1223)."
+  [v]
+  (let [{:keys [t const]} (val-of v)]
+    (when (t/prim? t) (cond (number? const) const (char? const) (int const)))))
+
+(defn- const-val [ty x] (let [x (a/const-of-type ty x)] (assoc (c/expr {:op :const :type ty :val x}) :const x)))
+
+(defn- fold-conv
+  "Constant number x converted to primitive ty (JLS 5.1.2, 5.1.3): a floating one to a narrower type than int by int."
+  [x ty]
+  (let [x (if (and (float? x) (#{"S" "B" "C"} ty)) (unchecked-int (double x)) x)]
+    (case ty "I" (unchecked-int x) "J" (unchecked-long x) "S" (unchecked-short x) "B" (unchecked-byte x) "C" (unchecked-char x)
+          "F" (unchecked-float x) "D" (double x))))
 
 (defn- pure! [r x] (set-val! r (if (and (seq? (:x x)) (> (used r) 1)) (temp! x) x)))
 
@@ -645,26 +670,34 @@
                                  {:x nil :t STR :nn true :str (:val k)}
                                  (cond-> (assoc (c/expr {:op :const :type (:type k) :val (:val k)}) :const (:val k))
                                  (nil? (:val k)) (assoc :tree {:op :const :val nil :type (:type k)}))))))
-    (num.int num.float) (let [ty (ty-desc (:ty at)) kw (keyword (:op at))
-                              x (c/expr {:op :arith :family (when (= "trap" (:overflow at)) :exact) :o kw :type ty :args (mapv go in)})]
-                          (if (or (:div-zero at) (= "trap" (:overflow at))) (bind! r x) (pure! r x)))
+    (num.int num.float) (let [ty (ty-desc (:ty at)) kw (keyword (:op at)) ks (map kval in)
+                              k (when (and (every? some? ks) (not= "trap" (:overflow at)) (not (ctl? "const-op")))
+                                  (#'a/fold-arith ty kw (first ks) (second ks)))]
+                          (if (some? k) (set-val! r (const-val ty k))
+                        (let [x (c/expr {:op :arith :family (when (= "trap" (:overflow at)) :exact) :o kw :type ty :args (mapv go in)})]
+                          (if (or (:div-zero at) (= "trap" (:overflow at))) (bind! r x) (pure! r x)))))
     num.cmp (pure! r (c/expr {:op :compare :cmp ({"lt" :< "le" :<= "gt" :> "ge" :>= "eq" :== "ne" :!=} (:op at)) :type "Z"
                               :args (mapv go in)}))
-    num.conv (let [from (ty-desc (:from at)) to (ty-desc (:ty at)) x (val-of (first in))]
+    num.conv (let [from (ty-desc (:from at)) to (ty-desc (:ty at)) x (val-of (first in)) k (kval (first in))]
+               (if (and k (not (ctl? "widen")) (not (ctl? "const-op"))) (set-val! r (const-val to (fold-conv k to)))
                (pure! r {:x (if (and (ctl? "widen") (= [from to] ["I" "J"]) (not (number? (:x x))))
                               (list 'conv 'int64 (list 'conv 'uint32 (:x x)))
                               (c/prim-convert (:x x) from to))
-                         :t to}))
-    obj.eq (pure! r (c/expr {:op :identical? :type "Z" :args (mapv go in)}))
+                         :t to})))
+    obj.eq (if (and (every? null-const? in) (not (ctl? "const-op")))
+             (set-val! r (assoc (c/expr {:op :const :type "Z" :val true}) :const true))
+             (pure! r (c/expr {:op :identical? :type "Z" :args (mapv go in)})))
     obj.is (pure! r (c/expr {:op :instance? :class (cname->desc (:class at)) :type "Z" :expr (go (first in))}))
     obj.cast (let [d (cname->desc (:class at)) x (c/expr {:op :cast :class d :type d :expr (go (first in))})]
                (if (and (seq? (:x x)) (c/go-call? (:x x))) (bind! r x) (pure! r x)))
-    obj.array-len (bind! r (c/expr {:op :alength :type "I" :array (go (first in))}))
+    obj.array-len (bind! r (c/expr {:op :alength :type "I" :array (go (if (null-const? (first in)) (typed (first in) "[I") (first in)))}))
     obj.array-get (let [x (val-of (first in)) ty (type-of r)
                         ;; the null constant as an array: the operation's NullPointerException
+                        x (if (null-const? x) {:x (list 'conv (c/gotype (str "[" ty)) nil) :t (str "[" ty)} x)
                         x (if (t/array? (if (string? (:t x)) (:t x) "")) x {:x (as x (str "[" ty)) :t (str "[" ty)})]
                     (bind! r (c/expr {:op :aget :type ty :array (go x) :index (go (second in))})))
-    obj.array-set (do (c/stmt! {:op :aset :type (type-of r) :array (go (first in)) :index (go (second in)) :val (go (nth in 2))})
+    obj.array-set (do (c/stmt! {:op :aset :type (type-of r)
+                                :array (go (if (null-const? (first in)) (typed (first in) (let [ty (type-of r)] (str "[" ty))) (first in))) :index (go (second in)) :val (go (nth in 2))})
                       (set-val! r (val-of (nth in 2))))
     obj.array-new
     (if-let [n (:dims at)]
@@ -1042,7 +1075,12 @@
         n (count (take-while #(not= r (:r %)) ops))
         sw (nth ops (inc n) nil)]
     (when (and r (= 'scf.switch (:op sw)) (= [r] (:in sw)))
-      (if string?
+      (cond
+        ;; of the constant null: Java's NullPointerException, the arms kept for Go's analysis
+        (and (null-const? s) (not (ctl? "const-op")))
+        (do (c/emit! (list 'when true (list 'panic (list (c/jsym "NPE")))))
+            (run-switch sw (list 'conv 'int32 -1) (vec (for [ci (range (count (:rg sw)))] (keep-indexed (fn [i [_ cj]] (when (= ci cj) i)) labels)))))
+        string?
         (let [x (:x (val-of s)) k (c/tmp)
               x (if (symbol? x) x (:x (temp! (val-of s))))]
           (c/decl! k 'int32 -1) (c/use-sym! k)
@@ -1051,6 +1089,7 @@
                             (list 'case [(long h)]
                                   (apply list 'cond (mapcat (fn [[l i]] [(list '.Equals_O__Z x (:x (c/expr {:op :const :type STR :val l}))) (list 'set! k i)]) es))))))
           (run-switch sw k (vec (for [ci (range (count (:rg sw)))] (keep-indexed (fn [i [_ cj]] (when (= ci cj) i)) labels)))))
+        :else
         (let [x (val-of s) e (t/desc->internal (:t x))]
           (when-not (m/in-world? e) (refuse :enum-switch e))
           (run-switch sw (if (m/leaf? e) (list '.-F_ordinal (list (c/jsym "NN") (:x x))) (list '.-F_ordinal (list '.Self_Enum (:x x))))

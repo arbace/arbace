@@ -246,7 +246,7 @@
   Float's :type), a char an int converted (num.conv to u16), a string literal interned (String.intern, JLS 3.10.5)."
   [d v]
   (cond
-    (nil? v) (emit! 'core.const [] :attrs {:datum "nil"})
+    (nil? v) (let [c (emit! 'core.const [] :attrs {:datum "nil"})] (if (symbol? c) (vary-meta c assoc ::null true) c))
     (= d "I") (emit! 'core.const [] :attrs {:datum (str (int v)) :type "java.lang.Integer"})
     (= d "S") (emit! 'core.const [] :attrs {:datum (str (short v)) :type "java.lang.Short"})
     (= d "B") (emit! 'core.const [] :attrs {:datum (str (byte v)) :type "java.lang.Byte"})
@@ -629,6 +629,9 @@
   (let [ty (vt an)
         rt (if (= ty :null) "Ljava/lang/Object;" ty)
         expr? (not (#{:none "V"} ty))
+        ;; a finally whose end is not reached: what the body and the catches leave is no value (JLS 14.20.2)
+        lost? (= :none (:type (:finally an)))
+        lower (if lost? (fn [env b] (lower env b) nil) lower)
         conv (fn [b] (if expr? (coerce env b rt) (lower env b)))
         catches (:catches an)
         ;; queue 718 (CR9b-24 (a)): a :normal-finally (with-resources' closing) runs after the body's normal exit and its
@@ -825,7 +828,10 @@
     (emit! 'obj.array-new vs :attrs {:class (desc-cname et)})))
 
 (defmethod lower* :aget [env an]
-  (let [arr (lower env (:array an)) i (coerce env (:index an) "I")]
+  (let [arr (lower env (:array an))
+        ;; of the null constant (a local never set to another): an array of its type, or nothing in the unit says the element's
+        arr (if (::null (meta arr)) (cast! arr (str "[" (:type an))) arr)
+        i (coerce env (:index an) "I")]
     (emit! 'obj.array-get [arr i])))
 
 (defmethod lower* :aset [env an]
