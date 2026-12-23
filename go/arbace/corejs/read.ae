@@ -1,143 +1,33 @@
 ;; corejs: JavaScript's evaluator on the core (doc/core/SPEC.md §29.8; J-S2, queue 797; CR11-J5 to CR11-J9 and CR11-J11, ruled
 ;; (a)): arbace.kernel.js's units (§29.1) read here and attached to jsi's units through jsi's AOT registry (rt.AOTRegister,
-;; rt.AOTRegisterShape), jsi unchanged but for rt.AOTStep (CR11-J8 (a), CR11-J9 (a)). This file: the core unit's text read (a small reader of the kernel's
-;; forms), the operations parsed, the table (the core operation each js op is lowered to, as arbace.kernel.js's) and a core
+;; rt.AOTRegisterShape), jsi unchanged but for rt.AOTStep (CR11-J8 (a), CR11-J9 (a)). This file: the core unit's text read (by the core's one reader,
+;; coreread), the operations parsed, the table (the core operation each js op is lowered to, as arbace.kernel.js's) and a core
 ;; operation's js op rebuilt from the core's attributes, for its case's statics and its location.
-(in-ns 'go.arbace.corejs) (go/file "read.go" :doc "corejs: JavaScript's evaluator on the core (doc/core/SPEC.md §29.8; J-S2, queue 797; CR11-J5 to CR11-J9 and CR11-J11, ruled\n(a)): arbace.kernel.js's units (§29.1) read here and attached to jsi's units through jsi's AOT registry (rt.AOTRegister,\nrt.AOTRegisterShape), jsi unchanged but for rt.AOTStep (CR11-J8 (a), CR11-J9 (a)). This file: the core unit's text read (a small reader of the kernel's\nforms), the operations parsed, the table (the core operation each js op is lowered to, as arbace.kernel.js's) and a core\noperation's js op rebuilt from the core's attributes, for its case's statics and its location.\n" :imports [
+(in-ns 'go.arbace.corejs) (go/file "read.go" :doc "corejs: JavaScript's evaluator on the core (doc/core/SPEC.md §29.8; J-S2, queue 797; CR11-J5 to CR11-J9 and CR11-J11, ruled\n(a)): arbace.kernel.js's units (§29.1) read here and attached to jsi's units through jsi's AOT registry (rt.AOTRegister,\nrt.AOTRegisterShape), jsi unchanged but for rt.AOTStep (CR11-J8 (a), CR11-J9 (a)). This file: the core unit's text read (by the core's one reader,\ncoreread), the operations parsed, the table (the core operation each js op is lowered to, as arbace.kernel.js's) and a core\noperation's js op rebuilt from the core's attributes, for its case's statics and its location.\n" :imports [
 
 
     ^{:line 9} [strconv "strconv"]
     ^{:line 10} [strings "strings"]
+    [coreread "arbace/coreread"]
 
     ^{:line 12} [ir "arbace/js/ir"]])
 
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the core unit's text: a small reader of the kernel's forms (lists, vectors, maps, strings, keywords, symbols, integers)
+;; the core unit's text: read by the core's one reader (go/arbace/coreread, doc/core/SPEC.md §2.1), its forms' types coreread's by
+;; these aliases; a text it refuses is a refusal of class read, by coreread's words
 
-(go/type list (slice any))
-(go/type vec (slice any))
-(go/type kmap (slice any)) ; key, value, ...
-(go/type kw string)
-(go/type sym string)
+(go/type ^:alias list "list is a list.\n" coreread/List)
+(go/type ^:alias vec "vec is a vector.\n" coreread/Vec)
+(go/type ^:alias kmap "kmap is a map: its keys and values in the text's order.\n" coreread/Map)
+(go/type ^:alias kw "kw is a keyword, without its colon.\n" coreread/Kw)
+(go/type ^:alias sym "sym is a symbol.\n" coreread/Sym)
 
-(go/type reader (struct
-    ^{:line 25 :tag string} s
-    ^{:line 26 :tag int} i))
-
-
-^{:go/end 44} (go/method ws [^{:tag (* reader)} r]
-  (while (< (.-i r) (len (.-s r)))
-    (let [c (aget (.-s r) (.-i r))]
-      (when (== c \;)
-        (while (and (< (.-i r) (len (.-s r))) (!= (aget (.-s r) (.-i r)) \newline))
-          (inc! (.-i r)))
-
-        (continue))
-
-      (when (or (== c \space) (== c \newline) (== c \tab) (== c \return) (== c \,))
-        (inc! (.-i r))
-        (continue))
-
-      (return))))
-
-
-
-^{:go/end 59} (go/method items ^{:tag (slice any)} [^{:tag (* reader)} r ^byte end]
-  (let [^{:tag (slice any)} xs (zero (slice any))]
-    (while true
-      (.ws r)
-      (when (>= (.-i r) (len (.-s r)))
-        (panic (lit refusal :class "read" :why "the text ends inside a form")))
-
-      (when (== (aget (.-s r) (.-i r)) end)
-        (inc! (.-i r))
-        (return xs))
-
-      (set! xs (append xs (.read r))))))
-
-
-
-^{:go/end 131} (go/method read ^any [^{:tag (* reader)} r]
-  (.ws r)
-  (let [c (aget (.-s r) (.-i r))]
-    (switch c
-      (case [\(]
-        (inc! (.-i r))
-        (return (conv list (.items r \)))))
-      (case [\[]
-        (inc! (.-i r))
-        (return (conv vec (.items r \]))))
-      (case [\{]
-        (inc! (.-i r))
-        (return (conv kmap (.items r \}))))
-      (case [\"]
-        (inc! (.-i r))
-        (let [^strings/Builder b (zero strings/Builder)]
-          (while true
-            (let [c (aget (.-s r) (.-i r))]
-              (inc! (.-i r))
-              (switch c
-                (case [\"]
-                  (return (.String b)))
-                (case [\\]
-                  (let [e (aget (.-s r) (.-i r))]
-                    (inc! (.-i r))
-                    (switch e
-                      (case [\n]
-                        (.WriteByte b \newline))
-                      (case [\t]
-                        (.WriteByte b \tab))
-                      (case [\r]
-                        (.WriteByte b \return))
-                      (case [\b]
-                        (.WriteByte b \backspace))
-                      (case [\f]
-                        (.WriteByte b \formfeed))
-                      (case [\u]
-                        (let [(values n _) (strconv/ParseUint (subslice (.-s r) (.-i r) (+ (.-i r) 4)) 16 32)]
-                          (set! (.-i r) + 4)
-                          (writeUnit (addr b) (conv rune n))))
-                      (default
-                        (.WriteByte b e)))))
-
-                (default
-                  (.WriteByte b c))))))))
-
-
-
-    (let [j (.-i r)]
-      (while (and (< (.-i r) (len (.-s r))) (not (strings/ContainsRune " \n\t\r,()[]{}\"" (conv rune (aget (.-s r) (.-i r))))))
-        (inc! (.-i r)))
-
-      (let [t (subslice (.-s r) j (.-i r))]
-        (switch
-          (case [(== t "nil")]
-            (return nil))
-          (case [(== t "true")]
-            (return true))
-          (case [(== t "false")]
-            (return false))
-          (case [(== (aget t 0) \:)]
-            (return (conv kw (subslice t 1))))
-          (case [(or ^:go/paren (and (>= (aget t 0) \0) (<= (aget t 0) \9)) ^:go/paren (and (== (aget t 0) \-) (> (len t) 1) (>= (aget t 1) \0) (<= (aget t 1) \9)))]
-            (let [(values n err) (strconv/ParseInt t 10 64)]
-              (when (!= err nil)
-                (panic (lit refusal :class "read" :why (+ "a number " t))))
-
-              (return n))))
-
-        (conv sym t)))))
-
-
-^{:go/breaks [[4 139]] :go/end 140} (go/method get ^any [^kmap m ^string k]
-  (for [i 0] (< (+ i 1) (len m)) (set! i + 2)
-    (when [(values x ok) (assert kw (aget m i))] (and ok (== (conv string x) k))
-      (return (aget m (+ i 1)))))
-
-
-  nil)
-
+(go/func readUnit "readUnit is every form of the core unit's text (coreread's, its refusals named corejs; its integers of 64 bits\nalone, as corejs's own reader took them), a refusal of class read when it is refused.\n" ^{:tag (slice any)} [^string text]
+  (let [(values fs err) (coreread/ReadWith "corejs" (lit coreread/Opts :Ints true) text)]
+    (when (!= err nil)
+      (panic (lit refusal :class "read" :why (.Error err))))
+    (return fs)))
 
 
 (go/type op "an operation: (op [RES] NAME [ARGS] :regions [...] :attrs {...} :loc [...] :id N)\n" (struct
@@ -371,7 +261,7 @@
         (case [kw]
           (return (conv ir/Kw (conv string x))))
         (case [kmap]
-          (return (conv ir/BigInt (assert string (.get x "bigint"))))))))
+          (return (conv ir/BigInt (assert string (.Get x "bigint"))))))))
 
 
   (panic (lit refusal :class "read" :why (+ "an attribute of kind " kind))))
@@ -412,7 +302,7 @@
           (when [(values lk ok) (aget labelKey name)] (and ok (== lk key))
             (set! key "label"))
 
-          (when [v (.get (.-attrs o) key)] (!= v nil)
+          (when [v (.Get (.-attrs o) key)] (!= v nil)
             (set! (.-Attrs jo) (append (.-Attrs jo) (lit ir/Attr :Key (.-Key as) :Val (attrValue (.-Kind as) v)))))))
 
 

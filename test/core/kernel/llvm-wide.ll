@@ -8,8 +8,7 @@
 ;   1 -2 1 129 128 200 1 -2 -1 5
 ;   4 99 136 2 272 198 4
 ;   42 40
-; The composed run before main's f6a3d21d3 prints 2.625 0 1 first (the lowering's x86_fp80 store, SPEC.md §13.9): held by its
-; row in llvm-direct-differs.edn, its run recorded, until the CR5 line takes main.
+; The composed run before f6a3d21d3 printed 2.625 0 1 first (the lowering's x86_fp80 store, SPEC.md §13.9).
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 

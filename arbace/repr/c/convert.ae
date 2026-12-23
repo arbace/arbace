@@ -2220,20 +2220,30 @@
   (str/trim (subs ^String (:text e) (min 7 (count (:text e))))))
 
 (defn- pragma-operators
-  "After-tag 227: the main file's executed `_Pragma` operators written in it (the layer's \"_Pragma\" entries whose offset, their
-  `(`'s, follows the word `_Pragma` in the main file's bytes; one a macro's expansion made is placed at the invocation, not here),
-  as directives to place (§9.2: `^:c/operator (c/pragma TEXT)`): [{:off :pragma-op}]."
+  "After-tag 227: the main file's executed `_Pragma` operators, as directives to place (§9.2: `^:c/operator (c/pragma TEXT)`):
+  [{:off :pragma-op}]. One written in it (the layer's \"_Pragma\" entry whose offset, its `(`'s, follows the word `_Pragma` in the
+  main file's bytes) stands there; one a macro's expansion made (c-left-3-1223) at the invocation, when no token of the tree came
+  of it (all its tokens stand at the invocation's offset, so before or after which of them the pragma was is not known). Neither
+  when it is an argument's of an invocation that gave tokens: the invocation's text holds it, and the print had it twice."
   [layer]
   (let [^bytes src (cx :main-bytes)
-        main (cx :main-name)]
+        main (cx :main-name)
+        ^java.util.TreeMap invs (cx :invocations)
+        held? (fn [^long off] (when-let [e (.lowerEntry invs (Long/valueOf off))] (< off (long (.getValue e)))))
+        tree-offs (delay (let [s (HashSet.)] (doseq [^PTok t (first (cx :tree-toks))] (.add s (Long/valueOf (long (.-po t))))) s))
+        made? (fn [^long off] (let [c (char (bit-and 0xff (long (aget src off))))]
+                                (and (or (Character/isLetter c) (= c \_) (= c \$))
+                                     (not (.contains ^HashSet @tree-offs (Long/valueOf off))))))]
     (for [e layer
           :when (and src (= "_Pragma" (:directive e)) (= main (:file e)) (:off e))
           :let [off (long (:off e))]
-          :when (and (< off (alength src)) (== 40 (aget src off))
+          :when (and (< off (alength src)) (not (held? off)))
+          :when (or (made? off)
+                    (and (== 40 (aget src off))
                      (let [b (fn [^long k] (char (bit-and 0xff (long (aget src k)))))
                            k (loop [k (dec off)] (if (and (>= k 0) (Character/isWhitespace (char (b k)))) (recur (dec k)) k))]
                        (and (>= k 6) (= "_Pragma" (String. src (int (- k 6)) 7 "ISO-8859-1"))
-                            (or (< k 7) (not (let [c (char (b (- k 7)))] (or (Character/isLetterOrDigit c) (= c \_))))))))]
+                            (or (< k 7) (not (let [c (char (b (- k 7)))] (or (Character/isLetterOrDigit c) (= c \_)))))))))]
       {:off off :pragma-op (pragma-operator-text e)})))
 
 (defn- place-directives!
@@ -2531,6 +2541,7 @@
         dline (fn [^long po] (when-let [e (.floorEntry ^java.util.TreeMap dls (Long/valueOf po))] (when (< po (long (.getValue e))) (.getKey e))))
         groups (HashMap.)
         ts (vec all-toks)
+        _ (.add ^ArrayList (cx :tree-toks) ts)
         cnt (count ts)]
     (loop [i 0]
       (when (< i cnt)
@@ -2580,6 +2591,10 @@
                             line? (some (fn [x] (when-let [m (.-m ^PTok x)] (= "__LINE__" (.-src ^Tok (:name m))))) (subvec ts i j))
                             ^CFile mf (cx :main-file)
                             ln (when line? (nth (lex/position mf (.-po ^Tok (sts si))) 1))]
+                        ;; the furthest end of an invocation of this one or before it (a nested one's end inside)
+                        (let [^java.util.TreeMap invs (cx :invocations)
+                              to (+ (.-po lt) (count (.-src lt))) le (.lastEntry invs)]
+                          (.put invs (Long/valueOf (long po)) (Long/valueOf (long (if le (max to (long (.getValue le))) to)))))
                         (when dirs?
                           (.put ^java.util.TreeMap (cx :macro-spans) (Long/valueOf po) {:to (+ (.-po lt) (count (.-src lt))) :seq (.-seq t)}))
                         (when (and (or (not dirs?) (conditionals-closed? toks dline))
@@ -2743,7 +2758,8 @@
                       :pieces parse/strlit-pieces :piece-toks parse/strlit-toks
                       :fn-macros (macro-table (:layer r) main-name) :typedefs (atom {}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)
-                      :macro-spans (java.util.TreeMap.) :span-dirs (ArrayList.)
+                      :macro-spans (java.util.TreeMap.) :invocations (java.util.TreeMap.) :tree-toks (ArrayList.)
+                      :span-dirs (ArrayList.)
                       :unit-of-off unit-of-off :line-starts (line-starts main-bytes) :elems (IdentityHashMap.) :list-items (IdentityHashMap.) :dir-lines (atom nil)
                       ;; CS290 (a): the re-entered copy's pragmas, [seq [text ...]] in seq order (the parser's :pragmas), placed by
                       ;; block-items before the item of the first token after them (ci's read)
