@@ -133,7 +133,11 @@ that calls the routine and then `cx$uncaught` when the flag is set, so an except
 build does, "terminate called after throwing ..." and status 134 (the runtime sample `thread-throw.cpp`). And the C
 library's loop over the constructors: each `llvm.global_ctors` entry is a C `constructor` wrapper (`cx$ctor$N`) that calls the function and
 then `cx$uncaught` when the flag is set, so a throw that leaves a dynamic initializer terminates there, before a later
-constructor or `main` runs (review 007's finding 9). Until CX6 the
+constructor or `main` runs (review 007's finding 9). The wrappers of `llvm.global_ctors`, `llvm.global_dtors` and of a module's
+globals in `.init_array` and `.fini_array` are one list (`arbace.cpp.lower/structors`), read by the lowering and by the direct
+emission; C's builder puts every module's in the link's arrays by priority, and musl runs them (doc/core/BACKEND-PILOT.md §34.9).
+A `thread_local` object's destructor is registered by the layer's `cx$cxa_thread_atexit`, whose trampoline asks the flag after
+it. Until CX6 the
 library itself was native and exceptions it threw unwound natively through the lowered frames (the classes
 `library-throw` and `callback-throw`, gone with CX7).
 
@@ -143,7 +147,7 @@ Every file of `bin/cppi lower-check` that does not pass is in a class of `test/c
 
 | class | what |
 |---|---|
-| `uncaught-cleanups` | an uncaught exception runs cleanups that print before `std::terminate` (§8) |
+| `uncaught-cleanups` | an uncaught exception runs cleanups that print before `std::terminate` (§8; what a search phase would take: doc/core/BACKEND-PILOT.md §34.9) |
 | `native-callback-throw` | an exception thrown through a native frame of the C library (§8) |
 | a refusal's class (`inline-asm`, `vector`, `intrinsic`, `coroutine`, `datalayout`, `metadata`, `callbr`, `windows-eh`, ...) | the lowering refuses the construct |
 
