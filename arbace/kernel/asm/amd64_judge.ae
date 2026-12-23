@@ -26,6 +26,7 @@
 (def ^:private cur 0x10000000)
 (def ^:private in-at 0x20000000)
 (def ^:private ^:dynamic *x87* "Whether x87's instructions are judged: a state then holds x87's too, in the 108 bytes of frstor and fnsave. x86i has none of them." false)
+(def ^:private ^:dynamic *control* "Whether a mutant is judged: a corner that its table no longer has is then not sought for long." false)
 (def ^:private x87-at 656)
 (defn- state-size ^long [] (if *x87* 768 656))
 (def ^:private flags-at 128)
@@ -171,16 +172,21 @@
   (let [top (.nextInt r 8) ex (if (.nextBoolean r) 0 (.nextInt r 128)) a (f80 r) below (nth fprs (bit-and 7 (+ top (long (or i 1))))) whole (join-80 [0x3FFF Long/MIN_VALUE])
         ;; a NaN of any significand, a denormal
         nan #(join-80 [(+ 0x7FFF (* 0x8000 (.nextInt r 2))) (bit-or Long/MIN_VALUE (bit-shift-left (.nextInt r 4) 61) (.nextInt r 3))])
+        a-nan (nan)
         low #(join-80 [(* 0x8000 (.nextInt r 2)) (unsigned-bit-shift-right (.nextLong r) (.nextInt r 64))])
         full (long (case (.nextInt r 5) (0 1) 255 (2 3) (bit-xor 255 (bit-shift-left 1 (bit-and 7 (dec top)))) (.nextInt r 256)))]
     (merge (zipmap fprs (repeatedly #(f80 r)))
-           ;; the two: anything, or the same number, or that with the other sign, or its double, or two NaNs, or two denormals, or one and what leaves it as it is, or 1 and
+           ;; the two: anything, or the same number, or that with the other sign, or its double, or two NaNs, some alike but for the sign, or two denormals, or one and what leaves it as it is, or 1 and
            ;; the number by which it is one
-           (case (.nextInt r (if *few* 7 14)) 0 {(nth fprs top) a below (case (.nextInt r 3) 0 a 1 (.flipBit ^BigInteger a 79) (if (< (bit-and 0x7FFF (.longValue (.shiftRight ^BigInteger a 64))) 0x7FFE) (.add ^BigInteger a (.shiftLeft BigInteger/ONE 64)) a))} 1 {(nth fprs top) (nan) below (nan)}
+           (case (.nextInt r (if *few* 8 14)) 0 {(nth fprs top) a below (case (.nextInt r 3) 0 a 1 (.flipBit ^BigInteger a 79) (if (< (bit-and 0x7FFF (.longValue (.shiftRight ^BigInteger a 64))) 0x7FFE) (.add ^BigInteger a (.shiftLeft BigInteger/ONE 64)) a))} 1 {(nth fprs top) a-nan below (if (zero? (.nextInt r 3)) (.flipBit ^BigInteger a-nan 79) (nan))}
              2 {(nth fprs top) (low) below (low)} (3 4) (zipmap (if (or (nil? i) (.nextBoolean r)) [(nth fprs top) below] [below (nth fprs top)])
                            (pick r [[(low) (biginteger 0)] [(low) whole] [(if i whole (join-80 [0x7FFE Long/MIN_VALUE])) (if i (join-80 [0x7FFE Long/MIN_VALUE]) whole)]]))
              ;; a power of 2 that is a denormal binary32 or binary64
-             5 {(nth fprs top) (join-80 [(+ (long (pick r [0x3F6A 0xBF6A 0x3BCD 0xBBCD])) (.nextInt r 23)) Long/MIN_VALUE])} nil)
+             5 {(nth fprs top) (join-80 [(+ (long (pick r [0x3F6A 0xBF6A 0x3BCD 0xBBCD])) (.nextInt r 23)) Long/MIN_VALUE])}
+             ;; halfway between two numbers of binary64 or binary32: the even one is the answer
+             6 {(nth fprs top) (let [half (long (pick r [0x400 0x8000000000]))]
+                                 (join-80 [(+ 0x3FFF (* 0x8000 (.nextInt r 2)) (- (.nextInt r 60) 30)) (bit-or Long/MIN_VALUE half (bit-and (.nextLong r) (- (* 2 half))))]))}
+             nil)
            {'FCW (control-word r ex) 'FEX ex 'TOP top 'FTW full}
            (zipmap '[FC0 FC1 FC2 FC3] (repeatedly #(.nextInt r 2))))))
 (defn- x87-image
@@ -378,7 +384,7 @@
   trap gives none."
   [t insn seed pinned others]
   (when (some (fn [r] (some #(and (symbol? %) (or (re-matches #"trap|aligned|divide.*" (name %)) (and *x87* (traps-in t %)))) (concat (vals (:params r)) (tree-seq coll? seq (:body r))))) (get (:rows t) insn))
-    (let [here (+ (long code-at) (long (lead-size 1))) most (if *x87* 40 4) c (choice t (Random. (hash [seed insn :trap])) insn [] here 1 true)]
+    (let [here (+ (long code-at) (long (lead-size 1))) most (if (and *x87* (not *control*)) 40 4) c (choice t (Random. (hash [seed insn :trap])) insn [] here 1 true)]
       (if-not (map? c) [c]
         (loop [cs [c] j 0]
           (let [want (set (filter second (missing (merge-with into others (corners-of cs)) pinned))) more (when (and (< j most) (seq want)) (choice t (Random. (hash [seed insn :trap j])) insn [] here 1 true want))]
@@ -567,7 +573,8 @@
     (if (and a b) (into {} (for [k (keys a)] [k (if (number? (k a)) (+ (long (k a)) (long (k b))) (into (k a) (k b)))])) (or a b))))
 
 (def ^:private mutants
-  "The table with one fault each: [NAME WHAT [RECORD ...] CHANGE CELL V], the cell in which the processor must then differ (:status: a signal), V choices of
+  "The table with one fault each: [NAME WHAT [RECORD ...] CHANGE CELL V], the cell in which the processor must then differ (:status: a signal; :byte: one of
+  memory; :nothing: it was ended by a signal), V choices of
   operands where 4 may all miss it."
   (let [definition (fn [k body] #(assoc-in % [:defs k 1] body))
         ;; the arm N of the case that the definition K is, or holds
@@ -628,29 +635,29 @@
      ;; x87's (SPEC.md §46.4)
      ["one bit more" "a precision of 53 bits taken for 54" ["ADD_FST0r" "MUL_FPrST0"] (definition 'kept '(and u64 (shr u64 0x40364018 (mul u64 (and u64 (shr u64 FCW 8) 3) 8)) 0xFF)) nil]
      ["all bits" "the precision control not read" ["DIV_FST0r" "SQRT_F"] (definition 'kept 64) nil]
-     ["ties" "halves rounded away from zero" ["ADD_F64m" "ST_FP64m"] (definition 'mode '(and u64 (shr u64 0x1324 (mul u64 (rc) 4)) 15)) nil 12]
-     ["down for up" "the two directed modes exchanged" ["ST_F32m" "IST_FP32m"] (definition 'mode '(and u64 (shr u64 0x1230 (mul u64 (rc) 4)) 15)) :memory]
-     ["to the nearest" "a store that always rounds to the nearest" ["ST_FP64m"] (definition 'mode 0) :memory]
+     ["ties" "halves rounded away from zero" ["ST_F32m" "ST_FP64m"] (definition 'mode '(and u64 (shr u64 0x1324 (mul u64 (rc) 4)) 15)) :byte 100]
+     ["down for up" "the two directed modes exchanged" ["ST_F32m" "IST_FP32m"] (definition 'mode '(and u64 (shr u64 0x1230 (mul u64 (rc) 4)) 15)) :byte]
+     ["to the nearest" "a store that always rounds to the nearest" ["ST_FP64m"] (definition 'mode 0) :byte]
      ["rounded up" "C1 left 0" ["MUL_FrST0"] (arith-set 'FC1 0) 'FC1]
-     ["the first NaN" "of two NaNs the first operand's" ["ADD_FST0r"] (definition 'greater-nan 'x) nil 12]
+     ["the first NaN" "of two NaNs the first operand's" ["ADD_FST0r"] (definition 'greater-nan 'x) nil 40]
      ["the NaN's sign" "of two NaNs that differ in their signs the first" ["SUB_FST0r"] (definition 'greater-nan '(if (lt u64 (lo x) (lo y)) y x)) nil 40]
      ["unnormal" "a number without its integer bit taken as one" ["COM_FIr" "ST_F64m"] (definition 'supported 1) nil]
-     ["denormal operand" "DE not raised" ["MUL_F64m"] (definition 'denormals 0) 'FEX 12]
+     ["denormal operand" "DE, masked, not raised" ["MUL_F64m"] #(update-in % [:defs 'denormals 1] (fn [b] (list 'if '(and u64 FCW 2) 0 b))) 'FEX 12]
      ["empty" "an empty register read as it stands" ["ADD_FrST0"] (definition 'held 1) 'FEX]
      ["left behind" "a pop that leaves the register held" ["ST_FP80m"] (definition 'pop '(set TOP (below 1))) 'FTW]
      ["upwards" "a push that goes up" ["LD_F80m"] #(update-in % [:defs 'push-80 1] (fn go [x] (cond (= x '(below 7)) '(below 1) (seq? x) (apply list (map go x)) :else x))) 'TOP]
      ["a constant" "pi cut off" ["FLDPI"] #(assoc-in % [:rows "FLDPI" 0 :params 'n] 0) nil 12]
      ["in one go" "fprem that always ends" ["FPREM"] #(update-in % [:defs 'by-quotient 1] (fn go [x] (cond (= x '(ge i64 far 64)) 0 (seq? x) (apply list (map go x)) :else x))) 'FC2 12]
      ["the quotient's bits" "fprem1's quotient by fprem's rule" ["FPREM1"] #(assoc-in % [:rows "FPREM1" 0 :params 'near] 0) nil]
-     ["tags" "a zero's tag a number's" ["FSTENVm"] #(update-in % [:defs 'tag 1] (fn [[i c [j z one more] e]] (list i c (list j z 0 more) e))) :memory 12]
+     ["tags" "a zero's tag a number's" ["FSTENVm"] #(update-in % [:defs 'tag 1] (fn [[i c [j z one more] e]] (list i c (list j z 0 more) e))) :byte 12]
      ["unmasked" "an exception that is not masked passed over" ["DIV_F64m"] (definition 'raise '(set FEX (or u64 FEX f))) :nothing 24]
      ["exact and tiny" "underflow that is not masked only when inexact" ["ADD_FST0r"] (definition 'tiny '(do dn)) :nothing 60]]))
 
 (defn controls "[[NAME WHAT OK DETAIL] ...]: each mutant judged by the processor alone, which must differ, in the cell named." [t opts]
   (vec (for [[n what insns change cell v] mutants
-             :let [{:keys [bad none states]} (judge (change t) (assoc opts :insns insns :v (or v 4) :n (if v 4 16) :seed 1 :x86i nil :traps? (= cell :status)))
+             :let [{:keys [bad none states]} (binding [*control* true] (judge (change t) (assoc opts :insns insns :v (or v 4) :n (if v 4 16) :seed 1 :x86i nil :traps? (= cell :status))))
                    cells (set (for [[_ _ _ d] bad [c] d] c))]]
-         [n what (and (empty? none) (seq bad) (or (nil? cell) (contains? cells cell)))
+         [n what (and (empty? none) (seq bad) (or (nil? cell) (contains? cells cell) (and (= cell :byte) (some integer? cells))))
           (str (count bad) " of " states " states differ, in " (k/pr-data (vec (take 6 (sort-by str cells)))) (when (seq none) (str "; none: " (k/pr-data none))))])))
 
 (def ^:private vendors-rows

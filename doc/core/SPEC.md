@@ -28885,7 +28885,9 @@ so the lowering to that dialect is a renaming and the evaluator, the compiler an
 | key | holds |
 |---|---|
 | `:cells` | `[[TYPE [NAME ...]] ...]`: the machine's state. `u64` a register's 64 bits, `u128` a vector register's, `flag` a bit, 0 or 1 |
-| `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped. `:next` alone: the next instruction's address, only read (`RIP`) |
+| `:arrays` | `{NAME [CELL ...]}`: cells taken by a number, `(at NAME n)`, an expression and a place (§46.4) |
+| `:unlowered` | `{WHY [CELL ...]}`: cells the lowering has nothing for; it refuses an instruction that touches one (§46.4) |
+| `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped. `:next` alone: the next instruction's address, only read (`RIP`). `[:number N]`: a register's name that is the number N to a row (x87's `ST3`) |
 | `:calls` | `:stack`, the stack pointer |
 | `:float` | `:mode {CELL DEFAULT}`, the cells that say how floats round; `:sticky [CELL ...]`, those where their exceptions accrue (§44.6) |
 | `:defs` | `{(NAME PARAMETER ...) BODY}`: an expression or a statement under a name |
@@ -28928,7 +28930,7 @@ them is refused.
 A word whose operands are all numbers is a number: an immediate costs nothing.
 
 **Statements.** `(let n e)`, `(set PLACE e)`, `(st T p e)`, `(atomic-store T O p e)`, `(do e)`, `(fence O)`, `(when c S ...)`, `(while c S ...)`,
-`(seq S ...)`, `(trap c "why")` (a trap when `c`), `(reserve-clear)`, `(undef CELL ...)` (no defined value: a read of one is refused), and last, at most
+`(seq S ...)`, `(trap c "why")` (a trap when `c`), `(reserve-clear)`, `(undef CELL ...)` (no defined value: a read of one is refused), `(st-undef p n)` (the same of `n` bytes at `p`), and last, at most
 one of `(goto to)`, `(br c to)`, `(call to)`, `(ret address)`, `(refuse "why")`. `to` is the operand `:target` or an address. A row that ends
 otherwise goes on to the next instruction. A `when` whose condition is known with the instruction leaves its statements or nothing, so
 `(when (same t n) (refuse "..."))` refuses some operands and not others.
@@ -29178,7 +29180,7 @@ cells' bits, and nothing of an instruction set is in them; the rows say what RIS
 
 ### 45.1 The words
 
-`F` is `f32` or `f64`. A float's value is its bits, a binary32's in the low 32 of the number; the words are IEEE 754's operations,
+`F` is `f32`, `f64` or `f80`, x87's (§46.4, with `prec`, `scalb`, `frem` and `fquo`). A float's value is its bits, a binary32's in the low 32 of the number, an f80's in the low 80 of 128; the words are IEEE 754's operations,
 in the default rounding mode (to nearest, ties to even) but in `(round MODE E)`; `arbace.kernel.asm.float` on numbers, exact.
 
 | word | value |
@@ -29320,6 +29322,7 @@ integers of 32 and 64 bits, the floating-point instructions of SSE2 that compile
   operand's width or more, four flags after a product, all six after a quotient. A program that reads one
   is refused, though each processor gives it some value: §44's `run` by the cell's name (`undefined: ZF is read`), §44.6's lowering by the
   instruction and its cells.
+- **x87's** registers, their top and tags, the control and the status word: §46.4.
 - **16 vector registers** of 128 bits. A move of a part from memory clears the rest, one from a register leaves it. An operand of 16 bytes
   in memory must be aligned, but for `movups` and its like: a trap otherwise, as the processor's.
 - **Floats** (§45.1's words) in the default rounding mode. A row says which NaN comes out: the first operand's that is one, made quiet, or the
@@ -29368,17 +29371,17 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 37 faults put in the table, each of which the processor must contradict, in the cell named where one is; five more in the lists by
+- **Controls**: 56 faults put in the table, 19 of them in x87's rows, each of which the processor must contradict, in the cell named where one is; five more in the lists by
   name (a record and a corner left out, a record and a corner listed wrongly, another vendor's processor), in the gate's own command. **Each means of the judge
   was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
   fault of the table shows, since every such register is read through its 32-bit view.
 - **One processor's word**: the step prints the vendor. `bsf` and `bsr` of 0 follow AMD's manual (CRS23-A7-B2); on another vendor's processor those 12 records are
   named as not judged by it, and x86i alone judges them. No Intel processor has been asked.
 
-Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
+Measured before x87 had rows (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
 their signals on both.
-The gate step's run is 4,800 states with the controls, 78 s and 2.2 GiB.
+The gate step's run was then 4,800 states with the controls, 78 s and 2.2 GiB; x87's part stands in §46.4.
 
 **The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
 the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
@@ -29390,19 +29393,69 @@ The review of it found three more, mended with seg-implicit.s: `xlatb` and `mask
 vendors: a `cmpxchg` of two registers of 32 bits that are unequal writes its destination back in Intel's manual and in x86i, so its upper half is 0; an
 AMD EPYC 7763 keeps it. The table has no row for that form.
 
-### 46.4 x87: open, not ruled
+### 46.4 x87
 
-Its registers are a stack: `ST0` is the register whose number is in TOP, three bits of the status word, and `fld` and `fstp` move it. Musl and
-busybox use it for `long double`. Every record of it has a row that refuses it by name until one of these is chosen:
+Its records, 134: 124 have a meaning, judged by the processor. **Ten are refused by name**: `f2xm1`, `fcos`, `fpatan`, `fptan`, `fsin`, `fsincos`, `fyl2x` and
+`fyl2xp1`, for which the manual gives an error's bound and no value, and `fbld` and `fbstp`, decimal numbers, which have no row yet. With it C's `long double` has a machine's meaning.
 
-| | how TOP is held | it costs |
-|---|---|---|
-| a | **a cell**, the eight registers an array indexed by it | every access is indexed by a number known only when it runs, so no pass sees which register it is, and each `fadd` is a load, a mask and a store more. Nothing is refused, and `fnstsw` and `fnsave` read what they should |
-| b | **known when the unit is made**: a pass gives each instruction its TOP, from 0 at a function's entry, and names the registers R0 to R7 in its operands | an analysis before the lowering. It needs to know whether a called function leaves a value in `ST0`, which the machine code does not say; a function whose paths meet with different TOPs is refused. The registers are then cells like the others |
-| c | **b where it holds, a for the rest** | both of them, and a program's functions agree on the array at every call, so b's registers go to it and back there |
+**The state.** 16 cells beside §46.1's:
 
-Open beside it, for each: a type of 80 bits for the cells (the flat dialect has it as a wide value, crt's), the tag word, that says which
-registers are empty, and the precision the control word asks for.
+| cell | holds |
+|---|---|
+| `FPR0` ... `FPR7` | the registers as the processor numbers them, `u128`, a number's 80 bits in the low ones and 0 above |
+| `TOP` | the number of the register on top. `ST(i)` is the register `(below i)`, TOP + i by eight |
+| `FTW` | a bit for each register that holds something. `fnstenv`'s tags of two bits (a number, a zero, another, empty) are worked out from the registers |
+| `FCW` | the control word: the exceptions masked, the precision (PC), the rounding (RC) |
+| `FEX` | the status word's exceptions: IE 1, DE 2, ZE 4, OE 8, UE 16, PE 32, SF 64 |
+| `FC0` ... `FC3` | the condition codes; C1 says that a result was rounded up, or that a push found the stack full |
+
+They are cells of numbers and no flags, so they stay through calls.
+
+**How TOP is held** (what this section had open): (a), a cell, the registers an array indexed by it. (b), a TOP known when the unit is made, is a pass that may come later over
+the same rows: it changes no meaning.
+
+**What the form needed**, all of it usable by any table:
+
+| | |
+|---|---|
+| `f80` | a float type beside `f32` and `f64`. Its values are of 128 bits, so §44.1's rule holds them apart from the others. An exponent other than 0 without the integer bit (an unnormal, a pseudo-infinity, a pseudo-NaN) is no number: every word raises NV; a pseudo-denormal is the number it says |
+| `:arrays {FPR [FPR0 ...]}`, `(at FPR n)` | a cell by its number, read, or written by `set`. A number known with the instruction makes it that cell, so a TOP that a lowering knows costs nothing |
+| the view `[:number 3]` | a register's name that is a number to its rows: `ST3` |
+| `(prec BITS E)` | the word `E` of `f80`, one of `fadd fsub fmul fdiv fsqrt`, with so many bits of significand and `f80`'s exponents, rounded once: PC's meaning. `(round MODE (prec BITS E))` has both |
+| `(scalb F a b)`, `(frem F a b)`, `(fquo F a b)` | `a` times 2 to the whole part of `b`, rounded once; what is left of `a` by `b`, exact; the low 64 bits of that quotient |
+| `(st-undef p n)` | bytes with no defined value: a read of one is refused |
+| `:unlowered {WHY [CELL ...]}` | cells the lowering has nothing for: an instruction that touches one is refused there with WHY |
+
+`arbace.kernel.asm.float` has one rounding for the three formats: exact whole numbers, cut once, to the format's bits or to fewer.
+
+**What the rows say.**
+
+- **Rounding** by PC and RC as the control word has them when it runs: 24, 53 and 64 bits, four modes. PC is for sums, products, quotients and roots alone. A denormal result is cut
+  where its exponent leaves off. `fst` to 32 or 64 bits is a rounding of its own, so a sum stored is rounded twice, as the processor does.
+- **NaNs**: of two the one with the larger significand, of two with the same the positive one, made quiet; so a quiet one goes before a signalling one. A NaN of memory keeps its payload.
+  What no operation has an answer for is the indefinite, `ffff c000000000000000`.
+- **DE** when an operand is denormal, but not beside a NaN, an invalid operation or a division by 0; storing a denormal raises none.
+- **The stack**: an empty register read, or a full one pushed upon, raises IE and SF and gives the indefinite; the pop or push happens all the same.
+- **`fprem` and `fprem1`**: all of the quotient when the exponents are less than 64 apart, else as many bits as leave 32 to 63 to do, and C2.
+- **Constants** (`fldpi` and its like) are rounded by RC.
+
+**An exception that the control word does not mask** ends the program by a trap, "a floating-point exception that is not masked", at the instruction that raises it. The processor ends it at the next one
+that waits (CRS23-A7-X5). Underflow not masked is raised for a denormal result that is exact too.
+
+**The judge** is §46.3's step: a state has x87's part besides, set by `frstor` and read by `fnsave`; x87's records run in executables of their own, by **the processor alone: x86i has no x87**.
+JUDGED_NUMBERS
+The numbers drawn are x87's edges (zeros, infinities, NaNs of both kinds, denormals, unnormals, halves of each format's last bit, the limits of integers and of the narrower formats) and any
+near 1, near either end of the exponents, or anywhere; often two NaNs, two denormals, or a number and its opposite are on top.
+
+**Another vendor's processor may differ** where the manual leaves the choice, and is not asked there (§46.3's list): C1 after `fcomi` and its like, 0 in Intel's manual and left by AMD; C1 after `ffree`; how
+many bits a partial `fprem` leaves, and C0 and C3 where it has no quotient. PC's reserved value (01) is 64 bits here. That C0, C2 and C3 stay after an instruction that the manual says leaves them
+undefined is this processor's too (CRS23-A7-X6). No other has been asked.
+
+**The lowering has none of it**: a unit with an x87 instruction is refused by name (`x87: its registers have no lowering yet`; `mach-amd64-x87.s`), `fnstcw` too, whose cell would otherwise read as 0. What it takes: the
+array in the state, §44.6's functions in whole numbers for a format of 64 bits, whose products and quotients need more than their 128, and PC.
+
+**The templates of our own emitter** (test/core/templates/amd64.edn, what its judge leaves out): 121 stand there because the table had no x87 record. Every x87 instruction they are made of has a row now, so all
+121 can be judged once that judge gives x87's state to the statements and to the processor, which is not done here.
 
 ### 46.5 Decisions, built as recommended, not ruled
 
@@ -29413,6 +29466,15 @@ registers are empty, and the precision the control word asks for.
 | CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
 | CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table |
 | CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |
+| CRS23-A7-X1 | **TOP is a cell**, the registers an array of cells indexed by it | known when the unit is made (b), or both (c) | it refuses nothing, `fnstsw` and `fnsave` read it as it is, and it is what the judge can compare; (b) may come as a pass over the same rows |
+| CRS23-A7-X2 | a register is a `u128` cell, `f80` a float type of 128 bits | two cells of 64 and 16 bits; a cell type of 80 | every word, view and check of 128 bits serves as it is; the narrower rule, that no width is taken for another, holds it apart from 64 |
+| CRS23-A7-X3 | one bit a register says that it holds something | the tag word of two bits | the other two states follow from the register, and `fldenv` gives only this one to the processor |
+| CRS23-A7-X4 | the precision a word around a word, `prec` | a type for each precision; a second rounding of the result | PC is known when it runs, and a second rounding is another number |
+| CRS23-A7-X5 | an exception that is not masked is a trap at the instruction that raises it | the trap at the next instruction that waits, with the operands as they were | the masked answer would otherwise go on; a program that asks `fnstsw` in between, or never waits, is stopped where the processor would go on |
+| CRS23-A7-X6 | a condition code that the manual leaves undefined is what this processor leaves, mostly what it was | undefined, as CRS23-A7-B1 has the flags | `fnstsw` reads all four at once: every one after an addition would be refused |
+| CRS23-A7-X7 | the last instruction's address and its operand's, which `fnstenv` and `fnsave` store, have no value | the addresses; zeros | AMD writes them only when an exception waits; nothing here has them |
+| CRS23-A7-X8 | the transcendental instructions, and decimal numbers, are refused by name | this processor's answers in a table; a series of ours | the manual bounds their error and gives no value, so two processors differ; our emitter writes none of them |
+| CRS23-A7-X9 | the processor judges x87 alone | x87 in x86i | x86i has none; an x87 of ours beside this one would be the same hand twice. x86i's is a slice of its own |
 
 ### 46.6 Programs on the flat dialect
 
