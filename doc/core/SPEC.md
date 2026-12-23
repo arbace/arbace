@@ -31300,6 +31300,12 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   Fixtures `mach-arm64-checks*.s` and `:counts` (the times the text holds a check's words); controls `:checks-forever`,
   `:checks-through-calls`, `:checks-landing`. On the six programs of mach-speed's table the evaluator's steps fall by 23% at -O0 (divide's
   loop checks nothing) and 1% at -O1, the text by 15 to 19% of its lines.
+- **An integer word by a number that changes nothing is its operand** (mach-speed-1223): a shift by 0, an addition, a subtraction, an or or
+  an xor of 0, an and of every bit of its type, of 64 bits at most, made as `node` makes the operand as the type (`identity-word?`). The
+  operand is still read, so no read is left out; and the fold is the nodes', after every walk over the table's words (undefined-at, the flow,
+  the checks above), so what they see of a word, its undefined bits among it, is as before. Fixture `mach-arm64-identity.s` (`:lines`, 724
+  lines before, 718); control `:fold-any-and`. On mach-speed's six, after the checks: steps -10% at -O0 and -5% at -O1, the text -2% of its
+  lines; both cuts together -31% of the steps at -O0 (all.cO0.75 2,160,323 to 1,495,083), -6% at -O1, and -17% to -21% of the lines.
 - **A number a block's earlier instructions made is known** (`auipc` and `addi`, then `jalr`): the call is then a direct one. Not after a call, and
   not where the place is entered from elsewhere.
 - **An entry in a function's middle** (`asm/entered`'s, a symbol, a place found through a known number) is on purpose a function of its own: what

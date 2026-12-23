@@ -686,6 +686,17 @@
 
 (defn- long-word? "Whether the word E, or the one that it is round, is on 80 bits." [[w a b]]
   (if ('#{exc round prec} w) (long-word? (if (= w 'exc) a b)) (or (= a 'f80) (= b 'f80))))
+(defn- identity-word?
+  "Whether the integer word W of the type A by the number C changes nothing: a shift by 0, an addition, a subtraction, an or or an xor of 0, an
+  and of every bit of A. Of 64 bits at most: a wide word is the wide nodes' (the controls' :fold-any-and folds an and by any number)."
+  [w a c]
+  (and (not (wide-type? a)) (integer? c)
+       (case w
+         (shl shr) (zero? (long c))
+         (add sub or xor) (zero? (long (m/norm a c)))
+         and (or (= *mutant* :fold-any-and) (= (m/norm a c) (m/norm a -1)))
+         false)))
+
 (defn- node [e]
   (cond
     (integer? e) [(list 'i e) 'i64]
@@ -694,8 +705,10 @@
     (let [[w a b c d x] e t (flat-type a)]
       (case w
         tmp (from-place (get (:tmp *s*) a) (get (:types *s*) a 'u64))
-        (add sub mul div rem and or xor) [(list (if (wide-type? a) 'wbin 'bin) (name w) t (as a b) (as a c)) a]
-        (shl shr) [(list (if (wide-type? a) 'wsh 'bin) (name w) t (as a b) (raw c)) a]
+        ;; an integer word by a number that changes nothing is its operand, made as the type (mach-speed-1223): the operand is still read, so no
+        ;; read is left out, and every walk over the table's words (undefined-at, the flow, the checks) has seen the word before this
+        (add sub mul div rem and or xor) (if (identity-word? w a c) [(as a b) a] [(list (if (wide-type? a) 'wbin 'bin) (name w) t (as a b) (as a c)) a])
+        (shl shr) (if (identity-word? w a c) [(as a b) a] [(list (if (wide-type? a) 'wsh 'bin) (name w) t (as a b) (raw c)) a])
         neg [(list (if (wide-type? a) 'wneg 'neg) t (as a b)) a]
         not [(list (if (wide-type? a) 'wnot 'bnot) t (as a b)) a]
         (eq ne lt le gt ge) [(list (if (wide-type? a) 'wcmp 'cmp) (name w) t (as a b) (as a c)) 'u1]
