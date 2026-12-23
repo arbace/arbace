@@ -156,7 +156,9 @@
   ;; (any number of arguments) and the file procedures' options ('replace, 'truncate) replace (rnrs)'s; SCS4 (d): so do Chez's / and angle
   (import (except (rnrs) record? make-record-type-descriptor = < > <= >= char=? char<? char>? char<=? char>=? char-ci=? char-ci<? char-ci>? char-ci<=? char-ci>=? string=? string<? string>? string<=? string>=? string-ci=? string-ci<? string-ci>? string-ci<=? string-ci>=? file-options fx+ fx* fx- for-each dynamic-wind open-output-file call-with-output-file with-output-to-file
                   string->number number->string record-constructor hashtable-keys hashtable-entries
-                  / angle)
+                  / angle write display put-datum)
+          ;; crops-silent-1223: write, display, put-datum and format checked against the printer limits (check-print)
+          (rename (only (rnrs) write display put-datum) (write r6-write) (display r6-display) (put-datum r6-put-datum))
           ;; SCS4 (d), the user 2026-11-22: Chez's / and angle (its exact-zero rules), where (rnrs) gives R6RS's answers
           (rename (only (psyntax system $all) $chez-/ $chez-angle) ($chez-/ /) ($chez-angle angle))
           (rename (only (rnrs) string->number number->string record-constructor hashtable-keys hashtable-entries) (string->number r6-string->number) (number->string r6-number->string)
@@ -171,7 +173,7 @@
           (only (psyntax system $all) gensym module import real-time cpu-time make-file-options
                 unget-u8 unget-char port-has-port-length? port-has-set-port-length!? port-has-port-nonblocking??
                 port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking? set-port-nonblocking!)
-          (si format) (si chez-records) (only (srfi :98) get-environment-variable))
+          (rename (si format) (format si-format) (printf si-printf) (fprintf si-fprintf)) (si chez-records) (only (srfi :98) get-environment-variable))
 
   ;; SMR7: Chez's comparisons take one argument too (its type checked, the answer #t), as the mats ask (mats-arity-one); two or more: (rnrs)'s
   (define-syntax define-comparison
@@ -793,22 +795,63 @@
   (define enable-unsafe-application (make-parameter #f))
   (define enable-unsafe-variable-reference (make-parameter #f))
   (define enable-type-recovery (make-parameter #t))
-  ;; crops-silent-1223 (main's silent-limits report, ten 8): si's printer reads none of Chez's printer limits, so a value it would
-  ;; not honour is refused by name rather than taken and ignored: print-radix 10 alone (Chez's 2 to 36), print-length and print-level
-  ;; #f alone (Chez's a fixnum), print-vector-length #f alone (Chez's default, misc.ms's mat print-vector-length; it was #t here
-  ;; though si prints no length). Chez's own errors (a radix past 36, a negative length) stay its errors.
-  (define (print-limit who ok? chez? what)
-    (make-parameter (if (eq? who 'print-radix) 10 #f)
-      (lambda (x)
-        (unless (chez? x) (assertion-violation who "invalid argument" x))
-        (unless (ok? x) (assertion-violation who (string-append "si's printer does not carry it: " what) x))
-        x)))
-  (define print-radix (print-limit 'print-radix (lambda (x) (eqv? x 10)) (lambda (x) (and (fixnum? x) (<= 2 x 36))) "10 alone"))
+  ;; crops-silent-1223 (main's silent-limits report, ten 8; main's ruling on the review's S1): si's printer reads none of Chez's
+  ;; printer limits, so a print they would change is refused by name, an &assertion whose who is the limit: a list or vector
+  ;; longer than print-length, a list or vector nested deeper than print-level (the outermost at depth 1), a vector under
+  ;; print-vector-length, an exact number written under print-radix (displayed: one whose digits differ). Every other print runs
+  ;; as before, and the parameters take Chez's values (print-vector-length any, kept as a boolean).
+  (define (count-or-false? x) (or (not x) (and (fixnum? x) (>= x 0))))
+  (define print-radix (make-parameter 10 (lambda (x) (unless (and (fixnum? x) (<= 2 x 36)) (assertion-violation 'print-radix "invalid argument" x)) x)))
   (define print-gensym (make-parameter #t))
-  (define print-length (print-limit 'print-length not (lambda (x) (or (not x) (and (fixnum? x) (>= x 0)))) "#f alone"))
-  (define print-level (print-limit 'print-level not (lambda (x) (or (not x) (and (fixnum? x) (>= x 0)))) "#f alone"))
+  (define print-length (make-parameter #f (lambda (x) (unless (count-or-false? x) (assertion-violation 'print-length "invalid argument" x)) x)))
+  (define print-level (make-parameter #f (lambda (x) (unless (count-or-false? x) (assertion-violation 'print-level "invalid argument" x)) x)))
   (define print-brackets (make-parameter #t))
-  (define print-vector-length (print-limit 'print-vector-length not (lambda (x) #t) "#f alone"))
+  (define print-vector-length (make-parameter #f (lambda (x) (and x #t))))
+  (define (print-refuse who v) (assertion-violation who "si's printer does not carry this limit" v))
+  (define (check-print x display?)
+    (let ([len (print-length)] [lev (print-level)] [radix (print-radix)] [vlen (print-vector-length)] [seen (make-eq-hashtable)])
+      (unless (and (not len) (not lev) (eqv? radix 10) (not vlen))
+        (let walk ([x x] [depth 1])
+          (cond
+            [(and (pair? x) (not (hashtable-ref seen x #f)))
+             (when (and lev (> depth lev)) (print-refuse 'print-level lev))
+             (let loop ([p x] [n 0])
+               (cond
+                 [(and (pair? p) (or (= n 0) (not (hashtable-ref seen p #f))))
+                  (hashtable-set! seen p #t)
+                  (when (and len (>= n len)) (print-refuse 'print-length len))
+                  (walk (car p) (+ depth 1))
+                  (loop (cdr p) (+ n 1))]
+                 [(not (null? p)) (walk p (+ depth 1))]))]
+            [(and (vector? x) (not (hashtable-ref seen x #f)))
+             (hashtable-set! seen x #t)
+             (when (and lev (> depth lev)) (print-refuse 'print-level lev))
+             (when vlen (print-refuse 'print-vector-length vlen))
+             (when (and len (> (vector-length x) len)) (print-refuse 'print-length len))
+             (vector-for-each (lambda (e) (walk e (+ depth 1))) x)]
+            [(and (number? x) (exact? x) (not (eqv? radix 10))
+                  (or (not display?) (not (string=? (number->string x radix) (number->string x 10)))))
+             (print-refuse 'print-radix radix)])))))
+  (define write (case-lambda [(x) (check-print x #f) (r6-write x)] [(x p) (check-print x #f) (r6-write x p)]))
+  (define display (case-lambda [(x) (check-print x #t) (r6-display x)] [(x p) (check-print x #t) (r6-display x p)]))
+  (define (put-datum p x) (check-print x #f) (r6-put-datum p x))
+  ;; format's ~a and ~s arguments checked as display's and write's (si's format: ~a ~s ~d ~% ~n ~~)
+  (define (check-format fmt args)
+    (when (string? fmt)
+      (let loop ([i 0] [args args])
+        (when (< (+ i 1) (string-length fmt))
+          (if (char=? (string-ref fmt i) #\~)
+              (let ([c (char-downcase (string-ref fmt (+ i 1)))])
+                (cond [(memv c '(#\% #\n #\~)) (loop (+ i 2) args)]
+                      [(pair? args) (when (memv c '(#\a #\s)) (check-print (car args) (char=? c #\a)))
+                                    (loop (+ i 2) (cdr args))]))
+              (loop (+ i 1) args))))))
+  (define (format . xs)
+    (cond [(and (pair? xs) (string? (car xs))) (check-format (car xs) (cdr xs))]
+          [(and (pair? xs) (pair? (cdr xs))) (check-format (cadr xs) (cddr xs))])
+    (apply si-format xs))
+  (define (printf fmt . args) (check-format fmt args) (apply si-printf fmt args))
+  (define (fprintf p fmt . args) (check-format fmt args) (apply si-fprintf p fmt args))
 ;; SMR7: Chez's cflonum operations (the User's Guide, 8.5): a cflonum is a flonum or an inexact complex number whose parts are
   ;; flonums; each operation takes cflonums only
   (define (cflonum? x) (or (flonum? x) (and (number? x) (not (real? x)) (inexact? x))))
