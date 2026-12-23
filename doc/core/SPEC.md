@@ -27180,6 +27180,28 @@ set the floats' accrued exceptions or mode (`fpgetround`, `fpgetsticky`, `fpsetr
 Its switches are tables of addresses of 32 bits: at 48 symbols of its data one begins, 4,434 words in all, and every one is among the places the jump is
 compared with. A table of differences is judged by the program above alone.
 
+### 44.8 The judges' hook: what a state must reach (CRS23 A8, the review's finding 1)
+
+A judge that draws states at random meets a record's corners by luck: in A8's first judge, 71 of 414 arm64 records were never run at
+theirs at the step's 1 4 1, and twelve faults at a corner (a quotient by 0, the least number by -1, a Z or V never set, clz of 0, ...)
+passed. Main's rule: corners are reached by rule, in the shared part, one cure for every judge.
+
+- **`meaning/*corners*`**, unbound but by a judge: an atom of `{[KIND SOURCE] #{VALUE ...}}`, SOURCE the table's text. While it is
+  bound, `instance` wraps what the instruction does not decide in `(corner [KIND SOURCE] E)`, which `run` evaluates as E and records:
+  `:if` (an `if`'s, `when`'s, `while`'s, `trap`'s or `br`'s condition), `:cmp` (a comparison's outcome), `:flag` (the value a flag cell
+  is set to), `:amount` (a shift by 0), `:zero` (clz or ctz of 0), `:sign` (a sign extension's sign, `cv` to a signed type below 64 bits),
+  `:least` (neg of the least number), `:rmw` (max or min: the old value kept) and `:cas` (the compared value found), each true or false;
+  `:dest`, a destination operand written, `:zero` for the zero register or `:register`. What the operands decide when the instruction is
+  known is `:static` (a condition folded) and `:case` (the arm taken).
+- **A record is judged when** each recorded corner was met both ways and a destination was a register at least once. `:static` corners
+  the judge tries to meet by its directed immediates; one that stays one way is the row's own (`(cc c)` folds to 1 only for conditions
+  14 and 15) and is not required.
+- **A run's refusal is a difference.** An address of no byte of the state's memory ("no byte at"), a division the row leaves unguarded,
+  any refusal of `run` is the statements' answer, and it differs from whatever the processor leaves: a wrong address is a failure, never
+  a choice drawn again. Only the operands' own refusals draw again.
+- **Memory is one** (main's ruling on A6's merge): `run`'s `:bytes {ADDRESS BYTE}`, which `ld`, `st`, the atomic accesses, `rmw` and
+  `cas` read and write; A6's whole programs run on it too, and an address no section or store gave a byte is refused by name.
+
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
 F and D in RISC-V's meaning table (`test/core/mach/riscv64.edn`, §44's form): 268 records with the integer ones. The words are on the
@@ -27233,6 +27255,16 @@ the table's interpreter (`meaning/run`) once a vector, the vector at `s0`, and *
 bits and fflags, NaN bits included. A vector is equal, or refused by one of the two rounding names where the loop's mode (or the
 vector's frm) is not RNE; any other refusal fails it. No lowering is used: the table is judged before A5's lowering takes it.
 
+**The hand-written programs run whole** (`run-program`): linked by Arbace's linker with their `# with:` sources, run from `_start` on
+the interpreter, memory of bytes (`run`'s one memory, `:bytes`, A8's judge's too, so rmw and cas see it; a NOBITS section's bytes
+are zeros, and an address no section or store gave a byte is refused by name, never read as 0: the control `unmapped`), `exit` and
+`write` the runner's (the table refuses `ecall`), and
+judged by their headers' exit status and output. `fp-move` (99 instructions) and `fp-box` (109) pass. `fp-csr` is refused by name
+at its step 5, as stated (`refused-programs`): a division in DYN with frm RUP. `test/core/mach/fp-csr-rne.s` is fp-csr without
+the steps in other modes (5 in DYN with frm RNE, 6 a static RNE with frm RDN, 11's addition RNE), so fscsr, the swaps, csrs and
+csrc, feq quiet and flt signalling are judged too; it exits 0 on the table (128 instructions), and rv64i's run of it is the
+main host's (`.tmp/a6/for-main/`).
+
 | program | loops | vectors equal | refused by a rounding name |
 |---|---:|---:|---:|
 | fp-arith-d | 30 | 204 | 816 |
@@ -27245,15 +27277,16 @@ vector's frm) is not RNE; any other refusal fails it. No lowering is used: the t
 
 **Controls**, each a change of the table's text that must fail a vector: `fma-twice` (fmadd as a multiplication, then an addition),
 `nan-word` (the NaN left to the word), `nan-payload` (a canonical NaN's payload changed), `flag-dropped` (UF not accrued),
-`unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `rtz-as-rne` (fcvt's rtz taken as RNE).
+`unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `fmv-boxed` (fmv.x.w read through the box:
+fp-box fails), `csr-frm` (fcsr's frm field from the wrong bits: fp-csr-rne fails), `rtz-as-rne` (fcvt's rtz taken as RNE).
 
 ### 45.4 Decisions, built as recommended, not ruled
 
 | | decision | instead of | why |
 |---|---|---|---|
-| CRS23-A6-B1 | the flags are cells, accrued from `exc`, one word for every float word | refused by name, as A7's and A8's form has it | rv64i's programs read fflags after every instruction: refused, no vector would be judged. A row that never reads `exc` (amd64, arm64) leaves it, and liveness drops the cells where no one reads them |
+| CRS23-A6-B1 | **the table says all an instruction does, flags included**, where its author has them (RISC-V now; amd64 and arm64 may add theirs later): the flags are cells, accrued from `exc`. **The lowering keeps a flag's cell only if something in the unit reads it, and refuses by name a reader of the flags or the mode**, since the flat dialect's float operations raise none; likewise a unit that writes frm. So the interpreter judges rv64i's vectors, flags and all | the flags refused by name in the table too | rv64i's programs read fflags after every instruction: refused there, no vector would be judged |
 | CRS23-A6-B2 | NaN boxing a view kind, `:box`, with the table's NaN | the rows reading the upper half | one place, as §44's partial registers |
-| CRS23-A6-B3 | DYN with frm not RNE a trap by name, at run time | refusing every DYN instruction | frm is RNE unless a program writes it; most DYN instructions run in the default mode |
+| CRS23-A6-B3 | in the interpreter, DYN with frm not RNE a trap by name, at run time; in the lowering, a unit that writes frm refused (B1) | refusing every DYN instruction | frm is RNE unless a program writes it; most DYN instructions run in the default mode |
 | CRS23-A6-B4 | a conversion to an integer takes RTZ, its own mode | RNE alone | C's casts are `fcvt ... rtz`; `ftoi` is towards zero, and RNE is `ftoi` of `rint` |
 | CRS23-A6-B5 | the generated programs judged a loop at a time on the interpreter | the whole program on the lowering | the lowering is being written; the programs' own branches are the judge either way |
 
@@ -27306,15 +27339,22 @@ writes the state it left. The state is laid out around the address the processor
 undefined is not compared. The judged bytes must decode to the instruction they were made from.
 
 - **Run through, not drawn**: the 16 conditions, the 8 predicates of a scalar comparison, `pop` through RSP and ESP, `ret` with 0x8000, `xadd` of one
-  register. **Drawn often**: numbers from a few, so that two are equal; `cmpxchg`'s memory equal to the accumulator; the least quotient; zeros of both signs for
-  `max` and `min`; the limits of a conversion to an integer. A measure of which corners a run met is owed (A8's, shared).
+  register.
+- **Every corner both ways** (§44.8's measure): after a record's choices at random come 0, 1, -1 and 32 for its immediate, where one may decide a
+  condition, then up to 16 choices, each of which draws 60 states from the seed and keeps those that meet a side not met before; every second one
+  has the operands of a choice that met the corner the other way. A trap's side is met by the states that trap. The draw helps: numbers from a few, so
+  that two are equal; the least dividend; a quotient too large; zeros of both signs; infinities; the limits of a conversion.
+  **342 corners of 96 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
+  by 1 has no count of 0, `bsf` asks about 0 before it counts, ...): a side not met and not pinned fails the step, and so does a pin that is met.
+  `:static` conditions, which the operands decide, are tried and not required.
+- **A refusal of the statements' run is a difference**, never a state drawn again.
 - **What is not judged is known by name** (`test/core/mach/amd64-unjudged.edn`): another one, or one of these judged, fails the step.
-- A state that traps (a division) is left out of that executable; one for each record that can trap runs in an executable of its own, and the
+- A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 24 faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
+- **Controls**: 26 faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
   count not cut, a condition's opposite, one condition and one predicate alone, an exchange that never happens, a lost scale, segment and cut to 32 bits, a bit offset
-  and `ret`'s number with the wrong sign, a wrong push and pop, a direction, a NaN and an integer out of range left to the word, 2^63 in range, the greater of two zeros, an unordered comparison), each of which the processor must contradict, in the cell named where one is.
+  and `ret`'s number with the wrong sign, a wrong push and pop, a direction, a NaN and an integer out of range left to the word, 2^63 in range, the greater of two zeros, an unordered comparison, a ZF never set, `bsf` of 0), each of which the processor must contradict, in the cell named where one is.
 
 Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
@@ -27421,16 +27461,31 @@ went to the target. The judged bytes must decode to the instruction they were ma
 the address falls in the state's memory, SP 16-aligned when it is the base and an atomic access aligned to its size; a branch through a
 register goes to the block's tail; `cas` finds its compared value in memory half the time.
 
+**Corners by rule** (§44.8). The V choices at random come first; while a corner is not met, the record gets directed choices, at most 16
+(4 for its `:static` corners): an even one draws its immediates all 0, all the greatest, all 1, then at random, and no destination the zero
+register; an odd one takes again the operands of a choice that met an unmet corner one way. A directed state's register operands, the
+cells the statements read in the order they read them, are the G-th of every pair of 0, 1, -1, the least and the greatest of their width,
+the first fastest; its NZCV and memory are drawn. What is still not met is printed by record and corner and **pinned by name** in
+`test/core/mach/arm64-unmet.edn`, with the records not judged by states: one not pinned fails the step, and a pin that a whole run meets is
+printed as a note.
+
 - `brk` and `udf` run in an executable of their own, and the signal is compared (SIGTRAP, SIGILL).
-- **Controls**: ten faults put in the table, each of which the processor must contradict, in the cell named where one is: C after a
-  subtraction as amd64's borrow, V not set by an addition, a W write that keeps the upper half, every condition read as its opposite, ror
-  taken for asr, an unsigned offset not scaled, a post-index that moves the base before the access, ldrsw's word taken unsigned, bl's link
-  its own address, a quotient by 0 left at the dividend.
+- **Controls**: twenty-five faults put in the table, each of which the processor must contradict, in the cell named where one is: C
+  after a subtraction as amd64's borrow, V not set by an addition, a W write that keeps the upper half, every condition read as its
+  opposite, ror taken for asr, an unsigned offset not scaled, a post-index that moves the base before the access, ldrsw's word taken
+  unsigned, bl's link its own address, a quotient by 0 left at the dividend; the review's (rv-crs23-a8) eleven at a corner, sdiv by 0 the
+  dividend, the least number by -1 0, SUBSXri's Z and ADDSXri's V never set, cbz taken at 1, clz of 0 63, extr by 0 Rn, bfm's s >= r arm
+  the destination, ldsmaxb unsigned, cls of 0 and -1 0, sbcs's C always 1; and its four wrong addresses, which the first judge drew again
+  or printed as not judged: a literal a page off, ui offsets times 4096, an X index shifted by 12 more, pre-index offsets times 4096 (each
+  now a refusal of the run, a difference). Without the directed choices, sdiv-min, subs-z, adds-v and cls pass even at the controls' V 4,
+  N 16.
 - Not judged by states: the exclusive pairs and `clrex` (28 records), and `svc`.
 
 Measured 2026-12-22 on this host's processor: 414 records, 1,242 instructions, **9,936 states (V 3, N 8, seed 7): the processor and a64i
-differ from the statements in none**; `brk` and `udf` end with their signals on both. The gate step `core-asm-arm64-meaning` (the default
-1 4 1, with the controls): 62 s, 1.2 GiB.
+differ from the statements in none**; `brk` and `udf` end with their signals on both. With the corners by rule (2026-12-23), the default
+1 4 1 gives 414 records 787 instructions (373 directed), 3,148 states, none differing, every corner met, and V 3, N 8, seed 7 1,497
+instructions and 11,976 states, the same (4 min 22 s, 2.6 GiB); the gate step
+`core-asm-arm64-meaning` (with the controls): 2 min 35 s, 1.5 GiB.
 
 ### 47.4 Decisions, built as recommended, not ruled
 
