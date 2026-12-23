@@ -1,0 +1,48 @@
+/* A conversion between two floating formats is an operation (C's Annex F, IEEE 754's convertFormat): of a signaling NaN it gives a
+   quiet one and raises FE_INVALID, as x86-64's cvtss2sd and cvtsd2ss and libgcc's routines do, where a copy at one type keeps the
+   bits and raises nothing. ci's float is held as a double, and a float made double had no node of its own: the NaN arrived
+   signaling (op-fcv-1223). Checks itself: 0, or the number of the first line that differs. */
+#include <fenv.h>
+#include <stdarg.h>
+#include <string.h>
+typedef unsigned long u64;
+static int n;
+static u64 bd(double d) { u64 u; memcpy(&u, &d, 8); return u; }
+static unsigned bf(const volatile float *f) { unsigned u; memcpy(&u, (const void *)f, 4); return u; }
+static u64 va(int k, ...) { va_list a; va_start(a, k); double d = va_arg(a, double); va_end(a); return bd(d); }
+static u64 par(double d) { return bd(d); }
+static double ret(volatile float *f) { return *f; }
+struct s { double d; };
+#define CHECK(x, want, inv) { n++; feclearexcept(FE_ALL_EXCEPT); u64 r = (x); if (r != (want) || !!fetestexcept(FE_INVALID) != inv) return n; }
+int main(void) {
+  volatile float f, g; volatile double d;
+  unsigned sf = 0xffa12345; u64 sd = 0x7ff4123456789abc; 
+  memcpy((void *)&f, &sf, 4); memcpy((void *)&d, &sd, 8);
+  CHECK(bd((double)f), 0xfffc2468a0000000, 1)
+  CHECK(par(f), 0xfffc2468a0000000, 1)
+  CHECK(va(1, f), 0xfffc2468a0000000, 1)
+  CHECK(bd(ret(&f)), 0xfffc2468a0000000, 1)
+  CHECK(bd((struct s){ f }.d), 0xfffc2468a0000000, 1)
+  CHECK(bd(n ? f : 1.0), 0xfffc2468a0000000, 1)
+  CHECK(bd(-f), 0x7ffc2468a0000000, 1)
+  CHECK(bd(f + 1.0), 0xfffc2468a0000000, 1)
+  CHECK((g = (float)d, bf(&g)), 0x7fe091a2, 1)
+  /* test/core/exe/snanconv.nodes is this made with EXE: an executable of the core has no _Float16, and its copy of a signaling
+     NaN keeps the bits but raises FE_INVALID, a named limit (test/core/exe/limits.c's line copy) */
+#ifndef EXE
+  CHECK((g = f, bf(&g)), 0xffa12345, 0)
+#else
+  n++; if (g = f, bf(&g) != 0xffa12345) return n;
+#endif
+#ifndef EXE
+  volatile _Float16 h; unsigned short sh = 0x7d23; memcpy((void *)&h, &sh, 2);
+  CHECK(bd((double)h), 0x7ffc8c0000000000, 1)
+  CHECK((g = h, bf(&g)), 0x7fe46000, 1)
+  h = 2.5f;
+  CHECK(bd(h), 0x4004000000000000, 0)
+#endif
+  f = 1.5f; d = 0.1;
+  CHECK(bd(f), 0x3ff8000000000000, 0)
+  CHECK((g = (float)d, bf(&g)), 0x3dcccccd, 0)
+  return 0;
+}

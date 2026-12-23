@@ -652,6 +652,12 @@
       (when (some? v)
         (with-types (chk/fix-val v (if *fix-bits* {:k :bitint :n (long *fix-bits*) :u (not (second (chk/int-bits ut)))} ut) true))))))
 
+(defn- may-signal?
+  "Whether the value of the floating node n may be a signaling NaN: not a constant (as gcc folds it), a conversion's or an
+  operation's result (each quiets its own)."
+  [n]
+  (let [[h a] n] (case h (f r32 r16 i2f w2f fbin) false fneg (may-signal? a) true)))
+
 (defn conv
   "The node x converted to type t."
   [x t]
@@ -678,6 +684,10 @@
         [:f :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'f2i (ity t) n)})
         [:f :f] {:k :f :t t :n (cond (and (f16? t) (not (f16? ft))) (list 'r16 n)
                                      (and (f32? t) (not (f32? ft)) (not (f16? ft))) (list 'r32 n)
+                                     ;; to a wider format the value is the slot's; the conversion quiets a signaling NaN (Annex F,
+                                     ;; gcc's cvtss2sd), where the node may hold one
+                                     (and (f32? ft) (not (f32? t)) (may-signal? n)) (list 'r32 n)
+                                     (and (f16? ft) (not (f16? t)) (may-signal? n)) (list 'r16 n)
                                      :else n)}
         [:i :w] {:k :w :t t :n (list 'i2w (wty t) (ity ft) n)}
         [:w :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)})
@@ -708,6 +718,12 @@
                     {:k :m :t t :n (list 'seq [(list 'ei (list 'zero tmp (size-of t))) (list 'ef (list 'fst (fty (:t m)) tmp n))] tmp)})
                   (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t)))
         (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t))))))
+
+(defn- operand
+  "The floating node x converted to the type t of an operation that quiets its operands itself (an arithmetic one) or looks at
+  the value alone (a comparison): no node for a conversion to a wider format."
+  [x t]
+  (let [c (conv x t)] (if (and (= :f (:k x) (:k c)) (or (f32? (:t x)) (f16? (:t x))) (not (f32? t)) (not (f16? t))) (assoc c :n (:n x)) c)))
 
 (defn- complex? [t] (= :complex (:k (under t))))
 
@@ -1887,7 +1903,7 @@
   [op a b ot]
   (if (complex? ot)
     (carith op a b ot)
-  (let [a (conv a ot) b (conv b ot) o (op-sym op)]
+  (let [a (operand a ot) b (operand b ot) o (op-sym op)]
     (case (kind ot)
       :i {:k :i :t ot :n (list 'bin o (ity ot) (:n a) (:n b))}
       :f (if (#{"add" "sub" "mul" "div"} o)
@@ -1915,7 +1931,7 @@
               [pa ar ai] (cparts (conv a ot)) [pb br bi] (cparts (conv b ot))
               eq (list 'and (part-eq ar br) (part-eq ai bi))]
           {:k :i :t chk/t-int :n (list 'seq (vec (concat pa pb)) (if (= o "eq") eq (list 'lnot eq)))})
-       (let [a (conv a ot) b (conv b ot)]
+       (let [a (operand a ot) b (operand b ot)]
         {:k :i :t chk/t-int
          :n (case (kind ot)
               :i (list 'cmp o (ity ot) (:n a) (:n b))
