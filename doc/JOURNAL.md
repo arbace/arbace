@@ -1240,3 +1240,29 @@ At the landing, amd64: gcc 15.2 on the two new layouts, which its author could n
 Reviewed by a non-author, whose mutants found that only the number was held, not which functions, and that jsi's own machine was never tested: the record holds the set now (`:js-missed`), and two controls run a script that no package compiled. A first cure held the compiled run's lock to "false" where both runs end holding the baton; the author's own proof failed every row and the second commit is right.
 
 On the Mac, arm64: bound-sample compiled, every case held, every control refused (23:40). At the landing, amd64: caches-test --coverage, core-inputs-test and core-kernel-help-test rc 0; bound-sample compiled on amd64 is owed to the final proofs.
+
+## 2026-12-23 00:14 UTC: refs-own-design-1222 lands: how C's owned pointers would become Rust's Box, a design
+
+**refs-own-design-1222** (f4d35d8e5, the Mac; doc/core/REFS-OWNERSHIP.md). The user ruled on 2026-12-22 that shared references (`&Cell<T>`) belong to this goal and ownership (`Box`) to a later stage; this prepares that stage, and builds nothing. Counted over 69 corpus programs: of the 254 pointer parameters Rust cannot borrow, 69 take an object of the heap or a pointer read from a structure, and one rule (a pointer read from memory) stops them; without it the parameters with a shape go from 40 to 84 of 283. Five slices, about 13 hours; five decisions, OWN-D1 to OWN-D5, none ruled.
+
+Its one real program written by hand in Rust, compcert's binarytrees.c with owned trees, ran here with rustc 1.99.1, optimized and with debug assertions, without a warning: status 0 and gcc 15.2's 254 bytes both times; its negative, one tree with two holders, is refused by rustc (E0382).
+
+## 2026-12-23 00:26 UTC: leftovers-last-1222 lands, part one: tools that start nothing unasked
+
+The sweep of the reports (leftovers-1222) had left nine rows without an owner; four of them (aae51f986, read in full by me before the landing):
+
+- **bin/arbace-go and bin/core-kernel start nothing that was not asked for.** `bin/arbace-go --help`, or a mistyped option, was taken for the program's own argument and built a missing executable for it, outside the heavy lock; `bin/core-kernel` without a verb ran the whole check. Both print their usage with status 2 now, before anything is built; the whole check is `bin/core-kernel all`, the gate's step and the Makefile with it. Two tests, on trees whose tools are stubs.
+- **Two runs of a compiled JavaScript program at once** each have a directory of their own (they shared one, so that a run could remove the other's units, or run the other's program); managed-js-runs-test holds it.
+- **What is loaded is what was meant**: `bin/pyi runtime from-source` loads _bz2's glue from the checkout as an interpreted runtime loads it and tells it from the executable's copy; core-js-sample holds test/core/bound/arity.jsir to jsi's lowering of today; java-judge-test runs a class over arbace.lang.AFn by run.ae (cured on main before, unheld until now).
+
+At the landing: arbace-go-usage-test 19 checks, core-kernel-help-test, managed-js-runs-test, first-build-test and java-judge-test (34 checks) all ok.
+
+## 2026-12-23 00:34 UTC: c-left-1222 and c-order-1222 land: C's scalar operands in gcc's order, and three silent answers of C's cured
+
+**c-order-1222** (8387f9695, the Mac; doc/c/SPEC.md §13.3's neighbour, the complex operands' paragraph). The user ruled on 2026-12-22 21:28 UTC that plain scalar operands follow gcc's order: `g + f()` reads g after the call. gcc 15.2 swaps the operands of a commutative operation or a comparison when the left one is a variable of the operation's own type and the right one is not (fold-const.cc's tree_swap_operands_p, "Put variables last"); C's builder does so now (arbace.c.build's swap-late?) for +, *, &, |, ^ and the six comparisons, when the right side may have an effect. A promoted char, short or _Bool, a float beside a double, -, / and a pointer's + are read first, as gcc reads them. `z + gf()` with parts of two types follows the same rule. test/c/run/operand-order.c holds 30 lines of it. This is C's evaluator and its compiled programs; the core's own raising of C (cgo, c2r) follows in c-order-core-1222.
+
+**c-left-1222** (cfdbbbca5, the Mac; leftovers rows 4, 5 and 14). `(int)1e10F128` gave the value's low bits; a _Float128 converts as libgcc's __fixtfsi and its three siblings do now, saturating, with FE_INVALID (ci's WFix, crt's QFix). A float, double or long double converted out of range raises FE_INVALID, which it did not. A NaN builtin's payload is kept through a negation, a unary plus and a cast.
+
+**Found at the landing** (reviewed by the main session, no author of it): native amd64's new flag took every operand above the range's lower bound for one in range, so a value too large, `(int)1e30`, raised nothing; the author's host is arm64 and could not run it. Cured (33174575f): ci-run/ftoi-invalid.c differed before and is equal after. gcc 15.2 -O0's answers of the four new programs are recorded, those four lines alone.
+
+At the landing, amd64: `core-kernel native` on ftoi-invalid, ftoi-x86, nanl-payload, operand-order and q128-to-int: 5 as the evaluator, 2,171 units native, 0 refused; caches-test --coverage rc 0; host-compile-check of the six other changed namespaces on the Mac (22:14 to 22:44, 0 failed; their texts the landing tree's, arbace.c.build's with leftovers rows 18 and 19 on it), of arbace.kernel.native.amd64 with the cure here (00:33, 0 failed).
