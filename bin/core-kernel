@@ -818,7 +818,8 @@ run_mlir() {
 # the corpora's gcc.list by arbace.repr.c.ppcheck lists, less the programs gcc did not build), each built and judged by
 # arbace.kernel.c in one process; ci's environment as bin/ci sets it (the target's sysroot, the asm table, musl's forms held)
 # c_list DIR CORPORA ONLY: C's run corpora's programs (bin/ci check's enumeration, less those gcc did not build; ONLY a file of
-# ids CORPUS/NAME, or empty) into DIR/list.tsv, lines ID BASE STD ARGS READNAME; ci's environment exported as bin/ci sets it
+# ids CORPUS/NAME, or empty) into DIR/list.tsv, lines ID BASE STD ARGS READNAME; ci's environment exported as bin/ci sets it. An
+# id ONLY names that the plan lacks fails by name (c_only_whole, below): 1
 c_list() {
   local cw=$1 corpora=$2 only=$3 id d gowhim modcache gccroot roots
   export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
@@ -840,10 +841,28 @@ c_list() {
     d=$cw/$id
     awk -F'\t' -v c="$id" -v b="$(cat "$d/base.txt")" -v only="${only:-}" -v nb="$cw/no-build.txt" '
       BEGIN { while ((getline l < nb) > 0) skip[l] = 1
-              if (only != "") { while ((getline l < only) > 0) want[l] = 1 } }
+              if (only != "") { while ((getline l < only) > 0) { sub(/[ \t]*#.*/, "", l); sub(/[ \t]+$/, "", l); want[l] = 1 } } }
       { i = c "/" $1; if (i in skip) next; if (only != "" && !(i in want)) next
         print i "\t" b "\t" $2 "\t" $3 "\t" $4 }' "$d/gcc.list" >> "$cw/list.tsv"
   done
+  [ -z "${only:-}" ] || c_only_whole "$cw" "$only"
+}
+# c_only_whole DIR ONLY (judges-named-1223, ci_only_whole's rule, bin/lib/ci/only-whole.bash): every id ONLY names is a program of
+# DIR/list.tsv, the run's plan; one gcc did not build (DIR/no-build.txt) or the run's corpora do not hold fails by name, and an
+# empty plan is refused: 1. The awk above kept the listed ids it found and dropped the rest unsaid (the sweep: flat --only of a
+# program and a name of none judged the one and passed). REPR_C_ONLY stays blanked for the lists: they are whole whatever the
+# caller exported (review 188's L2), so ppcheck's refusal of a name the corpus lacks is never asked; this is it, held to the plan
+c_only_whole() {
+  local cw=$1 only=$2 c miss
+  miss=$(awk -F'\t' -v plan="$cw/list.tsv" 'BEGIN { while ((getline l < plan) > 0) { split(l, f, "\t"); have[f[1]] = 1 } }
+    { sub(/[ \t]*#.*/, ""); sub(/[ \t]+$/, "") } $0 != "" && !($0 in have)' "$only")
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    if grep -qxF "$c" "$cw/no-build.txt"; then echo "core-kernel: --only lists $c, which gcc did not build (test/c/ref-gcc15.edn :no-build): never run" >&2
+    else echo "core-kernel: --only lists $c, which the run's corpora do not hold" >&2; fi
+  done <<< "$miss"
+  [ -s "$cw/list.tsv" ] || { echo "core-kernel: --only $only: the run's plan is empty (no program of its corpora in $cw/list.tsv): it judges nothing" >&2; return 1; }
+  [ -z "$miss" ]
 }
 
 run_c() {
@@ -1186,7 +1205,7 @@ llvm_run1() {
 # c-O0, c-O2, cpp, tx-O0, tx-O2; tx the sample test/llvm/tx-sample.txt unless LLVMI_TX_ALL=1); --only a file of module ids;
 # --linked the modules that unwind judged linked with C++'s lowered runtime RTLIB (bin/cppi runtime-ci's library: the main host's)
 run_llvm() {
-  local corpora=ee,c-O0,c-O2,cpp,tx-O0,tx-O2 only= lw=$work/llvm th=${CORE_KERNEL_THREADS:-2} jobs=${CORE_KERNEL_JOBS:-4} side rc=0 rtlib=
+  local corpora=ee,c-O0,c-O2,cpp,tx-O0,tx-O2 only= lw=$work/llvm th=${CORE_KERNEL_THREADS:-2} jobs=${CORE_KERNEL_JOBS:-4} side rc=0 rtlib= miss m
   # the direct emission of the modules that unwind is never a control's mutant (llvm-direct's loop alone sets one; 820's review, L2)
   unset DIRECT_EH_MUTANT
   while [ $# -gt 0 ]; do
@@ -1203,8 +1222,14 @@ run_llvm() {
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "${lw:?}"; mkdir -p "$lw"
   "$root/bin/llvmi" modules --corpus "$corpora" "$lw/mods" > "$lw/modules.log" 2>&1 || { cat "$lw/modules.log" >&2; return 1; }
-  if [ -n "$only" ]; then awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$only" "$lw/mods/modules.tsv"
-  else cat "$lw/mods/modules.tsv"; fi > "$lw/modules.tsv"
+  if [ -n "$only" ]; then
+    awk -F'\t' 'FILENAME == ARGV[1] { sub(/[ \t]*#.*/, ""); sub(/[ \t]+$/, ""); if ($1 != "") w[$1] = 1; next } ($1 in w)' "$only" "$lw/mods/modules.tsv" > "$lw/modules.tsv"
+    # every name the list gives is a module of the corpora, else it fails by name (judges-named-1223: the filter kept the names it
+    # found and dropped the rest unsaid; the sweep's ee.Interpreter.nosuchmodule beside ee.Interpreter.alias passed on the one)
+    miss=$(awk -F'\t' 'FILENAME == ARGV[1] { have[$1] = 1; next } { sub(/[ \t]*#.*/, ""); sub(/[ \t]+$/, "") } $1 != "" && !($1 in have) { print $1 }' \
+      "$lw/mods/modules.tsv" "$only")
+    if [ -n "$miss" ]; then while IFS= read -r m; do echo "   FAIL $m: --only lists it, and no module of $corpora is it"; done <<< "$miss"; return 1; fi
+  else cat "$lw/mods/modules.tsv" > "$lw/modules.tsv"; fi
   arbace_tool -m arbace.llvm.run lower-list "$lw/modules.tsv" "$lw/c" "$th" > "$lw/lower.log" 2>&1 || { cat "$lw/lower.log" >&2; return 1; }
   awk -F'\t' '$2 == "ok" && $3 != "eh" { print $1 "\t'"$lw"'/c\tgnu23\t\t" $1 ".c" }' "$lw/c/lower.tsv" > "$lw/build.list"
   # the modules taken: all but those that unwind (their C links C++'s lowered runtime: bin/llvmi's)
@@ -1321,7 +1346,7 @@ wasm_record_hold() {
 }
 
 run_wasm() {
-  local only= step=1 record= ww ts top
+  local only= step=1 record= ww
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
@@ -1331,16 +1356,10 @@ run_wasm() {
     esac
   done
   [ -n "$record" ] && { [ -n "$only" ] || [ "$step" != 1 ]; } && { echo "core-kernel wasm: --record records the whole testsuite" >&2; return 2; }
-  top=$(arbace_tool -e "(println (:top (:testsuite (:pins (read-string (slurp \"$root/test/wasm/corpora.edn\"))))))") || return 1
-  ts=${REPR_WASM_TREE:-$main/.tmp/wasm/tree}/$top
-  [ -d "$ts" ] || { echo "core-kernel wasm: $ts missing (bin/repr-wasm corpus fetch)" >&2; return 1; }
   ww=$work/wasm; rm -rf "${ww:?}"; mkdir -p "$ww"
-  if [ -n "$only" ]; then
-    grep -v '^#' "$only" | sed '/^$/d' | while read -r f; do printf 'testsuite/%s\t%s\n' "$f" "$ts/$f"; done > "$ww/list.tsv"
-  else
-    { (cd "$ts" && ls *.wast); (cd "$ts" && find proposals legacy custom -name '*.wast' | LC_ALL=C sort); } |
-      while read -r f; do printf 'testsuite/%s\t%s\n' "$f" "$ts/$f"; done > "$ww/list.tsv"
-  fi
+  # the scripts as wasm_scripts lists them (bin/lib/core/wasm-run): with --only, a line through .. or absolute, or a script the testsuite
+  # lacks, fails by name before anything is judged (judges-named-1223: such a line was taken as is, and the judge ended in a throw)
+  . "$root/bin/lib/core/wasm-run"; wasm_scripts "$only" 1 "$ww/list.tsv" || return 1
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.wasm judge "$root" "$ww/rows.tsv" "$ww/list.tsv" "$step") 2> "$ww/stderr.log"
   local rc=$? rec=$root/test/core/kernel/wasm-results.edn
   grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$ww/stderr.log" >&2

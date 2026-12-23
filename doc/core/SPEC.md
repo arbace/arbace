@@ -30188,6 +30188,41 @@ Decisions, not ruled (built as recommended):
 - **CL4 a result**: a verdict line where the verb prints one by the control's name (java-klass, java-emit, bound-sample), a
   run where it does not (managed-sample's messages name the fault in words).
 
+### 37.7 A run that names items (judges-named-1223)
+
+Main's rule: a run that names items fails for every name it did not judge, by that name, whatever the reason (no row, no
+choice, no pair, a typo, a filter). A named run that judged nothing fails. A name containing "+" is a pair and is treated
+the same.
+
+The sweep at 901c0d2442 found judges that took the names they found and dropped the rest unsaid, each passing on the others.
+The cures, built as recommended, not ruled by the user:
+
+- **arm64's meaning** (arbace.kernel.asm.arm64-judge, §47): a named run fails each record or pair it judged nothing of, with its
+  reason: no row, no choice (the record's own reason, the pinned ones too), no exclusive pair of that name, no block of it
+  drawn (`FAIL named, not judged: NAME: WHY`). A run that fails says so first on its last line (`core.asm arm64 meaning:
+  FAIL: ...`). The sweep's `LDXRX+nosuchkind+STXRX` judged nothing and printed `0 differ; 0 controls, 0 failed`. A run whose
+  names have no choice writes no executable and runs none. Its controls `named` and `named-judged`.
+- **C's plan** (bin/core-kernel's c_list, which flat, flat-compile, flat-aot, cstruct, native, cgo, c2r and the corpus driver
+  share): an id the --only list gives that is no program of the plan fails by name, one gcc did not build said so, and an
+  empty plan judges nothing and fails (c_only_whole, ci_only_whole's rule). The corpora's lists stay whole (`REPR_C_ONLY=`,
+  review 188's L2): the caller's list is not the run's, so ppcheck's own refusal of a name is not asked; the plan's hold is it.
+- **llvm --only**: a name of no module of the corpora fails by name before anything is lowered.
+- **Wasm**: wasm_scripts (wasm-flat, the round trip `bin/core-kernel wasm`, wasm --run, managed-wasm) refuses a line through
+  `..`, an absolute one and a script the testsuite lacks, each by name (the first was dropped with a note, the second planned
+  as a script that does not read). wasm-flat's judge fails a script that does not read by its name, never as a refusal judged
+  by its own values (wai's record holds no such row). Its control: wasm-flat --controls' `named`.
+- **asm-flat**: a mach-flat table whose `:sample` names a program `:programs` lacks is refused before anything is built (the
+  sweep's `mach-arm64-nosuchprogram`). `unsampled-problem` plants one.
+- **asm-flat-real --only**: a name of no case of CASES fails by name.
+- **bound-diff**: `--seeds` naming no seed (`2-1`), `--families` naming none or a family that does not exist, are refused by
+  name before anything is made; a run that judged no program fails. flat-diff's families after the merge of 6475429402:
+  see the journal's entry. passes-diff already failed a run of no text and a route with no row.
+- **mlir-flat run LIST**: a line whose file is missing fails by name before anything is built, and a list of none fails.
+  It ended in a FileNotFoundException.
+
+Each probe is a row that fails at 901c0d2442's code. The shell ones are in test/gate/core-cures-test.bash's N, on stubs. The
+judges' own are among their controls.
+
 ## 38. Provenance across the stages (core-prov-1222)
 
 A new section number, §38; main renumbers it if another branch takes it. CRS13 (b) (doc/CORE-SURVEY.md, the user's D1) asks that a

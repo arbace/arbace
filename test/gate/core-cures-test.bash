@@ -22,6 +22,9 @@
 #     read 124 for a timeout (the core's and llvmi, pyi, rsi, cppi --aot, ci's record-ref, rv64i-torture) through budget_run
 #     (and core-kernel's nat_live, native-exe's volsig runs, rv64i-torture's eval runs: a program's own 124 not a stop)
 #  K1 (sealed-read-1223) core-kernel flat-build: a source written during the build is refused, never kept under the key asked before it
+#  N  (judges-named-1223, SPEC.md §37.7) a run that names items fails for each name it did not judge, by that name: c_list --only
+#     (the plan), llvm --only, wasm_scripts (.., absolute, a script the testsuite lacks), asm-flat-real --only, bound-diff of no seed,
+#     no family or a family of none
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -286,6 +289,88 @@ fbuild && fbuild --ensure && grep -q '^kept ' "$t/o" && ok "K1: flat-build build
 fbuild --ensure; [ $st != 0 ] && grep -q 'changed during the build' <<< "$said" && grep -q 'old ci' "$fb/.tmp/core-flat/flatrun" \
   && ok "K1: a source written during the build: refused, nothing kept ($said)" \
   || no "K1: a source written during the build: status $st, then --ensure: $(tail -1 "$t/o"), its program of '$(tail -1 "$fb/.tmp/core-flat/flatrun")'"
+
+
+# ---- N (judges-named-1223, main's rule, doc/core/SPEC.md §37.7): a run that names items fails for every name it did not judge, by that
+# name, whatever the reason (no row, no choice, no pair, a typo, a filter); a named run that judged nothing fails. The sweep's probes at
+# 901c0d2442, each passing there: flat --only of a program and a name of none (c_list), llvm --only (run_llvm), wasm-flat's and the
+# round trip's --only of ../forward.wast and of a script the testsuite lacks (wasm_scripts), asm-flat-real --only of a name of no case
+# (mach-real), bound-diff --seeds 2-1 (no program). The judges' own: arm64's meaning (arm64-judge's controls named and named-judged),
+# a mach-flat table's :sample (asm.run's unsampled-problem), wasm-flat's judge of a script that does not read (wasm-flat --controls)
+# N1 c_list on a made-up root: ppcheck's lists a stub (a corpus tx of a.c, and nb.c, which gcc did not build)
+cl=$t/cl; mkdir -p "$cl/bin/lib/repr-c" "$cl/bin/lib/crops" "$cl/test/oracle-records" "$cl/test/c" "$cl/goroot/bin"
+echo 'gcc_pin_path() { :; }' > "$cl/bin/lib/repr-c/gcc-pin.bash"; : > "$cl/test/oracle-records/oracle.bash"
+echo 'c_sysroot() { :; }' > "$cl/bin/lib/repr-c/sysroot.bash"; echo 'ci_musl_hold() { :; }' > "$cl/bin/lib/crops/musl-hold.bash"
+echo 'gowhim_dir() { echo "$root/gowhim"; }' > "$cl/bin/lib/crops/gowhim.bash"
+printf '#!/bin/bash\necho "$(dirname "$0")/modcache"\n' > "$cl/goroot/bin/go"; chmod +x "$cl/goroot/bin/go"
+echo '[{:id "tx/nb.c" :status :no-build}]' > "$cl/test/c/ref-gcc15.edn"
+c_listed() { # ONLY-LINES...: c_list of the corpus tx held to the lines; its status, its error lines in $t/cl.err
+  printf '%s\n' "$@" > "$cl/only"
+  ( eval "$(fn c_list "$here/bin/core-kernel")"; eval "$(fn c_only_whole "$here/bin/core-kernel")"
+    arbace_tool() { local id; for id in "${@:6}"; do mkdir -p "$4/$id"; echo b > "$4/$id/base.txt"; printf 'a.c\tc11\t\ta.c\nnb.c\tc11\t\tnb.c\n' > "$4/$id/gcc.list"; done; }
+    root=$cl ARBACE_GOROOT=$cl/goroot; c_list "$cl/w" tx "$cl/only" ) 2> "$t/cl.err"
+}
+c_listed tx/a.c '# a comment' && [ "$(cut -f1 "$cl/w/list.tsv")" = tx/a.c ] && ok "N1: c_list --only of a program of the plan passes, it alone listed" \
+  || no "N1: c_list of tx/a.c: $(cat "$t/cl.err")"
+c_listed 'tx/a.c  # a note' tx/gone.c tx/nb.c && no "N1: c_list --only of a program, a name of none and one gcc did not build passed" \
+  || { grep -q 'lists tx/gone.c, which the run.s corpora do not hold' "$t/cl.err" && grep -q 'lists tx/nb.c, which gcc did not build' "$t/cl.err" \
+         && ok "N1: c_list --only: a name of none and one gcc did not build fail by name" || no "N1: c_list, not by name: $(cat "$t/cl.err")"; }
+c_listed other/x.c && no "N1: c_list --only of a name of another corpus alone passed" \
+  || { grep -q 'lists other/x.c, which the run.s corpora do not hold' "$t/cl.err" && grep -q 'plan is empty' "$t/cl.err" \
+         && ok "N1: c_list --only that judges nothing fails, the name named" || no "N1: c_list, an empty plan: $(cat "$t/cl.err")"; }
+# N2 run_llvm --only on the same root: llvmi's modules a stub (ee.a, ee.b); the lowering a stub that marks it was reached, then fails
+mkdir -p "$cl/bin/lib/core"; printf '#!/bin/bash\nexit 0\n' > "$cl/bin/lib/core/flat-build"; chmod +x "$cl/bin/lib/core/flat-build"
+printf '#!/bin/bash\nmkdir -p "$4"; printf "ee.a\\tx\\nee.b\\tx\\n" > "$4/modules.tsv"\n' > "$cl/bin/llvmi"; chmod +x "$cl/bin/llvmi"
+llvm_only() { # ONLY-LINES...: run_llvm --corpus ee --only; its output in $t/ll.out, $t/ll.lowered when the lowering was reached
+  printf '%s\n' "$@" > "$cl/only"; rm -f "$t/ll.lowered"
+  ( eval "$(fn run_llvm "$here/bin/core-kernel")"; arbace_tool() { : > "$t/ll.lowered"; return 1; }
+    root=$cl work=$cl/work; run_llvm --corpus ee --only "$cl/only" ) > "$t/ll.out" 2>&1
+}
+llvm_only ee.a '# a comment'; [ -f "$t/ll.lowered" ] && [ "$(cut -f1 "$cl/work/llvm/modules.tsv")" = ee.a ] \
+  && ok "N2: llvm --only of a module of the corpora reaches the lowering, it alone" || no "N2: llvm --only ee.a: $(tail -2 "$t/ll.out")"
+llvm_only ee.a ee.nosuch && no "N2: llvm --only of a module and a name of none passed" \
+  || { grep -q '^   FAIL ee.nosuch: --only lists it' "$t/ll.out" && [ ! -f "$t/ll.lowered" ] \
+         && ok "N2: llvm --only: a name of no module fails by name, nothing lowered" || no "N2: llvm --only, not by name: $(tail -2 "$t/ll.out")"; }
+# N3 wasm_scripts on a made-up testsuite (the pin's top a stub): a path through .., an absolute one and a script it lacks, each by name
+mkdir -p "$t/wt/ts"; : > "$t/wt/ts/forward.wast"
+ws() { # ONLY-LINES...: wasm_scripts of the lines; its status, the list in $t/ws.list, its error lines in $t/ws.err
+  printf '%s\n' "$@" > "$t/ws.only"
+  ( eval "$(fn wasm_scripts "$here/bin/lib/core/wasm-run")"; arbace_tool() { echo ts; }
+    root=$here REPR_WASM_TREE=$t/wt; wasm_scripts "$t/ws.only" 1 "$t/ws.list" ) 2> "$t/ws.err"
+}
+ws forward.wast '# a comment' && [ "$(cat "$t/ws.list")" = "testsuite/forward.wast	$t/wt/ts/forward.wast" ] \
+  && ok "N3: wasm_scripts of a script the testsuite holds passes" || no "N3: wasm_scripts forward.wast: $(cat "$t/ws.err")"
+ws forward.wast ../forward.wast "$t/wt/ts/forward.wast" nosuchscript.wast && no "N3: wasm_scripts of .., an absolute path and a script of none passed" \
+  || { grep -qx 'core-kernel wasm: \.\./forward\.wast: not under the testsuite' "$t/ws.err" && grep -q "^core-kernel wasm: $t/wt/ts/forward.wast: not under" "$t/ws.err" \
+         && grep -q '^core-kernel wasm: nosuchscript\.wast: no script of the testsuite' "$t/ws.err" \
+         && ok "N3: wasm_scripts: a path through .., an absolute one and a script the testsuite lacks fail by name" || no "N3: wasm_scripts, not by name: $(cat "$t/ws.err")"; }
+grep -q '^  \. "\$root/bin/lib/core/wasm-run"; wasm_scripts "\$only" 1 "\$ww/list.tsv" || return 1$' "$here/bin/core-kernel" \
+  && ok "N3: the round trip (bin/core-kernel wasm) lists its scripts through wasm_scripts" || no "N3: run_wasm lists its --only lines as they are"
+# N4 mach-real --only on a made-up root: the program a script, flatrun a stub printing what it prints
+mr=$t/mr; mkdir -p "$mr/bin/lib/core" "$mr/.tmp/core-flat" "$mr/data"; echo v > "$mr/VERSION"
+cp "$here/bin/lib/core/mach-real" "$mr/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$mr/bin/lib/"
+printf '#!/bin/bash\necho hello "$@"\n' > "$mr/prog"; printf '#!/bin/bash\nshift; echo hello "$@"\n' > "$mr/.tmp/core-flat/flatrun"
+chmod +x "$mr/prog" "$mr/.tmp/core-flat/flatrun"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$(sha256sum < "$mr/prog" | cut -d' ' -f1)" > "$mr/unit.core"
+printf 'one\t-\tx\ntwo\t-\ty\n' > "$mr/cases"
+mreal() { (unset CORE_KERNEL_WORK; bash "$mr/bin/lib/core/mach-real" "$mr/prog" "$mr/unit.core" "$mr/cases" "$mr/data" "$@") > "$t/mr.out" 2>&1; }
+mreal --only one && grep -q '^equal	one	' "$t/mr.out" && ! grep -q '	two	' "$t/mr.out" \
+  && ok "N4: asm-flat-real --only of a case passes, it alone run" || no "N4: asm-flat-real --only one: $(tail -3 "$t/mr.out")"
+mreal --only one,nosuch && no "N4: asm-flat-real --only of a case and a name of none passed" \
+  || { grep -q '^   FAIL nosuch: --only names it' "$t/mr.out" && ok "N4: asm-flat-real --only: a name of no case fails by name" || no "N4: asm-flat-real, not by name: $(tail -3 "$t/mr.out")"; }
+# N5 bound-diff: a run that names no seed, or no family, or a family of none, is refused by name before anything is made (the core build
+# and the flat world planted, never used); a run that judged no program fails
+bd=$t/bd; mkdir -p "$bd/core" "$bd/work"; echo planted > "$bd/work/flat.nodes"
+bdiff() { BOUND_DIFF_CORE=$bd/core "$here/bin/lib/core/bound-diff" --work "$bd/work" "$@" > "$t/bd.out" 2>&1; }
+bdiff --seeds 2-1 && no "N5: bound-diff --seeds 2-1 passed: $(tail -1 "$t/bd.out")" \
+  || { grep -q 'bound-diff: --seeds 2-1 names no seed' "$t/bd.out" && ok "N5: bound-diff --seeds 2-1 names no seed, refused" || no "N5: bound-diff --seeds 2-1: $(tail -1 "$t/bd.out")"; }
+bdiff --families '' && no "N5: bound-diff --families '' passed: $(tail -1 "$t/bd.out")" \
+  || { grep -q 'names no family' "$t/bd.out" && ok "N5: bound-diff of no family, refused" || no "N5: bound-diff --families '': $(tail -1 "$t/bd.out")"; }
+bdiff --families scalar --seeds 1 && no "N5: bound-diff --families scalar passed" \
+  || { grep -q 'bound-diff: --families names scalar, no family of' "$t/bd.out" && ok "N5: bound-diff --families scalar, a family of none, refused by name" \
+         || no "N5: bound-diff --families scalar: $(tail -1 "$t/bd.out")"; }
+grep -q '^\[ "\$nprog" -gt 0 \] || { echo "   FAIL bound-diff: no program judged' "$here/bin/lib/core/bound-diff" \
+  && ok "N5: bound-diff fails a run that judged no program" || no "N5: bound-diff passes a run of no program"
 
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail
