@@ -1,0 +1,213 @@
+;; The frames repr/jvm makes (doc/jvm/SPEC.md §7.7) held to the frames class files came with (bin/repr-jvm frames): of each method
+;; that states a StackMapTable the table is taken out, made again by arbace.repr.jvm.frames, and the two compared. No JVM runs.
+;;
+;;   EXE test/jvm/frames.ae check [--record] RESULTS NAME=DIR...
+;;                        each corpus (a directory of class files) against RESULTS (test/jvm/frames-results.edn): its counts by
+;;                        class of difference and its refusals; a frame that differs in no class fails, and so do other counts
+;;                        than the record's. Each class with its frames made is also defined and linked by the executable's
+;;                        loader, whose verifier type-checks them (arbace.lang.BytecodeVerifier, an inference of its own): the
+;;                        verdict must be the one its own frames get. The corpus named fixtures (the crop's fixtures, their frames
+;;                        written by hand) has no record: each made frame must be the author's. The controls, each a rule of the frames broken, must fail
+;;                        (on the first corpus named)
+;;   EXE test/jvm/frames.ae make OUT DIR...
+;;                        each class file under DIR with every table made again, into OUT/N/PATH (the oracle's input, by hand)
+;;
+;; The classes of difference, a slot's (a local or a stack entry) or a frame's:
+;;   :dead         a local the producer's frame has unusable or does not state and the made one types: javac drops a variable at its
+;;                 scope's end, the instructions do not say where that is
+;;   :narrower     a subclass (or an implementation) of the type stated: javac states the declared type, the made frame the
+;;                 classes that reach the block
+;;   :null         null where the producer states a class: null is what reaches the block
+;;   :interface    Object where the producer states an interface: two classes met, or one with an interface (JVMS 4.10.1.2)
+;;   :unused       the producer's frame at an instruction no branch and no handler goes to
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.frames-check
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.repr.jvm.symbolic :as sym]
+            [arbace.repr.jvm.frames :as frames]
+            [arbace.jvm.run]
+            [arbace.string :as str])
+  (:import [java.io File]))
+
+(defn class-files [^String dir]
+  (sort (map #(.getPath ^File %) (filter #(and (.isFile ^File %) (str/ends-with? (.getName ^File %) ".class")) (file-seq (File. dir))))))
+
+(def platform (frames/platform-world))
+
+(def world-of
+  "The world of the class files under a class path's root: the root's, then the platform's."
+  (memoize (fn [root] (frames/world (frames/path-world [root]) platform))))
+
+(defn methods-of [form] (rest (some #(when (and (seq? %) (= 'methods (first %))) %) form)))
+(defn code-of [m] (some #(when (= 'Code (first %)) %) (drop 2 m)))
+(defn table-of [code] (some #(when (= 'StackMapTable (first %)) (vec (rest %))) (rest (nth code 4))))
+(defn without-table [code]
+  (let [[c m is hs [_ & as]] code] (list c m is hs (apply list 'attrs (remove #(= 'StackMapTable (first %)) as)))))
+
+(defn supertypes
+  "The names of n's supertypes the world's superclasses give, n first; nil when one is not known."
+  [w n]
+  (loop [n n out #{}] (if (nil? n) out (when-let [h (w n)] (recur (:super h) (conj out n))))))
+
+(defn slot
+  "The class of the difference of a made verification type a from the stated b: nil when equal, :other when in none."
+  [w a b]
+  (let [obj? #(and (vector? %) (= :object (first %)))
+        array? #(str/starts-with? % "[")
+        elem #(let [d (subs % 1)] (cond (str/starts-with? d "L") (subs d 1 (dec (count d))) (array? d) d :else nil))
+        interface? #(and (not (array? %)) (:interface? (w %)))]
+    (cond (= a b) nil
+          (= b :top) :dead
+          (and (= a :null) (obj? b)) :null
+          (and (obj? a) (obj? b))
+          (let [x (second a) y (second b)]
+            (cond (= y "java/lang/Object") :narrower
+                  (and (= x "java/lang/Object") (interface? y)) :interface
+                  (and (array? x) (array? y) (elem x) (elem y)) (slot w [:object (elem x)] [:object (elem y)])
+                  (array? x) (if (or (interface? y)) :narrower :other)
+                  (array? y) :other
+                  (interface? y) :narrower
+                  (contains? (or (supertypes w x) #{}) y) :narrower
+                  :else :other))
+          :else :other)))
+
+(defn compare-frames
+  "[class detail] of each difference between the made and the stated frames ([LABEL LOCALS STACK ..] rows)."
+  [w made stated]
+  (let [m (into {} (map (juxt first identity)) made) s (into {} (map (juxt first identity)) stated)]
+    (concat
+      (for [[l] stated :when (not (m l))] [:unused [l]])
+      (for [[l] made :when (not (s l))] [:other [l :no-stated-frame]])
+      (for [[l locals stack] made :let [[_ sl ss] (s l)] :when sl
+            d (if (not= (count stack) (count ss))
+                [[:other [l :stack stack ss]]]
+                (concat
+                  ;; the locals by their numbers (a long or a double two)
+                  (let [spread (fn [vts] (vec (mapcat #(if (#{:long :double} %) [% :top] [%]) vts)))
+                        a (spread locals) b (spread sl)]
+                    (for [i (range (max (count a) (count b)))
+                          :let [x (get a i :top) y (get b i :top) c (slot w x y)] :when c]
+                      [c [l i x y]]))
+                  (for [[x y] (map vector stack ss) :let [c (slot w x y)] :when c] [c [l :stack x y]])))]
+        d))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the runtime's verifier (arbace.lang.BytecodeVerifier, JVMS 4.10.1's type checking), the other inference's judge
+
+(defn- bytecode [mname & args] (arbace.lang.Reflector/invokeStaticMethod "arbace.lang.Bytecode" ^String mname (object-array args)))
+
+(defn verdict
+  "Class file b defined by a new loader over root (its peers', then the platform's classes) and linked: ok, or the error."
+  [^String root ^bytes b]
+  (try
+    (let [l (arbace.jvm.run.Loader. (ClassLoader/getSystemClassLoader) (arbace.jvm.run.Loader/roots root))]
+      (bytecode "link" (bytecode "ofClass" (bytecode "define" l nil b (int 0) (int (alength b)) nil)))
+      "ok")
+    (catch Throwable e (.getName (class e)))))
+
+(defn root-of [^String path ^String this]
+  (let [p (str "/" this ".class")] (if (str/ends-with? path p) (subs path 0 (- (count path) (count p))) (.getParent (File. path)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(defn strip
+  "The class with the StackMapTables of its methods taken out, and with them made again (a refused method keeps its own, say
+  told): [made-form {[name desc] frames}]."
+  [form w say]
+  (let [this (:this (second form)) tables (volatile! {})
+        again (fn [hdr code]
+                (try (let [c (frames/code-with-table (without-table code) this hdr w)]
+                       (vswap! tables assoc [(:name hdr) (:desc hdr)] (or (table-of c) []))
+                       c)
+                     (catch arbace.lang.ExceptionInfo e
+                       (when-not (:jvm.frames/refused (ex-data e)) (throw e))
+                       (say :refused (:jvm.frames/refused (ex-data e)) (.getMessage e))
+                       code)))
+        f (apply list (map (fn [x] (if (and (seq? x) (= 'methods (first x)))
+                                     (apply list 'methods
+                                            (doall (map (fn [[h hdr & as]] (list* h hdr (doall (map #(if (= 'Code (first %)) (again hdr %) %) as)))) (rest x))))
+                                     x))
+                           form))]
+    [f @tables]))
+
+(defn judge
+  "The counts of the class files of dir (version 51 and later): {:files :verified :methods :frames :equal-frames :equal-methods
+  CLASS n .. :refused-KIND n}; say told each refusal, each difference in no class and each class whose verdict changed."
+  [dir say]
+  (let [c (atom (sorted-map :files 0 :verified 0 :methods 0 :frames 0 :equal-frames 0 :equal-methods 0))
+        inc! (fn [k n] (swap! c update k (fnil + 0) n))]
+    (doseq [path (class-files dir)]
+      (let [bytes (jvm/slurp-bytes path)
+            form (sym/lift (full/decode bytes))
+            {:keys [this major]} (second form)
+            root (root-of path this)
+            w (world-of root)]
+        (when (>= (long major) 51)
+          (inc! :files 1)
+          (let [[f2 tables] (strip form w (fn [_ kind why] (inc! (keyword (str "refused-" (name kind))) 1) (say :refused path why)))]
+            (doseq [[_ hdr :as m] (methods-of form)
+                    :let [code (code-of m) stated (when code (table-of code)) made (tables [(:name hdr) (:desc hdr)])]
+                    :when (and made (or stated (seq made)))]
+              (let [ds (doall (compare-frames w made (or stated [])))
+                    differing (set (map (comp first second) ds))]
+                (inc! :methods 1) (inc! :frames (count made))
+                (inc! :equal-frames (count (remove #(differing (first %)) made)))
+                (when (empty? ds) (inc! :equal-methods 1))
+                (doseq [[k d] ds] (inc! k 1) (when (= k :other) (say :other path (str (:name hdr) (:desc hdr) " " (pr-str d)))))))
+            (let [a (verdict root (jvm/assemble f2))]
+              (if (= a "ok")
+                (inc! :verified 1)
+                (let [b (verdict root bytes)]
+                  (if (= a b) (inc! (keyword (str "as-stated-" a)) 1) (say :verdict path (str "the verifier's verdict " a ", with its own frames " b))))))))))
+    @c))
+
+(def controls
+  "Each a rule broken: [what vars]."
+  [["a join that keeps the first type" {#'frames/join (fn [_ a _] a)}]
+   ["a join that answers Object" {#'frames/join (fn [_ _ _] "Ljava/lang/Object;")}]
+   ["an uninitialized object taken for null" (let [f @#'frames/vt-of] {#'frames/vt-of (fn [k at] (if (and (vector? k) (= :U (first k))) :null (f k at)))})]
+   ["an uninitialized this taken for the class" (let [f @#'frames/vt-of] {#'frames/vt-of (fn [k at] (if (= k :UT) [:object "java/lang/Object"] (f k at)))})]])
+
+(defn -main [& [verb & args]]
+  (case verb
+    "make"
+    (let [[out & dirs] args]
+      (doseq [[i dir] (map-indexed vector dirs) path (class-files dir)]
+        (let [bytes (jvm/slurp-bytes path) form (sym/lift (full/decode bytes)) {:keys [this major]} (second form)
+              [f2] (when (>= (long major) 51) (strip form (world-of (root-of path this)) (fn [_ _ why] (println (str "refused " path ": " why)))))]
+          (jvm/spit-bytes (str out "/" i "/" (subs path (inc (count dir)))) (if f2 (jvm/assemble f2) bytes)))))
+    "check"
+    (let [record? (= "--record" (first args))
+          [results & corpora] (if record? (rest args) args)
+          corpora (map #(str/split % #"=" 2) corpora)
+          old (if (.isFile (File. ^String results)) (read-string (slurp results)) {})
+          bad (atom 0)
+          fail! (fn [& xs] (swap! bad inc) (println (str "FAIL frames " (apply str xs))))
+          rel (fn [dir path] (subs path (inc (count dir))))
+          rows (into (sorted-map)
+                 (for [[n dir] corpora]
+                   (let [c (judge dir (fn [k path why] (if (= k :refused) (println (str "  refused " n ": " (rel dir path) ": " why))
+                                                           (fail! n ": " (rel dir path) ": " why))))]
+                     (println (str "repr-jvm frames: " n ": " (pr-str c)))
+                     ;; the verifier's verdicts are the executable's (a class its runtime does not define yet): told, not recorded
+                     (let [c (into (sorted-map) (remove #(or (= :verified (key %)) (str/starts-with? (name (key %)) "as-stated-"))) c)]
+                       (if (= n "fixtures")
+                         (when-not (= (:frames c) (:equal-frames c)) (fail! n ": a frame differs from the one its author wrote"))
+                         (when-not (or record? (= c (get old (keyword n)))) (fail! n ": the record has " (pr-str (get old (keyword n))))))
+                       [(keyword n) c]))))
+          rows (dissoc rows :fixtures)]
+      (when record?
+        (spit results (str ";; the frames made again against the frames stated, by corpus (test/jvm/frames.ae; bin/repr-jvm frames --record)\n{"
+                           (str/join "\n " (map (fn [[k v]] (str (pr-str k) " " (pr-str v))) (merge (into (sorted-map) old) rows))) "}\n")))
+      (doseq [[what vars] controls :let [[_ dir] (first corpora)]]
+        (let [n (atom 0) one (atom nil)]
+          (with-redefs-fn vars #(judge dir (fn [k path why] (when-not (= k :refused) (swap! n inc) (compare-and-set! one nil (str (rel dir path) ": " why))))))
+          (if (pos? (long @n)) (println (str "repr-jvm frames: control, " what ": caught " @n " times (" @one ")"))
+              (fail! "the control, " what ", is not caught"))))
+      (println (if (zero? (long @bad)) "repr-jvm frames: ok" (str "repr-jvm frames: " @bad " FAILED")))
+      (System/exit (if (zero? (long @bad)) 0 1)))
+    (do (println "frames.ae check [--record] RESULTS NAME=DIR... | make OUT DIR...") (System/exit 2))))
+
+(apply -main *command-line-args*)

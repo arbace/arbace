@@ -1602,3 +1602,46 @@ The first reference rungs of c2r (doc/core/SPEC.md §15.7.2). The analysis cfact
 - **Owed at the final head:** the whole c2r-sample with the switch off and on, c2r-controls, the idiom's record with it on, and rust-front's judge after the pack's new functions (rust-tools-1222).
 
 Decisions RR1 to RR7 are built as recommended, not ruled: the length parameter stays; no reference in a program that starts threads; a member written through a Cell keeps its raw pointer.
+
+## 2026-12-23 05:41 UTC: C literals at file scope and threads, printed as Rust (static-literal-1223, c2r-threads-1223)
+
+- **A compound literal outside a function** (`static struct s *p = &(struct s){1};`, C23 6.5.2.5) is the module's own static in the printed Rust, one object an operation; its address moved by a constant (`(int[]){1, 2, 3} + 1`) is an address constant too. c2r refused such a unit's statics before.
+- **An object of thread storage was printed as one object for every thread,** in silence, by c2r always and by cgo for a block's `static thread_local`. Both refuse the function by name now. It stays a named limit in Rust: stable Rust has no thread storage without its standard library (`#[thread_local]` is E0658 at 1.99.1).
+- **Threads run on c2r's route:** a program that calls pthread_create ended 139, the fault of the judge's own stand-in layer, which lacked one renamed function.
+- **Found in rust-front:** a static's pointer into the middle of an allocation lost its offset and pointed at the start. The codegen keeps it now, and the evaluator of constants knows `wrapping_add` of a pointer. The Rust corpora's records may move for it at the final head.
+- **An array of an enumeration with an initializer stopped c2r,** since 2026-12-22 (e2e0c11327); cured with a fixture (found by cfacts' third step).
+- **Judged** by gcc 15.2 and rustc 1.99.1, debug and -O: every fixture's line equal. The idiom's record has three new programs, and c2r-asm-tls.c, whose thread-local object is refused now, recorded as not yet translated; the check had failed that change by name first.
+
+Decisions SL-D1 to D4 and C2R-T-B1 to B3 are built as recommended, not ruled.
+
+## 2026-12-23 05:43 UTC: class files' own bootstraps, dynamic constants and VarHandles on the core (crs23-a10b-1223)
+
+CRS23 A10's second part (doc/core/SPEC.md §49.8): what A10 had left refused by name is lowered and linked at its first execution, as the JVM does it.
+
+- **invokedynamic with a program's own bootstrap,** condy, `ldc` of a method type or a handle of any of the nine kinds, VarHandle's 31 access modes, pattern switches over enumeration constants, record methods from method handles. Each reference is resolved once a class; a linkage error is kept and thrown again.
+- **Every expected line is Java 26's,** run on this host with -Xverify:all: 30 programs. Three rounds with Java corrected what the text of the JVM specification had been read to say: a missing member's error has no cause; the wrong kind of an interface method is IncompatibleClassChangeError; a call site's second failure repeats class and message without the cause.
+- **Two non-author reads.** The last found five rules that no row showed and an error made again as another class; all have rows now, each failing under its mutant.
+- **A check that passed without judging:** jvm-eval's list of controls was written by hand and lacked 14 of the 40. It is compared with the source both ways now; four other core verbs have such lists (branch core-lists-1223).
+- **Checks at the tip:** jvm-eval 30 programs and 40 controls, the JVM crop's 36 fixtures with their known five, 102 calls into the frozen jar, the compile check of the namespace.
+- **Limits by name:** a bootstrap of the world's other than the known ones; the checks of a VarHandle's call type, which stage 0's own VarHandle does not make and a build of main will.
+
+Decisions CRS23-A10b-B1 to B4 are built as recommended, not ruled.
+
+## 2026-12-23 05:49 UTC: arm64's 16-byte atomics on the core (crs23-atomics16-1223)
+
+- `casp`, and `ldxp`/`stxp` of X pairs, have their meaning in 128-bit numbers and are lowered to the flat dialect as wide accesses under the scheduler's one-thread rule: one access, which no other thread passes within an instruction (doc/core/SPEC.md §47.8). The native executable refuses them by name.
+- **Judged on an arm64 processor:** 565 instruction records, 8,232 states, none different, 48 controls; 29 programs through the flat dialect, 138 of 593 records met there (16 more than before).
+- **Found on the way:** the meaning's own numbers took the lower 64 bits of a 128-bit value in five places. No record of the table reached four of them, so the review's mutant passed the whole check; seven rows at 128 bits now run with the controls, and a division by 0 there is refused by name.
+- Reviewed by a non-author: one medium finding (those rows), cured.
+
+Decision CRS23-A8c-B1 is built as recommended, not ruled.
+
+## 2026-12-23 05:49 UTC: the JVM crop's own leftovers: monitors, lambdas, nests, sealed classes, frames (jvm-left-1223)
+
+- **A frame's monitors** are kept as HotSpot's interpreter keeps them (JVMS 2.11.10): a method that returns or throws with one held, or releases one it does not hold, gets IllegalMonitorStateException and the monitors are released, so no thread waits for a frame that ended. In the class-file interpreter and in b2j alike.
+- **Lambdas of `super::m` and of private methods,** nest hosts and members, `Class.isSealed` with its permitted subclasses, and the error when a class extends a sealed one that does not name it.
+- **`bin/repr-jvm print --frames`** writes the StackMapTable of a class the text has none for. Java 26 links 176 of the 178 classes it wrote for the review; the other two are ill-typed on purpose.
+- **The review** (non-author) found that isSealed answered false without a word, by the loader even in a build, where the document said the opposite; a synchronized method that released its own monitor and then took another failed; and a frame that Java refuses. All cured. An executable whose runtime cannot record a sealed class now refuses it by name.
+- **Owed at a build,** named so in their rows: the fixtures monitor-held, lambda-special, nests, sealed and class-attributes; the records of stack traces may move, since a class file's frames name their source file now.
+
+Decisions JVL-1 to JVL-9 are built as recommended, not ruled.

@@ -7383,6 +7383,91 @@ Faults found beside other slices; each printed right or refused by name:
 - **What array a string literal initializes**: one rule, cfacts' `char-array?`, for ci, cgo and c2r. `long long` is none of its elements
   (c2r's own list had it): gcc and ci refuse `long long a[] = "ab"`, so no valid program tells the two apart, and there is no mutant.
 
+### 15.26 Compound literals of static storage, at every scope (static-literal-1223)
+
+Leftovers-1222 row 55 and the review of c2r-left-3's finding 1: c2r printed C23's `(static T){..}` in a function as a local of the
+function, set again at each call (rv3-cl.c: gcc 15 `-std=gnu23` answers `6 7 8`, c2r `6 6 6`). At this slice's base §15.25's bullet
+(118c6c10f7) already prints it as the module's static `c2r_literal_FUNCTION`; the probe's shape is now a row of its own. What was left:
+
+- **At file scope** every compound literal has static storage (C23 6.5.2.5p5): `static struct s *p = &(struct s){1, &v};`,
+  `int *ap = (int[]){1, 2, 3};`. c2r refused the whole unit's statics by name ("a compound literal outside a block"). A static's
+  initializer is now translated knowing its object (static-form's `:sname`), and static-lit makes each literal there the module's
+  `static mut c2r_literal_OBJECT` (own-name, KIND `literal`), set by its constant initializer, the object's initializer naming its
+  address: `static mut p: *mut s = &raw mut c2r_literal_p;`. One object an operation (its value's name caches the place); a nested
+  literal is made first and named after (`&(struct s *){&(struct s){5, 0}}`: `c2r_literal_pp`, then `c2r_literal_pp__2x` holding its
+  address). Two literals of one value are two objects. cgo needs nothing: a file-scope literal is ci's object (`OBJECT.clit.N` in
+  ci's statics), which cf2g's functions read in crt's memory, plain.
+- **In a function**, nested, an array's, the same address at every call, two beside a block static: c2r's `c2r_literal_FUNCTION`
+  statics answer gcc's (c-static-literal-nest.c); cgo leaves each function that uses one as an object machine, by name ("a compound
+  literal of static storage"), so cf2g's function reads ci's static.
+- **Of thread storage** (`(static thread_local int){10}`, a second thread counting from 10 again): c2r refuses the function by name
+  ("a compound literal of thread storage: not yet"), cgo leaves it machine by name, as before; the row pins both.
+
+Fixtures (both samples): c-static-literal-file.c, c-static-literal-nest.c, c-static-literal-thread.c (`c2r-expect:` pins c2r's
+refusal). Controls: c2r's `literal-shared` (one static for file-scope literals of one type and initializer: `one == two`) and
+`literal-zero` (the file-scope literal's static zero, its initializer dropped), both by the run of c-static-literal-file.c; cgo's
+`thread-literal-auto` (a literal of thread storage made an object of the frame, where the frame has room, new at each call), by the run of
+c-static-literal-thread.c. `static-literal-auto` (both raisers) is refused by c-static-literal-nest.c's run too.
+
+Decisions, built as recommended, not ruled:
+
+| | decision | instead of | why |
+|---|---|---|---|
+| SL-D1 | a file-scope literal is named `c2r_literal_OBJECT`, the object whose initializer holds it, KIND `literal` as a function's | a KIND of its own (`fliteral`), or a counter | a function and a file-scope object of one unit never share a name, so the part is one-to-one; own-name's `2x` tells a second literal of one object, and SPEC §15.24's argument holds unchanged |
+| SL-D2 | c2r refuses a literal of thread storage by name (since §15.27's C2R-T-B3, the named limit of every object of thread storage) | a Rust `#[thread_local]` static (unstable) or `thread_local!` (a closure at every access) | at static-literal-1223 no thread ran on c2r's route (a probe calling `pthread_create`: the Rust run's status 139 against ci's 0), and c2r printed a `_Thread_local` object as a plain `static mut`; §15.27 cured the route (C2R-T-B2) and refuses every object of thread storage by name (C2R-T-B1), stable Rust having none in no_std (C2R-T-B3) |
+| SL-D3 | cgo keeps a function with a block-scope static or thread literal machine | a Go package-level variable a literal, set once | the object is ci's (cf2g's function reads it), one rule with block statics' machine refusal before cgo's statics are its own; a file-scope literal is already plain |
+| SL-D4 | a constant address moved by a constant (`(int[]){10, 20, 30} + 1`, `a3 + 1`) is an address constant: `wrapping_add` of the static's address, in the static's initializer | the refusal "not constant" (the review of static-literal's LOW) | C23 6.6p9 counts it as one, gcc and ci accept it; `wrapping_add` of a raw pointer is a const fn, and C's pointer arithmetic beyond the object is undefined anyway. rust-front needed two cures: its CTFE runs a thin pointer's `wrapping_add` and `wrapping_sub` (build-run, arith_offset's rule), and its codegen keeps a static's pointer's offset into its allocation (`getelementptr inbounds (i8, ptr @a, i64 OFF)`, as const_alloc_to_llvm; it dropped it before, the pointer its allocation's start). Row c-static-literal-file.c (`21 30 10 2 3 1`); controls `caddr-offset` (c2r: the count dropped) and `rf-ptr-offset` (codegen: the offset dropped), both by the run |
+
+### 15.27 Threads and thread storage on c2r's route (c2r-threads-1223)
+
+**1. Every object of thread storage refused by name (C2R-T-B1).** An object of thread storage (`_Thread_local`, `thread_local`,
+GNU's `__thread`; C23 6.2.4p4) is one object a thread, set by its initializer when its thread starts. c2r printed each as a plain
+`static mut`, one object for every thread, in silence: ci's one thread could not tell, two threads would read each other's writes
+(static-literal-1223's finding). c2r now refuses by name every function that names one (`tls!`): at file scope, internal or
+external (place.ref), a member's address taken, an extern declared before its definition, a block's `static thread_local`
+(place.local), and the object's own static item (static-form: a unit's external object, or one the shim's asm names: "(statics)");
+a compound literal's was already ("a compound literal of thread storage: not yet"). The words: "the object of thread storage N:
+not yet". c2r-asm-tls.c, which ran its `__thread` object as a plain static, is refused so now (its pins). cgo had the same silent
+case for a block's `static thread_local`: a Go package variable, one for every thread; declare-local leaves the function machine
+by name ("a thread-local object"), as a file-scope one already was, so cf2g's function reads ci's object a thread.
+
+Fixtures: c2r-tls-refusals.c (every way, `c2r-expect:` pins; cgo's run equal), c-tls-block.c (two threads, joined before printing;
+gcc and ci `1112 1112 13`; both samples). Controls: c2r's `tls-plain` (the refusal removed: every function printed plain, by the
+pins; its run is ci's, one thread telling no difference), cgo's `tls-block` (the run of c-tls-block.c differs).
+
+**2. A thread on c2r's route (C2R-T-B2).** A Rust program calling `pthread_create` ended 139 where ci answers ("cirun: fault:
+undefined function", the name cx$pthread_create). The layer was neither the printed Rust, rust-front nor c2r_rt: the lowering of the Rust's
+LLVM forms renames `pthread_create` to its layer's `cx$pthread_create` (arbace.cpp.lower's runtime-renames, a C++ thread's
+uncaught exception), and the stand-in layer c2r's judge writes (bin/lib/core/c2r's c2r_judge, `driver.c`, after
+arbace/rust/rt/native.c.ae) defined the exit-time handlers' renames and not that one. It defines it now, musl's `pthread_create`
+called as native.c.ae's does. Fixture c2r-threads.c (two threads adding under a mutex, each telling it runs on a thread of its
+own, both joined before the line is printed: `25150 200 400 1 1`), both samples; control `driver-thread` (the routine run on the
+calling thread: the run differs). Two threads through one structure in c2r are held for the user, not widened here.
+
+**3. Thread storage itself: the named limit (C2R-T-B3).** An object of thread storage stays refused by name (step 1's words, "the
+object of thread storage N: not yet"; a compound literal's "a compound literal of thread storage: not yet"). The ways weighed, a row
+each (two threads see their own copy; the address differs between threads and stays in one; the initializer a thread's; an
+address taken in one thread and passed to another):
+- (a) `#[thread_local]` on a `static mut`: rustc 1.99.1 refuses it, E0658 ("the `thread_local` attribute is an experimental
+  feature"), on a `static mut` of a no_std crate and on a static of an `unsafe extern "C"` block alike (main's host). No stable form.
+- (b) a per-thread block behind c2r_rt: one pthread key made once (pthread_once), a thread's block of every such object made at
+  its first access (malloc's, copied from a template of the initializers, freed by the key's destructor at the thread's exit),
+  each access `(*c2r_tls_get()).st`. Its address, initializer and lifetime would be C's, but every access is a call of
+  pthread_getspecific, and the text reads a run time's mechanism where C reads an object. Drafted, not built (the main session,
+  2026-12-23: not worth it).
+- (c) the object left to C, an accessor the Rust calls: the program is no longer the Rust alone, and every access a call too.
+- (d) **the refusal as the named limit**: built. cgo's is the same (machine by name, ci's object a thread).
+
+The decisions, built as recommended, not ruled:
+
+| | decision | instead of | why |
+|---|---|---|---|
+| C2R-T-B1 | every object of thread storage refused by name in c2r, and a block static of thread storage machine in cgo | printing it a plain static (one object for every thread) | a silent wrong answer once a second thread runs |
+| C2R-T-B2 | the judge's layer defines `cx$pthread_create`, musl's called | refusing a program that makes a thread | the 139 was the harness's, not the Rust's; rustc's route never renames |
+| C2R-T-B3 | thread storage stays the named limit (d) | (b) a pthread key behind each access, (c) a C accessor | stable Rust has no thread storage in no_std (`#[thread_local]` E0658); (b) and (c) print a run time's call where C reads an object |
+
+static-literal's SL-D2 follows C2R-T-B3: a compound literal of thread storage stays refused by name.
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
@@ -29739,7 +29824,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   the block does not know counts. A register's part that is written is a known number too (amd64's `movl $60, %eax`), or every amd64 program would be such a one. There the state has up to 1,024 ranges, two functions of the program's own (`mach$touches`, `mach$guards`) ask and change them, by whole pages, and
   each store asks first, by all its bytes; what is given back, unmapped, mapped anew or below which the heap's end is put (`brk`) is written again, and a protection of no bytes keeps nothing. In every other program there is nothing.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
-- **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
+- **Atomic accesses** are flat's, 8 bytes at most; 16 bytes of an exclusive pair or a casp are the wide nodes after `(fence "libatomic")` (§47.8,
+  CRS23-A8c-B1), and another of 16 is refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
 - **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. A row's own use of a
   conversion's exceptions (in range or not, exact or not) is worked out by comparisons. **`fma`** is a function of the
@@ -29838,7 +29924,8 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
 Each is refused by name, or traps by name, until it is built:
 
 - **Several threads** (`mach.reserve`, B13): a call that makes one traps in the judge, and the state, the reservation and the ranges without writing are one thread's.
-- **16-byte atomics** (`wide-atomic`): of the three tables arm64's alone has them (`ldxp` and `stxp` of two X registers, `casp`); ci's atomic operations are of 8 bytes at most.
+- **16-byte atomics** (`wide-atomic`) other than arm64's exclusive pairs of X and casp, which are the wide nodes since A8c (§47.8): an rmw, an atomic
+  load or store of 16 bytes (no row has one), and a compare and swap of 16 bytes whose old value no let takes.
 - An object that is not linked (`reloc`).
 - **Memory's other permissions.** Kept is what a program's `mprotect` takes away of writing (§44.6). Not kept, and not named: a page that may not be read
   either (`mprotect` or `mmap` with no permission) is read, one that `mmap` gives without writing is written, and `mprotect` of what is not mapped succeeds. rv64i ends each with
@@ -30257,7 +30344,8 @@ host, 2.1 GiB).
 `test/core/kernel/mach-flat-arm64.edn`, the twin of §46.6. **The processor is one of its judges**: on another host the verb refuses by
 name (as `asm-arm64-meaning` does), and on this one the processor runs the same executables, held to the same record.
 
-- **`mach-arm64-state.s`**: eleven functions, each called with every register seeded (the vector registers from the area); the 31 general
+- **`mach-arm64-state.s`**: twelve functions (`wide` since A8c, §47.8), each called with every register seeded
+  (the vector registers from the area); the 31 general
   registers, SP, the 32 vector registers and 32 words of memory each leaves are held to the processor's (`mach-arm64-state.txt`, 1,024
   bytes a function), a difference named by function and register. The driver itself sets SP to its own stack, loads Q0..Q31 by `ldur`,
   stores them by `stp` of pairs, and writes and leaves by `svc`.
@@ -30454,6 +30542,116 @@ pinned, 0 differ.
 | CRS23-A8-B19 | the refusals of §47.7 in `exclusive-exact`, a check before each of `run`'s statements, outside A9's hunks; a write inside a `when` or `while` taken as touching | a size beside the address in `reserved` | A9's text kept the same, so its merge is clean; an address a nested write reaches is not known before it runs |
 | CRS23-A8-B20 | the block is 2 KB, aligned: the largest exclusives reservation granule the Arm ARM allows (CTR_EL0.ERG) | this processor's granule, or the marked bytes alone | a processor's granule is its own (this one clears for a write 8 bytes off, a64i only for the marked bytes); the largest is exact on every processor, and a write outside it stays usable (main, 2026-12-23) |
 | CRS23-A8-B21 | each kind's outcome and every pair's draws pinned in the judge, apart from the processor | the processor's comparison alone | a kind whose `run` and processor agree by construction (the store alone made a pair) passes any comparison; the pins catch it |
+
+### 47.8 The 16-byte atomics (CRS23 A8c)
+
+Until A8c the flat lowering refused an atomic or exclusive access of 128 bits by name (`wide-atomic`, flat.ae's `node` and `statement`):
+ldxp and ldaxp of two X registers, stxp and stlxp of two, and casp, which had no row at either size. The meaning (§47.7) judged the exclusive pairs
+already; what was open is how the code that runs them, the node program and the Go and the native code made from it, makes 16 bytes one
+access.
+
+**What the routes run today, at every size.** The flat dialect's Go routes (ci's evaluator, the core's evaluator `tools/flatrun`, cf2g
+and flatc's Go) run one thread at a time: crt's scheduler (sched.go, CS11 (a)) passes one baton between the program's threads, where a
+thread waits and at ci's preemption points, which are calls. So ci's `ald`, `ast`, `armw` and `acas` are plain accesses (`ci.AtomicLoad`
+and its neighbours, aot.ae), and atomic because nothing else runs between two calls; the order is kept by nothing because nothing can
+see it. A machine instruction's statements hold no call, so each instruction's accesses, whatever their size, are one access to every
+other thread. Only the native executable (§31) runs threads in parallel; it has the processor's instructions for 1 to 8 bytes and refuses
+by name an access of another size, which reaches it as a plain access after `(fence "libatomic")` (CS-atomics-2 (a)). And the asm crop
+on the flat dialect runs one thread (B13, B15): a program that starts another is refused.
+
+**The options**, each with what it costs:
+
+- **(a) A lock per address**: striped locks by the 16-byte block an access touches, every 16-byte atomic through its stripe, and the
+  plain 128-bit accesses that LSE2 makes single-copy atomic (ldp, stp and ldr/str of a q register at an aligned address) through it
+  too. Costs: an 8-byte atomic on the same bytes that does not take the lock breaks the 16-byte one (an 8-byte `stlr` or `ldadd` lands
+  between a lock-based casp's compare and its store: a lost update, a torn pair that the processor forbids). Excluding it means every
+  atomic access of any size takes the stripe of its block, so the 8-byte ones lose their lock-freedom, and still leaves the plain
+  stores: in machine code nothing marks a plain `str` as touching shared memory, and on arm64 a plain store and a casp on the same
+  bytes are each single-copy atomic, so a lock that the store does not take gives an outcome no processor gives. The only lock that
+  excludes every access is one around every access, which is the baton. Every aligned q load of memcpy would take a lock as well. Go's
+  sync/atomic has no type of 128 bits, so this is also the only way the Go routes could make 16 bytes atomic under parallel threads.
+- **(b) The processor's own instruction, through the native route only**: ldxp/stxp loops or casp on arm64, `lock cmpxchg16b` on amd64,
+  refused by name elsewhere. Costs: the Go routes refuse every program that has one, so the eval and AOT levels lose what they run today
+  (the meaning and the evaluator agree, and the judge holds them to this processor); Go has no 128-bit atomic and the Go-forms route
+  prints no assembly, so the Go code cannot reach the instruction. On amd64 a 16-byte atomic load is `cmpxchg16b`, which writes, so a
+  load from a read-only page faults (why gcc 7 moved 16-byte atomics to libatomic); on arm64 without LSE2 the same holds for the
+  ldxp/stxp load. Mixing with 8-byte atomics is the processor's own and exact.
+- **(c) Both**: (b) where the route has the instruction, (a) elsewhere. Costs: two implementations to judge; (a)'s mixing problem
+  wherever (a) is used; a program's atomicity depends on its route.
+- **(d) The baton, as at every other size** (the routes as built): the lowering writes each 16-byte atomic as the wide nodes it already
+  has (`wld`, `wst`, `wcmp`), after `(fence "libatomic")`, the reservation kept in the state as for 8 bytes; the Go routes run them
+  as one access because no other thread runs within an instruction, and the native executable refuses them by name (CS-atomics-2 (a)),
+  as it refuses C's 16-byte objects. Costs: nothing runs in parallel, which is the routes' design already (CS11 (a)); the day a Go route
+  runs threads in parallel, every atomic changes, the 8-byte ones too, and (c) is the choice then; the native executable has no 16-byte
+  atomic until it takes (b)'s instructions. Mixing with 8-byte atomics on the same bytes is exact (every instruction is one access, as
+  sequentially consistent as the baton makes it, which is stronger than arm64 asks), and Go's missing 128-bit atomic does not matter.
+
+**What the judge can witness**, under any option: one thread. The processor and a64i give each instruction's result: the status of
+stxp, the memory both halves leave and which register holds which (the lower address in the first register), the old pair casp
+returns in Rs and Rs+1 whether or not it stores, the alignment fault (an exclusive pair or a casp at an address that is no multiple of
+its total size, SIGBUS, `(atomic u128 b)`), and the pairs' reservation rules of §47.7. Contention, two threads racing on the bytes, is
+witnessed by neither the judge nor the asm crop's flat programs (B13, B15); it is what would tell (a) from (b), and it is what (d) has
+no part in.
+
+**casp's rows** (CASPW, CASPAW, CASPLW, CASPALW; CASPX, CASPAX, CASPLX, CASPALX). The decoder gives Rs and Rt as numbers (the
+classes `XSeqPairsClass` and `WSeqPairsClass` list no registers), so the table's `xpair`, `wpair`, `set-xpair` and `set-wpair` name the
+pair by a `case` of the even number: Rs at the lower address and the lower half, Rs+1 the upper, X30's pair with XZR as its upper
+half. An odd number (UNDEFINED) is none of the case's arms, refused. Each compares its pair with memory at the total size, 8 or 16
+bytes (`(atomic u64 b)`, `(atomic u128 b)`), stores Rt:Rt+1 when equal, and puts the old pair into Rs and Rs+1 either way.
+
+- **The judge** draws the pair's even number (not X28's, the slot's; with a directed choice not X30's, whose upper half is XZR) and
+  puts the compared pair into memory a third of the time, and its lower half alone a third, so that a comparison of one half differs.
+- **Found by the rows:** meaning's `cas` compared 128 bits by `norm`, which keeps the lower 64. At 1 4 1, before the fix, 6 states of
+  CASPX, CASPAX, CASPLX and CASPALX differed from the processor and a64i alike: the pair in memory equal, `run` did not store. Compared at
+  the type's width, 0 of 80 states differ (CASP's eight records, CASX, CASALW and CASB).
+- **`norm` at 128 bits, wherever `run` took it** (the coordinator's question after the finding): `norm` gave a 64-bit number at every
+  width, so at 128 it kept the lower half. `norm` now keeps 128 bits whole, not negative, as a u128 cell holds them (and `exact` gives an
+  i128 its sign), which cures each place `run` took it at 128: `cas`'s compared value (the rows above; the fix's first form, a test
+  beside `cas`, is gone), a store into `:mem`'s whole words and an atomic `max` or `min` (`extreme`).
+  An `rmw` of 128 bits folded by `fold`, which has no 128 bits, and stored nothing (an exception); it is `wide-fold`'s now.
+  No row reaches the last three (the judges' states are `:bytes`; arm64's LSE128 has no row, this processor no FEAT_LSE128), so they
+  fail first by a probe of `run` alone, on `:mem` with 2^64 + 2 at 16: before, a u128 store of (join 1 2) left 2, an `rmw add` of 1 threw,
+  `xchg` of (join 3 4) left 4, `max` with 1 left 2, a `cas` equal stored the lower half of (join 5 6); now 2^64 + 2, 2^64 + 3,
+  3·2^64 + 4, 2^64 + 2 and 5·2^64 + 6. The expressions of 128 bits were right already: `wide-fold` keeps 128 bits, and refuses by name
+  what it has not (a comparison, a conversion), so no row of 128 bits was silently wrong but `cas`.
+  The corners `:zero` and `:least` take `norm` too, but neither is placed at 128 bits: `:zero` is clz's and ctz's, which `wide-fold`
+  refuses, and `:least` is neg's at 64 bits or fewer. `:least`'s reference value was `(bit-shift-left 1 (dec w))`, whose shift a long
+  masks to 63, so at 128 it would have been 2^128 - 2^63 and not 2^127 (the review of 5c5f0c2c50); it is a BigInteger's shift now,
+  the same number at every width up to 64.
+- **`wide-run`, the meaning verb's check of `run` at 128 bits** (arm64-judge, with the controls; the review's MEDIUM: the cures beyond
+  `cas` had no check in the tree): the probe's five values on `:mem` with 2^64 + 2 at 16 (a u128 store, an rmw add, xchg and max, an
+  equal cas), an rmw max of i128 with 1 over 2^127 (negative, so 1), and a u128 div by 0, each a control line. The reader's mutant mm13
+  (`store` taking the lower 64 at 128, and `exact`'s i128 sign deleted) fails all seven. `exact`'s deletion alone fails the i128 row.
+  **A u128 div or rem by 0** threw BigInteger's "divide by zero" (the reader's note, older than A8c); `wide-fold` refuses it by name now,
+  "run: no div of 128 bits by 0", as `fold` has no meaning for it at 64 bits.
+- **Controls**: `casp-halves` (the old pair into Rs and Rs+1 swapped; CASPX and CASPALW: 141 of 144 states differ) and `casp-low` (the
+  pair compared by its lower half alone; CASPALX and CASPW: 43 of 144, in memory).
+
+**On the flat dialect** (B1 (d)), `node` and `statement` in arbace.kernel.asm.flat:
+
+- **reserve-load of 128 bits** (ldxp, ldaxp of X): the reservation's address and size into the state as at 8 bytes, then `(fence
+  "libatomic")` and `wld` of the 16 bytes, a `wseq`. **reserve-store of 128 bits** (stxp, stlxp of X): the reservation compared as at 8
+  bytes; when held, the fence and `wst` of the pair, status 0; either way the reservation ends.
+- **casp of X** (`wide-cas`, the let that takes the compare and swap's old value): the fence, the 16 bytes read into the let's place,
+  then `wst` of Rt:Rt+1 when `wcmp` finds them equal to Rs:Rs+1; a store the program may not make traps before it, as every atomic store.
+  casp of W is 8 bytes, flat's `acas` already. An rmw, atomic load or atomic store of 16 bytes, which no row has, is refused by name
+  (`wide-atomic`), and so is a 16-byte compare and swap whose old value no let takes.
+- **`mach-arm64-state.s`'s `wide`**: ldxp and stxp of a pair (done, status 0), ldaxp of what was stored and stlxp of it swapped back
+  (0), a stxp with no reservation (1), casp of X equal (stored), caspal of X whose lower half alone is equal (kept), caspa of W equal and
+  caspl of W whose lower word alone is (kept). The processor's record was taken again (`run record state`): the eleven functions'
+  words differ from the old record only by addresses, 0x80 later in data and 0x70 in the text after `wide`.
+- **Failing first**: at 064ffde1de's lowering the state program is refused, "wide-atomic: (reserve-load u128 relaxed X9): no atomic
+  operation of 128 bits below this" (0 of the table's 593 records met, the state alone); with A8c, the processor and the evaluator both
+  hold to the record (122 met, the state alone).
+- **Controls** (mach-flat-arm64.edn, each caught at the cell it names): `:wide-halves` (ldxp's halves swapped: wide x10),
+  `:wide-store-low` (stxp's lower 8 bytes alone: wide x14), `:wide-cas-low` (casp compared by its lower half: wide memory 10) and
+  `:wide-cas-old` (casp's old pair read after its store: wide x20).
+
+Built as recommended, not ruled: (d) over (c), the coordinator's choice of 2026-12-23.
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8c-B1 | (d): 16-byte atomics as the wide nodes after `(fence "libatomic")`, one access under the baton on the Go routes, refused by name in the native executable | (a) striped locks, (b) the native instruction only, (c) both | the routes run one thread at a time at every size, so (d) is exact where they run and needs no lock; (a) cannot exclude a plain or 8-byte access in machine code; (b) drops the Go routes, which cannot reach the instruction; (c) is the choice when a Go route runs threads in parallel |
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
@@ -30662,10 +30860,13 @@ What the lowering takes from the unit is its operations alone: the locals are th
 
 A method whose lowering meets what it has none for is refused by name: its region throws `UnsupportedOperationException` ("core.jvm-eval
 refused FAMILY: WHY"), and the count line (`core.jvm-eval counts (lowered/refused): FAMILY L/R, ...`) counts it under its family. The
-families refused: `condy BOOTSTRAP` (a dynamic constant of none of ConstantBootstraps' nullConstant, primitiveClass, enumConstant and
-getStaticFinal: `invoke`, a class file's own), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of none of B6's),
+families refused: `condy BOOTSTRAP` (a dynamic constant of a bootstrap of the world's none of ConstantBootstraps' nullConstant,
+primitiveClass, enumConstant, getStaticFinal and invoke; `invoke` and one of the program's own are resolved at run time since A10b,
+§49.8), `jvm.call-site BOOTSTRAP` (a bootstrap of the world's
+none of B6's; one of the program's own is linked at run time since A10b, §49.8),
 `kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a call
-site's shape B6 does not take: a lambda's implementation of another kind, a record's getter not a field's, another typeSwitch label).
+site's shape B6 does not take; since A10b, §49.8, only: a record's getter of kind 2, 3, 4 or 8, a method's not of type ()T or
+(R)T, or one whose receiver is not the record class (kind 9, a superclass's kind 5, another class's kind 7); a typeSwitch label of a dynamic constant other than javac's enum constant's; an enumSwitch label of an int).
 
 What the lowering adds of the JVM's linking and its checks, each a meaning the operations of a call do not say themselves:
 
@@ -30709,7 +30910,7 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
   `invokeWithArguments` of the arguments in their boxes, the result cast to the call site's return type; `invoke`'s handle first
   `asType`'d to the call site's type (`MethodType.fromMethodDescriptorString` with the class's loader), as the JVM's invoke;
   `invokeExact` first requires the handle's type to be the call site's, else WrongMethodTypeException (`handle's method type T
-  but found T'`). VarHandle's signature-polymorphic methods are refused by name (`var-handle`);
+  but found T'`). VarHandle's signature-polymorphic methods are lowered since A10b (§49.8);
 - **Class.forName initializes** (JLS 12.4.1; A10's review, H4): jrt's Class.forName runs a class's `ClassInfo.Init`, which the
   host set only through a static field (`addStatic`), so a program's class with a static block and no static field was never
   initialized by it (`Class.forName("P34$Lb")` printed nothing). The class maker sets it for every class (`Compiler$CFGo.setInit`:
@@ -30763,7 +30964,10 @@ the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvo
 box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-private`: JVMS 5.4.5's selection, pk.ae's comment; `linkage`: classes compiled apart, md.ae's comment; `forname`: Class.forName's initialization, fn.ae's comment; `lambda-cast`: a raw call of a lambda,
 lam.ae's comment; `method-handles`: MethodHandle's invoke and invokeExact, mh.ae's comment; `inner-classes`: InnerClasses carried, inner.ae's
 comment; `review`: the review's own programs as rows, its survivors' and M7's and M8's, rev.ae's comment; `reflection`: the
-attributes reflection reads, refl.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+attributes reflection reads, refl.ae's comment; A10b's (§49.8): `own-bootstraps`, call sites of the program's own bootstraps, bs.ae's
+comment; `dynamic-constants`, dynamic constants of the program's own bootstraps and of ConstantBootstraps.invoke, cd.ae's comment;
+`method-constants`, ldc of method types and method handles, lc.ae's comment; `var-handles`, VarHandle's access modes, vh.ae's comment; `call-site-shapes`, invokedynamic's other shapes, sh.ae's comment; `javac-enum-switch`, javac's enum constant labels, en.ae's
+comment; `linkage-edges`, the A10b review's edges, le.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -30800,6 +31004,20 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-held` | the monitors a frame holds kept when it ends with its count wrong (M7) | review | `IllegalMonitorStateException,true,` |
 | `jvm-mutf8` | a ConstantValue string kept as the unit's `(mutf8 HEX)` (M8) | review | `ClassCastException` |
 | `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
+| `jvm-indy-once` | a call site of the program's own bootstrap linked at every execution (§49.8) | own-bootstraps | `x!y!z!3,` |
+| `jvm-indy-target` | a call site's target read at its linkage only (§49.8) | own-bootstraps | `,firstfirst,` |
+| `jvm-condy-once` | a dynamic constant resolved at every load (§49.8) | dynamic-constants | `hello/java.lang.String2,` |
+| `jvm-condy-widen` | a dynamic constant's value not converted to its primitive type (§49.8) | dynamic-constants | `,java.lang.ClassCastException,` |
+| `jvm-ldc-once` | a method handle resolved at every load (§49.8) | method-constants | `,false,` |
+| `jvm-ldc-kind` | a getter's handle (kind 1) found as a setter's (§49.8) | method-constants | `,(Lc,int)void\|()int\|` |
+| `jvm-vh-mode` | VarHandle's getAndAdd lowered as getAndSet (§49.8) | var-handles | `5\|3\|false\|` |
+| `jvm-vh-order` | compareAndSet's last two arguments swapped (§49.8) | var-handles | `5\|8\|false\|` |
+| `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
+| `jvm-lambda-field` | a lambda of a field's handle refused by name, as before A10b (§49.8) | call-site-shapes | `,java.lang.UnsupportedOperationException,` |
+| `jvm-record-getter` | a record's method getter read as the field of its name (§49.8) | call-site-shapes | `Pt[x=1, y=a]\|` |
+| `jvm-enum-label` | an enum constant label matched by its class alone (§49.8) | call-site-shapes | `,0\|0\|4\|2\|3,` |
+| `jvm-enum-values` | an enum constant label matched in a class without values() (§49.8) | call-site-shapes | `,0\|4\|1\|2\|3,` |
+| `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,(CharSequence)int,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -30819,8 +31037,8 @@ A10's review's LOWs, as answered: L1 stays and is stated (§49.2); L2 (a second 
 class maker's clear message) are the runtime's and the class maker's, shared with the Java crop, not this lowering's; L3 (an
 absent method of a class of the JDK gives AbstractMethodError, not NoSuchMethodError) stays: the world's member is resolved at the
 call by the host's reflection, and a NoSuchMethodError at the lowering would need the world's whole member table, which jrt's
-stand-ins do not give faithfully; L5 (a typeSwitch label that is an enum constant, an EnumDesc) stays refused by name, a condy of
-ConstantBootstraps.invoke as `condy-invoke` (main, 2026-12-23: stays refused); L6 is cured (§49.2, a string with a surrogate
+stand-ins do not give faithfully; L5 (a typeSwitch label that is an enum constant, an EnumDesc) stayed refused by name, a condy of
+ConstantBootstraps.invoke as `condy-invoke` (main, 2026-12-23: stays refused), and is lowered by A10b's brief since (§49.8); L6 is cured (§49.2, a string with a surrogate
 alone).
 
 ### 49.4 The judges on stage 0
@@ -30914,13 +31132,17 @@ the load by the same error, and what expected.edn leaves `:unspecified` is not j
 test/core/kernel/jvm_eval/b2j-known.edn with its class (`:refused` by name, `:kept` by §43, `:owed`) and its reason; a listed one that passes
 is stale. 2026-12-23 (at the merge of A4's landing): 24 pass, 1 unspecified (monitor-held), 11 known: 5 refused (condy invoke twice, a
 class file's own bootstrap three times), 3 kept (the handlers' rows against their nesting, A4's review H2, twice; jsr-51's main, no
-frame at a branch's target), 2 owed (a caller-sensitive lookup, type annotations), 1 of the
+frame at a branch's target), 2 owed (a caller-sensitive lookup, type annotations; since A10b the lookup fixture passes, §49.8), 1 of the
 host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTable's line, but stage 0 predates 3fc09232b8, whose
-`Rt.describe` puts the interpreted frames in a stack trace). The known list's three silent entries (line numbers, the lookup, type
+`Rt.describe` puts the interpreted frames in a stack trace). 2026-12-23 at A10b's end (§49.8): 30 pass, 1 unspecified, 5 known (3
+kept, 1 owed, type annotations, 1 of the host): the 5 refused and the lookup pass. The known list's three silent entries (line numbers, the lookup, type
 annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
 every annotation.
 
-The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
+The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
+defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
+name, and the driver's control `jvm-eval-list` (the same lines judged with the list's first control left out) must fail by that
+name. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
 failed at its pin's check on every run until the review: test/jvm/bytecode-classes.sha256 names bare files, now checked from the
 classes' directory as bin/repr-jvm's bytecode-check does); `core-jvm-eval-b2j` the fixtures (`--b2j-fixtures`) and
 `core-jvm-eval-jar-calls` the frozen jar's calls (`--jar-calls`, the jar by its pin), which no step ran, though four of the review's
@@ -30928,3 +31150,164 @@ killed mutants die only there; all three `:full`.
 
 An uninitialized object of the world stored in a local before its `<init>` (B4): the local is set when the `<init>` makes the object,
 every local holding that value; one still uninitialized past its block is refused by name (`uninit`).
+
+### 49.8 The refused families, lowered (CRS23 A10b)
+
+A10's follow-up (the brief of 2026-12-23): §49.2's refused families, each lowered or left refused with its reason, in the order of
+what the corpora's count line frees most. The count over A10's light programs, b2j's 36 fixtures and test/bytecode's four (each class
+lowered, nothing evaluated; 2026-12-23 03:31 UTC at 84344c22b0): the frozen jar refuses nothing (§49.6), the programs nothing, the
+fixtures 7 methods of `jvm.call-site BOOTSTRAP` (indy-own 2, indy-fail 4, indy-unknown 1, every one a bootstrap of the class
+file's own) and 5 of `condy ConstantBootstraps.invoke` (condy-invoke 4, condy-unknown 1), and behind indy-own's call sites a dynamic
+constant of its own bootstrap; `ldc-method-type`, `ldc-handle`, `var-handle` and `indy` none.
+
+**The linkage at run time** (JVMS 5.4.3, 5.4.3.5, 5.4.3.6, 6.5 invokedynamic; jdk26u's java/lang/invoke/BootstrapMethodInvoker.java,
+CallSite.java's makeSite and MethodHandleNatives.java's mapLookupExceptionToError). What the JVM resolves at an instruction's first
+execution is resolved there, by `arbace.kernel.jvmeval`'s `jvm-indy` (a call site) and `jvm-const` (a loadable constant), which the
+lowered code calls (`RT.var` of the namespace's function, `IFn.invoke`) with the class, the reference's key and its data (an edn
+string: the call site's bootstrap number, name and descriptor, the bootstrap rows it reaches). Each reference is resolved once per
+class (a table of [CLASS KEY]): the first resolution to finish gives its value to every later one, and a LinkageError it threw is
+thrown again at every later attempt, the bootstrap not called again (JVMS 5.4.3); another throwable is not kept. A call site's key
+is its instruction's (the method and a number of the unit), so two instructions of one bootstrap are two call sites; a constant's
+key is the constant pool entry's data (§43's ord tells duplicates apart).
+
+- **A call site of the program's own bootstrap** (its owner one of the program's classes): its MethodType from the descriptor by
+  the class's loader; the bootstrap's handle resolved (below); its static arguments resolved in order (an int, long, float or
+  double its box, a string the interned one, a class, a method type, a method handle, a dynamic constant); the bootstrap invoked
+  (`invokeWithArguments`: a variable arity bootstrap's trailing arguments collected) with a Lookup on the class with full
+  privilege (jrt's `Invokers.lookup`, as `MethodHandles.lookup()` in the class's code), the name and the type. An Error is thrown
+  as it is; another throwable, and a value that is not a CallSite (`Cannot cast X to java.lang.invoke.CallSite`), in
+  BootstrapMethodError "bootstrap method initialization exception"; a null value, or a CallSite of another type,
+  "CallSite bootstrap method initialization exception" (makeSite's). At each execution the CallSite's target, read then (a
+  MutableCallSite's may change), is invoked as invokeExact with the arguments (jrt's `Invokers.invokeExactL`: a variable arity
+  target's array passed as it is). A bootstrap of the world's other than B6's stays refused by name (`jvm.call-site
+  BOOTSTRAP`): its meaning would be jrt's, whose method handles and LambdaMetafactory do not make the core's classes.
+- **A method handle** (JVMS 5.4.3.5, its table): resolved by that Lookup's finder of its kind, 1 `findGetter`, 2 `findStaticGetter`, 3
+  `findSetter`, 4 `findStaticSetter`, 5 and 9 `findVirtual`, 6 `findStatic`, 7 `findSpecial` (the class the special caller), 8
+  `findConstructor`; a lookup's exception becomes the JVM's linkage error as mapLookupExceptionToError makes it (IllegalAccessError,
+  NoSuchMethodError, NoSuchFieldError, else IncompatibleClassChangeError; a missing member's error without a cause, the JVM's
+  resolution's, another the exception its cause), a missing class NoClassDefFoundError. Before the finder, the linkage the kind's instruction does (the A10b review's H2; JVMS 5.4.3.3, 5.4.3.4
+  and 6.5's linking exceptions of getfield, getstatic, putfield, putstatic, invokevirtual, invokestatic and invokespecial):
+  a Methodref of an interface (REF_invokeVirtual of CharSequence.length) or an InterfaceMethodref of a class (REF_invokeInterface
+  of String.length) IncompatibleClassChangeError; a method that exists but of the other staticness (REF_invokeStatic of
+  String.length, REF_invokeVirtual of Integer.parseInt) IncompatibleClassChangeError, without a cause, where the lookup's
+  IllegalAccessException made IllegalAccessError; a field of the other staticness stays the lookup's (REF_getField of a static
+  field: IllegalAccessError, its cause the IllegalAccessException), as a missing field is NoSuchFieldError without a cause
+  (java 26's answers to the review's probe and to linkage-edges, main's runs, 2026-12-23; the control `jvm-ldc-link` leaves
+  the methods' to the lookup).
+- **ldc of a MethodType or a MethodHandle** (JVMS 4.4.8, 4.4.9, 5.4.3.5; the families `ldc-method-type` and `ldc-handle`, no
+  longer refused): resolved at the first load by `jvm-const`, a method type from its descriptor by the class's loader, a method
+  handle as above, each the same object at every later load of its entry (two instructions of one entry one handle) and its
+  resolution's LinkageError thrown again.
+- **VarHandle** (JVMS 2.9.3; the Java SE API's java.lang.invoke.VarHandle, AccessMode; the family `var-handle`, no longer
+  refused): a call of an access mode (its 31 method names) is lowered as the Java forms' analyzer writes it, jrt's
+  `jdk.internal.jrt.VarHandles.accessL(handle, MODE, R, P, args)`, the call site's type (its return and parameter classes, by the
+  class's loader) given, so that the handle checks it and converts as its access mode's method handle, the value as the
+  descriptor's return; the fences VarHandles' own, VarHandle's other methods `VarHandles.call` by their name; the makers
+  (Lookup's findVarHandle, findStaticVarHandle, unreflectVarHandle, MethodHandles.arrayElementVarHandle) VarHandles' static
+  ones. **MethodHandles.lookup()**, caller-sensitive, is lowered as jrt's `Invokers.lookup` of the caller's class (a Lookup with
+  full privilege on it, as the analyzer writes it and the JVM crop's runner takes it), where jrt's own answered the public
+  lookup: b2j's `lookup` fixture passes and leaves the known list; the other caller-sensitive calls (StackWalker's caller,
+  reflection's access checks) stay as §49.7 states them, in silence, stated here since their entry is gone.
+  The host: stage 0's VarHandles predate JB4 (a handle of its own, not a java.lang.invoke.VarHandle): it neither checks the
+  call site's type against the mode's (a getAndAdd of a long on an int field answers, where java 26 throws
+  WrongMethodTypeException) nor a field's access (another class's private field is found); the program asks neither, and on a
+  host after JB4 java.lang.invoke's own checks answer.
+- **invokedynamic's other shapes** (the family `indy`): a LambdaMetafactory call site whose implementation is a field's handle
+  (kinds 1 to 4) throws at its first execution the metafactory's LambdaConversionException ("Unsupported MethodHandle kind",
+  jdk26u's AbstractValidatingLambdaMetafactory) in BootstrapMethodError "bootstrap method initialization exception"
+  (BootstrapMethodInvoker), and at every later one a BootstrapMethodError of that message without a cause (`jvm-indy-fail`),
+  where it was refused; ObjectMethods' getters (jdk26u's java/lang/runtime/ObjectMethods.java: handles of type (R)T) may be a
+  method's, an instance one of type ()T (kinds 5, 7, 9: called on the record) or a static one of type (R)T (kind 6), beside a
+  field's; SwitchBootstraps.typeSwitch's label of javac's enum constant (a java.lang.Enum.EnumDesc,
+  `Enum$EnumDesc.of(ClassDesc.of(CLASS), NAME)` by two dynamic constants of ConstantBootstraps.invoke, ClassDesc.of an
+  InterfaceMethodref, as javac 26 writes `case Col.RED` over a sealed interface: main's En.java, 2026-12-23; recognized by
+  that shape at the lowering, A10's review's L5) matches, by the run-time function `jvm-enum-label`, as Enum.valueOf
+  resolves it: the declaring class's binary name CLASS, the class an enum class (Class.isEnum: ACC_ENUM, Enum its direct
+  superclass), its public values() called with a null receiver (getEnumConstantsShared), the constant NAME of that array
+  identical to the object, every failure no match (an enum class without values(), or with an instance values(), is "not an
+  enum class": its label resolves to nothing and matches nothing, java 26's answers, main's runs, 2026-12-23; the A10b last
+  look's F7; the control `jvm-enum-values` asks the name alone; stage 0's world has no EnumDesc, so the label is not made). What stays refused is §49.2's.
+- **A call site's kept error** (JVMS 5.4.3.6): a later execution of a call site whose linkage failed throws an error of the kept
+  one's class and message, without its cause (HotSpot keeps an invokedynamic's resolution error as its class and message: java
+  26's second BootstrapMethodError has none, main's run of call-site-shapes, 2026-12-23): a BootstrapMethodError as `bme`
+  makes one (stage 0's stand-in told from a plain LinkageError by identity, the errors `bme` made), the linkage errors of
+  `Bytecode/error`'s kinds by their kind, a plain LinkageError a LinkageError, another LinkageError by its class's
+  constructor of a message (a VerifyError), refused by name where the host has none (UnsupportedOperationException, stage
+  0's ClassFormatError) rather than made of another class (the A10b last look's F6); a dynamic constant's and a method
+  handle's kept error is thrown again as it is (its class and its cause's class the JDK's too).
+- **A dynamic constant** (JVMS 4.4.13, 5.4.3.6) of ConstantBootstraps.invoke or of the program's own bootstrap (A10's four other
+  ConstantBootstraps stay lowered as they were, §49.2; a bootstrap of the world's other than these refused by name, `condy
+  BOOTSTRAP`): its bootstrap's handle, its static arguments in order (a dynamic constant among them resolved through its own entry,
+  so once for both uses), the bootstrap invoked with the Lookup, the name and the constant's Class; ConstantBootstraps.invoke by its
+  meaning (jdk26u's ConstantBootstraps.java: the first static argument the handle, else ClassCastException; none,
+  WrongMethodTypeException; the handle asType'd to the constant's type as its return, then invokeWithArguments of the rest). The
+  value as the constant's type (BootstrapMethodInvoker's conversion): a reference checked by its class (ClassCastException), a
+  primitive's box unboxed and widened (an Integer for a long 7, for a double 7.0, a Byte for a short: every widening
+  of JLS 5.1.2 its conversion, the A10b review's H1), another box ClassCastException (a Boolean or a Long for an int), null
+  NullPointerException. An Error as it is, another throwable in
+  BootstrapMethodError "bootstrap method initialization exception"; a LinkageError kept for every later load.
+
+The host: stage 0's world has BootstrapMethodError without its constructors (a stand-in): the host's `Bytecode/error` makes its
+superclass LinkageError, as it makes IncompatibleClassChangeError for NoSuchFieldError, so the judges name the error as the host makes
+it (`host-error`, in the programs' expected results and in b2j's fixtures'). jrt's lookups reach the core's classes (a Lookup's
+`findStatic` of a method javaklass made, and its handle's invocation, measured on stage 0, 2026-12-23).
+
+The program `own-bootstraps` (bs.ae: Bs, version 52, its rows; Br, version 49, catching each): a call site linked once, a second
+instruction of the same bootstrap linked apart; every kind of static argument; a MutableCallSite retargeted; a variable arity
+bootstrap; the Lookup's class the caller's, also for a bootstrap of another class of the program's; a bootstrap that throws,
+executed twice and called once. Its result is the JVMS's and java 26's (main's run, 2026-12-23, `-Xverify:all`: the line, character
+for character). The program `dynamic-constants` (cd.ae: Cd, version 55; Cr, version 49): one constant loaded twice and resolved once;
+a bootstrap's Integer as a long and a double constant; ConstantBootstraps.invoke of a method of the class's with the first constant
+as its argument (resolved once for both); a String for an Integer constant (BootstrapMethodError); the bootstrap's calls: java 26's
+line, character for character (main's run, 2026-12-23, `-Xverify:all`; the widened `7|7.0` confirmed). The program
+`method-constants` (lc.ae: Lc, version 52; Lc2; Lr, version 49): two method types; a handle of each of the nine kinds by its type;
+the setters' and getters' calls; the static, special, constructor, virtual and interface handles invoked exactly; two instructions
+of one entry the same handle; the resolution's errors (NoSuchMethodError twice, IllegalAccessError for another class's private
+method, NoClassDefFoundError). The program `var-handles` (vh.ae: Vh, version 52; Vr, version 49): handles made in a static
+initializer by MethodHandles.lookup() and arrayElementVarHandle; an int's set, getAndAdd, get, compareAndSet, getVolatile and
+getAndBitwiseOr; a long field of an object; a String's compareAndSet, getAndSet and get; an int[] element's getAndAdd,
+compareAndExchange and get; getAndAdd of a String (UnsupportedOperationException); an element past the length; varType; a
+fence; the lookup's class: java 26's line exactly (main's run, 2026-12-23). The program `call-site-shapes` (sh.ae: Pt, Col, version
+52; Sh, version 55; Shr, version 49, printing an error's class and its cause's): a record's toString, hashCode and equals over a
+method's getter and a field's; a lambda of a static field's getter, executed twice; typeSwitch with an enum constant label, a
+class label and an Integer label, and a label of an enum class without values() (Cn): java 26's line (main's runs, 2026-12-23,
+the last after the second error's missing cause, the label's class name `Enum$EnumDesc` and Col's values() were cured). The program `javac-enum-switch` (en.ae): javac
+26's own class files of main's En.java (En, En$S, En$Col, En$R; read by `bin/repr-jvm read --symbolic`, their SHA-256 in the
+fixture's comment) and a runner (Enr, version 49): a switch over a sealed interface with two enum constant labels, a guarded
+record pattern and a record pattern, `0|1|2|3` as java 26 prints it. The program `linkage-edges` (le.ae: LeA, version 49; Le,
+version 55; Ler, version 49): the A10b review's probe and a row for each of its surviving mutants (§49.3's table and the
+report): a Byte for a short constant; a Boolean, a Long and null for an int one; the five handles of the wrong kind's linkage;
+a missing field's getter; a special handle's type; an Error from a call site's bootstrap and from a dynamic constant's, each
+executed twice and the bootstrap called twice; a ConstantCallSite of another type: java 26's line (main's run, 2026-12-23, its
+two differing rows, noField's cause and staticField1's class, cured since). The program `last-look` (ql.ae: Qe, Qf, Qb, Qg,
+version 52; Qs, version 55; Qr, version 49): a row for each of the A10b last look's surviving mutants and findings (M1 an own
+bootstrap's IllegalStateException twice, F6 a plain LinkageError and a VerifyError with a cause twice, M2 and F7 enum labels
+against another enum's constant and an enum class whose values() is not static, M3 ObjectMethods over a static and a special
+getter, M4 the field lambda's messages, M5 VarHandle's short, byte, char and boolean returns and a reference return cast to
+String). b2j's indy-own, indy-fail, indy-unknown, condy-invoke, condy-unknown and lookup pass.
+
+Decisions (built as recommended, not ruled):
+
+- **CRS23-A10b-B1: what the JVM links at run time.** (a) Linked at the first execution by run-time functions of the lowering's
+  namespace, called from the lowered code with the reference's data, once per class and reference (**built**); (b) the
+  linkage's state in the class itself (a synthetic static field a call site), lowered as managed operations; (c) a bootstrap
+  called at the lowering. (b) puts fields in the class that reflection sees (getDeclaredFields) and javaklass's declaration with
+  them; (c) runs the program's code before the program (its counts and its output before main's) and cannot keep a MutableCallSite.
+  (a) holds the JVMS's meaning, the first resolution's value or error, and a call site's target read at each execution.
+  Recommendation: (a).
+- **CRS23-A10b-B2: ConstantBootstraps.invoke.** (a) By its meaning in the run-time functions, as the JVM crop's runner takes it
+  (`BytecodeCode.condyCall`) (**built**); (b) the world's ConstantBootstraps.invoke through its handle, as any bootstrap. Stage 0's
+  world has no ConstantBootstraps (it predates JB4), so (b) gives NoClassDefFoundError there; on a newer host (b) and (a) agree.
+  Recommendation: (a), the same answer on every host.
+- **CRS23-A10b-B3: VarHandle and MethodHandles.lookup().** (a) As the Java forms' analyzer writes them, jrt's VarHandles and
+  Invokers.lookup (**built**); (b) the world's VarHandle and MethodHandles methods called as they are. On stage 0 (b) is
+  UnsupportedOperationException for every maker and access mode (they are not in its Go build) and lookup() the public lookup;
+  on a host after JB4 VarHandles calls java.lang.invoke's, so (a) and (b) agree there. Recommendation: (a).
+- **CRS23-A10b-B4: javac's enum constant label (A10's review's L5).** (a) Recognized by javac's shape (Enum$EnumDesc.of of
+  ClassDesc.of by ConstantBootstraps.invoke) and matched by the class's binary name, the constant's name and the class's
+  values() (**built**; an enum class without values() matches nothing, as on java 26, where refusing it by name would refuse
+  a program the JVM runs); (b) the
+  label made at run time by the dynamic constants (jvm-const) and matched as SwitchBootstraps matches it; (c) left refused (main's
+  2026-12-23 ruling, for want of dynamic constants, which A10b gives). Stage 0's world has neither EnumDesc nor ClassDesc.of's
+  resolution of a class by name, so (b) is NoClassDefFoundError there; (a) gives java 26's answer on javac's own class files.
+  Recommendation: (a); main allows it in (2026-12-23), as built, not ruled by the user.
