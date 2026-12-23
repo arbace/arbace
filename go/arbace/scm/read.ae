@@ -36,7 +36,7 @@
 
 (go/var ^{:tag bool :doc "R7RS is the lexical mode of a source that has none of its own (a string, a port before #!r7rs or #!r6rs): R7RS's lexical syntax beyond R6RS's, #u8( bytevectors, |...| identifiers, the other identifier characters R6RS leaves out and datum labels (SM8; since SM8b set from the program's mode, ReadProgram, SC106 (b)).\n"} R7RS)
 
-(go/var ^{:tag bool :doc "ChezLex is whether the reader takes Chez's own lexical syntaxes the R6RS and R7RS ones leave out (SMR3): #!eof and #!bwp (the end-of-file object and the broken weak pointer, as data), #vfx( and #vfl( (fixnum and flonum vectors, read as vectors). Off; the environment variable SI_CHEZ_LEXICAL turns it on, bin/si mats sets it for the harness, no other run does.\n"} ChezLex)
+(go/var ^{:tag bool :doc "ChezLex is whether the reader takes Chez's own lexical syntaxes the R6RS and R7RS ones leave out (SMR3): #!eof and #!bwp (the end-of-file object and the broken weak pointer, as data), #vfx( and #vfl( (fixnum vectors read as fxvectors since crops-silent-3, flonum vectors read as vectors). Off; the environment variable SI_CHEZ_LEXICAL turns it on, bin/si mats sets it for the harness, no other run does.\n"} ChezLex)
 
 (go/method ahead "ahead is the next k characters without consuming them (fewer at the end of the text).\n"
   ^{:tag (slice rune)} [^{:tag (* reader)} r ^int k]
@@ -109,6 +109,56 @@
 
 ;; ---------------------------------------------------------------------------------------
 ;; Errors
+
+(go/func elemKind "elemKind is the name Chez's reader gives the elements' container of kind (vector, u8, fx, fl).\n" ^string [^string kind]
+  (switch kind
+    (case ["u8"] (return "bytevector"))
+    (case ["fx"] (return "fxvector"))
+    (case ["fl"] (return "flvector")))
+  "vector")
+
+(go/method elemsOf
+  "elemsOf is items as a vector, bytevector, fxvector or flvector (kind vector, u8, fx, fl) of length n (n < 0: as many as
+items, else padded with the last element), each element checked as Chez's reader checks it while it reads: first its type
+(\"non-fixnum found in fxvector\", \"non-flonum found in flvector\", a bytevector's \"invalid value\"), then the count
+(\"too many fxvector elements supplied\"), element by element (6.ms's reader mats, crops-silent-3's review S3).\n"
+  ^any [^{:tag (* reader)} r ^string kind ^{:tag (slice any)} items ^int64 n]
+  (range [i x items]
+    (switch kind
+      (case ["fx"]
+        (let [(values k isInt) (assert int64 x)]
+          (when (or (not isInt) (not (IsFixnum k)))
+            (return (.readFail r "non-fixnum found in fxvector")))))
+      (case ["fl"]
+        (let [(values _ isFl) (assert float64 x)]
+          (when (not isFl)
+            (return (.readFail r "non-flonum found in flvector")))))
+      (case ["u8"]
+        (let [(values b isInt) (assert int64 x)]
+          (when (or (not isInt) (< b 0) (> b 255))
+            (return (.readFail r "invalid value ~:[~s~;~a~] found in bytevector" false x))))))
+    (when (and (>= n 0) (>= (conv int64 i) n))
+      (return (.readFail r (+ "too many " (elemKind kind) " elements supplied")))))
+  (when (>= n 0)
+    (let [^any fill (conv any (conv int64 0))]
+      (when (== kind "fl")
+        (set! fill (conv any (conv float64 0))))
+      (when (> (len items) 0)
+        (set! fill (aget items (- (len items) 1))))
+      (while (< (conv int64 (len items)) n)
+        (set! items (append items fill)))))
+  (switch kind
+    (case ["u8"]
+      (let [bs (make (slice byte) 0 (len items))]
+        (range [_ x items]
+          (set! bs (append bs (conv byte ((inst As int64) x)))))
+        (return (addr (lit Bytevector :B bs)))))
+    (case ["fx"]
+      (let [v (make (slice int64) 0 (len items))]
+        (range [_ x items]
+          (set! v (append v ((inst As int64) x))))
+        (return (NewFxvector v)))))
+  (NewVector items))
 
 (go/method readFail "readFail raises Chez's read error: &lexical, &message and &irritants (format, arguments, position, port).\n"
   ^any [^{:tag (* reader)} r ^string format & ^{:tag (slice any)} args]
@@ -635,24 +685,7 @@
                       (when (not (and ok3 (== p \()))
                         (return (.readFail r "invalid syntax #~av~a" n (Str t)))))))
                 (let [(values items _) (.seq r true "vector" \))]
-                  (when (> (conv int64 (len items)) n)
-                    (return (.readFail r "too many vector elements supplied" )))
-                  (let [^any fill (conv any (conv int64 0))]
-                    (when (== kind "fl")
-                      (set! fill (conv any (conv float64 0))))
-                    (when (> (len items) 0)
-                      (set! fill (aget items (- (len items) 1))))
-                    (while (< (conv int64 (len items)) n)
-                      (set! items (append items fill))))
-                  (if (== kind "u8")
-                    (let [bs (make (slice byte) 0 (len items))]
-                      (range [_ x items]
-                        (let [(values b isInt) (assert int64 x)]
-                          (when (or (not isInt) (< b 0) (> b 255))
-                            (return (.readFail r "invalid value ~:[~s~;~a~] found in bytevector" false x)))
-                          (set! bs (append bs (conv byte b)))))
-                      (return (addr (lit Bytevector :B bs))))
-                    (return (NewVector items))))))
+                  (return (.elemsOf r kind items n)))))
             (case [\r \R]
               (when (not ChezLex)
                 (return (.readFail r "invalid syntax #~a~c" n (conv Char e))))
@@ -729,20 +762,18 @@
                     (return (.readFail r "invalid value ~:[~s~;~a~] found in bytevector" false (aget items i))))
                   (set! bs (append bs (conv byte n)))))
               (return (addr (lit Bytevector :B bs)))))))
-      (when (and ChezLex (or (== l "vfx") (== l "vfl")))
+      ;; crops-silent-3: outside Chez's lexical mode #vfx( is refused with Chez's #!r6rs message (main's run of Chez 10.3.0 at its pin);
+      ;; ReadAOT (gensyms) reads it, a compiled unit's fxvector constant as WriteValue wrote it
+      (when (and (not ChezLex) (not (.-gensyms r)) (== l "vfx"))
+        (let [(values p ok2) (.peek r)]
+          (when (and ok2 (== p \())
+            (return (.readFail r "~a syntax is not allowed in #!r6rs mode" (Str "#vfx(...) fxvector"))))))
+      (when (or (and ChezLex (or (== l "vfx") (== l "vfl"))) (and (.-gensyms r) (== l "vfx")))
         (let [(values p ok2) (.peek r)]
           (when (and ok2 (== p \())
             (.next r)
             (let [(values items _) (.seq r true "vector" \))]
-              (range [_ x items]
-                (if (== l "vfx")
-                  (let [(values _ isInt) (assert int64 x)]
-                    (when (not isInt)
-                      (return (.readFail r "invalid value ~s found in fxvector" x))))
-                  (let [(values _ isFl) (assert float64 x)]
-                    (when (not isFl)
-                      (return (.readFail r "invalid value ~s found in flvector" x))))))
-              (return (NewVector items))))))
+              (return (.elemsOf r (strings/TrimPrefix l "v") items -1))))))
       (switch l
         (case ["t" "true"] (return true))
         (case ["f" "false"] (return false)))
