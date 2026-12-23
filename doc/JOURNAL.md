@@ -1376,6 +1376,13 @@ The one row that failed, own/bun-fetch-backpressure, failed on main's Bun too: a
 
 Decisions D1 to D8 of the branch's report are built as recommended, not ruled.
 
+## 2026-12-23 02:26 UTC: mc-bound-sets-1222 lands, and the managed compilers' key names the unit store
+
+- **mc-bound-sets-1222** (36e38a66e): the compiled mixed programs record, for Scheme and OCaml as for JavaScript, which functions were never entered, not only how many (trio, quartet; test/core/bound/compiled.edn). A function compiled under its neighbour's number is found though the count is the same. Two controls a side, scheme-shifted and ocaml-shifted. The sets were recorded on arm64 and hold on amd64 as they stand. duo's sets stay in the facts, a leftovers row.
+- **A fault of main, found by this run.** The list :managedc in test/gate/steps.edn, which the step's inputs and the key of the kept compiled programs share, did not name three files the compilers load since unit-stores-1222: arbace/kernel/store.ae, managedstore.ae and arbace/build/running.ae. A change of one would have kept an old program under its key. They are in the list now; the closure of the four targets is covered (35 files with Haskell's target, whose one file more comes with Haskell's compiled side).
+
+bin/core-kernel bound-build --compiled passed, and bound-sample compiled had every case, control and mutant right but that list's; the list's own check was run again after the cure, the rest not.
+
 ## 2026-12-23 02:28 UTC: c-order-core-1222 lands: C's plain scalar operands in gcc's order
 
 C leaves the order in which `g + f()` reads g and calls f open. The user ruled on 2026-12-22 (21:29 UTC) that ci, cgo and c2r follow gcc's order for plain scalar operands. c-order-core-1222 (953d113df, the Mac) builds it where it belongs, in ci's builder (arbace/c/build.ae) and in the structured core's own order (arbace.kernel.cstruct), which cgo and c2r follow.
