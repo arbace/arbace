@@ -7,6 +7,7 @@
 # 2. what every step sees (bin/lib/gate-run.bash's step_env_names) is the list written here with a reason, so that no name is added
 #    to it alone; it holds what the steps' :cmd texts and the scripts' ${NAME:?} name, but what a step declares; and every
 #    name bin/gate and its libraries export is in it, or is the gate's own, written here.
+# 3. the build's written list (bin/lib/written-env.bash) and the gate's, compared in what they share.
 # Seconds, no executable. Out of test/gate/ since it reads all of arbace/, go/ and jdk/, which bin/gate-tests does not declare.
 # Usage: test/bin/switches-test.bash [GATE_SCRIPT]   (another bin/gate to test)
 set -uo pipefail
@@ -64,15 +65,52 @@ own="ARBACE_GATE_STORE ARBACE_HOST_EXE GATE_ALL_PARTS GATE_CPU_LOG GATE_FULL_PAR
 x=$(comm -23 <(printf '%s\n' "$exports") <(printf '%s\n' "$seen" $own | LC_ALL=C sort -u) | tr '\n' ' ')
 [ "$(wc -l <<< "$exports")" -gt 30 ] && [ -z "${x// /}" ] && ok "the $(wc -l <<< "$exports") names bin/gate and its libraries export: a step's, or the gate's own written here" || bad "exported by the gate, and neither in a step's list nor the gate's own: $x"
 
+# 3. the other written list, bin/lib/written-env.bash's (seed-audit-1223: what a build that others trust starts from). They are two, since a
+#    step needs more than a build; what they share is compared here, so that neither moves alone:
+#    a name a step sees that the build's scripts read passes in the build too, or the gate would set it and its own build drop it; and a
+#    name of the build's base is one a step sees, or is written here with why not; the proxies' names and the fixed values are the same.
+wenv=${gate%/*}/lib/written-env.bash; [ -f "$wenv" ] || wenv=$src/bin/lib/written-env.bash
+if [ -f "$wenv" ]; then
+  set -f
+  base=$(sed -n '/^written_env_base="/,/"$/p' "$wenv" | tr -d '"' | sed 's/written_env_base=//')
+  pass=$(sed -n '/^  written_env "arbace-go/,/"\$@"/p' "$src/bin/arbace-go" | tr '\n' ' ' | awk -F'"' '{print $4}')
+  build=(); for f in bin/arbace-go bin/heavy-lock bin/seed bin/j2g bin/jrt bin/build-go bin/lib/{version,seed-go,program,host,heavy,mem-floor,gocache,c2j-units,prog-units,code-stamp,tools}.bash; do [ ! -f "$src/$f" ] || build+=("$src/$f"); done
+  x=
+  for n in $seen; do
+    for q in $base $pass; do [[ $n == $q ]] && continue 2; done
+    # (GATE_CACHE: bin/lib/gocache.bash's trim, GATE_MEM_BUDGET_GIB: bin/lib/mem-floor.bash's budget, which bin/gate calls and no build does)
+    case $n in GATE_CACHE|GATE_MEM_BUDGET_GIB) continue ;; esac
+    ! grep -v '^ *#' "${build[@]}" /dev/null | grep -E "\\$\{?$n([^A-Z0-9_]|$)" > "$d/reads" || x="$x $n"   # (no grep -q: under pipefail the first one's SIGPIPE would say no)
+  done
+  [ -n "$base" ] && [ -n "$pass" ] && [ -z "$x" ] && ok "the gate's list and the build's: what a step sees and the build reads passes in the build" || bad "a step sees, the build's scripts read, and bin/lib/written-env.bash drops:$x"
+  fetch=$(sed -n 's/^gate_fetch_env="\([^"]*\)".*/\1/p' "$gate")
+  # the shell's own; ssh's agent for a fetch by hand; the lock's, given by it; the logs, given beside the list; a build's limits, a step's own
+  apart="PWD OLDPWD SHLVL _ LOGNAME SHELL SSH_AUTH_SOCK HEAVY_* ARBACE_CPU_LOG ARBACE_TIMEOUT_LOG GOMAXPROCS GOMEMLIMIT GOGC $fetch"
+  x=
+  for q in $base; do
+    case " $(echo $apart) " in *" $q "*) continue ;; esac
+    for n in $seen; do [[ $n == $q ]] && continue 2; done
+    x="$x $q"
+  done
+  for q in $fetch; do case " $(echo $base) " in *" $q "*) ;; *) x="$x $q(the gate's fetch)" ;; esac; done
+  for q in LANG=C.UTF-8 TZ=UTC; do grep -q "env -i .* $q " "$wenv" && grep -qE "(^|[ ;])(export )?$q( |;|\$)" "$gate" || x="$x $q(fixed)"; done
+  [ -n "$fetch" ] && [ -z "$x" ] && ok "the build's base: each a step's too, or written here apart; the fetch's names and the fixed values the same" || bad "the build's base and the gate's list differ:$x"
+  set +f
+else echo "not compared: no bin/lib/written-env.bash in this tree"; fi
+
 # the mutants: a copy of the gate and its runner, a rule taken out; this test must fail on it
 if [ $# = 0 ]; then
   mutant() {  # mutant FILE SED-EXPR WANTED WHAT
-    rm -rf "$d/m"; mkdir -p "$d/m/lib"; cp "$gate" "$d/m/gate"; cp "$run" "$d/m/lib/gate-run.bash"; sed -i -E "$2" "$d/m/$1"
-    if cmp -s "$d/m/gate" "$gate" && cmp -s "$d/m/lib/gate-run.bash" "$run"; then bad "mutant ($4): the expression changes nothing"; return; fi
+    rm -rf "$d/m"; mkdir -p "$d/m/lib"; cp "$gate" "$d/m/gate"; cp "$run" "$d/m/lib/gate-run.bash"; [ ! -f "$wenv" ] || cp "$wenv" "$d/m/lib/"; sed -i -E "$2" "$d/m/$1"
+    if cmp -s "$d/m/gate" "$gate" && cmp -s "$d/m/lib/gate-run.bash" "$run" && { [ ! -f "$wenv" ] || cmp -s "$d/m/lib/written-env.bash" "$wenv"; }; then bad "mutant ($4): the expression changes nothing"; return; fi
     TMPDIR=$d "$0" "$d/m/gate" > "$d/m.out" 2>&1; grep -q "^FAIL $3" "$d/m.out" && ok "mutant caught: $4" || bad "mutant survives ($4): $(tail -1 "$d/m.out")"; }
   mutant gate 's/ arbace go jdk overlay tools test --include/ arbace go overlay tools test --include/' "the gate: read by the tree" "jdk/ not searched"
   mutant lib/gate-run.bash 's/^  ARBACE_FIRST_BUILD /  CORE_KERNEL_REGS ARBACE_FIRST_BUILD /' "step_env_names" "a switch added to what every step sees"
   mutant lib/gate-run.bash 's/ GATE_EXE GATE_TESTS / GATE_TESTS /' "names in the steps' :cmd" "a name the steps' commands use left out"
+  if [ -f "$wenv" ]; then
+    mutant lib/written-env.bash 's/ ARBACE_MEM_FLOOR_GIB / /' "a step sees, the build's scripts read" "the build's base without a name the gate sets"
+    mutant lib/written-env.bash 's/^written_env_base="HOME /&QQZ_NEW /' "the build's base and the gate's list differ" "a name added to the build's base alone"
+  fi
 fi
 
 # --- the builds' keys: below

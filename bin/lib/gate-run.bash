@@ -87,7 +87,7 @@ gate_env() {
   # the pin, else the tree bin/jdk26u fetch verified in the main checkout's .tmp/jdk26u) for every step, the tools' own default,
   # and for the audit's outside rule; none resolved: JDK left unset, the steps that read it fail naming bin/jdk26u fetch
   local jroot
-  jroot=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_root 2>"$TMPDIR/gate-jdk26u.err") && export JDK=$jroot
+  jroot=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_root 2>"${TMPDIR:?}/gate-jdk26u.err") && export JDK=$jroot
   # GD4 (GDS12 (a), doc/GATE-DIET-SURVEY.md, "As built: GD4"): the disk is the gate's: every tool's own guard (cppi's, rsi's:
   # bin/gate-policy disk-ok) yields under ARBACE_DISK_POLICY=gate, the runner's floor before each step deciding instead
   export ARBACE_DISK_POLICY=gate
@@ -100,13 +100,13 @@ gate_gcc_id() {  # the :gcc host's identity: gcc's --version line, its driver's,
   # the user's ruling of 2026-12-10: the gcc at its pin (bin/gate's gcc_pin_env, bin/lib/repr-c/gcc-pin.bash: ARBACE_GCC the tree's wrapper,
   # ARBACE_GCC_BIN its driver, the headers by their recorded paths under ARBACE_GCC_ROOT; else the host's), the same bytes and lines
   local g c x=${ARBACE_GCC:-gcc}
-  g=$(command -v "${ARBACE_GCC_BIN:-gcc}") && command -v "$x" > "$TMPDIR/gate-gcc.which" || { echo none; return; }
-  g=$(readlink -f "$g"); c=$(readlink -f "$("$x" -print-prog-name=cc1 2>"$TMPDIR/gate-gcc.err")" 2>"$TMPDIR/gate-gcc.err")
-  { "$x" --version 2>"$TMPDIR/gate-gcc.err" | head -1
+  g=$(command -v "${ARBACE_GCC_BIN:-gcc}") && command -v "$x" > "${TMPDIR:?}/gate-gcc.which" || { echo none; return; }
+  g=$(readlink -f "$g"); c=$(readlink -f "$("$x" -print-prog-name=cc1 2>"${TMPDIR:?}/gate-gcc.err")" 2>"${TMPDIR:?}/gate-gcc.err")
+  { "$x" --version 2>"${TMPDIR:?}/gate-gcc.err" | head -1
     sha256sum < "$g" | cut -c1-64
     if [ -f "$c" ]; then sha256sum < "$c" | cut -c1-64; else echo "no cc1"; fi
     # the headers C's checks read through it (test/c/host/headers.sha256's paths: gcc's include directory, musl's /usr/include), their bytes now
-    awk '{print $2}' "$root/test/c/host/headers.sha256" 2>"$TMPDIR/gate-gcc.err" | while read -r h; do
+    awk '{print $2}' "$root/test/c/host/headers.sha256" 2>"${TMPDIR:?}/gate-gcc.err" | while read -r h; do
       if [ -f "${ARBACE_GCC_ROOT:-}$h" ]; then printf '%s  %s\n' "$(sha256sum < "${ARBACE_GCC_ROOT:-}$h" | cut -c1-64)" "$h"; else echo "missing $h"; fi; done; } | sha256sum | cut -c1-64
 }
 plan_inputs() {  # plan_inputs DIR: DIR/files.sha256, DIR/hosts.edn and DIR/ancestors.txt
@@ -137,7 +137,7 @@ plan_inputs() {  # plan_inputs DIR: DIR/files.sha256, DIR/hosts.edn and DIR/ance
   jh=${ARBACE_FROZEN_JAVA_HOME:-${JDK:-/root/jdk26u}/build/linux-$(uname -m)-server-release/images/jdk}
   for b in java javac; do
     r=none
-    jdk=$(readlink -f "$jh/bin/$b" 2>"$TMPDIR/jdk.err") && [ -f "${jdk%/bin/$b}/release" ] \
+    jdk=$(readlink -f "$jh/bin/$b" 2>"${TMPDIR:?}/jdk.err") && [ -f "${jdk%/bin/$b}/release" ] \
       && r=$(sha256sum < "${jdk%/bin/$b}/release" | cut -c1-64)
     h="$h$b $r
 "
@@ -1050,7 +1050,7 @@ caches_rows() {  # caches_rows TABLE: PATH WHERE RULE A1 A2 MATCH CHEAP MAXENT F
 caches_base() {  # caches_base WHERE PATH: the path on disk
   local w=$1 p=$2
   case $p in
-    '{gocache}') if [ -n "${GATE_CACHES_GOCACHE:-}" ]; then echo "$GATE_CACHES_GOCACHE"; else "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" env GOCACHE 2>"$TMPDIR/caches-go.err"; fi; return ;;
+    '{gocache}') if [ -n "${GATE_CACHES_GOCACHE:-}" ]; then echo "$GATE_CACHES_GOCACHE"; else "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" env GOCACHE 2>"${TMPDIR:?}/caches-go.err"; fi; return ;;
   esac
   case $w in
     main) echo "${GATE_CACHES_MAIN:-$(arbace_main_checkout "$root")}/$p" ;;
@@ -1063,7 +1063,7 @@ caches_prune() {  # caches_prune DRY(--dry-run or "") all|cheap
   [ "$tab" = none ] && return 0
   [ -f "$tab" ] || { echo "gate --prune: no table $tab"; return 0; }
   now=$(date +%s)
-  local lst=$TMPDIR/caches-prune.$$
+  local lst=${TMPDIR:?}/caches-prune.$$
   caches_rows "$tab" > "$lst.rows"
   local fr mn id capk en lk lfd
   while IFS=$'\t' read -r p w r a1 a2 m c x fr mn id en lk; do
@@ -1144,13 +1144,13 @@ caches_prune() {  # caches_prune DRY(--dry-run or "") all|cheap
 caches_unlisted() {  # caches_unlisted TABLE: this checkout's .tmp entries no row of the table names (listed, never removed)
   local tab=$1 base=${GATE_CACHES_ROOT:-$root}/.tmp e un=() k
   [ -d "$base" ] || return 0
-  caches_rows "$tab" | awk -F'\t' '$2 == "checkout" || $2 == "main" {p = $1; if (p ~ /^\.tmp\//) { sub(/^\.tmp\//, "", p); sub(/\/.*/, "", p); print p }}' | sort -u > "$TMPDIR/caches-names.$$"
+  caches_rows "$tab" | awk -F'\t' '$2 == "checkout" || $2 == "main" {p = $1; if (p ~ /^\.tmp\//) { sub(/^\.tmp\//, "", p); sub(/\/.*/, "", p); print p }}' | sort -u > "${TMPDIR:?}/caches-names.$$"
   for e in "$base"/* "$base"/.[!.]*; do
     [ -e "$e" ] || continue
     k=${e##*/}
-    awk -v k="$k" 'BEGIN { st = 1 } { g = $0; gsub(/\./, "\\.", g); gsub(/\*/, ".*", g); if (k ~ ("^" g "$")) st = 0 } END { exit st }' "$TMPDIR/caches-names.$$" || un+=("$k")
+    awk -v k="$k" 'BEGIN { st = 1 } { g = $0; gsub(/\./, "\\.", g); gsub(/\*/, ".*", g); if (k ~ ("^" g "$")) st = 0 } END { exit st }' "${TMPDIR:?}/caches-names.$$" || un+=("$k")
   done
-  rm -f "$TMPDIR/caches-names.$$"
+  rm -f "${TMPDIR:?}/caches-names.$$"
   [ ${#un[@]} -eq 0 ] && return 0
   echo "gate --prune: ${#un[@]} entries of $base the table does not name (scratch: listed, the main session removes them): $(printf '%s ' "${un[@]:0:30}")$( [ ${#un[@]} -gt 30 ] && echo "...")"
 }
@@ -1160,14 +1160,14 @@ worktrees_list() {
   local m into w b idle now t n=0
   m=${GATE_CACHES_MAIN:-$(arbace_main_checkout "$root")}
   into=${GATE_PRUNE_MERGED:-mac/next}
-  git -C "$m" rev-parse -q --verify "$into" > "$TMPDIR/wt.rev" 2>&1 || into=next
+  git -C "$m" rev-parse -q --verify "$into" > "${TMPDIR:?}/wt.rev" 2>&1 || into=next
   now=$(date +%s)
-  git -C "$m" for-each-ref --merged "$into" --format='%(refname:short)' refs/heads > "$TMPDIR/wt.merged" 2>"$TMPDIR/wt.err" || return 0
+  git -C "$m" for-each-ref --merged "$into" --format='%(refname:short)' refs/heads > "${TMPDIR:?}/wt.merged" 2>"${TMPDIR:?}/wt.err" || return 0
   for w in "$m"/.tmp/worktrees/*/; do
     w=${w%/}; [ -e "$w/.git" ] || continue
-    b=$(git -C "$w" symbolic-ref -q --short HEAD 2>"$TMPDIR/wt.err") || continue
-    grep -qxF "$b" "$TMPDIR/wt.merged" || continue
-    t=$(stat -c %Y "$(git -C "$w" rev-parse --git-path index)" 2>"$TMPDIR/wt.err" || echo "$now")
+    b=$(git -C "$w" symbolic-ref -q --short HEAD 2>"${TMPDIR:?}/wt.err") || continue
+    grep -qxF "$b" "${TMPDIR:?}/wt.merged" || continue
+    t=$(stat -c %Y "$(git -C "$w" rev-parse --git-path index)" 2>"${TMPDIR:?}/wt.err" || echo "$now")
     idle=$(( (now - t) / 3600 ))
     [ "$idle" -ge 24 ] || continue
     n=$((n + 1))

@@ -56,6 +56,15 @@ got=$(root=$d/new bash -c '. "$0"; gate_env_read "$@"' "$d/fns.bash" QQZ_NEW_ROU
 got=$(bash -c '. "$0"; gate_declared_env=" O2J_X "; for v in "$@"; do gate_start_env "$v" && echo "$v"; done' "$d/fns.bash" BASH_ENV LD_PRELOAD MAKEFLAGS GIT_DIR CORE_KERNEL_REGS QQZ LANG O2J_Y HOME PATH ARBACE_X GATE_STEPS O2J_X HTTPS_PROXY CHEZ 2>/dev/null | tr '\n' ' ')
 [ "$got" = "HOME PATH ARBACE_X GATE_STEPS O2J_X HTTPS_PROXY CHEZ " ] && ok "the gate starts with its few, the families it judges, the declared, the fetch's and the toolchains' names" || bad "the gate's start takes: '$got'"
 
+# 1c. no file of the gate's under an empty TMPDIR (2026-12-23: this test's own run of gate_env_read without one wrote /gate-env.err): every
+# use in the gate and its runner is ${TMPDIR:?}, and the function, run without one, stops and says so
+got=$(grep -nE '^[^#]*\$(TMPDIR|\{TMPDIR\})/' "$gate" "${gate%/*}/lib/gate-run.bash" 2>&1 | head -3)
+[ -z "$got" ] && ok "bin/gate and gate-run.bash: no file under a TMPDIR that may be empty" || bad "a bare \$TMPDIR: $got"
+if [ -z "$got" ]; then   # (else the run would write under / again)
+  got=$(TMPDIR= root=$d/new bash -c '. "$0"; gate_env_read QQZ_NEW_ROUTE; echo went on' "$d/fns.bash" 2>&1)
+  case $got in *TMPDIR*) case $got in *"went on"*|*QQZ_NEW_ROUTE*) bad "gate_env_read goes on without a TMPDIR: $got" ;; *) ok "gate_env_read without a TMPDIR stops by name" ;; esac ;; *) bad "gate_env_read without a TMPDIR: '$got'" ;; esac
+fi
+
 # 2. a fabricated table
 cat > "$d/steps.edn" <<'T'
 ;; :env ["ARBACE_IN_COMMENT"]
