@@ -697,45 +697,57 @@
     (default
       (fail "a top-level operation of no command: %s (form %d)" (.-Name o) i))))
 
+(go/func codeOf "codeOf is a code command's ci Code from its attributes, its body and its slots' counts not yet there.\n" ^{:tag (* ci/Code)} [^{:tag (* Op)} o]
+  (let [code (addr (lit ci/Code :FrameSize (conv uint64 (attrI o "frame")) :Variadic (!= (attrI o "variadic") 0) :RetF32 (!= (attrI o "ret-f32") 0)))]
+    (range [_ p (assert Vec (aget (.-Attrs o) "params"))]
+      (let [q (assert Vec p)]
+        (switch
+          (case [(and (== (aget q 0) (conv any (conv Kw "slot"))) (== (len q) 2))]
+            (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \i :Slot (conv int (assert int64 (aget q 1)))))))
+          (case [(and (== (aget q 0) (conv any (conv Kw "slot"))) (== (len q) 3))]
+            (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \f :Slot (conv int (assert int64 (aget q 1))) :F32 (!= (assert int64 (aget q 2)) 0)))))
+          (case [(and (== (aget q 0) (conv any (conv Kw "mem"))) (== (len q) 4))]
+            (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \m :Off (conv uint64 (assert int64 (aget q 1))) :T (assert string (aget q 2)) :Size (conv uint64 (assert int64 (aget q 3)))))))
+          (case [(and (== (aget q 0) (conv any (conv Kw "mem"))) (== (len q) 3))]
+            (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \m :Off (conv uint64 (assert int64 (aget q 1))) :Wide true :WT (wtype (assert string (aget q 2)))))))
+          (default
+            (fail "core.code: a parameter's binding %v" q)))))
+    (return code)))
+
 (go/method code "code loads a code command: the function's Code, its body the evaluator's over the region's operations.\n" [^{:tag (* Loader)} fl ^{:tag (* Op)} o]
+  (.body fl o (codeOf o)))
+
+(go/method body "body gives the code command o's Code its body and its slots' counts, and the function that Code.\n" [^{:tag (* Loader)} fl ^{:tag (* Op)} o ^{:tag (* ci/Code)} code]
   (let [f (aget (.-Funcs (.-P fl)) (attrI o "fn"))
         c (addr (lit cmd :fl fl :ni (conv int (attrI o "ni")) :nf (conv int (attrI o "nf")) :regs (lit (map string reg))))]
     (.assign c (.-Regions o))
     (when (!= (nativeOf o) nil)
       (set! (.-rec c) (lit (map (* Op) step))))
-    (let [code (addr (lit ci/Code :FrameSize (conv uint64 (attrI o "frame")) :Variadic (!= (attrI o "variadic") 0) :RetF32 (!= (attrI o "ret-f32") 0)))]
-      (range [_ p (assert Vec (aget (.-Attrs o) "params"))]
-        (let [q (assert Vec p)]
-          (switch
-            (case [(and (== (aget q 0) (conv any (conv Kw "slot"))) (== (len q) 2))]
-              (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \i :Slot (conv int (assert int64 (aget q 1)))))))
-            (case [(and (== (aget q 0) (conv any (conv Kw "slot"))) (== (len q) 3))]
-              (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \f :Slot (conv int (assert int64 (aget q 1))) :F32 (!= (assert int64 (aget q 2)) 0)))))
-            (case [(and (== (aget q 0) (conv any (conv Kw "mem"))) (== (len q) 4))]
-              (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \m :Off (conv uint64 (assert int64 (aget q 1))) :T (assert string (aget q 2)) :Size (conv uint64 (assert int64 (aget q 3)))))))
-            (case [(and (== (aget q 0) (conv any (conv Kw "mem"))) (== (len q) 3))]
-              (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \m :Off (conv uint64 (assert int64 (aget q 1))) :Wide true :WT (wtype (assert string (aget q 2)))))))
-            (default
-              (fail "core.code: a parameter's binding %v" q)))))
-      (set! (.-Body code) (.wrap c (.stmts c (aget (.-Regions o) 0))))
-      (when [nf (nativeOf o)] (!= nf nil)
-        (set! (.-Body code) (.attach Native c o nf (.-Body code))))
-      (set! (.-NI code) (+ (.-ni c) (.-nI c)))
-      (set! (.-NF code) (+ (.-nf c) (.-nF c)))
-      (set! (.-Code f) code)
-      (set! (.-Native f) nil)
-      (aset (.-Defined (.-L fl)) (.-ID f) true))))
+    (set! (.-Body code) (.wrap c (.stmts c (aget (.-Regions o) 0))))
+    (when [nf (nativeOf o)] (!= nf nil)
+      (set! (.-Body code) (.attach Native c o nf (.-Body code))))
+    (set! (.-NI code) (+ (.-ni c) (.-nI c)))
+    (set! (.-NF code) (+ (.-nf c) (.-nF c)))
+    (.define fl f code)))
+
+(go/method define [^{:tag (* Loader)} fl ^{:tag (* ci/Func)} f ^{:tag (* ci/Code)} code]
+  (set! (.-Code f) code)
+  (set! (.-Native f) nil)
+  (aset (.-Defined (.-L fl)) (.-ID f) true))
 
 (go/func LoadText "LoadText loads a unit's text into the program p: its loader (Entry and Start in its L), or the refusal.\n" [^{:tag (* ci/Prog)} p ^string text] :results [(* Loader) error]
+  ;; with an image sealed with its unit (native_bin.ae) the functions it has are built at their first need
+  (when (and (!= Native nil) (!= (.-unit Native) nil))
+    (return (loadSealed p Native text)))
   (let [(values forms err) (Read text)]
     (when (!= err nil)
       (return nil err))
     (when (or (== (len forms) 0) (not (isList (aget forms 0))) (!= (aget (assert List (aget forms 0)) 0) (conv any (conv Sym "core/unit"))))
       (return nil (fmt/Errorf "coreflat: no unit header")))
     (let [fl (NewLoader p)]
-      (return (.load fl forms)))))
+      (return (.load fl (fn [] (.Unit fl forms)))))))
 
-(go/method load [^{:tag (* Loader)} fl ^{:tag (slice any)} forms] :results [^{:tag (* Loader)} out ^error err]
+(go/method load "load runs f, which loads: the loader, or the refusal.\n" [^{:tag (* Loader)} fl ^{:tag (func [])} f] :results [^{:tag (* Loader)} out ^error err]
   (defer ((fn []
             (when [r (recover)] (!= r nil)
               (let [(values s ok) (assert string r)]
@@ -743,5 +755,5 @@
                   (set! (values out err) (values nil (fmt/Errorf "%s" s)))
                   (return))
                 (panic r))))))
-  (.Unit fl forms)
+  (f)
   (return fl nil))
