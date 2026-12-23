@@ -4859,6 +4859,14 @@ No program is as rustfmt prints it. The census against clippy on the same texts 
 equal; the two others are same-cast in ci-run/atomic-gcc.c (clippy 5, the census 0) and c2r-atomics.c (3, 0), the smallest program `4 as usize`:
 clippy asks for `4_usize` where the census leaves an unsuffixed literal untyped.
 
+**The record** (2026-12-23, main at c9232f3ce5 merged; volatile accesses printed as such): 147 programs translated of the sample's, 5471 changes
+(join 2947, break 975, indent 105; comma in 2318, delims in 40, other 1); `unused_unsafe` 21, `unnecessary_cast` 11, `unused_mut` 8, `deref_addrof` 2,
+the rest in test/core/k2/c2r-tools.tsv. Its casts are the f80 helpers' (`f80_fist(..) as i64`) and c2r-threads.c's two. Against §15.6.3's record: 786 counts, 785
+equal, the other c2r-threads.c's same-cast (clippy 2, the census 0). The gate's step is c2r-tools, the oracle tier beside c2r-rustc.
+
+**What the idiom's record says of it** (§15.6.3's, made again the same day): needless-return 9 to 0, same-cast 32 to 9, unused-unsafe 87 to 20, operations inside unsafe
+25955 to 25313. Twelve programs rise in some unsafe count, each one that names `volatile`: an access is now `read_volatile` or `write_volatile` of a raw address.
+
 **Whose layout it is.** c2r makes forms, repr/rust's printer the lines: join, break, indent and comma are the printer's (a block of one
 expression on one line, a method chain a call a line, a comma after the last argument of a broken call and none after a block arm), and are counted and
 named here, not changed: its round trips are another contract. Semicolons, delims and the lints are c2r's forms'.
