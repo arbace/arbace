@@ -11,8 +11,13 @@
 #  4. no pass: a step that fails; one behind a need that failed; one deferred for the disk (INCOMPLETE, 3); one whose input,
 #     another file of the tree, or HEAD changed while it ran (the run fails); a step over the memory budget (refused by the plan)
 #  5. a step that a store pass skips is reported so, never as run; a pass that does not read is no pass
-#  6. mutants: each rule taken out of a copy of bin/gate, and its control must fail there
-# About 6 minutes (a bin/gate start takes 3-4 s), one process. Usage: test/gate/steps-test.bash [GATE-SCRIPT]   (another bin/gate, the mutants')
+#  6. the store and the steps' environment, in a whole gate as in --steps (2026-12-23, the seed audit's findings): no pass of a step whose
+#     inputs gained a file while it ran; a kept output that is not the one recorded, or has no digest, a record without its log's
+#     digest: the step runs again; a step that ends 0 without a line of its :summary fails; the locale and the time zone are fixed;
+#     Go's own executables changed: the gate fails before a step
+#  7. mutants: each rule taken out of a copy of bin/gate, the runner or the planner, and its control must fail there
+# About 8 minutes (a bin/gate start takes 3-4 s), one process. Usage: test/gate/steps-test.bash [GATE-SCRIPT]   (another bin/gate, the mutants')
+# STEPS_TEST_ONLY=NAME: one control; STEPS_TEST_SED=FILE:::EXPRESSION: the toy's copy of FILE edited first (the mutants of the runner and planner)
 # needs: exe (the planner on stage 0)
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -28,13 +33,21 @@ no() { n=$((n + 1)); bad=$((bad + 1)); echo "FAIL $*"; }
 r=$t/root; mkdir -p "$r"/{bin,test/gate,test/oracle,test/c/host,seed,jdk/javac,arbace,go,overlay,x509roots,tamago/goroot,tools/godump,core,.tmp/tmp,target/seed/amd64} "$t"/{goroot/{src,test,bin},jdk}
 cp -r "$here/bin/lib" "$r/bin/"; cp "$gate" "$r/bin/gate"; cp "$here/bin/gate-lane" "$here/bin/heavy-lock" "$r/bin/"; chmod +x "$r/bin/gate"
 for f in plan crops lanes clean; do cp "$here/test/gate/$f.ae" "$r/test/gate/"; done
+if [ -n "${STEPS_TEST_SED:-}" ]; then
+  f=${STEPS_TEST_SED%%:::*}; cp "$r/$f" "$t/unedited"; sed -i -E "${STEPS_TEST_SED#*:::}" "$r/$f"
+  cmp -s "$r/$f" "$t/unedited" && { echo "STEPS_TEST_SED changes nothing in $f"; exit 0; }   # (a pass here is a mutant that survives)
+fi
 echo 1 > "$r/test/gate/epoch"; echo '{:caches []}' > "$r/test/gate/caches.edn"; : > "$r/test/gate/ancestors-arbace-2026.txt"
 : > "$r/test/c/host/headers.sha256"; echo x > "$r/test/oracle/frozen-jar.sha256"; echo x > "$r/jdk/javac/platform.sha256"; echo '()' > "$r/arbace/a.ae"
+# (a toolchain with a bin/go of its own, and a stage 0 with the digests of its executables, one small file for all: what
+# bin/lib/seed-go.bash's seed_go_tools_check and seed_go_exes_whole look at)
+mkdir -p "$r/lib" "$r/core/skip"; echo l > "$r/lib/a.txt"; echo z > "$r/core/skip/z"; printf '#!/bin/sh\n' > "$t/goroot/bin/go"; chmod +x "$t/goroot/bin/go"
 echo go-toy > "$t/goroot/VERSION"; echo p > "$t/goroot/src/p.go"; echo q > "$t/goroot/test/q.go"
 tree() { (cd "$t/goroot" && find "$@" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64); }
 echo "$(tree VERSION src)  go-toy" > "$r/seed/goroot.sha256"; echo "$(tree test)" > "$r/seed/goroot-test.sha256"; echo "seed0  x" > "$r/seed/arbace-seed-go.tar.xz.sha256"
 # (a symbolic link: a hard link has stage 0's age, and a gate running in this checkout prunes .tmp/tmp of files older than two days)
 ln -s "$exe" "$r/target/seed/amd64/arbace"; echo seed0 > "$r/target/seed/seed.sha256"
+echo n > "$r/target/seed/note"; printf 'of x\n%s 2 note\n' "$(sha256sum < "$r/target/seed/note" | cut -c1-64)" > "$r/target/seed/exes.sha256"
 fake() { printf '#!/bin/bash\n%s\n' "$2" > "$r/bin/$1"; chmod +x "$r/bin/$1"; }
 fake markers-check 'echo "markers: ok"'
 fake seed 'case $1 in --kept) echo kept ;; --check) echo pinned ;; *) echo "stage 0 kept" ;; esac'
@@ -53,6 +66,8 @@ cat > "$r/test/gate/steps.edn" <<'EOT'
   {:name e1 :phase :essential :mem-gib 1 :cmd "bin/tool e1" :inputs [:core]}
   {:name e2 :phase :essential :mem-gib 1 :cmd "bin/tool e2" :inputs [:core] :chain c}
   {:name e3 :phase :essential :mem-gib 1 :cmd "bin/tool e3" :inputs [:core] :chain c :needs [e2 b1]}
+  {:name d1 :phase :essential :mem-gib 1 :cmd "bin/tool d1" :inputs ["core/" "!core/skip/" "lib/*.txt"]}
+  {:name s1 :phase :essential :mem-gib 1 :cmd "bin/tool s1; [ -f .tmp/silent ] || echo judged 1 of 1" :inputs [:core] :summary ["^judged" 1]}
   {:name f1 :phase :full :mem-gib 1 :cmd "bin/tool f1" :inputs [:core] :subsumes [e1]}
   {:name late :phase :full :mem-gib 1 :cmd "bin/tool late" :inputs [:core] :chain l :start-after f1}
   {:name out :phase :full :mem-gib 1 :cmd "bin/tool out; echo $RANDOM$RANDOM > $GATE_OUT/v" :inputs [:core] :outputs true}
@@ -76,7 +91,7 @@ G() {  # G [VAR=V...] -- ARG...: the toy's gate
      ${ev[@]+"${ev[@]}"} timeout 300 bin/gate "$@") > "$t/out" 2>&1; st=$?; }
 ran() { LC_ALL=C sort "$t/ran/log" | tr '\n' ' ' | sed 's/ $//'; }
 passes() { (cd "$store" 2>/dev/null && ls -d */*.edn 2>/dev/null | cut -d/ -f1 | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//'); }
-fresh() { rm -rf "${store:?}" "${t:?}/hook"; mkdir -p "$t/hook"; echo 104857600 > "$t/free"; (cd "$r" && git reset -q --hard "${1:-main}" && git clean -qfd && rm -f core/a.o); }
+fresh() { rm -rf "${store:?}" "${t:?}/hook"; mkdir -p "$t/hook"; echo 104857600 > "$t/free"; (cd "$r" && rm -f .tmp/silent && git reset -q --hard "${1:-main}" && git clean -qfd && rm -f core/a.o); }
 says() { grep -qE -- "$1" "$t/out"; }
 show() { sed 's/^/     | /' "$t/out" | tail -"${1:-12}"; }
 want() { echo "status $st (want $1), ran [$(ran)] (want [$2]), passes [$(passes)] (want [$3])"; }
@@ -162,12 +177,61 @@ if go cut; then
   G -- --steps e1; is 0 "e1" "e1" '^ +ok +e1' "an empty pass is no pass: the step runs again"
 fi
 
-# ---- 6. the mutants (of this checkout's bin/gate alone)
+# ---- 6. the store, the verdict and the environment, in the whole gate too
+all="b1 d1 e1 e2 e3 s1"   # what the essential gate runs here (its passes: the same without the build b1)
+if go added; then
+  fresh; echo 'echo x > core/new' > "$t/hook/d1"; G --
+  is 0 "$all" "e1 e2 e3 s1" 'pass of d1 not recorded: its inputs changed while it ran: core/new: ADDED' "a whole gate, a file added under a step's inputs while it ran: no pass of it, the others' recorded"
+  fresh; echo 'echo x > lib/b.txt' > "$t/hook/d1"; G --
+  is 0 "$all" "e1 e2 e3 s1" 'pass of d1 not recorded.*lib/b.txt: ADDED' "one that a rule with a star selects: the same"
+  fresh; echo 'rm core/other' > "$t/hook/d1"; G --; is 0 "$all" "e1 e2 e3 s1" 'pass of d1 not recorded.*core/other' "one removed: the same"
+  fresh; echo 'mkdir -p core/skip; echo x > core/skip/a; echo x > lib/b.md' > "$t/hook/d1"; G --
+  is 0 "$all" "d1 e1 e2 e3 s1" '^== gate passed' "files that the rules leave out, or do not name: its pass is recorded"
+fi
+if go outs; then
+  fresh; G -- --steps use; is 0 "out use" "out use" '^== gate --steps passed' "a producer and its consumer"
+  k=$(basename "$(ls "$store"/out/*.edn)" .edn); grep -q ":out-sha256 \"[0-9a-f]\{64\}\"" "$store/out/$k.edn" && ok "the producer's record has its output's digest" || no "the record: $(cat "$store/out/$k.edn")"
+  G -- --steps use; is 0 "" "out use" '^ +skipped +use ' "both skipped, the output put back"
+  echo damaged > "$store/out/$k.out/v"; G -- --steps out
+  is 0 "out" "out use" '^ +ok +out ' "a kept output changed in the store: no pass, the producer runs again"
+  G -- --plan --steps out; says 'skip +out ' && ok "and its new pass stands" || { no "the new pass"; show; }
+  echo damaged > "$store/out/$k.out/v"; G -- --plan --steps out; says 'run +out .*keeps an output that is not the one it recorded' && ok "the plan says why" || { no "the plan's reason"; show; }
+  sed -i 's/ :out-sha256 "[0-9a-f]*"//' "$store/out/$k.edn"; G -- --plan --steps out; says 'run +out .*no :out-sha256' && ok "a kept output without a digest: no pass" || { no "an output without a digest"; show; }
+fi
+if go nolog; then
+  fresh; G -- --steps e1; sed -i 's/ :log-sha256 "[0-9a-f]*"//' "$store"/e1/*.edn; rm -f "$store"/e1/*.log
+  G -- --steps e1; is 0 "e1" "e1" '^ +ok +e1' "a record without its log's digest, no log beside it: no pass, the step runs again"
+fi
+if go summary; then
+  fresh; : > "$r/.tmp/silent"; G --
+  is 1 "$all" "d1 e1 e2 e3" 'FAILED +s1 .*ENDED 0 WITHOUT A LINE OF ITS :summary \(\^judged\)' "a step that ends 0 without a line of its :summary: FAILED in a whole gate, no pass"
+  rm -f "$r/.tmp/silent"; G -- --steps s1; is 0 "s1" "d1 e1 e2 e3 s1" '^ +ok +s1 ' "with it: ok"
+fi
+if go locale; then
+  fresh; echo 'env | grep -E "^(LANG|LANGUAGE|LC_[A-Z]*|TZ|CHARSET)=" | sort > "'"$t"'/ran/env"' > "$t/hook/e1"
+  G LANG=de_DE.UTF-8 LC_ALL=tr_TR.UTF-8 LC_NUMERIC=de_DE.UTF-8 LC_COLLATE=en_US.UTF-8 LANGUAGE=de TZ=Asia/Tokyo -- --steps e1
+  [ "$st" = 0 ] && [ "$(tr '\n' ' ' < "$t/ran/env")" = "LANG=C.UTF-8 TZ=UTC " ] && ok "a step sees LANG C.UTF-8 and TZ UTC, nothing else of the caller's locale" \
+    || { no "the step's locale: status $st, $(tr '\n' ' ' < "$t/ran/env")"; show; }
+fi
+if go gotools; then
+  fresh; printf 'seed_go_tools_check() { echo "bin/seed: $1 changed" >&2; return 1; }\n' >> "$r/bin/lib/seed-go.bash"; G --
+  is 1 "" "" 'outside: FAILED: bin/seed: .*goroot changed' "Go's own executables changed: the whole gate fails before a step"
+fi
+
+# ---- 7. the mutants (of this checkout's bin/gate, runner and planner alone)
 if [ -z "$only" ] && [ $# = 0 ]; then
   mutant() {  # mutant CONTROL SED-EXPR WHAT: bin/gate with SED-EXPR applied must fail CONTROL
     sed -E "$2" "$gate" > "$t/mutant" && chmod +x "$t/mutant"
     if cmp -s "$gate" "$t/mutant"; then no "mutant ($3): the expression changes nothing"; return; fi
     if STEPS_TEST_ONLY=$1 TMPDIR=$t "$0" "$t/mutant" > "$t/mutant.out" 2>&1; then no "mutant survives ($3): the control $1 passes"; else ok "mutant caught by $1: $3 ($(grep -c '^FAIL' "$t/mutant.out") failed)"; fi; }
+  mutant2() {  # mutant2 CONTROL FILE SED-EXPR WHAT: the toy's FILE with SED-EXPR applied must fail CONTROL
+    if STEPS_TEST_SED="$2:::$3" STEPS_TEST_ONLY=$1 TMPDIR=$t "$0" "$gate" > "$t/mutant.out" 2>&1; then no "mutant survives ($4): $(tail -1 "$t/mutant.out")"
+    else ok "mutant caught by $1: $4 ($(grep -c '^FAIL' "$t/mutant.out") failed)"; fi; }
+  mutant2 added bin/lib/gate-run.bash '/MUTANT:added/d' "an added file not looked for"
+  mutant2 outs test/gate/plan.ae 's/^( +)bad-out \(when .*MUTANT:out-plan$/\1bad-out nil/' "a kept output's digest not asked by the plan"
+  mutant2 nolog test/gate/plan.ae '/MUTANT:log-digest/d' "a record without its log's digest taken for a pass"
+  mutant2 summary bin/lib/gate-run.bash '/MUTANT:summary/d' "a missing :summary line not a failure"
+  mutant locale '/MUTANT:locale/d' "the caller's locale and time zone passed on"
   mutant dirty '/MUTANT:clean-tree/d' "the clean tree not asked"
   mutant env '/MUTANT:env/d' "a variable no key holds dropped in silence, as in a whole gate"
   mutant changed '/MUTANT:tree-at-record/d' "the tree not looked at again before a pass is recorded"

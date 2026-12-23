@@ -116,13 +116,13 @@ plan_inputs() {  # plan_inputs DIR: DIR/files.sha256, DIR/hosts.edn and DIR/ance
   git rev-list HEAD > "$d/ancestors.txt" 2>"$d/ancestors.err" || : > "$d/ancestors.txt"
   # GGS12 (a) (doc/GREAT-GREAT-SURVEY.md §3.1 H9): and arbace-2026's commits whose runs count after the cut, a committed list
   grep -v '^#' test/gate/ancestors-arbace-2026.txt >> "$d/ancestors.txt" 2>>"$d/ancestors.err" || :
-  find . \( -path ./.git -o -path ./.tmp -o -path ./target -o -path ./.claude \) -prune -o -type f -printf '%P\n' \
+  tree_find f \
     | LC_ALL=C sort | xargs -d '\n' sha256sum > "$d/files.sha256" || return 1
   # queue 023, report 022 finding 9: a symbolic link is keyed by its target's text (the SHA-256 of
   # readlink's output: find -type f skipped it, so no key held it); a name sha256sum escapes (a backslash or
   # a newline in it: its line starts with \ and gate.plan's fixed columns would misread it) refuses the plan
   local l
-  find . \( -path ./.git -o -path ./.tmp -o -path ./target -o -path ./.claude \) -prune -o -type l -printf '%P\n' \
+  tree_find l \
     | LC_ALL=C sort | while IFS= read -r l; do
         printf '%s  %s\n' "$(readlink -- "$l" | tr -d '\n' | sha256sum | cut -c1-64)" "$l"
       done >> "$d/files.sha256" || return 1
@@ -272,27 +272,65 @@ mem_of() {  # mem_of NAME FIELD: a number of NAME.mem
 # :key is KEY, the name it is kept under (a record copied or written by hand under another key is not its pass).
 # LOG (GTS95 (b)): the record's :log-sha256 is the digest of its log, when there is one: LOG, by default FILE's
 # KEY.log beside it (a record and a log that do not belong together, e.g. a log replaced or cut, are no pass)
-pass_reads() {  # pass_reads FILE [NAME [KEY [LOG]]]
+# OUT (2026-12-23, the seed audit's finding 2): the kept output likewise, by default FILE's KEY.out: the record's :out-sha256 is its
+# digest (out_sha); an output whose record has no digest, and a digest whose output is gone, are no pass
+pass_reads() {  # pass_reads FILE [NAME [KEY [LOG [OUT]]]]
   [ -s "$1" ] || return 1
   head -c 9 "$1" | grep -q '^{:step "' || return 1
   [ -z "${2:-}" ] || head -1 "$1" | grep -qF "{:step \"$2\" :key \"${3:-}" || return 1
   [ -z "${3:-}" ] || head -1 "$1" | grep -qF "{:step \"$2\" :key \"$3\"" || return 1
   grep -q ':log-sha256 "[0-9a-f]\{64\}"' "$1" && [ "$(tail -c 2 "$1")" = "}" ] || return 1
   ! tr '\n' ' ' < "$1" | grep -qE '(^|[ {]):[a-z0-9-]+[[:space:]]*(}|[[:space:]]:[a-z])' || return 1
-  local log=${4:-}
+  local log=${4:-} out=${5:-} od
+  [ -n "$out" ] || case $1 in *.edn) out=${1%.edn}.out ;; esac
+  od=$(sed -n 's/.*:out-sha256 "\([0-9a-f]\{64\}\)".*/\1/p' "$1" | head -1)
+  if [ -n "$od" ] || { [ -n "$out" ] && [ -e "$out" ]; }; then [ -n "$out" ] && [ "$(out_sha "$out")" = "$od" ] || return 1; fi   # MUTANT:out-read
   [ -n "$log" ] || case $1 in *.edn) log=${1%.edn}.log ;; esac
   [ -n "$log" ] && [ -e "$log" ] || return 0
   [ "$(sha256sum < "$log" | cut -c1-64)" = "$(sed -n 's/.*:log-sha256 "\([0-9a-f]\{64\}\)".*/\1/p' "$1" | head -1)" ]
 }
+# tree_find TYPE: the tree's files (f) or symbolic links (l) the plan keys, one a line: outside .git, .tmp, target and .claude
+tree_find() {
+  find . \( -path ./.git -o -path ./.tmp -o -path ./target -o -path ./.claude \) -prune -o -type "$1" -printf '%P\n'
+}
+# inputs_added NAME: the files of the tree now that the plan did not see (files.sha256) and NAME's rules select (plan/NAME.rules, the
+# planner's rule-lines: the last rule of a group that matches decides). A file under arbace/ that the step's load closure leaves out
+# counts too: the closure was taken before the file was there. Status 1 when the tree cannot be listed
+inputs_added() {
+  { (cd "$root" && tree_find f && tree_find l) > "$logs/$1.tree-now" && [ -s "$logs/$1.tree-now" ]; } || return 1
+  cut -c67- "$logs/files.sha256" | awk 'NR == FNR { seen[$0] = 1; next } !($0 in seen)' - "$logs/$1.tree-now" > "$logs/$1.tree-new" || return 1
+  rm -f "${logs:?}/$1.tree-now"
+  [ -s "$logs/$1.tree-new" ] || return 0
+  [ -f "$logs/plan/$1.rules" ] || { echo "no plan/$1.rules"; return 1; }
+  awk -F'\t' 'NR == FNR { n++; g[n] = $1; s[n] = $2; k[n] = $3; t[n] = $4; next }
+    { split("", on)
+      for (i = 1; i <= n; i++)
+        if (k[i] == "dir" ? index($0, t[i]) == 1 : k[i] == "name" ? $0 == t[i] : $0 ~ t[i]) on[g[i]] = (s[i] == "+")
+      for (x in on) if (on[x]) { print; break } }' "$logs/plan/$1.rules" "$logs/$1.tree-new"
+}
 # inputs_unchanged NAME (queue 023, report 022 finding 2): the plan's file, pin and logic lines of NAME
 # (plan/NAME.inputs, hashed when the plan was made) hashed again: a file edited while the step ran (in this
 # worktree, by another agent or step) means the run tested other content than its key's, NAME.recheck
-# names the files. The hosts' identities and the :uses digests are not hashed again
+# names the files. The hosts' identities and the :uses digests are not hashed again.
+# 2026-12-23 (the seed audit's finding 1): nor may a file its rules select be new (inputs_added), or a pin the plan had as missing be
+# there now. A file changed and put back within the step is not seen: both digests are the plan's
 inputs_unchanged() {
+  local p st=0
+  : > "$logs/$1.recheck"
   awk '($1 == "file" || $1 == "pin" || $1 == "logic") && $2 != "missing" { p = $0; sub(/^[a-z]+ [0-9a-f]+ /, "", p); print $2 "  " p }' \
     "$logs/plan/$1.inputs" > "$logs/$1.recheck.sha256" || return 1
-  [ -s "$logs/$1.recheck.sha256" ] || return 0
-  (cd "$root" && sha256sum -c "$logs/$1.recheck.sha256") > "$logs/$1.recheck" 2>&1
+  if [ -s "$logs/$1.recheck.sha256" ]; then
+    (cd "$root" && sha256sum -c "$logs/$1.recheck.sha256") > "$logs/$1.recheck" 2>&1 || st=1
+  fi
+  while IFS= read -r p; do
+    [ -z "$p" ] || [ ! -e "$root/$p" ] || { echo "$p: ADDED (missing in the plan)" >> "$logs/$1.recheck"; st=1; }
+  done <<< "$(sed -nE 's/^(pin|logic) missing //p' "$logs/plan/$1.inputs")"
+  # (a run of the gate's own tests without a plan of files has none to compare)
+  if [ -f "$logs/files.sha256" ]; then
+    inputs_added "$1" > "$logs/$1.added" || { echo "the tree's files not compared with the plan's" >> "$logs/$1.recheck"; st=1; }
+    [ ! -s "$logs/$1.added" ] || { sed 's/$/: ADDED/' "$logs/$1.added" >> "$logs/$1.recheck"; st=1; }   # MUTANT:added
+  fi
+  return $st
 }
 record_pass() {  # record_pass NAME: its pass in the store at its key (GTS7 (a)), with its outputs (GT5)
   # queue 023, report 022 finding 2: not recorded when an input changed while the step ran (its key is the
@@ -308,7 +346,7 @@ record_pass() {  # record_pass NAME: its pass in the store at its key (GTS7 (a))
   # checked under its temporary name before any is renamed, so that a failure to write (at a key that has a
   # pass already: --rerun, the canary) leaves the old record with its own log; then the old record removed,
   # the companions renamed, the record last (a failure there leaves no pass, never one with another's log)
-  local name=$1 k=${key[$1]} d=$store/$1 t f secs cpu rss tree
+  local name=$1 k=${key[$1]} d=$store/$1 t f secs cpu rss tree osha=
   mkdir -p "$d" || return 1
   t=$d/.$k.$$
   rm -rf "${t:?}".*
@@ -318,17 +356,18 @@ record_pass() {  # record_pass NAME: its pass in the store at its key (GTS7 (a))
   if [ "${outputs[$name]}" = yes ]; then
     cp -a "$logs/out/$name" "$t.out.tmp" && diff -rq "$logs/out/$name" "$t.out.tmp" > "$t.diff.tmp" \
       && rm -f "$t.diff.tmp" || { rm -rf "${t:?}".*; return 1; }
+    osha=" :out-sha256 \"$(out_sha "$t.out.tmp")\""
   fi
   # review 001, finding 5: a number not measured is nil, so that the record is a whole map (an empty value
   # made it odd-length, which the Clojure reader rejects)
   secs=$(cat "$logs/$name.secs" 2>"$logs/mem-of.err") cpu=$(mem_of "$name" cpu-s) rss=$(mem_of "$name" maxrss-kib) \
     tree=$(mem_of "$name" tree-peak-kib)
-  printf '{:step "%s" :key "%s" :commit "%s" :dirty %s :worktree "%s" :date "%s"\n :secs %s :cpu-s %s :maxrss-kib %s :tree-peak-kib %s\n :log-sha256 "%s"%s}\n' \
+  printf '{:step "%s" :key "%s" :commit "%s" :dirty %s :worktree "%s" :date "%s"\n :secs %s :cpu-s %s :maxrss-kib %s :tree-peak-kib %s\n :log-sha256 "%s"%s%s}\n' \
     "$name" "$k" "$commit" "$dirty" "$root" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${secs:-nil}" \
     "${cpu:-nil}" "${rss:-nil}" "${tree:-nil}" \
-    "$(sha256sum < "$logs/$name.log" | cut -c1-64)" \
+    "$(sha256sum < "$logs/$name.log" | cut -c1-64)" "$osha" \
     "$([ -n "${GATE_CLEAN_INNER:-}" ] && echo ' :clean true')" > "$t.edn.tmp" \
-    && pass_reads "$t.edn.tmp" "$name" "$k" "$t.log.tmp" || { rm -rf "${t:?}".*; return 1; }
+    && pass_reads "$t.edn.tmp" "$name" "$k" "$t.log.tmp" "$t.out.tmp" || { rm -rf "${t:?}".*; return 1; }
   rm -f "$d/$k.edn" || { rm -rf "${t:?}".*; return 1; }
   for f in log inputs out; do
     [ -e "$t.$f.tmp" ] || continue
@@ -369,11 +408,18 @@ out_sha() {
 pass_desc() {
   sed -n -e 's/.*:key "\([0-9a-f]\{12\}\)[0-9a-f]*".*:commit "\([0-9a-f]\{0,8\}\)[^"]*".*:worktree "\([^"]*\)" :date "\([^"]*\)".*/passed at \1, \2, \4, \3/p' "$1"
 }
-# restore_out NAME: a skipped step's outputs put back from its pass
+# restore_out NAME: a skipped step's outputs put back from its pass, the copy's digest the record's :out-sha256 (what the store holds may
+# have changed since the plan read it: 2026-12-23, the seed audit's finding 2); else nothing is put back, status 1
 restore_out() {
   [ "${outputs[$1]}" = yes ] || return 0
+  local e=$store/$1/${key[$1]} od
   rm -rf "${logs:?}/out/$1"; mkdir -p "$logs/out"
-  [ -d "$store/$1/${key[$1]}.out" ] && cp -a "$store/$1/${key[$1]}.out" "$logs/out/$1"
+  [ -d "$e.out" ] && cp -a "$e.out" "$logs/out/$1" || { echo "gate: $1: its pass has no output to put back ($e.out)" >&2; return 1; }
+  od=$(sed -n 's/.*:out-sha256 "\([0-9a-f]\{64\}\)".*/\1/p' "$e.edn" | head -1)
+  [ -n "$od" ] && [ "$(out_sha "$logs/out/$1")" = "$od" ] && return 0   # MUTANT:out-restore
+  rm -rf "${logs:?}/out/$1"
+  echo "gate: $1: the output its pass kept is not the one it recorded ($e.out, :out-sha256): not put back; run it again (bin/gate --rerun, or remove the pass)" >&2
+  return 1
 }
 # build_cached NAME: a build step's directory exists at its key (GTS57 (a)); the scripts' own checks
 build_cached() {
@@ -453,6 +499,8 @@ run_one() {  # run_one NAME: a step of the plan, as decided (once: a build of th
   # GD4 (GDS12 (a)): a step whose log or outputs say "No space left on device" fails (a full disk's corrupt saves are no
   # pass), whatever its status; NAME.enospc names where
   if enospc "$n" && [ $st = 0 ]; then st=28; echo $st > "$logs/$n.status"; fi
+  # a step that ends 0 without a line of its :summary (its judge printed no verdict) fails
+  if [ $st = 0 ] && ! summary_held "$n"; then st=65; echo $st > "$logs/$n.status"; fi   # MUTANT:summary
   [ -n "$aud" ] && audit_compare "$n" "$st"
   if [ $st = 0 ]; then rotation_note "$n" pass; else rotation_note "$n" fail; judge_note "$n"; fi
   if [ $st = 0 ] && [ "${dec[$n]}" = run ]; then
@@ -541,6 +589,12 @@ judge_note() {
   done
   return 0
 }
+# summary_held NAME: the log has a line of the step's :summary, or the table gives it none (2026-12-23, the seed audit's finding 3: a check
+# whose tool ended early with status 0, judging nothing, was reported ok, its missing line seen by nobody). NAME.nosummary: the pattern
+summary_held() {
+  rm -f "${logs:?}/$1.nosummary"
+  [ "${sum_re[$1]:--}" = - ] || grep -qE -- "${sum_re[$1]}" "$logs/$1.log" || { echo "${sum_re[$1]}" > "$logs/$1.nosummary"; return 1; }
+}
 report() {  # report NAME: a step's outcome, times, memory and summary lines
   local n=$1 s w st b wt
   if [ ! -f "$logs/$n.status" ]; then
@@ -594,6 +648,7 @@ report() {  # report NAME: a step's outcome, times, memory and summary lines
   fi
   local ns=
   [ -f "$logs/$n.enospc" ] && ns="; NO SPACE LEFT ON DEVICE in $(cat "$logs/$n.enospc"): no pass recorded"
+  [ -f "$logs/$n.nosummary" ] && ns="$ns; ENDED 0 WITHOUT A LINE OF ITS :summary ($(cat "$logs/$n.nosummary")): it judged nothing, or the pattern in test/gate/ is not its lines': no pass recorded"
   if [ "$st" = 0 ]; then
     echo "   ok  $n ($w$au)"
   else
@@ -607,7 +662,9 @@ pre_step() {  # pre_step NAME REGEX LINES CMD...: before the plan, one after the
   # (queue 655: pre_heavy=yes, the caller's, runs it as the plan runs a :heavy true step, under GATE_HEAVY_CMD with
   # ARBACE_HEAVY_HELD=1 inside, its admission GATE_STEP_MEM_GIB as HEAVY_MEM_GIB: bin/gate's stage0 when it builds)
   local name=$1 re=$2 nl=$3; shift 3
-  step "$name" "${pre_heavy:-}" "$@"; sum_re[$name]=$re sum_n[$name]=$nl; report "$name"
+  step "$name" "${pre_heavy:-}" "$@"; sum_re[$name]=$re sum_n[$name]=$nl
+  [ "$(cat "$logs/$name.status")" != 0 ] || summary_held "$name" || echo 65 > "$logs/$name.status"
+  report "$name"
   if [ "$(cat "$logs/$name.status")" != 0 ]; then
     tail -20 "$logs/$name.log"; echo "== gate FAILED ($(secs "$start"))"; exit 1
   fi
@@ -620,6 +677,14 @@ stage0_builds() {
   if [ "${ARBACE_SEED_FORCE:-}" = 1 ]; then echo "ARBACE_SEED_FORCE=1"; return 0; fi
   "$root/bin/seed" --kept "$1" 2>&1 && return 1
   return 0
+}
+# stage0_whole DIR: the executables of the stage 0 in DIR hashed once, at a gate run's start, against the digests written when they were
+# made (bin/lib/seed-go.bash's seed_go_exes_whole, seed-audit-1223: about a second a GB; the gate's own build is hashed by bin/arbace-go
+# --gate-build); why not on stdout, status 1. A checkout whose seed-go.bash has no such function yet: status 0, as before it
+stage0_whole() {
+  ( . "$root/bin/lib/seed-go.bash" || exit 1
+    declare -F seed_go_exes_whole > /dev/null || exit 0
+    seed_go_exes_whole "$1" 2>&1 )
 }
 chain_steps() {  # chain_steps PHASE CHAIN: its steps in the plan's order
   local n

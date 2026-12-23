@@ -694,11 +694,11 @@ steps_env_ok() {
   exit 2
 }
 # gate_pass_env NAME: the environment's own, passed on to the steps though the tree's scripts name them: who and where (the shell's, the
-# terminal's, the locale's), and the few the gate or a rule of its own handles (GOCACHE where Go's cache is, never what a build makes;
+# terminal's; LANG and TZ as gate_fixed_env set them), and the few the gate or a rule of its own handles (GOCACHE where Go's cache is, never what a build makes;
 # CGO_ENABLED set above; JDK jdk26u's tree, held to its pin by the outside step; the toolchains' names by gate_pin_vars, below)
 gate_pass_env() {
   case $1 in
-    PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|SHLVL|_|HOSTNAME|TERM|COLUMNS|LINES|MAIL|EDITOR|PAGER|LANG|LANGUAGE|LC_*|TZ|TMPDIR|CHARSET|MAKEFLAGS|MAKELEVEL|MAKEFILES|MFLAGS) return 0 ;;
+    PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|SHLVL|_|HOSTNAME|TERM|COLUMNS|LINES|MAIL|EDITOR|PAGER|LANG|TZ|TMPDIR|MAKEFLAGS|MAKELEVEL|MAKEFILES|MFLAGS) return 0 ;;
     GOCACHE|CGO_ENABLED|JDK|JDK_SRC) return 0 ;;
     *) case " ${gate_pin_vars-} " in *[[:space:]]"$1"[[:space:]]*) return 0 ;; esac; return 1 ;;
   esac
@@ -712,7 +712,7 @@ gate_env_read() {
   [ ${#rest[@]} -gt 0 ] || return 0
   # (its list not written, a full disk: every one of them is taken for read)
   printf '%s\n' "${rest[@]}" > "$TMPDIR/gate-env.$$" && [ "$(wc -l < "$TMPDIR/gate-env.$$")" = ${#rest[@]} ] || { printf '%s\n' "${rest[@]}"; return 0; }
-  { grep -xE 'GO[A-Z0-9]+' "$TMPDIR/gate-env.$$"
+  { grep -xE 'C?GO[A-Z0-9_]+' "$TMPDIR/gate-env.$$"   # (as bin/lib/seed-go.bash's seed_go_env_clear on seed-audit-1223: GO_EXTLINK_ENABLED, CGO_CFLAGS)
     (cd "$root" && grep -rhowF -f "$TMPDIR/gate-env.$$" bin arbace go overlay tools test --include='*.ae' --include='*.go' --include='*.bash' --include='*.sh' --include='*.py'
      find bin tools test -type f ! -name '*.*' -exec grep -howF -f "$TMPDIR/gate-env.$$" {} +) 2>"$TMPDIR/gate-env.err"
     rm -f "$TMPDIR/gate-env.$$"; } | LC_ALL=C sort -u
@@ -738,6 +738,15 @@ gate_scrub_env() {
   steps_env_ok "${dropped[*]}"   # MUTANT:env
   [ ${#dropped[@]} -eq 0 ] || echo "gate: the environment's ${dropped[*]} dropped (no key holds them; doc/GATE-SURVEY.md, queue 023)" >&2
 }
+# gate_fixed_env: the locale and the time zone of every step, whoever calls: C.UTF-8 and UTC, no LC_* of the caller's (LC_COLLATE, LC_ALL
+# order a list, LC_NUMERIC writes a number's point, TZ a file's date: in no key, so a pass must not depend on the caller's). In
+# every mode, the clean run's inner gate and --pins included; a step's own LC_ALL=C stands
+gate_fixed_env() {
+  local v
+  for v in $(compgen -e); do case $v in LC_*|LANGUAGE|CHARSET) unset "$v" ;; esac; done
+  export LANG=C.UTF-8 TZ=UTC
+}
+gate_fixed_env   # MUTANT:locale
 if [ -z "${GATE_CLEAN_INNER:-}" ] && [ -z "$pins" ] && { [ -z "$clean" ] || [ -n "$plan_only" ]; }; then
   gate_scrub_env
 fi
@@ -906,6 +915,13 @@ gate_crop_pins_list() {  # gate_crop_pins_list TABLE
       line[++np] = k "\t" w "\t" c; key[np] = k }
     END { for (i = 1; i <= np; i++) if (isnew[key[i]] && gated[key[i]]) print line[i] }' "$1"
 }
+# gate_go_tools WHO GOROOT PIN: Go's own executables (bin/go, the compiler, the linker), which no pin in git names, are those first seen on
+# this host under the pin (bin/lib/seed-go.bash's seed_go_tools_check, seed-audit-1223); said when the checkout has no such check yet
+gate_go_tools() {
+  declare -F seed_go_tools_check > /dev/null || { echo "$1: Go's own executables: not checked (no seed_go_tools_check in bin/lib/seed-go.bash)"; return 0; }
+  if seed_go_tools_check "$2" "$3" 2>"$TMPDIR/gate-go-tools.err"; then echo "$1: Go's own executables unchanged on this host"
+  else echo "$1: FAILED: $(tail -1 "$TMPDIR/gate-go-tools.err")"; return 1; fi
+}
 # clean_pins [FILE]: what the clean run takes from outside its clone, checked by its pins (§7):
 # the seed (bin/seed --check --fetch, GG1), arbace-2026's frozen tree (bin/arbace-2026, GG2), TamaGo's go (seed/goroot.sha256), jdk26u and the JDK build tree's platform (jdk/javac/platform.sha256),
 # with --oracle (JO4, JDO6 (a)) the frozen jar (test/oracle/frozen-jar.sha256, when FROZEN_JAR gives it: else the clone builds
@@ -924,6 +940,7 @@ clean_pins() {
   have=$(seed_go_goroot_hash "$g") || have=none
   if [ "$have" = "$ph" ] && [ "$(head -1 "$g/VERSION")" = "$pv" ]; then echo "pins: TamaGo's go $g, $pv, its sources $(echo "$have" | cut -c1-16): seed/goroot.sha256's"
   else echo "pins: FAILED: TamaGo's go $g is $(head -1 "$g/VERSION" 2>"$TMPDIR/pins.err") with sources $have; seed/goroot.sha256 pins $pv, $ph"; st=1; fi
+  gate_go_tools pins "$g" "$ph" || st=1
   # $GOROOT/test (GTS50 (a)): pinned by seed/goroot-test.sha256 (the steps that read it declare it)
   gt=$(seed_go_test_hash "$g" 2>"$TMPDIR/pins.err") || gt=none
   tp=$(grep -v '^#' "$root/seed/goroot-test.sha256" 2>"$TMPDIR/pins.err" | awk 'NF {print $1; exit}')
@@ -1073,6 +1090,7 @@ outside_pins() {
   if [ "$have" = "$ph" ] && [ "$(head -1 "$g/VERSION" 2>"$TMPDIR/outside-pins.err")" = "$pv" ]; then
     echo "outside: TamaGo's go $g, $pv, its sources seed/goroot.sha256's"
   else echo "outside: FAILED: TamaGo's go $g is $(head -1 "$g/VERSION" 2>"$TMPDIR/outside-pins.err") with sources $have; seed/goroot.sha256 pins $pv, $ph"; st=1; fi
+  gate_go_tools outside "$g" "$ph" || st=1
   gt=$(seed_go_test_hash "$g" 2>"$TMPDIR/outside-pins.err") || gt=none
   tp=$(grep -v '^#' "$root/seed/goroot-test.sha256" 2>"$TMPDIR/outside-pins.err" | awk 'NF {print $1; exit}')
   if [ -n "$tp" ] && [ "$gt" = "$tp" ]; then echo "outside: \$GOROOT/test seed/goroot-test.sha256's"
@@ -1213,7 +1231,7 @@ publish_passes() {
         cp -a "$d$k.$f" "$t.$f.tmp" && rm -rf "${to:?}/$n/$k.$f" && mv -T "$t.$f.tmp" "$to/$n/$k.$f" \
           || { rm -rf "${t:?}".*; echo "   gate --clean: warning: the pass $n/$k not published" >&2; continue 2; }
       done
-      cp "$e" "$t.edn.tmp" && pass_reads "$t.edn.tmp" "$n" "$k" "$to/$n/$k.log" && mv -f "$t.edn.tmp" "$to/$n/$k.edn" \
+      cp "$e" "$t.edn.tmp" && pass_reads "$t.edn.tmp" "$n" "$k" "$to/$n/$k.log" "$to/$n/$k.out" && mv -f "$t.edn.tmp" "$to/$n/$k.edn" \
         || { rm -rf "${t:?}".*; echo "   gate --clean: warning: the pass $n/$k not published" >&2; continue; }
       pub=$((pub + 1))
     done
@@ -1894,7 +1912,7 @@ only_apply() {
 
 # the clean run (GT7): first what it takes from outside the clone, by its pins; the audit's reducer
 if [ -n "${GATE_CLEAN_INNER:-}" ]; then
-  pre_step pins '^pins:' 12 "$root/bin/gate" --pins "$logs/pins.edn"
+  pre_step pins '^pins:' 13 "$root/bin/gate" --pins "$logs/pins.edn"
   audit_reducer "$root/.tmp/gate-audit"
 fi
 # before the plan, one after the other: each needs the one before (steps.edn's :pre)
@@ -1902,7 +1920,7 @@ pre_step makefile - 0 make -s check-makefile
 pre_step markers '^markers: (ok|FAIL|CONTROL)' 2 bin/markers-check
 pre_step seed 'pinned' 1 bin/seed --check
 # queue 023, report 022 finding 4: the trees outside the checkout against their pins (the clean run's pins step above)
-[ -n "${GATE_CLEAN_INNER:-}" ] || pre_step outside '^outside:' 3 "$root/bin/gate" --outside-pins
+[ -n "${GATE_CLEAN_INNER:-}" ] || pre_step outside '^outside:' 4 "$root/bin/gate" --outside-pins
 stage0_choose
 # --- stage0-heavy begin (test/gate/host-seed-test.bash runs this block on a fabricated stage 0)
 # queue 655 (report 654's F5): stage0 under the heavy lock only when it builds (stage0_builds: bin/seed --kept), as the plan
@@ -1913,6 +1931,10 @@ s0_hv= s0_mem=
 if s0_why=$(stage0_builds "$root/target/seed"); then
   s0_hv=yes s0_mem=$stage0_mem_gib
   echo "     stage0 builds ($(printf '%s' "$s0_why" | tail -1)): under the heavy lock ($GATE_HEAVY_CMD, HEAVY_MEM_GIB $s0_mem)"
+elif ! s0_why=$(stage0_whole "$root/target/seed"); then   # MUTANT:stage0-whole
+  # kept by its pins and sizes, its bytes others than the ones it was made with: built again, never used
+  s0_hv=yes s0_mem=$stage0_mem_gib stage0_cmd=(env ARBACE_SEED_FORCE=1 "${stage0_cmd[@]}")
+  echo "     stage0 is damaged ($(printf '%s' "$s0_why" | tail -1)): built again under the heavy lock ($GATE_HEAVY_CMD, HEAVY_MEM_GIB $s0_mem)"
 fi
 pre_heavy=$s0_hv GATE_STEP_MEM_GIB=$s0_mem audit_step=${audit_all:+1} \
   pre_step stage0 'bin/seed: .*arbace|stage 0 in|stage 0 kept' 2 "${stage0_cmd[@]}"
