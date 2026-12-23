@@ -45,14 +45,24 @@
                        :state (vec (for [i (range 1 32)] (str "x" i))))
    ;; CRS23 A8 (§47.5): svc leaves every register but X0 as it was
    :asm-arm64 (assoc '{:record "SVC" :number X8 :args [X0 X1 X2 X3 X4 X5] :result X0 :stack SP :host "aarch64" :uname "Linux/aarch64"
+                ;; its open flags that are not x86-64's, [arm64's x86-64's] (musl's arch/aarch64/bits/fcntl.h, Linux's arch/arm64/include/uapi/asm/fcntl.h):
+                ;; O_DIRECTORY, O_NOFOLLOW, O_DIRECT, O_LARGEFILE, which musl's open adds to every call (mach-real-clang-1223)
+                :flags [[040000 0200000] [0100000 0400000] [0200000 040000] [0400000 0100000]]
                 :calls {;; Linux's generic numbers, riscv64's: close lseek read write writev mprotect
                         57 3, 62 8, 63 0, 64 1, 66 20, 226 10
                         ;; exit exit_group set_tid_address kill getpid gettid munmap brk mmap
                         93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9
                         ;; ioctl, which musl's stdout asks whether it is a terminal (TIOCGWINSZ): crt's answer, ENOTTY (CRS23 rows-arm64)
-                        29 16}}
+                        29 16
+                        ;; unlinkat, openat, readv: musl's files; mremap, fcntl, clock_gettime: riscv64's, the same generic numbers (mach-real-clang-1223:
+                        ;; clang's -Os zlib example, whose gzopen opens its file)
+                        35 263, 56 257, 65 19, 216 25, 25 72, 113 228}}
                      :state (into (vec (for [i (range 31)] (str "x" i)))
                                   (cons "sp" (for [i (range 32) h ["low" "high"]] (str "q" i " " h)))))})
+
+(def ^:private frames
+  "By crop, the stack pointer and the cell that holds the return address at a function's entry (amd64: none, it is on the stack): flat/program's :frame."
+  '{:asm-amd64 {:sp RSP} :asm-riscv64 {:sp X2 :link X1} :asm-arm64 {:sp SP :link LR}})
 
 (def ^:private threads
   "What a program that may make a thread takes besides (§44.11), by the instruction set: :calls, the numbers passed on in such a program alone,
@@ -80,10 +90,10 @@
 (def signal-machines
   "What the harness knows of an instruction set's signals: :calls, the numbers passed on in a program that installs a handler, to x86-64's
   (rt_sigaction, rt_sigprocmask, rt_sigreturn, tkill, tgkill, rt_sigpending, rt_tgsigqueueinfo); :act, where rt_sigaction's struct holds the restorer (none: riscv64's has
-  none) and the mask. Linux's frame, as a C handler reading ucontext_t sees it, is `frame`'s."
-  {:asm-amd64 {:calls {13 13, 14 14, 15 15, 200 200, 234 234, 127 127, 297 297} :act {:restorer 16 :mask 24}}
-   :asm-riscv64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:mask 16}}
-   :asm-arm64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:restorer 16 :mask 24}}})
+  none) and the mask; :alt, sigaltstack's number, taken in a program that calls it alone, and the least size it takes (MINSIGSTKSZ). Linux's frame, as a C handler reading ucontext_t sees it, is `frame`'s."
+  {:asm-amd64 {:calls {13 13, 14 14, 15 15, 200 200, 234 234, 127 127, 297 297} :act {:restorer 16 :mask 24} :alt [131 2048]}
+   :asm-riscv64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:mask 16} :alt [132 2048]}
+   :asm-arm64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:restorer 16 :mask 24} :alt [132 5120]}})
 
 (def arity
   "How many arguments each system call passed on reads, by x86-64's number (:calls' values; undef-any-1223), from two sources on this host, and
@@ -107,7 +117,9 @@
    2 3, 19 3, 72 3, 87 1, 228 2, 84 1
    ;; riscv64's of files, and mremap (mach-real-riscv64), by the same prototypes: openat 4 (dfd, filename, flags, mode), unlinkat 3 (dfd, pathname, flag), mremap 5
    ;; (addr, old_len, new_len, flags, new_addr; musl gives it five)
-   257 4, 263 3, 25 5})
+   257 4, 263 3, 25 5,
+   ;; sigaltstack (§44.14): both
+   131 2})
 
 (def ends
   "The system calls that do not come back, by x86-64's number, beside `arity`: exit (60) and exit_group (231) (undef-any-1223). Where the
@@ -142,10 +154,11 @@
                      :takes [number (set (for [[n x] calls :when (= 10 x)] n))]
                      ;; rt_sigaction, by its number known
                      :signals [number (set (for [[n x] (:calls (signal-machines crop)) :when (= 13 x)] n))]
+                     :alt-stack [number #{(first (:alt (signal-machines crop)))}]
                      ;; clone, and amd64's fork and vfork: a call that makes a task (§44.11)
                      :clones [number (set (for [[n x] (:calls (threads crop)) :when (#{56 57 58} x)] n))]
                      ;; how many arguments it reads, by its number known (`arity`)
-                     :arity [number (into {} (for [[n x] (merge calls (:calls (signal-machines crop)) (:calls (threads crop)))] [n (arity-of x)]))]
+                     :arity [number (into {} (for [[n x] (merge calls (:calls (signal-machines crop)) (:calls (threads crop)) {(first (:alt (signal-machines crop))) 131})] [n (arity-of x)]))]
                      ;; exit and exit_group, which do not come back, by their number known (`ends`)
                      :ends [number (set (for [[n x] calls :when (ends x)] n))]}
               context (assoc :context context :pc true))}))
@@ -396,8 +409,9 @@
                        (list 'when (list 'cmp "ne" "u64" (arg :stack) '(i 0)) (list 'do [(st (in stack) (arg :stack))]))
                        (list 'when (if (= flat/*mutant* :tls-always) '(i 1) (set? (arg :flags) 0x80000)) (list 'do [(st (in tls) (arg :tls))]))
                        (st (in :resv-size) '(i 0))
-                       ;; the controls' :thread-mode-fresh: a new thread whose floats' mode and exceptions are a program's first, not its parent's (Linux's fpu_clone copies them)
-                       (when-let [at (when (= flat/*mutant* :thread-mode-fresh) (get (:offset p) 'MXCSR))] (st (list 'adds '(il 2) (list 'i at) 1) '(i 0x1f80)))
+                       ;; the controls' :thread-mode-fresh: a new thread whose floats' mode and exceptions are a program's first, not its parent's (Linux's fpu_clone copies them; arm64's FPCR as its fpsimd state is copied, crs23-fpcr-1223)
+                       (when (= flat/*mutant* :thread-mode-fresh)
+                         (list 'do (vec (for [[c v] '[[MXCSR 0x1f80] [FPCR 0]] :let [at (get (:offset p) c)] :when at] (st (list 'adds '(il 2) (list 'i at) 1) (list 'i v))))))
                        ;; the parent's ptid under CLONE_PARENT_SETTID, `written`'s: held off what is kept, and marked written after (main 12-23)
                        (when-let [ss (ws :hold #{56})] (list 'do ss))
                        (st (cell result) (call clone-fn (list 'fa thread-fn) (list 'adds '(il 2) (list 'i thread-block) 1) (arg :flags) '(il 2) (arg :ptid) (arg :tls) (arg :ctid)))
@@ -414,6 +428,7 @@
     [(list 'code thread-fn 1 0 0 0 0 ['(pi 0)]
            (list 'do (vec (concat [(eff (list 'copy '(g 0) '(il 0) (get (:offset p) :end)))] sw
                                   (for [[a f] (:starts p)] (list 'when (if (= flat/*mutant* :start-first) (list 'i (if (= a (key (first (:starts p)))) 1 0)) (list 'cmp "eq" "u64" (ld (at :after)) (list 'i a))) (list 'do [(list 'x (list 'ecall (list 'fnref f) []))])))
+                                  (when (:leaves p) [(list 'when (list 'cmp "ne" "u64" (ld (at :left)) '(i 0)) (list 'do [(eff '(trap "a jump into a frame that is gone"))]))])
                                   [(eff '(trap "the thread's start came back"))]))))
      (list 'code (get (:fn p) "yield") 1 0 0 0 0 [] (list 'do (vec (concat sw [(eff (call sys '(i 24) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0)))] sw ['(ret)]))))]))
 
@@ -424,8 +439,8 @@
 (defn- when-do [c & ss] (list 'when c (list 'do (vec ss))))
 
 (def ^:private sig-flags
-  "sa_flags' bits (asm-generic/signal-defs.h, arch/x86/include/uapi/asm/signal.h): SA_SIGINFO, SA_RESTORER, SA_NODEFER, SA_RESETHAND."
-  {:siginfo 4 :restorer 0x04000000 :nodefer 0x40000000 :resethand 0x80000000})
+  "sa_flags' bits (asm-generic/signal-defs.h, arch/x86/include/uapi/asm/signal.h): SA_SIGINFO, SA_RESTORER, SA_ONSTACK, SA_NODEFER, SA_RESETHAND."
+  {:siginfo 4 :onstack 0x08000000 :restorer 0x04000000 :nodefer 0x40000000 :resethand 0x80000000})
 
 (def ^:private x87-words "The x87 cells and MXCSR's in FXSAVE's words: [CELL BIT] of the status word, and of MXCSR."
   {:status '[[FEX 0] [FC0 8] [FC1 9] [FC2 10] [TOP 11] [FC3 14]] :mxcsr '[[MXCSR 0] [MXE 0]]})
@@ -439,9 +454,10 @@
   state, R the restorer's slot, SIG the signal's. :holes, [[BASE OFFSET BYTES] ...], what Linux has there and this machine does not: a read of it traps by name (§46.9);
   :asked, [[NAME CONDITION] ...], a handler's changes that trap. The offsets are musl 1.2.6's (arch/ISA/bits/signal.h), the frame's place and size the kernel's
   (arch/ISA/kernel/signal.c): what is not written is 0. The flags are no cells of the state: amd64's
-  eflags but DF, arm64's pstate and FPSR have no value here, arm64's FPCR is 0 as in every program, and a handler's change of them traps. arm64's
+  eflags but DF, arm64's pstate and FPSR have no value here, arm64's FPCR is 0 where nothing writes it, and a handler's change of them traps. arm64's
   FPSR is its cells where the program holds them (crs23-fpsr): written into the context and read back after the handler, the bits no cell holds 0
-  and a handler's change of them a trap."
+  and a handler's change of them a trap; FPCR's rounding mode likewise where the state holds FPCR (crs23-fpcr-1223), any other control of it
+  changed a trap."
   [crop cell offset]
   (let [il #(list 'il %) is (fn [s e] (eff (list 'is s e))) [sp f uc info x] (map il [6 7 8 9 10])
         word (fn [a off v] (st (plus a off) (list 'i v)))
@@ -509,7 +525,10 @@
             qs (into {} (for [i (range 32)] [(symbol (str "Q" i)) (+ 480 (* 16 i))]))
             ;; FPSR's cells and their bits (crs23-fpsr), where the state has them
             fpsr (filter (comp offset first) '[[IOC 0] [DZC 1] [OFC 2] [UFC 3] [IXC 4] [IDC 7] [QC 27]])
-            held (reduce (fn [m [_ b]] (bit-or (long m) (bit-shift-left 1 (long b)))) 0 fpsr)]
+            held (reduce (fn [m [_ b]] (bit-or (long m) (bit-shift-left 1 (long b)))) 0 fpsr)
+            ;; FPCR, where the state has it (crs23-fpcr-1223): its rounding mode written into the context and read back after the handler, a
+            ;; handler's change of any other control a trap
+            fpcr? (offset 'FPCR)]
         {:make (concat [(is 10 (u64 "and" (u64 "sub" sp '(i 16)) '(i -16)))
                         (cp x (cell 'FP) 8) (cp (plus x 8) (cell 'LR) 8)
                         (is 7 (u64 "sub" x '(i 4688))) (is 8 (plus f 128)) (is 9 f)
@@ -517,17 +536,19 @@
                         (word uc 24 2) (word uc 464 0x21046508001)]
                        (when (seq fpsr)
                          [(st (plus uc 472) (reduce #(u64 "or" %1 %2) '(i 0) (for [[c b] fpsr] (u64 "shl" (ld (cell c)) (list 'i b)))))])
+                       (when fpcr? [(eff (list 'st "u32" (plus uc 476) (ld (cell 'FPCR))))])
                        (regs uc xs) (wides uc qs))
          :pc 440 :mask 40 :sp 'SP :at 0 :size 4688
          :holes (into [[uc 448 8]] (when (empty? fpsr) [[uc 472 4]]))
-         :fixed [["pstate" uc 448 0 -1 0] ["FPSR" uc 472 0 (bit-and 0xffffffff (bit-not (long held))) 0] ["FPCR" uc 472 32 0xffffffff 0]]
+         :fixed [["pstate" uc 448 0 -1 0] ["FPSR" uc 472 0 (bit-and 0xffffffff (bit-not (long held))) 0] ["FPCR" uc 472 32 (if fpcr? 0xff3fffff 0xffffffff) 0]]
          ;; x1 and x2 only under SA_SIGINFO (arch/arm64/kernel/signal.c's setup_rt_frame): else the interrupted program's
          :enter [(st (cell 'SP) f) (st (cell 'X0) '(il 1))
                  (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (st (cell 'X1) info) (st (cell 'X2) uc))
                  (st (cell 'FP) x) (st (cell 'LR) '(il 4))]
          :back (concat (back uc xs 8) (back uc qs 16)
                        (when-not (= flat/*mutant* :signal-unread)
-                         (for [[c b] fpsr] (st (cell c) (u64 "and" (u64 "shr" (ld (plus uc 472)) (list 'i b)) '(i 1))))))})
+                         (concat (for [[c b] fpsr] (st (cell c) (u64 "and" (u64 "shr" (ld (plus uc 472)) (list 'i b)) '(i 1))))
+                                 (when (and fpcr? (not= flat/*mutant* :frame-fpcr-unread)) [(st (cell 'FPCR) (u64 "and" (u64 "shr" (ld (plus uc 472)) '(i 32)) '(i 0xC00000)))]))))})
       ;; rt_sigframe: siginfo, ucontext at 128 (uc_sigmask at 40; uc_mcontext at 176: the pc, x1 ... x31, then f0 ... f31 at 432 and fcsr at 688)
       :asm-riscv64
       (let [xs (into {} (for [i (range 1 32)] [(symbol (str "X" i)) (+ 176 (* 8 i))]))
@@ -554,7 +575,8 @@
   signal kept with it: those kept by one call are one batch, whose frames Linux sets up together), at 2160 and 2168 the last of the batch kept,
   its number and its call's, at 2176 sixteen signals kept (and one spare),
   each 160 bytes: the number, the siginfo at 8, the call's number at 136, the context's mask at 144 and at 152 whether it is set (1),
-  delivered by crt after a handler's return (2, raised again: 3) (§44.10, S1)."
+  delivered by crt after a handler's return (2, raised again: 3) (§44.10, S1); in a program that calls sigaltstack, at 4896 and 4904 the handlers' stack and its
+  size, 0 none (§44.14)."
   [crop p sig sys t-fn d-fn & [sigt]]
   (let [{:keys [number args result stack]} (machines crop) {:keys [act]} (signal-machines crop)
         offset (:offset p) cell (fn [x] (list 'adds '(g 0) (list 'i (get offset x)) 1))
@@ -569,6 +591,14 @@
         {:keys [make pc mask enter back fixed holes asked] :as fr} (frame crop cell offset)
         hole (fn [a n k] (eff (list 'call (list 'fnref (get (:fn p) :holes)) [(list 'ai a) (list 'ai (list 'i n)) (list 'ai (list 'i k)) (list 'ai (:table p))])))
         tab (fn [sig-expr] (list 'adds (s 96) sig-expr 32))
+        ;; on with the signals kept, unless a handler was left (§44.14)
+        ;; the handlers' own stack, as Linux keeps it: whether the program is on it is asked of its stack pointer, no flag says it
+        alt? (:alt-stack p) alt-sp (ld (s 4896)) alt-size (ld (s 4904))
+        on-alt (fn [x] (if (= flat/*mutant* :alt-kept-on) (list 'cmp "ne" "u64" (ld (s 4912)) '(i 0))
+                         (u64 "and" (list 'cmp "gt" "u64" x alt-sp) (list 'cmp "le" "u64" (u64 "sub" x alt-sp) alt-size))))
+        alt-flags (fn [x] (list 'if (list 'cmp "eq" "u64" alt-size '(i 0)) '(i 2) (on-alt x)))
+        alt-asked (list 'cmp "ne" "u64" (list 'if (u64 "and" '(il 3) (list 'i (:onstack sig-flags))) alt-size '(i 0)) '(i 0))
+        stays (fn [c] (if (and (:leaves p) (not= flat/*mutant* :batch-runs-on)) (u64 "and" c (list 'cmp "eq" "u64" (ld (cell :left)) '(i 0))) c))
         arg #(ld (cell (nth args %)))
         tramp (list 'fa t-fn)
         ;; what a handler's frame blocks besides the mask before it: sa_mask and the signal itself but with SA_NODEFER; the controls'
@@ -660,7 +690,14 @@
                                (when-do (list 'cmp "eq" "u64" (u64 "and" '(il 3) (list 'i (:restorer sig-flags))) '(i 0))
                                         (if (= crop :asm-amd64) (trap-why "a handler with no restorer, which Linux does not run on x86-64") (eff '(is 4 (i 0))))))
                              (eff (list 'is 6 (ld (cell stack))))]
+                            ;; SA_ONSTACK: from the top of the handlers' stack, unless the program is on it (Linux's sigsp; amd64's leaves no red zone there)
+                            (when alt? [(when-do (u64 "and" alt-asked (list 'lnot (on-alt '(il 6)))) (eff (list 'is 6 (u64 "add" (u64 "add" alt-sp alt-size) (if (= crop :asm-amd64) '(i 128) '(i 0))))))])
                             make
+                            (when alt? [(when-do (u64 "and" (u64 "or" alt-asked (on-alt (ld (cell stack)))) (list 'lnot (u64 "and" (list 'cmp "gt" "u64" '(il 7) alt-sp) (list 'cmp "le" "u64" (u64 "sub" '(il 7) alt-sp) alt-size))))
+                                                 (trap-why "a signal's frame for which the handlers' own stack has no room"))
+                                        ;; uc_stack: ss_sp, ss_flags, ss_size
+                                        (st (plus '(il 8) 16) alt-sp) (st (plus '(il 8) 24) (alt-flags (ld (cell stack)))) (st (plus '(il 8) 32) alt-size)
+                                        (if (= flat/*mutant* :alt-kept-on) (when-do alt-asked (st (s 4912) '(i 1))) '(do []))])
                             ;; the siginfo: riscv64's always, the others' under SA_SIGINFO alone (arm64's setup_rt_frame, x86's line 193), else 0
                             [(if (= crop :asm-riscv64) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)
                                (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)))
@@ -677,6 +714,8 @@
                              ;; the handler's entry, an exception's, drops the reservation (§44.11; the 0 the system call's entry left, said again)
                              (st (cell :resv-size) '(i 0))
                              (list 'x (list 'ecall (list 'call (list 'fnref at) [(list 'ai '(il 2))]) []))
+                             ;; a handler left by siglongjmp (§44.14): its context is not read back, and the signals under it, whose frames it left, never run
+                             ] (when (:leaves p) [(when-do (list 'cmp "ne" "u64" (ld (cell :left)) '(i 0)) '(ret))]) [
                              (when-do (list 'cmp "ne" "u64" (ld (cell stack)) (plus '(il 7) (:at fr)))
                                       (trap-why "a handler that returns with another stack pointer than its frame's"))]
                             ;; what no cell holds and the frame wrote: a handler that changes it traps by its name, never read back silently
@@ -691,6 +730,10 @@
                              (cp '(g 0) '(fp 0) size)
                              (st (cell :resv-size) (if (= flat/*mutant* :signal-resv-kept) '(il 10) '(i 0)))]
                             back
+                            ;; the context's uc_stack is the handlers' again, unless the program was on it (restore_altstack)
+                            (when alt? [(if (= flat/*mutant* :alt-kept-on) (st (s 4912) '(i 0)) '(do []))
+                                        (when-do (list 'lnot (on-alt (ld (cell stack))))
+                                                 (st (s 4896) (ld (plus '(il 8) 16))) (st (s 4904) (list 'if (list 'cmp "eq" "u64" (list 'ld "u32" (plus '(il 8) 24)) '(i 2)) '(i 0) (ld (plus '(il 8) 32)))))])
                             ;; the frame is the stack's again: what is read there next is no context
                             (when-not (= flat/*mutant* :holes-outlive) (cons (hole '(il 7) (:size fr) 1) (when (= crop :asm-amd64) [(hole '(il 10) 512 1)])))
                             [(when-do (list 'cmp "ne" "u64" (ld (plus '(il 8) pc)) (ld (cell :pc)))
@@ -702,15 +745,30 @@
                              (insys 0)
                              ;; what that rt_sigreturn delivers runs now, on top of the frames below it, as Linux's next delivery; then taken off
                              (eff '(is 14 (il 12)))
-                             (list 'loop (list 'cmp "lt" "u64" '(il 14) (ld tail)) nil
+                             (list 'loop (stays (list 'cmp "lt" "u64" '(il 14) (ld tail))) nil
                                    (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) ['(ai (il 14))])) (eff (list 'is 14 (u64 "add" '(il 14) '(i 1))))]) 0)
                              (st tail '(il 12))
                              '(ret)]))))]
      ;; mach$ecall's: rt_sigaction (13) and rt_sigreturn (15) by x86-64's numbers in its slot 1, the program's arguments; slots 2 to 7 its own,
      ;; 8 the stack's end before the call, 9 the drain's place
      :sigaction
-     [(eff (list 'is 8 (ld tail)))
+     (filterv some? [(eff (list 'is 8 (ld tail)))
       (when-do '(cmp "eq" "i64" (il 1) (i 15)) (trap-why "rt_sigreturn, which here only a handler's return to its restorer makes"))
+      ;; sigaltstack: Linux's do_sigaltstack, by the machine's stack pointer, which crt does not know
+      (when alt?
+        (let [answer (fn [n] [(st (cell result) (list 'i n)) '(ret)]) sp (ld (cell stack))]
+          (when-do '(cmp "eq" "i64" (il 1) (i 131))
+                   (eff (list 'is 2 (arg 0))) (eff (list 'is 3 (arg 1))) (eff (list 'is 4 alt-sp)) (eff (list 'is 5 alt-size)) (eff (list 'is 6 (alt-flags sp)))
+                   (when-do '(cmp "ne" "u64" (il 2) (i 0))
+                            (eff (list 'is 7 (list 'ld "u32" (plus '(il 2) 8))))
+                            (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 7) '(i 0x80000000)) '(i 0)) (trap-why "sigaltstack's SS_AUTODISARM"))
+                            (apply when-do (on-alt sp) (answer -1))
+                            (apply when-do '(cmp "gt" "u64" (il 7) (i 2)) (answer -22))
+                            (apply when-do (u64 "and" '(cmp "ne" "u64" (il 7) (i 2)) (list 'cmp "lt" "u64" (ld (plus '(il 2) 16)) (list 'i (second (:alt (signal-machines crop)))))) (answer -12))
+                            (st (s 4896) (list 'if '(cmp "eq" "u64" (il 7) (i 2)) '(i 0) (ld '(il 2))))
+                            (st (s 4904) (list 'if '(cmp "eq" "u64" (il 7) (i 2)) '(i 0) (ld (plus '(il 2) 16)))))
+                   (when-do '(cmp "ne" "u64" (il 3) (i 0)) (hole '(il 3) 24 1) (st '(il 3) '(il 4)) (st (plus '(il 3) 8) '(il 6)) (st (plus '(il 3) 16) '(il 5)))
+                   (st (cell result) '(i 0)) '(ret))))
       (when-do '(cmp "eq" "i64" (il 1) (i 13))
                (eff (list 'is 2 (arg 0))) (eff (list 'is 3 (arg 1))) (eff (list 'is 4 (arg 2))) (eff '(is 7 (i 0)))
                (st (s 2144) '(i 0))
@@ -736,10 +794,10 @@
                                  (when (:restorer act) (st (plus '(il 4) (:restorer act)) (ld (s 72))))
                                  ;; the controls' :signal-oldact: the mask at the other struct's offset (riscv64's 16, the others' 24)
                                  (st (plus '(il 4) (if (= flat/*mutant* :signal-oldact) ({16 24 24 16} (:mask act)) (:mask act))) (ld (s 80)))])))
-               (st (cell result) '(il 5)))]
+               (st (cell result) '(il 5)))])
      ;; the signals this call kept (from its slot 8, the stack's end before it), each delivered, then taken off
      :drain [(eff '(is 9 (il 8)))
-             (list 'loop (list 'cmp "lt" "u64" '(il 9) (ld tail)) nil
+             (list 'loop (stays (list 'cmp "lt" "u64" '(il 9) (ld tail))) nil
                    (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) ['(ai (il 9))])) (eff (list 'is 9 (u64 "add" '(il 9) '(i 1))))]) 0)
              (st tail '(il 8))]
      :insys insys}))
@@ -795,7 +853,9 @@
   ;; new, with what the file or zeros give them, whole (:pages, its length rounded up to the page); mremap's (:moved: what it grew by
   ;; is zeros, and what it moved has the value it had, or none: that is read, a trap by name; what it takes away is held elsewhere)
   (cond->> [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]] [16 2 4 [1 0x541b]] [19 1 :iov] [228 1 16] [72 2 :flock [1 5]]
-            [56 2 4 [0 0x100000 :bit]] [158 1 8 [0 0x1003]] [158 1 8 [0 0x1004]] [9 :result :pages] [25 :result :moved]]
+            [56 2 4 [0 0x100000 :bit]] [158 1 8 [0 0x1003]] [158 1 8 [0 0x1004]] [9 :result :pages] [25 :result :moved]
+            ;; sigaltstack, the judge's own (§44.14): the stack that was, stored where the second argument points
+            [131 1 24]]
     ;; the controls' :written-dropped: clock_gettime's entry left out, which the check below names
     (= flat/*mutant* :written-dropped) (remove #(= 228 (first %)))
     ;; the controls' :fionread-dropped: ioctl's FIONREAD left out, which no check by the call's number sees
@@ -803,6 +863,20 @@
     true vec))
 
 (def ^:private writes-kept '(trap "a system call that writes what the program may not write, its code among it"))
+
+(defn- open-flags
+  "The open flags X, a form, with each of PAIRS' bits [THIS X86-64'S] moved to the other's place: a machine's whose bits are not x86-64's,
+  which crt takes (arm64's O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE, mach-real-clang-1223). arm64's pairs swap two bits each way,
+  so the same moves take crt's flags back. The controls' :flags-as-is: X passed as it is."
+  [pairs x]
+  (if (= flat/*mutant* :flags-as-is)
+    x
+    (reduce (fn [acc [a b]]
+              (let [bit (list 'bin "and" "u64" x (list 'i a))
+                    by (list 'i (Long/numberOfTrailingZeros (if (> (long b) (long a)) (quot (long b) (long a)) (quot (long a) (long b)))))]
+                (list 'bin "or" "u64" acc (list 'bin (if (> (long b) (long a)) "shl" "shr") "u64" bit by))))
+            (list 'bin "and" "u64" x (list 'i (bit-not (reduce bit-or (map first pairs)))))
+            pairs)))
 
 (defn- overlaps
   "Whether the N bytes at A meet [LO, HI), unsigned and with no sum that wraps (a review's finding, 12-23: read(fd, _start, -_start) went
@@ -890,13 +964,13 @@
   #{1 2 3 8 11 20 39 60 62 84 87 186 218 231 24 202 200 234 273 297 10 12 15 57 58 257 263})
 
 (defn- calls-written
-  "CROP's calls passed on (machines', threads' and signals' :calls) and those the judge answers itself (arch_prctl, :prctl), each written's or
+  "CROP's calls passed on (machines', threads' and signals' :calls) and those the judge answers itself (arch_prctl, :prctl; sigaltstack, :alt), each written's or
   writes-nothing's: a call added that writes into the program's memory and is not in `written` would keep the marks that stood there
   (main, 12-23). A refusal naming the first that is neither."
   [crop]
   (let [ws (set (map first (written crop)))
         all (into (sorted-set) (concat (vals (:calls (machines crop))) (vals (:calls (threads crop))) (vals (:calls (signal-machines crop)))
-                                       (keep :number [(prctl-of crop)])))]
+                                       (keep :number [(prctl-of crop)]) (when (:alt (signal-machines crop)) [131])))]
     (when-let [n (first (remove #(or (ws %) (writes-nothing %)) all))]
       (throw (ex-info (str "call " n " passed on is neither in what calls write nor in those that write nothing") {:asm/class :written})))))
 
@@ -912,7 +986,7 @@
   meaning table's form; EDIT a change of the machine unit."
   [crop bytes table & [edit]]
   (let [_ (calls-written crop)
-        o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop) prctl (prctl-of crop)
+        o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls flags]} (machines crop) prctl (prctl-of crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
@@ -922,15 +996,15 @@
         ;; in a program that may make a thread, the static all threads share after the data's (§44.11)
         shared (inc (count (filter #(seq (:data %)) loaded)))
         yields (fn [x] (contains? (get (:yields th) (:insn x)) (vec (:ops x))))
-        p0 (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep :shared shared :yields yields :stack [stack stack-size])
+        p0 (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep :shared shared :yields yields :stack [stack stack-size] :frame (get frames crop))
         ;; a program that installs a signal's handler (§44.10): every cell of the context handed over at its system calls, its functions' addresses taken
         signals (:signals p0)
         p (if signals (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop (context t)) :kept keep :through true
-                                    :shared shared :yields yields :holes true :stack [stack stack-size])
+                                    :shared shared :yields yields :holes true :stack [stack stack-size] :frame (get frames crop))
               p0)
         ;; a program that may make a thread passes the calls of threads on besides (§44.11)
         threads? (:threads p)
-        calls (cond-> calls signals (merge (:calls (signal-machines crop))) threads? (merge (:calls th)))
+        calls (cond-> calls signals (merge (:calls (signal-machines crop))) (and signals (:alt-stack p)) (assoc (first (:alt (signal-machines crop))) 131) threads? (merge (:calls th)))
         ;; where another thread may have run: mach$ecall's entry and its system call's return, the thread's start, the yield (§44.11)
         sw (when threads? (flat/switch-check 0 shared (get (:offset p) :resv-size)))
         ;; the program may change what its memory permits (mprotect): its code's pages, by whole pages
@@ -968,9 +1042,9 @@
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
                  (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6) sw)))
-                 (when signals [(list 'static sig 4896 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
+                 (when signals [(list 'static sig (if (:alt-stack p) 4928 4896) 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
                  ;; with threads, what of the signals is a thread's own (§44.11): ci's thread-local
-                 (when (and signals threads?) [(list 'static sigt 4896 16 2)])
+                 (when (and signals threads?) [(list 'static sigt (if (:alt-stack p) 4928 4896) 16 2)])
                  (:functions sc)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
@@ -1045,12 +1119,31 @@
                                              (when-do '(cmp "eq" "i64" (il 1) (i 20)) (eff (list 'is k '(i 0)))
                                                       (list 'loop (list 'cmp "lt" "u64" (list 'il k) (arg 2)) nil
                                                             (list 'do [(ask (ld iov) (ld (plus iov 8))) (eff (list 'is k (u64 "add" (list 'il k) '(i 1))))]) 0))]))
-                                        (let [g (st (cell result) (apply call sys '(il 1) (for [[i a] (map-indexed vector args)
+                                        (let [;; a machine whose open flags are not x86-64's (`machines`' :flags): openat's, and fcntl's F_SETFL's, moved
+                                              ;; to crt's places before the call; F_GETFL's moved back after it (mach-real-clang-1223). The controls' :setfl-unmoved and
+                                              ;; :getfl-unmoved: F_SETFL's argument, or F_GETFL's result, as it is
+                                              cmd (when flags (list 'bin "and" "u64" (ld (cell (nth args 1))) '(i 0xffffffff)))
+                                              both #(list 'bin "and" "u64" %1 %2)
+                                              g (st (cell result) (apply call sys '(il 1) (for [[i a] (map-indexed vector args)
                                                                                       :let [v (list 'if (list 'cmp "gt" "u64" (list 'il ar) (list 'i i)) (ld (cell a)) '(i 0))]]
                                                                                     ;; the controls' :prot-dropped: crt is not told what mmap and mprotect permit
-                                                                                    (if (and (= i 2) (= flat/*mutant* :prot-dropped))
+                                                                                    (cond
+                                                                                      (and (= i 2) (= flat/*mutant* :prot-dropped))
                                                                                       (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
-                                                                                      v))))]
+                                                                                      (and (= i 2) flags)
+                                                                                      (list 'if (list 'bin "or" "u64" '(cmp "eq" "i64" (il 1) (i 257))
+                                                                                                      (if (= flat/*mutant* :setfl-unmoved) '(i 0) (both '(cmp "eq" "i64" (il 1) (i 72)) (list 'cmp "eq" "u64" cmd '(i 4)))))
+                                                                                            (open-flags flags v) v)
+                                                                                      :else v))))
+                                              g (if (and flags (not= flat/*mutant* :getfl-unmoved))
+                                                  (list 'do [g (when-do (both (both '(cmp "eq" "i64" (il 1) (i 72)) (list 'cmp "eq" "u64" cmd '(i 3)))
+                                                                              (list 'cmp "ge" "i64" (ld (cell result)) '(i 0)))
+                                                                        (st (cell result) (open-flags flags (ld (cell result)))))])
+                                                  g)
+                                              ;; the controls' :clock-unwritten: clock_gettime answered 0, crt never asked, so nothing is written where it points
+                                              g (if (= flat/*mutant* :clock-unwritten)
+                                                  (list 'do [(when-do '(cmp "eq" "i64" (il 1) (i 228)) (st (cell result) '(i 0))) (when-do '(cmp "ne" "i64" (il 1) (i 228)) g)])
+                                                  g)]
                                           ;; what a call that succeeded wrote has a value (§46.9): each of `written`'s
                                           (let [read-in (when holes (when-do (list 'cmp "ge" "i64" (ld (cell result)) '(i 0)) (list 'do (ws :mark (complement #{56 158})))))]
                                           ;; with a handler: rt_sigaction and rt_sigreturn its own, the signals kept for the call's end delivered after its result
@@ -1102,6 +1195,7 @@
                                         ;; how floats round, and which of their exceptions trap, as a program finds it
                                         (for [[c v] (:mode (:float t)) :when (and (not= 0 v) (get (:offset p) c))] (st (cell c) (list 'i v)))
                                         [(list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
+                                         ] (when (:leaves p) [(list 'when (list 'cmp "ne" "u64" (ld (cell :left)) '(i 0)) (list 'do [(eff '(trap "a jump into a frame that is gone"))]))]) [
                                          (eff '(trap "the program's entry came back"))]))))
                   (list 'entry main)]))))))
 
@@ -1234,21 +1328,50 @@
           (some #(= ".debug_str" (:name %)) (:sections (elf/read-object (:bytes r)))) "the compressed section is in the executable")))
 
 (defn- unsampled
-  "What a table T has wrong before anything is built, or nil: its controls whose program :sample does not have, each named with its program.
-  A run without `all` builds the sample alone, and such a control fails for want of its program, not for what it is about (main 12-23:
-  18 rows of mach-flat-amd64.edn, 14 controls on them). :state and :values are built always."
-  [{:keys [sample controls]}]
-  (let [has (into #{:state :values} sample)]
-    (when-let [cs (seq (for [[nm _ k] controls :when (not (has k))] (str "\"" nm "\" stands on " k)))]
-      (str "the table's :sample does not have the program of " (count cs) " of its controls: " (str/join "; " cs)))))
+  "What a table T has wrong before anything is built, or nil: a name its :sample gives that is no program of :programs, each named (a run
+  without `all` judged the programs it found and passed on the name of none: the sweep's mach-arm64-nosuchprogram, judges-named-1223),
+  and its controls whose program :sample does not have, each named with its program. A run without `all` builds the sample alone, and
+  such a control fails for want of its program, not for what it is about (main 12-23: 18 rows of mach-flat-amd64.edn, 14 controls on
+  them). :state and :values are built always."
+  [{:keys [sample controls programs]}]
+  (let [progs (set (for [[_ ps] programs n (keys ps)] n)) none (seq (remove progs sample))
+        has (into #{:state :values} sample)
+        cs (seq (for [[nm _ k] controls :when (not (has k))] (str "\"" nm "\" stands on " k)))]
+    (when (or none cs)
+      (str/join "; " (concat (when none [(str "the table's :sample names " (count none) " programs :programs does not have: " (str/join ", " none))])
+                             (when cs [(str "the table's :sample does not have the program of " (count cs) " of its controls: " (str/join "; " cs))]))))))
 
 (defn- unsampled-problem
   "What is wrong with `unsampled` on table T, or nil: T with the program of its first control on a program taken out of :sample is refused by
-  the names of both."
+  the names of both; T with a name of no program added to :sample is refused by that name (judges-named-1223)."
   [{:keys [controls] :as t}]
-  (when-let [[nm _ k] (first (remove (fn [[_ _ k]] (keyword? k)) controls))]
-    (let [w (str (unsampled (update t :sample #(remove #{k} %))))]
-      (when-not (and (str/includes? w (str "\"" nm "\"")) (str/includes? w (str k))) (str "not refused by its names: " (pr-str w))))))
+  (or (when-let [[nm _ k] (first (remove (fn [[_ _ k]] (keyword? k)) controls))]
+        (let [w (str (unsampled (update t :sample #(remove #{k} %))))]
+          (when-not (and (str/includes? w (str "\"" nm "\"")) (str/includes? w (str k))) (str "not refused by its names: " (pr-str w)))))
+      (let [w (str (unsampled (update t :sample #(conj (vec %) 'no-such-program))))]
+        (when-not (str/includes? w "names 1 programs :programs does not have: no-such-program") (str "a :sample name of no program not refused by its name: " (pr-str w))))))
+
+(def ^:private ^:dynamic *refusal-control*
+  "True inside `sample-refused`'s own run of `check`, so that a check that does not refuse (a mutant's) never runs the control again."
+  false)
+
+(declare check)
+
+(defn- sample-refused
+  "What is wrong with `check`'s refusal of a table whose :sample names no program, or nil (the review of judges-named-1223, F2:
+  `unsampled-problem` held the function, not check's throw): T, its :sample a name of no program alone, written under WORK, must be
+  refused by `check` before anything is built, by that name, a table's class (:asm/class :table)."
+  [root work exe t]
+  (when-not *refusal-control*
+    (let [d (str work "/sample-refused") f (str d "/table.edn")]
+      (.mkdirs (java.io.File. d))
+      (spit f (pr-str (assoc t :sample ['no-such-program])))
+      (try (binding [*refusal-control* true] (check root d exe f true))
+           "not refused: check took the table"
+           (catch Exception e
+             (when-not (and (= :table (:asm/class (ex-data e)))
+                            (str/includes? (str (.getMessage e)) "names 1 programs :programs does not have: no-such-program"))
+               (str "refused, but not by its name: " (.getMessage e))))))))
 
 (defn check
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS SEEN] ...], PROBLEM nil when it is as
@@ -1301,7 +1424,8 @@
         cdir (str work "/controls")
         _ (.mkdirs (java.io.File. cdir))]
     (concat
-     [["a table whose sample lacks a control's program" (unsampled-problem t) nil]]
+     [["a table whose sample lacks a control's program, or names none" (unsampled-problem t) nil]
+      ["check refuses a table whose sample names no program" (sample-refused root work exe t) nil]]
      (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
      (case runs
        :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself work n judge))

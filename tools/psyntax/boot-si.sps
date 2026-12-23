@@ -112,7 +112,19 @@
     ;; SCS4 (d): Chez's / and angle, for (chezscheme) and R7RS's libraries; (rnrs)'s give R6RS's answers
     $chez-/ $chez-angle
     ;; crops-silent-1223 (its review's T1, T2): the printer limits' check, set by (chezscheme)'s printer parameters, go/arbace/scm/prim_io.ae
-    $print-check!))
+    $print-check!
+    ;; crops-silent-3: Chez's fxvectors, a type of their own, the immutable strings, vectors and bytevectors' mark, string-truncate! in
+    ;; place, go/arbace/scm/prim_vector.ae
+    fxvector? fxvector make-fxvector fxvector-length fxvector-ref fxvector-set! fxvector->list list->fxvector fxvector-copy fxvector-fill!
+    $immutable! $immutable? string-truncate!
+    ;; crops-silent-3's immut-table: bytevector-truncate! in place
+    bytevector-truncate! $vector-copy-into!
+    ;; scheme-display-1223: display-condition's text, go/arbace/scm/system.ae
+    $condition-text
+    ;; scheme-display-1223: Chez's &format conditions, si's own errors' part (assertion-violationf; go/arbace/scm/prim_control.ae, prim_record.ae)
+    $assertion-violationf $format-condition? $make-format-condition
+    ;; scheme-display-1223: Chez's flvectors, a type of their own, go/arbace/scm/prim_vector.ae
+    flvector? flvector make-flvector flvector-length flvector-ref flvector-set! flvector->list list->flvector flvector-copy flvector-fill!))
 
 (define (library-exports name) (environment-symbols (environment name)))
 

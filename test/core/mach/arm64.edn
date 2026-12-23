@@ -10,7 +10,9 @@
          [flag [IOC DZC OFC UFC IXC IDC QC]]
          ;; the vector registers whole (CRS23 A8, §47.5): what memset and a program's moves of 128 bits meet; S and D, the floats' registers
          ;; (§47.6), are their low 32 and 64 bits, and a write of either clears the rest
-         [u128 [Q0 Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 Q9 Q10 Q11 Q12 Q13 Q14 Q15 Q16 Q17 Q18 Q19 Q20 Q21 Q22 Q23 Q24 Q25 Q26 Q27 Q28 Q29 Q30 Q31]]]
+         [u128 [Q0 Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 Q9 Q10 Q11 Q12 Q13 Q14 Q15 Q16 Q17 Q18 Q19 Q20 Q21 Q22 Q23 Q24 Q25 Q26 Q27 Q28 Q29 Q30 Q31]]
+         ;; FPCR (crs23-fpcr-1223): its RMode, bits 23:22, the one control a program may set; a cell only where something writes it
+         [u64 [FPCR]]]
  :views {W0 [X0 0 32 :zero] W1 [X1 0 32 :zero] W2 [X2 0 32 :zero] W3 [X3 0 32 :zero] W4 [X4 0 32 :zero] W5 [X5 0 32 :zero]
          W6 [X6 0 32 :zero] W7 [X7 0 32 :zero] W8 [X8 0 32 :zero] W9 [X9 0 32 :zero] W10 [X10 0 32 :zero] W11 [X11 0 32 :zero]
          W12 [X12 0 32 :zero] W13 [X13 0 32 :zero] W14 [X14 0 32 :zero] W15 [X15 0 32 :zero] W16 [X16 0 32 :zero] W17 [X17 0 32 :zero]
@@ -32,9 +34,10 @@
          H0 [Q0 0 16 :zero] H1 [Q1 0 16 :zero] H2 [Q2 0 16 :zero] H3 [Q3 0 16 :zero] H4 [Q4 0 16 :zero] H5 [Q5 0 16 :zero] H6 [Q6 0 16 :zero] H7 [Q7 0 16 :zero] H8 [Q8 0 16 :zero] H9 [Q9 0 16 :zero] H10 [Q10 0 16 :zero] H11 [Q11 0 16 :zero] H12 [Q12 0 16 :zero] H13 [Q13 0 16 :zero] H14 [Q14 0 16 :zero] H15 [Q15 0 16 :zero]
          H16 [Q16 0 16 :zero] H17 [Q17 0 16 :zero] H18 [Q18 0 16 :zero] H19 [Q19 0 16 :zero] H20 [Q20 0 16 :zero] H21 [Q21 0 16 :zero] H22 [Q22 0 16 :zero] H23 [Q23 0 16 :zero] H24 [Q24 0 16 :zero] H25 [Q25 0 16 :zero] H26 [Q26 0 16 :zero] H27 [Q27 0 16 :zero] H28 [Q28 0 16 :zero] H29 [Q29 0 16 :zero] H30 [Q30 0 16 :zero] H31 [Q31 0 16 :zero]}
  :calls {:stack SP}
- ;; floats: FPCR as Linux starts a program, nothing that sets it lowered (its MRS reads 0, its MSR refused); FPSR's exceptions accrue,
+ ;; floats: FPCR as Linux starts a program, 0, known where nothing writes it (MSR, or a handler through its frame), a cell where
+ ;; something does, the state holding it only there (:apart, crs23-fpcr-1223); FPSR's exceptions accrue,
  ;; underflow detected before rounding (the Arm ARM's FPRound: tininess before rounding; x86's and RISC-V's after)
- :float {:mode {} :sticky [IOC DZC OFC UFC IXC IDC QC] :tininess :before}
+ :float {:mode {FPCR 0} :apart [FPCR] :sticky [IOC DZC OFC UFC IXC IDC QC] :tininess :before}
 
  :defs
  {(msb T r) (shr T r (sub u8 (bits T) 1))
@@ -87,6 +90,10 @@
   ;; umax of two 32-bit lanes; the even halves of a D packed in 32 bits (uzp1 of 8h)
   (umax32 x y) (or u64 (if (gt u32 (cv u32 x) (cv u32 y)) (cv u32 x) (cv u32 y)) (shl u64 (if (gt u32 (shr u64 x 32) (shr u64 y 32)) (shr u64 x 32) (shr u64 y 32)) 32))
   (even16 x) (or u64 (and u64 x 0xffff) (and u64 (shr u64 x 16) 0xffff0000))
+  ;; the even bytes of a D packed in 32 bits (uzp1 of 8b; mach-real-clang-1223's Lua at -Os)
+  (ev8a x) (and u64 x 0x00FF00FF00FF00FF)
+  (ev8b x) (and u64 (or u64 (ev8a x) (shr u64 (ev8a x) 8)) 0x0000FFFF0000FFFF)
+  (even8 x) (and u64 (or u64 (ev8b x) (shr u64 (ev8b x) 16)) 0xFFFFFFFF)
   ;; mul of two 32-bit lanes, each kept to 32 bits (mul and mla of 2s and 4s)
   (mul32 x y) (or u64 (cv u32 (mul u32 x y)) (shl u64 (cv u32 (mul u32 (shr u64 x 32) (shr u64 y 32))) 32))
   ;; right shifts of lanes by 1 to the lane's width (ushr and sshr; the decoder gives the amount itself), by 1 and then K - 1
@@ -256,6 +263,9 @@
   ;; a conversion to an integer T of A, R its integral value by the row's rounding: invalid for a NaN or R out of range (at least HI, the
   ;; bound above, or below MN, the least integer), else inexact when R is not A (FPToFixed)
   (cvt-exc F T a r hi mn) (if (or u8 (nan? F a) (or u8 (fle F hi r) (flt F r (itof F T mn)))) 16 (if (feq F r a) 0 1))
+  ;; FPCR's RMode (bits 23:22: RN 0, RP 1, RM 2, RZ 3) as round's mode (nearest 0, towards zero 1, down 2, up 3), which every row that
+  ;; rounds asks but those that carry a mode of their own (crs23-fpcr-1223); 0 where FPCR is known 0, the row then as before
+  (fpm) (and u64 (shr u64 0x1230 (mul u64 (and u64 (shr u64 FPCR 22) 3) 4)) 15)
  }
 
  :rows
@@ -588,6 +598,14 @@
   (row ["ZIP2v8i16"] [d n m] (set d (join (zip16 (shr u64 (hi n) 32) (shr u64 (hi m) 32)) (zip16 (hi n) (hi m)))))
   (row ["ZIP1v16i8"] [d n m] (set d (join (zip8 (shr u64 (lo n) 32) (shr u64 (lo m) 32)) (zip8 (lo n) (lo m)))))
   (row ["ZIP2v16i8"] [d n m] (set d (join (zip8 (shr u64 (hi n) 32) (shr u64 (hi m) 32)) (zip8 (hi n) (hi m)))))
+  ;; the D forms Lua's str_pack and str_unpack take at -Os (mach-real-clang-1223)
+  (row ["CMEQv2i32"] [d n m] (set d (eq32 n m)))
+  (row ["BSLv8i8"] [x q n m] (set x (or u64 (and u64 q n) (and u64 (not u64 q) m))))
+  (row ["DUPv2i32lane"] [d n i] (set d (rep32 (lane-get n 32 0xffffffff i))))
+  (row ["REV64v8i8"] [d n] (set d (rev64 n)))
+  (row ["REV64v4i16"] [d n] (set d (swap u64 (swap u64 n 16 0x0000FFFF0000FFFF) 32 0x00000000FFFFFFFF)))
+  (row ["UZP1v8i8"] [d n m] (set d (or u64 (even8 n) (shl u64 (even8 m) 32))))
+  (row ["ZIP1v8i8"] [d n m] (set d (zip8 n m)))
   (row ["UMAXPv4i32"] [d n m] (set d (join (or u64 (pmax32 (lo m)) (shl u64 (pmax32 (hi m)) 32)) (or u64 (pmax32 (lo n)) (shl u64 (pmax32 (hi n)) 32)))))
   (row ["TBLv16i8One"] [d t i] (set d (join (tbl8 t (hi i)) (tbl8 t (lo i)))))
   (row ["SSHRv2i64_shift"] [d n k] (set d (join (shr i64 (shr i64 (hi n) 1) (sub u64 k 1)) (shr i64 (shr i64 (lo n) 1) (sub u64 k 1)))))
@@ -619,7 +637,7 @@
   (row ["BLR"] [a] (set LR next) (call a))
   (row ["RET"] [a] (ret a))
 
-  ;; ---- the system: NZCV and TPIDR_EL0 by their numbers; FPCR and FPSR refused by name (the default rounding mode alone, no flags)
+  ;; ---- the system: NZCV, TPIDR_EL0, FPCR's rounding mode and FPSR's exceptions by their numbers
   (row ["MRS"] [d 55824] (set d (or u64 (or u64 (shl u64 N 31) (shl u64 Z 30)) (or u64 (shl u64 C 29) (shl u64 V 28)))))
   (row ["MSR"] [55824 a] (set N (bit a 31)) (set Z (bit a 30)) (set C (bit a 29)) (set V (bit a 28)))
   (row ["MRS"] [d 56962] (set d TPIDR_EL0))
@@ -628,11 +646,13 @@
   (row ["MRS"] [d 55303] (set d 4))
   (row ["SYSxt"] [3 7 4 1 a] (let p (and u64 a -64)) (let z (wide u64 0))
         (st u128 p z) (st u128 (add u64 p 16) z) (st u128 (add u64 p 32) z) (st u128 (add u64 p 48) z))
-  ;; FPCR read is 0, as Linux starts a program, while every write of it is refused by name: no lowered program can hold another value
-  ;; (CRS23-A8-B22, amending B7). The day MSR of FPCR is lowered, this row must read the cell
-  (row ["MRS"] [d 55840] (set d 0))
-  (row ["MSR"] [55840 _] (refuse "FPCR: the default rounding mode alone"))
-  ;; ---- floats (§47.2): FPCR as a program finds it, never written; FPSR's exceptions accrue (crs23-fpsr)
+  ;; FPCR (crs23-fpcr-1223, amending CRS23-A8-B22): its rounding mode, RMode, read and written; Linux starts a program with 0. Every other
+  ;; control it holds (FZ, FZ16, DN, AH, FIZ, NEP, the trap enables) set by a write is a trap by name, so no lowered program holds another
+  ;; value; MRS reads the cell back, where it is one, and 0 where nothing writes it
+  (row ["MRS"] [d 55840] (set d FPCR))
+  (row ["MSR"] [55840 a] (trap (ne u64 (and u64 a (not u64 0xC00000)) 0) "FPCR: a control other than the rounding mode (FZ, FZ16, DN, AH, FIZ, NEP or a trap enable)")
+       (set FPCR (and u64 a 0xC00000)))
+  ;; ---- floats (§47.2): rounding in FPCR's mode, (fpm) (crs23-fpcr-1223); FPSR's exceptions accrue (crs23-fpsr)
   (rows [U] {"FMOVSr" [u32] "FMOVDr" [u64] "FMOVWSr" [u32] "FMOVSWr" [u32] "FMOVXDr" [u64] "FMOVDXr" [u64]} [d a] (set d (cv U a)))
   (row ["FMOVSi"] [d k] (set d (fpimm32 k)))
   (row ["FMOVDi"] [d k] (set d (fpimm64 k)))
@@ -640,16 +660,16 @@
   (rows [U] {"FABSSr" [u32] "FABSDr" [u64]} [d a] (set d (fabs U a)))
   (rows [F U op] {"FADDSrr" [f32 u32 fadd] "FADDDrr" [f64 u64 fadd] "FSUBSrr" [f32 u32 fsub] "FSUBDrr" [f64 u64 fsub]
                   "FMULSrr" [f32 u32 fmul] "FMULDrr" [f64 u64 fmul] "FDIVSrr" [f32 u32 fdiv] "FDIVDrr" [f64 u64 fdiv]} [d a b]
-        (let r (op F a b)) (set d (nan2 F U a b r)) (accrue (exc (op F a b))))
+        (let r (round (fpm) (op F a b))) (set d (nan2 F U a b r)) (accrue (exc (round (fpm) (op F a b)))))
   ;; fnmul negates the product, a NaN too
-  (rows [F U] {"FNMULSrr" [f32 u32] "FNMULDrr" [f64 u64]} [d a b] (let r (fmul F a b)) (set d (fneg U (nan2 F U a b r))) (accrue (exc (fmul F a b))))
-  (rows [F U] {"FSQRTSr" [f32 u32] "FSQRTDr" [f64 u64]} [d a] (let r (fsqrt F a)) (set d (if (nan? F a) (quiet U a) (dn F U r))) (accrue (exc (fsqrt F a))))
+  (rows [F U] {"FNMULSrr" [f32 u32] "FNMULDrr" [f64 u64]} [d a b] (let r (round (fpm) (fmul F a b))) (set d (fneg U (nan2 F U a b r))) (accrue (exc (round (fpm) (fmul F a b)))))
+  (rows [F U] {"FSQRTSr" [f32 u32] "FSQRTDr" [f64 u64]} [d a] (let r (round (fpm) (fsqrt F a))) (set d (if (nan? F a) (quiet U a) (dn F U r))) (accrue (exc (round (fpm) (fsqrt F a)))))
   ;; fmadd A + N M, fmsub A - N M, fnmadd -A - N M, fnmsub -A + N M: the operands negated first (a NaN too), one rounding
   (rows [F U na nn] {"FMADDSrrr" [f32 u32 0 0] "FMADDDrrr" [f64 u64 0 0] "FMSUBSrrr" [f32 u32 0 1] "FMSUBDrrr" [f64 u64 0 1]
                      "FNMADDSrrr" [f32 u32 1 1] "FNMADDDrrr" [f64 u64 1 1] "FNMSUBSrrr" [f32 u32 1 0] "FNMSUBDrrr" [f64 u64 1 0]} [d n m a]
-        (let x (if na (fneg U a) (cv U a))) (let y (if nn (fneg U n) (cv U n))) (let r (fma F y m x)) (set d (nan3 F U x y m r))
+        (let x (if na (fneg U a) (cv U a))) (let y (if nn (fneg U n) (cv U n))) (let r (round (fpm) (fma F y m x))) (set d (nan3 F U x y m r))
         ;; a quiet addend with infinity times zero: invalid too (FPMulAdd)
-        (accrue (or u64 (exc (fma F y m x)) (if (and u8 (qnan? F U x) (or u8 (and u8 (inf? U y) (zero? U m)) (and u8 (zero? U y) (inf? U m)))) 16 0))))
+        (accrue (or u64 (exc (round (fpm) (fma F y m x))) (if (and u8 (qnan? F U x) (or u8 (and u8 (inf? U y) (zero? U m)) (and u8 (zero? U y) (inf? U m)))) 16 0))))
   (rows [F U] {"FMAXSrr" [f32 u32] "FMAXDrr" [f64 u64]} [d a b] (set d (nan2 F U a b (max-of F U a b))) (accrue (sig2 F U a b)))
   (rows [F U] {"FMINSrr" [f32 u32] "FMINDrr" [f64 u64]} [d a b] (set d (nan2 F U a b (min-of F U a b))) (accrue (sig2 F U a b)))
   (rows [F U] {"FMAXNMSrr" [f32 u32] "FMAXNMDrr" [f64 u64]} [d a b]
@@ -665,18 +685,18 @@
   (rows [F U] {"FCCMPESrr" [f32 u32] "FCCMPEDrr" [f64 u64]} [a b nzcv c] (fccmp F a b nzcv c) (accrue (if (and u8 (cc c) (or u8 (nan? F a) (nan? F b))) 16 0)))
   (row ["FCSELSrrr" "FCSELDrrr"] [d a b c] (set d (if (cc c) a b)))
   (row ["FCVTDSr"] [d a] (set d (if (nan? f32 a) (nan-up a) (fcv f64 f32 a))) (accrue (exc (fcv f64 f32 a))))
-  (row ["FCVTSDr"] [d a] (set d (if (nan? f64 a) (nan-down a) (fcv f32 f64 a))) (accrue (exc (fcv f32 f64 a))))
+  (row ["FCVTSDr"] [d a] (set d (if (nan? f64 a) (nan-down a) (round (fpm) (fcv f32 f64 a)))) (accrue (exc (round (fpm) (fcv f32 f64 a)))))
   (rows [F T] {"SCVTFUWSri" [f32 i32] "SCVTFUWDri" [f64 i32] "SCVTFUXSri" [f32 i64] "SCVTFUXDri" [f64 i64]
                "UCVTFUWSri" [f32 u32] "UCVTFUWDri" [f64 u32] "UCVTFUXSri" [f32 u64] "UCVTFUXDri" [f64 u64]} [d a]
-        (set d (itof F T a)) (accrue (exc (itof F T a))))
+        (set d (round (fpm) (itof F T a))) (accrue (exc (round (fpm) (itof F T a)))))
   ;; the scalar forms of a vector register's integer, S or D, to its float (CRS23 arm64-diff)
-  (rows [F T] {"SCVTFv1i32" [f32 i32] "SCVTFv1i64" [f64 i64] "UCVTFv1i32" [f32 u32] "UCVTFv1i64" [f64 u64]} [d a] (set d (itof F T a)) (accrue (exc (itof F T a))))
+  (rows [F T] {"SCVTFv1i32" [f32 i32] "SCVTFv1i64" [f64 i64] "UCVTFv1i32" [f32 u32] "UCVTFv1i64" [f64 u64]} [d a] (set d (round (fpm) (itof F T a))) (accrue (exc (round (fpm) (itof F T a)))))
   ;; the fixed-point forms (CRS23 rows-arm64: musl's decfloat): K fraction bits, 1 to the width. scvtf and ucvtf round the integer and
   ;; then scale it by 2^-K, fcvtzs and fcvtzu scale by 2^K and then convert: a power of two scales a float exactly, so either order is the
   ;; manual's one rounding (FixedToFP, FPToFixed); the power's bits: (BIAS -/+ K) above the M bits of the fraction
   (rows [F T U b m] {"SCVTFSWSri" [f32 i32 u32 127 23] "SCVTFSWDri" [f64 i32 u64 1023 52] "SCVTFSXSri" [f32 i64 u32 127 23] "SCVTFSXDri" [f64 i64 u64 1023 52]
                      "UCVTFSWSri" [f32 u32 u32 127 23] "UCVTFSWDri" [f64 u32 u64 1023 52] "UCVTFSXSri" [f32 u64 u32 127 23] "UCVTFSXDri" [f64 u64 u64 1023 52]}
-        [d a k] (set d (fmul F (itof F T a) (shl U (sub U b k) m))) (accrue (or u64 (exc (itof F T a)) (exc (fmul F (itof F T a) (shl U (sub U b k) m))))))
+        [d a k] (set d (fmul F (round (fpm) (itof F T a)) (shl U (sub U b k) m))) (accrue (or u64 (exc (round (fpm) (itof F T a))) (exc (fmul F (round (fpm) (itof F T a)) (shl U (sub U b k) m))))))
   (rows [F U T hi lo mx mn] {"FCVTZSUWSr" [f32 u32 i32 0x4f000000 0xcf000000 0x7fffffff -0x80000000]
                            "FCVTZSUWDr" [f64 u64 i32 0x41e0000000000000 -0x3e20000000000000 0x7fffffff -0x80000000]
                            "FCVTZSUXSr" [f32 u32 i64 0x5f000000 0xdf000000 0x7fffffffffffffff -0x8000000000000000]
@@ -728,12 +748,14 @@
                              "FCVTPUUXSr" [f32 u32 u64 0x5f800000 0xbf800000 -1 0]
                              "FCVTPUUXDr" [f64 u64 u64 0x43f0000000000000 -0x4010000000000000 -1 0]} [d a]
         (set d (if (nan? F a) 0 (to-int F T (fneg U (floor F U (fneg U a))) hi lo mx mn))) (accrue (cvt-exc F T a (fneg U (floor F U (fneg U a))) hi mn)))
-  ;; frint with the row's mode: N nearest even, Z towards zero, M down, P up, A nearest away; I and X the current mode, FPCR's nearest
+  ;; frint with the row's mode: N nearest even, Z towards zero, M down, P up, A nearest away; I and X FPCR's (crs23-fpcr-1223)
   ;; a signalling NaN invalid; frintx alone inexact when the result is not A
-  (rows [F U] {"FRINTNSr" [f32 u32] "FRINTNDr" [f64 u64] "FRINTISr" [f32 u32] "FRINTIDr" [f64 u64]}
+  (rows [F U] {"FRINTNSr" [f32 u32] "FRINTNDr" [f64 u64]}
         [d a] (set d (if (nan? F a) (quiet U a) (rint F a))) (accrue (sig2 F U a a)))
+  (rows [F U] {"FRINTISr" [f32 u32] "FRINTIDr" [f64 u64]}
+        [d a] (set d (if (nan? F a) (quiet U a) (round (fpm) (rint F a)))) (accrue (sig2 F U a a)))
   (rows [F U] {"FRINTXSr" [f32 u32] "FRINTXDr" [f64 u64]}
-        [d a] (set d (if (nan? F a) (quiet U a) (rint F a))) (accrue (if (nan? F a) (sig2 F U a a) (if (feq F (rint F a) a) 0 1))))
+        [d a] (set d (if (nan? F a) (quiet U a) (round (fpm) (rint F a)))) (accrue (if (nan? F a) (sig2 F U a a) (if (feq F (round (fpm) (rint F a)) a) 0 1))))
   (rows [F U] {"FRINTZSr" [f32 u32] "FRINTZDr" [f64 u64]} [d a] (set d (if (nan? F a) (quiet U a) (trunc F U a))) (accrue (sig2 F U a a)))
   (rows [F U] {"FRINTMSr" [f32 u32] "FRINTMDr" [f64 u64]} [d a] (set d (if (nan? F a) (quiet U a) (floor F U a))) (accrue (sig2 F U a a)))
   (rows [F U] {"FRINTPSr" [f32 u32] "FRINTPDr" [f64 u64]} [d a] (set d (if (nan? F a) (quiet U a) (fneg U (floor F U (fneg U a))))) (accrue (sig2 F U a a)))

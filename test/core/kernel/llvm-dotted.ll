@@ -1,9 +1,8 @@
 ; CR5's direct emission, external names C does not take (after-tag 44, queue 833; doc/core/SPEC.md §13.11): a global, a function
-; and an object's relocations named with a dot. The emitter keys an external global by its asm name (ti.A, the link's), the C
-; builder by the C name the lowering gives it (g$ti$_A, its asm label kept); the bar keys both sides by the builder's, so each
-; object's bytes (tab's and fp's relocations among them) and each function compare byte for byte. The base (390f780ff) gave
-; the bar 8 problems ("object \"ti.A\": only the direct emission's", ...). bin/core-kernel llvm-sample checks the bar and its
-; control (the emitted fragment's map from asm names dropped); bin/core-kernel llvm-direct runs it on ci, on CR3's evaluator
+; and an object's relocations named with a dot. The emitter keys an external global by its asm name (ti.A, the link's), and the C
+; builder by its symbol, the asm label the lowering writes on its C name (g$ti$_A): each object's bytes (tab's and fp's
+; relocations among them) and each function compare byte for byte. bin/core-kernel llvm-sample checks the bar and its control (one
+; label another in the composed path's C); bin/core-kernel llvm-direct runs it on ci, on CR3's evaluator
 ; and by the composed path, each run's status 0, its error output empty and its output
 ;   ti.A 7 vt 11 22
 ;   ext.B 5
