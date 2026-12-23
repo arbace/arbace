@@ -114,7 +114,7 @@
 #                                         refused module counted by its class; a run that differs only by its row in
 #                                         test/core/kernel/llvm-direct-differs.edn; then the fixtures llvm-wide.ll and
 #                                         llvm-vidx.ll (SPEC.md §13.9), the exception protocol's llvm-eh-*.ll and its
-#                                         controls (§13.10), llvm-dotted.ll and llvm-donothing.ll (§13.11), llvm-intrin.ll,
+#                                         controls (§13.10), llvm-dotted.ll, llvm-donothing.ll and llvm-weak*.ll (§13.11), llvm-intrin.ll,
 #                                         llvm-va.ll, llvm-misc.ll, llvm-dl32.ll and llvm-dl32-ptr.ll's refusal with their
 #                                         controls (§13.13) (bin/lib/core/llvm-direct;
 #                                         writes $work/llvm-direct/)
@@ -524,10 +524,10 @@
 #        bin/core-kernel asm-flat-diff [--family F,...] [--seeds LO-HI] [--levels L,...] [--list FILE] ...
 #                                         random C programs compiled by the pinned gcc and clang, the executables lowered and run by the evaluator,
 #                                         held to this processor's run of them (SPEC.md §46.7, bin/lib/core/mach-diff)
-#        bin/core-kernel flat-diff [--family F,...] [--from S] [--count N] [--roads R,...] [--plant ROAD:NAME] | --kept | --judge-check | --pack DIR
+#        bin/core-kernel flat-diff [--family F,...] [--from S] [--count N] [--roads R,...] [--jobs J] [--keep] | --kept | --pack DIR
 #                                         random programs of the flat dialect written as itself (arbace.kernel.flatdiff), each run by ci, the
-#                                         evaluator, flatc's Go and the native emitter with and without its register allocator, held to ci's run
-#                                         (SPEC.md §54, bin/lib/core/flat-diff)
+#                                         evaluator, flatc's Go and the native emitter with and without its register allocator, held to ci's run;
+#                                         a road ROAD+NAME is ROAD with a planted fault (SPEC.md §54, bin/lib/core/flat-diff)
 #        bin/core-kernel asm-flat-real EXE UNIT CASES DATA [--native IMAGE] [--timeout SECONDS] [--only NAME,...]
 #                                         a whole real program as machine code (SPEC.md §47.11, bin/lib/core/mach-real): the executable on
 #                                         this processor and its lowered unit on the evaluator, case by case, the files left too
@@ -803,6 +803,7 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/named.bash" || exit 1 # named_unjudged: a run that names items fails for each it did not judge (judges-named-1223)
 . "$root/bin/lib/budget-run.bash"   # budget_run: the runners' timeouts (leftovers-1222 row 33)
 cd "$root" || exit 1
 main=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)   # the main checkout, as bin/repr-mlir finds it
@@ -828,7 +829,8 @@ run_mlir() {
 # the corpora's gcc.list by arbace.repr.c.ppcheck lists, less the programs gcc did not build), each built and judged by
 # arbace.kernel.c in one process; ci's environment as bin/ci sets it (the target's sysroot, the asm table, musl's forms held)
 # c_list DIR CORPORA ONLY: C's run corpora's programs (bin/ci check's enumeration, less those gcc did not build; ONLY a file of
-# ids CORPUS/NAME, or empty) into DIR/list.tsv, lines ID BASE STD ARGS READNAME; ci's environment exported as bin/ci sets it
+# ids CORPUS/NAME, or empty) into DIR/list.tsv, lines ID BASE STD ARGS READNAME; ci's environment exported as bin/ci sets it. An
+# id ONLY names that the plan lacks fails by name (c_only_whole, below): 1
 c_list() {
   local cw=$1 corpora=$2 only=$3 id d gowhim modcache gccroot roots
   export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
@@ -850,10 +852,28 @@ c_list() {
     d=$cw/$id
     awk -F'\t' -v c="$id" -v b="$(cat "$d/base.txt")" -v only="${only:-}" -v nb="$cw/no-build.txt" '
       BEGIN { while ((getline l < nb) > 0) skip[l] = 1
-              if (only != "") { while ((getline l < only) > 0) want[l] = 1 } }
+              if (only != "") { while ((getline l < only) > 0) { sub(/[ \t]*#.*/, "", l); sub(/[ \t]+$/, "", l); want[l] = 1 } } }
       { i = c "/" $1; if (i in skip) next; if (only != "" && !(i in want)) next
         print i "\t" b "\t" $2 "\t" $3 "\t" $4 }' "$d/gcc.list" >> "$cw/list.tsv"
   done
+  [ -z "${only:-}" ] || c_only_whole "$cw" "$only"
+}
+# c_only_whole DIR ONLY (judges-named-1223, ci_only_whole's rule, bin/lib/ci/only-whole.bash): every id ONLY names is a program of
+# DIR/list.tsv, the run's plan; one gcc did not build (DIR/no-build.txt) or the run's corpora do not hold fails by name, and an
+# empty plan is refused: 1. The awk above kept the listed ids it found and dropped the rest unsaid (the sweep: flat --only of a
+# program and a name of none judged the one and passed). REPR_C_ONLY stays blanked for the lists: they are whole whatever the
+# caller exported (review 188's L2), so ppcheck's refusal of a name the corpus lacks is never asked; this is it, held to the plan
+c_only_whole() {
+  local cw=$1 only=$2 c miss
+  miss=$(awk -F'\t' -v plan="$cw/list.tsv" 'BEGIN { while ((getline l < plan) > 0) { split(l, f, "\t"); have[f[1]] = 1 } }
+    { sub(/[ \t]*#.*/, ""); sub(/[ \t]+$/, "") } $0 != "" && !($0 in have)' "$only")
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    if grep -qxF "$c" "$cw/no-build.txt"; then echo "core-kernel: --only lists $c, which gcc did not build (test/c/ref-gcc15.edn :no-build): never run" >&2
+    else echo "core-kernel: --only lists $c, which the run's corpora do not hold" >&2; fi
+  done <<< "$miss"
+  [ -s "$cw/list.tsv" ] || { echo "core-kernel: --only $only: the run's plan is empty (no program of its corpora in $cw/list.tsv): it judges nothing" >&2; return 1; }
+  [ -z "$miss" ]
 }
 
 run_c() {
@@ -985,8 +1005,9 @@ run_flat_sample() {
   # sdiv/ (c-left-3-1223) is the signed one's: a divisor of 256 at i8 (65536 at i16, 2^32 at i32) is SIGFPE, 128 by 255 at i8 (MIN by
   # -1) too, and the masked ones are 2 (7 by 259 and 254 by 255 at i8, 7 by 2^32 + 3 at i32, the remainder of 7 by 261 at i8)
   # sx/ (c-left-3-1223): a jump out of a statement expression leaves it (a return, a goto, one in another's, a loop's step): 5
-  for u in "$dir"/udiv/*.nodes "$dir"/sdiv/*.nodes "$dir"/sx/*.nodes; do
-    w=136; case $u in *-masked.nodes) w=2 ;; */sx/*) w=5 ;; esac
+  # fcv-flags (op-fcv-1223): what a conversion between floating formats raises, 0 or the first line that differs
+  for u in "$dir"/udiv/*.nodes "$dir"/sdiv/*.nodes "$dir"/sx/*.nodes "$dir/fcv-flags.nodes"; do
+    w=136; case $u in *-masked.nodes) w=2 ;; */sx/*) w=5 ;; */fcv-flags.nodes) w=0 ;; esac
     ci2=$(flat_one --nodes "$u" 60 | cut -f1); co2=$(flat_one "${u%.nodes}.core" 60 | cut -f1); n=$((n + 1))
     if [ "$ci2" = "$w" ] && [ "$co2" = "$w" ]; then echo "   ok   ${u#"$dir"/}: status $w on ci and on the evaluator"
     else echo "   FAIL ${u#"$dir"/}: ci's status $ci2, the evaluator's $co2, $w wanted"; bad=$((bad + 1)); fi
@@ -1198,7 +1219,7 @@ llvm_run1() {
 # c-O0, c-O2, cpp, tx-O0, tx-O2; tx the sample test/llvm/tx-sample.txt unless LLVMI_TX_ALL=1); --only a file of module ids;
 # --linked the modules that unwind judged linked with C++'s lowered runtime RTLIB (bin/cppi runtime-ci's library: the main host's)
 run_llvm() {
-  local corpora=ee,c-O0,c-O2,cpp,tx-O0,tx-O2 only= lw=$work/llvm th=${CORE_KERNEL_THREADS:-2} jobs=${CORE_KERNEL_JOBS:-4} side rc=0 rtlib=
+  local corpora=ee,c-O0,c-O2,cpp,tx-O0,tx-O2 only= lw=$work/llvm th=${CORE_KERNEL_THREADS:-2} jobs=${CORE_KERNEL_JOBS:-4} side rc=0 rtlib= miss m
   # the direct emission of the modules that unwind is never a control's mutant (llvm-direct's loop alone sets one; 820's review, L2)
   unset DIRECT_EH_MUTANT
   while [ $# -gt 0 ]; do
@@ -1215,8 +1236,13 @@ run_llvm() {
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "${lw:?}"; mkdir -p "$lw"
   "$root/bin/llvmi" modules --corpus "$corpora" "$lw/mods" > "$lw/modules.log" 2>&1 || { cat "$lw/modules.log" >&2; return 1; }
-  if [ -n "$only" ]; then awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$only" "$lw/mods/modules.tsv"
-  else cat "$lw/mods/modules.tsv"; fi > "$lw/modules.tsv"
+  if [ -n "$only" ]; then
+    named_rows "$only" "$lw/mods/modules.tsv" > "$lw/modules.tsv" # read as named_unjudged reads it (judges-named-1223's review, F11)
+    # every name the list gives is a module of the corpora, else it fails by name (judges-named-1223: the filter kept the names it
+    # found and dropped the rest unsaid; the sweep's ee.Interpreter.nosuchmodule beside ee.Interpreter.alias passed on the one)
+    miss=$(awk -F'\t' 'FILENAME == ARGV[1] { have[$1] = 1; next } !($1 in have) { print $1 }' "$lw/mods/modules.tsv" <(named_list "$only"))
+    if [ -n "$miss" ]; then while IFS= read -r m; do echo "   FAIL $m: --only lists it, and no module of $corpora is it"; done <<< "$miss"; return 1; fi
+  else cat "$lw/mods/modules.tsv" > "$lw/modules.tsv"; fi
   arbace_tool -m arbace.llvm.run lower-list "$lw/modules.tsv" "$lw/c" "$th" > "$lw/lower.log" 2>&1 || { cat "$lw/lower.log" >&2; return 1; }
   awk -F'\t' '$2 == "ok" && $3 != "eh" { print $1 "\t'"$lw"'/c\tgnu23\t\t" $1 ".c" }' "$lw/c/lower.tsv" > "$lw/build.list"
   # the modules taken: all but those that unwind (their C links C++'s lowered runtime: bin/llvmi's)
@@ -1333,7 +1359,7 @@ wasm_record_hold() {
 }
 
 run_wasm() {
-  local only= step=1 record= ww ts top
+  local only= step=1 record= ww
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
@@ -1343,20 +1369,17 @@ run_wasm() {
     esac
   done
   [ -n "$record" ] && { [ -n "$only" ] || [ "$step" != 1 ]; } && { echo "core-kernel wasm: --record records the whole testsuite" >&2; return 2; }
-  top=$(arbace_tool -e "(println (:top (:testsuite (:pins (read-string (slurp \"$root/test/wasm/corpora.edn\"))))))") || return 1
-  ts=${REPR_WASM_TREE:-$main/.tmp/wasm/tree}/$top
-  [ -d "$ts" ] || { echo "core-kernel wasm: $ts missing (bin/repr-wasm corpus fetch)" >&2; return 1; }
   ww=$work/wasm; rm -rf "${ww:?}"; mkdir -p "$ww"
-  if [ -n "$only" ]; then
-    grep -v '^#' "$only" | sed '/^$/d' | while read -r f; do printf 'testsuite/%s\t%s\n' "$f" "$ts/$f"; done > "$ww/list.tsv"
-  else
-    { (cd "$ts" && ls *.wast); (cd "$ts" && find proposals legacy custom -name '*.wast' | LC_ALL=C sort); } |
-      while read -r f; do printf 'testsuite/%s\t%s\n' "$f" "$ts/$f"; done > "$ww/list.tsv"
-  fi
+  # the scripts as wasm_scripts lists them (bin/lib/core/wasm-run): with --only, a line through .. or absolute, or a script the testsuite
+  # lacks, fails by name before anything is judged (judges-named-1223: such a line was taken as is, and the judge ended in a throw)
+  . "$root/bin/lib/core/wasm-run"; wasm_scripts "$only" 1 "$ww/list.tsv" || return 1
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.wasm judge "$root" "$ww/rows.tsv" "$ww/list.tsv" "$step") 2> "$ww/stderr.log"
   local rc=$? rec=$root/test/core/kernel/wasm-results.edn
   grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$ww/stderr.log" >&2
   [ -s "$ww/rows.tsv" ] || { echo "   FAIL core.kernel wasm: no row judged ($ww/rows.tsv)"; return 1; }
+  # the judge keeps every STEPth script (arbace.kernel.wasm judge): a named one it left out, or one of no module judged, fails by its
+  # name (judges-named-1223's review, F3; bin/lib/core/named.bash)
+  [ -z "$only" ] || named_unjudged "core.kernel wasm" <(named_list "$only" | sed 's|^|testsuite/|') <(cut -f1 "$ww/rows.tsv" | sed 's/#[0-9]*$//') || rc=1
   if [ -n "$record" ]; then
     { echo ';; CR11'"'"'s Wasm round trip over the spec testsuite (doc/core/SPEC.md §22; bin/core-kernel wasm --record): each module of'
       echo ';; each script'"'"'s commands lowered into a unit, printed, read back, checked and lifted back to the input'"'"'s bytes; every'
@@ -2122,9 +2145,10 @@ nat_templates_rows() {
   else echo "   FAIL templates: $(head -3 <<< "$why" | cut -f2,4 | tr '\t\n' '  ')($st of $f controls refused)$( [ -n "$missing" ] && echo " names not in the whitelist: $missing;")$( [ -n "$dead" ] && echo " dead entries: $dead;") $(tail -1 <<< "$r" | cut -c1-80)"; nat_tpl_bad=$((nat_tpl_bad + 1)); fi
   # an executable's own forms (a branch *exe* alone takes, an ^:exe function): no image of the loader's has them and its whitelist
   # does not name them. The check, which decodes before it asks the whitelist, takes each or refuses it by the whitelist alone,
-  # and those it refuses are the forms below, no more and no fewer
-  if [ $isa = amd64 ]; then own="MOV64rm RSP R12 1 - 32 -;MOV64rr R8 RSP;MOV64rr RDI RSP;MOV64rr RSP R8;MOV64rr RSP RDI;POP64r RAX;PUSH64r RAX"
-  else own="(add (reg sp) (reg x15) (imm 0));(add (reg sp) (reg x17) (imm 0));(add (reg sp) (reg x9) (imm 0));(add (reg x15) (reg sp) (imm 0));(add (reg x9) (reg sp) (imm 0));(ldur (reg w0) (mem (reg x20) (imm -32)));(ldur (reg w16) (mem (reg x20) (imm -32)));(ldur (reg x16) (mem (reg x20) (imm -32)))"; fi
+  # and those it refuses are the forms below, no more and no fewer (comisd's and fcmpe's: a quiet NaN raises in an executable alone,
+  # op-fcv-1223)
+  if [ $isa = amd64 ]; then own="COMISDrr XMM1 XMM1;COMISDrr XMM1 XMM15;COMISDrr XMM15 XMM1;MOV64rm RSP R12 1 - 32 -;MOV64rr R8 RSP;MOV64rr RDI RSP;MOV64rr RSP R8;MOV64rr RSP RDI;POP64r RAX;PUSH64r RAX"
+  else own="(add (reg sp) (reg x15) (imm 0));(add (reg sp) (reg x17) (imm 0));(add (reg sp) (reg x9) (imm 0));(add (reg x15) (reg sp) (imm 0));(add (reg x9) (reg sp) (imm 0));(fcmpe (reg d16) (imm 0));(fcmpe (reg d16) (reg d16));(fcmpe (reg d16) (reg d23));(fcmpe (reg d23) (imm 0));(fcmpe (reg d23) (reg d16));(fcmpe (reg d23) (reg d23));(ldur (reg w0) (mem (reg x20) (imm -32)));(ldur (reg w16) (mem (reg x20) (imm -32)));(ldur (reg x16) (mem (reg x20) (imm -32)))"; fi
   # tpl_own SOURCE: SOURCE's own forms the check refuses, sorted, and any refusal that is not the whitelist's as it stands
   tpl_own() {
     arbace_tool -m arbace.kernel.native templates "$1" "$nw/templates-exe.img" --isa $isa --exe > "$nw/templates-exe.log" || { head -1 "$nw/templates-exe.log"; return; }
