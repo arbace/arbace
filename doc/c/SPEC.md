@@ -2458,14 +2458,15 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   two writes of 4 are one of 8), its partial chunk `EFAULT` (one chunk across two iovecs, the second not mapped, too: `-1`,
   `EFAULT` on Linux), where crt answers the short count; and a read from a descriptor whose read may block (a pipe, a terminal,
   a socket, a device) across adjacent mappings, with several threads, or by `readv` answers at most 64 KiB, crt's turn, where
-  Linux may give more: a device, a socket, and a pipe past its default 64 KiB (`F_SETPIPE_SZ` raises it to 1 MiB). A `write` or
-  `writev` whose host write may block (a pipe) and whose buffer runs into an unmapped byte sends the whole pages before it, none
-  `-1` `EFAULT`, the iovecs one stream, as Linux's pipe_write copies a page whole or counts it not (10 bytes before the fault:
-  `EFAULT`; 5000: 4096; pipe-write-fault-run); a `writev` gathers at most `MAX_RW_COUNT` (0x7ffff000) bytes, Linux's cap of a
-  write's total (no row: two GiB). The limit: when the pipe holds bytes, Linux's pipe_write first merges the write's
-  `total_len & 4095` bytes into its last page (when they fit), which moves the page edges: 10 bytes held and 4500 readable
-  before the fault, a write of 5000 answers 904 where crt answers 4096 (pipe-write-merge-run, a known difference, the class
-  `pipe-fault`).
+  Linux may give more: a device, a socket, and a pipe past its default 64 KiB (`F_SETPIPE_SZ` raises it to 1 MiB). A `write`
+  or `writev` whose host write may block (a pipe, a socket) and whose buffer runs into an unmapped byte is the host's own
+  write of the whole count, the readable bytes copied to end at a host page mapped `PROT_NONE` (faultWrite), so that Linux's
+  pipe_write answers by its own rule: the iovecs one stream, a page copied whole or counted not, and first, when the pipe
+  holds bytes, the write's `total_len & 4095` bytes merged into its last page (10 bytes before the fault: `EFAULT`; 5000:
+  4096; 10 bytes held and 4500 readable, a write of 5000: 904; pipe-write-fault-run, pipe-write-merge-run, the review of
+  52a10acebd). The limits: more than 1 MiB readable before the fault, and where TamaGo has no raw descriptor, crt sends the
+  whole pages of the buffer (pipeFault). A `writev` gathers at most `MAX_RW_COUNT` (0x7ffff000) bytes, Linux's cap of a
+  write's total (no row: two GiB).
 - **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
   byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read
   answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's pipe_read leaves

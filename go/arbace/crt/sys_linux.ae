@@ -195,6 +195,47 @@ f_ffree, f_fsid (two ints), f_namelen, f_frsize, f_flags, f_spare[4]. f's descri
         (return 0 e))
       (return n nil))))
 
+(go/func hostGuardOK "hostGuardOK is whether a write of f's can go to the host with its fault in place (hostWriteGuard): f has a raw
+descriptor.
+" ^bool [^{:tag (* os/File)} f]
+  (let [(values _ err) (.SyscallConn f)]
+    (== err nil)))
+
+
+(go/func hostWriteGuard "hostWriteGuard is one host write(2) of total bytes on f's own descriptor (RawConn) whose first len(b) bytes are b's
+and whose next byte is not mapped: b copied so that it ends at a host page mapped PROT_NONE, so that the host's write meets the
+program's fault where the program's buffer does, and Linux's pipe_write answers by its own rule (the review of 52a10acebd's
+pfault.c: 10 bytes held and 4500 readable, 5000 asked, 904, its merge into the last page first; 4096 for an empty pipe; EFAULT
+when no page is whole). Its count, or the host's errno.
+" [^{:tag (* os/File)} f ^{:tag (slice byte)} b ^int total] :results [int error]
+  (let [size (* (+ (/ (+ (len b) 4095) 4096) 1) 4096)
+        (values m err) (syscall/Mmap -1 0 size (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON))]
+    (when (!= err nil)
+      (return 0 err))
+
+    (defer (syscall/Munmap m))
+    (when [e (syscall/Mprotect (subslice m (- size 4096)) syscall/PROT_NONE)] (!= e nil)
+      (return 0 e))
+
+    (let [start (- size 4096 (len b))
+          (values rc rerr) (.SyscallConn f)
+          ^int n 0
+          ^error werr nil]
+      (when (!= rerr nil)
+        (return 0 rerr))
+
+      (copy (subslice m start) b)
+      (when [e (.Write rc (fn ^bool [^uintptr fd]
+                            (let [(values r _ en) (syscall/Syscall syscall/SYS_WRITE fd (conv uintptr (conv unsafe/Pointer (addr (aget m start)))) (conv uintptr total))]
+                              (if (!= en 0)
+                                (set! werr en)
+                                (set! n (conv int r))))
+                            true))] (!= e nil)
+        (return 0 e))
+
+      (return n werr))))
+
+
 (go/func hostFd "hostFd is f's host descriptor number, taken through RawConn (Control), which leaves the description's O_NONBLOCK as
 it is: (*os.File).Fd makes it blocking for good, and a read of the program's that keeps O_NONBLOCK then waited (the review of
 b0cac56b92, F4: flock, fcntl's locks, mmap and a child's descriptors). -1 when f has none.
