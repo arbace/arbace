@@ -985,7 +985,7 @@ From OCaml 5.5.0's typing/ctype.ml, typetexp.ml, typedecl.ml, typecore.ml and ty
   its constraint excludes is refused; a method named twice in an object type is one field, its types unified (it was two fields:
   `< m : int; m : int >` was refused where used, `< m : int; m : string >` accepted).
 
-`test/ocaml/typer-repros/run.bash` holds them: c39 and c40 accepted, the twelve programs of `refused/` each refused by a type error.
+`test/ocaml/typer-repros/run.bash` holds them: c39 and c40 accepted, the twelve programs of `refused/` each refused by a type error; the weekly step `ocaml-typer-repros` runs them.
 
 Not ported, each a check the original makes after a unification of its own that this typer does not do, so an ill-typed program is
 accepted: `Constraint_failed` between mutually recursive declarations (typedecl.ml:992), `Scoping_pack` (typemod.ml:3231) and the
