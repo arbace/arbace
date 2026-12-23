@@ -27143,8 +27143,26 @@ words, merged with A7's (§45).
 - **NZCV is cells set like any other.** After a subtraction, `subs`, `cmp`, `sbcs` and `ccmp`, C is 1 when nothing is borrowed, amd64's
   CF's opposite; a logical operation with flags clears C and V.
 - **What the manual leaves open is refused by name** (constrained unpredictable): a base written back that is also the transfer's register,
-  a pair loaded into one register, an exclusive store whose status register is also stored or the base. A division by 0 is 0, the least
-  number by -1 itself, as the manual says; nothing here traps but `brk` and `udf`.
+  a pair loaded into one register, an exclusive store whose status register is also stored or the base. `same` asks for one register by
+  its number: `XZR` and `WZR` are both 31 (`ldp xzr, xzr` and `stxr wzr, xzr` are refused), and SP, 31 as a base, is neither (A8's
+  review, its LOW; fixtures in test/core/kernel/mach-meaning-forms.edn). A division by 0 is 0, the least number by -1 itself, as the
+  manual says; nothing traps but `brk`, `udf` and the alignment faults below.
+- **Alignment faults, ruled** (main's ruling on A8's review, finding 2, 2026-12-23: "the measurement decides"): a trap of its own words,
+  in the meaning, before the access:
+  - **SP as a base, not a multiple of 16** (Linux sets SCTLR_EL1.SA0): every load and store, SIGBUS.
+  - **An atomic or exclusive access off its size, across 16 bytes** (LDAR, STLR, LDAPR, the LSE family with SWP and CAS, the exclusive
+    loads, stores and pairs): SIGBUS on every processor, with FEAT_LSE2 or without.
+  - **The same inside 16 bytes**: a trap by name, "processors differ (FEAT_LSE2)", never this processor's answer: a processor without
+    FEAT_LSE2 faults, one with it (this one) does the access, and a portable meaning promises neither.
+
+  The ruling's first premise, every misaligned exclusive a SIGBUS, was measured otherwise here: the status of one access at a base
+  past a multiple of 16 (0 no fault, 135 SIGBUS), on this host's processor, 2026-12-23:
+
+  | record | 0 | 1 | 2 | 4 | 8 | 12 | 14 | 15 |
+  |---|---|---|---|---|---|---|---|---|
+  | LDXRH | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 135 |
+  | LDAXRW | 0 | 0 | 0 | 0 | 0 | 0 | 135 | 135 |
+  | LDXRX, STXRX, LDARX, CASX | 0 | 0 | 0 | 0 | 0 | 135 | 135 | 135 |
 - **Refused by name**: `svc`, and MRS and MSR of FPCR and FPSR (the default rounding mode alone, no exception flags: §45's rule for all
   three sets). A system register other than NZCV and TPIDR_EL0 has no row, so it is refused.
 
@@ -27187,7 +27205,13 @@ the first fastest; its NZCV and memory are drawn. What is still not met is print
 printed as a note.
 
 - `brk` and `udf` run in an executable of their own, and the signal is compared (SIGTRAP, SIGILL).
-- **Controls**: twenty-five faults put in the table, each of which the processor must contradict, in the cell named where one is: C
+- **The alignment faults are asked once each** (§47.1): one state a record and fault, its base 8 past a multiple of 16 with SP as the base
+  (every access), 15 past one (an atomic or exclusive access of more than a byte: across 16 bytes) and 1 past one (the same, inside 16 bytes,
+  below 16 bytes' size), each in an executable of its own. The first two are compared by their status with the processor and a64i, the
+  statements' fault SIGBUS's 135, no fault 0; the third is asked of the statements alone, which must trap by the words processors differ by.
+  The probes' corners count with the states' (an aligned SP base is the other way of SP's fault, and the first directed choice takes a
+  probe's operands again for it), and the exclusive records, which no state judges, are judged at their faults.
+- **Controls**: twenty-eight faults put in the table, each of which the processor must contradict, in the cell named where one is: C
   after a subtraction as amd64's borrow, V not set by an addition, a W write that keeps the upper half, every condition read as its
   opposite, ror taken for asr, an unsigned offset not scaled, a post-index that moves the base before the access, ldrsw's word taken
   unsigned, bl's link its own address, a quotient by 0 left at the dividend; the review's (rv-crs23-a8) eleven at a corner, sdiv by 0 the
@@ -27195,14 +27219,18 @@ printed as a note.
   the destination, ldsmaxb unsigned, cls of 0 and -1 0, sbcs's C always 1; and its four wrong addresses, which the first judge drew again
   or printed as not judged: a literal a page off, ui offsets times 4096, an X index shifted by 12 more, pre-index offsets times 4096 (each
   now a refusal of the run, a difference). Without the directed choices, sdiv-min, subs-z, adds-v and cls pass even at the controls' V 4,
-  N 16.
+  N 16. And three of the alignment faults: SP a multiple of 8 taken, an access across 16 bytes taken by name, an access off its size
+  taken (the processor's SIGBUS, or the statements' missing trap by name).
 - Not judged by states: the exclusive pairs and `clrex` (28 records), and `svc`.
 
 Measured 2026-12-22 on this host's processor: 414 records, 1,242 instructions, **9,936 states (V 3, N 8, seed 7): the processor and a64i
 differ from the statements in none**; `brk` and `udf` end with their signals on both. With the corners by rule (2026-12-23), the default
 1 4 1 gives 414 records 787 instructions (373 directed), 3,148 states, none differing, every corner met, and V 3, N 8, seed 7 1,497
 instructions and 11,976 states, the same (4 min 22 s, 2.6 GiB); the gate step
-`core-asm-arm64-meaning` (with the controls): 2 min 35 s, 1.5 GiB.
+`core-asm-arm64-meaning` (with the controls): 2 min 35 s, 1.5 GiB. With the alignment faults (2026-12-23): 982 instructions, 3,928
+states and 583 faults asked, 438 of the processor and a64i and 145 of the statements by name, none differing, every corner met, 28
+controls ok: 2 min 56 s, 1.6 GiB; V 3, N 8, seed 7: 1,704 instructions, 13,632 states and the same 583 faults, none differing (6 min
+38 s, 2.9 GiB).
 
 ### 47.4 Decisions, built as recommended, not ruled
 

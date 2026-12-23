@@ -73,7 +73,18 @@
                            (set C (if (cc c) (lt T r a) (bit nzcv 1))) (set V (if (cc c) (msb T (and T (xor T a r) (xor T y r))) (bit nzcv 0))))
 
   ;; a base register written back and loaded over, or stored from, at once: the manual leaves it open (constrained unpredictable)
-  (overlap t n) (when (same t n) (refuse "a base register written back and also the transfer's (constrained unpredictable)"))}
+  (overlap t n) (when (same t n) (refuse "a base register written back and also the transfer's (constrained unpredictable)"))
+  ;; alignment (main's ruling on A8's review, as this processor answers): SP as a base not a multiple of 16 faults; an atomic or exclusive
+  ;; access off its size faults across 16 bytes, on every processor, and inside them only on one without FEAT_LSE2 (§47.1)
+  (sp-base b) (when (same b SP) (trap (ne u64 (and u64 b 15) 0) "SP as a base, not a multiple of 16: an alignment fault (SIGBUS)"))
+  (atomic T b) (case (bits T) 8 (seq)
+                      16 (seq (trap (gt u64 (add u64 (and u64 b 15) 2) 16) "an atomic or exclusive access across 16 bytes: an alignment fault (SIGBUS)")
+                                     (trap (ne u64 (and u64 b 1) 0) "an atomic or exclusive access off its size inside 16 bytes: processors differ (FEAT_LSE2)"))
+                      32 (seq (trap (gt u64 (add u64 (and u64 b 15) 4) 16) "an atomic or exclusive access across 16 bytes: an alignment fault (SIGBUS)")
+                                     (trap (ne u64 (and u64 b 3) 0) "an atomic or exclusive access off its size inside 16 bytes: processors differ (FEAT_LSE2)"))
+                      64 (seq (trap (gt u64 (add u64 (and u64 b 15) 8) 16) "an atomic or exclusive access across 16 bytes: an alignment fault (SIGBUS)")
+                                     (trap (ne u64 (and u64 b 7) 0) "an atomic or exclusive access off its size inside 16 bytes: processors differ (FEAT_LSE2)"))
+                      128 (trap (ne u64 (and u64 b 15) 0) "an atomic or exclusive access across 16 bytes: an alignment fault (SIGBUS)"))}
 
  :rows
  [;; ---- data processing: add and subtract
@@ -160,77 +171,77 @@
 
   ;; ---- loads and stores: an unsigned offset in the access's units, an unscaled one, a register's, before and after
   (rows [T n] {"LDRBBui" [u8 1] "LDRHHui" [u16 2] "LDRWui" [u32 4] "LDRXui" [u64 8] "LDRSBWui" [i8 1] "LDRSBXui" [i8 1]
-               "LDRSHWui" [i16 2] "LDRSHXui" [i16 2] "LDRSWui" [i32 4]} [t b k]
+               "LDRSHWui" [i16 2] "LDRSHXui" [i16 2] "LDRSWui" [i32 4]} [t b k] (sp-base b)
         (set t (ld T (add u64 b (mul u64 k n)))))
-  (rows [T n] {"STRBBui" [u8 1] "STRHHui" [u16 2] "STRWui" [u32 4] "STRXui" [u64 8]} [v b k] (st T (add u64 b (mul u64 k n)) v))
+  (rows [T n] {"STRBBui" [u8 1] "STRHHui" [u16 2] "STRWui" [u32 4] "STRXui" [u64 8]} [v b k] (sp-base b) (st T (add u64 b (mul u64 k n)) v))
   (rows [T] {"LDURBBi" [u8] "LDURHHi" [u16] "LDURWi" [u32] "LDURXi" [u64] "LDURSBWi" [i8] "LDURSBXi" [i8] "LDURSHWi" [i16]
-             "LDURSHXi" [i16] "LDURSWi" [i32]} [t b k]
+             "LDURSHXi" [i16] "LDURSWi" [i32]} [t b k] (sp-base b)
         (set t (ld T (add u64 b k))))
-  (rows [T] {"STURBBi" [u8] "STURHHi" [u16] "STURWi" [u32] "STURXi" [u64]} [v b k] (st T (add u64 b k) v))
+  (rows [T] {"STURBBi" [u8] "STURHHi" [u16] "STURWi" [u32] "STURXi" [u64]} [v b k] (sp-base b) (st T (add u64 b k) v))
   (rows [T sh] {"LDRBBroX" [u8 0] "LDRHHroX" [u16 1] "LDRWroX" [u32 2] "LDRXroX" [u64 3] "LDRSBWroX" [i8 0] "LDRSBXroX" [i8 0]
-                "LDRSHWroX" [i16 1] "LDRSHXroX" [i16 1] "LDRSWroX" [i32 2]} [t b m e]
+                "LDRSHWroX" [i16 1] "LDRSHXroX" [i16 1] "LDRSWroX" [i32 2]} [t b m e] (sp-base b)
         (set t (ld T (add u64 b (index-x m e sh)))))
   (rows [T sh] {"LDRBBroW" [u8 0] "LDRHHroW" [u16 1] "LDRWroW" [u32 2] "LDRXroW" [u64 3] "LDRSBWroW" [i8 0] "LDRSBXroW" [i8 0]
-                "LDRSHWroW" [i16 1] "LDRSHXroW" [i16 1] "LDRSWroW" [i32 2]} [t b m e]
+                "LDRSHWroW" [i16 1] "LDRSHXroW" [i16 1] "LDRSWroW" [i32 2]} [t b m e] (sp-base b)
         (set t (ld T (add u64 b (index-w m e sh)))))
-  (rows [T sh] {"STRBBroX" [u8 0] "STRHHroX" [u16 1] "STRWroX" [u32 2] "STRXroX" [u64 3]} [v b m e] (st T (add u64 b (index-x m e sh)) v))
-  (rows [T sh] {"STRBBroW" [u8 0] "STRHHroW" [u16 1] "STRWroW" [u32 2] "STRXroW" [u64 3]} [v b m e] (st T (add u64 b (index-w m e sh)) v))
+  (rows [T sh] {"STRBBroX" [u8 0] "STRHHroX" [u16 1] "STRWroX" [u32 2] "STRXroX" [u64 3]} [v b m e] (sp-base b) (st T (add u64 b (index-x m e sh)) v))
+  (rows [T sh] {"STRBBroW" [u8 0] "STRHHroW" [u16 1] "STRWroW" [u32 2] "STRXroW" [u64 3]} [v b m e] (sp-base b) (st T (add u64 b (index-w m e sh)) v))
   (rows [T] {"LDRBBpre" [u8] "LDRHHpre" [u16] "LDRWpre" [u32] "LDRXpre" [u64] "LDRSBWpre" [i8] "LDRSBXpre" [i8] "LDRSHWpre" [i16]
              "LDRSHXpre" [i16] "LDRSWpre" [i32]} [w t b k]
-        (overlap t b) (set t (ld T (add u64 b k))) (set w (add u64 b k)))
+        (overlap t b) (sp-base b) (set t (ld T (add u64 b k))) (set w (add u64 b k)))
   (rows [T] {"LDRBBpost" [u8] "LDRHHpost" [u16] "LDRWpost" [u32] "LDRXpost" [u64] "LDRSBWpost" [i8] "LDRSBXpost" [i8] "LDRSHWpost" [i16]
              "LDRSHXpost" [i16] "LDRSWpost" [i32]} [w t b k]
-        (overlap t b) (set t (ld T b)) (set w (add u64 b k)))
+        (overlap t b) (sp-base b) (set t (ld T b)) (set w (add u64 b k)))
   (rows [T] {"STRBBpre" [u8] "STRHHpre" [u16] "STRWpre" [u32] "STRXpre" [u64]} [w v b k]
-        (overlap v b) (st T (add u64 b k) v) (set w (add u64 b k)))
+        (overlap v b) (sp-base b) (st T (add u64 b k) v) (set w (add u64 b k)))
   (rows [T] {"STRBBpost" [u8] "STRHHpost" [u16] "STRWpost" [u32] "STRXpost" [u64]} [w v b k]
-        (overlap v b) (st T b v) (set w (add u64 b k)))
+        (overlap v b) (sp-base b) (st T b v) (set w (add u64 b k)))
 
   ;; pairs: the offset in the access's units; a pair loaded into one register is left open by the manual
   (rows [T n] {"LDPWi" [u32 4] "LDPXi" [u64 8] "LDPSWi" [i32 4]} [t u b k]
-        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)"))
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)")) (sp-base b)
         (let p (add u64 b (mul u64 k n))) (set t (ld T p)) (set u (ld T (add u64 p n))))
   (rows [T n] {"LDPWpre" [u32 4] "LDPXpre" [u64 8] "LDPSWpre" [i32 4]} [w t u b k]
-        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)")) (overlap t b) (overlap u b)
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)")) (overlap t b) (overlap u b) (sp-base b)
         (let p (add u64 b (mul u64 k n))) (set t (ld T p)) (set u (ld T (add u64 p n))) (set w p))
   (rows [T n] {"LDPWpost" [u32 4] "LDPXpost" [u64 8] "LDPSWpost" [i32 4]} [w t u b k]
-        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)")) (overlap t b) (overlap u b)
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)")) (overlap t b) (overlap u b) (sp-base b)
         (set t (ld T b)) (set u (ld T (add u64 b n))) (set w (add u64 b (mul u64 k n))))
-  (rows [T n] {"STPWi" [u32 4] "STPXi" [u64 8]} [v x b k]
+  (rows [T n] {"STPWi" [u32 4] "STPXi" [u64 8]} [v x b k] (sp-base b)
         (let p (add u64 b (mul u64 k n))) (st T p v) (st T (add u64 p n) x))
   (rows [T n] {"STPWpre" [u32 4] "STPXpre" [u64 8]} [w v x b k]
-        (overlap v b) (overlap x b) (let p (add u64 b (mul u64 k n))) (st T p v) (st T (add u64 p n) x) (set w p))
+        (overlap v b) (overlap x b) (sp-base b) (let p (add u64 b (mul u64 k n))) (st T p v) (st T (add u64 p n) x) (set w p))
   (rows [T n] {"STPWpost" [u32 4] "STPXpost" [u64 8]} [w v x b k]
-        (overlap v b) (overlap x b) (st T b v) (st T (add u64 b n) x) (set w (add u64 b (mul u64 k n))))
+        (overlap v b) (overlap x b) (sp-base b) (st T b v) (st T (add u64 b n) x) (set w (add u64 b (mul u64 k n))))
 
   ;; ---- atomics: acquire, release, and both (A, L, AL) are C's orders, both together sequentially consistent as RISC-V's aqrl
   (rows [T O] {"LDARB" [u8 acquire] "LDARH" [u16 acquire] "LDARW" [u32 acquire] "LDARX" [u64 acquire]
-               "LDAPRB" [u8 acquire] "LDAPRH" [u16 acquire] "LDAPRW" [u32 acquire] "LDAPRX" [u64 acquire]} [t b]
+               "LDAPRB" [u8 acquire] "LDAPRH" [u16 acquire] "LDAPRW" [u32 acquire] "LDAPRX" [u64 acquire]} [t b] (sp-base b) (atomic T b)
         (set t (atomic-load T O b)))
-  (rows [T] {"STLRB" [u8] "STLRH" [u16] "STLRW" [u32] "STLRX" [u64]} [v b] (atomic-store T release b v))
+  (rows [T] {"STLRB" [u8] "STLRH" [u16] "STLRW" [u32] "STLRX" [u64]} [v b] (sp-base b) (atomic T b) (atomic-store T release b v))
   (rows [T O] {"LDXRB" [u8 relaxed] "LDXRH" [u16 relaxed] "LDXRW" [u32 relaxed] "LDXRX" [u64 relaxed]
-               "LDAXRB" [u8 acquire] "LDAXRH" [u16 acquire] "LDAXRW" [u32 acquire] "LDAXRX" [u64 acquire]} [t b]
+               "LDAXRB" [u8 acquire] "LDAXRH" [u16 acquire] "LDAXRW" [u32 acquire] "LDAXRX" [u64 acquire]} [t b] (sp-base b) (atomic T b)
         (set t (reserve-load T O b)))
   (rows [T O] {"STXRB" [u8 relaxed] "STXRH" [u16 relaxed] "STXRW" [u32 relaxed] "STXRX" [u64 relaxed]
                "STLXRB" [u8 release] "STLXRH" [u16 release] "STLXRW" [u32 release] "STLXRX" [u64 release]} [s v b]
         (when (same s v) (refuse "a status register that is also the stored one (constrained unpredictable)"))
-        (when (same s b) (refuse "a status register that is also the base (constrained unpredictable)"))
+        (when (same s b) (refuse "a status register that is also the base (constrained unpredictable)")) (sp-base b) (atomic T b)
         (set s (reserve-store T O b v)))
   (rows [O] {"LDXPW" [relaxed] "LDAXPW" [acquire]} [t u b]
-        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)"))
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)")) (sp-base b) (atomic u64 b)
         (let v (reserve-load u64 O b)) (set t (cv u32 v)) (set u (shr u64 v 32)))
   (rows [O] {"LDXPX" [relaxed] "LDAXPX" [acquire]} [t u b]
-        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)"))
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)")) (sp-base b) (atomic u128 b)
         (let v (reserve-load u128 O b)) (set t (lo v)) (set u (hi v)))
   (rows [O] {"STXPW" [relaxed] "STLXPW" [release]} [s v x b]
         (when (same s v) (refuse "a status register that is also a stored one (constrained unpredictable)"))
         (when (same s x) (refuse "a status register that is also a stored one (constrained unpredictable)"))
-        (when (same s b) (refuse "a status register that is also the base (constrained unpredictable)"))
+        (when (same s b) (refuse "a status register that is also the base (constrained unpredictable)")) (sp-base b) (atomic u64 b)
         (set s (reserve-store u64 O b (or u64 v (shl u64 x 32)))))
   (rows [O] {"STXPX" [relaxed] "STLXPX" [release]} [s v x b]
         (when (same s v) (refuse "a status register that is also a stored one (constrained unpredictable)"))
         (when (same s x) (refuse "a status register that is also a stored one (constrained unpredictable)"))
-        (when (same s b) (refuse "a status register that is also the base (constrained unpredictable)"))
+        (when (same s b) (refuse "a status register that is also the base (constrained unpredictable)")) (sp-base b) (atomic u128 b)
         (set s (reserve-store u128 O b (join x v))))
   (row ["CLREX"] [_] (reserve-clear))
   ;; LSE: the old value into Rt; ldclr clears Rs's bits
@@ -265,17 +276,17 @@
                   "LDUMINB" [u8 relaxed min] "LDUMINAB" [u8 acquire min] "LDUMINLB" [u8 release min] "LDUMINALB" [u8 seq_cst min]
                   "LDUMINH" [u16 relaxed min] "LDUMINAH" [u16 acquire min] "LDUMINLH" [u16 release min] "LDUMINALH" [u16 seq_cst min]
                   "LDUMINW" [u32 relaxed min] "LDUMINAW" [u32 acquire min] "LDUMINLW" [u32 release min] "LDUMINALW" [u32 seq_cst min]
-                  "LDUMINX" [u64 relaxed min] "LDUMINAX" [u64 acquire min] "LDUMINLX" [u64 release min] "LDUMINALX" [u64 seq_cst min]} [t s b]
+                  "LDUMINX" [u64 relaxed min] "LDUMINAX" [u64 acquire min] "LDUMINLX" [u64 release min] "LDUMINALX" [u64 seq_cst min]} [t s b] (sp-base b) (atomic T b)
         (let o (rmw op T O b s)) (set t (zx T o)))
   (rows [T O] {"LDCLRB" [u8 relaxed] "LDCLRAB" [u8 acquire] "LDCLRLB" [u8 release] "LDCLRALB" [u8 seq_cst]
                "LDCLRH" [u16 relaxed] "LDCLRAH" [u16 acquire] "LDCLRLH" [u16 release] "LDCLRALH" [u16 seq_cst]
                "LDCLRW" [u32 relaxed] "LDCLRAW" [u32 acquire] "LDCLRLW" [u32 release] "LDCLRALW" [u32 seq_cst]
-               "LDCLRX" [u64 relaxed] "LDCLRAX" [u64 acquire] "LDCLRLX" [u64 release] "LDCLRALX" [u64 seq_cst]} [t s b]
+               "LDCLRX" [u64 relaxed] "LDCLRAX" [u64 acquire] "LDCLRLX" [u64 release] "LDCLRALX" [u64 seq_cst]} [t s b] (sp-base b) (atomic T b)
         (let o (rmw and T O b (not T s))) (set t o))
   (rows [T O] {"CASB" [u8 relaxed] "CASAB" [u8 acquire] "CASLB" [u8 release] "CASALB" [u8 seq_cst]
                "CASH" [u16 relaxed] "CASAH" [u16 acquire] "CASLH" [u16 release] "CASALH" [u16 seq_cst]
                "CASW" [u32 relaxed] "CASAW" [u32 acquire] "CASLW" [u32 release] "CASALW" [u32 seq_cst]
-               "CASX" [u64 relaxed] "CASAX" [u64 acquire] "CASLX" [u64 release] "CASALX" [u64 seq_cst]} [out s t b]
+               "CASX" [u64 relaxed] "CASAX" [u64 acquire] "CASLX" [u64 release] "CASALX" [u64 seq_cst]} [out s t b] (sp-base b) (atomic T b)
         (let o (cas T O b s t)) (set out o))
 
   ;; ---- barriers and hints: a DMB or DSB of loads is an acquire fence, of stores a release one (stronger than they need), else full
