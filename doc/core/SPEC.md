@@ -27841,8 +27841,9 @@ reads no accessor, CR8-T8), which the count shows function by function.
 
 **DECISION CR8-J19: the compiler's fault the rows must find on JavaScript's side.**
 - (a) `drop-edge` (the graph walk's: an error inside a `try` dropped), which the rows' `caught` find wherever a boundary trap meets
-  a compiled `try`. `skip-handler`, the first chosen, does not build for JavaScript's target (its handler's line is jsi's op index,
-  and the mutant writes -1): a fault of the mutant, not of the target, left as it is.
+  a compiled `try`. `skip-handler`, the first chosen, did not build for JavaScript's target (its handler's line is jsi's op index,
+  and the mutant writes -1): a fault of the mutant, not of the target, cured since (small-rows-2-1223: JavaScript's `:line` takes
+  no index below 0; `managed-js sample` finds the mutant at `bigmix`).
 - (b) A new JavaScript fault of the boundary's own.
 - *Recommended: (a).*
 
@@ -27886,7 +27887,7 @@ reads no accessor, CR8-T8), which the count shows function by function.
   target yet: mc-js-1222)`; against the record's `:js [124 132]` and `[27 27]` that is the control `js-evaluator`'s failure, and
   `skip-js` is the base's way run inside the new executable (JavaScript on corejs's evaluator, 1 elsewhere): both fail the judge.
 - **Not built**: the speed of JavaScript's crossings compiled (CR8-C8's loops are Scheme-OCaml and Python's); the mutant
-  `skip-handler` for JavaScript's target (CR8-J19); quintet's sides compiled (Haskell's, §36.25; built since, §36.34:
+  `skip-handler` for JavaScript's target (CR8-J19; built since, small-rows-2-1223); quintet's sides compiled (Haskell's, §36.25; built since, §36.34:
   mc-bound-hs-1223); amd64, not run.
 
 ### 36.34 Haskell's side compiled (mc-bound-hs-1223)
