@@ -14617,6 +14617,11 @@ and `managed-sample` on linux-amd64.
   building fns; a letfn in a loop, its two fns mutually recursive and over the loop's variable; a closure over an outer let
   the loop shadows; a fn made by a fn made in a loop. The reference: the forms evaluated by the closure compiler over c2j's
   target (CR9-41 (a)). In every namespace of the twelve, 7 of 7 equal (`loops.txt`).
+- **An eighth probe, a loop of no variables** (2026-12-23, branch j2g-order-cure-1223): `(loop [] ... (recur))`, a fn over its
+  turn's let. The twin told a loop by its argument slots not being nil, and a loop of no arguments had nil there: it refused
+  the loop's plain `scf.continue` ("scf.continue outside a loop"), and would have kept the live frame for a closure made in
+  it. corejrt.ae was right. Found when the twin first ran `bin/j2g-check order-interp core-plain` (FxContinueHeld); load.ae's
+  `block` now gives a loop's cx slots that are never nil. The tables below are of the seven.
 - **The control live-frame**: load-unit's mode `:live-frame` (`:private`, the closure over the live frame, as before this
   queue; both evaluators), or `ARBACE_CORE_CONTROL=live-frame` whatever the mode (java-check's controls' variable; it makes
   the Java lambdas' captures the live frame too). In every namespace 7 of 7 loop probes differ (found); at java-check's core
