@@ -2245,3 +2245,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** (sixteen programs run): no unseen write and no wrong value.
 - **Judged:** the scoped rows of amd64 and riscv64, 0 failed; the compile check at the landing, 52 sources, 0 failed.
 - **Next:** longjmp, which Lua's errors need (mach-longjmp-1223, in work).
+
+## 2026-12-23 17:17 UTC: arm64's floating-point flags; a name has one spelling; Rust's trait selection (crs23-fpsr-1223, bound-diff-2-1223, rust-traits-1223)
+
+- **FPSR (arm64 machine code):** the cumulative exceptions of every float instruction are held as cells and kept only where the program, or a signal's handler through its frame, reads them; tininess is decided before rounding, as the Arm manual says. The judge now holds them to the processor instruction by instruction. On Lua the text grows by 19.5% where the flags are read. Read by a non-author; two of the reader's probes are rows.
+- **Names:** a name with half of a surrogate pair, or with U+FFFD, was given a spelling by three roads and read differently by two. Every road refuses it by name now: the kernel's reader and printer, the binary form, JavaScript's names, the evaluator's reader.
+- **A NaN with its sign** written by Haskell and read bit for bit by OCaml is among bound-diff's kept programs.
+- **Rust:** the front end assembles the candidates of a method as rustc's probe does: the traits in scope, a bound's or an object's own trait at its step, several bounds of one trait kept until the arguments decide, impls whose where clauses fail left out, std's private and unstable items hidden (`std_hidden.ae`, generated from the pinned rustc's metadata and bound to the interface it was made with). Two non-authors' readings, their findings cured; the known limits are named one by one in SPEC §15.5.
+- **Judged on the branches:** the scoped rows of the three processors, 0 failed; Rust's essential, its core files and the compile checks, 0 failed.
