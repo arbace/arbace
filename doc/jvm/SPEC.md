@@ -131,7 +131,7 @@ falls), the mnemonic JVMS 6.5's (`arbace.repr.jvm.ops`, 202 instructions). Opera
 
 A code array whose bytes are no instruction sequence (a reserved or unassigned opcode, an instruction past the end, a `wide`
 of another instruction) is kept as `(hex "...")` in place of `insns`: its verdict is JV3's and the
-loader's.
+loader's. The encoder refuses, by its name, a number that its field cannot hold, here and in every table, and instructions of more than 65535 bytes.
 
 ### 3.2 StackMapTable frames (JVMS 4.7.4)
 
@@ -231,8 +231,9 @@ the same data of another kind than a member reference or a dynamic one (`:indy`,
 Instructions are `[MNEMONIC OPERAND ...]` without offsets. A label `L0`, `L1`, ... stands in the instruction list before the
 instruction at its offset (or at the end). Labels are numbered in the order of their offsets, and only where something refers:
 a branch or switch target, a handler's range, a LineNumberTable, LocalVariableTable or LocalVariableTypeTable entry (its end
-too), a frame, an uninitialized type's `new`, or a type annotation's offset. Operands are those of §3.1 with references as data
-and offsets as labels. CharacterRangeTable keeps its offsets as numbers. An offset inside an instruction, or a code array kept
+too), a CharacterRangeTable's, a frame, an uninitialized type's `new`, or a type annotation's offset. Operands are those of §3.1 with references as data
+and offsets as labels. A CharacterRangeTable's row is `[START END RANGE-START RANGE-END FLAGS]`, END the label after its last instruction (the
+file's end is that instruction's last byte); the table keeps its numbers when a row begins or ends inside an instruction. An offset inside an instruction, or a code array kept
 as bytes, leaves the class without symbolic forms.
 
 Each StackMapTable frame is `[LABEL [LOCAL ...] [STACK ...] KIND]`: the locals and the stack as the frame states them in full
@@ -281,7 +282,8 @@ Gen,Code}.java` at `baf63fbe4`, read, no code copied):
   `samex` past a delta of 63) when the locals are equal and the stack is empty; `same1` (`same1x`) for one stack item; `append`
   or `chop` for one to three locals more or fewer with the rest equal; else `full`.
 
-Stated choices are kept: a width as written, a frame's kind, the method order, the pins.
+Stated choices are kept: a width as written, a frame's kind, the method order, the pins. A frame's stated kind that cannot hold the frame is refused, and so is a
+method order that is not one of the class's methods. A pin that does not fit gives way: one that the pool has passed when its entry comes, or does not reach.
 
 **Learning the choices** (`arbace.repr.jvm/symbolic`). The assembler runs with the file's own pool as an oracle. Whenever the
 next index would go to an entry that is not the file's entry there, the file's entry is pinned there. The methods' order is

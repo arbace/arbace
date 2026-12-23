@@ -769,6 +769,8 @@
   [f x]
   (cond-> x (or (symbol? f) (and (seq? f) (= 'c/id (first f)))) (assoc :decl true)))
 
+(declare reads-after? reads-before? hoisted-form?)
+
 (defn- reads-late?
   "Whether the left operand a of op (+, *, ==), a node, is read after the right one b is evaluated, as gcc 15.2 does a variable
   of the operation's own type (its operands swapped, fold-const.cc's tree_swap_operands_p: a variable last): both complex, or a
@@ -776,11 +778,13 @@
   Only a's type is asked: b's part type need not be the operation's (`z + gf ()`, z a double complex, gf's float complex:
   review-c2r-481-1222's finding 6, gcc's 44 9; c-order, the user's ruling of 2026-12-22)."
   [op a b ot]
-  (let [ft (under (:of (under ot)))
-        own? (fn [t] (= (:k (under t)) (:k ft)))]
-    (boolean (and (:decl a) (#{'+ '* '==} op) (complex? (:t b))
-                  (if (complex? (:t a)) (own? (:of (under (:t a))))
-                      (and (= op '+) (not= :i (kind ft)) (own? (:t a))))))))
+  (boolean (and (:decl a) (complex? (:t b)) (reads-after? op (:t a) (:t b) ot))))
+
+(defn- reads-early?
+  "Whether the right operand b of op, a node naming a complex variable (:decl), is read before the left one a (:fx: it may have
+  a side effect) is evaluated, as gcc 15.2 reads it (reads-before?: `gd () + z` reads z first)."
+  [op a b ot]
+  (boolean (and (:fx a) (:decl b) (reads-before? op (:t a) (:t b) ot))))
 
 (defn- icarith
   "A complex integer operator at the complex type ot (GNU's, CS105): gcc's tree-complex.cc lowering, the parts'
@@ -982,7 +986,10 @@
             [pa ea sa sb] (parts a ca)
             [pb eb sc sd] (parts b cb)
             ;; left to right, the left operand read before the right one's evaluation, but where gcc reads it after (reads-late?)
-            pre (vec (if (reads-late? op a b ot) (concat pa pb ea eb) (concat pa ea pb eb)))
+            ;; and the right one, a complex variable, read before the left one's evaluation where gcc reads it so (reads-early?)
+            pre (vec (cond (reads-late? op a b ot) (concat pa pb ea eb)
+                           (reads-early? op a b ot) (concat pb eb pa ea)
+                           :else (concat pa ea pb eb)))
             [A B C D] (map #(when % (get %)) [sa sb sc sd])
             node (fn [n] {:k (kind ft) :t ft :n n})
             make (fn [pre re im] (cmake ot (node re) (node im) pre))
@@ -1891,28 +1898,98 @@
                      a))))))
 
 (defn- effect-marked
-  "The node y of the right operand form f, marked :fx when f may have a side effect and names no variable: swap-late? asks it."
+  "The node y of the operand form f, marked :fx when f may have a side effect and names no variable, and :hoist when f begins
+  with an evaluation of its own (hoisted-form?): swap-late?, reads-late? and reads-early? ask them."
   [f y]
-  (cond-> y (and (not (or (symbol? f) (and (seq? f) (= 'c/id (first f))))) (effects? f)) (assoc :fx true)))
+  (cond-> y
+    (and (not (or (symbol? f) (and (seq? f) (= 'c/id (first f))))) (effects? f)) (assoc :fx true)
+    (hoisted-form? (:results *u*) f) (assoc :hoist true)))
 
 (defn- swap-late?
   "c-order (the user's ruling, 2026-12-22 21:31 UTC: C's plain scalar operands follow gcc's order): whether the left operand x
   (a node, :decl when it names a variable) of the scalar operation h is read after the right one y (:fx: it may have a side
-  effect) is evaluated, as gcc 15.2 reads it: fold_binary swaps a commutative operation's operands and a comparison's (its
-  code swapped) when tree_swap_operands_p puts the variable last (fold-const.cc: \"Put variables last\", after STRIP_NOPS), so
-  `g + f ()` reads g after f's call. h is +, *, bit-and, bit-or, bit-xor, ==, !=, <, <=, > or >=; no operand complex (that rule
-  is reads-late?'s) or a vector, no pointer +; x's own type is the operation's operand type up to a conversion that keeps its
-  machine mode (STRIP_NOPS: the same kind and size, a wide one's format too), so a char, short or _Bool variable (promoted to
-  int) or a float against a double is read first, as gcc reads it."
+  effect; :hoist: it begins with an evaluation of its own, hoisted-form?) is evaluated, as gcc 15.2 reads it (reads-after?):
+  no operand complex (that rule is reads-late?'s) or a vector."
   [h x y rx ry]
   (boolean
-    (and (:decl x) (:fx y) (#{'+ '* 'bit-and 'bit-or 'bit-xor '== '!= '< '<= '> '>=} h)
-         (let [tx (chk/decay (unq (:t x))) ty (chk/decay (unq (:t y)))]
-           (and (not (or (vec-type? tx) (vec-type? ty) (complex? tx) (complex? ty)))
-                (if (or (ptr? tx) (ptr? ty))
-                  (and (ptr? tx) (ptr? ty) (not= h '+))
-                  (let [ot (chk/usual (promoted rx) (promoted ry)) k (kind tx)]
-                    (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot)))))))))))
+    (and (:decl x) (:fx y) (not (or (complex? (:t x)) (complex? (:t y))))
+         (reads-after? h (:t x) (:t y) #(chk/usual (promoted rx) (promoted ry)) (:hoist y)))))
+
+(def ^:private hoist-ops
+  ;; the binary operators fold_binary takes (tcc_binary, tcc_comparison) as C's forms name them
+  '#{+ - * / % << >> bit-and bit-or bit-xor == != < <= > >=})
+
+(defn reads-after?
+  "C's operand order (the user's ruling of 2026-12-22, 21:31 UTC: in ci, cgo and c2r, C's operands follow gcc's order),
+  stated once: ci's builder asks it (swap-late?, reads-late?) and so does the core's raising (arbace.kernel.cstruct's
+  operator!, whose units cgo and c2r read). Whether the left operand of the binary operation h, a variable of type ta, is read
+  after the right one, of type tb, is evaluated (when that may have a side effect), as gcc 15.2 reads it; ot is the
+  operation's operand type (the usual conversions' of the promoted types), or a function of none giving it (asked only where
+  the rule needs it). gcc's fold_binary swaps a commutative operation's operands and a comparison's when fold-const.cc's
+  tree_swap_operands_p puts the variable last (after STRIP_NOPS), so `g + f ()` reads g after the call. Scalars: h +, *,
+  bit-and, bit-or, bit-xor, ==, !=, <, <=, > or >=, no vector, no pointer + (pointers compared), ta the operation's type up to
+  a conversion that keeps its machine mode (the same kind and size, a wide one's format too): a char, short or _Bool variable
+  (promoted), a float against a double, an int against a long are read first. Complex (c-complex-1222): +, *, == and != of a
+  complex right operand, ta a complex of the operation's part type, or a floating one of it added (ta's type alone asked:
+  review-c2r-481-1222's finding 6, `z + gf ()`). hoist?: the right operand begins with an evaluation of its own
+  (hoisted-form?: a comma expression's left part, a variably modified type's size), a COMPOUND_EXPR, whose first part
+  fold_binary hoists before the operation for every binary operator (fold-const.cc, fold_binary_loc: `TREE_CODE (arg1) ==
+  COMPOUND_EXPR`, after STRIP_NOPS) and fold_unary through a conversion: `g + sizeof (int[f ()])`, g an int, is 112, `g - (f
+  (), 0)` 100 (gcc 15.2's answers, c-order-core-1222's review and its cure round), whatever the operator, the types and the mode
+  (scalars; pointers compared by the swap's rule, which reads them after too; a pointer's arithmetic, which gcc hoists as well,
+  POINTER_PLUS_EXPR being tcc_binary, is no operation the core's printers mark: doc/c/SPEC.md §13.3's limit). The
+  other order, the right operand read first: reads-before?."
+  ([h ta tb ot] (reads-after? h ta tb ot false))
+  ([h ta tb ot hoist?]
+  (let [tx (chk/decay (unq ta)) ty (chk/decay (unq tb))
+        ot* (fn [] (if (fn? ot) (ot) ot))]
+    (boolean
+      (if (or (complex? tx) (complex? ty))
+        (let [ft (under (:of (under (ot*))))
+              own? (fn [t] (= (:k (under t)) (:k ft)))]
+          (and (#{'+ '* '== '!=} h) (complex? ty)
+               (if (complex? tx) (own? (:of (under tx)))
+                   (and (= h '+) (not= :i (kind ft)) (own? tx)))))
+        (and (not (or (vec-type? tx) (vec-type? ty)))
+             (or (boolean (and hoist? (hoist-ops h) (not (or (ptr? tx) (ptr? ty)))))
+                 ;; the swap's rule, pointers compared too (a hoisted operand of theirs as well: c6eb9e3c21's review)
+                 (and (#{'+ '* 'bit-and 'bit-or 'bit-xor '== '!= '< '<= '> '>=} h)
+                      (if (or (ptr? tx) (ptr? ty))
+                        (and (ptr? tx) (ptr? ty) (not= h '+))
+                        (let [k (kind tx) ot (ot*)]
+                          (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot))))))))))))))
+
+(defn reads-before?
+  "The other half of C's operand order (reads-after?): whether the right operand of h, a variable of type tb, is read before
+  the left one, of type ta (one of a side effect), is evaluated, as gcc 15.2 reads it: a real floating operand of the
+  operation's part type added to or subtracted from a complex variable of it, `gd () + z` and `gd () - z`, reads z first
+  (gcc's 4 and 2, where the source's order gives 103 and -97; c-order-core-1222's review and its cure round: the real
+  operand of a mixed + or - evaluated last, as `z + gd ()` and `d + gz ()` read it; `gd () * z` and `gd () == z` the source's
+  order, gcc's 300 and 0). ot is the operation's type, or a function of none giving it."
+  [h ta tb ot]
+  (let [tx (chk/decay (unq ta)) ty (chk/decay (unq tb))]
+    (boolean
+      (and ('#{+ -} h) (complex? ty) (not (complex? tx)) (= :f (kind tx))
+           (let [ft (under (:of (under (if (fn? ot) (ot) ot))))
+                 own? (fn [t] (= (:k (under t)) (:k ft)))]
+             (and (own? tx) (own? (:of (under ty)))))))))
+
+(defn hoisted-form?
+  "Whether the checked form f begins, under its conversions, with an evaluation of its own that gcc hoists before the other
+  operand of a binary operation (reads-after?'s hoist?): the size of a variably modified type (sizeof of a VLA type or
+  object, no constant value: its C_MAYBE_CONST_EXPR folded to a COMPOUND_EXPR of the size's evaluation and its value), or a
+  comma expression whose left parts have an effect and whose value has none (its value read where the whole is evaluated
+  first: a value of an effect, `g - (h (), f ())`, which gcc evaluates after g, is not taken, doc/c/SPEC.md §13.3's limit).
+  res: the checker's results of f's unit."
+  [res f]
+  (binding [*u* (assoc *u* :results res)]
+    (loop [f f]
+      (cond
+        (and (seq? f) (= 'conv (first f))) (recur (nth f 2 nil))
+        (and (seq? f) ('#{sizeof sizeof-type} (first f))) (let [r (ex-res f)] (boolean (and r (nil? (:v r)))))
+        (and (seq? f) (= 'comma (first f)) (> (count f) 2))
+        (boolean (and (some effects? (butlast (rest f))) (not (effects? (last f)))))
+        :else false))))
 
 (declare binary*)
 
@@ -2280,9 +2357,9 @@
                         (case (:k x) :f {:k :f :t pt :n (list 'fneg (:n x))} (ex-neg x))))
                   (refuse :forms "unary " h))))
               :else
-              (loop [acc (variable-marked (first args) (with-rtt (first args) (ex (first args)))) racc (res-of (first args)) xs (next args)]
+              (loop [acc (effect-marked (first args) (variable-marked (first args) (with-rtt (first args) (ex (first args))))) racc (res-of (first args)) xs (next args)]
                 (if xs
-                  (let [y (effect-marked (first xs) (with-rtt (first xs) (ex (first xs)))) ry (res-of (first xs))
+                  (let [y (variable-marked (first xs) (effect-marked (first xs) (with-rtt (first xs) (ex (first xs))))) ry (res-of (first xs))
                         z (binary h acc y racc ry t)]
                     (recur z {:t (:t z)} (next xs)))
                   acc)))
@@ -4172,6 +4249,13 @@
                            :else true))
               :else true))]
     (eff x)))
+
+(defn effects-of
+  "effects? of the checked form x, the checker's results res (its IdentityHashMap of the unit's forms) its reader's: the one
+  rule for a reader of the checked forms other than this builder (arbace.kernel.cstruct's operand order, c-order-core-1222's
+  review, LOW 1), so that what ci's builder and the core take as an effect does not part."
+  [res x]
+  (binding [*u* {:results res}] (effects? x)))
 
 (def ^:private folded-evaluated
   "Item 377's round (decision 86): the builtins whose call the checker folds (arbace.c.check's call-builtin) and whose operands

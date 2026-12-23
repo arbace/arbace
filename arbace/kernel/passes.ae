@@ -25,6 +25,7 @@
   (`mutants`), a control's."
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
+            [arbace.kernel.control :as ctl]
             [arbace.kernel.flat :as flat]
             [arbace.kernel.prov :as prov]
             [arbace.string :as str])
@@ -83,6 +84,7 @@
 ;; the definitions
 
 (def ^:dynamic *defs* nil) ; the definitions by name (a symbol)
+(def ^:dynamic *root* nil) ; the checkout, whose tables a class file's unit is held to
 
 (defn read-defs [root] (into {} (for [o (:ops (c/defs root))] [(symbol (str (:name o))) o])))
 
@@ -1387,7 +1389,8 @@
       (let [cs (vec (keep-indexed
                       (fn [i f]
                         (let [{:keys [attrs regions]} (k/op-opts f)]
-                          (when (seq regions)
+                          ;; a class file's unit has blocks and methods, no trees: it stands as it is
+                          (when (and (seq regions) (not= 'unit.java (k/op-name f)))
                             (cond-> {:index i :attrs (or attrs {}) :region (tree-region (first regions))}
                               (= 'core.code (k/op-name f)) (assoc :fn (lng (:fn attrs)))))))
                       forms))
@@ -1413,11 +1416,14 @@
 
 (defn problems
   "The contract of a unit new passes give of old (SPEC §34.3): the kernel's shape and identity, a later version of old, every
-  command lowered to its node (the values block-local, used once, in ci's order)."
+  command lowered to its node (the values block-local, used once, in ci's order). A class file's unit has no nodes: it is held to
+  arbace.kernel.control's check (§43.3), which a flat unit is not (C's setjmp is a dc.capture with no :tag)."
   [old new]
   (or (seq (k/unit-problems new))
       (seq (k/succession-problems old new))
-      (try (c/lower new) nil (catch arbace.lang.ExceptionInfo e [(str "lower: " (.getMessage e))]))))
+      (if (ctl/classfile? new)
+        (seq (ctl/unit-problems (ctl/defs *root*) new))
+        (try (c/lower new) nil (catch arbace.lang.ExceptionInfo e [(str "lower: " (.getMessage e))])))))
 
 (defn run-passes
   "The passes names over a unit: [UNIT {:before OPS :after OPS :stats {...}}], refused when the unit breaks the contract. each?
@@ -1519,6 +1525,8 @@
         w (fn w [x] (cond (map? x) (into {} (map (fn [[a b]] [a (if (= :sret a) [1 0] (w b))]) x)) (vector? x) (mapv w x) (seq? x) (apply list (map w x)) :else x))]
     (update u :forms (fn [os] (mapv #(if (and (= 'core.code (k/op-name %)) (= f (names (lng (:fn (:attrs (k/op-opts %))))))) (w %) %) os)))))
 
+(defn- body-of "A unit's text after its header's line." [^String t] (subs t (inc (.indexOf t "\n"))))
+
 (defn check
   "[[NAME OK DETAIL] ...]: the light checks (no program run)."
   [root]
@@ -1535,6 +1543,12 @@
                        [[(str f " through no pass") (= text (k/print-unit (assoc same :header (:header u)))) "its text byte for byte"]
                         [(str f " passed") true (summary st)]])]
              row)
+           ;; a class file's unit (SPEC §43.3): no pass has work in it, and what a pass changed in one place alone is refused
+           (let [text (slurp (str dir "jvm_sample/types.core"))
+                 through (fn [t] (try (k/print-unit (first (run-passes (k/read-unit t) pipeline))) (catch arbace.lang.ExceptionInfo e (.getMessage e))))
+                 low (through (str/replace-first text ":max-stack 3" ":max-stack 1"))]
+             [["a class file's unit through the passes" (= (body-of text) (body-of (through text))) "its operations byte for byte"]
+              ["control class-file-stack" (str/includes? low "class file: :max-stack 1") low]])
            ;; P4 left out alone: the walk still refuses dc.prompt's region
            (let [[_ st] (binding [*mutant* "walk-alone"] (step (read-unit! (str dir "rv-setjmp.core")) ["promote"]))]
              [["rv-setjmp's setjmp left by the walk alone" (contains? st [:not-walked "a region of dc.prompt"]) (str (get st [:not-walked "a region of dc.prompt"] 0) " commands")]])
@@ -1594,7 +1608,7 @@
 (defn -main [& args]
   (let [[cmd root a b & _] args more (vec args) m (opt more "--mutate")]
     (when (and m (not (mutants m))) (refuse "no mutant " m))
-    (binding [*defs* (when root (read-defs root)) *mutant* m]
+    (binding [*defs* (when root (read-defs root)) *root* root *mutant* m]
       (case cmd
         "run" (let [t0 (System/nanoTime)
                     [_ st] (pass-file a b (if (= "none" (opt more "--passes")) [] (names-of more)) (some #{"--log"} more)
