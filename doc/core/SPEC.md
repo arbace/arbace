@@ -27254,7 +27254,18 @@ register held in an immediate with its low four bits not 0 (`vblendvps`'s fourth
 | `asm-amd64-enc` | the kinds of `:mods` and `:enc`, a prefix that a branch goes past, relocated calls and branches; the controls on them |
 | `asm-amd64-records` | one instruction of each record busybox and musl's libc use, with each `:mods` and kind of `:enc` it has there (550), and 50 of further kinds: 116 of the table's 291 kinds of record (encoding, form, opcode map) |
 
-@@CORPORA@@
+Whole files of Alpine, by hand (`bin/core-kernel asm judge asm-amd64 OUT LIST`): each section lifted, checked, printed, read and lowered, and its bytes,
+relocations and symbols compared.
+
+| | sections that come back identical | instructions | bytes undecoded | |
+|---|---|---|---|---|
+| musl's `ld-musl-x86_64.so.1` | 2 of 2 | 92,351 | 0 | 338 s, 3.2 GiB |
+| busybox | 4 of 4 | 176,156 | 0 | 553 s, 4.3 GiB |
+| musl's `libc.a`, 1,350 members | 3,182 of 3,182 | 87,106 | 0 | 264 s, 1.8 GiB |
+
+The first two were run on 3e29c590e, before `:nth` (§40.1) and `:notrack`; `libc.a` on 52f4b44fc4. 83 of its sections, whose relocation tables are out
+of the places' order, were refused until `:nth`.
+
 ### 41.5 Decisions (built as recommended, not ruled)
 
 | | decision | instead of |
