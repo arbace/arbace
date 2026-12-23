@@ -29,6 +29,11 @@ hole=/usr/include/linux/random.h; h=$(awk -v i=$hole '$2 == i {print $1}' "$pins
 
 c_lib_held "$t/all.pins" > "$t/hole.held"; ! all_here "$t/hole.held" && ok "control: a header out of the store is not here" || bad "control: all here without $hole"
 [ "$(c_lib_holes "$t/c.pins" "$pins")" = "nowhere-$h	$hole" ] && ok "the holes, for the runtime's key: that one" || bad "holes: $(c_lib_holes "$t/c.pins" "$pins")"
+key() { ( set +u; cpr_live() { return 1; }; cpr_gcc() { return 1; }; cpr_clang_line() { :; }; rt_route() { echo auto; }; rt_ours_glob() { :; }
+  eval "$(sed -n '/^runtime_key() {/,/^}/p' "$root/bin/cppi")"; runtime_key ) 2> "$t/key.err"; }
+key > "$t/key.hole"; cp "$full/$h" "$own/$h"; key > "$t/key.whole"; rm -f "$own/$h"
+[ "$(diff "$t/key.hole" "$t/key.whole" | sed 1d)" = "< nowhere-$h	$hole" ] \
+  && /bin/grep -q '^route  auto' "$t/key.whole" && ok "the runtime's key names the hole, and nothing of it once the header is here" || bad "the runtime's key: $(diff "$t/key.hole" "$t/key.whole" | head -3)"
 
 # a list cut short is no list: a write that fails, the last pin of a file with no newline at its end; and a copy is held to its pin
 ! c_lib_held "$pins" > /dev/full 2> "$t/full.err" && ok "a list that cannot be written fails" || bad "a list on a full disk: 0"
