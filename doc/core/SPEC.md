@@ -4485,7 +4485,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   A name an import may yet bring waits: no glob's and no outer item is taken for it (before, three rounds in the order of a map's
   keys, then the glob's item, silently). Imports that wait for each other in a circle are asked past, all before one is defined. One
   that brings nothing is **E0432** where its name is used and a module of the crate lacks it; where a library's module does, the
-  front's list may be the one that lacks it, and the name is unresolved. A library's file read alone keeps the rounds.
+  front's list may be the one that lacks it, and in a crate with a module of a file not read (`mod x;`) any may: the name is
+  unresolved. A library's file read alone keeps the rounds.
   **The prelude's macros** are the function-like ones of std-names.edn's `std::prelude::v1` (`core::prelude::v1`), the helper's reading
   of rustc's own metadata: `hash_map!` and `assert_matches!` are std's and in no scope. `<T>::NAME` has no name of a scope,
   `<T as TRAIT>::NAME` the trait's. **Silent, a right program refused being the worse fault:** the macro calls of a crate where a
