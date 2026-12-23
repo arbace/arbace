@@ -18516,8 +18516,8 @@ emitter. Each of these builds or runs a corpus: Owed, by night.
 
 **The census.** On the probes' packages and the 8 jls programs: 333 bodies, 297 equal, 13 equal but for a named order, 21 derived
 (a record's `equals`, `hashCode`, `toString`, which j2g writes in a form of its own), 2 different; none refused. With the fixtures
-p750 and the review's rv9a to rv9f (`test/core/kernel/java_emit`), the default since: 448 bodies, 403 equal, 18 ordered, 21 derived, 6
-different. The 428
+p750 and the review's rv9a to rv9f (`test/core/kernel/java_emit`), the default since: 448 bodies, 409 equal, 13 ordered, 21 derived, 5
+different (403, 18, 21 and 6 before j2g took Java's order, j2g-order-1222). The 428
 converted tests of jdk26u and some classes of `java.util` and `arbace.lang` copied into packages of their own were judged in
 pieces while the emitter was written, not in one run at one commit: what stayed different is in the table
 `test/core/kernel/java-emit.edn` (7 bodies of theirs), one more of `PersistentTreeMap$RedBranch` (an order of final fields) is not. Whole
@@ -18528,15 +18528,15 @@ pieces while the emitter was written, not in one run at one commit: what stayed 
 | callee-order (a10fi, a10var) | a call's var read before its arguments run | read after one it moved to a statement |
 | static-order (t06320) | a static field read after the call to its left (JLS 15.7) | before it |
 | box-late (t06413) | a switch expression's value boxed after its lock is released | inside |
-| element-early (p750) | a store's index evaluated before an element its value reads (JLS 15.7.1) | after it |
 | finally-variable (rv9e) | a `finally` after a `continue` reads the iteration's loop variable (JLS 14.20.2) | the next one, assigned before it |
 | loop-copy (rv9b, two) | the iteration's copy of a loop variable | the variable, assigned only before a jump: the same value, not proved |
 | local-type (t05962, three) | no declared type of a local only null is stored in; the read casts it | the declared type |
 
 **The orders forgiven by name** (the judge asks the emitter, or its normal form, for j2g's and compares the rest; a body that
-needs one is `ordered`, never `equal`): `:new-init` (`new C(args)` initializes C before its arguments run, JLS 15.9.4 and 12.4.1; j2g leaves it to
-`C_New_`, which has them already; emitted where an argument could tell), `:check-order` (the receiver's null check after the arguments, JLS 15.12.4.4; j2g
-before), `:string-order` (an operand of a concatenation converted when evaluated, JDK-8273914), `:pattern-flag`,
+needs one is `ordered`, never `equal`): `:new-init` (`new C(args)` initializes C before its arguments run, JLS 15.9.4 and 12.4.1; j2g calls
+C's initialization first where an argument could tell (J2G-SPEC §7.2), else leaves it to `C_New_`), `:check-order` (the receiver's null check after the
+arguments, JLS 15.12.4.4; j2g has it on the receiver where no argument could tell, else in the last argument, `jrt.NNAfter`, which counts as the call's check
+when it is of the call's own receiver: control `emit:after-other`), `:string-order` (an operand of a concatenation converted when evaluated, JDK-8273914), `:pattern-flag`,
 `:label-equals`, `:direct-cast`, `:ref-check`, `:receiver-type`, `:empty-guard`, `:final-read`; `arbace.kernel.javaemit` says each.
 
 **What the normal form does beside N1 to N6:** a variable is compared by the assignments that reach its read, not by its
@@ -18589,7 +18589,8 @@ was written on Go's untyped `nil`, which does not compile: it has its type now (
   units made for the emitter alone; (b) in the evaluator's too; (c) none. Evidence: 335 calls had none; (b) would give the eval
   level's stack traces a line where interp gives none. Recommended and built: (a).
 - **CR9b-65, the bodies' order against j2g's.** (a) The unit's, Java's, where j2g differs; (b) j2g's until it retires. Recommended (a):
-  each is named; static-order, check-order, string-order, new-init, element-early and finally-variable are, by the texts cited above, faults of j2g's
+  each is named; static-order, string-order and finally-variable are, by the texts cited above, faults of j2g's, and check-order, new-init and element-early were,
+  until j2g took Java's order (j2g-order-1222)
   (the JVM 26 prints for rv9e, which has new-init and finally-variable, what the core's bodies print; it was not asked of the others).
 
 **What comes next**: (1) the runs owed below; (2) `arbace.lang`, then `jdk/forms`, by prefixes of `J2G_CORE`. That the core's
