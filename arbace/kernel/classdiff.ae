@@ -1,0 +1,1661 @@
+(ns arbace.kernel.classdiff
+  "Random class files against HotSpot (doc/core/SPEC.md §52; class-diff-1223): a seeded generator of class files, typed by
+  construction (the stack's and the locals' kinds known while it writes, each branch's and handler's state checked where it
+  meets), so that every file passes the JVM's verifier; repr/jvm's assembler makes the frames (arbace.repr.jvm.frames). A family
+  and a seed give one program, byte for byte: the choices are splitmix64's, each node of the program with its own seed (its
+  parent's and its number among the parent's nodes), so that the shrinker can make a node a leaf and change no other choice.
+
+  A program: a class CdFAMILY_SEED whose static run() returns a String, one row a statement, each row ended by a bar (|); a
+  statement writes its value (an int or a long as it is, a float or a double by its bits, floatToIntBits and doubleToLongBits,
+  so that the NaNs' payloads, which the JVM leaves open, are no difference; a string), or the class of the throwable that ended
+  it (!NAME), its own handler catching any. Each statement starts from no local (slot 0 holds the rows), uses classes, fields
+  and methods of its own, so that it is independent of the others: the shrinker keeps one statement and its row is the same.
+
+  The families (`families`): stack (values across branches and back edges, dup_x2 and its kin over long and double), flow
+  (irreducible loops, goto webs, one local of several kinds by turns), exc (ranges nested, crossing, covering their own handler,
+  entered in their middle, starting in the middle of an expression; a handler reached by falling in; rows out of order), switch
+  (tableswitch and lookupswitch with shared targets and corner keys, state machines), invoke (default methods, diamonds, private
+  interface methods, nestmates, invokespecial of a superclass's and a superinterface's method, interface statics, hidden fields,
+  the linkage errors), init (class initialization by each of its causes, and failing in one), mon (monitors on a path only),
+  num (conversions, shifts and divisions at their corners; wide; the encodings no assembler chooses), const (ldc of every kind:
+  numbers, strings, classes, method types and handles, dynamic constants), array (arrays of arrays), mix (all of them).
+
+  -main gen FAMILY FROM COUNT DIR      the programs of seeds FROM..FROM+COUNT-1: DIR/NAME.class, DIR/FAMILY-FROM.list (MAIN CLASS...
+                                       a line, the program's main class first)
+  -main one FAMILY SEED DIR [KEEP [MASK]]   one program, its statements KEEP (i,j,...; - all) and its nodes MASK made leaves
+  -main text FAMILY SEED [KEEP [MASK]]  its classes' symbolic text (repr/jvm's .ae)
+  -main driver DIR                     DIR/Driver.class: java -cp DIR Driver LIST runs each program (a name a line), one line each
+  -main core ROOT DIR LIST...          each program of the lists on the core (A10, arbace.kernel.jvmeval): NAME VALUE a line, and A4's
+                                       round trip of each class file (a4 CLASS RESULT ...), the refusals by family (refused NAME FAMILY)
+  -main stand ROOT DIR LIST...         each program on the JVM crop's runner (arbace.lang.Bytecode: defined, linked, verified,
+                                       interpreted): the generator's own check, and a judge beside HotSpot
+  -main judge ROOT WANT GOT LIST...    GOT's lines held to WANT's (HotSpot's), row by row: the faults (arbace.kernel.classdiff-judge)
+  -main shrink ROOT FAMILY SEED ROW    the program's statement ROW alone, its nodes made leaves while the core's row differs from the
+                                       stand-in's: KEEP and MASK
+  -main families                       the families"
+  (:require [arbace.string :as str]
+            [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.frames :as frames]
+            [arbace.kernel.classdiff-judge :as cj]))
+
+(set! *warn-on-reflection* true)
+
+;; ---- the choices: splitmix64 (Steele, Lea and Flood 2014)
+
+(def ^:private gamma -7046029254386353131) ; 0x9e3779b97f4a7c15
+(defn- mix ^long [^long z]
+  (let [z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 30)) -4658895280553007687) ; 0xbf58476d1ce4e5b9
+        z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) -7723592293110705685)] ; 0x94d049bb133111eb
+    (bit-xor z (unsigned-bit-shift-right z 31))))
+
+(def ^:private ^:dynamic *rng* nil)
+(defn- next-long ^long [] (let [s (unchecked-add (long @*rng*) gamma)] (vreset! *rng* s) (mix s)))
+(defn- rnd ^long [^long n] (rem (unsigned-bit-shift-right (next-long) 1) n))
+(defn- pick [xs] (nth xs (rnd (count xs))))
+(defn- pct? [^long p] (< (rnd 100) p))
+(defn- weighted
+  "One key of [[WEIGHT KEY] ...] (a weight 0 never), by the weights."
+  [ws]
+  (let [ws (filter #(pos? (long (first %))) ws)
+        r (rnd (reduce + (map first ws)))]
+    (loop [[[w v] & more] ws acc 0] (if (< r (+ acc (long w))) v (recur more (+ acc (long w)))))))
+(defn- salt ^long [^String s] (reduce (fn [^long h c] (mix (bit-xor h (long (int c))))) 0 s))
+
+;; ---- the nodes: each its own choices, its seed its parent's and its number among the parent's nodes
+
+(def ^:private ^:dynamic *seed* 0)
+(def ^:private ^:dynamic *kids* nil)
+(def ^:private ^:dynamic *mask* #{})
+(def ^:private ^:dynamic *trace* nil)
+(def ^:private ^:dynamic *depth* 0)
+
+(defn- node
+  "(f LEAF?) as a node of its own, LEAF? whether the shrinker made it a leaf."
+  [f]
+  (let [k (vswap! *kids* inc)
+        s (mix (bit-xor (long *seed*) (unchecked-multiply (long k) gamma)))]
+    (when *trace* (vswap! *trace* conj s))
+    (binding [*seed* s *kids* (volatile! 0) *rng* (volatile! s)]
+      (f (contains? *mask* s)))))
+
+;; ---- kinds: :I :J :F :D, a reference by its descriptor (\"Ljava/lang/String;\", \"[I\"), :null, an object before its <init>
+;; [:new CLASS N] or a constructor's this [:this CLASS]
+
+(defn- wide? [t] (or (= t :J) (= t :D)))
+(defn- size ^long [t] (if (wide? t) 2 1))
+(defn- prim? [t] (contains? #{:I :J :F :D} t))
+(defn- ref? [t] (and (some? t) (not (prim? t))))
+(defn- init-ref? [t] (or (= t :null) (string? t)))
+(defn- desc->t [^String d] (case (.charAt d 0) (\Z \B \C \S \I) :I \J :J \F :F \D :D \V nil d))
+(defn- tdesc ^String [t] (case t :I "I" :J "J" :F "F" :D "D" t))
+(defn- cdesc ^String [^String c] (if (str/starts-with? c "[") c (str "L" c ";")))
+
+(defn- parse-desc
+  "[[PARAM ...] RETURN] of a method descriptor."
+  [^String d]
+  (let [close (.indexOf d ")") ps (subs d 1 close)]
+    [(loop [i 0 out []]
+       (if (>= i (count ps))
+         out
+         (let [j (loop [j i] (if (= \[ (.charAt ps j)) (recur (inc j)) j))
+               e (if (= \L (.charAt ps j)) (inc (.indexOf ps ";" (int j))) (inc j))]
+           (recur e (conj out (subs ps i e))))))
+     (subs d (inc close))]))
+
+;; ---- the method being written, its state checked at every instruction
+
+(def ^:private ^:dynamic *m* nil)
+
+(defn- gen-err [& xs] (throw (ex-info (apply str "class-diff generator: " xs) {:class-diff :generator})))
+
+(defn- new-method [owner]
+  {:owner owner :code (volatile! []) :handlers (volatile! []) :stack (volatile! []) :locals (volatile! {})
+   :max-stack (volatile! 0) :max-local (volatile! 0) :labels (volatile! {}) :n (volatile! 0)
+   :frozen (volatile! []) :no-write (volatile! #{}) :reserved (volatile! #{}) :news (volatile! 0)})
+
+(defn- stack [] @(:stack *m*))
+(defn- locals [] @(:locals *m*))
+(defn- dead? [] (nil? (stack)))
+(defn- slots ^long [st] (reduce + 0 (map size st)))
+(defn- note-max! [] (vswap! (:max-stack *m*) max (slots (stack))))
+(defn- push! [t] (when t (vreset! (:stack *m*) (conj (stack) t)) (note-max!)))
+(defn- pop1! []
+  (let [st (stack)]
+    (when (empty? st) (gen-err "a pop of the empty stack in " (:owner *m*)))
+    (vreset! (:stack *m*) (pop st))
+    (peek st)))
+(defn- pop-k! [want]
+  (let [t (pop1!)]
+    (when-not (case want :ref (init-ref? t) :any true (= want t))
+      (gen-err "popped " (pr-str t) " for " (pr-str want) " in " (:owner *m*) " at " (count @(:code *m*))))
+    t))
+
+(defn- meet
+  "The locals two paths agree on."
+  [a b]
+  (into {} (filter (fn [[k v]] (= v (get b k)))) a))
+
+(defn- frozen-ok?
+  "Whether slot n may take kind t: no loop's or range's first locals changed, no counter written."
+  [n t]
+  (and
+       (not (contains? @(:no-write *m*) n))
+       (not (and (wide? t) (contains? @(:no-write *m*) (inc (long n)))))
+       (every? (fn [f] (and (or (not (contains? f n)) (= t (get f n)))
+                            (or (not (wide? t)) (not (contains? f (inc (long n)))))
+                            (not (wide? (get f (dec (long n)))))))
+               @(:frozen *m*))))
+
+(defn- set-local! [n t]
+  (let [n (long n)
+        ls (dissoc (locals) n)
+        ls (if (wide? t) (dissoc ls (inc n)) ls)
+        ls (if (wide? (get ls (dec n))) (dissoc ls (dec n)) ls)]
+    (vreset! (:locals *m*) (assoc ls n t))
+    (vswap! (:max-local *m*) max (+ n (size t)))))
+
+(def ^:private fixed
+  "Instructions of a fixed effect: [OPERANDS RESULT], the operands bottom first."
+  (merge
+   (zipmap '[iconst_m1 iconst_0 iconst_1 iconst_2 iconst_3 iconst_4 iconst_5 bipush sipush] (repeat [[] :I]))
+   (zipmap '[lconst_0 lconst_1] (repeat [[] :J]))
+   (zipmap '[fconst_0 fconst_1 fconst_2] (repeat [[] :F]))
+   (zipmap '[dconst_0 dconst_1] (repeat [[] :D]))
+   {'aconst_null [[] :null] 'nop [[] nil]}
+   (zipmap '[iadd isub imul idiv irem iand ior ixor ishl ishr iushr] (repeat [[:I :I] :I]))
+   (zipmap '[ladd lsub lmul ldiv lrem land lor lxor] (repeat [[:J :J] :J]))
+   (zipmap '[lshl lshr lushr] (repeat [[:J :I] :J]))
+   (zipmap '[fadd fsub fmul fdiv frem] (repeat [[:F :F] :F]))
+   (zipmap '[dadd dsub dmul ddiv drem] (repeat [[:D :D] :D]))
+   {'ineg [[:I] :I] 'lneg [[:J] :J] 'fneg [[:F] :F] 'dneg [[:D] :D]
+    'i2l [[:I] :J] 'i2f [[:I] :F] 'i2d [[:I] :D] 'l2i [[:J] :I] 'l2f [[:J] :F] 'l2d [[:J] :D]
+    'f2i [[:F] :I] 'f2l [[:F] :J] 'f2d [[:F] :D] 'd2i [[:D] :I] 'd2l [[:D] :J] 'd2f [[:D] :F]
+    'i2b [[:I] :I] 'i2c [[:I] :I] 'i2s [[:I] :I]
+    'lcmp [[:J :J] :I] 'fcmpl [[:F :F] :I] 'fcmpg [[:F :F] :I] 'dcmpl [[:D :D] :I] 'dcmpg [[:D :D] :I]
+    'arraylength [[:ref] :I] 'monitorenter [[:ref] nil] 'monitorexit [[:ref] nil] 'instanceof [[:ref] :I]
+    'iaload [[:ref :I] :I] 'laload [[:ref :I] :J] 'faload [[:ref :I] :F] 'daload [[:ref :I] :D]
+    'baload [[:ref :I] :I] 'caload [[:ref :I] :I] 'saload [[:ref :I] :I]
+    'iastore [[:ref :I :I] nil] 'lastore [[:ref :I :J] nil] 'fastore [[:ref :I :F] nil] 'dastore [[:ref :I :D] nil]
+    'bastore [[:ref :I :I] nil] 'castore [[:ref :I :I] nil] 'sastore [[:ref :I :I] nil] 'aastore [[:ref :I :ref] nil]}))
+
+(def ^:private newarray-types {4 "[Z" 5 "[C" 6 "[F" 7 "[D" 8 "[B" 9 "[S" 10 "[I" 11 "[J"})
+
+(defn- stack-op-result
+  "The stack after the stack operation op on st, or nil where op does not apply (JVMS 6.5, each form)."
+  [op st]
+  (let [n (count st)
+        at (fn [i] (when (>= (- n 1 (long i)) 0) (nth st (- n 1 (long i)))))
+        a (at 0) b (at 1) c (at 2) d (at 3)
+        base (fn [k] (subvec st 0 (- n (long k))))
+        c1 (fn [x] (and (some? x) (not (wide? x)))) c2 (fn [x] (and (some? x) (wide? x)))]
+    (case op
+      pop (when (c1 a) (base 1))
+      pop2 (cond (c2 a) (base 1) (and (c1 a) (c1 b)) (base 2))
+      dup (when (c1 a) (conj st a))
+      dup_x1 (when (and (c1 a) (c1 b)) (conj (base 2) a b a))
+      dup_x2 (cond (and (c1 a) (c1 b) (c1 c)) (conj (base 3) a c b a)
+                   (and (c1 a) (c2 b)) (conj (base 2) a b a))
+      dup2 (cond (c2 a) (conj st a) (and (c1 a) (c1 b)) (conj st b a))
+      dup2_x1 (cond (and (c1 a) (c1 b) (c1 c)) (conj (base 3) b a c b a)
+                    (and (c2 a) (c1 b)) (conj (base 2) a b a))
+      dup2_x2 (cond (and (c1 a) (c1 b) (c1 c) (c1 d)) (conj (base 4) b a d c b a)
+                    (and (c2 a) (c1 b) (c1 c)) (conj (base 3) a c b a)
+                    (and (c1 a) (c1 b) (c2 c)) (conj (base 3) b a c b a)
+                    (and (c2 a) (c2 b)) (conj (base 2) a b a))
+      swap (when (and (c1 a) (c1 b)) (conj (base 2) a b)))))
+
+(def ^:private stack-ops '#{pop pop2 dup dup_x1 dup_x2 dup2 dup2_x1 dup2_x2 swap})
+
+(defn- local-op
+  "[KIND :load|:store N] of a load or store (iload 4, iload_2, astore ...), else nil."
+  [op n]
+  (when-let [[_ k dir s] (re-matches #"([ilfda])(load|store)(?:_([0-3]))?" (name op))]
+    [(case k "i" :I "l" :J "f" :F "d" :D "a" :ref) (keyword dir) (if s (Long/parseLong s) n)]))
+
+(defn- component [t]
+  (cond (= t :null) :null
+        (and (string? t) (str/starts-with? t "[")) (let [c (subs t 1)] (or (desc->t c) (gen-err "aaload of " t)))
+        :else (gen-err "an element of " (pr-str t))))
+
+(defn- ldc-type [[k & xs]]
+  (case k
+    :int :I :float :F :long :J :double :D :string "Ljava/lang/String;" :class "Ljava/lang/Class;"
+    :mtype "Ljava/lang/invoke/MethodType;" :mh "Ljava/lang/invoke/MethodHandle;"
+    :dynamic (desc->t (nth xs 2))
+    (gen-err "ldc of " k)))
+
+(defn- init-all!
+  "The object x made by its <init>: every copy of it, on the stack and in the locals, of kind t."
+  [x t]
+  (vswap! (:stack *m*) (fn [st] (mapv #(if (= % x) t %) st)))
+  (vswap! (:locals *m*) (fn [ls] (into {} (map (fn [[k v]] [k (if (= v x) t v)])) ls))))
+
+(def ^:private finals
+  "Reference kinds the generator uses whose classes are final: two of them never one another, nor an array."
+  #{"Ljava/lang/String;" "Ljava/lang/StringBuilder;" "Ljava/lang/Integer;" "Ljava/lang/Class;" "Ljava/lang/invoke/MethodType;"})
+
+(defn- ref-clash?
+  "Whether a reference of kind got can never be a want (a final class and another final class or an array)."
+  [want got]
+  (and (string? got) (string? want) (not= want got)
+       (or (and (finals got) (or (finals want) (str/starts-with? want "[")))
+           (and (finals want) (str/starts-with? got "[")))))
+
+(defn- invoke-effect! [op [_ c nm d]]
+  (let [[ps r] (parse-desc d)]
+    (doseq [p (reverse ps)]
+      (let [t (desc->t p) got (pop-k! (if (prim? t) t :ref))]
+        (when (ref-clash? p got) (gen-err op " " nm " given " got " for " p " in " (:owner *m*)))))
+    (when-not (= op 'invokestatic)
+      (let [recv (pop1!)]
+        (if (= nm "<init>")
+          (if (vector? recv)
+            (init-all! recv (cdesc (second recv)))
+            (gen-err "<init> of " (pr-str recv)))
+          (do (when-not (init-ref? recv) (gen-err op " " nm " on " (pr-str recv)))
+              (when (ref-clash? (cdesc c) recv) (gen-err op " " c "." nm " on " recv " in " (:owner *m*)))))))
+    (push! (desc->t r))))
+
+(defn- effect! [insn]
+  (let [[op & args] (if (= 'wide (first insn)) (rest insn) insn)]
+    (if-let [[k dir n] (local-op op (first args))]
+      (if (= dir :load)
+        (let [t (get (locals) n)]
+          (when-not (if (= k :ref) (ref? t) (= k t)) (gen-err (pr-str insn) " of " (pr-str t) " in " (:owner *m*)))
+          (push! t))
+        (let [t (pop1!)]
+          (when-not (if (= k :ref) (init-ref? t) (= k t)) (gen-err (pr-str insn) " of " (pr-str t)))
+          (when-not (frozen-ok? n t) (gen-err (pr-str insn) ": a frozen local"))
+          (set-local! n t)))
+      (if-let [[ins out] (fixed op)]
+        (do (doseq [w (reverse ins)] (pop-k! w)) (push! out))
+        (case op
+          iinc (when-not (= :I (get (locals) (first args))) (gen-err "iinc of " (pr-str (get (locals) (first args)))))
+          aaload (do (pop-k! :I) (push! (component (pop-k! :ref))))
+          (ldc ldc_w ldc2_w) (push! (ldc-type (first args)))
+          getstatic (push! (desc->t (nth (first args) 3)))
+          putstatic (pop-k! (let [t (desc->t (nth (first args) 3))] (if (prim? t) t :ref)))
+          getfield (do (pop-k! :ref) (push! (desc->t (nth (first args) 3))))
+          putfield (do (pop-k! (let [t (desc->t (nth (first args) 3))] (if (prim? t) t :ref))) (pop1!))
+          new (push! [:new (first args) (vswap! (:news *m*) inc)])
+          checkcast (do (pop-k! :ref) (push! (cdesc (first args))))
+          newarray (do (pop-k! :I) (push! (newarray-types (first args))))
+          anewarray (do (pop-k! :I) (push! (str "[" (cdesc (first args)))))
+          multianewarray (do (dotimes [_ (second args)] (pop-k! :I)) (push! (first args)))
+          (invokestatic invokevirtual invokespecial invokeinterface) (invoke-effect! op (first args))
+          (if (stack-ops op)
+            (do (vreset! (:stack *m*) (or (stack-op-result op (stack)) (gen-err op " on " (pr-str (stack))))) (note-max!))
+            (gen-err "no effect known of " op)))))))
+
+(defn- emit! [insn]
+  (when (dead?) (gen-err "an instruction no path reaches: " (pr-str insn) " in " (:owner *m*)))
+  (vswap! (:code *m*) conj insn)
+  (effect! insn))
+
+(defn- lbl [] (symbol (str "L" (vswap! (:n *m*) inc))))
+
+(defn- merge-stack [a b]
+  (when-not (= (count a) (count b)) (gen-err "stacks of " (count a) " and " (count b) " meet: " (pr-str a) " " (pr-str b)))
+  (mapv (fn [x y] (cond (= x y) x (and (= x :null) (string? y)) y (and (= y :null) (string? x)) x
+                        :else (gen-err "kinds " (pr-str x) " and " (pr-str y) " meet")))
+        a b))
+
+(defn- flow-to!
+  "The current state as an entry of label l."
+  [l]
+  (let [st (stack) ls (locals) e (get @(:labels *m*) l)]
+    (when (some vector? st) (gen-err "an uninitialized object across a branch"))
+    (cond
+      (nil? e) (vswap! (:labels *m*) assoc l {:stack st :locals ls})
+      (:placed e) (do (when-not (= (:stack e) (merge-stack (:stack e) st)) (gen-err "a back edge to " l " with another stack"))
+                      (doseq [[n t] (:locals e)]
+                        (when-not (= t (get ls n)) (gen-err "a back edge to " l " without local " n " " (pr-str t)))))
+      :else (vswap! (:labels *m*) assoc l {:stack (merge-stack (:stack e) st) :locals (meet (:locals e) ls)}))))
+
+(defn- place!
+  "Label l here: its state the entries'."
+  [l]
+  (when-not (dead?) (flow-to! l))
+  (let [e (get @(:labels *m*) l)]
+    (when-not e (gen-err "code no path reaches at " l " in " (:owner *m*)))
+    (vswap! (:labels *m*) assoc-in [l :placed] true)
+    (vreset! (:stack *m*) (:stack e))
+    (vreset! (:locals *m*) (:locals e))
+    (vswap! (:code *m*) conj l)))
+
+(defn- pos!
+  "Label l here, a position no branch goes to (a range's end)."
+  [l]
+  (vswap! (:code *m*) conj l))
+
+(defn- place-if!
+  "Label l here when a path reaches it; else the code stays where no path reaches."
+  [l]
+  (when (or (not (dead?)) (get @(:labels *m*) l)) (place! l)))
+
+(defn- entry!
+  "Label l entered with stack st and locals ls (a handler)."
+  [l st ls]
+  (let [e (get @(:labels *m*) l)]
+    (vswap! (:labels *m*) assoc l (if e {:stack (merge-stack (:stack e) st) :locals (meet (:locals e) ls)} {:stack st :locals ls}))))
+
+(def ^:private cond-pops
+  (merge (zipmap '[ifeq ifne iflt ifge ifgt ifle] (repeat [:I]))
+         (zipmap '[if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple] (repeat [:I :I]))
+         {'if_acmpeq [:ref :ref] 'if_acmpne [:ref :ref] 'ifnull [:ref] 'ifnonnull [:ref]}))
+
+(defn- jump! [op l]
+  (when (dead?) (gen-err "a jump no path reaches"))
+  (vswap! (:code *m*) conj [op l])
+  (if (= op 'goto)
+    (do (flow-to! l) (vreset! (:stack *m*) nil))
+    (do (doseq [w (reverse (cond-pops op))] (pop-k! w)) (flow-to! l))))
+
+(defn- switch-to! [insn ls]
+  (when (dead?) (gen-err "a switch no path reaches"))
+  (vswap! (:code *m*) conj insn)
+  (pop-k! :I)
+  (doseq [l (distinct ls)] (flow-to! l))
+  (vreset! (:stack *m*) nil))
+
+(defn- end! [op]
+  (when (dead?) (gen-err "an end no path reaches"))
+  (vswap! (:code *m*) conj [op])
+  (case op ireturn (pop-k! :I) lreturn (pop-k! :J) freturn (pop-k! :F) dreturn (pop-k! :D) areturn (pop-k! :ref) athrow (pop-k! :ref) return nil)
+  (vreset! (:stack *m*) nil))
+
+(defn- frozen!
+  "f with the current locals kept of their kinds (a loop's head, a range's start)."
+  [f]
+  (vswap! (:frozen *m*) conj (locals))
+  (try (f) (finally (vswap! (:frozen *m*) pop))))
+
+(defn- try!
+  "body in a range whose handlers are hs ([[CLASS LABEL] ...], CLASS nil for any), the rows after those of the ranges inside
+  (outer? true: before them, rows out of their order). Each handler is entered with its class's exception and the range's first
+  locals, which keep their kinds while the range runs; its label is placed by the caller."
+  ([hs body] (try! hs body false))
+  ([hs body outer?]
+   (let [s (lbl) e (lbl) ls (locals) n (count @(:handlers *m*))]
+     (doseq [[c h] hs] (entry! h [(cdesc (or c "java/lang/Throwable"))] ls))
+     (pos! s)
+     (frozen! body)
+     (pos! e)
+     (let [rows (mapv (fn [[c h]] [s e h c]) hs)]
+       (vswap! (:handlers *m*) (fn [v] (if outer? (into (into (subvec v 0 n) rows) (subvec v n)) (into v rows))))))))
+
+(defn- build-method
+  "Method name of owner (access, desc), body writing its code with its parameters in their slots: the method form."
+  [owner access name desc body]
+  (binding [*m* (new-method owner)]
+    (let [static? (bit-test (long access) 3)
+          [ps _] (parse-desc desc)]
+      (when-not static? (set-local! 0 (if (= name "<init>") [:this owner] (cdesc owner))))
+      (reduce (fn [n p] (let [t (desc->t p)] (set-local! n t) (+ (long n) (size t)))) (if static? 0 1) ps)
+      (body)
+      (when-not (dead?) (gen-err "method " owner "." name " runs off its code"))
+      (list 'method {:access access :name name :desc desc}
+            (list 'Code {:max-stack @(:max-stack *m*) :max-locals @(:max-local *m*)}
+                  (apply list 'insns @(:code *m*)) (apply list 'handlers @(:handlers *m*)) (list 'attrs))))))
+
+(defn- abstract-method [access name desc] (list 'method {:access access :name name :desc desc}))
+
+(defn- class-form
+  [{:keys [name super ifaces access fields methods attrs]}]
+  (list 'jvm/class {:minor 0 :major 70 :access (or access 0x0021) :this name :super (or super "java/lang/Object")
+                    :interfaces (vec ifaces)}
+        (apply list 'fields fields) (apply list 'methods methods) (apply list 'attrs attrs)))
+
+(defn- field-form [access name desc & attrs] (apply list 'field {:access access :name name :desc desc} attrs))
+
+;; ---- instructions with their encodings
+
+(defn- iconst! [^long v]
+  (cond (<= -1 v 5) (emit! [(symbol (if (= v -1) "iconst_m1" (str "iconst_" v)))])
+        (<= -128 v 127) (emit! ['bipush v])
+        (<= -32768 v 32767) (emit! ['sipush v])
+        :else (emit! ['ldc [:int v]])))
+
+(defn- prefix [t] (case t :I "i" :J "l" :F "f" :D "d" "a"))
+
+(defn- load!
+  ([t n] (load! t n nil))
+  ([t ^long n enc]
+   (let [op (str (prefix t) "load")]
+     (cond (= enc :wide) (emit! ['wide (symbol op) n])
+           (> n 255) (emit! ['wide (symbol op) n])
+           (and (<= n 3) (not= enc :long)) (emit! [(symbol (str op "_" n))])
+           :else (emit! [(symbol op) n])))))
+
+(defn- store!
+  ([t n] (store! t n nil))
+  ([t ^long n enc]
+   (let [op (str (prefix t) "store")]
+     (cond (= enc :wide) (emit! ['wide (symbol op) n])
+           (> n 255) (emit! ['wide (symbol op) n])
+           (and (<= n 3) (not= enc :long)) (emit! [(symbol (str op "_" n))])
+           :else (emit! [(symbol op) n])))))
+
+(defn- iinc! [^long n ^long c]
+  (if (or (> n 255) (not (<= -128 c 127)) (pct? 5))
+    (emit! ['wide 'iinc n c])
+    (emit! ['iinc n c])))
+
+(defn- invoke! [op ref]
+  (if (= op (quote invokeinterface))
+    (emit! [op ref (inc (reduce + 0 (map #(size (desc->t %)) (first (parse-desc (nth ref 3))))))])
+    (emit! [op ref])))
+(defn- ret! [t] (end! (case t :I 'ireturn :J 'lreturn :F 'freturn :D 'dreturn nil 'return 'areturn)))
+
+;; ---- the program's context: its main class, the statement, what the statement adds to the program
+
+(def ^:private ^:dynamic *ctx* nil)
+(def ^:private ^:dynamic *fam* nil)
+
+(defn- fresh-name [prefix] (str prefix (:stmt *ctx*) "_" (vswap! (:k *ctx*) inc)))
+(defn- main [] (:main *ctx*))
+(defn- note!
+  "The statement's events in the program's notes (the text of the notes verb)."
+  [k]
+  (when-let [n (:notes *ctx*)] (vswap! n update (:stmt *ctx*) (fnil conj []) k)))
+
+(defn- add! [k x] (vswap! (:extra *ctx*) update k (fnil conj []) x) x)
+(defn- helper-class [suffix] (str (main) "$" (:stmt *ctx*) suffix))
+(defn- bsm!
+  "The bootstrap method [HANDLE ARGS] in the main class's table: its number."
+  [row]
+  (let [v @(:bsms *ctx*) i (.indexOf ^java.util.List v row)]
+    (if (neg? i) (do (vswap! (:bsms *ctx*) conj row) (count v)) i)))
+
+(defn- feature? [k] (contains? (:features *fam*) k))
+
+;; ---- constants at their corners
+
+(def ^:private int-corners
+  [0 1 -1 2 3 5 7 8 15 16 31 32 33 63 64 100 127 128 -128 -129 255 256 1000 32767 32768 -32768 -32769 65535 65536 65537
+   1000000 2147483647 -2147483648 2147483646 -2147483647 1431655765 305419896 -305419896 16777216 16777217 -16777217
+   1073741824 -1073741824 2130706432])
+(def ^:private long-corners
+  [0 1 -1 2 7 31 32 63 64 65 255 256 -128 2147483647 -2147483648 2147483648 -2147483649 4294967295 4294967296
+   -4294967296 9223372036854775807 -9223372036854775808 9223372036854775806 -9223372036854775807 81985529216486895
+   9007199254740992 9007199254740993 -9007199254740993 1152921504606846976 -6917529027641081856 1000000000000])
+(defn- hex-pad [^String h ^long n] (str (apply str (repeat (- n (count h)) "0")) h))
+(defn- fbits ^String [x] (hex-pad (Integer/toHexString (Float/floatToRawIntBits (float x))) 8))
+(defn- dbits ^String [x] (hex-pad (Long/toHexString (Double/doubleToRawLongBits (double x))) 16))
+(def ^:private float-corners
+  (into (mapv fbits [0.0 -0.0 1.0 -1.0 0.5 -0.5 1.5 -1.5 2.5 -2.5 3.5 0.1 100.25 3.0E9 -3.0E9 1.0E10 2.14748365E9 -2.14748365E9
+                     9.223372E18 -9.223372E18 1.6777216E7 1.6777218E7 2.1474835E9 Float/MAX_VALUE Float/MIN_VALUE 1.17549435E-38
+                     Float/POSITIVE_INFINITY Float/NEGATIVE_INFINITY 65535.5 -128.5 0.99999994])
+        ["7fc00000" "7fc00001" "ff800001" "7fa00000"]))
+(def ^:private double-corners
+  (into (mapv dbits [0.0 -0.0 1.0 -1.0 0.5 -0.5 1.5 -2.5 2.5 3.5 0.1 1.0E10 -1.0E10 2.147483647E9 2.1474836475E9 -2.1474836485E9
+                     2.147483648E9 -2.147483649E9 9.223372036854775807E18 -9.223372036854775808E18 1.8446744073709552E19
+                     9.007199254740993E15 1.0E300 -1.0E300 Double/MAX_VALUE Double/MIN_VALUE 2.2250738585072014E-308
+                     3.4028234663852886E38 3.4028235677973366E38 3.402823669209385E38 1.401298464324817E-45 7.006492321624085E-46
+                     1.0E-46 Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY 4.9E-324 0.49999999999999994 65535.99999])
+        ["7ff8000000000000" "7ff8000000000001" "fff0000000000001" "7ff4000000000000"]))
+
+(defn- const!
+  "A constant of kind t at a corner; with :enc (the family num and const) sometimes an encoding no assembler chooses."
+  [t]
+  (let [enc? (feature? :enc)]
+    (case t
+      :I (let [v (long (pick int-corners))]
+           (cond (and enc? (pct? 15) (<= -128 v 127)) (emit! ['sipush v])
+                 (and enc? (pct? 15) (<= -1 v 5)) (emit! ['bipush v])
+                 (and enc? (pct? 15)) (emit! ['ldc [:int v]])
+                 (and enc? (pct? 10)) (emit! ['ldc_w [:int v]])
+                 :else (iconst! v)))
+      :J (let [v (long (pick long-corners))]
+           (cond (and (#{0 1} v) (not (and enc? (pct? 30)))) (emit! [(symbol (str "lconst_" v))])
+                 :else (emit! ['ldc2_w [:long v]])))
+      :F (let [b (pick float-corners)]
+           (case b
+             "00000000" (emit! (if (and enc? (pct? 30)) ['ldc [:float b]] ['fconst_0]))
+             "3f800000" (emit! ['fconst_1])
+             (emit! (if (and enc? (pct? 20)) ['ldc_w [:float b]] ['ldc [:float b]]))))
+      :D (let [b (pick double-corners)]
+           (case b
+             "0000000000000000" (emit! (if (and enc? (pct? 30)) ['ldc2_w [:double b]] ['dconst_0]))
+             "3ff0000000000000" (emit! ['dconst_1])
+             (emit! ['ldc2_w [:double b]]))))))
+
+;; ---- locals
+
+(defn- locals-of [t] (vec (sort (keep (fn [[n u]] (when (= u t) n)) (locals)))))
+(defn- choosable?
+  "Whether the generator may choose slot n for a t of its own: frozen-ok?, and no slot a statement keeps for itself (:reserved)
+  written or cut in half."
+  [n t]
+  (let [n (long n) r @(:reserved *m*)]
+    (and (frozen-ok? n t) (not (r n)) (not (and (wide? t) (r (inc n)))) (not (and (wide? (get (locals) (dec n))) (r (dec n)))))))
+(defn- writable [t] (filterv #(choosable? % t) (locals-of t)))
+(defn- fresh-slot
+  "The lowest slot that holds nothing of the statement's and may take t."
+  [t]
+  (let [ls (locals)]
+    (loop [n 1]
+      (if (and (not (contains? ls n)) (not (wide? (get ls (dec n))))
+               (or (not (wide? t)) (not (contains? ls (inc n))))
+               (choosable? n t))
+        n
+        (recur (inc n))))))
+(defn- slot-for
+  "A slot to store t in: one of t's, a fresh one, or (the family flow) one holding another kind."
+  [t]
+  (let [same (writable t)
+        others (when (feature? :turns) (filterv #(and (pos? (long %)) (choosable? % t)) (keys (locals))))]
+    (cond (and (seq others) (pct? 40)) (pick (vec (sort others)))
+          (and (seq same) (pct? 40)) (pick same)
+          (and (feature? :high) (pct? 20)) (let [n (+ 250 (rnd 20))] (if (choosable? n t) n (fresh-slot t)))
+          :else (fresh-slot t))))
+(defn- enc [] (when (feature? :enc) (weighted [[85 nil] [10 :long] [5 :wide]])))
+
+;; ---- the expressions: each leaves one value of its kind on the stack, whatever is below it
+
+(declare expr!)
+
+(def ^:private conv-ops
+  {[:I :J] 'i2l [:I :F] 'i2f [:I :D] 'i2d [:J :I] 'l2i [:J :F] 'l2f [:J :D] 'l2d
+   [:F :I] 'f2i [:F :J] 'f2l [:F :D] 'f2d [:D :I] 'd2i [:D :J] 'd2l [:D :F] 'd2f})
+(defn- conv! [from to] (when-not (= from to) (emit! [(or (conv-ops [from to]) (gen-err "no conversion of " (pr-str from) " to " (pr-str to) " on " (pr-str (stack))))])))
+(defn- combine-op [t] (pick (case t :I '[iadd ixor imul isub] :J '[ladd lxor lmul lsub] :F '[fadd fmul fsub] :D '[dadd dmul dsub])))
+
+(defn- leaf! [t]
+  (let [ls (locals-of t)]
+    (if (and (seq ls) (pct? 45))
+      (load! t (pick ls) (enc))
+      (const! t))))
+
+(defn- divisor! [t]
+  (expr! t)
+  (when (pct? 75) (case t :I (do (emit! ['iconst_1]) (emit! ['ior])) :J (do (emit! ['lconst_1]) (emit! ['lor])) nil)))
+
+(defn- bin! [t]
+  (let [op (pick (case t
+                   :I '[iadd isub imul idiv irem iand ior ixor ishl ishr iushr]
+                   :J '[ladd lsub lmul ldiv lrem land lor lxor lshl lshr lushr]
+                   :F '[fadd fsub fmul fdiv frem]
+                   :D '[dadd dsub dmul ddiv drem]))]
+    (expr! t)
+    (cond ('#{idiv irem ldiv lrem} op) (divisor! t)
+          ('#{ishl ishr iushr lshl lshr lushr} op) (expr! :I)
+          :else (expr! t))
+    (emit! [op])))
+
+(defn- un! [t] (expr! t) (emit! [(symbol (str (prefix t) "neg"))]))
+
+(defn- conv-node! [t]
+  (if (and (= t :I) (pct? 30))
+    (do (expr! :I) (emit! [(pick '[i2b i2c i2s])]))
+    (let [u (pick (vec (remove #{t} [:I :J :F :D])))] (expr! u) (conv! u t))))
+
+(defn- cmp! [t]
+  (let [u (pick [:J :F :D])]
+    (expr! u) (expr! u)
+    (emit! [(case u :J 'lcmp :F (pick '[fcmpl fcmpg]) :D (pick '[dcmpl dcmpg]))])
+    (conv! :I t)))
+
+(defn- branch!
+  "A condition's operands and a branch to l when it holds."
+  [l]
+  (case (weighted [[4 :icmp] [3 :izero] [3 :cmp] [1 :null]])
+    :icmp (do (expr! :I) (expr! :I) (jump! (pick '[if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple]) l))
+    :izero (do (expr! :I) (jump! (pick '[ifeq ifne iflt ifge ifgt ifle]) l))
+    :cmp (let [u (pick [:J :F :D])]
+           (expr! u) (expr! u)
+           (emit! [(case u :J 'lcmp :F (pick '[fcmpl fcmpg]) :D (pick '[dcmpl dcmpg]))])
+           (jump! (pick '[ifeq ifne iflt ifge ifgt ifle]) l))
+    :null (do (if (pct? 50) (emit! ['aconst_null]) (emit! ['ldc [:string "s"]])) (jump! (pick '[ifnull ifnonnull]) l))))
+
+(defn- cond! [t]
+  (let [then (lbl) join (lbl)]
+    (branch! then)
+    (expr! t) (jump! 'goto join)
+    (place! then) (expr! t)
+    (place! join)))
+
+(defn- assign! [t]
+  (expr! t)
+  (emit! [(if (wide? t) 'dup2 'dup)])
+  (store! t (slot-for t) (enc)))
+
+(defn- iinc-node! [t]
+  (let [ls (filterv #(not (contains? @(:no-write *m*) %)) (locals-of :I))]
+    (if (empty? ls)
+      (leaf! t)
+      (let [n (pick ls)]
+        (iinc! n (if (pct? 70) (- (rnd 9) 4) (pick [127 -128 128 -129 1000 -32768 32767])))
+        (load! :I n (enc))
+        (conv! :I t)))))
+
+(defn- counted!
+  "A counter of k turns in a fresh slot, set: the slot (not written by the body)."
+  [^long k]
+  (let [c (fresh-slot :I)]
+    (iconst! k) (store! :I c)
+    (vswap! (:no-write *m*) conj c)
+    c))
+(defn- uncount! [c] (vswap! (:no-write *m*) disj c))
+
+(defn- loop! [t]
+  (expr! t)
+  (let [c (counted! (inc (rnd 4))) head (lbl)]
+    (frozen! (fn []
+               (place! head)
+               (expr! t) (emit! [(combine-op t)])
+               (iinc! c -1) (load! :I c) (jump! 'ifgt head)))
+    (uncount! c)))
+
+(defn- call! [t]
+  (let [ps (vec (repeatedly (rnd 3) #(pick [:I :J :F :D])))
+        rt (if (and (= t :I) (pct? 25)) (pick ["B" "C" "S" "Z"]) (tdesc t))
+        nm (fresh-name "s")
+        d (str "(" (apply str (map tdesc ps)) ")" rt)
+        f (build-method (main) 0x000a nm d (fn [] (expr! t) (ret! t)))]
+    (add! :methods f)
+    (doseq [p ps] (expr! p))
+    (invoke! 'invokestatic [:method (main) nm d])))
+
+(defn- index! [^long n]
+  (case (weighted [[8 :in] [1 :end] [1 :expr]])
+    :in (iconst! (rnd n))
+    :end (iconst! (if (pct? 50) n -1))
+    :expr (do (expr! :I) (iconst! 3) (emit! ['iand]))))
+
+(defn- array! [t]
+  (let [[code st ld] (case t
+                       :I (pick [[10 'iastore 'iaload] [8 'bastore 'baload] [5 'castore 'caload] [9 'sastore 'saload] [4 'bastore 'baload]])
+                       :J [11 'lastore 'laload] :F [6 'fastore 'faload] :D [7 'dastore 'daload])
+        n (inc (rnd 4))]
+    (iconst! n) (emit! ['newarray code])
+    (emit! ['dup]) (index! n) (expr! t) (emit! [st])
+    (index! n) (emit! [ld])))
+
+(defn- field! [t]
+  (let [nm (fresh-name "f")
+        d (if (and (= t :I) (pct? 40)) (pick ["B" "C" "S" "Z"]) (tdesc t))]
+    (add! :fields (field-form 0x000a nm d))
+    (expr! t)
+    (emit! ['putstatic [:field (main) nm d]])
+    (emit! ['getstatic [:field (main) nm d]])))
+
+(def ^:private corner-keys [-2147483648 -2147483647 -1 0 1 2 3 5 7 100 1000 2147483646 2147483647])
+
+(defn- switch-node!
+  "A tableswitch or lookupswitch: targets shared, the default one of them at times, a case falling into the next."
+  [t]
+  (let [targets (vec (repeatedly (inc (rnd 4)) lbl))
+        dflt (if (pct? 30) (pick targets) (lbl))
+        join (lbl)
+        [insn used keys]
+        (if (pct? 50)
+          (let [k (inc (rnd 5))
+                low (long (pick [0 1 -2 -1 5 -2147483648 (- 2147483648 k)]))
+                ls (vec (repeatedly k #(pick targets)))]
+            [['tableswitch dflt low (+ low (dec k)) ls] (conj ls dflt) (range low (+ low k))])
+          (let [ks (vec (sort (distinct (repeatedly (rnd 5) #(if (pct? 50) (long (pick corner-keys)) (- (rnd 20) 5))))))
+                ls (vec (repeatedly (count ks) #(pick targets)))]
+            [['lookupswitch dflt (mapv vector ks ls)] (conj ls dflt) ks]))]
+    ;; the selector: a key, a key's neighbour, or an expression
+    (case (weighted [[4 :key] [2 :near] [3 :expr]])
+      :key (iconst! (if (seq keys) (pick (vec keys)) 0))
+      :near (iconst! (if (seq keys) (long (unchecked-int (+ (long (pick (vec keys))) (long (pick [-1 1]))))) 9))
+      :expr (do (expr! :I) (when (pct? 60) (iconst! 7) (emit! ['iand]) (when (seq keys) (iconst! (first keys)) (emit! ['iadd])))))
+    (switch-to! insn used)
+    (let [blocks (vec (distinct used))]
+      (doseq [[i b] (map-indexed vector blocks)]
+        (place! b)
+        (let [last? (= i (dec (count blocks)))
+              ils (filterv #(not (contains? @(:no-write *m*) %)) (locals-of :I))]
+          (if (and (not last?) (pct? 25) (seq ils))
+            (iinc! (pick ils) (- (rnd 7) 3))   ; falls into the next case
+            (do (expr! t) (when-not last? (jump! 'goto join)))))))
+    (place! join)))
+
+(defn- shuffle!
+  "Values of every kind pushed, moved by the stack's own operations (every form of dup_x2 and its kin), folded into one."
+  [t]
+  (let [base (count (stack))]
+    (dotimes [_ (+ 2 (rnd 3))] (expr! (pick [:I :J :F :D])))
+    (dotimes [_ (inc (rnd 4))]
+      (let [ok (filterv (fn [op] (when-let [r (stack-op-result op (subvec (stack) base))]
+                                   ;; the node's own values only, one at least left
+                                   (>= (count r) 1)))
+                        '[swap dup dup_x1 dup_x2 dup2 dup2_x1 dup2_x2 pop pop2])]
+        (when (seq ok) (emit! [(pick ok)]))))
+    (while (> (- (count (stack)) base) 1)
+      (let [x (peek (stack)) y (peek (pop (stack)))]
+        (conv! x y)
+        (emit! [(combine-op y)])))
+    (conv! (peek (stack)) t)))
+
+(defn- irreducible!
+  "A loop of two entries: the accumulator on the stack, entered at its head or in its middle."
+  [t]
+  (expr! t)
+  (let [c (counted! (inc (rnd 3))) a (lbl) b (lbl)]
+    (frozen! (fn []
+               (branch! b)
+               ;; the locals the condition made are both entries' too: kept while the loop runs
+               (frozen! (fn []
+                          (place! a)
+                          (expr! t) (emit! [(combine-op t)])
+                          (place! b)
+                          (expr! t) (emit! [(combine-op t)])
+                          (iinc! c -1) (load! :I c) (jump! 'ifgt a)))))
+    (uncount! c)))
+
+(defn- web!
+  [t]
+  (expr! t)
+  (let [n (+ 2 (rnd 3)) ls (vec (repeatedly n lbl)) end (lbl)
+        order (loop [o [] left (vec (range n))] (if (empty? left) o (let [k (rnd (count left))] (recur (conj o (left k)) (into (subvec left 0 k) (subvec left (inc k)))))))]
+    (jump! 'goto (ls 0))
+    ;; written in the order they run (each state known where its label is placed), laid out in another
+    (let [code (:code *m*)
+          chunks (vec (for [i (range n)]
+                        (let [mark (count @code)]
+                          (place! (ls i))
+                          (expr! t) (emit! [(combine-op t)])
+                          (jump! 'goto (if (= i (dec n)) end (ls (inc i))))
+                          (let [c (subvec @code mark)] (vswap! code subvec 0 mark) c))))]
+      (doseq [i order] (vswap! code into (chunks i))))
+    (place! end)))
+
+;; ---- the expression's kinds by family
+
+(def ^:private node-fns
+  {:bin bin! :un un! :conv conv-node! :cmp cmp! :cond cond! :assign assign! :iinc iinc-node! :loop loop! :call call!
+   :array array! :field field! :switch switch-node! :shuffle shuffle! :irreducible irreducible! :web web!})
+
+(defn- applies? [k t]
+  (case k :cmp (= t :I) :iinc (= t :I) true))
+
+(defn expr! [t]
+  (node (fn [leaf?]
+          (if (or leaf? (<= (long *depth*) 0))
+            (leaf! t)
+            (binding [*depth* (dec (long *depth*))]
+              (let [ws (filterv (fn [[_ k]] (applies? k t)) (map (fn [[k w]] [w k]) (:nodes *fam*)))]
+                ((node-fns (weighted ws)) t)))))))
+
+;; ---- what a statement writes: its value appended to the rows (slot 0), or the throwable that ended it
+
+(def ^:private SB "java/lang/StringBuilder")
+(def ^:private STR "Ljava/lang/String;")
+
+(defn- append!
+  "[.. sb v] to [.. sb]: v of kind t appended (a float or a double by its bits, the NaNs canonical)."
+  [t]
+  (case t
+    :I (invoke! 'invokevirtual [:method SB "append" "(I)Ljava/lang/StringBuilder;"])
+    :J (invoke! 'invokevirtual [:method SB "append" "(J)Ljava/lang/StringBuilder;"])
+    :F (do (invoke! 'invokestatic [:method "java/lang/Float" "floatToIntBits" "(F)I"]) (append! :I))
+    :D (do (invoke! 'invokestatic [:method "java/lang/Double" "doubleToLongBits" "(D)J"]) (append! :J))
+    (invoke! 'invokevirtual [:method SB "append" "(Ljava/lang/String;)Ljava/lang/StringBuilder;"])))
+
+(defn- append-char! [c] (iconst! (long (int c))) (invoke! 'invokevirtual [:method SB "append" "(C)Ljava/lang/StringBuilder;"]))
+
+(defn- sb-under!
+  "[.. v] to [.. sb v]."
+  [t]
+  (load! :ref 0)
+  (if (wide? t) (do (emit! ['dup_x2]) (emit! ['pop])) (emit! ['swap])))
+
+(defn- record-throwable!
+  "[T] to []: !NAME (and /CAUSE, the cause's class, when it has one) and sep appended; the main class's why."
+  [sep]
+  (invoke! 'invokestatic [:method (main) "why" "(Ljava/lang/Throwable;)Ljava/lang/String;"])
+  (load! :ref 0) (append-char! \!) (emit! [(quote swap)]) (append! STR) (append-char! sep) (emit! [(quote pop)]))
+
+(defn- why-method
+  "static String why(Throwable t): t's class's name, and /CAUSE when t has a cause."
+  [owner]
+  (build-method owner 0x000a "why" "(Ljava/lang/Throwable;)Ljava/lang/String;"
+                (fn []
+                  (let [none (lbl)]
+                    (load! :ref 0)
+                    (invoke! 'invokevirtual [:method "java/lang/Object" "getClass" "()Ljava/lang/Class;"])
+                    (invoke! 'invokevirtual [:method "java/lang/Class" "getName" "()Ljava/lang/String;"])
+                    (load! :ref 0)
+                    (invoke! 'invokevirtual [:method "java/lang/Throwable" "getCause" "()Ljava/lang/Throwable;"])
+                    (jump! 'ifnull none)
+                    (emit! ['ldc [:string "/"]]) (invoke! 'invokevirtual [:method "java/lang/String" "concat" "(Ljava/lang/String;)Ljava/lang/String;"])
+                    (load! :ref 0)
+                    (invoke! 'invokevirtual [:method "java/lang/Throwable" "getCause" "()Ljava/lang/Throwable;"])
+                    (invoke! 'invokevirtual [:method "java/lang/Object" "getClass" "()Ljava/lang/Class;"])
+                    (invoke! 'invokevirtual [:method "java/lang/Class" "getName" "()Ljava/lang/String;"])
+                    (invoke! 'invokevirtual [:method "java/lang/String" "concat" "(Ljava/lang/String;)Ljava/lang/String;"])
+                    (place! none)
+                    (ret! STR)))))
+
+(defn- event!
+  "f leaves a value of the kind it returns on an empty stack: appended with a space; a throwable !NAME and a space."
+  [f]
+  (let [h (lbl) j (lbl)]
+    (try! [[nil h]] (fn [] (let [t (f)] (sb-under! t) (append! t) (append-char! \space) (emit! ['pop]))))
+    (jump! 'goto j)
+    (place! h) (record-throwable! \space)
+    (place! j)))
+
+(defn- new-obj! [c] (emit! ['new c]) (emit! ['dup]) (invoke! 'invokespecial [:method c "<init>" "()V"]))
+
+(defn- ctor
+  "<init>()V of owner: super's, then (body)."
+  ([owner super] (ctor owner super nil))
+  ([owner super body]
+   (build-method owner 0x0001 "<init>" "()V"
+                 (fn [] (load! :ref 0) (invoke! 'invokespecial [:method super "<init>" "()V"]) (when body (body)) (ret! nil)))))
+
+(defn- const-method [owner access name ^long v]
+  (build-method owner access name "()I" (fn [] (iconst! v) (ret! :I))))
+
+;; ---- the statements of the families of numbers: an expression
+
+(defn- expr-stmt! []
+  (let [t (pick [:I :J :F :D])]
+    (load! :ref 0)
+    (binding [*depth* (+ 2 (rnd 3))] (expr! t))
+    (append! t)))
+
+;; ---- exc: ranges and handlers around an accumulator in a local
+
+(def ^:private throwables
+  ["java/lang/RuntimeException" "java/lang/IllegalStateException" "java/lang/ArithmeticException" "java/lang/Error"
+   "java/lang/IllegalArgumentException"])
+
+(defn- own-exceptions!
+  "The statement's exception classes E (a RuntimeException) and F (an E): their names."
+  []
+  (or @(:own *ctx*)
+      (let [e (helper-class "E") f (helper-class "F")]
+        (add! :classes (class-form {:name e :super "java/lang/RuntimeException" :methods [(ctor e "java/lang/RuntimeException")]}))
+        (add! :classes (class-form {:name f :super e :methods [(ctor f e)]}))
+        (vreset! (:own *ctx*) [e f]))))
+
+(defn- throw-any! []
+  (case (weighted [[4 :new] [1 :null] [2 :own]])
+    :new (new-obj! (pick throwables))
+    :null (emit! ['aconst_null])
+    :own (new-obj! (pick (own-exceptions!))))
+  (end! 'athrow))
+
+(defn- catch-class []
+  (weighted [[3 nil] [2 "java/lang/Throwable"] [3 "java/lang/RuntimeException"] [2 "java/lang/ArithmeticException"]
+             [1 "java/lang/IndexOutOfBoundsException"] [1 "java/lang/ArrayIndexOutOfBoundsException"]
+             [1 "java/lang/NullPointerException"] [1 "java/lang/Exception"] [1 "java/lang/Error"]
+             [1 "java/lang/IllegalStateException"] [2 :own-e] [1 :own-f]]))
+(defn- catch-of [c] (case c :own-e (first (own-exceptions!)) :own-f (second (own-exceptions!)) c))
+
+(defn- acc-mod! [t acc]
+  (load! t acc) (expr! t) (emit! [(combine-op t)]) (store! t acc))
+
+(defn- acc-const! [t acc ^long k]
+  (load! t acc)
+  (if (= t :J) (emit! ['ldc2_w [:long k]]) (iconst! k))
+  (emit! [(if (= t :J) 'lxor 'ixor)])
+  (if (= t :J) (do (emit! ['ldc2_w [:long 31]]) (emit! ['lmul])) (do (iconst! 31) (emit! ['imul])))
+  (store! t acc))
+
+(declare exc-block!)
+
+(defn- handler-body!
+  "A handler's code, its exception on the stack: the accumulator changed, the exception named into it, or thrown again."
+  [t acc j]
+  (case (weighted [[4 :pop] [2 :name] [1 :rethrow]])
+    :pop (do (emit! ['pop]) (acc-const! t acc (rnd 1000)))
+    :name (let [e (fresh-slot (peek (stack)))]
+            (store! :ref e)
+            (load! t acc) (load! :ref e)
+            (invoke! 'invokestatic [:method (main) "why" "(Ljava/lang/Throwable;)Ljava/lang/String;"])
+            (invoke! 'invokevirtual [:method "java/lang/String" "hashCode" "()I"])
+            (conv! :I t) (emit! [(combine-op t)]) (store! t acc))
+    :rethrow (do (emit! ['dup]) (emit! ['pop]) (acc-const! t acc 7) (end! 'athrow)))
+  (when-not (dead?) (jump! 'goto j)))
+
+(defn- handlers! [t acc hs j]
+  (doseq [[_ h] hs] (place! h) (handler-body! t acc j)))
+
+(defn- some-handlers []
+  (vec (distinct (for [_ (range (inc (rnd 2)))] [(catch-of (catch-class)) (lbl)]))))
+
+(defn- try-node! [t acc ^long d]
+  (let [j (lbl)]
+    (case (doto (weighted [[5 :plain] [3 :half] [2 :self] [2 :fall] [2 :mid] [1 :cross] [1 :late]]) note!)
+      :plain (let [hs (some-handlers)]
+               (try! hs #(exc-block! t acc (dec d)))
+               (when-not (dead?) (jump! 'goto j))
+               (handlers! t acc hs j))
+      ;; the range starts with the accumulator on the stack: half an expression
+      :half (let [hs (some-handlers)]
+              (load! t acc)
+              (try! hs (fn [] (expr! t) (emit! [(combine-op t)]) (store! t acc)))
+              (jump! 'goto j)
+              (handlers! t acc hs j))
+      ;; a handler inside its own range: it throws again until its counter is spent
+      :self (let [h (lbl) c (counted! (inc (rnd 3)))]
+              (try! [[nil h]]
+                    (fn []
+                      (exc-block! t acc (dec d))
+                      (when-not (dead?) (jump! 'goto j))
+                      (place! h)
+                      (emit! ['pop]) (acc-const! t acc (rnd 100))
+                      (load! :I c) (jump! 'ifle j)
+                      (iinc! c -1)
+                      (throw-any!)))
+              (uncount! c))
+      ;; a handler reached by falling in: its exception made on the way
+      :fall (let [c (pick ["java/lang/RuntimeException" "java/lang/ArithmeticException" :own-e])
+                  c (catch-of c) h (lbl) k (lbl)]
+              (try! [[c h]] (fn [] (exc-block! t acc (dec d)) (when-not (dead?) (branch! k))))
+              (when-not (dead?) (jump! 'goto j))
+              (when (get @(:labels *m*) k) (place! k) (new-obj! c))
+              (place! h) (handler-body! t acc j))
+      ;; a range entered in its middle
+      :mid (let [hs (some-handlers) m (lbl)]
+             (branch! m)
+             (try! hs (fn [] (acc-mod! t acc) (place! m) (acc-mod! t acc)))
+             (jump! 'goto j)
+             (handlers! t acc hs j))
+      ;; two ranges that cross: [s1 e1) and [s2 e2), s1 < s2 < e1 < e2
+      :cross (let [s1 (lbl) s2 (lbl) e1 (lbl) e2 (lbl) h1 (lbl) h2 (lbl)
+                   c1 (catch-of (catch-class)) c2 (catch-of (catch-class))]
+               (entry! h1 [(cdesc (or c1 "java/lang/Throwable"))] (locals))
+               (pos! s1)
+               (frozen! (fn []
+                          (acc-mod! t acc)
+                          (entry! h2 [(cdesc (or c2 "java/lang/Throwable"))] (locals))
+                          (pos! s2)
+                          (frozen! (fn [] (acc-mod! t acc) (pos! e1) (acc-mod! t acc)))))
+               (pos! e2)
+               (vswap! (:handlers *m*) into [[s1 e1 h1 c1] [s2 e2 h2 c2]])
+               (jump! 'goto j)
+               (handlers! t acc [[c1 h1] [c2 h2]] j))
+      ;; a range's row before the rows of a range inside it
+      :late (let [hs (some-handlers) hs2 (some-handlers) j2 (lbl)]
+              (try! hs (fn []
+                         (try! hs2 #(exc-block! t acc 0))
+                         (when-not (dead?) (jump! 'goto j2))
+                         (handlers! t acc hs2 j2)
+                         (place! j2))
+                    true)
+              (jump! 'goto j)
+              (handlers! t acc hs j)))
+    (place-if! j)))
+
+(defn- call-thrower!
+  "A method of the statement that throws when its argument is negative, called and its result joined to the accumulator."
+  [t acc]
+  (let [nm (fresh-name "x")
+        f (build-method (main) 0x000a nm "(I)I"
+                        (fn [] (let [ok (lbl)]
+                                 (load! :I 0) (jump! 'ifge ok) (throw-any!)
+                                 (place! ok) (load! :I 0) (iconst! 3) (emit! ['imul]) (ret! :I))))]
+    (add! :methods f)
+    (load! t acc) (expr! :I) (invoke! 'invokestatic [:method (main) nm "(I)I"]) (conv! :I t) (emit! [(combine-op t)]) (store! t acc)))
+
+(defn exc-block! [t acc ^long d]
+  (dotimes [_ (inc (rnd 3))]
+    (when-not (dead?)
+      (case (weighted [[3 :mod] [(if (pos? d) 5 0) :try] [2 :throw] [1 :call]])
+        :mod (acc-mod! t acc)
+        :throw (let [skip (lbl)] (branch! skip) (throw-any!) (place! skip))
+        :call (call-thrower! t acc)
+        :try (try-node! t acc d)))))
+
+(defn- exc-stmt! []
+  (let [t (pick [:I :J]) acc (fresh-slot t)]
+    (const! t) (store! t acc)
+    ;; the accumulator kept from the expressions' writes (a local of several kinds by turns, in mix)
+    (vswap! (:reserved *m*) into (if (wide? t) [acc (inc (long acc))] [acc]))
+    (binding [*depth* 2] (exc-block! t acc 3))
+    (when-not (dead?) (load! :ref 0) (load! t acc) (append! t))))
+
+;; ---- invoke: a world of classes and interfaces of the statement's own, its calls each an event
+
+(defn- iface-form [name ifaces fields methods]
+  (class-form {:name name :access 0x0601 :ifaces ifaces :fields fields :methods methods}))
+
+(defn- world-class!
+  "The statement's class or interface k (its dependencies first), once: its name."
+  [k]
+  (let [w (:world *ctx*) nm (helper-class (name k))]
+    (when-not (contains? @w k)
+      (vswap! w assoc k nm)
+      (let [cn #(world-class! %)
+            form
+            (case k
+              :I0 (iface-form nm [] [(field-form 0x0019 "K" "I" '(ConstantValue [:int 13]))]
+                              [(const-method nm 0x0001 "m" 10) (const-method nm 0x0009 "s" 11) (const-method nm 0x0002 "p" 12)
+                               (build-method nm 0x0001 "q" "()I" (fn [] (load! :ref 0) (invoke! 'invokeinterface [:imethod nm "p" "()I"]) (ret! :I)))
+                               (build-method nm 0x0001 "r" "()I" (fn [] (load! :ref 0) (invoke! 'invokespecial [:imethod nm "p" "()I"]) (ret! :I)))
+                               (abstract-method 0x0401 "w" "()I")])
+              :I1 (iface-form nm [(cn :I0)] [] [(const-method nm 0x0001 "m" 20)])
+              :I2 (iface-form nm [(cn :I0)] [] [(const-method nm 0x0001 "n" 21)])
+              :I3 (iface-form nm [] [(field-form 0x0019 "K" "I" '(ConstantValue [:int 14]))] [])
+              :I4 (iface-form nm [(cn :I0)] [] [(const-method nm 0x0001 "m" 22)])
+              :A (let [i1 (cn :I1) i2 (cn :I2) n (helper-class "N")]
+                   (class-form {:name nm :ifaces [i1 i2]
+                                :fields [(field-form 0x0001 "x" "I") (field-form 0x0009 "sx" "I" '(ConstantValue [:int 2]))
+                                         (field-form 0x0009 "K" "I" '(ConstantValue [:int 15]))]
+                                :methods [(ctor nm "java/lang/Object" (fn [] (load! :ref 0) (iconst! 1) (emit! ['putfield [:field nm "x" "I"]])))
+                                          (const-method nm 0x0001 "v" 30) (const-method nm 0x0002 "pv" 31) (const-method nm 0x0009 "st" 32)
+                                          (build-method nm 0x0001 "callpv" "()I" (fn [] (load! :ref 0) (invoke! 'invokevirtual [:method nm "pv" "()I"]) (ret! :I)))
+                                          (build-method nm 0x0001 "im" "()I" (fn [] (load! :ref 0) (invoke! 'invokespecial [:imethod i1 "m" "()I"]) (ret! :I)))
+                                          (build-method nm 0x0001 "im2" "()I" (fn [] (load! :ref 0) (invoke! 'invokespecial [:imethod i2 "n" "()I"]) (ret! :I)))]
+                                :attrs [(list 'NestMembers n)]}))
+              :N (let [a (cn :A)]
+                   (class-form {:name nm :methods [(build-method nm 0x0009 "call" (str "(L" a ";)I")
+                                                                 (fn [] (load! :ref 0) (invoke! 'invokevirtual [:method a "pv" "()I"]) (ret! :I)))]
+                                :attrs [(list 'NestHost a)]}))
+              :B (let [a (cn :A)]
+                   (class-form {:name nm :super a
+                                :fields [(field-form 0x0001 "x" "I") (field-form 0x0009 "sx" "I" '(ConstantValue [:int 4]))]
+                                :methods [(ctor nm a (fn [] (load! :ref 0) (iconst! 3) (emit! ['putfield [:field nm "x" "I"]])))
+                                          (const-method nm 0x0001 "v" 40) (const-method nm 0x0002 "pv" 41)
+                                          (build-method nm 0x0001 "sup" "()I" (fn [] (load! :ref 0) (invoke! 'invokespecial [:method a "v" "()I"]) (ret! :I)))]}))
+              :C (let [a (cn :A) b (cn :B)]
+                   (class-form {:name nm :super b
+                                :methods [(ctor nm b) (const-method nm 0x0001 "v" 50)
+                                          (build-method nm 0x0001 "sup2" "()I" (fn [] (load! :ref 0) (invoke! 'invokespecial [:method a "v" "()I"]) (ret! :I)))]}))
+              :D (let [a (cn :A) i3 (cn :I3)] (class-form {:name nm :super a :ifaces [i3] :methods [(ctor nm a)]}))
+              :E (let [i1 (cn :I1) i4 (cn :I4)] (class-form {:name nm :ifaces [i1 i4] :methods [(ctor nm "java/lang/Object")]})))]
+        (add! :classes form)
+        ;; A's nest member N, which its NestMembers names, made with it
+        (when (= k :A) (world-class! :N))))
+    (get @w k)))
+
+(def ^:private invoke-events
+  "[NAME CLASSES-NEEDED F]: F writes the event's code (the world's names by key) and returns its kind."
+  [[:v-B (fn [w] (new-obj! (w :B)) (invoke! 'invokevirtual [:method (w :A) "v" "()I"]) :I)]
+   [:v-A (fn [w] (new-obj! (w :A)) (invoke! 'invokevirtual [:method (w :A) "v" "()I"]) :I)]
+   [:v-C (fn [w] (new-obj! (w :C)) (invoke! 'invokevirtual [:method (w :B) "v" "()I"]) :I)]
+   [:m-iface (fn [w] (new-obj! (w :A)) (invoke! 'invokeinterface [:imethod (w :I0) "m" "()I"]) :I)]
+   [:m-virtual (fn [w] (new-obj! (w :B)) (invoke! 'invokevirtual [:method (w :A) "m" "()I"]) :I)]
+   [:n-iface (fn [w] (new-obj! (w :A)) (invoke! 'invokeinterface [:imethod (w :I2) "n" "()I"]) :I)]
+   [:n-missing (fn [w] (new-obj! (w :A)) (invoke! 'invokeinterface [:imethod (w :I0) "n" "()I"]) :I)]
+   [:s-static (fn [w] (invoke! 'invokestatic [:imethod (w :I0) "s" "()I"]) :I)]
+   [:q-private (fn [w] (new-obj! (w :A)) (invoke! 'invokeinterface [:imethod (w :I0) "q" "()I"]) :I)]
+   [:r-special (fn [w] (new-obj! (w :B)) (invoke! 'invokeinterface [:imethod (w :I0) "r" "()I"]) :I)]
+   [:sup (fn [w] (new-obj! (w :B)) (invoke! 'invokevirtual [:method (w :B) "sup" "()I"]) :I)]
+   [:sup2 (fn [w] (new-obj! (w :C)) (invoke! 'invokevirtual [:method (w :C) "sup2" "()I"]) :I)]
+   [:im (fn [w] (new-obj! (w :A)) (invoke! 'invokevirtual [:method (w :A) "im" "()I"]) :I)]
+   [:im2 (fn [w] (new-obj! (w :B)) (invoke! 'invokevirtual [:method (w :A) "im2" "()I"]) :I)]
+   [:nest (fn [w] (new-obj! (w :B)) (invoke! 'invokestatic [:method (w :N) "call" (str "(L" (w :A) ";)I")]) :I)]
+   [:callpv (fn [w] (new-obj! (w :B)) (invoke! 'invokevirtual [:method (w :A) "callpv" "()I"]) :I)]
+   [:x-A (fn [w] (new-obj! (w :B)) (emit! ['getfield [:field (w :A) "x" "I"]]) :I)]
+   [:x-B (fn [w] (new-obj! (w :B)) (emit! ['getfield [:field (w :B) "x" "I"]]) :I)]
+   [:x-C (fn [w] (new-obj! (w :C)) (emit! ['getfield [:field (w :C) "x" "I"]]) :I)]
+   [:sx-B (fn [w] (emit! ['getstatic [:field (w :B) "sx" "I"]]) :I)]
+   [:sx-C (fn [w] (emit! ['getstatic [:field (w :C) "sx" "I"]]) :I)]
+   [:sx-D (fn [w] (emit! ['getstatic [:field (w :D) "sx" "I"]]) :I)]
+   [:K-D (fn [w] (emit! ['getstatic [:field (w :D) "K" "I"]]) :I)]
+   [:K-B (fn [w] (emit! ['getstatic [:field (w :B) "K" "I"]]) :I)]
+   [:K-I1 (fn [w] (emit! ['getstatic [:field (w :I1) "K" "I"]]) :I)]
+   [:put-sx (fn [w] (iconst! 77) (emit! ['putstatic [:field (w :C) "sx" "I"]]) (emit! ['getstatic [:field (w :B) "sx" "I"]]) :I)]
+   [:w-abstract (fn [w] (new-obj! (w :A)) (invoke! 'invokeinterface [:imethod (w :I0) "w" "()I"]) :I)]
+   [:static-virtual (fn [w] (new-obj! (w :A)) (invoke! 'invokevirtual [:method (w :A) "st" "()I"]) :I)]
+   [:virtual-static (fn [w] (invoke! 'invokestatic [:method (w :A) "v" "()I"]) :I)]
+   [:no-method (fn [w] (new-obj! (w :A)) (invoke! 'invokevirtual [:method (w :A) "zz" "()I"]) :I)]
+   [:private-other (fn [w] (new-obj! (w :A)) (invoke! 'invokevirtual [:method (w :A) "pv" "()I"]) :I)]
+   [:null-recv (fn [w] (emit! ['aconst_null]) (invoke! 'invokevirtual [:method (w :A) "v" "()I"]) :I)]
+   [:no-field (fn [w] (emit! ['getstatic [:field (w :A) "nope" "I"]]) :I)]
+   [:static-field-as-instance (fn [w] (new-obj! (w :A)) (emit! ['getfield [:field (w :A) "sx" "I"]]) :I)]
+   [:iface-as-class (fn [w] (new-obj! (w :A)) (invoke! 'invokevirtual [:method (w :I1) "m" "()I"]) :I)]
+   [:class-as-iface (fn [w] (new-obj! (w :A)) (invoke! 'invokeinterface [:imethod (w :A) "v" "()I"]) :I)]
+   [:conflict-iface (fn [w] (new-obj! (w :E)) (invoke! 'invokeinterface [:imethod (w :I0) "m" "()I"]) :I)]
+   [:conflict-virtual (fn [w] (new-obj! (w :E)) (invoke! 'invokevirtual [:method (w :E) "m" "()I"]) :I)]])
+
+(def ^:private event-needs
+  {:v-B [:B] :v-A [:A] :v-C [:C] :m-iface [:A] :m-virtual [:B] :n-iface [:A] :n-missing [:A] :s-static [:I0] :q-private [:A]
+   :r-special [:B] :sup [:B] :sup2 [:C] :im [:A] :im2 [:B] :nest [:N :B] :callpv [:B] :x-A [:B] :x-B [:B] :x-C [:C]
+   :sx-B [:B] :sx-C [:C] :sx-D [:D] :K-D [:D] :K-B [:B] :K-I1 [:I1] :put-sx [:C] :w-abstract [:A] :static-virtual [:A]
+   :virtual-static [:A] :no-method [:A] :private-other [:A] :null-recv [:A] :no-field [:A] :static-field-as-instance [:A]
+   :iface-as-class [:A] :class-as-iface [:A] :conflict-iface [:E] :conflict-virtual [:E]})
+
+(defn- invoke-stmt! []
+  (dotimes [_ (+ 3 (rnd 6))]
+    (let [[k f] (pick invoke-events)]
+      (doseq [c (event-needs k)] (world-class! c))
+      (let [w (fn [c] (or (get @(:world *ctx*) c) (world-class! c)))]
+        (note! k)
+        (event! #(f w)))))
+  (load! :ref 0))
+
+;; ---- init: class initialization by each of its causes, and failing in one; the main class's log the record
+
+(defn- log! [s]
+  (emit! ['getstatic [:field (main) "log" STR]]) (emit! ['ldc [:string s]])
+  (invoke! 'invokevirtual [:method "java/lang/String" "concat" "(Ljava/lang/String;)Ljava/lang/String;"])
+  (emit! ['putstatic [:field (main) "log" STR]]))
+
+(defn- clinit [owner body] (build-method owner 0x0008 "<clinit>" "()V" (fn [] (body) (when-not (dead?) (ret! nil)))))
+
+(defn- init-class!
+  "The statement's class or interface k of the init family (its dependencies first), once: its name."
+  [k]
+  (let [w (:world *ctx*) nm (helper-class (name k))]
+    (when-not (contains? @w k)
+      (vswap! w assoc k nm)
+      (let [cn #(init-class! %)
+            form
+            (case k
+              :K0 (let [k1 (when (pct? 30) (cn :K1))]
+                    (class-form {:name nm :fields [(field-form 0x0009 "f" "I") (field-form 0x0019 "c" "I" '(ConstantValue [:int 7]))]
+                                 :methods [(ctor nm "java/lang/Object") (build-method nm 0x0009 "sm" "()V" #(ret! nil))
+                                           (clinit nm (fn [] (log! "a") (when k1 (emit! ['getstatic [:field k1 "g" "I"]]) (emit! ['pop])) (log! "A")))]}))
+              :K1 (let [k0 (helper-class "K0")]
+                    (cn :K0)
+                    (class-form {:name nm :super k0 :fields [(field-form 0x0009 "g" "I")]
+                                 :methods [(ctor nm k0) (clinit nm #(log! "b"))]}))
+              :J0 (iface-form nm [] [(field-form 0x0019 "JF" "Ljava/lang/Object;")]
+                              [(const-method nm 0x0001 "d" 5)
+                               (clinit nm (fn [] (log! "j") (new-obj! "java/lang/Object") (emit! ['putstatic [:field nm "JF" "Ljava/lang/Object;"]])))])
+              :K2 (let [j0 (cn :J0)]
+                    (class-form {:name nm :ifaces [j0] :fields [(field-form 0x0009 "h" "I")]
+                                 :methods [(ctor nm "java/lang/Object") (clinit nm #(log! "c"))]}))
+              :J1 (iface-form nm [] [(field-form 0x0019 "F" "I")]
+                              [(build-method nm 0x0009 "s" "()V" #(ret! nil))
+                               (clinit nm (fn [] (log! "k") (iconst! 9) (emit! ['putstatic [:field nm "F" "I"]])))])
+              :K3 (let [j1 (cn :J1)]
+                    (class-form {:name nm :ifaces [j1] :fields [(field-form 0x0009 "e" "I")]
+                                 :methods [(ctor nm "java/lang/Object") (clinit nm #(log! "d"))]}))
+              :KF (let [how (pick [:rte :error :div :null :own])]
+                    (class-form {:name nm :fields [(field-form 0x0009 "f" "I")]
+                                 :methods [(ctor nm "java/lang/Object") (build-method nm 0x0009 "sm" "()V" #(ret! nil))
+                                           (clinit nm (fn []
+                                                        (log! "f")
+                                                        (case how
+                                                          :rte (do (new-obj! "java/lang/RuntimeException") (end! 'athrow))
+                                                          :error (do (new-obj! "java/lang/Error") (end! 'athrow))
+                                                          :div (do (iconst! 1) (iconst! 0) (emit! ['idiv]) (emit! ['putstatic [:field nm "f" "I"]]))
+                                                          :null (do (emit! ['aconst_null]) (end! 'athrow))
+                                                          :own (do (new-obj! (first (own-exceptions!))) (end! 'athrow)))))]}))
+              :KG (let [kf (cn :KF)]
+                    (class-form {:name nm :super kf :fields [(field-form 0x0009 "g" "I")]
+                                 :methods [(ctor nm kf) (clinit nm #(log! "g"))]})))]
+        (add! :classes form)))
+    (get @w k)))
+
+(def ^:private init-events
+  "[NEEDS F]: F (the world's names by key) writes an action leaving nothing on the stack."
+  [[[:K0] (fn [w] (new-obj! (w :K0)) (emit! ['pop]))]
+   [[:K1] (fn [w] (new-obj! (w :K1)) (emit! ['pop]))]
+   [[:K2] (fn [w] (new-obj! (w :K2)) (emit! ['pop]))]
+   [[:K3] (fn [w] (new-obj! (w :K3)) (emit! ['pop]))]
+   [[:KF] (fn [w] (new-obj! (w :KF)) (emit! ['pop]))]
+   [[:KG] (fn [w] (new-obj! (w :KG)) (emit! ['pop]))]
+   [[:K0] (fn [w] (emit! ['getstatic [:field (w :K0) "f" "I"]]) (emit! ['pop]))]
+   [[:K0] (fn [w] (emit! ['getstatic [:field (w :K0) "c" "I"]]) (emit! ['pop]))]
+   [[:K0] (fn [w] (iconst! 3) (emit! ['putstatic [:field (w :K0) "f" "I"]]))]
+   [[:K0] (fn [w] (invoke! 'invokestatic [:method (w :K0) "sm" "()V"]))]
+   [[:K1] (fn [w] (emit! ['getstatic [:field (w :K1) "f" "I"]]) (emit! ['pop]))]
+   [[:K1] (fn [w] (emit! ['getstatic [:field (w :K1) "g" "I"]]) (emit! ['pop]))]
+   [[:K1] (fn [w] (invoke! 'invokestatic [:method (w :K1) "sm" "()V"]))]
+   [[:K2] (fn [w] (emit! ['getstatic [:field (w :K2) "h" "I"]]) (emit! ['pop]))]
+   [[:K2] (fn [w] (new-obj! (w :K2)) (invoke! 'invokeinterface [:imethod (w :J0) "d" "()I"]) (emit! ['pop]))]
+   [[:K3] (fn [w] (emit! ['getstatic [:field (w :K3) "e" "I"]]) (emit! ['pop]))]
+   [[:J0] (fn [w] (emit! ['getstatic [:field (w :J0) "JF" "Ljava/lang/Object;"]]) (emit! ['pop]))]
+   [[:J1] (fn [w] (emit! ['getstatic [:field (w :J1) "F" "I"]]) (emit! ['pop]))]
+   [[:J1] (fn [w] (invoke! 'invokestatic [:imethod (w :J1) "s" "()V"]))]
+   [[:KF] (fn [w] (emit! ['getstatic [:field (w :KF) "f" "I"]]) (emit! ['pop]))]
+   [[:KF] (fn [w] (invoke! 'invokestatic [:method (w :KF) "sm" "()V"]))]
+   [[:KG] (fn [w] (emit! ['getstatic [:field (w :KG) "g" "I"]]) (emit! ['pop]))]
+   [[:KG] (fn [w] (emit! ['getstatic [:field (w :KG) "f" "I"]]) (emit! ['pop]))]
+   [[:K0] (fn [w] (iconst! 2) (emit! ['anewarray (w :K0)]) (emit! ['pop]))]
+   [[:K1] (fn [w] (emit! ['ldc [:class (w :K1)]]) (emit! ['pop]))]
+   [[:K0] (fn [w] (emit! ['aconst_null]) (emit! ['instanceof (w :K0)]) (emit! ['pop]))]
+   [[:K0] (fn [w] (emit! ['aconst_null]) (emit! ['checkcast (w :K0)]) (emit! ['pop]))]
+   [[:K1] (fn [w] (emit! ['ldc [:string (.replace ^String (w :K1) "/" ".")]])
+            (invoke! 'invokestatic [:method "java/lang/Class" "forName" "(Ljava/lang/String;)Ljava/lang/Class;"]) (emit! ['pop]))]
+   [[:KG] (fn [w] (emit! ['ldc [:string (.replace ^String (w :KG) "/" ".")]])
+            (invoke! 'invokestatic [:method "java/lang/Class" "forName" "(Ljava/lang/String;)Ljava/lang/Class;"]) (emit! ['pop]))]])
+
+(def ^:private const-names
+  [:str-same :str-other-class :str-new :str-hash :str-length :str-char :class-name :class-same :mtype :mh-static :mh-static-j
+   :mh-virtual :mh-interface :mh-getstatic :mh-new :mh-type :mh-wrong-type :condy-primitive :condy-null :condy-static-final
+   :condy-invoke :condy-own :condy-throws])
+(def ^:private array-names
+  [:multi-2 :multi-partial :multi-3 :multi-strings :jagged :store-wrong :clone :instanceof :null-length :narrow :newarray-size])
+(def ^:private init-names
+  [:new-K0 :new-K1 :new-K2 :new-K3 :new-KF :new-KG :get-K0.f :get-K0.c :put-K0.f :call-K0.sm :get-K1.f :get-K1.g :call-K1.sm
+   :get-K2.h :default-J0.d :get-K3.e :get-J0.JF :get-J1.F :call-J1.s :get-KF.f :call-KF.sm :get-KG.g :get-KG.f :anewarray-K0
+   :ldc-K1 :instanceof-K0 :checkcast-K0 :forName-K1 :forName-KG])
+
+(defn- pick-named
+  "[NAME X] of xs by one choice, its name of names."
+  [names xs]
+  (let [i (rnd (count xs))] [(nth names i) (nth xs i)]))
+
+(defn- init-stmt! []
+  (emit! ['ldc [:string ""]]) (emit! ['putstatic [:field (main) "log" STR]])
+  (dotimes [_ (+ 3 (rnd 5))]
+    (let [[k [needs f]] (pick-named init-names init-events)]
+      (note! k)
+      (doseq [k needs] (init-class! k))
+      (let [w (fn [k] (or (get @(:world *ctx*) k) (init-class! k)))]
+        (event! (fn [] (f w) (emit! ['getstatic [:field (main) "log" STR]]) STR)))))
+  (load! :ref 0))
+
+;; ---- mon: monitors on a path only, in methods of the statement's own
+
+(defn- holds! [o]
+  (load! :ref o) (invoke! 'invokestatic [:method "java/lang/Thread" "holdsLock" "(Ljava/lang/Object;)Z"]))
+
+(defn- mon-method!
+  "static int NAME(Object o, int k) of the main class, its monitors on o entered and exited on paths that need not pair: NAME."
+  []
+  (let [nm (fresh-name "mon")
+        v (weighted [[4 :path] [2 :twice] [1 :exit-only] [2 :throw-held] [2 :sync] [1 :null-enter] [2 :handler-exit]])
+        _ (note! v)
+        conds '[ifle ifgt ifeq ifne iflt ifge]
+        r (fn [] (holds! 0) (iconst! 2) (emit! ['imul]) (load! :I 1) (emit! ['iadd]))]
+    (add! :methods
+          (build-method (main) (if (= v :sync) 0x002a 0x000a) nm "(Ljava/lang/Object;I)I"
+                        (fn []
+                          (case v
+                            :path (let [a (lbl) b (lbl)]
+                                    (load! :I 1) (jump! (pick conds) a) (load! :ref 0) (emit! ['monitorenter])
+                                    (place! a) (r) (store! :I 2)
+                                    (load! :I 1) (jump! (pick conds) b) (load! :ref 0) (emit! ['monitorexit])
+                                    (place! b) (load! :I 2) (ret! :I))
+                            :twice (let [a (lbl)]
+                                     (load! :ref 0) (emit! ['monitorenter]) (load! :ref 0) (emit! ['monitorenter])
+                                     (r) (store! :I 2) (load! :ref 0) (emit! ['monitorexit])
+                                     (load! :I 1) (jump! (pick conds) a) (load! :ref 0) (emit! ['monitorexit])
+                                     (place! a) (load! :I 2) (ret! :I))
+                            :exit-only (do (load! :ref 0) (emit! ['monitorexit]) (r) (ret! :I))
+                            :null-enter (do (emit! ['aconst_null]) (emit! ['monitorenter]) (r) (ret! :I))
+                            :sync (let [a (lbl)]
+                                    (emit! ['ldc [:class (main)]]) (load! :I 1) (jump! (pick conds) a)
+                                    (emit! ['dup]) (emit! ['monitorexit])
+                                    (place! a) (emit! ['pop]) (r) (ret! :I))
+                            :throw-held (let [ok (lbl)]
+                                          (load! :ref 0) (emit! ['monitorenter])
+                                          (load! :I 1) (jump! (pick conds) ok) (throw-any!)
+                                          (place! ok) (r) (store! :I 2) (load! :ref 0) (emit! ['monitorexit]) (load! :I 2) (ret! :I))
+                            :handler-exit (let [h (lbl) j (lbl) ok (lbl)]
+                                            (load! :ref 0) (emit! ['monitorenter])
+                                            (try! [[nil h]] (fn [] (load! :I 1) (jump! (pick conds) ok) (throw-any!) (place! ok) (r) (store! :I 2)))
+                                            (jump! 'goto j)
+                                            (place! h) (emit! ['pop]) (when (pct? 70) (load! :ref 0) (emit! ['monitorexit])) (iconst! -1) (ret! :I)
+                                            (place! j) (load! :ref 0) (emit! ['monitorexit]) (load! :I 2) (ret! :I))))))
+    nm))
+
+(defn- mon-stmt! []
+  (let [o (fresh-slot "Ljava/lang/Object;")]
+    (new-obj! "java/lang/Object") (store! :ref o)
+    (dotimes [_ (+ 2 (rnd 4))]
+      (let [nm (mon-method!) k (pick [-1 0 1 2])]
+        (event! (fn [] (load! :ref o) (iconst! k) (invoke! 'invokestatic [:method (main) nm "(Ljava/lang/Object;I)I"]) :I))
+        (event! (fn [] (holds! o) :I)))))
+  (load! :ref 0))
+
+;; ---- const: ldc of every kind
+
+(def ^:private strings
+  ["" "a" "s" "hello" "x y" (str (char 0)) (str "é" (char 0x4e2d)) (str (char 0xd83d) (char 0xde00)) (str "s" (char 0xd800))
+   (str (char 0xdc00) "t") (str (char 0xffff))])
+
+(defn- bool! [op]
+  (let [t (lbl) j (lbl)]
+    (jump! op t) (iconst! 0) (jump! 'goto j) (place! t) (iconst! 1) (place! j)))
+
+(defn- string-class!
+  "The statement's class S whose static get() gives string s by its own ldc: its name."
+  [s]
+  (let [nm (helper-class "S")]
+    (when-not (contains? @(:world *ctx*) :S)
+      (vswap! (:world *ctx*) assoc :S nm)
+      (add! :classes (class-form {:name nm :methods [(build-method nm 0x0009 "get" "()Ljava/lang/String;" (fn [] (emit! ['ldc [:string s]]) (ret! STR)))]})))
+    nm))
+
+(def ^:private lookup-desc "Ljava/lang/invoke/MethodHandles$Lookup;")
+(defn- cb
+  "ConstantBootstraps' method nm, its parameters after (Lookup, String, Class) more, its result ret."
+  [nm more ret]
+  [:mh 6 [:method "java/lang/invoke/ConstantBootstraps" nm (str "(" lookup-desc "Ljava/lang/String;Ljava/lang/Class;" more ")" ret)]])
+
+(defn- own-bsm!
+  "A bootstrap method of the main class: it counts its calls (a static field of its own) and gives the count, or throws."
+  [throws?]
+  (let [nm (fresh-name "bsm") c (str "n" nm)]
+    (add! :fields (field-form 0x000a c "I"))
+    (add! :methods (build-method (main) 0x000a nm (str "(" lookup-desc "Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;")
+                                 (fn []
+                                   (emit! ['getstatic [:field (main) c "I"]]) (iconst! 1) (emit! ['iadd])
+                                   (emit! ['dup]) (emit! ['putstatic [:field (main) c "I"]])
+                                   (if throws?
+                                     (do (emit! ['pop]) (new-obj! "java/lang/IllegalStateException") (end! 'athrow))
+                                     (do (invoke! 'invokestatic [:method "java/lang/Integer" "valueOf" "(I)Ljava/lang/Integer;"]) (ret! "Ljava/lang/Object;"))))))
+    [nm c]))
+
+(def ^:private const-events
+  [(fn [] (let [s (pick strings)] (emit! ['ldc [:string s]]) (emit! ['ldc [:string s]]) (bool! 'if_acmpeq) :I))
+   (fn [] (let [s (pick strings) c (string-class! s)]
+            (emit! ['ldc [:string s]]) (invoke! 'invokestatic [:method c "get" "()Ljava/lang/String;"]) (bool! 'if_acmpeq) :I))
+   (fn [] (let [s (pick strings)]
+            (emit! ['new "java/lang/String"]) (emit! ['dup]) (emit! ['ldc [:string s]])
+            (invoke! 'invokespecial [:method "java/lang/String" "<init>" "(Ljava/lang/String;)V"])
+            (when (pct? 50) (invoke! 'invokevirtual [:method "java/lang/String" "intern" "()Ljava/lang/String;"]))
+            (emit! ['ldc [:string s]]) (bool! 'if_acmpeq) :I))
+   (fn [] (emit! ['ldc [:string (pick strings)]]) (invoke! 'invokevirtual [:method "java/lang/String" "hashCode" "()I"]) :I)
+   (fn [] (emit! ['ldc [:string (pick strings)]]) (invoke! 'invokevirtual [:method "java/lang/String" "length" "()I"]) :I)
+   (fn [] (let [s (pick strings)] (emit! ['ldc [:string s]]) (iconst! (max 0 (dec (count s))))
+            (invoke! 'invokevirtual [:method "java/lang/String" "charAt" "(I)C"]) :I))
+   (fn [] (emit! ['ldc [:class (pick ["java/lang/String" "[I" "[[Ljava/lang/Object;" "java/lang/Runnable" (main) (helper-class "Nope")])]])
+          (invoke! 'invokevirtual [:method "java/lang/Class" "getName" "()Ljava/lang/String;"]) STR)
+   (fn [] (let [c (pick ["java/lang/Integer" "[J" (main)])] (emit! ['ldc [:class c]]) (emit! ['ldc_w [:class c]]) (bool! 'if_acmpeq) :I))
+   (fn [] (emit! ['ldc [:mtype (pick ["()V" "(IJ)D" "([Ljava/lang/String;)Ljava/lang/Object;" "(ZBCSFD)I" "(Ljava/lang/Nope;)V"])]])
+          (invoke! 'invokevirtual [:method "java/lang/Object" "toString" "()Ljava/lang/String;"]) STR)
+   (fn [] (emit! ['ldc [:mh 6 [:method "java/lang/Integer" "bitCount" "(I)I"]]]) (expr! :I)
+          (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "invokeExact" "(I)I"]) :I)
+   (fn [] (emit! ['ldc [:mh 6 [:method "java/lang/Long" "reverse" "(J)J"]]]) (expr! :J)
+          (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "invokeExact" "(J)J"]) :J)
+   (fn [] (emit! ['ldc [:mh 5 [:method "java/lang/String" "length" "()I"]]]) (emit! ['ldc [:string (pick strings)]])
+          (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "invokeExact" "(Ljava/lang/String;)I"]) :I)
+   (fn [] (emit! ['ldc [:mh 9 [:imethod "java/lang/CharSequence" "length" "()I"]]]) (emit! ['ldc [:string "four"]])
+          (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "invokeExact" "(Ljava/lang/CharSequence;)I"]) :I)
+   (fn [] (emit! ['ldc [:mh 2 [:field "java/lang/Integer" "MIN_VALUE" "I"]]])
+          (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "invokeExact" "()I"]) :I)
+   (fn [] (emit! ['ldc [:mh 8 [:method "java/lang/StringBuilder" "<init>" "(Ljava/lang/String;)V"]]]) (emit! ['ldc [:string "xyz"]])
+          (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "invokeExact" "(Ljava/lang/String;)Ljava/lang/StringBuilder;"])
+          (invoke! 'invokevirtual [:method SB "length" "()I"]) :I)
+   (fn [] (emit! ['ldc [:mh (pick [6 6 5]) [:method "java/lang/Integer" "bitCount" "(I)I"]]])
+          (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "type" "()Ljava/lang/invoke/MethodType;"])
+          (invoke! 'invokevirtual [:method "java/lang/Object" "toString" "()Ljava/lang/String;"]) STR)
+   (fn [] (emit! ['ldc [:mh 6 [:method "java/lang/Integer" "bitCount" "(I)I"]]]) (expr! :I)
+          (invoke! 'invokevirtual [:method "java/lang/invoke/MethodHandle" "invokeExact" "(I)J"]) :J)
+   (fn [] (emit! ['ldc [:dynamic (bsm! [(cb "primitiveClass" "" "Ljava/lang/Class;") []]) (pick ["I" "J" "Z" "V" "D"]) "Ljava/lang/Class;"]])
+          (invoke! 'invokevirtual [:method "java/lang/Class" "getName" "()Ljava/lang/String;"]) STR)
+   (fn [] (emit! ['ldc [:dynamic (bsm! [(cb "nullConstant" "" "Ljava/lang/Object;") []]) "_" STR]]) (bool! 'ifnull) :I)
+   (fn [] (let [[n d] (pick [["MAX_VALUE" "I"] ["MIN_VALUE" "J"] ["MAX_VALUE" "D"]])]
+            (emit! [(if (wide? (desc->t d)) 'ldc2_w 'ldc) [:dynamic (bsm! [(cb "getStaticFinal" "" "Ljava/lang/Object;") []]) n d]])
+            (desc->t d)))
+   (fn [] (emit! ['ldc [:dynamic (bsm! [(cb "invoke" "Ljava/lang/invoke/MethodHandle;[Ljava/lang/Object;" "Ljava/lang/Object;")
+                                        [[:mh 6 [:method "java/lang/Math" "max" "(II)I"]] [:int (pick [3 -7 100])] [:int 9]]])
+                         "_" "I"]])
+          :I)
+   (fn [] (let [[nm c] (own-bsm! false) b (bsm! [[:mh 6 [:method (main) nm (str "(" lookup-desc "Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;")]] []])
+                e [:dynamic b "_" "Ljava/lang/Object;"]]
+            (emit! ['ldc e]) (emit! ['ldc e]) (bool! 'if_acmpeq)
+            (emit! ['getstatic [:field (main) c "I"]]) (iconst! 10) (emit! ['imul]) (emit! ['iadd]) :I))
+   (fn [] (let [[nm _] (own-bsm! true) b (bsm! [[:mh 6 [:method (main) nm (str "(" lookup-desc "Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;")]] []])]
+            (emit! ['ldc [:dynamic b "_" "Ljava/lang/Object;"]]) (emit! ['pop]) (iconst! 1) :I))])
+
+(defn- const-stmt! []
+  (dotimes [_ (+ 3 (rnd 5))]
+    (let [[k f] (pick-named const-names const-events)]
+      (note! k)
+      (binding [*depth* 1] (event! f))))
+  (load! :ref 0))
+
+;; ---- array: arrays of arrays
+
+(def ^:private array-events
+  [(fn [] (let [a (inc (rnd 3)) b (rnd 3) m (fresh-slot "[[I")]
+            (iconst! a) (iconst! b) (emit! ['multianewarray "[[I" 2]) (store! :ref m)
+            (load! :ref m) (iconst! (rnd (inc a))) (emit! ['aaload]) (emit! ['arraylength]) :I))
+   (fn [] (iconst! (inc (rnd 2))) (iconst! (inc (rnd 2))) (emit! ['multianewarray "[[[J" 2])
+          (iconst! 0) (emit! ['aaload]) (iconst! 0) (emit! ['aaload]) (emit! ['arraylength]) :I)
+   (fn [] (iconst! (pick [0 1 2])) (iconst! (pick [-1 0 2])) (iconst! (pick [-1 1]))
+          (emit! ['multianewarray "[[[I" 3]) (emit! ['arraylength]) :I)
+   (fn [] (iconst! (pick [0 -1 3])) (iconst! (pick [-2 0 1])) (emit! ['multianewarray "[[Ljava/lang/String;" 2]) (emit! ['arraylength]) :I)
+   (fn [] (let [m (fresh-slot "[[I")]
+            (iconst! 3) (emit! ['anewarray "[I"]) (store! :ref m)
+            (load! :ref m) (iconst! 1) (iconst! 2) (emit! ['newarray 10]) (emit! ['aastore])
+            (load! :ref m) (iconst! (rnd 3)) (emit! ['aaload]) (emit! ['arraylength]) :I))
+   (fn [] (iconst! 2) (emit! ['anewarray "java/lang/String"]) (emit! ['dup]) (iconst! (rnd 3))
+          (iconst! 5) (invoke! 'invokestatic [:method "java/lang/Integer" "valueOf" "(I)Ljava/lang/Integer;"]) (emit! ['aastore])
+          (emit! ['arraylength]) :I)
+   (fn [] (let [a (fresh-slot "[I") b (fresh-slot "[I")]
+            (iconst! 3) (emit! ['newarray 10]) (store! :ref a)
+            (load! :ref a) (invoke! 'invokevirtual [:method "[I" "clone" "()Ljava/lang/Object;"]) (emit! ['checkcast "[I"]) (store! :ref b)
+            (load! :ref a) (iconst! 0) (iconst! 9) (emit! ['iastore])
+            (load! :ref b) (iconst! 0) (emit! ['iaload]) (load! :ref a) (iconst! 0) (emit! ['iaload]) (emit! ['iadd]) :I))
+   (fn [] (case (rnd 4)
+            0 (do (iconst! 1) (iconst! 1) (emit! ['multianewarray "[[I" 2]))
+            1 (do (iconst! 1) (emit! ['newarray 10]))
+            2 (do (iconst! 1) (emit! ['anewarray "java/lang/String"]))
+            3 (emit! ['aconst_null]))
+          (emit! [(pick '[instanceof checkcast])
+                  (pick ["[Ljava/lang/Object;" "java/lang/Cloneable" "java/io/Serializable" "[[I" "[I" "java/lang/Object" "[Ljava/lang/String;"])])
+          (if (= :I (peek (stack))) :I (do (emit! ['pop]) (iconst! 1) :I)))
+   (fn [] (emit! ['aconst_null]) (emit! ['checkcast "[I"]) (emit! ['arraylength]) :I)
+   (fn [] (let [[code st ld v] (pick [[4 'bastore 'baload 2] [4 'bastore 'baload 3] [8 'bastore 'baload 511] [5 'castore 'caload -1] [9 'sastore 'saload 98304]])]
+            (iconst! 2) (emit! ['newarray code]) (emit! ['dup]) (iconst! 1) (iconst! v) (emit! [st]) (iconst! 1) (emit! [ld]) :I))
+   (fn [] (iconst! (pick [-1 0 3])) (emit! ['newarray (pick [4 5 6 7 8 9 10 11])]) (emit! ['arraylength]) :I)])
+
+(defn- array-stmt! []
+  (dotimes [_ (+ 3 (rnd 5))]
+    (let [[k f] (pick-named array-names array-events)]
+      (note! k)
+      (binding [*depth* 1] (event! f))))
+  (load! :ref 0))
+
+;; ---- the families, the statements, the program
+
+(def families
+  "Each family: its statements (weights), its expressions' kinds (weights), its features, how many statements a program has."
+  {"stack" {:stmts [[1 :expr]] :n [10 5] :nodes {:shuffle 6 :cond 4 :loop 2 :bin 3 :conv 2 :assign 1 :call 1 :cmp 1}}
+   "flow" {:stmts [[1 :expr]] :n [10 5] :features #{:turns}
+           :nodes {:irreducible 4 :web 3 :assign 4 :cond 3 :loop 2 :bin 2 :iinc 2 :conv 1}}
+   "exc" {:stmts [[1 :exc]] :n [6 4] :nodes {:bin 3 :conv 1 :cond 1 :array 2 :assign 1 :call 1}}
+   "switch" {:stmts [[1 :expr]] :n [10 5] :nodes {:switch 7 :cond 1 :bin 2 :loop 1 :conv 1 :iinc 1 :assign 1}}
+   "invoke" {:stmts [[1 :invoke]] :n [3 3] :nodes {:bin 1}}
+   "init" {:stmts [[1 :init]] :n [3 3] :nodes {:bin 1}}
+   "mon" {:stmts [[1 :mon]] :n [3 3] :nodes {:bin 1}}
+   "num" {:stmts [[1 :expr]] :n [10 5] :features #{:enc :high}
+          :nodes {:bin 6 :conv 6 :cmp 2 :un 1 :iinc 2 :assign 2 :field 1 :call 1 :cond 1}}
+   "const" {:stmts [[1 :expr] [3 :const]] :n [4 4] :features #{:enc} :nodes {:bin 2 :conv 2 :cmp 1}}
+   "array" {:stmts [[2 :expr] [3 :arrays]] :n [5 4] :nodes {:array 6 :bin 2 :conv 1 :cond 1 :assign 1}}
+   "mix" {:stmts [[4 :expr] [2 :exc] [1 :invoke] [1 :init] [1 :mon] [1 :const] [1 :arrays]] :n [6 6] :features #{:turns :enc}
+          :nodes {:bin 4 :un 1 :conv 3 :cmp 1 :cond 3 :assign 2 :iinc 1 :loop 2 :call 1 :array 2 :field 1 :switch 2 :shuffle 2
+                  :irreducible 1 :web 1}}})
+
+(def ^:private stmt-fns
+  {:expr expr-stmt! :exc exc-stmt! :invoke invoke-stmt! :init init-stmt! :mon mon-stmt! :const const-stmt! :arrays array-stmt!})
+
+(defn- statement! [^long s]
+  (binding [*seed* s *kids* (volatile! 0) *rng* (volatile! s)]
+    (vreset! (:locals *m*) {0 (cdesc SB)})
+    (let [h (lbl) nxt (lbl)]
+      (try! [["java/lang/Throwable" h]]
+            (fn [] ((stmt-fns (weighted (:stmts *fam*)))) (when-not (dead?) (append-char! \|) (emit! ['pop]))))
+      (when-not (dead?) (jump! 'goto nxt))
+      (place! h) (record-throwable! \|)
+      (place! nxt))))
+
+(defn- supers-first
+  "Class forms each after its superclass and interfaces among them (a loader that defines them in order finds each one's)."
+  [forms]
+  (let [by (into {} (map (fn [f] [(:this (second f)) f])) forms)]
+    (loop [out [] done #{} todo (map #(:this (second %)) forms)]
+      (if-let [c (first todo)]
+        (let [deps (remove done (filter by (cons (:super (second (by c))) (:interfaces (second (by c))))))]
+          (cond (done c) (recur out done (rest todo))
+                (seq deps) (recur out done (concat deps todo))
+                :else (recur (conj out (by c)) (conj done c) (rest todo))))
+        out))))
+
+(defn- seed-of ^long [family ^long seed] (mix (bit-xor (salt family) (unchecked-multiply seed gamma))))
+(defn program-name [family seed] (str "Cd" family "_" seed))
+
+(defn program
+  "Program FAMILY SEED: {:name MAIN :forms [CLASS-FORM ...] :n STATEMENTS}. keep: the statements kept (nil all); mask: the nodes
+  made leaves; nm: the main class's name (the program's by default); trace: a volatile the nodes' seeds are added to."
+  ([family seed] (program family seed nil #{} nil nil))
+  ([family seed keep mask nm trace]
+   (let [fam (or (families family) (throw (ex-info (str "class-diff: no family " family) {})))
+         nm (or nm (program-name family seed))
+         s0 (seed-of family seed)
+         [lo spread] (:n fam)
+         n (binding [*rng* (volatile! s0)] (+ (long lo) (rnd spread)))
+         ctx {:main nm :extra (volatile! {}) :bsms (volatile! []) :k (volatile! 0) :notes (volatile! (sorted-map))}]
+     (binding [*fam* fam *mask* (or mask #{}) *trace* trace]
+       (let [kept (filterv #(or (nil? keep) (contains? keep %)) (range n))
+             ;; statement i a method of its own, static void stI(StringBuilder): a method A10 refuses costs its row only
+             _ (doseq [i kept]
+                 (binding [*ctx* (assoc ctx :stmt i :own (volatile! nil) :world (volatile! {}))]
+                   (add! :methods (build-method nm 0x000a (str "st" i) (str "(" (cdesc SB) ")V")
+                                                (fn [] (statement! (mix (bit-xor s0 (unchecked-multiply (inc (long i)) gamma))))
+                                                  (ret! nil))))))
+             run (binding [*ctx* ctx]
+                   (build-method nm 0x0009 "run" "()Ljava/lang/String;"
+                                 (fn []
+                                   (new-obj! SB) (emit! ['astore_0])
+                                   ;; each call in a range of its own: a statement's method that throws (on the core: one
+                                   ;; A10 refused) is the row !NAME, the others run
+                                   (doseq [i kept]
+                                     (let [h (lbl) j (lbl)]
+                                       (try! [["java/lang/Throwable" h]]
+                                             #(do (load! :ref 0) (invoke! 'invokestatic [:method nm (str "st" i) (str "(" (cdesc SB) ")V")])))
+                                       (jump! 'goto j)
+                                       (place! h) (record-throwable! \|)
+                                       (place! j)))
+                                   (load! :ref 0) (invoke! 'invokevirtual [:method SB "toString" "()Ljava/lang/String;"]) (ret! STR))))
+             {:keys [methods fields classes]} @(:extra ctx)
+             bsms @(:bsms ctx)
+             mainf (class-form {:name nm
+                                :fields (into [(field-form 0x0009 "log" STR)] fields)
+                                :methods (into [run (binding [*ctx* ctx] (why-method nm))] methods)
+                                :attrs (when (seq bsms) [(apply list 'BootstrapMethods bsms)])})]
+         {:name nm :n n :forms (into [mainf] (supers-first classes)) :notes @(:notes ctx)})))))
+
+(defn assembled
+  "The program's class files: [[NAME BYTES] ...], the frames made by repr/jvm (the program's classes its world)."
+  [{:keys [forms]}]
+  (let [w (frames/default-world forms nil)]
+    (mapv (fn [f] [(str (:this (second f))) (jvm/assemble (frames/with-frames f w))]) forms)))
+
+(defn- write-bytes! [^String dir ^String n ^bytes b]
+  (let [f (java.io.File. dir (str n ".class"))]
+    (.mkdirs (.getParentFile f))
+    (java.nio.file.Files/write (.toPath f) b (make-array java.nio.file.OpenOption 0))))
+
+
+;; ---- the driver HotSpot runs: java -cp DIR Driver LIST, one line a program (NAME VALUE, NAME !CLASS when run throws, NAME
+;; !!THROWABLE when the class does not load, link or verify)
+
+(defn driver-form []
+  (binding [*ctx* {:main "Driver" :extra (volatile! {}) :k (volatile! 0)} *fam* {} *rng* (volatile! 1)]
+    (let [cat (fn [] (invoke! 'invokevirtual [:method "java/lang/String" "concat" "(Ljava/lang/String;)Ljava/lang/String;"]))
+          main-m
+          (build-method "Driver" 0x0009 "main" "([Ljava/lang/String;)V"
+                        (fn []
+                          (let [head (lbl) end (lbl) h1 (lbl) h2 (lbl) out (lbl)]
+                            (load! :ref 0) (iconst! 0) (emit! ['aaload]) (iconst! 0) (emit! ['anewarray "java/lang/String"])
+                            (invoke! 'invokestatic [:imethod "java/nio/file/Path" "of" "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;"])
+                            (invoke! 'invokestatic [:method "java/nio/file/Files" "readAllLines" "(Ljava/nio/file/Path;)Ljava/util/List;"])
+                            (store! :ref 1) (iconst! 0) (store! :I 2)
+                            (place! head)
+                            (load! :I 2) (load! :ref 1) (invoke! 'invokeinterface [:imethod "java/util/List" "size" "()I"]) (jump! 'if_icmpge end)
+                            (load! :ref 1) (load! :I 2) (invoke! 'invokeinterface [:imethod "java/util/List" "get" "(I)Ljava/lang/Object;"])
+                            (emit! ['checkcast "java/lang/String"]) (store! :ref 3)
+                            (try! [["java/lang/reflect/InvocationTargetException" h1] ["java/lang/Throwable" h2]]
+                                  (fn []
+                                    (load! :ref 3) (invoke! 'invokestatic [:method "java/lang/Class" "forName" "(Ljava/lang/String;)Ljava/lang/Class;"])
+                                    (emit! ['ldc [:string "run"]]) (iconst! 0) (emit! ['anewarray "java/lang/Class"])
+                                    (invoke! 'invokevirtual [:method "java/lang/Class" "getMethod" "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;"])
+                                    (emit! ['aconst_null]) (iconst! 0) (emit! ['anewarray "java/lang/Object"])
+                                    (invoke! 'invokevirtual [:method "java/lang/reflect/Method" "invoke" "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;"])
+                                    (invoke! 'invokestatic [:method "java/lang/String" "valueOf" "(Ljava/lang/Object;)Ljava/lang/String;"])
+                                    (store! :ref 4)))
+                            (jump! 'goto out)
+                            (place! h1)
+                            (invoke! 'invokevirtual [:method "java/lang/Throwable" "getCause" "()Ljava/lang/Throwable;"])
+                            (invoke! 'invokevirtual [:method "java/lang/Object" "getClass" "()Ljava/lang/Class;"])
+                            (invoke! 'invokevirtual [:method "java/lang/Class" "getName" "()Ljava/lang/String;"])
+                            (emit! ['ldc [:string "!"]]) (emit! ['swap]) (cat) (store! :ref 4) (jump! 'goto out)
+                            (place! h2)
+                            (invoke! 'invokevirtual [:method "java/lang/Object" "toString" "()Ljava/lang/String;"])
+                            (emit! ['ldc [:string "\n"]]) (emit! ['ldc [:string " | "]])
+                            (invoke! 'invokevirtual [:method "java/lang/String" "replace" "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;"])
+                            (emit! ['ldc [:string "!!"]]) (emit! ['swap]) (cat) (store! :ref 4)
+                            (place! out)
+                            (emit! ['getstatic [:field "java/lang/System" "out" "Ljava/io/PrintStream;"]])
+                            (load! :ref 3) (emit! ['ldc [:string " "]]) (cat) (load! :ref 4) (cat)
+                            (invoke! 'invokevirtual [:method "java/io/PrintStream" "println" "(Ljava/lang/String;)V"])
+                            (iinc! 2 1) (jump! 'goto head)
+                            (place! end) (ret! nil))))]
+      (class-form {:name "Driver" :methods [main-m]}))))
+
+;; ---- the shrinker: one statement, its nodes made leaves while the core's row still differs from the stand-in's
+
+(defn- attempt
+  "Program FAMILY SEED of statement row alone, mask's nodes leaves, named nm: [CORE STAND] its values on the core and the
+  runner, and its nodes' seeds."
+  [root family seed row mask nm]
+  (let [tr (volatile! [])
+        p (program family seed #{row} mask nm tr)
+        bs (assembled p)]
+    [(cj/core-value root nm bs) (cj/stand-value nm bs) @tr]))
+
+(defn shrink
+  "Statement row of program FAMILY SEED, its nodes made leaves one by one (in the order they are made) while the core's value
+  differs from the runner's: {:keep #{row} :mask MASK :core V :stand V}, or nil when the statement alone does not differ."
+  [root family seed row]
+  (let [base (program-name family seed)
+        n (volatile! 0)
+        try! (fn [mask] (attempt root family seed row mask (str base "_s" (vswap! n inc))))
+        [c s tr] (try! #{})]
+    (when (not= c s)
+      (loop [mask #{} todo (seq tr) last [c s]]
+        (if-let [x (first todo)]
+          (if (contains? mask x)
+            (recur mask (next todo) last)
+            (let [m2 (conj mask x) [c2 s2 tr2] (try! m2)]
+              (if (and (not= c2 s2) (not (str/starts-with? c2 "!!")) (not (str/starts-with? s2 "!!")))
+                (recur m2 (seq (filter (set tr2) (next todo))) [c2 s2])
+                (recur mask (next todo) last))))
+          {:keep #{row} :mask mask :core (first last) :stand (second last)})))))
+
+;; ---- the commands
+
+(defn- parse-set [^String s] (when (and s (not= s "-")) (set (map #(Long/parseLong %) (str/split s #",")))))
+
+(defn -main [& [cmd & args]]
+  (case cmd
+    "gen" (let [[family from n dir] args from (Long/parseLong from) n (Long/parseLong n)
+                bad (volatile! 0)
+                lines (vec (for [s (range from (+ from n))
+                                 :let [r (try (let [p (program family s) bs (assembled p)]
+                                                (doseq [[c b] bs] (write-bytes! dir c b))
+                                                (str/join " " (map first bs)))
+                                              (catch Exception e
+                                                (vswap! bad inc)
+                                                (binding [*out* *err*] (println "class-diff generator:" family s (.replace (str (or (ex-message e) e)) "\n" " | ")))
+                                                nil))]
+                                 :when r]
+                             r))]
+            (spit (str dir "/" family "-" from ".list") (str (str/join "\n" lines) "\n"))
+            (println (str "class-diff gen " family " " from ".." (+ from n -1) ": " (count lines) " programs, " @bad " the generator refused"))
+            (flush)
+            (System/exit (if (zero? (long @bad)) 0 1)))
+    "one" (let [[family seed dir keep mask nm] args
+                p (program family (Long/parseLong seed) (parse-set keep) (or (parse-set mask) #{}) nm nil)
+                bs (assembled p)]
+            (doseq [[c b] bs] (write-bytes! dir c b))
+            (println (str/join " " (map first bs))))
+    "text" (let [[family seed keep mask] args
+                 p (program family (Long/parseLong seed) (parse-set keep) (or (parse-set mask) #{}) nil nil)
+                 w (frames/default-world (:forms p) nil)]
+             (doseq [f (:forms p)] (print (jvm/layout (frames/with-frames f w))))
+             (flush))
+    "driver" (let [[dir] args f (driver-form)]
+               (write-bytes! dir "Driver" (jvm/assemble (frames/with-frames f (frames/default-world [f] nil))))
+               (println (str "wrote " dir "/Driver.class")))
+    ("core" "stand" "judge" "controls") (apply cj/-main cmd args)
+    "notes" (let [[family seed] args] (doseq [[i ks] (:notes (program family (Long/parseLong seed)))] (println i (str/join " " (map name ks)))))
+    "shrink" (let [[root family seed row] args
+                   r (shrink root family (Long/parseLong seed) (Long/parseLong row))]
+               (if r
+                 (println (str "shrink " family " " seed " row " row ": keep " (str/join "," (sort (:keep r))) " mask "
+                               (if (seq (:mask r)) (str/join "," (sort (:mask r))) "-") " core " (pr-str (:core r)) " stand " (pr-str (:stand r))))
+                 (println (str "shrink " family " " seed " row " row ": the statement alone does not differ from the runner")))
+               (System/exit 0))
+    "families" (doseq [[k v] (sort families)] (println k (str/join " " (map name (sort (keys (:nodes v))))) "|" (str/join " " (map (comp name second) (:stmts v)))))
+    (do (binding [*out* *err*]
+          (println "class-diff: gen FAMILY FROM COUNT DIR | one FAMILY SEED DIR [KEEP [MASK [NAME]]] | text FAMILY SEED [KEEP [MASK]] | driver DIR | core ROOT DIR LIST... | stand DIR LIST... | judge ROOT WANT GOT LIST... | controls ROOT WANT GOT DIR LIST... | shrink ROOT FAMILY SEED ROW | families"))
+        (System/exit 2))))

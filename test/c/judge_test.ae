@@ -13,6 +13,7 @@
             [arbace.repr.c.parse :as cparse]
             [arbace.c.check :as chk]
             [arbace.repr.c.host :as host]
+            [arbace.repr.c.ppcheck :as ppcheck]
             [arbace.repr.c.layout :as layout]
             [arbace.repr.c.lex :as lex]
             [arbace.repr.c.rtcheck :as rt]
@@ -1520,6 +1521,358 @@
     (is (= :read-refused (:status u)))
     (is (re-find #"^option: option -I-" (:message u)))))
 
+(deftest layout-options-are-refused
+  ;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention, or an arithmetic ci does
+  ;; not carry, are refused by name (arbace.repr.c.host/unmodelled-options, one row an option), where the read dropped them and
+  ;; ci ran the program in x86-64's psABI layout and its own arithmetic; their defaults are taken
+  (let [h (host/load-host "test/c/host")
+        refused (fn [o] (run/read-unit h ["-std=gnu23" o] judge-dir "inc-check.c"))]
+    (doseq [o ["-mms-bitfields" "-fpack-struct" "-fpack-struct=2" "-fshort-enums" "-fshort-wchar" "-mlong-double-64"
+               "-mlong-double-128" "-m96bit-long-double" "-m32" "-mx32" "-m16" "-mabi=ms" "-fpcc-struct-return"
+               "-fsso-struct=big-endian"]]
+      (let [u (refused o)]
+        (is (= :read-refused (:status u)) o)
+        (is (re-find (re-pattern (str "^option: option \\Q" o "\\E: not modelled \\(a layout or calling convention other than x86-64's psABI")) (:message u)) o)))
+    (doseq [o ["-mpc32" "-mpc64" "-mfpmath=387" "-mfpmath=both" "-mfpmath=sse+387"]]
+      (let [u (refused o)]
+        (is (= :read-refused (:status u)) o)
+        (is (re-find (re-pattern (str "^option: option \\Q" o "\\E: not modelled \\(an arithmetic other than ci's")) (:message u)) o)))
+    (doseq [o ["-mno-ms-bitfields" "-fno-short-enums" "-fsigned-bitfields" "-funsigned-bitfields" "-fno-signed-bitfields"
+               "-fno-unsigned-bitfields" "-mlong-double-80" "-m64" "-mabi=sysv" "-freg-struct-return" "-fsso-struct=little-endian"
+               "-fsso-struct=native" "-mpc80" "-mfpmath=sse" "-ftrapv" "-fno-signed-char" "-fno-unsigned-char"]]
+      (is (not= :read-refused (:status (refused o))) o))
+    ;; -fno-signed-char and -fno-unsigned-char are -funsigned-char and -fsigned-char spelled otherwise; -fno-signed-bitfields is
+    ;; -funsigned-bitfields (gcc's c.opt); the last of each pair wins
+    (is (= ["-funsigned-char"] (:args (host/file-config ["-fno-signed-char"] "gnu23"))))
+    (is (= ["-fsigned-char"] (:args (host/file-config ["-fno-unsigned-char"] "gnu23"))))
+    (is (host/unsigned-bitfields? (:args (host/file-config ["-fno-signed-bitfields"] "gnu23"))))
+    (is (host/unsigned-bitfields? (:args (host/file-config ["-fsigned-bitfields" "-funsigned-bitfields"] "gnu23"))))
+    (is (not (host/unsigned-bitfields? (:args (host/file-config ["-funsigned-bitfields" "-fno-unsigned-bitfields"] "gnu23")))))
+    (is (not (host/unsigned-bitfields? (:args (host/file-config [] "gnu23"))))))
+  ;; C++'s own route refuses the layout options the same way (arbace.cpp.codegen/gen-file), -I- left to the route's rules
+  (let [f (java.io.File/createTempFile "judge-k1" ".cpp" (java.io.File. (str (System/getProperty "user.dir") "/.tmp")))]
+    (spit f "int main() { return 0; }\n")
+    (let [gen (requiring-resolve 'arbace.cpp.codegen/gen-file)
+          refusal (fn [args] (try (gen (.getPath f) "c++17" args) nil (catch Exception e (:codegen/refused (ex-data e)))))]
+      (is (= :option (refusal ["-fshort-enums"])))
+      (is (= :option (refusal ["-DX=1" "-mms-bitfields"])))
+      (is (nil? (refusal ["-DX=1"]))))
+    (.delete f)))
+
+(deftest option-allow-list
+  ;; c-options-1223, D2 (built as recommended, not ruled by the user): every option is judged by the allow-list
+  ;; (arbace.repr.c.host/option-verdict over test/c/gcc-options.edn, gcc 15.2's records): modelled, taken (changing nothing ci
+  ;; computes) or refused by name; what no row names is refused, never dropped
+  (let [v (fn [o] (let [r (host/option-verdict o)] [(:verdict r) (:rule r)]))]
+    (doseq [[o want] {"-fwrapv" [:modelled :modelled] "-fno-strict-overflow" [:modelled :modelled]
+                      "-pedantic-errors" [:modelled :modelled] "-Wpedantic" [:modelled :modelled]
+                      "-fno-builtin" [:modelled :modelled] "-fexec-charset=IBM1047" [:modelled :modelled]
+                      "-Wno-c11-c2x-compat" [:modelled :modelled]
+                      "-std=c11" [:modelled :file-config] "-isystem" [:modelled :file-config] "-Os" [:modelled :file-config]
+                      "-Wall" [:taken :T-W] "-Wc11-c2x-compat" [:taken :T-W] "-fno-tree-ccp" [:taken :T-O]
+                      "-fno-vect-cost-model" [:taken :T-O] "--param=max-unroll-times=4" [:taken :T-P]
+                      "-fdump-tree-optimized" [:taken :T-D] "-g3" [:taken :T-G] "-m64" [:taken :T-V] "-fno-common" [:modelled :modelled] "-fcommon" [:modelled :modelled]
+                      "-mno-stv" [:taken :T-C] "-pipe" [:taken :T-L] "-Wno-psabi" [:taken :T-L] "-P" [:taken :T-PP] "-w" [:taken :T-W]
+                      "-mpc64" [:refused :arith] "-mms-bitfields" [:refused :layout] "-I-" [:refused :include]
+                      "-ffast-math" [:refused :fp] "-Ofast" [:refused :fp] "-frounding-math" [:refused :fp]
+                      "-fsignaling-nans" [:refused :fp] "-mno-sse2" [:refused :layout]
+                      "-finstrument-functions" [:refused :instr] "-finstrument-functions-once" [:refused :instr]
+                      "-fsanitize=address" [:refused :instr] "-Werror" [:refused :status] "-Werror=format" [:refused :status]
+                      "-Wno-int-conversion" [:refused :status] "-Wno-implicit-function-declaration" [:refused :status]
+                      "-traditional-cpp" [:refused :lang] "-include" [:refused :lang] "-imacros" [:refused :lang]
+                      "-nostdinc" [:refused :lang] "-undef" [:refused :lang] "-fgnu89-inline" [:modelled :file-config] "-fno-gnu89-inline" [:modelled :file-config]
+                      "-Wl,-u,_printf_float" [:refused :pass] "-march=native" [:refused :host] "-std=c++20" [:refused :std]
+                      "-std=gnu2z" [:refused :std] "-mno-eabi" [:refused :no-option] "-fbogus" [:refused :no-option]
+                      "-fdeps-format=p1689r5" [:refused :unknown]}]
+      (is (= want (v o)) o))
+    ;; D5: an option whose effect is predefined macros is refused while gcc's -dM difference is not recorded for it, modelled
+    ;; (its macros first in :pre) when it is, taken when gcc records no change
+    (is (= [:refused :macros] (with-redefs [host/gcc-macros (delay {})] (v "-pthread"))))
+    (with-redefs [host/gcc-macros (delay {:checked #{"-pthread" "-msse2"} :macros {"-pthread" {:define {"_REENTRANT" "1"} :undef #{}}}})]
+      (is (= [:modelled :macros] (v "-pthread")))
+      (is (= [:taken :T-M] (v "-msse2")))
+      (is (= [:refused :macros] (v "-mavx2")) "not checked")
+      (is (= "#undef _REENTRANT\n#define _REENTRANT 1\n#define X 1\n" (:pre (host/file-config ["-pthread" "-DX"] "gnu23"))))
+      (is (= ["-pthread"] (:args (host/file-config ["-pthread"] "gnu23")))))
+    ;; D5 by the checked-in data (test/c/gcc-macros.edn): a spelling gcc refuses is refused with gcc's words, one that changes
+    ;; the largest alignment as a layout; -O2's macros are gcc's less Alpine's _FORTIFY_SOURCE; -fgnu89-inline's are its own
+    (is (= [:refused :gcc] (v "-mtune=i686")))
+    (is (= [:refused :align] (v "-mavx2")))
+    (is (= [:refused :align] (v "-mavx512f")))
+    (is (= [:modelled :macros] (v "-pthread")))
+    (is (= "#undef __NO_INLINE__\n#define __OPTIMIZE__ 1\n" (:pre (host/file-config ["-O2"] "gnu23"))))
+    (is (= [:modelled :file-config] (v "-O2")))
+    (let [fc (host/file-config ["-fno-gnu89-inline" "-fgnu89-inline"] "gnu23")]
+      (is (= ["-fgnu89-inline"] (:args fc)) "the last of the two")
+      (is (= "#undef __GNUC_STDC_INLINE__\n#define __GNUC_GNU_INLINE__ 1\n" (:pre fc))))
+    ;; the words of a refusal name the option and its kind (arbace.repr.c's :option class)
+    (is (= [["-ffast-math" "a floating-point semantics ci does not compute, -ffast-math"]]
+           (:refusals (host/file-config ["-std=c99" "-ffast-math"] "gnu23"))))
+    ;; controls: the defaults restated, warnings and optimizations are no refusal
+    (is (= [] (:unsupported (host/file-config ["-O2" "-Wall" "-Wextra" "-g" "-fno-inline" "-mno-stv" "-fno-common" "-w"]
+                                              "gnu23")))
+        "warnings, optimizations, code generation and the defaults")))
+
+(deftest option-allow-list-cpp-and-controls
+  ;; c-options-1223, D6: C++'s column of the same table (g++'s standards, its own options; a C-only option taken as gcc
+  ;; takes it, with a warning) and gen-file's refusal by it; D7's controls: the table with a row dropped gives another verdict
+  (let [v (fn [o lang] (let [r (host/option-verdict o lang)] [(:verdict r) (:rule r)]))]
+    (doseq [[o want] {"-std=c++20" [:modelled :file-config] "-std=gnu++17" [:modelled :file-config] "-std=c23" [:refused :std]
+                      "-fno-rtti" [:modelled :modelled] "-fno-exceptions" [:modelled :modelled] "-fstrict-enums" [:taken :T-O]
+                      "-fcontracts" [:refused :unknown] "-fsanitize=vptr" [:refused :instr] "-fno-sanitize-recover=vptr" [:refused :instr]
+                      "-Wabi=11" [:taken :T-W] "-fno-early-inlining" [:taken :T-O] "-Wno-c11-c23-compat" [:taken :T-X]
+                      "-funsigned-bitfields" [:refused :layout]}]
+      (is (= want (v o :cpp)) o))
+    (is (= [:refused :std] (v "-std=c++20" :c)))
+    (is (= [:taken :T-X] (v "-fno-rtti" :c)) "gcc warns for C and ignores it")
+    ;; controls: each row is what decides
+    (with-redefs [host/option-rules (vec (remove #(= :warning (first %)) host/option-rules))]
+      (is (= [:refused :unknown] (v "-Wshadow" :c)) "without the Warning class's row"))
+    (with-redefs [host/option-rules (vec (remove #(= "-fwrapv" (first %)) host/option-rules))]
+      (is (= [:taken :T-O] (v "-fwrapv" :c)) "without -fwrapv's row, gcc's Optimization class takes it"))
+    (with-redefs [host/option-rules (vec (remove #(and (instance? java.util.regex.Pattern (first %))
+                                                       (re-matches (first %) "-Wno-int-conversion"))
+                                                 host/option-rules))]
+      (is (= [:taken :T-W] (v "-Wno-int-conversion" :c)) "without the permerrors' row, a warning's"))
+    (with-redefs [host/option-rules []]
+      (is (= [:refused :unknown] (v "-Wall" :c)) "no row: refused, never dropped")))
+  ;; gen-file refuses by the table
+  (let [f (java.io.File/createTempFile "judge-d6" ".cpp" (java.io.File. (str (System/getProperty "user.dir") "/.tmp")))]
+    (spit f "int main() { return 0; }\n")
+    (let [gen (requiring-resolve 'arbace.cpp.codegen/gen-file)
+          refusal (fn [args] (try (gen (.getPath f) "c++17" args) nil
+                                  (catch Exception e [(:codegen/refused (ex-data e)) (.getMessage e)])))]
+      (is (= :option (first (refusal ["-fsanitize=undefined"]))))
+      (is (re-find #"option -fsanitize=undefined: not modelled by our route \(instrumentation" (str (second (refusal ["-fsanitize=undefined"])))))
+      (is (nil? (refusal ["-DX=1" "-fno-exceptions" "-fstrict-enums"]))))
+    (.delete f)))
+
+(deftest option-rows-cpp-1223
+  ;; c-options-cpp-1223, main's rulings 3, 4 and 6 (built as recommended, not ruled by the user): C++'s column for the options the
+  ;; run lists met; C's column unchanged
+  (let [v (fn ([o] (let [r (host/option-verdict o)] [(:verdict r) (:rule r)]))
+              ([o lang] (let [r (host/option-verdict o lang)] [(:verdict r) (:rule r)])))]
+    ;; ruling 3: an alias whose target takes an argument from it goes back to its family's row (a300's F1 had refused them)
+    (is (= [:modelled :modelled] (v "-faligned-new" :cpp)) "Alias(faligned-new=, 1, 0)")
+    (is (= [:modelled :modelled] (v "-fno-aligned-new" :cpp)) "negated: -faligned-new=0")
+    (is (= [:taken :T-V] (v "-fnew-inheriting-ctors" :cpp)))
+    (is (= [:refused :meaning] (v "-fno-new-inheriting-ctors" :cpp)))
+    ;; an alias with no row of its own keeps its target's verdict (F1): --optimize, -fno-handle-exceptions
+    (is (= [:modelled :file-config] (v "--optimize")))
+    (is (= [:modelled :modelled] (v "-fno-handle-exceptions" :cpp)))
+    ;; ruling 4: g++ 15.2's default ABI (20; 0 the latest; a larger one warned of, 20 used) and compatibility version (13)
+    (doseq [o ["-fabi-version=0" "-fabi-version=20" "-fabi-version=21" "-fabi-compat-version=13"]]
+      (is (= [:taken :T-V] (v o :cpp)) o))
+    (doseq [o ["-fabi-version=8" "-fabi-version=19" "-fabi-version=2" "-fabi-compat-version=0" "-fabi-compat-version=8"]]
+      (is (= [:refused :abi] (v o :cpp)) o))
+    ;; ruling 6
+    (doseq [[o want] {"-fstrict-enums" [:taken :T-O] "-fno-strict-enums" [:taken :T-O] "-fno-threadsafe-statics" [:taken :T-O]
+                      "-fthreadsafe-statics" [:taken :T-O] "-fdelete-null-pointer-checks" [:taken :T-O]
+                      "-fconcepts-diagnostics-depth=2" [:taken :T-W] "-fnew-ttp-matching" [:refused :meaning]
+                      "-fno-new-ttp-matching" [:refused :meaning] "-fno-implicit-templates" [:refused :link]
+                      "-fimplicit-templates" [:taken :T-V]}]
+      (is (= want (v o :cpp)) o))
+    (is (re-find #"may not link .*-fno-implicit-templates" (str (host/option-refusal "-fno-implicit-templates" :cpp))))
+    ;; -fpermissive stays the read's (the dg route's checker models it); the run route refuses it by name (bin/lib/cppi/route.bash)
+    (is (= [:modelled :modelled] (v "-fpermissive" :cpp)))
+    ;; the reader's CP3: the run route's rules, one full match on both sides: -faligned-new=N kept (given to clang's route), the
+    ;; range-for temporaries' and the evaluation order's spellings taken at the standard whose default they are (g++ 15.2's
+    ;; gnu++17 when none is given), refused at another
+    (is (= [:modelled :modelled] (v "-faligned-new=2" :cpp)))
+    (let [vs (fn [o std] (let [r (host/option-verdict o :cpp std)] [(:verdict r) (:rule r)]))]
+      (doseq [[o std want] [["-fstrong-eval-order" nil [:taken :T-V]] ["-fstrong-eval-order=all" "gnu++17" [:taken :T-V]]
+                            ["-fstrong-eval-order" "c++14" [:refused :meaning]] ["-fstrong-eval-order=some" "c++14" [:taken :T-V]]
+                            ["-fstrong-eval-order=some" "c++17" [:refused :meaning]] ["-fno-strong-eval-order" "c++20" [:refused :meaning]]
+                            ["-fstrong-eval-order=none" "c++98" [:refused :meaning]] ["-fno-range-for-ext-temps" nil [:taken :T-V]]
+                            ["-frange-for-ext-temps" "c++20" [:refused :meaning]] ["-frange-for-ext-temps" "gnu++23" [:taken :T-V]]
+                            ["-fno-range-for-ext-temps" "c++26" [:refused :meaning]]]]
+        (is (= want (vs o std)) (str o " " std)))
+      (is (= [:taken :T-V] (v "-fstrong-eval-order" :cpp)) "C++17, g++ 15.2's default standard")
+      (is (re-find #"evaluation order.*not the default at c\+\+20.*-fstrong-eval-order=some" (str (host/option-refusal "-fstrong-eval-order=some" :cpp "c++20")))))
+    ;; C's column unchanged
+    (doseq [[o want] {"-faligned-new" [:taken :T-X] "-fabi-version=0" [:refused :unknown] "-fstrict-enums" [:taken :T-X]}]
+      (is (= want (v o)) o))))
+
+(deftest option-review-a300
+  ;; c-options-1223, a300's review of D2-D6 (main's rulings, built as recommended, not ruled by the user)
+  (let [v (fn ([o] (let [r (host/option-verdict o)] [(:verdict r) (:rule r)]))
+              ([o lang] (let [r (host/option-verdict o lang)] [(:verdict r) (:rule r)])))
+        fc #(host/file-config % "gnu23")]
+    ;; F1: an alias has its target's verdict, read from the table's Alias record (common.opt's --optimize Alias(O), --pedantic
+    ;; Alias(Wpedantic), c.opt's -fhandle-exceptions Alias(fexceptions)); file-config reads it as its target
+    (is (= [:modelled :file-config] (v "--optimize")))
+    (is (= [:modelled :modelled] (v "--pedantic")))
+    (is (= [:modelled :modelled] (v "-fno-handle-exceptions" :cpp)) "-fno-exceptions's")
+    (is (= ["-O"] (:args (fc ["--optimize"]))))
+    (is (= "#undef __NO_INLINE__\n#define __OPTIMIZE__ 1\n" (:pre (fc ["--optimize"]))))
+    (is (= :warn (:pedantic (fc ["--pedantic"]))))
+    ;; F2: a -Wno- that takes an error away under -pedantic-errors (a pedwarn's option: c/*.cc, c-family, libcpp) is refused
+    ;; with it; alone, a warning's; C++'s errors by default (g++'s permerrors) refused by name
+    (doseq [o ["-Wno-pedantic" "-Wno-long-long" "-Wno-vla" "-Wno-pointer-arith" "-Wno-overlength-strings"
+               "-Wno-declaration-after-statement"]]
+      (is (= [o] (:unsupported (fc ["-pedantic-errors" o]))) o)
+      (is (= [] (:unsupported (fc [o]))) o))
+    ;; a300's reader, C2: -Wno-c90-c99-compat and -Wno-c99-c11-compat suppress every pedwarn_c90 and pedwarn_c99 pedwarn
+    ;; (c/c-errors.cc 145-146, 204-205), errors under -pedantic-errors
+    (is (= ["-Wno-c90-c99-compat"] (:unsupported (fc ["-std=c90" "-pedantic-errors" "-Wno-c90-c99-compat"]))))
+    (is (= ["-Wno-c99-c11-compat"] (:unsupported (fc ["-std=c99" "-pedantic-errors" "-Wno-c99-c11-compat"]))))
+    (is (= [] (:unsupported (fc ["-std=c99" "-Wno-c99-c11-compat"]))) "alone, a warning's")
+    (doseq [o ["-Wno-narrowing" "-Wno-changes-meaning" "-Wno-template-body"]]
+      (is (= [:refused :status] (v o :cpp)) o))
+    ;; F3: what changes __BIGGEST_ALIGNMENT__ is refused; -ffp-contract= is taken (the judge is -O0's, which fuses nothing)
+    (doseq [o ["-mavx" "-mfma" "-march=x86-64-v3"]] (is (= [:refused :align] (v o)) o))
+    (is (= [:taken :T-O] (v "-ffp-contract=fast")))
+    ;; F4: two ISA options on one line are refused unless gcc-macros.edn measured the pair
+    (is (= ["-mavx2" "-mno-avx"] (:unsupported (fc ["-mavx2" "-mno-avx"]))))
+    (is (= ["-msse3" "-mno-mmx"] (:unsupported (fc ["-msse3" "-mno-mmx"]))))
+    (is (= [] (:unsupported (fc ["-mno-mmx"]))) "one alone: its own measure")
+    ;; a300's reader, C4: an ISA record taken (-m64, the host's default restated; -march=x86-64, no macro changed) is no
+    ;; second ISA option
+    (doseq [os [["-m64" "-msse4.1"] ["-msse4.1" "-m64"] ["-march=x86-64" "-msse4.1"]]]
+      (is (= [] (:unsupported (fc os))) (pr-str os)))
+    ;; a300's reader, C5: a taken -mno-X counts only where another ISA option's measured delta defines X's macro (__X__):
+    ;; else it takes nothing back
+    (doseq [os [["-msse4.1" "-mno-avx"] ["-mno-avx" "-msse4.1"] ["-msse4.1" "-mno-avx512f"] ["-mno-avx" "-mno-avx2"]]]
+      (is (= [] (:unsupported (fc os))) (pr-str os)))
+    (is (= ["-msse4.1" "-mno-sse3"] (:unsupported (fc ["-msse4.1" "-mno-sse3"]))) "-msse4.1's delta defines __SSE3__")
+    ;; a300's reader, C6: -msse4.2's delta defines __SSE4_1__, which -mno-sse4.1 takes back
+    (is (= ["-msse4.2" "-mno-sse4.1"] (:unsupported (fc ["-msse4.2" "-mno-sse4.1"]))))
+    ;; -mhle has no macro of its own measured: a -mno-hle beside another ISA option counts (refused, the safe direction)
+    (is (= ["-msse4.1" "-mno-hle"] (:unsupported (fc ["-msse4.1" "-mno-hle"]))))
+    ;; the two of the seven whose delta's macros are more than their own (C5's review): -mno-sse4 takes back __SSE4_1__
+    ;; (gcc's -mno-sse4 is -mno-sse4.1), -mno-3dnowa __3dNOW_A__
+    (is (= [] (:unsupported (fc ["-msse3" "-mno-sse4"]))))
+    (is (= ["-msse4.2" "-mno-sse4"] (:unsupported (fc ["-msse4.2" "-mno-sse4"]))))
+    (is (= [] (:unsupported (fc ["-m3dnow" "-mno-3dnowa"]))))
+    ;; C10: -mno-xsave's UNSET mask is AVX2's and every AMX feature's (i386-common.cc 239-240, 297-301), though -mamx-int8
+    ;; implies no XSAVE (its delta no __XSAVE__): it always counts
+    (is (= ["-mamx-int8" "-mno-xsave"] (:unsupported (fc ["-mamx-int8" "-mno-xsave"]))))
+    ;; a rule never takes a spelling gcc's records lack (gcc 15 errors on -fno-trivial-auto-var-init)
+    (is (= [:refused :no-option] (v "-fno-trivial-auto-var-init")))
+    ;; C6: the guard itself, a row of a test's own that would take a spelling gcc's records lack
+    (with-redefs [host/option-rules (into [["-fno-such-option-c6" [:taken :T-V] #{:c} "a test's row"]
+                                           ["-fsuch-option-c6" :modelled #{:c} "a test's row"]] host/option-rules)]
+      (is (= [:refused :no-option] (v "-fno-such-option-c6")))
+      (is (= [:refused :no-option] (v "-fsuch-option-c6")))
+      (is (= [:taken :T-V] (v "-fno-asm"))))
+    ;; C8 and C12: an Alias's target is the one record of its mangled name (opt_enum's) that has an enum name, neither an
+    ;; Alias nor an Ignore (opth-gen.awk:538-543): Xc8= goes straight to Xc8_, Zc8-'s alias to Zc8= past the Ignore Zc8-
+    (let [d (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-c8")]
+      (.mkdirs (java.io.File. d))
+      (spit (str d "/common.opt") (str "Xc8-\nCommon Joined Alias(Xc8_)\nan alias, the other spelling's\n\n"
+                                       "Xc8=\nCommon Joined Alias(Xc8-)\nan alias of the dash spelling\n\n"
+                                       "Xc8_\nCommon Joined Var(x)\nthe target\n\n"
+                                       "Zc8-\nCommon Ignore\nignored\n\n"
+                                       "Zc8=\nCommon Joined Var(z)\nthe target\n\n"
+                                       "Zc8x\nCommon Joined Alias(Zc8-)\nan alias of the ignored spelling's enum name\n"))
+      (let [rs (into {} (map (juxt first identity) ((requiring-resolve 'arbace.repr.c.gccopts/rows) d)))]
+        (is (= ["Xc8_"] (nth (rs "Xc8=") 6)) "no enum name for an alias: Xc8- is none")
+        (is (= ["Xc8_"] (nth (rs "Xc8-") 6)))
+        (is (= ["Zc8="] (nth (rs "Zc8x") 6)) "no enum name for an Ignore: Zc8- is none")))
+    ;; -ftrapv and -fwrapv: the last wins (opts.cc 3357-3365), and -fno-strict-overflow clears -ftrapv
+    (is (= ["-fwrapv"] (:args (fc ["-ftrapv" "-fwrapv"]))))
+    (is (= ["-ftrapv"] (:args (fc ["-fwrapv" "-ftrapv"]))))
+    (is (= ["-fno-strict-overflow"] (:args (fc ["-ftrapv" "-fno-strict-overflow"]))))
+    ;; a300's reader, C1: judged on the order before the families' last spelling: -fwrapv after -ftrapv clears it whatever
+    ;; follows in -fwrapv's family (gcc ends with trapv 0 and wrapv 0)
+    (is (= [] (:args (fc ["-ftrapv" "-fwrapv" "-fno-wrapv"]))) "-fno-wrapv taken (an optimization's), no -ftrapv")
+    (is (= ["-fno-wrapv"] (mapv first (host/last-spellings (host/option-tokens ["-ftrapv" "-fwrapv" "-fno-wrapv"])))))
+    (is (= ["-fno-strict-overflow" "-ftrapv"] (:args (fc ["-fno-strict-overflow" "-ftrapv"]))) "gcc's trapv 1")
+    ;; -I- is refused for C++ too; a :macros option is refused by name for C++ until its route applies it (c-options-cpp-1223)
+    (is (= [:refused :include] (v "-I-" :cpp)))
+    (is (= [:refused :macros-cpp] (v "-pthread" :cpp)))
+    (is (= [:modelled :macros] (v "-pthread" :c)))
+    ;; F5: the reference's judge is `gcc ARGS ... -O0`, so the run route's options end in the same -O0 (the last spelling)
+    (let [ro (resolve (quote arbace.c.run/run-options))]
+      (is ro "arbace.c.run/run-options")
+      (when ro (is (not (re-find #"__OPTIMIZE__" (:pre (fc (ro ["-std=gnu23" "-O2"]))))))))
+    ;; a300's reader, C3: the judge's whole tail after ARGS (-O0 -fno-stack-protector, host/judge-tail, record-ref's too): a
+    ;; line's -fstack-protector-all gives way to it, its __SSP_ALL__ not read
+    (let [ro (resolve (quote arbace.c.run/run-options))]
+      (is (= "#undef __SSP_STRONG__\n" (:pre (fc (ro (host/list-opts "gnu17" "-fstack-protector-all"))))))
+      (is (= "#undef __SSP_STRONG__\n" (:pre (fc (ro (host/list-opts "gnu17" "-O2")))))))
+    (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-a300")
+          h (host/load-host "test/c/host")]
+      (.mkdirs (java.io.File. w))
+      (spit (str w "/o.c") "#ifdef __OPTIMIZE__\n#error the judge is -O0's\n#endif\nint main (void) { return 0; }\n")
+      (is (not= :ok (:status (run/read-unit h ["-std=gnu23" "-O2"] w "o.c"))) "the dg route's read: -O2's __OPTIMIZE__")
+      (when-let [ro (resolve (quote arbace.c.run/run-options))]
+        (is (= :ok (:status (run/read-unit h (ro ["-std=gnu23" "-O2"]) w "o.c"))) "-O2 then the judge's -O0: no __OPTIMIZE__"))))
+  ;; gen-file takes the last spelling of a family (D3), as file-config does
+  (let [f (java.io.File/createTempFile "judge-a300" ".cpp" (java.io.File. (str (System/getProperty "user.dir") "/.tmp")))]
+    (spit f "int main() { return 0; }\n")
+    (let [gen (requiring-resolve 'arbace.cpp.codegen/gen-file)
+          refusal (fn [args] (try (gen (.getPath f) "c++17" args) nil
+                                  (catch Exception e [(:codegen/refused (ex-data e)) (.getMessage e)])))]
+      (is (nil? (refusal ["-mfpmath=387" "-mfpmath=sse"])) "the last -mfpmath= wins")
+      (is (= :option (first (refusal ["-mfpmath=sse" "-mfpmath=387"])))))
+    (.delete f)))
+
+(deftest option-families-and-arity
+  ;; c-options-1223, D3: gcc's options of one variable, the last spelling wins; a Separate option takes its next word
+  (let [fc #(host/file-config % "gnu23")]
+    (is (= ["-O0"] (:args (fc ["-O2" "-O0"]))))
+    (is (= "" (:pre (fc ["-O2" "-O0"]))) "-O0 last: no __OPTIMIZE__")
+    (is (= "#undef __NO_INLINE__\n#define __OPTIMIZE__ 1\n#define __OPTIMIZE_SIZE__ 1\n" (:pre (fc ["-Os"]))))
+    (is (= "#define __OPTIMIZE__ 1\n" (:pre (fc ["-O2" "-fno-inline"]))) "-fno-inline keeps __NO_INLINE__")
+    (is (= ["-std=gnu11"] (:args (fc ["-std=c99" "-std=gnu11"]))))
+    (is (= "gnu11" (:std (fc ["-std=c99" "-std=gnu11"]))))
+    (is (= [] (:unsupported (fc ["-mfpmath=387" "-mfpmath=sse"]))) "the last -mfpmath= wins")
+    (is (= ["-mfpmath=387"] (:unsupported (fc ["-mfpmath=sse" "-mfpmath=387"]))))
+    (is (= [] (:unsupported (fc ["-m32" "-m64"]))) "-m64 last")
+    (is (= [] (:args (fc ["-fwrapv" "-fno-wrapv"]))))
+    (is (= ["-fwrapv"] (:args (fc ["-fno-wrapv" "-fwrapv"]))))
+    (is (= ["-DX" "-DX=2"] (:args (fc ["-DX" "-DX=2"]))) "-D counts each time")
+    (is (= ["-Werror=format" "-Werror=address"] (:unsupported (fc ["-Werror=format" "-Werror=address"]))))
+    ;; arity: the argument word is the option's, not a file or an option of its own
+    (let [c (fc ["-isystem" "sy" "-iquote" "q" "-idirafter" "a" "-MF" "x.d" "--param" "max-unroll-times=4" "-D" "Y=3"])]
+      (is (= ["-isystemsy" "-iquoteq" "-idiraftera" "-DY=3"] (:args c)))
+      (is (= [["sy"] ["q"] ["a"]] [(:isystem c) (:iquote c) (:idirafter c)]))
+      (is (= [] (:unsupported c))))
+    (is (= ["-include x.h"] (:unsupported (fc ["-include" "x.h"]))))
+    (is (= ["-D"] (:unsupported (fc ["-D"]))) "a Separate option without its argument")
+    (is (= ["-I -"] (:unsupported (fc ["-I" "-"]))) "-I - is -I-")))
+
+(deftest run-route-keeps-options
+  ;; c-options-1223, D3: the options the read models reach the run list's ARGS (list-args), so a read configured again from it
+  ;; (list-opts: arbace.c.run's nodes-list, cf2g's compile-list) is the read's; the eight that never reached it before included
+  (let [ks [:std :pre :inc :embed-dirs :args :unsupported :isystem :iquote :idirafter :trigraphs :preprocessed :pedantic
+            :no-c2y-compat :permissive :no-implicit-int :no-c23-compat :exec-charset :run-unsupported]
+        again (fn [fc] (host/file-config (host/list-opts (:std fc) (host/list-args fc)) "gnu23"))]
+    (doseq [opts [["-std=c23" "-isystem" "sy" "-iquote" "q" "-idirafter" "a" "-I" "i"]
+                  ["-std=c23" "-pedantic-errors" "-Wno-c23-c2y-compat" "-Wno-c11-c23-compat"]
+                  ["-std=gnu17" "-pedantic" "-fpermissive" "-Wno-implicit-int"]
+                  ["-std=c23" "-fexec-charset=IBM1047" "-fno-builtin" "-fwrapv" "-O2" "-funsigned-char" "-DX=1" "-UY"]
+                  ["-std=c23" "-trigraphs" "-fpreprocessed" "--embed-dir=e" "-funsigned-bitfields"]
+                  ["-std=gnu17" "-Os" "-ffast-math" "-mpc64" "-Wall"]]]
+      (let [fc (host/file-config opts "gnu23")]
+        (is (= (select-keys fc ks) (select-keys (again fc) ks)) (pr-str opts))))
+    ;; the execution character set: the read models it (no constant judged), a run refuses it
+    (let [h (host/load-host "test/c/host")
+          u (run/read-unit h ["-std=gnu23" "-fexec-charset=IBM1047"] judge-dir "option-refused-run.c")]
+      (is (= :read-refused (:status u)))
+      (is (re-find #"^option: option -fexec-charset=IBM1047: not modelled \(an execution character set" (str (:message u))))
+      (is (= :ok (:status (run/read-unit h ["-std=gnu23" "-fwrapv"] judge-dir "option-refused-run.c")))))))
+
+(deftest run-route-keeps-refusal
+  ;; c-options-1223, D1: the run route (ppcheck's gcc.list, then arbace.c.run's nodes-list and cf2g's compile-list) configures a
+  ;; file's read again from its list line; an option the read refuses must reach it, as torture-execute/990127-2.c's -mpc64 did
+  ;; not (its run and AOT rows passed where the read refuses)
+  (let [h (host/load-host "test/c/host")
+        e (ppcheck/file-entry {:std :from-file} judge-dir "option-refused-run.c")
+        u (run/read-unit h (host/list-opts (:std (:fc e)) (host/list-args (:fc e))) judge-dir "option-refused-run.c")]
+    (is (= :read-refused (:status (run/read-unit h ["-std=gnu23" "-mpc64"] judge-dir "option-refused-run.c"))))
+    (is (= :read-refused (:status u)))
+    (is (re-find #"^option: option -mpc64: not modelled" (str (:message u))))))
+
+(deftest unsigned-bitfields-run
+  ;; K1, a51b's F1 (crops-silent-2-1223): -funsigned-bitfields (and -fno-signed-bitfields) makes a plain integer bit-field
+  ;; unsigned, of any integer type not written signed (a typedef's too, c-decl.cc's grokdeclarator: explicit_signed_p), and
+  ;; leaves _BitInt, _Bool and enumerations alone; gcc 15.2's answers in the file
+  (is (= 0 (sh-status {} "bin/ci" "run" "-funsigned-bitfields" "test/c/judge/unsigned-bitfields-run.c")))
+  (is (= 0 (sh-status {} "bin/ci" "run" "-fno-signed-bitfields" "test/c/judge/unsigned-bitfields-run.c")))
+  (is (= 1 (sh-status {} "bin/ci" "run" "test/c/judge/unsigned-bitfields-run.c"))))
+
 (deftest read-error-prefix-is-not-the-message
   ;; review 053's finding 3: the FILE:LINE:COL: of a read error is not part of the message a dg-error regex matches
   (let [wording {:families [] :wrong-reason {}}
@@ -1853,7 +2206,8 @@
     (is (= :differs (r ["c"] "c/a.c" "c/b.c")))
     (is (= :passes (r ["c"] "c/a.c" "c/a.c")))
     (is (= :not-judged (r ["c"] "c/a.c" "c/n.c")))
-    (is (= :left (r ["c"] "c/n.c" "c/b.c")))
+    ;; n.c is in the (whole) run, its dump missing: not judged, a failing row (4578020a75, fail-open-3-1222)
+    (is (= :unjudged (r ["c"] "c/n.c" "c/b.c")))
     (is (= :left (r ["d"] "c/a.c" "c/b.c")))))
 
 ;; queue 158: a redeclaration through a union parameter, as gcc's type_lists_compatible_p allows it (torture-compile's
@@ -2172,13 +2526,15 @@
     (is (= :passes (r "a.c" "q.c")))
     (is (= :passes (r "a.c" "a.c")))
     (is (= :not-judged (r "a.c" "x.c")))
-    (is (= :left (r "l.c" "b.c")))
+    ;; l.c is in the (whole) run and not through levels 1 and 2: its control could not be judged, a failing row and no control
+    ;; left (results/held?, 4578020a75, fail-open-3-1222); left is one whose corpus was not run
+    (is (= :unjudged (r "l.c" "b.c")))
     (is (= :left (res w ["c"] g {:subject (str b "/a.c") :reference (str b "/b.c")})))))
 
 ;; queue 159: levels 1 and 2 crossed (test/c/controls.edn, :roundtrip-forms and :roundtrip-full) on the texts the run keeps for
 ;; the controls' files (control/): the subject's reread forms against another file's read forms, its :full print against
 ;; another file's original, differ; against its own pass (a control made to pass); a text not kept is not judged; a subject
-;; whose own row does not pass, or a corpus not in the run, leaves it.
+;; whose own row does not pass is not judged either, and a corpus not in the run leaves it.
 (deftest roundtrip-text-controls
   (require 'arbace.repr.c.rtcheck)
   (let [res (resolve 'arbace.repr.c.rtcheck/text-control-result)
@@ -2203,7 +2559,8 @@
       ;; n.c passes its own row but kept nothing; a reference without kept texts
       (is (= :not-judged (r lvl "n.c" "b.c")))
       (is (= :not-judged (r lvl "a.c" "n.c")))
-      (is (= :left (r lvl "l.c" "a.c")))
+      ;; l.c is in the (whole) run, its own row not passing: not judged, a failing row (4578020a75, fail-open-3-1222)
+      (is (= :unjudged (r lvl "l.c" "a.c")))
       (is (= :left (res w ["c"] g {:level lvl :subject (str b "/a.c") :reference (str b "/b.c")}))))
     ;; the read's header units count at level 1, as check-file's comparison counts them
     (put-files w {(str b "/control/b.c.read") "(c/fn main)" (str b "/control/b.c.read-units") "[\"h\"]"})
@@ -2415,7 +2772,7 @@
       (is (= :differs (r "t.c" "u.c")) "the same line, other words")
       (is (= :differs (r "t.c" "v.c")) "the same words, another line")
       (is (= :passes (r "t.c" "t.c")) "its own directives accept it")
-      (is (= :left (r "u.c" "t.c")) "a subject not rejected for its own reason")
+      (is (= :unjudged (r "u.c" "t.c")) "a subject in the run not rejected for its own reason (4578020a75, fail-open-3-1222)")
       (is (= :left (rt/own-control-result w ["d"] {:subject "c/t.c" :reference "c/u.c"})) "a corpus not judged"))
     (let [m (fn [from to] (rt/own-control-result w ["c"] {:subject "c/t.c" :reference "c/t.c" :mutate [from to]}))]
       (is (= :differs (m "auto g" "\nauto g")) "its own directive one line down")
@@ -2764,10 +3121,16 @@
       (is (= [] (dg/msg-mismatch d (r 38))))
       (is (= 1 (count (dg/msg-mismatch d (r 37)))) "another column")
       (is (= [] (dg/msg-mismatch {:msgs {7 ["-:before '_Bool'"]}} (r 3))) "-: no column"))
-    ;; -traditional-cpp
+    ;; -traditional-cpp: refused since c-options-1223 (built as recommended, not ruled by the user: only its #embed rule was
+    ;; modelled, gcc.dg/cpp/embed-4.c); the preprocessor's rule itself kept, read here with the refusal taken off
     (is (:traditional (host/file-config ["-traditional-cpp"] "gnu23")))
     (is (not (:traditional (host/file-config ["-std=c23"] "gnu23"))))
-    (let [r (rd "trad.c" "#if __has_embed(__FILE__ limit(6))\n#endif\n#embed __FILE__ limit (4)\n" ["-traditional-cpp"] :preprocess)
+    (let [text "#if __has_embed(__FILE__ limit(6))\n#endif\n#embed __FILE__ limit (4)\n"
+          r (rd "trad.c" text ["-traditional-cpp"] :preprocess)]
+      (is (= :refused (:status r)))
+      (is (re-find #"^option -traditional-cpp: not modelled" (str (:message r)))))
+    (let [r (dg/read-file h w {:name "trad.c" :read (str w "/trad.c")
+                               :fc (assoc (host/file-config ["-traditional-cpp"] "gnu23") :unsupported [])} :preprocess)
           ts (:all-texts r)]
       (is (= {1 2 3 1} (:lines r)))
       (is (re-find #"1:5: '__has_embed' not supported in traditional C" (first (get ts 1))))
@@ -2910,7 +3273,9 @@
                            ["-std=gnu23" "j2.c" "inline int f (int);\ninline int f (int x) { return __builtin_frobnicate (x); }\n"]
                            ["-std=gnu23" "j3.c" "extern __inline int __attribute__((__gnu_inline__, __always_inline__)) f (int x) { return __builtin_frobnicate (x); }\n"]
                            ["-std=gnu23" "j4.c" "int f (int);\nextern inline __attribute__((gnu_inline)) int f (int x) { return __builtin_frobnicate (x); }\n"]
-                           ["-std=gnu89" "j5.c" "extern inline int f (int x) { return __builtin_frobnicate (x); }\nint f (int);\n"]]
+                           ["-std=gnu89" "j5.c" "extern inline int f (int x) { return __builtin_frobnicate (x); }\nint f (int);\n"]
+                           ;; c-options-1223: -fgnu89-inline's gnu89 inline under gnu23 (the unit's :gnu89-inline)
+                           ["-fgnu89-inline" "j7.c" "extern inline int f (int x) { return __builtin_frobnicate (x); }\nint f (int);\n"]]
             :let [r (build std nm (str text "int main (void) { return 0; }\n"))]]
       (is (= :ok (:status r)) (why r)))
     (refused-as (build "j6.c" (str "inline int f (int x) { return __builtin_frobnicate (x); }\n"
@@ -2922,7 +3287,9 @@
                            ["-std=gnu23" "k3.c" "int f (int);\ninline int f (int x) { return __builtin_frobnicate (x); }\n"]
                            ["-std=gnu23" "k4.c" "inline __attribute__((gnu_inline)) int f (int x) { return __builtin_frobnicate (x); }\n"]
                            ["-std=gnu89" "k5.c" "inline int f (int x) { return __builtin_frobnicate (x); }\n"]
-                           ["-std=gnu89" "k6.c" "extern inline int f (int);\nint f (int x) { return __builtin_frobnicate (x); }\n"]]]
+                           ["-std=gnu89" "k6.c" "extern inline int f (int);\nint f (int x) { return __builtin_frobnicate (x); }\n"]
+                           ;; c-options-1223: j1's text, emitted under -fgnu89-inline (gnu89: an inline definition not extern is external)
+                           ["-fgnu89-inline" "k7.c" "inline int f (int x) { return __builtin_frobnicate (x); }\n"]]]
       (refused-as (build std nm (str text "int main (void) { return 0; }\n")) "__builtin_frobnicate" "f"))
     ;; 854's review r4: the _chk family is refused too (musl has no __memcpy_chk)
     (refused-as (build "h.c" (str "int main (void) { char a[4], b[4] = \"abc\"; volatile int z = 0;"
@@ -3309,7 +3676,31 @@
       (let [unit ((fu "fragment-raise") fr nil)
             lost (update unit :forms (fn [fs] (vec (remove #(str/includes? (pr-str %) ":ctor 200") fs))))]
         (is (= fr ((fu "fragment-lower") unit)))
-        (is (= 2 (count (:cdtors ((fu "fragment-lower") lost)))))))))
+        (is (= 2 (count (:cdtors ((fu "fragment-lower") lost)))))))
+    ;; an object's alias and a function's (their entities' keys: an object's size and alignment too)
+    (put-files w {"a.c" (str "int counter = 5; extern int other __attribute__((alias(\"counter\"))); int f (void) { return other; }\n"
+                             "int g (void) __attribute__((alias(\"f\"))); int main (void) { return g () - 5; }\n")})
+    (let [fr ((resolve 'arbace.c.build/unit-fragment) (run/read-unit h ["-std=gnu23"] w "a.c"))]
+      (is (= [[:k :name :size :align] [:k :name]] (map #(vec (keys (:te %))) (filter :alias (:fcands fr)))))
+      (is (= [:pass ""] (take 2 ((requiring-resolve 'arbace.kernel.llvm/fragment-judge) fr "a.c")))))
+    ;; the weak functions whose address the unit takes (:weak-fns, c-left-3-1223), beside a constructor
+    (put-files w {"f.c" (str "extern int no (void) __attribute__((weak)); int (*p) (void) = no; __attribute__((constructor)) static void a (void) { }\n"
+                             "int main (void) { return no ? no () : 0; }\n")})
+    (let [fr ((resolve 'arbace.c.build/unit-fragment) (run/read-unit h ["-std=gnu23"] w "f.c"))]
+      (is (= [:fns :sts :objs :fcands :weak-fns :cdtors] (vec (keys fr))))
+      (is (= ["no"] (map #(second ((:fns fr) %)) (:weak-fns fr))))
+      (is (= [:pass ""] (take 2 ((requiring-resolve 'arbace.kernel.llvm/fragment-judge) fr "f.c")))))
+    ;; the objects' marks for the link (:weak :obj :tls :common :open :cx, c-real-1223) through it, one with more than eight keys too
+    (put-files w {"o.c" (str "__attribute__((weak)) int w = 1; __attribute__((weak)) _Thread_local int wt = 2; _Thread_local int t = 3; int o[];\n"
+                             "__attribute__((common)) int c; constexpr int k = 4; int n; int main (void) { return w + wt + t + c + k + n + o[0]; }\n")})
+    (let [fr ((resolve 'arbace.c.build/unit-fragment) (run/read-unit h ["-std=gnu23"] w "o.c"))
+          fu (fn [s] (deref (requiring-resolve (symbol "arbace.kernel.llvm" s))))
+          unit ((fu "fragment-raise") fr nil)]
+      (doseq [m [:weak :tls :common :open :cx]] (is (some m (:objs fr)) (str m)))
+      (is (every? :obj (:objs fr)))
+      (is (some #(< 8 (count %)) (:objs fr)))
+      (is (= [:pass ""] (take 2 ((fu "fragment-judge") fr "o.c"))))
+      (is (= fr ((fu "fragment-lower") unit))))))
 
 (deftest dead-code-link
   ;; queue 880 (decision 86; doc/c/SPEC.md §7.8, "Dead code and the link"): C's link counts a reference where gcc 15.2 -O0 keeps
@@ -3865,6 +4256,46 @@
                 (and gm cl (or (= "" gl) (= gl cl)) (str/starts-with? gm cm)))
               (str p ": ci's column is gcc's")))))))
 
+(deftest link-symbols
+  ;; c-real-1223: a symbol several files define: strong over weak, a common one between them, the first of two weak ones, two
+  ;; strong ones refused by name (gcc's -fno-common), a definition gcc emits no body of none; an object as large as the definition
+  ;; taken; an alias its own file's place though the link takes another's; musl's units as a static link pulls them from the
+  ;; archive. Every row in both orders of its files, by both links (link-text's and build-program-direct's texts equal; a row of
+  ;; musl's by the first alone), against gcc 15.2's status and the symbol's size (before, 42 of the 65 rows differed, an object's
+  ;; weakness never read and a reader of the larger one past its end)
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (let [h (host/load-host "test/c/host")
+        root (System/getProperty "user.dir")
+        lib (delay ((requiring-resolve 'arbace.c.runtime/library) h root))
+        w (str root "/.tmp/ci-judge-test-link-symbols")
+        rows (read-string (slurp "test/c/judge/link-symbols.edn"))
+        refused (fn [f] (try (f) (catch arbace.lang.ExceptionInfo x
+                                   (if-let [c (:ci/refused (ex-data x))] {:class c :message (.getMessage x)} (throw x)))))
+        links (fn [us musl]
+                (if musl
+                  (let [r (refused #((resolve 'arbace.c.runtime/link-text) @lib us))] [r r])
+                  [(refused #((resolve 'arbace.c.build/link-text) (mapv (resolve 'arbace.c.build/unit-fragment) us) :own (constantly true)))
+                   (refused #((resolve 'arbace.c.build/program-text) ((resolve 'arbace.c.build/build-program-direct) us :own (constantly true))))]))
+        answer (fn [f text sym]
+                 (if (map? text)
+                   (if (= :link-multiple (:class text))
+                     (str "twice " (-> (:message text) (str/replace #"^the link: (multiple definition of |(a thread-local) definition beside a plain one of )"
+                                                                    (fn [[_ _ t]] (if t "tls " "")))
+                                       (str/replace "," "")))
+                     text)
+                   (do (put-files w {f text})
+                       [(sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" f))
+                        (when sym (some-> (re-find (re-pattern (str "(?m)^\\(static \\d+ (\\d+) \\d+ \\d+ \"" sym "\"\\)$")) text) second parse-long))])))]
+    (is (= 65 (count rows)))
+    (doseq [[i [nm a b m sym ab ba]] (map-indexed vector rows)]
+      (put-files w {"a.c" (str a "\n") "b.c" (str b "\n") "m.c" (str m "\n")})
+      (let [[a b m :as us] (mapv #(run/read-unit h ["-std=gnu23"] w %) ["a.c" "b.c" "m.c"])]
+        (is (= [:ok :ok :ok] (map :status us)) (str nm ": " (keep :message us)))
+        (doseq [[o us want] [["ab" [m a b] ab] ["ba" [m b a] ba]]]
+          (let [[l d] (links us (str/starts-with? nm "musl: "))]
+            (is (= want (answer (str i o ".nodes") l sym)) (str nm ", " o))
+            (is (= l d) (str nm ", " o ": the two links differ"))))))))
+
 (deftest link-884-run
   ;; queue 885 (884's run/, gcc's answers; after-tags 295 and 296, 884's y's): each program read, linked with musl under its id (C's
   ;; link's rule, arbace.c.runtime/check-unresolved: a function and, since queue 885, an object nothing defines refused) and run on
@@ -4318,3 +4749,21 @@
     (is (= :ptr (:k a)))
     (is (true? (:proto (:to a))) ":proto is a boolean")
     (is (= a b) "the same function-pointer type declared twice: equal type maps")))
+
+;; fault-classes-1223: a rounding builtin's integer argument is converted once to the parameter's type, never by way of a double (gcc 15.2),
+;; and a static assertion whose condition the checker does not compute is named, no longer taken as true without a word
+(deftest static-assertions-judged-or-named
+  (let [h (host/load-host "test/c/host") fc (host/file-config ["-std=gnu23"] "gnu23")
+        f (java.io.File. (str (or (System/getenv "TMPDIR") ".tmp") "/static-asserts.c"))
+        judge (fn [cond]
+                (spit f (str "_Static_assert(" cond ", \"\");\n"))
+                (let [un (atom []) path (.getPath f)
+                      [_ errs] (binding [chk/*unjudged* un] (annot/port-dump h fc (rc/read-c (host/config h fc ".") fc path false)))]
+                  (cond-> #{} (seq errs) (conj :false) (seq @un) (conj :named))))]
+    (try
+      (doseq [c ["__builtin_roundevenf(9007199791611905LL) == 9007200328482816.0" "__builtin_roundevenl(9007199254740993LL) == 9007199254740993.0L"
+                 "__builtin_roundevenf(1.4999999999) == 2.0f" "(float)9007199791611905LL == 9007200328482816.0"]]
+        (is (= #{} (judge c)) c)
+        (is (= #{:false} (judge (str "!(" c ")"))) (str "not " c)))
+      (is (= #{:named} (judge "__builtin_ceilf(1.5f) == 7.0f")) "a builtin the checker does not fold")
+      (finally (.delete f)))))

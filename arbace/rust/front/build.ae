@@ -44,18 +44,24 @@
 (def ^:dynamic *expn-sites* nil)   ; RFP38 (a): the expansion's marks -> their root call sites (arbace.rust.front.expand's *sites*)
 (declare closure-def-id-text)
 
+(def ^:dynamic *span-cause*
+  "rust-diff-1223: in a program's run in the virtual file, a macro's span (past the root's lines) to its expansion's root call site, else
+  its tokens' own place (expand/virtual-cause, virtual-origin); else nil"
+  nil)
+(defn root-place "A place in the root file for the span SP" [sp] (or (when (and *span-cause* (vector? sp)) (*span-cause* sp)) sp))
+
 (defn caller-span
   "RFP38 (a): the span a call's caller location is read from, span_as_caller_location's `topmost`: the call of an expansion
   (its expression's mark, lower's :expn-mark) at its outermost macro call's site (ExpnId::expansion_cause, the call sites
   walked to the root's: arbace.rust.front.expand records each mark's root call site), else its own span"
   [x]
-  (or (when-let [m (:expn-mark x)] (some-> (get *expn-sites* m) vec)) (:fn-span x) (:span x)))
+  (root-place (or (when-let [m (:expn-mark x)] (some-> (get *expn-sites* m) vec)) (:fn-span x) (:span x))))
 (def ^:dynamic *fixed-temps-scope* nil)   ; a guard's scope, whose temporaries the sub-branches of an or-pattern share
 (def ^:dynamic *let-vis* nil)   ; the source scope an `if`'s let bindings are visible in (its variable source info's)
 (declare char-text lit-const int-const finish* byte-unesc)
 (def ^:dynamic *guard-vars* #{})   ; the bindings of the enclosing guards (guard_context): their places through their references
 
-(declare span-text ctor-info field-span-of-ty)
+(declare span-text ctor-info ctor-path field-span-of-ty)
 
 (defn- unsupported [what & [x]] (throw (ex-info (str "build: unsupported " what) {:what what :x x})))
 
@@ -422,7 +428,7 @@
       :if (do (record-rvalue-scope-if-borrow! (:then e) blk) (when (:else e) (record-rvalue-scope-if-borrow! (:else e) blk)))
       :match (doseq [a (:arms e)] (record-rvalue-scope-if-borrow! (:body a) blk))
       :call (let [f (:func e)]
-              (when (and (= :path (:kind f)) (= :fn (nth (ctor-info (:path f)) 3 nil)))
+              (when (= :fn (nth (some-> (ctor-path f) ctor-info) 3 nil))
                 (doseq [a (:args e)] (record-rvalue-scope-if-borrow! a blk))))
       nil)))
 
@@ -577,7 +583,7 @@
   [path]
   (let [rd (if (:lang path)
              (when-let [lp (c/lang (:ident (first (:segs path))))] [:ext lp nil])
-             (c/res-def path))]
+             (or (:ctor path) (nth (tc/alias-ctor path) 2 nil) (c/res-def path)))]
     (case (first rd)
       :local
       (let [[_ id k] rd d (c/def-of id)]
@@ -609,6 +615,10 @@
                      (if (number? (second st)) (= "Struct" (:kind (c/def-of (second st)))) (= "Struct" (:kind (get (:adts c/*si*) (second st))))))
             [(second st) 0 (second st) :struct])))
       nil)))
+
+(defn- ctor-path "A value path expression's path, a type-relative one's whole (`El::<u8>::A`), a variant's by its type (`<E>::A`, typeck's :variant); else nil" [f]
+  (case (:kind f) :path (:path f) :type-relative (when (= :path (:kind (:qself f))) (tc/type-relative-path f))
+    :qpath (when-let [rd (:variant (r-of f))] (assoc (:path f) :ctor rd)) nil))
 
 (def ^:dynamic *loops* nil)   ; the enclosing loops and labeled blocks, innermost first
 
@@ -835,11 +845,15 @@
       :type-relative (cond (= :fndef (first ty)) (mk e :zst-literal ty :user-ty (:user-ty (r-of e)) :fspan (:fspan e))
                            ;; queue 600g: an associated constant (`RawVec::<T>::MIN_NON_ZERO_CAP`): NamedConst, as :qpath's
                            (:named-const (r-of e)) (let [[d args] (:named-const (r-of e))] (mk e :named-const ty :def d :args args :user-ty (:user-ty (r-of e)) :fspan (:fspan e)))
+                           (and (= :adt (first ty)) (some-> (ctor-path e) ctor-info))
+                           (let [[adt vi vid] (ctor-info (ctor-path e))] (mk e :adt ty :adt adt :variant vi :vid vid :fields []))
                            :else (unsupported "a type-relative path" (first ty)))
       ;; RF12: a qualified path to a trait's function (`<T as Clone>::clone`): its function item, as a type-relative one's
       :qpath (cond (= :fndef (first ty)) (mk e :zst-literal ty :user-ty (:user-ty (r-of e)) :fspan (:fspan e))
                    ;; RF12: a trait's associated constant (`<T as SizedTypeProperties>::ALIGN`): NamedConst
                    (:named-const (r-of e)) (let [[d args] (:named-const (r-of e))] (mk e :named-const ty :def d :args args :user-ty (:user-ty (r-of e)) :fspan (:fspan e)))
+                   ;; rust-diff-1223: a unit variant by its type (`<E>::W`)
+                   (:variant (r-of e)) (let [[adt vi vid] (ctor-info (ctor-path e))] (mk e :adt ty :adt adt :variant vi :vid vid :fields []))
                    :else (unsupported "a qualified path" (first ty)))
       :unary (case (:op e)
                "-" (cond (not (#{:int :uint :float} (first (ty-of (:expr e)))))
@@ -944,7 +958,7 @@
       :repeat (if (= :array (first ty)) (mk e :repeat ty :value (mirror-expr (:expr e)) :count (nth ty 2)) (unsupported "a repeat of" ty))
       :array (mk e :array ty :fields (mapv mirror-expr (:exprs e)))
       :call (let [f (:func e)]
-              (if-let [[adt vi vid kind] (and (= :path (:kind f)) (= :fn (nth (ctor-info (:path f)) 3 nil)) (ctor-info (:path f)))]
+              (if-let [[adt vi vid kind] (let [k (some-> (ctor-path f) ctor-info)] (when (= :fn (nth k 3 nil)) k))]
                 (mk e :adt ty :adt adt :variant vi :vid vid :fields (vec (map-indexed (fn [i a] [i (mirror-expr a)]) (:args e))))
                 (if-let [[k self-ty targs] (:fn-call (r-of e))]
                   ;; an overloaded call: the Fn trait's method over the callee and the arguments' tuple
@@ -1125,34 +1139,51 @@
 ;; patterns (thir/pattern): {:k :wild|:binding|:constant|:leaf|:variant|:deref|:or :ty T ...}
 (defn- char-const [c t] [:const (str "const " (char-text c)) t (list 'scalar c 4)])
 
+(declare const-num bool-const)
+
+(defn scalar-lit
+  "The constant of literal expression E (a negated one too) of scalar type T" [e t]
+  (let [neg (= :unary (:kind e))] (lit-const (:lit (if neg (:expr e) e)) neg t)))
+
+(def ^:dynamic *pattern-const*
+  "rust-diff-1223: a program's run's (build-run): (F DEF ARGS) the value of the constant a pattern names, const_to_pat's: {:lit EXPR} its
+  expression where that is a literal or a negated one, {:scalar [BITS SIZE]} by const evaluation of its body; nil else"
+  nil)
+
+(defn- const-named
+  "*pattern-const*'s value V at the type T: {:lit EXPR :named CONSTANT}, the constant a scalar's alone; or nil"
+  [v t]
+  (cond (:lit v) {:lit (:lit v) :named (when (#{:int :uint :float :char :bool} (first t)) (scalar-lit (:lit v) t))}
+        (:scalar v) (let [[bits size] (:scalar v) k [:const "" t (list 'scalar bits size)]]
+                      (case (first t)
+                        (:int :uint) {:named (int-const (const-num k) t)}
+                        :bool {:named (bool-const (= 1 bits))}
+                        :char {:named (char-const bits t)}
+                        :float {:named (assoc k 1 (str "const " (const-num k) (second t)))}
+                        nil))))
+
+(declare path-const const-pattern)
+
+(defn- named-const-of
+  "The constant expression X (a path) of a pattern names, of type T, as {:lit EXPR} or {:named CONSTANT}; nil with no *pattern-const* or
+  no value of it (const-pattern's then)"
+  [x t]
+  (when *pattern-const*
+    (let [[d args] (path-const x)]
+      (when (number? d) (const-named (*pattern-const* d args) (if (= :ref (first t)) (nth t 3) t))))))
+
 (defn- pat-expr-const
   "lower_pat_expr's constant: a literal (negated), or a type's MIN or MAX"
   [x t]
   (case (:kind x)
     :lit (lit-const (:lit x) false t)
     :unary (if (and (= "-" (:op x)) (= :lit (:kind (:expr x)))) (lit-const (:lit (:expr x)) true t) (unsupported "a pattern expression" (:op x)))
-    (:path :type-relative)
-    (let [nm (str (or (:ident (:seg x)) (:ident (peek (:segs (:path x))))))
-          [mn mx] (case (first t)
-                    :int (let [n (int-bits (second t))] [(- (pow2 (dec n))) (dec (pow2 (dec n)))])
-                    :uint [0 (dec (pow2 (int-bits (second t))))]
-                    nil)]
-      (cond (and mn (= "MIN" nm)) (int-const mn t)
-            (and mx (= "MAX" nm)) (int-const mx t)
-            (and (= :char (first t)) (= "MAX" nm)) (char-const 0x10FFFF t)
-            ;; RF20: a path to an integer constant (`..MAX_ONE_B`): const evaluation of its expression of literals, the
-            ;; crate's own or (another file's crate-private one) the native interface's value
-            :else (let [rd (when (= :path (:kind x)) (try (c/res-def (:path x)) (catch Throwable _ nil)))
-                        v (when (#{:int :uint} (first t))
-                            (case (first rd)
-                              :local (when (str/starts-with? (str (nth rd 2)) "Const")
-                                       (some-> (:expr (:node (c/def-of (second rd)))) c/const-int-value))
-                              :ext (:value (get (:consts c/*si*) (second rd)))
-                              nil))]
-                    (if (some? v) (int-const v t) (unsupported "a pattern path constant" nm)))))
+    ;; a path to a constant (`..MAX_ONE_B`, `u8::MAX`, `S::MIN..=0`): the value of the one it names, whatever its name
+    (:path :type-relative :qpath)
+    (or (:named (named-const-of x t))
+        (let [[d args] (or (path-const x) (unsupported "a pattern path constant" :path)) c (const-pattern d args t)]
+          (if (= :constant (:k c)) (:value c) (unsupported "a pattern path constant" (:k c)))))
     (unsupported "a pattern expression" (:kind x))))
-
-(declare const-num)
 
 (defn- rest-pat? [p] (= :rest (:kind p)))
 
@@ -1186,16 +1217,10 @@
       (walk (first alts) #(when (= :binding (:k %)) (swap! vars assoc (:name %) (:var %))))
       (into [(first alts)] (map rename (rest alts))))))
 
-(defn lower-pattern [p]
-  (let [r (r-of p)
-        ty (:ty r)
-        inner
-        (case (:kind p)
-          :wild {:k :wild :ty ty}
-          :binding (let [[by-ref m] (or (:mode r) [:no false])]
-                     {:k :binding :ty (if (#{:not :mut} by-ref) (nth ty 3) ty) :var-ty ty :name (:name p) :var (binding-key p) :by-ref by-ref :mutbl m :span (:span p)
-                      :sub (some-> (:sub p) lower-pattern) :primary true})
-          :lit (let [x (:expr p) lit (when (= :lit (:kind x)) (:lit x)) pt (if (= :ref (first ty)) (nth ty 3) ty)]
+(defn- literal-pattern
+  "A literal X as a pattern of type TY (lower_lit, const_to_pat)"
+  [x ty]
+  (let [lit (when (= :lit (:kind x)) (:lit x)) pt (if (= :ref (first ty)) (nth ty 3) ty)]
                  (if (and lit (#{:slice :array} (first pt)) (#{"ByteStr" "ByteStrRaw"} (str (:lit-kind lit))))
                    ;; queue 600g (slice 21g): const_to_pat's valtree_to_pat of a byte string (`b".." =>` on a `&[u8]` or a
                    ;; `&[u8; N]`): a dereference of a slice (array) pattern of the bytes' constants, matched by its length
@@ -1213,7 +1238,109 @@
                      (if (= :ref (first ty))
                        {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
                        ;; (queue 875: the literal's own type beside, as metadata: the types check compares it, the node is as it was)
-                       (with-meta {:k :constant :ty ty :value c} {:lit-tys [(:ty (r-of x))]})))))
+                       (with-meta {:k :constant :ty ty :value c} {:lit-tys [(:ty (r-of x))]}))))))
+
+(declare const-pattern const-num)
+
+(defn- expr-ctor "The constructor a value path or a struct's expression names, ctor-info's" [x]
+  (if (= :struct (:kind x)) (ctor-info (:path x)) (some-> (ctor-path x) ctor-info)))
+
+(defn- path-const
+  "The constant a value path expression X names, [DEF ARGS], or nil"
+  [x]
+  (or (:named-const (r-of x))
+      (let [rd (when (= :path (:kind x)) (try (c/res-def (:path x)) (catch Throwable _ nil)))]
+        (when (and (#{:local :ext} (first rd)) (str/starts-with? (str (nth rd 2 nil)) "Const")) [(second rd) []]))))
+
+(defn- const-expr-pattern
+  "const_to_pat over a constant's initializer X (its results in *res*) at the type T: its value written as a pattern, where X is of
+  literals, integer arithmetic, constructors, tuples, arrays, references and other constants; another is refused by name"
+  [x t]
+  (let [field-ty (fn [vid i] (tc/erase-ty (c/subst (second (nth (tc/all-fields-of-variant vid) i)) (vec (nth t 2)))))
+        ctor (when (#{:path :type-relative :qpath :struct} (:kind x)) (expr-ctor x))
+        ctor-pat (fn [[adt vi vid] fs] (if (tc/enum? adt) {:k :variant :ty t :adt adt :variant vi :vid vid :subpatterns fs} {:k :leaf :ty t :subpatterns fs}))
+        num? (fn [ty] (#{:int :uint} (first ty)))
+        ;; the value of an integer, character or boolean expression, a signed one signed
+        value-of (fn [e] (let [c (const-expr-pattern e (ty-of e))] (if (= :constant (:k c)) (const-num (:value c)) (unsupported "a pattern path constant" (:k c)))))
+        in-range? (fn [v] (let [b (int-bits (second t))] (if (= :int (first t)) (<= (- (pow2 (dec b))) v (dec (pow2 (dec b)))) (<= 0 v (dec (pow2 b))))))
+        wrap (fn [v] (let [b (int-bits (second t)) m (mod v (pow2 b))] (if (and (= :int (first t)) (>= m (pow2 (dec b)))) (- m (pow2 b)) m)))
+        int-pat (fn [v] (if (and v (in-range? v)) {:k :constant :ty t :value (int-const v t)} (unsupported "a pattern path constant" :overflow)))]
+    (cond
+      (#{:paren :group :drop-temps} (:kind x)) (const-expr-pattern (:expr x) t)
+      (and (= :block (:kind x)) (empty? (:stmts (:block x))) (:expr (:block x))) (const-expr-pattern (:expr (:block x)) t)
+      (= :lit (:kind x)) (literal-pattern x t)
+      (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x)))) {:k :constant :ty t :value (lit-const (:lit (:expr x)) true t)}
+      ;; integer arithmetic as rustc's evaluation has it: `<<`'s and `!`'s high bits gone, any other overflow its error
+      (and (= :binary (:kind x)) (num? t))
+      (let [a (value-of (:lhs x)) b (value-of (:rhs x)) sh? (< -1 b (int-bits (second t))) bit (fn [f] (wrap (bigint (f (biginteger a) (biginteger b)))))]
+        (int-pat (case (:op x)
+                   "+" (+ a b) "-" (- a b) "*" (* a b) "/" (when-not (zero? b) (quot a b)) "%" (when-not (zero? b) (rem a b))
+                   "<<" (when sh? (wrap (bigint (.shiftLeft (biginteger a) (int b))))) ">>" (when sh? (bigint (.shiftRight (biginteger a) (int b))))
+                   "&" (bit #(.and ^java.math.BigInteger %1 ^java.math.BigInteger %2)) "|" (bit #(.or ^java.math.BigInteger %1 ^java.math.BigInteger %2))
+                   "^" (bit #(.xor ^java.math.BigInteger %1 ^java.math.BigInteger %2)) nil)))
+      (and (= :unary (:kind x)) (= "-" (:op x)) (= :int (first t))) (int-pat (- (value-of (:expr x))))
+      (and (= :unary (:kind x)) (= "!" (:op x)) (num? t)) (int-pat (wrap (- -1 (value-of (:expr x)))))
+      (and (= :addr-of (:kind x)) (not (:raw x)) (= :ref (first t))) {:k :deref :ty t :sub (const-expr-pattern (:expr x) (nth t 3))}
+      (and (= :tup (:kind x)) (= :tuple (first t))) {:k :leaf :ty t :subpatterns (vec (map-indexed (fn [i [v vt]] [i (const-expr-pattern v vt)]) (map vector (:exprs x) (second t))))}
+      (and (= :array (:kind x)) (#{:array :slice} (first t)))
+      (let [ps (mapv #(const-expr-pattern % (second t)) (:exprs x))]
+        (if (= :array (first t)) {:k :array :ty t :len (count ps) :prefix ps :slice nil :suffix []} {:k :slice :ty t :prefix ps :slice nil :suffix []}))
+      (and ctor (= :const (nth ctor 3)) (not= :struct (:kind x))) (ctor-pat ctor [])
+      (and ctor (= :struct (:kind x)) (nil? (:base x)))
+      (ctor-pat ctor (vec (sort-by first (for [f (:fields x) :let [i (field-index (nth ctor 2) (:ident f))]]
+                                           [i (const-expr-pattern (:expr f) (field-ty (nth ctor 2) i))]))))
+      (and (= :call (:kind x)) (= :fn (nth (when (#{:path :type-relative :qpath} (:kind (:func x))) (expr-ctor (:func x))) 3 nil)))
+      (let [c (expr-ctor (:func x))] (ctor-pat c (vec (map-indexed (fn [i v] [i (const-expr-pattern v (field-ty (nth c 2) i))]) (:args x)))))
+      ;; a cast to an integer: of a unit variant its discriminant, of an integer, a character or a boolean its value, truncated
+      (and (= :cast (:kind x)) (#{:int :uint} (first t)))
+      (let [src (:expr x) st (ty-of src) [adt vi _ k] (when (#{:path :type-relative :qpath} (:kind src)) (expr-ctor src))]
+        (cond (and (number? adt) (= :const k)) {:k :constant :ty t :value (int-const (nth (tc/discriminant-values adt) vi) t)}
+              (#{:int :uint :char :bool} (first st))
+              (int-pat (wrap (bigint (value-of src))))
+              :else (unsupported "a pattern path constant" :cast)))
+      (path-const x) (let [[d args] (path-const x)] (const-pattern d args t))
+      ;; what collect's evaluation of a length takes besides (`size_of::<u32>()`, an `if` of a literal)
+      (and (num? t) (#{:call :if :method} (:kind x))) (let [v (c/const-int-value* x)] (if v (int-pat v) (unsupported "a pattern path constant" (:kind x))))
+      :else (unsupported "a pattern path constant" (:kind x)))))
+
+(def ^:private ^:dynamic *const-pats* "The constants being written as patterns, outermost first" [])
+
+(defn- const-pattern
+  "const_to_pat: the constant D (the crate's, or std's by its path) at ARGS, of the type T, as a pattern; a trait's the impl's"
+  [d args t]
+  (let [[d args] (or (when (seq args)
+                       (let [tr (if (number? d) (let [p (c/def-of (:parent (c/def-of d)))] (when (= "Trait" (:kind p)) (:id p))) (let [p (c/path-parent d)] (when (get (:traits c/*si*) p) p)))]
+                         (when tr (let [r (try (tc/with-solver (if (number? d) (c/def-of d) (first (c/defs))) #(tc/resolve-assoc-fn tr d (vec args))) (catch Throwable _ nil))]
+                                    (if (:def r) [(:def r) (:args r)] (unsupported "a pattern path constant" :trait-item))))))
+                     [d args])
+        nm (if (number? d) (second (:data (c/def-of d))) (c/path-name d))
+        std-value (when (string? d) (:value (get (:consts c/*si*) d)))
+        prim? (and (string? d) (re-find #"^core::(num|(legacy_int_modules::)?[iu](8|16|32|64|128|size))::" d))
+        bits (when (#{:int :uint} (first t)) (int-bits (second t)))]
+    (cond (and *pattern-const* (number? d) (#{:int :uint :float :char :bool} (first t)) (:named (const-named (*pattern-const* d args) t)))
+          {:k :constant :ty t :value (:named (const-named (*pattern-const* d args) t))}
+          (and (integer? std-value) bits) {:k :constant :ty t :value (int-const std-value t)}
+          (and prim? bits (= "MIN" nm)) {:k :constant :ty t :value (int-const (if (= :int (first t)) (- (pow2 (dec bits))) 0) t)}
+          (and prim? bits (= "MAX" nm)) {:k :constant :ty t :value (int-const (dec (pow2 (if (= :int (first t)) (dec bits) bits))) t)}
+          (and (string? d) (= :char (first t)) (= "MAX" nm)) {:k :constant :ty t :value (char-const 0x10FFFF t)}
+          (or (string? d) (> (count *const-pats*) 32) (some #{[d args]} *const-pats*)) (unsupported "a pattern path constant" (str (if (string? d) d nm)))
+          :else (let [df (c/def-of d) x (:expr (:node df))]
+                  (when-not x (unsupported "a pattern path constant" nm))
+                  (binding [*const-pats* (conj *const-pats* [d args]) *res* (tc/body-results df)]
+                    (c/in-def d (const-expr-pattern x t)))))))
+
+(defn lower-pattern [p]
+  (let [r (r-of p)
+        nc (when (and (= :path (:kind p)) (:value p)) (named-const-of (:value p) (:ty r)))
+        p (if-let [l (:lit nc)] (assoc p :kind :lit :expr l) p)   ; (a &str's, a byte string's: the literal's own pattern)
+        ty (:ty r)
+        inner
+        (case (:kind p)
+          :wild {:k :wild :ty ty}
+          :binding (let [[by-ref m] (or (:mode r) [:no false])]
+                     {:k :binding :ty (if (#{:not :mut} by-ref) (nth ty 3) ty) :var-ty ty :name (:name p) :var (binding-key p) :by-ref by-ref :mutbl m :span (:span p)
+                      :sub (some-> (:sub p) lower-pattern) :primary true})
+          :lit (cond-> (literal-pattern (:expr p) ty) nc (vary-meta dissoc :lit-tys))
           :range (let [lo (if (:lo p) (pat-expr-const (:lo p) ty) :neg-inf)
                        hi (if (:hi p) (pat-expr-const (:hi p) ty) :pos-inf)
                        end (if (:incl p) :incl :excl)]
@@ -1228,17 +1355,22 @@
             ;; RF13e: a path to the crate's integer constant (`UNUSED =>`): const_to_pat's constant, its value as const
             ;; evaluation gives its expression of literals
             {:k :constant :ty ty :value (int-const v ty)}
+          (if-let [v (:named nc)] {:k :constant :ty ty :value v}
+          (if-let [c (when-let [[d args] (some-> (:value p) path-const)]
+                       (try (const-pattern d args ty) (catch Throwable e (when-not (:const-fields r) (throw e)))))]
+            c
           (if-let [cf (:const-fields r)]
             ;; queue 600b: a newtype struct's constant (`constants::DW_UT_compile =>`): const_to_pat's leaf of its field's constant
             {:k :leaf :ty ty :subpatterns (mapv (fn [[i v fty]] [i {:k :constant :ty fty :value (int-const v fty)}]) cf)}
-          (let [[adt vi vid] (or (ctor-info (:path p)) (unsupported "a pattern path" (:path p)))
+          ;; (a variant by a qualified path, `<u8 as Has>::E::V`: its expression's)
+          (let [[adt vi vid] (or (when-let [v (some-> (:value p) r-of :variant)] (ctor-info {:ctor v})) (ctor-info (:path p)) (unsupported "a pattern path" (:path p)))
                 subs (case (:kind p)
                        :tuple-struct (tuple-subpats (:pats p) (count (tc/all-fields-of-variant vid)))
                        :struct (mapv (fn [f] [(field-index vid (:ident f)) (lower-pattern (:pat f))]) (:fields p))
                        [])]
             (if (tc/enum? adt)
               {:k :variant :ty ty :adt adt :variant vi :vid vid :subpatterns subs}
-              {:k :leaf :ty ty :subpatterns subs}))))
+              {:k :leaf :ty ty :subpatterns subs}))))))
           (:ref :box) {:k :deref :ty ty :sub (lower-pattern (:pat p))}
           :or {:k :or :ty ty :pats (or-canonical (mapv lower-pattern (:pats p)))}
           :slice (let [ps (:pats p)
@@ -1380,11 +1512,32 @@
     "u" (String. (Character/toChars (Integer/parseInt (subs s 3 (dec (count s))) 16)))
     s))
 
+(defn round-bits
+  "The bits of the format of EB exponent bits and MB fraction bits nearest to the exact X (a BigDecimal), ties to even, a subnormal
+  and an infinity where the format says so: rounded once (fault-classes-1223: a value taken by way of a double had been rounded twice)."
+  [^java.math.BigDecimal x eb mb]
+  (let [two (fn [k] (.shiftLeft java.math.BigInteger/ONE (int k)))
+        bias (dec (bit-shift-left 1 (dec eb))) inf (.shiftLeft ^java.math.BigInteger (.subtract ^java.math.BigInteger (two eb) java.math.BigInteger/ONE) (int mb))
+        a (.abs x) sc (.scale a) u (.unscaledValue a)
+        [n d] (if (neg? sc) [(.multiply u (.pow java.math.BigInteger/TEN (- sc))) java.math.BigInteger/ONE] [u (.pow java.math.BigInteger/TEN sc)])
+        ;; n / d against 2^k
+        cmp (fn [k] (if (neg? k) (.compareTo (.shiftLeft ^java.math.BigInteger n (int (- k))) ^java.math.BigInteger d) (.compareTo ^java.math.BigInteger n (.shiftLeft ^java.math.BigInteger d (int k)))))]
+    (bigint
+      (.add ^java.math.BigInteger (if (neg? (.signum x)) (two (+ eb mb)) java.math.BigInteger/ZERO)
+            (if (zero? (.signum a))
+              java.math.BigInteger/ZERO
+              (let [k (- (.bitLength ^java.math.BigInteger n) (.bitLength ^java.math.BigInteger d)) k (if (neg? (cmp k)) (dec k) k)
+                    e (max k (- 1 bias)) sh (- mb e)
+                    n (if (pos? sh) (.shiftLeft ^java.math.BigInteger n (int sh)) n) d (if (neg? sh) (.shiftLeft ^java.math.BigInteger d (int (- sh))) d)
+                    qr (.divideAndRemainder ^java.math.BigInteger n ^java.math.BigInteger d) q (aget qr 0) c (.compareTo (.shiftLeft ^java.math.BigInteger (aget qr 1) 1) ^java.math.BigInteger d)
+                    q (if (or (pos? c) (and (zero? c) (.testBit ^java.math.BigInteger q 0))) (.add ^java.math.BigInteger q java.math.BigInteger/ONE) q)]
+                (.min ^java.math.BigInteger inf (.add (.shiftLeft (biginteger (+ e bias -1)) (int mb)) ^java.math.BigInteger q))))))))
+
 (defn- float-text
   "rustc_apfloat's Display (ieee.rs, `{}`: width 3, precision 2 + PRECISION*59/196: 9 for f32, 17 for f64) as MIR prints
   a float constant: the exact decimal digits of the value (the low ones past the precision's bits discarded), rounded to
   the precision half up, plain unless the exponent's padding passes the width, else `D.DDDE+N`"
-  [^double d bits]
+  [^double d bits & [me]] ; ME: a value no double holds, its significand and binary exponent
   (cond (Double/isNaN d) "NaN"
         (Double/isInfinite d) (if (pos? d) "+Inf" "-Inf")
         (zero? d) (if (neg? (Math/copySign 1.0 d)) "-0" "0")
@@ -1394,9 +1547,9 @@
               raw (Double/doubleToRawLongBits (Math/abs d))
               be (bit-and (bit-shift-right raw 52) 0x7ff)
               frac (bit-and raw 0xfffffffffffff)
-              [m e] (if (zero? be) [frac -1074] [(bit-or frac (bit-shift-left 1 52)) (- be 1075)])
-              tz (Long/numberOfTrailingZeros m)
-              m (biginteger (bit-shift-right m tz)) e (+ e tz)
+              [m e] (or me (if (zero? be) [frac -1074] [(bit-or frac (bit-shift-left 1 52)) (- be 1075)]))
+              m (biginteger m) tz (.getLowestSetBit m)
+              m (.shiftRight m tz) e (+ e tz)
               [sig exp] (cond (zero? e) [m 0]
                               (pos? e) [(.shiftLeft ^java.math.BigInteger m (int e)) 0]
                               :else [(.multiply ^java.math.BigInteger m (.pow (biginteger 5) (int (- e)))) e])
@@ -1443,33 +1596,18 @@
         txt (str/replace txt "_" "")
         txt (str/replace txt #"f(16|32|64|128)$" "")]
     (cond
-      ;; RF12: f16 and f128 (core's `0.0f16`): the value as a double (exact for the literals core writes) in the format's
-      ;; IEEE encoding, rounded to nearest even
+      ;; RF12: f16 and f128 (core's `0.0f16`): the literal's value in the format's IEEE encoding, rounded once to nearest even
       (#{"f16" "f128"} n)
-      (let [d (Double/parseDouble txt) d (if neg (- d) d)
-            [eb mb] (if (= n "f16") [5 10] [15 112])
-            bias (dec (bit-shift-left 1 (dec eb)))
-            sign (if (neg? (Math/copySign 1.0 d)) 1 0)
-            ad (Math/abs d)
-            bits (cond
-                   (zero? ad) 0
-                   (Double/isInfinite ad) (* (bigint (dec (bit-shift-left 1 eb))) (.pow (biginteger 2) (int mb)))
-                   :else
-                   (let [raw (Double/doubleToRawLongBits ad)
-                         e (- (bit-and (bit-shift-right raw 52) 0x7ff) 1023)
-                         m (bit-or (bit-and raw 0xfffffffffffff) (bit-shift-left 1 52))   ; 53 significant bits
-                         ;; the significand to MB fraction bits: shift by 52 - MB (rounded half to even when narrowing)
-                         sh (- 52 mb)
-                         frac (if (neg? sh)
-                                (.shiftLeft (biginteger m) (int (- sh)))
-                                (let [q (bit-shift-right m sh) r (bit-and m (dec (bit-shift-left 1 sh))) half (bit-shift-left 1 (dec sh))]
-                                  (biginteger (if (or (> r half) (and (= r half) (odd? q))) (inc q) q))))
-                         be (+ e bias)]
-                     (+ (* (bigint be) (.pow (biginteger 2) (int mb))) (- (bigint frac) (.pow (biginteger 2) (int mb))))))
-            bits (+ (bigint bits) (if (= 1 sign) (.pow (biginteger 2) (int (+ eb mb))) 0))]
-        [:const (str "const " (float-text d (if (= n "f16") 16 128)) n) t (list 'scalar bits (if (= n "f16") 2 16))])
+      (let [[eb mb] (if (= n "f16") [5 10] [15 112])
+            two (fn [k] (.pow (biginteger 2) (int k)))
+            mag (round-bits (java.math.BigDecimal. txt) eb mb)
+            [be frac] [(quot mag (two mb)) (rem mag (two mb))]
+            me (when (pos? mag) [(if (zero? be) frac (+ frac (two mb))) (- (max be 1) (dec (bit-shift-left 1 (dec eb))) mb)])
+            d (cond (zero? mag) 0.0 (= be (dec (two eb))) Double/POSITIVE_INFINITY :else 1.0) d (if neg (- d) d)
+            bits (if neg (+ mag (two (+ eb mb))) mag)]
+        [:const (str "const " (float-text d (if (= n "f16") 16 128) me) n) t (list 'scalar bits (if (= n "f16") 2 16))])
       (= n "f32")
-      (let [f (float (Double/parseDouble txt)) f (if neg (- f) f)]
+      (let [f (Float/parseFloat txt) f (if neg (- f) f)]
         [:const (str "const " (float-text (double f) 32) "f32") t (list 'scalar (bit-and (long (Float/floatToRawIntBits f)) 0xffffffff) 4)])
       :else
       (let [d (Double/parseDouble txt) d (if neg (- d) d)]
@@ -3826,6 +3964,18 @@
        (mir/print-body b)))
 
 
+(defn- impl-suffix
+  "collect/*distinct-paths*' suffix of an impl D's name `<impl at FILE:L:C: L:C>`, one place for every call of the macro that wrote
+  it: {K} for its place K among the parent's impls of that place, none for the first"
+  [d]
+  (when c/*distinct-paths*
+    (get (or @c/*distinct-paths*
+             (reset! c/*distinct-paths*
+                     (into {} (for [[_ ds] (group-by (juxt :parent #(span-text (:span (:node %)))) (filter #(= :impl (first (:data %))) (c/defs)))
+                                    [i x] (map-indexed vector (sort-by :disamb ds)) :when (pos? i)]
+                                [(:id x) (str "{" i "}")]))))
+         (:id d))))
+
 (defn mir-name
   "A body's name as write_mir_pretty prints it: its def path, an impl as `<impl at FILE:L:C: L:C>`"
   [d]
@@ -3839,7 +3989,7 @@
       ;; (RF13d: a const or static item nested in a function too: `<impl at ..>::from_nanos::NANOS_PER_SEC`)
       (and p (or (#{"Fn" "AssocFn"} (:kind d)) (str/starts-with? (str (:kind d)) "Const") (str/starts-with? (str (:kind d)) "Static"))
            (#{"Fn" "AssocFn"} (:kind p)))
-      (str (mir-name p) "::" (second (:data d)))
+      (str (mir-name p) "::" (c/data-sym d))
       (and p (str/starts-with? (str (:kind p)) "Impl") (sequential? (:span (:node p))))
       (let [[l1 c1 l2 c2] (:span (:node p))
             ;; def_span: an impl's header, to its self type (its where clause) when the item's text is the root file's
@@ -3854,7 +4004,7 @@
         (let [pp (c/def-of (:parent p))
               ;; RF13b: an impl inside a function (`write_default`'s Guard): the function's own MIR name first
               pre (if (and pp (#{"Fn" "AssocFn"} (:kind pp))) (mir-name pp) (binding [c/*in-value* true] (c/print-def-path (:parent p) [])))]
-          (str pre (when (seq pre) "::") "<impl at " (span-text [l1 c1 l2 c2]) ">::" (second (:data d)))))
+          (str pre (when (seq pre) "::") "<impl at " (span-text [l1 c1 l2 c2]) ">" (impl-suffix p) "::" (c/data-sym d))))
       :else (binding [c/*in-value* true] (c/print-def-path (:id d) [])))))
 
 (defn build-discriminant
@@ -3903,7 +4053,7 @@
                  (if (map? e) (r e) x))
          :index (let [b (r (:expr x))
                       b (if (and (map? b) (= :addr-of (:kind b)) (not (:raw b))) (r (:expr b)) b)
-                      i (c/const-int-value (r (:index x)))]
+                      i (c/const-int-value (r (:index x)) "usize")]
                   (if (and (map? b) (= :array (:kind b)) (:exprs b) i (< i (count (:exprs b)))) (r (nth (:exprs b) i)) x))
          :field (let [b (r (:expr x)) f (str (:ident x))]
                   (cond (and (map? b) (= :struct (:kind b)) (nil? (:base b)))
@@ -4073,7 +4223,7 @@
   mutability/check-init), the first error by its place (rustc's borrowck emits its buffered errors sorted by span)"
   [thir params]
   (when (and *refuse-unresolved* *unsafety-unit*)
-    (let [at (fn [e] (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e)))
+    (let [at (fn [e] (root-place (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e))))
           es (concat (mutability/check thir params)
                      (mutability/check-init thir {:overflow (boolean (:check-overflow (st)))
                                                   :uninhabited-adt? uninhabited-adt? :needs-drop? needs-drop?}))

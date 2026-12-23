@@ -18,7 +18,7 @@
 (set! *unchecked-math* true)
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the layout: a state is 16 registers, the flags, the mark that control did not go away, 16 vector registers and 256 bytes of memory
+;; the layout: a state is 16 registers, the flags, the mark that control did not go away, 16 vector registers, 256 bytes of memory and MXCSR
 
 (def ^:private gprs '[RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15])
 (def ^:private flag-bits '{CF 0 PF 2 AF 4 ZF 6 SF 7 DF 10 OF 11})
@@ -27,9 +27,12 @@
 (def ^:private in-at 0x20000000)
 (def ^:private ^:dynamic *x87* "Whether x87's instructions are judged: a state then holds x87's too, in the 108 bytes of frstor and fnsave. x86i has none of them." false)
 (def ^:private ^:dynamic *control* "Whether a mutant is judged: a corner that its table no longer has is then not sought for long." false)
+(def ^:private ^:dynamic *modes*
+  "Whether SSE's records are judged with MXCSR drawn, its rounding, its masks and what it has raised: by the processor alone, as x86i rounds to nearest only. Elsewhere it is 0x1F80." false)
 (def ^:private ^:dynamic *tries* "How many times a state that traps is sought for the sides that are missing." 4)
-(def ^:private x87-at 656)
-(defn- state-size ^long [] (if *x87* 768 656))
+(def ^:private mxcsr-at 656)
+(def ^:private x87-at 664)
+(defn- state-size ^long [] (if *x87* 776 664))
 (def ^:private flags-at 128)
 (def ^:private goes-at 136)
 (def ^:private xmm-at 144)
@@ -52,6 +55,7 @@
    (concat [(at "MOV64rm" 'RSI in-pointer) (enc "MOV32ri" 'EDI cur) (enc "MOV32ri" 'ECX (quot (state-size) 8)) (enc "CLD")
             ((:encode a/isa) '{:insn "MOVSQ" :ops [RDI RSI nil] :mods [:rep]}) (at' "MOV64mr" in-pointer 'RSI)
             (enc "MOV64ri32" 'RSP (+ (long cur) (long flags-at))) (enc "POPF64")]
+           [(enc "LDMXCSR" nil 1 nil (+ (long cur) (long mxcsr-at)) nil)]
            (when *x87* [(enc "FRSTORm" nil 1 nil (+ (long cur) (long x87-at)) nil)])
            (for [i (range 16)] (at "MOVUPSrm" (xmm i) (+ (long cur) (long xmm-at) (* 16 (long i)))))
            (for [[i r] (map-indexed vector gprs)] (at "MOV64rm" r (+ (long cur) (* 8 (long i))))))))
@@ -59,7 +63,7 @@
 (defn- tail "The state saved and written." []
   (bytes-of-all
    (concat (for [[i r] (map-indexed vector gprs)] (at' "MOV64mr" (+ (long cur) (* 8 (long i))) r))
-           [(enc "MOV64ri32" 'RSP stack) (enc "PUSHF64") (enc "POP64rmm" nil 1 nil (+ (long cur) (long flags-at)) nil) (enc "CLD")]
+           [(enc "MOV64ri32" 'RSP stack) (enc "PUSHF64") (enc "POP64rmm" nil 1 nil (+ (long cur) (long flags-at)) nil) (enc "CLD") (enc "STMXCSR" nil 1 nil (+ (long cur) (long mxcsr-at)) nil)]
            ;; an exception that is not masked is raised here, if by nothing before
            (when *x87* [(enc "WAIT") (enc "FSAVEm" nil 1 nil (+ (long cur) (long x87-at)) nil)])
            (for [i (range 16)] (at' "MOVUPSmr" (+ (long cur) (long xmm-at) (* 16 (long i))) (xmm i)))
@@ -165,6 +169,15 @@
           m (bit-and (.nextLong r) (long (pick r [-1 -1 -0x800 -0x400 -0x10000000000 -0x8000000000])))]
       (join-80 [(if (.nextBoolean r) e (+ 0x8000 e)) (bit-or m Long/MIN_VALUE)]))))
 (def ^:private x87-cells '[FCW FEX TOP FTW FC0 FC1 FC2 FC3])
+(defn- mxcsr-word "One with every exception masked, or some of them, whatever is raised: SSE's do not wait." [^Random r]
+  (bit-or (bit-shift-left (.nextInt r 4) 13) (bit-shift-left (if (.nextBoolean r) (.nextInt r 64) 63) 7) (if (.nextBoolean r) 0 (.nextInt r 64))))
+(defn- mxcsr-cells [w] {'MXCSR (bit-and (long w) 0xFFC0) 'MXE (bit-and (long w) 63)})
+(defn- near-least "128 bits: two doubles or four floats that are denormal, or so near that a product of two or a small part of one is." [^Random r]
+  (let [n (fn [] (if (.nextBoolean r)
+                   (bit-or (bit-shift-left (.nextInt r 2) 63) (bit-shift-left (long (pick r [0 0 0 1 2 511 512 0x3FE 0x3FF 0x36A 0x369])) 52) (if (.nextBoolean r) (bit-shift-right (.nextLong r) 12) 0))
+                   (let [f (fn [] (bit-or (bit-shift-left (.nextInt r 2) 31) (bit-shift-left (long (pick r [0 0 0 1 2 63 64 126 127])) 23) (if (.nextBoolean r) (.nextInt r 0x800000) 0)))] (bit-or (bit-shift-left (long (f)) 32) (long (f))))))
+        u (fn [v] (.and (biginteger v) (biginteger 18446744073709551615N)))]
+    (.or (.shiftLeft ^BigInteger (u (n)) 64) ^BigInteger (u (n)))))
 (def ^:private fprs '[FPR0 FPR1 FPR2 FPR3 FPR4 FPR5 FPR6 FPR7])
 (defn- control-word "One with every exception masked, or some of them, but always those of EX, which are raised." [^Random r ex]
   (bit-or 0x40 (bit-and 63 (long ex)) (if (zero? (.nextInt r 4)) (.nextInt r 64) (if (and *few* (.nextBoolean r)) 47 63)) (bit-shift-left (.nextInt r 32) 8)))
@@ -256,6 +269,7 @@
         ends (when (.nextBoolean r) (corners insn)) u64 (fn [v] (.and (biginteger v) (biginteger 18446744073709551615N)))
         rs (into {} (concat (for [g gprs] [g (number r)])
                             (for [v xmms] [v (if ends (.or (.shiftLeft ^BigInteger (u64 (pick r ends)) 64) ^BigInteger (u64 (pick r ends))) (vector-number r))])))
+        least (and *modes* (.nextBoolean r)) rs (if least (into rs (for [v xmms] [v (near-least r)])) rs)
         rs (cond-> rs
              (stack-users insn) (assoc 'RSP (+ (long scratch) 128))
              (= insn "LEAVE64") (assoc 'RBP (+ (long scratch) 128))
@@ -293,6 +307,10 @@
       ;; the exchange that happens
       (when (and (re-find #"^CMPXCHG" insn) (.nextBoolean r)) (.putLong bb (int (- place (long scratch))) (long (get rs 'RAX))))
       (when (and *x87* mem) (x87-memory! r insn (some (fn [[_ type c]] (when (= 5 c) type)) (:ops (get (:insns (x/table)) insn))) bb (- place (long scratch)) x87))
+      (when (and *modes* mem)
+        (let [o (int (- place (long scratch)))]
+          (cond (= insn "LDMXCSR") (.putInt bb o (unchecked-int (bit-or (long (mxcsr-word r)) (long (case (.nextInt r 8) 0 0x8000 1 0x40 2 (bit-shift-left 1 (+ 16 (.nextInt r 16))) 0)))))
+                least (let [^BigInteger v (near-least r)] (.putLong bb o (.longValue v)) (when (<= (+ o 16) (long mem-size)) (.putLong bb (+ o 8) (.longValue (.shiftRight v 64))))))))
       (case goes-by :memory (word place) :stack (word (get rs 'RSP)) nil))
     (when-let [rs (when (and (or (not= far (cell-of t base)) (nil? far)) (or (nil? far) (nil? index) (not= far (cell-of t index)))
                (or (nil? index) (not= (cell-of t base) (cell-of t index)))
@@ -301,7 +319,7 @@
                     (if (and (re-find #"^IDIV" insn) (zero? (.nextInt r 3)))
                       (least-quotient t rs insn ops mem (when mem (.getLong (.order (ByteBuffer/wrap bs) ByteOrder/LITTLE_ENDIAN) (int (- place (long scratch))))))
                       rs))]
-      (merge rs x87 {'FS fs-base 'GS 0 :memory bs}
+      (merge rs x87 (mxcsr-cells (if *modes* (mxcsr-word r) 0x1F80)) {'FS fs-base 'GS 0 :memory bs}
              (into {} (for [f (keys flag-bits)] [f (if (= f 'DF) (if (zero? (.nextInt r 4)) 1 0) (.nextInt r 2))]))))))
 
 (defn- goes-by [insn]
@@ -338,7 +356,7 @@
         met? (fn [want cm] (seq (filter (fn [[key side]] (contains? (get cm key) side)) want)))]
     (loop [tries 0 why nil]
       ;; (a search of x87's draws `searched` states a time, and is asked again)
-      (if (= tries (if (and want *x87*) 5 60)) why
+      (if (= tries (cond (and want *x87*) 5 (and want *modes*) 10 :else 60)) why
           (let [res (try
                       (let [ops (or given (binding [*few* (boolean want)] (operands t r insn rec))) len (count (encode ops)) ops (fixed ops len) bs (encode ops)
                             back ((:decode a/isa) {:bytes bs :off 0 :addr here})
@@ -346,7 +364,7 @@
                                 (throw (ex-info "its bytes are another instruction's" {:asm/class :judge})))
                             built (atom {})
                             c {:insn insn :ops ops :mods mods :mem mem :goes-by (goes-by insn) :to (+ here len skip) :next (+ here len) :bytes bs
-                               :ss (binding [m/*corners* built] (m/instance t insn ops mods {:pc here :next (+ here len)}))}]
+                               :ss (binding [m/*corners* built] (m/instance t insn ops mods {:pc here :next (+ here len) :known (if *modes* {} '{MXCSR 0x1F80})}))}]
                         (when-let [[_ why] (some #(when (= 'refuse (first %)) %) (:ss c))] (throw (ex-info why {:asm/class :judge :none true})))
                         ;; OUT the states kept, WANT what is still sought of them; a block is filled with any
                         (loop [k 0 out [] want (not-empty want)]
@@ -386,7 +404,7 @@
   the states that do not trap, met; what tells why when a row that can
   trap gives none."
   [t insn seed pinned others]
-  (when (some (fn [r] (some #(and (symbol? %) (or (re-matches #"trap|aligned|divide.*" (name %)) (and *x87* (traps-in t %)))) (concat (vals (:params r)) (tree-seq coll? seq (:body r))))) (get (:rows t) insn))
+  (when (some (fn [r] (some #(and (symbol? %) (or (re-matches #"trap|aligned|divide.*" (name %)) (and (or *x87* *modes*) (traps-in t %)))) (concat (vals (:params r)) (tree-seq coll? seq (:body r))))) (get (:rows t) insn))
     (let [here (+ (long code-at) (long (lead-size 1))) most (long *tries*) c (choice t (Random. (hash [seed insn :trap])) insn [] here 1 true)]
       (if-not (map? c) [c]
         (loop [cs [c] j 0]
@@ -462,7 +480,7 @@
         (let [pinned (get pins insn {})
               one (fn [place mods i d & [want given]] (binding [*directed* d] (choice t (Random. (hash [seed insn mods i d])) insn mods (+ (long place) lead) n false want given)))
               [cs place none] (loop [todo (for [mods (distinct (map :mods (get (:rows t) insn))) i (range v) d (directions insn)] [(vec (sort (map (comp keyword name) mods))) i d])
-                                     place place cs [] none none]
+                                     place place cs [] none (if (seq (get (:rows t) insn)) none (assoc none insn "it has no row in the table"))]
                                 (if-let [[[mods i d] & more] (seq todo)]
                                   (let [c (one place mods i d)]
                                     (if (map? c)
@@ -549,6 +567,7 @@
       (.putLong data 1)
       (doseq [v xmms :let [v (biginteger (get s v))]] (.putLong data (.longValue v)) (.putLong data (.longValue (.shiftRight v 64))))
       (.put data ^bytes (:memory s))
+      (.putLong data (bit-or (long (get s 'MXCSR)) (long (get s 'MXE))))
       (when *x87* (.put data ^bytes (x87-image s))))
     (.put h (byte-array (map unchecked-byte [0x7f 0x45 0x4c 0x46 2 1 1 0 0 0 0 0 0 0 0 0])))
     (doseq [v [2 62]] (.putShort h (short v)))
@@ -575,21 +594,24 @@
         (assoc (into (into (into (if *x87* (x87-read b (+ p (long x87-at))) {}) (zipmap gprs (map #(.getLong b (int (+ p (* 8 (long %))))) (range)))) (for [[f i] flag-bits] [f (if (bit-test fl i) 1 0)]))
                      (for [i (range 16) :let [at (+ p (long xmm-at) (* 16 (long i))) u #(.and (biginteger (.getLong b (int %))) (biginteger 18446744073709551615N))]]
                        [(nth xmms i) (.or (.shiftLeft ^BigInteger (u (+ at 8)) 64) ^BigInteger (u at))]))
-               :goes (= 1 (.getLong b (int (+ p (long goes-at))))) :memory m)))))
+               :mxcsr (bit-and 0xffffffff (.getInt b (int (+ p (long mxcsr-at))))) :goes (= 1 (.getLong b (int (+ p (long goes-at))))) :memory m)))))
 (defn- differs "The cells the statements E and the state GOT give otherwise, those with no defined value aside: [[CELL STATEMENTS GOT] ...]." [e got]
   (cond
     (nil? got) [[:nothing]]
     (:elsewhere e) [[:memory (:elsewhere e) :the-state's]]
     :else
-      (let [m ^bytes (:memory got) bs (:bytes e)]
-        (vec (concat (for [c (concat gprs xmms (keys flag-bits) (when *x87* (concat x87-cells fprs))) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
+      (let [m ^bytes (:memory got) bs (:bytes e) sse (mxcsr-cells (:mxcsr got))]
+        (vec (concat (for [c '[MXCSR MXE] :when (not= (get e c) (get sse c))] [c (get e c) (get sse c)])
+                      (for [c (concat gprs xmms (keys flag-bits) (when *x87* (concat x87-cells fprs))) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
                      (when (not= (boolean (:goes e)) (:goes got)) [[:goes (boolean (:goes e)) (:goes got)]])
                      (for [i (range mem-size) :let [w (get bs (+ (long scratch) (long i))) g (bit-and 0xff (aget m i))] :when (not (or (= w g) (= w :undefined)))]
                                [(+ (long scratch) (long i)) w g]))))))
 (defn- buffer [f] (let [b (java.nio.file.Files/readAllBytes (.toPath (File. (str f))))] (.order (ByteBuffer/wrap b) ByteOrder/LITTLE_ENDIAN)))
 
 (def ^:private stops "What the processor ends a program with, 128 and the signal, by a trap's words."
-  {"x87: an exception that is not masked is left to the next waiting instruction, which this table does not model" 136 "division error" 136 "an undefined instruction" 132 "a breakpoint" 133 "a privileged instruction" 139 "misaligned" 139})
+  {"x87: an exception that is not masked is left to the next waiting instruction, which this table does not model" 136 "SSE: an exception that is not masked" 136 "a reserved bit of MXCSR" 139
+   ;; the processor goes on
+   "SSE: denormal numbers taken for zero, or flushed to it, have no meaning here" 0 "division error" 136 "an undefined instruction" 132 "a breakpoint" 133 "a privileged instruction" 139 "misaligned" 139})
 
 (defn- run-both [exe work x86i]
   [[:processor (run-program [exe] (str work "/native.out"))] (when x86i [:x86i (run-program [x86i "run" exe] (str work "/x86i.out"))])])
@@ -604,6 +626,11 @@
 
 (defn- x87? "Whether INSN is one of x87's: the opcodes d8 to df, and fwait's." [insn]
   (let [{:keys [map opcode]} (get (:insns (x/table)) insn)] (boolean (and (= "OB" map) opcode (or (<= 0xd8 (long opcode) 0xdf) (= 0x9b opcode))))))
+
+(defn- sse?
+  "Whether a row of INSN has to do with MXCSR, itself or by a definition." [t insn]
+  (let [has? (fn has? [x] (some #(or ('#{MXCSR MXE} %) (when-let [[_ body] (get (:defs t) %)] (has? body))) (filter symbol? (tree-seq coll? seq x))))]
+    (boolean (some (fn [r] (has? [(vals (:params r)) (:body r)])) (get (:rows t) insn)))))
 
 (defn- judge-part
   "The table's records INSNS (and the FUNCTIONS, if FUNCTIONS?; the name of one's file: them alone) judged with V choices of operands and N states each, the FUNCTIONS with 4 N states, and the traps.
@@ -628,16 +655,21 @@
           tbad (when traps? (trapping traps work x86i))]
       {:choices (count cs) :states (reduce + (map (comp count :states) cs)) :traps (if traps? (count traps) 0) :none none :gaps gaps
        :met (vec (for [[x cs] (group-by :insn cs) :let [cm (corners-of cs)] c (keys (get pins x)) :when (some (fn [[key vs]] (and (= 2 (count vs)) (= c (k/pr-data key)))) cm)] [x c])) :status [["the processor" s1] ["x86i" s2]]
+       :judged (into (sorted-set) (map :insn) cs)
        :records (count (distinct (map :insn (remove #(str/ends-with? (:insn %) ".edn") cs))))
        :bad (into bad tbad)})))
 
 (defn judge
-  "`judge-part` of the records INSNS, nil: all and the functions: x87's by themselves, by the processor alone."
+  "`judge-part` of the records INSNS, nil: all and the functions: x87's by themselves, by the processor alone, and SSE's a second time in every mode, the same."
   [t {:keys [insns] :as opts}]
   (let [all (or insns (sort (keys (:rows t))))
-        one (fn [x87 names f?] (when (or f? (seq names)) (binding [*x87* x87] (judge-part t (cond-> (assoc opts :insns names :functions? f?) x87 (assoc :x86i nil))))))
-        [a b] [(one false (remove x87? all) (nil? insns)) (one true (filter x87? all) false)]]
-    (if (and a b) (into {} (for [k (keys a)] [k (if (number? (k a)) (+ (long (k a)) (long (k b))) (into (k a) (k b)))])) (or a b))))
+        one (fn [x87 modes names f?] (when (or f? (seq names)) (binding [*x87* x87 *modes* modes] (judge-part t (cond-> (assoc opts :insns names :functions? f?) (or x87 modes) (assoc :x86i nil))))))
+        ;; these set the mode: judged where it is drawn
+        control? #{"LDMXCSR" "STMXCSR"} sse (filter #(sse? t %) all)
+        parts (remove nil? [(one false false (remove #(or (x87? %) (control? %)) all) (nil? insns)) (one true false (filter x87? all) false) (one false true sse false)])]
+    ;; a record of two parts is one
+    (cond-> (reduce (fn [a b] (into {} (for [k (keys a)] [k (cond (number? (k a)) (+ (long (k a)) (long (k b))) (= k :gaps) (merge-with into (k a) (k b)) :else (into (k a) (k b)))]))) parts)
+      (next parts) (update :records #(- (long %) (count (remove control? sse)))))))
 
 (def ^:private mutants
   "The table with one fault each: [NAME WHAT [RECORD ...] CHANGE CELL V], the cell in which the processor must then differ (:status: a signal; :byte: one of
@@ -738,7 +770,16 @@
       #(update-in % [:defs 'by-quotient 1] (fn go [x] (cond (= x '(and u8 ok (denormal-80 z))) '(denormal-80 z) (seq? x) (apply list (map go x)) :else x))) nil]
      ["tags" "a zero's tag a number's" ["FSTENVm"] #(update-in % [:defs 'tag 1] (fn [[i c [j z one more] e]] (list i c (list j z 0 more) e))) :byte 12]
      ["unmasked" "an exception that is not masked passed over" ["DIV_F64m"] (definition 'raise '(set FEX (or u64 FEX f))) :nothing 24]
-     ["exact and tiny" "underflow that is not masked only when inexact" ["ADD_FST0r"] (definition 'tiny '(do dn)) :nothing 60]]))
+     ["exact and tiny" "underflow that is not masked only when inexact" ["ADD_FST0r"] (definition 'tiny '(do dn)) :nothing 60]
+     ;; MXCSR's (§46.9)
+     ["four to the nearest" "the mode ignored by one operation, four floats' sum" ["ADDPSrr"] (definition 'single '(settled f32 u32 (word a n) (word b n) (op f32 (word a n) (word b n)))) nil]
+     ["whole to the nearest" "the mode ignored by one conversion" ["CVTSD2SIrr_Int"] (definition 'nearest '(rint F z)) nil]
+     ["SSE's down for up" "the two directed modes exchanged" ["SQRTSDr_Int"] (definition 'sse '(and u64 (shr u64 0x1230 (mul u64 (and u64 (shr u64 MXCSR 13) 3) 4)) 15)) nil]
+     ["not sticky" "flags that only the last operation sets" ["ADDSDrr_Int"] #(update-in % [:defs 'flags! 1] (fn go [x] (cond (= x '(or u64 MXE f)) 'f (seq? x) (apply list (map go x)) :else x))) 'MXE]
+     ["SSE's unmasked" "an exception that is not masked passed over" ["DIVSDrr_Int"] (definition 'flags! '(set MXE (or u64 MXE f))) :nothing 24]
+     ["SSE's exact and tiny" "underflow that is not masked only when inexact" ["ADDSDrr_Int" "ADDPSrr"] (definition 'small '(do r)) :nothing 40]
+     ["SSE's denormal operand" "DE not raised" ["MULSDrr_Int"] (definition 'denormal 0) 'MXE 12]
+     ["a quiet less" "less, of a NaN, that raises nothing" ["CMPSDrri_Int"] (arm 'mask-exc 1 '(exc (feq F x y))) 'MXE 12]]))
 
 (defn controls "[[NAME WHAT OK DETAIL] ...]: each mutant judged by the processor alone, which must differ, in the cell named." [t opts]
   (vec (for [[n what insns change cell v] mutants
@@ -774,11 +815,21 @@
                  :when (not (and (= who :processor) (or (empty? d) (some #{insn} (apply concat (vals vendors-rows))))))]
              (assoc b 3 d)))))
 
+(defn- unjudged
+  "Of the records NAMED for a partial run, a line for each that it has not judged, by name: NONE {RECORD WHY}, a key the record's name or that and more (its
+  modifiers), and JUDGED, the names that had a state. A run that is asked for a record and does not judge it is no pass, whatever the reason."
+  [named none judged]
+  (vec (for [x (distinct named)
+             :let [why (some (fn [[k why]] (when (or (= k x) (str/starts-with? (str k) (str x " "))) why)) none)]
+             :when (or why (not (contains? (set judged) x)))]
+         (str x " is named and not judged: " (or why "no state was made for it")))))
+
 (defn- unlisted
   "What the lists by name do not hold of `judge`'s answer, a line each: KNOWN {RECORD WHY}, those not judged; the corners neither met nor pinned, and the pins met.
-  WHOLE: every record was asked for, so that one listed as not judged must be among them."
-  [{:keys [none gaps met]} known whole]
-  (concat (when whole (concat (for [[x why] none :when (not= why (get known x))] (str x " is not judged: " why))
+  NAMED: the records a partial run was asked for, each of which must have been judged; nil, every record was, so that one listed as not judged must be among them."
+  [{:keys [none gaps met judged]} known named]
+  (concat (if (seq named) (unjudged named none judged)
+              (concat (for [[x why] none :when (not= why (get known x))] (str x " is not judged: " why))
                               (for [[x why] known :when (not (contains? none x))] (str x " is judged, and stands among those that are not"))))
           (for [[x ws] gaps [key side] ws] (str x " a corner's side not met, and not pinned: " side " " (k/pr-data (k/pr-data key))))
           (for [[x c] met] (str x " a corner pinned as never met, and met: " c))))
@@ -788,11 +839,14 @@
   [t opts r known]
   (let [one (fn [insn pins] (judge t (assoc opts :insns [insn] :pins pins :x86i nil :traps? false))) [x why] (first known) judged (first (remove (:none r) (sort (keys (:rows t)))))
         corner (first (sort (keys (get (:pins opts) "BSF32rr"))))]
-    (vec (for [[n what lines words] [["unlisted" "a record not judged left out of its list" (unlisted r (dissoc known x) true) (str x " is not judged: " why)]
-                                     ["listed" "a judged record listed as not" (unlisted r (assoc known judged "x") true) (str judged " is judged, and stands among those that are not")]
-                                     ["unpinned" "a corner no state meets left out of the pins" (unlisted (one "BSF32rr" (update (:pins opts) "BSF32rr" dissoc corner)) known false) "BSF32rr a corner's side not met, and not pinned: true "]
-                                     ["pinned" "a corner pinned that a state meets" (unlisted (one "BSF32rr" (assoc-in (:pins opts) ["BSF32rr" "[:if \"(ne T a 0)\"]"] "x")) known false)
+    (vec (for [[n what lines words] [["unlisted" "a record not judged left out of its list" (unlisted r (dissoc known x) nil) (str x " is not judged: " why)]
+                                     ["listed" "a judged record listed as not" (unlisted r (assoc known judged "x") nil) (str judged " is judged, and stands among those that are not")]
+                                     ["unpinned" "a corner no state meets left out of the pins" (unlisted (one "BSF32rr" (update (:pins opts) "BSF32rr" dissoc corner)) known ["BSF32rr"]) "BSF32rr a corner's side not met, and not pinned: true "]
+                                     ["pinned" "a corner pinned that a state meets" (unlisted (one "BSF32rr" (assoc-in (:pins opts) ["BSF32rr" "[:if \"(ne T a 0)\"]"] "x")) known ["BSF32rr"])
                                       "BSF32rr a corner pinned as never met, and met: "]
+                                     ["rowless" "a record named whose row is taken out"
+                                      (unlisted (judge (update t :rows dissoc "ADD32rr") (assoc opts :insns ["ADD32rr" "SUB32rr"] :x86i nil :traps? false)) known ["ADD32rr" "SUB32rr"])
+                                      "ADD32rr is named and not judged: it has no row in the table"]
                                      ["vendor" "a processor of another vendor, and three differences, of which one is its bsf's"
                                       [(str/join " " (map (fn [[who c]] (str (name who) " " (:insn c)))
                                                           (set-aside "GenuineIntel" (for [[who insn] [[:processor "BSF32rr"] [:x86i "BSF32rr"] [:processor "ADD32rr"]]] [who {:insn insn} {} [['RAX 1 2]] {}]))))]
@@ -817,7 +871,7 @@
         {:keys [choices states traps none gaps status bad records] :as r} (update (judge t opts) :bad (partial set-aside v'))
         ;; what is not judged is what is known not to be, by name and by why
         known (into {} (for [[why xs] (read-string (slurp (str root "/test/core/mach/amd64-unjudged.edn"))) x xs] [x why]))
-        unknown (unlisted r known (empty? insns))
+        unknown (unlisted r known (seq insns)) named (if (seq insns) (unjudged insns none (:judged r)) [])
         stopped (for [[who st] status :when (not (contains? #{0 nil} st))] (str who " ended with " st))
         cs (when controls? (into (controls t opts) (when (empty? insns) (list-controls t opts r known))))]
     (println "   the processor:" v')
@@ -832,6 +886,6 @@
     (println "   corners:" (count (mapcat val pins)) "pinned in" (count pins) "records," (count (mapcat val gaps)) "sides not met and not pinned")
     (doseq [w (concat stopped unknown)] (println "   FAIL" w))
     (doseq [[n what ok d] cs] (println (str "   " (if ok "ok  " "FAIL") " control " n ": " what ": " d)))
-    (println (str "core.asm amd64 meaning: " records " records, " choices " instructions, " states " states and " traps " that trap; "
+    (println (str "core.asm amd64 meaning: " (when (seq insns) (let [n (count (distinct insns))] (str (- n (count named)) " of the " n " records named were judged; "))) records " records, " choices " instructions, " states " states and " traps " that trap; "
                   (count bad) " differ; " (count cs) " controls, " (count (remove #(nth % 2) cs)) " failed"))
     (when (or (seq bad) (seq stopped) (seq unknown) (some #(not (nth % 2)) cs)) (System/exit 1))))

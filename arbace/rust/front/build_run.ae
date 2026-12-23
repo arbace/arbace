@@ -12,7 +12,7 @@
     -main FRONT-DIR RECORD OUT NAME [--panic-abort]   RECORD the helper's mono dump; OUT the dump with our bodies; prints
                                                        one line per body (ours, or the record's and why)"
   (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.mir :as mir] [arbace.rust.front.mono :as mono]
-            [arbace.rust.front.mono-check :as mc]
+            [arbace.rust.front.mono-check :as mc] [arbace.rust.front.typeck :as tc] [arbace.rust.front.passes :as passes]
             [arbace.rust.front.build :as build] [arbace.rust.front.collect :as c] [arbace.string :as str])
   (:import [java.io File]))
 
@@ -150,12 +150,38 @@
 
 (defn- bytes->int [bs] (reduce (fn [acc b] (+ (* acc 256) b)) 0N (reverse bs)))
 
+(defn- half->double
+  "An f16's bits as the double that holds its value"
+  [u]
+  (let [u (long u) e (bit-and (bit-shift-right u 10) 31) f (bit-and u 1023)
+        m (cond (= e 31) (if (zero? f) Double/POSITIVE_INFINITY Double/NaN) (zero? e) (Math/scalb (double f) (int -24)) :else (Math/scalb (double (+ 1024 f)) (int (- e 25))))]
+    (if (bit-test u 15) (- (double m)) (double m))))
+
+(defn- double->half
+  "The f16 bits nearest to the double D (a sum, product or quotient of f16s rounded to double and then here is rounded as once: 53 >= 2*11+2)"
+  [^double d]
+  (cond (Double/isNaN d) 0x7e00
+        (Double/isInfinite d) (if (pos? d) 0x7c00 0xfc00)
+        :else (+ (build/round-bits (java.math.BigDecimal. d) 5 10) (if (and (zero? d) (neg? (Math/copySign 1.0 d))) 0x8000 0))))
+
+(defn- frem
+  "`%` on floats, IEEE's truncated remainder as LLVM's frem and rustc_apfloat's c_fmod: exact, the dividend's sign on a zero
+  (fault-classes-1223: arbace.core's rem is n - q*d, rounded, `5e300 % 3.0` its 0)"
+  ^double [^double a ^double b]
+  (cond (or (Double/isNaN a) (Double/isNaN b) (Double/isInfinite a) (zero? b)) Double/NaN
+        (or (Double/isInfinite b) (zero? a)) a
+        :else (Math/copySign (.doubleValue (.remainder (java.math.BigDecimal. a) (java.math.BigDecimal. b))) a)))
+
 (defn- scalar-val
   "A scalar's value (a bigint, or a double/float for a float) from its little-endian bytes"
   [[k bits] bs]
   (let [u (bytes->int bs)]
     (case k
-      :float (if (= bits 32) (Float/intBitsToFloat (unchecked-int (long u))) (Double/longBitsToDouble (.longValue (biginteger u))))
+      :float (case (long bits)
+               16 (half->double u)
+               32 (Float/intBitsToFloat (unchecked-int (long u)))
+               64 (Double/longBitsToDouble (.longValue (biginteger u)))
+               (throw (ex-info "promoted: an f128's value" {})))
       :int (if (>= u (reduce * 1N (repeat (dec bits) 2N))) (- u (reduce * 1N (repeat bits 2N))) u)
       u)))
 
@@ -164,7 +190,12 @@
   [[k bits] v]
   (let [n (quot bits 8)]
     (if (= k :float)
-      (le-bytes (if (= bits 32) (bit-and (long (Float/floatToRawIntBits (float v))) 0xffffffff) (bigint (biginteger (Double/doubleToRawLongBits (double v))))) n)
+      ;; (a double past a float's range is its infinity, and an operation on floats taken in double is rounded here as once, 53 >= 2*24+2)
+      (le-bytes (case (long bits)
+                  16 (double->half (double v))
+                  32 (bit-and (long (Float/floatToRawIntBits (unchecked-float (double v)))) 0xffffffff)
+                  64 (bigint (biginteger (Double/doubleToRawLongBits (double v))))
+                  (throw (ex-info "promoted: an f128's value" {}))) n)
       (le-bytes (mod (bigint v) (reduce * 1N (repeat bits 2N))) n))))
 
 (defn- f->int
@@ -252,7 +283,7 @@
 (declare iface-const-value eval-local-const slice-len-fn?)
 (declare ^:dynamic *type-layout*)
 (def ^:dynamic *local-const-call*
-  "rust-pack-2-1223: within a program static's evaluation (a run without a record), (fn [ID ARGS VALS]) the value of a call of the
+  "rust-pack-2-1223: within a program static's evaluation (a run without a record; rust-diff-1223: and a program constant's), (fn [ID ARGS VALS]) the value of a call of the
   program's own const fn ID at ARGS, by its built body, as *const-call* is a library's; else nil: such a call is refused"
   nil)
 
@@ -347,6 +378,35 @@
     (boolean (or (re-find #"(^|::)[A-Z][A-Za-z0-9_]*(::<[^>]*>)?::[A-Z][A-Za-z0-9_]*$" nm)
                  (and (seq adt) (let [n (strip-generic-args nm) a (strip-generic-args adt)]
                                   (and (str/starts-with? n (str a "::")) (not (str/includes? (subs n (+ 2 (count a))) "::")))))))))
+
+(declare eval-promoted)
+
+(defn pattern-const
+  "rust-diff-1223: build/*pattern-const* of program N: the value of constant D at ARGS (const_to_pat's), its instance's by
+  mono/const-instance, a literal's expression or a scalar by const evaluation of its body; the constants its body names in turn. OPTS
+  build-const's"
+  [n opts d args]
+  (when (number? d)
+    (when-let [[d' args'] (if (= *fault* "rf-const-default") [d args] (mono/const-instance n d args))]
+      (when (number? d')
+        (let [def (c/def-of d') x (loop [x (:expr (:node def))] (if (#{:paren :group} (:kind x)) (recur (:expr x)) x))]
+          (if (or (= :lit (:kind x)) (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x)))))
+            {:lit x}
+            (try
+              (let [args' (vec (remove c/region? args')) b (build/build-const def opts)
+                    b (if (seq args') (mono/instantiate-runtime n b args') b)
+                    lc (fn [_ tyf v] (let [[d2 as] (:nc (meta v))]
+                                       (if (string? d2) (or (iface-const-value d2) (when (empty? as) (eval-local-const d2 #{})))
+                                           (let [w (pattern-const n opts d2 as)]
+                                             (cond (:scalar w) (apply list 'scalar (:scalar w))
+                                                   (:lit w) (let [[_ _ _ v] (build/scalar-lit (:lit w) (:tc (meta tyf)))] v))))))
+                    {:keys [bytes relocs ty]} (binding [*const-call* nil *arg-values* nil]
+                                                (eval-promoted b nil nil nil (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil))) nil
+                                                               (fn [tyf] (mono/type-layout-form n tyf)) lc true))]
+                (when (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes)) {:scalar [(bytes->int bytes) (count bytes)]}))
+              (catch Throwable e
+                (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "pattern-const" d (.getMessage e))))
+                nil))))))))
 
 (defn eval-promoted
   "RF11 (RF10's slice 5's first part): a promoted constant's body evaluated as rustc's CTFE evaluates it into its allocation, for
@@ -535,12 +595,15 @@
                       kd (sk rv dst-ty)
                       cmp (fn [f] (val-bytes [:bool 8] (if (f) 1 0)))
                       fl? (= :float (first ka))
-                      arith (fn [f] (val-bytes kd (if fl? (if (= 32 (second ka)) (float (f (float x) (float y))) (f (double x) (double y))) (f x y))))]
+                      arith (fn [f] (val-bytes kd (f x y)))
+                      ;; (on doubles, primitive: a division by zero an infinity or a NaN)
+                      farith (fn [op] (let [p (double x) q (double y)]
+                                        (val-bytes kd (case op "Add" (+ p q) "Sub" (- p q) "Mul" (* p q) "Div" (/ p q) "Rem" (frem p q)))))]
                   (when (and (#{"Div" "Rem"} op) (not fl?) (zero? y)) (no "a division by zero" rv))
                   {:ty dst-ty :align (scalar-align (quot (second kd) 8))
-                   :bytes (case op
-                            "Add" (arith +) "Sub" (arith -) "Mul" (arith *)
-                            "Div" (arith (if fl? / quot)) "Rem" (arith (if fl? (fn [p q] (if (= 32 (second ka)) (float (rem (float p) (float q))) (rem (double p) (double q)))) rem))
+                   :bytes (case (if (and fl? (#{"Add" "Sub" "Mul" "Div" "Rem"} op)) "float" op)
+                            "float" (farith op)
+                            "Add" (arith +) "Sub" (arith -) "Mul" (arith *) "Div" (arith quot) "Rem" (arith rem)
                             "BitAnd" (val-bytes kd (.and (biginteger x) (biginteger y)))
                             "BitOr" (val-bytes kd (.or (biginteger x) (biginteger y)))
                             "BitXor" (val-bytes kd (.xor (biginteger x) (biginteger y)))
@@ -578,7 +641,10 @@
                    (let [k (sk rv (:ty va)) x (scalar-val k (:bytes va))]
                      {:ty dst-ty :align (:align va)
                       :bytes (case op
-                               "Neg" (val-bytes k (if (= :float (first k)) (if (= 32 (second k)) (float (- (float x))) (- (double x))) (- x)))
+                               "Neg" (if (= :float (first k))
+                                       ;; (the sign bit alone, a NaN's too: rustc_apfloat's change_sign)
+                                       (let [bs (vec (:bytes va))] (update bs (dec (count bs)) #(bit-xor (long %) 0x80)))
+                                       (val-bytes k (- x)))
                                "Not" (if (= :bool (first k)) (val-bytes k (if (zero? x) 1 0)) (val-bytes k (.not (biginteger x))))
                                (no (str "a unop " op) rv))}))))
         cast (fn [rv]
@@ -646,8 +712,12 @@
                  {:ty tyf :align (scalar-align (quot (second kd) 8))
                   :bytes (case kind
                            "IntToInt" (val-bytes kd x)
-                           "IntToFloat" (val-bytes kd (if (= 32 (second kd)) (float (.doubleValue (biginteger x))) (.doubleValue (biginteger x))))
-                           "FloatToFloat" (val-bytes kd (if (= 32 (second kd)) (float x) (double x)))
+                           "IntToFloat" ;; (rounded once, to the target: `9007199791611905i64 as f32`)
+                                        (case (long (second kd))
+                                          16 (le-bytes (build/round-bits (bigdec x) 5 10) 2)
+                                          32 (val-bytes kd (.floatValue (biginteger x)))
+                                          (val-bytes kd (.doubleValue (biginteger x))))
+                           "FloatToFloat" (val-bytes kd (double x))
                            "FloatToInt" (val-bytes kd (f->int kd x))
                            (no (str "a cast " kind) rv))})))))))))]
     ;; (queue 600c: a loop evaluated as CTFE runs it, each block visit counted, 20000 at most: repeat_u16's `while`, the
@@ -1031,6 +1101,8 @@
                         "field" (or (:tc (meta (nth e 2 nil))) (try (mono/form->ty (nth e 2 nil)) (catch Throwable _ nil)))
                         "downcast" t
                         ("index" "cindex") (when (#{:array :slice} (first t)) (second t))
+                        ;; rust-diff-1223: a run of an array's elements left by a pattern's moves (open_drop_for_array)
+                        "subslice" (when (#{:array :slice} (first t)) (passes/subslice-tc t e))
                         nil)))
                   (:tc (meta (:ty (nth locals (second p) nil))))
                   (drop 2 p)))))
@@ -1329,7 +1401,12 @@
                                ;; allocation read in place (`(indirect ALLOC 0)`: codegen's alloc-const! reads a scalar or a
                                ;; pair from its bytes, a memory value by reference), as rustc's codegen takes a constant's
                                ;; interned allocation
-                               (if-let [w (when-let [cw (:const-whole facts)]
+                               (if-let [w (when-let [cw (when (or (:const-whole facts) (:local-const facts))
+                                                         ;; rust-diff-1223: a library constant's, then a program's own (`const A:
+                                                         ;; [i64; 2]`, indexed at run time; a generic impl's array)
+                                                         (fn [text tyf v]
+                                                           (or (when-let [cw (:const-whole facts)] (cw text tyf v))
+                                                               (when-let [lc (:local-const facts)] (let [w (lc text tyf v)] (when (map? w) w))))))]
                                             (let [n (atom 0)
                                                   da (fn [{:keys [bytes align relocs] :as v}]
                                                        (let [a (str "allocK" (Math/abs (long (hash (second x)))) "n" (swap! n inc))]
@@ -1391,7 +1468,10 @@
                  ;; C6-4 (a): the drop's glue, drop_glue::<T> of the dropped local's type when it needs drop (facts' :drop-glue,
                  ;; mono's drop-glue-symbol); none (nil) codegen reads as no drop at all: a plain branch
                  drop (let [[_ p target u r d pd] t
-                            ty (when (and (:drop-glue facts) (seq? p)) (drop-place-ty (:locals ours) p))
+                            ty (when (and (:drop-glue facts) (seq? p))
+                                 ;; rust-diff-1223: a place whose type is unknown was dropped by nothing, in silence
+                                 (or (drop-place-ty (:locals ours) p)
+                                     (throw (ex-info (str "a drop of a place of unknown type: " (pr-str p) " in " (:name ours)) {:refused :drop-place}))))
                             g (when ty (try (if (= "1" (System/getenv "RF_DROP_GLUE_TRACE"))
                                               ;; C1: what the glue's needs_drop assumed without knowing, printed
                                               (binding [build/*needs-drop-unknown* (atom [])]
@@ -4795,10 +4875,16 @@
                   c/*native-sigs* (if (System/getenv "RF_CORE_PACK") {} (native-sigs))
                   ;; queue 600c (board 600c-5): the attributes a function item's type text reads (#[target_feature])
                   c/*fn-attrs* (fn [d] (when (string? d) (get mono/*native-attrs* d)))]
-          (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))
+          (binding [bc/*virtual-spans* (not= *fault* "rf-one-span")
+                    bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))
                     bc/*no-bodies* (boolean warm)
+                    tc/*pattern-values* (boolean record-less?)
+                    build/*pattern-const* (when record-less? (fn [d args] (pattern-const n {:overflow-checks true :edition 2024} d args)))
+                    ;; rust-diff-1223: two items of one name (in two blocks, by a macro's two calls) told apart by their paths
+                    c/*distinct-paths* (when (not= *fault* "rf-same-names") (atom nil))
                     build/*static-bytes-defer-own* record-less?
                     build/*refuse-unresolved* record-less?
+                    tc/*refuse-calls* record-less?
                     bc/*fn-inline-consts* record-less?]
           (bc/build-program front-dir n
             (fn [bodies]
@@ -5089,7 +5175,7 @@
                     ;; built as make_shim does (C6's mono/fnptr-shim-instance, closure-shim-instance, clone-shim-instance), judged
                     ;; against the record's shim of its symbol (pack-compare) and taken when equal, else the record's with the
                     ;; difference named (`record-kept NAME (KIND ..)`); (c) the glue of their drops (glue-more)
-                    rounds (when (or (seq glue-shims) (seq core-insts))
+                    rounds (when (or (seq glue-shims) (seq core-insts) record-less?)
                              ;; (a local closure in a shim's types written as the record writes it: `(closure "main::{closure#2}" ..)`,
                              ;; as plan-run's instances take them, its upvars known: closure-run-bindings)
                              (with-bindings (assoc (closure-run-bindings facts closure-form)
@@ -5103,7 +5189,8 @@
                                      ;; (the program's bodies as the run's codegen takes them: after the passes, so that a call a
                                      ;; runtime pass made is among them, ElaborateDrops' `<Box<u64> as Drop>::drop` of a box whose
                                      ;; contents moved out, which the collector's walk of the built body did not see)
-                                     prog-bodies (vec (for [[_ b] bodies :when b]
+                                     prog-named (vec (for [[nm b] bodies :when b]
+                                                      [nm
                                                         (or (when-let [st (:stages b)]
                                                               (let [lp (last (filter #(contains? st %) (map first @(requiring-resolve 'arbace.rust.front.passes/pipeline))))
                                                                     bk ((requiring-resolve 'arbace.rust.front.passes/body-key) b)
@@ -5112,8 +5199,14 @@
                                                                 (when (and r (not (:error r)))
                                                                   (assoc r :promoted-bodies (into {} (for [[kk pb] (get st lp) :when (and (str/starts-with? kk pre) (not (:error pb)))]
                                                                                                        [(:promoted pb) pb]))))))
-                                                            b)))
-                                     shim-seen (java.util.HashSet.)
+                                                            b)]))
+                                     ;; (rust-diff-1223: with no record, the instances of the program's generic functions too: `f(x)` in
+                                     ;; `once::<{closure}>`, F: FnOnce, calls the closure's ClosureOnceShim, which the body of F names not)
+                                     prog-bodies (into (mapv second prog-named)
+                                                       (when record-less?
+                                                         (let [named (into {} prog-named)]
+                                                           (for [[_ [base args]] (:instances facts) :let [b (get named base) i (when b (try (mono/instantiate-runtime n b args) (catch Throwable _ nil)))] :when i] i))))
+                                     shim-seen (java.util.HashSet. ^java.util.Collection (vec (keep :sym plan-shims)))
                                      shim-kinds #{"fnptr-shim" "closure-once-shim" "vtable-shim" "clone-shim"}
                                      ;; (a library constant's exported body, each def once, under plan-run's bindings as lib-unit's in-lib
                                      ;; gives them: const-operand-bodies' lookup)
@@ -5132,15 +5225,20 @@
                                      ;; (RF_ROUNDS_TRACE=1: each round's roots and drop shims' calls, `debug rounds K ..` lines)
                                      trace? (System/getenv "RF_ROUNDS_TRACE")
                                      shim-of (fn [[d args sym kind]]
-                                               (let [rec (get by-sym sym)]
-                                                 (when (and rec (str/starts-with? (str (:instance rec)) "Shim(") (.add shim-seen sym))
+                                               ;; (rust-diff-1223: with no record nothing judges a shim: the closures' as `&dyn Fn` or a
+                                               ;; function pointer takes them, which left the module without them, refused)
+                                               (let [rec (if record-less? {:name (str d (pr-str args)) :symbol sym} (get by-sym sym))]
+                                                 (when (and rec (or record-less? (str/starts-with? (str (:instance rec)) "Shim(")) (.add shim-seen sym))
                                                    (let [b (try (:body (case kind
                                                                          "fnptr-shim" (mono/fnptr-shim-instance n d args)
                                                                          "clone-shim" (mono/clone-shim-instance n args)
                                                                          (mono/closure-shim-instance n kind args)))
                                                                 (catch Throwable e (swap! lines conj (str "record-kept " (:name rec) " (the " kind ": " (why e) ")")) nil))
-                                                         k (when b (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
+                                                         k (when (and b (not record-less?)) (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
                                                      (cond (nil? b) nil
+                                                           record-less?
+                                                           (do (swap! lines conj (str "shim " kind " " (:name rec) " (built natively, unjudged)"))
+                                                               {:rec rec :def d :args args :body b :kind kind :sym sym :plan true})
                                                            (pack-equal? (first k))
                                                            (do (swap! lines conj (str "pack-compare-shim " (name (first k)) " " kind " " (:name rec) " " (pr-str args)))
                                                                {:rec rec :def d :args args :body b :kind kind :sym sym})
@@ -5204,7 +5302,7 @@
                     core-insts (or (:insts rounds) core-insts)
                     glue-shims (into (vec glue-shims) (:glues rounds))
                     shim-items (into plan-shims (:shims rounds))
-                    core-f (when (or (seq core-insts) (seq glue-shims))
+                    core-f (when (or (seq core-insts) (seq glue-shims) (seq shim-items))
                              (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts)) mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
                                        mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
                                        build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
@@ -5241,6 +5339,8 @@
                                                                                                (re-find #"::\{constant#\d+\}$" (str nm)))))))]
                                             [(str "const " nm) b]))
                     const-by-def (into {} (for [[_ b _] bodies :when (and b (= :const (:kind b)) (number? (:id (:def b))))] [(:id (:def b)) b]))
+                    ;; rust-diff-1223: the program's functions a constant calls
+                    fn-by-def (into {} (for [[_ b _] bodies :when (and b (map? (:def b)) (number? (:id (:def b))) (= :const-fn (:const-kind b)))] [(:id (:def b)) b]))
                     ;; K2 (G8): an inline const of a `const _` item by its owner's id where the text is several's (two `const _`
                     ;; items' `_::{constant#0}`, rustc's own text for both: its disambiguator printed only when verbose)
                     anon-by-owner (into {} (for [[t bs] (group-by first (for [[nm b _] bodies :when (and b (= :anon-const (:kind b)) (number? (:id (:def b))))]
@@ -5248,6 +5348,12 @@
                                                  :when (> (count bs) 1)]
                                              [t (into {} (for [[_ id b] bs] [id b]))]))
                     const-vals (atom {})
+                    unit-variant (fn [tyf vidx fields]
+                                   (let [l (try (mono/type-layout-form n tyf)
+                                                ;; a layout mono refuses: the record's, as the module's table takes it
+                                                (catch Throwable e (or (get rec-layouts (second tyf))
+                                                                       (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
+                                     (variant-bytes l vidx fields)))
                     local-const (fn local-const [text0 tyf v]
                                  (let [own (when-let [m (get anon-by-owner text0)] (get m *const-owner*))
                                        text (if own [text0 *const-owner*] text0)]
@@ -5263,7 +5369,9 @@
                                                    ;; kept by the builder)
                                                    (when-let [[d args] (:nc (meta v))]
                                                      (when (number? d)
-                                                       (when-let [[d' args'] (mono/resolve-const n d args)]
+                                                       ;; rust-diff-1223: and a trait's default value, and an inherent impl's constant
+                                                       ;; (`W::<i32, 4>::M`), at the arguments
+                                                       (when-let [[d' args'] (if (= *fault* "rf-const-default") [d args] (mono/const-instance n d args))]
                                                          (let [args' (vec (remove c/region? args'))]
                                                            (if (empty? args')
                                                              (get const-by-def d')
@@ -5288,11 +5396,29 @@
                                                             (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" cd (.getMessage x))))
                                                             nil)
                                                           (finally (swap! depth dec)))))
-                                            v (try (let [{:keys [bytes relocs ty] :as r} (binding [*const-call* call *arg-values* nil]
+                                            ;; rust-diff-1223: the program's own const fn, by its built body at the call's arguments
+                                            own-call (fn [id targs vals]
+                                                       (when-let [fb (and (< @depth 4) (get fn-by-def id))]
+                                                         (swap! depth inc)
+                                                         (try (let [as (vec (remove c/region? targs))]
+                                                                (binding [*arg-values* vals]
+                                                                  (eval-promoted (if (empty? as) fb (mono/instantiate-runtime n fb as)) nil nil unit-variant nil nil
+                                                                                 (fn [tyf] (mono/type-layout-form n tyf)) local-const true)))
+                                                              (catch Throwable x
+                                                                (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" id (.getMessage x))))
+                                                                nil)
+                                                              (finally (swap! depth dec)))))
+                                            v (try (let [{:keys [bytes relocs ty] :as r} (binding [*const-call* call *local-const-call* own-call *arg-values* nil]
                                                                                           ;; K2 (G5): with no record, the types' layouts mono's (an
                                                                                           ;; inline const's size_of, offset_of)
-                                                                                          (eval-promoted b nil nil nil nil nil
-                                                                                                         (when record-less? (fn [tyf] (mono/type-layout-form n tyf)))
+                                                                                          ;; rust-diff-1223: a tuple's, a struct's or an enum's value too, and,
+                                                                                          ;; where the reader takes allocations, a string's or a borrowed local's
+                                                                                          (eval-promoted b (when-let [da *data-alloc*]
+                                                                                                             (fn [_ id] (let [bs (or (alloc-bytes b id) (throw (ex-info (str "no bytes for allocation " id) {})))]
+                                                                                                                          [(da {:bytes bs :align 1 :relocs []}) (count bs)])))
+                                                                                                         *data-alloc* unit-variant
+                                                                                                         (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil))) nil
+                                                                                                         (when (or record-less? (not (contains? const-bodies text))) (fn [tyf] (mono/type-layout-form n tyf)))
                                                                                                          local-const true))]
                                                      (cond (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes))
                                                            (list 'scalar (bytes->int bytes) (count bytes))
@@ -5302,7 +5428,8 @@
                                                    (catch Throwable e
                                                      (when (System/getenv "RF_PROMOTED_TRACE") (.printStackTrace e))
                                                      nil))]
-                                        (when-not (map? v) (swap! const-vals assoc text v))
+                                        ;; (rust-diff-1223: nil outside a body's data is no answer inside it)
+                                        (when-not (or (map? v) (and (nil? v) (not *fn-alloc*))) (swap! const-vals assoc text v))
                                         v))))))
                     ;; K2 (G10): a body refused for a value path resolved nowhere (build's *refuse-unresolved*, E0425) refuses
                     ;; the program, as rustc's resolver does before any body is built: a static's initializer's included,
@@ -5313,7 +5440,7 @@
                     ;; (item 312: and a place borrowed mutably or assigned that is not mutable, E0596 and E0594, as rustc's
                     ;; borrow checker refuses it; item 424: and a binding used where it may be uninitialized, E0381)
                     _ (when record-less?
-                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^E0(425|617|133|308|054|06[0139]|277|317|369|381|59[46]|60[0456]|618): " err))) bodies))]
+                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^E0(034|599|624|425|617|133|308|054|06[0139]|277|283|317|369|381|59[46]|60[0456]|618): " err))) bodies))]
                           (throw (ex-info (str err " (in `" nm "`)") {:refused (keyword (str/lower-case (subs err 0 5)))}))))
                     ;; K2 (G8): every free constant item without generics (`const _: () = assert!(..)` too) evaluated, as
                     ;; rustc's analysis does (rustc_hir_analysis' check_crate: eval_to_const_value_raw of each DefKind::Const
@@ -5323,7 +5450,7 @@
                     _ (doseq [[nm b _] bodies
                               :when (and b (= :const (:kind b)) (str/starts-with? (str (:kind (:def b))) "Const ") (not (contains? @const-vals (str "const " nm))))]
                         (when-let [why (try (binding [*const-call* nil *arg-values* nil *const-owner* (:id (:def b))]
-                                              (eval-promoted b nil nil nil nil nil (fn [tyf] (mono/type-layout-form n tyf)) local-const true)
+                                              (eval-promoted b nil nil unit-variant nil nil (fn [tyf] (mono/type-layout-form n tyf)) local-const true)
                                               nil)
                                             (catch Throwable e
                                               (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "free const" nm (.getMessage e))))
@@ -5406,12 +5533,6 @@
                                                cl (do (fact! :locs true) (list 'loc (lib-loc-file (first cl)) (second cl) (nth cl 2)))
                                                :else (do (fact! :locs false #(str "assert " (pr-str (take 3 (rest t))))) (list 'loc "?" 0 0)))))
                     ;; RF11: a variant's bytes by mono's layout (nf's :unit-variant)
-                    unit-variant (fn [tyf vidx fields]
-                                   (let [l (try (mono/type-layout-form n tyf)
-                                                ;; a layout mono refuses: the record's, as the module's table takes it
-                                                (catch Throwable e (or (get rec-layouts (second tyf))
-                                                                       (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
-                                     (variant-bytes l vidx fields)))
                     ;; (queue 600e, board 600e-6: and a library constant a native instance names, by its :nc path, as lib-unit's build's
                     ;; codegen facts evaluate it (the plan's bindings again: codegen runs outside them): an interface fact's integer,
                     ;; its exported body's scalar (eval-local-const), within a promoted's evaluation its whole value (eval-const-whole:
@@ -5436,7 +5557,8 @@
                                           (fn [p]
                                             (if (contains? @memo p)
                                               (get @memo p)
-                                              (let [sb (some (fn [[nm b _]] (when (and b (= :static (:const-kind b)) (= (str nm) (str p))) b)) bodies)
+                                              (let [sb (some (fn [[nm b _]] (when (and b (= :static (:const-kind b))
+                                                                                        (or (= (str nm) (str p)) (= (str nm) (get-in facts [:static-defs p :body-name])))) b)) bodies)
                                                     v (when sb
                                                         (try (let [raw-alloc (fn [_ id] (let [bs (or (alloc-bytes sb id) (throw (ex-info (str "no bytes for allocation " id) {})))]
                                                                                           [{:bytes bs :align 1 :relocs []} (count bs)]))
@@ -5695,7 +5817,7 @@
                               (list 'mir/entry e))
                           (do (fact! :entry false #(str (pr-str e) " (the record's " (pr-str f) ")")) f)))))
                     _ (mem-mark (str n " module's forms"))
-                    our-forms (mono/ty-forms (keep first (vals ours)))
+                    our-forms (into (mono/ty-forms (keep first (vals ours))) (mapcat passes/run-ty-forms (keep first (vals ours))))
                     core-forms (mono/ty-forms (concat (for [f new-forms :when (= 'mir/body (first f)) :let [b (second f)] :when (not= "arbace-built+cleanup" (:phase b))] (dissoc b :alloc-data))
                                                       ;; queue 448: the record's bodies of the native ones too, which codegen takes in place
                                                       ;; of a native body it refuses (check's emit-mono), so that their types have layouts
@@ -5865,7 +5987,7 @@
         verbose (System/getenv "MONO_VERBOSE")]
     (doseq [[n abort? rel] progs]
       (binding [*loc-file* rel *std-linked* (boolean (:std opts)) bc/*file-name* rel mono/*unknown-refused* (boolean (:std opts))
-                *fault* (rf-fault n)]
+                *fault* (rf-fault n) tc/*fault* (rf-fault n) c/*fault* (rf-fault n) c/*any-self* (= "rf-self-const" (rf-fault n))]
       (let [dir (str work "/" n)
             own (read-forms (slurp (rec-file n)))
             _ (mem-mark (str n " batch: record read"))

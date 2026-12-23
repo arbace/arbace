@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A random program of gen.py that a road runs otherwise than the reference, made smaller (doc/core/SPEC.md §32.60).
 
-Usage: python3 -I reduce.py --lang L --seed N --road eval|compiled [--match RE] [--batch N] [--rounds N] [--out FILE] [--no-extra]
+Usage: python3 -I reduce.py --lang L --seed N --road eval|compiled [--match RE] [--batch N] [--rounds N] [--out FILE] [--no-extra|--more]
 
 Each round prints N smaller trees (a statement gone or replaced by its block, an expression by a constant or by a part of its type)
 as the programs of one file, so that one build judges them all (bin/core-kernel managed-diff --files), and goes on from the
@@ -203,13 +203,15 @@ def edits(prog):
 
 def main(argv):
     o = {"--lang": None, "--seed": None, "--road": "compiled", "--match": ".", "--batch": "40", "--rounds": "30", "--out": None}
-    extra = "--no-extra" not in argv
-    argv = [a for a in argv if a != "--no-extra"]
+    extra, more = "--no-extra" not in argv, "--more" in argv
+    argv = [a for a in argv if a not in ("--no-extra", "--more")]
     for i in range(0, len(argv), 2):
         o[argv[i]] = argv[i + 1]
     lang, seed = o["--lang"], int(o["--seed"])
     tree, pr = gen.load("tree"), gen.load("print_" + lang)
-    prog = tree.Gen(seed, lang, pr.EXTRAS if extra else []).program()
+    q = gen.load("more_" + lang) if more else None
+    pre = [q.PRELUDE] if hasattr(q, "PRELUDE") else []
+    prog = tree.Gen(seed, lang, (gen.load("more").load(q) if more else pr.EXTRAS) if extra else [], more).program()
     prog["style"] = seed
     names = {x[1] for x in tree.walk([prog["tops"], prog["main"]]) if x and x[0] in ("let", "letfn", "fn", "for")}
     names |= {q for x in tree.walk(prog["tops"]) if x and x[0] == "fn" for q, _ in x[2]}
@@ -221,7 +223,7 @@ def main(argv):
 
     def judge(ps):
         with open(src, "w") as f:
-            f.write(pr.file([pr.Printer(numbered(p, seed, i)).text() for i, p in enumerate(ps)], list(range(len(ps)))))
+            f.write(pr.file(pre + [pr.Printer(numbered(p, seed, i)).text() for i, p in enumerate(ps)], list(range(len(ps)))))
         with open(listing, "w") as f:
             f.write(src + "\n")
         roads = "own," + o["--road"] + (",compiled" if lang == "js" and o["--road"] == "eval" else "")
@@ -279,7 +281,7 @@ def main(argv):
         bad = judge(tries)
         prog = min((t for i, t in enumerate(tries) if i in bad), key=lambda t: size(t["main"]) + size(t["tops"]), default=good[0][0])
         done = set()
-    text = pr.file([pr.Printer(prog).text()], [seed])
+    text = pr.file(pre + [pr.Printer(prog).text()], [seed])
     if o["--out"]:
         with open(o["--out"], "w") as f:
             f.write(text)

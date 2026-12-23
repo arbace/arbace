@@ -1,0 +1,63 @@
+;; class-diff-1223's fault 2 (doc/core/SPEC.md §52): a later use of a class whose initialization failed throws
+;; NoClassDefFoundError with the failure's ExceptionInInitializerError as its cause, as HotSpot does (691 rows of round 1).
+;; The cure is Compiler$CF$Klass's (arbace/lang/Compiler.ae: init, failureError, couldNot), compiled into the executable, so
+;; stage 0 shows it only at the next seed (class-diff's judge reads those rows host-seed until then). This runs the checkout's
+;; text of the three methods now, read from Compiler.ae into a class of their own on the Java forms' interpreter (its static
+;; initializer a field's Throwable thrown, its superclass another of the class), against what HotSpot makes (jdk26u baf63fbe4's
+;; InstanceKlass::initialize_impl and create_initialization_error: the failure thrown as it is when an Error, else in an
+;; ExceptionInInitializerError; every later use NoClassDefFoundError "Could not initialize class C", its cause an
+;; ExceptionInInitializerError "Exception X: M [in thread "T"]", ": M" only when there is a message, the failure's stack trace
+;; kept; a superclass's failure left in the class as much):
+;;
+;;   EXE test/core/kernel/class-diff-klass-init.ae [COMPILER]     with ARBACE_PATH the checkout; COMPILER another Compiler.ae
+;;                                                                (a mutant's); a line a case, ok or FAIL; status 1 on a FAIL
+;;
+(ns core.class-diff-klass-init (:require [arbace.walk :as walk]))
+(let [src (or (first *command-line-args*) "arbace/lang/Compiler.ae")
+      fs (binding [*ns* (create-ns 'arbace.lang)] (read-string (str "[" (slurp src) "\n]")))
+      all (filter #(and (seq? %) (= 'method (first %))) (tree-seq coll? seq fs))
+      uses? (fn [f s] (some #{s} (tree-seq coll? seq f)))
+      ms (concat (filter #(and (= 'init (second %)) (uses? % 'Klass/initDefaults)) all)
+                 (filter #(#{'failureError 'couldNot} (second %)) all))
+      bad (volatile! 0)
+      say (fn [ok s] (when-not ok (vswap! bad inc)) (println (str (if ok "   ok   " "   FAIL ") s)))
+      ren {'Klass/failureError 'core.KlassInit/failureError 'Klass/initDefaults 'core.KlassInit/initDefaults}]
+  (say (= 3 (count ms)) (str "Klass's init, failureError and couldNot in " src ": " (count ms) " found"))
+  (when (= 3 (count ms))
+    (eval (concat ['defclass (with-meta 'core.KlassInit {:public true})
+                   '(field ^Throwable initError) '(field ^String name) '(field ^:volatile ^int state) '(field ^Thread initThread)
+                   '(field ^Runnable linker) '(field ^core.KlassInit sup) '(field ^boolean iface) '(field ^Object clinit)
+                   '(field ^Throwable boom)
+                   '(constructor ^:public [this ^String n ^core.KlassInit s ^Throwable b]
+                      (set! (.-name this) n) (set! (.-sup this) s) (set! (.-boom this) b) (set! (.-clinit this) (when (some? b) "clinit")))
+                   '(method ^:public ^:static initDefaults ^void [^core.KlassInit k] nil)
+                   '(method ^:public runClinit ^void [this] (throw boom))]
+                  (map #(walk/postwalk (fn [x] (get ren x x)) %) ms)))
+    (let [use (fn [k] (try (eval (list '.init k)) nil (catch Throwable t t)))
+          shape (fn [^Throwable t] (when t (let [^Throwable c (.getCause t)] [(.getName (class t)) (.getMessage t) (some-> c class .getName) (some-> c .getMessage)])))
+          th " [in thread \"main\"]"]
+      (doseq [[x first-want] [[(IllegalStateException. "boom") ["java.lang.ExceptionInInitializerError" nil "java.lang.IllegalStateException" "boom"]]
+                              [(ArithmeticException.) ["java.lang.ExceptionInInitializerError" nil "java.lang.ArithmeticException" nil]]
+                              [(Error. "plain") ["java.lang.Error" "plain" nil nil]]]]
+        (let [k (eval (list 'core.KlassInit. "Q" nil x))
+              a (use k) b (use k)
+              cause-msg (str "Exception " (.getName (class x)) (when (.getMessage ^Throwable x) (str ": " (.getMessage ^Throwable x))) th)]
+          (say (= (shape a) first-want) (str "the first use, " (.getName (class x)) " in the initializer: " (pr-str (shape a))))
+          (say (= (shape b) ["java.lang.NoClassDefFoundError" "Could not initialize class Q" "java.lang.ExceptionInInitializerError" cause-msg])
+               (str "a later use: " (pr-str (shape b))))
+          (say (let [^Throwable c (some-> ^Throwable b .getCause)] (and c (= (count (.getStackTrace c)) (count (.getStackTrace ^Throwable x)))))
+               "the failure's stack trace kept")))
+      (let [s (eval (list 'core.KlassInit. "S" nil (IllegalStateException. "boom")))
+            k (eval (list 'core.KlassInit. "K" s nil))
+            a (use k) b (use k) c (use s)]
+        (say (= (shape a) ["java.lang.ExceptionInInitializerError" nil "java.lang.IllegalStateException" "boom"])
+             (str "a subclass's first use, its superclass's initializer failing: " (pr-str (shape a))))
+        (say (= (shape b) ["java.lang.NoClassDefFoundError" "Could not initialize class K" "java.lang.ExceptionInInitializerError"
+                           (str "Exception java.lang.ExceptionInInitializerError" th)])
+             (str "the subclass's later use: " (pr-str (shape b))))
+        (say (= (shape c) ["java.lang.NoClassDefFoundError" "Could not initialize class S" "java.lang.ExceptionInInitializerError"
+                           (str "Exception java.lang.IllegalStateException: boom" th)])
+             (str "the superclass's later use: " (pr-str (shape c)))))))
+  (println (str "class-diff klass-init: " (if (zero? (long @bad)) "pass" (str @bad " failed"))))
+  (flush)
+  (System/exit (if (zero? (long @bad)) 0 1)))

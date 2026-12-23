@@ -557,6 +557,30 @@
     (cond
       *exe*
       (ins! (if v (list st (vr v) (mem (X a))) (list ld (vr d) (mem (X a))))) ; the machine's address (§27.2)
+      n/*known*
+      ;; native-known-window-1223 (BACKEND-PILOT.md §5.1): the place known inside this activation's frame or a plain static
+      ;; (n/known-accesses), its window's test alone, the run-time window's: a miss (the window narrowed or moved: mprotect,
+      ;; munmap, a slab covered by the other writable window) is the step, never another window
+      (let [ro (= :ro n/*known*)]
+        (if (:known-size-only *abi-mutants*)
+          ;; a control: the compile-time place alone, no run-time window asked (a store into a page mprotect made read-only lands)
+          (let [[_ _ delta] (windows (if (= :stack n/*known*) 0 1))]
+            (when ro (ins! (list 'ldr (X 17) (mem (X 19) (imm 112)))))
+            (ins! (if v (list st (vr v) (mem (X a) (X (if ro 17 delta)))) (list ld (vr d) (mem (X a) (X (if ro 17 delta)))))))
+          (case n/*known*
+            :stack (win! (windows 0) slow)
+            ;; emit --known-one-data (a control): no second test, a miss of the first the step; --known-delta-skew: the second
+            ;; test with the first window's delta (native-known.c's run h tells both); --known-delta-skew1: the first test with the
+            ;; second's delta (the run with no argument tells it)
+            :data (let [nxt (label!)]
+                    (win! (if (:known-delta-skew1 *abi-mutants*) (assoc (windows 1) 2 (nth (windows 2) 2)) (windows 1)) nxt) (b! done) (deflabel! nxt)
+                    (cond (:known-one-data *abi-mutants*) (b! slow)
+                          (:known-delta-skew *abi-mutants*) (win! (assoc (windows 2) 2 (nth (windows 1) 2)) slow)
+                          :else (win! (windows 2) slow)))
+            :ro (do (ro-test! a width slow)
+                    (ins! (list 'ldr (X 17) (mem (X 19) (imm 112))))
+                    ;; a store only by emit --known-ro-store (a control): known-accesses never makes one known
+                    (ins! (if v (list st (vr v) (mem (X a) (X 17))) (list ld (vr d) (mem (X a) (X 17)))))))))
       n/*cold*
       (let [[w & ws] (windows-first windows) other (label!)]
         (win! w other)
@@ -744,6 +768,11 @@
         (when down (release! dr))))))
 
 
+(defn- fcmp-mn
+  "The instruction of a comparison h: an executable's < <= > >= is fcmpe, invalid for a quiet NaN too, as amd64's comisd; == and !=
+  fcmp, and an image's every one (the evaluator raises none there)."
+  [h]
+  (if (and *exe* (not (#{'== '!=} h))) 'fcmpe 'fcmp))
 (def ^:private fcmp-conds '{== "eq" != "ne" < "mi" <= "ls" > "gt" >= "ge"})
 (def ^:private fbin-ops '{crt/FAdd fadd crt/FSub fsub crt/FMul fmul crt/FDiv fdiv})
 
@@ -2202,6 +2231,14 @@
         (= h 'math/Float64frombits) (let [v (gen (first as) e env)]
                                       (when-not (:c v) (refuse "native" nil "math/Float64frombits of a value"))
                                       {:fc (.longValue ^Number (:c v)) :t :f64})
+        ;; a conversion of the program (r32): fcvt quiets a signaling NaN and raises invalid, as crt's FConv32; an image's
+        ;; NaN is the step, the evaluator's flag
+        (= h 'crt/FConv32)
+        (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
+          (nan-check! (D r))
+          (ins! (list 'fcvt (S d) (D r)))
+          (ins! (list 'fcvt (D d) (S d)))
+          {:d d :t :f64 :own true})
         (#{'crt/F32ToF64 'crt/F64ToF32} h)
         (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
           (nan-check! (FR v))
@@ -2252,8 +2289,8 @@
               b (gen (second as) e env)
               d (alloc!)]
           (if (and (:c b) (zero? (:c b)))
-            (ins! (list 'fcmp (D (first ra)) (imm 0)))
-            (let [rb (freg! b)] (ins! (list 'fcmp (D (first ra)) (D (first rb)))) (ffree-rest! -1 [rb])))
+            (ins! (list (fcmp-mn h) (D (first ra)) (imm 0)))
+            (let [rb (freg! b)] (ins! (list (fcmp-mn h) (D (first ra)) (D (first rb)))) (ffree-rest! -1 [rb])))
           (ffree-rest! -1 [ra])
           (ins! (list 'cset (X d) (symbol (fcmp-conds h))))
           {:r d :t :bool :own true})
@@ -2841,8 +2878,8 @@
       (fexpr? a {})
       (let [ra (freg! (gen a e {})) vb (gen b e {})]
         (if (and (:c vb) (zero? (:c vb)))
-          (ins! (list 'fcmp (D (first ra)) (imm 0)))
-          (let [rb (freg! vb)] (ins! (list 'fcmp (D (first ra)) (D (first rb)))) (ffree-rest! -1 [rb])))
+          (ins! (list (fcmp-mn h) (D (first ra)) (imm 0)))
+          (let [rb (freg! vb)] (ins! (list (fcmp-mn h) (D (first ra)) (D (first rb)))) (ffree-rest! -1 [rb])))
         (ffree-rest! -1 [ra])
         ;; mi (less) by the carry, which only less leaves clear: its negation hs is a template's branch
         [(if (= h '<) "lo" (fcmp-conds h))])

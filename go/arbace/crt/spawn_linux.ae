@@ -1,6 +1,7 @@
 ;; crt: a signal's end of the runner's process (spawn.ae) where Linux's syscall has setrlimit(2) and rt_sigaction(2); goi's table
 ;; lists crt in the tamago configurations too, whose syscall has neither: spawn_other.ae there.
 (in-ns 'go.arbace.crt) (go/file "spawn_linux.go" :build ["//go:build linux"] :imports [
+    [binary "encoding/binary"]
     [os "os"]
     [syscall "syscall"]
     [time "time"]
@@ -13,3 +14,21 @@
     (syscall/RawSyscall6 syscall/SYS_RT_SIGACTION (conv uintptr sig) (conv uintptr (conv unsafe/Pointer (addr (aget sa 0)))) 0 8 0 0)
     (syscall/Kill (os/Getpid) (conv syscall/Signal sig))
     (time/Sleep time/Second)))
+
+(go/func hostWaitid "hostWaitid is the host's waitid(2) for the child pid, which it leaves to be waited for (WNOWAIT): its end, or its stop and its
+going on under options' WUNTRACED and WCONTINUED; under WNOHANG code 0 when there is none yet. The siginfo's si_code, and its bytes
+from 16 on (si_pid; si_uid 0, getuid's; si_status, si_utime, si_stime).
+" [^int pid ^int options] :results [^int32 code ^{:tag (array 4 uint64)} info ^error err]
+  (let [b (make (slice byte) 128) ; struct siginfo
+        opts (bit-or (bit-and options (bit-or syscall/WNOHANG syscall/WUNTRACED syscall/WCONTINUED)) syscall/WEXITED syscall/WNOWAIT)]
+    (while true
+      (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_WAITID 1 (conv uintptr pid) (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) (conv uintptr opts) 0 0)] ; P_PID
+        (when (== e syscall/EINTR)
+          (continue))
+        (when (!= e 0)
+          (return 0 info e))
+        (range [i info]
+          (aset info i (.Uint64 binary/LittleEndian (subslice b (+ 16 (* 8 i))))))
+        (set! (aget info 0) bit-and 0xffffffff)
+        (return (conv int32 (.Uint32 binary/LittleEndian (subslice b 8))) info nil)))
+    (return 0 info nil)))

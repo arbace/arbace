@@ -162,9 +162,8 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
       (set! (.-Cur q) next))
     (>! (.-baton next) true)))
 
-(go/method due "due makes runnable the waiting threads whose deadline has passed (a timeout), ITIMER_REAL's expiry first (fireTimer).\n" [^{:tag (* Sys)} s]
-  (when (!= (.-itGen s) 0)
-    (.fireTimer s))
+(go/method due "due makes runnable the waiting threads whose deadline has passed (a timeout), ITIMER_REAL's expiry and the children's ends first (look).\n" [^{:tag (* Sys)} s]
+  (.look s)
   (let [q (.-Sched s)]
     (when (> (len (.-blocked q)) 0)
       (let [now (time/Now)
@@ -179,7 +178,7 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
 
 (go/method pick "pick is the next thread to run: the first runnable one, else the waiting one whose deadline comes first, slept for (its
 wait timed out), or ITIMER_REAL's expiry when it comes first (its signal's thread then runnable: post); nil when every thread waits
-with no deadline and no timer is armed.
+with no deadline, no timer armed and no child alive (a child may still raise a signal: the wait goes on, 10 ms a look).
 " ^{:tag (* Task)} [^{:tag (* Sys)} s]
   (let [q (.-Sched s)]
     (while true
@@ -193,6 +192,11 @@ with no deadline and no timer is armed.
         (range [i t (.-blocked q)]
           (when (and (.-timed t) (or (< best 0) (.Before (.-deadline t) (.-deadline (aget (.-blocked q) best)))))
             (set! best i)))
+        ;; no deadline and no timer: a child alive can still raise a signal (its SIGCHLD, its kill of its parent; crs23-clone's merge,
+        ;; item 2), looked for every 10 ms as waitRound looks; else nil, a deadlock
+        (when (and (< best 0) (not armed) (> (len (.-procs s)) 0))
+          (.nap s (* 10 time/Millisecond))
+          (continue))
         (when (and (< best 0) (not armed))
           (return nil))
         (let [end (.-itEnd s)]
@@ -247,7 +251,8 @@ is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its
     (set! (.-blocked q) (append (.-blocked q) cur))
     (let [next (.pick s)]
       (when (== next nil)
-        (panic (addr (lit Fault :Sig SIGABRT :Msg (+ "deadlock: every thread waits" (.waiters s))))))
+        ;; the program's end by name, never the waiting call's EFAULT (Syscall's recovery; the review of crs23-clone's F3)
+        (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg (+ "deadlock: every thread waits" (.waiters s)))))))
       (when (!= next cur)
         (.pass s next)
         (.wait s cur)))))
@@ -332,13 +337,27 @@ is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its
                         now (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec))]
                     (set! deadline (.Add (time/Now) (- d now))))))))
           (when (or (== q nil) (== (.-live q) 1))
-            ;; one thread: no other can wake it (a timed wait sleeps it out)
+            ;; one thread: no other can wake it (a timed wait sleeps it out); the last of several that waits with no deadline is a
+            ;; deadlock, by name (crs23-clone's F3), where a program that never made a thread is answered 0 as before
             (when (!= (.Load32 m a1) (conv uint32 a3))
               (return (- eAGAIN)))
             (when timed
               (when (.nap s (time/Until deadline))
                 (return (- eINTR)))
               (return (- eTIMEDOUT)))
+            (when (!= q nil)
+              ;; the last thread waits with no deadline: a deadlock only when nothing can still raise a signal that ends the wait (crs23-clone's
+              ;; merge, item 2): ITIMER_REAL armed or a child alive (its SIGCHLD, or its kill of its parent) make it wait as pause waits
+              ;; (waitRound), interrupted once a signal it does not block is pending; another process's kill crt cannot see (a named limit, §44.11)
+              (let [^time/Time never (zero time/Time)]
+                (while (or (not (.IsZero (.-itEnd s))) (> (len (.-procs s)) 0))
+                  (.look s)
+                  (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+                    (return (intrResult false)))
+                  (.waitRound s false never)))
+              (when (!= (.Load32 m a1) (conv uint32 a3))
+                (return (- eAGAIN)))
+              (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg (+ "deadlock: every thread waits" (.waiters s)))))))
             (return 0))
           (return (.futexWait s a1 (conv uint32 a3) timed deadline mask))))
       (case [1 10] ; WAKE, WAKE_BITSET
@@ -449,7 +468,7 @@ the time that remains and true.
       (dec! (.-live q))
       (let [next (.pick s)]
         (when (== next nil)
-          (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: every thread waits"))))
+          (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg "deadlock: every thread waits")))))
         (.pass s next)
         (.wait s m)
         (panic (addr (lit Exit :Code (bit-and code 0xff))))))))

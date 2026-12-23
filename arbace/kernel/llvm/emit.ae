@@ -30,10 +30,10 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the fragment being built (the C builder's shape: arbace.c.build's new-frag, item-ref!, fn-id, frag-static!)
 
-(def ^:dynamic *fr* nil)     ; {:fkeys HashMap :fns ArrayList :skeys HashMap :sts ArrayList}
+(def ^:dynamic *fr* nil)     ; {:fkeys HashMap :fns ArrayList :skeys HashMap :sts ArrayList :weak-fns TreeSet}
 (def ^:dynamic *item* nil)   ; {:ev ArrayList :seen HashSet}: the item's references in the order first made
 
-(defn- new-frag [] {:fkeys (HashMap.) :fns (ArrayList.) :skeys (HashMap.) :sts (ArrayList.)})
+(defn- new-frag [] {:fkeys (HashMap.) :fns (ArrayList.) :skeys (HashMap.) :sts (ArrayList.) :weak-fns (java.util.TreeSet.)})
 
 (defn- ref! [seen-key entry]
   (when-let [{:keys [^ArrayList ev ^HashSet seen]} *item*]
@@ -292,6 +292,37 @@
 
 (declare gep-parts fill! byte-stores set-stmt)
 
+(defn- float-raw
+  "The float's 32 bits, a BigInteger, of a float constant kept as its double's bits `d`: a NaN's by its sign and the top of its
+  fraction, a signaling one's too, which a conversion would quiet."
+  [d]
+  (let [d (long d) x (Double/longBitsToDouble d)]
+    (biginteger (if (Double/isNaN x)
+                  (bit-or (bit-and (unsigned-bit-shift-right d 32) 0x80000000) 0x7f800000 (bit-and (unsigned-bit-shift-right d 29) 0x7fffff))
+                  (bit-and (Float/floatToRawIntBits (.floatValue (Double/valueOf x))) 0xffffffff)))))
+
+(defn- cast-bits
+  "A bitcast's operand R (fold's, of type T1) as its type T2 holds the same bits: a float's own four bytes, not the double fold
+  keeps it as (fault-classes-1223: `bitcast (float 1.0 to i32)` had been the double's eight bytes, `bitcast (i64 N to double)`
+  an integer where a double is meant)."
+  [r t1 t2 v]
+  (let [fl '#{float double} f1 (fl t1) f2 (fl t2)]
+    (cond
+      (= t1 t2) r
+      (and f1 (= :float (first r)) (int-bits t2))
+      [:int (if (= t1 'float)
+              (float-raw (second r))
+              (.mod (biginteger (second r)) (.shiftLeft BigInteger/ONE 64)))]
+      (and f2 (= :int (first r)))
+      (if (= t2 'double)
+        [:float (.longValue ^BigInteger (second r))]
+        (let [i (.intValue ^BigInteger (second r)) x (Float/intBitsToFloat i)]
+          ;; (a signaling NaN is quieted on its way through a double)
+          (when (and (Float/isNaN x) (zero? (bit-and i 0x400000))) (no :float "a signaling NaN's bits: " (pr-str v)))
+          [:float (Double/doubleToRawLongBits (double x))]))
+      (or f1 f2 (= :f80 (first r))) (no :const "the constant " (pr-str v))
+      :else r)))
+
 (defn- fold
   "A scalar constant folded: [:int BigInteger], [:float bits], [:obj NAME OFF] (a global's address plus OFF), [:fn NAME]; or
   refused."
@@ -317,7 +348,7 @@
                           :obj [:obj (second b) (+ (long (nth b 2)) (long c))]
                           :int [:int (.add ^BigInteger (second b) (biginteger c))]
                           (no :const "a getelementptr of " (pr-str b))))
-        (bitcast addrspacecast ptrtoint inttoptr) (let [[t1 x t2] args r (fold x t1)]
+        (bitcast addrspacecast ptrtoint inttoptr) (let [[t1 x t2] args r (fold x t1) r (if (= h 'bitcast) (cast-bits r t1 t2 v) r)]
                                                     (when (and (= h 'ptrtoint) (not= :int (first r)) (not= 64 (int-bits t2)))
                                                       (no :const "an address truncated: " (pr-str v)))
                                                     r)
@@ -350,6 +381,14 @@
     (if (zero? off) g (list 'adds g (list 'i off) 1))))
 
 (defn- fn-ref [^String s] (let [{:keys [key name]} (get *globals* s)] (fn-ph key name)))
+
+(defn- fn-addr
+  "The address of the module's function s: an extern_weak one's noted in the fragment's :weak-fns, as C's builder notes a weak function's
+  (arbace.c.build/fn-addr), for the link to make it null when nothing defines it, as LLVM's and gcc's."
+  [^String s]
+  (let [id (fn-ref s)]
+    (when (:extern-weak (get *globals* s)) (.add ^java.util.TreeSet (:weak-fns *fr*) (Long/parseLong (subs (str id) 2))))
+    (list 'fa id)))
 
 (defn- lib-ref
   "A function of the library or ci's natives, by its link name (a builtin's, as the builder names it)."
@@ -461,7 +500,7 @@
         :int (if-let [w (int-bits t)] (list 'i (wrap-int (second r) w)) (list 'i (s64 (second r))))
         :float (do (when-not (#{'float 'double} t) (no :type "a floating constant of type " t)) (list 'f (second r)))
         :obj (obj-node (second r) (nth r 2))
-        :fn (list 'fa (fn-ref (second r))))))))
+        :fn (fn-addr (second r)))))))
 
 (defn- ival [v t] (when-not (= :i (cls t)) (no :type "an integer operand of type " t)) (opnd v t))
 (defn- tval [[t & more]] (opnd (last more) t))
@@ -1778,10 +1817,11 @@
       :else
       (let [r (fold v t) w (int-bits t)]
         (case (first r)
-          :int (if w (put-le! b off (.mod ^BigInteger (second r) (.shiftLeft BigInteger/ONE (int w))) (quot (+ w 7) 8))
-                   (put-le! b off (.mod ^BigInteger (second r) two64) 8))
+          ;; (fault-classes-1223: a bitcast's integer to an x86_fp80 by its own size, 8 bytes before; to an fp128 refused, as an operand is)
+          :int (let [w (or w (cond (= t 'x86_fp80) 80 (ptr-t? rt) 64 :else (no :const "an integer's bits as a " (pr-str t))))]
+                 (put-le! b off (.mod ^BigInteger (second r) (.shiftLeft BigInteger/ONE (int w))) (quot (+ (long w) 7) 8)))
           :float (if (= t 'float)
-                   (put-le! b off (biginteger (Float/floatToRawIntBits (.floatValue (Double/valueOf (Double/longBitsToDouble (second r)))))) 4)
+                   (put-le! b off (float-raw (second r)) 4)
                    (put-le! b off (.mod (biginteger (second r)) two64) 8))
           ;; an x86_fp80's 10 bytes (x87's encoding, the significand first)
           :f80 (put-le! b off (BigInteger. ^String (subs (second r) 2) 16) 10)
@@ -1799,7 +1839,7 @@
         (if-let [r (.get relocs o)]
           (recur (+ o 8) (conj out (list 'ei (list 'st "p" (at o) (case (first r)
                                                                    :obj (obj-node (second r) (nth r 2))
-                                                                   :fn (list 'fa (fn-ref (second r))))))))
+                                                                   :fn (fn-addr (second r)))))))
           (let [n (first (filter #(and (<= (+ o (long %)) size) (not (reloc-at? o %))) [8 4 2 1]))
                 n (or n (no :init "an initializer's bytes between its addresses"))
                 x (reduce (fn [^BigInteger acc i] (.or acc (.shiftLeft (biginteger (bit-and 255 (aget b (+ o (long i))))) (int (* 8 (long i))))))
@@ -1834,7 +1874,7 @@
 (def ^:dynamic *absent* nil)
 ;; a runtime's functions left out on purpose, {NAME WHY}: each refused so (:left-out), its body then as any refused function's
 (def ^:dynamic *left-out* {})
-;; the extern_weak functions nothing in the link defines, their addresses null (LLVM's; C's link gives an undefined function an id)
+;; a runtime's extern_weak functions nothing in the link defines, their addresses null in its fragments (a module's: fn-addr, at the link)
 (def ^:dynamic *null-weak* #{})
 
 (defn absent-text "What an absent function's body writes." ^String [^String s cls why]
@@ -1918,6 +1958,7 @@
                                      {:kind :var :key key :name c :type t :size (max 1 (long sz))
                                       :align (max (long al) (long (or (:align o) 1))) :tls (boolean (:thread-local o)) :form f})
                                    {:kind :fn :key key :name (if static c key) :form f
+                                    :extern-weak (and (= 'llvm/declare (first f)) (= :extern_weak (:linkage o)))
                                     :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))})])))
             ;; a function's alias (queue 867, the lowering's: an alias of a variable or an expression refused, as it refuses it):
             ;; its function candidate the builder's for a declaration with the alias attribute, its calls by its own name
@@ -1988,16 +2029,14 @@
                                                    (list 'do [(list 'x (list 'ei (list 'is 3 (list 'cv "i32" (list 'call (list 'fnref (fn-ref "main")) args)))))
                                                               (pend-check)
                                                               '(ret (reti (il 3)))]))))}))]
-            ;; the metadata's :c-keys: each external name the fragment keys by its asm name, to the builder's C name the
-            ;; lowering gives it (`c-name`: g$ and its escape, the asm label kept) for the bar, which keys both sides by the
-            ;; builder's (after-tag 44, queue 833)
+            ;; an external name is keyed by its symbol, the asm name, as C's builder keys it by its asm label (680b1a8fba)
+            ;; the metadata's :extern-weak: the symbols the module declares extern_weak, which a link need not define
             (with-meta
               (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
                                  :fcands (vec (concat defs aliases structor-defs (when main-def [main-def]))))
+                (seq (:weak-fns *fr*)) (assoc :weak-fns (vec (:weak-fns *fr*)))
                 (seq cdtors) (assoc :cdtors cdtors))
-              {:c-keys (into {} (for [[s {:keys [key form]}] globals
-                                      :when (and form (= key s) (second (c-name s true unw)))]
-                                  [key (first (c-name s true unw))]))})))))))
+              {:extern-weak (set (for [[_ {:keys [key extern-weak]}] globals :when extern-weak] key))})))))))
 
 (defn unwinds?
   "Whether the module uses the exception machinery (arbace.llvm.run's test)."
@@ -2011,16 +2050,14 @@
 
 (defn- image
   "An object's initializer as data: {OFFSET BYTE-or-[:reloc TARGET ADDEND]} from its init command's stores, or {:unknown NODE}.
-  sts: the fragment's statics (?sL's specs), fns its functions, self the object's own placeholder; kf (default identity)
-  each target's key as the bar keys it."
-  [cmd sts fns & [kf]]
+  sts: the fragment's statics (?sL's specs), fns its functions, self the object's own placeholder."
+  [cmd sts fns]
   (let [m (java.util.TreeMap.) bad (atom nil)
-        kf (or kf identity)
         target (fn [x]
                  (let [x (str x)]
                    (if (str/starts-with? x "?s")
-                     (let [sp (nth sts (Long/parseLong (subs x 2)))] (if (= :obj (first sp)) [:obj (kf (second sp))] sp))
-                     [:fn (kf (first (nth fns (Long/parseLong (subs x 2)))))])))
+                     (let [sp (nth sts (Long/parseLong (subs x 2)))] (if (= :obj (first sp)) [:obj (second sp)] sp))
+                     [:fn (first (nth fns (Long/parseLong (subs x 2))))])))
         addr (fn addr [a]
                (cond (and (seq? a) (= 'g (first a))) [(target (second a)) 0]
                      (and (seq? a) (= 'adds (first a)) (seq? (nth a 2)) (= 'i (first (nth a 2))))
@@ -2033,11 +2070,12 @@
         put! (fn [^long off ^long n ^long v] (dotimes [i n] (.put m (+ off i) (bit-and 255 (bit-shift-right v (* 8 i))))))
         ;; a Wide constant's store (crt's StoreWide): its value wrapped to N bits, over WType.Size bytes, the bytes above its
         ;; limbs its sign's (queue 800)
-        wput! (fn [^long off ^String ty ^String text]
+        wput! (fn [^long off ^String ty ^String text flip]
                 (let [n (Long/parseLong (subs ty 1)) sz (wsize ty)
                       neg (str/starts-with? text "-") t (str/replace text #"^[-+]" "")
                       v (if (str/starts-with? t "0x") (BigInteger. (subs t 2) 16) (BigInteger. t))
                       v (.mod (if neg (.negate v) v) (.shiftLeft BigInteger/ONE (int n)))
+                      v (if flip (.flipBit v (int (dec n))) v)
                       v (if (and (= \s (first ty)) (.testBit v (int (dec n)))) (.subtract v (.shiftLeft BigInteger/ONE (int n))) v)
                       v (.mod v (.shiftLeft BigInteger/ONE (int (* 8 sz))))]
                   (dotimes [i sz] (.put m (+ off i) (.longValue (.and (.shiftRight v (int (* 8 i))) (biginteger 255)))))))
@@ -2056,9 +2094,12 @@
                                 (and (= ty "p") (seq? v) (= 'fa (first v))) (.put m off [:reloc (target (second v)) 0])
                                 :else (reset! bad x)))
                    (zero) (let [[_ a n] x [_ off] (addr a)] (if off (put! off (long n) 0) (reset! bad x)))
-                   (wst) (let [[_ ty a v] x [_ off] (addr a)]
+                   (wst) (let [[_ ty a v] x [_ off] (addr a)
+                               ;; a floating constant's negation, its sign bit the other (a NaN's, which C's builder does not fold)
+                               flip (and (= \q (first ty)) (seq? v) (= 'wneg (first v)) (= ty (second v)))
+                               v (if flip (nth v 2) v)]
                            (if (and off (re-matches #"[usq][0-9]+" ty) (seq? v) (= 'w (first v)) (= ty (second v)))
-                             (wput! off ty (nth v 2))
+                             (wput! off ty (nth v 2) flip)
                              (reset! bad x)))
                    (copy wld bst wbst) (reset! bad x)
                    (doseq [y (rest x)] (cond (seq? y) (walk y) (vector? y) (run! walk y))))))]
@@ -2077,18 +2118,17 @@
 
 (defn bar
   "The bar's comparison of the direct fragment `df` with the composed path's `cf`, the layer's keys (`layer-keys`, the composed
-  fragment's own copy of the layer) left out: [PROBLEMS COUNTS]. Both sides keyed by the builder's C name: a key of df its
-  metadata's :c-keys names (an external name the emitter keys by its asm name, `emit-module`) is taken as its C name, in the
-  candidates' keys and in the images' relocations (after-tag 44, queue 833)."
+  fragment's own copy of the layer) left out: [PROBLEMS COUNTS]. Both sides key an external name by its symbol (the asm label's)."
   [df cf layer-keys]
-  (let [ck (or (:c-keys (meta df)) {})
-        dk (fn [k] (if (string? k) (get ck k k) k))
-        objs (fn [fr kf] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
-                                    [(kf (:k o)) (assoc (select-keys o [:size :align :ro :init :def])
-                                                        :bytes (when-let [it (:item o)] (image (read1 (:text it)) (:sts fr) (:fns fr) kf)))])))
-        fns (fn [fr kf] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
-                                   [(kf (:k c)) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
-        od (objs df dk) oc (objs cf identity) fd (fns df dk) fc (fns cf identity)
+  (let [objs (fn [fr] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
+                                    [(:k o) (assoc (select-keys o [:size :align :ro :init :def])
+                                                        :bytes (when-let [it (:item o)]
+                                                                 ;; (an initializer the C builder refused has no command: named, a crash before)
+                                                                 (if (:text it) (image (read1 (:text it)) (:sts fr) (:fns fr))
+                                                                     {:unknown (str "no command: " (pr-str (:ex it)))})))])))
+        fns (fn [fr] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
+                                   [(:k c) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
+        od (objs df) oc (objs cf) fd (fns df) fc (fns cf)
         probs (concat
                (for [kk (sort-by pr-str (distinct (concat (keys od) (keys oc))))
                      :let [a (get od kk) b (get oc kk)] :when (not= a b)]
@@ -2174,10 +2214,10 @@
       (let [back (with-meta (kl/fragment-lower (k/read-unit text)) (meta fr))
             n (count (re-seq #"\(op " text))
             [pd pr :as names] (frag-names back)
-            unres (unresolved ctx names layer-defs)
+            unres (vec (remove (or (:extern-weak (meta fr)) #{}) (unresolved ctx names layer-defs)))
             ;; a function no fragment of the link defines (after-tag 47, queue 833): C's link would give it an id that faults
-            ;; only when called, and CR2's judge would hold the program. An extern_weak one too (833-5): C's link gives it that
-            ;; id, not the null address LLVM gives it. Functions only: an undefined object links as a zero static (after-tag 76).
+            ;; only when called, and CR2's judge would hold the program. Not an extern_weak one (833-5 (b)): its address is null
+            ;; (fn-addr), and a call by its name faults by that name, as C's link has it. Functions only: an undefined object links as a zero static (after-tag 76).
             ;; test/c/link-unresolved.edn's rows for the module (arbace.c.runtime/unresolved-table, C's link's table too): a name of class :refused
             ;; is an expected refusal, of any other class taken; a row whose function the module does not leave unresolved is
             ;; stale (ctx's :stale, the verb names it as the row to remove and fails)

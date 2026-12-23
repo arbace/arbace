@@ -38,6 +38,17 @@
 # HEAVY_LOCK_WAITS (a file the seconds waited are appended to), HEAVY_LOCK_MEMAVAIL_KIB (MemAvailable's stand-in: the tests),
 # HEAVY_LOCK_CGROUP, HEAVY_LOCK_CAP_PCT, HEAVY_LOCK_ALL_PIDS, HEAVY_LOCK_CGROUP_ROOT, HEAVY_LOCK_MEMTOTAL_KIB (the caps, below).
 set -uo pipefail
+# CMD's environment is the caller's, but for the lock's three variables: a name this script assigns (`root`, `lock`, `all`, ...)
+# is exported again with its new value when the caller had exported it, and a command that reads "$root" then ran the code of
+# this script's checkout without a word (2026-12-23: a worktree's census of C++ headers under the main checkout's lock). So the
+# caller's own values are read here, before any assignment, and exported again just before CMD (caller_env; unset first: an array
+# of this script's, `fd`, is never exported).
+mapfile -d '' -t _hl_env < /proc/self/environ && [ "${#_hl_env[@]}" -gt 0 ] || { echo "heavy-lock: the caller's environment (/proc/self/environ) not read" >&2; exit 1; }
+caller_env() {
+  for _hl_e in "${_hl_env[@]}"; do
+    case ${_hl_e%%=*} in ''|[0-9]*|*[!A-Za-z0-9_]*|_|PWD|SHLVL|ARBACE_HEAVY_HELD|ARBACE_HEAVY_LOCK|ARBACE_HEAVY_SLOT) ;; *) unset "${_hl_e%%=*}" 2>/dev/null; export "$_hl_e" 2>/dev/null ;; esac
+  done
+}
 root=$(cd "$(dirname "$0")/.." && pwd)
 main_root() {
   local common
@@ -140,7 +151,7 @@ if [ "${1:-}" = --queue ]; then
   exit 0
 fi
 [ $# -gt 0 ] || { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
-[ -n "${ARBACE_HEAVY_HELD:-}" ] && exec "$@"
+[ -n "${ARBACE_HEAVY_HELD:-}" ] && { caller_env; exec "$@"; }
 
 # `all` with a floor that is no whole number (ARBACE_MEM_FLOOR_GIB=28G) refused too (need_kib fails), never sized from the
 # default's 56 (the review of 2026-12-17)
@@ -357,7 +368,7 @@ fi
 if [ -n "$hl_sig" ]; then [ -z "$cg" ] || rmdir "$cg" 2>/dev/null; exit 143; fi
 ( [ -z "$cg" ] || echo "$BASHPID" > "$cg/cgroup.procs" || exit 125
   for k in "${!fd[@]}"; do [ "$k" = "$slot" ] || eval "exec ${fd[k]}>&-"; done; eval "exec $fa>&-"
-  export ARBACE_HEAVY_HELD=1 ARBACE_HEAVY_LOCK="$lock" ARBACE_HEAVY_SLOT="$slot"; exec "$@" )
+  export ARBACE_HEAVY_HELD=1 ARBACE_HEAVY_LOCK="$lock" ARBACE_HEAVY_SLOT="$slot"; caller_env; exec "$@" )
 st=$?
 if [ -n "$cg" ] && [ -n "$all" ]; then
   k=$(awk '$1 == "oom_kill" {print $2}' "$cg/memory.events" 2>/dev/null)
