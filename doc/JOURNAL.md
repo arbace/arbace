@@ -1726,3 +1726,11 @@ Decisions CR12-P111 to P122 are built as recommended, not ruled.
 - **Read by the main session:** no finding. **Owed at the final head:** arm64's two judges (the meaning table's probe and the controls' rule reach them), and a time for asm-amd64-meaning on a quiet host: 813 s on this loaded one against 78 s before; crs23-x87-1223's faster search comes next.
 
 Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
+
+## 2026-12-23 07:10 UTC: Class files on the core: annotations and Class.forName (crs23-a10c-1223)
+
+- **Annotations are reflected from the class file:** those of classes, methods, constructors, fields and parameters, an annotation type's defaults, and type annotations outside code; only the ones whose type is kept at run time, as the JDK's own parser has it. Every kind of element value is covered. Not carried: a record's components.
+- **b2j had two faults there, cured:** an annotation of a type that is not kept at run time was visible, and an empty array element came out as an array of Object.
+- **Class.forName** of a name the program builds while it runs finds the class by the caller's loader, lifts it then, and initializes it or not as asked.
+- **Judged by Java 26 on the same class files:** both programs' lines are equal byte for byte, the order of an annotation's defaults included. 32 programs on the core's route, 44 controls listed both ways, four new ones caught by name; one mutant survives on this route and is said to be equivalent there, with the reason.
+- **Read by the main session:** no finding. **Owed at the final head:** b2j's whole fixtures, its units and corpus (every lifted `forName` takes the new way), the calls from jars.
