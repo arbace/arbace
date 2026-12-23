@@ -49,7 +49,7 @@
                                                     own-ops-of *ctx* machine! rec-of recs-of defns-of defn-info vm-type? ctype
                                                     dyn-type? csize calign obj-align scalar? rec-key subs-of wide-nbit-field?
                                                     bit-unit wrap-bits f32 fold-int fold-float imaginary-value lit-value
-                                                    init-els vec-arr init-node init-dropped str-units node-leaves init-leaves effects?
+                                                    init-els vec-arr init-node init-dropped held-values str-units node-leaves init-leaves effects?
                                                     merge-flags ordered all-ordered bound-args evaluated-walk label-of
                                                     case-label? own-cases case-clauses ends-in-break? cdtor-tops
                                                     checker-entries file-obj-refs static-refs]]
@@ -2644,9 +2644,21 @@
   refuses a variable declared and not used; the value, written over in C, is not evaluated)."
   [v node]
   (when-let [ds (seq (init-dropped v node))]
-    (let [own (set (for [p (vals (:vars @*f*)) :when (not (:gvar p))] (:name p)))]
-      (for [x (sort-by str (distinct (filter own (mapcat :reads ds))))] (list 'set! '_ x)))))
+    (let [own (into #{(base-sym)} (for [p (vals (:vars @*f*)) :when (not (:gvar p))] (:name p))) ; (the frame's, when a value has room there)
+          ;; its statements' names too, but for those they declare
+          in (tree-seq coll? seq (mapv (juxt :s :e) ds)) made (set (for [x in :when (and (seq? x) (= ::decl (first x)))] (second x)))]
+      (for [x (sort-by str (distinct (filter #(and (own %) (not (made %))) (concat (mapcat :reads ds) (filter symbol? in)))))] (list 'set! '_ x)))))
 
+(defn- held-leaves
+  "An initializer's leaves in their order, a value C evaluates once and more than one of them holds (held-values) bound at the first."
+  [leaves]
+  (let [held (held-values (keep :v leaves)) bound (java.util.IdentityHashMap.)]
+    (if (.isEmpty held) leaves
+      (mapv (fn [{:keys [v] :as l}]
+              (cond (not (and v (.containsKey held v))) l
+                    (.containsKey bound v) (assoc l :v (.get bound v))
+                    :else (let [b (assoc (bind v) :ct (:ct v))] (.put bound v (assoc b :s [])) (assoc l :v b))))
+            leaves))))
 
 (defn- leaf-value "Leaf {:v :t}'s value as its type's Go value." [{:keys [v t m]}]
   (let [u (chk/unq t)]
@@ -2660,7 +2672,7 @@
   (its constant elements untyped, a struct's by field, a bit-field's masked), its values evaluated in their places' order, Go's of a literal and gcc's of a list."
   [v t & [inner?]]
   (let [node (init-node v t)
-        leaves (filterv :v (node-leaves node t))
+        leaves (held-leaves (filterv :v (node-leaves node t)))
         vs (mapv leaf-value leaves)
         [s es] (seqv vs)
         s (into (vec (unread-stmts v node)) s)
@@ -2751,7 +2763,7 @@
                           (keep-indexed (fn [i c] (when-not (zero? (long c)) (mem-write g nil (:e (addr+ ad (* i es))) (wrap-int c g)))) us))))
                     (let [x (leaf-value {:v v :t t :m m}) [s [e]] (seqv [x])]
                       (conj (vec s) (mem-write (:g x) m (:e ad) e))))))]
-    (into (conj (vec (unread-stmts init node)) (list '.Fill 'M (addr-u (:e a)) 0 (csize t))) (mapcat store (node-leaves node t)))))
+    (into (conj (vec (unread-stmts init node)) (list '.Fill 'M (addr-u (:e a)) 0 (csize t))) (mapcat store (held-leaves (node-leaves node t))))))
 
 (defn- solid
   "A compound literal's place (C23 6.5.2.5; queue 863, CR4b-Q25 (a)) as an object in crt's memory: room of its own in the

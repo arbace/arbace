@@ -2855,7 +2855,7 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
 24. **CR4b-Q24, initializer lists.** (a) A list is filled into its type as ci's builder fills it (designators, nested, ranges,
     going back; braces elided; a string literal for a character array; a union's member; an anonymous member's members), as a
     tree; a Go value is the tree's composite literal, an object of the C frame its bytes zero and a store a leaf, the values
-    evaluated in their places' order (gcc's, since cfacts-3-1223; the list's before); a range over effects stays machine (since cfacts-3-1223 a range over a list does not, and an
+    evaluated in their places' order (gcc's, since cfacts-3-1223; the list's before); a range's value evaluated once (since cfacts-3-1223, and an
     initializer a later one overwrites is not evaluated, §15.7); (b) only lists in order with every brace written (the raiser before). *Recommended and taken: (a)*.
     Fixture `cgo-inits.c`, fault `init-designator`.
 25. **CR4b-Q25, compound literals.** (a) One only read (assigned, passed, returned, a member or an element of it read) is a Go
@@ -5145,8 +5145,10 @@ designated in two steps, and lost what stood when a list went back over a struct
 their paths. For that the walk has two keys: `:paths`, an event's place is `[BYTE PATH]` in place of BYTE, and `:whole?`, whether a
 raiser's value is the whole of an aggregate. So designators of any number of steps, ranges, folded indices, nameless members, braces
 left out and strings are one text for ci, cgo and c2r. What is written over is in no event, so not evaluated, as gcc has it
-(c-left-3-1223); cgo names the locals only such a value reads in a `_ = x`, Go refusing a variable not used. Refused by name: a range's
-value with effects (C evaluates it once), a designator into a string, one into a static object's constant compound literal (gcc keeps
+(c-left-3-1223); cgo names the locals only such a value names, in its statements too, in a `_ = x`, Go refusing a variable not used. A range's
+value stands in a leaf an element and is evaluated once in C: `held-values` names those with effects, and those read again past another
+element's effect (`{[0 ... 2] = x, [1] = (x = 5)}` is 1 5 1), and each raiser binds them: cgo at the first leaf, c2r in a `let` before the
+literal, with the values before it. Fixture `c-init-once.c`, for both, fault `range-reread`. Refused by name: a designator into a string, one into a static object's constant compound literal (gcc keeps
 the rest of it), and in c2r a string literal for a flexible array member (printed as an empty one before). The values left come in the
 order of their places, gcc's one rule (doc/c/SPEC.md), which Rust's and Go's literals have too: c2r's refusal of effects out of the
 members' order and cgo's values bound first are gone. Fixture `c-inits.c`, for both; test/core/cfacts.ae's `fills`, whose mutants are of both texts.

@@ -742,8 +742,9 @@
 ;; literal {:str [UNITS ESIZE]}, a designator {:desig PATH}, or a value of the raiser's, asked through *ctx*'s :init: (:whole? T X)
 ;; whether value X is a whole aggregate of type T, (:effects? X), (:const? X) whether gcc calls it constant, (:lanes T) a vector type's
 ;; lanes. What a later element writes over is in no event, so in no leaf (init-dropped gives it): not evaluated, as gcc has it (C23
-;; 6.7.11p20 leaves it open). A range's value stands in a leaf an element, so one with effects is refused there, evaluated once in C.
-;; Fault (CGO_FAULT, test/core/kernel/cgo-inits.c): init-designator, a designator's element is put one place on
+;; 6.7.11p20 leaves it open). A range's value stands in a leaf an element and is evaluated once in C: held-values names those a raiser
+;; binds. Faults (CGO_FAULT): init-designator (test/core/kernel/cgo-inits.c), a designator's element is put one place on; range-reread
+;; (test/core/kernel/c-init-ranges.c), no value is held
 
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
@@ -811,7 +812,7 @@
 (defn init-node
   "Initializer value v (a list, a string literal, a value) of type t as its node."
   [v t]
-  (let [{:keys [whole? effects? const?]} (:init *ctx*)
+  (let [{:keys [whole? const?]} (:init *ctx*)
         ;; { "abc" } for a character array is "abc" (the walk's caller's to see at the object's own braces, as ci's builder does)
         v (if (and (:init-list v) (= 1 (count (:els v))) (:str (first (:els v))) (char-array? (chk/unq (un t)))) (first (:els v)) v)
         step (fn [d] (cond (string? d) (keyword d) (not (fault? "init-designator")) d (vector? d) (mapv inc d) :else (inc (long d))))
@@ -834,11 +835,20 @@
                          (:store :bits :copy) (if (nil? y) x (lay x at {:v (value y) :ord n})) ; (none: a scalar's `{}`, zero)
                          (machine! "an initializer's " (name k))))
                      (when (and (:init-list v) (#{:array :struct :union :vector} (:k wt))) {:tree {}})
-                     (map-indexed vector evs))
-        seen (java.util.IdentityHashMap.)]
-    (doseq [y (node-values node) :when (effects? y)]
-      (when (.put seen y true) (machine! "a range designator's value with effects")))
+                     (map-indexed vector evs))]
     node))
+
+(defn held-values
+  "Of vs, a list's leaves' values in their places' order, those a raiser must evaluate once, into a variable, each at the first leaf
+  it stands in (an IdentityHashMap, the value to that leaf's index): a range's value stands in a leaf an element, and C evaluates it
+  once; so one with effects, and one read, not constant, with another leaf's effects between its first leaf and its last."
+  [vs]
+  (let [{:keys [effects? const?]} (:init *ctx*) vs (vec vs) ends (java.util.IdentityHashMap.) held (java.util.IdentityHashMap.)]
+    (dotimes [i (count vs)] (let [v (nth vs i)] (.put ends v [(first (or (.get ends v) [i])) i])))
+    (when-not (fault? "range-reread")
+      (doseq [v vs :let [[a b] (.get ends v)] :when (< (long a) (long b))]
+        (when (or (effects? v) (and (not (const? v)) (some #(and (not (identical? v %)) (effects? %)) (subvec vs a b)))) (.put held v a))))
+    held))
 
 (defn init-dropped
   "The values of initializer v that are in no leaf of x, its node: written over by a later element, so not evaluated."

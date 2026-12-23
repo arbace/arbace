@@ -4100,6 +4100,17 @@
    :const? (fn [x] (const-init? x))
    :lanes (fn [u] (:n (vec-arr u)))})
 
+(defn- held-once
+  "cfacts' tree x with its values bound that C evaluates once and more than one leaf holds (facts/held-values): [LETS TREE]; every value
+  before the last of them that is no constant bound with them, in the places' order."
+  [x]
+  (let [vs (mapv :v (sort-by :ord (filter :v (tree-seq :tree (comp vals :tree) x)))) held (facts/held-values vs)]
+    (if (.isEmpty held) [nil x]
+      (let [bound (java.util.IdentityHashMap.)
+            lets (vec (for [v (subvec vs 0 (inc (long (reduce max (vals held))))) :when (not (or (const-init? v) (.containsKey bound v)))]
+                        (let [[b v2] (bind-value (assoc v :fx true))] (.put bound v v2) b)))]
+        [lets ((fn put [x] (cond (:tree x) (update x :tree update-vals put) (and (:v x) (.containsKey bound (:v x))) (assoc x :v (.get bound (:v x))) :else x)) x)]))))
+
 (defn- parts-of
   "cfacts' tree x of C type t as {:agg {KEY PART}}: an array's parts by index, a struct's or union's by the member's name, a leaf its
   value."
@@ -4168,8 +4179,8 @@
   [t r init]
   (cond
     (nil? init) (zero-form r)
-    (:init-list init) (let [node (from-facts :aggregate #(facts/init-node init t)) x (parts-of t node)]
-                        (init-value t r x))
+    (:init-list init) (let [[bs node] (held-once (from-facts :aggregate #(facts/init-node init t))) e (init-value t r (parts-of t node))]
+                        (if (seq bs) (apply list 'do (conj (vec bs) e)) e))
     (:agg init) (tree-value t r (:agg init))
     ;; a char array from a string literal: its bytes, the rest zero
     (and (:str init) (vector? r)) (let [elt (second r) n (nth r 2)
