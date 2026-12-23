@@ -1,5 +1,5 @@
 ; native-runtime-1222 (doc/core/BACKEND-PILOT.md §34; the review's term.cpp, MODE=2): an exception out of a thread_local object's destructor, run after its thread's routine from
-; the C library: the terminate handler runs (it writes and exits with 9; arbace/cpp/rt/tls.c.ae). Without the test after the destructor: joined, end, status 0. Lines of
+; the C library: the terminate handler runs (it writes and exits with 9; arbace/cpp/rt/eh.c.ae's cx$cxa_thread_atexit). Without the test after the destructor: joined, end, status 0. Lines of
 ; g++ 15.2.0's and clang 23.1.5's programs. IR by clang++ 23.1.5 -std=c++20 -O1 -S -emit-llvm -DMODE=2.
 ;=  9
 ;   terminate handler 4

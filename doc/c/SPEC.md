@@ -900,6 +900,37 @@ Before, the count walked apart, by a count of scalars (`per`), and counted a vec
 v4si v; int z; } a[] = { 0, 1, 2, 3, 4, 5, 6 }`: 3 elements where gcc gives 2) and a union as one (`union { struct { int a,
 b; } s; int c; } c[] = { [0].s.a = 1, 2, 3 }`: 3 where gcc gives 2); `test/c/run/init-count.c`.
 
+**What a later initializer overrides is not evaluated, and a range's value is evaluated once** (c-left-3-1223; built as recommended,
+CL3-4 and CL3-5). C lets both go either way (6.7.11p20: it is unspecified whether an overridden initializer's side effects occur; ranges are GNU's),
+and the user ruled on 2026-12-22 that ci follows gcc where C leaves the order open. gcc 15.2's answers, the same at -O0 and -O2, for
+locals and compound literals (test/c/run/init-override.c, init-range-once.c):
+- An event is dropped when a later one writes all its bytes (a bit-field's bits): `{[0] = f (), [0] = 2}`, `{.q = {f (), g ()}, .q.x = 3}`
+  (g is called), `{.q.x = f (), .q = {4, 5}}`, a union's other member (`{.l = f (), .b = 2}`).
+- **A value given whole that is no braced list goes whole when a later designator writes a part of it**, the rest of its subobject zero:
+  `{.q = g (), .q.x = 5}` calls no g and gives q.y 0; an object's value and a compound literal's alike. (`find_init_member` gives
+  `push_init_level` an earlier value only when it is a CONSTRUCTOR; a string's characters are made one, so `{.s = "hello", .s[1] = 'u'}`
+  is "hullo"; so is a compound literal in a static object's initializer, whose other members stay: `static struct h c = {.q =
+  (struct q){1, 2}, .q.x = 5}` gives q.y 2, an automatic one 0.) By C's text q.y would be g's; the alternative, keeping the value and its call, is Q826-D2 (a)'s for a braced list, and gcc's
+  there alone.
+- **A range's value is one value**, evaluated at the first element that still takes it and copied (`c_save_expr`); evaluated not at all
+  when none does. A braced list that is not constant is saved whole too, so a part of an element written later overrides the
+  element's whole list: `{[0 ... 2] = {f (), 2}, [1].y = 9}` gives [1].x 0, where `{[0 ... 2] = {5, 2}, [1].y = 9}` gives 5.
+- The events carry it: `init-walk` gives no overridden event, and a range's have the metadata `:range`, the range's token: those of one
+  token with the same value form are one evaluation. A reader that ignores the token evaluates once an element.
+- A constexpr object's value given whole goes the same way (test/c/judge/init-constexpr/). In a static object's initializer it is the
+  value whatever the object's storage: an automatic one's, whose frame is not there when the initializer runs, is built in a static of
+  its own (`constexpr-static`; before, `constexpr struct q c = {5, 6}; static struct w s = {.q = c};` gave zeros in silence). The link runs the constexpr objects'
+  initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
+
+**The values left are evaluated in the order of their places** (cfacts-3-1223), a member's or an element's, a bit-field's by its bits, not
+in the list's: `{.t = f (1), .h = f (2)}` calls f (2) first, `{[2] = y++, [0] = y++}` gives [0] the smaller. C leaves it open (6.7.11p23);
+gcc 15.2 has this one rule at -O0 to -O3 and -Os for calls, reads, stores, struct values, elided braces, unions, ranges (at their first
+element) and compound literals alike (`output_pending_init_elements` keeps its CONSTRUCTOR sorted; test/c/run/init-order.c, which fails
+in the list's order). `init-walk` gives its events so. Rust's and Go's literals evaluate their values in the same order.
+
+gcc refuses a range of non-constant braced lists for an array's elements
+("array initialized from non-constant array expression"); ci takes it.
+
 The walks differ in one input, the type of a value that is not braced, which decides whether an expression writes an
 aggregate whole (6.7.9p13) or starts its brace elision: the builder takes it from the checked expression, the count, which
 the checker needs before it checks the initializer against the completed type, from the form (`probe-type`): names, calls,
@@ -1099,7 +1130,14 @@ thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the s
   "duplicate label 'L'" at the second, and so is a nested function's definition of a label a `__label__` around it declares
   (c-decl.cc's define_label); a label one `__label__` declares twice is "duplicate label declaration 'L'" (declare_label); a
   declared label some goto uses, the function's own or a nested function's, and the function never defines is "label 'L' used
-  but not defined" at the declaration (pop_scope).
+  but not defined" at the declaration (pop_scope). Since c-left-3-1223 the scope is the block for the run too (before, one name in
+  two blocks was "duplicate label"): two blocks, a block inside another, the function's own label beside, a statement
+  expression's, a nested function's goto to one. The checker gives each `__label__` whose name another block's or the
+  function's own label has a name of its own, `L__N`, in the forms it checks and builds (`scope-labels`, before anything reads
+  a label); a goto outside the block to a name only a block declares is "label 'L' used but not defined", every message in the
+  source's spelling, and the reader's forms and the print are untouched. test/c/run/local-labels.c. **Not covered, refused**: a
+  `__label__` inside a type, whose forms are metadata the renaming does not walk: two array sizes, or two `typeof`, that use one
+  macro with a `__label__` (`int v[SZ (n)]; int w[SZ (n + 1)];`) are "jump into statement expression"; gcc takes them.
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 - **A longjmp resumes at its setjmp's statement** (the node program's `sj`, entered again by its code), never at the
@@ -1747,8 +1785,8 @@ emits no body of is no constructor. A priority that is no integer constant from 
 identifier too (`constructor (E)`; `((E))` is the constant). The checker keeps the attributes over a function's
 declarations (`note-fn-decl!`, `cdtors-key`), a fragment holds the unit's (`:cdtors`; the fragments' format 3), and a
 constructor counts as called for the unimplemented builtins above. A program linked without musl (no start code) is
-refused, class `no-libc`. arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` by a `_init` of
-their own, before the array. test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
+refused, class `no-libc`. arbace.rust.run still runs its lowered `llvm.global_ctors` by a `_init` of its own, before the
+array (arbace.cpp.run did until llvm-composed-1223). test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
 `cdtor-arrays-over-units`. gcc's run of ctor-dtor-order.c on the main host (2026-12-20) gives the same trace, the
 order's two quirks with it.
 
@@ -1812,10 +1850,12 @@ cleanup-exit.c; judge_test's `cleanup-diagnostics`.
 `__bf16`, `_Float128x` and the `__sync_*` functions of an `__int128` were refused by name; an address space, the three pragmas
 above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
 an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
-redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
-row of §14 (found by the same probes, not ruled): a declaration's asm name. The `scalar_storage_order` attribute was another:
-**ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). Loud since: an
-undefined weak function's reference (the link names it; gcc gives a null address, as an object's) and `__start_SEC` and
+redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. A declaration's asm
+name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"). The `scalar_storage_order` attribute was another:
+**ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). An
+undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's (before, `if (f)` took it for one, and only a
+corpus's link named it); the link decides it, where every definition is known (`weak-undefined?`; a function ci's natives have is
+defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Loud since: `__start_SEC` and
 `__stop_SEC` (the link names them). Refused by name since
 main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
 `hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built); an object put in
@@ -1873,6 +1913,19 @@ the form's metadata, `^:volatile`, `^:inline`, `^:goto` (metadata cannot sit on 
 spellings, keywords in every mode: `__asm__ __volatile__ __inline__ goto ("template" : "=r" (x) : [y] "r" (y) : "memory" : L)`;
 `asm`, `__asm` and `__volatile` are `:full`'s. A file-scope asm statement is the same form. An asm label on a declaration
 (`int x asm("name")`) stays the declared name's `:c/asm-label`.
+
+**The label is the symbol** (c-left-3-1223; before, ci ignored it and a call died "undefined function"). In ci's link a function or
+an object with external linkage goes by its symbol: its asm label's when a declaration of the unit gives one (the first that does,
+for the uses before it too, as gcc -O0's), else its name. So two C names of one symbol are one thing, in one unit or two; a library's
+function is reached by its symbol under any name, and linked for it; a C name that is another's symbol is not that one; an `alias`
+attribute and a file-scope asm name symbols; a program's own function of a library's name under another symbol leaves the library's in
+place. A label reaches the unit's own `static` function or object as well, and a block's static object, which a declaration of the
+unit then reads by the symbol (it was a segmentation fault). A function gcc expands in place at every level is its builtin still, the
+label changing no call, only its address: `fabs`, `isnan`, `isinf`, `finite` and theirs of `float` and `long double`, `isdigit`, `isascii`,
+`toascii` and `abs`' (`in-place-builtins`: gcc 15.2's answers over 112 functions, each under a label, at -O0; the GNU ones in GNU modes
+alone, none under -fno-builtin). -O2 expands others (`floor`, `strlen`), which ci calls, as -O0. test/c/run/label-builtin.c. 
+Not modelled: a register variable's label is its register's
+(the asm forms'), and a label with a backslash in it is ignored. test/c/run/asm-label.c, test/c/judge/asm-label-units/.
 
 ## 8. Constants and literals
 
@@ -2062,9 +2115,14 @@ of a call) is a form there:
   `visibility`; the others (`once`, `GCC diagnostic`, `GCC optimize`) are the layer's only.
 - The `_Pragma` operator (after-tag 227): one written in the main file, which the preprocessor executed, is placed by the offset
   of its `(` as a `#pragma` line is, between items or a body's statements, its text the destringized pragma's tokens with single
-  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One the forms hold no place for (a macro's
-  expansion, whose tokens stand at the invocation; one inside a declaration or an expression) leaves no form, as before, but a
-  `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One a macro's expansion made is placed at the
+  invocation the same way when no token of the tree came of it (c-left-3-1223: `#define P _Pragma("...")`, `P`; before, it left no
+  form); a line's several are executed, and stand, in their order (`_Pragma("pack(push, 1)") _Pragma("pack(2)")`, which cc's
+  preprocessor ran backwards). A `push_macro` or `pop_macro` is seen by the rest of its own line (c-left-3-1223; before, only by the
+  next, so `_Pragma("pop_macro(\"X\")") int x = X;` read the old X in silence): it is executed where the text or a replacement list has
+  it, and in a macro's argument after the argument is expanded, as gcc's (test/c/judge/pragma-operator/inline.c). One among the arguments of an invocation that gave tokens is that invocation's text's alone (it was
+  printed twice). One the forms hold no place for (its macro gives a declaration's or a statement's tokens too, all of which stand
+  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
   `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
   on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
@@ -2652,7 +2710,13 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 
 Floating-point: `FLT_EVAL_METHOD` 0 (each operation rounds to its type), round to nearest, IEEE 754
 arithmetic (Annex F) for `float`, `double` and `long double` (which is `double`, §12.5).
-The floating environment (`fesetround`, exception flags) is CS34's.
+The floating environment (`fesetround`, exception flags) is CS34's: round to nearest only (CS34 (a)). `fesetround` of another mode,
+and `fesetenv` of an environment with another rounding, answer -1 and change nothing, as C has a mode that cannot be set
+(7.6.4.2; c-left-3-1223: they answered 0, `fegetround` gave the new mode, and `float`, `double`, `rint`, `nearbyint` and `lrint`
+went on to nearest). `feupdateenv` is musl's, which does not look at `fesetenv`'s answer and gives 0. The software formats have all
+four modes in crt; a unit's own fixture turns them by musl's internal `__fesetround`, no program's name. A native executable's
+two units have the four modes, and its `fesetround` answers 0 for each (arbace.kernel.native.exe). test/c/run/fesetround-refused.c;
+gcc.dg/bitint-31.c, which does not read the answer and asks `_BitInt`'s conversions in each mode, is class `fenv`'s.
 
 ### 12.3 Layout
 
@@ -2992,8 +3056,8 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 
 | construct | why out |
 |---|---|
-| ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function (since cr4b-last-1222 a hidden first argument, and a function's address one an activation: doc/core/SPEC.md §14.15), the enclosing locals in frame memory, a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
-| ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's |
+| ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function (since cr4b-last-1222 a hidden first argument, and a function's address one an activation: doc/core/SPEC.md §14.15), the enclosing locals in frame memory, two blocks' functions of one name each their own (c-left-3-1223: the last one's ran for both), a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
+| ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's; `__real__` of a real object is that object, a place too (c-left-3-1223; test/c/run/real-of-real.c) |
 | a function of another calling convention (`ms_abi`, `preserve_none`) | ci calls by the target's one convention; refused wherever the attribute stands since queue 873 (§5.6, "Calling conventions") |
 | inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated where lower-asm builds them (an asm with no output's inputs too, in order, since queue 885, §7.8), an output's side effect outside lower-asm's grammar refused once K2 merges (the user's ruling of 2026-12-21, "inputs as gcc, outputs refused", §7.8: on this line alone the review's s2 is a barrier whose output's call is never made, item 321), and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
 | ~~GNU vector types (`vector_size`, `__builtin_shufflevector`, `__builtin_convertvector`)~~ | in since 2026-11-17 (CS320 (a), the user; doc/C23-SURVEY.md, "As built: GNU vector types"): lanes in memory, element-wise operators, comparisons, subscripts, broadcast, the shuffles, `convertvector`, SSE2's `cmp*pd` and `movmskp[ds]`; the `_mm_*` functions of Arbace's headers still declared only |
@@ -3016,6 +3080,7 @@ ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` temp
 `<fenv.h>`'s flags and rounding directions are crt's (FFlags, RoundMode): raised and honoured by the software formats and
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
 signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
+A program reaches no other direction: `fesetround` and `fesetenv` refuse them (§12.2, c-left-3-1223).
 **A wide NaN keeps its sign and payload** (queue 854, after-tag 149 and 150). An operation of the software formats with a NaN
 operand gives that NaN, quieted (FE_INVALID when an operand is signaling): of two, long double takes x87's (Intel SDM vol. 1,
 Table 4-7: the larger significand, so a QNaN before an SNaN; equal ones the positive) and `_Float128` libgcc's soft-fp on x86
