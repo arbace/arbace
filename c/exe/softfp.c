@@ -4,8 +4,9 @@
    made of them. The answers are gcc's on x86-64: a tiny result is judged after its rounding, a NaN's sign and payload are
    kept and it is made quiet, of two NaNs the one of the larger significand wins, the default NaN is negative.
 
-   A unit of the core of its own: softfp.nodes by `CI_NO_MUSL=1 bin/ci nodes`, softfp.core raised from it; its functions are
-   compiled by the program's own templates, each only when a program reaches it. No static, no table, no floating operation,
+   A unit of the core of its own: softfp.nodes by `CI_NO_MUSL=1 bin/ci nodes` of this text and `int main(void) { return 0; }`
+   after it, softfp.core raised from it; its functions are compiled by the program's own templates, each only when a program
+   reaches it. No static, no table, no floating operation,
    and no integer wider than 128 bits, so every ISA's templates take it.
 
    env: env[0] the flags raised (FE_*'s bits: 1 invalid, 4 by zero, 8 overflow, 16 underflow, 32 inexact), env[1] the rounding
@@ -215,6 +216,44 @@ void sf_toint(u64 *env, u64 *d, const void *a, long f, long n, long bits, long s
     if (x.neg) { v = ~v + c; c = c && v == 0; }
     d[i] = v;
   }
+}
+
+/* x87's fistp of *a under truncation to a signed integer of bits 16, 32 or 64, its indefinite value -2^(bits - 1) and invalid out
+   of range (a NaN, an infinity, an encoding x87 does not support); bits 0 gcc's unsigned 64-bit sequence: a >= 2^63 ? fistp (a -
+   2^63) xor 2^63 : fistp (a) (go/arbace/crt/wide.ae's Fist and FistU64) */
+static u64 fistp(u64 *env, const u64 *a, long bits) {
+  struct un x; take(&x, a, 1);
+  if (bits == 0) {
+    if (!x.neg && (x.cls == 2 || (x.cls == 1 && x.e > 62))) { if (x.cls == 1 && x.e == 63) return x.sig >> 64; env[0] |= 1; return 0; }
+    bits = 64;
+  }
+  u64 f = 0, r; sf_toint(&f, &r, a, 1, 1, bits, 1); env[0] |= f;
+  return f & 1 ? ~0ul << (bits - 1) : r;
+}
+
+/* *d = *a, binary128 (f 0) or x87's (f 1), as an integer of w bits, signed or not, extended: gcc's -O0 code's on x86-64
+   (go/arbace/ci/expr.ae's WFix and X87Fix): the conversion to bits, whose low w are the value; binary128's libgcc's to 32 or
+   64, signed or not, x87's fistp */
+void sf_fix(u64 *env, u64 *d, const u64 *a, long f, long bits, long w, long sign) {
+  u64 r; if (f) r = fistp(env, a, bits); else sf_toint(env, &r, a, 0, 1, bits, sign);
+  long s = 64 - w; *d = sign ? (u64)((long)(r << s) >> s) : r << s >> s;
+}
+
+/* *d = *a, x87's, as an integer of 128 bits: libgcc's __fixxfti and __fixunsxfti, x87's arithmetic (crt's fixxfti, fixunsxfti):
+   unsigned, a negative one 0, else fistp (a / 2^64) the high word, the rest's added (or its negation's subtracted); signed,
+   a negative one the negation of its negation's */
+void sf_fix128(u64 *env, u64 *d, const u64 *a, long sign) {
+  u64 b[2], k[2], q[2], r[2], v[2]; struct un x; take(&x, a, 1);
+  long neg = x.neg && x.cls != 0 && x.cls < 3; u128 o = 0;
+  b[0] = a[0]; b[1] = neg ? a[1] ^ 0x8000 : a[1]; k[0] = 1ul << 63; k[1] = 16383 + 64;
+  if (!neg || sign) {
+    sf_bin(env, q, b, k, 3, 1); v[0] = 0; v[1] = fistp(env, q, 0); o = (u128)v[1] << 64;
+    sf_ofint(env, q, v, 2, 0, 1); sf_bin(env, r, b, q, 1, 1);
+    take(&x, r, 1);
+    if (x.neg && x.cls != 0 && x.cls < 3) { r[1] ^= 0x8000; o -= fistp(env, r, 0); } else o += fistp(env, r, 0);
+    if (neg) o = -o;
+  }
+  d[0] = o; d[1] = o >> 64;
 }
 
 /* the n limbs at d = a / b, or a % b when rem: integers of n limbs, signed or not, truncated toward zero, a bit at a time (the

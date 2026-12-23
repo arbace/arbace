@@ -52,6 +52,7 @@
    "label-keep" "the facts before a label kept after it"
    "direct-only" "a function's goto * taken to enter no label"
    "closed-region" "a loop and a switch taken to be entered at their heads alone"
+   "splice-stmts" "an unused statement expression's statements left where only effects may stand"
    "promote-escape" "frame memory made slots though its address is used otherwise"
    "promote-width" "a place read and written at two widths made two slots"
    "promote-unset" "a place that may be read before it is written made a slot"
@@ -69,6 +70,7 @@
    "cse-call" "a shared load kept over a call"
    "cse-arm" "a value shared after a branch that computed it in one arm"
    "inline-trace" "a leaf that may trap inlined, its name lost from the fault's line"
+   "inner-return" "a return inside a leaf's returned value taken for the leaf's alone, the caller left by it"
    "shared-slots" "every inlined call of a caller in the same slots"
    "atomic-weak" "an atomic access taken for a load that cannot fault, a fence for nothing"
    "volatile-drop" "an unused volatile read dropped as a read that cannot fault is"
@@ -484,8 +486,11 @@
         fail (fn [] (throw (ex-info "no value" {::none true})))
         bool (fn [x] (if (= 'bool (first x)) (second x) (fail)))]
     (letfn [(join [a b] (or (first a) (first b)))
+            ;; v's bits at the signed width whose minimum is m, sign-extended (ci's signedAt)
+            (at [^long v ^long m] (let [k (- 63 (Long/numberOfTrailingZeros m))] (bit-shift-right (bit-shift-left v k) k)))
             (div [f a b m]
-              (let [x (long (second a)) y (long (second b))]
+              (let [signed ('#{ci/SDiv ci/SRem} f)
+                    x (long (if signed (at (second a) (second m)) (second a))) y (long (if signed (at (second b) (second m)) (second b)))]
                 (case f
                   (ci/SDiv ci/SRem) (cond (zero? y) (if (mutant? "fold-trap") 0 (fail))
                                           (and (= y -1) (= x (long (second m)))) (fail)
@@ -696,13 +701,20 @@
     (and (empty? (:regions t)) (droppable? (own-facts t))) (do (did! :dead) (vec (mapcat unused (in-order t))))
     :else [t]))
 
+(defn- unused-in
+  "unused of the value t in a list of statements, or of effects alone (a scf.seq's, a loop's condition's), where a statement
+  expression's own statements may not stand: whole there, unless each is an effect."
+  [statements? t]
+  (let [us (unused t) es (if statements? us (flat-roots us))]
+    (cond statements? us (every? effect? es) es (mutant? "splice-stmts") us :else [t])))
+
 (defn- slot-counts "How often each slot is read and written by a command's operations: {[:rd C N] COUNT [:wr C N] COUNT}." [r]
   (frequencies (mapcat #(filter slot-fact? (own-facts %)) (region-nodes r))))
 
 (defn- overwritten
   "The stores of a statement list whose slot the list writes again before anything reads it or control leaves: each its value,
   unused."
-  [roots]
+  [statements? roots]
   (loop [i 0 out []]
     (if (= i (count roots))
       out
@@ -715,7 +727,7 @@
                                 (= s (slot-store u)) true
                                 :else (recur (inc j)))))))]
         (if dead?
-          (do (did! :dead-places) (recur (inc i) (into out (unused (first (:in t))))))
+          (do (did! :dead-places) (recur (inc i) (into out (unused-in statements? (first (:in t))))))
           (recur (inc i) (conj out t)))))))
 
 (defn- clean-roots [statements? reentry? roots]
@@ -725,10 +737,10 @@
                             (and (= 'scf.if (:name t)) (nil? (:rcls t))
                                  (every? (fn [r] (empty? (flat-roots (:roots r)))) (:regions t)))
                             (do (did! :dead) (unused (first (:in t))))
-                            (effect? t) (unused t)
+                            (effect? t) (unused-in statements? t)
                             :else [t]))
                         roots))]
-    (if reentry? rs (overwritten rs))))
+    (if reentry? rs (overwritten statements? rs))))
 
 (defn- dead-pass [cmd]
   (let [reentry? (:reentry (all-facts (region-trees (:region cmd))))
@@ -1186,6 +1198,8 @@
       {:before roots :value nil}
       (let [before (subvec roots 0 i) t (roots i) after (subvec roots (inc i))]
         (cond
+          ;; a return inside the returned value or the condition (`return 1 + ({ if (n < 0) return -100; n; })`) would be the caller's
+          (and (some returns? (:in t)) (not (mutant? "inner-return"))) {:refused "a return inside a loop or a statement expression"}
           (= 'core.return (:name t)) {:before before :value (first (:in t))}
           (and (= 'scf.if (:name t)) (nil? (:rcls t)))
           (let [[a b] (map #(when % (flat-roots (:roots %))) (:regions t))
@@ -1316,8 +1330,8 @@
   the functions it names) :run a function of the unit's commands and its functions' attributes}. A change of what a pass gives
   takes a new version."
   (let [each (fn [f] (fn [cs _] (mapv f cs)))]
-    {"inline" {:version 3 :key :content :run inline-pass-unit}
-     "inline-untraced" {:version 1 :key :content :run (fn [cs funcs] (binding [*untraced* true] (inline-pass-unit cs funcs)))}
+    {"inline" {:version 4 :key :content :run inline-pass-unit}
+     "inline-untraced" {:version 2 :key :content :run (fn [cs funcs] (binding [*untraced* true] (inline-pass-unit cs funcs)))}
      "promote" {:version 1 :key :name :run (each promote-pass)}
      "cse" {:version 1 :key :name :run (each cse-pass)}
      "forward" {:version 3 :key :name :run (each forward-pass)}
@@ -1560,6 +1574,12 @@
                  weak (kept (first (binding [*mutant* "atomic-weak"] (run-passes u pipeline))))]
              [["atomic-sample's loads, atomic accesses and fences" (and (seq before) (= before after)) (str/join ", " (for [[f n] after] (str f " " n)))]
               ["control atomic-weak" (every? #(< (long (weak % 0)) (long (before % 0))) ["kept_fence" "kept_signal" "kept_release" "kept_unused"]) (str/join ", " (for [[f n] weak] (str f " " n)))]])
+           ;; a statement expression unused in a scf.seq, its statements not spliced there (stmtexpr-sample.c)
+           (let [u (read-unit! (str dir "stmtexpr-sample.core"))
+                 why (fn [m] (binding [*mutant* m] (try (run-passes u pipeline) nil (catch arbace.lang.ExceptionInfo e (.getMessage e)))))
+                 [p s] (map why [nil "splice-stmts"])]
+             [["stmtexpr-sample passed" (nil? p) (or p "its statement expressions whole")]
+              ["control splice-stmts" (str/includes? (str s) "a statement in an effect's place") (if s "refused: a statement in an effect's place" "passed")]])
            ;; C's volatile accesses (volatile-sample.c): each one there after the passes, in its order; a plain load beside one shared
            (let [u (read-unit! (str dir "volatile-sample.core")) names (func-names u)
                  seen (fn [u vol?]

@@ -1,0 +1,264 @@
+#!/bin/bash
+# Random Java programs over Arbace's roads for Java (doc/core/SPEC.md §24, "Random Java programs over the roads"): programs of one
+# right answer by the Java language specification, from fixed seeds (test/core/javadiff/gen.py), each road's output compared with
+# Java 26's, line by line (each line carries its program's seed). The roads:
+#   core     the Java forms lowered onto the core and run by its evaluator (arbace.kernel.java, arbace.kernel.corejrt)
+#   interp   the interpreter of the Java forms (arbace.classes.interp; its nodes are the executable's: on an older stage 0 its known faults show)
+#   class    javac's class files lowered onto the core and run by its evaluator (arbace.kernel.jvmeval, §49)
+#   j2g      the forms translated by j2g and compiled by Go
+#   emit     the core's bodies in j2g's place (arbace.kernel.javaemit), in the same program and build as j2g's
+# Usage: bin/core-kernel java-diff [--seeds LO-HI] [--families F,...] [--dir DIR] [--only NAME,...] [--roads R,...] [--jobs N] [--again]
+#          the programs of seeds LO..HI (default 1-40); --families: those of families.py alone (default all, some a program)
+#          --dir DIR: programs already there, DIR/NAME/Main.java of package NAME, in place of the generator's (--only: these); where
+#            DIR/NAME/Main.out is, it is the answer and no Java runs; where DIR/NAME.ae is, the committed forms and no reading
+#          --roads: default core,interp; j2g and emit build one Go program of all the programs (heavy: HEAVY_MEM_GIB=14
+#            J2G_GOMEMLIMIT=8GiB bin/heavy-lock bin/core-kernel java-diff --roads j2g,emit ...)
+#          --small: the roads j2g and emit (the default with it) without the JDK: the programs as classes of j2g's order fixtures
+#            (gen.py --fixture; every family but collections, a family a program, every fifth none), by bin/j2g-check order's machinery: a
+#            program of seconds to translate, under 4 GiB, no ticket needed; 60 to 80 programs in about 4 minutes a road
+#          --again: the last run's programs, answers and forms, these roads alone
+# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/java-diff): src/, forms/, want.txt, out/ROAD.txt, rows.tsv (ROAD NAME VERDICT DETAIL),
+# features.tsv (FEATURE COUNT PROGRAMS). Exit 1 when a road differs. A program javac refuses is the generator's fault, dropped and counted; a
+# road that refuses one names its reason (counted, no fault). JAVA_DIFF_TRACE=1: the trace of an error a program ends with, on core and interp.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+ulimit -c 0
+d=$root/test/core/javadiff w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/java-diff}
+seeds=1-40 fams= dir= only= roads= jobs=2 again= small=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --seeds) seeds=$2; shift 2 ;;
+    --families) fams=$2; shift 2 ;;
+    --dir) dir=$(cd "$2" && pwd) || exit 2; shift 2 ;;
+    --only) only=${2//,/ }; shift 2 ;;
+    --roads) roads=$2; shift 2 ;;
+    --jobs) jobs=$2; shift 2 ;;
+    --again) again=1; shift ;;
+    --small) small=1; shift ;;
+    *) echo "core-kernel java-diff: [--seeds LO-HI] [--families F,...] [--dir DIR] [--only NAME,...] [--roads R,...] [--jobs N] [--again] | --small [--seeds LO-HI] [--roads R,...] [--again]" >&2; exit 2 ;;
+  esac
+done
+[[ $seeds =~ ^[0-9]+-[0-9]+$ ]] || { echo "core-kernel java-diff: --seeds LO-HI are numbers" >&2; exit 2; }
+[ -n "$roads" ] || { [ -n "$small" ] && roads=j2g,emit || roads=core,interp; }
+[ -z "$small" ] || case ,$roads, in *,core,*|*,interp,*|*,class,*) echo "core-kernel java-diff: --small has the roads j2g and emit" >&2; exit 2 ;; esac
+for r in ${roads//,/ }; do case $r in core|interp|class|j2g|emit) ;; *) echo "core-kernel java-diff: no road $r (core, interp, class, j2g, emit)" >&2; exit 2 ;; esac; done
+case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
+[ -n "$w" ] || { echo "core-kernel java-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
+t0=$(date +%s)
+say() { echo "core.kernel java-diff: $* ($(( $(date +%s) - t0 )) s)"; }
+quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|Boxed math' || true; }
+want_road() { case ,$roads, in *,"$1",*) return 0 ;; esac; return 1; }
+
+answered() { local n; while read -r n; do [ -f "$dir/$n/Main.out" ] || return 1; done < "$w/names"; } # every program with its answer
+# java26: javac and java 26 by hand (never a gate's step): the programs javac refuses dropped, the rest run in one JVM into want.txt, twice
+java26() {
+  . "$root/bin/lib/java26.bash"
+  local j k bad; j=$(arbace_java_home) || return 1
+  for k in 1 2 3 4 5 6; do
+    rm -rf "${w:?}/classes"; mkdir -p "$w/classes"
+    sed "s|.*|$w/src/&/Main.java|" "$w/names" > "$w/files"
+    "$j/bin/javac" -nowarn -proc:none -Xmaxerrs 5000 -d "$w/classes" "@$w/files" "$d/Programs.java" 2> "$w/javac.err" && break
+    bad=$(sed -n "s|^$w/src/\([^/]*\)/Main.java:[0-9]*: error: .*|\1|p" "$w/javac.err" | sort -u)
+    [ -n "$bad" ] || { tail -5 "$w/javac.err" >&2; return 1; }
+    grep ' error: ' "$w/javac.err" | sed "s|^$w/src/||" >> "$w/dropped"
+    grep -vxF "$bad" "$w/names" > "$w/names.new"; mv "$w/names.new" "$w/names"
+  done
+  # shellcheck disable=SC2046
+  timeout 300 "$j/bin/java" -cp "$w/classes" Programs $(cat "$w/names") > "$w/want.txt" 2> "$w/java.err" || { tail -3 "$w/java.err" >&2; echo "core-kernel java-diff: java ended with an error" >&2; return 1; }
+  # again with another stack: a program whose two answers differ (a recursion to the stack's end) has no one right answer
+  # shellcheck disable=SC2046
+  timeout 300 "$j/bin/java" -Xss2m -cp "$w/classes" Programs $(cat "$w/names") > "$w/want2.txt" 2> /dev/null
+  bad=$(awk '/^== /{n=$2} NR==FNR{a[n]=a[n] $0 "\n";next} {b[n]=b[n] $0 "\n"} END{for(n in a) if(a[n]!=b[n]) print n}' "$w/want.txt" "$w/want2.txt")
+  [ -z "$bad" ] || { for k in $bad; do echo "$k/Main.java: java 26 answers it twice in two ways" >> "$w/dropped"; done
+                     grep -vxF "$bad" "$w/names" > "$w/names.new"; mv "$w/names.new" "$w/names"
+                     awk 'NR==FNR{ok[$1]=1;next} /^== /{on=ok[$2]} on' "$w/names" "$w/want.txt" > "$w/want2.txt"; mv "$w/want2.txt" "$w/want.txt"; }
+}
+# read: the programs' Java read by repr/java without javac, N processes (its fallbacks to javac are refusals here)
+read1() {
+  (cd "$w/src" && REPR_JAVA_THREADS=${REPR_JAVA_THREADS:-3} REPR_JAVA_PACK=1 GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -m arbace.repr.java read --no-javac "$w/forms.$1" . \
+     $(awk -v k="$1" -v n="$jobs" 'NR % n == k { print $1 "/Main.java" }' "$w/unread")) > "$w/read.$1.log" 2>&1
+}
+read_forms() {
+  local k ps=()
+  for ((k = 0; k < jobs; k++)); do read1 $k & ps+=($!); done
+  wait "${ps[@]}"
+  mkdir -p "$w/forms"
+  for ((k = 0; k < jobs; k++)); do [ ! -d "$w/forms.$k" ] || { rm -f "$w/forms.$k/repr-java-nojavac.edn"; cp -r "$w/forms.$k/." "$w/forms/"; rm -rf "${w:?}/forms.$k"; }; done
+  # (the converter's comment names the file it read: the checkout's path is no part of the forms)
+  find "$w/forms" -name Main.ae -exec sed -i "1s| $w/src/\([^ ]*\)| \1|" {} +
+  cat "$w"/read.*.log | sed -n "s|^FAILED .*/src/\([^/]*\)/Main.java |read\t\1\trefused\t|p" | cut -c1-300 >> "$w/rows.tsv"
+}
+
+# emit's bodies the core's emitter left to j2g: PROGRAM, a tab, why (the judge's: a crash of the emitter is a fault)
+own_sed="s/^j2g core: j2g's own \(j2g\.fixtures\.\|z\)\([Sp][0-9]*\)[.\$][^ ]*: /\2\t/p"
+# small: gen.py's programs as fixtures' classes SEED -> SSEED, in j2g.order's small world (test/j2g/order.ae)
+small_make() {
+  . "$root/bin/lib/java26.bash"
+  local j k n bad all fam f=$w/fx/java; j=$(arbace_java_home) || return 1
+  rm -rf "${w:?}"; mkdir -p "$f" "$w/two" "$w/out"; : > "$w/rows.tsv"; : > "$w/dropped"
+  all=$(python3 -I -B -c "import sys; sys.path.insert(0, '$d'); from families import FAMILIES; print(' '.join(f.__name__[2:] for f in FAMILIES if f.__name__ != 'f_collections'))") || return 1
+  [ -z "$fams" ] || all=${fams//,/ }
+  set -- $all
+  for ((k = ${seeds%-*}; k <= ${seeds#*-}; k++)); do
+    n=$((k % $# + 1)); fam=${!n}
+    python3 -I -B "$d/gen.py" --fixture "S$k" $([ $((k % 5)) = 0 ] || echo --families "$fam") "$k" > "$f/S$k.java" || return 1
+  done
+  for k in 1 2 3 4; do
+    rm -rf "${w:?}/classes"
+    "$j/bin/javac" -nowarn -proc:none -Xmaxerrs 5000 -d "$w/classes" "$f"/*.java "$root/test/j2g/RecordFixtures.java" 2> "$w/javac.err" && break
+    bad=$(sed -n 's|.*/\(S[0-9]*\)\.java:[0-9]*: error: .*|\1|p' "$w/javac.err" | sort -u); [ -n "$bad" ] || { tail -5 "$w/javac.err" >&2; return 1; }
+    # one line a program, its first error
+    grep ' error: ' "$w/javac.err" | sed 's|.*/||' | awk -F: '!seen[$1]++' >> "$w/dropped"; for n in $bad; do rm "$f/$n.java"; done
+  done
+  n=$(cd "$f" && ls | sed 's/\.java$//')
+  (cd "$w/two" && "$j/bin/java" -Xss2m -cp "$w/classes" RecordFixtures $n) && (cd "$f" && "$j/bin/java" -cp "$w/classes" RecordFixtures $n) || return 1
+  for n in $n; do cmp -s "$f/$n.out" "$w/two/$n.out" || { echo "$n.java: java 26 answers it twice in two ways" >> "$w/dropped"; rm "$f/$n".*; }; done
+  sed 's/^/   dropped /' "$w/dropped" | head -20
+  (cd "$f" && ls -- *.java) | sed 's/\.java$//' > "$w/names"
+  while read -r n; do echo "== $n"; cat "$f/$n.out"; done < "$w/names" > "$w/want.txt"
+  say "$(wc -l < "$w/names") programs"
+  (cd "$f" && REPR_JAVA_PACK=1 GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.repr.java read --no-javac "$w/forms" .) > "$w/read.log" 2>&1
+  sed -n 's|^FAILED .*/\(S[0-9]*\)\.java |read\t\1\trefused\t|p' "$w/read.log" | cut -c1-300 >> "$w/rows.tsv"
+  cp "$w"/forms/j2g/fixtures/*.ae "$w/fx/" || return 1
+  while read -r n; do [ -f "$w/fx/$n.ae" ] || rm "$f/$n.out"; done < "$w/names"
+  say "$(ls "$w"/fx/*.ae | wc -l) read"
+}
+small_road() { # j2g | emit
+  local r=$1 g=$w/$1 overlay
+  rm -rf "${g:?}"; mkdir -p "$g"; : > "$w/out/$r.txt"
+  (export GOGC=200 GOMEMLIMIT=${GOMEMLIMIT:-3GiB}; if [ "$r" = emit ]; then export J2G_CORE=j2g.fixtures.; fi
+   arbace_tool -p "$root/test" -m j2g.order translate "$g" --fixtures "$w/fx") > "$g/j2g.log" 2>&1 || { tail -5 "$g/j2g.log" | cut -c1-300; echo "core-kernel java-diff: $r: j2g failed ($g/j2g.log)" >&2; return 1; }
+  sed -n 's/^j2g core: {/   emit: {/p' "$g/j2g.log"
+  [ "$r" != emit ] || sed -n "$own_sed" "$g/j2g.log" | sort -u > "$w/out/emit.own"
+  overlay=$("$root/bin/jrt" overlay | tail -1) || return 1
+  env -u GOMEMLIMIT "$root/bin/build-go" --line-file --arch amd64 --work "$g/work" -o "$g/prog.exe" --overlay "$overlay" --root x509roots "$g/prog" > "$g/build.log" 2>&1 \
+    || { grep -v '^==\|WARNING' "$g/build.log" | head -20 | cut -c1-300; echo "core-kernel java-diff: $r: Go's build failed ($g/build.log)" >&2; return 1; }
+  timeout 300 "$g/prog.exe" > "$g/out.txt" 2> "$g/err.txt" || { echo "core-kernel java-diff: $r: the program's status $?: $(head -1 "$g/err.txt" | cut -c1-200)" >&2; }
+  GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m j2g.order answers "$g" --fixtures "$w/fx" > "$w/out/$r.txt" 2> "$g/answers.err" || return 1
+  say "$r run"
+}
+if [ -n "$small" ]; then
+  if [ -z "$again" ]; then small_make || exit 1; else grep -P '^read\t' "$w/rows.tsv" > "$w/rows.new"; mv "$w/rows.new" "$w/rows.tsv"; fi
+  for r in ${roads//,/ }; do small_road "$r" || exit 1; done
+  python3 -I -B "$d/judge.py" --controls || exit 1
+  python3 -I -B "$d/judge.py" "$w" "$roads" "${JAVA_DIFF_SHOW:-40}"
+  exit
+fi
+
+if [ -z "$again" ]; then
+  rm -rf "${w:?}"; mkdir -p "$w/src" "$w/forms" "$w/out"; : > "$w/dropped"; : > "$w/rows.tsv"
+  if [ -n "$dir" ]; then
+    [ -n "$only" ] || only=$(cd "$dir" && ls -d */Main.java | sed 's|/.*||')
+    for n in $only; do mkdir -p "$w/src/$n"; cp "$dir/$n/Main.java" "$w/src/$n/"; echo "$n"; done > "$w/names"
+  else
+    python3 -I -B "$d/gen.py" --out "$w/src" --counts "$w/features.tsv" ${fams:+--families "$fams"} "$seeds" || exit 1
+    seq "${seeds%-*}" "${seeds#*-}" | sed 's/^/p/' > "$w/names"
+  fi
+  if [ -n "$dir" ] && answered; then
+    while read -r n; do echo "== $n"; cat "$dir/$n/Main.out"; done < "$w/names" > "$w/want.txt"
+  else java26 || exit 1; fi
+  sed 's/^/   dropped /' "$w/dropped" | head -20
+  while read -r n; do
+    if [ -n "$dir" ] && [ -f "$dir/$n.ae" ]; then cp "$dir/$n.ae" "$w/forms/"; mkdir -p "$w/forms/$n"; cp "$dir/$n/Main.ae" "$w/forms/$n/"; else echo "$n"; fi
+  done < "$w/names" > "$w/unread"
+  say "$(wc -l < "$w/names") programs, $(grep -ac . "$w/want.txt") lines of java 26's, $(cut -d/ -f1 "$w/dropped" | sort -u | wc -l) dropped as the generator's faults"
+  [ ! -s "$w/unread" ] || { read_forms; say "$(ls "$w"/forms/*.ae | wc -l) read"; }
+else
+  grep -P '^read\t' "$w/rows.tsv" > "$w/rows.new"; mv "$w/rows.new" "$w/rows.tsv"
+fi
+(cd "$w/forms" && ls -- *.ae) | sed 's/\.ae$//' | grep -xFf - "$w/names" > "$w/read"
+
+# evaluated ROAD FORMS ARG...: every program in one process; one that ends the process is named and the rest run in another
+evaluated() {
+  local r=$1 f=$2 st n k; shift 2
+  rm -f "$w/out/$r".*; : > "$w/out/$r.txt"; cp "$w/read" "$w/left.$r"
+  for k in 1 2 3 4 5 6 7 8; do
+    [ -s "$w/left.$r" ] || break
+    # shellcheck disable=SC2046
+    GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$f" "$d/programs.ae" "$@" $(cat "$w/left.$r") > "$w/out/$r.part" 2> "$w/out/$r.err"; st=$?
+    cat "$w/out/$r.part" >> "$w/out/$r.txt"
+    [ $st != 0 ] || break
+    n=$(grep -a '^== ' "$w/out/$r.part" | tail -1 | cut -c4-)
+    [ -n "$n" ] || { echo "core-kernel java-diff: $r ran nothing: $(quiet < "$w/out/$r.err" | tail -3)" >&2; return 1; }
+    printf '\nthrew: the process, status %s: %s\n' $st "$(quiet < "$w/out/$r.err" | grep -am1 '^fatal\|^panic\|rror' | cut -c1-200)" >> "$w/out/$r.txt"
+    sed "1,/^$n\$/d" "$w/left.$r" > "$w/left.new"; mv "$w/left.new" "$w/left.$r"
+  done
+  rm -f "$w/out/$r.part" "$w/left.$r"
+}
+if want_road core; then evaluated core "$w/forms" --core "$root" || exit 1; say "core run"; fi
+if want_road interp; then
+  # an executable whose host class does not know a sealed class's list (stage 0's) refuses each: the lists taken out of its forms
+  rm -rf "${w:?}/forms-interp"; cp -r "$w/forms" "$w/forms-interp"
+  if [ "$(arbace_tool -e "(println (count (filter (fn [^java.lang.reflect.Method m] (= \"permits\" (.getName m))) (.getMethods (class ((do (require 'arbace.classes.interp) (resolve 'arbace.classes.interp/host))))))))" 2> /dev/null | tail -1)" = 0 ]; then
+    find "$w/forms-interp" -name Main.ae -exec perl -0pi -e 's/\n\s*:permits \[[^\]]*\]//g; s/\^:sealed //g' {} +
+  fi
+  evaluated interp "$w/forms-interp" || exit 1; say "interp run"
+fi
+if want_road class; then
+  [ -d "$w/classes" ] || { echo "core-kernel java-diff: no class files (programs with their answers run no javac)" >&2; exit 1; }
+  evaluated class "$w/classes" --class "$root" "$w/classes" || exit 1; say "class run"
+fi
+# compiled: one Go program of every program twice, NAME by j2g and zNAME with the core's bodies (J2G_CORE), what their mains reach
+# of jdk/forms and no compiled namespace, as java-emit's run; a program j2g or Go refuses is taken out by name and the rest translated again
+compiled() {
+  local g=$w/compiled n m k cases roots core bad overlay st prefix r
+  cp "$w/read" "$w/go"; rm -f "$w"/out/{j2g,emit}.*
+  overlay=$("$root/bin/jrt" overlay | tail -1) || return 1
+  for k in 1 2 3 4 5 6; do
+    [ -s "$w/go" ] || break
+    rm -rf "${g:?}"; mkdir -p "$g/in" "$g/main/go/arbace/cmd/diffrun"; cases= roots=() core=
+    while read -r n; do
+      for prefix in $(want_road j2g && echo -) $(want_road emit && echo z); do
+        m=${prefix#-}$n; mkdir -p "$g/in/$m"
+        sed "s/\b$n\b/$m/g" "$w/forms/$n.ae" > "$g/in/$m.ae"; sed "s/\b$n\b/$m/g" "$w/forms/$n/Main.ae" > "$g/in/$m/Main.ae"
+        roots+=(--root "$m.Main#main"); [ -z "${prefix#-}" ] || core+=$m.,
+        cases+=" (case [\"$m\"] (lang/J_${m}_Main_J_Main_String1__V args))"
+      done
+    done < "$w/go"
+    printf '%s\n' '(ns go.arbace.cmd.diffrun (:require [arbace.go :as go]))' '(go/package main :path "arbace/cmd/diffrun" :files ["main.go"])' '(load "diffrun/main")' > "$g/main/go/arbace/cmd/diffrun.ae"
+    printf '%s\n' "(in-ns 'go.arbace.cmd.diffrun)" '(go/file "main.go" :imports [[os "os"] [jrt "arbace/jrt"] [lang "arbace/lang"]])' \
+      "(go/func main [] (jrt/SetHost (jrt/ProgramHost (os/DirFS (aget os/Args 2)))) (let [args (jrt/NewRefArray jrt/String_class (conv int32 0))] (os/Exit (jrt/RunMain (fn [] (switch (aget os/Args 1) $cases))))))" > "$g/main/go/arbace/cmd/diffrun/main.ae"
+    (unset GOMEMLIMIT; export J2G_GOMEMLIMIT=${J2G_GOMEMLIMIT:-8GiB}
+     if [ -n "$core" ]; then export J2G_CORE=$core J2G_CORE_RECORDS=1 J2G_SOURCES="arbace.classes.analyze arbace.kernel.javaemit-j2g"; else export J2G_SOURCES=arbace.classes.analyze; fi
+     "$root/bin/j2g" --input "$g/in" "${roots[@]}" --main "$g/main" --out "$g/gen") > "$w/j2g.log" 2>&1; st=$?
+    [ -z "$core" ] || sed -n "$own_sed" "$w/j2g.log" | sort -u > "$w/out/emit.own"
+    if [ $st != 0 ]; then
+      bad=$(grep -v '^ *at ' "$w/j2g.log" | grep -om1 '\bz\?p[0-9]*[/.]Main[^ ]*' | sed 's|[/.].*||; s/^zp/p/')
+      [ -n "$bad" ] || bad=$(while read -r n; do ! grep -q "\bz\?$n[/.]Main" "$w/j2g.log" || echo "$n"; done < "$w/go" | head -1)
+      [ -n "$bad" ] || { tail -5 "$w/j2g.log"; echo "core-kernel java-diff: j2g failed ($w/j2g.log)" >&2; return 1; }
+      for r in j2g emit; do ! want_road $r || printf '== %s\nthrew: j2g: %s\n' "$bad" "$(grep -m1 "$bad" "$w/j2g.log" | cut -c1-250)" >> "$w/out/$r.refused"; done
+      grep -vxF "$bad" "$w/go" > "$w/go.new"; mv "$w/go.new" "$w/go"; continue
+    fi
+    say "j2g: $(grep '^j2g core: {' "$w/j2g.log" | tail -1) $(tail -1 "$w/j2g.log" | cut -c1-200)"
+    # the packages the program imports, not the crops' (10 minutes of printing)
+    for n in "$g"/gen/prog/go/arbace/*; do case ${n##*/} in api.ae|std.ae|cmd|goi|goi.ae|gomath|gomath.ae|jrt|jrt.ae|lang|lang.ae) ;; *) rm -rf "$n" ;; esac; done
+    "$root/bin/build-go" --arch amd64 --work "$g/go" -o "$g/prog" --overlay "$overlay" --root x509roots "$g/gen/prog" > "$w/build.log" 2>&1; st=$?
+    [ $st != 0 ] || break
+    # gc names a file and a line: the program is the one whose name the function around it has
+    bad=$(grep -oE '^[^ ]*\.go:[0-9]+' "$w/build.log" | sort -u | while IFS=: read -r n m; do
+      f=$n; [ -f "$f" ] || f=$(find "$g/go" -path "*/${n#./}" | head -1); [ -f "$f" ] && head -n "$m" "$f" | grep -oE 'J_z?p[0-9]+_' | tail -1; done | sed 's/J_z\?//; s/_$//' | sort -u)
+    [ -n "$bad" ] || { grep -v '^==' "$w/build.log" | tail -20; echo "core-kernel java-diff: Go's build failed ($w/build.log)" >&2; return 1; }
+    for n in $bad; do for r in j2g emit; do ! want_road $r || printf '== %s\nthrew: no build: %s\n' "$n" "$(grep -m1 '\.go:[0-9]' "$w/build.log" | sed 's|^.*/||' | cut -c1-250)" >> "$w/out/$r.refused"; done; done
+    cp "$w/build.log" "$w/build.$k.log"
+    grep -vxF "$bad" "$w/go" > "$w/go.new"; mv "$w/go.new" "$w/go"
+  done
+  [ -x "$g/prog" ] || { echo "core-kernel java-diff: no program built" >&2; return 1; }
+  say "built, $(wc -l < "$w/go") programs"
+  for r in j2g emit; do
+    want_road $r || continue
+    [ $r = emit ] && prefix=z || prefix=
+    [ ! -f "$w/out/$r.refused" ] || cat "$w/out/$r.refused" > "$w/out/$r.txt"
+    while read -r n; do
+      echo "== $n"; timeout 60 "$g/prog" "$prefix$n" "$root/jdk/data" 2> "$w/out/$r.err"; st=$?
+      [ $st = 0 ] || printf '\nthrew: status %s: %s\n' $st "$(head -1 "$w/out/$r.err" | cut -c1-200)"
+    done < "$w/go" >> "$w/out/$r.txt"
+  done
+  [ -n "${JAVA_DIFF_KEEP:-}" ] || rm -rf "${g:?}/gen" "$g/go"
+  say "run"
+}
+if want_road j2g || want_road emit; then compiled || exit 1; fi
+python3 -I -B "$d/judge.py" --controls || exit 1
+python3 -I -B "$d/judge.py" "$w" "$roads" "${JAVA_DIFF_SHOW:-40}"

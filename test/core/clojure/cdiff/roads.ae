@@ -1,0 +1,115 @@
+;; The roads of Clojure over programs of cdiff.gen (doc/core/SPEC.md §33.15), one process of the tools' host, ARBACE_COMPILE set (c2j
+;; reads the units a load records): DIR/src/cdiff/NAME.ae run by each road, its lines in DIR/out/ROAD/NAME.
+;;   eval    the executable's own evaluator (the closure compiler)
+;;   core    the unit arbace.kernel.clojure lowers, printed, judged, read back and run by arbace.kernel.corejrt
+;;   c2j     the Java forms arbace.c2j writes, linked, run by the interpreter of the Java forms
+;;   emit    the same, each unit's code the core's emitter's (arbace.kernel.cljemit)
+;; A road that refuses a program by a name of its own writes "refused CLASS MESSAGE"; one that throws itself, "threw MESSAGE"; the program's
+;; lines are never either (cdiff.judge).
+(ns cdiff.roads
+  (:require [arbace.kernel :as k] [arbace.kernel.clojure :as clj] [arbace.kernel.corejrt :as cj] [arbace.kernel.cljemit] [arbace.c2j.main :as c2j]
+            [arbace.java.io :as io] [arbace.string :as str] [cdiff.rt :as rt]))
+
+(def refused "What a road refused by name: [ROAD NAME CLASS] ..." (atom []))
+(def ^:private root (or (System/getenv "ARBACE_AOT_ROOT") "."))
+(defn ns-of [n] (symbol (str "cdiff." n)))
+(defn- out! [dir road n text] (let [f (io/file dir "out" (name road) n)] (.mkdirs (.getParentFile f)) (spit f text)))
+
+(defn- refuse! [dir road n cls msg] (swap! refused conj [road n cls msg]) (out! dir road n (str "refused " (str/replace (str cls) " " "-") " " (str/replace (str msg) "\n" " ") "\n")))
+(defn- threw! [dir road n ^Throwable e] (out! dir road n (str "threw " (str/replace (rt/fault e) "\n" " ") "\n")))
+(defn- unbound! "The namespace's vars as if it had not been loaded: what a road leaves undefined must not be another's." [n]
+  (doseq [[_ v] (ns-interns (ns-of n))] (.unbindRoot ^arbace.lang.Var v)))
+
+(defn eval! [dir ns*] (doseq [n ns*] (out! dir :eval n (rt/run-main (ns-of n) #(require (ns-of n))))))
+
+(def ^:dynamic *change* "A change of the unit's text before the core's evaluator reads it (a mutant's)." identity)
+(defn core! [dir ns*]
+  (doseq [n ns*]
+    ;; refused: a form the lowering left out by its class (the program is not run without it)
+    (try
+      (let [u (binding [clj/*src-root* (str dir "/src") *err* (java.io.StringWriter.)] (clj/lower-ns root (ns-of n)))
+            op (first (filter #(and (k/op? %) (= 'unit.clojure (k/op-name %))) (:forms u)))
+            no (:refused (:attrs (k/op-opts op)))]
+        (if (seq no)
+          (let [[_ h c] (first no)] (refuse! dir :core n c (str h ": " (first (:refused-msgs u)))))
+          (let [t (*change* (k/print-unit (dissoc u :refused-msgs)))]
+            (when-let [p (clj/judge-unit root t)] (throw (ex-info (str "judge: " p) {})))
+            (let [lu (cj/load-unit root t :install)]
+              (out! dir :core n (rt/run-main (ns-of n) (fn [] (unbound! n) (binding [*ns* (the-ns (ns-of n))] (cj/run-unit lu)))))))))
+      (catch Throwable e (threw! dir :core n e)))))
+
+(defn- file-forms [f] (let [r (java.io.PushbackReader. (java.io.StringReader. (slurp f)))] (vec (take-while #(not= % ::end) (repeatedly #(read {:eof ::end} r))))))
+;; The interpreter's classes are no Compiler$AOTR<n> (stage 0 has no slots for those interfaces), so a variadic compiled fn's object, which
+;; AOTRestFn is in a program, is made here: the same choice of arity over the same body, linked to by the same test of its class.
+(def ^:private made (java.util.IdentityHashMap.))
+(defn rest-made [body ^Class cls m n]
+  (let [doi (first (filter #(= "doInvoke" (.getName ^java.lang.reflect.Method %)) (.getMethods (class body))))
+        inv (into {} (for [^java.lang.reflect.Method q (.getMethods (class body)) :when (= "invoke" (.getName q))] [(dec (count (.getParameterTypes q))) q]))
+        call (fn [^java.lang.reflect.Method q args] (try (.invoke q body (object-array args)) (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))
+        self (volatile! nil)
+        f (fn [& args]
+            (let [c (bounded-count (+ 2 (long n)) args)]
+              (cond (inv c) (call (inv c) (cons @self args))
+                    (>= c (long n)) (call doi (concat [@self] (take n args) [(seq (drop n args))]))
+                    :else (throw (arbace.lang.ArityException. (int c) (arbace.lang.Compiler/demunge (.getName cls)))))))
+        f (if m (with-meta f m) f)]
+    (vreset! self f) (.put ^java.util.IdentityHashMap made f [body cls]) f))
+(defn rest-linked [r c] (let [[body cls] (.get ^java.util.IdentityHashMap made r)] (when (identical? c cls) body)))
+(defn- rest-fns "Form x with what it says of AOTRestFn said of the two above." [x]
+  (let [same (fn [y] (if (instance? arbace.lang.IObj y) (with-meta y (meta x)) y))]
+    (cond (and (seq? x) (= 'new (first x)) (= 'arbace.lang.Compiler$AOTRestFn (second x))) (same (list* 'cdiff.RF/made (map rest-fns (drop 2 x))))
+          (= x 'arbace.lang.Compiler$AOTRestFn/linked) (same 'cdiff.RF/linked)
+          (seq? x) (same (apply list (map rest-fns x)))
+          (vector? x) (same (mapv rest-fns x))
+          :else x)))
+(def ^:dynamic *java* "A change of a class's Java form before it is run (a mutant's)." identity)
+(defn- load-java!
+  "Program n's classes of c2j's tree d, defined as Java forms: a fn that runs its loader."
+  [d n]
+  (let [mine (re-pattern (str "aot_cdiff_" n "(__init|_[A-Za-z].*)?(\\.[0-9]+)?\\.ae"))
+        fs (for [^java.io.File f (sort (.listFiles (io/file d "arbace"))) :when (re-matches mine (.getName f)) x (file-forms f) :when (seq? x)] x)
+        ;; a large class's form goes on in files of its own: (c2j/continue NAME K MEMBER ...)
+        more (group-by second (filter #(= 'c2j/continue (first %)) fs))
+        cs (vec (for [x fs :when (= 'defclass (first x))]
+                  (*java* (rest-fns (with-meta (concat x (mapcat #(drop 3 %) (sort-by #(nth % 2) (more (second x))))) (dissoc (meta x) :c2j/parts))))))
+        here (symbol (str "cdiff.java." n))]
+    (create-ns here) (binding [*ns* (the-ns here)] (refer 'arbace.core))
+    (binding [*ns* (the-ns here)] (eval (list* 'defclasses cs)))
+    (fn [] (unbound! n) (binding [*ns* (the-ns here)] (eval (list (symbol (str (ns-of n) "__init") "load")))))))
+
+(defn write! "The Java forms of the programs ns*, loaded here, by road :c2j or :emit, into DIR/java/ROAD, with failed.edn: {PROGRAM [CLASS MESSAGE]}, CLASS nil for
+  what threw. Refused: an error c2j names (its own begin with \"aot: \"); a unit the emitter leaves to c2j, whose code would run in its place." [dir road ns*]
+  (let [d (str dir "/java/" (name road)) said (java.io.StringWriter.) core? (= road :emit) prog (fn [src] (subs src 6 (- (count src) 3))) left (atom {})
+        r (with-redefs-fn {(resolve 'arbace.c2j.main/core-paths) (fn [] (when core? ["cdiff/"]))
+                           (resolve 'arbace.c2j.main/core-count) (fn [{r :refused} _] (doseq [[src _ _ why msg] @r] (swap! left assoc (prog src) [why msg])))}
+            (fn [] (binding [*out* said *err* said] ((var-get (resolve 'arbace.c2j.main/run)) d (map #(str "cdiff/" % ".ae") ns*)))))
+        named (fn [^String m] (when (and m (.startsWith m "aot: ")) (str/replace (first (str/split (subs m 5) #":")) #"\s+" "-")))]
+    (spit (io/file d "failed.edn") (pr-str (into @left (for [[k v] (:failed r)] [(prog k) [(named v) v]]))))))
+(defn- java! [dir road ns*]
+  (let [d (str dir "/java/" (name road)) failed (read-string (slurp (io/file d "failed.edn")))]
+    (doseq [n ns*]
+      (if-let [[cls msg] (get failed n)]
+        (if cls (refuse! dir road n cls msg) (out! dir road n (str "threw " (str/replace (str msg) "\n" " ") "\n")))
+        (try (let [load! (load-java! d n)] (out! dir road n (rt/run-main (ns-of n) load!)))
+             (catch Throwable e (threw! dir road n e)))))))
+(defn c2j! [dir ns*] (java! dir :c2j ns*))
+(defn emit! [dir ns*] (java! dir :emit ns*))
+
+(def roads [[:eval eval!] [:c2j c2j!] [:emit emit!] [:core core!]])
+(create-ns 'cdiff.java)
+(binding [*ns* (the-ns 'cdiff.java)]
+  (refer 'arbace.core)
+  (eval '(defclass ^:public cdiff.RF
+           (method ^:public ^:static made ^Object [^Object b ^Class c ^Object m ^int n] (.invoke (arbace.lang.RT/var "cdiff.roads" "rest-made") b c m (Integer/valueOf n)))
+           (method ^:public ^:static linked ^Object [^Object r ^Class c] (.invoke (arbace.lang.RT/var "cdiff.roads" "rest-linked") r c)))))
+
+(defn loaded "The programs whose load did not fail on road eval: a source c2j has units of and the lowering vars. The others are \"unloaded\" on the other roads." [dir ns*]
+  (filterv #(not (str/starts-with? (slurp (io/file dir "out" "eval" %)) "load ")) ns*))
+(def spent "Milliseconds by road." (atom {}))
+(defn- time* [r f] (let [t (System/nanoTime)] (f) (swap! spent update r (fnil + 0) (quot (- (System/nanoTime) t) 1000000))))
+(defn run-roads "The roads named over the programs ns*, eval first." [dir want ns*]
+  (time* :eval #(eval! dir ns*))
+  (let [ok (loaded dir ns*)]
+    (doseq [[r f] (rest roads) :when (contains? want r)]
+      (time* r #(f dir ok)) (doseq [n (remove (set ok) ns*)] (out! dir r n "unloaded\n")))))
+(defn forget! [ns*] (doseq [n ns*] (remove-ns (ns-of n)) (dosync (commute @#'arbace.core/*loaded-libs* disj (ns-of n)))))

@@ -1,0 +1,83 @@
+;; The judge of cdiff's roads (doc/core/SPEC.md §33.15). A road's file DIR/out/ROAD/NAME is one of
+;;   the program's lines    compared with the reference's, whole; an exception the program throws is one of its lines
+;;   refused CLASS MESSAGE  what the product refuses by a name of its own: counted by class, never a fault
+;;   unloaded               a program the executable's evaluator does not load, which gives this road nothing to run: counted
+;;   threw MESSAGE          the road itself threw: a fault
+;; A file that is not there or is empty is a fault, a road that judged no program a fault, a line too few a fault. A difference KNOWN names
+;; is counted under its name: neither a fault nor a program judged equal.
+(ns cdiff.judge
+  (:require [arbace.string :as str] [arbace.java.io :as io]))
+
+(def ^:dynamic *kept* "True for the kept programs, each known to run on every road: a refusal, a program not loaded, is a fault there." false)
+
+(defn of-program "The known differences that may be program n's." [known n]
+  (doall (remove #(or (and (:only %) (not ((:only %) n))) (and (:seeds %) *kept*)) known)))
+
+(defn verdict
+  "A program's text on a road, or nil, by the reference's: [:equal], [:refused CLASS], [:unloaded], [:known IDS] or [:fault WHY]. known:
+  [{:id :roads #{ROAD ...} :ref REGEX :got REGEX} ...], a difference of a line (:only #{PROGRAM ...}, of those alone, :seeds, of no kept one: of-program)."
+  [road ref got known]
+  (let [blank? (fn [s] (str/blank? (str s)))]
+    (cond
+      (blank? ref) [:fault "no row of the reference"]
+      (re-find #"^(refused|threw|unloaded)\b" ref) [:fault (str "the reference: " (first (str/split-lines ref)))]
+      (blank? got) [:fault "no row"]
+      (and *kept* (or (str/starts-with? got "refused ") (= got "unloaded\n"))) [:fault (str/trim-newline got)]
+      (str/starts-with? got "refused ") [:refused (second (str/split (str/trim-newline got) #" " 3))]
+      (str/starts-with? got "threw ") [:fault (str/trim-newline got)]
+      (= got "unloaded\n") [:unloaded]
+      (= got ref) [:equal]
+      :else
+      (let [a (str/split-lines ref) b (str/split-lines got) n (max (count a) (count b))
+            ds (for [i (range n) :let [x (nth a i "(no line)") y (nth b i "(no line)")] :when (not= x y)] [x y])
+            id (fn [[x y]] (some (fn [k] (when (and ((:roads k) road) (re-find (re-pattern (:ref k)) x) (re-find (re-pattern (:got k)) y)) (:id k))) known))
+            ;; (a program the reference does not load has one line there: the other lines are the same difference)
+            ds (if (str/starts-with? ref "load ") (take 1 ds) ds)
+            un (first (remove id ds))]
+        (if un [:fault (str (count ds) " lines, first\n      " (first un) "\n      " (second un))] [:known (vec (distinct (map id ds)))])))))
+
+(defn judge
+  "Every program of names on every road by the reference road ref: a line a fault, a line a road; true when there is no fault and each road
+  judged one at least. read*: (ROAD NAME) to a text or nil."
+  [read* ref roads names known]
+  (let [ok (volatile! true)]
+    (when (empty? names) (vreset! ok false) (println "FAIL no program"))
+    (doseq [road roads]
+      (let [vs (mapv (fn [n] [n (verdict road (read* ref n) (read* road n) (of-program known n))]) names)
+            by (group-by (comp first second) vs) c #(count (by %))
+            classes (fn [k] (into (sorted-map) (frequencies (mapcat (fn [[_ [_ x]]] (if (coll? x) x [x])) (by k)))))
+            judged (+ (c :equal) (c :known))]
+        (doseq [[n [_ why]] (by :fault)] (println "FAIL" (name road) n why))
+        (println "cdiff:" (name road) "by" (str (name ref) ":") (count names) "programs," judged "judged," (c :equal) "equal,"
+                 (c :known) "known" (str (classes :known) ",") (c :refused) "refused" (str (classes :refused) ",") (c :unloaded) "unloaded," (c :fault) "faults")
+        (when (zero? judged) (println "FAIL" (name road) "judged no program"))
+        (when (or (seq (by :fault)) (zero? judged)) (vreset! ok false))))
+    @ok))
+
+(defn files "(ROAD NAME) to the text of DIR/out/ROAD/NAME, or nil." [dir]
+  (fn [road n] (let [f (io/file dir "out" (name road) n)] (when (.isFile f) (slurp f)))))
+
+(def crashed "One program of a road made a crash of the road's own." (fn [read* road n] (fn [r m] (if (and (= r road) (= m n)) "threw java.lang.Error: a mutant's" (read* r m)))))
+(def silent "Every program of a road made a refusal." (fn [read* road] (fn [r m] (if (= r road) "refused nothing-at-all a mutant's" (read* r m)))))
+(def missing "One program of a road without a row." (fn [read* road n] (fn [r m] (when-not (and (= r road) (= m n)) (read* r m)))))
+
+(def other "A known difference of one program made another: a character more on the line that differs."
+  (fn [read* ref road n] (fn [r m] (let [t (read* r m)]
+                                     (if (and (= r road) (= m n))
+                                       (let [a (str/split-lines (read* ref n)) b (str/split-lines t) i (first (keep-indexed (fn [i [x y]] (when (not= x y) i)) (map vector a b)))]
+                                         (str (str/join "\n" (update b i str "0")) "\n"))
+                                       t)))))
+
+(defn controls "The judge's own mutants over rows it passed: each must fail. The number not caught." [read* ref roads names known]
+  (count (doall (for [road roads
+                      [id f] (concat [["crashed" (crashed read* road (last names))] ["silent" (silent read* road)] ["missing" (missing read* road (first names))]]
+                                     (for [n names :when (= :known (first (verdict road (read* ref n) (read* road n) (of-program known n))))]
+                                       [(str "known-other-" n) (other read* ref road n)]))
+                      :let [passed (volatile! nil) out (with-out-str (vreset! passed (judge f ref roads names known)))
+                            caught (and (not @passed) (str/includes? out (str "FAIL " (name road))))]
+                      :when (do (println (str (if caught "   control " "   FAIL control ") "judge-" id " " (name road) (if caught ": caught" ": passed"))) (not caught))]
+                  id))))
+
+(defn -main "DIR REF ROAD,ROAD KNOWN.edn-or-- NAME ...: exit 1 at a fault." [dir ref roads known & names]
+  (let [ok (judge (files dir) (keyword ref) (map keyword (str/split roads #",")) names (if (= known "-") [] (read-string (slurp known))))]
+    (flush) (shutdown-agents) (System/exit (if ok 0 1))))
