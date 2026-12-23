@@ -2381,6 +2381,20 @@
 
 (declare param-fn-bound fn-traits solve-obligations!)
 
+(defn- mutability-differs?
+  "Whether types A and B, both as deep as known, are one but for the mutability of a pointer or a reference (at least one); a
+  variable, or a type of another head, decides nothing: false"
+  [a b]
+  (letfn [(go [a b]   ; :same, :mut (the mutability alone differs), nil (not known, or another difference)
+            (cond (= a b) :same
+                  (or (tvar? a) (tvar? b)) :same
+                  (not (and (vector? a) (vector? b) (= (first a) (first b)))) nil
+                  :else (case (first a)
+                          :ptr (when-let [r (go (nth a 2) (nth b 2))] (if (= (boolean (second a)) (boolean (second b))) r :mut))
+                          :ref (when-let [r (go (nth a 3) (nth b 3))] (if (= (boolean (nth a 2)) (boolean (nth b 2))) r :mut))
+                          nil)))]
+    (= :mut (go a b))))
+
 (defn- check-args!
   "check_argument_types: each argument checked with its formal input type (the expectation's when it has one) and
   coerced to it, the closures last, after select_obligations_where_possible (their signatures deduced from what the other
@@ -2399,7 +2413,15 @@
           (binding [*two-phase* true]
             (if xi
               (let [sn (snapshot)]
-                (if (coerce! a at xi) (unify ty xi) (do (rollback! sn) (coerce! a at ty))))
+                (if (coerce! a at xi)
+                  (unify ty xi)
+                  (do (rollback! sn)
+                      ;; (rust-front-left-1223: rustc refuses here, E0308; the difference it is sure of kept for the types check:
+                      ;; `read(read(&raw const pp))`, pp a `*mut *mut i32`, the inner's T expected `*const _`)
+                      ;; (where the call's own input takes it; where it does not, the check's own comparison finds it)
+                      (let [f (deep at) t (deep xi) ok (coerce! a at ty)]
+                        (when (and ok (mutability-differs? f t)) (note! a :expected-input [t f]))
+                        ok))))
               (coerce! a at ty))))))))
 
 (defn- check-call [e expected]
