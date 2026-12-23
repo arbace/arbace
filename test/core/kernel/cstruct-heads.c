@@ -2,6 +2,9 @@
    reserved-heads; nil and _, which the reader takes for no symbol) used as a function called by its name, a field, a parameter, a
    local and a label. Each function is called directly (core.call), as any other; `at` once through a pointer (core.call-indirect).
    cstruct raised such a call, read (c/call at x), as a call through a pointer, and cfacts took the function's address. */
+/* its parameter a struct of this unit: the judge's rule reads no record of the type (musl's ioctl.c, lookup_name.c, regcomp.c) */
+struct pt { int a, b; };
+static int by_pt(struct pt v, struct pt *p) { return v.a + p->b; }
 static int let(int *p) { return *p + 0; }
 static int when(int *p) { return *p + 1; }
 static int cond(int *p) { return *p + 2; }
@@ -149,6 +152,7 @@ int main(void) {
   if (letfn(&x) != 36) bad = 1; s.letfn = 33; if (s.letfn != 33) bad = 2; if (p_33(33) != 34) bad = 3; if (l_33() != 4) bad = 4;
   if (_(&x) != 37) bad = 1; s._ = 34; if (s._ != 34) bad = 2; if (p_34(34) != 35) bad = 3; if (l_34() != 4) bad = 4;
   if (nil(&x) != 38) bad = 1; s.nil = 35; if (s.nil != 35) bad = 2; if (p_35(35) != 36) bad = 3; if (l_35() != 4) bad = 4;
+  { struct pt v = {1, 2}; if (by_pt(v, &v) != 3) bad = 6; }
   { int (*q)(int *) = at; if (q(&x) != 3 + 14) bad = 5; }
   return bad;
 }
