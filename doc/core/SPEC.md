@@ -29776,7 +29776,10 @@ kept, 1 owed, type annotations, 1 of the host): the 5 refused and the lookup pas
 annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
 every annotation.
 
-The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
+The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
+defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
+name, and the driver's control `jvm-eval-list` (the same lines judged with the list's first control left out) must fail by that
+name. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
 failed at its pin's check on every run until the review: test/jvm/bytecode-classes.sha256 names bare files, now checked from the
 classes' directory as bin/repr-jvm's bytecode-check does); `core-jvm-eval-b2j` the fixtures (`--b2j-fixtures`) and
 `core-jvm-eval-jar-calls` the frozen jar's calls (`--jar-calls`, the jar by its pin), which no step ran, though four of the review's
