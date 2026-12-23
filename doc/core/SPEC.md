@@ -31408,6 +31408,14 @@ rounded before the addition, a shift's last bit not kept; exceptions that a call
 reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; mmap's and mprotect's permissions not handed on to crt, the code's execution taken away unasked, a call of an unknown number taken for no mprotect,
 and infinity by zero with a NaN added not invalid. Row 12's three are on the amd64 and arm64 files too, held to each program's own verdict.
 
+**What a run compared** (main's rule 5, mach-speed-1223): each judgment counts the reference it held its run to, the bytes and lines of output
+(a passing program's standard output, `:state's` and `:values'` words, a trap's words, a refusal's) and the statuses; one that passes having compared
+nothing fails (`nothing of its reference compared`), and so does a check whose runs compared nothing at all. The summary says it: `reference compared in N
+runs, B bytes in L lines and S statuses, Z compared nothing`. The reference has controls of its own, on each of the three files: a judge that passes what
+it never read (`:judge-unread`), a program's output in its header changed (`{:stdout [A B]}`) and the state's record changed (`{:record [A B]}`), the
+last two failing on the core and, where it runs, on the processor. The controls write into `WORK/controls/`, so that what the programs' runs leave
+in `WORK` is theirs.
+
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
 members have no function. Of 1,092 functions 1,077 are lowered; 11 are refused for `fma` (5 use it, 6 call one that does), 4 because they read or
