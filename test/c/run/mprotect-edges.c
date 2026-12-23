@@ -2,7 +2,8 @@
    itself), as Linux 7.3.9 answers them (the review of ccdadab15a, L1 and M2): a length not a page's multiple rounded up, so
    that a length of 1 protects the whole page (a store at its last byte SIGSEGV, SEGV_ACCERR); a length of 0 answers 0; a
    length whose end wraps ENOMEM; a start not page-aligned EINVAL; PROT_SEM (8) accepted; any other bit past
-   READ|WRITE|EXEC (0x10, 0x20, 0x100) EINVAL, and PROT_GROWSDOWN, PROT_GROWSUP or both on a mapping without them EINVAL.
+   READ|WRITE|EXEC (0x10, 0x20, 0x100) EINVAL, and PROT_GROWSDOWN, PROT_GROWSUP or both on a mapping without them EINVAL,
+   both before the length is looked at (a length of 0 too).
    crt ignored the unknown bits and took the length to the byte. Checks itself (gcc's run on x86-64 to confirm). */
 #include <stdio.h>
 #include <errno.h>
@@ -43,6 +44,12 @@ int main(void) {
   want("PROT_GROWSDOWN", mp(m + 2 * 4096, 4096, PROT_READ | 0x1000000), -EINVAL);
   want("PROT_GROWSUP", mp(m + 2 * 4096, 4096, PROT_READ | 0x2000000), -EINVAL);
   want("both", mp(m + 2 * 4096, 4096, PROT_READ | 0x3000000), -EINVAL);
+  want("both, length 0", mp(m + 2 * 4096, 0, PROT_READ | 0x3000000), -EINVAL);
+  want("both from start+1", mp(m + 2 * 4096 + 1, 4096, PROT_READ | 0x3000000), -EINVAL);
+  want("PROT_GROWSDOWN, length 0", mp(m + 2 * 4096, 0, PROT_READ | 0x1000000), 0);
+  want("PROT_GROWSUP, length 0", mp(m + 2 * 4096, 0, PROT_READ | 0x2000000), 0);
+  want("0x100, length 0", mp(m + 2 * 4096, 0, PROT_READ | 0x100), 0);
+  want("from start+1, length 0", mp(m + 2 * 4096 + 1, 0, PROT_READ), -EINVAL);
   want("the refused left it writable", store(m + 2 * 4096), 0);
   return bad;
 }
