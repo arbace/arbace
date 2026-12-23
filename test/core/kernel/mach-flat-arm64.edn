@@ -5,7 +5,9 @@
 {:crop :asm-arm64
  :state ["test/core/kernel/mach-arm64-state" [selects fields chains frames atomics wide switch strlens copies fills numbers sorts]]
  :sample [mach-arm64-hello mach-arm64-adr mach-arm64-through mach-arm64-switch mach-arm64-switch-keeps mach-arm64-switch-call mach-arm64-switch-clang mach-arm64-switch-paths mach-arm64-switch-unknown-join mach-arm64-switch-unknown-spill mach-arm64-switch-unknown-mov mach-arm64-switch-unknown-casewrite mach-arm64-switch-unknown-fallcase mach-arm64-switch-unknown-cross mach-arm64-switch-unknown-cross2 mach-arm64-switch-unknown-fallcase2 mach-arm64-switch-unknown-pair mach-arm64-diff-hoisted mach-arm64-diff-codes mach-arm64-diff-words mach-arm64-diff-vector mach-arm64-flags mach-arm64-fpcr mach-arm64-fpcr-set mach-arm64-undef-dead mach-arm64-undef-live mach-arm64-undef-onepath mach-arm64-undef-cycle mach-arm64-undef-any mach-arm64-undef-away mach-arm64-undef-next mach-arm64-undef-svc mach-arm64-cache
-          mach-arm64-noneread mach-arm64-rowrite mach-arm64-protnone mach-arm64-unmapped mach-arm64-pages mach-arm64-noexec mach-arm64-noexecnum mach-arm64-jit
+          mach-arm64-noneread mach-arm64-rowrite mach-arm64-protnone mach-arm64-unmapped mach-arm64-pages mach-arm64-noexec mach-arm64-noexecnum mach-arm64-jit mach-arm64-sigread mach-arm64-sigwrite mach-arm64-sigdefer mach-arm64-sigmask
+          mach-arm64-sigreplace mach-arm64-sigx1 mach-arm64-sigfpcr mach-arm64-sigtwo mach-arm64-sigheld mach-arm64-siglater
+           mach-arm64-switch-keeps-byte mach-arm64-switch-keeps-half mach-arm64-noreturn mach-arm64-noreturn-pad mach-arm64-call-back mach-arm64-next-section
           mach-arm64-checks mach-arm64-checks-sp mach-arm64-checks-svc mach-arm64-checks-landing mach-arm64-identity mach-arm64-gives]
  ;; the checks made (mach-speed-1223, SPEC.md §44.6): one already passed on every path is not made again
  :counts {mach-arm64-checks [["SP as a base" 1] ["a store into what the program may not write" 2]]
@@ -35,6 +37,8 @@
                        mach-arm64-diff-words :pass
                        mach-arm64-diff-vector :pass
                        mach-arm64-switch-keeps :pass
+                       mach-arm64-switch-keeps-byte :pass
+                       mach-arm64-switch-keeps-half :pass
                        mach-arm64-switch-call :pass
                        mach-arm64-flags [:refused "undefined" "reads Z"]
                        mach-arm64-fpcr :pass
@@ -46,6 +50,10 @@
                        mach-arm64-undef-any :pass
                        mach-arm64-undef-away [:refused "undefined" "reads X1"]
                        mach-arm64-undef-next [:refused "undefined" "reads X1"]
+                       mach-arm64-noreturn :pass
+                       mach-arm64-noreturn-pad :pass
+                       mach-arm64-call-back [:traps "a call at its function's end came back"]
+                       mach-arm64-next-section :pass
                        mach-arm64-undef-svc [:refused "undefined" "reads X0"]
                        ;; the checks already passed (mach-speed-1223, SPEC.md §44.6)
                        mach-arm64-checks :pass mach-arm64-checks-sp [:traps "SP as a base"] mach-arm64-checks-svc :pass mach-arm64-checks-landing :pass
@@ -56,7 +64,13 @@
                        mach-arm64-noneread :pass mach-arm64-rowrite :pass mach-arm64-protnone :pass mach-arm64-unmapped :pass mach-arm64-pages :pass
                        mach-arm64-noexec [:traps "a system call that takes the execution away from the code"]
                        mach-arm64-noexecnum [:traps "a system call that takes the execution away from the code"]
-                       mach-arm64-jit [:traps "a jump to an address that is no function's"]}}
+                       mach-arm64-jit [:traps "a jump to an address that is no function's"]
+                       ;; a signal's handler (§44.10): it reads the context, and changes it, at a kill to the program itself
+                       mach-arm64-sigread :pass mach-arm64-sigwrite :pass
+                       ;; SA_NODEFER, uc_sigmask read back, the old action and SA_RESETHAND, x1 and x2 under SA_SIGINFO alone (§44.10)
+                       mach-arm64-sigdefer :pass mach-arm64-sigmask :pass mach-arm64-sigreplace :pass mach-arm64-sigtwo :pass mach-arm64-sigheld :pass mach-arm64-siglater :pass mach-arm64-sigx1 :pass
+                       ;; a handler that changes FPCR in its context, which no cell holds: a trap by its name, where Linux gives it the program
+                       mach-arm64-sigfpcr [:traps "a handler that changes the context's FPCR"]}}
  :controls
  [["an immediate changed" {:unit ["[X9 X3 12 31]" "[X9 X3 13 31]"]} :state "fields x9"]
   ["a write of 32 bits that keeps the upper half" {:table ["W3 [X3 0 32 :zero]" "W3 [X3 0 32 :keep]"]} :state "fields x3"]
@@ -82,12 +96,19 @@
   ;; undefined-at across functions on arm64 too (main's cure of crs23-diff-1223, held on amd64 alone before)
   ["a function gone on to by a condition not asked what it reads" {:mutant :away-unasked} mach-arm64-undef-away "not refused"]
   ["a function fallen into not asked what it reads" {:mutant :away-unasked} mach-arm64-undef-next "not refused"]
+  ;; a call at a function's end does not come back (CRS23 mach-real-arm64: Lua's luaG_errormsg)
+  ["a call at its function's end taken to fall into the next" {:mutant :falls-after-call} mach-arm64-noreturn "reads X9"]
+  ["the padding after a call at its function's end taken for code" {:mutant :padding-unskipped} mach-arm64-noreturn-pad "reads X9"]
   ;; the kept check of the random programs (CRS23 arm64-diff, §47.10): clang's own text of the set's programs
   ["a switch's table not read where clang hoists its adr" {:mutant :differences-unread} mach-arm64-diff-hoisted "no function's"]
   ["a switch's table not read (p9_sw3, -O2)" {:mutant :differences-unread} mach-arm64-diff-codes "no function's"]
   ["a table of 64-bit addresses not read" {:mutant :words-unread} mach-arm64-diff-words "no function's"]
   ["bif inserting where the mask is set, as bit" {:table ["(row [\"BIFv16i8\"] [x q n m] (set x (join (xor u64 (hi q) (and u64 (xor u64 (hi q) (hi n)) (not u64 (hi m)))) (xor u64 (lo q) (and u64 (xor u64 (lo q) (lo n)) (not u64 (lo m)))))))" "(row [\"BIFv16i8\"] [x q n m] (set x (join (xor u64 (hi q) (and u64 (xor u64 (hi q) (hi n)) (hi m))) (xor u64 (lo q) (and u64 (xor u64 (lo q) (lo n)) (lo m))))))"]} mach-arm64-diff-vector "another output"]
   ["a switch taken for a jump to any function" {:mutant :switch-anywhere} mach-arm64-switch-keeps "reads X9"]
+  ;; clang's -O2 tables of bytes and of halves (CRS23 mach-real-arm64: Lua's luaK_posfix), words being mach-arm64-switch-keeps's
+  ["a switch of bytes taken for a jump to any function" {:mutant :switch-anywhere} mach-arm64-switch-keeps-byte "reads X9"]
+  ["a switch of halves taken for a jump to any function" {:mutant :switch-anywhere} mach-arm64-switch-keeps-half "reads X9"]
+  ["a table of halves not read" {:mutant :differences-unread} mach-arm64-switch-keeps-half "no function's"]
   ["a sum looked for past a call" {:mutant :sum-past-call} mach-arm64-switch-call "nor a case of its switch's"]
   ["FPCR read as 1" {:table ["(row [\"MRS\"] [d 55840] (set d 0))" "(row [\"MRS\"] [d 55840] (set d 1))"]} mach-arm64-fpcr "ended with 8"]
   ["a callee's undefined returns not summed" {:mutant :undefined-unsummed} mach-arm64-undef-live "not refused"]
@@ -115,4 +136,14 @@
   ["a program's output in its record changed" {:stdout ["sorted by qsort" "sorted by quicksort"]} mach-arm64-hello "another output"]
   ["the state's record changed" {:record ["1008 123456789abcdef0 80000000 0 4d 1 0 1010" "1008 123456789abcdef0 80000000 0 4d 1 0 1011"]} :state ", not "]
   ;; the cells the state already holds (mach-speed-1223): one set since taken for held, the callee's return address stale
-  ["a cell set since taken for one the state still holds" {:mutant :gives-forever} mach-arm64-gives "the return address is not the call's"]]}
+  ["a cell set since taken for one the state still holds" {:mutant :gives-forever} mach-arm64-gives "the return address is not the call's"]
+  ;; a signal's handler (§44.10)
+  ["a signal delivered before its system call's result" {:mutant :signal-early} mach-arm64-sigwrite "ended with 2"]
+  ["a handler's change of its context not read back" {:mutant :signal-unread} mach-arm64-sigwrite "ended with 2"]
+  ["the context's pc not kept" {:mutant :signal-no-pc} mach-arm64-sigread "ended with 4"]
+  ["the signal not blocked in its own handler" {:mutant :signal-nodefer-gone} mach-arm64-sigdefer "ended with 3"]
+  ["the signal blocked in its handler under SA_NODEFER" {:mutant :signal-nodefer-ignored} mach-arm64-sigdefer "ended with 6"]
+  ["the context's uc_sigmask not read back" {:mutant :signal-mask-unread} mach-arm64-sigmask "ended with 3"]
+  ["the old action's mask at the other struct's offset" {:mutant :signal-oldact} mach-arm64-sigreplace "ended with 5"]
+  ["two signals of one call's end each set up alone, on the mask before them" {:mutant :signal-frames-alone} mach-arm64-sigtwo "ended with 5"]
+  ["a signal crt delivers after a handler's return set up in that handler's batch" {:mutant :signal-later-joins} mach-arm64-sigheld "ended with 4"]]}

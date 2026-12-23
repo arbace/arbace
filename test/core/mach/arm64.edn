@@ -87,6 +87,15 @@
   (ushr32 x k) (or u64 (shr u64 (shr u64 (cv u32 x) 1) (sub u64 k 1)) (shl u64 (shr u64 (shr u64 (shr u64 x 32) 1) (sub u64 k 1)) 32))
   (sshr32 x k) (or u64 (cv u32 (shr i64 (shr i64 (cv i32 x) 1) (sub u64 k 1))) (shl u64 (cv u32 (shr i64 (shr i64 (cv i32 (shr u64 x 32)) 1) (sub u64 k 1))) 32))
   (rep32 v) (or u64 (cv u32 v) (shl u64 (cv u32 v) 32))
+  ;; (CRS23 mach-real-arm64, Lua's interpreter) bytes and halves widened with their sign in 16- and 32-bit lanes: zero-extended, then each
+  ;; lane's sign bit flipped and its weight taken back (v ^ s) - s; a left shift kept within each 16-bit lane; a byte's lanes all ones where
+  ;; any of its bits is set (cmtst: its bits folded into bit 0 within the byte)
+  (sspread8 x) (lsub 0x8000800080008000 (xor u64 (spread8 x) 0x0080008000800080) 0x0080008000800080)
+  (sspread16 x) (lsub 0x8000000080000000 (xor u64 (spread16 x) 0x0000800000008000) 0x0000800000008000)
+  (shl16 x k) (and u64 (shl u64 x k) (mul u64 (and u64 (shl u64 0xffff k) 0xffff) 0x0001000100010001))
+  (nz8 t) (mul u64 (and u64 (or u64 (or u64 (or u64 t (shr u64 t 4)) (shr u64 (or u64 t (shr u64 t 4)) 2))
+                                (shr u64 (or u64 (or u64 t (shr u64 t 4)) (shr u64 (or u64 t (shr u64 t 4)) 2)) 1))
+                         0x0101010101010101) 0xff)
   (bytemask k) (or u64 (or u64 (or u64 (mul u64 (bit k 0) 0xff) (mul u64 (bit k 1) 0xff00))
                                (or u64 (mul u64 (bit k 2) 0xff0000) (mul u64 (bit k 3) 0xff000000)))
                        (or u64 (or u64 (mul u64 (bit k 4) 0xff00000000) (mul u64 (bit k 5) 0xff0000000000))
@@ -308,7 +317,7 @@
         (set t (ld T (add u64 b (mul u64 k n)))))
   (rows [T n] {"STRBui" [u8 1] "STRBBui" [u8 1] "STRHHui" [u16 2] "STRWui" [u32 4] "STRXui" [u64 8] "STRQui" [u128 16]} [v b k] (sp-base b) (st T (add u64 b (mul u64 k n)) v))
   (rows [T] {"LDURBBi" [u8] "LDURHHi" [u16] "LDURWi" [u32] "LDURXi" [u64] "LDURSBWi" [i8] "LDURSBXi" [i8] "LDURSHWi" [i16]
-             "LDURSHXi" [i16] "LDURSWi" [i32] "LDURQi" [u128]} [t b k] (sp-base b)
+             "LDURSHXi" [i16] "LDURSWi" [i32] "LDURQi" [u128] "LDURBi" [u8]} [t b k] (sp-base b)
         (set t (ld T (add u64 b k))))
   (rows [T] {"STURBi" [u8] "STURBBi" [u8] "STURHHi" [u16] "STURWi" [u32] "STURXi" [u64] "STURQi" [u128]} [v b k] (sp-base b) (st T (add u64 b k) v))
   (rows [T sh] {"LDRBBroX" [u8 0] "LDRHHroX" [u16 1] "LDRWroX" [u32 2] "LDRXroX" [u64 3] "LDRSBWroX" [i8 0] "LDRSBXroX" [i8 0]
@@ -518,6 +527,19 @@
   (rows [op] {"USHRv2i32_shift" [ushr32] "SSHRv2i32_shift" [sshr32]} [d n k] (set d (op n k)))
   (rows [op] {"USHRv4i32_shift" [ushr32] "SSHRv4i32_shift" [sshr32]} [d n k] (set d (join (op (hi n) k) (op (lo n) k))))
   (row ["USHRv2i64_shift"] [d n k] (set d (join (shr u64 (shr u64 (hi n) 1) (sub u64 k 1)) (shr u64 (shr u64 (lo n) 1) (sub u64 k 1)))))
+  ;; ---- the rows Lua 5.4's interpreter needs (CRS23 mach-real-arm64; arbace.kernel.asm.real's census of the whole program): sshll of 8b and
+  ;; of the upper 16b (sxtl), ushll of the upper 16b, saddw and saddw2 of 4h and 8h to 4s, addv of 4s, ld1 of a byte lane, zip1 of 2d,
+  ;; cmtst of 8b and 16b
+  (row ["SSHLLv8i8_shift"] [d n k] (set d (join (shl16 (sspread8 (shr u64 n 32)) k) (shl16 (sspread8 (cv u32 n)) k))))
+  (row ["SSHLLv16i8_shift"] [d n k] (set d (join (shl16 (sspread8 (shr u64 (hi n) 32)) k) (shl16 (sspread8 (cv u32 (hi n))) k))))
+  (row ["USHLLv16i8_shift"] [d n k] (set d (join (shl u64 (spread8 (shr u64 (hi n) 32)) k) (shl u64 (spread8 (cv u32 (hi n))) k))))
+  (row ["SADDWv4i16_v4i32"] [d n m] (set d (join (ladd 0x8000000080000000 (hi n) (sspread16 (shr u64 m 32))) (ladd 0x8000000080000000 (lo n) (sspread16 (cv u32 m))))))
+  (row ["SADDWv8i16_v4i32"] [d n m] (set d (join (ladd 0x8000000080000000 (hi n) (sspread16 (shr u64 (hi m) 32))) (ladd 0x8000000080000000 (lo n) (sspread16 (cv u32 (hi m)))))))
+  (row ["ADDVv4i32v"] [d n] (set d (cv u32 (add u64 (add u64 (lo n) (shr u64 (lo n) 32)) (add u64 (hi n) (shr u64 (hi n) 32))))))
+  (row ["LD1i8"] [d q i b] (sp-base b) (let v (ld u8 b)) (set d (lane-set q 8 0xff i v)))
+  (row ["ZIP1v2i64"] [d n m] (set d (join (lo m) (lo n))))
+  (row ["CMTSTv8i8"] [d n m] (set d (nz8 (and u64 n m))))
+  (row ["CMTSTv16i8"] [d n m] (set d (join (nz8 (and u64 (hi n) (hi m))) (nz8 (and u64 (lo n) (lo m))))))
   (row ["SSHRv2i64_shift"] [d n k] (set d (join (shr i64 (shr i64 (hi n) 1) (sub u64 k 1)) (shr i64 (shr i64 (lo n) 1) (sub u64 k 1)))))
 
   ;; ---- barriers and hints: a DMB or DSB of loads is an acquire fence, of stores a release one (stronger than they need), else full
@@ -629,6 +651,25 @@
                              "FCVTASUXSr" [f32 u32 i64 0x5f000000 0xdf000000 0x7fffffffffffffff -0x8000000000000000]
                              "FCVTASUXDr" [f64 u64 i64 0x43e0000000000000 -0x3c20000000000000 0x7fffffffffffffff -0x8000000000000000]} [d a]
         (set d (if (nan? F a) 0 (to-int F T (away F U a) hi lo mx mn))))
+  ;; fcvtms and fcvtps, fcvtmu and fcvtpu: down or up to an integer, then as fcvtzs and fcvtzu (CRS23 mach-real-arm64: Lua's floor and ceil)
+  (rows [F U T hi lo mx mn] {"FCVTMSUWSr" [f32 u32 i32 0x4f000000 0xcf000000 0x7fffffff -0x80000000]
+                             "FCVTMSUWDr" [f64 u64 i32 0x41e0000000000000 -0x3e20000000000000 0x7fffffff -0x80000000]
+                             "FCVTMSUXSr" [f32 u32 i64 0x5f000000 0xdf000000 0x7fffffffffffffff -0x8000000000000000]
+                             "FCVTMSUXDr" [f64 u64 i64 0x43e0000000000000 -0x3c20000000000000 0x7fffffffffffffff -0x8000000000000000]
+                             "FCVTMUUWSr" [f32 u32 u32 0x4f800000 0xbf800000 0xffffffff 0]
+                             "FCVTMUUWDr" [f64 u64 u32 0x41f0000000000000 -0x4010000000000000 0xffffffff 0]
+                             "FCVTMUUXSr" [f32 u32 u64 0x5f800000 0xbf800000 -1 0]
+                             "FCVTMUUXDr" [f64 u64 u64 0x43f0000000000000 -0x4010000000000000 -1 0]} [d a]
+        (set d (if (nan? F a) 0 (to-int F T (floor F U a) hi lo mx mn))))
+  (rows [F U T hi lo mx mn] {"FCVTPSUWSr" [f32 u32 i32 0x4f000000 0xcf000000 0x7fffffff -0x80000000]
+                             "FCVTPSUWDr" [f64 u64 i32 0x41e0000000000000 -0x3e20000000000000 0x7fffffff -0x80000000]
+                             "FCVTPSUXSr" [f32 u32 i64 0x5f000000 0xdf000000 0x7fffffffffffffff -0x8000000000000000]
+                             "FCVTPSUXDr" [f64 u64 i64 0x43e0000000000000 -0x3c20000000000000 0x7fffffffffffffff -0x8000000000000000]
+                             "FCVTPUUWSr" [f32 u32 u32 0x4f800000 0xbf800000 0xffffffff 0]
+                             "FCVTPUUWDr" [f64 u64 u32 0x41f0000000000000 -0x4010000000000000 0xffffffff 0]
+                             "FCVTPUUXSr" [f32 u32 u64 0x5f800000 0xbf800000 -1 0]
+                             "FCVTPUUXDr" [f64 u64 u64 0x43f0000000000000 -0x4010000000000000 -1 0]} [d a]
+        (set d (if (nan? F a) 0 (to-int F T (fneg U (floor F U (fneg U a))) hi lo mx mn))))
   ;; frint with the row's mode: N nearest even, Z towards zero, M down, P up, A nearest away; I and X the current mode, FPCR's nearest
   (rows [F U] {"FRINTNSr" [f32 u32] "FRINTNDr" [f64 u64] "FRINTISr" [f32 u32] "FRINTIDr" [f64 u64] "FRINTXSr" [f32 u32] "FRINTXDr" [f64 u64]}
         [d a] (set d (if (nan? F a) (quiet U a) (rint F a))))
