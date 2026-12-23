@@ -262,7 +262,7 @@
 #                                         --sample the gate's: a program a stage
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known|spin|yield]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known|spin|yield|slabs]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -1670,16 +1670,16 @@ tu|fault segmentation fault at |gen=line:load
 tl|locals 1|
 hb|flag 1|gen=line:flag
 hm|flag 1|gen=line:flag
-hr|fault segmentation fault at |gen=line:store
-hu|fault segmentation fault at |gen=line:load
+hr|fault segmentation fault at |gen=line:store ver=line:store
+hu|fault segmentation fault at |gen=line:load ver=line:load
 hl|locals 1|sp=line:locals
 hc|locals 1|sp=line:locals arena=go
 ht|fault segmentation fault at 0x10 in hurt < hurts < wait_flag < main|top=fault:in_hurts_<_main
 hd|fault stack overflow |depth=line:depth
 sb|flag 1|gen=line:flag
 smx|flag 1|gen=line:flag
-srx|store 0|gen=line:store
-sux|load 0|gen=line:load
+srx|store 0|gen=line:store ver=line:store
+sux|load 0|gen=line:load ver=line:load
 sl|locals 1|sp=line:locals
 cb|flag 1|
 cm|flag 1|
@@ -1687,6 +1687,49 @@ cr|fault segmentation fault at |
 cu|fault segmentation fault at |
 CASES
   rm -f "$nw/yield-off.img" "$nw/yield-loop.img"
+}
+
+# nat_slabs_rows DIR NW ISA: the windows over many small mappings (native-windows-1223, BACKEND-PILOT.md §25.9; native-sample --only
+# slabs runs these alone): native-slabs.core's cases (its header), each natively as the evaluator, whose line is the case's, and the
+# loads, stores and copies done by a step at most a few. Each case's control takes the case's cure away, gives the same line and must
+# have over 500 steps: the mappings apart (CI_MMAP_APART=1), the image without the allocator (no spare windows), the windows learned
+# again at each entry (--native-windows fresh)
+nat_slabs_rows() {
+  local dir=$1 nw=$2 isa=$3 core=$1/native-slabs.core a l most c m ev r x why img
+  nat_slabs_n=0 nat_slabs_bad=0
+  { arbace_tool -m arbace.kernel.native emit "$core" "$nw/slabs-off.img" --isa "$isa" &&
+    arbace_tool -m arbace.kernel.native emit "$core" "$nw/slabs-loop.img" --isa "$isa" --regs loop; } > "$nw/slabs.emit" 2>&1 ||
+    { echo "   FAIL slabs: not emitted: $(tail -1 "$nw/slabs.emit")"; nat_slabs_n=1 nat_slabs_bad=1; return 0; }
+  while IFS='|' read -r a l most c; do
+    ev=$(nat_one 60 "$core" $a | cut -f1-4)
+    for m in the-case $c; do
+      nat_slabs_n=$((nat_slabs_n + 1)) why= img=$nw/slabs-loop.img
+      rm -f "$nw/slabs.report"
+      case $m in
+        apart) r=$(CI_MMAP_APART=1 nat_one 60 --native "$img" --native-report "$nw/slabs.report" "$core" $a | cut -f1-4) ;;
+        fresh) r=$(nat_one 60 --native-windows fresh --native "$img" --native-report "$nw/slabs.report" "$core" $a | cut -f1-4) ;;
+        no-allocator) r=$(nat_one 60 --native "$nw/slabs-off.img" --native-report "$nw/slabs.report" "$core" $a | cut -f1-4) ;;
+        *) r=$(nat_one 60 --native "$img" --native-report "$nw/slabs.report" "$core" $a | cut -f1-4) ;;
+      esac
+      [ "$(cut -f1,2 <<< "$ev")" = "0	$(echo "$l" | sha256sum | cut -d' ' -f1)" ] || why="the evaluator's own run is not the case's ($l): $ev"
+      [ "$r" = "$ev" ] || why="$why; native $r, the evaluator $ev"
+      [ -s "$nw/slabs.report" ] || why="$why; no report"
+      x=$(($(nat_steps "$nw/slabs.report" flat.load) + $(nat_steps "$nw/slabs.report" flat.store) + $(nat_steps "$nw/slabs.report" flat.copy)))
+      if [ $m = the-case ]; then
+        [ "$x" -ge 1 ] && [ "$x" -le "$most" ] || why="$why; $x steps, 1 to $most to be"
+        [ -n "$why" ] || echo "   ok   slabs $a: as the evaluator, $l; $x steps of loads, stores and copies"
+      else
+        [ "$x" -gt 500 ] || why="$why; $x steps: the control does not show the cure"
+        [ -n "$why" ] || echo "   ok   control slabs $a $m: the same line by $x steps"
+      fi
+      [ -z "$why" ] || { echo "   FAIL slabs $a $m: ${why#; }"; nat_slabs_bad=$((nat_slabs_bad + 1)); }
+    done
+  done <<'CASES'
+m|sum 9600|2|apart
+c|copies 492320|6|no-allocator
+e|seen 390750|8|fresh
+CASES
+  rm -f "$nw/slabs-off.img" "$nw/slabs-loop.img"
 }
 
 # nat_spin_rows DIR NW ISA: spins with no call in their loops (doc/c/SPEC.md, ci's preemption budget; atomic-spin-1223; native-sample
@@ -2227,8 +2270,8 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || [ "$only" = known ] || [ "$only" = spin ] || [ "$only" = yield ] || [ "$only" = seal ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth|seal|known|spin|yield" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known|spin|yield]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || [ "$only" = known ] || [ "$only" = spin ] || [ "$only" = yield ] || [ "$only" = slabs ] || [ "$only" = seal ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth|seal|known|spin|yield" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known|spin|yield|slabs]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
@@ -2243,7 +2286,7 @@ run_native_sample() {
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad nat_spin_n nat_spin_bad nat_yield_n nat_yield_bad nat_known_n nat_known_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad nat_spin_n nat_spin_bad nat_yield_n nat_yield_bad nat_slabs_n nat_slabs_bad nat_known_n nat_known_bad
   . "$root/bin/lib/core/regs"
   if [ "$only" = seal ]; then
     nat_seal_rows "$dir" "$nw" $isa || return 1
@@ -2252,6 +2295,10 @@ run_native_sample() {
   if [ "$only" = yield ]; then
     nat_yield_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, what runs at a yield alone: $nat_yield_n judged, $nat_yield_bad failed"; [ $nat_yield_bad = 0 ]; return
+  fi
+  if [ "$only" = slabs ]; then
+    nat_slabs_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, many small mappings alone: $nat_slabs_n judged, $nat_slabs_bad failed"; [ $nat_slabs_bad = 0 ]; return
   fi
   if [ "$only" = spin ]; then
     nat_spin_rows "$dir" "$nw" $isa || return 1
@@ -2943,6 +2990,9 @@ EOF10
   # what a thread or a handler does to the memory while a native loop yields (native-yield-1223)
   nat_yield_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_yield_n)); bad=$((bad + nat_yield_bad))
+  # the windows over many small mappings (native-windows-1223)
+  nat_slabs_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_slabs_n)); bad=$((bad + nat_slabs_bad))
   # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC and a stop of the world every
   # 20 ms and a 1 ms ticker (flatrun --gc-probe): with the poll the stops go on; the same code with the countdown never
   # reaching zero (--native-poll-budget 2^64-1, the control) holds them for the loop's length

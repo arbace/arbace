@@ -605,7 +605,8 @@
 
 (defn- host-range!
   "A new register holding the host's address of the n bytes at the guest address register a (n <= max-inline), through the
-  window holding all of them (the writable ones when write, else the read-only data's too), else a branch to the slow exit."
+  window holding all of them (the writable ones when write, else the read-only data's too), else a branch to the slow exit. With the
+  allocator the two spare windows are asked before that, in the cold code, as a load's or store's (native-windows-1223)."
   [a n write]
   (if *exe*
   (let [h (alloc!)] (ins! (list 'mov (X h) (X a))) h) ; the machine's address (§27.2)
@@ -623,15 +624,39 @@
         (ins! (list 'add (X h) (X a) (X delta)))
         (b! ok)
         (deflabel! nxt)))
-    (if write
-      (b! slow)
-      (do (ro-test! a n slow)
-          (when (and (> n 8) (not (:range-first *abi-mutants*)))
-            (ins! (list 'add (X 16) (X 16) (imm (- n 8))))
-            (ins! (list 'cmp (X 16) (X 17)))
-            (bcond! "hs" slow))
-          (ins! (list 'ldr (X 17) (mem (X 19) (imm 112))))
-          (ins! (list 'add (X h) (X a) (X 17)))))
+    (let [last! (fn []
+                  (if write
+                    (b! slow)
+                    (do (ro-test! a n slow)
+                        (when (and (> n 8) (not (:range-first *abi-mutants*)))
+                          (ins! (list 'add (X 16) (X 16) (imm (- n 8))))
+                          (ins! (list 'cmp (X 16) (X 17)))
+                          (bcond! "hs" slow))
+                        (ins! (list 'ldr (X 17) (mem (X 19) (imm 112))))
+                        (ins! (list 'add (X h) (X a) (X 17))))))]
+      (if n/*cold*
+        (let [other (label!)]
+          (b! other)
+          (n/cold! (fn []
+                     (deflabel! other)
+                     (doseq [[g lim delta] n/spare-windows]
+                       (let [nxt (label!)]
+                         (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 g)))))
+                         (ins! (list 'sub (X 16) (X a) (X 17)))
+                         (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 lim)))))
+                         (ins! (list 'cmp (X 16) (X 17)))
+                         (bcond! "hs" nxt)
+                         (when (and (> n 8) (not (:range-first *abi-mutants*)))
+                           (ins! (list 'add (X 16) (X 16) (imm (- n 8))))
+                           (ins! (list 'cmp (X 16) (X 17)))
+                           (bcond! "hs" nxt))
+                         (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 delta)))))
+                         (ins! (list 'add (X h) (X a) (X 17)))
+                         (b! ok)
+                         (deflabel! nxt)))
+                     (last!)
+                     (when-not write (b! ok)))))
+        (last!)))
     (deflabel! ok)
     h)))
 

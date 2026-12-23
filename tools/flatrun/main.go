@@ -20,7 +20,7 @@
 // (CR12-P44 (a), the comparison), unchecked: its callees' native entries asked for without their checks (a control);
 // --native-checks FILE writes the checks made in order (§25). --native-windows off: the four windows' slabs fixed (the stack, the
 // data, the heap, the read-only data), every access to another mapping a step (the comparison), stale: a window kept when its
-// slab was unmapped (a control). --native-yield-state gen, sp, top, depth or arena: what a poll's yield and a step that is
+// slab was unmapped (a control), fresh: each entry from Go learns its windows again (the comparison). --native-yield-state gen, sp, top, depth or arena: what a poll's yield and a step that is
 // no call leave out, the windows set again or one part of the thread's state (coreflat.NativeYieldDrop, controls). --native-tls off: every thread's native code reads the main thread's thread-local objects
 // (coreflat.NativeTLS, §26, llvm-tls's control). --native-sse3 off: the processor taken to have no fisttp (§24.3, a control).
 // --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
@@ -161,19 +161,19 @@ func main() {
 			coreflat.NativeAhead, coreflat.NativeAheadCheck = args[1] != "off", args[1] != "unchecked"
 			args = args[1:]
 		case "--native-windows":
-			if len(args) < 2 || (args[1] != "on" && args[1] != "off" && args[1] != "stale") {
-				internal(nil, "--native-windows: on, off or stale")
+			if len(args) < 2 || (args[1] != "on" && args[1] != "off" && args[1] != "stale" && args[1] != "fresh") {
+				internal(nil, "--native-windows: on, off, stale or fresh")
 			}
-			coreflat.NativeWindows, coreflat.NativeWindowsStale = args[1] != "off", args[1] == "stale"
+			coreflat.NativeWindows, coreflat.NativeWindowsStale, coreflat.NativeWindowsKept = args[1] != "off", args[1] == "stale", args[1] != "fresh"
 			args = args[1:]
 		case "--native-yield-state":
 			switch {
 			case len(args) > 1 && args[1] == "on":
 				coreflat.NativeYieldDrop = ""
-			case len(args) > 1 && (args[1] == "gen" || args[1] == "sp" || args[1] == "top" || args[1] == "depth" || args[1] == "arena"):
+			case len(args) > 1 && (args[1] == "gen" || args[1] == "ver" || args[1] == "sp" || args[1] == "top" || args[1] == "depth" || args[1] == "arena"):
 				coreflat.NativeYieldDrop = args[1]
 			default:
-				internal(nil, "--native-yield-state: on, gen, sp, top, depth or arena")
+				internal(nil, "--native-yield-state: on, gen, ver, sp, top, depth or arena")
 			}
 			args = args[1:]
 		case "--native-sse3":
@@ -231,7 +231,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|gen|sp|top|depth|arena] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale|fresh] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|gen|sp|top|depth|arena] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
