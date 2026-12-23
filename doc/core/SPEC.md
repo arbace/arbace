@@ -29010,8 +29010,9 @@ NV alone) and of −1; fclass of each special class; fcvt.s.d and fcvt.d.s of a 
 of +inf, a sNaN, −1 and −0; a sum's overflow (OF and NX) and inf − inf; feq, flt and fle both ways and with NaNs; fsw and fsd of an
 unboxed cell; and fflags' accrual: NX then an exact addition (NX stays), DZ then NX (both), and every flag set before an
 instruction of each F and D kind (the flags stay, so each record's `(set F (or F ...))` meets its flag both ways). 60 of the 62 F
-and D records meet 638 corners; six stay unmet, pinned: exact-rm's reserved frm in DYN (FCVT_D_S, FCVT_D_W, FCVT_D_WU), an
-illegal instruction that ends a whole program. FSW and FSD meet no corner (their rows have none). The hook's `exc` takes the word
+and D records meet 638 corners; six stayed unmet, pinned (met since A8b, below): exact-rm's reserved frm in DYN (FCVT_D_S,
+FCVT_D_W, FCVT_D_WU), an illegal instruction that ends a whole program.
+FSW and FSD meet no corner (their rows have none). The hook's `exc` takes the word
 inside a comparison's corner (feq, flt and fle are watched since §47.6): before, under the hook, fp-box, fp-csr-rne and the
 comparisons' loops were refused ("exc takes one float word").
 
@@ -29031,6 +29032,17 @@ anyone thought of. No row of the table differs under it. Controls `cvt-sd-nan-wo
 `(set d r)`). Failing first: without the binding `cvt-sd-nan-word` passes fp-corners, whose sNaN narrows and quiets to 0x7fc00000
 itself; with it, step 71 fails. `cvt-ds-nan-word` was already caught (step 75: the word keeps the payload). The sample: 36 rows,
 0 failed, 60 s, 1.2 GiB.
+
+**After rv-crs23-a8-2's LOW 5** (CRS23 A8b). The six pins of exact-rm's reserved frm were reachable, so they marked a missing
+fixture, not a gap: `test/core/mach/fp-frm-reserved-w.s`, `-wu.s` and `-s.s`, one for each of FCVT_D_W, FCVT_D_WU and FCVT_D_S
+(the illegal instruction ends a program, so one record a program). Each sets frm RMM (4), converts in DYN exactly (the corner's
+false side), writes the reserved 5 with fsrmi (frm holds any three bits; the old 4 returned, frrm reads 5) and converts in DYN
+again: illegal, refused by name at its step 4 as `refused-programs` states (on Linux the instruction is SIGILL; rv64i's run of
+the three is the main host's). Every corner is now met: `riscv64-unmet.edn` holds no pin (`{:gaps {}}`), 60 of 62 records,
+638 corners, 0 unmet. Controls `frm-reserved-legal` (the brief's R16: `(gt u64 FRM 4)` made `(gt u64 FRM 5)`; the fixture is
+not refused and exits 4) and `frm-rmm-illegal` (`> 3`: refused at step 2, not 4). Failing first: with the pins and no fixture,
+`frm-reserved-legal`'s table failed the corners row alone, by the pins' text (their key `(gt u64 FRM 4)` no longer the row's),
+no program run catching it. The sample: 41 rows, 0 failed.
 
 ### 45.4 Decisions, built as recommended, not ruled
 
