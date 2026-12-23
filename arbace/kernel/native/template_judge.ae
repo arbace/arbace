@@ -127,6 +127,8 @@
                  (cond
                    (= h 'tmp) nil
                    (and ('#{sub xor} h) (= b c)) nil
+                   ;; what a constant masks away is not read
+                   (and (= 'and h) (integer? c) (not (neg? c))) (rd b (min need (bits a) (.bitLength (biginteger c))))
                    ('#{add sub mul and or xor not neg shl} h) (do (rd b (min need (bits a))) (when c (rd c (if (= h 'shl) 64 (min need (bits a))))))
                    ('#{cv} h) (rd b (min need (bits a)))
                    (= h 'lo) (rd a (min need 64))
@@ -466,6 +468,8 @@
         (and (= 'copy kind) (every? integer? xs) (< 0 (Math/abs (- (long (first xs)) (long (second xs)))) size))
         (when-let [f (:hands *isa*)] (f kind as xs v)))))
 
+(defn- unsettled "What is wrong with the x87 of the state S between two operations, its control word CW before them, or nil: it is to hold nothing and round as before." [s cw]
+  (when cw (cond (not= 0 (get s 'FTW)) "leaves something in the x87's registers" (not= cw (get s 'FCW)) (str "leaves the x87's control word " (get s 'FCW)))))
 (defn- stand-in
   "A callee's part of a call: the callee CL whose frame is FRAME, entered in the state S with the registers and the context the convention says, or
   refused (:callee); it leaves what it takes in the buffer, by the frame's own places, changes every register and all its memory that a callee may,
@@ -479,6 +483,7 @@
         is (fn [what got want] (when-not (= got want) (m/refuse :callee "its callee finds " got " in " what ", not " want)))
         record (long (had n/env-arena)) here (+ record (* 8 (long n/record-words))) floats (+ here (* 8 (long NI))) area (+ floats (* 8 (long NF))) end (+ area (* 8 (long NW) (long wstride)))
         rec (fn [i] (word b (+ record (* 8 (long i))))) in (long (has n/env-cur-base)) va (+ in (bit-and -16 (+ 15 (long frame))))]
+    (when-let [why (unsettled s (get (:units *isa*) 'FCW))] (m/refuse :callee "a call " why))
     (is "the slots' register" (get s slots) here) (is "the arena's register" (get s top) end)
     (when-not (contains? prog (rec 0)) (m/refuse :callee "its callee would return to " (rec 0) ", no instruction's place"))
     (is "the record's slots" (rec 1) (:slots places)) (is "the record's frame" (rec 2) base) (is "the record's stack pointer" (rec 4) base)
@@ -506,8 +511,8 @@
           m (reduce (fn [m [i v]] (word-bytes m (+ (long ctx) (* 8 (long i))) v)) m
                     (cond-> {n/env-cur-base (rec 2) n/env-fslots (rec 5) n/env-wslots (rec 6)}
                       (not exe) (assoc n/env-cur-slots (rec 1) n/env-cur-fn (rec 3) n/env-sp (rec 4) n/env-arena record n/env-depth (inc (long (has n/env-depth))))))
-          kept (cond-> {slots (rec 1) top record} base-in (assoc base-in (rec 2)) exe (assoc sp (rec 4)) true (into (map (fn [c] [c (get s c)]) (cond-> kept (not exe) (conj sp)))))
-          others (into {} (for [[j c] (map-indexed vector (:order (:table *isa*)))]
+          kept (cond-> {slots (rec 1) top record} base-in (assoc base-in (rec 2)) exe (assoc sp (rec 4)) true (into (map (fn [c] [c (get s c)]) (cond-> (into kept (keys (:units *isa*))) (not exe) (conj sp)))))
+          others (into {} (for [[j c] (map-indexed vector (:order (:table *isa*))) :when (not (contains? (:units *isa*) c))]
                             [c (case ((:cells (:table *isa*)) c) flag :undefined u128 (.shiftLeft (biginteger (bit-and Long/MAX_VALUE (noise (+ 900 (long seed) (long j))))) 63) (noise (+ 700 (long seed) (long j))))]))]
       [(rec 0) (merge s others given kept {:bytes (Bytes. m (.-written ^Bytes b))}) (into {} (map (fn [c] [c 128])) (concat (keys given) (keys kept)))])))
 
@@ -526,13 +531,14 @@
 
 (defn- judge-point
   "The emitted case at one point: {:why WHY-OR-NIL :asked 1 WHERE THE EVALUATOR FAULTS :stepped N ...}. ANSWER {:i :f :base :sp :mem} the evaluator's, or {:fault LINE}."
-  [{:keys [mem sp frame] :as cs} {:keys [prog body nentry exits native?] :as made} {:keys [exe] :as mode} {:keys [buffer wides place seed answer node poll] :as at} {:keys [i f] :as point} seen]
+  [{:keys [mem sp frame] :as cs} {:keys [prog body nentry exits native?] :as made} {:keys [exe] :as mode} {:keys [buffer wides place seed answer node poll] :as at} {:keys [i f cw] :as point} seen]
   (let [{:keys [slots fslots ctx stack record]} places
         ;; an executable has no evaluator to leave a call to: no room is its end
         answer (if (and exe (:short point)) (assoc answer :fault "segmentation: no room for a call") answer)
         ;; the evaluator's record is the case's, which called this one with its further arguments: the frame below that one's
         base (let [b (long (:base answer 0x7fffff000000))] (if-let [xs (:further cs)] (bit-and -16 (- b (long frame) (* 8 (count xs)) 16)) b))
         hb (if exe buffer (:buffer places)) hw (if exe wides (:wides places))
+        units (cond-> (:units *isa*) (and cw (seq (:units *isa*))) (assoc 'FCW cw))
         num (fn [x] (if (vector? x) (+ (long (second x)) (long (if (= :at (first x)) buffer wides))) x))
         m0 (-> (memory-of hb hw (max (long wide-words) (long (:room cs 0))) (vector buffer wides base place (when (:callees cs) {:deep (:deep cs 1024) :fids (mapv :fid (:callees cs)) :short (:short point) :aliased (:aliased cs)})))
                (as-> m (reduce (fn [m [j v]] (word-bytes m (+ (long slots) (* 8 (long j))) v)) m (concat (map-indexed (fn [j x] [j (num x)]) i) (map #(vector % 0) [3 5 6 7]))))
@@ -551,8 +557,8 @@
                                                  (:order (:table *isa*))))
                       go? (or resume (not native?)) given (if-not go? ((:native-entry *isa*) (assoc places :base base :exe exe :poll poll :word (fn [i] (word-at m0 (+ (long ctx) (* 8 (long i))))))) ((:entry *isa*) places))
                       flags (into {} (for [[c ty] (:cells (:table *isa*)) :when (= 'flag ty)] [c :undefined]))]
-                  (run-from prog (+ (long code-at) (long (if go? 0 nentry))) (merge regs flags given {:bytes (if resume (unlogged mem #(word-bytes % (+ (long ctx) (* 8 (long n/env-resume))) resume)) mem)})
-                            (into {} (for [c (keys given)] [c 128])) seen called)))
+                  (run-from prog (+ (long code-at) (long (if go? 0 nentry))) (merge regs flags units given {:bytes (if resume (unlogged mem #(word-bytes % (+ (long ctx) (* 8 (long n/env-resume))) resume)) mem)})
+                            (into {} (for [c (concat (keys given) (keys units))] [c 128])) seen called)))
         returned (fn [s natively read]
                    (let [b (:bytes s)]
                      (or (when (:fault answer) (str "returns, where the evaluator has " (:fault answer)))
@@ -583,7 +589,8 @@
                             (not= (boolean (re-find #"no byte at" s)) (boolean (re-find #"segmentation|stack overflow|call of a non-function" (:fault answer)))) (str "traps otherwise than by " (:fault answer) ": " s)
                             :else (changed-before (assoc cs :base base) (:bytes left) hb true nil)))
           (let [code (when-not natively ((:exit-code *isa*) s))]
-            (cond (and (= 'ret (:kd cs)) (or natively (= 1 code)))
+            (cond (unsettled s (get units 'FCW)) (assoc facts :why (str "a way out " (unsettled s (get units 'FCW))))
+                  (and (= 'ret (:kd cs)) (or natively (= 1 code)))
                   (assoc facts :why (returned s natively (let [[v0 v1 v2] (map #(get s %) (:value (:callee *isa*))) n (when v2 (long v2))]
                                                            {:i (if natively v0 0) :f v0
                                                             :w (fn [want] (cond (not= n want) [:limbs n] (> (long want) 2) (conj (mapv #(word-at (:bytes s) (+ (long v0) (* 8 (long %)))) (range want)) n) :else (conj (subvec [v0 v1] 0 want) n)))})))
@@ -769,8 +776,13 @@
        ["a callee's stack off by 8" "call of integers" held "leaves" (changing 'andq "direct-call!" (fn [[_ d _ :as x]] [x (list 'addq d '(imm 8))]))]
        ["a call the depth does not count" "call of integers" held "the depth's count" (changing #(and (= 'subq (first %)) (= '(imm 1) (nth % 2))) "direct-call!" (fn [_] []))]
        ["a call with no room for it" "call of integers" held "with no room" (untested "direct-call!" #(= 'cmpq (first %)))]
-       ["a variable not loaded again after a call" "call of integers, in a loop" {:regs :loop} "read:" (after-the-jump (changing #(= '[movq (reg r15)] (vec (take 2 %))) "slot-ld!" (fn [_] [])))]])
-    :context-writes #{} :saves #{"PUSH64r"}
+       ["a variable not loaded again after a call" "call of integers, in a loop" {:regs :loop} "read:" (after-the-jump (changing #(= '[movq (reg r15)] (vec (take 2 %))) "slot-ld!" (fn [_] [])))]
+       ["a value left on the x87's stack" "wcmp lt q80" held "leaves something in the x87's registers" (changing 'fstp "x87-cmp!" (fn [_] []))]
+       ["the x87's control word not put back" "wbin add q80" held "leaves the x87's control word" (changing #(= '(fldcw (mem {:base rbx :disp 120})) %) "x87-round-op!" (fn [_] []))]])
+    ;; the words the x87's templates pass values and the control word through
+    :context-writes #{15 16} :saves #{"PUSH64r"}
+    ;; the x87 between two operations: nothing in it, the control word Linux's and Go's (a point's :cw another), its top and what it raised anything
+    :units '{FCW 0x37F FEX 0x3D TOP 5 FTW 0 FC0 0 FC1 1 FC2 0 FC3 1}
     ;; a callee's frame, its results' registers, and what it leaves as it was: the context, the countdown, Go's own
     :callee '{:slots RSI :top R12 :sp RSP :value [RAX R8 R9] :kept #{RBX R13 R14 RBP XMM15 DF}}
     :windows [[3 4 5] [6 7 8] [9 10 11] [12 13 14] [29 30 31] [32 33 34]]
@@ -931,10 +943,10 @@
           :else [true name (str title ": " why) c j])))
 
 (defn- setup [root isa]
-  (let [i (get isas isa)]
+  (let [i (get isas isa) table (m/read-table (str root "/test/core/mach/" isa ".edn"))]
     (n/isa-table isa)
     (doseq [[ns path] (:sources i)] (load-marked! ns (str root "/" path)))
-    (into (assoc i :target @(:target i) :table (m/read-table (str root "/test/core/mach/" isa ".edn")))
+    (into (assoc i :target @(:target i) :table table :units (into {} (filter (comp (:cells table) key)) (:units i)))
           (for [c [:instances :decoded :pruned :routines]] [c (ConcurrentHashMap.)]))))
 
 (defn- both-sets
