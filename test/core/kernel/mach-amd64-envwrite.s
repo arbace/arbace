@@ -1,4 +1,4 @@
-# amd64 on the flat dialect (doc/core/SPEC.md §46.8): x87's environment, whose last 16 bytes have no value here, given to write: a trap, never the bytes that stood there.
+# amd64 on the flat dialect (doc/core/SPEC.md §46.9): x87's environment, whose last 16 bytes have no value here, given to write: a trap, never the bytes that stood there.
 # The processor writes 28 bytes.
 # exit: 0
 	.text

@@ -1,4 +1,4 @@
-# amd64 on the flat dialect (doc/core/SPEC.md §46.8): a division by zero that MXCSR does not mask, where the processor stops.
+# amd64 on the flat dialect (doc/core/SPEC.md §46.9): a division by zero that MXCSR does not mask, where the processor stops.
 	.text
 	.globl	_start
 _start:

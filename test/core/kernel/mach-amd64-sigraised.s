@@ -1,4 +1,4 @@
-# amd64 on the flat dialect (doc/core/SPEC.md §44.10, §46.8): the flags of MXCSR and of x87's status word in a signal's context, in a program that reads neither itself:
+# amd64 on the flat dialect (doc/core/SPEC.md §44.10, §46.9): the flags of MXCSR and of x87's status word in a signal's context, in a program that reads neither itself:
 # they are kept for the handler alone. After 1/3 in both units each says inexact (bit 5) and nothing else. Exit 0, or 1 for MXCSR's and 2 for x87's
 # exit: 0
 	.text

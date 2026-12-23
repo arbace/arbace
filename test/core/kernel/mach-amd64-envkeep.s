@@ -1,4 +1,4 @@
-# amd64 on the flat dialect (doc/core/SPEC.md §46.8): x87's environment and its whole state as fnstenv and fnsave store them: the words that the table has, a store over the
+# amd64 on the flat dialect (doc/core/SPEC.md §46.9): x87's environment and its whole state as fnstenv and fnsave store them: the words that the table has, a store over the
 # bytes that it gives no value, which then have one, part by part, and fldenv of an environment changed. The status names what is wrong.
 # exit: 0
 	.text

@@ -1,4 +1,4 @@
-# amd64 on the flat dialect (doc/core/SPEC.md §44.10, §46.8): the floats' state in a signal's context (fpregs, FXSAVE's words). Before a kill to itself the program holds -1/3
+# amd64 on the flat dialect (doc/core/SPEC.md §44.10, §46.9): the floats' state in a signal's context (fpregs, FXSAVE's words). Before a kill to itself the program holds -1/3
 # and 1 on x87's stack, rounds down in x87 and up in SSE, and has raised flags; the handler starts with the first state of both units, reads
 # the program's in its context and changes the control words, the flags, the number on top and an SSE register. The status names the step that is wrong.
 # exit: 0

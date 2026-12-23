@@ -1,4 +1,4 @@
-# amd64 on the flat dialect (doc/core/SPEC.md §46.8): the address of x87's last instruction, which fnstenv stores and the table gives no value, read back. Memory held
+# amd64 on the flat dialect (doc/core/SPEC.md §46.9): the address of x87's last instruction, which fnstenv stores and the table gives no value, read back. Memory held
 # another number there before, so a run that does not see it ends with 1; it traps. The processor has the address of the fld1.
 # exit: 0
 	.text

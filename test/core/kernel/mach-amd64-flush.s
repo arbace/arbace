@@ -1,4 +1,4 @@
-# amd64 on the flat dialect (doc/core/SPEC.md §46.8): MXCSR's bit that makes a denormal result zero, which the processor takes. The table has no meaning for it, and
+# amd64 on the flat dialect (doc/core/SPEC.md §46.9): MXCSR's bit that makes a denormal result zero, which the processor takes. The table has no meaning for it, and
 # the program traps.
 # exit: 0
 	.text

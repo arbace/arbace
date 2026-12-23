@@ -1,4 +1,4 @@
-# amd64 on the flat dialect (doc/core/SPEC.md §44.10, §46.8): a handler that reads the address of x87's last instruction in its context (fpregs at 8), which this machine
+# amd64 on the flat dialect (doc/core/SPEC.md §44.10, §46.9): a handler that reads the address of x87's last instruction in its context (fpregs at 8), which this machine
 # does not hold: a trap by name. On this processor: exit 0
 # exit: 0
 	.text
