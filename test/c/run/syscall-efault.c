@@ -1,12 +1,13 @@
 /* ci-run verdict: exit 0. A system call's buffer that runs into an unmapped page (the c-left-rows review's row 21, point 4):
-   Linux moves what is mapped and answers the short count, EFAULT when not one byte is, and never raises SIGSEGV; ci raised
-   it to the program's handler (crt's W faulted). read(2) and readv(2) of /dev/zero into a buffer whose last 8 bytes lie
-   past the mapping's end answer 8 (read_iter_zero's short count); read(2) and write(2) of a buffer whose first byte is not
-   mapped answer EFAULT, and so does uname(2) into an unmapped buffer; readv(2) of /dev/zero whose second iovec is not
-   mapped answers the first's 4 bytes, errno untouched (the c-left-rows re-check's rvclr2-readv.c), and so does readv(2)
-   of a pipe holding two chunks of 4 (two writes): Linux's pipe copies a chunk whole or not at all, so one chunk of 16
-   across both iovecs is EFAULT on Linux, crt's named limit (SPEC §12.1), and no line here. Checks itself (gcc's run on
-   x86-64 to confirm). */
+   Linux moves what is mapped and answers the short count, EFAULT when not one byte is, and never raises SIGSEGV; ci raised it
+   to the program's handler (crt's W faulted). read(2) and readv(2) of /dev/zero into a buffer whose last 8 bytes lie past the
+   mapping's end answer 8 (read_iter_zero's short count); read(2) and write(2) of a buffer whose first byte is not mapped
+   answer EFAULT, and so does uname(2) into an unmapped buffer; readv(2) of /dev/zero whose second iovec is not mapped answers
+   the first's 4 bytes, errno untouched (the c-left-rows re-check's rvclr2-readv.c), and readv(2) of a pipe holding two chunks
+   of 4096 (two writes of a page each) answers the first chunk, 4096, the second left in the pipe: Linux's pipe copies a chunk
+   whole or not at all, and merges a small write into the last chunk, so one chunk of 16, or two writes of 4, across both
+   iovecs are EFAULT on Linux (gcc 15.2 on Linux 7.3.9), crt's named limit (SPEC §12.1), and no line here. Checks itself (gcc's
+   run on x86-64 to confirm). */
 #include <stdio.h>
 #include <errno.h>
 #include <string.h>
@@ -48,11 +49,17 @@ int main(void) {
   want("readv of /dev/zero, the second iovec unmapped: the first's bytes", readv(z, v2, 2), 4);
   want("its errno untouched", errno, 0);
   want("its bytes read", a4[0] == 0 && a4[3] == 0, 1);
-  int pf[2]; pipe(pf); write(pf[1], "0123", 4); write(pf[1], "4567", 4);
+  static char page[4096], big[8192];
+  int pf[2]; pipe(pf);
+  memset(page, 'x', 4096); write(pf[1], page, 4096);
+  memset(page, 'y', 4096); write(pf[1], page, 4096);
+  struct iovec v3[2] = {{big, 4096}, {p + 4096, 4096}};
   errno = 0;
-  want("readv of a pipe of two chunks, the second iovec unmapped: the first chunk", readv(pf[0], v2, 2), 4);
+  want("readv of a pipe of two chunks of 4096, the second iovec unmapped: the first chunk", readv(pf[0], v3, 2), 4096);
   want("its errno untouched", errno, 0);
-  want("its bytes read", a4[0] == '0' && a4[3] == '3', 1);
+  want("its bytes read", big[0] == 'x' && big[4095] == 'x', 1);
+  want("the second chunk left in the pipe", read(pf[0], big, 8192), 4096);
+  want("its bytes", big[0] == 'y' && big[4095] == 'y', 1);
   errno = 0;
   want("uname into an unmapped buffer", uname((struct utsname *)(p + 4096)), -1);
   want("its errno", errno, EFAULT);

@@ -1146,7 +1146,17 @@ copy): the short count of a write whose buffer runs into an unmapped page, EFAUL
       (return nil false))
     (return (.R (.-M s) a k) true)))
 
-(go/method readInto "readInto is read(2) of n bytes at a from the description (fillTo: straight into one slab's bytes, or in turns across\nadjacent ones while the description's read never blocks).\n" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 a ^uint64 n]
+(go/method readInto "readInto is read(2) of n bytes at a from the description (fillTo: straight into one slab's bytes, or in turns across
+adjacent ones while the description's read never blocks). With several threads and a read that may block, the read waits first and
+looks at the buffer after, as Linux's pipe_read copies at the copy: a thread that unmapped the buffer meanwhile makes it EFAULT (the
+bytes kept for the next read), one that mapped a new page there has the bytes in it (the re-check of round 3: fillTo had taken
+the slab's bytes before the wait, and they went into a dead slab's array).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 a ^uint64 n]
+  (when (and (!= n 0) (.threaded s) (.mayBlock of))
+    (when (== (.-pend of) nil) ; at most readTurn bytes a read, the rest kept for the next (the re-check's bigthread: the count's)
+      (set! (.-pend of) (.startIO s of true (make (slice byte) (min n readTurn)))))
+    (when (not (.awaitIO s (.-pend of) true))
+      (return (- ERestartSys))))
   (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
 
 (go/method getrusage "getrusage is getrusage(2): who RUSAGE_SELF (0) or RUSAGE_THREAD (1) the host process's usage, as the program is
@@ -1185,6 +1195,9 @@ row bounds a read's peak memory by its ru_maxrss.
     (when (> cnt 1024)
       (return (- eINVAL)))
 
+    (when (and read (.mayBlock of)) ; one read into all the iovecs (readOnce)
+      (return (.readOnce s of iov cnt)))
+
     (let [^int64 total (zero int64)]
       (for [i (conv uint64 0)] (< i cnt) (inc! i)
         (let [(values base n) (values (.Load64 (.-M s) (+ iov (* 16 i))) (clampCount (.Load64 (.-M s) (+ iov (* 16 i) 8))))
@@ -1209,6 +1222,50 @@ row bounds a read's peak memory by its ru_maxrss.
 
 
       ^{:line 702} total)))
+
+
+(go/method readOnce "readOnce is readv of a description whose read may block (a pipe, a terminal, a socket, a device): one read into all
+the iovecs, as Linux's pipe_read fills the iterator from what the pipe holds and returns, never a second read that would wait for
+more (the re-check of round 3: a pipe whose bytes filled the first iovec exactly waited forever in the second's read). The read
+takes at most readTurn bytes, no more than the iovecs' writable bytes up to the first iovec that is short (Mem.Writable, looked at
+after the wait with several threads, as readInto), put across them in order (Mem.Put); EFAULT when the first holds none.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 iov ^uint64 cnt]
+  (let [m (.-M s)
+        ^uint64 want 0]
+    (for [i (conv uint64 0)] (< i cnt) (inc! i)
+      (set! want + (clampCount (.Load64 m (+ iov (* 16 i) 8)))))
+    (when (== want 0)
+      (return 0))
+
+    (when (.threaded s)
+      (when (== (.-pend of) nil)
+        (set! (.-pend of) (.startIO s of true (make (slice byte) (min want readTurn)))))
+      (when (not (.awaitIO s (.-pend of) true))
+        (return (- ERestartSys))))
+
+    (let [^uint64 room 0]
+      (for [i (conv uint64 0)] (< i cnt) (inc! i)
+        (let [n (clampCount (.Load64 m (+ iov (* 16 i) 8)))
+              k (.Writable m (.Load64 m (+ iov (* 16 i))) n)]
+          (set! room + k)
+          (when (or (< k n) (>= room readTurn))
+            (break))))
+
+      (when (== room 0)
+        (return (- eFAULT)))
+
+      (let [buf (make (slice byte) (min room readTurn))
+            r (.doRead s of buf)
+            ^uint64 done 0]
+        (when (<= r 0)
+          (return r))
+
+        (for [i (conv uint64 0)] (and (< i cnt) (< done (conv uint64 r))) (inc! i)
+          (let [t (min (clampCount (.Load64 m (+ iov (* 16 i) 8))) (- (conv uint64 r) done))]
+            (.Put m (.Load64 m (+ iov (* 16 i))) (subslice buf done (+ done t)))
+            (set! done + t)))
+
+        r))))
 
 
 ^{:go/end 748} (go/method open "open is openat with x86-64's flags as Linux 7.3 takes them (queue 309): O_PATH keeps O_DIRECTORY, O_NOFOLLOW and\nO_CLOEXEC alone and opens no host file; O_CREAT with O_DIRECTORY EINVAL; O_NOFOLLOW on a symlink ELOOP (O_DIRECTORY's ENOTDIR\nfirst, O_CREAT|O_EXCL's EEXIST, with O_PATH the link itself); O_DIRECTORY on what is not a directory ENOTDIR before the open; the\ndescription's flags without O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC and O_CLOEXEC, with O_LARGEFILE (F_GETFL's).\n" ^int64 [^{:tag (* Sys)} s ^int dirfd ^string p ^int flags ^uint32 mode]
