@@ -10,11 +10,14 @@
 #        host    the IR compiled by clang at its pin (own's alone: the front end by itself, cheap; no road of the core)
 # Usage: bin/core-kernel cpp-diff [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] [--threads N]
 #                                 [--files LIST] [--trace] [--keep] [--census]
+#                                 [--prepare | --resume]
 #        bin/core-kernel cpp-diff --controls    the judge's own two mutants, on one road and one program: a row made a crash, a road's rows
 #          all made refusals; each must fail the run, and the run as it is must not
 #          the programs LO..HI of each family F (default "all", every family in turn; "each": every family by itself), N a file
 #          (default 10), over the roads (default own-ci,own-eval,own-native,clang0-eval,clang2-native)
 #          --files LIST: C++ files, a path a line (the base name the id), in place of the generator's
+#          --prepare: the light half alone (the programs, g++'s answers, the IRs; --threads front ends of about 2.4 GB each), kept in
+#          $CORE_KERNEL_WORK; --resume: the roads' half of what that directory holds, with its options, the half a ticket is for
 #          --census: what the front end refuses, by family and class; nothing runs
 #        The oracle's side: g++ -O0 and -O2, -O0 under -fsanitize=undefined (traps, a cast of a
 #        floating value out of range with them; vptr and alignment left out: g++ says both of a member pointer to a base's function,
@@ -37,7 +40,7 @@ export GOMEMLIMIT=${GOMEMLIMIT:-3GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm
 gen=$root/test/core/diff/gen_cpp.py cw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/cpp-diff}
 flat_exe=$root/.tmp/core-flat/flatrun cirun=$root/.tmp/ci/cirun
 roads=own-ci,own-eval,own-native,clang0-eval,clang2-native
-fams=all seeds=1-15 bundle=10 jobs=3 threads=1 files= trace= keep= census=
+fams=all seeds=1-15 bundle=10 jobs=3 threads=1 files= trace= keep= census= stage=
 while [ $# -gt 0 ]; do
   case $1 in
     --roads) roads=$2; shift 2 ;;
@@ -50,8 +53,10 @@ while [ $# -gt 0 ]; do
     --trace) trace=--trace; shift ;;
     --keep) keep=1; shift ;;
     --census) census=1; roads=own-gen; shift ;;
+    --prepare) stage=prepare; shift ;;
+    --resume) stage=resume; shift ;;
     --controls) fams=controls; shift ;;
-    *) sed -n '11,21p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '11,24p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
 done
 if [ "$fams" = controls ]; then
@@ -64,6 +69,10 @@ if [ "$fams" = controls ]; then
   done
   exit $bad
 fi
+if [ "$stage" = resume ]; then
+  [ -f "$cw/prepared" ] || { echo "core-kernel cpp-diff --resume: $cw holds no prepared run" >&2; exit 2; }
+  . "$cw/prepared"
+fi
 [[ $seeds =~ ^[0-9]+-[0-9]+$ && $bundle =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel cpp-diff: --seeds LO-HI and --bundle N are numbers" >&2; exit 2; }
 for r in ${roads//,/ }; do case $r in own-gen|own-host|own-ci|own-eval|own-native|clang[02]-ci|clang[02]-eval|clang[02]-native) ;; *) echo "core-kernel cpp-diff: no road $r" >&2; exit 2 ;; esac; done
 [ "$fams" != each ] || fams=$(python3 -I "$gen" --families | tr ' ' ',')
@@ -73,7 +82,7 @@ t0=$(date +%s)
 # (a CORE_KERNEL_WORK made of an unset variable names a directory of the host's: refused)
 case $cw in *..*) cw= ;; "$root"/.tmp/?*) ;; *) cw= ;; esac
 [ -n "$cw" ] || { echo "core-kernel cpp-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
-rm -rf "${cw:?}"; mkdir -p "$cw"/{c,want,out,log,ir}
+[ "$stage" = resume ] || rm -rf "${cw:?}"; mkdir -p "$cw"/{c,want,out,log,ir}
 . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env
 [ -x "$ARBACE_GXX" ] || { echo "core-kernel cpp-diff: no g++ at its pin (bin/repr-c gcc take)" >&2; exit 2; }
 . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_env
@@ -113,7 +122,8 @@ oracle() {
 
 # the programs, ID FAMILY.LO_HI
 export gen cw trace files ARBACE_GXX ARBACE_CLANGXX TMPDIR
-if [ -n "$files" ]; then
+if [ "$stage" = resume ]; then :
+elif [ -n "$files" ]; then
   while read -r f; do cp "$f" "$cw/c/$(basename "$f" .cpp).cpp"; basename "$f" .cpp; done < "$files" > "$cw/ids"
 else
   for f in ${fams//,/ }; do for ((s = ${seeds%-*}; s <= ${seeds#*-}; s += bundle)); do
@@ -127,8 +137,8 @@ else
   xargs -r -P 6 -I{} bash -c 'make1 "$1"' _ {} < "$cw/ids"
 fi
 export -f oracle seeds_of
-: > "$cw/dropped.tsv"; : > "$cw/rows.tsv"
-xargs -r -P 6 -I{} bash -c '[ -f "$cw/c/$1.cpp" ] && oracle "$1"' _ {} < "$cw/ids"
+[ "$stage" = resume ] || { : > "$cw/dropped.tsv"; : > "$cw/rows.tsv"; }
+[ "$stage" = resume ] || xargs -r -P 6 -I{} bash -c '[ -f "$cw/c/$1.cpp" ] && oracle "$1"' _ {} < "$cw/ids"
 taken() { while read -r i; do [ ! -f "$cw/want/$i.out" ] || echo "$i"; done < "$cw/ids"; }
 taken > "$cw/ids.tsv"
 nprogs() { local n; n=$(grep -c '^// seed ' "$1"); echo $((n > 0 ? n : 1)); }
@@ -211,6 +221,7 @@ export -f run budget_run
 export flat_exe cirun
 irs=$(for r in ${roads//,/ }; do echo "${r%%-*}"; done | sort -u)
 for v in $irs; do
+  [ "$stage" != resume ] || break
   mkdir -p "$cw/ir/$v"
   case $v in
     own) own_ir || { echo "   FAIL own: no headers' tree"; } ;;
@@ -284,7 +295,11 @@ do_host() {
     else printf "own-host\t%s\tdiffers\tfault: clang refuses the IR: %s\t0\n" "$1" "$(grep -m1 "error\|undefined" "$cw/log/host.$1" | cut -c1-200)" >> "$cw/rows.tsv"; fi
     rm -f "$cw/host/$1"' _ {}
 }
-do_host
+[ "$stage" = resume ] || do_host
+if [ "$stage" = prepare ]; then
+  for v in roads fams seeds bundle files keep; do printf '%s=%q\n' $v "${!v}"; done > "$cw/prepared"
+  say "prepared: $(find "$cw/ir" -name '*.ll' | wc -l) IRs in $cw"; exit 0
+fi
 do_direct
 do_ci
 
