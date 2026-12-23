@@ -1103,6 +1103,22 @@ Read and printed (the whole language but named-module interfaces, CP1) and not e
 - **Reflection, contracts, `std::execution`** (GCC 15 has none) and C++26 features beyond what `-std=c++2c` of the
   oracle accepts: the dialect is data.
 
+### 15.1 Answered wrongly in compiled C++, without a word
+
+**Access in a substitution** ([temp.deduct.general]/8, [class.access.general]/4; fault-classes-1223, not cured). Where a program asks by a
+decltype or a trait whether an expression is well-formed, the code generator does not judge access, so a private or protected member
+counts as usable. g++ 15.2 prints 8 for this program, the compiled one 1:
+
+```cpp
+class P { P(int) {} public: P() {} };
+template <class A, class = decltype(A(1))> char f(int);   // P(int) is private: a substitution failure
+template <class A> long f(...);
+int main() { printf("%d\n", (int)sizeof(f<P>(0))); }
+```
+
+The checker (`arbace.repr.cpp.diag`) judges it; it alone keeps the friend declarations the judgment needs. Deleted functions,
+missing members, rvalues and const operands are judged in both.
+
 ## 16. Coverage
 
 The language, clause by clause (ISO/IEC 14882:2024 clause 5 to 15 and annex A), against the forms; "form" means §6-§9 of
