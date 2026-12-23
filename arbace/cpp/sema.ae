@@ -10158,22 +10158,41 @@
 
 (declare conv-cands)
 
+(defn- gen-cat "The value category of `e` for the code generator's conversion functions (the checker's sites pass their own)." [e]
+  (when-not (checking?) (:cat e)))
+
 (defn- cx-refq-viable?
   "cpp-sema-rest3 (the checker): whether a conversion function `f`'s implicit object parameter binds an object of the value
   category `cat` (nil: unknown, any), [over.match.funcs]/4-5: a `&&` one no lvalue, a non-const `&` one no rvalue."
   [f cat]
   (let [rq (or (:refq f) (:refq (:ty f)))]
-    (or (not (checking?)) (nil? cat) (nil? rq) (:xobj f)
+    ;; (cpp-diff-1223: the code generator's too)
+    (or (nil? cat) (nil? rq) (:xobj f)
         (case rq
           "&&" (not= :lv cat)
           "&" (or (= :lv cat) (boolean (or (:cq f) (:cq (:ty f)))))
           true))))
 
+(defn- conv-obj-rank
+  "cpp-diff-1223 (the code generator): how well the implicit object parameter of the conversion function `f` binds an object, const
+  when `obj-c`, of the value category `cat`, smaller better: [over.ics.rank]/3.2.3 (a && one an rvalue) and /3.2.6 (the fewer
+  qualifiers)."
+  [f obj-c cat]
+  (let [rq (or (:refq f) (:refq (:ty f)))]
+    (+ (if (and rq cat (not= :lv cat) (not= "&&" rq)) 2 0)
+       (if (and (not obj-c) (or (:cq f) (:cq (:ty f)))) 1 0))))
+
 (defn- conv-for
   "The conversion function of class `id` that converts best to the non-class type `t` (explicit ones when
   `explicit?`), or nil."
   [id t explicit? & [obj-c obj-cat]]
-  (second (first (sort-by first (conv-cands id t explicit? obj-c obj-cat)))))
+  (let [cs (conv-cands id t explicit? obj-c obj-cat)]
+    (if (checking?)
+      (second (first (sort-by first cs)))
+      ;; (cpp-diff-1223, the code generator: the implicit object parameter's binding before the result's conversion,
+      ;; [over.match.best.general]/2.1 before /2.2: `operator double()` before `operator int() const` for an int of an object that
+      ;; is not const, `operator int() &&` before `operator int() const &` for an rvalue)
+      (second (first (sort-by (fn [[r fid]] [(conv-obj-rank (fnd fid) obj-c obj-cat) r]) cs))))))
 
 (defn- conv-cands
   "conv-for's candidates, [rank fid] each."
@@ -10208,13 +10227,14 @@
   [over.match.best]): two or more conversion functions, no templates, of one implicit object parameter's qualifiers, whose results
   convert to `t` by the best rank, an exact match or a promotion, which no tie-breaker separates (conversion/ambig1.C's operator
   char and operator short to int, lookup/conv-1.C's operator int of two bases)."
-  [id t explicit? & [obj-c]]
+  [id t explicit? & [obj-c obj-cat]]
   ;; (cpp-diff-1223: the code generator's too, by any rank: f(int) and f(unsigned char) for an object of `operator int` and
   ;; `operator double`, whose conversion to unsigned char is ambiguous, no better and no worse than the other's, [over.best.ics]/10)
   (do
     (let [cands (for [fid (distinct (conv-fns id))
                       :let [f (fnd fid)] :when (or explicit? (not (:explicit f)))
                       :when (or (not obj-c) (:cq f) (:cq (:ty f)))
+                      :when (or (checking?) (cx-refq-viable? f obj-cat))
                       :when (or (not explicit?) (not (:explicit f)) (= (abi/unq (abi/non-ref (:ret (:ty f)))) (abi/unq t)))
                       :let [rt (abi/non-ref (:ret (:ty f)))
                             r (cond (and (abi/arith? (abi/unq rt)) (abi/arith? (abi/unq t)))
@@ -10225,6 +10245,9 @@
                                     :else nil)]
                       :when r]
                   [r fid (boolean (or (:cq f) (:cq (:ty f))))])
+          cands (if (or (checking?) (empty? cands))
+                  cands
+                  (let [ob (fn [[_ fid]] (conv-obj-rank (fnd fid) obj-c obj-cat)) m (reduce min (map ob cands))] (filter #(= m (ob %)) cands)))
           best (when (seq cands) (reduce min (map first cands)))
           tied (filter #(= best (first %)) cands)]
       (boolean (and best (or (not (checking?)) (<= (long best) 1)) (>= (count tied) 2) (empty? (conv-specs id t))
@@ -10379,7 +10402,10 @@
       (and (= :init-list (:op e)) (abi/ref? p) (abi/class? pt))
       (when-let [r (ics e pt)]
         (when-not (and (= :ref (:k p)) (or (not (:c pt)) (and (:v pt) (not (checking?)))))
-          (assoc r :sub (if (= :rref (:k p)) -1 1))))
+          (cond-> (assoc r :sub (if (= :rref (:k p)) -1 1))
+            ;; (cpp-diff-1223, the code generator: a reference binding, weighed against another alone: f(const B &) and f(B) for
+            ;; `f({1, 2})` are ambiguous)
+            (not (checking?)) (assoc :refb true :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v))))))
       (= :init-list (:op e))
       ;; (cpp-def2, the checker: a list-initialization sequence marked :list, and one to std::initializer_list<X> :il, for
       ;; [over.ics.rank]/3.1, better-ics?)
@@ -10494,7 +10520,8 @@
                                ;; (cpp-diff-1223, the code generator: the conversion's lvalue of the type itself binds no rvalue reference,
                                ;; [dcl.init.ref]/5.4.1: f(const int &) alone of f(int &&) beside it for an object of `operator int &`)
                                (when-not (and (:by r) (not (checking?)) (= :rref (:k p))
-                                              (let [rt (:ret (:ty (fnd (:by r))))] (and (= :ref (:k rt)) (= (arr-unq (:to rt)) (arr-unq pt)))))
+                                              (let [rt (:ret (:ty (fnd (:by r))))] (and (= :ref (:k rt)) (or (= (arr-unq (:to rt)) (arr-unq pt))
+                                                                                (let [rc (class-id (:to rt)) pc (class-id pt)] (and rc pc (abi/derived-from? rc pc)))))))
                                  r))]
                   (cond-> (assoc r :sub (if (= :rref (:k p)) -1 (inc (long (or (:sub r) 0)))))
                     (not (checking?)) (assoc :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v)))
@@ -10514,7 +10541,12 @@
         ;; (queue 602, the checker: explicit ones too for the temporary of a direct-initialization's constructor parameter,
         ;; cx-direct-conv?)
         (and (class-id at) (conv-for (class-id at) (abi/unq pt) (and (checking?) (cx-direct-conv? (:id pt))) (:c at) (:cat e)))
-        (cond-> {:rank 3} (checking?) (assoc :ufn (conv-for (class-id at) (abi/unq pt) (cx-direct-conv? (:id pt)) (:c at) (:cat e))))
+        (let [u (conv-for (class-id at) (abi/unq pt) (and (checking?) (cx-direct-conv? (:id pt))) (:c at) (:cat e))]
+          (if (checking?)
+            {:rank 3 :ufn u}
+            ;; (cpp-diff-1223, the code generator: with the conversion function, as a scalar's below, so that a copy constructor
+            ;; and a move constructor for an object of `operator S &` are told apart, [dcl.init.ref]/5.4.1)
+            {:rank 3 :by u :then (let [rc (class-id (abi/non-ref (:ret (:ty (fnd u)))))] (if (= rc (:id pt)) {:rank 0} {:rank 2 :d2b [rc (:id pt)]}))}))
         :else (let [converts? (fn [cid] (let [f (fnd cid)]
                                           (and (not (:explicit f)) (>= (count (:ps (:ty f))) 1)
                                                (not (let [p0 (first (:ps (:ty f)))] (and (abi/ref? p0) (= (class-id (:to p0)) (:id pt)))))
@@ -10547,13 +10579,13 @@
                       {:rank 3 :amb true}
                       {:rank 3})
                     {:rank 3}))))
-      (abi/class? at) (when (and (not *no-user*) (conv-for (class-id at) pt false (:c at)))
+      (abi/class? at) (when (and (not *no-user*) (conv-for (class-id at) pt false (:c at) (gen-cat e)))
                         ;; (queue 518, the checker: an ambiguous conversion sequence, [over.best.ics]/10, resolve-overload*'s :amb)
-                        (cond (cx-conv-ambiguous? (class-id at) pt false (:c at)) {:rank 3 :amb true}
+                        (cond (cx-conv-ambiguous? (class-id at) pt false (:c at) (gen-cat e)) {:rank 3 :amb true}
                               (checking?) {:rank 3}
                               ;; (cpp-diff-1223, the code generator: with the conversion function and the standard conversion after it,
                               ;; [over.ics.rank]/3.3: f(int) before f(long) for an object of `operator int`)
-                              :else (let [u (conv-for (class-id at) pt false (:c at)) rt (:ret (:ty (fnd u)))]
+                              :else (let [u (conv-for (class-id at) pt false (:c at) (gen-cat e)) rt (:ret (:ty (fnd u)))]
                                       {:rank 3 :by u :then (ics {:op :call :ty (abi/non-ref rt) :cat (case (:k rt) :ref :lv :rref :xv :pr)} pt)})))
       (= :fnset (:op e)) (when (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt))))
                            (when-let [g (fn-matching e (:to (abi/unq pt)))]
@@ -10918,9 +10950,9 @@
         ;; (queue 584: the checker's position, which the conversion function templates' specializations made below move)
         at0 (some-> *at* deref)
         ;; (queue 518, the checker: an ambiguous choice among the conversion functions, cx-conv-ambiguous?)
-        _ (when (cx-conv-ambiguous? cid t explicit? (:c (:ty e)))
+        _ (when (cx-conv-ambiguous? cid t explicit? (:c (:ty e)) (gen-cat e))
             (fail :overload "ambiguous call (the conversion of '" (:name (abi/cls cid)) "' to " (cx-tyname t) " is ambiguous)"))
-        fid (or (conv-for cid t explicit? (:c (:ty e)))
+        fid (or (conv-for cid t explicit? (:c (:ty e)) (gen-cat e))
                 ;; (CX12, the checker: copy-initialization from a class none of whose conversion functions is non-explicit,
                 ;; [over.match.conv]/1.1, [dcl.init]/16.7: no candidate at all, clang's err_typecheck_convert_incompatible's
                 ;; "no viable conversion", gcc's "cannot convert")
@@ -11962,6 +11994,11 @@
                       ;; above does not rank the elements' conversions, [over.ics.list]/7)
                       (when (= 1 (count viable)) (narrow-list-check! a l))
                       {:i :ctor :fn fid :args (call-args (fnd fid) [a] ctx)})))
+                ;; (cpp-diff-1223, the code generator: S{x} of an object x with a conversion function to S, as S(x): the prvalue is the
+                ;; object, CWG 2327's direction, which GCC takes)
+                (let [a (first (:items l)) c (when (and (not (checking?)) (= 1 (count (:items l))) (not= :init-list (:op a))) (class-id (:ty a)))]
+                  (when (and c (not= c id) (not (abi/derived-from? c id)) (conv-for c (abi/unq t) false (:c (:ty a)) (:cat a)))
+                    (class-init t [a] ctx :direct)))
                 ;; 1.2: all the constructors with the list's elements (each an argument, a list among them too)
                 ;; (queue 602, the checker: a direct-list-initialization by one element of another class, cx-direct-conv?)
                 (narrow-ctor-check! (binding [*cx-direct-conv* (if (and (checking?) (not *cx-copy-list*) (= 1 (count (:items l))) (cx-other-class-arg? id (first (:items l)))) id *cx-direct-conv*)]
@@ -11973,7 +12010,13 @@
       ;; through the same conversion, again and again)
       (and (= 1 (count args)) (not= :init-list (:op (first args))) (class-id (:ty (first args)))
            (not= (class-id (:ty (first args))) id) (not (abi/derived-from? (class-id (:ty (first args))) id))
-           (conv-for (class-id (:ty (first args))) (abi/unq t) (and (checking?) (cx-direct-conv? id)) (:c (:ty (first args)))))
+           (conv-for (class-id (:ty (first args))) (abi/unq t) (if (checking?) (cx-direct-conv? id) (= style :direct)) (:c (:ty (first args))) (gen-cat (first args)))
+           ;; (cpp-diff-1223, the code generator: a direct-initialization considers the constructors, [dcl.init.general]/16.6.2: one
+           ;; that is no copy or move constructor chosen is the initialization, S(const X &) before X's operator S)
+           (or (checking?) (= style :copy)
+               (let [f (try (fnd (resolve-overload (concat (ctor-candidates id) (when-let [h (:ctor-candidates @hooks)] (h id args))) args nil))
+                            (catch arbace.lang.ExceptionInfo _ nil))]
+                 (or (nil? f) (copy-ctor? f id) (move-ctor? f id)))))
       (do
         ;; (cpp-sema-rest3, the checker: before C++17 a direct-initialization's constructors are considered, [dcl.init]/17.6.2 of
         ;; C++11 and C++14 (the conversion function's prvalue initializing the object, CWG 2327's direction, is C++17's): an
@@ -11984,9 +12027,12 @@
           (try (binding [*on-refusal* (fn [e & _] (throw e))] (ctor-init id args ctx))
                (catch arbace.lang.ExceptionInfo x
                  (when (re-find #"^codegen: ambiguous call \(\d+ viable\)" (str (.getMessage x))) (throw x)))))
-        {:i :expr :e (let [x (and (checking?) (cx-direct-conv? id))]
-                       (when (= style :copy) (cx-copy-conv-ambiguous! id t (first args)))
-                       (binding [*cx-direct-conv* nil] (user-conv ctx (first args) (abi/unq t) x)))})
+        (let [x (if (checking?) (cx-direct-conv? id) (= style :direct))
+              _ (when (= style :copy) (cx-copy-conv-ambiguous! id t (first args)))
+              e (binding [*cx-direct-conv* nil] (user-conv ctx (first args) (abi/unq t) x))]
+          ;; (cpp-diff-1223, the code generator: a conversion function's reference result is no prvalue: the class's copy or move
+          ;; constructor from it, [dcl.init.general]/16.6.3; it had been taken for the object itself)
+          (if (and (not (checking?)) (not= :pr (:cat e)) (class-id (:ty e))) (class-init t [e] ctx :direct) {:i :expr :e e})))
       ;; C++20's parenthesized initialization of an aggregate ([dcl.init.general]/16.6.2.2, P0960): no constructor viable
       ;; for the parenthesized arguments, the elements copy-initialized from them in order (CP280 (a); brace elision
       ;; and the narrowing check do not apply: the list's rules, which elide and check more, are not used for a
@@ -12020,7 +12066,13 @@
       ;; then copies the prvalue it made, cx-elided-copy!)
       (and (= style :copy) (= 1 (count args)) (not= :init-list (:op (first args)))
            (let [c (class-id (:ty (first args)))] (not (and c (or (= c id) (abi/derived-from? c id))))))
-      (let [r (ctor-init id args ctx)]
+      (let [r (or (when-not (checking?)
+                    ;; (cpp-diff-1223, the code generator: the converting constructors alone, [over.match.copy]/1.1; none of them
+                    ;; viable, as before)
+                    (when (some #(let [f (fnd %)] (and (:explicit f) (:explicit-sure f))) (ctor-candidates id))
+                      (try (binding [*copy-init-ctors* true] (ctor-init id args ctx))
+                           (catch arbace.lang.ExceptionInfo x (when-not (re-find #"no viable function" (str (.getMessage x))) (throw x))))))
+                  (ctor-init id args ctx))]
         ;; (cpp-decl2, the checker: copy-initialization from another type considers the converting constructors alone,
         ;; [over.match.copy]/1.1, [class.conv.ctor]/2: an explicit constructor chosen, none of the others viable, is GCC's
         ;; "conversion from 'int' to non-scalar type 'A' requested"; cpp0x/nsdmi3.C's default member initializer `A a1 = 1;`)
@@ -12186,7 +12238,7 @@
         ;; (cpp-sema-rest (2), the checker: and none of the class's own, [over.match.ctor]/1 -- for copy-initialization the
         ;; candidates are the converting constructors, [class.conv.ctor]/1-2: tc1/dr152.C's f(x) and `X y = x;` of `explicit
         ;; X(const X&)` no matching function; an explicit-specifier the slice knows)
-        own (cond->> (ctor-candidates id) (and copy? (checking?)) (remove #(let [f (fnd %)] (and (:explicit f) (:explicit-sure f)))))
+        own (cond->> (ctor-candidates id) copy? (remove #(let [f (fnd %)] (and (:explicit f) (:explicit-sure f)))))
         cands (concat own hc)
         ;; (CP323 (a), the checker: the constructors a class inherits by `using B::B;` ([namespace.udecl]/3,
         ;; [over.match.funcs]/8-9: B's constructors but its copy and move constructors and a default constructor), its
@@ -12298,7 +12350,8 @@
           ;; been copied as the 8 of a time_point)
           (and (:trivial f) (= 1 (count args)) (not= :init-list (:op (first args)))
                (let [c (class-id (:ty (first args)))] (and c (not= c id) (not (abi/derived-from? c id)) (conv-for c {:k :class :id id} false (:c (:ty (first args)))))))
-          {:i :expr :e (user-conv ctx (first args) {:k :class :id id} false)}
+          (let [e (user-conv ctx (first args) {:k :class :id id} false)]
+            (if (and (not (checking?)) (not= :pr (:cat e)) (class-id (:ty e))) (ctor-init id [e] ctx) {:i :expr :e e}))
           (and (:trivial f) (= 1 (count args)))
           (do ;; (cpp-read-indep, the checker: the trivial copy's reference parameter binds the argument's base subobject, a
               ;; derived-to-base conversion that needs the base accessible ([dcl.init.ref]/5, [class.access.base]/4), as the
@@ -12795,8 +12848,8 @@
           ;; (cpp-s14: bound directly to a conversion function's lvalue (an lvalue reference) or xvalue (an rvalue
           ;; reference), [dcl.init.ref]/5.1.2, /5.3.2 with [over.match.ref]; a conversion function template's
           ;; specialization deduced for the reference, [temp.deduct.conv]/4, CP389 (a))
-          (and (class-id at) (not (or same derived)) (ref-conv-for (class-id at) t (:c at)))
-          (let [fid (ref-conv-for (class-id at) t (:c at))
+          (and (class-id at) (not (or same derived)) (ref-conv-for (class-id at) t (:c at) (gen-cat e)))
+          (let [fid (ref-conv-for (class-id at) t (:c at) (gen-cat e))
                 _ (when (= :ambiguous fid) (fail :init "reference initialization is ambiguous (two conversion functions bind it, neither better)"))
                 c (method-call ctx fid (if (= :pr (:cat e)) (materialize e) e) [] true)
                 rt (:ty c)
@@ -13704,6 +13757,10 @@
       (case (count fs)
         1 (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false)
         0 e ; contextually converted later (&&, ||) or refused there
+        ;; (cpp-diff-1223, the code generator: several to one type, `operator int() &` beside `operator int() const &`, the one the
+        ;; object binds best)
+        (if (and (not (checking?)) (= 1 (count (distinct (map #(abi/unq (abi/non-ref (:ret (:ty (fnd %))))) fs)))))
+          (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false)
         (do ;; (cpp-decl2, the checker: conversion functions to one type declared in different classes, two bases', are
             ;; ranked by no rule -- their implicit object parameters differ, so constraints are not compared,
             ;; [over.match.best.general]/2.6 (CWG 2789) -- the operator's conversion ambiguous: GCC's "ambiguous overload for
@@ -13713,7 +13770,7 @@
                        (= (count fs) (count (distinct (map #(:cls (fnd %)) fs))))
                        (not (:header (abi/cls (class-id (:ty e))))))
               (fail :overload "ambiguous call (the operand's conversion functions of " (count fs) " base classes)"))
-            (fail :conversion "a class operand with " (count fs) " conversion functions"))))
+            (fail :conversion "a class operand with " (count fs) " conversion functions")))))
     e))
 
 (defn- class-operand? [e] (or (abi/class? (abi/unq (:ty e))) (abi/enum? (abi/unq (:ty e)))))
