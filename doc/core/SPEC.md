@@ -4558,7 +4558,9 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   them (`after-calls`), as rustc defers such a call; one found nowhere then is refused, `cannot find macro`, in a program (a library's
   file takes the last of the name, as before). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
   a call whose macro would be another with the whole crate expanded (`check-asked!`, rustc's finalize_macro_resolutions). Left, taken
-  where rustc refuses: two macro_rules! of one name both from macros' output (E0659). The judge: macros.rs (127 programs, the
+  where rustc refuses: two macro_rules! of one name both from macros' output (E0659, the review's t09); a macro of
+  std's name, `vec`, by the glob of a module that a macro made (E0659, r07); a #[macro_export] macro of a macro's output named by its
+  absolute path (rustc's lint macro_expanded_macro_exports_accessed_by_absolute_paths, denied by default, u03). The judge: macros.rs (127 programs, the
   macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
