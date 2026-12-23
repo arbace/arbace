@@ -86,6 +86,11 @@ int main(void) {
   EQ(N(c9), 1); EQ(c9[0].b, 2);
   static struct Q4 c14[] = { (const int)1, (const int)2, (const int)3, (const int)4 };
   EQ(N(c14), 1); EQ(c14[0].d, 4);
+  /* a member's designator ends an array whose braces are elided, short of its last element (core-diff-1223, doc/core/SPEC.md §50) */
+  struct D { int m0, a[4]; long b[3]; int c; } d1 = { .c = 1, .b[1] = fails + 2, .a = { 7 }, .m0 = 5 };
+  EQ(d1.m0, 5); EQ(d1.a[0], 7); EQ(d1.a[3], 0); EQ(d1.b[0], 0); EQ(d1.b[1], 2); EQ(d1.b[2], 0); EQ(d1.c, 1);
+  static struct D d2[] = { [1].b[0] = 3, 4, [1].a[2] = 5, 6, 8, [0].c = 9 };
+  EQ(N(d2), 2); EQ(d2[1].b[1], 4); EQ(d2[1].a[3], 6); EQ(d2[1].b[0], 8); EQ(d2[0].c, 9);
   printf("init-count: %d failing\n", fails);
   fflush(stdout);
   if (fails) abort();
