@@ -242,23 +242,18 @@
           (when (< r 0)
             (return (- eNODEV) nil))))
 
-      (let [a (.MapAnon k addr size prot flags)]
+      ;; the pages mapped writable while the file's bytes are read in (the kernel's own fill), then given prot (crt's Protect)
+      (let [a (.MapAnon k addr size 3 flags)]
         (when (> a (bit-not (conv uint64 4095))) ; ENOMEM (queue 311)
           (return (conv int64 a) nil))
 
-        (let [s (.Slab (.-M (.-AS k)) a)
-            ^{:line 250} ro (.-RO s)
-            ^{:line 251 :tag uint64} done 0]
-        ;; crt's pread64 writes into the slab even when the mapping is read-only
-          (set! (.-RO s) false)
+        (let [^uint64 done 0]
           (while (< done size)
             (let [(values r e) (.passthru k 17 fd (+ a done) (- size done) (+ off done) 0 0)]
               (when (!= e nil)
-                (set! (.-RO s) ro)
                 (return 0 e))
 
               (when (< r 0)
-                (set! (.-RO s) ro)
                 (.Unmap (.-AS k) a size)
                 (return r nil))
 
@@ -267,7 +262,9 @@
 
               (set! done + (conv uint64 r))))
 
-          (set! (.-RO s) ro)
+          (when [p (protPerm prot)] (!= p (bit-or PermR PermW))
+            (.Protect (.-AS k) a size p))
+
           (when shared
             (.share k a size off fd (== acc 2)))
 
@@ -563,7 +560,10 @@
           (panic r)))))
 
 
-  (return (.Syscall (.-Sys k) (conv int64 n) a1 a2 a3 a4 a5 a6) nil))
+  ;; crt's slabs changed by the call (crt's Gen): the TLB's answers emptied (emu-protect-1223)
+  (let [r (.Syscall (.-Sys k) (conv int64 n) a1 a2 a3 a4 a5 a6)]
+    (.Sync (.-AS k))
+    (return r nil)))
 
 
 
