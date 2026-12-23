@@ -2610,3 +2610,35 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Not run:** c2r's steps, the front beyond the five files, and whether normalizing costs more time since it no longer caches inside another normalization.
 - **Left, refused by name:** a const fn's call in a pattern, `const D: Self = Self::C` in a pattern, a discriminant through a type alias as a length, a trait method that returns `impl N`, a macro's `$t:path` under two imports. **Left, accepted though rustc refuses:** a qualified path before a struct pattern's fields (E0658), a constant pattern of a struct whose PartialEq is not derived.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 22:45 UTC: The Rust front takes std's macros again; the gate's steps plan again (rust-front-diff-1223)
+
+- **A red of main cured:** since rust-diff-1223 every std program with `println!`, `print!` or `vec!` was refused on our front's road: `$crate` in std's macros was taken for core.
+- **Silent before, cured:** `x.clone()` of an `x: &(A, B)` (also of `&()`, `&fn(..)` and a reference to a closure) resolved to the clone of the reference, so the reference was copied where the value belongs. Closures in macros' arguments have rustc's numbers.
+- **Kept:** `bin/rust-front std-rows`, in the essential step: 37 bodies of a std program against rustc's MIR, committed beside it, with 3 planted faults. `bin/rust-front mir-diff` compares MIR with rustc's body by body and runs nothing: a quick search, and it says so.
+- **Read by a non-author** at 5be5c03384, over ten programs of about 550 bodies: nothing wrong that the branch brings. Two silent faults that main has were found beside it (a macro's own binding gives its type to an argument of the same name; two function items in the arms of an `if` always call the first): cured on rust-front-diff-2-1223, not here.
+- **Run at 5be5c03384:** the compile check (60 sources, 0 failed); rust-front essential passed, 974 s at a load of 35, 131 s of them the new rows. Not run again after the merge.
+- **The gate:** rehearsal-1223's measured memory had left test/gate/steps.edn refused by the planner (repr-java at 17 GiB without :heavy; Python's two essential checks above the crops' 3 GiB). A `bin/gate` started between 21:42 and now would have stopped at planning. test/gate/audited-test and crops-test see it, and no landing ran them: a landing that changes the gate's tables does from now on. Both pass here.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 22:48 UTC: Real programs' LLVM IR through the direct emission (llvm-direct-real-1223)
+
+- **What:** §57's modules (clang 23.1.5: floats, three spins, zlib 1.2.11, Lua 5.4.4, at -O0 and -O2) taken by `arbace.kernel.llvm.emit` with no C in between. Before, six modules at -O2 were refused by four names; after it the branch's census has all 54 x86_64 modules emitted whole (1251 functions at -O0, 788 at -O2): `bin/core-kernel llvm-direct-census` keeps the count and every refusal by name.
+- **Cured, failing first:** saturating add and subtract of vectors lane by lane; ptrtoaddr; a getelementptr with a vector base or index; the inverse, hyperbolic and exp10 functions; a call of setjmp taken as ci's setjmp statement, directly, through a global that holds it, and by an invoke.
+- **Run on arm64:** example 2 of 2 and minigzip 12 of 12 equal, Lua 17 of 17 (`files` and `data-stdin` too, also on llvmi since ci-call-types), floats equal but for the recorded classes (3 poison conversions, 5 of the floating environment).
+- **Refused by name now, wrong before:** a data layout whose index width isn't 64 bits: LLVM wraps a getelementptr's offset at that width, ci counted at 64.
+- **Readings, by two non-authors on the Mac:** a300 read 8e8f67d4dd and found D1 (whose sign a made NaN has) and D2 (the index width); a80665d read the setjmp change at 55b1efde36 and its cure 959a1f9487 and found SJ1 (C's road too: ci-setjmp-plain-1223), SJ2 and SJ3; all cured. a80665d then read 06bfd2a6b2, bcdda32773 and fccb6fe472 and found D2a to D2c (a layout's spec repeated, and address spaces beside 0) and C1, C2 (the census stops at a function's first refusal, and its text said more); D2a to D2c are cured at dd114891f1, for C1 and C2 the text now names the limit. a80665d read dd114891f1 as well.
+- **Open, found by that last reading, cured next on its own branch:** AS1: clang's own x86-64 layout names the address spaces 270 and 271 with 32-bit pointers, and a pointer of such a space is still counted at 64 bits (by reading, not run; clang makes them only for `__ptr32` and `__ptr64` under -fms-extensions); D2d: a getelementptr of a 64-bit space is refused when its element type names another space; C3: a sentence on the data layout's refusal.
+- **Not run at this head:** the composed path whole and llvm-direct's whole list: owed to the proofs. At dd114891f1 a scoped llvm-direct run had 124 checks ok, 0 failed, and the compile check 54 sources, 0 failed (the Mac's report). At the merge with main: main's light checks only.
+- Built as recommended, not ruled by the user. SPEC §59.
+
+## 2026-12-23 22:57 UTC: Signals of machine programs taken as Linux takes them, and queued signals (mach-signals-1223)
+
+- **Two silent faults of main, found by a reader of c-silent-2-1223:** crt handed a signal to the machine program's dispatcher and took that call's return for the handler's. So the old mask came back before the handler had run: a held signal whose action is the default ended the program first, and an action with SA_RESETHAND raised again gave 140. And crt kept one bit a signal: a real-time signal sent three times ran once, without its value.
+- **Now:** the frame's mask stays until rt_sigreturn, what waits is delivered then by get_signal's rules; a queue for the process and one for each thread (go/arbace/crt/sigqueue.ae), with siginfo and RLIMIT_SIGPENDING, for ci's C programs too. rt_sigaction and rt_sigprocmask refuse a size that is not 8.
+- **Rows:** sigqueue, siglimit, sigreset, sigdefault on amd64, riscv64 and arm64, with controls; all four fail on main's sources. In C: test/c/run/sigqueue-rt.c, interpreted and compiled.
+- **Read by a non-author** at 59168661c5: three findings, one of them a private size that a C program could pass; the cures (22ae0263b5) read again by the same reader: can land; 80 random machine programs with signal 64 equal to the processor, 200 random C programs equal. The merges of main on the branch were not read again.
+- **Run:** the whole tables at 8ce5d409df: amd64 329, riscv64 206, arm64 236 judged, 0 failed; the compile check of flat and run. Not run again after main's last merge (65454ff40c). **Not run:** the arm64 processor's side, ci's whole run corpus (owed once, at the head with c-silent-2-1223).
+- **Open:** a C program that names a function of its own `mach$signal` (gcc accepts it) switches the machine mode on.
+- **Named limits:** the count for RLIMIT_SIGPENDING is this program's, not the user's; rt_sigqueueinfo to a child of a C program is ENOSYS; frames of one batch stand at the same stack pointer.
+- Built as recommended, not ruled by the user.
