@@ -156,7 +156,18 @@
                      (let [p (:prev (get insns b))]
                        (cond (@cache b) (reduce (fn [k [p b]] (let [k (after k p)] (swap! cache assoc b k) k)) (@cache b) chain)
                              (or (nil? p) (entered b)) (do (swap! cache assoc b {}) (recur b chain))
-                             :else (recur p (cons [p b] chain))))))]
+                             :else (recur p (cons [p b] chain))))))
+        ;; whether the register R holds at A a sum of two numbers, neither one known, that the instructions before in the block have made: a table's
+        ;; difference and where it counts from. No function's address is made so
+        summed? (fn [a r]
+                  (loop [b a]
+                    (let [p (:prev (get insns b))]
+                      (if (or (nil? p) (entered b) (get hooks (:insn (get insns p)))) false
+                          (let [ss (instance p {}) made (into {} (for [[h n e] ss :when (= h 'let)] [n e]))]
+                            (if (some #(contains? (sets %) r) ss)
+                              (let [[_ _ e] (last (filter #(= (list 'set r) (take 2 %)) ss)) e (get made e e)]
+                                (boolean (and (seq? e) (= 'add (first e)) (not-any? integer? (nnext e)))))
+                              (recur p)))))))]
   (memoize
    (fn known-as
      ([a] (known-as a {}))
@@ -173,7 +184,8 @@
                e (if (and (= 'ret (first e)) (integer? (second e))) (list 'goto (second e)) e)]
            (when (= 'refuse (first e)) (refuse :meaning insn " at " (hex a) ": " (second e)))
            (cond-> (assoc x :ss (vec (if e (butlast ss) ss)) :end e)
-             (and (= 'goto (first e)) (not (integer? (second e))) (get local (:in x))) (assoc :local (get local (:in x))))))))))))
+             (and (= 'goto (first e)) (not (integer? (second e))) (get local (:in x)))
+             (assoc :local (get local (:in x)) :end (if (and (symbol? (second e)) (summed? a (second e)) (not= *mutant* :switch-anywhere)) (list 'goto (second e) :switch) e)))))))))))
 
 (defn- float-cells
   "What the statements SS do with the cells of how floats round and of their exceptions (:float of the table T): [SET READ], the mode's cells set to
@@ -227,7 +239,7 @@
         ;; an entry found late cuts the bodies found before it: again, until no more is found
         settle (fn [starts] (loop [e (into (set (filter insns (:functions code))) roots)] (let [[e' b] (step e starts)] (if (= e e') [e' b] (recur e')))))
         [es bs] (settle roots)
-        through? (fn [a] (let [[w x] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)))))]
+        through? (fn [a] (let [[w x switch] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)) (not switch))))]
     (if (some through? (mapcat val bs))
       (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))]
         ;; a case that were an entry too would have a copy of all it reaches; the addresses taken grow with the bodies found
@@ -242,11 +254,11 @@
       {:entries es :bodies bs :indirect false})))
 
 (defn- callee
-  "Of an instruction's transfer: [:calls F] or [:tail F], F a function or :any, [:host H], or nil when it stays in the function."
-  [fs entry [w x]]
+  "Of an instruction's transfer: [:calls F] or [:tail F], F a function or :any, [:host H], or nil when it stays in the function, as a switch does."
+  [fs entry [w x switch]]
   (case w
     call [:calls (if (integer? x) x :any)]
-    goto (cond (not (integer? x)) [:tail :any] (elsewhere? fs entry x) [:tail x])
+    goto (cond switch nil (not (integer? x)) [:tail :any] (elsewhere? fs entry x) [:tail x])
     host [:host x]
     nil))
 
@@ -790,7 +802,7 @@
     (binding [*s* s]
       (let [one
             (fn [a]
-              (let [{:keys [end next] :as x} (insn a) {:keys [ss]} (flows a) f (follows a) [w x1 x2] end
+              (let [{:keys [end next] :as x} (insn a) {:keys [ss]} (flows a) f (follows a) [w x1 x2] end kind (callee fs entry end)
                     need (if (= *mutant* :no-before) #{} (overwritten (if (or (nil? end) (= 'host w)) ss (concat ss [end]))))
                     types (temp-types ss)]
                 (binding [*s* (assoc s :saved (select-keys saved need) :types types :tmp (places types))]
@@ -802,10 +814,10 @@
                     (when-not (stops? x)
                       (case w
                         nil (go next f)
-                        ;; through a register: to a place of this function that it may hold, or to a function
+                        ;; through a register: to a place of this function that it may hold, or to a function, but from a switch
                         goto (if (integer? x1)
                                (go x1 f)
-                               (concat (for [g (:local x)] (list 'when (list 'cmp "eq" "u64" (raw x1) (list 'i g)) (list 'do (vec (go g nil))))) (tail :any x1)))
+                               (concat (for [g (:local x)] (list 'when (list 'cmp "eq" "u64" (raw x1) (list 'i g)) (list 'do (vec (go g nil))))) (if kind (tail :any x1) [(trap "a jump to an address that is no function's, nor a case of its switch's")])))
                         br (cons (list 'when (if (= *mutant* :branch-swapped) (list 'lnot (raw x1)) (raw x1)) (list 'do (vec (go x2 nil)))) (go next f))
                         ret (concat [(list 'when (list 'cmp "ne" "u64" (raw x1) (list 'il ra)) (list 'do [(trap "the return address is not the call's")]))]
                                     (give mine) ['(ret)])
