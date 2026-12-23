@@ -26,10 +26,11 @@
     clz [T E] ctz [T E] popcnt [T E]
     cv [T E] wide [T E] join [E E] hi [E] lo [E] if [E E E]
     ld [T E] atomic-load [T O E] rmw [A T O E E] cas [T O E E E] reserve-load [T O E] reserve-store [T O E E]
-    ;; A6: IEEE 754's operations in the default rounding mode; which NaN comes out is not theirs to say (§44.4), the row's
+    ;; A6: IEEE 754's operations, in the default rounding mode but in (round MODE E); which NaN comes out is not theirs to say (§44.4), the row's
     fadd [F E E] fsub [F E E] fmul [F E E] fdiv [F E E] fsqrt [F E] fma [F E E E] feq [F E E] flt [F E E] fle [F E E]
     ftoi [T F E] itof [F T E] fcv [F F E] rint [F E]})
 (def float-words "The words of arbace.kernel.asm.float, whose exceptions (exc E) gives." '#{fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint})
+(def rounding-words "Those of them that round, in the mode of (round MODE E)." '#{fadd fsub fmul fdiv fsqrt fma itof fcv rint})
 (def statements
   '{reserve-clear [] st [T E E] atomic-store [T O E E] do [E] fence [O] trap [E M] br [E E] goto [E] call [E] ret [E] refuse [M]})
 (def ^:private effects "The expressions with an effect, or that may fault." '#{ld atomic-load rmw cas reserve-load reserve-store})
@@ -240,8 +241,12 @@
                       (cond (nil? p) 0 (= c :next) *next* :else c))
         ;; A6: the exceptions a float word raises, IEEE 754's: NV 16, DZ 8, OF 4, UF 2 (after rounding), NX 1
         (= h 'exc) (let [x (when (= 1 (count args)) (expr env (first args)))]
-                     (when-not (and (seq? x) (float-words (first x))) (refuse :word "exc takes one float word: " (k/pr-data e)))
+                     (when-not (and (seq? x) (or (= 'round (first x)) (float-words (first x)))) (refuse :word "exc takes one float word: " (k/pr-data e)))
                      (list 'exc x))
+        ;; A5: a word that rounds, in a mode: 0 to nearest, ties to even, which is the word itself, 1 towards zero, 2 down, 3 up, 4 to nearest, ties away
+        (= h 'round) (let [[m x :as as] (map #(expr env %) args)]
+                       (when-not (and (= 2 (count as)) (seq? x) (rounding-words (first x))) (refuse :word "round takes a mode and a float word that rounds: " (k/pr-data e)))
+                       (if (= 0 m) x (list 'round m x)))
         (contains? expressions h)
         (let [ks (expressions h)]
           (when-not (= (count ks) (count args)) (refuse :word h " takes " (count ks) ", not " (count args) ": " (k/pr-data e)))
@@ -304,6 +309,7 @@
     (not (seq? e)) (and (symbol? e) (wide-cell? e))
     (= 'tmp (first e)) (contains? @ts (second e))
     (= 'corner (first e)) (wide? ts (nth e 2))
+    (= 'round (first e)) (if (wide? ts (second e)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e)) (wide? ts (nth e 2)))
     ;; A6: a float word's operands and value are of 64 bits or fewer
     (or (= 'exc (first e)) (float-words (first e)))
     (let [es (if (= 'exc (first e)) [(second e)] (keep (fn [[k x]] (when (= k 'E) x)) (map vector (expressions (first e)) (rest e))))]
@@ -387,7 +393,7 @@
                            (and (vector? x) (= 4 (count x)) (contains? (:cells t) (first x)) (#{:zero :keep} (nth x 3)))
                            (and (vector? x) (= 5 (count x)) (contains? (:cells t) (first x)) (= :box (nth x 3)) (integer? (nth x 4)))))]
         (str "view " v ": " (k/pr-data x)))
-      (for [n (keys (:defs t)) :when (or (expressions n) (statements n) ('#{let set undef when while seq case bits bitmask width same cell exc} n))]
+      (for [n (keys (:defs t)) :when (or (expressions n) (statements n) ('#{let set undef when while seq case bits bitmask width same cell exc round} n))]
         (str "definition " n ": a word already"))
       (mapcat
        (fn [[insn rs]]
@@ -454,8 +460,10 @@
 (defn- extreme "An atomic max or min of one thread: the greater or the lesser of A and B as the type T means them." [w t a b]
   (let [c (.compareTo (exact t a) (exact t b))] (norm t (if (= w 'max) (if (neg? c) b a) (if (neg? c) a b)))))
 (defn- ev-float "A float word's [NUMBER FLAGS] on numbers." [ev st e]
-  (let [ks (expressions (first e)) as (map vector ks (rest e))]
-    (fl/op (first e) (vec (keep (fn [[k x]] (when (#{'T 'F} k) x)) as)) (vec (keep (fn [[k x]] (when (= k 'E) (ev st x))) as)))))
+  (if (= 'round (first e))
+   (let [m (ev st (second e))] (binding [fl/*mode* m] (ev-float ev st (nth e 2))))
+   (let [ks (expressions (first e)) as (map vector ks (rest e))]
+    (fl/op (first e) (vec (keep (fn [[k x]] (when (#{'T 'F} k) x)) as)) (vec (keep (fn [[k x]] (when (= k 'E) (ev st x))) as))))))
 
 (defn run
   "The state after the statements SS, from the state S: {CELL NUMBER, :mem {ADDRESS NUMBER}}; a u128 cell's number not negative. Memory
@@ -492,7 +500,7 @@
                        atomic-load (fetch st a (ev st c))
                        ;; A6
                        exc (second (ev-float ev st a))
-                       (fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint) (first (ev-float ev st e))
+                       (fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint round) (first (ev-float ev st e))
                        (if (= 128 (first (types a)))
                          (wide-fold h a (ev st b) (when c (ev st c)))
                          (or (fold h a (map #(ev st %) (drop 2 e))) (refuse :run "no " h)))))))

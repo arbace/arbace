@@ -419,14 +419,19 @@
       fdiv [:div f [a b]]
       fsqrt [:sqrt f [a]]
       fcv [:narrow f [b]]
+      rint [:rint f [a]]
       ;; the format, the integer's type, and it: its magnitude and its sign
       itof (let [v (list 'cv a b) s? (second (m/types a)) below (list 'lt 'i64 v 0)] [:int f (if s? [(list 'if below (list 'neg 'u64 v) v) (list 'if below sign 0)] [v 0])])
       nil)))
 (defn- soft "The call of it for the mode K, or with 8 added for its exceptions, a mask as (exc E)'s." [k e]
   (let [[kind f args] (exactly e)]
     (list 'call (list 'fnref (get (:fn *g*) [kind f])) (mapv #(list 'ai (as 'u64 %)) (conj args k)))))
-(defn- soft-words "The words of E that are such functions, [KIND FORMAT]: the exceptions' of one that rounds." [e]
-  (for [x (tree e) :when (and (seq? x) (= 'exc (first x))) :let [[kind f :as s] (exactly (second x))] :when (and s (not (exact? (second x))))] [kind f]))
+(defn- in-mode "The word E, or that of (round MODE E), with its mode: [MODE WORD]." [e] (if (= 'round (first e)) (rest e) [0 e]))
+(defn- soft-words "The words of E that are such functions, [KIND FORMAT]: the exceptions of one that rounds but to a whole number, and one in a mode." [e]
+  (for [x (tree e) :when (and (seq? x) (#{'exc 'round} (first x)))
+        :let [[_ w] (in-mode (if (= 'exc (first x)) (second x) x)) [kind f] (exactly w)]
+        :when (and kind (not (exact? w)) (not (and (= 'exc (first x)) (= :rint kind))))]
+    [kind f]))
 
 (defn- float-node
   "The words of §45.1. An exception of a conversion to an integer, of rounding to one and of a comparison is made here."
@@ -445,7 +450,12 @@
     rint (let [[u sign big] (if (= a 'f32) '[u32 0x80000000 0x4b000000] '[u64 -0x8000000000000000 0x4330000000000000])
                s (list 'and u b sign) m (list 'or u big s)]
            (node (list 'if (list 'flt a (list 'xor u b s) big) (list 'or u (list 'fsub a (list 'fadd a b m) m) s) b)))
-    exc (let [[w a b c] a]
+    ;; to nearest the processor's operation, in another mode the program's own function
+    round (cond (exact? b) (node b)
+                (integer? a) (node (list 'soft a b))
+                :else (node (list 'if (no a) b (list 'soft a b))))
+    soft [(soft a b) (if (= 'f32 (second b)) 'u32 'u64)]
+    exc (let [[m [w a b c :as x]] (in-mode a)]
           (case w
             ftoi (node (list 'if (in-range a b c) (list 'eq 'u64 (list 'feq b (list 'rint b c) c) 0) 16))
             ;; a NaN has the exception when it is a signalling one
@@ -454,9 +464,9 @@
             ;; quiet or not, by what the operands are; a format's conversion to the wider one is exact
             feq (node (list 'if (any (signalling? a b) (signalling? a c)) 16 0))
             (flt fle) (node (list 'if (any (nan? a b) (nan? a c)) 16 0))
-            (if (exact? (second e))
+            (if (exact? x)
               (node (list 'if (signalling? b c) 16 0))
-              [(soft 8 (second e)) 'u64])))
+              [(soft (if (= 0 m) 8 (list 'or 'u64 m 8)) x) 'u64])))
     (refuse :word "no node for " (k/pr-data e))))
 
 (defn- guarded "The node N of a type, a trap before it when K holds." [k [n t :as node]]
@@ -484,7 +494,7 @@
              (if (wide-type? t) [(list 'wif (raw a) (wide b yn) (wide c zn)) t] [(list 'if (raw a) y z) t]))
         ld [(list (if (wide-type? a) 'wld 'ld) t (raw b)) a]
         (clz ctz popcnt) (bits-node w a b)
-        (fadd fsub fmul fdiv fsqrt fma feq flt fle fcv itof ftoi rint exc) (float-node e)
+        (fadd fsub fmul fdiv fsqrt fma feq flt fle fcv itof ftoi rint exc round soft) (float-node e)
         (atomic-load rmw cas reserve-load reserve-store)
         (let [ty (if (= w 'rmw) b a) t (flat-type ty)]
           ;; ci's atomic operations are of 8 bytes at most
@@ -681,7 +691,7 @@
 ;; the modes: 0 to nearest, ties to even, 1 towards zero, 2 down, 3 up, 4 to nearest, ties away from zero
 (def ^:private mode '(and u64 k 7))
 (defn- by-mode "By the mode of K: EVEN, ZERO, DOWN, UP or AWAY." [even zero down up away]
-  (list 'if (list 'eq 'u64 mode 0) even (list 'if (list 'eq 'u64 mode 1) zero (list 'if (list 'eq 'u64 mode 2) down (list 'if (list 'eq 'u64 mode 3) up away)))))
+  (list 'if (list 'eq 'u64 mode 0) even (list 'if (list 'eq 'u64 mode 1) zero (list 'if (list 'eq 'u64 mode (if (= *mutant* :down-up) 3 2)) down (list 'if (list 'eq 'u64 mode (if (= *mutant* :down-up) 2 3)) up away)))))
 (defn- rounding-steps
   "The number Z * 2 to the E with the sign S, Z not 0 and its last bit 1 when something smaller is left out, in the format F by the mode of K: the bits R, and
   the exceptions FL: 4 and 1 for one too great, 2 and 1 for one inexact and, rounded to P bits, still below the least normal number."
@@ -714,7 +724,7 @@
   (let [{:keys [p sign half whole]} (formats f) p (long p) {:keys [unpack special? zero?]} (parts f)
         invalid (fn [f r & xs] (list 'if (apply any (list 'and 'u64 (nan? f r) (no (apply any (map #(nan? f %) xs)))) (map #(signalling? f %) xs)) 16 0))
         given (fn [cond' r fl] [['fl (list 'if cond' fl 'fl)] ['r (list 'if cond' r 'r)]])
-        zero-sum (list 'if (list 'eq 'u64 mode 2) sign 0)
+        zero-sum (if (= *mutant* :zero-up) 0 (list 'if (list 'eq 'u64 mode 2) sign 0))
         either (fn [t] (any (t 'a) (t 'b)))
         [params steps]
         (case kind
