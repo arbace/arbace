@@ -6181,17 +6181,32 @@
         [bits] (int-info t)
         fpe '(unsafe (raise 8) (abort))
         mn (fn [t] (list 'as (list :lit (.shiftLeft (biginteger 1) (int (dec (long (first (int-info t)))))) (symbol (str "u" (subs (str t) 1)))) t))]
-    (case op
-      ("sdiv" "srem")
+    (cond
+      ;; __int128's (op-corners-1223): libgcc's __divti3 and __modti3, crt's Div and Rem, trap for a zero divisor alone, the least
+      ;; value by -1 itself, its remainder 0. C2R_FAULT i128-trap: SIGFPE there, as a narrower type's
+      (and (= t 'i128) (#{"sdiv" "srem"} op) (not (fault? "i128-trap")))
       (list 'pub 'fn (symbol h) ['a t 'b t] '-> t
-            (list 'if (list '|| '(== b 0) (list '&& (list '== 'a (mn t)) '(== b -1))) fpe)
-            (list (if (= op "sdiv") '/ '%) 'a 'b))
-      ("udiv" "urem")
-      (list 'pub 'fn (symbol h) ['a t 'b t] '-> t (list 'if '(== b 0) fpe) (list (if (= op "udiv") '/ '%) 'a 'b))
-      "f2i"
-      (let [lim (Math/pow 2.0 (double (dec (long bits))))]
+            (list 'if '(== b 0) fpe)
+            (if (= op "sdiv") '(if (== b -1) (.wrapping_neg a) (else (/ a b))) '(if (== b -1) 0 (else (% a b)))))
+      ;; a double to a 128-bit integer as crt's WFromFloat64: saturated, as Rust's `as`, but a NaN its sign's infinity.
+      ;; C2R_FAULT f2i-i128: cvttsd2si's rule at 2^127, which loses unsigned __int128's upper half
+      (and (= op "f2i") (= 128 (long bits)) (not (fault? "f2i-i128")))
+      (let [big (if (= t 'i128) (list 'as (list :lit (.subtract (.shiftLeft (biginteger 1) 127) BigInteger/ONE) 'u128) t) '(! (:lit 0 u128)))]
         (list 'pub 'fn (symbol h) ['x 'f64] '-> t
-              (list 'if (list '|| '(!= x x) (list '>= 'x lim) (list '< 'x (- lim))) (mn t) (list 'else (list 'as 'x t))))))))
+              (list 'if '(!= x x) (list 'return (list 'if '(!= (>> (.to_bits x) 63) 0) (if (= t 'i128) (mn t) '(:lit 0 u128)) (list 'else big))))
+              (list 'as 'x t)))
+      :else
+      (case op
+        ("sdiv" "srem")
+        (list 'pub 'fn (symbol h) ['a t 'b t] '-> t
+              (list 'if (list '|| '(== b 0) (list '&& (list '== 'a (mn t)) '(== b -1))) fpe)
+              (list (if (= op "sdiv") '/ '%) 'a 'b))
+        ("udiv" "urem")
+        (list 'pub 'fn (symbol h) ['a t 'b t] '-> t (list 'if '(== b 0) fpe) (list (if (= op "udiv") '/ '%) 'a 'b))
+        "f2i"
+        (let [lim (Math/pow 2.0 (double (dec (long bits))))]
+          (list 'pub 'fn (symbol h) ['x 'f64] '-> t
+                (list 'if (list '|| '(!= x x) (list '>= 'x lim) (list '< 'x (- lim))) (mn t) (list 'else (list 'as 'x t)))))))))
 
 (defn- trap
   "Where C ends the program (a trap, a division by zero in the kernel's profile): a panic, the crate's handler's; in an object

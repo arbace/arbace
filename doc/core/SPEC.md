@@ -1086,6 +1086,16 @@ types) are crt's. The flat dialect carries no licence to assume (no `nsw`, `nuw`
 the checked mode CRS9 (b) describes has nothing to check yet. It comes with the first dialect that carries one (LLVM IR's, CR5):
 the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it (Q3).
 
+*The corners the executors were read against (op-corners-1223).* A shift of 64 bits or fewer masks its count (31 up to 32 bits,
+63 above); a wide one's count past the width, a negative one too, gives 0 or the sign's fill. A wide division traps for a zero
+divisor alone: the least value by -1 is itself, its remainder 0 (crt's `Div`; libgcc's `__divti3`), where 64 bits and fewer
+raise SIGFPE. A floating value to `sN` or `uN` of at most 64 bits converts at N's container, as gcc's machine mode
+(doc/c/SPEC.md §13.1); long double and `_Float128` by the same table on every machine (exe's `sf_fix` where it has no x87).
+The passes fold a floating operation at nearest and drop its inexact, overflow and underflow flags, as gcc does without
+`-frounding-math`; one that makes a NaN or divides by 0 stays. An access that faults: the evaluator writes nothing of a wide
+store or a copy, an executable the part before the fault (gcc's too, each at its own chunk). An executable's faulting address
+past 2^47 on x86-64 is no address: SI_KERNEL, si_addr 0, the machine's; the evaluator gives the address.
+
 *Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
 checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.
 
@@ -3645,7 +3655,8 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   `raise` on a zero divisor and on MIN / -1, as ci's `SDiv` (Rust's `/` panics on both, `wrapping_div` panics on zero);
   **K2-Q9, taken.**
 - **Float to integer**: `c2r_rt::f2i32` and kin, cvttsd2si's rule as crt's (NaN and out of range give the minimum), where Rust's
-  `as` saturates; integer to float and float to float are `as` (round to nearest, as C). rustc never contracts `x*y + z` into a
+  `as` saturates (to a 128-bit integer saturated, a NaN its sign's end, crt's `WFromFloat64`; `__int128`'s least value by -1 is
+  itself: op-corners-1223); integer to float and float to float are `as` (round to nearest, as C). rustc never contracts `x*y + z` into a
   fused multiply-add, so the explicit conversion CR4b needs (§14.3) is not needed.
 - **Pointers and provenance.** A C pointer is a raw pointer of its pointee's Rust type, `*mut T` (`*const T` for a pointer to
   const). Arithmetic is `wrapping_add`, `wrapping_sub` or `wrapping_offset`, never `add` or `offset` (Rust's in-bounds

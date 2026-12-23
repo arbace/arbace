@@ -3710,7 +3710,10 @@ bodies are no units of the core: they are Go over `math/big`. The rounding direc
 the machine's own types, so `fesetround` and `fetestexcept` see one environment. Against gcc's own operations (libgcc's),
 300000 random operands in each of the four rounding directions: no difference in value or flags. The same file
 divides and multiplies wide integers for arm64 (20000 random pairs a width, against gcc: no difference), and converts between the x87's format and
-integers of more than 128 bits.
+integers of more than 128 bits. Both formats convert to a type of 64 bits or fewer by gcc's table for x86-64 (doc/c/SPEC.md
+§13.1; `sf_fix`: the table's width, then the type's low bits), and the x87's to 128 bits by libgcc's own arithmetic (`sf_fix128`), on both
+machines but x86-64's own `fistp`: `test/core/exe/fix.c`, gcc's answers. Until op-corners-1223 the conversion saturated at the type's own width
+(`(signed char)300.7L` was 127 on arm64 and 44 on x86-64), and x86-64 refused `(__int128)` of a long double.
 
 Decimal floating point stays refused by name.
 

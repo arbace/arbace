@@ -840,12 +840,23 @@
     (seq (mapcat (fn [i u] (c-unit u (+ (long soft-base) (* 0x1000 (long i))))) (range) us))))
 
 (defn- soft-type? [t] (contains? (:soft *target*) (when t (n/nm t))))
+(defn- x87-to-128? "Whether a conversion is of the x87's format to an integer of 128 bits, libgcc's own arithmetic." [ty from]
+  (and (= "q80" (some-> from n/nm)) (contains? #{"s128" "u128"} (some-> ty n/nm))))
+(defn- fix-width
+  "The width of the conversion that gives the integer type ty of the format from (ci's fixWidth, x87's column, and WFix's of
+  binary128), 0 x87's unsigned 64-bit sequence."
+  ^long [ty from]
+  (if (= "q80" from)
+    (let [[_ s w] (re-matches #"([su])([0-9]+)" ty) w (when w (Long/parseLong w)) ; a _BitInt(N) as its container
+          ty (if w (str (if (= "s" s) "i" "u") (cond (<= w 8) 8 (<= w 16) 16 (<= w 32) 32 :else 64)) ty)]
+      (case ty ("i8" "u8" "i16") 16 ("u16" "i32") 32 ("u64" "p") 0 ("u32" "i64") 64))
+    (case ty ("i8" "i16" "i32" "u8" "u16" "u32") 32 64)))
 (defn- wide-x87?
-  "Whether a conversion of the types ty and from is of the x87's format and a software one or an integer of more than 128 bits,
-  softfp's too."
+  "Whether a conversion of the types ty and from is of the x87's format and a software one or an integer of more than 128 bits
+  (to an integer, 128 too), softfp's too."
   [ty from]
   (let [z (fn [t] (or (soft-type? t) (when (re-matches #"[siu][0-9]+" (str (when t (n/nm t)))) (> (long (:limbs (n/wtype t))) 2))))]
-    (boolean (or (and (= "q80" (some-> ty n/nm)) (z from)) (and (= "q80" (some-> from n/nm)) (z ty))))))
+    (boolean (or (x87-to-128? ty from) (and (= "q80" (some-> ty n/nm)) (z from)) (and (= "q80" (some-> from n/nm)) (z ty))))))
 (defn- soft-program?
   "Whether an operation of the forms is over a format the ISA has no instruction for."
   [forms]
@@ -972,7 +983,8 @@
                  (soft-call! "sf_cmp" [:env [:w a] [:w b] [:c (.indexOf ^java.util.List ["eq" "ne" "lt" "le" "gt" "ge"] (n/nm (:op as)))] [:c (f ty)]] [:i res]) true)
         "wtest" (when (f ty) (n/spill-all!) (soft-call! "sf_true" [:env [:w a] [:c (f ty)]] [:i res]) true)
         "w2w" (let [[s w] (int-of ty) [s1] (int-of from)]
-                (cond (and (f from) (f ty)) (do (call "sf_conv" [:w res] [:w a] [:c (f from)] [:c (f ty)]) (count!))
+                (cond (x87-to-128? ty from) (do (call "sf_fix128" [:w res] [:w a] [:c s]) (count!))
+                      (and (f from) (f ty)) (do (call "sf_conv" [:w res] [:w a] [:c (f from)] [:c (f ty)]) (count!))
                       (and s1 (f ty)) (do (call "sf_ofint" [:w res] [:w a] [:c (:limbs (n/wtype from))] [:c s1] [:c (f ty)]) (count!))
                       (and (f from) s) (do (call "sf_toint" [:w res] [:w a] [:c (f from)] [:c (:limbs (n/wtype ty))] [:c w] [:c s]) (count!))))
         "i2w" (when (f ty) (call "sf_ofint" [:w res] [:i a] [:c 1] [:c (if (#{"u64" "p"} from) 0 1)] [:c (f ty)]) (count!))
@@ -986,8 +998,12 @@
                   (when (not= 2 t) (call "sf_conv" [:f res] [:f res] [:c t] [:c 2]))
                   true))
         "w2i" (when (f from)
-                (let [[s w] (or (int-of ty) [0 64])]
-                  (call "sf_toint" [:i res] [:w a] [:c (f from)] [:c 1] [:c w] [:c s])))
+                ;; the conversion's width by gcc's table for the type (ci's fixWidth and WFix), its low bits the type's value (the
+                ;; type's own width, where 300.7 to a char is 127: op-corners-1223)
+                (if (= "b" ty)
+                  (do (n/spill-all!) (soft-call! "sf_true" [:env [:w a] [:c (f from)]] [:i res]) true)
+                  (let [[s w] (or (int-of ty) [0 64])]
+                    (call "sf_fix" [:i res] [:w a] [:c (f from)] [:c (fix-width ty from)] [:c w] [:c s]))))
         nil))))
 
 (defmacro ^:private or-refusal
