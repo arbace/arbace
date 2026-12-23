@@ -1002,6 +1002,88 @@
                       [s al false])))))
        nil))))
 
+;; fault-classes-1223: eval-int*'s values are exact integers, so where an operation drops bits its type is asked: a cast, reduced to
+;; its target, and `<<` (`(0xF1u8 << 4) as usize` is 16, `300u32 as u8` 44); +, - and * out of range are the program's error
+(def ^:dynamic *int-ty*
+  "The integer type's name the expression evaluated has by its place (a constant's declared type, an array length's usize, a typed
+  sibling's), or nil: by its own text alone."
+  nil)
+(def ^:dynamic *int-place* "Whether an expression with no type of its own is an i32 (a cast's operand: nothing else types its literals)." false)
+
+(declare type-of sty->ty)
+
+(defn- ty-int-name "The integer type name of a lowered type, or nil." [t]
+  (when (and (vector? t) (#{:int :uint} (first t)) (string? (second t))) (str (if (= :int (first t)) "i" "u") (str/replace (second t) #"^[iu]" ""))))
+
+(defn- prim-int-name "The integer type's name the type node T writes, an alias's too, or nil." [t]
+  (or (when (and (= :path (:kind t)) (= 1 (count (:segs (:path t)))))
+        (re-matches #"[iu](?:8|16|32|64|128|size)" (str (:ident (first (:segs (:path t)))))))
+      (when (map? t) (try (ty-int-name (lower-ty t)) (catch Throwable _ nil)))))
+
+(defn- def-int-name "The integer type's name of the constant defined as D, or nil." [d]
+  (or (prim-int-name (:ty (:node d))) (try (ty-int-name (type-of (:id d))) (catch Throwable _ nil))))
+
+(defn- int-wrap "The integer V as the integer type named T holds it." [t v]
+  (let [n (if (str/ends-with? t "size") 64 (parse-long (subs t 1))) m (bigint (.shiftLeft java.math.BigInteger/ONE (int n))) x (mod (bigint v) m)]
+    (if (and (str/starts-with? t "i") (>= (* 2 x) m)) (- x m) x)))
+
+(defn- float-lit
+  "The value of the float literal X (`300f32`, `2.5`, `-1f64`), rounded to its type and kept in a double; nil for any other expression
+  and for an f16 or f128."
+  [x]
+  (cond (and (= :unary (:kind x)) (= "-" (:op x))) (some-> (float-lit (:expr x)) double -)
+        (= :lit (:kind x))
+        (let [l (:lit x) s (str (or (:symbol l) (:text l) l)) sfx (or (when-not (str/starts-with? s "0x") (re-find #"f16$|f32$|f64$|f128$" s)) (str (:suffix l)))
+              t (str/replace (str/replace s #"f(16|32|64|128)$" "") "_" "")]
+          (when (and (re-matches #"[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" t) (or (= "f32" sfx) (= "f64" sfx) (and (= "" sfx) (re-find #"[.eE]" t))))
+            (if (= "f32" sfx) (double (Float/parseFloat t)) (Double/parseDouble t))))
+        :else nil))
+
+(defn- float->int "The double V converted to the integer type named T as Rust's `as` does: toward zero, saturating, a NaN 0." [t v]
+  (let [v (double v) n (if (str/ends-with? t "size") 64 (parse-long (subs t 1))) s (str/starts-with? t "i")
+        p (fn [k] (bigint (.shiftLeft java.math.BigInteger/ONE (int k)))) hi (- (p (if s (dec (long n)) n)) 1) lo (if s (- (p (dec (long n)))) 0N)]
+    (cond (Double/isNaN v) 0N (= v Double/POSITIVE_INFINITY) hi (= v Double/NEGATIVE_INFINITY) lo
+          :else (max lo (min hi (bigint (.toBigInteger (java.math.BigDecimal. v))))))))
+
+(declare inherent-const-defs)
+
+(defn- int-ty-of
+  "The integer type's name of the expression X of eval-int*'s by its own text and the constants it names; :lit when it is made of
+  unsuffixed literals alone (its place types it); nil when it is not known."
+  [x]
+  (let [both (fn [a b] (cond (string? a) a (string? b) b (and (= :lit a) (= :lit b)) :lit :else nil))]
+    (case (:kind x)
+      ;; (the suffix is the lowering's :suffix; a literal's text may hold it too)
+      :lit (or (some-> (:suffix (:lit x)) str not-empty)
+               (second (re-find #"([iu](?:8|16|32|64|128|size))$" (str (or (:symbol (:lit x)) (:text (:lit x)) (:lit x)))))
+               :lit)
+      (:paren :group :unary) (int-ty-of (:expr x))
+      :block (some-> (:expr (:block x)) int-ty-of)
+      :if (both (some-> (:then x) int-ty-of) (some-> (:else x) int-ty-of))
+      :cast (prim-int-name (:ty x))
+      :binary (if (#{"<<" ">>"} (:op x)) (int-ty-of (:lhs x)) (both (int-ty-of (:lhs x)) (int-ty-of (:rhs x))))
+      :call "usize"
+      :method (case (str (:ident (:seg x))) ("ilog" "ilog2" "ilog10") "u32" "len" "usize" nil)
+      :path (let [segs (:segs (:path x))]
+              (or (when (and (= 2 (count segs)) (#{"MAX" "MIN"} (str (:ident (second segs)))))
+                    (re-matches #"[iu](?:8|16|32|64|128|size)" (str (:ident (first segs)))))
+                  (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
+                    (when (re-matches #"Const( \{.*\})?" (str (nth r 2 nil)))
+                      (case (first r)
+                        :local (def-int-name (def-of (second r)))
+                        :ext (try (ty-int-name (sty->ty (:ty (get (:consts *si*) (second r))))) (catch Throwable _ nil))
+                        nil)))
+                  (when (= 2 (count segs))
+                    (let [ts (distinct (map def-int-name (inherent-const-defs segs)))] (when (= 1 (count ts)) (first ts))))))
+      nil)))
+
+(defn- shl-int
+  "V, an exact `<<` of the binary X, as X's type holds it: the type its place gives, its own, or i32 for literals nothing else types; a
+  value past 31 bits whose type is not known is none (nil)."
+  [x v]
+  (let [o (int-ty-of x) t (cond (string? o) o *int-ty* *int-ty* (and (= :lit o) *int-place*) "i32" :else nil)]
+    (cond t (int-wrap t v) (< -2147483649 v 2147483648) v :else nil)))
+
 (defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
@@ -1010,7 +1092,8 @@
     :lit (let [t (str (or (:symbol (:lit x)) (:text (:lit x)) (:lit x)))
                t (str/replace (str/replace t "_" "") #"(u|i)(8|16|32|64|128|size)$" "")]
            ;; (RF20: a hexadecimal, octal or binary literal too: `0x80`, `0b1110_0000`)
-           (cond (re-matches #"[0-9]+" t) (bigint t)
+           (cond (str/starts-with? (str (:suffix (:lit x))) "f") nil ; a float: `300f32`
+                 (re-matches #"[0-9]+" t) (bigint t)
                  (re-matches #"0x[0-9a-fA-F]+" t) (bigint (java.math.BigInteger. (subs t 2) 16))
                  (re-matches #"0o[0-7]+" t) (bigint (java.math.BigInteger. (subs t 2) 8))
                  (re-matches #"0b[01]+" t) (bigint (java.math.BigInteger. (subs t 2) 2))
@@ -1040,12 +1123,16 @@
                                 ;; type's const-layout
                                 :else (some-> (try (lower-ty t) (catch Throwable _ nil)) const-layout first))
                           bigint)))))
-    :binary (let [a (eval-int* (:lhs x)) b (eval-int* (:rhs x))]
+    ;; (a shift's count has a type of its own, the other operations' operands one)
+    :binary (let [o (int-ty-of x) t (if (string? o) o *int-ty*)
+                  a (binding [*int-ty* t] (eval-int* (:lhs x)))
+                  b (if (#{"<<" ">>"} (:op x)) (binding [*int-ty* nil *int-place* true] (eval-int* (:rhs x))) (binding [*int-ty* t] (eval-int* (:rhs x))))]
               (when (and a b)
                 ;; (queue 600c: a difference may be negative inside the expression, eval-int-expr refusing a negative value)
                 (case (:op x) "+" (+ a b) "-" (- a b) "*" (* a b)
                       "/" (when (pos? b) (quot a b)) "%" (when (pos? b) (rem a b))
-                      "<<" (when (and *int-bitops* (<= 0 b 127)) (bigint (.shiftLeft (biginteger a) (int b))))
+                      "<<" (when (and *int-bitops* (<= 0 b 127))
+                             (binding [*int-ty* t] (shl-int x (bigint (.shiftLeft (biginteger a) (int b))))))
                       ">>" (when (and *int-bitops* (<= 0 b 127)) (bigint (.shiftRight (biginteger a) (int b))))
                       "&" (when *int-bitops* (bigint (.and (biginteger a) (biginteger b))))
                       "|" (when *int-bitops* (bigint (.or (biginteger a) (biginteger b))))
@@ -1064,21 +1151,23 @@
     ;; `N_POWERS_OF_FIVE: usize = (LARGEST_POWER_OF_FIVE - SMALLEST_POWER_OF_FIVE + 1) as usize`, POWER_OF_FIVE_128's length)
     :unary (when (= "-" (:op x)) (some-> (eval-int* (:expr x)) -))
     ;; C4 (2026-11-22): num_buffer's `$signed::MAX.ilog10() as usize + 2` (the helper's Buf `[MaybeUninit<u8>; 20]` for isize):
-    ;; a cast to an integer type of a non-negative value, `.ilog10()` of a positive one, and an integer type's MAX and MIN
-    :cast (let [v (eval-int* (:expr x)) t (:ty x)]
-            (when (and v (not (neg? v)) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
-                       (re-matches #"[iu](8|16|32|64|128|size)" (str (:ident (first (:segs (:path t)))))))
-              v))
+    ;; a cast to an integer type, `.ilog10()` of a positive one, and an integer type's MAX and MIN
+    ;; (a cast's operand is typed alone, its unsuffixed literals i32; a literal's own value the cast's)
+    :cast (let [t (prim-int-name (:ty x)) f (float-lit (:expr x))
+                v (when-not f (binding [*int-ty* nil *int-place* true] (eval-int* (:expr x))))]
+            (cond (and f t) (float->int t f) (and v t) (int-wrap t v)))
     :method (let [m (str (:ident (:seg x)))]
               (cond
                 (and (= "ilog10" m) (empty? (:args x)))
-                (when-let [v (eval-int* (:receiver x))]
+                (when-let [v (binding [*int-ty* nil *int-place* true] (eval-int* (:receiver x)))]
                   (when (pos? v) (bigint (dec (count (str (biginteger v)))))))
                 ;; queue 600c (C6, core): fmt::num's `const MAX_DIG_N: usize = $Unsigned::MAX.ilog(BASE) as usize + 1` with
                 ;; `const BASE: $Unsigned = DIG_TAB.len() as $Unsigned` and `const DIG_TAB: &[u8] = b"0123456789abcdef"`: ilog
                 ;; and ilog2 of a positive value, the length of a byte string constant
                 (and (#{"ilog" "ilog2"} m) (= (if (= "ilog" m) 1 0) (count (:args x))))
-                (let [v (eval-int* (:receiver x)) b (if (= "ilog" m) (eval-int* (first (:args x))) 2N)]
+                (let [rt (int-ty-of (:receiver x)) rt (when (string? rt) rt)
+                      v (binding [*int-ty* rt *int-place* true] (eval-int* (:receiver x)))
+                      b (if (= "ilog" m) (binding [*int-ty* rt *int-place* true] (eval-int* (first (:args x)))) 2N)]
                   (when (and v b (pos? v) (>= b 2))
                     (loop [k 0N p (bigint b)] (if (> p v) k (recur (inc k) (* p b))))))
                 (and (= "len" m) (empty? (:args x)))
@@ -1104,7 +1193,7 @@
                                 :when (str/starts-with? (str (:kind d)) "AssocConst")
                                 :let [pd (some-> (:parent d) def-of)]
                                 :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (nil? (:of-trait (:node pd))))]
-                            (binding [*const-depth* (inc (long *const-depth*))] (some-> (:expr (:node d)) eval-int*)))]
+                            (binding [*const-depth* (inc (long *const-depth*)) *int-ty* (def-int-name d) *int-place* false] (some-> (:expr (:node d)) eval-int*)))]
                 (or (when (and (seq cands) (every? some? cands) (apply = cands)) (first cands))
                     ;; queue 600c: another module file's (the interface's native constant at `{impl#N}::NAME`, core_check's
                     ;; native-iface: char/methods.rs' MAX_LEN_UTF8 in str/pattern.rs' `[0; char::MAX_LEN_UTF8]`)
@@ -1135,13 +1224,13 @@
                     (when (= 1 (count cands))
                       (let [d (first cands)]
                         (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of (:id d)) *self-ty* (self-of (:id d))
-                                  *module* (module-of (:id d)) *body* nil]
+                                  *module* (module-of (:id d)) *body* nil *int-ty* (def-int-name d) *int-place* false]
                           (some-> (:expr (:node d)) eval-int*)))))))))
           (when (< (long *const-depth*) 16)
             (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
               (cond (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
-                    (binding [*const-depth* (inc (long *const-depth*))]
-                      (some-> (:expr (:node (def-of (second r)))) eval-int*))
+                    (let [d (def-of (second r))]
+                      (binding [*const-depth* (inc (long *const-depth*)) *int-ty* (def-int-name d) *int-place* false] (some-> (:expr (:node d)) eval-int*)))
                     ;; queue 542 (round 10): a constant of another module file of a dependency's pass (libc's
                     ;; `crate::__SIZEOF_PTHREAD_MUTEX_T`, b64/mod.rs's `40`, in linux/mod.rs's `pthread_mutex_t`): the integer
                     ;; value the pass's earlier round wrote in the interface's facts
@@ -1149,15 +1238,39 @@
                     (let [v (:value (get (:consts *si*) (second r)))] (when (integer? v) (bigint v)))))))
     nil))
 
+(defn- inherent-const-defs
+  "The associated constants of the inherent impls that the path TYPE::NAME of the segments SEGS may name, as eval-int*'s :path finds
+  them: every one of the name for Self or a primitive, those of the struct, enum or union TYPE else."
+  [segs]
+  (let [nm (str (:ident (second segs))) t1 (str (:ident (first segs)))
+        ds (for [d @*defs* :when (and (= [:value nm] (:data d)) (str/starts-with? (str (:kind d)) "AssocConst"))
+                 :let [pd (some-> (:parent d) def-of)]
+                 :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (nil? (:of-trait (:node pd))))]
+             d)]
+    (if (re-matches #"Self|char|bool|[iuf](8|16|32|64|128|size)" t1)
+      ds
+      (let [r (when (seq ds) (try (res-def (assoc {} :segs [(first segs)] :res nil)) (catch Throwable _ nil)))]
+        (when (and (= :local (first r)) (#{"Struct" "Enum" "Union"} (str (nth r 2))))
+          (filter #(= (second r) (second (try (self-of (:parent %)) (catch Throwable _ nil)))) ds))))))
+
 (defn- eval-int-expr
   "eval-int*'s value when it is not negative (a length, a count, an unsigned constant), else nil"
   [x]
   (let [v (eval-int* x)] (when (and v (not (neg? v))) v)))
 
 (defn const-int-value
-  "RF13e: a constant's integer value from its expression of literals (eval-int-expr), or nil"
-  [x]
-  (eval-int-expr x))
+  "RF13e: a constant's integer value from its expression of literals (eval-int-expr), or nil; TY the integer type's name its place gives
+  it, when the caller knows one."
+  ([x] (eval-int-expr x))
+  ([x ty] (binding [*int-ty* ty *int-place* false] (eval-int-expr x))))
+
+(defn cast-int "The integer V cast to the integer type the type node T writes; V itself when T is none." [t v]
+  (if-let [n (prim-int-name t)] (int-wrap n v) v))
+
+(defn const-def-value
+  "The integer value of the constant defined as D (def-of's), its expression evaluated in its declared type, or nil."
+  [d]
+  (some-> (:expr (:node d)) (const-int-value (def-int-name d))))
 
 (defn- array-literal-len
   "RIND5: the length of an array expression, when the expression alone gives it: `[a, b, c]` (its elements), `[x; N]` (a
@@ -1184,6 +1297,14 @@
         (if (= :local (first r))
           (when-let [v (:parent (def-of (second r)))] [:cpath v])
           [:cpath (str/replace (str (second r)) #"::\{constructor#\d+\}$" "")])))))
+
+(declare lower-const-arg)
+
+(defn const-arg-for "The const argument X given to (or the default of) the const parameter P of generics-of's, evaluated in P's type." [p x]
+  (binding [*int-ty* (prim-int-name (:ty (:hir p))) *int-place* false] (lower-const-arg x)))
+
+(defn array-len-arg "An array's written length X, a usize, as a const argument." [x]
+  (binding [*int-ty* "usize" *int-place* false] (lower-const-arg x)))
 
 (defn lower-const-arg [x]
   ;; a const argument: a literal's value, a const parameter, else an unevaluated anonymous constant, printed by its
@@ -1273,14 +1394,14 @@
           :else
           (if-let [a (first others)]
             (recur (rest ps) lts (rest others)
-                   (conj args (cond (= :const (:kind p)) (if (:const a) (lower-const-arg (:const a))
+                   (conj args (cond (= :const (:kind p)) (if (:const a) (const-arg-for p (:const a))
                                                              (let [t (:ty a)] (if (= :path (:kind t)) (lower-const-arg {:kind :path :path (:path t)}) [:cexpr "?"])))
                                     (:ty a) (lower-ty (:ty a))
                                     (:const a) (lower-const-arg (:const a))
                                     :else [:err "arg"])))
             (recur (rest ps) lts others
                    (conj args (cond (:ext-default p) (subst (sty->ty (:ext-default p)) args)
-                                    (:default p) (subst (binding [*scope* [(generics-of def)]] (if (= :const (:kind p)) (lower-const-arg (:default p)) (lower-ty (:default p)))) args)
+                                    (:default p) (subst (binding [*scope* [(generics-of def)]] (if (= :const (:kind p)) (const-arg-for p (:default p)) (lower-ty (:default p)))) args)
                                     :else [:err (str "missing " (:name p))])))))
         args)))))
 
@@ -1465,11 +1586,11 @@
     :slice [:slice (lower-ty (:ty t))]
     ;; round 52: a length naming a constant of the crate evaluated (type_of's normalized length: btree's `CAPACITY`, 11)
     :array [:array (lower-ty (:ty t)) (let [c (or (when (and (map? (:len t)) (= :path (:kind (:len t))) (not (scope-param (:ident (peek (:segs (:path (:len t))))))))
-                                                    (some->> (eval-int-expr (:len t)) str (vector :cval)))
+                                                    (some->> (const-int-value (:len t) "usize") str (vector :cval)))
                                                   ;; queue 572: a backtrace crate's cast length (*int-bitops*)
                                                   (when (and *int-bitops* (map? (:len t)) (= :cast (:kind (:len t))))
-                                                    (some->> (eval-int-expr (:len t)) str (vector :cval)))
-                                                  (lower-const-arg (:len t)))]
+                                                    (some->> (const-int-value (:len t) "usize") str (vector :cval)))
+                                                  (array-len-arg (:len t)))]
                                         ;; an unevaluated length in another file: its text there
                                         (cond (and (= :cexpr (first c)) (str/starts-with? (str (second c)) "{const") (:len-span t))
                                               [:cexpr (or (snippet (:len-span t)) (second c))]
@@ -1643,7 +1764,7 @@
         n (+ pc (count params))
         trailing (count (take-while (fn [p]
                                       (let [dv (cond (:ext-default p) (sty->ty (:ext-default p))
-                                                     (:default p) (binding [*scope* [(generics-of def)]] (if (= :const (:kind p)) (lower-const-arg (:default p)) (lower-ty (:default p)))))]
+                                                     (:default p) (binding [*scope* [(generics-of def)]] (if (= :const (:kind p)) (const-arg-for p (:default p)) (lower-ty (:default p)))))]
                                         (and dv (< (long (:index p)) (count args)) (= (subst dv args) (nth args (:index p))))))
                                     (reverse params)))]
     (subvec args (min start (count args)) (max (min start (count args)) (min (count args) (- n trailing))))))
@@ -2636,7 +2757,7 @@
                  (if (string? r) (assoc m :self r) (merge m r)))))
       (seq (filter :default (:params g)))
       (assoc :defaults (safe #(in-def id (vec (for [p (:params g) :when (:default p)]
-                                               [(:name p) (print-arg (if (= :const (:kind p)) (lower-const-arg (:default p)) (lower-ty (:default p))))])))))
+                                               [(:name p) (print-arg (if (= :const (:kind p)) (const-arg-for p (:default p)) (lower-ty (:default p))))])))))
       (or (= "OpaqueTy" k) (and (= "AssocTy" k) (= "Trait" (:kind (def-of (:parent d))))))
       (#(let [bs (safe (fn [] (mapv print-clause (item-bounds id))))]
           (cond (string? bs) (assoc % :item-bounds [bs]) (seq bs) (assoc % :item-bounds bs) :else %)))
