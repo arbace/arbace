@@ -1,4 +1,4 @@
-# mach-real-riscv64 (doc/core/SPEC.md §44.12): the calls musl's fopen, fread, fclose and remove make: a file created by openat and written, opened again,
+# mach-real-riscv64 (doc/core/SPEC.md §44.13): the calls musl's fopen, fread, fclose and remove make: a file created by openat and written, opened again,
 # read by readv into two buffers, unlinked by unlinkat, and gone: openat's ENOENT. The exit's status is the first that is wrong.
 # exit: 0
 # stdout: "hello"

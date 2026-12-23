@@ -72,7 +72,51 @@ its own at its opening's depth, then `]` at the operation's depth with the keys 
 two spaces, up to depth 16: a line deeper than that is indented as depth 16, 32 columns (CR6-Q1 (b), the user 2026-12-18;
 §16.15). The indentation is the text's alone: the reader ignores it, so no form, key, `.aeb` byte or dialect version depends on
 it. A map's entries are printed in the order of their keys' printed text, with no commas; a set's members the same; every
-other value as `pr-str` prints it. The text ends with a newline.
+other value as `pr-str` prints it, but for two guards (unit-reader-1223, main's ruling 7): a symbol or a keyword whose text, as
+a unit's file holds it (UTF-8, where a lone surrogate is ?), does not read back to it is refused by name ("the printer: a name
+whose text does not read back to it: ..."; each name judged once, a cache by name), and a string's lone surrogate (a UTF-16 half
+without its other, which UTF-8 has no bytes for) is written as the
+escape `\uD800`, upper-case, as JavaScript's printer writes it, the string's own backslash still written twice, so that a unit's
+file carries it and every reader (the Clojure reader, coreread, `.aeb`'s WTF-8) gives the same code units back. The text ends
+with a newline.
+
+### 2.1 The text's grammar, and its one reader
+
+Every world that runs a unit reads its text by one reader, `go/arbace/coreread` (unit-reader-1223, main's rulings 2026-12-23):
+coreflat, coremanaged, corewasm and corejrt by its default grammar, corepy and corehs with keyword keys and number tokens, corejs with
+integers of 64 bits alone, as each world took the text before. A world's name is the reader's in its refusals; nothing else of
+the reading is a world's own. coreflat's straight
+reader of an operation (`opReader`, §35.9) stays, held to this one (`flatrun --read-check`).
+
+| form | the text | what the reader gives |
+|---|---|---|
+| list, vector, set | `(...)`, `[...]`, `#{...}` | `List`, `Vec`, `Set`: the members in the text's order (a set's members are not compared). corepy and corehs refuse a set by name (main, 12-23: no unit of theirs holds one, a vector would misread it) |
+| map | `{K V ...}` | `Map`: keys and values in the text's order. A key is any form, each once: two keys are the same when their printed texts are (a vector's by its members); a key twice is refused. With keyword keys (corepy, corehs), a key that is no keyword is refused by name |
+| string | `"..."` | the Clojure printer's escapes (`\" \\ \n \t \r \b \f`) and `\uXXXX`: a pair of surrogates one scalar value in UTF-8, a lone one in WTF-8 (three bytes, as Clojure's reader keeps it, a char of its own); another escape is refused |
+| integer | `-?[0-9]+`, `+` too, `N` after it | of 64 bits signed. By default one of 64 bits unsigned is wrapped, and `N` dropped (ci's loader wraps a node's so); beyond, refused. With number tokens: the token as written (`Num`) when it is no integer of 64 bits, `5N` among them. With integers alone (corejs): of 64 bits signed, without `N`, another refused, and a word of a leading `+` a symbol |
+| another number | `1.5`, `1/2`, `1e3` | with number tokens, its token; by default refused |
+| keyword, symbol | `:name`, `name` | `Kw` (without its colon), `Sym` |
+| `nil`, `true`, `false` | | nil, the booleans |
+| between forms | whitespace, `,`, `; ...` to the line's end | nothing |
+
+Where it reads otherwise than Clojure's reader (abfc's reading of d4c04d0a8e; each as the old readers read it, but the last):
+`0777` is 777 (Clojure's octal 511); `'x`, `@x`, `^x` and the like are symbols (no reader macro is read); a raw NUL byte is a
+symbol's; by default an integer of 64 bits unsigned is wrapped and `N` dropped (Clojure's a BigInt); with number tokens `1abc` is
+a `Num` (Clojure refuses it); and a word ends at `;`, the rest of the line a comment, as Clojure reads it, in every world (main,
+12-23, a stated change: corejs's, corepy's and corehs's own readers took `a;b` as one symbol; no committed unit holds one, and the
+printer writes no such name). A map's keys are compared through a Go map of their texts past the first eight, so that a map of
+many keys reads in time linear in them (16,000 keys in under 2 s, coreread's TestManyKeys).
+
+A refusal is one set of words in every world: `WORLD: offset K: WHY`, K the byte offset in the unit's text (a form unclosed at its
+opener, a map's odd count at its `}`, a key twice at the second). The words: `an unclosed list|vector|set|map|string`, `an unexpected
+")"`, `a map's key TEXT twice`, `a map's key that is no keyword: TEXT`, `a map of an odd number of forms`, `a number that is no integer
+of 64 bits: W`, `a set, which this world reads none of`, `an escape \C`, `a short \u escape`, `a \u escape of no four hex digits:
+"XXXX"`. A world reading a piece of a unit (corehs's closures by its index) gives the offset in the unit's text.
+`bin/core-kernel bound-sample read` holds the five worlds linked in boundrun (coreflat, coremanaged, corepy, corehs, corejs) to the
+reader's own words on a truncated and two damaged texts, on three Wasm units kept in `test/core/kernel/read/` whose maps have keys
+that are no keywords (`:layer {:widths {2 [37]}}`, `{:flags {[:data 0] 2}}`, `[:imports]`) and on a unit of a set there: the
+default's worlds and corejs read those four, corepy and corehs refuse them by name. The reference has its own control (its offset
+moved, every refusal must differ).
 
 ## 3. Operations
 
@@ -2054,8 +2098,10 @@ the same table, so the two paths agree.
   M2; queue 869): each unit's functions of external linkage, its static functions, called or not, its objects' initializers,
   and what those reach of the functions gcc emits only when reached (below). The references are the builder's `fn-id`s: a
   call by name, an address taken, a weak declaration's reference, an alias's target. A declaration nothing
-  uses names nothing; a call through a pointer names nothing. musl's own references are not asked. musl leaves some functions undefined (`__libc_calloc`, which atexit.c calls past 32
-  handlers), and only paths these programs never take call them.
+  uses names nothing; a call through a pointer names nothing. musl's own references are not asked: the functions its C sources call
+  and none defines are the natives' (the system calls' entries, `setjmp`, fenv). `__libc_calloc`, which atexit.c calls past 32
+  handlers, was one until llvm-left-1223 (a fault at the 33rd): libc_calloc.c includes calloc.c, and musl's index did not read the
+  definitions of an included source (`arbace.c.musl/read-defs`; test/c/run/atexit-blocks.c).
 - **The static functions gcc -O0 emits** (queue 869, read in gcc 15.2's source and seen in its output, test/c/static-kept/README.md:
   s01, a plain static function nothing calls, is in the object, and the link fails on its undefined `roundeven`; s02, the same
   function `static inline`, is not, and the program links). Without optimization, `finalize_function` (gcc/cgraphunit.cc:488-501)
@@ -31618,7 +31664,7 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 
 `bin/core-kernel asm-flat-sample` (`arbace.kernel.asm.run check`; the gate's `core-asm-flat-sample`, `:full`), `asm-flat` for every program. Arbace's assembler
 and linker build each program; the unit is lowered, its segments mapped by whole pages as the kernel maps them (the file's header is there too), CR3's evaluator runs it on a
-stack of 8 MiB with `argc` 1, the name `program`, no environment and the auxiliary vector's five words of §44.12. System calls are the
+stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector (§44.12 says which programs have Linux's). System calls are the
 judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others trap by name.
 
 `test/core/kernel/mach-flat-riscv64.edn` says what each must give:
@@ -31934,7 +31980,59 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   The five rows are arm64's alone, run by this processor too (exit 0). Named limit: a signal that a thread takes while not in a system call (at
   a yield of a pause-like hint) traps by its name, as any asynchronous one (§44.10).
 
-### 44.12 Real programs on riscv64 (mach-real-riscv64-1223)
+### 44.12 The auxiliary vector (mach-auxv-1223)
+
+Main's ruling (2026-12-23): Linux's own order and contents for a static executable. Before it, the start of a whole program (run.ae's
+`*arguments*`, mach-real's) left the environment and the auxiliary vector the stack mapping's zeros, and musl's start read an empty vector:
+on aarch64 and riscv64 `libc.page_size` (PAGE_SIZE there) 0, so pthread_create's mmap of a stack of 0 bytes failed with EINVAL (main's
+`spin-leaf.arm64` ended with 2), and `static_init_tls` found no PT_TLS, a `__thread` variable's image never copied.
+
+- **Which programs**: the `*arguments*` start alone, every program linked with a libc (mach-real lowers through it), and a judged row its
+  table names in `:linux-start` (bound for that row's lowering and its controls'). Every other judged row keeps argc 1, "program" and the
+  zeros after it, its unit byte for byte as before (every program of the three tables at the branch point lowered by both, 14:17 to
+  14:31 UTC: riscv64 89 units, amd64 42, arm64 68, none differs, the refusals the same).
+- **Where**: after argv's end and the environment's (empty), on the machine's stack (mapped writable: aarch64's `__set_thread_area`
+  masks AT_HWCAP's bits in place and turns AT_HWCAP3 and AT_HWCAP4 into AT_IGNORE). One store a word at the start: two for AT_RANDOM's 16
+  bytes (16 below the strings), two for each entry; no static, so no other static's number moves. The pointers' 16 KiB then hold argv,
+  argc, the two ends, the vector's 272 bytes and the 16: up to 2,009 arguments (before it 2,045; neither is checked).
+- **The entries**, in Linux's order (fs/binfmt_elf.c, create_elf_tables, for a static executable without a vDSO):
+  AT_HWCAP, AT_PAGESZ 4096, AT_CLKTCK 100, AT_PHDR, AT_PHENT 56, AT_PHNUM, AT_BASE 0, AT_FLAGS 0, AT_ENTRY e_entry, AT_UID, AT_EUID,
+  AT_GID, AT_EGID (0, crt's getuid and the others), AT_SECURE 0, AT_RANDOM, AT_EXECFN (argv[0]'s string), AT_NULL. Left out:
+  AT_SYSINFO_EHDR (no vDSO; musl calls the system), AT_MINSIGSTKSZ (musl falls back to its constant), AT_HWCAP2 to AT_HWCAP4, AT_PLATFORM,
+  AT_BASE_PLATFORM, AT_RSEQ_*. Linux's own order for this subset is checked by this processor (below).
+- **AT_HWCAP** holds the bits whose instructions the meaning table has meanings for, Linux's numbering: arm64 FP, ASIMD and ATOMICS
+  (0x103; libgcc's outlined atomics ask it, LSE's CAS, LDADD and SWP are rows); riscv64 the letters I M A F D C (0x112d); amd64 CPUID.1
+  EDX's FPU, CX8, CMOV, SSE and SSE2 (0x6008101).
+- **AT_PHDR** as Linux 5.18 and later finds it: the PT_LOAD whose file part holds e_phoff, its address plus the distance. When none does,
+  Linux's AT_PHDR would be 0; the lowering refuses the program by name ("the program's headers are in no segment it loads: no AT_PHDR",
+  class `start`).
+- **AT_RANDOM** points at 16 fixed bytes, "arbace-at-random": a judged run must repeat. musl copies them into the stack protector's canary.
+- **What musl 1.2.6 reads of it** (its start, read 12-23): `__init_libc` scans the vector into `aux[]` and keeps `libc.auxv`: AT_PAGESZ
+  (`libc.page_size`, PAGE_SIZE on aarch64 and riscv64, which define no PAGESIZE: pthread_create, mallocng, mprotect, sysconf, valloc,
+  getpagesize; x86_64's PAGESIZE is the constant 4096), AT_HWCAP (`__hwcap`, which musl itself reads only on arm, sh, powerpc and i386),
+  AT_SYSINFO when not 0 (i386's), AT_EXECFN when argv[0] is null, AT_RANDOM (`__init_ssp`), and AT_UID, AT_EUID, AT_GID, AT_EGID and
+  AT_SECURE (when the pairs differ or AT_SECURE is set, a poll of fds 0 to 2 and `libc.secure`). `static_init_tls` walks AT_PHDR, AT_PHNUM
+  and AT_PHENT for PT_TLS (the main thread's image), PT_PHDR and PT_DYNAMIC (the base) and PT_GNU_STACK (the default stack size). Later,
+  through `__getauxval`: AT_MINSIGSTKSZ (sysconf, aio), AT_SYSINFO_EHDR (`__vdsosym`: clock_gettime on all three, getcpu on x86_64, riscv64's
+  flush_icache), AT_SECURE answered from `libc.secure`. aarch64's `__set_thread_area` writes the vector (above). musl never reads AT_ENTRY,
+  AT_CLKTCK (sysconf's is the constant 100), AT_BASE, AT_FLAGS, or AT_PLATFORM on these three; they are there as Linux puts them.
+- **Rows**: `mach-arm64-auxv`, `mach-amd64-auxv`, `mach-riscv64-auxv` (each named in its table's `:linux-start`): a freestanding printer
+  that walks past the environment and prints each entry of the kinds above in its order, its value where it is no address of the stack
+  (AT_HWCAP masked to the table's bits, the euid and the egid as their difference from the uid and the gid, AT_PHDR and AT_ENTRY the
+  executable's own); AT_RANDOM and AT_EXECFN by their kind alone. At the branch point each printed "0" alone (the first entry AT_NULL).
+  This processor (aarch64 Linux 7.3) printed arm64's lines as the evaluator does, so Linux's order and values for the subset are its own;
+  with an argument the printer adds the kinds left out (here AT_SYSINFO_EHDR first, AT_MINSIGSTKSZ 0x1270, AT_HWCAP2, AT_HWCAP3 0,
+  AT_PLATFORM, AT_RSEQ_FEATURE_SIZE 0x21 and AT_RSEQ_ALIGN 0x40), the processor's reference for the pack. Controls: `:auxv-no-pagesz`
+  (arm64 and amd64: AT_PAGESZ left out) and `:auxv-no-phdr` (riscv64: AT_PHDR, AT_PHENT and AT_PHNUM left out), each "another output".
+- **Programs linked with musl** (arm64's musl 1.2.6 libc.a, linked by `arbace.kernel.asm.real build`; not kept rows, no libc pinned in
+  git): main's `spin-leaf.arm64` (pthread_create) lowered whole (85,042 lines) and ran on the evaluator with 7 and status 0, as on this
+  processor (it ended with 2 before). main's row-4 source `auxv.c` (data/mach-auxv-1223/for-mac) as arm64 assembly by hand (no C compiler
+  to arm64 here): natively the processor's answers equal amd64's but the TLS segment's size (32 bytes against gcc's 40, the linkers'
+  layout). On the evaluator it waits: musl's sysconf asked `UMOVvi8_idx0` (a row since, §47.9), and now `__libc_start_init`'s BLR
+  "calls a function that reads X1" (crs23-undef-bits' refusal, cured by undef-any), as for a `__thread` program of its own (`tls.s`, "6 5"
+  natively).
+
+### 44.13 Real programs on riscv64 (mach-real-riscv64-1223)
 
 zlib 1.2.11's `example` and `minigzip`, whole programs with musl 1.2.6, run as lowered riscv64 machine code: their 14 cases (2 and 12) give the
 status, stdout, stderr and files of the reference, 139,192 bytes compared, none different.
@@ -31948,9 +32046,8 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
 - **The census**: `example` 265 functions and 24,684 instructions, `minigzip` 284 and 24,664, none without a row in the table. Lowered: 180 functions and 388,115 lines (32.6 MB),
   170 and 346,813 (29.0 MB), nothing refused, 3.7 GB at most.
 - **What it found**, two classes, both of the judge's harness and none of an instruction's meaning:
-  - *a wrong value, silently*: the auxiliary vector was empty. musl takes its page size from AT_PAGESZ on riscv64 and arm64 (on amd64 it is a constant), so `malloc` asked
-    `mmap` for 0 bytes and returned NULL; and a program's thread-local storage would have started as zeros, AT_PHDR missing. AT_PHDR (where a segment maps the headers),
-    AT_PHENT, AT_PHNUM, AT_PAGESZ and AT_ENTRY stand there now for every program and instruction set (`mach-riscv64-auxv`; control `:no-auxiliary`).
+  - *a wrong value, silently*: the auxiliary vector was empty, so musl's page size was 0, `malloc` asked `mmap` for 0 bytes and returned NULL. mach-auxv-1223 found it at
+    the same time from another program; its vector (§44.12) is the one here.
   - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`); and, for the program below, `mremap`, `fcntl` and
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's). `readv`'s buffers are each held off what
     the program may not write, as `read`'s one is (`mach-riscv64-readvtext`; control `:calls-anywhere`).
@@ -31958,14 +32055,12 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
 - **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
-- **Every instruction set's judge**: the auxiliary vector's 70 lines are in every program's text, so the lengths `:lines` holds moved by as much (arm64's `mach-arm64-identity`), riscv64's by 369
-  with its calls.
+- **The lengths** `:lines` holds of riscv64's programs moved by 299 lines, the calls' in mach$ecall.
 
 | decision | built, not ruled | instead | why |
 |---|---|---|---|
-| CRS23-RV-B1 | the auxiliary vector holds five words; AT_RANDOM, AT_HWCAP, AT_SECURE and the rest are not there | all of Linux's | the five are facts of the file and the page; AT_RANDOM's bytes would differ between the sides |
-| CRS23-RV-B2 | `linux-tmp` leaves the judge | run it, writing the host's `/tmp`; a map of `/tmp` as rv64i's | a check writes only below its own directory; the evaluator maps no path |
-| CRS23-RV-B3 | the reference is our emulator, named so in each summary | none until a processor is there | with a processor of another instruction set beside it where the output cannot depend on it |
+| CRS23-RV-B1 | `linux-tmp` leaves the judge | run it, writing the host's `/tmp`; a map of `/tmp` as rv64i's | a check writes only below its own directory; the evaluator maps no path |
+| CRS23-RV-B2 | the reference is our emulator, named so in each summary | none until a processor is there | with a processor of another instruction set beside it where the output cannot depend on it |
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -33066,6 +33161,12 @@ Checks:
 The census's stubs: a symbol that the member lacks, reached by no branch or call relocation, is a datum in .data. It is 8 bytes aligned to
 8, or 16 aligned to 16 when a 16-byte access reaches it; every other stub is a function's `ret`. Before this, 10 members failed to link,
 since an 8-byte load's relocation asks for alignment ("improper alignment for relocation"), and now all of them link.
+
+Lane 0 into a general register (mach-auxv-1223): LLVM writes `umov` and `smov` of lane 0 as instructions of their own
+(`UMOVvi8_idx0`, `UMOVvi16_idx0`, `SMOVvi8to32_idx0`, `SMOVvi8to64_idx0`, `SMOVvi16to32_idx0`, `SMOVvi16to64_idx0`,
+`SMOVvi32to64_idx0`; `UMOVvi32_idx0` and `UMOVvi64_idx0` were rows already). musl's `sysconf` holds `UMOVvi8_idx0`, which refused a
+static program calling it. One row of seven: the lane's low bits, zero-extended or sign-extended to the W or X named. Judged by
+`asm-arm64-meaning` against this processor, scoped to the seven: 1 4 1 and 4 16 7, 0 differ.
 
 ### 47.10 Random C programs against the processor (CRS23 arm64-diff)
 

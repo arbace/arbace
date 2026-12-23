@@ -1,4 +1,4 @@
-# mach-real-riscv64 (doc/core/SPEC.md §44.12): ioctl TIOCGWINSZ, by which musl's stdout asks whether it is a terminal: under the judges it is none,
+# mach-real-riscv64 (doc/core/SPEC.md §44.13): ioctl TIOCGWINSZ, by which musl's stdout asks whether it is a terminal: under the judges it is none,
 # and the answer is ENOTTY.
 # exit: 25
 	.text

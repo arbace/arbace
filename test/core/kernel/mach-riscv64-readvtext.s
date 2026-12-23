@@ -1,4 +1,4 @@
-# mach-real-riscv64 (doc/core/SPEC.md §44.12): readv whose second buffer is in the text: the kernel fills the first and answers EFAULT at the second
+# mach-real-riscv64 (doc/core/SPEC.md §44.13): readv whose second buffer is in the text: the kernel fills the first and answers EFAULT at the second
 # only when there is something to read (standard input is empty here: 0); the core traps by name before it asks.
 # exit: 0
 	.text
