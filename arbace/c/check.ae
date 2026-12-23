@@ -90,6 +90,10 @@
   [ln]
   (presumed-line (cx :line-map) ln))
 
+(def ^:dynamic *unjudged*
+  "An atom of a vector where a caller asks which static assertions were not judged (each a line and the reason), or nil."
+  nil)
+
 (defn- err!
   "An error of the reference's that the checker diagnoses, at the presumed line of a main-file form (item 406: a `#line`
   applied, as gcc's diagnostics are; *line* itself stays raw, as the forms' lines and the __extension__ lines are)."
@@ -1936,10 +1940,13 @@
                (not (#{:dec32 :dec64 :dec128 :dec64x} (:k at))) (not (converted-effect? a {:k k})))
       (let [x (double v)
             [rv rld] (case k
-                       :float [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
+                       ;; (an integer is converted once to the parameter's type, never by way of a double: fault-classes-1223)
+                       :float [(Math/rint (double (float (cond (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld)
+                                                               (integer? v) (.floatValue (biginteger v)) :else x)))) nil]
                        :ldouble (if (or (Double/isNaN x) (Double/isInfinite x))
                                   [x nil]
-                                  (let [^java.math.BigDecimal bd (if (instance? java.math.BigDecimal ld) ld (java.math.BigDecimal. x))
+                                  (let [^java.math.BigDecimal bd (cond (instance? java.math.BigDecimal ld) ld (integer? v) (java.math.BigDecimal. (biginteger v))
+                                                                       :else (java.math.BigDecimal. x))
                                         q (.setScale bd 0 java.math.RoundingMode/HALF_EVEN)]
                                     [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
                        [(Math/rint x) nil])]
@@ -5567,7 +5574,10 @@
                                                  "underspecified object declaration" *tag-context*)]
                          (with-post tf (let [d (first ds)] (when (and (seq? d) (next d)) (meta (second d)))) (parse-type tf)))]
                 (binding [*base* bt] (doseq [d ds] (check-decl d))))
-      c/static-assert (let [[_ e] f r (exi e)]
+      c/static-assert (let [[_ e] f errs (.size ^ArrayList (cx :errors)) r (exi e)]
+                        ;; (fault-classes-1223: one whose value this reading does not compute had been taken as true without a word)
+                        (when (and *unjudged* (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))))
+                          (swap! *unjudged* conj (str (if *unit* *line* (presumed *line*)) ": static assertion not judged: its condition has no value here")))
                         (if (and (integer? (:v r)) (zero? (:v r)) (not= :nullptr (:k (unq (:t r)))) (not (cx :exec-charset))) (err! "static assertion failed")))
       c/declare-specs (do (when (:c/bad-specs (meta f)) (err! (bad-specs-msg (meta f))))
                           (when (:constexpr (meta f)) (err! "'constexpr' in empty declaration"))
