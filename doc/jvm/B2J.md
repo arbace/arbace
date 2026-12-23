@@ -182,7 +182,9 @@ its `<init>` call becomes `(C. args)` into a temporary that replaces every copy 
   `Exceptions`, `MethodParameters`, RUNTIME-visible annotations of the class, its members and parameters and an annotation
   type's defaults, given to jrt as the data it decodes for an interpreted class (the format `arbace.classes.annot` writes for
   the forms' own classes): generic types, annotations, parameter names, enclosing methods and record components as the
-  loader's class of the same file answers them; the classes they name are loaded with the class.
+  loader's class of the same file answers them; the classes they name are loaded with the class. An annotation of a visible
+  attribute whose type is not RUNTIME-retained is left out, as jdk26u's AnnotationParser leaves it (the type's class file when
+  the class path has it, else reflection; A10c, doc/core/SPEC.md §49.9).
 - **invokespecial on another receiver** (javac's `access$001(o)` for `Outer.super.m()` before nestmates): a private method of
   the class itself is called on the cast receiver (the method resolved is the one selected, JVMS 6.5); a superclass's or a
   superinterface's method becomes the receiver's call of a private helper `b2j$super$N` the class gains, whose body is the
@@ -238,6 +240,11 @@ a class is lifted and defined when the loader is first asked for it (JVMS 5.3), 
   is loaded, b2j's own refusals never standing in for them; only the class's own rejection counts (a class the verifier
   loads that the executable cannot define, `arbace/asm/ClassTooLargeException`'s `AbstractMethodError`, is the executable's
   limit, not this class's error).
+- **Class.forName** (A10c, doc/core/SPEC.md §49.9). `forName(name)` is lifted as `forName(name, true, the caller's loader)`
+  (jdk26u's Class.forName), and both forms call `Rt/forName`: the given loader's class, else, when that loader is the caller's
+  own, the class of the loader b2j lifts with (RT.baseLoader), so a class of the class path that no class names before (a
+  name made at run time) is lifted and defined then. On an executable without the class path definer a lifted class answers
+  getClassLoader with the application loader, whose registry holds the classes defined so far alone.
 - **Names.** A file that holds another class than its name says: HotSpot's `NoClassDefFoundError` `B/B (wrong name: B49)`,
   before its supertypes are resolved. A class the path lacks never reaches the definer (`ClassNotFoundException`).
 - **The lifter's world** (`in-world`). The lifter, the forms' analyzer and interpreter are the executable's namespaces,
