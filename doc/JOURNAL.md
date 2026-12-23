@@ -1435,3 +1435,12 @@ At the head: the 18 programs both sides of the merge touch, interpreted and comp
 - Left and named in doc/core/SPEC.md §44.9: the accrued exceptions as a program reads them (2 hours for two functions) and the rounding modes but the default (every float operation in software).
 
 Reviewed by a non-author, three looks in all; no HIGH, no MEDIUM at the end. asm-flat-sample 57 judged and asm-flat-amd64 10, 0 failed, on the branch merged with main. Not run again: asm-flat whole.
+
+## 2026-12-23 02:48 UTC: small-rows-1223 lands: seven small rows of the leftovers list looked at
+
+- Row 39: a path in ARBACE_C2J_CORE that takes no source fails by name ("0 units of 0 sources" passed before): in a run over everything recorded it must take one of the run's sources; in a build's other runs it must name something on ARBACE_PATH. Three of the four new rows of core-units-test fail on the old code. bin/core-kernel clojure-emit --forms, which passes its namespaces so, ran once more at the landing: 35 sources, 0 failed.
+- Row 45: doc/core/SPEC.md names four more decisions as confirmed by the user, with the time of the ruling; what is still open is listed in the agent's report.
+- Row 50: the tables of doc/core/INVENTORY.md made again by its generator (40,378 heads).
+- Rows 26, 44 and 46 had been cured on main already; row 29 (javac's -version, --help, -X) is cured on java-left-1222, which lands after the Java build.
+
+Read by the main session. Owed: core-units-test whole (about ten minutes).
