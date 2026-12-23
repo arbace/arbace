@@ -120,6 +120,9 @@ pub fn run() { println!("{} {} {}", mk(S), c5(), c6().0); println!("{} {} {} {}"
 
 // a loop's and a labeled block's `break`s coerced to the first one's type where another was expected: the first function for both
 mod breaks {
+fn sz<T>() -> usize { std::mem::size_of::<T>() } fn gn<T>(x: T) -> T { x } fn it<T: Fn(i32) -> i32, const N: usize>(x: [T; N]) -> i32 { x[N - 1](1) }
+fn one_definition(b: bool) -> usize { let f = if b { sz::<u8> } else { sz::<u32> }; let g = [sz::<u8>, sz::<u32>, sz::<u8>]; let h = if b { gn::<i32> } else { gn }; f() + g[1]() + h(1) as usize }
+fn elements(b: bool) -> i32 { let v = vec![id, id3]; let w = vec![|x: i32| x, |x: i32| x + 1]; v[1](1) + w[1](1) + it([id, id3]) }
 fn id(x: i32) -> i32 { x }
 fn id3(x: i32) -> i32 { x + 3 }
 fn ap<T>(f: impl Fn(bool) -> T) -> T { f(false) }
@@ -136,6 +139,29 @@ fn b9(b: bool) -> Result<u8, String> { let v: u8 = loop { if b { break 1 } let x
 fn c1(v: &[i32; 3], w: &Vec<i32>, b: bool) -> usize { let s: &[i32] = { v }; let t: &[i32] = if b { v } else { w }; let u: &[i32] = { w }; let q: &[i32] = 'a: { if b { break 'a w } v }; s.len() + t.len() + u.len() + q.len() }
 fn c2(v: &'static str, b: bool) -> &'static str { let s: &'static str = loop { if b { break "x" } break v }; s }
 fn c3(v: &mut i32, b: bool) { let s: &mut i32 = loop { if b { break v } }; *s += 1; }
+}
+
+// a Box (an Rc) of a function item, a pointer or a closure was called as the function itself, and moved
+mod boxes {
+fn id(x: i32) -> i32 { x } fn id3(x: i32) -> i32 { x + 3 }
+fn a1(b: bool) -> i32 { Box::new(if b { id } else { id3 })(1) }
+fn a2(b: bool) -> i32 { let f = Box::new(if b { id } else { id3 }); f(1) }
+fn a3() -> i32 { let f = Box::new(id as fn(i32) -> i32); f(1) }
+fn a4() -> i32 { Box::new(id as fn(i32) -> i32)(1) }
+fn a5() -> i32 { let f = Box::new(id); f(1) }
+fn a6() -> i32 { let f = Box::new(|x: i32| x + 1); f(1) }
+fn a7(f: Box<fn(i32) -> i32>) -> i32 { f(1) }
+fn a8(f: &Box<fn(i32) -> i32>) -> i32 { f(1) }
+fn a9(f: std::rc::Rc<fn(i32) -> i32>) -> i32 { f(1) }
+fn b1(f: &std::rc::Rc<Box<fn(i32) -> i32>>) -> i32 { f(1) }
+fn b2(f: Box<Box<dyn Fn(i32) -> i32>>, g: Box<Box<fn(i32) -> i32>>) -> i32 { f(1) + g(2) }
+fn b3<F: Fn(i32) -> i32>(f: Box<F>, g: std::rc::Rc<F>, h: &&std::rc::Rc<F>) -> i32 { f(1) + g(2) + h(3) }
+fn b4() -> i32 { let k = 4; let f = std::rc::Rc::new(move |x: i32| x + k); let g = f.clone(); f(1) + g(2) }
+struct Hd { f: Box<fn(i32) -> i32>, g: Box<dyn Fn(i32) -> i32> }
+fn b5(s: &Hd) -> i32 { (s.f)(1) + (s.g)(2) + (*s.f)(3) }
+fn b6(v: Vec<Box<fn(i32) -> i32>>) -> i32 { v[0](1) + v.iter().map(|f| f(2)).sum::<i32>() }
+fn b7(m: std::sync::MutexGuard<'_, fn(i32) -> i32>) -> i32 { m(1) }
+fn c1<F: FnMut(i32) -> i32, G: FnOnce(i32) -> i32>(mut f: Box<F>, g: Box<G>, mut h: Box<dyn FnMut(i32) -> i32>, i: Box<dyn FnOnce(i32) -> i32>) -> i32 { f(1) + g(2) + h(3) + i(4) }
 }
 
 // `$crate` of a std macro was core's: println!, vec! had no meaning

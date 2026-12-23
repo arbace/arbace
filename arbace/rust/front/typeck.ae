@@ -2151,7 +2151,9 @@
   [exprs prev e ty]
   (let [p (shallow prev) n (shallow ty) sig (fn [t] (if (= :fndef (first t)) (sig-of t) (closure-sig t)))]
     (when (and (#{:fndef :closure} (first p)) (#{:fndef :closure} (first n)) (not= *fault* "rf-first-function")
-               (not (and (= (first p) (first n)) (= (second p) (second n)))))
+               ;; (one definition at arguments that can't be one, `sz::<u8>` and `sz::<u32>`, is two functions too)
+               (not (and (= (first p) (first n)) (= (second p) (second n))
+                         (or (= *fault* "rf-one-definition") (let [sn (snapshot)] (or (unify p n) (do (rollback! sn) false)))))))
       (let [a (sig p) b (sig n) sn (snapshot)
             flags (fn [t] (when (= :fndef (first t)) (select-keys (c/fndef-sig (second t)) [:safety :abi :variadic])))
             [fp fn'] [(flags p) (flags n)]
@@ -2787,12 +2789,39 @@
                         ok))))
               (coerce! a at ty))))))))
 
+(defn- box-ty? [t] (and (= :adt (first t)) (= "alloc::boxed::Box" (second t))))
+
+(declare param-fn-bound)
+(defn- boxed-call
+  "What a call of a Box of T is, `impl<Args, F: Fn<Args> + ?Sized> Fn<Args> for Box<F>` and its FnMut and FnOnce kin: [TRAIT ARGS OUTPUT]"
+  [t]
+  (let [t (shallow t)]
+    (case (first t)
+      (:fndef :fnptr :closure) (let [{:keys [inputs output]} (case (first t) :fndef (sig-of t) :fnptr (erase (second t)) (closure-sig t))]
+                                 ["core::ops::function::Fn" [:tuple (vec inputs)] output])
+      :dyn (let [{:keys [principal projections]} (second t)]
+             (when (and principal (fn-traits (first principal)))
+               [(first principal) (shallow (first (second principal)))
+                (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
+      :param (some (fn [[tr out]] [(first tr) (first (second tr)) out]) (param-fn-bound t))
+      :adt (when (box-ty? t) (boxed-call (first (nth t 2))))
+      nil)))
+
 (defn- check-call [e expected]
   (let [callee (:func e)
         ft (shallow (check-expr callee nil))
         ;; try_overloaded_call_step: a function item, a pointer or a closure behind one reference is called itself
-        through (when (= :ref (first ft)) (let [t (shallow (nth ft 3))] (when (#{:fndef :fnptr :closure} (first t)) t)))
-        _ (when through (adjust! callee [["Deref" through]]))
+        ;; (rust-front-diff-3-1223: and behind an overloaded deref, `Rc<fn(i32) -> i32>`; a Box, a reference after the first step, a trait
+        ;; object and a parameter on the way have an `Fn` of their own, below)
+        steps (when (and (#{:ref :adt} (first ft)) (not= *fault* "rf-box-called")) (vec (rest (autoderef ft))))
+        ways (loop [ts steps acc (if (box-ty? ft) nil [])]
+               (when (and acc (seq ts))
+                 (let [t (shallow (first ts))]
+                   (cond (#{:fndef :fnptr :closure} (first t)) (conj acc t)
+                         (and (= :adt (first t)) (not (box-ty? t))) (recur (rest ts) (conj acc t))
+                         :else nil))))
+        through (peek (or ways []))
+        _ (when through (adjust! callee (mapv (fn [t] ["Deref" t]) ways)))
         ft (or through ft)]
     (case (first ft)
       :fndef (let [{:keys [inputs output]} (sig-of ft)
@@ -2841,6 +2870,11 @@
                                                                  (when (and principal (fn-traits (first principal)))
                                                                    [i st (first principal) (shallow (first (second principal)))
                                                                     (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections)]))
+                                           ;; rust-front-diff-3-1223: a Box of a function item, a pointer or a closure: the same impl (the box
+                                           ;; itself was called as the function, and moved)
+                                           ;; (a parameter with its bound's trait, a Box again by what is in it)
+                                           (and (box-ty? st) (not= *fault* "rf-box-called") (boxed-call (first (nth st 2))))
+                                           (into [i st] (boxed-call (first (nth st 2))))
                                            (= :param (first st)) (some (fn [[tr out]] [i st tr (first (second tr)) out]) (param-fn-bound st))
                                            ;; an opaque type's Fn bound
                                            (#{:opaque :ext-opaque} (first st))
@@ -3715,7 +3749,9 @@
                                            (:exprs e)))])
           ;; check_expr_array: the elements' CoerceMany to the expectation's element type (else a fresh variable)
           :array (let [ex (some-> expected shallow)
-                       elt (if (#{:array :slice} (first ex)) (second ex) (fresh :ty))]
+                       ;; (an expected element type not known yet, the callee's own `T` in `vec![f, g]`, is bound by the whole array, not by
+                       ;; its first element: the expectation there is a fudged copy, expected_inputs_for_expected_output)
+                       elt (if (and (#{:array :slice} (first ex)) (or (= *fault* "rf-first-element") (not (tvar? (shallow (second ex)))))) (second ex) (fresh :ty))]
                    [:array (reduce (fn [prev [i x]]
                                      (let [t (check-expr x elt)]
                                        (if (zero? i) (do (coerce! x t elt) elt) (merge-types! (take i (:exprs e)) prev x t))))
