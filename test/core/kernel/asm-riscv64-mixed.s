@@ -47,6 +47,6 @@ third:
 last:
 	ecall
 	unimp
-	ebreak				# falls off the section's end
+	ebreak				# stops: mepc is the ebreak itself (§40.3), so nothing falls off the section's end
 	.size	last, .-last
 end:

@@ -79,8 +79,10 @@
 
 (defn table
   "A table's form, ready: its cells' types by name, its definitions, its rows by record in their order."
-  [{:keys [isa cells views calls defs rows]}]
+  [{:keys [isa cells views calls float defs rows]}]
   {:isa isa :calls calls
+   ;; the cells that hold how floats round, {CELL THE-DEFAULT}, and those where their exceptions accrue
+   :float (merge {:mode {} :sticky []} float)
    :cells (into {} (for [[t ns] cells n ns] [n t]))
    :order (vec (mapcat second cells))
    :views (or views {})
@@ -94,6 +96,7 @@
 
 (def ^:private ^:dynamic *t* nil)
 (def ^:private ^:dynamic *temps* nil)
+(def ^:private ^:dynamic *known* "Cells whose values are known, {CELL NUMBER}." nil)
 (def ^:private ^:dynamic *next* "The next instruction's address, or its name while it is not known." 'next)
 (def ^:private ^:dynamic *pc* "The instruction's address, the same." 'pc)
 (def ^:dynamic *mutant* "A deliberate fault (the controls'), a keyword, or nil." nil)
@@ -118,12 +121,16 @@
           v (let [[c at w how nan] v] [c at w (= how :keep) (when (= how :box) nan)])
           (contains? (:cells *t*) r) [r 0 nil false]
           :else (refuse :register r " has no cell in " (:isa *t*) "'s table"))))
-(defn- width-type [w] (case (long w) 8 'u8 16 'u16 32 'u32))
+(defn- width-type [w] (case (long w) 8 'u8 16 'u16 32 'u32 64 'u64))
 (defn- wide-cell? [c] (= 128 (first (types (get (:cells *t*) c)))))
 (defn- read-place [r]
   (let [[c at w _ box :as p] (place r)]
     (cond (nil? p) 0
           (= c :next) *next*
+          (contains? *known* c) (let [v (long (get *known* c))]
+                                   (cond (nil? w) v
+                                         (and box (not= -1 (bit-shift-right v (long w)))) box
+                                         :else (norm (width-type w) (bit-shift-right v (long at)))))
           (nil? w) c
           ;; A6: a boxed view reads its bits when the rest of the cell is all ones, and the table's NaN when it is not
           box (list 'if (list 'eq 'u64 (list 'shr 'u64 c w) (dec (bit-shift-left 1 (- 64 (long w))))) (list 'cv (width-type w) c) box)
@@ -346,19 +353,19 @@
 
 (defn instance
   "What the instruction INSN with the operands OPS and the modifiers MODS does: its row's statements, the operands, definitions and
-  numbers in place. AT: {:pc N :next N}, the addresses of it and of what follows it, where they are known. An operand :target is an address
-  whole: a register that is the next instruction's address (RIP) beside it stands for nothing, 0."
+  numbers in place. AT: {:pc N :next N :target N :known {CELL NUMBER}}, the addresses of it, of what follows it and of its :target, and cells' values, where they are
+  known. An operand :target is an address whole: a register that is the next instruction's address (RIP) beside it stands for nothing, 0."
   ([t insn ops] (instance t insn ops nil nil))
   ([t insn ops mods at]
    (let [rs (or (get (:rows t) insn) (refuse :meaning insn " has no row in " (:isa t) "'s table"))
          mods (set (map (comp symbol name) mods))
-         ops (if (some #{:target} ops) (mapv #(when-not (= :next (get (:views t) %)) %) ops) ops)
+         ops (if (some #{:target} ops) (mapv #(cond (= :next (get (:views t) %)) nil (= :target %) (:target at :target) :else %) ops) ops)
          r (some (fn [r] (when (= mods (:mods r)) (when-let [env (matches t (:ops r) ops)] [r env]))) rs)]
      (when-not r
        (if (some #(= mods (:mods %)) rs)
          (refuse :meaning insn " has no row for the operands " (k/pr-data (vec ops)))
          (refuse :meaning insn " has no row with the modifiers " (k/pr-data (vec (sort mods))))))
-     (binding [*t* t *temps* (atom 0) *next* (or (:next at) 'next) *pc* (or (:pc at) 'pc)]
+     (binding [*t* t *temps* (atom 0) *next* (or (:next at) 'next) *pc* (or (:pc at) 'pc) *known* (:known at)]
        (let [ss (stmts (merge (:params (first r)) (second r))
                        (:body (first r)))
              ts (atom #{})]
@@ -374,6 +381,7 @@
   (let [probes (keep (fn [ty] (first (filter #(= ty (get (:cells t) %)) (:order t)))) '[u64 u128])]
     (seq
      (concat
+      (for [c (concat (keys (:mode (:float t))) (:sticky (:float t))) :when (not (contains? (:cells t) c))] (str ":float: " c " is no cell"))
       (for [[v x] (:views t)
             :when (not (or (#{:zero :next} x)
                            (and (vector? x) (= 4 (count x)) (contains? (:cells t) (first x)) (#{:zero :keep} (nth x 3)))
@@ -458,7 +466,7 @@
   (let [before s
         ev (fn ev [st e]
              (cond (or (integer? e) (keyword? e)) e
-                   (symbol? e) (get before e)
+                   (symbol? e) (let [v (get before e)] (if (= :undefined v) (refuse :undefined e " is read, and has no defined value") v))
                    :else
                    (let [[h a b c] e]
                      (case h
