@@ -4425,7 +4425,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   the words), in every run and over the library's bodies too, and refuses nothing: over code rustc accepts each line is a
   false one. **Controls** (c2r_types_controls): probes t01-t35, one wrong program a site, its refusal held to the code, the
   site's words and the two types, so a site unchecked or checked by another fails; t00, the silent places together, ready;
-  t36 and t37, below, and t38, their legal twins; the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
+  t36 and t37, below, and t38, their legal twins; t39, a path's call by a parameter's one bound; the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
   rustc refused (c2r-abort-plain.c, c2r-tu-panic.c). **As measured** (the VM, 2026-12-20): c2r-sample's 74 printed programs
   ready with it on, the p, q, r, s, u and h probes as without it, the six programs rustc refused and nine written for the
   task each refused with the code expected; core-essential's 567 bodies, 0 lines reported (34 lines over core::bool's five
@@ -4641,9 +4641,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   Display`, `Box<T>: Copy`), a projection's of a type (`T: Tr<A = u8>` met by u8, a local trait's too), a projection in the self type
   (`W<T, T::A>`), `Fn()` of a fn pointer, an auto trait's of a local type that lacks it; E0277 of a type whose fields the library's
   interface lacks (HashMap), of an extern type, and E0275; E0496 of a closure's `for<'a>`; E0432 and E0433 of an import nothing uses,
-  or of a library's module; a `use $p;` whose $p is a path (its name stays unresolved); a method of a trait of the
-  program's that is not in scope (E0599), the second of two globbed traits of one name among them (rustc 1.99.1 takes the first glob's, with a lint):
-  typeck takes every trait of the crate as in scope, so where two of them give a type one method name it may take the other than rustc; a nested
+  or of a library's module; a `use $p;` whose $p is a path (its name stays unresolved); a nested
   binder's E0316; an item of another kind than the trait's (E0324, E0323, E0325).
   **Decision (not ruled; the recommended option, built):** the item checks only in a run with no record, where the front is the
   judge; with a record rustc has judged and the collection's types would be asked for nothing.
@@ -4664,12 +4662,52 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   these scopes (`new-node`) grows with the items macros make, and a `macro` item's text is looked up first among the names it gives
   itself, which nothing else sees, then where the item is. A name not found where macro calls still wait is looked up again after
   them (`after-calls`), as rustc defers such a call; one found nowhere then is refused, `cannot find macro`, in a program (a library's
-  file takes the last of the name, as before). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
+  file takes the last of the name, as before; where a module's file is not read, std's of the name, else the gap by its own words). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
   a call whose macro would be another with the whole crate expanded (`check-asked!`, rustc's finalize_macro_resolutions). Left, taken
   where rustc refuses: two macro_rules! of one name both from macros' output (E0659, the review's t09); a macro of
   std's name, `vec`, by the glob of a module that a macro made (E0659, r07); a #[macro_export] macro of a macro's output named by its
   absolute path (rustc's lint macro_expanded_macro_exports_accessed_by_absolute_paths, denied by default, u03). The judge: macros.rs (127 programs, the
   macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
+- **A method by the traits in scope** (rust-traits-1223; rustc_hir_typeck's method/probe.rs, rustc_resolve's traits_in_scope): typeck
+  took every trait of the crate as in scope, so of two that give a type one method name it could call another one than rustc, with no
+  word. resolve now notes, at each method call and each type-relative path, the traits its place sees (`note-traits!`): the module's
+  own and imported (a name, `as _`, a glob by its visibility and shadowing), the enclosing blocks' the same way, the prelude of the
+  edition (none under `#![no_implicit_prelude]`); lower carries them to the node and typeck asks these alone (`traits-in-scope`,
+  `*call-scope*`), with the trait of the impl the body is in, through the items nested in it (`impl-trait`). The same note says what a
+  path's last segment is looked up in (`:base`), so `<X as T>::k` and `m::S::v` take the innermost block's import.
+  **The candidates** are rustc's, one list for a call and for a path (`inherent-candidates`, `pick`): at each step first the inherent
+  ones of *every* autoderef step (its inherent impls, a type parameter's bounds, a trait object's principal and supertraits, in scope
+  or not; an associated type has none), then the traits in scope. An inherent impl one of whose clauses surely fails is none
+  (`bounds-may-hold?`; a type not known yet, or a goal the front does not decide, may hold), nor an inherent item private to another
+  module (`seen-item?`), nor std's private ones; std's unstable ones are passed over while a stable one is found (`stable-first`), but
+  under their `#![feature]`; nor, by value, IntoIterator's for an array before edition 2021 and for a boxed slice before 2024. What is
+  private or unstable in std is `arbace/rust/front/std_hidden.ae`, written from the pinned rustc's metadata by `tools/rshidden`
+  (std-iface.edn does not say; its writer's sources key the oracle's records, so it has a tool of its own). Several bounds of one trait
+  leave its arguments open, for an argument or the expected type to decide: E0283 if nothing does, E0277 if none fits; an associated
+  type in the method's signature stays open with them (`fitting-projection`, `open-projections`), an associated type's
+  or a trait object's by its supertraits' clauses too. A blanket impl gives a type parameter nothing where the parameter's bounds do not meet its clauses (`in-scope-impls`);
+  a clause of the environment is asked for a concrete type as for a parameter (`where u64: From<X>`). Several
+  candidates of different traits or impls are E0034 (under `#![feature(supertrait_item_shadowing)]` the one that has the others above
+  it); none, E0599 with the trait or the impl that would give it, or E0624; refused in a run with no record alone. Where a scope is
+  not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
+  That file's names are std's impls by number, so it holds the digest of the std-iface.edn it was made with, and a program is refused by
+  name under another (`check-pin!`; dup-check's control).
+  **Limits.** Silent, another function called: a macro called twice in one function, a type's name in it meaning another type at each
+  call by a block's import, takes the last call's for both, the name written in the macro or passed to it. With
+  `macro_rules! mm { ($t:ident) => { $t::v() } }`, `use a::S;` and `a::S::v` 1, `a::b::S::v` 2, `mm!(S) * 10 + { use a::b::S; mm!(S) }` is
+  12 and 22 here. A trait's import differing so is told apart.
+  A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
+  `X: Put<u8>`, E0308), which is the types check's to refuse (t39), so taken where that is off, as every E0308; two bounds of one trait
+  apart by lifetimes only (E0283); `d.sz()` on a `&dyn D` where `sz` has `where Self: Sized`; a call whose arguments' count or
+  clauses are wrong once its function is found (`St::mf()`, E0061; `x.sort()` of a `Vec<St>`, `St` not Ord, E0277).
+  Another code: a private associated const by a path is E0599, rustc's E0624.
+  A program refused, or stopped by name: `*mut T` has not `*const T`'s methods (E0599); no autoderef through a parameter's
+  `Deref<Target = [i32]>`; `A: Add<B>, A::Output: Add<B, Output = A::Output>` ends the stack; two bounds of one trait on a returned
+  `impl Get<u8> + Get<u16>`; a trait alias brings no methods (unstable in rustc); a derive on an item of a function's block gives no
+  impl; codegen has no layout for a `move` closure made in a generic function.
+  The judge: b54,
+  27 modules each telling which method ran, b61, b63 to b68, b75 and b77 to b84, taken, b55 to b60, b62, b69 to b74 and b76, refused (c2r_mutability_controls);
+  by hand `test/core/k2/probes/callees.bash FILE...`, every body's callees beside rustc's own MIR's.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
