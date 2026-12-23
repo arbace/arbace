@@ -1,0 +1,431 @@
+#!/bin/bash
+# bin/core-kernel bound-diff: random programs over CR8's boundary (doc/core/SPEC.md §53). arbace.kernel.bounddiff draws each
+# program, chains of managed worlds handing a value along (Scheme, OCaml, JavaScript, Python; C the flat world beside them), and
+# is its reference: what each world prints as it checks its argument and its result against its own literals, and where the SPEC
+# says a world cannot hold a value, or names an error's, a handle's or the depth's trap, that trap, named by what traps. The sides
+# are dumped as bound-dump dumps quartet's (boundrun bdiff-dump: si's dumper and jsi's lowering; bin/pyi ir; the native OCaml
+# typer over duo-stdlib; flat.c by ci), each program's text and its Go unit generated as bound-gen generates quartet's (the
+# checkout's units.ae untouched: the batch's units one file beside a copy of coreunits' print), one boundrun built a batch, each
+# program run on each road and judged as wasm-diff judges: a missing row, an extra one, a crash and a throw are faults; a refusal
+# is the SPEC's by name, its text the check's (bin/lib/core/bound-diff-judge).
+#
+# Usage: bin/core-kernel bound-diff [--families F,...] [--seeds A-B] [--count N] [--roads R,...] [--work DIR] [--plant P]
+#                                   [--batch N] [--jobs J] [--keep] [--hs DIR]
+#        bin/core-kernel bound-diff --kept [--record]
+#   --families  scalars,strings,aggregates,errors,callbacks,handles,depth (the default: all)
+#   --seeds     A-B, one or A,B,... (default 1)  --count  chains a program (default 24; depth's at most 3)
+#   --roads     core,composed,compiled (default core,composed; compiled: the sides by managedc, as bound-build --compiled)
+#   --work      the work directory (default .tmp/bound-diff/run)
+#   --plant P   a planted fault: sign-ext, nul-cut, nan-payload, nan-canon, none-default (the boundary's, in this build's copy of
+#               coreworlds' print), unchanged-hop (the generator's): the set must report a fault
+#   --batch N   programs a build (default 40)   --jobs J  the steps run at once (default 3)
+#   --hs DIR    the Haskell programs (§53.7) over their dumps DIR/PROG/PROG-hs (the roads core and composed)
+#   --keep      the programs' bulky files kept (texts, dumps, units); by default deleted once judged, the rows and chains kept
+#   --kept      the kept check, no build and no run (below); --kept --record makes its fixtures by runs (the kept set clean on both
+#               roads, each plant caught by some program of it)
+# Environment: BOUND_DIFF_CORE, the core build to link (default .tmp/core-bound, built --ensure); BOUND_DIFF_SNAP, a directory
+# holding a snapshot of arbace/kernel/bounddiff.ae and tools/boundrun/*.go to use in their place (a long run's, while the checkout
+# changes under it).
+# Output: a row a program and road (`ok`, `FAULT` with the first differing row), the refusals' rows, a summary; status 1 on a fault.
+set -euo pipefail
+# A pipe's first lines are taken by sed -n, never head: under pipefail a writer head leaves early dies of SIGPIPE (status 141),
+# and set -e ended the kept check there at random (twice on 2026-12-23, after its hs-sources control).
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+fams=scalars,strings,aggregates,errors,callbacks,handles,depth seeds=1 count=24 roads=core,composed work=$root/.tmp/bound-diff/run plant=""
+batch=40 jobs=3 keep="" kept="" hsdir="" libs=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --families) fams=$2; shift 2 ;;
+    --seeds) seeds=$2; shift 2 ;;
+    --count) count=$2; shift 2 ;;
+    --roads) roads=$2; shift 2 ;;
+    --work) work=$2; shift 2 ;;
+    --plant) plant=$2; shift 2 ;;
+    --batch) batch=$2; shift 2 ;;
+    --jobs) jobs=$2; shift 2 ;;
+    --keep) keep=1; shift ;;
+    --hs) hsdir=$(cd "$2" && pwd) || exit 2; shift 2 ;;
+    --kept) kept=check; shift ;;
+    --record) [ "$kept" = check ] || { echo "bound-diff: --record goes after --kept" >&2; exit 2; }; kept=record; shift ;;
+    *) echo "usage: bin/core-kernel bound-diff [--families F,...] [--seeds A-B] [--count N] [--roads R,...] [--work DIR] [--plant P] [--batch N] [--jobs J] [--keep] | --hs DIR | --kept [--record]" >&2; exit 2 ;;
+  esac
+done
+case $plant in ""|sign-ext|nul-cut|nan-payload|nan-canon|none-default|unchanged-hop) ;; *) echo "bound-diff: no plant $plant (sign-ext, nul-cut, nan-payload, nan-canon, none-default, unchanged-hop)" >&2; exit 2 ;; esac
+[ "$kept" != record ] || work=$root/.tmp/bound-diff/kept-record
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+if [ "$kept" = check ]; then out=""
+elif [ -n "${BOUND_DIFF_CORE:-}" ]; then out=$BOUND_DIFF_CORE
+else
+  out=$root/.tmp/core-bound
+  "$root/bin/lib/core/bound-build" --ensure > "$TMPDIR/bound-diff-build.log" 2>&1 || { tail -5 "$TMPDIR/bound-diff-build.log" >&2; exit 1; }
+fi
+snap=${BOUND_DIFF_SNAP:-}
+brsrc=$root/tools/boundrun
+[ -z "$snap" ] || brsrc=$snap/tools/boundrun
+case $work in /*) ;; *) work=$root/$work ;; esac
+case $work in "$root"/*) rel=${work#"$root"/} ;; *) echo "bound-diff: the work directory must be under the checkout" >&2; exit 2 ;; esac
+mkdir -p "$work"
+# the generator: the checkout's namespace, or the snapshot's loaded in its place
+tool() {
+  local pre=()
+  [ -z "$snap" ] || pre=(-e "(do (load-file \"$snap/arbace/kernel/bounddiff.ae\") (dosync (commute @#'arbace.core/*loaded-libs* conj 'arbace.kernel.bounddiff)) nil)")
+  arbace_tool "${pre[@]}" -m "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|^WARNING: .* already refers to' >&2)
+}
+# the kept check (doc/core/SPEC.md §53; core-bound's, by bin/core-kernel bound-sample bdiff): one seed a family as
+# test/core/bound/bdiff/kept.tsv names it (FAMILY SEED COUNT), with no build and no run, under 30 s. The generator draws the
+# programs again, each file the digest kept.sha256 holds (the sides' texts, the reference, the chains, the refusals); the rows a
+# run of each road recorded (bdiff/P.ROAD.out, --kept --record) judged against the reference again, and the refused chains' rows of
+# the check (P.refusals.out); then the controls, each a fault: every plant's recorded rows (P.PLANT.out: the run with the planted
+# fault, sign-ext, nul-cut, nan-payload, nan-canon, none-default, unchanged-hop), each found by its own first fault (P.PLANT.first,
+# a51b's F4), a row dropped from a clean run's, two rows swapped and one doubled (F2), a trap's text changed in one; and the judge's
+# mutants (ref-rows, drop-row, refusal-text, order-blind), each passing some control, so seen. The plants' rows are recorded (by
+# --record): a plant is run against today's boundary only by --record or --plant.
+fx=$root/test/core/bound/bdiff
+plants="sign-ext nul-cut nan-payload nan-canon none-default unchanged-hop"
+# the Haskell programs (§53.7): two seeds a family, seed 1 with Haskell at hop 1 and seed 2 at hop 0; 24 chains, depth's 3
+hs_specs() { local f c; for f in scalars strings aggregates errors callbacks handles depth; do c=24; [ $f != depth ] || c=3; echo "$f:1:$c:1 $f:2:$c:0"; done; }
+kept_specs() { awk '$1 !~ /^#/ && NF == 3 {print $1 ":" $2 ":" $3}' "$fx/kept.tsv"; }
+kept_check() {
+  local w=$root/.tmp/bound-diff/kept bad=0 p f s c r v m n pl ctl=() specs
+  rm -rf "$w"; mkdir -p "$w/controls"
+  specs=$(kept_specs)
+  tool arbace.kernel.bounddiff gen-list "$root" ".tmp/bound-diff/kept" $specs $(hs_specs) > "$w/gen.log"
+  if (cd "$w" && sha256sum -c --quiet "$fx/kept.sha256") > "$w/sha.log" 2>&1; then
+    echo "   ok   kept: the generator's $(grep -c '' "$fx/kept.sha256") files as recorded"
+  else echo "   FAIL kept: the generator's files differ from test/core/bound/bdiff/kept.sha256: $(grep -v ': OK$' "$w/sha.log" | sed -n 1,2p | tr '\n' ' ')"; bad=1; fi
+  for spec in $specs; do
+    IFS=: read -r f s c <<< "$spec"; p=${f:0:2}$s
+    # the floor (as run_one's): a kept program none of whose chains runs is a failure; which chains run and which are refused, by
+    # the SPEC's name, is pinned by P.chains' and P.refused's digests (kept.sha256)
+    [ "$(grep -c '' "$w/$p/$p.chains" || true)" -ge 1 ] || { echo "   FAIL kept $p: no chain of it runs (every one refused by name)"; bad=1; }
+    for r in core composed; do
+      if v=$("$root/bin/lib/core/bound-diff-judge" "$w/$p/$p.expect" "$fx/$p.$r.out" 0); then echo "   ok   kept $p $r: $v"
+      else echo "   FAIL kept $p $r: $v"; bad=1; fi
+    done
+    if [ -s "$w/$p/$p.refusals" ]; then
+      if v=$("$root/bin/lib/core/bound-diff-judge" --unordered "$w/$p/$p.refusals" "$fx/$p.refusals.out" 0); then echo "   ok   kept $p refusals: $v"
+      else echo "   FAIL kept $p refusals: $v"; bad=1; fi
+    fi
+    # the controls: each plant's recorded rows; a clean run's last row dropped; a trap's text changed
+    # a chain refused instead of run (its rows gone from a clean run's), a refused chain run instead (rows of its own added), a
+    # refusal gone from the check's rows (judged as they are, unordered): each a fault (main's question, 12-23)
+    k=$(sed -n '1s/^{.* :k \([0-9]*\) .*/\1/p' "$w/$p/$p.chains")
+    grep -v "^$k " "$fx/$p.core.out" > "$w/controls/$p.refuse-one.out"; ctl+=("$p refuse-one $w/$p/$p.expect $w/controls/$p.refuse-one.out")
+    if [ -s "$w/$p/$p.refused" ]; then
+      k=$(sed -n '1s/^{.* :k \([0-9]*\) .*/\1/p' "$w/$p/$p.refused")
+      { cat "$fx/$p.core.out"; echo "$k 1 arg ok"; } > "$w/controls/$p.unrefuse-one.out"; ctl+=("$p unrefuse-one $w/$p/$p.expect $w/controls/$p.unrefuse-one.out")
+      sed '1d' "$fx/$p.refusals.out" > "$w/controls/$p.refusal-gone.out"; ctl+=("$p refusal-gone $w/$p/$p.refusals $w/controls/$p.refusal-gone.out u")
+    fi
+    for pl in $plants; do [ ! -f "$fx/$p.$pl.out" ] || ctl+=("$p $pl $w/$p/$p.expect $fx/$p.$pl.out"); done
+    sed '$d' "$fx/$p.core.out" > "$w/controls/$p.drop-row.out"; ctl+=("$p drop-row $w/$p/$p.expect $w/controls/$p.drop-row.out")
+    if grep -q ' trap ' "$fx/$p.core.out"; then
+      awk '!d && / trap [^:]*: / {sub(/: .*/, ": a text the SPEC does not name"); d = 1} 1' "$fx/$p.core.out" > "$w/controls/$p.refusal-text.out"
+      ctl+=("$p refusal-text $w/$p/$p.expect $w/controls/$p.refusal-text.out")
+    fi
+  done
+  # the Haskell programs (§53.7): their dumps, test/core/bound/bdiff/hs/PROG (the pinned GHC's, made where it may run), held to the
+  # sources the generator writes now; their recorded rows (bound-diff --hs's runs) judged against the reference drawn now. The
+  # control hs-sources: a module's sum changed, which the check must find
+  local nhs=0
+  for spec in $(hs_specs); do
+    IFS=: read -r f s c a <<< "$spec"; p=${f:0:2}h$s
+    [ "$(grep -c '' "$w/$p/$p.chains" || true)" -ge 1 ] || { echo "   FAIL kept $p: no chain of it runs (every one refused by name)"; bad=1; }
+    if (cd "$w/$p/$p-hs" && sha256sum -c --quiet "$fx/hs/$p/sources.sha256") > "$w/$p/sources.log" 2>&1; then nhs=$((nhs + 1))
+    else echo "   FAIL kept $p: its Haskell sources are not those its dumps were made from (bdiff/hs/$p/sources.sha256): $(head -1 "$w/$p/sources.log")"; bad=1; fi
+    for r in core composed; do
+      if v=$("$root/bin/lib/core/bound-diff-judge" "$w/$p/$p.expect" "$fx/hs/$p.$r.out" 0); then echo "   ok   kept $p $r: $v"
+      else echo "   FAIL kept $p $r: $v"; bad=1; fi
+    done
+    if [ -s "$w/$p/$p.refusals" ]; then
+      if v=$("$root/bin/lib/core/bound-diff-judge" --unordered "$w/$p/$p.refusals" "$fx/hs/$p.refusals.out" 0); then echo "   ok   kept $p refusals: $v"
+      else echo "   FAIL kept $p refusals: $v"; bad=1; fi
+    fi
+  done
+  echo "   ok   kept: $nhs Haskell program(s)' sources those their dumps were made from"
+  p=$(hs_specs | sed -n 1p); p=${p:0:2}h1
+  sed '$s/^......../deadbeef/' "$fx/hs/$p/sources.sha256" > "$w/controls/hs-sources.sha256"
+  if (cd "$w/$p/$p-hs" && sha256sum -c --quiet "$w/controls/hs-sources.sha256") > /dev/null 2>&1; then
+    echo "   FAIL kept control $p hs-sources: a module's sum changed, the check still passes"; bad=1
+  else echo "   ok   kept control $p hs-sources: a module's sum changed, found"; fi
+  # the reference side's own controls (harness rule 5): a reference that says another row, one missing, one empty, each judged a
+  # fault by name against a clean run's rows
+  p0=$(kept_specs | sed -n 1p); p0=${p0%%:*}; p0=${p0:0:2}$(kept_specs | sed -n 1p | cut -d: -f2)
+  sed '1s/$/ (a row no route prints)/' "$w/$p0/$p0.expect" > "$w/controls/ref-line.expect"
+  : > "$w/controls/ref-empty.expect"
+  ctl+=("$p0 ref-line $w/controls/ref-line.expect $fx/$p0.core.out" "$p0 ref-missing $w/controls/no-such.expect $fx/$p0.core.out"
+        "$p0 ref-empty $w/controls/ref-empty.expect $fx/$p0.core.out" "$p0 nul-row $w/$p0/$p0.expect $w/controls/nul-row.out")
+  # a route that joined two rows with a NUL in place of the newline: a fault by name (§53.5 (f))
+  { head -1 "$fx/$p0.core.out" | tr -d '\n'; printf '\000'; tail -n +2 "$fx/$p0.core.out"; } > "$w/controls/nul-row.out"
+  # the rows' order (a51b's F2): a clean run's first two neighbouring rows that differ swapped, and its second row doubled, each a
+  # fault (the judge compares a run's rows in order; its mutant order-blind must pass the swap)
+  awk '{ r[NR] = $0 } END { s = 0; for (i = 1; i < NR; i++) if (r[i] != r[i + 1]) { s = i; break }
+                            for (i = 1; i <= NR; i++) print (i == s ? r[i + 1] : i == s + 1 && s ? r[s] : r[i]) }' "$fx/$p0.core.out" > "$w/controls/swap-rows.out"
+  awk '{ print } NR == 2 { print }' "$fx/$p0.core.out" > "$w/controls/double-row.out"
+  ctl+=("$p0 swap-rows $w/$p0/$p0.expect $w/controls/swap-rows.out" "$p0 double-row $w/$p0/$p0.expect $w/controls/double-row.out")
+  for pl in $plants; do
+    n=$(printf '%s\n' "${ctl[@]}" | awk -v k="$pl" '$2 == k' | wc -l)
+    [ "$n" -gt 0 ] || { echo "   FAIL kept: no program of the kept set catches the plant $pl (no bdiff/P.$pl.out)"; bad=1; }
+  done
+  local caught=0 seen
+  for x in "${ctl[@]}"; do
+    read -r p m e o u <<< "$x"
+    if v=$("$root/bin/lib/core/bound-diff-judge" ${u:+--unordered} "$e" "$o" 0); then echo "   FAIL kept control $p $m: judged clean: $v"; bad=1
+    elif [[ $m == ref-missing || $m == ref-empty ]] && [[ $v != "the reference "* ]]; then echo "   FAIL kept control $p $m: not named as the reference's: $v"; bad=1
+    elif [[ $m == nul-row ]] && [[ $v != "a NUL in "* ]]; then echo "   FAIL kept control $p $m: not named as a NUL: $v"; bad=1
+    # a plant's rows must be found by the plant's own first fault, the one recorded with them (a51b's F4), not by another
+    elif [[ " $plants " == *" $m "* ]] && [ "$v" != "$(cat "$fx/$p.$m.first" 2> /dev/null)" ]; then
+      echo "   FAIL kept control $p $m: not the plant's own fault (bdiff/$p.$m.first): $v"; bad=1
+    else caught=$((caught + 1)); fi
+  done
+  echo "   ok   kept: $caught of ${#ctl[@]} control(s) found (by kind: $(printf '%s\n' "${ctl[@]}" | awk '{print $2}' | sort | uniq -c | awk '{printf "%s %s, ", $2, $1}' | sed 's/, $//'))"
+  for m in ref-rows drop-row refusal-text order-blind; do
+    seen=""
+    for x in "${ctl[@]}"; do
+      read -r p mm e o u <<< "$x"
+      if BOUND_DIFF_JUDGE_MUTANT=$m "$root/bin/lib/core/bound-diff-judge" ${u:+--unordered} "$e" "$o" 0 > /dev/null; then seen="$p $mm"; break; fi
+    done
+    if [ -n "$seen" ]; then echo "   ok   kept: the judge's mutant $m seen ($seen judged clean under it)"
+    else echo "   FAIL kept: the judge's mutant $m unseen: every control still a fault"; bad=1; fi
+  done
+  [ $bad = 0 ] && echo "bound-diff --kept: ok" || echo "bound-diff --kept: FAIL"
+  return $bad
+}
+if [ "$kept" = check ]; then kept_check; exit; fi
+# the seeds: A-B, one, or a list A,B,... (the programs a generator's cure changed, §53.5: the others keep their verdict)
+if [[ $seeds == *,* ]]; then seedlist=${seeds//,/ }; else lo=${seeds%-*} hi=${seeds#*-}; seedlist=$(seq "$lo" "$hi"); fi
+# the flat world: the same C for every program, made once
+if [ ! -s "$work/flat.nodes" ]; then
+  tool arbace.kernel.bounddiff flat "$work/flat.c"
+  (cd "$work" && CI_NO_MUSL=1 "$root/bin/ci" nodes flat.c -o flat.nodes) > "$work/flat.log" 2>&1 || { tail -5 "$work/flat.log" >&2; exit 1; }
+fi
+runs=0 faults=0 nref=0 nprog=0
+# one program's sides prepared (by xargs, --jobs at once): Scheme's dump and JavaScript's IR, Python's IR
+side_dumps() {
+  local p=$1 d=$work/$1
+  cp "$work/flat.nodes" "$d/flat.nodes"
+  (cd "$root" && timeout 300 "$out/boundrun" bdiff-dump "$rel/$p/$p.core" "$rel/$p/$p.dump" "$rel/$p/$p.jsir") > "$d/dump.log" 2>&1 \
+    || { echo "bound-diff: $p: the dump failed: $(tail -1 "$d/dump.log")" >&2; return 1; }
+  "$root/bin/pyi" ir "$d/$p.py" "$d/$p.pyir" > "$d/pyir.log" 2>&1 || { echo "bound-diff: $p: pyi ir failed: $(tail -1 "$d/pyir.log")" >&2; return 1; }
+}
+# one program run on one road, and judged
+run_one() {
+  local p=$1 r=$2 o=$work/$1/$2 st=0 v
+  (cd "$root" && timeout 600 "$work/build/boundrun" bdiff "$p" "$rel/$p/$p.core" "$r" --facts "$o.facts" ${libs:+--libs "$libs"}) > "$o.out" 2> "$o.err" < /dev/null || st=$?
+  echo "$st" > "$o.status"
+  # a floor (a51b's reading): a program none of whose chains runs (every one refused by name) judges only the flat world's row
+  if [ "$(grep -c '' "$work/$p/$p.chains" || true)" -lt 1 ]; then echo "   FAULT $p $r: no chain of it runs (every one refused by name): nothing of the boundary judged"
+  elif v=$("$root/bin/lib/core/bound-diff-judge" "$work/$p/$p.expect" "$o.out" "$st" "$o.err"); then echo "   ok   $p $r: $v"
+  else echo "   FAULT $p $r: $v"; fi
+}
+# one program's managed sides compiled (the road compiled, doc/core/SPEC.md §36.22), as bound-build --compiled compiles the
+# programs' of test/core/bound: Scheme's, OCaml's and JavaScript's by managedc's bound verbs, Python's by its emit; a side the
+# compiler refuses (status 3, "refused: ...") left to its evaluator by name; any other failure is the program's fault. Writes
+# compiled.imports and compiled.glue in the program's directory.
+compile_sides() {
+  local p=$1 d=$work/$1 src=$work/build/src c st why nm imps="" glue="" said=""
+  mctool() { arbace_tool -m "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2); }
+  # a crop's unit of NAME.core, its lines from its (core/unit ...) to the next unit's: by grep -a and sed, which keep a string's NUL
+  # bytes (busybox's awk reads a NUL as a line's end: the compiled road's strings lost theirs, §53.5 (f))
+  unitof() {
+    local s e
+    s=$(grep -a -n '^(core/unit ' "$d/$p.core" | grep -a -F ":crop :$1 " | sed -n 1p | cut -d: -f1)
+    [ -n "$s" ] || return 0
+    e=$(grep -a -n '^(core/unit ' "$d/$p.core" | cut -d: -f1 | awk -v s="$s" '$1 > s {print $1 - 1; exit}')
+    sed -n "$s,${e:-\$}p" "$d/$p.core"
+  }
+  refusal() { [ "$2" = 3 ] && grep -m1 '^refused: ' "$1" | sed 's/^refused: managedc: //; s/^refused: //; s/\\/\\\\/g; s/"/\\"/g'; }
+  glue+=$'\t'"compiledSides[\"$p\"] = &compiledSide{refused: map[string]string{}}"$'\n'
+  for c in scheme ocaml js; do
+    unitof $c > "$d/c-$c.core"
+    st=0
+    case $c in
+      scheme) mctool arbace.kernel.managedc.scheme bound "$root" "$d/c-$c.core" "$src" "arbace/boundc/$p/scheme" > "$d/c-$c.log" 2>&1 || st=$? ;;
+      ocaml) nm=$(grep -a -o -m1 'setglobal [A-Za-z0-9_]*!' "$d/$p.ae" | sed 's/setglobal //; s/!$//')
+             mctool arbace.kernel.managedc.ocaml bound "$root" "$d/c-$c.core" "$src" "arbace/boundc/$p/ocaml" "$nm" > "$d/c-$c.log" 2>&1 || st=$? ;;
+      js) mctool arbace.kernel.managedc.js bound "$root" "$d/c-$c.core" "$src" "arbace/boundc/$p/js" "$rel/$p/$p.js" > "$d/c-$c.log" 2>&1 || st=$? ;;
+    esac
+    if [ $st = 0 ]; then
+      imps+=$'\t'"${p}_$c \"arbace/boundc/$p/$c\""$'\n'
+      case $c in
+        scheme) glue+=$'\t'"compiledSides[\"$p\"].scheme, compiledSides[\"$p\"].schemeFns = ${p}_scheme.Main, ${p}_scheme.Entered"$'\n' ;;
+        ocaml) glue+=$'\t'"compiledSides[\"$p\"].ocamlFns = ${p}_ocaml.Entered"$'\n' ;;
+        js) glue+=$'\t'"compiledSides[\"$p\"].js, compiledSides[\"$p\"].jsFns = ${p}_js.Attach, ${p}_js.Entered"$'\n' ;;
+      esac
+    elif why=$(refusal "$d/c-$c.log" $st) && [ -n "$why" ]; then
+      glue+=$'\t'"compiledSides[\"$p\"].refused[\"$c\"] = \"$why\""$'\n'; said+=" $c refused: $why;"
+    else echo "bound-diff: $p's $c side not compiled: $(tail -1 "$d/c-$c.log")" >&2; return 1; fi
+  done
+  unitof python > "$d/c-python.core"
+  printf '%s\t%s\n' "$d/$p.pyir" "$d/c-python.core" > "$d/c-python.list"
+  mctool arbace.kernel.managedc.python bound "$root" "$src" "$d/c-python.list" > "$d/c-python.log" 2>&1 \
+    || { echo "bound-diff: $p's Python side not compiled: $(tail -1 "$d/c-python.log")" >&2; return 1; }
+  if grep -q '^refused' "$d/c-python.log"; then
+    why=$(grep -m1 '^refused' "$d/c-python.log" | cut -f2 | sed 's/\\/\\\\/g; s/"/\\"/g')
+    glue+=$'\t'"compiledSides[\"$p\"].refused[\"py\"] = \"${why:-refused}\""$'\n'; said+=" py refused: $why;"
+  else
+    imps+=$'\t'"_ \"$(cut -f1 "$d/c-python.log" | grep '^arbace/pymc/m')\""$'\n'
+    glue+=$'\t'"compiledSides[\"$p\"].py = true"$'\n'
+  fi
+  printf '%s' "$imps" > "$d/compiled.imports"; printf '%s' "$glue" > "$d/compiled.glue"
+  [ -z "$said" ] || echo "bound-diff: $p compiled:$said"
+}
+export -f side_dumps run_one compile_sides arbace_tool; export root work rel out libs
+# a planted fault in the boundary: a patch of this build's copy of coreworlds' print, never of the checkout
+plant_patch() { # FILE SED: the patch, which must change the file
+  local f=$b/go/coreworlds/$1 before
+  before=$(sha256sum "$f"); sed -i "$2" "$f"
+  [ "$(sha256sum "$f")" != "$before" ] || { echo "bound-diff: the plant $plant changed nothing in $1" >&2; exit 1; }
+}
+do_batch() { # SPEC...: FAMILY:SEED:COUNT, a program each, built and run as one batch
+  local spec f s c p progs="" i=0 n shares=() glue="" t rows v tag
+  for spec in "$@"; do IFS=: read -r f s c a <<< "$spec"; p=${f:0:2}${a:+h}$s; progs+=" $p"; rm -rf "${work:?}/$p"; done
+  tag=${progs# }; tag=${tag%% *}
+  BOUND_DIFF_PLANT=$plant tool arbace.kernel.bounddiff gen-list "$root" "$rel" "$@" > "$work/gen-$tag.log"
+  sed -n 's/^bounddiff: //p' "$work/gen-$tag.log"
+  # --hs: each Haskell program's dumps (the pinned GHC's, made where it may run: §53.7), held to the sources they were dumped from
+  if [ -n "$hsdir" ]; then
+    for p in $progs; do
+      src=$hsdir/$p/$p-hs; [ -d "$src" ] || src=$hsdir/$p
+      cp "$src/"*.stg.ae "$src/sources.sha256" "$work/$p/$p-hs/" 2> /dev/null \
+        && { [ -f "$work/$p/$p-hs/Bound.stg.ae" ] || cp "$root/test/core/bound/quintet-hs/Bound.stg.ae" "$work/$p/$p-hs/"; } \
+        && (cd "$work/$p/$p-hs" && sha256sum -c sources.sha256) > "$work/$p/sources.log" 2>&1 \
+        || { echo "bound-diff: $p: no dumps of its Haskell sources in $hsdir ($work/$p/sources.log)" >&2; exit 1; }
+    done
+  fi
+  for p in $progs; do ln -s "$root/test/core/bound/duo-stdlib" "$work/$p/duo-stdlib"; done
+  printf '%s\n' $progs | xargs -P "$jobs" -I{} bash -c 'side_dumps {}'
+  # the OCaml sides typed and the units made, a process a share
+  for p in $progs; do shares[$((i % jobs))]+=" $p"; i=$((i + 1)); done
+  for ((n = 0; n < jobs && n < i; n++)); do
+    tool arbace.kernel.bounddiff prep "$root" "$root/test/core/bound/duo-stdlib" "$rel" ${shares[$n]} > "$work/prep-$tag-$n.log" &
+  done
+  wait
+  for p in $progs; do [ -s "$work/$p/units.ae" ] || { echo "bound-diff: $p: no units (bound-diff's prep logs: $work/prep-$tag-*.log)" >&2; exit 1; }; done
+  # the check's problems of a program (before any run): a fault; the refused chains' problems the SPEC's by name
+  if grep -h '^problem ' "$work"/prep-"$tag"-*.log > "$work/problems-$tag"; then
+    echo "   FAULT batch $tag: the check's problems: $(head -1 "$work/problems-$tag" | cut -c1-200)"; faults=$((faults + 1))
+  fi
+  for p in $progs; do
+    [ -s "$work/$p/$p.refusals" ] || continue
+    tool arbace.kernel.bounddiff refusals "$root" "$rel/$p" "$p" > "$work/$p/refusals.out"
+    if v=$("$root/bin/lib/core/bound-diff-judge" --unordered "$work/$p/$p.refusals" "$work/$p/refusals.out" 0); then
+      echo "   ok   $p refusals: $v"; nref=$((nref + $(grep -c '' "$work/$p/$p.refusals")))
+    else echo "   FAULT $p refusals: $v"; faults=$((faults + 1)); fi
+  done
+  # the batch's executable: the core build's packages linked, coreunits' print and the batch's units beside it, boundrun with
+  # its glue
+  b=$work/build
+  rm -rf "$b"; mkdir -p "$b/go/coreunits" "$b/go/boundrun" "$b/print"
+  for x in "$out"/go/*; do case ${x##*/} in coreunits|boundrun) ;; *) ln -s "$(readlink -f "$x")" "$b/go/${x##*/}" ;; esac; done
+  if [ -n "$plant" ] && [ "$plant" != unchanged-hop ]; then
+    rm "$b/go/coreworlds"; cp -r "$out/go/coreworlds" "$b/go/coreworlds"
+    case $plant in
+      # Scheme's lift of a narrow signed integer zero-extended: its sign lost
+      sign-ext) plant_patch scheme.go 's|^\(\t\t\treturn corebound.LowerInt(op, t.Text, n, t.Bits, t.Signed)\)$|\1 \& (int64(1)<<uint(t.Bits) - 1)|' ;;
+      # JavaScript's lift of a string cut at its first NUL
+      nul-cut) plant_patch js.go 's|^\(\t\t\treturn \)wtf8Of(s.Units()) }$|\1func() string { r := wtf8Of(s.Units()); for i := 0; i < len(r); i++ { if r[i] == 0 { return r[:i] } }; return r }() }|' ;;
+      # Python's lower of an f64 NaN: its payload cut (through float32's)
+      nan-payload) plant_patch python.go 's|^\tcase "float": return py.NewFloat(x.(float64))$|\tcase "float": return py.NewFloat(func(f float64) float64 { if f != f { return float64(float32(f)) }; return f }(x.(float64)))|' ;;
+      # Python's lower of any f64 NaN Go's canonical one (math.NaN(), qnan's bits): a world that keeps no payload (a51b's F1, §53.5 (i))
+      nan-canon) plant_patch python.go 's|^\t"math/big"$|\t"math"\n\t"math/big"|'
+                 plant_patch python.go 's|^\tcase "float": return py.NewFloat(x.(float64))$|\tcase "float": return py.NewFloat(func(f float64) float64 { if f != f { return math.NaN() }; return f }(x.(float64)))|' ;;
+      # Python's lower of an option's none: the int 0, a default, where None is meant
+      none-default) plant_patch python.go '/^func (w \*Python) Lower(/,/^}/{/^\tcase "option":$/,/^\t\t\treturn py.None }$/s|^\t\t\treturn py.None }$|\t\t\treturn py.NewInt(0) }|}' ;;
+    esac
+  fi
+  # the road compiled: each program's managed sides compiled, their packages printed beside the batch's, their glue
+  if [[ ,$roads, == *,compiled,* ]]; then
+    mkdir -p "$b/src"
+    printf '%s\n' $progs | xargs -P "$jobs" -I{} bash -c 'compile_sides {}' || exit 1
+    "$root/bin/build-go" --print-only --module arbace --layout lines --work "$b/cprint" "$b/src" > "$b/cprint.log" 2>&1 || { tail -5 "$b/cprint.log" >&2; exit 1; }
+    [ ! -d "$b/cprint/mod/boundc" ] || cp -r "$b/cprint/mod/boundc" "$b/go/"
+    [ ! -d "$b/cprint/mod/pymc" ] || cp -r "$b/cprint/mod/pymc" "$b/go/"
+    { printf '// generated by bin/lib/core/bound-diff; do not edit\n\npackage main\n\nimport (\n'
+      for p in $progs; do cat "$work/$p/compiled.imports"; done
+      printf ')\n\nfunc init() {\n'
+      for p in $progs; do cat "$work/$p/compiled.glue"; done
+      printf '}\n'; } > "$b/compiled_sides.go"
+  fi
+  cp "$out/go/coreunits/"*.go "$b/go/coreunits/"
+  tool arbace.kernel.bounddiff merge "$b/units.ae" $(for p in $progs; do echo "$work/$p/units.ae"; done)
+  "$root/bin/repr-go" print --layout lines --no-line-directives "$b/units.ae" "$b/print" > "$b/print.log" 2>&1 || { tail -5 "$b/print.log" >&2; exit 1; }
+  cp "$b/print/bdiff_units.go" "$b/go/coreunits/"
+  for p in $progs; do
+    t=$(sed -n 's/^type \([A-Z][A-Za-z0-9_]*\) struct.*/\1/p' "$b/print/bdiff_units.go" | grep -ix "$p" | sed -n 1p)
+    [ -n "$t" ] || { echo "bound-diff: $p: no unit's type in the batch's print" >&2; exit 1; }
+    glue+=$'\t'"bdiffUnits[\"$p\"] = func(w *corebound.World) joiner { return coreunits.New$t(w) }"$'\n'
+  done
+  cp "$brsrc"/*.go "$b/go/boundrun/"
+  [ ! -f "$b/compiled_sides.go" ] || cp "$b/compiled_sides.go" "$b/go/boundrun/"
+  printf '// generated by bin/lib/core/bound-diff; do not edit\n\npackage main\n\nimport (\n\t"arbace/corebound"\n\t"arbace/coreunits"\n)\n\nfunc init() {\n%s}\n' \
+    "$glue" > "$b/go/boundrun/bdiff_units.go"
+  (cd "$b/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=${GOMAXPROCS:-2} "$goroot/bin/go" build -p 2 -trimpath -o "$b/boundrun" ./boundrun) \
+    > "$b/build.log" 2>&1 || { head -30 "$b/build.log" >&2; exit 1; }
+  # the runs, each judged
+  rows=$(for p in $progs; do for r in ${roads//,/ }; do echo "$p $r"; done; done | xargs -P "$jobs" -L1 bash -c 'run_one "$0" "$1"')
+  printf '%s\n' "$rows" | sort -V -k2,2
+  runs=$((runs + $(printf '%s\n' "$rows" | grep -c '^   ')))
+  faults=$((faults + $(printf '%s\n' "$rows" | grep -c '^   FAULT' || true)))
+  nprog=$((nprog + $(echo $progs | wc -w)))
+  # what is judged kept (the chains, the reference, the rows, the facts); the texts, dumps and units deleted
+  if [ -z "$keep" ]; then
+    for p in $progs; do
+      (cd "$work/$p" && rm -f "$p.core" "$p.dump" "$p.jsir" "$p.pyir" "$p.ae" units.ae flat.nodes duo-stdlib "$p-refused.core" c-*.core)
+    done
+    rm -rf "$b"
+  fi
+}
+# --kept --record: the kept set built and run on both roads, its rows the fixtures (it must be clean), then under each plant on the
+# road core, a program's rows kept where the judge finds the plant; last kept.sha256, the generator's files drawn afresh
+if [ "$kept" = record ]; then
+  roads=core,composed keep=1 plant=""
+  specs=$(kept_specs)
+  do_batch $specs
+  [ "$faults" = 0 ] || { echo "bound-diff --kept --record: the kept set is not clean ($faults fault(s)): nothing recorded" >&2; exit 1; }
+  rm -f "${fx:?}"/*.out "${fx:?}"/*.first
+  for spec in $specs; do
+    p=${spec%%:*}; p=${p:0:2}$(cut -d: -f2 <<< "$spec")
+    for r in core composed; do cp "$work/$p/$r.out" "$fx/$p.$r.out"; done
+    [ ! -s "$work/$p/$p.refusals" ] || cp "$work/$p/refusals.out" "$fx/$p.refusals.out"
+  done
+  for pl in $plants; do
+    plant=$pl roads=core
+    do_batch $specs > "$work/plant-$pl.log" || true
+    for spec in $specs; do
+      p=${spec%%:*}; p=${p:0:2}$(cut -d: -f2 <<< "$spec")
+      if ! "$root/bin/lib/core/bound-diff-judge" "$work/$p/$p.expect" "$work/$p/core.out" "$(cat "$work/$p/core.status")" "$work/$p/core.err" > /dev/null; then
+        cp "$work/$p/core.out" "$fx/$p.$pl.out"; echo "bound-diff --kept --record: $p catches $pl"
+        # the plant's own first fault, as the kept check judges its rows (a51b's F4): the control must find that one, not another
+        "$root/bin/lib/core/bound-diff-judge" "$work/$p/$p.expect" "$fx/$p.$pl.out" 0 > "$fx/$p.$pl.first" || true
+      fi
+    done
+  done
+  w=$root/.tmp/bound-diff/kept; rm -rf "$w"; mkdir -p "$w"
+  tool arbace.kernel.bounddiff gen-list "$root" ".tmp/bound-diff/kept" $specs $(hs_specs) > "$w/gen.log"
+  (cd "$w" && find . -mindepth 2 -type f \( -name '*.scm' -o -name '*.ml' -o -name '*.js' -o -name '*.py' -o -name '*.expect' -o -name '*.chains' -o -name '*.refusals' -o -name '*.refused' \) \
+     | sed 's|^\./||' | LC_ALL=C sort | xargs sha256sum) > "$fx/kept.sha256"
+  echo "bound-diff --kept --record: $(grep -c '' "$fx/kept.sha256") files' digests, $(ls "$fx"/*.out | wc -l) rows' files in test/core/bound/bdiff"
+  exit 0
+fi
+# --hs DIR: the Haskell programs (§53.7), two seeds a family (seed 1 with Haskell at hop 1, seed 2 at hop 0; 24 chains, depth's 3),
+# their dumps DIR/PROG/PROG-hs's, run as one batch on the roads core and composed over the library's STG (the oracle pack)
+if [ -n "$hsdir" ]; then
+  [[ ,$roads, != *,compiled,* ]] || { echo "bound-diff --hs: the roads core and composed (Haskell's side has no packages here)" >&2; exit 2; }
+  libs=$("$root/bin/hsi" libs-pack 2> "$work/libs.log" | tail -1)
+  [ -d "$libs" ] || { cat "$work/libs.log" >&2; echo "bound-diff --hs: no library's STG (bin/hsi libs-pack)" >&2; exit 1; }
+  export libs
+  do_batch $(hs_specs)
+  echo "bound-diff --hs: $nprog program(s), $runs run(s), $nref refusal row(s), $faults fault(s)"
+  [ "$faults" = 0 ]; exit
+fi
+for f in ${fams//,/ }; do
+  set -- $seedlist
+  while [ $# -gt 0 ]; do
+    chunk=(); while [ $# -gt 0 ] && [ ${#chunk[@]} -lt "$batch" ]; do chunk+=("$1"); shift; done
+    do_batch $(for x in "${chunk[@]}"; do echo "$f:$x:$count"; done)
+  done
+done
+echo "bound-diff: $nprog program(s), $runs run(s), $nref refusal row(s), $faults fault(s)${plant:+ (planted: $plant)}"
+[ "$faults" = 0 ]
