@@ -27170,8 +27170,9 @@ functions), none left.
 package's `Attach`, whose registrations replace corehs's for the closures it compiled: a closure the compiler left keeps corehs's,
 so a closure runs compiled, or on corehs's evaluator counted elsewhere, never neither. The facts' line `count hs RAN TOTAL
 ELSEWHERE` (CR8-J22): RAN the functions whose flag is set, TOTAL the two packages' functions, ELSEWHERE the closures corehs's
-evaluator took (`corehs.Taken`), those the compiler left, and those hsi's registry refused at a shape not the generator's
-(`AOTRefused`); `missed hs` the indices not entered, as the other sides'. `skip-hs` runs the side on corehs's evaluator inside the
+evaluator took (`corehs.Taken`'s count: a closure the compiler left among them once entered), those corehs left to hsi's
+interpreter (`Taken`'s list) and those hsi's registry refused at a shape not the generator's (`AOTRefused`);
+`missed hs` the indices not entered, as the other sides'. `skip-hs` runs the side on corehs's evaluator inside the
 compiled executable (every row the same, found on hs's count alone).
 
 **The list `:managedc`** (test/gate/steps.edn; bound-build's compiled key and core-bound-compiled's inputs) gains
@@ -27220,8 +27221,9 @@ a callback does; an asynchronous exception that waits for the call's return). Wi
 - *Recommended: (a)*: §32.32's "no file of `go/arbace/hs` changed" holds.
 
 **DECISION CR8-J22: what is counted of Haskell's side.**
-- (a) Each closure's and thunk's Go function (`function!`), its first entry; ELSEWHERE in closures (corehs's, the compiler's
-  left, the registry's refused), since corehs's evaluator counts closures, not functions.
+- (a) Each closure's and thunk's Go function (`function!`), its first entry; ELSEWHERE in closures (those corehs's
+  evaluator took, a closure the compiler left among them, those it left to hsi, the registry's refused), since corehs's
+  evaluator counts closures, not functions.
 - (b) The closures registered and installed (`AOTInstalled`): blind to a closure registered and never entered, or entered
   through corehs.
 - *Recommended: (a).*
