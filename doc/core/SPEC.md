@@ -31776,7 +31776,7 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 
 `bin/core-kernel asm-flat-sample` (`arbace.kernel.asm.run check`; the gate's `core-asm-flat-sample`, `:full`), `asm-flat` for every program. Arbace's assembler
 and linker build each program; the unit is lowered, its segments mapped by whole pages as the kernel maps them (the file's header is there too), CR3's evaluator runs it on a
-stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector. System calls are the
+stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector (§44.12 says which programs have Linux's). System calls are the
 judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others trap by name.
 
 A table's `:lines` bounds the lines of a program's own functions in its unit's text (mach-lines-1223): each function the lowering made of
@@ -31790,8 +31790,7 @@ own functions counted fails by that. Control `:identity-kept` (the identity row'
 - **`mach-riscv64-state.s`**: eight functions, each called with every register seeded; the 31 registers and 32 words of memory each leaves are held to
   rv64i's (`mach-riscv64-state.txt`), a difference named by function and register.
 - **`mach-riscv64-float.s`**: 440 results of float operations in the default mode, bit for bit rv64i's (`mach-riscv64-float.txt`).
-- **rv64i's 44 programs**: 31 end as their header says, those of floats in every mode with their exceptions among them and the two of threads (§44.11, `linux-clone`, `thread-atomic`); 4 end by the same trap with the core's one status; 1 uses a system
-  call that is not handed on (`openat`); 1 runs its handler of a kill and traps at the next signal, a fault's (`linux-signal`, §44.10); 2 hold an instruction as data; 1 stores into `.rodata`, a trap here by its name; 4 are refused for D4.
+- **43 of rv64i's 44 programs** (`linux-tmp` writes `/tmp`, the host's own here; `mach-riscv64-files` makes its calls in the judge's directory): 31 end as their header says, those of floats in every mode with their exceptions among them and the two of threads (§44.11, `linux-clone`, `thread-atomic`); 4 end by the same trap with the core's one status; 1 runs its handler of a kill and traps at the next signal, a fault's (`linux-signal`, §44.10); 2 hold an instruction as data; 1 stores into `.rodata`, a trap here by its name; 4 are refused for D4.
 - twenty-six programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
   held to a length, `:lines`), a call that is its section's last instruction, whose callee reads the return address, and `mach-riscv64-edges`, thirteen checks
   one after another that no other program makes; and six that must trap by name: a function that returns elsewhere, a section whose last instruction goes on into
@@ -32165,6 +32164,37 @@ on aarch64 and riscv64 `libc.page_size` (PAGE_SIZE there) 0, so pthread_create's
   16 bytes, the ids), and `tls.arm64` (101 functions, 182,250 lines) its "6 5"; status 0 on both sides; the harness' two controls (a line
   more in the reference: differs; no program: harness) caught. Under `:any-union` (undef-any's first mutant) each is refused again at its
   `__libc_start_init` BLR (auxv at 0x211a74, tls at 0x2113c0, "reads X1"). Neither is a kept row: no libc.a is pinned in git.
+
+### 44.13 Real programs on riscv64 (mach-real-riscv64-1223)
+
+zlib 1.2.11's `example` and `minigzip`, whole programs with musl 1.2.6, run as lowered riscv64 machine code: their 14 cases (2 and 12) give the
+status, stdout, stderr and files of the reference, 139,192 bytes compared, none different.
+
+- **The program**: `bin/lib/core/mach-real-riscv64 OUT.elf FILE.c... [-- CC-FLAG...]` compiles with the pinned clang 23.1.5 (`-march=rv64gc -O2`, static) to
+  assembly, assembles with `+relax` and links, relaxed, with the members it needs of the committed packs of musl and compiler-rt (`test/asm/rv64i/packs/`):
+  Arbace's assembler and linker, no download. The program is then lowered (`arbace.kernel.asm.real lower`) and judged by `bin/lib/core/mach-real ... --under "bin/rv64i run"`.
+- **The reference is no processor**: this host has no riscv64 and no qemu, so it is `rv64i`, our RISC-V crop's emulator, which the summary's line names. It shares crt's Linux
+  with the evaluator, so a fault of crt's would be seen by neither; but zlib's outputs do not depend on the instruction set, and all 14 equal, byte for byte, those
+  of the same C compiled for amd64 and run on this host's processor. An emulator's own words on stderr are the row `harness`, never the program's.
+- **The census**: `example` 265 functions and 24,684 instructions, `minigzip` 284 and 24,664, none without a row in the table. Lowered: 180 functions and 388,115 lines (32.6 MB),
+  170 and 346,813 (29.0 MB), nothing refused, 3.7 GB at most.
+- **What it found**, two classes, both of the judge's harness and none of an instruction's meaning:
+  - *a wrong value, silently*: the auxiliary vector was empty, so musl's page size was 0, `malloc` asked `mmap` for 0 bytes and returned NULL. mach-auxv-1223 found it at
+    the same time from another program; its vector (§44.12) is the one here.
+  - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`); and, for the program below, `mremap`, `fcntl` and
+    `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's; `MREMAP_FIXED` and `MREMAP_DONTUNMAP`, which Linux does and crt refuses with EINVAL, trap by name,
+    `mach-riscv64-remapfixed` and `mach-amd64-remapfixed`, control `:remap-fixed`; arm64 hands on no `mremap`). `readv`'s buffers are each held off what
+    the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls.
+- **What stops the next programs**: `longjmp` ends by "the return address is not the call's", since a lowered function returns only to its caller; Lua's errors and coroutines need it.
+- **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
+  thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
+  and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
+- **The lengths** `:lines` holds of riscv64's programs moved by 506 lines, the calls' in mach$ecall and what holds each off the code.
+
+| decision | built, not ruled | instead | why |
+|---|---|---|---|
+| CRS23-RV-B1 | `linux-tmp` leaves the judge | run it, writing the host's `/tmp`; a map of `/tmp` as rv64i's | a check writes only below its own directory; the evaluator maps no path |
+| CRS23-RV-B2 | the reference is our emulator, named so in each summary | none until a processor is there | with a processor of another instruction set beside it where the output cannot depend on it |
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -32715,7 +32745,8 @@ inexact, DE left out, a comparison quiet for a NaN. The step's own run with thes
 stood there until 2026-12-23. A program that can make such bytes now has `mach$holes`, asked at each load and after each store; every other program's text is what it was. `fldenv` and `frstor`
 read the words that have a value and pass over the others, which stay without one. Handed to a system call other than `write` and `writev`, they are not asked about.
 They have a value again (what memory holds, as in any other place) once written, by a store or by a system call that `run.ae`'s `written` lists, and once the stack they stood in is gone: at a
-function's return those below its stack's pointer, at a handler's its frame. Without that `strlen`, which reads eight bytes at a time, trapped in the stack a handler had used (a review's finding).
+function's return those below its stack's pointer, at a handler's its frame. `mmap` gives a value to its pages, and `mremap`
+to what the mapping grew by; a mapping that it moves with such bytes in it traps by name, as a read of them does (mach-real-riscv64-1223). `brk` gives none: a break lowered and raised again over such bytes leaves them without. Without that `strlen`, which reads eight bytes at a time, trapped in the stack a handler had used (a review's finding).
 A read of eight bytes of which one has no value traps still, and so does the copy of a struct laid over such bytes in the same function.
 **Among threads** (§44.11) the bytes are the memory's, not a thread's: the table stands in the static all threads share, past its word, and `mach$holes` begins with the switch's mark, as every function
 there. Two limits, both a trap and never a value: only the main thread's stack is cleared at a return, and what a thread's exit writes at its id word (ctid, cleared by crt's
@@ -32736,7 +32767,8 @@ another value (`mach-amd64-readv-self.s`). Limits, each a trap and never a value
 iovecs elsewhere in no memory are read by the hold, a segmentation fault where Linux answers EFAULT; arch_prctl's store to no memory is
 a segmentation fault (Linux: EFAULT).
 
-**Programs**: `mach-amd64-envread.s` and `mach-amd64-envwrite.s` trap, `mach-amd64-envkeep.s` stores over such bytes, part by part, and sets the environment again, `mach-amd64-envdead.s` uses the stack again where they stood and lets system calls write there. `mach-amd64-mxcsr.s`, twelve checks in the four modes, the status naming the one that fails; four faults in the table are each found at their own. `mach-amd64-ssemask.s` divides by zero
+**Programs**: `mach-amd64-envread.s` and `mach-amd64-envwrite.s` trap, `mach-amd64-envkeep.s` stores over such bytes, part by part, and sets the environment again, `mach-amd64-envdead.s` uses the stack again where they stood and lets system calls write there, `mach-amd64-callmaps.s` `mmap` and `mremap` (each left out is a control),
+`mach-amd64-callshort.s` reads what a `readv` of nothing left as it was, and `mach-amd64-remaphole.s` moves such bytes: both trap. `mach-amd64-mxcsr.s`, twelve checks in the four modes, the status naming the one that fails; four faults in the table are each found at their own. `mach-amd64-ssemask.s` divides by zero
 unmasked (the processor: SIGFPE) and `mach-amd64-flush.s` sets FTZ (the processor goes on): both trap by name. By hand, on this AMD processor: a program that sets each mode by musl's
 `fesetround`, which sets both units, then divides in `float`, `double` and `long double`, converts by `cvtsd2si`, `cvttsd2si` and `fistp`, prints with `%.0f`, `%.3g`, `%.0Lf` and `%.25Lf`, and
 saves, resets and raises by the rest of `fenv`: 575 bytes, the processor's.

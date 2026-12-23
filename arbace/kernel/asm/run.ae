@@ -24,8 +24,8 @@
   {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64" :uname "Linux/x86_64"}
                      {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group; ioctl, as arm64's below;
                       ;; open readv fcntl unlink rmdir clock_gettime, which musl's fopen, __stdio_read, fdopen, remove and time make (CRS23 mach-real-amd64:
-                      ;; zlib's minigzip, Lua's seed and os.remove)
-                      :calls (into {} (map (juxt identity identity)) [0 1 2 3 8 9 10 11 12 16 19 20 39 60 62 72 84 87 186 218 228 231])
+                      ;; zlib's minigzip, Lua's seed and os.remove); mremap, a large block's realloc
+                      :calls (into {} (map (juxt identity identity)) [0 1 2 3 8 9 10 11 12 16 19 20 25 39 60 62 72 84 87 186 218 228 231])
                       ;; arch_prctl (158), musl's __set_thread_area: the segments' bases are cells (FS, GS), so the call is the judge's own, never
                       ;; Linux's, which would move the evaluator's: ARCH_SET_FS and ARCH_SET_GS set the cell, ARCH_GET_FS and ARCH_GET_GS store it
                       ;; where the second argument points, any other code a trap by name (CRS23 mach-real-amd64: zlib's and Lua's startup)
@@ -37,7 +37,11 @@
                   :calls {;; close lseek read write writev mprotect
                           57 3, 62 8, 63 0, 64 1, 66 20, 226 10
                           ;; exit exit_group set_tid_address kill getpid gettid munmap brk mmap
-                          93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9}}
+                          93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9
+                          ;; ioctl, as arm64's below; unlinkat, openat (its flags are x86-64's: both have the generic ones), readv: musl's files (mach-real-riscv64)
+                          29 16, 35 263, 56 257, 65 19
+                          ;; mremap (realloc of a large block), fcntl, clock_gettime
+                          216 25, 25 72, 113 228}}
                        :state (vec (for [i (range 1 32)] (str "x" i))))
    ;; CRS23 A8 (§47.5): svc leaves every register but X0 as it was
    :asm-arm64 (assoc '{:record "SVC" :number X8 :args [X0 X1 X2 X3 X4 X5] :result X0 :stack SP :host "aarch64" :uname "Linux/aarch64"
@@ -100,7 +104,10 @@
    24 0, 202 6, 273 6, 56 6, 57 6, 58 6,
    ;; amd64's calls of files and time (CRS23 mach-real-amd64), by Linux's prototypes (include/linux/syscalls.h; main, 12-23): open 3
    ;; (filename, flags, mode), readv 3, fcntl 3, unlink 1, clock_gettime 2, rmdir 1
-   2 3, 19 3, 72 3, 87 1, 228 2, 84 1})
+   2 3, 19 3, 72 3, 87 1, 228 2, 84 1
+   ;; riscv64's of files, and mremap (mach-real-riscv64), by the same prototypes: openat 4 (dfd, filename, flags, mode), unlinkat 3 (dfd, pathname, flag), mremap 5
+   ;; (addr, old_len, new_len, flags, new_addr; musl gives it five)
+   257 4, 263 3, 25 5})
 
 (def ends
   "The system calls that do not come back, by x86-64's number, beside `arity`: exit (60) and exit_group (231) (undef-any-1223). Where the
@@ -775,9 +782,10 @@
   ;; a review's findings (12-23): WHEN [ARGUMENT NUMBER] compares the 32 bits Linux reads of an int (ioctl's and fcntl's commands,
   ;; arch_prctl's code); F_GETLK (:flock) writes l_type alone where no lock stands in the way (F_UNLCK, 2), else the whole struct flock;
   ;; arch_prctl's ARCH_GET_FS and ARCH_GET_GS, the judge's own store of 8 bytes; mmap (ARGUMENT :result, its address the result), its pages
-  ;; new, with what the file or zeros give them, whole (:pages, its length rounded up to the page)
+  ;; new, with what the file or zeros give them, whole (:pages, its length rounded up to the page); mremap's (:moved: what it grew by
+  ;; is zeros, and what it moved has the value it had, or none: that is read, a trap by name; what it takes away is held elsewhere)
   (cond->> [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]] [19 1 :iov] [228 1 16] [72 2 :flock [1 5]]
-            [56 2 4 [0 0x100000 :bit]] [158 1 8 [0 0x1003]] [158 1 8 [0 0x1004]] [9 :result :pages]]
+            [56 2 4 [0 0x100000 :bit]] [158 1 8 [0 0x1003]] [158 1 8 [0 0x1004]] [9 :result :pages] [25 :result :moved]]
     ;; the controls' :written-dropped: clock_gettime's entry left out, which the check below names
     (= flat/*mutant* :written-dropped) (remove #(= 228 (first %)))
     true vec))
@@ -820,6 +828,13 @@
               ;; memory of crt's own (mmap) is no memory a program keeps: marked, never held
               :when (not (and (= mode :hold) (= at :result)))]
           (case n
+            ;; mremap (the controls' :remap-unmarked: not)
+            :moved
+            (when-not (= flat/*mutant* :remap-unmarked)
+              (let [up (fn [x] (list 'bin "and" "u64" (list 'bin "add" "u64" x (list 'i (dec (long page)))) (list 'i (- (long page))))) old (up (arg 1)) new (up (arg 2))]
+                (when-do (is? nr)
+                         (when-do (list 'cmp "ne" "u64" res (arg 0)) (eff (list 'call (list 'fnref h) [(list 'ai (arg 0)) (list 'ai old) '(ai (i 0)) (list 'ai table)])) (gives res old))
+                         (when-do (list 'cmp "gt" "u64" new old) (gives (list 'bin "add" "u64" res old) (list 'bin "sub" "u64" new old))))))
             ;; readv: each iovec's buffer; marked as far as the result reaches (K the iovec, R what is left). No iovecs at 0: crt answers
             ;; EFAULT, as Linux (a review's finding, 12-23)
             :iov
@@ -858,9 +873,9 @@
 (def ^:private writes-nothing
   "The calls passed on that write nothing into the program's memory, by x86-64's numbers: write, open, close, lseek, munmap, writev, getpid,
   exit, kill, rmdir, unlink, gettid, set_tid_address, exit_group, sched_yield, futex, tkill, tgkill, set_robust_list, rt_tgsigqueueinfo;
-  mprotect and brk, memory of crt's own; rt_sigreturn, the signal's frame the judge's own; fork and vfork, refused by name.
+  openat, unlinkat; mprotect and brk, memory of crt's own; rt_sigreturn, the signal's frame the judge's own; fork and vfork, refused by name.
   (clone is `written`'s, its ptid; its ctid, cleared at a thread's end, a limit of §46.9.)"
-  #{1 2 3 8 11 20 39 60 62 84 87 186 218 231 24 202 200 234 273 297 10 12 15 57 58})
+  #{1 2 3 8 11 20 39 60 62 84 87 186 218 231 24 202 200 234 273 297 10 12 15 57 58 257 263})
 
 (defn- calls-written
   "CROP's calls passed on (machines', threads' and signals' :calls) and those the judge answers itself (arch_prctl, :prctl), each written's or
@@ -980,16 +995,22 @@
                                          (list 'when '(cmp "ge" "u64" (il 0) (i 1024)) (list 'do [(st (cell result) '(i -38)) '(ret)]))
                                          (list 'when '(cmp "lt" "i64" (il 1) (i 0)) (list 'do [(eff '(trap "a system call this judge does not pass on"))]))]
                                         (when threads? (clone-statements crop p cell sys (+ n 5) (+ n 6) sw ws))
-                                        [;; a call that would take what is kept away: mmap at a place that is fixed, munmap (memory goes by whole pages)
+                                        [;; a call that would take what is kept away: mmap at a place that is fixed, munmap, mremap's old place (memory goes by whole pages; crt takes no new one)
                                          (list 'when (reduce #(list 'bin "or" "u64" %1 %2) '(i 0)
                                                              (when-not (= flat/*mutant* :calls-anywhere)
-                                                              (for [[nr at n] [[9 0 1] [11 0 1]] [lo hi] keep
+                                                              (for [[nr at n] (cond-> [[9 0 1] [11 0 1]] (some #{25} (vals calls)) (conj [25 0 1])) [lo hi] keep
                                                                    :let [[lo hi] [(down lo) (up hi)]]
                                                                    :let [arg #(ld (cell (nth args %))) and* #(reduce (fn [a b] (list 'bin "and" "u64" a b)) %&)]]
                                                                (and* (list 'cmp "eq" "i64" '(il 1) (list 'i nr))
                                                                      (if (= nr 9) (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg 3) '(i 0x10)) '(i 0)) '(i 1))
                                                                      (overlaps (arg at) (arg n) (list 'i lo) (list 'i hi))))))
                                                (list 'do [(eff writes-kept)]))]
+                                        ;; mremap to a place that is fixed, or that keeps the old one (MREMAP_FIXED, MREMAP_DONTUNMAP): Linux moves it, crt answers EINVAL
+                                        (when (and (some #{25} (vals calls)) (not= flat/*mutant* :remap-fixed))
+                                          (let [flags (ld (cell (nth args 3))) both #(list 'bin "and" "u64" %1 %2)]
+                                            [(list 'when (both '(cmp "eq" "i64" (il 1) (i 25))
+                                                               (both (list 'cmp "lt" "u64" flags '(i 8)) (both (list 'cmp "ne" "u64" (both flags '(i 1)) '(i 0)) (list 'cmp "ne" "u64" (both flags '(i 6)) '(i 0)))))
+                                                   (list 'do [(eff '(trap "an mremap to a place that is fixed, or that keeps the old one"))]))]))
                                         ;; a call that would write what is kept: each of `written`'s, held off it (main 12-23: one table for both)
                                         (ws :hold (complement #{56 158}))
                                         ;; an mprotect that takes PROT_EXEC from a page of the code: Linux faults at the next instruction fetched there, which the
@@ -1142,9 +1163,10 @@
   "The wall-clock seconds a run is given before `timeout` ends it (124): 60, or a control's :seconds, where what it shows is that the program
   never ends (§44.11)."
   60)
-(defn- run-command "COMMAND run: {:status :fault}, its output in OUT.out, ended after *seconds*." [command ^String out]
+(defn- run-command "COMMAND run in OUT's directory: {:status :fault}, its output in OUT.out, ended after *seconds*." [command ^String out]
   (let [file (fn [x] (java.io.File. (str out x)))
         p (.start (doto (ProcessBuilder. ^java.util.List (into ["timeout" (str *seconds*)] command))
+                    (.directory (.getParentFile (.getAbsoluteFile (java.io.File. out))))
                     (.redirectInput (java.io.File. "/dev/null")) (.redirectOutput ^java.io.File (file ".out")) (.redirectError ^java.io.File (file ".err"))))]
     {:status (.waitFor p) :fault (first (filter #(str/starts-with? % "flatrun:") (str/split-lines (text (str out ".err")))))}))
 (defn- run-unit "The unit TEXT run by the evaluator EXE, as run-command." [exe ^String unit ^String out]
