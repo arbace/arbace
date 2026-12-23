@@ -2515,9 +2515,10 @@ The rules without a control of their own: returnaddress (0 at every call site co
 torture modules, judged by llvmi's judge, are its check), the target type's layout (a mutant that drops it refuses the fixture),
 the va_list's 24 bytes (ee.Interpreter.test-interp-variable-arguments's run).
 
-**Known limits, not fixed here.** A float's signaling NaN is quieted by ci's widened float (a float held as a double: the
-store as f32 converts it), so `is.fpclass` on a float sees a quiet NaN where LLVM sees a signaling one; no corpus module asks
-it (cpp.runtime.library asks 504, the finite classes). An alias has its function's address on both paths since C's link takes an
+**Known limits, not fixed here.** A float's signaling NaN stays signaling in ci's widened float since op-fcv-1223 (crt's
+F32ToF64 and F64ToF32, the store as f32 among them), so `is.fpclass` on a float sees it as LLVM does (llvm-direct-cures-1223
+corrects this sentence, which said it was quieted; llvm-misc.ll's row holds it, §59); no corpus module asks it
+(cpp.runtime.library asks 504, the finite classes). An alias has its function's address on both paths since C's link takes an
 alias for its target (item 281, doc/c/SPEC.md; the emission hands it `:alias`), as gcc and LLVM do; before it had an id of its own,
 and llvm-misc.ll, written then, does not compare them.
 
@@ -36198,12 +36199,17 @@ are built as recommended, not ruled by the user.
   bits in address space 270"): `llvm-as270-gep.ll` and `llvm-as270-load.ll`, required refused, layout-any emitting them
   (address space 272, `p272:64:64`, stays emitted; address space 0's size is layout-neutral?'s). Built as recommended, not
   ruled by the user.
-- **A finding that does not hold, E2** (a float signaling NaN answered quiet by is.fpclass): llubi 23.1.5 and the emission, on ci
-  and the evaluator, agree on a float sNaN by bitcast from i32 0x7fa00000, by a load, as a constant argument, through a function's
-  argument, fneg, fabs, select, phi, an alloca's store and load and copysign, and on a double's, each asked masks 1, 2 and 3; crt's
-  F32ToF64 and F64ToF32 and the flat road's `fst` f32 (fround) keep a NaN signaling. Two side findings: LLVM 23 spells a float
-  sNaN constant `+snan(0x200000)`, which fp-bits refuses (direct/float: refused, not wrong); and a global float initialized to
-  an sNaN has its init statement carry a quieted value while the static image, which the run reads, keeps it signaling.
+- **A float's signaling NaN, E2** (from §13.13's known limits, which said ci's widened float quieted it and is.fpclass answered
+  quiet): false since op-fcv-1223, and the sentence is corrected. llubi 23.1.5 and the emission, on ci and the evaluator, agree on
+  a float sNaN by bitcast from i32 0x7fa00000, by a load, as a constant argument, through a function's argument, fneg, fabs,
+  select, phi, an alloca's store and load and copysign, and on a double's, each asked masks 1, 2 and 3; crt's F32ToF64 and
+  F64ToF32 and the flat road's `fst` f32 (fround) keep a NaN signaling. llvm-misc.ll holds it now (masks 1, 2 and 3 through a
+  load, an argument and a select), its control `fpclass-quiets` (the float stored through crt's FConv32, the old quieting store).
+  Two side findings, cured: LLVM 23 prints a NaN constant by its payload, `+snan(0x200000)` and `+nan(0x1)` (the fraction less
+  the quiet bit), which fp-bits refused (direct/float); it reads them now, a float's as the double ci holds it, and
+  `llvm-fp-spell.ll` holds them with `+qnan`, `-qnan`, `+inf` and `-inf` by their bits on all three roads. And the composed
+  path wrote a float NaN constant as a double's `__builtin_nans` converted to float, which quiets it (the bar named it, "bytes
+  unread", the direct emission's image right); arbace.cpp.lower's fp-lit writes it as the float's own builtin with its payload.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.
