@@ -4535,11 +4535,12 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   a module by #[macro_use] alone); then the items, imports and globs of the blocks around the call and of its module, #[macro_export]'s
   at the root, each only where its visibility lets the asking module see it; then std's; `$crate` is the crate of the macro's text. The tree of
   these scopes (`new-node`) grows with the items macros make, and a `macro` item's text is looked up first among the names it gives
-  itself, which nothing else sees, then where the item is. What the tree cannot tell (a name a macro call not expanded yet may make,
-  another crate's) is the one macro of that name; where there are two, or one beside std's, it is refused by name. DECISION (not
-  ruled): refused also where rustc, which tries such a call again later, takes it. Left: E0659 of a std macro's name a macro's output
-  gives (r07-r10 of the review), and of `r#try`, taken as the program's own. The judge: macros.rs (89 programs, the
-  macro told by its type), ambiguous.rs, b51, each call's value, and b52, refused (c2r_mutability_controls).
+  itself, which nothing else sees, then where the item is. A name not found where macro calls still wait is looked up again after
+  them (`after-calls`), as rustc defers such a call; one found nowhere then is refused, `cannot find macro`, in a program (a library's
+  file takes the last of the name, as before). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
+  a call whose macro would be another with the whole crate expanded (`check-asked!`, rustc's finalize_macro_resolutions). Left, taken
+  where rustc refuses: two macro_rules! of one name both from macros' output (E0659). The judge: macros.rs (126 programs, the
+  macro told by its type), ambiguous.rs, b51, each call's value, b52 and b53, refused (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
