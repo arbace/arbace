@@ -1741,3 +1741,11 @@ Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
 - **A guard where a filter was:** a function printed as plain cannot turn into one that needs the machine once the threads are settled; the code that dropped such a function in silence stops the run by name now. A program and a mutant show that the guard fires.
 - **The store of units has a bound:** ARBACE_UNIT_STORE_MAX_GIB, 2 by default; at most once an hour the files longest unused go, down to three quarters. My reading found that the first version counted and removed every file under the directory it was given, whoever wrote it: cured, only files in the shape the store writes are touched and no link is followed, with a control that plants others' files beside a store.
 - **Owed at the final head:** cgo's whole sample and its controls.
+
+## 2026-12-23 07:22 UTC: MLIR's async dialect on the core (mlir-async-2-1223)
+
+- **The five async tests that were refused run,** with LLVM's own checks satisfied: a coroutine (the body of `async.execute`, an `async.func`) is a function on a thread of its own; tokens, values and groups are a small runtime written after LLVM's AsyncRuntime.cpp (llvmorg-23.1.5) over musl's threads, and the core's scheduler makes each run the same, thread numbers included.
+- **An error travels as MLIR's:** a failed assertion in a coroutine puts its results into the error state; awaiting such a result outside a coroutine ends the run with MLIR's text.
+- **The order of a called async function:** the first version started it beside its caller; MLIR runs it in the caller up to its first wait. No listed test told the two apart. Cured, with a program that prints 1, 2, 3 and 2, 1, 3 under the old start.
+- **Read by the main session:** no finding. Named: a coroutine's closure is never freed. **Left of MLIR's integration tests:** 15 runs of the evaluator's list and 4 of the runner's, each refused by name.
+- **Owed at the final head:** the whole census (624 of 639 and 31 of 35 lowered, written by hand), the sample with its new lines.
