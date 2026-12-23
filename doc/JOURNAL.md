@@ -2163,3 +2163,85 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **riscv64's row** of an exit as the text's last instruction: the function after it, which nothing calls, is not lowered; a control makes the exit go on.
 - **`bin/core-kernel asm-flat-real`** is a verb now: the driver of whole real programs named it in its usage and nothing answered to it.
 - Judged on the Mac (5 rows and controls, 0 failed); the native emitter's known accesses and sealed images there too, owed since this afternoon: 18 and 14 judged, 0 failed.
+
+## 2026-12-23 16:10 UTC: Machine code: a lowered unit's bound counts the program's own functions (mach-lines-1223)
+
+- **The fault:** the flat samples bound how long a program's lowered text may be, so that a lost cut shows. The count took in the judge's own functions too, which grow with every system call added: arm64's row stood red on main at 813 lines against 718, although the program's lowering was unchanged. Found by the Mac.
+- **The cure:** only the program's functions are counted, and the four bounds are taken again (134, 1,400, 4,800, 920); a row where nothing of its own is counted fails; a mutant that keeps the identity moves is caught at 137 lines.
+- **A control that no longer bites** (`:exceptions-always`, riscv64's fma) is on main since an earlier landing today; the Mac looks for the landing and the reason.
+- Judged on the Mac: arm64 5, riscv64 11 with that one control red; read at the landing.
+
+## 2026-12-23 16:14 UTC: Class files: random programs against HotSpot on the core's evaluator and its Java forms; three faults cured (class-diff-1223)
+
+- **A generator of class files** (`bin/core-kernel class-diff`, SPEC §52): 3,300 programs over eleven families (initialization, attributes, dispatch, exceptions, constants and others), their results on HotSpot recorded on the Mac, held to two roads: the core's evaluation of the class files and the translation to Java forms. 2,670 equal, 630 equal but for rows that read the running host's own library as it was at the seed, 0 at fault after the cures.
+- **Cured:** a class literal of a class that no loader defines throws at the instruction, not earlier; a later use of a class whose initialization failed names the failure as its cause, as jdk26u does; `isSynthetic` reads the attribute, `isRecord` asks for the class file's version and for a final class; a missing method is called native only when it is.
+- **Kept:** eleven programs in the full gate, one for each family, each with its expected outcome by name, and eleven planted faults, all caught.
+- **Two non-authors' findings** are cured: the kept check had held only a count of programs, so that ten of eleven refused would have passed. The same question was asked of the other kept checks; one more (passes-diff-1223) had the fault and is being cured.
+- **Open, a known row:** a member class's `isSynthetic` where its two flags differ, until the runtime's own is cured with jrt-init-cause-1223 in the window before the next build.
+- **Owed at the final proofs:** jvm-eval whole with its controls, java-check's interpreted level and the kept check on a built executable, j2g's edge.
+
+## 2026-12-23 16:17 UTC: Random programs of Scheme, OCaml, Python, JS and Haskell against their own hosts, second round (managed-diff-2-1223)
+
+- **Kept now:** 1,591 generated programs with their hosts' outputs (Chez, ocamlc, CPython, V8, GHC at their pins) in test/core/diff/managed/host; `bin/core-kernel managed-diff host` runs them on our own crops and on the core's roads without any host, four steps of the full gate and one of the oracle tier. New generators for the parts of each language the first round did not write.
+- **What differed was in the fronts, silent in most, and is cured:** Scheme's two readers took `[1 2)` for `(1 2)`, where Chez refuses a list closed by the other bracket; si's port stayed broken after one. OCaml's integer literals past their type's range gave wrong values or a crash, `0x` alone was 0, `1.5l` was 1.5, the pattern `1 .. 3` crashed: each is read, or refused with ocamlc's words, by ocamlc's own rule. Haskell's front took a module that its reader refuses for an empty one and called it done.
+- **The core's roads** (evaluator and compiled) equalled the crops' own on all programs, 2,240 more generated ones among them; none was refused.
+- **Read by a non-author,** who ran all five hosts again (1,591 equal), held 893 OCaml literals and 29 Scheme texts to the hosts, and planted three faults, all caught. Judged at the join: the kept programs of Scheme, OCaml, Python and JS on our side; the author's compile check of the five changed namespaces.
+- **Decisions, built as recommended, not ruled by the user:** Haskell's steps are in the full gate as heavy ones (MD-4); the record keeps the outputs and the programs' hash (MD-5); Chez is held under si's order of operands (MD-6).
+- **Limits, named:** a caught built-in exception is compared by its class, not by its text; after some malformed texts si's port goes on elsewhere than Chez's.
+- **Owed at the final proofs:** repr-scheme's check and roundtrip, `bin/si check`, `bin/oi check`, `bin/hsi check` whole (rows that failed may change their class); V8's record by hand.
+- **One line of today's C++ landing corrected with it** (cpp-forms-1223): the digest of the sample conversion-ranks.cpp was taken under the file's old name, which the forms carry; `bin/cppi codegen-gen` failed on it.
+
+## 2026-12-23 16:17 UTC: OCaml's typer: an abbreviation expanded at its own level; rows and failed attempts as OCaml has them (oi-unify-1223)
+
+- **The fault:** the typer expanded a type's abbreviation at the level of the place where it stood, not at the type's own. A class whose variable's type names the class's parameter lost that parameter: a right program of the testsuite (mixin2) stopped with an internal error, and wrong programs were accepted, a string printed from an int among them.
+- **Cured after ctype.ml:** the level, the rows given back when a unification fails, twelve places where an inner failure escaped as a crash; a method named twice in an object type.
+- **Judged:** the stdlib's 71 units as before byte for byte, the 79 typer samples, 45 of the testsuite's programs, fifteen new rows, twelve of them programs that must be refused; a non-author held 177 programs to ocamlc: 11 verdicts corrected, none lost, and found the same fault in the case beside it, cured with three rows.
+- **To follow, oi-typer-1223:** what the reader found beside it (a functor's classes, named type variables, class signatures, types that leave their scope).
+
+## 2026-12-23 16:38 UTC: Real programs on amd64: what each call to Linux writes, one table; a unit is bound to its executable (mach-real-amd64-1223, mach-unit-sha-1223)
+
+- **What:** zlib's example and minigzip and Lua, as gcc's own amd64 executables, lowered to the core and held to the processor case by case (`bin/lib/core/mach-real`, test/core/real/*.cases): status, output, errors and the files written. What the kernel writes into a program's memory is now one table, read by the marks and by the guard that keeps a call off the code; open, readv, fcntl, unlink, clock_gettime, rmdir and arch_prctl are passed on or answered by the judge.
+- **Findings of a non-author, cured:** six (a store of the judge's own unmarked, ends that wrap round the top, ints compared by 64 bits, F_GETLK, saved arguments), each a row that failed first; then two small ones (mmap marks whole pages; readv into its own iovecs is refused by name).
+- **A unit names its executable's sha256** in its header, read as the evaluator reads it, and mach-real refuses a unit of another executable or of none before any case runs. Every unit lowered earlier is lowered again at the end of the series.
+- **The records of this processor** were made again on this host (34 cases: Lua 17, minigzip 12, example 2, the three spin programs 1 each); every status, output and file equals the earlier record, the inputs alone name more.
+- **Judged on the branch:** scoped rows of the three processors, 0 failed; the compile check, 53 sources, 0 failed.
+- **Owed at the end of the machine-code series:** one whole run of the flat rows on each processor, and Lua, zlib and the spins lowered once more there.
+
+## 2026-12-23 16:45 UTC: Random programs over the boundary between the crops' languages (bound-diff-1223)
+
+- **What:** `bin/core-kernel bound-diff` (SPEC §53) draws chains of Scheme, OCaml, JavaScript and Python, with C beside them and Haskell's sides dumped by the pinned GHC, that hand each other values of every interface type; each world checks what it got against a literal of its own, changes it and checks what comes back. Seven families: scalars, strings, aggregates, errors, callbacks, handles, depth. The generator is the reference, the refusals and traps by name included.
+- **Found and cured on the way:** OCaml's typer read integer literals past the bounds modulo the width in silence, where ocamlc refuses them, and accepted unknown modifiers; both as ocamlc now, 44 literals and their controls (`test/ocaml/int_literals_test.bash`). A quiet NaN's payload has one spelling, NaN0xBITS, that the printer takes.
+- **Kept:** one seed a family and fourteen Haskell programs, in core-bound's step, drawn again and judged against recorded rows, no build and no run; six planted faults and four mutants of the judge, each caught. Read by a non-author, whose five findings are cured.
+- **Not drawn yet:** a NaN with its sign through Haskell; signaling NaNs. **Known:** a string of a lone surrogate as a name (SPEC §53.5).
+- **Owed at the final proofs:** core-bound whole, and the judges' fixtures of `bin/oi`.
+
+## 2026-12-23 16:54 UTC: Machine code to the core: a cell the state already holds is not given again (mach-speed-2-1223)
+
+- **The cut:** before a call the lowered code hands the callee the registers it reads. A walk over the function now leaves out each one that every way there has already handed over or taken back and not written since. On zlib's example for amd64 the text falls by 14.5% and its lines by 12.4%, with the same output and files; the lowering's time is not settled (one run under load).
+- **Read by a non-author** against a signal's frame, calls through registers, tail calls, a thread's start and longjmp: no case found where a wanted register is left out. The control that leaves every one out ends in a wrong return address.
+- **A dead control found and moved:** `:exceptions-always` had caught nothing on riscv64 since exit was known not to come back (undef-any-1223), because its program read the flags only past its own end. It stands on a program that returns what the flags may hold.
+- **Judged on the branch:** the scoped rows of the three processors, 0 failed.
+
+## 2026-12-23 16:55 UTC: Silent faults of the crops: ci's narrow parameters, Node's listeners, Scheme's print parameters (crops-silent-1223)
+
+- **C:** a parameter with a prototype of 8 or 16 bits is narrowed where the function begins, as the x86-64 convention's callees must when the caller leaves the upper bits; before, ci read the caller's whole value (Rust's i8 into C's int8_t gave 255 for -1).
+- **JavaScript:** `process.on`'s uncaughtException and unhandledRejection listeners are called, with Node's order, statuses and errors; they had been taken and never called. A reader's six cases are cured.
+- **Scheme:** Chez's print-length, print-level, print-vector-length and print-radix were taken and ignored. They are now refused by name where the printer would act on them, and only there: `display` and `format`'s ~a print in full under the three limits, as Chez does. A program that imports (rnrs) and (chezscheme) together sees one `write`; printing with nothing set costs what it did. Two readings by non-authors, their six findings cured.
+- **Owed at the final proofs:** Rust's UI test abi-sysv64-arg-passing, which should pass now and lose its class (ci-param-width).
+
+## 2026-12-23 17:01 UTC: C: one symbol defined in several files, by the linker's rule; decimal constants; the headers a compiler provides (c-real-1223)
+
+- **The fault:** a program of several files whose names collide ran with whichever definition ci met. Of 49 cases held to gcc 30 were wrong before: a weak definition beside a strong one, a tentative one beside an initialized one, an alias of a definition that lost, a program's own function under one of musl's names.
+- **Now the linker's rule, that of a static link with musl's archive** (a decision built as recommended, not the user's): a strong definition wins over a weak one wherever it stands; a unit of musl's counts only as a static link would pull it in; an alias keeps its own file's definition; two strong ones are refused by name with both files. `int optind;` beside a call of getopt is refused, as gcc -static refuses it.
+- **Beside it:** decimal constants fold in their own format, a decimal NaN is unordered, and a run program for each header that a compiler provides.
+- **Read by a non-author:** three findings cured; 116 programs held to gcc -static. 130 link cases compiled ahead of time are equal to gcc's.
+- **Lua 5.4** (c-real-2-1223, in work) is byte for byte gcc's on ci, its Go, the core's Go, the flat evaluator, the native image and the amd64 executable.
+- **Owed at the final proofs:** C++'s essential check and Rust's own programs with this link (their runtimes are built once, at the final head).
+
+## 2026-12-23 17:07 UTC: Real programs as riscv64 machine code: zlib, and a program of floats (mach-real-riscv64-1223)
+
+- **What:** zlib 1.2.11's example and minigzip, compiled by the pinned clang, assembled and linked by Arbace's own assembler and linker with musl, lowered to the core and run: 14 cases, 139,192 bytes compared, none different. There is no riscv64 processor here, so the reference is Arbace's RISC-V emulator, which every summary names; the outputs also equal those of the same C on this host's processor. A program of floats (printf, strtod, libm, qsort, rounding modes, 128-bit products) is equal too, 3,305 bytes.
+- **What it needed:** ioctl, openat, readv, unlinkat, mremap, fcntl and clock_gettime handed on, each with its count of arguments and what it writes; an mremap to a fixed place traps by name. Each program that the flat judge runs has a directory of its own, so none leaves files in the checkout.
+- **Read by a non-author** (sixteen programs run): no unseen write and no wrong value.
+- **Judged:** the scoped rows of amd64 and riscv64, 0 failed; the compile check at the landing, 52 sources, 0 failed.
+- **Next:** longjmp, which Lua's errors need (mach-longjmp-1223, in work).

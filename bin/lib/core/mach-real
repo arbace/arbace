@@ -3,8 +3,9 @@
 # (a compiler's assembler text at its pin, assembled and linked here with musl's libc.a) run on this processor and its unit on the evaluator,
 # case by case, with the same arguments, standard input and files; stdout, stderr, the status and the files left are compared.
 # Usage: bin/core-kernel asm-flat-real EXE UNIT CASES DATA [--native IMAGE] [--timeout SECONDS] [--only NAME,...] [--expect DIR] [--under CMD]
-#          EXE the executable, UNIT its lowered unit (arbace.kernel.asm.real lower), CASES lines NAME<tab>STDIN<tab>ARG... ('' an empty ARG), STDIN a file
-#          of the directory DATA or -, nothing; each case runs in a copy of DATA of its own, argv[0] a.out on both sides
+#          EXE the executable, UNIT its lowered unit (arbace.kernel.asm.real lower, which names EXE by its sha256: another's is refused),
+#          CASES lines NAME<tab>STDIN<tab>ARG... ('' an empty ARG), STDIN a file of the directory DATA or -, nothing; each case
+#          runs in a copy of DATA of its own, argv[0] a.out on both sides
 #          --native IMAGE: the evaluator runs the native emitter's image of the unit (tools/flatrun --native)
 #          --timeout: each run's limit, 600 seconds by default (a long run ends by it, a row of its own)
 #          --expect DIR: the processor's side is not run but taken from DIR, an earlier run's work directory (NAME/cpu/{status,out,err,files,
@@ -44,13 +45,23 @@ if [ -n "$expect" ]; then
   [ -d "$expect" ] || { echo "core-kernel asm-flat-real: no expected run at $expect" >&2; exit 2; }
   case $expect/ in "$w"/*) echo "core-kernel asm-flat-real: the expected run $expect is inside the work directory, which this run clears" >&2; exit 2 ;; esac
 fi
+# the work directory cleared first: a run refused below leaves no earlier run's rows
+rm -rf "${w:?}"; mkdir -p "$w"
 # the executable: run on the processor, or with --expect the one the expected run ran, by its sha256 among the inputs (main, 12-23: a
 # lowering of one executable is never judged against a processor run of another)
 [ -f "$exe" ] || { echo "core-kernel asm-flat-real: no executable at $exe" >&2; exit 2; }
 [ -n "$expect" ] || [ -x "$exe" ] || { echo "core-kernel asm-flat-real: $exe is not executable" >&2; exit 2; }
 exe=$(realpath "$exe") exe_sum=$(sha256sum < "$exe" | cut -d' ' -f1)
+# the unit: the one lowered from this executable, by the sha256 its header's :source names (arbace.kernel.asm.real lower); a unit that
+# names none or another is refused before any case runs
+[ -f "$unit" ] || { echo "core-kernel asm-flat-real: no unit at $unit" >&2; exit 2; }
+# sum-of UNIT: the executable's sha256 the unit's header names, or nothing: the header as the evaluator reads it, the first form, which must
+# be the file's first line and the one lower writes, :sha256 last of :source's keys and nothing else on the line (no comment before it or after)
+sum-of() { head -c 4096 "$1" | head -1 | sed -n -E 's/^\(core\/unit \{:next-id [0-9]+ :source \{:crop :c :nodes "[^"\\]*" :sha256 "([0-9a-f]{64})"\}\}\)$/\1/p'; }
+unit_sum=$(sum-of "$unit")
+[ -n "$unit_sum" ] || { echo "core-kernel asm-flat-real: the unit $unit names no executable by its sha256 (lower it again)" >&2; exit 2; }
+[ "$unit_sum" = "$exe_sum" ] || { echo "core-kernel asm-flat-real: the unit $unit was lowered from the executable $unit_sum, not $exe ($exe_sum)" >&2; exit 2; }
 [ -x "$flat" ] || { echo "core-kernel asm-flat-real: no evaluator at $flat (bin/lib/core/flat-build --ensure)" >&2; exit 2; }
-rm -rf "${w:?}"; mkdir -p "$w"
 ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
 # inputs STDIN ARGS...: what a case's run takes, as lines: the executable's sha256, each argument, the standard input's sha256 (or -), each of DATA's files' sha256
 inputs() {
@@ -155,4 +166,20 @@ if [ -n "$first" ]; then
     if [ $v = harness ]; then echo "   ok   control: the expected run missing: $v ($why)"; else echo "   FAIL control: the expected run missing: $v"; bad=1; fi
   fi
 fi
+# the unit's own controls (a51b's F1 on mach-unit-sha-1223): the header as lower writes it is held to EXE, and one that names EXE's sum
+# otherwise than the evaluator reads it, or another sum, is refused: (a) a comment naming it before a header naming another, (b) a header
+# naming none and a comment after it, (c) a key other than :source's holding it, (d) a word ending in :sha256, (e) another sum
+hw=$w/.headers; rm -rf "$hw"; mkdir -p "$hw"
+other=$(printf '%s' "$exe_sum" | tr '0-9a-f' '1-9a-f0')
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$exe_sum" > "$hw/own"
+printf ';; :sha256 "%s"\n(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$exe_sum" "$other" > "$hw/a"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out"}}) ;; :sha256 "%s"\n' "$exe_sum" > "$hw/b"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out"} :old {:sha256 "%s"}})\n' "$exe_sum" > "$hw/c"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" w:sha256 "%s"}})\n' "$exe_sum" > "$hw/d"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$other" > "$hw/e"
+if [ "$(sum-of "$hw/own")" = "$exe_sum" ]; then echo "   ok   control: the header as lower writes it, held to EXE"; else echo "   FAIL control: the header as lower writes it refused"; bad=1; fi
+for k in a b c d e; do
+  if [ "$(sum-of "$hw/$k")" = "$exe_sum" ]; then echo "   FAIL control: a header that does not name EXE as the evaluator reads it ($k) taken for EXE's"; bad=1
+  else echo "   ok   control: a header that does not name EXE as the evaluator reads it ($k) refused"; fi
+done
 exit $bad
