@@ -1779,3 +1779,13 @@ Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
 - **Left:** `printf` straight to standard output is refused, since no calling convention is taken for granted; the programs over libc.a are no committed fixture until its package has a pin.
 
 Decisions CRS23-A8-B21 to B23 are built as recommended, not ruled.
+
+## 2026-12-23 07:59 UTC: C's Rust in rustfmt's form, clean of clippy's lints, its idiom kept by a record (rust-tools-1222)
+
+- **Two new judges.** rustfmt and clippy 1.99.1, at their pins and in the oracle tier alone, read every Rust text that c2r prints (`bin/core-kernel c2r-tools`, 147 programs). `bin/core-kernel c2r-idiom` counts unsafe operations, unsafe blocks and safe functions in the same texts at check time and refuses a rise that nobody accepted.
+- **What they changed in the texts:** no needless `return` is left (9 before), of the unnecessary casts 9 (32), of the unnecessary unsafe blocks 20 (87); no `&*&raw` detour.
+- **`volatile` is on by default** in C programs printed as Rust: each access goes through core's own volatile functions, one of a packed member through an unaligned wrapper. That adds 231 unsafe operations over the record's programs, by the C standard's own wish.
+- **Rust's core for these programs:** 701 of its functions, compiled by Arbace's front; 689 give rustc's own intermediate form, 12 differ in user type annotations alone.
+- **Found on the way:** plain stores to misaligned members were printed volatile, and the tidying ran before the references were settled and lost 14 of them. Both cured, each with a pin or a control.
+- **A review by a non-author** had nine findings, all closed. The text merged with today's main is compiled by c2j after this landing: it passed at both parents.
+- **Known and in work:** the front refuses two of the reference fixtures for a static made by a constant function; its cure is on the next branch (rust-pack-2-1223).
