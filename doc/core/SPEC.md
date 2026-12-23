@@ -26401,7 +26401,8 @@ roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, a
 **The kept programs**: 42, by the JVM's 42 recorded rows (`--record`), 10 of them written by hand from what was found, 32 of the generator's small
 ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and ten mutants of the roads
 (`cdiff.mutants`), four of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
-road, each held there to its whole line; the other 39 are equal. Two processes one after the other. The gate's step is `core-clojure-diff`.
+road, each held there to its whole line; the other 39 are equal. Two processes one after the other, 2 min 26 s on the
+loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
 
