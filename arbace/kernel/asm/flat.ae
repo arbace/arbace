@@ -206,7 +206,10 @@
          ;; what stands after a call that does not come back, or is no code: a trap where a machine would run whatever is there
          (nil? x) {:insn nil :ss [(list 'trap 1 (str "nothing is decoded at " (hex a)))]}
          h (assoc x :takes (when-let [[c ns] (:takes h)] (let [n (get (known-at a) c)] (if (nil? n) (not= *mutant* :number-unasked) (contains? ns n))))
-                  :signals (when-let [[c ns] (:signals h)] (contains? ns (get (known-at a) c))) :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host (arity-read h (known-at a))))
+                  :signals (when-let [[c ns] (:signals h)] (contains? ns (get (known-at a) c)))
+                  ;; exit, exit_group: nothing follows (the hooks' :ends, undef-any-1223)
+                  :noreturn (when-let [[c ns] (:ends h)] (and (not= *mutant* :exit-goes-on) (contains? ns (get (known-at a) c))))
+                  :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host (arity-read h (known-at a))))
          :else (let [ss (put-in (instance a (into (known-at a) more)))
                e (last ss)
                e (when ('#{goto br call ret refuse} (first e)) e)
@@ -231,7 +234,7 @@
   (some #(and (= 'trap (first %)) (= 1 (second %))) ss))
 
 (defn- goes-to "The places in the text an instruction may go to next, a call's own not among them." [{:keys [end next local] :as x}]
-  (if (stops? x)
+  (if (or (stops? x) (:noreturn x))
     []
     (case (first end)
       goto (if (integer? (second end)) [(second end)] (vec local))
@@ -334,7 +337,7 @@
                     out (cond (stops? x) #{}
                               (= kind :calls) (into (set/difference (if (ends-in-call? fs entry x) #{} (wanted in next)) (:out (sums f))) (:in (sums f)))
                               (= kind :tail) (reduce into (after-tail sums mine f) (map #(wanted in %) (:local x)))
-                              (= kind :host) (into (set/difference (wanted in next) (set (concat (:writes f) (context-of f)))) (concat (:reads f) (context-of f)))
+                              (= kind :host) (into (set/difference (if (:noreturn x) #{} (wanted in next)) (set (concat (:writes f) (context-of f)))) (concat (:reads f) (context-of f)))
                               (= 'ret (first end)) mine
                               :else (reduce into #{} (map #(wanted in %) (goes-to x))))
                     out (if (and (= *mutant* :flags-in-block) (not= 1 (count (goes-to x)))) (set (remove flag? out)) out)
@@ -1121,7 +1124,8 @@
                                          [(trap "a call at its function's end came back")])))
                         host (concat (when (and (:pc x1) (not= *mutant* :signal-no-pc)) [(keep-word :pc (list 'i next))])
                                      (give (concat (:reads x1) (context-of x1))) [(list 'x (list 'ecall (list 'fnref (number (:host x1))) []))]
-                                     (take-back (distinct (concat (:writes x1) (context-of x1)))) (go next f)))))))))]
+                                     (take-back (distinct (concat (:writes x1) (context-of x1))))
+                                     (if (:noreturn x) [(trap "a system call that does not come back (exit, exit_group) came back")] (go next f))))))))))]
         (let [made (vec (mapcat (fn [a] (try (one a)
                                              (catch arbace.lang.ExceptionInfo e
                                                (throw (if (str/includes? (str (.getMessage e)) "at 0x") e (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e)))))))
