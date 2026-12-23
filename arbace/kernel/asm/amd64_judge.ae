@@ -396,6 +396,13 @@
 (def ^:private directed-choices "At most this many choices a record for the sides of its corners that its V at random did not meet." 16)
 (def ^:private directed-numbers "The immediates given in turn to a record whose operands decide a condition." [0 1 -1 32 8 16])
 
+(def ^:private given-states
+  "States that the draws do not find, by record: what is given of each, the rest drawn. Each is a choice of its own, in which the processor goes on."
+  (let [n (join-80 [2 -1]) d (join-80 [0 -0x7edcba9876543211])
+        ;; UE alone not masked, and one of the two registers empty that still hold numbers with a denormal remainder: IE and SF, and no underflow
+        empty (vec (for [full [0xF7 0xEF]] {'TOP 3 'FPR3 n 'FPR4 d 'FTW full 'FCW 0x36F 'FEX 0}))]
+    {"FPREM" empty "FPREM1" empty}))
+
 (defn- choices
   "V choices for each record of the table, each of its rows' modifiers and each of its `directions`, in their places, then `directed-numbers` where an
   immediate may decide a condition, then directed ones while a side of a corner is missing (SPEC.md §44.8):
@@ -440,7 +447,11 @@
               trapped (corners-of (filter map? tc))
               lacks (fn [cs] (missing (merge-with into (corners-of cs) trapped) pinned))
               [cs place] (if longer (binding [*tries* 40] (directed :longer directed-choices lacks cs place)) [cs place])
-              lack (when (seq cs) (lacks cs))]
+              lack (when (seq cs) (lacks cs))
+              [cs place] (reduce (fn [[cs place] [j given]]
+                                   (let [c (one place [] [:given j] nil) _ (when-not (map? c) (throw (ex-info (str insn ": a given state has no instruction: " c) {})))]
+                                     [(conj cs (assoc c :states (vec (for [[s] (:states c) :let [s (into s given)]] [s (run-state (:ss c) s) {}])))) (after place c)]))
+                                 [cs place] (map-indexed vector (get given-states insn)))]
           (recur more (long place) (into out cs) none (if (seq lack) (assoc gaps insn (vec (sort-by str lack))) gaps) (into traps (map #(if (map? %) % {:insn insn :why %}) tc))))
         [out none gaps traps]))))
 
@@ -666,6 +677,8 @@
      ["a constant" "pi cut off" ["FLDPI"] #(assoc-in % [:rows "FLDPI" 0 :params 'n] 0) nil 12]
      ["in one go" "fprem that always ends" ["FPREM"] #(update-in % [:defs 'by-quotient 1] (fn go [x] (cond (= x '(ge i64 far 64)) 0 (seq? x) (apply list (map go x)) :else x))) 'FC2 12]
      ["the quotient's bits" "fprem1's quotient by fprem's rule" ["FPREM1"] #(assoc-in % [:rows "FPREM1" 0 :params 'near] 0) nil]
+     ["empty and tiny" "underflow asked of what an empty register still holds" ["FPREM" "FPREM1"]
+      #(update-in % [:defs 'by-quotient 1] (fn go [x] (cond (= x '(and u8 ok (denormal-80 z))) '(denormal-80 z) (seq? x) (apply list (map go x)) :else x))) nil]
      ["tags" "a zero's tag a number's" ["FSTENVm"] #(update-in % [:defs 'tag 1] (fn [[i c [j z one more] e]] (list i c (list j z 0 more) e))) :byte 12]
      ["unmasked" "an exception that is not masked passed over" ["DIV_F64m"] (definition 'raise '(set FEX (or u64 FEX f))) :nothing 24]
      ["exact and tiny" "underflow that is not masked only when inexact" ["ADD_FST0r"] (definition 'tiny '(do dn)) :nothing 60]]))
