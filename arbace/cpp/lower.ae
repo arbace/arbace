@@ -439,11 +439,43 @@
     (> w 128) e ; a _BitInt(w) wraps at exactly w bits
     :else (list 'bit-and e (int-lit (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE) (cond (<= w 32) 32 (<= w 64) 64 :else 128)))))
 
+(defn- overflowing
+  "OP (:add :sub :mul :shl) of the W-bit operands A and B (W up to 128), signed when SGN, for a statement expression that has
+  declared cx, the operation's result at W's wide type: [VALUE OVERFLOW INIT], VALUE the result's W bits (masked; at the wide unsigned
+  type), OVERFLOW whether the exact result is past W's range (an int, which sets cx), INIT cx's initializer or nil. One rule for
+  every width: the operation at the wide type (C's overflow builtins, or the shift and its inverse), then whether its result is a W-bit one."
+  [op sgn ^long w a b]
+  (let [ww (wide-bits w) sh (- ww w) ut (utype ww) st (stype ww)
+        v (fn [x] (if sgn (sval x w) (uval x w)))
+        ;; cx read back as a W-bit value: zero- or sign-extended from W
+        back (cond (zero? sh) 'cx
+                   sgn (list '>> (list 'conv st (list '<< (list 'conv ut 'cx) sh)) sh)
+                   :else (list 'bit-and (list 'conv ut 'cx) (int-lit (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE) ww)))
+        fits (if (zero? sh) 0 (list '!= back 'cx))
+        ovf (if (= op :shl)
+              ;; the shift at the wide type, its amount below W (else poison); past W's range when shifting back loses bits
+              (list 'or (list '!= (list '>> (if sgn (list 'conv st back) back) (uval b w)) (v a)) (list '!= back 'cx))
+              (list 'or (list (symbol (str "__builtin_" (name op) "_overflow")) (v a) (v b) '(addr cx)) fits))]
+    [(mask (list 'conv ut 'cx) w) ovf
+     ;; cx's initializer: the shift (the builtins set cx themselves)
+     (when (= op :shl) (list 'conv (if sgn st ut) (list '<< (list 'conv ut (v a)) (uval b w))))]))
+
 (defn- store-bytes
   "An integer type's store size in bytes when it is smaller than its container's (i24: 3 of 4, i40: 5 of 8), else nil:
   LLVM's load and store of the type read and write those bytes only (review 007's finding 4)."
   [^long w]
   (let [ss (quot (+ w 7) 8) cb (if (> w 128) (* 16 (quot (+ w 127) 128)) (quot (container-bits w) 8))] (when (< ss cb) ss)))
+
+(defn- vector-store-bytes
+  "A vector's store size in bytes when it is smaller than its C struct's (size-align pads a vector to a power of two: <3 x i32>
+  12 of 16), else nil: LLVM's load and store of the vector read and write those bytes only (LangRef's store size; a51b's
+  llvm-diff rows of 12-23). A bit-packed vector (<N x i1>) is packed-bytes', not this; a lane's size is size-align's."
+  [t]
+  (let [t (resolve-type t)]
+    ;; every lane whose size in memory is its own (integers of 8 to 128 bits, half, bfloat, float, double, fp128, ptr; a80665d's F1):
+    ;; not a bit-packed vector's (packed-bytes'), nor x86_fp80's, whose 10 bytes are padded to 16
+    (when (and (seq? t) (= 'vector (first t)) (not (packed-vector? t)) (not= 'x86_fp80 (nth t 2)))
+      (let [ss (* (long (nth t 1)) (long (first (size-align (nth t 2)))))] (when (< ss (long (first (size-align t)))) ss)))))
 
 (declare value gep-expr const-expr splat-value)
 
@@ -559,7 +591,10 @@
     (if (float-type? t)
       (case op
         fadd (list '+ a b) fsub (list '- a b) fmul (list '* a b) fdiv (list '/ a b)
-        frem (list ({"float" '__builtin_fmodf "double" '__builtin_fmod "x86_fp80" '__builtin_fmodl} (name t)) a b)
+        frem (if-let [f ({"float" '__builtin_fmodf "double" '__builtin_fmod "x86_fp80" '__builtin_fmodl} (name t))]
+               (list f a b)
+               ;; half, bfloat and fp128 have no remainder of C's here: refused by name, not lowered to a call of nothing
+               (refuse :float-type "frem of " (name t)))
         (refuse :op "the floating operator " op))
       (refuse :vector "the operator " op " on " (pr-str t)))))
 
@@ -659,6 +694,8 @@
                                              'cx$u)))
       (refuse :op "the cast " op))))
 
+(declare literal-width)
+
 (defn- literal-bits
   "The bits, a non-negative BigInteger, of the literal `v` of the type `t` (an integer, a float or a double, or a bitcast of one), or
   nil: a NaN by name among them; undef and poison are zero, as value has them."
@@ -677,14 +714,37 @@
               (= fl "double") (.mod (biginteger (Double/doubleToRawLongBits d)) (.shiftLeft BigInteger/ONE 64))
               (Double/isNaN d) (let [d (Double/doubleToRawLongBits d)]
                                  (biginteger (bit-or (bit-and (unsigned-bit-shift-right d 32) 0x80000000) 0x7f800000 (bit-and (unsigned-bit-shift-right d 29) 0x7fffff))))
-              :else (.mod (biginteger (Float/floatToRawIntBits (float d))) (.shiftLeft BigInteger/ONE 32))))
+              ;; unchecked (llvm-diff-1223): a float's infinity or a value past a float's range written as a double's hex
+              ;; (0x7FF0000000000000) rounds as LLVM reads it, no exception
+              :else (.mod (biginteger (Float/floatToRawIntBits (unchecked-float d))) (.shiftLeft BigInteger/ONE 32))))
+      ;; a vector literal's lanes, the first at the low bits (llvm-diff-1223: `bitcast (<2 x i32> <i32 1, i32 0> to i64)`)
+      (and (vec-type? t) (seq? v) (= 'vector (first v)))
+      (let [w (literal-width (vec-et t)) lanes (rest v)]
+        (when (and w (= (count lanes) (vec-n t)))
+          (reduce (fn [^BigInteger acc [i [lt x]]] (if-let [^BigInteger b (literal-bits x lt)] (.or acc (.shiftLeft b (int (* (long i) (long w))))) (reduced nil)))
+                  BigInteger/ZERO (map-indexed vector lanes))))
       (and (seq? v) (= 'bitcast (first v))) (let [[t1 x] (second (split-flags (rest v)))] (literal-bits x t1)))))
+
+(defn- literal-width
+  "The bits of an integer, a float, a double or a vector of them, or nil."
+  [t]
+  (let [nm (when (symbol? t) (name t))]
+    (cond (int-bits t) (int-bits t) (= nm "float") 32 (= nm "double") 64
+          (vec-type? t) (when-let [w (literal-width (vec-et t))] (* (vec-n t) (long w))))))
 
 (defn- literal-bitcast
   "A bitcast of a literal between a float or a double and the integer of its size as the literal it is, or nil. In a global's
   initializer it must be one: the statement-expression cast-expr writes is no constant (fault-classes-1223)."
   [x t1 t2]
   (let [nm #(when (symbol? %) (name %)) n2 (nm t2)]
+    (if (and (or (vec-type? t1) (vec-type? t2)) (literal-width t1) (= (literal-width t1) (literal-width t2)))
+      ;; llvm-diff-1223: a vector literal's bitcast to an integer or to a vector of integers, as the literal it is
+      (when-let [^BigInteger b (literal-bits x t1)]
+        (cond (int-bits t2) (int-lit b (int-bits t2))
+              (and (vec-type? t2) (int-bits (vec-et t2)))
+              (let [et (vec-et t2) w (long (int-bits et)) m (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE)]
+                (value (apply list 'vector (for [i (range (vec-n t2))] [et (.and (.shiftRight b (int (* (long i) w))) m)])) t2))
+              :else nil))
     (when (or (and (#{"float" "double"} (nm t1)) (int-bits t2)) (and (#{"float" "double"} n2) (int-bits t1)) (and (= n2 "x86_fp80") (= 80 (int-bits t1))))
       (when-let [^BigInteger b (literal-bits x t1)]
         (cond (int-bits t2) (int-lit b (int-bits t2))
@@ -692,7 +752,7 @@
               (= n2 "double") (fp-lit (str "0x" (.toString b 16)) t2)
               ;; (a signaling float is left as it was: its bits do not pass a double)
               (Float/isNaN (Float/intBitsToFloat (.intValue b))) nil
-              :else (fp-lit (format "f0x%08x" b) t2))))))
+              :else (fp-lit (format "f0x%08x" b) t2)))))))
 
 (defn const-expr
   "A constant expression's C expression."
@@ -930,26 +990,29 @@
       (and *ci* (:dyn @*fn*) (re-matches #"llvm\.stackrestore.*" nm)) [(list 'cx$dyn_restore '(addr cx$dyn) (a 0))]
       (re-matches #"llvm\.stacksave.*" nm) (set-res '(conv (* void) 0))
       (re-matches #"llvm\.stackrestore.*" nm) []
+      ;; LL6, and llvm-diff-1223 at every width up to 128 by one rule (`overflowing`): the six with.overflow intrinsics, the four
+      ;; saturating adds and subs and the two saturating shifts (LangRef "Arithmetic with Overflow Intrinsics", "Saturation
+      ;; Arithmetic Intrinsics")
       (re-matches #"llvm\.([su])(add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
-      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm)
-            wd (w 0) sgn (= sg "s")
-            v #(if sgn (sval (a %) wd) (uval (a %) wd))
-            outp (if sgn (list 'conv (list '* (stype (container-bits wd))) (list 'addr (list '.-f0 res))) (list 'addr (list '.-f0 res)))]
-        (when-not (#{8 16 32 64 128} wd) (refuse :intrinsic nm))
-        [(list 'set! (list '.-f1 res) (list (symbol (str "__builtin_" op "_overflow")) (v 0) (v 1) outp))])
-      ;; LL6: the saturating add and sub (LangRef "Saturation Arithmetic Intrinsics"): the overflow builtins' result, or the bound the
-      ;; exact result passed (unsigned: the maximum for add, 0 for sub; signed: by the first operand's sign, the only one possible)
-      (re-matches #"llvm\.([su])(add|sub)\.sat\.i[0-9]+" nm)
-      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub)\..*" nm)
-            wd (w 0) sgn (= sg "s") ut (utype wd) st (stype wd)
-            _ (when-not (#{8 16 32 64 128} wd) (refuse :intrinsic nm))
-            umax (list 'conv ut -1)
-            smax (list 'conv st (list '>> umax 1))
-            bound (cond (not sgn) (if (= op "add") umax (list 'conv ut 0))
-                        :else (list '? (list '< (sval (a 0) wd) 0) (list 'conv ut (list '- (list '- smax) 1)) (list 'conv ut smax)))
-            v #(if sgn (sval (a %) wd) (uval (a %) wd))]
-        (set-res (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx {:tag (if sgn st ut)}))]
-                                        (list '? (list (symbol (str "__builtin_" op "_overflow")) (v 0) (v 1) '(addr cx)) bound (list 'conv ut 'cx))))))
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm) wd (w 0)
+            _ (when (> wd 128) (refuse :intrinsic nm))
+            [vexp oexp] (overflowing (keyword op) (= sg "s") wd (a 0) (a 1))]
+        [(list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx {:tag (if (= sg "s") (stype (wide-bits wd)) (utype (wide-bits wd)))}))
+                                      (list 'c/var (with-meta 'cx$o {:tag 'int}) oexp)]
+                                (list 'set! (list '.-f0 res) (list 'conv (utype (container-bits wd)) vexp))
+                                (list 'set! (list '.-f1 res) (list 'conv (utype 8) 'cx$o))))])
+      (re-matches #"llvm\.([su])(add|sub|shl)\.sat\.i[0-9]+" nm)
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|shl)\..*" nm) wd (w 0) sgn (= sg "s")
+            _ (when (> wd 128) (refuse :intrinsic nm))
+            [vexp oexp init] (overflowing (keyword op) sgn wd (a 0) (a 1))
+            ones (.subtract (.shiftLeft BigInteger/ONE (int wd)) BigInteger/ONE)
+            smax (.subtract (.shiftLeft BigInteger/ONE (int (dec wd))) BigInteger/ONE)
+            smin (.shiftLeft BigInteger/ONE (int (dec wd)))
+            bound (cond (not sgn) (int-lit (if (= op "sub") BigInteger/ZERO ones) wd)
+                        :else (list '? (list '< (sval (a 0) wd) 0) (int-lit smin wd) (int-lit smax wd)))]
+        (set-res (list 'stmt-expr (list 'let [(apply list 'c/var (with-meta 'cx {:tag (if sgn (stype (wide-bits wd)) (utype (wide-bits wd)))}) (when init [init]))
+                                              (list 'c/var (with-meta 'cx$o {:tag 'int}) oexp)]
+                                        (list '? 'cx$o bound (list 'conv (utype (container-bits wd)) vexp))))))
       (re-matches #"llvm\.(smax|smin|umax|umin)\..*" nm)
       (let [op (subs (second (re-matches #"llvm\.([a-z]+)\..*" nm)) 1) sgn (str/starts-with? (subs nm 5) "s") wd (w 0)
             v #(if sgn (sval (a %) wd) (uval (a %) wd))]
@@ -1391,6 +1454,12 @@
                                                     'cx$u))
                              w))
                w (set (mask (list 'deref (list 'conv (list '* ct) (typed-value pv))) w))
+               ;; a vector of lanes that are no power of two in count (<3 x i32>): its store size's bytes only, the struct's padding 0
+               (vector-store-bytes t)
+               (set (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$u {:tag ct0}))]
+                                           (list '__builtin_memset (list 'addr 'cx$u) 0 (first (size-align t)))
+                                           (list '__builtin_memcpy (list 'addr 'cx$u) (typed-value pv) (vector-store-bytes t))
+                                           'cx$u)))
                ;; a bit-packed vector (<N x i1>): its N*k bits read as an integer, element i at bit i*k
                (packed-vector? t) (let [n (packed-bytes t) bt (bits-type (* 8 (long n)))]
                                     (set (bits-value t (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$u {:tag bt}) (list 'conv bt 0))]
@@ -1409,6 +1478,11 @@
                               :else (refuse :atomic "an atomic store of " (pr-str (first v))))
                 ss
                 [(list '__builtin_memcpy (typed-value pv) (list 'addr (list 'compound-lit ct0 (typed-value v))) ss)]
+                ;; a vector of lanes that are no power of two in count: its store size's bytes, not the padded struct's
+                (vector-store-bytes (first v))
+                ;; through a variable: a compound literal of a struct initialized by a struct value is no copy of it in ci
+                [(list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$s {:tag ct0}) (typed-value v))]
+                                        (list '__builtin_memcpy (typed-value pv) (list 'addr 'cx$s) (vector-store-bytes (first v)))))]
                 ;; a bit-packed vector (<N x i1>): its bits written as ceil(N*k/8) bytes (LLVM's layout, element i at bit i*k)
                 (packed-vector? (first v))
                 (let [n (packed-bytes (first v)) bt (bits-type (* 8 (long n)))]
@@ -1477,6 +1551,8 @@
                       fetch ({:add '__atomic_fetch_add :sub '__atomic_fetch_sub :and '__atomic_fetch_and :or '__atomic_fetch_or
                               :xor '__atomic_fetch_xor :nand '__atomic_fetch_nand} op)]
                   (cond
+                    ;; LLVM 23's fadd, fsub, fmax and fmin on a vector of floats: no atomic of the lowering's, refused by name
+                    (vec-type? vt) (refuse :atomic "atomicrmw " (name op) " of a vector")
                     (and (= op :xchg) (atomic-n? vt)) (set (list '__atomic_exchange_n place val ord))
                     (and (= op :xchg) (atomic-int vt)) (let [it (atomic-int vt)]
                                                          (set (cast-expr 'bitcast it (list '__atomic_exchange_n (atomic-place pv (ctype it) o) (cast-expr 'bitcast vt val it) ord) vt)))
