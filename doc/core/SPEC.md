@@ -4541,6 +4541,18 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   a call whose macro would be another with the whole crate expanded (`check-asked!`, rustc's finalize_macro_resolutions). Left, taken
   where rustc refuses: two macro_rules! of one name both from macros' output (E0659). The judge: macros.rs (127 programs, the
   macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
+- **A method by the traits in scope** (rust-traits-1223; rustc_hir_typeck's method/probe.rs, rustc_resolve's traits_in_scope): typeck
+  took every trait of the crate as in scope, so of two that give a type one method name it could call another one than rustc, with no
+  word. resolve now notes, at each method call and each type-relative path, the traits its place sees (`note-traits!`): the module's
+  own and imported (a name, `as _`, a glob by its visibility and shadowing), the enclosing blocks' the same way, the prelude of the
+  edition; lower carries them to the node and typeck asks these alone (`traits-in-scope`, `*call-scope*`). A type parameter's bounds
+  and a trait object's own trait need none. Two of the crate's traits that apply are E0034 (`one-trait`; with
+  #![feature(supertrait_item_shadowing)] the one that has the others above it), none E0599 with the trait that would give it, an
+  inherent item private to another module E0624 (`seen-item?`); refused in a run with no record alone. A library's file asks every trait, as before. DECISION (not
+  ruled): of the crate's own trait beside one of std's the crate's own is taken, since an unstable method of std's is passed over by
+  rustc and std's stability is not in std-iface; where it is stable, rustc's E0034 is missed. Left: std's private inherent methods
+  have no visibility in std-iface, so one hides a trait's of that name; `*mut T` has not `*const T`'s methods. The judge: b54, 27
+  modules each telling which method ran, b61, both ready, b55 to b60 and b62, refused (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

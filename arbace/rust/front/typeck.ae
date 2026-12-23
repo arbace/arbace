@@ -1433,7 +1433,7 @@
 
 ;; rust-traits-1223: a call's traits in scope are resolve's at that place (its *trait-scopes*, a node's :scope); a node without (a
 ;; library's file, a desugaring's call) keeps the crate's all and std's crate-wide
-(declare subtraits-first)
+(declare all-supertraits)
 (def ^:dynamic *call-scope* nil)
 (def ^:dynamic *refuse-calls*
   "Within a run with no record (build's *refuse-unresolved*): a name two traits in scope give is E0034, one no trait in scope gives E0599"
@@ -1482,7 +1482,7 @@
 
 (defn- shadowing?
   "Whether the crate has #![feature(supertrait_item_shadowing)], with which a subtrait's item shadows its supertraits'"
-  [] (boolean (some (fn [a] (some #{"supertrait_item_shadowing"} (:toks a))) c/*crate-attrs*)))
+  [] (boolean (some (fn [a] (when-let [p (:parsed a)] (and (str/starts-with? p "Feature(") (re-find #"\bsupertrait_item_shadowing#" p)))) c/*crate-attrs*)))
 
 (defn- one-trait
   "Of the traits TRS the one whose item NM (try-tr TR) gives, its bindings kept (consider_candidates): of two the crate's own beside
@@ -1494,11 +1494,13 @@
                                      (rollback! s) (when *obligations* (reset! *obligations* o)) (boolean r)))
                           trs))
           own (filterv number? ok)
-          ok (if (and (seq own) (shadowing?)) (subtraits-first ok) ok)]
+          ;; (collapse_candidates_to_subtrait_pick: the one with all the others above it)
+          sub (when (and (next ok) (shadowing?)) (some (fn [t] (when (every? (into #{t} (all-supertraits t)) ok) t)) ok))]
       (cond (empty? ok) nil
-            (and *refuse-calls* (next own) (not (shadowing?)))
+            sub (try-tr sub)
+            (and *refuse-calls* (next own))
             (refuse-call! (str "E0034: multiple applicable items in scope: `" nm "` of " (str/join " and " (map #(str "`" (trait-name %) "`") own))))
-            :else (try-tr (if (shadowing?) (first ok) (or (first own) (first ok))))))))
+            :else (try-tr (or (first own) (first ok)))))))
 
 (defn- one-clause
   "The method NM that a clause of CLS gives (TRY-CL CL), its bindings kept: clauses of two of the crate's traits that give it are E0034"
@@ -1717,16 +1719,18 @@
 ;; in scope that name the item, one whose (elaborated) supertraits hold another candidate shadows it, so the subtraits are
 ;; tried first (supertrait-shadowing/assoc-const.rs: `i32::CONST` and `T::CONST` with `T: C`, C: B: A, are B's); without the
 ;; feature such a pair is ambiguous and the program rejected, so the order of the others stays
+(defn- all-supertraits "The supertraits of the trait D, theirs too" [d]
+  (loop [q (vec (try (supertraits-of d) (catch Throwable _ nil))) seen #{}]
+    (if-let [x (first q)]
+      (if (seen x) (recur (subvec q 1) seen)
+          (recur (into (subvec q 1) (try (supertraits-of x) (catch Throwable _ nil))) (conj seen x)))
+      seen)))
+
 (defn- subtraits-first [trs]
   (let [trs (vec trs)]
     (if (< (count trs) 2)
       trs
-      (let [sup* (fn [d] (loop [q (vec (try (supertraits-of d) (catch Throwable _ nil))) seen #{}]
-                           (if-let [x (first q)]
-                             (if (seen x) (recur (subvec q 1) seen)
-                                 (recur (into (subvec q 1) (try (supertraits-of x) (catch Throwable _ nil))) (conj seen x)))
-                             seen)))
-            sups (into {} (for [t trs] [t (sup* t)]))
+      (let [sups (into {} (for [t trs] [t (all-supertraits t)]))
             shadowed? (fn [t] (some #(and (not= % t) (contains? (get sups %) t)) trs))]
         (into (vec (remove shadowed? trs)) (filter shadowed? trs))))))
 
