@@ -519,7 +519,19 @@
       (let [sim (if (= op 'invokestatic) sim (second (pop1 sim)))]
         (link-error sim "IncompatibleClassChangeError" icce ret))
     (case op
-      invokestatic (let [[xs sim] (fold sim xs)] (push-result sim (list* (with-tags (member-sym owner name) params) (mapv arg-expr xs params)) ret))
+      invokestatic
+      (let [[xs sim] (fold sim xs)]
+        (if (and (= owner "java/lang/Class") (= name "forName") (not= "b2j-forname" (System/getenv "ARBACE_CORE_CONTROL"))
+                 (#{"(Ljava/lang/String;)Ljava/lang/Class;" "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"} desc))
+          ;; Class.forName (A10c, row 10 of the leftovers): forName(name) is forName(name, true, the caller's loader) (jdk26u's
+          ;; Class.forName), and both are Rt/forName's, which asks b2j's loader for a class of the class path no class names
+          ;; before when the loader is the caller's own (jrt's one-argument forName asks its registry alone); core.jvm-eval's
+          ;; control b2j-forname lifts it as it is (doc/core/SPEC.md §49.9)
+          (let [own (t/class-sym (mget :class))
+                as (mapv arg-expr xs params)
+                as (if (= 1 (count as)) [(first as) true (list '.getClassLoader own)] as)]
+            (push-result sim (list* 'arbace.jvm.b2j.Rt/forName (conj as own)) ret))
+          (push-result sim (list* (with-tags (member-sym owner name) params) (mapv arg-expr xs params)) ret)))
       (invokevirtual invokeinterface)
       (let [[r sim] (pop1 sim)
             _ (when (t/uninit? (:k r)) (refuse :uninit "a call on an uninitialized object"))

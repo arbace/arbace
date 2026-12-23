@@ -1,7 +1,8 @@
 # bin/core-kernel wasm-flat --controls (doc/core/SPEC.md §22.10, §22.13), sourced by bin/lib/core/wasm-flat: the scripts
 # test/core/kernel/wasm-flat-{controls,reenter,more,deep,simd,exn,types,atomics}.wast pass on the evaluator and natively, no row refused
 # and every function native; more's native run leaves the evaluator no more accesses of memory, and no more steps, than its two
-# numbers; and each mutant of wasm-flat-controls.txt (MUTANT ROW...) fails exactly the rows it names of the scripts it names, on the evaluator.
+# numbers; each mutant of wasm-flat-controls.txt (MUTANT ROW...) fails exactly the rows it names of the scripts it names, on the evaluator;
+# and wasm-flat-gc{,-link}.wast's managed units (run_wasm_flat_gc).
 # flat_steps PATTERN CENSUS: the steps of the operations that match, of a census that is there
 flat_steps() { [ -s "$2" ] && awk -F'\t' -v p="$1" '$4 ~ p { s += $5 } END { print s + 0 }' "$2"; }
 run_wasm_flat_controls() {
@@ -40,6 +41,7 @@ run_wasm_flat_controls() {
     else echo "   FAIL mutant $m fails '$got', not '$want'"; rc=1; fi
   done < "$t/wasm-flat-controls.txt"
   run_wasm_flat_failed "$w/failed" || rc=1
+  run_wasm_flat_gc "$w/gc" || rc=1
   [ $rc = 0 ] && echo "core.wasm flat controls: passed" || echo "core.wasm flat controls: FAILED"
   return $rc
 }
@@ -66,5 +68,36 @@ run_wasm_flat_failed() {
     elif [ -s "$d/$s.rows" ] && diff <(grep -v '^#' "$want") "$d/$s.rows" > "$d/$s.diff"; then echo "   ok   failed, $s: $(wc -l < "$d/$s.rows") rows as wai's, $(grep -c '^[0-9]* fail [0-9]' "$d/$s.rows") not run"
     else echo "   FAIL failed, $s: the rows are not wasm-flat-failed.rows'"; head -20 "$d/$s.diff"; rc=1; fi
   done
+  return $rc
+}
+
+# run_wasm_flat_gc W: wasm-flat-gc.wast and wasm-flat-gc-link.wast, scripts with managed units (doc/core/SPEC.md §22.19, CR11-W48,
+# CR11-W50): on the evaluator, the managed side's rows taken, each row's verdict (or refusal's class) wasm-flat-gc.rows' (SCRIPT#K
+# VERDICT a line); then each mutant of the harness, no-gc-link and gc-link-gc-only, fails exactly the rows it names there
+run_wasm_flat_gc() {
+  local w=$1 want=$root/test/core/kernel/wasm-flat-gc.rows rc=0 m d exp got
+  mkdir -p "$w"
+  printf 'test/core/kernel/wasm-flat-%s.wast\n' gc gc-link > "$w/gc.txt"
+  flat_plans "$w/gc.txt" "$w" || return 1
+  flat_gc_rows() {
+    [ "$1" = "$w" ] || cp "$w/scripts.list" "$1/"
+    flat_tool units "$root" "$1" "$w/plans.list" - ${2:+"$2"} > "$1/units.log" || { cat "$1/units.log"; return 1; }
+    flat_side "$1" eval; flat_managed "$1" > "$1/managed.log" || return 1
+    # against wai's record, which lacks the scripts (judged by their own values): a row refused stays refused
+    flat_tool judge "$1" eval "$root/test/wasm/eval-results.edn" "$1/managed/rows.core" > "$1/judge.log" || true
+    sed -nE 's/^\["testsuite\/[^#"]*wasm-flat-([a-z-]*)\.wast#([0-9]+)" :([a-z]+) "([a-z-]*)?.*$/\1#\2 \3 \4/p' "$1/eval/rows.edn" \
+      | sed -E 's/ (pass|fail) [a-z-]*$/ \1/; s/ refused ([a-z-]*)$/ refused-\1/' > "$1/got.rows"
+  }
+  flat_gc_rows "$w" || return 1
+  if diff <(grep -v '^#' "$want" | grep -v '^mutant ') "$w/got.rows" > "$w/got.diff"; then
+    echo "   ok   gc: $(wc -l < "$w/got.rows") rows as wasm-flat-gc.rows ($(grep -c ' refused-gc-link' "$w/got.rows") refused gc-link)"
+  else echo "   FAIL gc: the rows are not wasm-flat-gc.rows'"; head -20 "$w/got.diff"; rc=1; fi
+  while read -r _ m exp; do
+    d=$w/$m; mkdir -p "$d"
+    flat_gc_rows "$d" "$m" || { rc=1; continue; }
+    got=$(awk '$2 == "fail" { print $1 }' "$d/got.rows" | tr '\n' ' ' | sed 's/ $//')
+    if [ -n "$got" ] && [ "$got" = "$exp" ]; then echo "   ok   gc: the mutant $m fails $got"
+    else echo "   FAIL gc: the mutant $m fails '$got', not '$exp'"; rc=1; fi
+  done < <(grep '^mutant ' "$want")
   return $rc
 }
