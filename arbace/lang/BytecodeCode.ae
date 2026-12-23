@@ -17,9 +17,49 @@
   (field ^:public ^:final ^Object/1 r)
   (field ^:public ^int sp)
   (field ^:public ^int pc)
+  ;; the monitors the activation entered by monitorenter and has not exited, in order (nil until its first one): JVMS 2.11.10's
+  ;; structured locking as HotSpot's interpreter enforces it (jvm-left-1223; jdk26u baf63fbe4's remove_activation and
+  ;; InterpreterRuntime's monitorexit, read for the order, no code copied): a monitorexit of a monitor the activation does not
+  ;; hold, a return with one held and an exception leaving the activation with one held throw IllegalMonitorStateException,
+  ;; the held ones released as it goes, so that no other thread waits for an activation that ended
+  (field ^:private ^java.util.ArrayList held)
+  ;; a synchronized method's own monitor (nil for another method), entered and exited by run; its code may exit it (gone)
+  (field ^:public ^Object own)
+  (field ^:private ^boolean gone)
   (constructor ^:public [this ^int n]
     (set! (.-s this) (new long/1 n))
-    (set! (.-r this) (new Object/1 n))))
+    (set! (.-r this) (new Object/1 n)))
+
+  (method ^:public enter ^void [this o]
+    (BytecodeCode/monitorEnter o)
+    (when (nil? held) (set! held (java.util.ArrayList.)))
+    (.add held o))
+
+  (method ^:public exit ^void [this o]
+    (when (nil? o) (throw (NullPointerException.)))
+    (loop [^int i (if (nil? held) -1 (unchecked-dec-int (.size held)))]
+      (cond
+        (>= i 0) (if (identical? o (.get held i))
+                     (do (.remove held i) (BytecodeCode/monitorExit o))
+                     (recur (unchecked-dec-int i)))
+        (and (some? own) (identical? o own) (not gone)) (do (set! gone true) (BytecodeCode/monitorExit o))
+        :else (throw (IllegalMonitorStateException.)))))
+
+  ;; at a return instruction: the method's own monitor first, then the held ones
+  (method ^:public returning ^void [this]
+    (when gone (throw (IllegalMonitorStateException.)))
+    (when (and (some? held) (not (.isEmpty held)))
+      (when (some? own) (set! gone true) (BytecodeCode/monitorExit own))
+      (throw (IllegalMonitorStateException.))))
+
+  ;; what leaves the activation when e does; the method's own monitor held again for run to exit
+  (method ^:public leaving ^Throwable [this ^Throwable e]
+    (let [bad (or gone (and (some? held) (not (.isEmpty held))))]
+      (when bad
+        (while (and (some? held) (not (.isEmpty held)))
+          (BytecodeCode/monitorExit (.remove held (unchecked-dec-int (.size held)))))
+        (when gone (set! gone false) (BytecodeCode/monitorEnter own)))
+      (if bad (IllegalMonitorStateException.) e))))
 
 ;; the object of a new of a class of the world, until its constructor runs (JVMS's uninitialized(Offset))
 (defclass ^:public ^:final BytecodeUninit
@@ -259,11 +299,14 @@
       (set! dead (BytecodeVerifier/deadSlots bc mm))
       (set! liveDone true))
     (let [a (BytecodeAct. (unchecked-add-int (.-maxStack mm) 2))
+          _ (when (not (== 0 (bit-and-int (.-access mm) 0x0020))) (set! (.-own a) (if (.isStatic mm) (.-cls bc) (aget (.-r f) 0))))
           ;; queue 613: the thread's pooled frames in use on entry, given back to it at a handler
           mark (.-cur (.-thr f))]
       (while true
         (try
-          (return (.exec this f a))
+          (let [v (.exec this f a)]
+            (.returning a)
+            (return v))
           (catch Throwable e
             ;; the shadow stack's top back at this frame (queue 416), as the Java forms' Try takes it back: a callee
             ;; that threw left it at its own frame, which the unwind gives back to the pool; a later entry from
@@ -271,8 +314,8 @@
             ;; frame taken again above this one, and Rt/snapshot looped until the memory ran out (JV4, t2)
             (set! (.-top (.-thr f)) f)
             (.unwind (.-thr f) mark)
-            (let [h (.handler this (.-pc a) e)]
-              (when (< h 0) (throw e))
+            (let [h (try (.handler this (.-pc a) e) (catch Throwable t (throw (.leaving a t))))]
+              (when (< h 0) (throw (.leaving a e)))
               (aset (.-r a) 0 e)
               (set! (.-sp a) 1)
               (set! (.-pc a) h)))))))
@@ -653,8 +696,8 @@
                   (aset s (unchecked-dec-int sp)
                         (if (and (some? o) (.isInstance (.resolveClass this (.u2 this (unchecked-inc-int pc))) o)) 1 0))
                   (set! pc (unchecked-add-int pc 3)))
-            194 (do (set! sp (unchecked-dec-int sp)) (BytecodeCode/monitorEnter (aget r sp)) (set! pc (unchecked-inc-int pc)))
-            195 (do (set! sp (unchecked-dec-int sp)) (BytecodeCode/monitorExit (aget r sp)) (set! pc (unchecked-inc-int pc)))
+            194 (do (set! sp (unchecked-dec-int sp)) (.enter a (aget r sp)) (set! pc (unchecked-inc-int pc)))
+            195 (do (set! sp (unchecked-dec-int sp)) (.exit a (aget r sp)) (set! pc (unchecked-inc-int pc)))
             196 (let [op2 (.u1 this (unchecked-inc-int pc))
                       n (.u2 this (unchecked-add-int pc 2))]
                   (switch op2
