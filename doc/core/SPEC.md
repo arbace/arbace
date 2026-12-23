@@ -31837,7 +31837,7 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 - **Named limits**: the flags are no cells of the state, so amd64's eflags are 0x202 with DF alone, arm64's pstate, FPSR and FPCR 0 and riscv64's `fcsr` 0, and a
   handler's change of them traps by its name (above), never read back; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` is not handed on,
   so `SA_ONSTACK` has no stack to use; several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
-  where Linux stacks them, and `SA_RESETHAND` applies when each runs, not when all are set up; a handler that leaves by anything but its return (`siglongjmp`) for a place that is no entry traps as any jump to no
+  where Linux stacks them (the action is each one's own at the set-up, `SA_RESETHAND`'s SIG_DFL there too: c-silent-2-1223, row `sigsetup`; its control `:signal-action-late` ends with 5); a handler that leaves by anything but its return (`siglongjmp`) for a place that is no entry traps as any jump to no
   function's address (a named label is an entry: below).
 - **Precision notes**: a way out of a handler to a named label is no such jump: the program is read as one that jumps through a register, so its
   named labels are entries, and a handler that puts back the stack pointer and the mask itself (rt_sigprocmask) and branches to one runs on as

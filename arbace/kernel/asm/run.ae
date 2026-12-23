@@ -443,8 +443,8 @@
   restorer and mask of each signal, at 2144 the flags of the old action rt_sigaction gives back, at 2152 the number of the calls made to crt (a
   signal kept with it: those kept by one call are one batch, whose frames Linux sets up together), at 2160 and 2168 the last of the batch kept,
   its number and its call's, at 2176 sixteen signals kept (and one spare),
-  each 160 bytes: the number, the siginfo at 8, the call's number at 136, the context's mask at 144 and at 152 whether it is set (1),
-  delivered by crt after a handler's return (2, raised again: 3) (§44.10, S1)."
+  each 192 bytes: the number, the siginfo at 8, the call's number at 136, the context's mask at 144 and at 152 whether it is set (1),
+  delivered by crt after a handler's return (2, raised again: 3) (§44.10, S1), at 160 the action a set one was set up with."
   [crop p sig sys t-fn d-fn & [sigt]]
   (let [{:keys [number args result stack]} (machines crop) {:keys [act]} (signal-machines crop)
         offset (:offset p) cell (fn [x] (list 'adds '(g 0) (list 'i (get offset x)) 1))
@@ -454,12 +454,18 @@
         s (fn [off] (list 'adds (list 'g (if (and sigt (or (#{0 16 2152 2160 2168} off) (>= (long off) 2176))) sigt sig)) (list 'i off) 1))
         ;; a call to crt: its number counted, the signals it keeps one batch
         insys (fn [v] (if (= v 1) (list 'do [(st (s 0) '(i 1)) (st (s 2152) (u64 "add" (ld (s 2152)) '(i 1)))]) (st (s 0) (list 'i v))))
-        tail (s 16) ent (fn [x] (list 'adds (s 2176) x 160))
+        tail (s 16) ent (fn [x] (list 'adds (s 2176) x 192))
         sys* (fn [& as] (eff (apply call sys as)))
         {:keys [make pc mask enter back fixed] :as fr} (frame crop cell offset)
         tab (fn [sig-expr] (list 'adds (s 96) sig-expr 32))
         arg #(ld (cell (nth args %)))
         tramp (list 'fa t-fn)
+        ;; SA_RESETHAND of the signal SX with the action's flags, restorer and mask: the action is SIG_DFL again, crt's as well
+        resethand (fn [sx fx rx mx]
+                    (when-do (list 'cmp "ne" "u64" (u64 "and" fx (list 'i (:resethand sig-flags))) '(i 0))
+                             (st (s 24) '(i 0)) (st (s 32) (u64 "and" fx (list 'i (bit-not (long (:resethand sig-flags))))))
+                             (st (s 40) rx) (st (s 48) mx) (st (tab sx) '(i 0))
+                             (sys* '(i 13) sx (s 24) '(i 0) '(i 8) '(i 0) '(i 0))))
         ;; what a handler's frame blocks besides the mask before it: sa_mask and the signal itself but with SA_NODEFER; the controls'
         ;; :signal-nodefer-gone never blocks the signal, :signal-nodefer-ignored always does
         adds (fn [sx fx mx] (u64 "or" mx (list 'if (if (= flat/*mutant* :signal-nodefer-ignored) '(cmp "ne" "u64" (i 0) (i 0))
@@ -497,8 +503,13 @@
                             [(eff '(is 11 (il 0))) (eff (list 'is 0 (ent '(il 11))))
                              ;; one raised again by its batch's first (2, then 3) runs when crt delivers it again
                              (when-do (list 'cmp "ge" "u64" (ld (plus '(il 0) 152)) '(i 2)) '(ret))
-                             (eff '(is 1 (ld "u64" (il 0)))) (eff (list 'is 2 (ld (tab '(il 1))))) (eff (list 'is 3 (ld (plus (tab '(il 1)) 8))))
-                             (eff (list 'is 4 (ld (plus (tab '(il 1)) 16)))) (eff (list 'is 5 (ld (plus (tab '(il 1)) 24))))
+                             ;; the action: the batch's first's as it stands, a later one's as it stood when its frame was set up, before any handler
+                             ;; of the batch ran (c-silent-2-1223). The control :signal-action-late, as it stands
+                             (eff '(is 1 (ld "u64" (il 0))))
+                             (eff (list 'is 12 (if (= flat/*mutant* :signal-action-late) (tab '(il 1))
+                                                 (list 'if (list 'cmp "eq" "u64" (ld (plus '(il 0) 152)) '(i 1)) (plus '(il 0) 160) (tab '(il 1))))))
+                             (eff (list 'is 2 (ld '(il 12)))) (eff (list 'is 3 (ld (plus '(il 12) 8))))
+                             (eff (list 'is 4 (ld (plus '(il 12) 16)))) (eff (list 'is 5 (ld (plus '(il 12) 24))))
                              (cp '(fp 0) '(g 0) size)
                              ;; the masks as Linux sets up one batch's frames (S1): crt kept them in the order they run, the last one's frame the first
                              ;; set up, on the mask before them (B); each frame's context holds B and what the frames set up before it block (the batch's
@@ -518,8 +529,11 @@
                                                        (when-do (list 'cmp "ne" "u64" (ld (plus '(il 15) 152)) '(i 2))
                                                                 (st (plus '(il 15) 144) (if (= flat/*mutant* :signal-frames-alone) (ld (list 'fp size)) '(il 13)))
                                                                 (st (plus '(il 15) 152) '(i 1))
+                                                                (cp (plus '(il 15) 160) (tab (ld '(il 15))) 32)
                                                                 (eff (list 'is 13 (adds (ld '(il 15)) (ld (plus (tab (ld '(il 15))) 8))
-                                                                                        (u64 "or" '(il 13) (ld (plus (tab (ld '(il 15))) 24)))))))]) 0)
+                                                                                        (u64 "or" '(il 13) (ld (plus (tab (ld '(il 15))) 24))))))
+                                                                (resethand (ld '(il 15)) (ld (plus '(il 15) 168)) (ld (plus '(il 15) 176)) (ld (plus '(il 15) 184))))]) 0)
+                                      (resethand '(il 1) '(il 3) '(il 4) '(il 5))
                                       (st (list 'fp (+ size 8)) (if (= flat/*mutant* :signal-frames-alone) (adds '(il 1) '(il 3) (u64 "or" (ld (list 'fp size)) '(il 5))) '(il 13)))
                                       (sys* '(i 14) '(i 2) (list 'fp (+ size 8)) '(i 0) '(i 8) '(i 0) '(i 0))
                                       ;; those crt delivered once a handler's call returned: pending again, under this mask, which blocks them, for
@@ -537,11 +551,6 @@
                                                                   (sys* '(i 297) (call sys '(i 39) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0))
                                                                         (call sys '(i 186) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0)) (ld '(il 15)) (plus '(il 15) 8) '(i 0) '(i 0))))
                                                        (eff (list 'is 12 (u64 "add" '(il 12) '(i 1))))]) 0))
-                             ;; SA_RESETHAND: the action is SIG_DFL again, crt's as well
-                             (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:resethand sig-flags))) '(i 0))
-                                      (st (s 24) '(i 0)) (st (s 32) (u64 "and" '(il 3) (list 'i (bit-not (long (:resethand sig-flags))))))
-                                      (st (s 40) '(il 4)) (st (s 48) '(il 5)) (st (tab '(il 1)) '(i 0))
-                                      (sys* '(i 13) '(il 1) (s 24) '(i 0) '(i 8) '(i 0) '(i 0)))
                              (insys 0)
                              ;; the return address: the restorer the program gave (amd64's must), else the kernel's, which no address of the program's is
                              (if (= crop :asm-riscv64)
@@ -672,9 +681,9 @@
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
                  (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6) sw)))
-                 (when signals [(list 'static sig 4896 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
+                 (when signals [(list 'static sig 5440 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
                  ;; with threads, what of the signals is a thread's own (§44.11): ci's thread-local
-                 (when (and signals threads?) [(list 'static sigt 4896 16 2)])
+                 (when (and signals threads?) [(list 'static sigt 5440 16 2)])
                  (:functions sc)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
