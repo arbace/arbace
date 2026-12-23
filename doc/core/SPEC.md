@@ -4444,8 +4444,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   a run with no record: a record is of a program rustc accepted, so a refusal there is a fault of the check and must be seen;
   the library's own modules (core-check, alloc-check) are not checked, as by the other checks. (b) E0530 with them, though it is
   no name given twice: 768b's M2 was of this kind and the resolution it needs is at hand. (c) **Left**, each named (the
-  first list's E0592 across impls, E0659, E0496, E0408 and the binder's E0403 are rust-refuse-1223's, below): a macro import against
-  a #[macro_export] macro (E0255), the injected `extern crate std` of edition 2015 (E0260), two exported
+  first list's E0592 across impls, E0659, E0496, E0408 and the binder's E0403 are rust-refuse-1223's, below; a macro import beside
+  a #[macro_export] macro or another, and edition 2015's injected `extern crate std`, are rust-front-left-1223's, macro-names.rs): two exported
   symbols of one name (`no_mangle`, `export_name`: rustc's codegen and the linker), a trait alias, a binding in a std macro's text
   over a static (`assert_eq!` with a `static left_val`, E0530), a binding in a `macro` item's text over a static of its
   definition's (E0530), and a `ref`, `mut` or `@` binding over two differing globs where the first reaches its static through another
@@ -4469,7 +4469,9 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   **Left**, each named: E0659 where a macro's expansion makes one of the two (GlobVsExpanded, MoreExpandedVsOuter), a textual
   macro_rules! against one by path (MacroRulesVsModularized), a macro call in a macro's own text or through a glob of globs, a glob
   whose name is private to another; E0592 where a fn pointer's type has bound regions or a parameter, or a clause is a library's trait on a library's type;
-  E0277 of a type whose fields the library's interface lacks (HashMap); methods of traits two globs make ambiguous (E0599); a nested
+  E0277 of a type whose fields the library's interface lacks (HashMap); a method of a trait of the
+  program's that is not in scope (E0599), the second of two globbed traits of one name among them (rustc 1.99.1 takes the first glob's, with a lint): typeck
+  takes every trait of the crate as in scope, so where two of them give a type one method name it may take the other than rustc; a nested
   binder's E0316; an item of another kind than the trait's (E0324, E0323, E0325).
   **Decision (not ruled; the recommended option, built):** the item checks only in a run with no record, where the front is the
   judge; with a record rustc has judged and the collection's types would be asked for nothing.

@@ -607,7 +607,8 @@
                   (define-item! m :type ident sp {:t :local-def :kind "Mod" :span (ident-span-at sp ident) :mod mm :only (restricted-to m (fv item :vis))}))))
       ExternCrate (let [[_ orig ident] k nm (id-name ident) crate (or (some-val orig) nm)]
                     ;; (the prelude's injected one, no span: rustc's is of the expansion's own context, no item's name from 2018 on)
-                    (when sp (declare! m :type ident {:span sp :crate true}))
+                    ;; (rust-front-left-1223: in 2015 it is one: `mod std` E0260, `use a::x as std` E0254)
+                    (when (or sp (and *edition-2015* (not *crate-path*))) (declare! m :type ident {:span sp :crate true}))
                     (when-let [r (std-module-res (if (string? crate) crate (id-name crate)))]
                       (swap! *extern* assoc nm r)
                       ;; queue 572 (C6 L3): the prelude's injected `extern crate core;` (no span) of a module file built alone
@@ -1363,12 +1364,18 @@
           (next p) (let [b (resolve-import-path m (pop p))] (or (= :root b) (sure? (seen-from m b ns nm))))
           :else (sure? (own-name #(seen-from m {:mod %} ns nm) m ns nm)))))
 
+(declare macro-import)
+
 (defn- declare-imports!
   "The names M's imports bring, declared once every import is resolved"
   [m]
   (when (and *dups* (compare-and-set! (:declared m) false true))
     (doseq [imp @(:imports m) :when (not (:glob imp)) ns (keys (:res imp))]
-      (when (import-sees? m imp ns) (declare! m ns (:ident imp) {:span (:span imp) :import true})))))
+      (when (import-sees? m imp ns) (declare! m ns (:ident imp) {:span (:span imp) :import true})))
+    ;; (a macro's, where it is surely one: beside a #[macro_export] one, a `macro` item or another import, rust-front-left-1223)
+    (when-not *crate-path*
+      (doseq [imp @(:imports m) :when (and (not (:glob imp)) (not (contains? (:res imp) :macro)) (vector? (macro-import m imp #{})))]
+        (declare! m :macro (:ident imp) {:span (:span imp) :import true})))))
 
 (defn- import-clash?
   "Whether the import IMP of M takes in NS a name that is two things (clash?)"
