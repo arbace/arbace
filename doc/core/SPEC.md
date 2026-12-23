@@ -4569,11 +4569,12 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   edition; lower carries them to the node and typeck asks these alone (`traits-in-scope`, `*call-scope*`). A type parameter's bounds
   and a trait object's own trait need none. Two of the crate's traits that apply are E0034 (`one-trait`; with
   #![feature(supertrait_item_shadowing)] the one that has the others above it), none E0599 with the trait that would give it, an
-  inherent item private to another module E0624 (`seen-item?`); refused in a run with no record alone. A library's file asks every trait, as before. DECISION (not
+  inherent item private to another module, or `pub(in ..)` out of its reach, E0624 (`seen-item?`), or passed over for a trait's; refused
+  in a run with no record alone. Where a scope is not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before. DECISION (not
   ruled): of the crate's own trait beside one of std's the crate's own is taken, since an unstable method of std's is passed over by
   rustc and std's stability is not in std-iface; where it is stable, rustc's E0034 is missed. Left: std's private inherent methods
   have no visibility in std-iface, so one hides a trait's of that name; `*mut T` has not `*const T`'s methods. The judge: b54, 27
-  modules each telling which method ran, b61, both ready, b55 to b60 and b62, refused (c2r_mutability_controls).
+  modules each telling which method ran, b61 and b63, ready, b55 to b60 and b62, refused (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

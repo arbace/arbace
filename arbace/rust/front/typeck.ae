@@ -1458,7 +1458,8 @@
                      (first (second (try (c/impl-header d) (catch Throwable _ nil)))))
                    (map trait-of-key (:traits *call-scope*))
                    ;; (what is not followed: any of the crate's may be in scope; two that apply are then refused, none is guessed)
-                   (when (:unsure *call-scope*) (for [d (c/defs) :when (= "Trait" (:kind d))] (:id d)))))))
+                   (when (:unsure *call-scope*) (for [d (c/defs) :when (= "Trait" (:kind d))] (:id d)))
+                   (when (:any *call-scope*) (keys (:traits c/*si*)))))))
 
 (defn- traits-in-scope
   "The traits a method call may name: *call-scope*'s, else the crate's own, then std's in scope (*scope-traits*)"
@@ -1498,6 +1499,10 @@
           sub (when (and (next ok) (shadowing?)) (some (fn [t] (when (every? (into #{t} (all-supertraits t)) ok) t)) ok))]
       (cond (empty? ok) nil
             sub (try-tr sub)
+            (and *refuse-calls* (:any *call-scope*) (next ok))
+            ;; (the front's own gap, not rustc's refusal)
+            (let [what (str "the traits in scope at `" nm "` are not known, and " (str/join " and " (map #(str "`" (trait-name %) "`") ok)) " have it")]
+              (throw (ex-info what {:what what})))
             (and *refuse-calls* (next own))
             (refuse-call! (str "E0034: multiple applicable items in scope: `" nm "` of " (str/join " and " (map #(str "`" (trait-name %) "`") own))))
             :else (try-tr (or (first own) (first ok)))))))
@@ -1513,13 +1518,17 @@
       (when (seq by) (one-trait nm (keys by) (fn [tr] (try-cl (get by tr))))))))
 
 (defn- seen-item?
-  "Whether the item DEF of an inherent impl of the crate is visible in the body being checked: `pub`, else within its impl's module
-  (`pub(..)` is taken as seen); a private one is no candidate (push_candidate)"
+  "Whether the item DEF of an inherent impl of the crate is visible in the body being checked: `pub`, else within its impl's module,
+  `pub(in ..)` within the module named; a private one is no candidate (push_candidate)"
   [def]
   (or (nil? *call-scope*) (not (number? def))
       (let [d (c/def-of def) up (fn [id] (iterate #(some-> % c/def-of :parent) id)) mod? #(let [x (c/def-of %)] (or (:module x) (= 0 (:id x))))]
-        (or (some? (:vis (:node d)))
-            (let [m (first (filter mod? (up def)))]
+        (or (= :pub (:vis (:node d)))
+            (let [near #(first (filter mod? (take-while some? (up %))))
+                  m (reduce (fn [m s] (case s
+                                        ("crate" "{{root}}") 0 "self" m "super" (near (:parent (c/def-of m)))
+                                        (or (some #(when (and (= m (:parent %)) (:module %) (= [:type s] (vec (take 2 (:data %))))) (:id %)) (c/defs)) m)))
+                            (near def) (:vis-path (:node d)))]
               (some #(= m %) (take-while some? (up (or c/*module* 0)))))))))
 
 (defn- alias-trait-bound-args
@@ -1753,7 +1762,9 @@
   (if (nil? scope)
     (f)
     (or (binding [*call-scope* scope] (f))
-        (let [s (snapshot) r (f)]
+        ;; (a scope not known whole: every trait asked, two that apply refused)
+        (when (and *refuse-calls* (:unsure scope)) (binding [*call-scope* (assoc scope :any true)] (f)))
+        (let [s (snapshot) r (if *refuse-calls* (binding [*scope-traits* nil] (f)) (f))]
           (if (and r *refuse-calls*)
             (let [d (second (if (= :fndef (first r)) r [nil (first r)])) tr (cond (number? d) (:parent (c/def-of d)) (string? d) (c/path-parent d))]
               (rollback! s)
