@@ -2045,3 +2045,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged by a non-author**, who closed holes beside the author's cures and ran them on real units: OCaml's standard library 72 of 72, Python's 90 of 90, Haskell's 124 of 124, Go's sample 28, the kept Wasm programs; on main the four light checks passed (core-inputs, core-kernel's help, judge-audit 87, core-cures 104).
 - **Open, red on purpose:** `core-kernel ocaml --testsuite` fails on typing-labels/mixin2: our OCaml typer lets an internal `Unify` escape on a program ocamlc accepts; it had counted as a refusal. Cure in work (oi-unify-1223).
 - **Owed:** the native sample's `far` and `depth` rows (stopped at a load of 107 with 301 rows right; its one failure was the row `store broken`, cured here), the native sample on arm64 (its controls' lines are taken over from amd64), the round trips over the whole corpora.
+
+## 2026-12-23 13:38 UTC: Three checks of the core that main had red (main-red-1223)
+
+- **core-python-sample:** its record is written again: 0a10c44fc9 gave the front end other depths, and the new text is right (one needless prompt split is gone). 29 of 29.
+- **core-kernel check:** `managed-wind-rebase.core` in the canonical text, the same forms. 96 samples, 46 controls, 0 failed.
+- **asm-sample:** a3116e1bd1's rows for arm64's `INSvi*lane` are right; the table's own probe never tried numbers in the middle of the operands. 252 of 252.
+- **fail-open-inject-test:** it still looked for the control loop as it stood before f94e1f2a1c.
+- **Why they stood red for hours:** no landing ran them. From now on each landing that touches the core runs `core-kernel check`, control, scheme-sample, wasm-sample and ocaml-sample (35 s together), and python-sample when Python's front end changed.
