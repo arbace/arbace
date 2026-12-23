@@ -37,10 +37,10 @@
 // Shape sign cannot be told from a right program that widens, without sign, an unsigned value made from a narrower
 // signed one and spilled (uint64(uint32(x)) of an int16 x): gc drops that extension too, after the reload, and the
 // code is the same; only the source tells which was meant. In random programs full of conversions one sign hit in 46
-// was a wrong answer, where every wrong answer of the other shapes was a hit and those read were faults. The other two have such twins in narrow variables kept in
-// memory: rare in optimized code, common with -N, for which the scan is not meant. So a hit is to be read, not trusted, and the scan is no proof that a program is right. It does not
-// follow an indirect call or a jump table; how many demands ended there, or in a result whose
-// function no direct call names, is in the summary (unfollowed).
+// was a wrong answer. The other two have such twins in narrow variables kept in memory: rare in optimized code, common
+// with -N, for which the scan is not meant. So a hit is to be read, not trusted, and the scan is no proof that a
+// program is right. It does not follow an indirect call or a jump table; how many demands ended there, or in a result
+// whose function no direct call names, is in the summary (unfollowed).
 //
 // Exit status 0 when there is no hit, 1 when there is one, 2 on an error (no function, no reload judged included).
 package main
