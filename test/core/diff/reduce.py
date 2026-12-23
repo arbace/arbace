@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A program that a road runs wrong or refuses, made smaller (doc/core/SPEC.md §50).
 
-Usage: python3 -I reduce.py FILE.c ROAD PATTERN OUT.c [--batch N] [--rounds N]
+Usage: python3 -I reduce.py FILE.c ROAD PATTERN OUT.c [--batch N] [--rounds N]      (FILE.cpp: a C++ program, by gen_cpp.py and cpp-diff)
 
 FILE.c is one program as gen.py prints it (a statement a line); PATTERN a regular expression its row of bin/core-kernel c-diff
 --files (ROAD ID VERDICT DETAIL) must match, as "differs" or "refused.*an expression". Each round tries N smaller texts at once
@@ -16,9 +16,11 @@ import subprocess
 import sys
 
 root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.."))
-gcc = os.environ["ARBACE_GCC"]
+cxx = any(a.endswith(".cpp") for a in sys.argv[1:])  # a C++ program: g++, and cpp-diff
+ext = ".cpp" if cxx else ".c"
+gcc = os.environ["ARBACE_GXX" if cxx else "ARBACE_GCC"]
 work = os.environ["CORE_KERNEL_WORK"]
-cmd = os.environ.get("CDIFF", os.path.join(root, "bin/lib/core/c-diff")).split()
+cmd = os.environ.get("CDIFF", os.path.join(root, "bin/lib/core/cpp-diff" if cxx else "bin/lib/core/c-diff")).split()
 tmp = work + ".reduce"
 
 
@@ -98,11 +100,12 @@ def variants(ls):
 
 
 def sane(text, n):
-    p = "%s/s%d.c" % (tmp, n)
+    p = "%s/s%d%s" % (tmp, n, ext)
     with open(p, "w") as f:
         f.write(text)
-    r = subprocess.run([gcc, "-std=gnu23", "-O2", "-Werror=uninitialized", "-Werror=maybe-uninitialized", "-Werror=return-type", "-Werror=implicit-function-declaration",
-                        "-Werror=int-conversion", "-Werror=incompatible-pointer-types", "-c", p, "-o", p + ".o"], capture_output=True)
+    c = ["-Werror=implicit-function-declaration", "-Werror=int-conversion", "-Werror=incompatible-pointer-types"]
+    r = subprocess.run([gcc, "-std=c++23" if cxx else "-std=gnu23", "-O2", "-Werror=uninitialized", "-Werror=maybe-uninitialized", "-Werror=return-type"] + ([] if cxx else c) +
+                       ["-c", p, "-o", p + ".o"], capture_output=True)
     return r.returncode == 0
 
 
@@ -113,10 +116,10 @@ def judge(texts, road, pat):
             os.unlink(os.path.join(tmp, f))
     with open(tmp + "/list", "w") as g:
         for i, t in enumerate(texts):
-            with open("%s/v%d.c" % (tmp, i), "w") as f:
+            with open("%s/v%d%s" % (tmp, i, ext), "w") as f:
                 f.write(t)
-            g.write("%s/v%d.c\n" % (tmp, i))
-    subprocess.run(cmd + ["--files", tmp + "/list", "--roads", road, "--threads", "5", "--jobs", "5"], capture_output=True)
+            g.write("%s/v%d%s\n" % (tmp, i, ext))
+    subprocess.run(cmd + ["--files", tmp + "/list", "--roads", road, "--threads", "1" if cxx else "5", "--jobs", "5"], capture_output=True)
     ok = set()
     try:
         for l in open(work + "/rows.tsv"):

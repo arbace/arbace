@@ -445,21 +445,31 @@
   (or (first (filter #(not= (.charAt a (int %)) (.charAt b (int %))) (range (min (count a) (count b))))) (min (count a) (count b))))
 
 (defn escape-lone
-  "A unit's text with each unpaired surrogate written as the escape \\uXXXX (queue 797d, H1 of 797's review). The kernel's
-  printer writes one so since unit-reader-1223 (arbace.kernel/lone-escaped); this escapes a text made otherwise (one edited, a
-  control's). UTF-8 cannot carry one (Java's encoder writes ?), but the reader takes the escape back to the same code unit; a pair
-  stays as it is, UTF-8's four bytes. Every string of a unit is a literal of its text, so the escape is
-  inside one. CR6's binary is WTF-8 and carries a lone surrogate as it is (arbace.kernel.enc)."
+  "A unit's text with each unpaired surrogate in a string written as the escape \\uXXXX (queue 797d, H1 of 797's review). The
+  kernel's printer writes one so since unit-reader-1223 (arbace.kernel/lone-escaped); this escapes a text made otherwise (one
+  edited, a control's). UTF-8 cannot carry one (Java's encoder writes ?), but the reader takes the escape back to the same code
+  unit; a pair stays as it is, UTF-8's four bytes. CR6's binary is WTF-8 and carries a lone surrogate as it is (arbace.kernel.enc).
+  Outside a string a lone surrogate is a name's, which has no spelling in a unit's text (arbace.kernel/name-problem): refused by
+  name, not escaped into another name (bound-diff-2-1223: s and a lone \\uD800 became the seven characters s\\uD800); one in a
+  comment is escaped as before."
   ^String [^String s]
   (let [n (.length s) sb (StringBuilder. n)]
-    (loop [i 0]
+    (loop [i 0 in :code]
       (if (< i n)
         (let [c (.charAt s i)]
           (cond (and (Character/isHighSurrogate c) (< (inc i) n) (Character/isLowSurrogate (.charAt s (inc i))))
-                (do (.append sb c) (.append sb (.charAt s (inc i))) (recur (+ i 2)))
+                (do (.append sb c) (.append sb (.charAt s (inc i))) (recur (+ i 2) in))
                 (or (Character/isHighSurrogate c) (Character/isLowSurrogate c))
-                (let [h (str/upper-case (Integer/toHexString (int c)))] (.append sb "\\u") (.append sb h) (recur (inc i)))
-                :else (do (.append sb c) (recur (inc i)))))
+                (if (= in :code)
+                  (throw (ex-info (str "escape-lone: a lone surrogate in a name, at character " i ", which has no spelling in a unit's text") {:at i}))
+                  (let [h (str/upper-case (Integer/toHexString (int c)))] (.append sb "\\u") (.append sb h) (recur (inc i) in)))
+                (and (= in :string) (= c \\) (< (inc i) n) (not (Character/isSurrogate (.charAt s (inc i)))))
+                (do (.append sb c) (.append sb (.charAt s (inc i))) (recur (+ i 2) in))
+                :else (do (.append sb c)
+                          (recur (inc i) (case in
+                                           :code (case c \" :string \; :comment :code)
+                                           :string (if (= c \") :code :string)
+                                           :comment (if (= c \newline) :code :comment))))))
         (.toString sb)))))
 
 (defn file-problem
@@ -770,6 +780,12 @@
             [:sample "lone surrogates" (and (not= lt t) (nil? (file-problem lt nil)) (str/includes? (escape-lone lt) "\\uD800a\\uDFFF"))
              (str "js_sample's first string given a lone \\uD800, a lone \\uDFFF and a pair: the kept file reads back to the unit; "
                   (or (file-problem lt nil) "carried"))]
+            ;; bound-diff-2-1223: a name given a lone surrogate (the header's core/unit), which no text can spell, refused by escape-lone
+            ;; by name; before, it was escaped into the seven characters of another name
+            (let [why (try (escape-lone (str/replace-first t "core/unit" (str "core/unit" (char 0xD800))))
+                           "escaped into another name, not refused"
+                           (catch Exception e (when-not (str/includes? (str (.getMessage e)) "a lone surrogate in a name") (.getMessage e))))]
+              [:sample "a lone surrogate in a name" (nil? why) (or why "escape-lone refuses it by name: no spelling in a unit's text")])
             [:sample "operations used" (every? ds used) (str (count used) " operations of the core's tables: " (str/join " " (sort used)))]]
            (for [[nn doc f w phrase] controls] (control-row nn doc f w phrase))))))
 
