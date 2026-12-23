@@ -2549,38 +2549,41 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 - **Interval timers and pause** (crt-signals-1223; leftovers-1223 row 4, where `alarm` never fired and `pause`, `getitimer`,
   `setitimer`, `sigsuspend`, `sigwait` and `sigtimedwait` answered ENOSYS): `ITIMER_REAL` is kept on the host's clock:
   `setitimer` and `getitimer` as Linux answers them (`EINVAL` for a timeval past its range or another `which`; `NULL` disarms;
-  the old value written, its time left at least 1 µs while armed), `alarm` its seconds left rounded as alarm_setitimer, and at
-  its expiry `SIGALRM` for the process, given to the running thread when it does not block it, else to one that does not
-  (complete_signal), the timer reloaded by its interval (itimer-real-run). `sigwait`, `sigwaitinfo` and `sigtimedwait`
-  (rt_sigtimedwait) take the lowest pending signal of their set, the thread's own first (dequeue_signal), its siginfo's
-  `si_code` `SI_USER` for `kill`, `SI_TKILL` for `tkill` and `raise`, `SI_KERNEL` for `ITIMER_REAL`'s, else wait with the set
-  unblocked for them (a signal of the set from another thread comes to the waiter), `EAGAIN` at the timeout, `EINVAL` for a
-  bad timespec, `EINTR` for a handler's signal outside the set; `sigsuspend` waits under the mask given, the signal delivered
-  under it, then the old mask back (crt's handlers run within the call; Linux gives it back at the handler's return), `EINTR`
-  (sigwait-suspend-run). The signal interrupts a wait (`pause`: `EINTR` once a handler ran; `nanosleep`, its `rem` written; a
-  read or a write that waits, `EINTR` or made again under `SA_RESTART`: alarm-io-intr-run, rv-crt-four-2's ctl-intr1 and
-  fw-intr1), and reaches a thread that computes at the end of ci's preemption budget: once a program has several threads or
-  has armed a timer (crt's `Watch`), each call and each back edge of a loop counts against the budget (20000), the timer
-  looked for and the pending signals delivered at its end, the other threads run (a loop that spins on a flag without a call:
-  itimer-real-run, alarm-spin-exit-run, alarm-default-run, thread-spin-run). The interpreter's every loop counts once `Watch`
-  is set; cf2g's compiled loops count unless every turn surely passes a call through `ci.Enter` (a call of a function of the
-  program's code that cf2g compiles, in the loop's condition, its step, or its body outside any branch, with no `continue`,
-  `goto`, label or `switch` in the body: a native's or a builtin's call, a call through a pointer or a library unit's, and one
-  in a branch never spare a loop; the reading of crt-signals-1223, F2, loop-call-count-run), when the program names a function
-  that can bring a signal or a thread (cf2g's `watch-names`: `__libc_sigaction`, `alarm`, `setitimer`, `__clone` and their
-  kin), every other program's Go as before. A loop counts its turns in a local and counts them against the budget every 1024
-  (ci's `EdgeTurns`): a tight loop of 2e7 turns on the interpreter, 10 runs each on a host at load 11, took 43.6 ns a turn
-  before and 45.7 after with no thread or timer, 44.4 and 46.7 with `Watch` set (+5% both; counting each turn against the
-  budget had cost +17%), accepted for the interpreter (the coordinator, 2026-12-23); compiled by cf2g with a thread (its Go
-  counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). The limits: `ITIMER_VIRTUAL` and
-  `ITIMER_PROF` answer ENOSYS (crt counts no process time; Linux keeps them); a signal reaches a computing thread within a
-  budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once (arbace.c.aotlib), count only
-  at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer armed and no child; several,
-  the scheduler's), and with a child alive it waits on, though crt never sends `SIGCHLD`. `wait4` without `WNOHANG` waits for
-  the host's wait on a goroutine of its own, as a pipe's read does: the other threads run, a signal ends the wait (`EINTR`
-  after a handler without `SA_RESTART`, else made again), the host's wait kept for the restarted call (wait4-intr-run; F3: the
-  host's wait held the thread to the child's end); crt never sends `SIGCHLD` and no signal from outside the process reaches
-  the program (a child's `kill` of its parent: `getppid` answers 1).
+  the old value written, its time left at least 1 µs while armed, which no row checks: a timer within 1 µs of its expiry),
+  `alarm` its seconds left rounded as alarm_setitimer (musl's `alarm` calls `setitimer` and rounds the old value up: 1.5 s,
+  1.3 s and 0.2 s left give 2, 2 and 1; alarm-round-run), and at its expiry `SIGALRM` for the process, given to the running
+  thread when it does not block it, else to one that does not (complete_signal), the timer reloaded by its interval
+  (itimer-real-run). `sigwait`, `sigwaitinfo` and `sigtimedwait` (rt_sigtimedwait) take the lowest pending signal of their
+  set, the thread's own first (dequeue_signal), its siginfo's `si_code` `SI_USER` for `kill`, `SI_TKILL` for `tkill` and
+  `raise`, `SI_KERNEL` for `ITIMER_REAL`'s, `SI_USER` for a write's `SIGPIPE`, a standard signal pending twice keeping its
+  first (Linux's legacy_queue; sigcode-first-run), else wait with the set unblocked for them (a signal of the set from another
+  thread comes to the waiter), `EAGAIN` at the timeout, `EINVAL` for a bad timespec, `EINTR` for a handler's signal outside
+  the set; `sigsuspend` waits under the mask given, the signal delivered under it, then the old mask back (crt's handlers run
+  within the call; Linux gives it back at the handler's return), `EINTR` (sigwait-suspend-run). The signal interrupts a wait
+  (`pause`: `EINTR` once a handler ran; `nanosleep`, its `rem` written; a read or a write that waits, `EINTR` or made again
+  under `SA_RESTART`: alarm-io-intr-run, rv-crt-four-2's ctl-intr1 and fw-intr1), and reaches a thread that computes at the
+  end of ci's preemption budget: once a program has several threads or has armed a timer (crt's `Watch`), each call and each
+  back edge of a loop counts against the budget (20000), the timer looked for and the pending signals delivered at its end,
+  the other threads run (a loop that spins on a flag without a call: itimer-real-run, alarm-spin-exit-run, alarm-default-run,
+  thread-spin-run). The interpreter's every loop counts once `Watch` is set; cf2g's compiled loops count unless every turn
+  surely passes a call through `ci.Enter` (a call of a function of the program's code that cf2g compiles, in the loop's
+  condition, its step, or its body outside any branch, with no `continue`, `goto`, label or `switch` in the body: a native's
+  or a builtin's call, a call through a pointer or a library unit's, and one in a branch never spare a loop; the reading of
+  crt-signals-1223, F2, loop-call-count-run), when the program names a function that can bring a signal or a thread (cf2g's
+  `watch-names`: `__libc_sigaction`, `alarm`, `setitimer`, `__clone` and their kin), every other program's Go as before. A
+  loop counts its turns in a local and counts them against the budget every 1024 (ci's `EdgeTurns`): a tight loop of 2e7 turns
+  on the interpreter, 10 runs each on a host at load 11, took 43.6 ns a turn before and 45.7 after with no thread or timer,
+  44.4 and 46.7 with `Watch` set (+5% both; counting each turn against the budget had cost +17%), accepted for the interpreter
+  (the coordinator, 2026-12-23); compiled by cf2g with a thread (its Go counts), 1.01 ns a turn without the count and 0.97
+  with it (no difference past the noise). The limits: `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt counts no process
+  time; Linux keeps them); a signal reaches a computing thread within a budget's turn, not at once; a loop built of `goto`s,
+  and a library unit's loops compiled once (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the
+  deadlock fault, 134 (one thread with no timer armed and no child; several, the scheduler's), and with a child alive it waits
+  on, though crt never sends `SIGCHLD`. `wait4` without `WNOHANG` waits for the host's wait on a goroutine of its own, as a
+  pipe's read does: the other threads run, a signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else made
+  again), the host's wait kept for the restarted call (wait4-intr-run; F3: the host's wait held the thread to the child's
+  end); crt never sends `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of its parent:
+  `getppid` answers 1).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.

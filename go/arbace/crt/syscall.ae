@@ -161,7 +161,7 @@ the host timer, itGen the count of its arms and itFired the arm whose timer fire
     ^{:tag atomic/Int64} itFired
     ^{:tag uint64 :doc "waitset is the main thread's sigtimedwait set before the first clone (Task.waitset).\n"} waitset
     ^{:tag (array 65 int32) :doc "sigcode is each pending signal's si_code for sigtimedwait's siginfo: SI_USER (0, kill), SI_TKILL (-6, tkill
-and tgkill), SI_KERNEL (0x80, ITIMER_REAL's), the last made pending.
+and tgkill), SI_KERNEL (0x80, ITIMER_REAL's), the first made pending (firstCode).
 "} sigcode
     ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL (ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag (map int (* childProc))} procs
@@ -1513,7 +1513,7 @@ pipe_write sends it: its default action ends the program (status 141), a handler
 e85f48d4bc: crt never raised it).
 " ^int64 [^{:tag (* Sys)} s ^int64 r]
   (when (== r (- ePIPE))
-    (.raiseTask s (.curTask s) SIGPIPE))
+    (.signalTask s (.curTask s) SIGPIPE 0))
 
   r)
 
@@ -2572,8 +2572,8 @@ takes it. A signal ignored and not blocked is dropped (ignoredFor).
   (let [bit (<< (conv uint64 1) (- sig 1))]
     (when (.ignoredFor s (.curTask s) sig)
       (return false))
+    (.firstCode s nil sig 0x80)
     (set! (.-pending s) bit-or bit)
-    (aset (.-sigcode s) sig 0x80)
     (when (== (bit-and (.-mask s) bit) 0)
       (when [t (.curTask s)] (!= t nil)
         (.Interrupt s t))
@@ -2900,6 +2900,17 @@ process's (Linux's dequeue_signal), lowest first.
 
 
 
+(go/method firstCode "firstCode records code as sig's si_code unless sig is pending already, in the process or in t (nil: none): a standard
+signal pending twice keeps its first siginfo, as Linux's legacy_queue drops the second (the reading of crt-signals-1223's notes).
+" [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig ^int32 code]
+  (let [bit (<< (conv uint64 1) (- sig 1))
+        p (.-pending s)]
+    (when (!= t nil)
+      (set! p bit-or (.-sigpend t)))
+    (when (== (bit-and p bit) 0)
+      (aset (.-sigcode s) sig code))))
+
+
 (go/method ignoredFor "ignoredFor is whether sig is discarded when generated for t (nil: the running thread): its action SIG_IGN or a
 default one that ignores it, and t neither blocks it nor waits for it in sigtimedwait (Linux's sig_ignored: \"Blocked signals are
 never ignored, since the signal handler may change by the time it is unblocked\"; the reading of crt-signals-1223, F4).
@@ -2926,13 +2937,14 @@ never ignored, since the signal handler may change by the time it is unblocked\"
       (return 0)) ; discarded: ignored and not blocked
 
     (when (and (!= (bit-and (.-mask s) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
-      (aset (.-sigcode s) sig 0)
-      (if [t (.takerOf s bit)] (!= t nil) ; another thread that does not block it, at its next turn (F5), its wait interrupted
-        (do
-          (set! (.-sigpend t) bit-or bit)
-          (when (!= (.-Handler s) nil)
-            (.Interrupt s t)))
-        (set! (.-pending s) bit-or bit))
+      (let [t (.takerOf s bit)]
+        (.firstCode s t sig 0)
+        (if (!= t nil) ; another thread that does not block it, at its next turn (F5), its wait interrupted
+          (do
+            (set! (.-sigpend t) bit-or bit)
+            (when (!= (.-Handler s) nil)
+              (.Interrupt s t)))
+          (set! (.-pending s) bit-or bit)))
       (return 0))
 
     (.deliver s sig)
@@ -2945,20 +2957,27 @@ pending in t and its wait interrupted (Interrupt): t runs the handler at its nex
 answers -ERESTARTSYS (SyscallSig: restarted or -EINTR), as Linux's signal_wake_up (leftovers-1223 row 3: ci ran the handler on
 the sender and left the target's read waiting).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig]
+  (return (.signalTask s t sig -6)))
+
+
+(go/method signalTask "signalTask is raiseTask with the siginfo's si_code a signal made pending gets (firstCode): SI_TKILL (-6) for tkill's
+and tgkill's, SI_USER (0) for SIGPIPE's (pipe_write's send_sig).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig ^int32 code]
   (when (or (< sig 0) (> sig 64))
     (return (- eINVAL)))
 
   (when (or (== sig 0) (== t nil) (.-exited t) (== (.-Sched s) nil))
-    (let [r (.raise s sig)]
-      (when (and (> sig 0) (!= (bit-and (.-pending s) (<< (conv uint64 1) (- sig 1))) 0))
-        (aset (.-sigcode s) sig -6))
+    (let [was (and (> sig 0) (!= (bit-and (.-pending s) (<< (conv uint64 1) (- sig 1))) 0))
+          r (.raise s sig)]
+      (when (and (> sig 0) (not was) (!= (bit-and (.-pending s) (<< (conv uint64 1) (- sig 1))) 0))
+        (aset (.-sigcode s) sig code))
       (return r)))
 
   (let [bit (<< (conv uint64 1) (- sig 1))]
     (when (.ignoredFor s t sig)
       (return 0)) ; discarded: ignored and not blocked in t
 
-    (aset (.-sigcode s) sig -6)
+    (.firstCode s t sig code)
     (when (and (!= (bit-and (.maskOf s t) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
       (set! (.-sigpend t) bit-or bit)
       (return 0))
