@@ -2,7 +2,8 @@
 # Tests of repr/go's reader (test/repr/go/convert_test.ae, doc/go/CONVERTER-NOTES.md): dumps the
 # Go inputs with the helper (test/repr/go/convert/*.go and units/*.go as single files, sort and
 # unicode/utf8 from std) into .tmp/repr-go-read-tests/dumps, then runs the tests on Arbace's
-# Go executable (bin/lib/tools.bash's arbace_tool: the tools' host).
+# Go executable (bin/lib/tools.bash's arbace_tool: the tools' host), and once more with one dumped literal changed, which must
+# fail (the negative control). In the essential gate with bin/repr-go carry-comments (test/gate/steps.edn, repr-go-carry).
 # Usage: bin/repr-go test read [--regen]
 #   --regen  rewrite the expected forms of the unit files (test/repr/go/convert/expected/units/)
 #            from the converter's output, without layout metadata; review the diff
@@ -40,8 +41,24 @@ if [ "${1:-}" = --regen ]; then
 (shutdown-agents)"
   exit
 fi
-arbace_tool -p "$root/test" -D repr.go.dumps="$work/dumps" -e "
+tests() { # DUMPS: the tests over them; fails when one fails, or when none was judged
+  arbace_tool -p "$root/test" -D repr.go.dumps="$1" -e "
 (require 'arbace.test 'repr.go.convert-test)
 (let [r (arbace.test/run-tests 'repr.go.convert-test)]
   (shutdown-agents)
-  (System/exit (if (zero? (+ (:fail r) (:error r))) 0 1)))"
+  (System/exit (if (and (pos? (:pass r)) (zero? (+ (:fail r) (:error r)))) 0 1)))"
+}
+tests "$work/dumps"
+# the negative control: one literal of a unit file's dump changed; the tests must fail, and on that file alone
+c=$work/control
+rm -rf "$c"
+cp -a "$work/dumps" "$c"
+f=units/s8_literals.go.edn
+sed 's/:value "0b101010"/:value "0b101011"/' "$work/dumps/$f" > "$c/$f"
+if cmp -s "$c/$f" "$work/dumps/$f"; then echo "FAIL control: the changed literal is not in $f"; exit 1; fi
+st=0
+tests "$c" > "$work/control.log" 2>&1 || st=$?
+if [ $st = 0 ] || ! grep -q '^[1-9][0-9]* failures, 0 errors' "$work/control.log"; then
+  echo "FAIL control: a changed literal of $f left the tests' answer: status $st, $(tail -1 "$work/control.log")"; exit 1
+fi
+echo "ok   control: a changed literal of $f fails the tests ($(grep 'failures' "$work/control.log"))"
