@@ -16488,25 +16488,42 @@ window, the access is the evaluator's step, as before.
   - arm64: `a64Allowed` admits `ldar`, `stlr`, `ldaxr` and `stlxr` (each with its b and h forms) and `dmb`. `a64Atomic` holds
     each of them to the templates' shape alone:
     - `(NAME (reg R) (mem (reg xB)))`, with no offset;
-    - a store-exclusive as `(NAME (reg wS) (reg R) (mem (reg xB)))`;
+    - a store-exclusive as `(NAME (reg wS) (reg R) (mem (reg xB)))`, S neither R nor B (the Arm ARM's overlaps, CONSTRAINED
+      UNPREDICTABLE: what is stored or where);
     - a fence as `(dmb ish)` exactly.
-    A store-exclusive must also be paired (`a64Exclusive`): the nearest exclusive before it is its own load-exclusive (the
-    same width and the same address register, with no store between), and the next word is `cbnz` on its status.
+    A store-exclusive must also be paired (`a64Exclusive`):
+    - the nearest exclusive before it is its own load-exclusive: the same width (the name's suffix, and for a word or a
+      doubleword the data register's letter, w or x) and the same address register;
+    - no store between;
+    - no word from the load-exclusive on writes the address register (main's ruling of the cure round, built as
+      recommended, not ruled). The writes are the decoder's own: a form's results by its operands' order (`a64Writes`, which
+      `regsA64` reads too) and a load's or store's base when a64i lowers it with writeback (`a64Defs`), not a list of names;
+    - the next word is `cbnz` on its status.
   - amd64: `x86Atomic` admits `CMPXCHG{8,16,32,64}rm` and `XADD{8,16,32,64}rm` with the lock prefix, which they must carry,
     and `XCHG{8,16,32,64}rm` and `MFENCE` without it. The lock prefix on any other instruction is refused. Each one's memory
-    operand is a base register alone: no index and no displacement. x86i decodes a lock prefix at an instruction's start as
-    LLVM's `LOCK_PREFIX`, an instruction of its own. The check takes the instruction after it as the prefixed one, as the
-    image and the encoder do.
+    operand is a base register alone (`atomicAddr`, from the decoder's MCInst operands): a general 64-bit register, not RIP
+    and not none (an absolute address), scale 1, no index, displacement 0, no segment. x86i decodes a lock prefix at an
+    instruction's start as LLVM's `LOCK_PREFIX`, an instruction of its own. The check takes the instruction after it as the
+    prefixed one, as the image and the encoder do.
   - **The address rule.** The lists ask of an atomic access's address what they ask of a plain store's: no register that is
     the platform's or Go's. Neither list tests a bound. The window's test before an access is the emitter's (`host-range!`),
     held by the template judge (§48: "a range's end not tested", and for the atomics "an atomic access past its window's
     test"). An image is bound to that emitter by its seal (BACKEND-PILOT.md §35.2: the emitter's key and the check's
-    identity).
-  - **Controls** (`native-sample --only templates`, `nat_atomic_controls`):
-    - amd64: the templates' four shapes are taken. Refused: a lock on a store (`MOV64mr`), on a register's add (`ADD64rr`) and
-      on an xchg; a cmpxchg without its lock; an xchg with a displacement.
-    - arm64: the templates' exclusive pair and `dmb ish` are taken. Refused: a store-exclusive with no load-exclusive before
-      it; one after a load-exclusive of another address; one whose status no branch reads; `dmb ishld`.
+    identity). So the loader takes, like a plain store through another register, what only the emitter gets right: a
+    load-exclusive with no store-exclusive after it (the reservation left open, harmless above), a branch over the
+    load-exclusive to its store-exclusive (whose status then fails, the slow exit), and an access based on any register the
+    templates may name (x16 among them).
+  - **Controls** (`native-sample --only templates`, `nat_atomic_controls`; the cure round's from a reviewer's hand-made images,
+    each failing at d21cbf332f):
+    - amd64: the templates' four shapes, a cmpxchg with a zero 8-bit displacement and a 16-bit one with the lock before its
+      operand-size prefix are taken. Refused: a lock on a store (`MOV64mr`), on a register's add (`ADD64rr`) and on an
+      xchg; a cmpxchg without its lock; an xchg with a displacement; a cmpxchg based on RIP, with no base and with an index;
+      an xchg and an xadd based on RIP.
+    - arm64: the templates' exclusive pair and `dmb ish` are taken, and the emitter's three above. Refused: a
+      store-exclusive with no load-exclusive before it; one after a load-exclusive of another address; one whose status no
+      branch reads; `dmb ishld`; the address register written between the pair by an `add`, by the load-exclusive itself, by
+      an `ldr` into it and by an `ldr`'s writeback; a status register that is the address's or the data's; a word load
+      with a doubleword store and the converse.
     - An old image is refused by its key, not by the list: `atomic.wast`'s image sealed by main's check (112 functions
       refused there, by the list) does not load under the new check ("not loaded by its seal: the check ... made its
       verdicts, not this program's"). Sealed again by the new check, its 719 functions are all taken, and its run is the

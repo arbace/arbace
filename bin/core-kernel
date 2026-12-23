@@ -1815,10 +1815,13 @@ nat_templates_rows() {
 }
 
 # nat_atomic_controls NW ISA: the loader's rules of the atomic accesses (CR11-W44 (b), doc/core/SPEC.md §22.17), by hand-made images
-# checked by flatrun --native-check: the templates' own shapes taken (the check lists a refused function alone); on amd64 a lock prefix on another instruction (a store, a register's
-# add, an xchg), a cmpxchg without its lock and an xchg with a displacement refused; on arm64 a store-exclusive without its own
-# load-exclusive, of another address, whose status no branch reads, and a barrier other than dmb ish refused. Each function is
-# one image's: FN-NAME WANT (ok, or the refusal's words) and its instructions. Adds to nat_tpl_n and nat_tpl_bad.
+# checked by flatrun --native-check: the templates' own shapes taken (the check lists a refused function alone). amd64: a lock
+# prefix on another instruction (a store, a register's add, an xchg) refused, a cmpxchg without its lock, and an address not a
+# base register alone (a displacement, an index, RIP, none). arm64: a store-exclusive without its own load-exclusive, of
+# another width (a word's and a doubleword's by the data register) or address, whose status no branch reads, whose status is its
+# data's or address's register, or whose address register a word from the load-exclusive on writes (a64Defs: a result or a
+# writeback); a barrier other than dmb ish refused; the emitter's own (the window's address, the pair's layout) taken. Each
+# function is one image's: FN-NAME WANT (ok, or the refusal's words) and its instructions. Adds to nat_tpl_n and nat_tpl_bad.
 nat_atomic_controls() {
   local nw=$1 isa=$2 img=$1/atomic-controls.img r name want got n=0 bad=0 rows
   if [ $isa = amd64 ]; then
@@ -1831,7 +1834,14 @@ lock-mov|MOV64mr with a lock or rep prefix|f0498938 (movq {:prefix ["lock"]} (me
 lock-add|ADD64rr with a lock or rep prefix|f04801ca (addq {:prefix ["lock"]} (reg rdx) (reg rcx)) | ADD64rr RDX RDX RCX
 lock-xchg|XCHG64rm with a lock prefix|f0498738 (xchgq {:prefix ["lock"]} (mem {:base r8}) (reg rdi)) | XCHG64rm RDI RDI R8 1 - 0 -
 cmpxchg-unlocked|CMPXCHG64rm without its lock prefix|490fb138 (cmpxchgq (mem {:base r8}) (reg rdi)) | CMPXCHG64rm R8 1 - 0 - RDI
-xchg-displaced|its address is not the templates|49877808 (xchgq (mem {:base r8 :disp 8}) (reg rdi)) | XCHG64rm RDI RDI R8 1 - 8 -'
+xchg-displaced|its address is not the templates|49877808 (xchgq (mem {:base r8 :disp 8}) (reg rdi)) | XCHG64rm RDI RDI R8 1 - 8 -
+templates-disp8-zero|ok|f0490fb17800 (cmpxchgq {:prefix ["lock"]} (mem {:base r8}) (reg rdi)) | CMPXCHG64rm R8 1 - 0 - RDI
+templates-lock-opsize|ok|f066410fb138 (cmpxchgw {:prefix ["lock"]} (mem {:base r8}) (reg di)) | CMPXCHG16rm R8 1 - 0 - DI
+cmpxchg-rip|its address is not the templates|f0480fb13d00000000 (cmpxchgq {:prefix ["lock"]} (mem {:base rip}) (reg rdi)) | CMPXCHG64rm RIP 1 - 0 - RDI
+cmpxchg-absolute|its address is not the templates|f0480fb13c2500000000 (cmpxchgq {:prefix ["lock"]} (mem {:disp 0}) (reg rdi)) | CMPXCHG64rm - 1 - 0 - RDI
+xchg-rip|its address is not the templates|48873d00000000 (xchgq (mem {:base rip}) (reg rdi)) | XCHG64rm RDI RDI RIP 1 - 0 -
+xadd-rip|its address is not the templates|f0480fc13d00000000 (xaddq {:prefix ["lock"]} (mem {:base rip}) (reg rdi)) | XADD64rm RDI RDI RIP 1 - 0 -
+cmpxchg-index|its address is not the templates|f0490fb13c00 (cmpxchgq {:prefix ["lock"]} (mem {:base r8 :index rax}) (reg rdi)) | CMPXCHG64rm R8 1 RAX 0 - RDI'
     while IFS='|' read -r name want r; do
       local hex=${r%% *} rest=${r#* }
       printf 'fn %d 0 %d 0 0 %s\ni 0 %s %s|%s\ni %d c3 (retq) | RET64\nend\n' $n $((${#hex} / 2 + 1)) "$name" "$hex" "${rest%%|*}" "${rest#*|}" $((${#hex} / 2)) >> "$img"
@@ -1847,7 +1857,18 @@ templates-dmb|ok|w d5033bbf (dmb ish);$ret
 store-alone|no load-exclusive of its own before it|$st;$br;$ret;$ret
 store-elsewhere|of another width or address|$ld;w 0811fd2f (stlxrb (reg w17) (reg w15) (mem (reg x9)));$br;$ret;$ret
 status-unread|its status is not the branch's after it|$ld;$st;$ret
-dmb-ishld|is not the templates' (dmb ish)|w d50339bf (dmb ishld);$ret"
+dmb-ishld|is not the templates' (dmb ish)|w d50339bf (dmb ishld);$ret
+addr-written-between|writes its address register x15 after the load-exclusive|$ld;w 910021ef (add (reg x15) (reg x15) (imm 8));$st;$br;$ret;$ret
+addr-loaded-exclusive|writes its address register x15 after the load-exclusive|w 085ffdef (ldaxrb (reg w15) (mem (reg x15)));$st;$br;$ret;$ret
+addr-loaded-between|writes its address register x15 after the load-exclusive|$ld;w f94001ef (ldr (reg x15) (mem (reg x15) (imm 0)));$st;$br;$ret;$ret
+addr-written-back|writes its address register x15 after the load-exclusive|$ld;w f84085e9 (ldr (reg x9) (mem (reg x15)) (imm 8));$st;$br;$ret;$ret
+status-is-address|its status register is its data's or its address's|$ld;w 080ffde9 (stlxrb (reg w15) (reg w9) (mem (reg x15)));w b500004f (cbnz (reg x15) (imm 8));$ret;$ret
+status-is-data|its status register is its data's or its address's|$ld;w 0809fde9 (stlxrb (reg w9) (reg w9) (mem (reg x15)));w b5000049 (cbnz (reg x9) (imm 8));$ret;$ret
+word-load-doubleword-store|of another width or address|w 885ffde9 (ldaxr (reg w9) (mem (reg x15)));w c811fde9 (stlxr (reg w17) (reg x9) (mem (reg x15)));$br;$ret;$ret
+doubleword-load-word-store|of another width or address|w c85ffde9 (ldaxr (reg x9) (mem (reg x15)));w 8811fde9 (stlxr (reg w17) (reg w9) (mem (reg x15)));$br;$ret;$ret
+emitters-load-exclusive-alone|ok|$ld;$ret
+emitters-branch-past-load|ok|w 14000002 (b (imm 8));$ld;$st;$br;$ret;$ret
+emitters-x16-address|ok|w 08dffe09 (ldarb (reg w9) (mem (reg x16)));$ret"
     while IFS='|' read -r name want r; do
       printf 'fn %d 0 %d 0 0 %s\n%s\nend\n' $n $(($(tr -cd ';' <<< "$r" | wc -c) + 1)) "$name" "${r//;/$'\n'}" >> "$img"
       n=$((n + 1))
