@@ -26188,53 +26188,51 @@ name made at run time (`cdiff.rt/canon`). 257 features are counted as they are m
 no program; *refused* is only what a road refuses by a name of its own (c2j's `aot: ` errors, the lowering's and the emitter's classes; a unit the
 emitter leaves to c2j is a refusal of the program, whose answer would be c2j's), counted by class; *unloaded*, a program the evaluator does not
 load, is counted and no road is said to have judged it. A known difference (known.edn) has a name, is counted, and is no "equal". Its own mutants:
-one row made a crash, every row of a road made a refusal, one row missing; each must fail on each road. The first harness wrote every error of
+one row made a crash, every row of a road made a refusal, one row missing, a known difference changed by a character; each must fail on each road. The first harness wrote every error of
 c2j's run as a refusal, and hid the emitter's throw below.
 
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
 **The kept programs**: 42, by the JVM's 42 recorded rows (`--record`), 10 of them written by hand from what was found, 32 of the generator's small
-ones, none of them refused on any road (there a refusal is a fault); then the judge's twelve controls and ten mutants of the roads
-(`cdiff.mutants`), seven of them the cured faults put back, each held to the difference it must make. Two processes one after the other, 2 min 14 s
-with the host loaded, 1.8 GiB at most.
+ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and ten mutants of the roads
+(`cdiff.mutants`), four of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
+road, each held there to its whole line; the other 39 are equal. Two processes one after the other. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
 
 1. *A reify in a case's default* (k1; core). The lowering copies the default, so one reify is several `obj.object` of one class name; each was a class
    of its own and a call through the form's own class cast to the first: `class X cannot be cast to class X`. The copies are one class now, an
    object holding its copy's methods beside its frame (corejrt; this replaces §24.28's "each copy a class of its own").
-2. *A Character given for a number's parameter* (h3, h4; core, c2j and emit). HostExpr.emitUnboxArg casts to Number before RT's cast, whose
-   `longCast` takes a Character for `(long c)`: a fn's ^long parameter, a record's field, `Long/toString` took `\a` for 97 where the JVM throws
-   ClassCastException. The cast is made now, in c2j (`number-cast`), the lowering (`obj.cast`) and the emitter. §24.28 recorded it as out of scope.
-3. *A ^long or ^double parameter under `*unchecked-math*`* (h2; core, c2j and emit): converted by the checked cast; the JVM truncates.
-4. *A bigint beyond a long as a constant beside a case* (k3; emit): `const-int` took any integer constant to a long and the emitter threw.
-5. *A NaN among a constant's elements* (k4; core and emit), `[##NaN]`: refused by name, for the lowering asked a constant to be = to what its text reads
+2. *A bigint beyond a long as a constant beside a case* (k3; emit): `const-int` took any integer constant to a long and the emitter threw.
+3. *A NaN among a constant's elements* (k4; core and emit), `[##NaN]`: refused by name, for the lowering asked a constant to be = to what its text reads
    back as, which a NaN is not.
-6. *A reify in a loop analyzed twice* (k6; c2j and emit). A recur that gives a primitive local another type has the loop's body analyzed again; the first
+4. *A reify in a loop analyzed twice* (k6; c2j and emit). A recur that gives a primitive local another type has the loop's body analyzed again; the first
    analysis's reify is in the unit's events and in no code, and c2j emitted it as a deftype, its `create` calling a constructor it has not: a compile
    error of the whole build. A reify's event is none of a deftype now.
 
 The generator asks no `identical?` of numbers: a box is a value here (§33.3), and the core's evaluator gives one where the JVM makes two.
 
-c2j's emitted text over ten namespaces (arbace.math, string, set, walk, zip, instant, java.io, cr9.sample, records, unchecked) changes by 121 casts
-to Number and 7 `uncheckedLongCast` for `longCast`, nothing else: 1,620,421 bytes before, 1,624,896 after.
+c2j's emitted text of thirteen namespaces (arbace.math, string, set, walk, zip, instant, java.io, cr9.sample, records, unchecked, and the kept h2, h3
+and h4) is main's at 14da86f34d, byte for byte: 1,862,696 bytes.
 
 **What differs still**, by name in known.edn:
 
 - `recur-accepted` (eval): a recur of a value that does not match a boolean, char, byte or short loop local is refused by the JVM's compiler and, by
   name, by c2j, the core and the emitter; the evaluator runs it (`arbace.lang.Compiler`'s compileRecur has no check).
-- `eval-parameter-checked`, `eval-char-as-number` (eval): 2 and 3 above in the evaluator (`typedArgs` and the parameters' conversions). A cure there
-  cannot be shown without a stage 0 of it, so none is made here.
+- `char-as-number` (every road): a Character given for a ^long parameter, a number's field or a static method's number is its code point, for RT's
+  `longCast` takes one; the JVM casts to Number first (HostExpr.emitUnboxArg) and throws ClassCastException.
+- `parameter-checked` (every road): a ^long or ^double parameter under `*unchecked-math*` is converted by the checked cast; the JVM truncates.
 - `prims-over-4` (every road): a fn of more than four parameters with a primitive one, which Clojure refuses and Arbace takes (no unboxed entry:
   test/c2j/prim_fns.ae's f5).
 - `jvm-try-branch`: a fault of Clojure's own compiler (a TryExpr cast to MaybePrimitiveExpr), which the evaluator does not have.
 
-**DECISION CLJE-19 (not ruled): under which `*unchecked-math*` a linked call converts an argument.** (a) *Built*: the callee's unit's, as the call
-through the fn's own invoke does, so that a link never changes an answer. (b) The caller's, as the JVM's invokePrim site does; the generic call would
-have to convert too. They differ only when the two units' settings do and the argument is out of range.
+`char-as-number` and `parameter-checked` are cured in c2j, the core and the evaluator together on the branch clj-long-1223, after the goal and before the next seed, since c2j's text
+moves (doc/JOURNAL.md, 2026-12-22 19:50 UTC, the Character; the conversion under `*unchecked-math*` is of the same places). `recur-accepted` is there too.
 
-**DECISION CLJE-20 (not ruled): the kept programs' place in the gate.** (a) *Proposed*: a step of its own, `core-clojure-diff`, because the core road reads
+**DECISION CLJE-19: under which `*unchecked-math*` a linked call converts an argument** is clj-long-1223's, with the conversion.
+
+**DECISION CLJE-20 (as recommended, 2026-12-23): the kept programs' place in the gate.** (a) **A step of its own**, `core-clojure-diff`, because the core road reads
 the core's tables (`:core-tables`), which core-clojure-emit does not declare. (b) At the end of core-clojure-emit, its inputs extended.
 
 ## 34. The passes over the flat dialect

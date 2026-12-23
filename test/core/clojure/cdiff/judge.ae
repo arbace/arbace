@@ -10,11 +10,12 @@
 
 (def ^:dynamic *kept* "True for the kept programs, each known to run on every road: a refusal, a program not loaded, is a fault there." false)
 
-(defn of-program "The known differences that may be program n's." [known n] (remove #(and (:only %) (not ((:only %) n))) known))
+(defn of-program "The known differences that may be program n's." [known n]
+  (doall (remove #(or (and (:only %) (not ((:only %) n))) (and (:seeds %) *kept*)) known)))
 
 (defn verdict
   "A program's text on a road, or nil, by the reference's: [:equal], [:refused CLASS], [:unloaded], [:known IDS] or [:fault WHY]. known:
-  [{:id :roads #{ROAD ...} :ref REGEX :got REGEX} ...], a difference of a line (:only #{PROGRAM ...}, of those alone: of-program)."
+  [{:id :roads #{ROAD ...} :ref REGEX :got REGEX} ...], a difference of a line (:only #{PROGRAM ...}, of those alone, :seeds, of no kept one: of-program)."
   [road ref got known]
   (let [blank? (fn [s] (str/blank? (str s)))]
     (cond
@@ -60,9 +61,18 @@
 (def silent "Every program of a road made a refusal." (fn [read* road] (fn [r m] (if (= r road) "refused nothing-at-all a mutant's" (read* r m)))))
 (def missing "One program of a road without a row." (fn [read* road n] (fn [r m] (when-not (and (= r road) (= m n)) (read* r m)))))
 
+(def other "A known difference of one program made another: a character more on the line that differs."
+  (fn [read* ref road n] (fn [r m] (let [t (read* r m)]
+                                     (if (and (= r road) (= m n))
+                                       (let [a (str/split-lines (read* ref n)) b (str/split-lines t) i (first (keep-indexed (fn [i [x y]] (when (not= x y) i)) (map vector a b)))]
+                                         (str (str/join "\n" (update b i str "0")) "\n"))
+                                       t)))))
+
 (defn controls "The judge's own mutants over rows it passed: each must fail. The number not caught." [read* ref roads names known]
   (count (doall (for [road roads
-                      [id f] [["crashed" (crashed read* road (last names))] ["silent" (silent read* road)] ["missing" (missing read* road (first names))]]
+                      [id f] (concat [["crashed" (crashed read* road (last names))] ["silent" (silent read* road)] ["missing" (missing read* road (first names))]]
+                                     (for [n names :when (= :known (first (verdict road (read* ref n) (read* road n) (of-program known n))))]
+                                       [(str "known-other-" n) (other read* ref road n)]))
                       :let [passed (volatile! nil) out (with-out-str (vreset! passed (judge f ref roads names known)))
                             caught (and (not @passed) (str/includes? out (str "FAIL " (name road))))]
                       :when (do (println (str (if caught "   control " "   FAIL control ") "judge-" id " " (name road) (if caught ": caught" ": passed"))) (not caught))]
