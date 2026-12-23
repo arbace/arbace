@@ -2526,3 +2526,26 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** --kept at the merge of fa49945162 on arm64: 200 seeds on four roads, none differs from lli (llvmi 189 equal and 11 refused by name, the three others 149 and 51), every planted fault and the control caught, 1,224 s; two readings by non-authors (F1 to F7, then three more), all closed.
 - **Open, named:** x86_fp80 rows need amd64's lli (LD-1).
 - LD-1 to LD-4: built as recommended, not ruled by the user.
+
+## 2026-12-23 21:12 UTC: C++: overloads, conversions and requirement checks answer as g++'s in random programs (cpp-diff-2-1223)
+
+- **What:** the second round of random C++ programs (about 1,000 judged in seven runs, three of them on the core's evaluator and native) and two readings by a non-author. Cured in our front end: wrong values without a word (`c ? e : 300` of an unscoped enumeration; `c ? k : ck` of an int and a const int, a copy; `int *p = f()` of a function returning nullptr_t, f never called; partial specializations over `std::void_t` that matched ill-formed operands), pointer ranking at any level of qualifiers and pointers to members, the narrowing of `<=>`, the category and type of `?:`, a member named through a class held twice, a lambda's function pointer that copied its by-value parameters twice, `int T::*` of a type that is no class, unary operators on classes. SPEC §51.
+- **Judged:** 201 samples generated, no old one's forms moved; seven new samples equal g++ (our IR compiled by the pinned clang); the kept check's 95 lines on ci, the evaluator and native.
+- **Known cost:** 14 lines of the reader's tables, right on main before, are wrong now: each takes an ill-formed expression. They go to the next round, first with `f(&a)` for `f(volatile int (*)[3])` (refused, and beside `f(...)` the wrong overload in silence), a const reference bound to a bit-field, `A::operator int()` by a qualified name, a fold over `Bs::v`, `#__VA_ARGS__`'s space.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:17 UTC: Real C programs' IR through our reader and lowering (llvm-real-1223)
+
+- **What:** zlib's example and minigzip, Lua 5.4.4, the spins and floats.c as the pinned clang writes their IR (54 modules for each of x86_64 and aarch64), read by repr/llvm, lowered by arbace.cpp.lower and run on llvmi, held to the processors' records. SPEC §57.
+- **Cured, each by a row that failed first:** ptrtoaddr; eleven of LLVM's math intrinsics by musl's functions and ldexp's scalar; a getelementptr with a vector index; LLVM's hex integer literals `u0x` and `s0x`, whose value is taken at the type's width.
+- **Refused by name now:** a va_list of another processor than x86_64 (it ended in a fault before).
+- **Judged:** example and minigzip equal on every case, Lua on 15 of 17 (the two others waited for ci's rule for a call's declared types, on main since e85cf8ed76, and come back with llvm-direct-real), floats but for eight lines in two named classes (fptoui of a value that does not fit is poison; ci keeps no floating-point flags). The rows of the merged tree equal on arm64; the golden of the math functions is lli's on amd64 (7,986 lines).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:21 UTC: Lowering whole machine programs keeps what it has decoded (mach-read-1223)
+
+- **What:** when a second round over a program's functions finds new entries, the first round's decoded instructions are kept, and the two walks that ask what x87's stack holds and what a function needs go again only where an answer they asked for has changed. On the first 100 KB of a large text the second round takes 13 s of processor where it took 57, the stack's walk 14 for 32, the whole up to the summaries 191 for 273; measured, the passes after it don't grow as the square of the text. SPEC §44.6.
+- **Judges:** a run of amd64's instruction judge or of the float programs' that names records fails for each one it did not judge, by name; before, a record without a row left "0 records, 0 failed" and status 0. A file without a loop, a loop without a vector and a run of no file fail too.
+- **arm64's sample** holds all 113 programs of its table: the driver on an arm64 host judges the sample alone, and several programs the controls stand on were not in it.
+- **Judged:** mach-flat whole on the evaluator, 0 failed: amd64 317, riscv64 198, arm64 228 (without the arm64 processor's side, which hunt-1223 ran on main's table). Read by a non-author.
+- Built as recommended, not ruled by the user.
