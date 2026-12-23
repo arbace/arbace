@@ -217,14 +217,11 @@
     "union" "unsigned" "void" "volatile" "while" "bool" "true" "false" "nullptr" "typeof" "typeof_unqual" "constexpr"
     "static_assert" "thread_local" "alignas" "alignof" "asm" "main" "nil"})
 
-(def ^:private renames
-  {"main" "cx$main" "pthread_create" "cx$pthread_create" "atexit" "cx$atexit" "at_quick_exit" "cx$at_quick_exit"
-   "__cxa_atexit" "cx$cxa_atexit"})
-
 (defn- c-name
-  "[C-NAME ASM-NAME-or-nil] of an LLVM global's name, as the lowering names it."
-  [^String s]
-  (if-let [r (renames s)]
+  "[C-NAME ASM-NAME-or-nil] of an LLVM global's name, as the lowering names it (lower/runtime-name: DEFINED, the module defines
+  it; UNWINDS, the module's calls may unwind)."
+  [^String s defined unwinds]
+  (if-let [r (lower/runtime-name s defined unwinds)]
     [r nil]
     (if (and (re-matches #"[A-Za-z_][A-Za-z0-9_]*" s) (not (c-keywords s)) (not (str/starts-with? s "cx"))
              (not (str/starts-with? s "__atomic_")) (not (str/starts-with? s "__sync_")) (not (str/starts-with? s "__builtin_")))
@@ -1882,10 +1879,6 @@
         [init os] (if (and (seq more) (not (keyword? (first more)))) [(first more) (rest more)] [nil more])]
     [t init (apply hash-map os)]))
 
-(defn- xtors [forms nm]
-  (when-let [f (some #(when (and (= (first %) 'llvm/global) (= (gname (second %)) nm)) %) forms)]
-    (vec (for [[_ [_ [_ prio] [_ fv]]] (rest (nth f 3))] [(gname fv) prio]))))
-
 ;; C++'s personality (llvmi links C++'s runtime alone: arbace.llvm.run's cxx-personalities); arbace.kernel.llvm.native adds
 ;; Rust's (its landing pads' matching, cleanup and catch-all, is the same protocol's: rsi's lowering)
 (def ^:dynamic *personalities* #{"__gxx_personality_v0" "__gcc_personality_v0"})
@@ -1910,14 +1903,15 @@
         _ (when (some #(= (first %) 'llvm/module-asm) forms) (or-absent :module "" #(no :asm "module asm") (fn [_ _])))
         _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))]
     (binding [*types* types *fr* (new-frag) *blockaddrs* (block-tokens forms)]
-      (let [globals (into {}
+      (let [unw (boolean (or *unwind-all* (unwinds? forms)))
+            globals (into {}
                           (for [f forms
                                 :when (#{'llvm/global 'llvm/declare 'llvm/define} (first f))
                                 :let [s (gname (second f))] :when (not (special s))]
                             (let [var? (= (first f) 'llvm/global)
                                   o (if var? (nth (global-parts f) 2) (opts-of (drop 4 f)))
                                   static (#{:internal :private} (:linkage o))
-                                  [c asm] (c-name s)
+                                  [c asm] (c-name s (not= 'llvm/declare (first f)) unw)
                                   key (if static [:self c] (or asm c))]
                               [s (if var?
                                    (let [[t] (global-parts f) [sz al] (size-align t)]
@@ -1933,7 +1927,7 @@
                                       tg (when (vector? tv) (peek tv)) ts (when (global-ref? tg) (gname tg)) ti (get globals ts)]]
                             (do (when-not (and (seq? t) (= 'fn (first t)) ti (= :fn (:kind ti)))
                                   (no :alias "an alias of a variable or an expression"))
-                                (let [static (#{:internal :private} (:linkage o)) [c asm] (c-name s) key (if static [:self c] (or asm c))]
+                                (let [static (#{:internal :private} (:linkage o)) [c asm] (c-name s true unw) key (if static [:self c] (or asm c))]
                                   [s {:kind :fn :key key :name (if static c key) :form f :alias-of ts
                                       :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))}]))))
             pending {:kind :var :key "cx$pending" :size 4 :align 4}
@@ -1942,7 +1936,7 @@
             ;; the protocol's entry points (arbace/cpp/rt/eh.c.ae's, queue 820)
             globals (into globals (for [s ["cx$exception" "cx$catches" "cx$spec_catches" "cx$resume"]] [s {:kind :fn :key s :name s}]))]
         (binding [*globals* globals
-                  *eh* (boolean (or *unwind-all* (unwinds? forms)))
+                  *eh* unw
                   *typeids* (atom {})
                   *groups* (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))]
           (let [objs (vec (for [f forms
@@ -1967,26 +1961,23 @@
                                :item (or-absent :function s (fn [] (when-let [w (get *left-out* s)] (no :left-out w)) (item #(code-cmd f (fn-ref s)))) (fn [c why] (item #(absent-cmd f s (fn-ref s) c why))))})))
                 pend-check (fn [] (list 'when (list 'ld "i32" (obj-node "cx$pending" 0))
                                         (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref "cx$uncaught")) []))])))
-                wrapper (fn [kind i s]
-                          (let [nm (str "cx$" kind "$" i)]
+                wrapper (fn [{nm :name s :fn}]
                             {:k [:self nm] :weak false
                              :item (item #(let [id (fn-ph [:self nm] nm)]
                                             (list 'code id 0 0 0 0 0 []
-                                                  (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref s)) [])) (pend-check)]))))}))
+                                                  (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref s)) [])) (pend-check)]))))})
                 aliases (vec (for [f forms :when (= (first f) 'llvm/alias)
                                    :let [{:keys [key name weak alias-of]} (get globals (gname (second f))) ti (get globals alias-of)]]
-                               (array-map :k key :weak weak :alias (first (c-name alias-of)) :fn true
+                               (array-map :k key :weak weak :alias (first (c-name alias-of true unw)) :fn true
                                           :e (array-map :k key :name name) :te (array-map :k (:key ti) :name (:name ti)))))
-                ctors (vec (filter #(get globals (first %)) (xtors forms "llvm.global_ctors")))
-                dtors (vec (filter #(get globals (first %)) (xtors forms "llvm.global_dtors")))
-                ctor-defs (vec (map-indexed (fn [i [s]] (wrapper "ctor" i s)) ctors))
-                dtor-defs (vec (map-indexed (fn [i [s]] (wrapper "dtor" i s)) dtors))
+                ;; the constructors and destructors, the lowering's (lower/structors: one order, one set of wrappers for both roads)
+                structors (try (lower/structors forms)
+                               (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (no :init-array (.getMessage e)) (throw e))))
+                structor-defs (mapv wrapper structors)
                 main (get globals "main")
-                ;; the constructors and destructors as C's builder gives them (arbace.c.build's unit-cdtors): entries of the link's
-                ;; .init_array and .fini_array at their priorities, every module's of the link, run by musl's start and, last at exit, its
-                ;; end (g++'s order); main calls none
-                cdtors (vec (for [[w ds] [["ctor" ctors] ["dtor" dtors]] [i [_ prio]] (map-indexed vector ds) :let [nm (str "cx$" w "$" i)]]
-                              [[:self nm] nm {(keyword w) prio}]))
+                ;; entries of the link's .init_array and .fini_array at their priorities, as C's builder gives them (arbace.c.build's
+                ;; unit-cdtors), every module's of the link, run by musl's start and, last at exit, its end (g++'s order); main calls none
+                cdtors (mapv (fn [{nm :name :keys [dtor prio]}] [[:self nm] nm {(if dtor :dtor :ctor) prio}]) structors)
                 main-def (when (and main (= :fn (:kind main)) (= 'llvm/define (first (:form main))))
                            (let [[_ _ rt ps] (:form main) n (count (remove #{'&} ps))]
                              (when (= rt 'void) (no :main "a main of no result"))
@@ -2002,11 +1993,11 @@
             ;; builder's (after-tag 44, queue 833)
             (with-meta
               (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
-                                 :fcands (vec (concat defs aliases ctor-defs dtor-defs (when main-def [main-def]))))
+                                 :fcands (vec (concat defs aliases structor-defs (when main-def [main-def]))))
                 (seq cdtors) (assoc :cdtors cdtors))
               {:c-keys (into {} (for [[s {:keys [key form]}] globals
-                                      :when (and form (= key s) (second (c-name s)))]
-                                  [key (first (c-name s))]))})))))))
+                                      :when (and form (= key s) (second (c-name s true unw)))]
+                                  [key (first (c-name s true unw))]))})))))))
 
 (defn unwinds?
   "Whether the module uses the exception machinery (arbace.llvm.run's test)."
@@ -2110,7 +2101,9 @@
                      :let [a (get fd kk) b (get fc kk)] :when (not= a b)]
                  (str "function " (pr-str kk) ": " (cond (nil? a) "only the composed path's" (nil? b) "only the direct emission's"
                                                          :else (str (pr-str a) " / " (pr-str b))))))]
-    [(vec probs) {:objects (count od) :functions (count fd)}]))
+    [(cond-> (vec probs)
+       (not= (:cdtors df) (:cdtors cf)) (conj (str "the constructors and destructors: " (pr-str (:cdtors df)) " / " (pr-str (:cdtors cf)))))
+     {:objects (count od) :functions (count fd)}]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the verb: each module emitted, its unit judged, linked with the layer's and musl's fragments, and set beside the composed path
@@ -2149,21 +2142,15 @@
 (defn- runtime-link
   "UNTESTED on the VM (no lowered runtime there; queue 820): the direct fragment `back` of a module that unwinds linked with
   C++'s lowered runtime and musl as arbace.cpp.run's build-linked-prebuilt links a program's units (the libraries' closure of
-  its names, the runtime's constructors called by an _init unit, the C++ libraries' candidates pruned to what the program
-  reaches); the libraries arbace.kernel.llvm.cpp's link-libs (ctx's :rt-libs, a delay shared by the run). The node text."
+  its names, the C++ libraries' candidates pruned to what the program reaches); the libraries arbace.kernel.llvm.cpp's link-libs (ctx's :rt-libs, a delay shared by the run). The node text."
   ^String [ctx back]
-  (let [{:keys [rt-libs rt-host]} ctx
+  (let [{:keys [rt-libs]} ctx
         [pd pr] (frag-names back)
         linked ((requiring-resolve 'arbace.cpp.run/closure) @rt-libs pd pr)
         lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
         lfs (mapv (fn [[lib s]] (lib-fragment lib s)) linked)
-        cs (mapcat :ctors lfs)
-        init (when (seq cs) ((requiring-resolve 'arbace.cpp.run/init-unit) rt-host (map second (sort-by first cs))))
-        pre (cond-> [back] init (conj ((requiring-resolve 'arbace.c.build/unit-fragment) init)))
-        n (count pre)
-        prune (set (keep-indexed (fn [i [lib]] (when-not (:root lib) (+ n i))) linked))]
-    ((requiring-resolve 'arbace.c.build/link-text) (into pre lfs) :libc-start true :prune prune
-     :roots (concat (map second cs) ["main" "_init"]))))
+        prune (set (keep-indexed (fn [i [lib]] (when-not (:root lib) (inc (long i)))) linked))]
+    ((requiring-resolve 'arbace.c.build/link-text) (into [back] lfs) :libc-start true :prune prune :roots ["main" "_init"])))
 
 (defn- direct-side
   "The direct path's unit judged, lowered, linked and judged by CR2: [STATUS REASON OPERATIONS BACK] (BACK the unit's fragment
@@ -2311,7 +2298,6 @@
         erefs (set (mrefs (concat eforms (mapcat :forms (vals (:units (:rd (:unit et))))))))]
     {:work work :lib lib :layer layer :layer-frag lf :h h
      :mutant (some-> (System/getenv "DIRECT_EH_MUTANT") not-empty keyword)
-     :rt-host (when rtlib ((requiring-resolve 'arbace.kernel.llvm.cpp/c-host) root))
      :rt-libs (when rtlib ((requiring-resolve 'arbace.kernel.llvm.cpp/link-libs) ((requiring-resolve 'arbace.kernel.llvm.cpp/c-host) root) root rtlib))
      ;; the layer's unit is a library's to C's link: its references (C++'s runtime, which the fixtures' runs never reach) are
      ;; not the program's (arbace.c.runtime's check-unresolved, queue 837), as the direct path asks only the module's
