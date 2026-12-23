@@ -25302,8 +25302,10 @@ A `v128` constant was refused too, until wasm-diff-1223 (2026-12-23). wai's `V` 
 bytes 8 to 15 in `H`, each word little-endian (wai's simd.ae). So the constant is now a package variable made at init from
 its two words, `(lit V :L (.-L (cw/K64 lo)) :H (.-L (cw/K64 hi)))`, and nothing else changed: v128's operations stay the
 evaluator's steps. The target's mutant `wasm-v128` swaps the two words. The row is test/core/kernel/managed-wasm-v128.wast,
-in the sample's list: a function's result, a block's result through a `br_if` and after one, two globals' initializers read
-and written, and lanes. Run there, it gives 10 rows, 0 other than the evaluator's, and under the mutant 6 others
+in the sample's list: a function's result, a block's result through a `br_if` and after one, two v128 globals read and
+written by compiled functions, and lanes. A global's initializer is built by the evaluator, not by managedc, so a constant
+there is not a compiled one: under the mutant the rows that read only an initializer pass (the reading's probe: 15
+rows, 9 failed by the mutant). Run there, it gives 10 rows, 0 other than the evaluator's, and under the mutant 6 others
 (2026-12-23 08:26 UTC). simd_const.wast now compiles all of its 312 units, 250 of which were refused; built and run, they give
 889 rows, 0 other than the evaluator's.
 
