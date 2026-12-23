@@ -25027,9 +25027,11 @@ an export's invocation, a table's indirect call.
   loaded once, at the package's `init`, from the operation's text by corewasm's own loader (`cw.NewOp`). They are run with
   their operands in the scratch frame (`Op.Run`). So the compiled side has no second text of an instruction the evaluator
   owns (CR11-W52).
-- **A call** goes through `cw.Call`, or `cw.Tail` for a tail call, with wai's own calling convention. Its callee is
-  `cw.Fn`, `cw.Indirect` (a table's, with its type check) or `cw.RefFn` (`call_ref`). A primitive's call (`data.drop`,
-  `elem.drop`, `table.grow` and its result) is the evaluator's step, loaded after its `core.fn-ref`.
+- **A call** of a function of the same unit (a `core.call` past the imports) is direct (CR11-W56): its arguments put in the
+  callee's frame (`cw.Put`), then `wai.Machine.Direct` with the callee's `nI`. Any other call goes through `cw.Call`, or
+  `cw.Tail` for a tail call, with wai's own calling convention. Its callee is `cw.Fn`, `cw.Indirect` (a table's, with its type
+  check) or `cw.RefFn` (`call_ref`). A primitive's call (`data.drop`, `elem.drop`, `table.grow` and its result) is the
+  evaluator's step, loaded after its `core.fn-ref`.
 
 **Refused, by name**, so the unit runs on the evaluator (the driver is given it, as the evaluator's driver is given every
 unit) and is counted:
@@ -25160,6 +25162,25 @@ provider is an immutable non-reference global (the reading). It stays unbuilt (m
   other targets' keys.
 - (b) A hook in managedc's `next-k`. More general, but it moves every target's key for one target's need.
 - *Recommended: (a).*
+
+**CR11-W56: a call between two compiled functions.**
+- (a) Through wai's machine (`cw.Call`: `run`, the callee's `nI`, `cw.Guard`), as step 2 built it. Each call makes a slice of
+  its arguments, and `run` looks for a translated function and a tail call each time.
+- (b) **A direct call, built** (wasm-managed-exc-1223), when the callee is a function of the same unit: its `nI` is known when
+  the unit is written, and the instance's function at that index runs it. `wai.Machine.Direct` (wai's twin.go) counts the call
+  in the machine's depth as `run` does, so the trap "call stack exhausted" comes at the same depth. A tail call the callee
+  leaves runs as `run`'s trampoline runs it, in the same frame, a host function's included. Traps and exceptions are
+  unchanged: a trap is wai's panic, and an exception is the callee's status. A call from outside, through `run`, comes in
+  once by the callee's `nI`.
+- **The measure** (bt.wast, 3 interleaved rounds, 2026-12-23, load about 8): through the machine, 1.286, 1.368, 1.565 s;
+  direct, 0.728, 0.740, 0.714 s; wai's own machine, 1.866, 1.970, 1.929 s. bt.wast (test/core/kernel/managed-wasm-bt.wast)
+  makes 8 trees of depth 16 and walks each 40 times; nearly every operation is a call or a struct's. The drivers: `waimc`
+  built from `managed-compile wasm run --only` over it, timed with no unit given to the evaluator, against `.tmp/wai/wai`.
+- **The rows:** test/core/kernel/managed-wasm-call.wast, 12 rows, 0 other than the evaluator's. It covers a call of two
+  results, exhaustion, a 100,000-turn countdown by `return_call`, a tail call to a host function, a trap's text and an
+  exception across a direct call. The mutant `wasm-direct-base`, the callee's frame one slot above its arguments, gives 5
+  other verdicts, a control of `managed-wasm sample`.
+- *Recommended: (b).*
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 

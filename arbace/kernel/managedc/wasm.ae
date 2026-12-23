@@ -4,8 +4,9 @@
   runs a translated function (wai.NativeFn, registered under the module's bytes' SHA-256 as w2g's and the evaluator's are): its
   locals in the machine's slots at fp, its SSA values Go variables of wai's V, Wasm's blocks, loops and ifs Go's labelled loops,
   a branch by depth a break or a continue of its label. What it writes itself: constants, locals, globals, calls, select, the
-  integers' arithmetic and comparisons that cannot trap, and gc's structs, arrays, i31 and casts as calls of wai's twin bodies
-  (CR11-W49, the evaluator's text of each). Any other operation is the evaluator's own step, loaded from the operation's text by
+  integers' arithmetic and comparisons that cannot trap, ref.is_null, ref.eq and ref.as_non_null, and gc's structs, arrays, i31
+  and casts as calls of wai's twin bodies (CR11-W49, the evaluator's text of each). A call of a function of the unit is direct
+  (wai.Machine.Direct, CR11-W56). Any other operation is the evaluator's own step, loaded from the operation's text by
   the evaluator's loader at the package's init (corewasm.NewOp) and run in a scratch frame: one text of each, the evaluator's.
   A try_table is a labelled block, an exception a status each call and step returns (CR11-W51 (b)). What it refuses, by name,
   makes the unit run on the evaluator, counted: a legacy try, rethrow and delegate, a v128 constant, a branch on a descriptor's
@@ -27,7 +28,7 @@
 
 (def ^:private V 'wai/V)
 (def ^:private ^:dynamic *wl* "The labels around: [{:kind :func|:block|:loop :go LABEL :vars [S ...]} ...], the innermost last." [])
-(def ^:private ^:dynamic *fr* "The function being written: {:size N :nr N}." nil)
+(def ^:private ^:dynamic *fr* "The function being written: {:size N :nr N :ni IMPORTED-FUNCTIONS}." nil)
 (def ^:private ^:dynamic *prims* "The function's core.fn-ref {:prim ...} results: {NAME ATTRS}, for the calls :via :prim." nil)
 
 (defn- at-depth [d]
@@ -317,7 +318,15 @@
             (conj ss (list* 'cw/Tail 'm 'fp g as) '(return nil))
             ;; the call's status tested, its results read from its frame at once (the next call reuses it)
             (let [e (em/fresh "e") rs (vars (count res)) size (:size *fr*)
-                  ss (-> ss (conj [:bind e (list* 'cw/Call 'm 'fp size g (count res) as)])
+                  j (:func attrs 0) direct? (and (= (quote core.call) op) (>= (long j) (long (:ni *fr*))))
+                  base (list (quote +) (quote fp) size)
+                  ;; a function of the unit called directly (CR11-W56): its arguments put in its frame, no slice, no run
+                  call (if direct?
+                         (concat [(list (quote .X_ensure) (quote m) (list (quote +) (quote fp) (+ (long size) (count as))))]
+                                 (map (fn [a i] (list (quote cw/Put) (quote m) (list (quote +) (quote fp) (+ (long size) (long i))) a)) as (range))
+                                 [[:bind e (list (quote .Direct) (quote m) g (if (= "wasm-direct-base" em/*mutant*) (list (quote +) base 1) base) (symbol (str "n" j)))]])
+                         [[:bind e (list* (quote cw/Call) (quote m) (quote fp) size g (count res) as)]])
+                  ss (-> ss (into call)
                          (conj (list* 'when (list '!= e nil) (throw-to e)))
                          (into (map (fn [r i] [:bind r (list 'cw/Get 'm (list '+ 'fp (+ (long size) (long i))))]) rs (range))))]
               (give ss rs env)))))
@@ -356,12 +365,12 @@
 
 (defn- func-decls
   "core.func RAW as its body and its wai.NativeFn: [INDEX DECLS]."
-  [defs raw]
+  [defs ni raw]
   (let [at (:attrs (k/op-opts raw)) [_ ps rs] (:type (k/op-opts raw))
         np (count ps) nr (count rs) nl (+ np (count (:locals (:decl at))))
         size (max nl nr 1) i (:index at)
         b (symbol (str "b" i)) n (symbol (str "n" i))]
-    (binding [*fr* {:size size :nr nr} *prims* (atom {})]
+    (binding [*fr* {:size size :nr nr :ni ni} *prims* (atom {})]
       (mc/analysed defs
         (fn []
           ;; a return inside a block is not the block's value (managedc's next-k takes a core.return after a result for its block's yield)
@@ -376,7 +385,7 @@
 (defn- unit-decls "The package of the unit in file CORE, HASH its module's: its declarations." [defs core hash]
   (binding [mc/*t* target em/*u* (em/new-unit)]
     (let [fs (forms core) ni (nimports fs)
-          funcs (mapv #(func-decls defs %) (filter #(= 'core.func (k/op-name %)) fs))
+          funcs (mapv #(func-decls defs ni %) (filter #(= 'core.func (k/op-name %)) fs))
           u @em/*u*]
       (concat (:decls u)
               (when (empty? funcs) [(list (quote go/var) (quote _) (quote cw/Guard))])
@@ -388,8 +397,8 @@
 (def ^:private own-mutants
   "The target's own faults (MANAGEDC_MUTANT), each one the run must find: wasm-k32 an i32 constant one more; wasm-any-tag a catch
   that takes every exception (its tag not tested); wasm-ref-bare an exnref of the exception without its values (a throw_ref of it
-  drops the payload)."
-  #{"wasm-k32" "wasm-any-tag" "wasm-ref-bare"})
+  drops the payload); wasm-direct-base a direct call whose callee's frame is one slot above its arguments."
+  #{"wasm-k32" "wasm-any-tag" "wasm-ref-bare" "wasm-direct-base"})
 
 (def ^:private imports '[^:alias [cw "arbace/corewasm"] [wai "arbace/wai"]])
 

@@ -1,0 +1,32 @@
+;; Direct calls between a compiled unit's functions (bin/core-kernel managed-compile wasm; doc/core/SPEC.md §32.50, CR11-W56):
+;; what wai's machine gives a call holds without it. The call depth exhausts as the machine's does; a tail call a directly called
+;; function leaves runs in its frame (a 100,000-turn countdown, and one to a host function); a trap's text and an exception cross
+;; a direct call; the arguments and results stay in place (the mutant wasm-direct-base moves the callee's frame by one).
+(module
+  (import "spectest" "print_i32" (func $print (param i32)))
+  (tag $e (param i32))
+  (func $sub (param i32 i32) (result i32 i32) (i32.sub (local.get 0) (local.get 1)) (local.get 1))
+  (func (export "pair") (param i32 i32) (result i32)
+    (call $sub (local.get 0) (local.get 1))
+    (i32.mul))
+  (func $deep (param i32) (result i32) (i32.add (call $deep (i32.add (local.get 0) (i32.const 1))) (i32.const 1)))
+  (func (export "deep") (result i32) (call $deep (i32.const 0)))
+  (func $count (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 77))
+      (else (return_call $count (i32.sub (local.get 0) (i32.const 1))))))
+  (func (export "countdown") (param i32) (result i32) (i32.add (call $count (local.get 0)) (i32.const 1)))
+  (func $toHost (param i32) (return_call $print (local.get 0)))
+  (func (export "host") (param i32) (result i32) (call $toHost (local.get 0)) (i32.const 5))
+  (func $trap (param i32) (result i32) (if (local.get 0) (then (unreachable))) (i32.const 3))
+  (func (export "trap") (param i32) (result i32) (i32.add (call $trap (local.get 0)) (i32.const 1)))
+  (func $throw (param i32) (throw $e (local.get 0)))
+  (func (export "caught") (param i32) (result i32)
+    (block $h (result i32) (try_table (catch $e $h) (call $throw (local.get 0))) (i32.const -1))))
+(assert_return (invoke "pair" (i32.const 10) (i32.const 3)) (i32.const 21))
+(assert_exhaustion (invoke "deep") "call stack exhausted")
+(assert_return (invoke "pair" (i32.const 7) (i32.const 2)) (i32.const 10))
+(assert_return (invoke "countdown" (i32.const 100000)) (i32.const 78))
+(assert_return (invoke "host" (i32.const 9)) (i32.const 5))
+(assert_trap (invoke "trap" (i32.const 1)) "unreachable")
+(assert_return (invoke "trap" (i32.const 0)) (i32.const 4))
+(assert_return (invoke "caught" (i32.const 13)) (i32.const 13))
