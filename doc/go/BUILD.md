@@ -116,6 +116,28 @@ toolchain of the rest of repr/go (the round trip); it builds `linux` targets lik
 Alpine's own go1.27.1 (`/usr/lib/go`, `ARBACE_GOROOT=/usr/lib/go`) works too and passes the same
 tests, but its executables differ from TamaGo's (code and data, not only the build ID: the two
 trees differ in `cmd/` and std, TamaGo's additions and Alpine's patches); each is reproducible.
+`seed/goroot.sha256` pins the toolchain's sources (`VERSION` and `src/`). What runs is `bin/go` and
+`pkg/tool/` (the compiler, the assembler, the linker), built from those sources on this host, so git
+cannot pin them: their digest (and `pkg/include/`'s) is recorded in the main checkout's `.tmp/seeds/`,
+one file per pin and `GOROOT`, the first time the pin is checked on a host (`bin/lib/seed-go.bash`,
+`seed_go_tools_check`: `bin/seed`'s builds, `--make` and `--verify`, `bin/arbace-go --fixpoint`, a miss of
+`--gate-build`), and a change of them without a change of the pin is refused, naming the record to
+remove after a rebuild that was meant. This vouches for "unchanged on this host since then", not for
+"what the sources give": a compiler already changed when it was first seen is recorded as it is.
+(2026-12-23)
+
+**The caller's environment.** The build's environment is the one of step 2 and nothing else of Go's:
+the caller's other `GO*` and `CGO_*` variables (`GOFIPS140`, `GOCACHEPROG`, `GODEBUG`, `GOTMPDIR`, and
+whatever a later Go adds) are taken away, but for `GOCACHE`, `GOMODCACHE`, `GOPATH`, `GOMAXPROCS`,
+`GOMEMLIMIT` and `GOGC`, which change no byte (`seed_go_env_clear`; `bin/seed`, `bin/arbace-go`,
+`bin/build-go` and `bin/jrt` use it; the crops' own calls of `go`, some seventy lines of `bin/`, do
+not). (2026-12-23)
+
+**The executables' digests.** A stage 0 and a gate build keep `exes.sha256` beside their `pins` or
+`key`: that line, then each executable's SHA-256 and size. Each use compares the line and the size,
+which catches a cut executable; the whole is hashed once at the start of `--gate-build` and
+`--fixpoint` (the build's host, and the gate's build when it is given or kept) and of `bin/seed
+--make` when a host is named. (2026-12-23)
 
 **Host.** `bin/build-go` (and `bin/repr-go print`) runs on the native Go executable
 (`REPR_GO_EXE`, else the tools' host: `ARBACE_HOST_EXE`, else stage 0 built from the Go seed),
@@ -150,7 +172,8 @@ is J2G-SPEC §16 Q19's amendment of this file, accepted with the spec. The build
 reproducible: the overlay's files are inputs of gc's build IDs like any source. The patch's
 forms are `overlay/go/runtime/` (jrt phase 2a, JRT-NOTES.md; J2G-SPEC §9.3, amendment T15);
 `bin/jrt overlay` prints them and writes the overlay file for `$ARBACE_GOROOT`, and `bin/jrt
-overlay --check` compares them with the toolchain's runtime. Since goi's GR9a (GOI-SPEC.md, "As
+overlay --check` compares them with the toolchain's runtime. The printed files are kept by their inputs'
+key and by their own SHA-256 (`overlay.key`): one changed since is printed again, and that is said. Since goi's GR9a (GOI-SPEC.md, "As
 built: GR9a-c"; GC65 (a)) the overlay also adds one file to package `reflect`,
 `arbace_named.go` (`overlay/go/reflect/`): goi's interpreted named types made at run time as
 runtime types of their own. The seed carries it as `overlay/reflect/` beside
@@ -178,6 +201,12 @@ collected only if it must be printed (its printed files not in the cache), and m
 the index's. Reading the forms was most of repr/go's time on the Go executable: a build whose
 packages are all in the cache reads none. The printed files of a cached package are copied as
 they are. Indexes are trimmed with the entries (by mtime, set when read).
+
+An entry holds each printed file's SHA-256, and the SHA-256 of that list (`names`); a collect index
+begins with the SHA-256 of the rest. They are compared whenever an entry or an index is taken, and a
+damaged one is not: `build-go: the print cache's ... is damaged` on stderr, and the package is printed
+(or collected) again. Until 2026-12-23 a damaged file went into the module in silence, and G2 and G3 of
+the fixpoint, which share the cache, would have shared it. (`bin/build-go print-cache-test`.)
 
 Checked (2026-10-08) with the experiment's overlay of `.tmp/j2g-exp/gls/` (J2G-SPEC §13.3): a
 program of Go forms pulling `runtime.arbace_getLocal` with `//go:linkname` fails to link

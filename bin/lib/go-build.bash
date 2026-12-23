@@ -13,7 +13,8 @@
 #   go_build_done     removes the admission's state
 #   go_build_plan FILE
 #                     runs the go build command arbace.build.go --go-cmd wrote into FILE (its lines dir,
-#                     rm, env, arg) under the policy, in its directory; removes the temporary work
+#                     rm, env, arg) under the policy, in its directory, with none of the caller's own GO*
+#                     variables (bin/lib/seed-go.bash's seed_go_env_clear); removes the temporary work
 #                     directory it names; the status is go build's
 
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
@@ -36,7 +37,7 @@ go_build_done() {
 }
 
 go_build_plan() {
-  local plan=$1 line d= rm= envs=() args=() st=0
+  local plan=$1 line d= rm= envs=() args=() st=0 clear
   while IFS= read -r line; do
     case ${line%% *} in
       dir) d=${line#dir } ;;
@@ -50,7 +51,9 @@ go_build_plan() {
   go_build_policy || return 1
   # go build's flags after "build"
   args=("${args[0]}" "${args[1]}" ${go_policy_flags[@]+"${go_policy_flags[@]}"} "${args[@]:2}")
-  (cd "$d" && env "${envs[@]}" ${go_policy_env[@]+"${go_policy_env[@]}"} "${args[@]}") || st=$?
+  # (the caller's other GO* variables taken away first: a program build is the same whoever runs it)
+  clear=$(. "$root/bin/lib/seed-go.bash" && seed_go_env_clear) || return 1
+  (cd "$d" && env $clear "${envs[@]}" ${go_policy_env[@]+"${go_policy_env[@]}"} "${args[@]}") || st=$?
   go_build_done
   [ -z "$rm" ] || rm -rf "$rm"
   return $st

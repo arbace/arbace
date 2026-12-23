@@ -23,6 +23,7 @@ mkdir -p "$P/bin/lib" "$P/seed" "$P/arbace/lang" "$P/go" "$P/doc" "$T/goroot/src
 cp "$src/bin/seed" "$P/bin/"; for f in tmpdir renamed-env seed-go version root-guard; do cp "$src/bin/lib/$f.bash" "$P/bin/lib/"; done
 mkdir -p "$P/.git" # queue 638: the libraries load in a checkout (root-guard.bash); git init fills it below
 echo go1.27.1 > "$T/goroot/VERSION"; echo 'package runtime' > "$T/goroot/src/runtime/x.go"
+mkdir -p "$T/goroot/bin"; printf '#!/bin/sh\n' > "$T/goroot/bin/go"; chmod +x "$T/goroot/bin/go"
 export ARBACE_GOROOT=$T/goroot
 echo "$(root=$P bash -c ". '$P/bin/lib/seed-go.bash'; seed_go_goroot_hash '$T/goroot'")  go1.27.1" > "$P/seed/goroot.sha256"
 echo '(ns arbace.lang.x)' > "$P/arbace/lang/x.ae"; echo notes > "$P/doc/n.md"   # doc/ is outside the runtime key
@@ -38,7 +39,8 @@ echo 'module arbace' > "$g3/work-$h/mod/go.mod"; echo 'package main' > "$g3/work
 echo arbace.core > "$g3/j2g/prog/namespaces.txt"; printf '#!/bin/sh\n' > "$g3/$h/arbace"; chmod +x "$g3/$h/arbace"
 version=$(cd "$P" && bash -c ". bin/lib/version.bash; arbace_version '$P'")
 make() { (cd "$P" && ARBACE_SEED_CACHE=$T/cache ARBACE_SEED_GO_BUILD=$g3 bin/seed --make "$@") > "$T/make.log" 2>&1; }
-vouch() { printf '{:holds true :g3-sha256 "%s" :version %s}\n' "$(sha256sum < "$g3/$h/arbace" | cut -c1-64)" "${1:-$version}" > "$g3/fixpoint.edn"; }
+modhash() { root=$P bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_mod_hash "$@"' m "$g3/work-$h/mod" "$g3/j2g/prog/namespaces.txt"; }
+vouch() { printf '{:holds true :mod-sha256 "%s" :g3-sha256 "%s" :version %s}\n' "$(modhash)" "$(sha256sum < "$g3/$h/arbace" | cut -c1-64)" "${1:-$version}" > "$g3/fixpoint.edn"; }
 
 # finding 1: the describe at 12, ARBACE_VERSION honoured only for this commit, clean, this runtime
 c=$(git -C "$P" rev-parse HEAD)
@@ -68,6 +70,26 @@ make && bad "a fixpoint.edn of another version accepted" || ok "a fixpoint.edn o
 vouch; printf '#!/bin/sh\n# rebuilt\n' > "$g3/$h/arbace"
 make && bad "a fixpoint.edn of another executable accepted" || ok "a fixpoint.edn naming another executable refused"
 printf '#!/bin/sh\n' > "$g3/$h/arbace"; vouch
+
+# seed-audit-1223: the module changed after the fixpoint (the executable is still the vouched one), a namespace taken off its list,
+# and a fixpoint.edn that says nothing of the module: until then each was packed and pinned as G3's
+modrow() { # modrow NAME: --make refuses for the module and pins nothing; into another archive it packs, with the warning
+  make && bad "$1: packed into the committed seed" || { grep -q 'changed after the fixpoint' "$T/make.log" && [ ! -e "$P/seed/arbace-seed-go.tar.xz.sha256" ] && ok "$1: refused" || bad "$1: refused for another reason: $(tail -2 "$T/make.log")"; }
+  make "$P/.tmp/out/m.tar.xz" && grep -q 'warning:.*changed after the fixpoint' "$T/make.log" && ok "$1: into another archive, with a warning" || bad "$1, another archive: $(tail -2 "$T/make.log")"
+}
+echo '// edited' >> "$g3/work-$h/mod/cmd/arbace/main.go"; modrow "a module edited after the fixpoint"
+echo 'package main' > "$g3/work-$h/mod/cmd/arbace/main.go"; echo arbace.x > "$g3/j2g/prog/namespaces.txt"; modrow "a namespaces list edited after the fixpoint"
+echo arbace.core > "$g3/j2g/prog/namespaces.txt"; sed -i 's/ :mod-sha256 "[0-9a-f]*"//' "$g3/fixpoint.edn"; modrow "a fixpoint.edn without the module's digest"
+echo an-image > "$g3/work-$h/mod/cmd/arbace/image.bin"; vouch; : > "$g3/work-$h/mod/cmd/arbace/image.bin"
+make && ok "the image alone, which is not packed, is not the module's digest" || bad "the image: $(tail -2 "$T/make.log")"
+rm -rf "$T/cache"; git -C "$P" clean -qfd seed
+
+# seed-audit-1223: the host that prints the overlay, whole by its digest
+mkdir -p "$T/s0/$h"; echo host > "$T/s0/$h/arbace"; chmod +x "$T/s0/$h/arbace"
+root=$P bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_write "$@"' m "$T/s0" "x" "$h/arbace"
+(export ARBACE_HOST_EXE=$T/s0/$h/arbace; make "$P/.tmp/out/m.tar.xz") && ok "--make on a host whole by its digest" || bad "a sound host: $(tail -2 "$T/make.log")"
+echo hosT > "$T/s0/$h/arbace"
+(export ARBACE_HOST_EXE=$T/s0/$h/arbace; make "$P/.tmp/out/m.tar.xz") && bad "--make on a damaged host" || { grep -q 'is not the executable that was made there' "$T/make.log" && ok "--make on a damaged host: refused" || bad "for another reason: $(tail -2 "$T/make.log")"; }
 
 # finding 7: a tree not clean
 echo x > "$P/go/extra.ae"
@@ -122,22 +144,24 @@ rm -rf "$P/.git"
 make "$P/.tmp/out/d.tar.xz" && bad "--make outside git" || ok "--make outside git refused"
 
 # finding 2: the fixpoint writes g3's printed-by and fixpoint.edn only when G2 = G3
-F=$T/fp; mkdir -p "$F/bin/lib"; cp "$src/bin/lib/version.bash" "$F/bin/lib/"
-printf 'arbace_host_exe() { echo %s/host-exe; }\n' "$T" > "$F/bin/lib/host.bash"; printf 'host\n' > "$T/host-exe"
-printf 'target/\n' > "$F/.gitignore"
+F=$T/fp; mkdir -p "$F/bin/lib" "$F/.git" "$T/fph/amd64"; for f in version seed-go root-guard; do cp "$src/bin/lib/$f.bash" "$F/bin/lib/"; done
+printf 'arbace_host_exe() { echo %s/fph/amd64/arbace; }\n' "$T" > "$F/bin/lib/host.bash"; printf 'host\n' > "$T/fph/amd64/arbace"
+root=$F bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_write "$@"' m "$T/fph" x amd64/arbace
+printf 'target/\n' > "$F/.gitignore"; mkdir -p "$F/seed"; cp "$P/seed/goroot.sha256" "$F/seed/"; export ARBACE_SEED_CACHE=$T/fpseeds
 git -C "$F" init -q && git -C "$F" add -A && git -C "$F" -c user.name=t -c user.email=t@t commit -qm fp || bad "git of the fixpoint's checkout"
-sed -n '/^fixpoint() {/,/^}/p' "$src/bin/arbace-go" > "$T/fixpoint.bash"
+for f in exes_kept gate_kept fixpoint; do sed -n "/^$f() {/,/^}/p" "$src/bin/arbace-go"; done > "$T/fixpoint.bash"
+sed -n '/^exes_whole() {/p' "$src/bin/arbace-go" >> "$T/fixpoint.bash"
 grep -q '^fixpoint() {' "$T/fixpoint.bash" || bad "no fixpoint() in $src/bin/arbace-go"
 fp_run() { # SAME: G3 the same as G2 (1) or not (0), LATE (3): the checkout moves to another commit; (1): a file appears in the checkout while the builds run, (2): the untracked bin/lib/extra.bash goes; prints g3's files after the run
   (root=$F discard=$T/discard same=$1 late=${2:-0}
    host_arch() { echo amd64; }; gate_key() { echo k; }; since() { echo 0s; }
    arbace_version() { echo '{:describe "x" :commit "c" :dirty false :runtime "r"}'; }
-   build() { mkdir -p "$dir/amd64" "$dir/j2g"; echo r > "$dir/j2g/report.edn"
+   build() { mkdir -p "$dir/amd64" "$dir/j2g/prog" "$dir/work-amd64/mod"; echo m > "$dir/work-amd64/mod/go.mod"; echo n > "$dir/j2g/prog/namespaces.txt"; echo r > "$dir/j2g/report.edn"
              case $dir in */g3) [ "$same" = 1 ] && echo g > "$dir/amd64/arbace" || echo g3 > "$dir/amd64/arbace" ;; *) echo g > "$dir/amd64/arbace" ;; esac
              [ "$late" = 1 ] && echo x > "$F/late.txt"; [ "$late" = 2 ] && rm -f "$F/bin/lib/extra.bash"
              case $late$dir in 3*/g2) git -C "$F" -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved ;; esac
              echo "bin/arbace-go --build: j2g and repr/go on the host executable" > "$dir/printed-by"; }
-   . "$T/fixpoint.bash"; fixpoint > "$T/fp.log" 2>&1
+   . "$T/fixpoint.bash"; fixpoint ${G1:-} > "$T/fp.log" 2>&1
    ls "$F/target/arbace-go/fixpoint/g3"; grep -c 'Go-hosted fixpoint' "$F/target/arbace-go/fixpoint/g3/printed-by")
 }
 out=$(fp_run 0 2>&1)
@@ -146,7 +170,7 @@ case $out in *fixpoint.edn*) bad "a fixpoint that did not hold wrote fixpoint.ed
 out=$(fp_run 1 2>&1)
 case $out in *fixpoint.edn*) ok "a fixpoint that held wrote fixpoint.edn" ;; *) bad "a fixpoint that held: $out $(tail -3 "$T/fp.log")" ;; esac
 [ "$(printf '%s\n' "$out" | tail -1)" = 1 ] && ok "a fixpoint that held: g3's printed-by the fixpoint's" || bad "printed-by: $out"
-grep -q ':holds true :g3-sha256 "[0-9a-f]\{64\}" :version {:describe "x"' "$F/target/arbace-go/fixpoint/g3/fixpoint.edn" && ok "fixpoint.edn names G3's hash and the version" || bad "fixpoint.edn: $(cat "$F/target/arbace-go/fixpoint/g3/fixpoint.edn")"
+grep -q ':holds true :mod-sha256 "[0-9a-f]\{64\}" :g3-sha256 "[0-9a-f]\{64\}" :version {:describe "x"' "$F/target/arbace-go/fixpoint/g3/fixpoint.edn" && ok "fixpoint.edn names G3's hash and the version" || bad "fixpoint.edn: $(cat "$F/target/arbace-go/fixpoint/g3/fixpoint.edn")"
 # queue 132: a fixpoint that held on a checkout not clean (an untracked file, which describe --dirty does not see) vouches for nothing
 echo x > "$F/bin/lib/extra.bash"
 out=$(fp_run 1 2>&1)
@@ -164,6 +188,21 @@ out=$(fp_run 1 3 2>&1)
 case $out in *fixpoint.edn*) bad "a fixpoint whose checkout moved to another commit during the builds wrote fixpoint.edn" ;; *) ok "a fixpoint whose checkout moved to another commit during the builds: no fixpoint.edn" ;; esac
 grep -q 'HEAD moved during the builds' "$T/fp.log" && ok "the fixpoint says HEAD moved" || bad "no word of the moved HEAD: $(tail -1 "$T/fp.log")"
 out=$(fp_run 1 2>&1); case $out in *fixpoint.edn*) ok "the same fixpoint with HEAD still: vouched" ;; *) bad "the still checkout: $(tail -1 "$T/fp.log")" ;; esac
+
+# seed-audit-1223: the module's digest is the one --make takes of what it packs
+[ "$(sed -n 's/.*:mod-sha256 "\([0-9a-f]*\)".*/\1/p' "$F/target/arbace-go/fixpoint/g3/fixpoint.edn")" = "$(root=$F bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_mod_hash "$@"' m "$F/target/arbace-go/fixpoint/g3/work-amd64/mod" "$F/target/arbace-go/fixpoint/g3/j2g/prog/namespaces.txt")" ] \
+  && ok "fixpoint.edn's :mod-sha256 is G3's module's" || bad ":mod-sha256: $(cat "$F/target/arbace-go/fixpoint/g3/fixpoint.edn")"
+# seed-audit-1223: the host and the gate's build given as G1 are hashed whole first (a byte changed at the same size)
+gb=$T/gb; mkdir -p "$gb/amd64/j2g/prog"; echo g > "$gb/amd64/arbace"; echo t > "$gb/amd64/arbace-tests"; chmod +x "$gb"/amd64/arbace*; echo r > "$gb/amd64/j2g/report.edn"; echo n > "$gb/amd64/j2g/prog/namespaces.txt"; echo k > "$gb/key"
+root=$F bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_write "$@"' m "$gb" k amd64/arbace amd64/arbace-tests
+G1=$gb fp_run 1 > "$T/fp.out" 2>&1; grep -q '^== G1: the gate' "$T/fp.log" && ok "--g1: a sound gate build taken" || bad "--g1: $(head -3 "$T/fp.log")"
+echo x > "$gb/amd64/arbace"
+G1=$gb fp_run 1 > "$T/fp.out" 2>&1; grep -q 'is not the executable that was made there' "$T/fp.log" && grep -q 'G1 built here' "$T/fp.log" && ok "--g1: a damaged gate build not taken: G1 built here" || bad "--g1 damaged: $(head -3 "$T/fp.log")"
+echo '# another' >> "$T/goroot/bin/go"
+fp_run 1 > "$T/fp.out" 2>&1; grep -q 'not the pinned toolchain: nothing built' "$T/fp.log" && ok "a fixpoint on another bin/go under the same pin: refused" || bad "another bin/go: $(tail -2 "$T/fp.log")"
+printf '#!/bin/sh\n' > "$T/goroot/bin/go"
+printf 'hosT\n' > "$T/fph/amd64/arbace"
+fp_run 1 > "$T/fp.out" 2>&1; grep -q 'its host is damaged: nothing built' "$T/fp.log" && ok "a fixpoint on a damaged host: refused" || bad "a damaged host: $(tail -2 "$T/fp.log")"
 
 # seed-audit-1223: --verify's comparison (its lines run as they stand, the archives fabricated): two archives that do not unpack
 # (a full disk) are no equal trees; its control, two that do

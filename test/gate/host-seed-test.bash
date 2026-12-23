@@ -54,6 +54,9 @@ else bad "stage0 to build: lock [$(cat "$s/build.lock")], $(cat "$s/build.log" "
 mkdir -p "$s/target/seed/$a"; printf '#!/bin/bash\n' > "$s/target/seed/$a/arbace"; chmod +x "$s/target/seed/$a/arbace"
 cut -d' ' -f1 "$s/seed/arbace-seed-go.tar.xz.sha256" > "$s/target/seed/seed.sha256"
 "$s/bin/seed" --kept "$s/target/seed" | sed -n 's/.*built from other pins (none; here: \(.*\))$/\1/p' > "$s/target/seed/pins"
+# (and its executable's digest beside them, seed-audit-1223)
+digests() { root=$1 bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_write "$root/target/seed" "$(cat "$root/target/seed/pins")" "$1"' d "$a/arbace"; }
+digests "$s"
 "$s/bin/seed" --kept "$s/target/seed" > "$s/kept.txt" 2>&1 || bad "the fabricated stage 0 is not kept: $(cat "$s/kept.txt")"
 s0run kept
 if [ ! -s "$s/kept.lock" ] && grep -q 'held= mem=$' "$s/logs-kept/stage0.log" && ! grep -q 'stage0 builds' "$s/kept.log"; then
@@ -76,6 +79,8 @@ m_tab=$(awk '/\{:name stage0 / {f = 1} f && /\{:name / && !/\{:name stage0 / {ex
 # 10. the host reads bin/seed's variable, ARBACE_SEED_GO (relative to the checkout like bin/seed's)
 mkdir -p "$r/target/seed/$a"; printf '#!/bin/bash\n' > "$r/target/seed/$a/arbace"; chmod +x "$r/target/seed/$a/arbace"
 echo abc > "$r/target/seed/seed.sha256"; : > "$r/alt.tar.xz"; echo "abc  alt.tar.xz" > "$r/alt.tar.xz.sha256"
+# (of this checkout's Go pin, its executable's digest beside it: seed-audit-1223; the other cases are seed-build-test's)
+mkdir -p "$r/seed"; cp "$here/seed/goroot.sha256" "$r/seed/"; echo "abc $(sha256sum < "$r/seed/goroot.sha256" | cut -c1-64) scripts /goroot $a" > "$r/target/seed/pins"; digests "$r"
 # without the caller's ARBACE_HOST_EXE (the gate's steps have one): the case is the seed's choice
 got=$(env -u ARBACE_HOST_EXE root=$r ARBACE_SEED_GO=alt.tar.xz bash -c ". '$r/bin/lib/host.bash'; arbace_host_exe" 2>&1)
 [ "$got" = "$r/target/seed/$a/arbace" ] && ok "host.bash: ARBACE_SEED_GO names the seed" || bad "host.bash gave: $got"

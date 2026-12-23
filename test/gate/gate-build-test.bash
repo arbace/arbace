@@ -25,13 +25,19 @@ for f in j2g repr-go build-go jrt seed goi; do : > "$r/bin/$f"; done
 echo go1.27.1 > "$T/goroot/VERSION"; echo 'package runtime' > "$T/goroot/src/runtime/x.go"
 # (the toolchain a miss requires, seed-audit-1223: the fabricated one pinned)
 echo "$(root=$r bash -c ". '$r/bin/lib/seed-go.bash'; seed_go_goroot_hash '$T/goroot'")  go1.27.1" > "$r/seed/goroot.sha256"
-export ARBACE_GOROOT=$T/goroot ARBACE_GATE_EXES=$T/exes
-unset ARBACE_GATE_CACHE ARBACE_HOST_EXE
+printf '#!/bin/sh\n' > "$T/goroot/bin/go"; chmod +x "$T/goroot/bin/go"
+# (the store the toolchain's own executables are recorded in, never the main checkout's)
+export ARBACE_GOROOT=$T/goroot ARBACE_GATE_EXES=$T/exes ARBACE_SEED_CACHE=$T/seeds
+unset ARBACE_GATE_CACHE
+# (the host a miss builds on, its digest beside it)
+exes_write() { root=$r bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_write "$@"' m "$@"; }
+mkdir -p "$T/host/amd64"; echo host > "$T/host/amd64/arbace"; chmod +x "$T/host/amd64/arbace"; exes_write "$T/host" x amd64/arbace
+export ARBACE_HOST_EXE=$T/host/amd64/arbace
 mkdir -p "$ARBACE_GATE_EXES"
 KEY=$("$r/bin/arbace-go" --gate-key 2>"$T/key.err")
 [ ${#KEY} = 64 ] && ok "--gate-key prints a 64-character key" || { bad "no key: $KEY $(cat "$T/key.err")"; exit 1; }
 K20=${KEY:0:20}
-mkdir_exe() { mkdir -p "$1/amd64"; printf '#!/bin/bash\n' > "$1/amd64/arbace"; cp "$1/amd64/arbace" "$1/amd64/arbace-tests"; chmod +x "$1/amd64/arbace" "$1/amd64/arbace-tests"; echo "$2" > "$1/key"; }
+mkdir_exe() { mkdir -p "$1/amd64"; printf '#!/bin/bash\n' > "$1/amd64/arbace"; cp "$1/amd64/arbace" "$1/amd64/arbace-tests"; chmod +x "$1/amd64/arbace" "$1/amd64/arbace-tests"; echo "$2" > "$1/key"; exes_write "$1" "$2" amd64/arbace amd64/arbace-tests; }
 run() { (cd "$r" && "$r/bin/arbace-go" --gate-build "$@" > "$T/out" 2>&1; echo $? > "$T/status"); }
 status() { cat "$T/status"; }
 
@@ -44,6 +50,19 @@ for env in "" "ARBACE_GATE_CACHE=$ARBACE_GATE_EXES/$K20"; do
     else bad "a hit (${env:-default} ${opt:-}): status $(status): $(head -3 "$T/out")"; fi
   done
 done
+
+# seed-audit-1223: the executables' digests, written when they are made: one cut, one changed at its size, one with no digest or
+# another key's is no hit (--check-cached alone here; the miss that follows builds again, below)
+dg() { # dg NAME WHY: the build at the key is no hit, for WHY
+  run --check-cached
+  if [ "$(status)" != 0 ] && grep -q "not taken: .*$2" "$T/out"; then ok "$1: no hit"; else bad "$1: status $(status): $(head -2 "$T/out")"; fi
+  mkdir_exe "$ARBACE_GATE_EXES/$K20" "$KEY"
+}
+echo '# more' >> "$ARBACE_GATE_EXES/$K20/amd64/arbace"; dg "a kept executable of another size" "bytes, "
+printf '#!/bin/basH\n' > "$ARBACE_GATE_EXES/$K20/amd64/arbace-tests"; dg "a kept executable changed at its size" "is not the executable that was made there"
+rm "$ARBACE_GATE_EXES/$K20/exes.sha256"; dg "a kept build without digests" "no exes.sha256"
+sed -i '1s/.*/of another/' "$ARBACE_GATE_EXES/$K20/exes.sha256"; dg "a kept build with another key's digests" "belongs to another build"
+run --check-cached; [ "$(status)" = 0 ] && ok "the sound build is a hit" || bad "the sound build: $(head -2 "$T/out")"
 
 # a miss never removes another directory
 OTHER=ffffffffffffffffffff
@@ -155,6 +174,17 @@ for v in ARBACE_AOT=0 ARBACE_GO_SYMBOLS=1 J2G_GO_EXE=/bin/true REPR_GO_EXE=/bin/
   ( export "$v"; run ); notkept "$v" "${v%%=*} set"
 done
 run; [ "$(status)" = 0 ] && [ "$(cat "$ARBACE_GATE_EXES/$K20/key")" = "$KEY" ] && ok "the same build with none of them: kept" || bad "the plain build: $(tail -2 "$T/out")"
+
+{ [ "$(sed -n 1p "$ARBACE_GATE_EXES/$K20/exes.sha256")" = "of $KEY" ] && [ "$(sed -n 2p "$ARBACE_GATE_EXES/$K20/exes.sha256")" = "$(sha256sum < "$ARBACE_GATE_EXES/$K20/amd64/arbace" | cut -c1-64) 4 amd64/arbace" ]; } \
+  && ok "a build is kept with its executables' digests" || bad "exes.sha256: $(cat "$ARBACE_GATE_EXES/$K20/exes.sha256" 2>&1)"
+run; grep -q 'the cached executables' "$T/out" && ok "... and is a hit" || bad "no hit: $(head -2 "$T/out")"
+echo cuT > "$ARBACE_GATE_EXES/$K20/amd64/arbace"; run
+[ "$(status)" = 0 ] && grep -q 'not taken' "$T/out" && [ "$(cat "$ARBACE_GATE_EXES/$K20/amd64/arbace")" = new ] && ok "a damaged build at the key: built again, said" || bad "a damaged build: status $(status): $(head -3 "$T/out")"
+rm -rf "${ARBACE_GATE_EXES:?}/$K20"; sed -i 's/^[0-9a-f]\{8\}/00000000/' "$T/host/exes.sha256"
+run; notkept "a damaged host" "its host is damaged"
+exes_write "$T/host" x amd64/arbace
+echo '# another' >> "$T/goroot/bin/go"; run; notkept "another bin/go under the same pin" "own executables changed on this host"
+printf '#!/bin/sh\n' > "$T/goroot/bin/go"
 
 # a trailing slash, or a . or .. as the last name, in ARBACE_GATE_CACHE (review 051, B)
 mkdir_exe "$ARBACE_GATE_EXES/$K20" stale; echo v > "$ARBACE_GATE_EXES/$K20/version.edn"
