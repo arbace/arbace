@@ -32065,7 +32065,7 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
 - **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
-- **The lengths** `:lines` holds of riscv64's programs moved by 299 lines, the calls' in mach$ecall.
+- **The lengths** `:lines` holds of riscv64's programs moved by 506 lines, the calls' in mach$ecall and what holds each off the code.
 
 | decision | built, not ruled | instead | why |
 |---|---|---|---|
