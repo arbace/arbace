@@ -373,10 +373,10 @@
                    (= 'tmp (first e)) (get lets (second e) #{})
                    (= 'ld (first e)) (let [a (go (nth e 2))] (cond (and (not link) (a [:own 0])) #{:ra} (some vector? a) #{:near} :else #{:far}))
                    (and (#{'add 'sub} (first e)) (= 4 (count e)))
-                   (let [[w _ a b] e oa (go a) ob (go b) n (cond (integer? b) (if (= w 'add) b (- (long b))) (and (integer? a) (= w 'add)) a)
+                   (let [[w _ a b] e oa (go a) ob (go b) n (cond (integer? b) (if (= w 'add) b (unchecked-negate (long b))) (and (integer? a) (= w 'add)) a)
                          own (filter vector? (into oa ob))]
                      (cond (empty? own) (into oa ob)
-                           (and n (every? second own)) (set (map (fn [[_ k]] [:own (+ (long k) (long n))]) own))
+                           (and n (every? second own)) (set (map (fn [[_ k]] [:own (unchecked-add (long k) (long n))]) own))
                            :else #{[:own nil]}))
                    :else (let [o (reduce into #{} (map go (rest e)))] (if (some vector? o) #{[:own nil]} o))))]
     (go e)))
@@ -388,14 +388,15 @@
   over one function sees, its cells as they were after a call but for the stack pointer, which is as before it: a function taken for either that is none
   costs text, one not seen keeps its trap."
   [insn {:keys [bodies] :as fs} {:keys [sp link]}]
-  (let [few (fn [o] (if (< 4 (count (filter vector? o))) (conj (set (remove vector? o)) [:own nil]) o))
+  (let [;; once some number, never a number again: the walk ends
+        few (fn [o] (if (or (contains? o [:own nil]) (< 4 (count (filter vector? o)))) (conj (set (remove vector? o)) [:own nil]) o))
         step (fn [link at x] ; [CELLS SAVES?]
                (let [saves (volatile! false)
                      run (fn run [[at lets] s]
                            (case (first s)
                              let (let [[_ [_ n] e] s] [at (assoc lets n (origins at lets link e))])
                              set [(assoc at (second s) (origins at lets link (nth s 2))) lets]
-                             put [(update at (second s) into (origins at lets link (nth s 4))) lets]
+                             put [(update at (second s) (fnil into #{}) (origins at lets link (nth s 4))) lets]
                              undef [(reduce #(assoc %1 %2 #{}) at (rest s)) lets]
                              st (let [[_ _ a v] s] (when (and (contains? (origins at lets link v) :ra) (not-any? vector? (origins at lets link a))) (vreset! saves true)) [at lets])
                              (when while) (let [[at' lets'] (reduce run [at lets] (nnext s))] [(merge-with into at at') (merge-with into lets lets')])

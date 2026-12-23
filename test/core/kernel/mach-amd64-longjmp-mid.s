@@ -24,6 +24,8 @@ _start:	movl	$2, %ebx
 	.type	mid,@function
 mid:	pushq	%rbx
 	movl	$5, %ebx
+	movabsq	$0x8000000000000000, %rdx	# the walk that looks for the shape takes it from a number: its negative is itself
+	cmpq	%rdx, %rbx
 	movl	$7, %ecx
 	leaq	buf(%rip), %rdi
 	movl	$1, %esi
