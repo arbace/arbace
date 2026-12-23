@@ -1,0 +1,66 @@
+#!/bin/bash
+# bound-diff's judge (doc/core/SPEC.md §53), as wasm-diff's RULES judge: a route's rows against the reference's, row by row.
+# A reference row `HEAD ~ TEXT` is the SPEC's trap or refusal: the route's row must read `HEAD: ...` and say TEXT; any other row
+# is equal or a fault. A missing row, an extra row, a status not 0 (a crash) and a row of a throw (`K raised`, or a trap the
+# reference has not) are faults, and so is a reference missing or empty (nothing compared). Prints one line: how many of the
+# reference's rows were compared and judged, or the first fault.
+# Usage: bound-diff-judge [--unordered] EXPECT OUT STATUS [ERR]
+#   --unordered: the rows a set (the check's problems, whose order is the check's): each reference row matched by one of the route's
+# BOUND_DIFF_JUDGE_MUTANT (the kept check's controls of the judge itself): ref-rows (the route's rows read from the reference),
+# drop-row (a missing row not seen), refusal-text (a trap's or a refusal's text not compared), order-blind (a run's rows judged as
+# a set, their order not compared).
+set -euo pipefail
+unordered=0
+[ "${1:-}" != --unordered ] || { unordered=1; shift; }
+[ $# -ge 3 ] || { echo "usage: bound-diff-judge [--unordered] EXPECT OUT STATUS [ERR]" >&2; exit 2; }
+exp=$1 got=$2 st=$3 err=${4:-/dev/null}
+mut=${BOUND_DIFF_JUDGE_MUTANT:-}
+# the reference side's own failures (harness rule 5): a reference missing or unread, or one with no row, is a fault by name, never
+# "equal"; every verdict says how many of the reference's rows it compared
+[ -f "$exp" ] && [ -r "$exp" ] || { echo "the reference $exp is missing: nothing compared, a fault"; exit 1; }
+[ -s "$exp" ] || { echo "the reference $exp has no row: nothing compared, a fault"; exit 1; }
+[ -f "$got" ] || [ -p "$got" ] || { echo "the route's rows $got are missing: a fault"; exit 1; }
+# a pipe's rows (a process substitution) copied first: they are read more than once
+tmps=(); trap 'rm -f "${tmps[@]}"' EXIT
+if [ ! -f "$got" ]; then t=$(mktemp "${TMPDIR:-/tmp}/bdiff-rows.XXXXXX"); tmps+=("$t"); cat "$got" > "$t"; got=$t; fi
+# a NUL in a row is a fault by name: awk (busybox's) reads it as a row's end, so two rows joined by a NUL in place of the newline
+# would be judged two equal rows (main's question, 2026-12-23: no expectation through a tool that chokes on NUL)
+for f in "$exp" "$got"; do
+  tr -d '\000' < "$f" | cmp -s - "$f" || { echo "a NUL in $f's rows: a fault (no row holds one)"; exit 1; }
+done
+if [ "$st" != 0 ]; then
+  echo "status $st, a crash: $(grep -v '^$' "$err" 2>/dev/null | tail -1 | cut -c1-200)"; exit 1
+fi
+[ "$mut" != order-blind ] || unordered=1
+if [ "$mut" = ref-rows ]; then got=$(mktemp "${TMPDIR:-/tmp}/bdiff-ref-rows.XXXXXX"); tmps+=("$got"); sed 's/ ~ .*/: /' "$exp" > "$got"; fi
+awk -v mut="$mut" -v unordered=$unordered '
+  function match1(e, a,   k, head, want) {
+    k = index(e, " ~ ")
+    if (k == 0) return a == e
+    head = substr(e, 1, k - 1) ": "; want = substr(e, k + 3)
+    return substr(a, 1, length(head)) == head && (mut == "refusal-text" || index(a, want) > 0)
+  }
+  NR == FNR { e[++ne] = $0; next }
+  { a[++na] = $0 }
+  END {
+    if (ne == 0) { print "the reference has no row: nothing compared, a fault"; exit 1 }
+    traps = 0
+    for (i = 1; i <= ne; i++) if (index(e[i], " ~ ")) traps++
+    if (unordered) {
+      for (i = 1; i <= ne; i++) {
+        found = 0
+        for (j = 1; j <= na; j++) if (!used[j] && match1(e[i], a[j])) { used[j] = 1; found = 1; break }
+        if (!found && mut != "drop-row") { printf "the reference row %s: none of the route'"'"'s\n", e[i]; exit 1 }
+      }
+      for (j = 1; j <= na; j++) if (!used[j] && mut != "drop-row") { printf "the route'"'"'s row %s: none of the reference'"'"'s\n", a[j]; exit 1 }
+      printf "%d of the reference'"'"'s rows compared, each matched (%d by its text: a trap, a caught error or a refusal)\n", ne, traps; exit 0
+    }
+    n = ne > na ? ne : na
+    if (mut == "drop-row") n = ne < na ? ne : na
+    for (i = 1; i <= n; i++) {
+      if (i > na) { printf "row %d missing: %s\n", i, e[i]; exit 1 }
+      if (i > ne) { printf "row %d extra: %s\n", i, a[i]; exit 1 }
+      if (!match1(e[i], a[i])) { printf "row %d: the reference %s, the route %s\n", i, e[i], a[i]; exit 1 }
+    }
+    printf "%d of the reference'"'"'s rows compared, all equal (%d by their text: a trap, a caught error or a refusal)\n", ne, traps
+  }' "$exp" "$got"
