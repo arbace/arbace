@@ -2016,3 +2016,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The gate:** repr/go's reader tests run in the essential step repr-go-carry, 22 s, with a control that must fail.
 - **Left, recorded before:** reflect's own view of interface literals and of unnamed structs' embedded fields (GC71, GC127).
 - **Owed at the final proofs:** go-build, then `bin/goi test`, goi-check, repr-go's round trip, j2g-edge verify, seeds 4001 to 4300 without avoided shapes.
+
+## 2026-12-23 12:55 UTC: Lowered machine code: undefined bits are asked for, not guessed (crs23-undef-bits-1223)
+
+- **What it does:** a register or a flag that has no defined value where it is read is refused by name, or traps at the place where what follows needs it, instead of giving 0. The walk follows bits (a mask a cell), calls and returns to a fixpoint, and asks a system call what any function that may be a signal's handler reads.
+- **Limit, named in SPEC:** a handler that reads such a register's word out of its signal frame gets 0. A slice of its own after MXCSR's.
+- **Merged with mach-speed-1223:** one place, `statement`: both kept.
+- **Judged at the merge, on this processor and the emulator:** asm-flat-amd64 137 judged, 0 failed (17 min on a loaded host); riscv64's asm-flat-sample 112 judged, 0 failed; of arm64 the undefined, noreturn and switch rows on the branch, 27 judged, 0 failed. Arm64 whole goes with the end of the series (clone, MXCSR, FPSR, the spin's budget).
