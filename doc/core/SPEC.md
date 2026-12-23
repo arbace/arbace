@@ -4668,7 +4668,15 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   where rustc refuses: two macro_rules! of one name both from macros' output (E0659, the review's t09); a macro of
   std's name, `vec`, by the glob of a module that a macro made (E0659, r07); a #[macro_export] macro of a macro's output named by its
   absolute path (rustc's lint macro_expanded_macro_exports_accessed_by_absolute_paths, denied by default, u03). The judge: macros.rs (127 programs, the
-  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
+  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls);
+  rust-diff-1223's b90 to b111, what random programs against rustc and its review found (doc/rust/FRONTEND-SURVEY.md, "As built: random Rust programs
+  over the roads"): written generic arguments with a constant among them, associated constants, items of one name in two blocks, elements
+  moved out of an array, a macro's calls, constants in patterns and lengths, constructors through an alias, constants of no scalar,
+  closures as function pointers, a program's const fn in a constant, a variant before a trait's
+  item of its name, defaulted parameters not written, line!() in a macro, a length by a trait's constant, a trait shadowed in a block,
+  items a macro writes at the crate's level, structs named as type parameters, closures and expressions of a macro used twice,
+  closures by name to an FnOnce bound, lengths by the place, a macro's name for a type by each call's imports; an x or a y in the name plants a fault whose wrong
+  output must show.
 - **A method by the traits in scope** (rust-traits-1223; rustc_hir_typeck's method/probe.rs, rustc_resolve's traits_in_scope): typeck
   took every trait of the crate as in scope, so of two that give a type one method name it could call another one than rustc, with no
   word. resolve now notes, at each method call and each type-relative path, the traits its place sees (`note-traits!`): the module's
@@ -4693,11 +4701,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
   That file's names are std's impls by number, so it holds the digest of the std-iface.edn it was made with, and a program is refused by
   name under another (`check-pin!`; dup-check's control).
-  **Limits.** Silent, another function called: a macro called twice in one function, a type's name in it meaning another type at each
-  call by a block's import, takes the last call's for both, the name written in the macro or passed to it. With
-  `macro_rules! mm { ($t:ident) => { $t::v() } }`, `use a::S;` and `a::S::v` 1, `a::b::S::v` 2, `mm!(S) * 10 + { use a::b::S; mm!(S) }` is
-  12 and 22 here. A trait's import differing so is told apart.
-  A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
+  **Limits.** A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
   `X: Put<u8>`, E0308), which is the types check's to refuse (t39), so taken where that is off, as every E0308; two bounds of one trait
   apart by lifetimes only (E0283); `d.sz()` on a `&dyn D` where `sz` has `where Self: Sized`; a call whose arguments' count or
   clauses are wrong once its function is found (`St::mf()`, E0061; `x.sort()` of a `Vec<St>`, `St` not Ord, E0277).
@@ -32396,12 +32400,25 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
     the same time from another program; its vector (§44.12) is the one here.
   - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`); and, for the program below, `mremap`, `fcntl` and
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's; `MREMAP_FIXED` and `MREMAP_DONTUNMAP`, which Linux does and crt refuses with EINVAL, trap by name,
-    `mach-riscv64-remapfixed` and `mach-amd64-remapfixed`, control `:remap-fixed`; arm64 hands on no `mremap`). `readv`'s buffers are each held off what
-    the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls.
+    `mach-riscv64-remapfixed`, `mach-amd64-remapfixed` and `mach-arm64-remapfixed`, control `:remap-fixed`). `readv`'s buffers are each held off what
+    the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls, and arm64 since mach-real-clang-1223 (`mach-arm64-files`: clang's -Os `example` opened its file). arm64's open flags are not x86-64's, which crt takes: O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE (musl's open adds it to every call) sit on other bits, so the machine's `:flags` pairs move `openat`'s flags and `fcntl`'s `F_SETFL` to crt's bits and `F_GETFL`'s result back; the row holds O_DIRECTORY on a file to ENOTDIR, `F_GETFL` to O_LARGEFILE, and `F_SETFL` of arm64's O_DIRECT to what `F_GETFL` gives back, and runs `clock_gettime` of CLOCK_REALTIME, its seconds above 10^9 and below 2^32, and a growing `mremap`; controls `:flags-as-is` (neither way), `:getfl-unmoved` and `:setfl-unmoved` (one way each), `:clock-unwritten` (`clock_gettime` answered with no write: its words are all ones, set before the call).
 - **What stopped the next programs**: `longjmp`, which Lua's errors and coroutines need (§44.14).
 - **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
+- **clang's other levels and instruction sets** (mach-real-clang-1223): the same C by clang 23.1.5 at -Os, and `floats.c` at -O2 too, for x86_64 and aarch64 with musl 1.2.6's
+  headers, assembled and linked by Arbace's own tools. arm64 (this VM's processor): `example` at -Os gave both cases equal (363,283 lines lowered); `floats` at -Os is refused, by name,
+  at its MSR of FPCR in `__fesetround` (crs23-fpcr-1223). amd64, built here and judged by `bin/lib/core/mach-real` on main's processor (both sides run there, lowered between main
+  901c0d2442 and 044354297c with a 2 GiB heap):
+
+  | program | result | bytes compared | lowered in | size | lines | functions |
+  |---|---|---|---|---|---|---|
+  | floats-Os | equal | 3,297 | 539 s | 56.7 MB | 710,193 | 158 |
+  | floats-O2 | equal | 3,297 | 412 s | 59.6 MB | 744,898 | 158 |
+  | example-Os | both cases equal | 487 and 489 | 331 s | 29.1 MB | 341,954 | 181 |
+
+  `minigzip` at -Os was not lowered: nothing asked for it. The pack's `run-cpu.sh` (the for-main-zlib pack's) writes an `arg` line for a case without arguments, which `mach-real`
+  refuses as other inputs; it is to be cured if the pack is used again.
 - **The lengths** `:lines` holds of riscv64's programs moved by 506 lines, the calls' in mach$ecall and what holds each off the code.
 
 | decision | built, not ruled | instead | why |

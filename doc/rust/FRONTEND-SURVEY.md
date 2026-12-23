@@ -9425,3 +9425,47 @@ Hook::into_box (refused, 3 cases) and five rows behind it, plus the main line's 
   reference's or a raw pointer's cast already did. Hook::into_box's `Hook::Custom(hook) => hook` (Box<dyn Fn> to
   Box<dyn Fn + ..>) had taken the vtable meant for its other arm's Box<fn item> to Box<dyn Fn> cast, which codegen then refused.
   into_box is equal by probe (ib4).
+
+## As built: random Rust programs over the roads (rust-diff-1223)
+
+`bin/rust-front rust-diff` (bin/lib/repr-rust/rust-diff; test/rust/diff/gen.py, judge.py) makes programs of one right answer from fixed
+seeds and compares each road's output with the pinned rustc's, case by case. By hand, with rustc and gcc at their pins; no gate's step.
+
+- **The own check first.** rustc at -O0 and at -O, overflow checks on in both, must give one output, else the case is dropped and
+  counted; a case rustc refuses is the generator's fault and is counted too.
+- **The roads.** `front`: the front's MIR, std's bodies rustc's record, codegen, rsi's lowering, gcc, the host's std. `lower`: rustc's own IR
+  through the same back half; a fault `front` has and `lower` has not is the front's or codegen's. `--bare`, `k2`: programs with no std,
+  the front with no record, codegen, rsi's lowering, ci. A program of `front` takes six minutes and one of `k2` well under one,
+  so the bare families carry the search.
+- **The judge.** A road that threw, that left a case out or that ended with an unexpected status is a fault; only a refusal by name is a
+  refusal, counted; a road that judged nothing fails the run. The judge's own controls run before every judgement (a crash told as a
+  refusal, a wrong line of a refused case). `RUST_DIFF_FAULT=NAME` plants a fault of the front, which the run must report.
+- **`--shrink FILE.rs`** drops lines while rustc takes the program and the verdict stays a fault.
+- **What it needs.** The k2 road holds about 2.5 GiB live: with GOMEMLIMIT=2GiB it ran five times slower than with 4GiB.
+
+What it does not reach: core's bodies outside the pack rust-c2r-core (test/core/k2/c2r-core-keys.txt). `<&F as Fn>::call`, `TryInto` between
+integers, `mem::drop`, an array's `IntoIter` and `str == str` end there as `a local instance not collected`, refused by name; the bare
+families leave them alone.
+
+**What it found (2026-12-23).** The bare families on the road `k2`, five chunks of seeds after the first cures (the last two, 319 cases, all equal; the last one
+of 160 on the tree with main's f584ab3f38 in it):
+
+| family | cases | equal | missing or refused then | wrong in silence | silent faults of its kind, found by it or by the review |
+|---|---|---|---|---|---|
+| written | 73 | 63 | 10 | 0 | written arguments with a constant left out; defaulted parameters paired from the last |
+| names | 58 | 58 | 0 | 0 | two items of one name in two blocks one; a trait shadowed in a block |
+| assoc | 74 | 67 | 7 | 0 | a trait's default constant for the impl's; `Self::N` another type's; lengths by the first digits of their text |
+| arrays | 57 | 54 | 3 | 0 | elements moved out of an array dropped in another order |
+| drops | 56 | 51 | 5 | 0 | the drop of a place of unknown type left out |
+| macros | 75 | 67 | 8 | 0 | a second call's names the first's; `line!()`; a fragment used twice |
+| pats | 75 | 69 | 6 | 0 | a constant in a pattern the trait's default |
+| clos | 75 | 71 | 4 | 0 | a closure's kind by the order of a map |
+| flow2 | 74 | 69 | 5 | 0 | a cast in a constant not wrapped |
+| items | 45 | 44 | 1 | 0 | a struct named as a type parameter |
+
+A silent fault is cured with a row that failed first (b90 to b111); the review of the cures found more of the same classes, cured too. What was missing or
+refused is cured or outside the pack. The rule was to end a family at 300 cases with nothing new: **none has 300**, so the search is not
+finished. With a fault planted (`RUST_DIFF_FAULT=rf-array-order`) 8 of 20 cases of arrays and assoc differ.
+**The road `front` has no answer yet**: of 28 cases with std (formatting, strings, floats, integers' edges, iterators) `lower`
+gave rustc's in all and `front` in none, stopping by name (instances not collected, an unsupported Unsize cast). So those families say
+nothing of the front.

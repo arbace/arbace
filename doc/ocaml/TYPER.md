@@ -1028,3 +1028,26 @@ Named limits, each a wrong program accepted that `ocamlc` refuses, found beside 
   `check_regularity`);
 - a method's body less general than its polymorphic annotation (typecore.ml's `check_univars`), and a universal row extended
   (`make_fixed_univars`).
+
+## 34. As built: a class whose parameter is its own type; `'_a` in a program (2026-12-23, branch `oi-self-1223`)
+
+`class ['self] it = object (self : 'self) method go = 1 end  let x = new it`, the shape ppx visitors writes, has the type `'a it as 'a`:
+its argument is itself. The typer had no end on it (a stack overflow), before section 33 too. From ctype.ml, for such a type alone
+(`types/self-applied?`; every other expansion is as before):
+
+- `subst` memorizes an expansion's body before the parameters are unified with the arguments: the same abbreviation met inside is the
+  body (`*expanding*`); and `copy` makes the instance's own nodes of it links to the body (`own-nodes`);
+- the expansion is one node for the same arguments (`self-memo`), restored when an attempt is backtracked;
+- `unify3` links two types before their arguments: a pair met again inside its own is taken as equal (`unifying`); `update_level` sets
+  a node's level before its arguments' (these two for every type).
+
+A type variable whose name begins with `_`, a weak one's in the printed types, is refused where a program names it (`check_tyvar_name`):
+in a type, an alias, a parameter of a type, an extension, a class or a class type, and by `type _a.`, which makes the name a variable's.
+Quantified and not used (`'_a. int`), or a newtype's in `(type _a)`, it is accepted, as by `ocamlc`.
+
+Rows: `typer-repros/c48_self_parameter`, `c49_tyvar_names`, `refused/self_parameter`, `refused/tyvar_name*`.
+
+Named limits: a type is accepted but printed with one expansion more or less than `ocamlc -i` (`('a it as 'a) it` for `'a it as 'a`,
+`< k : 'a > as 'a` for `'a jt as 'a`); a recursive class type with a constrained parameter (`class type ['a] node = object constraint
+'a = < key : int; .. > method next : 'a node option ... end`) is still refused, or has no end, when an object is coerced to it, or a
+`['self]` class names it, as before.
