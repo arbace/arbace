@@ -18,6 +18,8 @@
     ^uint64 mask
     ^uint64 pending
     ^uint64 own
+    ^{:tag (slice sigEnt)} ents
+    ^{:tag (slice sigEnt)} ownents
     ^string cwd
     ^{:tag (array 16 (array 2 uint64))} rlims
     ^uint32 umask))
@@ -67,7 +69,7 @@ si_code and siginfo from byte 16 on.
 
 (go/method childSignals "childSignals raises SIGCHLD for the children that ended since the last look, in the order they ended, as Linux's
 do_notify_parent: none under SIG_IGN; under it and SA_NOCLDWAIT the child is gone at once, for no wait4 to find. A SIGCHLD pending
-already keeps its siginfo (firstCode). True when the running thread takes one.
+already keeps its siginfo (enqueue). True when the running thread takes one.
 " ^bool [^{:tag (* Sys)} s]
   (.Lock (.-endMu s))
   (let [cs (.-ended s)
@@ -92,13 +94,14 @@ already keeps its siginfo (firstCode). True when the running thread takes one.
 reference counted once more) and no pending signal, as copy_process: an action the child sets discards none of the parent's
 (sigchld-run: posix_spawn's child sets a handled signal's to SIG_DFL).
 " ^{:tag (* forkState)} [^{:tag (* Sys)} s]
-  (let [(values own _) (.ownQ s nil)
-        st (addr (lit forkState :fds (.-fds s) :actions (.-actions s) :mask (.-mask s) :pending (.-pending s) :own @own :cwd (.-cwd s) :rlims (.-rlims s) :umask (.-umask s)))
+  (let [(values own _ oents) (.ownQ s nil)
+        st (addr (lit forkState :fds (.-fds s) :actions (.-actions s) :mask (.-mask s) :pending (.-pending s) :own @own :ents (.-sigents s) :ownents @oents :cwd (.-cwd s) :rlims (.-rlims s) :umask (.-umask s)))
         nf (make (map int (* sysFd)))]
     (range [fd e (.-fds s)]
       (inc! (.-refs (.-of e)))
       (aset nf fd (addr (lit sysFd :of (.-of e) :cloexec (.-cloexec e)))))
     (set! (values (.-pending s) @own) (values 0 0))
+    (set! (values (.-sigents s) @oents) (values nil nil))
     (set! (.-fds s) nf)
     (set! (.-inChild s) true)
     (return st)))
@@ -112,8 +115,9 @@ reference counted once more) and no pending signal, as copy_process: an action t
   (set! (.-fds s) (.-fds st))
   (set! (.-actions s) (.-actions st))
   (set! (.-mask s) (.-mask st))
-  (let [(values own _) (.ownQ s nil)]
-    (set! (values (.-pending s) @own) (values (.-pending st) (.-own st))))
+  (let [(values own _ oents) (.ownQ s nil)]
+    (set! (values (.-pending s) @own) (values (.-pending st) (.-own st)))
+    (set! (values (.-sigents s) @oents) (values (.-ents st) (.-ownents st))))
   (set! (.-cwd s) (.-cwd st))
   (set! (.-rlims s) (.-rlims st))
   (when (!= (.-umask s) (.-umask st)) ; its fs_struct was a copy (no CLONE_FS)
