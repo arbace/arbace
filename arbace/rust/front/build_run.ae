@@ -12,7 +12,7 @@
     -main FRONT-DIR RECORD OUT NAME [--panic-abort]   RECORD the helper's mono dump; OUT the dump with our bodies; prints
                                                        one line per body (ours, or the record's and why)"
   (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.mir :as mir] [arbace.rust.front.mono :as mono]
-            [arbace.rust.front.mono-check :as mc] [arbace.rust.front.typeck :as tc]
+            [arbace.rust.front.mono-check :as mc] [arbace.rust.front.typeck :as tc] [arbace.rust.front.passes :as passes]
             [arbace.rust.front.build :as build] [arbace.rust.front.collect :as c] [arbace.string :as str])
   (:import [java.io File]))
 
@@ -342,6 +342,35 @@
     (boolean (or (re-find #"(^|::)[A-Z][A-Za-z0-9_]*(::<[^>]*>)?::[A-Z][A-Za-z0-9_]*$" nm)
                  (and (seq adt) (let [n (strip-generic-args nm) a (strip-generic-args adt)]
                                   (and (str/starts-with? n (str a "::")) (not (str/includes? (subs n (+ 2 (count a))) "::")))))))))
+
+(declare eval-promoted)
+
+(defn pattern-const
+  "rust-diff-1223: build/*pattern-const* of program N: the value of constant D at ARGS (const_to_pat's), its instance's by
+  mono/const-instance, a literal's expression or a scalar by const evaluation of its body; the constants its body names in turn. OPTS
+  build-const's"
+  [n opts d args]
+  (when (number? d)
+    (when-let [[d' args'] (if (= *fault* "rf-const-default") [d args] (mono/const-instance n d args))]
+      (when (number? d')
+        (let [def (c/def-of d') x (loop [x (:expr (:node def))] (if (#{:paren :group} (:kind x)) (recur (:expr x)) x))]
+          (if (or (= :lit (:kind x)) (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x)))))
+            {:lit x}
+            (try
+              (let [args' (vec (remove c/region? args')) b (build/build-const def opts)
+                    b (if (seq args') (mono/instantiate-runtime n b args') b)
+                    lc (fn [_ tyf v] (let [[d2 as] (:nc (meta v))]
+                                       (if (string? d2) (or (iface-const-value d2) (when (empty? as) (eval-local-const d2 #{})))
+                                           (let [w (pattern-const n opts d2 as)]
+                                             (cond (:scalar w) (apply list 'scalar (:scalar w))
+                                                   (:lit w) (let [[_ _ _ v] (build/scalar-lit (:lit w) (:tc (meta tyf)))] v))))))
+                    {:keys [bytes relocs ty]} (binding [*const-call* nil *arg-values* nil]
+                                                (eval-promoted b nil nil nil (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil))) nil
+                                                               (fn [tyf] (mono/type-layout-form n tyf)) lc true))]
+                (when (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes)) {:scalar [(bytes->int bytes) (count bytes)]}))
+              (catch Throwable e
+                (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "pattern-const" d (.getMessage e))))
+                nil))))))))
 
 (defn eval-promoted
   "RF11 (RF10's slice 5's first part): a promoted constant's body evaluated as rustc's CTFE evaluates it into its allocation, for
@@ -1012,6 +1041,8 @@
                         "field" (or (:tc (meta (nth e 2 nil))) (try (mono/form->ty (nth e 2 nil)) (catch Throwable _ nil)))
                         "downcast" t
                         ("index" "cindex") (when (#{:array :slice} (first t)) (second t))
+                        ;; rust-diff-1223: a run of an array's elements left by a pattern's moves (open_drop_for_array)
+                        "subslice" (when (#{:array :slice} (first t)) (passes/subslice-tc t e))
                         nil)))
                   (:tc (meta (:ty (nth locals (second p) nil))))
                   (drop 2 p)))))
@@ -1310,7 +1341,12 @@
                                ;; allocation read in place (`(indirect ALLOC 0)`: codegen's alloc-const! reads a scalar or a
                                ;; pair from its bytes, a memory value by reference), as rustc's codegen takes a constant's
                                ;; interned allocation
-                               (if-let [w (when-let [cw (:const-whole facts)]
+                               (if-let [w (when-let [cw (when (or (:const-whole facts) (:local-const facts))
+                                                         ;; rust-diff-1223: a library constant's, then a program's own (`const A:
+                                                         ;; [i64; 2]`, indexed at run time; a generic impl's array)
+                                                         (fn [text tyf v]
+                                                           (or (when-let [cw (:const-whole facts)] (cw text tyf v))
+                                                               (when-let [lc (:local-const facts)] (let [w (lc text tyf v)] (when (map? w) w))))))]
                                             (let [n (atom 0)
                                                   da (fn [{:keys [bytes align relocs] :as v}]
                                                        (let [a (str "allocK" (Math/abs (long (hash (second x)))) "n" (swap! n inc))]
@@ -1372,7 +1408,10 @@
                  ;; C6-4 (a): the drop's glue, drop_glue::<T> of the dropped local's type when it needs drop (facts' :drop-glue,
                  ;; mono's drop-glue-symbol); none (nil) codegen reads as no drop at all: a plain branch
                  drop (let [[_ p target u r d pd] t
-                            ty (when (and (:drop-glue facts) (seq? p)) (drop-place-ty (:locals ours) p))
+                            ty (when (and (:drop-glue facts) (seq? p))
+                                 ;; rust-diff-1223: a place whose type is unknown was dropped by nothing, in silence
+                                 (or (drop-place-ty (:locals ours) p)
+                                     (throw (ex-info (str "a drop of a place of unknown type: " (pr-str p) " in " (:name ours)) {:refused :drop-place}))))
                             g (when ty (try (if (= "1" (System/getenv "RF_DROP_GLUE_TRACE"))
                                               ;; C1: what the glue's needs_drop assumed without knowing, printed
                                               (binding [build/*needs-drop-unknown* (atom [])]
@@ -4776,8 +4815,13 @@
                   c/*native-sigs* (if (System/getenv "RF_CORE_PACK") {} (native-sigs))
                   ;; queue 600c (board 600c-5): the attributes a function item's type text reads (#[target_feature])
                   c/*fn-attrs* (fn [d] (when (string? d) (get mono/*native-attrs* d)))]
-          (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))
+          (binding [bc/*virtual-spans* (not= *fault* "rf-one-span")
+                    bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))
                     bc/*no-bodies* (boolean warm)
+                    tc/*pattern-values* (boolean record-less?)
+                    build/*pattern-const* (when record-less? (fn [d args] (pattern-const n {:overflow-checks true :edition 2024} d args)))
+                    ;; rust-diff-1223: two items of one name (in two blocks, by a macro's two calls) told apart by their paths
+                    c/*distinct-paths* (when (not= *fault* "rf-same-names") (atom nil))
                     build/*static-bytes-defer-own* record-less?
                     build/*refuse-unresolved* record-less?
                     bc/*fn-inline-consts* record-less?]
@@ -5229,6 +5273,12 @@
                                                  :when (> (count bs) 1)]
                                              [t (into {} (for [[_ id b] bs] [id b]))]))
                     const-vals (atom {})
+                    unit-variant (fn [tyf vidx fields]
+                                   (let [l (try (mono/type-layout-form n tyf)
+                                                ;; a layout mono refuses: the record's, as the module's table takes it
+                                                (catch Throwable e (or (get rec-layouts (second tyf))
+                                                                       (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
+                                     (variant-bytes l vidx fields)))
                     local-const (fn local-const [text0 tyf v]
                                  (let [own (when-let [m (get anon-by-owner text0)] (get m *const-owner*))
                                        text (if own [text0 *const-owner*] text0)]
@@ -5244,7 +5294,9 @@
                                                    ;; kept by the builder)
                                                    (when-let [[d args] (:nc (meta v))]
                                                      (when (number? d)
-                                                       (when-let [[d' args'] (mono/resolve-const n d args)]
+                                                       ;; rust-diff-1223: and a trait's default value, and an inherent impl's constant
+                                                       ;; (`W::<i32, 4>::M`), at the arguments
+                                                       (when-let [[d' args'] (if (= *fault* "rf-const-default") [d args] (mono/const-instance n d args))]
                                                          (let [args' (vec (remove c/region? args'))]
                                                            (if (empty? args')
                                                              (get const-by-def d')
@@ -5272,8 +5324,14 @@
                                             v (try (let [{:keys [bytes relocs ty] :as r} (binding [*const-call* call *arg-values* nil]
                                                                                           ;; K2 (G5): with no record, the types' layouts mono's (an
                                                                                           ;; inline const's size_of, offset_of)
-                                                                                          (eval-promoted b nil nil nil nil nil
-                                                                                                         (when record-less? (fn [tyf] (mono/type-layout-form n tyf)))
+                                                                                          ;; rust-diff-1223: a tuple's, a struct's or an enum's value too, and,
+                                                                                          ;; where the reader takes allocations, a string's or a borrowed local's
+                                                                                          (eval-promoted b (when-let [da *data-alloc*]
+                                                                                                             (fn [_ id] (let [bs (or (alloc-bytes b id) (throw (ex-info (str "no bytes for allocation " id) {})))]
+                                                                                                                          [(da {:bytes bs :align 1 :relocs []}) (count bs)])))
+                                                                                                         *data-alloc* unit-variant
+                                                                                                         (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil))) nil
+                                                                                                         (when (or record-less? (not (contains? const-bodies text))) (fn [tyf] (mono/type-layout-form n tyf)))
                                                                                                          local-const true))]
                                                      (cond (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes))
                                                            (list 'scalar (bytes->int bytes) (count bytes))
@@ -5283,7 +5341,8 @@
                                                    (catch Throwable e
                                                      (when (System/getenv "RF_PROMOTED_TRACE") (.printStackTrace e))
                                                      nil))]
-                                        (when-not (map? v) (swap! const-vals assoc text v))
+                                        ;; (rust-diff-1223: nil outside a body's data is no answer inside it)
+                                        (when-not (or (map? v) (and (nil? v) (not *fn-alloc*))) (swap! const-vals assoc text v))
                                         v))))))
                     ;; K2 (G10): a body refused for a value path resolved nowhere (build's *refuse-unresolved*, E0425) refuses
                     ;; the program, as rustc's resolver does before any body is built: a static's initializer's included,
@@ -5304,7 +5363,7 @@
                     _ (doseq [[nm b _] bodies
                               :when (and b (= :const (:kind b)) (str/starts-with? (str (:kind (:def b))) "Const ") (not (contains? @const-vals (str "const " nm))))]
                         (when-let [why (try (binding [*const-call* nil *arg-values* nil *const-owner* (:id (:def b))]
-                                              (eval-promoted b nil nil nil nil nil (fn [tyf] (mono/type-layout-form n tyf)) local-const true)
+                                              (eval-promoted b nil nil unit-variant nil nil (fn [tyf] (mono/type-layout-form n tyf)) local-const true)
                                               nil)
                                             (catch Throwable e
                                               (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "free const" nm (.getMessage e))))
@@ -5387,12 +5446,6 @@
                                                cl (do (fact! :locs true) (list 'loc (lib-loc-file (first cl)) (second cl) (nth cl 2)))
                                                :else (do (fact! :locs false #(str "assert " (pr-str (take 3 (rest t))))) (list 'loc "?" 0 0)))))
                     ;; RF11: a variant's bytes by mono's layout (nf's :unit-variant)
-                    unit-variant (fn [tyf vidx fields]
-                                   (let [l (try (mono/type-layout-form n tyf)
-                                                ;; a layout mono refuses: the record's, as the module's table takes it
-                                                (catch Throwable e (or (get rec-layouts (second tyf))
-                                                                       (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
-                                     (variant-bytes l vidx fields)))
                     ;; (queue 600e, board 600e-6: and a library constant a native instance names, by its :nc path, as lib-unit's build's
                     ;; codegen facts evaluate it (the plan's bindings again: codegen runs outside them): an interface fact's integer,
                     ;; its exported body's scalar (eval-local-const), within a promoted's evaluation its whole value (eval-const-whole:
@@ -5417,7 +5470,8 @@
                                           (fn [p]
                                             (if (contains? @memo p)
                                               (get @memo p)
-                                              (let [sb (some (fn [[nm b _]] (when (and b (= :static (:const-kind b)) (= (str nm) (str p))) b)) bodies)
+                                              (let [sb (some (fn [[nm b _]] (when (and b (= :static (:const-kind b))
+                                                                                        (or (= (str nm) (str p)) (= (str nm) (get-in facts [:static-defs p :body-name])))) b)) bodies)
                                                     v (when sb
                                                         (try (let [raw-alloc (fn [_ id] (let [bs (or (alloc-bytes sb id) (throw (ex-info (str "no bytes for allocation " id) {})))]
                                                                                           [{:bytes bs :align 1 :relocs []} (count bs)]))
@@ -5665,7 +5719,7 @@
                               (list 'mir/entry e))
                           (do (fact! :entry false #(str (pr-str e) " (the record's " (pr-str f) ")")) f)))))
                     _ (mem-mark (str n " module's forms"))
-                    our-forms (mono/ty-forms (keep first (vals ours)))
+                    our-forms (into (mono/ty-forms (keep first (vals ours))) (mapcat passes/run-ty-forms (keep first (vals ours))))
                     core-forms (mono/ty-forms (concat (for [f new-forms :when (= 'mir/body (first f)) :let [b (second f)] :when (not= "arbace-built+cleanup" (:phase b))] (dissoc b :alloc-data))
                                                       ;; queue 448: the record's bodies of the native ones too, which codegen takes in place
                                                       ;; of a native body it refuses (check's emit-mono), so that their types have layouts
@@ -5835,7 +5889,7 @@
         verbose (System/getenv "MONO_VERBOSE")]
     (doseq [[n abort? rel] progs]
       (binding [*loc-file* rel *std-linked* (boolean (:std opts)) bc/*file-name* rel mono/*unknown-refused* (boolean (:std opts))
-                *fault* (rf-fault n) tc/*fault* (rf-fault n)]
+                *fault* (rf-fault n) tc/*fault* (rf-fault n) c/*any-self* (= "rf-self-const" (rf-fault n))]
       (let [dir (str work "/" n)
             own (read-forms (slurp (rec-file n)))
             _ (mem-mark (str n " batch: record read"))

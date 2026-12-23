@@ -44,6 +44,9 @@
 ;; foreign span is that place's [l1 c1 l2 c2], so every node of a macro's output has a span of its own (core's macros expand
 ;; the same definition's tokens many times: the resolution and the definitions, keyed by span, need them distinct)
 (def ^:dynamic *virtual* nil)
+;; rust-diff-1223: a program's own run in the virtual file (build-check's with-program): its macros scoped as a program's, not a library file's
+(def ^:dynamic *own-virtual* false)
+(defn- lib-file? "The file expanded is a library's (core-check's, std-names')" [] (and *virtual* (not *own-virtual*)))
 (def ^:dynamic *prelude-crate* nil)
 ;; queue 600 H5: the root file's name as rustc was given it (rsi's plan's path relative to the checkout or the UI corpus's
 ;; root), which file!() expands to (source_util.rs' expand_file: the path as given, a relative one not remapped); nil: the
@@ -1396,7 +1399,7 @@
   [f]
   (loop [k 0]
     (let [q (atom {}) r (f q)
-          cs (when (and (= :unsure r) (not *virtual*) (< k 200))
+          cs (when (and (= :unsure r) (not (lib-file?)) (< k 200))
                (for [n (distinct (::wait @q)) [p c] (sort-by first pos-order (waiting n nil)) :when (not (:stuck c))] [n p c]))]
       (if (some true? (doall (for [[n p c] cs] (try (binding [*loose* false] (run-call! n p (:mac c) (:kind c))) true (catch Throwable _ nil)))))
         (recur (inc k))
@@ -1587,14 +1590,14 @@
   name alone then, the last one"
   [mac]
   (let [r (scoped-macro mac) nm (mac-name mac)]
-    (cond (map? r) (do (when (and *tree* (not *virtual*)) (swap! (:asked *tree*) conj [mac *mod* *pos* r])) r)
-          (or *virtual* (nil? *tree*)) (get @*macros* nm)
+    (cond (map? r) (do (when (and *tree* (not (lib-file?))) (swap! (:asked *tree*) conj [mac *mod* *pos* r])) r)
+          (or (lib-file?) (nil? *tree*)) (get @*macros* nm)
           :else (throw (ex-info (str "expand: cannot find macro `" nm "` in this scope") {:expand true :refused :no-macro})))))
 
 (defn- check-asked!
   "Every call's macro asked again with the whole crate expanded: E0659 where it would be another now (finalize_macro_resolutions)"
   []
-  (when-not *virtual*
+  (when-not (lib-file?)
     (doseq [[mac n pos r] @(:asked *tree*) :let [r2 (binding [*mod* n *pos* pos] (scoped-macro mac))] :when (not (same? r r2))]
       (ambiguous! (mac-name mac)))))
 

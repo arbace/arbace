@@ -584,10 +584,14 @@
         (if (#{"true" "false"} t)
           ;; queue 600i: a bool argument (RawIterRange::next_impl::<false>): bool's tag, its value (v0's print_const: `Kb0_`)
           (do (push! m "b") (push! m (if (= "true" t) "1_" "0_")))
-          (let [v (bigint (or (parse-long (str/replace t #"_usize$|_" ""))
-                              (throw (ex-info (str "v0-mangle: a constant argument neither usize nor bool: " t) {}))))]
-            ;; an array's length: usize's tag, the value in hex
-            (push! m "j") (push! m (str (str/lower-case (.toString (biginteger v) 16)) "_"))))
+          (if-let [c (c/const-arg-char t)]
+            (do (push! m "c") (push! m (str (Long/toString (long c) 16) "_")))   ; rust-diff-1223: a char's, its code point
+            (let [s (str/replace t #"_usize$|_" "")
+                  v (if (re-matches #"-?[0-9]+" s) (bigint s)
+                        (throw (ex-info (str "v0-mangle: a constant argument neither an integer, a bool nor a char: " t) {})))]
+              ;; an array's length: usize's tag, the value in hex, `n` before a negative one's
+              ;; (rust-diff-1223: the tag usize's for another integer type too, where rustc writes that type's: a type tells it nowhere here)
+              (push! m "j") (when (neg? v) (push! m "n")) (push! m (str (str/lower-case (.toString (.abs (biginteger v)) 16)) "_")))))
         (swap! (:consts m) assoc ct start)))))
 
 (defn mangle-internal "mangle_internal_symbol" [^String nm]
@@ -3648,13 +3652,15 @@
   [y m args]
   (let [[_ i nm] (nth y 3) a (nth args i nil) tyf (nth y 2) st (nth tyf 2 nil)
         t (when (and (vector? a) (= :cval (first a))) (str (second a)))
-        v (some-> t (str/replace #"_?[iu](8|16|32|64|128|size)$" "") parse-long bigint)
+        v (some->> (some-> t (str/replace #"_?[iu](8|16|32|64|128|size)$" "")) (re-matches #"-?[0-9]+") bigint)
         sz (when (and (seq? st) (#{'int 'uint} (first st))) (let [k (second st)] (if (str/ends-with? k "size") 8 (quot (parse-long (subs k 1)) 8))))]
     (cond
       (and v sz)
       (with-meta (list 'const (str "const " v "_" (second st)) tyf (list 'scalar (mod v (reduce * 1N (repeat (* 8 sz) 2N))) sz)) m)
       (and (= 'bool st) (#{"true" "false"} t))
       (with-meta (list 'const (str "const " t) tyf (list 'scalar (if (= "true" t) 1 0) 1)) m)
+      (and (= 'char st) t (c/const-arg-char t))   ; rust-diff-1223: a char's
+      (with-meta (list 'const (str "const " t) tyf (list 'scalar (c/const-arg-char t) 4)) m)
       :else (if m (with-meta y m) y))))
 
 (defn- instantiate*
@@ -4006,7 +4012,15 @@
           vtables (into {} (for [d items :let [b (item-body d)] :when b :let [cs (dyn-casts b) us (try (dyn-upcasts b) (catch Throwable _ nil))] :when (or (seq cs) (seq us))]
                              [(by-def d) (vec (concat (for [[st tt c tr targs] cs] [tt (try-fact #(vtable-alloc c tr targs)) st])
                                                       (for [[st tt tr targs gt gargs] us] [tt (try {:upcast (supertrait-vtable-slot tr targs gt gargs)} (catch Throwable e {:upcast :error :why (or (.getMessage e) (str e))})) st])))]))
-          glue (distinct (concat (for [d items :let [b (item-body d)] :when b t (drop-tys b) g (drop-glues t)] g)
+          ;; rust-diff-1223: the runs of an array's elements a move by a pattern left, dropped by ElaborateDrops' ladder alone
+          ;; (open_drop_for_array's subslices), so in no built body: from that pass's, at an instance's arguments
+          run-tys (fn [k]
+                    (let [[d args] (if (vector? k) k [k nil]) b (get ours (get by-def* d))
+                          eb (when b (get-in b [:stages "ElaborateDrops" (passes/body-key b)]))]
+                      (for [f (when (and eb (not (:error eb))) (passes/run-ty-forms eb)) :let [t (:tc (meta f))] :when t
+                            :let [t (if (seq args) (c/subst t args) t)] :when (build/needs-drop? t)]
+                        (erase-regions t))))
+          glue (distinct (concat (for [d items :let [b (item-body d)] :when b t (concat (drop-tys b) (run-tys d)) g (drop-glues t)] g)
                                  (for [[_ vs] vtables [_ v] vs :when (and (map? v) (not (error? v)) (:glue v)) g (drop-glues (:glue v))] g)))
           ext-items (concat ext-items (for [t glue] {:def (c/lang "drop_glue") :args [t] :shim :drop-glue}))
           ;; (rust-tools-1222: and the FnPtrShims the program's own bodies call)
@@ -4058,9 +4072,11 @@
           ;; (828's fix round, M3: reachable.rs' has_custom_linkage makes it reachable, so never internalized; 831's `used`)
           static-defs (into {} (for [d (c/defs) :when (str/starts-with? (str (:kind d)) "Static")
                                      :let [e (try (let [dt (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")]
-                                                    ;; (the path as build-run reads it from :def, the crate's segment dropped)
-                                                    [(second (re-find #" ~ [^:]+::(.*)\)$" dt))
-                                                     (cond-> {:symbol (instance-symbol {:def (:id d) :args []}) :def dt}
+                                                    ;; (the path as a body's :alloc-statics names it, printed; rust-diff-1223: :def's, its
+                                                    ;; crate's segment dropped, was one for two blocks' statics of one name, and an
+                                                    ;; impl's method's (`{impl#0}::f::S`) no body's `<u8 as T>::f::S`)
+                                                    [(binding [c/*in-value* true] (c/print-def-path (:id d) []))
+                                                     (cond-> {:symbol (instance-symbol {:def (:id d) :args []}) :def dt :body-name (name-of d)}
                                                        ;; (queue 831, K3-S5: its #[link_section], codegen's global's section)
                                                        (some #(str/starts-with? % "link_section=") (:names (attrs-of (:id d))))
                                                        (assoc :section (some #(when (str/starts-with? % "link_section=") (subs % 13)) (:names (attrs-of (:id d)))))
@@ -4275,6 +4291,7 @@
                 "field" (:tc (meta (nth e 2)))
                 "downcast" t
                 ("index" "cindex") (when (#{:array :slice} (first t)) (second t))
+                "subslice" (when (#{:array :slice} (first t)) (passes/subslice-tc t e))
                 nil)))
           (:tc (meta (:ty (nth (:locals b) (second p) nil))))
           (drop 2 p)))
@@ -4382,6 +4399,16 @@
         (tc/with-solver (solver-def)
          (fn [] (when (trait-method? d)
                   (let [[d' a' shim] (resolve-instance d args)] (when (and (not shim) (not= d' d)) [d' a']))))))
+       (catch Throwable _ nil)))
+
+(defn const-instance
+  "rust-diff-1223: the program's associated constant D at concrete ARGS as [DEF ARGS] whose body CTFE evaluates: a trait's, the impl's
+  or the trait's own default value, by resolve_associated_item; an inherent impl's (`W::<i32, 4>::M`), itself at the impl's arguments.
+  Nil where the resolution fails: then nothing says which body it is"
+  [n d args]
+  (try (binding [*local* (local-crate n)]
+        (tc/with-solver (solver-def)
+         (fn [] (if (trait-method? d) (let [[d' a' shim] (resolve-instance d args)] (when-not shim [d' a'])) [d args]))))
        (catch Throwable _ nil)))
 
 (defn resolve-assoc-const

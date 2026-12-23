@@ -937,6 +937,7 @@
 ;; rustc's const evaluation gives them; gated on the backtrace crates by 572 (core-check's binding), ungated by queue 581
 ;; (572-1 (a))
 (def ^:dynamic *int-bitops* true)
+(def ^:dynamic *any-self* false)   ; rust-diff-1223: a control's fault (RF_FAULTS, rf-self-const): `Self::N` any inherent impl's constant N
 
 ;; queue 600c (C6, core): a byte string literal's length, through a path to the crate's constant (fmt::num's DIG_TAB), or nil
 (defn- byte-str-len [x]
@@ -1002,6 +1003,9 @@
                       [s al false])))))
        nil))))
 
+(defn- self-head "A type's constructor: an ADT's definition, a primitive itself" [t]
+  (if (and (vector? t) (= :adt (first t))) (vec (take 2 t)) t))
+
 (defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
@@ -1065,10 +1069,11 @@
     :unary (when (= "-" (:op x)) (some-> (eval-int* (:expr x)) -))
     ;; C4 (2026-11-22): num_buffer's `$signed::MAX.ilog10() as usize + 2` (the helper's Buf `[MaybeUninit<u8>; 20]` for isize):
     ;; a cast to an integer type of a non-negative value, `.ilog10()` of a positive one, and an integer type's MAX and MIN
-    :cast (let [v (eval-int* (:expr x)) t (:ty x)]
-            (when (and v (not (neg? v)) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
-                       (re-matches #"[iu](8|16|32|64|128|size)" (str (:ident (first (:segs (:path t)))))))
-              v))
+    ;; (rust-diff-1223: wrapped to the type, `300u32 as u8` 44, not 300 in silence)
+    :cast (let [v (eval-int* (:expr x)) t (:ty x) nm (when (and (= :path (:kind t)) (= 1 (count (:segs (:path t))))) (str (:ident (first (:segs (:path t))))))]
+            (when (and v nm (re-matches #"[iu](8|16|32|64|128|size)" nm))
+              (let [m (reduce * 1N (repeat (if (str/ends-with? nm "size") 64 (parse-long (subs nm 1))) 2N)) w (mod v m)]
+                (if (and (str/starts-with? nm "i") (>= (* 2 w) m)) (- w m) w))))
     :method (let [m (str (:ident (:seg x)))]
               (cond
                 (and (= "ilog10" m) (empty? (:args x)))
@@ -1100,11 +1105,17 @@
             (when (and (= 2 (count segs)) (< (long *const-depth*) 16) (nil? (:args (first segs)))
                        (re-matches #"Self|char|bool|[iuf](8|16|32|64|128|size)" (str (:ident (first segs)))))
               (let [nm (str (:ident (second segs)))
-                    cands (for [d (filter #(= [:value nm] (:data %)) @*defs*)
+                    self? (= "Self" (str (:ident (first segs))))
+                    cands-of (fn [trait?] (for [d (filter #(= [:value nm] (:data %)) @*defs*)
                                 :when (str/starts-with? (str (:kind d)) "AssocConst")
                                 :let [pd (some-> (:parent d) def-of)]
-                                :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (nil? (:of-trait (:node pd))))]
-                            (binding [*const-depth* (inc (long *const-depth*))] (some-> (:expr (:node d)) eval-int*)))]
+                                :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (= trait? (some? (:of-trait (:node pd))))
+                                           ;; (rust-diff-1223: `Self` the type itself: another type's constant of that name was taken in silence)
+                                           (or (not self?) (nil? *self-ty*) *any-self*
+                                               (= (self-head *self-ty*) (self-head (try (self-of (:id pd)) (catch Throwable _ *self-ty*))))))]
+                            (binding [*const-depth* (inc (long *const-depth*))] (some-> (:expr (:node d)) eval-int*))))
+                    ;; (and the constant a trait's impl for the type gives it, where no inherent one has the name)
+                    cands (or (seq (cands-of false)) (when (and self? *self-ty*) (cands-of true)))]
                 (or (when (and (seq cands) (every? some? cands) (apply = cands)) (first cands))
                     ;; queue 600c: another module file's (the interface's native constant at `{impl#N}::NAME`, core_check's
                     ;; native-iface: char/methods.rs' MAX_LEN_UTF8 in str/pattern.rs' `[0; char::MAX_LEN_UTF8]`)
@@ -1185,6 +1196,22 @@
           (when-let [v (:parent (def-of (second r)))] [:cpath v])
           [:cpath (str/replace (str (second r)) #"::\{constructor#\d+\}$" "")])))))
 
+(defn char-code "The code point of a char or byte literal's text SYM (`a`, `\\n`, `\\x41`, `\\u{1F600}`)" [^String sym]
+  (long (if (str/starts-with? sym "\\")
+          (case (.charAt sym 1)
+            \n 10 \r 13 \t 9 \0 0
+            \x (Long/parseLong (subs sym 2) 16)
+            \u (Long/parseLong (str/replace (subs sym 3 (dec (count sym))) "_" "") 16)
+            (long (.codePointAt sym 1)))
+          (.codePointAt sym 0))))
+
+(defn- char-arg "A char constant argument's one text by its code point, a literal's quoted: `'a'`, `'\\n'`, `'\\u{7f}'`" [^long c]
+  (str "'" (case c 10 "\\n" 13 "\\r" 9 "\\t" 0 "\\0" 39 "\\'" 92 "\\\\"
+             (if (or (< c 32) (= c 127)) (str "\\u{" (Long/toString c 16) "}") (String. (Character/toChars (int c))))) "'"))
+
+(defn const-arg-char "The code point of a constant argument's text T where it is a char's (char-arg's), else nil" [^String t]
+  (when (and (> (count t) 2) (str/starts-with? t "'") (str/ends-with? t "'")) (char-code (subs t 1 (dec (count t))))))
+
 (defn lower-const-arg [x]
   ;; a const argument: a literal's value, a const parameter, else an unevaluated anonymous constant, printed by its
   ;; expression's source text (pretty_print_const's span_to_snippet)
@@ -1193,19 +1220,23 @@
     ;; the const fn's value, `<[T; N]>::len` being N
     (and (map? x) (= :method (:kind x)) (= "len" (str (:ident (:seg x)))) (empty? (:args x)) (array-literal-len (:receiver x)))
     [:cval (str (array-literal-len (:receiver x)))]
-    (and (map? x) (= :binary (:kind x)) (eval-int-expr x)) [:cval (str (eval-int-expr x))]
+    (and (map? x) (#{:binary :unary} (:kind x)) (eval-int* x)) [:cval (str (eval-int* x))]
     ;; C4 (2026-11-22): a call const evaluation gives (num's `[u8; size_of::<Self>()]` in an inherent impl of a primitive: the helper's
     ;; `(array (prim "u8") "1")` for i8's from_be_bytes; eval-int-expr's size_of)
     (and (map? x) (= :call (:kind x)) (eval-int-expr x)) [:cval (str (eval-int-expr x))]
     ;; queue 572: a backtrace crate's constant or cast count (`[0; MAX_HUFF_TREE_SIZE]`, `[0; FAST_LOOKUP_SIZE as usize]`) evaluated
     (and *int-bitops* (map? x) (#{:path :cast} (:kind x))
          (not (and (= :path (:kind x)) (= 1 (count (:segs (:path x)))) (scope-param (:ident (first (:segs (:path x)))))))
-         (eval-int-expr x))
-    [:cval (str (eval-int-expr x))]
+         (eval-int* x))
+    [:cval (str (eval-int* x))]
     ;; queue 600c (C6, core): a hexadecimal, octal or binary literal its value (decimal_seq's `[u8; 0x051C]`: rustc's evaluated
     ;; length; mono's v0 and layouts read the digits)
     (and (map? x) (= :lit (:kind x)) (re-find #"^0[xob]" (str (or (:symbol (:lit x)) (:text (:lit x)) (:lit x)))) (eval-int-expr x))
     [:cval (str (eval-int-expr x))]
+    ;; rust-diff-1223: one text a value, whatever is written: a char's quoted, a byte's number, no `_` (`1_000` and `1000` are one type)
+    (and (map? x) (= :lit (:kind x)) (= "Char" (str (:lit-kind (:lit x))))) [:cval (char-arg (char-code (str (:symbol (:lit x)))))]
+    (and (map? x) (= :lit (:kind x)) (= "Byte" (str (:lit-kind (:lit x))))) [:cval (str (char-code (str (:symbol (:lit x)))))]
+    (and (map? x) (= :lit (:kind x)) (= "Integer" (str (:lit-kind (:lit x)))) (str/includes? (str (:symbol (:lit x))) "_")) [:cval (str (eval-int-expr x))]
     (and (map? x) (= :lit (:kind x))) (let [l (:lit x)] [:cval (str (or (:symbol l) (:text l) l))])
     (and (map? x) (= :path (:kind x))) (let [nm (:ident (peek (:segs (:path x))))]
                                          (if-let [p (and (= 1 (count (:segs (:path x)))) (scope-param nm))]
@@ -1754,10 +1785,23 @@
         (str pre (when (seq pre) "::")
              (generic-delimiters (fn [] (str "impl " (when tr (str (print-def-path (first tr) (second tr)) " for ")) (print-ty self-ty))))))))))
 
-(defn- data-sym [d]
+(def ^:dynamic *expansion-span?*
+  "rust-diff-1223: in a program's run in the virtual file (expand/*virtual*), whether a span is a macro's own text's (a token it was
+  given keeps its place in the source); else nil: such a span is no vector"
+  nil)
+
+(def ^:dynamic *distinct-paths*
+  "rust-diff-1223: a path tells its definitions apart (a run's, whose maps of bodies, constants, statics and types are by path):
+  the second item of one name in one parent, `fn g` in two blocks of a function, prints as `f::g{1}`, its disambiguator; rustc's own
+  text, false, is `f::g` for both, as MIR and type_name print it. The value an atom, build's impl-suffix's memo"
+  nil)
+
+(defn data-sym
+  "A definition's own segment of a printed path"
+  [d]
   (let [[k n] (:data d)]
     (case k
-      (:type :value) n
+      (:type :value) (if (and *distinct-paths* (pos? (or (:disamb d) 0))) (str n "{" (:disamb d) "}") n)
       :impl (str "{impl#" (:disamb d) "}")
       :closure (str "{closure#" (:disamb d) "}")
       :opaque (str "{opaque#" (:disamb d) "}")

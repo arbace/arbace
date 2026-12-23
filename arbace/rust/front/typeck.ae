@@ -2246,9 +2246,15 @@
        (let [r (try (c/res-def (:path t)) (catch Throwable _ nil))]
          (and (#{:local :ext} (first r)) (str/starts-with? (str (nth r 2 nil)) "Const")))))
 
+(def ^:dynamic *pattern-values*
+  "rust-diff-1223: whether the builder evaluates the constants patterns name (build/*pattern-const*, a program's own run), so that none is
+  read off its expression here" false)
+
 (def ^:dynamic *fault*
   "rust-diff-1223: a fault planted in the type checker for a control (RF_FAULTS, build-run's rf-fault), else nil: rf-written-args, a path's
-  written arguments left out where a constant is among them or the segment is an enum's or a library struct's" nil)
+  written arguments left out where a constant is among them or the segment is an enum's or a library struct's; rf-array-order (the passes'),
+  the elements a move left in an array dropped first to last; rf-one-span, one macro's calls at one span; rf-alias-args, an alias's written
+  arguments left out; collect/*any-self*, rf-self-const" nil)
 
 (defn- written-arg
   "A path's written generic argument A as its type or constant; a type path that names a constant is a const argument (the parser's
@@ -2965,7 +2971,51 @@
           (let [sn (snapshot)]
             (when-not (try (unify v (written-arg a)) (catch Throwable _ false)) (rollback! sn))))))))
 
+(declare variant-ctor-kind)
+
+(defn type-relative-path
+  "A type-relative path expression's (or a type-relative node's) whole path: its type's segments and its own"
+  [e]
+  (let [q (:path (:qself e))] {:segs (conj (vec (:segs q)) (:seg e)) :res nil :span (:span q) :file (:file q) :krate (:krate q)}))
+
+(defn alias-ctor
+  "rust-diff-1223: a constructor's path through a type alias of the crate (`Al::<u8> { a: 1 }`, `El::B { x }`, `Dl::A(1)`): [ALIAS PREFIX RD],
+  the alias's definition, the path's segments that name it and the constructor as c/res-def gives a path's; else nil"
+  [path]
+  (when-not (:lang path)
+    (let [segs (vec (:segs path)) rd (try (c/res-def path) (catch Throwable _ nil))
+          alias-of (fn [r seg] (when (and (= :local (first r)) (= "TyAlias" (nth r 2 nil)))
+                                 (let [d (c/def-of (second r))] (when (= (:ident seg) (second (:data d))) d))))
+          head-of (fn [d] (let [t (c/type-of (:id d))] (when (and (vector? t) (= :adt (first t))) (second t))))
+          psegs (when (> (count segs) 1) (pop segs))]
+      (when (or (nil? rd) (= :unresolved (first rd)) (= "TyAlias" (nth rd 2 nil)))
+        (if-let [d (alias-of rd (peek segs))]
+          (when-let [h (head-of d)] [d segs (if (number? h) [:local h (:kind (c/def-of h))] [:ext h "Struct"])])
+          (when psegs
+            (let [sp (:span path)
+                  psp (when (vector? sp) [(nth sp 0) (nth sp 1) (nth sp 0) (+ (long (nth sp 1)) (count (str/join "::" (map :ident psegs))))])
+                  d (or (alias-of rd (peek psegs))
+                        (alias-of (try (c/res-def {:segs psegs :res (or (get c/*res* psp) (when (= 1 (count psegs)) (:res path))) :span psp}) (catch Throwable _ nil)) (peek psegs)))
+                  h (when d (head-of d)) nm (:ident (peek segs))]
+              (when h
+                (if (number? h)
+                  (when-let [v (some #(when (and (= h (:parent %)) (= "Variant" (:kind %)) (= nm (second (:data %)))) %) (c/defs))] [d psegs [:local (:id v) "Variant"]])
+                  (when-let [v (some #(when (= nm (c/path-name (:path %))) %) (:variants (get (:adts c/*si*) h)))] [d psegs [:ext (:path v) "Variant"]]))))))))))
+
+(defn- alias-ctor-ty
+  "alias-ctor's [TYPE RD], the ADT at the alias's written arguments, one not written a fresh variable"
+  [path]
+  (when-let [[d segs rd] (alias-ctor path)]
+    (let [written (when (not= *fault* "rf-alias-args") (seq (filter #(or (:ty %) (map? (:const %))) (:args (:args (peek segs))))))
+          args (loop [as (fresh-args (:id d)) ws written acc []]
+                 (cond (empty? as) acc
+                       (or (empty? ws) (c/region? (first as))) (recur (rest as) ws (conj acc (first as)))
+                       :else (recur (rest as) (rest ws) (conj acc (written-arg (first ws))))))]
+      [(shallow (erase (c/subst (c/type-of (:id d)) args))) rd])))
+
 (defn- struct-ty [e]
+  (if-let [[t rd] (alias-ctor-ty (:path e))]
+   [t (second rd) (nth t 2)]
   (let [rd (if (:lang (:path e)) (when-let [p (c/lang (:ident (first (:segs (:path e)))))] [:ext p "Struct"]) (c/res-def (:path e)))
         ;; `Self { .. }` in an impl: the impl's self type's struct, at its arguments
         rd (if (= :self-alias (first rd))
@@ -2982,7 +3032,7 @@
                (cond (#{"Struct" "Union"} k) (let [args (fresh-args id)] (unify-written-args! (:path e) args) [[:adt id args] id args])
                      (= "Variant" k) (let [args (fresh-args (:parent d))] (unify-written-args! (:path e) args) [[:adt (:parent d) args] id args])
                      :else nil))
-      nil)))
+      nil))))
 
 (defn- castable-lit?
   "An operand ExpectCastableToType reaches as a literal's expectation: a literal, under unary minus or not"
@@ -3070,7 +3120,13 @@
           :type-relative (let [_ (doseq [l (ty-consts (:qself e))] (anon-const! l true))
                                bt (body-ty (:qself e))]
                            (let [ac (atom nil)
-                                 t (or (when-not (#{:err :unknown} (first bt)) (binding [*assoc-const* ac] (probe-assoc-fn bt (:ident (:seg e))))) [:unknown])]
+                                 t (or (when-not (#{:err :unknown} (first bt)) (binding [*assoc-const* ac] (probe-assoc-fn bt (:ident (:seg e)))))
+                                       ;; rust-diff-1223: an enum's variant through an alias with arguments (`El::<u8>::A(1)`)
+                                       (when (= :path (:kind (:qself e)))
+                                         (when-let [[st rd] (alias-ctor-ty (type-relative-path e))]
+                                           (let [v (second rd)]
+                                             (if (= "fn" (variant-ctor-kind v)) [:fndef (if (number? v) (:ctor (c/def-of v)) (str v "::{constructor#0}")) (nth st 2)] st))))
+                                       [:unknown])]
                              (when (and *extra* @ac (not= :fndef (first t))) (note! e :named-const @ac))
                              (when (and *extra* (= :fndef (first t)))
                                (let [ip (impl-item-of (second t))]
@@ -3552,7 +3608,16 @@
       :lit (let [t (check-expr (:expr p) ex)] (unify t ex))
       :range (doseq [x [(:lo p) (:hi p)] :when x] (unify (check-expr x ex) ex))
       (:tuple-struct :struct :path)
-      (let [rd (if (:lang (:path p)) (when-let [lp (c/lang (:ident (first (:segs (:path p)))))] [:ext lp "Variant"]) (c/res-def (:path p)))]
+      (let [rd (if (:lang (:path p)) (when-let [lp (c/lang (:ident (first (:segs (:path p)))))] [:ext lp "Variant"]) (c/res-def (:path p)))
+            ;; rust-diff-1223: a constant's path has its expression's type, and the constant it names at its arguments (THIR's
+            ;; NamedConst); of a qualified path the trait's item alone was seen, its default value taken for the impl's in silence
+            vt (when (:value p) (binding [*facts* (atom [])] (check-expr (:value p) ex)))
+            _ (when (and vt (not (#{:unknown :err} (first vt)))) (unify ex vt))
+            rd (if (= :qpath (:kind (:value p))) [:value] rd)
+            [at ard] (when-not (:lang (:path p)) (alias-ctor-ty (:path p)))   ; (through an alias: its type, its arguments written there)
+            _ (when at (unify ex at))
+            ex (if at (shallow ex) ex)
+            rd (or ard rd)]
         ;; RF13e: `Self { .. }` (`let Self { start, end, exhausted } = self`): the impl's self type's struct at its arguments
         ;; (Res::SelfTyAlias), whichever crate's
         (when (and (= :self-alias (first rd)) (#{:struct :tuple-struct} (:kind p)) (= :adt (first (shallow (erase c/*self-ty*)))))
@@ -3565,7 +3630,7 @@
           (let [vp (let [x (second rd)] (if (re-find #"\{constructor#\d+\}$" x) (c/path-parent x) x))]
             (when-let [[t vk args] (std-struct-ty vp)]
               (unify ex t)
-              (unify-written-args! (:path p) args)
+              (when-not at (unify-written-args! (:path p) args))
               (let [fs (adt-fields vk args)]
                 (case (:kind p)
                   :tuple-struct (doseq [[sp [_ ft]] (map vector (:pats p) fs)] (check-pat sp ft env dbm))
@@ -3578,7 +3643,7 @@
         (when (and (= :local (first rd)) (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))
           (let [d (c/def-of (second rd)) t (erase (c/type-of (second rd)))]
             (unify ex t)
-            (when-let [v (and (#{:int :uint} (first (shallow t))) (some-> (:expr (:node d)) c/const-int-value))]
+            (when-let [v (and (not *pattern-values*) (#{:int :uint} (first (shallow t))) (some-> (:expr (:node d)) c/const-int-value))]
               (note! p :const-value v))
             ;; queue 600b (C6, gimli): a newtype struct's constant of an integer literal (dw!'s `DW_UT_compile: DwUt =
             ;; DwUt(0x01)`): const_to_pat's valtree, a leaf of the field's constant
@@ -3608,7 +3673,7 @@
                           (note! p :const-fields [[0 v (second (first fs))]]))))))))))
         ;; queue 600c (C6, core): a type-relative path to an inherent impl's integer constant (f32::classify's
         ;; `(0, Self::EXPONENT_MASK) =>`, a primitive's `u32::MAX =>`): the constant's type, const_to_pat's constant of its value
-        (when (and (or (nil? rd) (#{:self-alias :prim} (first rd))) (= :path (:kind p)) (>= (count (:segs (:path p))) 2))
+        (when (and (or (nil? rd) (#{:self-alias :prim} (first rd))) (= :path (:kind p)) (>= (count (:segs (:path p))) 2) (not *pattern-values*))
           (binding [*assoc-const* (atom nil)]
             (when-let [t (type-relative-value {:kind :path :path (:path p)})]
               (when-let [[d] @*assoc-const*]
@@ -3626,7 +3691,7 @@
                 adt (or (:adt (c/def-of vid)) vid)
                 args (if (and (= :adt (first ex)) (= adt (second ex))) (nth ex 2) (let [a (fresh-args adt)] (unify ex [:adt adt a]) a))
                 ;; queue 600 H4: the path's written type arguments (`let Foo::<i32>(a, b) = Default::default()`, issue-22546.rs)
-                _ (unify-written-args! (:path p) args)
+                _ (when-not at (unify-written-args! (:path p) args))
                 fs (adt-fields vid args)]
             (case (:kind p)
               :tuple-struct (doseq [[sp [_ t]] (map vector (:pats p) fs)] (check-pat sp t env dbm))
