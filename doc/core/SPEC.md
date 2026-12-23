@@ -36208,7 +36208,7 @@ are built as recommended, not ruled by the user.
   crt's FConv32, the old quieting store), and llvm-misc.ll on all three roads (masks 1, 2 and 3 by a load, an argument and a
   select), the composed one's is.fpclass of masks 1 and 2 calling `__builtin_issignaling`, which ci builds now (doc/c/SPEC.md;
   C's link had refused it by name, and composed-side dropped the refusal: it is a bar problem by its class and message now,
-  `llvm-composed-link.ll` requiring a builtin nothing implements named). Two side findings, cured: LLVM 23 prints a NaN
+  `llvm-composed-link.ll` requiring __builtin_powi, llvm.powi's on the composed path, named). Two side findings, cured: LLVM 23 prints a NaN
   constant by its payload, `+snan(0x200000)` and `+nan(0x1)` (the fraction less the quiet bit), which fp-bits refused
   (direct/float); it reads them now, a float's as the double ci holds it, and `llvm-fp-spell.ll` holds them with `+qnan`,
   `-qnan`, `+inf` and `-inf` by their bits on all three roads. And the composed path wrote a float NaN constant as a double's
