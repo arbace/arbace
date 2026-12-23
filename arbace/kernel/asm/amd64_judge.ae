@@ -27,6 +27,7 @@
 (def ^:private in-at 0x20000000)
 (def ^:private ^:dynamic *x87* "Whether x87's instructions are judged: a state then holds x87's too, in the 108 bytes of frstor and fnsave. x86i has none of them." false)
 (def ^:private ^:dynamic *control* "Whether a mutant is judged: a corner that its table no longer has is then not sought for long." false)
+(def ^:private ^:dynamic *tries* "How many times a state that traps is sought for the sides that are missing." 4)
 (def ^:private x87-at 656)
 (defn- state-size ^long [] (if *x87* 768 656))
 (def ^:private flags-at 128)
@@ -335,7 +336,8 @@
         encode (fn [ops] ((:encode a/isa) {:insn insn :ops (numbers ops) :mods (not-empty mods)}))
         met? (fn [want cm] (seq (filter (fn [[key side]] (contains? (get cm key) side)) want)))]
     (loop [tries 0 why nil]
-      (if (= tries 60) why
+      ;; (a search of x87's draws `searched` states a time, and is asked again)
+      (if (= tries (if (and want *x87*) 5 60)) why
           (let [res (try
                       (let [ops (or given (binding [*few* (boolean want)] (operands t r insn rec))) len (count (encode ops)) ops (fixed ops len) bs (encode ops)
                             back ((:decode a/isa) {:bytes bs :off 0 :addr here})
@@ -384,7 +386,7 @@
   trap gives none."
   [t insn seed pinned others]
   (when (some (fn [r] (some #(and (symbol? %) (or (re-matches #"trap|aligned|divide.*" (name %)) (and *x87* (traps-in t %)))) (concat (vals (:params r)) (tree-seq coll? seq (:body r))))) (get (:rows t) insn))
-    (let [here (+ (long code-at) (long (lead-size 1))) most (if (and *x87* (not *control*)) 40 4) c (choice t (Random. (hash [seed insn :trap])) insn [] here 1 true)]
+    (let [here (+ (long code-at) (long (lead-size 1))) most (long *tries*) c (choice t (Random. (hash [seed insn :trap])) insn [] here 1 true)]
       (if-not (map? c) [c]
         (loop [cs [c] j 0]
           (let [want (set (filter second (missing (merge-with into others (corners-of cs)) pinned))) more (when (and (< j most) (seq want)) (choice t (Random. (hash [seed insn :trap j])) insn [] here 1 true want))]
@@ -421,14 +423,22 @@
                                (let [c (one place (:mods (first cs)) :number {:number (first vs)})]
                                  (if (map? c) (recur (rest vs) (conj cs c) (after place c)) (recur (rest vs) cs place)))
                                [cs place])))
-              [cs place] (loop [j 0 cs cs place place]
+              directed (fn [tag n lacks cs place]
+                         (loop [j 0 cs cs place place]
                            (let [want (when (seq cs) (lacks cs))]
-                             (if (or (empty? want) (= j (long directed-choices))) [cs place]
+                             (if (or (empty? want) (= j (long n))) [cs place]
                                ;; as a choice that met one of these corners the other way: its modifiers and direction, and, every second time, its operands
                                (let [keys' (set (map first want)) like (vec (filter (fn [c] (some keys' (keys (corners-of [c])))) cs)) like (if (seq like) like cs)
                                      x (nth like (mod (quot j 2) (count like)))
-                                     c (one place (:mods x) [:directed j] (:direction x) want (when (odd? j) (:ops x)))]
-                                 (if (map? c) (recur (inc j) (conj cs (assoc c :direction (:direction x))) (after place c)) (recur (inc j) cs place))))))
+                                     c (one place (:mods x) [tag j] (:direction x) want (when (odd? j) (:ops x)))]
+                                 (if (map? c) (recur (inc j) (conj cs (assoc c :direction (:direction x))) (after place c)) (recur (inc j) cs place)))))))
+              [cs place] (directed :directed (if *x87* 4 directed-choices) lacks cs place)
+              ;; x87's, whose sides are rarer: what is still missing is sought for longer, first by the states that trap, which alone meet some
+              longer (and *x87* (not *control*) (seq cs) (seq (lacks cs)))
+              tc (if longer (into (vec tc) (filter map? (binding [*tries* 40] (trap-choices t insn (hash [seed :longer]) pinned (merge-with into (corners-of cs) trapped))))) tc)
+              trapped (corners-of (filter map? tc))
+              lacks (fn [cs] (missing (merge-with into (corners-of cs) trapped) pinned))
+              [cs place] (if longer (binding [*tries* 40] (directed :longer directed-choices lacks cs place)) [cs place])
               lack (when (seq cs) (lacks cs))]
           (recur more (long place) (into out cs) none (if (seq lack) (assoc gaps insn (vec (sort-by str lack))) gaps) (into traps (map #(if (map? %) % {:insn insn :why %}) tc))))
         [out none gaps traps]))))
