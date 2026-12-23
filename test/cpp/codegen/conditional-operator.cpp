@@ -14,6 +14,25 @@ int h(int c) { try { return (c > 0 ? c : throw 3L) + (c > 1 ? 10 : throw 4); } c
 catch (long l) { return -100 - (int)l; } }
 A mk(int c) { return c ? A(1) : throw 2.5; }
 int q(int c) { try { Q a(1); int v = c ? (Q(2).id, 3) : throw (Q(3), 9); return v; } catch (int i) { return i; } }
+struct R { int v; R(int x) : v(x) {} R(const R &o) : v(o.v + 100) {} int l() & { return 1; } int l() const & { return 2; } int l() && { return 3; }
+  int l() const && { return 4; } };
+struct RD : R { RD(int x) : R(x) {} }; struct Bits { int a : 4; int b; };
+template <class X> X &&mv(X &x) { return static_cast<X &&>(x); }
+template <class X, class Y> constexpr bool same = false; template <class X> constexpr bool same<X, X> = true;
+int fa1(int x) { return x + 1; } int fa2(int x) { return x + 2; }
+void functions(bool b) {
+  int (&r)(int) = b ? fa1 : fa2; int (*p)(int) = &(b ? fa2 : fa1); printf("%d %d %d %d\n", r(1), p(2), (b ? fa1 : fa2)(3), (b ? fa1 : &fa2)(4));
+  printf("%d%d\n", same<decltype(b ? fa1 : fa2), int (&)(int)>, same<decltype(b ? fa1 : &fa2), int (*)(int)>);
+}
+void categories(bool b) { // two xvalues, an lvalue and an xvalue, a const object and a temporary; bit-fields
+  R s(1), t(2); const R cs(3); RD u(4); const RD cu(5); int i = 1, j = 2; Bits bf{2, 6}; const RD &cr = u;
+  printf("%d %d %d %d\n", (b ? s : t).l(), (b ? mv(s) : mv(t)).l(), (b ? s : mv(t)).l(), (b ? cs : t).l());
+  printf("%d %d %d %d %d\n", (b ? cs : R(1)).l(), (b ? cs : mv(cs)).l(), (b ? cu : RD(9)).l(), (b ? cs : u).l(), static_cast<const R &>(u).l());
+  printf("%d%d%d%d\n", same<decltype(b ? mv(i) : mv(j)), int &&>, same<decltype(b ? mv(i) : j), int>, same<decltype(b ? bf.a : j), int &>,
+      same<decltype(b ? cs : R(1)), const R>);
+  R &&x = b ? mv(s) : mv(t); printf("%d %d\n", &x == &s, (b ? mv(s) : t).v); printf("%d %d\n", b ? bf.a : i, (b ? bf.a : bf.b) + 1);
+  const R &r = b ? static_cast<const R &>(u) : cr; printf("%d %d\n", &r == &u, r.v);
+}
 int main(int argc, char **) {
   bool t = argc > 0, n = !t; int k = 1; const int ck = 2; volatile int vk = 3; E e = e1; F f = f1; double d = 1.5;
   printf("%d %d %d %d %d\n", T(t ? k : ck), T(t ? k : k), T(t ? k : 1), T(t ? vk : k), T(static_cast<int &&>(k)));
@@ -31,4 +50,5 @@ int main(int argc, char **) {
   try { mk(0); } catch (double x) { printf("%g\n", x); }
   printf("= %d\n", q(1)); printf("= %d\n", q(0)); int z = t ? k : throw; printf("%d\n", z); const char *str = n ? throw 1 : "yes";
   printf("%s\n", str);
+  categories(t); functions(t);
 }

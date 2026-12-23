@@ -32,4 +32,19 @@ void run() { F f = f0; G g = g0; H h = h0; U u = u0; E e = e0;
   printf("%d%d%d%d%d%d\n", can<unsigned char, unsigned>, can<bool, bool>, can<char, unsigned>, can<H, unsigned>, can<short,
       unsigned long>, can<unsigned short, unsigned long>); printf("%d %d %d\n", (f <=> 1) < 0, (2 <=> f) > 0, (h <=> -1) == 0); }
 }
-int main() { operands::run(); enumerations::run(); }
+namespace constants { // a signed operand that is a constant expression narrows by its value
+const int ci = 5; constexpr int cz = 1; enum Neg { n0 = -1, n1 = 2 };
+template <int N> int h(unsigned x) { auto r = x <=> N; return r < 0 ? -1 : r > 0; }
+int o(std::strong_ordering x) { return x < 0 ? -1 : x > 0; }
+template <class T> constexpr bool minus = requires(T u) { u <=> -1; };
+template <class T> constexpr bool plus = requires(T u) { u <=> +1; };
+template <class T> constexpr bool variable = requires(T u, int i) { u <=> i; };
+void run() {
+  unsigned u = 4; unsigned long ul = 6; const int li = 3; constexpr int lc = 4; static const short ls = 5; const long ll = 7;
+  printf("%d %d %d %d %d\n", o(u <=> (1 + 1)), o(u <=> li), o(u <=> lc), o(u <=> +5), o(u <=> ls));
+  printf("%d %d %d %d %d\n", o(ul <=> ll), o(6 <=> ul), o(ci <=> u), o(u <=> cz), h<9>(u));
+  printf("%d %d %d\n", o(u <=> (int)sizeof(int)), o(u <=> (li > 2 ? 2 : -2)), o(u <=> 'a'));
+  printf("%d%d%d%d\n", minus<unsigned>, plus<unsigned>, variable<unsigned>, variable<int>);
+}
+}
+int main() { operands::run(); enumerations::run(); constants::run(); }
