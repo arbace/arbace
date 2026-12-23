@@ -35568,3 +35568,27 @@ are built as recommended, not ruled by the user.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.
+
+### 58.1 The direct road's runs
+
+§57.1's linked x86_64 -O2 modules emitted by the direct emission, linked with the layer's and musl's fragments, and run by flat's
+runner (`flatrun --nodes`), each case in a directory of its own holding a copy of the program's data, held to §57.1's
+reference on stdout, stderr, the status and the files. The rows: `test/core/kernel/llvm-direct-runs.tsv`.
+
+- **example**: both cases equal (the module §57.1's composed path could not build, the direct emitter refusing it then).
+- **minigzip**: all 12 cases equal.
+- **floats**: status, stdout, stderr and files byte for byte the composed path's (run beside it) and llvmi's, so §57.1's classes
+  hold: 8 stdout lines, 3 poison-fptoui and 5 fenv.
+- **Lua** (its linked program 4,016,881 bytes, past DIRECT_MAX_NODES, so it is run and not judged by CR2): 13 of its 17 cases
+  equal, `files` and `data-stdin` among them. §57.1's crossing (getc_unlocked's int -1 read through the lowering's `unsigned`
+  declaration, until ci-call-types-1223) is not the direct road's: the emitter calls musl's getc_unlocked with the IR's own i32
+  and compares it as i32, so io.lines stops at EOF. Four fail: `coroutines`, `metatables`, `errors` and `uncaught`, each with
+  status 139 and `flatrun: fault: longjmp to a frame that returned`: Lua's error recovery (luaD_rawrunprotected) calls setjmp,
+  `returns_twice`, which the direct emission calls as a function. ci's setjmp is a statement of its function (SjStmt, SjBody;
+  C's builder makes the call that statement and the body an `sjbody`), so the longjmp finds a frame that has returned. The
+  cure is the emitter's: a call of setjmp (or `_setjmp`, `sigsetjmp`) made its own `sj` statement and the function's body an
+  `sjbody`, as C's builder does.
+- **Cost**, floats' module, which both roads take: the direct emission makes its fragment in 0.10 to 0.17 s (three runs, warm),
+  the composed path (llvmi's lowering to C, C's read and check, C's fragment) in 3.1 to 3.8 s; the linked programs (musl's parts
+  in both) raise to 135,965 operations direct and 139,062 composed (16.3 and 16.6 million characters), the direct module's own
+  fragment 2,402 operations.
