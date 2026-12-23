@@ -453,7 +453,7 @@
        (sort-by key (:rows t)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the statements run on numbers: what §44.1 says of them, apart from any lowering. Atomic accesses as one thread's (no reservation), and
+;; the statements run on numbers: what §44.1 says of them, apart from any lowering. Atomic accesses as one thread's (its reservation A9's), and
 ;; memory a map of whole words
 
 (def ^:private two128 (.shiftLeft BigInteger/ONE 128))
@@ -488,6 +488,44 @@
               st (range (quot (long (first (types t))) 8)))))
     (assoc-in st [:mem p] (norm t v))))
 
+(defn- exclusive-exact
+  "CRS23 A8b: what one thread's reservation (A9's `reserved`, :reserved) leaves to the implementation, refused by name so that `run` is
+  exact (rv-crs23-a9 phase 2, P2-3). While a reservation is held: a store-exclusive to another address, or of another size than the
+  load-exclusive that made it (its bits kept beside it, :reserved-size), the Arm ARM's CONSTRAINED UNPREDICTABLE; and one after a plain
+  store, an rmw or a cas that wrote a marked byte (:reserved-touched), where whether the monitor clears is IMPLEMENTATION DEFINED. A
+  store-exclusive with no reservation fails, as `reserved` says. The statement S of the state ST, before `run` takes it: [ST S], a reserve
+  access whose value goes to the zero register, (do E), taken as a temporary's, which A9's `run` refuses (\"no reserve-load\"). EV: run's
+  evaluation, a cell read as it was before the statements."
+  [ev st s]
+  (let [s (if (and (seq? s) (= 'do (first s)) (seq? (second s)) ('#{reserve-load reserve-store} (first (second s))))
+            (list 'let (list 'tmp ::zero) (second s))
+            s)
+        e (first (filter #(and (seq? %) ('#{reserve-load reserve-store} (first %))) (tree-seq seq? seq s)))
+        ;; a write of a T at an address: [T ADDRESS]
+        w (when (and (seq? s) (contains? st :reserved) (:reserved-size st))
+            (case (first s)
+              st [(nth s 1) (nth s 2)]
+              atomic-store [(nth s 1) (nth s 3)]
+              (some #(when (seq? %) (case (first %) rmw [(nth % 2) (nth % 4)] cas [(nth % 1) (nth % 3)] nil)) (tree-seq seq? seq s))))
+        bytes (fn [t] (quot (long (first (types t))) 8))
+        done #(dissoc % :reserved-size :reserved-touched)]
+    [(cond (or (:trap st) (:goes st)) st
+           w (let [[t p] w a (long (ev st p)) r (long (:reserved st))]
+               (if (and (< a (+ r (quot (long (:reserved-size st)) 8))) (< r (+ a (long (bytes t))))) (assoc st :reserved-touched true) st))
+           (= s '(reserve-clear)) (done st)
+           (nil? e) st
+           (= 'reserve-load (first e)) (-> st (assoc :reserved-size (first (types (second e)))) (dissoc :reserved-touched))
+           (not (and (contains? st :reserved) (:reserved-size st))) (done st)
+           :else (let [p (ev st (nth e 3)) bits (first (types (second e)))]
+                   (cond (not= p (:reserved st))
+                         (refuse :exclusive "a store-exclusive to another address than its load-exclusive's (constrained unpredictable)")
+                         (not= bits (:reserved-size st))
+                         (refuse :exclusive "a store-exclusive of another size than its load-exclusive (constrained unpredictable)")
+                         (:reserved-touched st)
+                         (refuse :exclusive "a store-exclusive after a plain store to its marked bytes (implementation defined: whether the monitor clears)")
+                         :else (done st))))
+     s]))
+
 (defn- extreme "An atomic max or min of one thread: the greater or the lesser of A and B as the type T means them." [w t a b]
   (let [c (.compareTo (exact t a) (exact t b))] (norm t (if (= w 'max) (if (neg? c) b a) (if (neg? c) a b)))))
 (defn- ev-float "A float word's [NUMBER FLAGS] on numbers." [ev st e]
@@ -496,13 +534,12 @@
 
 (defn- reserved
   "A9: one thread's exclusive access E: [STATE VALUE]. The reservation, :reserved, is the address the last reserve-load read; a reserve-store
-  ends it, done (0); without one it is not done (1). One of another address or size than its load's is CONSTRAINED UNPREDICTABLE, and refused."
+  ends it, done (0) when it is of its address, not done (1) otherwise."
   [ev st [h t _ p x]]
   (let [p (ev st p)]
-    (cond (= h 'reserve-load) [(assoc st :reserved [p (first (types t))]) (fetch st t p)]
-          (nil? (:reserved st)) [st 1]
-          (not= [p (first (types t))] (:reserved st)) (refuse :run "a reserve-store of another address or size than its reserve-load's: " p " as " t)
-          :else [(dissoc (store st t p (ev st x)) :reserved) 0])))
+    (cond (= h 'reserve-load) [(assoc st :reserved p) (fetch st t p)]
+          (= p (:reserved st)) [(dissoc (store st t p (ev st x)) :reserved) 0]
+          :else [(dissoc st :reserved) 1])))
 
 (defn run
   "The state after the statements SS, from the state S: {CELL NUMBER, :mem {ADDRESS NUMBER}}; a u128 cell's number not negative. Memory
@@ -577,7 +614,7 @@
                        br (if (zero? (long (ev st a))) st (assoc st :goes b))
                        (goto call ret) (assoc st :goes (ev st a))
                        (refuse :run "no " h)))))]
-    (dissoc (reduce step s ss) :tmp)))
+    (dissoc (reduce (fn [st s] (let [[st s] (exclusive-exact ev st s)] (step st s))) s ss) :tmp)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the sample
