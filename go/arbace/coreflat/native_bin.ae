@@ -470,6 +470,10 @@
     (return out nil)))
 
 (go/func headOf "headOf is a code command without its region, tail its text from its attributes on.\n" [^string tail] :results [(* Op) error]
+  (let [q (newOpReader tail)
+        o (addr (lit Op :Name "core.code"))]
+    (when (and (.keys q o) (== (.-i (.-r q)) (len tail)))
+      (return o nil)))
   (let [(values xs err) (Read (+ "(op [] core.code []" tail))]
     (when (!= err nil)
       (return nil err))
@@ -502,10 +506,10 @@
     ^{:tag string} text))
 
 (go/method build "build reads the command and gives the Code its body, as the load of a whole unit does. The seal held it to the image: one that\ndoes not agree now is not the program sealed.\n" ^ci/Stmt [^{:tag (* lazyBody)} b]
-  (let [(values xs err) (Read (.-text b))]
+  (let [(values o _ err) (.next (newOpReader (.-text b)))]
     (when (!= err nil)
       (panic (fmt/Sprintf "coreflat: native: function %d: %v" (.-Fn (.-f b)) err)))
-    (.body (.-fl b) (ToOp (aget xs 0)) (.-code b))
+    (.body (.-fl b) o (.-code b))
     (when (or (== (.-body (.-f b)) nil) (!= (.-Body (.-code b)) (conv ci/Stmt (.-body (.-f b)))))
       (panic (fmt/Sprintf "coreflat: native: function %d (%s) does not agree with the image sealed with its unit: %s" (.-Fn (.-f b)) (.-Name (.-f b)) (.-why (.-f b)))))
     (set! (.-lazy (.-f b)) nil)
@@ -523,21 +527,25 @@
         (set! fs (append fs f))))
     (sort/Slice fs (fn ^bool [^int i ^int j] (return (< (aget (.-place (aget fs i)) 0) (aget (.-place (aget fs j)) 0)))))
     (return (.load fl (fn []
-                        (let [pos 0
-                              first 1
+                        (let [q (newOpReader text)
+                              n 0
+                              ;; the commands from where the reader is to the place to
                               piece (fn [^int to]
-                                      (let [(values forms err) (Read (subslice text pos to))]
-                                        (when (!= err nil)
-                                          (fail "%v" err))
-                                        ;; the header, the first form, is no command
-                                        (range [i x (subslice forms (min first (len forms)))]
-                                          (.Top fl (ToOp x) i))
-                                        (set! first 0)))]
+                                      (set! (.-s (.-r q)) (subslice text 0 to))
+                                      (while true
+                                        (let [(values o end err) (.next q)]
+                                          (when (!= err nil)
+                                            (fail "%v" err))
+                                          (when end
+                                            (return))
+                                          (.Top fl o n)
+                                          (inc! n))))]
+                          (.header q)
                           (range [_ f fs]
                             (let [at (aget (.-place f) 0)
                                   end (+ at (aget (.-place f) 1))]
                               (piece at)
-                              (set! pos end)
+                              (set! (.-i (.-r q)) end)
                               (let [(values o err) (headOf (subslice text (+ at (aget (.-place f) 2)) end))]
                                 (when (!= err nil)
                                   (fail "%v" err))
