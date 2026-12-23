@@ -1246,3 +1246,13 @@ On the Mac, arm64: bound-sample compiled, every case held, every control refused
 **refs-own-design-1222** (f4d35d8e5, the Mac; doc/core/REFS-OWNERSHIP.md). The user ruled on 2026-12-22 that shared references (`&Cell<T>`) belong to this goal and ownership (`Box`) to a later stage; this prepares that stage, and builds nothing. Counted over 69 corpus programs: of the 254 pointer parameters Rust cannot borrow, 69 take an object of the heap or a pointer read from a structure, and one rule (a pointer read from memory) stops them; without it the parameters with a shape go from 40 to 84 of 283. Five slices, about 13 hours; five decisions, OWN-D1 to OWN-D5, none ruled.
 
 Its one real program written by hand in Rust, compcert's binarytrees.c with owned trees, ran here with rustc 1.99.1, optimized and with debug assertions, without a warning: status 0 and gcc 15.2's 254 bytes both times; its negative, one tree with two holders, is refused by rustc (E0382).
+
+## 2026-12-23 00:26 UTC: leftovers-last-1222 lands, part one: tools that start nothing unasked
+
+The sweep of the reports (leftovers-1222) had left nine rows without an owner; four of them (aae51f986, read in full by me before the landing):
+
+- **bin/arbace-go and bin/core-kernel start nothing that was not asked for.** `bin/arbace-go --help`, or a mistyped option, was taken for the program's own argument and built a missing executable for it, outside the heavy lock; `bin/core-kernel` without a verb ran the whole check. Both print their usage with status 2 now, before anything is built; the whole check is `bin/core-kernel all`, the gate's step and the Makefile with it. Two tests, on trees whose tools are stubs.
+- **Two runs of a compiled JavaScript program at once** each have a directory of their own (they shared one, so that a run could remove the other's units, or run the other's program); managed-js-runs-test holds it.
+- **What is loaded is what was meant**: `bin/pyi runtime from-source` loads _bz2's glue from the checkout as an interpreted runtime loads it and tells it from the executable's copy; core-js-sample holds test/core/bound/arity.jsir to jsi's lowering of today; java-judge-test runs a class over arbace.lang.AFn by run.ae (cured on main before, unheld until now).
+
+At the landing: arbace-go-usage-test 19 checks, core-kernel-help-test, managed-js-runs-test, first-build-test and java-judge-test (34 checks) all ok.
