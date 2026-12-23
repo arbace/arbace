@@ -4667,8 +4667,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   its path names (`path-const`; `S::MIN..=0` was i32::MIN whatever S's, and `m::MAX` u8::MAX, with no word), a reference's not peeled
   (pat.rs, `AdjustMode::Pass`), its value, where it is no scalar or literal, written as a pattern (`const-pattern`: literals, integer arithmetic, casts, constructors,
   tuples, arrays, references, other constants; another refused by name: a const fn's call, a float's MIN). Left: rustc's E0658 of a
-  qualified path before a struct or tuple pattern's fields. `std_hidden.ae`'s head holds the sha256 of the std-iface.edn whose impl
-  numbers it names; bin/rust-front compares it with the pin. The judge: b85 to b89b (c2r_mutability_controls).
+  qualified path before a struct or tuple pattern's fields. The judge: b85 to b89b (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
