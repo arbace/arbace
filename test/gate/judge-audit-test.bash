@@ -220,6 +220,15 @@ must pass "cgo-sample's bar: vet ran" "" bar cgo "^  awk .*run=(differs|no-build
 must fail "cgo-sample's bar: vet did not run" "go vet did not run" bar cgo "^  awk .*run=(differs|no-build)" "$(cg -1/3)\n"
 for s in cgo c2r; do n=$((n + 1)); if grep -q "^  rows_whole \"core.kernel $s-sample\" \"\$cw/all.txt\" \"\$cw/rows.tsv\" || rc=1" "$L/$s"; then echo "ok   $s-sample: its list held to its rows"; else fail=1; echo "FAIL $s-sample: its list not held to its rows"; fi; done
 
+# cgo's two runs (cgo_same, judges-named-3-1223): the same run of the program is equal, its own fault included; two equal crashes are not
+cgos() { eval "$(grep '^cgo_same()' "$L/cgo")"; eval "$(body "$L/cgo" cgo_crashed)"; cgo_same "$1" "$2" || { echo "not the same"; return 1; }; }
+must pass "cgo_same: one output" "" cgos $'0\tab\t3\t' $'0\tab\t3\t'
+must pass "cgo_same: one fault of the program's" "" cgos $'139\tab\t3\tciaot: fault: segmentation fault in f' $'139\tab\t3\tcirun: fault: segmentation fault in g'
+must fail "cgo_same: two runs killed" "not the same" cgos $'killed\tab\t0\t' $'killed\tab\t0\t'
+must fail "cgo_same: two runs out of their budget" "not the same" cgos $'timeout\tab\t0\t' $'timeout\tab\t0\t'
+must fail "cgo_same: two equal panics" "not the same" cgos $'2\tab\t0\tpanic: x' $'2\tab\t0\tpanic: x'
+must fail "cgo_same: the runner's internal error twice" "not the same" cgos $'70\tab\t0\tciaot: internal: x' $'70\tab\t0\tcirun: internal: x'
+
 # ---- c2r-refs: no mutant raised
 muts() { root=$t work=$t/cr; eval "$(body "$L/c2r-refs" c2r_refs_mutants)"; arbace_tool() { : > "$work/c2r-refs/mutants/mutants.tsv"; }; c2r_refs_mutants; }
 must fail "c2r-refs --mutants: none raised" "no mutant raised" muts
