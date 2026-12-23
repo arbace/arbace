@@ -21,7 +21,7 @@
 # assembly the unsafety check passes and MIR building refuses); `// expect: ready` a positive control (queue 827's twins): the
 # front must leave it ready (`control: ready, as it must`, then run as any probe), else FAIL and the exit 1. `// expect: line
 # WORDS`: the run-built line holds WORDS, whatever it says (queue 827's u23: an inline const the unsafety check passes and
-# codegen refuses, rust-front's const evaluation's gap).
+# codegen refuses, rust-front's const evaluation's gap). `// expect: status N` (rust-tools-1222's h4): it runs, and exits N.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$root"
@@ -90,9 +90,17 @@ for n in "${names[@]}"; do
     if grep -q "^run-built: $n: ready$" "$bw/batch.log"; then echo "$n	control: ready, as it must"
     else echo "$n	control: FAIL (not ready: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1))"; ctl=1; continue; fi
   fi
+  if grep -q '^// expect: status ' "${srcs[$n]}" && ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log" 2>/dev/null; then
+    echo "$n	control: FAIL (not run: $(grep -hE "^(run-built: $n:|ci-batch: $n) " "$bw/batch.log" "$bw/ci-batch.log" 2>/dev/null | head -1))"; ctl=1; continue
+  fi
   if ! grep -q "^run-built: $n: ready$" "$bw/batch.log"; then echo "$n	front: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)"; continue; fi
   if ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log"; then echo "$n	ci: $(grep "^ci-batch: $n " "$bw/ci-batch.log" | head -1)"; continue; fi
   (ulimit -t 20; PATH=$stubs:$PATH "$cirun" "$bw/$n/$n.nodes" > "$bw/$n/ours.out" 2> "$bw/$n/ci.log"); st=$?
+  if exp=$(sed -n 's|^// expect: status ||p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
+    if [ "$st" = "$exp" ]; then echo "$n	control: status $st, as it must"
+    else echo "$n	control: FAIL (status $st, not $exp: $(head -1 "$bw/$n/ci.log" | cut -c1-120))"; ctl=1; fi
+    continue
+  fi
   echo "$n	ran: status $st, stdout $(wc -c < "$bw/$n/ours.out") bytes: $(head -c 80 "$bw/$n/ours.out" | tr '\n' '|')$(head -1 "$bw/$n/ci.log" | cut -c1-120 | sed 's/^./; &/')"
 done
 echo "stub calls: $(wc -l < "$stubs/stubs.log")"

@@ -5,11 +5,19 @@
 # evaluator, the two runs compared (status, output, error output), and each side judged by llvmi's own judge against
 # test/llvm/check-eval-linux-amd64.edn. The Rust programs (rust:NAME, a member of the committed pack test/rust/ir/synthetic.tar.xz)
 # are linked with test/core/kernel/llvm-rust-std.ll, and held to rustc's recorded status and standard output
-# (test/rust/ref-rustc-1.99.1.edn). A module that names C++'s or Rust's lowered runtime is refused by that name (unresolved).
+# (test/rust/ref-rustc-1.99.1.edn). A module that names C++'s or Rust's lowered runtime is refused by that name (unresolved),
+# but with --runtime, which links it with that runtime, emitted directly from its pinned IR (arbace.kernel.llvm.rtlib, §34).
 #
 # Usage: bin/core-kernel llvm-native [--corpus C,...] [--only LIST] [--no-controls]
 #          the runs: LIST a file of ids (default test/core/kernel/llvm-native-sample.txt; with --corpus, the whole corpora), then
 #          the controls
+#        bin/core-kernel llvm-native --runtime [--only LIST] [--no-controls]
+#          the runs of programs linked with C++'s and Rust's runtimes: LIST a file of ids, cpp:CORPUS/NAME (cppi's recorded programs:
+#          samples, runtime, gxx-dg-run), rust-std:CORPUS/NAME (rsi's: eval, synthetic) or a fixture (default
+#          test/core/kernel/llvm-native-runtime.txt), each held to its crop's record; the runtime's units emitted at their first use at
+#          a key (.tmp/ci-runtime/direct-KIND-KEY), the machine code kept by function (ARBACE_NATIVE_STORE, .tmp/ci-runtime/direct-native), the packs fetched by pin when the store lacks them; then its own controls
+#        bin/core-kernel llvm-native --runtime-keys
+#          no run and no library made but one unit's: the controls of the libraries' key (bin/lib/core/llvm-native-runtime-keys; within 2 GiB)
 #        bin/core-kernel llvm-native --census [--isa ISA,...] [--corpus C,...] [--only LIST] [--rust]
 #          no run: what the emitter takes, refuses and steps, over the corpora (default all of llvmi's), --rust the packs of
 #          Rust's programs in place of them; writes census-rows.tsv, census-units.tsv, census.tsv
@@ -22,7 +30,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/budget-run.bash"   # budget_run: the runs' timeouts (leftovers-1222 row 33)
 cd "$root" || exit 1
 lw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/llvm-native} th=${CORE_KERNEL_THREADS:-1} jobs=${CORE_KERNEL_JOBS:-2} rc=0
-corpora= only= census= isas= rust= controls=1
+corpora= only= census= isas= rust= controls=1 runtime= keys=
 flat_exe=$root/.tmp/core-flat/flatrun
 case $(uname -m) in x86_64) isa=${CORE_KERNEL_ISA:-amd64} ;; *) isa=${CORE_KERNEL_ISA:-arm64} ;; esac
 while [ $# -gt 0 ]; do
@@ -32,21 +40,47 @@ while [ $# -gt 0 ]; do
     --census) census=1; shift ;;
     --isa) isas=$2; shift 2 ;;
     --rust) rust=1; shift ;;
+    --runtime) runtime=1; shift ;;
+    --runtime-keys) keys=1; shift ;;
     --no-controls) controls=; shift ;;
-    *) sed -n '12,22p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '13,29p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
 done
 export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-6GiB}
 . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
 . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
 rm -rf "${lw:?}"; mkdir -p "$lw"
-nat() { arbace_tool -p "$root/test" -m arbace.kernel.llvm.native "$@"; }
+. "$root/bin/lib/code-stamp.bash" # what the images' emitter's key names (§35.2)
+nat() { ARBACE_CODE_STAMP=${ARBACE_CODE_STAMP:-$(arbace_code_stamp "$root:$root/test")} arbace_tool -p "$root/test" -m arbace.kernel.llvm.native "$@"; }
 
 # rust_pack CORPUS: the committed pack unpacked at its pin into $lw/rs/CORPUS
 rust_pack() {
   mkdir -p "$lw/rs/$1"; tar -xJf "$root/test/rust/ir/$1.tar.xz" -C "$lw/rs/$1" || return 1
   (cd "$lw/rs/$1" && sha256sum --quiet -c "$root/test/rust/ir/$1.sha256") || { echo "core-kernel llvm-native: the pack $1 is not its pin" >&2; return 1; }
 }
+
+# pack PIN: a pinned pack unpacked (fetched by its pin when the store lacks it): prints the directory of its members
+pack() {
+  local u
+  u=$(oracle_unpack "$1" 2> "$lw/unpack.err") || { "$root/bin/oracle-records" fetch "$(oracle_pin_name "$1")" > "$lw/fetch.log" 2>&1; u=$(oracle_unpack "$1") || return 1; }
+  echo "$u/$(oracle_pin_name "$1")"
+}
+rts=
+if [ -n "$runtime" ]; then
+  . "$root/test/oracle-records/oracle.bash"
+  [ -z "$corpora$census" ] || { echo "core-kernel llvm-native: --runtime takes no --corpus and no --census" >&2; exit 2; }
+  [ -n "$only" ] || only=$root/test/core/kernel/llvm-native-runtime.txt
+fi
+
+if [ -n "$keys" ]; then
+  . "$root/test/oracle-records/oracle.bash"
+  d=$(pack "$root/test/cpp/records/cpp-runtime-ir.sha256") || exit 1
+  printf 'c++11/ctype_configure_char.cc\t%s\n' "$d/c++11/ctype_configure_char.cc/x.ll" > "$lw/small.units"
+  printf 'libsupc++/bad_alloc.cc\t%s\n' "$d/libsupc++/bad_alloc.cc/x.ll" > "$lw/more.units"
+  . "$root/bin/lib/core/llvm-native-runtime-keys"
+  echo "core.kernel llvm-native: the runtimes' keys: $([ "$rc" = 0 ] && echo ok || echo FAILED)"
+  exit $rc
+fi
 
 if [ -n "$census" ]; then
   if [ -n "$rust" ]; then
@@ -71,36 +105,63 @@ fi
 
 "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
 if [ -z "$only" ] && [ -z "$corpora" ]; then only=$root/test/core/kernel/llvm-native-sample.txt; fi
-if [ -n "$only" ]; then awk '!/^#/ && NF { print $1 }' "$only" > "$lw/only"; awk '!/^#/ && NF > 1 { print $1 "\t" $2 }' "$only" > "$lw/expect"; else : > "$lw/expect"; fi
+if [ -n "$only" ]; then awk '!/^#/ && NF { print $1 }' "$only" > "$lw/only"; awk '!/^#/ && NF > 1 { i = $1; w = $2; $1 = $2 = ""; sub(/^ +/, ""); print i "\t" w "\t" $0 }' "$only" > "$lw/expect"; else : > "$lw/expect"; fi
 # the modules: llvmi's by its packs, a fixture (fixture:NAME, test/core/kernel/NAME.ll), a Rust program (rust:NAME)
 : > "$lw/modules.tsv"
-if [ -n "$corpora" ] || grep -qv '^\(rust\|fixture\):' "$lw/only"; then
+if [ -n "$corpora" ] || grep -qv '^\(rust\|fixture\|cpp\|rust-std\):' "$lw/only"; then
   "$root/bin/llvmi" modules --corpus "${corpora:-ee,c-O0,c-O2,cpp,tx-O0,tx-O2}" "$lw/mods" > "$lw/modules.log" 2>&1 || { cat "$lw/modules.log" >&2; exit 1; }
   if [ -n "$only" ]; then awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/only" "$lw/mods/modules.tsv"
   else cat "$lw/mods/modules.tsv"; fi > "$lw/llvmi.tsv"
 else : > "$lw/llvmi.tsv"; fi
 cut -f1,2 "$lw/llvmi.tsv" >> "$lw/modules.tsv"
 if [ -n "$only" ]; then
-  if grep -q '^rust:' "$lw/only"; then rust_pack synthetic || exit 1; fi
+  if grep -q '^rust:\|^rust-std:synthetic/' "$lw/only"; then rust_pack synthetic || exit 1; fi
+  if grep -q '^rust-std:eval/' "$lw/only"; then rust_pack samples || exit 1; fi
+  if [ -n "$runtime" ]; then
+    # the runtimes' units, in the packs' order by name (compiler_builtins linked last by rtlib's rule)
+    d=$(pack "$root/test/cpp/records/cpp-runtime-ir.sha256") || exit 1
+    (cd "$d" && find . -name x.ll | LC_ALL=C sort) | awk -v d="$d" '{ f = substr($0, 3); u = f; sub(/\/x\.ll$/, "", u); print u "\t" d "/" f }' > "$lw/cxx.units"
+    d=$(pack "$root/test/rust/records/rust-std-ir.sha256") || exit 1
+    (cd "$d" && find . -name '*.ll' | LC_ALL=C sort) | awk -v d="$d" '{ f = substr($0, 3); u = f; sub(/\.ll$/, "", u); print u "\t" d "/" f }' > "$lw/rust.units"
+    rts="cxx=$lw/cxx.units,rust=$lw/rust.units"
+    # the machine code kept too, a function by its key (CR12-P76): the runtimes' numbers are fixed, so a function's is every program's
+    export ARBACE_NATIVE_STORE=${ARBACE_NATIVE_STORE:-$root/.tmp/ci-runtime/direct-native}
+    cpps=$(pack "$root/test/cpp/records/cpp-ir-samples.sha256") || exit 1
+    if grep -q '^cpp:gxx-dg-run/' "$lw/only"; then cppg=$(pack "$root/test/cpp/records/cpp-ir-gxx-dg-run.sha256") || exit 1; fi
+  fi
   while IFS= read -r id; do
     case $id in
       rust:*) printf '%s\t%s,%s\n' "$id" "$lw/rs/synthetic/test%rust%synthetic%${id#rust:}.rs/x.ll" "$root/test/core/kernel/llvm-rust-std.ll" ;;
+      cpp:gxx-dg-run/*) [ -z "$runtime" ] || printf '%s\t%s\n' "${id//\//%}" "$cppg/${id#cpp:}/x.ll" ;;
+      cpp:samples/io) [ -z "$runtime" ] || printf '%s\t%s\t%s\n' "${id//\//%}" "$cpps/${id#cpp:}.cpp/x.ll" "${controls:+link:no-ctors}" ;;
+      cpp:*) [ -z "$runtime" ] || printf '%s\t%s\n' "${id//\//%}" "$cpps/${id#cpp:}.cpp/x.ll" ;;
+      rust-std:*) d=${id#rust-std:}; case $d in eval/*) c=samples ;; *) c=synthetic ;; esac
+        d="$lw/rs/$c/test%rust%${d//\//%}.rs"; [ -z "$runtime" ] || printf '%s\t%s,%s\n' "${id//\//%}" "$d/x.ll" "$d/shim.ll" ;;
       fixture:llvm-bits) printf '%s\t%s\t%s\n' "$id" "$root/test/core/kernel/llvm-bits.ll" bits-smear,bits-step ;; # its controls' images
       fixture:llvm-rust-intrin) printf '%s\t%s\t%s\n' "$id" "$root/test/core/kernel/llvm-rust-intrin.ll" emit:bitrev-pairs+fpsat-max+wide-ssub ;;
-      fixture:*) printf '%s\t%s\n' "$id" "$root/test/core/kernel/${id#fixture:}.ll" ;;
+      fixture:llvm-rt-eh) printf '%s\t%s\t%s\n' "$id" "$root/test/core/kernel/llvm-rt-eh.ll" \
+        "${controls:+link:eh=drop-cleanup,link:swap=_ZNSt13runtime_errorC1EPKc=_ZNSt13runtime_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE}" ;;
+      fixture:*) f=$root/test/core/kernel/${id#fixture:}; printf '%s\t%s\n' "$id" "$f.ll$([ ! -f "$f-2.ll" ] || echo ",$f-2.ll")" ;; # (its second module)
     esac
   done < "$lw/only" >> "$lw/modules.tsv"
   while IFS= read -r id; do
-    cut -f1 "$lw/modules.tsv" | grep -qxF "$id" || { echo "   FAIL $id: no such module"; rc=1; }
+    cut -f1 "$lw/modules.tsv" | grep -qxF "${id//\//%}" || { echo "   FAIL $id: no such module"; rc=1; }
   done < "$lw/only"
 fi
 t0=$(date +%s)
-nat units "$root" "$lw" "$lw/modules.tsv" "$th" "$isa" || rc=1
+nat units "$root" "$lw" "$lw/modules.tsv" "$th" "$isa" ${rts:+"$rts"} || rc=1
 awk -F'\t' '$2 == "ok" { print $1 }' "$lw/units.tsv" > "$lw/ok.txt"
-# a module the list says is refused, by its status
-while IFS=$(printf '\t') read -r id w; do
-  g=$(awk -F'\t' -v i="$id" '$1 == i { print $2 ": " $3 }' "$lw/units.tsv")
-  if [ "${g%%:*}" = "$w" ]; then echo "   ok   $id: $g"; else echo "   FAIL $id: not $w: $g"; rc=1; fi
+# each image sealed with its unit, ID.bin: every function checked here, once; the run loads its bytes (§35), the text beside it the record,
+# and the image asked to be that text's, by the emitter of the key beside it
+while IFS= read -r id; do
+  rm -f "$lw/nodes/$id.bin"
+  "$flat_exe" --native-seal "$lw/nodes/$id.img" "$lw/nodes/$id.bin" "$lw/nodes/$id.core" > "$lw/nodes/$id.seal" 2>&1 \
+    && "$flat_exe" --native-of "$lw/nodes/$id.img" "$lw/nodes/$id.bin" >> "$lw/nodes/$id.seal" 2>&1 || { echo "   FAIL $id: not sealed: $(tail -1 "$lw/nodes/$id.seal")"; rc=1; }
+done < "$lw/ok.txt"
+# a module the list says is refused, by its status and, when the list gives one, a part of its reason
+while IFS=$(printf '\t') read -r id w p; do
+  g=$(awk -F'\t' -v i="${id//\//%}" '$1 == i { print $2 ": " $3 }' "$lw/units.tsv")
+  if [ "${g%%:*}" = "$w" ] && [[ $g == *"$p"* ]]; then echo "   ok   $id: $g"; else echo "   FAIL $id: not $w${p:+ ($p)}: $g"; rc=1; fi
 done < "$lw/expect"
 
 # run1 SIDE ID OUT-DIR [FLAG...]: one run as bin/llvmi's run1 does it (an empty standard input, llvmi's environment and arguments)
@@ -119,7 +180,7 @@ run1() {
   rm -rf "$rd"
 }
 side1() { # SIDE ID
-  if [ "$1" = native ]; then run1 native "$2" "$lw/native" --native "$lw/nodes/$2.img" --native-report "$lw/nodes/$2.report" --native-census "$lw/nodes/$2.census"
+  if [ "$1" = native ]; then run1 native "$2" "$lw/native" --native-sealed-only --native "$lw/nodes/$2.bin" --native-report "$lw/nodes/$2.report" --native-census "$lw/nodes/$2.census"
   else run1 eval "$2" "$lw/eval"; fi
 }
 awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/ok.txt" "$lw/llvmi.tsv" > "$lw/taken.tsv"
@@ -144,16 +205,37 @@ while IFS= read -r id; do
   steps=$(awk -F'\t' '{ s += $5 } END { print s + 0 }' "$lw/nodes/$id.census") fns=$(awk -F'\t' '$3 == "native" && $4 !~ /; 0 entries/' "$lw/nodes/$id.report" | wc -l)
   bad=$(awk -F'\t' '$3 == "refused-load"' "$lw/nodes/$id.report" | wc -l)
   v=ok; [ "$e" = "$n" ] && [ -n "$e" ] || v="differs: native $(tr '\t' ' ' <<< "$n"), the evaluator $(tr '\t' ' ' <<< "$e")"
+  # a runtime's function that was not emitted, reached by the run: its body wrote its name (arbace.kernel.llvm.emit's absent-text, Rust's rsi_not_lowered)
+  stub=$(grep -aoE -m1 '^arbace: .* was not emitted \(.*|^rsi: .*not lowered.*' "$lw/native/out/$id.err")
+  [ -z "$stub" ] || v="refused by the function: $stub"
   [ "$bad" = 0 ] || v="$bad functions refused by the loader's check"
   case $id in
     rust:*) w=$(grep -F "\"test/rust/synthetic/${id#rust:}.rs\"" "$root/test/rust/ref-rustc-1.99.1.edn" | sed 's/.*:status \([^ ]*\) :stdout "\([0-9a-f]*\)".*/\1 \2/')
             [ "$(cut -f1,2 <<< "$n" | tr '\t' ' ')" = "$w" ] || v="not rustc's recorded run ($w): $(cut -f1,2 <<< "$n" | tr '\t' ' ')" ;;
-    fixture:*) sed -n 's/^;   //p' "$root/test/core/kernel/${id#fixture:}.ll" | cmp -s - "$lw/native/out/$id.out" && [ "$(cut -f1 <<< "$n")" = 0 ] || v="not the fixture's own lines" ;;
+    rust-std:*) w=${id#rust-std:}; w=$(grep -F "\"test/rust/${w/\%//}.rs\"" "$root/test/rust/ref-rustc-1.99.1.edn" | sed 's/.*:status \([^ ]*\) :stdout "\([0-9a-f]*\)".*/\1 \2/')
+            [ "$(cut -f1,2 <<< "$n" | tr '\t' ' ')" = "$w" ] || v="not rustc's recorded run ($w): $(cut -f1,2 <<< "$n" | tr '\t' ' ')" ;;
+    cpp:gxx-dg-run*) [ "$(cut -f1 <<< "$n")" = 0 ] || v="not g++'s recorded run (status 0): $(cut -f1 <<< "$n")" ;;
+    cpp:*) # cppi's golden files: NAME.expect, NAME.cpp.expectrc (0), NAME.expect-stderr
+      w=${id#cpp:}; case $w in samples%*) w=$root/test/cpp/samples/${w#samples%} ;; *) w=$root/test/cpp/runtime/samples/${w#runtime%} ;; esac
+      if [ -f "$w.cpp.expectrc" ]; then d=$(cat "$w.cpp.expectrc"); else d=0; fi
+      [ "$(cut -f1 <<< "$n")" = "$d" ] || v="status $(cut -f1 <<< "$n"), not the record's $d"
+      if [ -f "$w.expect" ]; then cmp -s "$w.expect" "$lw/native/out/$id.out" || v="not the record's output"; else [ ! -s "$lw/native/out/$id.out" ] || v="an output the record has not"; fi
+      if [ -f "$w.expect-stderr" ]; then cmp -s "$w.expect-stderr" "$lw/native/out/$id.err" || v="not the record's error output"; fi ;;
+    fixture:*) # what its header says it gives: its output (;   ), its status (;=  N, else 0), and a part of its error output's last line (;!  )
+      f=$root/test/core/kernel/${id#fixture:}.ll w=$(sed -n 's/^;=  //p' "$f") p=$(sed -n 's/^;!  //p' "$f"); w=${w:-0}
+      if [ -n "$p" ]; then stub=$(tail -1 "$lw/native/out/$id.err"); [ "$bad" = 0 ] && [ "$e" = "$n" ] && v=ok; fi # (the refusal is what it must give)
+      if [ "$v" = ok ]; then
+        sed -n 's/^;   //p' "$f" | cmp -s - "$lw/native/out/$id.out" || v="not the fixture's own lines"
+        [ "$(cut -f1 <<< "$n")" = "$w" ] || v="status $(cut -f1 <<< "$n"), not the fixture's $w"
+        [ -z "$p" ] || grep -qF -e "$p" <<< "$stub" || v="not the fixture's way out: $stub"
+      fi ;;
   esac
+  # past the case, whose branches may say ok of their own
+  [ "$(head -1 "$lw/nodes/$id.report" | cut -f3)" = sealed ] || v="its image not loaded by its seal"
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(cut -f1 <<< "$n")" "$fns" "$steps" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/eval/all.tsv")" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/native/all.tsv")" >> "$lw/native.tsv"
   if [ "$v" = ok ]; then echo "   ok   $id: status $(cut -f1 <<< "$n"), $fns functions run natively, $steps steps"; else echo "   FAIL $id: $v"; rc=1; fi
 done < "$lw/ok.txt"
-[ -z "$controls" ] || . "$root/bin/lib/core/llvm-native-controls"
+if [ -n "$controls" ]; then . "$root/bin/lib/core/llvm-native${runtime:+-runtime}-controls"; fi
 awk -F'\t' '{ n++; s += $4; e += $5; t += $6 } END { printf "core.kernel llvm-native: %d modules run natively, %d steps; seconds the evaluator %.1f, native %.1f\n", n, s, e, t }' "$lw/native.tsv"
 echo "core.kernel llvm-native: $(( $(date +%s) - t0 )) s"
 exit $rc

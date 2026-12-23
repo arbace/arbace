@@ -25,12 +25,15 @@
 // --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
 // check (a64i's for arm64, x86i's decoder, the whitelist, the boundary set and the polls for amd64) without mapping or running
 // it, on any host; one line a refused function, then the counts, status 0 when every function passed, 1 when not.
+// --read-check [--lines] FILE... (§35.9): each form of the units, and forty edited copies of each, read straight and by the reader,
+// the two held to each other; --lines, each line of a file a text of its own.
 // --native-unlinked, first: the checks taken out, as in a program that does not link arbace/corecheck (a control: every native
 // function refused, the evaluator running it).
 package main
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -67,15 +70,32 @@ func main() {
 	native, report, census, checks := "", "", "", ""
 	gcProbe := false
 	if len(args) > 0 && args[0] == "--native-unlinked" {
-		coreflat.CheckA64, coreflat.CheckX86 = nil, nil
+		coreflat.CheckA64, coreflat.CheckX86, coreflat.Checker = nil, nil, ""
 		args = args[1:]
 	}
-	if len(args) == 2 && args[0] == "--native-check" {
-		itext, err := os.ReadFile(args[1])
+	// a control: the checks by another name (doc/core/BACKEND-PILOT.md §35)
+	if len(args) > 1 && args[0] == "--native-checker" {
+		coreflat.Checker = args[1]
+		args = args[2:]
+	}
+	if (len(args) == 3 || len(args) == 4) && args[0] == "--native-seal" {
+		seal(args[1], args[2], args[3:])
+	}
+	if len(args) == 3 && args[0] == "--native-of" {
+		imageOf(args[1], args[2])
+	}
+	if len(args) == 2 && args[0] == "--native-text" {
+		b, err := os.ReadFile(args[1])
 		if err != nil {
 			internal(nil, "%v", err)
 		}
-		im, err := coreflat.ParseNative(string(itext))
+		if err := coreflat.BinText(b, os.Stdout); err != nil {
+			internal(nil, "%v", err)
+		}
+		os.Exit(0)
+	}
+	if len(args) == 2 && args[0] == "--native-check" {
+		im, err := coreflat.OpenNative(args[1], true)
 		if err != nil {
 			internal(nil, "%v", err)
 		}
@@ -86,9 +106,11 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
-		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move") {
+	for len(args) > 0 && (args[0] == "--read-check" || args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
+		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked" || args[0] == "--native-sealed-only") {
 		switch args[0] {
+		case "--read-check":
+			readCheck(args[1:])
 		case "--gc-probe":
 			gcProbe = true
 		case "--native-poll-budget":
@@ -161,6 +183,14 @@ func main() {
 			}
 			coreflat.NativeStackMove = args[1] == "on"
 			args = args[1:]
+		case "--native-seal-asked":
+			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
+				internal(nil, "--native-seal-asked: on or off")
+			}
+			coreflat.NativeSealAsked = args[1] == "on"
+			args = args[1:]
+		case "--native-sealed-only":
+			coreflat.NativeSealedOnly = true
 		case "--nodes":
 			nodes = true
 		case "--env":
@@ -190,7 +220,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off]] [--gc-probe] FILE [ARG...]")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
@@ -245,11 +275,7 @@ func main() {
 		start, entry = l.Start, l.Entry
 	} else {
 		if native != "" {
-			itext, err := os.ReadFile(native)
-			if err != nil {
-				internal(out, "%v", err)
-			}
-			im, err := coreflat.ParseNative(string(itext))
+			im, err := coreflat.OpenNative(native, false)
 			if err != nil {
 				internal(out, "%v", err)
 			}
@@ -288,6 +314,130 @@ func main() {
 		fmt.Fprintln(os.Stderr, "flatrun: fault:", fault)
 	}
 	os.Exit(status)
+}
+
+// readCheck reads each file's forms straight and by the reader (coreflat.ReadCheck; doc/core/BACKEND-PILOT.md §35.9), and forty
+// edited copies of each; with --lines, each line of a file is a text of its own, whatever it is, and only asked as it stands. It
+// ends the program, 1 when one differs.
+func readCheck(files []string) {
+	lines := len(files) > 0 && files[0] == "--lines"
+	if lines {
+		files = files[1:]
+	}
+	st := 0
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			internal(nil, "%v", err)
+		}
+		n, own, edited := 0, 0, 0
+		if lines {
+			for _, l := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+				took, e := coreflat.ReadBoth(l)
+				n++
+				if took {
+					own++
+				}
+				if e != nil && err == nil {
+					err = e
+				}
+			}
+		} else {
+			n, own, edited, err = coreflat.ReadCheck(string(b), 40)
+		}
+		if err != nil {
+			fmt.Printf("%s: %v\n", filepath.Base(f), err)
+			st = 1
+			continue
+		}
+		fmt.Printf("%s: %d forms, %d read straight, %d of the edited ones\n", filepath.Base(f), n, own, edited)
+	}
+	os.Exit(st)
+}
+
+// emitterOf is the key of the emitter of the text image text, of the file IMAGE.key that arbace.kernel.native writes beside it: a
+// line, `arbace-native-key 1 EMITTER TEXT-SHA-256`; "" when there is none. One of another text is refused.
+func emitterOf(image string, text []byte) string {
+	b, err := os.ReadFile(image + ".key")
+	if os.IsNotExist(err) {
+		return ""
+	}
+	if err != nil {
+		internal(nil, "%v", err)
+	}
+	var key, sum string
+	if n, _ := fmt.Sscanf(string(b), "arbace-native-key 1 %s %s\n", &key, &sum); n != 2 || len(key) != 64 {
+		internal(nil, "%s.key: not an emitter's key", image)
+	}
+	if sum != fmt.Sprintf("%x", sha256.Sum256(text)) {
+		internal(nil, "%s.key: the emitter's key of another text", image)
+	}
+	return key
+}
+
+// imageOf asks that the binary image bin was made from the text image in, by the emitter of the key beside it
+// (coreflat.ImageOf), and ends the program.
+func imageOf(in, bin string) {
+	text, err := os.ReadFile(in)
+	if err != nil {
+		internal(nil, "%v", err)
+	}
+	im, err := coreflat.OpenNative(bin, false)
+	if err == nil {
+		err = coreflat.ImageOf(im, text, emitterOf(in, text))
+	}
+	if err != nil {
+		internal(nil, "%s: %v", bin, err)
+	}
+	os.Exit(0)
+}
+
+// seal makes the binary image out of the text image in, every function checked, each refused one told, sealed with the
+// unit's text when one is given (coreflat.Seal; doc/core/BACKEND-PILOT.md §35), and ends the program. The file is written
+// beside its place and renamed: an image a run has open is never written over. Its place may not be the text's or the unit's.
+func seal(in, out string, unit []string) {
+	if to, err := os.Stat(out); err == nil {
+		for _, f := range append([]string{in}, unit...) {
+			if st, err := os.Stat(f); err == nil && os.SameFile(st, to) {
+				internal(nil, "%s: the binary image would replace what it is made from", out)
+			}
+		}
+	}
+	text, err := os.ReadFile(in)
+	if err != nil {
+		internal(nil, "%v", err)
+	}
+	utext := []byte{}
+	if len(unit) > 0 {
+		if utext, err = os.ReadFile(unit[0]); err != nil {
+			internal(nil, "%v", err)
+		}
+	}
+	p := ci.NewProg(crt.NewSys(crt.NewMem(), os.Stdin, bufio.NewWriter(os.Stdout), os.Stderr))
+	b, report, err := coreflat.Seal(string(text), p, string(utext), emitterOf(in, text))
+	if err != nil {
+		internal(nil, "%s: %v", in, err)
+	}
+	f, err := os.CreateTemp(filepath.Dir(out), ".seal-*")
+	if err != nil {
+		internal(nil, "%v", err)
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), out)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		internal(nil, "%v", err)
+	}
+	fmt.Print(report)
+	os.Exit(0)
 }
 
 // startGCProbe starts CR12-P9's probe: a goroutine allocating and calling runtime.GC() every 20 ms, timing each, one ticking
