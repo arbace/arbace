@@ -36036,9 +36036,14 @@ recommended (exact lines for kept units, the families' kinds for random ones), n
 | check, road | the floor |
 |---|---|
 | c-diff-kept native-loop | 379 native, 4 entered; 14 steps (core.call 9, core.call-indirect 3, core.return(ret) 2) |
-| cpp-diff-kept native | 459 native, 6 entered; 106 steps (core.call 97, core.call-indirect 5, core.return(ret) 4) |
+| cpp-diff-kept native | 509 native, 8 entered; 146 steps (core.call 133, core.call-indirect 7, core.return(ret) 6) |
 | mlir-flat diff-int-169 (emit-sample) | 2210 native, 4 entered; 13 steps (core.call 8, core.call-indirect 3, core.return(ret) 2) |
-| mlir-flat complex/add-f32 (emit-sample) | 528 native, 78 entered; 946 steps (core.call 422, core.call-indirect 3, core.return(ret) 75, flat.load 224, flat.store 149, num.float 73) |
+| mlir-flat complex/add-f32 (emit-sample) | 528 native, 5 entered; 873 steps (core.call 349, core.call-indirect 3, core.return(ret) 2, flat.load 224, flat.store 149, num.conv 73, num.float 73) |
+
+The two lines' renewals at native-calls-1223 (arm64, 2026-12-23): cpp-diff-kept's because test/cpp/codegen/core-kept.cpp grew from
+152 to 219 lines, only calls and returns risen; complex/add-f32's because `printF32`'s 73 calls of `neg_nan32` are native since
+§60 (entered, core.call and core.return(ret) 73 fewer each) while each NaN it prints is a num.conv step since op-fcv (crt's
+FConv32 an evaluator step for a NaN). The text below is abfc's reading, before both.
 
 Every function is native. What the steps are, read from the census (`flatrun --native-census`) and the units:
 
@@ -36056,8 +36061,8 @@ Every function is native. What the steps are, read from the census (`flatrun --n
 - complex/add-f32's `main`, the list's main of more than 4095 float slots: flat.load 224, flat.store 149 and num.float 73, its far
   float slots' accesses left to the evaluator (the review's F2), kinds of the template set as steps by design.
 
-The controls: emptied, c-diff-kept 359,411 steps, cpp-diff-kept 85,179, diff-int-169 41,746; without bin, 30,019 (num.int
-30,005), 1,881 (num.int 1,775) and 2,885 (num.int 2,872). amd64's lines are main's to record.
+The controls: emptied, c-diff-kept 359,411 steps, cpp-diff-kept 85,179 (141,236 at the 219 lines), diff-int-169 41,746; without bin,
+30,019 (num.int 30,005), 1,881 (num.int 1,775; 2,904 and 2,758 at the 219 lines) and 2,885 (num.int 2,872). amd64's lines are main's to record.
 
 ### 58.3 Wasm's fixtures and random scripts (arm64)
 
@@ -36223,3 +36228,126 @@ reference on stdout, stderr, the status and the files. The rows: `test/core/kern
   the composed path (llvmi's lowering to C, C's read and check, C's fragment) in 3.1 to 3.8 s; the linked programs (musl's parts
   in both) raise to 135,965 operations direct and 139,062 composed (16.3 and 16.6 million characters), the direct module's own
   fragment 2,402 operations.
+
+## 60. Calls between native functions that are still steps (native-calls-1223)
+
+abfc's floor (§58) found that calls stay steps even where both functions are native. In c-diff-kept native-loop, all 14 steps
+that remain are calls; in cpp-diff-kept native, 106. In mlir-flat's add-f32, printF32 calls neg_nan32 directly, yet neg_nan32 is
+entered from Go 73 times. wasm-flat-deep has 726,300 steps. This section names what each step is, cures two causes, and gives
+the cost of the rest. It is built as recommended, not ruled by the user.
+
+### 60.1 What this branch changes, and what it leaves to ab604b3cf10ab2362
+
+This branch changes the calls part of the native code:
+- `call-plan` (arbace/kernel/native.ae): only the control --plan-swap;
+- `scalar-arg!` in both ISAs, and arm64's `f32-move!`;
+- the loader's `arenaWords` (go/arbace/coreflat/native.ae).
+
+It changes no line of `run`; native-yield-1223 merges first. The accesses outside the native windows belong to
+ab604b3cf10ab2362's branch after op-fcv: the load and store templates, `host-range!`, and the windows' `set` and `cover`. Lua's
+bench has 1.7 million such steps.
+
+### 60.2 Gap 1: a direct call taken as a step
+
+(a) **A NaN argument to a float parameter in memory.** This is ci's storeArg, for a parameter whose address the callee takes.
+`scalar-arg!` used to send an image's NaN to the slow path, so the whole call was the evaluator's step. In add-f32 that made 73
+steps of printF32 and 73 entries of neg_nan32. Cured (ba32b6cac6): the double is narrowed by crt's F64ToF32 bits, as an
+executable always did (`f32-move!`, `f32-conv!`). A signaling NaN stays signaling when its payload's top 23 bits are not all
+zero; else it is crt's quiet 0x400000 (measured by the review on arm64, natively as on the evaluator: 0x7ff0000000000001 gives
+0x7fc00000, 0xfff0000010000000 gives 0xffc00000, 0x7ff4000020000000 gives 0x7fa00001).
+- Row native-calls: its 21 calls of fbits.
+- Control --smem-fcvt: line fbits.
+- The template judge's case "call of a scalar in memory f32" may no longer ask for the step.
+
+(b) **The arena.** It held 1<<20 words, about 19,000 frames of 55 words. Past that, every call and its return was a step.
+wasm-flat-deep's 357,602 call-indirect and 357,505 return steps were this and not gap 2: it is a recursion past the arena.
+Cured (8f84dfd4c5) with 1<<24 words, enough for MaxDepth's frames of up to 64 words.
+- wasm-flat-deep: 726,300 steps become 88.
+- wasm-flat-more: 1,272 become 335.
+- Row native-deep: 679,930 steps become 6.
+
+What it costs in resident memory (arm64, 18:32 UTC, two runs each, peak RSS by `/usr/bin/time -f %M`):
+
+| run | arena 1<<20 | arena 1<<24 |
+| --- | --- | --- |
+| native-deep | 906 and 930 MB, 0.30 s | 79 and 81 MB, 0.01 s |
+| wasm-flat-deep | 204 and 232 MB | 138 MB |
+| wasm-flat-more | 147 and 143 MB | 147 and 172 MB |
+
+The 1<<20 runs used a flatrun built from the same printed Go with arenaWords 1<<20 alone. The evaluator's frames, which past the
+old arena carried every further call, cost far more than native frames.
+
+The arena itself (the review's NC1, cured in this branch). As a slice of Go's heap, as first built, it counted as live heap: the
+collector's goal doubled past it, and a run whose steps make garbage kept up to the arena's size of it resident, though the
+arena's own pages were never written. native-churn (one native call, then 400,000 calls through a pointer of another type, each
+the evaluator's step), arm64, 20:04 UTC: 141,100, 143,164 and 141,112 KB natively, against 31,936 and 44,532 KB on the evaluator;
+the review measured 36,588 to 49,220 KB with the arena of 1<<20 words. Now the arena is an anonymous mapping outside Go's heap
+(`mapArena`, MAP_NORESERVE, a guard page of no access below and above it), which the collector neither counts nor scans (its
+words hold no Go pointer). The guard pages are a second bound only: each native call asks for its frame's room below the
+arena's end before it writes it, and an activation starts at least 4096 words below it. native-churn at 20:11 UTC: 26,104, 40,660 and 34,536 KB natively; native-deep 80,152 and 80,472 KB, as
+before. A program that never recurses deeply now pays nothing for it in resident memory, only 128 MiB more of address space; when
+the kernel refuses the mapping, the arena is the old 8 MiB of Go's heap (`arenaSmall`). It is the main thread's alone, mapped
+once and never unmapped: no native call runs once a second thread exists. The row: native-churn's peak resident under 80 MB.
+The most the arena can take is its whole 128 MiB, when MaxDepth's frames all have 64 words.
+
+(c) **What remains: the kinds a native call does not take.** For each, what adding it would cost:
+
+| Kind | Where | Cost |
+| --- | --- | --- |
+| an f16 parameter in memory | `scalar-param` (no width 2 float) | small: crt's F64ToF16 by its bits, about 25 instructions an ISA, the template judge's case |
+| a wide parameter over the area's registers, a wide variadic argument of no known type | `callee-frame`, `call-plan` | medium: a limb count per call, the arena's frame grows |
+| an aggregate over max-inline (1024 bytes) | `call-plan` | small: rt.memmove instead of the inline copy; the row native-big's bounds rise (CR12-P42 (d) ruled the limit) |
+| a callee that reads its own va pack, `__builtin_va_arg_pack` | `callee-frame`, an executable's only (§29.4) | large: the caller's own record word in an image |
+| a setjmp prompt or capture in the callee | `callee-frame` (a natively called frame has no prompt) | large: SjRun's frame per native frame |
+| cf.indirect-br, a frame over 32,760 bytes | `callee-frame` | small each; none in the corpora's floors |
+| a used result of another class than the callee's | `fit` | none: C's undefined behaviour, the evaluator's answer |
+| the callee's first entry from Go (fntab 0 until checked) | `direct-call!`, lookAhead | one step per callee per run, and none for a direct callee whose caller entered from Go |
+| ci's natives (write, exit, the syscalls) | no code | none: Go's own |
+
+### 60.3 Gap 2: a call through a pointer whose target is native
+
+The cause is neither the type's spelling nor the candidates' list. It is the first entry. In every unit measured, each indirect
+target is entered from Go exactly once, as one call-indirect step and one return step, and every later call is native:
+- native-fptr's ten targets;
+- c-diff-kept's main, stage2 and `__stdout_write`;
+- cpp-diff-kept's `va2::run` and `mp1::run`;
+- wasm-flat-deep's 36 and wasm-flat-more's 50.
+
+`lookAhead` checks a function's direct callees at its first entry and never its indirect candidates, because Go does not know
+them.
+
+The safe form is already the code. An indirect call compares the target's address with each candidate of the image's own
+table, `*fnrefs*`, at 0x400000 + 16 × fid, and so compares its type. A target matched by no candidate is the step, as before.
+Examples: native-calls' other, a double function called as a long one; main given by `unit.entry`, not by a `core.fn-ref`.
+
+Not built, as main recommended on 12-23 (not ruled by the user): two steps per distinct target, once a run, are not worth a
+wider look-ahead. Its cost would be one more line per function in the image: its indirect sites' candidates (`icands FID ...`).
+That means:
+- the emitter;
+- the text and binary images' readers (`native_bin.ae`, the seal's format);
+- `lookAhead` taking them in `run`'s armed entry;
+- the floor's lines renewed.
+
+The gain is two steps per distinct target per run: 5 in c-diff-kept, 9 in cpp-diff-kept, about 100 in wasm-flat-more.
+
+### 60.4 The controls
+
+- **A plan with a wrong register** (emit --plan-swap, 1b66515dfa): the first two integer parameters each get the other's
+  argument. Every shape and class check still passes, so only the run can tell: native-calls' `say` faults where the evaluator
+  does not.
+- **A pointer to a function of another type**: native-calls' `other` ends as the evaluator ends it, with its call a step.
+
+### 60.5 --regs-no-store, caught by a timeout alone in the random families
+
+A call's step spills every register itself (`spill-all!`), so --regs-no-store shows only at a step that is not a call, such as
+a NaN's or a window's. There the loop's counter is reloaded stale as well, so a loop with such a step in every turn never ends.
+regs-sample's letters s and b already show the mutant in their output (bin/lib/core/regs). The random families' kept plants step
+in every turn, and so they end by the timeout.
+
+### 60.6 The rows on amd64
+
+bin/core-kernel native-sample on an amd64 host runs:
+- the probe rows native-calls (status 36, core.call at most 4, core.call-indirect at most 3) and native-deep (status 7, core.call
+  at most 3, core.call-indirect at most 1);
+- the controls smem-fcvt and plan-swap on native-calls;
+- --decode-only --isa amd64, which checks both images here.
