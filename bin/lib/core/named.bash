@@ -1,0 +1,26 @@
+# The rule for a run that names items (judges-named-1223, doc/core/SPEC.md §37.7; built as recommended, not ruled by the user): a run
+# that names items fails for every name it did not judge, by that name, whatever the reason (no row, no choice, no pair, a typo, a
+# filter, a step, a sample); a named run that judged nothing fails. One helper for every driver, called after the driver's own
+# filtering and after any step or sample, so that no driver drops a name unsaid. Sourced by the drivers of bin/lib/core and by
+# bin/core-kernel, after $root is set.
+#
+#   named_unjudged WHO NAMED JUDGED [WHY]
+#       NAMED and JUDGED: files of names, a name a line, its first word (`#` to the line's end and blank lines dropped; a process
+#       substitution will do). A line `   FAIL WHO NAME: WHY` on stdout for each name of NAMED that JUDGED lacks, compared whole
+#       (never a pattern, never a prefix), each once, in NAMED's order; status 1 when any is missing, or when NAMED names nothing
+#       (a named run of no name judged nothing). WHY: "named, and the run judged nothing of that name" unless given.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1
+
+# named_list FILE: FILE's names, a line each (the first word of each line, comments and blank lines dropped)
+named_list() { sed 's/#.*//' "$1" | awk 'NF { print $1 }'; }
+
+named_unjudged() {
+  local who=$1 named=$2 judged=$3 why=${4:-named, and the run judged nothing of that name} names miss
+  names=$(named_list "$named")
+  [ -n "$names" ] || { echo "   FAIL $who: a named run that names nothing judges nothing"; return 1; }
+  # FILENAME, not NR == FNR: an empty JUDGED leaves NR == FNR true over NAMED's lines (every name would read as judged)
+  miss=$(awk 'FILENAME == ARGV[1] { j[$0] = 1; next } !($0 in j) && !seen[$0]++' <(named_list "$judged") <(printf '%s\n' "$names"))
+  [ -n "$miss" ] || return 0
+  printf '%s\n' "$miss" | while IFS= read -r m; do echo "   FAIL $who $m: $why"; done
+  return 1
+}

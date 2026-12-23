@@ -979,10 +979,21 @@
                               (catch Throwable e (str "threw: " (.getMessage e))))]]
            [nm (= want got) (if (string? got) got (k/pr-data got))]))))
 
-(defn -main
-  "ROOT WORK A64I V N SEED [controls] [RECORD ...]"
-  [root work a64i v n seed & more]
-  (let [t (m/read-table (str root "/test/core/mach/arm64.edn")) controls? (= "controls" (first more)) insns (if controls? (rest more) more)
+(declare meaning)
+
+(defn main-controls
+  "[[NAME WHAT OK DETAIL]]: -main's own verdict on a run that names a pair it judges nothing of (the review of judges-named-1223, F2:
+  `named` held `named-unjudged`, not -main's wiring of it): `meaning`, the run -main makes, must fail, by that name, on its last line."
+  [t root work]
+  (let [nm "LDXRX+nosuchkind+STXRX" r (atom nil) out (with-out-str (reset! r (meaning t root work "-" "1" "1" "1" [nm])))
+        ok (and (true? @r) (str/includes? out (str "   FAIL named, not judged: " nm ": ")) (str/includes? out "core.asm arm64 meaning: FAIL: "))]
+    [["named-main" "-main's run of a name it judges nothing of" ok
+      (str "failed " (pr-str @r) "; " (or (last (str/split-lines out)) "no line"))]]))
+
+(defn meaning
+  "The run -main makes on the table T, its report printed: whether it failed (a fault, a stop, a pin unmet, a name not judged, a control)."
+  [t root work a64i v n seed more]
+  (let [controls? (= "controls" (first more)) insns (if controls? (rest more) more)
         opts {:insns (seq insns) :v (parse-long v) :n (parse-long n) :seed (parse-long seed) :work work :a64i (when-not (= a64i "-") a64i) :traps? true :faults? true :pairs? true}
         {:keys [choices states traps none gaps status bad records pairs judged] [asked probed] :faults} (judge t opts)
         ;; a run that names records fails for every name it did not judge, by that name (judges-named-1223)
@@ -993,7 +1004,7 @@
         ;; a run of some records leaves the others' pins unmet: only a whole run says a pin is stale
         stale (when-not (seq insns) stale)
         ;; with the controls, `run` at 128 bits on :mem (wide-run), each a control of its own
-        cs (when controls? (-> (controls t opts) (into (named-controls t opts)) (into (for [[nm ok got] (wide-run)] ["wide-run" nm ok got]))))
+        cs (when controls? (-> (controls t opts) (into (named-controls t opts)) (into (main-controls t root work)) (into (for [[nm ok got] (wide-run)] ["wide-run" nm ok got]))))
         failed? (or (seq bad) (seq stopped) (seq fresh) (seq refused-bad) (seq unnamed) (some #(not (nth % 2)) cs))]
     (doseq [[why xs] (sort-by (comp - count val) (group-by val none))] (println "   not judged:" (count xs) why (k/pr-data (vec (take 8 (map key xs))))))
     (println "   alignment faults:" probed "states, of which" asked "asked of the processor and" (- (long probed) (long asked)) "by name (§47.1)")
@@ -1017,4 +1028,9 @@
                   (when pairs (str (:cases pairs) " blocks of exclusive pairs; "))
                   (when (seq insns) (str (count unnamed) " of " (count insns) " names not judged; "))
                   (count bad) " differ; " (count cs) " controls, " (count (remove #(nth % 2) cs)) " failed"))
-    (when failed? (System/exit 1))))
+    (boolean failed?)))
+
+(defn -main
+  "ROOT WORK A64I V N SEED [controls] [RECORD ...]"
+  [root work a64i v n seed & more]
+  (when (meaning (m/read-table (str root "/test/core/mach/arm64.edn")) root work a64i v n seed more) (System/exit 1)))

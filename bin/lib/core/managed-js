@@ -8,13 +8,13 @@
 #                                      status is 1
 #   managed-js run FILE.js [ARGS...]   built, then run (its executable its own, removed with its directory; MANAGED_JS_KEEP=1 keeps both)
 #   managed-js own                     jsi's run cases and QuickJS's four tests (bin/jsi aot-own's list), nothing on jsi's machine
-#   managed-js essential [--only RE | --list FILE]   test/js/essential-aot.txt's runs (or FILE's IDs), each held to jsi's and to what its test expects
+#   managed-js essential [--only ID,... | --list FILE]   test/js/essential-aot.txt's runs (or FILE's IDs), each held to jsi's and to what its test expects
 #   managed-js sample [MUTANT...]      managed_js.js against jsi's machine, the refusals, what is left is named (large), the mutants of §32.42 (or these) each
 #                                      found
 #   managed-js speed [R]               managed_js_speed.js: compiled, on the evaluator, on jsi's machine, by jsi's own AOT
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd); work=$root/.tmp/core-js/mc
-. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"; . "$root/bin/lib/host.bash"
+. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"; . "$root/bin/lib/host.bash"; . "$root/bin/lib/core/named.bash"
 . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/core/js"; . "$root/bin/lib/core/js-run"
 mod=$root/.tmp/core-js/mod jobs=${MANAGED_JS_JOBS:-2}
 mj_die() { echo "managed-js: $1" >&2; [ -z "${2:-}" ] || tail -20 "$2" >&2; exit 1; }
@@ -110,17 +110,27 @@ case $verb in
     fi
     mj_run "$w/$name" "$w/run" "$@"; cat "$w/run.out"; cat "$w/run.err" >&2; exit "$(cat "$w/run.rc")" ;;
   own|essential)
-    only=. list=$root/test/js/essential-aot.txt; [ "${1:-}" != --only ] || only=$2; [ "${1:-}" != --list ] || list=$(realpath "$2")
+    only= list=$root/test/js/essential-aot.txt; [ "${1:-}" != --only ] || only=$2; [ "${1:-}" != --list ] || list=$(realpath "$2")
+    [ $verb = essential ] || [ -z "$only${2:-}" ] || { echo "managed-js own: no --only or --list (its list is jsi's run cases and QuickJS's four tests)" >&2; exit 2; }
     w=${work:?}/${verb:?}.d; rm -rf "${work:?}/${verb:?}.d"; mkdir -p "$w/s" "$w/plan" "$w/runs"; t262=$(jscorp_root test262)
     if [ $verb = own ]; then
       { for f in "$root"/test/js/jsi/run/*.js; do echo "own:$(basename "$f" .js)"; done; printf 'quickjs:tests/%s.js\n' test_closure test_language test_loop test_bigint; } > "$w/ids"
-    else grep -v '^#' "$list" | awk 'NF { print $1 }' | grep -E "$only" | LC_ALL=C sort -u > "$w/ids"; fi
+    else grep -v '^#' "$list" | awk 'NF { print $1 }' | LC_ALL=C sort -u > "$w/ids"
+      # --only ID,...: whole IDs of the list, never a pattern; one the list lacks fails by its name (judges-named-1223's review, F7:
+      # a regex matched a substring and named nothing unsaid; bin/lib/core/named.bash)
+      if [ -n "$only" ]; then
+        tr ', ' '\n\n' <<< "$only" | awk NF > "$w/named"
+        named_unjudged "managed-js $verb" "$w/named" "$w/ids" "no run of $list" || exit 1
+        LC_ALL=C sort -u "$w/named" > "$w/ids"
+      fi
+    fi
     ( work=$w/plan; . "$root/bin/lib/jsi/check.bash"; jsi_check_plan "$t262" ) > "$w/plan.tsv"
     awk -F'\t' -v R="$t262" 'NR == FNR { want[$1] = 1; next } ($1 in want) && $2 == "run" { print $1 "\t" $4 "\t" ($3 ~ /^\// ? $3 : R "/" $3) "\t" $5 }' "$w/ids" "$w/plan.tsv" > "$w/runs.tsv"
     awk -F'\t' -v OFS='\t' 'NR == FNR { want[$1] = 1; next } ($1 in want) && $2 == "run" && $6 != "" { print $1, $6, $7 }' "$w/ids" "$w/plan.tsv" > "$w/expect.tsv"
     { grep '^own:' "$w/ids" || true; } | while read -r i; do printf '%s\traw\t%s\t-\n' "$i" "$root/test/js/jsi/run/${i#own:}.js"; done > "$w/own-runs.tsv"
     cat "$w/runs.tsv" "$w/own-runs.tsv" > "$w/all-runs.tsv"; n=$(wc -l < "$w/all-runs.tsv")
     [ "$n" = "$(wc -l < "$w/ids")" ] || mj_die "the plan: $n runs for $(wc -l < "$w/ids") IDs"
+    [ -z "$only" ] || named_unjudged "managed-js $verb" "$w/named" <(cut -f1 "$w/all-runs.tsv") "the plan has no run of it" || exit 1
     mj_units "$w"; t0=$(date -u +%s); mj_link "$w" "$verb"
     echo "managed-js $verb: $(wc -l < "$w/index.tsv") units, $(awk -F'\t' '/^arbace/ { s += $2 } END { print s + 0 }' "$w/emitted") functions compiled, $(wc -l < "$w/refused") units refused, $(wc -l < "$w/large") functions too large; compiled, printed and built in $(($(date -u +%s) - t0)) s"
     bad=0
