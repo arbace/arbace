@@ -34970,3 +34970,47 @@ GHC (hs-stg-3, SHA256SUMS f4aeb2e3…) and is held to its sources; the other thi
 14 programs and 28 runs with 0 faults, 0 fallbacks and 8 refusal rows, all matched, and its rows are the second round's byte for
 byte. In the kept set only sch2.chains and sch2.ml changed (the NaN's literal), so their digests were written again with no run.
 `bound-diff --kept`: ok, 41 of 41 controls (17:03:18–17:03:21 UTC).
+
+## 57. Real programs as LLVM IR over the core's roads (llvm-real-1223)
+
+mach-real's programs as clang writes their IR, not their machine code: floats.c, the three spins, zlib 1.2.11's `example` and
+`minigzip` and Lua 5.4.4, read by repr/llvm and lowered by the shared lowering (`arbace.cpp.lower`), then run on llvmi and on
+the composed path and held to mach-real's records. Decisions here are built as recommended, not ruled by the user.
+
+- **The sources**: zlib 1.2.11 (the library, `test/example.c`, `test/minigzip.c`) and Lua 5.4.4 (`src/*.c` but `luac.c`) from
+  the pinned module modernc.org/ccorpus2@v1.6.0 (`test/c/corpora.edn`'s `:zlib` and `:lua`: `assets/github.com/madler/zlib/`,
+  `assets/www.lua.org/ftp/lua-5.4.4.tar.gz`), byte for byte the trees mach-real-clang compiled; the spins main's atomic-spin
+  pack (spin-leaf.c, spin-load.c, spin-lock.c); floats.c `test/core/real/floats.c`; musl 1.2.6's headers as main's packs.
+- **The IR**: the pinned clang 23.1.5 with mach-real-clang's flags (`--target=ARCH-linux-musl -fno-stack-protector -fno-pie
+  -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdinc -isystem CLANG-INCLUDE -isystem MUSL-INCLUDE -LEVEL -w`,
+  `-mno-outline-atomics` on aarch64, `-DZ_HAVE_UNISTD_H -Isrc/zlib` for zlib, `-std=gnu99` for Lua) and `-S -emit-llvm`, for
+  x86_64 and aarch64 at -O0 and -O2: 54 modules each (floats 1, spins 3, zlib 17, Lua 33). The runs take x86_64's IR, whose
+  data layout and va_list are the lowering's own; aarch64's is the census's second column.
+- **The census** (each module read, then each function lowered alone, the module's other definitions made declarations, so
+  every refusal is counted): 1251 functions at -O0 and 788 (x86_64) or 789 (aarch64) at -O2; before this branch four refusals
+  by name, none unnamed: the result of ptrtoaddr (zlib's gz_avail, inflate_fast and inflate at -O2), llvm.acos, llvm.asin and
+  llvm.atan2 (Lua's lmathlib), and a getelementptr's vector index (Lua's ldebug, varinfo, x86_64 -O2). After it every x86_64
+  module lowers whole at both levels; aarch64's six modules that start a va_list are refused by name (below).
+- **Cured, each by a row failing first** (`test/core/kernel/llvm-real-rows/NAME.ll`, lli's output `NAME.out`):
+  - ptrtoaddr (`ptrtoaddr.ll`): ptrtoint's value. LangRef's ptrtoaddr gives the address bits without exposing the pointer's
+    provenance; ci's pointers are flat addresses and its inttoptr takes any integer's value whether or not a ptrtoint exposed it,
+    so the model has no difference to keep: an inttoptr of either is read through alike;
+  - acos, asin, atan, atan2, sinh, cosh, tanh and exp10 (LLVM 19's and 20's): musl's functions by `__builtin_`, the definition a
+    C program's call takes; ldexp's scalar (`ldexp-frexp.ll`), which the pattern of the others missed (its name carries the
+    exponent's type). frexp was lowered before; modf and sincos are refused by name. The bits of all twelve over corners, drawn
+    patterns and k/997 (7,986 lines) equal lli's on arm64 but for the sign of a NaN an invalid operation makes (792 lines):
+    ci's is x86-64's default NaN, so the row's golden is an amd64 lli's, sent for;
+  - a vector getelementptr (`vector-gep.ll`: a scalar base with a vector index, a vector base with a scalar index): lane by lane;
+  - hex integer literals (LLLexer's `u0x` and `s0x`, which repr/llvm keeps as `(int "u0x..")` to print them again): the digits'
+    value at the bits it needs (APInt's active bits), so `s0x7F` is -1 and `s0x80` -128 in i8, then taken at the type's width,
+    wider digits truncated as llvm-as takes them (`u0x1FF` in i8 is -1, `u0x2` in i1 false); in initializers, operands,
+    switch cases and metadata (`hex-const.ll`, `hex-inst.ll`, `hex-switch.ll`, `hex-md.ll`; refused as a constant, or a crash
+    of the switch's case, before).
+- **Refused by name: another target's va_list.** ci's va_start writes x86-64's 24 bytes (gp_offset 48, fp_offset 176, the
+  overflow and save areas), which no type of the IR shows. Under llvmi a module whose triple is not x86_64's and that declares
+  llvm.va_start or llvm.va_copy, uses the va_arg instruction, or names AAPCS64's `%struct.__va_list` (clang's aarch64 code reads
+  va_arg inline: a module that only takes a va_list) is refused (`refused (target): lower: a va_list of TRIPLE (...)`). The rows
+  (`test/core/kernel/llvm-real-refused/`) trapped before: `va-start-aarch64.ll` (clang's -O0 of two variadic sums; lli 321, 55,
+  3.75) a segmentation fault in sum, `va-arg-aarch64.ll` (AAPCS64's va_list made by hand; lli 42) one in first. Nothing else a
+  triple settles needs a refusal: byval, sret, char's sign and AAPCS's struct coercions are in the IR, i128's alignment is the
+  data layout's (`layout-neutral?`), long double an explicit fp128 or x86_fp80, inline asm refused by name already.

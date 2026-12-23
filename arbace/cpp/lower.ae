@@ -502,11 +502,14 @@
   "A GEP index as a signed long expression, or a long when constant."
   [[t v]]
   (let [w (or (int-bits t) (refuse :gep "an index of type " (pr-str t)))]
-    (if (integer? v)
+    (cond
+      ;; a lane of a vector index, its C expression already made (a vector getelementptr's, below)
+      (map? v) (list 'conv 'long (sval (:c v) w))
+      (integer? v)
       (let [b (big v) m (.shiftLeft BigInteger/ONE (int w)) u (.mod b m)
             s (if (.testBit u (int (dec w))) (.subtract u m) u)]
         (.longValue s))
-      (list 'conv 'long (sval (value v t) w)))))
+      :else (list 'conv 'long (sval (value v t) w)))))
 
 (defn gep-expr
   "The address `base` advanced by the indices over the source type: a void pointer expression."
@@ -628,7 +631,9 @@
       fptosi (mask (list 'conv c2 (list 'conv (stype (wide-bits w2)) e)) w2)
       uitofp (list 'conv c2 (uval e w1))
       sitofp (list 'conv c2 (sval e w1))
-      ptrtoint (mask (list 'conv c2 (list 'conv 'unsigned-long e)) w2)
+      ;; ptrtoaddr (LLVM 22): the address bits alone, no provenance exposed; ci's pointers are flat addresses and an inttoptr's is
+      ;; any integer's, so nothing exposes or hides one: ptrtoint's value (llvm-real-1223)
+      (ptrtoint ptrtoaddr) (mask (list 'conv c2 (list 'conv 'unsigned-long e)) w2)
       inttoptr (list 'conv '(* void) (list 'conv 'unsigned-long e))
       addrspacecast e
       bitcast (cond
@@ -660,7 +665,7 @@
     (cond
       (= h 'getelementptr) (let [[_fl [st base & idxs]] (split-flags (rest v))]
                              (gep-expr st (typed-value base) (take-while vector? idxs)))
-      ('#{trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast} h)
+      ('#{trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast} h)
       (let [[_ [t1 x t2]] (split-flags (rest v))] (cast-expr h t1 (value x t1) t2))
       ('#{add sub mul shl xor and or lshr ashr} h)
       (let [[_ [t1 a b]] (split-flags (rest v))] (binop h t1 (value a t1) (value b t1)))
@@ -812,10 +817,13 @@
     (case h
       (add sub mul udiv sdiv urem srem shl lshr ashr and or xor fadd fsub fmul fdiv frem fneg) (first args)
       (icmp fcmp) (if (vec-type? (first args)) (list 'vector (vec-n (first args)) 'i1) 'i1)
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast) (nth args 2)
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast) (nth args 2)
       alloca 'ptr
       load (second x)
-      getelementptr 'ptr
+      ;; a vector getelementptr (a vector base or index): a vector of pointers
+      getelementptr (let [[_st [bt] & idxs] args
+                          vt (first (filter vec-type? (cons bt (map first (take-while vector? idxs)))))]
+                      (if vt (list 'vector (vec-n vt) 'ptr) 'ptr))
       phi (first args)
       select (first (nth args 1))
       (call invoke callbr) (let [t (second x)] (if (and (seq? t) (= (first t) 'fn)) (second t) t))
@@ -857,7 +865,9 @@
 (def ^:private math-fns
   {"fabs" "fabs" "sqrt" "sqrt" "floor" "floor" "ceil" "ceil" "trunc" "trunc" "round" "round" "rint" "rint" "nearbyint" "nearbyint"
    "copysign" "copysign" "pow" "pow" "exp" "exp" "exp2" "exp2" "log" "log" "log2" "log2" "log10" "log10" "sin" "sin" "cos" "cos"
-   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "roundeven" "roundeven" "ldexp" "ldexp" "tan" "tan"})
+   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "roundeven" "roundeven" "ldexp" "ldexp" "tan" "tan"
+   ;; LLVM 19's and 20's (llvm-real-1223: Lua's lmathlib at -O0 and -O2): musl's functions, as a C program's call of them takes
+   "acos" "acos" "asin" "asin" "atan" "atan" "atan2" "atan2" "sinh" "sinh" "cosh" "cosh" "tanh" "tanh" "exp10" "exp10"})
 
 (defn- intrinsic*
   "The statements of an intrinsic call (`res`: its result's C variable or nil)."
@@ -921,6 +931,9 @@
                 "ctlz" (list '? (list '!= hi 0) (list '__builtin_clzll hi) (list '? (list '!= lo 0) (list '+ 64 (list '__builtin_clzll lo)) 128))
                 "cttz" (list '? (list '!= lo 0) (list '__builtin_ctzll lo) (list '? (list '!= hi 0) (list '+ 64 (list '__builtin_ctzll hi)) 128)))]
         (set-res (list 'conv 'unsigned-__int128 e)))
+      ;; ldexp's scalar (llvm-real-1223): math-fns names it, but its name carries the exponent's type, which their pattern has not
+      (re-matches #"llvm\.ldexp\.(f32|f64|f80)\.i32" nm)
+      (set-res (list (symbol (str "__builtin_ldexp" ({"f32" "f" "f64" "" "f80" "l"} (nth parts 2)))) (a 0) (a 1)))
       (re-matches #"llvm\.frexp\.(f32|f64|f80)\.i32" nm)
       (let [sfx ({"f32" "f" "f64" "" "f80" "l"} (nth parts 2))]
         [(list 'set! (if (= sfx "l") (list '.-v (list '.-f0 res)) (list '.-f0 res)) (list (symbol (str "__builtin_frexp" sfx)) (a 0) (list 'conv '(* int) (list 'addr (list '.-f1 res)))))])
@@ -1136,7 +1149,7 @@
       (and (= h 'fcmp) (vec-type? t))
       (let [[_ a b] args et (vec-et t) ea (value a t) eb (value b t) pr (last fl)]
         (vec (for [i (lanes t)] (list 'set! (lane res i) (fcmp-expr pr et (lane ea i) (lane eb i))))))
-      (and ('#{trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr addrspacecast} h)
+      (and ('#{trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr addrspacecast} h)
            (or (vec-type? t) (vec-type? (nth args 2))))
       (let [[t1 v t2] args e (value v t1)]
         (when-not (and (vec-type? t1) (vec-type? t2)) (refuse :vector h " between " (pr-str t1) " and " (pr-str t2)))
@@ -1298,7 +1311,7 @@
       fneg (let [[t a] args] (when-not (float-type? t) (refuse :vector "fneg of " (pr-str t))) (set (list '- (value a t))))
       icmp (let [pr (last fl) [t a b] args] (set (icmp-expr pr t (value a t) (value b t))))
       fcmp (let [pr (last fl) [t a b] args] (set (fcmp-expr pr t (value a t) (value b t))))
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast)
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast)
       (let [[t1 v t2] args
             vec? (fn [t] (and (seq? t) (= 'vector (first t))))]
         ;; elementwise casts are LL5's (llvmi met them in llvm/test's hand-written IR; clang's -O0 IR has none)
@@ -1387,7 +1400,16 @@
                                           :else b)]
                           (swap! *structs* assoc :va-fields true)
                           (set (list (symbol (str "cx$va_f" k)) b place)))
-                        (set (gep-expr st (typed-value base) is))))
+                        (if-let [vt (first (filter vec-type? (cons (first base) (map first is))))]
+                          ;; a vector getelementptr (clang's -O2 loop vectorizer, Lua's ldebug at amd64-O2; llvm-real-1223): lane by
+                          ;; lane, a vector operand's lane i, a scalar one the same in every lane
+                          (let [bv (value (peek base) (first base))]
+                            (vec (for [i (lanes vt)]
+                                   (list 'set! (lane res i)
+                                         (gep-expr st (if (vec-type? (first base)) (lane bv i) bv)
+                                                   (for [[it iv :as ix] is]
+                                                     (if (vec-type? it) [(vec-et it) {:c (lane (value iv it) i)}] ix)))))))
+                          (set (gep-expr st (typed-value base) is)))))
       phi []
       select (let [[c a b] args]
                (when (and (seq? (first c)) (= (first (first c)) 'vector)) (refuse :vector "select on a vector"))
@@ -1707,7 +1729,7 @@
                      (and ('#{array vector} h) (integer? (second x))) (swap! aggs conj x)
                      (and ('#{struct packed} h) (seq (rest x)) (not-any? vector? (rest x))) (swap! aggs conj x)
                      (= h 'getelementptr) (let [[_ [st]] (split-flags (rest x))] (swap! strides conj st))
-                     ('#{ptrtoint inttoptr} h) (reset! ptr-mem true)
+                     ('#{ptrtoint ptrtoaddr inttoptr} h) (reset! ptr-mem true)
                      (and (= h 'load) (ptr? (second x))) (reset! ptr-mem true)
                      (and (= h 'store) (vector? (second x)) (ptr? (first (second x)))) (reset! ptr-mem true))))
                (cond (seq? x) (doseq [y x] (walk y))
@@ -1770,10 +1792,28 @@
               (for [[a b] (sort sets)]
                 (apply list 'llvm/alias (symbol "g" a) '(fn) ['ptr (symbol "g" b)] (when (= :weak (bind a)) [:linkage :weak])))))))))
 
+(defn- hex-int
+  "An integer literal in hex as LLVM's lexer takes it (LLLexer: `u0x` and `s0x`): the digits' value v, its width the bits it
+  needs (APInt's active bits), so s0x of any v but 0 is v - 2^width (s0x7F is -1, s0x80 -128, s0x00FF -1); the value is then
+  taken at its type's width, wider digits truncated as llvm-as does (u0x1FF in i8 is -1), by int-lit."
+  [^String s]
+  (let [v (BigInteger. (subs s 3) 16)]
+    (bigint (if (and (.startsWith s "s") (pos? (.signum v))) (.subtract v (.shiftLeft BigInteger/ONE (.bitLength v))) v))))
+
+(defn- hex-ints
+  "The forms with every hex integer literal, which repr/llvm keeps as `(int \"u0x..\")` for its print, as its value (llvm-real-1223)."
+  [x]
+  (cond (and (seq? x) (= 'int (first x)) (string? (second x)) (re-matches #"[us]0x[0-9A-Fa-f]+" (second x))) (hex-int (second x))
+        (seq? x) (with-meta (apply list (map hex-ints x)) (meta x))
+        (vector? x) (with-meta (mapv hex-ints x) (meta x))
+        (map? x) (with-meta (into (empty x) (for [[k v] x] [k (hex-ints v)])) (meta x))
+        :else x))
+
 (defn lower-module
   "The C forms of a module's LLVM forms: [file-form forms]."
   [forms ^String c-name]
-  (let [forms (if *ci* (mapv target-types-out forms) forms)
+  (let [forms (mapv hex-ints forms)
+        forms (if *ci* (mapv target-types-out forms) forms)
         forms (module-asm-symbols forms)
         types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
         groups (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))
@@ -1781,6 +1821,19 @@
         ;; another data layout: refused, but for ci a module that observes nothing the two layouts lay out otherwise (small-tails)
         _ (when (and dl (not= dl expected-layout) (not (and *ci* (layout-neutral? forms types dl))))
             (refuse :datalayout "the data layout " dl))
+        ;; another target's va_list (llvm-real-1223, main's recommendation, not ruled by the user): ci's va_start writes x86-64's
+        ;; 24 bytes (gp_offset 48, fp_offset 176, the overflow area, the save area; above), which no type shows, so a module of another
+        ;; triple that starts, copies or reads a va_list, or names its va_list type (AAPCS64's %struct.__va_list, whose code reads
+        ;; the stack pointer at 0, gr_offs at 24, vr_offs at 28, inline), would read bytes nobody wrote: refused by name
+        _ (when *ci*
+            (let [tr (some #(when (= (first %) 'llvm/triple) (second %)) forms)]
+              (when (and tr (not (re-matches #"x86_64-.*" tr)))
+                (when-let [why (or (some #(when (and (= 'llvm/declare (first %)) (re-matches #"llvm\.va_(start|copy).*" (gname-str (second %))))
+                                            (gname-str (second %)))
+                                         forms)
+                                   (some #(when (and (seq? %) (= 'va_arg (first %))) "the va_arg instruction") (tree-seq coll? seq forms))
+                                   (some #(when (and (= 'llvm/type (first %)) (= "%struct.__va_list" (str (second %)))) "its va_list type") forms))]
+                  (refuse :target "a va_list of " tr " (" why "): ci's is x86-64's")))))
         special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"}
         globals (into {} (for [f forms
                                :when (#{'llvm/global 'llvm/declare 'llvm/define 'llvm/alias} (first f))
