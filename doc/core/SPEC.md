@@ -26785,6 +26785,9 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 - **invokeinterface on a receiver not of the interface**: IncompatibleClassChangeError (a null one's NullPointerException first);
 - **a synchronized method** (ACC_SYNCHRONIZED, its flags alone): the receiver's or the class's monitor, entered before the body, exited
   at each return and when an exception leaves (JVMS 2.11.10);
+- **typeSwitch's int label** (`case 'a'` on a Character, `case 5` on a Byte or a Short): a Number matches by its `intValue`, a Character
+  by its char, anything else not at all (jdk26u baf63fbe42, SwitchBootstraps.java, the Integer label's test), never an Integer equal
+  alone (A10's review, H2: `case 'a'` on a Character fell to its type pattern);
 - **a boolean, char, byte or short to a reference** (a method reference's result or a SAM's argument adapted to a reference, a
   serializable lambda's captured value, a dynamic constant's): its own box (Boolean, Character, Byte, Short), never the stack's Integer
   (A10's review, HIGH: `String::isEmpty` as a `Function` gave Integer 1);
@@ -26801,7 +26804,7 @@ Plain49, J; test/bytecode/check.ae's entries), whose results are the JDK's (test
 test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees, `uninit`: an object of
 the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvokeSite and ReflectorCallSite sites; `a4-sync`, `a4-bools`,
 `a4-consts`, `a4-five`: A4's review's rows, a4r.ae's comment; `boxes`: a boolean, char, byte or short leaving the stack for a reference,
-box.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -26818,6 +26821,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-sync-exit` | a synchronized method's monitor never exited | a4-sync | `true,true` |
 | `jvm-bool-narrow` | a boolean narrowed by any bit, not the low one | a4-bools | `1,1,1` |
 | `jvm-box` | a boolean, char, byte or short handed to a reference as the stack's Integer (no box of its own) | boxes | `java.lang.Integer` |
+| `jvm-int-label` | typeSwitch's int label matched by an Integer equal alone | int-labels | `1,1,1,2,1,1,0,1,1,` |
 | `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
 
 ### 49.4 The judges on stage 0

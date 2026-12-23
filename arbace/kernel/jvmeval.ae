@@ -662,6 +662,20 @@
                                      fields))))
       (refuse :indy "ObjectMethods' " nm))))
 
+(defn- int-label
+  "typeSwitch's int label x against object o: a Number by its intValue, a Character by its char, another no match (jdk26u
+  baf63fbe42, SwitchBootstraps.java, the Integer label's test; A10's review, H2); the control jvm-int-label: an Integer equal."
+  [o x]
+  (if (ctl? "jvm-int-label")
+    (call [(call [(iconst x)] "java.lang.Integer/valueOf" "(I)Ljava/lang/Integer;" :static) o] "java.lang.Integer/equals" "(Ljava/lang/Object;)Z" :virtual)
+    (let [eq (fn [v] (emit 'num.cmp [v (iconst x)] :attrs {:op "eq" :ty "i32"}))]
+      (if! (emit 'obj.is [o] :attrs {:class "java.lang.Number"})
+           #(term 'scf.yield [(eq (call [(emit 'obj.cast [o] :attrs {:class "java.lang.Number"})] "java.lang.Number/intValue" "()I" :virtual))])
+           #(term 'scf.yield [(if! (emit 'obj.is [o] :attrs {:class "java.lang.Character"})
+                                   (fn [] (term 'scf.yield [(eq (from-box (call [(emit 'obj.cast [o] :attrs {:class "java.lang.Character"})]
+                                                                                  "java.lang.Character/charValue" "()C" :virtual) "C"))]))
+                                   (fn [] (term 'scf.yield [(emit 'core.const [] :attrs {:datum "false"})])))])))))
+
 (defn- type-switch!
   "SwitchBootstraps.typeSwitch on (object, restart): -1 for null, else the first label from restart the object matches (a
   class's instance, a String or an Integer equal), else the labels' number; enumSwitch (enum?) the same, a String label the
@@ -675,8 +689,7 @@
                                            :class (emit 'obj.is [o] :attrs {:class (cname x)})
                                            :string (call [(sconst x) (if enum? (call [o] "java.lang.Enum/name" "()Ljava/lang/String;" :virtual) o)]
                                                          "java.lang.String/equals" "(Ljava/lang/Object;)Z" :virtual)
-                                           :int (if enum? (refuse :indy "an enumSwitch label of an int") (call [(call [(iconst x)] "java.lang.Integer/valueOf" "(I)Ljava/lang/Integer;" :static) o]
-                                                      "java.lang.Integer/equals" "(Ljava/lang/Object;)Z" :virtual))
+                                           :int (if enum? (refuse :indy "an enumSwitch label of an int") (int-label o x))
                                            (refuse :indy "a typeSwitch label " (pr-str h)))])
                       #(term 'scf.yield [(emit 'core.const [] :attrs {:datum "false"})]))))
         chain (fn chain [i]
@@ -1067,7 +1080,9 @@
    "a4-bools" {:fixture "a4r.ae" :entry ["A4r" "bools" [] []]}
    "a4-consts" {:fixture "a4r.ae" :entry ["A4r" "consts" [] []]}
    "a4-five" {:fixture "a4r.ae" :entry ["A4r" "five" [] []]}
-   "boxes" {:fixture "box.ae" :entry ["Bx" "run" [] []]}})
+   "boxes" {:fixture "box.ae" :entry ["Bx" "run" [] []]}
+   "int-labels" {:fixture "sw.ae" :entry ["Sw" "run" [] []]}
+   "pkg-private" {:fixture "pk.ae" :entry ["m1.Pk" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -1393,7 +1408,8 @@
    "jvm-monitor-exit" ["mon" "IllegalMonitorStateException"]
    "jvm-sync-exit" ["a4-sync" "true,true"]
    "jvm-bool-narrow" ["a4-bools" "1,1,1"]
-   "jvm-box" ["boxes" "java.lang.Integer"]})
+   "jvm-box" ["boxes" "java.lang.Integer"]
+   "jvm-int-label" ["int-labels" "1,1,1,2,1,1,0,1,1,"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
