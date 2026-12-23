@@ -359,6 +359,20 @@ void hold(int *p) { __asm__ volatile (\"\" : : \"r\"(p) : \"memory\"); }
             (str "a command's statics in the order turned, one text by first naming: " (if (= want (go nil)) "each its own" "STALE") "; mutant, indices by first naming: "
                  (if (= want (go :appearance)) "kept by the exact indices by the guard" "NOT guarded") ", without the guard " (if (= want (go :appearance-unguarded)) "NOT seen" "stale"))))))
 
+(def ^:private vla-program "A function whose frame holds the builder's own type, which holds itself (the non-author review's v5.c)."
+  "struct cell { char tag; int x; };
+int f(int n) { struct cell c[n]; struct cell *p = c; p[0].x = n; return c[0].x; }
+int one(int x) { return x + 1; }
+int main(void) { return f(3) + one(1) - 5; }
+")
+
+(defn- frame-rows "cgo's functions whose frames are no data: never kept, said, the program's others kept, cold and warm the storeless text." [work ss texts]
+  (doseq [[nm text] texts]
+    (let [{:keys [input off on]} (ss "cgo") u (input text) t (off u) dir (str work "/frame/" nm) [t1 st1] (on u dir {}) [t2 st2] (on u dir {})
+          {:keys [kept never]} (some-> st2 :n deref) data? #(str/starts-with? % "an answer that is no data: [:fn-frames")]
+      (say! (and (= t t1 t2) kept (pos? (long kept)) (seq never) (every? data? (keys never))) (str "cgo frame " nm)
+            (str "cold " (if (= t t1) "" "NOT ") "the storeless text, " (said st1) "; warm " (if (= t t2) "" "NOT ") "the storeless text, " (said st2))))))
+
 (defn- code-rows
   "Each stage's store opened, and what its key's code holds: every source the program loaded and every file the stage reads, by its bytes. A
   store refused for the stage's own reasons fails here: the run would give the storeless text."
@@ -407,6 +421,9 @@ void hold(int *p) { __asm__ volatile (\"\" : : \"r\"(p) : \"memory\"); }
    ["a map's count" :all #(count (:m %)) '{:m {a 1}} '{:n 2}]
    ["a map equal to one" :all #(= '{a 1 b 1} (:m %)) '{:m {a 1 b 1 c 1}} '{:n 2}]
    ["a set equal to one" :all #(= '#{a b} (:s %)) '{:s #{a c}} '{:n 2}]
+   ;; (the fact on the left: its own equiv is asked, not the literal's)
+   ["a map, the fact's own equality" :all #(= (:m %) '{a 1 b 1}) '{:m {a 1 b 1 c 1}} '{:n 2}]
+   ["a set, the fact's own equality" :all #(= (:s %) '#{a b}) '{:s #{a c}} '{:n 2}]
    ["a map's hash" :all #(= (hash '{a 1 b 1}) (hash (:m %))) '{:m {a 1 b 2}} '{:n 2}]
    ["a map's metadata" :all #(:note (meta (:m %))) {:m (with-meta '{a 1 b 1} {:note 1})} '{:n 2}]
    ["a map's emptied" :all #(:note (meta (empty (:m %)))) {:m (with-meta '{a 1 b 1} {:note 1})} '{:n 2}]
@@ -458,6 +475,13 @@ void hold(int *p) { __asm__ volatile (\"\" : : \"r\"(p) : \"memory\"); }
     (say! (and (not= (store/sha (store/text lone)) (store/sha (store/text "?"))) (not= (store/sha lone) (store/sha (str (char 0xd801)))) (= v1 (str "x" lone "\\y")) (= 1 k1) (= v2 "asked") (zero? k2)
                (zero? k3) (str/includes? r3 "a lone surrogate outside a string"))
           "store: a lone surrogate" (str "in a key another text than ?, in a string given back, in a symbol " r3)))
+  ;; an object that holds itself, whose printing never ends: refused by its class, in a value, in its metadata and in a part
+  (let [self (atom nil) _ (reset! self [self]) dir (str work "/toy/self")
+        go (fn [nm v] (let [st (store/open "toy" {:dir dir}) r (store/through st ["self" nm] [["part" nm]] (fn [] v))] [(identical? self (or (:at (meta r)) (first r))) (store/report st)]))
+        [a ra] (go "value" [self]) [b rb] (go "metadata" (with-meta [1] {:at self}))
+        part (try (store/text self) (catch arbace.lang.ExceptionInfo e (if (store/never? e) :refused (throw e))))]
+    (say! (and a b (= part :refused) (every? #(str/includes? % "1 never kept (1 a arbace.lang.Atom)") [ra rb])) "store: an object that holds itself"
+          (str "in a value " ra "; in metadata " rb "; in a part refused")))
   ;; a name a stage gives as its parts' own that is no var of its namespaces (the var moved)
   (let [w (java.io.StringWriter.) st (binding [*err* w] (store/open "toy" {:dir (str work "/toy/known") :nss '[arbace.kernel.cgo] :known '#{arbace.kernel.cgo/*ctx*}}))]
     (say! (and (nil? st) (str/includes? (str w) "arbace.kernel.cgo/*ctx*")) "control a var moved" (str/trim (str w))))
@@ -520,6 +544,7 @@ void hold(int *p) { __asm__ volatile (\"\" : : \"r\"(p) : \"memory\"); }
     (number-rows work ss ["c2r" "flatc"])
     (moved-flat-rows work ss nil)
     (moved-rows work ss "c2r")
+    (frame-rows work ss [["vla" vla-program]])
     (doseq [sn ["cgo" "c2r"]] (part-rows work ss sn))
     (controls work ss ["flatc"])))
 
@@ -537,6 +562,7 @@ void hold(int *p) { __asm__ volatile (\"\" : : \"r\"(p) : \"memory\"); }
       (number-rows work ss only)
       (moved-flat-rows work ss only)
       (doseq [sn ["cgo" "c2r"] :when (or (empty? only) (some #{sn} only))] (moved-rows work ss sn) (part-rows work ss sn))
+      (when (or (empty? only) (some #{"cgo"} only)) (frame-rows work ss [["vla" vla-program] ["cgo-frame-room" (slurp "test/core/kernel/cgo-frame-room.c")]]))
       (controls work ss only)))
   (println (str "core.kernel unit stores: " (count @rows) " judged, " (count (remove identity @rows)) " failed"))
   (flush)

@@ -26668,7 +26668,9 @@ where the text holds a lone surrogate, which UTF-8 writes as `?`.
   which source or which variable; for a stage that asks (§39.3), which question's answer.
 - **The proof of a key.** ARBACE_UNIT_STORE_CHECK=1 makes every kept unit again, and stops the run at the first that differs, its entry
   removed: the message names the unit and the two texts' first difference. A driver that catches a program's exception lets this one through
-  (cgo's, c2r's, native's lists), and where one is swallowed all the same the store's report stops the run.
+  (cgo's, c2r's, native's lists), and where one is swallowed all the same the store's report stops the run. All of this is under
+  ARBACE_UNIT_STORE_CHECK=1 alone: without it a whole entry with a wrong value, one forged or made by a stage's fault, is served as it is, by
+  design. The digest guards against a torn file, not against a wrong making.
 
 ### 39.2 The code and the switches
 
