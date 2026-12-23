@@ -25,6 +25,8 @@
 // --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
 // check (a64i's for arm64, x86i's decoder, the whitelist, the boundary set and the polls for amd64) without mapping or running
 // it, on any host; one line a refused function, then the counts, status 0 when every function passed, 1 when not.
+// --read-check [--lines] FILE... (§35.9): each form of the units, and forty edited copies of each, read straight and by the reader,
+// the two held to each other; --lines, each line of a file a text of its own.
 // --native-unlinked, first: the checks taken out, as in a program that does not link arbace/corecheck (a control: every native
 // function refused, the evaluator running it).
 package main

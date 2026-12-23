@@ -4755,7 +4755,67 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 
 ### 35.8 Left
 
-- Of samples/classes' 0.11 s: Go's start 40 ms; the unit about 70: its text is read and hashed whole, its 390 initializers and every function's head are parsed at each load.
+- Of samples/classes' 0.11 s: Go's start 40 ms; the unit about 70. Both cut since: §35.9. Its text is still read and hashed whole, its 390 initializers and every function's head parsed at each load.
 - A seal parses the whole text, checks every function, builds every body of the unit and reads its own text back: 2.3 s and 420 MB for 45 MB. The emission could write the tables itself.
 - The emitter's key by the emitter's own namespaces, so that an unrelated change does not ask for a rebuild (§35.7, P119).
 - The other thirteen programs of §34.4, `<iostream>`'s and Rust's, were not timed in the binary form but for the one above.
+
+### 35.9 The unit beside the image, and the evaluators' starts (unit-load-1223)
+
+What each runner does before its program's first step, amd64, 2026-12-23, GOMAXPROCS=4, a shared host at load 24 to 60.
+
+**flatrun**, from the process's start to the unit loaded; the best and the median of seven, in ms; old is 83d35fc14a:
+
+| the unit | its text | old | new | CPU, old and new | memory, MB |
+|---|---|---|---|---|---|
+| c-sample | 0.04 MB | 46, 50 | 9, 10 | 56, 11 | 19, 9 |
+| thread_local12e.C | 2.3 MB | 147, 191 | 38, 53 | 179, 43 | 49, 16 |
+| samples/classes | 9.9 MB | 535, 654 | 115, 133 | 763, 137 | 168, 42 |
+| runtime/ctor-throw | 9.8 MB | 476, 596 | 110, 173 | 727, 131 | 167, 35 |
+| Rust's synthetic/drops | 42.0 MB | 1850, 2409 | 457, 516 | 3069, 560 | 671, 178 |
+| samples/io | 51.1 MB | 1948, 2706 | 463, 557 | 3311, 575 | 785, 153 |
+| runtime/ctor-throw, sealed image | 9.8 MB | 109, 158 | 53, 57 | 139, 64 | 66, 65 |
+| llvm-rt-eh, sealed image | 10.2 MB | 122, 131 | 49, 58 | 153, 61 | 70, 75 |
+| samples/io, sealed image | 51.1 MB | 532, 576 | 207, 272 | 665, 236 | 315, 265 |
+
+**The other runners**, where their time goes:
+
+| runner, program | the start | of it our units' text | changed here |
+|---|---|---|---|
+| boundrun, quintet on the core (five units, 3.3 MB) | 614 to 746 ms to Scheme's first unit loaded, 420 to 545 of it hsi's library | 106 to 118 (Haskell's 85 to 99, the others 2 to 7 each) | x86i's tables, 67 ms before `main`; the C unit |
+| boundrun, duo on the core, the whole run (best) | 331 to 345 ms before, 192 to 202 after | not separated | the same two |
+| boundrun, quartet on the core, the whole run (best) | 334 to 454 before, 352 to 373 after: no difference shown | not separated | the same two |
+| managedrun, r7rs/chibi (4.3 MB) | 300 to 380 ms to the unit loaded, of a whole run of 600 | all but 8; the reading alone 110 to 157 | nothing |
+
+**Built.**
+
+- `coreflat/ops.ae`: a flat operation is read straight from the text into the loader's `Op`, and each form is loaded before the next is read. Before, the text became lists, vectors and maps, all of them
+  held, and `ToOp` made operations of those. A form the straight reader does not know goes to the old reader whole, by itself; a load that fails reads the text again, so a fault of reading is still
+  told before a fault of loading. The sealed image's heads, initializers and bodies are read the same way.
+- `x86i`'s decode tables are parsed when the first instruction is decoded. Go's `init` did it in every program that links the package: 42 ms and 17.6 MB in flatrun, which decodes nothing unless it checks an image.
+
+**What the image still needs of the unit**: the SHA-256 of its text, the initializers, the functions' heads, and the body of a function that the evaluator enters. In samples/io the code commands are 40.6 of
+the 51 MB and are not parsed; the 1,265 initializers are 9.8 MB and are.
+
+**The controls.** `flatrun --read-check` reads each form both ways, and forty edited copies of it, and holds the two answers to each other, a refusal's reason too. Over fifty units of `test/core/kernel` and
+`test/core/exe` every flat form but the header is read straight, with no difference. The flat sample has four rows of it: c-sample, `tools/flatrun/read-forms.txt`, and the mutants `read-twice` and `read-type`,
+which must be found. Thirteen malformed units are refused by the old and the new flatrun with one message and one status. A seal's check names its sources, and coreflat and x86i are among them: images sealed
+before are refused as unsealed and are sealed again.
+
+**Decisions (none ruled).**
+
+> **CR12-P123. The unit's form on disk.** (a) A binary form of the unit, sealed by its text's hash. (b) The text, read faster. Built: (b): there is no second form to refuse or to round-trip, and it serves the unit
+> without an image too. (a) could still take the initializers from a sealed load.
+>
+> **CR12-P124. The evaluator's bodies at first entry, without an image.** (a) A sealed index of the functions' places. (b) Every body built at the load. Kept: (b). (a) is estimated, not measured, to save about half of
+> what is left on samples/io; no driver runs one large unit on the evaluator many times, and a refusal would move from the load to the first entry.
+>
+> **CR12-P125. The collector's tuning set before managedrun's load.** Tried: CPU 441 to 559 ms became 248 to 349, the time 297 to 353 became 266 to 350, the memory 82 MB became 114. Not taken: the time does not move.
+
+**Left.**
+
+- managedrun: `coremanaged` reads the unit whole through its own copy of the old reader, and reading is a third or more of its load. The straight reader is the thing to try there; it was not tried.
+- Haskell's units in boundrun are registered whole: 85 to 99 ms, about 14% of quintet's start.
+- The initializers of constants as data in the sealed image: 9.8 MB of samples/io's text are parsed at each load.
+- hsi's library is the largest part of quintet's start; it is not a unit of the core.
+- Nothing here was timed or run on arm64.
