@@ -34600,7 +34600,12 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   subobject, `m.A2::v` of a base held twice (`naming-class.cpp`); a lambda's pointer to function hands its by-value parameters on, no
   second copy (`lambda-pointers.cpp`); an expression of
   type `std::nullptr_t` is evaluated before it is a null pointer (`null-pointer-values.cpp`); an ill-formed operand of `decltype` takes a
-  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`).
+  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`);
+  a private or protected member, base or member type is ill-formed where the program asks, though not in the class, its friends and
+  derived classes (`access-requirements.cpp`, `access-friends.cpp`); an array's qualifiers are its elements', a const reference to a
+  bit-field binds a temporary (`array-qualifiers.cpp`); `Bs(k)...` initializes each base (`pack-mem-initializers.cpp`); a partial
+  specialization's members defined outside it are never the primary's (`partial-members.cpp`); `#__VA_ARGS__` keeps the spaces around
+  its commas (`variadic-strings.cpp`).
 
 Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
 constexpr object of a class read as a constant; a goto out of a scope with destructors; template parameters of class type and `auto`
@@ -34612,14 +34617,14 @@ an array's bound or a template argument that makes a class temporary left of a c
 **Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
 ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
 `int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
-and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: what a private base forbids
-(`A *a = p`, `p.x`, `std::is_convertible_v<P *, A *>`), and a private member named, `decltype(std::declval<Y &>().x)` or `&Y::x`; a member function's `&` or `&&` against the object's category; `&A::b` of a
+and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: a private member asked for by a
+function template that shares its name with a friend function of the class; a member function's `&` or `&&` against the object's category; `&A::b` of a
 bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
 that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
 `int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
-literal for a `char *`, GNU's extension, which outside a requirement is refused by name; a pointer to an
-array converted to one of volatile elements (`f(volatile int (*)[3])` of `&a`: refused, and beside `f(...)` the wrong one is chosen); `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's.
+literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
+`decltype((f))` of a function f is a pointer's type, not a reference's. Silent in any program: `S(a,__VA_ARGS__)` of the arguments
+`1, 2`, where S writes `#__VA_ARGS__`, keeps the space the source has before the 2, which g++ drops.
 
 **Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
 and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of

@@ -639,13 +639,21 @@
 
 ;; (fault-classes-1223: in the code generator judged as a requirement's expression: `__is_constructible(D, double)` of a deleted D(double)
 ;; had been true)
-(defn- works? [f] (try (binding [sema/*in-requirement* (not (sema/checking?))] (f)) true (catch arbace.lang.ExceptionInfo _ false)))
+(defn- works? [f] (try (binding [sema/*in-requirement* (not (sema/checking?)) sema/*asker* nil sema/*asker-fn* {}] (f)) true (catch arbace.lang.ExceptionInfo _ false)))
 
 (defn- complete-class? [t] (and (abi/class? (abi/unq t)) (seq (:fields (abi/cls (:id (abi/unq t))))) true))
 
 (defn- object-type? [t] (not (or (abi/ref? t) (abi/fn? t) (abi/void? t))))
 
 (def ^:dynamic *constructing* #{}) ; the [T args] whose constructibility is being asked (a cycle: not constructible)
+
+(defn- dtor-usable?
+  "cpp-diff-3-1223, the code generator: whether an object of type `t` can be destroyed from outside its class: its destructor not deleted, and
+  public ([meta.unary.prop]'s is_destructible, and is_constructible's variable)."
+  [t]
+  (let [u (loop [u (abi/unq t)] (if (abi/arr? u) (recur (abi/unq (:of u))) u))
+        d (when (and (not (sema/checking?)) (not (abi/ref? t)) (abi/class? u)) (some-> (:dtor (abi/cls (:id u))) sema/fnd))]
+    (not (and d (or (:deleted d) (#{:private :protected} (:access d)))))))
 
 (defn- trait-constructible? [scope t args]
   (cond
@@ -657,6 +665,7 @@
     (and (abi/ref? t) (empty? args)) false
     ;; (fault-classes-1223: no object of an abstract class, [class.abstract]/3)
     (and (not (sema/checking?)) (sema/cx-abstract-type t)) false
+    (not (dtor-usable? t)) false
     :else (binding [*constructing* (conj *constructing* [t args])]
            (works? #(sema/init-for t (cond (empty? args) nil
                                          (= 1 (count args)) (if (abi/class? (abi/unq t)) [(declval-node (first args))] (declval-node (first args)))
@@ -789,8 +798,8 @@
    "__is_nothrow_assignable" (fn [scope [t u]] (trait-nothrow-assignable? scope t u))
    "__is_trivially_assignable" (fn [scope [t u]] (and (trait-assignable? scope t u)
                                                       (let [c (abi/unq (abi/non-ref t))] (or (not (abi/class? c)) (sema/trivial-copy? (:id c))))))
-   "__is_destructible" (fn [_ [a]] (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))))
-   "__is_nothrow_destructible" (fn [_ [a]] (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))))
+   "__is_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a)))
+   "__is_nothrow_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a)))
    "__is_trivially_destructible" (fn [_ [a]] (and (not (abi/void? (abi/unq a))) (trivial-class? (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) sema/trivial-dtor?)))
    ;; (queue 584: the GCC manual's "Type Traits": true for a trivial type or a reference, else a class with a trivial destructor
    ;; or an array of one; false for cv void and a function type, cpp2a/concepts-traits1.C's f7<void>())
@@ -2802,6 +2811,7 @@
                     ;; in the checker, which leaves a static_assert that rests on it unjudged, and named)
                     (let [failed (when-not (some dependent? args) (atom false))
                           ty (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))
+                                       sema/*asker-fn* (when-not (sema/checking?) (if (= :fn (:tk t)) {:name (:name t)} {}))
                                        sema/*decltype-failed* (or failed sema/*decltype-failed*)]
                                (sema/resolve-type s d))
                           left? (and failed (not @failed) (decltype-failed? ty))]
@@ -2935,8 +2945,11 @@
   "The :expand-pack hook: a PackExpansionExpr's pattern analyzed once per element of the packs its text names."
   [ctx n]
   (let [pat (first (kids n))
-        names (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (or (node-text pat) "")))
-        packs (packs-named (:scope ctx) names)]
+        names (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (cond-> (or (node-text pat) "") (not (sema/checking?)) sema/outer-pattern)))
+        packs (packs-named (:scope ctx) names)
+        ;; (cpp-diff-3-1223: `ts...` inside another expansion of ts, `f(g(ts, ts...)...)`: the pack is a scope out of its element)
+        packs (loop [s (:parent (:scope ctx)) packs packs]
+                (if (or (seq packs) (nil? s) (sema/checking?)) packs (recur (:parent s) (packs-named s names))))]
     (when (empty? packs) (fail :pack "a pack expansion without a pack"))
     (mapv #(sema/analyze (assoc ctx :scope %) pat) (elementwise (:scope ctx) packs))))
 
@@ -4437,7 +4450,7 @@
                          ;; (a decltype in them whose operand does not analyze with every parameter bound is a failure too,
                          ;; though an alias like __void_t drops it: sema/*decltype-failed*, cpp-s2)
                          (let [failed (atom false)]
-                           (when-let [sub (try (binding [sema/*decltype-failed* failed]
+                           (when-let [sub (try (binding [sema/*decltype-failed* failed sema/*asker-fn* (when-not (sema/checking?) {})]
                                                  (partial-args (bind-scope (:scope pt) (:params pt) ded nil) (:tmpl pt) (:forms pt)))
                                                (catch arbace.lang.ExceptionInfo _ nil))]
                              (and (or (not @failed) (dependent? ded)) (= (canonical sub) (canonical args)))))))
@@ -4878,6 +4891,7 @@
   [tid args]
   (sema/tick!)
   (binding [sema/*decltype-failed* nil ; (a class's own members' dependent decltypes are not its user's failure)
+            sema/*in-requirement* false sema/*asker* nil sema/*asker-fn* nil ; (nor what it declares the asked expression: cpp-diff-3-1223)
             ;; (cpp-sema-inst: a specialization a substitution asks for, its member's error the candidate's sure drop, not
             ;; reported member by member: sema's cx-member-recover!)
             sema/*cx-inst-for-subst* (or sema/*cx-inst-for-subst* (sema/cx-subst?))
@@ -6229,6 +6243,7 @@
                           ;; (cpp-sema-inst: the template's own parameters' names, decltype-of's hard errors)
                           sema/*cx-subst-own* (when (sema/checking?) (set (keep :name (:params t))))
                           sema/*cx-static-subst* (and (sema/checking?) (:cls (:scope t)) (map? (:pattern t)) (= "static" (:storageClass (:pattern t))))
+                          sema/*asker-fn* (when-not (or (sema/checking?) (dependent? args)) {:name (:name t)})
                           sema/*decltype-failed* (or sig-failed sema/*decltype-failed*)]
                   (#'sema/declare-fn! ps (:pattern t)))
             _ (when-not fid (unsat "constraints"))
@@ -6244,7 +6259,7 @@
                 (unsat "the signature's substitution"))
             ;; the specialization is found through its template, not by its name in the parameters' scope
             _ (.remove ^java.util.HashMap (:names ps) (:name (:pattern t)))]
-        (when (and (sema/checking?) (:access t)) (upd-fn! fid assoc :access (:access t)))
+        (when (:access t) (upd-fn! fid assoc :access (:access t)))
         ;; (cpp-s14, CP389 (a): a conversion function template's specialization mangled with the template's own type,
         ;; `cv T_ I <args> E`, as glam-conv!'s, Itanium 5.1.3's <operator-name> of the template's declaration)
         ;; (and a candidate through its template alone, not one of the class's conversion functions: conv-fns would offer
@@ -8055,7 +8070,7 @@
                                       :main-decl (boolean (and (sema/checking?) (not (sema/header-node? n))))})
             (enter! scope (:name n) (cond-> {:e :tmpl :tk :class :id tid :pos (long (or (:_b n) 0))}
                                       ;; (queue 492, the checker: a member class template's access, sema's check-type-access!)
-                                      (and (sema/checking?) (:cls scope) sema/*member-access*) (assoc :access sema/*member-access*)))))
+                                      (and (:cls scope) sema/*member-access*) (assoc :access sema/*member-access*)))))
       :template)))
     "FunctionTemplateDecl"
     (if (cx-bad-member-template? scope n)
@@ -8699,13 +8714,26 @@
                                true)))
               ;; a partial specialization's member: the qualifier's arguments, with the header's names standing for the
               ;; partial's parameters, are the partial's
-              forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
-              pt (first (for [pt (:partials t)
+              forms-of (fn [qt] (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f))))
+              forms (forms-of qt)
+              match (fn [forms]
+                      (first (for [pt (:partials t)
                               :when (= (count pnames) (count (:params pt)))
                               :let [ss (bind-scope (:scope t) (mapv (fn [nm p] (assoc p :name nm)) pnames (:params pt)) nil (:id pt))
                                     qa (try (resolve-args ss t forms true) (catch arbace.lang.ExceptionInfo _ nil))]
                               :when (and qa (= (canonical qa) (canonical (:args pt))))]
-                          pt))]
+                          pt)))
+              ;; (cpp-diff-3-1223, the code generator: a partial specialization's arguments, none of them the head's parameters alone;
+              ;; read after macro expansion when the source's text names none: vector.tcc's `hash<_GLIBCXX_STD_C::vector<bool,
+              ;; _Alloc>>::operator()` had become the primary's, std::hash<vector<int>> a function)
+              own? (or (sema/checking?) (empty? forms)
+                       (every? #(contains? (set (map str pnames)) (str (if (and (seq? %) (= 'pack-expand (first %))) (second %) %))) forms))
+              pt (or (match forms)
+                     (when-not own?
+                       (when-let [q (:_qual n)]
+                         (match (try (forms-of (-> q (str/replace #"(?:\s*::\s*[A-Za-z_]\w*)*\s*::\s*$" "") (str/replace #"^(?:\s*[A-Za-z_]\w*\s*::)*\s*(?=[A-Za-z_]\w*\s*<)" "")))
+                                     (catch arbace.lang.ExceptionInfo _ nil))))))
+              _ (when-not (or pt own?) (fail :template "a member of no partial specialization of " cn " known: " qt))]
           (cond
             bad-nested nil
             ;; (cpp-last-e, the checker: [temp.class.general]/3, a member defined outside its class template is a template
