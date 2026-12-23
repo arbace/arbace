@@ -30076,8 +30076,8 @@ the same rows: it changes no meaning.
 that waits (CRS23-A7-X5). Underflow not masked is raised for a denormal result that is exact too.
 
 **The judge** is §46.3's step: a state has x87's part besides, set by `frstor` and read by `fnsave`; x87's records run in executables of their own, by **the processor alone: x86i has no x87**.
-Measured on this AMD processor (2026-12-23, seed 1, the step's run by hand without x86i): the whole table 1,036 records, 2,761 instructions, 11,044 states and 410 that trap, **the processor
-differs from the statements in none**; 61 controls held; 10 minutes on a loaded host, under a lock of 6 GiB. x87's own 124 records are 1,300 of the states. 41 corners of 19 of
+Measured on this AMD processor (2026-12-23, seed 1, the step's own run, x86i's records with it): the whole table 1,036 records, 2,761 instructions, 11,044 states and 410 that trap, **the processor
+differs from the statements in none**; 61 controls held; 18 minutes on a loaded host (load 42), 3.1 GiB. x87's own 124 records are 1,300 of the states. 41 corners of 19 of
 its records are never met both ways and are pinned: an integer from memory is no NaN, a root has one operand, `fisttp` rounds nothing up.
 **The controls**, 19 faults in x87's rows: the precision (one bit more, not read), the rounding (halves away from zero, the directed modes exchanged, always to the nearest), C1, which of two
 NaNs comes out, an unnormal taken as a number, DE, an empty register, the pop, the push, pi cut off, what `fprem` and `fprem1` leave, a tag, two exceptions not masked.
