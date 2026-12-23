@@ -25042,8 +25042,9 @@ an export's invocation, a table's indirect call.
   and 0 other than the evaluator's, its mutant `wasm-load-sign` (a signed narrow load read unsigned) 5 other verdicts, a
   control of `managed-wasm sample`; f32.wast, f64.wast, table_get.wast, table_set.wast, address.wast, load.wast, memory.wast
   and ref_null.wast, 5615 rows, all passing on the evaluator and 0 other on the compiled side. The measure (2026-12-23,
-  load about 13, 3 interleaved rounds): a loop of 3,000,000 turns over a narrow load, an f32 load, f32's mul and add and f64's
-  div, compiled 0.063, 0.066, 0.071 s, wai 0.209, 0.224, 0.216 s, the evaluator 0.265, 0.308, 0.317 s.
+  load about 13, 3 interleaved rounds): test/core/kernel/managed-wasm-fl.wast, a loop of 3,000,000 turns over a narrow load,
+  an f32 load, f32's mul and add and f64's div, compiled 0.063, 0.066, 0.071 s, wai 0.209, 0.224, 0.216 s, the evaluator
+  0.265, 0.308, 0.317 s.
 - **gc's other instructions are the evaluator's step** (the next bullet): `array.new_data` and `_elem` (`obj.array-new
   :from`), `array.copy`, `array.fill`, `array.init_data` and `_elem` (`obj.array-copy`), the tables' `size`, `copy`, `fill`
   and `init` (`obj.array-len` and `-copy :of :table`), the descriptors' forms (`:desc`), and a primitive's call
