@@ -1108,7 +1108,10 @@ Named limits:
   expanded, finds `'b s` with `'b` unbound);
 - right programs refused: a recursive module that names a class type or a class of its own group (`B.t` in A's class type, `new M.c` in M: "Unbound
   type constructor"); two class types or rows that expand without end in different steps (`class type ['a] t = object method m : 'a t t end`, coerced;
-  a GADT's match on `(< m : 'a > as 'a)` against `(< m : < m : 'b > > as 'b)`), the typer's limit;
+  a GADT's match on `(< m : 'a > as 'a)` against `(< m : < m : 'b > > as 'b)`), the typer's limit; from OCaml's typing-poly tests, a class whose
+  self has the type `#c`, `c`'s method polymorphic (`class d = object (_ : #c) method id x = x end`), a function's parameter of a polymorphic type
+  (`fun id -> id 3, id "three"` at `('a. 'a -> 'a) -> int * string`), a universal variable that is a `#c` with arguments (pr5673_ok), and a match on a
+  tag its row does not have, which OCaml only warns of;
 - pr7284_bad is refused for a warning made an error by an attribute, not by the typer;
 - the printed signature names some types by another of their names than `ocamlc -i`, and prints a type an `include` hid (six rows of
   `classes.tsv`).
