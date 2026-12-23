@@ -1,0 +1,160 @@
+#!/bin/bash
+# Real C programs over the core's roads, by hand (doc/core/SPEC.md, "Real C programs over the core's roads"; c-real-1223).
+# Kept: Lua 5.4.4's interpreter on the fifteen scripts of test/core/real/lua.cases and on lua/work.lua (strings, patterns, tables,
+# closures, coroutines, metatables, the collector, numbers, errors, a file read); zlib 1.2.11's own example and minigzip and
+# test/core/real/zlib/work.c (every level and strategy, damaged streams, gzip, a dictionary), test/core/real/zlib.cases. Their sources by
+# pin from the Go module cache (test/c/corpora.edn's :lua and :zlib).
+# Compared: each case's exit status, standard output, standard error (the program's own name taken out) and the files it leaves,
+# against test/core/real/expect.tsv: gcc 15.2.0's static build at -O0, the same as its -O2 build's (--record makes it again, the only
+# use of gcc but c2r's linker). No time is compared.
+# No step of any gate. How long, one program at a time on a loaded host (2026-12-23), the tools' front end evaluated: zlib on ci, aot
+# and exe 24 minutes (reading 5, cf2g 2, the executables 15), 2.5 GB; Lua's reading alone 5 to 7 minutes, cf2g 2, its executable 11, 3 GB.
+# Usage: bin/core-kernel c-real [lua|zlib ...] [--roads R,...] [--keep] | --record
+#   --roads  ci (the interpreter), aot (cf2g's Go), exe (the amd64 executable), and from the program as one unit (one.c) eval (the flat
+#            evaluator), native (the emitter's image in process), cgo, c2r (needs the pinned rustc and gcc); default ci,aot,exe
+#   --keep   what an earlier run built is used as it is
+# Writes .tmp/core-kernel/c-real (CORE_KERNEL_WORK): PROGRAM/ROAD the programs, times.tsv (STEP SECONDS CPU KB), rows.tsv (VERDICT
+# ROAD PROGRAM CASE DETAIL); exit 1 when a row differs or a road is refused.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export root GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${GOMEMLIMIT:-2GiB} REPR_ASM_TABLE=$root/asm/amd64/table.edn
+progs='' roads=ci,aot,exe keep='' record=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    lua|zlib) progs="$progs $1"; shift ;;
+    --roads) roads=$2; shift 2 ;;
+    --keep) keep=1; shift ;;
+    --record) record=1; shift ;;
+    *) echo "core-kernel c-real: [lua|zlib ...] [--roads ci,aot,exe,eval,native,cgo,c2r] [--keep] | --record" >&2; exit 2 ;;
+  esac
+done
+for r in ${roads//,/ }; do case $r in ci|aot|exe|eval|native|cgo|c2r) ;; *) echo "core-kernel c-real: no road $r" >&2; exit 2 ;; esac; done
+progs=${progs:-lua zlib}
+w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/c-real} data=$root/test/core/real go=${ARBACE_GOROOT:-/root/tamago-go}/bin/go
+case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
+[ -n "$w" ] || { echo "core-kernel c-real: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
+[ -n "$keep" ] || rm -rf "${w:?}"
+mkdir -p "$w"; : > "$w/rows.tsv"; rm -rf "${w:?}/run"
+quiet() { grep -v 'warning\|recur arg\|Auto-box\|^Full report at\|/arbace-[0-9]*\.edn$\|^Execution error' | grep . | tail -"${1:-3}" | cut -c1-300; }
+row() { printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$w/rows.tsv"; }
+# step NAME CMD...: CMD, its log and its time
+step() { local n=$1 r; shift; /usr/bin/time -o "$w/time" -f '%e\t%U\t%M' "$@" > "$w/$n.log" 2>&1 < /dev/null; r=$?; printf '%s\t%s\n' "$n" "$(tail -1 "$w/time")" >> "$w/times.tsv"; return $r; }
+
+sources() {
+  local a; a=$(GOFLAGS='' "$go" env GOMODCACHE)/modernc.org/ccorpus2@v1.6.0/assets
+  [ -d "$a" ] || { echo "core-kernel c-real: no sources at $a (bin/repr-c's corpora: the module modernc.org/ccorpus2@v1.6.0)" >&2; exit 2; }
+  rm -rf "${w:?}/src"; mkdir -p "$w/src/zlib"
+  tar xzf "$a/www.lua.org/ftp/lua-5.4.4.tar.gz" -C "$w/src" || exit 2
+  mv "$w/src/lua-5.4.4/src" "$w/src/lua"
+  cp "$a"/github.com/madler/zlib/*.[ch] "$a"/github.com/madler/zlib/test/{example,minigzip}.c "$w/src/zlib/"; chmod -R u+w "$w/src"
+  cp "$data/zlib/work.c" "$w/src/zlib/"
+  # one.c includes every file of zlib: the four headers without an include guard once each
+  cp -r "$w/src/zlib" "$w/src/zlib1"; for h in inftrees inffast inflate gzguts; do sed -i '1i #pragma once' "$w/src/zlib1/$h.h"; done
+}
+# unit NAME: its files, its options and the program of the one unit in f, o and std
+unit() {
+  local s=$w/src/zlib
+  case $1 in
+    lua) f=("$w"/src/lua/*.c) std=gnu99 o=(-DLUA_COMPAT_5_3 "-I$w/src/lua"); f=("${f[@]/*\/luac.c/}") ;;
+    *) std=gnu17 o=(-D_GNU_SOURCE -DHAVE_UNISTD_H "-I$s"); f=("$s"/{adler32,compress,crc32,deflate,gzclose,gzlib,gzread,gzwrite,infback,inffast,inflate,inftrees,trees,uncompr,zutil,$1}.c) ;;
+  esac
+  local x g=(); for x in "${f[@]}"; do [ -z "$x" ] || g+=("$x"); done; f=("${g[@]}")
+}
+gobin() { # gobin OUT PROG.go: a program's Go built in a module of ci's packages
+  local m=$1.mod p; rm -rf "${m:?}"; mkdir -p "$m/p"; cp "$2" "$m/p/prog.go"; printf 'module arbace\n\ngo 1.27\n' > "$m/go.mod"
+  for p in ci crt emu x86i cix86; do ln -s "$root/.tmp/ci/go/$p" "$m/$p"; done
+  (cd "$m" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOPROXY=off GOCACHE=${GO_IDIOM_GOCACHE:-$root/.tmp/gocache} "$go" build -p 2 -trimpath -o "$1" ./p) && rm -rf "${m:?}"
+}
+nodes() { local f o std; [ -s "$w/$1/prog.nodes" ] && return; unit "$1"; step "$1-nodes" bin/ci nodes "--std=$std" "${o[@]}" -o "$w/$1/prog.nodes" "${f[@]}"; [ -s "$w/$1/prog.nodes" ]; }
+flat() { # flat NAME: the one unit raised
+  local d=$w/$1/flat std=gnu17 o dir=$data/zlib; [ -s "$d/nodes/$1.core" ] && return
+  o="-D_GNU_SOURCE -DHAVE_UNISTD_H -DPROGRAM=\"$1.c\" -I$w/src/zlib1"; [ "$1" != lua ] || { std=gnu99 dir=$data/lua o="-DLUA_COMPAT_5_3 -I$w/src/lua"; }
+  printf '%s\t%s\t%s\t%s\tone.c\n' "$1" "$dir" "$std" "$o" > "$w/$1/list"; echo "$1" > "$w/$1/ok"
+}
+tool() { bash -c '. bin/lib/tools.bash; arbace_tool "$@"' tool "$@"; }; export -f tool
+# build ROAD NAME: the program on the road, in $w/NAME/ROAD; its reason on stdout when it is refused, asked once
+build() {
+  local why=$w/$2/$1.why; mkdir -p "$w/$2"
+  [ -s "$w/$2/$1" ] && return 0; [ -s "$why" ] && { cat "$why"; return 1; }
+  build1 "$@" > "$why" && { rm -f "${why:?}"; return 0; }
+  [ -s "$why" ] || echo "no program and no reason ($w/$2-$1.log)" > "$why"; cat "$why"; return 1
+}
+build1() {
+  local d=$w/$2 t=$w/$2/$1; mkdir -p "$d"; [ ! -s "$t" ] || return 0
+  case $1 in
+    ci) nodes "$2" || { quiet 1 < "$w/$2-nodes.log"; return 1; }; ln -f "$d/prog.nodes" "$t" ;;
+    aot) nodes "$2" && step "$2-aot" bin/ci aot "$d/prog.nodes" "$d/cf2g" && gobin "$t" "$d/cf2g/prog.go" 2>&1 | quiet 2 ;;
+    exe) nodes "$2" && step "$2-exe" bash -c 'tool "$@"' _ -m arbace.kernel.native.exe build "$d/prog.nodes" "$t" --isa amd64 --regs loop || quiet 1 < "$w/$2-exe.log" ;;
+    eval) flat "$2"; step "$2-eval" bash -c 'tool "$@"' _ -p "$root/test" -m arbace.kernel.flat units "$root" "$d/flat" "$d/list" 1; ln -f "$d/flat/nodes/$2.core" "$t" 2> "$w/err" || cut -c1-300 "$d/flat/units.tsv" ;;
+    native) build eval "$2" && step "$2-native" bash -c 'tool "$@"' _ -m arbace.kernel.native emit-list "$d/flat/nodes" "$d/ok" --isa amd64 --regs loop; ln -f "$d/flat/nodes/$2.img" "$t" 2> "$w/err" || quiet 1 < "$w/$2-native.log" ;;
+    cgo) flat "$2"; step "$2-cgo" env CGO_GOI=0 bash -c 'tool "$@"' _ -p "$root/test" -m arbace.kernel.cgo sample "$root" "$d/cgo.d" "$d/list" 1
+         [ -s "$d/cgo.d/p0/prog.go" ] && gobin "$t" "$d/cgo.d/p0/prog.go" 2>&1 | quiet 2 || cut -c1-300 "$d/cgo.d/cgo.tsv" ;;
+    c2r) flat "$2"; step "$2-c2r" bash -c 'tool "$@"' _ -m arbace.kernel.c2r sample "$root" "$d/c2r.d" "$d/list" 1
+         . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path; . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; "$ARBACE_GCC" -c "$root/test/core/kernel/rustc-eh.s" -o "$d/eh.o"; mkdir -p "$d/rs.d"
+         [ -s "$d/c2r.d/rs/p0.rs" ] && "$ARBACE_RUSTC" --edition 2024 --crate-name p -A warnings -C panic=abort -C "linker=$ARBACE_GCC" -C "link-arg=$d/eh.o" "$d/c2r.d/rs/p0.rs" -o "$d/rs.d/p" 2> "$d/rustc.err" && mv "$d/rs.d/p" "$t" || { cut -f1-20 "$d/c2r.d/c2r.tsv" | cut -c1-300; grep -m2 '^error' "$d/rustc.err"; } ;;
+  esac
+  [ -s "$t" ]
+}
+files() { # files SRC RUN: the digest of the files a case made, changed or took away, - when none
+  local l; l=$(cd "$2" && { find . -type f | LC_ALL=C sort | while read -r x; do cmp -s "$x" "$1/$x" || sha256sum "$x"; done; for x in "$1"/*; do [ -e "${x##*/}" ] || echo "gone ${x##*/}"; done; })
+  if [ -n "$l" ]; then sha256sum <<< "$l" | cut -c1-16; else echo -; fi
+}
+# case ROAD PROGRAM NAME DIR IN ARGS...: the case in a copy of DIR; "STATUS SHA-OUT SHA-ERR SHA-FILES" on stdout
+one() {
+  local road=$1 p=$2 d=$w/run/$1/$2.$3 src=$4 in=$5 t=$w/$2/$1 st; shift 5
+  mkdir -p "$d/run"; cp "$src"/* "$d/run/"; [ "$in" = - ] && in=/dev/null || in=$src/$in
+  case $road in
+    ci) set -- "$root/.tmp/ci/cirun" "$t" "$@" ;; eval) set -- "$root/.tmp/core-flat/flatrun" "$t" "$@" ;;
+    native) set -- "$root/.tmp/core-flat/flatrun" --native "$t" "$w/$p/eval" "$@" ;; *) set -- "$t" "$@" ;;
+  esac
+  (cd "$d/run" && exec timeout 900 "$@") < "$in" > "$d/out" 2> "$d/err"; st=$?
+  # the program's own name, which each road gives its own way, taken out of what it says
+  sed -i 's/^usage: [^ ]* /usage: P /; s/^[^ ]*: /P: /; s/^P: [^ ]* \[options/P: P [options/' "$d/err"
+  echo "$st $(sha256sum < "$d/out" | cut -c1-16) $(sha256sum < "$d/err" | cut -c1-16) $(files "$src" "$d/run")"
+}
+# cases PROGRAM: NAME PROG DIR IN ARGS... a line, tab-separated
+cases() {
+  if [ "$1" = lua ]; then awk -F'\t' -v OFS='\t' -v d="$data/lua" '/^#/ || !NF {next} {n = $1; $1 = d; print n, "lua", $0}' "$data/lua.cases"
+                             printf 'work\tlua\t%s\t-\twork.lua\tdata.txt\tw.tmp\n' "$data/lua" # c-real's own: every library at work
+  else awk -F'\t' -v OFS='\t' -v d="$data/zlib" '/^#/ || !NF {next} {n = $1; p = $2; $1 = d; $2 = "work.c"; print n, p, $0}' "$data/zlib.cases"; fi
+}
+[ -d "$w/src" ] || sources
+
+if [ -n "$record" ]; then
+  . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env
+  for p in lua zlib; do
+    while IFS=$'\t' read -r -a c; do
+      for l in O0 O2; do
+        t=$w/${c[1]}/$l; mkdir -p "$w/${c[1]}"
+        [ -x "$t" ] || { unit "${c[1]}"; "$ARBACE_GCC" "-$l" "-std=$std" -static -w "${o[@]}" "${f[@]}" -o "$t" -lm || exit 1; }
+        r=$(one "$l" "${c[1]}" "${c[0]}" "${c[@]:2}"); [ "$l" = O0 ] && a=$r
+      done
+      [ "$a" = "$r" ] || { echo "core-kernel c-real: gcc's -O0 and -O2 differ on $p ${c[0]}: $a / $r" >&2; exit 1; }
+      printf '%s\t%s\t%s\n' "$p" "${c[0]}" "$a"
+    done < <(cases "$p")
+  done > "$w/expect.tsv" || exit 1
+  { echo "# gcc 15.2.0's answers (static, -O0 and -O2 alike) for bin/core-kernel c-real: PROGRAM CASE \"STATUS STDOUT STDERR FILES\", sha256's first 16 digits"; cat "$w/expect.tsv"; } > "$data/expect.tsv"
+  echo "core.kernel c-real: $(wc -l < "$w/expect.tsv") cases recorded"; exit 0
+fi
+
+bin/ci cirun-build --ensure > "$w/cirun.log" 2>&1 || { quiet 2 < "$w/cirun.log"; exit 1; }
+bin/ci musl ensure > "$w/musl.log" 2>&1 || { quiet 2 < "$w/musl.log"; exit 1; }
+case ,$roads, in *,eval,*|*,native,*) bin/lib/core/flat-build --ensure > "$w/flatrun.log" 2>&1 || { quiet 2 < "$w/flatrun.log"; exit 1; } ;; esac
+for p in $progs; do
+  for r in ${roads//,/ }; do
+    [ "$r" != native ] || [[ ,$roads, == *,eval,* ]] || build eval "$p" > "$w/err"
+    while IFS=$'\t' read -r -a c; do
+      why=$(build "$r" "${c[1]}") || { row refused "$r" "$p" "${c[0]}" "$why"; continue; }
+      want=$(awk -F'\t' -v p="$p" -v n="${c[0]}" '$1 == p && $2 == n {print $3}' "$data/expect.tsv")
+      got=$(one "$r" "${c[1]}" "${c[0]}" "${c[@]:2}")
+      if [ -n "$want" ] && [ "$got" = "$want" ]; then row equal "$r" "$p" "${c[0]}" "$got"; else row differs "$r" "$p" "${c[0]}" "want ${want:-no expectation}, got $got"; fi
+    done < <(cases "$p")
+  done
+done
+grep -v '^equal' "$w/rows.tsv" | sed 's/^/   /'
+n=$(wc -l < "$w/rows.tsv") k=$(grep -c '^equal' "$w/rows.tsv")
+echo "core.kernel c-real: $n rows (${roads//,/ }), $k equal to gcc's, $((n - k)) not"
+[ "$n" -gt 0 ] && [ "$n" = "$k" ]
