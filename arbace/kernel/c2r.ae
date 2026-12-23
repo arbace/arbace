@@ -1837,6 +1837,14 @@
   [base]
   (let [n (:n (swap! *f* update :n inc))] (symbol (str "c2r_" base n))))
 
+(defn- tls!
+  "An object of thread storage (`_Thread_local`, `thread_local`; at file scope, a block's static, an extern), meta M, named NM:
+  refused by name (SPEC §15.27, C2R-T-B1). A Rust `static mut` is one object for every thread, so each thread would read the
+  others' writes. C2R_FAULT tls-plain: printed so, plain (a compound literal's too, static-lit)."
+  [m nm]
+  (when (and (:thread_local m) (not (fault? "tls-plain")))
+    (machine! :static (str "the object of thread storage " nm ": not yet"))))
+
 (defn- label! [base] (let [n (:labels (swap! *f* update :labels inc))] (str base n)))
 (defn- use-label! [l] (swap! *f* update :used conj l) (list 'quote (symbol l)))
 (defn- label-used? [l] (contains? (:used @*f*) l))
@@ -2164,6 +2172,7 @@
                                  v (when-not own (get (:vars *p*) nm))]
                              (when-not (or (:file-scope e) (extern-obj? e)) (machine! :static (str "the block-scope static " nm)))
                              (when (:register (:m e)) (machine! :asm (str "the global register variable " nm)))
+                             (tls! (:m e) nm)
                              (let [t (ct (or (:t e) (:c.type (attrs op))))
                                    ;; K3-S7: an array the unit defines later, named where only its declaration of no size is in
                                    ;; scope (`extern const char hex[]; .. hex[i] .. const char hex[] = "..";`): the definition's type
@@ -3488,7 +3497,11 @@
                           h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) '+)
                           [p i] (if (ptr-t? (:t x)) [x y] [y x])]
                       (when-not (ptr-t? (:t p)) (machine! :pointer "an offset of no pointer"))
-                      {:e (offset-form p i h) :t (rtype (:c.type a)) :fx (fx x y)})
+                      ;; a constant address moved by a constant (C23 6.6p9: `(int[]){10, 20, 30} + 1`, `a3 + 1`): an address constant,
+                      ;; a static's initializer may hold it (§15.26, SL-D4). C2R_FAULT caddr-offset: the count dropped there
+                      (if (and (:caddr p) (some? (:c i)) (not (:fx p)))
+                        {:e (if (and (fault? "caddr-offset") (nil? (:cname @*f*))) (:e p) (offset-form p i h)) :t (rtype (:c.type a)) :caddr true}
+                        {:e (offset-form p i h) :t (rtype (:c.type a)) :fx (fx x y)}))
       "flat.ptr-diff" (let [[x y] args
                             t (scalar-t (:c.type a))
                             sz (long (rsize (:ptr (:t x))))
@@ -3905,7 +3918,8 @@
       (contains? (:frames @*f*) pv) (get (:names @*f*) pv)
       (get-in a [:c.res :m :static])
       ;; a block-scope static: a static mut of the module, named by its function (§15.3), set once by its constant initializer
-      (let [;; named before any function is translated (bstatic-names: 777's M4)
+      (let [_ (tls! (get-in a [:c.res :m]) nm)
+            ;; named before any function is translated (bstatic-names: 777's M4)
             s (or (get (:bsnames *p*) pv) (machine! :shape (str "the block-scope static " nm " unnamed")))]
         ;; (queue 831's fix round, M2: its GNU attributes, a section's or `used`'s, printed on its static as a file-scope
         ;; object's are, with the attributes judge's facts: :attr-facts)
@@ -4247,19 +4261,25 @@
     {:init-list args :els els}))
 
 (defn- static-lit
-  "A function's compound literal of static storage, of C type T and Rust type R, initialized by X (init-list's): its static's name,
-  c2r_literal_FUNCTION, one an operation; nil for an automatic one. A thread's is refused. C2R_FAULT static-literal-auto: nil, a new
-  object at each evaluation."
+  "A compound literal of static storage, of C type T and Rust type R, initialized by X (init-list's): its static's name, one an
+  operation; nil for an automatic one. A function's (C23's `(static T){..}`) c2r_literal_FUNCTION; one at file scope, in a
+  static's initializer (static-form's :sname: C23 6.5.2.5p5, static storage outside a function, `static struct s *p = &(struct
+  s){..}`), c2r_literal_OBJECT (SPEC §15.26; a function and an object of one unit never share a name). A thread's is refused.
+  C2R_FAULT static-literal-auto: nil in a function, a new object at each evaluation; literal-shared: one static for literals at
+  file scope of one type and initializer; literal-zero: the file scope's static zero, its initializer dropped."
   [op t r x]
-  (let [m (cs/undatum (:c.meta (attrs op))) f (:cname @*f*) pv (first (results op))
+  (let [m (cs/undatum (:c.meta (attrs op))) f (:cname @*f*) o (when-not f (:sname @*f*)) pv (first (results op))
         bs @(:bstatics *p*)]
-    (when (:thread_local m) (machine! :compound-lit "a compound literal of thread storage: not yet"))
-    (when (and f (:static m) (not (fault? "static-literal-auto")))
+    (when (and (:thread_local m) (not (fault? "tls-plain"))) (machine! :compound-lit "a compound literal of thread storage: not yet"))
+    (when (or (and f (or (:static m) (:thread_local m)) (not (fault? "static-literal-auto"))) o)
       (or (some #(when (= pv (:pv %)) (:place %)) bs)
           (let [_ (when-not (const-init? x) (machine! :static "a static compound literal's initializer not constant"))
-                s (own-name "literal" [(str f)] (map :sym bs)) al (over-align [] t r) p (if al (field-0 s) s)]
-            (swap! (:bstatics *p*) conj {:sym s :r r :t t :pv pv :al al :ga {} :cname (str s) :place p :init (init-value t r (bare-addrs x))})
-            p)))))
+                init (init-value t r (bare-addrs x))]
+            (or (when (and o (fault? "literal-shared")) (some #(when (and (:file %) (= [r init] [(:r %) (:init %)])) (:place %)) bs))
+                (let [s (own-name "literal" [(str (or f o))] (map :sym bs)) al (over-align [] t r) p (if al (field-0 s) s)]
+                  (swap! (:bstatics *p*) conj {:sym s :r r :t t :pv pv :al al :ga {} :cname (str s) :place p :file (some? o)
+                                               :init (when-not (and o (fault? "literal-zero")) init)})
+                  p)))))))
 
 (defn- compound-lit
   "A compound literal (C23 6.5.2.5; §15.3): an unnamed object of its type, initialized by its list (init-value: designators,
@@ -4267,7 +4287,8 @@
   `return (struct A) {..}`, an assignment from one), its value, the Rust literal; else (its address taken, an array decayed,
   a member written) a Rust local of the enclosing C block (*cblock*), declared zero first in that block (`let mut clN: T =
   ZERO;`), its place `*{ clN = INIT; &raw mut clN }`: set where C evaluates it, its lifetime the block's. One of static storage
-  (C23's `(static T){..}`) a static of the module set once, as a block's static (static-lit); a thread's refused by name."
+  (C23's `(static T){..}`), or one at file scope, a static of the module set once, as a block's static (static-lit); a thread's
+  refused by name."
   [op args]
   (let [a (attrs op)
         t (:c.type a)
@@ -5778,12 +5799,13 @@
   "A file-scope static's item, never written (a Rust static, §15.3): its initializer constant."
   [nm vs]
   (let [v (def-op vs)
+        _ (tls! (cs/undatum (get-in (attrs v) [:c.sub [1] :m])) nm)
         e (get-in (attrs v) [:c.sub [1]])
         t (:t e)
         r (rtype t)
         word (static-word nm)
         init (if (seq (regions v))
-               (binding [*f* (atom {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{} :folds (fold-heads v)})
+               (binding [*f* (atom {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{} :folds (fold-heads v) :sname nm})
                          *uses* (function-uses v)
                          *cons* (consumers v)
                          *prod* (producers v)

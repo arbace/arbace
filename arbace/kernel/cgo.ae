@@ -39,6 +39,7 @@
   (:require [arbace.kernel :as k]
             [arbace.string :as str]
             [arbace.kernel.cstruct :as cs]
+            [arbace.kernel.cgo.refs :as refs]
             [arbace.repr.c.host :as host]
             [arbace.c.build :as build]
             [arbace.c.check :as chk]
@@ -83,9 +84,19 @@
 ;; jump passes; cgo-nested-out.c), const-effect (an effect beside a constant lost; cgo-effects.c), exit-label (a goto out to the first label), exit-mark (the stack pointer not put back;
 ;; cgo-nested-out.c), vla-value, var-elem (cgo-frame-room.c), var-offset, var-copy, vla-align (an over-aligned VLA's
 ;; address not rounded; cgo-var-struct.c), and cx-real, cx-annex,
-;; cx-scale, cx-fold, cx-late in C's own fixtures of its complex arithmetic (test/c/judge/complex-*-run.c).
+;; cx-scale, cx-fold, cx-late in C's own fixtures of its complex arithmetic (test/c/judge/complex-*-run.c); §15.7.3's ref-null (a null
+;; given to a printed parameter made a zero object's address; cgo-refs-struct.c), ref-cfacts-throw (cfacts failing,
+;; arbace.kernel.cgo.refs/answer), ref-refs-throw (refs/crt-declines failing), ref-slice-offset and ref-slice-long (ref-subslice;
+;; cgo-refs-slice.c), and ref-on, which plants nothing: each turns *refs* on (cgo-controls' refs-on).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
+
+;; The reference rungs (doc/core/SPEC.md §15.7.1, refs-go-1222; arbace.kernel.cgo.refs): CGO_REFS=1 prints the pointer parameters
+;; cfacts gives a shape the printer takes as Go's own pointers. Off by default; off, no form changes.
+;; A fault of theirs (CGO_FAULT=ref-...) turns them on.
+(def ^:dynamic *refs* (or (= "1" (System/getenv "CGO_REFS")) (boolean (some-> fault (str/starts-with? "ref-")))))
+(defn- gptr? "Whether value v is a Go pointer or slice (a printed parameter's, an object's address given to one)." [v] (boolean (:gptr v)))
+(defn- gslice? "Whether value v is a Go slice (a printed :slice parameter's, :gptr's :slice)." [v] (boolean (:slice (:gptr v))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit's operations
@@ -277,6 +288,7 @@
   (let [from (:g v)]
     (cond
       (= from g) v
+      (gptr? v) (machine! "a Go pointer converted to " g)
       (or (cx-of g) (cx-of from)) (cx-conv v g)
       (and (or (wide-g? g) (wide-g? from)) (not= from :bool)) (conv-wide v g)
       (= from :bool) (conv {:e (list 'b2i (:e v)) :g 'int32 :s (:s v) :reads (:reads v) :call? (:call? v) :mem? (:mem? v) :writes (:writes v) :memw? (:memw? v) :b2i true} g)
@@ -300,6 +312,7 @@
 (declare cx-true)
 (defn- cnd "v as a Go condition." [v]
   (cond (vec-of v) (machine! "a GNU vector as a condition") (= :bool (:g v)) (:e v)
+        (gptr? v) (list '!= (:e v) nil)
         (cx-of (:g v)) (cx-true v)
         (wide-g? (:g v)) (list 'not (list '.IsZero (wt-of (:g v)) (:e v)))
         :else (list '!= (:e v) (if (float-g? (:g v)) 0.0 0))))
@@ -633,7 +646,10 @@
   (case (:place p)
     :local (:name p)
     :gelem (reduce (fn [b i] (list 'aget b (:e i))) (:arr p) (:idxs p))
-    :gv (reduce (fn [b [k x]] (if (= k :i) (list 'aget b (:e x)) (list (symbol (str ".-" x)) b))) (:root p) (:path p))
+    :gv (reduce (fn [b [k x]] (if (= k :i) (list 'aget b (:e x)) (list (symbol (str ".-" x)) b)))
+                ;; a Go pointer's target (the reference rungs): (*p).f is p.f
+                (let [r (:root p)] (if (and (seq? r) (= 'deref (first r)) (= :f (ffirst (:path p)))) (second r) r))
+                (:path p))
     :cpart (list (:part p) (place-expr (:base p)))
     nil))
 
@@ -651,13 +667,13 @@
     :mem (let [a (:addr p)]
            (merge (merge-flags [a]) {:e (mem-read (:g p) (:bits p) (:e a)) :g (:g p) :s (vec (:s a)) :mem? true}))
     :local (do (swap! *f* update :read conj (:pv p))
-               {:e (:name p) :g (:g p) :s [] :reads #{(:name p)} :gread? (shared? p)})
+               (cond-> {:e (:name p) :g (:g p) :s [] :reads #{(:name p)} :gread? (shared? p)} (:gptr p) (assoc :gptr (:gptr p)) (:refw p) (assoc :mem? true)))
     :gelem (let [[s es] (seqv (:idxs p))]
              (merge (merge-flags (:idxs p)) {:e (place-expr (place-with p es)) :g (:g p) :s s :reads (into #{(:arr p)} (mapcat :reads (:idxs p)))}
-                    (when (shared? p) {:gread? true})))
+                    (when (shared? p) {:gread? true}) (when (:refw p) {:mem? true})))
     :gv (let [ivs (gv-vals p) [s es] (seqv ivs)]
           (merge (merge-flags ivs) {:e (place-expr (place-with p es)) :g (:g p) :s s :reads (into #{(:root p)} (mapcat :reads ivs))
-                                    :gread? (shared? p)}))
+                                    :gread? (shared? p)} (when (:refw p) {:mem? true})))
     :cpart (let [z (place-read (:base p))] (assoc z :e (list (:part p) (:e z)) :g (:g p)))
     :uword (let [w (place-read (:base p))] (assoc w :e (uword-member (:e w) (:g p)) :g (:g p)))))
 
@@ -677,12 +693,14 @@
 (defn- place-name [p] (case (:place p) :local (:name p) :gelem (:arr p) :gv (:root p) (:uword :cpart) (place-name (:base p)) nil))
 
 (defn- gv-of "A Go value's place as a path from its variable." [p]
-  (case (:place p)
+  (cond-> (case (:place p)
     :gv p
     :local {:place :gv :root (:name p) :path [] :gvar (:gvar p) :shared (:shared p) :ct (:ct p)}
     :garr {:place :gv :root (:name p) :path [] :shared (shared? p) :ct (:ct p)}
     :gelem {:place :gv :root (:arr p) :path (mapv (fn [i] [:i i]) (:idxs p)) :shared (shared? p) :ct (:ct p)}
-    (machine! "a member of no place")))
+    (machine! "a member of no place"))
+    ;; a Go value a printed parameter may write (the reference rungs)
+    (:refw p) (assoc :refw true)))
 
 (declare dyn-offset addr+)
 (defn- member-place
@@ -2054,6 +2072,97 @@
         (zero? (long off)) v
         :else (binary '+ v (lit-val off 'int64) 'int64)))
 
+;; The reference rungs' values (doc/core/SPEC.md §15.7.1, refs-go-1222; *refs*, arbace.kernel.cgo.refs): a printed parameter is
+;; Go's *T, its value a Go pointer (:gptr {:to TARGET}); the object a call gives one is a Go variable, its address Go's &x; what
+;; the raising finds it cannot print declines the parameter (refs' :declined), and cgo asks cfacts again without it.
+
+(defn- ref-decline! [k why]
+  (swap! (:declined (:refs *ctx*)) conj k)
+  (some-> (:why (:refs *ctx*)) (swap! #(if (contains? % k) % (assoc % k why))))
+  (machine! why))
+
+(defn- ref-g "A printed parameter's Go type: a pointer to its target's Go struct or Go scalar, or a slice of them." [to slice?]
+  (list (if slice? 'slice '*) (or (agg-g to) (place-g to) (machine! "a Go pointer to a target of no Go value"))))
+
+(defn- ref-slice? "Whether printed parameter k is a slice." [k] (boolean (#{:slice :slice-mut} (:shape (get-in (:refs *ctx*) [:params (first k) (second k)])))))
+
+(defn- ref-subslice
+  "The Go slice of the elements from place p on (an element of a Go array or slice, or a Go array whole when whole?) for printed
+  slice parameter k. Faults (cgo-refs-slice.c): ref-slice-offset, the element's index dropped (the slice from the array's start);
+  ref-slice-long, a slice one element longer than the array (a panic where it is made)."
+  [k p whole?]
+  (let [vals (place-vals p) [s es] (seqv vals) q (place-with p es)
+        [base i] (cond
+                   whole? [(if (= :garr (:place q)) (:name q) (place-expr q)) nil]
+                   (= :gelem (:place q)) [(place-expr (update q :idxs pop)) (:e (peek (:idxs q)))]
+                   (and (= :gv (:place q)) (= :i (first (peek (:path q))))) [(place-expr (update q :path pop)) (:e (second (peek (:path q))))]
+                   :else (ref-decline! k "an object of one given to a Go slice"))
+        i (if (fault? "ref-slice-offset") nil i)
+        ;; (of the slice of the array: a bound past an array's constant length is the compiler's to refuse, a slice's the run's)
+        e (cond (fault? "ref-slice-long") (list 'subslice (list 'subslice base) (or i 0) (list '+ (list 'len base) 1))
+                i (list 'subslice base i)
+                :else (list 'subslice base))
+        el (if whole? (:of (chk/unq (:ct p))) (:ct p))]
+    (merge (merge-flags vals) {:e e :g (list 'slice (place-g el)) :s s :gptr {:to el :slice true}})))
+
+(defn- ref-element
+  "Element i (a value) of Go slice value v, of type ct: a place of a Go value any call may change."
+  [v i ct]
+  (when (seq (:s v)) (machine! "a Go slice of statements indexed"))
+  {:place :gelem :arr (:e v) :idxs [i] :ct ct :g (place-g ct) :shared true :refw true})
+
+(defn- ref-address
+  "The Go pointer to the object at place p given to printed parameter k: &x of a Go variable, its element or member; an object in
+  crt's memory declines k. A slice parameter's: the slice from that element (ref-subslice)."
+  [k p]
+  (if (and (#{:local :gelem :gv} (:place p)) (:g p) (not (:bits p)))
+   (if (ref-slice? k) (ref-subslice k p false)
+    (let [vals (place-vals p) [s es] (seqv vals)]
+      (merge (merge-flags vals) {:e (list 'addr (place-expr (place-with p es))) :g (list '* (:g p)) :s s :gptr {:to (:ct p) :k k}})))
+    (ref-decline! k "an object given to a Go pointer, in crt's memory")))
+
+(defn- ref-element0
+  "An array's place p decayed for printed parameter k: its first element's place."
+  [k p]
+  (let [el (:of (chk/unq (:ct p))) z (lit-val 0 'int64) g (when el (place-g el))]
+    (case (:place p)
+      :garr {:place :gelem :arr (:name p) :idxs [z] :ct el :g g :shared (shared? p) :refw (:refw p)}
+      :gelem (assoc p :idxs (conj (:idxs p) z) :ct el :g g)
+      :gv (assoc p :path (conj (:path p) [:i z]) :ct el :g g :bits nil)
+      (ref-decline! k "an array given to a Go pointer, in crt's memory"))))
+
+(defn- ref-target
+  "*p of Go pointer value v: its target's place, a part of a Go value any call may change; of a Go slice, its element 0."
+  [v ct]
+  (when (seq (:s v)) (machine! "a Go pointer of statements dereferenced"))
+  (if (gslice? v)
+    (ref-element v (lit-val 0 'int64) ct)
+    {:place :gv :root (list 'deref (:e v)) :path [] :ct ct :g (place-g ct) :shared true :refw true}))
+
+(defn- ref-compare "h (== or !=) of a Go pointer and null." [h [x y]]
+  (let [[p n] (if (gptr? x) [x y] [y x])]
+    (when-not (and ('#{== !=} h) (not (gptr? n)) (go-const? n) (zero? (long (:c n)))) (machine! "a Go pointer compared"))
+    (merge (merge-flags [p]) {:e (list (cmp-sym h) (:e p) nil) :g :bool :s (vec (:s p))})))
+
+(defn- ref-args
+  "The arguments vs of a call of nm, each printed parameter's a Go pointer: one already, or null ((*T)(nil)). Another declines
+  the parameter; a callee left machine leaves the caller machine (cgo asks again)."
+  [nm vs]
+  (if-let [ips (get-in (:refs *ctx*) [:params nm])]
+    (do (when-not (contains? (:plain *ctx*) nm) (machine! "a call of " nm ", whose Go pointers' function is machine"))
+        (vec (map-indexed (fn [i v]
+                            (if-let [p (get ips i)]
+                              (cond (gptr? v) (if (= (gslice? v) (boolean (#{:slice :slice-mut} (:shape p)))) v
+                                                  (ref-decline! [nm i] (str "an argument of " nm " a Go pointer where a slice is (or the other way)")))
+                                    (and (go-const? v) (zero? (long (:c v))))
+                                    (let [to (:to (ctype (:t p))) sl (#{:slice :slice-mut} (:shape p)) g (ref-g to sl)]
+                                      ;; Fault (test/core/kernel/cgo-refs-struct.c): ref-null, a null taken for a reference (a zero object's)
+                                      {:e (if (and (not sl) (fault? "ref-null")) (list 'addr (list 'lit (second g))) (list 'conv g nil)) :g g :s [] :gptr {:to to :slice (boolean sl)}})
+                                    :else (ref-decline! [nm i] (str "an argument of " nm " no Go pointer")))
+                              (if (gptr? v) (machine! "a Go pointer given to a parameter of " nm " cgo does not print") v)))
+                          vs)))
+    (if (some gptr? vs) (machine! "a Go pointer given to " nm ", whose parameters cgo does not print") vs)))
+
 (defn- op-value*
   [op vs]
   (let [nm (op-nm op) a (attrs op) ct (:c.type a)
@@ -2070,6 +2179,8 @@
                    {:e nil :g nil :void true :s (vec (mapcat effect-region rs)) :mem? true :memw? true :call? false}
                    (assoc (first vs) :void true))
                  (= :bool (:k (chk/unq ct))) (let [x (first vs)] (conv (assoc x :e (cnd x) :g :bool) 'uint8))
+                 ;; a Go pointer to the same target, another qualifier (the reference rungs)
+                 (gptr? (first vs)) (if (= :ptr (:k (ctype ct))) (assoc (first vs) :ct ct) (machine! "a Go pointer converted"))
                  ;; the value's C type its own (an operand's kept would name the pointee of a cast pointer wrongly)
                  (and (fault? "conv-narrow") (int-g? (:g (first vs))) (int-g? (gtype ct)) (not (go-const? (first vs)))
                       (< (long (widths (gtype ct))) (long (widths (:g (first vs)))))) (first vs)
@@ -2096,19 +2207,29 @@
                      (conv (assoc (if (integer? (:size d)) (lit-val (:size d) 'int64) (var-val (:size d))) :s s) (gtype ct)))
                    :else (machine! "a query of no constant"))
       flat.offset (let [[x y] vs
-                        [pv iv h] (if (= :ptr (:k (ctype (:ct x)))) [x y (:c.head a)] [y x '+])
-                        sc (dsize (:to (ctype ct)) (:vd pv))]
-                    (cond-> (binary h pv (scaled iv sc) 'int64) (:vd pv) (assoc :vd (:vd pv))))
+                        [pv iv h] (if (= :ptr (:k (ctype (:ct x)))) [x y (:c.head a)] [y x '+])]
+                    (cond
+                      ;; a Go slice stepped by k (the reference rungs: passed on): the slice from k
+                      (gslice? pv) (let [iv (conv iv (if (int-g? (:g iv)) (:g iv) 'int64))]
+                                     (when-not (and (= '+ h) (not (gptr? iv))) (machine! "a Go slice stepped back"))
+                                     (let [[s [ex ey]] (seqv [pv iv])
+                                           e (if (and (seq? ex) (= 'subslice (first ex)) (= 2 (count ex))) (list 'subslice (second ex) ey) (list 'subslice ex ey))]
+                                       (merge (merge-flags [pv iv]) {:e e :g (:g pv) :s s :gptr (:gptr pv)})))
+                      (gptr? pv) (if-let [k (:k (:gptr pv))] (ref-decline! k "an object's address stepped for a Go pointer") (machine! "a Go pointer stepped"))
+                      :else (let [sc (dsize (:to (ctype ct)) (:vd pv))]
+                              (cond-> (binary h pv (scaled iv sc) 'int64) (:vd pv) (assoc :vd (:vd pv))))))
       flat.ptr-diff (let [[x y] vs sc (elem-size x)
                           d (binary '- x y 'int64)]
                       (conv (if (= 1 sc) d (binary '/ d (if (integer? sc) (lit-val sc 'int64) (var-val sc)) 'int64)) (gtype ct)))
       flat.addr (let [p (first vs)]
+                  (if-let [k (get (:args (:refs *ctx*)) (first (results op)))] (ref-address k p)
                   (case (:place p)
                     :mem (:addr p)
                     ;; a function's address: its code's, as a function decayed (&f)
                     nil (if (:fn p) (fn-addr p) (machine! "an address-taken local"))
-                    (machine! "an address-taken local")))
-      flat.deref (cond-> {:place :mem :addr (first vs) :ct ct :g (place-g ct)} (:vd (first vs)) (assoc :vd (:vd (first vs))))
+                    (machine! "an address-taken local"))))
+      flat.deref (if (gptr? (first vs)) (ref-target (first vs) ct)
+                   (cond-> {:place :mem :addr (first vs) :ct ct :g (place-g ct)} (:vd (first vs)) (assoc :vd (:vd (first vs)))))
       ;; va_arg (queue 803): the builder's vaarg, the va_list's pointer read and advanced once (ci.VaArgAt's, or a Go
       ;; local's), the place of ct at the slot it held; an aggregate's slot its size, a scalar's at least 8 bytes, rounded to 8
       core.va-arg (let [u (chk/unq ct)]
@@ -2122,8 +2243,14 @@
                          :s (into ps (case (:place p)
                               :mem (let [a (:addr p)] (conj (vec (:s a)) (list 'ci/VaArgAt 'M (:e a) size)))
                               [(place-write p (list '+ (:e (place-read p)) (bit-and-not (+ (long size) 7) 7)))]))})))
-      place.arrow (let [v (arrow-steps a (first vs)) t (:to (ctype (or (:ct v) {:k :void})))]
-                    (member-place (cond-> {:place :mem :addr v} t (assoc :ct t)) (:c.res a) ct))
+      place.arrow (if (gptr? (first vs))
+                    (let [v (first vs)]
+                      ;; p->a->b is one operation of two steps (arrow-steps), the second through a pointer loaded from *p: crt's
+                      ;; (cgo-refs-list.c's getnv, n->next->v: taking the last member of *p printed n.v)
+                      (when (< 1 (count (filter #(<= 2 (long %)) (keys (:c.data a))))) (machine! "an arrow of steps through a Go pointer"))
+                      (member-place (ref-target v (:to (:gptr v))) (:c.res a) ct))
+                    (let [v (arrow-steps a (first vs)) t (:to (ctype (or (:ct v) {:k :void})))]
+                      (member-place (cond-> {:place :mem :addr v} t (assoc :ct t)) (:c.res a) ct)))
       place.member (if (and (nil? (:place (first vs))) (agg-named (:g (first vs))))
                      (member-of-value (first vs) (:c.res a) ct)
                      (member-place (first vs) (:c.res a) ct))
@@ -2135,32 +2262,40 @@
                         x (if (and (= :mem (:place x)) (= :array (:k (chk/unq (:ct x))))) (assoc (:addr x) :g 'int64 :vd (:el (:vd x))) x)
                         ct (or ct (when (vec-of x) :lane) (when-let [p (:arrplace x)] (:of (chk/unq (:ct p)))) (:to (ctype (:ct x))) (machine! "an element of no type"))]
                     (if (vec-of x) (vec-lane-place x i)
+                    ;; a Go slice indexed (the reference rungs); a Go pointer: p[0] is *p, cfacts' :ref allowing no other index
+                    (if (gslice? x) (if (and (go-const? i) (not (and (integer? (:c i)) (<= 0 (:c i) Long/MAX_VALUE))))
+                                      ;; a constant no Go index is (C's p[(size_t)-1], an address before the slice): left machine
+                                      (machine! "a Go slice indexed by a constant out of an int's range")
+                                      (ref-element x (conv i (if (int-g? (:g i)) (:g i) 'int64)) ct))
+                    (if (gptr? x) (if (and (go-const? i) (zero? (long (:c i)))) (ref-target x ct)
+                                      (if-let [k (:k (:gptr x))] (ref-decline! k "a Go pointer indexed") (machine! "a Go pointer indexed")))
                     (if-let [p (:arrplace x)]
                       (let [iv (conv i (if (int-g? (:g i)) (:g i) 'int64))
                             g (place-g ct) n (:n (chk/unq (:ct p)))]
                         ;; a constant past the end (pr86990's a[7] of 7, never reached): Go refuses it, ci reads the bytes there
                         (when (and (go-const? iv) (integer? n) (not (<= 0 (long (:c iv)) (dec (long n))))) (machine! "a constant index past its array's end"))
                         (case (:place p)
-                          :garr {:place :gelem :arr (:name p) :idxs [iv] :ct ct :g g :shared (and (shared? p) (not (fault? "array-read")))}
+                          :garr (cond-> {:place :gelem :arr (:name p) :idxs [iv] :ct ct :g g :shared (and (shared? p) (not (fault? "array-read")))} (:refw p) (assoc :refw true))
                           :gelem (assoc p :idxs (conj (:idxs p) iv) :ct ct :g g)
                           :gv (assoc p :path (conj (:path p) [:i iv]) :ct ct :g g :bits nil)))
                       (let [sc (dsize ct (:vd x))]
                         (cond-> {:place :mem :addr (if first-i (binary '+ (scaled first-i sc) x 'int64) (binary '+ x (scaled i sc) 'int64))
                                  :ct ct :g (place-g ct)}
-                          (:vd x) (assoc :vd (:vd x)))))))
+                          (:vd x) (assoc :vd (:vd x)))))))))
       core.init-list {:init-list (vec vs) :els (init-els a vs 1) :ct ct}
       place.compound-lit {:place :clit :meta (cs/undatum (:c.meta a)) :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)}
       core.builtin (builtin-value a ct vs)
       core.label-addr (let [c (or (get (:lcodes @*f*) (label-of op)) (machine! "the address of a label of no code"))]
                         (lit-val (+ label-base (long c) (if (fault? "label-code") 1 0)) (if ct (value-g ct) 'int64)))
-      num.arith (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [g (gtype ct) h (:c.head a)
+      num.arith (if (some gptr? vs) (machine! "a Go pointer in arithmetic")
+                (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [g (gtype ct) h (:c.head a)
                       h (if (= 'core.form h) h h)]
                   (when-not (and (symbol? h) ('#{+ - * / % << >> bit-and bit-or bit-xor} h)) (machine! "an operator " (pr-str h)))
                   (let [[x y] vs]
                     (if ('#{<< >>} h)
                       ;; a wide count read as its low 64 bits (the builder's conv to long)
                       (binary h (conv x g) (if (and (wide-g? (:g y)) (not (wide-g? g))) (conv y 'int64) y) g)
-                      (binary h (cx-operand x g) (cx-operand y g) g)))))
+                      (binary h (cx-operand x g) (cx-operand y g) g))))))
       num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (let [g (gtype ct) x (dissoc (conv (first vs) g) ::place) h (:c.head a)] ; -D is no place's value (read-place)
                   (cond
                     (= h '+) x
@@ -2174,7 +2309,7 @@
                     (= h 'bit-not) (assoc x :e (list 'bit-not (:e x)))
                     :else (machine! "a unary " h))))
       num.not (let [x (first vs)] (merge (dissoc x :cc) {:e (list 'not (cnd x)) :g :bool}))
-      num.cmp (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [h (:c.head a)
+      num.cmp (if (some gptr? vs) (ref-compare (:c.head a) vs) (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [h (:c.head a)
                     ot (if (:c.op-type a) (gtype (:c.op-type a)) (if ('#{== !=} h) 'int64 'uint64))
                     [x y] (map #(cond-> (conv % ot) (and (cx-of ot) (not= ot (:g %))) (dissoc ::place)) vs)]
                 (if (cx-of ot) (cx-compare h x y)
@@ -2190,7 +2325,7 @@
                     (merge (merge-flags [x y]) {:e (cond (wint-g? ot) (list (cmp-sym h) (list '.Cmp (wt-of ot) ex ey) 0)
                                                           (wide-g? ot) (list '.CmpOp (wt-of ot) (wide-cmp h) ex ey)
                                                           :else (list (cmp-sym h) ex ey))
-                                                :g :bool :s s})))))))
+                                                :g :bool :s s}))))))))
       num.part (cx-part (:c.head a) (first vs) ct)
       place.ref (let [p (first (operands op))]
                   (if p
@@ -2219,8 +2354,9 @@
                     ;; the place kept beside the value: va_start and va_arg write the va_list the unit gives them loaded
                     (assoc (place-read p) ::place p))))))
       flat.string (assoc (if-let [i (string-static a)] {:string i} {:no-static true}) :str (build/string-units (cs/undatum (:c.form a))))
-      flat.decay (let [p (first vs)]
+      flat.decay (let [p (first vs) k (get (:args (:refs *ctx*)) (first (results op)))]
                    (cond
+                     k (if (and (ref-slice? k) (#{:garr :gelem :gv} (:place p))) (ref-subslice k p true) (ref-address k (ref-element0 k p)))
                      (:string p) {:e (list 'aget 'G (:string p)) :g 'int64 :s [] :str (:str p)}
                      (:fn p) (fn-addr p)
                      ;; the pointer's type its own: the address's is the enclosing object's (p->carr[0] with no type in the unit)
@@ -2267,7 +2403,8 @@
                     (do
                   (when (and (contains? (:plain *ctx*) nm) (not (:variadic ft)) (not= (count vs) (count (:params ft))))
                     (machine! "a call of " nm " with another number of arguments"))
-                  (call-value nm (let [vs (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs)]
+                  (call-value nm (let [vs (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs)
+                                       vs (if (:refs *ctx*) (ref-args nm vs) vs)]
                                    (if (contains? (:plain *ctx*) nm) (as-params nm ft vs) vs)) rg))))
       flat.store (let [[p v] vs]
                    (if (and (= :local (:place p)) (not *used*) (= (:name p) (:e v)) (empty? (:s v)))
@@ -2597,9 +2734,11 @@
   function's frame that no object of it holds (scratch!, kept while the function runs), initialized where it is evaluated.
   One of static or thread storage (C23's `(static T){..}`) is one object of the program's, no frame's: machine, by name, cf2g's
   function reading ci's static. Fault (test/core/kernel/cgo-inits.c): literal-room, its room freed at its statement's end, the next
-  literal's then; (c-static-literal.c) static-literal-auto, a new object at each evaluation."
+  literal's then; (c-static-literal.c) static-literal-auto, a new object at each evaluation; (c-static-literal-thread.c)
+  thread-literal-auto, one of thread storage alone so (SPEC §15.26)."
   [p]
-  (when (and (= :clit (:place p)) (or (:static (:meta p)) (:thread_local (:meta p))) (not (fault? "static-literal-auto")))
+  (when (and (= :clit (:place p)) (if (:thread_local (:meta p)) (not (fault? "thread-literal-auto")) (:static (:meta p)))
+             (not (fault? "static-literal-auto")))
     (machine! "a compound literal of static storage"))
   (if-not (= :clit (:place p))
     p
@@ -2757,12 +2896,14 @@
 
 (defn- declare-local
   "A place.local's declaration: (::decl ...) statements; the variable registered. A block-scope static is a package variable;
-  an object in the C frame (P1) a place at its offset."
+  an object in the C frame (P1) a place at its offset. One of thread storage (`static thread_local`) machine, by name, as a
+  file-scope one is: a package variable is one for every thread (SPEC §15.27; c-tls-block.c, fault tls-block)."
   [op init]
   (let [a (attrs op) pv (first (results op))
         ct (:c.type a)
         static? (:static (:m (:c.res a))) extern? (:extern (:m (:c.res a)))
         off (when-not (or static? extern?) (get (:frame @*f*) pv))
+        _ (when (and static? (:thread_local (:m (:c.res a))) (not (fault? "tls-block"))) (machine! "a thread-local object"))
         why (when static?
               (cond (not= :ok (get (:fates @*f*) pv)) "an address-taken local"
                     (frame-only? ct) "a block-scope static of no Go value"
@@ -2892,7 +3033,10 @@
             (swap! *f* assoc-in [:cenv nm] p)
             []))
       (let [sym (fresh-name (go-name (str nm)))
-            p (assoc (if arr? {:place :garr :name sym :ct ct} {:place :local :name sym :g g :pv pv :ct ct}) :shared (contains? (:captured @*f*) pv))
+            p (cond-> (assoc (if arr? {:place :garr :name sym :ct ct} {:place :local :name sym :g g :pv pv :ct ct})
+                            ;; captured by a nested function, or its address given to a printed parameter: a call may change it
+                            :shared (or (contains? (:captured @*f*) pv) (contains? (:ref-addressed @*f*) pv)))
+                (contains? (:ref-addressed @*f*) pv) (assoc :refw true))
             [vs ve vn] (when vla? (vla-size (:c.res a)))
             _ (swap! *f* update :vars assoc pv p)
             _ (swap! *f* assoc-in [:cenv nm] p)
@@ -3783,6 +3927,18 @@
                              :when (not (and (= 'flat.load (op-nm o)) (or (va-set (first (results o))) (unread (first (results o))))))
                              :let [p (get refs (first (operands o)))] :when p] p))
         will-read (into will-read parted)
+        ;; the objects whose address goes to a printed parameter (the reference rungs): read by the callee, written by it too
+        ref-addressed (when (:refs *ctx*)
+                        (let [args (:args (:refs *ctx*))]
+                          (set (for [o all :when (and (#{'flat.addr 'flat.decay} (op-nm o)) (contains? args (first (results o))))
+                                     :let [pv (loop [v (first (operands o)) n 0]
+                                                (let [x (get made v)]
+                                                  (cond (nil? x) nil
+                                                        (= 'place.ref (op-nm x)) (first (operands x))
+                                                        (and (#{'place.member 'place.index 'flat.decay} (op-nm x)) (< n 16)) (recur (first (operands x)) (inc n))
+                                                        :else nil)))]
+                                     :when pv] pv))))
+        will-read (into will-read ref-addressed)
         ;; an aggregate's parts reached (an array decayed, a member): it is used; one only declared is not (Go refuses it)
         touched (set (for [o evald :when (#{'flat.decay 'place.member 'place.index} (op-nm o))
                            :let [p (get refs (first (operands o)))] :when p] p))]
@@ -3806,7 +3962,7 @@
                          :outs (apply dissoc (:outs outer {}) labels) :closure-vars []
                          :top (:top nf) :base (:base nf) :cname cname :sbase (:sbase nf)
                          :variadic (boolean (:variadic t))
-                         :will-read will-read :touched touched :pending-decl {} :prologue [] :last-vals (HashMap.) :fname name :globals [] :statics #{}
+                         :will-read will-read :touched touched :ref-addressed ref-addressed :pending-decl {} :prologue [] :last-vals (HashMap.) :fname name :globals [] :statics #{}
                          :cenv (:cenv outer {})
                          :fold-heads (let [ws (facts/walk op)
                                            prod (into {} (for [[o] ws r (results o)] [r o]))]
@@ -3818,7 +3974,9 @@
                                                                 (take-while #(and % (or (:c.fold (attrs %)) (= 'num.conv (op-nm %))))
                                                                             (iterate #(get prod (first (operands %))) (get prod (first (operands o))))))]
                                                   [(first (results x)) h])))
-                         :fates (let [ws (evaluated-walk op) us (facts/uses ws)]
+                         :fates (let [ws (evaluated-walk op) us (facts/uses ws)
+                                      ;; an address given only to printed parameters lets nothing out (the reference rungs)
+                                      us (if (:refs *ctx*) (refs/filtered-uses us (:args (:refs *ctx*))) us)]
                                   (into {} (for [[o] ws :when (#{'place.local 'place.param} (op-nm o))
                                                  :let [r (first (results o))]]
                                              [r (facts/place-fate us r)])))})]
@@ -3835,11 +3993,15 @@
                    (let [x (fresh-name (if nf (str "exit" (:depth @*f*)) "exit"))]
                      (swap! *f* #(-> % (update :outs into (map-indexed (fn [i l] [l [x (inc (long i))]]) left)) (assoc :uses-t true)))
                      x))
-            ;; one with no name is `_` (test/core/kernel/c-unnamed-params.c)
-            params (vec (for [[o pt] (facts/param-slots op)]
+            ;; one with no name is `_` (test/core/kernel/c-unnamed-params.c); i the parameter's place, as cfacts' :i counts it
+            params (vec (for [[i [o pt]] (map-indexed vector (facts/param-slots op))]
                          (if (nil? o)
                           (with-meta '_ {:tag (value-g pt)})
-                          (let [a (attrs o) ct (:c.type a) g (value-g ct) pv (first (results o))
+                          (let [a (attrs o) ct (:c.type a) pv (first (results o))
+                                ;; a printed parameter (the reference rungs): Go's pointer to its target's Go struct, or a slice
+                                rp (when-not nf (get-in (:refs *ctx*) [:params cname i]))
+                                rsl (boolean (#{:slice :slice-mut} (:shape rp)))
+                                g (if rp (ref-g (:to (ctype ct)) rsl) (value-g ct))
                                 sym (fresh-name (go-name (str (:c.name a))))]
                             (if-let [off (get (:frame @*f*) pv)]
                               (let [p (frame-place off ct)]
@@ -3847,7 +4009,8 @@
                                 (swap! *f* assoc-in [:cenv (:c.name a)] p)
                                 (swap! *f* update :prologue conj (place-write p sym)))
                               (do (when (not= :ok (get (:fates @*f*) pv)) (machine! "an address-taken parameter"))
-                                  (let [p {:place :local :name sym :g g :pv pv :ct ct :param true :shared (contains? (:captured @*f*) pv)}]
+                                  (let [p (cond-> {:place :local :name sym :g g :pv pv :ct ct :param true :shared (contains? (:captured @*f*) pv)}
+                                            rp (assoc :gptr {:to (:to (ctype ct)) :slice rsl}))]
                                     (swap! *f* update :vars assoc pv p)
                                     (swap! *f* assoc-in [:cenv (:c.name a)] p))))
                             (with-meta sym {:tag g})))))
@@ -4205,35 +4368,99 @@
              :label-codes (into {} (for [c cmds :when (and (= 'code (first c)) (number? (second c)) (> (count c) 8))]
                                      [(long (second c)) (lab-codes (nth c 8))]))
              :snames (agg-names recs (concat (vals gname) (map go-name own))) :wide (atom {:consts {}})}
-        cands (binding [*ctx* ctx] (gvar-candidates unit own))
         refs (into {} (for [d defns] [(:name d) (static-refs (:op d))]))
-        run (fn [gvars]
-              (let [ctx (assoc ctx :gvars gvars :gvar-names (set (map (comp str :sym) (vals gvars))))
-                    try-all (fn [plain needs-t]
-                              (binding [*ctx* (assoc ctx :plain plain :needs-t needs-t)]
-                                (into {} (for [d defns] [(:name d) (let [nt (contains? needs-t (:name d))] (if *through* (*through* raise-fn d nt) (raise-fn d nt)))]))))
-                    ;; a varargs definition is plain since queue 803, called through ci by every caller (call-value)
-                    ;; each turn but the last takes a function away, so as many turns as functions, and one, settle it
-                    [plain turns] (facts/settle "the plain functions" (inc (count names))
-                                                (fn [plain] (let [r (try-all plain plain)]
-                                                              (set (for [[n x] r :when (not (:machine x)) :when (contains? plain n)] n))))
-                                                (set names))]
-                [ctx try-all plain turns]))
-        ;; a static a machine function names stays in crt (cf2g's function reads it there)
-        ran (atom [])
-        _ (facts/settle "the statics that are Go variables" (inc (count cands))
-                        (fn [gvars]
-                          (let [[_ _ pl :as x] (run gvars)]
-                            (swap! ran conj x)
-                            (apply dissoc gvars (for [n names :when (not (pl n)) x (refs n) :when (contains? gvars x)] x))))
-                        cands)
-        [ctx try-all plain] (peek @ran)
-        r0 (try-all plain plain)
-        needs-t (loop [nt (set (for [n plain :when (:uses-t (r0 n))] n))]
-                  (let [nt2 (into nt (for [n plain :when (some nt (:calls (r0 n)))] n))]
-                    (if (= nt2 nt) nt (recur nt2))))
-        r (try-all plain needs-t)
-        plain (set (filter #(and (contains? plain %) (not (:machine (r %)))) names))
+        raise-with
+        (fn [ctx]
+          (let [cands (binding [*ctx* ctx] (gvar-candidates unit own))
+                run (fn [gvars]
+                      (let [ctx (assoc ctx :gvars gvars :gvar-names (set (map (comp str :sym) (vals gvars))))
+                            try-all (fn [plain needs-t]
+                                      (binding [*ctx* (assoc ctx :plain plain :needs-t needs-t)]
+                                        ;; through a store (§39.6) only with nothing printed: a printed parameter's round records what it declines
+                                        (into {} (for [d defns] [(:name d) (let [nt (contains? needs-t (:name d))]
+                                                                             (if (and *through* (not (:refs ctx))) (*through* raise-fn d nt) (raise-fn d nt)))]))))
+                            ;; a varargs definition is plain since queue 803, called through ci by every caller (call-value)
+                            ;; each turn but the last takes a function away, so as many turns as functions, and one, settle it
+                            [plain turns] (facts/settle "the plain functions" (inc (count names))
+                                                        (fn [plain] (let [r (try-all plain plain)]
+                                                                      (set (for [[n x] r :when (not (:machine x)) :when (contains? plain n)] n))))
+                                                        (set names))]
+                        [ctx try-all plain turns]))
+                ;; a static a machine function names stays in crt (cf2g's function reads it there)
+                ran (atom [])
+                _ (facts/settle "the statics that are Go variables" (inc (count cands))
+                                (fn [gvars]
+                                  (let [[_ _ pl :as x] (run gvars)]
+                                    (swap! ran conj x)
+                                    (apply dissoc gvars (for [n names :when (not (pl n)) x (refs n) :when (contains? gvars x)] x))))
+                                cands)
+                [ctx try-all plain] (peek @ran)
+                r0 (try-all plain plain)
+                needs-t (loop [nt (set (for [n plain :when (:uses-t (r0 n))] n))]
+                          (let [nt2 (into nt (for [n plain :when (some nt (:calls (r0 n)))] n))]
+                            (if (= nt2 nt) nt (recur nt2))))
+                r (try-all plain needs-t)
+                plain (set (filter #(and (contains? plain %) (not (:machine (r %)))) names))]
+            ;; the turns the plain functions took, one number a turn of the statics'
+            [ctx plain needs-t r (mapv peek @ran)]))
+        ;; the reference rungs (*refs*, arbace.kernel.cgo.refs): cfacts' shapes the printer takes, settled with cfacts; then the
+        ;; program raised, and asked again without what the raising could not print (a parameter whose function, or a caller of it,
+        ;; is left machine; an argument it cannot make a Go pointer), until nothing more is declined
+        ;; a structure of a Go struct (step 1), or an integer or floating scalar (step 2): Go's own value, a Go pointer to it
+        target-ok? (fn [t] (let [to (:to (ctype t)) u (when to (chk/unq to))]
+                             (boolean (and u (not (frame-only? to))
+                                           (case (:k u)
+                                             :struct (try (agg-g to) (catch arbace.lang.ExceptionInfo _ nil))
+                                             (:char :schar :uchar :short :ushort :int :uint :long :llong :ulong :ullong :float :double) true
+                                             false)))))
+        ;; the names something outside the unit calls all the same: musl's, which its own code calls by name (§15.7.1's Limits),
+        ;; and the builder's library names
+        reserved? (let [^java.util.HashMap bn (:by-name lib)] (fn [nm] (or (contains? build/builtin-aliases nm) (boolean (and bn (.containsKey bn nm))))))
+        ;; nothing printed (the switch off's raise), why said in the row: cfacts failing, or a cap reached
+        off (fn [why] (raise-with (assoc ctx :refs-off (str/replace (str why) #"[;\t\n\r]" ","))))
+        ;; why cgo declined each parameter it did, for the census ({[FUNCTION I] WHY})
+        why (atom {})
+        [ctx plain needs-t r turns] (if-not *refs*
+                                (raise-with ctx)
+                                (loop [declined #{} n 0]
+                                  (if (> n 16)
+                                    (off "16 rounds, a parameter still declined")
+                                    ;; cfacts' answer, the arguments and the objects in crt's memory: any failure prints nothing
+                                    (let [st (try (binding [*ctx* ctx]
+                                                    (if-let [[ps d] (refs/settle unit target-ok? declined reserved? why)]
+                                                      (let [pm (refs/printed ps) args (refs/arguments unit pm)]
+                                                        ;; every parameter given an object that stays in crt's memory, at once (a chain in one round)
+                                                        [ps d pm args (remove d (refs/crt-declines unit pm args))])
+                                                      :cap))
+                                                  (catch Exception e (str "cfacts failed: " (.getMessage e))))]
+                                      (cond
+                                        (string? st) (off st)
+                                        (= :cap st) (off "cfacts asked 32 times, a parameter still declined")
+                                        :else
+                                        (let [[ps d pm args cd] st]
+                                          (if (seq cd)
+                                            (do (swap! why #(merge (zipmap cd (repeat "an object in crt's memory")) %))
+                                                (recur (into d cd) (inc n)))
+                                            (let [rx {:params pm :args args :declined (atom #{}) :answer ps :why why}
+                                                  res (raise-with (assoc ctx :refs rx :refs-rounds (inc n)))
+                                                  [_ pl] res
+                                                  ;; what the raising declined first (a function it left machine for that alone is plain
+                                                  ;; again); then the parameters of a function left machine; only then those of one a machine
+                                                  ;; function calls (a caller left machine by a callee's alone is plain again: cgo-refs-list.c's getv)
+                                                  more (remove d @(:declined rx))
+                                                  more (if (seq more) more
+                                                           (let [cs (refs/callers pm)
+                                                                 bad (set (for [fnm (keys pm) :when (not (pl fnm))] fnm))
+                                                                 ;; of those left machine, the ones calling none of the others first: a caller may be machine
+                                                                 ;; by its call of one alone (the review rv-refs-go-2's L1, rv-order.c's f by g)
+                                                                 calls? (fn [f] (some (fn [[[g _] c]] (and (not= f g) (bad g) (contains? c f))) cs))
+                                                                 own-of (fn [fs] (remove d (for [[fnm ips] pm i (keys ips) :when (fs fnm)] [fnm i])))
+                                                                 own (let [o (own-of (set (remove calls? bad)))] (if (seq o) o (own-of bad)))
+                                                                 m (if (seq own) own
+                                                                       (remove d (for [[[fnm i] c] cs :when (some #(not (pl %)) c)] [fnm i])))]
+                                                             (swap! why #(merge (zipmap m (repeat (if (seq own) "its function left machine" "a caller left machine"))) %))
+                                                             m))]
+                                              (if (empty? more) res (recur (into d more) (inc n)))))))))))
         [forms _] (cf2g/translate cmds pkg path)
         ids (into {} (for [n plain] [(get fn-ids n) n]))
         ;; the nested functions of the plain ones (CR4b-Q32): no code of ci's calls one by its id
@@ -4260,7 +4487,10 @@
                                (and (seq? f) (= 'go/func (first f))
                                     (when-let [[_ d] (re-matches #"cf([0-9]+)" (name (second f)))] (contains? ids (Long/parseLong d))))
                                (let [id (Long/parseLong (subs (name (second f)) 2)) n (ids id) x (r n)]
-                                 [(adapter x id (contains? needs-t n) (gname n))
+                                 [(if (seq (get-in ctx [:refs :params n]))
+                                    ;; Go pointers in its signature: its Func is called by no code of ci's (refs: every call the unit's own)
+                                    (list 'go/func (second f) (with-meta [(with-meta '_ {:tag '(* ci/Thread)}) (with-meta '_ {:tag '(slice ci/Arg)})] {:tag 'ci/Arg}) (list 'panic "a function of Go pointers is called by its Go callers alone"))
+                                    (adapter x id (contains? needs-t n) (gname n)))
                                   (go-func x (contains? needs-t n) (gname n))])
                                :else [f]))
                            forms)))
@@ -4300,8 +4530,13 @@
      :own (vec (concat (for [n names] (str "cf" (get fn-ids n))) (for [n names :when (plain n)] (gname n))))
      :machine (into (sorted-map) (for [n names :when (not (plain n))] [n (:machine (r n))]))
      :folds (reduce + (for [n names :when (plain n)] (or (:folds (r n)) 0)))
+     :refs (cond (:refs ctx) (vec (for [[fnm ips] (sort-by key (:params (:refs ctx))) [i p] (sort-by key ips)] (str fnm "." (:name p))))
+                 (:refs-off ctx) :off)
+     :refs-why (:refs-off ctx) :refs-rounds (:refs-rounds ctx)
+     :refs-census (cond (:refs ctx) (refs/census (:answer (:refs ctx)) (:params (:refs ctx)) @why)
+                        (:refs-off ctx) [["-" (str "off " (:refs-off ctx))]])
      ;; the turns the plain functions took, one number a turn of the statics'
-     :turns (mapv peek @ran)
+     :turns turns
      :cmds cmds :text (:text lt)}))
 
 (defn plain-only
@@ -4363,6 +4598,8 @@
           us (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.cgostore/cgo-driver))) ; SPEC §39.6
           q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (map-indexed vector lines))
           res (java.util.concurrent.ConcurrentHashMap.)
+          ;; the reference rungs' census (*refs*): each program's pointer parameters and what became of them, OUT/refs.tsv
+          rcen (java.util.concurrent.ConcurrentHashMap.)
           workers (doall
                    (for [_ (range (Long/parseLong (or threads "1")))]
                      (future
@@ -4393,12 +4630,16 @@
                                                          (.mkdirs bd)
                                                          (spit (java.io.File. bd "prog.go")
                                                                (cf2g/go-text (first (cf2g/translate (:cmds r) "main" (str "arbace/progs/" n))))))
+                                                     _ (when (:refs-census r) (.put rcen i (vec (for [[pn o] (:refs-census r)] (str id "\t" pn "\t" o)))))
                                                      errs (when goi? (goi-check (:forms r) root))]
                                                  [(if (seq errs) "goi-error" "ok") (count (:plain r)) (:total r) (if goi? (count errs) "-")
                                                   (rung-str (:rungs r)) (rung-str (:census r))
                                                   (str "plain: " (str/join " " (:plain r)) "; machine: " (pr-str (:machine r))
                                                        (when (seq (:absent r)) (str "; not linked: " (count (:absent r))))
                                                        (when (pos? (long (:folds r))) (str "; constant ifs folded: " (:folds r)))
+                                                       (when (:refs r) (str "; Go pointers: " (cond (= :off (:refs r)) "off" (seq (:refs r)) (str/join " " (:refs r)) :else "none")
+                                                                            (when (:refs-rounds r) (str "; refs rounds: " (:refs-rounds r)))
+                                                                            (when (:refs-why r) (str "; refs off: " (:refs-why r)))))
                                                        (when (seq errs) (str "; goi: " (str/join " | " (take 3 errs)))))])))))
                                        (catch Throwable e
                                          (when (:arbace.kernel.store/wrong (ex-data e)) (throw e)) ; a store's check: the run stops
@@ -4409,6 +4650,8 @@
       (doseq [w workers] @w)
       (when us ((:report us)))
       (spit (str out "/cgo.tsv") (str (str/join "\n" (map #(.get res %) (range (count lines)))) "\n"))
+      (when-not (.isEmpty rcen)
+        (spit (str out "/refs.tsv") (str (str/join "\n" (mapcat #(.get rcen %) (filter #(.containsKey rcen %) (range (count lines))))) "\n")))
       (shutdown-agents)
       (System/exit 0))
     (do (println "cgo: sample ROOT OUT LIST THREADS") (System/exit 2))))
