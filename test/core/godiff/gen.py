@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Random Go programs of one right answer for the core's roads for Go (doc/core/SPEC.md, "Random Go programs over the roads").
 
-Usage: python3 -I gen.py --out FILE [--drop N[,N...]] [--features FILE] [--avoid NAME,...] LO-HI
+Usage: python3 -I gen.py --out FILE [--drop N[,N...]] [--features FILE] [--avoid NAME,...] LO-HI[,LO-HI...]
 
 One Go file (package main) holding a program a seed, its names under the prefix pSEED_, and a main that runs them in turn (past seed N alone, given N); a
 program prints lines "SEED.POINT VALUE...", so the first line that differs is near its cause. The same seed and generator give
@@ -1882,8 +1882,10 @@ def main():
         elif x == "--features":
             feats = a.pop(0)
         else:
-            lo, _, hi = x.partition("-")
-            seeds = range(int(lo), int(hi or lo) + 1)
+            seeds = []
+            for y in x.split(","):
+                lo, _, hi = y.partition("-")
+                seeds += range(int(lo), int(hi or lo) + 1)
     seeds = [s for s in seeds if s not in drop]
     with open(out, "w") as f:
         f.write(PRELUDE + "\nfunc ptrto[T any](x T) *T { return &x }\n")

@@ -3,6 +3,7 @@
 
 diff.py run [--seeds LO-HI] [--bundle N] [--roads R,...] [--jobs N]      random programs over the roads, against Go's toolchain
 diff.py shrink SEED ROAD [--steps N]                                      a program of a road's difference made small
+diff.py sample                                                            the committed programs, their forms and answers, written again
 diff.py files DIR [--roads R,...]                                         DIR's Go files (package main) in place of the generator's
 """
 import concurrent.futures as cf
@@ -540,4 +541,38 @@ def shrink(a):
     print("\n".join(ls))
 
 
-{"run": run, "shrink": shrink, "files": files}[sys.argv[1]](sys.argv[2:])
+# the committed programs (test/core/kernel/go_diff_random): the fewest lines among seeds 1-1500 that hold every feature of the
+# generator (a greedy cover of the programs of 250 lines at most), and 56
+SAMPLE = "22,28,56,63,84,100,108,120,128,262,311,330,351,555,590,642,647,725,784,897,960,961,994,1004,1010,1042,1060,1103,1259,1299"
+
+
+def sample(a):
+    """test/core/kernel/go_diff_sample and go_diff_random written again: the Go file (the random one from its seeds), its forms,
+    Go's own toolchain's answer"""
+    d, kd = WORK + "/sample", ROOT + "/test/core/kernel"
+    shutil.rmtree(d, True)
+    for x in ("src", "want"):
+        os.makedirs(d + "/" + x)
+    ids = ["go_diff_sample", "go_diff_random"]
+    os.makedirs(kd + "/go_diff_random", exist_ok=True)
+    subprocess.run([sys.executable, "-I", GEN, "--avoid", "iter-recover", "--out", kd + "/go_diff_random/go_diff_random.go", SAMPLE], check=True)
+    for i in ids:
+        shutil.copy("%s/%s/%s.go" % (kd, i, i), d + "/src")
+        e = reference(d, i)
+        if e:
+            raise SystemExit("sample: %s: %s" % (i, e))
+    bad = {i: e for i, e in read(d, ids).items() if e}
+    TOOLS.close()
+    if bad:
+        raise SystemExit("sample: %s" % bad)
+    for i in ids:
+        shutil.copy("%s/want/%s.out" % (d, i), "%s/%s" % (kd, i))
+        t = "%s/%s/forms/go/test" % (kd, i)
+        shutil.rmtree("%s/%s/forms" % (kd, i), True)
+        os.makedirs(t)
+        shutil.copy("%s/forms/go/test/%s.ae" % (d, i), t)
+        shutil.copytree("%s/forms/go/test/%s" % (d, i), t + "/" + i)
+        say(i, "written: %d lines of output" % len(open("%s/%s/%s.out" % (kd, i, i), encoding="latin1").readlines()))
+
+
+{"run": run, "sample": sample, "shrink": shrink, "files": files}[sys.argv[1]](sys.argv[2:])
