@@ -29347,6 +29347,8 @@ branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`
 
 - **arm64, an executable's atomic max and min** compared the old value with the operand's whole register, so an i8 operand of 9223372036854775807 (which is -1) won over 91. Cured;
   no C program reaches it, as the C front end has no `fetch_max`.
+  Seen on hardware (an arm64 host, 2026-12-23): six `seq_cst` operations, max and min at i8 and u8, whose operands have bits above the type, leave 91 128 91 5 127 91 as the evaluator
+  does; the emitter before the cure left 255 91 5 91 127 91. The program is `test/core/exe/atomnarrow.core`, an arm64 row of `native-exe-sample`.
 - **amd64, float results without the register allocator** (`--no-regs`): the table's bodies were refused. Cured.
 
 Measured 2026-12-23 (stage 0, eight threads, a loaded host), the whole check with its controls, 595 s of wall and 107 minutes of processor time, 2.3 GiB (GOMEMLIMIT 2 GiB):
