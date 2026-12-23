@@ -113,8 +113,8 @@
 (def ^:dynamic *lret* :Lret)
 (def ^:dynamic *in-sj* false)
 ;; crt-signals-1223: whether the program names a function that can bring a signal or another thread (watch-names): its loops
-;; without a call then end each turn with ci.BackEdge (leftovers row 4's al2, a spin on a flag a timer's handler sets); every
-;; other program's Go is as before, byte for byte
+;; that do not surely make a call through ci.Enter each turn (loop-stmt's passes-call?) then count their turns, ci.BackEdge every
+;; 1024 (leftovers row 4's al2, a spin on a flag a timer's handler sets); every other program's Go is as before, byte for byte
 (def ^:dynamic *watch* false)
 
 (def ^:private watch-names
@@ -129,10 +129,6 @@
   [cmds]
   (boolean (some (fn [c] (and (#{"fn" "native"} (head c)) (> (count c) 2) (contains? watch-names (nm (nth c 2))))) cmds)))
 
-(defn- calls?
-  "Whether a node holds a call node."
-  [x]
-  (boolean (some (fn [n] (and (seq? n) (seq n) (or (string? (first n)) (symbol? (first n))) (= "call" (nm (first n))))) (tree-seq coll? seq x))))
 ;; A library unit's translation (translate-unit; doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): its items'
 ;; functions and statics are the fragment's placeholders ?fL and ?sL, each resolved at run time through the unit package's
 ;; relocation tables R and S (the program's link fills them, Bind); {:direct {L GO-NAME}}: the unit's own static functions
@@ -588,6 +584,54 @@
         inner (binding [*jumps* (assoc *jumps* :brk brk)] (stmt body))]
     (-> s (into dispatch) (into inner) (conj (deflabel! brk)))))
 
+;; crt-signals-1223, the reading's F2: a loop is spared the count only when every turn surely passes a call through ci.Enter (which
+;; counts against the budget itself): a call of a function of the program's own code that cf2g compiles, made in the condition, the
+;; step, or the body outside any branch, with no continue, goto or label in the body to go round it. A native's or a builtin's call
+;; (Prog.Call gives a native directly), a call through a pointer or a library unit's, and one in a branch (a hidden call: `if
+;; (verbose) puts(...)`) never spare it.
+(defn- node? [x] (and (seq? x) (seq x) (or (string? (first x)) (symbol? (first x)))))
+
+(defn- entered-call?
+  "Whether a call node's callee is a function of the program's code cf2g compiles (its Go goes through ci.Enter)."
+  [c]
+  (let [callee (second c)]
+    (and (node? callee) (= "fnref" (head callee)) (not (placeholder (second callee)))
+         (let [id (lng (second callee))]
+           (and (not (get (:pre-fns @*pkg*) id)) (contains? (:compiled @*pkg*) id))))))
+
+(defn- passes-call?
+  "Whether evaluating x surely makes a call through ci.Enter: of a conditional (and, or, ?:), only its first operand counts."
+  [x]
+  (cond
+    (vector? x) (boolean (some passes-call? x))
+    (node? x) (let [k (head x)]
+                (cond
+                  (and (#{"call" "fcall" "wcall" "ecall"} k) (entered-call? x)) true
+                  (#{"and" "or" "if" "fif" "wif" "elvis"} k) (passes-call? (second x))
+                  :else (boolean (some passes-call? (rest x)))))
+    :else false))
+
+(defn- turn-jumps?
+  "Whether a loop's body holds a way round a call: a label, setjmp's, a computed goto, a continue or a goto (a jmp other than
+  return's and break's)."
+  [x]
+  (boolean (some (fn [n] (and (node? n)
+                              (or (#{"lab" "sj" "sjbody" "igoto" "sw"} (head n))
+                                  (and (= "jmp" (head n)) (> (lng (second n)) 2)))))
+                 (tree-seq coll? seq x))))
+
+(defn- stmt-calls?
+  "Whether a statement surely passes a call through ci.Enter (passes-call?): a when's condition or both its branches, a do's
+  statement."
+  [s]
+  (when (node? s)
+    (case (head s)
+      "x" (passes-call? (second s))
+      "do" (boolean (some stmt-calls? (second s)))
+      "when" (or (passes-call? (second s))
+                 (and (> (count s) 3) (not (nil-node? (nth s 3))) (stmt-calls? (nth s 2)) (stmt-calls? (nth s 3))))
+      false)))
+
 (defn- loop-stmt [[_ c step body do?]]
   (let [top (label!) cont (label!) brk (label!)
         cond-stmts (fn [] (if (nil-node? c) []
@@ -596,7 +640,8 @@
         inner (binding [*jumps* {:brk brk :cont cont}] (stmt body))
         stepper (if (nil-node? step) [] (effect step))
         ;; a local's count each turn, ci.BackEdge every 1024 (ci.EdgeTurns)
-        edge (if (and *watch* (not (calls? body)) (not (calls? c)) (not (calls? step)))
+        edge (if (and *watch* (not (passes-call? c)) (not (passes-call? step))
+                      (not (and (not (turn-jumps? body)) (stmt-calls? body))))
                (let [e (tmp! :i)] [(list 'set! e (list '+ e 1)) (list 'when (list '>= e 1024) (list 'set! e 0) '(ci/BackEdge t))])
                [])]
     (-> (vec first-check)
