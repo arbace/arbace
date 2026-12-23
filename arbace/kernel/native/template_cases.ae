@@ -87,7 +87,7 @@
   [kd]
   (vec (distinct (concat (literals :ty (body kd)) ["i32" "u32" "i64" "u64" "p"] (when-not ('#{ld st bld bst} kd) ["s5" "u63"])))))
 (defn- ops-of [kd] (literals :op (body kd)))
-(def wide-types ["s128" "u128" "s100" "u65" "s40" "s192" "u256" "s200" "u1024" "u24"])
+(def wide-types ["s128" "u128" "s100" "u65" "s40" "s192" "u256" "s208" "u1024" "u24" "u80"])
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a case: {:kd KIND :title :body [STATEMENT] :frame BYTES :points [{:i [..] :f [..] :mem BYTES-OR-NIL}] :mem BOOLEAN}; an integer operand of a point is a
@@ -238,7 +238,12 @@
                       (let [shift (#{"shl" "shr"} o) div (#{"div" "rem"} o) xs (int-edges t) w (width-of t)]
                         (two-int j kd (str o " " t) (fn [a b] (list 'bin o t a b)) xs (if shift (counts t) xs)
                                  {:all all :cs (if shift [0 1 (dec w) w 63 31] (distinct (concat constants (ends t)))) :bad (when div (fn [x y] (traps? t x y)))})))
-                    (idx (for [t tys o (ops-of kd)] [o t]))))
+                    (idx (for [t tys o (ops-of kd)] [o t])))
+             ;; a product of a variable the allocator holds, which stays
+             (for [k [4 8]] (assoc (a-case kd (str "mul i64 by " k ", a loop's variable")
+                                           [(list 'loop '(cmp "lt" "i64" (il 5) (i 3)) '(ei (is 5 (adds (il 5) (i 1) 1)))
+                                                  (list 'do [(keep! :i (list 'bin "add" "i64" '(bin "mul" "i64" (il 3) (i 31)) (list 'bin "mul" "i64" '(il 0) (list 'i k))))]) 0)]
+                                           (for [x (int-edges "i64")] (pt [x]))) :among true)))
       "cmp" (mapcat (fn [[j [o t]]] (two-int j kd (str o " " t) (fn [a b] (list 'cmp o t a b)) (int-edges t) (int-edges t) {:all all :cs constants}))
                     (idx (for [t ["i32" "u32" "i64" "u64" "p"] o (ops-of kd)] [o t])))
       "adds" (mapcat (fn [[j s]] (two-int j kd (str "scale " s) (fn [a b] (list 'adds a b s)) (int-edges "i64") (int-edges "i64") {:all all :cs constants}))
@@ -266,7 +271,10 @@
       (mapcat (fn [[j t]]
                 (for [[what a ps] (if (or all (zero? (rem (long j) 3))) (addresses) (take 2 (addresses)))]
                   (a-case kd (str t what) [(keep! (if (= 'ld kd) :i :f) (list kd t a))]
-                          (concat (for [p ps] (pt [p 0 2])) (when (= what "") [(traps (pt [nowhere]))])))))
+                          (concat (for [p ps] (pt [p 0 2]))
+                                  ;; the read-only window's last bytes, which its test takes apart
+                                  (when (= what " read-only") (let [[_ b o] (last @wides)] [(pt [[:wide (- (+ (long o) (count b)) (long (case t "b" 1 ("p" "f64") 8 "f32" 4 (quot (width-of t) 8))))] 0 2])]))
+                                  (when (= what "") [(traps (pt [nowhere]))])))))
               (idx (if (= 'ld kd) (distinct (concat tys ["b" "p"])) ["f32" "f64"])))
       ("st" "fst")
       (mapcat (fn [[j t]]
@@ -291,6 +299,7 @@
                                              ;; the ranges one over the other, either way
                                              (when (> (long s) 1) [(pt [(at 1) (at 0)]) (pt [(at 0) (at 1)]) (pt [(at (dec (long s))) (at 0)])])
                                              (when (#{8 24} s) [(traps (pt [nowhere (at 0)])) (traps (pt [(at 0) nowhere]))])) :mem true))
+              (for [s [4 8 24]] (a-case kd (str s " of the read-only window") [(keep! :i (list 'copy '(il 0) '(il 1) s))] [(pt [(at 0) [:wide 0]]) (pt [(at 13) [:wide 32]])] :mem true))
               [(a-case kd "of a static" [(keep! :i (list 'copy '(il 0) (list 'g buffer-static) 12))] [(pt [(at 100)])] :mem true)])
       "zero" (for [s sizes] (a-case kd (str s) [(keep! :i (list 'zero '(il 0) s))] (concat [(pt [(at 0)]) (pt [(at 13)])] (when (#{8 24} s) [(traps (pt [nowhere]))])) :mem true))
       "va" [(a-case kd "" [(keep! :i '(va))] [(pt [])] :frame 48)]
@@ -350,13 +359,21 @@
     (when (and cls (= slot result) (nil? more) (not-every? :traps points))
       (when-let [b (f cls node)] (assoc cs :title (str title ", " nm) :body b :among true :points (vec (pick i 4 (remove :traps points))))))))
 
+(defn- extras
+  "Cases for one template each the others do not bring out, after them all: a variable moved to another in a loop, a wide type past 128 bits whose
+  top limb is cut without a sign."
+  []
+  [(assoc (a-case 'il "moved in a loop" [(list 'loop '(cmp "lt" "i64" (il 5) (i 3)) '(ei (is 5 (adds (il 5) (i 1) 1))) (list 'do [(keep! :i '(il 0))]) 0)]
+                  (for [x (int-edges "i64")] (pt [x]))) :among true)
+   (a-case 'wnot "u200 of an i64" [(kept-wide "u200" '(wnot "u200" (i2w "u200" "i64" (il 0))))] (for [x (int-edges "i64")] (pt [x 0 (at 16)])) :mem true)])
+
 (defn cases
   "Every case, numbered: ALL, every constant and context, else a choice of them. Each kind of the emitter's set has some."
   [all]
   (let [base (vec (mapcat (fn [i kd] (or (seq (cases-of all i kd)) (throw (ex-info (str "no case of the kind " kd ", which the emitter takes") {}))))
                           (range) (concat (remove '#{labaddr} (kinds)) '[ald ast armw acas fence])))
         among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(when-not (:exe-only cs) (some-> (in-context i cs %) (assoc :of i))) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)]
-    (vec (map-indexed (fn [i cs] (assoc cs :id i)) (concat base among)))))
+    (vec (map-indexed (fn [i cs] (assoc cs :id i)) (concat base among (extras))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit: the cases' functions, the points' rows, and a main that runs the rows from A to B, two numbers of its standard input
