@@ -1,5 +1,5 @@
 #!/bin/bash
-# bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...] | run [PACKAGE...] | compiled [jls|probes]]: Java compiled from the core, unit.java -> Go forms
+# bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...] | run [PACKAGE...] | compiled [jls|probes] | --controls-list-only]: Java compiled from the core, unit.java -> Go forms
 # (arbace.kernel.javaemit; doc/core/SPEC.md §24.26, §24.27), nothing built but by run and compiled.
 #   judge     each body of the packages (the default: test/core/kernel/java_probes' and the 8 jls programs' of test/java/core.txt;
 #             tNNNNN any of test/java/forms) as arbace.j2g writes it and as the core's emitter does, both in the normal form: the
@@ -22,11 +22,59 @@
 #             J2G_CORE=t0; probes, the probes in one program, each printing what is recorded, with emit:late-read in t03209 alone,
 #             whose output must differ. Each body the core's says its name on stderr when it runs (J2G_CORE_MARK). JAVA_CHECK_EXE and
 #             JAVA_CHECK_AOT as java-check takes them
+#   --controls-list-only
+#             the faults the verbs run (controls', world's, run's and compiled's lists) against arbace.kernel.javaemit's ctl? calls
+#             and its j2g's and check's tests of *control*, both ways, and its planted control java-emit-list
+#             (bin/lib/core/control-list.bash, SPEC §37.6); no tool run. controls does it too; controls and world hold each fault
+#             of their lists to a result, run and compiled each theirs as before
 # Work in a new directory of TMPDIR a run. Exit 1 on a failure.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/control-list.bash" || exit 1
+# The emitter's faults each verb runs (SPEC §37.6), its list held to the source's both ways (--controls-list-only, and controls):
+# controls' faults and the line that must name each, the step lost or changed
+emit_controls=$(cat <<'CONTROLS'
+null-check j2g:  [:nn
+after-other j2g:  [:call "NNAfter"
+devirtualise core: [:call ".Impl_
+widen core: [:conv "uint32"
+clinit j2g:  [:call "J_p5k_Kinds_Op_J_Init"]
+late-read in:   [:set
+new-init ^NEW p750/NewInit.main
+as-nn j2g:  [:up
+typed-null core: [:untyped-nil
+unread ^failed .*Go refuses: nothing reads
+wide-member ^failed .*Go refuses: \.-F_
+lines ^line t03209/EvalOrder
+CONTROLS
+)
+# world's faults, on p749 alone, and the line that must name each; then the store's and the door's
+emit_world=$(cat <<'CONTROLS'
+frames only j2g's: .*j2g_frames
+varhandle only the core's body of J_p749_Lits_J_Swap
+dropped only the core's body of J_p749_Lits_J_clinit
+CONTROLS
+)
+emit_world_store="store door store-name"
+# run's faults, bodies that compile and are wrong (in copies of a package: m9, w5, q0), and compiled's (in t03209)
+emit_run_faults="late-read widen new-init" emit_compiled_fault=late-read
+emit_listed() { { cut -d' ' -f1 <<< "$emit_controls"; cut -d' ' -f1 <<< "$emit_world"; echo $emit_world_store $emit_run_faults $emit_compiled_fault | tr ' ' '\n'; } | sort -u | sed 's/^/emit:/' | tr '\n' ' '; }
+emit_src="arbace.kernel.javaemit's ctl? (and its j2g's and check's tests of *control*)"
+# the source's: (ctl? "WHAT") of javaemit.ae, (= "WHAT" je/*control*) of javaemit_j2g.ae, (= je/*control* "WHAT") of
+# javaemit_check.ae; the reader's own test: every other ctl? call or *control* of the three a binding named here
+emit_files() { printf "$root/arbace/kernel/%s.ae\n" javaemit javaemit_j2g javaemit_check; }
+emit_read='\(ctl\? "([a-z0-9-]+)"\)|\(= "([a-z0-9-]+)" je/\*control\*\)|\(= je/\*control\* "([a-z0-9-]+)"\)'
+emit_defined() { mapfile -t fs < <(emit_files); grep -ohE -- "$emit_read" "${fs[@]}" | grep -oE '"[a-z0-9-]+"' | tr -d '"' | sort -u | sed 's/^/emit:/' | tr '\n' ' '; }
+emit_list() {
+  local st=0 fs; mapfile -t fs < <(emit_files)
+  ctl_unread java-emit '\(ctl\? |\*control\*' "$emit_read" \
+    '^\(def \^:dynamic \*control\* |^\(defn- ctl\? \[s\] \(= \*control\* s\)\)$|\(when-let \[c je/\*control\*\]|je/\*control\* \(fault n\)|alter-var-root #'"'"'je/\*control\*|\(binding \[je/\*control\* \(when-let \[x \(System/getenv "ARBACE_CORE_CONTROL"\)\]' "${fs[@]}" || st=1
+  ctl_check java-emit "$emit_src" "$(emit_listed)" "$(emit_defined)" || st=1
+  return $st
+}
+if [ "${1:-}" = --controls-list-only ]; then emit_list; exit; fi
 export GOMEMLIMIT=${GOMEMLIMIT:-6GiB}
 probes=$root/test/core/kernel/java_probes
 mkdir -p "$root/.tmp"
@@ -53,6 +101,7 @@ case $cmd in
     verb=mutants judge "$work/mutants.txt" "$@" || st=1
     echo "java-emit: $work/mutants.txt" ;;
   controls)
+    emit_list || st=1; ran=""
     # the fault, and what the judge must name: the step lost or changed
     while read -r c want; do
       if ARBACE_CORE_CONTROL=emit:$c judge "$work/$c.txt" p5k t03209 p750 $([ "$c" != wide-member ] || echo t03218) > "$work/$c.log" 2>&1; then
@@ -61,20 +110,9 @@ case $cmd in
       elif hit=$(grep -a -A4 '^different' "$work/$c.txt" | awk -v w="$want" '/^different/{b=$2} index($0, w){print b ": " $0; exit}') && [ -n "$hit" ]; then
         echo "ok   emit:$c: ${hit:0:170}"
       else echo "FAIL emit:$c: not by name: $(tail -1 "$work/$c.log" | cut -c1-200)"; st=1; fi
-    done <<'CONTROLS'
-null-check j2g:  [:nn
-after-other j2g:  [:call "NNAfter"
-devirtualise core: [:call ".Impl_
-widen core: [:conv "uint32"
-clinit j2g:  [:call "J_p5k_Kinds_Op_J_Init"]
-late-read in:   [:set
-new-init ^NEW p750/NewInit.main
-as-nn j2g:  [:up
-typed-null core: [:untyped-nil
-unread ^failed .*Go refuses: nothing reads
-wide-member ^failed .*Go refuses: \.-F_
-lines ^line t03209/EvalOrder
-CONTROLS
+      ran+=" emit:$c"
+    done <<< "$emit_controls"
+    ctl_results "java-emit controls" "$(cut -d' ' -f1 <<< "$emit_controls" | sed 's/^/emit:/' | tr '\n' ' ')" "$ran" || st=1
     ;;
   world)
     [ $# -gt 0 ] || { for f in "$probes"/*.ae; do set -- "$@" "$(basename "$f" .ae)"; done; while read -r t; do set -- "$@" "$t"; done < <(grep '^t0' "$root/test/java/core.txt"); set -- "$@" p749 p750 rv9a rv9b rv9c rv9d rv9e rv9f; }
@@ -99,17 +137,14 @@ CONTROLS
     grep "^j2g core: j2g's own" "$work/core.log" && { echo "FAIL world: bodies left to j2g"; st=1; }
     if compare core j2g; then echo "ok   world: $(tail -1 "$work/core.txt"); $(tail -1 "$work/core.log")"; else head -20 "$work/core.txt"; echo "FAIL world: $(tail -1 "$work/core.txt")"; st=1; fi
     # a fault, on p749 alone, and the line that must name it
-    prepare in749 p749; run j2g749
+    prepare in749 p749; run j2g749; ran=""
     while read -r c want; do
       ARBACE_CORE_CONTROL=emit:$c J2G_CORE=all run "$c"
       if compare "$c" j2g749; then echo "FAIL emit:$c: not found"; st=1
       elif hit=$(grep -m1 -- "$want" "$work/$c.txt"); then echo "ok   emit:$c: ${hit:0:170}"
       else echo "FAIL emit:$c: not by name: $(tail -1 "$work/$c.txt")"; st=1; fi
-    done <<'CONTROLS'
-frames only j2g's: .*j2g_frames
-varhandle only the core's body of J_p749_Lits_J_Swap
-dropped only the core's body of J_p749_Lits_J_clinit
-CONTROLS
+      ran+=" emit:$c"
+    done <<< "$emit_world"
     # j2g's door and its store of translated classes (arbace.j2g.door, arbace.j2g.store: DH3), where the checkout has them: entries
     # made without the core, a run with it that neither reads nor writes one, and the controls that would (store) and that read
     # the world with the door closed (door)
@@ -129,7 +164,9 @@ CONTROLS
       if hit=$(grep -m1 "j2g's own .*read beside the door" "$work/closed.log"); then echo "ok   emit:door: ${hit:0:170}"; else echo "FAIL emit:door: not found"; st=1; fi
       ARBACE_J2G_CLASSES=$store ARBACE_CORE_CONTROL=emit:store-name J2G_CORE=all may_fail=1 run renamed
       if hit=$(grep -m1 "open-store, by which" "$work/renamed.log") && [ "$before" = "$(sums)" ]; then echo "ok   emit:store-name: ${hit:0:170}"; else echo "FAIL emit:store-name: not found"; st=1; fi
-    else echo "skip door: no arbace/j2g/store.ae in this checkout (DH3)"; fi
+      ran+=" emit:store emit:door emit:store-name"
+    else echo "skip door: no arbace/j2g/store.ae in this checkout (DH3)"; ran+=" emit:store emit:door emit:store-name"; fi
+    ctl_results "java-emit world" "$(cut -d' ' -f1 <<< "$emit_world" | sed 's/^/emit:/' | tr '\n' ' ')$(printf ' emit:%s' $emit_world_store)" "$ran" || st=1
     ;;
   run)
     # one small program: the packages' classes, what their mains reach of jdk/forms, no compiled namespace (j2g --root, not
@@ -176,7 +213,7 @@ CONTROLS
       elif [ -n "$d" ]; then echo "ok   emit:$f in $m: $(grep -c '^[<>]' <<< "$d") lines differ: $(tr '\n' ' ' <<< "$d" | cut -c1-120)"; found="${found:-} $f"
       fi
     done
-    for f in late-read widen new-init; do case " ${found:-} " in *" $f "*) ;; *) echo "FAIL emit:$f: a wrong body that compiles, not found"; st=1 ;; esac; done
+    for f in $emit_run_faults; do case " ${found:-} " in *" $f "*) ;; *) echo "FAIL emit:$f: a wrong body that compiles, not found"; st=1 ;; esac; done
     echo "java-emit run: $(cat "$work"/run/*.err | sed -n 's/^j2g core body //p' | sort -u | wc -l) of the core's bodies ran, $(cat "$work"/run/*.err | sed -n 's/^j2g core body //p' | sort -u | grep -c "$records\$") of them an equals, hashCode or toString; written $(sed -n 's/^j2g core: {/{/p' "$work/j2g.log" | tail -1)"
     # what j2g and Go wrote is big: gone when all is well
     [ $st != 0 ] || rm -rf "$work/gen" "$work/go"
@@ -215,7 +252,7 @@ CONTROLS
       done
       cp -r "$root/test/java/forms/t03209/." "$root/test/java/forms/t03208/." "$in/"
       find "$in" -type f ! -name "*.ae" -delete
-      J2G_CORE_RECORDS=1 J2G_CORE=a10,p,t03209.,t03208. ARBACE_CORE_CONTROL=emit:late-read@t03209. program_j2g "$base_exe" "$work/j2g.log" "$work/prog.gen" --input "$in" --input "$base_aot" \
+      J2G_CORE_RECORDS=1 J2G_CORE=a10,p,t03209.,t03208. ARBACE_CORE_CONTROL=emit:$emit_compiled_fault@t03209. program_j2g "$base_exe" "$work/j2g.log" "$work/prog.gen" --input "$in" --input "$base_aot" \
         && program_build_go "$base_exe" "$(host_arch)" "$work/go" "$work/prog" "$work/build.log" "$work/prog.gen/prog" \
         || { echo "FAIL compiled probes: no program ($work/j2g.log, $work/build.log)"; exit 1; }
       # a record's methods call what no node of the program does: those j2g's reach has not are j2g's
@@ -237,10 +274,10 @@ CONTROLS
       else echo "FAIL compiled t03208.EnumsRecords: status $a ($work/run/t03208.EnumsRecords.out)"; st=1; fi
       main t03209.EvalOrder; a=$?
       if [ $a = 0 ] && [ -s "$work/run/t03209.EvalOrder.want" ] && hit=$(diff "$work/run/t03209.EvalOrder.want" "$work/run/t03209.EvalOrder.out"); [ -n "${hit:-}" ]
-      then echo "ok   compiled emit:late-read: $(tr '\n' ' ' <<< "$hit" | cut -c1-150)"
-      else echo "FAIL compiled emit:late-read: status $a, not found"; st=1; fi
+      then echo "ok   compiled emit:$emit_compiled_fault: $(tr '\n' ' ' <<< "$hit" | cut -c1-150)"
+      else echo "FAIL compiled emit:$emit_compiled_fault: status $a, not found"; st=1; fi
       rm -rf "$work/prog.gen" "$work/go"
     fi ;;
-  *) echo "usage: bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...] | run [PACKAGE...] | compiled [jls|probes]]" >&2; exit 2 ;;
+  *) echo "usage: bin/core-kernel java-emit [judge [PACKAGE...] | mutants [PACKAGE...] | controls | world [PACKAGE...] | run [PACKAGE...] | compiled [jls|probes] | --controls-list-only]" >&2; exit 2 ;;
 esac
 exit $st
