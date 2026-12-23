@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""group.py HIDDEN.edn STD-IFACE.edn FILE.ae: the lines of arbace/rust/front/std_hidden.ae made again from rshidden's OUT: the
-containers std-iface.edn has, those of one reason and one list of names on one line. Exits 1 where FILE changed."""
+"""group.py HIDDEN.edn STD-IFACE.edn FILE.ae: the lines of arbace/rust/front/std_hidden.ae made again from rshidden's OUT (the
+containers std-iface.edn has, those of one reason and one list of names on one line), and STD-IFACE.edn's digest. Exits 1 where FILE
+changed."""
 import collections
+import hashlib
 import re
 import sys
 
@@ -16,5 +18,6 @@ lines = '\n'.join('   "%s %s @ %s"' % (why, names, ' '.join(cs)) for (why, names
 old = open(out).read()
 i, j = old.index('  [\n') + 4, old.index('])\n')
 new = old[:i] + lines + old[j:]
+new = re.sub(r'\(def made-from "[^"]*"\)', '(def made-from "%s")' % hashlib.sha256(open(iface, 'rb').read()).hexdigest(), new)
 open(out, 'w').write(new)
 sys.exit(new != old)

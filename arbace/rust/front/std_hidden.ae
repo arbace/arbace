@@ -4,6 +4,9 @@
   private (std-iface.edn says neither)"
   (:require [arbace.string :as str]))
 
+;; the SHA-256 of the std-iface.edn these lines were made with (test/rust/front/std-iface.sha256; tools/rshidden/group.py writes it)
+(def made-from "6fcab94b69c19760cc301453711bc4cd71372202d8a96d8ee280005f32635a9d")
+
 (def ^:private lines   ; "FEATURE NAME ... @ CONTAINER ...", FEATURE `-` for a private item, CONTAINER an impl's or a trait's path
   [
    "- alloc_impl alloc_impl_const alloc_impl_runtime deallocate_impl deallocate_impl_const deallocate_impl_runtime grow_impl grow_impl_runtime grow_shrink_impl_const shrink_impl shrink_impl_runtime @ alloc::alloc::{impl#2}"
@@ -643,6 +646,20 @@
                    (let [[l r] (str/split line #" @ ") [why & nms] (str/split l #" ")]
                      (reduce (fn [m c] (reduce (fn [m n] (assoc-in m [c n] why)) m nms)) m (str/split r #" "))))
                  {} lines)))
+
+(defn check-pin!
+  "Refuses std's interface FILE when it is not the one this file was made with: another std's items would pass for hidden or not. A
+  file FILE.of beside it holds the digest of the interface FILE stands for (bin/rust-front's, assembled from the crates' native passes)"
+  [^String file]
+  (let [of (java.io.File. (str file ".of"))
+        got (if (.exists of)
+              (str/trim (slurp of))
+              (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (java.nio.file.Files/readAllBytes (.toPath (java.io.File. file))))]
+                (str/join "" (map #(format "%02x" (bit-and (long %) 0xff)) d))))]
+    (when-not (= made-from got)
+      (throw (ex-info (str "arbace/rust/front/std_hidden.ae is of another std: made with std-iface.edn " (subs made-from 0 16) ", this one is "
+                           (subs got 0 (min 16 (count got))) " (" file "); make it again with tools/rshidden")
+                      {:refused :std-hidden})))))
 
 (defn hidden "Why the item NM of the std impl or trait CONTAINER is hidden: :private, the feature it is unstable under, or nil" [container nm]
   (let [why (get (get @index container) nm)] (if (= "-" why) :private why)))

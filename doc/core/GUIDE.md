@@ -111,7 +111,7 @@ into exactly this text and lowers it back byte for byte.
 
 **Checks**
 
-- §8: the kernel's own. §30: coverage accounting. §37: the verbs as gate steps. §50: random C programs over the roads.
+- §8: the kernel's own. §30: coverage accounting. §37: the verbs as gate steps. §50: random C programs over the roads. §53: random programs over CR8's boundary.
 
 Inside a chapter, "As built" subsections are history: each says what was true at its branch. A "(Since ...)" note marks
 what has moved. DECISION blocks say whether the user ruled them.
