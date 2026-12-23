@@ -40,6 +40,12 @@
     ["SHL32ri" true] ["SHLD64rrCL" true] ["SHRD64rrCL" true] ["SHRD64rri8" true] ["TEST32i32" true] ["TEST32ri" true]
     ["TEST32rr" true] ["XOR64rm" true]))
 
+(go/var ^{:tag (map string bool) :doc "x86Atomic are the atomic accesses' instructions (CR11-W44 (b), doc/core/SPEC.md §22.17), each with whether it carries the lock\nprefix, which it must: cmpxchg and xadd of memory locked, xchg of memory (its lock implicit) and mfence not. The lock prefix is\nrefused on any other instruction, and each one's memory operand is a base register alone (no index, no displacement).\n"} x86Atomic
+  (lit (map string bool)
+    ["CMPXCHG8rm" true] ["CMPXCHG16rm" true] ["CMPXCHG32rm" true] ["CMPXCHG64rm" true]
+    ["XADD8rm" true] ["XADD16rm" true] ["XADD32rm" true] ["XADD64rm" true]
+    ["XCHG8rm" false] ["XCHG16rm" false] ["XCHG32rm" false] ["XCHG64rm" false] ["MFENCE" false]))
+
 (go/type x87Op "x87Op is what an x87 instruction of the templates does to the x87 stack: the values it needs on it, the change of its\ndepth, and the register operand it must have (\"\" for a memory operand, or none).\n" (struct
     ^{:tag int} Need
     ^{:tag int} By
@@ -73,10 +79,33 @@
             (set! buildExe 1))))))
   (return (== buildExe 1)))
 
+(go/func atomicX86 "atomicX86 is whether the instruction named n is one of x86Atomic.\n" ^bool [^string n]
+  (let [(values _ ok) (aget x86Atomic n)]
+    (return ok)))
+
+(go/var ^{:tag (map string bool) :doc "x86Base are the registers an atomic access's address may be based on (x86Atomic): the general 64-bit ones, not RIP (the\ntemplates' address is the host's, a register's), and not none (an absolute address).\n"} x86Base
+  (lit (map string bool) ["RAX" true] ["RBX" true] ["RCX" true] ["RDX" true] ["RSI" true] ["RDI" true] ["RBP" true] ["RSP" true]
+    ["R8" true] ["R9" true] ["R10" true] ["R11" true] ["R12" true] ["R13" true] ["R14" true] ["R15" true]))
+
+(go/func atomicAddr "atomicAddr is whether the memory operand of the decoded instruction d (its MCInst operands BASE SCALE INDEX DISP SEGMENT, the\nscale the first number, an absent register \"\") is the templates': a base of x86Base alone, scale 1, no index, displacement 0, no segment.\n" ^bool [^{:tag (* x86i/Inst)} d]
+  (let [mi (.-MI d)]
+    (range [j m mi]
+      (when [(values _ err) (strconv/Atoi m)] (== err nil)
+        (return (and (>= j 1) (<= (+ j 4) (len mi)) (aget x86Base (aget mi (- j 1))) (== m "1") (== (aget mi (+ j 1)) "")
+                     (== (aget mi (+ j 2)) "0") (== (aget mi (+ j 3)) "")))))
+    (return false)))
+
 (go/func x86Whitelist "x86Whitelist is the instruction's refusal by the whitelist, \"\" when it may run natively.\n" ^string [^{:tag (* x86i/Inst)} d]
-  (when [(values _ fp) (aget x86X87 (.-Name d))] (and (not fp) (not (aget x86Allowed (.-Name d))))
+  (when [(values _ fp) (aget x86X87 (.-Name d))] (and (not fp) (not (aget x86Allowed (.-Name d))) (not (atomicX86 (.-Name d))))
     (return (fmt/Sprintf "%s is not a template's instruction" (.-Name d))))
-  (when (or (.-Lock d) (!= (.-Rep d) 0))
+  (when [(values lk at) (aget x86Atomic (.-Name d))] at
+    (when (!= (.-Lock d) lk)
+      (if lk
+        (return (fmt/Sprintf "%s without its lock prefix" (.-Name d)))
+        (return (fmt/Sprintf "%s with a lock prefix" (.-Name d)))))
+    (when (and (!= (.-Name d) "MFENCE") (not (atomicAddr d)))
+      (return (fmt/Sprintf "%s: its address is not the templates' (a base alone, no index, no displacement)" (.Text d)))))
+  (when (or (and (.-Lock d) (not (aget x86Atomic (.-Name d)))) (!= (.-Rep d) 0))
     (return (fmt/Sprintf "%s with a lock or rep prefix" (.-Name d))))
   (range [_ m (.-MI d)]
     (when (aget x86Kept m)
@@ -246,13 +275,26 @@ the context's register (a store through another register is not seen here, as no
         (return (fmt/Sprintf "boundary: instruction %d at %d, the sweep at %d" i (.-Off in) pos) st))
       (when (or (<= (.-Len in) 0) (> (+ pos (.-Len in)) (len code)))
         (return (fmt/Sprintf "decode: instruction %d at %d: its length %d past the code" i pos (.-Len in)) st))
-      (let [(values d r) (x86i/Decode (subslice code pos) true)]
+      (let [(values d r) (x86i/Decode (subslice code pos) true)
+            lk false]
+        ;; a lock prefix where an instruction starts is LLVM's LOCK_PREFIX, an instruction of its own to x86i; to the image (and the
+        ;; templates, CR11-W44 (b)) it is the prefix of the instruction after it, one instruction: that one decoded, its text without
+        ;; the prefix as the image records it, and the prefix then judged by the whitelist (x86Atomic: cmpxchg and xadd alone)
+        (when (and (== r x86i/DecOK) (== (.-Name d) "LOCK_PREFIX") (> (.-Len in) 1))
+          (let [(values d2 r2) (x86i/Decode (subslice code (+ pos 1)) true)]
+            (set! (values d r lk) (values d2 r2 true))
+            (when (== r x86i/DecOK)
+              (set! (.-Len d) (+ (.-Len d) 1)))))
         (when (!= r x86i/DecOK)
           (return (fmt/Sprintf "decode: instruction %d at %d (%s): x86i refuses it (%d)" i pos (.-Text in) r) st))
         (when (!= (conv int (.-Len d)) (.-Len in))
           (return (fmt/Sprintf "decode: instruction %d at %d (%s): x86i reads %d bytes, the image %d" i pos (.-Text in) (.-Len d) (.-Len in)) st))
+        ;; (a lock after another prefix, as a 16-bit operation's 0x66, is the decoder's prefix too: the image's text has it neither way)
+        (set! lk (or lk (.-Lock d)))
+        (set! (.-Lock d) false)
         (when [t (.Text d)] (!= t (.-Text in))
           (return (fmt/Sprintf "decode: instruction %d at %d is %s, not its text %s (%s)" i pos t (.-Text in) (.-Form in)) st))
+        (set! (.-Lock d) lk)
         (when [w (x86Whitelist d)] (!= w "")
           (return (fmt/Sprintf "whitelist: instruction %d at %d: %s" i pos w) st))
         (aset ds i d)
