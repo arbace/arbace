@@ -10,11 +10,13 @@
   - the locals places: place.get and place.set {:local I :ty T}, untyped slots; a frame's locals and its form on a core.nop
     {:frame K :locals [...]} at its block's head;
   - the exception table dc.prompt regions {:tag \"jvm\" :rows [R ...] :catch [C ...]}, the handlers their :succ, one a range of the
-    table, cut in pieces where control enters it other than at its start; branches leave a piece for the blocks around it;
+    table, cut in pieces where control enters it other than at its start; branches leave a piece for the blocks around it. A table
+    that no nesting holds (ranges that cross, a row before a row of a range inside its own) is cut at every range's ends instead,
+    one an interval with every row that covers it in the table's order, none inside another (class-kept-1223, SPEC.md §55);
   - what the producer chose, only where the assembler (arbace.repr.jvm.assemble) would choose otherwise: :enc an instruction's
     encoding (ldc_w, wide, goto_w, bipush for a small constant), a frame's form, the methods' order and the pool's pins.
 
-  A method whose code has no such form (a table whose ranges cross, a stack that does not add up) is kept as repr/jvm's forms,
+  A method whose code has no such form (a stack that does not add up, an empty range) is kept as repr/jvm's forms,
   :code {:kept [CLASS WHY] :form ...}: counted by its class, printed back all the same, and nothing for an evaluator. A class
   file repr/jvm's symbolic layer refuses is refused here by name.
 
@@ -489,18 +491,33 @@
 
 (defn- groups-of
   "The exception table's ranges, outer before inner: [{:s :e :rows [[R HANDLER CLASS] ...]} ...], the rows of one range together.
-  Refused when two cross, or when a row of a range stands before one of a range inside it (the outer would catch first)."
+  When no nesting holds the table's order, two ranges crossing or a row of a range standing before one of a range inside it (the
+  outer would catch first), the code is cut at every range's ends instead (class-kept-1223, doc/core/SPEC.md §55): a group an
+  interval between two ends, its rows every row that covers it in the table's order, the order the JVM tries them in (JVMS 2.10),
+  none inside another; the code once, the rows copied to each interval they cover. Refused: a row of no instruction, or whose
+  handler is past the code."
   [handlers n]
-  (let [by (reduce (fn [m [r [s e h c]]]
-                     (when-not (and (< s e) (< h n)) (refuse :range "exception table row " r " covers " s " to " e ", its handler " h " of " n))
-                     (update m [s e] (fnil conj []) [r h c]))
-                   {} (map-indexed vector handlers))
-        gs (vec (sort-by (juxt :s (comp - :e)) (for [[[s e] rows] by] {:s s :e e :rows rows})))]
-    (doseq [i (range (count gs)) y (take-while #(< (:s %) (:e (gs i))) (subvec gs (inc i))) :let [x (gs i)]]
-      (when (> (:e y) (:e x)) (refuse :crossing "exception table ranges cross: " (:s x) " to " (:e x) " and " (:s y) " to " (:e y)))
-      (when-not (< (reduce max (map first (:rows y))) (reduce min (map first (:rows x))))
-        (refuse :row-order "exception table row " (reduce min (map first (:rows x))) " stands before a row of a range inside its own")))
-    gs))
+  (let [rows (vec (map-indexed (fn [r [s e h c]]
+                                 (when-not (and (< s e) (< h n)) (refuse :range "exception table row " r " covers " s " to " e ", its handler " h " of " n))
+                                 [r s e h c])
+                               handlers))
+        by (reduce (fn [m [r s e h c]] (update m [s e] (fnil conj []) [r h c])) {} rows)
+        gs (vec (sort-by (juxt :s (comp - :e)) (for [[[s e] rows] by] {:s s :e e :rows rows})))
+        ;; the first pair of ranges that no nesting holds: [CLASS WHY ...], the refusal before the intervals
+        why (first (for [i (range (count gs)) y (take-while #(< (:s %) (:e (gs i))) (subvec gs (inc i))) :let [x (gs i)]
+                         :let [w (cond (> (:e y) (:e x)) [:crossing "exception table ranges cross: " (:s x) " to " (:e x) " and " (:s y) " to " (:e y)]
+                                       (not (< (reduce max (map first (:rows y))) (reduce min (map first (:rows x)))))
+                                       [:row-order "exception table row " (reduce min (map first (:rows x))) " stands before a row of a range inside its own"])]
+                         :when w]
+                     w))]
+    (cond
+      (nil? why) gs
+      (= *fault* :no-intervals) (apply refuse why)
+      :else (let [ends (into (sorted-set) (mapcat (fn [[_ s e]] [s e])) rows)]
+              (vec (for [[a b] (partition 2 1 ends)
+                         :let [rs (vec (for [[r s e h c] rows :when (and (<= s a) (< a e))] [r h c]))]
+                         :when (seq rs)]
+                     {:s a :e b :rows (if (= *fault* :interval-first) [(first rs)] rs)}))))))
 
 ;; the state at an instruction: {:stack [TYPE ...] :locals {SLOT TYPE}}
 
@@ -1431,7 +1448,9 @@
    ["mutant-attribute" "attrs.ae" :drop-attribute "the attributes " "a lowering that drops the class's first attribute"]
    ["mutant-enc" "insns.ae" :enc "insns 0: [iload_1], the file's [iload 1]" "a lowering that drops the encodings"]
    ["mutant-frame" "attrs.ae" :frame-form "encoding: " "a lowering that drops the frames' forms"]
-   ["mutant-pieces" "insns.ae" :no-pieces "kept: " "a lowering that does not cut a range entered in its middle"]])
+   ["mutant-pieces" "insns.ae" :no-pieces "kept: " "a lowering that does not cut a range entered in its middle"]
+   ["mutant-intervals" "intervals.ae" :no-intervals "kept: crossing()V crossing" "a lowering that keeps a table no nesting holds (§55)"]
+   ["mutant-interval-rows" "intervals.ae" :interval-first "kept: roworder()V stack: pop on a stack of 0" "a lowering whose interval holds only the first row that covers it: the other row's handler unreached (§55)"]])
 
 (defn uncovered
   "What the instructions and the attributes repr/jvm reads that the class files (BYTES ...) do not hold: the sample's claim to have one of
@@ -1443,14 +1462,13 @@
     (sort (remove have (concat (map str (keys ops/by-name)) (keys full/attributes))))))
 
 (def kept-methods
-  "The fixtures' methods that have no form here, each by its class: a fixture that keeps another, or none, fails."
-  '{"handlers.ae" [["ov(II)V" :row-order]] "handlers-49.ae" [["ov(II)V" :row-order]]
-    "jsr-51.ae" [["main([Ljava/lang/String;)V" :frame]]
-    "legal.ae" [["deadunder([Ljava/lang/String;)V" :stack] ["deadend([Ljava/lang/String;)V" :falls-off] ["jsr-pop([Ljava/lang/String;)V" :stack]
-                ["interleaved([Ljava/lang/String;)V" :row-order] ["outer-inner-outer([Ljava/lang/String;)V" :row-order]]
-    "legal.ae#1" [["lateinner([Ljava/lang/String;)V" :row-order]]
+  "The fixtures' methods that have no form here, each by its class: a fixture that keeps another, or none, fails. Since class-kept-1223
+  (§55) no exception table is one: handlers.ae's and handlers-49.ae's ov, legal.ae's interleaved, outer-inner-outer and lateinner,
+  kept.ae's crossing and roworder, and intervals.ae's are lowered as intervals."
+  '{"jsr-51.ae" [["main([Ljava/lang/String;)V" :frame]]
+    "legal.ae" [["deadunder([Ljava/lang/String;)V" :stack] ["deadend([Ljava/lang/String;)V" :falls-off] ["jsr-pop([Ljava/lang/String;)V" :stack]]
     "legal.ae#2" [["framed(I)V" :frame]]
-    "kept.ae" [["crossing()V" :crossing] ["roworder()V" :row-order] ["range()V" :range] ["underflow()V" :stack] ["split()V" :stack]
+    "kept.ae" [["range()V" :range] ["underflow()V" :stack] ["split()V" :stack]
                ["uneven(I)V" :stack] ["frame()V" :frame] ["falls()V" :falls-off] ["ret()V" :jsr] ["dotted()V" :name] ["desc()V" :desc]
                ["operand()V" :operand]]})
 
@@ -1475,7 +1493,20 @@
            [[:sample "the table" (empty? tp) (str n " instructions; " (or (first tp) "one to one"))]
             (let [u (uncovered (map second fx))] [:sample "one of each" (empty? u) (if (empty? u) "every instruction and every attribute repr/jvm reads is in a fixture" (str "in no fixture: " (str/join " " u)))])
             (let [f (core "hand")] [:sample "hand.core" (= (whole "hand") (when (.exists f) (slurp f))) "CRS23-DESIGN.md §4's method, its unit byte for byte"])
-            (let [f (core "types")] [:sample "types.core" (= (whole "types") (when (.exists f) (slurp f))) "types that only the code gives, their unit byte for byte"])]
+            (let [f (core "types")] [:sample "types.core" (= (whole "types") (when (.exists f) (slurp f))) "types that only the code gives, their unit byte for byte"])
+            ;; a table that no nesting holds, of many ranges: its code lowered once, its rows copied to each interval they cover (§55)
+            (let [nm "intervals.ae#1" t (texts nm)
+                  codes (for [[_ _ & as] (section (jvm/symbolic (full/decode (by-name nm))) 'methods) c as :when (and (seq? c) (= 'Code (first c)))] c)
+                  at (fn [c] (loop [xs (seq (rest (nth c 2))) i 0 m {}]
+                               (if xs (if (symbol? (first xs)) (recur (next xs) i (assoc m (first xs) i)) (recur (next xs) (inc i) m)) m)))
+                  want (reduce + (map (fn [c] (count (remove symbol? (rest (nth c 2))))) codes))
+                  table (for [c codes :let [m (at c)]] (mapv (fn [[s e]] [(m s) (m e)]) (rest (nth c 3))))
+                  copies (reduce + (for [rs table :let [cut (into (sorted-set) cat rs)] [s e] rs] (count (subseq cut >= s < e))))
+                  got (count (re-seq #":loc \[:jvm " t))
+                  rows (reduce + (map #(count (re-seq #"\d+" (second %))) (re-seq #":rows \[([0-9 ]*)\]" t)))]
+              [:sample "no code copied" (and (pos? want) (= want got) (= copies rows))
+               (str nm ": " got " instructions lowered of its " want ", each once; " rows " rows in its prompts, the intervals its "
+                    (reduce + (map count table)) " rows cover " copies)])]
            (for [[nm b] fx :let [[r c d kept] (judge-bytes defs b true)]]
              [:sample nm (and (= r :pass) (= (mapv #(vec (take 2 %)) kept) (get kept-methods nm []))) (str (name r) (when (not= r :pass) (str " " (name c) ": " d)) (when (seq kept) (str "; kept " (str/join ", " (map (fn [[m c w]] (str m " " (name c) ": " w)) kept)))) " (" (alength ^bytes b) " bytes)")])
            (for [[nn f edit want doc] controls]

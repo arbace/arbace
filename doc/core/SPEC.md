@@ -31369,7 +31369,9 @@ that are new on the others are listed here.
   form instead of `true` where the assembler would choose another.
 - **The exception table** is `dc.prompt [stack] :succ [HANDLER ...] {:tag "jvm" :rows [R ...] :catch [CLASS-or-nil ...]}`, one for a range,
   nested as the ranges are, in a block of its own named `p12` (`p12.1` one level in). The handler takes the exception. A range entered in its
-  middle is cut there: its pieces have the same `:rows`. A branch out of a region goes to a block around it.
+  middle is cut there: its pieces have the same `:rows`. A branch out of a region goes to a block around it. A table that no nesting holds (two
+  ranges that cross, or a row of a range before a row of a range inside it) is cut at every range's ends instead: a prompt an interval, its
+  `:rows` every row that covers it in the table's order, none inside another (§55).
 - `:loc [:jvm INDEX LINE]` is the instruction's index in its method and its source line. The way back reads it only where `(uninit INDEX)` names an
   `obj.new` by it.
 
@@ -31395,7 +31397,7 @@ cut, passed over or printed stale. Whatever a change elsewhere can make wrong is
     version 50 whose code has a StackMapTable, a branch's target, a handler or the code after a jump with no frame (JVMS 4.10);
   - a block's argument whose type is not what the code before gives; types that do not meet; an operand, a local or a method's result of another kind;
   - a successor in a region that is not around the operation; a prompt's `:rows` not ascending with `:catch`, or not before those of the prompt around it; rows
-    with a gap or that cross;
+    with a gap;
   - a table's local past `:max-locals`; `MethodParameters`, parameter annotations and type annotations of a parameter that do not count the parameters the
     descriptor has, unless `:uncounted` names them;
   - `:kind`, the unit's `:name`, a `ret`'s successors that differ from what they repeat;
@@ -31417,10 +31419,13 @@ unchanged. The class says what the forms here do not hold; it does not say that 
 
 | class | when | legal code among it (run on the JVM) |
 |---|---|---|
-| `row-order`, `crossing`, `range` | a row before a row of a range inside its own; two ranges that cross; an empty range | `row-order` (legal.ae `lateinner`) |
+| `range` | an empty range | not established |
 | `stack`, `falls-off` | the stack does not add up; the code runs off its end | in version 49, where no path comes (`deadunder`, `deadend`); a subroutine that drops its return address (`jsr-pop`) |
 | `frame`, `max`, `type`, `jsr` | a frame, a maximum (a table's local past it too) or a kind as above; a `ret` that no `jsr` reaches | not established |
 | `name`, `desc`, `operand`, `offset` | a name with a dot, a descriptor that is none, an operand out of its table or a switch's cases out of order, a CharacterRangeTable's row inside an instruction | not established |
+
+Until class-kept-1223 `row-order` and `crossing` were kept too: a row before a row of a range inside its own, two ranges that cross (legal
+code among them: legal.ae's `lateinner`). They are lowered as intervals now (§55); the mutant `:no-intervals` keeps them again.
 
 A name or a descriptor of the class's own refuses the class, and so do `no-symbolic` and `unreadable`, repr/jvm's refusals.
 
@@ -31433,7 +31438,9 @@ operations are defined, that it lifts and assembles to the same bytes, and that 
 - `insns.ae` and `attrs.ae`: each of the JVM's 202 instructions and each of the 36 attributes repr/jvm reads (the sample checks that none is
   missing), encodings and frame forms no assembler would choose, ranges entered in their middle, a pool and an order of the methods' code to keep;
 - `kept.ae`: a method for each reason of §43.3 that keeps one, each kept for that reason; `legal.ae`: legal code that is kept, and subroutines
-  that a handler leaves; `types.ae`: types that only the code gives, its unit `types.core`, byte for byte;
+  that a handler leaves; `types.ae`: types that only the code gives, its unit `types.core`, byte for byte; `intervals.ae`: tables that no nesting
+  holds, lowered as intervals (§55), a handler inside its own range among them, and a method of 39 ranges each crossing the next, whose code
+  the sample counts lowered once and whose rows copied to each interval they cover (`no code copied`);
 - `changed.ae`: a javac class and three small ones, which `edits.edn` changes: a row a change that a pass or a hand might make, either printed, and then the
   printed class file's own unit is the changed one, or refused, for the reason the row states;
 - repr/jvm's own (`test/jvm/fixtures/b2j`, `J.ae`): subroutines, uninitialized objects, dynamic constants, monitors.
@@ -31446,9 +31453,10 @@ The rows of `edits.edn` are the review's of this slice (2026-12-22) and what its
 table itself: the lowering and the lift share it, so that `lt` for `ge`, the wrong NaN, `shr` for `ushr`, `i1` for `i8` or a lost `:sat` comes back as
 the right bytes. For those five the judge is evaluation: A10's runs.
 
-38 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
-out, and 7 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
-forms, no pieces. Each must fail with its own reason.
+40 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
+out, and 9 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
+forms, no pieces, and since class-kept-1223 no intervals (a table no nesting holds kept again) and an interval holding only its first row
+(§55). Each must fail with its own reason.
 
 ### 43.5 What is fixed, and what may still move
 
@@ -33857,7 +33865,8 @@ host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTabl
 `Rt.describe` puts the interpreted frames in a stack trace). 2026-12-23 at A10b's end (§49.8): 30 pass, 1 unspecified, 5 known (3
 kept, 1 owed, type annotations, 1 of the host): the 5 refused and the lookup pass. The known list's three silent entries (line numbers, the lookup, type
 annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
-every annotation.
+every annotation. Since class-kept-1223 (§55) handlers and handlers-49 pass (their ov's table lowered as intervals) and leave
+the known list, whose one `:kept` entry is jsr-51's.
 
 The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
 defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
@@ -34325,7 +34334,7 @@ block, no nesting asked; class files of other compilers and of the JDK's own tes
 `outer-inner-outer`, `lateinner`) have such tables. Main's ruling (2026-12-23): the cure is a branch of its own,
 class-kept-1223, after this one; it keeps a handler that covers itself (javac writes such rows for finally) and copies no code
 for a method of many ranges, only its tables; its rows jvm.ae's kept fixtures first, then these 469 as the judge (exc and mix
-alone). Until then a kept method is refused by name, and nothing waits on it.
+alone). Until then a kept method is refused by name, and nothing waits on it. Cured there (§55): the 469 rows are HotSpot's.
 
 Planted faults (§52.4) and the kept check (§52.3) were made from this round; each family stops at its 300: none has a fault
 left.
@@ -34381,3 +34390,61 @@ ruling covered was built as recommended:
   the same flags, attributes and versions under other names; no new HotSpot run was asked. A class of version 60 or more with a
   Record attribute whose superclass is not java.lang.Record is no record (Class.isRecord asks both; no row holds it, HotSpot's
   answer not asked).
+
+## 55. Exception tables that no nesting holds (class-kept-1223)
+
+Round 1 of class-diff (§52.5) left one family of A10's refusals, `kept`: 469 rows (exc 391, mix 78), each a statement whose
+method A4 (§43) kept as repr/jvm's forms because its exception table has no nested form: two ranges that cross (222), or a row of
+an outer range before a row of a range inside it (247), where the outer catches first. Class files of other compilers and of the
+JDK's own tests have such tables (jvm_sample's legal.ae, b2j's handlers). Main's ruling (2026-12-23): a branch of its own, after
+class-diff; the code cut at the ranges' ends into intervals; a handler that covers itself (javac writes such rows for finally)
+kept; a method of many ranges copying its tables, never its code; its rows jvm.ae's own kept fixtures first, then the 469 as the
+judge (exc and mix alone); the kept check holding each program's outcome, as class-diff's (§52.3).
+
+### 55.1 The intervals
+
+`arbace.kernel.jvm/groups-of` asks first whether the table nests: its ranges sorted outer before inner, no two crossing and every
+row of an outer range after the rows of the ranges inside it. When it does, the prompts are as before (§43.2), nested as the ranges
+are. When it does not (the first pair that breaks it named as before, `:crossing` or `:row-order`), the code is cut at every row's
+start and end, and each interval [A, B) between two consecutive ends that some row covers is a group: its rows every row whose
+range holds A, in the table's order. That is HotSpot's rule (JVMS 2.10, §6.5 athrow: the table searched from its first row, the
+first whose range holds the pc and whose class matches catches), and no interval lies inside another, so a block's prompt holds
+all the rows the JVM would try there, in the order it tries them.
+
+- **A range entered other than at its start** is cut there as before (§43.2): the intervals are groups like any other, and a
+  handler inside its own range (and inside the other rows' too) starts a piece of the interval that holds it, its prompt's
+  successor (intervals.ae's `crossing` and `roworder`).
+- **The code once**: each instruction is lowered once, in the interval that holds it; what an interval copies is its rows
+  (`:rows`, `:catch`, its handlers as `:succ`). The sample's row `no code copied` holds intervals.ae's `many` (a class of its own,
+  39 ranges each crossing the next): its 43 instructions lowered once each, and the rows its prompts hold (78) the intervals its
+  39 rows cover.
+- **The way back is unchanged**: scan-code reads each prompt's rows, a row's pieces joined (they leave no gap: the intervals a row
+  covers are adjacent), and the table is printed in its rows' order; groups-of on that table gives the lift the same intervals
+  for its states. §43.3's "rows that cross" is no longer refused.
+- **A10 is unchanged**: a block's chain of prompts is one prompt, its rows tried in their order (`wrap!`).
+- A table that nests keeps its form, so the frozen jar's units (javac's: no table that does not nest, 0 methods kept,
+  test/core/kernel/jvm-results.edn) do not move.
+
+The checks, each failing first on the lowering before this one:
+
+- `bin/core-kernel jvm-sample`: `kept-methods` names no method of the tables that no nesting holds (handlers.ae's and
+  handlers-49.ae's `ov`, legal.ae's `interleaved`, `outer-inner-outer` and `lateinner`, kept.ae's `crossing` and `roworder`), and
+  intervals.ae's are new: 8 rows failed (those six fixtures, intervals.ae#1 and `no code copied`), 266 judged and none failed
+  after. Two mutants of the lowering join §43.4's: `:no-intervals` (the tables kept again: `kept: crossing()V crossing`) and
+  `:interval-first` (an interval holding only its first row: roworder's other handler is reached by nothing, its `pop` on an
+  empty stack, `kept: roworder()V stack`). edits.edn's `kept-key` changes kept.ae's `range` now (its `crossing` is lowered).
+- `bin/core-kernel jvm-eval --b2j-fixtures handlers,handlers-49`: both failed (status 1, ov's UnsupportedOperationException after
+  the lines before it) with b2j-known.edn's two `:kept` entries taken out; both pass (§49.7).
+- **The 469 rows**: round 1's 299 programs with a kept row (exc 228, mix 71; their list cut from round 1's, the class files as
+  round 1 wrote them) on the core with the cure, three processes under heavy-lock, 16:40 to 16:51 UTC (2026-12-23, stage 0),
+  judged against round 1's HotSpot lines: 299 compared, 275 pass, 0 faulty, 0 crashed, 0 rows refused, 24 programs host-seed
+  (34 rows, round 1's readings on mix's other rows; none of them one of the 469), and A4 none kept, none failing. Every one of the
+  469 rows is HotSpot's.
+
+### 55.4 Decisions (built as recommended, not ruled)
+
+- **CK-1** Intervals only where no nesting holds: (a) a table that nests keeps its nested prompts (**built**); (b) every table as
+  intervals. (b) would change every unit with a table (the frozen jar's 807 prompts) and gain no meaning: for a table that nests
+  the two give the same rows at every pc. Recommendation: (a).
+- **CK-2** The rows' order within an interval is the table's, the rows' numbers ascending (the lift's own rule for a prompt,
+  §43.3), so that a prompt never needs its rows reordered and the way back holds them as it holds any prompt's.
