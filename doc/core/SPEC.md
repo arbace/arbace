@@ -14759,6 +14759,11 @@ old window: a wrong trap, or a store into freed memory. The own-growth mutant is
 same text under both rules (it has no import, table or growth); a module pays two loads after each call that leaves it, and only
 when its memory may grow, and a counter in the functions that make such calls.
 
+**A module that does not instantiate** (leftovers-1222; wasm-flat-failed.wast). Its later rows, its `register`'s and those of a
+module that imports from it are failures by name ("not run: the module of ROW did not instantiate"), as wai's are, whose script then
+has no such module. As first built the program went on and called into what the trap had left, so a call could pass. Each command
+holds the commands it needs, the program skips it when one failed; the mutant run-failed takes the needs away.
+
 **Not built:** `return_call` and `return_call_indirect`, memory64, SIMD, GC's types, exceptions, threads, a module instantiated
 twice, host functions other than spectest's; the link's own checks (assert_unlinkable) and validity (assert_invalid) are not a
 program's and stay wai's. On arm64 the 17 scripts' 8,721 verdicts are equal, evaluated and native (the review's run, at a41853c3b).
