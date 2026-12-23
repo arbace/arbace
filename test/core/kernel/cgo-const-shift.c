@@ -1,5 +1,5 @@
 /* A shift of a constant by a constant, folded as C's type wraps it: Go refuses `uint32(2653923498) << 5` and
-   `uint64(int64(-3) >> 41)` as constants out of range (core-diff-1223, SPEC §47). */
+   `uint64(int64(-3) >> 41)` as constants out of range (core-diff-1223, SPEC §50). */
 #include <stdio.h>
 static unsigned long id(unsigned long x) { return x; }
 

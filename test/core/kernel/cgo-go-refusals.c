@@ -1,0 +1,51 @@
+/* C that Go's compiler refused as cgo raised it (core-diff-1223, SPEC §50): a shift's 128-bit count; a switch over an unsigned
+   long constant past an int; a variable whose declaration, or every statement, stands in code a goto leaves dead. */
+#include <stdio.h>
+static int g = 3;
+static unsigned __int128 w = 4;
+
+static int shifts(int v) { return (v >> w % 3) + (v << (w - 2)); }
+
+static int constant(unsigned x) {
+  switch (-0x2ull) {
+  case 1: x = 7; break;
+  case -2: x += 2; break;
+  default: x = 9;
+  }
+  return (int)x;
+}
+
+static int dead(int a) {
+  int r = a;
+  if (a > 5) goto out;
+  {
+    r += 2;
+    if ('\xff') goto next;
+    {
+      unsigned char v = a;
+      r = v * r;
+      if (a) goto next;
+    }
+    r = 100;
+  }
+next:
+  r *= 3;
+out:
+  return r;
+}
+
+static int only_set(int a) {
+  int u;
+  if (a > 5) goto out;
+  u = a;
+  a += 4;
+  goto out;
+  g = u;
+out:
+  return a;
+}
+
+int main(void) {
+  printf("%d %d %d %d %d %d\n", shifts(40), constant(5), dead(1), dead(6), only_set(2), only_set(8));
+  return g - 3;
+}

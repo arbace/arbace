@@ -789,8 +789,8 @@
   [h a b g]
   (let [shift? ('#{<< >>} h)
         div? ('#{/ %} h)
-        ;; a shift by a truth value (an overflow builtin's, pr91635)
-        b (if (and shift? (= :bool (:g b))) (conv b 'int32) b)]
+        ;; a shift by a truth value (an overflow builtin's, pr91635), or by a 128-bit count
+        b (cond (not shift?) b (= :bool (:g b)) (conv b 'int32) (wide-g? (:g b)) (conv b 'int64) :else b)]
     (cond
       (wide-g? g) (wide-binary h a b)
       (cx-of g) (cx-binary h a b g)
@@ -2997,6 +2997,7 @@
   (let [g (if (= :bool (:g v)) 'int32 (:g v))
         v (conv v g)
         [s [e]] (seqv [v])
+        e (if (go-const? v) (list 'conv g e) e) ; Go's constant alone is an int, a uint64's past one refused
         ops (vec ops)
         label? case-label?]
     (if (or (not (or (empty? ops) (label? (first ops))))
@@ -3627,6 +3628,12 @@
   [body]
   (let [[decls body] (hoist-decls body)
         body (drop-dead (drop-after-goto (flatten-into-blocks body) false))
+        ;; a variable left with no mention (its statements dead, dropped): no declaration; one only assigned: read by _ = x, which
+        ;; Go asks (its own, where it was declared, dropped with that code)
+        in-closures (set (filter symbol? (tree-seq coll? seq (vals (:closures @*f*)))))
+        read (into in-closures (reads-of body))
+        named (into in-closures (filter symbol?) (tree-seq coll? seq body))
+        decls (vec (mapcat (fn [d] (let [x (second d)] (cond (contains? read x) [d] (contains? named x) [d (list 'set! '_ x)] :else []))) decls))
         parents (HashMap.)
         gotos (java.util.ArrayList.)
         stmt-list? (fn [x] (or (vector? x) (and (seq? x) (not= 'if (first x)))))

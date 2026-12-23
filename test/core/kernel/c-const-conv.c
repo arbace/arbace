@@ -1,5 +1,5 @@
 /* c2r-run: equal
-   An integer constant converted to float is rounded once (core-diff-1223, SPEC §47): 2^60 + 2^36 + 1 through a double would be a
+   An integer constant converted to float is rounded once (core-diff-1223, SPEC §50): 2^60 + 2^36 + 1 through a double would be a
    tie, 2^60 and not 2^60 + 2^37. An assignment, an initializer, an operand, a comparison, a 128-bit constant; and a constant
    division whose divisor is a uint64 past a long's (cgo raised no program that held one). */
 #include <stdio.h>

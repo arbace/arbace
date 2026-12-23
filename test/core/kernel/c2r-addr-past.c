@@ -1,6 +1,6 @@
 /* c2r-run: equal
    The address one past an array's last element, `&a[n]`: C's own (6.5.3.2), out of bounds as a Rust index (core-diff-1223,
-   SPEC §47): constant and computed, a local's, a static's, a member's, a row's, one a static's initializer holds. Control
+   SPEC §50): constant and computed, a local's, a static's, a member's, a row's, one a static's initializer holds. Control
    addr-past. */
 #include <stdio.h>
 static int g[3] = {1, 2, 3};

@@ -1,4 +1,4 @@
-/* A _Bool's compound assignment, ++ and -- store value != 0, not the value's low byte (core-diff-1223, SPEC §47): a parameter's, a
+/* A _Bool's compound assignment, ++ and -- store value != 0, not the value's low byte (core-diff-1223, SPEC §50): a parameter's, a
    static's, a member's, a bit-field's, a pointer's. Fault bool-byte. */
 #include <stdio.h>
 static _Bool gb;
