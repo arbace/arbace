@@ -69,6 +69,13 @@ void run() { M m; A1 a; printf("%d%d%d%d%d%d%d%d%d\n", q1(&m), q2(m), q3(&m), q4
     q10(&m, &a)); printf("%d%d%d%d%d%d%d%d%d\n", q1(&a), q2(a), q3(&a), q4(a), q5(&a, &a), q6(a), q7(&a, &a), q8(&a, &a), q10(&a,
     &a)); int k = 0, *p = &k; printf("%d %d %d %d\n", f(p), f(&k), g(p), g(&k)); printf("%d %d\n", c1<A1>(&a), c1<M>(&m)); }
 }
+namespace object_operand { // an object that converts to a pointer, subscripted and deleted
+struct P { int *p; operator int *() const { return p; } };
+void run() {
+  int a[3] = {4, 5, 6}; P c{a}; printf("%d %d\n", c[1], 2[c]); c[2] = 9; printf("%d\n", a[2]);
+  P d{new int(3)}; printf("%d\n", *d); delete d;
+}
+}
 int main() {
   any_level::run(); level::run(); member::run(); noexcept_member::run(); deduced::run(); composite::run(); conditional::run();
-  cast::run(); other_class::run(); added_const::run(); ambiguous_base::run(); }
+  cast::run(); other_class::run(); added_const::run(); ambiguous_base::run(); object_operand::run(); }

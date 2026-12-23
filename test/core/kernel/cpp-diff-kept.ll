@@ -1,4 +1,4 @@
-; test/cpp/codegen/core-kept.cpp, forms 223871c3beca49f0b897d552557c0e345abaaa8112ff3498c2226f8b418b7838
+; test/cpp/codegen/core-kept.cpp, forms 55d317f44ef7ff954cd380f8cc25c9abf4fdede9883caa4e785bfadddb1be7f1
 source_filename = "core-kept.cpp"
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-alpine-linux-musl"
@@ -127,40 +127,38 @@ entry:
   br i1 %t100, label %cond.true96, label %cond.false97
 
 cond.true96:
-  %t101 = load i8, ptr %t5, align 1
-  %t102 = trunc i8 %t101 to i1
   br label %cond.end98
 
 cond.false97:
-  %t103 = load i8, ptr %t2, align 1
-  %t104 = trunc i8 %t103 to i1
   br label %cond.end98
 
 cond.end98:
-  %t105 = phi i1 [ %t102, %cond.true96 ], [ %t104, %cond.false97 ]
-  %t106 = zext i1 %t105 to i8
-  store i8 %t106, ptr %t95, align 1
-  %t107 = load i8, ptr %t5, align 1
-  %t108 = trunc i8 %t107 to i1
-  %t109 = zext i1 %t108 to i8
-  store i8 %t109, ptr %t95, align 1
-  %t110 = load i8, ptr %t95, align 1
-  %t111 = trunc i8 %t110 to i1
-  %t112 = zext i1 %t111 to i8
-  store i8 %t112, ptr %t89, align 1
-  %t113 = load i8, ptr %t89, align 1
-  %t114 = trunc i8 %t113 to i1
-  %t115 = zext i1 %t114 to i32
-  %t116 = load i8, ptr %t95, align 1
-  %t117 = trunc i8 %t116 to i1
-  %t118 = zext i1 %t117 to i32
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t115, i32 %t118)
+  %t101 = phi ptr [ %t5, %cond.true96 ], [ %t2, %cond.false97 ]
+  %t102 = load i8, ptr %t101, align 1
+  %t103 = trunc i8 %t102 to i1
+  %t104 = zext i1 %t103 to i8
+  store i8 %t104, ptr %t95, align 1
+  %t105 = load i8, ptr %t5, align 1
+  %t106 = trunc i8 %t105 to i1
+  %t107 = zext i1 %t106 to i8
+  store i8 %t107, ptr %t95, align 1
+  %t108 = load i8, ptr %t95, align 1
+  %t109 = trunc i8 %t108 to i1
+  %t110 = zext i1 %t109 to i8
+  store i8 %t110, ptr %t89, align 1
+  %t111 = load i8, ptr %t89, align 1
+  %t112 = trunc i8 %t111 to i1
+  %t113 = zext i1 %t112 to i32
+  %t114 = load i8, ptr %t95, align 1
+  %t115 = trunc i8 %t114 to i1
+  %t116 = zext i1 %t115 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t113, i32 %t116)
   store i32 0, ptr %t1, align 4
   br label %return
 
 return:
-  %t119 = load i32, ptr %t1, align 4
-  ret i32 %t119
+  %t117 = load i32, ptr %t1, align 4
+  ret i32 %t117
 }
 
 define internal void @_ZL3outPKcz(ptr %a0, ...) {

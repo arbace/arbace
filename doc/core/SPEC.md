@@ -34073,17 +34073,26 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   what follows the function that makes it, and a reference bound to its result by [over.ics.rank]/3 too (`conversion-ranks.cpp`); the
   members built before a constructor throws are destroyed, a delegating constructor's object whole (`partial-objects.cpp`); a
   template's deduced arguments, a lambda's copies and a binding's type keep their qualifiers (`deduced-arguments.cpp`,
-  `lambda-copies.cpp`, `bindings-unions.cpp`).
+  `lambda-copies.cpp`, `bindings-unions.cpp`); of two qualification conversions the one that adds fewer qualifiers wins, at whatever level
+  of a pointer, an array's elements or a member's type (`pointer-ranking.cpp`); `c ? k : ck` of an int and a const int is an lvalue,
+  `c ? e : 300` of an unscoped enumeration an int, and an operand that throws gives no value (`conditional-operator.cpp`); an expression of
+  type `std::nullptr_t` is evaluated before it is a null pointer (`null-pointer-values.cpp`); an ill-formed operand of `decltype` takes a
+  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`).
 
 Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
 constexpr object of a class read as a constant; a goto out of a scope with destructors; template parameters of class type and `auto`
-ones; init-capture packs; a class object converted to a pointer in `s[1]`; a partial specialization `U<T[N]>` of an array of unknown
+ones; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1).
 
-**One limit is silent.** `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
+**Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
+ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
 `int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
-and `if constexpr` or an overload chosen by them takes the wrong branch.
+and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: what a private base forbids
+(`A *a = p`, `p.x`, `std::is_convertible_v<P *, A *>`); a member function's `&` or `&&` against the object's category; `&A::b` of a
+bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
+that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
+`int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`.
 
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
