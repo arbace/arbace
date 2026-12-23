@@ -1883,3 +1883,48 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The control** of Haskell's part: five functions, each writing over the seam of two one-page mappings, all fault on the old code and pass now.
 - **Haskell's runtime forms** are again what a fresh read of their own print gives, byte for byte, and `hsi-essential` checks it: five files had been edited by hand and differed.
 - **Python's `ctypes` tests, 621 methods:** 560 pass, 61 in their recorded classes, 0 failing, 0 regressions, with the compiled driver. A first run with the interpreted runtime had shown 334 failures: 332 were its hour running out, for each start of its driver took 15 to 18 minutes, and two were the memory cap. None was the branch's. The final proofs take the compiled driver for this module (`bin/pyi lib-test --aot`, 12 minutes).
+
+## 2026-12-23 10:36 UTC: Random C programs over the core's roads (core-diff-1223, its second part)
+
+- **What it is:** `bin/core-kernel c-diff` writes C programs from a seed and runs each on every road the core has for C (the interpreter, the evaluator, Go, Rust, LLVM, native code), beside gcc's answer. A judge counts what each road judged: a crash, a missing row or a tool's own failure is a fault and never a refusal, and two changes of the judge itself prove that. A reducer makes a program that differs small.
+- **Its run:** 1,037 programs through Go, 700 through the interpreter and the evaluator, 100 to 297 through the others; the last 300 brought nothing new.
+- **One more silent wrong value on main, cured:** in the printed Go, `if (1) break;` at the end of a `case` fell into the next case.
+- **Refusals cured:** texts that Go refused (a variable read only by a value that a later designator replaces, an array named only in a dropped branch) and three that rustc refused.
+- **A kept file of 75 lines of output** is the step `core-kernel-c-diff` (`--full`), with a control a road. It took 151 s here in a fresh worktree on a loaded host; its time on a quiet one is still to be measured.
+- **Found on the way, not ours:** Go 1.27.1, our pinned compiler, compiles one valid program wrongly on amd64. When it splits a comparison with memory into a load and a comparison (`AMD64splitload.rules`), the load gets the type of the other operand, which may be a 32-bit value whose widening was left out; kept over a call, the 64-bit value is then stored and read back as 32 bits. Reproduced in 28 lines. Whether any code of ours has the pattern is being looked at with a compiler that reports it; the pinned toolchain is unchanged, and nothing was reported to Go.
+
+## 2026-12-23 10:39 UTC: Random programs in the five managed languages over the core's roads (managed-diff-1223)
+
+- **What it is:** `bin/core-kernel managed-diff` writes Scheme, OCaml, Python, JavaScript and Haskell programs from a seed and holds three roads to each other: the crop's own interpreter, the core's evaluator, and the compiled program. Its judge counts what each road judged, and a road on which none of the program's own functions ran is a fault, since the interpreter would then be compared with itself.
+- **Cured, Scheme on all three roads:** an `after` thunk of `dynamic-wind` that a continuation runs now runs under the handlers of the `dynamic-wind` call, as R7RS says; before, what it raised passed the guard around the wind.
+- **Cured, Python on the evaluator:** `continue` in an `except` clause inside a `try` with a `finally` was left to the interpreter; a handler's cleanup that nothing reaches is now given its depth.
+- **Cured, Haskell's run of a program lowered here:** the module's name came out empty, and all its own closures stayed on the interpreter without a word.
+- **Equal on all three roads:** Scheme, JavaScript and Haskell 200 programs each, OCaml and Python 500. Part of the last two was judged before the judge saw every line; it is taken again. JavaScript has no reference outside, so a fault common to its three roads would not show.
+- **The committed programs** (one file a language) take about 200 s together on the loaded host; their two steps of the gate come in the next branch, measured. Decisions built as recommended, not ruled: SPEC §32.60, MD-1 to MD-3.
+
+## 2026-12-23 10:42 UTC: Random C programs compiled for arm64, lowered to the core, against the processor (arm64-diff-1223)
+
+- **832 executables** (gcc's test programs' kind, from clang at four levels), each lowered and run on the evaluator beside the same file on the arm64 processor: 791 equal, 38 refused by name (vector rows not written), 3 the generator's own undefined shifts. No silent wrong value was found; what was found were programs that stopped.
+- **A compiler's switch, wherever its table's address is made:** clang hoists the `adr` out of a loop or loads the table after a call. The addresses that registers hold are now followed over the function's paths; an address counts as known only where every path agrees. A place too many costs a comparison, never a wrong jump.
+- **New vector rows:** the logical, shift, multiply and widening forms the programs met, each with its controls. MUL's and the shifts' rows are held by their own states, since no whole program of the set passes by them alone.
+- **The kept check:** four programs with a control each, 6 s.
+- **Two readers** made 14 programs of their own. What they found, cured: a case also reached by falling through; a place reached from another function (gcc's cold parts); a pair load that overwrites the table's register. Two rows now hold on arm64 what crs23-diff-1223 cured on amd64, a jump into another function that reads an undefined register.
+- **Owed for the final proofs:** `asm-flat-arm64`, `asm-flat-amd64` and `asm-flat-sample` whole, the meaning run of arm64.
+
+## 2026-12-23 10:45 UTC: Random MLIR modules over the interpreter, the evaluator and native code (mlir-diff-1223)
+
+- **2,400 modules in seven families** (int, scf, cf, memref, vector, linalg, float), each run by mliri, by the core's evaluator and as native code: one fault, and it was in the interpreter that served as the reference. `arith.mulsi_extended` and `mului_extended` gave a wrong high half for widths between 33 and 63 bits. Cured, and shown right at seven widths with 154 rows written by hand.
+- **The generator writes nothing whose result MLIR leaves open:** divisors, shifts and conversions stay in range; the sign of a zero from `maxnumf` and of a NaN in `copysign` is fixed before use. mliri answers silently where MLIR leaves the result open (a shift by the width gives 0), so these guards are the only defence; the reviewer checked them over 13,000 operations with a checker of their own.
+- **The kept check:** one module that shows the cured fault, 14 s in `core-mlir-flat`, with a fault planted on each of the three routes.
+- **Owed for the final proofs:** `core-mlir-flat` whole and `core-mlir-native`'s sample.
+
+## 2026-12-23 10:49 UTC: C's signals and waits as Linux has them (crt-signals-1223, leftovers' rows 3 and 4)
+
+- **A signal reaches its thread.** A signal sent to another thread ran its handler on the sender, and the target's blocked read slept on. Now the target is woken and runs the handler itself.
+- **Waiting works:** `sigwait`, `sigtimedwait`, `sigsuspend`, `pause`, `setitimer` and `alarm`, which had answered "no such call" or never fired. A blocked call is interrupted with EINTR or taken up again as `SA_RESTART` says; a loop that makes no call is reached too.
+- **Linux's two queues:** a signal for the process and one for a thread are kept apart, the thread's own first; both are delivered, each with its `si_code`.
+- **`SA_RESETHAND` leaves the flags as they were,** and of two children that have ended, `waitpid(-1)` takes the elder: it had been random.
+- **Every rule was asked of Linux first:** 24 new programs, each run with gcc 15.2 on this host at two levels, three times. Two of our own rules were wrong and were corrected by them. The interpreter and the compiled lane give the same answers on arm64 and amd64 (27 of 27 here).
+- **Three readings** found 12 faults on the way; all are cured, each with a row that failed first and a mutant.
+- **A named limit:** two children that end in the same moment while both are being waited for may be taken in either order.
+- **Owed for the final proofs:** the C crop's essential run ahead of time, and every key built from the C runtime.
