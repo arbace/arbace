@@ -33151,8 +33151,8 @@ nothing.
   `unread-exceptions`).
   - **How "used" is judged.** By the functions' liveness. What a function hands back through its returns is followed to its callers, to a
     fixpoint over the calls. A value is used if a caller reads it after the call, or if the caller hands it back in turn to a caller that
-    reads it. A value that reaches the return of a function whose callers are not all known (an entry, one whose address is taken, a
-    program read as jumping through a register) counts as used.
+    reads it. A value that reaches the return of a function whose callers are not all known counts as used: an entry, or one whose address
+    is taken (`functions`' :candidates; a call through a register, and the judge's `mach$at`, reach only those).
   - **What a cut read becomes.** Its `set` becomes `undef`, and the exceptions are kept only where another read uses them. An
     instruction whose read is anything but a `set` keeps it.
   - **Lua.** Its only reads are libgcc's `__sfp_handle_exceptions`, five MRS of FPSR. Four are overwritten or dead at the return. The
@@ -33162,6 +33162,8 @@ nothing.
       `:reads-all-used`.
     - `mach-arm64-fpsr-back.s`: the value used two returns up, so it is kept; control `:returns-unfollowed`, a value at a return taken
       for unused, "reads X0". `mach-arm64-fpsr-live.s` gets the same control.
+    - `mach-arm64-fpsr-taken.s`: the value handed back by a function called through a register loaded from memory, so it is kept;
+      control `:candidates-known`, "reads X0".
   - **Lua's cost** (lowered whole on main 33d0205bbb with mach-stream):
     LUACOST
 - **Other copies of the rule** (main's lesson of 2026-12-23):
