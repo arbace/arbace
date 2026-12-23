@@ -31336,13 +31336,6 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   the checks above), so what they see of a word, its undefined bits among it, is as before. Fixture `mach-arm64-identity.s` (`:lines`, 724
   lines before, 718); control `:fold-any-and`. On mach-speed's six, after the checks: steps -10% at -O0 and -5% at -O1, the text -2% of its
   lines; both cuts together -31% of the steps at -O0 (all.cO0.75 2,160,323 to 1,495,083), -6% at -O1, and -17% to -21% of the lines.
-- **A cell the state already holds is not given again** (mach-speed-1223): before a call, a host call, a return or a tail call the lowering gives
-  each cell the callee reads (or the function's own, at its end) into the state; a must walk over the function (`held-cells`) leaves out one that
-  every path in has given or taken back and not set since. At the entry the cells taken back are held, when no instruction of the function goes
-  to it; at a place a jump through a register may land on, and one no instruction goes to, none. A call holds what it was given but for what it
-  may write, and what it takes back; a host call only what it takes back, since a signal's handler may run there and write any cell, and so may
-  sigreturn and clone's threads. Fixture `mach-arm64-gives.s` (`:lines`, 877 before, 817); control `:gives-forever`. Counted before the cut,
-  42 to 50% of the gives on mach-speed's six.
 - **The text's size** (mach-speed-1223, measured, not cut): at the tip, 1.0 to 1.5 KB of text a machine instruction (12 to 18 lines, 10
   to 13 operations; the six of mach-speed's table, 553 to 3,960 instructions); an operation's line is some 100 bytes, of which the
   indentation is 15 to 19%, `:type` 21 to 24% and `:id` 10%, some half of the text (the printer's form, not the lowering's operations),
