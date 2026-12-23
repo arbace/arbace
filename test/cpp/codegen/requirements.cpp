@@ -21,6 +21,16 @@ template <class X, class R> void run() { T(f(X())); T(k(X())); T(m(X())); T(n(X(
 int run() { printf("%d %d %d %d %d %d\n", f(X()), g(Y()), h(Z()), m(X()), n(X()), f(D())); X x; V v; v.push(x); v.push(X()); printf("%d\n", v.c); run<X, R>(); return 0; }
 #undef T
 }
+namespace cr3 {
+extern "C" int printf(const char *, ...);
+int f0(int* const&) { return 1; } int f0(const int* const&) { return 2; } int g0() { int i = 0; int* p = &i; const int* c = &i; return f0(p) * 100 + f0(&i) * 10 + f0(c); }
+struct L1 { int n = 0; L1& operator<<(char* const&) { n = n * 10 + 1; return *this; } L1& operator<<(const char* const&) { n = n * 10 + 2; return *this; } }; int g1() { char b[3] = "ab"; char* p = b; L1 l; l << b << p << "x"; return l.n; }
+template<class T> int f2(T* const&) { return 1; } template<class T> int f2(const T* const&) { return 2; } int g2() { int i = 0; const int c = 0; return f2(&i) * 10 + f2(&c); }
+struct V3 { int n = 0; void push(int* const& a) { n = n * 10 + 1; } void push(int*&& a) { n = n * 10 + 2; } }; int g3() { int i = 0; int* p = &i; V3 v; v.push(p); v.push(&i); v.push(nullptr); return v.n; }
+struct S4 { int* p; int v; S4() : p(0), v(3) {} S4(const S4& o) : p(0), v(o.v) {} S4(S4&& o) : p(0), v(o.v) { o.v = 0; } ~S4() {} }; struct R4 { S4* r; operator S4&() const { return *r; } }; long f4() { S4 s; R4 r{&s}; S4 t = r; S4 u(r); return t.v * 100 + u.v * 10 + s.v; }
+int f5(const int *const &) { return 1; } int f5(const volatile int *const &) { return 2; } int f6(const int *) { return 1; } int f6(const int *const &) { return 2; } int f7(const int *&&) { return 1; } int f7(int *&&) { return 2; } int f7(const int *const &) { return 3; }
+int run() { printf("%d\n", (int)g0()); printf("%d\n", (int)g1()); printf("%d\n", (int)g2()); printf("%d\n", (int)g3()); printf("%d\n", (int)f4()); printf("%d\n", f5((int *)0)); printf("%d\n", f7((int *)0)); printf("%d\n", f7((const int *)0)); return 0; }
+}
 namespace lr1 {
 extern "C" int printf(const char *, ...);
 struct A { int x; A(int a = 4) : x(a) {} }; struct B : A { int y = 6; }; struct N { int k; N(int a, int b) : k(a + b) {} };
@@ -185,6 +195,7 @@ int main() {
   try { printf("rq2\n"); rq2::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("rq3\n"); rq3::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("cr1\n"); cr1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("cr3\n"); cr3::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("lr1\n"); lr1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("cr2\n"); cr2::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("se1\n"); se1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
