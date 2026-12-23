@@ -2289,3 +2289,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Its limits:** the random programs caught none of fold's and sink's planted faults; hand-written shapes do. A generator with those shapes is the next piece (passes-diff-2).
 - **The measure:** all passes together take a third of the operations off the two longer texts and win 24 % and 15 % natively, nothing on the third. The passes stay off by default until the final proofs.
 - **Read by a non-author,** three findings and three notes cured. Not run on amd64 yet: the kept check is in passes-sample.
+
+## 2026-12-23 18:18 UTC: OCaml's typer refuses what ocamlc refuses (oi-typer-1223)
+
+- **What was wrong:** the typer accepted programs that ocamlc 5.5.0 refuses, and refused some that it accepts: a class against its specification, a functor's classes at its instances, named type variables shared by a definition, the scope of `(type a)`, recursive aliases, a method's own variables. Such a wrong program ran here in silence.
+- **Cured by the rule of OCaml's own typer,** each case judged by ocamlc's verdict and signature. Of the review's 177 programs 9 wrong ones are now refused, 7 right ones accepted, 4 signatures corrected, none lost; of 116 new ones 28, 11 and 3, none lost. What ocamlc still refuses and this typer accepts is named in doc/ocaml/TYPER.md, sections 32 and 33: thirteen cases.
+- **No false refusal seen:** the standard library's 71 units have the same Lambda as before, byte for byte; the other libraries' 131 units build; 79 samples and 257 programs of OCaml's testsuite show no new refusal.
+- **A new weekly step,** ocaml-typer-repros: 69 programs, no toolchain. Its duration in the gate is not measured.
+- **Read by a non-author.** Open, older than this branch: a class whose parameter is its own self type overflows the stack at `new` (a right program refused), and the name `'_a` is accepted. Owed to the final proofs: the opam libraries and ocaml-ppx-expect.
+- **Correction to the entry of 18:14 UTC on passes-diff-1223:** "86 texts" is wrong. 64 texts went through every route, 18 of the 53 arm64 ones also natively, two more units through the planted faults only, and pass-spin adds its four cases.
