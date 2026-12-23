@@ -43,6 +43,10 @@ size_t strnlen(const char *, size_t) __asm__("my_strnlen");
 size_t strnlen(const char *s, size_t n) { (void)s; return n + 100; }
 extern size_t libs(const char *, size_t) __asm__("strnlen");
 
+/* a block's static object has the label's symbol too, and a declaration of the unit reaches it by that */
+extern volatile int block_symbol;
+static int read_block(void) { return block_symbol; }
+int block_static(void) { static volatile int count __asm__("block_symbol") = 5; return ++count; }
 int main(void) {
   extern int in_block(void) __asm__("bar_sym");
   extern int block_object __asm__("cnt_sym");
@@ -60,5 +64,6 @@ int main(void) {
   if (late() != 21 || use_late() != 21) return 6;
   char *volatile s = "abc";
   if (strnlen(s, 2) != 102 || libs(s, 9) != 3) return 7;
+  if (block_static() != 6 || block_symbol != 6 || block_static() != 7 || read_block() != 7) return 8;
   return 0;
 }

@@ -917,7 +917,9 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
   element's whole list: `{[0 ... 2] = {f (), 2}, [1].y = 9}` gives [1].x 0, where `{[0 ... 2] = {5, 2}, [1].y = 9}` gives 5.
 - The events carry it: `init-walk` gives no overridden event, and a range's have the metadata `:range`, the range's token: those of one
   token with the same value form are one evaluation. A reader that ignores the token evaluates once an element.
-- A constexpr object's value given whole goes the same way (test/c/judge/init-constexpr/). The link runs the constexpr objects'
+- A constexpr object's value given whole goes the same way (test/c/judge/init-constexpr/). In a static object's initializer it is the
+  value whatever the object's storage: an automatic one's, whose frame is not there when the initializer runs, is built in a static of
+  its own (`constexpr-static`; before, `constexpr struct q c = {5, 6}; static struct w s = {.q = c};` gave zeros in silence). The link runs the constexpr objects'
   initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
 
 Not gcc's yet: the order among the values that are left. gcc evaluates them in the members' order (`{.t = f (1), .h = f (2)}` calls f (2)
@@ -1128,7 +1130,9 @@ thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the s
   expression's, a nested function's goto to one. The checker gives each `__label__` whose name another block's or the
   function's own label has a name of its own, `L__N`, in the forms it checks and builds (`scope-labels`, before anything reads
   a label); a goto outside the block to a name only a block declares is "label 'L' used but not defined", every message in the
-  source's spelling, and the reader's forms and the print are untouched. test/c/run/local-labels.c.
+  source's spelling, and the reader's forms and the print are untouched. test/c/run/local-labels.c. **Not covered, refused**: a
+  `__label__` inside a type, whose forms are metadata the renaming does not walk: two array sizes, or two `typeof`, that use one
+  macro with a `__label__` (`int v[SZ (n)]; int w[SZ (n + 1)];`) are "jump into statement expression"; gcc takes them.
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 - **A longjmp resumes at its setjmp's statement** (the node program's `sj`, entered again by its code), never at the
@@ -1841,10 +1845,12 @@ cleanup-exit.c; judge_test's `cleanup-diagnostics`.
 `__bf16`, `_Float128x` and the `__sync_*` functions of an `__int128` were refused by name; an address space, the three pragmas
 above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
 an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
-redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. Still silent and no
-row of §14 (found by the same probes, not ruled): a declaration's asm name. The `scalar_storage_order` attribute was another:
-**ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). Loud since: an
-undefined weak function's reference (the link names it; gcc gives a null address, as an object's) and `__start_SEC` and
+redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. A declaration's asm
+name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"). The `scalar_storage_order` attribute was another:
+**ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). An
+undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's (before, `if (f)` took it for one, and only a
+corpus's link named it); the link decides it, where every definition is known (`weak-undefined?`; a function ci's natives have is
+defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Loud since: `__start_SEC` and
 `__stop_SEC` (the link names them). Refused by name since
 main's gcc 15.2 runs (after-tag 227, data/c276: gcc 0, ci 1 without a word; test/c/judge/refused-227/): the attribute
 `hardbool` on a declaration or a typedef ("the attribute hardbool"; its stored values are not built); an object put in
@@ -1908,7 +1914,12 @@ an object with external linkage goes by its symbol: its asm label's when a decla
 for the uses before it too, as gcc -O0's), else its name. So two C names of one symbol are one thing, in one unit or two; a library's
 function is reached by its symbol under any name, and linked for it; a C name that is another's symbol is not that one; an `alias`
 attribute and a file-scope asm name symbols; a program's own function of a library's name under another symbol leaves the library's in
-place. A label reaches the unit's own `static` function or object as well. Not modelled: a register variable's label is its register's
+place. A label reaches the unit's own `static` function or object as well, and a block's static object, which a declaration of the
+unit then reads by the symbol (it was a segmentation fault). A function gcc expands in place at every level is its builtin still, the
+label changing no call, only its address: `fabs`, `isnan`, `isinf`, `finite` and theirs of `float` and `long double`, `isdigit`, `isascii`,
+`toascii` and `abs`' (`in-place-builtins`: gcc 15.2's answers over 112 functions, each under a label, at -O0; the GNU ones in GNU modes
+alone, none under -fno-builtin). -O2 expands others (`floor`, `strlen`), which ci calls, as -O0. test/c/run/label-builtin.c. 
+Not modelled: a register variable's label is its register's
 (the asm forms'), and a label with a backslash in it is ignored. test/c/run/asm-label.c, test/c/judge/asm-label-units/.
 
 ## 8. Constants and literals
@@ -2102,7 +2113,9 @@ of a call) is a form there:
   spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One a macro's expansion made is placed at the
   invocation the same way when no token of the tree came of it (c-left-3-1223: `#define P _Pragma("...")`, `P`; before, it left no
   form); a line's several are executed, and stand, in their order (`_Pragma("pack(push, 1)") _Pragma("pack(2)")`, which cc's
-  preprocessor ran backwards). One among the arguments of an invocation that gave tokens is that invocation's text's alone (it was
+  preprocessor ran backwards). A `push_macro` or `pop_macro` is seen by the rest of its own line (c-left-3-1223; before, only by the
+  next, so `_Pragma("pop_macro(\"X\")") int x = X;` read the old X in silence): it is executed where the text or a replacement list has
+  it, and in a macro's argument after the argument is expanded, as gcc's (test/c/judge/pragma-operator/inline.c). One among the arguments of an invocation that gave tokens is that invocation's text's alone (it was
   printed twice). One the forms hold no place for (its macro gives a declaration's or a statement's tokens too, all of which stand
   at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
   `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.

@@ -687,7 +687,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Expansion (cc's expand and subst; [1] Spinellis, pp. 1-3)
 
-(declare parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
+(declare macro-pragma! parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
 
 (def ^:dynamic *paste-at*
   "Arbace: the invocation's macro name token while its replacement list is substituted: where gcc places a pasting error
@@ -762,7 +762,8 @@
                   v (expression c (toks w) true)]
               (ts-prepend ts [(num-tok t (str (uv (or v 0))))])
               (recur ts))
-            (= s "_Pragma") (do (parse-pragma c ts) (recur ts))
+            (= (.-ch t) :PRAGMA-NOW) (do (if outer (macro-pragma! c t s) (.add w t)) (recur ts))
+            (= s "_Pragma") (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
             (and hs (contains? hs s)) (when (= (ret) ::more) (recur ts))
             :else
             (let [m (macro c t s)]
@@ -1194,17 +1195,42 @@
   "A `_Pragma`'s control line, below the ones waiting: a line's operators (a macro's two, `_Pragma(\"pack(push, 1)\")
   _Pragma(\"pack(2)\")`) are executed in the order they are read, as gcc's (c-left-3-1223; cc's pushes run the last one first)."
   [^Cpp c v]
-  (let [waiting? (fn [x] (and (vector? x) (= 3 (count x)) (= :control (x 0)) (= :operator (x 2))))
+  (let [waiting? (fn [x] (and (vector? x) (<= 3 (count x)) (= :control (x 0)) (= :operator (x 2))))
         ^ArrayList s (.-stack c)]
     (if-not (waiting? (slot c TOS))
       (push! c v)
       (let [i (int (loop [i (.size s)] (if (and (pos? i) (waiting? (.get s (int (dec i))))) (recur (dec i)) i)))]
         (.add s i v)))))
 
+(declare pragma!)
+
+(defn- pragma-line
+  "The control line `#pragma TEXT`, its tokens at the token t."
+  [^Cpp c ^Tok t ^String text]
+  (let [f (lex/new-file "_Pragma_" (.getBytes text "ISO-8859-1"))
+        sc (lex/scanner f (fn [m] (eh c m)))]
+    (loop [acc [(Tok. \# "#" "" (.-pf t) (.-po t) nil nil)
+                (Tok. :IDENTIFIER "pragma" "" (.-pf t) (.-po t) nil nil)]]
+      (let [x (lex/scan0 sc)]
+        ;; Arbace: the end of the text ends the line (cc's loops forever on _Pragma(""))
+        (cond
+          (= (ch x) \newline) (conj acc x)
+          (= (ch x) :eof) (conj acc (Tok. \newline "\n" "" nil 0 nil nil))
+          :else (recur (conj acc x)))))))
+
+(defn- macro-pragma!
+  "A push_macro or pop_macro operator executed where the text has it, so that the next token of its line sees it; its control line then
+  gives the form alone."
+  [^Cpp c t text]
+  (let [line (pragma-line c t text)]
+    (pragma! c line)
+    (push-operator! c [:control line :operator :done])))
+
 (defn- parse-pragma
-  "cpp.parsePragma: _Pragma ( string-literal ) destringized (6.10.11) into a #pragma control line,
-  executed next (push-operator!)."
-  [^Cpp c ts]
+  "cpp.parsePragma: _Pragma ( string-literal ) destringized (6.10.11) into a #pragma control line, executed next (push-operator!). A
+  push_macro or pop_macro is executed at once (macro-pragma!) in the text itself or a replacement list (`outer`); in a macro's argument
+  it is the token given back, executed when the argument's expansion comes to the text, as gcc's CPP_PRAGMA (review-c-left-3-1223's prag1.c)."
+  [^Cpp c ts outer eval]
   (let [[^Tok t skip] (ts-peek-non-blank ts)]
     (ts-skip ts (inc (long skip)))
     (if-not (= (.-ch t) \()
@@ -1221,18 +1247,12 @@
             (ts-skip ts (inc (long skip)))
             (when-not (= (.-ch t3) \)) (eh c (str (pos-str t3) ": expected '('")))
             (let [s (-> (subs s 1 (dec (count s))) (.replace "\\\"" "\"") (.replace "\\\\" "\\"))
-                  _ (when (slot c MAIN-MADE) (slot! c EOF-NOPOS true))
-                  f (lex/new-file "_Pragma_" (.getBytes ^String s "ISO-8859-1"))
-                  sc (lex/scanner f (fn [m] (eh c m)))
-                  line (loop [acc [(Tok. \# "#" "" (.-pf t) (.-po t) nil nil)
-                                   (Tok. :IDENTIFIER "pragma" "" (.-pf t) (.-po t) nil nil)]]
-                         (let [x (lex/scan0 sc)]
-                           ;; Arbace: the end of the text ends the line (cc's loops forever on _Pragma(""))
-                           (cond
-                             (= (ch x) \newline) (conj acc x)
-                             (= (ch x) :eof) (conj acc (Tok. \newline "\n" "" nil 0 nil nil))
-                             :else (recur (conj acc x)))))]
-              (push-operator! c [:control line :operator]))))))))
+                  now? (re-find #"^\s*(?:push|pop)_macro\b" s)]
+              (when (slot c MAIN-MADE) (slot! c EOF-NOPOS true))
+              (cond
+                (and now? outer) (macro-pragma! c t s)
+                (and now? (not eval)) (Tok. :PRAGMA-NOW s "" (.-pf t) (.-po t) nil nil)
+                :else (push-operator! c [:control (pragma-line c t s) :operator])))))))))
 
 (defn- line-text
   "A directive's tokens as text, single spaces where the source has separators."
@@ -2313,13 +2333,13 @@
                         ;; item 414: a #line numbers the lines after it as it is executed, its numbering recorded too
                         ;; (arbace.repr.c/line-map, the checker's lines: one source)
                         [at n] (when (= verb "line") (line-executed! c line))]
-                    (when-not (= (count x) 3) (if n (record-directive! c line :next at :presumed n) (record-directive! c line)))
+                    (when-not (>= (count x) 3) (if n (record-directive! c line :next at :presumed n) (record-directive! c line)))
                     (case verb
                       "define" (define! c line)
                       "undef" (undef! c line)
                       "include" (include! c line false)
                       "include_next" (include! c line true)
-                      "pragma" (do (when (= (count x) 3)
+                      "pragma" (do (when (>= (count x) 3)
                                      (record! c {:directive "_Pragma" :pos (lex/tok-position (line 0)) :off (.-po ^Tok (line 0)) :file (some-> ^CFile (.-pf ^Tok (line 0)) .-name) :text (line-text line)}))
                                    ;; CS290 (a): a pragma of the re-entered copy, its place the stream's: the next token's; CS299 (a)
                                    ;; (the Mac VM's report 261): any file's but the main one's (whose pragmas the converter places by
@@ -2329,7 +2349,7 @@
                                                                 (#(and (not= % (slot c MAIN)) (not (.startsWith ^String % "<"))))))
                                      (.add ^ArrayList (slot c PRAGMAS)
                                            [(line-text (drop 2 line)) (when-let [^Included i (slot c INCLUDED)] (.-entry i))]))
-                                   (pragma! c line))
+                                   (when-not (= :done (nth x 3 nil)) (pragma! c line)))
                       ;; (cpp-read-tail: C++'s #line, [cpp.line]/3-5: a #line whose first token is neither a digit-sequence's
                       ;; pp-number nor a name a macro may replace matches no form of the directive; GCC's "\"\"_x\" after #line
                       ;; is not a positive integer", cpp0x/udlit-error1.C's `#line ""_x`; C's pp unchanged)
