@@ -1,0 +1,83 @@
+;; goi's interpreter tests: a nil that is an unsafe.Pointer, wherever one is written: a typed zero, so that its conversion to a uintptr
+;; is 0 and an interface that holds it is not nil (goi-nil-unsafe-1223: pyi's cyTraverse passes one, `f(nil, false, t)`).
+(ns go.t.nilunsafe (:require [arbace.go :as go]))
+(go/package main :path "main")
+(go/file "nilunsafe.go" :imports [[fmt "fmt"] [unsafe "unsafe"]])
+(go/type visitor (struct
+    ^{:tag (func [^unsafe/Pointer p ^any t])} Ref))
+
+(go/type holder (struct
+    ^{:tag unsafe/Pointer} p
+    ^{:tag int} n))
+
+(go/func direct ^uintptr [^unsafe/Pointer p] (conv uintptr p))
+(go/func result ^unsafe/Pointer [] nil)
+(go/func variadic ^uintptr [& ^{:tag (slice unsafe/Pointer)} ps]
+  (let [s (conv uintptr 0)]
+    (range [_ p ps]
+      (set! s + (conv uintptr p)))
+
+    s))
+
+(go/func two [^{:tag (func [^unsafe/Pointer p ^bool typed ^any t])} f] (f nil false 1))
+
+(go/func main []
+  (let [try (fn [^string name ^{:tag (func [] [uintptr])} f]
+        (defer ((fn []
+              (when [r (recover)] (!= r nil)
+                (fmt/Println name "panic" r)))))
+
+        (fmt/Println name (f)))]
+
+    (try "declared" (fn ^uintptr [] (let [^unsafe/Pointer p (zero unsafe/Pointer)] (conv uintptr p))))
+    (try "assigned" (fn ^uintptr [] (let [x 1 p (conv unsafe/Pointer (addr x))] (set! p nil) (conv uintptr p))))
+    (try "initialized" (fn ^uintptr [] (let [^unsafe/Pointer p nil] (conv uintptr p))))
+    (try "argument" (fn ^uintptr [] (direct nil)))
+    (try "closure's argument" (fn ^uintptr []
+        (let [^uintptr got 1]
+          (two (fn [^unsafe/Pointer p ^bool typed ^any t] (set! got (conv uintptr p))))
+          got)))
+
+    (try "field's function" (fn ^uintptr []
+        (let [^uintptr got 1
+            v (lit visitor :Ref (fn [^unsafe/Pointer p ^any t] (set! got (conv uintptr p))))]
+          ((.-Ref v) nil 1)
+          got)))
+
+    (try "result" (fn ^uintptr [] (conv uintptr (result))))
+    (try "converted" (fn ^uintptr [] (conv uintptr (conv unsafe/Pointer nil))))
+    (try "field" (fn ^uintptr [] (let [h (lit holder :p nil)] (conv uintptr (.-p h)))))
+    (try "field by place" (fn ^uintptr [] (let [h (lit holder nil 1)] (conv uintptr (.-p h)))))
+    (try "zero field" (fn ^uintptr [] (let [^holder h (zero holder)] (conv uintptr (.-p h)))))
+    (try "field assigned" (fn ^uintptr [] (let [h (addr (lit holder))] (set! (.-p h) nil) (conv uintptr (.-p h)))))
+    (try "slice" (fn ^uintptr [] (let [s (lit (slice unsafe/Pointer) nil)] (conv uintptr (aget s 0)))))
+    (try "made slice" (fn ^uintptr [] (conv uintptr (aget (make (slice unsafe/Pointer) 2) 1))))
+    (try "append" (fn ^uintptr [] (let [s (append (conv (slice unsafe/Pointer) nil) nil)] (conv uintptr (aget s 0)))))
+    (try "array" (fn ^uintptr [] (let [^{:tag (array 2 unsafe/Pointer)} a (zero (array 2 unsafe/Pointer))] (conv uintptr (aget a 1)))))
+    (try "map" (fn ^uintptr [] (let [m (lit (map int unsafe/Pointer) [1 nil])] (+ (conv uintptr (aget m 1)) (conv uintptr (aget m 2))))))
+    (try "map assigned" (fn ^uintptr [] (let [m (lit (map int unsafe/Pointer))] (aset m 1 nil) (conv uintptr (aget m 1)))))
+    (try "channel" (fn ^uintptr [] (let [c (make (chan unsafe/Pointer) 1)] (>! c nil) (conv uintptr (<! c)))))
+    (try "closed channel" (fn ^uintptr [] (let [c (make (chan unsafe/Pointer))] (close c) (conv uintptr (<! c)))))
+    (try "variadic" (fn ^uintptr [] (variadic nil nil)))
+    (try "compared" (fn ^uintptr []
+        ^{:go/breaks [[3 71]]} (let [p (result)]
+          (when (and (== p nil) (== nil p))
+            (return 0))
+
+          1)))
+
+    (try "interface" (fn ^uintptr []
+        (let [^any a (result)]
+          (when (== a nil)
+            (return 1))
+
+          (conv uintptr (assert unsafe/Pointer a)))))
+
+    (try "switch" ^{:go/breaks [[3 85]] :go/end 86} (fn ^uintptr []
+        (switch [p (result)] p
+          (case [nil]
+            (return 0)))
+
+        1))
+
+    (try "assertion failed" (fn ^uintptr [] (let [^any a 1 (values p _) (assert unsafe/Pointer a)] (conv uintptr p))))))
