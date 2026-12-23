@@ -31182,3 +31182,41 @@ Decisions (built as recommended, not ruled):
   2026-12-23 ruling, for want of dynamic constants, which A10b gives). Stage 0's world has neither EnumDesc nor ClassDesc.of's
   resolution of a class by name, so (b) is NoClassDefFoundError there; (a) gives java 26's answer on javac's own class files.
   Recommendation: (a); main allows it in (2026-12-23), as built, not ruled by the user.
+
+### 49.9 Annotations and Class.forName by a computed name (CRS23 A10c)
+
+Rows 9 and 10 of the leftovers (2026-12-23). What jrt's reflection already had decides the slice: its annotation data (the lines
+`arbace.classes.annot` writes for the Java crop's classes and b2j for its lifted ones: T, M, C, F, P, D, Y with N;
+go/arbace/jrt/annotation.ae, classdata.ae) and every lookup on it (getAnnotation, getAnnotations, getDeclaredAnnotations,
+isAnnotationPresent, getParameterAnnotations, Method.getDefaultValue, @Inherited, an annotation's members, toString, equals and
+hashCode, IncompleteAnnotationException) are unchanged; what is new is the data of a class file the core lowers.
+
+- **Row 9, the core** (`arbace.kernel.jvmeval`'s `annotation-lines`, under reflect-data's lines): a class file's
+  RuntimeVisibleAnnotations of the class, its methods, constructors and fields (T, M, C, F), RuntimeVisibleParameterAnnotations
+  (P), AnnotationDefault (D) and RuntimeVisibleTypeAnnotations outside Code (Y, their constants N) are built, b2j's encoding
+  written again (the core loads no crop namespace; a supertype's and a throws clause's index, which arbace.kernel.jvm's unit
+  writes as the class's name, is the name's index again among the class's interfaces and the method's Exceptions). Element values of every kind: the primitives, String, Class (a primitive's,
+  void's, an array's), an enum constant, a nested annotation and arrays of them; an empty array's component the element's return
+  type (the program's annotation type by its class file, another by reflection). Not reflected, as the JVM reflects none of them:
+  RuntimeInvisibleAnnotations, RuntimeInvisibleParameterAnnotations and RuntimeInvisibleTypeAnnotations (CLASS retention, JVMS
+  4.7.17-4.7.21), and the type annotations of a Code attribute (targets 0x40 up). Left out, as jdk26u's AnnotationParser leaves
+  it: an annotation in a visible attribute whose type is not RUNTIME-retained (no Retention, or CLASS or SOURCE), the program's
+  type by its class file and another by reflection, one found in neither skipped. A record's component annotations (A) are not
+  built: the core carries no Record attribute (b2j-known's class-attributes). b2j-known's type-annotations entry is gone: the
+  fixture passes on the core.
+- **Row 9, b2j** (`arbace.jvm.b2j.attrs`): the same retention rule (a type of the class path by its class file, `code/peer`), and
+  an empty array's component by the annotation type's class file when it is the class path's (it was reflection's on a class not
+  yet defined: Object, so `String[] empty()` gave an Object[] and ClassCastException).
+- **Row 10, b2j** (`arbace.jvm.b2j.code`, `Rt/forName`): `Class.forName(String)` is lifted as `forName(name, true, the caller's
+  loader)` (jdk26u's Class.forName), and both forms call `Rt/forName`, which asks the loader b2j lifts with (RT.baseLoader,
+  bin/b2j run's) for a class the given loader does not find when that loader is the caller's own: on an executable without the
+  application loader's class path definer (stage 0) a lifted class answers getClassLoader with the application loader, whose
+  registry holds only the classes defined so far, and jrt's one-argument forName asks that registry alone. The 1-argument form
+  initializes, the 3-argument form as its argument says; a class the class path lacks is ClassNotFoundException naming it.
+  jvm-eval's b2j route loads the entry class as bin/b2j run does (`b2j/load-main`: its classes lifted as they are loaded) where it
+  lifted define-path's closure of the names the class files hold, which no name made at run time reaches.
+- **The programs** `annotations` (test/core/kernel/jvm_eval/an.ae) and `forname-own` (fo.ae), their expected results java 26's
+  (main's run), judged on the core and, marked `:b2j`, on b2j's route too (a result that differs fails; the other programs' b2j
+  and JVM results stay the judge's own lines). The JVM crop's runner on stage 0 gives AnnotationFormatError for every annotation
+  of `annotations`, its own line. Controls: `jvm-annotations` (no line carried), `jvm-retention` (every visible one kept), and on
+  b2j's route (a control's third element `:b2j`, read by b2j's code) `b2j-retention` and `b2j-forname` (forName lifted as it is).

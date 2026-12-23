@@ -43,6 +43,7 @@
             [arbace.kernel.javaklass :as jk]
             [arbace.kernel.clojure :as kc]
             [arbace.classes.interp :as interp]
+            [arbace.classes.annot :as annot]
             [arbace.repr.jvm :as jvm]
             [arbace.repr.jvm.full :as full]
             [arbace.repr.jvm.symbolic :as sym]
@@ -70,7 +71,7 @@
       (or (#'full/mutf8-decode b 0 (alength b)) (refuse :const "a string no modified UTF-8 holds: " (pr-str s))))
     s))
 
-(declare box-of reflect-data as-desc)
+(declare box-of reflect-data as-desc annotation-lines retention-of)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the counts: {[FAMILY :lowered|:refused] N}
@@ -1825,10 +1826,176 @@
                     (for [fd (:fields d) :let [[sg] (attr (:attrs fd) 'Signature)] :when sg]
                       (str "G F " (:name fd) " " sg))
                     (for [m (:methods d) :let [ts (attr (:attrs m) 'Exceptions)] :when (seq ts)]
-                      (str "E " (key m) (apply str (map #(str " " (bin %)) ts)))))))]
+                      (str "E " (key m) (apply str (map #(str " " (bin %)) ts))))))
+                (when-not (ctl? "jvm-annotations") (annotation-lines cattrs d cn key)))]
     {:member (when (= nesting :member) [(cname (str o)) (str n)])
      :permits (when refl? (some->> (attr cattrs 'PermittedSubclasses) seq (mapv #(cname (str %)))))
      :lines (when (seq lines) (str/join "\n" lines))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the annotations reflection reads (CRS23 A10c, row 9 of the leftovers; doc/core/SPEC.md §49.9): a class file's
+;; RuntimeVisibleAnnotations of the class, its methods, constructors and fields, its methods' RuntimeVisibleParameterAnnotations,
+;; an annotation type's AnnotationDefault and the RuntimeVisibleTypeAnnotations, as the lines jrt's annotation data decodes
+;; (go/arbace/jrt/annotation.ae's format: T, M, C, F, P, D; classdata.ae's Y and N), which javaklass's declaration carries as
+;; it does for the Java crop's classes; jrt's reflection (getAnnotation, getAnnotations, getDeclaredAnnotations,
+;; isAnnotationPresent, getParameterAnnotations, getDefaultValue, @Inherited, toString, equals and hashCode) is unchanged.
+;; The Runtime*Invisible* attributes are CLASS-retained (JVMS 4.7.17), never reflected; an annotation of a type whose retention
+;; is not RUNTIME is left out of a visible one as the JDK's AnnotationParser leaves it (jdk26u, parseAnnotations2). The
+;; encoding is b2j's (arbace.jvm.b2j.attrs, the crop's route), written again here: the core does not load the crop's
+;; namespaces. The control jvm-annotations: none carried; jvm-retention: every visible one kept.
+
+(defn- retention-of
+  "The RetentionPolicy's name a class's attributes cattrs give it (its RuntimeVisibleAnnotations' Retention), nil when none."
+  [cattrs]
+  (some (fn [[t & pairs]]
+          (when (= "Ljava/lang/annotation/Retention;" (str t))
+            (some (fn [[n [k _ c]]] (when (and (= "value" (str n)) (= "e" (str k))) (str c))) pairs)))
+        (some #(when (and (seq? %) (= 'RuntimeVisibleAnnotations (first %))) (rest %)) cattrs)))
+
+(defn- runtime-retained?
+  "Whether the annotation type of descriptor desc is RUNTIME-retained (AnnotationType's retention, CLASS without a Retention):
+  a program's class by its class file, another by the world's reflection; false for a type found in neither (AnnotationParser
+  skips an annotation whose type it cannot load)."
+  [^String desc]
+  (or (ctl? "jvm-retention")
+      (let [n (cname (subs desc 1 (dec (count desc))))]
+        (if-let [h (get *hier* n)]
+          (= "RUNTIME" (:retention h))
+          (try (let [r (.getAnnotation (Class/forName n) java.lang.annotation.Retention)]
+                 (and (some? r) (= "RUNTIME" (.name ^Enum (.value ^java.lang.annotation.Retention r)))))
+               (catch Throwable _ false))))))
+
+(defn- ann-component
+  "The component descriptor of an annotation element's array value xs: its first element's kind, else the element's return
+  type (the program's annotation type by its class file, another by reflection), else Object."
+  [^String ann-desc elem xs]
+  (or (when-let [[t a] (first xs)]
+        (case (str t)
+          ("B" "C" "I" "S" "Z" "J" "F" "D") (str t)
+          "s" "Ljava/lang/String;"
+          "c" "Ljava/lang/Class;"
+          "e" (str a)
+          "@" (str (first a))
+          nil))
+      (let [n (cname (subs ann-desc 1 (dec (count ann-desc))))
+            pre (str elem "()[")]
+        (if-let [h (get *hier* n)]
+          (some (fn [^String k] (when (str/starts-with? k pre) (subs k (dec (count pre))))) (:methods h))
+          (try (desc-of-class (.getComponentType (.getReturnType (.getDeclaredMethod (Class/forName n) (str elem) (make-array Class 0)))))
+               (catch Throwable _ nil))))
+      "Ljava/lang/Object;"))
+
+(declare enc-annotation)
+
+(defn- enc-ev
+  "An element value [TAG ...] of the class file (arbace.repr.jvm.symbolic's) as jrt's VALUE."
+  [ann-desc elem [t a & more :as v]]
+  (case (str t)
+    "Z" (if (zero? (long a)) "Z0" "Z1")
+    ("B" "S" "C" "I" "J") (str t (long a))
+    "F" (str "F" (unchecked-int (Long/parseLong (str a) 16)))
+    "D" (str "D" (.longValue (BigInteger. (str a) 16)))
+    "s" (annot/enc-string (str a))
+    "c" (str "c" (cname (str a)))
+    "e" (str "e" (cname (str a)) (first more))
+    "@" (enc-annotation a)
+    "[" (let [xs (rest v)]
+          (apply str "[" (cname (ann-component ann-desc elem xs)) " " (count xs) (map #(str " " (enc-ev ann-desc elem %)) xs)))))
+
+(defn- enc-annotation
+  "An annotation [DESC [NAME VALUE] ...] as jrt's ANN: @DESC N NAME VALUE ..."
+  [[d & pairs]]
+  (apply str "@" (cname (str d)) " " (count pairs) (for [[n v] pairs] (str " " n " " (enc-ev (str d) (str n) v)))))
+
+;; the type annotations: b2j's Y records with their pool's N records (arbace.jvm.b2j.attrs, jrt's TypeAnnotationData)
+
+(defn- ta-index!
+  "The index of pool entry [tag v] in pool (an atom {:next i :index {} :entries []}), added when new; a :j or :d takes two."
+  [pool tag v]
+  (or (get-in @pool [:index [tag v]])
+      (let [i (:next @pool)]
+        (swap! pool #(-> % (update :entries conj [tag v]) (assoc-in [:index [tag v]] i)
+                         (assoc :next (+ i (if (#{:j :d} tag) 2 1)))))
+        i)))
+
+(defn- ta-u1 [^java.io.ByteArrayOutputStream out v] (.write out (int (bit-and (long v) 0xFF))))
+(defn- ta-u2 [out v] (ta-u1 out (bit-shift-right (long v) 8)) (ta-u1 out v))
+
+(declare ta-ann)
+
+(defn- ta-value [out pool [t a & more :as v]]
+  (ta-u1 out (int (.charAt (str t) 0)))
+  (case (str t)
+    ("Z" "B" "S" "C" "I") (ta-u2 out (ta-index! pool :i (long a)))
+    "J" (ta-u2 out (ta-index! pool :j (long a)))
+    "F" (ta-u2 out (ta-index! pool :f (long (unchecked-int (Long/parseLong (str a) 16)))))
+    "D" (ta-u2 out (ta-index! pool :d (.longValue (BigInteger. (str a) 16))))
+    ("s" "c") (ta-u2 out (ta-index! pool :u (str a)))
+    "e" (do (ta-u2 out (ta-index! pool :u (str a))) (ta-u2 out (ta-index! pool :u (str (first more)))))
+    "@" (ta-ann out pool a)
+    "[" (let [xs (rest v)] (ta-u2 out (count xs)) (doseq [x xs] (ta-value out pool x)))))
+
+(defn- ta-ann [out pool [d & pairs]]
+  (ta-u2 out (ta-index! pool :u (str d)))
+  (ta-u2 out (count pairs))
+  (doseq [[n v] pairs] (ta-u2 out (ta-index! pool :u (str n))) (ta-value out pool v)))
+
+(defn- type-anns-hex
+  "The RuntimeVisibleTypeAnnotations info of attributes as (num_annotations, each type_annotation: JVMS 4.7.20) as hex, its
+  constants in pool; nil when there is none (a Code attribute's targets, 0x40 up, are never here). names: the class names the
+  unit writes for a supertype's (0x10) and a throws clause's (0x17) index, in the order of the class's interfaces and the
+  method's Exceptions (arbace.kernel.jvm names them), each a name's index again."
+  [pool as names]
+  (let [tas (remove (fn [[tt]] (>= (long tt) 0x40))
+                    (some #(when (and (seq? %) (= 'RuntimeVisibleTypeAnnotations (first %))) (rest %)) as))]
+    (when (seq tas)
+      (let [out (java.io.ByteArrayOutputStream.)]
+        (ta-u2 out (count tas))
+        (doseq [[tt info path ann] tas
+                :let [info (if (string? (first info))
+                             (let [i (.indexOf ^java.util.List (vec (map #(cname (str %)) names)) (cname (first info)))]
+                               (when (neg? i) (refuse :annotation "a type annotation's " (first info) " in none of " (pr-str names)))
+                               [i])
+                             info)]]
+          (ta-u1 out tt)
+          (case (int tt)
+            (0x00 0x01 0x16) (ta-u1 out (first info))
+            (0x10 0x17) (ta-u2 out (first info))
+            (0x11 0x12) (do (ta-u1 out (first info)) (ta-u1 out (second info)))
+            (0x13 0x14 0x15) nil)
+          (ta-u1 out (count path))
+          (doseq [[k a] path] (ta-u1 out k) (ta-u1 out a))
+          (ta-ann out pool ann))
+        (apply str (map #(subs (Integer/toHexString (+ 0x100 (bit-and (long %) 0xFF))) 1) (.toByteArray out)))))))
+
+(defn- annotation-lines
+  "The annotations' lines of a class: cattrs its attributes, d the unit's declaration with its members' attrs, key a member's
+  head (\"M NAME DESC\" or \"C DESC\", reflect-data's)."
+  [cattrs d cn key]
+  (let [attr (fn [as nm] (some #(when (and (seq? %) (= nm (first %))) (rest %)) as))
+        vis (fn [as] (for [a (attr as 'RuntimeVisibleAnnotations) :when (runtime-retained? (str (first a)))] (enc-annotation a)))
+        ms (remove #(= "<clinit>" (:name %)) (:methods d))
+        pool (atom {:next 1 :index {} :entries []})
+        ys (doall
+             (concat
+               (when-let [h (type-anns-hex pool cattrs (:interfaces d))] [(str "Y T " h)])
+               (for [m ms :let [h (type-anns-hex pool (:attrs m) (attr (:attrs m) 'Exceptions))] :when h] (str "Y " (key m) " " h))
+               (for [f (:fields d) :let [h (type-anns-hex pool (:attrs f) nil)] :when h] (str "Y F " (:name f) " " h))))]
+    (concat
+      (for [a (vis cattrs)] (str "T " a))
+      (for [m ms
+            line (concat
+                   (for [a (vis (:attrs m))] (str (key m) " " a))
+                   (let [k (key m) pk (if (= "<init>" (:name m)) (str "<init> " (subs k 2)) (subs k 2))]
+                     (for [[i pas] (map-indexed vector (attr (:attrs m) 'RuntimeVisibleParameterAnnotations))
+                           a pas :when (runtime-retained? (str (first a)))]
+                       (str "P " pk " " i " " (enc-annotation a))))
+                   (when-let [[dv] (attr (:attrs m) 'AnnotationDefault)]
+                     [(str "D " (:name m) " " (enc-ev (str "L" (str/replace cn "." "/") ";") (:name m) dv))]))]
+        line)
+      (for [f (:fields d) a (vis (:attrs f))] (str "F " (:name f) " " a))
+      (when (seq ys)
+        (concat (for [[tag v] (:entries @pool)] (str "N " (name tag) " " (if (= :u tag) (annot/enc-string v) v))) ys)))))
 
 (defn class-unit
   "Class file bytes b lowered (arbace.kernel.jvm's unit, printed and read back) and lowered again: lower-unit's."
@@ -1879,7 +2046,10 @@
    "call-site-shapes" {:fixture "sh.ae" :entry ["Shr" "run" [] []]}
    "javac-enum-switch" {:fixture "en.ae" :entry ["Enr" "run" [] []]}
    "linkage-edges" {:fixture "le.ae" :entry ["Ler" "run" [] []]}
-   "last-look" {:fixture "ql.ae" :entry ["Qr" "run" [] []]}})
+   "last-look" {:fixture "ql.ae" :entry ["Qr" "run" [] []]}
+   ;; A10c (§49.9): b2j's route judged too (:b2j), the rows' b2j part (annotations' retention and empty arrays, forName)
+   "annotations" {:fixture "an.ae" :entry ["Kr" "run" [] []] :b2j true}
+   "forname-own" {:fixture "fo.ae" :entry ["Fo" "run" [] []] :b2j true}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -1926,7 +2096,8 @@
                           :methods (set (map (fn [[_ {:keys [name desc]}]] (str name desc)) ms))
                           :mflags (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name desc) (long access)]) ms))
                           :fields (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name ":" desc) (long access)]) fs))
-                          :nest (cname (str (or nh (:this h))))}]))
+                          :nest (cname (str (or nh (:this h))))
+                          :retention (retention-of (sect 'attrs))}]))
         us (binding [*enums* enums *hier* hier] (mapv (fn [[_ b]] (class-unit b crop)) bs))]
     (alter-var-root #'j/*root* (constantly root))
     (jk/republish! (:ks (j/load-units! (mapv :text us) resolver)))
@@ -1944,7 +2115,9 @@
 
 (defn run-b2j
   "Program p's result by b2j's route (arbace.jvm.b2j: the lifted classes on the Java forms' interpreter), its class files
-  written under their names to a directory of TMPDIR's."
+  written under their names to a directory of TMPDIR's and loaded as bin/b2j run loads a main class (load-main: by the
+  application class loader, each class lifted as it is loaded; A10c: define-path's closure of the names the class files hold
+  missed a class named at run time alone). A refusal exits with status 3, its line on stderr."
   [root dir p]
   (require 'arbace.jvm.b2j)
   (let [bs (program-bytes root dir p)
@@ -1953,11 +2126,9 @@
             (.mkdirs (.getParentFile f))
             (java.nio.file.Files/write (.toPath f) b (make-array java.nio.file.OpenOption 0)))
         [cn mn ps args] (:entry (programs p))
-        r ((resolve 'arbace.jvm.b2j/define-path) (str cp) [cn])]
+        c ((resolve 'arbace.jvm.b2j/load-main) (str cp) cn)]
     (try
-      (if (seq (:refused r))
-        (str "refused: " (pr-str (:refused r)))
-        (invoke (get (:classes r) cn) mn ps args))
+      (invoke c mn ps args)
       (finally (doseq [^java.io.File f (reverse (file-seq cp))] (.delete f))))))
 
 (defn run-jvm
@@ -2212,7 +2383,8 @@
          (first (k/read-forms (slurp (str root "/" fixtures-dir "/expected.edn"))))))
 
 (def controls
-  "The negative controls (ARBACE_CORE_CONTROL), each the program it breaks and what its result must name."
+  "The negative controls (ARBACE_CORE_CONTROL), each the program it breaks and what its result must name; a third element :b2j
+  runs the program by b2j's route (run-b2j), whose code reads the control (A10c)."
   {"jvm-stack-map" ["hello" "ClassCastException"]
    "jvm-range" ["hello" "NullPointerException"]
    "jvm-switch-default" ["plain49" "no case"]
@@ -2272,7 +2444,14 @@
    ;; an enum constant label matched in a class without values()
    "jvm-enum-values" ["call-site-shapes" ",0|4|1|2|3,"]
    ;; a method handle's kind's linkage left to the lookup: a Methodref of an interface found
-   "jvm-ldc-link" ["linkage-edges" ",(CharSequence)int,"]})
+   "jvm-ldc-link" ["linkage-edges" ",(CharSequence)int,"]
+   ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
+   "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
+   "jvm-retention" ["annotations" ",true/true/true/3/3,"]
+   ;; b2j's route (a third element :b2j, the control read by b2j's own code): a CLASS-retained annotation kept; Class.forName
+   ;; lifted as it is, jrt's registry alone
+   "b2j-retention" ["annotations" ",true/true/true/3/3," :b2j]
+   "b2j-forname" ["forname-own" "java.lang.ClassNotFoundException: FoX" :b2j]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
@@ -2295,8 +2474,14 @@
             :let [w (get want p) c (get rs [p "core"])]]
       (say (and (some? c) (= c w)) (str p " core: " (pr-str c) (when (not= c w) (str ", expected " (pr-str w)))))
       (doseq [j ["b2j" "jvm"] :let [v (get rs [p j] ::absent)] :when (not= v ::absent)]
-        (vswap! out conj (str "        " p " " j ": " (cond (= v c) "agrees" (= v w) "gives the expected result, the core does not"
-                                                         :else (str "differs (the judge's own failure): " (pr-str v)))))))
+        (if (and (= j "b2j") (:b2j (programs p)))
+          (say (= v w) (str p " b2j: " (pr-str v) (when (not= v w) (str ", expected " (pr-str w)))))
+          (vswap! out conj (str "        " p " " j ": " (cond (= v c) "agrees" (= v w) "gives the expected result, the core does not"
+                                                           :else (str "differs (the judge's own failure): " (pr-str v))))))))
+    ;; a program whose b2j route is judged (:b2j) has its b2j result where the judges ran (any b2j result)
+    (when (some (fn [[_ r]] (= r "b2j")) (keys rs))
+      (doseq [p (sort (keys programs)) :when (and (:b2j (programs p)) (contains? rs [p "core"]) (not (contains? rs [p "b2j"])))]
+        (say false (str p " b2j: no result, its route judged (:b2j)"))))
     (doseq [[c [p why]] (sort controls) :let [v (get cs c)] :when v]
       (say (and (not= v (get want p)) (str/includes? (str v) why))
            (str "control " c " (" p "): " (pr-str v) " must differ from " (pr-str (get want p)) " and name " why)))
@@ -2339,8 +2524,8 @@
                                 (get-in r [:counts ["method" :lowered]] 0) " lowered, " (get-in r [:counts ["method" :refused]] 0) " refused"))
                   (flush))
     "control" (let [[dir c] args
-                    p (first (controls c))
-                    r (try (run-core root dir p) (catch Throwable e (str "error: " e)))]
+                    [p _ route] (controls c)
+                    r (try (if (= :b2j route) (run-b2j root dir p) (run-core root dir p)) (catch Throwable e (str "error: " e)))]
                 (println (str "control " c ": " (pr-str r))) (flush) (System/exit 0))
     "judge" (let [[ok ls] (judge root (mapcat #(str/split-lines (slurp %)) args))]
               (doseq [l ls] (println l))
