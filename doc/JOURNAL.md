@@ -1800,3 +1800,12 @@ Decisions CRS23-A8-B21 to B23 are built as recommended, not ruled.
 - **Found outside:** the RISC-V and arm64 emulators differ from Linux on `mprotect` over a hole and on `write` from a forbidden page; their cure is in work (emu-protect-1223).
 
 Decision CRS23-A5-B22 is built as recommended, not ruled.
+
+## 2026-12-23 08:16 UTC: Safe C library functions in the printed Rust, and the last three mutants of a mixed program's Haskell (idiom-ops-1223, hs-quintet-1223)
+
+- **`safe fn`:** `abort`, `exit`, `raise` and the functions of mathematics are declared safe in the Rust printed from C, so a call needs no unsafe block. The rule: defined for every value of the scalar arguments, and nothing written through a pointer the function kept. `abs` and `labs` are out: the absolute value of the smallest integer is undefined.
+- **A dereference bound to a name is the pointer itself:** `let q = V` where it was `unsafe { &raw mut *V }`, which rustc called needless.
+- **Over the record's 156 translated programs:** unsafe operations 7,226 to 7,037, blocks 5,173 to 4,976, unsafe functions 847 to 840, needless unsafe blocks 20 to 3.
+- **rustc 1.99.1 and gcc 15.2** agree on six programs, debug and -O, without a needless unsafe block.
+- **Haskell inside a mixed program:** three planted faults of the compiler (a thunk being entered not marked, a handler's frame popped twice, no test of the depth before a direct call) were owed, since no row reached them. Three small Haskell functions, called from Scheme, reach them now, and each fault is caught at its own row; the compiler needed no cure.
+- **Both read by the main session,** no finding. **Owed at the final head:** the compiled mixed programs whole, and on arm64; c2r's controls whole.
