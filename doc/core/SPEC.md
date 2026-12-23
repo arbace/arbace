@@ -31583,7 +31583,7 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 
 `bin/core-kernel asm-flat-sample` (`arbace.kernel.asm.run check`; the gate's `core-asm-flat-sample`, `:full`), `asm-flat` for every program. Arbace's assembler
 and linker build each program; the unit is lowered, its segments mapped by whole pages as the kernel maps them (the file's header is there too), CR3's evaluator runs it on a
-stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector. System calls are the
+stack of 8 MiB with `argc` 1, the name `program`, no environment and the auxiliary vector's five words of §44.11. System calls are the
 judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others trap by name.
 
 `test/core/kernel/mach-flat-riscv64.edn` says what each must give:
@@ -31591,8 +31591,8 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
 - **`mach-riscv64-state.s`**: eight functions, each called with every register seeded; the 31 registers and 32 words of memory each leaves are held to
   rv64i's (`mach-riscv64-state.txt`), a difference named by function and register.
 - **`mach-riscv64-float.s`**: 440 results of float operations in the default mode, bit for bit rv64i's (`mach-riscv64-float.txt`).
-- **rv64i's 44 programs**: 29 end as their header says, those of floats in every mode with their exceptions among them; 4 end by the same trap with the core's one status; 3 use a system
-  call that is not handed on (`clone`, `openat`, `futex`); 1 runs its handler of a kill and traps at the next signal, a fault's (`linux-signal`, §44.10); 2 hold an instruction as data; 1 stores into `.rodata`, a trap here by its name; 4 are refused for D4.
+- **43 of rv64i's 44 programs** (`linux-tmp` writes `/tmp`, the host's own here; `mach-riscv64-files` makes its calls in the judge's directory): 29 end as their header says, those of floats in every mode with their exceptions among them; 4 end by the same trap with the core's one status; 2 use a system
+  call that is not handed on (`clone`, `futex`); 1 runs its handler of a kill and traps at the next signal, a fault's (`linux-signal`, §44.10); 2 hold an instruction as data; 1 stores into `.rodata`, a trap here by its name; 4 are refused for D4.
 - twenty-six programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
   held to a length, `:lines`), a call that is its section's last instruction, whose callee reads the return address, and `mach-riscv64-edges`, thirteen checks
   one after another that no other program makes; and six that must trap by name: a function that returns elsewhere, a section whose last instruction goes on into
@@ -31773,6 +31773,39 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 - **The judge**: a program of the file that its assembler or linker refuses is one failure named with build-tests' class ("not built:
   assemble-error, ..."), the others judged all the same, never the end of `check ... all`; riscv64's `mach-riscv64-noasm`,
   `[:refused "assemble-error" ...]`, holds it.
+
+### 44.11 Real programs on riscv64 (mach-real-riscv64-1223)
+
+zlib 1.2.11's `example` and `minigzip`, whole programs with musl 1.2.6, run as lowered riscv64 machine code: their 14 cases (2 and 12) give the
+status, stdout, stderr and files of the reference, 139,192 bytes compared, none different.
+
+- **The program**: `bin/lib/core/mach-real-riscv64 OUT.elf FILE.c... [-- CC-FLAG...]` compiles with the pinned clang 23.1.5 (`-march=rv64gc -O2`, static) to
+  assembly, assembles with `+relax` and links, relaxed, with the members it needs of the committed packs of musl and compiler-rt (`test/asm/rv64i/packs/`):
+  Arbace's assembler and linker, no download. The program is then lowered (`arbace.kernel.asm.real lower`) and judged by `bin/lib/core/mach-real ... --under "bin/rv64i run"`.
+- **The reference is no processor**: this host has no riscv64 and no qemu, so it is `rv64i`, our RISC-V crop's emulator, which the summary's line names. It shares crt's Linux
+  with the evaluator, so a fault of crt's would be seen by neither; but zlib's outputs do not depend on the instruction set, and all 14 equal, byte for byte, those
+  of the same C compiled for amd64 and run on this host's processor. An emulator's own words on stderr are the row `harness`, never the program's.
+- **The census**: `example` 265 functions and 24,684 instructions, `minigzip` 284 and 24,664, none without a row in the table. Lowered: 180 functions and 387,998 lines (32.6 MB),
+  170 and 346,696 (29.0 MB), nothing refused, 3.7 GB at most.
+- **What it found**, two classes, both of the judge's harness and none of an instruction's meaning:
+  - *a wrong value, silently*: the auxiliary vector was empty. musl takes its page size from AT_PAGESZ on riscv64 and arm64 (on amd64 it is a constant), so `malloc` asked
+    `mmap` for 0 bytes and returned NULL; and a program's thread-local storage would have started as zeros, AT_PHDR missing. AT_PHDR (where a segment maps the headers),
+    AT_PHENT, AT_PHNUM, AT_PAGESZ and AT_ENTRY stand there now for every program and instruction set (`mach-riscv64-auxv`; control `:no-auxiliary`).
+  - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`); and, for the program below, `mremap`, `fcntl` and
+    `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's). `readv`'s buffers are each held off what
+    the program may not write, as `read`'s one is (`mach-riscv64-readvtext`; control `:calls-anywhere`).
+- **What stops the next programs**: `longjmp` ends by "the return address is not the call's", since a lowered function returns only to its caller; Lua's errors and coroutines need it.
+- **Floats**, which zlib has none of: a C program of our own (not kept: 69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
+  thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
+  and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
+- **Every instruction set's judge**: the auxiliary vector's 70 lines are in every program's text, so the lengths `:lines` holds moved by as much (arm64's `mach-arm64-identity`), riscv64's by 369
+  with its calls.
+
+| decision | built, not ruled | instead | why |
+|---|---|---|---|
+| CRS23-RV-B1 | the auxiliary vector holds five words; AT_RANDOM, AT_HWCAP, AT_SECURE and the rest are not there | all of Linux's | the five are facts of the file and the page; AT_RANDOM's bytes would differ between the sides |
+| CRS23-RV-B2 | `linux-tmp` leaves the judge | run it, writing the host's `/tmp`; a map of `/tmp` as rv64i's | a check writes only below its own directory; the evaluator maps no path |
+| CRS23-RV-B3 | the reference is our emulator, named so in each summary | none until a processor is there | with a processor of another instruction set beside it where the output cannot depend on it |
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
