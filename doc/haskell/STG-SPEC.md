@@ -19,6 +19,7 @@ Words: **the helper** is `tools/hsdump` (repr/haskell's, HES4 (a)); **GHC** the 
 
 Contents: 1 Principles · 2 The module · 3 Names · 4 Representations · 5 Literals · 6 Bindings and right-hand sides ·
 7 Expressions · 8 Data constructors · 9 Core forms · 10 The checklist · 11 What the forms leave out · 12 Choices ·
+13 The primops' check ·
 Appendix A: a worked example.
 
 ## 1. Principles
@@ -359,6 +360,45 @@ The heads, by place: top level `stg/module` `stg/data` `string` `bind` `rec`; in
 - **STG-S13** A representation-polymorphic type's REPS are `:rp` (§4) rather than a failure: GHC's own code
   generator never asks for them, so they are binders and fields no code moves; hsi treats one as a run-time class.
 
+
+## 13. The primops' check (hs-prim-1223)
+
+hsi's primops against GHC's answers, program by program, as a check (`bin/hsi prim`, `bin/lib/hsi/prim`). Its data,
+`test/haskell/prim/`:
+
+- six programs, `PrimInt.hs` (Int#, Word#, their carries, products and quotients), `PrimSized.hs` (Int8# to Word64#),
+  `PrimBits.hs` (popCnt, clz, ctz, byteSwap, bitReverse, pdep, pext, the shifts), `PrimFloat.hs` (Float#, Double#, the
+  conversions, decode, fma), `PrimBytes.hs` (the byte arrays' index, read, write, atomic, resize and compare primops) and
+  `PrimChar.hs`; each corner twice, `rt` through NOINLINE functions of boxed arguments (the code generator's answer) and
+  `lit` on literals (constant folding's at -O1); nothing undefined asked;
+- `stg/O0/PROG/Main.stg.ae` and `stg/O1/PROG/Main.stg.ae`: their STG as the helper dumped it with GHC 9.14.1, `--ghc -O0`
+  and `-O1` (main, 2026-12-23, queue 93302488fd; the helper's hash d7d3aa92...);
+- `ghc/PROG.O0.txt` and `ghc/PROG.O1.txt`: GHC 9.14.1's runs on amd64 (Alpine edge, the native code generator), each
+  status 0 with nothing on stderr;
+- `table.tsv`, every primop of the families against `primops.txt.pp`'s rule and hsi's line, with its verdict (agree, judge
+  or unasked), and `lacking.txt`, the 17 primops hsi refuses by name (`unimplemented: primop NAME`): the eleven `compact*`,
+  `annotateStack#`, `closureSize#`, `getApStackVal#`, `mkApUpd0#`, `newBCO#`, `unpackClosure#`;
+- `controls.tsv`, the negative controls.
+
+The judge. Each line of hsi's output equals GHC's byte for byte (and as many lines), except where the primop leaves a
+value open, judged as the text promises it (main's rulings, 2026-12-23):
+
+- `mulIntMayOflo#` (`mayOflo A B R`): zero against non-zero. GHC's NCG answers -1, hsi 1; both say "may overflow";
+- `addIntC#`, `subIntC#`, `addWordC#`, `subWordC#` (`... (R,C)`): R equal, the carry C zero against non-zero;
+- `compareByteArrays#` (`compareByteArrays ... (R,S)`): the sign of each (GHC's memcmp gives ±196, hsi ±1);
+- `decodeDouble_2Int#` of a zero (`0x0`, `0x8000000000000000`, `0.0`, `-0.0`): the sign word undefined (GHC leaves
+  a register's contents there), the other three words equal (0,0,0). A non-zero's sign word is not open.
+
+Fields are compared as text: awk compares two numbers as doubles, in which -2^63 and -2^63 + 1 are equal (the control of
+`addIntC`'s result found it). The controls (`--control`) replace one of GHC's lines and need the judge to name that line:
+one exact line, and each open rule's line pushed outside what it allows (a carry or a may-overflow said to be zero, a
+result changed under its carry, a sign flipped, a zero's mantissa word changed, a non-zero's sign word changed); a judge
+that errs (awk's status 2) fails the control, never passes it.
+
+Where it runs. Interpreted, both levels, twelve runs in about 2 s on the libraries' image: in Haskell's essential subset
+(`hsi-essential`). Compiled, the -O1 STG of each program built by `bin/hsi aot build` from the closures its first run
+entered: `--aot`, the `--full` step `hsi-prim-aot`. At hs-prim-1223 all twelve interpreted runs and the six compiled ones
+pass, and every control fails as it must.
 ## Appendix A: a worked example
 
 `test/haskell/eval/samples/Hello.hs` (`main = putStrLn "Hello, Arbace"`) at `-O0`, its `Main.stg.ae` (the header's
