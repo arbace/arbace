@@ -34381,3 +34381,142 @@ ruling covered was built as recommended:
   the same flags, attributes and versions under other names; no new HotSpot run was asked. A class of version 60 or more with a
   Record attribute whose superclass is not java.lang.Record is no record (Class.isRecord asks both; no row holds it, HotSpot's
   answer not asked).
+
+
+## 54. Random programs of the flat dialect written as itself (flat-diff-1223)
+
+`arbace.kernel.flatdiff` writes random programs of the flat dialect (§10) as node programs, not through a crop: each seed of each family
+one program, `ID.nodes` (ci's node text), `ID.core` (the unit `arbace.kernel.c/raise` makes of it) and `ID.map` (what each word of its
+output is). `bin/lib/core/flat-diff` (`bin/core-kernel flat-diff`) runs each on every road and judges the roads by one another.
+
+### 54.1 The census
+
+Before the families, a census of what the other random and corpus sets already reach: every `.core` of c-diff's, wasm-diff's and
+mlir-diff's runs and of the machine-code sets (the asm judges' units), read in place, each operation counted with its attributes but
+its signature (`num.int op=add ty=u33`). The others' union: 282 such keys (c 65, wasm 172, mlir 213, mach 161), their widths
+u64 i32 u32 i64 u8 u16 u128 q80 s128 p i8 i16 b u63 and the two floats. What none of them reaches got the weight: the integer types
+s7, u33, s48, u63 and b at every operation (no set but one reaches u63, b twice); the wide integers s100, u65, s192, s200 and u256 (none
+reaches one) besides s128 and u128; q128 beside q80; every conversion between all of them; the bit-fields at every offset and width;
+the atomics at every width and order; ptr-diff and alloca. flat-diff's own programs (the first eight families, 2,400 programs) hold
+980 keys, 709 of them in no other set; of the others' 282 it lacks 11: wasm's `dc.capture` and `dc.prompt` (delimited
+continuations, wasm-diff's own), the VLA's three (`flat.vla-mark`, `vla-alloc`, `vla-restore`, whose slots are a frame's: not drawn,
+§54.5), `ptr-diff` (drawn since, the addr family), a `b` division (c's one) and four keys of wasm's that carry no type.
+
+### 54.2 The families and the roads
+
+The families, each seed's test function's statements, every value it computes put by `put` (the seed first):
+
+- **int**, **float**, **wide**: trees of depth 4 over the edges of each type (0, 1, -1, MIN, MAX, MIN+1, MAX-1, powers of two and their
+  neighbours, a float's infinities, NaNs, subnormals, ±0), every operation of the class, conversions between every pair; a division's
+  or remainder's divisor kept from 0 and -1 (a slot tested at run time; a wide one's constant tested by its value at its width).
+- **mem**: a page mapped and GLOB, stores of every width at the page's last bytes and every alignment, loads of other widths and signs,
+  bit-fields (narrow and u128), copies that overlap, zeroed spans.
+- **ctl**: counted loops with continue and break, switches with ranges, fall-through and an unsigned one, a goto forward, do-while,
+  nested loops; inside a loop a call or an operation the native emitter leaves to the evaluator (r16).
+- **call**: direct calls and calls by pointer with up to 12 arguments of the three classes (more than either instruction set's
+  registers), variadic callees reading each argument by `vaarg`, results of every class (wide and q80 among them).
+- **atomic**: loads, stores, read-modify-writes, compare-and-swaps (strong and weak, every success and failure order) at every width.
+- **trap**: the traps as an expected result: division by zero and MIN/-1 (136), a wide division by zero (136), `trap` (132), a load from
+  an unmapped page (139).
+- **deep**: trees of depth 6 of every class whose leaves are the parameters, then a call whose 12 arguments are such trees: the register
+  allocator's spills and the calls' argument areas under pressure.
+- **addr**: ptr-diff at every size (0, odd sizes, distances no size divides, negative ones) and alloca's blocks written and read.
+
+The roads: **ci** (`flatrun --nodes`, the reference), **eval** (the evaluator, `flatrun X.core`), **go** (flatc's Go: one executable a
+family), **native-off**, **native-block**, **native-loop** (the native emitter for this host's instruction set, the register allocator
+off, by block, by loop; `flatrun --native`). amd64's images, flatc's Go for amd64 and a flatrun for amd64 go to an amd64 host as a pack
+(`--pack DIR`, its `run.sh`).
+
+What SPEC leaves undefined is never printed: shift counts are masked (§12.4), so a drawn count is any; NaN payloads are printed as one NaN
+(a float's 0x7ff8000000000000, q80's and q128's quiet NaN) unless `FLATDIFF_RAW_NAN=1` (§54.4).
+
+### 54.3 The judge (RULES as wasm-diff's)
+
+A fault: a road's status or output other than ci's; ci's status other than the generator's; a row missing; a road that threw (an
+emission's error, a translation's error); Go's build that failed; a reference that is broken (ci's output does not begin with the seed,
+main's first word) or that compared nothing (0 bytes of ci's output). Every run says how many bytes of ci's output it compared. flatc's
+refusals by name are counted by class, no fault. The judge's own controls, each of which must give a fault: eval's row missing, eval's
+status, eval's output, native-off's emission that threw, go silent, ci against the generator, ci broken (its output another
+program's), ci missing. The pack's `run.sh` has the reference's two of its own (a first word not the seed, a digest not the run's).
+
+### 54.4 The campaign (arm64, 2026-12-23)
+
+Every family's seeds 0..299 on all six roads (`bin/core-kernel flat-diff --count 300`, under the big-job lock, before the generator's cure):
+
+| family | programs | faults | seconds |
+|---|---|---|---|
+| int | 300 | 5, ci against the generator (§54.6) | 176 |
+| float | 300 | 2, ci against the generator (§54.6) | 259 |
+| wide | 300 | 0 | 268 |
+| mem | 300 | 0 | 355 |
+| ctl | 300 | 0 | 149 |
+| call | 300 | 0 | 364 |
+| atomic | 300 | 0 | 226 |
+| trap | 300 | 0 | 72 |
+
+In each of the 7, every road agreed with ci (status 136, a division by zero); the generator had said 0.
+
+After the cure, at the merged head (c59cffef87, main's 6631ad6435 in; 15:51:53-16:27:22 UTC, the same command, all ten families),
+**0 faults** on every road:
+
+| family | programs | faults | bytes of ci's output compared | seconds |
+|---|---|---|---|---|
+| int | 300 | 0 | 360,000 | 196 |
+| float | 300 | 0 | 360,000 | 292 |
+| wide | 300 | 0 | 457,632 | 228 |
+| mem | 300 | 0 | 615,648 | 286 |
+| ctl | 300 | 0 | 228,528 | 155 |
+| call | 300 | 0 | 766,560 | 288 |
+| atomic | 300 | 0 | 475,200 | 190 |
+| trap | 300 | 0 | 57,600 | 62 |
+| deep | 300 | 0 | 404,448 | 241 |
+| addr | 300 | 0 | 498,960 | 165 |
+
+The raw-NaN probe (float 0..59, `FLATDIFF_RAW_NAN=1`, roads ci, eval, go, native-off, native-loop): 0 faults.
+
+### 54.5 The plants and what caught them
+
+Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept` holds each to the seed that catches it):
+
+| plant | the fault | caught by |
+|---|---|---|
+| `eval+add-sub` | the evaluator's add made a sub (flatrun `--mutate`) | int, every seed |
+| `eval+if-swap`, `eval+label-skip` | the evaluator's if swapped, a label skipped | ctl, 8 and 9 seeds of 10 |
+| `go+macro-changed` | a macro of flatc's body table changed (flatc's own control) | int, 2 seeds of 20 (int-10, int-14) |
+| `go+wide-xor` | flatc's wide add made an xor (its `*bodies*`) | wide 7 of 10; mem, call, deep too |
+| `native-off+wide-nocarry` | the native emitter's wide add drops its carry (`*wcarry*`) | wide 5 of 10, only once widths past 128 bits were drawn |
+| `native-off+bits-unsigned` | a signed bit-field loaded unsigned (`*bits-sign*`) | mem, 3 seeds of 20 |
+| `native-loop+regs-no-store` | the allocator never stores a register back before a call or a step | ctl's loops, 4 of 10 (as timeouts: a counter never stored) |
+| `native-loop+regs-no-reload` | the allocator never loads a register again after a call or a step | **nothing**: a finding (§54.6) |
+
+### 54.6 Findings
+
+- **No road differs from ci** on any program the families drew (§54.4): the evaluator, flatc's Go and the native emitter on arm64,
+  its register allocator off, by block and by loop.
+- **The generator's own fault, cured** (class before instance): a wide division's divisor was kept from 0 and -1 by its text, but crt
+  reads a constant wrapped to its width (`u65`'s "0x2_0000…" is 0), so 7 programs of 2,400 divided by zero (ci 136 where the generator
+  said 0; int 5, float 2). The divisor is now tested by its value at its width (`wide-unit?`), and the run's ci road held to the
+  generator caught it.
+- **The set lacked shapes, found by its plants** (the plant not caught until the shape was added): a wide add or sub past 128 bits (none
+  drew one: s192, s200, u256 added) for `wide-nocarry`; a call or a step inside a register-held loop (added: `in-loop`) for
+  `regs-no-store` (as timeouts: a counter never stored). **Still not caught: `regs-no-reload`** (no load of the registers after a step,
+  native.ae's `reload-regs!`), on none of the families' programs, the in-loop steps among them. Its fault shows only when a step
+  changes, in the frame, a slot a register holds and a later use reads that register; why no drawn program does is not established
+  here: an open finding, by hand.
+- **What the dialect has not**: no vector operations (no kind of c.ae's table is one), no block
+  arguments (its loops carry their values in slots), so neither is drawn. The VLA's three operations are not drawn: their slots are a
+  frame's bookkeeping, which a random program would have to keep as C does.
+- **Where SPEC is silent: a NaN's bits.** §12.4 makes every result ci's, but ci computes a float by the host's instruction set, whose
+  default NaN differs (amd64's is negative, 0xfff8000000000000, arm64's positive). With NaNs printed as each road makes them
+  (`FLATDIFF_RAW_NAN=1`), the roads on arm64 agree with one another (60 seeds, 5 roads); the pack's float-rawnan set asks the same of
+  amd64's against the VM's ci. SPEC does not say whether a NaN's sign and payload are part of the one result; until it does, a
+  printed NaN is one NaN.
+
+### 54.7 The kept check
+
+`bin/lib/core/flat-diff --kept`, inside core-flat-sample (`bin/core-kernel flat-sample`): `test/core/kernel/flat-diff-kept.txt` names one
+seed a family, each with its node text's SHA-256 (a change of the generator is seen as such, not as a road's fault), the roads (ci, eval,
+go, native-off, native-loop) and the plants, each run on the seed that catches it alone (only a status or output fault counts as caught,
+never a missing row). Then the judge's eight controls (§54.3), each of which must give a fault. FD_TIMEOUT is 5 seconds a run there. At 19a57c1a62 it took 25 to 27 s on the VM at a load of 13 to 14 on 8 cores: the seeds made 2.6 s, one
+process making the roads 15.4 s (the Go translation of the ten 4.0, the native emitter off 4.6 and by loop 3.6, the plants 0.7), the Go
+builds 1.5, the roads 6.1 (5 of them the timeout by which `regs-no-store` is caught), the judge and its controls 2.3.
