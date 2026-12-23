@@ -1679,3 +1679,11 @@ Decisions CL1 to CL4 are built as recommended, not ruled.
 - The census over the 78 programs of the rungs follows the landing; before slices it printed 7 of 140 parameters.
 
 The choices of §15.7.3 are built as recommended, not ruled.
+
+## 2026-12-23 06:33 UTC: small rows of the second sweep (small-rows-2-1223)
+
+- **Refusals that ended well:** `bin/clojure-tests --java-fixtures verify`, `bin/java-check`'s forms and `bin/javad vendor convert` ask for the converter's tool once, before anything is read or written, and refuse by name; a tool gone stale in the middle left an empty `:host` in a provenance.
+- **JavaScript's page shim:** `Response.text()`, `json()` and `Blob.text()` decode as the Encoding standard says: one byte order mark left out, one U+FFFD for each malformed part. Four rows failed before; `jsi shim --check` 49 pass, 113 of 113 controls held.
+- **A control that proved nothing:** managed-js's `skip-handler` never built for JavaScript's target; it builds now and is found at `bigmix`.
+- The prune of kept builds knows directories named by 32 hex digits too; stale sentences of three documents corrected, the JVM's monitors among them.
+- **Left:** test/gate/loads.edn lacks three files until an audited run (`bin/gate --loads-update`). Owed: core-js-run-shim's record, one rebuild of C++'s runtime for ci (its key moved by a comment).
