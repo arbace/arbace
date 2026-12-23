@@ -6313,6 +6313,13 @@ Faults found beside other slices; each printed right or refused by name:
   (`crt-static`); every other stays private. Refused where that cannot be right: raise, malloc and free (c2r-reserved: c2r_rt calls them
   by symbol), and a function LLVM makes loops calls of (memcpy, strlen ...) that has effects of its own (c2r-symbol). A
   dynamically linked gcc answers otherwise, libc.so binding its own. Fixture c2r-libc-takes.c; control `libc-private`.
+- **A compound literal of static storage** (C23's `(static int){7}` in a function). C has one object, set before the program starts;
+  c2r made a new one at each evaluation, in silence, and so did cgo where the function's frame had room for it (else machine). c2r prints it as the module's static `c2r_literal_FUNCTION` (own-name), its
+  initializer constant as a block static's; a literal only read is still its value. cgo leaves a function that uses one as an object
+  machine, by name, so cf2g's function reads ci's static; one of thread storage the same, which c2r refuses. Fixture
+  c-static-literal.c (both samples); control `static-literal-auto` (both raisers).
+- **`__real__` and `__imag__` of a real operand**, refused c2r-wide before: the operand itself, and 0 with the operand evaluated for
+  its effects, as gcc and ci (cgo had it). Fixture c-real-part.c (both samples); control `imag-effect`.
 - **A weak function printed with its unit alone** (rk): a call goes to the unit's own body, not through the symbol. Control `weak-own`.
 - **A store to a union's member** through members alone, its value reading none, needs no `unsafe` (the Reference, "Unions"), nor does its address, and a
   function that only writes one is safe. Fixture c2r-union-store.c (its words pinned, `c2r-text:`); control `union-block`.

@@ -2079,6 +2079,17 @@
     (or (some (fn [m] (when (and (= nm (:name m)) (not (:anon m))) (in (:t m)))) (:members rec))
         (some (fn [m] (when (and (or (nil? (:name m)) (:anon m)) (not (:bits m))) (some-> (c-member (:t m) nm) in))) (:members rec)))))
 
+(declare block-expr)
+(defn- zero-part
+  "The imaginary part of the real operand V, of C type T: 0, V evaluated for its effects (gcc's and ci's: a place's address, not its
+  value). C2R_FAULT imag-effect: they are lost."
+  [v t]
+  (let [z (conv (lit 0 'i32) (scalar-t t))
+        s (cond (or (not (:fx v)) (fault? "imag-effect")) nil
+                (:p v) (list :semi (cond-> (list '&raw 'const (or (:sbase v) (:p v))) (:unsafe v) in-unsafe))
+                :else (list :semi (:e v)))]
+    (if s (block-expr [s] z) z)))
+
 (defn- place-of*
   "A place value's Rust place: {:p FORM :t C-TYPE :local PLACE-VALUE :unsafe (through a raw pointer or a static mut)}."
   [op args]
@@ -2242,10 +2253,18 @@
     ;; GNU's __real__ and __imag__ (818-D2): the complex place's or value's part (ci's builder's, the real part first)
     "num.part" (let [[v] args
                      r (if (:p v) (place-r v) (:t v))
-                     _ (when-not (cplx-t? r) (machine! :wide "__real__ or __imag__ of a real operand"))
                      f (if (= 'real (un (:c.head (attrs op)))) 're 'im)]
-                 (if (:p v)
+                 (cond
+                   ;; a real operand's (rung of SPEC §15.25): itself, a place as it is, or 0 after its effects
+                   (not (cplx-t? r))
+                   (let [x (if (= 're f) v (zero-part v (:c.type (attrs op))))]
+                     ;; a value where cstruct loads a place: the place its form is
+                     (if (or (:p x) (not-any? place-cons (get *cons* (first (results op))))) x
+                         {:p (if (and (some? (:c x)) (or (int-t? (:t x)) (float-t? (:t x)))) (typed-lit x) (:e x))
+                          :t (:c.type (attrs op)) :r (:t x) :fx (:fx x) :rvalue true}))
+                   (:p v)
                    (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t (:c.type (attrs op)) :r (:cplx r)) :sbase :bit)
+                   :else
                    (let [m {:p (dot (:e v) f) :t (:c.type (attrs op)) :r (:cplx r) :fx (:fx v) :rvalue true}]
                      (if (some place-cons (get *cons* (first (results op)))) m (read-place m)))))
     (machine! :shape (str "no place " (oname op)))))
@@ -4158,12 +4177,28 @@
                       (recur (inc i) (next xs) (conj out (first xs)))))))]
     {:init-list args :els els}))
 
+(defn- static-lit
+  "A function's compound literal of static storage, of C type T and Rust type R, initialized by X (init-list's): its static's name,
+  c2r_literal_FUNCTION, one an operation; nil for an automatic one. A thread's is refused. C2R_FAULT static-literal-auto: nil, a new
+  object at each evaluation."
+  [op t r x]
+  (let [m (cs/undatum (:c.meta (attrs op))) f (:cname @*f*) pv (first (results op))
+        bs @(:bstatics *p*)]
+    (when (:thread_local m) (machine! :compound-lit "a compound literal of thread storage: not yet"))
+    (when (and f (:static m) (not (fault? "static-literal-auto")))
+      (or (some #(when (= pv (:pv %)) (:place %)) bs)
+          (let [_ (when-not (const-init? x) (machine! :static "a static compound literal's initializer not constant"))
+                s (own-name "literal" [(str f)] (map :sym bs)) al (over-align [] t r) p (if al (field-0 s) s)]
+            (swap! (:bstatics *p*) conj {:sym s :r r :t t :pv pv :al al :ga {} :cname (str s) :place p :init (init-value t r (bare-addrs x))})
+            p)))))
+
 (defn- compound-lit
   "A compound literal (C23 6.5.2.5; §15.3): an unnamed object of its type, initialized by its list (init-value: designators,
   braces elided) each time it is evaluated, living to the end of the enclosing block. Only read (its consumers loads: a
   `return (struct A) {..}`, an assignment from one), its value, the Rust literal; else (its address taken, an array decayed,
   a member written) a Rust local of the enclosing C block (*cblock*), declared zero first in that block (`let mut clN: T =
-  ZERO;`), its place `*{ clN = INIT; &raw mut clN }`: set where C evaluates it, its lifetime the block's."
+  ZERO;`), its place `*{ clN = INIT; &raw mut clN }`: set where C evaluates it, its lifetime the block's. One of static storage
+  (C23's `(static T){..}`) a static of the module set once, as a block's static (static-lit); a thread's refused by name."
   [op args]
   (let [a (attrs op)
         t (:c.type a)
@@ -4177,12 +4212,14 @@
         (cond-> {:p init :t t :r r :rvalue true :fx (fx-in? x)}
           ;; (SPEC §15.20) of constants in a function too: a block-scope static's initializer (a rate limit's lock)
           (and (const-init? x) (not (fault? "static-literal"))) (assoc :cconst true)))
+      (if-let [s (static-lit op t r x)]
+        {:p (list '* (list '&raw 'mut s)) :sbase s :t t :r r :unsafe true :smut true :sstatic true}
       (let [_ (when-not *cblock* (machine! :compound-lit "a compound literal outside a block"))
             s (fresh! "cl")
             pv (str "compound-lit$" s)]
         (swap! *cblock* conj [:let {:pv pv :sym s :type r :init (zero-form r) :noinit true}])
         (swap! *f* update :mut conj pv)
-        {:p (list '* (list 'do (list '= s init) (list '&raw 'mut s))) :t t :r r :unsafe true :fx true}))))
+        {:p (list '* (list 'do (list '= s init) (list '&raw 'mut s))) :t t :r r :unsafe true :fx true})))))
 
 (defn- stmt-forms
   "An operation as statements (its value unused), the pending values updated."
