@@ -69,6 +69,7 @@ undeclared=$(awk -F'\t' '$1 == "R" || $1 == "X" || $1 == "H" { print $2 }' "$tra
     ok=
     for i in $inputs; do
       case $i in */) case $f in "$i"*) ok=1 ;; esac ;; *) [ "$f" = "$i" ] && ok=1 ;; esac
+      [ "$f/" = "$i" ] && ok=1 # a declared directory's own listing
     done
     [ -n "$ok" ] || echo "$f"
   done)
