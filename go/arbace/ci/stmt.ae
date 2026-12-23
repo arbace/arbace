@@ -6,23 +6,33 @@
 
     ^{:line 7} [sort "sort"]])
 
-(go/type labelSet (map Ctl bool))
+(go/type labelSet "labelSet is the labels inside some statements, each with the index of the first of them that has it: a jump to a label goes\nstraight to its statement (ci-label-index-1223; until then a list was walked from its start at each jump).\n" (map Ctl int32))
 
 ^{:go/end 25} (go/func union ^labelSet [& ^{:tag (slice Stmt)} ss]
   (let [m (lit labelSet)]
-    (range [_ s ss]
+    (range [i s ss]
       (type-switch [x s]
         (case [nil])
         (case [(* Label)]
-          (aset m (.-Code x) true))
+          (.first m (.-Code x) i))
         (case [(interface (labels ^labelSet []))]
           (range [k (.labels x)]
-            (aset m k true)))))
+            (.first m k i)))))
 
 
 
     ^{:line 24} m))
 
+
+
+(go/method first "first gives the label l the index i, but where a statement before has it.\n" [^labelSet m ^Ctl l ^int i]
+  (when [(values _ ok) (aget m l)] (not ok)
+    (aset m l (conv int32 i))))
+
+
+(go/method has ^bool [^labelSet m ^Ctl l]
+  (let [(values _ ok) (aget m l)]
+    ok))
 
 
 (go/type ExprStmt "ExprStmt evaluates an expression for its effects.\n" (struct ^E E))
@@ -122,7 +132,21 @@
 ^{:go/end 89} (go/func NewSeq ^{:tag (* Seq)} [^{:tag (slice Stmt)} l] (addr (lit Seq :L l :labs (union (spread l)))))
 
 ^{:go/end 91} (go/method labels ^labelSet [^{:tag (* Seq)} s] (.-labs s))
-^{:go/end 92} (go/method Has ^bool [^{:tag (* Seq)} s ^Ctl l] (aget (.-labs s) l))
+^{:go/end 92} (go/method Has ^bool [^{:tag (* Seq)} s ^Ctl l] (.has (.-labs s) l))
+
+(go/method resume "resume goes on at the label c, and at each label of this list that a jump out of a statement of it then names (a goto loop's back\nedge): in one frame, as by recursion through Enter each turn of the loop took two Go frames (a spin loop of millions of turns overflowed\nthe stack). CNext and the index of the statement to go on at; else the Ctl that leaves the list, c itself where no statement here has it.\n" [^{:tag (* Seq)} s ^{:tag (* Frame)} fr ^Ctl c] :results [Ctl int]
+  (while true
+    (let [(values i ok) (aget (.-labs s) c)]
+      (when (not ok)
+        (return c 0))
+
+      (set! c (.Enter (aget (.-L s) i) fr c))
+      (when (== c CNext)
+        (return CNext (+ (conv int i) 1)))
+
+      (when (< c CLabel)
+        (return c 0)))))
+
 
 ^{:go/end 107} (go/method from ^Ctl [^{:tag (* Seq)} s ^{:tag (* Frame)} fr ^int i]
   (while (< i (len (.-L s)))
@@ -130,20 +154,12 @@
       (inc! i)
       (when (== c CNext)
         (continue))
-      ;; a jump to a label of this list (a goto loop's back edge) resumes here, in this frame: by recursion through
-      ;; Enter each turn of the loop took two Go frames (a spin loop of millions of turns overflowed the stack)
-      (while (and (>= c CLabel) (aget (.-labs s) c))
-        (let [j 0]
-          (for [] (< j (len (.-L s))) (inc! j)
-            (when (.Has (aget (.-L s) j) c)
-              (break)))
-          (set! c (.Enter (aget (.-L s) j) fr c))
-          (when (== c CNext)
-            (set! i (+ j 1))
-            (break))))
-      (when (== c CNext)
-        (continue))
-      (return c)))
+      (when (< c CLabel)
+        (return c))
+      (let [(values d at) (.resume s fr c)]
+        (when (!= d CNext)
+          (return d))
+        (set! i at))))
 
   ^{:line 106} CNext)
 
@@ -151,25 +167,11 @@
 ^{:go/end 109} (go/method Run ^Ctl [^{:tag (* Seq)} s ^{:tag (* Frame)} fr] (.from s fr 0))
 
 ^{:go/end 132} (go/method Enter ^Ctl [^{:tag (* Seq)} s ^{:tag (* Frame)} fr ^Ctl l]
-  (while true
-    (let [i 0]
-      (for [] (< i (len (.-L s))) (inc! i)
-        (when (.Has (aget (.-L s) i) l)
-          (break)))
+  (let [(values c i) (.resume s fr l)]
+    (when (!= c CNext)
+      (return c))
 
-
-      (when (== i (len (.-L s)))
-        (return l))
-
-      (let [c (.Enter (aget (.-L s) i) fr l)]
-        (when (== c CNext)
-          (return (.from s fr (+ i 1))))
-
-        (when (and (>= c CLabel) (aget (.-labs s) c))
-          (set! l c)
-          (continue))
-
-        (return c)))))
+    (.from s fr i)))
 
 
 
@@ -183,7 +185,7 @@
 ^{:go/end 141} (go/func NewIf ^{:tag (* If)} [^I c ^Stmt a ^Stmt b] (addr (lit If :C c :A a :B b :labs (union a b))))
 
 ^{:go/end 143} (go/method labels ^labelSet [^{:tag (* If)} s] (.-labs s))
-^{:go/end 144} (go/method Has ^bool [^{:tag (* If)} s ^Ctl l] (aget (.-labs s) l))
+^{:go/end 144} (go/method Has ^bool [^{:tag (* If)} s ^Ctl l] (.has (.-labs s) l))
 ^{:go/end 153} (go/method Run ^Ctl [^{:tag (* If)} s ^{:tag (* Frame)} fr]
   (when (!= ((.-C s) fr) 0)
     (return (.Run (.-A s) fr)))
@@ -214,7 +216,7 @@
 
 
 ^{:go/end 174} (go/method labels ^labelSet [^{:tag (* Loop)} s] (.-labs s))
-^{:go/end 175} (go/method Has ^bool [^{:tag (* Loop)} s ^Ctl l] (aget (.-labs s) l))
+^{:go/end 175} (go/method Has ^bool [^{:tag (* Loop)} s ^Ctl l] (.has (.-labs s) l))
 
 
 ^{:go/end 191} (go/method after "body runs the body (from a label when l is one) and says whether to stop, and with what.\n" [^{:tag (* Loop)} s ^{:tag (* Frame)} fr ^Ctl c] :results [Ctl bool]
@@ -224,7 +226,7 @@
         (return CNext false))
       (case [(== c CBreak)]
         (return CNext true))
-      (case [(and (>= c CLabel) (aget (.-labs s) c))]
+      (case [(and (>= c CLabel) (.has (.-labs s) c))]
         (set! c (.Enter (.-Body s) fr c))
         (continue)))
 
@@ -301,7 +303,7 @@
 
 
 ^{:go/end 256} (go/method labels ^labelSet [^{:tag (* Switch)} s] (.-labs s))
-^{:go/end 257} (go/method Has ^bool [^{:tag (* Switch)} s ^Ctl l] (aget (.-labs s) l))
+^{:go/end 257} (go/method Has ^bool [^{:tag (* Switch)} s ^Ctl l] (.has (.-labs s) l))
 
 ^{:go/end 275} (go/method target ^Ctl [^{:tag (* Switch)} s ^int64 v]
   (when [(values c ok) (aget (.-byVal s) v)] ok
@@ -326,7 +328,7 @@
     (switch
       (case [(== c CBreak)]
         (return CNext))
-      (case [(and (>= c CLabel) (aget (.-labs s) c))]
+      (case [(and (>= c CLabel) (.has (.-labs s) c))]
         (set! c (.Enter (.-Body s) fr c))
         (continue)))
 

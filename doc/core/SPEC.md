@@ -1132,7 +1132,8 @@ the oracle: the evaluator is judged equal to ci per program (12.7, 12.9), and th
 A statement region is ci's statement list (`ci.NewSeq`) of its steps: the effects between two statements one expression
 statement, every statement operation ci's own statement (`ci.Label`, `ci.Jump`, `ci.IGoto`, `ci.Return`, `ci.NewIf`,
 `ci.NewLoop`, `ci.NewSwitch`, `ci.SjStmt`, `ci.SjBody`). A `cf.br` returns its label's code; ci's lists, branches, loops and
-switches find the label among their statements by `Has` and run from it by `Enter`, at any depth (a jump into a scope, a branch
+switches find the label among their statements by their label set and run from it by `Enter`, at any depth (a list's set has the index of the
+first statement with the label, a lookup in place of a walk from the list's start: ci-label-index-1223; a jump into a scope, a branch
 or a loop; a switch entering its body at its case's label). So the evaluator keeps ci's protocol, not plain structured
 evaluation. A value region (`scf.and`, `scf.or`, `scf.elvis`, `scf.if` with a result, `scf.seq`, `scf.stmt-expr`) runs its
 steps in order and gives its `scf.yield`'s register. A jump a statement inside one takes (a return, break, continue or goto out of
@@ -32533,7 +32534,7 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's; `MREMAP_FIXED` and `MREMAP_DONTUNMAP`, which Linux does and crt refuses with EINVAL, trap by name,
     `mach-riscv64-remapfixed`, `mach-amd64-remapfixed` and `mach-arm64-remapfixed`, control `:remap-fixed`). `readv`'s buffers are each held off what
     the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls, and arm64 since mach-real-clang-1223 (`mach-arm64-files`: clang's -Os `example` opened its file). arm64's open flags are not x86-64's, which crt takes: O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE (musl's open adds it to every call) sit on other bits, so the machine's `:flags` pairs move `openat`'s flags and `fcntl`'s `F_SETFL` to crt's bits and `F_GETFL`'s result back; the row holds O_DIRECTORY on a file to ENOTDIR, `F_GETFL` to O_LARGEFILE, and `F_SETFL` of arm64's O_DIRECT to what `F_GETFL` gives back, and runs `clock_gettime` of CLOCK_REALTIME, its seconds above 10^9 and below 2^32, and a growing `mremap`; controls `:flags-as-is` (neither way), `:getfl-unmoved` and `:setfl-unmoved` (one way each), `:clock-unwritten` (`clock_gettime` answered with no write: its words are all ones, set before the call).
-- **What stopped the next programs**: `longjmp`, which Lua's errors and coroutines need (§44.14).
+- **What stopped the next programs**: `longjmp`, which Lua's errors and coroutines need (§44.14, where amd64's Lua now runs).
 - **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
@@ -32614,6 +32615,13 @@ caller. Built as recommended, not ruled (the table at the end).
 - **Controls**: the shape not seen, the mark's cells not taken back, the entry's stack pointer unasked, the caller's taken for one's own (riscv64, arm64), a gone frame unasked, the landings left out of
   what is known, the rest of a call's signals run on, the handlers' stack kept by a flag; what the landing alone reads taken for dead at the call (riscv64), what the function that leaves gives for dead at
   its exit (amd64), and every cell taken back (riscv64: amd64's `longjmp` ends in a jump through a register, which is handed every cell, so the state has no old one there).
+- **A whole program: Lua 5.4.4 for amd64** (static, -O2, with musl; 389,960 bytes, sha256 8da181b0562de7c1...), lowered at 7d12b5ddd1 (longjmp and mach-read-1223's first part; before the
+  rule for a handlers' stack, which it does not use): 435,632,866 bytes, 4,597,019 lines, 875 functions, in 3,647 s and 14,786 s of processor on a loaded host, 6.37 GiB at most (at its limit of 6 GiB for about half
+  the time). **All 17 cases of `test/core/real/lua.cases` equal this processor's run** (stdout, stderr, the status, the files left), `errors`, `coroutines` and `uncaught` through `longjmp`. Sixteen take 4 to 9 s,
+  most of it reading the unit; `closures` took 626 s (the processor 28 ms) and went past the first run's 300 s, so it was run again alone. The text without the mark was not made, so what the mark adds to Lua is not known.
+- **Why `closures` was slow**: the time grows with the work, about 1 ms a Lua call. Two causes were found. ci's lists were walked from their start at every jump, and `luaV_execute` is one list of thousands of statements
+  (cured by ci-label-index-1223: `fib(25)` 135 s, and `fib(18)` less the start-up about half of what it was). And §46.9's check for bytes with no value is a call at each memory access that needs it, 5,033 of them in that function's text:
+  it stays, and how much of the rest it takes was not measured.
 - **Not covered, a trap by name**: C++'s unwinding, stacks switched by hand, and a jump to an address that no call of a function that saves precedes.
 
 | decision | built, not ruled | instead | why |
