@@ -257,15 +257,22 @@ must pass "c2r-objects: the same symbols" "" objs '0 T f\n'
 must fail "c2r-objects: nm names nothing" "nothing compared" objs ''
 
 # ---- repr-asm print-oracle without llvm-mc; net-check with both clients dead
-poracle() { # MC
-  local root=$t/po lists=$t/po objns=x arch=amd64; mkdir -p "$root"; make_list() { :; }
-  arbace_tool() { printf 'x86_64\t%s\n' "$t/po/a.s" > "$5/a.run"; printf '\tnop\n' > "$5/a.txt"; }
-  eval "$(grep '^print_oracle_judged()' "$src/bin/repr-asm")"; set -- print-oracle "" "$1"
+poracle() { # MC [B-LINE KNOWN]: a.s printed as llvm-mc prints it; with B-LINE b.s too, printed B-LINE; KNOWN the known list's rows
+  local root=$t/po lists=$t/po objns=x arch=amd64 bl=${2:-} kn=${3:-}; rm -rf "$root"; mkdir -p "$root/test/asm"; make_list() { :; }
+  printf "$kn" > "$root/test/asm/print-oracle-known.tsv"
+  arbace_tool() { printf 'x86_64\t%s\n' "$t/po/a.s" > "$5/a.run"; printf '\tnop\n' > "$5/a.txt"
+    [ -z "$bl" ] || { printf 'x86_64\t%s\n' "$t/po/b.s" > "$5/b.run"; printf "$bl\\n" > "$5/b.txt"; }; }
+  eval "$(grep '^print_oracle_judged()' "$src/bin/repr-asm")"; eval "$(body "$src/bin/repr-asm" print_oracle_known)"; set -- print-oracle "" "$1"
   export REPR_ASM_MC=$3; eval "case print-oracle in $(sed -n '/^  print-oracle)$/,/;;$/p' "$src/bin/repr-asm") esac"
 }
 printf '#!/bin/bash\nprintf "\\tnop\\n"\n' > "$t/mc"; chmod +x "$t/mc"
 must pass "repr-asm print-oracle: llvm-mc's line ours" "" poracle "$t/mc"
 must fail "repr-asm print-oracle: no llvm-mc" "nothing compared" poracle "$t/no-mc"
+# (judges-named-3-1223) the lines that are not llvm-mc's: each file's count held to test/asm/print-oracle-known.tsv
+must fail "repr-asm print-oracle: a line not llvm-mc's, beside a file equal" "no row of the known list" poracle "$t/mc" '\tnopw'
+must pass "repr-asm print-oracle: a line not llvm-mc's, known" "" poracle "$t/mc" '\tnopw' 'b\t1\twhy\n'
+must fail "repr-asm print-oracle: another count than the known" "2 known" poracle "$t/mc" '\tnopw' 'b\t2\twhy\n'
+must fail "repr-asm print-oracle: a known row of a file now equal" "a stale row" poracle "$t/mc" '' 'b\t1\twhy\n'
 netr() { local status=0; eval "$(body "$src/bin/net-check" result)"; printf "$1" > "$t/n1"; printf "$1" > "$t/n2"; result x "$t/n1" "$t/n2"; return $status; }
 must pass "net-check: two equal sessions" "" netr 'hi\n'
 must fail "net-check: two empty sessions" "nothing compared" netr ''
