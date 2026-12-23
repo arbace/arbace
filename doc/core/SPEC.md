@@ -27108,6 +27108,7 @@ A word is added with its flat operation in `expressions` or `statements` of `arb
 | CRS23-A5-B11 | a jump through a register goes through one function that knows the program's entries by address | a table of code addresses | machine code's addresses are numbers in its data; they stay so |
 | CRS23-A5-B12 | a place entered in a function's middle is a function of its own, its code a second time | one body with several entries | a function of the core has one entry; nothing is assumed there (§44.6) |
 | CRS23-A5-B13 | the reservation is two words of the state, no `mach.reserve` | the operation the design foresaw | one thread's reservation needs no operation; a program of several is refused until it has one |
+| CRS23-A5-B15 | a switch's cases are the function's named places, by comparisons one after another | read the table by the instructions before the jump; `scf.switch` | nothing is guessed of a compiler's pattern; the comparisons may become a `scf.switch` when speed asks |
 | CRS23-A5-B14 | floats' exceptions and other rounding modes refused in the lowering, the table saying them | drop the flags | a program that reads them would go on with wrong ones |
 
 ### 44.6 Down to the flat dialect
@@ -27130,7 +27131,14 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   it wants of its caller is worked out as for any other, and no number is known there. Its code is there twice.
 - **A jump or a call through a register** goes to a function that finds the address among: the functions, the symbols but the assembler's own
   (`.L...`), and the addresses the caller of `program` adds (the judge: each word of 64 bits in the data that is an instruction's address). Any other
-  address traps by name. So a table of 32-bit differences, a compiler's usual `switch`, traps: it wants its own reading.
+  address traps by name.
+- **The next instruction** is at the address after this one's own bytes, whatever the unit has next; where none is decoded there, the program
+  traps by name.
+- **A switch** jumps through a table. Before that function is asked, a jump through a register in a function that has a name is compared with the
+  places of its own function that something names: a symbol, the assembler's own among them, `asm/entered`'s, one of the added addresses.
+  Each is a successor, so what it reads is wanted at the jump. The table itself is not read: whatever it holds, differences or
+  addresses, the value is compared where it is used, and one that is no such place traps. A linked file without its local symbols has no such
+  names; its switches trap.
 - **A return** traps when the address is not the one the call left.
 - **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
@@ -27156,11 +27164,21 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
 - **rv64i's 44 programs**: 19 end as their header says; 4 end by the same trap with the core's one status; 3 use a system call that is not handed
   on (`clone`, `openat`, `futex`); 1 holds an instruction as data; 1 stores into `.rodata`, which this Linux allows; 16 are refused: 13 for the
   floats' exceptions or modes, 3 for D4.
-- two programs of its own: a call through memory, and a function that returns elsewhere, which must trap.
+- five programs of its own: a call through memory, two switches (a table of differences, one of addresses), a function that returns
+  elsewhere, which must trap, a section whose last instruction goes on into bytes that are no code, which must too, and a call that is its
+  section's last instruction, whose callee reads the return address.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
-successors swapped, values read after the instruction, a reservation always held, a register not handed to a call through a register, a middle
+successors swapped, a
+switch's case unknown, values read after the instruction, a reservation always held, a register not handed to a call through a register, a middle
 entered with the numbers from before it, numbers kept past a call, a conversion without its rounding, a box unread.
+
+**The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
+by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
+members have no function. Of 1,092 functions 1,077 are lowered; 11 are refused for `fma` (5 use it, 6 call one that does), 4 because they read or
+set the floats' accrued exceptions or mode (`fpgetround`, `fpgetsticky`, `fpsetround`, `fpsetsticky`).
+Its switches are tables of addresses of 32 bits: at 48 symbols of its data one begins, 4,434 words in all, and every one is among the places the jump is
+compared with. A table of differences is judged by the program above alone.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
