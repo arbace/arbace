@@ -216,7 +216,9 @@ int main(void) {
     kept_i = (uintptr_t) pu;
     double pk = poke(n2, pu);
     free(pu);
-    printf("%g %g %g %g %g %d %d %d %g\n", run(3), cb, fa, fb, loop2(), nulls(), inside_g(5), inside_g(-1), pk);
+    /* inside_g(-1): malloc of 2^64 - 4 bytes gives null where it is called (-7), but u never leaves inside_g, so gcc -O2 and rustc
+       -O may drop the call and take it as a success (-1), which C allows: only the sign is the program's answer */
+    printf("%g %g %g %g %g %d %d %d %g\n", run(3), cb, fa, fb, loop2(), nulls(), inside_g(5), inside_g(-1) < 0, pk);
   }
   free(u); free(w); free(c); free(l); free(e); free(f); free(g);
   return 0;
