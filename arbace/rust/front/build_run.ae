@@ -150,12 +150,38 @@
 
 (defn- bytes->int [bs] (reduce (fn [acc b] (+ (* acc 256) b)) 0N (reverse bs)))
 
+(defn- half->double
+  "An f16's bits as the double that holds its value"
+  [u]
+  (let [u (long u) e (bit-and (bit-shift-right u 10) 31) f (bit-and u 1023)
+        m (cond (= e 31) (if (zero? f) Double/POSITIVE_INFINITY Double/NaN) (zero? e) (Math/scalb (double f) (int -24)) :else (Math/scalb (double (+ 1024 f)) (int (- e 25))))]
+    (if (bit-test u 15) (- (double m)) (double m))))
+
+(defn- double->half
+  "The f16 bits nearest to the double D (a sum, product or quotient of f16s rounded to double and then here is rounded as once: 53 >= 2*11+2)"
+  [^double d]
+  (cond (Double/isNaN d) 0x7e00
+        (Double/isInfinite d) (if (pos? d) 0x7c00 0xfc00)
+        :else (+ (build/round-bits (java.math.BigDecimal. d) 5 10) (if (and (zero? d) (neg? (Math/copySign 1.0 d))) 0x8000 0))))
+
+(defn- frem
+  "`%` on floats, IEEE's truncated remainder as LLVM's frem and rustc_apfloat's c_fmod: exact, the dividend's sign on a zero
+  (fault-classes-1223: arbace.core's rem is n - q*d, rounded, `5e300 % 3.0` its 0)"
+  ^double [^double a ^double b]
+  (cond (or (Double/isNaN a) (Double/isNaN b) (Double/isInfinite a) (zero? b)) Double/NaN
+        (or (Double/isInfinite b) (zero? a)) a
+        :else (Math/copySign (.doubleValue (.remainder (java.math.BigDecimal. a) (java.math.BigDecimal. b))) a)))
+
 (defn- scalar-val
   "A scalar's value (a bigint, or a double/float for a float) from its little-endian bytes"
   [[k bits] bs]
   (let [u (bytes->int bs)]
     (case k
-      :float (if (= bits 32) (Float/intBitsToFloat (unchecked-int (long u))) (Double/longBitsToDouble (.longValue (biginteger u))))
+      :float (case (long bits)
+               16 (half->double u)
+               32 (Float/intBitsToFloat (unchecked-int (long u)))
+               64 (Double/longBitsToDouble (.longValue (biginteger u)))
+               (throw (ex-info "promoted: an f128's value" {})))
       :int (if (>= u (reduce * 1N (repeat (dec bits) 2N))) (- u (reduce * 1N (repeat bits 2N))) u)
       u)))
 
@@ -164,7 +190,12 @@
   [[k bits] v]
   (let [n (quot bits 8)]
     (if (= k :float)
-      (le-bytes (if (= bits 32) (bit-and (long (Float/floatToRawIntBits (float v))) 0xffffffff) (bigint (biginteger (Double/doubleToRawLongBits (double v))))) n)
+      ;; (a double past a float's range is its infinity, and an operation on floats taken in double is rounded here as once, 53 >= 2*24+2)
+      (le-bytes (case (long bits)
+                  16 (double->half (double v))
+                  32 (bit-and (long (Float/floatToRawIntBits (unchecked-float (double v)))) 0xffffffff)
+                  64 (bigint (biginteger (Double/doubleToRawLongBits (double v))))
+                  (throw (ex-info "promoted: an f128's value" {}))) n)
       (le-bytes (mod (bigint v) (reduce * 1N (repeat bits 2N))) n))))
 
 (defn- f->int
@@ -535,12 +566,15 @@
                       kd (sk rv dst-ty)
                       cmp (fn [f] (val-bytes [:bool 8] (if (f) 1 0)))
                       fl? (= :float (first ka))
-                      arith (fn [f] (val-bytes kd (if fl? (if (= 32 (second ka)) (float (f (float x) (float y))) (f (double x) (double y))) (f x y))))]
+                      arith (fn [f] (val-bytes kd (f x y)))
+                      ;; (on doubles, primitive: a division by zero an infinity or a NaN)
+                      farith (fn [op] (let [p (double x) q (double y)]
+                                        (val-bytes kd (case op "Add" (+ p q) "Sub" (- p q) "Mul" (* p q) "Div" (/ p q) "Rem" (frem p q)))))]
                   (when (and (#{"Div" "Rem"} op) (not fl?) (zero? y)) (no "a division by zero" rv))
                   {:ty dst-ty :align (scalar-align (quot (second kd) 8))
-                   :bytes (case op
-                            "Add" (arith +) "Sub" (arith -) "Mul" (arith *)
-                            "Div" (arith (if fl? / quot)) "Rem" (arith (if fl? (fn [p q] (if (= 32 (second ka)) (float (rem (float p) (float q))) (rem (double p) (double q)))) rem))
+                   :bytes (case (if (and fl? (#{"Add" "Sub" "Mul" "Div" "Rem"} op)) "float" op)
+                            "float" (farith op)
+                            "Add" (arith +) "Sub" (arith -) "Mul" (arith *) "Div" (arith quot) "Rem" (arith rem)
                             "BitAnd" (val-bytes kd (.and (biginteger x) (biginteger y)))
                             "BitOr" (val-bytes kd (.or (biginteger x) (biginteger y)))
                             "BitXor" (val-bytes kd (.xor (biginteger x) (biginteger y)))
@@ -578,7 +612,7 @@
                    (let [k (sk rv (:ty va)) x (scalar-val k (:bytes va))]
                      {:ty dst-ty :align (:align va)
                       :bytes (case op
-                               "Neg" (val-bytes k (if (= :float (first k)) (if (= 32 (second k)) (float (- (float x))) (- (double x))) (- x)))
+                               "Neg" (val-bytes k (if (= :float (first k)) (- (double x)) (- x)))
                                "Not" (if (= :bool (first k)) (val-bytes k (if (zero? x) 1 0)) (val-bytes k (.not (biginteger x))))
                                (no (str "a unop " op) rv))}))))
         cast (fn [rv]
@@ -646,8 +680,12 @@
                  {:ty tyf :align (scalar-align (quot (second kd) 8))
                   :bytes (case kind
                            "IntToInt" (val-bytes kd x)
-                           "IntToFloat" (val-bytes kd (if (= 32 (second kd)) (float (.doubleValue (biginteger x))) (.doubleValue (biginteger x))))
-                           "FloatToFloat" (val-bytes kd (if (= 32 (second kd)) (float x) (double x)))
+                           "IntToFloat" ;; (rounded once, to the target: `9007199791611905i64 as f32`)
+                                        (case (long (second kd))
+                                          16 (le-bytes (build/round-bits (bigdec x) 5 10) 2)
+                                          32 (val-bytes kd (.floatValue (biginteger x)))
+                                          (val-bytes kd (.doubleValue (biginteger x))))
+                           "FloatToFloat" (val-bytes kd (double x))
                            "FloatToInt" (val-bytes kd (f->int kd x))
                            (no (str "a cast " kind) rv))})))))))))]
     ;; (queue 600c: a loop evaluated as CTFE runs it, each block visit counted, 20000 at most: repeat_u16's `while`, the

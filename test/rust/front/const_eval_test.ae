@@ -1,0 +1,59 @@
+(ns rust.front.const-eval-test
+  "fault-classes-1223: the values of float constants, each against rustc's rule computed by hand: a literal and a conversion rounded once to
+  their own type, IEEE's remainder, division and overflow, f16's arithmetic in f16, f128's refused by name (arbace.rust.front.build's
+  float-const, arbace.rust.front.build-run's eval-promoted over a body of one operation).
+
+    -main   exit 1 on a failing row"
+  (:require [arbace.rust.front.build :as build] [arbace.rust.front.build-run :as br]))
+
+(defn- ty [n] (list 'ty n (list (case (subs n 0 1) "f" 'float "i" 'int "u" 'uint) n)))
+(defn- size [n] (quot (parse-long (subs n 1)) 8))
+(defn- bits [n v] ; a number written for the type N
+  (let [m (reduce * 1N (repeat (* 8 (size n)) 2N))]
+    (mod (bigint (case n "f64" (Double/doubleToRawLongBits (double v)) "f32" (Float/floatToRawIntBits (float v)) v)) m)))
+(defn- const* [n v] (list 'const "c" (ty n) (list 'scalar (bits n v) (size n))))
+
+(defn- value
+  "The bits (hexadecimal) of the rvalue RV of the type DST, `_1` the SRC constant V"
+  [src v dst rv]
+  (try (let [r (br/eval-promoted {:blocks [{:stmts [(list 'assign '(place 1) (list 'use (const* src v))) (list 'assign '(place 2) rv)
+                                                    '(assign (place 0) (ref shared (place 2)))] :term '(return)}]
+                                  :locals [{:ty (ty dst)} {:ty (ty src)} {:ty (ty dst)}]})]
+         (format "%x" (biginteger (reduce (fn [a b] (+ (* a 256) b)) 0N (reverse (:bytes r))))))
+       (catch Exception e (.getMessage e))))
+
+(defn- cast* [src kind dst v] (value src v dst (list 'cast kind '(copy (place 1)) (ty dst))))
+(defn- op [t o a b] (value t a t (list 'binop o '(copy (place 1)) (const* t b))))
+(defn- lit [s t] (let [[_ text _ [_ b]] (build/float-const s false (list 'float t))] [(format "%x" (biginteger b)) text]))
+
+(defn- rows []
+  [["9007199791611905i64 as f32" (cast* "i64" "IntToFloat" "f32" 9007199791611905N) "5a000001"]
+   ["-9007199791611905i64 as f32" (cast* "i64" "IntToFloat" "f32" -9007199791611905N) "da000001"]
+   ["1e300f64 as f32" (cast* "f64" "FloatToFloat" "f32" 1e300) "7f800000"]
+   ["3u64 as f16" (cast* "u64" "IntToFloat" "f16" 3N) "4200"]
+   ["65520u64 as f16" (cast* "u64" "IntToFloat" "f16" 65520N) "7c00"]
+   ["0.1f64 as f16" (cast* "f64" "FloatToFloat" "f16" 0.1) "2e66"]
+   ["1u64 as f128" (cast* "u64" "IntToFloat" "f128" 1N) "promoted: an f128's value"]
+   ["1.0f16 + 1.0f16" (op "f16" "Add" 0x3c00 0x3c00) "4000"]
+   ["1.0f16 / 3.0f16" (op "f16" "Div" 0x3c00 0x4200) "3555"]
+   ["f32::MAX + f32::MAX" (op "f32" "Add" Float/MAX_VALUE Float/MAX_VALUE) "7f800000"]
+   ["1.0f32 / 3.0f32" (op "f32" "Div" 1.0 3.0) "3eaaaaab"]
+   ["5.0 / 0.0" (op "f64" "Div" 5.0 0.0) "7ff0000000000000"]
+   ["5.0 % 0.0" (op "f64" "Rem" 5.0 0.0) "7ff8000000000000"]
+   ["1.0 % 0.1" (op "f64" "Rem" 1.0 0.1) (format "%x" (Double/doubleToRawLongBits 0.09999999999999995))]
+   ["6e300 % 7.0" (op "f64" "Rem" 6e300 7.0) (format "%x" (Double/doubleToRawLongBits 6.0))]
+   ["-6.0 % 3.0" (op "f64" "Rem" -6.0 3.0) "8000000000000000"]
+   ["5.5 % f64::INFINITY" (op "f64" "Rem" 5.5 Double/POSITIVE_INFINITY) (format "%x" (Double/doubleToRawLongBits 5.5))]
+   ["7i32 % -4" (op "i32" "Rem" 7 -4) "3"]
+   ["1.00000017881393432617187499f32" (first (lit "1.00000017881393432617187499" "f32")) "3f800001"]
+   ["1e-7f16" (first (lit "1e-7" "f16")) "2"]
+   ["65519.9f16" (first (lit "65519.9" "f16")) "7bff"]
+   ["1.5f16's text" (lit "1.5" "f16") ["3e00" "const 1.5f16"]]
+   ["0.1f128" (first (lit "0.1" "f128")) "3ffb999999999999999999999999999a"]])
+
+(defn -main [& _]
+  (let [rs (rows) bad (remove (fn [[_ got want]] (= got want)) rs)]
+    (doseq [[w got want] bad] (println "FAIL" w "is" (pr-str got) "want" (pr-str want)))
+    (println (str "const-eval: " (count rs) " rows, " (count bad) " failing"))
+    (shutdown-agents)
+    (System/exit (if (seq bad) 1 0))))
