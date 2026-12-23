@@ -76,5 +76,32 @@ done
 [ -z "$bad" ] && ok "the data: each injected control of controls-rv64i-go.txt and controls-a64i-go.txt states its outcome" || no "no outcome stated:$bad"
 [ "$(grep -c '^for c in "linux-signal nodeliver [0-9]*" "linux-clone notls [0-9]*"; do$' "$here/test/asm/rv64i/linux_programs.bash")" = 1 ] \
   && ok "the data: linux_programs.bash's controls state their statuses" || no "linux_programs.bash: a control without its status"
+# the two judges of bin/repr-asm's a64i-check and x86i-check (leftovers-1222 row 38), with ARBACE_HOST_EXE: a control's run that ended
+# before it could show the fault's difference (the time limit, a crash of the emulator, a lockstep that did not run) finds nothing,
+# but for an end its line states; INJECTJ_DIR: the judges of another checkout (the test against main's before the cure)
+if [ -n "${ARBACE_HOST_EXE:-}" ]; then
+  J=${INJECTJ_DIR:-$here/test/asm} D=$t/judge; mkdir -p "$D/lib/arbace/asm/amd64"
+  # x86i's judge's decoder, not reached here: its tables are no input of this test
+  echo '(ns arbace.asm.amd64.decode) (defn decode [bs off n] {:fail true})' > "$D/lib/arbace/asm/amd64/decode.ae"
+  for x in a64i x86i; do
+    w=$D/$x; mkdir -p "$w"; printf 's\t0\t6f6b\n' > "$w/want.tsv"; : > "$w/build.tsv"
+    printf '# judge: verdict\n' > "$w/s.s"; printf 's\t%s\n' "$w/s.s" > "$w/list"
+    run() { printf '%s\n' "$2" > "$w/s.$1.status"; printf '%s' "$3" > "$w/s.$1.out"; printf '%s' "${4:-}" > "$w/s.$1.err"; }
+    printf '0\n' > "$w/s.status"; printf ok > "$w/s.out"; : > "$w/s.err"
+    run inject-f-wrong 0 no; run inject-f-status 3 ok; run inject-f-same 0 ok; run inject-f-hang 124 ""; run inject-f-stated 124 ""
+    case $x in a64i) run inject-f-died 132 "" "a64i: signal 4 at 0x10: :unimplemented"; k=sys tr=sys- ;;
+               *) run inject-f-died 132 "" "x86i: signal 4 at 0x10 :unimplemented"; k=lockstep tr=trace- ;; esac
+    echo "$x trace sys: DIFF after 2 system calls: x0" > "$w/s.${tr}f-diff"; echo "$x trace sys: EQUAL: 2 system calls" | { [ $x = a64i ] && cat || sed 's/EQUAL/equal/'; } > "$w/s.${tr}f-equal"
+    echo "$x trace: operation not permitted" > "$w/s.${tr}f-refused"; : > "$w/s.${tr}f-empty"
+    { for c in wrong status same hang died; do echo "$c inject s f:$c"; done; echo "stated inject s f:stated timeout"
+      for c in diff equal refused empty; do echo "$c $k s f:$c"; done; } > "$w/controls"
+    case $x in a64i) call="(asm.a64i-judge/controls \"$w\" \"$w/controls\" true)" ;; *) call="(asm.x86i-judge/controls \"$w\" \"$w/list\" \"$w/controls\")" ;; esac
+    st=0; ( ulimit -v 8388608; ARBACE_PATH=$D/lib:$here timeout 300 "$ARBACE_HOST_EXE" -e "(do (load-file \"$J/${x}_judge.ae\") nil)" -e "$call" ) > "$w/log" 2>&1 || st=$?
+    got=$(sed -n 's/^\(FAIL: \)\{0,1\}control \([a-z]*\): fails as it must$/\2/p' "$w/log" | tr '\n' ' ')
+    [ "$st" = 1 ] && [ "$got" = "wrong status stated diff " ] && [ "$(grep -c 'control ' "$w/log")" -ge 10 ] \
+      && ok "${x}_judge.ae: a wrong answer, a stated end and a difference found pass; a hang, a crash, no lockstep and the same answer fail" \
+      || no "${x}_judge.ae: passed: $got(status $st): $(tail -3 "$w/log")"
+  done
+fi
 echo "fail-open-inject-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail

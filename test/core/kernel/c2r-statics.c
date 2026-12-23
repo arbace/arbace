@@ -20,6 +20,8 @@ static int to_int(double d) { return (int) d; }
 static unsigned to_uint(float f) { return (unsigned) f; }
 static int letters(int i) { static unsigned char u[5] = "vwxyz"; static int *c = &cell; return u[i] + *c; }
 
+/* a block static set to the address of a static literal (C23) */
+static int kept(void) { static int *p = &(static int){40}; return ++*p; }
 int main(void) {
   int s = 0, i;
   for (i = 0; i < 6; i++) s += primes[i] * scale + zeros[i & 3];
@@ -28,5 +30,6 @@ int main(void) {
   ***three += 1;
   printf("cell %d digits %d %d\n", cell, first[1], first[2]);
   printf("letters %d %d\n", letters(0), letters(4));
+  printf("%d", kept()); printf(" %d\n", kept());
   return s == 0;
 }

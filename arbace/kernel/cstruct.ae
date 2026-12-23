@@ -448,16 +448,59 @@
       (let [a (if (arith? t) (conv-to a t) a) b (if (arith? t) (conv-to b t) b)]
         [(emit! 'num.arith [(first a) (first b)] attrs t) :value t]))))
 
+(defn- effects-form?
+  "Whether evaluating the checked form x may have a side effect: ci's builder's rule itself (arbace.c.build/effects-of, gcc's
+  TREE_SIDE_EFFECTS as far as ci tells: a call, an assignment, an increment, a statement expression, a volatile or atomic read,
+  a variably modified type's size, a form not known to have none), so that operator!'s order and ci's builder's agree."
+  [x]
+  (build/effects-of *res* x))
+
+;; late-mark, the control of operator!'s :c.late (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
+;; ci-run/operand-order.c): the right operand still raised first, the step unmarked, so that cgo's and c2r's printers, reading
+;; the left one where their own languages put it, read it early and differ from ci. Planted by either printer's fault variable.
+(def ^:private late-mark-fault? (boolean (some #(= "late-mark" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
+
+(defn- name-form? [x] (or (symbol? x) (and (seq? x) (= 'c/id (first x)))))
+
+(def ^:dynamic *gcc-order*
+  ;; false: operator!'s operands raised in the source's order, the step still marked :c.late (check-sample's cstruct-order.c
+  ;; control: the kept text refuses it; c-order-core-1222's review, M2)
+  true)
+
+(defn- reads-late?
+  "Whether operator!'s first step evaluates its right operand before its left one (the user's ruling of 2026-12-22: C's
+  operands in gcc's order, ci's, cgo's and c2r's), the rule stated once for ci's builder and this raising: a left variable
+  read after a right operand of an effect (arbace.c.build/reads-after?, `g + f ()`; for every operator a right operand that
+  begins with an evaluation of its own, `g - (f (), 0)`, build/hoisted-form?), or a right variable read before a left operand
+  of an effect (build/reads-before?, `gd () + z`, `gd () - z`). Its right operand raised first, the step marked :c.late, which cgo and c2r follow."
+  [h xs]
+  (boolean
+    (and (>= (count xs) 2)
+         (let [a (first xs) b (second xs) ta (:t (res-of a)) tb (:t (res-of b))
+               ot #(chk/usual (promoted a ta) (promoted b tb))]
+           (and ta tb
+                (or (and (name-form? a) (not (name-form? b)) (effects-form? b)
+                         (build/reads-after? h ta tb ot (build/hoisted-form? *res* b)))
+                    (and (name-form? b) (not (name-form? a)) (effects-form? a)
+                         (build/reads-before? h ta tb ot))))))))
+
 (defn- operator!
-  "(h x0 x1 ...): a left fold of binary steps, the inner ones (:c.fold) without a form of their own."
+  "(h x0 x1 ...): a left fold of binary steps, the inner ones (:c.fold) without a form of their own; x1 raised before x0 where
+  gcc reads x0 last (reads-late?)."
   [f]
   (let [h (first f) xs (rest f) r (res-of f) t (or (:t r) chk/t-int)
-        vals (mapv value-of xs)
+        late? (reads-late? h xs)
+        vals (if (and late? *gcc-order*)
+               (let [b (value-of (second xs)) a (value-of (first xs))]
+                 (into [a b] (map value-of (drop 2 xs))))
+               (mapv value-of xs))
         n (count vals)]
     (loop [acc (first vals) i 1]
       (let [last? (= i (dec n))
             st (if last? t (step-type h acc (vals i)))
             attrs (if last? (form-attrs f (range 1 (count f))) {:c.fold true :c.type (enc st)})
+            ;; :c.late: the step's right operand evaluated before its left one (reads-late?), which cgo and c2r follow
+            attrs (cond-> attrs (and late? (= i 1) (not late-mark-fault?)) (assoc :c.late true))
             x (binary! h acc (vals i) st attrs)]
         (if last? x (recur x (inc i)))))))
 
@@ -1738,6 +1781,26 @@
           (str "judged; " (count evl) " leaves whose data C evaluates (" (str/join ", " (for [[_ nm fp f] evl] (str nm " " (k/pr-data fp) " " (k/pr-data f))))
                "), c-sample.c's " cevl "; control comma-hoist: " (name hv) ": " (subs (str hwhy) 0 (min 140 (count (str hwhy))))
                "; with step 6 off: " (name ov) (when (not= ov :pass) (str ": " (subs (str owhy) 0 (min 140 (count (str owhy))))))))])
+     ;; C's operand order (c-order-core-1222's review, M2 and LOW 1): the raised unit's text kept, so that the order operator!
+     ;; raises in is held, not only its :c.late; the control raises in the source's order, the mark kept (*gcc-order*)
+     (let [to (read-tu h [] root "test/core/kernel/cstruct-order.c")
+           kept (str dir "cstruct-order.core")
+           [ov owhy otext] (if (= :ok (:status to)) (judge (with-meta [to] {:library true :root root}) "cstruct-order") [(:status to) (:message to)])
+           [cv2 _ ctext] (if (= :ok (:status to)) (binding [*gcc-order* false] (judge (with-meta [to] {:library true :root root}) "cstruct-order")) [:none])
+           want (when (.exists (java.io.File. kept)) (slurp kept))
+           first-diff (fn [a b] (let [la (str/split-lines (str a)) lb (str/split-lines (str b))
+                                      i (or (first (keep-indexed (fn [i [x y]] (when (not= x y) i)) (map vector la lb))) (min (count la) (count lb)))]
+                                  (str "line " (inc i) ": " (subs (str (nth la i "")) 0 (min 160 (count (str (nth la i ""))))))))
+           marks (count (re-seq #":c.late true" (str otext)))
+           ok (and (= ov :pass) (= otext want) (= 3 marks) (not= ctext want))]
+       ["cstruct-order.c" ok
+        (cond (not= ov :pass) (str (name ov) ": " owhy)
+              (not= otext want) (str "the raised unit is not the kept cstruct-order.core, at " (first-diff otext want))
+              (not= 3 marks) (str marks " steps marked :c.late, not 3")
+              (= ctext want) "the control (the source's order, the mark kept) is not refused by the kept text"
+              :else (str "judged; the raised unit is the kept cstruct-order.core byte for byte, 3 steps marked :c.late (late's, vol's, "
+                         "cplx's and none of early); the control, the source's order with the mark kept (" (name cv2) "), differs at "
+                         (first-diff ctext want)))])
      ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity), void expressions returned and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]
      ;; row 51 (the 12-22 leftovers): every C identifier the forms reserve as a head (repr/c's reserved-heads, the reader's words
      ;; nil and _) a function called by its name, a field, a parameter, a local and a label; one function called through a pointer

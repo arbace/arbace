@@ -78,7 +78,7 @@
    [["MOVSDrm" [XMM0 RBX 1 nil 0 nil]] {XMM0 129127208515966861313 RBX 100 :mem {100 3}} {XMM0 3}]]}
  {:table
   {:isa :asm-arm64
-   :cells [[u64 [X0 X1 X2 TPIDR_EL0]] [flag [N Z C V]]]
+   :cells [[u64 [X0 X1 X2 SP TPIDR_EL0]] [flag [N Z C V]]]
    :views {W0 [X0 0 32 :zero] W1 [X1 0 32 :zero] W2 [X2 0 32 :zero] WZR :zero XZR :zero}
    :calls {}
    :defs
@@ -107,6 +107,11 @@
     (row ["LDRXpost"] [w t n off]
          (when (same t n) (refuse "a base register loaded over (constrained unpredictable)"))
          (set t (ld u64 n)) (set w (add u64 n off)))
+    ;; `same` asks for one register by number: XZR and WZR are both 31, SP is not (A8's review)
+    (row ["LDPXi"] [t u n k] (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)"))
+         (set t (ld u64 (add u64 n k))) (set u (ld u64 (add u64 n (add u64 k 8)))))
+    (row ["STXRW"] [s v n] (when (same s v) (refuse "a status register that is also the stored one (constrained unpredictable)"))
+         (when (same s n) (refuse "a status register that is also the base (constrained unpredictable)")) (set s (reserve-store u32 relaxed n v)))
     (row ["LDXPX"] [t u n] (let v (reserve-load u128 relaxed n)) (set t (lo v)) (set u (hi v)))
     (row ["STXPX"] [s t u n] (set s (reserve-store u128 relaxed n (join u t))))
     (row ["CLREX"] [_] (reserve-clear))
@@ -118,13 +123,17 @@
     (row ["DMB"] [11] (fence seq_cst))
     (row ["ISB"] [_])
     (row ["SVC"] [_] (refuse "a system call"))]}
-  :records {"ADDSWrs" 4 "ADDSXrs" 4 "SUBSWrs" 4 "SUBSXrs" 4 "ADDXrx" 4 "ANDWri" 3 "ANDXri" 3 "CSELXr" 4 "LDRXpost" 4 "LDXPX" 3 "STXPX" 4
+  :records {"ADDSWrs" 4 "ADDSXrs" 4 "SUBSWrs" 4 "SUBSXrs" 4 "ADDXrx" 4 "ANDWri" 3 "ANDXri" 3 "CSELXr" 4 "LDRXpost" 4 "LDPXi" 4 "STXRW" 3 "LDXPX" 3 "STXPX" 4
             "CLREX" 1 "MRS" 2 "MSR" 2 "DMB" 1 "ISB" 1 "SVC" 1}
   :cases
   [[["ADDSWrs" [W0 W1 W2 194]] "case: 3 is none of 0 1 2"]
    [["ANDWri" [W0 W1 63]] "bitmask: 63 is a reserved encoding for u32"]
    [["ANDWri" [W0 W1 4103]] "bitmask: 4103 is a reserved encoding for u32"]
    [["LDRXpost" [X1 X1 X1 8]] [(refuse "a base register loaded over (constrained unpredictable)")]]
+   [["LDPXi" [XZR XZR X1 0]] [(refuse "a pair loaded into one register (constrained unpredictable)")]]
+   [["STXRW" [WZR WZR X1]] [(refuse "a status register that is also the stored one (constrained unpredictable)")]]
+   [["STXRW" [W1 W2 X1]] [(refuse "a status register that is also the base (constrained unpredictable)")]]
+   [["STXRW" [WZR W2 SP]] [(do (reserve-store u32 relaxed SP (cv u32 X2)))]]
    [["LDXPX" [X0 X1 X2]] [(let (tmp 0) (reserve-load u128 relaxed X2)) (set X0 (lo (tmp 0))) (set X1 (hi (tmp 0)))]]
    [["STXPX" [W0 X1 X2 X0]] [(set X0 (cv u32 (reserve-store u128 relaxed X0 (join X2 X1))))]]
    [["CLREX" [15]] [(reserve-clear)]]
