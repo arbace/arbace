@@ -4273,6 +4273,8 @@
     (declare-enum!* scope n)))
 
 (declare user-conv)
+(defn- gnu-packed? [n] (boolean (some #(and (= "NativeAttr" (:kind %)) (#{"packed" "__packed__"} (:_gnu %))) (:inner n))))
+
 (defn- declare-enum!* [scope n]
   (let [;; (queue 492, the checker: an enumeration defined by a qualified name is the named class's or namespace's member,
         ;; its enumerators too, [dcl.enum]/1, [class.mem]: `enum A::B : int { x };` then A::x)
@@ -4327,6 +4329,8 @@
     ;; (cpp-s4: an enumerator's initializer sees the earlier enumerators, of the underlying type before the closing brace,
     ;; [dcl.enum]/5 and [basic.scope.enum]: a scoped enumeration's too, <charconv>'s `general = fixed | scientific`)
     (let [neg (atom false)
+          fixed? (boolean (or scoped (get-in n [:fixedUnderlyingType :qualType])))
+          ety (atom under)
           ;; (cpp-read, 2026-11-24: the enumerators' values for [dcl.enum]/7 below)
           vals (atom [])]
       (loop [[c & more] (filter #(= "EnumConstantDecl" (:kind %)) (kids n)) v 0 bs (new-scope :enum scope :path (:path scope))]
@@ -4463,17 +4467,25 @@
                                               (str/trim (str (or (get-in n [:fixedUnderlyingType :qualType]) "int"))) "'")
                                          {:codegen/refused :enum})
                                 c))))
-            (when (neg? (long v)) (reset! neg true))
-            ;; (an unsigned long or unsigned long long initializer's value past long's, held as a negative long)
-            (swap! vals conj (cond @wide :wide
-                                   (and (integer? v) (neg? (long v)) x (re-find #"^unsigned long( long)?( int)?$" (str/trim (str (get-in x [:type :qualType])))))
-                                   (+ (bigint v) (bigint (.shiftLeft java.math.BigInteger/ONE 64)))
-                                   :else v))
             ;; (queue 484, the checker: [basic.scope.declarative]/5, [dcl.enum]: two enumerators of one name in an enumeration,
             ;; `enum E { e, e };`, DRs/dr2530.C; g++'s "redefinition of", at the second)
             (when (and (checking?) (seq (.get ^java.util.HashMap (:names es) (ucn-name (:name c)))))
               (*on-refusal* (ex-info (str "codegen: redefinition of enumerator '" (:name c) "'") {:codegen/refused :redecl}) c))
-            (enter! bs (:name c) (assoc e :ty under))
+            ;; ([dcl.enum]/5: before the closing brace an enumerator has its initializer's type, the next one's too: `a = 0x100000000,
+            ;; b = a + 1`; fault-classes-1223)
+            (when (and x (not fixed?))
+              (reset! ety (or (let [t (or xt (try (some-> (binding [*unevaluated* true] (analyze {:scope bs} x)) :ty abi/non-ref abi/unq)
+                                                 (catch arbace.lang.ExceptionInfo _ nil)))]
+                                (when (and (map? t) (abi/integral? t)) t))
+                              under)))
+            ;; (an unsigned long's or unsigned long long's value past long's, held as a negative long; its type the initializer's or, with
+            ;; none, the enumerator's before: `a = ~0ul`, `b = (X)-1`)
+            (let [big (and (integer? v) (neg? (long v))
+                           (or (contains? #{:ulong :ullong} (abi/bn (abi/unq (abi/underlying (abi/unq @ety)))))
+                               (and x (re-find #"^unsigned long( long)?( int)?$" (str/trim (str (get-in x [:type :qualType])))))))]
+              (when (and (neg? (long v)) (not big)) (reset! neg true))
+              (swap! vals conj (cond @wide :wide big (+ (bigint v) (bigint (.shiftLeft java.math.BigInteger/ONE 64))) :else v)))
+            (enter! bs (:name c) (assoc e :ty @ety))
             (enter! es (:name c) e)
             (when-not scoped (enter! scope (:name c) (cond-> e (#{:private :protected} eacc) (assoc :cx-access eacc :cx-cls (:cls scope)))))
             ;; (round 54: the next enumerator's implicit value past the last one; LONG_MAX's successor, underlying_type7.C's
@@ -4506,6 +4518,17 @@
       ;; `_Align _M_align : 2` held _Align_right, 2, read back as -2, and "{:>6}" padded on the left's other side)
       (when (and (not scoped) (not (get-in n [:fixedUnderlyingType :qualType])) (not @neg))
         (swap! abi/*enums* assoc-in [id :nonneg] true))
+      ;; (fault-classes-1223: [dcl.enum]/7, the underlying type is not larger than int only when int or unsigned int holds every
+      ;; enumerator's value: `enum E { a = 0x100000000 }` had been an int, a's value lost; GCC's choice, the first of int, unsigned int,
+      ;; long and unsigned long that does, and of the narrower ones too under GNU's packed)
+      (when (and (not fixed?) (:_body n))
+        (let [xs (map #(cond (true? %) 1N (false? %) 0N :else (bigint %)) (filter #(or (integer? %) (boolean? %)) @vals))
+              lo (apply min 0N xs) hi (apply max 0N xs)
+              fits (fn [t] (let [b (* 8 (abi/size-of t)) p (fn [k] (bigint (.shiftLeft java.math.BigInteger/ONE (int k))))]
+                             (if (abi/signed? t) (and (>= lo (- (p (dec b)))) (< hi (p (dec b)))) (and (>= lo 0) (< hi (p b))))))
+              ts (map abi/b (concat (when (gnu-packed? n) (if (neg? lo) [:schar :short] [:uchar :ushort])) [:int :uint :long :ulong]))]
+          (when-let [t (first (filter fits ts))]
+            (when (not= t abi/int*) (swap! abi/*enums* assoc-in [id :under] t)))))
       ;; (cpp-read, 2026-11-24, the checker: [dcl.enum]/7, an enumeration without a fixed underlying type whose enumerators' values
       ;; no standard integer type represents -- a negative one beside one above long long's maximum, or one past unsigned long
       ;; long's -- is ill-formed (D342-4 (a): the standard's rule, no extended integer type): GCC's "no integral type can represent all
@@ -6580,6 +6603,8 @@
   [v]
   ;; (cpp-rt-own2: a pointer's or an object's value, a map, is no number: not a constant, never a ClassCastException)
   (when (map? v) (throw (ex-info "not a constant: a pointer or an object as a number" {:codegen/not-constant true})))
+  ;; (fault-classes-1223: a fraction is no integral value; const-int had read `0.5 < 0.75` as 0 < 0)
+  (when (and (float? v) (not (== (double v) (Math/rint (double v))))) (throw (ex-info "not a constant: a floating value as an integer" {:codegen/not-constant true})))
   (if (and (integer? v) (not (instance? Long v)) (or (> v Long/MAX_VALUE) (< v Long/MIN_VALUE))) (bigint v) (long v)))
 
 (defn- wide-value? [v] (and (integer? v) (not (instance? Long v)) (or (> v Long/MAX_VALUE) (< v Long/MIN_VALUE))))
@@ -6597,7 +6622,8 @@
   one held as a negative long is 2^64 more ([conv.integral]/2's zero extension)."
   [src t v]
   (let [src (when src (abi/underlying (abi/unq src)))]
-    (if (and (wide? t) src (abi/integral? src) (not (abi/signed? src)) (not (wide? src)) (instance? Long v) (neg? (long v)))
+    ;; (fault-classes-1223: to a floating type too: `double d = 18446744073709551615ULL` had been -1.0)
+    (if (and (or (wide? t) (abi/floating? (abi/unq t))) src (abi/integral? src) (not (abi/signed? src)) (not (wide? src)) (instance? Long v) (neg? (long v)))
       (+ (bigint v) 18446744073709551616N)
       v)))
 
@@ -6670,8 +6696,8 @@
                               (some-> (:cx-cls v) abi/cls :targs seq))
             c (binding [*ce-wide* true *vci-active* (conj *vci-active* id) *cx-subst* (if inst-member? false *cx-subst*)]
                 (if-not inst-member?
-                  (const-int (or (:def-scope v) *root*) (:init v))
-                  (try (const-int (or (:def-scope v) *root*) (:init v))
+                  (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
+                  (try (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
                        (catch arbace.lang.ExceptionInfo e
                          (when (and (cx-inst-member-error? (ex-info (ex-message e) (assoc (ex-data e) :cx/node (:init v))))
                                     (not (:cx-inst-reported (var* id))))
@@ -6713,7 +6739,16 @@
   concept-satisfied?), or nil."
   nil)
 
-(defn const-int [scope n]
+;; clang's EvaluateAsInitializer (VarDecl::evaluateValue, the constant initialization CodeGen tries for every variable's initializer):
+;; a constant fold, not a core constant expression, so a const variable of floating type with a constant initializer reads as its value
+;; (ExprConstant's CCEDiag note_constexpr_ltor_non_constexpr: noted, not refused); g++.dg's init/float1.C (cpp-90)
+;; (fault-classes-1223: and, in the code generator, the floating operands of an integral constant, const-int's)
+(def ^:dynamic *ce-fold* false)
+
+(defn const-int
+  "The value of the integral constant expression `n`; with a variable's type `vt`, its initializer's converted to it ([dcl.init]:
+  fault-classes-1223, `const unsigned char c = 300;` had been read as 300, `const unsigned u = -1;` as -1)."
+  [scope n & [vt]]
   (tick!)
   ;; (queue 588: a main file's concept's constraint at its definition's cutoff, the scope's :cx-cutoff, template.ae's
   ;; concept-satisfied?)
@@ -6722,8 +6757,13 @@
         ;; integral_constant's `static constexpr T value {Value};` read by var-const-int in a constraint, cpp2a/concepts-pr67148.C's,
         ;; had been "not a constant: the expression :init-list")
         e (if (and (= :init-list (:op e)) (= 1 (count (:items e)))) (rv (first (:items e))) e)]
-    (letfn [(ev [e]
-              (case (:op e)
+    ;; (fault-classes-1223: an operation on floating operands is the constant evaluator's, ce-eval; the cases below compute on integers)
+    (letfn [(fp-op? [e] (and (#{:unop :binop :cmp :cond :land :lor :not} (:op e))
+                             (some #(when-let [t (:ty (get e %))] (abi/floating? (abi/unq t))) [:e :l :r :c :then :else])))
+            (ev [e]
+              (case (if (fp-op? e) :fp (:op e))
+                ;; (a const floating variable with an initializer read, as :load below reads one; the checker keeps [expr.const]/4's rule)
+                :fp (if (checking?) (ce-eval e) (binding [*ce-fold* true] (ce-eval e)))
                 :int (if (:ice e) 1 (if (and (:ty e) (wide? (:ty e))) (ce-wrap (:ty e) (:v e)) (:v e)))
                 ;; G5c: the value converted to the cast's type ([conv.integral]/3: modulo 2^N for an unsigned one), so that
                 ;; libstdc++'s __numeric_traits_integer<unsigned>::__is_signed, (_Value)(-1) < 0, is false
@@ -6734,7 +6774,8 @@
                 :unop (let [v (ev (:e e))]
                         (if (and (#{"-" "~"} (:o e)) (wide? (:ty e)))
                           (ce-wrap (:ty e) (if (= "-" (:o e)) (- (bigint v)) (- -1 (bigint v))))
-                          (case (:o e) "-" (unchecked-negate (long v)) "+" v "~" (bit-not (long v)) "!" (if (zero? (ce-num v)) 1 0))))
+                          ;; (fault-classes-1223: held as its type holds it, `-1u` 4294967295 and never -1: `-7u / 2`, `(long)~0u`)
+                          (ce-wrap (:ty e) (case (:o e) "-" (unchecked-negate (long v)) "+" v "~" (bit-not (long v)) "!" (if (zero? (ce-num v)) 1 0)))))
                 ;; (review 1111 #5: && and || short-circuit, [expr.log.and]/1, so that 2 || 1 / 0 is 1; a division by zero is not a
                 ;; constant, as ce-eval's, never Java's ArithmeticException: warn/overflow-warn-3.C's enumerators had crashed Sema)
                 :binop (let [a (ce-num (ev (:l e)))
@@ -6759,16 +6800,22 @@
                            c (cond (or (wide-value? a) (wide-value? b)) (compare (bigint a) (bigint b))
                                    (and (:ct e) (abi/integral? (:ct e)) (not (abi/signed? (:ct e))) (not (wide? (:ct e)))) (Long/compareUnsigned a b)
                                    :else (compare a b))]
-                       (case (:o e) "<" (if (neg? c) 1 0) ">" (if (pos? c) 1 0) "<=" (if (<= c 0) 1 0) ">=" (if (>= c 0) 1 0)
-                             "==" (if (zero? c) 1 0) "!=" (if (zero? c) 0 1)))
+                       ;; (fault-classes-1223: a NaN unordered, as ce-eval's)
+                       (if (or (and (float? a) (Double/isNaN a)) (and (float? b) (Double/isNaN b)))
+                         (if (= "!=" (:o e)) 1 0)
+                         (case (:o e) "<" (if (neg? c) 1 0) ">" (if (pos? c) 1 0) "<=" (if (<= c 0) 1 0) ">=" (if (>= c 0) 1 0)
+                               "==" (if (zero? c) 1 0) "!=" (if (zero? c) 0 1))))
                 :not (if (zero? (ce-num (ev (:e e)))) 1 0)
                 :land (if (and (not (zero? (ce-num (ev (:l e))))) (not (zero? (ce-num (ev (:r e)))))) 1 0)
                 :lor (if (or (not (zero? (ce-num (ev (:l e))))) (not (zero? (ce-num (ev (:r e)))))) 1 0)
                 :load (let [v (var* (:id (:e e)))] (if (and (:c (:ty v)) (:init v)) (var-const-int (:id (:e e))) (ce-eval e)))
                 (ce-eval e)))]
-      (if *ce-wide*
-        (binding [*ce-manifest* true] (ev e))
-        (narrow-out (binding [*ce-manifest* true *ce-wide* true] (ev e)))))))
+      (let [ev (if (and vt (abi/integral? (abi/unq vt)))
+                 (fn [e] (let [v (ev e)] (if (number? v) (ce-wrap vt (from-src (:ty e) vt v)) v)))
+                 ev)]
+        (if *ce-wide*
+          (binding [*ce-manifest* true] (ev e))
+          (narrow-out (binding [*ce-manifest* true *ce-wide* true] (ev e))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Constant evaluation ([expr.const]): the typed expressions of integral and floating values, calls of constexpr
@@ -7190,6 +7237,48 @@
     (when-not (< -9.2e18 d 9.2e18) (not-constant "a floating value out of an integer's range"))
     (long d)))
 
+;; fault-classes-1223: the evaluator holds a floating value as a double. What a double cannot hold, or would round a second time, is no
+;; constant for the code generator: the initialization is left to the run, where the type's own arithmetic computes it. The checker,
+;; whose verdicts need the value's being constant and not its last bits, keeps the double's.
+(defn- fp-inexact [v t]
+  (if (checking?) v (not-constant "a value the evaluator's double does not hold exactly, of the type " (name (abi/bn t)))))
+
+(defn- fp-held
+  "The number `v` converted to the floating type `t`, rounded once ([conv.double], [conv.fpint]), as the double that holds it."
+  [t v]
+  (let [d (if (float? v) (double v) (.doubleValue (biginteger v)))]
+    (case (abi/bn t)
+      (:float :float32) (double (if (float? v) (unchecked-float d) (.floatValue (biginteger v))))
+      (:double :float64 :float32x) d
+      ;; the wider types hold every double, and the integers a double holds
+      (:ldouble :float64x :float128 :float128n)
+      (if (or (float? v) (== (bigint v) (bigint (.toBigInteger (java.math.BigDecimal. d))))) d (fp-inexact d t))
+      ;; _Float16 and __bf16: a value of theirs alone (a multiple of the last place, within the range)
+      (let [[p emin emax] (if (= :bf16 (abi/bn t)) [8 -126 127] [11 -14 15]) e (if (Double/isNaN d) 0 (Math/getExponent d))]
+        (if (or (Double/isNaN d) (Double/isInfinite d) (zero? d)
+                (and (or (float? v) (== (bigint v) (bigint (.toBigInteger (java.math.BigDecimal. d))))) (<= e (long emax))
+                     (let [q (Math/scalb d (int (- (dec (long p)) (max e (long emin)))))] (== q (Math/rint q)))))
+          d (fp-inexact d t))))))
+
+(defn- fp-arith
+  "The operation `o` on `a` and `b` in the floating type `t`: a double's operation rounded to float is float's own ([Figueroa]: 53 >=
+  2*24+2); in a wider type the double's result only where it is the exact one."
+  [t o a b]
+  (let [a (double a) b (double b) r (double (case o "+" (+ a b) "-" (- a b) "*" (* a b) "/" (/ a b) (not-constant "op " o)))
+        bd (fn [x] (java.math.BigDecimal. (double x))) fin? (fn [x] (not (or (Double/isNaN (double x)) (Double/isInfinite (double x)))))]
+    (if (or (not (#{:ldouble :float64x :float128 :float128n} (abi/bn t))) (not (and (fin? a) (fin? b))) (and (= o "/") (zero? b))
+            (and (fin? r)
+                 (zero? (.compareTo ^java.math.BigDecimal (case o "+" (.add ^java.math.BigDecimal (bd a) (bd b)) "-" (.subtract ^java.math.BigDecimal (bd a) (bd b))
+                                                             "*" (.multiply ^java.math.BigDecimal (bd a) (bd b)) (.multiply ^java.math.BigDecimal (bd r) (bd b)))
+                                    (if (= o "/") (bd a) (bd r))))))
+      r (fp-inexact r t))))
+
+(defn int->fp
+  "The integer constant `v` of the type `src` as the floating type `t` holds it, or nil where the evaluator has no such value."
+  [src t v]
+  (try (fp-held (abi/unq t) (from-src src t v))
+       (catch arbace.lang.ExceptionInfo x (when-not (:codegen/not-constant (ex-data x)) (throw x)))))
+
 (defn ce-wrap
   "The value `v` as the type `t` holds it (integers wrapped to its width, bool 0/1, floats as doubles)."
   [t v]
@@ -7208,7 +7297,7 @@
       (= :bool (abi/bn t)) (if (if (number? v) (not (zero? (double v))) v) 1 0)
       ;; (h-cpp-consteval, the checker: a null pointer, :null's 0)
       (and (or (abi/ptr? t) (= :nullptr (abi/bn t))) (number? v) (zero? (double v)) (checking?)) 0
-      (abi/floating? t) (if (= :float (abi/bn t)) (double (unchecked-float (double v))) (double v))
+      (abi/floating? t) (fp-held t v)
       ;; (cpp-s5b, pending review 1111 #2: a 128-bit value is held as a long while it fits 64 bits, as the type's value
       ;; (an unsigned one not negative); outside, not a constant, never truncated)
       ;; (cpp-s13: reduced to the type's width, [conv.integral]/3, a BigInt when outside 64 bits: only inside an evaluation,
@@ -7225,6 +7314,19 @@
                                 (if (and (abi/signed? t) (>= y (bit-shift-left 1 (dec bits)))) (- y (bit-shift-left 1 bits)) y))))
       :else (not-constant "a value of " (pr-str t)))))
 
+(defn- bf-wrap
+  "The value `v` as the field `f` holds it: a bit-field's, modulo 2^width by its type's signedness ([class.bit], [conv.integral]/3;
+  fault-classes-1223: `unsigned a : 3` given 15 had been read as 15)."
+  [f v]
+  (if (and (:bits f) (integer? v) (not= :bool (abi/bn (abi/underlying (abi/unq (:ty f))))))
+    (let [w (long (:bits f)) m (.shiftLeft java.math.BigInteger/ONE (int w)) y (.mod (biginteger v) m)
+          y (if (and (pos? w) (abi/signed? (:ty f)) (.testBit y (int (dec w)))) (.subtract y m) y)]
+      (if (or (zero? w) (>= w (* 8 (long (abi/size-of (abi/unq (:ty f))))))) v (long y)))
+    v))
+
+(defn- lv-field "The field an lvalue names, a member access's, or nil." [x]
+  (when (and (= :field (:op x)) (integer? (:i x)) (:cls x)) (nth (:fields (abi/cls (:cls x))) (:i x) nil)))
+
 (def ^:dynamic *ce-steps* nil)
 (def ^:dynamic *constexpr-ops-limit* nil) ; cpp-sema-const: GCC's -fconstexpr-ops-limit=N when given (arbace.repr.cpp.diag), else nil
 ;; CX12 (the checker): true while a constexpr function's body is evaluated (the sure rules below judge the initializer's own
@@ -7236,10 +7338,6 @@
 (def ^:dynamic *ce-depth* 0)
 (def ^:dynamic *constexpr-depth* 512)
 
-;; clang's EvaluateAsInitializer (VarDecl::evaluateValue, the constant initialization CodeGen tries for every variable's initializer):
-;; a constant fold, not a core constant expression, so a const variable of floating type with a constant initializer reads as its value
-;; (ExprConstant's CCEDiag note_constexpr_ltor_non_constexpr: noted, not refused); g++.dg's init/float1.C (cpp-90)
-(def ^:dynamic *ce-fold* false)
 
 (defn- ce-top-sure!
   "CX12 (the checker): an operation of the constexpr variable's initializer itself that [expr.const]/5 makes not a core
@@ -7289,7 +7387,9 @@
                   ;; no constant, clang's EvaluateBuiltinConstantP)
                   (:no-fold e) (if *ce-manifest* 0 (not-constant "__builtin_constant_p of a value"))
                   :else (if (and (:ty e) (wide? (:ty e))) (ce-wrap (:ty e) (:v e)) (:v e)))
-       :float (:v e)
+       ;; (a long double literal's own text, :lit, where the double it was read as is not its value)
+       :float (if (and (:lit e) (not (checking?)) (not (zero? (.compareTo (java.math.BigDecimal. (double (:v e))) (try (java.math.BigDecimal. ^String (:lit e)) (catch NumberFormatException _ java.math.BigDecimal/ZERO))))))
+                (fp-inexact (:v e) t) (:v e))
        ;; (h-cpp-consteval, the checker: a null pointer, the value 0 of a pointer type -- not in the code generator's folds)
        ;; (cpp-tzdb: under ce-object, the object's constant initialization, a null pointer value its pointer leaf writes)
        :null (cond (checking?) 0 *ce-gaddr* {::gaddr ::null ::off 0} :else (not-constant "a null pointer"))
@@ -7405,7 +7505,7 @@
                     ;; (cpp-def, the checker: [expr.mul]/4, a division by zero is undefined for floating operands too, no
                     ;; constant expression: GCC's "... is not a constant expression", ubsan/pr63956.C's fn4)
                     (when (and (checking?) (= "/" (:o e)) (zero? b)) (ub! e "division by zero"))
-                    (ce-wrap t (case (:o e) "+" (+ a b) "-" (- a b) "*" (* a b) "/" (/ a b) (not-constant "op " (:o e)))))
+                    (ce-wrap t (fp-arith t (:o e) a b)))
                   (let [a (ce-num a) b (ce-num b) u (not (abi/signed? t))]
                     ;; (CX12, the checker: the operations whose result is undefined, ExprConstant's diagnostics)
                     (when (and (checking?) (abi/integral? t) (#{"+" "-" "*" "/" "%" "<<" ">>"} (:o e)))
@@ -7510,7 +7610,10 @@
                         (cond (or (wide-value? a) (wide-value? b)) (compare (bigint a) (bigint b))
                               (or (abi/signed? (:ct e)) (wide? (:ct e))) (compare (long a) (long b))
                               :else (Long/compareUnsigned (long a) (long b))))]
-              (if (case (:o e) "<" (neg? c) ">" (pos? c) "<=" (<= c 0) ">=" (>= c 0) "==" (zero? c) "!=" (not (zero? c))) 1 0)))
+              ;; ([expr.rel], [expr.eq] of floating operands: a NaN is unordered, compare's 0 had made it equal to everything)
+              (if (if (and (= c 0) (or (float? a) (float? b)) (or (Double/isNaN (double a)) (Double/isNaN (double b))))
+                    (= "!=" (:o e))
+                    (case (:o e) "<" (neg? c) ">" (pos? c) "<=" (<= c 0) ">=" (>= c 0) "==" (zero? c) "!=" (not (zero? c)))) 1 0)))
        :land (if (and (not (zero? (ce-num (ev (:l e))))) (not (zero? (ce-num (ev (:r e)))))) 1 0)
        :lor (if (or (not (zero? (ce-num (ev (:l e))))) (not (zero? (ce-num (ev (:r e)))))) 1 0)
        :cond (if (zero? (ce-num (ev (:c e)))) (ev (:else e)) (ev (:then e)))
@@ -7622,7 +7725,9 @@
                                         ;; (cpp-small, H: a const variable, not constexpr, whose initializer is surely not constant:
                                         ;; the value not usable, at the read, [expr.const]/4 and /5.9, as g++ places it, not at the
                                         ;; initializer's operation: cpp23/constexpr-nonlit4.C's `return v;`)
-                                        (try (binding [*ce-manifest* true *vci-active* (conj *vci-active* (:id x))] (ce-eval ix {}))
+                                        ;; (fault-classes-1223: the initializer as written has its own type, an unsigned one held as a
+                                        ;; negative long: `constexpr double d = 18446744073709551615ULL;` had been read as -1.0)
+                                        (try (binding [*ce-manifest* true *vci-active* (conj *vci-active* (:id x))] (from-src (:ty ix) (:ty v) (ce-eval ix {})))
                                              (catch arbace.lang.ExceptionInfo ex
                                                (let [d (ex-data ex)]
                                                  (if (and (checking?) (not (:constexpr v)) (:cx/sure d) (:cx/at d) (:cx-at x) (:name v))
@@ -7670,7 +7775,7 @@
                      ;; error "... is not a constant expression" at the store, cpp1y/pr68180.C's `v[i]=i`)
                      _ (when (and (checking?) (= :vec-elem (:op x))) (ub! e "a store into a vector's element is not a constant expression"))
                      l (ce-lv x env)
-                     v (if (abi/class? (abi/unq (:ty x))) (ce-glvalue (:r e) env) (ce-wrap (:ty x) (ev (:r e))))]
+                     v (if (abi/class? (abi/unq (:ty x))) (ce-glvalue (:r e) env) (bf-wrap (lv-field x) (ce-wrap (:ty x) (ev (:r e)))))]
                  (ce-check-const! e l)
                  (ce-union-write! e x l)
                  (ce-put! l v))
@@ -7686,8 +7791,10 @@
                     (do (when-not (#{"+" "-"} (:o e)) (not-constant "a pointer's compound assignment"))
                         (ce-put! l (ce-ptr-add old (if (= "-" (:o e)) (- (long r)) (long r)))))
                     (let [ct (:ct e)
+                          ;; (the left operand converted to the operation's type, [expr.assign]/7: a negative char's in unsigned)
+                          old (if (number? old) (ce-wrap ct (from-src (:ty x) ct old)) old)
                           v (ce-eval {:op :binop :o (:o e) :ty ct :l {:op (if (float? old) :float :int) :v old} :r {:op (if (float? r) :float :int) :v r}} env)]
-                      (ce-put! l (ce-wrap (:ty x) v)))))
+                      (ce-put! l (bf-wrap (lv-field x) (ce-wrap (:ty x) v))))))
        :incdec (let [x (:e e)
                      _ (when (and (checking?) (= :vec-elem (:op x))) (ub! e "a store into a vector's element is not a constant expression"))
                      l (ce-lv x env)
@@ -7711,7 +7818,7 @@
                                                                  " is outside the range of representable values")
                                                 (not-constant "a signed overflow")))))
                                       (ce-wrap (:ty x) r)))]
-                 (ce-put! l nv) (if (:post e) old nv))
+                 (let [nv (bf-wrap (lv-field x) nv)] (ce-put! l nv) (if (:post e) old nv)))
        :call (cond
                (and (checking?) (= :dtor (:kind (fnd (:fn e)))) (:obj e) (not (:virtual e)))
                (ce-explicit-dtor! e env)
@@ -8567,7 +8674,7 @@
                        ;; read, not evaluated again -- cpp0x/overflow1.C's Fib<i>::value, each reading two others)
                        memo? (contains? v :cx-ice-val)
                        x (when-not memo? (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope (or (:def-scope v) *root*)} init))))
-                       c (atom (if memo? (:cx-ice-val v) (ce-wrap (:ty v) (ce-keep-pos #(binding [*ce-manifest* true *ce-in-call* true] (ce-eval x {}))))))]
+                       c (atom (if memo? (:cx-ice-val v) (ce-wrap (:ty v) (ce-keep-pos #(binding [*ce-manifest* true *ce-in-call* true] (from-src (:ty x) (:ty v) (ce-eval x {})))))))]
                    (when *ce-const* (swap! *ce-const* conj c))
                    (when *ce-unknown* (swap! *ce-unknown* assoc [:global (:id e)] c))
                    ;; (cpp-sema-const: an automatic variable's object marked, ::lvar, for [expr.const]/13's permitted results)
@@ -8961,7 +9068,7 @@
               (doseq [fl (:fields ti)]
                 (let [ft (:ty (nth (:fields c) (:field fl)))]
                   (when-not (and (= :none (:i (:init fl))) (not (abi/class? (abi/unq ft))))
-                    (swap! cell assoc (:field fl) (ce-adopt! cell [(:field fl)] (ce-store ft (binding [*ce-mi-at* (:at fl)] (ce-init ft (:init fl) env2))))))))))
+                    (swap! cell assoc (:field fl) (ce-adopt! cell [(:field fl)] (bf-wrap (nth (:fields c) (:field fl)) (ce-store ft (binding [*ce-mi-at* (:at fl)] (ce-init ft (:init fl) env2)))))))))))
         (ce-exec (:tbody f) env2))
       (catch arbace.lang.ExceptionInfo x
         (let [d (ex-data x)]
@@ -9099,12 +9206,12 @@
                              (doseq [[fi it] (map vector fu (drop nb items))]
                                (let [ft (:ty (nth (:fields c) fi))]
                                  (swap! cell assoc fi (ce-fresh-of ft))
-                                 (let [x (ce-store ft (ce-dmi-at it use (ce-init ft it env2)))] (swap! cell assoc fi (ce-adopt! cell [fi] x)))))
+                                 (let [x (bf-wrap (nth (:fields c) fi) (ce-store ft (ce-dmi-at it use (ce-init ft it env2))))] (swap! cell assoc fi (ce-adopt! cell [fi] x)))))
                              ;; (cpp-ce2: tagged with its cell, which its place aliases, ce-adopt!)
                              (ce-made @cell cell))
                          (as-> {::cls cid} o
                            (reduce (fn [o [b it]] (assoc o [:b (:cls b)] (ce-init {:k :class :id (:cls b)} it env))) o (map vector bs items))
-                           (reduce (fn [o [fi it]] (let [ft (:ty (nth (:fields c) fi))] (assoc o fi (ce-store ft (ce-init ft it env))))) o (map vector fu (drop nb items))))))
+                           (reduce (fn [o [fi it]] (let [ft (:ty (nth (:fields c) fi))] (assoc o fi (bf-wrap (nth (:fields c) fi) (ce-store ft (ce-init ft it env)))))) o (map vector fu (drop nb items))))))
               (and u (abi/arr? u)) (let [el (:of u)
                                          xs (mapv #(ce-store el (ce-init el % env)) (:items i))]
                                      (into xs (repeat (- (long (or (:n u) (count xs))) (count xs)) (if (:fill i) (ce-store el (ce-init el (:fill i) env)) (ce-zero-of el)))))
@@ -9306,7 +9413,7 @@
         (upd-var! id assoc :cptr r)
         r))))
 
-(defn- promote-type [t]
+(defn promote-type [t]
   (let [t (abi/unq t)]
     (cond
       (abi/enum? t) (let [u (abi/underlying t)] (promote-type u))
@@ -10014,9 +10121,9 @@
       (= from to) 0
       (and (abi/arith? to) (or (abi/arith? from) (and (abi/enum? from) (not (:scoped (abi/enm (:id from)))))))
       (if (or (= (promote-type from) to)
-              ;; (cpp-rind, the checker: [conv.prom]/4, an unscoped enumeration with a fixed underlying type promotes to that type
+              ;; (cpp-rind: [conv.prom]/4, an unscoped enumeration with a fixed underlying type promotes to that type
               ;; too, not only to its promoted type: cpp0x/scoped_enum11.C's f4(e2) for f4(short) and f4(long))
-              (and (checking?) (abi/enum? from) (:fixed (abi/enm (:id from))) (= (abi/unq (abi/underlying from)) to)))
+              (and (abi/enum? from) (:fixed (abi/enm (:id from))) (= (abi/unq (abi/underlying from)) to)))
         (if (or (abi/enum? from) (contains? abi/int-ranks (abi/bn from))) 1 2)
         (if (and (= :float (abi/bn from)) (= :double (abi/bn to))) 1 2))
       (and (= :bool (abi/bn to)) (or (abi/ptr? from) (abi/arith? from))) 2
@@ -10507,9 +10614,9 @@
                         (and (checking?) (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))
                              (:nx (:to ft)) (abi/fn? (:to tt)) (not (:nx (:to tt))))
                         (assoc :fnptr true)
-                        ;; (cpp-rind, the checker: [over.ics.rank]/4.2 (DR 1601), the promotion of an enumeration with a fixed
+                        ;; (cpp-rind: [over.ics.rank]/4.2 (DR 1601), the promotion of an enumeration with a fixed
                         ;; underlying type to that type before its promotion to the promoted type)
-                        (and (checking?) (= 1 r) (abi/enum? ft) (:fixed (abi/enm (:id ft))) (= (abi/unq (abi/underlying ft)) tt))
+                        (and (= 1 r) (abi/enum? ft) (:fixed (abi/enm (:id ft))) (= (abi/unq (abi/underlying ft)) tt))
                         (assoc :enum-under true)
                         (and (abi/ptr? ft) (abi/ptr? tt) (abi/void? (:to tt)) (not (abi/void? (:to ft)))) (assoc :ptr-void true)
                         (and (abi/ptr? ft) (abi/ptr? tt) (class-id (:to ft)) (class-id (:to tt))
@@ -13530,6 +13637,16 @@
         (assoc e :targs-text tt :targs-scope (:scope ctx))
         e))))
 
+(defn- bf-operand
+  "The operand `e` of a built-in operator; a bit-field of an integral type whose values int holds, promoted to int ([conv.prom]/5:
+  `unsigned a : 4`, `b.a - 8 < 0`), one of a wider type whose values unsigned int holds, to that; an enumeration's is not."
+  [e]
+  (let [t (abi/unq (:ty e)) w (when (and (= :field (:op e)) (integer? (:i e)) (:cls e)) (some-> (abi/cls (:cls e)) :fields (nth (:i e) nil) :bits))]
+    (if (and (integer? w) (abi/integral? t) (not (abi/enum? t)) (not= :bool (abi/bn t)))
+      (let [s (abi/signed? t) pt (cond (<= (long w) (if s 32 31)) abi/int* (= 32 (long w)) abi/uint* :else nil)]
+        (if (and pt (not= pt (promote-type t))) (convert-scalar (rv e) pt false) e))
+      e)))
+
 (defn- arith-binop [o l r]
   (let [l (rv l) r (rv r)
         lv (abi/unq (:ty l)) rv' (abi/unq (:ty r))]
@@ -13607,7 +13724,7 @@
   "The built-in three-way comparison ([expr.spaceship]): the operands' common type, its category's class prvalue
   ({:op :cmp3}, the code generator's -1, 0, 1 or partial_ordering's unordered 2)."
   [l r]
-  (let [a (rv l) b (rv r) lt (:ty a) rt (:ty b)]
+  (let [a (rv (bf-operand l)) b (rv (bf-operand r)) lt (:ty a) rt (:ty b)]
     (cond
       (and (abi/arith? lt) (abi/arith? rt))
       (let [ct (arith-common lt rt)]
@@ -13617,7 +13734,7 @@
       :else (fail :operator "<=> of " (pr-str lt) " and " (pr-str rt)))))
 
 (defn- builtin-binop [o l r]
-  (let [lt (:ty (rv l)) rt (:ty (rv r))]
+  (let [l (bf-operand l) r (bf-operand r) lt (:ty (rv l)) rt (:ty (rv r))]
     ;; (cpp-read-indep, the checker: [expr.eq]/2-4 and [expr.arith.conv]: std::nullptr_t takes part in no arithmetic, and is
     ;; compared for equality only with a pointer, a pointer to member, another std::nullptr_t or a null pointer constant: GCC's
     ;; "invalid operands of types 'int' and 'std::nullptr_t' to binary 'operator=='", cpp0x/nullptr07.C, nullptr10.C)
@@ -13862,10 +13979,10 @@
   (when (and (checking?) (#{:xv :pr} (:cat l)) (some? (:ty l)) (not (abi/class? (abi/unq (:ty l)))))
     (fail :assign "assignment to an rvalue (a compound assignment's)"))
   (cx-read-only! l nil ctx)
-  (let [lt (abi/unq (:ty l)) r (rv r)]
+  (let [lt (abi/unq (:ty l)) r (rv (bf-operand r))]
     (if (abi/ptr? lt)
       {:op :cassign :o o :l l :r (convert-scalar r abi/long* false) :ct lt :ty (:ty l) :cat :lv :ptr true}
-      (let [ct (if (#{"<<" ">>"} o) (promote-type lt) (arith-common lt (:ty r)))]
+      (let [lp (:ty (bf-operand l)) ct (if (#{"<<" ">>"} o) (promote-type lp) (arith-common lp (:ty r)))]
         {:op :cassign :o o :l l :r (convert-scalar r (if (#{"<<" ">>"} o) ct ct) false) :ct ct :ty (:ty l) :cat :lv}))))
 
 (defn- cx-reinterpret-cast?
@@ -16921,7 +17038,7 @@
                 _ (when (and (checking?) ca cb (not= ca cb) (not (abi/derived-from? ca cb)) (not (abi/derived-from? cb ca)))
                     (fail :conversion "cannot convert between distinct pointer types implicitly (conditional expression between distinct pointer types lacks a cast)"))
                 t (cond (= (abi/unq (:ty a)) (abi/unq (:ty b))) (abi/unq (:ty a))
-                        (and (abi/arith? (:ty a)) (abi/arith? (:ty b))) (arith-common (:ty a) (:ty b))
+                        (and (abi/arith? (:ty a)) (abi/arith? (:ty b))) (arith-common (:ty (bf-operand a)) (:ty (bf-operand b)))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? ca cb)) (cvp (:ty b) (:ty a))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? cb ca)) (cvp (:ty a) (:ty b))
                         ;; (cpp-sema-ovl, the checker: [expr.type]/4.4, a pointer to noexcept function and one to the function
@@ -17333,7 +17450,9 @@
     ;; (cpp-read-indep, the checker: a wide or UTF character literal of its own type, [lex.ccon]/3-6 -- wchar_t, char8_t, char16_t
     ;; or char32_t -- so L'\0' is no integer literal and no null pointer constant since C++11, cpp0x/nullptr37.C; the code
     ;; generator's int kept)
-    "CharacterLiteral" {:op :int :v (long (:value n))
+    ;; (fault-classes-1223: the dump's value is the 32 bits without a sign: a char's, an int's and a wchar_t's has one, '\xff' -1)
+    "CharacterLiteral" {:op :int :v (let [v (long (:value n))]
+                                      (case (get-in n [:type :qualType] "char") "char" (long (unchecked-byte v)) ("int" "wchar_t") (long (unchecked-int v)) v))
                         :ty (let [qt (get-in n [:type :qualType] "char")]
                               (or (when (checking?) ({"wchar_t" (abi/b :wchar) "char8_t" (abi/b :char8) "char16_t" (abi/b :char16) "char32_t" (abi/b :char32)} qt))
                                   (int-type-of qt)))
@@ -17479,7 +17598,8 @@
                       {:op :int :v (long v) :ty (if (re-find #"^\s*__(is|has|reference)_" t) abi/bool* abi/ulong*) :cat :pr})
     "CXXBoolLiteralExpr" {:op :int :v (if (:value n) 1 0) :ty abi/bool* :cat :pr}
     "FloatingLiteral" (let [qt (get-in n [:type :qualType])]
-                        {:op :float :v (Double/parseDouble (:value n)) :lit (when (= qt "long double") (:value n))
+                        ;; (fault-classes-1223: a float literal's text has the float's nine digits, not its value: `0.1f + 0.2f == 0.3f`)
+                        {:op :float :v (let [v (Double/parseDouble (:value n))] (if (#{"float" "_Float32"} qt) (double (unchecked-float v)) v)) :lit (when (= qt "long double") (:value n))
                          :ty (case qt "float" abi/float* "long double" (abi/b :ldouble) "_Float16" (abi/b :float16) "__float128" (abi/b :float128)
                                ;; (cpp-extfloat: GCC's suffixes, arbace.repr.cpp.lit/*gnu-floats*)
                                "_Float32" (abi/b :float32) "_Float64" (abi/b :float64) "_Float128" (abi/b :float128n)
@@ -17794,7 +17914,7 @@
                     (abi/arith? t) (cond (= o "__real") e (abi/floating? t) {:op :float :v 0.0 :ty t :cat :pr} :else {:op :int :v 0 :ty t :cat :pr})
                     :else (fail :operator "unary " o)))
             "__extension__" e
-            ("-" "+" "~") (let [r (rv e) pt (promote-type (:ty r))]
+            ("-" "+" "~") (let [r (rv (bf-operand e)) pt (promote-type (:ty r))]
                             ;; (cpp-diag-b, 2026-11-22: [expr.unary.op]/7-10: unary + takes an arithmetic, unscoped enumeration or
                             ;; pointer operand, unary - an arithmetic or unscoped enumeration one, ~ an integral or unscoped
                             ;; enumeration one: GCC's "wrong type argument to unary minus", "to bit-complement")
@@ -20408,6 +20528,7 @@
                        _ (when (and (checking?) (abi/class? (abi/unq (:ty e))) (empty? (conv-tmpls (class-id (:ty e))))
                                     (every? #(let [g (fnd %)] (and (:explicit g) (:explicit-sure g))) (conv-fns (class-id (:ty e)))))
                            (fail :decomp "switch quantity not an integer"))
+                       e (bf-operand e)
                        pt (promote-type (:ty e))]
                    {:s :block :items (vec (concat (when init [(stmt c init)])
                                                   [{:s :switch :e (convert-scalar e pt false) :ty pt :body (stmt (block-ctx c) (second ks))}]))})

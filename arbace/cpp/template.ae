@@ -34,6 +34,7 @@
   what written). Refusals as in sema: {:codegen/refused :template ...}."
   (:require [arbace.cpp.abi :as abi]
             [arbace.cpp.sema :as sema]
+            [arbace.repr.cpp.lit :as lit]
             [arbace.repr.cpp.types :as ct]
             [arbace.string :as str]))
 
@@ -240,6 +241,14 @@
   [v x]
   (if (and (number? x) (abi/integral? (abi/unq (:ty v)))) (sema/ce-wrap (:ty v) x) x))
 
+(def ^:private ^:dynamic *text-ty*
+  "An atom, while a constant's text is evaluated: [VALUE TYPE] of the named constant last read (const-entity, member-constant)."
+  nil)
+
+(defn- typed-read "The variable v's constant value x, noted with its type for the text that names it." [v x]
+  (when *text-ty* (reset! *text-ty* [x (:ty v)]))
+  x)
+
 (def ^:private ^:dynamic *enum-lit*
   "cpp-tzdb: when bound (an atom), the last enumerator const-entity read, [value type]: a conditional's operands of a
   dependent condition kept typed, {:k :elit}."
@@ -291,7 +300,7 @@
   (let [es (if (= 1 (count parts)) (sema/lookup scope (first parts)) (sema/lookup-qualified scope parts))
         e (first es)]
     (case (:e e)
-      :enumerator (do (when *enum-lit* (reset! *enum-lit* [(:val e) (:ty e)])) (:val e))
+      :enumerator (do (when *enum-lit* (reset! *enum-lit* [(:val e) (:ty e)])) (when *text-ty* (reset! *text-ty* [(:val e) (:ty e)])) (:val e))
       :nttp (cond-> {:k :tparam-v :i (:i e) :tid (:tid e)} (:pack e) (assoc :pack true))
       :texpr (:x e)
       :var (let [v (sema/var* (:id e))]
@@ -314,7 +323,7 @@
                    (or (cx-class-targ scope (symbol (first parts)) abi/long*) (fail :template "not a constant: " (first parts)))
                    (and (:c (:ty v)) (:init v))
                    (let [at sema/*at* saved (some-> at deref)]
-                     (try (var-value v (sema/const-int (or (:def-scope v) scope) (:init v)))
+                     (try (typed-read v (var-value v (sema/const-int (or (:def-scope v) scope) (:init v))))
                           (catch arbace.lang.ExceptionInfo x
                             ;; (cpp-tmpl-c: a class object whose conversion functions are surely not constexpr, cx-class-init-not-constant!,
                             ;; reported at the argument, the analysis' position before the initializer's; parse/constant4.C's Y<J>)
@@ -376,7 +385,7 @@
         (let [e (first (map second (sema/class-lookup (:id t) nm false)))]
           (if (= :var (:e e))
             (let [v (sema/var* (:id e))]
-              (if (and (:c (:ty v)) (:init v)) (var-value v (sema/const-int (or (:def-scope v) (:scope (abi/cls (:id t)))) (:init v)))
+              (if (and (:c (:ty v)) (:init v)) (typed-read v (var-value v (sema/const-int (or (:def-scope v) (:scope (abi/cls (:id t)))) (:init v))))
                   ;; (cpp-tmpl-b: a static data member with no initializer yet, const-entity's rule)
                   (if (sema/checking?) (const-entity (:scope (abi/cls (:id t))) [nm]) (fail :template "not a constant: " nm))))
             (const-entity (:scope (abi/cls (:id t))) [nm]))))))
@@ -514,6 +523,62 @@
             "neg" (unchecked-negate a) "!" (if (zero? a) 1 0) "~" (bit-not a) "?" (if (zero? a) c b)
             (do (ok b) (long ((binary-fns o) a b)))))))))
 
+;; fault-classes-1223: fold alone knows no types, so `~0u > 0`, `-1 < 1u` and `sizeof(int) - 8 > 0` were folded as signed 64-bit integers
+;; and `0.1f + 0.2f` as doubles. Beside an operand's value the text keeps its type where it knows one (*text-ty*: a literal's, a cast's,
+;; sizeof's, a named constant's), and an operator whose operands' types are both known is typed-fold's; the others are fold's as before.
+(defn- text-type
+  "The type `t` (abi's) of an operand after the integral promotions, when typed-fold computes in it (an integer of at most 64 bits,
+  float, double), else nil."
+  [t]
+  (when (and (map? t) (#{:b :enum} (:k (abi/unq (abi/non-ref t)))))
+    (let [u (abi/unq (abi/non-ref t)) p (sema/promote-type u)]
+      (when (or (#{:float :double} (abi/bn p)) (and (abi/integral? p) (<= (long (abi/size-of p)) 8))) p))))
+
+(defn- to-float
+  "A constant converted to float, rounded once (an integer never by way of a double), as the double that holds it."
+  [v]
+  (double (if (float? v) (.floatValue (Double/valueOf (double v))) (.floatValue (biginteger v)))))
+
+(defn- in-type
+  "The number `v` converted to the type `t` of text-type's: an integer modulo 2^N in fold's representation, a float or a double."
+  [t v]
+  (cond (= :float (abi/bn t)) (to-float v)
+        (= :double (abi/bn t)) (dbl v)
+        :else (let [m (bigint (.shiftLeft java.math.BigInteger/ONE (int (* 8 (long (abi/size-of t))))))
+                    x (mod (if (float? v) (bigint (lng v)) (bigint v)) m)
+                    x (if (and (abi/signed? t) (>= x (quot m 2))) (- x m) x)]
+                (if (<= x 9223372036854775807) (long x) x))))
+
+(defn- typed-fold
+  "The operator `o` on the constants `l` and `r` of the types `lt` and `rt` (text-type's, nil unknown): [VALUE TYPE], computed in the type
+  the usual arithmetic conversions give ([expr.arith.conv]; a shift's is its left operand's, [expr.shift]/1); fold's value, its type
+  unknown, where a type is not known. A signed result out of its type's range is no constant ([expr.pre]/4)."
+  [o l lt r rt]
+  (if-not (and lt rt (number? l) (number? r))
+    [(fold o [l r]) (when (and (#{"<" ">" "<=" ">=" "==" "!=" "&&" "||"} o) (number? l) (number? r)) abi/int*)]
+    (let [shift? (#{"<<" ">>"} o) c (if shift? lt (sema/arith-common lt rt))
+          a (in-type c l) b (if shift? r (in-type c r))]
+      (cond
+        (#{"&&" "||"} o) [(fold o [l r]) abi/int*]
+        (#{"<" ">" "<=" ">=" "==" "!="} o) [(if (case o "<" (< a b) ">" (> a b) "<=" (<= a b) ">=" (>= a b) "==" (== a b) "!=" (not (== a b))) 1 0) abi/int*]
+        (abi/floating? c) (let [v (fold o [a b])] [(if (number? v) (in-type c v) v) c])
+        :else
+        (let [x (bigint a) y (bigint b)
+              _ (when (and (#{"/" "%"} o) (zero? y)) (fail :template "division by zero in a constant expression"))
+              _ (when (and shift? (not (< -1 y (* 8 (long (abi/size-of c)))))) (fail :template "a shift by " y " in a constant expression"))
+              bits (fn [f] (bigint (f (.toBigInteger ^arbace.lang.BigInt x) (.toBigInteger ^arbace.lang.BigInt y))))
+              e (case o "+" (+ x y) "-" (- x y) "*" (* x y) "/" (quot x y) "%" (rem x y)
+                  "<<" (bits #(.shiftLeft ^java.math.BigInteger %1 (.intValue ^java.math.BigInteger %2)))
+                  ">>" (bits #(.shiftRight ^java.math.BigInteger %1 (.intValue ^java.math.BigInteger %2)))
+                  "&" (bits #(.and ^java.math.BigInteger %1 ^java.math.BigInteger %2))
+                  "|" (bits #(.or ^java.math.BigInteger %1 ^java.math.BigInteger %2))
+                  "^" (bits #(.xor ^java.math.BigInteger %1 ^java.math.BigInteger %2)))
+              v (in-type c e)]
+          ;; (the checker's verdict on an overflow is sema's own; here it wraps, as it did)
+          (when (and (#{"+" "-" "*" "/"} o) (abi/signed? c) (not (== v e)) (not (sema/checking?)))
+            (fail :template "a signed overflow in a constant expression"))
+          [v c])))))
+
 (def ^:private cast-types #{"bool" "char" "short" "int" "long" "unsigned" "signed" "float" "double"})
 
 (defn- cast-to
@@ -539,7 +604,7 @@
                (or (Double/isNaN d) (< t (double lo)) (if (>= (double hi) 9.0E18) (>= t (double hi)) (> t (double hi))))))
         (fail :template "overflow in a floating-integral conversion in a constant expression")
         ;; (gf-cpp: a floating type's value a double, float's rounded to float; long double's held as a double)
-        (= ty "float") (double (float (dbl v)))
+        (= ty "float") (to-float v)
         (str/includes? ty "double") (dbl v)
         (#{"char" "signed char"} ty) (long (unchecked-byte (lng v)))
         (= ty "unsigned char") (bit-and (lng v) 0xff)
@@ -778,7 +843,10 @@
                                    ;; incomplete type"; ext/underlying_type12.C)
                                    (when (and (sema/checking?) (map? t) (abi/enum? t) (:defining (abi/enm (:id t))))
                                      (sema/fail :incomplete "invalid use of incomplete type '" (:name (abi/enm (:id t))) "'"))
-                                   (abi/underlying t)))})
+                                   ;; (an enumeration without a fixed type or negative enumerators: GCC's unsigned int, held as int, abi's
+                                   ;; :nonneg)
+                                   (let [u (abi/underlying t)]
+                                     (if (and (abi/enum? t) (not (:fixed (abi/enm (:id t)))) (:nonneg (abi/enm (:id t)))) (case (abi/bn u) :int (abi/b :uint) :long (abi/b :ulong) u) u))))})
 
 (defn- split-top-commas
   "A text split at its commas outside brackets and parentheses."
@@ -1039,6 +1107,7 @@
               s)
         ts (vec (ct/tokens s))
         li (atom nil)
+        ty (atom nil) ; the type of the operand last read, text-type's
         pos (atom 0)
         peek (fn [] (nth (get ts @pos) 1 nil))
         next! (fn [] (let [t (get ts @pos)] (swap! pos inc) t))
@@ -1053,7 +1122,7 @@
               (let [l (str/replace (str/lower-case t) "'" "")
                     [_ m sfx] (re-matches #"(.*?)(bf16|f16|f32|f64|f128|f|l)?" l)
                     d (try (Double/parseDouble ^String m) (catch NumberFormatException _ (fail :template "a floating literal " t)))]
-                (if (#{"f" "f32"} sfx) (double (float d)) d)))
+                (if (#{"f" "f32"} sfx) (double (Float/parseFloat ^String m)) d)))
         num (fn [^String t] (let [l (str/lower-case t)]
                               (if (if (str/starts-with? l "0x") (str/includes? l "p") (or (str/includes? l ".") (str/includes? l "e")))
                                 (flt t)
@@ -1077,7 +1146,40 @@
                           (= x open) (recur (inc d))
                           (= x close) (if (= 1 d) (str/join " " (map second (subvec ts start (dec @pos)))) (recur (dec d)))
                           :else (recur d))))))]
-    (letfn [(cast-named [nm v]
+    (binding [*text-ty* (atom nil)]
+    (letfn [(named-type [^String nm] (text-type (try (sema/resolve-type scope nm) (catch arbace.lang.ExceptionInfo _ nil))))
+            ;; the type of the operand just read, tokens START up to the current one, `v` its value; the operand of a
+            ;; parenthesis and of a sign has left its own in ty
+            (operand-type [start v]
+              (let [[k t] (get ts start) [k1 t1] (get ts (inc start)) [_ t2] (get ts (+ 2 start)) [_ e] (get ts (dec @pos))
+                    upto (fn [close i] (str/join " " (map second (take-while #(not= close (second %)) (subvec ts i)))))]
+                (cond
+                  (not (number? v)) nil
+                  (= k :num) (if-let [[_ ty] (lit/int-literal t)]
+                               (case ty "int" abi/int* "unsigned int" abi/uint* ("long" "__signed_size_t") abi/long* ("unsigned long" "__size_t") abi/ulong*
+                                 "long long" (abi/b :llong) "unsigned long long" (abi/b :ullong) nil)
+                               (when (float? v) (let [l (str/lower-case t)]
+                                                  (cond (re-find #"(bf16|f16|f32|f64|f128|l)$" l) nil
+                                                        (and (str/ends-with? l "f") (or (not (str/starts-with? l "0x")) (str/includes? l "p"))) abi/float*
+                                                        :else abi/double*))))
+                  (= k :chr) (if (str/starts-with? t "U") abi/uint* abi/int*)
+                  (#{"true" "false" "!" "noexcept"} t) abi/int*
+                  (#{"-" "+" "~"} t) @ty
+                  (and (= t "(") (contains? cast-types t1)) (named-type (upto ")" (inc start)))
+                  (and (= t "(") (= :id k1) (= ")" t2) (some #(= :type (:e %)) (sema/lookup scope t1))) (named-type t1)
+                  (= t "(") @ty
+                  (= t "static_cast") (named-type (upto ">" (+ 2 start)))
+                  (#{"sizeof" "alignof" "_Alignof" "__alignof" "__alignof__"} t) abi/ulong*
+                  (and (= k :id) (= "(" t1) (or (contains? cast-types t) (and (not (template-name? scope t)) (some #(= :type (:e %)) (sema/lookup scope t))))) (named-type t)
+                  (and (= k :id) (= "(" t1) (contains? value-traits t)) abi/int*
+                  ;; (a call's type is not known; a name's is its constant's)
+                  (and (= k :id) (not= ")" e) (not= "}" e)) (let [[x xt] @*text-ty*] (when (and (number? x) (= x v)) (text-type xt)))
+                  :else nil)))
+            (primary []
+              (let [start @pos _ (reset! ty nil) _ (reset! *text-ty* nil) v (primary0) t (operand-type start v)]
+                (reset! ty t)
+                (if (and t (#{"-" "~"} (second (get ts start)))) (in-type t v) v)))
+            (cast-named [nm v]
               (let [ty (abi/unq (sema/resolve-type scope nm))
                     wide? (and (abi/integral? ty) (> (* 8 (long (abi/size-of ty))) 64))]
                 (cond (and (w128? v) (not (dependent? ty)))
@@ -1098,9 +1200,9 @@
                                                  (if (and (abi/signed? ty) (bit-test u (dec b))) (- u (inc m)) u))))
                       ;; (cpp-s5: a floating type's value: `double(-1) < double(0)`; gf-cpp: a double, float's rounded to
                       ;; float, the operators then the floating ones)
-                      (abi/floating? ty) (if (= 4 (long (abi/size-of ty))) (double (float (dbl v))) (dbl v))
+                      (abi/floating? ty) (if (= 4 (long (abi/size-of ty))) (to-float v) (dbl v))
                       :else (fail :template "constant expression " s))))
-            (primary []
+            (primary0 []
               (let [[k t] (next!)]
                 (cond
                   ;; (cpp-read-tail4, the checker: `&X::template m` with no template argument list after m, a value: the name must
@@ -1186,7 +1288,9 @@
                   (= t "false") 0
                   ;; static_cast<T>(x) to a builtin type (G5: <locale_facets.h>'s 1 + static_cast<unsigned char>(-1))
                   (and (#{"static_cast" "reinterpret_cast" "const_cast"} t) (= "<" (peek)))
-                  (let [_ (next!) ty (run "<" ">") _ (next!) v (expr 0)] (next!) (cast-to ty v))
+                  (let [_ (next!) ty (run "<" ">") _ (next!) v (expr 0)] (next!)
+                    ;; (fault-classes-1223: a type's name converts as the type does: `static_cast<uchar>(300)` had stayed 300)
+                    (if (every? cast-types (str/split (str/trim ty) #"\s+")) (cast-to ty v) (cast-named ty v)))
                   ;; a functional cast to a builtin type: bool(x), int(x)
                   (and (contains? cast-types t) (= "(" (peek)))
                   (do (next!) (let [v (expr 0)] (next!) (cast-to t v)))
@@ -1254,7 +1358,11 @@
                                      (throw e))))]
                       (if v (:v v) {:k :texpr :o "noexcept" :text r})))
                   (= k :num) (num t)
-                  (= k :chr) (long (int (.charAt ^String t 1)))
+                  ;; (its escapes and its prefix read as the literal's: '\n' had been the backslash's 92, u8'a' the quote's 39)
+                  (= k :chr) (let [[v ct] (try (lit/char-literal t (long sema/*cxx-year*))
+                                               (catch Exception _ (fail :template "a character literal " t)))
+                                   v (long v)]
+                               (if (and (#{"char" "int"} ct) (>= v 2147483648)) (- v 4294967296) v))
                   ;; a call of a constexpr function (an array bound `int[sq(3)]`) on constant arguments
                   (and (= k :id) (= "(" (peek)) (not (template-name? scope t))
                        (some #(= :fn (:e %)) (sema/lookup scope t)))
@@ -1348,8 +1456,9 @@
                        (abi/unq et)))]))
             (expr [^long minp] (first (expr2 minp)))
             (expr2 [^long minp]
-              (loop [[l lt] (enum-primary)]
-                (let [o (peek) p (get prec o)]
+              (loop [[l lt] (enum-primary) tl @ty]
+                ;; (the tokenizer gives every `>` alone, a template-id's end; where an operator stands, `>` `>` is the shift and `>` `=` is >=)
+                (let [o (peek) o2 (when (= o ">") (get {">" ">>" "=" ">="} (second (get ts (inc (long @pos)))))) o (or o2 o) p (get prec o)]
                   (cond
                     (and (= o "?") (<= minp 0))
                     (do (next!)
@@ -1361,19 +1470,23 @@
                                              (binding [*enum-lit* (atom nil)]
                                                (let [v (expr 0) [ev et] @*enum-lit*]
                                                  (if (and (number? v) et (abi/enum? (abi/unq et)) (= v ev)) {:k :elit :v v :ty (abi/unq et)} v)))))
-                              a (typed) _ (next!) b (typed)]
-                          [(fold "?" [l a b]) nil]))
-                    (and p (> (long p) minp)) (do (next!)
-                                                  (let [[r rt] (expr2 p)]
+                              a (typed) ta @ty _ (next!) b (typed) tb @ty
+                              c (when (and ta tb (number? a) (number? b)) (sema/arith-common ta tb))]
+                          (reset! ty c)
+                          [(if c (fold "?" [l (in-type c a) (in-type c b)]) (fold "?" [l a b])) nil]))
+                    (and p (> (long p) minp)) (do (next!) (when o2 (next!))
+                                                  (let [[r rt] (expr2 p) tr @ty]
                                                     ;; (cpp-read-tail2: a constexpr pointer variable's value, cx-ptr-const's marker:
                                                     ;; P - P of one pointer is 0, [expr.add]/5; any other operation on it not a
                                                     ;; constant the text evaluates)
                                                     (if (or (::ptrvar l) (::ptrvar r))
                                                       (if (and (= o "-") (::ptrvar l) (= (::ptrvar l) (::ptrvar r)))
-                                                        (recur [0 nil])
+                                                        (recur [0 nil] nil)
                                                         (fail :template "constant expression (a pointer's value) " s))
-                                                      (recur [(if-some [v (when (and lt rt) (enum-operator scope o l lt r rt))] v (fold o [l r])) nil]))))
-                    :else [l lt]))))]
+                                                      (let [ev (when (and lt rt) (enum-operator scope o l lt r rt))
+                                                            [v t] (if (some? ev) [ev nil] (typed-fold o l tl r tr))]
+                                                        (recur [(if (and (map? v) (= :texpr (:k v)) (= o (:o v))) (vary-meta v assoc ::tys [tl tr]) v) nil] t)))))
+                    :else (do (reset! ty tl) [l lt])))))]
       (let [v (try (let [v (expr 0)]
                      (when (< (long @pos) (count ts)) (fail :template "constant expression " s))
                      v)
@@ -1389,7 +1502,7 @@
         ;; (cpp-rt-own4: a 128-bit constant does not leave the text, fold-w128)
         (when (w128? v) (fail :template "a 128-bit constant expression " s))
         ;; (review 1111 #3: outside the text a value is its 64-bit pattern, a long, as sema's ce-wrap gives it)
-        (if (u64? v) (lng v) v)))))
+        (if (u64? v) (lng v) v))))))
 
 (declare resolve-args complete-args instantiate-fn var-template-inst written-qualifier)
 
@@ -1609,7 +1722,7 @@
   ;; constant expression, [conv.fpprom], [conv.double]: a float's rounded) -- two such arguments equivalent only when their values
   ;; are identical ([temp.type]/2.3), so A<int, 1.1> is no A<T, 1.0>: cpp2a/nontype-float3.C, whose 1.1 had been read as 1)
   (cond (map? v) v
-        (and (map? t) (abi/floating? t) (number? v)) {:val (if (= 4 (long (abi/size-of t))) (double (float (double v))) (double v)) :ty t}
+        (and (map? t) (abi/floating? t) (number? v)) {:val (if (= 4 (long (abi/size-of t))) (to-float v) (dbl v)) :ty t}
         :else {:val (if (= :bool (abi/bn t)) (if (zero? (long v)) 0 1) (long v)) :ty t}))
 
 ;; (cpp-sema-inst (6), the checker) A non-type argument's text read for what its value alone does not show:
@@ -2968,8 +3081,17 @@
     ;; (cpp-tzdb: an enumerator kept typed in a dependent conditional, its value once substituted)
     (and (map? x) (= :elit (:k x))) (:v x)
     (and (map? x) (= :texpr (:k x)) (:args x) (not= :sr (:o x)) (not= "cast" (:o x)))
-    (let [args (mapv #(subst-value % b tid) (:args x))]
-      (if (every? number? args) (let [v (fold (:o x) args)] (if (u64? v) (lng v) v)) (assoc x :args args)))
+    (let [args (mapv #(subst-value % b tid) (:args x))
+          ;; (the operands' types: the text's, kept beside the expression, and the bound parameters' own)
+          tys (mapv (fn [a t] (if (and (map? a) (= :tparam-v (:k a)) (= tid (:tid a))) (text-type (:ty (get b (:i a))))
+                                  (or t (when (map? a) (::ty (meta (subst-value a b tid)))))))
+                    (:args x) (or (::tys (meta x)) (repeat nil)))]
+      (if (every? number? args)
+        (let [v (cond (= 2 (count args)) (first (typed-fold (:o x) (args 0) (tys 0) (args 1) (tys 1)))
+                      (and (= 1 (count args)) (tys 0) (#{"neg" "~"} (:o x))) (in-type (tys 0) (fold (:o x) args))
+                      :else (fold (:o x) args))]
+          (if (u64? v) (lng v) v))
+        (vary-meta (assoc x :args args) assoc ::tys tys)))
     :else x))
 
 (defn- dependent-on? [x tid] (some #(and (map? %) (#{:tparam :tparam-v :ttp} (:k %)) (= tid (:tid %))) (tree-seq coll? seq x)))
