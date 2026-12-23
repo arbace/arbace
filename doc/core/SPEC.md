@@ -31376,15 +31376,17 @@ coordinator's proposal, built as recommended, not ruled by the user): what count
   gives a function's summary: which of the caller's cells it needs (:read), and what it leaves in each cell, in terms of them (:out). A cell it does not touch keeps the caller's mask.
 - **A value kept under a condition**: a `set` under a `when` that did not hold (bsf's and bsr's of 0) leaves an undefined value as it was. Where something needs it after, the lowered code traps there by
   name when the condition does not hold, and the cell is defined on the other side: `at ... BSR64rr leaves R11 as it was, which had no defined value, and what follows needs it`. The trap is put only
-  where the program was refused before. The place is a function's, so a function entered with the register defined by one caller and undefined by another traps for both: a trap the
-  processor has not, by name, in a program that was refused.
+  where the program was refused before. It asks the condition, not whether the value kept had one, so it may stand where the processor goes on with a defined value, by name, in a program that was
+  refused: a function entered with the register defined by one caller and undefined by another; two bsf in a row, of which the first set it; a bsf in a loop; a value needed on one only of the ways after.
 - **The bits are 0** in the lowered code, which nothing can see. The mutant `:undef-ones` makes them 1, and no program may differ by it: `asm-flat-diff --mutant undef-ones`.
 
 **Fixtures**, in `asm-flat-amd64`: `mach-amd64-undef-bits.s` (from its `.c`: a division of 128 bits by bsr in r11, the part written, shifts, cuts, a constant's bits, each entered after a
-system call), `mach-amd64-r11.s` (r11 stored: refused still), `mach-amd64-undef-join.s` (a value on one of two ways: refused), `mach-amd64-bsr0.s` (the trap), `mach-amd64-undef-two.s` (bits of two sources, kept: the trap). Mutants
-`:shift-unmoved`, `:bits-met` (what both ways have, for the union), `:kept-untrapped`, `:origin-lost`. arm64's six of FPSR have the verdicts they had; two name X0, which the system call takes, and not X1, from which it was copied.
+system call), `mach-amd64-r11.s` (r11 stored: refused still), `mach-amd64-undef-join.s` (a value on one of two ways: refused), `mach-amd64-bsr0.s` (the trap), `mach-amd64-undef-two.s` (bits of two sources, kept: the trap), `mach-amd64-undef-carry.s`,
+`-put.s`, `-count.s`, `-cmp.s` (a carry out of undefined bits, the rest of a register after a part is written, an undefined count, a comparison: refused), `mach-amd64-undef-asks.s` (a callee needs what it keeps: the trap). Mutants
+`:shift-unmoved`, `:bits-met` (what both ways have, for the union), `:kept-untrapped`, `:origin-lost`, `:carry-unmoved`, `:rest-defined`, `:count-unasked`, `:compared-defined`, `:callee-unasked`. arm64's six of FPSR have the verdicts they had; two name X0, which the system call takes, and not X1, from which it was copied.
 
-**Limits**: a system call is taken to need all six of its argument registers, whatever its number; a value of 128 bits is all or nothing; bytes that a row stores without a value (`st-undef`,
+**Limits**: a system call is taken to need all six of its argument registers, whatever its number; a value of 128 bits is all or nothing; a product by the constant 0 is undefined where its
+other factor is (`imul $0`), though it is 0: refused, by name; bytes that a row stores without a value (`st-undef`,
 x87's environment) are not followed through memory.
 
 **By hand** (2026-12-23): the 28 programs of the seven executables refused before are equal, 0 refused, with the bits 0 and with them 1; 144 more of twelve families, `int128`, `wide`,

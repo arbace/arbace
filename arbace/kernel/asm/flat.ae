@@ -446,14 +446,14 @@
               not (within-type t (ev a))
               ;; a carry goes up alone
               (add sub mul neg) (let [v (union (within-type t (ev a)) (within-type t (ev b)))]
-                                  (if (or (empty? v) (wide-type? t)) v (masked #(m/norm t (unchecked-negate (Long/lowestOneBit (long %)))) v)))
-              (shl shr) (let [v (within-type t (ev a)) by (ev b) n (known-value known b)]
+                                  (if (or (empty? v) (wide-type? t) (= *mutant* :carry-unmoved)) v (masked #(m/norm t (unchecked-negate (Long/lowestOneBit (long %)))) v)))
+              (shl shr) (let [v (within-type t (ev a)) by (if (= *mutant* :count-unasked) {} (ev b)) n (known-value known b)]
                           (cond (and (empty? v) (empty? by)) {}
                                 (and n (empty? by) (not (wide-type? t)) (< -1 (long n) (long (first (m/types t)))))
                                 (if (= *mutant* :shift-unmoved) v (masked #(m/fold w t [% n]) v))
                                 :else (within-type t (every-bit (union v by)))))
               cv (within-type t (ev a))
-              (eq ne lt le gt ge feq flt fle) (masked (fn [_] 1) (union (ev a) (ev b)))
+              (eq ne lt le gt ge feq flt fle) (if (= *mutant* :compared-defined) {} (masked (fn [_] 1) (union (ev a) (ev b))))
               if (let [c (ev t) n (known-value known t)]
                    (cond (seq c) (every-bit (union c (union (ev a) (ev b)))) n (ev (if (= 0 n) b a)) :else (union (ev a) (ev b))))
               (ld reserve-load) (do (use (ev (last e))) {})
@@ -482,7 +482,7 @@
                   set (assoc s :u (with-bits u x (ev y)))
                   put (let [ones (bit-shift-left (if (= 64 (long z)) -1 (dec (bit-shift-left 1 (long z)))) (long y)) v (ev w) old (get u x {})]
                         (assoc s :u (with-bits u x (if (wide-cell? x) (every-bit (union old v))
-                                                       (union (masked #(bit-and-not (long %) ones) old) (masked #(bit-and (bit-shift-left (long %) (long y)) ones) v))))))
+                                                       (union (if (= *mutant* :rest-defined) {} (masked #(bit-and-not (long %) ones) old)) (masked #(bit-and (bit-shift-left (long %) (long y)) ones) v))))))
                   undef (assoc s :u (reduce #(assoc %1 %2 {:own -1}) u (rest stm)))
                   st (do (use (ev y)) (use (within-type x (ev z))) s)
                   atomic-store (do (use (ev z)) (use (within-type x (ev w))) s)
@@ -546,7 +546,7 @@
         enter (fn [st x a u f words]
                 (let [{:keys [read asks]} (get us f) bad (filter read (keys u))
                       st (reduce #(charge %1 (get u %2) (fn [] (refuse :undefined (:insn x) " at " (hex a) " " words " a function that reads " (str/join ", " (sort bad)) ", which may have no defined value there"))) st bad)]
-                  (reduce (fn [st [c ss]] (reduce (fn [st o] (reduce #(charge %1 {[%2 (base-of o)] -1} nil) st ss)) st (keys (get u c)))) st asks)))
+                  (reduce (fn [st [c ss]] (reduce (fn [st o] (reduce #(charge %1 {[%2 (base-of o)] -1} nil) st ss)) st (keys (get u c)))) st (if (= *mutant* :callee-unasked) {} asks))))
         met (if (= *mutant* :bits-met) (fn [a b] (into {} (for [[c v] a :let [w (get b c)] :when w] [c (into {} (for [[o m] v :let [m (bit-and (long m) (long (get w o 0)))] :when (not (zero? m))] [o m]))])))
                 (fn [a b] (merge-with union a b)))]
     (loop [in {entry (if refuse? flags (into flags (for [c tracked] [c {c -1}])))} todo [entry] out {} st {:read #{} :asks {} :sites #{}}]
