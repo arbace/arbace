@@ -1829,3 +1829,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Found on the way:** in riscv64's check a control's program read the list of controls from its standard input, so every injected fault after it was skipped, on main too. Each run has an empty input now.
 - **Also found, not cured here:** a read from a pipe refused with EFAULT keeps the 16 bytes it had taken. It goes to crt-signals-1223.
 - **Next:** signals in lowered machine code (crs23-signals-1223), then threads.
+
+## 2026-12-23 09:38 UTC: Rust's front refuses what rustc refuses, and finds a macro as rustc finds it (rust-refuse-1223, rust-front-left-1223)
+
+- **Refused now, as rustc does:** two definitions of one name, implementations that overlap, a `static` whose type is not `Sync`, patterns and lifetimes that contradict, a name that two globs bring, macros found nowhere or ambiguous. 827 small programs, each with rustc 1.99.1's own answer and its place in the text, agree.
+- **A silent fault found on the way, older than the work:** a name imported through four or more re-exports could resolve to another module's function, because imports were settled in three rounds and what was left fell to the globs. The rounds go on now until nothing changes.
+- **Macros by their scopes.** The first version took the one macro of a name wherever the scopes did not tell. Its reader showed a program that used a macro not in scope without a word, and legal programs refused. Now a name not found while macro calls wait is asked again after them, and every call is asked once more when the whole crate is expanded, as rustc finishes.
+- **Two readers and an author who changed places:** the first version had five causes of refusing right programs, one of them a test of the standard library; the reader's own cure was then read by the author. Cleanup of values on two paths (drop glue) and two shapes of `drop` in loops were cured in the same branch.
+- **Three programs that rustc refuses are still taken** (`t09`, `r07`, `u03`), named in SPEC §15.5; none gives a wrong value.
+- **Checks at the head:** the host's compile check (63 sources), `rust-front essential` with the 827, and the probes b45 to b53b.
+- **Next:** rust-traits-1223, the trait bounds that a program must hold.

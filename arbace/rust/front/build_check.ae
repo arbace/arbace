@@ -94,6 +94,21 @@
       (let [v [(collect/load-std (str front-dir "/std-names.edn")) (collect/load-std-iface (str front-dir "/std-iface.edn"))]]
         (swap! std-cache assoc front-dir v) v)))
 
+(defn- refuse!
+  "The program FILE refused for its ERRORS (resolve's dup-list's), if any"
+  [errors file]
+  (when-let [ds (seq errors)]
+    (throw (ex-info (str ((resolve 'arbace.rust.front.resolve/dup-text) (first ds) file) (when (next ds) (str " (and " (count (next ds)) " more)")))
+                    {:refused (keyword (str/lower-case (:code (first ds)))) :dups ds}))))
+
+(defn item-errors
+  "Within collect/with-crate, typeck's item-errors as resolve's dup-list, by place; MARKS the expansion's marks. One with no place in the
+  file (a std macro's text) is not told"
+  [marks]
+  (->> (tc/item-errors (boolean (some #(and (vector? %) (= :decl (first %))) (keys marks))))
+       (keep (fn [e] (when-let [at ((resolve 'arbace.rust.front.resolve/place) (:span e))] (assoc e :at at))))
+       (sort-by :at) vec))
+
 (defn with-program
   "The pipeline over one program (the native reader, expansion, resolution, lowering), then F called within
   collect/with-crate with the source's overflow-checks flag"
@@ -116,16 +131,17 @@
         res ((resolve 'arbace.rust.front.resolve/resolve-crate) crate ((resolve 'arbace.rust.front.resolve/load-std-names) std-file)
              {:source src :edition ed :dups dups :decl-marks ((resolve 'arbace.rust.front.resolve/decl-marks-of) @mc)})
         ;; rust-dup-1222 (doc/core/SPEC.md §15.5): a name given twice where rustc refuses it (E0428 and its kin), the program refused
-        _ (when-let [ds (seq ((resolve 'arbace.rust.front.resolve/dup-list) dups))]
-            (throw (ex-info (str ((resolve 'arbace.rust.front.resolve/dup-text) (first ds) (or *file-name* src-file))
-                                 (when (next ds) (str " (and " (count (next ds)) " more)")))
-                            {:refused (keyword (str/lower-case (:code (first ds)))) :dups ds})))
+        _ (refuse! ((resolve 'arbace.rust.front.resolve/dup-list) dups) (or *file-name* src-file))
         res-map (into {} (for [[_ s rs] res] [s rs]))
         hir (lower/lower-crate crate res-map {:file src-file :mark-crates @mc :std-generics (lower/load-std-generics std-file)})
         oc (if (contains? *program-opts* :overflow-checks) (boolean (:overflow-checks *program-opts*)) (boolean (re-find #"(?m)^// rf: overflow-checks" src)))]
     (binding [tc/*root-file* (or *file-name* src-file) build/*root-file* (or *file-name* src-file) build/*expn-sites* @sites]
       (collect/with-crate hir res-map std {:source src :edition ed :si si}
-        (fn [] (f oc ed))))))
+        (fn []
+          ;; rust-refuse-1223: a static whose type is not Sync, a name two overlapping inherent impls give (as the other checks by
+          ;; types, in a run with no record alone)
+          (when build/*refuse-unresolved* (refuse! (item-errors @mc) (or *file-name* src-file)))
+          (f oc ed))))))
 
 (def ^:dynamic *macro-ranges* [])   ; the root file's macro calls as [[line col] [line col]] (1-based lines, 1-based columns)
 

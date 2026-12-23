@@ -8,20 +8,26 @@
     STD-NAMES [--print OUT] FILE.rs...   a line a file (ok, or FAIL and the difference), then the count; exit 1 on a failure.
                                          --print: every error into OUT, `NAME L:C CODE WORDS`, for bin/rust-front dup-check --rustc"
   (:require [arbace.string :as str]
+            [arbace.rust.front.build-check :as build-check]
+            [arbace.rust.front.collect :as collect]
+            [arbace.rust.front.lower :as lower]
             [arbace.rust.front.expand :as expand]
             [arbace.rust.front.resolve :as resolve]))
 
 (set! *warn-on-reflection* true)
 
 (defn dups
-  "FILE's errors, in rustc's order, and its resolutions: [ERRORS RES]"
-  [file macros names]
+  "FILE's errors, in rustc's order, and its resolutions: [ERRORS RES]; with none of resolution's, its items' (E0592, E0277)"
+  [file macros names {:keys [std si generics]}]
   (let [src (slurp file) mc (atom {}) acc (atom [])
         ed (or (some-> (re-find #"(?m)^// rf: edition (\d+)$" src) second parse-long) 2024)
         crate (binding [expand/*mark-crates* mc] (expand/expand-file file ed macros))]
     (let [res (doall (binding [resolve/*mark-crates* @mc] (resolve/resolve-crate crate names {:source src :edition ed :dups acc
                                         :decl-marks (resolve/decl-marks-of @mc)})))]
-      [(vec (resolve/dup-list acc)) res])))
+      [(or (seq (resolve/dup-list acc))
+           (let [res-map (into {} (for [[_ s rs] res] [s rs])) hir (lower/lower-crate crate res-map {:file file :mark-crates @mc :std-generics generics})]
+             (collect/with-crate hir res-map std {:source src :edition ed :si si} (fn [] (build-check/item-errors @mc)))))
+       res])))
 
 (defn- res-diff
   "The paths of SRC's `//= ` lines resolved otherwise by RES: [SPAN WANTED GOT]"
@@ -42,13 +48,14 @@
 (defn -main [std-file & args]
   (let [[out files] (if (= "--print" (first args)) [(second args) (nnext args)] [nil args])
         macros (expand/load-std-macros std-file) names (resolve/load-std-names std-file)
+        iface {:std (collect/load-std std-file) :si (collect/load-std-iface (str (.getParent (java.io.File. ^String std-file)) "/std-iface.edn")) :generics (lower/load-std-generics std-file)}
         base (fn [f] (.getName (java.io.File. ^String f)))
         rs (doall (for [f files]
-                    (let [r (try (dups f macros names) (catch Throwable e (str e)))
+                    (let [r (try (dups f macros names iface) (catch Throwable e (str e)))
                           got (if (string? r) r (first r))
                           diff (when-not (string? r) (seq (res-diff (slurp f) (second r))))
                           want (wanted (slurp f))
-                          have (when (vector? got) (frequencies (map (fn [d] [(first (:at d)) (:code d)]) got)))
+                          have (when-not (string? got) (frequencies (map (fn [d] [(first (:at d)) (:code d)]) got)))
                           ok (and (= want have) (nil? diff))]
                       (println (str "   " (if ok "ok  " "FAIL") " dup " (base f) ": "
                                     (cond (string? got) got
@@ -57,7 +64,7 @@
                                           :else (str "wanted and not found " (pr-str (sort (remove #(= (get have (key %)) (val %)) want)))
                                                      ", found and not wanted " (pr-str (sort (remove #(= (get want (key %)) (val %)) have)))
                                                      (str/join "" (map #(str "\n        " (resolve/dup-text % (base f))) got))))))
-                      [f ok (when (vector? got) got)])))]
+                      [f ok (when-not (string? got) got)])))]
     (when out
       (spit out (str/join "" (for [[f _ got] rs d got] (str (base f) " " (str/join ":" (:at d)) " " (:code d) " " (:words d) "\n")))))
     (println (str "dup-check: " (count (filter second rs)) " of " (count rs) " files as annotated"))
