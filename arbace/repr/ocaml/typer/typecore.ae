@@ -104,20 +104,29 @@
   (or (int-literal s nbits)
       (type-error (str "Integer literal exceeds the range of representable integers of type " ty))))
 
+;; A literal's modifier other than ocamlc's own (l, L, n for an integer; none for a float) is refused, as ocamlc refuses it where no
+;; ppx rewrote the literal: ocaml-5.5.0's typing/typecore.ml:344 (Pconst_integer (i, Some c) -> Unknown_literal) and :348
+;; (Pconst_float (f, Some c)), the message :8034's, the literal as written (testsuite/tests/parsing/int_and_float_with_modifier).
+;; OCAML_TYPER_MUTANT=modifier-accept (int_literals_test.bash's control): the old reading, an integer's read as an int and a float's
+;; modifier dropped.
+(defn- modifier [x] (cond (nil? x) nil (number? x) (char x) (string? x) (first x) :else x))
+(defn- unknown-literal [^String s m] (type-error (str "Unknown modifier " m " for literal " s m)))
+(defn- modifier-accept? [] (= "modifier-accept" (System/getenv "OCAML_TYPER_MUTANT")))
+
 (defn constant
   "Typecore.constant: [const type-fn]"
   [c]
   (let [d (:pconst_desc c)]
     (case (d 0)
-      :Pconst_integer (case (let [x (d 2)] (cond (nil? x) nil (number? x) (char x) (string? x) (first x) :else x))
+      :Pconst_integer (case (modifier (d 2))
                         nil [[:int (int-constant (d 1) 63 "int")] ty/type-int]
                         \l [[:int32 (int-constant (d 1) 32 "int32")] ty/type-int32]
                         \L [[:int64 (int-constant (d 1) 64 "int64")] ty/type-int64]
                         \n [[:nativeint (int-constant (d 1) 64 "nativeint")] ty/type-nativeint]
-                        [[:int (parse-int (d 1))] ty/type-int])
+                        (if (modifier-accept?) [[:int (parse-int (d 1))] ty/type-int] (unknown-literal (d 1) (modifier (d 2)))))
       :Pconst_char [[:char (int (d 1))] ty/type-char]
       :Pconst_string [[:string (d 1)] ty/type-string]
-      :Pconst_float [[:float (d 1)] ty/type-float])))
+      :Pconst_float (if (and (modifier (d 2)) (not (modifier-accept?))) (unknown-literal (d 1) (modifier (d 2))) [[:float (d 1)] ty/type-float]))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Environment helpers
