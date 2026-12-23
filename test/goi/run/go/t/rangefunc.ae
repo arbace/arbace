@@ -1,0 +1,43 @@
+;; goi's interpreter tests: a range over a function whose function misuses its yield, or recovers the loop body's panic: gc's
+;; four messages (cmd/compile/internal/rangefunc's states). Found by random Go programs (doc/core/SPEC.md §28.13).
+(ns go.t.rangefunc (:require [arbace.go :as go]))
+(go/package main :path "main")
+(go/file "rangefunc.go" :imports [[fmt "fmt"]])
+
+(go/func try [^string name ^{:tag (func [] [])} f]
+  (defer ((fn [] (fmt/Println name (recover)))))
+  (f))
+
+(go/func quiet [^{:tag (func [] [])} f]
+  (defer ((fn [] (recover))))
+  (f))
+
+(go/var ^{:tag (func [int] [bool])} kept)
+
+(go/func main []
+  ;; the panic goes through the function
+  (try "through" (fn []
+    (range [i (fn [^{:tag (func [int] [bool])} y] (y 1))] (panic i))))
+  ;; recovered, the function returning
+  (try "recovered" (fn []
+    (range [i (fn [^{:tag (func [int] [bool])} y] (quiet (fn [] (y 1) (y 2))))]
+      (when (== i 2) (panic "body"))
+      (fmt/Println i))))
+  ;; recovered, the yield called again
+  (try "again" (fn []
+    (range [i (fn [^{:tag (func [int] [bool])} y] (quiet (fn [] (y 1))) (y 2))] (panic i))))
+  ;; called after a break
+  (try "after break" (fn []
+    (range [i (fn [^{:tag (func [int] [bool])} y] (y 1) (y 2))] (fmt/Println i) (break))))
+  ;; called after a break, that panic recovered: as a body's panic recovered
+  (try "break recovered" (fn []
+    (range [i (fn [^{:tag (func [int] [bool])} y] (y 1) (quiet (fn [] (y 2))))] (fmt/Println i) (break))
+    (fmt/Println "on")))
+  ;; called after the function returned
+  (try "after exit" (fn []
+    (range [i (fn [^{:tag (func [int] [bool])} y] (set! kept y) (y 1))] (fmt/Println i))
+    (kept 2)))
+  ;; an inner loop's body, recovered by the outer's function
+  (try "nested" (fn []
+    (range [i (fn [^{:tag (func [int] [bool])} y] (quiet (fn [] (y 1))))]
+      (range [j (fn [^{:tag (func [int] [bool])} y] (y 2))] (panic (+ i j)))))))

@@ -16,7 +16,7 @@
     [ci "arbace/ci"]
     [crt "arbace/crt"]])
 
-(go/var ^{:tag string :doc "Mutate names a negative control's mutation of the evaluator's definitions (the judge must catch it): add-sub (num.int's\nadd evaluated as sub), if-swap (a branch's arms swapped), label-skip (a label's re-entry not found), and of the\noperations' reading (ops.ae): read-twice (a key given twice taken), read-type (a type known by its first bytes); empty: none.\n"} Mutate)
+(go/var ^{:tag string :doc "Mutate names a negative control's mutation of the evaluator's definitions (the judge must catch it): add-sub (num.int's\nadd evaluated as sub), if-swap (a branch's arms swapped), label-skip (a label's re-entry not found), and of the\noperations' reading (ops.ae): read-twice (a key given twice taken), read-type (a type known by its first bytes), and of the reference it is held to: read-ref (ToOp loses an operation's last\nattribute); empty: none.\n"} Mutate)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit's operations
@@ -73,6 +73,9 @@
           (case [(conv any (conv Kw "attrs"))]
             (let [m (assert Map (aget l (+ i 1)))]
               (range [j kk (.-K m)]
+                ;; read-ref, the reference side's control (--read-check): the reader's last attribute lost
+                (when (and (== Mutate "read-ref") (== j (- (len (.-K m)) 1)))
+                  (break))
                 (.set o (conv string (assert Kw kk)) (aget (.-V m) j)))))
           (case [(conv any (conv Kw "type"))]
             (let [(values ops cls) (classes (aget l (+ i 1)))]
@@ -245,7 +248,9 @@
     ^{:tag int} nI
     ^{:tag int} nF
     ^{:tag int} nW
-    ^{:tag (map (* Op) step) :doc "rec, when set (a command the native image has), records each operation's step (native.go).\n"} rec))
+    ^{:tag (map (* Op) step) :doc "rec, when set (a command the native image has), records each operation's step (native.go).\n"} rec
+    ^{:tag int :doc "jumps counts the jumps (cf.br, cf.indirect-br, core.return) loaded so far; sx says that the operation being loaded holds,\nin a value region of its own, a statement that may jump (ci's Loader has the two, queue 680).\n"} jumps
+    ^{:tag bool} sx))
 
 (go/method assign "assign gives each value the regions define a register of its class.\n" [^{:tag (* cmd)} c ^{:tag (slice Region)} rs]
   (range [_ r rs]
@@ -314,16 +319,31 @@
 
 (go/type step "step is an operation where it stands: an effect (a value's register written, an effect) or a statement.\n" (struct
     ^{:tag ci/E} E
-    ^{:tag ci/Stmt} S))
+    ^{:tag ci/Stmt} S
+    ^{:tag bool :doc "J: a jump out of a statement expression may leave the operation (ci's SxJump).\n"} J))
 
 (go/method steps ^{:tag (slice step)} [^{:tag (* cmd)} c ^{:tag (slice (* Op))} ops]
   (let [out (make (slice step) 0 (len ops))]
     (range [_ o ops]
-      (let [s (.op c o)]
-        (when (!= (.-rec c) nil)
-          (aset (.-rec c) o s))
-        (set! out (append out s))))
+      (switch (.-Name o)
+        (case ["cf.br" "cf.indirect-br" "core.return"]
+          (inc! (.-jumps c))))
+      (let [saved (.-sx c)]
+        (set! (.-sx c) false)
+        (let [s (.op c o)]
+          (set! (.-J s) (.-sx c))
+          (set! (.-sx c) saved)
+          (when (!= (.-rec c) nil)
+            (aset (.-rec c) o s))
+          (set! out (append out s)))))
     (return out)))
+
+(go/method inner "inner is the steps of a value region or of a loop's step, whose statements stand in an expression: when one may jump, so may\nthe operation that holds the region.\n" ^{:tag (slice step)} [^{:tag (* cmd)} c ^{:tag (slice (* Op))} ops]
+  (let [j (.-jumps c)
+        ss (.steps c ops)]
+    (when (!= (.-jumps c) j)
+      (set! (.-sx c) true))
+    (return ss)))
 
 (go/func block "block is a region's one block, nil when it has none.\n" ^{:tag (slice (* Op))} [^Region r]
   (switch (len r)
@@ -334,7 +354,7 @@
   (fail "a region of %d blocks" (len r))
   (return nil))
 
-(go/method stmts "stmts is a statement region as ci's statement list: the effects between two statements one expression statement\n(they hold no label: a cf.label is a statement), so that ci's list runs them in one step.\n" ^ci/Stmt [^{:tag (* cmd)} c ^Region r]
+(go/method stmts "stmts is a statement region as ci's statement list: the effects between two statements one expression statement\n(they hold no label: a cf.label is a statement), so that ci's list runs them in one step. An operation a jump may leave (step.J) is a statement of its own, in ci's SxCatch: the jump\nis taken there, and the rest of the C statement, the operations after it, is not run (queue 680's rule).\n" ^ci/Stmt [^{:tag (* cmd)} c ^Region r]
   (let [l (lit (slice ci/Stmt))
         es (lit (slice ci/E))
         flush (fn []
@@ -347,11 +367,15 @@
                       (set! l (append l (addr (lit ci/ExprStmt :E run)))))))
                 (set! es nil))]
     (range [_ s (.steps c (block r))]
-      (if (!= (.-E s) nil)
+      (if (and (!= (.-E s) nil) (not (.-J s)))
         (set! es (append es (.-E s)))
-        (do
+        (let [x (.-S s)]
           (flush)
-          (set! l (append l (.-S s))))))
+          (when (!= (.-E s) nil)
+            (set! x (addr (lit ci/ExprStmt :E (.-E s)))))
+          (when (.-J s)
+            (set! x (ci/NewSxCatch x)))
+          (set! l (append l x)))))
     (flush)
     (return (ci/NewSeq l))))
 
@@ -360,18 +384,19 @@
             (range [_ e es]
               (e fr)))))
 
-(go/func runAll "runAll is the steps run in order, a statement's control ignored (ci's IStmt and ISeq).\n" ^ci/E [^{:tag (slice step)} ss]
+(go/func runAll "runAll is the steps of a region inside an expression run in order; a jump a statement of them takes leaves the expression at\nonce (ci's IStmt: SxJump, caught where stmts put the operation).\n" ^ci/E [^{:tag (slice step)} ss]
   (return (fn [^{:tag (* ci/Frame)} fr]
             (range [_ s ss]
               (if (!= (.-E s) nil)
                 ((.-E s) fr)
-                (.Run (.-S s) fr))))))
+                (when [k (.Run (.-S s) fr)] (!= k ci/CNext)
+                  (ci/SxJump fr k)))))))
 
 (go/method valueSteps "valueSteps is a value region's steps before its scf.yield, and the value it yields.\n" [^{:tag (* cmd)} c ^Region r] :results [(slice step) string]
   (let [ops (block r)]
     (when (or (== (len ops) 0) (!= (.-Name (aget ops (- (len ops) 1))) "scf.yield") (!= (len (.-Args (aget ops (- (len ops) 1)))) 1))
       (fail "a value region without scf.yield"))
-    (return (.steps c (subslice ops 0 (- (len ops) 1))) (aget (.-Args (aget ops (- (len ops) 1))) 0))))
+    (return (.inner c (subslice ops 0 (- (len ops) 1))) (aget (.-Args (aget ops (- (len ops) 1))) 0))))
 
 (go/method valueI ^ci/I [^{:tag (* cmd)} c ^Region r]
   (let [(values ss v) (.valueSteps c r)
@@ -448,7 +473,7 @@
           (when (> (len (aget rs 0)) 0)
             (set! k (.valueI c (aget rs 0))))
           (when (> (len (aget rs 1)) 0)
-            (set! st (runAll (.steps c (block (aget rs 1))))))
+            (set! st (runAll (.inner c (block (aget rs 1))))))
           (return (lit step :S (ci/NewLoop k st (.stmts c (aget rs 2)) (!= (attrI o "post") 0))))))
       (case ["scf.switch"]
         (let [cases (lit (slice ci/Case))]
@@ -684,7 +709,7 @@
     (return ok)))
 
 (go/method header "header takes the unit's header, its first form, no command.\n" ^List [^{:tag (* opReader)} q]
-  (let [(values h _) (.value (addr (.-r q)))
+  (let [(values h _) (.Value (addr (.-r q)))
         (values l ok) (assert List h)]
     (when (or (not ok) (== (len l) 0) (!= (aget l 0) (conv any (conv Sym "core/unit"))))
       (fail "no unit header"))

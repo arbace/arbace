@@ -8,7 +8,9 @@
 # (test/llvm/ref-lli23.edn), so the check runs without lli. All on the tools' host, light (each process under 2 GiB).
 #
 #   bin/llvmi lower FILE.ll [-o OUT.c]   FILE lowered into one C unit (default FILE.c); exit 3 when refused
-#   bin/llvmi run FILE.ll [-- ARG...]    FILE lowered and run by ci; the program's status is the command's
+#   bin/llvmi run FILE.ll[,FILE.ll...] [-- ARG...]
+#                                        FILE, or a program of several modules in link order, lowered and run by ci; the program's
+#                                        status is the command's
 #   bin/llvmi modules [--corpus C,...] [WORK]
 #                                        the corpora's modules into WORK/modules.tsv (ID PATH IR-SHA256): ee (llvm/test/ExecutionEngine's
 #                                        modules lli runs plainly, read in place from $LLVM_SRC), c-O0 and c-O2 (test/c/synth's and
@@ -470,11 +472,12 @@ eh_cirun() {
   { [ -n "${CIRUN:-}" ] && [ -x "$c" ]; } || "$root/bin/ci" cirun-build --ensure > "$TMPDIR/llvmi-cirun.$$.log" 2>&1 || { cat "$TMPDIR/llvmi-cirun.$$.log" >&2; return 1; }
   rm -f "$TMPDIR/llvmi-cirun.$$.log"; echo "$c"
 }
-eh_link() { # eh_link C NODES: the lowered C of a module that unwinds linked with the runtime into a node program
-  local rt; rt=$(eh_rtlib) || return 1
+eh_link() { # eh_link NODES C...: the lowered C of a program that unwinds, a file a module, linked with the runtime into a node program
+  local rt out=$1; shift
+  rt=$(eh_rtlib) || return 1
   . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold >&2 || return 1
-  (cd "$root" && GOMEMLIMIT=${LLVMI_EH_MEMLIMIT:-2GiB} tool -m arbace.cpp.run nodes "$rt" "" "$2" "$1") >&2
-  [ -f "$2" ]
+  (cd "$root" && GOMEMLIMIT=${LLVMI_EH_MEMLIMIT:-2GiB} tool -m arbace.cpp.run nodes "$rt" "" "$out" "$@") >&2
+  [ -f "$out" ]
 }
 
 # c_refresh (ir-make c --stale): the pack c with the modules whose checkout source's digest is not the manifest's compiled again (the
@@ -516,18 +519,18 @@ case $cmd in
     [ "${2:-}" = -o ] || o=${1%.ll}.c
     tool -m arbace.llvm.run lower "$(cd "$(dirname "$f")" && pwd)/$(basename "$f")" "$(cd "$(dirname "$o")" && pwd)/$(basename "$o")" ;;
   run)
-    f=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
+    d=$(mktemp -d "$TMPDIR/llvmi-run.XXXXXX") ps=() cs=(); IFS=, read -ra fs <<< "$1"; shift
     [ "${1:-}" = -- ] && shift
-    c=$TMPDIR/llvmi-$$-$(basename "$f" .ll).c
-    tool -m arbace.llvm.run lower "$f" "$c" || exit $?
-    if [ -f "$c.eh" ]; then
-      # llvm-eh: a module that unwinds, linked with C++'s lowered runtime (eh_link), its exceptions the pending flag's on ci
-      eh_link "$c" "$c.nodes" || { rm -f "$c" "$c.eh"; exit 1; }
-      "$(eh_cirun)" "$c.nodes" "$@"; st=$?
-      rm -f "$c" "$c.eh" "$c.nodes"; exit $st
-    fi
-    "$root/bin/ci" run "$c" -- "$@"; st=$?
-    rm -f "$c"; exit $st ;;
+    for f in "${fs[@]}"; do
+      c=$d/${#cs[@]}-$(basename "$f" .ll).c; cs+=("$c"); ps+=("$(cd "$(dirname "$f")" && pwd)/$(basename "$f")" "$c")
+    done
+    tool -m arbace.llvm.run lower "${ps[@]}" || { st=$?; rm -rf "$d"; exit $st; }
+    if [ -f "${cs[0]}.eh" ]; then
+      # llvm-eh: a program that unwinds, linked with C++'s lowered runtime (eh_link), its exceptions the pending flag's on ci
+      eh_link "$d/nodes" "${cs[@]}" && x=$(eh_cirun) || { rm -rf "$d"; exit 1; }
+      "$x" "$d/nodes" "$@"; st=$?
+    else "$root/bin/ci" run "${cs[@]}" -- "$@"; st=$?; fi
+    rm -rf "$d"; exit $st ;;
   modules)
     corpora=$all_corpora
     [ "${1:-}" = --corpus ] && { corpora=$2; shift 2; }
