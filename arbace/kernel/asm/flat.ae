@@ -223,12 +223,26 @@
 (defn- elsewhere? "Whether going to A from the function of ENTRY is going to another function." [{:keys [entries]} entry a]
   (and (entries a) (not= a entry)))
 
+(defn- padding?
+  "Whether X is what an assembler pads with between functions: an instruction that does nothing (nop, hint, amd64's long nops), one that
+  traps whatever happens (zero bytes on arm64, int3), or none decoded."
+  [x]
+  (or (nil? (:insn x)) (stops? x) (and (empty? (:ss x)) (nil? (:end x)))))
+
 (defn- ends-in-call?
-  "Whether X is a call that is its function's last instruction, the next one another function's (CRS23 mach-real-arm64: Lua's luaG_errormsg's
-  bl luaD_throw): a compiler's call of a function that does not come back. If it came back the processor would run into the next function,
-  which no compiler means: nothing follows it, and a trap by name stands where it would fall (the control :falls-after-call)."
-  [fs entry {:keys [end next]}]
-  (and (= 'call (first end)) (elsewhere? fs entry next) (not= *mutant* :falls-after-call)))
+  "Whether X is a call that is its function's last instruction, the next one another function's, or only padding between them (`padding?`;
+  clang's .p2align before each amd64 function, the reading of a073): a compiler's call of a function that does not come back (CRS23
+  mach-real-arm64: Lua's luaG_errormsg's bl luaD_throw). If it came back the processor would run into the next function, which no compiler
+  means: nothing follows it, and a trap by name stands where it would fall (the controls :falls-after-call, and :padding-unskipped, a nop
+  taken for code)."
+  [{:keys [insn] :as fs} entry {:keys [end next]}]
+  (and (= 'call (first end)) (not= *mutant* :falls-after-call)
+       (loop [a next k 0]
+         (cond (nil? a) false
+               (elsewhere? fs entry a) true
+               ;; a function's alignment is at most a page's; padding longer than 1024 instructions is no padding
+               (or (nil? insn) (< 1024 k) (= *mutant* :padding-unskipped)) false
+               :else (let [y (insn a)] (and (padding? y) (recur (:next y) (inc k))))))))
 
 (defn- goes-on "Where the instruction X of the function of ENTRY goes on, by a jump, a condition, falling through or after a call: [[PLACE FUNCTION] ...], FUNCTION the one that
   begins there when it is another, and nil inside its own. What is known on the way holds at PLACE; what is asked for this way alone may be asked there only inside.
@@ -236,13 +250,14 @@
   [fs entry x]
   (if (ends-in-call? fs entry x) [] (for [g (goes-to x)] [g (when (elsewhere? fs entry g) g)])))
 
-(defn- body-of "The addresses a function's entry reaches, up to other functions' entries." [insn entries entry]
-  (loop [seen (sorted-set) todo [entry]]
-    (if-let [a (peek todo)]
-      (if (seen a)
-        (recur seen (pop todo))
-        (recur (conj seen a) (into (pop todo) (remove #(elsewhere? {:entries entries} entry %) (goes-to (insn a))))))
-      seen)))
+(defn- body-of "The addresses a function's entry reaches, up to other functions' entries; not the padding after a call at its end (`ends-in-call?`)." [insn entries entry]
+  (let [fs {:entries entries :insn insn}]
+    (loop [seen (sorted-set) todo [entry]]
+      (if-let [a (peek todo)]
+        (if (seen a)
+          (recur seen (pop todo))
+          (recur (conj seen a) (into (pop todo) (remove #(elsewhere? fs entry %) (map first (goes-on fs entry (insn a)))))))
+        seen))))
 
 (defn- functions
   "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN :candidates #{ENTRY}}: from the roots, every function called; when a call or
@@ -273,9 +288,9 @@
                 found (into cases (mapcat #(:local (insn %))) (mapcat val bs))
                 taken' (into taken (for [[_ b] bs a b s (:ss (insn a)) n (tree s) :when (and (integer? n) (named n))] n))]
             (if (and (or (= cases found) (= *mutant* :cases-copied)) (= taken taken'))
-              {:entries es :bodies bs :indirect true :candidates (set (filter #(and (bs %) (not (found %))) taken))}
+              {:entries es :bodies bs :indirect true :candidates (set (filter #(and (bs %) (not (found %))) taken)) :insn insn}
               (recur found taken')))))
-      {:entries es :bodies bs :indirect false})))
+      {:entries es :bodies bs :indirect false :insn insn})))
 
 (defn- callee
   "Of an instruction's transfer: [:calls F] or [:tail F], F a function or :any, [:host H], or nil when it stays in the function, as a switch does."

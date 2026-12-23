@@ -11,7 +11,10 @@
 #            inputs}), where this host has no such processor (CRS23 mach-real-amd64: the arm64 processor's run of the same C program); a case
 #            whose inputs (arguments, standard input, DATA's files) are not the expected run's, or are not recorded there, is the row
 #            inputs, never compared. EXE is then not run, and may be -
-# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-real): rows.tsv (VERDICT NAME CPU-MS FLAT-MS DETAIL); exit 1 when a row is not equal.
+# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-real): rows.tsv (VERDICT NAME CPU-MS FLAT-MS COMPARED DETAIL, COMPARED the reference's bytes); exit 1 when a row is not equal.
+#   A row: equal, differs, faults (flatrun's own fault), timeout, inputs (--expect's reference made from other inputs), or harness (the
+#   processor's side ended by timeout, coreutils or its own bash (named mach-real), or a reference missing or empty: no reference).
+#   The processor runs the program as a.out, as flatrun names it (the case progname of lua.cases prints it).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -59,7 +62,8 @@ run() {
   inputs "$in" "$@" > "$d/inputs"
   local t0; t0=$(date +%s%N)
   if [ "$side" = cpu ]; then
-    (cd "$d/run" && exec -a a.out timeout "$limit" "$exe" "$@") < "$src" > "$d/out" 2> "$d/err"
+    # the program named a.out, as flatrun names it; timeout keeps its own name (Alpine's is coreutils' multi-call binary, which goes by it)
+    (cd "$d/run" && exec timeout "$limit" bash -c 'exec -a a.out "$1" "${@:2}"' mach-real "$exe" "$@") < "$src" > "$d/out" 2> "$d/err"
   elif [ -n "$native" ]; then
     (cd "$d/run" && exec timeout "$limit" "$flat" --native "$native" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
   else
@@ -68,43 +72,69 @@ run() {
   echo $? > "$d/status"; ms "$t0" > "$d/ms"
   (cd "$d/run" && find . -type f | sort | xargs -r sha256sum) > "$d/files"
 }
-bad=0 n=0 eq=0 rn=0 rb=0
+# judge C E: the verdict of the processor's side C against the evaluator's E, in v, why and compared (the reference's bytes compared: its
+# stdout, stderr and the list of the files left; none compared is the harness's fault, never equal: main's harness rule 5). With --expect,
+# C is the expected run's, and a reference made from other inputs than E's is never compared.
+judge() {
+  local c=$1 e=$2
+  v=equal why='' compared=0
+  if [ ! -f "$c/status" ] || [ ! -f "$c/out" ] || [ ! -f "$c/err" ] || [ ! -f "$c/files" ]; then
+    v=harness why="no reference: $c lacks one of status, out, err, files"; return
+  fi
+  compared=$(( $(wc -c < "$c/out") + $(wc -c < "$c/err") + $(wc -c < "$c/files") ))
+  # the harness's own words on the processor's side: no reference, whatever flat did
+  if grep -q '^\(timeout\|coreutils\|bash\|mach-real\)\( \|:\)' "$c/err"; then v=harness why="the processor's run: $(head -1 "$c/err" | cut -c1-200)"
+  elif [ -n "$expect" ] && [ ! -f "$c/inputs" ]; then v=inputs why="the expected run records no inputs: not compared"
+  elif [ -n "$expect" ] && ! cmp -s "$c/inputs" "$e/inputs"; then
+    v=inputs why="the expected run's inputs are not this case's, not compared: $(diff "$c/inputs" "$e/inputs" | grep -m1 '^[<>]' | cut -c1-120)"
+  elif [ "$compared" = 0 ]; then v=harness why="nothing of the reference compared"
+  elif [ "$(cat "$e/status")" = 124 ]; then v=timeout why="the evaluator's run passed $limit s"
+  elif grep -q '^flatrun: ' "$e/err"; then v=faults why=$(grep -m1 '^flatrun: ' "$e/err" | cut -c1-200)
+  elif [ "$(cat "$c/status")" != "$(cat "$e/status")" ]; then v=differs why="status $(cat "$e/status"), the processor's $(cat "$c/status")"
+  elif ! cmp -s "$c/out" "$e/out"; then v=differs why="stdout: $(cmp "$c/out" "$e/out" 2>&1 | head -1)"
+  elif ! cmp -s "$c/err" "$e/err"; then v=differs why="stderr: $(cmp "$c/err" "$e/err" 2>&1 | head -1)"
+  elif ! cmp -s "$c/files" "$e/files"; then v=differs why="the files left: $(diff "$c/files" "$e/files" | grep -m1 '^[<>]')"
+  fi
+  [ $v = equal ] || [ $v = differs ] || [ $v = timeout ] || [ $v = faults ] || compared=0
+}
+bad=0 n=0 first=''
 while IFS=$'\t' read -r -a f; do
   [ ${#f[@]} -ge 2 ] || continue
   case ${f[0]} in \#*) continue ;; esac
   name=${f[0]} in=${f[1]} args=("${f[@]:2}")
   [ -z "$only" ] || [[ $only == *",$name,"* ]] || continue
   if [ -n "$expect" ]; then
-    # the processor's side an earlier run's, when the inputs it recorded are this case's
-    mkdir -p "$w/$name"; inputs "$in" "${args[@]}" > "$w/$name/inputs"
-    if [ -d "$expect/$name/cpu" ]; then cp -r "$expect/$name/cpu" "$w/$name/cpu"; else mkdir -p "$w/$name/cpu"; echo - > "$w/$name/cpu/ms"; fi
+    # the processor's side an earlier run's (judge checks that its inputs are this case's)
+    mkdir -p "$w/$name"; [ ! -d "$expect/$name/cpu" ] || cp -r "$expect/$name/cpu" "$w/$name/cpu"
   else
     run cpu "$name" "$in" "${args[@]}"
   fi
   run flat "$name" "$in" "${args[@]}"
-  c=$w/$name/cpu e=$w/$name/flat v=equal why=''
-  if [ -n "$expect" ] && [ ! -d "$expect/$name/cpu" ]; then v=inputs why="no expected run of $name in $expect: not compared"
-  elif [ -n "$expect" ] && [ ! -f "$c/inputs" ]; then v=inputs why="the expected run records no inputs for $name: not compared"
-  elif [ -n "$expect" ] && ! cmp -s "$c/inputs" "$w/$name/inputs"; then
-    v=inputs why="the expected run's inputs are not this case's, not compared: $(diff "$c/inputs" "$w/$name/inputs" | grep -m1 '^[<>]' | cut -c1-120)"
-  elif [ ! -f "$c/status" ] || [ ! -f "$c/out" ] || [ ! -f "$c/err" ] || [ ! -f "$c/files" ]; then
-    v=inputs why="the reference of $name lacks one of status, out, err, files: not compared"
-  elif [ "$(cat "$e/status")" = 124 ]; then v=timeout why="the evaluator's run passed $limit s"
-  elif grep -q '^flatrun: ' "$e/err"; then v=faults why=$(grep -m1 '^flatrun: ' "$e/err" | cut -c1-200)
-  else
-    # the reference compared: its status, output, errors and files' sums, in bytes and cases (main's harness rule 5)
-    rb=$((rb + $(cat "$c/status" "$c/out" "$c/err" "$c/files" | wc -c))); rn=$((rn + 1))
-    if [ "$(cat "$c/status")" != "$(cat "$e/status")" ]; then v=differs why="status $(cat "$e/status"), the processor's $(cat "$c/status")"
-    elif ! cmp -s "$c/out" "$e/out"; then v=differs why="stdout: $(cmp "$c/out" "$e/out" 2>&1 | head -1)"
-    elif ! cmp -s "$c/err" "$e/err"; then v=differs why="stderr: $(cmp "$c/err" "$e/err" 2>&1 | head -1)"
-    elif ! cmp -s "$c/files" "$e/files"; then v=differs why="the files left: $(diff "$c/files" "$e/files" | grep -m1 '^[<>]')"
-    fi
-  fi
-  if [ $v = equal ]; then eq=$((eq + 1)); else bad=1; fi; n=$((n + 1))
-  printf '%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms" 2>/dev/null || echo -)" "$(cat "$e/ms")" "$why" | tee -a "$w/rows.tsv"
+  c=$w/$name/cpu e=$w/$name/flat
+  judge "$c" "$e"
+  [ $v = equal ] || bad=1; n=$((n + 1)); [ -n "$first" ] || first=$name
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms" 2>/dev/null || echo -)" "$(cat "$e/ms")" "$compared" "$why" | tee -a "$w/rows.tsv"
 done < "$cases"
-echo "core-kernel asm-flat-real: $n cases, $eq equal; the reference compared in $rn cases, $rb bytes${expect:+ (from $expect)}"
-# a run that compared no reference judged nothing, whatever its rows say
-if [ "$rb" -eq 0 ]; then echo "core-kernel asm-flat-real: no reference compared" >&2; bad=1; fi
+total=$(awk -F'\t' '{s += $5} END {print s + 0}' "$w/rows.tsv" 2>/dev/null || echo 0)
+echo "core-kernel asm-flat-real: $n cases, $(grep -c '^equal' "$w/rows.tsv" 2>/dev/null || true) equal, $total bytes of the reference compared${expect:+ (from $expect)}"
 [ "$n" -gt 0 ] || bad=1
+# a run that compared no reference judged nothing, whatever its rows say
+if [ "${total:-0}" = 0 ]; then echo "core-kernel asm-flat-real: no reference compared" >&2; bad=1; fi
+# the reference's own controls, on the first case (main's harness rule 5): its stdout with a line more, the program missing on the
+# processor's side, and with --expect the expected run missing, must each fail the judge by name
+if [ -n "$first" ]; then
+  cw=$w/.controls; rm -rf "$cw"; mkdir -p "$cw"
+  if [ -d "$w/$first/cpu" ]; then
+    cp -r "$w/$first/cpu" "$cw/longer"; echo "a line the program never printed" >> "$cw/longer/out"
+    judge "$cw/longer" "$w/$first/flat"
+    if [ $v = differs ]; then echo "   ok   control: the reference with a line more: $v ($why)"; else echo "   FAIL control: the reference with a line more: $v"; bad=1; fi
+  fi
+  exe=$cw/no-such-program w=$cw run cpu missing -
+  judge "$cw/missing/cpu" "$w/$first/flat"
+  if [ $v = harness ]; then echo "   ok   control: the program missing on the processor's side: $v ($why)"; else echo "   FAIL control: the program missing on the processor's side: $v"; bad=1; fi
+  if [ -n "$expect" ]; then
+    judge "$cw/no-expected-run" "$w/$first/flat"
+    if [ $v = harness ]; then echo "   ok   control: the expected run missing: $v ($why)"; else echo "   FAIL control: the expected run missing: $v"; bad=1; fi
+  fi
+fi
 exit $bad
