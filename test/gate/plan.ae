@@ -347,6 +347,19 @@
      (when-let [l (:list step)] [(str "list " (list-sha l) " " (count l))])
      (for [f sel] (str "file " (get files f) " " f)))))
 
+;; 2026-12-23 (the seed audit's finding 1): the rules material's files are chosen by, for the runner, which looks after a step for a file
+;; the plan did not see (bin/lib/gate-run.bash's inputs_unchanged): GROUP <TAB> + or - <TAB> dir, name or re <TAB> TEXT, one a line, in
+;; order; a file is a step's when the last rule that matches it in some group is a +
+(defn- rule-lines
+  "STEP's rules RULES (expanded) as the runner reads them"
+  [step rules]
+  (for [[g rs] [["inputs" (into (vec rules) (never-rules (:never-loads step)))] ["also" (:also-changed step)] ["crop" (:crop-rules step)]]
+        [inc? ^String pat] rs]
+    (str/join "\t" (into [g (if inc? "+" "-")]
+                         (cond (str/ends-with? pat "/") ["dir" pat]
+                               (str/includes? pat "*") ["re" (str (glob-re pat))]
+                               :else ["name" pat])))))
+
 (defn- use-line
   "a :uses entry's line: uses PRODUCER[/FILE] DIGEST, the producer's output (in the store, at its pass) digested"
   [^String u ^File out]
@@ -364,6 +377,8 @@
          (keep #(try (assoc (read-file (.getPath ^File %)) :file (.getPath ^File %)) (catch Throwable _ nil)))
          ;; queue 023, report 022 finding 8: a record kept under its own key's name (one copied under another is no pass)
          (filter #(= (.getName (File. ^String (:file %))) (str (:key %) ".edn")))
+         ;; 2026-12-23 (the seed audit's finding 5): a record without its log's digest is no pass
+         (filter #(re-find #"^[0-9a-f]{64}$" (str (:log-sha256 %))))   ; MUTANT:log-digest
          ;; GTS95 (b): a record whose log (KEY.log beside it, when there is one) has another digest than its
          ;; :log-sha256 is no pass, as bin/lib/gate-run.bash's pass_reads decides
          (filter #(let [^String f (:file %)
@@ -371,6 +386,13 @@
                     (or (not (.isFile lg)) (= (str (:log-sha256 %)) (file-sha256 lg)))))
          (sort-by #(str (:date %)))
          reverse)))
+
+(defn- out-whole?
+  "is the output kept with the pass P (KEY.out beside its record) the one its :out-sha256 records; a step without :outputs keeps none.
+  Asked of the pass at a step's key alone (an older pass's output is never used)"
+  [step p]
+  (or (not (:outputs step))
+      (= (str (:out-sha256 p)) (out-digest (File. (str/replace (:file p) #"\.edn$" ".out"))))))
 
 (defn- subject [^String l]
   ;; "file SHA PATH" and "pin SHA PATH": PATH; "host NAME ID": host NAME; "env X=v": env X
@@ -1159,9 +1181,14 @@
                      text (str (str/join "\n" lines) "\n")
                      key (sha256 text)
                      _ (spit (str logs "/plan/" nm ".inputs") text)
+                     _ (spit (str logs "/plan/" nm ".rules") (apply str (map #(str % "\n") (rule-lines s (expand groups (:inputs s))))))
+                     ;; the names the step declares, which bin/lib/gate-run.bash's step_env gives it beside its one list
+                     _ (spit (str logs "/plan/" nm ".env") (apply str (map #(str % "\n") (:env s))))
                      ps (passes store nm)
                      bud (budget ps)
                      hit (first (filter #(= (:key %) key) ps))
+                     bad-out (when (and hit (not (out-whole? s hit))) hit)   ; MUTANT:out-plan
+                     hit (when-not bad-out hit)
                      nfiles (count (filter #(str/starts-with? % "file ") lines))
                      d (cond
                          pending
@@ -1178,6 +1205,8 @@
                          {:key key :decision "run"
                           :why (str "key " (subs key 0 12) ", " nfiles " files; "
                                     (cond
+                                      bad-out (str "the pass at this key (" (:date bad-out) ") keeps an output that is not the one it recorded"
+                                                   (when-not (:out-sha256 bad-out) " (no :out-sha256)") ": no pass")
                                       hit "a pass at this key, rerun (--rerun)"
                                       (empty? ps) "never passed"
                                       :else (let [p (first ps)

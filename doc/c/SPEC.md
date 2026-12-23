@@ -345,6 +345,20 @@ as well. The object taken gives the symbol its size, so another file's `extern l
 `always_inline` function gcc emits no body of takes the file's own body, its address the symbol's function. An inline definition
 under a library builtin's name (`toupper`, not `random`) is emitted: gcc's own declaration of it is not inline.
 
+**The link's order** (c-static-order-1223; main's ruling, built as recommended, not ruled by the user). Both links (`link-text`,
+`build-program-direct`) keep the objects they take in a LinkedHashMap in the link's order, each symbol where its first candidate is
+(`link-objects`), so the objects' statics are numbered and their initializers run in that order: a HashMap's order numbered them,
+and a presized `putAll` (672cd99d6c) moved cross.c's `arena` from static 1 to 4. The aliases are resolved in the link's order too
+(`link-aliases!`, by each candidate's unit and place), so a file's own object the link keeps for an alias, where another file's
+definition takes the name, is numbered as the link meets its alias. The functions the link takes (`chosen`, new-prog's) stay a
+HashMap, emitted and numbered in its order, and so are the aliases' own symbols (an object alias's static): it is filled by `.put`
+alone and never presized, so its order is deterministic for one program (a HashMap's order hangs on its keys, the largest size it
+reached and the order of the keys a bucket holds), the same in both links and in every run. Core-bound's sources part guards them:
+cross.c, statics-order.c and statics-alias-b.c with -a.c built again by ci's builder against their node programs byte for byte
+(through `link-text`), and statics-order.c and the alias pair with musl by both links, their texts required equal
+(`CI_LINK_CHECK=1`, which holds `build-program-direct` to `link-text`). `chosen` becomes the link's order when those records are
+renewed for another reason.
+
 An alias is a symbol of its own file at its target's place there, as in ELF: where the link takes another file's definition for a
 weak target, the file's own body or object is kept for the alias (`alias-target!`), so `f` is the other file's and its alias this
 one's. Its references to the symbol, a call of itself too, are to the definition taken.
@@ -2664,7 +2678,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   set, the thread's own first (dequeue_signal), its siginfo's `si_code` `SI_USER` for `kill`, `SI_TKILL` for `tkill` and
   `raise`, `SI_KERNEL` for `ITIMER_REAL`'s, `SI_USER` for a write's `SIGPIPE`; crt keeps Linux's two queues, the thread's own
   (`raise`, `tkill`, a write's `SIGPIPE`) and the process's (`kill`, `ITIMER_REAL`), each keeping the first siginfo of a
-  standard signal pending twice (legacy_queue), a signal pending in both taken or delivered twice, the thread's first
+  standard signal pending twice (legacy_queue), every one of a real-time signal's with its value (sigqueue, `RLIMIT_SIGPENDING`'s `EAGAIN`:
+  sigqueue-rt-run, doc/core/SPEC.md §44.10), a signal pending in both taken or delivered twice, the thread's queue first
   (sigcode-first-run, sigqueues-run, where a handler's `si_code` is its queue's; crt held one queue, and a handler's `si_code`
   was 0), else wait with the set unblocked for them (a signal of the set from another thread comes to the waiter), `EAGAIN` at
   the timeout, `EINVAL` for a bad timespec, `EINTR` for a handler's signal outside the set; `sigsuspend` waits under the mask
