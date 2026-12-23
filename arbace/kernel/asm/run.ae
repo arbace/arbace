@@ -288,16 +288,47 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the breadth: a library's functions lowered, nothing run
 
+(def ^:private branch-relocs
+  "The relocations of a branch or a call, by the instruction set's directory: a symbol reached by one of them is code."
+  {;; R_AARCH64_TSTBR14 CONDBR19 JUMP26 CALL26
+   "arm64" #{279 280 282 283}
+   ;; R_X86_64_PLT32
+   "amd64" #{4}
+   ;; R_RISCV_BRANCH JAL CALL CALL_PLT RVC_BRANCH RVC_JUMP
+   "riscv64" #{16 17 18 19 44 45}})
+
+(def ^:private wide-relocs
+  "The relocations of a 16-byte load or store's offset, by the instruction set's directory: the symbol's stub is 16 bytes, aligned to 16."
+  {;; R_AARCH64_LDST128_ABS_LO12_NC
+   "arm64" #{299}})
+
+(defn- data-stubs
+  "Of O's symbols that it does not have, those that no branch or call reaches and some other relocation does (an address taken, a load or a
+  store): {NAME SIZE}, SIZE 16 when a 16-byte access reaches it, else 8 (CRS23 rows-arm64: a load of 8 bytes at the low 12 bits of a stub
+  that is a function's 4-byte ret is no aligned place, and the member was not linked)."
+  [isa o]
+  (let [d (:arch-dir isa) branch (get branch-relocs d #{}) wide (get wide-relocs d #{}) ys (vec (:symbols o))
+        by (group-by #(:name (get ys (long (:sym %)) {})) (filter :sym (:relocs o)))]
+    (into {} (for [y ys :let [n (:name y) rs (get by n)]
+                   :when (and (= 0 (:shndx y)) (seq n) (not= 6 (:type y)) (seq rs) (not-any? #(branch (:type %)) rs))]
+               [n (if (some #(wide (:type %)) rs) 16 8)]))))
+
 (defn- linked
-  "The object FILE linked with a stub for each symbol it does not have, read again; or a text that says why not. ISA's assembler and linker."
+  "The object FILE linked with a stub for each symbol it does not have, read again; or a text that says why not. ISA's assembler and linker.
+  A stub is a function's ret, or a datum in .data where no branch reaches the symbol and another relocation does (`data-stubs`)."
   [isa work ^String file]
   (let [o (elf/read-file file) stub (str work "/stub.s")
         wants (distinct (for [y (:symbols o) :when (and (= 0 (:shndx y)) (seq (:name y)))] [(:name y) (:type y)]))
+        data (data-stubs isa o)
         assemble (requiring-resolve (symbol (str "arbace.asm." (:arch-dir isa) ".obj") "assemble-file"))
         _ (spit stub (str "\t.text\n\t.globl _start\n_start:\tret\n"
                           (str/join (for [[n t] wants :when (not= n "_start")]
-                                      (if (= t 6)
+                                      (cond
+                                        (= t 6)
                                         (str "\t.section .tbss,\"awT\",@nobits\n\t.globl " n "\n\t.type " n ",@object\n" n ":\t.zero 8\n\t.text\n")
+                                        (data n)
+                                        (str "\t.data\n\t.p2align " (if (= 16 (data n)) 4 3) "\n\t.globl " n "\n\t.type " n ",@object\n" n ":\t.zero " (data n) "\n\t.text\n")
+                                        :else
                                         (str "\t.globl " n "\n\t.type " n ",@function\n" n ":\tret\n"))))))
         s (assemble stub {}) member (bytes-of file)
         ;; e_flags, the floats' ABI among them: the member's own
