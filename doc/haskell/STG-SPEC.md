@@ -381,7 +381,7 @@ hsi's primops against GHC's answers, program by program, as a check (`bin/hsi pr
 - `controls.tsv`, the negative controls.
 
 The judge. Each line of hsi's output equals GHC's byte for byte (and as many lines), except where the primop leaves a
-value open, judged as the text promises it (main's rulings, 2026-12-23):
+value open, judged as the text promises it (built as recommended, not ruled by the user, 2026-12-23):
 
 - `mulIntMayOflo#` (`mayOflo A B R`): zero against non-zero. GHC's NCG answers -1, hsi 1; both say "may overflow";
 - `addIntC#`, `subIntC#`, `addWordC#`, `subWordC#` (`... (R,C)`): R equal, the carry C zero against non-zero;
