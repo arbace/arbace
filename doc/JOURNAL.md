@@ -1687,3 +1687,13 @@ The choices of §15.7.3 are built as recommended, not ruled.
 - **A control that proved nothing:** managed-js's `skip-handler` never built for JavaScript's target; it builds now and is found at `bigmix`.
 - The prune of kept builds knows directories named by 32 hex digits too; stale sentences of three documents corrected, the JVM's monitors among them.
 - **Left:** test/gate/loads.edn lacks three files until an audited run (`bin/gate --loads-update`). Owed: core-js-run-shim's record, one rebuild of C++'s runtime for ci (its key moved by a comment).
+
+## 2026-12-23 06:37 UTC: WebAssembly's garbage-collected objects run on the core (wasm-gc-1223, step 1)
+
+- **A module that holds a struct, an array or an i31** is a managed unit: the flat program does not take it, and the core's evaluator runs it over wai's machine (doc/core/SPEC.md §22.19). `struct`, `array`, `i31`, `ref.test` and `ref.cast` are the evaluator's own steps, each over one body in `go/arbace/wai/twin.ae`; descriptors, `array.copy` and its like stay leaves.
+- **The specification's gc scripts:** 2,854 rows equal to wai's record, none different, none refused; the flat sample 9,194 equal. On the Mac.
+- **A managed unit and a flat module that share state** hold two copies of it. The review found that the wrong side's rows were refused and the stale ones kept. Now the provider's rows after that point are refused by name (`gc-link`); two scripts that failed before are fixtures, with a control for each half of the rule. Joining the two needs the boundary of §20.
+- A managed side that does not build fails by name, where its rows were counted as refused before.
+- **Said as it is:** nothing collects those objects yet; wai's interpreter and its generated cases hold their own two texts of the same instructions.
+
+Decisions CR11-W48 to W50 are built as recommended, not ruled. Next: the same modules compiled (managedc-wasm).
