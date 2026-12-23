@@ -27281,7 +27281,7 @@ small on stubs:
   Haskell images are its own, .tmp/core-haskell/image, no longer hsi's .tmp/hsi/image.
 - **Inputs** (F1-F4): a driver that takes files of test/core/kernel/ through a variable makes its step declare the
   directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
-  (F3). test/gate/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
+  (F3). test/bin/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
   test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
 
 ## 38. Provenance across the stages (core-prov-1222)
