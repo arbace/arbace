@@ -769,7 +769,7 @@
   [f x]
   (cond-> x (or (symbol? f) (and (seq? f) (= 'c/id (first f)))) (assoc :decl true)))
 
-(declare reads-after?)
+(declare reads-after? reads-before? vm-size-form?)
 
 (defn- reads-late?
   "Whether the left operand a of op (+, *, ==), a node, is read after the right one b is evaluated, as gcc 15.2 does a variable
@@ -779,6 +779,12 @@
   review-c2r-481-1222's finding 6, gcc's 44 9; c-order, the user's ruling of 2026-12-22)."
   [op a b ot]
   (boolean (and (:decl a) (complex? (:t b)) (reads-after? op (:t a) (:t b) ot))))
+
+(defn- reads-early?
+  "Whether the right operand b of op, a node naming a complex variable (:decl), is read before the left one a (:fx: it may have
+  a side effect) is evaluated, as gcc 15.2 reads it (reads-before?: `gd () + z` reads z first)."
+  [op a b ot]
+  (boolean (and (:fx a) (:decl b) (reads-before? op (:t a) (:t b) ot))))
 
 (defn- icarith
   "A complex integer operator at the complex type ot (GNU's, CS105): gcc's tree-complex.cc lowering, the parts'
@@ -980,7 +986,10 @@
             [pa ea sa sb] (parts a ca)
             [pb eb sc sd] (parts b cb)
             ;; left to right, the left operand read before the right one's evaluation, but where gcc reads it after (reads-late?)
-            pre (vec (if (reads-late? op a b ot) (concat pa pb ea eb) (concat pa ea pb eb)))
+            ;; and the right one, a complex variable, read before the left one's evaluation where gcc reads it so (reads-early?)
+            pre (vec (cond (reads-late? op a b ot) (concat pa pb ea eb)
+                           (reads-early? op a b ot) (concat pb eb pa ea)
+                           :else (concat pa ea pb eb)))
             [A B C D] (map #(when % (get %)) [sa sb sc sd])
             node (fn [n] {:k (kind ft) :t ft :n n})
             make (fn [pre re im] (cmake ot (node re) (node im) pre))
@@ -1883,9 +1892,12 @@
                      a))))))
 
 (defn- effect-marked
-  "The node y of the right operand form f, marked :fx when f may have a side effect and names no variable: swap-late? asks it."
+  "The node y of the operand form f, marked :fx when f may have a side effect and names no variable, and :vm-size when f is a
+  variably modified type's size (vm-size-form?): swap-late?, reads-late? and reads-early? ask them."
   [f y]
-  (cond-> y (and (not (or (symbol? f) (and (seq? f) (= 'c/id (first f))))) (effects? f)) (assoc :fx true)))
+  (cond-> y
+    (and (not (or (symbol? f) (and (seq? f) (= 'c/id (first f))))) (effects? f)) (assoc :fx true)
+    (vm-size-form? (:results *u*) f) (assoc :vm-size true)))
 
 (defn- swap-late?
   "c-order (the user's ruling, 2026-12-22 21:31 UTC: C's plain scalar operands follow gcc's order): whether the left operand x
@@ -1899,7 +1911,7 @@
   [h x y rx ry]
   (boolean
     (and (:decl x) (:fx y) (not (or (complex? (:t x)) (complex? (:t y))))
-         (reads-after? h (:t x) (:t y) #(chk/usual (promoted rx) (promoted ry))))))
+         (reads-after? h (:t x) (:t y) #(chk/usual (promoted rx) (promoted ry)) (:vm-size y)))))
 
 (defn reads-after?
   "C's operand order (the user's ruling of 2026-12-22, 21:31 UTC: in ci, cgo and c2r, C's operands follow gcc's order),
@@ -1913,8 +1925,13 @@
   vector, no pointer + (pointers compared), ta the operation's type up to a conversion that keeps its machine mode (the same
   kind and size, a wide one's format too): a char, short or _Bool variable (promoted), a float against a double, an int against
   a long are read first. Complex (c-complex-1222): +, *, == and != of a complex right operand, ta a complex of the operation's part
-  type, or a floating one of it added (ta's type alone asked: review-c2r-481-1222's finding 6, `z + gf ()`)."
-  [h ta tb ot]
+  type, or a floating one of it added (ta's type alone asked: review-c2r-481-1222's finding 6, `z + gf ()`). size?: the right
+  operand is a variably modified type's size (vm-size-form?), which gcc evaluates before the left one even across a conversion
+  that changes the mode (the size's C_MAYBE_CONST_EXPR folded to a COMPOUND_EXPR, which fold_binary hoists before the
+  operation: `g + sizeof (int[f ()])`, g an int, is gcc 15.2's 112; c-order-core-1222's review, LOW 1): the mode not asked.
+  The other order, the right operand read first: reads-before?."
+  ([h ta tb ot] (reads-after? h ta tb ot false))
+  ([h ta tb ot size?]
   (let [tx (chk/decay (unq ta)) ty (chk/decay (unq tb))
         ot* (fn [] (if (fn? ot) (ot) ot))]
     (boolean
@@ -1928,8 +1945,35 @@
              (not (or (vec-type? tx) (vec-type? ty)))
              (if (or (ptr? tx) (ptr? ty))
                (and (ptr? tx) (ptr? ty) (not= h '+))
-               (let [k (kind tx) ot (ot*)]
-                 (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot)))))))))))
+               (or (boolean size?)
+                   (let [k (kind tx) ot (ot*)]
+                     (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot)))))))))))))
+
+(defn reads-before?
+  "The other half of C's operand order (reads-after?): whether the right operand of h, a variable of type tb, is read before
+  the left one, of type ta (one of a side effect), is evaluated, as gcc 15.2 reads it: a real floating operand of the
+  operation's part type added to a complex variable of it, `gd () + z`, reads z first (gcc's 4, where the source's order gives
+  103; c-order-core-1222's review: the real operand of a mixed + evaluated last, as `z + gd ()` and `d + gz ()` read it). ot
+  is the operation's type, or a function of none giving it."
+  [h ta tb ot]
+  (let [tx (chk/decay (unq ta)) ty (chk/decay (unq tb))]
+    (boolean
+      (and (= h '+) (complex? ty) (not (complex? tx)) (= :f (kind tx))
+           (let [ft (under (:of (under (if (fn? ot) (ot) ot))))
+                 own? (fn [t] (= (:k (under t)) (:k ft)))]
+             (and (own? tx) (own? (:of (under ty)))))))))
+
+(defn vm-size-form?
+  "Whether the checked form f is, under its conversions, the size of a variably modified type (sizeof of a VLA type or object,
+  no constant value: the checker's result res's): gcc folds it to a COMPOUND_EXPR of the size's evaluation and its value,
+  evaluated before the other operand of a binary operation (reads-after?'s size?). res: the checker's results of f's unit."
+  [res f]
+  (binding [*u* (assoc *u* :results res)]
+    (loop [f f]
+      (cond
+        (and (seq? f) (= 'conv (first f))) (recur (nth f 2 nil))
+        (and (seq? f) ('#{sizeof sizeof-type} (first f))) (let [r (ex-res f)] (boolean (and r (nil? (:v r)))))
+        :else false))))
 
 (declare binary*)
 
@@ -2297,9 +2341,9 @@
                         (case (:k x) :f {:k :f :t pt :n (list 'fneg (:n x))} (ex-neg x))))
                   (refuse :forms "unary " h))))
               :else
-              (loop [acc (variable-marked (first args) (with-rtt (first args) (ex (first args)))) racc (res-of (first args)) xs (next args)]
+              (loop [acc (effect-marked (first args) (variable-marked (first args) (with-rtt (first args) (ex (first args))))) racc (res-of (first args)) xs (next args)]
                 (if xs
-                  (let [y (effect-marked (first xs) (with-rtt (first xs) (ex (first xs)))) ry (res-of (first xs))
+                  (let [y (variable-marked (first xs) (effect-marked (first xs) (with-rtt (first xs) (ex (first xs))))) ry (res-of (first xs))
                         z (binary h acc y racc ry t)]
                     (recur z {:t (:t z)} (next xs)))
                   acc)))
@@ -4189,6 +4233,13 @@
                            :else true))
               :else true))]
     (eff x)))
+
+(defn effects-of
+  "effects? of the checked form x, the checker's results res (its IdentityHashMap of the unit's forms) its reader's: the one
+  rule for a reader of the checked forms other than this builder (arbace.kernel.cstruct's operand order, c-order-core-1222's
+  review, LOW 1), so that what ci's builder and the core take as an effect does not part."
+  [res x]
+  (binding [*u* {:results res}] (effects? x)))
 
 (def ^:private folded-evaluated
   "Item 377's round (decision 86): the builtins whose call the checker folds (arbace.c.check's call-builtin) and whose operands

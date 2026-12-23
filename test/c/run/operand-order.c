@@ -24,6 +24,9 @@ int ga[2]; static int fa(void) { ga[0] = 100; return 3; }
 int *p, *q0, q1; static int *fp(void) { p = &q1; return &q1; }
 static int set(int *x) { *x = 100; return 3; }
 double _Complex z; static float _Complex gf(void) { z = 40 + 5i; return 4 + 4i; }
+static double _Complex gz(void) { z = 100; return 3; }
+static double gd(void) { z = 100; return 3; }
+_Complex int zi; static _Complex int gci(void) { zi = 100; return 3; }
 int main(void) {
   g = 3; want("g + f()", g + f(), 103);
   g = 3; want("g * f()", g * f(), 300);
@@ -53,5 +56,25 @@ int main(void) {
   p = q0 = 0; want("p == fp()", p == fp(), 1);
   z = 1 + 2i; { double _Complex r = z + gf(); want("z + gf() re", (long long)__real__ r, 44); want("z + gf() im", (long long)__imag__ r, 9); }
   z = 1 + 2i; { double _Complex r = z * gf(); want("z * gf() re", (long long)__real__ r, 140); want("z * gf() im", (long long)__imag__ r, 180); }
+  /* c-order-core-1222's review: gcc 15.2's answers (its data/rv-c-order-core/regroup.gcc152.txt). A real operand added to a
+     complex variable is evaluated last: gd() + z reads z first (4; build.ae's reads-before?) */
+  z = 1; want("z + gz()", (long long)__real__(z + gz()), 103);
+  z = 1; want("z + gd()", (long long)__real__(z + gd()), 4);
+  z = 1; want("gd() + z", (long long)__real__(gd() + z), 4);
+  z = 1; want("z * gz()", (long long)__real__(z * gz()), 300);
+  z = 1; want("z * gd()", (long long)__real__(z * gd()), 3);
+  z = 1; want("z - gz()", (long long)__real__(z - gz()), -2);
+  zi = 1; want("zi + gci()", __real__(zi + gci()), 103);
+  zi = 1; want("zi * gci()", __real__(zi * gci()), 300);
+  { double _Complex r; z = 1; r = z + gz(); want("r = z + gz()", (long long)__real__ r, 103);
+    z = 1; r = z; r += gz(); want("r += gz()", (long long)__real__ r, 4); }
+  /* an operand that is itself an operation: where gcc's fold does not regroup it, the source's order (the regrouped ones are
+     doc/c/SPEC.md's named limit, §13.3) */
+  g = 1; want("g + 2 + f()", g + 2 + f(), 6);
+  g = 1; want("(g + 1) * f()", (g + 1) * f(), 6);
+  g = 1; want("(g << 1) + f()", (g << 1) + f(), 5);
+  g = 1; want("g * 2 + f()", g * 2 + f(), 5);
+  u = 1; want("(u ^ 1u) + fu()", (u ^ 1u) + fu(), 3);
+  u = 1; want("(u & 6u) & fu()", (u & 6u) & fu(), 0);
   return bad;
 }

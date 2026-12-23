@@ -879,7 +879,8 @@
 (defn- cx-operand
   "Operand v of an operator computed at Go type g, converted to it. A real one of a complex operation of floating parts to g's
   part type alone (gcc's build_binary_op gives it no imaginary 0, which would lose a -0), the unit's implicit conversion of it
-  to complex undone (num.conv's ::real); one the conversion changes names no variable of the operation's type (cx-late?)."
+  to complex undone (num.conv's ::real); one the conversion changes is no longer the value of the place it was read from
+  (read-place)."
   [v g]
   (let [info (cx-of g) v (or (::real v) v)
         w (if (and info (not (int-g? (:pg info))) (not (cx-of (:g v))) (not (fault? "cx-real"))) (conv v (:pg info)) (conv v g))]
@@ -893,19 +894,19 @@
   (boolean (and *late* (not (fault? "cx-late")))))
 
 (defn- late-first
-  "An operation's operands [x y] (cstruct's :c.late: x a variable gcc reads after y's evaluation; the user's ruling of
-  2026-12-22): y evaluated first, bound to a temporary where it has an effect, its statements x's, so that `g + f ()` is
+  "An operation's operands [x y] (cstruct's :c.late: y evaluated before x, as gcc evaluates them; the user's ruling of
+  2026-12-22): y evaluated first, bound to a temporary where either has an effect, its statements x's, so that `g + f ()` is
   `t := f(); g + t`. Fault cx-late: x read first (cfacts' order, a temporary of it before y's call)."
   [[x y]]
   (if (or (not *late*) (fault? "cx-late") (cx-of (:g x)) (cx-of (:g y)))
     [x y]
-    (let [y (if (effects? y) (bind y) y)
+    (let [y (if (or (effects? y) (effects? x)) (bind y) y)
           [s [ey ex]] (seqv [y x])]
       [(assoc x :e ex :s s) (assoc y :e ey :s [])])))
 
 (defn- cx-seq "seqv of a and b in gcc's order (cx-late?): [statements [ea eb]]." [h a b]
   (if (cx-late? h a b)
-    (let [b (if (effects? b) (bind b) b) [s [eb ea]] (seqv [b a])] [s [ea eb]])
+    (let [b (if (or (effects? b) (effects? a)) (bind b) b) [s [eb ea]] (seqv [b a])] [s [ea eb]])
     (seqv [a b])))
 
 (defn- cx-neg "The negation of part value x." [x]
@@ -1977,9 +1978,7 @@
     (cond-> v
       ;; a real operand made complex: num.conv's alone, for the operator that takes it
       (and (map? v) (::real v) (not= 'num.conv (op-nm op))) (dissoc ::real)
-      (and (map? v) (nil? (:ct v)) ct) (assoc :ct ct)
-      ;; a variable's own place (cx-late?), not one within it
-      (and (map? v) (:place v)) (assoc :decl (= 'place.ref (op-nm op))))))
+      (and (map? v) (nil? (:ct v)) ct) (assoc :ct ct))))
 
 (declare dyn-size! dyn-sizeof dyn-copy)
 (defn- var-val "The value of int64 variable sym (or a product of one)." [sym]
@@ -2127,7 +2126,7 @@
                       ;; a wide count read as its low 64 bits (the builder's conv to long)
                       (binary h (conv x g) (if (and (wide-g? (:g y)) (not (wide-g? g))) (conv y 'int64) y) g)
                       (binary h (cx-operand x g) (cx-operand y g) g)))))
-      num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (let [g (gtype ct) x (dissoc (conv (first vs) g) ::place) h (:c.head a)] ; -D names no variable (cx-late?)
+      num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (let [g (gtype ct) x (dissoc (conv (first vs) g) ::place) h (:c.head a)] ; -D is no place's value (read-place)
                   (cond
                     (= h '+) x
                     (cx-of g) (cx-unary h x)
@@ -2245,10 +2244,16 @@
                    (when-not (:g p) (machine! "an aggregate stored whole"))
                    (when (and (:bits p) *used*) (machine! "a bit-field assignment's value used"))
                    (let [v (rounded (conv v (:g p)))
-                         ;; ci: the value, then the place
+                         ;; gcc 15.2 and ci: the place, then the value (`arr[ix] = fi ()`, `*p = fp ()`, `q->a[1] = fq ()`
+                         ;; take ix, p and q before the call; c-order-core-1222's review, gcc's answers in its for-main):
+                         ;; the place's values bound first where the value has an effect, since Go's assignment evaluates
+                         ;; its right side's calls before the variables of its index and pointer expressions. Fault
+                         ;; place-late (test/c/run/place-order.c): the value first, as before.
                          pvs (place-vals p)
-                         v (if (and (effects? v) (some #(not (go-const? %)) pvs)) (bind v) v)
-                         [s es] (seqv (cons v pvs))
+                         late? (fault? "place-late")
+                         pvs (if (and (not late?) (effects? v)) (mapv #(if (go-const? %) % (bind %)) pvs) pvs)
+                         v (if (and late? (effects? v) (some #(not (go-const? %)) pvs)) (bind v) v)
+                         [s es] (if late? (seqv (cons v pvs)) (let [[s es] (seqv (conj (vec pvs) v))] [s (cons (last es) (butlast es))]))
                          pl (place-with p (rest es))
                          go-var (= :local (:place p))
                          out (if (and *used* (not go-var)) (bind {:e (first es) :g (:g p) :s []}) nil)
