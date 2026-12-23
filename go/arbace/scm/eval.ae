@@ -254,15 +254,33 @@ owns, is pending (not done). start begins the run.\n"
       (set! (.-e m) se)
       r)))
 
-(go/method WindBack "WindBack winds the machine back to wind list w by a nested run (WindTo): a Go caller's recovery from a raise
-(formatCondition, SFR1).\n"
+(go/method WindBack "WindBack winds the machine back to wind list w by nested runs (WindTo): a Go caller's recovery from a raise
+(formatCondition, SFR1). An after thunk that raises where no handler takes it (its wind's handlers, the formatter's: none) is
+passed over as the formatter's own raise was, and the winding goes on from the next one (SFW1): a report never ends in a panic.\n"
   [^{:tag (* M)} m ^{:tag (* Wind)} w]
-  (let [sn (.-n m) se (.-e m)
-        b (addr (lit K :Next (.-k m) :Kind kBarrier))]
-    (set! (.-k m) b)
-    (.drive m b (fn [] :results [any bool] (return (.WindTo m w))))
+  (let [sn (.-n m) se (.-e m) sh (.-H m)]
+    (while (!= (.-W m) w)
+      (watchdogTick)
+      (.windBackOnce m w sh))
     (set! (.-n m) sn)
-    (set! (.-e m) se)))
+    (set! (.-e m) se)
+    (set! (.-H m) sh)))
+
+(go/method windBackOnce "windBackOnce is one nested run of WindBack's: a raise out of it recovered, the machine's k and H restored.\n"
+  [^{:tag (* M)} m ^{:tag (* Wind)} w ^{:tag (* Hs)} h]
+  (let [sk (.-k m)
+        b (addr (lit K :Next sk :Kind kBarrier))]
+    (defer ((fn []
+             (let [r (recover)]
+               (when (!= r nil)
+                 (let [(values _ u) (assert (* Uncaught) r)
+                       (values _ ra) (assert (* Raise) r)]
+                   (when (not (or u ra))
+                     (panic r))
+                   (set! (.-k m) sk)
+                   (set! (.-H m) h)))))))
+    (set! (.-k m) b)
+    (.drive m b (fn [] :results [any bool] (return (.WindTo m w))))))
 
 (go/method Eval "Eval compiles core form x and runs it.\n" ^any [^{:tag (* M)} m ^any x]
   (.Exec m (.Compile m x) nil))

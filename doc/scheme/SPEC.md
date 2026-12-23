@@ -643,3 +643,9 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   so the formatter's `dynamic-wind` after thunks run and its `parameterize` ends at once, not at a later continuation jump; the
   library's formatter guards every raise, `(guard (e (#t #f)) ...)`; and the report of an uncaught raise flushes the output ports
   after its text is made, so what a formatter wrote before it raised is written.
+- Rows `si/sfmt-wind-raise` and `si/sfmt-nested-report` (SFW1, SFW2; user formatters again, the goldens si's): an after thunk of
+  the formatter's that raises while the report winds back is passed over as the formatter's own raise is, the winding going on
+  from the next one, so the report still gives the plain message and never a Go panic; and a report made inside another (a
+  formatter's `display-condition`) saves and restores the outer one's cut, so both are cut. Named limit: a continuation captured
+  inside a formatter is one-shot as every nested run's is (re-entering it after the report has given its text loses that
+  report's text).
