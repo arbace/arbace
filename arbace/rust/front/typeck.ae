@@ -3869,9 +3869,22 @@
   (let [ex (shallow expected)
         ;; rust-diff-1223: a constant's path has its expression's type, and the constant it names at its arguments (THIR's
         ;; NamedConst); of a qualified path the trait's item alone was seen, its default value taken for the impl's in silence
-        vt (when (and (= :path (:kind p)) (:value p)) (binding [*facts* (atom [])] (check-expr (:value p) nil)))
-        ;; peel references for non-reference patterns (match ergonomics), not for a constant's of a reference type (pat.rs' AdjustMode::Pass)
-        pass? (and vt (= :ref (first (shallow vt))))
+        [vt const?] (when (and (= :path (:kind p)) (:value p))
+                      (binding [*facts* (atom []) *extra* (or *extra* (atom {}))]
+                        (let [v (assoc (:value p) :hir-id (or (:hir-id (:value p)) :pattern-value)) t (check-expr v nil)
+                              rd (when-not (= :qpath (:kind v)) (try (c/res-def (:path p)) (catch Throwable _ nil)))]
+                          [t (or (some? (get-in @*extra* [(:hir-id v) :named-const]))
+                                 (and (#{:local :ext} (first rd)) (some? (re-find #"^(Assoc)?Const" (str (nth rd 2 nil))))))])))
+        ;; peel references for non-reference patterns (match ergonomics), not for a constant's path, of whatever type (pat.rs' AdjustMode::Pass;
+        ;; a path not known to be a constant's, a variant's through an alias `Op::None`, is peeled)
+        pass? (and vt (or const? (= :ref (first (shallow vt)))))
+        ;; (`Z` of an Option<i32> against an &Option<i32>: rustc's E0308, refused where both types are known)
+        _ (when (and const? *refuse-calls*)
+            (loop [a ex b (shallow vt)]
+              (let [ra (= :ref (first a)) rb (= :ref (first b)) known? #{:int :uint :float :bool :char :str :adt :tuple :array :slice}]
+                (cond (and ra rb) (recur (shallow (nth a 3)) (shallow (nth b 3)))
+                      (or (and ra (known? (first b))) (and rb (known? (first a))))
+                      (refuse-call! (str "E0308: mismatched types: a constant's pattern: expected `" (print-fact-ty expected) "`, found `" (print-fact-ty vt) "`"))))))
         [ex dbm] (if (and (not pass?) (#{:tuple :struct :tuple-struct :lit :path :range :slice :box} (:kind p)) (= :ref (first ex)))
                    (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
                    [ex dbm])]
