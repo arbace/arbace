@@ -1,7 +1,8 @@
 /* Named limits of the executables against gcc 15.2 on x86-64 (doc/core/SPEC.md §12.4, op-corners-1223): each line where C's Annex F
    or gcc's code answers otherwise than ours, pinned so that a cure or a drift shows. limits.gcc: gcc's -O0 answers; limits.out: amd64's;
-   limits-arm64.out: arm64's. lt, le, gt, ge: FE_INVALID of an ordered comparison with a quiet NaN (gcc's comisd raises it, ucomisd
-   and fcmp do not); eq raises none anywhere. copy: FE_INVALID of a float's copy that is a signaling NaN (gcc's movss raises none; the look for a NaN
+   limits-arm64.out: arm64's. lt, le, gt, ge: FE_INVALID of an ordered
+   comparison with a quiet NaN, raised by the executables (comisd, fcmpe) as by gcc, by ci and the evaluator not; eq raises none
+   anywhere. copy: FE_INVALID of a float's copy that is a signaling NaN (gcc's movss raises none; the look for a NaN
    before a slot's double is made is a comparison, which does). The rest: the default NaN's sign, the machine's (arm64's is positive). */
 #include <stdio.h>
 #include <string.h>

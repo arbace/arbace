@@ -1118,9 +1118,15 @@ Named limits, each a line of `test/core/exe/limits.c`, pinned with gcc 15.2's an
 
 | what | the evaluator | amd64's executable | arm64's executable | gcc on x86-64 |
 |---|---|---|---|---|
-| `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | not raised (`ucomisd`) | not raised (`fcmp`) | raised (`comisd`) |
+| `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | raised (`comisd`) | raised (`fcmpe`) | raised (`comisd`) |
 | a float's copy that is a signaling NaN: FE_INVALID | not raised | raised (the look for a NaN is `ucomiss`) | raised (`fcmp`) | not raised |
 | the default NaN: 0/0, inf - inf, 0 * inf, sqrt(-1) | negative | negative | positive, the machine's | negative |
+
+The comparison's flag (op-fcv-1223) costs an executable nothing, one instruction for another, `==` and `!=` staying `ucomisd` and
+`fcmp`; `__builtin_isless` and its kin, which raise none, compare each operand with itself first. Ci, the evaluator, the images and
+the printed Go and Rust stay without it: no node of a unit says that the program reads the flags, so each `<` that is false would
+look for a NaN, two comparisons more, in every program. A cure without that cost needs the builder to know, over the whole program,
+that `fetestexcept` or its kin is reached, and a kind of its own for the comparison then.
 
 Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of rustc's
 compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the optimization
