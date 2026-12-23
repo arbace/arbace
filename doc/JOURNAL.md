@@ -2206,3 +2206,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The records of this processor** were made again on this host (34 cases: Lua 17, minigzip 12, example 2, the three spin programs 1 each); every status, output and file equals the earlier record, the inputs alone name more.
 - **Judged on the branch:** scoped rows of the three processors, 0 failed; the compile check, 53 sources, 0 failed.
 - **Owed at the end of the machine-code series:** one whole run of the flat rows on each processor, and Lua, zlib and the spins lowered once more there.
+
+## 2026-12-23 16:45 UTC: Random programs over the boundary between the crops' languages (bound-diff-1223)
+
+- **What:** `bin/core-kernel bound-diff` (SPEC §53) draws chains of Scheme, OCaml, JavaScript and Python, with C beside them and Haskell's sides dumped by the pinned GHC, that hand each other values of every interface type; each world checks what it got against a literal of its own, changes it and checks what comes back. Seven families: scalars, strings, aggregates, errors, callbacks, handles, depth. The generator is the reference, the refusals and traps by name included.
+- **Found and cured on the way:** OCaml's typer read integer literals past the bounds modulo the width in silence, where ocamlc refuses them, and accepted unknown modifiers; both as ocamlc now, 44 literals and their controls (`test/ocaml/int_literals_test.bash`). A quiet NaN's payload has one spelling, NaN0xBITS, that the printer takes.
+- **Kept:** one seed a family and fourteen Haskell programs, in core-bound's step, drawn again and judged against recorded rows, no build and no run; six planted faults and four mutants of the judge, each caught. Read by a non-author, whose five findings are cured.
+- **Not drawn yet:** a NaN with its sign through Haskell; signaling NaNs. **Known:** a string of a lone surrogate as a name (SPEC §53.5).
+- **Owed at the final proofs:** core-bound whole, and the judges' fixtures of `bin/oi`.
