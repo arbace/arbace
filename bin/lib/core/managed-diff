@@ -312,6 +312,8 @@ audit() {
 }
 
 # judge_test: the judge and the audit on outputs written by hand: sound ones, and each fault that must fail the run
+# whole: no row is a file refused or left to an interpreter (check's and host's programs run whole)
+whole() { ! grep $'\trefused\t\|\tleft\t' "$w/rows.tsv"; }
 judge_test() {
   local c n bad=0 lang=judge roads=own,eval,compiled w=$root/.tmp/core-managed-diff/judge r
   for c in sound one-refused status crash tool-failed not-run cut-short caught-line stray all-refused compiled-ran compiled-none evaluated-none; do
@@ -337,6 +339,8 @@ judge_test() {
       evaluated-none) printf 'main:Main f\nmain:Main g\n' > "$w/entered"; : > "$w/evaluated"; haskell_left eval a "$w/entered" "$w/evaluated" ;;
     esac
     judge "$w/ids" "$w/out/own" > "$w/judge.log"; n=0; audit "$w/seeds" > "$w/audit.log" || n=1
+    # one-refused passes a run over random programs, and check and host (whole) not
+    case $c in sound) whole > /dev/null || n=1 ;; one-refused) ! whole > /dev/null || n=1 ;; esac
     case $c in sound|one-refused|compiled-ran) [ $n = 0 ] ;; *) [ $n = 1 ] ;; esac || { bad=1; echo "   FAIL the judge on $c: $(tr '\n' ' ' < "$w/audit.log")"; }
   done
   [ $bad = 0 ] && echo "   ok   the judge: sound outputs pass, one file refused too; a status, a crash, a tool that failed, a road not run, an output cut short, a caught line, a stray line, a road all refused and a road that ran none of the program's functions fail"
@@ -446,9 +450,10 @@ if [ "$check" = host ]; then
         echo "   FAIL $lang $p: the generator's programs are not the record's (bin/core-kernel managed-diff record $lang, where the pinned hosts are)"; bad=1; continue; fi
       for f in "$w/src/$p"_*."$e"; do i=$(basename "$f" ".$e"); echo "$i"; host_split "$i" "$hostd/$lang.$p.out"; done > "$w/ids"
       cat "$w"/src/*.seeds | tr ' ' '\n' | grep . > "$w/all"
-      "run_$lang" "$w/ids"; judge "$w/ids" "$w/host"; x=$(audit "$w/all") || bad=1; echo "   ${x#core.kernel managed-diff }, $p, held to $(grep " $lang $p " "$hostd/programs.sha256" | cut -d' ' -f4-)"
-      i=$(head -1 "$w/ids"); [ -f "$w/out/own/$i.st" ] || continue; mkdir -p "$w/ctl"; awk '!d && !/ end/ { $0 = $0 "0"; d = 1 } 1' "$w/host/$i.out" > "$w/ctl/$i.out"; echo "$i" > "$w/ctl/ids"; : > "$w/rows.tsv"
-      judge "$w/ctl/ids" "$w/ctl" > /dev/null; [ "$(grep -c $'\tdiffers\t' "$w/rows.tsv")" = 1 ] || { echo "   FAIL $lang $p: the control, a changed line of the record, is not found"; bad=1; }
+      "run_$lang" "$w/ids"; judge "$w/ids" "$w/host"; x=$(audit "$w/all") || bad=1; whole || bad=1; echo "   ${x#core.kernel managed-diff }, $p, held to $(grep " $lang $p " "$hostd/programs.sha256" | cut -d' ' -f4-)"
+      i=$(head -1 "$w/ids"); [ -f "$w/out/own/$i.st" ] || continue
+      n=$(judge <(echo "$i") "$w/host" | grep -c $'\tdiffers\t'); mkdir -p "$w/ctl"; awk '!d && !/ end/ { $0 = $0 "0"; d = 1 } 1' "$w/host/$i.out" > "$w/ctl/$i.out"; echo "$i" > "$w/ctl/ids"; : > "$w/rows.tsv"
+      judge "$w/ctl/ids" "$w/ctl" > /dev/null; [ "$(grep -c $'\tdiffers\t' "$w/rows.tsv")" = $((n + 1)) ] || [ "$n" -gt 0 ] || { echo "   FAIL $lang $p: the control, a changed line of the record, is not found"; bad=1; }
     done
     if [ "$lang" = ocaml ]; then # the literals ocamlc refuses, each refused by the typer with its message; a crash is no refusal
       mkdir -p "$w/ref"
@@ -463,7 +468,7 @@ if [ "$check" = host ]; then
     echo "   $lang: $(($(date +%s) - t0)) s"
   done
   [ $bad = 0 ] || { echo "core.kernel managed-diff host: failed"; exit 1; }
-  echo "core.kernel managed-diff host: passed"; exit
+  echo "core.kernel managed-diff host: passed${MANAGED_DIFF_PARTS:+, $MANAGED_DIFF_PARTS alone}"; exit
 fi
 
 if [ "$check" = judge ]; then judge_test; exit; fi
@@ -488,7 +493,7 @@ if [ -n "$check" ]; then
     done > "$w/ids"
     "run_$lang" "$w/ids"; judge "$w/ids" "$w"
     cat "$w"/src/*.seeds | tr ' ' '\n' | grep . > "$w/all"; audit "$w/all" > "$w/audit" || bad=1; sed 's/^core.kernel managed-diff/  /' "$w/audit"
-    ! grep $'\trefused\t\|\tleft\t' "$w/rows.tsv" || bad=1  # the committed programs run whole on every road
+    whole || bad=1
     echo "   $lang: $(($(date +%s) - t0)) s"; [ -n "$mutants" ] || continue
     echo "$lang" > "$w/ids"  # the first part's programs find them
     for m in $(sed -n "s/^$lang //p" "$d/mutants.txt"); do
