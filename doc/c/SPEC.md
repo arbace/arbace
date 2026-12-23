@@ -2861,7 +2861,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   read. Measured from gcc's source, its run owed: `test/c/run/packed-enum.c`.
 - `#pragma pack(n)`, `__attribute__((packed))`, `aligned(n)`, `alignas` change the layout as gcc does.
   Under `#pragma pack` a bit-field lies from its own first byte, however many units it crosses; a named one aligns the record by its type as far as the pack,
-  `packed` or not; a zero-width one's own `aligned` is not cut to the pack (gcc's update_alignment_for_field; c-silent-2-1223, 150 random records:
+  `packed` or not; a zero-width one's own `aligned` is not cut to the pack (gcc's update_alignment_for_field; c-silent-2-1223, 174 random records:
   test/c/run/layouts-random.c). The state is gcc's (c-pragma.cc; c-silent-3-1223, test/c/run/pack-spellings.c): the one in force at a record's `}` lays it
   out, so a pragma among the members counts and stays after them; `push` alone or with a name keeps the limit, `pop` with a name goes back to its
   push, `pack(0)` is none, and what gcc warns of and ignores (`pack(3)`, `pack(1+2)`, a macro's name) changes nothing (C++'s front reads it by the same function,

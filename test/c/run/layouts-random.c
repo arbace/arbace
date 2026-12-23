@@ -1,10 +1,10 @@
-/* ci-run verdict: exit 0. 150 random records, structures and unions of bit-fields and plain members, some packed or aligned themselves or
+/* ci-run verdict: exit 0. 174 random records, structures and unions of bit-fields and plain members, some packed or aligned themselves or
    member by member, under #pragma pack(1), (2), (4), (8) or none: of each its size and alignment, and every named member's bytes and value
    when stored to, in a record of zeros and in one of ones, hashed; the numbers are gcc 15.2's. Before c-silent-2-1223 ci lost the top bits of
    a bit-field that crosses its unit under #pragma pack (`int a:28; unsigned long f:47` under pack(4) kept 44), did not align a record by its
    packed bit-fields' types under #pragma pack, and cut a zero-width bit-field's own aligned to the pack. Until c-silent-3-1223
    the row stored -1 into zeros alone, and a 64-bit bit-field off its unit's edge cleared its neighbour's bits unseen. Prints the records that differ. The members were
-   drawn by test/c/run/README's rule (seed 1223); GEN's table is remade by printing g. */
+   drawn by test/c/run/README's rule (seed 1223; the last 24's 12233); GEN's table is remade by printing g. */
 #include <stdio.h>
 #include <string.h>
 
@@ -174,6 +174,56 @@ R(146, struct, , _Bool : 1; short f1 : 13; short f2; char f3 : 1 A(4); short f4 
 R(147, union, , short f0; char f1 : 3; char f2 : 1; int f3 : 7; long long f4 : 31; long : 24 A(4) P;, F(0) F(1) F(2) F(3) F(4))
 R(148, union, , int f0 P;, F(0))
 R(149, struct, A(2), unsigned char f0 : 3 A(2);, F(0))
+/* 24 with fields of 57 to 64 bits off their unit's edge (seed 12233) */
+#pragma pack()
+R(150, struct, P, int f0 : 20; unsigned long long f1 : 64; unsigned f2 : 12; long long f3 : 62;, F(0) F(1) F(2) F(3))
+#pragma pack(4)
+R(151, struct, , unsigned char f0 : 7; long f1 : 64; unsigned f2 : 5; long long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(1)
+R(152, struct, , unsigned char f0 : 1; unsigned long long f1 : 64; unsigned f2 : 2; long long f3 : 60;, F(0) F(1) F(2) F(3))
+#pragma pack()
+R(153, struct, P, int f0 : 15; long long f1 : 64; unsigned char f2 : 2; long f3 : 57;, F(0) F(1) F(2) F(3))
+#pragma pack(4)
+R(154, struct, , short f0 : 4; long long f1 : 64; int f2 : 13; long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(1)
+R(155, struct, , _Bool f0 : 1; long f1 : 64; char f2 : 5; unsigned long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack()
+R(156, struct, P, int f0 : 13; long long f1 : 60; unsigned char f2 : 3; unsigned long long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(4)
+R(157, struct, , unsigned char f0 : 6; unsigned long long f1 : 58; char f2 : 6; unsigned long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(1)
+R(158, struct, , char f0 : 4; long f1 : 64; unsigned char f2 : 2; unsigned long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack()
+R(159, struct, P, _Bool f0 : 1; long long f1 : 64; unsigned char f2 : 7; unsigned long long f3 : 62;, F(0) F(1) F(2) F(3))
+#pragma pack(4)
+R(160, struct, , _Bool f0 : 1; long f1 : 64; short f2 : 7; long long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(1)
+R(161, struct, , char f0 : 2; unsigned long long f1 : 62; unsigned char f2 : 5; unsigned long long f3 : 57;, F(0) F(1) F(2) F(3))
+#pragma pack()
+R(162, struct, P, int f0 : 3; unsigned long long f1 : 64; short f2 : 6; long long f3 : 57;, F(0) F(1) F(2) F(3))
+#pragma pack(4)
+R(163, struct, , _Bool f0 : 1; unsigned long f1 : 64; int f2 : 5; long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(1)
+R(164, struct, , char f0 : 4; unsigned long long f1 : 64; _Bool f2 : 1; unsigned long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack()
+R(165, struct, P, int f0 : 2; long f1 : 64; char f2 : 6; unsigned long long f3 : 63;, F(0) F(1) F(2) F(3))
+#pragma pack(4)
+R(166, struct, , short f0 : 5; long f1 : 57; int f2 : 10; long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(1)
+R(167, struct, , unsigned f0 : 14; long f1 : 64; unsigned char f2 : 3; long long f3 : 61;, F(0) F(1) F(2) F(3))
+#pragma pack()
+R(168, struct, P, int f0 : 8; unsigned long f1 : 64; int f2 : 18; unsigned long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(4)
+R(169, struct, , _Bool f0 : 1; long f1 : 64; unsigned char f2 : 5; long long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(1)
+R(170, struct, , char f0 : 8; unsigned long f1 : 64; _Bool f2 : 1; long f3 : 58;, F(0) F(1) F(2) F(3))
+#pragma pack()
+R(171, struct, P, short f0 : 11; long long f1 : 64; short f2 : 9; unsigned long f3 : 64;, F(0) F(1) F(2) F(3))
+#pragma pack(4)
+R(172, struct, , unsigned f0 : 5; long f1 : 64; unsigned f2 : 7; unsigned long f3 : 59;, F(0) F(1) F(2) F(3))
+#pragma pack(1)
+R(173, struct, , short f0 : 9; unsigned long f1 : 64; unsigned char f2 : 8; unsigned long long f3 : 61;, F(0) F(1) F(2) F(3))
+#pragma pack()
 #pragma pack()
 static unsigned (*const all[])(void) = {
 t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17, t18, t19, t20, t21, t22, t23, t24, t25, t26, t27, t28, t29, t30, t31, 
@@ -181,7 +231,7 @@ t32, t33, t34, t35, t36, t37, t38, t39, t40, t41, t42, t43, t44, t45, t46, t47, 
 t62, t63, t64, t65, t66, t67, t68, t69, t70, t71, t72, t73, t74, t75, t76, t77, t78, t79, t80, t81, t82, t83, t84, t85, t86, t87, t88, t89, t90, t91, 
 t92, t93, t94, t95, t96, t97, t98, t99, t100, t101, t102, t103, t104, t105, t106, t107, t108, t109, t110, t111, t112, t113, t114, t115, t116, t117, 
 t118, t119, t120, t121, t122, t123, t124, t125, t126, t127, t128, t129, t130, t131, t132, t133, t134, t135, t136, t137, t138, t139, t140, t141, t142, 
-t143, t144, t145, t146, t147, t148, t149, };
+t143, t144, t145, t146, t147, t148, t149, t150, t151, t152, t153, t154, t155, t156, t157, t158, t159, t160, t161, t162, t163, t164, t165, t166, t167, t168, t169, t170, t171, t172, t173, };
 static const unsigned want[] = {
 0xb3855b41, 0x751c42a9, 0xf556c4af, 0x9695343, 0xdf5d8e6c, 0x9b4ac981, 0x6cb2cd0f, 0xa3da6799, 0xdb51cd69, 0x17bd4963, 0x396f72c8, 0x1ecf010c, 0xd825503d, 0x12bf82ed,
 0x77d7f518, 0xdcb252cf, 0x357e93a5, 0x6298d557, 0xd600cbb, 0x4eb1caf1, 0xfd2a0434, 0x7e5b8d71, 0x45e283ec, 0x48b708ed, 0xcaa64ba1, 0xa4d481f6, 0xbdc3ab95, 0x702232d3,
@@ -193,7 +243,9 @@ static const unsigned want[] = {
 0x8ecb1adc, 0xd57d124f, 0x51c5532b, 0x9707dbbd, 0xe71caf55, 0xea40cf1b, 0x4528b25, 0xa8d57f23, 0xfe41deed, 0xd556afcb, 0x75f5e99c, 0xe0fe94f1, 0xe3644fdb, 0xcb1cbdf6,
 0x37ab111b, 0xbd8cb025, 0xc706f531, 0x9de4e78b, 0xb0c57263, 0x133afc21, 0x1c76c335, 0x1aa1e0f1, 0x7a147bac, 0x54e52347, 0xa9455c04, 0x3e41fdc5, 0x2de91393, 0x6f6f399c,
 0x9630eba6, 0x51407a88, 0xb62d330e, 0xa1c23e8d, 0xb132e7a9, 0xa5609784, 0x12001684, 0x88476ef3, 0x3350ed8d, 0xd98acb3a, 0x22054a84, 0x364fe30a, 0xd1956b2b, 0x573f6f07,
-0xda65bec2, 0x54a38c10, 0x447a4373, 0x83997987, 0xb2f0bf37, 0xdd67b029, 0xf6da8ae4, 0x584319ec, 0x7269f1d0, 0xf5f6a3ad,
+0xda65bec2, 0x54a38c10, 0x447a4373, 0x83997987, 0xb2f0bf37, 0xdd67b029, 0xf6da8ae4, 0x584319ec, 0x7269f1d0, 0xf5f6a3ad, 0xf8a0eeea, 0xb29cbd, 0xdeeaac46, 0xd09cf04b,
+0xc59452f2, 0x62adfb06, 0x349e1384, 0x82046325, 0x5ff473f4, 0x4cf2c828, 0x795713b2, 0xbb057282, 0x91ddd24c, 0xa057a74, 0x5de4230c, 0xa0cca2b1, 0xcad4979e, 0x9b96796f,
+0xd5bf6784, 0x2f17054, 0x48e39bc7, 0xb0230bf1, 0xfe843088, 0x86820bc5,
 };
 
 int main(void) {
