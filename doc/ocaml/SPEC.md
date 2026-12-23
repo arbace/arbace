@@ -1565,8 +1565,8 @@ a compiler error on a file `ocamlc` compiled is a failure unless classed in `tes
 **Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the
 review's addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must
 match (F4, item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself,
-the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read
-does not, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
+the sides of one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java since
+item 324, doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and
 Python's class -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's
 reader, a reap self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment":
 `test/judges/ocaml.bash` runs as the gate step `ocaml-rt-judges` (test/gate/crops/ocaml.edn and test/gate/steps.edn), when the

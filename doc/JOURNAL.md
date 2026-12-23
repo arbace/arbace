@@ -1554,3 +1554,51 @@ crt (go/arbace/crt, doc/c/SPEC.md §12.1) is the system under every C program we
 - Named, not cured: a handler for another thread's signal runs on the sender's thread, sigsuspend and its kind answer ENOSYS, a signal does not end another thread's wait.
 
 Three non-author rounds; 14 mutants, each failing a row but one that no program through musl can show (named in the text). At the merge on amd64 its 18 rows pass on the evaluator and compiled. Owed: the Rust test segfault-no-out-of-stack, which needs the lowered std made at this head, and C's corpora whole.
+
+## 2026-12-23 05:04 UTC: how idiomatic the printed Rust is, counted and held (k2-idiom-1222)
+
+K2-Q10's part at check time (doc/core/SPEC.md §15.6): every Rust program c2r prints for the sample is read back and counted: functions by rung (safe, few unsafe operations, a transliteration), unsafe operations and blocks, raw pointers among parameters and locals, casts, labels, states of a dispatch, and six lints for shapes c2r must not print. The gate's step core-kernel-c2r-idiom (269 s, no host toolchain) holds each program's counts to a record: a rise of a ruled count fails by name, any other change asks for a new record.
+
+- **Today's numbers,** 183 programs, 1,422 functions of which 712 are helpers c2r adds: 5,141 of the 37,099 operations need unsafe; 84 blocks are unused `unsafe` by the lint; 286 of 2,006 parameters are raw pointers. They are the baseline the reference rungs are to move.
+- Unsafe operations are counted by rustc's own rule: where the two differed (a raw pointer's place as an operand), rustc 1.99.1's answer is the fixture.
+- Four non-author reads. What they found were ways for the check to pass without judging: a list of ruled keys nothing pinned, a program recorded as an error that could then fail otherwise unseen, options that took each other's values. All are controls now, 50 mutants.
+- At the merge the record was made again, since c2r-left-1222 changed the printed text: five programs count less, eleven are new, and two count more because their fixtures have one more function each.
+
+The next landings on c2r (the references, the tools' findings) each bring their own new record.
+
+## 2026-12-23 05:11 UTC: RISC-V's accrued float exceptions and rounding modes; a program's own mprotect (crs23-a5c-1223)
+
+What CRS23's step A5 had left refused is lowered (doc/core/SPEC.md §44.9).
+
+- **Exceptions and modes:** a program that anywhere reads the accrued exceptions keeps them, and its float operations are then exact ones in whole numbers of 128 bits; every rounding mode is a word of the meaning, `(round MODE E)`. A program that reads none pays nothing. Judged by the rv64 evaluator's records, 82 rows of the flat sample.
+- **mprotect:** what a program takes away of writing on its own pages is kept, in a table asked at each store of a program that may call it; the store traps as Linux's does, also when it only begins below the range.
+- **Not kept, by name in the SPEC:** a page without permission to read is read; `mprotect` of unmapped memory succeeds.
+- **The review** (non-author, no high finding) gave six small faults, all cured with a control each.
+- **Checks at the tip:** asm-fp-sample 49, asm-flat-sample 82, asm-flat-amd64 12, none failed; the templates' meaning on both machines, 0 wrong. asm-flat-arm64 and asm-arm64-meaning run once on the arm64 host at this head.
+
+Decisions CRS23-A5-B18 to B21 are built as recommended, not ruled.
+
+## 2026-12-23 05:17 UTC: Java's order of evaluation in the Go that j2g writes (j2g-order-1222, java-for-finally-2-1222, java-left-1222)
+
+Go leaves open what Java fixes: when an operand is read against a call beside it, when a class is initialized, when a null receiver is found. j2g now writes Java's order (JLS 15.7) into temporaries wherever a program could tell the difference (doc/go/J2G-SPEC.md §7.2), and the same rows hold the interpreter and the core's evaluator.
+
+- **What was wrong,** found by fixtures whose answers are Java 26's: an operand read after a later call had changed it; `new` initializing its class after its arguments; a null receiver found before the arguments ran; a loop's next value assigned before a `finally`; a `for`'s update run inside the `try` that a `continue` leaves (the converter's own fault, in forms too); a compound store reading its array after the index; a class's simple name cut at a dollar sign of its own.
+- **The order fixtures: 323 steps.** The interpreter, the core's evaluator and its units' plain route give Java's answer in all 323; j2g's Go in all but 4 that are recorded as known. 14 controls, each an old rule planted back, each fail exactly the steps written for them. They run in the essential step j2g-edge.
+- **The cost,** counted when the rule was first built: 2,526 of 162,691 functions of the world change, 0.18% more text.
+- **A whole build with it passed** (4,231 s, largest process 28.7 GiB) at fceb8ae56, on a base some hours older than this head. An earlier build of the branch failed for its stack: CodeNodes.compile's frame had grown from 2,056 to 7,360 bytes, since the new temporaries stood side by side in one function; they are scoped now and the frame is 2,040. The reader's and printer's nested smoke pass.
+- **The four writers** were run again with the converter's new text (jrt-convert, javac-vendor convert, java-check --forms, clojure-tests --java-fixtures). javac's forms on main were stale before this: `-s`, `-h` and `-Xstdout` had been added to its wrapper's source and not converted.
+- **Owed at the final head:** the fixpoint; java-check and its judges, suite-aot-essential; javac's own tool (44 GiB) with test/repr/java/javac-operands.bash; gate-tests; the core's Go twin (corejrt-build passed 16 GiB of memory and is being measured); and one `bin/j2g-edge update`: since 75e0bbeaf0 arbace/build/running.ae names two JDK classes, LinkOption and FileTime, that jdk/edge.edn has no answer for, and other branches of tonight name more.
+
+Decisions J2G-O1 to O5 and java-left's are built as recommended, not ruled.
+
+## 2026-12-23 05:19 UTC: C's pointers printed as Rust references, behind a switch (refs-rust-1222, K2-Q8)
+
+The first reference rungs of c2r (doc/core/SPEC.md §15.7.2). The analysis cfacts, shared with cgo, says of a pointer parameter what every caller passes: one live object, an array of a known length, null or not, read or written, kept or not. Where all of it is proved, c2r prints `&T`, `&mut T`, a slice or an `Option` in place of `*mut T`, and the function's `unsafe` goes where nothing else needs it. C2R_REFS=1 turns it on; it is off by default until its own measured run (the user, 2026-12-22 21:28 UTC).
+
+- **Judged by rustc 1.99.1, debug and -O, against gcc and ci:** 22 programs with the switch on, every output and status equal, among them four that must panic because C gives their access no meaning. 13 mutants of the rules, each refused for the reason written down (E0499, E0503, E0594, E0308, or a differing output).
+- **How many it reaches today:** few of a corpus program's pointers. The causes that decline are counted in the SPEC; the largest is a pointer read from memory (32), which is the next stage by number.
+- **Off means off:** at the merge the idiom's record was made again; none of the 183 programs recorded before moved, and the 18 new fixtures were added.
+- **Found by its review and cured:** a two-step chain `p->a->b`. The Rust side printed every step already; the same shape in cgo's rung prints wrongly and is cured on refs-go-1222.
+- **Owed at the final head:** the whole c2r-sample with the switch off and on, c2r-controls, the idiom's record with it on, and rust-front's judge after the pack's new functions (rust-tools-1222).
+
+Decisions RR1 to RR7 are built as recommended, not ruled: the length parameter stays; no reference in a program that starts threads; a member written through a Cell keeps its raw pointer.

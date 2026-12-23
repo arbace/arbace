@@ -1,0 +1,729 @@
+(ns arbace.kernel.c2r.refs
+  "c2r's reference rungs (K2-Q8 (a); doc/core/SPEC.md §15.7.2): a pointer parameter printed `&T`, `&mut T`, `&[T]` or `&mut [T]`
+  (`&Cell<T>`, `&[Cell<T>]` where two may name one object) where arbace.kernel.cfacts/pointer-params gives it a shape and no cause against Rust's borrow, every call of the unit rewritten
+  with it. Off unless C2R_REFS=1 (c2r/*refs*).
+
+  How it stands beside the printer: c2r asks here at few named places (value: an operation over a reference; call: a call's
+  arguments; param: a parameter's declaration; truth: a condition; bind-place: a place evaluated once; check: a function's text once
+  printed) and passes the functions of its own that this namespace needs in an environment map (c2r/refs-env), so nothing here
+  requires c2r. A pointer that is a reference, or that a call takes as one, is a value of its own kind while the function is
+  translated, never a raw pointer cast back: {:rv KIND ..}, KIND one of
+    :param  a parameter with a shape, whole (:info its fn-state entry)
+    :one    the address of the place :form
+    :elems  the address of element :ix of the array place or slice :form (:reft: :form is itself a reference to a slice)
+    :str    element :ix of a string literal's static :form
+    :bad    an address no reference can be made of, with :why
+  Its :e is the mark c2r$ref, which stands in no printed text: check refuses a function holding one, and a refusal declines the
+  parameters concerned (plan's :failed) and prints the program again without them (c2r/translate-program), so what this
+  namespace cannot print stays on today's rung with its cause."
+  (:require [arbace.c.build :as build]
+            [arbace.kernel :as k]
+            [arbace.kernel.cfacts :as facts]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private attrs facts/attrs)
+(def ^:private operands facts/operands)
+(def ^:private results facts/results)
+(def ^:private oname facts/oname)
+(def ^:private un facts/un)
+(defn- op-id [op] (:id (k/op-opts op)))
+
+(def ^:private slice-shape? #{:slice :slice-mut})
+(def ^:private mut-shape? #{:ref-mut :out :slice-mut})
+
+;; C2R_FAULT's faults of this namespace (the controls, test/core/kernel/c2r-refs.c): ref-shared a written parameter printed `&`,
+;; ref-cell a parameter two names meet in printed `&mut` as any other, ref-offset a slice's offset dropped at its call, ref-cell a parameter in which two names meet printed `&mut` as any other, ref-facts the facts' analysis failing, ref-row an array decayed out of a matrix or an array of them taken for the first one, ref-null a null-able parameter printed as one that is not, ref-order an argument
+;; that names a borrowed object left in its place, ref-union a static union's member lent, ref-long a slice of one element more than its object has
+(def ^:private fault (System/getenv "C2R_FAULT"))
+(defn- fault? [nm] (= fault nm))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the plan: the facts, as the printer reads them
+
+(defn- va-list-target? [recs t]
+  (let [to (un (:to (un t))) e (if (= :array (:k to)) (un (:of to)) to)]
+    (or (= :va-list (:k e)) (= "__va_list_tag" (str (:tag (facts/rec-of recs e)))))))
+
+(defn- holds-volatile?
+  "Whether an object of type t is or holds (an element, a member, not a pointer's target) a volatile or _Atomic one: a reference to it
+  lets the compiler read it whole at any time, and a Cell's get does, an access C does not make."
+  ([recs t] (holds-volatile? recs t #{}))
+  ([recs t seen]
+   (let [u (un t) rec (facts/rec-of recs u)]
+     (boolean (or (some #{:volatile :atomic} (:q t)) (some #{:volatile :atomic} (:q u))
+                  (and (= :array (:k u)) (holds-volatile? recs (:of u) seen))
+                  (and rec (not (contains? seen (:rec u)))
+                       (some #(holds-volatile? recs (:t %) (conj seen (:rec u))) (:members rec))))))))
+
+(defn- address-op
+  "The flat.addr or flat.decay from which argument value v is made, through conversions and offsets; nil for another source."
+  [prod v]
+  (loop [v v]
+    (when-let [o (get prod v)]
+      (case (oname o)
+        "num.conv" (recur (first (operands o)))
+        "flat.offset" (let [[x y] (operands o) px (get prod x)] (recur (if (and px (= :ptr (:k (un (:c.type (attrs px)))))) x y)))
+        ("flat.addr" "flat.decay") o
+        nil))))
+
+(defn- function-ops [unit] (for [t (:forms unit) :when (and (k/op? t) (= "unit.tu" (oname t))) [o ps] (facts/walk t)
+                                 :when (and (= "unit.defn" (oname o)) (not-any? #(= "unit.defn" (oname %)) ps))]
+                             o))
+
+(def ^:private thread-starters "The functions that run another beside their caller, in a thread of its own: musl's timers, queues and aio start one too
+  (SIGEV_THREAD), and syscall may (clone)."
+  #{"pthread_create" "thrd_create" "clone" "__clone" "syscall" "timer_create" "mq_notify" "aio_read" "aio_write" "aio_fsync" "lio_listio"})
+
+(defn- starts-threads? "Whether the unit names a function that starts a thread: two threads may hold a reference to one object each." [unit]
+  (boolean (some #(or (thread-starters (facts/callee %)) (thread-starters (get-in (attrs %) [:c.res :entry :name]))) (facts/ops-of (:forms unit)))))
+
+(defn plan
+  "What the printer does with each pointer parameter of the unit: {:params {[FN I] P}, :args {CALL-ID {I P}}, :shared #{ID} the
+  address operations whose object is only lent `&` (no write of a static), :rows [[FN NAME WORD]] in the text's order, :failed an
+  atom of the [FN I] a printing refused}. P the facts' map with :id [FN I]. opts: :whole? the unit is the whole program; :libc the names its libc defines, a set, asked for then;
+  :declined a map [FN I] -> why, the refusals so far; :skip a function of a function's name: why none of its parameters may be a
+  reference, or nil."
+  [unit {:keys [whole? libc declined skip]}]
+  (when (fault? "ref-facts") (throw (ex-info "C2R_FAULT ref-facts" {})))
+  (when (and whole? (empty? libc)) (throw (ex-info "the names of the program's libc were not given" {})))
+  (let [recs (facts/recs-of unit) threads (and (not (fault? "ref-threads")) (starts-threads? unit))
+        ps (facts/pointer-params unit {:whole? whole?
+                                       :reserved? (fn [nm] (boolean (or (contains? libc nm) (build/builtin-aliases nm))))
+                                       :decline (fn [{:keys [fn i t]}]
+                                                  (or (get declined [fn i]) (skip fn) (when threads "a program that starts threads")
+                                                      (when (va-list-target? recs t) "a va_list")
+                                                      (when (holds-volatile? recs (:to (un t))) "an object holding a volatile one")))})
+        ;; two names of one object and no other obstacle to a borrow, at any call or through a pass: a `&Cell<T>`
+        ps (mapv (fn [p] (let [to (un (:to (un (:t p))))]
+                           (cond (not= #{:two-names} (:obstacles p)) p
+                                 (:null p) (assoc p :no-cell "no Cell: null-able")
+                                 (= :array (:k to)) (assoc p :no-cell "no Cell: an array")
+                                 (fault? "ref-cell") (dissoc p :borrow)
+                                 :else (assoc (dissoc p :borrow) :cell true))))
+                 ps)
+        ;; c2r names a function by its C name alone: one of two units' statics of a name has no place here
+        twice (set (for [[n ks] (group-by :fn ps) :when (next (distinct (map :key ks)))] n))
+        ps (mapv #(assoc % :id [(:fn %) (:i %)]) ps)
+        ok (filterv #(and (:shape %) (not (:borrow %)) (not (twice (:fn %)))) ps)
+        args (reduce (fn [m [id i p]] (assoc-in m [id i] p)) {} (for [p ok c (:calls p)] [(:op c) (:i p) p]))]
+    {:params (into {} (for [p ok] [(:id p) p])) :args args :failed (atom {})
+     :shared (if (empty? args) #{}
+               (set (for [f (function-ops unit)
+                          :let [ops (facts/ops-of [f]) prod (into {} (for [o ops r (results o)] [r o]))]
+                          o ops :let [as (get args (op-id o))] :when as
+                          [i p] as :when (not (or (:cell p) (mut-shape? (:shape p))))
+                          :let [a (address-op prod (nth (operands o) i nil))] :when a]
+                      (op-id a))))
+     :rows (vec (for [p ps]
+                  [(:fn p) (:name p)
+                   (cond (twice (:fn p)) "- defined-twice"
+                         (:cause p) (str "- " (str/join " " (map #(if (keyword? %) (name %) (str %)) (:cause p))))
+                         (:borrow p) (str "- borrow " (str/join " " (map #(if (keyword? %) (name %) (str %)) (:borrow p)))
+                                          (let [more (disj (:obstacles p) (first (:borrow p)))]
+                                            (when (and (seq more) (not (#{:from-parameter :passed-to} (first (:borrow p)))))
+                                              (str " also " (str/join " " (sort (map name more))))))
+                                          (when (:no-cell p) (str " " (:no-cell p))))
+                         (and (:cell p) (not= :unused (:shape p))) (if (slice-shape? (:shape p)) "slice-cell" "cell")
+                         :else (str (name (:shape p)) (when (:null p) " null")))]))}))
+
+(defn fn-state
+  "Function nm's entries of the printer's function state: :refs {PLACE-VALUE INFO} its parameters printed as references (or dropped,
+  :unused), INFO {:p P :pv V :sym S :slice :mut :nul :cell}; :refvals the addresses its calls take as references; :reflits the compound
+  literals among them, a temporary each; :lends the ids of the parameters its calls lend to; :refused whether an argument was refused
+  in passing. names: the function's {PLACE-VALUE SYM}; params its place.param operations; prod its
+  {VALUE OP}; ops its operations."
+  [plan nm names params prod ops]
+  (when plan
+    (let [;; by name, as the facts find a parameter's place: one without a name has no operation here, and shifts the rest
+          of-name (into {} (for [[[f _] p] (:params plan) :when (= f nm)] [(str (:name p)) p]))
+          refs (into {} (for [[i o] (map-indexed vector params)
+                              :let [p (if (fault? "ref-place") (get (:params plan) [nm i]) (get of-name (str (:c.name (attrs o)))))] :when p
+                              :let [pv (first (results o)) s (:shape p)]]
+                          [pv {:p p :pv pv :sym (get names pv) :cell (boolean (:cell p)) :slice (boolean (slice-shape? s))
+                               :mut (boolean (and (mut-shape? s) (not (fault? "ref-shared")))) :nul (boolean (and (:null p) (not (fault? "ref-null"))))}]))
+          as (for [o ops [i p] (get (:args plan) (op-id o)) :let [a (address-op prod (nth (operands o) i nil))] :when a] a)]
+      {:refs refs :lends (distinct (for [o ops [_ p] (get (:args plan) (op-id o))] (:id p))) :refused false :refvals (set (map (comp first results) as))
+       :reflits (set (for [a as :let [v (first (operands a)) o (get prod v)] :when (and o (= "place.compound-lit" (oname o)))] v))})))
+
+(defn- refuse
+  "What has no form as a reference: the parameters ids declined with their why, and the function's printing left. No ids: nothing
+  left to decline, :stuck, and the program is printed without references (c2r/translate-program)."
+  [plan ids why]
+  (swap! (:failed plan) into (or (seq (for [id ids] [id why])) [[:stuck why]]))
+  (throw (ex-info (str "a reference: " why) {:c2r/machine :refs})))
+
+(defn- own-ids "The parameters of the function being printed that are references; it has none: those its calls lend to." [env]
+  (or (seq (map (comp :id :p) (vals (:refs @(:f env))))) (:lends @(:f env))))
+
+;; Option and its variants by their paths: a C program may name its own Option, Some or None
+(def ^:private option 'core.option/Option)
+(def ^:private some-of 'core.option.Option/Some)
+(def ^:private none 'core.option.Option/None)
+
+(defn param
+  "Declaration d of parameter place value (:pv d) as a reference: [] when it is dropped, [SYM TYPE]; nil for another parameter.
+  mut? whether the function assigns the name (a null-able &mut's as_deref_mut)."
+  [refs d ty-form mut?]
+  (when-let [{:keys [p sym slice mut nul cell]} (get refs (:pv d))]
+    (if (= :unused (:shape p))
+      []
+      (let [t (cond->> (ty-form (:ptr (:type d))) cell (list 'core.cell/Cell))
+            r (list (if (and mut (not cell)) '&mut '&) (if slice [t] t))]
+        [(if mut? (list 'mut sym) sym) (if nul (list option r) r)]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; forms
+
+(defn- root
+  "The name a place's form starts from: through members, elements, dereferences and a null-able reference's unwrap; a static's
+  `*&raw mut S` its S. nil when a raw pointer's value lies on the way."
+  [x]
+  (cond (symbol? x) x
+        (seq? x) (case (first x)
+                   (. :index & &mut :paren .unwrap .as_deref_mut .as_deref) (recur (second x))
+                   ;; a dereference of a name, a reference's or a static's own address: not of a pointer read on the way
+                   * (let [y (second x)] (when (or (symbol? y) (and (seq? y) ('#{&raw & &mut .unwrap :paren} (first y)))) (recur y)))
+                   &raw (recur (nth x 2))
+                   nil)))
+
+(defn- static-form? "Whether a place stands in a static, `(*(&raw mut S)).f`." [x]
+  (boolean (some #(and (seq? %) (= '&raw (first %)) (symbol? (nth % 2 nil)))
+                 (take-while some? (iterate #(when (seq? %) (when ('#{. :index * :paren} (first %)) (second %))) x)))))
+
+(defn- lent-static
+  "A static's array place x with the reference to it written out, `(&mut (*&raw mut S).a)[1..]`: a slice of a raw pointer's place
+  would borrow it without saying so (rustc's dangerous_implicit_autorefs). Of the array alone: a reference to the whole static would
+  stand beside one to another of its members."
+  [x mut?]
+  (if (loop [y x] (cond (not (seq? y)) false
+                        ('#{. :index} (first y)) (recur (second y))
+                        :else (and (= '* (first y)) (seq? (second y)) (= '&raw (first (second y))))))
+    (list (if mut? '&mut '&) x)
+    x))
+
+(defn- syms "The names a form uses, a member's aside." [x]
+  (set (filter symbol? (tree-seq coll? #(if (and (seq? %) (= '. (first %))) [(second %)] (seq %)) x))))
+
+(defn- raw-refs "The raw addresses a text takes, `&raw mut PLACE`: their PLACEs." [x]
+  (keep #(when (and (seq? %) (= '&raw (first %))) (nth % 2)) (tree-seq coll? seq x)))
+
+;; an element's index: {:c N}, or {:f FORM}, a usize
+
+(defn- ix-of [{:keys [to-int]} i]
+  (if (integer? (:c i)) {:c (long (:c i))} {:f (list 'as (:e (to-int i 'i64)) 'usize)}))
+
+(defn- ix+ [a b minus?]
+  (cond (and (:c a) (:c b)) {:c (if minus? (- (long (:c a)) (long (:c b))) (+ (long (:c a)) (long (:c b))))}
+        (= {:c 0} b) a
+        (and (= {:c 0} a) (not minus?)) b
+        :else (let [u (fn [x] (or (:f x) (list :lit (Math/abs (long (:c x))) 'usize)))
+                    neg (not= (boolean minus?) (boolean (and (:c b) (neg? (long (:c b))))))]
+                (if (and (:c a) (neg? (long (:c a))))
+                  {:f (list '.wrapping_sub (u b) (u a))}
+                  {:f (list (if neg '.wrapping_sub '.wrapping_add) (if (:f a) (:f a) (u a)) (u b))}))))
+
+(defn- ix-form [ix] (or (:f ix) (:c ix)))
+(defn- from-form "The range from ix on." [ix] (list '.. (ix-form ix) :_))
+
+(defn- map-indexes
+  "Form x with f applied to each index in it that is computed, outermost first, left to right (an index within one goes with it)."
+  [f x]
+  (cond (and (seq? x) (= :index (first x)))
+        (let [b (map-indexes f (second x)) i (nth x 2)]
+          (list :index b (cond (or (number? i) (= '.. i) (and (seq? i) (= :lit (first i)))) i
+                               (and (seq? i) (= '.. (first i))) (if (number? (second i)) i (list '.. (f (second i)) :_))
+                               :else (f i))))
+        (seq? x) (apply list (map #(map-indexes f %) x))
+        :else x))
+
+;; Whether evaluating a place or a value does something: its :fx says so, and so does its text, for a place may come without its :fx
+;; (c2r's flat.decay lost it, the review of 2026-12-22). A head not known here has an effect.
+
+(def ^:private plain-heads
+  '#{. :index * & &mut &raw :paren :lit :turbofish .. as + - / % << >> | ^ ! && || == != < > <= >= if else do let mut unsafe})
+(def ^:private plain-methods
+  '#{.get .unwrap .as_deref .as_deref_mut .as_slice_of_cells .is_some .is_none .len .read .cast .clone .to_bits .as_ptr .wrapping_add
+     .wrapping_sub .wrapping_mul .wrapping_neg .wrapping_shl .wrapping_shr .wrapping_offset})
+
+(defn- effects? "Whether form x may do more than give a value." [x]
+  (cond (fault? "ref-effect") false
+        (vector? x) (boolean (some effects? x))
+        (seq? x) (or (not (or (plain-heads (first x)) (plain-methods (first x)))) (boolean (some effects? (rest x))))
+        :else false))
+
+(defn- fx?
+  "Whether what a call's part or a place evaluates has an effect: :fx, or the text of the value, of its place or of its index."
+  [v & forms]
+  (and (not (fault? "ref-effect"))
+       (boolean (or (:fx v) (some effects? (concat forms [(:form v) (:f (:ix v)) (when (coll? (:p v)) (:p v))]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values
+
+(defn- rv [t m] (merge {:t t :e 'c2r$ref} m))
+
+(defn- base
+  "A reference parameter as the reference itself: its name, or what a null-able one holds (C's null read is undefined; Rust stops
+  there)."
+  [env {:keys [sym nul mut pv]}]
+  (cond (not nul) sym
+        mut (do (swap! (:f env) update :mut conj pv) (list '.unwrap (list '.as_deref_mut sym)))
+        :else (list '.unwrap sym)))
+
+(defn- reference-form? "Whether form x is a slice parameter itself, a reference and no place." [env x]
+  (boolean (or (and (seq? x) (= '.unwrap (first x)))
+               (and (symbol? x) (some #(and (:slice %) (= x (:sym %))) (vals (:refs @(:f env))))))))
+
+(defn- elems
+  "Reference value v as an element of an array or a slice, {:form :ix :reft}, or nil."
+  [env v]
+  (case (:rv v)
+    :param (when (:slice (:info v)) {:form (base env (:info v)) :ix {:c 0} :reft true :cell (:cell (:info v))})
+    (:elems :str) v
+    :one (let [f (:form v)] (when (and (seq? f) (= :index (first f))) {:form (second f) :ix (let [i (nth f 2)] (if (integer? i) {:c (long i)} {:f i})) :cell (:cell v)
+                                                                    ;; an element of a slice parameter: what it is an element of is a reference already
+                                                                    :reft (reference-form? env (second f))}))
+    nil))
+
+(defn- target
+  "The place reference value v points at, its form without the dereference where a member follows (sel?: `p.x`, not `(*p).x`)."
+  [env v sel?]
+  (case (:rv v)
+    :param (let [b (base env (:info v))] (cond (:slice (:info v)) (list :index b 0) (or sel? (:cell (:info v))) b :else (list '* b)))
+    :one (:form v)
+    (:elems :str) (if (neg? (long (:c (:ix v) 0)))
+                    (refuse (:plan env) (own-ids env) "an element before the first")
+                    (list :index (:form v) (ix-form (:ix v))))
+    (refuse (:plan env) (own-ids env) (str (:why v)))))
+
+(defn- place [env op v sel?]
+  (cond-> {:p (target env v sel?) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v)}
+    (or (:cell v) (:cell (:info v))) (assoc :cell true)
+    (:local v) (assoc :local (:local v))))
+
+(defn- cell-ids [env] (for [i (vals (:refs @(:f env))) :when (:cell i)] (:id (:p i))))
+
+(defn- unwrapped
+  "Place s behind a Cell as the value it holds, for a member read out of it: `c.get().x`, the whole structure copied."
+  [s]
+  (if (:cell s) {:e (list '.get (:p s)) :t (:r s) :fx (:fx s)} s))
+
+(defn- member "A member's place, place-of's; :cellm when it was read out of a Cell: neither its store nor its address is the object's." [env op s]
+  (let [c (or (:cell s) (:cellm s)) p ((:place-of env) op [(unwrapped s)])]
+    (when (and c (or (:vol p) (:atomic p))) (refuse (:plan env) (cell-ids env) "a volatile member read out of a Cell"))
+    (cond-> p c (assoc :cellm true))))
+
+(defn- whole
+  "Place p, the first or only thing reference v points at, with v beside it: C's `&*q` and `&q[0]` are q, null or not (address-of)."
+  [p v]
+  (assoc p :self [(:p p) v]))
+
+(defn- c-target "The C type operation op's first operand points at." [env op]
+  (:to (un (:c.type (attrs (get (:prod env) (first (operands op))))))))
+
+(defn- renamed [op nm attrs']
+  (let [o (vec op) i (.indexOf ^java.util.List o :attrs)] (apply list (assoc o 2 nm (inc i) attrs'))))
+
+(defn- arrow
+  "`p->a->b` of reference value v: the first member through the reference, the others through the pointers read, as c2r prints them."
+  [{:keys [place-of read-place] :as env} op v]
+  (let [d (:c.data (attrs op))
+        ks (sort (filter #(>= (long %) 2) (keys d)))
+        s (assoc (place env op v true) :t (c-target env op))]
+    (if (next ks)
+      (let [k0 (first ks)
+            m (member env (renamed op 'place.member {:c.res {:name (str (un (get d k0)))}}) s)]
+        (place-of (renamed op 'place.arrow (update (attrs op) :c.data dissoc k0)) [(read-place m)]))
+      (member env (renamed op 'place.member (attrs op)) s))))
+
+(defn- ref-rooted?
+  "Whether place p stands in what a reference parameter points at (no object of the function's, no static)."
+  [env p]
+  (let [r (when (and (:p p) (not (:local p)) (not (:static p)) (not (:sstatic p)) (not (:sbase p))) (root (:p p)))]
+    (boolean (and r (some #(= r (:sym %)) (vals (:refs @(:f env))))))))
+
+(defn stored
+  "Place p as a store writes it: a union's member under a reference is written without unsafe (Rust asks it of a read alone). A
+  member of a structure behind a Cell is refused: Cell's projection to a field is not in Rust's stable library."
+  [env p]
+  (when (:cellm p) (refuse (:plan env) (cell-ids env) "a member written through a Cell"))
+  (if (and (:unsafe p) (not (:bit p)) (ref-rooted? env p)) (dissoc p :unsafe) p))
+
+(defn- address
+  "The address of place p as a reference value: kind :one, or :elems of an array's first element."
+  [env kind op p]
+  (let [t ((:rtype env) (:c.type (attrs op)))
+        st (static-form? (:p p))]
+    (rv t (merge {:fx (:fx p)}
+                 (if (or (nil? (:p p)) (:bit p) (:cellm p) (:vol p) (:atomic p) (and (:union p) (not (fault? "ref-union"))) (and (:unsafe p) (not (and st (:smut p)))) (nil? (or (:rvalue p) (root (:p p)))))
+                   {:rv :bad :why "an object reached by no name of its own"}
+                   (cond-> {:rv kind :form (if (and (fault? "ref-row") (= kind :elems) (seq? (:p p)) (= :index (first (:p p)))) (list :index (second (:p p)) 0) (:p p))
+                            :cell (:cell p) :static st :smut (:smut p) :local (:local p) :unsafe (boolean (:unsafe p)) :temp (boolean (:rvalue p))}
+                     (= kind :elems) (assoc :ix {:c 0})))))))
+
+(defn truth "A reference value as a condition: whether a null-able one holds a reference; any other is not null." [v]
+  (if (and (= :param (:rv v)) (:nul (:info v))) (list '.is_some (:sym (:info v))) true))
+
+(defn- truth-value [v not?]
+  (let [t (truth v)]
+    (if (true? t) (let [n (if not? 0 1)] {:e n :c n :t 'i32}) {:e (if not? (list '.is_none (second t)) t) :t 'bool})))
+
+(defn value
+  "Operation op's value when it reads, moves or makes a reference; nil: the printer's own way."
+  [env op args]
+  (let [{:keys [refs refvals reflits]} @(:f env) r (first (results op)) a (attrs op) [x y] args]
+    (when (or (seq refs) (seq refvals))
+      (case (oname op)
+        "flat.load" (when-let [i (and (:local x) (get refs (:local x)))]
+                      (rv ((:rtype env) (:t (:p i))) {:rv :param :info i}))
+        "flat.deref" (when (:rv x) (whole (place env op x false) x))
+        "place.arrow" (when (:rv x) (arrow env op x))
+        "place.member" (let [f (:p x)]
+                         (if (or (:cell x) (:cellm x)) (member env op x) (when (and (seq? f) (= '* (first f)) (ref-rooted? env x) (not (:unsafe x)) (= (second f) (root (second f))))
+                           ((:place-of env) op [(assoc x :p (second f))]))))
+        "place.index" (when-let [[v i] (cond (:rv x) [x y] (:rv y) [y x])]
+                        (let [i (ix-of env i) e (elems env v)
+                              fx (boolean (or (:fx v) (:fx (if (:rv x) y x))))]
+                          (assoc (cond (= {:c 0} i) (whole (place env op v false) v)
+                                       e (place env op (assoc e :rv :elems :t (:t v) :ix (ix+ (:ix e) i false)) false)
+                                       :else (refuse (:plan env) (own-ids env) "an index of a reference to one object"))
+                                 :fx fx)))
+        "flat.addr" (let [[f v] (:self x)]
+                      ;; (the place unchanged since: a member of it has another form)
+                      (cond (and v (identical? f (:p x))) v
+                            (:cellm x) (refuse (:plan env) (cell-ids env) "the address of a member behind a Cell")
+                            (or (refvals r) (ref-rooted? env x)) (address env :one op x)))
+        "flat.decay" (cond
+                       (:cellm x) (refuse (:plan env) (cell-ids env) "an array in a structure behind a Cell")
+                       (and (:str x) (refvals r)) (rv ((:rtype env) (:c.type a)) {:rv :str :form ((:chars env) x) :ix {:c 0}})
+                       ;; `*a` of a local array: its first element, by name
+                       (and (:p x) (:local x) (not (:unsafe x)) (not (:rvalue x)) (seq (get (:cons env) r)) (every? #(= ["flat.deref" 0] %) (get (:cons env) r)))
+                       (address env :elems op x)
+                       (and (:p x) (or (refvals r) (and (ref-rooted? env x) (not-every? #(= ["place.index" 0] %) (get (:cons env) r)))))
+                       (address env :elems op x))
+        "flat.offset" (when-let [[v i] (cond (:rv x) [x y] (:rv y) [y x])]
+                        (if (or (= :bad (:rv v)) (= 0 (:c i))) v
+                          (let [i (ix-of env i) e (elems env v)]
+                            (cond e (merge (select-keys v [:static :smut :local :unsafe :temp]) e
+                                           {:rv (if (= :str (:rv v)) :str :elems) :t (:t v) :e 'c2r$ref :ix (ix+ (:ix e) i (= '- (un (:c.head a))))
+                                            :fx (boolean (or (:fx v) (:fx (if (:rv x) y x))))})
+                                  :else (rv (:t v) {:rv :bad :why "a reference to one object moved"})))))
+        "num.conv" (when (:rv x)
+                     (case (:k (un (:c.type a)))
+                       :ptr x
+                       :bool (let [t (truth-value x false)] (if (= 'bool (:t t)) {:e (list 'as (:e t) 'u8) :t 'u8} (assoc t :t 'u8)))
+                       (refuse (:plan env) (own-ids env) "a conversion")))
+        "num.not" (when (:rv x) (truth-value x true))
+        "num.cmp" (when-let [v (cond (:rv x) x (:rv y) y)]
+                    (when (and (:rv x) (:rv y)) (refuse (:plan env) (own-ids env) "two references compared"))
+                    (case (un (:c.head a)) == (truth-value v true) != (truth-value v false)
+                          (refuse (:plan env) (own-ids env) "a reference compared")))
+        ;; a literal lent for the call alone: Rust's temporary, `&[1, 2, 3]`
+        "place.compound-lit" (when (reflits r) (dissoc ((:literal env) op args) :cconst))
+        nil))))
+
+(defn bind-place
+  "A place under a reference evaluated once: [binding place], its index bound; nil: the printer's own way (an address)."
+  [env p]
+  (when (and (fx? p) (ref-rooted? env p))
+    (let [n (atom 0) q ((:fresh! env) "i") pre (atom nil)
+          f (map-indexes (fn [i] (when (> (long (swap! n inc)) 1) (refuse (:plan env) (own-ids env) "two computed indexes in one updated place"))
+                           (reset! pre (list 'let q i)) q)
+                         (:p p))]
+      (when-not @pre (refuse (:plan env) (own-ids env) "an updated place with effects"))
+      [@pre (dissoc (assoc p :p f) :fx)])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; calls
+
+(def ^:private from-mut 'core.cell.Cell/from_mut)
+
+(defn- cell-argument
+  "Argument value v of a parameter p that is a Cell: {:form F :root} when v comes from a Cell already (a `&Cell` is copied);
+  else {:object O :ix IX :root :static}, the object lent: a place O, or element IX of the array place O (cells makes the form)."
+  [env {:keys [id shape]} v null?]
+  (let [no (fn [why] (refuse (:plan env) [id] (str why " (a Cell)")))
+        slice (slice-shape? shape)
+        e (elems env v)]
+    (cond
+      null? (no "a null where the facts give none")
+      (not (:rv v)) (no "an argument that is no reference")
+      (= :bad (:rv v)) (no (:why v))
+      (and e (:c (:ix e)) (neg? (long (:c (:ix e))))) (no "an element before the first")
+      (or (:cell v) (:cell (:info v)))
+      (let [f (if e (let [z (= {:c 0} (:ix e))] (cond (and slice z (:reft e)) (:form e)
+                                                      slice (list '& (list :index (:form e) (from-form (:ix e))))
+                                                      :else (list '& (list :index (:form e) (ix-form (:ix e))))))
+                    (let [r (if (:info v) (:sym (:info v)) (list '& (:form v)))] (if slice (list 'core.slice/from_ref r) r)))]
+        {:form f :root (root (or (:form e) (:form v) (:sym (:info v))))})
+      (or (= :str (:rv v)) (and (:info v) (or (:nul (:info v)) (not (:mut (:info v))))) (and (:static v) (not (:smut v)))
+          (when-let [i (first (filter #(= (:sym %) (root (:form (or e v)))) (vals (:refs @(:f env)))))] (not (:mut i))))
+      (no "an object lent without its being written")
+      :else (let [o (if e (:form e) (target env v false))]
+              (when (:local v) (swap! (:f env) update :mut conj (:local v)))
+              {:object o :ix (when e (:ix e)) :slice (boolean slice) :root (root o) :static (:static v) :mut true :id id}))))
+
+(defn- steps "A place's way from its root: [:m NAME] a member's, [:i INDEX] an element's." [x]
+  (loop [x x o ()]
+    (cond (not (seq? x)) (vec o)
+          (= '. (first x)) (recur (second x) (cons [:m (nth x 2)] o))
+          (= :index (first x)) (recur (second x) (cons [:i (nth x 2)] o))
+          (= '&raw (first x)) (vec o)
+          :else (recur (second x) o))))
+
+(defn- apart? "Whether two places of one root part at a member of a structure (a union's is lent to nobody: address)." [a b]
+  (let [[x y] (first (remove (fn [[x y]] (= x y)) (map vector (steps a) (steps b))))] (boolean (and x (= :m (first x) (first y))))))
+
+(defn- cells
+  "The Cells of a call's parts (argument's): [PARTS BINDERS]. An object one argument alone lends is made a Cell in its place,
+  `Cell::from_mut(&mut x)`; one that several lend, once, before the call, `let c = Cell::from_mut(&mut x)` or
+  `let c = Cell::from_mut(&mut a[..]).as_slice_of_cells()`, then `c, c` or `&c[i], &c[j]`: two names, one borrow."
+  [env parts]
+  (let [objs (filter :object parts)
+        no (fn [p why] (refuse (:plan env) [(:id p)] (str why " (a Cell)")))
+        ;; a range of a static array: the borrow of the whole written out (lent-static)
+        ranged (fn [f] (if (and (seq? f) (= :index (first f)) (let [i (nth f 2)] (or (= '.. i) (and (seq? i) (= '.. (first i))))))
+                         (list :index (lent-static (second f) true) (nth f 2)) f))
+        lend (fn [{:keys [static]} f] (cond-> (list from-mut (list '&mut (if static (ranged f) f))) static ((:in-unsafe env))))
+        of-all (fn [p] (list '.as_slice_of_cells (lend p (list :index (:object p) '..))))
+        ;; (an object without a name, a compound literal, is one only with itself, whatever it holds)
+        same (fn [a b] (or (identical? a b) (and (:root a) (= (:root a) (:root b)) (not (apart? (:object a) (:object b))))))
+        binders (atom [])
+        form (fn [{:keys [object ix slice] :as p}]
+               (let [g (filterv #(same p %) objs)]
+                 (doseq [q parts :when (and (:ref q) (not (:object q)) (:root p) (= (:root q) (:root p)))] (no p "an object lent by a reference too"))
+                 (when (some #(= (:root p) (root %)) (mapcat #(raw-refs (:form %)) (remove :ref parts))) (no p "an object whose raw address is given too"))
+                 (when (and (next g) (some #(effects? [(:object %) (:f (:ix %))]) g) (not (fault? "ref-effect")))
+                   (no p "an object given twice at an index with an effect"))
+                 (when-not (every? #(and (= object (:object %)) (= (nil? ix) (nil? (:ix %)))) g) (no p "places of one object that may overlap"))
+                 (if (= 1 (count g))
+                   (cond (and slice ix) (list '.as_slice_of_cells (lend p (list :index object (if (= {:c 0} ix) '.. (from-form ix)))))
+                         slice (list 'core.slice/from_ref (lend p object))
+                         ix (lend p (list :index object (ix-form ix)))
+                         :else (lend p object))
+                   (let [n (atom 0) _ (map-indexes (fn [i] (swap! n inc) i) object)
+                         _ (when (and (pos? (long @n)) (some #(fx? (:val %)) parts)) (no p "an object at a computed index beside an effect"))
+                         c (or (some (fn [[o _ nm]] (when (= o [(:root p) object]) nm)) @binders)
+                               (let [nm ((:fresh! env) "c")] (swap! binders conj [[(:root p) object] (if ix (of-all p) (lend p object)) nm]) nm))]
+                     (cond (and slice ix) (if (= {:c 0} ix) c (list '& (list :index c (from-form ix))))
+                           slice (list 'core.slice/from_ref c)
+                           ix (list '& (list :index c (ix-form ix)))
+                           :else c)))))]
+    [(mapv #(if (:object %) (assoc % :form (form %)) %) parts) (mapv (fn [[_ f nm]] [f nm]) @binders)]))
+
+(defn- argument
+  "Argument value v as parameter p asks (null?: the facts' null): {:form F :root S (the object lent) :mut :static}."
+  [env p v null?]
+  (let [{:keys [shape id] nul :null} p
+        no (fn [why] (refuse (:plan env) [id] why))
+        mut (boolean (mut-shape? shape)) slice (boolean (slice-shape? shape))
+        amp (fn [f] (list (if mut '&mut '&) f))
+        out (fn [f whole?] {:form (if (and nul (not whole?)) (list some-of f) f) :mut mut
+                            :static (:static v) :root (if (:info v) (:sym (:info v)) (root (:form v)))})]
+    (cond
+      null? (if nul {:form none} (no "a null where the facts give none"))
+      (not (:rv v)) (no "an argument that is no reference")
+      (= :bad (:rv v)) (no (:why v))
+      ;; the parameter of the caller passed on whole
+      (and (= :param (:rv v)) (= slice (:slice (:info v))))
+      (let [{:keys [sym mut pv] cnul :nul} (:info v)]
+        (cond (and (mut-shape? shape) (not mut)) (no "a shared reference written")
+              (and cnul (not nul)) (no "a null-able reference to one that is not")
+              cnul (out (cond (mut-shape? shape) (do (swap! (:f env) update :mut conj pv) (list '.as_deref_mut sym))
+                              mut (list '.as_deref sym) :else sym) true)
+              nul (out (if mut (list (if (mut-shape? shape) '&mut '&) (list '* sym)) sym) false)
+              :else (out sym false)))
+      :else
+      (let [e (elems env v) neg (and e (:c (:ix e)) (neg? (long (:c (:ix e)))))
+            lent (fn [f] (if (:static v) (lent-static f mut) f))
+            ix0 (if (fault? "ref-offset") {:c 0} (:ix e))]
+        (when neg (no "an element before the first"))
+        (when (and mut (:rv v) (= :str (:rv v))) (no "a string literal written"))
+        (when (and mut (:static v) (not (:smut v))) (no "a static not known written"))
+        (when (and mut (:local v)) (swap! (:f env) update :mut conj (:local v)))
+        (let [long1 (fn [f] (if (and (fault? "ref-long") slice (not mut) (not (:reft e)))
+                              ((:in-unsafe env) (list 'core.slice/from_raw_parts (list '.as_ptr (list :paren f)) (list '+ (list '.len (list :paren f)) 1))) f))
+              f (cond (and slice e) (if (= {:c 0} ix0) (cond (not (:reft e)) (long1 (amp (:form e))) nul (amp (list '* (:form e))) :else (:form e))
+                                      (amp (list :index (lent (:form e)) (from-form ix0))))
+                      slice (list (if mut 'core.slice/from_mut 'core.slice/from_ref) (amp (:form v)))
+                      e (amp (list :index (:form e) (ix-form (:ix e))))
+                      :else (amp (target env v false)))
+              r (out f false)]
+          (cond-> r (:unsafe v) (update :form (:in-unsafe env))))))))
+
+(defn call
+  "A call's arguments where a parameter is a reference (or dropped): [FORMS BINDS BOUND] as c2r's bound-args gives them; nil when the
+  call's callee has none. scalar: a function of an index and its value: the argument's form as c2r prints it.
+  The order is ci's (right to left where it shows, bound-args' pairwise rule), over what each argument computes: a value, or the
+  indexes of a reference's place; the references are made last, in place. What Rust's borrow asks is met by the text: whatever names
+  an object lent `&mut` in the call, or writes one lent at all, or has an effect beside a static lent, is computed before."
+  [env op args scalar]
+  (when-let [ps (get (:args (:plan env)) (op-id op))]
+    (let [;; a refused argument: noted, and the printing goes on for the next one's (this text is thrown away: a chain of refusals
+          ;; takes a round, not one each)
+          kept (fn [f] (try (f) (catch arbace.lang.ExceptionInfo e
+                                  (if (= :refs (:c2r/machine (ex-data e))) (do (swap! (:f env) assoc :refused true) {:form 'c2r$ref}) (throw e)))))
+          null? (fn [p] (boolean (some #(and (= (op-id op) (:op %)) (:null (:from %))) (:calls p))))
+          parts (vec (for [[i v] (map-indexed vector args) :let [p (get ps i)]]
+                       (cond (nil? p) {:val v :form (scalar i v)}
+                             (= :unused (:shape p)) (if (= :bad (:rv v))
+                               ;; a place without a form: what it evaluates is not known
+                               (assoc (kept #(argument env (assoc p :shape :ref :null false) v false)) :ref true :val v)
+                               (let [e (when-not (:rv v) (or (:e v) (scalar i v)))]
+                                 {:drop true :val v :form (when (fx? v e) (if (:rv v) (:form (argument env (assoc p :shape :ref :null false) v false)) e))}))
+                             (:cell p) (assoc (kept #(cell-argument env p v (null? p))) :ref true :val v)
+                             :else (assoc (kept #(argument env p v (null? p))) :ref true :val v))))
+          [parts lent] (let [r (kept #(cells env parts))]
+                         (if (vector? r) r [(mapv #(if (:object %) (assoc % :form (:form r)) %) parts) []]))
+          flat (vec (mapcat (fn [i {:keys [val form ref drop]}]
+                              (cond drop (when form [{:i i :form form :sens true :writes true :drop true}])
+                                    ref (let [xs (atom [])] (map-indexes (fn [x] (swap! xs conj x) x) form)
+                                             (for [x @xs] {:i i :form x :sens true :writes (fx? val x)}))
+                                    :else [{:i i :form form :sens (not (or (some? (:c val)) (:str val) (:fnval val)))
+                                            :writes (fx? val form)}]))
+                            (range) parts))
+          muts (set (keep #(when (and (:ref %) (:mut %)) (:root %)) parts))
+          roots (set (keep #(when (:ref %) (:root %)) parts))
+          static (boolean (some :static parts))
+          must? (fn [j] (let [e (nth flat j)]
+                          (and (:sens e)
+                               (or (:drop e)
+                                   (some (fn [l] (and (:sens l) (or (:writes l) (:writes e)))) (subvec flat 0 j))
+                                   (and (not (fault? "ref-order"))
+                                        (let [s (syms (:form e))]
+                                          ;; (a raw address of what is lent `&` stands before the borrow too)
+                                          (or (some muts s) (some roots (map root (raw-refs (:form e)))) (and (:writes e) (or static (some roots s))))))))))
+          binds (vec (for [j (reverse (range (count flat))) :when (must? j)] [j (if (:drop (nth flat j)) '_ ((:fresh! env) "a"))]))
+          named (into {} binds)
+          at (atom -1)
+          next-form (fn [x] (let [j (swap! at inc)] (get named j x)))
+          bound (vec (mapcat (fn [{:keys [form ref drop]}]
+                               (cond drop (do (when form (next-form form)) nil)
+                                     ref [(map-indexes next-form form)]
+                                     :else [(next-form form)]))
+                             parts))]
+      ;; the Cells several arguments share, after whatever stands before the call
+      [(into (mapv :form flat) (map first lent)) (into binds (map-indexed (fn [i [_ nm]] [(+ (count flat) (long i)) nm]) lent)) bound])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a printed function
+
+;; A null-able `&mut T` is an `Option<&mut T>`: each use borrows the Option, `p.as_deref_mut().unwrap()`, until what it gives is no
+;; longer used. Two uses of which one stands inside the other (`p->a[p->n] = x`, `f(p, p->n)`) are two borrows at once, which rustc
+;; refuses. Where a test of p stands before, one name takes what the Option holds and the rest is a non-null parameter's text.
+
+(defn- uses "The uses of the null-able `&mut` s in form x: how many borrow it." [s x]
+  (count (filter #(and (seq? %) ('#{.as_deref_mut .as_deref} (first %)) (= s (second %))) (tree-seq coll? seq x))))
+
+(defn- known "Form x where s is a reference, no longer an Option." [s x]
+  (cond (vector? x) (mapv #(known s %) x)
+        (not (seq? x)) x
+        (= x (list '.unwrap (list '.as_deref_mut s))) s
+        (= x (list '.as_deref_mut s)) (list some-of (list '&mut (list '* s)))
+        (= x (list '.as_deref s)) (list some-of (list '& (list '* s)))
+        (= x (list '.is_none s)) false
+        (= x (list '.is_some s)) true
+        :else (apply list (map #(known s %) x))))
+
+(defn- junction "The operands of a condition joined by op (&& or ||)." [op c]
+  (cond (and (seq? c) (= :paren (first c))) (junction op (second c))
+        (and (seq? c) (= op (first c))) (mapcat #(junction op %) (rest c))
+        :else [c]))
+
+(defn- split-if "The parts of `(if COND THEN... (else ELSE...))`: [COND THEN ELSE-FORM]." [x]
+  (let [[_ c & xs] x els (last xs)]
+    (if (and (seq? els) (= 'else (first els))) [c (vec (butlast xs)) els] [c (vec xs) nil])))
+
+(defn- narrowed
+  "Statements xs with s bound once to what it holds wherever a test before says it holds something; top? the function's own
+  statements, which nothing runs twice nor after (the Option is moved: elsewhere it is borrowed for the block)."
+  [s ends? top? xs]
+  (let [bind (fn [top? ys] (if (some #(pos? (long (uses s %))) ys)
+                             (into [(list 'let s (list '.unwrap (if top? s (list '.as_deref_mut s))))] (map #(known s %) ys))
+                             ys))
+        inner (fn [ys] (narrowed s ends? false ys))
+        ;; (a labelled block's last statement says nothing: a break of the label goes past it)
+        leaves? (fn [ys] (let [l (last ys)] (and (ends? l) (not-any? #(and (seq? %) (= 'do (first %)) (seq? (second %)) (= 'quote (first (second %)))) (tree-seq coll? seq l)))))
+        in (fn in [x]
+             (cond (vector? x) (mapv in x)
+                   (not (seq? x)) x
+                   (= 'if (first x))
+                   (let [[c t els] (split-if x)
+                         yes (some #{(list '.is_some s)} (junction '&& c)) no (some #{(list '.is_none s)} (junction '|| c))]
+                     (apply list 'if (in c)
+                            (concat (if yes (bind false t) (inner t))
+                                    (when els [(apply list 'else (if no (bind false (vec (rest els))) (inner (vec (rest els)))))]))))
+                   ('#{do loop while else unsafe} (first x)) (apply list (first x) (inner (vec (rest x))))
+                   :else (apply list (map in x))))]
+    (loop [xs (seq xs) out []]
+      (if (nil? xs)
+        out
+        (let [x (first xs) [c t] (when (and (seq? x) (= 'if (first x))) (split-if x))]
+          (if (and c (seq t) (leaves? t) (some #{(list '.is_none s)} (junction '|| c)))
+            (into (conj out (in x)) (bind top? (vec (rest xs))))
+            (recur (next xs) (conj out (in x)))))))))
+
+(defn- holds? "Whether form x's value is, or holds, a borrow of the null-able s." [s x]
+  (boolean (and (seq? x) (pos? (long (uses s x)))
+                (cond ('#{& &mut .unwrap .as_deref .as_deref_mut .as_slice_of_cells} (first x)) true
+                      (#{some-of 'core.cell.Cell/from_mut 'core.slice/from_mut 'core.slice/from_ref} (first x)) true
+                      ('#{:paren do unsafe else} (first x)) (holds? s (last x))
+                      (= 'if (first x)) (let [[_ t els] (split-if x)] (or (holds? s (last t)) (holds? s els)))
+                      :else false))))
+
+(defn- conflict?
+  "Whether a use of the null-able s in form x stands where an earlier one's borrow is still used: an index within the place it
+  indexes, an argument after a reference, a statement after a reference given a name. An assignment computes its value first."
+  [s x]
+  (boolean
+    (and (coll? x) (> (long (uses s x)) 1)
+         (or (some #(conflict? s %) x)
+             (cond (vector? x) (conflict? s (apply list 'tuple x))
+                   (= :index (first x)) (and (pos? (long (uses s (second x)))) (pos? (long (uses s (nth x 2)))))
+                   ('#{if else while loop match =>} (first x)) false
+                   ('#{do unsafe} (first x))
+                   (loop [ys (rest x)]
+                     (when-let [[y & more] (seq ys)]
+                       (or (and (seq? y) (= 'let (first y)) (holds? s (last y)) (some #(pos? (long (uses s %))) more)) (recur more))))
+                   :else (loop [ys (rest x)]
+                           (when-let [[y & more] (seq ys)]
+                             (or (and (holds? s y) (some #(pos? (long (uses s %))) more)) (recur more)))))))))
+
+(defn settle
+  "A function's statements, once translated, with each null-able `&mut` parameter named once where a test shows it is not null; one
+  still borrowed twice at once is refused. Gives [STMTS PVS], PVS the parameters whose name the function no longer borrows mutably.
+  ends?: whether a statement never goes on to the next."
+  [plan {:keys [refs refused]} stmts ends?]
+  (if (or (nil? plan) refused)
+    [stmts #{}]
+    (reduce (fn [[xs done] [pv {:keys [p sym nul mut cell]}]]
+              (if (not (and nul mut (not cell)))
+                [xs done]
+                (let [ys (if (fault? "ref-twice") (vec xs) (narrowed sym ends? true (vec xs)))]
+                  (when (and (not (fault? "ref-twice")) (conflict? sym (apply list 'do ys))) (refuse plan [(:id p)] "a null-able reference used while it is lent"))
+                  [ys (if (some #(= % (list '.as_deref_mut sym)) (tree-seq coll? seq ys)) done (conj done pv))])))
+            [(vec stmts) #{}] refs)))
+
+(defn check
+  "Function nm's statements, once translated, hold no reference without a form, no raw address into what a reference points at and no
+  use of a dropped parameter: else refused, its parameters (and for the first those of the functions it calls) declined."
+  [plan {:keys [refs refused]} nm stmts ops]
+  (when (and plan (not refused))
+    (let [ids (map (comp :id :p) (vals refs))
+          s (delay (syms stmts)) raw (delay (set (keep root (raw-refs stmts))))]
+      (when (and (or (seq refs) (some #(get (:args plan) (op-id %)) ops)) (contains? @s 'c2r$ref))
+        (refuse plan (concat ids (for [o ops [_ p] (get (:args plan) (op-id o))] (:id p))) (str "a use " nm " has no form for")))
+      (doseq [[_ {:keys [p sym]}] refs]
+        (when (and (= :unused (:shape p)) (contains? @s sym)) (refuse plan [(:id p)] "a parameter without a use, named"))
+        (when (and (not= :unused (:shape p)) (contains? @raw sym)) (refuse plan [(:id p)] "its raw address taken"))))))
+
+(defn own-raw?
+  "Whether a function's text takes the raw address of an object of its own (§15.2's U, read off the text): ps its parameters, tail
+  its statements."
+  [ps tail]
+  (let [bound (fn [b] (let [b (if (and (seq? b) (= :has (first b))) (second b) b)] (if (seq? b) (last b) b)))
+        own (into (set (map bound (take-nth 2 ps)))
+                  (for [x (tree-seq coll? seq tail) :when (and (seq? x) (= 'let (first x)) (> (count x) 2))] (bound (second x))))]
+    (boolean (some (fn [x] (own (loop [x x] (if (and (seq? x) ('#{. :index} (first x))) (recur (second x)) x)))) (raw-refs tail)))))

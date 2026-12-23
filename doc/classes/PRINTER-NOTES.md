@@ -19,7 +19,7 @@ bin/repr-java roundtrip [--corpus baseline,samples,jdk] [--no-classes] [--text |
 `FORMS` are converted files or directories of them (`read`'s output). Every file holding Java
 forms (`defclass`, `defpackage`, `defmodule`) becomes `OUT/<package path>/<Name>.java`, the name
 taken from the file's header (`;; Converted from .../Name.java`); a package's namespace file
-(`ns` and `load`s) has no Java. `--index DIR` adds converted files whose declarations the
+(`ns` and `load`s; the unnamed package's is `_.ae`, item 338) has no Java. `--index DIR` adds converted files whose declarations the
 printer consults without printing them (which classes are generic, the methods' signatures);
 the round trip passes `jdk/forms`.
 
@@ -83,7 +83,8 @@ comes back as Java:
   the rest (`(do (when c (return x)) ...)` stays as written);
 - `loop`/`recur` is a `for` (all declarators of one type; the updates ordered so that Java's
   sequential update gives recur's parallel values), `(loop [] ... (when c (recur)))` a
-  `do`-`while` (`(break :do-body)` its `continue`), a pattern condition a `while`; a `while`
+  `do`-`while` (`(break :do-body)` its `continue`), a body `(label :for-body ...)` with the update after it a `for`'s
+  (`(break :for-body)` its `continue`), a pattern condition a `while`; a `while`
   whose last statements hold increments the converter keeps unhoisted is a `for` with them as
   its update, and one whose condition's temporaries were made after its body's a `for` too
   (javac's order, which the temporaries' numbers record);
@@ -155,12 +156,12 @@ and the differences with their reasons, `CORPUS-known.edn`.
 **Queue 871, ruled (the user, 2026-12-21, "accept with the additions"):** 871's decisions (a)-(f) stand, each with the review's
 addition: (a) the known-row form `{:status S :reason R}`, plus an optional `:detail RE` that the result's detail must match (F4,
 item 300); (b) a bare reason excuses nothing, Go's forms converted (f); (c) rule 1's exemptions (the source itself, the sides of
-one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java's read does not,
+one process), plus a "no form" guard where the read always yields a wrapper form (Haskell, Rust, C++; Java since item 324,
 doc/classes/PRINTER-NOTES.md); (d) each judge's plan as built, with the floor against an empty plan; (e) C's and Python's class
 -> levels tables moved into the known files, each class's `:levels`; (f) Go's level -> status map, with reap's reader, a reap
 self-test case and a check of the listed levels and statuses. F5, ruled "in each crop's fragment": `test/judges/java.bash` runs
 as the gate step `java-rt-judges` (test/gate/steps.edn beside java-check-judge: Java has no fragment and no crop tier, so it is
-a step of the full tier, run there when its inputs change). Here: (c)'s guard does not hold (below).
+a step of the full tier, run there when its inputs change). Here: (c)'s guard holds since item 324 (below).
 
 **Queue 871 (after-tag 214 and 215; ruled by the user (2026-12-21, "accept with the additions")):** with
 a reference, a non-pass is expected only with the status the reference records for it (`:fail` or
@@ -172,13 +173,49 @@ after its header is no reading, equal to nothing (the forms and ae levels, the t
 so is a class file with no bytes on either side (the classes level, two javac runs' files; the review of
 871, F8). Planted cases: `test/judges/java.bash`.
 
-Decision (c)'s guard (871's round 3) does not hold for Java, so none is built: a Java file without declarations in the
-default package, an empty file or a comment-only one, reads to no form at all (`read --no-javac`, 2026-12-21: the
-converted file is its header alone), and JLS §7.3 takes it as a compilation unit; a file with a package line reads to its
-`(in-ns 'p)` (package-info.java with its doc comment too), module-info.java to `(defmodule m)`. No wrapper form is always
-there. The forms level's rule 1 above (no forms after the header: no reading) refuses that legitimate file as well; no file
-of samples is one. *Open (a finding of 871's round 3, not one of (a)-(f)):* the reader to write a unit form for every file (the default package's `in-ns`), or the
-judge to read the source.
+**Item 324, ruled by the user (2026-12-21, "Reader writes a unit form"):** repr/java's reader writes a compilation-unit
+form for every file, an empty or comment-only file of the unnamed package included, and Java takes (c)'s "no form" guard
+like Haskell, Rust and C++. Round 3 had found a Java file without declarations in the unnamed package, an empty file or a
+comment-only one, read to no form at all (its converted file the header alone), though JLS §7.3 takes it as a compilation
+unit, so that rule 1 refused that legitimate file.
+
+*As built (queue 871, round 4):* a file of a package reads to its `(in-ns 'p)` first, as before (package-info.java's
+too), a module's file to its `(defmodule m)`, and every other file of the unnamed package (empty, comment-only, imports
+alone, or with classes) to the unnamed package's `(in-ns '_)` (`arbace.repr.java.names/unnamed-package`, written by
+`unit-text`). In mode :full a file without declarations holds its record on that in-ns, as a package's does (RPS83 (a)), so
+the printer gives an empty or a comment-only file back byte for byte; the lines layout prints an empty file as one newline,
+which reads to the same `(in-ns '_)`. The printer reads `(in-ns '_)` as the unnamed package (no package line, the file at
+the top of the output). The guard (`arbace.repr.java.roundtrip`): a side whose forms hold no unit form (`in-ns`, a package
+namespace file's `ns`, `defmodule`) is no reading even when the other side equals it, at the forms and ae levels
+(`:forms-why :original-no-unit` or `:printed-no-unit`) and at the text level's record. Planted cases, with an empty, a
+comment-only and a class file of the unnamed package read, printed, read again and printed back from mode :full:
+`test/judges/java.bash`. No row of the Java records moves: none of their files is in the unnamed package (the round-trip
+references' baseline, samples and jdk, javac's forms, the Java fixtures; java-check gives each file of the unnamed package
+its test's package, JCS4 (a)), so the change writes their forms byte for byte as before.
+
+*The shape `(in-ns '_)` is a recommendation, for the user* (the ruling names a unit form, not its shape): `_` names no
+Java package (a keyword since Java 9, and Java's own word for "unnamed", as the unnamed variable is `_`, SPEC §5.3), so the
+forms say which files are of the unnamed package. The alternative, Clojure's `user`, the namespace of code written outside
+any, is a legal Java package name: `package user;` would read to the same form.
+
+**Item 335, ruled by the user (2026-12-21, "`""` as SPEC §4.1"):** `_` is the forms' marker of the unnamed package only,
+never a package. Loading such forms with `arbace.classes` gives their classes the package `""`, the unnamed package, as
+Java's `Class.getPackageName()` answers for them (SPEC §4.1, `:package ""`): `D` and `D$E`, not `_.D`, and j2g's world
+names them alike (`arbace.classes.analyze/ns-class-name`). Before item 335 they had the package `_`, and before item 324
+the loading namespace's. No record loads a file of the unnamed package. Fixture: `test/j2g/unit.ae`'s
+`test-unnamed-package-marker`. Clojure's own `deftype` and `defrecord` in `_` keep Clojure's naming, `_.T` and `_.R`
+(item 337, ruled by the user 2026-12-21, "Keep Clojure's naming"; SPEC §9.1).
+
+**Item 338, ruled by the user (2026-12-21, "A `_` namespace file"):** the reader writes the unnamed package's namespace
+file as it writes every package's (`arbace.repr.java/write-output`, `arbace.repr.java.names/package-text`): `_.ae` at the
+top of the output, beside the unnamed package's files, `(ns _)` then a `(load "F")` per file. A file under `(in-ns '_)`
+loaded alone made a namespace that referred nothing ("Unable to resolve symbol: defclass"); it now loads through `_.ae`
+with no `(ns _)` beforehand, as a package's file through `p.ae` (and `load-java` of a file of the unnamed package, which
+loads each package through its namespace file, now defines its classes). A module's file is of no package: no namespace
+file loads it, and a module's file alone (samples' `module` corpus) gets none. A file `_.java` of the unnamed package is
+written `__class.ae`, the namespace file taking `_.ae` (a recommendation, for the user). The printer gives `_.ae` no Java,
+as any namespace file; the round trip compares it as it compares `p.ae` (its unit form is its `ns`). No record moves: none
+of their files is in the unnamed package, so no read of theirs writes a `_.ae`. Planted cases: `test/judges/java.bash`.
 
 ### Results (2026-10-17)
 
