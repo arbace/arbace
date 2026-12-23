@@ -22540,6 +22540,42 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
   `const`, or outside its block): a lost row, not wrong output; a scope-exact test would need the declaration's block
   and position, left for now.
 
+### 28.13 As built: random Go programs over the roads (2026-12-23, branch go-diff-1223)
+
+`bin/core-kernel go-diff` (bin/lib/core/go-diff, test/core/godiff/) writes random Go programs, each of one right answer by Go's
+specification, runs them over every road Arbace has for Go and holds each answer to Go's own toolchain at its pin (go1.27.1,
+`ARBACE_GOROOT`; built optimized and with `-N -l`, which must agree). By hand: it needs Python; the committed programs do not.
+
+**The roads.** `goi`: goi, the interpreter of the Go forms (`arbace.go.run`). `core`: the unit of `arbace.kernel.go`'s lowering on
+the core's evaluator (`arbace.kernel.corego`), the only road the core has for Go: no compiled or native one takes a Go unit
+(`managed-compile` takes Scheme's, OCaml's, Python's, Haskell's, JavaScript's and Wasm's). `print`: the forms of mode `:full` printed
+back by repr/go and built by the toolchain, the round trip's meaning. `lines`: the forms of mode `:lines` printed back and built:
+goi's AOT, whose back end is the toolchain itself (`bin/build-go`), so it is no other road than the printer's.
+
+**The programs** (gen.py; a seed is a program of 350 lines in the median, the same always). One answer by construction: an
+expression neither panics nor writes, but for the trace of a call; what panics or writes is a statement of its own, its panic
+recovered and printed; no variable is read beside a call that writes it (the specification orders calls, receives and logical
+operators, not the reads); floats become integers within the integer's range alone; a product of floats is converted before it is
+added (no fused operation); a slice's capacity after growth is clipped before it shows; a map is printed by fmt (its keys sorted) or
+counted; goroutines meet through channels. Each program leaves out about a third of the kinds of statement (swarm). `@FEATURES@`
+
+**The judge** (diff.py; RULES' four of 2026-12-23). A program's kind on a road is `equal`, `refused` (a class the product names
+itself), `differs`, or a fault: a crash, a program missing, a tool's own failure, a class that says something threw. Only equal and
+refused pass; the run prints how many programs each road judged, and a road that judged none fails it. A program that ends a run
+is judged and the run goes on past it. The judge's two mutants (`GODIFF_MUTANT`): `crash`, goi's outputs cut in half and ended with
+status 2; `refuse`, every program of goi's road refused. `@JUDGE@`
+
+**The committed programs** (`bin/core-kernel go-run-sample`, no Python): `test/core/kernel/go_diff_sample`, the faults below each
+reduced to a function, and `go_diff_random`, @RANDOM@. Each is run by goi and by the evaluator, whose outputs must be equal, and goi's
+must be Go's own, recorded beside the program (`.out`). `bin/core-kernel go-diff sample` writes both again (the Go file from its
+seeds, the forms, the answers). Controls over go_diff_sample's unit: test/core/kernel/go-diff-controls.txt.
+
+**The faults found**, each decided by the specification and gc's runtime, all Arbace's:
+
+@FAULTS@
+
+@WIDE@
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

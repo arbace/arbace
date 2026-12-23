@@ -26,6 +26,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,6 +46,7 @@ var _ = errors.New
 var _ = math.Pi
 var _ runtime.Error
 var _ = strings.Repeat
+var _ = sort.Ints
 var _ sync.Mutex
 
 type integer interface {
@@ -236,7 +238,9 @@ class Loop:
 STMTS = ["decl", "assign", "opassign", "tuple", "if", "for", "while", "rangeint", "rangecoll", "rangestr", "rangefunc", "switch",
          "typeswitch", "closure", "callfn", "slices", "maps", "panics", "goto", "consts", "embed", "methods", "ifaces", "generic",
          "defers", "recovers", "chans", "gosel", "order", "strings", "loopvars", "arrays", "ptrs", "builtins", "nan", "shifts", "ctrl",
-         "itermis", "chain", "variadic", "conv", "gtypes", "localtypes"]
+         "itermis", "chain", "variadic", "conv", "gtypes", "localtypes",
+         "verbs", "errtypes", "sorter", "mapvals", "rangemod", "complexes", "conc", "genmeth", "ifembed", "initswitch", "funcfields", "arrays2",
+         "goexit", "strs2"]
 
 
 class G:
@@ -1804,6 +1808,223 @@ class G:
         return s
 
     # -------------------------------------------------------------------------------------------------------- programs
+    # ------------------------------------------------------------ the standard library over the program's types, and more statements
+    def s_verbs(self):
+        """fmt's verbs over the program's own types: names, fields, nested values, a String method through each verb"""
+        r = self.r
+        self.f("fmt-verbs")
+        N, S, I = self.tname("N"), self.tname("S"), self.tname("I")
+        t, u = r.choice(INTS), self.rplain(1)
+        self.top += ["type %s %s" % (N, t), "type %s struct {\n\tA %s\n\tb %s\n\tC []%s\n\tD map[string]%s\n\tE any\n\tF *int\n}" % (S, N, u, N, N),
+                     "type %s struct{ x int }" % I, "func (i %s) String() string { return fmt.Sprintf(\"<%%d>\", i.x) }" % I]
+        v = self.fresh("v")
+        e = r.choice(["nil", "%s{4}" % I, "&%s{5}" % I, "%s(7)" % N, "[]any{1, \"a\", %s{6}}" % I, "error(nil)", "struct{ P, Q int }{1, 2}"])
+        if e.startswith("&"):
+            e = e[1:]  # (a pointer in a field prints its address)
+        s = ["%s := %s{%s, %s, []%s{1, 2}, map[string]%s{\"k\": 3}, %s, nil}" % (v, S, "%s(%s)" % (N, self.nc(t, self.ex(t, 1)).s), self.ex(u, 1).s, N, N, e)]
+        for f in r.sample(["%v", "%+v", "%#v", "%T"], 2):
+            s.append('fmt.Printf("%%s %s\\n", %s, %s)' % (f, self.tag(), v))
+        s.append('fmt.Printf("%%s %%T %%T %%T %%T\\n", %s, %s.A, %s.C, %s.D, %s.E)' % (self.tag(), v, v, v, v))
+        for _ in range(r.randint(1, 3)):
+            f, x = r.choice([("%x", v + ".A"), ("%08b", v + ".A"), ("%#o", v + ".A"), ("%+d", v + ".A"), ("%q", self.strlit()), ("%x", self.strlit()), ("%-6v|", v + ".A"), ("%6.2f", "1.255"),
+                             ("%v", "&%s{1, 2}" % ("struct{ X, Y int }")), ("%s", "%s{8}" % I), ("%v", "[]%s{{1}, {2}}" % I), ("%d", "%s{3}" % I), ("%d", v + ".C"), ("%!", "1"), ("%d", '"s"'), ("%v", "[2]error{}"), ("%U", "'\\u4e16'"), ("%g", "1e21"), ("%e", "123456.789")])
+            s.append('fmt.Printf("%%s %s\\n", %s, %s)' % (f, self.tag(), x))
+        return s
+
+    def s_errtypes(self):
+        """errors of the program's own types through errors.Is, errors.As, Unwrap, %w; a panic of one recovered"""
+        r = self.r
+        self.f("error-types")
+        E1, E2 = self.tname("E"), self.tname("E")
+        self.top += ["type %s struct{ code int }" % E1, "func (e *%s) Error() string { return fmt.Sprint(\"e\", e.code) }" % E1,
+                     "type %s struct {\n\tw error\n\tn string\n}" % E2, "func (e %s) Error() string { return e.n + \": \" + e.w.Error() }" % E2, "func (e %s) Unwrap() error { return e.w }" % E2]
+        a, b, c, p, q = (self.fresh("e") for _ in range(5))
+        s = ["%s := error(&%s{%d})" % (a, E1, r.randint(0, 9)), "%s := error(%s{%s, \"w\"})" % (b, E2, a), '%s := fmt.Errorf("f %%w", %s)' % (c, r.choice([a, b]))]
+        s += ["var %s *%s" % (p, E1), "var %s %s" % (q, E2)]
+        s += self.show("errors.Is(%s, %s)" % (c, a), "errors.Is(%s, %s)" % (a, c), "%s == %s" % (a, a), "errors.Is(%s, &%s{1})" % (c, E1))
+        x, y = self.fresh("ok"), self.fresh("ok")
+        s += ["%s := errors.As(%s, &%s)" % (x, c, p), "%s := errors.As(%s, &%s)" % (y, c, q)] + self.show(x, y, "%s.code" % p, "%s.n" % q, "%s.Error()" % c, "errors.Unwrap(%s) == %s" % (b, a))
+        s += ["try(%s, func() { panic(%s) })" % (self.tag(), r.choice([a, b, c])), "try(%s, func() { var e *%s; var x error = e; out(%s, x == nil, e == nil); _ = x.Error() })" % (self.tag(), E1, self.tag())]
+        return s
+
+    def s_sorter(self):
+        """sort over the program's own Less, Swap and comparison closures (total orders: one answer)"""
+        r = self.r
+        self.f("sort")
+        T = self.tname("S")
+        k = r.choice([STR, INT, U8, r.choice(INTS)])
+        self.top += ["type %s []struct {\n\tk %s\n\ti int\n}" % (T, k), "func (s %s) Len() int { return len(s) }" % T,
+                     "func (s %s) Less(i, j int) bool { return s[i].k < s[j].k || s[i].k == s[j].k && s[i].i < s[j].i }" % T, "func (s %s) Swap(i, j int) { s[i], s[j] = s[j], s[i] }" % T]
+        a = self.fresh("a")
+        n = r.randint(2, 7)
+        s = ["%s := %s{%s}" % (a, T, ", ".join("{%s, %d}" % (self.ex(k, 1).s, i) for i in range(n)))]
+        s += [r.choice(["sort.Sort(%s)" % a, "sort.Sort(sort.Reverse(%s))" % a, "sort.Stable(%s)" % a,
+                        "sort.SliceStable(%s, func(i, j int) bool { return %s[i].k > %s[j].k })" % (a, a, a)])] + self.show(a)
+        s += self.show("sort.Search(%d, func(i int) bool { return i*i >= %d })" % (r.randint(1, 30), r.randint(0, 200)))
+        return s
+
+    def s_mapvals(self):
+        """maps of arrays, structs, maps and slices; keys of arrays, structs and interfaces; deletes while ranging"""
+        r = self.r
+        self.f("map-values")
+        S = self.tname("S")
+        t = r.choice(INTS)
+        self.top.append("type %s struct {\n\tX %s\n\tY [2]int8\n}" % (S, t))
+        m, n, o, i = self.fresh("m"), self.fresh("m"), self.fresh("m"), self.fresh("i")
+        s = ["%s := map[%s][]int{}" % (m, S), "%s := map[string]%s{\"a\": {%s, [2]int8{1, 2}}}" % (n, S, self.ex(t, 1).s), "%s := map[any]map[int]%s{}" % (o, t)]
+        s += ["for %s := range %d {" % (i, r.randint(1, 5)), "%s[%s{%s(%s %% 2), [2]int8{int8(%s), 1}}] = append(%s[%s{%s(%s %% 2), [2]int8{int8(%s), 1}}], %s)" % (m, S, t, i, i, m, S, t, i, i, i), "}"]
+        s += self.show("len(%s)" % m, m + "[%s{0, [2]int8{0, 1}}]" % S, m + "[%s{}] == nil" % S, n + '["a"].Y[%s]' % self.idx(2), n + '["b"].X', "len(%s[\"b\"].Y)" % n)
+        ks = ["1", '"s"', "int8(1)", "%s{}" % S, "nil", "[1]string{\"x\"}", "1.5", "true", "'a'"]
+        k1, k2 = r.choice(ks), r.choice(ks)
+        s += ["%s[%s] = map[int]%s{1: 2}" % (o, k1, t), "%s[%s][1] += 3" % (o, k1), "%s[%s][2]--" % (o, k1)] + self.show("%s[%s]" % (o, k1), "%s[%s][1]" % (o, k2), "len(%s)" % o)
+        c, k = self.fresh("c"), self.fresh("k")
+        s += ["%s := map[int]bool{}" % c, "for %s := range 9 { %s[%s] = %s%%3 == 0 }" % (k, c, k, k), "for %s, v := range %s { if v { delete(%s, %s) } }" % (k, c, c, k)] + self.show("len(%s)" % c, c)
+        return s
+
+    def s_rangemod(self):
+        """a range's operand evaluated once: a slice appended to, cut or stored into in its loop, an array's copy, places as its variables"""
+        r = self.r
+        self.f("range-modified")
+        a, b, i = self.fresh("a"), self.fresh("b"), self.fresh("i")
+        t = r.choice(INTS)
+        s = ["%s := []%s{%s}" % (a, t, ", ".join(self.ex(t, 1).s for _ in range(4))), "%s := [3]%s{1, 2, 3}" % (b, t)]
+        s += ["for i, x := range %s {" % a, r.choice(["%s = append(%s, x)" % (a, a), "%s[(i+1)%%len(%s)]++" % (a, a), "%s = %s[:1]" % (a, a), "%s = nil" % a]), "out(%s, i, x)" % self.tag(), "}"] + self.show(a)
+        s += ["for i, x := range %s%s {" % (r.choice(["", "&"]), b), "%s[2-i] += x" % b, "out(%s, i, x)" % self.tag(), "}"] + self.show(b)
+        s += ["var %s struct { k int; v [2]%s }" % (i, t), "for %s.k, %s.v[%s.k%%2] = range %s {" % (i, i, i, b), "if %s.k == %d { break }" % (i, r.randint(0, 3)), "}"] + self.show(i)
+        return s
+
+    def s_complexes(self):
+        """complex arithmetic over small integers (exact), division by powers of two, comparison, real and imag"""
+        r = self.r
+        self.f("complex-ops")
+        t, f = r.choice([("complex128", "float64"), ("complex64", "float32")])
+        a, b, c = self.fresh("a"), self.fresh("b"), self.fresh("c")
+        k = lambda: r.randint(-8, 8)
+        s = ["%s, %s := %s(complex(%d, %d)), complex(%s(%d), %d)" % (a, b, t, k(), k(), f, k(), k())]
+        s += ["%s := %s*%s" % (c, a, b)] + self.show(c, "%s+%s" % (a, b), "%s-%s*2i" % (a, b), "-%s" % a, "%s == %s" % (a, b), "real(%s)" % c, "imag(%s) + 1" % c, "%s / 2" % c, "%s / (0+4i)" % a)
+        s += ["%s %s= %s" % (c, r.choice("+-*"), a), "%s++" % c] + self.show(c, "any(%s) == any(%s)" % (c, a), "map[%s]int{%s: 1}[%s]" % (t, a, a))
+        return s
+
+    def s_conc(self):
+        """a wait group, a mutex, a channel of channels, a closed channel's range, sync.Once, a semaphore"""
+        r = self.r
+        k = r.randrange(4)
+        self.f("sync-%d" % k)
+        n = r.randint(1, 9)
+        w, x = self.fresh("w"), self.fresh("x")
+        if k == 0:
+            m = self.fresh("mu")
+            return ["var %s sync.WaitGroup" % w, "var %s sync.Mutex" % m, "%s := map[int]int{}" % x, "for i := range %d {" % n, "%s.Add(1)" % w, "go func() {", "defer %s.Done()" % w, "%s.Lock()" % m, "defer %s.Unlock()" % m,
+                    "%s[i%%3] += i" % x, "}()", "}", "%s.Wait()" % w] + self.show(x)
+        if k == 1:
+            return ["%s := make(chan chan int)" % w, "go func() { for c := range %s { v := <-c; c <- v * v } }()" % w,
+                    "for i := range %d {" % n, "c := make(chan int)", "%s <- c" % w, "c <- i", "out(%s, i, <-c)" % self.tag(), "}", "close(%s)" % w]
+        if k == 2:
+            return ["var %s sync.Once" % w, "%s := 0" % x, "for range %d { %s.Do(func() { %s++; out(%s, \"once\") }) }" % (n, w, x, self.tag())] + self.show(x)
+        return ["%s := make(chan int, %d)" % (w, n), "%s := make(chan [2]int)" % x, "for range 3 { go func() { s, k := 0, 0; for v := range %s { s += v; k++ }; %s <- [2]int{s, k} }() }" % (w, x),
+                "for i := range %d { %s <- i }" % (n * 3, w), "close(%s)" % w, "a, b, c := <-%s, <-%s, <-%s" % (x, x, x)] + self.show("a[0]+b[0]+c[0]", "a[1]+b[1]+c[1]")
+
+    def s_genmeth(self):
+        """constraints of methods, a generic struct embedded, explicit and inferred instances, a generic closure's own state"""
+        r = self.r
+        self.f("generic-methods")
+        C, N, M, B, W, A = (self.tname(x) for x in ("C", "N", "m", "B", "W", "a"))
+        t = r.choice(INTS)
+        k, v = r.choice(INTS), self.rplain(1)
+        self.top += ["type %s interface {\n\t~%s\n\tNext() string\n}" % (C, t), "type %s %s" % (N, t), "func (n %s) Next() string { return strconv.Itoa(int(n&15) + 1) }" % N,
+                     "func %s[T %s](xs ...T) (s string, m T) {\n\tfor i, x := range xs {\n\t\ts += x.Next()\n\t\tif i == 0 || x > m {\n\t\t\tm = x\n\t\t}\n\t}\n\treturn\n}" % (M, C),
+                     "type %s[T any] struct {\n\tV T\n\tn int\n}" % B, "func (b *%s[T]) Set(v T) *%s[T] {\n\tb.V, b.n = v, b.n+1\n\treturn b\n}" % (B, B), "func (b %s[T]) Zero() (z T, same bool) { return z, any(z) == any(b.V) }" % B,
+                     "type %s struct {\n\t%s[%s]\n\to *%s[string]\n}" % (W, B, k, B),
+                     "func %s[T any, R integer](init R, step func(R, T) R) func(T) R {\n\tacc := init\n\treturn func(x T) R {\n\t\tacc = step(acc, x)\n\t\treturn acc\n\t}\n}" % A]
+        w, g = self.fresh("w"), self.fresh("g")
+        s = ["%s := %s{o: &%s[string]{}}" % (w, W, B), "%s.Set(%s).Set(%s)" % (w, self.ex(k, 1).s, self.ex(k, 1).s), "%s.o.Set(%s)" % (w, self.ex(STR, 1).s)]
+        s += self.show(w + ".V", w + ".n", w + ".o.V", "*%s.o" % w, 'fmt.Sprintf("%%T", %s.%s)' % (w, B))
+        s += ["out(%s, fmt.Sprint(%s(%s, %s, %s)))" % (self.tag(), M, "%s(%s)" % (N, self.ex(t, 1).s), "%s(3)" % N, "%s(4)" % N), "{", "z, same := %s.Zero()" % w] + self.show("z", "same") + ["}"]
+        s += ["%s := %s(%s, func(a %s, b %s) %s { return a + %s(len(fmt.Sprint(b))) })" % (g, A, self.nc(t, self.ex(t, 1)).s, t, v, t, t)]
+        for _ in range(2):
+            s += self.show("%s(%s)" % (g, self.ex(v, 1).s))
+        return s
+
+    def s_ifembed(self):
+        """an interface embedded in a struct, interfaces of interfaces, asserted from one to another, a nil embedded one called"""
+        r = self.r
+        self.f("interface-embedded")
+        R, D, T, I = self.tname("R"), self.tname("D"), self.tname("T"), self.tname("I")
+        self.top += ["type %s interface{ Read(n int) string }" % R, "type %s interface {\n\t%s\n\tClose() error\n}" % (I, R), "type %s struct {\n\t%s\n\tlog []string\n}" % (D, R),
+                     "func (d *%s) Close() error {\n\td.log = append(d.log, \"close\")\n\treturn nil\n}" % D, "type %s string" % T,
+                     "func (t %s) Read(n int) string { return string(t[min(n, len(t)):]) }" % T]
+        d, i, a = self.fresh("d"), self.fresh("i"), self.fresh("a")
+        s = ["%s := &%s{%s: %s(\"hello\")}" % (d, D, R, T), "var %s %s = %s" % (i, I, d)] + self.show("%s.Read(%d)" % (i, r.randint(0, 7)))
+        s += ["%s := %s.Close()" % (a, i)] + self.show(a, d + ".log")
+        x, y = self.fresh("x"), self.fresh("ok")
+        s += ["%s, %s := %s(%s).(%s)" % (x, y, R, r.choice([d, d + "." + R]), I)] + self.show(y, "%s == nil" % x)
+        s += ["%s.%s = %s" % (d, R, r.choice(["nil", d + "." + R, "%s(\"\")" % T])), "try(%s, func() { out(%s, %s.Read(0)) })" % (self.tag(), self.tag(), i)]
+        s += ["try(%s, func() { out(%s, any(%s).(fmt.Stringer) == nil) })" % (self.tag(), self.tag(), d)]
+        s += ["switch z := any(%s).(type) { case interface{ Foo() }: out(%s, \"foo\"); case %s, error: out(%s, z != nil); default: out(%s, \"none\") }" % (d, self.tag(), I, self.tag(), self.tag())]
+        return s
+
+    def s_initswitch(self):
+        """statements with an init: a switch's, a type switch's, an if's chain, its names shadowed; a case of several values; no tag"""
+        r = self.r
+        self.f("init-statements")
+        t = r.choice(INTS)
+        x, y = self.fresh("x"), self.fresh("y")
+        e = self.nc(t, self.ex(t, 2)).s
+        s = ["%s := %s" % (x, e), "switch %s := %s & 7; {" % (y, x), "case %s < 2, %s == 5:" % (y, y), "out(%s, \"a\", %s)" % (self.tag(), y), "case %s == 3:" % y, "%s := \"in\"" % y, "out(%s, %s)" % (self.tag(), y), "fallthrough",
+             "default:", "out(%s, \"d\", %s)" % (self.tag(), y), "}"]
+        s += ["if %s := %s %% 3; %s == 0 {" % (y, x, y), "out(%s, %s)" % (self.tag(), y), "} else if %s := %s + 1; %s > 1 {" % (y + "b", y, y + "b"), "out(%s, %s, %s)" % (self.tag(), y, y + "b"), "} else {", "out(%s, %s, %s)" % (self.tag(), y + "b", y), "}"]
+        s += ["switch %s, k := %s, any(%s); v := k.(type) {" % (y, x, x), "case string, nil:", "out(%s, v, %s)" % (self.tag(), y), "case %s:" % t, "out(%s, v+1 == %s+1)" % (self.tag(), y), "}"]
+        return s
+
+    def s_funcfields(self):
+        """functions in structs, arrays and maps, one that returns functions, a method value of an element, an immediate call's defer"""
+        r = self.r
+        self.f("func-fields")
+        O = self.tname("O")
+        self.top += ["type %s struct {\n\tf  func(int) int\n\tgs [2]func() %s\n\tn  int\n}" % (O, O), "func (o *%s) Add(k int) int {\n\to.n += k\n\treturn o.n\n}" % O]
+        o, h, m = self.fresh("o"), self.fresh("h"), self.fresh("m")
+        s = ["%s := %s{n: %d}" % (o, O, r.randint(0, 9)), "%s.f = %s.Add" % (o, o), "%s.gs[1] = func() %s { %s.n *= 2; return %s }" % (o, O, o, o), "%s := %s.gs[1]()" % (h, o)] + self.show(h + ".n", h + ".gs[0] == nil")
+        s += self.show("%s.f(%d)" % (h, r.randint(0, 9))) + self.show(o + ".n", h + ".n")
+        s += ["%s := map[string]func(...string) func() string{\"j\": func(a ...string) func() string { return func() string { a[0] += \"!\"; return strings.Join(a, \"-\") } }}" % m]
+        k = self.fresh("k")
+        s += ["%s := []string{\"p\", \"q\"}" % k, "%s := %s[\"j\"](%s...)" % (k + "f", m, k)] + self.show(k + "f()") + self.show(k, "%s[\"j\"](\"z\")()" % m)
+        s += ["func(f func() int) { defer func() { out(%s, f()) }(); out(%s, f()) }(func() int { return %s.Add(1) })" % (self.tag(), self.tag(), o)]
+        return s
+
+    def s_arrays2(self):
+        """arrays of arrays, of structs and in structs: assignment, comparison, a call's argument and a channel's value are copies"""
+        r = self.r
+        self.f("array-values")
+        S = self.tname("S")
+        t = r.choice(INTS)
+        self.top += ["type %s struct {\n\tG [2][2]%s\n\tn string\n}" % (S, t), "func (s %s) Mut(i int) %s {\n\ts.G[i%%2][0]++\n\ts.n += \"m\"\n\treturn s\n}" % (S, S)]
+        a, b, c, p = self.fresh("a"), self.fresh("b"), self.fresh("c"), self.fresh("p")
+        s = ["%s := %s{G: [2][2]%s{{1, 2}, {%s, 4}}}" % (a, S, t, self.ex(t, 1).s), "%s := %s" % (b, a), "%s := &%s.G[1]" % (p, b), "%s[0]--" % p, "%s := %s.Mut(%d)" % (c, b, r.randint(0, 3))]
+        s += self.show(a, b, c, "%s == %s" % (a, b), "%s.G == %s.G" % (a, c), "%s.G[0] == %s.G[0]" % (a, b))
+        s += ["%s.G[0], %s.G[1] = %s.G[1], %s.G[0]" % (a, a, a, a), "%s := make(chan %s, 1)" % (a + "c", S), "%sc <- %s" % (a, a), "%s.G[1][1] = 9" % a] + self.show("(<-%sc).G" % a) + self.show(a)
+        s += ["%s := [...]%s{{n: \"x\"}, 2: {n: \"y\"}}" % (b + "s", S), "for _, e := range %ss { e.n += \"z\"; e.G[0][0] = 7 }" % b, "for i := range %ss { %ss[i].G[1][1] += %s(i) }" % (b, b, t)] + self.show(b + "s", "len(%ss)" % b)
+        return s
+
+    def s_goexit(self):
+        """runtime.Goexit runs the deferred calls and no recover sees it; a goroutine's panic recovered inside it"""
+        self.f("goexit")
+        d = self.fresh("d")
+        return ["%s := make(chan string, 4)" % d, "go func() {", "defer close(%s)" % d, "defer func() { %s <- fmt.Sprint(\"r\", recover()) }()" % d, "func() { defer func() { %s <- \"inner\" }(); %s }()" % (d, self.r.choice(["runtime.Goexit()", "panic(\"p\")", "return"])),
+                "%s <- \"after\"" % d, "}()", "for x := range %s { out(%s, x) }" % (d, self.tag())]
+
+    def s_strs2(self):
+        """bytes and strings shared or not, builders, runes ranged and counted, conversions of named byte types"""
+        r = self.r
+        self.f("string-values")
+        B = self.tname("B")
+        self.top += ["type %s []byte" % B, "func (b *%s) Write(p []byte) (int, error) {\n\t*b = append(*b, p...)\n\treturn len(p), nil\n}" % B]
+        a, b, c = self.fresh("a"), self.fresh("b"), self.fresh("c")
+        x = self.strlit()
+        s = ["%s := id(%s)" % (a, x), "%s := []byte(%s)" % (b, a), "for i := range %s { %s[i] ^= 0x20 }" % (b, b)] + self.show(a, "string(%s)" % b, "len([]rune(%s))" % a, "string([]rune(%s)) == %s" % (a, a))
+        s += ["var %s %s" % (c, B), "fmt.Fprintf(&%s, \"%%v,%%q\", %d, %s)" % (c, r.randint(-99, 99), a), "fmt.Fprint(&%s, %s)" % (c, self.strlit())] + self.show("string(%s)" % c, "strings.ToUpper(string(%s[:2]))" % c)
+        s += self.show("strings.Map(func(r rune) rune { if r == 'a' || r > 0x7f { return -1 }; return r + 1 }, %s)" % a, "strings.FieldsFunc(%s, func(r rune) bool { return r == 'b' || r == ' ' })" % self.strlit(), "strings.Compare(%s, %s)" % (a, self.strlit()))
+        return s
+
     def func(self, pure):
         r = self.r
         n = self.tname("f")
