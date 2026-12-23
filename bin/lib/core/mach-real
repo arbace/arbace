@@ -38,6 +38,7 @@ if [ -n "$expect" ]; then
   [ -d "$expect" ] || { echo "core-kernel asm-flat-real: no expected run at $expect" >&2; exit 2; }
   case $expect/ in "$w"/*) echo "core-kernel asm-flat-real: the expected run $expect is inside the work directory, which this run clears" >&2; exit 2 ;; esac
 else
+  [ -f "$exe" ] && [ -x "$exe" ] || { echo "core-kernel asm-flat-real: no executable at $exe" >&2; exit 2; }
   exe=$(realpath "$exe")
 fi
 [ -x "$flat" ] || { echo "core-kernel asm-flat-real: no evaluator at $flat (bin/lib/core/flat-build --ensure)" >&2; exit 2; }
@@ -67,7 +68,7 @@ run() {
   echo $? > "$d/status"; ms "$t0" > "$d/ms"
   (cd "$d/run" && find . -type f | sort | xargs -r sha256sum) > "$d/files"
 }
-bad=0 n=0
+bad=0 n=0 eq=0 rn=0 rb=0
 while IFS=$'\t' read -r -a f; do
   [ ${#f[@]} -ge 2 ] || continue
   case ${f[0]} in \#*) continue ;; esac
@@ -82,19 +83,28 @@ while IFS=$'\t' read -r -a f; do
   fi
   run flat "$name" "$in" "${args[@]}"
   c=$w/$name/cpu e=$w/$name/flat v=equal why=''
-  if [ -n "$expect" ] && [ ! -f "$c/inputs" ]; then v=inputs why="the expected run records no inputs for $name: not compared"
+  if [ -n "$expect" ] && [ ! -d "$expect/$name/cpu" ]; then v=inputs why="no expected run of $name in $expect: not compared"
+  elif [ -n "$expect" ] && [ ! -f "$c/inputs" ]; then v=inputs why="the expected run records no inputs for $name: not compared"
   elif [ -n "$expect" ] && ! cmp -s "$c/inputs" "$w/$name/inputs"; then
     v=inputs why="the expected run's inputs are not this case's, not compared: $(diff "$c/inputs" "$w/$name/inputs" | grep -m1 '^[<>]' | cut -c1-120)"
+  elif [ ! -f "$c/status" ] || [ ! -f "$c/out" ] || [ ! -f "$c/err" ] || [ ! -f "$c/files" ]; then
+    v=inputs why="the reference of $name lacks one of status, out, err, files: not compared"
   elif [ "$(cat "$e/status")" = 124 ]; then v=timeout why="the evaluator's run passed $limit s"
   elif grep -q '^flatrun: ' "$e/err"; then v=faults why=$(grep -m1 '^flatrun: ' "$e/err" | cut -c1-200)
-  elif [ "$(cat "$c/status")" != "$(cat "$e/status")" ]; then v=differs why="status $(cat "$e/status"), the processor's $(cat "$c/status")"
-  elif ! cmp -s "$c/out" "$e/out"; then v=differs why="stdout: $(cmp "$c/out" "$e/out" 2>&1 | head -1)"
-  elif ! cmp -s "$c/err" "$e/err"; then v=differs why="stderr: $(cmp "$c/err" "$e/err" 2>&1 | head -1)"
-  elif ! cmp -s "$c/files" "$e/files"; then v=differs why="the files left: $(diff "$c/files" "$e/files" | grep -m1 '^[<>]')"
+  else
+    # the reference compared: its status, output, errors and files' sums, in bytes and cases (main's harness rule 5)
+    rb=$((rb + $(cat "$c/status" "$c/out" "$c/err" "$c/files" | wc -c))); rn=$((rn + 1))
+    if [ "$(cat "$c/status")" != "$(cat "$e/status")" ]; then v=differs why="status $(cat "$e/status"), the processor's $(cat "$c/status")"
+    elif ! cmp -s "$c/out" "$e/out"; then v=differs why="stdout: $(cmp "$c/out" "$e/out" 2>&1 | head -1)"
+    elif ! cmp -s "$c/err" "$e/err"; then v=differs why="stderr: $(cmp "$c/err" "$e/err" 2>&1 | head -1)"
+    elif ! cmp -s "$c/files" "$e/files"; then v=differs why="the files left: $(diff "$c/files" "$e/files" | grep -m1 '^[<>]')"
+    fi
   fi
-  [ $v = equal ] || bad=1; n=$((n + 1))
-  printf '%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms")" "$(cat "$e/ms")" "$why" | tee -a "$w/rows.tsv"
+  if [ $v = equal ]; then eq=$((eq + 1)); else bad=1; fi; n=$((n + 1))
+  printf '%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms" 2>/dev/null || echo -)" "$(cat "$e/ms")" "$why" | tee -a "$w/rows.tsv"
 done < "$cases"
-echo "core-kernel asm-flat-real: $n cases, $(grep -c '^equal' "$w/rows.tsv" 2>/dev/null || echo 0) equal"
+echo "core-kernel asm-flat-real: $n cases, $eq equal; the reference compared in $rn cases, $rb bytes${expect:+ (from $expect)}"
+# a run that compared no reference judged nothing, whatever its rows say
+if [ "$rb" -eq 0 ]; then echo "core-kernel asm-flat-real: no reference compared" >&2; bad=1; fi
 [ "$n" -gt 0 ] || bad=1
 exit $bad
