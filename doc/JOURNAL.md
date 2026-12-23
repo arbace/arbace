@@ -2061,3 +2061,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** the thread and signal rows of amd64 on this processor at the merge (15, and 17 of the tip before, 0 failed); arm64's on the Mac's processor and riscv64's on the emulator (the scoped rows, 0 failed). Texts without threads or signals are main's byte for byte. Read by a non-author with probes of its own.
 - **Next, not in this branch:** Linux's auxiliary vector (mach-auxv-1223: musl's pthread_create on arm64 takes the page size from it); a call through a register refused for its target alone, not for all candidates together (undef-any-1223); a spin's budget (atomic-spin-1223).
 - **Owed:** the three flat steps whole, once, when the series is in.
+
+## 2026-12-23 14:16 UTC: The composed LLVM road's two older faults (llvm-left-1223)
+
+- **More than 32 atexit handlers or static objects crashed** (status 139): musl's own `__libc_calloc` is libc_calloc.c, which renames calloc and includes calloc.c, and our index of musl did not read the definitions of an included source. It does now (`arbace.c.musl/read-defs`), so musl's own function is linked. The row atexit-blocks.c (100 handlers, one registered by another) at both levels with its mutant; C++'s own program as the fixture `llvm-rt-atexit.ll`.
+- **`llvm.global_ctors` empty or with a null function:** an empty list is accepted; a null function ends the list, as LLVM's AsmPrinter writes it and clang 23.1.5's own program runs it.
+- **Judged:** the C row by the interpreter and compiled; the composed road's five fixtures and two controls and the C++ row; the direct road's three; the compile check of both namespaces. Read by the main session.
+- **Left:** `go/arbace/clib/ctypestest`'s committed node program still has the old name undefined: `bin/pyi-clib build ctypestest` at the final proofs. No C++ sample in test/cpp/runtime/samples, since the pinned IR pack would have to be recorded again (oracle tier).
