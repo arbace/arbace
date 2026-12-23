@@ -1,4 +1,4 @@
-; test/cpp/codegen/core-kept.cpp, forms bc16495a833ebdf0751d314c080e3a27f8d92a2437207501113277f1d8fc37be
+; test/cpp/codegen/core-kept.cpp, forms 223871c3beca49f0b897d552557c0e345abaaa8112ff3498c2226f8b418b7838
 source_filename = "core-kept.cpp"
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-alpine-linux-musl"
@@ -2365,7 +2365,7 @@ entry:
   %t2 = alloca ptr, align 8
   store ptr %a0, ptr %t1, align 8
   %t3 = load ptr, ptr %t1, align 8
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.34)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.47)
   %t4 = load ptr, ptr %t1, align 8
   store ptr %t4, ptr %t2, align 8
   br label %return
@@ -2647,7 +2647,7 @@ entry:
   %t2 = alloca ptr, align 8
   store ptr %a0, ptr %t1, align 8
   %t3 = load ptr, ptr %t1, align 8
-  store ptr @.str.35, ptr %t2, align 8
+  store ptr @.str.48, ptr %t2, align 8
   br label %return
 
 return:
@@ -2736,7 +2736,7 @@ entry:
   %t22 = call ptr @_ZN3cr11RcvRiEv(ptr %t19)
   %t23 = call i32 @_ZN3cr11fERKi(ptr %t22)
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.7, i32 %t23)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.36)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.18)
   br label %return
 
 return:
@@ -2954,7 +2954,7 @@ entry:
   %t4 = alloca [16 x i8], align 8
   store ptr %a0, ptr %t2, align 8
   %t3 = load ptr, ptr %t2, align 8
-  call void @_ZN3cr22S3C2EPKc(ptr %t1, ptr @.str.37)
+  call void @_ZN3cr22S3C2EPKc(ptr %t1, ptr @.str.49)
   br label %return
 
 return:
@@ -3195,7 +3195,7 @@ entry:
   %t2 = alloca ptr, align 8
   store ptr %a0, ptr %t1, align 8
   %t3 = load ptr, ptr %t1, align 8
-  store ptr @.str.37, ptr %t2, align 8
+  store ptr @.str.49, ptr %t2, align 8
   br label %return
 
 return:
@@ -3203,10 +3203,10 @@ return:
   ret ptr %t4
 }
 
-define i32 @_ZN3se13runEv() {
+define i32 @_ZN3se33runEv() {
 entry:
   %t1 = alloca i32, align 4
-  call void @_ZN3se13runIiNS_1OEEEvT_(i32 3)
+  call void @_ZN3se33runIiNS_1OEEEvT_(i32 3)
   store i32 0, ptr %t1, align 4
   br label %return
 
@@ -3215,7 +3215,7 @@ return:
   ret i32 %t2
 }
 
-define internal void @_ZN3se13runIiNS_1OEEEvT_(i32 %a0) {
+define internal void @_ZN3se33runIiNS_1OEEEvT_(i32 %a0) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -3226,159 +3226,2023 @@ entry:
   %t18 = alloca [8 x i8], align 4
   store i32 %a0, ptr %t1, align 4
   store i32 0, ptr %t2, align 4
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
   store i32 0, ptr %t3, align 4
   %t4 = getelementptr inbounds i8, ptr %t3, i64 4
   store i32 1, ptr %t4, align 4
   %t5 = getelementptr inbounds i8, ptr %t3, i64 8
   store i32 0, ptr %t5, align 4
-  %t6 = call i32 @_ZN3se11O1gERA3_Ki(ptr %t3)
+  %t6 = call i32 @_ZN3se31O1gERA3_Ki(ptr %t3)
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.7, i32 %t6)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
   store i32 0, ptr %t7, align 4
   %t8 = getelementptr inbounds i8, ptr %t7, i64 4
   call void @llvm.memset.p0.i64(ptr %t8, i8 0, i64 4, i1 false)
-  %t9 = call i32 @_ZN3se11O1hERA2_KNS_1SE(ptr %t7)
+  %t9 = call i32 @_ZN3se31O1hERA2_KNS_1SE(ptr %t7)
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.7, i32 %t9)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
   %t11 = sext i32 1 to i64
   store i64 %t11, ptr %t10, align 8
   %t12 = getelementptr inbounds i8, ptr %t10, i64 8
   %t13 = sext i32 2 to i64
   store i64 %t13, ptr %t12, align 8
-  %t14 = call i32 @_ZN3se11O1kERA2_Kl(ptr %t10)
+  %t14 = call i32 @_ZN3se31O1kERA2_Kl(ptr %t10)
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.7, i32 %t14)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
   store i32 1, ptr %t15, align 4
   %t16 = getelementptr inbounds i8, ptr %t15, i64 4
   store i32 2, ptr %t16, align 4
-  %t17 = call i32 @_ZN3se11O1mERA2_KNS_1PE(ptr %t15)
+  %t17 = call i32 @_ZN3se31O1mERA2_KNS_1PE(ptr %t15)
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.7, i32 %t17)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
   store i32 1, ptr %t18, align 4
   %t19 = getelementptr inbounds i8, ptr %t18, i64 4
   call void @llvm.memset.p0.i64(ptr %t19, i8 0, i64 4, i1 false)
-  %t20 = call i32 @_ZN3se11O1mERA2_KNS_1PE(ptr %t18)
+  %t20 = call i32 @_ZN3se31O1mERA2_KNS_1PE(ptr %t18)
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.7, i32 %t20)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
-  %t21 = call i32 @_ZN3se11O1nEi(i32 1)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.50)
+  %t21 = call i32 @_ZN3se31O1nEi(i32 1)
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.7, i32 %t21)
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.36)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.18)
   br label %return
 
 return:
   ret void
 }
 
-define i32 @main() {
+define i32 @_ZN2y43runEv() {
 entry:
   %t1 = alloca i32, align 4
-  %t22 = alloca i64, align 8
-  %t23 = alloca i32, align 4
+  %t2 = alloca [12 x i8], align 4
+  %t3 = alloca ptr, align 8
+  %t9 = alloca ptr, align 8
+  %t10 = alloca ptr, align 8
+  %t16 = alloca ptr, align 8
+  %t17 = alloca ptr, align 8
+  %t18 = alloca ptr, align 8
+  %t111 = alloca i64, align 8
+  %t112 = alloca i64, align 8
+  %t117 = alloca i64, align 8
+  %t118 = alloca { i64, i64 }, align 8
+  %t122 = alloca { i64, i64 }, align 8
+  %t185 = alloca i64, align 8
+  %t200 = alloca ptr, align 8
+  call void @_ZN2y41BC2Ev(ptr %t2)
+  %t6 = icmp eq ptr %t2, null
+  br i1 %t6, label %cast.end5, label %cast.notnull4
+
+cast.notnull4:
+  %t7 = getelementptr inbounds i8, ptr %t2, i64 4
+  br label %cast.end5
+
+cast.end5:
+  %t8 = phi ptr [ %t7, %cast.notnull4 ], [ null, %entry ]
+  store ptr %t8, ptr %t3, align 8
+  store ptr %t2, ptr %t9, align 8
+  %t13 = icmp eq ptr %t2, null
+  br i1 %t13, label %cast.end12, label %cast.notnull11
+
+cast.notnull11:
+  %t14 = getelementptr inbounds i8, ptr %t2, i64 4
+  br label %cast.end12
+
+cast.end12:
+  %t15 = phi ptr [ %t14, %cast.notnull11 ], [ null, %cast.end5 ]
+  store ptr %t15, ptr %t10, align 8
+  store ptr %t2, ptr %t16, align 8
+  store ptr null, ptr %t17, align 8
+  store ptr null, ptr %t18, align 8
+  %t19 = load ptr, ptr %t3, align 8
+  %t20 = load ptr, ptr %t9, align 8
+  %t23 = icmp eq ptr %t20, null
+  br i1 %t23, label %cast.end22, label %cast.notnull21
+
+cast.notnull21:
+  %t24 = getelementptr inbounds i8, ptr %t20, i64 4
+  br label %cast.end22
+
+cast.end22:
+  %t25 = phi ptr [ %t24, %cast.notnull21 ], [ null, %cast.end12 ]
+  %t26 = icmp eq ptr %t19, %t25
+  %t27 = zext i1 %t26 to i32
+  %t28 = load ptr, ptr %t9, align 8
+  %t31 = icmp eq ptr %t28, null
+  br i1 %t31, label %cast.end30, label %cast.notnull29
+
+cast.notnull29:
+  %t32 = getelementptr inbounds i8, ptr %t28, i64 4
+  br label %cast.end30
+
+cast.end30:
+  %t33 = phi ptr [ %t32, %cast.notnull29 ], [ null, %cast.end22 ]
+  %t34 = load ptr, ptr %t3, align 8
+  %t35 = icmp eq ptr %t33, %t34
+  %t36 = zext i1 %t35 to i32
+  %t37 = load ptr, ptr %t10, align 8
+  %t38 = load ptr, ptr %t9, align 8
+  %t41 = icmp eq ptr %t38, null
+  br i1 %t41, label %cast.end40, label %cast.notnull39
+
+cast.notnull39:
+  %t42 = getelementptr inbounds i8, ptr %t38, i64 4
+  br label %cast.end40
+
+cast.end40:
+  %t43 = phi ptr [ %t42, %cast.notnull39 ], [ null, %cast.end30 ]
+  %t44 = icmp eq ptr %t37, %t43
+  %t45 = zext i1 %t44 to i32
+  %t46 = load ptr, ptr %t9, align 8
+  %t49 = icmp eq ptr %t46, null
+  br i1 %t49, label %cast.end48, label %cast.notnull47
+
+cast.notnull47:
+  %t50 = getelementptr inbounds i8, ptr %t46, i64 4
+  br label %cast.end48
+
+cast.end48:
+  %t51 = phi ptr [ %t50, %cast.notnull47 ], [ null, %cast.end40 ]
+  %t52 = load ptr, ptr %t10, align 8
+  %t53 = icmp eq ptr %t51, %t52
+  %t54 = zext i1 %t53 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.4, i32 %t27, i32 %t36, i32 %t45, i32 %t54)
+  %t55 = load ptr, ptr %t3, align 8
+  %t56 = load ptr, ptr %t9, align 8
+  %t57 = call i32 @_ZN2y42ltIPNS_1AEPNS_1BEEEiT_T0_(ptr %t55, ptr %t56)
+  %t58 = load ptr, ptr %t9, align 8
+  %t59 = load ptr, ptr %t3, align 8
+  %t60 = call i32 @_ZN2y42ltIPNS_1BEPNS_1AEEEiT_T0_(ptr %t58, ptr %t59)
+  %t61 = load ptr, ptr %t16, align 8
+  %t62 = load ptr, ptr %t9, align 8
+  %t63 = call i32 @_ZN2y42ltIPNS_1ZEPNS_1BEEEiT_T0_(ptr %t61, ptr %t62)
+  %t64 = load ptr, ptr %t9, align 8
+  %t65 = load ptr, ptr %t16, align 8
+  %t66 = call i32 @_ZN2y42ltIPNS_1BEPNS_1ZEEEiT_T0_(ptr %t64, ptr %t65)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.4, i32 %t57, i32 %t60, i32 %t63, i32 %t66)
+  %t67 = load ptr, ptr %t17, align 8
+  %t70 = icmp eq ptr %t67, null
+  br i1 %t70, label %cast.end69, label %cast.notnull68
+
+cast.notnull68:
+  %t71 = getelementptr inbounds i8, ptr %t67, i64 4
+  br label %cast.end69
+
+cast.end69:
+  %t72 = phi ptr [ %t71, %cast.notnull68 ], [ null, %cast.end48 ]
+  %t73 = load ptr, ptr %t18, align 8
+  %t74 = icmp eq ptr %t72, %t73
+  %t75 = zext i1 %t74 to i32
+  %t76 = load ptr, ptr %t18, align 8
+  %t77 = load ptr, ptr %t17, align 8
+  %t80 = icmp eq ptr %t77, null
+  br i1 %t80, label %cast.end79, label %cast.notnull78
+
+cast.notnull78:
+  %t81 = getelementptr inbounds i8, ptr %t77, i64 4
+  br label %cast.end79
+
+cast.end79:
+  %t82 = phi ptr [ %t81, %cast.notnull78 ], [ null, %cast.end69 ]
+  %t83 = icmp eq ptr %t76, %t82
+  %t84 = zext i1 %t83 to i32
+  %t85 = load ptr, ptr %t9, align 8
+  %t88 = icmp eq ptr %t85, null
+  br i1 %t88, label %cast.end87, label %cast.notnull86
+
+cast.notnull86:
+  %t89 = getelementptr inbounds i8, ptr %t85, i64 4
+  br label %cast.end87
+
+cast.end87:
+  %t90 = phi ptr [ %t89, %cast.notnull86 ], [ null, %cast.end79 ]
+  %t91 = load ptr, ptr %t18, align 8
+  %t92 = icmp eq ptr %t90, %t91
+  %t93 = zext i1 %t92 to i32
+  %t94 = load ptr, ptr %t17, align 8
+  %t97 = icmp eq ptr %t94, null
+  br i1 %t97, label %cast.end96, label %cast.notnull95
+
+cast.notnull95:
+  %t98 = getelementptr inbounds i8, ptr %t94, i64 4
+  br label %cast.end96
+
+cast.end96:
+  %t99 = phi ptr [ %t98, %cast.notnull95 ], [ null, %cast.end87 ]
+  %t100 = load ptr, ptr %t3, align 8
+  %t101 = icmp eq ptr %t99, %t100
+  %t102 = zext i1 %t101 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.4, i32 %t75, i32 %t84, i32 %t93, i32 %t102)
+  %t103 = load ptr, ptr %t3, align 8
+  %t104 = load ptr, ptr %t9, align 8
+  %t105 = icmp eq ptr %t103, %t104
+  %t106 = zext i1 %t105 to i32
+  %t107 = load ptr, ptr %t9, align 8
+  %t108 = load ptr, ptr %t3, align 8
+  %t109 = icmp eq ptr %t107, %t108
+  %t110 = zext i1 %t109 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t106, i32 %t110)
+  store i64 0, ptr %t111, align 8
+  %t113 = load i64, ptr %t111, align 8
+  %t114 = icmp eq i64 %t113, -1
+  %t115 = add i64 %t113, 4
+  %t116 = select i1 %t114, i64 -1, i64 %t115
+  store i64 %t116, ptr %t112, align 8
+  store i64 8, ptr %t117, align 8
+  %t119 = ptrtoint ptr @_ZN2y41A1fEv to i64
+  %t120 = insertvalue { i64, i64 } poison, i64 %t119, 0
+  %t121 = insertvalue { i64, i64 } %t120, i64 0, 1
+  store { i64, i64 } %t121, ptr %t118, align 8
+  %t123 = load { i64, i64 }, ptr %t118, align 8
+  %t124 = extractvalue { i64, i64 } %t123, 1
+  %t125 = add i64 %t124, 4
+  %t126 = insertvalue { i64, i64 } %t123, i64 %t125, 1
+  store { i64, i64 } %t126, ptr %t122, align 8
+  %t127 = load i64, ptr %t111, align 8
+  %t128 = icmp eq i64 %t127, -1
+  %t129 = add i64 %t127, 4
+  %t130 = select i1 %t128, i64 -1, i64 %t129
+  %t131 = load i64, ptr %t112, align 8
+  %t132 = icmp eq i64 %t130, %t131
+  %t133 = zext i1 %t132 to i32
+  %t134 = load i64, ptr %t112, align 8
+  %t135 = load i64, ptr %t111, align 8
+  %t136 = icmp eq i64 %t135, -1
+  %t137 = add i64 %t135, 4
+  %t138 = select i1 %t136, i64 -1, i64 %t137
+  %t139 = icmp eq i64 %t134, %t138
+  %t140 = zext i1 %t139 to i32
+  %t141 = load i64, ptr %t111, align 8
+  %t142 = icmp eq i64 %t141, -1
+  %t143 = add i64 %t141, 4
+  %t144 = select i1 %t142, i64 -1, i64 %t143
+  %t145 = load i64, ptr %t117, align 8
+  %t146 = icmp eq i64 %t144, %t145
+  %t147 = zext i1 %t146 to i32
+  %t148 = load i64, ptr %t117, align 8
+  %t149 = load i64, ptr %t111, align 8
+  %t150 = icmp eq i64 %t149, -1
+  %t151 = add i64 %t149, 4
+  %t152 = select i1 %t150, i64 -1, i64 %t151
+  %t153 = icmp ne i64 %t148, %t152
+  %t154 = zext i1 %t153 to i32
+  %t155 = load { i64, i64 }, ptr %t118, align 8
+  %t156 = extractvalue { i64, i64 } %t155, 1
+  %t157 = add i64 %t156, 4
+  %t158 = insertvalue { i64, i64 } %t155, i64 %t157, 1
+  %t159 = load { i64, i64 }, ptr %t122, align 8
+  %t160 = extractvalue { i64, i64 } %t158, 0
+  %t161 = extractvalue { i64, i64 } %t159, 0
+  %t162 = extractvalue { i64, i64 } %t158, 1
+  %t163 = extractvalue { i64, i64 } %t159, 1
+  %t164 = icmp eq i64 %t160, %t161
+  %t165 = icmp eq i64 %t160, 0
+  %t166 = icmp eq i64 %t162, %t163
+  %t167 = or i1 %t165, %t166
+  %t168 = and i1 %t164, %t167
+  %t169 = zext i1 %t168 to i32
+  %t170 = load { i64, i64 }, ptr %t122, align 8
+  %t171 = load { i64, i64 }, ptr %t118, align 8
+  %t172 = extractvalue { i64, i64 } %t171, 1
+  %t173 = add i64 %t172, 4
+  %t174 = insertvalue { i64, i64 } %t171, i64 %t173, 1
+  %t175 = extractvalue { i64, i64 } %t170, 0
+  %t176 = extractvalue { i64, i64 } %t174, 0
+  %t177 = extractvalue { i64, i64 } %t170, 1
+  %t178 = extractvalue { i64, i64 } %t174, 1
+  %t179 = icmp eq i64 %t175, %t176
+  %t180 = icmp eq i64 %t175, 0
+  %t181 = icmp eq i64 %t177, %t178
+  %t182 = or i1 %t180, %t181
+  %t183 = and i1 %t179, %t182
+  %t184 = zext i1 %t183 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.8, i32 %t133, i32 %t140, i32 %t147, i32 %t154, i32 %t169, i32 %t184)
+  store i64 -1, ptr %t185, align 8
+  %t186 = load i64, ptr %t185, align 8
+  %t187 = icmp eq i64 %t186, -1
+  %t188 = add i64 %t186, 4
+  %t189 = select i1 %t187, i64 -1, i64 %t188
+  %t190 = load i64, ptr %t117, align 8
+  %t191 = icmp eq i64 %t189, %t190
+  %t192 = zext i1 %t191 to i32
+  %t193 = load i64, ptr %t117, align 8
+  %t194 = load i64, ptr %t185, align 8
+  %t195 = icmp eq i64 %t194, -1
+  %t196 = add i64 %t194, 4
+  %t197 = select i1 %t195, i64 -1, i64 %t196
+  %t198 = icmp eq i64 %t193, %t197
+  %t199 = zext i1 %t198 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t192, i32 %t199)
+  store ptr null, ptr %t200, align 8
+  %t201 = load ptr, ptr %t200, align 8
+  %t202 = ptrtoint ptr null to i64
+  %t203 = trunc i64 %t202 to i32
+  %t204 = ptrtoint ptr null to i64
+  %t205 = trunc i64 %t204 to i32
+  %t206 = load ptr, ptr %t200, align 8
+  %t207 = ptrtoint ptr null to i64
+  %t208 = trunc i64 %t207 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.1, i32 %t203, i32 %t205, i32 %t208)
   store i32 0, ptr %t1, align 4
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.12)
-  %t2 = call i32 @_ZN3bf13runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.13)
-  %t3 = call i32 @_ZN3dg13runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.14)
-  %t4 = call i32 @_ZN3bi23runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.15)
-  %t5 = call i32 @_ZN3op53runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.16)
-  %t6 = call i32 @_ZN3op63runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.17)
-  %t7 = call i32 @_ZN3mp13runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.18)
-  %t8 = call i32 @_ZN3bc93runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.19)
-  %t9 = call i32 @_ZN3pk93runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.20)
-  %t10 = call i32 @_ZN3bd33runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.21)
-  %t11 = call i32 @_ZN3va23runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.22)
-  %t12 = call i32 @_ZN3cv13runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.23)
-  %t13 = call i32 @_ZN3uc13runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.24)
-  %t14 = call i32 @_ZN3cm23runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.25)
-  %t15 = call i32 @_ZN3tt13runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.26)
-  %t16 = call i32 @_ZN3sl23runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.27)
-  %t17 = call i32 @_ZN3fc13runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.28)
-  %t18 = call i32 @_ZN3da13runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.29)
-  %t19 = call i32 @_ZN3cr13runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.30)
-  %t20 = call i32 @_ZN3cr23runEv()
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.31)
-  %t21 = call i32 @_ZN3se13runEv()
-  store i64 -3750763034362895579, ptr %t22, align 8
-  store i32 0, ptr %t23, align 4
-  br label %for.cond24
-
-for.cond24:
-  %t28 = load i32, ptr %t23, align 4
-  %t29 = icmp slt i32 %t28, 9
-  br i1 %t29, label %for.body25, label %for.end27
-
-for.body25:
-  %t30 = load i64, ptr %t22, align 8
-  %t31 = load i32, ptr %t23, align 4
-  %t32 = zext i32 %t31 to i64
-  %t33 = xor i64 %t30, %t32
-  %t34 = mul i64 %t33, 1099511628211
-  store i64 %t34, ptr %t22, align 8
-  br label %for.inc26
-
-for.inc26:
-  %t35 = load i32, ptr %t23, align 4
-  %t36 = add nsw i32 %t35, 1
-  store i32 %t36, ptr %t23, align 4
-  br label %for.cond24
-
-for.end27:
-  %t37 = load i64, ptr %t22, align 8
-  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.32, i64 %t37)
   br label %return
 
 return:
-  %t38 = load i32, ptr %t1, align 4
-  ret i32 %t38
+  %t209 = load i32, ptr %t1, align 4
+  ret i32 %t209
 }
 
-@.str.12 = private unnamed_addr constant [5 x i8] c"bf1\0A\00", align 1
-@.str.13 = private unnamed_addr constant [5 x i8] c"dg1\0A\00", align 1
-@.str.14 = private unnamed_addr constant [5 x i8] c"bi2\0A\00", align 1
-@.str.15 = private unnamed_addr constant [5 x i8] c"op5\0A\00", align 1
-@.str.16 = private unnamed_addr constant [5 x i8] c"op6\0A\00", align 1
-@.str.17 = private unnamed_addr constant [5 x i8] c"mp1\0A\00", align 1
-@.str.18 = private unnamed_addr constant [5 x i8] c"bc9\0A\00", align 1
-@.str.19 = private unnamed_addr constant [5 x i8] c"pk9\0A\00", align 1
-@.str.20 = private unnamed_addr constant [5 x i8] c"bd3\0A\00", align 1
-@.str.21 = private unnamed_addr constant [5 x i8] c"va2\0A\00", align 1
-@.str.22 = private unnamed_addr constant [5 x i8] c"cv1\0A\00", align 1
-@.str.23 = private unnamed_addr constant [5 x i8] c"uc1\0A\00", align 1
-@.str.24 = private unnamed_addr constant [5 x i8] c"cm2\0A\00", align 1
-@.str.25 = private unnamed_addr constant [5 x i8] c"tt1\0A\00", align 1
-@.str.26 = private unnamed_addr constant [5 x i8] c"sl2\0A\00", align 1
-@.str.27 = private unnamed_addr constant [5 x i8] c"fc1\0A\00", align 1
-@.str.28 = private unnamed_addr constant [5 x i8] c"da1\0A\00", align 1
-@.str.29 = private unnamed_addr constant [5 x i8] c"cr1\0A\00", align 1
-@.str.30 = private unnamed_addr constant [5 x i8] c"cr2\0A\00", align 1
-@.str.31 = private unnamed_addr constant [5 x i8] c"se1\0A\00", align 1
-@.str.32 = private unnamed_addr constant [4 x i8] c"%x\0A\00", align 1
+define linkonce_odr void @_ZN2y41BC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  call void @_ZN2y41ZC2Ev(ptr %t2)
+  %t3 = getelementptr inbounds i8, ptr %t2, i64 4
+  call void @_ZN2y41AC2Ev(ptr %t3)
+  %t4 = getelementptr inbounds i8, ptr %t2, i64 8
+  store i32 5, ptr %t4, align 4
+  br label %return
+
+return:
+  ret void
+}
+
+define linkonce_odr i32 @_ZN2y42ltIPNS_1AEPNS_1BEEEiT_T0_(ptr %a0, ptr %a1) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca ptr, align 8
+  %t3 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store ptr %a1, ptr %t2, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t5 = load ptr, ptr %t2, align 8
+  %t8 = icmp eq ptr %t5, null
+  br i1 %t8, label %cast.end7, label %cast.notnull6
+
+cast.notnull6:
+  %t9 = getelementptr inbounds i8, ptr %t5, i64 4
+  br label %cast.end7
+
+cast.end7:
+  %t10 = phi ptr [ %t9, %cast.notnull6 ], [ null, %entry ]
+  %t11 = icmp ult ptr %t4, %t10
+  %t12 = zext i1 %t11 to i32
+  %t13 = mul nsw i32 %t12, 8
+  %t14 = load ptr, ptr %t1, align 8
+  %t15 = load ptr, ptr %t2, align 8
+  %t18 = icmp eq ptr %t15, null
+  br i1 %t18, label %cast.end17, label %cast.notnull16
+
+cast.notnull16:
+  %t19 = getelementptr inbounds i8, ptr %t15, i64 4
+  br label %cast.end17
+
+cast.end17:
+  %t20 = phi ptr [ %t19, %cast.notnull16 ], [ null, %cast.end7 ]
+  %t21 = icmp ule ptr %t14, %t20
+  %t22 = zext i1 %t21 to i32
+  %t23 = mul nsw i32 %t22, 4
+  %t24 = add nsw i32 %t13, %t23
+  %t25 = load ptr, ptr %t1, align 8
+  %t26 = load ptr, ptr %t2, align 8
+  %t29 = icmp eq ptr %t26, null
+  br i1 %t29, label %cast.end28, label %cast.notnull27
+
+cast.notnull27:
+  %t30 = getelementptr inbounds i8, ptr %t26, i64 4
+  br label %cast.end28
+
+cast.end28:
+  %t31 = phi ptr [ %t30, %cast.notnull27 ], [ null, %cast.end17 ]
+  %t32 = icmp eq ptr %t25, %t31
+  %t33 = zext i1 %t32 to i32
+  %t34 = mul nsw i32 %t33, 2
+  %t35 = add nsw i32 %t24, %t34
+  %t36 = load ptr, ptr %t1, align 8
+  %t37 = load ptr, ptr %t2, align 8
+  %t40 = icmp eq ptr %t37, null
+  br i1 %t40, label %cast.end39, label %cast.notnull38
+
+cast.notnull38:
+  %t41 = getelementptr inbounds i8, ptr %t37, i64 4
+  br label %cast.end39
+
+cast.end39:
+  %t42 = phi ptr [ %t41, %cast.notnull38 ], [ null, %cast.end28 ]
+  %t43 = icmp ne ptr %t36, %t42
+  %t44 = zext i1 %t43 to i32
+  %t45 = add nsw i32 %t35, %t44
+  store i32 %t45, ptr %t3, align 4
+  br label %return
+
+return:
+  %t46 = load i32, ptr %t3, align 4
+  ret i32 %t46
+}
+
+define linkonce_odr i32 @_ZN2y42ltIPNS_1BEPNS_1AEEEiT_T0_(ptr %a0, ptr %a1) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca ptr, align 8
+  %t3 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store ptr %a1, ptr %t2, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t7 = icmp eq ptr %t4, null
+  br i1 %t7, label %cast.end6, label %cast.notnull5
+
+cast.notnull5:
+  %t8 = getelementptr inbounds i8, ptr %t4, i64 4
+  br label %cast.end6
+
+cast.end6:
+  %t9 = phi ptr [ %t8, %cast.notnull5 ], [ null, %entry ]
+  %t10 = load ptr, ptr %t2, align 8
+  %t11 = icmp ult ptr %t9, %t10
+  %t12 = zext i1 %t11 to i32
+  %t13 = mul nsw i32 %t12, 8
+  %t14 = load ptr, ptr %t1, align 8
+  %t17 = icmp eq ptr %t14, null
+  br i1 %t17, label %cast.end16, label %cast.notnull15
+
+cast.notnull15:
+  %t18 = getelementptr inbounds i8, ptr %t14, i64 4
+  br label %cast.end16
+
+cast.end16:
+  %t19 = phi ptr [ %t18, %cast.notnull15 ], [ null, %cast.end6 ]
+  %t20 = load ptr, ptr %t2, align 8
+  %t21 = icmp ule ptr %t19, %t20
+  %t22 = zext i1 %t21 to i32
+  %t23 = mul nsw i32 %t22, 4
+  %t24 = add nsw i32 %t13, %t23
+  %t25 = load ptr, ptr %t1, align 8
+  %t28 = icmp eq ptr %t25, null
+  br i1 %t28, label %cast.end27, label %cast.notnull26
+
+cast.notnull26:
+  %t29 = getelementptr inbounds i8, ptr %t25, i64 4
+  br label %cast.end27
+
+cast.end27:
+  %t30 = phi ptr [ %t29, %cast.notnull26 ], [ null, %cast.end16 ]
+  %t31 = load ptr, ptr %t2, align 8
+  %t32 = icmp eq ptr %t30, %t31
+  %t33 = zext i1 %t32 to i32
+  %t34 = mul nsw i32 %t33, 2
+  %t35 = add nsw i32 %t24, %t34
+  %t36 = load ptr, ptr %t1, align 8
+  %t39 = icmp eq ptr %t36, null
+  br i1 %t39, label %cast.end38, label %cast.notnull37
+
+cast.notnull37:
+  %t40 = getelementptr inbounds i8, ptr %t36, i64 4
+  br label %cast.end38
+
+cast.end38:
+  %t41 = phi ptr [ %t40, %cast.notnull37 ], [ null, %cast.end27 ]
+  %t42 = load ptr, ptr %t2, align 8
+  %t43 = icmp ne ptr %t41, %t42
+  %t44 = zext i1 %t43 to i32
+  %t45 = add nsw i32 %t35, %t44
+  store i32 %t45, ptr %t3, align 4
+  br label %return
+
+return:
+  %t46 = load i32, ptr %t3, align 4
+  ret i32 %t46
+}
+
+define linkonce_odr i32 @_ZN2y42ltIPNS_1ZEPNS_1BEEEiT_T0_(ptr %a0, ptr %a1) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca ptr, align 8
+  %t3 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store ptr %a1, ptr %t2, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t5 = load ptr, ptr %t2, align 8
+  %t6 = icmp ult ptr %t4, %t5
+  %t7 = zext i1 %t6 to i32
+  %t8 = mul nsw i32 %t7, 8
+  %t9 = load ptr, ptr %t1, align 8
+  %t10 = load ptr, ptr %t2, align 8
+  %t11 = icmp ule ptr %t9, %t10
+  %t12 = zext i1 %t11 to i32
+  %t13 = mul nsw i32 %t12, 4
+  %t14 = add nsw i32 %t8, %t13
+  %t15 = load ptr, ptr %t1, align 8
+  %t16 = load ptr, ptr %t2, align 8
+  %t17 = icmp eq ptr %t15, %t16
+  %t18 = zext i1 %t17 to i32
+  %t19 = mul nsw i32 %t18, 2
+  %t20 = add nsw i32 %t14, %t19
+  %t21 = load ptr, ptr %t1, align 8
+  %t22 = load ptr, ptr %t2, align 8
+  %t23 = icmp ne ptr %t21, %t22
+  %t24 = zext i1 %t23 to i32
+  %t25 = add nsw i32 %t20, %t24
+  store i32 %t25, ptr %t3, align 4
+  br label %return
+
+return:
+  %t26 = load i32, ptr %t3, align 4
+  ret i32 %t26
+}
+
+define linkonce_odr i32 @_ZN2y42ltIPNS_1BEPNS_1ZEEEiT_T0_(ptr %a0, ptr %a1) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca ptr, align 8
+  %t3 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store ptr %a1, ptr %t2, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t5 = load ptr, ptr %t2, align 8
+  %t6 = icmp ult ptr %t4, %t5
+  %t7 = zext i1 %t6 to i32
+  %t8 = mul nsw i32 %t7, 8
+  %t9 = load ptr, ptr %t1, align 8
+  %t10 = load ptr, ptr %t2, align 8
+  %t11 = icmp ule ptr %t9, %t10
+  %t12 = zext i1 %t11 to i32
+  %t13 = mul nsw i32 %t12, 4
+  %t14 = add nsw i32 %t8, %t13
+  %t15 = load ptr, ptr %t1, align 8
+  %t16 = load ptr, ptr %t2, align 8
+  %t17 = icmp eq ptr %t15, %t16
+  %t18 = zext i1 %t17 to i32
+  %t19 = mul nsw i32 %t18, 2
+  %t20 = add nsw i32 %t14, %t19
+  %t21 = load ptr, ptr %t1, align 8
+  %t22 = load ptr, ptr %t2, align 8
+  %t23 = icmp ne ptr %t21, %t22
+  %t24 = zext i1 %t23 to i32
+  %t25 = add nsw i32 %t20, %t24
+  store i32 %t25, ptr %t3, align 4
+  br label %return
+
+return:
+  %t26 = load i32, ptr %t3, align 4
+  ret i32 %t26
+}
+
+define linkonce_odr i32 @_ZN2y41A1fEv(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  %t3 = load ptr, ptr %t1, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t5 = load i32, ptr %t4, align 4
+  store i32 %t5, ptr %t2, align 4
+  br label %return
+
+return:
+  %t6 = load i32, ptr %t2, align 4
+  ret i32 %t6
+}
+
+define i32 @_ZN2y31fEPA3_Ki(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 1, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define i32 @_ZN2y31fEPKv(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 2, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define i32 @_ZN2y31gEPKPKi(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 3, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define i32 @_ZN2y31gEPKv(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 4, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define i32 @_ZN2y31hEMNS_1AEKi(i64 %a0) {
+entry:
+  %t1 = alloca i64, align 8
+  %t2 = alloca i32, align 4
+  store i64 %a0, ptr %t1, align 8
+  store i32 5, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define i32 @_ZN2y31hEb(i1 %a0) {
+entry:
+  %t1 = alloca i8, align 1
+  %t3 = alloca i32, align 4
+  %t2 = zext i1 %a0 to i8
+  store i8 %t2, ptr %t1, align 1
+  store i32 6, ptr %t3, align 4
+  br label %return
+
+return:
+  %t4 = load i32, ptr %t3, align 4
+  ret i32 %t4
+}
+
+define i32 @_ZN2y33runEv() {
+entry:
+  %t1 = alloca i32, align 4
+  %t2 = alloca [12 x i8], align 4
+  %t3 = alloca ptr, align 8
+  %t9 = alloca ptr, align 8
+  %t10 = alloca i32, align 4
+  %t11 = alloca [12 x i8], align 4
+  %t14 = alloca ptr, align 8
+  %t15 = alloca i64, align 8
+  %t16 = alloca i64, align 8
+  %t21 = alloca { i64, i64 }, align 8
+  %t25 = alloca { i64, i64 }, align 8
+  %t29 = alloca { i64, i64 }, align 8
+  %t33 = alloca i64, align 8
+  %t34 = alloca ptr, align 8
+  %t35 = alloca ptr, align 8
+  %t36 = alloca ptr, align 8
+  %t190 = alloca ptr, align 8
+  %t212 = alloca i64, align 8
+  call void @_ZN2y31BC2Ev(ptr %t2)
+  %t6 = icmp eq ptr %t2, null
+  br i1 %t6, label %cast.end5, label %cast.notnull4
+
+cast.notnull4:
+  %t7 = getelementptr inbounds i8, ptr %t2, i64 4
+  br label %cast.end5
+
+cast.end5:
+  %t8 = phi ptr [ %t7, %cast.notnull4 ], [ null, %entry ]
+  store ptr %t8, ptr %t3, align 8
+  store ptr %t2, ptr %t9, align 8
+  store i32 1, ptr %t10, align 4
+  store i32 1, ptr %t11, align 4
+  %t12 = getelementptr inbounds i8, ptr %t11, i64 4
+  store i32 2, ptr %t12, align 4
+  %t13 = getelementptr inbounds i8, ptr %t11, i64 8
+  store i32 3, ptr %t13, align 4
+  store ptr %t10, ptr %t14, align 8
+  store i64 0, ptr %t15, align 8
+  %t17 = load i64, ptr %t15, align 8
+  %t18 = icmp eq i64 %t17, -1
+  %t19 = add i64 %t17, 4
+  %t20 = select i1 %t18, i64 -1, i64 %t19
+  store i64 %t20, ptr %t16, align 8
+  %t22 = ptrtoint ptr @_ZN2y31A1fEv to i64
+  %t23 = insertvalue { i64, i64 } poison, i64 %t22, 0
+  %t24 = insertvalue { i64, i64 } %t23, i64 0, 1
+  store { i64, i64 } %t24, ptr %t21, align 8
+  %t26 = ptrtoint ptr @_ZN2y31B1hEv to i64
+  %t27 = insertvalue { i64, i64 } poison, i64 %t26, 0
+  %t28 = insertvalue { i64, i64 } %t27, i64 0, 1
+  store { i64, i64 } %t28, ptr %t25, align 8
+  %t30 = ptrtoint ptr @_ZNK2y31A1gEv to i64
+  %t31 = insertvalue { i64, i64 } poison, i64 %t30, 0
+  %t32 = insertvalue { i64, i64 } %t31, i64 0, 1
+  store { i64, i64 } %t32, ptr %t29, align 8
+  store i64 -1, ptr %t33, align 8
+  store ptr %t11, ptr %t34, align 8
+  store ptr %t11, ptr %t35, align 8
+  store ptr %t14, ptr %t36, align 8
+  %t37 = call i32 @_ZN2y31fEPA3_Ki(ptr %t11)
+  %t38 = call i32 @_ZN2y31gEPKPKi(ptr %t14)
+  %t39 = call i32 @_ZN2y31hEMNS_1AEKi(i64 0)
+  %t40 = load ptr, ptr %t34, align 8
+  %t41 = sext i32 1 to i64
+  %t42 = getelementptr inbounds i32, ptr %t40, i64 %t41
+  %t43 = load i32, ptr %t42, align 4
+  %t44 = load ptr, ptr %t35, align 8
+  %t45 = sext i32 2 to i64
+  %t46 = getelementptr inbounds i32, ptr %t44, i64 %t45
+  %t47 = load i32, ptr %t46, align 4
+  %t48 = add nsw i32 %t43, %t47
+  %t49 = load ptr, ptr %t36, align 8
+  %t50 = load ptr, ptr %t49, align 8
+  %t51 = load i32, ptr %t50, align 4
+  %t52 = add nsw i32 %t48, %t51
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.4, i32 %t37, i32 %t38, i32 %t39, i32 %t52)
+  %t53 = load i64, ptr %t16, align 8
+  %t54 = getelementptr inbounds i8, ptr %t2, i64 %t53
+  %t55 = load i32, ptr %t54, align 4
+  %t59 = load i32, ptr %t10, align 4
+  %t60 = icmp ne i32 %t59, 0
+  br i1 %t60, label %cond.true56, label %cond.false57
+
+cond.true56:
+  %t61 = load { i64, i64 }, ptr %t21, align 8
+  %t62 = extractvalue { i64, i64 } %t61, 1
+  %t63 = add i64 %t62, 4
+  %t64 = insertvalue { i64, i64 } %t61, i64 %t63, 1
+  br label %cond.end58
+
+cond.false57:
+  %t65 = load { i64, i64 }, ptr %t25, align 8
+  br label %cond.end58
+
+cond.end58:
+  %t66 = phi { i64, i64 } [ %t64, %cond.true56 ], [ %t65, %cond.false57 ]
+  %t67 = extractvalue { i64, i64 } %t66, 0
+  %t68 = extractvalue { i64, i64 } %t66, 1
+  %t69 = getelementptr inbounds i8, ptr %t2, i64 %t68
+  %t70 = and i64 %t67, 1
+  %t71 = icmp ne i64 %t70, 0
+  br i1 %t71, label %memptr.virtual72, label %memptr.nonvirtual73
+
+memptr.virtual72:
+  %t75 = load ptr, ptr %t69, align 8
+  %t76 = sub i64 %t67, 1
+  %t77 = getelementptr i8, ptr %t75, i64 %t76
+  %t78 = load ptr, ptr %t77, align 8
+  br label %memptr.end74
+
+memptr.nonvirtual73:
+  %t79 = inttoptr i64 %t67 to ptr
+  br label %memptr.end74
+
+memptr.end74:
+  %t80 = phi ptr [ %t78, %memptr.virtual72 ], [ %t79, %memptr.nonvirtual73 ]
+  %t81 = call i32 %t80(ptr %t69)
+  %t85 = load i32, ptr %t10, align 4
+  %t86 = icmp ne i32 %t85, 0
+  br i1 %t86, label %cond.true82, label %cond.false83
+
+cond.true82:
+  %t87 = load { i64, i64 }, ptr %t25, align 8
+  br label %cond.end84
+
+cond.false83:
+  %t88 = load { i64, i64 }, ptr %t21, align 8
+  %t89 = extractvalue { i64, i64 } %t88, 1
+  %t90 = add i64 %t89, 4
+  %t91 = insertvalue { i64, i64 } %t88, i64 %t90, 1
+  br label %cond.end84
+
+cond.end84:
+  %t92 = phi { i64, i64 } [ %t87, %cond.true82 ], [ %t91, %cond.false83 ]
+  %t93 = extractvalue { i64, i64 } %t92, 0
+  %t94 = extractvalue { i64, i64 } %t92, 1
+  %t95 = getelementptr inbounds i8, ptr %t2, i64 %t94
+  %t96 = and i64 %t93, 1
+  %t97 = icmp ne i64 %t96, 0
+  br i1 %t97, label %memptr.virtual98, label %memptr.nonvirtual99
+
+memptr.virtual98:
+  %t101 = load ptr, ptr %t95, align 8
+  %t102 = sub i64 %t93, 1
+  %t103 = getelementptr i8, ptr %t101, i64 %t102
+  %t104 = load ptr, ptr %t103, align 8
+  br label %memptr.end100
+
+memptr.nonvirtual99:
+  %t105 = inttoptr i64 %t93 to ptr
+  br label %memptr.end100
+
+memptr.end100:
+  %t106 = phi ptr [ %t104, %memptr.virtual98 ], [ %t105, %memptr.nonvirtual99 ]
+  %t107 = call i32 %t106(ptr %t95)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.1, i32 %t55, i32 %t81, i32 %t107)
+  %t111 = load i32, ptr %t10, align 4
+  %t112 = icmp ne i32 %t111, 0
+  br i1 %t112, label %cond.true108, label %cond.false109
+
+cond.true108:
+  %t113 = load i64, ptr %t15, align 8
+  %t114 = icmp eq i64 %t113, -1
+  %t115 = add i64 %t113, 4
+  %t116 = select i1 %t114, i64 -1, i64 %t115
+  br label %cond.end110
+
+cond.false109:
+  br label %cond.end110
+
+cond.end110:
+  %t117 = phi i64 [ %t116, %cond.true108 ], [ 8, %cond.false109 ]
+  %t118 = getelementptr inbounds i8, ptr %t2, i64 %t117
+  %t119 = load i32, ptr %t118, align 4
+  %t123 = load i32, ptr %t10, align 4
+  %t124 = icmp ne i32 %t123, 0
+  br i1 %t124, label %cond.true120, label %cond.false121
+
+cond.true120:
+  br label %cond.end122
+
+cond.false121:
+  %t125 = load i64, ptr %t15, align 8
+  %t126 = icmp eq i64 %t125, -1
+  %t127 = add i64 %t125, 4
+  %t128 = select i1 %t126, i64 -1, i64 %t127
+  br label %cond.end122
+
+cond.end122:
+  %t129 = phi i64 [ 8, %cond.true120 ], [ %t128, %cond.false121 ]
+  %t130 = getelementptr inbounds i8, ptr %t2, i64 %t129
+  %t131 = load i32, ptr %t130, align 4
+  %t135 = load i32, ptr %t10, align 4
+  %t136 = icmp ne i32 %t135, 0
+  br i1 %t136, label %cond.true132, label %cond.false133
+
+cond.true132:
+  br label %cond.end134
+
+cond.false133:
+  %t137 = load i64, ptr %t33, align 8
+  br label %cond.end134
+
+cond.end134:
+  %t138 = phi i64 [ -1, %cond.true132 ], [ %t137, %cond.false133 ]
+  %t139 = load i64, ptr %t33, align 8
+  %t140 = icmp eq i64 %t138, %t139
+  %t141 = zext i1 %t140 to i32
+  %t145 = load i32, ptr %t10, align 4
+  %t146 = icmp ne i32 %t145, 0
+  br i1 %t146, label %cond.true142, label %cond.false143
+
+cond.true142:
+  %t147 = load i64, ptr %t33, align 8
+  br label %cond.end144
+
+cond.false143:
+  br label %cond.end144
+
+cond.end144:
+  %t148 = phi i64 [ %t147, %cond.true142 ], [ -1, %cond.false143 ]
+  %t149 = icmp eq i64 %t148, -1
+  %t150 = zext i1 %t149 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.4, i32 %t119, i32 %t131, i32 %t141, i32 %t150)
+  %t151 = load i64, ptr %t15, align 8
+  %t152 = icmp eq i64 %t151, -1
+  %t153 = add i64 %t151, 4
+  %t154 = select i1 %t152, i64 -1, i64 %t153
+  %t155 = load i64, ptr %t16, align 8
+  %t156 = icmp eq i64 %t154, %t155
+  %t157 = zext i1 %t156 to i32
+  %t158 = load i64, ptr %t16, align 8
+  %t159 = load i64, ptr %t15, align 8
+  %t160 = icmp eq i64 %t159, -1
+  %t161 = add i64 %t159, 4
+  %t162 = select i1 %t160, i64 -1, i64 %t161
+  %t163 = icmp eq i64 %t158, %t162
+  %t164 = zext i1 %t163 to i32
+  %t165 = load { i64, i64 }, ptr %t29, align 8
+  %t166 = ptrtoint ptr @_ZNK2y31A1gEv to i64
+  %t167 = insertvalue { i64, i64 } poison, i64 %t166, 0
+  %t168 = insertvalue { i64, i64 } %t167, i64 0, 1
+  %t169 = extractvalue { i64, i64 } %t165, 0
+  %t170 = extractvalue { i64, i64 } %t168, 0
+  %t171 = extractvalue { i64, i64 } %t165, 1
+  %t172 = extractvalue { i64, i64 } %t168, 1
+  %t173 = icmp eq i64 %t169, %t170
+  %t174 = icmp eq i64 %t169, 0
+  %t175 = icmp eq i64 %t171, %t172
+  %t176 = or i1 %t174, %t175
+  %t177 = and i1 %t173, %t176
+  %t178 = zext i1 %t177 to i32
+  %t179 = load ptr, ptr %t34, align 8
+  %t180 = icmp eq ptr %t11, %t179
+  %t181 = zext i1 %t180 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.4, i32 %t157, i32 %t164, i32 %t178, i32 %t181)
+  %t182 = load ptr, ptr %t3, align 8
+  %t183 = load ptr, ptr %t3, align 8
+  %t184 = icmp eq ptr %t182, %t183
+  %t185 = zext i1 %t184 to i32
+  %t186 = load ptr, ptr %t9, align 8
+  %t187 = load ptr, ptr %t9, align 8
+  %t188 = icmp eq ptr %t186, %t187
+  %t189 = zext i1 %t188 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t185, i32 %t189)
+  %t191 = getelementptr inbounds i8, ptr %t2, i64 4
+  store ptr %t191, ptr %t190, align 8
+  %t192 = load ptr, ptr %t190, align 8
+  %t193 = load ptr, ptr %t190, align 8
+  %t194 = icmp eq ptr %t192, %t193
+  %t195 = zext i1 %t194 to i32
+  %t196 = icmp eq ptr %t2, %t2
+  %t197 = zext i1 %t196 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t195, i32 %t197)
+  %t198 = load ptr, ptr %t3, align 8
+  %t201 = icmp eq ptr %t198, null
+  br i1 %t201, label %cast.end200, label %cast.notnull199
+
+cast.notnull199:
+  %t202 = getelementptr inbounds i8, ptr %t198, i64 -4
+  br label %cast.end200
+
+cast.end200:
+  %t203 = phi ptr [ %t202, %cast.notnull199 ], [ null, %cond.end144 ]
+  %t204 = load ptr, ptr %t9, align 8
+  %t205 = icmp eq ptr %t203, %t204
+  %t206 = zext i1 %t205 to i32
+  %t207 = load ptr, ptr %t190, align 8
+  %t208 = getelementptr inbounds i8, ptr %t207, i64 -4
+  %t209 = load ptr, ptr %t9, align 8
+  %t210 = icmp eq ptr %t208, %t209
+  %t211 = zext i1 %t210 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t206, i32 %t211)
+  %t213 = load i64, ptr %t15, align 8
+  store i64 %t213, ptr %t212, align 8
+  %t214 = load i64, ptr %t212, align 8
+  %t215 = icmp eq i64 %t214, 0
+  %t216 = zext i1 %t215 to i32
+  %t217 = load i64, ptr %t212, align 8
+  %t218 = load i64, ptr %t15, align 8
+  %t219 = icmp eq i64 %t217, %t218
+  %t220 = zext i1 %t219 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t216, i32 %t220)
+  store i32 0, ptr %t1, align 4
+  br label %return
+
+return:
+  %t221 = load i32, ptr %t1, align 4
+  ret i32 %t221
+}
+
+define linkonce_odr void @_ZN2y31BC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  call void @_ZN2y31ZC2Ev(ptr %t2)
+  %t3 = getelementptr inbounds i8, ptr %t2, i64 4
+  call void @_ZN2y31AC2Ev(ptr %t3)
+  %t4 = getelementptr inbounds i8, ptr %t2, i64 8
+  store i32 5, ptr %t4, align 4
+  br label %return
+
+return:
+  ret void
+}
+
+define linkonce_odr i32 @_ZN2y31A1fEv(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  %t3 = load ptr, ptr %t1, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t5 = load i32, ptr %t4, align 4
+  store i32 %t5, ptr %t2, align 4
+  br label %return
+
+return:
+  %t6 = load i32, ptr %t2, align 4
+  ret i32 %t6
+}
+
+define linkonce_odr i32 @_ZN2y31B1hEv(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  %t3 = load ptr, ptr %t1, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t5 = getelementptr inbounds i8, ptr %t4, i64 8
+  %t6 = load i32, ptr %t5, align 4
+  store i32 %t6, ptr %t2, align 4
+  br label %return
+
+return:
+  %t7 = load i32, ptr %t2, align 4
+  ret i32 %t7
+}
+
+define linkonce_odr i32 @_ZNK2y31A1gEv(ptr %a0) nounwind {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  %t3 = load ptr, ptr %t1, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t5 = load i32, ptr %t4, align 4
+  %t6 = add nsw i32 %t5, 1
+  store i32 %t6, ptr %t2, align 4
+  br label %return
+
+return:
+  %t7 = load i32, ptr %t2, align 4
+  ret i32 %t7
+}
+
+define i32 @_ZN3gc13runEv() {
+entry:
+  %t1 = alloca i32, align 4
+  %t2 = alloca [4 x i8], align 4
+  %t3 = alloca [4 x i8], align 4
+  %t4 = alloca i8, align 1
+  %t5 = alloca [4 x i8], align 4
+  %t8 = alloca [16 x i8], align 8
+  %t11 = alloca [4 x i8], align 4
+  %t14 = alloca [16 x i8], align 8
+  %t17 = alloca [4 x i8], align 4
+  %t20 = alloca [16 x i8], align 8
+  %t23 = alloca [4 x i8], align 4
+  %t26 = alloca [16 x i8], align 8
+  %t29 = alloca [4 x i8], align 4
+  %t30 = alloca [4 x i8], align 4
+  %t33 = alloca [16 x i8], align 8
+  %t35 = alloca [16 x i8], align 8
+  %t45 = alloca [4 x i8], align 4
+  call void @_ZN3gc11YC2Ev(ptr %t2)
+  call void @_ZN3gc11QC2Ei(ptr %t3, i32 4)
+  store i8 1, ptr %t4, align 1
+  call void @_ZN3gc11XC2Ei(ptr %t5, i32 1)
+  %t6 = load i8, ptr %t4, align 1
+  %t7 = trunc i8 %t6 to i1
+  call void @llvm.memcpy.p0.p0.i64(ptr %t8, ptr %t5, i64 4, i1 false)
+  %t9 = load i32, ptr %t8, align 8
+  %t10 = call i32 @_ZN3gc11cINS_1XEbEEiT_T0_b(i32 %t9, i1 false, i1 %t7)
+  call void @_ZN3gc11XC2Ei(ptr %t11, i32 1)
+  %t12 = load i8, ptr %t4, align 1
+  %t13 = trunc i8 %t12 to i1
+  call void @llvm.memcpy.p0.p0.i64(ptr %t14, ptr %t11, i64 4, i1 false)
+  %t15 = load i32, ptr %t14, align 8
+  %t16 = call i32 @_ZN3gc11cIiNS_1XEEEiT_T0_b(i32 1, i32 %t15, i1 %t13)
+  call void @llvm.memcpy.p0.p0.i64(ptr %t17, ptr %t2, i64 4, i1 false)
+  %t18 = load i8, ptr %t4, align 1
+  %t19 = trunc i8 %t18 to i1
+  call void @llvm.memcpy.p0.p0.i64(ptr %t20, ptr %t17, i64 4, i1 false)
+  %t21 = load i32, ptr %t20, align 8
+  %t22 = call i32 @_ZN3gc11cINS_1YEiEEiT_T0_b(i32 %t21, i32 2, i1 %t19)
+  call void @llvm.memcpy.p0.p0.i64(ptr %t23, ptr %t3, i64 4, i1 false)
+  %t24 = load i8, ptr %t4, align 1
+  %t25 = trunc i8 %t24 to i1
+  call void @llvm.memcpy.p0.p0.i64(ptr %t26, ptr %t23, i64 4, i1 false)
+  %t27 = load i32, ptr %t26, align 8
+  %t28 = call i32 @_ZN3gc11cINS_1QEiEEiT_T0_b(i32 %t27, i32 2, i1 %t25)
+  call void @_ZN3gc11XC2Ei(ptr %t29, i32 1)
+  call void @_ZN3gc11XC2Ei(ptr %t30, i32 2)
+  %t31 = load i8, ptr %t4, align 1
+  %t32 = trunc i8 %t31 to i1
+  call void @llvm.memcpy.p0.p0.i64(ptr %t33, ptr %t29, i64 4, i1 false)
+  %t34 = load i32, ptr %t33, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %t35, ptr %t30, i64 4, i1 false)
+  %t36 = load i32, ptr %t35, align 8
+  %t37 = call i32 @_ZN3gc11cINS_1XES1_EEiT_T0_b(i32 %t34, i32 %t36, i1 %t32)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.12, i32 %t10, i32 %t16, i32 %t22, i32 %t28, i32 %t37)
+  %t41 = load i8, ptr %t4, align 1
+  %t42 = trunc i8 %t41 to i1
+  br i1 %t42, label %cond.true38, label %cond.false39
+
+cond.true38:
+  %t43 = call i32 @_ZNK3gc11YcviEv(ptr %t2)
+  br label %cond.end40
+
+cond.false39:
+  br label %cond.end40
+
+cond.end40:
+  %t44 = phi i32 [ %t43, %cond.true38 ], [ 2, %cond.false39 ]
+  %t49 = load i8, ptr %t4, align 1
+  %t50 = trunc i8 %t49 to i1
+  br i1 %t50, label %cond.true46, label %cond.false47
+
+cond.true46:
+  call void @_ZN3gc11QC2Ei(ptr %t45, i32 5)
+  br label %cond.end48
+
+cond.false47:
+  call void @llvm.memcpy.p0.p0.i64(ptr %t45, ptr %t3, i64 4, i1 false)
+  br label %cond.end48
+
+cond.end48:
+  %t51 = load i32, ptr %t45, align 4
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t44, i32 %t51)
+  store i32 0, ptr %t1, align 4
+  br label %return
+
+return:
+  %t52 = load i32, ptr %t1, align 4
+  ret i32 %t52
+}
+
+define linkonce_odr void @_ZN3gc11YC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  store i32 3, ptr %t2, align 4
+  br label %return
+
+return:
+  ret void
+}
+
+define linkonce_odr void @_ZN3gc11QC2Ei(ptr %a0, i32 %a1) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 %a1, ptr %t2, align 4
+  %t3 = load ptr, ptr %t1, align 8
+  %t4 = load i32, ptr %t2, align 4
+  store i32 %t4, ptr %t3, align 4
+  br label %return
+
+return:
+  ret void
+}
+
+@.str.12 = private unnamed_addr constant [16 x i8] c"%d %d %d %d %d\0A\00", align 1
+define linkonce_odr i32 @_ZN3gc11cINS_1XEbEEiT_T0_b(i32 %a0, i1 %a1, i1 %a2) {
+entry:
+  %t1 = alloca [4 x i8], align 4
+  %t2 = alloca [16 x i8], align 8
+  %t3 = alloca i8, align 1
+  %t5 = alloca i8, align 1
+  %t7 = alloca i32, align 4
+  store i32 %a0, ptr %t2, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %t1, ptr %t2, i64 4, i1 false)
+  %t4 = zext i1 %a1 to i8
+  store i8 %t4, ptr %t3, align 1
+  %t6 = zext i1 %a2 to i8
+  store i8 %t6, ptr %t5, align 1
+  store i32 0, ptr %t7, align 4
+  br label %return
+
+return:
+  %t8 = load i32, ptr %t7, align 4
+  ret i32 %t8
+}
+
+define linkonce_odr void @_ZN3gc11XC2Ei(ptr %a0, i32 %a1) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 %a1, ptr %t2, align 4
+  %t3 = load ptr, ptr %t1, align 8
+  %t4 = load i32, ptr %t2, align 4
+  store i32 %t4, ptr %t3, align 4
+  br label %return
+
+return:
+  ret void
+}
+
+define linkonce_odr i32 @_ZN3gc11cIiNS_1XEEEiT_T0_b(i32 %a0, i32 %a1, i1 %a2) {
+entry:
+  %t1 = alloca i32, align 4
+  %t2 = alloca [4 x i8], align 4
+  %t3 = alloca [16 x i8], align 8
+  %t4 = alloca i8, align 1
+  %t6 = alloca i32, align 4
+  store i32 %a0, ptr %t1, align 4
+  store i32 %a1, ptr %t3, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %t2, ptr %t3, i64 4, i1 false)
+  %t5 = zext i1 %a2 to i8
+  store i8 %t5, ptr %t4, align 1
+  store i32 0, ptr %t6, align 4
+  br label %return
+
+return:
+  %t7 = load i32, ptr %t6, align 4
+  ret i32 %t7
+}
+
+define linkonce_odr i32 @_ZN3gc11cINS_1YEiEEiT_T0_b(i32 %a0, i32 %a1, i1 %a2) {
+entry:
+  %t1 = alloca [4 x i8], align 4
+  %t2 = alloca [16 x i8], align 8
+  %t3 = alloca i32, align 4
+  %t4 = alloca i8, align 1
+  %t6 = alloca i32, align 4
+  store i32 %a0, ptr %t2, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %t1, ptr %t2, i64 4, i1 false)
+  store i32 %a1, ptr %t3, align 4
+  %t5 = zext i1 %a2 to i8
+  store i8 %t5, ptr %t4, align 1
+  store i32 1, ptr %t6, align 4
+  br label %return
+
+return:
+  %t7 = load i32, ptr %t6, align 4
+  ret i32 %t7
+}
+
+define linkonce_odr i32 @_ZN3gc11cINS_1QEiEEiT_T0_b(i32 %a0, i32 %a1, i1 %a2) {
+entry:
+  %t1 = alloca [4 x i8], align 4
+  %t2 = alloca [16 x i8], align 8
+  %t3 = alloca i32, align 4
+  %t4 = alloca i8, align 1
+  %t6 = alloca i32, align 4
+  store i32 %a0, ptr %t2, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %t1, ptr %t2, i64 4, i1 false)
+  store i32 %a1, ptr %t3, align 4
+  %t5 = zext i1 %a2 to i8
+  store i8 %t5, ptr %t4, align 1
+  store i32 1, ptr %t6, align 4
+  br label %return
+
+return:
+  %t7 = load i32, ptr %t6, align 4
+  ret i32 %t7
+}
+
+define linkonce_odr i32 @_ZN3gc11cINS_1XES1_EEiT_T0_b(i32 %a0, i32 %a1, i1 %a2) {
+entry:
+  %t1 = alloca [4 x i8], align 4
+  %t2 = alloca [16 x i8], align 8
+  %t3 = alloca [4 x i8], align 4
+  %t4 = alloca [16 x i8], align 8
+  %t5 = alloca i8, align 1
+  %t7 = alloca i32, align 4
+  store i32 %a0, ptr %t2, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %t1, ptr %t2, i64 4, i1 false)
+  store i32 %a1, ptr %t4, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %t3, ptr %t4, i64 4, i1 false)
+  %t6 = zext i1 %a2 to i8
+  store i8 %t6, ptr %t5, align 1
+  store i32 1, ptr %t7, align 4
+  br label %return
+
+return:
+  %t8 = load i32, ptr %t7, align 4
+  ret i32 %t8
+}
+
+define linkonce_odr i32 @_ZNK3gc11YcviEv(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  %t3 = load ptr, ptr %t1, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t5 = load i32, ptr %t4, align 4
+  store i32 %t5, ptr %t2, align 4
+  br label %return
+
+return:
+  %t6 = load i32, ptr %t2, align 4
+  ret i32 %t6
+}
+
+define i32 @_ZN3un23runEv() {
+entry:
+  %t1 = alloca i32, align 4
+  %t2 = alloca [4 x i8], align 4
+  %t3 = alloca [4 x i8], align 4
+  %t4 = alloca [4 x i8], align 4
+  %t5 = alloca [4 x i8], align 4
+  %t6 = alloca [4 x i8], align 4
+  %t13 = alloca [8 x i8], align 8
+  %t15 = alloca [8 x i8], align 8
+  %t16 = alloca [8 x i8], align 8
+  %t20 = alloca [8 x i8], align 4
+  %t22 = alloca [8 x i8], align 4
+  %t24 = alloca [16 x i8], align 4
+  %t39 = alloca [12 x i8], align 4
+  %t42 = alloca [12 x i8], align 4
+  %t45 = alloca [12 x i8], align 4
+  %t60 = alloca i32, align 4
+  %t61 = alloca [16 x i8], align 8
+  %t64 = alloca ptr, align 8
+  %t65 = alloca [16 x i8], align 8
+  %t66 = alloca [16 x i8], align 8
+  %t67 = alloca [8 x i8], align 4
+  %t69 = alloca [8 x i8], align 4
+  %t75 = alloca ptr, align 8
+  %t76 = alloca ptr, align 8
+  store i32 65, ptr %t2, align 4
+  store i32 65, ptr %t3, align 4
+  call void @_ZN3un21UC2Ev(ptr %t4)
+  store i32 66, ptr %t5, align 4
+  store i8 98, ptr %t6, align 1
+  %t7 = load i32, ptr %t2, align 4
+  %t8 = load i32, ptr %t3, align 4
+  %t9 = load i32, ptr %t4, align 4
+  %t10 = load i32, ptr %t5, align 4
+  %t11 = load i8, ptr %t6, align 1
+  %t12 = sext i8 %t11 to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.12, i32 %t7, i32 %t8, i32 %t9, i32 %t10, i32 %t12)
+  %t14 = sext i32 7 to i64
+  store i64 %t14, ptr %t13, align 8
+  store i32 3, ptr %t15, align 4
+  call void @_ZN3un21VC2Ev(ptr %t16)
+  %t17 = load i64, ptr %t13, align 8
+  %t18 = load i32, ptr %t15, align 4
+  %t19 = load i64, ptr %t16, align 8
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.13, i64 %t17, i32 %t18, i64 %t19)
+  store i32 1, ptr %t20, align 4
+  %t21 = getelementptr inbounds i8, ptr %t20, i64 4
+  store i32 65, ptr %t21, align 4
+  store i32 0, ptr %t22, align 4
+  %t23 = getelementptr inbounds i8, ptr %t22, i64 4
+  store i32 65, ptr %t23, align 4
+  store i32 1, ptr %t24, align 4
+  %t25 = getelementptr inbounds i8, ptr %t24, i64 4
+  store i32 65, ptr %t25, align 4
+  %t26 = getelementptr inbounds i8, ptr %t24, i64 8
+  call void @llvm.memset.p0.i64(ptr %t26, i8 0, i64 8, i1 false)
+  call void @_ZN3un21HC2Ev(ptr %t26)
+  %t27 = getelementptr inbounds i8, ptr %t20, i64 4
+  %t28 = load i32, ptr %t27, align 4
+  %t29 = getelementptr inbounds i8, ptr %t22, i64 4
+  %t30 = load i32, ptr %t29, align 4
+  %t31 = sext i32 0 to i64
+  %t32 = getelementptr inbounds [8 x i8], ptr %t24, i64 %t31
+  %t33 = getelementptr inbounds i8, ptr %t32, i64 4
+  %t34 = load i32, ptr %t33, align 4
+  %t35 = sext i32 1 to i64
+  %t36 = getelementptr inbounds [8 x i8], ptr %t24, i64 %t35
+  %t37 = getelementptr inbounds i8, ptr %t36, i64 4
+  %t38 = load i32, ptr %t37, align 4
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.4, i32 %t28, i32 %t30, i32 %t34, i32 %t38)
+  store i32 1, ptr %t39, align 4
+  %t40 = getelementptr inbounds i8, ptr %t39, i64 4
+  store i32 5, ptr %t40, align 4
+  %t41 = getelementptr inbounds i8, ptr %t39, i64 8
+  store i32 9, ptr %t41, align 4
+  store i32 0, ptr %t42, align 4
+  %t43 = getelementptr inbounds i8, ptr %t42, i64 4
+  store i32 5, ptr %t43, align 4
+  %t44 = getelementptr inbounds i8, ptr %t42, i64 8
+  store i32 9, ptr %t44, align 4
+  store i32 1, ptr %t45, align 4
+  %t46 = getelementptr inbounds i8, ptr %t45, i64 4
+  store i32 2, ptr %t46, align 4
+  %t47 = getelementptr inbounds i8, ptr %t45, i64 8
+  store i32 3, ptr %t47, align 4
+  %t48 = getelementptr inbounds i8, ptr %t39, i64 4
+  %t49 = load i32, ptr %t48, align 4
+  %t50 = getelementptr inbounds i8, ptr %t39, i64 8
+  %t51 = load i32, ptr %t50, align 4
+  %t52 = getelementptr inbounds i8, ptr %t42, i64 4
+  %t53 = load i32, ptr %t52, align 4
+  %t54 = getelementptr inbounds i8, ptr %t45, i64 4
+  %t55 = load i32, ptr %t54, align 4
+  %t56 = getelementptr inbounds i8, ptr %t45, i64 8
+  %t57 = load i32, ptr %t56, align 4
+  %t58 = getelementptr inbounds i8, ptr %t42, i64 8
+  %t59 = load i32, ptr %t58, align 4
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.8, i32 %t49, i32 %t51, i32 %t53, i32 %t55, i32 %t57, i32 %t59)
+  store i32 4, ptr %t60, align 4
+  store ptr %t60, ptr %t61, align 8
+  %t62 = getelementptr inbounds i8, ptr %t61, i64 8
+  store i32 1, ptr %t62, align 4
+  %t63 = getelementptr inbounds i8, ptr %t61, i64 12
+  store i32 2, ptr %t63, align 4
+  store ptr %t61, ptr %t64, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %t65, ptr %t61, i64 16, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %t66, ptr %t61, i64 16, i1 false)
+  store i32 1, ptr %t67, align 4
+  %t68 = getelementptr inbounds i8, ptr %t67, i64 4
+  store i32 2, ptr %t68, align 4
+  %t70 = getelementptr inbounds i32, ptr %t67, i64 0
+  %t71 = load i32, ptr %t70, align 4
+  store i32 %t71, ptr %t69, align 4
+  %t72 = getelementptr inbounds i8, ptr %t69, i64 4
+  %t73 = getelementptr inbounds i32, ptr %t67, i64 1
+  %t74 = load i32, ptr %t73, align 4
+  store i32 %t74, ptr %t72, align 4
+  store ptr %t67, ptr %t75, align 8
+  store ptr %t67, ptr %t76, align 8
+  %t77 = zext i1 true to i32
+  %t78 = zext i1 true to i32
+  %t79 = zext i1 true to i32
+  %t80 = zext i1 true to i32
+  %t81 = zext i1 true to i32
+  %t82 = zext i1 true to i32
+  %t83 = zext i1 true to i32
+  %t84 = zext i1 true to i32
+  %t85 = zext i1 true to i32
+  %t86 = zext i1 true to i32
+  %t87 = zext i1 true to i32
+  %t88 = zext i1 true to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.14, i32 %t77, i32 %t78, i32 %t79, i32 %t80, i32 %t81, i32 %t82, i32 %t83, i32 %t84, i32 %t85, i32 %t86, i32 %t87, i32 %t88)
+  %t89 = zext i1 true to i32
+  %t90 = zext i1 true to i32
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t89, i32 %t90)
+  store i32 0, ptr %t1, align 4
+  br label %return
+
+return:
+  %t91 = load i32, ptr %t1, align 4
+  ret i32 %t91
+}
+
+define linkonce_odr void @_ZN3un21UC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  store i32 65, ptr %t2, align 4
+  br label %return
+
+return:
+  ret void
+}
+
+define linkonce_odr void @_ZN3un21VC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  %t3 = sext i32 7 to i64
+  store i64 %t3, ptr %t2, align 8
+  br label %return
+
+return:
+  ret void
+}
+
+@.str.13 = private unnamed_addr constant [12 x i8] c"%ld %d %ld\0A\00", align 1
+define linkonce_odr void @_ZN3un21HC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  %t3 = getelementptr inbounds i8, ptr %t2, i64 4
+  call void @_ZN3un21UC2Ev(ptr %t3)
+  br label %return
+
+return:
+  ret void
+}
+
+@.str.14 = private unnamed_addr constant [29 x i8] c"%d%d%d %d%d%d %d%d%d %d%d%d\0A\00", align 1
+define i32 @_ZN3bd51fERi(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 1, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define i32 @_ZN3bd51fERKi(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 2, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define i32 @_ZN3bd53runEv() {
+entry:
+  %t1 = alloca i32, align 4
+  %t2 = alloca [8 x i8], align 4
+  %t4 = alloca [8 x i8], align 4
+  %t6 = alloca [16 x i8], align 4
+  %t10 = alloca [8 x i8], align 4
+  %t16 = alloca ptr, align 8
+  %t17 = alloca ptr, align 8
+  %t18 = alloca ptr, align 8
+  %t19 = alloca [8 x i8], align 4
+  %t25 = alloca [16 x i8], align 4
+  %t93 = alloca i32, align 4
+  %t94 = alloca [32 x i8], align 8
+  %t103 = alloca ptr, align 8
+  %t104 = alloca [32 x i8], align 8
+  %t142 = alloca [16 x i8], align 8
+  %t148 = alloca i32, align 4
+  %t149 = alloca i32, align 4
+  %t154 = alloca ptr, align 8
+  %t155 = alloca ptr, align 8
+  %t164 = alloca ptr, align 8
+  store i32 1, ptr %t2, align 4
+  %t3 = getelementptr inbounds i8, ptr %t2, i64 4
+  store i32 2, ptr %t3, align 4
+  store i32 3, ptr %t4, align 4
+  %t5 = getelementptr inbounds i8, ptr %t4, i64 4
+  store i32 4, ptr %t5, align 4
+  store i32 1, ptr %t6, align 4
+  %t7 = getelementptr inbounds i8, ptr %t6, i64 4
+  store i32 2, ptr %t7, align 4
+  %t8 = getelementptr inbounds i8, ptr %t6, i64 8
+  store i32 3, ptr %t8, align 4
+  %t9 = getelementptr inbounds i8, ptr %t8, i64 4
+  store i32 4, ptr %t9, align 4
+  %t11 = getelementptr inbounds i32, ptr %t2, i64 0
+  %t12 = load i32, ptr %t11, align 4
+  store i32 %t12, ptr %t10, align 4
+  %t13 = getelementptr inbounds i8, ptr %t10, i64 4
+  %t14 = getelementptr inbounds i32, ptr %t2, i64 1
+  %t15 = load i32, ptr %t14, align 4
+  store i32 %t15, ptr %t13, align 4
+  store ptr %t2, ptr %t16, align 8
+  store ptr %t2, ptr %t17, align 8
+  store ptr %t4, ptr %t18, align 8
+  %t20 = getelementptr inbounds i32, ptr %t4, i64 0
+  %t21 = load i32, ptr %t20, align 4
+  store i32 %t21, ptr %t19, align 4
+  %t22 = getelementptr inbounds i8, ptr %t19, i64 4
+  %t23 = getelementptr inbounds i32, ptr %t4, i64 1
+  %t24 = load i32, ptr %t23, align 4
+  store i32 %t24, ptr %t22, align 4
+  %t26 = getelementptr inbounds [8 x i8], ptr %t6, i64 0
+  %t27 = getelementptr inbounds i32, ptr %t26, i64 0
+  %t28 = load i32, ptr %t27, align 4
+  store i32 %t28, ptr %t25, align 4
+  %t29 = getelementptr inbounds i8, ptr %t25, i64 4
+  %t30 = getelementptr inbounds [8 x i8], ptr %t6, i64 0
+  %t31 = getelementptr inbounds i32, ptr %t30, i64 1
+  %t32 = load i32, ptr %t31, align 4
+  store i32 %t32, ptr %t29, align 4
+  %t33 = getelementptr inbounds i8, ptr %t25, i64 8
+  %t34 = getelementptr inbounds [8 x i8], ptr %t6, i64 1
+  %t35 = getelementptr inbounds i32, ptr %t34, i64 0
+  %t36 = load i32, ptr %t35, align 4
+  store i32 %t36, ptr %t33, align 4
+  %t37 = getelementptr inbounds i8, ptr %t33, i64 4
+  %t38 = getelementptr inbounds [8 x i8], ptr %t6, i64 1
+  %t39 = getelementptr inbounds i32, ptr %t38, i64 1
+  %t40 = load i32, ptr %t39, align 4
+  store i32 %t40, ptr %t37, align 4
+  %t41 = getelementptr inbounds i32, ptr %t10, i64 0
+  %t42 = call i32 @_ZN3bd51fERKi(ptr %t41)
+  %t43 = load ptr, ptr %t16, align 8
+  %t44 = getelementptr inbounds i32, ptr %t43, i64 0
+  %t45 = call i32 @_ZN3bd51fERKi(ptr %t44)
+  %t46 = load ptr, ptr %t17, align 8
+  %t47 = getelementptr inbounds i32, ptr %t46, i64 0
+  %t48 = call i32 @_ZN3bd51fERi(ptr %t47)
+  %t49 = load ptr, ptr %t18, align 8
+  %t50 = getelementptr inbounds i32, ptr %t49, i64 0
+  %t51 = call i32 @_ZN3bd51fERKi(ptr %t50)
+  %t52 = getelementptr inbounds i32, ptr %t19, i64 0
+  %t53 = call i32 @_ZN3bd51fERKi(ptr %t52)
+  %t54 = getelementptr inbounds [8 x i8], ptr %t25, i64 0
+  %t55 = sext i32 1 to i64
+  %t56 = getelementptr inbounds i32, ptr %t54, i64 %t55
+  %t57 = call i32 @_ZN3bd51fERKi(ptr %t56)
+  %t58 = getelementptr inbounds i32, ptr %t10, i64 0
+  %t59 = call i32 @_ZN3bd51gIiEEiRKT_(ptr %t58)
+  %t60 = load ptr, ptr %t16, align 8
+  %t61 = getelementptr inbounds i32, ptr %t60, i64 0
+  %t62 = call i32 @_ZN3bd51gIiEEiRKT_(ptr %t61)
+  %t63 = load ptr, ptr %t17, align 8
+  %t64 = getelementptr inbounds i32, ptr %t63, i64 0
+  %t65 = call i32 @_ZN3bd51gIiEEiRT_(ptr %t64)
+  %t66 = load ptr, ptr %t18, align 8
+  %t67 = getelementptr inbounds i32, ptr %t66, i64 0
+  %t68 = call i32 @_ZN3bd51gIiEEiRKT_(ptr %t67)
+  %t69 = getelementptr inbounds i32, ptr %t19, i64 0
+  %t70 = call i32 @_ZN3bd51gIiEEiRKT_(ptr %t69)
+  %t71 = getelementptr inbounds i32, ptr %t10, i64 1
+  %t72 = load i32, ptr %t71, align 4
+  %t73 = load ptr, ptr %t16, align 8
+  %t74 = getelementptr inbounds i32, ptr %t73, i64 1
+  %t75 = load i32, ptr %t74, align 4
+  %t76 = add nsw i32 %t72, %t75
+  %t77 = load ptr, ptr %t17, align 8
+  %t78 = getelementptr inbounds i32, ptr %t77, i64 1
+  %t79 = load i32, ptr %t78, align 4
+  %t80 = add nsw i32 %t76, %t79
+  %t81 = load ptr, ptr %t18, align 8
+  %t82 = getelementptr inbounds i32, ptr %t81, i64 1
+  %t83 = load i32, ptr %t82, align 4
+  %t84 = add nsw i32 %t80, %t83
+  %t85 = getelementptr inbounds i32, ptr %t19, i64 1
+  %t86 = load i32, ptr %t85, align 4
+  %t87 = add nsw i32 %t84, %t86
+  %t88 = getelementptr inbounds [8 x i8], ptr %t25, i64 1
+  %t89 = sext i32 1 to i64
+  %t90 = getelementptr inbounds i32, ptr %t88, i64 %t89
+  %t91 = load i32, ptr %t90, align 4
+  %t92 = add nsw i32 %t87, %t91
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.15, i32 %t42, i32 %t45, i32 %t48, i32 %t51, i32 %t53, i32 %t57, i32 %t59, i32 %t62, i32 %t65, i32 %t68, i32 %t70, i32 %t92)
+  store i32 9, ptr %t93, align 4
+  store i32 1, ptr %t94, align 4
+  %t95 = getelementptr inbounds i8, ptr %t94, i64 4
+  store i32 2, ptr %t95, align 4
+  %t96 = getelementptr inbounds i8, ptr %t94, i64 8
+  store i32 3, ptr %t96, align 4
+  %t97 = getelementptr inbounds i8, ptr %t94, i64 16
+  store ptr %t93, ptr %t97, align 8
+  %t98 = getelementptr inbounds i8, ptr %t94, i64 24
+  %t99 = load i32, ptr %t98, align 4
+  %t100 = and i32 4, 31
+  %t101 = and i32 %t99, -32
+  %t102 = or i32 %t101, %t100
+  store i32 %t102, ptr %t98, align 4
+  store ptr %t94, ptr %t103, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %t104, ptr %t94, i64 32, i1 false)
+  %t105 = load ptr, ptr %t103, align 8
+  %t106 = getelementptr inbounds i8, ptr %t105, i64 8
+  store i32 8, ptr %t106, align 4
+  %t107 = getelementptr inbounds i8, ptr %t104, i64 16
+  %t108 = load ptr, ptr %t107, align 8
+  store i32 7, ptr %t108, align 4
+  %t109 = load ptr, ptr %t103, align 8
+  %t110 = call i32 @_ZN3bd51fERKi(ptr %t109)
+  %t111 = load ptr, ptr %t103, align 8
+  %t112 = getelementptr inbounds i8, ptr %t111, i64 4
+  %t113 = call i32 @_ZN3bd51fERKi(ptr %t112)
+  %t114 = load ptr, ptr %t103, align 8
+  %t115 = getelementptr inbounds i8, ptr %t114, i64 8
+  %t116 = call i32 @_ZN3bd51fERi(ptr %t115)
+  %t117 = load ptr, ptr %t103, align 8
+  %t118 = getelementptr inbounds i8, ptr %t117, i64 16
+  %t119 = load ptr, ptr %t118, align 8
+  %t120 = call i32 @_ZN3bd51fERi(ptr %t119)
+  %t121 = call i32 @_ZN3bd51fERKi(ptr %t104)
+  %t122 = getelementptr inbounds i8, ptr %t104, i64 4
+  %t123 = call i32 @_ZN3bd51fERKi(ptr %t122)
+  %t124 = getelementptr inbounds i8, ptr %t104, i64 8
+  %t125 = call i32 @_ZN3bd51fERi(ptr %t124)
+  %t126 = getelementptr inbounds i8, ptr %t104, i64 16
+  %t127 = load ptr, ptr %t126, align 8
+  %t128 = call i32 @_ZN3bd51fERi(ptr %t127)
+  %t129 = load i32, ptr %t93, align 4
+  %t130 = load ptr, ptr %t103, align 8
+  %t131 = getelementptr inbounds i8, ptr %t130, i64 24
+  %t132 = load i32, ptr %t131, align 4
+  %t133 = shl i32 %t132, 27
+  %t134 = ashr i32 %t133, 27
+  %t135 = getelementptr inbounds i8, ptr %t104, i64 24
+  %t136 = load i32, ptr %t135, align 4
+  %t137 = shl i32 %t136, 27
+  %t138 = ashr i32 %t137, 27
+  %t139 = add nsw i32 %t134, %t138
+  %t140 = getelementptr inbounds i8, ptr %t94, i64 8
+  %t141 = load i32, ptr %t140, align 4
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.16, i32 %t110, i32 %t113, i32 %t116, i32 %t120, i32 %t121, i32 %t123, i32 %t125, i32 %t128, i32 %t129, i32 %t139, i32 %t141)
+  %t143 = getelementptr inbounds i32, ptr %t10, i64 0
+  store ptr %t143, ptr %t142, align 8
+  %t144 = getelementptr inbounds i8, ptr %t142, i64 8
+  %t145 = load ptr, ptr %t17, align 8
+  %t146 = getelementptr inbounds i32, ptr %t145, i64 0
+  store ptr %t146, ptr %t144, align 8
+  %t147 = call i32 @_ZZN3bd53runEvENK3$_0clEv(ptr %t142)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str, i32 %t147)
+  store i32 5, ptr %t148, align 4
+  store i32 6, ptr %t149, align 4
+  %t150 = load i32, ptr %t149, align 4
+  %t151 = add nsw i32 %t150, 1
+  store i32 %t151, ptr %t149, align 4
+  %t152 = load i32, ptr %t148, align 4
+  %t153 = load i32, ptr %t149, align 4
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.2, i32 %t152, i32 %t153)
+  store ptr %t6, ptr %t154, align 8
+  %t156 = getelementptr inbounds [8 x i8], ptr %t6, i64 2
+  store ptr %t156, ptr %t155, align 8
+  br label %for.cond157
+
+for.cond157:
+  %t161 = load ptr, ptr %t154, align 8
+  %t162 = load ptr, ptr %t155, align 8
+  %t163 = icmp ne ptr %t161, %t162
+  br i1 %t163, label %for.body158, label %for.end160
+
+for.body158:
+  %t165 = load ptr, ptr %t154, align 8
+  store ptr %t165, ptr %t164, align 8
+  %t166 = load ptr, ptr %t164, align 8
+  %t167 = getelementptr inbounds i32, ptr %t166, i64 0
+  %t168 = call i32 @_ZN3bd51fERKi(ptr %t167)
+  %t169 = load ptr, ptr %t164, align 8
+  %t170 = getelementptr inbounds i32, ptr %t169, i64 1
+  %t171 = load i32, ptr %t170, align 4
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.17, i32 %t168, i32 %t171)
+  br label %for.inc159
+
+for.inc159:
+  %t172 = load ptr, ptr %t154, align 8
+  %t173 = getelementptr inbounds [8 x i8], ptr %t172, i64 1
+  store ptr %t173, ptr %t154, align 8
+  br label %for.cond157
+
+for.end160:
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.18)
+  store i32 0, ptr %t1, align 4
+  br label %return
+
+return:
+  %t174 = load i32, ptr %t1, align 4
+  ret i32 %t174
+}
+
+@.str.15 = private unnamed_addr constant [28 x i8] c"%d%d%d%d%d%d %d%d%d%d%d %d\0A\00", align 1
+define linkonce_odr i32 @_ZN3bd51gIiEEiRKT_(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 4, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define linkonce_odr i32 @_ZN3bd51gIiEEiRT_(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 3, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+@.str.16 = private unnamed_addr constant [28 x i8] c"%d%d%d%d %d%d%d%d %d %d %d\0A\00", align 1
+define internal i32 @_ZZN3bd53runEvENK3$_0clEv(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  %t3 = load ptr, ptr %t1, align 8
+  %t4 = load ptr, ptr %t1, align 8
+  %t5 = load ptr, ptr %t4, align 8
+  %t6 = call i32 @_ZN3bd51fERKi(ptr %t5)
+  %t7 = mul nsw i32 %t6, 10
+  %t8 = load ptr, ptr %t1, align 8
+  %t9 = getelementptr inbounds i8, ptr %t8, i64 8
+  %t10 = load ptr, ptr %t9, align 8
+  %t11 = call i32 @_ZN3bd51fERi(ptr %t10)
+  %t12 = add nsw i32 %t7, %t11
+  store i32 %t12, ptr %t2, align 4
+  br label %return
+
+return:
+  %t13 = load i32, ptr %t2, align 4
+  ret i32 %t13
+}
+
+@.str.17 = private unnamed_addr constant [6 x i8] c"%d%d \00", align 1
+@.str.18 = private unnamed_addr constant [2 x i8] c"\0A\00", align 1
+define i32 @_ZN3nn11eEDn(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  %t3 = icmp eq ptr null, null
+  %t4 = zext i1 %t3 to i32
+  store i32 %t4, ptr %t2, align 4
+  br label %return
+
+return:
+  %t5 = load i32, ptr %t2, align 4
+  ret i32 %t5
+}
+
+define i32 @_ZN3nn13runEv() {
+entry:
+  %t1 = alloca i32, align 4
+  %t2 = call i32 @_ZN3nn13ambINS_1OEEEiv()
+  %t3 = call i32 @_ZN3nn13amdINS_1OEEEiv()
+  %t4 = call i32 @_ZN3nn11O1bEDn(ptr null)
+  %t5 = call i32 (...) @_ZN3nn11O1bEz(i32 1)
+  %t6 = call i32 @_ZN3nn11O1cEi(i32 0)
+  %t7 = call i32 @_ZN3nn11O1dEDn(ptr null)
+  %t8 = call i32 @_ZN3nn11eEDn(ptr null)
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.10, i32 %t2, i32 %t3, i32 %t4, i32 %t5, i32 %t6, i32 %t7, i32 %t8)
+  store i32 0, ptr %t1, align 4
+  br label %return
+
+return:
+  %t9 = load i32, ptr %t1, align 4
+  ret i32 %t9
+}
+
+define linkonce_odr i32 @_ZN3nn13ambINS_1OEEEiv() {
+entry:
+  %t1 = alloca i32, align 4
+  store i32 0, ptr %t1, align 4
+  br label %return
+
+return:
+  %t2 = load i32, ptr %t1, align 4
+  ret i32 %t2
+}
+
+define linkonce_odr i32 @_ZN3nn13amdINS_1OEEEiv() {
+entry:
+  %t1 = alloca i32, align 4
+  store i32 0, ptr %t1, align 4
+  br label %return
+
+return:
+  %t2 = load i32, ptr %t1, align 4
+  ret i32 %t2
+}
+
+define linkonce_odr i32 @_ZN3nn11O1bEDn(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 3, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define linkonce_odr i32 @_ZN3nn11O1bEz(...) {
+entry:
+  %t1 = alloca i32, align 4
+  store i32 4, ptr %t1, align 4
+  br label %return
+
+return:
+  %t2 = load i32, ptr %t1, align 4
+  ret i32 %t2
+}
+
+define linkonce_odr i32 @_ZN3nn11O1cEi(i32 %a0) {
+entry:
+  %t1 = alloca i32, align 4
+  %t2 = alloca i32, align 4
+  store i32 %a0, ptr %t1, align 4
+  store i32 6, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define linkonce_odr i32 @_ZN3nn11O1dEDn(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  %t2 = alloca i32, align 4
+  store ptr %a0, ptr %t1, align 8
+  store i32 7, ptr %t2, align 4
+  br label %return
+
+return:
+  %t3 = load i32, ptr %t2, align 4
+  ret i32 %t3
+}
+
+define i32 @main() {
+entry:
+  %t1 = alloca i32, align 4
+  %t28 = alloca i64, align 8
+  %t29 = alloca i32, align 4
+  store i32 0, ptr %t1, align 4
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.19)
+  %t2 = call i32 @_ZN3bf13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.20)
+  %t3 = call i32 @_ZN3dg13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.21)
+  %t4 = call i32 @_ZN3bi23runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.22)
+  %t5 = call i32 @_ZN3op53runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.23)
+  %t6 = call i32 @_ZN3op63runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.24)
+  %t7 = call i32 @_ZN3mp13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.25)
+  %t8 = call i32 @_ZN3bc93runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.26)
+  %t9 = call i32 @_ZN3pk93runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.27)
+  %t10 = call i32 @_ZN3bd33runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.28)
+  %t11 = call i32 @_ZN3va23runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.29)
+  %t12 = call i32 @_ZN3cv13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.30)
+  %t13 = call i32 @_ZN3uc13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.31)
+  %t14 = call i32 @_ZN3cm23runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.32)
+  %t15 = call i32 @_ZN3tt13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.33)
+  %t16 = call i32 @_ZN3sl23runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.34)
+  %t17 = call i32 @_ZN3fc13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.35)
+  %t18 = call i32 @_ZN3da13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.36)
+  %t19 = call i32 @_ZN3cr13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.37)
+  %t20 = call i32 @_ZN3cr23runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.38)
+  %t21 = call i32 @_ZN3se33runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.39)
+  %t22 = call i32 @_ZN2y43runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.40)
+  %t23 = call i32 @_ZN2y33runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.41)
+  %t24 = call i32 @_ZN3gc13runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.42)
+  %t25 = call i32 @_ZN3un23runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.43)
+  %t26 = call i32 @_ZN3bd53runEv()
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.44)
+  %t27 = call i32 @_ZN3nn13runEv()
+  store i64 -3750763034362895579, ptr %t28, align 8
+  store i32 0, ptr %t29, align 4
+  br label %for.cond30
+
+for.cond30:
+  %t34 = load i32, ptr %t29, align 4
+  %t35 = icmp slt i32 %t34, 9
+  br i1 %t35, label %for.body31, label %for.end33
+
+for.body31:
+  %t36 = load i64, ptr %t28, align 8
+  %t37 = load i32, ptr %t29, align 4
+  %t38 = zext i32 %t37 to i64
+  %t39 = xor i64 %t36, %t38
+  %t40 = mul i64 %t39, 1099511628211
+  store i64 %t40, ptr %t28, align 8
+  br label %for.inc32
+
+for.inc32:
+  %t41 = load i32, ptr %t29, align 4
+  %t42 = add nsw i32 %t41, 1
+  store i32 %t42, ptr %t29, align 4
+  br label %for.cond30
+
+for.end33:
+  %t43 = load i64, ptr %t28, align 8
+  call void (ptr, ...) @_ZL3outPKcz(ptr @.str.45, i64 %t43)
+  br label %return
+
+return:
+  %t44 = load i32, ptr %t1, align 4
+  ret i32 %t44
+}
+
+@.str.19 = private unnamed_addr constant [5 x i8] c"bf1\0A\00", align 1
+@.str.20 = private unnamed_addr constant [5 x i8] c"dg1\0A\00", align 1
+@.str.21 = private unnamed_addr constant [5 x i8] c"bi2\0A\00", align 1
+@.str.22 = private unnamed_addr constant [5 x i8] c"op5\0A\00", align 1
+@.str.23 = private unnamed_addr constant [5 x i8] c"op6\0A\00", align 1
+@.str.24 = private unnamed_addr constant [5 x i8] c"mp1\0A\00", align 1
+@.str.25 = private unnamed_addr constant [5 x i8] c"bc9\0A\00", align 1
+@.str.26 = private unnamed_addr constant [5 x i8] c"pk9\0A\00", align 1
+@.str.27 = private unnamed_addr constant [5 x i8] c"bd3\0A\00", align 1
+@.str.28 = private unnamed_addr constant [5 x i8] c"va2\0A\00", align 1
+@.str.29 = private unnamed_addr constant [5 x i8] c"cv1\0A\00", align 1
+@.str.30 = private unnamed_addr constant [5 x i8] c"uc1\0A\00", align 1
+@.str.31 = private unnamed_addr constant [5 x i8] c"cm2\0A\00", align 1
+@.str.32 = private unnamed_addr constant [5 x i8] c"tt1\0A\00", align 1
+@.str.33 = private unnamed_addr constant [5 x i8] c"sl2\0A\00", align 1
+@.str.34 = private unnamed_addr constant [5 x i8] c"fc1\0A\00", align 1
+@.str.35 = private unnamed_addr constant [5 x i8] c"da1\0A\00", align 1
+@.str.36 = private unnamed_addr constant [5 x i8] c"cr1\0A\00", align 1
+@.str.37 = private unnamed_addr constant [5 x i8] c"cr2\0A\00", align 1
+@.str.38 = private unnamed_addr constant [5 x i8] c"se3\0A\00", align 1
+@.str.39 = private unnamed_addr constant [4 x i8] c"y4\0A\00", align 1
+@.str.40 = private unnamed_addr constant [4 x i8] c"y3\0A\00", align 1
+@.str.41 = private unnamed_addr constant [5 x i8] c"gc1\0A\00", align 1
+@.str.42 = private unnamed_addr constant [5 x i8] c"un2\0A\00", align 1
+@.str.43 = private unnamed_addr constant [5 x i8] c"bd5\0A\00", align 1
+@.str.44 = private unnamed_addr constant [5 x i8] c"nn1\0A\00", align 1
+@.str.45 = private unnamed_addr constant [4 x i8] c"%x\0A\00", align 1
 declare void @llvm.va_start.p0(ptr) nounwind
 define internal void @_ZZL3outPKczENK3$_0clEyji(ptr %a0, i64 %a1, i32 %a2, i32 %a3) {
 entry:
@@ -3401,7 +5265,7 @@ do.body8:
   %t12 = load i32, ptr %t3, align 4
   %t13 = zext i32 %t12 to i64
   %t14 = urem i64 %t11, %t13
-  %t15 = getelementptr inbounds i8, ptr @.str.33, i64 %t14
+  %t15 = getelementptr inbounds i8, ptr @.str.46, i64 %t14
   %t16 = load i8, ptr %t15, align 1
   %t17 = load i32, ptr %t7, align 4
   %t18 = add nsw i32 %t17, 1
@@ -3469,7 +5333,7 @@ return:
 
 declare void @llvm.va_end.p0(ptr) nounwind
 declare i64 @write(i32, ptr, i64)
-@.str.33 = private unnamed_addr constant [17 x i8] c"0123456789abcdef\00", align 1
+@.str.46 = private unnamed_addr constant [17 x i8] c"0123456789abcdef\00", align 1
 define linkonce_odr void @_ZN3bi21CC2ERKS0_(ptr %a0, ptr %a1) {
 entry:
   %t1 = alloca ptr, align 8
@@ -3980,8 +5844,8 @@ return:
   ret void
 }
 
-@.str.34 = private unnamed_addr constant [3 x i8] c"& \00", align 1
-@.str.35 = private unnamed_addr constant [2 x i8] c"z\00", align 1
+@.str.47 = private unnamed_addr constant [3 x i8] c"& \00", align 1
+@.str.48 = private unnamed_addr constant [2 x i8] c"z\00", align 1
 define linkonce_odr void @_ZN3cr11RC2Ev(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
@@ -4009,10 +5873,9 @@ return:
   ret ptr %t5
 }
 
-@.str.36 = private unnamed_addr constant [2 x i8] c"\0A\00", align 1
-@.str.37 = private unnamed_addr constant [2 x i8] c"a\00", align 1
-@.str.38 = private unnamed_addr constant [3 x i8] c"- \00", align 1
-define linkonce_odr i32 @_ZN3se11O1gERA3_Ki(ptr %a0) {
+@.str.49 = private unnamed_addr constant [2 x i8] c"a\00", align 1
+@.str.50 = private unnamed_addr constant [3 x i8] c"- \00", align 1
+define linkonce_odr i32 @_ZN3se31O1gERA3_Ki(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -4025,7 +5888,7 @@ return:
   ret i32 %t3
 }
 
-define linkonce_odr i32 @_ZN3se11O1hERA2_KNS_1SE(ptr %a0) {
+define linkonce_odr i32 @_ZN3se31O1hERA2_KNS_1SE(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -4038,7 +5901,7 @@ return:
   ret i32 %t3
 }
 
-define linkonce_odr i32 @_ZN3se11O1kERA2_Kl(ptr %a0) {
+define linkonce_odr i32 @_ZN3se31O1kERA2_Kl(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -4051,7 +5914,7 @@ return:
   ret i32 %t3
 }
 
-define linkonce_odr i32 @_ZN3se11O1mERA2_KNS_1PE(ptr %a0) {
+define linkonce_odr i32 @_ZN3se31O1mERA2_KNS_1PE(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -4064,7 +5927,7 @@ return:
   ret i32 %t3
 }
 
-define linkonce_odr i32 @_ZN3se11O1nEi(i32 %a0) {
+define linkonce_odr i32 @_ZN3se31O1nEi(i32 %a0) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -4075,5 +5938,53 @@ entry:
 return:
   %t3 = load i32, ptr %t2, align 4
   ret i32 %t3
+}
+
+define linkonce_odr void @_ZN2y41ZC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  store i32 9, ptr %t2, align 4
+  br label %return
+
+return:
+  ret void
+}
+
+define linkonce_odr void @_ZN2y41AC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  store i32 3, ptr %t2, align 4
+  br label %return
+
+return:
+  ret void
+}
+
+define linkonce_odr void @_ZN2y31ZC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  store i32 9, ptr %t2, align 4
+  br label %return
+
+return:
+  ret void
+}
+
+define linkonce_odr void @_ZN2y31AC2Ev(ptr %a0) {
+entry:
+  %t1 = alloca ptr, align 8
+  store ptr %a0, ptr %t1, align 8
+  %t2 = load ptr, ptr %t1, align 8
+  store i32 3, ptr %t2, align 4
+  br label %return
+
+return:
+  ret void
 }
 
