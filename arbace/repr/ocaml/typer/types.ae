@@ -810,7 +810,7 @@
                  (run! #(update-level lv %) (d 2))
                  (catch arbace.lang.ExceptionInfo x
                    (set-level! t lt)
-                   (if-let [e (when (#{:escape :escape-self} (:unify (ex-data x))) (expansion))]
+                   (if-let [e (when (#{:escape :escape-self :escape-univar} (:unify (ex-data x))) (expansion))]
                      (do (link! t e) (update-level lv e))
                      (throw x)))))
           ;; the name of a row or of an object, scoped deeper, dropped
@@ -865,6 +865,18 @@
     (throw (ex-info "Unify" {:unify :mismatch :t1 t1 :t2 t2}))))
 
 (declare unify unify-row unify-fields associate-fields build-fields)
+
+(defn- enter-poly
+  "Ctype.enter_poly: the bodies of two polytypes of as many universal variables, these paired as fresh ones shared by both, that no
+  variable of the two types may be bound to (occur_univar). The copies are generic: a variable bound to one has it lowered to its
+  level, so a universal variable is met there, and an abbreviation in them expands at that level, its constrained parameters bound
+  to them (typing-poly-bugs/pr5673)"
+  [d1 d2]
+  (let [vs (mapv (fn [_] (let [u (newty2 generic-level [:Tunivar nil])] (swap! u assoc :scope generic-level) u)) (d1 2))
+        saved @current-level]
+    (try (reset! current-level generic-level)
+         [(instance-univars (d1 2) vs (d1 1)) (instance-univars (d2 2) vs (d2 1))]
+         (finally (reset! current-level saved)))))
 
 (defn- unify-list [l1 l2]
   (when-not (= (count l1) (count l2)) (unify-error nil nil))
@@ -998,11 +1010,7 @@
                                           (when-not (try-unify (go)) (unify-error t1 t2))
                                           (go)))
           (= :Tfield (d1 0) (d2 0)) (unify-fields t1 t2)
-          ;; Ctype.unify's polytypes (enter_poly): their universal variables paired, as fresh ones shared by both bodies that no
-          ;; variable of the two types may be bound to (occur_univar)
-          (and (= :Tpoly (d1 0) (d2 0)) (= (count (d1 2)) (count (d2 2))))
-          (let [vs (mapv (fn [_] (let [u (newty2 generic-level [:Tunivar nil])] (swap! u assoc :scope generic-level) u)) (d1 2))]
-            (unify (instance-univars (d1 2) vs (d1 1)) (instance-univars (d2 2) vs (d2 1))))
+          (and (= :Tpoly (d1 0) (d2 0)) (= (count (d1 2)) (count (d2 2)))) (let [[b1 b2] (enter-poly d1 d2)] (unify b1 b2))
           (= :Tobject (d1 0) (d2 0)) (let [saved @t1]
                                        (link! t1 t2)
                                        (try (unify-fields (d1 1) (d2 1))
@@ -1278,7 +1286,7 @@
 (declare unify)
 
 (defn subtype
-  "Ctype.subtype without objects, functors and universal variables: the constraints making t1 a subtype of t2, as a
+  "Ctype.subtype without functors: the constraints making t1 a subtype of t2, as a
   function that enforces them (unifications); throws {:subtype true} when t1 cannot be a subtype of t2"
   [t1 t2]
   (let [seen (atom #{})]
@@ -1320,6 +1328,8 @@
                         (if (and (tvar? (object-row (d1 1))) (tvar? (object-row (d2 1))))
                           (conj cs [t1 t2])
                           (sub-fields (d1 1) (d2 1) cs))
+                        (and (= :Tpoly (d1 0) (d2 0)) (= (count (d1 2)) (count (d2 2))))
+                        (let [[b1 b2] (enter-poly d1 d2)] (sub b1 b2 cs))
                         :else (conj cs [t1 t2])))))))
             (sub-fields [ty1 ty2 cs]
               ;; Ctype.subtype_fields

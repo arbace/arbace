@@ -1072,7 +1072,8 @@ the two others are named below. From typing/typeclass.ml, ctype.ml, typedecl.ml,
   constrained parameter, its own name in its methods, is a target (a16 to a18 of section 34). In a scope of its own (a GADT case) one
   unification shares its expansions (`fresh-memo`): it had no end where a class type names itself below another name.
 - **A method's polymorphic type** (`check_univars`, `instance_poly_fixed`, `fixed_type`): the body may not be less general, nor extend
-  the row that a universal variable closes.
+  the row that a universal variable closes. Two such types are unified over copies of generic nodes, so a universal variable is met by any
+  variable bound to a type that holds it.
 - **Type declarations** (`check_well_founded`, `check_regularity`, `closed_type_decl`): cyclic, irregular and unclosed ones.
 - **Names** (`Signature_names`): a type, a class, a module or a module type twice in a structure or a signature; an included one is hidden.
 - **`let module`** (`update_level`'s scope): a type of a local module does not leave it: `The type constructor L.t would escape its scope`;
@@ -1105,14 +1106,15 @@ Named limits:
   let v = { u = 3 }`); a polymorphic parameter taken as a monomorphic one, for its definition and its arguments alike (`let p : ('a. 'a -> 'a) -> int =
   fun id -> id 3`, `p (fun x -> x + 1)`); a private abbreviation used as its manifest without a coercion (`private int` as an `int`,
   `type t = private < x : int >  let f (x : t) = x#x`); a method whose whole type is a variable against `'a. 'a` (`(object method m = x end : < m :
-  'a. 'a >)`: the variable is bound to the polytype, and its uses are then refused); a class's parameter that only its class type's own arguments name
+  'a. 'a >)`: the variable is bound to the polytype, and its uses are then refused); two equal polymorphic methods over an abbreviation with a constraint, which OCaml itself calls a known problem
+  (typing-poly/pr9603); a class's parameter that only its class type's own arguments name
   (`class type ['a] s = object method t : 'a s end  class ['a] l = object (self) method t = (self :> 'a s) end`: OCaml, which unifies the two `s`
   expanded, finds `'b s` with `'b` unbound);
 - right programs refused: a recursive module that names a class type or a class of its own group (`B.t` in A's class type, `new M.c` in M: "Unbound
   type constructor"); two class types or rows that expand without end in different steps (`class type ['a] t = object method m : 'a t t end`, coerced;
   a GADT's match on `(< m : 'a > as 'a)` against `(< m : < m : 'b > > as 'b)`), the typer's limit; from OCaml's typing-poly tests, a class whose
   self has the type `#c`, `c`'s method polymorphic (`class d = object (_ : #c) method id x = x end`), a function's parameter of a polymorphic type
-  (`fun id -> id 3, id "three"` at `('a. 'a -> 'a) -> int * string`), a universal variable that is a `#c` with arguments (pr5673_ok), and a match on a
+  (`fun id -> id 3, id "three"` at `('a. 'a -> 'a) -> int * string`), and a match on a
   tag its row does not have, which OCaml only warns of;
 - pr7284_bad is refused for a warning made an error by an attribute, not by the typer;
 - the printed signature names some types by another of their names than `ocamlc -i`, and prints a type an `include` hid (six rows of
