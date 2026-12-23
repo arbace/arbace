@@ -3070,13 +3070,27 @@
                   ;; (cpp-iter-concepts-1223: the conjunction's and disjunction's operands in order, short-circuited,
                   ;; [temp.constr.op]/3-4: the second not substituted when the first decides, `requires (sizeof(T) == 1) &&
                   ;; (boom<T>())` of an int not satisfied, boom<int>'s static_assert never instantiated; `A || B` true by A alone)
+                  ;; (and each atom with a flag of its own, [temp.constr.atomic]/3: a decltype failed in its substitution
+                  ;; makes it not satisfied -- decltype-of with no flag gives a stand-in type, on which `!same<Foo<T>, long>`
+                  ;; had been true for a T without foo; and in the code generator a disjunction's first operand whose
+                  ;; substitution fails is not satisfied, the second then deciding, `(T::v > 0) || (sizeof(T) == 4)` of an
+                  ;; int satisfied; the checker's such failure still the whole constraint's, its explanation kept)
                   ((fn sat [n]
                      (let [k (:kind n)]
                        (cond (#{"ParenExpr" "ExprWithCleanups"} k) (sat (first (kids n)))
                              (and (= "BinaryOperator" k) (#{"&&" "||"} (:opcode n)))
-                             (let [[a b] (kids n) va (sat a)]
+                             (let [[a b] (kids n)
+                                   va (if (and (= "||" (:opcode n)) (not (checking?)))
+                                        (try (sat a)
+                                             (catch arbace.lang.ExceptionInfo x
+                                               (if (or (= :depth (:codegen/refused (ex-data x)))
+                                                       (re-find #"depends on itself" (str (ex-message x))))
+                                                 (throw x)
+                                                 false)))
+                                        (sat a))]
                                (if (= "&&" (:opcode n)) (and va (sat b)) (or va (sat b))))
-                             :else (not= 0 (long (const-int scope n))))))
+                             :else (let [f (atom false) v (binding [*decltype-failed* f] (const-int scope n))]
+                                     (and (not @f) (not= 0 (long v)))))))
                    rc))
                 (finally (when a (reset! a saved))))))
        (catch arbace.lang.ExceptionInfo e
