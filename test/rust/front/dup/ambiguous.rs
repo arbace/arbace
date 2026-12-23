@@ -335,3 +335,7 @@ mod a { macro_rules! m { () => { 1 } } pub fn f() -> u8 { m!() } } mod b { macro
 mod a { macro_rules! asm { () => {} } pub(crate) use asm; } use a::*; fn main() { asm!(); }
 //# w26_std_matches_try
 mod a { macro_rules! todo { () => {} } pub(crate) use todo; macro_rules! hello { () => {} } pub(crate) use hello; } use a::*; fn main() { hello!(); }
+//# w07_renamed
+mod a { macro_rules! m { () => {} } pub(crate) use m as k; } mod b { macro_rules! m { () => {} } pub(crate) use m as k; } use a::*; use b::*; fn main() { k!(); } //~ E0659
+//# w12_std_vec_child
+mod a { macro_rules! vec { () => { 1 } } pub(crate) use vec; } mod z { use super::a::*; pub fn f() { let _ = vec!(); } } fn main() { let _ = vec![1]; z::f(); } //~ E0659

@@ -4474,6 +4474,12 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   `impl Drop`'s `drop` is collected at the type's arguments; a program closure's type form is its own (`own-closure-form`).
   The judge: b49 and b50 (c2r_mutability_controls), `// expect: prints`, gcc's and rustc's output. Left: a library type's own
   Drop impl (Box, Vec) has no body in the vocabulary, and is refused by name.
+- **A macro's name by its scopes** (rust-front-left-1223; rustc_resolve's macros.rs, early_resolve_ident): the expander took a macro by
+  its last segment alone, so `use m as k` had no macro, `a::m!()` and `b::m!()` were one, and a module's own `vec!` was the whole
+  crate's. It now looks where rustc does (`scoped-macro`): the macro_rules! in scope by the text (out of a module by #[macro_use]
+  alone), then the module's items, imports and globs, #[macro_export]'s at the root, then std's; `$crate` is the crate of the macro's text.
+  Left to the name alone, as before: a name an import in a block or in a macro's output brings, a `macro` item a macro makes, another
+  crate's. The judge: macros.rs (23 legal programs), ambiguous.rs, and b51, each call's value (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
