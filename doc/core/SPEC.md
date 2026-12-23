@@ -28846,6 +28846,9 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   and nothing of a quotient or a root): `mach$sum` (`a * b + c`, for a sum `a * 1 + c`, for a product with a zero of its own sign), `mach$div`, `mach$sqrt`, `mach$narrow` (binary64 to
   binary32), `mach$int` (from an integer), each with its format's bits. The result itself stays the processor's. In every other program nothing is worked out or handed over: its
   unit is what it was, byte for byte.
+- **Another rounding mode** (`round`, §45.1) is the same functions', which take the mode as well and give the result or the exceptions, and `mach$rint` for a whole number: a
+  directed rounding is decided by the bits that fall off and the sign, once, in whole numbers. What is no number, or a zero, takes the processor's operation, exact in every
+  mode but for the sign of a sum that is zero. A mode known to be 0 is the processor's operation alone, one read from a cell compared with 0 first.
 - **`clz`, `ctz`, `popcnt`** are the evaluator's functions `a_clz_64`, `a_ctz_64` and `__builtin_popcountll` (the native emitter has not the last), a narrower
   number made one of 64 bits first.
 - Refused besides: an instruction with a relocation (`reloc`: link the object first), what the table refuses.
@@ -28935,8 +28938,8 @@ cells' bits, and nothing of an instruction set is in them; the rows say what RIS
 
 ### 45.1 The words
 
-`F` is `f32` or `f64`. A float's value is its bits, a binary32's in the low 32 of the number; the words are IEEE 754's operations in
-the default rounding mode (to nearest, ties to even), `arbace.kernel.asm.float` on numbers, exact.
+`F` is `f32` or `f64`. A float's value is its bits, a binary32's in the low 32 of the number; the words are IEEE 754's operations,
+in the default rounding mode (to nearest, ties to even) but in `(round MODE E)`; `arbace.kernel.asm.float` on numbers, exact.
 
 | word | value |
 |---|---|
@@ -28946,13 +28949,13 @@ the default rounding mode (to nearest, ties to even), `arbace.kernel.asm.float` 
 | `(itof F T a)` | the integer `a` of type `T` (signed or unsigned, 32 or 64 bits) as a float |
 | `(ftoi T F a)` | towards zero, as the integer type `T`; defined in range only |
 | `(rint F a)` | the integral value nearest, ties to even; a zero keeps its sign |
-| `(exc E)` | the exceptions the float word `E` raises: NV 16, DZ 8, OF 4, UF 2, NX 1, underflow detected after rounding |
+| `(round MODE E)` | the word `E`, one that rounds (`fadd fsub fmul fdiv fsqrt fma fcv itof rint`), by MODE, a number of 64 bits: 0 to nearest, ties to even, which is `E` itself, 1 towards zero, 2 down, 3 up, 4 to nearest, ties away from zero (CRS23-A5-B20) |
+| `(exc E)` | the exceptions the float word `E`, or `(round MODE E)`, raises: NV 16, DZ 8, OF 4, UF 2, NX 1, underflow detected after rounding |
 | `(cell r)` | the whole cell the register operand `r` is part of, its view aside |
 
 **No word says which NaN comes out** (§44.4), nor what `ftoi` gives out of range. The interpreter's words give the first NaN operand
 made quiet, or the negative default NaN, and the type's least number out of range: x86's, so a RISC-V row that left either to the
-word would show it at once (the control `nan-word`). Their flat lowering is the lowering's (A5's author's): `num.float` for the
-four operations, compositions and the runtime layer's calls for the rest, as Wasm's (§22.10).
+word would show it at once (the control `nan-word`). Their flat lowering is §44.6's.
 
 ### 45.2 RISC-V's rows
 
@@ -28965,10 +28968,9 @@ four operations, compositions and the runtime layer's calls for the rest, as Was
 - **Flags.** `fflags` accrues `exc`'s mask, never cleared by an arithmetic instruction; `frflags`, `fsflags`, `frrm`, `fsrm`, `frcsr`
   and `fscsr` (CSRRW, CSRRS, CSRRC and their immediate forms on CSR 1, 2, 3) read and write the cells. Any other CSR is refused, "a
   special register" (D4).
-- **Rounding modes.** RNE (0) alone. Another static mode is refused, "a rounding mode other than the default"; DYN (7) reads `FRM`,
-  and a vector with `FRM` not RNE traps, "a dynamic rounding mode other than the default" (a `core.trap` of what is not lowered, as
-  JavaScript's). A conversion that is always exact (`fcvt.d.s`, `fcvt.d.w`, `fcvt.d.wu`) takes every valid mode. **A conversion to an
-  integer takes RTZ (1) as its own**: `ftoi` alone; in RNE it is `ftoi` of `rint`. It saturates, a NaN as the greatest, and raises NV
+- **Rounding modes.** An instruction's own mode, RNE 0, RTZ 1, RDN 2, RUP 3 or RMM 4 (`round`'s numbers), or DYN (7), which is `FRM`'s. 5 and 6, and
+  `FRM` above 4 where an instruction reads it, are an illegal instruction, for a conversion that is always exact (`fcvt.d.s`, `fcvt.d.w`, `fcvt.d.wu`) too; `FRM` itself holds any three
+  bits. **A conversion to an integer takes RTZ (1) as its own**: `ftoi` alone; in the others it is `ftoi` of `rint` in the mode. It saturates, a NaN as the greatest, and raises NV
   alone when out of range.
 - **fmadd and the negated forms** negate the operands (`xor` of the sign), so an exact zero is +0 in every form.
 
@@ -28978,33 +28980,30 @@ four operations, compositions and the runtime layer's calls for the rest, as Was
 programs (`fp-arith-d.s` `fp-arith-s.s` `fp-fma-d.s` `fp-fma-s.s` `fp-cmp.s` `fp-cvt-int.s` `fp-cvt-fp.s`), each assembled by
 Arbace's assembler (RV64GC) and decoded by the crop's decoder. Each loop runs one instruction over a table of vectors; its body runs on
 the table's interpreter (`meaning/run`) once a vector, the vector at `s0`, and **the program's own branches judge it**: the result's
-bits and fflags, NaN bits included. A vector is equal, or refused by one of the two rounding names where the loop's mode (or the
-vector's frm) is not RNE; any other refusal fails it. No lowering is used: the table is judged before A5's lowering takes it.
+bits and fflags, NaN bits included. Every vector must be equal, in every mode; a refusal or a trap fails it. `illegal` runs each instruction that reads frm with 5, 6 and 7 there,
+and with 5 and 6 as its own mode: each an illegal instruction (36 instructions). No lowering is used: the table is judged before A5's lowering takes it.
 
 **The hand-written programs run whole** (`run-program`): linked by Arbace's linker with their `# with:` sources, run from `_start` on
 the interpreter, memory of bytes (`run`'s one memory, `:bytes`, A8's judge's too, so rmw and cas see it; a NOBITS section's bytes
 are zeros, and an address no section or store gave a byte is refused by name, never read as 0: the control `unmapped`), `exit` and
 `write` the runner's (the table refuses `ecall`), and
-judged by their headers' exit status and output. `fp-move` (99 instructions) and `fp-box` (109) pass. `fp-csr` is refused by name
-at its step 5, as stated (`refused-programs`): a division in DYN with frm RUP. `test/core/mach/fp-csr-rne.s` is fp-csr without
-the steps in other modes (5 in DYN with frm RNE, 6 a static RNE with frm RDN, 11's addition RNE), so fscsr, the swaps, csrs and
-csrc, feq quiet and flt signalling are judged too; it exits 0 on the table (128 instructions), and rv64i's run of it is the
-main host's (`.tmp/a6/for-main/`).
+judged by their headers' exit status and output. `fp-move` (99 instructions), `fp-box` (109), `fp-csr` (149) and `fp-corners` pass.
 
-| program | loops | vectors equal | refused by a rounding name |
-|---|---:|---:|---:|
-| fp-arith-d | 30 | 204 | 816 |
-| fp-arith-s | 30 | 204 | 816 |
-| fp-fma-d | 24 | 184 | 736 |
-| fp-fma-s | 24 | 184 | 736 |
-| fp-cmp | 22 | 696 | 0 |
-| fp-cvt-int | 48 | 288 | 512 |
-| fp-cvt-fp | 60 | 248 | 272 |
+| program | loops | vectors equal |
+|---|---:|---:|
+| fp-arith-d | 30 | 1,020 |
+| fp-arith-s | 30 | 1,020 |
+| fp-fma-d | 24 | 920 |
+| fp-fma-s | 24 | 920 |
+| fp-cmp | 22 | 696 |
+| fp-cvt-int | 48 | 800 |
+| fp-cvt-fp | 60 | 520 |
 
 **Controls**, each a change of the table's text that must fail a vector: `fma-twice` (fmadd as a multiplication, then an addition),
 `nan-word` (the NaN left to the word), `nan-payload` (a canonical NaN's payload changed), `flag-dropped` (UF not accrued),
 `unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `fmv-boxed` (fmv.x.w read through the box:
-fp-box fails), `csr-frm` (fcsr's frm field from the wrong bits: fp-csr-rne fails), `rtz-as-rne` (fcvt's rtz taken as RNE).
+fp-box fails), `csr-frm` (fcsr's frm field from the wrong bits: fp-csr fails), `rtz-as-rne` (fcvt's rtz taken as RNE);
+and of the modes `mode-down-up`, `dyn-default`, `exc-default`, `cvt-default`, `cvt-from-default`.
 
 **The corners** (A6's review, finding 1: about 21 records' corners no generated vector reached, and ten table mutants surviving).
 The sample's runs bind §44.8's hook (`meaning/*corners*`): each generated loop's instruction and every F or D instruction of the
@@ -29017,9 +29016,9 @@ NV alone) and of −1; fclass of each special class; fcvt.s.d and fcvt.d.s of a 
 of +inf, a sNaN, −1 and −0; a sum's overflow (OF and NX) and inf − inf; feq, flt and fle both ways and with NaNs; fsw and fsd of an
 unboxed cell; and fflags' accrual: NX then an exact addition (NX stays), DZ then NX (both), and every flag set before an
 instruction of each F and D kind (the flags stay, so each record's `(set F (or F ...))` meets its flag both ways). 60 of the 62 F
-and D records meet 638 corners; six stay unmet, pinned: exact-rm's reserved frm in DYN (FCVT_D_S, FCVT_D_W, FCVT_D_WU), an
-illegal instruction that ends a whole program. FSW and FSD meet no corner (their rows have none). The hook's `exc` takes the word
-inside a comparison's corner (feq, flt and fle are watched since §47.6): before, under the hook, fp-box, fp-csr-rne and the
+and D records meet 671 corners, none left unmet: DYN's reserved frm is `illegal`'s.
+FSW and FSD meet no corner (their rows have none). The hook's `exc` takes the word
+inside a comparison's corner (feq, flt and fle are watched since §47.6): before, under the hook, fp-box and the
 comparisons' loops were refused ("exc takes one float word").
 
 **The corners' controls**, the mutants that survived the generated programs, each failing fp-corners at its step: `fmin-zero-a`,
@@ -29047,6 +29046,7 @@ itself; with it, step 71 fails. `cvt-ds-nan-word` was already caught (step 75: t
 | CRS23-A6-B2 | NaN boxing a view kind, `:box`, with the table's NaN | the rows reading the upper half | one place, as §44's partial registers |
 | CRS23-A6-B3 | in the interpreter, DYN with frm not RNE a trap by name, at run time; in the lowering, a unit that writes frm refused (B1) | refusing every DYN instruction | frm is RNE unless a program writes it; most DYN instructions run in the default mode |
 | CRS23-A6-B4 | a conversion to an integer takes RTZ, its own mode | RNE alone | C's casts are `fcvt ... rtz`; `ftoi` is towards zero, and RNE is `ftoi` of `rint` |
+| CRS23-A5-B20 | **every mode in the meaning: `(round MODE E)`, its numbers RISC-V's**; B3's trap is gone, and B1's refusals of a reader of the flags and a writer of frm (§44.6) | a mode as an operand of each word; the names of the modes for numbers | one word more, and a row in the default mode, amd64's and arm64's among them, is as it was; frm is a number when the program runs |
 | CRS23-A6-B5 | the generated programs judged a loop at a time on the interpreter | the whole program on the lowering | the lowering is being written; the programs' own branches are the judge either way |
 
 ## 46. What amd64's instructions do (CRS23 A7)
