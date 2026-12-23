@@ -3,7 +3,9 @@
 # its flat unit, run by ci's interpreter, the unit's evaluator and the native emitter's image (--regs loop), each run's output
 # c-diff-kept.gcc's. The other roads judge the same file among their fixtures: cgo-sample and c2r-sample.
 # Then a control a road, whose run must differ: ci's node program and the unit with the checksum's multiplier changed, the image
-# with two values in one register (--regs-share).
+# with two values in one register (--regs-share). The native road is equal only with its floor held to test/core/native-floor.edn
+# (native-floor-1223, SPEC §58), and three controls must raise it: the image of an emptied template set, of one without bin, and
+# one the loader refuses in part (--no-poll).
 # The tools' host and the two Go interpreters alone: no Python, no compiler of C (the wide runs, bin/lib/core/c-diff, use them).
 # Usage: bin/core-kernel c-diff --kept      Writes .tmp/core-kernel/c-diff-kept. Exit 1 when a run is not as it must be
 set -uo pipefail
@@ -11,6 +13,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/budget-run.bash"
+. "$root/bin/lib/core/native-floor" || exit 1
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-2GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
@@ -32,24 +35,40 @@ for x in nodes core; do
   sed 's/\b1099511628211\b/1099511628213/g' "$k.$x" > "$kw/m/kept.$x"
   ! cmp -s "$k.$x" "$kw/m/kept.$x" || { echo "   FAIL c-diff kept: the checksum's multiplier is not in kept.$x"; bad=1; }
 done
-mkdir -p "$kw/m/share"; cp "$k.core" "$kw/m/share/kept.core"
+mkdir -p "$kw/m/share" "$kw/m/empty" "$kw/m/without-bin" "$kw/m/no-poll"; cp "$k.core" "$kw/m/share/kept.core"
 emit() { arbace_tool -m arbace.kernel.native emit "$@" --isa $isa --regs loop > "$kw/emit.log" 2>&1 < /dev/null || { echo "   FAIL c-diff kept: no image: $(tail -1 "$kw/emit.log")"; bad=1; }; }
 emit "$k.core" "$k.img"; emit "$k.core" "$kw/m/share/kept.img" --regs-share
+emit "$k.core" "$kw/m/empty/kept.img" --without "$(nf_all_kinds)"; emit "$k.core" "$kw/m/without-bin/kept.img" --without bin
+emit "$k.core" "$kw/m/no-poll/kept.img" --no-poll
 # run NAME WANT CMD...: WANT equal, differs (it ran to its end, status 0, and printed another answer) or faults (the machine code
-# stopped by the evaluator's own fault line): a tool that does not run is no caught control
+# stopped by the evaluator's own fault line): a tool that does not run is no caught control. A native run (--native-report
+# $kw/NAME.report among CMD) is equal only with its floor (bin/lib/core/native-floor, SPEC §58): what it left to the evaluator held
+# to the record's "c-diff-kept NAME" (a road), or above it (the floor's controls, control-native-empty and control-native-without-*)
 run() {
-  local n=$1 w=$2 st v; shift 2
+  local n=$1 w=$2 st v f= fw=held fv= o=; shift 2
   budget_run st 60 "$kw/$n.err" "$@" < /dev/null > "$kw/$n.out"
   v="ended with status $st"
   if [ "$st" = 0 ]; then cmp -s "$kw/$n.out" "$want" && v=equal || v=differs; elif grep -q '^flatrun: fault: ' "$kw/$n.err"; then v=faults; fi
-  if [ "$v" = "$w" ]; then echo "   ok   $n: $v"
-  else echo "   FAIL $n: $v, not $w (status $st; $(diff "$want" "$kw/$n.out" | sed -n '2p;/^>/{p;q}' | tr '\n' ' ')$(grep -m1 . "$kw/$n.err" | cut -c1-160))"; bad=1; fi
+  case " $* " in *" --native-report $kw/$n.report "*)
+    case $n in control-native-empty|control-native-without-*|control-native-no-poll) fw=rose o=.controls; f="c-diff-kept native-loop" ;; *) f="c-diff-kept $n" ;; esac
+    fv=$(nf_judge "$f" "$kw/$n.report" $fw "$kw/native-floor.observed$o") || v="$v, the floor not $([ $fw = held ] && echo held || echo risen)" ;;
+  esac
+  if [ "$v" = "$w" ]; then echo "   ok   $n: $v${fv:+; $fv}"
+  else echo "   FAIL $n: $v, not $w (status $st; $(diff "$want" "$kw/$n.out" | sed -n '2p;/^>/{p;q}' | tr '\n' ' ')$(grep -m1 . "$kw/$n.err" | cut -c1-160))${fv:+; $fv}"; bad=1; fi
 }
+nf_selftest || bad=1
 run ci equal "$cirun" "$k.nodes"
 run eval equal "$flat_exe" "$k.core"
-run native-loop equal "$flat_exe" --native "$k.img" "$k.core"
+run native-loop equal "$flat_exe" --native "$k.img" --native-report "$kw/native-loop.report" "$k.core"
 run control-ci differs "$cirun" "$kw/m/kept.nodes"
 run control-eval differs "$flat_exe" "$kw/m/kept.core"
 run control-native-share faults "$flat_exe" --native "$kw/m/share/kept.img" "$k.core"
-echo "core.kernel c-diff kept: $(wc -l < "$want") lines of gcc's on ci, eval and native-loop, 3 controls: $([ $bad = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
+# the floor's controls (native-floor-1223): the template set emptied, then one kind (bin, the integers' binary operations) taken
+# out; the evaluator runs what the image leaves, so each prints gcc's answer, and only the floor tells it
+run control-native-empty equal "$flat_exe" --native "$kw/m/empty/kept.img" --native-report "$kw/control-native-empty.report" "$k.core"
+run control-native-without-bin equal "$flat_exe" --native "$kw/m/without-bin/kept.img" --native-report "$kw/control-native-without-bin.report" "$k.core"
+# and the loader's (native-floor-1223): back edges without their poll, which the loader refuses, so 29 functions run whole on the
+# evaluator with the image's table as the good one's (the emitter's count alone would pass it)
+run control-native-no-poll equal "$flat_exe" --native "$kw/m/no-poll/kept.img" --native-report "$kw/control-native-no-poll.report" "$k.core"
+echo "core.kernel c-diff kept: $(wc -l < "$want") lines of gcc's on ci, eval and native-loop, 6 controls: $([ $bad = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
 exit $bad

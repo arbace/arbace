@@ -1,0 +1,163 @@
+# The native floor (native-floor-1223, doc/core/SPEC.md §58): what a native road leaves to the evaluator, counted from flatrun's
+# --native-report and held beside the road's verdict. Sourced by the checks that run the native emitter's images, never run.
+#
+# The emitter's fallback is on by default (arbace/kernel/native.ae, *fallback*): an operation whose kind the template set lacks is
+# its evaluator step, so an image whose table is empty still runs every function "natively", each operation a step, and prints the
+# evaluator's output. A native road's equal says nothing without these numbers; the helper says them, and holds them:
+# - a kept unit's to the record, exactly (test/core/native-floor.edn): a rise is a fault, a fall asks for the record renewed by name
+#   (bin/core-kernel native-floor renew FILE KEY...);
+# - a random program's to its family's kinds (nf_allow): none where the templates cover the family, else only the kinds recorded.
+# Built as recommended by main (2026-12-23), not ruled by the user.
+#
+# nf_count REPORT...: one line, "F native, E entered; S steps (KIND N, ...)[; not native: VERDICT N, ...]": the functions the
+# reports call native, their entries from Go, the steps their exits ran by kind (core.return(ret) a native frame's return to the
+# evaluator), and the functions of another verdict (refused by the emitter, refused-load, refused-entry: run whole on the evaluator).
+# The reports of one road over several runs are summed. A report that is missing or holds no function is said as such: "no report".
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1
+
+nf_count() {
+  local f; for f in "$@"; do [ -s "$f" ] || { echo "no report: $f"; return 1; }; done
+  awk -F'\t' '
+    $1 == -1 { next }
+    $3 == "native" {
+      nat++; d = $4
+      i = index(d, " entries, "); if (!i) { bad = bad " " $2; next }
+      h = substr(d, 1, i - 1); sub(/.*; /, "", h); ent += h
+      r = substr(d, i + 10); j = index(r, " steps ("); s = substr(r, 1, j - 1); steps += s
+      r = substr(r, j + 8); k = index(r, "); "); r = substr(r, 1, k - 1)
+      n = split(r, a, ", ")
+      for (q = 1; q <= n; q++) { m = a[q]; c = m; sub(/.* /, "", c); sub(/ [0-9]+$/, "", m); by[m] += c; kn[m] = 1 }
+      next }
+    { other[$3]++ }
+    END {
+      if (bad != "") { print "a native line not read:" bad; exit 1 }
+      if (!nat && !length(other)) { print "no report: no function"; exit 1 }
+      out = sprintf("%d native, %d entered; %d steps (", nat, ent, steps)
+      # the kinds in name order (busybox awk has no asort)
+      cnt = 0; for (m in kn) ks[++cnt] = m
+      for (x = 2; x <= cnt; x++) { v = ks[x]; y = x - 1; while (y > 0 && ks[y] > v) { ks[y + 1] = ks[y]; y-- } ks[y + 1] = v }
+      for (x = 1; x <= cnt; x++) out = out (x > 1 ? ", " : "") ks[x] " " by[ks[x]]
+      out = out ")"
+      cnt = 0; for (m in other) os[++cnt] = m
+      for (x = 2; x <= cnt; x++) { v = os[x]; y = x - 1; while (y > 0 && os[y] > v) { os[y + 1] = os[y]; y-- } os[y + 1] = v }
+      for (x = 1; x <= cnt; x++) out = out (x == 1 ? "; not native: " : ", ") os[x] " " other[os[x]]
+      print out }' "$@"
+}
+
+# nf_steps LINE: the steps of nf_count's line; nf_kinds LINE: its kinds, one a line (KIND N)
+nf_steps() { sed -n 's/^[0-9]* native, [0-9]* entered; \([0-9]*\) steps .*/\1/p' <<< "$1"; }
+nf_kinds() { sed -n 's/^[^(]* steps (\(.*\)).*/\1/p' <<< "${1%%; not native: *}" | tr -s ',' '\n' | sed 's/^ //' | grep .; }
+
+nf_record=${NATIVE_FLOOR_RECORD:-$root/test/core/native-floor.edn}
+nf_isa() { case $(uname -m) in x86_64) echo amd64 ;; aarch64|arm64) echo arm64 ;; *) uname -m ;; esac; }
+
+# nf_hold KEY LINE OBSERVED: LINE (nf_count's) held to the record's line of KEY and this host's ISA. Prints the verdict: "held",
+# "rose: ..." (a fault: more steps, a kind or a function not native the record lacks, fewer functions native), "fell: ..." (the
+# record to renew by name), "no record". Appends the observed line to the file OBSERVED (for bin/core-kernel native-floor renew).
+# Status 0 only when held.
+nf_hold() {
+  local key=$1 line=$2 obs=$3 isa want wk lk m wn ln rose= fell=
+  isa=$(nf_isa)
+  printf '[%s :%s "%s"]\n' "\"$key\"" "$isa" "$line" >> "$obs"
+  want=$(awk -v k="[\"$key\" :$isa \"" 'index($0, k) == 1 { s = substr($0, length(k) + 1); sub(/"\]$/, "", s); print s }' "$nf_record")
+  if [ -z "$want" ]; then echo "no record for \"$key\" :$isa in ${nf_record#"$root/"}: $line"; return 1; fi
+  if [ "$want" = "$line" ]; then echo "held"; return 0; fi
+  # the native functions, the steps by kind, the functions not native: each more is a rise, each fewer a fall (fewer native a rise)
+  wn=${want%% native,*} ln=${line%% native,*}
+  [ "$ln" -lt "$wn" ] && rose+="$((wn - ln)) functions fewer native; "; [ "$ln" -gt "$wn" ] && fell+="$((ln - wn)) functions more native; "
+  wk=$(nf_kinds "$want"); lk=$(nf_kinds "$line")
+  while read -r m; do [ -n "$m" ] || continue
+    ln=$(awk -v m="$m" '{ c = $NF; sub(/ [0-9]+$/, "") } $0 == m { print c }' <<< "$lk"); wn=$(awk -v m="$m" '{ c = $NF; sub(/ [0-9]+$/, "") } $0 == m { print c }' <<< "$wk")
+    if [ -z "$wn" ]; then rose+="$m $ln, a kind not recorded; "
+    elif [ "$ln" -gt "$wn" ]; then rose+="$m $ln, recorded $wn; "
+    elif [ "$ln" -lt "$wn" ]; then fell+="$m $ln, recorded $wn; "; fi
+  done <<< "$(sed 's/ [0-9]*$//' <<< "$lk")"
+  while read -r m; do [ -n "$m" ] || continue
+    grep -qxF "$m" <<< "$(sed 's/ [0-9]*$//' <<< "$lk")" || fell+="$m none, recorded $(awk '{ print $NF }' <<< "$(grep -F "$m " <<< "$wk" | head -1)"); "
+  done <<< "$(sed 's/ [0-9]*$//' <<< "$wk")"
+  wn=${want#*; not native: }; [ "$wn" != "$want" ] || wn=; ln=${line#*; not native: }; [ "$ln" != "$line" ] || ln=
+  [ "$wn" = "$ln" ] || rose+="not native: ${ln:-none}, recorded ${wn:-none}; "
+  [ -n "$rose$fell" ] || fell="the entries from Go: $(sed 's/^[0-9]* native, \([0-9]*\) entered.*/\1/' <<< "$line"), recorded $(sed 's/^[0-9]* native, \([0-9]*\) entered.*/\1/' <<< "$want"); "
+  if [ -n "$rose" ]; then echo "rose: ${rose%; } (the record: $want)"
+  else echo "fell: ${fell%; }: renew the record by name (bin/core-kernel native-floor renew $obs \"$key\")"; fi
+  return 1
+}
+
+# nf_allow FAMILY LINE: a random program's line held to its family's kinds in the record, ["random FAMILY" :ISA "KIND, ..."] ("" for
+# none: the templates cover the family). Prints "held" or "a kind not recorded: ..." or "no record"; status 0 only when held
+nf_allow() {
+  local fam=$1 line=$2 isa want m bad=
+  isa=$(nf_isa)
+  want=$(awk -v k="[\"random $fam\" :$isa \"" 'index($0, k) == 1 { s = substr($0, length(k) + 1); sub(/"\]$/, "", s); print s; f = 1 } END { exit !f }' "$nf_record") ||
+    { echo "no record for \"random $fam\" :$isa in ${nf_record#"$root/"}"; return 1; }
+  while read -r m; do [ -n "$m" ] || continue; m=${m% *}
+    grep -qxF "$m" <<< "$(tr -s ',' '\n' <<< "$want" | sed 's/^ //')" || bad+="$m, "
+  done <<< "$(nf_kinds "$line")"
+  case $line in *"; not native: "*) bad+="not native: ${line#*; not native: }, " ;; esac
+  if [ -z "$bad" ]; then echo held; else echo "a kind not recorded: ${bad%, } (the family's: ${want:-none})"; return 1; fi
+}
+
+# nf_renew FILE KEY...: the record's lines of KEY (this host's ISA) replaced by FILE's observed ones, a new key appended; the record
+# kept in its order. Renewing is a person's act, by name: no check calls it
+nf_renew() {
+  local obs=$1 key isa l t; shift; isa=$(nf_isa)
+  [ -s "$obs" ] && [ $# -gt 0 ] || { echo "native-floor renew: FILE KEY... (FILE a check's observed lines)" >&2; return 2; }
+  t=$(mktemp); cp "$nf_record" "$t"
+  for key in "$@"; do
+    l=$(grep -F "[\"$key\" :$isa \"" "$obs" | tail -1)
+    [ -n "$l" ] || { echo "native-floor renew: no line of \"$key\" :$isa in $obs" >&2; rm -f "$t"; return 1; }
+    if grep -qF "[\"$key\" :$isa \"" "$t"; then
+      awk -v k="[\"$key\" :$isa \"" -v l="$l" 'index($0, k) == 1 { print l; next } { print }' "$t" > "$t.n" && mv "$t.n" "$t"
+    else echo "$l" >> "$t"; fi
+    echo "native-floor renew: $l"
+  done
+  cat "$t" > "$nf_record"; rm -f "$t"
+}
+
+# nf_all_kinds: the template set's kinds, as arbace/kernel/native.ae's accepted names them, comma-joined: the control's emptied
+# table is emit --without "$(nf_all_kinds)" (the emitter refuses by name a kind not of the set, so a stale list cannot pass)
+nf_all_kinds() {
+  sed -n "/^(def accepted\$/,/})\$/p" "$root/arbace/kernel/native.ae" | sed -n "/'#{/,\$p" | sed "s/.*'#{//; s/})\$//" | tr -s ' \n' '\n\n' | grep . | paste -sd,
+}
+
+# nf_judge KEY REPORT WANT OBSERVED: the floor of REPORT held to KEY's record; WANT held (a road) or rose (a control: the table
+# emptied, or a kind taken out). Prints "LINE: VERDICT" and its status is 0 when the verdict is WANT's
+nf_judge() {
+  local key=$1 rep=$2 w=$3 obs=$4 l v
+  l=$(nf_count "$rep") || { echo "$l"; return 1; }
+  v=$(nf_hold "$key" "$l" "$obs")
+  echo "$l: $v"
+  case $w:$v in held:held|rose:rose:*) return 0 ;; esac
+  return 1
+}
+
+# nf_selftest: the helper's verdicts on lines written by hand against a record of its own: held, each rise (a kind's count, a kind
+# not recorded, a function fewer native, a function not native), a fall, no record, and a random family's kinds (held and not).
+# Prints one line; status 1 when a verdict is not as it must be (c-diff --kept runs it first)
+nf_selftest() {
+  local t bad= v line want
+  t=$(mktemp -d); printf '["t" :%s "3 native, 1 entered; 5 steps (core.call 2, num.int 3)"]\n["random t" :%s "num.int, core.call"]\n' "$(nf_isa)" "$(nf_isa)" > "$t/r.edn"
+  printf '1\tf\tnative\t9 words, 2 exits; 1 entries, 2 steps (core.call 2); 0 yields; 0 nested\n2\tg\tnative\t9 words, 1 exits; 0 entries, 3 steps (num.int 3); 0 yields; 0 nested\n3\th\tnative\t9 words, 0 exits; 0 entries, 0 steps (); 0 yields; 0 nested\n' > "$t/a.report"
+  [ "$(nf_count "$t/a.report")" = "3 native, 1 entered; 5 steps (core.call 2, num.int 3)" ] || bad+="count: $(nf_count "$t/a.report"); "
+  sed 's/3 steps (num.int 3)/4 steps (core.return(ret) 1, num.int 3)/' "$t/a.report" > "$t/b.report"
+  [ "$(nf_count "$t/b.report")" = "3 native, 1 entered; 6 steps (core.call 2, core.return(ret) 1, num.int 3)" ] || bad+="count with (ret): $(nf_count "$t/b.report"); "
+  while IFS='|' read -r line want; do
+    v=$(NATIVE_FLOOR_RECORD=$t/r.edn; nf_record=$NATIVE_FLOOR_RECORD; nf_hold t "$line" "$t/obs")
+    case $v in "$want"*) ;; *) bad+="'$line': $v, not $want; " ;; esac
+  done <<'EOT'
+3 native, 1 entered; 5 steps (core.call 2, num.int 3)|held
+3 native, 1 entered; 6 steps (core.call 2, num.int 4)|rose: num.int 4, recorded 3
+3 native, 1 entered; 6 steps (core.call 2, flat.load 1, num.int 3)|rose: flat.load 1, a kind not recorded
+2 native, 1 entered; 5 steps (core.call 2, num.int 3)|rose: 1 functions fewer native
+3 native, 1 entered; 5 steps (core.call 2, num.int 3); not native: refused-load 1|rose: not native: refused-load 1
+3 native, 1 entered; 4 steps (core.call 2, num.int 2)|fell: num.int 2, recorded 3
+3 native, 1 entered; 2 steps (core.call 2)|fell: num.int none, recorded 3
+3 native, 2 entered; 5 steps (core.call 2, num.int 3)|fell: the entries from Go
+EOT
+  v=$(nf_record=$t/r.edn; nf_hold u "1 native, 0 entered; 0 steps ()" "$t/obs"); case $v in "no record"*) ;; *) bad+="no record: $v; " ;; esac
+  v=$(nf_record=$t/r.edn; nf_allow t "3 native, 1 entered; 5 steps (core.call 2, num.int 3)"); [ "$v" = held ] || bad+="allow: $v; "
+  v=$(nf_record=$t/r.edn; nf_allow t "3 native, 1 entered; 5 steps (core.call 2, flat.load 3)"); case $v in "a kind not recorded: flat.load"*) ;; *) bad+="allow flat.load: $v; " ;; esac
+  rm -rf "$t"
+  if [ -z "$bad" ]; then echo "   ok   the floor's own verdicts: held, five rises, three falls, no record, a family's kinds held and not"
+  else echo "   FAIL the floor's own verdicts: ${bad%; }"; return 1; fi
+}
