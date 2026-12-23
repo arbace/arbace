@@ -4117,7 +4117,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
 
 **Status (2026-12-16):**
 - **Closed:** G1 (6f6469c7a: c2r's vocabulary of core exported once and packed as rust-c2r-core, its keys judged by
-  test/core/k2/c2r-core-judge.edn; 531 keys, then 681 with core::sync::atomic's at 71c9aa0cc, 701 since rust-tools-1222:
+  test/core/k2/c2r-core-judge.edn; 531 keys, then 681 with core::sync::atomic's at 71c9aa0cc, 701 since rust-tools-1222, 713 since rust-pack-2-1223:
   §15.6.8), G2 (50b800c3e), G3 (431767fd2)
   and G5 (1bb7cee10).
 - **G8, closed** at 59daa44a4: every free `const` item without generics is evaluated at front time with mono's layouts, and
