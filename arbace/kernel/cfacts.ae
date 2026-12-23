@@ -746,8 +746,31 @@
 ;; binds. Faults (CGO_FAULT): init-designator (test/core/kernel/cgo-inits.c), a designator's element is put one place on; range-reread
 ;; (test/core/kernel/c-init-once.c), a value only read is not held
 
-(def ^:private fault (System/getenv "CGO_FAULT"))
+(def ^:private fault (or (System/getenv "CGO_FAULT") (System/getenv "C2R_FAULT")))
 (defn- fault? [nm] (= fault nm))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a constant's conversion and a switch's type (core-diff-1223's cures in both raisers, one text since cfacts-4-1223)
+
+(defn const-conv
+  "Constant c, a float's when float? else an integer, converted to type `to`: :f32, :f64, or [BITS SIGNED?]. An integer to float is rounded
+  once, never through a double (0x1000001000001 and its like). A float past 64 bits' integers is refused. Fault f32-twice
+  (test/core/kernel/c-const-conv.c): through a double."
+  [c float? to]
+  (cond (= :f64 to) (if float? (double c) (.doubleValue (biginteger c)))
+        (= :f32 to) (if (or float? (fault? "f32-twice")) (f32 (if float? (double c) (.doubleValue (biginteger c)))) (unchecked-double (.floatValue (biginteger c))))
+        float? (let [d (double c)]
+                 (if (and (not (Double/isNaN d)) (< (Math/abs d) 9.2E18))
+                   (wrap-bits (long d) (first to) (second to))
+                   (machine! "a float constant out of an integer's range: " d)))
+        :else (wrap-bits c (first to) (second to))))
+
+(defn switch-promoted?
+  "Whether a switch over an integer of BITS SIGNED? must compare as int, C's promoted type, for its case values vs: one that the narrow type
+  cannot hold (255 of a signed char) is no case of it, else it would be another's (-1). Fault switch-narrow
+  (test/core/kernel/c-small-types.c): never."
+  [bits signed? vs]
+  (boolean (and (< (long bits) 32) (not (fault? "switch-narrow")) (some #(not= (wrap-bits % 32 true) (wrap-bits % bits signed?)) vs))))
 
 (defn init-els
   "An initializer list operation's elements from position `from` (a compound literal's 2: its type stands at 1): its values vs
