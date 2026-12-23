@@ -65,6 +65,10 @@
   (when (bindAVX in)
     (return))
 
+  ; pop of fs or gs: no selector is held, and what a null one leaves of the base differs between vendors
+  (when (and (== (.-Mnem in) "pop") (== (len (.-Ops in)) 0))
+    (return))
+
   (let [xmm false]
     (range [_ o (.-Ops in)]
       (switch (.-K o)
@@ -345,8 +349,9 @@
         (when (or (not (.probe c in (addr x) w)) (not (.probe c in (addr y) w)))
           (return stopSignal))
 
-        (.store c in (addr x) w b)
+        ; XCHG*rm: the memory (y) before the register, which its address may hold
         (.store c in (addr y) w a)
+        (.store c in (addr x) w b)
         (.done c)))))
 
 
@@ -393,6 +398,17 @@
 ;; stack
 
 ^{:go/end 415} (go/func push ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  ; push of fs or gs: the selector, 0 as Linux gives it, since nothing here loads one
+  (when (== (len (.-Ops in)) 0)
+    (let [^uint8 w 8]
+      (when (strings/HasSuffix (.-Name in) "16")
+        (set! w 2))
+
+      (when (not (.push c 0 w))
+        (return stopSignal))
+
+      (return (.done c))))
+
   (let [s (aget (.-Ops in) 0)
       ^{:line 397} w (.-Size s)]
     (when (== (.-K s) OImm)
@@ -954,7 +970,9 @@
       (if (== a v)
         (.store c in (addr d) w (.reg c (.-Reg s) w)) (do
 
-          (.store c in (addr d) w v) ; the processor writes the destination back
+          ; the destination written back, as Intel's manual says: of a register of 32 bits the upper half is then 0. An AMD EPYC 7763
+          ; leaves it as it was
+          (.store c in (addr d) w v)
           (.setReg c 0 w v)))
 
       (.set (.-F c) fSub w a v (- a v))
@@ -972,10 +990,17 @@
         (return stopSignal))
 
       (let [b (.reg c (.-Reg s) w)]
-        (when (not (.store c in (addr d) w (+ a b)))
+        (when (not (.probe c in (addr d) w))
           (return stopSignal))
 
-        (.setReg c (.-Reg s) w a)
+        ; memory before the register its address may hold; of two registers the sum last, which stays when they are one
+        (if (== (.-K d) OMem)
+          (do (.store c in (addr d) w (+ a b))
+            (.setReg c (.-Reg s) w a))
+
+          (do (.setReg c (.-Reg s) w a)
+            (.store c in (addr d) w (+ a b))))
+
         (.set (.-F c) fAdd w a b (+ a b))
         (.done c)))))
 
