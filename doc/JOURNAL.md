@@ -2324,3 +2324,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **What the lowering costs today:** 5.5 to 9 minutes and 2.4 to 3.3 GB for a static program of 15,000 to 20,000 instructions.
 - **Read by two non-authors:** one asked for rows of the calls that only the program had exercised, the other that a clock's result be shown to have been written. Both are rows with controls now.
 - **ci-run whole,** owed by the landings since 17:20: 188 of 188 programs pass, interpreted and compiled, on main 901c0d2442 with class-kept, crops-silent-2, flat-diff and op-fcv-1223 (which is not on main yet).
+
+## 2026-12-23 18:36 UTC: OCaml: a class whose parameter is its own self type; the type variable name '_a (oi-self-1223)
+
+- **A right program refused:** `new` of a class `['self] it = object (self : 'self) ... end` overflowed the typer's stack: the copy of a type went round the self type's cycle through the class's parameter. This is the shape of the `visitors` library's classes. The copy now keeps the abbreviation it is in, as ocamlc's does.
+- **A wrong one accepted:** a type variable named `'_a` is refused with ocamlc's message.
+- **Judged by ocamlc 5.5.0:** 24 programs of its own, 293 earlier ones as before, 79 samples and the standard library's 71 units with an equal Lambda. A non-author judged 30 more and 133 cut from OCaml's own tests: one answer changes, a stack overflow that becomes the right refusal.
+- **Still different from ocamlc, on main before it as well:** 27 of those 133: 7 right programs refused, 19 wrong ones accepted, one warning made an error; the list is with the branch's report, for a later branch.
+- **Beside it, undef-fpsr-1223:** core-asm-flat-arm64 was red on main since crs23-fpsr-1223: five rows that need a register of no defined value read it from FPSR, which has a value since. They read the counter CNTVCT_EL0 now. On the evaluator 36 rows and controls judged, 0 failed; the run on an arm64 processor follows on main.
