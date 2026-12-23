@@ -78,7 +78,8 @@ c2r_tools_codes() {
     awk -v ls="$c2r_tools_lints" '{ c[$0]++ } END { m = split(ls, o, /[ \n]+/); for (i = 1; i <= m; i++) { sub(/=.*/, "", o[i]); if (o[i] in c) s = s (s == "" ? "" : ",") o[i] "=" c[o[i]] } print s }'
 }
 
-# c2r_tools_compare RECORD NEW: a line a difference, `rise ID WHAT OLD NEW`, `fall ...`, `new ID`, `gone ID`, `state ID OLD: NEW`
+# c2r_tools_compare RECORD NEW: a line a difference, `rise ID WHAT OLD NEW`, `fall ...`, `new ID`, `gone ID`, `rise ID state (OLD) (NEW)`: a program
+# judged before, or new, that a tool stops at
 c2r_tools_compare() {
   awk -F'\t' '
     function load(k, id,   i, j, n, a, b) { k[id, "changes"] = $3
@@ -87,7 +88,7 @@ c2r_tools_compare() {
     /^#/ { next }
     FNR == NR { old[$1] = $2; load(o, $1); next }
     { new[$1] = $2; load(q, $1) }
-    END { for (id in new) if (!(id in old)) print "new " id
+    END { for (id in new) if (!(id in old)) print (new[id] == "ok" ? "new " id : "rise " id " state (new) (" new[id] ")")
           for (id in old) if (!(id in new)) print "gone " id; else if (old[id] != new[id]) print (new[id] == "ok" ? "fall " : "rise ") id " state (" old[id] ") (" new[id] ")"
           for (x in w) { split(x, y, SUBSEP); if ((y[1] in old) && (y[1] in new)) { a = o[x] + 0; b = q[x] + 0; if (a != b) print (b > a ? "rise " : "fall ") y[1] " " y[2] " " a " " b } } }' "$1" "$2" | LC_ALL=C sort
 }
@@ -135,9 +136,9 @@ run_c2r_tools() {
   while IFS=$'\t' read -r n id; do printf '%s\0%s\0' "$n" "$id"; done < "$out/todo" |
     xargs -0 -P "$jobs" -n 2 bash -c 'c2r_tools_one "$1/rs/$3.rs" "$2/$3" "$4" > "$2/row/$3"' _ "$cw" "$out"
   while IFS=$'\t' read -r n id; do if [ -s "$out/row/$n" ]; then cat "$out/row/$n"; else printf '%s\tno row\t0\t-\t-\n' "$id"; fi; done < "$out/todo" | LC_ALL=C sort > "$out/rows.tsv"
-  # a tool that did not run (its loader, a signal, the time limit) is no count
-  if grep -qP '\t(no row|(rustfmt|clippy) 1[2-9][0-9]:)' "$out/rows.tsv"; then
-    echo "core.kernel c2r-tools: FAIL: not run: $(grep -P '\t(no row|(rustfmt|clippy) 1[2-9][0-9]:)' "$out/rows.tsv" | cut -f1,2 | head -3 | tr '\n\t' '; ')"; return 1; fi
+  # a tool that did not run (its loader, a crash of its own, a signal, the time limit) is no count
+  if grep -qP '\t(no row|(rustfmt|clippy) 1([2-9][0-9]|01):)' "$out/rows.tsv"; then
+    echo "core.kernel c2r-tools: FAIL: not run: $(grep -P '\t(no row|(rustfmt|clippy) 1([2-9][0-9]|01):)' "$out/rows.tsv" | cut -f1,2 | head -3 | tr '\n\t' '; ')"; return 1; fi
   awk -F'\t' '{ printf "   %-46s %s changes=%s %s lints=%s\n", $1, $2, $3, $4, $5 }' "$out/rows.tsv"
   awk -F'\t' '
     { n++; if ($2 != "ok") bad++; if ($3 == 0) eq++; ch += $3; for (i = 4; i <= 5; i++) { m = split($i, a, ","); for (j = 1; j <= m; j++) if (split(a[j], b, "=") == 2) { if (i == 4) k[b[1]] += b[2]; else l[b[1]] += b[2] } } }
@@ -152,7 +153,15 @@ run_c2r_tools() {
       if [ "$n" = "$([ $bump = -1 ] && echo rise || echo fall)" ]; then echo "   ok   control record $bump on $x: a $n"; else echo "   FAIL control record $bump on $x: '$n'"; rc=1; fi
     done
   fi
+  # and a program no record knows, a tool stopped at it
+  if [ -n "$x" ]; then
+    awk -F'\t' -v OFS='\t' -v x="$x" '$1 == x { $1 = x "-new"; $2 = "clippy 1: E0000" } { print }' "$out/rows.tsv" > "$out/planted.tsv"
+    n=$(c2r_tools_compare "$out/rows.tsv" "$out/planted.tsv" | grep -c "^rise $x-new state ")
+    if [ "$n" = 1 ]; then echo "   ok   control stopped at $x: a rise"; else echo "   FAIL control stopped at $x: no rise"; rc=1; fi
+  fi
   # the record
+  if [ ! -f "$rec" ] && [ -z "$rises" ] && awk -F'\t' '$2 != "ok" { bad = 1 } END { exit !bad }' "$out/rows.tsv"; then
+    echo "core.kernel c2r-tools: a tool stopped at a program (its state above), and no record holds it: refused"; return 1; fi
   if [ -f "$rec" ]; then
     if [ ${#only[@]} -gt 0 ]; then awk -F'\t' 'FNR == NR { h[$1] = 1; next } /^#/ || ($1 in h)' "$out/rows.tsv" "$rec" > "$out/rec.tsv"; else cp "$rec" "$out/rec.tsv"; fi
     c2r_tools_compare "$out/rec.tsv" "$out/rows.tsv" > "$out/compare"

@@ -4558,6 +4558,10 @@ named here, not changed: its round trips are another contract. Semicolons, delim
 - **RT-2, what fails.** (a) A rise of any count, as built (IDM-D4's rule); (b) the lints alone, the layout counted only: a change of repr/rust's
   printer would then move the record silently. Recommended: (a), `--rises` the hand's word where a rise is meant.
 
+**A tool that is missing or fails.** Neither at its pin: exit 2, said absent, no count. One that did not run (its loader, a crash of its own, a
+signal, the time limit): exit 1. One that stops at a program (a parse or type error): the program's state, a rise over any record that does not
+hold that very state, a new program's too, and refused where there is no record yet.
+
 #### 15.6.7 What c2r's printing cures (rust-tools-1222)
 
 `arbace.kernel.c2r.tidy` (`arbace/kernel/c2r/tidy.ae`), c2r's last pass over a function's body, on its forms:
@@ -4609,7 +4613,8 @@ function, both constructors, a pointer from a variable, and the program's own ge
 now, as rustc 1.99.1's at debug and -O. §15.7.2's probe of the reference rungs' methods the same.
 
 **Not covered:** `&F` or `&mut F` where an FnOnce or FnMut is wanted: core's own impls (core::ops::function::impls), whose five bodies the pack
-does not hold; a program with one is refused. **Decision RT-4 (not ruled):** (a) as built, the keys added with the next export; (b) an export for them
+does not hold (`ops-function-impls-` and `{impl#0}-call`, `{impl#1}-call_mut`, `{impl#2}-call_once`, `{impl#3}-call_mut`, `{impl#4}-call_once`); a
+program with one is refused. **Decision RT-4 (not ruled):** (a) as built, the keys added with the next export; (b) an export for them
 now. Recommended: (a), for c2r prints no such call.
 
 ### 15.7 What c2r shares with CR4b, and the move
