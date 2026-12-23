@@ -2599,3 +2599,35 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Tried first:** `env -i` with the values as arguments. A non-author read that version and said it could land with two cures; it also listed what `env` costs (the environment counted twice at the exec, an entry that begins with a dash taken for an option, scripts with no first line refused), which is why it was replaced. The version that lands was not read again: it was compared, name by name, with the environment of the same command run without the lock.
 - **Check:** case 17 of test/gate/heavy-lock-test.bash; main's version fails it. The whole test passes (69 cases, those on real cgroups included).
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:59 UTC: The Rust front's traits, second round (rust-traits-2-1223)
+
+- **Silent before, cured:** a constant in a pattern was taken by its last name alone: `S::MIN..=0` was read as i32::MIN; of a returned `impl` with two bounds of one trait, one was ignored; a constant pattern matched against a reference to its type was accepted (E0308 now).
+- **Refused before, taken now, each as rustc does it:** autoderef through a type parameter's Deref bound, an opaque type's and a projection's; `A::Output: Add<B, Output = A::Output>` (a stack overflow: a projection in progress is known as such now); constant expressions as generic arguments; lengths from a discriminant.
+- **A check that could not fail:** core's probe runner left exit 0 when a program that must print never ran; a stale cache had hidden 15 so. It fails now.
+- **Read by a non-author:** one finding (the pattern against a reference), cured; none open at 3e5841a715.
+- **Run at that head:** core's five files as before (501 equal, 38 differ, 23 equal but for allocation ids, 2 refused); 65 of 91 callee programs as rustc's, none worse; 27 probes; 58 rows of const evaluation; the compile check. Eleven planted faults and seven probes ran on earlier heads of the branch only.
+- **Not run:** c2r's steps, the front beyond the five files, and whether normalizing costs more time since it no longer caches inside another normalization.
+- **Left, refused by name:** a const fn's call in a pattern, `const D: Self = Self::C` in a pattern, a discriminant through a type alias as a length, a trait method that returns `impl N`, a macro's `$t:path` under two imports. **Left, accepted though rustc refuses:** a qualified path before a struct pattern's fields (E0658), a constant pattern of a struct whose PartialEq is not derived.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 22:45 UTC: The Rust front takes std's macros again; the gate's steps plan again (rust-front-diff-1223)
+
+- **A red of main cured:** since rust-diff-1223 every std program with `println!`, `print!` or `vec!` was refused on our front's road: `$crate` in std's macros was taken for core.
+- **Silent before, cured:** `x.clone()` of an `x: &(A, B)` (also of `&()`, `&fn(..)` and a reference to a closure) resolved to the clone of the reference, so the reference was copied where the value belongs. Closures in macros' arguments have rustc's numbers.
+- **Kept:** `bin/rust-front std-rows`, in the essential step: 37 bodies of a std program against rustc's MIR, committed beside it, with 3 planted faults. `bin/rust-front mir-diff` compares MIR with rustc's body by body and runs nothing: a quick search, and it says so.
+- **Read by a non-author** at 5be5c03384, over ten programs of about 550 bodies: nothing wrong that the branch brings. Two silent faults that main has were found beside it (a macro's own binding gives its type to an argument of the same name; two function items in the arms of an `if` always call the first): cured on rust-front-diff-2-1223, not here.
+- **Run at 5be5c03384:** the compile check (60 sources, 0 failed); rust-front essential passed, 974 s at a load of 35, 131 s of them the new rows. Not run again after the merge.
+- **The gate:** rehearsal-1223's measured memory had left test/gate/steps.edn refused by the planner (repr-java at 17 GiB without :heavy; Python's two essential checks above the crops' 3 GiB). A `bin/gate` started between 21:42 and now would have stopped at planning. test/gate/audited-test and crops-test see it, and no landing ran them: a landing that changes the gate's tables does from now on. Both pass here.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 22:48 UTC: Real programs' LLVM IR through the direct emission (llvm-direct-real-1223)
+
+- **What:** §57's modules (clang 23.1.5: floats, three spins, zlib 1.2.11, Lua 5.4.4, at -O0 and -O2) taken by `arbace.kernel.llvm.emit` with no C in between. Before, six modules at -O2 were refused by four names; after it the branch's census has all 54 x86_64 modules emitted whole (1251 functions at -O0, 788 at -O2): `bin/core-kernel llvm-direct-census` keeps the count and every refusal by name.
+- **Cured, failing first:** saturating add and subtract of vectors lane by lane; ptrtoaddr; a getelementptr with a vector base or index; the inverse, hyperbolic and exp10 functions; a call of setjmp taken as ci's setjmp statement, directly, through a global that holds it, and by an invoke.
+- **Run on arm64:** example 2 of 2 and minigzip 12 of 12 equal, Lua 17 of 17 (`files` and `data-stdin` too, also on llvmi since ci-call-types), floats equal but for the recorded classes (3 poison conversions, 5 of the floating environment).
+- **Refused by name now, wrong before:** a data layout whose index width isn't 64 bits: LLVM wraps a getelementptr's offset at that width, ci counted at 64.
+- **Readings, by two non-authors on the Mac:** a300 read 8e8f67d4dd and found D1 (whose sign a made NaN has) and D2 (the index width); a80665d read the setjmp change at 55b1efde36 and its cure 959a1f9487 and found SJ1 (C's road too: ci-setjmp-plain-1223), SJ2 and SJ3; all cured. a80665d then read 06bfd2a6b2, bcdda32773 and fccb6fe472 and found D2a to D2c (a layout's spec repeated, and address spaces beside 0) and C1, C2 (the census stops at a function's first refusal, and its text said more); D2a to D2c are cured at dd114891f1, for C1 and C2 the text now names the limit. a80665d read dd114891f1 as well.
+- **Open, found by that last reading, cured next on its own branch:** AS1: clang's own x86-64 layout names the address spaces 270 and 271 with 32-bit pointers, and a pointer of such a space is still counted at 64 bits (by reading, not run; clang makes them only for `__ptr32` and `__ptr64` under -fms-extensions); D2d: a getelementptr of a 64-bit space is refused when its element type names another space; C3: a sentence on the data layout's refusal.
+- **Not run at this head:** the composed path whole and llvm-direct's whole list: owed to the proofs. At dd114891f1 a scoped llvm-direct run had 124 checks ok, 0 failed, and the compile check 54 sources, 0 failed (the Mac's report). At the merge with main: main's light checks only.
+- Built as recommended, not ruled by the user. SPEC §59.
