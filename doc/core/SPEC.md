@@ -32479,11 +32479,22 @@ caller. Built as recommended, not ruled (the table at the end).
     text takes: "a jump to 0x... leaves the stack of registers otherwise than what follows takes" (`-x87before`, `setjmp` called with a number there that is gone at the jump; control `:landing-stack`).
     A stack used in between and empty again goes on (`-x87`; `-x87save`, a landing that is a function).
 - **Traps by name**: "a jump into a frame that is gone" when the stack pointer is of a frame below the live one, or when the mark is still set at the program's start or a thread's. C leaves such a jump undefined (C23
-  7.13.2.1); the processor runs on. A limit: the frames of two stacks are compared by their addresses alone, so a legal jump traps so where the handlers' stack is an array in a frame above the landing's
-  and the landing's function runs on both stacks (a reading's finding, 12-23). Another: `sigsetjmp` with the mask in a program that installs no handler, as
+  7.13.2.1); the processor runs on. A limit:
+  `sigsetjmp` with the mask in a program that installs no handler, as
   `rt_sigprocmask` is passed on only in one that does or makes a thread: "a system call this judge does not pass on".
 - **Handlers** (§44.10). A handler left by `siglongjmp`: its context is not read back, the signals of the same call whose frames lay under it do not run, as on Linux, and the mask is the one the program sets
   (`sigsetjmp`'s, or the handler's when none was saved).
+- **Whose a stack pointer is**, where the handlers may have a stack of their own (built as recommended, not ruled). That stack may be an array inside a frame of the program, so the order of two addresses
+  does not say which activation came first. In a program that calls `sigaltstack` (a number known at the call), each activation keeps the stack pointer it had when the saver's call returned to each of its
+  landings, a slot each, 0 before; the mark is its own only when the jump's stack pointer equals that slot, and otherwise it goes on out. Two activations alive at once have no such pointer in common, as their
+  frames do not overlap, so none takes another's; one that is gone has no slot, so the jump ends at the start as "a jump into a frame that is gone". A landing that is a function (`sigsetjmp`'s)
+  returns to one of these and is asked there; it is itself still found by order, so with a buffer whose frame is gone its own effects come before the trap: the buffer's mask is set, and a signal that waited may
+  run its handler (the processor does the same first; the reading of 12-23). Functions that take no stack and never return may share a pointer (arm64, riscv64), which does no harm: no frame of theirs is read.
+  `mach-ISA-longjmp-altin` (a handler on an array of `main`'s frame jumps out to another activation of the function it is in), `-altdead` (a jump into the array after the
+  handler has returned: before, the activation whose frame holds the array took it for its own); control `:order-alone`, of both. Such a program names a dead frame at its start or a thread's only.
+  A limit: a jump by a buffer that the same activation filled at the same `setjmp` call before its last one, at another stack pointer (`alloca` between). It traps by its cause, "a jump by a buffer older than
+  the last one filled at 0x..., at another stack pointer" (`-altagain`, a legal program, which the processor ends with 0 and the order of addresses let run; control `:older-unnamed`): the lowest and the highest stack pointer at each landing are kept for that name. A
+  dead frame between those two (the array allocated between the two calls) gets it as well. All other programs compare by order, their text as before.
 - **`sigaltstack`**, in a program that installs a handler and calls it by a number known there: the machine's own, not crt's, as crt does not know the machine's stack pointer. Linux's rules: a handler with SA_ONSTACK
   starts at the top of the stack given unless the program is on it, which is asked of its stack pointer and kept by no flag, so that after a jump out of a handler the next begins at the top again;
   EPERM on it, EINVAL, ENOMEM below MINSIGSTKSZ (2048, arm64 5120); `uc_stack`, taken back at the handler's return. What it stores where
