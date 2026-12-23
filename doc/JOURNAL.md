@@ -1240,3 +1240,9 @@ At the landing, amd64: gcc 15.2 on the two new layouts, which its author could n
 Reviewed by a non-author, whose mutants found that only the number was held, not which functions, and that jsi's own machine was never tested: the record holds the set now (`:js-missed`), and two controls run a script that no package compiled. A first cure held the compiled run's lock to "false" where both runs end holding the baton; the author's own proof failed every row and the second commit is right.
 
 On the Mac, arm64: bound-sample compiled, every case held, every control refused (23:40). At the landing, amd64: caches-test --coverage, core-inputs-test and core-kernel-help-test rc 0; bound-sample compiled on amd64 is owed to the final proofs.
+
+## 2026-12-23 00:14 UTC: refs-own-design-1222 lands: how C's owned pointers would become Rust's Box, a design
+
+**refs-own-design-1222** (f4d35d8e5, the Mac; doc/core/REFS-OWNERSHIP.md). The user ruled on 2026-12-22 that shared references (`&Cell<T>`) belong to this goal and ownership (`Box`) to a later stage; this prepares that stage, and builds nothing. Counted over 69 corpus programs: of the 254 pointer parameters Rust cannot borrow, 69 take an object of the heap or a pointer read from a structure, and one rule (a pointer read from memory) stops them; without it the parameters with a shape go from 40 to 84 of 283. Five slices, about 13 hours; five decisions, OWN-D1 to OWN-D5, none ruled.
+
+Its one real program written by hand in Rust, compcert's binarytrees.c with owned trees, ran here with rustc 1.99.1, optimized and with debug assertions, without a warning: status 0 and gcc 15.2's 254 bytes both times; its negative, one tree with two holders, is refused by rustc (E0382).
