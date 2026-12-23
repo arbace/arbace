@@ -409,21 +409,33 @@
 
 (defn- promoted [x t] (chk/promote t (:bits (res-of x))))
 
+;; bits-type, the control of operand-of's width (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
+;; c-small-types.c): a bit-field promoted as its type alone.
+(def ^:private bits-type-fault? (boolean (some #(= "bits-type" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
+
+(defn- operand-of
+  "Operand form x's value, a bit-field's width kept beside it: its promotion is the width's (6.3.1.1: an unsigned int's of 5 bits
+  is an int), which its type alone does not tell (core-diff-1223: `x.u > -1` was compared as unsigned)."
+  [x]
+  (let [v (value-of x) b (:bits (res-of x))] (if (and v b (not bits-type-fault?)) (with-meta v {:bits b}) v)))
+
+(defn- promote-of "The promoted type of operand v (operand-of's, or a step's)." [v] (chk/promote (chk/unq (nth v 2)) (:bits (meta v))))
+
 (def ^:private arith-heads '#{+ - * / % bit-and bit-or bit-xor})
 (def ^:private shift-heads '#{<< >>})
 (def ^:private cmp-heads '#{< > <= >= == !=})
 
 (defn- step-type
   "The type of a fold's inner step x0 h x1 (the checker gives the whole form's only)."
-  [h [_ _ ta] [_ _ tb]]
+  [h [_ _ ta :as a] [_ _ tb :as b]]
   (let [ua (chk/unq ta) ub (chk/unq tb)]
     (cond
       (cmp-heads h) chk/t-int
-      (shift-heads h) (chk/promote ua)
+      (shift-heads h) (promote-of a)
       (and (= :ptr (:k ua)) (= :ptr (:k ub))) chk/t-long
       (= :ptr (:k ua)) ua
       (= :ptr (:k ub)) ub
-      (and (arith? ua) (arith? ub)) (chk/usual (chk/promote ua) (chk/promote ub))
+      (and (arith? ua) (arith? ub)) (chk/usual (promote-of a) (promote-of b))
       :else ua)))
 
 (defn- binary!
@@ -438,11 +450,11 @@
       (and (= '- h) pa pb)
       [(emit! 'flat.ptr-diff [(first a) (first b)] attrs t) :value t]
       (cmp-heads h)
-      (let [ct (when (and (arith? ua) (arith? ub)) (chk/usual (chk/promote ua) (chk/promote ub)))
+      (let [ct (when (and (arith? ua) (arith? ub)) (chk/usual (promote-of a) (promote-of b)))
             a (if ct (conv-to a ct) a) b (if ct (conv-to b ct) b)]
         [(emit! 'num.cmp [(first a) (first b)] (cond-> attrs ct (assoc :c.op-type (enc ct))) t) :value t])
       (shift-heads h)
-      (let [a (conv-to a t) b (if (arith? ub) (conv-to b (chk/promote ub)) b)]
+      (let [a (conv-to a t) b (if (arith? ub) (conv-to b (promote-of b)) b)]
         [(emit! 'num.arith [(first a) (first b)] attrs t) :value t])
       :else
       (let [a (if (arith? t) (conv-to a t) a) b (if (arith? t) (conv-to b t) b)]
@@ -491,9 +503,9 @@
   (let [h (first f) xs (rest f) r (res-of f) t (or (:t r) chk/t-int)
         late? (reads-late? h xs)
         vals (if (and late? *gcc-order*)
-               (let [b (value-of (second xs)) a (value-of (first xs))]
-                 (into [a b] (map value-of (drop 2 xs))))
-               (mapv value-of xs))
+               (let [b (operand-of (second xs)) a (operand-of (first xs))]
+                 (into [a b] (map operand-of (drop 2 xs))))
+               (mapv operand-of xs))
         n (count vals)]
     (loop [acc (first vals) i 1]
       (let [last? (= i (dec n))
@@ -607,11 +619,12 @@
                  (if (= 3 n)
                    (let [x (conv-to (value-of (nth f 2)) (nth p 2))]
                      [(emit! 'flat.store [(first p) (first x)] (form-attrs f [1 2]) t) :value t])
-                   (let [x (value-of (nth f 3))
+                   (let [x (operand-of (nth f 3))
                          op (nth f 2)
                          pt (chk/unq (nth p 2)) xt (chk/unq (nth x 2))
-                         ot (cond (shift-heads op) (chk/promote pt)
-                                  (and (arith? pt) (arith? xt)) (chk/usual (chk/promote pt) (chk/promote xt))
+                         pp (promoted (nth f 1) pt)
+                         ot (cond (shift-heads op) pp
+                                  (and (arith? pt) (arith? xt)) (chk/usual pp (promote-of x))
                                   :else pt)
                          x (if (and (arith? ot) (not (shift-heads op))) (conv-to x ot) x)]
                      [(emit! 'flat.update [(first p) (first x)] (assoc (form-attrs f [1 3]) :c.op-type (enc ot)) t) :value t])))

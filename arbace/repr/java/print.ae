@@ -145,6 +145,8 @@
   [path ^String text]
   (let [forms (read-all text)
         pkg (some (fn [f] (when (is? f 'in-ns) (str (quoted (second f))))) forms)
+        ;; the unnamed package's unit form, (in-ns '_) (arbace.repr.java.names/unnamed-package; queue 871, item 324)
+        pkg (if (= "_" pkg) "" pkg)
         ;; mode :full of a Java file without declarations: the record on its in-ns (RPS83 (a))
         file-record (some (fn [f] (when (is? f 'in-ns) (:java/file (meta f)))) forms)
         imports (into {}
@@ -158,8 +160,9 @@
         ;; class of the file
         body (vec (mapcat #(if (is? % 'defclasses) (rest %) [%]) body))]
     (when (or (seq body)
-              ;; a Java file without declarations (its package line and comments alone): the
-              ;; converter's file holds its in-ns alone, which Java's file is again
+              ;; a Java file without declarations (its package line and comments alone, or in the
+              ;; unnamed package nothing but comments): the converter's file holds its in-ns alone,
+              ;; which Java's file is again
               (and pkg (some-> (origin-of text) (str/includes? ".java"))))
       (cond-> {:path path :origin (origin-of text) :pkg (or pkg "") :imports imports :forms body
                :radix (radix-map text)}
@@ -4305,6 +4308,16 @@
                   0)]
         (recur (vec (concat (subvec todo 0 i) (subvec todo (inc i)))) (conj out (todo i)))))))
 
+(defn- for-body
+  "[KW FORMS MORE] of the forms xs of a for loop's body, (label :for-body FORM ...) MORE ...: the converter's of a loop with a
+  continue out of a try, (break :for-body) that continue and MORE the update. Else nil."
+  [xs]
+  (let [[l & more] xs]
+    (when (and (is? l 'label) (keyword? (second l)) (re-matches #"for-body(-\d+)?" (name (second l))))
+      [(second l) (drop 2 l) (vec more)])))
+
+(defn- for-body-env [env kw frame] (assoc-in env [:labels kw] {:java ::continue :frame frame}))
+
 (defn- recur-loop-lines [env [_ bv & body] frame]
   (let [pairs (partition 2 bv)
         jumps (loop-jumps body (:kw frame))
@@ -4333,9 +4346,11 @@
                                  (update-text env-b s a)))
             env' (push-loop env-b frame)
             inner (vec inner)
-            bl (if (seq inner)
-                 (vec (loop-tail env' (apply list 'do inner)))
-                 [])
+            [kw fb more] (for-body inner)
+            bl (cond
+                 (and kw (= 1 (count more)) (is? (first more) 'recur)) (vec (body-lines (for-body-env env' kw frame) fb :stmt))
+                 (seq inner) (vec (loop-tail env' (apply list 'do inner)))
+                 :else [])
             ;; a body ending in (recur ...) falls to the update: no trailing break needed
             head (str "for (" init "; " (when c (ex-text env-b c P-ASSIGN)) "; " upd ")")
             head (str/replace head #"; \)$" ";)")]
@@ -4464,6 +4479,8 @@
                                  0)))
                     [body upd] [(subvec body 0 (- (count body) nupd)) (subvec body (- (count body) nupd))]
                     env' (push-loop env frame)
+                    [kw fb more] (for-body body)
+                    [body upd env'] (if kw [(vec fb) (into more upd) (for-body-env env' kw frame)] [body upd env'])
                     bl (body-lines env' body :stmt)
                     ct (temp-numbers c) bt (temp-numbers body)
                     for? (or (seq upd) (and (seq ct) (seq bt) (> (apply min ct) (apply max bt))))]

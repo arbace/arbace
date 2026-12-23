@@ -486,7 +486,12 @@ c2r_judge() {
   [ "$rc" = 0 ] || c2r_lone "$cw" batch "$@"
   # (item 226: the exit-time handlers' names the lowering gives its own, arbace.cpp.lower's runtime-renames, as the native
   # runtime defines them, arbace/rust/rt/native.c.ae: libc's own, no exception to stop)
-  printf '#include <stdlib.h>\n_Thread_local int cx$pending;\nvoid cx$uncaught(void) { abort(); }\nvoid cx$resume(void *o) { abort(); }\nvoid *cx$exception(void) { return 0; }\nint cx$catches(void *t) { return 0; }\nint cx$atexit(void (*f)(void)) { return atexit(f); }\nint cx$at_quick_exit(void (*f)(void)) { return at_quick_exit(f); }\n' > "$bw/driver.c"
+  # (c2r-threads-1223: and pthread_create's, cx$pthread_create, which the layer lacked: a Rust program creating a thread
+  # ended 139, "cirun: fault: undefined function", SPEC §15.27 C2R-T-B2. C2R_FAULT driver-thread: the routine called on the
+  # calling thread, a thread of nothing made for the join)
+  local ptc='return pthread_create((pthread_t *)th, (const pthread_attr_t *)attr, f, a);'
+  [ "${C2R_FAULT:-}" = driver-thread ] && ptc='(void)f(a); return pthread_create((pthread_t *)th, (const pthread_attr_t *)attr, cx$noop, 0);'
+  { printf '#include <stdlib.h>\n#include <pthread.h>\nstatic void *cx$noop(void *a) { return a; }\n_Thread_local int cx$pending;\nvoid cx$uncaught(void) { abort(); }\nvoid cx$resume(void *o) { abort(); }\nvoid *cx$exception(void) { return 0; }\nint cx$catches(void *t) { return 0; }\nint cx$atexit(void (*f)(void)) { return atexit(f); }\nint cx$at_quick_exit(void (*f)(void)) { return at_quick_exit(f); }\n'; printf 'int cx$pthread_create(void *th, void *attr, void *(*f)(void *), void *a) { %s }\n' "$ptc"; } > "$bw/driver.c"
   : > "$bw/ci.list"
   for n in "$@"; do
     grep -qx "$n" "$bw/killed.txt" && continue
@@ -629,34 +634,46 @@ c2r_shim_pin() {
   return $bad
 }
 
-# c2r_volatile_pin FILE RS: 0 when each `c2r-volatile: FUNCTION READS WRITES` line of FILE (doc/core/SPEC.md §12.11: what no
-# run shows, the volatile accesses of a function's printed text) is RS's count of read_volatile and write_volatile there;
-# else each other one on a line, 1
+# c2r_volatile_pin FILE RS: 0 when each `c2r-volatile: FUNCTION READS WRITES [SPLIT]` line of FILE (doc/core/SPEC.md §12.11: what
+# no run shows, the volatile accesses of a function's printed text) is RS's count of read_volatile and write_volatile there, and
+# of the pointers to c2r_rt::Unaligned they go through (none said: 0); else each other one on a line, 1
 c2r_volatile_pin() {
   sed -n 's/^ *\/\* c2r-volatile: \(.*\) \*\/$/\1/p' "$1" | awk '
-    function put() { if (n != "") got[n] = r " " w }
-    NR == FNR { want[$1] = $2 " " $3; next }
-    /^ *(pub )?(unsafe )?(extern "C" )?fn / { put(); n = $0; sub(/.*fn /, "", n); sub(/\(.*/, "", n); r = w = 0 }
-    { t = $0; r += gsub(/read_volatile\(/, "", t); w += gsub(/write_volatile\(/, "", t) }
+    function put() { if (n != "") got[n] = r " " w " " u }
+    NR == FNR { want[$1] = $2 " " $3 " " ($4 + 0); next }
+    /^ *(pub )?(unsafe )?(extern "C" )?fn / { put(); n = $0; sub(/.*fn /, "", n); sub(/\(.*/, "", n); r = w = u = 0 }
+    { t = $0; u += gsub(/(mut|const) c2r_rt::Unaligned/, "", t); r += gsub(/read_volatile(::<[^(]*>)?\(/, "", t); w += gsub(/write_volatile\(/, "", t) }
     END { put(); for (f in want) if (want[f] != got[f]) { print f ": " (f in got ? got[f] : "not printed") ", not " want[f]; bad = 1 } exit bad }' - "$2"
+}
+
+# c2r_tidy_pin FILE RS: 0 when each `c2r-tidy: COUNT TEXT` line of FILE (doc/core/SPEC.md §15.6.7) has COUNT lines of RS holding
+# TEXT; else each other one on a line, 1
+c2r_tidy_pin() {
+  local n t g bad=0
+  while read -r n t; do
+    g=$(grep -cF -- "$t" "$2" || true)
+    [ "$g" = "$n" ] || { echo "$g lines of \`$t\`, not $n"; bad=1; }
+  done < <(sed -n 's/^ *\/\* c2r-tidy: \(.*\) \*\/$/\1/p' "$1")
+  return $bad
 }
 
 # c2r_verdict CW N FIELD: field FIELD (cut's) of N's verdict line, else empty
 c2r_verdict() { awk -F'\t' -v n="$2" '$1 == n' "$1/judge/verdict.tsv" | head -1 | cut -f"$3"; }
 
 run_c2r_sample() {
-  local only= controls= cw t0 l n rc=0 tr jobs=${C2R_JOBS:-2}
+  local only= controls= texts= cw t0 l n f rc=0 tr jobs=${C2R_JOBS:-2}
   while [ $# -gt 0 ]; do
     case $1 in
+      --texts) texts=1; shift ;; # the programs raised and printed alone ($work/c2r/c2r.tsv, rs/): c2r-tools' texts (§15.6)
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
       --controls) controls=1; shift ;;
-      *) echo "core-kernel c2r-sample: [--only LIST] [--controls]" >&2; return 2 ;;
+      *) echo "core-kernel c2r-sample: [--only LIST] [--texts] [--controls]" >&2; return 2 ;;
     esac
   done
   t0=$(date +%s)
   cw=$work/c2r; rm -rf "${cw:?}"; mkdir -p "$cw"
   if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
-  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c-static-literal.c; echo test/core/kernel/c-real-part.c; echo test/c/judge/complex-order-run.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex effects va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead tu-fnptr tu-samename attrs tu-panic tu-shim-obj attrs-sfx attrs-sfx2 tu-attrs-sfx tu-once tu-alias-obj tu-shim-aligned tu-shim-attr tu-panic-obj abort abort-own abort-def abort-null abort-sdiv abort-obj va-narrow va-ptr-start ldouble-int128 ldouble-nan ldouble-nanmat ldouble-conv ldouble-fold ldouble-fold-local complex-idiv complex-order complex-annexg compound-order member-call accessor-names builtin-inf int-ptr-neg fault-null fault-sdiv reserved-raise reserved-malloc reserved-free hosted-malloc hosted-raise fault-raise complex-incdec nested-twice nested-hidden asm-outline asm-goto asm-goto-escape tu-shim-static asm-nested-shadow asm-regvar asm-array-param asm-tls asm-ci-refused asm-ci-refused-whole asm-decl-types asm-imm-int asm-imm-enum asm-imm-sizeof asm-imm-string asm-imm-refused asm-held-operands asm-held-fn asm-held-types asm-typeof-unqual asm-decl-names asm-outline-type-names asm-held-own-types asm-outline-block-enum asm-held-block-enum asm-outline-def-tags asm-outline-by-value asm-input-effect ctor-order ctor-exit ctor-flush ctor-spell ctor-refusals ctor-nested attrs-c23 names-upper names-upper-fn ctor-pair ctor-pair-both nested-escape-deep; do echo test/core/kernel/c2r-$x.c; done; echo test/c/judge/complex-bits-run.c; echo test/core/kernel/c2r-volatile.c; for x in c2r-names-words c2r-names-own c2r-names-chars c2r-tu-names cgo-c-names c-param-size c-unnamed-params c2r-lit-ops c2r-libc-takes c2r-link-names c2r-union-store c2r-place-fx c2r-names-labels rungs/c/r6_matrix; do echo test/core/kernel/$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
+  else { echo test/core/kernel/c2r-rung1.c; echo test/core/kernel/c2r-statics.c; echo test/core/kernel/c2r-pointers.c; echo test/core/kernel/c-static-literal.c; for x in file nest thread; do echo test/core/kernel/c-static-literal-$x.c; done; echo test/core/kernel/c2r-tls-refusals.c; echo test/core/kernel/c-tls-block.c; echo test/core/kernel/c2r-threads.c; echo test/core/kernel/c2r-enum-init.c; echo test/core/kernel/c-real-part.c; echo test/core/kernel/c-const-conv.c; echo test/core/kernel/c-bool-roads.c; echo test/core/kernel/c-small-types.c; echo test/core/kernel/c-diff-kept.c; echo test/core/kernel/c2r-addr-past.c; echo test/core/kernel/c2r-const-switch.c; echo test/c/judge/complex-order-run.c; echo test/core/kernel/c2r-bitfields.c; echo test/core/kernel/c2r-atomics.c; echo test/core/kernel/c2r-builtins.c; echo test/core/kernel/c2r-compound.c; echo test/core/kernel/c2r-packed.c; echo test/core/kernel/c2r-vectors.c; echo test/core/kernel/c2r-dispatch.c; echo test/core/kernel/c2r-variadic.c; echo test/core/kernel/c2r-sxj.c; echo test/core/kernel/c2r-nested.c; echo test/core/kernel/c2r-nested-reentered.c; for x in global-fp global-table var-name escape libc-name clash; do echo test/core/kernel/c2r-nested-$x.c; done; echo test/core/kernel/c2r-asm.c; echo test/core/kernel/c2r-alloca.c; for x in block-extern table-fn asm-effects names vla va-words int128 func anon tu-array tu-initcall tu-object constant-p asm-shim tu-shim asm-refusals tu-heap ldouble ldouble-refusals complex effects va-pointer va-refusals vla-refusals classify tu-addr tu-hidden tu-listhead tu-fnptr tu-samename attrs tu-panic tu-shim-obj attrs-sfx attrs-sfx2 tu-attrs-sfx tu-once tu-alias-obj tu-shim-aligned tu-shim-attr tu-panic-obj abort abort-own abort-def abort-null abort-sdiv abort-obj va-narrow va-ptr-start ldouble-int128 ldouble-nan ldouble-nanmat ldouble-conv ldouble-fold ldouble-fold-local complex-idiv complex-order complex-annexg compound-order member-call accessor-names builtin-inf int-ptr-neg fault-null fault-sdiv reserved-raise reserved-malloc reserved-free hosted-malloc hosted-raise fault-raise complex-incdec nested-twice nested-hidden asm-outline asm-goto asm-goto-escape tu-shim-static asm-nested-shadow asm-regvar asm-array-param asm-tls asm-ci-refused asm-ci-refused-whole asm-decl-types asm-imm-int asm-imm-enum asm-imm-sizeof asm-imm-string asm-imm-refused asm-held-operands asm-held-fn asm-held-types asm-typeof-unqual asm-decl-names asm-outline-type-names asm-held-own-types asm-outline-block-enum asm-held-block-enum asm-outline-def-tags asm-outline-by-value asm-input-effect ctor-order ctor-exit ctor-flush ctor-spell ctor-refusals ctor-nested attrs-c23 names-upper names-upper-fn ctor-pair ctor-pair-both nested-escape-deep; do echo test/core/kernel/c2r-$x.c; done; echo test/c/judge/complex-bits-run.c; echo test/core/kernel/c2r-volatile.c; echo test/core/kernel/c2r-tidy.c; for x in c2r-names-words c2r-names-own c2r-names-chars c2r-tu-names cgo-c-names c-param-size c-unnamed-params c2r-lit-ops c2r-libc-takes c2r-link-names c2r-union-store c2r-place-fx c2r-names-labels rungs/c/r6_matrix; do echo test/core/kernel/$x.c; done; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
   grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
   grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
   : > "$cw/list.tsv"
@@ -675,6 +692,7 @@ run_c2r_sample() {
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.c2r sample "$root" "$cw" "$cw/list.tsv" "${CORE_KERNEL_THREADS:-1}") \
     2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
   [ -f "$cw/c2r.tsv" ] || { echo "core-kernel c2r-sample: the raiser wrote no rows" >&2; return 1; }
+  [ -z "$texts" ] || return 0
   tr=$(awk -F'\t' '$3 == "ok" {print $2}' "$cw/c2r.tsv")
   # shellcheck disable=SC2086
   if [ -n "$tr" ]; then c2r_judge "$cw" $tr || return 1; else mkdir -p "$cw/judge"; : > "$cw/judge/verdict.tsv"; : > "$cw/judge/layout.tsv"; fi
@@ -743,16 +761,34 @@ run_c2r_sample() {
     if c2r_shim_pin "$root/$id" "$cw/$n" " planted" > /dev/null; then echo "   FAIL control shim $id: a planted text passes"; rc=1
     else echo "   ok   control shim $id: a planted text refused"; fi
   done < "$cw/c2r.tsv"
-  # the pinned volatile accesses (c2r_volatile_pin, SPEC §12.11): the fixture raised once more as a module's are printed
-  # (C2R_VOLATILE=1), its text alone; the negative control is the text above, a program's, its accesses plain
+  # the pinned volatile accesses (c2r_volatile_pin, SPEC §12.11) of the fixture's text, and its negative control: the fixture
+  # raised once more, its text alone, with every access plain (C2R_FAULT=volatile-plain), then a packed struct's as an aligned
+  # place's (volatile-aligned), must fail the check
   while IFS=$'\t' read -r id n _; do
     [ -f "$root/$id" ] && grep -q '^ */\* c2r-volatile: ' "$root/$id" || continue
-    mkdir -p "$cw/vol"; printf '%s\t%s\tgnu23\t\t%s\n' "$id" "$root" "$id" > "$cw/vol/list.tsv"
-    (export C2R_VOLATILE=1; c2r_raise "$cw/vol" 1) > "$cw/vol/raise.out" 2>&1
-    if l=$(c2r_volatile_pin "$root/$id" "$cw/vol/rs/p0.rs" 2>&1); then echo "   ok   volatile $id: $(grep -c '^ */\* c2r-volatile: ' "$root/$id") functions' accesses as pinned"
+    if l=$(c2r_volatile_pin "$root/$id" "$cw/rs/$n.rs" 2>&1); then echo "   ok   volatile $id: $(grep -c '^ */\* c2r-volatile: ' "$root/$id") functions' accesses as pinned"
     else echo "   FAIL volatile $id: $(tr '\n' ';' <<< "$l")"; rc=1; fi
-    if l=$(c2r_volatile_pin "$root/$id" "$cw/rs/$n.rs"); then echo "   FAIL control volatile $id: plain accesses pass"; rc=1
-    else echo "   ok   control volatile $id: its accesses printed plain refused ($(wc -l <<< "$l") functions)"; fi
+    for f in volatile-plain volatile-aligned; do
+      [ $f = volatile-plain ] || grep -q '^ */\* c2r-volatile: [^ ]* [0-9]* [0-9]* [0-9]* \*/' "$root/$id" || continue
+      rm -rf "$cw/vol"; mkdir -p "$cw/vol"; printf '%s\t%s\tgnu23\t\t%s\n' "$id" "$root" "$id" > "$cw/vol/list.tsv"
+      (export C2R_FAULT=$f; c2r_raise "$cw/vol" 1) > "$cw/vol/raise.out" 2>&1
+      if [ ! -s "$cw/vol/rs/p0.rs" ]; then echo "   FAIL control $f $id: no text raised ($cw/vol/raise.out)"; rc=1
+      elif l=$(c2r_volatile_pin "$root/$id" "$cw/vol/rs/p0.rs" 2>&1); then echo "   FAIL control $f $id: its text passes"; rc=1
+      else echo "   ok   control $f $id: its text refused ($(wc -l <<< "$l") functions)"; fi
+    done
+  done < "$cw/c2r.tsv"
+  # the pinned texts of c2r's last pass (c2r_tidy_pin, §15.6.7), and its negative control: raised once more, its text alone,
+  # with the rules left out (C2R_FAULT=tidy), every pinned line must be refused
+  while IFS=$'\t' read -r id n _; do
+    [ -f "$root/$id" ] && grep -q '^ */\* c2r-tidy: ' "$root/$id" || continue
+    if l=$(c2r_tidy_pin "$root/$id" "$cw/rs/$n.rs" 2>&1); then echo "   ok   tidy $id: $(grep -c '^ */\* c2r-tidy: ' "$root/$id") texts as pinned"
+    else echo "   FAIL tidy $id: $(tr '\n' ';' <<< "$l")"; rc=1; fi
+    rm -rf "$cw/tidy"; mkdir -p "$cw/tidy"; printf '%s\t%s\tgnu23\t\t%s\n' "$id" "$root" "$id" > "$cw/tidy/list.tsv"
+    (export C2R_FAULT=tidy; c2r_raise "$cw/tidy" 1) > "$cw/tidy/raise.out" 2>&1
+    if [ ! -s "$cw/tidy/rs/p0.rs" ]; then echo "   FAIL control tidy $id: no text raised ($cw/tidy/raise.out)"; rc=1; continue; fi
+    l=$(c2r_tidy_pin "$root/$id" "$cw/tidy/rs/p0.rs" 2>&1 || true)
+    if [ "$(grep -c . <<< "$l")" = "$(grep -c '^ */\* c2r-tidy: ' "$root/$id")" ]; then echo "   ok   control tidy $id: every text refused with the rules left out"
+    else echo "   FAIL control tidy $id: refused alone: $(tr '\n' ';' <<< "$l")"; rc=1; fi
   done < "$cw/c2r.tsv"
   awk -F'\t' '$9 == "ok" && ($5 != "det=same" || $6 != "rt=same" || $7 ~ /^run=(differs|refused|front-crash|killed|link|attrs|handler|unsafety|types)/ || $13 ~ /^layout=FAIL/) { bad = 1 } $9 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
   if [ -n "$controls" ]; then run_c2r_controls || rc=1; fi
@@ -900,6 +936,8 @@ run_c2r() {
 #                  static internal linkage (828, after-tag 52)     internal, the run still equal)
 #   rf-static-novalue rust-front's build-run losing every crate     the front (c2r-tu-object.c: "no value for static ...",
 #                  static's value (828's fix round, H2)           never declared [0 x i8] and read at address 0, the run's)
+#   rf-ptr-offset  rust-front's codegen dropping a static's     the run (c-static-literal-file.c: rp, ap3 at their
+#                  pointer's offset into its allocation (SL-D4)   array's start)
 #   rf-static-name rust-front's build-run looking a static up by  the run (c2r-tu-samename.c: the TU's `q`, `cnt` or `nm`
 #                  its bare name, its def path ignored (828's      the harness's, or the reverse)
 #                  fix round, M2: §15.14 D4)
@@ -941,6 +979,8 @@ run_c2r() {
 #   attr-section-bs a block-scope static's section dropped (M2)    the attributes judge (c2r-tu-once.c: the flags' .data.once)
 #   unsafe-bare    an unsafe place's read (a pointer's pointee, a  the unsafety judge (the front's E0133, unsafe_op_in_unsafe_fn
 #                  union's member) outside its unsafe block (827)  denied: c2r_batch), before any run
+#   safe-decl      libc's safe functions (safe-extern?) declared   the unsafety judge (E0133: their calls bare), c2r-safe-libc.c
+#                  unsafe, their calls left bare (idiom-ops-1223)
 #   handler-abort  c2r's own calls of abort by the program's       the types judge (c2r-abort-plain.c: the handler's value `()`,
 #                  declaration of it, without noreturn (875)      not `!`, rustc's E0308)
 #   handler-const  the demo's panic() passed a `*const`, its       the types judge (c2r-tu-panic.c: `*mut i8` expected, E0308)
@@ -1023,7 +1063,21 @@ run_c2r() {
 #   own-suffix     a hoisted second local NAME_N, C's too              the pins (refused by name, stray-name)
 #   part-raw       a part of a made name as C writes it, `pos$`      the pins (c2r-names-chars.c: refused by name, stray-name)
 #   static-literal-auto  a `(static T){..}` a new object each time   the run (c-static-literal.c)
+#   literal-shared one static for file-scope literals of one      the run (c-static-literal-file.c: one == two)
+#                  type and initializer
+#   literal-zero   a file-scope literal's static zero              the run (c-static-literal-file.c)
+#   driver-thread  the judge's layer running a thread's routine  the run (c2r-threads.c: 25150 0 0 0 0)
+#                  on the calling thread
+#   caddr-offset   a static's constant address moved by a        the run (c-static-literal-file.c: rp, ap3)
+#                  constant: the count dropped
+#   tls-plain      an object of thread storage a plain static     the pins (c2r-tls-refusals.c: each function printed; its run
+#                                                                 ci's, one thread telling no difference)
 #   imag-effect    `__imag__ f()` of a real f not called           the run (c-real-part.c)
+#   f32-twice      an integer constant to f32 through an f64       the run (c-const-conv.c)
+#   addr-past      `&a[n]`, n a's length, as an index           the front (c2r-addr-past.c: rustc's unconditional_panic)
+#   bool-atomic    an __atomic_* on a _Bool as on its byte        the run (c-bool-roads.c)
+#   switch-narrow  a char's switch compared as a char            the run (c-small-types.c)
+#   bits-type      a bit-field promoted as its type (cstruct's)  the run (c-small-types.c)
 #   place-fx       an effect in an outer index not the place's   the run (c2r-place-fx.c: `m[i++][0]--` steps i twice)
 #   lit-ops        a bare-number expression typed for a            the front (c2r-lit-ops.c: E0689)
 #   lit-bare       conditional alone, or not at a let or a cast
@@ -1106,10 +1160,12 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             asm-unqualified:run:test/core/kernel/c2r-tu-shim.c tu-nomangle:print:test/core/kernel/c2r-tu-object.c
             f80-round:run:test/core/kernel/c2r-ldouble.c
             cplx-mul:run:test/core/kernel/c2r-complex.c const-effect:run:test/core/kernel/c2r-effects.c unsafe-bare:unsafety
+            safe-decl:unsafety:test/core/kernel/c2r-safe-libc.c
             late-mark:run:test/c/run/operand-order.c
             handler-abort:types:test/core/kernel/c2r-abort-plain.c handler-const:types:test/core/kernel/c2r-tu-panic.c
             rf-static-first:run:test/core/kernel/c2r-tu-object.c rf-export-internal:link:test/core/kernel/c2r-tu-listhead.c
             rf-static-novalue:front:test/core/kernel/c2r-tu-object.c rf-static-name:run:test/core/kernel/c2r-tu-samename.c
+            rf-ptr-offset:run:test/core/kernel/c-static-literal-file.c
             is-dup-def:front:test/core/kernel/c2r-tu-dupdef.c
             attr-section:attrs:test/core/kernel/c2r-attrs.c attr-used:attrs:test/core/kernel/c2r-attrs.c
             attr-noinline:attrs:test/core/kernel/c2r-attrs.c attr-always-inline:attrs:test/core/kernel/c2r-attrs.c
@@ -1151,7 +1207,10 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-writ
             part-prefix:run:test/core/kernel/c2r-names-labels.c own-label:run:test/core/kernel/c2r-names-labels.c
             own-suffix:pin:test/core/kernel/c2r-names-labels.c
             part-raw:pin:test/core/kernel/c2r-names-chars.c
-            static-literal-auto:run:test/core/kernel/c-static-literal.c imag-effect:run:test/core/kernel/c-real-part.c
+            static-literal-auto:run:test/core/kernel/c-static-literal.c imag-effect:run:test/core/kernel/c-real-part.c f32-twice:run:test/core/kernel/c-const-conv.c addr-past:front:test/core/kernel/c2r-addr-past.c bool-atomic:run:test/core/kernel/c-bool-roads.c switch-narrow:run:test/core/kernel/c-small-types.c bits-type:run:test/core/kernel/c-small-types.c
+            literal-shared:run:test/core/kernel/c-static-literal-file.c literal-zero:run:test/core/kernel/c-static-literal-file.c
+            tls-plain:pin:test/core/kernel/c2r-tls-refusals.c caddr-offset:run:test/core/kernel/c-static-literal-file.c
+            driver-thread:run:test/core/kernel/c2r-threads.c
             place-fx:run:test/core/kernel/c2r-place-fx.c
             lit-ops:front:test/core/kernel/c2r-lit-ops.c lit-bare:front:test/core/kernel/c2r-lit-ops.c
             unnamed-param:types:test/core/kernel/c-unnamed-params.c union-block:text:test/core/kernel/c2r-union-store.c
@@ -1343,6 +1402,7 @@ c2r_handler_controls() {
 #   initializers), deprecated-safe calls by edition (L3), asm!'s place (L2);
 # - h1-h3 as c2r's judge runs them (std-linked, the lint denied): 816's H1 input refused, its fix ready, c2r-tu-initcall.c's
 #   bare read of a pointer-holding static mut in an unsafe fn refused;
+# - h4 (rust-tools-1222, SPEC §15.6.9), in the same batch: function items and pointers called through the Fn traits, its status rustc's;
 # - the report switch (the fix round's M1): a6.rs's record run (bin/rust-front run-built --records) with an unblocked
 #   operation planted (RF_UNSAFETY_FAULT=block: a6's one unsafe block no context) and RF_UNSAFETY_REPORT: exactly one line
 #   reported, and nothing refused (as many bodies ours as the run without, rustc's status).
@@ -1382,10 +1442,10 @@ c2r_unsafety_report_control() {
   return $rc
 }
 
-# c2r_types_controls CC: queue 875's controls of the front's types check (SPEC §15.5), its work in CC/types: t00-t35 on
+# c2r_types_controls CC: queue 875's controls of the front's types check (SPEC §15.5), its work in CC/types: t00-t38 on
 # rust-front's record-less route (test/core/k2/probes/run.bash, its `// expect:` lines) with RF_CHECK_TYPES=1: a program wrong at
 # each kind of site refused with rustc's code, the site's words and the two types, and t00, every place the check must stay
-# silent, ready; then the report switch over t03. Each probe's line; 1 when one is not as it must be, or fewer probes were
+# silent, ready (t38 the legal twins of t36 and t37, a call's inputs by its expected type); then the report switch over t03. Each probe's line; 1 when one is not as it must be, or fewer probes were
 # judged than given
 c2r_types_controls() {
   local d=$1/types rc=0 want got
@@ -1405,7 +1465,8 @@ c2r_types_controls() {
 
 # c2r_mutability_controls CC: item 312's controls of the front's mutability check (SPEC §15.5, E0596 and E0594) and item
 # 424's of its initialization check (E0381), its work in CC/mutability (b45 and b46 rust-dup-1222's: a name given twice refused,
-# E0428, and what is no second name ready): b01-b46 on rust-front's record-less route as c2r's
+# E0428, and what is no second name ready; b47 and b48 rust-refuse-1223's: a static not Sync refused, E0277, and what is no
+# such fault ready; b49 and b50 rust-front-left-1223's: drop glue, a cleanup guard's, and b51 its macros' scopes, ready and printing what they must, b52, b53 and b53b an ambiguous macro, one found nowhere and one made since, refused): b01-b53b on rust-front's record-less route as c2r's
 # judge takes it, std-linked (test/core/k2/probes/run.bash, its `// expect:` lines): a mutable borrow or an assignment of each
 # shape rustc refuses (main's rustc 1.99.1, data/rf312), a constant's and an inline const's (item 426, b15-b17), a use of a
 # binding not definitely initialized (b18-b23; the fix round's words b34-b42), refused with rustc's code and words, and b11,

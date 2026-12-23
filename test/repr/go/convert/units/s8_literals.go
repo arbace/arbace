@@ -37,5 +37,8 @@ line`
 	B1 = true
 )
 
+// an untyped rune constant beyond int64
+const R7 = 'a' << 66
+
 var V1 float32 = 0.1
 var V2 = []byte("\x00\xc3")

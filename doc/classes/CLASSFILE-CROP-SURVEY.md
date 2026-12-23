@@ -1140,7 +1140,8 @@ throws IncompatibleClassChangeError before selection (HotSpot's "Class X does no
 receiver checkcast's host takes is one); `191ae16ed` jsr and ret under type checking in HotSpot's words ("Bad instruction: a8").
 Returning with a monitor held stays as built (fixture monitor-held, `:unspecified`): JVMS 2.11.10 makes structured locking
 optional; HotSpot's IllegalMonitorStateException at the return would need each frame's count of monitors entered, kept on every
-monitorenter and monitorexit and checked at every return and unwind: not cheap enough for this batch, a note. The record's
+monitorenter and monitorexit and checked at every return and unwind: not cheap enough for this batch, a note (built since,
+2026-12-23, jvm-left-1223: only a method with a monitor instruction pays, doc/jvm/B2J.md §2, JVL-1). The record's
 corpus `b2j` (`test/jvm/eval_fixtures_b2j.ae`): each fixture judged by expected.edn's JVMS expectation, never its `:loader-differs`,
 with negative controls (18); 20 of 24 pass on mac/next's executable, the 4 the batch's (`:batch-unbuilt`).
 

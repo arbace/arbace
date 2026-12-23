@@ -9,6 +9,7 @@
   (:require [arbace.kernel :as k]
             [arbace.kernel.asm :as asm]
             [arbace.kernel.asm.meaning :as m]
+            [arbace.kernel.asm.x87 :as x87]
             [arbace.set :as set]
             [arbace.string :as str]))
 
@@ -16,6 +17,9 @@
 
 (def refuse m/refuse)
 (def ^:dynamic *mutant* "A deliberate fault of the lowering (the controls'), a keyword, or nil." nil)
+(def ^:dynamic *through*
+  "Whether the program is read as one that jumps through a register, its functions' addresses taken (`functions`): a program with signal handlers, which
+  the judge calls through `mach$at`." false)
 (defn- hex [a] (format "0x%x" (long a)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -38,6 +42,13 @@
         starts (reduce (fn [m [f _ o]] (let [i (fn-key f)] (if (m i) m (assoc m i (at o))))) {} located)
         id-of (into {} (for [f fs] [(fn-key f) (:id (opts f))]))
         blocks (reduce (fn [m [f b o]] (let [i [(:id (opts f)) b]] (if (m i) m (assoc m i (at o))))) {} located)
+        ;; a function whose seldom gone paths a compiler has put into one of their own, NAME.cold, is one with it: a switch's cases may be in both
+        apart #"\.cold(\.\d+)?$" name-of (fn [f] (:sym_name (:attrs (opts f))))
+        parted (if (= *mutant* :cold-apart) #{} (set (for [f fs :let [n (name-of f)] :when (and n (re-find apart n))] (str/replace n apart ""))))
+        ;; the function that the part is named after may be known by another of its names
+        aliases (first (reduce (fn [[m pending] [_ _ o]]
+                                 (let [n (:symbol (:attrs (opts o)))] (cond n [m (conj pending n)] (and (at o) (seq pending)) [(update m (at o) into pending) []] :else [m pending]))) [{} []] all))
+        whole (into {} (for [f fs :let [n (some-> (name-of f) (str/replace apart ""))]] [(:id (opts f)) (or (some parted (cons n (when-not (= *mutant* :cold-by-one-name) (get aliases (starts (fn-key f)))))) (:id (opts f)))]))
         before (let [m (java.util.IdentityHashMap.)]
                  (doseq [[[f b o] [f' b' o']] (map vector located (rest located))]
                    (when (and (= b b') (identical? f f') (= 'mach.insn (k/op-name o))) (.put m o' (at o))))
@@ -56,13 +67,15 @@
                                        :else [m pending])))
                              [{} []] all))]
     {:functions (set (for [f fs :when (:sym_name (:attrs (opts f)))] (starts (fn-key f))))
+     ;; where such parts begin: each is a function's start and may be a case too
+     :parts (set (for [f fs :let [n (name-of f)] :when (and n (re-find apart n) (not= *mutant* :cold-start-no-case))] (starts (fn-key f))))
      :names (into names (for [f fs :let [a (:attrs (opts f))] :when (:sym_name a)] [(starts (fn-key f)) (:sym_name a)]))
      :entered (set (for [[id bs] (asm/entered u) b bs] (blocks [id b])))
      :insns (into (sorted-map)
                   (for [[f _ o] located :when (= 'mach.insn (k/op-name o))
                         :let [{:keys [attrs succ]} (opts o) a (long (at o)) t (:to attrs)]]
                     (do (when (:relocs attrs) (refuse :reloc (:insn attrs) " at " (hex a) " has a relocation: link the object first"))
-                        [a {:in (:id (opts f)) :named (some? (:sym_name (:attrs (opts f)))) :insn (:insn attrs) :ops (:ops attrs) :mods (:mods attrs)
+                        [a {:in (whole (:id (opts f))) :named (some? (:sym_name (:attrs (opts f)))) :insn (:insn attrs) :ops (:ops attrs) :mods (:mods attrs)
                             :to (when (some #{:target} (:ops attrs))
                                   (or (place f (or t (first succ))) (refuse :target (:insn attrs) " at " (hex a) " goes to " (k/pr-data (or t (first succ))) ", which is no place of the unit")))
                             ;; the place after it, by its own size: the next item may be another section's
@@ -74,8 +87,12 @@
 ;; what a statement reads, sets and may do
 
 (def ^:private ^:dynamic *cells* "The table's cells, NAME -> TYPE." nil)
-(defn- flag? [c] (= 'flag (*cells* c)))
+(def ^:private ^:dynamic *kept* "The exceptions' cells that the program reads: there they are cells as any other, no flags." #{})
+(def ^:private ^:dynamic *sticky* "The exceptions' cells, of the table's :float." #{})
+(defn- flag? [c] (and (or (= 'flag (*cells* c)) (*sticky* c)) (not (*kept* c))))
 (defn- wide-cell? [c] (= 'u128 (*cells* c)))
+(defn- context-of "A hook's :context, but the cells the state keeps no word of (`flag?`): the sticky exceptions a program never reads (x87's), as the flags."
+  [h] (remove flag? (:context h)))
 (defn- reads "The cells an expression reads, or a statement but for the places it sets." [x]
   (cond (symbol? x) (if (contains? *cells* x) #{x} #{})
         (seq? x) (case (first x)
@@ -84,8 +101,8 @@
                    undef #{}
                    (reduce into #{} (map reads (rest x))))
         :else #{}))
-(defn- sets "The cells a statement may set, or a part of." [x]
-  (case (first x) (set put) #{(second x)} (when while) (reduce into #{} (map sets (nnext x))) #{}))
+(defn- sets "The cells a statement may set, or a part of; an `undef` sets its cells to no value." [x]
+  (case (first x) (set put) #{(second x)} undef (set (rest x)) (when while) (reduce into #{} (map sets (nnext x))) #{}))
 (defn- tree [x] (tree-seq seq? seq x))
 (defn- temps [x] (set (filter #(and (seq? %) (= 'tmp (first %))) (tree x))))
 (def ^:private effects '#{ld atomic-load rmw cas reserve-load reserve-store})
@@ -122,54 +139,82 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the program: functions, and what each reads of its caller's and writes
 
+(defn- known-number "The number the expression E is, a number made one of another type among them (a register's part written: amd64's `movl`), or nil." [e]
+  (cond (integer? e) e
+        (and (seq? e) (= 'cv (first e)) (not= *mutant* :parts-unknown)) (when-let [n (known-number (nth e 2))] (m/norm (second e) n))))
+
 (defn- decoded
   "The instructions with their statements, made when asked for: (fn [ADDRESS] {:ss STATEMENTS :end TRANSFER :next N :insn ...}). LOCAL: {FUNCTION [ADDRESS ...]}, the
   places in a function (an instruction's :in) that a register may hold; a jump through one in it has them as its :local. HOOKS: records
   whose statement is the harness's, INSN -> {:host NAME :reads [CELL ...] :writes [CELL ...] :also {CELL next | undef}}, :also what it does to
-  other cells: the address after it, or no defined value. A cell that the instructions before in the
+  other cells: the address after it, or no defined value; :takes [CELL NUMBERS], that it may change what memory permits (mprotect) when the cell holds one of
+  them, or what is not known; :signals [CELL NUMBERS], that it may install a signal's handler (rt_sigaction) when the cell is known to hold one of them;
+  :context [CELL ...], the cells a handler's frame holds, handed over before and taken back after it besides :reads and :writes, and :pc, that the
+  address after it is stored in the state's :pc (a signal's context, §44.10). MODE {CELL NUMBER}: the cells of how floats round that nothing sets, with their
+  defaults. A cell that the instructions before in the
   block set to a number is that number (an address made in two steps, and so a jump through a register that is a direct one), but at
-  an ENTERED address, which is reached from elsewhere too, and after a call."
-  [t hooks insns entered local]
-  (let [{:keys [mode sticky]} (:float t) sticky (set sticky)
-        ;; no float operation below this rounds but in the default mode or raises a flag: the mode's cells are their defaults, and
-        ;; whoever sets one, or reads a flag for more than to accrue in it, is refused
-        float! (fn [a insn s]
-                 (when-let [c (first (filter #(contains? mode %) (sets s)))] (refuse :float-mode insn " at " (hex a) " sets " c ", the rounding mode"))
-                 (when-let [c (first (filter #(and (sticky %) (not= % (when (= 'set (first s)) (second s)))) (sort (reads s))))]
-                   (refuse :float-flags insn " at " (hex a) " reads " c ", an exception that floats have raised, and none is kept")))
-        instance (fn [a known]
-                   (let [{:keys [insn ops mods next to]} (get insns a)
-                         ss (try (m/instance t insn ops mods {:pc a :next next :target (or to :target) :known (into mode known)})
-                                 (catch arbace.lang.ExceptionInfo e (throw (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e)))))]
-                     (run! #(float! a insn %) ss)
-                     ss))
+  an ENTERED address, which is reached from elsewhere too, and after a call. With a second argument, {CELL NUMBER}, more that is known there (`stacked`)."
+  [t hooks insns entered local mode]
+  (let [instance (fn [a known]
+                   (let [{:keys [insn ops mods next to]} (get insns a)]
+                     (try (m/instance t insn ops mods {:pc a :next next :target (or to :target) :known (into mode known)})
+                          (catch arbace.lang.ExceptionInfo e (throw (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e)))))))
         after (fn [known a]
                 (let [h (get hooks (:insn (get insns a))) ss (cond (nil? h) (instance a known) (= *mutant* :no-result) [])]
                   (if (or (nil? ss) (and (not= *mutant* :known-past-calls) (some #(= 'call (first %)) ss)))
                     {}
-                    (reduce (fn [m s] (let [m (reduce dissoc m (sets s))] (if (and (= 'set (first s)) (integer? (nth s 2))) (assoc m (second s) (nth s 2)) m))) known ss))))
+                    (reduce (fn [m s] (let [m (reduce dissoc m (sets s))] (if-let [n (when (= 'set (first s)) (known-number (nth s 2)))] (assoc m (second s) n) m))) known ss))))
+        stackish (when-let [{:keys [of top full]} (:stack t)] (into #{top full} (get (:arrays t) of)))
+        put-in (fn [ss] (if (and stackish (some stackish (tree-seq coll? seq ss))) (x87/simplified ss) ss))
         cache (atom {})
         known-at (fn [a]
                    (loop [b a chain ()]
                      (let [p (:prev (get insns b))]
                        (cond (@cache b) (reduce (fn [k [p b]] (let [k (after k p)] (swap! cache assoc b k) k)) (@cache b) chain)
                              (or (nil? p) (entered b)) (do (swap! cache assoc b {}) (recur b chain))
-                             :else (recur p (cons [p b] chain))))))]
+                             :else (recur p (cons [p b] chain))))))
+        ;; the register that the jump to E goes by: as it stands, or without its lowest bit, as riscv64's does
+        by (fn by [e] (cond (symbol? e) e (and (seq? e) (or (and (= 'and (first e)) (= -2 (nth e 3))) (and (= 'add (first e)) (= 0 (nth e 3))))) (by (nth e 2))))
+        ;; whether the register R holds at A a sum of two numbers, neither one known, that the instructions before in the block have made: a table's
+        ;; difference and where it counts from. No function's address is made so. After a call the register is what the function called has left there
+        summed? (fn [a r]
+                  (loop [b a]
+                    (let [p (:prev (get insns b))]
+                      (if (or (nil? p) (entered b) (get hooks (:insn (get insns p)))) false
+                          (let [ss (instance p {}) ends? (and (= 'call (first (last ss))) (not= *mutant* :sum-past-call)) made (into {} (for [[h n e] ss :when (= h 'let)] [n e]))]
+                            (if (or ends? (some #(contains? (sets %) r) ss))
+                              (let [[_ _ e] (last (filter #(= (list 'set r) (take 2 %)) ss)) e (get made e e)]
+                                (boolean (and (not ends?) (seq? e) (= 'add (first e)) (not-any? integer? (nnext e)))))
+                              (recur p)))))))]
   (memoize
-   (fn [a]
+   (fn known-as
+     ([a] (known-as a {}))
+     ([a more]
      (let [{:keys [insn] :as x} (get insns a) h (get hooks insn)]
        (cond
          ;; what stands after a call that does not come back, or is no code: a trap where a machine would run whatever is there
          (nil? x) {:insn nil :ss [(list 'trap 1 (str "nothing is decoded at " (hex a)))]}
-         h (assoc x :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host h))
-         :else (let [ss (instance a (known-at a))
+         h (assoc x :takes (when-let [[c ns] (:takes h)] (let [n (get (known-at a) c)] (if (nil? n) (not= *mutant* :number-unasked) (contains? ns n))))
+                  :signals (when-let [[c ns] (:signals h)] (contains? ns (get (known-at a) c))) :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host h))
+         :else (let [ss (put-in (instance a (into (known-at a) more)))
                e (last ss)
                e (when ('#{goto br call ret refuse} (first e)) e)
                ;; a return to a number the block itself has made is a jump there: the address it was called with is never known
                e (if (and (= 'ret (first e)) (integer? (second e))) (list 'goto (second e)) e)]
            (when (= 'refuse (first e)) (refuse :meaning insn " at " (hex a) ": " (second e)))
            (cond-> (assoc x :ss (vec (if e (butlast ss) ss)) :end e)
-             (and (= 'goto (first e)) (not (integer? (second e))) (get local (:in x))) (assoc :local (get local (:in x)))))))))))
+             (and (= 'goto (first e)) (not (integer? (second e))) (get local (:in x)))
+             (assoc :local (get local (:in x)) :end (if (and (by (second e)) (summed? a (by (second e))) (not= *mutant* :switch-anywhere)) (list 'goto (second e) :switch) e)))))))))))
+
+(defn- float-cells
+  "What the statements SS do with the cells of how floats round and of their exceptions (:float of the table T): [SET READ], the mode's cells set to
+  anything but their defaults, and the exceptions read for more than to accrue in them or for nothing."
+  [t ss]
+  (let [{:keys [mode sticky]} (:float t) sticky (set sticky)]
+    (reduce (fn [[ms fs] s]
+              [(into ms (filter #(and (contains? mode %) (not= s (list 'set % (mode %)))) (sets s)))
+               (if (and (= 'do (first s)) (pure? (second s))) fs (into fs (filter #(and (sticky %) (not= % (when (= 'set (first s)) (second s)))) (reads s))))])
+            [#{} #{}] ss)))
 
 (defn- stops? "Whether nothing follows: the instruction traps whatever happens." [{:keys [ss]}]
   (some #(and (= 'trap (first %)) (= 1 (second %))) ss))
@@ -186,18 +231,47 @@
 (defn- elsewhere? "Whether going to A from the function of ENTRY is going to another function." [{:keys [entries]} entry a]
   (and (entries a) (not= a entry)))
 
-(defn- body-of "The addresses a function's entry reaches, up to other functions' entries." [insn entries entry]
-  (loop [seen (sorted-set) todo [entry]]
-    (if-let [a (peek todo)]
-      (if (seen a)
-        (recur seen (pop todo))
-        (recur (conj seen a) (into (pop todo) (remove #(elsewhere? {:entries entries} entry %) (goes-to (insn a))))))
-      seen)))
+(defn- padding?
+  "Whether X is what an assembler pads with between functions: an instruction that does nothing (nop, hint, amd64's long nops), one that
+  traps whatever happens (zero bytes on arm64, int3), or none decoded."
+  [x]
+  (or (nil? (:insn x)) (stops? x) (and (empty? (:ss x)) (nil? (:end x)))))
+
+(defn- ends-in-call?
+  "Whether X is a call that is its function's last instruction, the next one another function's, or only padding between them (`padding?`;
+  clang's .p2align before each amd64 function, the reading of a073): a compiler's call of a function that does not come back (CRS23
+  mach-real-arm64: Lua's luaG_errormsg's bl luaD_throw). If it came back the processor would run into the next function, which no compiler
+  means: nothing follows it, and a trap by name stands where it would fall (the controls :falls-after-call, and :padding-unskipped, a nop
+  taken for code)."
+  [{:keys [insn] :as fs} entry {:keys [end next]}]
+  (and (= 'call (first end)) (not= *mutant* :falls-after-call)
+       (loop [a next k 0]
+         (cond (nil? a) false
+               (elsewhere? fs entry a) true
+               ;; a function's alignment is at most a page's; padding longer than 1024 instructions is no padding
+               (or (nil? insn) (< 1024 k) (= *mutant* :padding-unskipped)) false
+               :else (let [y (insn a)] (and (padding? y) (recur (:next y) (inc k))))))))
+
+(defn- goes-on "Where the instruction X of the function of ENTRY goes on, by a jump, a condition, falling through or after a call: [[PLACE FUNCTION] ...], FUNCTION the one that
+  begins there when it is another, and nil inside its own. What is known on the way holds at PLACE; what is asked for this way alone may be asked there only inside.
+  A call at its function's end goes on nowhere (`ends-in-call?`)."
+  [fs entry x]
+  (if (ends-in-call? fs entry x) [] (for [g (goes-to x)] [g (when (elsewhere? fs entry g) g)])))
+
+(defn- body-of "The addresses a function's entry reaches, up to other functions' entries; not the padding after a call at its end (`ends-in-call?`)." [insn entries entry]
+  (let [fs {:entries entries :insn insn}]
+    (loop [seen (sorted-set) todo [entry]]
+      (if-let [a (peek todo)]
+        (if (seen a)
+          (recur seen (pop todo))
+          (recur (conj seen a) (into (pop todo) (remove #(elsewhere? fs entry %) (map first (goes-on fs entry (insn a)))))))
+        seen))))
 
 (defn- functions
-  "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN}: from the roots, every function called; when a call or a jump goes through a
-  register, one from every symbol of the code and each of its :places besides, but for the assembler's own (.L...) and for the cases of a function's
-  own switch (a jump's :local): a jump to a place that is none traps. ENTRIES: where a jump is a call that does not come back."
+  "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN :candidates #{ENTRY}}: from the roots, every function called; when a call or
+  a jump goes through a register, one from each address the program takes (:candidates, CRS23 rows-arm64): its :places, and every symbol of the
+  code that a number in its statements names (adr; adrp and add, folded; lea), but for the assembler's own (.L...) and for the cases of a
+  function's own switch (a jump's :local): a jump to a place that is none traps, and an address taken that no number shows is such a place. ENTRIES: where a jump is a call that does not come back."
   [insn {:keys [insns names places] :as code} roots]
   (let [step (fn [entries starts]
                (loop [entries entries bodies {} todo (vec starts)]
@@ -212,22 +286,26 @@
         ;; an entry found late cuts the bodies found before it: again, until no more is found
         settle (fn [starts] (loop [e (into (set (filter insns (:functions code))) roots)] (let [[e' b] (step e starts)] (if (= e e') [e' b] (recur e')))))
         [es bs] (settle roots)
-        through? (fn [a] (let [[w x] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)))))]
-    (if (some through? (mapcat val bs))
-      (let [named (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a)]
-        ;; a case that were an entry too would have a copy of all it reaches
-        (loop [cases #{}]
-          (let [[es bs] (settle (into (into (set roots) (filter #(and (insns %) (not (cases %)))) places) named))
-                found (into cases (mapcat #(:local (insn %))) (mapcat val bs))]
-            (if (or (= cases found) (= *mutant* :cases-copied)) {:entries es :bodies bs :indirect true} (recur found)))))
-      {:entries es :bodies bs :indirect false})))
+        through? (fn [a] (let [[w x switch] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)) (not switch))))]
+    (if (or *through* (some through? (mapcat val bs)))
+      (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))]
+        ;; a case that were an entry too would have a copy of all it reaches; the addresses taken grow with the bodies found
+        (loop [cases #{} taken (case *mutant* :any-all-named (into (set places) named) :places-untaken #{} (set places))]
+          (let [cands (set (filter #(and (insns %) (not (cases %))) taken))
+                [es bs] (settle (into (set roots) cands))
+                found (into cases (mapcat #(:local (insn %))) (mapcat val bs))
+                taken' (into taken (for [[_ b] bs a b s (:ss (insn a)) n (tree s) :when (and (integer? n) (named n))] n))]
+            (if (and (or (= cases found) (= *mutant* :cases-copied)) (= taken taken'))
+              {:entries es :bodies bs :indirect true :candidates (set (filter #(and (bs %) (not (found %))) taken)) :insn insn}
+              (recur found taken')))))
+      {:entries es :bodies bs :indirect false :insn insn})))
 
 (defn- callee
-  "Of an instruction's transfer: [:calls F] or [:tail F], F a function or :any, [:host H], or nil when it stays in the function."
-  [fs entry [w x]]
+  "Of an instruction's transfer: [:calls F] or [:tail F], F a function or :any, [:host H], or nil when it stays in the function, as a switch does."
+  [fs entry [w x switch]]
   (case w
     call [:calls (if (integer? x) x :any)]
-    goto (cond (not (integer? x)) [:tail :any] (elsewhere? fs entry x) [:tail x])
+    goto (cond switch nil (not (integer? x)) [:tail :any] (elsewhere? fs entry x) [:tail x])
     host [:host x]
     nil))
 
@@ -243,15 +321,16 @@
         one (fn [in a]
               (let [{:keys [ss end next] :as x} (insn a) [kind f] (callee fs entry end)
                     out (cond (stops? x) #{}
-                              (= kind :calls) (into (set/difference (wanted in next) (:out (sums f))) (:in (sums f)))
+                              (= kind :calls) (into (set/difference (if (ends-in-call? fs entry x) #{} (wanted in next)) (:out (sums f))) (:in (sums f)))
                               (= kind :tail) (reduce into (after-tail sums mine f) (map #(wanted in %) (:local x)))
-                              (= kind :host) (into (set/difference (wanted in next) (set (:writes f))) (:reads f))
+                              (= kind :host) (into (set/difference (wanted in next) (set (concat (:writes f) (context-of f)))) (concat (:reads f) (context-of f)))
                               (= 'ret (first end)) mine
                               :else (reduce into #{} (map #(wanted in %) (goes-to x))))
+                    out (if (and (= *mutant* :flags-in-block) (not= 1 (count (goes-to x)))) (set (remove flag? out)) out)
                     [ss' _] (if (= *mutant* :keep-dead) [ss nil] (prune ss out (temps end)))
                     ;; a part set is the rest kept: the cell is wanted before
                     parts (for [s ss' y (tree s) :when (and (seq? y) (= 'put (first y)))] (second y))]
-                {:ss ss' :in (reduce into (set/difference out (set (for [s ss' :when (= 'set (first s))] (second s))))
+                {:ss ss' :in (reduce into (set/difference out (set (mapcat #(case (first %) set [(second %)] undef (rest %) nil) ss')))
                                      (list* parts (if (= kind :host) #{} (reads end)) (map reads ss')))}))
         b (reverse (get bodies entry))]
     (loop [in {}]
@@ -261,7 +340,7 @@
 (defn- settled
   "The least values of the graph CALLS {E #{F ...}} by (STEP VALUES E), each asked again when one it calls has changed, a callee before its callers
   where there is no cycle, :any last: VALUES {E V} at first."
-  [calls values step]
+  [calls values step & [once?]]
   (let [order (loop [todo (vec (map vector (sort (remove #{:any} (keys calls))))) seen #{} out []]
                 (if-let [[e left] (peek todo)]
                   (cond (= left :done) (recur (pop todo) seen (conj out e))
@@ -273,20 +352,23 @@
     (loop [vs values todo (into (sorted-set) (range (count order)))]
       (if-let [i (first todo)]
         (let [e (order i) v (step vs e)]
-          (if (= v (vs e)) (recur vs (disj todo i)) (recur (assoc vs e v) (into (disj todo i) (callers e)))))
+          (if (= v (vs e)) (recur vs (disj todo i)) (recur (assoc vs e v) (if once? (disj todo i) (into (disj todo i) (callers e))))))
         vs))))
+
+(defn- calls-of "The functions each calls or goes on as, {E #{F ...}}; :any, a call through a register: all of them." [insn {:keys [bodies] :as fs}]
+  (into {:any (set (keys bodies))}
+        (for [[e b] bodies]
+          [e (set (for [a b :let [x (insn a) c (callee fs e (:end x))]
+                        f (concat (when (#{:calls :tail} (first c)) [(second c)]) (keep second (goes-on fs e x)))] f))])))
 
 (defn- summaries
   "What each function may write, and what it reads of its caller's, over the whole program; :any, a call through a register: all of them.
   Flags are no function's: a caller's have no value after a call."
   [insn {:keys [bodies] :as fs}]
-  (let [calls (into {:any (set (keys bodies))}
-                    (for [[e b] bodies]
-                      [e (set (for [a b :let [x (insn a) c (callee fs e (:end x))]
-                                    f (concat (when (#{:calls :tail} (first c)) [(second c)]) (filter #(elsewhere? fs e %) (goes-to x)))] f))]))
+  (let [calls (calls-of insn fs)
         own (into {:any #{}}
                   (for [[e b] bodies]
-                    [e (set (remove flag? (mapcat (fn [a] (let [{:keys [ss end]} (insn a)] (concat (mapcat sets ss) (when (= 'host (first end)) (:writes (second end)))))) b)))]))
+                    [e (set (remove flag? (mapcat (fn [a] (let [{:keys [ss end]} (insn a)] (concat (mapcat sets ss) (when (= 'host (first end)) (concat (:writes (second end)) (context-of (second end))))))) b)))]))
         outs (settled calls own (fn [o e] (reduce into (o e) (map o (calls e)))))]
     (settled calls (into {} (for [[e o] outs] [e {:in #{} :out o}]))
              (fn [sums e]
@@ -296,23 +378,273 @@
                         (reduce into #{} (for [f (keys bodies) :let [{:keys [in out]} (sums f)]] (if (= *mutant* :any-reads) in (into in (set/difference (:any outs) out)))))
                         (set (remove flag? (:in (get (flow insn fs sums e) e))))))))))
 
-(defn- defined!
-  "Refuses a function that reads a cell which may have no defined value there: one a row says so of, or a flag from before its entry or a
-  call."
-  [insn {:keys [bodies]} flows entry]
-  (let [flags (set (filter flag? (keys *cells*)))
-        after (fn after [u ss]
-                (reduce (fn [u s] (case (first s) set (disj u (second s)) undef (into u (rest s)) (when while) (into u (after u (nnext s))) u)) u ss))
-        b (get bodies entry)]
-    (loop [in {entry flags} todo [entry]]
-      (when-let [a (peek todo)]
-        (let [{:keys [end] :as x} (insn a) {:keys [ss]} (get flows a) u (get in a)
-              bad (set/intersection u (reduce into (if (= 'host (first end)) #{} (reads end)) (map reads ss)))
-              _ (when (seq bad) (refuse :undefined (:insn x) " at " (hex a) " reads " (str/join ", " (sort bad)) ", which may have no defined value there"))
-              u (after u ss) u (if ('#{call host} (first end)) (into u flags) u)
-              [in todo] (reduce (fn [[in todo] n] (let [v (into (get in n #{}) u)] (if (= v (get in n)) [in todo] [(assoc in n v) (conj todo n)])))
+;; ---------------------------------------------------------------------------------------------------------------
+;; registers that are a stack: which one is on top, where every way there agrees
+
+(def ^:private stack-why "the call before it leaves the stack of registers otherwise than what follows takes")
+(defn- stacked
+  "INSN with what is known of the table's :stack at each address: the number on top and which registers hold something, where every way to it has the same,
+  from the ROOTS, which are entered with it empty. After a call it is as its function's returns leave it. Where these differ, as those of all that a
+  register may hold do, the call is taken to leave the stack as it was, or with one register or two more, whichever what follows does not read past, and
+  the instruction it comes back to asks whether it is so; where that is another function's first, which others call too, nothing is taken. What is not known so
+  stays in the cells."
+  [t insn {:keys [bodies candidates] :as fs} roots]
+  (let [{:keys [of top full]} (:stack t) taken (sort candidates) regs (get (:arrays t) of) size (count regs) number (zipmap regs (range)) all (sort (keys bodies))
+        ;; whether it has to do with the stack at all
+        touches (memoize (fn [a] (boolean (some #{top full} (tree-seq coll? seq (:ss (insn a)))))))
+        through (fn [a s] (if (touches a)
+                            (reduce (fn [m x] (let [m (reduce dissoc m (sets x)) n (when (= 'set (first x)) (known-number (nth x 2)))] (if (and n (#{top full} (second x))) (assoc m (second x) n) m)))
+                                    s (:ss (insn a s)))
+                            s))
+        known? (fn [s] (= 2 (count s)))
+        holds? (fn [s r] (bit-test (long (s full)) (int r)))
+        pushed (fn [s n] (nth (iterate (fn [s] (let [r (mod (dec (long (s top))) size)] {top r full (bit-or (long (s full)) (bit-shift-left 1 r))})) s) n))
+        past? (fn [a s s'] (or (some #(not (holds? s (number %))) (filter number (reduce into #{} (map reads (:ss (insn a s))))))
+                               (when (known? s') (some #(and (= (s' top) (mod (+ (long (s top)) (long %)) size)) (not (holds? s (s top)))) [1 2]))))
+        ;; what follows, up to a call: :past when it reads a register that is empty, :returns when it leaves the function without having asked
+        follow (fn [a s] (loop [a a s s asked false k 0]
+                           (let [{:keys [end next] :as x} (insn a s) s' (through a s) [w to] end]
+                             (cond (and (touches a) (past? a s s')) :past
+                                   (or (stops? x) (= w 'call) (= k 200) (not (known? s'))) :fits
+                                   (or (= w 'ret) (and (= w 'goto) (not (integer? to)))) (if (or asked (touches a)) :fits :returns)
+                                   :else (recur (if (= w 'goto) to next) s' (or asked (touches a)) (inc k))))))
+        expected (memoize (fn [s next]
+                            (or (when (known? s)
+                                  (first (for [n (if (= *mutant* :stack-as-before) [0] [0 1 2]) :let [s (pushed s n) f (follow next s)] :when (or (= *mutant* :stack-as-before) (not= f :past))] (if (= f :returns) {} s))))
+                                {})))
+        join (fn [a b] (cond (nil? a) b (or (nil? b) (= *mutant* :stack-first-way)) a :else (into {} (filter (fn [[k v]] (= v (get b k)))) a)))
+        solve (fn [doubted]
+                (let [at (atom (zipmap roots (repeat {top 0 full 0}))) ends (atom {}) moved (atom true)
+                      arrive (fn [n s] (let [old (get @at n) s (join old s)] (when-not (= old s) (swap! at assoc n s) (reset! moved true))))
+                      enter (fn [f s] (if (= f :any) (run! #(arrive % s) taken) (arrive f s)))
+                      left (fn [f] (if (= f :any) (reduce join nil (map @ends taken)) (get @ends f)))
+                      leave (fn [e s] (let [old (get @ends e) s (join old s)] (when-not (= old s) (swap! ends assoc e s) (reset! moved true))))
+                      on (fn [e s x] (doseq [[n f] (goes-on fs e x)] (if f (do (enter f s) (leave e (left f))) (arrive n s))))]
+                  (while @moved
+                    (reset! moved false)
+                    (doseq [e all a (get bodies e) :let [s (get @at a)] :when s]
+                      (let [{:keys [end next local] :as x} (insn a s) s' (through a s) [k f] (callee fs e end)]
+                        (when-not (stops? x)
+                          (cond (= k :calls) (do (enter f s') (when-let [s (if (doubted a) (expected s' next) (left f))] (on e s x)))
+                                (= k :tail) (do (enter f s') (leave e (left f)) (when (= f :any) (on e s' x)))
+                                (= 'ret (first end)) (leave e s')
+                                :else (on e s' x))))))
+                  [@at left]))]
+    (if-not (some touches (mapcat val bodies))
+      insn
+      (loop [doubted #{}]
+        (let [[at left] (solve doubted)
+              calls (vec (for [e all a (get bodies e) :let [s (get at a)] :when s :let [x (insn a s) [k f] (callee fs e (:end x))] :when (= k :calls)] [a f (through a s) (first (goes-on fs e x))]))
+              more (into doubted (for [[a f] calls :let [l (left f)] :when (and l (not (known? l)))] a))]
+          (if (not= more doubted)
+            (recur more)
+            (let [asked (into {} (for [[a _ s [next another]] calls :when (and next (not another) (doubted a) (seq (expected s next)) (not= *mutant* :stack-unasked))] [next (get at next)]))]
+              (memoize
+               (fn [a]
+                 (let [x (insn a (get at a {})) bad (for [[c n] (asked a)] (list 'ne 'u64 c n))]
+                   (cond-> x (seq bad) (update :ss #(into [(list 'trap (reduce (fn [a b] (list 'or 'u64 a b)) bad) (str "at " (hex a) " " stack-why))] %)))))))))))))
+(defn- known-value "The number of an instance's condition whose names stand for the numbers KNOWN, {NUMBER-OF-THE-NAME NUMBER}, or nil." [known e]
+  (cond (integer? e) e
+        (= 'tmp (first (when (seq? e) e))) (get known (second e))
+        (and (seq? e) (= 'E (first (rest (m/expressions (first e))))) (= 'T (first (m/expressions (first e)))))
+        (let [as (map #(known-value known %) (nnext e))] (when (every? some? as) (m/fold (first e) (second e) as)))))
+
+;; bits that may have no defined value (CRS23-DF-B2). A value's are {ORIGIN MASK}, only those with some, MASK over the 64 bits it is held in, all of them
+;; for one of 128; an ORIGIN is :own, a row's `undef` or a flag from before the function or a call; a cell, what the caller left in it; or [SITE :own] and
+;; [SITE CELL], the same kept by a `set` under a condition that did not hold, SITE its [ADDRESS CELL].
+
+(defn- wide-type? [t] ('#{i128 u128} t))
+(defn- union [a b] (cond (empty? a) b (empty? b) a :else (merge-with bit-or a b)))
+(defn- masked [f v] (reduce-kv (fn [m o x] (let [x (long (f x))] (if (zero? x) m (assoc m o x)))) {} v))
+(defn- every-bit [v] (if (empty? v) v (masked (fn [_] -1) v)))
+(defn- within-type "The bits of a value made one of the type T: cut off, and a signed one's last bit copied." [t v]
+  (cond (empty? v) v (wide-type? t) (every-bit v) (m/types t) (masked #(m/norm t %) v) :else (every-bit v)))
+(defn- base-of [o] (if (vector? o) (nth o 1) o))
+(defn- with-bits [u c v] (if (empty? v) (dissoc u c) (assoc u c v)))
+
+(defn- undefined-bits
+  "The bits of the expression E that may have no defined value: CELL gives a cell's before the instruction, TMPS a name's, KNOWN a name's number. What of
+  them an address, a stored value or a flag read needs goes to USE."
+  [cell tmps known use e]
+  (letfn [(number [t x] (when-let [n (known-value known x)] (when-not (wide-type? t) (m/norm t n))))
+          (ev [e]
+            (cond (symbol? e) (cond (not (contains? *cells* e)) {} (flag? e) (do (use (cell e)) {}) :else (cell e))
+                  (seq? e) (word e)
+                  :else {}))
+          (word [[w t a b :as e]]
+            (case w
+              tmp (get tmps t {})
+              (and or) (let [x (within-type t (ev a)) y (within-type t (ev b)) kept (fn [v k] (if (and k (seq v)) (masked #(bit-and (long %) (if (= w 'and) (long k) (bit-not (long k)))) v) v))]
+                         (union (kept x (number t b)) (kept y (number t a))))
+              xor (union (within-type t (ev a)) (within-type t (ev b)))
+              not (within-type t (ev a))
+              ;; a carry goes up alone
+              (add sub mul neg) (let [v (union (within-type t (ev a)) (within-type t (ev b)))]
+                                  (if (or (empty? v) (wide-type? t) (= *mutant* :carry-unmoved)) v (masked #(m/norm t (unchecked-negate (Long/lowestOneBit (long %)))) v)))
+              (shl shr) (let [v (within-type t (ev a)) by (if (= *mutant* :count-unasked) {} (ev b)) n (known-value known b)]
+                          (cond (and (empty? v) (empty? by)) {}
+                                (and n (empty? by) (not (wide-type? t)) (< -1 (long n) (long (first (m/types t)))))
+                                (if (= *mutant* :shift-unmoved) v (masked #(m/fold w t [% n]) v))
+                                :else (within-type t (every-bit (union v by)))))
+              cv (within-type t (ev a))
+              (eq ne lt le gt ge feq flt fle) (if (= *mutant* :compared-defined) {} (masked (fn [_] 1) (union (ev a) (ev b))))
+              if (let [c (ev t) n (known-value known t)]
+                   (cond (seq c) (every-bit (union c (union (ev a) (ev b)))) n (ev (if (= 0 n) b a)) :else (union (ev a) (ev b))))
+              (ld reserve-load) (do (use (ev (last e))) {})
+              ;; an address first, then values of the type
+              (atomic-load rmw cas reserve-store)
+              (let [[p & vs] (drop (if (= w 'rmw) 4 3) e) t (if (= w 'rmw) a t)] (use (ev p)) (doseq [v vs] (use (within-type t (ev v)))) {})
+              (every-bit (reduce union {} (map ev (rest e))))))]
+    (ev e)))
+
+(defn- settable "The cells but flags that exactly one of the statements SS sets, under a condition that has no effect: {CELL ITS NUMBER}." [ss]
+  (let [all (mapcat sets ss)]
+    (into {} (for [[i s] (map-indexed vector ss) :when (and (= 'when (first s)) (pure? (second s))) [h c] (nnext s) :when (and (= 'set h) (not (flag? c)) (= 1 (count (filter #{c} all))))] [c i]))))
+
+(defn- bits-after
+  "The cells' undefined bits U {CELL BITS} after the statements SS of the instruction at A, its names' and the names' numbers: [U TMPS KNOWN]. USE is told what needs its bits: an
+  address, a value stored, a condition, a flag read."
+  [a use u ss]
+  (let [one-sided (settable ss)
+        cell (fn [c] (get u c {}))
+        lets (fn lets [ss] (mapcat (fn [[h a :as s]] (case h let [(second a)] (when while) (lets (nnext s)) nil)) ss))
+        joined (fn [a b] (merge-with union a b))]
+    (letfn [(step [top? {:keys [u tmps known] :as s} [h x y z w :as stm]]
+              (let [ev #(undefined-bits cell tmps known use %)]
+                (case h
+                  let (assoc s :tmps (with-bits tmps (second x) (ev y)) :known (assoc known (second x) (known-value known y)))
+                  set (assoc s :u (with-bits u x (ev y)))
+                  put (let [ones (bit-shift-left (if (= 64 (long z)) -1 (dec (bit-shift-left 1 (long z)))) (long y)) v (ev w) old (get u x {})]
+                        (assoc s :u (with-bits u x (if (wide-cell? x) (every-bit (union old v))
+                                                       (union (if (= *mutant* :rest-defined) {} (masked #(bit-and-not (long %) ones) old)) (masked #(bit-and (bit-shift-left (long %) (long y)) ones) v))))))
+                  undef (assoc s :u (reduce #(assoc %1 %2 {:own -1}) u (rest stm)))
+                  st (do (use (ev y)) (use (within-type x (ev z))) s)
+                  atomic-store (do (use (ev z)) (use (within-type x (ev w))) s)
+                  ;; a `when` counts as its condition says where a number of the instruction settles it: a shift by a constant sets its flags or does not
+                  when (let [n (when (not= *mutant* :when-open) (known-value known x))]
+                         (if (= n 0)
+                           s
+                           (let [_ (when-not n (use (ev x))) v (reduce #(step false %1 %2) s (nnext stm))]
+                             (if n v
+                                 (let [kept (if top? (reduce (fn [u c] (if (get u c) (update u c (fn [v] (reduce-kv (fn [m o x] (let [o' [[a c] (base-of o)]] (if (= *mutant* :origin-lost) (assoc m o' x) (union m {o' x})))) {} v))) u)) u (filter one-sided (sets stm))) u)]
+                                   {:u (joined kept (:u v)) :tmps (joined tmps (:tmps v)) :known (reduce dissoc known (lets (nnext stm)))})))))
+                  while (let [known (reduce dissoc known (lets (nnext stm)))]
+                          (loop [s (assoc s :known known)]
+                            (use (undefined-bits cell (:tmps s) known use x))
+                            (let [v (reduce #(step false %1 %2) s (nnext stm)) s' {:u (joined (:u s) (:u v)) :tmps (joined (:tmps s) (:tmps v)) :known known}]
+                              (if (= s s') s (recur s')))))
+                  (do (doseq [e (rest stm)] (if (= h 'do) (ev e) (use (ev e)))) s))))]
+      (let [s (reduce #(step true %1 %2) {:u u :tmps {} :known {}} ss)] [(:u s) (:tmps s) (:known s)]))))
+
+(defn- left-by
+  "The cells' undefined bits U after a call whose summary is F ({:tracked CELLS :out {CELL BITS}}, `undefined-at`): a cell it does not track is as it was,
+  another's bits are F's own and those that hang on a cell that was undefined."
+  [u {:keys [tracked out]}]
+  (if (= *mutant* :undefined-unsummed)
+    u
+    (reduce (fn [r c]
+              (with-bits r c (reduce-kv (fn [v o m]
+                                          (if (= :own (base-of o)) (union v {o m})
+                                              (reduce (fn [v o'] (union v {(if (vector? o) [(first o) (base-of o')] o') m})) v (keys (get u (base-of o))))))
+                                        {} (get out c {}))))
+            u tracked)))
+
+(defn- tracks "The cells but flags that a function has to do with, its callees' among them." [sums e] (set (remove flag? (into (:in (sums e)) (:out (sums e))))))
+
+(defn- undefined-at
+  "What the function of ENTRY makes of undefined bits, by the summaries US {F ...} of those it calls or goes on as, themselves these: {:tracked CELLS :out
+  {CELL BITS} :read CELLS :asks {CELL SITES} :sites SITES}: at its returns the bits of the cells it TRACKs that may have no value, the others left as they came;
+  the cells whose bits as the caller left them something needs, an address, a stored value, a condition, a flag read, a system call's argument, a callee's
+  :read or, where a signal's handler may run (a hook's :context), a handler's; and the sites where a value is kept under a condition and needed after: those that hang on the caller's cell, and the function's own. With REFUSE?,
+  a function that needs a bit of its :own is refused, and its caller's cells are taken for defined: its caller is asked (US' :read). A flag has no value at
+  the entry or after a call; at the program's entry every other cell has one (CRS23 rows-arm64)."
+  [insn {:keys [bodies] :as fs} flows sums us entry refuse?]
+  (let [flags (zipmap (filter flag? (keys *cells*)) (repeat {:own -1}))
+        tracked (tracks sums entry)
+        b (get bodies entry)
+        ;; {:read :asks :sites} with what the value V needs; WHY, thrown for a bit of the function's own
+        charge (fn [st v why]
+                 (reduce (fn [{:keys [read asks] :as st} o]
+                           (let [[site c] (if (vector? o) o [nil o])]
+                             (cond (and site (= c :own)) (update st :sites conj site)
+                                   (= c :own) (if refuse? (why) st)
+                                   (read c) st
+                                   site (update-in st [:asks c] (fnil conj #{}) site)
+                                   :else (assoc st :read (conj read c) :asks (dissoc asks c)))))
+                         st (keys v)))
+        ;; what is charged already is asked no more
+        settled? (fn [{:keys [read asks sites]} o] (let [c (base-of o)] (or (contains? read c) (and (vector? o) (contains? (if (= c :own) sites (get asks c #{})) (first o))))))
+        cleaned (fn [st u] (reduce-kv (fn [m c v] (let [v' (if (some #(settled? st %) (keys v)) (reduce #(if (settled? st %2) (dissoc %1 %2) %1) v (keys v)) v)]
+                                                    (cond (identical? v v') m (empty? v') (dissoc m c) :else (assoc m c v'))))
+                                      u u))
+        enter (fn [st x a u f words]
+                (let [{:keys [read asks]} (get us f) bad (filter read (keys u))
+                      st (reduce #(charge %1 (get u %2) (fn [] (refuse :undefined (:insn x) " at " (hex a) " " words " a function that reads " (str/join ", " (sort bad)) ", which may have no defined value there"))) st bad)]
+                  (reduce (fn [st [c ss]] (reduce (fn [st o] (reduce #(charge %1 {[%2 (base-of o)] -1} nil) st ss)) st (keys (get u c)))) st (if (= *mutant* :callee-unasked) {} asks))))
+        met (if (= *mutant* :bits-met) (fn [a b] (into {} (for [[c v] a :let [w (get b c)] :when w] [c (into {} (for [[o m] v :let [m (bit-and (long m) (long (get w o 0)))] :when (not (zero? m))] [o m]))])))
+                (fn [a b] (merge-with union a b)))]
+    (loop [in {entry (if refuse? flags (into flags (for [c tracked] [c {c -1}])))} todo [entry] out {} st {:read #{} :asks {} :sites #{}}]
+      (if-let [a (peek todo)]
+        (let [{:keys [end] :as x} (insn a) {:keys [ss touch]} (get flows a) u (cleaned st (get in a))
+              needed (volatile! {}) use (fn [v] (when (seq v) (vswap! needed union v)))
+              host (when (= 'host (first end)) (second end))
+              ;; an instruction that has to do with no undefined cell leaves them as they are
+              [u' tmps known] (if (or (touch 'undef) (some #(contains? u %) touch)) (bits-after a use u ss) [u {} {}])
+              _ (if host
+                  ;; what a signal's handler finds in its frame is written there as it is, and asks for nothing
+                  (doseq [c (if (= *mutant* :context-asked) (concat (:reads host) (context-of host)) (:reads host))] (use (get u' c {})))
+                  (doseq [e (rest end)] (use (undefined-bits #(get u % {}) tmps known use e))))
+              st (charge st @needed
+                         (fn [] (let [bad (filter #(contains? u %) (reduce into (if host (set (:reads host)) (reads end)) (map reads ss)))]
+                                  (refuse :undefined (:insn x) " at " (hex a) " reads " (str/join ", " (sort bad)) ", which may have no defined value there"))))
+              u' (if host (into (reduce dissoc u' (if (= *mutant* :context-defined) (concat (:writes host) (context-of host)) (:writes host))) flags) u')
+              [kind f] (callee fs entry end)
+              away (if (= *mutant* :away-unasked) [] (keep second (goes-on fs entry x)))
+              gone (concat (when (= kind :tail) [f]) (when-not (or (= kind :calls) (and (= kind :tail) (integer? (second end)))) away))
+              ;; a handler may run at a system call's end, and finds the registers as they are there: any function whose address is taken may be one
+              st (cond-> st (= kind :calls) (enter x a u' f "calls")
+                         (and (:context host) (not= *mutant* :handler-unasked)) (enter x a u' :any "may run, as a signal's handler,"))
+              u' (if (= kind :calls) (into (left-by u' (get us f)) flags) u')
+              gone (concat gone (when (= kind :calls) away))
+              st (reduce #(enter %1 x a u' %2 (if (= kind :tail) "calls" "goes on as")) st gone)
+              ends (concat (when (= 'ret (first end)) [u']) (map #(left-by u' (get us %)) gone))
+              out (reduce (fn [out u] (merge-with union out (select-keys u tracked))) out ends)
+              [in todo] (reduce (fn [[in todo] n] (let [old (get in n) v (if old (met old u') u')] (if (= v old) [in todo] [(assoc in n v) (conj todo n)])))
                                 [in (pop todo)] (filter b (goes-to x)))]
-          (recur in todo))))))
+          (recur in todo out st))
+        (assoc st :tracked tracked :out (cleaned st out))))))
+
+(defn- undefined-summaries
+  "`undefined-at` of each function, over the whole program, recursion to its fixpoint; :any, a call through a register, the union over its candidates
+  (`functions`), the same set its jump is compared with."
+  [insn {:keys [bodies candidates] :as fs} flows sums]
+  (let [taken (filter (or candidates #{}) (keys bodies)) none (fn [cells] {:read #{} :asks {} :sites #{} :tracked cells :out {}})
+        ;; a system call at whose end a signal's handler may run asks what any candidate reads
+        may-signal? (fn [a] (let [[w h] (:end (insn a))] (and (= w 'host) (:context h))))]
+    (settled (into {} (for [[e to] (calls-of insn fs)] [e (cond-> to (some may-signal? (get bodies e)) (conj :any))]))
+             (into {:any (none (reduce into #{} (map #(tracks sums %) taken)))} (for [e (keys bodies)] [e (none (tracks sums e))]))
+             (fn [us e] (if (= e :any)
+                          (let [all (map us taken) tracked (:tracked (us :any))]
+                            {:read (reduce into #{} (map :read all)) :asks (reduce #(merge-with into %1 %2) {} (map :asks all)) :sites #{} :tracked tracked
+                             :out (reduce #(merge-with union %1 %2) {} (for [f all] (into (:out f) (for [c tracked :when (not ((:tracked f) c))] [c {c -1}]))))})
+                          (undefined-at insn fs (get flows e) sums us e false)))
+             (= *mutant* :undefined-once))))
+
+(defn- with-traps
+  "The flows with a trap at each of the SITES: where the `set` of a cell that has no defined value is not done, and what follows needs the cell."
+  [insn flows sites]
+  (let [at (group-by first (if (= *mutant* :kept-untrapped) [] sites))]
+    (if (empty? at)
+      flows
+      (into {} (for [[e fl] flows]
+                 [e (reduce (fn [fl a]
+                              (update-in fl [a :ss]
+                                         (fn [ss] (let [by (into {} (for [[_ c] (at a) :let [i (get (settable ss) c)] :when i] [i c]))]
+                                                    (vec (mapcat (fn [i s] (if-let [c (by i)]
+                                                                             [(list 'trap (list 'eq 'u64 (second s) 0) (str "at " (hex a) " " (:insn (insn a)) " leaves " c " as it was, which had no defined value, and what follows needs it")) s]
+                                                                             [s]))
+                                                                 (range) ss))))))
+                            fl (filter #(contains? fl %) (keys at)))])))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; expressions as nodes, each with its type: the narrowest its value is known to be of, u1 0 or 1
@@ -321,13 +653,13 @@
   "Of the function being made: {:cell {CELL PLACE} :saved {CELL PLACE} :tmp {N PLACE} :types {N TYPE} :ra SLOT}; a PLACE a slot, or [OFFSET] of the
   frame's memory for 128 bits. :bits 8 bytes of it, through which a float's bits go." nil)
 (def ^:private ^:dynamic *g* "The program: {:state STATIC :offset {CELL|:ra|:resv|:resv-size BYTES} :fn {F NUMBER}}." nil)
+(def ^:private ^:dynamic *passed* "Whether the check of the statement being made, a row's trap or a store's kept check, is one already passed (`passed-checks`)." false)
 
 (def ^:private flat-type "A type's name in ci's nodes."
   '{i8 "i8" u8 "u8" i16 "i16" u16 "u16" i32 "i32" u32 "u32" i64 "i64" u64 "u64" i128 "s128" u128 "u128"})
-(defn- wide-type? [t] ('#{i128 u128} t))
 (defn- fits? "Whether every value of type FROM is one of TO as ci holds it, a 64-bit number." [from to]
   (or (= from to) (= from 'u1) ('#{i64 u64} to)
-      (let [[w s] (m/types from) [w' s'] (m/types to)] (and (< (long w) (long w')) (or (not s) s')))))
+      (and (not= to 'u1) (let [[w s] (m/types from) [w' s'] (m/types to)] (and (< (long w) (long w')) (or (not s) s'))))))
 (defn- plus [n off] (if (zero? (long off)) n (list 'adds n (list 'i off) 1)))
 (defn- state [x] (plus (list 'g (:state *g*)) (get (:offset *g*) x)))
 (defn- eff [n] (list 'ei n))
@@ -336,7 +668,8 @@
 (declare node)
 (def ^:private kept-why "a store into what the program may not write, its code among it")
 (defn- kept?
-  "The node that says whether a store of BYTES at the address A touches one of the program's :kept ranges; nil when it is known not to."
+  "The node that says whether a store of BYTES at the address A touches one of the program's :kept ranges; nil when it is known not to. What a
+  program's own mmap and mprotect permit is crt's to keep (§44.6), not this."
   [a bytes]
   (let [more (dec (long bytes))
         rs (when-not (= *mutant* :store-anywhere)
@@ -383,8 +716,90 @@
         c (list 'call (list 'fnref (get (:fn *g*) (natives w))) [(list 'ai n)])]
     [(if (and (= w 'clz) (< bits 64)) (list 'bin "sub" "i64" c (list 'i (- 64 bits))) c) 'i64]))
 
+(def ^:private formats
+  "Of a format: its precision P, the exponent of its least number, the exponent field of what is no number, and the bits of its sign, 1, 0.5 and 2 to the P-1."
+  '{f32 {:p 24 :emin -149 :top 255 :sign 0x80000000 :one 0x3f800000 :half 0x3f000000 :whole 0x4b000000}
+    f64 {:p 53 :emin -1074 :top 2047 :sign -0x8000000000000000 :one 0x3ff0000000000000 :half 0x3fe0000000000000 :whole 0x4330000000000000}})
+(defn- any "Whether one of the CS, 0 or 1 each." [& cs] (reduce #(list 'or 'u64 %1 %2) cs))
+(defn- no "Whether C, 0 or 1, is 0." [c] (list 'eq 'u64 c 0))
+(defn- exact? "Whether the word E is a format's conversion to the wider one." [[w f]] (and (= w 'fcv) (= f 'f64)))
+(defn- nan? [f x] (no (list 'feq f x x)))
+(defn- signalling? "Whether X of format F is a NaN that raises an exception wherever it is read." [f x]
+  (list 'and 'u64 (nan? f x) (no (list 'and 'u64 x (bit-shift-left 1 (- (long (:p (formats f))) 2))))))
+(defn- exactly
+  "A float word that rounds, E, as a function of the program's own (`soft-function`): [KIND FORMAT ARGUMENTS]: a sum is a product by 1 and an addition,
+  a product one with a zero of its own sign added."
+  [[w f a b c :as e]]
+  (let [{:keys [one sign]} (formats f)]
+    (case w
+      fadd [:sum f [a one b]]
+      fsub [:sum f [a one (list 'xor 'u64 b sign)]]
+      fmul [:sum f [a b (list 'and 'u64 (list 'xor 'u64 a b) sign)]]
+      fma [:sum f [a b c]]
+      fdiv [:div f [a b]]
+      fsqrt [:sqrt f [a]]
+      fcv [:narrow f [b]]
+      rint [:rint f [a]]
+      ;; the format, the integer's type, and it: its magnitude and its sign
+      itof (let [v (list 'cv a b) s? (second (m/types a)) below (list 'lt 'i64 v 0)] [:int f (if s? [(list 'if below (list 'neg 'u64 v) v) (list 'if below sign 0)] [v 0])])
+      nil)))
+(defn- soft "The call of it for the mode K, or with 8 added for its exceptions, a mask as (exc E)'s." [k e]
+  (let [[kind f args] (exactly e)]
+    (list 'call (list 'fnref (get (:fn *g*) [kind f])) (mapv #(list 'ai (as 'u64 %)) (conj args k)))))
+(defn- in-mode "The word E, or that of (round MODE E), with its mode: [MODE WORD]." [e] (if (= 'round (first e)) (rest e) [0 e]))
+(defn- extended
+  "Of a word on 80 bits that rounds, or that is a function whatever it does, and what is round it: [WORD A B MODE BITS EXCEPTIONS?], WORD f32 or f64 for the
+  conversion to it; else nil."
+  [e]
+  (let [[exc? e] (if (= 'exc (first e)) [true (second e)] [false e]) [m e] (if (= 'round (first e)) (rest e) [0 e]) [p e] (if (= 'prec (first e)) (rest e) [64 e])
+        [w f g x] e unary '(wide u64 0)]
+    (case w
+      (fadd fsub fmul fdiv frem fquo scalb) (when (= f 'f80) [w g x m p exc?])
+      (fsqrt rint) (when (= f 'f80) [w g unary m p exc?])
+      fcv (when (= g 'f80) [f x unary m p exc?])
+      nil)))
+(defn- plain? "Whether it is the flat dialect's own operation." [[w _ _ m p exc?]] (and (= 0 m) (= 64 p) (not exc?) (contains? '#{fadd fsub fmul fdiv f32 f64} w)))
+(defn- soft-words
+  "The words of E that are such functions, [KIND FORMAT]: the exceptions of one that rounds but to a whole number, and one in a mode; of 80 bits, [:x87 WORD]."
+  [e]
+  (for [x (tree e) :when (and (seq? x) (or (extended x) (#{'exc 'round} (first x))))
+        :let [x80 (extended x)]
+        :when (not (and x80 (plain? x80)))
+        :let [[_ w] (in-mode (if (= 'exc (first x)) (second x) x)) [kind f] (cond x80 [:x87 (first x80)] (not (some #{'f80} (tree w))) (exactly w))]
+        :when (and kind (or x80 (not (or (exact? w) (and (= 'exc (first x)) (= :rint kind))))))]
+    [kind f]))
+
+(defn- long-node
+  "The words on 80 bits, a value of 128: the flat dialect's long double, whose 16 bytes hold them as x87's memory does. What rounds in a mode, or is asked for
+  its exceptions, is a function of the program's own (arbace.kernel.asm.x87)."
+  [e]
+  (if-let [[w a b m p exc? :as x] (extended e)]
+    (if (plain? x)
+      (case w
+        (f32 f64) (of-float w (list 'w2f "q80" (if (= w 'f32) 1 0) (raw a)))
+        [(list 'wbin (subs (name w) 1) "q80" (raw a) (raw b)) 'u128])
+      (let [n (list 'wcall (list 'fnref (get (:fn *g*) [:x87 w])) [(list 'aw (raw a)) (list 'aw (raw b)) (list 'ai (as 'u64 (if exc? (list 'or 'u64 m 8) m))) (list 'ai (as 'u64 p))])]
+        (if (or exc? ('#{f32 f64 fquo} w)) [(list 'w2i "u64" "u128" n) (if (and (= w 'f32) (not exc?)) 'u32 'u64)] [n 'u128])))
+    (let [[w a b c d] e]
+      (case w
+        fcv [(list 'f2w "q80" (to-float b c)) 'u128]
+        itof [(list 'i2w "q80" "i64" (as b c)) 'u128]
+        ftoi [(list 'cv (flat-type a) (list 'w2i "i64" "q80" (raw c))) a]
+        (feq flt fle) [(list 'wcmp (subs (name w) 1) "q80" (raw b) (raw c)) 'u1]
+        exc (let [[w a b c] a nan? (fn [x] (no (list 'feq 'f80 x x)))]
+              (node
+               (case w
+                 feq (list 'if (any (x87/signals? b) (x87/signals? c)) 16 0)
+                 (flt fle) (list 'if (any (nan? b) (nan? c)) 16 0)
+                 ;; its bounds are 80 bits' own: the least number less 1, and the one past the greatest
+                 ftoi (let [n (dec (long (first (m/types a)))) bound (fn [sign low] (list 'join (bit-or (long sign) (+ 0x3FFF n)) (bit-or (bit-shift-left 1 63) (long low))))]
+                        (list 'if (list 'and 'u64 (list 'flt 'f80 (bound 0x8000 (bit-shift-left 1 (- 63 n))) c) (list 'flt 'f80 c (bound 0 0)))
+                              (no (list 'feq 'f80 (list 'itof 'f80 'i64 (list 'ftoi 'i64 'f80 c)) c)) 16))
+                 (refuse :word "no node for " (k/pr-data e)))))
+        (refuse :word "no node for " (k/pr-data e))))))
+
 (defn- float-node
-  "The words of §45.1. The two exceptions a row needs for its own value are made here: a conversion's to an integer, and those of rounding to one."
+  "The words of §45.1. An exception of a conversion to an integer, of rounding to one and of a comparison is made here."
   [[w a b c d :as e]]
   (case w
     (fadd fsub fmul fdiv) (of-float a (list 'fbin (subs (name w) 1) (if (= a 'f32) 1 0) (to-float a b) (to-float a c)))
@@ -400,28 +815,62 @@
     rint (let [[u sign big] (if (= a 'f32) '[u32 0x80000000 0x4b000000] '[u64 -0x8000000000000000 0x4330000000000000])
                s (list 'and u b sign) m (list 'or u big s)]
            (node (list 'if (list 'flt a (list 'xor u b s) big) (list 'or u (list 'fsub a (list 'fadd a b m) m) s) b)))
-    exc (let [[w a b c] a]
+    ;; to nearest the processor's operation, in another mode the program's own function
+    round (cond (exact? b) (node b)
+                (integer? a) (node (list 'soft a b))
+                :else (node (list 'if (no a) b (list 'soft a b))))
+    soft [(soft a b) (if (= 'f32 (second b)) 'u32 'u64)]
+    exc (let [[m [w a b c :as x]] (in-mode a)]
           (case w
             ftoi (node (list 'if (in-range a b c) (list 'eq 'u64 (list 'feq b (list 'rint b c) c) 0) 16))
             ;; a NaN has the exception when it is a signalling one
             rint (node (list 'if (list 'feq a b b) (list 'eq 'u64 (list 'feq a (list 'rint a b) b) 0)
                              (list 'if (list 'eq 'u64 (list 'and 'u64 b (if (= a 'f32) 0x400000 0x8000000000000)) 0) 16 0)))
-            (refuse :float-flags "the exceptions of " (k/pr-data (second e)) " are read, and none is kept")))
+            ;; quiet or not, by what the operands are; a format's conversion to the wider one is exact
+            feq (node (list 'if (any (signalling? a b) (signalling? a c)) 16 0))
+            (flt fle) (node (list 'if (any (nan? a b) (nan? a c)) 16 0))
+            (if (exact? x)
+              (node (list 'if (signalling? b c) 16 0))
+              [(soft (if (= 0 m) 8 (list 'or 'u64 m 8)) x) 'u64])))
     (refuse :word "no node for " (k/pr-data e))))
+
+;; the 16-byte atomics (§47.8, CRS23-A8c-B1): the wide nodes, after the fence that marks an access of a size the machine has no instruction
+;; for in the evaluator's terms (CS-atomics-2: ci runs it, the native executable refuses it by name)
+(def ^:private libatomic '(fence "libatomic"))
+(defn- wide-load "16 bytes at the address node A; the controls' :wide-halves swaps them." [a]
+  (let [n (list 'wld "u128" a)]
+    (if (= *mutant* :wide-halves) (list 'wbin "or" "u128" (list 'wsh "shl" "u128" n '(i 64)) (list 'wsh "shr" "u128" n '(i 64))) n)))
+(defn- wide-store "The effect of 16 bytes V stored at A; the controls' :wide-store-low stores the lower 8." [a v]
+  (if (= *mutant* :wide-store-low) (eff (list 'st "u64" a (list 'w2i "u64" "u128" v))) (list 'ew (list 'wst "u128" a v))))
 
 (defn- guarded "The node N of a type, a trap before it when K holds." [k [n t :as node]]
   (if k [(list 'seq [(eff (list 'if k (list 'trap kept-why) '(i 0)))] n) t] node))
 
+(defn- long-word? "Whether the word E, or the one that it is round, is on 80 bits." [[w a b]]
+  (if ('#{exc round prec} w) (long-word? (if (= w 'exc) a b)) (or (= a 'f80) (= b 'f80))))
+(defn- identity-word?
+  "Whether the integer word W of the type A by the number C changes nothing: a shift by 0, an addition, a subtraction, an or or an xor of 0, an
+  and of every bit of A. Of 64 bits at most: a wide word is the wide nodes' (the controls' :fold-any-and folds an and by any number)."
+  [w a c]
+  (and (not (wide-type? a)) (integer? c)
+       (case w
+         (shl shr) (zero? (long c))
+         (add sub or xor) (zero? (long (m/norm a c)))
+         and (or (= *mutant* :fold-any-and) (= (m/norm a c) (m/norm a -1)))
+         false)))
+
 (defn- node [e]
   (cond
     (integer? e) [(list 'i e) 'i64]
-    (symbol? e) (from-place (or (get (:saved *s*) e) (get (:cell *s*) e)) (if (flag? e) 'u1 'u64))
+    (symbol? e) (from-place (or (get (:saved *s*) e) (get (:cell *s*) e)) (if (= 'flag (*cells* e)) 'u1 'u64))
     :else
     (let [[w a b c d x] e t (flat-type a)]
       (case w
         tmp (from-place (get (:tmp *s*) a) (get (:types *s*) a 'u64))
-        (add sub mul div rem and or xor) [(list (if (wide-type? a) 'wbin 'bin) (name w) t (as a b) (as a c)) a]
-        (shl shr) [(list (if (wide-type? a) 'wsh 'bin) (name w) t (as a b) (raw c)) a]
+        ;; an integer word by a number that changes nothing is its operand, made as the type (mach-speed-1223): the operand is still read, so no
+        ;; read is left out, and every walk over the table's words (undefined-at, the flow, the checks) has seen the word before this
+        (add sub mul div rem and or xor) (if (identity-word? w a c) [(as a b) a] [(list (if (wide-type? a) 'wbin 'bin) (name w) t (as a b) (as a c)) a])
+        (shl shr) (if (identity-word? w a c) [(as a b) a] [(list (if (wide-type? a) 'wsh 'bin) (name w) t (as a b) (raw c)) a])
         neg [(list (if (wide-type? a) 'wneg 'neg) t (as a b)) a]
         not [(list (if (wide-type? a) 'wnot 'bnot) t (as a b)) a]
         (eq ne lt le gt ge) [(list (if (wide-type? a) 'wcmp 'cmp) (name w) t (as a b) (as a c)) 'u1]
@@ -433,11 +882,17 @@
         if (let [[y ty] (node b) [z tz] (node c)] [(list (if (wide-type? ty) 'wif 'if) (raw a) y z) (cond (= ty tz) ty (fits? ty tz) tz (fits? tz ty) ty :else 'u64)])
         ld [(list (if (wide-type? a) 'wld 'ld) t (raw b)) a]
         (clz ctz popcnt) (bits-node w a b)
-        (fadd fsub fmul fdiv fsqrt fma feq flt fle fcv itof ftoi rint exc) (float-node e)
+        (fadd fsub fmul fdiv fsqrt fma feq flt fle fcv itof ftoi rint exc round prec soft scalb frem fquo)
+        (if (long-word? e) (long-node e) (float-node e))
+        ;; the evaluator's own function, in x87's (arbace.kernel.asm.x87)
+        native [(list 'call (list 'fnref (get (:fn *g*) a)) [(list 'ai (as 'u64 b))]) 'u64]
         (atomic-load rmw cas reserve-load reserve-store)
         (let [ty (if (= w 'rmw) b a) t (flat-type ty)]
-          ;; ci's atomic operations are of 8 bytes at most
-          (when (wide-type? ty) (refuse :wide-atomic (k/pr-data e) ": no atomic operation of 128 bits below this"))
+          ;; ci's atomic operations are of 8 bytes at most; 16 bytes are the wide nodes after (fence "libatomic") (§47.8, CRS23-A8c-B1): one
+          ;; access under the baton, which no other thread passes within an instruction, and refused by name by the native executable
+          (when (and (wide-type? ty) (not ('#{reserve-load reserve-store} w)))
+            (refuse :wide-atomic (k/pr-data e) ": " (if (= w 'cas) "a compare and swap of 128 bits whose old value no let takes"
+                                                        "no row of 128 bits has it (the exclusive pairs and casp, §47.8)")))
           (when (contains? ('{atomic-load #{release acq_rel} reserve-load #{release acq_rel} reserve-store #{acquire acq_rel}} w #{}) b)
             (refuse :order (k/pr-data e) ": no such order of a " (if (= w 'reserve-store) "store" "load")))
           (guarded (when-not (or ('#{atomic-load reserve-load} w) (= *mutant* :atomics-anywhere)) (kept? (case w rmw d c) (type-bytes ty)))
@@ -446,14 +901,15 @@
             rmw [(list 'armw (name a) t (raw d) (as b x) (name c)) b]
             cas [(list 'acas t (raw c) (as a d) (as a x) 0 (name b) (name b)) a]
             ;; the reservation is the address and the size of the last load that made one, in the state: one thread's, as the state is
-            reserve-load [(list 'seq [(eff (list 'st "u64" (state :resv) (raw c))) (eff (list 'st "u64" (state :resv-size) (list 'i (first (m/types a)))))]
-                                (list 'ald t (raw c) (name b))) a]
+            reserve-load [(list (if (wide-type? a) 'wseq 'seq) (cond-> [(eff (list 'st "u64" (state :resv) (raw c))) (eff (list 'st "u64" (state :resv-size) (list 'i (first (m/types a)))))]
+                                       (wide-type? a) (into [libatomic]))
+                                (if (wide-type? a) (wide-load (raw c)) (list 'ald t (raw c) (name b)))) a]
             reserve-store
             (let [clear (eff (list 'st "u64" (state :resv-size) '(i 0)))
                   held (list 'bin "and" "u64" (list 'cmp "eq" "u64" (list 'ld "u64" (state :resv)) (raw c))
                              (list 'cmp (if (= *mutant* :any-size) "ne" "eq") "u64" (list 'ld "u64" (state :resv-size)) (list 'i (if (= *mutant* :any-size) 0 (first (m/types a))))))]
               [(list 'if (if (= *mutant* :always-reserved) '(i 1) held)
-                     (list 'seq [(eff (list 'ast t (raw c) (as a d) (name b))) clear] '(i 0))
+                     (list 'seq (if (wide-type? a) [libatomic (wide-store (raw c) (raw d)) clear] [(eff (list 'ast t (raw c) (as a d) (name b))) clear]) '(i 0))
                      (list 'seq [clear] '(i 1))) 'u1]))))
         (refuse :word "no node for " (k/pr-data e))))))
 
@@ -462,6 +918,22 @@
 (defn- trap [why] (list 'x (eff (list 'trap why))))
 (defn- keeping "The statement S that stores a T at A, a trap before it when that is kept." [t a s]
   (if-let [k (kept? a (type-bytes t))] [(list 'when k (list 'do [(trap kept-why)])) s] [s]))
+
+(defn- wide-cas
+  "casp's 16 bytes (§47.8): the old pair into the let's place P, read before the store, and the new one stored when it equals. The controls'
+  :wide-cas-low compares the lower halves alone, :wide-cas-old reads the old pair after the store."
+  [p [_ t _ a e n]]
+  (when-not (vector? p) (refuse :wide-atomic "a compare and swap of 128 bits into a place of 64"))
+  (let [old (fn [] (list 'wld "u128" (mem p 0)))
+        k (when-not (= *mutant* :atomics-anywhere) (kept? a (type-bytes t)))
+        same (fn [x] (if (= *mutant* :wide-cas-low)
+                       (list 'cmp "eq" "u64" (list 'w2i "u64" "u128" x) (list 'w2i "u64" "u128" (raw e)))
+                       (list 'wcmp "eq" "u128" x (raw e))))
+        load (to-place p (list 'wld "u128" (raw a)))
+        store (fn [x] (list 'when (same x) (list 'do [(list 'x (wide-store (raw a) (raw n)))])))]
+    (vec (concat (when k [(list 'when k (list 'do [(trap kept-why)]))])
+                 [(list 'x libatomic)]
+                 (if (= *mutant* :wide-cas-old) [(store (list 'wld "u128" (raw a))) load] [load (store (old))])))))
 
 (defn- statement [s]
   (let [[w a b c d] s]
@@ -472,25 +944,85 @@
               [(list 'x (eff (list 'st (flat-type t) (mem p (quot at 8)) (as t d))))]
               [(to-place p (list 'bin "or" "u64" (list 'bin "and" "u64" (list 'il p) (list 'i (bit-not (bit-shift-left (dec (bit-shift-left 1 (long c))) at))))
                                  (if (zero? at) (as t d) (list 'bin "shl" "u64" (as t d) (list 'i at)))))]))
-      let [(to-place (get (:tmp *s*) (second a)) (raw b))]
-      st (keeping a b (list 'x (if (wide-type? a) (list 'ew (list 'wst "u128" (raw b) (as a c))) (eff (list 'st (flat-type a) (raw b) (as a c))))))
-      atomic-store (do (when (wide-type? a) (refuse :wide-atomic (k/pr-data s) ": no atomic operation of 128 bits below this"))
+      let (if (and (seq? b) (= 'cas (first b)) (wide-type? (second b)))
+            (wide-cas (get (:tmp *s*) (second a)) b)
+            [(to-place (get (:tmp *s*) (second a)) (raw b))])
+      st (let [s (list 'x (if (wide-type? a) (list 'ew (list 'wst "u128" (raw b) (as a c))) (eff (list 'st (flat-type a) (raw b) (as a c)))))] (if *passed* [s] (keeping a b s)))
+      atomic-store (do (when (wide-type? a) (refuse :wide-atomic (k/pr-data s) ": no row of 128 bits has it (the exclusive pairs and casp, §47.8)"))
                        (keeping a c (list 'x (eff (list 'ast (flat-type a) (raw c) (as a d) (name b))))))
       do [(let [[n t] (node a)] (list 'x (if (wide-type? t) (list 'ew n) (eff n))))]
       fence [(list 'x (list 'fence (name a)))]
       reserve-clear [(keep-word :resv-size '(i 0))]
-      undef []
-      trap [(if (= 1 a) (trap b) (list 'when (raw a) (list 'do [(trap b)])))]
-      when [(list 'when (raw a) (list 'do (vec (mapcat statement (nnext s)))))]
-      while [(list 'loop (raw a) nil (list 'do (vec (mapcat statement (nnext s)))) 0)]
+      ;; a bit with no defined value is 0, which nothing can see: what needs it is refused (`undefined-at`), so no program may differ with :undef-ones
+      undef (vec (for [c (rest s) :when (not (or (flag? c) (wide-cell? c)))] (to-place (get (:cell *s*) c) (list 'i (if (= *mutant* :undef-ones) -1 0)))))
+      st-undef []
+      trap (if *passed* [] [(if (= 1 a) (trap b) (list 'when (raw a) (list 'do [(trap b)])))])
+      when [(list 'when (raw a) (list 'do (binding [*passed* false] (vec (mapcat statement (nnext s))))))]
+      while [(list 'loop (raw a) nil (list 'do (binding [*passed* false] (vec (mapcat statement (nnext s))))) 0)]
       (refuse :word "no node for " (k/pr-data s)))))
 
-(defn- temp-types "The type of each name of an instruction's statements, u64 when it is given values of several." [ss]
+(defn- temp-types "The type of each name of an instruction's statements, u64 when it is given values of several; GIVEN, those that are there before." [ss & [given]]
   (reduce (fn [m s] (if (and (seq? s) (= 'let (first s)))
-                      (let [n (second (second s)) t (second (binding [*s* (assoc *s* :types m)] (node (nth s 2))))]
+                      (let [n (second (second s)) e (nth s 2)
+                            ;; casp's wide cas is the let's own statements (`wide-cas`), no node: its type is its own
+                            t (if (and (seq? e) (= 'cas (first e)) (wide-type? (second e))) (second e) (second (binding [*s* (assoc *s* :types m)] (node e))))]
                         (assoc m n (if (or (not (contains? m n)) (= t (m n))) t 'u64)))
                       m))
-          {} (mapcat tree ss)))
+          (or given {}) (mapcat tree ss)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checks already passed (mach-speed-1223): a row's trap whose condition reads cells and numbers alone, or a store's kept check at an
+;; address of cells and numbers, that every path into it has passed with none of the cells it reads written since, is not made again
+
+(defn- known-lets "E with each name an earlier let of the instruction gave, LETS {N EXPRESSION}, put in for it." [lets e]
+  (cond (and (seq? e) (= 'tmp (first e))) (get lets (second e) e)
+        (seq? e) (apply list (map #(known-lets lets %) e))
+        :else e))
+
+(defn- checks-step
+  "The walk over the statement S: [STATE PASSED], STATE {:facts :done :lets}, :facts the checks known passed ([:trap CONDITION] and [:kept
+  BYTES ADDRESS]), :done the cells the instruction has set so far (a read of one is of its value before the instruction: no such check is
+  known), PASSED whether S's check is among :facts. Within a `when` or a `while` nothing is known passed, and what it may set is forgotten after it."
+  [{:keys [facts done lets] :as st} s]
+  (let [forget (fn [st cs] (let [cs (set cs) st (update st :done into cs)]
+                             (if (= *mutant* :checks-forever) st
+                               (update st :facts (fn [fs] (into #{} (remove #(seq (set/intersection cs (reads (peek %))))) fs))))))
+        usable (fn [e] (and (pure? e) (empty? (temps e)) (not-any? done (reads e))))]
+    (case (first s)
+      let (let [[_ [_ n] e] s e (known-lets lets e)] [(if (and (pure? e) (empty? (temps e))) (assoc-in st [:lets n] e) (update st :lets dissoc n)) false])
+      (set put) [(forget st [(second s)]) false]
+      undef [(forget st (rest s)) false]
+      (when while) [(assoc (forget st (sets s)) :lets {}) false]
+      trap (let [[_ c] s e (known-lets lets c)]
+             (if (and (not= 1 c) (usable e)) (let [k [:trap e]] [(update st :facts conj k) (contains? facts k)]) [st false]))
+      st (let [[_ t a] s e (known-lets lets a)]
+           (if (usable e) (let [k [:kept (type-bytes t) e]] [(update st :facts conj k) (contains? facts k)]) [st false]))
+      [st false])))
+
+(defn- checks-walk
+  "The instruction X's statements SS from the checks FACTS known passed before it: [PASSED OUT], PASSED a boolean a statement, OUT the checks known
+  passed after it. A call and a system call forget them all, merely conservatively: the kept ranges are the program's own statics, which do
+  not change while it runs, and what mmap and mprotect permit is crt's, checked at the store itself."
+  [facts x ss]
+  (let [[st passed] (reduce (fn [[st ps] s] (let [[st p] (checks-step st s)] [st (conj ps p)])) [{:facts facts :done #{} :lets {}} []] ss)]
+    [passed (if (and ('#{call host} (first (:end x))) (not= *mutant* :checks-through-calls)) #{} (:facts st))]))
+
+(defn- passed-checks
+  "The checks known passed before each instruction of ENTRY's function, {ADDRESS FACTS}: a must walk, from nothing at the entry, at each place a
+  jump through a register may land on (whose paths in the walk cannot all see) and at one no instruction of the function goes to."
+  [insn {:keys [bodies] :as fs} flows entry]
+  (let [b (vec (get bodies entry))
+        ;; not goes-on's: it says where an instruction goes on, not that a place has paths in this walk cannot see (a function's entry, a jump through a register's cases)
+        landings (into #{entry} (when-not (= *mutant* :checks-landing)
+                                  (for [a b :let [x (insn a) [w g] (:end x)] :when (and (= 'goto w) (not (integer? g))) l (:local x)] l)))
+        ;; the paths in as goes-on says them: a place of its own function (one it goes on to as another function is no path in)
+        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (for [[g f] (goes-on fs entry (insn a)) :when (nil? f)] g))) {} b)
+        out-of (fn [in a] (let [f (get in a)] (if (= f :all) :all (second (checks-walk f (insn a) (:ss (flows a)))))))
+        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
+    (loop [in (into {} (for [a b] [a (if (or (landings a) (empty? (preds a))) #{} :all)]))]
+      (let [outs (into {} (for [a b] [a (out-of in a)]))
+            in' (into {} (for [a b] [a (if (or (landings a) (empty? (preds a))) #{} (meet (map outs (preds a))))]))]
+        (if (= in in') (into {} (for [[a f] in] [a (if (= f :all) #{} f)])) (recur in'))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a function's command
@@ -517,6 +1049,7 @@
         jumped (into #{} (for [a b :let [x (insn a) f (follows a)] g (goes-to x) :when (and (label g) (or (not= g f) (:local x) (= 'br (first (:end x)))))] g))
         jumped (if (= entry (first b)) jumped (conj jumped entry))
         number (:fn *g*)
+        passed (passed-checks insn fs flows entry)
         give (fn [cs] (vec (mapcat (fn [c] (let [p (cell c)]
                                              (if (vector? p) [(list 'x (list 'ew (list 'wst "u128" (state c) (list 'wld "u128" (mem p 0)))))] [(keep-word c (list 'il p))])))
                                    (filter (set cs) cells))))
@@ -527,7 +1060,7 @@
     (binding [*s* s]
       (let [one
             (fn [a]
-              (let [{:keys [end next] :as x} (insn a) {:keys [ss]} (flows a) f (follows a) [w x1 x2] end
+              (let [{:keys [end next] :as x} (insn a) {:keys [ss]} (flows a) f (follows a) [w x1 x2] end kind (callee fs entry end)
                     need (if (= *mutant* :no-before) #{} (overwritten (if (or (nil? end) (= 'host w)) ss (concat ss [end]))))
                     types (temp-types ss)]
                 (binding [*s* (assoc s :saved (select-keys saved need) :types types :tmp (places types))]
@@ -535,22 +1068,27 @@
                    (concat
                     (when (jumped a) [(list 'lab (label a))])
                     (for [c cells :when (need c)] (to-place (saved c) (if (wide-cell? c) (list 'wld "u128" (mem (cell c) 0)) (list 'il (cell c)))))
-                    (mapcat statement ss)
+                    (let [[ps] (checks-walk (get passed a #{}) x ss)] (mapcat (fn [s p] (binding [*passed* p] (statement s))) ss ps))
                     (when-not (stops? x)
                       (case w
                         nil (go next f)
-                        ;; through a register: to a place of this function that it may hold, or to a function
+                        ;; through a register: to a place of this function that it may hold, or to a function, but from a switch
                         goto (if (integer? x1)
                                (go x1 f)
-                               (concat (for [g (:local x)] (list 'when (list 'cmp "eq" "u64" (raw x1) (list 'i g)) (list 'do (vec (go g nil))))) (tail :any x1)))
+                               (concat (for [g (:local x)] (list 'when (list 'cmp "eq" "u64" (raw x1) (list 'i g)) (list 'do (vec (go g nil))))) (if kind (tail :any x1) [(trap "a jump to an address that is no function's, nor a case of its switch's")])))
                         br (cons (list 'when (if (= *mutant* :branch-swapped) (list 'lnot (raw x1)) (raw x1)) (list 'do (vec (go x2 nil)))) (go next f))
                         ret (concat [(list 'when (list 'cmp "ne" "u64" (raw x1) (list 'il ra)) (list 'do [(trap "the return address is not the call's")]))]
                                     (give mine) ['(ret)])
                         call (let [g (if (integer? x1) x1 :any)
-                                   wanted (if (elsewhere? fs entry next) (after-tail sums mine next) (:in (flows next)))]
+                                   back (not (ends-in-call? fs entry x))
+                                   wanted (cond (not back) [] (elsewhere? fs entry next) (after-tail sums mine next) :else (:in (flows next)))]
                                (concat (give (:in (sums g))) [(keep-word :ra (list 'i next)) (list 'x (list 'ecall (target g x1) []))]
-                                       (take-back (set/intersection (set wanted) (:out (sums g)))) (go next f)))
-                        host (concat (give (:reads x1)) [(list 'x (list 'ecall (list 'fnref (number (:host x1))) []))] (take-back (:writes x1)) (go next f)))))))))]
+                                       (if back
+                                         (concat (take-back (set/intersection (set wanted) (:out (sums g)))) (go next f))
+                                         [(trap "a call at its function's end came back")])))
+                        host (concat (when (and (:pc x1) (not= *mutant* :signal-no-pc)) [(keep-word :pc (list 'i next))])
+                                     (give (concat (:reads x1) (context-of x1))) [(list 'x (list 'ecall (list 'fnref (number (:host x1))) []))]
+                                     (take-back (distinct (concat (:writes x1) (context-of x1)))) (go next f)))))))))]
         (let [made (vec (mapcat (fn [a] (try (one a)
                                              (catch arbace.lang.ExceptionInfo e
                                                (throw (if (str/includes? (str (.getMessage e)) "at 0x") e (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e)))))))
@@ -564,115 +1102,244 @@
                                      made)))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; a multiplication and an addition rounded once: whole numbers of 128 bits, in the table's own words
+;; floats by whole numbers of 128 bits, in the table's own words: a multiplication and an addition rounded once, and every operation that
+;; rounds with its exceptions and in any mode
+
+(def ^:private w0 '(wide u64 0))
+(def ^:private w1 '(wide u64 1))
+(defn- parts "Of the format F: the words for the fields of a number X, and what they are held against." [f]
+  (let [{:keys [p emin top sign]} (formats f) p (long p) one (bit-shift-left 1 (dec p))
+        field (fn [x] (list 'and 'u64 (list 'shr 'u64 x (dec p)) top)) frac (fn [x] (list 'and 'u64 x (dec one)))]
+    {:inf (bit-shift-left (long top) (dec p))
+     ;; a significand with its first bit at P-1, and its exponent
+     :unpack (fn [x sh m e] [[sh (list 'if (list 'eq 'u64 (field x) 0) (list 'sub 'i64 (list 'clz 'u64 (frac x)) (- 64 p)) 0)]
+                             [m (list 'if (list 'eq 'u64 (field x) 0) (list 'shl 'u64 (frac x) sh) (list 'or 'u64 (frac x) one))]
+                             [e (list 'add 'i64 emin (list 'if (list 'eq 'u64 (field x) 0) (list 'neg 'i64 sh) (list 'sub 'i64 (field x) 1)))]])
+     :special? (fn [x] (list 'eq 'u64 (field x) top)) :zero? (fn [x] (list 'eq 'u64 (list 'and 'u64 x (bit-not (long sign))) 0))}))
+
+(defn- sum-steps
+  "A * B + C in the format F as the number Z * 2 to the E, its sign S: the product, at most 2P bits, and C are put at the top of 126 bits; the one of the
+  lesser exponent is shifted right, what falls off kept as a last bit: that is only when nothing much cancels. NOTHING?, whether C may be a zero here."
+  [f nothing?]
+  (let [{:keys [p sign]} (formats f) {:keys [unpack zero?]} (parts f) up-p (- 126 (* 2 (long p))) up-c (- 126 (long p))
+        jam (fn [v n] (if (= *mutant* :fma-last-bit) (list 'if (list 'gt 'i64 n 127) w0 (list 'shr 'u128 v n))
+                        (list 'if (list 'gt 'i64 n 127) w1
+                            (list 'or 'u128 (list 'shr 'u128 v n)
+                                  (list 'wide 'u64 (list 'cv 'u64 (list 'ne 'u128 (list 'and 'u128 v (list 'sub 'u128 (list 'shl 'u128 w1 n) w1)) w0)))))))]
+    (concat
+     (unpack 'a 'sa 'ma 'ea) (unpack 'b 'sb 'mb 'eb) (unpack 'c 'sc 'mc 'ec)
+     [['v (list 'shl 'u128 '(mul u128 (wide u64 ma) (wide u64 mb)) up-p)] ['ev (list 'sub 'i64 '(add i64 ea eb) up-p)]
+      ['w (list 'shl 'u128 '(wide u64 mc) up-c)] ['ew (list 'sub 'i64 'ec up-c)]
+      ['d '(sub i64 ev ew)]
+      ['v (list 'if '(lt i64 d 0) (jam 'v '(neg i64 d)) 'v)]
+      ['w (list 'if '(gt i64 d 0) (jam 'w 'd) 'w)]]
+     (when nothing? [['w (list 'if (zero? 'c) w0 'w)]])
+     [['e '(if (lt i64 d 0) ew ev)]
+      ['sv (list 'and 'u64 '(xor u64 a b) sign)] ['sw (list 'and 'u64 'c sign)]
+      ['z '(if (eq u64 sv sw) (add u128 v w) (if (gt u128 v w) (sub u128 v w) (sub u128 w v)))]
+      ['s '(if (gt u128 v w) sv sw)]])))
+(def ^:private first-bit '(if (eq u64 (hi z) 0) (sub i64 63 (clz u64 (lo z))) (sub i64 127 (clz u64 (hi z)))))
+(defn- cut "Z without its last N bits, Q; what they are, REST; and the half of the last bit kept, HALF." [n q half rest]
+  [[q (list 'if (list 'gt 'i64 n 0) (list 'lo (list 'shr 'u128 'z n)) (list 'lo (list 'shl 'u128 'z (list 'neg 'i64 n))))]
+   [half (list 'if (list 'gt 'i64 n 0) (list 'shl 'u128 w1 (list 'sub 'i64 n 1)) w0)]
+   [rest (list 'if (list 'gt 'i64 n 0) (list 'and 'u128 'z (list 'sub 'u128 (list 'shl 'u128 w1 n) w1)) w0)]])
 
 (defn- fma-steps
-  "The names, NAME -> NUMBER, and statements of A * B + C in the format F, its operands the first three names, the result the name r. The product, at
-  most 2P bits, and C are put at the top of 126 bits; the one of the lesser exponent is shifted right, what falls off kept as a last bit: that is only
-  when nothing much cancels. The sum is rounded to nearest, ties to even, at P bits or at the least exponent."
+  "The statements of A * B + C in the format F to the result R, rounded to nearest, ties to even, at P bits or at the least exponent."
   [f]
-  (let [[p emin top] (if (= f 'f32) [24 -149 255] [53 -1074 2047]) one (bit-shift-left 1 (dec p)) sign (if (= f 'f32) 0x80000000 Long/MIN_VALUE)
-        inf (bit-shift-left (long top) (dec p)) up-p (- 126 (* 2 p)) up-c (- 126 p)
-        field (fn [x] (list 'and 'u64 (list 'shr 'u64 x (dec p)) top)) frac (fn [x] (list 'and 'u64 x (dec one)))
-        ;; a significand with its first bit at P-1, and its exponent
-        unpack (fn [x sh m e] [[sh (list 'if (list 'eq 'u64 (field x) 0) (list 'sub 'i64 (list 'clz 'u64 (frac x)) (- 64 p)) 0)]
-                               [m (list 'if (list 'eq 'u64 (field x) 0) (list 'shl 'u64 (frac x) sh) (list 'or 'u64 (frac x) one))]
-                               [e (list 'add 'i64 emin (list 'if (list 'eq 'u64 (field x) 0) (list 'neg 'i64 sh) (list 'sub 'i64 (field x) 1)))]])
-        jam (fn [v n] (if (= *mutant* :fma-last-bit) (list 'if (list 'gt 'i64 n 127) '(wide u64 0) (list 'shr 'u128 v n))
-                        (list 'if (list 'gt 'i64 n 127) (list 'wide 'u64 1)
-                            (list 'or 'u128 (list 'shr 'u128 v n)
-                                  (list 'wide 'u64 (list 'cv 'u64 (list 'ne 'u128 (list 'and 'u128 v (list 'sub 'u128 (list 'shl 'u128 (list 'wide 'u64 1) n) (list 'wide 'u64 1)))
-                                                                        (list 'wide 'u64 0))))))))
-        special? (fn [x] (list 'eq 'u64 (field x) top)) zero? (fn [x] (list 'eq 'u64 (list 'and 'u64 x (bit-not sign)) 0))
-        any (fn [& cs] (reduce #(list 'or 'u64 %1 %2) cs))
-        w0 '(wide u64 0) w1 '(wide u64 1)
+  (let [{:keys [p emin top]} (formats f) p (long p) top (long top) {:keys [inf special? zero?]} (parts f) [q half rest] (cut 'n 'q 'half 'rest)
         steps (concat
-               (unpack 'a 'sa 'ma 'ea) (unpack 'b 'sb 'mb 'eb) (unpack 'c 'sc 'mc 'ec)
-               [['v (list 'shl 'u128 '(mul u128 (wide u64 ma) (wide u64 mb)) up-p)] ['ev (list 'sub 'i64 '(add i64 ea eb) up-p)]
-                ['w (list 'shl 'u128 '(wide u64 mc) up-c)] ['ew (list 'sub 'i64 'ec up-c)]
-                ['d '(sub i64 ev ew)]
-                ['v (list 'if '(lt i64 d 0) (jam 'v '(neg i64 d)) 'v)]
-                ['w (list 'if '(gt i64 d 0) (jam 'w 'd) 'w)]
-                ['e '(if (lt i64 d 0) ew ev)]
-                ['sv (list 'and 'u64 '(xor u64 a b) sign)] ['sw (list 'and 'u64 'c sign)]
-                ['z '(if (eq u64 sv sw) (add u128 v w) (if (gt u128 v w) (sub u128 v w) (sub u128 w v)))]
-                ['s '(if (gt u128 v w) sv sw)]
-                ['t '(if (eq u64 (hi z) 0) (sub i64 63 (clz u64 (lo z))) (sub i64 127 (clz u64 (hi z))))]
+               (sum-steps f false)
+               [['t first-bit]
                 ;; how many bits go: to P are left, or fewer below the least normal number
                 ['n (list 'if (list 'gt 'i64 (list 'sub 'i64 't (dec p)) (list 'sub 'i64 emin 'e)) (list 'sub 'i64 't (dec p)) (list 'sub 'i64 emin 'e))]
-                ['q (list 'if '(gt i64 n 127) 0 (list 'if '(gt i64 n 0) '(lo (shr u128 z n)) '(lo (shl u128 z (neg i64 n)))))]
-                ['half (list 'if '(gt i64 n 0) (list 'shl 'u128 w1 '(sub i64 n 1)) w0)]
-                ['rest (list 'if '(gt i64 n 0) (list 'and 'u128 'z (list 'sub 'u128 (list 'shl 'u128 w1 'n) w1)) w0)]
+                ['q (list 'if '(gt i64 n 127) 0 (second q))]
+                half rest
                 ['q (list 'add 'u64 'q (list 'if '(gt u128 rest half) 1 (list 'if (list 'and 'u64 '(gt i64 n 0) '(eq u128 rest half)) '(and u64 q 1) 0)))]
                 ;; the exponent's field less 1: the first bit of a normal number's significand adds it
                 ['x (list 'sub 'i64 '(add i64 e n) emin)]
                 ['r (list 'if (list 'ge 'i64 'x (dec top)) (list 'or 'u64 's inf) (list 'or 'u64 's (list 'add 'u64 (list 'shl 'u64 'x (dec p)) 'q)))]
-                ['r '(if (eq u128 z (wide u64 0)) 0 r)]
+                ['r (list 'if (list 'eq 'u128 'z w0) 0 'r)]
                 ;; a product that is exact, no number, or nothing to add, which has no last bit to keep: the operations by themselves
                 ['r (list 'if (any (special? 'a) (special? 'b) (zero? 'a) (zero? 'b)) (list 'fadd f (list 'fmul f 'a 'b) 'c)
-                          (list 'if (special? 'c) (list 'fadd f 'c 'c) (list 'if (zero? 'c) (list 'fmul f 'a 'b) 'r)))]])
-        steps (if (= *mutant* :fma-twice) [['r (list 'fadd f (list 'fmul f 'a 'b) 'c)]] steps)
-        number (zipmap (distinct (concat '[a b c] (map first steps))) (range))
-        named (fn named [x] (cond (seq? x) (cons (first x) (map named (rest x))) (contains? number x) (list 'tmp (number x)) :else x))]
-    [number (vec (for [[n e] steps] (list 'let (list 'tmp (number n)) (named e))))]))
+                          (list 'if (special? 'c) (list 'fadd f 'c 'c) (list 'if (zero? 'c) (list 'fmul f 'a 'b) 'r)))]])]
+    (if (= *mutant* :fma-twice) [['r (list 'fadd f (list 'fmul f 'a 'b) 'c)]] steps)))
 
-(defn- fma-function "The command of number N: its three operands' bits to the result's." [n f]
-  (let [[number ss] (fma-steps f) k (count number)
+;; the modes: 0 to nearest, ties to even, 1 towards zero, 2 down, 3 up, 4 to nearest, ties away from zero
+(def ^:private mode '(and u64 k 7))
+(defn- by-mode "By the mode of K: EVEN, ZERO, DOWN, UP or AWAY." [even zero down up away]
+  (list 'if (list 'eq 'u64 mode 0) even (list 'if (list 'eq 'u64 mode 1) zero (list 'if (list 'eq 'u64 mode (if (= *mutant* :down-up) 3 2)) down (list 'if (list 'eq 'u64 mode (if (= *mutant* :down-up) 2 3)) up away)))))
+(defn- rounding-steps
+  "The number Z * 2 to the E with the sign S, Z not 0 and its last bit 1 when something smaller is left out, in the format F by the mode of K: the bits R, and
+  the exceptions FL: 4 and 1 for one too great, 2 and 1 for one inexact and, rounded to P bits, still below the least normal number."
+  [f]
+  (let [{:keys [p emin top sign]} (formats f) p (long p) top (long top) {:keys [inf]} (parts f)
+        away (fn [q half rest] (list 'if (list 'eq 'u128 rest w0) 0
+                                     (by-mode (list 'if (list 'eq 'u128 rest half) (list 'and 'u64 q 1) (list 'gt 'u128 rest half)) 0 '(ne u64 s 0) (no 's) (list 'ge 'u128 rest half))))]
+    (concat
+     [['t first-bit]
+      ['n0 (list 'sub 'i64 't (dec p))] ['nm (list 'sub 'i64 emin 'e)]
+      ['n '(if (gt i64 n0 nm) n0 nm)]
+      ['x (list 'sub 'i64 '(add i64 e n) emin)]]
+     (cut 'n0 'q0 'half 'rest)
+     ;; rounded to P bits it is the least normal number: not below it
+     [['tiny (if (= *mutant* :tiny-before) '(gt i64 nm n0)
+               (list 'and 'u64 '(gt i64 nm n0) (no (list 'and 'u64 '(eq i64 (sub i64 nm n0) 1) (list 'eq 'u64 (list 'add 'u64 'q0 (away 'q0 'half 'rest)) (bit-shift-left 1 p))))))]
+      ;; all of it falls off
+      ['z (list 'if '(gt i64 n 126) w1 'z)] ['n '(if (gt i64 n 126) 126 n)]]
+     (cut 'n 'q 'half 'rest)
+     [['q (list 'add 'u64 'q (away 'q 'half 'rest))]
+      ['r (list 'add 'u64 (list 'shl 'u64 'x (dec p)) 'q)]
+      ['over (list 'if (list 'ge 'i64 'x (dec top)) 1 (list 'ge 'u64 'r inf))]
+      ['r (list 'or 'u64 's (list 'if 'over (list 'if (if (= *mutant* :over-infinite) 1 (by-mode 1 0 '(ne u64 s 0) (no 's) 1)) inf (dec (long inf))) 'r))]
+      ['fl (list 'if 'over 5 (list 'if (list 'eq 'u128 'rest w0) 0 (list 'if 'tiny 3 1)))]])))
+
+(defn- soft-steps
+  "[PARAMETERS STEPS] of an operation's function (`exactly`): its operands' bits and K, the mode, 8 added for the exceptions in place of the result. What is no
+  number, and a zero, take the processor's operation, which is exact in every mode, but for the sign of a sum that is zero: down it is negative."
+  [[kind f]]
+  (let [{:keys [p sign half whole]} (formats f) p (long p) {:keys [unpack special? zero?]} (parts f)
+        invalid (fn [f r & xs] (list 'if (apply any (list 'and 'u64 (nan? f r) (no (apply any (map #(nan? f %) xs)))) (map #(signalling? f %) xs)) 16 0))
+        given (fn [cond' r fl] [['fl (list 'if cond' fl 'fl)] ['r (list 'if cond' r 'r)]])
+        zero-sum (if (= *mutant* :zero-up) 0 (list 'if (list 'eq 'u64 mode 2) sign 0))
+        either (fn [t] (any (t 'a) (t 'b)))
+        [params steps]
+        (case kind
+          :sum ['[a b c]
+                (concat (sum-steps f true) (rounding-steps f)
+                        (given (list 'eq 'u128 'z w0) zero-sum 0)
+                        (given (either zero?) (list 'if (zero? 'c) (list 'if (list 'eq 'u64 'sv 'sw) 'c zero-sum) 'c) 0)
+                        [['m (list 'fmul f 'a 'b)] ['m (list 'if (either special?) (list 'fadd f 'm 'c) (list 'fadd f 'c 'c))]]
+                        ;; infinity by 0 is one though C is a NaN
+                        (given (any (either special?) (special? 'c)) 'm
+                               (any (invalid f 'm 'a 'b 'c) (if (= *mutant* :infinity-by-zero) 0 (list 'if (list 'and 'u64 (either zero?) (nan? f 'm)) (invalid f (list 'fmul f 'a 'b) 'a 'b) 0)))))]
+          ;; the quotient has P+2 bits or more, and a last one for the remainder
+          :div ['[a b]
+                (concat (unpack 'a 'sa 'ma 'ea) (unpack 'b 'sb 'mb 'eb)
+                        [['s (list 'and 'u64 '(xor u64 a b) sign)] ['mb '(if (eq u64 mb 0) 1 mb)]
+                         ['v (list 'shl 'u128 '(wide u64 ma) (+ p 2))]
+                         ['z '(div u128 v (wide u64 mb))]
+                         ['z (if (= *mutant* :no-remainder) (list 'shl 'u128 'z 1)
+                               (list 'or 'u128 (list 'shl 'u128 'z 1) (list 'wide 'u64 (list 'cv 'u64 (list 'ne 'u128 '(mul u128 z (wide u64 mb)) 'v)))))]
+                         ['e (list 'sub 'i64 '(sub i64 ea eb) (+ p 3))]]
+                        (rounding-steps f)
+                        [['m (list 'fdiv f 'a 'b)]]
+                        (given (any (either special?) (either zero?)) 'm (list 'if (list 'and 'u64 (zero? 'b) (no (any (zero? 'a) (special? 'a)))) 8 (invalid f 'm 'a 'b))))]
+          ;; the root to nearest, and whether it is below, at or above: a quarter of its last bit put to it
+          :sqrt ['[a]
+                 (concat [['m (list 'fsqrt f 'a)] ['s 0]] (unpack 'a 'sa 'ma 'ea) (unpack 'm 'sb 'mb 'eb)
+                         [['odd (any (special? 'a) (zero? 'a) (list 'ne 'u64 (list 'and 'u64 'a sign) 0))]
+                          ['v '(mul u128 (wide u64 mb) (wide u64 mb))]
+                          ['w '(if odd v (shl u128 (wide u64 ma) (sub i64 ea (mul i64 eb 2))))]
+                          ['z '(wide u64 (add u64 (shl u64 mb 2) (sub i64 (gt u128 w v) (lt u128 w v))))] ['e '(sub i64 eb 2)]]
+                         (rounding-steps f)
+                         (given 'odd 'm (invalid f 'm 'a)))]
+          :narrow (let [{:keys [unpack special? zero?]} (parts 'f64)]
+                    ['[a]
+                     (concat (unpack 'a 'sa 'ma 'e) [['z '(wide u64 ma)] ['s '(shl u64 (shr u64 a 63) 31)]]
+                             (rounding-steps f)
+                             (given (any (special? 'a) (zero? 'a)) '(fcv f32 f64 a) (list 'if (signalling? 'f64 'a) 16 0)))])
+          :int ['[a s] (concat [['z '(wide u64 a)] ['e 0]] (rounding-steps f) (given (no 'a) 0 0))]
+          ;; the nearest one below 2 to the P-1 by an addition there, then the one below it and the one above; what is greater is a whole number
+          :rint ['[a]
+                 [['s (list 'and 'u64 'a sign)] ['m (list 'xor 'u64 'a 's)]
+                  ['r (list 'fsub f (list 'fadd f 'm whole) whole)]
+                  ['low (list 'if (list 'flt f 'm 'r) (list 'fsub f 'r (:one (formats f))) 'r)]
+                  ['high (list 'if (list 'flt f 'r 'm) (list 'fadd f 'r (:one (formats f))) 'r)]
+                  ['r (by-mode 'r 'low '(if (ne u64 s 0) high low) '(if (ne u64 s 0) low high)
+                               (list 'if (list 'fle f half (list 'fsub f 'm 'low)) 'high 'low))]
+                  ['r (list 'if (list 'flt f 'm whole) '(or u64 s r) 'a)] ['fl 0]]])]
+    [(conj params 'k) (concat steps [['r '(if (ne u64 (and u64 k 8) 0) fl r)]])]))
+
+(defn- made-function
+  "The command of number N: a function of PARAMS' bits, 128 of those in WIDE, by the statements SS, whose names are what they let, to the value of the name r."
+  [n params ss & [wide]]
+  (let [number (zipmap (distinct (concat params (for [x (mapcat tree ss) :when (and (seq? x) (= 'let (first x)))] (second x)))) (range))
+        named (fn named [x] (cond (seq? x) (cons (first x) (map named (rest x))) (contains? number x) (list 'tmp (number x)) :else x))
+        ss (mapv named ss) k (count number) given (into {} (for [x wide] [(number x) 'u128]))
         places (fn [types] (into {} (for [i (range k)] [i (if (wide-type? (get types i)) [(* 16 (long i))] i)])))]
     (binding [*s* {:tmp (places nil) :bits (* 16 k)}]
-      (let [types (temp-types ss)]
+      (let [types (temp-types ss given)]
         (binding [*s* (assoc *s* :types types :tmp (places types))]
-          (list 'code n k 0 (* 16 (inc k)) 0 0 '[(pi 0) (pi 1) (pi 2)]
-                (list 'do (conj (vec (mapcat statement ss)) (list 'ret (list 'reti (raw (list 'tmp (number 'r)))))))))))))
+          (list 'code n k 0 (* 16 (inc k)) 0 0 (vec (for [i (range (count params))] (if (given i) (list 'pw (* 16 (long i)) "u128") (list 'pi i))))
+                (list 'do (conj (vec (mapcat statement ss)) (list 'ret (list (if (wide-type? (types (number 'r))) 'retw 'reti) (raw (list 'tmp (number 'r)))))))))))))
+(defn- lets "STEPS, [NAME EXPRESSION] each, or [do EXPRESSION], or a statement, as statements." [steps]
+  (for [s steps] (if (seq? s) s (let [[x e] s] (if (= x 'do) (list 'do e) (list 'let x e))))))
+(defn- fma-function [n f] (made-function n '[a b c] (lets (fma-steps f))))
+(defn- soft-function [n [kind w :as word]]
+  (if (= kind :x87)
+    (made-function n '[a b k p] (lets (binding [x87/*mutant* *mutant*] (doall (x87/steps w)))) '[a b])
+    (let [[params steps] (soft-steps word)] (made-function n params (lets steps)))))
 
 (defn program
   "A machine unit's program from ROOTS, the addresses it is entered at, in ci's commands: {:commands [...] :fn {ADDRESS|HOST NUMBER} :offset {CELL
-  BYTES} :next-fn N ...}. T the meaning table; HOOKS, `decoded`'s; PLACES, addresses that a register may hold though no symbol says so; CODE, `code-of`'s of U when it is there;
+  BYTES} :next-fn N ...}, :protects when the program may change what its memory permits (mprotect, the hooks' :takes; §44.6), whose memory crt keeps,
+  :signals when it may install a signal's handler (the hooks' :signals; §44.10). THROUGH, the program read as one that jumps through a register.
+  T the meaning table; HOOKS, `decoded`'s; PLACES, addresses that a register may hold though no symbol says so; CODE, `code-of`'s of U when it is there;
   KEPT, [LOW HIGH) ranges of addresses that a store traps in: the code itself, which this program cannot see changed, and what else is not to be written; FIRST-FN and STATE, the first number of its functions and its state's
   static. A function's caller puts the cells it reads and :ra, the address to return to, in the state."
-  [isa t u roots & {:keys [hooks first-fn state places code kept] :or {first-fn 1 state 0}}]
-  (binding [*cells* (:cells t)]
+  [isa t u roots & {:keys [hooks first-fn state places code kept through] :or {first-fn 1 state 0}}]
+  (binding [*cells* (:cells t) *through* (or through *through*) *sticky* (set (:sticky (:float t)))]
     (let [{:keys [names] :as code} (assoc (or code (code-of isa u)) :places places)
           _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
           ;; a symbol's place is entered, and a function's; one found by a cell known to be a number may be a place nothing named
           local (into {} (for [[f as] (group-by #(:in (get (:insns code) %)) (filter (:insns code) (distinct (concat (keys names) places (:entered code)))))
-                               :let [as (vec (remove (:functions code) (sort as)))]]
+                               :let [as (vec (remove #(and ((:functions code) %) (not ((:parts code) %))) (sort as)))]]
                            [f (if (= *mutant* :no-first-case) (subvec as (min 2 (count as))) as)]))
           named (into {} (filter #(:named (get (:insns code) (first (val %))))) local)
           ;; text that no function's symbol covers may hold several: its places are one switch's cases only when nothing is called through a register
           whole (into {} (for [[f as] local] [f (if (named f) as (vec (remove #(when-let [n (names %)] (not (str/starts-with? n ".L"))) as)))]))
-          read-as (fn [local] (loop [entered (into (set roots) (if (= *mutant* :known-everywhere) [] (concat (keys names) places (:entered code))))]
-                      (let [insn (decoded t hooks (:insns code) entered local) fs (functions insn code roots)
+          read-as (fn [mode local] (loop [entered (into (set roots) (if (= *mutant* :known-everywhere) [] (concat (keys names) places (:entered code))))]
+                      (let [insn (decoded t hooks (:insns code) entered local mode) fs (functions insn code roots)
                             es (into (set (keys (:bodies fs)))
                                      (for [[_ b] (:bodies fs) a b :let [x (insn a)] g (goes-to x) :when (and (not= g (:next x)) (:prev (get (:insns code) g)))] g))]
                         (if (or (= *mutant* :known-everywhere) (every? entered es)) [insn fs] (recur (into entered es))))))
-          [insn fs :as first-read] (read-as named)
-          register? (fn [w] (some #(let [[w' x] (:end (insn %))] (and (= w w') (not (integer? x)))) (mapcat val (:bodies fs))))
-          [insn fs] (if (and (not= named whole) (register? 'goto) (or (not (register? 'call)) (= *mutant* :always-cases))) (read-as whole) first-read)
-          es (vec (sort (keys (:bodies fs))))
-          sums (summaries insn fs)
-          offset (zipmap (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size])
-                         (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv]))))
-          hosts (sort (set (map :host (vals hooks))))
-          at (+ (long first-fn) (count es) (count hosts))
-          words (filter seq? (for [[_ b] (:bodies fs) a b s (:ss (insn a)) x (tree s)] x))
-          fmas (sort (distinct (keep #(when (= 'fma (first %)) (second %)) words)))
-          own (sort (distinct (concat (when (seq fmas) [(natives 'clz)]) (keep #(natives (first %)) words))))
-          after (if (:indirect fs) (inc at) at)
-          own-end (+ after (count own))
-          number (merge (zipmap (concat es hosts) (iterate inc first-fn)) {:at at} (zipmap own (iterate inc after)) (zipmap (map #(vector :fma %) fmas) (iterate inc own-end)))]
-      (binding [*g* {:state state :offset offset :fn number :kept kept}]
-        (let [codes (vec (for [e es :let [fl (flow insn fs sums e)]] (do (defined! insn fs fl e) (function t insn fs sums fl e))))]
-          {:commands (vec (concat [(list 'static state (+ 8 (long (offset :resv-size))) 16 0)]
-                                  (for [e es] (list 'fn (number e) (or (names e) (str "at_" (hex e)))))
-                                  (when (:indirect fs) [(list 'fn at "mach$at")])
-                                  (for [n own] (list 'fn (number n) n))
-                                  (for [f fmas] (list 'fn (number [:fma f]) (str "mach$fma" (subs (name f) 1))))
-                                  (for [f fmas] (fma-function (number [:fma f]) f))
-                                  codes
-                                  (when (:indirect fs)
-                                    [(list 'code at 1 0 0 0 0 ['(pi 0)]
-                                           (list 'do (conj (vec (for [e es] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
-                                                           (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
-           :fn number :offset offset :next-fn (+ own-end (count fmas)) :entries es :sums sums
-           :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))
+          read-all (fn [mode]
+                     (let [[insn fs :as first-read] (read-as mode named)
+                           register? (fn [w] (some #(let [[w' x] (:end (insn %))] (and (= w w') (not (integer? x)))) (mapcat val (:bodies fs))))]
+                       (if (and (not= named whole) (register? 'goto) (or (not (register? 'call)) (= *mutant* :always-cases))) (read-as mode whole) first-read)))
+          ;; how floats round is known where nothing sets it, and their exceptions are kept only where something reads them
+          [insn fs reads-of] (loop [mode (:mode (:float t))]
+                               (let [[insn fs] (read-all mode) insn (if (:stack t) (stacked t insn fs roots) insn) [ms cs] (float-cells t (for [[_ b] (:bodies fs) a b s (:ss (insn a))] s))]
+                                 (if (some #(contains? mode %) ms) (recur (reduce dissoc mode ms)) [insn fs cs])))]
+      (binding [*kept* (case *mutant* :exceptions-local #{} :exceptions-always (set (:sticky (:float t))) reads-of)]
+        (let [es (vec (sort (keys (:bodies fs))))
+              sums (summaries insn fs)
+              protects (boolean (some :takes (for [[_ b] (:bodies fs) a b] (insn a))))
+              signals (boolean (some :signals (for [[_ b] (:bodies fs) a b] (insn a))))
+              ;; the state: the cells but flags, the address to return to, the reservation, and the address after a system call where a hook keeps it
+              kept-words (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size] (when (some :pc (vals hooks)) [:pc]))
+              offset (zipmap (concat kept-words [:end]) (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) kept-words)))
+              hosts (sort (set (map :host (vals hooks))))
+              at (+ (long first-fn) (count es) (count hosts))
+              words (filter seq? (for [[_ b] (:bodies fs) a b s (:ss (insn a)) x (tree s)] x))
+              fmas (sort (distinct (keep #(when (= 'fma (first %)) (second %)) words)))
+              flows (into {} (for [e es] [e (into {} (for [[a {:keys [ss] :as f}] (flow insn fs sums e)]
+                                                       ;; the cells it has to do with, and whether it leaves one without a value
+                                                       [a (assoc f :touch (cond-> (reduce into #{} (concat (map reads ss) (map sets ss))) (some #(= 'undef %) (tree-seq seq? seq (seq ss))) (conj 'undef)))]))]))
+              softs (sort-by str (distinct (for [[_ fl] flows [_ {:keys [ss]}] fl s ss w (soft-words s)] w)))
+              own (sort (distinct (concat (when (or (seq fmas) (some #(not= :rint (first %)) softs)) [(natives 'clz)]) (when (some #(= :sqrt (first %)) softs) [(natives 'fsqrt)]) (when (some #(= :x87 (first %)) softs) x87/natives)
+                                          (keep #(natives (first %)) words))))
+              after (if (:indirect fs) (inc at) at)
+              own-end (+ after (count own))
+              number (merge (zipmap (concat es hosts) (iterate inc first-fn)) {:at at} (zipmap own (iterate inc after)) (zipmap (map #(vector :fma %) fmas) (iterate inc own-end))
+                            (zipmap softs (iterate inc (+ own-end (count fmas)))))]
+          (binding [*g* {:state state :offset offset :fn number :kept kept}]
+            (let [us (undefined-summaries insn fs flows sums)
+                  flows (with-traps insn flows (reduce into #{} (for [e es] (:sites (undefined-at insn fs (flows e) sums us e true)))))
+                  codes (vec (for [e es] (function t insn fs sums (flows e) e)))]
+              {:commands (vec (concat [(list 'static state (offset :end) 16 0)]
+                                      (for [e es] (list 'fn (number e) (or (names e) (str "at_" (hex e)))))
+                                      (when (:indirect fs) [(list 'fn at "mach$at")])
+                                      (for [n own] (list 'fn (number n) n))
+                                      (for [f fmas] (list 'fn (number [:fma f]) (str "mach$fma" (subs (name f) 1))))
+                                      (for [[kind f :as w] softs] (list 'fn (number w) (str "mach$" (name kind) (if (= kind :x87) (str "$" f) (subs (name f) 1)))))
+                                      (for [f fmas] (fma-function (number [:fma f]) f))
+                                      (for [w softs] (soft-function (number w) w))
+                                      codes
+                                      (when (:indirect fs)
+                                        [(list 'code at 1 0 0 0 0 ['(pi 0)]
+                                               (list 'do (conj (vec (for [e es :when ((:candidates fs) e)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
+                                                               (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
+               :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs)) :protects protects :signals signals :entries es :sums sums
+               :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))))

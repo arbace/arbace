@@ -113,8 +113,41 @@ last signal given to a label (nsig).\n"
           ^bool java ^any world ^bool keep ^int nsig))
 
 (go/type cx "cx is where an operation loads: its function's scope, the slot its region's yield writes (-1: none), its loop's
-arguments' slots (nil: outside a loop), the labels around it (java.ae; corejrt.ae's cx :labels).\n"
-  (struct ^{:tag (* scope)} fs ^int yield ^{:tag (slice int)} loop ^{:tag (* label)} labels))
+arguments' slots (nil: outside a loop), the labels around it (java.ae; corejrt.ae's cx :labels), the holds of the winds around it
+(corejrt.ae's :hold of a label), the unlabelled continue's hold (:loop-hold).\n"
+  (struct ^{:tag (* scope)} fs ^int yield ^{:tag (slice int)} loop ^{:tag (* label)} labels ^{:tag (* hold)} holds ^{:tag (* hold)} loopHold))
+
+(go/type hold "hold is where the values of a continue out of a dc.wind wait until its after region, which reads the turn's own, has run
+(corejrt.ae's wind-holds): the continue's signal, its loop (its label, or nil and the slots to), the waiting slots (nil: no such
+continue), the holds around it.\n"
+  (struct ^int sig ^{:tag (* label)} lb ^{:tag (slice int)} to ^{:tag (slice int)} from ^{:tag (* hold)} up))
+
+(go/func findHold "findHold is the hold for label lb among h's, nil for none.\n" ^{:tag (* hold)} [^{:tag (* hold)} h ^{:tag (* label)} lb]
+  (while (and (!= h nil) (!= (.-lb h) lb))
+    (set! h (.-up h)))
+  h)
+
+(go/method slots "slots is where h's continues write their n values, new slots of fs at the first.\n"
+  ^{:tag (slice int)} [^{:tag (* hold)} h ^{:tag (* scope)} fs ^int n]
+  (when (== (.-from h) nil)
+    (for [i 0] (< i n) (inc! i)
+      (set! (.-from h) (append (.-from h) (.-n fs)))
+      (inc! (.-n fs))))
+  (.-from h))
+
+(go/func windHolds "windHolds is c for a wind's body, with a hold for each loop around the wind that no wind inside it holds yet, and
+those holds.\n" [^cx c] :results [cx (slice (* hold))]
+  (let [^{:tag (slice (* hold))} hs nil]
+    (when (and (!= (.-loop c) nil) (== (.-loopHold c) nil))
+      (let [h (addr (lit hold :sig sContinue :to (.-loop c)))]
+        (set! (.-loopHold c) h)
+        (set! hs (append hs h))))
+    (for [lb (.-labels c)] (!= lb nil) (set! lb (.-up lb))
+      (when (and (>= (.-cont lb) 0) (== (findHold (.-holds c) lb) nil))
+        (let [h (addr (lit hold :sig (.-cont lb) :lb lb :up (.-holds c)))]
+          (set! (.-holds c) h)
+          (set! hs (append hs h)))))
+    (return c hs)))
 
 (go/method ref "ref is value nm's expression where scope s uses it: the innermost scope's that defines it (corejrt.ae's where), its
 constant's value or its slot d frames up.\n"
@@ -285,7 +318,8 @@ arguments the loop's.\n"
     (range [_ nm (blockArgs bl)]
       (set! (.-args b) (append (.-args b) (.def (.-fs c) nm))))
     (when loop
-      (set! (.-loop c) (.-args b)))
+      (set! (.-loop c) (append (make (slice int) 0) (spread (.-args b)))) ; never nil, a loop of no arguments' too
+      (set! (.-loopHold c) nil))
     (let [^{:tag (slice form)} ops nil
           ^{:tag (slice step)} sts nil]
       (for [j 3] (< j (len bl)) (inc! j)
@@ -442,7 +476,10 @@ or a :var.\n"
           (fail "scf.continue outside a loop"))
         (when (!= (len rd) (len (.-loop c)))
           (fail "scf.continue: %d values for %d loop arguments" (len rd) (len (.-loop c))))
-        (return (addr (lit stContinue :ls (.-loop c) :as rd))))
+        (let [ls (.-loop c)]
+          (when (!= (.-loopHold c) nil)
+            (set! ls (.slots (.-loopHold c) (.-fs c) (len rd))))
+          (return (addr (lit stContinue :ls ls :as rd)))))
       (case ["scf.if"]
         (when (!= (len regs) 2)
           (fail "scf.if: two regions"))
@@ -475,10 +512,15 @@ or a :var.\n"
       (case ["dc.wind"]
         (when (!= (len regs) 3)
           (fail "dc.wind: three regions"))
-        (return (addr (lit stWind
+        (let [(values in hs) (windHolds c)
+              w (addr (lit stWind
                            :bb (.block l (.at c -1) (regionBlock (aget regs 0)) false)
-                           :bo (.block l (.at c r) (regionBlock (aget regs 1)) false)
-                           :ba (.block l (.at c -1) (regionBlock (aget regs 2)) false)))))
+                           :bo (.block l (.at in r) (regionBlock (aget regs 1)) false)
+                           :ba (.block l (.at c -1) (regionBlock (aget regs 2)) false)))]
+          (range [_ h hs]
+            (when (!= (.-from h) nil)
+              (set! (.-hs w) (append (.-hs w) h))))
+          (return w)))
       ;; its captures the values at its making (CR9-39 (b)): inside a loop of its function a copy of the frame, elsewhere
       ;; the live frame (corejrt.ae's); the control live-frame the live frame always
       (case ["obj.closure"]

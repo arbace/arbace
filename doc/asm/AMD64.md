@@ -209,7 +209,8 @@ lays one out with no linker script (llvm-project 23.1.5's `lld/ELF`, read and wr
 AX4 (second slice)").
 
 - **Inputs**: ELF64 relocatable objects (an archive or a shared object is classed: `:archive`, `:shared`). The object's own tables, its
-  groups, `.note.GNU-stack` and SHF_EXCLUDE sections never reach the output.
+  groups, `.note.GNU-stack` and SHF_EXCLUDE sections never reach the output. A compressed section (SHF_COMPRESSED) that is not loaded
+  is left out, a loaded one refused by name; lld inflates both.
 - **COMDAT** (InputFiles): the first group of a signature kept, a later one's members discarded; a symbol defined in a discarded section
   is an undefined reference of its binding; a relocation from a live section to a local symbol of a discarded one is an error.
 - **Symbols** (Symbol::resolve): the global table in the order names are first seen; defined over common over undefined, strong over
@@ -309,7 +310,8 @@ AX5-DESIGN, AXS51-AXS62, decided by the user 2026-11-10). It is Go forms built a
 oi's are (AXS51 (a)), out of every key (`arbace_crop_paths`): no Arbace build reads it.
 
 - **`go/arbace/emu`**, the frame of the machine emulators: `AS`, a process's address space over crt's `Mem` (crt's slabs hold the
-  bytes; emu keeps each page's R/W/X permissions, Linux's layout and a 256-entry software TLB; an access returns a fault instead
+  bytes and, since emu-protect-1223, each page's R/W/X permissions, crt the one keeper: its slabs' NA, RO and X; emu keeps Linux's
+  layout and a 256-entry software TLB, a cached answer emptied by emu's changes and crt's Gen; an access returns a fault instead
   of panicking, crt's `R`/`W` never on the hot path); `ReadELF`/`LoadELF` (an ELF64 executable's PT_LOADs page-aligned with their
   permissions, file bytes then zeros, a page two segments share given both's permissions; PT_INTERP refused, a static PIE at
   Linux's no-ASLR base); `Stack` (the stack as Linux gives it from 0x7ffffffff000: argc, argv, envp, auxv with AT_PHDR, AT_ENTRY,

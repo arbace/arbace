@@ -5,6 +5,8 @@
  ;; result's flag: it stays as it is until CLD or STD, through calls too
  :cells [[u64 [RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15 FS GS DF]]
          [flag [CF PF AF ZF SF OF]]
+         ;; x87: the control word, the exceptions, the number of the register on top, those that hold something, the condition codes; the registers
+         [u64 [FCW FEX TOP FTW FC0 FC1 FC2 FC3]] [u128 [FPR0 FPR1 FPR2 FPR3 FPR4 FPR5 FPR6 FPR7]]
          [u128 [XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]]]
  :views {EAX [RAX 0 32 :zero] ECX [RCX 0 32 :zero] EDX [RDX 0 32 :zero] EBX [RBX 0 32 :zero]
          ESP [RSP 0 32 :zero] EBP [RBP 0 32 :zero] ESI [RSI 0 32 :zero] EDI [RDI 0 32 :zero]
@@ -19,7 +21,11 @@
          R8B [R8 0 8 :keep] R9B [R9 0 8 :keep] R10B [R10 0 8 :keep] R11B [R11 0 8 :keep]
          R12B [R12 0 8 :keep] R13B [R13 0 8 :keep] R14B [R14 0 8 :keep] R15B [R15 0 8 :keep]
          AH [RAX 8 8 :keep] CH [RCX 8 8 :keep] DH [RDX 8 8 :keep] BH [RBX 8 8 :keep]
-         CS :zero DS :zero ES :zero SS :zero RIZ :zero EIZ :zero RIP :next}
+         CS :zero DS :zero ES :zero SS :zero RIZ :zero EIZ :zero RIP :next
+         ST0 [:number 0] ST1 [:number 1] ST2 [:number 2] ST3 [:number 3] ST4 [:number 4] ST5 [:number 5] ST6 [:number 6] ST7 [:number 7]}
+ :arrays {FPR [FPR0 FPR1 FPR2 FPR3 FPR4 FPR5 FPR6 FPR7]}
+ :stack {:of FPR :top TOP :full FTW}
+ :float {:mode {FCW 0x37F} :sticky [FEX FC0 FC1 FC2 FC3]}
  :calls {:stack RSP}
 
  :defs
@@ -82,6 +88,19 @@
   (rotate-memory T m p k value flags)
   (seq (let q p) (let a (ld T q)) (let n (and u32 k m)) (let r (value T a n)) (st T q r) (rotate-flags T n r flags))
 
+  ;; rotations through CF, a register of a bit more: the count's rest by that. A count of it whole leaves the value and CF, and OF undefined
+  (turns T n) (if (lt u32 (bits T) 32) (rem u32 n (add u32 (bits T) 1)) n)
+  (rcl-value T a n c) (if n (or T (or T (cv T (shl u64 a n)) (shl T c (within T (sub u32 n 1)))) (shr T (shr T a 1) (back T n))) (cv T a))
+  (rcr-value T a n c) (if n (or T (or T (cv T (shr u64 (cv T a) n)) (shl T c (back T n))) (shl T (shl T a 1) (back T n))) (cv T a))
+  (rcl-out T a n c) (if n (and T (shr T a (back T n)) 1) c)
+  (rcr-out T a n c) (if n (and T (shr T a (within T (sub u32 n 1))) 1) c)
+  (rcl-over T r c) (xor T (msb T r) c)
+  (rcr-over T r c) (xor T (msb T r) (and T (shr T r (sub u32 (bits T) 2)) 1))
+  (carried T n r c over) (when (ne u32 n 0) (set CF c) (set OF (over T r c)) (when (ne u32 n 1) (undef OF)))
+  (rotate-carry T d a n j value out over) (seq (let r (value T a j CF)) (let c (out T a j CF)) (set d r) (carried T n r c over))
+  (rotate-carry-memory T p n j value out over)
+  (seq (let q p) (let a (ld T q)) (let r (value T a j CF)) (let c (out T a j CF)) (st T q r) (carried T n r c over))
+
   ;; shld and shrd: the bits that come in are B's
   (shld-value T a b n) (if n (or T (shl T a n) (shr T b (back T n))) (cv T a))
   (shrd-value T a b n) (if n (or T (shr T a n) (shl T b (back T n))) (cv T a))
@@ -130,9 +149,13 @@
   (cmpxchg-memory T acc p b) (seq (let q p) (let a (ld T q)) (st T q (if (eq T acc a) b a)) (when (ne T acc a) (set acc a))
                                   (sub-flags T acc a (sub T acc a)))
   (cmpxchg-locked T acc p b) (seq (let a (cas T seq_cst p acc b)) (when (ne T acc a) (set acc a)) (sub-flags T acc a (sub T acc a)))
+  (cmpxchg-register T acc d b) (seq (let c acc) (let a d) (when (eq T c a) (set d b)) (when (ne T c a) (set acc a)) (sub-flags T c a (sub T c a)))
+  (wide-64 h l) (or u64 (shl u64 h 32) l)
+  (found-8 a c) (seq (set ZF (eq u64 a c)) (when (ne u64 a c) (set EAX a) (set EDX (shr u64 a 32))))
 
   ;; the stack
   (push v) (seq (let sp (sub u64 RSP 8)) (st u64 sp v) (set RSP sp))
+  (push-16 v) (seq (let sp (sub u64 RSP 2)) (st u16 sp v) (set RSP sp))
   (call-to p) (seq (let to p) (push next) (call to))
 
   ;; string instructions: one step, and under rep as many as RCX says
@@ -140,6 +163,8 @@
   (stos T acc) (seq (st T RDI acc) (set RDI (add u64 RDI (step T))))
   (rep-stos T acc) (seq (let p RDI) (let n RCX) (while (ne u64 n 0) (st T p acc) (set p (add u64 p (step T))) (set n (sub u64 n 1)))
                         (set RDI p) (set RCX 0))
+  (scas-one T acc) (seq (let b (ld T RDI)) (test T acc b sub sub-flags) (set RDI (add u64 RDI (step T))))
+  (lods T acc seg) (seq (set acc (ld T (add u64 seg RSI))) (set RSI (add u64 RSI (step T))))
   (scas T acc again) (seq (let p RDI) (let n RCX) (let b 0) (let go (ne u64 n 0))
                           (while go (set b (ld T p)) (set p (add u64 p (step T))) (set n (sub u64 n 1)) (set go (and u64 (ne u64 n 0) (again T acc b))))
                           (when (ne u64 RCX 0) (sub-flags T acc b (sub T acc b))) (set RDI p) (set RCX n))
@@ -188,6 +213,68 @@
   (psll-64 x n) (if (gt u32 n 63) 0 (shl u64 x (if (gt u32 n 63) 0 n)))
   (psrl-64 x n) (if (gt u32 n 63) 0 (shr u64 x (if (gt u32 n 63) 0 n)))
 
+  ;; packed integers of 8 and 16 bits (and what is of lanes of 32 beside them): 64 bits at a time, lanes of T side by side in a word, whose
+  ;; carries are kept from the next lane by its first bit. A mask says a lane by that bit; `filled` is the lane whole
+  (tops T) (case (bits T) 8 0x8080808080808080 16 0x8000800080008000 32 0x8000000080000000)
+  (ones T) (case (bits T) 8 0x0101010101010101 16 0x0001000100010001 32 0x0000000100000001)
+  (filled T m) (mul u64 (shr u64 (and u64 m (tops T)) (sub u32 (bits T) 1)) (sub u64 (shl u64 1 (bits T)) 1))
+  (pick m x y) (xor u64 y (and u64 (xor u64 x y) m))
+  (lanes-add T x y) (xor u64 (add u64 (and u64 x (not u64 (tops T))) (and u64 y (not u64 (tops T)))) (and u64 (xor u64 x y) (tops T)))
+  (lanes-sub T x y) (xor u64 (sub u64 (or u64 x (tops T)) (and u64 y (not u64 (tops T)))) (and u64 (xor u64 x (not u64 y)) (tops T)))
+  (below-u T x y) (or u64 (and u64 (not u64 x) y) (and u64 (not u64 (xor u64 x y)) (lanes-sub T x y)))
+  (below-s T x y) (or u64 (and u64 x (not u64 y)) (and u64 (not u64 (xor u64 x y)) (lanes-sub T x y)))
+  (limit T x) (add u64 (and u64 (shr u64 x (sub u32 (bits T) 1)) (ones T)) (not u64 (tops T)))
+  (lanes-addus T x y) (or u64 (lanes-add T x y) (filled T (below-u T (lanes-add T x y) x)))
+  (lanes-subus T x y) (and u64 (lanes-sub T x y) (not u64 (filled T (below-u T x y))))
+  (lanes-adds T x y) (pick (filled T (and u64 (not u64 (xor u64 x y)) (xor u64 x (lanes-add T x y)))) (limit T x) (lanes-add T x y))
+  (lanes-subs T x y) (pick (filled T (and u64 (xor u64 x y) (xor u64 x (lanes-sub T x y)))) (limit T x) (lanes-sub T x y))
+  (lanes-avg T x y) (sub u64 (or u64 x y) (and u64 (shr u64 (xor u64 x y) 1) (not u64 (tops T))))
+  (lanes-minu T x y) (pick (filled T (below-u T x y)) x y)
+  (lanes-maxu T x y) (pick (filled T (below-u T x y)) y x)
+  (lanes-mins T x y) (pick (filled T (below-s T x y)) x y)
+  (lanes-maxs T x y) (pick (filled T (below-s T x y)) y x)
+  (some-bit T z) (or u64 (add u64 (and u64 z (not u64 (tops T))) (not u64 (tops T))) z)
+  (lanes-eq T x y) (filled T (not u64 (some-bit T (xor u64 x y))))
+  (lanes-gt T x y) (filled T (below-s T y x))
+  (lanes op T a b) (join (op T (hi a) (hi b)) (op T (lo a) (lo b)))
+  ;; 32 bits' lanes set apart, each before as much nothing, and two such woven; and put together again
+  (halves x) (and u64 (or u64 x (shl u64 x 16)) 0x0000FFFF0000FFFF)
+  (quarters x) (and u64 (or u64 (halves x) (shl u64 (halves x) 8)) 0x00FF00FF00FF00FF)
+  (weave T x y) (if (eq u32 (bits T) 8) (or u64 (quarters x) (shl u64 (quarters y) 8)) (or u64 (halves x) (shl u64 (halves y) 16)))
+  (low-lanes T a b) (join (weave T (word a 1) (word b 1)) (weave T (word a 0) (word b 0)))
+  (high-lanes T a b) (join (weave T (word a 3) (word b 3)) (weave T (word a 2) (word b 2)))
+  (halves-together x) (cv u32 (or u64 (and u64 x 0x0000FFFF0000FFFF) (shr u64 (and u64 x 0x0000FFFF0000FFFF) 16)))
+  (quarters-together x) (halves-together (or u64 (and u64 x 0x00FF00FF00FF00FF) (shr u64 (and u64 x 0x00FF00FF00FF00FF) 8)))
+  (clamp T r l h) (seq (set r (pick (filled T (below-s T r l)) l r)) (set r (pick (filled T (below-s T r h)) r h)))
+  (pack T d a b l h together)
+  (seq (let x0 (lo a)) (let x1 (hi a)) (let y0 (lo b)) (let y1 (hi b)) (clamp T x0 l h) (clamp T x1 l h) (clamp T y0 l h) (clamp T y1 l h)
+       (set d (join (pair (together y1) (together y0)) (pair (together x1) (together x0)))))
+  ;; one lane of 16 bits, by its number
+  (lane S x i) (cv S (shr u64 x (mul u32 (and u32 i 3) 16)))
+  (four op S x y) (or u64 (or u64 (cv u16 (op S (lane S x 0) (lane S y 0))) (shl u64 (cv u16 (op S (lane S x 1) (lane S y 1))) 16))
+                          (or u64 (shl u64 (cv u16 (op S (lane S x 2) (lane S y 2))) 32) (shl u64 (op S (lane S x 3) (lane S y 3)) 48)))
+  (product-low S x y) (mul u32 x y)
+  (product-high S x y) (shr u32 (mul u32 x y) 16)
+  (lanes-mul op S a b) (join (four op S (hi a) (hi b)) (four op S (lo a) (lo b)))
+  (two-products x y i) (add u32 (mul i32 (lane i16 x i) (lane i16 y i)) (mul i32 (lane i16 x (add u32 i 1)) (lane i16 y (add u32 i 1))))
+  (pmaddwd a b) (join (pair (two-products (hi a) (hi b) 2) (two-products (hi a) (hi b) 0)) (pair (two-products (lo a) (lo b) 2) (two-products (lo a) (lo b) 0)))
+  (total x) (shr u64 (mul u64 (add u64 (and u64 x 0x00FF00FF00FF00FF) (and u64 (shr u64 x 8) 0x00FF00FF00FF00FF)) (ones u16)) 48)
+  (sad x y) (total (or u64 (lanes-subus u8 x y) (lanes-subus u8 y x)))
+  (psadbw a b) (join (sad (hi a) (hi b)) (sad (lo a) (lo b)))
+  (eight-tops x) (shr u64 (mul u64 (and u64 (shr u64 x 7) 0x0101010101010101) 0x0102040810204080) 56)
+  (shuffle-four x n) (or u64 (or u64 (lane u16 x n) (shl u64 (lane u16 x (shr u32 n 2)) 16))
+                             (or u64 (shl u64 (lane u16 x (shr u32 n 4)) 32) (shl u64 (lane u16 x (shr u32 n 6)) 48)))
+  (lane-put x b i) (or u64 (and u64 x (not u64 (shl u64 0xFFFF (mul u32 (and u32 i 3) 16)))) (shl u64 (cv u16 b) (mul u32 (and u32 i 3) 16)))
+  (psll-16 x n) (if (gt u32 n 15) 0 (and u64 (shl u64 x (if (gt u32 n 15) 0 n)) (mul u64 (ones u16) (cv u16 (shl u64 0xFFFF (if (gt u32 n 15) 0 n))))))
+  (psrl-16 x n) (if (gt u32 n 15) 0 (and u64 (shr u64 x (if (gt u32 n 15) 0 n)) (mul u64 (ones u16) (shr u64 0xFFFF (if (gt u32 n 15) 0 n)))))
+  (signed-16 v s) (lanes-sub u16 (xor u64 v s) s)
+  (psra-16 x n) (signed-16 (and u64 (shr u64 x (if (gt u32 n 15) 15 n)) (mul u64 (ones u16) (shr u64 0xFFFF (if (gt u32 n 15) 15 n))))
+                           (mul u64 (ones u16) (shr u64 0x8000 (if (gt u32 n 15) 15 n))))
+  (halves-by op d a n) (set d (join (op (hi a) n) (op (lo a) n)))
+  (words-by op d a n) (set d (join (pair (op (word a 3) n) (op (word a 2) n)) (pair (op (word a 1) n) (op (word a 0) n))))
+  ;; a count in a register is its lower 64 bits
+  (count-of b) (if (gt u64 (lo b) 63) 64 (lo b))
+
   ;; floats, in the default rounding mode. A NaN that comes out is the first operand's that is one, made quiet, or the negative default one
   (double? T) (eq u32 (bits T) 64)
   (nan F a) (eq u8 (feq F a a) 0)
@@ -209,6 +296,17 @@
                        (set OF 0) (set SF 0) (set AF 0))
   (mask F T x y n) (neg T (case (and u32 n 7) 0 (feq F x y) 1 (flt F x y) 2 (fle F x y) 3 (or u8 (nan F x) (nan F y))
                             4 (eq u8 (feq F x y) 0) 5 (eq u8 (flt F x y) 0) 6 (eq u8 (fle F x y) 0) 7 (eq u8 (or u8 (nan F x) (nan F y)) 0)))
+  (chosen-doubles op d a b) (set d (join (op f64 (hi a) (hi b)) (op f64 (lo a) (lo b))))
+  (chosen-singles op d a b)
+  (set d (join (pair (op f32 (word a 3) (word b 3)) (op f32 (word a 2) (word b 2))) (pair (op f32 (word a 1) (word b 1)) (op f32 (word a 0) (word b 0)))))
+  (rooted F T z r) (settled F T z z r)
+  (root-doubles d a) (seq (let y (hi a)) (let x (lo a)) (let r1 (fsqrt f64 y)) (let r0 (fsqrt f64 x)) (set d (join (rooted f64 u64 y r1) (rooted f64 u64 x r0))))
+  (root-singles d a) (seq (let r3 (fsqrt f32 (word a 3))) (let r2 (fsqrt f32 (word a 2))) (let r1 (fsqrt f32 (word a 1))) (let r0 (fsqrt f32 (word a 0)))
+                          (set d (join (pair (rooted f32 u32 (word a 3) r3) (rooted f32 u32 (word a 2) r2))
+                                       (pair (rooted f32 u32 (word a 1) r1) (rooted f32 u32 (word a 0) r0)))))
+  (masks-doubles d a b n) (set d (join (mask f64 u64 (hi a) (hi b) n) (mask f64 u64 (lo a) (lo b) n)))
+  (masks-singles d a b n) (set d (join (pair (mask f32 u32 (word a 3) (word b 3) n) (mask f32 u32 (word a 2) (word b 2) n))
+                                       (pair (mask f32 u32 (word a 1) (word b 1) n) (mask f32 u32 (word a 0) (word b 0) n))))
   (compared F T d a y n) (seq (let x (cv T (lo a))) (let z (cv T y)) (set d (low T a (mask F T x z n))))
   ;; from one format to the other: a NaN keeps its sign and the upper bits of its payload
   (narrowed z) (if (nan f64 z) (or u32 (or u32 (shl u32 (shr u64 z 63) 31) 0x7FC00000) (and u32 (shr u64 z 29) 0x7FFFFF)) (fcv f32 f64 z))
@@ -218,7 +316,140 @@
   (to-long F T z) (if (in-range F T z) (ftoi i64 F z) (shl i64 1 63))
   (to-int F T z) (if (and u8 (in-range F T z) (eq i64 (to-long F T z) (cv i32 (to-long F T z)))) (to-long F T z) 0x80000000)
   (nearest F z) (rint F z)
-  (cut F z) z}
+  (cut F z) z
+  (ints-of-singles way d a) (seq (let y3 (way f32 (word a 3))) (let y2 (way f32 (word a 2))) (let y1 (way f32 (word a 1))) (let y0 (way f32 (word a 0)))
+                                 (set d (join (pair (to-int f32 u32 y3) (to-int f32 u32 y2)) (pair (to-int f32 u32 y1) (to-int f32 u32 y0)))))
+  (ints-of-doubles way d a) (seq (let y (way f64 (hi a))) (let x (way f64 (lo a))) (set d (join 0 (pair (to-int f64 u64 y) (to-int f64 u64 x)))))
+  (singles-of-ints d a)
+  (set d (join (pair (itof f32 i32 (word a 3)) (itof f32 i32 (word a 2))) (pair (itof f32 i32 (word a 1)) (itof f32 i32 (word a 0)))))
+
+  ;; ---- x87 (§46.4). ST(i) is the register whose number is TOP + i, by eight; FTW has a bit for each that holds something. FCW is the control
+  ;; word, FEX the status word's exceptions (IE 1, DE 2, ZE 4, OE 8, UE 16, PE 32, SF 64: a register read that is empty, or filled that is not)
+  (below i) (and u64 (add u64 TOP i) 7)
+  (held r) (and u64 (shr u64 FTW r) 1)
+  (indefinite) (join 0xFFFF 0xC000000000000000)
+  (exponent x) (and u64 (hi x) 0x7FFF)
+  (sign x) (and u64 (shr u64 (hi x) 15) 1)
+  (magnitude x) (join (exponent x) (lo x))
+  (negated x) (join (xor u64 (hi x) 0x8000) (lo x))
+  (nan-80 x) (and u8 (eq u64 (exponent x) 0x7FFF) (gt u64 (lo x) 0x8000000000000000))
+  (denormal-80 x) (and u8 (eq u64 (exponent x) 0) (ne u64 (lo x) 0))
+  (quiet-80 x) (join (hi x) (or u64 (lo x) 0x4000000000000000))
+  ;; of two NaNs the one with the larger significand, of two with the same the positive one
+  (greater-nan x y) (if (gt u64 (lo x) (lo y)) x (if (lt u64 (lo x) (lo y)) y (join (and u64 (hi x) (hi y)) (lo x))))
+  (settled-80 x a b r) (if (and u64 x 16) (if (or u8 (and u8 (nan-80 a) (supported b)) (and u8 (nan-80 b) (supported a))) (quiet-80 (of-nans a b)) (indefinite))
+                           (if (or u8 (nan-80 a) (nan-80 b)) (quiet-80 (of-nans a b)) r))
+  (of-nans a b) (if (nan-80 a) (if (nan-80 b) (greater-nan a b) a) b)
+  ;; an exponent other than 0 without the integer bit is no number
+  (supported x) (or u8 (eq u64 (exponent x) 0) (lt i64 (lo x) 0))
+
+  ;; how it rounds: the control word's RC as `round`'s mode, its PC as bits of the significand (the reserved one as this processor: all)
+  (rc) (and u64 (shr u64 FCW 10) 3)
+  (mode) (and u64 (shr u64 0x1320 (mul u64 (rc) 4)) 15)
+  (toward-zero) 1
+  (kept) (and u64 (shr u64 0x40354018 (mul u64 (and u64 (shr u64 FCW 8) 3) 8)) 0xFF)
+
+  ;; the exceptions E of a word as the status word has them; DE where an operand is denormal, none a NaN, and it is neither invalid nor by zero
+  (bit-if e n m) (if (and u64 e n) m 0)
+  (rounded e) (or u64 (bit-if e 16 1) (or u64 (bit-if e 2 16) (or u64 (bit-if e 4 8) (bit-if e 1 32))))
+  (rounded-0 e) (or u64 (bit-if e 8 4) (rounded e))
+  (whole e) (or u64 (bit-if e 16 1) (bit-if e 1 32))
+  (invalid e) (bit-if e 16 1)
+  (denormals dn e a b) (if (and u8 dn (eq u64 (or u64 (and u64 e 24) (or u8 (nan-80 a) (nan-80 b))) 0)) 2 0)
+  ;; one that the control word does not mask waits, in the processor, for the next instruction that asks: refused here by name (CRS23-A7-X5)
+  (raise f) (seq (trap (ne u64 (and u64 (and u64 f 63) (not u64 FCW)) 0) "x87: an exception that is not masked is left to the next waiting instruction, which this table does not model") (set FEX (or u64 FEX f)))
+  ;; underflow that is not masked needs no loss
+  (tiny dn) (trap (and u8 dn (eq u64 (and u64 FCW 16) 0)) "x87: an exception that is not masked is left to the next waiting instruction, which this table does not model")
+
+  (pop) (seq (set FTW (and u64 FTW (not u64 (shl u64 1 TOP)))) (set TOP (below 1)))
+  ;; Z in the register of number R, and one popped where K says so
+  (fill r z k) (seq (set (nth FPR r) z) (set FTW (and u64 (or u64 FTW (shl u64 1 r)) (not u64 (if k (shl u64 1 TOP) 0)))) (when k (set TOP (below 1))))
+  (push-80 v f) (seq (let r (below 7)) (let full (held r)) (raise (if full 0x41 f)) (set FC1 full) (set TOP r) (set (nth FPR r) (if full (indefinite) v))
+                     (set FTW (or u64 FTW (shl u64 1 r))))
+
+  ;; the operations, of A and B
+  (plus a b) (prec (kept) (fadd f80 a b))
+  (minus a b) (prec (kept) (fsub f80 a b))
+  (times a b) (prec (kept) (fmul f80 a b))
+  (over a b) (prec (kept) (fdiv f80 a b))
+  (root-of a b) (prec (kept) (fsqrt f80 a))
+  (integral a b) (rint f80 a)
+  (scaled a b) (scalb f80 a b)
+  ;; OP into the register of number R; DN that an operand of memory is denormal; OK that the registers read hold something. C1 says that it was rounded up
+  (arith op r a b dn ok flags k)
+  (seq (let w (round (mode) (op a b))) (let e (exc (round (mode) (op a b)))) (let z (if ok (settled-80 e a b w) (indefinite)))
+       (raise (if ok (or u64 (flags e) (denormals (or u8 dn (or u8 (denormal-80 a) (denormal-80 b))) e a b)) 0x41))
+       (tiny (denormal-80 z)) (set FC1 (if (and u64 ok e) (ne u128 w (round 1 (op a b))) 0)) (fill r z k))
+  (straight op r a b dn ok flags k) (arith op r a b dn ok flags k)
+  (turned op r a b dn ok flags k) (arith op r b a dn ok flags k)
+
+  ;; a number of memory as an f80, a NaN as it is; DN that it is denormal
+  (from-float F T v) (if (nan F v) (join (or u64 (shl u64 (shr T v (sub u8 (bits T) 1)) 15) 0x7FFF) (or u64 (shl u64 v (if (double? T) 11 40)) 0x8000000000000000)) (fcv f80 F v))
+  (denormal-in T v) (and u8 (ne T (shl T v 1) 0) (lt T (shl T v 1) (if (double? T) 0x0020000000000000 0x01000000)))
+  (signals x) (and u8 (nan-80 x) (eq u64 (and u64 (lo x) 0x4000000000000000) 0))
+  (load-float F T v) (seq (let x (from-float F T v)) (push-80 (if (nan-80 x) (quiet-80 x) x) (if (signals x) 1 (if (denormal-in T v) 2 0))))
+
+  ;; to memory. What the format has no number for: the indefinite
+  (nan-out T a) (if (double? T) (or u64 (shl u64 (sign a) 63) (or u64 0x7FF8000000000000 (shr u64 (lo a) 11))) (or u64 (shl u64 (sign a) 31) (or u64 0x7FC00000 (shr u64 (lo a) 40))))
+  (store F T p k) (seq (let a (nth FPR (below 0))) (let ok (held (below 0))) (let w (round (mode) (fcv F f80 a))) (let e (exc (round (mode) (fcv F f80 a))))
+                       (let z (if (and u8 ok (supported a)) (if (nan-80 a) (nan-out T a) w) (default-nan T)))
+                       (raise (if ok (rounded e) 0x41)) (tiny (denormal-in T z)) (st T p z)
+                       (set FC1 (if ok (ne T w (round 1 (fcv F f80 a))) 0)) (when k (pop)))
+  (store-whole S T p m k) (seq (let a (nth FPR (below 0))) (let ok (held (below 0))) (let w (round m (rint f80 a)))
+                               (let bad (ne u64 (exc (ftoi S f80 w)) 0)) (let e (exc (round m (rint f80 a))))
+                               (raise (if ok (if bad 1 (bit-if e 1 32)) 0x41)) (st T p (if (and u8 ok (eq u8 bad 0)) (ftoi S f80 w) (shl T 1 (sub u8 (bits T) 1))))
+                               (set FC1 (if (and u8 ok (eq u8 bad 0)) (ne u128 w (round 1 (rint f80 a))) 0)) (when k (pop)))
+
+  ;; comparisons: C0 less, C3 equal, all three where they have no order. LOUD's exceptions: any NaN's, or a signalling one's alone
+  (any-nan a b) (exc (flt f80 a b))
+  (signalling a b) (exc (feq f80 a b))
+  (compare-80 loud a b dn ok to) (seq (let less (flt f80 a b)) (let same (feq f80 a b)) (let none (eq u8 (or u8 (or u8 less same) (flt f80 b a)) 0)) (let e (loud a b))
+                                      (raise (if ok (or u64 (invalid e) (denormals (or u8 dn (or u8 (denormal-80 a) (denormal-80 b))) e a b)) 0x41))
+                                      (let empty (eq u8 ok 0)) (to ok (or u8 empty (or u8 less none)) (or u8 empty none) (or u8 empty (or u8 same none))))
+  (to-codes ok c0 c2 c3) (seq (set FC1 0) (set FC0 c0) (set FC2 c2) (set FC3 c3))
+  ;; C1 stays, but for an empty register: AMD's (CRS23-A7-X6)
+  (to-flags ok c0 c2 c3) (seq (when (eq u64 ok 0) (set FC1 0)) (set CF c0) (set PF c2) (set ZF c3) (set OF 0) (set SF 0) (set AF 0))
+
+  ;; the status word, and the tags of fnstenv's: 0 a number, 1 a zero, 2 another, 3 empty
+  (status) (or u64 (or u64 FEX (shl u64 FC0 8)) (or u64 (shl u64 FC1 9) (or u64 (shl u64 FC2 10) (or u64 (shl u64 TOP 11) (shl u64 FC3 14)))))
+  (control v) (seq (trap (ne u64 (and u64 (and u64 FEX 63) (not u64 v)) 0) "x87: an exception that is not masked is left to the next waiting instruction, which this table does not model") (set FCW (or u64 (and u64 v 0x1F3F) 0x40)))
+  (tag j) (if (held j) (if (and u8 (eq u64 (exponent (nth FPR j)) 0) (eq u64 (lo (nth FPR j)) 0)) 1
+                           (if (and u8 (lt i64 (lo (nth FPR j)) 0) (and u8 (ne u64 (exponent (nth FPR j)) 0) (ne u64 (exponent (nth FPR j)) 0x7FFF))) 0 2)) 3)
+  (tag-at j) (shl u64 (tag j) (mul u8 j 2))
+  (tags) (or u64 (or u64 (or u64 (tag-at 0) (tag-at 1)) (or u64 (tag-at 2) (tag-at 3))) (or u64 (or u64 (tag-at 4) (tag-at 5)) (or u64 (tag-at 6) (tag-at 7))))
+  (full-at t j) (shl u64 (ne u64 (and u64 (shr u64 t (mul u8 j 2)) 3) 3) j)
+  (full t) (or u64 (or u64 (or u64 (full-at t 0) (full-at t 1)) (or u64 (full-at t 2) (full-at t 3))) (or u64 (or u64 (full-at t 4) (full-at t 5)) (or u64 (full-at t 6) (full-at t 7))))
+  (store-environment p) (seq (st u32 p (or u32 0xFFFF0000 FCW)) (st u32 (add u64 p 4) (or u32 0xFFFF0000 (status))) (st u32 (add u64 p 8) (or u32 0xFFFF0000 (tags)))
+                             ;; the last instruction's address and its operand's: no processor keeps them alike
+                             (st-undef (add u64 p 12) 16))
+  (load-environment p) (seq (let c (ld u16 p)) (let s (ld u16 (add u64 p 4))) (let t (ld u16 (add u64 p 8)))
+                            (trap (ne u64 (and u64 (and u64 s 63) (not u64 c)) 0) "x87: an exception that is not masked is left to the next waiting instruction, which this table does not model")
+                            (set FCW (or u64 (and u64 c 0x1F3F) 0x40)) (set FEX (and u64 s 0x7F)) (set TOP (and u64 (shr u64 s 11) 7)) (set FTW (full t))
+                            (set FC0 (and u64 (shr u64 s 8) 1)) (set FC1 (and u64 (shr u64 s 9) 1)) (set FC2 (and u64 (shr u64 s 10) 1)) (set FC3 (and u64 (shr u64 s 14) 1)))
+  (initial) (seq (set FCW 0x37F) (set FEX 0) (set TOP 0) (set FTW 0) (set FC0 0) (set FC1 0) (set FC2 0) (set FC3 0))
+  (store-register p i) (seq (st u64 (add u64 p (add u64 28 (mul u64 i 10))) (lo (nth FPR (below i)))) (st u16 (add u64 p (add u64 36 (mul u64 i 10))) (hi (nth FPR (below i)))))
+  (load-register p top i) (set (nth FPR (and u64 (add u64 top i) 7)) (join (ld u16 (add u64 p (add u64 36 (mul u64 i 10)))) (ld u64 (add u64 p (add u64 28 (mul u64 i 10))))))
+
+  ;; the exponent of X's first bit, as a normal number has it
+  (order x) (sub i64 (if (eq u64 (exponent x) 0) 1 (exponent x)) (clz u64 (lo x)))
+  ;; fprem and fprem1: 63 of the quotient's bits or fewer at once, else fewer of them and C2. NEAR: by the quotient's nearest whole number
+  (by-quotient near a b)
+  (seq (let ok (and u64 (held (below 0)) (held (below 1)))) (let e (exc (frem f80 a b)))
+       (let far (sub i64 (order a) (order b))) (let fine (and u8 (and u8 ok (eq u64 e 0)) (eq u8 (or u8 (nan-80 a) (nan-80 b)) 0)))
+       (let numbers (and u8 fine (ne u64 (exponent b) 0x7FFF)))
+       (let part (and u8 numbers (ge i64 far 64)))
+       (let c (if part (scalb f80 b (itof f80 i64 (sub i64 far (left-out far)))) b))
+       (let w (frem f80 a c)) (let q (if numbers (fquo f80 a c) 0))
+       (let more (and u8 (and u8 near (and u8 numbers (eq u8 part 0))) (beyond (magnitude w) (magnitude c) q)))
+       (let z (if more (fsub f80 w (join (or u64 (exponent c) (and u64 (hi a) 0x8000)) (lo c))) w))
+       (let n (add u64 q more))
+       (raise (if ok (or u64 (invalid e) (denormals (or u8 (denormal-80 a) (denormal-80 b)) e a b)) 0x41))
+       (set FC1 (if part 0 (and u64 n 1))) (set FC2 part)
+       ;; where the result is no number these two stay
+       (when fine (set FC3 (if part 0 (and u64 (shr u64 n 1) 1))) (set FC0 (if part 0 (and u64 (shr u64 n 2) 1))))
+       (tiny (and u8 ok (denormal-80 z))) (fill (below 0) (if ok (settled-80 e a b z) (indefinite)) 0))
+  (left-out far) (or i64 (and i64 far 31) 32)
+  (beyond r b q) (or u8 (flt f80 (fsub f80 b r) r) (and u8 (feq f80 (fsub f80 b r) r) (and u64 q 1)))}
 
  :rows
  [;; ---- two operands: add, adc, sub, sbb, and, or, xor
@@ -485,6 +716,30 @@
                            "ROR8mi" [u8 31 ror-value ror-flags] "ROR16mi" [u16 31 ror-value ror-flags]
                            "ROR32mi" [u32 31 ror-value ror-flags] "ROR64mi" [u64 63 ror-value ror-flags]}
         [base scale index disp seg k] (rotate-memory T m (ea base scale index disp seg) k value flags))
+  (rows [T m value flags] {"ROL8m1" [u8 31 rol-value rol-flags] "ROL16m1" [u16 31 rol-value rol-flags] "ROL32m1" [u32 31 rol-value rol-flags] "ROL64m1" [u64 63 rol-value rol-flags]
+                           "ROR8m1" [u8 31 ror-value ror-flags] "ROR16m1" [u16 31 ror-value ror-flags] "ROR32m1" [u32 31 ror-value ror-flags] "ROR64m1" [u64 63 ror-value ror-flags]}
+        [base scale index disp seg] (rotate-memory T m (ea base scale index disp seg) 1 value flags))
+  (rows [T m value flags] {"ROL8mCL" [u8 31 rol-value rol-flags] "ROL16mCL" [u16 31 rol-value rol-flags] "ROL32mCL" [u32 31 rol-value rol-flags] "ROL64mCL" [u64 63 rol-value rol-flags]
+                           "ROR8mCL" [u8 31 ror-value ror-flags] "ROR16mCL" [u16 31 ror-value ror-flags] "ROR32mCL" [u32 31 ror-value ror-flags] "ROR64mCL" [u64 63 ror-value ror-flags]}
+        [base scale index disp seg] (rotate-memory T m (ea base scale index disp seg) CL value flags))
+  (rows [T m value out over] {"RCL8ri" [u8 31 rcl-value rcl-out rcl-over] "RCL16ri" [u16 31 rcl-value rcl-out rcl-over] "RCL32ri" [u32 31 rcl-value rcl-out rcl-over] "RCL64ri" [u64 63 rcl-value rcl-out rcl-over]
+                              "RCR8ri" [u8 31 rcr-value rcr-out rcr-over] "RCR16ri" [u16 31 rcr-value rcr-out rcr-over] "RCR32ri" [u32 31 rcr-value rcr-out rcr-over] "RCR64ri" [u64 63 rcr-value rcr-out rcr-over]}
+        [d a k] (let n (and u32 k m)) (let j (turns T n)) (rotate-carry T d a n j value out over))
+  (rows [T value out over] {"RCL8r1" [u8 rcl-value rcl-out rcl-over] "RCL16r1" [u16 rcl-value rcl-out rcl-over] "RCL32r1" [u32 rcl-value rcl-out rcl-over] "RCL64r1" [u64 rcl-value rcl-out rcl-over]
+                              "RCR8r1" [u8 rcr-value rcr-out rcr-over] "RCR16r1" [u16 rcr-value rcr-out rcr-over] "RCR32r1" [u32 rcr-value rcr-out rcr-over] "RCR64r1" [u64 rcr-value rcr-out rcr-over]}
+        [d a] (rotate-carry T d a 1 1 value out over))
+  (rows [T m value out over] {"RCL8rCL" [u8 31 rcl-value rcl-out rcl-over] "RCL16rCL" [u16 31 rcl-value rcl-out rcl-over] "RCL32rCL" [u32 31 rcl-value rcl-out rcl-over] "RCL64rCL" [u64 63 rcl-value rcl-out rcl-over]
+                              "RCR8rCL" [u8 31 rcr-value rcr-out rcr-over] "RCR16rCL" [u16 31 rcr-value rcr-out rcr-over] "RCR32rCL" [u32 31 rcr-value rcr-out rcr-over] "RCR64rCL" [u64 63 rcr-value rcr-out rcr-over]}
+        [d a] (let n (and u32 CL m)) (let j (turns T n)) (rotate-carry T d a n j value out over))
+  (rows [T m value out over] {"RCL8mi" [u8 31 rcl-value rcl-out rcl-over] "RCL16mi" [u16 31 rcl-value rcl-out rcl-over] "RCL32mi" [u32 31 rcl-value rcl-out rcl-over] "RCL64mi" [u64 63 rcl-value rcl-out rcl-over]
+                              "RCR8mi" [u8 31 rcr-value rcr-out rcr-over] "RCR16mi" [u16 31 rcr-value rcr-out rcr-over] "RCR32mi" [u32 31 rcr-value rcr-out rcr-over] "RCR64mi" [u64 63 rcr-value rcr-out rcr-over]}
+        [base scale index disp seg k] (let n (and u32 k m)) (let j (turns T n)) (rotate-carry-memory T (ea base scale index disp seg) n j value out over))
+  (rows [T value out over] {"RCL8m1" [u8 rcl-value rcl-out rcl-over] "RCL16m1" [u16 rcl-value rcl-out rcl-over] "RCL32m1" [u32 rcl-value rcl-out rcl-over] "RCL64m1" [u64 rcl-value rcl-out rcl-over]
+                              "RCR8m1" [u8 rcr-value rcr-out rcr-over] "RCR16m1" [u16 rcr-value rcr-out rcr-over] "RCR32m1" [u32 rcr-value rcr-out rcr-over] "RCR64m1" [u64 rcr-value rcr-out rcr-over]}
+        [base scale index disp seg] (rotate-carry-memory T (ea base scale index disp seg) 1 1 value out over))
+  (rows [T m value out over] {"RCL8mCL" [u8 31 rcl-value rcl-out rcl-over] "RCL16mCL" [u16 31 rcl-value rcl-out rcl-over] "RCL32mCL" [u32 31 rcl-value rcl-out rcl-over] "RCL64mCL" [u64 63 rcl-value rcl-out rcl-over]
+                              "RCR8mCL" [u8 31 rcr-value rcr-out rcr-over] "RCR16mCL" [u16 31 rcr-value rcr-out rcr-over] "RCR32mCL" [u32 31 rcr-value rcr-out rcr-over] "RCR64mCL" [u64 63 rcr-value rcr-out rcr-over]}
+        [base scale index disp seg] (let n (and u32 CL m)) (let j (turns T n)) (rotate-carry-memory T (ea base scale index disp seg) n j value out over))
   (rows [T value out] {"SHLD32rri8" [u32 shld-value shld-out] "SHLD64rri8" [u64 shld-value shld-out]
                        "SHRD32rri8" [u32 shrd-value shrd-out] "SHRD64rri8" [u64 shrd-value shrd-out]}
         [d a b k] (double T d a b k value out))
@@ -494,6 +749,9 @@
   (rows [T value out] {"SHLD32mri8" [u32 shld-value shld-out] "SHLD64mri8" [u64 shld-value shld-out]
                        "SHRD32mri8" [u32 shrd-value shrd-out] "SHRD64mri8" [u64 shrd-value shrd-out]}
         [base scale index disp seg b k] (double-memory T (ea base scale index disp seg) b k value out))
+  (rows [T value out] {"SHLD32mrCL" [u32 shld-value shld-out] "SHLD64mrCL" [u64 shld-value shld-out]
+                       "SHRD32mrCL" [u32 shrd-value shrd-out] "SHRD64mrCL" [u64 shrd-value shrd-out]}
+        [base scale index disp seg b] (double-memory T (ea base scale index disp seg) b CL value out))
 
   ;; ---- single bits
   (rows [T] {"BT16rr" [u16] "BT16ri8" [u16] "BT32rr" [u32] "BT32ri8" [u32] "BT64rr" [u64] "BT64ri8" [u64]} [a n] (bit-flags T a n))
@@ -536,6 +794,12 @@
         [d a] (let r (op T a)) (set d r) (set CF (eq T a 0)) (set ZF (eq T r 0)) (undef OF SF AF PF))
   (rows [T] {"POPCNT16rr" [u16] "POPCNT32rr" [u32] "POPCNT64rr" [u64]}
         [d a] (set d (popcnt T a)) (set ZF (eq T a 0)) (set CF 0) (set OF 0) (set SF 0) (set AF 0) (set PF 0))
+  (rows [T op] {"TZCNT16rm" [u16 ctz] "TZCNT32rm" [u32 ctz] "TZCNT64rm" [u64 ctz] "LZCNT16rm" [u16 clz] "LZCNT32rm" [u32 clz] "LZCNT64rm" [u64 clz]}
+        [d base scale index disp seg]
+        (let a (ld T (ea base scale index disp seg))) (let r (op T a)) (set d r) (set CF (eq T a 0)) (set ZF (eq T r 0)) (undef OF SF AF PF))
+  (rows [T] {"POPCNT16rm" [u16] "POPCNT32rm" [u32] "POPCNT64rm" [u64]}
+        [d base scale index disp seg] (let a (ld T (ea base scale index disp seg)))
+        (set d (popcnt T a)) (set ZF (eq T a 0)) (set CF 0) (set OF 0) (set SF 0) (set AF 0) (set PF 0))
 
   ;; ---- products and quotients
   (rows [S] {"IMUL16rr" [i16] "IMUL32rr" [i32]} [d a b] (imul S d a b))
@@ -572,6 +836,15 @@
        (let b (ld u32 (ea base scale index disp seg))) (divide-signed u32 i32 (or u64 (shl u64 EDX 32) EAX) b EAX EDX))
   (row ["IDIV64m"] [base scale index disp seg] (divide-signed-64 (ld u64 (ea base scale index disp seg))))
 
+  ;; ---- compare and exchange: of registers, but for 32 bits, whose write back when they are unequal is the vendor's (doc/core/SPEC.md §46.3); 8 bytes
+  (row ["CMPXCHG8rr"] [d b] (cmpxchg-register u8 AL d b))
+  (row ["CMPXCHG16rr"] [d b] (cmpxchg-register u16 AX d b))
+  (row ["CMPXCHG64rr"] [d b] (cmpxchg-register u64 RAX d b))
+  (row ["CMPXCHG8B"] [base scale index disp seg]
+       (let q (ea base scale index disp seg)) (let a (ld u64 q)) (let c (wide-64 EDX EAX)) (st u64 q (if (eq u64 a c) (wide-64 ECX EBX) a)) (found-8 a c))
+  (row ["CMPXCHG8B"] [base scale index disp seg] {:mods [lock]}
+       (let c (wide-64 EDX EAX)) (let a (cas u64 seq_cst (ea base scale index disp seg) c (wide-64 ECX EBX))) (found-8 a c))
+
   ;; ---- the stack and control
   (row ["PUSH64r" "PUSH64rmr" "PUSH64i8" "PUSH64i32"] [a] (push a))
   (row ["PUSH64rmm"] [base scale index disp seg] (let v (ld u64 (ea base scale index disp seg))) (push v))
@@ -582,6 +855,14 @@
   (row ["POP64rmm"] [ESP scale index disp seg]
        (let v (ld u64 RSP)) (st u64 (ea ESP scale index (add u64 disp 8) seg) v) (set RSP (add u64 RSP 8)))
   (row ["POP64rmm"] [base scale index disp seg] (let v (ld u64 RSP)) (st u64 (ea base scale index disp seg) v) (set RSP (add u64 RSP 8)))
+  (row ["PUSH16r" "PUSH16rmr" "PUSH16i" "PUSH16i8"] [a] (push-16 a))
+  (row ["PUSH16rmm"] [base scale index disp seg] (let v (ld u16 (ea base scale index disp seg))) (push-16 v))
+  (row ["POP16r" "POP16rmr"] [d] (let v (ld u16 RSP)) (set RSP (add u64 RSP 2)) (set d v))
+  (row ["POP16rmm"] [RSP scale index disp seg]
+       (let v (ld u16 RSP)) (st u16 (ea RSP scale index (add u64 disp 2) seg) v) (set RSP (add u64 RSP 2)))
+  (row ["POP16rmm"] [ESP scale index disp seg]
+       (let v (ld u16 RSP)) (st u16 (ea ESP scale index (add u64 disp 2) seg) v) (set RSP (add u64 RSP 2)))
+  (row ["POP16rmm"] [base scale index disp seg] (let v (ld u16 RSP)) (st u16 (ea base scale index disp seg) v) (set RSP (add u64 RSP 2)))
   (row ["LEAVE64"] [] (let v (ld u64 RBP)) (set RSP (add u64 RBP 8)) (set RBP v))
   (row ["JCC_1" "JCC_4"] [to c] (br (cc c) to))
   (row ["JRCXZ"] [to] (br (eq u64 RCX 0) to))
@@ -616,6 +897,21 @@
   (row ["SCASB"] [RDI] (let b (ld u8 RDI)) (test u8 AL b sub sub-flags) (set RDI (add u64 RDI (step u8))))
   (row ["SCASB"] [RDI] {:mods [repne]} (scas u8 AL ne))
   (row ["SCASB"] [RDI] {:mods [rep]} (scas u8 AL eq))
+  (row ["SCASW"] [RDI] (scas-one u16 AX))
+  (row ["SCASL"] [RDI] (scas-one u32 EAX))
+  (row ["SCASQ"] [RDI] (scas-one u64 RAX))
+  (row ["SCASW"] [RDI] {:mods [repne]} (scas u16 AX ne))
+  (row ["SCASL"] [RDI] {:mods [repne]} (scas u32 EAX ne))
+  (row ["SCASQ"] [RDI] {:mods [repne]} (scas u64 RAX ne))
+  (row ["SCASW"] [RDI] {:mods [rep]} (scas u16 AX eq))
+  (row ["SCASL"] [RDI] {:mods [rep]} (scas u32 EAX eq))
+  (row ["SCASQ"] [RDI] {:mods [rep]} (scas u64 RAX eq))
+  (row ["LODSB"] [RSI seg] (lods u8 AL seg))
+  (row ["LODSW"] [RSI seg] (lods u16 AX seg))
+  (row ["LODSL"] [RSI seg] (lods u32 EAX seg))
+  (row ["LODSQ"] [RSI seg] (lods u64 RAX seg))
+  (rows [T] {"CMPSB" [u8] "CMPSW" [u16] "CMPSL" [u32] "CMPSQ" [u64]} [RDI RSI seg]
+        (let a (ld T (add u64 seg RSI))) (let b (ld T RDI)) (sub-flags T a b (sub T a b)) (set RDI (add u64 RDI (step T))) (set RSI (add u64 RSI (step T))))
   (rows [T] {"CMPSB" [u8] "CMPSW" [u16] "CMPSL" [u32] "CMPSQ" [u64]} [RDI RSI seg] {:mods [rep]} (cmps T seg eq))
   (rows [T] {"CMPSB" [u8] "CMPSW" [u16] "CMPSL" [u32] "CMPSQ" [u64]} [RDI RSI seg] {:mods [repne]} (cmps T seg ne))
 
@@ -634,6 +930,8 @@
   (row ["TRAP"] [] (trap 1 "an undefined instruction"))
   ;; its flow (test/core/kernel/mach-flow.edn) says what follows it in the text, the next instruction; that it traps is its meaning, here
   (row ["HLT"] [] (trap 1 "a privileged instruction"))
+  ;; what a linker puts between functions, and so what follows a last call that does not come back
+  (row ["INT3"] [] (trap 1 "a breakpoint"))
   (row ["SYSCALL"] [] (refuse "a system call"))
 
   ;; ---- vector registers: moves. A load of a part clears the rest, a move of a part from a register leaves it
@@ -664,7 +962,7 @@
        (set d (or u32 (or u32 (shl u32 (shr u32 (word a 3) 31) 3) (shl u32 (shr u32 (word a 2) 31) 2))
                   (or u32 (shl u32 (shr u32 (word a 1) 31) 1) (shr u32 (word a 0) 31)))))
 
-  ;; ---- vector registers: logic, packed integers of 32 and 64 bits, shuffles. Those of 8 and 16 bits have no row
+  ;; ---- vector registers: logic, packed integers of 32 and 64 bits, shuffles
   (rows [op] {"ANDPSrr" [and-128] "ANDPDrr" [and-128] "PANDrr" [and-128] "ANDNPSrr" [andn-128] "ANDNPDrr" [andn-128] "PANDNrr" [andn-128]
               "ORPSrr" [or-128] "ORPDrr" [or-128] "PORrr" [or-128] "XORPSrr" [xor-128] "XORPDrr" [xor-128] "PXORrr" [xor-128]
               "PADDDrr" [padd-d] "PSUBDrr" [psub-d] "PCMPEQDrr" [pcmpeq-d] "PCMPGTDrr" [pcmpgt-d] "PADDQrr" [padd-q] "PSUBQrr" [psub-q]
@@ -690,6 +988,63 @@
   (rows [op] {"PSLLQri" [psll-64] "PSRLQri" [psrl-64]} [d a n] (set d (join (op (hi a) n) (op (lo a) n))))
   (rows [op] {"PSLLDQri" [shl] "PSRLDQri" [shr]} [d a n]
         (set d (if (gt u32 n 15) (wide u64 0) (op u128 a (mul u32 (and u32 n 15) 8)))))
+
+  ;; ---- vector registers: packed integers of 8 and 16 bits, and shifts by a register's count
+  (rows [op T] {"PADDBrr" [lanes-add u8] "PADDWrr" [lanes-add u16] "PSUBBrr" [lanes-sub u8] "PSUBWrr" [lanes-sub u16]
+                "PADDSBrr" [lanes-adds u8] "PADDSWrr" [lanes-adds u16] "PSUBSBrr" [lanes-subs u8] "PSUBSWrr" [lanes-subs u16]
+                "PADDUSBrr" [lanes-addus u8] "PADDUSWrr" [lanes-addus u16] "PSUBUSBrr" [lanes-subus u8] "PSUBUSWrr" [lanes-subus u16]
+                "PAVGBrr" [lanes-avg u8] "PAVGWrr" [lanes-avg u16] "PCMPEQBrr" [lanes-eq u8] "PCMPEQWrr" [lanes-eq u16]
+                "PCMPGTBrr" [lanes-gt u8] "PCMPGTWrr" [lanes-gt u16] "PMINUBrr" [lanes-minu u8] "PMAXUBrr" [lanes-maxu u8]
+                "PMINSWrr" [lanes-mins u16] "PMAXSWrr" [lanes-maxs u16]}
+        [d a b] (set d (lanes op T a b)))
+  (rows [op T] {"PADDBrm" [lanes-add u8] "PADDWrm" [lanes-add u16] "PSUBBrm" [lanes-sub u8] "PSUBWrm" [lanes-sub u16]
+                "PADDSBrm" [lanes-adds u8] "PADDSWrm" [lanes-adds u16] "PSUBSBrm" [lanes-subs u8] "PSUBSWrm" [lanes-subs u16]
+                "PADDUSBrm" [lanes-addus u8] "PADDUSWrm" [lanes-addus u16] "PSUBUSBrm" [lanes-subus u8] "PSUBUSWrm" [lanes-subus u16]
+                "PAVGBrm" [lanes-avg u8] "PAVGWrm" [lanes-avg u16] "PCMPEQBrm" [lanes-eq u8] "PCMPEQWrm" [lanes-eq u16]
+                "PCMPGTBrm" [lanes-gt u8] "PCMPGTWrm" [lanes-gt u16] "PMINUBrm" [lanes-minu u8] "PMAXUBrm" [lanes-maxu u8]
+                "PMINSWrm" [lanes-mins u16] "PMAXSWrm" [lanes-maxs u16]}
+        [d a base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (set d (lanes op T a b)))
+  (rows [op T] {"PUNPCKLBWrr" [low-lanes u8] "PUNPCKLWDrr" [low-lanes u16] "PUNPCKHBWrr" [high-lanes u8] "PUNPCKHWDrr" [high-lanes u16]}
+        [d a b] (set d (op T a b)))
+  (rows [op T] {"PUNPCKLBWrm" [low-lanes u8] "PUNPCKLWDrm" [low-lanes u16] "PUNPCKHBWrm" [high-lanes u8] "PUNPCKHWDrm" [high-lanes u16]}
+        [d a base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (set d (op T a b)))
+  (rows [T l h together] {"PACKSSWBrr" [u16 0xFF80FF80FF80FF80 0x007F007F007F007F quarters-together]
+                          "PACKUSWBrr" [u16 0 0x00FF00FF00FF00FF quarters-together]
+                          "PACKSSDWrr" [u32 0xFFFF8000FFFF8000 0x00007FFF00007FFF halves-together]}
+        [d a b] (pack T d a b l h together))
+  (rows [T l h together] {"PACKSSWBrm" [u16 0xFF80FF80FF80FF80 0x007F007F007F007F quarters-together]
+                          "PACKUSWBrm" [u16 0 0x00FF00FF00FF00FF quarters-together]
+                          "PACKSSDWrm" [u32 0xFFFF8000FFFF8000 0x00007FFF00007FFF halves-together]}
+        [d a base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (pack T d a b l h together))
+  (rows [op S] {"PMULLWrr" [product-low u16] "PMULHWrr" [product-high i16] "PMULHUWrr" [product-high u16]}
+        [d a b] (set d (lanes-mul op S a b)))
+  (rows [op S] {"PMULLWrm" [product-low u16] "PMULHWrm" [product-high i16] "PMULHUWrm" [product-high u16]}
+        [d a base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (set d (lanes-mul op S a b)))
+  (rows [op] {"PMADDWDrr" [pmaddwd] "PSADBWrr" [psadbw]}
+        [d a b] (set d (op a b)))
+  (rows [op] {"PMADDWDrm" [pmaddwd] "PSADBWrm" [psadbw]}
+        [d a base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (set d (op a b)))
+  (rows [by op] {"PSLLWri" [halves-by psll-16] "PSRLWri" [halves-by psrl-16] "PSRAWri" [halves-by psra-16]}
+        [d a n] (by op d a n))
+  (rows [by op] {"PSLLWrr" [halves-by psll-16] "PSRLWrr" [halves-by psrl-16] "PSRAWrr" [halves-by psra-16] "PSLLDrr" [words-by psll-32]
+                 "PSRLDrr" [words-by psrl-32] "PSRADrr" [words-by psra-32] "PSLLQrr" [halves-by psll-64] "PSRLQrr" [halves-by psrl-64]}
+        [d a b] (let n (count-of b)) (by op d a n))
+  (rows [by op] {"PSLLWrm" [halves-by psll-16] "PSRLWrm" [halves-by psrl-16] "PSRAWrm" [halves-by psra-16] "PSLLDrm" [words-by psll-32]
+                 "PSRLDrm" [words-by psrl-32] "PSRADrm" [words-by psra-32] "PSLLQrm" [halves-by psll-64] "PSRLQrm" [halves-by psrl-64]}
+        [d a base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (let n (count-of b)) (by op d a n))
+  (row ["PMOVMSKBrr"] [d a] (set d (or u32 (shl u32 (eight-tops (hi a)) 8) (eight-tops (lo a)))))
+  (row ["PEXTRWrri"] [d a n] (set d (lane u16 (if (and u32 n 4) (hi a) (lo a)) n)))
+  (row ["PINSRWrri"] [d a b n] (set d (if (and u32 n 4) (join (lane-put (hi a) b n) (lo a)) (join (hi a) (lane-put (lo a) b n)))))
+  (row ["PINSRWrmi"] [d a base scale index disp seg n]
+       (let b (ld u16 (ea base scale index disp seg))) (set d (if (and u32 n 4) (join (lane-put (hi a) b n) (lo a)) (join (hi a) (lane-put (lo a) b n)))))
+  (row ["PSHUFLWri"] [d a n] (set d (join (hi a) (shuffle-four (lo a) n))))
+  (row ["PSHUFHWri"] [d a n] (set d (join (shuffle-four (hi a) n) (lo a))))
+  (row ["PSHUFLWmi"] [d base scale index disp seg n]
+       (let p (ea base scale index disp seg)) (aligned p) (let a (ld u128 p)) (set d (join (hi a) (shuffle-four (lo a) n))))
+  (row ["PSHUFHWmi"] [d base scale index disp seg n]
+       (let p (ea base scale index disp seg)) (aligned p) (let a (ld u128 p)) (set d (join (shuffle-four (hi a) n) (lo a))))
+  (row ["MOVNTDQmr" "MOVNTPSmr" "MOVNTPDmr"] [base scale index disp seg a] (let p (ea base scale index disp seg)) (aligned p) (st u128 p a))
+  (rows [T] {"MOVNTImr" [u32] "MOVNTI_64mr" [u64]} [base scale index disp seg a] (st T (ea base scale index disp seg) a))
 
   ;; ---- floats: scalar ones leave the rest of the first operand
   (rows [op F T] {"ADDSDrr_Int" [fadd f64 u64] "SUBSDrr_Int" [fsub f64 u64] "MULSDrr_Int" [fmul f64 u64] "DIVSDrr_Int" [fdiv f64 u64]
@@ -740,22 +1095,133 @@
   (row ["CVTDQ2PDrr"] [d a] (set d (join (itof f64 i32 (word a 1)) (itof f64 i32 (word a 0)))))
   (row ["CVTDQ2PSrr"] [d a] (set d (join (pair (itof f32 i32 (word a 3)) (itof f32 i32 (word a 2))) (pair (itof f32 i32 (word a 1)) (itof f32 i32 (word a 0))))))
   (row ["CVTTPD2DQrr"] [d a] (let y (hi a)) (let x (lo a)) (set d (join 0 (pair (to-int f64 u64 y) (to-int f64 u64 x)))))
+  (rows [op] {"MINPDrr" [least] "MAXPDrr" [greatest]}
+        [d a b] (chosen-doubles op d a b))
+  (rows [op] {"MINPDrm" [least] "MAXPDrm" [greatest]}
+        [d a base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (chosen-doubles op d a b))
+  (rows [op] {"MINPSrr" [least] "MAXPSrr" [greatest]}
+        [d a b] (chosen-singles op d a b))
+  (rows [op] {"MINPSrm" [least] "MAXPSrm" [greatest]}
+        [d a base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (chosen-singles op d a b))
+  (rows [op] {"SQRTPDr" [root-doubles] "SQRTPSr" [root-singles]} [d a] (op d a))
+  (rows [op] {"SQRTPDm" [root-doubles] "SQRTPSm" [root-singles]} [d base scale index disp seg]
+        (let p (ea base scale index disp seg)) (aligned p) (let a (ld u128 p)) (op d a))
+  (rows [op] {"CMPPDrri" [masks-doubles] "CMPPSrri" [masks-singles]} [d a b n] (op d a b n))
+  (rows [op] {"CMPPDrmi" [masks-doubles] "CMPPSrmi" [masks-singles]} [d a base scale index disp seg n]
+        (let p (ea base scale index disp seg)) (aligned p) (let b (ld u128 p)) (op d a b n))
+  (rows [op way] {"CVTPS2DQrr" [ints-of-singles nearest] "CVTTPS2DQrr" [ints-of-singles cut] "CVTPD2DQrr" [ints-of-doubles nearest]} [d a] (op way d a))
+  (rows [op way] {"CVTPS2DQrm" [ints-of-singles nearest] "CVTTPS2DQrm" [ints-of-singles cut] "CVTPD2DQrm" [ints-of-doubles nearest]
+                  "CVTTPD2DQrm" [ints-of-doubles cut]}
+        [d base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let a (ld u128 p)) (op way d a))
+  (row ["CVTPS2PDrm"] [d base scale index disp seg] (let z (ld u64 (ea base scale index disp seg))) (let y (shr u64 z 32)) (let x (cv u32 z)) (set d (join (widened y) (widened x))))
+  (row ["CVTPD2PSrm"] [d base scale index disp seg]
+       (let p (ea base scale index disp seg)) (aligned p) (let a (ld u128 p)) (let y (hi a)) (let x (lo a)) (set d (join 0 (pair (narrowed y) (narrowed x)))))
+  (row ["CVTDQ2PDrm"] [d base scale index disp seg] (let z (ld u64 (ea base scale index disp seg))) (set d (join (itof f64 i32 (shr i64 z 32)) (itof f64 i32 (cv i32 z)))))
+  (row ["CVTDQ2PSrm"] [d base scale index disp seg] (let p (ea base scale index disp seg)) (aligned p) (let a (ld u128 p)) (singles-of-ints d a))
   (row ["LDMXCSR" "STMXCSR"] [_ _ _ _ _] (refuse "the mode and the flags of floating-point operations are not held"))
 
-  ;; ---- x87: refused until where its registers are is decided (doc/core/SPEC.md §46.4)
-  (row ["ABS_F" "CHS_F" "F2XM1" "FCOMPP" "FCOS" "FDECSTP" "FINCSTP" "FLDL2E" "FLDL2T" "FLDLG2" "FLDLN2" "FLDPI" "FNCLEX" "FNINIT" "FNOP"
-        "FNSTSW16r" "FPATAN" "FPREM" "FPREM1" "FPTAN" "FRNDINT" "FSCALE" "FSIN" "FSINCOS" "FXTRACT" "FYL2X" "FYL2XP1" "LD_F0" "LD_F1"
-        "SQRT_F" "TST_F" "UCOM_FPPr" "WAIT" "XAM_F"]
-       [] (refuse "x87: its register stack is not decided"))
-  (row ["ADD_FPrST0" "ADD_FST0r" "ADD_FrST0" "CMOVBE_F" "CMOVB_F" "CMOVE_F" "CMOVNBE_F" "CMOVNB_F" "CMOVNE_F" "CMOVNP_F" "CMOVP_F"
-        "COMP_FST0r" "COM_FIPr" "COM_FIr" "COM_FST0r" "DIVR_FPrST0" "DIVR_FST0r" "DIVR_FrST0" "DIV_FPrST0" "DIV_FST0r" "DIV_FrST0" "FFREE"
-        "FFREEP" "LD_Frr" "MUL_FPrST0" "MUL_FST0r" "MUL_FrST0" "ST_FPrr" "ST_Frr" "SUBR_FPrST0" "SUBR_FST0r" "SUBR_FrST0" "SUB_FPrST0"
-        "SUB_FST0r" "SUB_FrST0" "UCOM_FIPr" "UCOM_FIr" "UCOM_FPr" "UCOM_Fr" "XCH_F"]
-       [_] (refuse "x87: its register stack is not decided"))
-  (row ["ADD_F32m" "ADD_F64m" "ADD_FI16m" "ADD_FI32m" "DIVR_F32m" "DIVR_F64m" "DIVR_FI16m" "DIVR_FI32m" "DIV_F32m" "DIV_F64m" "DIV_FI16m"
-        "DIV_FI32m" "FBLDm" "FBSTPm" "FCOM32m" "FCOM64m" "FCOMP32m" "FCOMP64m" "FICOM16m" "FICOM32m" "FICOMP16m" "FICOMP32m" "FLDCW16m"
-        "FLDENVm" "FNSTCW16m" "FNSTSWm" "FRSTORm" "FSAVEm" "FSTENVm" "ILD_F16m" "ILD_F32m" "ILD_F64m" "ISTT_FP16m" "ISTT_FP32m"
-        "ISTT_FP64m" "IST_F16m" "IST_F32m" "IST_FP16m" "IST_FP32m" "IST_FP64m" "LD_F32m" "LD_F64m" "LD_F80m" "MUL_F32m" "MUL_F64m"
-        "MUL_FI16m" "MUL_FI32m" "ST_F32m" "ST_F64m" "ST_FP32m" "ST_FP64m" "ST_FP80m" "SUBR_F32m" "SUBR_F64m" "SUBR_FI16m" "SUBR_FI32m"
-        "SUB_F32m" "SUB_F64m" "SUB_FI16m" "SUB_FI32m"]
-       [_ _ _ _ _] (refuse "x87: its register stack is not decided"))]}
+  ;; ---- x87 (doc/core/SPEC.md §46.4)
+  (row ["FNOP" "WAIT"] [])
+  (row ["LD_F0"] [] (push-80 (join 0 0) 0))
+  (row ["LD_F1"] [] (push-80 (join 0x3FFF 0x8000000000000000) 0))
+  ;; a constant by its exponent, its significand cut off, and whether that is rounded up to the nearest
+  (rows [e s n] {"FLDPI" [0x4000 0xC90FDAA22168C234 1] "FLDL2E" [0x3FFF 0xB8AA3B295C17F0BB 1] "FLDL2T" [0x4000 0xD49A784BCD1B8AFE 0]
+                 "FLDLG2" [0x3FFD 0x9A209A84FBCFF798 1] "FLDLN2" [0x3FFE 0xB17217F7D1CF79AB 1]}
+        [] (push-80 (join e (add u64 s (if (eq u64 (rc) 0) n (eq u64 (rc) 2)))) 0))
+  (rows [F T] {"LD_F32m" [f32 u32] "LD_F64m" [f64 u64]} [base scale index disp seg] (let v (ld T (ea base scale index disp seg))) (load-float F T v))
+  (row ["LD_F80m"] [base scale index disp seg] (let p (ea base scale index disp seg)) (let v (join (ld u16 (add u64 p 8)) (ld u64 p))) (push-80 v 0))
+  (rows [S] {"ILD_F16m" [i16] "ILD_F32m" [i32] "ILD_F64m" [i64]} [base scale index disp seg] (let v (ld S (ea base scale index disp seg))) (push-80 (itof f80 S v) 0))
+  (row ["LD_Frr"] [i] (let ok (held (below i))) (push-80 (if ok (nth FPR (below i)) (indefinite)) (if ok 0 0x41)) (when (eq u64 ok 0) (set FC1 0)))
+  (rows [F T k] {"ST_F32m" [f32 u32 0] "ST_F64m" [f64 u64 0] "ST_FP32m" [f32 u32 1] "ST_FP64m" [f64 u64 1]}
+        [base scale index disp seg] (let p (ea base scale index disp seg)) (store F T p k))
+  (row ["ST_FP80m"] [base scale index disp seg]
+       (let p (ea base scale index disp seg)) (let ok (held (below 0))) (let z (if ok (nth FPR (below 0)) (indefinite)))
+       (raise (if ok 0 0x41)) (st u64 p (lo z)) (st u16 (add u64 p 8) (hi z)) (set FC1 0) (pop))
+  (rows [S T m k] {"IST_F16m" [i16 u16 mode 0] "IST_F32m" [i32 u32 mode 0] "IST_FP16m" [i16 u16 mode 1] "IST_FP32m" [i32 u32 mode 1] "IST_FP64m" [i64 u64 mode 1]
+                   "ISTT_FP16m" [i16 u16 toward-zero 1] "ISTT_FP32m" [i32 u32 toward-zero 1] "ISTT_FP64m" [i64 u64 toward-zero 1]}
+        [base scale index disp seg] (let p (ea base scale index disp seg)) (store-whole S T p (m) k))
+  (rows [k] {"ST_Frr" [0] "ST_FPrr" [1]} [i]
+        (let ok (held (below 0))) (raise (if ok 0 0x41)) (set FC1 0) (fill (below i) (if ok (nth FPR (below 0)) (indefinite)) k))
+  (row ["XCH_F"] [i]
+       (let a (if (held (below 0)) (nth FPR (below 0)) (indefinite))) (let b (if (held (below i)) (nth FPR (below i)) (indefinite)))
+       (raise (if (and u64 (held (below 0)) (held (below i))) 0 0x41)) (set FC1 0)
+       (set (nth FPR (below 0)) b) (set (nth FPR (below i)) a) (set FTW (or u64 FTW (or u64 (shl u64 1 (below 0)) (shl u64 1 (below i))))))
+
+  (rows [op way flags] {"ADD_FST0r" [plus straight rounded] "MUL_FST0r" [times straight rounded] "SUB_FST0r" [minus straight rounded] "SUBR_FST0r" [minus turned rounded]
+                        "DIV_FST0r" [over straight rounded-0] "DIVR_FST0r" [over turned rounded-0]}
+        [i] (let a (nth FPR (below 0))) (let b (nth FPR (below i))) (way op (below 0) a b 0 (and u64 (held (below 0)) (held (below i))) flags 0))
+  (rows [op way flags k]
+        {"ADD_FrST0" [plus straight rounded 0] "MUL_FrST0" [times straight rounded 0] "SUB_FrST0" [minus straight rounded 0] "SUBR_FrST0" [minus turned rounded 0]
+         "DIV_FrST0" [over straight rounded-0 0] "DIVR_FrST0" [over turned rounded-0 0]
+         "ADD_FPrST0" [plus straight rounded 1] "MUL_FPrST0" [times straight rounded 1] "SUB_FPrST0" [minus straight rounded 1] "SUBR_FPrST0" [minus turned rounded 1]
+         "DIV_FPrST0" [over straight rounded-0 1] "DIVR_FPrST0" [over turned rounded-0 1]}
+        [i] (let a (nth FPR (below i))) (let b (nth FPR (below 0))) (way op (below i) a b 0 (and u64 (held (below 0)) (held (below i))) flags k))
+  (rows [op way flags F T]
+        {"ADD_F32m" [plus straight rounded f32 u32] "ADD_F64m" [plus straight rounded f64 u64] "MUL_F32m" [times straight rounded f32 u32] "MUL_F64m" [times straight rounded f64 u64]
+         "SUB_F32m" [minus straight rounded f32 u32] "SUB_F64m" [minus straight rounded f64 u64] "SUBR_F32m" [minus turned rounded f32 u32] "SUBR_F64m" [minus turned rounded f64 u64]
+         "DIV_F32m" [over straight rounded-0 f32 u32] "DIV_F64m" [over straight rounded-0 f64 u64] "DIVR_F32m" [over turned rounded-0 f32 u32] "DIVR_F64m" [over turned rounded-0 f64 u64]}
+        [base scale index disp seg] (let v (ld T (ea base scale index disp seg))) (let a (nth FPR (below 0))) (let b (from-float F T v))
+        (way op (below 0) a b (denormal-in T v) (held (below 0)) flags 0))
+  (rows [op way flags S]
+        {"ADD_FI16m" [plus straight rounded i16] "ADD_FI32m" [plus straight rounded i32] "MUL_FI16m" [times straight rounded i16] "MUL_FI32m" [times straight rounded i32]
+         "SUB_FI16m" [minus straight rounded i16] "SUB_FI32m" [minus straight rounded i32] "SUBR_FI16m" [minus turned rounded i16] "SUBR_FI32m" [minus turned rounded i32]
+         "DIV_FI16m" [over straight rounded-0 i16] "DIV_FI32m" [over straight rounded-0 i32] "DIVR_FI16m" [over turned rounded-0 i16] "DIVR_FI32m" [over turned rounded-0 i32]}
+        [base scale index disp seg] (let v (ld S (ea base scale index disp seg))) (let a (nth FPR (below 0))) (let b (itof f80 S v))
+        (way op (below 0) a b 0 (held (below 0)) flags 0))
+  (rows [op flags] {"SQRT_F" [root-of rounded] "FRNDINT" [integral whole]} [] (let a (nth FPR (below 0))) (arith op (below 0) a a 0 (held (below 0)) flags 0))
+  (row ["FSCALE"] [] (let a (nth FPR (below 0))) (let b (nth FPR (below 1))) (arith scaled (below 0) a b 0 (and u64 (held (below 0)) (held (below 1))) rounded 0))
+  (rows [near] {"FPREM" [0] "FPREM1" [1]} [] (let a (nth FPR (below 0))) (let b (nth FPR (below 1))) (by-quotient near a b))
+  (rows [f] {"CHS_F" [negated] "ABS_F" [magnitude]} []
+        (let a (nth FPR (below 0))) (let ok (held (below 0))) (raise (if ok 0 0x41)) (set FC1 0) (fill (below 0) (if ok (f a) (indefinite)) 0))
+  ;; the exponent below, the significand above it. Of a zero the exponent is an infinity
+  (row ["FXTRACT"] []
+       (let a (nth FPR (below 0))) (let r (below 7)) (let ok (and u64 (held (below 0)) (eq u64 (held r) 0))) (let special (eq u64 (exponent a) 0x7FFF)) (let zero (and u8 (eq u64 (exponent a) 0) (eq u64 (lo a) 0)))
+       (let nan (nan-80 a)) (let bad (eq u8 (supported a) 0))
+       (raise (if ok (if bad 1 (if nan (signals a) (if zero 4 (if (denormal-80 a) 2 0)))) 0x41))
+       (set FC1 (if (held (below 0)) (held r) 0))
+       (let keep (or u8 bad (or u8 special zero)))
+       (let whole (if (and u8 ok (eq u8 bad 0)) (if nan (quiet-80 a) (if keep a (join (or u64 0x3FFF (and u64 (hi a) 0x8000)) (shl u64 (lo a) (clz u64 (lo a)))))) (indefinite)))
+       (let power (if (and u8 ok (eq u8 bad 0)) (if nan (quiet-80 a) (if special (magnitude a) (if zero (join 0xFFFF 0x8000000000000000) (itof f80 i64 (sub i64 (order a) 0x3FFF))))) (indefinite)))
+       (set (nth FPR (below 0)) power) (set (nth FPR r) whole) (set TOP r) (set FTW (or u64 FTW (or u64 (shl u64 1 (below 0)) (shl u64 1 r)))))
+
+  (rows [loud k] {"COM_FST0r" [any-nan 0] "COMP_FST0r" [any-nan 1] "UCOM_Fr" [signalling 0] "UCOM_FPr" [signalling 1]}
+        [i] (let a (nth FPR (below 0))) (let b (nth FPR (below i))) (compare-80 loud a b 0 (and u64 (held (below 0)) (held (below i))) to-codes) (when k (pop)))
+  (rows [loud] {"FCOMPP" [any-nan] "UCOM_FPPr" [signalling]}
+        [] (let a (nth FPR (below 0))) (let b (nth FPR (below 1))) (compare-80 loud a b 0 (and u64 (held (below 0)) (held (below 1))) to-codes)
+        (set FTW (and u64 FTW (not u64 (or u64 (shl u64 1 (below 0)) (shl u64 1 (below 1)))))) (set TOP (below 2)))
+  (rows [F T k] {"FCOM32m" [f32 u32 0] "FCOM64m" [f64 u64 0] "FCOMP32m" [f32 u32 1] "FCOMP64m" [f64 u64 1]}
+        [base scale index disp seg] (let v (ld T (ea base scale index disp seg))) (let a (nth FPR (below 0))) (let b (from-float F T v))
+        (compare-80 any-nan a b (denormal-in T v) (held (below 0)) to-codes) (when k (pop)))
+  (rows [S k] {"FICOM16m" [i16 0] "FICOM32m" [i32 0] "FICOMP16m" [i16 1] "FICOMP32m" [i32 1]}
+        [base scale index disp seg] (let v (ld S (ea base scale index disp seg))) (let a (nth FPR (below 0))) (let b (itof f80 S v))
+        (compare-80 any-nan a b 0 (held (below 0)) to-codes) (when k (pop)))
+  (row ["TST_F"] [] (let a (nth FPR (below 0))) (let b (join 0 0)) (compare-80 any-nan a b 0 (held (below 0)) to-codes))
+  (rows [loud k] {"COM_FIr" [any-nan 0] "COM_FIPr" [any-nan 1] "UCOM_FIr" [signalling 0] "UCOM_FIPr" [signalling 1]}
+        [i] (let a (nth FPR (below 0))) (let b (nth FPR (below i))) (compare-80 loud a b 0 (and u64 (held (below 0)) (held (below i))) to-flags) (when k (pop)))
+  (row ["XAM_F"] []
+       (let a (nth FPR (below 0))) (let ok (held (below 0))) (let special (eq u64 (exponent a) 0x7FFF)) (let low (eq u64 (exponent a) 0)) (let zero (eq u64 (lo a) 0))
+       (set FC1 (sign a)) (set FC0 (or u8 (eq u64 ok 0) (and u8 special (supported a))))
+       (set FC2 (and u8 (and u8 ok (supported a)) (eq u8 (or u8 (nan-80 a) (and u8 low zero)) 0)))
+       (set FC3 (or u8 (eq u64 ok 0) low)))
+  (rows [c] {"CMOVB_F" [2] "CMOVE_F" [4] "CMOVBE_F" [6] "CMOVP_F" [10] "CMOVNB_F" [3] "CMOVNE_F" [5] "CMOVNBE_F" [7] "CMOVNP_F" [11]}
+        [i] (let ok (and u64 (held (below 0)) (held (below i)))) (raise (if ok 0 0x41)) (when (eq u64 ok 0) (set FC1 0))
+        (fill (below 0) (if ok (if (cc c) (nth FPR (below i)) (nth FPR (below 0))) (indefinite)) 0))
+
+  (row ["FFREE"] [i] (set FC1 0) (set FTW (and u64 FTW (not u64 (shl u64 1 (below i))))))
+  (row ["FFREEP"] [i] (set FC1 0) (set FTW (and u64 FTW (not u64 (or u64 (shl u64 1 (below i)) (shl u64 1 TOP))))) (set TOP (below 1)))
+  (row ["FINCSTP"] [] (set TOP (below 1)) (set FC1 0))
+  (row ["FDECSTP"] [] (set TOP (below 7)) (set FC1 0))
+  (row ["FLDCW16m"] [base scale index disp seg] (let v (ld u16 (ea base scale index disp seg))) (control v))
+  (row ["FNSTCW16m"] [base scale index disp seg] (st u16 (ea base scale index disp seg) FCW))
+  (row ["FNSTSWm"] [base scale index disp seg] (st u16 (ea base scale index disp seg) (status)))
+  (row ["FNSTSW16r"] [] (set AX (status)))
+  (row ["FNCLEX"] [] (set FEX 0))
+  (row ["FNINIT"] [] (initial))
+  (row ["FSTENVm"] [base scale index disp seg] (let p (ea base scale index disp seg)) (store-environment p) (set FCW (or u64 FCW 63)))
+  (row ["FLDENVm"] [base scale index disp seg] (let p (ea base scale index disp seg)) (load-environment p))
+  (row ["FSAVEm"] [base scale index disp seg] (let p (ea base scale index disp seg)) (store-environment p)
+       (store-register p 0) (store-register p 1) (store-register p 2) (store-register p 3) (store-register p 4) (store-register p 5) (store-register p 6) (store-register p 7) (initial))
+  (row ["FRSTORm"] [base scale index disp seg] (let p (ea base scale index disp seg)) (load-environment p) (let top (and u64 (shr u64 (ld u16 (add u64 p 4)) 11) 7))
+       (load-register p top 0) (load-register p top 1) (load-register p top 2) (load-register p top 3) (load-register p top 4) (load-register p top 5) (load-register p top 6) (load-register p top 7))
+  (row ["F2XM1" "FCOS" "FPATAN" "FPTAN" "FSIN" "FSINCOS" "FYL2X" "FYL2XP1"] [] (refuse "x87: no exact meaning is written for a transcendental instruction"))
+  (row ["FBLDm" "FBSTPm"] [_ _ _ _ _] (refuse "x87: decimal numbers have no row yet"))]}

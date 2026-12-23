@@ -155,8 +155,10 @@
 #                          byte (HIR_VERBOSE=1: each program's first differing line; HIR_DUMP=DIR: our texts); --ours: the pipeline
 #   bin/rust-front dup-check [--rustc] [FILE.rs...]
 #                          rust-dup-1222 (doc/core/SPEC.md §15.5): the names rustc refuses given twice (E0428, E0252, E0254, E0255, E0259,
-#                          E0260, E0403, E0415, E0416, E0124, E0201, E0592) and a binding over a static or a constructor (E0530), a file's
-#                          expansion and resolution alone, against its `//~ CODE` annotations (default test/rust/front/dup/*.rs; a file
+#                          E0260, E0403, E0415, E0416, E0124, E0201, E0592), a binding over a static or a constructor (E0530), and
+#                          rust-refuse-1223's: an ambiguous name (E0659), a static not Sync (E0277), a binding an alternative lacks
+#                          (E0408), a lifetime that shadows one (E0496), an impl's item its trait lacks (E0407, E0437, E0438); a file's
+#                          expansion, resolution and, if these refuse nothing, collection, against its `//~ CODE` annotations (default test/rust/front/dup/*.rs; a file
 #                          with none must be accepted), seconds; --rustc (the oracle tier, by hand): rustc 1.99.1's errors of these codes
 #                          too, their lines, columns and words equal to the front's
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -366,7 +368,7 @@ case ${1:-} in
     [ "$st" = 0 ] || exit 1
     if [ "$orc" = 1 ]; then
       [ "$ARBACE_RUSTC" != "$rustc_pin_absent" ] || { echo "rust-front dup-check: no rustc at its pin" >&2; exit 1; }
-      codes='E0428|E0252|E0254|E0255|E0259|E0260|E0403|E0415|E0416|E0124|E0201|E0592|E0530'
+      codes='E0428|E0252|E0254|E0255|E0259|E0260|E0403|E0415|E0416|E0124|E0201|E0592|E0530|E0659|E0277|E0408|E0496|E0407|E0437|E0438|E0432'
       : > "$d/rustc.raw"
       for f in "${fs[@]}"; do
         n=$(basename "$f"); ed=$(sed -n 's|^// rf: edition ||p' "$f")
@@ -380,7 +382,9 @@ case ${1:-} in
         fi
         sed -n -E 's/.*"rendered":"error\[('"$codes"')\]: (([^\\]|\\[^n])*)\\n +--> [^ ]*:([0-9]+:[0-9]+)\\n.*/'"$n"' \4 \1 \2/p' "$d/$n.rustc.json" >> "$d/rustc.raw"
       done
-      if diff <(sort "$d/ours.txt") <(sort "$d/rustc.raw") > "$d/diff.txt"; then echo "dup-check: rustc's $(wc -l < "$d/rustc.raw") errors of these codes, each at its place and in its words"
+      # (E0277: rustc names the part that is not Sync, or not Send, an error each: the place alone, once)
+      norm() { sed -E 's/^([^ ]+ [0-9:]+ E0277) .*/\1/' "$1" | awk '!(/ E0277$/ && seen[$0]++)' | sort; }
+      if diff <(norm "$d/ours.txt") <(norm "$d/rustc.raw") > "$d/diff.txt"; then echo "dup-check: rustc's $(wc -l < "$d/rustc.raw") errors of these codes, each at its place and in its words"
       else echo "   FAIL dup: ours (<) against rustc's (>)"; cat "$d/diff.txt"; exit 1; fi
     fi ;;
   resolve-check)
@@ -792,18 +796,7 @@ case ${1:-} in
           # kept; CORE_PASS_CACHE=none: not kept. (queue 600g, board item 18: the interface passes over every module file but
           # stdarch's AVX-512 and AMX ones, so the key names no run's files: a key in a module file no earlier run read adds
           # that file's facts to the cache, which stays warm; before, the run's files were in the key and such an `--add` was
-          # cold, 45 to 51 minutes)
-          core_pass_cache() {
-            local fd cd=${CORE_CACHE_DIR:-$work/core} k
-            fd=$(records_front) || return 1
-            k=$( { (cd "$root" && find arbace/rust arbace/repr/rust arbace/repr/rust.ae -name '*.ae' | LC_ALL=C sort | xargs sha256sum)
-                   cut -d' ' -f2 "$m" | xargs cat | sha256sum; sha256sum < "$m"
-                   for f in "$fd/std-iface.edn" "$fd/std-names.edn" "$cd/index.edn" "$root/${CORE_IFACE_EXTRA:-}" "$root/test/rust/front/core-iface-extra.txt"; do
-                     [ -f "$f" ] && sha256sum < "$f"; done
-                   echo "pass cache 2: the interface over every module file but stdarch's AVX-512 and AMX ones"
-                   env | grep -E '^CORE_(IFACE|IFACE_FILES|IFACE_EXTRA|DEBUG_ASSERTIONS)=' | LC_ALL=C sort; } | sha256sum | cut -c1-24)
-            echo "$cd/pass-$k.edn"
-          }
+          # cold, 45 to 51 minutes; core_pass_cache, bin/lib/repr-rust/core-build.bash)
           pass_prune() { ls -t "${CORE_CACHE_DIR:-$work/core}"/pass-*.edn 2>/dev/null | tail -n +4 | while read -r o; do rm -f "$o"; done; }
           # C6-4: `export core --add`: only the keys the export lacks (the callees a later build wanted), over their own module
           # files, their bodies appended to the export (a module run over fewer files: the interface pass of those files and the
@@ -822,7 +815,7 @@ case ${1:-} in
             [ -n "$files" ] || { echo "lib-unit export core --add: no module file owns the keys" >&2; exit 1; }
             echo "lib-unit export core --add: $(wc -l < "$lu/core-export-add.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
             rm -f "$lu/native-core-items-add.edn"
-            if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache) || exit 1; export CORE_PASS_CACHE
+            if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache "$m") || exit 1; export CORE_PASS_CACHE
               echo "lib-unit export core --add: the pass cache $( [ -s "$CORE_PASS_CACHE" ] && echo kept || echo "made by this run"), $CORE_PASS_CACHE"
             else unset CORE_PASS_CACHE; fi
             # shellcheck disable=SC2086
@@ -842,7 +835,7 @@ case ${1:-} in
           [ -n "$files" ] || { echo "lib-unit export core: no module file owns the keys" >&2; exit 1; }
           echo "lib-unit export core: $(wc -l < "$lu/core-export-keys.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
           rm -f "$lu/native-core-items.edn"
-          if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache) || exit 1; export CORE_PASS_CACHE
+          if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache "$m") || exit 1; export CORE_PASS_CACHE
           else unset CORE_PASS_CACHE; fi
           # shellcheck disable=SC2086
           CORE_EXPORT_KEYS=$lu/core-export-keys.txt CORE_EXPORT=$lu/native-core-items.edn core_check --records $files | grep -E '^core-check: (the |export|total)|refused' | tail -20

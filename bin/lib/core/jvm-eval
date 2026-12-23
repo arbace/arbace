@@ -1,18 +1,23 @@
 #!/bin/bash
 # bin/core-kernel jvm-eval [--classes DIR] [--programs P,...] [--skip-judges R:P,...] [--no-judges] [--no-controls]
-#                         | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls [JAR]
+#                         | --controls-list-only | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls [JAR]
 #                         | --jar-calls-java OUT | --b2j-fixtures [NAME,...]: CRS23's class files evaluated
 # (doc/core/SPEC.md §49, arbace.kernel.jvmeval): each program's class files lowered by arbace.kernel.jvm (§43), lowered again
 # onto the managed operations and run by corejrt, its classes made by arbace.kernel.javaklass; judged against its expected
 # result (test/bytecode/expected.edn, the JDK's; test/core/kernel/jvm_eval/expected.edn, the JVMS's) and beside the two judges
 # of every program, b2j's route (arbace.jvm.b2j) and the JVM crop's runner (arbace.lang.Bytecode), each in a process of its
-# own (their classes have the same names); then the negative controls, each failing for its reason. The count line: each
-# family of the unit's operations lowered and refused by name.
+# own (their classes have the same names); then the negative controls, each failing for its reason, their list the source's
+# (held to arbace.kernel.jvmeval's controls both ways and each to its result by bin/lib/core/control-list.bash, SPEC §37.6; the
+# planted control jvm-eval-list drops one and must fail by its name). The count line: each family of the unit's operations
+# lowered and refused by name.
+#   --controls-list-only   the list against the controls map alone, and jvm-eval-list: one tool run (the namespace loaded,
+#             seconds), no program run
 #   DIR       test/bytecode's class files (default test/bytecode/classes, made by bin/repr-jvm corpus make bytecode-check when
 #             absent, checked against test/jvm/bytecode-classes.sha256)
 #   P         the programs (default hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,a4-consts,a4-five,
-#             boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes,review,reflection;
-#             depth measured, not judged)
+#             boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes,review,reflection,
+#             own-bootstraps,dynamic-constants,method-constants,var-handles,call-site-shapes,javac-enum-switch,linkage-edges,last-look,
+#             annotations,forname-own; depth measured, not judged; b2j's route judged for annotations and forname-own, SPEC.md §49.9)
 #   R:P       a judge not run on a program (default jvm:t2: stage 0's JVM crop runner exhausts its memory on T2, a 2.5 GB
 #             array of a NoSuchMethodException's trace snapshot, SPEC.md §49.4); its line says so
 #   --write-classes PROGRAM OUT   only PROGRAM's class files written to the directory OUT (a fixture's assembled), for the JDK's
@@ -32,8 +37,18 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/control-list.bash" || exit 1
+# the negative controls, their list held to arbace.kernel.jvmeval's controls both ways (a control defined and not listed, or
+# listed and not defined, fails by name: A10b listed fourteen late), each to its result; the planted control jvm-eval-list
+# (the list with its first control left out, and with one the source lacks) must fail by those names (bin/lib/core/control-list.bash)
+ctl_list=(jvm-stack-map jvm-range jvm-switch-default jvm-monitor-exit jvm-sync-exit jvm-bool-narrow jvm-box jvm-int-label
+          klass:pkg-private jvm-link klass:conflict klass:forname jvm-lambda-cast jvm-mh-exact jvm-inner jvm-reflect jvm-i2b
+          jvm-i2c jvm-catch-order jvm-return-count jvm-record-double jvm-intern jvm-negzero jvm-lambda-special jvm-held jvm-mutf8
+          jvm-indy-once jvm-indy-target jvm-condy-once jvm-condy-widen jvm-ldc-once jvm-ldc-kind jvm-vh-mode jvm-vh-order
+          jvm-lookup jvm-lambda-field jvm-record-getter jvm-enum-label jvm-enum-values jvm-ldc-link jvm-annotations jvm-retention
+          b2j-retention b2j-forname)
 export GOMEMLIMIT=${GOMEMLIMIT:-$("$root/bin/gate-policy" mem 6GiB)}
-classes=$root/test/bytecode/classes programs=hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,a4-consts,a4-five,boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes,review,reflection judges=1 ctls=1 skips=jvm:t2
+classes=$root/test/bytecode/classes programs=hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,a4-consts,a4-five,boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes,review,reflection,own-bootstraps,dynamic-constants,method-constants,var-handles,call-site-shapes,javac-enum-switch,linkage-edges,last-look,annotations,forname-own judges=1 ctls=1 skips=jvm:t2 list_only=0
 while [ $# -gt 0 ]; do
   case $1 in
     --classes) classes=$2; shift 2 ;;
@@ -41,6 +56,7 @@ while [ $# -gt 0 ]; do
     --skip-judges) skips=$2; shift 2 ;;
     --no-judges) judges=0; shift ;;
     --no-controls) ctls=0; shift ;;
+    --controls-list-only) list_only=1; shift ;;
     --write-classes) [ $# -ge 3 ] || { echo "core-kernel jvm-eval: --write-classes PROGRAM OUT" >&2; exit 2; }
                      write=("$2" "$3"); shift 3 ;;
     --jar-lower) [ $# -ge 5 ] || { echo "core-kernel jvm-eval: --jar-lower JAR SHARD N OUT" >&2; exit 2; }
@@ -55,10 +71,18 @@ while [ $# -gt 0 ]; do
     --b2j-fixtures) if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then only=(b2j-fixtures "$2"); shift 2; else only=(b2j-fixtures ""); shift; fi ;;
     --jar-calls-java) [ $# -ge 2 ] || { echo "core-kernel jvm-eval: --jar-calls-java OUT" >&2; exit 2; }
                       only=(jar-calls-java "$2"); shift 2 ;;
-    *) echo "core-kernel jvm-eval: [--classes DIR] [--programs P,...] [--skip-judges R:P,...] [--no-judges] [--no-controls] | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls [JAR] | --jar-calls-java OUT | --b2j-fixtures [NAME,...]" >&2; exit 2 ;;
+    *) echo "core-kernel jvm-eval: [--classes DIR] [--programs P,...] [--skip-judges R:P,...] [--no-judges] [--no-controls] | --controls-list-only | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls [JAR] | --jar-calls-java OUT | --b2j-fixtures [NAME,...]" >&2; exit 2 ;;
   esac
 done
 quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|Boxed math' >&2; }
+# the controls arbace.kernel.jvmeval defines: its controls map's keys, read by loading the namespace as its judge does
+jvm_src=arbace.kernel.jvmeval/controls
+jvm_defined() {
+  arbace_tool -e "(require 'arbace.kernel.jvmeval) (run! #(println \"defined\" %) (sort (keys arbace.kernel.jvmeval/controls)))" 2> /dev/null \
+    | sed -n 's/^defined //p' | tr '\n' ' '
+}
+jvm_list() { ctl_check jvm-eval "$jvm_src" "${ctl_list[*]}" "$(jvm_defined)"; }
+if [ "$list_only" = 1 ]; then CTL_INDENT="" jvm_list; exit; fi
 case ${only[0]:-} in
   jar-lower|jar-calls-java) arbace_tool -m arbace.kernel.jvmeval "${only[0]}" "$root" "${only[@]:1}" 2> >(quiet); exit $? ;;
   b2j-fixtures)
@@ -140,9 +164,14 @@ if [ $judges = 1 ]; then
   done
 fi
 if [ $ctls = 1 ]; then
-  for c in jvm-stack-map jvm-range jvm-switch-default jvm-monitor-exit jvm-sync-exit jvm-bool-narrow jvm-box jvm-int-label klass:pkg-private jvm-link klass:conflict klass:forname jvm-lambda-cast jvm-mh-exact jvm-inner jvm-reflect jvm-i2b jvm-i2c jvm-catch-order jvm-return-count jvm-record-double jvm-intern jvm-negzero jvm-lambda-special jvm-held jvm-mutf8; do
+  for c in "${ctl_list[@]}"; do
     ARBACE_CORE_CONTROL=$c ev control "$root" "$classes" $c > "$work/control-$c.out" || echo "control $c: \"error: the run's status $?\"" >> "$work/control-$c.out"
   done
 fi
 ev judge "$root" "$work"/*.out || st=1
+if [ $ctls = 1 ]; then
+  CTL_INDENT="   " jvm_list || st=1
+  # a result: the control's line ("control NAME: VALUE"), as the judge reads it
+  CTL_INDENT="   " ctl_results jvm-eval "${ctl_list[*]}" "$(cat "$work"/*.out | sed -n 's/^control \([^ ]*\): .*/\1/p' | tr '\n' ' ')" || st=1
+fi
 exit $st

@@ -141,6 +141,34 @@
       (when-let [top (or (some-> (decl c) :nest-host) c)]
         (get-in fi [top sym])))))
 
+(defn- declared-in-scope
+  "The class a declaration around scope gives the simple name sym: a local class, a class around or a member of one."
+  [scope sym]
+  (let [s (name sym)]
+    (or (when-let [lc (get (:local-classes scope) sym)]
+          ;; a member class of a class nested in the local class's method shadows it (JLS
+          ;; 6.4.1: the anonymous class's own Local in NameCollision2; JC4b): the classes
+          ;; from the scope's out to the one whose method declares the local class
+          (let [home (some-> (decl lc) :outer)]
+            (or (loop [c (:class scope)]
+                  (when-let [d (and c (not= c home) (decl c))]
+                    (or (get (:member-classes d) s)
+                        (recur (:outer d)))))
+                lc)))
+        (loop [c (:class scope)]
+          (when-let [d (and c (decl c))]
+            (or (when (= s (:simple d)) (when (not= :anon (:nesting d)) c))
+                (get (:member-classes d) s)
+                (get (:local-classes d) sym)
+                (recur (:outer d))))))))
+
+(defn- package-class
+  "The internal name of a class s of scope's own package."
+  [scope s]
+  (let [pkg (cond (:class scope) (t/package-of (:class scope))
+                  (:ns scope) (ns-package (:ns scope)))]
+    (if (= pkg "") s (str pkg "/" s))))
+
 (defn resolve-class-sym
   "Resolves a class name symbol from `scope` {:class internal-name :ns ns :local-classes {}}:
   member classes of the class and its enclosing classes, then the namespace's explicit imports,
@@ -152,7 +180,8 @@
           ns (:ns scope)]
       (cond
         (and (str/includes? s "$") (not (str/starts-with? s "$")))
-        (or (when-let [n (file-import scope sym)] (when (class-exists? n) n))
+        (or (declared-in-scope scope sym)
+            (when-let [n (file-import scope sym)] (when (class-exists? n) n))
             (let [v (when ns (get (ns-map ns) sym))]   ; (import '(java.util Map$Entry))
               (when (class? v) (str/replace (.getName ^Class v) "." "/")))
             ;; the same import of a class compiled from source (import-classes!)
@@ -160,28 +189,15 @@
               (when (class-exists? n) n))
             (let [[head tail] (str/split s #"\$" 2)]
               (when-let [h (resolve-class-sym scope (symbol head))]
-                (let [n (str h "$" tail)] (when (class-exists? n) n)))))
+                (let [n (str h "$" tail)] (when (class-exists? n) n))))
+            ;; a top-level class whose own name has the dollar sign: of the package, or of the one a dotted name says
+            (let [n (if (str/includes? s ".") (str/replace s "." "/") (package-class scope s))] (when (class-exists? n) n)))
 
         (str/includes? s ".")
         (let [n (str/replace s "." "/")] (when (class-exists? n) n))
 
         :else
-        (or (when-let [lc (get (:local-classes scope) sym)]
-              ;; a member class of a class nested in the local class's method shadows it (JLS
-              ;; 6.4.1: the anonymous class's own Local in NameCollision2; JC4b): the classes
-              ;; from the scope's out to the one whose method declares the local class
-              (let [home (some-> (decl lc) :outer)]
-                (or (loop [c (:class scope)]
-                      (when-let [d (and c (not= c home) (decl c))]
-                        (or (get (:member-classes d) s)
-                            (recur (:outer d)))))
-                    lc)))
-            (loop [c (:class scope)]
-              (when-let [d (and c (decl c))]
-                (or (when (= s (:simple d)) (when (not= :anon (:nesting d)) c))
-                    (get (:member-classes d) s)
-                    (get (:local-classes d) sym)
-                    (recur (:outer d)))))
+        (or (declared-in-scope scope sym)
             ;; Java's order: imports, the class's own package, then the imports on demand
             ;; (java.lang and Clojure's default imports, RT/DEFAULT_IMPORTS); the file's own
             ;; imports first (file-import)
@@ -192,10 +208,7 @@
                   (if (env/from-source? n) (when (class-exists? n) n) n))))
             (when-let [n (when ns (get-in @env/source-imports [(ns-name ns) sym]))]
               (when (class-exists? n) n))
-            (let [pkg (cond (:class scope) (t/package-of (:class scope))
-                            ns (ns-package ns))
-                  n (if (= pkg "") s (str pkg "/" s))]
-              (when (class-exists? n) n))
+            (let [n (package-class scope s)] (when (class-exists? n) n))
             (let [v (when ns (get (ns-map ns) sym))]
               (when (class? v)
                 (let [n (str/replace (.getName ^Class v) "." "/")]
@@ -1902,7 +1915,9 @@
       (not (t/prim? from)) (fail (str "Cannot convert " (pr-str from) " to " to))
       (and (= :const (:op n)) (t/prim? from) (not= from "Z"))
       (const-node to (let [v (:val n)
-                           v (if (char? v) (int v) v)]
+                           v (if (char? v) (int v) v)
+                           ;; a floating value goes to a narrower type by int (JLS 5.1.3): (char) 1e10 is 65535
+                           v (if (and (#{"F" "D"} from) (#{"S" "B" "C"} to)) (unchecked-int v) v)]
                        (case to
                          "I" (unchecked-int v) "J" (unchecked-long v) "S" (unchecked-short v)
                          "B" (unchecked-byte v) "C" (unchecked-char v) "F" (unchecked-float v)
@@ -2018,6 +2033,8 @@
                                  ;; or an operation (Long/MAX_VALUE, Double/MAX_EXPONENT - 1):
                                  ;; folded as a constant's (JLS 4.12.4, 15.29)
                                  (analyze-const-form (scope-of actx) init type true)))
+                        ;; in a constant expression the operands of a boolean & or | (repr/java's a-1 and b-2)
+                        cval (or cval (when (and (:const-only actx) (not loop?) (not (:mutable m)) (= :const (:op init-node))) init-node))
                         init-node (if (and cval (not= :const (:op init-node))) cval init-node)
                         b (make-binding actx sym type :mutable (boolean (:mutable m)) :cval cval
                                         :loop-local loop?
@@ -2044,7 +2061,9 @@
             bt (if (and (= :none (:type body)) (empty? @(:breaks target))) :none bt)]
         {:op :loop :target target :bindings bs :body body :type bt})
       (let [body (analyze-body actx body)]
-        {:op :let :bindings bs :body body :type (:type body)}))))
+        (if (and (:const-only actx) (= "Z" (:type body)) (every? #(= :const (:op %)) (cons body (map second bs))))
+          body
+          {:op :let :bindings bs :body body :type (:type body)})))))
 
 ;; control flow ---------------------------------------------------------------------------------------
 
@@ -2064,7 +2083,17 @@
             _ (when (and (not (:val tn)) (class-def-in? dead)) (analyze actx dead))
             live (analyze actx (if (:val tn) then else))]
         (when (and (:val tn) (class-def-in? dead)) (analyze actx dead))
-        live)
+        ;; a constant expression's operands are constants all, the one not taken too (JLS 15.29): true ? 65 : h() is none
+        (when (and (:const-only actx) (not= :const (:op (analyze actx dead)))) (fail "Not a constant: the branch not taken"))
+        ;; the type of the whole is of both branches still (JLS 15.25: true ? 65 : c is the char 'A'): an int literal, or a
+        ;; narrow constant beside one, takes it
+        (if (and (not (:clojure actx)) (= 4 (count form)) (or (literal-tail? live) (and (= :const (:op live)) (#{"S" "B" "C"} (:type live))))
+                 (not (class-def-in? dead)))
+          (let [ty (unify-nodes [live (analyze actx dead)])]
+            (if (and (#{"I" "S" "B" "C"} ty) (not= ty (:type live)))
+              (let [n (convert-node live ty)] (cond-> n (= :const (:op n)) (dissoc :literal)))
+              live))
+          live))
       (let [thn (analyze actx then)
             eln (analyze actx else)
             ty (unify-nodes [thn eln])]
@@ -2158,7 +2187,8 @@
                      {:classes classes :b b :body (analyze-body (with-local actx b) cbody)
                       :type-anns (mapv #(code-type-anns actx %) (if (vector? cls) cls [cls]))})))
         fn (when fin (analyze-body actx (rest fin)))
-        ty (unify-nodes (cons bn (map :body cns)))]
+        ;; a finally whose end is not reached leaves the try no value (JLS 14.20.2, 14.22)
+        ty (if (and fn (= :none (:type fn)) (not (:clojure actx))) :none (unify-nodes (cons bn (map :body cns))))]
     {:op :try :body (literal-branch bn ty) :catches (mapv #(update % :body literal-branch ty) cns)
      :finally fn :type ty}))
 
@@ -3277,7 +3307,10 @@
       (let [nodes (mapv #(analyze actx %) args)
             [a b] nodes]
         (cond (and (= 2 (count nodes)) (= "Z" (prim-type a)) (= "Z" (prim-type b)))
-              {:op :bool= :args [(unboxed a) (unboxed b)] :type "Z"}
+              ;; of two constants a constant, as javac folds == and ^ on booleans (JLS 15.29)
+              (if (every? #(and (= :const (:op %)) (boolean? (:val %))) nodes)
+                (const-node "Z" (= (:val a) (:val b)))
+                {:op :bool= :args [(unboxed a) (unboxed b)] :type "Z"})
               (and (= 2 (count nodes)) (t/numeric? (prim-type a)) (t/numeric? (prim-type b)))
               (or (specialized #(analyze-compare actx "==" nil nodes)) (call nodes))
               :else (call nodes)))
@@ -3302,7 +3335,10 @@
       (= "identical?" cop)
       (let [nodes (mapv #(analyze actx %) args)]
         (if (and (= 2 (count nodes)) (every? #(t/ref? (value-type (:type %))) nodes))
-          {:op :identical? :args nodes :type "Z"}
+          ;; constant strings are interned: == on two is a constant (JLS 15.29, 3.10.5)
+          (if (and (not (:clojure actx)) (every? #(and (= :const (:op %)) (string? (:val %))) nodes))
+            (const-node "Z" (= (:val (first nodes)) (:val (second nodes))))
+            {:op :identical? :args nodes :type "Z"})
           (call nodes)))
 
       (= "instance?" cop)

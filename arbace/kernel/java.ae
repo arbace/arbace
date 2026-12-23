@@ -47,6 +47,7 @@
             [arbace.string :as str]
             [arbace.classes.types :as t]
             [arbace.classes.env :as env]
+            [arbace.classes.parse :as p]
             [arbace.classes.analyze :as a]
             [arbace.classes.annot :as annot]
             [arbace.classes.suid :as suid]
@@ -245,7 +246,7 @@
   Float's :type), a char an int converted (num.conv to u16), a string literal interned (String.intern, JLS 3.10.5)."
   [d v]
   (cond
-    (nil? v) (emit! 'core.const [] :attrs {:datum "nil"})
+    (nil? v) (let [c (emit! 'core.const [] :attrs {:datum "nil"})] (if (symbol? c) (vary-meta c assoc ::null true) c))
     (= d "I") (emit! 'core.const [] :attrs {:datum (str (int v)) :type "java.lang.Integer"})
     (= d "S") (emit! 'core.const [] :attrs {:datum (str (short v)) :type "java.lang.Short"})
     (= d "B") (emit! 'core.const [] :attrs {:datum (str (byte v)) :type "java.lang.Byte"})
@@ -628,6 +629,9 @@
   (let [ty (vt an)
         rt (if (= ty :null) "Ljava/lang/Object;" ty)
         expr? (not (#{:none "V"} ty))
+        ;; a finally whose end is not reached: what the body and the catches leave is no value (JLS 14.20.2)
+        lost? (= :none (:type (:finally an)))
+        lower (if lost? (fn [env b] (lower env b) nil) lower)
         conv (fn [b] (if expr? (coerce env b rt) (lower env b)))
         catches (:catches an)
         ;; queue 718 (CR9b-24 (a)): a :normal-finally (with-resources' closing) runs after the body's normal exit and its
@@ -824,7 +828,10 @@
     (emit! 'obj.array-new vs :attrs {:class (desc-cname et)})))
 
 (defmethod lower* :aget [env an]
-  (let [arr (lower env (:array an)) i (coerce env (:index an) "I")]
+  (let [arr (lower env (:array an))
+        ;; of the null constant (a local never set to another): an array of its type, or nothing in the unit says the element's
+        arr (if (::null (meta arr)) (cast! arr (str "[" (:type an))) arr)
+        i (coerce env (:index an) "I")]
     (emit! 'obj.array-get [arr i])))
 
 (defmethod lower* :aset [env an]
@@ -1425,10 +1432,9 @@
                   (emit! 'num.int [m31 hv] :attrs {:op "add" :ty "i32" :overflow "wrap"})))
               (const! "I" 0) comps)
       (let [nm (cname n)
-            simple (subs nm (inc (max (.lastIndexOf ^String nm ".") (.lastIndexOf ^String nm "$"))))
             sb (emit! 'obj.new [] :attrs {:member "java.lang.StringBuilder/<init>" :desc "()V"})
             app (fn [v] (call! [sb v] "java.lang.StringBuilder/append" "(Ljava/lang/Object;)Ljava/lang/StringBuilder;" :virtual))]
-        (app (const! t/string-desc (str simple "[")))
+        (app (const! t/string-desc (str (p/simple-name d) "[")))
         (doseq [[i c] (map-indexed vector comps)]
           (app (const! t/string-desc (str (when (pos? i) ", ") (:name c) "=")))
           (app (get-c this c)))

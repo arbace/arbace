@@ -1229,6 +1229,14 @@ out, and the mul made an add (taken). On 737's merge (§18): 548 sites, 16887 fo
 register's limb, `limb-mem`, area!'s state at emission, taken as its base x17 or a page's temporary and its offsets' bounds,
 0 to 32760 by 8); the whitelist 83 names (adcs, b.cc, csel, ngcs and tbnz added: the x87 routines' and the wide values'),
 the kept set unchanged (x15, the routines' return, and x17, the area's base, are the templates' own), and the heads 22.
+A float slot's operand, `fmem` (mlir-native-1222, SPEC.md §35.11), is a form of the same kind and learnt the same way
+(native-tmpl-arm64-1223): x17 and the slot's offset, taken at the bounds of a d register's scaled reach (0, 8, 4088, 4096,
+32752, 32760), or past the reach x16 at offset 0, the address its add made; the slot itself is not followed. Until then its
+seven sites (the float load and store, the spill and reload, a variadic float argument, a native call's float result, the
+entry's zeroing) were unresolved and the arm64 templates' row failed; the landing ran the far rows and the templates' row of
+amd64 alone, and core-native-decode (arm64's templates on an amd64 host) is a `:full` step it did not run. The far rows
+(`native-sample --only far`) now hold the enumeration: every site resolved, a far slot's ldr through x16 and str at x17's
+32760 among its forms.
 
 ### 17.4 Decisions (CR12-A13 to CR12-A19; none ruled; each carried as recommended)
 
@@ -2302,7 +2310,7 @@ the long double conversions and comparisons that 737's routines leave.
   its 98 programs. A parameter whose address its function takes is in the C frame, and its function had no native entry. The
   caller stores it by its type, as ci's storeArg does; a NaN to a float parameter is the slow path's (crt's F64ToF32 keeps its
   payload).
-- **Not built: `__builtin_va_arg_pack`** (after-tag 109). The census ranks it last: one program of the corpora (ci-run's
+- **Not built: `__builtin_va_arg_pack`** (after-tag 109). (Since cr12-exe2-1222 an executable has it, §29.4; the image loaded under Go still steps it.) The census ranks it last: one program of the corpora (ci-run's
   va-arg-pack) and two fixtures. A native entry would save one of the two steps of a forwarder's call, since the call that
   passes the pack on stays a step (its arguments are known only at run time). What it would take: `Frame.VArgs` made again for
   a natively called frame's steps. Its values are still in the caller's slots while the callee runs, so the image could carry,
@@ -3539,6 +3547,8 @@ how often each class occurs is not established.
 
 ### 27.9 What is next
 
+(Since: the register allocator is §30; the entry the kernel can call, `_Float128`'s routines, arm64 and the corpus census are §29.)
+
 A register allocator over the same templates (P61 (b)); an entry for a function's address the
 kernel can call (P62 (b)), which signal handlers and threads need; `_Float128`'s routines; arm64's instructions for the start
 and the natives; then a static corpus census to order them.
@@ -3727,7 +3737,8 @@ templates of §12 to §26 in an executable's form and its own `_start`, natives 
 - **a division by 0**: A64 gives 0; the runtime sends itself SIGFPE, as x86-64's instruction would raise;
 - **a handler's `ucontext`** is arm64's and the C would read x86-64's: the handler gets an address whose reading faults;
 - **the smallest signal stack**: the unit's `MINSIGSTKSZ` is 2048, arm64's kernel wants 5120 and refuses less with ENOMEM;
-- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins.
+- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins. A float that is moved and not computed (loaded, stored,
+  an argument in memory) keeps its 32 bits, a signaling NaN's too, as `ldr s` and `str s` do (`f32-move!`; until 2026-12-23 `fcvt` made it quiet, SPEC.md §48.5).
 
 It asks for pages of 4 KiB. The finished file's checks are the same, with arm64's relocations and its refused instruction (`hlt #1`).
 
@@ -3849,6 +3860,8 @@ brought (`native-wret`, `qf`), since fixed and those programs built and run agai
 timer's, and now judges the part that differs. The part an arm64 host runs, here with qemu-aarch64 for the host: 14 rows, 1 failed, `thr`'s `processes` (§29.5).
 
 ### 29.10 What is next
+
+(Since cr12-regs-1222: the register allocator is built, §30; `pthread_cancel` is still refused.)
 
 The register allocator (P61 (b)), and with it indirect calls by the function's own address;
 decimal's routines; `pthread_cancel`; a unit of arm64's own (P94 (b)).
@@ -4621,7 +4634,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 - The other recorded programs that name a runtime: 18 of gxx-dg-run's 23, samples/decls and layouts, and 62 of rsi's 73.
 - arm64: a run.
 - A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.
-- The load (§34.4): images in a binary form, or the runtime's own image mapped (P112 (a)). Until then a short program gains nothing by running natively.
+- The load (§34.4): images in a binary form, or the runtime's own image mapped (P112 (a)). Until then a short program gains nothing by running natively. (Done since: §35.)
 
 ### 34.9 The composed road (llvm-composed-1223)
 
@@ -4651,9 +4664,210 @@ program's call left to libsupc++'s `__cxa_thread_atexit`, the exception is lost 
 llvm-rt-init, llvm-rt-tls-throw and samples/io on the evaluator and natively, with three controls. `llvm-direct` over two modules and all its fixtures and controls: status 0. Not run: Rust's programs,
 cppi's own lists, llvmi's AOT, arm64.
 
-> **CR12-P117. A thread_local's destructor.** (a) libstdc++'s `atexit_thread.cc` replaced, a file for each road. (b) The program's `__cxa_thread_atexit` named to the layer's, as its `atexit` is, one
+> **CR12-P126. A thread_local's destructor.** (a) libstdc++'s `atexit_thread.cc` replaced, a file for each road. (b) The program's `__cxa_thread_atexit` named to the layer's, as its `atexit` is, one
 > trampoline for both roads and for cppi. Built: (b); (a), of native-runtime-1222, is removed. Not ruled.
 >
-> **CR12-P118. No search phase.** `uncaught-cleanups` stays a class, on both roads. A search before the cleanups would take a chain of catching scopes for each thread, pushed and popped around every
+> **CR12-P127. No search phase.** `uncaught-cleanups` stays a class, on both roads. A search before the cleanups would take a chain of catching scopes for each thread, pushed and popped around every
 > `invoke` with a catch or a filter and at every `nounwind` boundary, walked by the raise before the flag is set, in the lowering, the direct emission and both layers, with `longjmp` unwinding it, and
 > both runtimes made again. Not ruled.
+
+## 35. An image that loads in the time of its bytes (native-load-1223), as built
+
+§34.4 ended with a program that runs for milliseconds and loads for a second: the image is a text of 6 to 490 MB, read, parsed and checked at each start.
+All numbers here are of 2026-12-23 on the shared amd64 host (load 20 to 30), GOMAXPROCS=4, GOMEMLIMIT=1500MiB.
+
+### 35.1 Where the time went
+
+`cpp:samples/classes`, 549 functions, 585,657 instructions: the text 45.6 MB, the machine code in it 2.9 MB, the unit 9.9 MB.
+
+| part | the text image, ms | sealed (35.2), ms |
+|---|---|---|
+| the image read from the disk | 29 | 6, its SHA-256 with it (3.5 MB) |
+| its text split and parsed | 344 | - |
+| laid out, copied, mprotect | 12 | 2 |
+| the unit read from the disk | 5 | 6 |
+| the unit loaded, each function's exits held to it | 310 | 70, the unit's SHA-256 with it (6) |
+| the run, 127 functions checked at first entries (80,810 instructions) | 122 | 14, none checked |
+
+There is nothing to relocate: a function's code names no address (its branches and its `lea`s are relative to the instruction, its calls go through the
+table of entries, its statics through theirs). The check of every function of the image takes 845 ms, the SHA-256 of its code 2.
+The evaluator's own load is the 310 without the image's part: 156 of them read the unit's text. Before `main`, Go's own start takes 40 ms on every side.
+
+### 35.2 The form, and the seal
+
+`flatrun --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT]` (`go/arbace/coreflat/native_bin.ae`) makes the binary image:
+
+| part | what | read at a load |
+|---|---|---|
+| header, 352 bytes | the format and the ISA, the parts' lengths, the check's identity, the SHA-256 of the unit and of the text image, the emitter's key, the SHA-256 of the cold part and of all the rest | yes |
+| functions, exits, their wide registers, strings | tables of 32-bit words; a function's record has its verdict and its command's place in the unit | yes |
+| code | the functions' bytes laid out as they are mapped (the self-test first, amd64's at 16 bytes) | yes |
+| instructions | each one's entry in a pool of (length, form, MCInst text) | only to check again, or for the text |
+
+To seal is to check: every function goes through its ISA's check (corecheck) once, and its verdict is written down. A load reads the first four parts, asks
+their SHA-256, copies the code into its region and checks nothing again: a refused function is refused by the reason in its record, the others' native
+entries are filled at once, with no armed entry (§25) on the way.
+
+**Whose check.** The identity is the digest of the printed Go of the decoders, the checks and coreflat, and of the toolchain
+(`arbace/corecheck.Identity`, set by `flat-build`), with the build's mode (R15's rule asks it). A program whose check has another identity reads the instructions' part too and checks each function at its first entry, as a text image's; one with no named check seals nothing and takes no seal. The
+report's first line says which: `sealed`, or `unsealed` with the other's name. The drivers that seal run with `--native-sealed-only`: an image that would be checked again,
+or a text one, is refused by name.
+
+**Which text, which emitter.** `arbace.kernel.native` writes `IMAGE.key` beside a text image: the emitter's key and the text's SHA-256. The emitter's key is the SHA-256 of what
+the units' store begins its keys with (SPEC.md §39: the code loaded, the environment's switches), of the ISA's data files and of every dynamic var of the emission, so an
+image emitted with a control's flag has another. There is none when the program was not told its sources' stamp (`ARBACE_CODE_STAMP`; the drivers give it). A seal takes both into the header, and
+refuses a key that is of another text. The report's first line ends with them (`; text SHA-256; emitter KEY`, or `emitter none`), and `flatrun --native-of TEXT-IMAGE BINARY-IMAGE` asks that
+the image is that text's, by the key beside it: another is refused by name. The drivers ask it of each image they seal.
+
+**The text again.** `flatrun --native-text BINARY-IMAGE` writes the text image. A seal reads its own bytes back and holds that text to the one it was made from, byte
+for byte; an image whose text would not come back is not sealed. So the text stays what people and tools read, and may be dropped and made again.
+
+### 35.3 Sealed with its unit
+
+With the image read in 8 ms the load is the unit's: its text read, and an evaluator step built for every operation of every function, for the few steps that
+exits run. A seal given the unit loads it with the image, so each function's registers and exits are held to its command (`attach`); one that does not agree is
+refused in its record. A load with that unit then loads every command but those functions' bodies: a body is read and built when Go first needs it, at an entry from Go or at the
+function's first exit from a native call. samples/classes builds 23 of 549.
+
+The unit is held to its SHA-256 at every load: the image of another unit, even of the same shape, is refused by name. A text image has no such test.
+
+### 35.4 Measured
+
+Ten programs, the smallest of §34.4's 23: seconds, the best of three runs (two for the last two); output, error output and status the same on all three sides.
+
+| program | the text image | binary, and what a load reads | sealing, s | text image | sealed | evaluator |
+|---|---|---|---|---|---|---|
+| gxx-dg-run/tls/thread_local12e.C | 6.6 MB | 1.7 MB, 0.6 MB | 0.38 | 0.17 | 0.05 | 0.12 |
+| samples/classes | 45.6 MB | 11.7 MB, 3.5 MB | 2.27 | 0.79 | 0.11 | 0.33 |
+| samples/coroutine | 46.4 MB | 11.8 MB, 3.6 MB | 2.01 | 0.80 | 0.11 | 0.46 |
+| samples/p1-first | 46.4 MB | 11.8 MB, 3.6 MB | 2.21 | 0.79 | 0.10 | 0.44 |
+| runtime/uncaught | 45.4 MB | 11.7 MB, 3.5 MB | 2.11 | 1.23 | 0.15 | 0.38 |
+| runtime/ctor-throw | 45.4 MB | 11.6 MB, 3.5 MB | 2.24 | 1.19 | 0.15 | 0.43 |
+| runtime/deferred | 49.2 MB | 12.5 MB, 3.8 MB | 2.27 | 0.96 | 0.17 | 0.44 |
+| runtime/thread-throw | 51.2 MB | 12.7 MB, 4.0 MB | 2.24 | 1.23 | 0.26 | 0.42 |
+| runtime/atomics | 61.3 MB | 14.6 MB, 4.8 MB | 2.82 | 4.62 | 3.55 | 9.88 |
+| runtime/threads | 54.8 MB | 13.3 MB, 4.3 MB | 2.89 | 11.45 | 9.67 | 14.99 |
+
+Memory falls too: samples/classes 344 MB with the text image, 70 sealed, 176 the evaluator's.
+
+A large one, samples/io (`<iostream>`, 2,611 functions, the text 319 MB, the binary 56 MB, 24 MB of it read at a load; GOMEMLIMIT=2 GiB): 4.7 s with the text image, 0.47 sealed,
+1.6 the evaluator's; memory 1.7 GB, 0.3 and 0.8; sealing 13.4 s and 2.1 GB.
+
+Sealing is a step of the making: a program run once is done sooner with its text. samples/classes gains 0.7 s a run on the text image and 0.2 on the
+evaluator, for 2.3 s once.
+
+### 35.5 Which routes load so
+
+All of them load through `flatrun --native` (`OpenNative` takes either form). Sealed by their drivers now: `llvm-native` (with a runtime and without), `wasm-flat --native` and
+`mlir-flat run LIST native`. Left on text: `native-sample` and `native`, whose small images are judged by the loader's check at first entries and by edits of their text;
+`mlir-flat emit-sample`; every control that edits an image. `mc` (the managed worlds compiled) makes no native image at this base.
+
+### 35.6 The controls
+
+`bin/core-kernel native-sample --only seal`, on native-entry's image:
+
+| row | result |
+|---|---|
+| sealed; its text; its run and its trap; what the load checked | the text byte for byte, the evaluator's runs, nothing checked, no more steps than on the text (an alias's entry) |
+| a word that is not its form's | refused when sealed, by the decoder's reason; at a load refused by it, the evaluator's body run |
+| a function with one integer register more than its command | refused when sealed: "registers" |
+| the check's identity in the header | the digest of the sources in `.tmp/core-flat/go`, computed again; a byte more in any of the four packages gives another |
+| the text's SHA-256 and the emitter's key | in the report's line; another text, another key, none, and a key of another text each refused by name; the key the same when emitted again, another with a flag, none with no stamp |
+| sealed by a check of another name | 23 functions checked at first entries, the bad one refused there; `--native-sealed-only` refuses the image, and a text one |
+| a byte of the code changed under the seal | refused by name; with the seal not asked (`--native-seal-asked off`) it runs, and the judge rejects the run |
+| a byte of the instructions' part changed | refused where that part is read |
+| a byte changed in each of the header's six fields after the lengths, in the functions' table (its first record and its last), in the strings (first and last) | each refused by name |
+| a file one byte short or one long; an image sealed into its own text; another unit; an image sealed with a unit not its own; a text that would not come back; no check linked | each refused by name, nothing written |
+
+### 35.7 Decisions (CR12-P117 to CR12-P122; none ruled)
+
+> **CR12-P117. The form.** (a) The text read faster: 45 MB split alone are 66 ms. (b) A binary image in the text's place. (c) The binary beside the text, the text derivable from it and held to it at
+> each making. Built: (c). The drivers keep both; where disk matters the text can go.
+>
+> **CR12-P118. Mapped from the file, or read and copied.** (a) The code's pages mapped from the file: no copy, but the pages of a private mapping not yet copied show what is later written to the file, so what runs
+> need not be what was hashed, and a file cut short faults. (b) Read, hashed, copied into the region: 8 ms for 3.5 MB in all. Built: (b): the bytes that run are the bytes that were hashed. (a) would save about 2.
+>
+> **CR12-P119. The check at each load, or at each making.** (a) Each load, at first entries: 108 ms here, and the instructions' part read. (b) At the making, the verdict trusted by a hash of the whole at each
+> load. (c) By a hash a page or a function, asked at first entry. Built: (b): the whole is 3.5 MB; (c) saves a few ms and adds a table. The hash finds a file changed or cut, and an answer of another check
+> or another unit; it is no signature, and does not find one forged on purpose: as with the store of functions (§28.4), who can write there is trusted.
+> What an image kept from an earlier run then promises: its bytes are the ones sealed, this program's check passed its functions, and it belongs to the unit it runs with. It does not promise that today's
+> emitter would write it: an old emitter's image, or one made with a control's flag, runs. So a store that keeps images must ask the emitter's key, or the text with `--native-of`; the drivers seal again at each run.
+> The emitter's key moves with every namespace the emitting program had loaded, not with the emitter's own alone. So `--native-of` also refuses a kept image whose code would be the same, when another program, or the same
+> one after a change of an unrelated namespace it loads, emitted the text again. That is a rebuild, not a fault: the image is sealed again from its text.
+> `emitter none` does not occur in an ordinary run of the drivers that seal: `llvm-native`, `wasm-flat --native` and `mlir-flat run LIST native` each take the stamp, and each has given a key. It can occur on all three when a source of
+> the checkout changes between the stamp and the end of the emission, or when `ARBACE_PATH` adds a directory whose namespaces the emission loads (the stamp is of the checkout's alone); on the first two also when an
+> `ARBACE_CODE_STAMP` inherited from the caller is not of these sources. The run then goes on, and `--native-of` asks the text alone.
+>
+> **CR12-P120. The check's identity.** (a) flatrun's whole key. (b) The digest of what decides a verdict. Built: (b): a change of ci or crt leaves the seals good.
+>
+> **CR12-P121. The unit.** (a) Loaded whole, as the evaluator loads it: a short program is then never faster natively. (b) Sealed with the image, a body built at its first need. Built: (b).
+>
+> **CR12-P122. A runtime's functions shared between images** (P112 (a)). Not built: with the image's part of a load at 8 ms there is nothing left for it to save there. What it could still save is the
+> making: the disk (12 MB a program) and the seal's time, a verdict a function kept beside the function in the store.
+
+### 35.8 Left
+
+- Of samples/classes' 0.11 s: Go's start 40 ms; the unit about 70. Both cut since: §35.9. Its text is still read and hashed whole, its 390 initializers and every function's head parsed at each load.
+- A seal parses the whole text, checks every function, builds every body of the unit and reads its own text back: 2.3 s and 420 MB for 45 MB. The emission could write the tables itself.
+- The emitter's key by the emitter's own namespaces, so that an unrelated change does not ask for a rebuild (§35.7, P119).
+- The other thirteen programs of §34.4, `<iostream>`'s and Rust's, were not timed in the binary form but for the one above.
+
+### 35.9 The unit beside the image, and the evaluators' starts (unit-load-1223)
+
+What each runner does before its program's first step, amd64, 2026-12-23, GOMAXPROCS=4, a shared host at load 24 to 60.
+
+**flatrun**, from the process's start to the unit loaded; the best and the median of seven, in ms; old is 83d35fc14a:
+
+| the unit | its text | old | new | CPU, old and new | memory, MB |
+|---|---|---|---|---|---|
+| c-sample | 0.04 MB | 46, 50 | 9, 10 | 56, 11 | 19, 9 |
+| thread_local12e.C | 2.3 MB | 147, 191 | 38, 53 | 179, 43 | 49, 16 |
+| samples/classes | 9.9 MB | 535, 654 | 115, 133 | 763, 137 | 168, 42 |
+| runtime/ctor-throw | 9.8 MB | 476, 596 | 110, 173 | 727, 131 | 167, 35 |
+| Rust's synthetic/drops | 42.0 MB | 1850, 2409 | 457, 516 | 3069, 560 | 671, 178 |
+| samples/io | 51.1 MB | 1948, 2706 | 463, 557 | 3311, 575 | 785, 153 |
+| runtime/ctor-throw, sealed image | 9.8 MB | 109, 158 | 53, 57 | 139, 64 | 66, 65 |
+| llvm-rt-eh, sealed image | 10.2 MB | 122, 131 | 49, 58 | 153, 61 | 70, 75 |
+| samples/io, sealed image | 51.1 MB | 532, 576 | 207, 272 | 665, 236 | 315, 265 |
+
+**The other runners**, where their time goes:
+
+| runner, program | the start | of it our units' text | changed here |
+|---|---|---|---|
+| boundrun, quintet on the core (five units, 3.3 MB) | 614 to 746 ms to Scheme's first unit loaded, 420 to 545 of it hsi's library | 106 to 118 (Haskell's 85 to 99, the others 2 to 7 each) | x86i's tables, 67 ms before `main`; the C unit |
+| boundrun, duo on the core, the whole run (best) | 331 to 345 ms before, 192 to 202 after | not separated | the same two |
+| boundrun, quartet on the core, the whole run (best) | 334 to 454 before, 352 to 373 after: no difference shown | not separated | the same two |
+| managedrun, r7rs/chibi (4.3 MB) | 300 to 380 ms to the unit loaded, of a whole run of 600 | all but 8; the reading alone 110 to 157 | nothing |
+
+**Built.**
+
+- `coreflat/ops.ae`: a flat operation is read straight from the text into the loader's `Op`, and each form is loaded before the next is read. Before, the text became lists, vectors and maps, all of them
+  held, and `ToOp` made operations of those. A form the straight reader does not know goes to the old reader whole, by itself; a load that fails reads the text again, so a fault of reading is still
+  told before a fault of loading. The sealed image's heads, initializers and bodies are read the same way.
+- `x86i`'s decode tables are parsed when the first instruction is decoded. Go's `init` did it in every program that links the package: 42 ms and 17.6 MB in flatrun, which decodes nothing unless it checks an image.
+
+**What the image still needs of the unit**: the SHA-256 of its text, the initializers, the functions' heads, and the body of a function that the evaluator enters. In samples/io the code commands are 40.6 of
+the 51 MB and are not parsed; the 1,265 initializers are 9.8 MB and are.
+
+**The controls.** `flatrun --read-check` reads each form both ways, and forty edited copies of it, and holds the two answers to each other, a refusal's reason too. Over fifty units of `test/core/kernel` and
+`test/core/exe` every flat form but the header is read straight, with no difference. The flat sample has four rows of it: c-sample, `tools/flatrun/read-forms.txt`, and the mutants `read-twice` and `read-type`,
+which must be found. Thirteen malformed units are refused by the old and the new flatrun with one message and one status. A seal's check names its sources, and coreflat and x86i are among them: images sealed
+before are refused as unsealed and are sealed again.
+
+**Decisions (none ruled).**
+
+> **CR12-P123. The unit's form on disk.** (a) A binary form of the unit, sealed by its text's hash. (b) The text, read faster. Built: (b): there is no second form to refuse or to round-trip, and it serves the unit
+> without an image too. (a) could still take the initializers from a sealed load.
+>
+> **CR12-P124. The evaluator's bodies at first entry, without an image.** (a) A sealed index of the functions' places. (b) Every body built at the load. Kept: (b). (a) is estimated, not measured, to save about half of
+> what is left on samples/io; no driver runs one large unit on the evaluator many times, and a refusal would move from the load to the first entry.
+>
+> **CR12-P125. The collector's tuning set before managedrun's load.** Tried: CPU 441 to 559 ms became 248 to 349, the time 297 to 353 became 266 to 350, the memory 82 MB became 114. Not taken: the time does not move.
+
+**Left.**
+
+- managedrun: `coremanaged` reads the unit whole through its own copy of the old reader, and reading is a third or more of its load. The straight reader is the thing to try there; it was not tried.
+- Haskell's units in boundrun are registered whole: 85 to 99 ms, about 14% of quintet's start.
+- The initializers of constants as data in the sealed image: 9.8 MB of samples/io's text are parsed at each load.
+- hsi's library is the largest part of quintet's start; it is not a unit of the core.
+- Nothing here was timed or run on arm64.

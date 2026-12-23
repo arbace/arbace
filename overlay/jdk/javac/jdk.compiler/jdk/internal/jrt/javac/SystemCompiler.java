@@ -65,12 +65,12 @@ public final class SystemCompiler implements JavaCompiler {
         return fm;
     }
 
-    /** javac on Arbace's command line (Main), its diagnostics to err. */
+    /** javac on Arbace's command line (Main), its diagnostics to err, what --version and --help print to out. */
     @Override
     public int run(InputStream in, OutputStream out, OutputStream err, String... arguments) {
         PrintWriter w = new PrintWriter(err == null ? System.err : err, true);
         try {
-            return Main.run(arguments, w);
+            return Main.run(arguments, new PrintWriter(out == null ? System.out : out, true), w);
         } catch (IOException e) {
             w.println("error: " + e.getMessage());
             w.flush();

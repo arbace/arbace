@@ -1,35 +1,47 @@
 # Wasm on the flat dialect (doc/core/SPEC.md §22.10), sourced by bin/core-kernel (its $root, $work, $main) for
 #   bin/core-kernel wasm-flat [--only LIST] [--native] [--mutant M]
-#         the scripts of LIST (paths under the testsuite, or test/... of the checkout; default test/core/kernel/wasm-flat-sample.txt),
+#         the scripts of LIST (paths under the testsuite, or test/... and .tmp/... of the checkout; default test/core/kernel/wasm-flat-sample.txt),
 #         each one program (arbace.kernel.wasmflat.run units) run by CR3's evaluator (tools/flatrun), with --native also through the
 #         own back end; every command judged against wai's record test/wasm/eval-results.edn
+#         (doc/core/SPEC.md §22.19, CR11-W48: a script whose program refused a module as a managed unit's, for gc, also runs whole
+#         on the managed side, the core's evaluator over wai's machine, and the judge takes those rows from that run)
 #   bin/core-kernel wasm-flat --census [--only LIST]
 #         every module of the scripts (default the whole testsuite) lowered, nothing run: lowered, or refused by its class
 #   bin/core-kernel wasm-flat --controls
-#         test/core/kernel/wasm-flat-controls.wast: every row passes, and each faulty lowering fails the row it must; then --failed's
+#         test/core/kernel/wasm-flat-controls.wast: every row passes, and each faulty lowering fails the row it must; then --failed's and --gc's
 #   bin/core-kernel wasm-flat --failed
 #         test/core/kernel/wasm-flat-failed.wast, a module that does not instantiate: its rows and its importers' fail by name and
 #         none is run (wasm-flat-failed.rows, wai's verdicts), and a harness that runs them all the same is caught
+#   bin/core-kernel wasm-flat --gc
+#         test/core/kernel/wasm-flat-gc{,-link}.wast, managed units (doc/core/SPEC.md §22.19): each row's verdict or refusal
+#         wasm-flat-gc.rows', and the harness's mutants no-gc-link and gc-link-gc-only each caught
 . "$root/bin/lib/core/wasm-run"
 
 flat_plans() { # ONLY OUT-DIR
   local only=$1 w=$2
-  if [ -n "$only" ] && grep -q '^test/' "$only"; then
-    { grep '^test/' "$only" | awk -v r="$root" '{ n = $1; sub(/.*\//, "", n); printf "testsuite/%s\t%s/%s\n", n, r, $1 }'; } > "$w/own.list"
-    grep -v '^test/' "$only" > "$w/only.txt" || true
+  if [ -n "$only" ] && grep -qE '^(test|\.tmp)/' "$only"; then
+    { grep -E '^(test|\.tmp)/' "$only" | awk -v r="$root" '{ n = $1; sub(/.*\//, "", n); printf "testsuite/%s\t%s/%s\n", n, r, $1 }'; } > "$w/own.list"
+    grep -Ev '^(test|\.tmp)/' "$only" > "$w/only.txt" || true
     if grep -qv '^#\|^$' "$w/only.txt"; then wasm_scripts "$w/only.txt" 1 "$w/ts.list" || return 1; else : > "$w/ts.list"; fi
     cat "$w/ts.list" "$w/own.list" > "$w/scripts.list"
   else wasm_scripts "$only" 1 "$w/scripts.list" || return 1; fi
   arbace_tool -m arbace.wasm.check plan "$w/scripts.list" "$w" 2> "$w/plan.err" > "$w/plan.log" || { cat "$w/plan.err" >&2; return 1; }
 }
-flat_tool() { arbace_tool -m arbace.kernel.wasmflat.run "$@" 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2); }
+. "$root/bin/lib/code-stamp.bash" # what the images' emitter's key names (BACKEND-PILOT.md §35.2)
+flat_tool() { ARBACE_CODE_STAMP=${ARBACE_CODE_STAMP:-$(arbace_code_stamp "$root")} arbace_tool -m arbace.kernel.wasmflat.run "$@" 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2); }
 
 # flat_side W SIDE [FLAG...]: each script's program run, W/SIDE/SLUG.out and .err; W/SIDE/time.tsv: SLUG STATUS SECONDS
 flat_side() {
   local w=$1 side=$2 slug st fl t0; shift 2
   mkdir -p "$w/$side"; : > "$w/$side/time.tsv"
   while IFS=$'\t' read -r slug _; do
-    fl=(); [ "$side" = native ] && fl=(--native "$w/$slug.img" --native-report "$w/$side/$slug.report" --native-census "$w/$side/$slug.census")
+    # its image sealed with its unit (BACKEND-PILOT.md §35) and loaded by its seal alone: a run without one ends with status 70, no verdict
+    if [ "$side" = native ]; then
+      rm -f "$w/$slug.bin"
+      "$root/.tmp/core-flat/flatrun" --native-seal "$w/$slug.img" "$w/$slug.bin" "$w/$slug.core" > "$w/$side/$slug.seal" 2>&1 \
+        && "$root/.tmp/core-flat/flatrun" --native-of "$w/$slug.img" "$w/$slug.bin" >> "$w/$side/$slug.seal" 2>&1 || echo "   note $slug: not sealed: $(tail -1 "$w/$side/$slug.seal")"
+    fi
+    fl=(); [ "$side" = native ] && fl=(--native-sealed-only --native "$w/$slug.bin" --native-report "$w/$side/$slug.report" --native-census "$w/$side/$slug.census")
     t0=$(date +%s.%N)
     timeout "${WASM_FLAT_TIMEOUT:-300}" "$root/.tmp/core-flat/flatrun" "${fl[@]}" "$@" "$w/$slug.core" < /dev/null > "$w/$side/$slug.out" 2> "$w/$side/$slug.err"
     st=$?
@@ -38,14 +50,33 @@ flat_side() {
   done < "$w/units.tsv"
 }
 
+
+# flat_managed W: the scripts whose program refused a module as a managed unit's (gc, or an import of a module refused for gc;
+# CR11-W48) run whole on the managed side, the core's evaluator over wai's machine (bin/lib/core/wasm-run's wasm_twin, its
+# waicore): W/managed/rows.core, whose rows the judge takes for those the flat program refused so. Nothing when none is.
+flat_managed() {
+  local w=$1 m=$1/managed slug name exe
+  rm -rf "$m"; mkdir -p "$m"; : > "$m/scripts.list"
+  while IFS=$'\t' read -r slug name _; do
+    grep -q ':refused :gc[ ,}]\|whose module is refused (gc)' "$w/$slug.cmds" 2>/dev/null || continue
+    awk -F'\t' -v n="$name" '$1 == n' "$w/scripts.list" >> "$m/scripts.list"
+  done < "$w/units.tsv"
+  [ -s "$m/scripts.list" ] || return 0
+  wasm_prepare "$m" || { echo "   FAIL managed: the scripts not lowered for the managed side (wasm_prepare)"; return 1; }
+  exe=${CORE_WASM_EXE:-$root/.tmp/core-wasm/waicore}; case $exe in /*) ;; *) exe=$root/$exe ;; esac
+  [ -n "${CORE_WASM_EXE:-}" ] || "$root/bin/lib/core/wasm-build" --ensure >&2 || { echo "   FAIL managed: the managed side not built (bin/lib/core/wasm-build)"; return 1; }
+  wasm_twin "$m" "$exe"
+  echo "   managed: $(wc -l < "$m/scripts.list") scripts on the managed side, $(grep -c . "$m/rows.core") rows; $(awk -F'\t' '$2 != "ok"' "$m/core.log" | wc -l) modules refused by its loader"
+}
+
 run_wasm_flat() {
-  local w=$work/wasm-flat only='' native='' census='' controls='' failed='' mutant='' isa=- record=$root/test/wasm/eval-results.edn rc=0
+  local w=$work/wasm-flat only='' native='' census='' controls='' failed='' gc='' mutant='' isa=- record=$root/test/wasm/eval-results.edn rc=0
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
-      --native) native=1; shift ;; --census) census=1; shift ;; --controls) controls=1; shift ;; --failed) failed=1; shift ;;
+      --native) native=1; shift ;; --census) census=1; shift ;; --controls) controls=1; shift ;; --failed) failed=1; shift ;; --gc) gc=1; shift ;;
       --mutant) mutant=$2; shift 2 ;;
-      *) echo "core-kernel wasm-flat: [--only LIST] [--native] [--mutant M] | --census [--only LIST] | --controls | --failed" >&2; return 2 ;;
+      *) echo "core-kernel wasm-flat: [--only LIST] [--native] [--mutant M] | --census [--only LIST] | --controls | --failed | --gc" >&2; return 2 ;;
     esac
   done
   export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-4GiB}
@@ -56,10 +87,14 @@ run_wasm_flat() {
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   if [ -n "$controls" ]; then . "$root/bin/lib/core/wasm-flat-controls"; run_wasm_flat_controls "$w"; return; fi
   if [ -n "$failed" ]; then . "$root/bin/lib/core/wasm-flat-controls"; run_wasm_flat_failed "$w"; return; fi
+  if [ -n "$gc" ]; then . "$root/bin/lib/core/wasm-flat-controls"; run_wasm_flat_gc "$w/gc"; return; fi
   [ -n "$native" ] && case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
   flat_plans "${only:-$root/test/core/kernel/wasm-flat-sample.txt}" "$w" || return 1
   flat_tool units "$root" "$w" "$w/plans.list" "$isa" ${mutant:+"$mutant"} || return 1
-  flat_side "$w" eval; flat_tool judge "$w" eval "$record" || rc=1
+  local mfail=; flat_side "$w" eval; flat_managed "$w" || { rc=1; mfail=1; }
+  flat_tool judge "$w" eval "$record" "$w/managed/rows.core" || rc=1
+  # a managed side that did not run leaves its rows refused (gc), which the judge counts as no difference: said by name here
+  [ -z "$mfail" ] || echo "core.wasm flat managed: FAILED, the rows refused as managed units' (gc) left refused: no verdict of theirs judged"
   if [ -n "$native" ]; then
     flat_side "$w" native; flat_tool judge "$w" native "$record" || rc=1
     awk -F'\t' '$3 == "native" && $4 !~ /; 0 entries/ { n++ } $3 == "refused-load" { b++ } END { printf "   native: %d functions entered, %d refused by the loader\n", n, b; exit b > 0 }' "$w"/native/*.report || rc=1

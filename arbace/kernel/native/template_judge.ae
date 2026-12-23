@@ -79,13 +79,13 @@
   [x]
   (let [opts (k/op-opts x) as (:attrs opts) ops (vec (n/walk-ops (:regions opts))) sig (fn [o] (n/op-sig (k/op-opts o)))]
     {:ops ops
-     :kinds (mapv (fn [o] (let [[oc rc] (sig o)] (first (n/kind-of (k/op-name o) oc rc (:attrs (k/op-opts o)))))) ops)
+     :kinds (mapv (fn [o] (let [[oc rc] (sig o)] (or ('{core.call call core.call-indirect icall core.return ret} (k/op-name o)) (first (n/kind-of (k/op-name o) oc rc (:attrs (k/op-opts o))))))) ops)
      :where (first (reduce (fn [[m next] o] (let [[v] (nth o 1) c (second (sig o))] (if (and v (next c)) [(assoc m v [c (next c)]) (update next c inc)] [m next])))
                            [{} {:i (long (:ni as)) :f (long (:nf as 0)) :w 0}] ops))}))
 (def ^:private softfp "The number a function of softfp's has here." 999)
 (defn- emitted
   "The case CS as MODE has it emitted: {:items :code :body :exits :steps ...}, or {:refused WHY}."
-  [cs {:keys [regs held exe native accepted]}]
+  [cs {:keys [regs held exe native accepted from-go]}]
   (let [x (tc/code-op cs (boolean (or exe native))) items (atom nil) isa (if exe @(:isa (:target *isa*)) (n/isa-table (:name *isa*))) assemble (:assemble isa)]
     (binding [n/*isa* (assoc isa :table-body! (fn [kd as body e res rcls]
                                                 (binding [*given* (set (keep (fn [a] (when (and (map? a) (:give a)) (or (:r a) (float-name (:d a))))) (:in e)))]
@@ -96,9 +96,11 @@
               n/*poll* (not exe) n/*entry-poll* (not exe)
               exe/*target* (:target *isa*)
               n/*exe* (when exe {:statics {tc/buffer-static (:buffer cs) tc/wides-static (:wides cs)} :tls #{} :own (fn [op] (binding [*own-op* true] (@#'exe/own! op)))})]
-      (try (let [frame (when (or exe native) (or (n/callee-frame x) (n/refuse "core.code" nil "no frame to be called with")))
+      (try (let [frames (into {} (for [cl (:callees cs)] [(:fid cl) (or (n/callee-frame (tc/callee-op cl)) (n/refuse "core.call" nil "no frame to call with"))]))
+                 frame (when (or exe native) (or (n/callee-frame x) (n/refuse "core.code" nil "no frame to be called with")))
                  ;; softfp's functions, C the core compiles itself: called, and no run goes into them
-                 f (binding [n/*callees* (if frame {0 frame, softfp frame} {}) exe/*soft* (when exe {:fid (constantly softfp) :used (atom #{})})] (n/emit-code x))] (-> ((:image *isa* identity) f) (assoc :items (filterv #(not= :label (first %)) @items) :steps @n/*steps* :native? (boolean frame)) (merge (slots-of x))))
+                 f (binding [n/*callees* (into frames (if frame {0 frame, softfp frame} {})) n/*fnrefs* (if (= 'icall (:kd cs)) (set (keys frames)) #{}) n/*aliased* (if (:aliased cs) #{0} #{})
+                             n/*wrets* (into {} (for [[fid {:keys [wret]}] frames :when wret] [fid wret])) exe/*soft* (when exe {:fid (constantly softfp) :used (atom #{})})] (n/emit-code x))] (-> ((:image *isa* identity) f) (assoc :items (filterv #(not= :label (first %)) @items) :steps @n/*steps* :native? (boolean (and frame (not from-go))) :frames frames) (merge (slots-of x))))
            (catch arbace.lang.ExceptionInfo e (if-let [o (:native/op (ex-data e))] {:refused (str o ": " (.getMessage e))} (throw e)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -125,6 +127,8 @@
                  (cond
                    (= h 'tmp) nil
                    (and ('#{sub xor} h) (= b c)) nil
+                   ;; what a constant masks away is not read
+                   (and (= 'and h) (integer? c) (not (neg? c))) (rd b (min need (bits a) (.bitLength (biginteger c))))
                    ('#{add sub mul and or xor not neg shl} h) (do (rd b (min need (bits a))) (when c (rd c (if (= h 'shl) 64 (min need (bits a))))))
                    ('#{cv} h) (rd b (min need (bits a)))
                    (= h 'lo) (rd a (min need 64))
@@ -166,10 +170,11 @@
     (cached :instances key
       (fn [] (let [ss (if (contains? (:rows t) insn) (m/instance t insn ops mods {:pc 'pc :next (if near? nxt 'next)}) (list (list 'none insn))) ] (into [ss] (facts (:cells t) ss)))))))
 
+(def ^:private decoding "Held while bytes are decoded: the decoders keep tables of their own, for one thread." (Object.))
 (defn- decoded "The instruction of the bytes BS, whatever its address: {:insn :ops :mods :size :at}, :at the operand that is a target." [bs]
   (cached :decoded bs
     (fn []
-      (let [{:keys [insn ops size data] :as d} ((:decode *isa*) {:bytes bs :off 0 :addr 0})
+      (let [{:keys [insn ops size data] :as d} (locking decoding ((:decode *isa*) {:bytes bs :off 0 :addr 0}))
             _ (when (or data (not= (long size) (count bs))) (m/refuse :decode "the bytes " bs " are no instruction"))]
         (assoc d :ops (vec ops) :at ((:relative *isa*) insn (vec ops)))))))
 
@@ -209,19 +214,20 @@
   [t at0 {:keys [code items where]}]
   (when-not (= (count code) (count items)) (m/refuse :items (count items) " items made " (count code) " instructions"))
   (prune t (reduce
-   (fn [prog [{:keys [off bytes]} it]]
+   (fn [prog [{:keys [off bytes]} it then]]
      (let [pc (+ (long at0) (long off)) {:keys [insn ops mods size at]} (decoded (vec bytes))
            nxt (+ pc (long size)) rel (when (= :rel (first it)) (second it))
            target (cond rel [:routine rel] at ((:target-of *isa*) insn pc nxt (nth ops at)))
            [ss reads writes] (instance t insn (if at (assoc ops at :target) ops) mods nxt)
            ;; a place an instruction only names (adr's) is its number; a branch's is taken by the run
            ss (if (and at (not rel) (not-any? #('#{br goto call} (first %)) ss)) (walk/postwalk-replace {:target target} ss) ss)
-           {[line in] ::site ::keys [free mapped held given own-op]} (meta (peek it)) may ((:may-write *isa*) in)]
+           {[line in] ::site ::keys [free mapped held given own-op]} (meta (peek it)) may ((:may-write *isa*) in) scratch (get (:scratch *isa*) (if (= "mov-imm!" in) (second (::site (meta (peek then)))) in) #{})]
        (assoc prog pc {:insn insn :next nxt :target target :ss ss :reads reads :writes writes :site (when line [line in (first (if (= :ins (first it)) (second it) ((peek it) 'T)))])
                        :bad (when-not (= :any may)
                               (some (fn [[c]] (let [r ((:register *isa*) c)]
                                                 (cond (nil? r) nil
                                                       (contains? may r) nil
+                                                      (and (contains? scratch r) (not (contains? mapped r)) (or (contains? given r) (not (contains? held r)))) nil
                                                       (and own-op (contains? (:own-changes *isa*) r)) nil
                                                       (and (contains? free r) (not own-op)) (str "changes " c ", a temporary it had not taken")
                                                       (contains? mapped r) (str "changes " c ", a variable's register")
@@ -231,7 +237,7 @@
                                                       (and in (contains? (:pinned *isa*) r)) (str "changes " c ", which no template may")
                                                       :else nil)))
                                     writes))})))
-   {} (map vector code items))))
+   {} (map vector code items (concat (rest items) [[:none nil]])))))
 
 (defn- routines
   "An executable's runtime routine by its name, [ADDRESS PROGRAM], emitted once."
@@ -266,34 +272,41 @@
 (defn- word-at ^long [m at] (reduce (fn [v i] (bit-or (bit-shift-left (long v) 8) (long (get m (+ (long at) (long i)))))) 0 (range 7 -1 -1)))
 (defn- noise "A number for a word nothing gives, another for each SEED." ^long [^long seed] (unchecked-multiply (+ seed 1) 0x1d8e4e27c47d124f))
 
-(def ^:private places "Where a run's own memory is." {:ctx 0x10000 :record 0x1ff00 :slots 0x20000 :fslots 0x30000 :wslots 0x38000 :statics 0x3e000 :fflags 0x3f000 :round 0x3f100 :stack 0x50000 :buffer 0x100000 :wides 0x200000})
+(def ^:private places "Where a run's own memory is." {:ctx 0x10000 :record 0x1ff00 :slots 0x20000 :fslots 0x30000 :wslots 0x500000 :statics 0x3e000 :fflags 0x3f000 :round 0x3f100 :stack 0x50000 :buffer 0x100000 :wides 0x200000 :entries 0x600000 :callees 0x2000000})
 (def ^:private back "Go's address, an exit's." 0x7000000)
 (def ^:private returned "A native caller's." 0x7000100)
 (def ^:private slot-words 96)
 (def ^:private wide-words 320)
+(def ^:private arena-words "The arena's words above a caller's slots that a callee may have." 1000)
+
+(defn- lately "F, what it gave of late kept, some N of them: a call's frame has a memory of its own, too many to keep all." [^long n f]
+  (let [m (ConcurrentHashMap.)] (fn [& as] (or (.get m as) (let [x (apply f as)] (when (>= (.size m) n) (.clear m)) (.put m as x) x)))))
 
 (def ^:private rest-of-memory
   "The memory every run of one emission target starts from: the slots', the wide area's and the context's words, numbers no template was given; the
-  buffer and the wide operands at the addresses BUFFER and WIDES."
+  buffer and the wide operands at the addresses BUFFER and WIDES; ROOM the wide area's words."
   (memoize
-   (fn [buffer wides]
+   (fn [buffer wides room]
      (let [area (fn [m at n k] (reduce (fn [m i] (word-bytes m (+ (long at) (* 8 (long i))) (noise (+ (* 1000 (long k)) (long i))))) m (range n)))
            {:keys [ctx slots fslots wslots statics fflags round stack]} places]
        (-> (into {} (concat (map-indexed (fn [i b] [(+ (long buffer) (long i)) b]) (tc/pattern))
                             (map-indexed (fn [i b] [(+ (long wides) (long i)) b]) (mapcat second @tc/wides))))
-           (area ctx 64 1) (area slots slot-words 2) (area fslots slot-words 3) (area wslots wide-words 4) (area fflags 1 5) (word-bytes round 0)
+           (area ctx 64 1) (area slots slot-words 2) (area fslots slot-words 3) (area wslots room 4) (area fflags 1 5) (word-bytes round 0)
            (area (- (long stack) 512) 72 6) (area (- (long slots) 8) 1 7)
            (area statics 8 8))))))
 
 (def ^:private context-of
-  "The context's words before an entry, and what goes with them, by what they depend on. PLACE: which window has the buffer, which the wides."
-  (memoize
-   (fn [buffer wides base place]
-     (let [w (fn [m i v] (word-bytes m (+ (long (:ctx places)) (* 8 (long i))) v)) [pb pw] place
+  "The context's words before an entry, and what goes with them, by what they depend on. PLACE: which window has the buffer, which the wides.
+  CALLS, a caller's: the stack in a window too, DEEP bytes of it below the frame and the arena's words above the caller's slots, the callees' entries,
+  and what is SHORT."
+  (lately 16
+   (fn [buffer wides base place {:keys [deep fids short aliased] :as calls}]
+     (let [w (fn [m i v] (word-bytes m (+ (long (:ctx places)) (* 8 (long i))) v)) [pb pw] place ps (when calls ([1 2 1] pb)) arena (+ (long (:slots places)) (* 8 (long slot-words)))
            window (fn [m [g lim delta] at size host] (-> m (w g at) (w lim (- (long size) 7)) (w delta (- (long host) (long at)))))
            wins (:windows *isa*) far 0x6000000000
            m (reduce (fn [m [i win]]
                        (cond (= i pb) (window m win buffer tc/buffer-size (:buffer places))
+                             (= i ps) (window m win (- (long base) 0x8000) 0x10000 (- (long base) 0x8000))
                              (= i pw) (window m win wides (count (mapcat second @tc/wides)) (:wides places))
                              ;; the others elsewhere, one of them empty
                              (= i (rem (+ 1 (long pb) (long pw)) 6)) (-> m (w (win 0) 0) (w (win 1) 0) (w (win 2) 0))
@@ -305,25 +318,36 @@
            (w n/env-fflags (:fflags places)) (w n/env-round (:round places)) (w n/env-depth 50)
            ;; the C stack below the frame, and the frame
            (as-> m (reduce (fn [m i] (word-bytes m (+ (- (long base) 1024) (* 8 (long i))) (noise (+ 9000 (long i))))) m (range 192)))
-           (word-bytes (+ (long (:statics places)) (* 8 (long tc/buffer-static))) buffer) (word-bytes (+ (long (:statics places)) (* 8 (long tc/wides-static))) wides))))))
+           (word-bytes (+ (long (:statics places)) (* 8 (long tc/buffer-static))) buffer) (word-bytes (+ (long (:statics places)) (* 8 (long tc/wides-static))) wides)
+           (as-> m (if-not calls m
+                     (let [m (reduce (fn [m i] (word-bytes m (- (long base) (* 8 (+ 1 (long i)))) (noise (+ 5000 (long i))))) m (range (quot (+ 7 (long deep)) 8)))
+                           m (reduce (fn [m i] (word-bytes m (+ arena (* 8 (long i))) (noise (+ 7000 (long i))))) m (range arena-words))
+                           m (reduce (fn [m fid] (word-bytes m (+ (long (:entries places)) (* 8 (long fid))) (if (= :entry short) 0 (+ (long (:callees places)) (* 16 (long fid)))))) m fids)]
+                       (cond-> (-> m (w n/env-cur-fn (if aliased 77 0)) (w n/env-fntab (:entries places)))
+                         (= :arena short) (w n/env-arena-lim arena) (= :depth short) (w n/env-depth 0) (= :stack short) (w n/env-lo base))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a run
+
+(def ^:private memory-of "`rest-of-memory` with `context-of`'s words, AS its arguments." (lately 16 (fn [hb hw room as] (reduce conj (rest-of-memory hb hw room) (apply context-of as)))))
 
 (defn- undefined-read "The first cell the statements read that has no defined value in the state S, or nil." [reads s]
   (first (for [[c] reads :when (= :undefined (get s c))] c)))
 
 (defn- run-from
   "The program from PC in the state S, until it is at BACK or RETURNED, [:done STATE KNOWN NATIVELY], or a trap, [:trap WHY STATE]; the sites it executed into SEEN.
-  KNOWN: a cell -> how many of its low bits it was given or has written."
-  [prog pc s known seen]
-  (loop [pc (long pc) s s known known left 60000 prog prog calls ()]
+  KNOWN: a cell -> how many of its low bits it was given or has written. CALLED, or nil: a callee's part, by its number, the state and what is known (`stand-in`)."
+  [prog pc s known seen called]
+  (loop [pc (long pc) s s known known left 1000000 prog prog calls ()]
     (cond (or (= pc (long back)) (= pc (long returned))) [:done s known (= pc (long returned))]
           (and (seq calls) (= pc (long (first (first calls)))))
           (let [[_ s0 outer] (first calls)]
             (doseq [[c r] (:register *isa*) :when (not (or (contains? (:routine-changes *isa* (:changes *isa*)) r) (= (get s c) (get s0 c))))] (m/refuse :clobber "a routine of the runtime changes " c))
             (recur pc s known (dec left) outer (rest calls)))
           (zero? left) (m/refuse :run "it does not end")
+          (< -1 pc 4096) [:trap (str "no byte at " pc ", an instruction's place") s known]
+          (and called (<= (long (:callees places)) pc (+ (long (:callees places)) 0xfffff)))
+          (let [[pc s known] (called (quot (- pc (long (:callees places))) 16) s prog)] (recur (long pc) s known (dec left) prog calls))
           :else
           (let [{:keys [ss target insn reads writes site bad] nxt :next} (or (prog pc) (m/refuse :run "control goes to " (- pc (long code-at)) ", no instruction's place"))
                 where (fn [] (str insn (when site (str " of line " (first site) ", " (second site)))))
@@ -338,11 +362,11 @@
             (cond (:fault e) [:trap (str (where) ": " (:fault e)) s known]
                   (and (= g :target) (= [:routine "rt.fpe"] target)) [:trap "the runtime's division error" s known]
                   (:trap e) [:trap (str (where) ": " (:trap e)) s known]
-                  :else (let [[at routine] (when (and (= g :target) (vector? target)) (routines (second target)))]
+                  :else (let [[at routine] (when (and (= g :target) (vector? target)) (if (vector? (second target)) [(+ (long (:callees places)) (* 16 (long (second (second target)))))] (routines (second target))))]
                           (recur (long (cond (nil? g) nxt (not= g :target) g at at :else target))
                                  (dissoc e :goes)
                                  (reduce (fn [k [c w]] (assoc k c (if (zero? (long w)) (get k c 0) (max (long w) (long (get k c 0)))))) known writes) (dec left)
-                                 (or routine prog) (if at (cons [nxt s prog] calls) calls))))))))
+                                 (or routine prog) (if routine (cons [nxt s prog] calls) calls))))))))
 
 (defn- own-slots
   "The integer and float slots the case's own statements write."
@@ -354,16 +378,18 @@
 
 (defn- stray
   "What the run wrote that is not a case's to write, or nil. B its memory after it, of the case CS."
-  [{:keys [mem sp slots-written base]} ^Bytes b host exit-native]
+  [{:keys [mem sp slots-written base callees was] :as cs} ^Bytes b host exit-native]
   (let [{:keys [ctx slots fslots wslots fflags stack]} places [is fs] slots-written size (long tc/buffer-size) host (long host)]
     (first (for [at (sort (.-written b)) :let [at (long at) in (fn [a n] (<= (long a) at (dec (+ (long a) (* 8 (long n))))))
                                              slot (fn [a] (quot (- at (long a)) 8))
                                              bad (cond (in slots slot-words) (let [w (slot slots)] (when-not (or (>= w tc/ni) (contains? is w) (and exit-native (>= w tc/result))) (str "slot " w)))
                                                        (in fslots slot-words) (let [w (slot fslots)] (when-not (or (>= w tc/nf) (contains? fs w) (and exit-native (>= w tc/result))) (str "float slot " w)))
-                                                       (in wslots wide-words) nil
+                                                       (in wslots (+ (long wide-words) (long (:room cs 0)))) nil
+                                                       (and callees (in (+ (long slots) (* 8 (long slot-words))) arena-words)) nil
                                                        (in fflags 1) nil
-                                                       (in ctx 64) (let [w (slot ctx)] (when-not (or (contains? (:context-writes *isa*) w) (and sp (= w n/env-sp)) exit-native) (str "the context's word " w)))
-                                                       (and exit-native (<= (- (long base) 1024) at) (< at (long base))) nil
+                                                       (in ctx 64) (let [w (slot ctx)] (when-not (or (and callees (= (get b at) (get was at))) (contains? (:context-writes *isa*) w) (and sp (= w n/env-sp)) exit-native) (str "the context's word " w)))
+                                                       (and callees (< (dec (long base)) at (+ (long base) (long (:frame cs))))) nil
+                                                       (and (or exit-native callees) (<= (- (long base) (max 1024 (long (:deep cs 0)))) at) (< at (long base))) nil
                                                        (<= host at (dec (+ host size))) (when-not mem (str "the buffer's byte " (- at host)))
                                                        :else (str "the memory at " at))]
                  :when bad]
@@ -443,38 +469,117 @@
     (or (and (#{'fbin 'i2f 'r32 'fld 'w2f} kind) (integer? v) (nan? v)) (and (= 'fst kind) (some #(and (integer? %) (nan? %)) xs))
         (and (#{'copy 'zero} kind) (> size (long n/max-inline)))
         (and (= 'copy kind) (every? integer? xs) (< 0 (Math/abs (- (long (first xs)) (long (second xs)))) size))
-        (when-let [f (:hands *isa*)] (f kind as xs)))))
+        ;; an atomic access at an address not a multiple of its size (CR11-W44 (b), SPEC.md §22.17): one answer on both ISAs
+        (and ('#{ald ast armw acas} kind) (integer? (first xs))
+             (pos? (mod (long (first xs)) (long ({"i8" 1 "u8" 1 "i16" 2 "u16" 2 "i32" 4 "u32" 4} (n/nm (:ty as)) 8)))))
+        (when-let [f (:hands *isa*)] (f kind as xs v)))))
+
+(defn- unsettled "What is wrong with the x87 of the state S between two operations, its control word CW before them, or nil: it is to hold nothing and round as before." [s cw]
+  (when cw (cond (not= 0 (get s 'FTW)) "leaves something in the x87's registers" (not= cw (get s 'FCW)) (str "leaves the x87's control word " (get s 'FCW)))))
+(defn- stand-in
+  "A callee's part of a call: the callee CL whose frame is FRAME, entered in the state S with the registers and the context the convention says, or
+  refused (:callee); it leaves what it takes in the buffer, by the frame's own places, changes every register and all its memory that a callee may,
+  and returns by the record: [ADDRESS STATE KNOWN]. WAS the memory before the caller ran, BASE the caller's frame, HB the buffer, HW the wide operands,
+  WIDES their address in the program."
+  [{:keys [fid gives variadic frame] :as cl} {:keys [NI NF NW wstride pack]} {:keys [exe was base hb hw wides]} s prog seed]
+  (let [{:keys [slots top base-in value kept sp]} (:callee *isa*) {:keys [ctx]} places
+        byte-at (fn [b at] (long (or (get b at) (m/refuse :callee "its callee finds nothing at " at))))
+        word (fn [b at] (reduce (fn [v i] (bit-or (bit-shift-left (long v) 8) (long (byte-at b (+ (long at) (long i)))))) 0 (range 7 -1 -1)))
+        cw (fn [b i] (word b (+ (long ctx) (* 8 (long i))))) had (fn [i] (cw was i)) ^Bytes b (:bytes s) has (fn [i] (cw b i))
+        is (fn [what got want] (when-not (= got want) (m/refuse :callee "its callee finds " got " in " what ", not " want)))
+        record (long (had n/env-arena)) here (+ record (* 8 (long n/record-words))) floats (+ here (* 8 (long NI))) area (+ floats (* 8 (long NF))) end (+ area (* 8 (long NW) (long wstride)))
+        rec (fn [i] (word b (+ record (* 8 (long i))))) in (long (has n/env-cur-base)) va (+ in (bit-and -16 (+ 15 (long frame))))]
+    (when-let [why (unsettled s (get (:units *isa*) 'FCW))] (m/refuse :callee "a call " why))
+    (is "the slots' register" (get s slots) here) (is "the arena's register" (get s top) end)
+    (when-not (contains? prog (rec 0)) (m/refuse :callee "its callee would return to " (rec 0) ", no instruction's place"))
+    (is "the record's slots" (rec 1) (:slots places)) (is "the record's frame" (rec 2) base) (is "the record's stack pointer" (rec 4) base)
+    (is "the record's float slots" (rec 5) (had n/env-fslots)) (is "the record's wide area" (rec 6) (had n/env-wslots))
+    (when base-in (is "the frame's register" (get s base-in) in))
+    (if exe (is "the stack's pointer" (get s sp) in)
+        (doseq [[what got want] [["the record's function" (rec 3) (had n/env-cur-fn)] ["the context's slots" (has n/env-cur-slots) here] ["the context's function" (has n/env-cur-fn) fid]
+                                 ["the context's stack pointer" (has n/env-sp) in] ["the context's arena" (has n/env-arena) end] ["the depth's count" (has n/env-depth) (dec (long (had n/env-depth)))]]]
+          (is what got want)))
+    (when (pos? (long NF)) (is "the context's float slots" (has n/env-fslots) floats)) (when (pos? (long NW)) (is "the context's wide area" (has n/env-wslots) area))
+    (let [copy (fn [b to from n] (reduce (fn [b i] (assoc b (+ (long to) (long i)) (byte-at b (+ (long from) (long i))))) b (range n)))
+          b (reduce (fn [b [[what a] at n]]
+                      (let [to (+ (long hb) (long at))]
+                        (case what :base (word-bytes b to in) :me (word-bytes b to fid) :pack (word-bytes b to (unsigned-bit-shift-right (long (rec 3)) 32))
+                              (copy b to (case what :slot (+ here (* 8 (long a))) :fslot (+ floats (* 8 (long a))) :frame (+ in (long a)) :va (+ va (long a))) n))))
+                    b (tc/taken cl))
+          [what g n off] gives to (when (= :agg what) (word b (+ here (* 8 (long g))))) b (if to (copy b to (+ (long hw) (long off)) n) b)
+          ls (when (= :wide what) (limbs-of g n)) far (> (count ls) 2) [v0 v1 v2] value
+          given (case what nil {} :slot {v0 (word b (+ here (* 8 (long g))))} :fslot {v0 (word b (+ floats (* 8 (long g))))} :agg {v0 to}
+                      :wide (if far {v0 area v2 (count ls)} {v0 (ls 0) v1 (get ls 1 (noise seed)) v2 (count ls)}))
+          ;; its own memory as it leaves it: its slots, its frame and what a signal or a call of its own had below
+          junk (fn [m from to] (reduce (fn [m a] (if (contains? m a) (assoc m a (bit-and 0xff (+ 0x33 (* 7 (long a)) (long seed)))) m)) m (range from to)))
+          m (-> (.-bytes ^Bytes b) (junk here end) (junk (- in 128) (if (pos? (long variadic)) (min (long base) (+ va 88)) va)))
+          m (if far (reduce (fn [m [i l]] (word-bytes m (+ area (* 8 (long i))) l)) m (map-indexed vector ls)) m)
+          m (reduce (fn [m [i v]] (word-bytes m (+ (long ctx) (* 8 (long i))) v)) m
+                    (cond-> {n/env-cur-base (rec 2) n/env-fslots (rec 5) n/env-wslots (rec 6)}
+                      (not exe) (assoc n/env-cur-slots (rec 1) n/env-cur-fn (rec 3) n/env-sp (rec 4) n/env-arena record n/env-depth (inc (long (has n/env-depth))))))
+          kept (cond-> {slots (rec 1) top record} base-in (assoc base-in (rec 2)) exe (assoc sp (rec 4)) true (into (map (fn [c] [c (get s c)]) (cond-> (into kept (keys (:units *isa*))) (not exe) (conj sp)))))
+          others (into {} (for [[j c] (map-indexed vector (:order (:table *isa*))) :when (not (contains? (:units *isa*) c))]
+                            [c (case ((:cells (:table *isa*)) c) flag :undefined u128 (.shiftLeft (biginteger (bit-and Long/MAX_VALUE (noise (+ 900 (long seed) (long j))))) 63) (noise (+ 700 (long seed) (long j))))]))]
+      [(rec 0) (merge s others given kept {:bytes (Bytes. m (.-written ^Bytes b))}) (into {} (map (fn [c] [c 128])) (concat (keys given) (keys kept)))])))
+
+(defn- gives-wrong
+  "What a callee of the kind ret has not given back as the evaluator's call has it, or nil; READ gives a value of the class C where a caller finds it."
+  [{:keys [returns] :as cs} answer hb ^Bytes b {:keys [i f w]}]
+  (let [is (fn [got want] (when-not (= got want) (str "gives " got ", not " want)))]
+    (case (if (vector? returns) :w returns)
+      :f (is f (:f answer))
+      ;; the evaluator's caller has left it in the buffer
+      :w (let [t (second returns) at (+ (long (:mem-at answer)) 16) want (limbs-from t (mapv #(bit-and 0xff (long (aget ^bytes (:mem answer) (+ at (long %))))) (range (:size (n/wtype t)))))] (is (w (count want)) (conj want (count want))))
+      (or (is i (:i answer))
+          (when (:mem cs) (first (for [j (sort (into (changed (:mem answer) (:mem-at answer)) (keep (fn [a] (let [j (- (long a) (long hb))] (when (< -1 j (long tc/buffer-size)) j))) (.-written b))))
+                                       :let [g (get b (+ (long hb) (long j))) want (bit-and 0xff (long (aget ^bytes (:mem answer) (+ (long (:mem-at answer)) (long j)))))] :when (not= g want)]
+                                   (str "leaves " g " at the buffer's byte " j ", not " want))))))))
 
 (defn- judge-point
   "The emitted case at one point: {:why WHY-OR-NIL :asked 1 WHERE THE EVALUATOR FAULTS :stepped N ...}. ANSWER {:i :f :base :sp :mem} the evaluator's, or {:fault LINE}."
-  [{:keys [mem sp frame] :as cs} {:keys [prog body nentry exits native?] :as made} {:keys [exe] :as mode} {:keys [buffer wides place seed answer node poll] :as at} {:keys [i f] :as point} seen]
+  [{:keys [mem sp frame] :as cs} {:keys [prog body nentry exits native?] :as made} {:keys [exe] :as mode} {:keys [buffer wides place seed answer node poll] :as at} {:keys [i f cw] :as point} seen]
   (let [{:keys [slots fslots ctx stack record]} places
-        base (long (:base answer 0x7fffff000000))
+        ;; an executable has no evaluator to leave a call to: no room is its end
+        answer (if (and exe (:short point)) (assoc answer :fault "segmentation: no room for a call") answer)
+        ;; the evaluator's record is the case's, which called this one with its further arguments: the frame below that one's
+        base (let [b (long (:base answer 0x7fffff000000))] (if-let [xs (:further cs)] (bit-and -16 (- b (long frame) (* 8 (count xs)) 16)) b))
         hb (if exe buffer (:buffer places)) hw (if exe wides (:wides places))
+        units (cond-> (:units *isa*) (and cw (seq (:units *isa*))) (assoc 'FCW cw))
         num (fn [x] (if (vector? x) (+ (long (second x)) (long (if (= :at (first x)) buffer wides))) x))
-        m0 (-> (reduce conj (rest-of-memory hb hw) (context-of buffer wides base place))
+        m0 (-> (memory-of hb hw (max (long wide-words) (long (:room cs 0))) (vector buffer wides base place (when (:callees cs) {:deep (:deep cs 1024) :fids (mapv :fid (:callees cs)) :short (:short point) :aliased (:aliased cs)})))
                (as-> m (reduce (fn [m [j v]] (word-bytes m (+ (long slots) (* 8 (long j))) v)) m (concat (map-indexed (fn [j x] [j (num x)]) i) (map #(vector % 0) [3 5 6 7]))))
                (as-> m (reduce (fn [m [j v]] (word-bytes m (+ (long fslots) (* 8 (long j))) v)) m (concat (map-indexed vector f) [[3 0]])))
                (word-bytes stack back)
                (word-bytes (+ (long ctx) (* 8 (long n/env-resume))) body)
                (word-bytes (+ (long ctx) (* 8 (long n/env-poll))) poll))
         m0 (if native? ((:native-memory *isa*) m0 {:record (- (long slots) (* 8 (long n/record-words))) :back returned :base base :stack stack :ctx ctx}) m0)
+        ;; its own further arguments, above its frame, and their bytes and count in its record, as its caller leaves them (§29.4)
+        m0 (if-let [xs (seq (map-indexed vector (:further cs)))]
+             (reduce (fn [m [j [c k]]] (word-bytes m (+ base (bit-and -16 (+ 15 (long frame))) (* 8 (long j))) (num (nth (c point) k)))) (word-bytes m0 (- (long slots) (* 8 (- (long n/record-words) 3))) (bit-or (* 8 (count xs)) (bit-shift-left (count xs) 32))) xs)
+             m0)
+        cs (assoc cs :was m0 :base base) called (when (:callees cs) (fn [fid s prog] (stand-in (first (filter #(= fid (:fid %)) (:callees cs))) ((:frames made) fid) {:exe exe :was m0 :base base :hb hb :hw hw :wides wides} s prog (+ (long seed) (long fid)))))
         enter (fn [mem seed resume]
                 (let [regs (into {} (map-indexed (fn [j c] [c (if (= 'u128 ((:cells (:table *isa*)) c)) (.add (.shiftLeft (biginteger (bit-and Long/MAX_VALUE (noise (+ (long seed) (long j))))) 64) (biginteger (bit-and Long/MAX_VALUE (noise (+ (long seed) 50 (long j)))))) (noise (+ (long seed) (long j))))])
                                                  (:order (:table *isa*))))
                       go? (or resume (not native?)) given (if-not go? ((:native-entry *isa*) (assoc places :base base :exe exe :poll poll :word (fn [i] (word-at m0 (+ (long ctx) (* 8 (long i))))))) ((:entry *isa*) places))
                       flags (into {} (for [[c ty] (:cells (:table *isa*)) :when (= 'flag ty)] [c :undefined]))]
-                  (run-from prog (+ (long code-at) (long (if go? 0 nentry))) (merge regs flags given {:bytes (if resume (unlogged mem #(word-bytes % (+ (long ctx) (* 8 (long n/env-resume))) resume)) mem)})
-                            (into {} (for [c (keys given)] [c 128])) seen)))
+                  (run-from prog (+ (long code-at) (long (if go? 0 nentry))) (merge regs flags units given {:bytes (if resume (unlogged mem #(word-bytes % (+ (long ctx) (* 8 (long n/env-resume))) resume)) mem)})
+                            (into {} (for [c (concat (keys given) (keys units))] [c 128])) seen called)))
+        returned (fn [s natively read]
+                   (let [b (:bytes s)]
+                     (or (when (:fault answer) (str "returns, where the evaluator has " (:fault answer)))
+                         (stray (if (vector? (:returns cs)) (assoc cs :mem false) cs) b hb natively) (when natively (returned-wrong s b base exe))
+                         (gives-wrong cs answer hb b read))))
         after (fn [s] (Bytes. (.-bytes ^Bytes (:bytes s)) (.-written ^Bytes (:bytes s))))
         finish (fn [s]
-                 (let [^Bytes b (:bytes s) ri (word-at b (+ (long slots) 24)) rf (word-at b (+ (long fslots) 24))]
-                   {:loose (boolean (and exe (:f answer) (not= rf (:f answer)) (nan? rf) (nan? (:f answer))))
+                 (let [computes (and exe (contains? '#{fbin r32} (:kd cs))) ; a NaN the machine made, its bits its own; one moved keeps them
+                       ^Bytes b (:bytes s) ri (word-at b (+ (long slots) 24)) rf (word-at b (+ (long fslots) 24))]
+                   {:loose (boolean (and computes (:f answer) (not= rf (:f answer)) (nan? rf) (nan? (:f answer))))
                     :why (or (stray (assoc cs :base base) b hb (or native? exe))
                              (if (or native? exe) (returned-wrong s b base exe) ((:after *isa*) s places false))
                              (cond (:fault answer) (str "ends, where the evaluator has " (:fault answer))
                                    (not= ri (:i answer)) (str "gives " ri ", not " (:i answer))
-                                   (not= rf (:f answer)) (when-not (and (nan? rf) (nan? (:f answer)) (or exe (not (:nan-bits? cs true)))) (format "gives the float %x, not %x" rf (:f answer)))
+                                   (not= rf (:f answer)) (when-not (and (nan? rf) (nan? (:f answer)) (or computes (not (:nan-bits? cs true)))) (format "gives the float %x, not %x" rf (:f answer)))
                                    mem (let [^bytes want (:mem answer) at (long (:mem-at answer)) hb (long hb)]
                                          ;; the bytes either wrote
                                          (first (for [j (sort (into (changed want at) (keep (fn [a] (let [j (- (long a) hb)] (when (< -1 j (long tc/buffer-size)) j))) (.-written b))))
@@ -486,15 +591,27 @@
         (if (= how :trap)
           (assoc facts :asked 1
                  :why (cond (not (and exe (:fault answer))) (str "traps: " s)
-                            (not= (boolean (re-find #"no byte at" s)) (boolean (re-find #"segmentation|stack overflow" (:fault answer)))) (str "traps otherwise than by " (:fault answer) ": " s)
+                            (not= (boolean (re-find #"no byte at" s)) (boolean (re-find #"segmentation|stack overflow|call of a non-function" (:fault answer)))) (str "traps otherwise than by " (:fault answer) ": " s)
                             :else (changed-before (assoc cs :base base) (:bytes left) hb true nil)))
           (let [code (when-not natively ((:exit-code *isa*) s))]
-            (cond (or natively (= 0 code)) (merge facts (finish s))
+            (cond (unsettled s (get units 'FCW)) (assoc facts :why (str "a way out " (unsettled s (get units 'FCW))))
+                  (and (= 'ret (:kd cs)) (or natively (= 1 code)))
+                  (assoc facts :why (returned s natively (let [[v0 v1 v2] (map #(get s %) (:value (:callee *isa*))) n (when v2 (long v2))]
+                                                           {:i (if natively v0 0) :f v0
+                                                            :w (fn [want] (cond (not= n want) [:limbs n] (> (long want) 2) (conj (mapv #(word-at (:bytes s) (+ (long v0) (* 8 (long %)))) (range want)) n) :else (conj (subvec [v0 v1] 0 want) n)))})))
+                  (or natively (= 0 code)) (merge facts (if (and (:short point) (not exe) (zero? (long (:stepped facts)))) {:why (str "makes the call, with no room: " (name (:short point)))} (finish s)))
                   (not (<= 2 (long code) (inc (count exits)))) (assoc facts :why (str "ends with the code " code ", no exit's"))
                   :else
                   (let [{:keys [kind resume op]} (nth exits (- (long code) 2))]
                     (cond (= :yield kind) (if (and (zero? (long (get s (:countdown *isa*)))) (< polls 9)) (recur (enter (after s) (+ (long seed) 1000) resume) (inc polls) facts)
                                               (assoc facts :why "yields before its countdown is out"))
+                          ;; the return is Go's, from the operands' places
+                          (and (= :ret kind) (= 'ret (:kd cs)))
+                          (let [o (nth (:ops made) op) b (:bytes s) [[c n]] (map (:where made) (nth o 3)) at (fn [base k] (word-at b (+ (long base) (* 8 (long k)))))
+                                [wrong unseen] (operands-wrong made o (values-of made (:kd cs) point num buffer wides nil) b) st (long (:wstride made))]
+                            (-> (update facts :unseen + unseen)
+                                (assoc :asked 1 :why (or wrong (if (or (:ret-f32 cs) (= :m (:returns cs))) (changed-before cs b hb false nil)
+                                                                   (returned s false {:i (when (= :i c) (at slots n)) :f (when (= :f c) (at fslots n)) :w (fn [want] (let [k (* st (long n))] (conj (mapv #(at (:wslots places) (+ k (long %))) (range want)) (at (:wslots places) (+ k (dec st))))))}))))))
                           (not= :step kind) (assoc facts :why (str "ends by an exit of the kind " (name kind)))
                           :else
                           ;; asked: nothing changed, the operands where the step reads them, and a reason to ask
@@ -511,7 +628,7 @@
                                 why (or (changed-before (assoc cs :base base) (:bytes s) hb (or native? exe) (when (and mem (or (pos? (long (:stepped facts))) (and first-of (> (long op) (long first-of))))) answer)) wrong
                                         (if (:fault answer)
                                           (when-not mine (str "asks for the step of " opk ", where " (:fault answer)))
-                                          (when-not (and v (may-ask opk v values o)) (str "asks for the evaluator's step of " opk ", where the template must run"))))]
+                                          (when-not (if (#{'call 'icall} opk) (or (:short point) (= true (:asks cs)) (and (= :nan (:asks cs)) (some nan? f))) (and v (may-ask opk v values o))) (str "asks for the evaluator's step of " opk ", where the template must run"))))]
                             (cond why (assoc facts :why why)
                                   (:fault answer) (assoc facts :asked 1)
                                   (> (long (:stepped facts)) 9) (assoc facts :why "asks again and again")
@@ -519,7 +636,7 @@
                                   :else (let [b (unlogged (after s) #(cond-> (if (= :w c)
                                                                             (let [at (+ (long (:wslots places)) (* 8 (long (:wstride made)) (long n)))]
                                                                               (word-bytes (reduce (fn [m [i l]] (word-bytes m (+ at (* 8 (long i))) l)) % (map-indexed vector v)) (+ at (* 8 (dec (long (:wstride made))))) (count v)))
-                                                                            (word-bytes % (+ (long (if (= :i c) slots fslots)) (* 8 (long n))) v))
+                                                                            (if c (word-bytes % (+ (long (if (= :i c) slots fslots)) (* 8 (long n))) v) %))
                                                                           mem (as-> m (reduce (fn [b j] (assoc b (+ (long hb) (long j)) (bit-and 0xff (long (aget ^bytes (:mem answer) (+ (long (:mem-at answer)) (long j))))))) m (changed (:mem answer) (:mem-at answer))))))]
                                           (recur (enter b (+ (long seed) 2000) resume) polls (update facts :stepped inc)))))))))))
       (catch arbace.lang.ExceptionInfo e (case (:asm/class (ex-data e)) nil (throw e) :none {:none (str/replace (.getMessage e) "none: " "")} {:why (.getMessage e)})))))
@@ -566,7 +683,7 @@
                                                                :poll ([1000 2 1 1000] (rem (+ id (long j)) 4))} p mine)
                           acc (cond-> (reduce (fn [a k] (update a k + (get x k 0))) (update acc :runs inc) [:asked :stepped :unseen]) loose (update :loose inc) none (-> (update :unknown inc) (update-in [:none none] (fnil inc 0))) (:panic (answers [id p])) (update :panics inc))]
                       (if why (reduced (assoc acc :bad-at j :bad (str why ", at " (pr-str (:i p)) (when (some #{:f} (flatten (:body cs))) "")))) (let [new (when-not none (remove @seen @mine))] (vswap! seen into new) (cond-> (assoc acc :seen @seen) (seq new) (update :firsts conj [j (vec new)]))))))
-                  {:runs 0 :asked 0 :stepped 0 :unseen 0 :loose 0 :unknown 0 :panics 0 :none {} :seen #{} :firsts []} (map (fn [p] [(:j (meta p)) p]) (cond->> (few (:points cs)) (:exe mode) (remove :outside)))))))))
+                  {:runs 0 :asked 0 :stepped 0 :unseen 0 :loose 0 :unknown 0 :panics 0 :none {} :seen #{} :firsts []} (map (fn [p] [(:j (meta p)) p]) (cond->> (few (:points cs)) (:exe mode) (remove #(or (:outside %) (:unaligned %) (#{:depth :entry} (:short %))))))))))))
 
 (defn- changing
   "A change of a case's items: the first whose instruction is MNEMONIC, written by the emitter's function IN, becomes the instructions F gives
@@ -577,6 +694,11 @@
           [a [it & b]] (split-with (complement hit?) items)]
       (when-not it (throw (ex-info (str "the control's template has no " mnemonic " of " in) {})))
       (vec (concat a (map #(vector :ins (with-meta % (meta (peek it)))) (f (peek it))) b)))))
+
+(defn- after-the-jump
+  "The change F of a case's items, of those after a call's jump to its callee."
+  [f]
+  (fn [items] (let [[a b] (split-with #(not (and (#{:ins :rel} (first %)) (= "direct-call!" (second (::site (meta (peek %))))) ('#{jmpq br} (first (peek %))))) items)] (into (vec a) (f b)))))
 
 (defn- jumping
   "A change of a case's items: every conditional branch right after a MNEMONIC of the emitter's function IN always goes, F its form of a target."
@@ -611,6 +733,15 @@
 (defn- native-record "The memory M with a native caller's record below the callee's slots, and Go's frame another." [m {:keys [record back base stack ctx]}]
   (reduce (fn [m [i v]] (word-bytes m (+ (long record) (* 8 (long i))) v)) (word-bytes m ctx (:slots caller))
           (map-indexed vector [back (:slots caller) base (:fn caller) stack (:fslots caller) (:wslots caller)])))
+(defn- x87-by-hand?
+  "Whether arm64's templates of x87 may leave the operation KIND of X and Y, whose value is V, to the evaluator (arm64.ae's x87-operands!, xround and
+  .Float64): an operand or a result that is no finite normal number; for a double or a float, a number not normal or a result past its normal range."
+  [kind as x y v]
+  (let [exp (fn [w] (bit-and 0x7fff (long (w 1)))) normal? (fn [w] (and (vector? w) (neg? (long (w 0))) (< 0 (long (exp w)) 0x7fff)))]
+    (case (str kind)
+      "wbin" (not (and (normal? x) (normal? y) (normal? v)))
+      "w2f" (and (vector? x) (or (zero? (long (exp x))) (let [[least most] (if (= 1 (long (:mode as))) [16256 16510] [15360 17406])] (and (normal? x) (or (not (< (long least) (long (exp x)) (inc (long most)))) (= 0x7ff (bit-and 0x7ff (bit-shift-right (long v) 52))))))))
+      false)))
 (def isas
   "By name: the decoder's part (:decode, :relative the operand of a target the instruction holds), the registers (:register a cell's name in the
   emitter; :changes what any template may, the convention's scratch; :may-write what the emitter's function so named may besides, :any everything),
@@ -622,7 +753,7 @@
     :decode (:decode amd64/isa) :relative (fn [insn ops] (:pc ((:flow amd64/isa) {:insn insn :ops ops})))
     :register amd64-registers :changes '#{rax rcx rdx}
     :pinned '#{rbx rsp rbp rsi r12 r13 r14 df xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15}
-    :may-write (into {"prologue!" :any "return!" '#{rsi r12 rsp} "runtime" :any "retarget!" (set (keep #(when (symbol? %) %) (vals amd64-registers))) "back-edge!" '#{r13} "exit!" '#{rsp} "vla-op!" '#{rsp} "wdiv-rt!" '#{rsp} "isa" '#{r12 rsp}}
+    :may-write (into {"prologue!" :any "return!" '#{rsi r12 rsp r8 r9} "direct-call!" '#{rsi r12 rsp} "runtime" :any "retarget!" (set (keep #(when (symbol? %) %) (vals amd64-registers))) "back-edge!" '#{r13} "exit!" '#{rsp} "vla-op!" '#{rsp} "wdiv-rt!" '#{rsp} "isa" '#{r12 rsp}}
                      ;; by these alone the allocator's registers are loaded, when the mapping they are of is no more or not yet
                      (for [f ["slot-ld!" "slot-st!" "mov-rr!" "fslots!" "fslot!" "fmov-rr!"]] [f '#{r15 rdi r12 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14}]))
     :controls
@@ -642,10 +773,30 @@
        ["the read-only window's end a byte late" "ld u32" held "no byte at" (changing #(and (= 'cmpq (first %)) (= 'imm (first (nth % 2)))) "ro-test!" (fn [[op a [_ k]]] [(list op a (list 'imm (inc (long k))))]))]
        ["a range's end not tested" "copy 9" held "no byte at" (untested "host-range!" #(= '[cmpq (reg rcx)] (vec (take 2 %))))]
        ["a branch on a float > taken on equal operands" "fcmp gt, a branch's condition" {:regs :loop} "gives" (branching 'jbe 'jb)]
+       ;; the atomic accesses (CR11-W44 (b), SPEC.md §22.17): the mutants, and the cmpxchg that fails, judged by hand once (ZF 0: the slow exit, memory as it was)
+       ["an atomic add that subtracts" "armw add i32 seq_cst" held "at the buffer's byte" (changing 'xaddl "atomic!" (fn [[mn p m r]] [(list 'negl r) (list mn p m r)]))]
+       ["a sub-word old value sign-extended" "armw xchg u8 relaxed" held "gives" (changing 'movzbl "canon!" (fn [[_ d s]] [(list 'movsbl d s)]))]
+       ["a cas comparing the whole register" "acas i8 seq_cst" held "at the buffer's byte"
+        (changing 'cmpxchgb "atomic!" (fn [[_ p m [_ r]]] [(list 'cmpxchgq p m (list 'reg ('{r8b r8 r9b r9 r10b r10 r11b r11 dil rdi r15b r15 cl rcx} r r)))]))]
+       ["an atomic access past its window's test" "ald i64 seq_cst" held "no byte at" (untested "host-range!" #(= '[cmpq (reg rax)] (vec (take 2 %))))]
+       ["a cmpxchg that fails" "armw and i32 seq_cst" held "asks for the evaluator's step of armw, where the template must run" (changing 'cmpxchgl "atomic!" (fn [f] ['(notq (reg rax)) f]))]
        ["an operation the emitter refuses" "bin shl i64" {:held true :accepted (disj n/accepted 'bin)} "not judged, and not listed: step" nil]
        ["a division's trap of the wrong kind" "bin div i32" {:exe true} "traps otherwise than by" (changing 'divl "trap!" (fn [_] ['(movq (reg rax) (mem {:base rax}))]))]
-       ["the result's slot off by 8" "bin sub i32" slots "writes slot" (changing 'movslq "canon!" (fn [x] [x '(movq (mem {:base rsi :disp 32}) (reg r8))]))]])
-    :context-writes #{} :saves #{"PUSH64r"}
+       ["the result's slot off by 8" "bin sub i32" slots "writes slot" (changing 'movslq "canon!" (fn [x] [x '(movq (mem {:base rsi :disp 32}) (reg r8))]))]
+       ["a caller's register its callee does not put back" "ret of an integer" {:native true} "returns with" (changing #(= '[movq (reg rsi)] (vec (take 2 %))) "return!" (fn [_] []))]
+       ["an argument in the place beside its own" "call of integers" held "leaves" (changing #(and (= 'movq (first %)) (= 'r12 (:base (second (second %)))) (<= 56 (long (:disp (second (second %)) 0)))) "direct-call!" (fn [[op [m a] v]] [(list op (list m (update a :disp + 8)) v)]))]
+       ["a callee's stack off by 8" "call of integers" held "leaves" (changing 'andq "direct-call!" (fn [[_ d _ :as x]] [x (list 'addq d '(imm 8))]))]
+       ["a call the depth does not count" "call of integers" held "the depth's count" (changing #(and (= 'subq (first %)) (= '(imm 1) (nth % 2))) "direct-call!" (fn [_] []))]
+       ["a call with no room for it" "call of integers" held "with no room" (untested "direct-call!" #(= 'cmpq (first %)))]
+       ["a variable not loaded again after a call" "call of integers, in a loop" {:regs :loop} "read:" (after-the-jump (changing #(= '[movq (reg r15)] (vec (take 2 %))) "slot-ld!" (fn [_] [])))]
+       ["a value left on the x87's stack" "wcmp lt q80" held "leaves something in the x87's registers" (changing 'fstp "x87-cmp!" (fn [_] []))]
+       ["the x87's control word not put back" "wbin add q80" held "leaves the x87's control word" (changing #(= '(fldcw (mem {:base rbx :disp 120})) %) "x87-round-op!" (fn [_] []))]])
+    ;; the words the x87's templates pass values and the control word through
+    :context-writes #{15 16} :saves #{"PUSH64r"}
+    ;; the x87 between two operations: nothing in it, the control word Linux's and Go's (a point's :cw another), its top and what it raised anything
+    :units '{FCW 0x37F FEX 0x3D TOP 5 FTW 0 FC0 0 FC1 1 FC2 0 FC3 1}
+    ;; a callee's frame, its results' registers, and what it leaves as it was: the context, the countdown, Go's own
+    :callee '{:slots RSI :top R12 :sp RSP :value [RAX R8 R9] :kept #{RBX R13 R14 RBP XMM15 DF}}
     :windows [[3 4 5] [6 7 8] [9 10 11] [12 13 14] [29 30 31] [32 33 34]]
     :entry (fn [{:keys [ctx stack]}] {'RAX ctx 'RSP stack 'XMM15 BigInteger/ZERO 'DF 0})
     ;; an executable's C stack is RSP; the caller's words, which the return puts back, in the record below the slots
@@ -664,9 +815,10 @@
     :image (fn [f] (assoc f :code (mapv (fn [i x] (assoc (if (map? x) x {:bytes (mapv #(bit-and 255 (bit-shift-right (long (first x)) (* 8 (long %)))) (range 4)) :form (second x)}) :off (* 4 (long i)))) (range) (:code f))))
     :register (into {'FP 29 'LR 30 'SP 'sp} (for [i (range 29)] [(symbol (str "X" i)) i]))
     :changes #{0 16 17} :routine-changes #{0 16 17 28 30} :pinned #{5 6 7 12 13 14 18 19 20 21 22 23 24 25 26 27 28 29 30 'sp}
-    :may-write (into {"prologue!" :any "return!" :any "retarget!" (set (range 28)) "back-edge!" #{26} "exit!" #{0} "sp-st!" #{'sp} "isa" #{27 30}}
+    :may-write (into {"prologue!" :any "return!" :any "direct-call!" #{20 21 27} "retarget!" (set (range 28)) "back-edge!" #{26} "exit!" #{0} "sp-st!" #{'sp} "isa" #{27 30}}
                      (for [f ["slot-ld!" "slot-st!" "mov-rr!" "based!"]] [f #{15 4 3 27}]))
     :context-writes #{} :saves #{}
+    :callee '{:slots X20 :top X27 :base-in X21 :sp SP :value [X0 X1 X2] :kept #{X19 X26 X22 X23 X24 X25 X12 X13 X14 X5 X6 X7 X18 X28 FP LR}}
     :controls
     (let [held {:held true} slots {:held false} x (fn [n] (list 'reg (symbol (str "x" n)))) zeroed (fn [n] (list 'movz (x n) '(imm 0)))]
       [["the result in another register" "bin add i32" held "gives" (changing 'add "gen-bin" (fn [[op d _ b]] [(list op d b b)]))]
@@ -686,9 +838,23 @@
        ["a range's end not tested" "copy 9" held "no byte at" (untested "host-range!" #(= '[cmp (reg x17)] (vec (take 2 %))))]
        ["a branch on a float > taken on equal operands" "fcmp gt, a branch's condition" {:regs :loop} "gives" (branching 'b.le 'b.lt)]
        ["an exclusive store of another size than its load" "armw add i32 seq_cst" {:exe true} "of another size than its load-exclusive" (changing 'stlxr "atomic-op!" (fn [[_ & as]] [(cons 'stlxrh as)]))]
+       ;; the atomic accesses (CR11-W44 (b), SPEC.md §22.17): the mutants, and the store-exclusive that fails, judged by hand once (its status 1: the slow
+       ;; exit, memory as it was)
+       ["an atomic add that subtracts" "armw add i32 seq_cst" held "at the buffer's byte" (changing 'add "atomic!" (fn [[_ & as]] [(cons 'sub as)]))]
+       ["a sub-word old value sign-extended" "armw xchg u8 relaxed" held "gives" (changing 'uxtb "canon!" (fn [[_ [_ d] s]] [(list 'sxtb (x (subs (name d) 1)) s)]))]
+       ["an atomic access off its size not left to the step" "ald i32 seq_cst" held "fault" (changing 'tst "atomic!" (fn [[_ r]] [(list 'cmp r r)]))]
+       ["a cas comparing the whole register" "acas i8 seq_cst" held "at the buffer's byte" (changing 'uxtb "atomic!" (fn [[_ [_ d] [_ s]]] [(list 'mov (x (subs (name d) 1)) (x (subs (name s) 1)))]))]
+       ["an atomic access past its window's test" "ald i64 seq_cst" held "no byte at" (untested "host-range!" #(= '[cmp (reg x16)] (vec (take 2 %))))]
+       ["a store-exclusive that fails" "armw add i32 seq_cst" held "asks for the evaluator's step of armw, where the template must run" (changing 'stlxr "atomic!" (fn [f] ['(clrex) f]))]
        ["an operation the emitter refuses" "bin shl i64" {:held true :accepted (disj n/accepted 'bin)} "not judged, and not listed: step" nil]
        ["a division's trap of the wrong kind" "bin div i32" {:exe true} "traps otherwise than by"
-        (fn [items] (vec (mapcat (fn [it] (if (= [:rel "rt.fpe"] (take 2 it)) [[:ins (zeroed 16)] [:ins (list 'ldr (x 16) (list 'mem (x 16)))]] [it])) items)))]])
+        (fn [items] (vec (mapcat (fn [it] (if (= [:rel "rt.fpe"] (take 2 it)) [[:ins (zeroed 16)] [:ins (list 'ldr (x 16) (list 'mem (x 16)))]] [it])) items)))]
+       ["a caller's register its callee does not put back" "ret of an integer" {:native true} "returns with" (changing #(= (list 'ldr (x 20)) (take 2 %)) "return!" (fn [_] []))]
+       ["an argument in the place beside its own" "call of integers" held "leaves" (changing #(and (= 'str (first %)) (= (x 27) (second (nth % 2)))) "based!" (fn [[op r [m a [_ off]]]] [(list op r (list m a (list 'imm (+ 8 (long off)))))]))]
+       ["a callee's stack off by 8" "call of integers" held "leaves" (changing 'and "direct-call!" (fn [[_ d :as f]] [f (list 'add d d '(imm 8))]))]
+       ["a call the depth does not count" "call of integers" held "the depth's count" (changing 'sub "direct-call!" (fn [_] []))]
+       ["a call with no room for it" "call of integers" held "with no room" (untested "direct-call!" #(= 'cmp (first %)))]
+       ["a variable not loaded again after a call" "call of integers, in a loop" {:regs :loop} "read:" (after-the-jump (changing 'ldr "based!" (fn [_] [])))]])
     :windows [[3 4 5] [6 7 8] [9 10 11] [12 13 14] [29 30 31] [32 33 34]]
     :entry (fn [{:keys [ctx stack]}] {'X0 ctx 'SP stack 'LR back})
     :native-entry (fn [{:keys [ctx stack slots base exe word poll]}]
@@ -696,9 +862,13 @@
                           (when-not exe (map (fn [[c w]] [c (word w)]) '{X22 2 X23 3 X24 4 X25 5 X12 6 X13 7 X14 8 X5 9 X6 10 X7 11}))))
     :native-memory native-record
     ;; its division of 128 bits: a divisor of 2^64 or more, or of 2^32 or more under a dividend of 2^64 or more
-    :hands (fn [kind as [x y]]
+    :hands (fn [kind as [x y] v]
+             (if (some #{"q80"} (map n/nm (vals (select-keys as [:ty :from]))))
+               (x87-by-hand? kind as x y v)
              (when (and (= 'wbin kind) (#{"div" "rem"} (n/nm (:op as))) (vector? x) (vector? y))
-               (let [sg (:signed (n/wtype (:ty as))) bits (fn [v] (.bitLength ^BigInteger (magnitude v sg)))] (or (> (bits y) 64) (and (> (bits y) 32) (> (bits x) 64))))))
+               (let [sg (:signed (n/wtype (:ty as))) bits (fn [v] (.bitLength ^BigInteger (magnitude v sg)))] (or (> (bits y) 64) (and (> (bits y) 32) (> (bits x) 64)))))))
+    ;; the runtime's x87 routines' own (x87-call!), and what a site loads for them
+    :scratch (into {"area-addr!" #{1 2 3} "x87-call!" #{15}} (for [f ["epilogue!" "x87-operands!" "div128!"]] [f #{0 1 2 3 4 8 9 10 11 16 17}]))
     ;; its atomics' temporaries, a window's in the loader's image alone (exe_arm64.ae's atomic-op!)
     :own-changes #{5 6}
     :slots 'X20 :countdown 'X26 :frame (fn [{:keys [ctx slots record base stack]}] {'X19 ctx 'X20 slots 'X21 base 'X27 record 'SP stack})
@@ -716,9 +886,13 @@
 (defn- modes-of
   "The modes a case is judged in, and which of its points in each: every one (ALL); else the first two and one of the others in turn, the allocator's
   as well for a kind that then looks in more windows, and of the kinds with the most points the first mode has all, another a third and those that trap."
-  [all {:keys [id among exe-only kd]}]
+  [all {:keys [id among exe-only not-exe slow kd]}]
   (let [ms (modes (if among :among :alone)) id (long id)]
     (cond exe-only [[(second ms) vec]]
+          not-exe (map #(vector % vec) (remove (comp :exe second) ms))
+          ;; an executable's division goes bit by bit: 20,000 instructions of 256 bits, 300,000 of 1024; one point of :slow
+          slow (map (fn [[_ mode :as m]] [m (if (:exe mode) (fn [ps] (vec (keep-indexed (fn [j p] (when (or (:traps p) (zero? (rem (long j) (long slow)))) p)) ps))) vec)]) [(ms 0) (ms 1) (ms (+ 2 (rem id 3)))])
+          (#{'call 'icall 'ret} kd) (map #(vector % vec) (if (= 'ret kd) (conj ms ["callable, entered from Go" {:native true :from-go true}]) ms))
           (or all among) (map #(vector % vec) ms)
           :else (map-indexed (fn [i m] [m (if (or (zero? (long i)) (not ('#{bin adds pdiff} kd))) vec (fn [ps] (vec (keep-indexed (fn [j p] (when (or (:traps p) (= (rem (+ (long j) id (long i)) 3) 0)) p)) ps))))])
                              (distinct (cond-> [(ms 0) (ms 1) (ms (+ 2 (rem id 3)))] (spare-windows kd) (conj (ms 3))))))))
@@ -731,7 +905,7 @@
   (let [of (into {} (map (juxt (juxt (comp str :kd) :title) identity) cs))]
     (for [[kd title mode js] entries :when (not= mode "control")
           :let [c (of [kd title]) js (set js)]]
-      [c (or (first (filter #(= mode (first %)) (modes (if (:among c) :among :alone)))) (throw (ex-info (str "the sample's mode " mode " is none") {})))
+      [c (or (first (filter #(= mode (first %)) (map first (modes-of true c)))) (throw (ex-info (str "the sample's mode " mode " is none") {})))
        (fn [ps] (filterv #(js (:j (meta %))) ps))])))
 
 (defn judge
@@ -789,10 +963,10 @@
           :else [true name (str title ": " why) c j])))
 
 (defn- setup [root isa]
-  (let [i (get isas isa)]
+  (let [i (get isas isa) table (m/read-table (str root "/test/core/mach/" isa ".edn"))]
     (n/isa-table isa)
     (doseq [[ns path] (:sources i)] (load-marked! ns (str root "/" path)))
-    (into (assoc i :target @(:target i) :table (m/read-table (str root "/test/core/mach/" isa ".edn")))
+    (into (assoc i :target @(:target i) :table table :units (into {} (filter (comp (:cells table) key)) (:units i)))
           (for [c [:instances :decoded :pruned :routines]] [c (ConcurrentHashMap.)]))))
 
 (defn- both-sets

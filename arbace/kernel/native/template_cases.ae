@@ -12,7 +12,8 @@
             [arbace.kernel.c :as c]
             [arbace.kernel.flat :as flat]
             [arbace.kernel.native :as n]
-            [arbace.string :as str]))
+            [arbace.string :as str]
+            [arbace.walk :as walk]))
 
 (set! *warn-on-reflection* true)
 
@@ -66,6 +67,18 @@
   (mapv (fn [[h l]] (vec (for [v [l h] i (range 8)] (bit-and 0xff (bit-shift-right (long v) (* 8 (long i)))))))
         [[0 0] [Long/MIN_VALUE 0] [0x3fff000000000000 0] [-0x4001000000000000 0] [0x3fff000000000000 1] [0 1] [Long/MIN_VALUE 1] [0x7fff000000000000 0] [-0x1000000000000 0]
          [0x7fff800000000000 0] [0x7fff000000000000 1] [-0x800000000000 5] [0x7ffeffffffffffff -1]]))
+(def ^:private eighties
+  "x87's operands, by the sign and exponent's 16 bits and the significand's 64: the zeros, ones, the ends of the format and of the integers' and binary64's and
+  binary32's ranges, halves, denormals and a pseudo-denormal, the infinities, NaNs quiet and signaling, and the encodings the x87 does not support."
+  (mapv (fn [[h l]] (vec (concat (for [v [l h] i (range 8)] (bit-and 0xff (bit-shift-right (long v) (* 8 (long i))))))))
+        (concat [[0 0] [0x8000 0]]
+                (for [[h l] [[0x3fff 0] [0xbfff 0] [0x3fff 1] [0x4000 0x4000000000000000] [0x3ffb 0x4ccccccccccccccd] [0x3ffe 0] [0x4000 0x2000000000000000]
+                             [0x7ffe 0x7fffffffffffffff] [0xfffe 0x7fffffffffffffff] [0x0001 0] [0x8001 5] [0x401d 0x7fffffff80000000] [0xc01e 0x0000000080000000] [0x403d 0x7ffffffffffffffe] [0x403e 0] [0xc03e 0]
+                             [0x403e 0x7fffffffffffffff] [0x403f 0] [0x43fe 0x7ffffffffffffc00] [0x43fe 0x7ffffffffffffbff] [0x3c01 0] [0x3c00 0x7fffffffffffffff] [0x407e 0x7fffff8000000000] [0x3fff 0x0000000000000400] [0x3fff 0x0000000000000c00]
+                             [0x3f81 0x123] [0x7fff 0] [0xffff 0] [0x7fff 0x4000000000000000] [0xffff 0x4000000000001234] [0x7fff 1] [0xffff 0x2000000000000000]
+                             [0x0000 0] [0x3fff 0xffffffff]]]
+                  [h (bit-or Long/MIN_VALUE (long l))])
+                [[0 1] [0x8000 0x7fffffffffffffff] [0x3fff 0x4000000000000000] [0x7fff 0] [0x7fff 0x4000000000000001] [0x4005 0]])))
 (defn- wide-bytes "V as T's memory holds it: normalized, extended through its size." [t v]
   (let [{w :n :keys [signed size]} (wide-type t) m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)
         v (if (and signed (.testBit v (dec (int w)))) (.subtract v m) v)]
@@ -157,6 +170,13 @@
          (concat (mapcat #(repeat 5 (point %)) [(at (- (long buffer-size) (dec w))) (at -1)])
                  (map point (if read [[:wide (- n (dec w))] [:wide -1]] [[:wide 0]]))))))
 (defn- bytes-of "The bytes an access of the type T touches." [t] (case t "b" 1 ("p" "f64") 8 "f32" 4 (quot (long (width-of t)) 8)))
+(defn- signaling-places
+  "The offsets of the wide operands' bytes that are a binary32's signaling NaN, which a load must not make quiet."
+  []
+  (let [b (vec (mapcat second @wides)) at (fn [o] (bit-and 0xff (long (b o))))]
+    (for [o (range (- (count b) 3)) :when (and (= 0x7f (bit-and 0x7f (long (at (+ (long o) 3))))) (= 0x80 (bit-and 0xc0 (long (at (+ (long o) 2)))))
+                                               (some #(pos? (long %)) [(at o) (at (inc (long o))) (bit-and 0x3f (long (at (+ (long o) 2))))]))] o)))
+
 (defn- addresses "An access's address nodes, with the points' operands: [WHAT NODE [OPERAND ...]]." []
   [["" '(il 0) (map at offsets)]
    [" past" '(adds (il 0) (i 8) 1) (map at [0 5])]
@@ -171,9 +191,9 @@
 
 ;; the wide operands' places: [TYPE N] -> [:wide OFFSET]
 (def wides "[[TYPE BYTES OFFSET] ...], and the table by type." 
-  (delay (loop [ts (concat wide-types ["q128"]) off 0 out []]
+  (delay (loop [ts (concat wide-types ["q128" "q80"]) off 0 out []]
            (if-let [t (first ts)]
-             (let [vs (if (= t "q128") quads (distinct (map #(wide-bytes t %) (wide-values t)))) z (long (:size (wide-type t)))]
+             (let [vs (case t "q128" quads "q80" eighties (distinct (map #(wide-bytes t %) (wide-values t)))) z (long (:size (wide-type t)))]
                (recur (rest ts) (+ off (* z (count vs))) (into out (map-indexed (fn [i b] [t b (+ off (* z (long i)))]) vs))))
              out))))
 (def ^:private wide-places (delay (update-vals (group-by first @wides) (fn [xs] (mapv (fn [[_ _ o]] [:wide o]) xs)))))
@@ -195,7 +215,7 @@
                        (let [div (#{"div" "rem"} o) zero (first (@wide-places t))
                              ps (concat (for [[x y] (wide-pairs all j t) :when (not (and div (= y zero)))] (pt [x y out]))
                                         (when div [(traps (pt [(second (@wide-places t)) zero out]))]))]
-                         [(a-case kd (str o " " t) [(kept-wide t (list 'wbin o t (a t) (b t)))] ps :mem true)]))
+                         [(a-case kd (str o " " t) [(kept-wide t (list 'wbin o t (a t) (b t)))] ps :mem true :slow (when (and div (> (width-of t) 64)) (if (= t "u1024") 24 6)))]))
                      (idx (for [t wide-types o (ops-of kd)] [o t])))
       "wsh" (mapcat (fn [[j [o t]]]
                       (let [w (width-of t)]
@@ -287,6 +307,7 @@
                           (concat (for [p ps] (pt [p 0 2]))
                                   ;; the read-only window's last bytes, which its test takes apart
                                   (when (= what " read-only") (let [[_ b o] (last @wides)] [(pt [[:wide (- (+ (long o) (count b)) (long (bytes-of t)))] 0 2])]))
+                                  (when (= [t what] ["f32" " read-only"]) (for [o (signaling-places)] (pt [[:wide o] 0 2])))
                                   (when (= what "") (cons (traps (pt [nowhere])) (outside (bytes-of t) true #(pt [% 0 2]))))))))
               (idx (if (= 'ld kd) (distinct (concat tys ["b" "p"])) ["f32" "f64"])))
       ("st" "fst")
@@ -329,20 +350,22 @@
                  (a-case kd "after an alloca" [(eff '(vlamark 5 7)) (eff '(alloca (il 0))) (eff '(vlamark 5 7)) (keep! :i '(il 5))] [(pt [40 0])] :sp true)]
       "vlarestore" [(a-case kd "" [(eff '(vlamark 5 7)) (eff '(alloca (il 0))) (keep! :i '(vlarestore 5))] [(pt [40])] :sp true)
                     (a-case kd "of none" [(eff '(alloca (il 0))) (keep! :i '(vlarestore 6))] [(pt [40])] :sp true)]
-      ;; C's atomic accesses, an executable's own (exe.ae): one thread's, of the orders their instructions differ by
+      ;; C's atomic accesses, an executable's own (exe.ae) and the loader's images' templates (CR11-W44 (b)): one thread's, of the orders
+      ;; their instructions differ by; an address off the access's size (13: :unaligned, the loader's images alone) is the step there
       ("ald" "ast" "armw" "acas")
       (for [[j [t o order]] (idx (for [t ["i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64"] o (if (= 'armw kd) ["add" "sub" "xchg" "and" "or" "xor" "nand" "max" "min"] [nil]) order ["seq_cst" "relaxed"]] [t o order]))
             :when (or all (not= 'armw kd) (= (even? (long j)) (even? (quot (long j) 18))))]
-        (assoc (a-case kd (str (when o (str o " ")) t " " order)
-                       [(keep! :i (case (str kd)
-                                    "ald" (list 'ald t '(il 0) order) "ast" (list 'ast t '(il 0) '(il 1) order) "armw" (list 'armw o t '(il 0) '(il 1) order)
-                                    "acas" (list 'acas t '(il 0) '(il 1) '(il 2) 0 order "relaxed")))]
-                       (if (= 'acas kd)
-                         (for [off [0 8] hit [true false] x (int-edges t)] (pt [(at off) (if hit (held t off) 5) x]))
-                         (for [off [0 64] x (if (= 'ald kd) [0] (int-edges t))] (pt [(at off) x])))
-                       :mem true)
-               :exe-only true))
-      "fence" (for [o ["seq_cst" "acquire"]] (assoc (a-case kd o [(list 'x (list 'fence o)) (keep! :i '(il 0))] [(pt [5])]) :exe-only true))
+        (a-case kd (str (when o (str o " ")) t " " order)
+                [(keep! :i (case (str kd)
+                             "ald" (list 'ald t '(il 0) order) "ast" (list 'ast t '(il 0) '(il 1) order) "armw" (list 'armw o t '(il 0) '(il 1) order)
+                             "acas" (list 'acas t '(il 0) '(il 1) '(il 2) 0 order "relaxed")))]
+                (if (= 'acas kd)
+                  (concat (for [off [0 8] hit [true false] x (int-edges t)] (pt [(at off) (if hit (held t off) 5) x]))
+                          [(assoc (pt [(at 13) (held t 13) 7]) :unaligned true)])
+                  (concat (for [off [0 64] x (if (= 'ald kd) [0] (int-edges t))] (pt [(at off) x]))
+                          [(assoc (pt [(at 13) 7]) :unaligned true)]))
+                :mem true))
+      "fence" (for [o ["seq_cst" "acquire"]] (a-case kd o [(list 'x (list 'fence o)) (keep! :i '(il 0))] [(pt [5])]))
       (wide-cases all i kd))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -403,16 +426,173 @@
                                  (keep! :i '(il 5))]]]]
     (assoc c :title (str title ", " nm) :body b :among true :of i :points (vec ps))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; calls: a case of the kind call (icall, through a pointer) is a caller, its callees said by what they take and give, so that the evaluator has a
+;; function that leaves in the buffer what it was given (callee-code) and the judge a stand-in that does the same from the frame the caller
+;; built. A case of the kind ret is a callee: its :returns, the class of its result; the evaluator calls it (`unit`)
+
+(def taken-at "Where in the buffer a callee leaves what it was given." 512)
+(defn taken
+  "What a callee leaves in the buffer: [[TAKE OFFSET BYTES] ...], each from a word's start. A TAKE: [:slot N], [:fslot N], [:frame OFFSET BYTES] of its
+  frame, [:va OFFSET BYTES] of its further arguments, [:pack] how many those are, as
+  __builtin_va_arg_pack_len has it, [:base] its frame's address, [:me] its number."
+  [{:keys [takes]}]
+  (first (reduce (fn [[out at] [what _ n :as t]] (let [n (long (if (#{:frame :va} what) n 8))] [(conj out [t at n]) (+ (long at) (bit-and -8 (+ n 7)))])) [[] taken-at] takes)))
+(defn- callee
+  "A callee of the parameters PARAMS: TAKES, and GIVES what it returns: [:slot N], [:fslot N], [:wide TYPE OFFSET] of the wide operands, [:agg SLOT BYTES
+  OFFSET], so many of the wide operands' bytes at the address in SLOT; or nil. Its :ni, :nf, :frame, whether :variadic, :fid its number, when it matters."
+  [params takes gives & {:as more}]
+  (merge {:params params :takes takes :gives gives :ni 4 :nf 3 :frame 0 :variadic 0} more))
+(defn callee-code "The callee as the evaluator has it." [{:keys [fid ni nf frame variadic params gives] :as cl}]
+  (let [to (fn [at] (list 'adds (list 'g buffer-static) (list 'i at) 1)) wide (fn [off] (list 'adds (list 'g wides-static) (list 'i off) 1)) ap (- (long frame) 8)]
+    (list 'code fid ni nf frame variadic 0 params
+          (list 'do (conj (into (if (pos? (long variadic)) [(list 'x (list 'vastart (list 'fp ap)))] [])
+                                (for [[[what a n] at] (taken cl)]
+                                  (case what
+                                    :slot (eff (list 'st "i64" (to at) (list 'il a)))
+                                    :fslot (list 'x (list 'ef (list 'fst "f64" (to at) (list 'fl a))))
+                                    :frame (eff (list 'copy (to at) (list 'fp a) n))
+                                    :va (eff (list 'copy (to at) (list 'adds (list 'ld "p" (list 'fp ap)) (list 'i a) 1) n))
+                                    :pack (eff (list 'st "i64" (to at) '(vplen)))
+                                    :base (eff (list 'st "u64" (to at) '(fp 0)))
+                                    :me (eff (list 'st "i64" (to at) (list 'i fid))))))
+                          (let [[what a b c] gives]
+                            (case what
+                              nil '(ret)
+                              :slot (list 'ret (list 'reti (list 'il a)))
+                              :fslot (list 'ret (list 'retf (list 'fl a)))
+                              :wide (list 'ret (list 'retw (list 'wld a (wide b))))
+                              :agg (list 'ret (list 'retm (wide c) a b)))))))))
+
+(defn- calls
+  "The cases of a call, of a call through a pointer and of a return, each for what the templates distinguish: the places of the arguments (a slot, a
+  float's rounded or not, a scalar's, a wide number's and an aggregate's in the frame, one past the parameters), the result's class, and what
+  a call asks for first (a point's :short: no room in the arena or on the stack, no depth left, a callee without an entry)."
+  []
+  (let [out (at 16) is3 (fn [node] (keep! :i node)) args '[(ai (il 0)) (ai (il 1)) (ai (il 2))]
+        c (fn [kd title callees stmts points & {:as more}] (merge (a-case kd title [] points :mem true :callees callees :stmts stmts) more))
+        whole [[:base] [:me]] ints [[5 -7 Long/MIN_VALUE] [0 1 2] [-1 4294967296 0x123456789abcdef]]
+        three (callee '[(pi 2) (pi 0) (pi 1)] (into [[:slot 0] [:slot 1] [:slot 2]] whole) [:slot 1])
+        shorts (for [s [:arena :depth :stack :entry]] (assoc (pt (first ints)) :short s))
+        wide-size (fn [t] (long (:size (wide-type t)))) nan (first (filter #(> (long %) 0x7ff0000000000000) float-edges))
+        ret (fn [title returns stmts points & more] (apply a-case 'ret title stmts points :returns returns more))]
+    (concat
+     [(c 'call "of no argument" [(callee [] whole nil)] (fn [f] [(list 'x (list 'ecall (f 0) []))]) [(pt [])])
+      (c 'call "of integers" [three] (fn [f] [(is3 (list 'call (f 0) args))]) (concat (map pt ints) shorts))
+      (c 'call "of integers, by an alias" [three] (fn [f] [(is3 (list 'call (f 0) args))]) [(pt (first ints))] :aliased true)
+      (c 'call "of integers, its result not taken" [three] (fn [f] [(list 'x (list 'ecall (f 0) args))]) [(pt (first ints))])
+      (c 'call "of a function numbered low" [(assoc three :fid 14)] (fn [f] [(is3 (list 'call (f 0) args))]) (cons (pt (first ints)) [(assoc (pt (first ints)) :short :entry)]))
+      (c 'call "of constants and values" [(callee (mapv #(list 'pi %) (range 8)) (into whole (map #(vector :slot %) (range 8))) [:slot 7] :ni 9)]
+         (fn [f] [(is3 (list 'call (f 0) '[(ai (i 7)) (ai (i -9)) (ai (i 0x123456789abcdef)) (ai (bin "add" "i32" (il 0) (il 1))) (ai (il 2)) (ai (il 2)) (ai (fp 0)) (ai (bin "xor" "i64" (il 0) (i 1)))]))])
+         (map pt ints))
+      (c 'call "twice" [three (callee '[(pi 0) (pi 1)] [] [:slot 0])]
+         (fn [f] [(is3 (list 'bin "sub" "i64" (list 'call (f 1) [(list 'ai (list 'call (f 0) args)) '(ai (il 1))]) (list 'call (f 1) '[(ai (il 2)) (ai (il 0))])))]) (map pt ints))
+      (c 'call "of floats" [(callee '[(pf 0 0) (pf 1 1) (pi 1) (pf 2 1)] (into [[:fslot 0] [:fslot 1] [:fslot 2] [:slot 1]] whole) [:fslot 0])]
+         (fn [f] [(keep! :f (list 'fcall (f 0) '[(af (fl 0)) (af (fl 1)) (ai (il 0)) (af (fl 2))]))])
+         (map (fn [[x y z]] (pt [3] [x y z])) (partition 3 3 float-edges float-edges)))
+      (c 'call "of a large frame" [(callee '[(pi 599) (pf 8 0) (pw 5000 "s128")] (into [[:slot 599] [:fslot 8] [:frame 5000 16]] whole) [:wide "u1024" (second (second (@wide-places "u1024")))] :ni 600 :nf 9 :frame 5024)]
+         (fn [f] [(kept-wide "u1024" (list 'wcall (f 0) '[(ai (il 0)) (af (fl 0)) (aw (wld "s128" (il 1)))]))]) [(pt [5 (second (@wide-places "s128")) out])] :deep 5400)]
+     ;; a scalar whose address its callee takes
+     (for [[t w] [["i8" 1] ["u16" 2] ["i32" 4] ["i64" 8] ["p" 8] ["s5" 1]]]
+       (c 'call (str "of a scalar in memory " t) [(callee [(list 'pm 24 t w)] (into [[:frame 24 w]] whole) nil :frame 40)] (fn [f] [(list 'x (list 'ecall (f 0) '[(ai (il 0))]))]) (map pt ints)))
+     (for [[t w] [["f32" 4] ["f64" 8]]]
+       (c 'call (str "of a scalar in memory " t) [(callee [(list 'pm 8 t w)] (into [[:frame 8 w]] whole) nil :frame 24)] (fn [f] [(list 'x (list 'ecall (f 0) '[(af (fl 0))]))])
+          (for [x (concat (take 8 float-edges) (take-last 7 float-edges))] (pt [] [x])) :asks (when (= t "f32") :nan)))
+     ;; a wide number: a parameter in the frame, a result in registers or by its address
+     (for [t wide-types :let [z (wide-size t) ps (@wide-places t)] :when (or (#{4 8 16} z) (zero? (rem z 8)))]
+       (c 'call (str "of " t) [(callee [(list 'pw 16 t) '(pi 0)] (into [[:frame 16 z] [:slot 0]] whole) [:wide t (second (peek ps))] :frame (+ 16 z))]
+          (fn [f] [(kept-wide t (list 'wcall (f 0) [(list 'aw (list 'wld t '(il 0))) '(ai (il 1))]))]) (for [p ps] (pt [p 77 out]))))
+     ;; the decimal formats alone are of 8 bytes and of 4; a top limb cut without a sign
+     (for [[t z node] [["d64" 8 '(wld "d64" (il 0))] ["d32" 4 '(wld "d32" (il 0))] ["u200" 32 '(w2w "u200" "u256" (wld "u256" (il 0)))]]]
+       (c 'call (str "of " t) [(callee [(list 'pw 16 t)] (into [[:frame 16 z]] whole) nil :frame 48)] (fn [f] [(list 'x (list 'ecall (f 0) [(list 'aw node)]))])
+          (for [p (take-last 3 (@wide-places (if (= t "u200") "u256" "u128")))] (pt [p]))))
+     (for [[from t] [["s40" "s128"] ["s128" "u256"]]]
+       (c 'call (str "of " t ", given " from) [(callee [(list 'pw 16 t)] (into [[:frame 16 (wide-size t)]] whole) nil :frame 64)]
+          (fn [f] [(list 'x (list 'ecall (f 0) [(list 'aw (list 'wld from '(il 0)))]))]) (for [p (take 3 (@wide-places from))] (pt [p])) :asks true :not-exe true))
+     ;; a wide register past what one load reaches
+     [(c 'call "of u1024 after many" [(callee '[(pw 0 "u1024")] (into [[:frame 0 128]] whole) [:wide "u1024" (second (first (@wide-places "u1024")))] :frame 128)]
+         (fn [f] [(list 'when '(il 1) (list 'do (vec (repeat 245 '(x (ew (w "u24" "7")))))) nil) (kept-wide "u1024" (list 'wcall (f 0) '[(aw (wld "u1024" (il 0)))]))])
+         [(pt [(second (@wide-places "u1024")) 0 out])] :room 4400)]
+     ;; an aggregate, its bytes in the frame; one given back through a hidden address
+     (for [z [3 24 129]]
+       (c 'call (str "of an aggregate of " z) [(callee [(list 'pm 16 "" z) '(pi 1)] (into [[:frame 16 z] [:slot 1]] whole) [:slot 1] :frame 160)]
+          (fn [f] [(is3 (list 'call (f 0) [(list 'am '(il 0) z) '(ai (il 1))]))]) (concat [(pt [(at 0) 9]) (pt [(at 13) 9])] (when (= z 24) [(traps (pt [nowhere 9]))]))))
+     (for [z [8 24]]
+       (c 'call (str "giving an aggregate of " z) [(callee '[(pi 0) (pi 2)] (into [[:slot 0] [:slot 2]] whole) [:agg 0 z 40])]
+          (fn [f] [(is3 (list 'call (f 0) '[(ai (il 0))] 1 24)) (eff (list 'copy (list 'adds (list 'g buffer-static) '(i 1024) 1) '(fp 24) z))]) [(pt [5])] :frame 64))
+     ;; arguments past the parameters
+     [(c 'call "of further arguments" [(callee '[(pi 0)] (into [[:slot 0] [:va 0 8] [:va 8 8] [:va 16 16] [:va 32 12] [:va 48 32] [:va 80 8]] whole) [:slot 0] :frame 24 :variadic 1)]
+         (fn [f] [(is3 (list 'call (f 0) '[(ai (il 0)) (ai (il 0)) (af (fl 0)) (aw (wld "s128" (il 1))) (am (il 2) 12) (aw (wld "u256" (g 2))) (ai (i 5))]))])
+         (for [x (take-last 3 float-edges) y (take 2 (@wide-places "s128"))] (pt [5 y (at 13)] [x])))
+      (c 'call "of no further argument" [(callee '[(pi 0)] (into [[:slot 0]] whole) [:slot 0] :frame 24 :variadic 1)] (fn [f] [(is3 (list 'call (f 0) '[(ai (il 0))]))]) [(pt [5])])]
+     ;; the caller's own further arguments passed on (__builtin_va_arg_pack), which an image leaves to the evaluator
+     [(ret "of a call given the caller's further arguments" :i '[(ret (reti (call [:callee 0] [(ai (il 0)) (ai (il 1)) (apack)])))] [(pt [5 -7 9] [1 2 (first float-edges)])]
+           :mem true :exe-only true :further [[:i 2] [:f 1] [:i 0]] :callees [(callee '[(pi 0)] (into [[:slot 0] [:pack] [:va 0 32]] whole) [:slot 0] :frame 24 :variadic 1)])]
+     ;; what is held across a call
+     (for [[nm f] contexts :let [b (f :i (list 'call '[:callee 0] args))] :when b]
+       (c 'call (str "of integers, " nm) [three] (fn [f] (walk/postwalk-replace {[:callee 0] (f 0)} b)) (map pt ints) :among true))
+     (for [[nm f] contexts :let [b (f :f '(fcall [:callee 0] [(af (fl 0)) (ai (il 0))]))] :when b]
+       (c 'call (str "of a float, " nm) [(callee '[(pf 1 0) (pi 1)] (into [[:fslot 1] [:slot 1]] whole) [:fslot 1])] (fn [f] (walk/postwalk-replace {[:callee 0] (f 0)} b)) (for [x (take 5 float-edges)] (pt [5] [x])) :among true))
+     ;; through a pointer: one of two functions, one of ten, none
+     (for [[nm fids] [["of two" [2 3]] ["of ten" (range 4 14)]]]
+       (c 'icall nm (mapv #(callee '[(pi 1) (pi 0)] (into [[:slot 0] [:slot 1]] whole) [:slot 1] :fid %) fids) (fn [_] [(is3 '(call (il 0) [(ai (il 1)) (ai (il 2))]))])
+          (concat (for [j fids] (pt [(+ 0x400000 (* 16 (long j))) 5 -9])) [(traps (pt [0 5 -9])) (assoc (pt [(+ 0x400000 (* 16 (long (last fids)))) 5 -9]) :short :depth)])))
+     ;; the callee's part
+     [(ret "of no value" nil '[(ret)] [(pt [1])])
+      (ret "of no value, after a store" nil [(list 'when '(il 0) '(ret) nil) (eff (list 'st "i64" '(il 1) '(il 2)))] [(pt [1 (at 8) 5]) (pt [0 (at 8) 5])] :mem true)
+      (ret "of an integer" :i '[(ret (reti (il 1)))] (map pt ints))
+      (ret "of an integer's sum" :i '[(ret (reti (bin "add" "i32" (il 0) (il 1))))] (map pt ints))
+      (ret "of a slot no caller set" :i '[(ret (reti (il 5)))] [(pt [1 2 3])])
+      (ret "of a float" :f '[(ret (retf (fl 1)))] (for [x float-edges] (pt [] [1 x])))
+      (ret "of a float slot no caller set" :f '[(ret (retf (fl 3)))] [(pt [1 2 3])])
+      (ret "of a float rounded" :f '[(ret (retf (fl 1)))] (for [x float-edges] (pt [] [1 x])) :ret-f32 1)]
+     (for [t wide-types] (ret (str "of " t) [:w t] [(list 'ret (list 'retw (list 'wld t '(il 0))))] (for [p (@wide-places t)] (pt [p 0 out])) :mem true))
+     (for [z [3 24 129]] (ret (str "of an aggregate of " z) :m [(list 'ret (list 'retm '(il 1) 0 z))] (concat [(pt [(at 1024) (at 13)]) (pt [(at 1027) [:wide 0]])] (when (= z 24) [(traps (pt [(at 1024) nowhere]))])) :mem true)))))
+
+(defn- x87-cases
+  "The cases of x87's values: loaded and stored, an operation of two, compared, tested, negated, and to and from every other class."
+  []
+  (let [t "q80" ps (@wide-places t) a (list 'wld t '(il 0)) b (list 'wld t '(il 1)) out (at 16) c (fn [kd title stmts points & more] (apply a-case kd title stmts points more))
+        one (for [p ps] (pt [p 0 out])) two (fn [i] (for [[x y] (wide-pairs false i t)] (pt [x y out])))
+        ;; entered with a control word not Linux's: one that rounds to 53 bits, one towards zero
+        rounded (fn [ps] (mapcat (fn [p] [(assoc p :cw 0x27F) (assoc p :cw 0xF7F)]) ps))]
+    (concat
+     [(c 'wld t [(kept-wide t a)] (concat one (outside 16 true #(pt [% 0 out]))) :mem true)
+      (c 'wst t [(kept-wide t a)] (concat (for [o [0 8 1000]] (pt [(first ps) 0 (at o)])) (outside 16 false #(pt [(nth ps 2) 0 %]))) :mem true)]
+     (map-indexed (fn [i o] (c 'wbin (str o " " t) [(kept-wide t (list 'wbin o t a b))]
+                                      ;; the divisor whose quotient's digits, by 32 bits, are each guessed two too large
+                                      (cond->> (concat (two i) (rounded (take 4 (two (inc (long i)))))) (= o "div") (cons (pt [(ps 2) (ps 34) out]))) :mem true)) ["add" "sub" "mul" "div"])
+     ;; the wide registers past an add's reach
+     [(c 'wbin (str "mul " t " after many") [(list 'when '(i 0) (list 'do (vec (repeat 180 '(x (ew (w "u24" "7")))))) nil) (kept-wide t (list 'wbin "mul" t a b))] [(pt [(ps 4) (ps 5) out])] :mem true :room 640)]
+     [(c 'wneg t [(kept-wide t (list 'wneg t a))] one :mem true) (c 'wtest t [(keep! :i (list 'wtest t a))] one)]
+     (map-indexed (fn [i o] (c 'wcmp (str o " " t) [(keep! :i (list 'wcmp o t a b))] (two i))) ["eq" "ne" "lt" "le" "gt" "ge"])
+     (for [f ["i32" "u32" "i64" "u64" "p"]] (c 'i2w (str t " from " f) [(kept-wide t (list 'i2w t f '(il 0)))] (for [x (int-edges f)] (pt [x 0 out])) :mem true))
+     (for [ty ["i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "p" "b"]] (c 'w2i (str ty " from " t) [(keep! :i (list 'w2i ty t a))] one))
+     (for [m [0 1]] (c 'w2f (str "from " t " mode " m) [(keep! :f (list 'w2f t m a))] (concat one (rounded (take 3 one)))))
+     [(c 'f2w t [(kept-wide t (list 'f2w t '(fl 0)))] (for [x float-edges] (pt [0 0 out] [x])) :mem true)]
+     (for [[to from] [["q80" "s128"] ["q80" "u128"] ["s128" "q80"] ["u128" "q80"] ["q128" "q80"] ["q80" "q128"]]]
+       (c 'w2w (str to " from " from) [(kept-wide to (list 'w2w to from (list 'wld from '(il 0))))] (for [p (@wide-places from)] (pt [p 0 out])) :mem true))
+     (for [o ["eq" "lt" "ge"]] (c 'wcmp (str o " " t ", a branch's condition") [(list 'when (list 'wcmp o t a b) (list 'do [(keep! :i '(i 1))]) (list 'do [(keep! :i '(i 2))]))] (two 7) :among true)))))
+
+(defn- numbered-callees
+  "The cases of `calls` with their functions' numbers: each callee's, and a callee's own as the evaluator has it, from FROM."
+  [from cs]
+  (map-indexed (fn [i {:keys [callees stmts] :as c}]
+                 (let [fid (fn [j] (+ (long from) (* 16 (long i)) (long j))) callees (vec (map-indexed (fn [j cl] (merge {:fid (fid j)} cl)) callees))]
+                   (if stmts (-> (dissoc c :stmts) (assoc :callees callees :body (vec (stmts (fn [j] (list 'fnref (:fid (callees j)))))))) (assoc c :inner (fid 15) :callees (seq callees) :body (walk/postwalk-replace {[:callee 0] (list 'fnref (fid 0))} (:body c))))))
+               cs))
+
 (defn cases
   "Every case, numbered: ALL, every constant and context, else a choice of them. Each kind of the emitter's set has some."
   [all]
   (let [base (vec (mapcat (fn [i kd] (or (seq (cases-of all i kd)) (throw (ex-info (str "no case of the kind " kd ", which the emitter takes") {}))))
-                          (range) (concat (remove '#{labaddr} (kinds)) '[ald ast armw acas fence])))
-        among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(when-not (:exe-only cs) (some-> (in-context i cs %) (assoc :of i))) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)
+                          ;; the atomics last and alone (CR11-W44 (b)): the other cases keep their numbers, which their sample names
+                          (range) (concat (remove '#{labaddr ald ast armw acas fence} (kinds)) '[ald ast armw acas fence])))
+        among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(when-not (or (:exe-only cs) ('#{ald ast armw acas fence} (:kd cs))) (some-> (in-context i cs %) (assoc :of i))) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)
         old (concat base among (extras) (branched '#{cmp fcmp wcmp} 0 base)) zeros (with-zero)
         ;; a name a case, by which a sample has it: two constants may be the same number
         named (first (reduce (fn [[out m] cs] (let [k [(:kd cs) (:title cs)] n (m k 0)] [(conj out (if (pos? (long n)) (update cs :title str ", again") cs)) (assoc m k (inc (long n)))]))
-                             [[] {}] (concat old zeros (branched '#{fcmp} (count old) zeros) (branched '#{ftest wtest} 0 base))))]
+                             [[] {}] (concat old zeros (branched '#{fcmp} (count old) zeros) (branched '#{ftest wtest} 0 base) (numbered-callees 6000 (calls)) (x87-cases))))]
     (vec (map-indexed (fn [i cs] (assoc cs :id i :points (vec (map-indexed (fn [j p] (with-meta p {:j j})) (:points cs))))) named))))
 
 (defn sampled
@@ -448,6 +628,12 @@
   [cs]
   (let [all (for [c cs p (:points c) :when (not (:outside p))] [c p])] (into (vec (remove (comp :traps second) all)) (filter (comp :traps second) all))))
 
+(def ^:private parameters '[(pi 0) (pi 1) (pi 2) (pf 0 0) (pf 1 0) (pf 2 0)])
+(defn- called "The evaluator's call of the callee a case is, its value kept as another case's." [{:keys [inner returns further]}]
+  (let [call (fn [h] (list h (list 'fnref inner) (into '[(ai (il 0)) (ai (il 1)) (ai (il 2)) (af (fl 0)) (af (fl 1)) (af (fl 2))]
+                                                                 (map (fn [[c k]] (if (= :i c) (list 'ai (list 'il k)) (list 'af (list 'fl k)))) further))))]
+    (case returns nil (list 'x (call 'ecall)) (:i :m) (keep! :i (call 'call)) :f (keep! :f (call 'fcall)) (kept-wide (second returns) (call 'wcall)))))
+
 (defn unit
   "The unit of the cases CS and its rows' places, [UNIT PLAIN ALL]: the first PLAIN of its ALL rows do not trap."
   [cs]
@@ -479,9 +665,12 @@
             (data wides-static (hex wd)) (data 3 (hex (pattern))) (data 4 (apply str (for [[c p] rs w (row c p)] (word-hex w))))
             [(list 'fn main-fn "main") (list 'fn read-fn "__syscall3") (list 'native read-fn "__syscall3" "__syscall3")]
             (for [{:keys [id]} cs] (list 'fn (+ (long first-fn) (long id)) (str "case_" id)))
+            (for [fid (mapcat (fn [{:keys [callees inner]}] (concat (when inner [inner]) (map :fid callees))) cs)] (list 'fn fid (str "callee_" fid)))
             [(list 'code main-fn 4 0 0 0 0 [] main)]
-            (for [{:keys [id body frame sp]} cs]
-              (list 'code (+ (long first-fn) (long id)) ni nf frame 0 0 '[(pi 0) (pi 1) (pi 2) (pf 0 0) (pf 1 0) (pf 2 0) (pi 4)]
+            (mapcat #(map callee-code (:callees %)) cs)
+            (for [{:keys [inner body frame ret-f32 further]} cs :when inner] (list 'code inner ni nf frame (if further 1 0) (or ret-f32 0) parameters (list 'do (vec body))))
+            (for [{:keys [id frame sp inner] :as c} cs :let [body (if inner [(called c)] (:body c))]]
+              (list 'code (+ (long first-fn) (long id)) ni nf frame 0 0 (conj parameters '(pi 4))
                     (list 'do (vec (concat body [(ei '(st "u64" (il 4) (il 3))) '(x (ef (fst "f64" (adds (il 4) (i 8) 1) (fl 3)))) (ei '(st "u64" (adds (il 4) (i 16) 1) (fp 0)))
                                                  (ei (list 'st "u64" '(adds (il 4) (i 24) 1) (if sp '(alloca (i 0)) '(i 0)))) '(ret)])))))
             [(list 'entry main-fn)]))
@@ -491,5 +680,6 @@
 (defn code-op
   "The case's own function for the emitter, a core.code operation without the record's statements; with its operands' slots its parameters when
   CALLED."
-  [{:keys [body frame]} called]
-  (last (:forms (c/raise [(list 'code 0 ni nf frame 0 0 (if called '[(pi 0) (pi 1) (pi 2) (pf 0 0) (pf 1 0) (pf 2 0)] []) (list 'do (vec body)))] "templates.nodes" nil))))
+  [{:keys [body frame ret-f32 further]} called]
+  (last (:forms (c/raise [(list 'code 0 ni nf frame (if further 1 0) (or ret-f32 0) (if called parameters []) (list 'do (vec body)))] "templates.nodes" nil))))
+(defn callee-op "A callee as the emitter reads a function, for the frame its caller builds." [cl] (last (:forms (c/raise [(callee-code cl)] "templates.nodes" nil))))

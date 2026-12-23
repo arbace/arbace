@@ -1,0 +1,186 @@
+(ns j2g.order
+  "bin/j2g-check order: Java's order of evaluation in j2g's Go (J2G-SPEC §7.2). The fixtures written in Java
+  (test/j2g/fixtures/java/*.java: the class's methods t*, each giving a string in which every operand said its name;
+  their forms beside the others', NAME.out what the JVM answered, bin/j2g-check --record-java; and FxOrderContinue, of forms
+  alone) translated alone,
+  built and run in one small program, each step compared with the JVM's. A step of test/j2g/order-known.edn must
+  give what is written there instead, a difference with its reason; one that no longer does is a failure too.
+
+  With --controls, copies of a fixture under other names, each translated with one rule of the order taken back to
+  what it was (faults), in the same program: the steps the rule cures must fail there, and only the rule's."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.j2g.main :as j2g]
+            [arbace.j2g.code :as c]
+            [arbace.j2g.model :as m]
+            [j2g.check :as check]))
+
+(def ^:dynamic *fixtures*
+  "The fixtures' directory: NAME.ae, and java/NAME.out beside the Java. With --fixtures DIR another's (bin/core-kernel java-diff
+  --small: random programs), which has no known differences, and whose world has a few functional interfaces more."
+  "test/j2g/fixtures")
+(defn- java-dir [] (str *fixtures* "/java"))
+(defn- own? [] (= "test/j2g/fixtures" *fixtures*))
+(def known-file "test/j2g/order-known.edn")
+
+(defn- off "A rule that answers false." [_] (constantly false))
+
+(def faults
+  "The rules planted back: {the copy's name {:class the fixture copied, :steps those that must differ, :vars {var
+  (fn [rule] the old one)}, :copies true when its Go must copy a temporary into another, which no other's may}}, the old
+  one used while a class of the copy is translated."
+  {:FxInitLate {:class "FxOrderInit" :vars {#'c/init-before-operands? off}
+    :steps '[tNewAfterRead tNewAmongOperands tNewArg tNewArgArray tNewArgConditional tNewArgDivides tNewArgInitializes
+            tNewArgNullField tNewArgReadsElement tNewArgReadsStatic tNewArgThrows tNewInConditions tNewInitThrows
+            tNewInner tNewInnerNull tNewLoudInterface tNewNested tNewReceiver tNewSuper tNewSuperOnly tNewVarargs tReturnNew tThrowNew]}
+   :FxNextSeen {:class "FxOrderContinue" :vars {#'c/finally-reads? off}
+    :steps '[tContinue tContinueTwo tFinallyLoops tFinallyThrows tLabelled tLabelledOutside tNested tTwoLoopsTwoFinallies]}
+   :FxNestedAhead {:class "FxOrderOperands" :vars {#'c/hoist-late? off}
+    :steps '[tRightNested tRightNestedElement tRightNestedIndex tRightNestedThrows]}
+   :FxNestedStore {:class "FxOrderAssign" :vars {#'c/hoist-late? off}
+    :steps '[tIndexThenElement]}
+   :FxCheckFirst {:class "FxOrderOperands" :vars {#'c/check-comes-first? off}
+    :steps '[tNullBuilderReceiver tNullLocalReceiver tNullObjectReceiver tNullOpenPrivateReceiver tNullPrivateInterfaceReceiver
+            tNullPrivateReceiver tNullReceiver tNullReceiverArgCast tNullReceiverArgConcat tNullReceiverArgThrows
+            tNullReceiverLastConstant tNullReceiverReadAhead tNullStringReceiver]}
+   :FxReadsAhead {:class "FxOrderOperands" :vars {#'c/ahead-of-check? off}
+    :steps '[tNullReceiverReadAhead]}
+   ;; what an operand reads before a later one's call, gc may read after it
+   :FxReadsLate {:class "FxOrderOperands" :vars {#'c/reads-state? off}
+                 :steps '[tArguments tArrayInitializer tBoundsThenCall tCallBetween tCallThenNullField tCallThenThrowThenCall
+                          tCompareThenCall tConcatReadThenToString tConversionThenCall
+                          tDivideThenCall tElementArrayFirst tElementThenCall tFieldThenCall
+                          tInstanceOf tLeftReadRightNested tLocalReceiverReadsFirst tNewArrayDims
+                          tNullFieldThenCall tNullLocalFieldThenCall tReturnRead tRightNestedThrows
+                          tShortCircuit tStaticThenCall tVarargs]}
+   :FxSelfFirst {:class "FxOrderAssign" :vars {#'c/check-comes-first? off}
+    :steps '[tFieldStoreNullOpen]}
+   :FxStringLate {:class "FxOrderOperands" :vars {#'c/string-made-in-place? off}
+    :steps '[tConcatConditional tConcatThrows tConcatToString]}
+   :FxIndexLate {:class "FxOrderOperands" :vars {#'c/index-first? off}
+    :steps '[tNullArrayIndexThrows]}
+   :FxPrivateUnchecked {:class "FxOrderOperands" :vars {#'c/private-default-checks? off}
+    :steps '[tNullPrivateInterfaceReceiver]}
+   :FxValueFirst {:class "FxOrderAssign" :vars {#'c/stored-value-last? off}
+    :steps '[tBoundsAsValue tChained tFieldAsValue tFieldAsValueNull]}
+   :FxQuietInterface {:class "FxOrderInit" :vars {#'m/superinterfaces-benign? (constantly (constantly true))}
+    :steps '[tNewLoudInterface tStaticLoudInterface]}
+   ;; no answer changes, the text does: a temporary copied into another
+   :FxCopied {:class "FxOrderOperands" :vars {#'c/own-temporary? off} :steps [] :copies true}})
+
+(defn- names []
+  (sort (for [^java.io.File f (.listFiles (io/file (java-dir))) :when (str/ends-with? (.getName f) ".out")]
+          (str/replace (.getName f) ".out" ""))))
+
+(defn- cases-of
+  "The recorded steps of fixture cn, of its copy under the name `as`."
+  [cn as]
+  (for [l (str/split (slurp (str (java-dir) "/" cn ".out")) #"\n")
+        :let [[n v] (str/split l #"\t" 2)]]
+    {:op :static :class (str "j2g.fixtures." as) :name n :sig [] :src (str "(" as "/" n ")")
+     :result {:type "java.lang.String" :value v}}))
+
+(defn- in-copy?
+  "Is a rule asked, with args, for a class of the copy `as`: the class being translated, or the one it is asked of?"
+  [as args]
+  (some #(str/starts-with? (str %) (str "j2g/fixtures/" as)) (cons (:class c/*f*) (filter string? args))))
+
+(defn- copies-in
+  "How many temporaries the Go forms of the fixture or copy cn declare as copies of another."
+  [dir cn]
+  (count (re-seq #"(?:\^[^\s{}]+|\)\}) tmp\d+ tmp\d+(?=[\s\])])" (slurp (str dir "/gen/go/arbace/lang/J_j2g_fixtures_" cn ".ae")))))
+
+(defn- plant!
+  "The rules of `faults` each back to what it was in the classes of its copy."
+  []
+  (doseq [[k {:keys [vars]}] faults [vr f] vars]
+    (alter-var-root vr (fn [new-rule]
+                         (let [old-rule (f new-rule) as (name k)]
+                           (fn [& args] (apply (if (in-copy? as args) old-rule new-rule) args)))))))
+
+(defn- steps
+  "The fixtures and with controls? their copies, [[class name]...], and the cases of all, numbered."
+  [controls?]
+  (let [base (map #(vector % %) (names))
+        copies (when controls? (for [[k f] (sort-by key faults)] [(:class f) (name k)]))]
+    {:base base :copies copies
+     :cases (vec (map-indexed (fn [i s] (assoc s :i (inc i))) (mapcat (fn [[cn as]] (cases-of cn as)) (concat base copies))))}))
+
+(defn- translate!
+  "The fixtures and the copies translated into dir/prog, with the program that runs their steps."
+  [dir {:keys [base copies cases]}]
+  (let [in (str dir "/in")]
+    (doseq [[cn as] (concat base copies)]
+      (io/make-parents (io/file in as))
+      (spit (str in "/" as ".ae") (str/replace (slurp (str *fixtures* "/" cn ".ae")) cn as)))
+    ;; and what a for-each over an Iterable needs
+    (doseq [f (cond-> ["java/lang/Iterable" "java/util/Iterator" "java/util/function/Consumer"]
+                (not (own?)) (into (map #(str "java/util/function/" %)
+                                        ["IntSupplier" "IntFunction" "Function" "BiFunction" "ToIntFunction" "ToLongFunction"])))]
+      (io/make-parents (io/file in (str "jdk/" f)))
+      (spit (str in "/jdk/" f ".ae") (slurp (str "jdk/forms/" f ".ae"))))
+    (when (seq copies) (plant!))
+    ;; the fixtures are the whole world: of the JDK what jrt writes by hand, so a j2g run and a build of seconds
+    (j2g/run (assoc (j2g/parse-args ["--out" dir "--jvm-reflection" "--jdk" in])
+                    :root-fn (fn [] (check/roots-of cases))
+                    :after (fn [{:keys [prog-dir]}]
+                             ;; the packages the program imports, not the crops'
+                             (doseq [^java.io.File f (.listFiles (io/file prog-dir "go/arbace"))]
+                               (when-not (#{"api.ae" "std.ae" "cmd" "goi" "goi.ae" "gomath" "gomath.ae" "jrt" "jrt.ae" "lang" "lang.ae"} (.getName f))
+                                 (check/sh "rm" "-rf" (str f))))
+                             (check/write-program! prog-dir cases))))))
+
+(defn- answers
+  "The program's output as java-diff's judge reads it: == CLASS, and a line a step, its answer or what it threw."
+  [out {:keys [cases]}]
+  (let [got (into {} (for [l (str/split-lines out) :when (str/starts-with? l "@@j2g ")] (let [r (check/decode-line l)] [(:i r) r])))]
+    (doseq [[cn cs] (group-by #(second (re-find #"^\(([^/]+)/" (:src %))) cases)]
+      (println (str "== " cn))
+      (doseq [s cs :let [g (get got (:i s)) v (:value (:result g))]]
+        (cond (string? v) (println (str (:name s) "\t" v))
+              g (println (str "threw: " (:name s) " " (pr-str (dissoc g :i))))
+              :else nil)))))
+
+(defn- judge
+  "The program's output against the records: the number of failures."
+  [dir out {:keys [copies cases]}]
+  (let [known (if (and (own?) (.exists (io/file known-file))) (check/read-expected known-file) {})
+        got (into {} (for [l (str/split-lines out) :when (str/starts-with? l "@@j2g ")]
+                       (let [r (check/decode-line l)] [(:i r) r])))
+        value (fn [s] (let [g (get got (:i s))] (or (:value (:result g)) (dissoc g :i))))
+        fixture (fn [s] (second (re-find #"^\(([^/]+)/" (:src s))))
+        base (remove #(contains? (set (map second copies)) (fixture %)) cases)
+        by-src (into {} (map (juxt :src value)) base)
+        bad (atom 0)
+        fail (fn [& xs] (swap! bad inc) (println (apply str "FAIL " xs)))]
+    (doseq [s base
+            :let [v (value s) want (:value (:result s)) k (get known (symbol (fixture s) (:name s)))]]
+      (cond
+        (and k (= v want)) (fail (:src s) " gives the JVM's answer now: take it out of " known-file)
+        (and k (= v (:is k))) (println "known" (:src s) "--" (:why k))
+        (not= v want) (fail (:src s) ": " (pr-str v) ", the JVM " (pr-str want))))
+    (doseq [[cn as] copies
+            :let [n (copies-in dir as) copied? (boolean (:copies (get faults (keyword as))))
+                  want (set (map str (:steps (get faults (keyword as)))))
+                  off (set (for [s cases :when (and (= as (fixture s)) (not= (value s) (by-src (str/replace (:src s) as cn))))] (:name s)))]]
+      (if (and (or copied? (seq off)) (= off want) (= copied? (pos? n)))
+        (println (str "ok   control " as ": " (count off) " steps differ: " (str/join " " (sort off)) (when copied? (str n " temporaries copied"))))
+        (fail "control " as ": differ " (str/join " " (sort off)) "; not as said: "
+              (str/join " " (sort (remove #(and (off %) (want %)) (concat off want)))) "; " n " temporaries copied")))
+    ;; (a random program's s_o = s_o, under a guarded initialization, does copy one: an answer no less right)
+    (doseq [cn (names) :when (not (str/starts-with? cn "FxRnd")) :let [n (copies-in dir cn)] :when (pos? n)]
+      (fail cn ": " n " temporaries copied into others"))
+    (println (format "j2g-check order: %d steps, %d known, %d controls, %d failures" (count base) (count known) (count copies) @bad))
+    @bad))
+
+(defn -main [cmd dir & args]
+  ;; the core's bodies in j2g's place, for the classes J2G_CORE names
+  (when (and (= cmd "translate") (System/getenv "J2G_CORE")) (require 'arbace.kernel.javaemit-j2g))
+  (alter-var-root #'*fixtures* #(or (second (drop-while (fn [a] (not= a "--fixtures")) args)) %))
+  (let [s (steps (some #{"--controls"} args))
+        bad (case cmd
+              "translate" (do (translate! dir s) 0)
+              "answers" (do (answers (slurp (str dir "/out.txt")) s) 0)
+              "judge" (judge dir (slurp (str dir "/out.txt")) s))]
+    (shutdown-agents)
+    (System/exit (if (zero? bad) 0 1))))
