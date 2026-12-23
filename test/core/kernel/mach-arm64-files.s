@@ -2,7 +2,8 @@
 # musl's fopen, fread, fclose and remove make, Linux's generic numbers as riscv64's: a file created by openat and written, opened again, read
 # by readv into two buffers, unlinked by unlinkat, and gone: openat's ENOENT. arm64's own flags, which are not x86-64's: O_DIRECTORY (040000)
 # on the file is ENOTDIR, and F_GETFL holds O_LARGEFILE (0400000), which Linux forces on a 64-bit open; F_SETFL of arm64's O_DIRECT
-# (0200000), which F_GETFL gives back with O_LARGEFILE; clock_gettime's nanoseconds below 10^9; a page mremap made two, its word kept
+# (0200000), which F_GETFL gives back with O_LARGEFILE; CLOCK_REALTIME's clock_gettime over all ones, its seconds above 10^9 and below
+# 2^32 (written, in their place, 64 bits) and its nanoseconds below 10^9; a page mremap made two, its word kept
 # and its new end written. The exit's status is the first that is wrong.
 # exit: 0
 # stdout: "hello"
@@ -85,20 +86,27 @@ _start:	mov	x0, #-100
 	and	x0, x0, #0x3c000
 	cmp	x0, #0x30000
 	b.ne	out
-	mov	x0, #1
 	adrp	x1, ts
 	add	x1, x1, :lo12:ts
+	mov	x2, #-1
+	stp	x2, x2, [x1]
+	mov	x0, #0
 	mov	x8, #113
 	svc	#0
 	mov	x20, #11
 	cbnz	x0, out
 	adrp	x1, ts
 	add	x1, x1, :lo12:ts
-	ldr	x2, [x1, #8]
+	ldp	x2, x4, [x1]
 	mov	x3, #0xca00
 	movk	x3, #0x3b9a, lsl #16
-	cmp	x2, x3
+	cmp	x4, x3
 	b.hs	out
+	cmp	x2, x3
+	b.ls	out
+	lsr	x5, x2, #32
+	cbnz	x5, out
+	mov	x20, #12
 	mov	x0, #0
 	mov	x1, #4096
 	mov	x2, #3
@@ -107,6 +115,7 @@ _start:	mov	x0, #-100
 	mov	x5, #0
 	mov	x8, #222
 	svc	#0
+	tbnz	x0, #63, out
 	mov	x21, x0
 	mov	x2, #0x6b
 	str	x2, [x21, #8]
