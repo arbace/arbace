@@ -27,6 +27,10 @@ int plain(void) __asm__("other");
 int plain(void) { return 1; }
 int swapped(void) __asm__("plain");
 int swapped(void) { return 2; }
+int alias_plain(void) __attribute__((alias("plain")));
+static int hid_fn(void) __asm__("hid_fn_sym");
+static __attribute__((noinline)) int hid_fn(void) { return 9; }
+int alias_hid(void) __attribute__((alias("hid_fn_sym")));
 extern int of_plain(void) __asm__("plain"), of_other(void) __asm__("other");
 
 int late(void);
@@ -52,7 +56,7 @@ int main(void) {
   seen++;
   if (hidden != 12 || api(5) != 15) return 3;
   if (root(nine) != 3 || my_len("four") != 4) return 4;
-  if (plain() != 1 || swapped() != 2 || of_plain() != 2 || of_other() != 1) return 5;
+  if (plain() != 1 || swapped() != 2 || of_plain() != 2 || of_other() != 1 || alias_plain() != 2 || alias_hid() != 9) return 5;
   if (late() != 21 || use_late() != 21) return 6;
   char *volatile s = "abc";
   if (strnlen(s, 2) != 102 || libs(s, 9) != 3) return 7;

@@ -1071,19 +1071,29 @@ statement, every statement operation ci's own statement (`ci.Label`, `ci.Jump`, 
 switches find the label among their statements by `Has` and run from it by `Enter`, at any depth (a jump into a scope, a branch
 or a loop; a switch entering its body at its case's label). So the evaluator keeps ci's protocol, not plain structured
 evaluation. A value region (`scf.and`, `scf.or`, `scf.elvis`, `scf.if` with a result, `scf.seq`, `scf.stmt-expr`) runs its
-steps in order and gives its `scf.yield`'s register; a statement inside one has its control ignored, as ci's `IStmt` ignores it
-(a jump out of a statement expression is not followed: ci's behaviour, inherited).
+steps in order and gives its `scf.yield`'s register. A jump a statement inside one takes (a return, break, continue or goto out of
+a statement expression) leaves the expression at once, as ci's `IStmt` has it since queue 680 (`ci.SxJump`): the operation holding
+the region stands as a statement of its own in a `ci.SxCatch`, whose control is the jump, so the operations after it, the rest of
+the C statement, do not run. Until c-left-3-1223 the evaluator ignored it: a scalar's was lost in silence, an aggregate's read the
+address the jump had left unset (ci-run/stmt-expr-jumps.c, stmt-expr-aggregate.c). Native code refuses a function that has one by
+name, and the evaluator runs it.
 
 ### 12.4 Numerics (CRS9 (b))
 
 Every operation has one defined result or traps, and here it is ci's (CS10 (a)): integers wrap to their `:ty` (ci's `Norm`),
 shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (a division reads its operands' bits at its
 width, sign-extended when signed: a `u8` or `i8` divisor of 256 is 0, rv-crs23-a9's find and c-left-3-1223's; on ci, the evaluator,
-the fold and the native templates alike; C never divides below `int`; test/core/kernel/udiv/ and sdiv/), a float is rounded to float after each operation when
-`:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
+the fold and the native templates alike; C never divides below `int`; test/core/kernel/udiv/ and sdiv/), a float is rounded to
+float after each operation when `:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
 types) are crt's. The flat dialect carries no licence to assume (no `nsw`, `nuw`, `inbounds`): C's node program holds none, so
 the checked mode CRS9 (b) describes has nothing to check yet. It comes with the first dialect that carries one (LLVM IR's, CR5):
 the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it (Q3).
+
+*A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
+their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
+at the width 1, and `lt` at `i8` of 256 and 1 is 0, at the width 1; ci and the evaluator agree. Every operation leaves its result
+extended to its `:ty`, so only a hand-written unit or an importer that stores an unextended word can tell. The cure touches the
+table's bodies, their native templates and cf2g's text, for every shift and comparison.
 
 *Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
 checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.
@@ -4944,6 +4954,56 @@ now, as rustc 1.99.1's at debug and -O. §15.7.2's probe of the reference rungs'
 does not hold (`ops-function-impls-` and `{impl#0}-call`, `{impl#1}-call_mut`, `{impl#2}-call_once`, `{impl#3}-call_mut`, `{impl#4}-call_once`); a
 program with one is refused. **Decision RT-4 (not ruled):** (a) as built, the keys added with the next export; (b) an export for them
 now. Recommended: (a), for c2r prints no such call.
+
+#### 15.6.10 The unsafe operations that involve no raw pointer, and libc's safe functions (idiom-ops-1223)
+
+*The measure* (at main add9d645f8, c2r-idiom's 204 programs, 153 translated; each unsafe operation of §15.6.1's walk given its
+class, a call raw where an argument or its result is of a raw type): 6725 unsafe operations, the record's own total. 5502 involve a
+raw pointer (a dereference 2005; a raw pointer's method 1286, `.read`/`.write` of a static through `&raw` most; libc's calls with a
+raw argument 1237, printf's format 1099 of them; the program's own unsafe fns given a raw argument 974). 1223 (18.2%) involve none:
+
+| class | operations | share of all | programs |
+|---|---|---|---|
+| a call of the program's own unsafe fn, no raw argument or result | 662 | 9.8% | 77 |
+| a call of libc's (or another unit's) function, no raw argument or result | 392 | 5.8% | 153 (abort 225, raise 50, fabs 10, exit 7) |
+| a union member's read | 96 | 1.4% | 14 |
+| a VaList's next_arg | 58 | 0.9% | 8 |
+| a static mut or an extern static by name | 12 | 0.2% | 5 |
+| calls of no type | 3 | | |
+
+*Built* (the second class; built as recommended, not ruled, main's rule of 2026-12-23): libc's functions **defined by C for every
+value of their scalar arguments, writing nothing through a pointer they kept**, are declared `safe fn` in the crate's
+`unsafe extern "C"` block (Rust 2024), and their calls stand in no unsafe block (c2r's `safe-libc`, `safe-extern?`): abort, exit,
+_Exit, quick_exit, raise, and the mathematical functions of doubles and floats that at most set errno (fabs, sqrt, cbrt, hypot, the
+trigonometric, hyperbolic, exponential and logarithmic functions, pow, floor, ceil, round, trunc, rint, nearbyint, fmod, remainder,
+fmin, fmax, fdim, fma, copysign, ldexp, scalbn, erf, erfc, tgamma, each with its `f`), where the unit defines none of them, the
+declaration is a prototype, not variadic, every parameter and the result an integer or floating type. exit and raise come under the
+one rule: each is defined for every int, and the handlers they run (atexit's, at_quick_exit's, signal's) were registered by an
+unsafe call, where that promise is made; exit is defensible under two threads too, musl's exit taking its lock. Not in: abs and
+labs (abs(INT_MIN) is undefined), the ctype functions (undefined outside unsigned char and EOF), rand and srand (no thread-safety),
+any function of another unit. c2r's own abort (`__builtin_trap`'s, the panic handler's) is the same declaration's call; c2r_rt's
+module keeps its own extern block, as it was. The rungs then settle as before (§15.2: V an unsafe block of its own, or a callee
+of V, a fixpoint): a function whose only unsafe operations were these calls is S, and its callers in turn.
+
+
+*Moved* (the record made again; the fixture's own counts left out): unsafe operations 6725 → 6538, unsafe blocks 4709 → 4531,
+unsafe fns 791 → 784; seven functions of five programs moved from V to S (c2r-abort-plain.c 2, 20021127-1.c 2, c2r-abort.c,
+c2r-complex.c, cxgo's `main no args.c` one each), callers by the fixpoint included. 153 programs lose one operation each, the panic
+handler's abort; 16 lose more (bisect 10, fft 9, c2r-complex 4, the rest 2 or 3). The rest of the class stays: raise and abort
+in c2r_rt's own helpers (its module keeps its extern block), and another unit's functions.
+
+*The bound place's address* (built, main's cure of 2026-12-23; rustc 1.99.1's unused_unsafe on bisect.c): a place with effects
+bound once (bind-place: `let q = &raw mut PLACE;`) whose text is a plain dereference `*E` of a pointer's value (flat.deref's, a
+pointer's index) is bound to E itself, with no `&raw mut *` and no unsafe block of its own (a raw borrow of a dereference reads
+nothing: rustc's block was unnecessary), E keeping the blocks of its own parts; a member `(*p).f` and an array's element keep
+their form. A pointer moved by a constant 0 is the pointer (no `.wrapping_add(0usize)`). Every pointer's value is `*mut` (§15.3),
+so no cast.
+
+*Not built* (the first class; main, 2026-12-23): a function of the program is not printed safe on a new promise; an unsafe fn whose
+body could go wrong for some argument or state stays one. No analysis of static muts, no union rule.
+
+*Checks*: test/core/kernel/c2r-safe-libc.c (four functions S, run equal to ci's); the control `safe-decl` (the declarations
+unsafe, the calls bare) refused by the unsafety judge (E0133); the c2r-idiom record made again.
 
 ### 15.7 What c2r shares with CR4b, and the move
 
@@ -25075,9 +25135,8 @@ worktree); arm64, not run.
 
 **A boundary's modules** (mc-bound-hs-1223, §36.34): the verb `bound` compiles quintet's Haskell side, its modules as the
 program's text holds them, each closure and thunk counted, registered by `Attach`, a closure refused left by name; the runtime half
-only in the compiled executable's copy of `hs` (CR8-J21). Of the mutants above, `no-update`, `known-arity` and `strict-lazy` are
-found on quintet too; `no-blackhole`, `catch-twice` and `no-depth` are owed there (CR8-J23), found here by `Deadlock`,
-`haskell_managed` and `haskell_steps`.
+only in the compiled executable's copy of `hs` (CR8-J21). Of the mutants above, `no-update`, `known-arity`, `strict-lazy`,
+`no-blackhole`, `catch-twice` and `no-depth` are found on quintet too, the last three since hs-quintet-1223 (§36.34).
 
 ### 32.40 JavaScript, the fifth crop (mc-js-1222; 32.30 to 32.32 are Haskell's)
 
@@ -28689,8 +28748,8 @@ package `hs` copied into the compiled module with hscompiled's file (`go/arbace/
 §32.32), so the evaluators' executable keeps its `hs` as it is (CR8-J21); the primops' kinds asked of that copy
 (`MC_PRIMKINDS=1`, a small program of the module); the closures' shapes printed by hsi's generator over the side's dump in the
 evaluators' executable (`boundrun quintet-aot CORE --libs DIR OUT`, `Machine.GenAOT`, hsi's own: §32.32's shapes, never
-written again); the two modules compiled, `m_main_Bound` 315 closures (907 functions) and `m_main_Quintet` 982 closures (2,575
-functions), none left.
+written again); the two modules compiled, `m_main_Bound` 315 closures (907 functions) and `m_main_Quintet` 1000 closures (2,652
+functions since hs-quintet-1223), none left.
 
 **The run.** In the mode `compiled`, `initHs` calls corehs's `Register` (every closure of the lowered units) and then each
 package's `Attach`, whose registrations replace corehs's for the closures it compiled: a closure the compiler left keeps corehs's,
@@ -28711,14 +28770,8 @@ handles, calls in flight, the lock and its 21 runtime controls' verdicts, the re
 `:js`, `:hs`, and the sets `:scheme-missed`, `:ocaml-missed`, `:js-missed`, `:hs-missed`), and the controls `skip-hs`,
 `hs-evaluator` (the facts' `count hs -`, as the base wrote nothing for quintet), `hs-shifted`, `refuse-one`, `refuse-side` and
 `refused-recorded` with Haskell's side. Haskell's faults of §32.30 on quintet's side (CR8-J23): `no-update`, `known-arity` and
-`strict-lazy` found (hsi's start refuses the side: a carrier not evaluated; a case on a function; a case on a thunk); `no-blackhole`
-and `catch-twice` owed, named by each run: at -O0 GHC leaves no `catch#` in quintet's own modules (the library's `catch` is a
-call, run by hsi), so `catch-twice` changes no package, and no row re-enters a thunk of the module's, which `no-blackhole` needs.
-Their rows need GHC (Quintet.hs's STG is the oracle tier's): written for main (CR8-J24). Both stay found on §32.32's fixtures
-(`Deadlock`, `haskell_managed`). `no-depth` (§32.32: no test before a direct call) is owed too (the review of 204ffd3344, F2): in
-the packages (660 lines), reached by no row, since no row of quintet recurses deep in Haskell alone (`hs_down`'s depth is
-Scheme's calls); `haskell_steps` finds it. The owed mutants' comparison (`hsch`: the packages' printed lines, their heads aside,
-a file only in one a line) has its control: one head changed is absent, a body's line more or a file dropped is found. The
+`strict-lazy` found (hsi's start refuses the side: a carrier not evaluated; a case on a function; a case on a thunk);
+`no-blackhole`, `catch-twice` and `no-depth`, owed until hs-quintet-1223, found each at a row of its own (below). The
 reviewer's sweep of §32.32's other faults on quintet (204ffd3344): `update-few` and `lose-refs` found, `name-refs` refuses the
 side (the record fails), `lose-const` and `no-turn` absent from the packages.
 
@@ -28735,6 +28788,43 @@ a callback does; an asynchronous exception that waits for the call's return). Wi
   Haskell's thread before the value crosses (CR8-H3), the call's error and no half list;
 - the threads at a call out: `hs_map`'s callbacks each call into Haskell twice (`hs_collect`, then `hs_u64`), each call a thread
   of its own run to its end while `hs_map`'s thread is out in Scheme: `#(11 21)`.
+
+**The rows of Haskell's own code** (hs-quintet-1223; Quintet.hs compiled again by the pinned GHC, `bound-hs`). Three exports of
+quintet's, called from Scheme's side, each at both of its arguments; the evaluators' two ways (core, composed) agree, and GHC
+9.14.1 gives the same answers for the same functions with Scheme's part written in Haskell (-O0 -fno-omit-yields: without it
+GHC itself never interrupts a loop that allocates nothing):
+
+| row | what it does | its answer | the fault it finds, and what that gives |
+|---|---|---|---|
+| `hs_itself 0`, `1` | a thunk that needs itself, by its own thread, or by a callback while its evaluation is out in Scheme | `NonTermination: <<loop>>`, both | `no-blackhole`: its code run again, `2` |
+| `hs_handled -1`, `1` | the module's own `catch#`, over an exception and over a value; the handler calls Scheme | the handler's line once, `8`; `2` | `catch-twice`: the addition's frame popped, `7`; `1` |
+| `hs_climb 1000`, `-1` | two functions in tail calls of each other, ten times past the 100 calls compiled code nests on Go's stack; without an end, in a thread that is killed | `500500`; `-1` | `no-depth`: Go's stack overflows (1 GB), the process ends |
+
+The judge holds each of the three faults to its row (`hs_row`): the first line that differs from the expectation is the row's, any
+other line first fails; `no-depth`'s output is lost with its process, so its trace must be of `left` and `right`, by the names
+their package gives them. Its control: a run as the expectation is found at none. The runtime's controls are not run on these three. A bound re-entry (the thunk's code gives 2 when it is run a third time) keeps the faulty run short: without
+it the run went on to hsi's stack limit, 67 s. `left` and `right` are NOINLINE: GHC writes one into the other at -O0 too, and one
+loop calls nothing. `bound-sample compiled:quintet,no-blackhole,catch-twice,no-depth` runs quintet's judge and those
+mutants alone.
+
+**The functions never entered** (hs-quintet-1223, sorted by the package's own text, a function under the top-level name it
+belongs to): 863 of 3,559 (869 of 3,543 before the row below), none of them of the runtime or of base: the two packages hold only
+quintet's and Bound's modules (the library's closures run on hsi and are not counted).
+
+| count | what |
+|---|---|
+| 552 | made by GHC: instances' methods and dictionaries, type descriptions (274 of Bound, 278 of Quintet) |
+| 51 | constructors as functions, and field selectors (17, 34): a saturated constructor or a match enters none, and hsi takes a selector's field at once |
+| 148 | entered by the runtime controls' run (`--controls`: 2,844 of 3,559), which the count of the rows' run does not hold (8, 140) |
+| 19 | Bound's written code: seven selectors of its classes and fields (as above), two dictionaries, the call stack of its `error`s (6), a malformed carrier (2, a fault of the world's), two texts of `nameOf` |
+| 93 | quintet's written code |
+
+Of the 93, 66 are `rows`': the `Show` of a value whose row raises, the call stacks and places of the rows' own `error`s, which no
+text here prints, and the branch a row's outcome does not take; 9 are three exports' type descriptions of `IO`; 17 belong to
+the controls' programs refused or ended by design (`hs_nest` 5, refused at the start; `hs_make` 5, its function let go,
+never called, and its type; `hs_exit_loop` 3, ended while it waits; `hs_cycle` 2; `hs_give_box` 1) and to the fault's own branches (`hs_climb` 1);
+`hs_itself` 1 is a counter's last sum, which nothing reads. Six more were branches a row can take, and one row now does: `mix` with a
+string in its option and `caught` over an exception of Haskell's that is no `ErrorCall`. The record: 2,696 of 3,559 entered.
 
 ### 36.35 Decisions (CR8-J20 to CR8-J24), not ruled: what is built carries the recommended option
 
@@ -28763,7 +28853,8 @@ a callback does; an asynchronous exception that waits for the call's return). Wi
 - (a) `no-blackhole`, `catch-twice` and `no-depth` owed: the sample builds and runs them, names each with what it changed in the packages,
   fails if one is found while owed (so the list is taken down when the rows land), and §32.32's fixtures still find all three.
 - (b) A fixture of the boundary's own beside quintet: a second Haskell side, which needs GHC as quintet's does.
-- *Recommended: (a)* until main runs GHC for the rows written in `.tmp/for-main/mc-bound-hs/`.
+- *Recommended: (a)* until main runs GHC for the rows written in `.tmp/for-main/mc-bound-hs/`. Status (hs-quintet-1223): they are
+  run, the three faults found on quintet, none owed.
 
 **DECISION CR8-J24: the rows of laziness without GHC.**
 - (a) Rows of the other sides (Scheme's) through Haskell's exports, the Haskell rows owed written for main.

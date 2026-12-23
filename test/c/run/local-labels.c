@@ -34,6 +34,16 @@ x:
   return r + 32;
 }
 
+/* one block's, and the function's own of the same name */
+static int own(int n) {
+  int r = 0;
+  { __label__ z; if (n) goto z; r += 1; z: r += 2; }
+  if (n > 1) goto z;
+  r += 4;
+z:
+  return r;
+}
+
 static int asmgoto(void) {
   int r = 0;
   { __label__ x; asm goto ("" : : : : x); r += 1; x: r += 2; }
@@ -51,5 +61,6 @@ int main(void) {
   if (named() != 1 + 20 + 300 + 20) return 4;
   if (addr(0) != 33 || addr(1) != 22) return 5;
   if (level(0) != 63 || level(1) != 40 || level(2) != 56) return 6;
-  return asmgoto() != 15 ? 7 : 0;
+  if (own(0) != 7 || own(1) != 6 || own(2) != 2) return 7;
+  return asmgoto() != 15 ? 8 : 0;
 }
