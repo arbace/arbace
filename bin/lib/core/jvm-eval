@@ -1,6 +1,6 @@
 #!/bin/bash
 # bin/core-kernel jvm-eval [--classes DIR] [--programs P,...] [--skip-judges R:P,...] [--no-judges] [--no-controls]
-#                         | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls JAR
+#                         | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls [JAR]
 #                         | --jar-calls-java OUT | --b2j-fixtures [NAME,...]: CRS23's class files evaluated
 # (doc/core/SPEC.md §49, arbace.kernel.jvmeval): each program's class files lowered by arbace.kernel.jvm (§43), lowered again
 # onto the managed operations and run by corejrt, its classes made by arbace.kernel.javaklass; judged against its expected
@@ -10,8 +10,8 @@
 # family of the unit's operations lowered and refused by name.
 #   DIR       test/bytecode's class files (default test/bytecode/classes, made by bin/repr-jvm corpus make bytecode-check when
 #             absent, checked against test/jvm/bytecode-classes.sha256)
-#   P         the programs (default hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,
-#             a4-consts,a4-five,boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes;
+#   P         the programs (default hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,a4-consts,a4-five,
+#             boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes,review,reflection;
 #             depth measured, not judged)
 #   R:P       a judge not run on a program (default jvm:t2: stage 0's JVM crop runner exhausts its memory on T2, a 2.5 GB
 #             array of a NoSuchMethodException's trace snapshot, SPEC.md §49.4); its line says so
@@ -19,7 +19,8 @@
 #             run on the main host (the JVM runs there only)
 #   --jar-lower JAR SHARD N OUT   JAR's class files of index SHARD modulo N (their names sorted) lowered, nothing evaluated:
 #             each method lowered or refused, by reason, with the families' counts, to OUT (an edn map; SPEC.md §49.6)
-#   --jar-calls JAR   test/core/kernel/jvm_eval/jar-calls.edn's static methods of JAR (the frozen jar) called on the core,
+#   --jar-calls [JAR]   test/core/kernel/jvm_eval/jar-calls.edn's static methods of JAR (default the frozen jar by its pin,
+#             bin/lib/frozen.bash's frozen_jar) called on the core,
 #             one line a case; judged line for line against jar-calls-jvm.txt there (the JVM's answers, java 26 with the jar),
 #             then the control jvm-jar-calls (case 37's line changed) must fail by that case (not with --no-controls)
 #   --jar-calls-java OUT   the same cases as a Java program, OUT (JarCalls.java), for the JVM on the main host
@@ -32,7 +33,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 export GOMEMLIMIT=${GOMEMLIMIT:-$("$root/bin/gate-policy" mem 6GiB)}
-classes=$root/test/bytecode/classes programs=hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,a4-consts,a4-five,boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes judges=1 ctls=1 skips=jvm:t2
+classes=$root/test/bytecode/classes programs=hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,a4-consts,a4-five,boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes,review,reflection judges=1 ctls=1 skips=jvm:t2
 while [ $# -gt 0 ]; do
   case $1 in
     --classes) classes=$2; shift 2 ;;
@@ -44,12 +45,17 @@ while [ $# -gt 0 ]; do
                      write=("$2" "$3"); shift 3 ;;
     --jar-lower) [ $# -ge 5 ] || { echo "core-kernel jvm-eval: --jar-lower JAR SHARD N OUT" >&2; exit 2; }
                  only=(jar-lower "$2" "$3" "$4" "$5"); shift 5 ;;
-    --jar-calls) [ $# -ge 2 ] || { echo "core-kernel jvm-eval: --jar-calls JAR" >&2; exit 2; }
-                 only=(jar-calls "$2"); shift 2 ;;
+    --jar-calls) if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then only=(jar-calls "$2"); shift 2
+                 else
+                   # the frozen jar by its pin (bin/lib/frozen.bash: the gate's step core-jvm-eval-jar-calls)
+                   . "$root/bin/lib/frozen.bash" || exit 1
+                   j=$(frozen_jar) || { echo "core-kernel jvm-eval: --jar-calls: no frozen jar" >&2; exit 1; }
+                   only=(jar-calls "$j"); shift
+                 fi ;;
     --b2j-fixtures) if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then only=(b2j-fixtures "$2"); shift 2; else only=(b2j-fixtures ""); shift; fi ;;
     --jar-calls-java) [ $# -ge 2 ] || { echo "core-kernel jvm-eval: --jar-calls-java OUT" >&2; exit 2; }
                       only=(jar-calls-java "$2"); shift 2 ;;
-    *) echo "core-kernel jvm-eval: [--classes DIR] [--programs P,...] [--skip-judges R:P,...] [--no-judges] [--no-controls] | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls JAR | --jar-calls-java OUT | --b2j-fixtures [NAME,...]" >&2; exit 2 ;;
+    *) echo "core-kernel jvm-eval: [--classes DIR] [--programs P,...] [--skip-judges R:P,...] [--no-judges] [--no-controls] | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls [JAR] | --jar-calls-java OUT | --b2j-fixtures [NAME,...]" >&2; exit 2 ;;
   esac
 done
 quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|Boxed math' >&2; }
@@ -111,7 +117,9 @@ if [ -n "${write[*]:-}" ]; then
 fi
 if [ "$classes" = "$root/test/bytecode/classes" ]; then
   [ -n "$(ls -A "$classes" 2>/dev/null)" ] || "$root/bin/repr-jvm" corpus make bytecode-check || exit 1
-  (cd "$root" && sha256sum -c --quiet test/jvm/bytecode-classes.sha256) || { echo "jvm-eval: test/bytecode/classes differs from its pin" >&2; exit 1; }
+  # the pin names bare files (A.class): checked from the classes' directory, the pin by its absolute path (as bin/repr-jvm's
+  # bytecode-check; A10's review, H5)
+  (cd "$classes" && sha256sum -c --quiet "$root/test/jvm/bytecode-classes.sha256") || { echo "jvm-eval: test/bytecode/classes differs from its pin" >&2; exit 1; }
 fi
 work=$(mktemp -d "$TMPDIR/jvm-eval.XXXXXX") || exit 1
 trap 'if [ "${st:-1}" = 0 ]; then rm -rf "$work"; else echo "jvm-eval: its work kept, $work" >&2; fi' EXIT
@@ -132,7 +140,7 @@ if [ $judges = 1 ]; then
   done
 fi
 if [ $ctls = 1 ]; then
-  for c in jvm-stack-map jvm-range jvm-switch-default jvm-monitor-exit jvm-sync-exit jvm-bool-narrow jvm-box jvm-int-label klass:pkg-private jvm-link klass:conflict klass:forname jvm-lambda-cast jvm-mh-exact jvm-inner; do
+  for c in jvm-stack-map jvm-range jvm-switch-default jvm-monitor-exit jvm-sync-exit jvm-bool-narrow jvm-box jvm-int-label klass:pkg-private jvm-link klass:conflict klass:forname jvm-lambda-cast jvm-mh-exact jvm-inner jvm-reflect jvm-i2b jvm-i2c jvm-catch-order jvm-return-count jvm-record-double jvm-intern jvm-negzero jvm-lambda-special jvm-held jvm-mutf8; do
     ARBACE_CORE_CONTROL=$c ev control "$root" "$classes" $c > "$work/control-$c.out" || echo "control $c: \"error: the run's status $?\"" >> "$work/control-$c.out"
   done
 fi
