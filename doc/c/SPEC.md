@@ -2449,7 +2449,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   its memory does not grow with the count asked (read-big-count-run, its peak bounded by `getrusage`'s `ru_maxrss`: crt's
   `getrusage` reports the host process's usage, its own for `RUSAGE_SELF` and `RUSAGE_THREAD`, its children's for
   `RUSAGE_CHILDREN`); across adjacent mappings it reads through a buffer of at most 64 KiB a turn, turn after turn while the
-  descriptor's read cannot block. The limits: Linux's pipe moves all of a chunk or none, its partial
+  descriptor's read cannot block (read-across-turns-run). The limits: Linux's pipe moves all of a chunk or none, its partial
   chunk `EFAULT` (one chunk across two iovecs, the second not mapped, too: `-1`, `EFAULT` on Linux), where crt answers the short
   count; and a read across adjacent mappings from a descriptor whose read may block (a pipe, a terminal, a socket, a device)
   answers at most 64 KiB, where a device or a socket may give Linux more (a pipe never holds more).
