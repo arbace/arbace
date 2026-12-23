@@ -2462,8 +2462,10 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `writev` whose host write may block (a pipe) and whose buffer runs into an unmapped byte sends the whole pages before it, none
   `-1` `EFAULT`, the iovecs one stream, as Linux's pipe_write copies a page whole or counts it not (10 bytes before the fault:
   `EFAULT`; 5000: 4096; pipe-write-fault-run); a `writev` gathers at most `MAX_RW_COUNT` (0x7ffff000) bytes, Linux's cap of a
-  write's total (no row: two GiB). The limit: a write's first bytes that Linux merges into a pipe's last, partial page, its
-  count then those bytes, where crt answers whole pages.
+  write's total (no row: two GiB). The limit: when the pipe holds bytes, Linux's pipe_write first merges the write's
+  `total_len & 4095` bytes into its last page (when they fit), which moves the page edges: 10 bytes held and 4500 readable
+  before the fault, a write of 5000 answers 904 where crt answers 4096 (pipe-write-merge-run, a known difference, the class
+  `pipe-fault`).
 - **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
   byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read
   answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's pipe_read leaves
@@ -2510,10 +2512,19 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   process's and the thread's own), delivered when the thread unblocks it; a signal of the process (`kill`) the running thread
   blocks goes to a thread that does not block it, the main thread first (Linux's complete_signal), delivered at that thread's
   next turn; one every thread blocks stays pending in the process, delivered to the first thread that unblocks it
-  (thread-sigmask-run). The limits: a signal to another thread that does not block it still runs its handler on the sender's
-  thread, and a signal routed to another thread does not interrupt its wait (it runs at the thread's next turn, which a futex
-  wait with no timeout may never reach); `sigsuspend`, `sigwait` and `sigtimedwait` are not crt's (ENOSYS); rv64i's and a64i's
-  threads keep their own mask in their CPU (`SigMask`), per thread already.
+  (thread-sigmask-run). The limits (the reviews of 52a10acebd): a signal to another thread that does not block it still runs
+  its handler on the sender's thread, and so does a `kill` of the process by a thread that does not block it, where Linux's
+  complete_signal gives it to the main thread whenever the main thread does not block it (its wait then interrupted); a signal
+  routed to another thread does not interrupt its wait (it runs at the thread's next turn, which a futex wait with no timeout
+  may never reach), and no ci thread's `nanosleep` or timed wait answers `EINTR` for a signal another thread sends (a program
+  that waits for that `EINTR` runs on to its timeout); a new thread's mask taken from its creator at `clone` is seen by no
+  program through musl, whose `pthread_create` blocks the application's signals around `clone` and whose new thread sets its
+  creator's mask itself before any signal can reach it (thread-create-pending-run passes with the task's mask left empty:
+  f5b); `sigsuspend`, `sigwait` and `sigtimedwait` are not crt's (ENOSYS: a `sigsuspend` loop spins to its timeout), nor is
+  `pause` (system call 34); ci's handler builds its siginfo below the main thread's stack pointer whichever thread runs it,
+  and `SA_NODEFER`'s rule is not modelled (both older than F5); rv64i's and a64i's threads keep their own mask in their CPU
+  (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller blocks, as Linux's do_sigpending (no
+  row tells: crt delivers an unblocked pending signal before the call).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
