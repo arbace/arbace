@@ -94,6 +94,23 @@ echo 'loaded: arbace.c.cf2g' > "$t/log"; "$r/bin/pyi-clib" forms-stamp "$cw/aot.
 aot() { rm -rf "$t/aot-out" "$t/repr-go.calls"; "$r/bin/pyi-clib" aot cw "$t/aot-out" > "$t/o" 2>&1; echo "$? $(head -1 "$t/repr-go.calls" 2>/dev/null)"; }
 [ "$(aot)" = "0 print $cw/aot.ae $t/aot-out" ] && ok "pyi-clib aot: a compiled world's current committed forms printed, no translation" \
   || no "pyi-clib aot: the committed forms not taken: $(aot) $(tail -2 "$t/o")"
+# (the review of gate-rows-1222, finding 4 (a)) a node program that moved under a committed aot.ae: the forms not taken
+cp "$cw/nodes.ae" "$t/nodes.keep"; echo '(more)' >> "$cw/nodes.ae"
+[ "$(aot | cut -d' ' -f3)" != "$cw/aot.ae" ] && ok "pyi-clib aot: nodes.ae changed under the committed forms, the forms not taken" \
+  || no "pyi-clib aot: forms of another node program taken"
+cp "$t/nodes.keep" "$cw/nodes.ae"
+# (finding 4 (c)) an OUT printed from the committed forms and kept by its key: printed again once aot.ae is regenerated (nodes.ae
+# unchanged) or a source its stamp names changes, never kept
+keep() { rm -f "$t/repr-go.calls"; "$r/bin/pyi-clib" aot cw "$t/aot-out" > "$t/o" 2>&1; echo "$? $(head -1 "$t/repr-go.calls" 2>/dev/null)"; }
+echo '(forms of the stamp)' > "$r/tools/pyi/clib/aot_forms.ae"
+"$r/bin/pyi-clib" forms-stamp "$cw/aot.ae" "$t/log" tools/pyi/clib/aot_text.ae tools/pyi/clib/aot_forms.ae > "$t/o" 2>&1
+aot > /dev/null; [ "$(keep)" = "0 " ] && ok "pyi-clib aot: an OUT of the current forms kept by its key" || no "pyi-clib aot: not kept: $(keep)"
+echo '(forms, again)' >> "$cw/aot.ae"
+[ "$(keep)" = "0 print $cw/aot.ae $t/aot-out" ] && ok "pyi-clib aot: aot.ae regenerated over the same nodes.ae, the OUT printed again" \
+  || no "pyi-clib aot: an OUT of the old aot.ae kept"
+echo changed >> "$r/tools/pyi/clib/aot_forms.ae"
+[ "$(keep | cut -d' ' -f2,3)" = "print $r/go/arbace/clib/cw.ae" ] && ok "pyi-clib aot: a source of the stamp changed, the OUT of the stale forms not kept (the long route)" \
+  || no "pyi-clib aot: an OUT of stale forms kept"
 echo changed >> "$r/tools/pyi/clib/aot_text.ae"
 [ "$(aot | cut -d' ' -f3)" != "$cw/aot.ae" ] && ok "pyi-clib aot: a changed translator, the committed forms not taken" || no "pyi-clib aot: stale forms taken"
 for s in bin/pyi-clib bin/lib/jsi/ccomp.bash; do
