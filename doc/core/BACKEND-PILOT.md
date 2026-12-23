@@ -1823,7 +1823,8 @@ Its core.call steps went from 2236 on 774eb6537 to 95.
 ### 20.4 The controls
 
 - **Required: `emit --no-warea`**, a frame that skips its own wide area (the callee's wide registers left in its caller's
-  area). native-sample's row `control no-warea` rejects it: status 101 against the evaluator's 95, and the output differs. In
+  area). native-sample's row `control no-warea` rejects it: status 101 against the evaluator's 95, and the output differs (since
+  2026-12-23 over native-wcalls, its line lfact: on amd64 native-sample's run ends in a Go panic, which is no wrong result). In
   the probe, lfact's and outer's lines differ.
 - **`nwide` taken out** (review 819's L2, committed): `flatrun --native-nwide off` (coreflat's `NativeNwide`) gives each exit
   fresh registers, so a value Go holds is lost. native-sample's rows: `control no-nwide`, the default run's (status 88,
@@ -3737,7 +3738,8 @@ templates of §12 to §26 in an executable's form and its own `_start`, natives 
 - **a division by 0**: A64 gives 0; the runtime sends itself SIGFPE, as x86-64's instruction would raise;
 - **a handler's `ucontext`** is arm64's and the C would read x86-64's: the handler gets an address whose reading faults;
 - **the smallest signal stack**: the unit's `MINSIGSTKSZ` is 2048, arm64's kernel wants 5120 and refuses less with ENOMEM;
-- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins.
+- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins. A float that is moved and not computed (loaded, stored,
+  an argument in memory) keeps its 32 bits, a signaling NaN's too, as `ldr s` and `str s` do (`f32-move!`; until 2026-12-23 `fcvt` made it quiet, SPEC.md §48.5).
 
 It asks for pages of 4 KiB. The finished file's checks are the same, with arm64's relocations and its refused instruction (`hlt #1`).
 
@@ -4483,8 +4485,9 @@ two C++ ones, each with the lines and the status of clang's program). The order 
 link has no start of libc and leaves them out.
 
 **A thread_local object's destructor that throws** ends in `std::terminate`. The lowered `atexit_thread.cc` ran the list from a pthread key's destructor, called by musl, where
-nothing asks the pending flag: the exception was lost, and the program went on. `arbace/cpp/rt/tls.c.ae` is that file's generic part with the flag asked after each destructor, in its
-place (fixture llvm-rt-tls-throw: the terminate handler runs, status 9).
+nothing asks the pending flag: the exception was lost, and the program went on. The layer's `cx$cxa_thread_atexit` (`arbace/cpp/rt/eh.c.ae`) registers it
+with the trampoline of `atexit`'s functions, which asks the flag after each (fixture llvm-rt-tls-throw: the terminate handler runs, status 9; before llvm-composed-1223 a file of its
+own, `tls.c.ae`, in that unit's place).
 
 C++'s runtime has no function left refused; Rust's has compiler_builtins' 356 stubs and the one unit.
 
@@ -4625,7 +4628,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 - `uncaught-cleanups` (the same): with the pending flag there is no search phase, so an exception nothing catches runs the cleanups on its way, then ends. A Rust panic out of an `extern "C"`
   function is one: rustc's IR has a cleanup pad there (`drop_glue`, then `panic_cannot_unwind`), which runs here and prints the drop; in rustc's program the search asks the
   caller's frame first, whose call is `nounwind` and so in no call-site table: `failed to initiate panic, error 3`, and nothing is dropped. Status 134 in both.
-- The composed road (`arbace.llvm.run`) still calls the constructors from `main` and gives the destructors to `atexit`, and by reading loses the thread_local's exception: named, not cured here.
+- Rust's composed road (`arbace.rust.run`) keeps its own text of the constructors' order, called from musl's `_init`; std on musl has no constructor of its own.
 - A program's own `extern_weak` function that nothing defines is refused by its name, where a runtime's is null.
 - The names a program may reach that nothing defines, or that were not emitted, are in `units.tsv` alone; the driver prints none.
 - `setjmp` and `longjmp` through the direct emission end at the run (`longjmp to a frame that returned`, status 139), on main too: a refusal by class would be better.
@@ -4633,6 +4636,41 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 - arm64: a run.
 - A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.
 - The load (§34.4): images in a binary form, or the runtime's own image mapped (P112 (a)). Until then a short program gains nothing by running natively. (Done since: §35.)
+
+### 34.9 The composed road (llvm-composed-1223)
+
+A module of LLVM's runs two ways: emitted directly (this section), and composed: lowered to C (`arbace.cpp.lower`), built by ci (`bin/llvmi run`). What §34.3 and §34.2 cured for the first
+stood in the second:
+
+- `main` called its own module's constructors and gave the destructors to `atexit`; `bin/llvmi run` took one module.
+- A C module that called `atexit`, `__cxa_atexit`, `at_quick_exit` or `pthread_create` did not check: the layer without exceptions (`arbace/llvm/rt/none.c.ae`) gave its names other types than the
+  lowering's declarations (`conflicting types for 'cx$atexit'`). It gives the lowering's now.
+- An exception out of a `thread_local` object's destructor was lost.
+
+**One text of the order.** `arbace.cpp.lower/structors` lists a module's constructors and destructors: `llvm.global_ctors`, `llvm.global_dtors`, and its globals in `.init_array` and `.fini_array`
+sections, each with its priority. Both roads read it. C's builder (`arbace.c.build`, queue 870) puts them in the link's arrays by priority, in the link's order among equals; musl runs the
+first before `main` and the second last at exit, in the reverse order. Three texts of the order are gone: `main`'s calls (`arbace.llvm.run`), `_init`'s (`arbace.cpp.run`) and the direct
+emission's own list, which left a global of `.init_array` out without a word. The bar compares the two roads' lists; CR4's units keep the checker's (`:c.cdtors` on `unit.tu`). CR4's judge compares the fragments of a program with
+constructors before it links it with musl: without the start code the builder refuses one (`no-libc`), so C's were refused there, and C++'s would have been since theirs are no longer
+renamed (`cpp.runtime.ctor-throw`; the cstruct sample's object-ctor.c, with its control).
+
+**Several modules**: `bin/llvmi run A.ll,B.ll`, in the link's order.
+
+**Held**: `bin/core-kernel llvm-composed` runs the direct road's fixtures through the composed one, each to the same header: the lines and the status of clang's program. Its default list is C's
+(llvm-init, llvm-init-array, llvm-va-silent, llvm-va-libc) with two controls, the second module's constructors left out and a priority changed; `llvm-composed-cxx.txt` is C++'s (llvm-rt-eh,
+llvm-rt-message, llvm-rt-init, llvm-rt-tls-throw), with C++'s lowered runtime.
+
+**Runs** (2026-12-23, a loaded host). Composed: C's four fixtures and two controls; C++'s four, llvm-rt-init with status 3 and llvm-rt-tls-throw with 9 (216 s, 1.9 GB, the library read). With the
+program's call left to libsupc++'s `__cxa_thread_atexit`, the exception is lost again: `joined`, `end`, status 0. Direct, both runtimes' keys moved: llvm-init, llvm-init-array, llvm-rt-eh,
+llvm-rt-init, llvm-rt-tls-throw and samples/io on the evaluator and natively, with three controls. `llvm-direct` over two modules and all its fixtures and controls: status 0. Not run: Rust's programs,
+cppi's own lists, llvmi's AOT, arm64.
+
+> **CR12-P126. A thread_local's destructor.** (a) libstdc++'s `atexit_thread.cc` replaced, a file for each road. (b) The program's `__cxa_thread_atexit` named to the layer's, as its `atexit` is, one
+> trampoline for both roads and for cppi. Built: (b); (a), of native-runtime-1222, is removed. Not ruled.
+>
+> **CR12-P127. No search phase.** `uncaught-cleanups` stays a class, on both roads. A search before the cleanups would take a chain of catching scopes for each thread, pushed and popped around every
+> `invoke` with a catch or a filter and at every `nounwind` boundary, walked by the raise before the flag is set, in the lowering, the direct emission and both layers, with `longjmp` unwinding it, and
+> both runtimes made again. Not ruled.
 
 ## 35. An image that loads in the time of its bytes (native-load-1223), as built
 
