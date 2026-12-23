@@ -1647,12 +1647,14 @@ The linked runs of all three are the main host's.
 ### 13.5 The fragment unit and the link (Q2)
 
 A **fragment unit** is the flat dialect at one translation unit: the C builder's fragment (`arbace.c.build/unit-fragment`:
-`{:fns :sts :objs :fcands}`, and `:cdtors` when the unit has constructors or destructors, symbols by name, internal keys
+`{:fns :sts :objs :fcands}`, `:weak-fns` when the unit takes a weak function's address, and `:cdtors` when it has constructors or
+destructors, symbols by name, internal keys
 `[:self NAME]`) as operations. As built (`arbace.kernel.llvm`,
 `fragment-raise`, `fragment-lower`, `fragment-judge`):
 - `unit.fn-key` `{:key :name}` a function key of `:fns`, `unit.static-key` `{:spec}` a static of `:sts`, `unit.cdtor` `{:spec}` an entry
-  of `:cdtors` (`[KEY NAME {:ctor PRIORITY :dtor PRIORITY}]`, queue 870), in their order;
-- `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, and its item's `:ev`),
+  of `:cdtors` (`[KEY NAME {:ctor PRIORITY :dtor PRIORITY}]`, queue 870), `unit.weak-fn` `{:fn L}` one of `:weak-fns`, in their order;
+- `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, each of
+  `:weak :obj :tls :common :open :cx` that holds, what its declarations say to the linker, and its item's `:ev`),
   `unit.function` a function candidate (`:k :weak :ev`); each holds in its one region's one block the candidate's node
   command (`core.code`, `unit.init`) raised by CR2 (§10), the fragment's holes `?fN` and `?sN` kept as symbols, its location
   line 1. An object of no initializer has no region (its `:item` absent).
@@ -2066,7 +2068,7 @@ their class (1). So no C-pack fragment moves, and §13.8's and §13.9's runs and
 Three defects found by 820 and its review, each with a fixture that fails on the base (390f780ff) and passes here, and a mutant
 of the fix that the fixture's judge catches.
 
-**44. The bar keys both sides by the builder's C name.** The direct emitter keys an external global by its asm name (`ti.A`, the
+**44. The bar keys both sides by one name.** (As 833 built it; since c-static-init-1223 below.) The direct emitter keys an external global by its asm name (`ti.A`, the
 name the link resolves), and C's builder keys it by the C name the lowering gives it (`g$ti$_A`, its asm label kept). The bar
 then saw `object "ti.A": only the direct emission's` beside `object "g$ti$_A": only the composed path's`, and a relocation to
 it differed in name only. `emit-module` gives its fragment the metadata `:c-keys`, each module name the emitter keys by its asm
@@ -2079,6 +2081,10 @@ so its link, are unchanged. 820's fixtures name their type infos `@ti.A` ... `@t
   (`bin/core-kernel llvm-direct`).
 - **The control** (llvm-sample's `dotted-c-keys`): the fragment's `:c-keys` dropped, the bar refuses
   (`object "ti.A": only the direct emission's`, ...).
+- **Since 2026-12-23** (c-static-init-1223) there is no `:c-keys`: C's builder keys a name by its asm label too (680b1a8fba, doc/c/SPEC.md
+  §7.9, "The label is the symbol"), so both sides have the symbol, and the map made them differ (llvm-sample red). The control is
+  `dotted-label`: `ext.B`'s label made `ext.C` in the composed path's C, the bar refuses (`object "ext.B": only the direct
+  emission's`).
 
 **46. An invoke that cannot unwind takes its normal edge on the composed path.** arbace/cpp/lower.ae's `call-stmts` returned
 an intrinsic's statements, and nothing for an empty asm, before an `invoke`'s edges, so `invoke void @llvm.donothing() to label
@@ -2110,8 +2116,8 @@ module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds 
     remove`, as llvm-direct-differs.edn's rows are named when fixed upstream (after-tag 78, retired here).
 - **The fixture:** test/core/kernel/llvm-undef.ll, main calling `not_defined_anywhere`, `__atomic_is_lock_free` and `puts` on a
   path its run never takes, and an extern_weak function behind a test of its address. The base passes it (its runs fault at the
-  weak call). Here `bin/core-kernel llvm-sample` requires the refusal naming exactly `not_defined_anywhere weak_absent`, its two
-  `:refused` rows: a native or a musl function named too fails the row.
+  weak call). Here `bin/core-kernel llvm-sample` requires the refusal naming exactly its `:refused` rows' functions, two as 833 built
+  it, `not_defined_anywhere` alone since 833-5 (b) below: a native or a musl function named too fails the row.
 - **The corpora:** of llvmi's 562 modules, the 536 the emitter takes, the 524 that do not unwind name three such functions, in
   four modules. `__atomic_is_lock_free` (c-O0 and c-O2's run.builtin-lockfree) is ci's native, so it resolves. `link_error`
   (tx-O0.ieee.fp-cmp-7, gcc's torture idiom at -O0) is refused, recorded `:refused`, as lli refuses it (its recorded run: "JIT
@@ -2140,7 +2146,13 @@ module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds 
   the call. C's link gives it a callable id, so on both paths the test passes and the call faults (`undefined function`).
   (a) Refused with the other names, `direct/unresolved`, recorded like them. (b) Linked as null in the direct link, as LLVM
   does, and run (after-tag 75): the program then passes. **Recommended and built: (a)** until (b) is built; (b) is the faithful
-  one.
+  one. **(b) since 2026-12-23** (c-static-init-1223, built as recommended, not ruled by the user), as C's link since c-left-3-1223
+  (doc/c/SPEC.md §14): the emitter notes in the fragment's `:weak-fns` each extern_weak function whose address it takes, C's builder's
+  own mark, and `link-text` makes the address 0 when no definition of the link nor ci's natives have the name; the unresolved rule does
+  not ask for one. An unguarded call by the name ends the run by it (`undefined function NAME`), one through a pointer by the address
+  (`call of a non-function at 0x0`). An undefined extern_weak object was at address 0 before, as any undefined object of a link.
+  Fixtures of `llvm-direct`: llvm-weak.ll (its lines on the three sides), llvm-weak-call.ll and llvm-weak-ptr.ll (each run must end
+  so). The native backend (`arbace.kernel.llvm.native`) still refuses such a program by the function's name.
 
 **For the main host:**
 - `bin/core-kernel llvm` over all corpora;
@@ -2261,7 +2273,8 @@ the same table, so the two paths agree.
 
 **The controls** (each failing at the base, e7ee0d0b3):
 - llvm-undef.ll on the composed path. At the base, C's link takes it, and its run faults at the weak call. Now it is refused by
-  name, `(not_defined_anywhere weak_absent)`, the direct emission's two names: llvm-sample's row `llvm-undef.ll C's link`.
+  name, `(not_defined_anywhere weak_absent)`, the direct emission's two names (`weak_absent` null on both since 833-5 (b)): llvm-sample's row
+  `llvm-undef.ll C's link`.
 - test/core/kernel/llvm-uncalled.ll (new): main calls `__muldc3` only with more than 100 arguments. Its row is class
   `:compiler-rt-uncalled`. Both links take it under its id, and C's link refuses it with no id: llvm-sample's row `llvm-uncalled.ll
   both links`. llvm-direct runs it on ci, on the evaluator and by the composed path, printing its header's line.
@@ -2341,7 +2354,7 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
 - **837-4. A function declared by Arbace's own headers and defined nowhere** (nbody-4.c's SSE intrinsics). (a) Refused, as the
   header says, class `:intrinsics-declared`. (b) Exempted until ci has SIMD. **Recommended and built: (a).**
 - **837-5. An unresolved extern_weak function on C's link.** It is refused like the others, as 833-5 (a) on the direct path.
-  Linking it as null on both paths is after-tag 75's.
+  Linking it as null on both paths is after-tag 75's: done, C's link by c-left-3-1223, the direct one by 833-5 (b).
 - **837-6. A call gcc -O0 does not emit** (837's review, M2; corrected by queue 869). (a) Count what gcc -O0 keeps of each unit;
   dead code inside a kept function still counts (stated under "Where they differ"). (b) Count every reference and record the
   static case as a class. **Recommended and built: (a)**, confirmed by the user 2026-12-20 as 837 then built it, with a wrong

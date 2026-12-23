@@ -950,6 +950,22 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
   its own (`constexpr-static`; before, `constexpr struct q c = {5, 6}; static struct w s = {.q = c};` gave zeros in silence). The link runs the constexpr objects'
   initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
 
+**An initializer that calls a library function or reads another object runs after what it reads** (c-static-init-1223). gcc folds `static
+double x = sqrt (2.0) / 2;` and copies a const object's value (`static const struct t u = {7, 8, 9}; static struct w v[2] = {{u, 1}};`); ci
+has no value there, and calls musl's function or copies the object when the program is loaded. musl's own constants (sqrt's and sin's tables,
+floor's `toint`) and u are initialized by the same commands, which ran in the link's map's order: x was 0.5, `floor (2.5)` 2.5, v 0, without
+a word. `init-schedule` puts the commands that call or read, and those that name their objects, after all others, and each after the ones
+it names or a function it reaches names; a program with no call and every read after its object keeps its order and its text. What the calls
+raised is cleared when the program reads the floating exceptions, gcc's constants raising none (`init-flags`). Every back end runs the
+commands in the node program's order, the prebuilt units' too (`*link-trace*`'s lines follow). A call's value is musl's, which may differ
+from gcc's correctly rounded one in the last bit.
+
+**A value in a list is converted to what it initializes as by assignment** (6.7.11p13 and p23; c-static-init-1223): `struct t v = {u};` of a
+struct t u is an error, v.x being given the whole u ("incompatible types when initializing type 'int' using type 'struct t'"), where a member
+or an element of u's own type takes it whole. `list-conv!` asks the walker which scalar each value gives and `ptr-conv!` whether it can,
+which refuses the same (`misfit`) in an assignment, a return and an argument. Not asked: a vector's conversions, and a list with a range
+past 65,536 elements.
+
 **The values left are evaluated in the order of their places** (cfacts-3-1223), a member's or an element's, a bit-field's by its bits, not
 in the list's: `{.t = f (1), .h = f (2)}` calls f (2) first, `{[2] = y++, [0] = y++}` gives [0] the smaller. C leaves it open (6.7.11p23);
 gcc 15.2 has this one rule at -O0 to -O3 and -Os for calls, reads, stores, struct values, elided braces, unions, ranges (at their first
@@ -1881,7 +1897,8 @@ an address space for its unit (`unsupported-key`) and the attribute in the name'
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. A declaration's asm
 name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"). The `scalar_storage_order` attribute was another:
 **ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). An
-undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's (before, `if (f)` took it for one, and only a
+undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's, and one only called links too since
+c-static-init-1223, the call ending the run by its name (gcc's: SIGSEGV) (before, `if (f)` took it for one, and only a
 corpus's link named it); the link decides it, where every definition is known (`weak-undefined?`; a function ci's natives have is
 defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Loud since: `__start_SEC` and
 `__stop_SEC` (the link names them). Refused by name since
