@@ -33597,7 +33597,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-enum-values` | an enum constant label matched in a class without values() (§49.8) | call-site-shapes | `,0\|4\|1\|2\|3,` |
 | `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,(CharSequence)int,` |
 | `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§51, class-diff's fault 1) | linkage-edges | `,arbace.lang.ExceptionInfo,` |
-| `jvm-attrs` | the Synthetic attribute of a class, a method and a field dropped, a Record attribute read at any version (§51, the silent limits' C1) | class-attrs | `false,false,false,false,false,true,true,` |
+| `jvm-attrs` | the Synthetic attribute of a class, a method and a field dropped, a Record attribute read at any version and of any flags (§51, the silent limits' C1, a51b's F2) | class-attrs | `false,false,false,false,false,true,true,true,true,true,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -33924,7 +33924,7 @@ hashCode, IncompleteAnnotationException) are unchanged; what is new is the data 
   4.7.17-4.7.21), and the type annotations of a Code attribute (targets 0x40 up). Left out, as jdk26u's AnnotationParser leaves
   it: an annotation in a visible attribute whose type is not RUNTIME-retained (no Retention, or CLASS or SOURCE), the program's
   type by its class file and another by reflection, one found in neither skipped. A record's component annotations (A) are not
-  built: the core reads the Record attribute for isRecord alone, from version 60 on (§51, the silent limits' C1), not its
+  built: the core reads the Record attribute for isRecord alone, from version 60 on and of a final class (§51.5), not its
   components. b2j-known's type-annotations entry is gone: the fixture passes on the core.
 - **Row 9, b2j** (`arbace.jvm.b2j.attrs`): the same retention rule (a type of the class path by its class file, `code/peer`), and
   an empty array's component by the annotation type's class file when it is the class path's (it was reflection's on a class not
@@ -34152,6 +34152,18 @@ file's Synthetic attribute (of a class, a method and a field: isSynthetic false)
 for a class file older than 60). A10's lowering now makes Synthetic the flag ACC_SYNTHETIC and a class a record only from version
 60 on, of java.lang.Record (§49.3: the program class-attrs, HotSpot's answers b2j's fixture class-attributes', and the control
 `jvm-attrs`).
+
+**a51b's F2**, C1's cure incomplete in two places, the core true where HotSpot is false, silently; its rows read from jdk26u's
+sources, no java run (class-attrs' five after the first seven, ca.ae's header). (a) A record must be final, by its own flags
+(InstanceKlass::is_record, instanceKlass.cpp:740: `is_final()`) and by getModifiers' (Class.isRecord, Class.java:3383; a nested
+class's the InnerClasses entry's flags, compute_modifier_flags, instanceKlass.cpp:3382); HotSpot reads Record from version 60 on
+(classFileParser.cpp:3592, `_major_version >= JAVA_16_VERSION`; there is no supports_records in jdk26u). A10's lowering now asks
+both (CaRN, Ca$RI and Ca$RJ: false). (b) Class.isSynthetic is getModifiers' (Class.java:887), a member class's the InnerClasses
+entry's flags; jrt's IsSynthetic__Z reads the class's own (go/arbace/jrt/reflect.ae), C1's flag making the mismatch reachable one
+way and a class file's own flags the other (Ca$S1, Ca$S2: false, true). Its cure is jrt's, on jrt-init-cause-1223 (IsSynthetic__Z
+of GetModifiers__I), the evaluator's at the rebuild; until then the two rows are class-attrs' known row, host-seed by
+arbace.kernel.jvmeval's reading "a member class's isSynthetic its own flags'", which asks the host each run (a member class it
+defines, host-inner-synthetic) and so turns with the rebuild by itself.
 
 ### 51.6 Decisions (built as recommended, not ruled)
 

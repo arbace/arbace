@@ -488,19 +488,40 @@
   arbace.kernel.classdiff-judge reads the same pin)."
   "c8aea39087caf5690a0c22255e3ffa25da110e168e18bb1b33527bf7ce254de3")
 
+(declare load-classes!)
+
+(def ^:private inner-synthetic-probe
+  "A member class whose InnerClasses entry's flags are ACC_SYNTHETIC (0x1009) and its own not (0x0021): host-inner-synthetic's."
+  "(jvm/class {:minor 0 :major 49 :access 0x0021 :this \"JvmEvalHostS$M\" :super \"java/lang/Object\" :interfaces []}
+    (attrs (InnerClasses [\"JvmEvalHostS$M\" \"JvmEvalHostS\" \"M\" 0x1009])))")
+
+(def host-inner-synthetic
+  "Whether the host's Class.isSynthetic of a member class is getModifiers' (its InnerClasses entry's flags), as HotSpot's
+  (Class.java:887; compute_modifier_flags, instanceKlass.cpp:3382), asked once a process of a class it defines: stage 0's jrt
+  reads the class's own flags (IsSynthetic__Z), cured on jrt-init-cause-1223 and the host's at its rebuild (a51b's F2 (b),
+  class-diff-1223: class-attrs' known row)."
+  (memoize
+   (fn [root]
+     (let [bs (mapv (fn [f] [(str (:this (second f))) (jvm/assemble f)]) (k/read-forms inner-synthetic-probe))]
+       (load-classes! root bs)
+       (.isSynthetic ^Class (Class/forName "JvmEvalHostS$M"))))))
+
 (defn host-readings
   "What the host this runs on makes otherwise than the JVM, each asked of it once: [[NAME FROM TO] ...], FROM in an expected
   result read as TO. An error class Bytecode/error makes as its superclass (host-error: stage 0's NoSuchFieldError as
   IncompatibleClassChangeError, BootstrapMethodError as LinkageError), and no sealed class on a host without permits
-  (javaklass's permits?: the reflection program's Rq). Empty on a host that does all as the JVM does, and under a seed other
-  than host-seed-pin (the metadata's :note says so): a result equal only when read so is host-seed, never equal."
+  (javaklass's permits?: the reflection program's Rq), and a member class's isSynthetic of its own flags rather than
+  getModifiers' (host-inner-synthetic: class-attrs' known row). Empty on a host that does all as the JVM does, and under a
+  seed other than host-seed-pin (the metadata's :note says so): a result equal only when read so is host-seed, never equal."
   [root]
   (let [pin (first (str/split (str/trim (slurp (str root "/seed/arbace-seed-go.tar.xz.sha256"))) #"\s+"))]
     (if (not= pin host-seed-pin)
       (with-meta [] {:note (str "no reading under the seed " (subs pin 0 (min 12 (count pin))) ", the readings' " (subs host-seed-pin 0 12))})
       (cond-> (vec (for [c ["java.lang.NoSuchFieldError" "java.lang.BootstrapMethodError"] :let [s (host-error c)] :when (not= s c)]
                      [(str (last (str/split c #"\.")) " as " (last (str/split s #"\."))) c s]))
-        (not @jk/permits?) (conj ["no sealed class (no permits)" "interface Rq,true," "interface Rq,false,"])))))
+        (not @jk/permits?) (conj ["no sealed class (no permits)" "interface Rq,true," "interface Rq,false,"])
+        ;; class-attrs' known row until jrt-init-cause-1223's rebuild (a51b's F2 (b))
+        (not (host-inner-synthetic root)) (conj ["a member class's isSynthetic its own flags'" "syn:false,true," "syn:true,false,"])))))
 
 (defn host-read
   "Expected result w (a string) read as the host makes it: each reading's FROM replaced by its TO."
@@ -1824,10 +1845,17 @@
                        [[cn (key-of m)] (refuse! m fam (str "core.jvm-eval refused " fam ": " (if (= fam "kept") (pr-str (second (get-in m [:code :kept]))) "a native method")))]))
             enum (= "java.lang.Enum" (:super d))
             {:keys [member lines permits]} (reflect-data (:attrs (:classfile a)) d cn)
-            ;; a record (Class.isRecord) is a class of java.lang.Record whose Record attribute HotSpot reads: from version 60 on
-            ;; (classFileParser.cpp's supports_records; C1, class-diff-1223; the control jvm-attrs: any version)
+            ;; a record (Class.isRecord) is a class of java.lang.Record whose Record attribute HotSpot reads, from version 60 on
+            ;; (jdk26u's classFileParser.cpp:3592, _major_version >= JAVA_16_VERSION), final by its own flags (instanceKlass.cpp:740,
+            ;; is_record's is_final()) and by getModifiers' (Class.java:3383; a nested class's the InnerClasses entry's,
+            ;; compute_modifier_flags, instanceKlass.cpp:3382); C1 and a51b's F2 (a), class-diff-1223; the control jvm-attrs: any
+            [_ _ _ inner-flags] (some (fn [[i :as e]] (when (= (cname (str i)) cn) e))
+                                      (some #(when (and (seq? %) (= 'InnerClasses (first %))) (rest %)) (:attrs (:classfile a))))
+            final? (fn [f] (pos? (bit-and (long f) 0x10)))
             record (and (= :record (:kind d))
-                        (or (ctl? "jvm-attrs") (and (>= (long (or (:major (:classfile a)) 0)) 60) (= "java.lang.Record" (:super d)))))
+                        (or (ctl? "jvm-attrs")
+                            (and (>= (long (or (:major (:classfile a)) 0)) 60) (= "java.lang.Record" (:super d))
+                                 (final? (:flags d)) (final? (or inner-flags (:flags d))))))
             decl (cond-> (-> (select-keys d [:name :super :interfaces])
                              (assoc :flags (synthetic (:flags d) (:attrs (:classfile a)))
                                     :kind (cond (and (= :enum (:kind d)) (not enum)) :class
@@ -2510,7 +2538,7 @@
    ;; interp's "Class not found" thrown at the ldc as arbace.lang.ExceptionInfo
    "jvm-class-missing" ["linkage-edges" ",arbace.lang.ExceptionInfo,"]
    ;; the silent limits' C1 (§49.3): the Synthetic attribute dropped, a Record attribute read at any version
-   "jvm-attrs" ["class-attrs" "false,false,false,false,false,true,true,"]
+   "jvm-attrs" ["class-attrs" "false,false,false,false,false,true,true,true,true,true,"]
    ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
    "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
    "jvm-retention" ["annotations" ",true/true/true/3/3,"]
