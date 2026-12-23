@@ -3646,11 +3646,52 @@
     (let [w (call-width (link-sig key) slot decl)]
       (when (not= "i64" w) w))))
 
+(defn- list-places
+  "For each position of `starts` (each a list's opening parenthesis in the text s), [LINE INDEX]: its line's number from 0 and its
+  index among that line's lists in pre-order (the order origins-of's table counts them in), string literals skipped."
+  [^String s starts]
+  (let [starts (mapv long starts) want (set starts) out (HashMap.) n (.length s)]
+    (loop [i 0 line 0 k 0 in-str false]
+      (when (< i n)
+        (let [c (.charAt s i)]
+          (cond
+            in-str (cond (= c \\) (recur (+ i 2) line k true) (= c \") (recur (inc i) line k false) :else (recur (inc i) line k true))
+            (= c \") (recur (inc i) line k true)
+            (= c \newline) (recur (inc i) (inc line) 0 false)
+            (= c \() (do (when (want i) (.put out i [line k])) (recur (inc i) line (inc k) false))
+            :else (recur (inc i) line k false)))))
+    (mapv #(.get out %) starts)))
+
+(defn origins-without
+  "origins-of's table less the lists of the pre-order indices idxs (each one's run one shorter, an emptied run gone, two runs of one
+  origin brought together, as origins-of would have made them): the table of the command with those lists taken out of the text,
+  their elements kept in their place (prov-origins-1223: conv-widths' `(cv ?yN X)` dropped where W is \"i64\")."
+  [table idxs]
+  (if (empty? idxs)
+    table
+    (let [gone (set idxs)
+          ;; each run's [COUNT KIND ORIGIN] with its own lists' indices counted off
+          runs (loop [[r & more :as rs] (seq table) at 0 out []]
+                 (if (empty? rs) out
+                   (let [c (long (first r)) k (count (filter #(and (<= at (long %)) (< (long %) (+ at c))) gone))]
+                     (recur more (+ at c) (conj out (assoc r 0 (- c k)))))))]
+      (reduce (fn [out r]
+                (cond (zero? (long (first r))) out
+                      (and (seq out) (= (subvec (peek out) 1) (subvec r 1))) (conj (pop out) (assoc r 0 (+ (long (first (peek out))) (long (first r)))))
+                      :else (conj out r)))
+              [] runs))))
+
+(def ^:dynamic *origins-whole*
+  "A control's (prov-origins-1223): true, the link keeps a fragment's origins' tables whole where conv-widths took lists out of its text
+  (ci-call-types-1223's fault: the table longer than its command), so that the check of the two counts is seen to fail."
+  false)
+
 (defn- conv-widths
   "A fragment's item text s with each `(cv ?yN X)` decided (call-width by (width N)): `(cv \"W\" X)`, or X alone where W is
   \"i64\". From the last to the first, so an inner one is decided before the one around it; X's end found by its parentheses,
-  string literals skipped."
-  ^String [^String s width]
+  string literals skipped. `dropped` (an ArrayList, or nil): each list taken out added as [LINE INDEX] (list-places'), so that the
+  origins' tables of the text's lines lose them too (origins-without)."
+  ^String [^String s width & [^ArrayList dropped]]
   (let [m (re-matcher #"\(cv \?y(\d+) " s)
         found (loop [acc ()] (if (.find m) (recur (conj acc [(.start m) (.end m) (Integer/parseInt (.group m 1))])) acc))
         close (fn [^StringBuilder b ^long from]
@@ -3663,12 +3704,15 @@
                       (= c \() (recur (inc i) (inc depth) false)
                       (= c \)) (if (zero? depth) i (recur (inc i) (dec depth) false))
                       :else (recur (inc i) depth false)))))
-        b (StringBuilder. s)]
-    (doseq [[st en n] found]
-      (let [w (width n)]
-        (if (= "i64" w)
-          (let [e (close b en)] (.deleteCharAt b (int e)) (.delete b (int st) (int en)))
-          (.replace b (int st) (int en) (str "(cv " (pr-str w) " ")))))
+        b (StringBuilder. s)
+        ws (mapv (fn [[_ _ n]] (width n)) found)]
+    (when dropped
+      ;; every place before a found one is the text's own still (from the last to the first): its place in s
+      (.addAll dropped (list-places s (vec (keep (fn [[[st] w]] (when (= "i64" w) st)) (map vector found ws))))))
+    (doseq [[[st en] w] (map vector found ws)]
+      (if (= "i64" w)
+        (let [e (close b en)] (.deleteCharAt b (int e)) (.delete b (int st) (int en)))
+        (.replace b (int st) (int en) (str "(cv " (pr-str w) " "))))
     (str b)))
 
 (defn call-node [f h args r]
@@ -6337,12 +6381,13 @@
       (let [ds (or (seq (filter :def cs)) cs)] (or (first (remove :open ds)) (first ds)))))
 
 (defn- link-objects
-  "The program's objects: {KEY CANDIDATE}, of `objs` (every unit's candidates, in link order) the ones the link takes, those of
+  "The program's objects: {KEY CANDIDATE} in the link's order (a LinkedHashMap, each key where its first candidate is: c-static-order-1223,
+  a HashMap's order numbered them before), of `objs` (every unit's candidates, in link order) the ones the link takes, those of
   common ones with the :commons of the symbol; a symbol an alias or a function of `chosen` (the functions' and the aliases', a
   map this updates) takes is the alias's, and one an object takes leaves `chosen`. Each unit's own goes into `mine` ({[UNIT KEY]
   CANDIDATE})."
   ^HashMap [objs ^HashMap chosen ^HashMap mine]
-  (let [defs (HashMap.)]
+  (let [defs (java.util.LinkedHashMap.)]
     (doseq [cs (partition-by :u objs)
             :let [by (group-by :k cs)]
             k (distinct (map :k cs))]
@@ -6373,9 +6418,10 @@
 
 (defn- link-aliases!
   "The aliases `chosen` takes: a function's key into fn-alias (item 281: it is its target's function, fn-target), an object's target's
-  key into the candidate's :to."
+  key into the candidate's :to. In the link's order (each candidate's unit, then its :j, its place among them; c-static-order-1223:
+  an object alias-target! keeps for an alias goes into `defs`, its static numbered as it comes there, not by `chosen`'s hash order)."
   [mine ^HashMap chosen defs te]
-  (doseq [[k c] (vec chosen) :when (:alias c) :let [t (alias-target! mine chosen defs te c)]]
+  (doseq [[k c] (sort-by (fn [[_ c]] [(:u c) (:j c)]) (filter #(:alias (val %)) (vec chosen))) :let [t (alias-target! mine chosen defs te c)]]
     (if (:fn c)
       (.put ^HashMap (:fn-alias *p*) k (or t [(:alias c) (:alias c)]))
       (.put chosen k (assoc c :to (first t))))))
@@ -6697,7 +6743,7 @@
           ;; the fragment's weak functions nothing defines: their address is 0
           weak0 (mapv (fn [fr i] (delay (set (filter #(weak-undefined? (rk i (first ((:fns fr) %))) (fn [k] (.containsKey ^HashMap (:chosen *p*) k))) (:weak-fns fr)))))
                       frags (range))
-          subst (fn [i ^String s]
+          subst (fn [i ^String s & [dropped]]
                   (let [^objects fm (fmaps i) ^objects sm (smaps i)
                         w0 @(weak0 i)
                         s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))
@@ -6707,7 +6753,8 @@
                                 (conv-widths s (fn [n]
                                                  (let [[l slot decl] ((:convs fr) n)
                                                        [k _] ((:fns fr) (int l))]
-                                                   (call-width (link-sig (rk i k)) slot decl))))))]
+                                                   (call-width (link-sig (rk i k)) slot decl)))
+                                              dropped)))]
                     (str/replace s #"\?([fs])(\d+)"
                                  (fn [[_ k n]]
                                    (str (or (aget (if (= k "f") fm sm) (Integer/parseInt n))
@@ -6720,6 +6767,12 @@
                                     ix))))
           lines-from (HashMap.) inits-from (HashMap.) ; *link-from*'s: a line's table, and an initializer's by its index
           init-from! (fn [t] (when (and *link-from* t) (.put inits-from (.size inits) t)))
+          ;; prov-origins-1223: the tables of a text's lines less the lists subst took out of it (conv-widths' [LINE INDEX]), so that
+          ;; each table counts the lists its line reads back with (attach-origins)
+          less (fn [tables ^ArrayList d]
+                 (if (or *origins-whole* (nil? d) (.isEmpty d)) tables
+                   (vec (map-indexed (fn [j t] (when t (origins-without t (keep (fn [[l x]] (when (= l j) x)) d)))) tables))))
+          item-dropped (volatile! nil) ; the lists subst took out of the text replay returned last
           kept! (fn [c] (when (:kept c) [(fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c))]))
           spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
           mine (HashMap.)             ; [UNIT KEY] -> the unit's own candidate
@@ -6728,7 +6781,8 @@
                    (let [fr (frags i) ^objects fm (fmaps i) ^objects sm (smaps i)]
                      (doseq [ev (:ev item) :when (not= :b (first ev))]
                        (if (= :i (first ev))
-                         (do (init-from! (nth ev 2 nil)) (.add inits (subst i (second ev))))
+                         (let [d (ArrayList.) t (subst i (second ev) d)]
+                           (init-from! (first (less [(nth ev 2 nil)] d))) (.add inits t))
                          (let [l (int (second ev))]
                            (case (first ev)
                              :f (when (nil? (aget fm l))
@@ -6750,8 +6804,8 @@
                                                          (emit! (list 'static ix n (max 1 esize) 1))
                                                          (when (pos? (count hx)) (emit! (list 'data ix 0 hx)))
                                                          ix)))))))))))
-                     (subst i (:text item))))
-          defs (HashMap.)
+                     (let [d (ArrayList.) t (subst i (:text item) d)] (vreset! item-dropped d) t)))
+          defs (java.util.LinkedHashMap.) ; the objects in the link's order (link-objects): their statics numbered by it
           linked (ArrayList.)         ; the functions' and the aliases' candidates, for link-twice!
           ^HashMap chosen (:chosen *p*)
           tr-items (HashMap.)         ; *link-trace*'s: line -> [frag kind j]
@@ -6783,7 +6837,7 @@
         (when (:init c)
           (let [text (replay (:u c) (:item c) c)]
             (when (and *link-trace* (not (:kept c))) (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
-            (init-from! (first (:from (:item c))))
+            (init-from! (first (less (:from (:item c)) @item-dropped)))
             (.add inits text))))
       (doseq [[k c] chosen]
         (let [i (:u c)]
@@ -6805,7 +6859,7 @@
                   [text & extra] (str/split text #"\n")]
               ;; the line is the code's own, after the commands its replay emitted
               (when (and *link-trace* (not id)) (.put tr-items (.size out) [i :f (:j c)]))
-              (when *link-from* (doseq [[j t] (map-indexed vector (:from (:item c)))] (.put lines-from (+ (.size out) (long j)) t)))
+              (when *link-from* (doseq [[j t] (map-indexed vector (less (:from (:item c)) @item-dropped))] (.put lines-from (+ (.size out) (long j)) t)))
               (.add out text)
               (doseq [x extra] (.add out x))))))
       (doseq [a undefined] (emit! a))
@@ -6869,14 +6923,17 @@
                                                :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))] d)]
                                   (assoc u :own-bodies (own-bodies (inline-only ds (:std u)) ds)))))
                       units)
-          defs (HashMap.)
+          defs (java.util.LinkedHashMap.) ; the objects in the link's order (link-objects): their statics numbered by it
           linked (ArrayList.) oc (ArrayList.) ; the functions' and the aliases' candidates; the objects'
           own-unit? (fn [u] (or (nil? own) (boolean (own (:idx u)))))
           spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
           mine (HashMap.)
-          take! (fn [c] (when own (.add linked c))
-                  (when (link-takes? (.get mine [(:u c) (:k c)]) c) (.put mine [(:u c) (:k c)] c))
-                  (when (link-takes? (.get ^HashMap (:chosen *p*) (:k c)) c) (.put ^HashMap (:chosen *p*) (:k c) c)))
+          taken (volatile! -1)       ; the candidates' places in the link's order (:j, link-aliases!'s; link-text's are per fragment)
+          take! (fn [c]
+                  (let [c (assoc c :j (vswap! taken inc))]
+                    (when own (.add linked c))
+                    (when (link-takes? (.get mine [(:u c) (:k c)]) c) (.put mine [(:u c) (:k c)] c))
+                    (when (link-takes? (.get ^HashMap (:chosen *p*) (:k c)) c) (.put ^HashMap (:chosen *p*) (:k c) c))))
           ^HashMap chosen (:chosen *p*)      ; the functions the link takes, by key
           dcands (ArrayList.)                ; unimplemented-builtin's candidates
           decls (fn [u] (for [f (:forms u) :when (seq? f)
