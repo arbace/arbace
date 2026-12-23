@@ -35,7 +35,9 @@ grep -q 'only_filter "$work" "$only"; only_whole "$work" "$only" || exit 1' "$he
   && ok "bin/llvmi check calls only_whole after only_filter, and fails on it" || no "bin/llvmi check does not call only_whole"
 
 # ---- arbace.llvm.check judge on a made-up work directory: the subject c1 against the reference r1, a recorded lli run
-judge() { (cd "$here" && arbace_tool -m arbace.llvm.check judge "$1" eval "$t/ref.edn" "$t/rec.edn" "$t/controls.edn") > "$t/j.out" 2>&1; }
+# (run in a planted directory: the judge's files, which it names relative to its own, empty: the cases hold none of the recorded modules)
+mkdir -p "$t/at/test/llvm"; echo '[]' > "$t/at/test/llvm/divergences-eval.edn"
+judge() { (cd "$t/at" && arbace_tool -m arbace.llvm.check judge "$1" eval "$t/ref.edn" "$t/rec.edn" "$t/controls.edn") > "$t/j.out" 2>&1; }
 printf '[{:id "r1" :ir "S" :status 0 :stdout "x"}]\n' > "$t/ref.edn"; echo '[]' > "$t/rec.edn"
 printf '[{:subject "c1" :reference "r1"}]\n' > "$t/controls.edn"
 w=$t/j1; mkdir -p "$w/c"; : > "$w/modules.tsv"

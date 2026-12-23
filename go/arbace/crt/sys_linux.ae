@@ -104,7 +104,7 @@ file or device that maps, EACCES for the descriptor's mode).
     (when shared
       (set! flags syscall/MAP_SHARED))
 
-    (syscall/Mmap (conv int (.Fd f)) off (conv int size) prot flags)))
+    (syscall/Mmap (hostFd f) off (conv int size) prot flags)))
 
 
 (go/func hostSetLk "hostSetLk is fcntl's F_SETLK (F_SETLKW when wait) on f's host description (queue 595): lk's l_type, l_whence,
@@ -115,14 +115,14 @@ one; F_SETLKW waits).
         cmd syscall/F_SETLK]
     (when wait
       (set! cmd syscall/F_SETLKW))
-    (syscall/FcntlFlock (.Fd f) cmd (addr fl))))
+    (syscall/FcntlFlock (conv uintptr (hostFd f)) cmd (addr fl))))
 
 (go/func hostGetLk "hostGetLk is fcntl's F_GETLK on f's host description (queue 550): lk struct flock's l_type, l_whence, l_start, l_len
 and l_pid in and out, as Linux answers it: F_UNLCK when no other process holds a conflicting lock (the program's own never conflict),
 else that lock's type, range and holder.
 " ^error [^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk]
   (let [fl (lit syscall/Flock_t :Type (conv int16 (aget lk 0)) :Whence (conv int16 (aget lk 1)) :Start (aget lk 2) :Len (aget lk 3))]
-    (when [err (syscall/FcntlFlock (.Fd f) syscall/F_GETLK (addr fl))] (!= err nil)
+    (when [err (syscall/FcntlFlock (conv uintptr (hostFd f)) syscall/F_GETLK (addr fl))] (!= err nil)
       (return err))
 
     (aset lk 0 (conv int64 (.-Type fl)))
@@ -168,3 +168,113 @@ f_ffree, f_fsid (two ints), f_namelen, f_frsize, f_flags, f_spare[4]. f's descri
       (w 72 (conv uint64 (.-Frsize st)))
       (w 80 (conv uint64 (.-Flags st)))
       (return b nil))))
+
+(go/func hostTryIO "hostTryIO is one read (read) or write of b on the host file f that never waits (O_NONBLOCK's, Sys.tryIO): its count,\nor EAGAIN where the host would wait. It goes through f's own descriptor (RawConn), which Go keeps non-blocking for a pipe, once.\n" [^{:tag (* os/File)} f ^bool read ^{:tag (slice byte)} b] :results [int error]
+  (let [(values rc err) (.SyscallConn f)]
+    (when (!= err nil)
+      (return 0 err))
+
+    (let [^int n 0
+          ^error e nil
+          once (fn ^bool [^uintptr fd]
+                 ;; the program's O_NONBLOCK is the host description's (hostNonblock); a Go Fd() elsewhere (emu's children) made
+                 ;; it blocking: on again, as the program has it (the review of b0cac56b92, F4)
+                 (let [(values fl _ ge) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_GETFL 0)]
+                   (when (and (== ge 0) (== (bit-and fl syscall/O_NONBLOCK) 0))
+                     (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL (bit-or fl syscall/O_NONBLOCK))))
+                 (if read
+                   (set! (values n e) (syscall/Read (conv int fd) b))
+                   (set! (values n e) (syscall/Write (conv int fd) b)))
+                 true)]
+      (if read
+        (set! err (.Read rc once))
+        (set! err (.Write rc once)))
+      (when (!= err nil)
+        (return 0 err))
+      (when (or (!= e nil) (< n 0))
+        (return 0 e))
+      (return n nil))))
+
+(go/func hostFd "hostFd is f's host descriptor number, taken through RawConn (Control), which leaves the description's O_NONBLOCK as
+it is: (*os.File).Fd makes it blocking for good, and a read of the program's that keeps O_NONBLOCK then waited (the review of
+b0cac56b92, F4: flock, fcntl's locks, mmap and a child's descriptors). -1 when f has none.
+" ^int [^{:tag (* os/File)} f]
+  (let [(values rc err) (.SyscallConn f)
+      ^int n -1]
+    (when (!= err nil)
+      (return -1))
+
+    (.Control rc (fn [^uintptr fd]
+                   (set! n (conv int fd))))
+    n))
+
+
+(go/func hostNonblock "hostNonblock makes the O_NONBLOCK of f's host description the program's (on), as Linux keeps one flag on the
+description that a child process shares (F4), through RawConn; off also by Fd first, which Go then knows blocking (its Close
+does not wait for a read that blocks), but which does nothing on a file Go never made non-blocking (a standard stream: the
+review of b291726ef9, F6). Set when the program's flag changes (fcntl's F_SETFL, ioctl's FIONBIO) and when a child starts.
+" [^{:tag (* os/File)} f ^bool on]
+  (when (not on) ; Go told first (Fd: a no-op on a file Go never made non-blocking, a standard stream's: F6), then the flag cleared
+    (.Fd f))
+
+  (let [(values rc err) (.SyscallConn f)]
+    (when (!= err nil)
+      (return))
+
+    (.Control rc (fn [^uintptr fd]
+                   (let [(values fl _ e) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_GETFL 0)]
+                     (when (and (== e 0) (!= (!= (bit-and fl syscall/O_NONBLOCK) 0) on))
+                       (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL (bit-xor fl syscall/O_NONBLOCK))))))))
+
+
+(go/func hostStart "hostStart starts the host process exe with args, its directory dir, its environment env (nil: the host's, as
+os.StartProcess) and the host files as its descriptors by number (nil: none), each taken by hostFd, never Fd (F4): syscall's
+ForkExec, the process found again for its handle.
+" [^string exe ^{:tag (slice string)} args ^string dir ^{:tag (slice string)} env ^{:tag (slice (* os/File))} files] :results [(* os/Process) error]
+  (let [fds (make (slice uintptr) (len files))]
+    (range [i f files]
+      (aset fds i (bit-not (conv uintptr 0)))
+      (when (!= f nil)
+        (when [n (hostFd f)] (>= n 0)
+          (aset fds i (conv uintptr n)))))
+
+    (when (== env nil)
+      (set! env (os/Environ)))
+
+    (let [(values pid err) (syscall/ForkExec exe args (addr (lit syscall/ProcAttr :Dir dir :Env env :Files fds)))]
+      (when (!= err nil)
+        (return nil err))
+
+      (os/FindProcess pid))))
+
+
+(go/func hostPoll "hostPoll is the host's poll of f's own descriptor (RawConn) for the events ev, not waiting (Sys.pollReady): the events ready
+and true; false where the host gives no answer. A poll the host interrupted (EINTR) found nothing ready.
+" [^{:tag (* os/File)} f ^int16 ev] :results [int16 bool]
+  (let [(values rc err) (.SyscallConn f)]
+    (when (!= err nil)
+      (return 0 false))
+
+    (let [^{:tag (array 2 int32)} pfd (zero (array 2 int32)) ; struct pollfd: fd, then events and revents (little-endian)
+          ts (lit syscall/Timespec)
+          ^bool ok false
+          cerr (.Control rc (fn [^uintptr fd]
+                  (aset pfd 0 (conv int32 fd))
+                  (aset pfd 1 (conv int32 (conv uint16 ev)))
+                  (let [(values r _ e) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer (addr (aget pfd 0)))) 1 (conv uintptr (conv unsafe/Pointer (addr ts))) 0 0 0)]
+                    (set! ok (or (== e syscall/EINTR) (and (== e 0) (<= r 1)))))))]
+      (when (or (!= cerr nil) (not ok))
+        (return 0 false))
+
+      (return (conv int16 (>> (conv uint32 (aget pfd 1)) 16)) true))))
+
+(go/func hostRusage "hostRusage is the host's getrusage(2) of who as struct rusage's 18 words (Sys.getrusage): the two times' seconds and\nmicroseconds, then ru_maxrss to ru_nivcsw.\n" [^int who] :results [(slice int64) error]
+  (let [ru (addr (lit syscall/Rusage))]
+    (when [err (syscall/Getrusage who ru)] (!= err nil)
+      (return nil err))
+
+    (return (lit (slice int64) (conv int64 (.-Sec (.-Utime ru))) (conv int64 (.-Usec (.-Utime ru)))
+              (conv int64 (.-Sec (.-Stime ru))) (conv int64 (.-Usec (.-Stime ru)))
+              (.-Maxrss ru) (.-Ixrss ru) (.-Idrss ru) (.-Isrss ru) (.-Minflt ru) (.-Majflt ru) (.-Nswap ru)
+              (.-Inblock ru) (.-Oublock ru) (.-Msgsnd ru) (.-Msgrcv ru) (.-Nsignals ru) (.-Nvcsw ru) (.-Nivcsw ru))
+            nil)))
