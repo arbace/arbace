@@ -186,3 +186,79 @@ mod d { macro_rules! m { () => { *const u8 } } pub macro dm($n:ident) { $n!() } 
 mod d { mod x { macro_rules! m { () => { u8 } } pub(crate) use m; } pub macro dm() { const _: u8 = { use x::m; let v: m!() = 0; v }; } } mod x { macro_rules! m { () => { *const u8 } } pub(crate) use m; } d::dm!(); fn main() { let _: x::m!() = std::ptr::null(); }
 //# g6_raw_names
 mod a { macro_rules! r#type { () => { u8 } } pub(crate) use r#type; } mod b { macro_rules! r#type { () => { *const u8 } } pub(crate) use r#type as r#dyn; } use a::*; use b::r#dyn; static S: r#type!() = 0; fn main() { let _: r#dyn!() = std::ptr::null(); }
+//# t01_stmt_macro_use_star
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; macro_rules! t { ($a:expr) => { { use std::fmt::Write; let _ = *$a; } } } fn main() { t!(&1); static S: m!() = 0; let _: b::m!() = std::ptr::null(); }
+//# t02_stmt_macro_mod_word
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; macro_rules! t { (mod $a:expr) => { let _ = 2 * $a; } } fn main() { t!(mod 1); static S: m!() = 0; let _: b::m!() = std::ptr::null(); }
+//# t03_item_macro_glob_before
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } macro_rules! w { ($($t:tt)*) => { $($t)* } } w! { use std::collections::*; } mod g { pub use crate::a::*; } use g::*; static S: m!() = 0; fn main() { let _: b::m!() = std::ptr::null(); }
+//# t04_enum_made_later
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; macro_rules! e { ($n:ident) => { #[derive(Clone, Copy)] pub enum $n { X, Y } } } fn f() { use E::*; static S: m!() = 0; let _ = (X, Y); } e!(E); fn main() { f(); let _: b::m!() = std::ptr::null(); }
+//# t05_enum_made_before
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; macro_rules! e { ($n:ident) => { #[derive(Clone, Copy)] pub enum $n { X, Y } } } e!(E); fn f() { use E::*; static S: m!() = 0; let _ = (X, Y); } fn main() { f(); let _: b::m!() = std::ptr::null(); }
+//# t06_std_enum_glob
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; fn main() { use std::cmp::Ordering::*; use std::collections::hash_map::*; static S: m!() = 0; let _ = Less; let _: b::m!() = std::ptr::null(); }
+//# t07_mod_made_later
+macro_rules! w { ($($t:tt)*) => { $($t)* } } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } static S: a::m!() = 0; w! { mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } } fn main() { let _: b::m!() = std::ptr::null(); }
+//# t08_use_made_later
+macro_rules! w { ($($t:tt)*) => { $($t)* } } mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } static S: m!() = 0; w! { use a::m; } fn main() { let _: b::m!() = std::ptr::null(); }
+//# t10_super_star_private
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; mod c { use super::*; pub static S: m!() = 0; pub mod d { use super::*; pub static T: m!() = 0; } } fn main() { let _ = (c::S, c::d::T); let _: b::m!() = std::ptr::null(); }
+//# t12_use_self
+mod x { pub mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use x::a::{self, m as k}; static S: a::m!() = 0; static T: k!() = 0; fn main() { let _: b::m!() = std::ptr::null(); }
+//# t13_extern_alloc
+extern crate alloc; use alloc::vec; use alloc::vec::Vec; mod b { macro_rules! vec { ($($t:tt)*) => { 1u8 } } pub fn f() -> u8 { vec!() } } fn main() { let v: Vec<u8> = vec![1]; let s = alloc::format!("x"); let _ = (v, s, b::f()); }
+//# t14_mod_named_alloc
+mod alloc { macro_rules! vec { () => { u8 } } pub(crate) use vec; } static S: alloc::vec!() = 0; fn main() { let v: Vec<u8> = vec![1]; let _ = v; }
+//# t15_macro_in_macro_arg
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; fn main() { println!("{}", { static S: m!() = 1; S }); assert!({ macro_rules! m { () => { *const u8 } } let q: m!() = std::ptr::null(); q.is_null() }); static T: m!() = 0; }
+//# t16_decl_ident_arg
+#![feature(decl_macro)]
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; macro k($n:ident) { $n!() } static S: k!(m) = 0; mod z { use crate::b::m; pub fn f() { let _: crate::k!(m) = std::ptr::null(); } } fn main() { z::f(); }
+//# t17_decl_private_helper
+#![feature(decl_macro)]
+mod o { macro h() { u8 } pub macro k() { h!() } } mod p { macro_rules! h { () => { *const u8 } } pub fn f() { let _: h!() = std::ptr::null(); static S: crate::o::k!() = 0; } } fn main() { p::f(); }
+//# t18_macro_use_order
+#[macro_use] mod a { macro_rules! m { () => { u8 } } #[macro_use] pub mod i { macro_rules! m { () => { *const u8 } } } pub fn f() { let _: m!() = std::ptr::null(); } } fn main() { let _: m!() = std::ptr::null(); a::f(); }
+//# t19_leak_then_use
+#[macro_use] mod a { macro_rules! m { () => { u8 } } } pub(crate) use m; mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } mod c { use crate::m; pub static S: m!() = 0; } fn main() { let _ = c::S; let _: b::m!() = std::ptr::null(); }
+//# t20_if_let_else_blocks
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; fn f(o: Option<u8>) -> u8 { let Some(x) = o else { use b::m; let _: m!() = std::ptr::null(); return 0; }; static S: m!() = 0; if let Some(y) = o { use b::m; let _: m!() = std::ptr::null(); y } else { static T: m!() = 0; T + S + x } } fn main() { f(None); f(Some(1)); }
+//# t21_unsafe_async_loop
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; fn main() { unsafe { use b::m; let _: m!() = std::ptr::null(); } loop { use b::m; let _: m!() = std::ptr::null(); break; } for _ in 0..1 { use b::m; let _: m!() = std::ptr::null(); } while false { use b::m; let _: m!() = std::ptr::null(); } let _ = async { use b::m; let _: m!() = std::ptr::null(); }; let _ = || { use b::m; let _: m!() = std::ptr::null(); }; 'l: { use b::m; let _: m!() = std::ptr::null(); } const { use b::m; let _: m!() = std::ptr::null(); }; static S: m!() = 0; }
+//# t22_trait_default
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; trait T { fn f() { use b::m; let _: m!() = std::ptr::null(); } fn g() { static S: m!() = 0; } } impl T for u8 { fn g() { static S: m!() = 0; } } fn main() { u8::f(); u8::g(); <u8 as T>::g(); }
+//# t23_cfg_block
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; fn main() { #[cfg(any())] use b::m; #[cfg(any())] mod a { } static S: m!() = 0; static T: a::m!() = 0; }
+//# t24_item_macro_fn_body
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; macro_rules! fns { ($($n:ident),*) => { $(fn $n() { static S: m!() = 0; })* } } fns!(x, y); mod z { use crate::b::m; pub fn f() { let _: m!() = std::ptr::null(); } } #[macro_export] macro_rules! never { () => {} } fn main() { x(); y(); z::f(); }
+//# t25_raw_ident
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; mod r { macro_rules! r#try { () => { u8 } } pub(crate) use r#try as t; } static S: r::t!() = 0; fn main() { let _: b::m!() = std::ptr::null(); }
+//# t26_two_exports
+mod a { #[macro_export] macro_rules! m { () => { u8 } } } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } mod c { pub static S: crate::m!() = 0; } fn main() { let _ = c::S; let _: b::m!() = std::ptr::null(); static T: m!() = 0; }
+//# t27_calls_done
+mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } macro_rules! w { ($($t:tt)*) => { $($t)* } } mod c { w! { use crate::a::*; } pub static S: m!() = 0; } mod d { w! { pub use std::fmt::*; } pub use crate::a::*; } use d::*; static T: m!() = 0; fn main() { let _ = c::S; let _: b::m!() = std::ptr::null(); }
+//# t28_tests_mod_glob
+macro_rules! chk { ($a:expr) => { { use std::ops::*; let _ = $a; } } } mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use a::m; fn main() { chk!(1); chk!(2 * 3); let _: Vec<m!()> = vec![1]; static S: m!() = 0; let _: b::m!() = std::ptr::null(); }
+//# u01_all_made_later
+macro_rules! w { ($($t:tt)*) => { $($t)* } } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } static S: m!() = 0; w! { mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } use a::m; } fn main() { let _: b::m!() = std::ptr::null(); }
+//# u02_path_nested_later
+macro_rules! w { ($($t:tt)*) => { $($t)* } } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } mod c { pub static S: super::x::a::m!() = 0; } w! { mod x { pub mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } } } fn main() { let _ = c::S; let _: b::m!() = std::ptr::null(); }
+//# u04_std_name_path_later
+macro_rules! w { ($($t:tt)*) => { $($t)* } } mod c { pub static S: super::a::vec!() = 0; } w! { mod a { macro_rules! vec { () => { u8 } } pub(crate) use vec; } } mod b { macro_rules! vec { () => { *const u8 } } pub(crate) use vec; } fn main() { let _ = c::S; let _: b::vec!() = std::ptr::null(); }
+//# u10_import_pub_super
+mod o { pub mod i { macro_rules! m { () => { *const u8 } } pub(crate) use m; } pub(self) use i::m; } mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } use o::*; use a::*; static S: m!() = 0; fn main() { let _: o::i::m!() = std::ptr::null(); }
+//# x01_leak_import
+#[macro_use] mod o { macro_rules! m { () => { u8 } } } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } use m as k; static S: k!() = 0; fn main() { let _: b::m!() = std::ptr::null(); }
+//# x02_impl_items
+macro_rules! f { ($n:ident, $t:ty, $e:expr) => { fn $n() -> $t { $e } } } struct S; impl S { f!(a, u8, 1); f!(b, *const u8, std::ptr::null()); } trait T { f!(c, u8, 2); f!(d, *const u8, std::ptr::null()); } impl T for S {} fn main() { let _: u8 = S::a(); let _: *const u8 = S::b(); let _: u8 = S::c(); let _: *const u8 = S::d(); }
+//# x03_made_text_order
+macro_rules! w { ($($t:tt)*) => { $($t)* } } w! { w! { macro_rules! m { () => { u8 } } } static S: m!() = 0; } mod b { macro_rules! m { () => { *const u8 } } pub(crate) use m; } fn main() { let _: b::m!() = std::ptr::null(); }
+//# y7_pub_in_not_seen
+mod o { pub mod i { macro_rules! m { () => { *const u8 } } pub(in crate::o) use m; } pub fn f() { let _: i::m!() = std::ptr::null(); } } mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } use o::i::*; use a::*; static S: m!() = 0; fn main() { o::f(); }
+//# t11_pub_in
+mod o { pub mod i { macro_rules! m { () => { *const u8 } } pub(in crate::o) use m; } pub use i::*; pub fn f() { let _: m!() = std::ptr::null(); } } mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } use o::*; use a::*; static S: m!() = 0; fn main() { f(); }
+//# u09_restricted_visible
+mod o { mod i { macro_rules! m { () => { *const u8 } } pub(super) use m; } pub use i::*; } mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } use o::*; use a::*; static S: m!() = 0; fn main() { }
+//# x04_text_order
+macro_rules! m { () => { *const u8 } } macro_rules! m { () => { u8 } } static S: m!() = 0; fn main() { }

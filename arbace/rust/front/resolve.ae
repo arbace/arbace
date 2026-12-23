@@ -1538,7 +1538,7 @@
   (let [p (:path imp) nm (seg-name (peek p))]
     (if (next p)
       (let [b (resolve-import-path m (pop p))]
-        (cond (:mod b) (macro-seen m (:mod b) nm seen)
+        (cond (:mod b) (macro-seen [m] (:mod b) nm seen)
               (= :def (:t b)) (when-let [r (module-get b :macro nm)] [:library (:path r)])
               :else :unsure))
       ;; `use m;`: the one macro_rules! in scope by the text
@@ -1559,20 +1559,21 @@
             [x (:only imp)])))
 
 (defn- glob-macros
-  "What M's globs bring under NM, each a macro or :unsure"
-  [m nm seen]
-  (distinct (keep (fn [g] (if (:mod g) (macro-seen m (:mod g) nm seen) (when-let [r (module-get g :macro nm)] [:library (:path r)]))) @(:globs m))))
+  "What M's globs bring under NM to M and to FROMS, the modules whose globs brought M's names on, each a macro or :unsure"
+  [froms m nm seen]
+  (distinct (keep (fn [g] (if (:mod g) (macro-seen (conj froms m) (:mod g) nm seen) (when-let [r (module-get g :macro nm)] [:library (:path r)]))) @(:globs m))))
 
 (defn- macro-seen
-  "The macro NM of the module M as FROM sees it, nil, or :unsure"
-  [from m nm seen]
+  "The macro NM of the module M as each of FROMS sees it, nil, or :unsure"
+  [froms m nm seen]
   (when-not (contains? seen (:uid m))
-    (let [seen (conj seen (:uid m)) own (own-macros m nm seen)]
+    (let [seen (conj seen (:uid m)) own (own-macros m nm seen)
+          sees (fn [only] (let [vs (map #(importable? % {:only only}) froms)] (cond (some false? vs) false (every? true? vs) true :else :unknown)))]
       (cond (next own) :unsure
-            (seq own) (let [[x only] (first own)] (case (importable? from {:only only}) true x :unknown :unsure nil))
-            :else (let [gs (glob-macros m nm seen)]
+            (seq own) (let [[x only] (first own)] (case (sees only) true x :unknown :unsure nil))
+            :else (let [gs (glob-macros froms m nm seen)]
                     (cond (empty? gs) nil
-                          (or (next gs) (not-every? #(true? (importable? from {:only (:glob-only %)})) @(:globs m))) :unsure
+                          (or (next gs) (not-every? #(true? (sees (:glob-only %))) @(:globs m))) :unsure
                           :else (first gs)))))))
 
 (defn- bang-macro?
@@ -1597,7 +1598,7 @@
               :let [b (if one? m (:mod (resolve-import-path m (pop ss))))]
               :when (and b (empty? (own-macros b nm #{(:uid b)}))
                          (not-any? #(and (not (:glob %)) (not (:done %)) (= nm (import-name %))) @(:imports b)))]
-        (let [gs (glob-macros b nm #{(:uid b)}) sure (remove #{:unsure} gs)
+        (let [gs (glob-macros [] b nm #{(:uid b)}) sure (remove #{:unsure} gs)
               ;; (rustc's StdLibPrelude: the prelude module's function-like macros; std's other macros, `hash_map!`, `assert_matches!`,
               ;; are in no scope: library/std/tests/ambiguous-hash_map.rs)
               outer (when-let [r (when (and one? @*prelude*) (module-get @*prelude* :macro nm))] (when (bang-macro? r) r))]
