@@ -19,7 +19,7 @@
       TAB PATH); each command asserts nothing (a probe: wai's driver shows the values a command gives). With ROWS (the rows of
       wai's run of the probes), each command asserts what wai's run gave: assert_return with the values, assert_trap with the
       message, assert_exception; a probe's row that is none of these stays a probe, said on stderr
-  -main seeds FAMILY S1,S2,... DIR [ROWS...]   a script a seed, wd-FAMILY-SEED.wast
+  -main seeds FAMILY S1,S2,... DIR [ROWS...]   the seeds' modules as one script, wd-FAMILY-S1.wast
   -main kept LIST DIR [ROWS...]                LIST's seeds (FAMILY SEED a line) as one script, DIR/wasm-diff-kept.wast
   -main kept-check LIST PINNED                 PINNED, its assertions made probes again, is the generator's text of LIST's seeds
   -main families                               the families and their features"
@@ -301,16 +301,22 @@
     1 (str "v128.const i64x2 " (str/join " " (mapv (fn [_] (subs (const :i64) 10)) (range 2))))
     (str "v128.const i8x16 " (str/join " " (mapv (fn [_] (- (rnd 256) 128)) (range 16))))))
 
+(defn- vconst*
+  "A v128 constant: a v128.const once in four, else two i64 lanes made by splat and replace_lane. (While managedc refused a
+  v128.const, a module of v128.consts alone was never compiled: wasm-diff-1223's fault 1.)"
+  []
+  (if (pct? 25) [(vconst)] [(const :i64) "i64x2.splat" (const :i64) "i64x2.replace_lane 1"]))
+
 (defn- vexpr
   "A v128 on the stack."
   [c]
   (burn!)
   (let [ls (locals-of c :v128) lo (or (low?) (>= (long (:depth c)) 5)) c (update c :depth inc) shs (vshapes c) mem (:mem (:feat c))]
     (if lo
-      (if (and (seq ls) (pct? 60)) [(str "local.get " (pick ls))] [(vconst)])
+      (if (and (seq ls) (pct? 60)) [(str "local.get " (pick ls))] (vconst*))
       (case (weighted [[2 :const] [(if (seq ls) 3 0) :local] [3 :splat] [2 :replace] [(if mem 2 0) :load] [(if mem 1 0) :load-lane]
                        [3 :un] [5 :bin] [2 :shift] [2 :bitwise] [1 :not] [1 :bitselect] [1 :shuffle] [1 :select]])
-        :const [(vconst)]
+        :const (vconst*)
         :local [(str "local.get " (pick ls))]
         :splat (let [sh (pick shs)] (j (expr c (first (v-shapes sh))) [(str sh ".splat")] (vcanon sh)))
         :replace (let [sh (pick shs) [st n] (v-shapes sh)] (j (vexpr c) (expr c st) [(str sh ".replace_lane " (rnd n))] (vcanon sh)))
@@ -550,8 +556,8 @@
                     "(func $canon64 (param f64) (result f64) local.get 0 f64.const nan local.get 0 local.get 0 f64.eq select)"]
                    [])
                  (if (:simd feat)
-                   ["(func $canon4 (param v128) (result v128) local.get 0 v128.const f32x4 nan nan nan nan local.get 0 local.get 0 f32x4.eq v128.bitselect)"
-                    "(func $canon2 (param v128) (result v128) local.get 0 v128.const f64x2 nan nan local.get 0 local.get 0 f64x2.eq v128.bitselect)"]
+                   ["(func $canon4 (param v128) (result v128) local.get 0 f32.const nan f32x4.splat local.get 0 local.get 0 f32x4.eq v128.bitselect)"
+                    "(func $canon2 (param v128) (result v128) local.get 0 f64.const nan f64x2.splat local.get 0 local.get 0 f64x2.eq v128.bitselect)"]
                    [])
                  (if (:mem feat)
                    ["(func $sum (result i64) (local i32 i64)"
@@ -655,7 +661,7 @@
                             (for [s (range from to b)] [(str "wd-" family "-" s ".wast") (mapv #(vector family %) (range s (min to (+ s b))))])))
     "seeds" (let [[family seeds dir & rowfiles] args]
               (write-scripts! dir (wai-rows rowfiles)
-                              (for [s (str/split seeds #",")] [(str "wd-" family "-" s ".wast") [[family (Long/parseLong s)]]])))
+                              (let [ss (str/split seeds #",")] [[(str "wd-" family "-" (first ss) ".wast") (mapv #(vector family (Long/parseLong %)) ss)]])))
     "kept" (let [[kept dir & rowfiles] args]
              (write-scripts! dir (wai-rows rowfiles) [["wasm-diff-kept.wast" (kept-seeds kept)]]))
     "kept-check" (let [[kept pinned] args
