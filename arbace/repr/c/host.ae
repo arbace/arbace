@@ -617,11 +617,21 @@
         ;; baseline, and the deltas of two do not add up (-mavx2 -mno-avx keeps neither __AVX2__ nor __AVX__ in gcc): two ISA
         ;; options on one line (ix86_isa_flags' records, -march=) are refused by name unless the pair was measured, its key
         ;; the spellings joined by a space
+        isa? (fn [^String o] (or (.startsWith o "-march=") (some-> (gcc-record o) :rec :flags :isa)))
+        taken? (fn [o] (= :taken (:verdict (option-verdict o))))
+        ;; a300's reader, C4: a taken one (-m64 the default restated, -march=x86-64 no macro changed) is none
+        isa0 (vec (for [[^String o _] toks :when (and (isa? o) (not (taken? o)))] o))
+        ;; C5: a taken -mno-X counts only where another of them has a measured delta defining X's macro (__X__, or what
+        ;; -mX's delta defines where that name is not in it; any, X unmeasured): else it takes nothing back
+        defines (fn [o] (some-> (get-in @gcc-macros [:macros o]) :define keys set))
+        x-macros (fn [^String x] (let [d (defines (str "-m" x))
+                                        nm (str "__" (str/upper-case (str/replace x #"[-.]" "_")) "__")]
+                                    (cond (nil? d) nil (contains? d nm) #{nm} :else d)))
+        takes-back? (fn [^String o] (let [xm (x-macros (subs o 5))]
+                                      (some (fn [p] (let [d (defines p)] (or (nil? xm) (nil? d) (some xm d)))) isa0)))
         isa (vec (for [[^String o _] toks
-                       ;; a300's reader, C4: a taken one that turns nothing off (-m64 the default restated, -march=x86-64 no macro
-                       ;; changed) is none; a taken -mno-X (no macro alone) still is: it takes back what another implies
-                       :when (and (or (.startsWith o "-march=") (some-> (gcc-record o) :rec :flags :isa))
-                                  (or (.startsWith o "-mno-") (not= :taken (:verdict (option-verdict o)))))]
+                       :when (or (some #{o} isa0)
+                                 (and (.startsWith o "-mno-") (isa? o) (taken? o) (takes-back? o)))]
                    o))
         isa-key (str/join " " isa)
         isa-pair? (> (count isa) 1)

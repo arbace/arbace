@@ -2897,17 +2897,17 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   it alike. For C++, g++'s errors by default turned off (`-Wno-narrowing`, `-Wno-changes-meaning`, `-Wno-template-body`,
   `-Wno-delete-incomplete`) are refused, `-I-` is refused as for C, and an option modelled by gcc's macros is refused by
   name until C++'s route applies the macros (c-options-cpp-1223). Two ISA options on one line (ix86_isa_flags' records,
-  `-march=`; one taken, as `-m64` or `-march=x86-64`, the host's defaults restated, is none, a `-mno-` always one) are
-  refused by name unless gcc's `-dM` measured that pair (a key of gcc-macros.edn's :checked): the deltas measured alone
-  do not add up (`-mavx2 -mno-avx` keeps neither `__AVX2__` nor `__AVX__` in gcc). `-ftrapv` and `-fwrapv`: judged on
-  the order given before the families' last spellings (opts.cc 3357-3372: a later `-fwrapv` or `-fno-strict-overflow`
-  clears `-ftrapv`, whatever follows in their families, and a later `-ftrapv` clears `-fwrapv`). `-ffp-contract=` is
-  taken: the judge is `-O0`'s, which fuses nothing. The run route's read ends with the judge's own tail after ARGS, `-O0
-  -fno-stack-protector` (arbace.repr.c.host's `judge-tail`, which bin/lib/ci/record-ref gives gcc too; arbace.c.run's
-  `run-options`, nodes-list and cf2g's compile-list), so a file whose options say `-O2` or `-fstack-protector-all` is
-  read without `__OPTIMIZE__` or `__SSP_ALL__` as gcc's judge compiles it; the dg route keeps the file's level. C++'s
-  gen-file takes each family's last spelling too.  `bin/repr-c gcc-options --check` extracts the option files afresh from
-  the pinned tarball each time, and is the oracle tier's step c-gcc-options.
+  `-march=`; one taken, as `-m64` or `-march=x86-64`, the host's defaults restated, is none, a taken `-mno-X` one only where
+  another's measured delta defines X's macro, `__X__`, which it takes back) are refused by name unless gcc's `-dM` measured
+  that pair (a key of gcc-macros.edn's :checked): the deltas measured alone do not add up (`-mavx2 -mno-avx` keeps neither
+  `__AVX2__` nor `__AVX__` in gcc). `-ftrapv` and `-fwrapv`: judged on the order given before the families' last spellings
+  (opts.cc 3357-3372: a later `-fwrapv` or `-fno-strict-overflow` clears `-ftrapv`, whatever follows in their families,
+  and a later `-ftrapv` clears `-fwrapv`). `-ffp-contract=` is taken: the judge is `-O0`'s, which fuses nothing. The run
+  route's read ends with the judge's own tail after ARGS, `-O0 -fno-stack-protector` (arbace.repr.c.host's `judge-tail`,
+  which bin/lib/ci/record-ref gives gcc too; arbace.c.run's `run-options`, nodes-list and cf2g's compile-list), so a file
+  whose options say `-O2` or `-fstack-protector-all` is read without `__OPTIMIZE__` or `__SSP_ALL__` as gcc's judge compiles
+  it; the dg route keeps the file's level. C++'s gen-file takes each family's last spelling too. `bin/repr-c gcc-options
+  --check` extracts the option files afresh from the pinned tarball each time, and is the oracle tier's step c-gcc-options.
 - **Two former false passes, now refusals** (c-options-1223's record rows): torture-execute/eeprof-1.c (`-finstrument-functions`:
   the option was dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option;
   the reference, given the option now, ends 0, and the file stays refused by name, built as recommended, not ruled by the user) and
