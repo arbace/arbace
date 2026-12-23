@@ -471,6 +471,45 @@ class Mach:
         main.append("  for (int i = 0; i < %d; i++) { ck(%s[0][i]); ck(%s[1][i]); }" % (n + 40, g, g))
         return out, main
 
+    def places(self):
+        """addresses of code kept in data: a switch some of whose cases are seldom gone, labels kept as differences, functions in packed tables, on the stack and in unions"""
+        out, main = [], []
+        rare = self.name("rare")
+        out.append("static __attribute__((noinline, cold)) unsigned long %s(unsigned long a, unsigned long b) { ck(a); return a * 3 ^ b; }" % rare)
+        fs = [self.name("g") for _ in range(self.r.randint(3, 6))]
+        for f in fs:
+            out.append("%sstatic unsigned long %s(unsigned long a, unsigned long b) { return %s; }" % (NI, f, self.u(["a", "b"], 2)))
+        for _ in range(self.r.randint(2, 4)):
+            f, j, t = self.name("f"), self.r.randrange(6), self.name("t")
+            b = ["  unsigned long r = b;"]
+            if j <= 1:
+                n = self.r.randint(5, 14)
+                b.append("  switch (a) {" if j else "  switch ((unsigned char)a) {")
+                for i in range(n):
+                    b.append("  case %d: r = %s; %s" % (i, "%s(%s, r)" % (rare, self.u(["a", "r"], 1)) if self.r.random() < .4 else self.u(["a", "b", "r"], 1), "break;" if self.r.random() < .8 else ""))
+                b.append("  default: r++; }")
+            elif j == 2:
+                n = self.r.randint(3, 8)
+                b.append("  static const int tab[] = {%s};" % ", ".join("&&L%d - &&L0" % i for i in range(n)))
+                b += ["  int fuel = 12;", "  goto *(&&L0 + tab[a %% %d]);" % n]
+                for i in range(n):
+                    b.append("L%d: r = %s; if (fuel-- == 0) return r; goto *(&&L0 + tab[(r >> 3) %% %d]);" % (i, self.u(["r", "a", "b"], 1), n))
+            elif j == 3:
+                k = self.c(["char", "short", "int"])
+                out.append("static %sstruct __attribute__((packed)) { %s c; unsigned long (*f)(unsigned long, unsigned long); } %s[] = {%s};" % (self.c(["", "const "]), k, t, ", ".join("{%d, %s}" % (i, x) for i, x in enumerate(fs))))
+                b.append("  r = %s[a %% %d].f(a, b) + %s[a %% %d].c;" % (t, len(fs), t, len(fs)))
+            elif j == 4:
+                b.append("  unsigned long (*tab[])(unsigned long, unsigned long) = {%s};" % ", ".join(self.c(fs) for _ in range(self.c([2, 4, 5]))))
+                b.append("  %sfor (int i = 0; i < 3; i++) r = tab[(r ^ a) %% (sizeof tab / sizeof *tab)](r, i);" % self.c(["", "tab[b % 2] = " + fs[0] + "; "]))
+            else:
+                b.append("  unsigned long (*q)(unsigned long, unsigned long) = a & 1 ? %s : b & 1 ? %s : %s;" % (fs[0], fs[1], fs[2]))
+                b.append("  union { unsigned long (*f)(unsigned long, unsigned long); unsigned v[2]; } z = { q };")
+                b.append("  z.v[1] ^= (unsigned)a; %s z.v[1] ^= (unsigned)a; r = z.f(b, a); r += z.f == %s;" % (self.c(["ck(3);", ""]), fs[1]))
+            out += ["%sstatic unsigned long %s(unsigned long a, unsigned long b) {" % (NI, f)] + b + ["  return r;", "}"]
+            i = self.name("i")
+            main.append("  for (long %s = 0; %s < 20; %s++) ck(%s(%s, %s * 77 + %d));" % (i, i, i, f, i, i, self.r.randrange(9)))
+        return out, main
+
     def musl(self):
         """functions of musl's libc.a as Alpine compiled them, of random arguments: mathematics, strings, sorting, numbers"""
         d1 = "sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh exp exp2 exp10 expm1 log log2 log10 log1p sqrt cbrt ceil floor trunc round rint fabs erf erfc tgamma lgamma j0 j1 y0 y1 logb".split()
@@ -524,7 +563,7 @@ class Mach:
 
 
 MACH = ["flags", "swit", "structs2", "vect", "wide", "atom", "tails", "nums"]  # allmach's, whose seeds the arm64 set has
-MORE = ["cold", "musl"]
+MORE = ["cold", "musl", "places"]
 Plain = gen.Gen
 
 

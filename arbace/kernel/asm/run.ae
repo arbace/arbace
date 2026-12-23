@@ -55,24 +55,36 @@
 (defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
   (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
 
-(defn- words-of "Every word of 64 bits in O's data, at its boundary." [o]
-  (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
-        :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
-        i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
-    (.getLong b (int i))))
+(defn- words-of
+  "Every word of 64 bits in O's data, at its boundary, and those elsewhere that are the address of an instruction of CODE (an address in a packed
+  struct)."
+  [o {:keys [insns]}]
+  (let [low (long (or (first (keys insns)) 0)) high (long (or (first (first (rseq insns))) -1)) packed? (not= flat/*mutant* :words-aligned)]
+    (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
+          :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN) at (rem (long (:addr s)) 8)]
+          i (range 0 (- (count (:data s)) 7))
+          :let [w (.getLong b (int i))]
+          :when (or (zero? (rem (+ at (long i)) 8)) (and packed? (<= low w high) (contains? insns w)))]
+      w)))
 
 (defn- amd64-differences
   "The cases of O's tables of differences, as places of its CODE: from each address in data that is not written and that an instruction
-  names, the words of 32 bits, each a distance from that address, as long as they lead to instructions and up to the next address so named; of them those in the
+  names, the words of 32 bits, each a distance from that address, or from an address of the same function's code that it names too (labels' addresses
+  that a program subtracts), as long as they lead to instructions and up to the next address so named; of them those in the
   function that names the table. What lies there may be no table: a place too many is one more that a jump is compared with."
   [o {:keys [insns]}]
   (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
                [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
         word (fn [^long a] (some (fn [[^long from ^long n ^java.nio.ByteBuffer b]] (when (<= from a (+ from n -4)) (long (.getInt b (int (- a from)))))) data))
-        named (reduce (fn [m [_ {:keys [to in]}]] (if (and (integer? to) (word to)) (update m to (fnil conj #{}) in) m)) (sorted-map) insns)]
+        ;; [ADDRESS FUNCTION] of every number and address that an instruction names, where a jump or a call goes left out
+        said (for [[_ {:keys [insn ops to in]}] insns n (if (re-find #"^(J|CALL|TAILJ)" insn) [] (cons to ops)) :when (integer? n)] [(long n) in])
+        named (reduce (fn [m [n in]] (if (word n) (update m n (fnil conj #{}) in) m)) (sorted-map) said)
+        labels (when-not (= flat/*mutant* :labels-unread)
+                 (reduce (fn [m [n in]] (if (= in (:in (get insns n))) (update m in (fnil conj #{}) n) m)) {} said))]
     (for [[[base in] [end _]] (partition 2 1 [[nil nil]] (seq named))
+          from (cons base (mapcat #(get labels %) in))
           a (take-while #(or (nil? end) (< (long %) (long end))) (iterate #(+ 4 (long %)) base))
-          :let [w (word a) to (when w (+ (long base) (long w))) x (get insns to)]
+          :let [w (word a) to (when w (+ (long from) (long w))) x (get insns to)]
           :while x
           :when (in (:in x))]
       to)))
@@ -138,10 +150,10 @@
   {"amd64" amd64-differences "arm64" arm64-differences})
 
 (defn- places-of
-  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits at its boundary, and
+  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits (`words-of`), and
   those of its `differences`."
   [isa o code]
-  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (words-of o)))
+  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (words-of o code)))
 
 (defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
 (defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
