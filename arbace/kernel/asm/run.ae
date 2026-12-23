@@ -47,7 +47,9 @@
 (defn- call [f & ns] (list 'call (list 'fnref f) (mapv #(list 'ai %) ns)))
 
 (defn- hook "The system call of CROP as the lowering's hook." [crop]
-  (let [{:keys [record number args result also]} (machines crop)] {record {:host "ecall" :reads (vec (cons number args)) :writes [result] :also also}}))
+  (let [{:keys [record number args result also calls]} (machines crop)]
+    ;; mprotect, by x86-64's number
+    {record {:host "ecall" :reads (vec (cons number args)) :writes [result] :also also :takes [number (set (for [[n x] calls :when (= 10 x)] n))]}}))
 (defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
   (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
 
@@ -89,6 +91,9 @@
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
         p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop) :kept keep)
+        ;; the program may take the writing of its own memory away: the lowering's functions are told of it
+        guards (get (:fn p) :guards) touches (get (:fn p) :touches)
+        page-up (fn [x] (list 'bin "and" "u64" (list 'bin "add" "u64" x (list 'i (dec (long page)))) (list 'i (- (long page)))))
         n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
         statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(seq (:data %)) loaded))
@@ -101,7 +106,7 @@
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
-                  (list 'code (get (:fn p) "ecall") 2 0 0 0 0 []
+                  (list 'code (get (:fn p) "ecall") (if guards 6 2) 0 0 0 0 []
                         (list 'do (vec (concat
                                         [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
                                         (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a)) (list 'do [(eff (list 'is 1 (list 'i b)))])))
@@ -120,8 +125,28 @@
                                                                      (if (= nr 9) (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg 3) '(i 0x10)) '(i 0)) '(i 1))
                                                                      (list 'cmp "lt" "u64" (arg at) (list 'i hi))
                                                                      (list 'cmp "gt" "u64" (list 'bin "add" "u64" (arg at) (arg n)) (list 'i lo))))))
-                                               (list 'do [(eff '(trap "a system call that writes what the program may not write, its code among it"))]))
-                                         (st (cell result) (apply call sys '(il 1) (map #(ld (cell %)) args)))]))))
+                                               (list 'do [(eff '(trap "a system call that writes what the program may not write, its code among it"))]))]
+                                        (when guards
+                                          [(list 'when (list 'bin "and" "u64" '(cmp "eq" "i64" (il 1) (i 0)) (call touches (ld (cell (nth args 1))) (ld (cell (nth args 2))) (cell :guards)))
+                                                 (list 'do [(eff '(trap "a system call that writes what the program may not write, its code among it"))]))
+                                           ;; mprotect, and not from a page's start
+                                           (list 'when (list 'bin "and" "u64" '(cmp "eq" "i64" (il 1) (i 10)) (list 'cmp "ne" "u64" (list 'bin "and" "u64" (ld (cell (nth args 0))) (list 'i (dec (long page)))) '(i 0)))
+                                                 (list 'do [(st (cell result) '(i -22)) '(ret)]))
+                                           (eff (list 'is 2 (ld (cell (nth args 0))))) (eff (list 'is 3 (ld (cell (nth args 1))))) (eff (list 'is 4 (ld (cell (nth args 2)))))
+                                           ;; where the heap ends before a brk
+                                           (list 'when '(cmp "eq" "i64" (il 1) (i 12)) (list 'do [(eff (list 'is 5 (call sys '(i 12) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0))))]))])
+                                        [(st (cell result) (apply call sys '(il 1) (map #(ld (cell %)) args)))]
+                                        ;; what a brk gives back is the heap's no more
+                                        (when (and guards (not= flat/*mutant* :brk-forgotten))
+                                          [(list 'when (list 'bin "and" "u64" '(cmp "eq" "i64" (il 1) (i 12)) (list 'cmp "lt" "u64" (ld (cell result)) '(il 5)))
+                                                 (list 'do [(eff (call guards (page-up (ld (cell result))) (page-up '(il 5)) '(i 1) (cell :guards)))]))])
+                                        (when guards
+                                          ;; mprotect, munmap and mmap, by whole pages: what they leave without writing, and what is new
+                                          (for [[nr at written] [[10 '(il 2) '(bin "and" "u64" (il 4) (i 2))] [11 '(il 2) '(i 1)] [9 (ld (cell result)) '(i 1)]]
+                                                :when (not (and (= nr 9) (= flat/*mutant* :mmap-forgotten)))]
+                                            (list 'when (list 'bin "and" "u64" (list 'cmp "eq" "i64" '(il 1) (list 'i nr)) (list 'cmp "lt" "u64" (ld (cell result)) '(i -4095)))
+                                                  (list 'do [(eff (call guards at (list 'bin "add" "u64" at (page-up '(il 3)))
+                                                                        written (cell :guards)))]))))))))
                   (list 'code main 1 0 0 0 0 []
                         (list 'do (vec (concat
                                         (for [{:keys [from to]} loaded]
