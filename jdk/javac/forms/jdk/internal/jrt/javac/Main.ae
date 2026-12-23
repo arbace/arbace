@@ -4,8 +4,11 @@
 
 (import '(com.sun.source.util TaskEvent TaskEvent$Kind TaskListener)
         '(com.sun.tools.javac.api JavacTaskImpl JavacTool)
-        '(com.sun.tools.javac.main JavaCompiler Option)
-        '(com.sun.tools.javac.util Log)
+        '(com.sun.tools.javac.main JavaCompiler
+                                   Option
+                                   Option$InvalidValueException
+                                   OptionHelper$GrumpyHelper)
+        '(com.sun.tools.javac.util Context Log Log$WriterKind Options)
         '(java.io File FileInputStream FileWriter IOException InputStream PrintWriter)
         '(java.util ArrayList HashSet List Set)
         '(javax.lang.model SourceVersion)
@@ -50,6 +53,49 @@
       "-m" "--module"
       a))
 
+  (field ^:static ^:final ^{:tag (Set Option)} INFO
+    (Set/of Option/VERSION Option/FULLVERSION Option/HELP Option/X Option/HELP_LINT))
+
+  (defclass ^:static ^:final Judge
+    :extends OptionHelper$GrumpyHelper
+
+    (field ^:private ^:final ^Options options)
+
+    (constructor [this ^Context context]
+      (super. (Log/instance context))
+      (set! options (Options/instance context)))
+
+    (method ^:public getOwnName ^String [this] "javac")
+
+    (method ^:public get ^String [this ^Option option]
+      (.get options option))
+
+    (method ^:public put ^void [this ^String name ^String value]
+      (.put options name value))
+
+    (method ^:public remove ^void [this ^String name]
+      (.remove options name))
+
+    (method ^:public handleFileManagerOption ^boolean [this ^Option option ^String value]
+      (.put options option value)
+      true)
+
+    (method ^:public initialize ^void [this] (.initialize options))
+
+    (method refusal ^String [this ^Option o ^String a ^{:tag (List String)} rest ^PrintWriter stdout]
+      (.setWriter (.getLog this) Log$WriterKind/STDOUT stdout)
+      (try
+        (.handleOption o this a (.iterator rest))
+        (catch Option$InvalidValueException e (return (Main/unprefixed (.getMessage e)))))
+      (.flush stdout)
+      nil))
+
+  (method ^:static processingAsked ^boolean [^Options os]
+    (or (or (or (or (.isSet os Option/PROCESSOR) (.isSet os Option/PROC "only"))
+                (.isSet os Option/PROC "full"))
+            (.isSet os Option/A))
+        (.isSet os Option/XPRINT)))
+
   (method ^:static path ^{:tag (List File)} [^String p]
     (let [^{:tag (List File)} fs (^:diamond ArrayList.)]
       (for-each [^String s (.split p File/pathSeparator -1)]
@@ -86,6 +132,15 @@
   (method ^:static canonical ^String [^File f]
     (try (.getCanonicalPath f) (catch IOException e (.getAbsolutePath f))))
 
+  (method ^:static onlyPlatforms ^boolean [^String/1 argv]
+    (let [^:mutable ^int i 0]
+      (while (< i (alength argv))
+        (if (.equals (aget argv i) "--platform")
+            (set! i (unchecked-inc-int i))
+            (when-not (.startsWith (aget argv i) "--platform=") (return false)))
+        (set! i (unchecked-inc-int i))))
+    true)
+
   (method ^:static expand :throws [IOException] ^{:tag (List String)} [^String/1 args]
     (let [^{:tag (List String)} out (^:diamond ArrayList.)]
       (for-each [^String a args]
@@ -95,215 +150,269 @@
             (.add out ^String (if (.startsWith a "@@") (.substring a 1) a))))
       out))
 
+  (method ^:static refused ^int [^PrintWriter err ^String msg ^boolean shown
+                                 ^{:tag (List String)} files]
+    (let [st (Main/usage err msg)] (if (and shown (.isEmpty files)) 0 st)))
+
   (method ^:public ^:static run :throws [IOException] ^int [^String/1 argv
+                                                            ^:mutable ^PrintWriter stdout
                                                             ^:mutable ^PrintWriter err]
     (let [^:mutable ^{:tag (List String)} args nil]
-      (try
-        (set! args (Main/expand argv))
-        (catch IOException e
-          (.println err (java-str "error: " (.getMessage e)))
-          (.flush err)
-          (return 2)))
-      (let [^{:tag (List File)} platforms (^:diamond ArrayList.)
-            ^:mutable ^{:tag (List File)} sourcePath nil
-            ^:mutable ^{:tag (List File)} classPath nil
-            ^:mutable ^File out nil
-            ^:mutable ^File sourceOut nil
-            ^:mutable ^File headerOut nil
-            ^:mutable ^String outV nil
-            ^:mutable ^String sourceOutV nil
-            ^:mutable ^String headerOutV nil
-            ^:mutable module false
-            ^{:tag (List String/1)} patches (^:diamond ArrayList.)
-            ^:mutable ^String moduleSourcePath nil
-            ^:mutable ^String modulePath nil
-            ^{:tag (List String)} opts (^:diamond ArrayList.)
-            ^{:tag (List String)} files (^:diamond ArrayList.)]
-        (let [^:mutable ^int i 0]
-          (while (< i (.size args))
-            (let [^:mutable a (cast String (.get args i))
-                  more (< (unchecked-add-int i 1) (.size args))
-                  ^:mutable ^String v nil
-                  ^int eq (if (.startsWith a "--") (.indexOf a \=) -1)]
-              (if (and (> eq 0)
-                       (or (.contains OWN (.substring a 0 eq))
-                           (.contains UNSERVED (.substring a 0 eq))))
-                  (do (set! v (.substring a (unchecked-add-int eq 1))) (set! a (.substring a 0 eq)))
-                  (when (or (.contains OWN a) (.contains UNSERVED a))
-                    (when-not more
-                      (return (Main/usage err (java-str (Main/primary a) " requires an argument"))))
-                    (set! v (cast String (.get args (set! i (unchecked-inc-int i)))))))
-              (when (.contains UNSERVED a)
-                (.println err (java-str "error: unsupported on Arbace: " a " " v))
+      (if (Main/onlyPlatforms argv)
+          (do (.refusal (Judge. (Context.)) Option/HELP "-help" (List/of) stdout) 2)
+          (do
+            (try
+              (set! args (Main/expand argv))
+              (catch IOException e
+                (.println err (java-str "error: " (.getMessage e)))
                 (.flush err)
-                (return 2))
-              (switch a
-                "--platform" (.add platforms (File. v))
-                "-d" (do (set! out (File. v)) (set! outV v))
-                "-s" (do (set! sourceOut (File. v)) (set! sourceOutV v))
-                "-h" (do (set! headerOut (File. v)) (set! headerOutV v))
-                "-Xstdout"
-                  (try
-                    (set! err (PrintWriter. (FileWriter. v) true))
-                    (catch IOException e
-                      (return (Main/usage err (java-str "error writing " v "; " (.getMessage e))))))
-                ("-sourcepath" "--source-path") (set! sourcePath (Main/path v))
-                ("-cp" "-classpath" "--class-path") (set! classPath (Main/path v))
-                "--module-source-path" (set! moduleSourcePath v)
-                ("--system" "--module-path" "-p")
-                  (let [as (if (.equals a "--system")
-                               (.equals v "none")
-                               (or (.isEmpty v) (Main/missingOnly v)))]
-                    (when (and (and as (not (.equals a "--system"))) (not (.isEmpty v)))
-                      (set! modulePath v))
-                    (when-not as
+                (return 2)))
+            (let [^{:tag (List File)} platforms (^:diamond ArrayList.)
+                  ^:mutable ^{:tag (List File)} sourcePath nil
+                  ^:mutable ^{:tag (List File)} classPath nil
+                  ^:mutable ^File out nil
+                  ^:mutable ^File sourceOut nil
+                  ^:mutable ^File headerOut nil
+                  ^:mutable ^String outV nil
+                  ^:mutable ^String sourceOutV nil
+                  ^:mutable ^String headerOutV nil
+                  ^:mutable shown false
+                  judge (Judge. (Context.))
+                  ^:mutable module false
+                  ^{:tag (List String/1)} patches (^:diamond ArrayList.)
+                  ^:mutable ^String moduleSourcePath nil
+                  ^:mutable ^String modulePath nil
+                  ^{:tag (List String)} opts (^:diamond ArrayList.)
+                  ^{:tag (List String)} files (^:diamond ArrayList.)]
+              (let [^:mutable ^int i 0]
+                (while (< i (.size args))
+                  (let [^:mutable a (cast String (.get args i))
+                        more (< (unchecked-add-int i 1) (.size args))
+                        ^:mutable ^String v nil
+                        ^int eq (if (.startsWith a "--") (.indexOf a \=) -1)]
+                    (if (and (> eq 0)
+                             (or (.contains OWN (.substring a 0 eq))
+                                 (.contains UNSERVED (.substring a 0 eq))))
+                        (do
+                          (set! v (.substring a (unchecked-add-int eq 1)))
+                          (set! a (.substring a 0 eq)))
+                        (when (or (.contains OWN a) (.contains UNSERVED a))
+                          (when-not more
+                            (return (Main/refused
+                                      err
+                                      (java-str (Main/primary a) " requires an argument")
+                                      shown
+                                      files)))
+                          (set! v (cast String (.get args (set! i (unchecked-inc-int i)))))))
+                    (when (.contains UNSERVED a)
                       (.println err (java-str "error: unsupported on Arbace: " a " " v))
                       (.flush err)
-                      (return 2)))
-                "--patch-module"
-                  (let [peq (.indexOf v \=)]
-                    (when (<= peq 0)
-                      (.println err (java-str "error: bad value for --patch-module: " v))
-                      (.flush err)
                       (return 2))
-                    (.add patches
-                          (new String/1
-                               [(.substring v 0 peq) (.substring v (unchecked-add-int peq 1))])))
-                (let [^Option o (when (.startsWith a "-") (Option/lookup a))]
-                  (when (and (.startsWith a "-") (nil? o))
-                    (return (Main/usage err (java-str "invalid flag: " a))))
-                  (set! module (let [a-1 module b-2 (identical? o Option/MODULE)] (or a-1 b-2)))
-                  (cond
-                    (and (.startsWith a "-") (not (identical? o Option/SOURCEFILE)))
-                      (do
-                        (when (and (.contains WITH_ARG a) (not more))
-                          (return (Main/usage err
-                                              (java-str (Main/primary a) " requires an argument"))))
-                        (.add opts a)
-                        (when (.contains WITH_ARG a)
-                          (.add opts (cast String (.get args (set! i (unchecked-inc-int i)))))))
-                    (.endsWith a ".java")
-                      (let [file (File. a)]
-                        (when-not (.exists file)
-                          (return (Main/usage err (java-str "file not found: " (.getPath file)))))
-                        (when-not (.isFile file)
-                          (return (Main/usage err (java-str "not a file: " (.getPath file)))))
-                        (.add files a))
-                    (Main/className a) (.add files a)
-                    :else (return (Main/usage err (java-str "invalid flag: " a)))))))
-            (set! i (unchecked-inc-int i))))
-        (let [fm (FileManager. sourcePath ^List (if (nil? classPath) (Main/path ".") classPath) out)]
-          (for-each [^File p platforms] (.addPlatform fm p))
-          (for-each [^String/1 p patches] (.addPatch fm (aget p 0) (Main/path (aget p 1))))
-          (when (some? moduleSourcePath) (.setModuleSourcePath fm moduleSourcePath))
-          (if (and (some? moduleSourcePath) (or (some? sourceOut) (some? headerOut)))
-              (do
-                (.println err
-                          (java-str "error: unsupported on Arbace: "
-                                    (cond
-                                      (nil? sourceOut) "-h"
-                                      (nil? headerOut) "-s"
-                                      :else "-s and -h")
-                                    " with --module-source-path"))
-                (.flush err)
-                2)
-              (do
-                (.setSourceOutput fm sourceOut)
-                (.setHeaderOutput fm headerOut)
-                (let [^{:tag (List JavaFileObject)} units (^:diamond ArrayList.)
-                      ^{:tag (Set String)} named (^:diamond HashSet.)
-                      ^{:tag (List String)} classNames (^:diamond ArrayList.)]
-                  (for-each [^String f files]
-                    (if (and (not (.endsWith f ".java")) (Main/className f))
-                        (.add classNames f)
-                        (let [file (File. f)]
-                          (when (.add named (Main/canonical file))
-                            (try
-                              (.add units (.source fm file))
-                              (catch IllegalArgumentException e
-                                (return (Main/usage
-                                          err
-                                          ^String (if (.isDirectory file)
-                                                      (java-str "not a file: " f)
-                                                      (.getMessage e))))))))))
-                  (if (and (and (.isEmpty units) (.isEmpty classNames)) (not module))
-                      (do (.println err "error: no source files") (.flush err) 2)
-                      (let [^:mutable ^Boolean ok nil
-                            ^:mutable ^boolean compiledRan false
-                            ^:mutable ^Log log nil
-                            ^:mutable ^JavaCompiler comp nil
-                            ^:mutable ^JavacTaskImpl task nil]
+                    (switch a
+                      "--platform" (.add platforms (File. v))
+                      "-d" (do (set! out (File. v)) (set! outV v))
+                      "-s" (do (set! sourceOut (File. v)) (set! sourceOutV v))
+                      "-h" (do (set! headerOut (File. v)) (set! headerOutV v))
+                      "-Xstdout"
                         (try
-                          (set! task
-                                (cast JavacTaskImpl
-                                      (.getTask (JavacTool/create)
-                                                err
-                                                fm
-                                                nil
-                                                opts
-                                                ^Iterable (when-not (.isEmpty classNames)
-                                                            ^Iterable classNames)
-                                                units)))
-                          (catch IllegalArgumentException e
-                            (return (Main/usage err (Main/unprefixed (.getMessage e))))))
-                        (try
-                          (let [context (.getContext task)]
-                            (.setContext fm context)
-                            (when (some? modulePath)
-                              (.handleOption fm Option/MODULE_PATH modulePath))
-                            (set! log (Log/instance context))
-                            (let [nd (Main/notDirectory outV sourceOutV headerOutV)]
-                              (when (some? nd)
-                                (.println err (java-str "error: not a directory: " nd))
-                                (.flush err)
-                                (return 2))
-                              (let [compiled (new boolean/1 [false])
-                                    ^TaskListener entered (let [task task]
-                                                            (anon TaskListener []
-                                                              (method ^:public started ^void [this
-                                                                                              ^TaskEvent e]
-                                                                (when (identical?
-                                                                        (.getKind e)
-                                                                        TaskEvent$Kind/COMPILATION)
-                                                                  (aset compiled 0 true)
-                                                                  (.removeTaskListener task this)))))]
-                                (.addTaskListener task entered)
-                                (set! ok (.call task))
-                                (set! compiledRan (aget compiled 0))
-                                (set! comp (JavaCompiler/instance context)))))
-                          (catch [IllegalArgumentException IllegalStateException] e
-                            (.println err (java-str "error: " (Main/unprefixed (.getMessage e))))
+                          (set! err (PrintWriter. (FileWriter. v) true))
+                          (set! stdout err)
+                          (catch IOException e
+                            (return (Main/refused
+                                      err
+                                      (java-str "error writing " v "; " (.getMessage e))
+                                      shown
+                                      files))))
+                      ("-sourcepath" "--source-path") (set! sourcePath (Main/path v))
+                      ("-cp" "-classpath" "--class-path") (set! classPath (Main/path v))
+                      "--module-source-path" (set! moduleSourcePath v)
+                      ("--system" "--module-path" "-p")
+                        (let [as (if (.equals a "--system")
+                                     (.equals v "none")
+                                     (or (.isEmpty v) (Main/missingOnly v)))]
+                          (when (and (and as (not (.equals a "--system"))) (not (.isEmpty v)))
+                            (set! modulePath v))
+                          (when-not as
+                            (.println err (java-str "error: unsupported on Arbace: " a " " v))
                             (.flush err)
                             (return 2)))
-                        (when (and (not (.booleanValue ok)) (not compiledRan))
-                          (.printCount comp "error" (.errorCount comp))
-                          (.printCount comp "warn" (.warningCount comp)))
-                        (when (some? (.-expectDiagKeys log))
-                          (if (.isEmpty (.-expectDiagKeys log))
-                              (do
-                                (.printRawLines log "all expected diagnostics found")
-                                (set! ok true))
-                              (do
-                                (.printRawLines log
-                                                (java-str
-                                                  "expected diagnostic keys not found: "
-                                                  (.-expectDiagKeys log)))
-                                (set! ok false))))
-                        (.flush log)
-                        (.flush err)
-                        (if (.booleanValue ok) 0 1))))))))))
+                      "--patch-module"
+                        (let [peq (.indexOf v \=)]
+                          (when (<= peq 0)
+                            (.println err (java-str "error: bad value for --patch-module: " v))
+                            (.flush err)
+                            (return 2))
+                          (.add patches
+                                (new
+                                  String/1
+                                  [(.substring v 0 peq) (.substring v (unchecked-add-int peq 1))])))
+                      (let [^Option o (when (.startsWith a "-") (Option/lookup a))]
+                        (when (and (.startsWith a "-") (nil? o))
+                          (return (Main/usage err (java-str "invalid flag: " a))))
+                        (set! module
+                              (let [a-1 module b-2 (identical? o Option/MODULE)] (or a-1 b-2)))
+                        (cond
+                          (and (.startsWith a "-") (not (identical? o Option/SOURCEFILE)))
+                            (let [^String no (when-not (identical? o Option/J)
+                                               (.refusal
+                                                 judge
+                                                 o
+                                                 a
+                                                 (.subList
+                                                   args
+                                                   (unchecked-add-int i 1)
+                                                   (.size args))
+                                                 stdout))]
+                              (when (some? no) (return (Main/refused err no shown files)))
+                              (if (.contains INFO o)
+                                  (set! shown true)
+                                  (do
+                                    (.add opts a)
+                                    (when (.contains WITH_ARG a)
+                                      (.add
+                                        opts
+                                        (cast String (.get args (set! i (unchecked-inc-int i)))))))))
+                          (.endsWith a ".java")
+                            (let [file (File. a)]
+                              (when-not (.exists file)
+                                (return (Main/refused
+                                          err
+                                          (java-str "file not found: " (.getPath file))
+                                          shown
+                                          files)))
+                              (when-not (.isFile file)
+                                (return (Main/refused
+                                          err
+                                          (java-str "not a file: " (.getPath file))
+                                          shown
+                                          files)))
+                              (.add files a))
+                          (Main/className a) (.add files a)
+                          :else (return (Main/usage err (java-str "invalid flag: " a)))))))
+                  (set! i (unchecked-inc-int i))))
+              (let [fm (FileManager. sourcePath
+                                     ^List (if (nil? classPath) (Main/path ".") classPath)
+                                     out)]
+                (for-each [^File p platforms] (.addPlatform fm p))
+                (for-each [^String/1 p patches] (.addPatch fm (aget p 0) (Main/path (aget p 1))))
+                (when (some? moduleSourcePath) (.setModuleSourcePath fm moduleSourcePath))
+                (if (and (some? moduleSourcePath) (or (some? sourceOut) (some? headerOut)))
+                    (do
+                      (.println err
+                                (java-str "error: unsupported on Arbace: "
+                                          (cond
+                                            (nil? sourceOut) "-h"
+                                            (nil? headerOut) "-s"
+                                            :else "-s and -h")
+                                          " with --module-source-path"))
+                      (.flush err)
+                      2)
+                    (do
+                      (.setSourceOutput fm sourceOut)
+                      (.setHeaderOutput fm headerOut)
+                      (let [^{:tag (List JavaFileObject)} units (^:diamond ArrayList.)
+                            ^{:tag (Set String)} named (^:diamond HashSet.)
+                            ^{:tag (List String)} classNames (^:diamond ArrayList.)]
+                        (for-each [^String f files]
+                          (if (and (not (.endsWith f ".java")) (Main/className f))
+                              (.add classNames f)
+                              (let [file (File. f)]
+                                (when (.add named (Main/canonical file))
+                                  (try
+                                    (.add units (.source fm file))
+                                    (catch IllegalArgumentException e
+                                      (return (Main/usage
+                                                err
+                                                ^String (if (.isDirectory file)
+                                                            (java-str "not a file: " f)
+                                                            (.getMessage e))))))))))
+                        (let [^:mutable ^Boolean ok nil
+                              ^:mutable ^boolean compiledRan false
+                              ^:mutable ^Log log nil
+                              ^:mutable ^JavaCompiler comp nil
+                              ^:mutable ^JavacTaskImpl task nil]
+                          (try
+                            (set! task
+                                  (cast JavacTaskImpl
+                                        (.getTask
+                                          (JavacTool/create)
+                                          err
+                                          fm
+                                          nil
+                                          opts
+                                          ^Iterable (when-not (.isEmpty classNames)
+                                                      ^Iterable classNames)
+                                          units)))
+                            (catch IllegalArgumentException e
+                              (return (Main/usage err (Main/unprefixed (.getMessage e))))))
+                          (try
+                            (let [context (.getContext task)]
+                              (.setContext fm context)
+                              (when (some? modulePath)
+                                (.handleOption fm Option/MODULE_PATH modulePath))
+                              (set! log (Log/instance context))
+                              (when (and (and (.isEmpty units) (.isEmpty classNames)) (not module))
+                                (when shown (return 0))
+                                (.println err
+                                          (java-str
+                                            "error: no source files"
+                                            (if (Main/processingAsked (Options/instance context))
+                                                " or class names"
+                                                "")))
+                                (.flush err)
+                                (return 2))
+                              (let [nd (Main/notDirectory outV sourceOutV headerOutV)]
+                                (when (some? nd)
+                                  (.println err (java-str "error: not a directory: " nd))
+                                  (.flush err)
+                                  (return 2))
+                                (let [compiled (new boolean/1 [false])
+                                      ^TaskListener entered (let [task task]
+                                                              (anon TaskListener []
+                                                                (method ^:public started ^void [this
+                                                                                                ^TaskEvent e]
+                                                                  (when (identical?
+                                                                          (.getKind e)
+                                                                          TaskEvent$Kind/COMPILATION)
+                                                                    (aset compiled 0 true)
+                                                                    (.removeTaskListener task this)))))]
+                                  (.addTaskListener task entered)
+                                  (set! ok (.call task))
+                                  (set! compiledRan (aget compiled 0))
+                                  (set! comp (JavaCompiler/instance context)))))
+                            (catch [IllegalArgumentException IllegalStateException] e
+                              (.println err (java-str "error: " (Main/unprefixed (.getMessage e))))
+                              (.flush err)
+                              (return 2)))
+                          (when (and (not (.booleanValue ok)) (not compiledRan))
+                            (.printCount comp "error" (.errorCount comp))
+                            (.printCount comp "warn" (.warningCount comp)))
+                          (when (some? (.-expectDiagKeys log))
+                            (if (.isEmpty (.-expectDiagKeys log))
+                                (do
+                                  (.printRawLines log "all expected diagnostics found")
+                                  (set! ok true))
+                                (do
+                                  (.printRawLines
+                                    log
+                                    (java-str "expected diagnostic keys not found: "
+                                              (.-expectDiagKeys log)))
+                                  (set! ok false))))
+                          (.flush log)
+                          (.flush err)
+                          (if (.booleanValue ok) 0 1)))))))))))
 
   (method ^:public ^:static run :throws [IOException] ^int [^String/1 argv]
-    (Main/run argv (PrintWriter. System/err true)))
+    (Main/run argv (PrintWriter. System/out true) (PrintWriter. System/err true)))
 
-  (method ^:public ^:static runOnPlatform ^int [^String/1 argv ^PrintWriter err]
+  (method ^:public ^:static runOnPlatform ^int [^String/1 argv ^PrintWriter stdout ^PrintWriter err]
     (let [^{:tag (List String)} args (^:diamond ArrayList.)
           p (System/getProperty SystemCompiler/PLATFORM)]
       (when (and (some? p) (not (.isEmpty p)))
         (for-each [^String d (.split p File/pathSeparator)] (.add args "--platform") (.add args d)))
       (for-each [^String a argv] (.add args a))
       (try
-        (Main/run (cast String/1 (.toArray args (new String/1 0))) err)
+        (Main/run (cast String/1 (.toArray args (new String/1 0))) stdout err)
         (catch IOException e (.println err (java-str "error: " (.getMessage e))) (.flush err) 2))))
 
   (method ^:public ^:static main :throws [IOException] ^void [^String/1 args]
