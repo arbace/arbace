@@ -641,6 +641,7 @@
 ;; HIR type lowering (hir_ty_lowering)
 
 (def ^:dynamic *scope* nil)      ; the generics in scope, innermost first: [generics ...]
+(def ^:dynamic *crate-attrs* nil) ; the crate's own (`#![feature(..)]`)
 (def ^:dynamic *self-ty* nil)    ; the type Self stands for (an impl's self type; a trait's Self parameter)
 (def ^:dynamic *late* #{})       ; the late-bound lifetimes of the signature being lowered
 (def ^:dynamic *elided* :erased) ; what an elided lifetime is: :anon (a signature), :static (a const's type), :erased
@@ -2384,14 +2385,19 @@
             (or (:module d) (= :crate (first (:data d)))) nil
             :else (recur (:parent d))))))
 
+(defn body-of
+  "*body* within the definition ID: the one of the body being checked where ID is that function or in it, else none (another module's
+  names are not this body's: a derived impl's header asked for first from there was kept unresolved)"
+  [id] (when (and *body* (= *body* (body-fn id))) *body*))
+
 (defmacro in-def [id & body]
   `(let [id# ~id]
-     (binding [*scope* (scope-of id#) *self-ty* (self-of id#) *module* (module-of id#)]
+     (binding [*scope* (scope-of id#) *self-ty* (self-of id#) *module* (module-of id#) *body* (body-of id#)]
        ~@body)))
 
 (defn- impl-header* [id]
   (let [n (:node (def-of id))]
-    (binding [*scope* (scope-of id) *self-ty* nil *module* (module-of id)]
+    (binding [*scope* (scope-of id) *self-ty* nil *module* (module-of id) *body* (body-of id)]
       (let [first-fresh (some #(when (:fresh %) (:index %)) (:params (generics-of id)))
             ctr (atom (or first-fresh 0))]
         (binding [*elided* :impl-fresh *binder-counter* ctr]
@@ -2783,6 +2789,7 @@
   [hir res std {:keys [source edition si]} f]
   (binding [*std* std
             *si* (or si {})
+            *crate-attrs* (:attrs hir)
             *root-crate* (or *root-crate-override* (if (some #(= "NoStd" (:parsed %)) (:attrs hir)) "core" "std"))
             *defs* (atom [{:id 0 :data [:crate] :kind "Mod" :module true}])
             *disamb* (atom {})

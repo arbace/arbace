@@ -1,5 +1,5 @@
 # arm64 on the flat dialect (doc/core/SPEC.md §47.5), the twin of mach-amd64-switch-r11: x9 kept over a call of a function that holds a switch and leaves it
-# alone. A function called through a register leaves x9 without a value (mrs of fpsr, §47.1): the switch, a jump through one, does not go there.
+# alone. A function called through a register leaves x9 without a value (mrs of cntvct_el0, §47.1): the switch, a jump through one, does not go there.
 # exit: 25
 # judge: cpu
 	.text
@@ -30,7 +30,7 @@ picked:	adrp	x1, table
 	.size	picked, .-picked
 	.globl	ask
 	.type	ask,@function
-ask:	mrs	x9, fpsr
+ask:	mrs	x9, cntvct_el0
 	ret
 	.size	ask, .-ask
 	.section .rodata

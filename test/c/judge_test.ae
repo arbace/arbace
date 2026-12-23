@@ -1520,6 +1520,52 @@
     (is (= :read-refused (:status u)))
     (is (re-find #"^option: option -I-" (:message u)))))
 
+(deftest layout-options-are-refused
+  ;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention, or an arithmetic ci does
+  ;; not carry, are refused by name (arbace.repr.c.host/unmodelled-options, one row an option), where the read dropped them and
+  ;; ci ran the program in x86-64's psABI layout and its own arithmetic; their defaults are taken
+  (let [h (host/load-host "test/c/host")
+        refused (fn [o] (run/read-unit h ["-std=gnu23" o] judge-dir "inc-check.c"))]
+    (doseq [o ["-mms-bitfields" "-fpack-struct" "-fpack-struct=2" "-fshort-enums" "-fshort-wchar" "-mlong-double-64"
+               "-mlong-double-128" "-m96bit-long-double" "-m32" "-mx32" "-m16" "-mabi=ms" "-fpcc-struct-return"
+               "-fsso-struct=big-endian"]]
+      (let [u (refused o)]
+        (is (= :read-refused (:status u)) o)
+        (is (re-find (re-pattern (str "^option: option \\Q" o "\\E: not modelled \\(a layout or calling convention other than x86-64's psABI")) (:message u)) o)))
+    (doseq [o ["-mpc32" "-mpc64" "-mfpmath=387" "-mfpmath=both" "-mfpmath=sse+387"]]
+      (let [u (refused o)]
+        (is (= :read-refused (:status u)) o)
+        (is (re-find (re-pattern (str "^option: option \\Q" o "\\E: not modelled \\(an arithmetic other than ci's")) (:message u)) o)))
+    (doseq [o ["-mno-ms-bitfields" "-fno-short-enums" "-fsigned-bitfields" "-funsigned-bitfields" "-fno-signed-bitfields"
+               "-fno-unsigned-bitfields" "-mlong-double-80" "-m64" "-mabi=sysv" "-freg-struct-return" "-fsso-struct=little-endian"
+               "-fsso-struct=native" "-mpc80" "-mfpmath=sse" "-ftrapv" "-fno-signed-char" "-fno-unsigned-char"]]
+      (is (not= :read-refused (:status (refused o))) o))
+    ;; -fno-signed-char and -fno-unsigned-char are -funsigned-char and -fsigned-char spelled otherwise; -fno-signed-bitfields is
+    ;; -funsigned-bitfields (gcc's c.opt); the last of each pair wins
+    (is (= ["-funsigned-char"] (:args (host/file-config ["-fno-signed-char"] "gnu23"))))
+    (is (= ["-fsigned-char"] (:args (host/file-config ["-fno-unsigned-char"] "gnu23"))))
+    (is (host/unsigned-bitfields? (:args (host/file-config ["-fno-signed-bitfields"] "gnu23"))))
+    (is (host/unsigned-bitfields? (:args (host/file-config ["-fsigned-bitfields" "-funsigned-bitfields"] "gnu23"))))
+    (is (not (host/unsigned-bitfields? (:args (host/file-config ["-funsigned-bitfields" "-fno-unsigned-bitfields"] "gnu23")))))
+    (is (not (host/unsigned-bitfields? (:args (host/file-config [] "gnu23"))))))
+  ;; C++'s own route refuses the layout options the same way (arbace.cpp.codegen/gen-file), -I- left to the route's rules
+  (let [f (java.io.File/createTempFile "judge-k1" ".cpp" (java.io.File. (str (System/getProperty "user.dir") "/.tmp")))]
+    (spit f "int main() { return 0; }\n")
+    (let [gen (requiring-resolve 'arbace.cpp.codegen/gen-file)
+          refusal (fn [args] (try (gen (.getPath f) "c++17" args) nil (catch Exception e (:codegen/refused (ex-data e)))))]
+      (is (= :option (refusal ["-fshort-enums"])))
+      (is (= :option (refusal ["-DX=1" "-mms-bitfields"])))
+      (is (nil? (refusal ["-DX=1"]))))
+    (.delete f)))
+
+(deftest unsigned-bitfields-run
+  ;; K1, a51b's F1 (crops-silent-2-1223): -funsigned-bitfields (and -fno-signed-bitfields) makes a plain integer bit-field
+  ;; unsigned, of any integer type not written signed (a typedef's too, c-decl.cc's grokdeclarator: explicit_signed_p), and
+  ;; leaves _BitInt, _Bool and enumerations alone; gcc 15.2's answers in the file
+  (is (= 0 (sh-status {} "bin/ci" "run" "-funsigned-bitfields" "test/c/judge/unsigned-bitfields-run.c")))
+  (is (= 0 (sh-status {} "bin/ci" "run" "-fno-signed-bitfields" "test/c/judge/unsigned-bitfields-run.c")))
+  (is (= 1 (sh-status {} "bin/ci" "run" "test/c/judge/unsigned-bitfields-run.c"))))
+
 (deftest read-error-prefix-is-not-the-message
   ;; review 053's finding 3: the FILE:LINE:COL: of a read error is not part of the message a dg-error regex matches
   (let [wording {:families [] :wrong-reason {}}
