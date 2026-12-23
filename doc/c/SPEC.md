@@ -2096,9 +2096,12 @@ of a call) is a form there:
   `visibility`; the others (`once`, `GCC diagnostic`, `GCC optimize`) are the layer's only.
 - The `_Pragma` operator (after-tag 227): one written in the main file, which the preprocessor executed, is placed by the offset
   of its `(` as a `#pragma` line is, between items or a body's statements, its text the destringized pragma's tokens with single
-  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One the forms hold no place for (a macro's
-  expansion, whose tokens stand at the invocation; one inside a declaration or an expression) leaves no form, as before, but a
-  `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One a macro's expansion made is placed at the
+  invocation the same way when no token of the tree came of it (c-left-3-1223: `#define P _Pragma("...")`, `P`; before, it left no
+  form); a line's several are executed, and stand, in their order (`_Pragma("pack(push, 1)") _Pragma("pack(2)")`, which cc's
+  preprocessor ran backwards). One among the arguments of an invocation that gave tokens is that invocation's text's alone (it was
+  printed twice). One the forms hold no place for (its macro gives a declaration's or a statement's tokens too, all of which stand
+  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
   `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
   on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
