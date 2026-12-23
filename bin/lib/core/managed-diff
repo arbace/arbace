@@ -23,7 +23,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 gen=$root/test/core/diff/managed/gen.py
 lang= seeds=1-100 bundle=25 jobs=2 roads=own,eval,compiled files= extra= check=
 mutants=
-[ "${1:-}" != check ] || { check=1; shift; [ "${1:-}" != --mutants ] || { mutants=1; shift; }; }
+[ "${1:-}" != check ] || { check=${MANAGED_DIFF_CHECK:-1}; shift; [ "${1:-}" != --mutants ] || { mutants=1; shift; }; }
 [ "${1:-}" != judge-test ] || check=judge
 while [ -z "$check" ] && [ $# -gt 0 ]; do
   case $1 in
@@ -275,7 +275,7 @@ audit() {
   local r bad=0 x
   for r in ${roads//,/ }; do
     x=$(awk -F'\t' -v r=$r -v src="$w/src/" '
-      FILENAME == ARGV[1] { want[$1] = 1; t++; next }
+      FILENAME == ARGV[1] { t += !($1 in want); want[$1] = 1; next }
       $1 != r { next }
       { v[$3]++ }
       $3 == "equal" || $3 == "differs" { if (($2 in want) && !($2 in seen)) { seen[$2] = 1; j++ } }
@@ -320,7 +320,17 @@ seeds_of() { grep -o "\bprogram[ (][0-9][0-9]*" "$1" | sed "s/[^0-9]*//" | awk "
 
 if [ "$check" = judge ]; then judge_test; exit; fi
 if [ -n "$check" ]; then
-  bad=0; judge_test || bad=1; [ $# -gt 0 ] || set -- scheme ocaml python js haskell
+  bad=0; [ $# -gt 0 ] || set -- haskell js ocaml python scheme  # the longest first
+  [ "$check" = one ] || judge_test || bad=1
+  if [ $# -gt 1 ]; then # two languages at a time, each its own process
+    o=$root/.tmp/core-managed-diff/check; rm -rf "$o"; mkdir -p "$o"
+    for lang; do
+      while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done
+      (MANAGED_DIFF_CHECK=one "$0" check ${mutants:+--mutants} "$lang" > "$o/$lang.log" 2>&1; echo $? > "$o/$lang.st") &
+    done; wait
+    for lang; do grep -v '^core.kernel managed-diff check' "$o/$lang.log"; [ "$(cat "$o/$lang.st")" = 0 ] || bad=1; done
+    set --
+  fi
   for lang; do
     d=$root/test/core/diff/managed e=${ext[$lang]:-}; [ -n "$e" ] && [ -f "$d/$lang.$e" ] || { echo "   FAIL $lang: no committed programs"; bad=1; continue; }
     t0=$(date +%s); start "$lang"; cp "$d/$lang.$e" "$w/src/$lang.$e"; cp "$d/$lang.out" "$w/$lang.out"; echo "$lang" > "$w/ids"
