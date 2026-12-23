@@ -21,6 +21,7 @@
 #     budgets are fixed, on the 124s alone) on those stubs; the error output as the program wrote it; and every runner that
 #     read 124 for a timeout (the core's and llvmi, pyi, rsi, cppi --aot, ci's record-ref, rv64i-torture) through budget_run
 #     (and core-kernel's nat_live, native-exe's volsig runs, rv64i-torture's eval runs: a program's own 124 not a stop)
+#  K1 (sealed-read-1223) core-kernel flat-build: a source written during the build is refused, never kept under the key asked before it
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -268,6 +269,23 @@ for f in bin/core-kernel bin/lib/core/cgo bin/lib/core/c2r bin/lib/core/llvm-dir
   if grep -q 'budget_run ' "$here/$f" && ! grep -Eq '\$(st|rc|rs) = 124 \] *&& *(st|rc|rs)=timeout|124\) c=timeout|grep -q .\^timeout: sending signal' "$here/$f"
   then ok "R33: $f: budget_run's answer, no 124 read for a timeout"; else no "R33: $f reads a status 124 (or timeout's line in the program's output) for a timeout"; fi
 done
+
+# ---- K1 (sealed-read-1223): core-kernel flat-build, a source written during the build. The key is asked before the sources are printed,
+# so the evaluator made of the new text stood under the old text's key: the edit taken back, --ensure kept a program of no source here.
+# A made-up root: repr-go and go are stubs, the first writing a source while it prints
+fb=$t/fb; mkdir -p "$fb/bin/lib/core" "$fb/go/arbace" "$fb/arbace/repr/go" "$fb/tools/flatrun" "$fb/goroot/bin" "$fb/.tmp/tmp"
+cp "$here/bin/lib/core/flat-build" "$fb/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$fb/bin/lib/"
+echo v > "$fb/VERSION"; : > "$fb/bin/lib/repr-go-host.bash"; : > "$fb/arbace/repr/go.ae"; echo m > "$fb/tools/flatrun/main.go"; echo v > "$fb/goroot/VERSION"
+for p in $(sed -n 's/^pkgs="\(.*\)"$/\1/p' "$here/bin/lib/core/flat-build"); do mkdir "$fb/go/arbace/$p"; echo "old $p" > "$fb/go/arbace/$p.ae"; done
+printf '#!/bin/bash\n%s\n' '[ ! -e "$FB/edit" ] || [ "${5##*/}" != ci.ae ] || echo "new ci" > "$FB/go/arbace/ci.ae"; cp "$5" "$6/p.go"' > "$fb/bin/repr-go"
+printf '#!/bin/bash\n%s\n' 'while [ $# != 0 ]; do [ "$1" != -o ] || o=$2; shift; done; { echo "#!/bin/sh"; cat ci/p.go; } > "$o"; chmod +x "$o"' > "$fb/goroot/bin/go"
+chmod +x "$fb/bin/repr-go" "$fb/goroot/bin/go"
+fbuild() { FB=$fb ARBACE_GOROOT=$fb/goroot TMPDIR=$fb/.tmp/tmp bash "$fb/bin/lib/core/flat-build" "$@" > "$t/o" 2>&1; }
+fbuild && fbuild --ensure && grep -q '^kept ' "$t/o" && ok "K1: flat-build builds, and keeps what it built" || no "K1: flat-build on the made-up root: $(tail -1 "$t/o")"
+: > "$fb/edit"; fbuild; st=$?; rm "$fb/edit"; said=$(tail -1 "$t/o"); echo "old ci" > "$fb/go/arbace/ci.ae"
+fbuild --ensure; [ $st != 0 ] && grep -q 'changed during the build' <<< "$said" && grep -q 'old ci' "$fb/.tmp/core-flat/flatrun" \
+  && ok "K1: a source written during the build: refused, nothing kept ($said)" \
+  || no "K1: a source written during the build: status $st, then --ensure: $(tail -1 "$t/o"), its program of '$(tail -1 "$fb/.tmp/core-flat/flatrun")'"
 
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail

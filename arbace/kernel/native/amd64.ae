@@ -498,6 +498,27 @@
      (cond
        *exe*
        (acc!) ; the machine's address (§27.2)
+       n/*known*
+       ;; native-known-window-1223 (BACKEND-PILOT.md §5.1): the place known inside this activation's frame or a plain static
+       ;; (n/known-accesses), its window's test alone, the run-time window's: a miss (the window narrowed or moved: mprotect,
+       ;; munmap, a slab covered by the other writable window) is the step, never another window
+       (let [ro (= :ro n/*known*)
+             through! (fn [delta] (ins! (list 'movq (R 'rax) (ctx delta))) (acc!))]
+         (if (:known-size-only *abi-mutants*)
+           ;; a control: the compile-time place alone, no run-time window asked (a store into a page mprotect made read-only lands)
+           (through! (if ro 14 (nth (windows (if (= :stack n/*known*) 0 1)) 2)))
+           (case n/*known*
+             :stack (let [[g lim delta] (windows 0)] (test! g lim slow) (through! delta))
+             :data (let [[g lim delta] (windows 1) [g2 lim2 delta2] (windows 2) nxt (label!)]
+                     (test! g lim nxt) (through! (if (:known-delta-skew1 *abi-mutants*) delta2 delta)) (b! done)
+                     ;; emit --known-one-data, --known-delta-skew and --known-delta-skew1 (controls), as arm64's
+                     (deflabel! nxt)
+                     (cond (:known-one-data *abi-mutants*) (b! slow)
+                           (:known-delta-skew *abi-mutants*) (do (test! g2 lim2 slow) (through! delta))
+                           :else (do (test! g2 lim2 slow) (through! delta2))))
+             ;; a store only by emit --known-ro-store (a control): known-accesses never makes one known
+             :ro (do (ro-test! a width slow) (through! 14))))
+         (deflabel! done))
        n/*cold*
        (let [[[g lim delta] & others] (windows-first windows) other (label!)]
          (test! g lim other)
@@ -2692,7 +2713,7 @@
             (.append sb (str "fn " fid " 0 " (reduce + (map (comp count :bytes) code)) " 0 0 " nm "\n"))
             (code-lines sb code)
             (.append sb "end\n")))))
-    [(.toString sb) @st]))
+    [(n/digested (.toString sb)) @st]))
 
 (def isa
   "amd64's table for arbace.kernel.native."

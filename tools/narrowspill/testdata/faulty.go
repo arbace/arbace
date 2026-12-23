@@ -1,7 +1,7 @@
 // The faults narrowspill looks for, one function each, as go1.27.1 compiles them: built optimized, the functions
-// named split are hits on amd64, sign on arm64, shuffle12 on amd64 and shuffle25 on arm64, and give a wrong answer;
-// built with -N -l there is no hit and every answer is right (bin/narrowspill selftest). When the pinned toolchain no
-// longer has the faults, the self-test fails for want of its hits.
+// named split are hits on amd64, sign on arm64, shuffle12 and shuffled on amd64 and shuffle25 on arm64, and give a
+// wrong answer; built with -N -l there is no hit and every answer is right (bin/narrowspill selftest). When the pinned
+// toolchain no longer has the faults, the self-test fails for want of its hits.
 package main
 
 var (
@@ -96,6 +96,22 @@ func shuffle25(p *[32]uint64, n int) (r uint64) {
 	return uint64(v0) + uint64(v1) + uint64(v2) + uint64(v3) + uint64(v4) + uint64(v5) + uint64(v6) + uint64(v7) + uint64(v8) + uint64(v9) + uint64(v10) + uint64(v11) + uint64(v12) + uint64(v13) + uint64(v14) + uint64(v15) + uint64(v16) + uint64(v17) + uint64(v18) + uint64(v19) + uint64(v20) + uint64(v21) + uint64(v22) + uint64(v23) + uint64(v24) + uint64(t)
 }
 
+// the same beside a variable whose address is taken: the slot is still a spill (a wrong answer on amd64)
+
+//go:noinline
+func shuffled(p *[32]uint64, n int) (r uint64) {
+	v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24 := p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19], p[20], p[21], p[22], p[23], p[24]
+	var t, x uint32
+	call32(&x)
+	for i := 0; i < n; i++ {
+		v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, t = v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v0, uint32(v0)
+	}
+	return uint64(v0) + uint64(v1) + uint64(v2) + uint64(v3) + uint64(v4) + uint64(v5) + uint64(v6) + uint64(v7) + uint64(v8) + uint64(v9) + uint64(v10) + uint64(v11) + uint64(v12) + uint64(v13) + uint64(v14) + uint64(v15) + uint64(v16) + uint64(v17) + uint64(v18) + uint64(v19) + uint64(v20) + uint64(v21) + uint64(v22) + uint64(v23) + uint64(v24) + uint64(t) + uint64(x)
+}
+
+//go:noinline
+func call32(p *uint32) {}
+
 //go:noinline
 func shuffle25x16(p *[32]int32, n int) (r int64) {
 	v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24 := p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19], p[20], p[21], p[22], p[23], p[24]
@@ -117,5 +133,6 @@ func main() {
 		a[i], c[i] = 1<<(32+i&31), -1
 	}
 	println(shuffle12(&a, 1)>>32, shuffle25(&a, 1)>>32) // 4095 33554431
+	println(shuffled(&a, 1) >> 32)                      // 33554431
 	println(shuffle25x16(&c, 1) - shuffle25x16(&c, 0))  // 65535
 }

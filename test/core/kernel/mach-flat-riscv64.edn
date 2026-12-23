@@ -6,13 +6,18 @@
 {:crop :asm-riscv64
  :state ["test/core/kernel/mach-riscv64-state" [sum128 fib parts words muldiv atoms twice link]]
  :values "test/core/kernel/mach-riscv64-float"
- :sample [atomic branch compressed csr fault-ebreak ifunc fault-segv fp-fma-d mach-riscv64-ret mach-riscv64-through mach-riscv64-switch mach-riscv64-switch-call mach-riscv64-switch-cold mach-riscv64-falloff mach-riscv64-noreturn
+ :sample [atomic branch compressed csr fault-ebreak ifunc fault-segv fp-fma-d mach-riscv64-ret mach-riscv64-through mach-riscv64-undef-exitlast mach-riscv64-switch mach-riscv64-switch-call mach-riscv64-switch-cold mach-riscv64-falloff mach-riscv64-noreturn
           mach-riscv64-edges mach-riscv64-cases mach-riscv64-anyjump mach-riscv64-scmis mach-riscv64-storetext mach-riscv64-patch
           mach-riscv64-rwx mach-riscv64-amoro mach-riscv64-untyped mach-riscv64-readtext mach-riscv64-maptext mach-riscv64-mappage mach-riscv64-fma mach-riscv64-flags mach-riscv64-modes fp-csr mach-riscv64-protect mach-riscv64-protected
           mach-riscv64-protectnum mach-riscv64-protectcross mach-riscv64-protectabove mach-riscv64-noneread mach-riscv64-rowrite mach-riscv64-protnone
           mach-riscv64-unmapped mach-riscv64-noexec mach-riscv64-noexecnum mach-riscv64-jit mach-riscv64-pages mach-riscv64-sigread mach-riscv64-sigwrite mach-riscv64-sigdefer mach-riscv64-sigmask mach-riscv64-sigreplace mach-riscv64-sigtwo mach-riscv64-sigheld mach-riscv64-siglater
-          mach-riscv64-sigfcsr mach-riscv64-noasm]
+          mach-riscv64-sigfcsr mach-riscv64-sigfloat mach-riscv64-noasm
+          mach-riscv64-threads mach-riscv64-threads-llsccall mach-riscv64-auxv]
  :lines {mach-riscv64-cases 2200 mach-riscv64-fma 5721 mach-riscv64-switch 1700}
+ ;; Linux's start, the auxiliary vector after the environment (mach-auxv-1223, SPEC.md §44.12): the rows that read it
+ :linux-start #{mach-riscv64-auxv}
+ ;; what the lowered text may not hold: a function nothing reaches but by a fall-through after exit (undef-any-1223, SPEC.md §46.8)
+ :lacks {mach-riscv64-undef-exitlast "fallen_into"}
  :programs
  {"test/asm/rv64i/"
   {alu-imm :pass alu-reg :pass atomic :pass branch :pass compressed :pass div :pass exit-code :pass fault-segv :pass
@@ -25,9 +30,9 @@
    fault-store-rodata [:traps "a store into what the program may not write"]
    ;; an instruction written as .word, which its mapping symbol says is data
    fp-rm-static-legal [:traps "nothing is decoded at"]
-   ;; clone, openat and futex: the judge hands no such call on
-   linux-clone [:traps "a system call this judge does not pass on"] linux-tmp [:traps "a system call this judge does not pass on"]
-   thread-atomic [:traps "a system call this judge does not pass on"]
+   ;; openat: the judge hands no such call on; clone and futex since row 36 (§44.11), threads as the evaluator's tasks
+   linux-clone :pass linux-tmp [:traps "a system call this judge does not pass on"]
+   thread-atomic :pass
    ;; the machine's own state (D4)
    exec-stack [:refused "meaning" "code that changes"] misc [:refused "meaning" "code that changes"]
    fault-csr [:refused "meaning" "a special register"]
@@ -38,7 +43,7 @@
    fp-rm-static-illegal [:traps "nothing is decoded at"]
    ;; its handler at a kill runs (§44.10); the next, of a fault, traps: the lowered code keeps no context there
    linux-signal [:traps "a signal at a synchronous fault, whose context the lowered code does not keep"]}
-  "test/core/kernel/" {mach-riscv64-ret [:traps "the return address is not the call's"] mach-riscv64-through :pass mach-riscv64-switch-call :pass mach-riscv64-switch-cold :pass mach-riscv64-switch :pass
+  "test/core/kernel/" {mach-riscv64-auxv :pass mach-riscv64-undef-exitlast :pass mach-riscv64-ret [:traps "the return address is not the call's"] mach-riscv64-through :pass mach-riscv64-switch-call :pass mach-riscv64-switch-cold :pass mach-riscv64-switch :pass
                        mach-riscv64-falloff [:traps "nothing is decoded at"] mach-riscv64-noreturn :pass
                        mach-riscv64-edges :pass mach-riscv64-cases :pass
                        mach-riscv64-anyjump [:traps "a jump to an address that is no function's"] mach-riscv64-scmis [:traps "misaligned atomic access"]
@@ -63,10 +68,12 @@
                        mach-riscv64-sigread :pass mach-riscv64-sigwrite :pass
                        ;; SA_NODEFER, uc_sigmask read back, the old action and SA_RESETHAND (§44.10)
                        mach-riscv64-sigdefer :pass mach-riscv64-sigmask :pass mach-riscv64-sigreplace :pass mach-riscv64-sigtwo :pass mach-riscv64-sigheld :pass mach-riscv64-siglater :pass
-                       ;; a handler that changes fcsr in its context, which no cell holds: a trap by its name, where Linux gives it the program
-                       mach-riscv64-sigfcsr [:traps "a handler that changes the context's fcsr"]
+                       ;; a handler that reads and changes fcsr in its context (§46.9)
+                       mach-riscv64-sigfcsr :pass mach-riscv64-sigfloat :pass
                        ;; a program its assembler refuses: one failure named by build-tests' class, never the end of the judge
-                       mach-riscv64-noasm [:refused "assemble-error" "unrecognized instruction mnemonic"]}}
+                       mach-riscv64-noasm [:refused "assemble-error" "unrecognized instruction mnemonic"]
+                       ;; row 36 (§44.11): a thread made, waited for and counting beside its parent
+                       mach-riscv64-threads :pass mach-riscv64-threads-llsccall :pass}}
  :controls
  [["a register changed" {:unit [":insn \"SUBW\" :ops [X7 X13 X15]" ":insn \"SUBW\" :ops [X7 X13 X14]"]} :state "words x7"]
   ["a width changed" {:table ["\"LH\" [i16]" "\"LH\" [i8]"]} :state "parts x7"]
@@ -81,6 +88,7 @@
   ["values after the instruction" {:mutant :no-before} :state "link"]
   ["a reservation always held" {:mutant :always-reserved} :state "atoms x19"]
   ["a jump through a register reads nothing" {:mutant :any-reads} mach-riscv64-through "ended with 0"]
+  ["a system call that does not come back taken to go on" {:mutant :exit-goes-on} mach-riscv64-undef-exitlast "its text holds"]
   ["a middle entered as if from before" {:mutant :known-everywhere} :state "link"]
   ["numbers kept past a call" {:mutant :known-past-calls} :state "link x16"]
   ["the nearest integer not taken first" {:table ["(let i (round (mode rm) (rint F a)))" "(let i a)"]} :values "word 15"]
@@ -121,10 +129,21 @@
   ;; a signal's handler (§44.10)
   ["a signal delivered before its system call's result" {:mutant :signal-early} mach-riscv64-sigwrite "ended with 2"]
   ["a handler's change of its context not read back" {:mutant :signal-unread} mach-riscv64-sigwrite "ended with 2"]
+  ["the floats' mode and flags of the context not taken back" {:mutant :signal-unread} mach-riscv64-sigfloat "ended with 3"]
   ["the context's pc not kept" {:mutant :signal-no-pc} mach-riscv64-sigread "ended with 4"]
   ["the signal not blocked in its own handler" {:mutant :signal-nodefer-gone} mach-riscv64-sigdefer "ended with 3"]
   ["the signal blocked in its handler under SA_NODEFER" {:mutant :signal-nodefer-ignored} mach-riscv64-sigdefer "ended with 6"]
   ["the context's uc_sigmask not read back" {:mutant :signal-mask-unread} mach-riscv64-sigmask "ended with 4"]
   ["the old action's mask at the other struct's offset" {:mutant :signal-oldact} mach-riscv64-sigreplace "ended with 5"]
   ["two signals of one call's end each set up alone, on the mask before them" {:mutant :signal-frames-alone} mach-riscv64-sigtwo "ended with 5"]
-  ["a signal crt delivers after a handler's return set up in that handler's batch" {:mutant :signal-later-joins} mach-riscv64-sigheld "ended with 4"]]}
+  ["a signal crt delivers after a handler's return set up in that handler's batch" {:mutant :signal-later-joins} mach-riscv64-sigheld "ended with 4"]
+  ;; row 36 (§44.11): the state one for all the threads (the judge's timeout), a reservation kept across a yield, a backward branch that lets no
+  ;; other thread run
+  ["the state shared by the threads" {:mutant :state-shared :seconds 10} mach-riscv64-threads "ended with 124"]
+  ["a reservation kept across a yield" {:mutant :resv-kept} mach-riscv64-threads "ended with 7"]
+  ;; the child waits for ping with no bound: no wall-clock guess on a processor; under :no-yield the run never ends, so its 10 s (:seconds) end it, 124, at
+  ;; any load (a bound of 100000000 turns took about 50 s of the 60 at load 21, and timed out at load 30)
+  ["a backward branch that lets no other thread run" {:mutant :no-yield :seconds 10} mach-riscv64-threads "ended with 124"]
+  ["a reservation kept over a switch of threads" {:mutant :switch-kept} mach-riscv64-threads-llsccall "ended with 7"]
+  ;; Linux's start without AT_PHDR, AT_PHENT and AT_PHNUM (musl's static_init_tls would find no PT_TLS): their lines missing
+  ["the auxiliary vector without the program's headers" {:mutant :auxv-no-phdr} mach-riscv64-auxv "another output"]]}

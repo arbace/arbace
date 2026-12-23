@@ -27,7 +27,7 @@ pyi AOT module key|bin/pyi|^ +go/arbace/ci\.ae go/arbace/ci .*pyi/clib/aot_text|
 pyi runtime print|bin/pyi|^  for p in ci crt clib .*; do$|py libm expat pyexpat clib/ctypestest pyctypes pyssl pytls/** x509roots/fallback/bundle
 pyi goi from source|bin/pyi|^  local ps=\(|^  .*exe_lists.*\|\| ps\+=\(|clib/** pyctypes pytls/**
 the program (arbace.j2g.main)|arbace/j2g/main.ae|^ +_ \(doseq \[pk \["crt"|^ +"clib" "clib/ctypestest"|^ +"clib/bzip2" "clib/xz"|clib/** pytls/** goi jrt repr/** x509roots/fallback/bundle
-python-build|bin/lib/core/python-build|^  for p in py libm|corepy pytls/**
+python-build|bin/lib/core/python-build|^  for p in py libm|coreread corepy pytls/**
 bound-build|bin/lib/core/bound-build|^pkgs=|^for p in py expat|js/** -js/bun/** -js/page/wasm/** -js/whatwg/** pytls/**
 flat-build|bin/lib/core/flat-build|^pkgs=|
 shared-place|bin/lib/core/shared|^  for p in crt ci emu|
@@ -35,7 +35,7 @@ managed-build|bin/lib/core/managed-build|^pkgs=|
 managed-ocaml|bin/lib/core/managed-ocaml|^  for p in libm|
 managed-haskell|bin/lib/core/managed-haskell|^  for p in hs |
 ocaml-build|bin/lib/core/ocaml-build|^for p in oi |coreocaml
-haskell-build|bin/lib/core/haskell-build|^rt_pkgs=|corehs
+haskell-build|bin/lib/core/haskell-build|^rt_pkgs=|coreread corehs
 cirun-build|bin/lib/ci/cirun-build|^  for p in crt ci|
 cinterp-check|bin/lib/ci/cinterp-check|^for p in crt ci|=jrt
 oi AOT module|bin/oi|^    for p in oicapi ci crt libm; do$|oi
@@ -46,12 +46,12 @@ si fma|bin/si|^  for p in scm libm|
 # a script that prints a package of go/arbace and is no row, with the reason
 other='
 bin/goi goi'"'"'s own table and tests, a file at a time
-bin/lib/core/corejrt-build corejrt beside the whole program'"'"'s module
-bin/lib/core/js-build corejs beside the whole print of jsi'"'"'s packages
-bin/lib/core/js-bun-build corejs beside the whole print of jsi'"'"'s packages
-bin/lib/core/js-shim-build corejs beside the whole print of jsi'"'"'s packages
-bin/lib/core/managed-compile coremanaged into si'"'"'s AOT module
-bin/lib/core/wasm-build corewasm beside the whole print of wai'"'"'s packages
+bin/lib/core/corejrt-build coreread and corejrt beside the whole program'"'"'s module
+bin/lib/core/js-build coreread and corejs beside the whole print of jsi'"'"'s packages
+bin/lib/core/js-bun-build coreread and corejs beside the whole print of jsi'"'"'s packages
+bin/lib/core/js-shim-build coreread and corejs beside the whole print of jsi'"'"'s packages
+bin/lib/core/managed-compile coreread and coremanaged into si'"'"'s AOT module
+bin/lib/core/wasm-build coreread and corewasm beside the whole print of wai'"'"'s packages
 bin/lib/jsi/idl.bash one package, generated, compared
 bin/lib/jsi/lower.bash the lowering'"'"'s packages alone, run by its own check
 bin/pyi-clib one library'"'"'s node program
@@ -111,7 +111,7 @@ for f in $(cd "$root" && grep -rlE 'repr-go"? print.*go/arbace/' bin | LC_ALL=C 
   else bad "$f prints packages of go/arbace and is no row of this test"; fi
 done
 # the control: corebound importing si's machine again
-out=$(imports corebound; imp[corebound]+=" scm"; closed control corebound coreflat ci crt)
+out=$(imports corebound; imp[corebound]+=" scm"; closed control corebound coreflat coreread ci crt)
 [ "$out" = "FAIL: control: not in its list: scm (of corebound)" ] && echo "ok:   control: an import outside the list is named" || bad "the control: $out"
 
 # goi_table TABLE.ae GOTABLE.edn: the faults of goi's list, a line each, and last the count of the packages read
