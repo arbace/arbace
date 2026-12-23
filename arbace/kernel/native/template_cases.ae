@@ -12,7 +12,8 @@
             [arbace.kernel.c :as c]
             [arbace.kernel.flat :as flat]
             [arbace.kernel.native :as n]
-            [arbace.string :as str]))
+            [arbace.string :as str]
+            [arbace.walk :as walk]))
 
 (set! *warn-on-reflection* true)
 
@@ -403,6 +404,137 @@
                                  (keep! :i '(il 5))]]]]
     (assoc c :title (str title ", " nm) :body b :among true :of i :points (vec ps))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; calls: a case of the kind call (icall, through a pointer) is a caller, its callees said by what they take and give, so that the evaluator has a
+;; function that leaves in the buffer what it was given (callee-code) and the judge a stand-in that does the same from the frame the caller
+;; built. A case of the kind ret is a callee: its :returns, the class of its result; the evaluator calls it (`unit`)
+
+(def taken-at "Where in the buffer a callee leaves what it was given." 512)
+(defn taken
+  "What a callee leaves in the buffer: [[TAKE OFFSET BYTES] ...], each from a word's start. A TAKE: [:slot N], [:fslot N], [:frame OFFSET BYTES] of its
+  frame, [:va OFFSET BYTES] of its further arguments, [:pack] how many those are, as
+  __builtin_va_arg_pack_len has it, [:base] its frame's address, [:me] its number."
+  [{:keys [takes]}]
+  (first (reduce (fn [[out at] [what _ n :as t]] (let [n (long (if (#{:frame :va} what) n 8))] [(conj out [t at n]) (+ (long at) (bit-and -8 (+ n 7)))])) [[] taken-at] takes)))
+(defn- callee
+  "A callee of the parameters PARAMS: TAKES, and GIVES what it returns: [:slot N], [:fslot N], [:wide TYPE OFFSET] of the wide operands, [:agg SLOT BYTES
+  OFFSET], so many of the wide operands' bytes at the address in SLOT; or nil. Its :ni, :nf, :frame, whether :variadic, :fid its number, when it matters."
+  [params takes gives & {:as more}]
+  (merge {:params params :takes takes :gives gives :ni 4 :nf 3 :frame 0 :variadic 0} more))
+(defn callee-code "The callee as the evaluator has it." [{:keys [fid ni nf frame variadic params gives] :as cl}]
+  (let [to (fn [at] (list 'adds (list 'g buffer-static) (list 'i at) 1)) wide (fn [off] (list 'adds (list 'g wides-static) (list 'i off) 1)) ap (- (long frame) 8)]
+    (list 'code fid ni nf frame variadic 0 params
+          (list 'do (conj (into (if (pos? (long variadic)) [(list 'x (list 'vastart (list 'fp ap)))] [])
+                                (for [[[what a n] at] (taken cl)]
+                                  (case what
+                                    :slot (eff (list 'st "i64" (to at) (list 'il a)))
+                                    :fslot (list 'x (list 'ef (list 'fst "f64" (to at) (list 'fl a))))
+                                    :frame (eff (list 'copy (to at) (list 'fp a) n))
+                                    :va (eff (list 'copy (to at) (list 'adds (list 'ld "p" (list 'fp ap)) (list 'i a) 1) n))
+                                    :pack (eff (list 'st "i64" (to at) '(vplen)))
+                                    :base (eff (list 'st "u64" (to at) '(fp 0)))
+                                    :me (eff (list 'st "i64" (to at) (list 'i fid))))))
+                          (let [[what a b c] gives]
+                            (case what
+                              nil '(ret)
+                              :slot (list 'ret (list 'reti (list 'il a)))
+                              :fslot (list 'ret (list 'retf (list 'fl a)))
+                              :wide (list 'ret (list 'retw (list 'wld a (wide b))))
+                              :agg (list 'ret (list 'retm (wide c) a b)))))))))
+
+(defn- calls
+  "The cases of a call, of a call through a pointer and of a return, each for what the templates distinguish: the places of the arguments (a slot, a
+  float's rounded or not, a scalar's, a wide number's and an aggregate's in the frame, one past the parameters), the result's class, and what
+  a call asks for first (a point's :short: no room in the arena or on the stack, no depth left, a callee without an entry)."
+  []
+  (let [out (at 16) is3 (fn [node] (keep! :i node)) args '[(ai (il 0)) (ai (il 1)) (ai (il 2))]
+        c (fn [kd title callees stmts points & {:as more}] (merge (a-case kd title [] points :mem true :callees callees :stmts stmts) more))
+        whole [[:base] [:me]] ints [[5 -7 Long/MIN_VALUE] [0 1 2] [-1 4294967296 0x123456789abcdef]]
+        three (callee '[(pi 2) (pi 0) (pi 1)] (into [[:slot 0] [:slot 1] [:slot 2]] whole) [:slot 1])
+        shorts (for [s [:arena :depth :stack :entry]] (assoc (pt (first ints)) :short s))
+        wide-size (fn [t] (long (:size (wide-type t)))) nan (first (filter #(> (long %) 0x7ff0000000000000) float-edges))
+        ret (fn [title returns stmts points & more] (apply a-case 'ret title stmts points :returns returns more))]
+    (concat
+     [(c 'call "of no argument" [(callee [] whole nil)] (fn [f] [(list 'x (list 'ecall (f 0) []))]) [(pt [])])
+      (c 'call "of integers" [three] (fn [f] [(is3 (list 'call (f 0) args))]) (concat (map pt ints) shorts))
+      (c 'call "of integers, by an alias" [three] (fn [f] [(is3 (list 'call (f 0) args))]) [(pt (first ints))] :aliased true)
+      (c 'call "of integers, its result not taken" [three] (fn [f] [(list 'x (list 'ecall (f 0) args))]) [(pt (first ints))])
+      (c 'call "of a function numbered low" [(assoc three :fid 14)] (fn [f] [(is3 (list 'call (f 0) args))]) (cons (pt (first ints)) [(assoc (pt (first ints)) :short :entry)]))
+      (c 'call "of constants and values" [(callee (mapv #(list 'pi %) (range 8)) (into whole (map #(vector :slot %) (range 8))) [:slot 7] :ni 9)]
+         (fn [f] [(is3 (list 'call (f 0) '[(ai (i 7)) (ai (i -9)) (ai (i 0x123456789abcdef)) (ai (bin "add" "i32" (il 0) (il 1))) (ai (il 2)) (ai (il 2)) (ai (fp 0)) (ai (bin "xor" "i64" (il 0) (i 1)))]))])
+         (map pt ints))
+      (c 'call "twice" [three (callee '[(pi 0) (pi 1)] [] [:slot 0])]
+         (fn [f] [(is3 (list 'bin "sub" "i64" (list 'call (f 1) [(list 'ai (list 'call (f 0) args)) '(ai (il 1))]) (list 'call (f 1) '[(ai (il 2)) (ai (il 0))])))]) (map pt ints))
+      (c 'call "of floats" [(callee '[(pf 0 0) (pf 1 1) (pi 1) (pf 2 1)] (into [[:fslot 0] [:fslot 1] [:fslot 2] [:slot 1]] whole) [:fslot 0])]
+         (fn [f] [(keep! :f (list 'fcall (f 0) '[(af (fl 0)) (af (fl 1)) (ai (il 0)) (af (fl 2))]))])
+         (map (fn [[x y z]] (pt [3] [x y z])) (partition 3 3 float-edges float-edges)))
+      (c 'call "of a large frame" [(callee '[(pi 599) (pf 8 0) (pw 5000 "s128")] (into [[:slot 599] [:fslot 8] [:frame 5000 16]] whole) [:wide "u1024" (second (second (@wide-places "u1024")))] :ni 600 :nf 9 :frame 5024)]
+         (fn [f] [(kept-wide "u1024" (list 'wcall (f 0) '[(ai (il 0)) (af (fl 0)) (aw (wld "s128" (il 1)))]))]) [(pt [5 (second (@wide-places "s128")) out])] :deep 5400)]
+     ;; a scalar whose address its callee takes
+     (for [[t w] [["i8" 1] ["u16" 2] ["i32" 4] ["i64" 8] ["p" 8] ["s5" 1]]]
+       (c 'call (str "of a scalar in memory " t) [(callee [(list 'pm 24 t w)] (into [[:frame 24 w]] whole) nil :frame 40)] (fn [f] [(list 'x (list 'ecall (f 0) '[(ai (il 0))]))]) (map pt ints)))
+     (for [[t w] [["f32" 4] ["f64" 8]]]
+       (c 'call (str "of a scalar in memory " t) [(callee [(list 'pm 8 t w)] (into [[:frame 8 w]] whole) nil :frame 24)] (fn [f] [(list 'x (list 'ecall (f 0) '[(af (fl 0))]))])
+          (for [x (concat (take 8 float-edges) (take-last 7 float-edges))] (pt [] [x])) :asks (when (= t "f32") :nan)))
+     ;; a wide number: a parameter in the frame, a result in registers or by its address
+     (for [t wide-types :let [z (wide-size t) ps (@wide-places t)] :when (or (#{4 8 16} z) (zero? (rem z 8)))]
+       (c 'call (str "of " t) [(callee [(list 'pw 16 t) '(pi 0)] (into [[:frame 16 z] [:slot 0]] whole) [:wide t (second (peek ps))] :frame (+ 16 z))]
+          (fn [f] [(kept-wide t (list 'wcall (f 0) [(list 'aw (list 'wld t '(il 0))) '(ai (il 1))]))]) (for [p ps] (pt [p 77 out]))))
+     ;; the decimal formats alone are of 8 bytes and of 4; a top limb cut without a sign
+     (for [[t z node] [["d64" 8 '(wld "d64" (il 0))] ["d32" 4 '(wld "d32" (il 0))] ["u200" 32 '(w2w "u200" "u256" (wld "u256" (il 0)))]]]
+       (c 'call (str "of " t) [(callee [(list 'pw 16 t)] (into [[:frame 16 z]] whole) nil :frame 48)] (fn [f] [(list 'x (list 'ecall (f 0) [(list 'aw node)]))])
+          (for [p (take-last 3 (@wide-places (if (= t "u200") "u256" "u128")))] (pt [p]))))
+     (for [[from t] [["s40" "s128"] ["s128" "u256"]]]
+       (c 'call (str "of " t ", given " from) [(callee [(list 'pw 16 t)] (into [[:frame 16 (wide-size t)]] whole) nil :frame 64)]
+          (fn [f] [(list 'x (list 'ecall (f 0) [(list 'aw (list 'wld from '(il 0)))]))]) (for [p (take 3 (@wide-places from))] (pt [p])) :asks true :not-exe true))
+     ;; a wide register past what one load reaches
+     [(c 'call "of u1024 after many" [(callee '[(pw 0 "u1024")] (into [[:frame 0 128]] whole) [:wide "u1024" (second (first (@wide-places "u1024")))] :frame 128)]
+         (fn [f] [(list 'when '(il 1) (list 'do (vec (repeat 245 '(x (ew (w "u24" "7")))))) nil) (kept-wide "u1024" (list 'wcall (f 0) '[(aw (wld "u1024" (il 0)))]))])
+         [(pt [(second (@wide-places "u1024")) 0 out])] :room 4400)]
+     ;; an aggregate, its bytes in the frame; one given back through a hidden address
+     (for [z [3 24 129]]
+       (c 'call (str "of an aggregate of " z) [(callee [(list 'pm 16 "" z) '(pi 1)] (into [[:frame 16 z] [:slot 1]] whole) [:slot 1] :frame 160)]
+          (fn [f] [(is3 (list 'call (f 0) [(list 'am '(il 0) z) '(ai (il 1))]))]) (concat [(pt [(at 0) 9]) (pt [(at 13) 9])] (when (= z 24) [(traps (pt [nowhere 9]))]))))
+     (for [z [8 24]]
+       (c 'call (str "giving an aggregate of " z) [(callee '[(pi 0) (pi 2)] (into [[:slot 0] [:slot 2]] whole) [:agg 0 z 40])]
+          (fn [f] [(is3 (list 'call (f 0) '[(ai (il 0))] 1 24)) (eff (list 'copy (list 'adds (list 'g buffer-static) '(i 1024) 1) '(fp 24) z))]) [(pt [5])] :frame 64))
+     ;; arguments past the parameters
+     [(c 'call "of further arguments" [(callee '[(pi 0)] (into [[:slot 0] [:va 0 8] [:va 8 8] [:va 16 16] [:va 32 12] [:va 48 32] [:va 80 8]] whole) [:slot 0] :frame 24 :variadic 1)]
+         (fn [f] [(is3 (list 'call (f 0) '[(ai (il 0)) (ai (il 0)) (af (fl 0)) (aw (wld "s128" (il 1))) (am (il 2) 12) (aw (wld "u256" (g 2))) (ai (i 5))]))])
+         (for [x (take-last 3 float-edges) y (take 2 (@wide-places "s128"))] (pt [5 y (at 13)] [x])))
+      (c 'call "of no further argument" [(callee '[(pi 0)] (into [[:slot 0]] whole) [:slot 0] :frame 24 :variadic 1)] (fn [f] [(is3 (list 'call (f 0) '[(ai (il 0))]))]) [(pt [5])])]
+     ;; the caller's own further arguments passed on (__builtin_va_arg_pack), which an image leaves to the evaluator
+     [(ret "of a call given the caller's further arguments" :i '[(ret (reti (call [:callee 0] [(ai (il 0)) (ai (il 1)) (apack)])))] [(pt [5 -7 9] [1 2 (first float-edges)])]
+           :mem true :exe-only true :further [[:i 2] [:f 1] [:i 0]] :callees [(callee '[(pi 0)] (into [[:slot 0] [:pack] [:va 0 32]] whole) [:slot 0] :frame 24 :variadic 1)])]
+     ;; what is held across a call
+     (for [[nm f] contexts :let [b (f :i (list 'call '[:callee 0] args))] :when b]
+       (c 'call (str "of integers, " nm) [three] (fn [f] (walk/postwalk-replace {[:callee 0] (f 0)} b)) (map pt ints) :among true))
+     (for [[nm f] contexts :let [b (f :f '(fcall [:callee 0] [(af (fl 0)) (ai (il 0))]))] :when b]
+       (c 'call (str "of a float, " nm) [(callee '[(pf 1 0) (pi 1)] (into [[:fslot 1] [:slot 1]] whole) [:fslot 1])] (fn [f] (walk/postwalk-replace {[:callee 0] (f 0)} b)) (for [x (take 5 float-edges)] (pt [5] [x])) :among true))
+     ;; through a pointer: one of two functions, one of ten, none
+     (for [[nm fids] [["of two" [2 3]] ["of ten" (range 4 14)]]]
+       (c 'icall nm (mapv #(callee '[(pi 1) (pi 0)] (into [[:slot 0] [:slot 1]] whole) [:slot 1] :fid %) fids) (fn [_] [(is3 '(call (il 0) [(ai (il 1)) (ai (il 2))]))])
+          (concat (for [j fids] (pt [(+ 0x400000 (* 16 (long j))) 5 -9])) [(traps (pt [0 5 -9])) (assoc (pt [(+ 0x400000 (* 16 (long (last fids)))) 5 -9]) :short :depth)])))
+     ;; the callee's part
+     [(ret "of no value" nil '[(ret)] [(pt [1])])
+      (ret "of no value, after a store" nil [(list 'when '(il 0) '(ret) nil) (eff (list 'st "i64" '(il 1) '(il 2)))] [(pt [1 (at 8) 5]) (pt [0 (at 8) 5])] :mem true)
+      (ret "of an integer" :i '[(ret (reti (il 1)))] (map pt ints))
+      (ret "of an integer's sum" :i '[(ret (reti (bin "add" "i32" (il 0) (il 1))))] (map pt ints))
+      (ret "of a slot no caller set" :i '[(ret (reti (il 5)))] [(pt [1 2 3])])
+      (ret "of a float" :f '[(ret (retf (fl 1)))] (for [x float-edges] (pt [] [1 x])))
+      (ret "of a float slot no caller set" :f '[(ret (retf (fl 3)))] [(pt [1 2 3])])
+      (ret "of a float rounded" :f '[(ret (retf (fl 1)))] (for [x float-edges] (pt [] [1 x])) :ret-f32 1)]
+     (for [t wide-types] (ret (str "of " t) [:w t] [(list 'ret (list 'retw (list 'wld t '(il 0))))] (for [p (@wide-places t)] (pt [p 0 out])) :mem true))
+     (for [z [3 24 129]] (ret (str "of an aggregate of " z) :m [(list 'ret (list 'retm '(il 1) 0 z))] (concat [(pt [(at 1024) (at 13)]) (pt [(at 1027) [:wide 0]])] (when (= z 24) [(traps (pt [(at 1024) nowhere]))])) :mem true)))))
+
+(defn- numbered-callees
+  "The cases of `calls` with their functions' numbers: each callee's, and a callee's own as the evaluator has it, from FROM."
+  [from cs]
+  (map-indexed (fn [i {:keys [callees stmts] :as c}]
+                 (let [fid (fn [j] (+ (long from) (* 16 (long i)) (long j))) callees (vec (map-indexed (fn [j cl] (merge {:fid (fid j)} cl)) callees))]
+                   (if stmts (-> (dissoc c :stmts) (assoc :callees callees :body (vec (stmts (fn [j] (list 'fnref (:fid (callees j)))))))) (assoc c :inner (fid 15) :callees (seq callees) :body (walk/postwalk-replace {[:callee 0] (list 'fnref (fid 0))} (:body c))))))
+               cs))
+
 (defn cases
   "Every case, numbered: ALL, every constant and context, else a choice of them. Each kind of the emitter's set has some."
   [all]
@@ -412,7 +544,7 @@
         old (concat base among (extras) (branched '#{cmp fcmp wcmp} 0 base)) zeros (with-zero)
         ;; a name a case, by which a sample has it: two constants may be the same number
         named (first (reduce (fn [[out m] cs] (let [k [(:kd cs) (:title cs)] n (m k 0)] [(conj out (if (pos? (long n)) (update cs :title str ", again") cs)) (assoc m k (inc (long n)))]))
-                             [[] {}] (concat old zeros (branched '#{fcmp} (count old) zeros) (branched '#{ftest wtest} 0 base))))]
+                             [[] {}] (concat old zeros (branched '#{fcmp} (count old) zeros) (branched '#{ftest wtest} 0 base) (numbered-callees 6000 (calls)))))]
     (vec (map-indexed (fn [i cs] (assoc cs :id i :points (vec (map-indexed (fn [j p] (with-meta p {:j j})) (:points cs))))) named))))
 
 (defn sampled
@@ -448,6 +580,12 @@
   [cs]
   (let [all (for [c cs p (:points c) :when (not (:outside p))] [c p])] (into (vec (remove (comp :traps second) all)) (filter (comp :traps second) all))))
 
+(def ^:private parameters '[(pi 0) (pi 1) (pi 2) (pf 0 0) (pf 1 0) (pf 2 0)])
+(defn- called "The evaluator's call of the callee a case is, its value kept as another case's." [{:keys [inner returns further]}]
+  (let [call (fn [h] (list h (list 'fnref inner) (into '[(ai (il 0)) (ai (il 1)) (ai (il 2)) (af (fl 0)) (af (fl 1)) (af (fl 2))]
+                                                                 (map (fn [[c k]] (if (= :i c) (list 'ai (list 'il k)) (list 'af (list 'fl k)))) further))))]
+    (case returns nil (list 'x (call 'ecall)) (:i :m) (keep! :i (call 'call)) :f (keep! :f (call 'fcall)) (kept-wide (second returns) (call 'wcall)))))
+
 (defn unit
   "The unit of the cases CS and its rows' places, [UNIT PLAIN ALL]: the first PLAIN of its ALL rows do not trap."
   [cs]
@@ -479,9 +617,12 @@
             (data wides-static (hex wd)) (data 3 (hex (pattern))) (data 4 (apply str (for [[c p] rs w (row c p)] (word-hex w))))
             [(list 'fn main-fn "main") (list 'fn read-fn "__syscall3") (list 'native read-fn "__syscall3" "__syscall3")]
             (for [{:keys [id]} cs] (list 'fn (+ (long first-fn) (long id)) (str "case_" id)))
+            (for [fid (mapcat (fn [{:keys [callees inner]}] (concat (when inner [inner]) (map :fid callees))) cs)] (list 'fn fid (str "callee_" fid)))
             [(list 'code main-fn 4 0 0 0 0 [] main)]
-            (for [{:keys [id body frame sp]} cs]
-              (list 'code (+ (long first-fn) (long id)) ni nf frame 0 0 '[(pi 0) (pi 1) (pi 2) (pf 0 0) (pf 1 0) (pf 2 0) (pi 4)]
+            (mapcat #(map callee-code (:callees %)) cs)
+            (for [{:keys [inner body frame ret-f32 further]} cs :when inner] (list 'code inner ni nf frame (if further 1 0) (or ret-f32 0) parameters (list 'do (vec body))))
+            (for [{:keys [id frame sp inner] :as c} cs :let [body (if inner [(called c)] (:body c))]]
+              (list 'code (+ (long first-fn) (long id)) ni nf frame 0 0 (conj parameters '(pi 4))
                     (list 'do (vec (concat body [(ei '(st "u64" (il 4) (il 3))) '(x (ef (fst "f64" (adds (il 4) (i 8) 1) (fl 3)))) (ei '(st "u64" (adds (il 4) (i 16) 1) (fp 0)))
                                                  (ei (list 'st "u64" '(adds (il 4) (i 24) 1) (if sp '(alloca (i 0)) '(i 0)))) '(ret)])))))
             [(list 'entry main-fn)]))
@@ -491,5 +632,6 @@
 (defn code-op
   "The case's own function for the emitter, a core.code operation without the record's statements; with its operands' slots its parameters when
   CALLED."
-  [{:keys [body frame]} called]
-  (last (:forms (c/raise [(list 'code 0 ni nf frame 0 0 (if called '[(pi 0) (pi 1) (pi 2) (pf 0 0) (pf 1 0) (pf 2 0)] []) (list 'do (vec body)))] "templates.nodes" nil))))
+  [{:keys [body frame ret-f32 further]} called]
+  (last (:forms (c/raise [(list 'code 0 ni nf frame (if further 1 0) (or ret-f32 0) (if called parameters []) (list 'do (vec body)))] "templates.nodes" nil))))
+(defn callee-op "A callee as the emitter reads a function, for the frame its caller builds." [cl] (last (:forms (c/raise [(callee-code cl)] "templates.nodes" nil))))
