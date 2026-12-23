@@ -1378,17 +1378,10 @@
        (= 'bool s) (cond (some? c) (lit c t)
                          (int-t? t) {:e (list 'as (:e v) t) :t t :fx (:fx v)}
                          :else {:e (list 'as (list 'as (:e v) 'u8) t) :t t :fx (:fx v)})
+       ;; (rounded to f32 with no range check: FLT_MAX's decimal is above Float/MAX_VALUE's double, pr39228)
        (some? c) (cond
-                   (and (int-t? s) (int-t? t)) (lit (wrap-n c t) t)
-                   ;; rounded once to f32 with no range check: FLT_MAX's decimal is above Float/MAX_VALUE's double (pr39228)
-                   (float-t? t) (lit (cond (not= t 'f32) (double c)
-                                           ;; an integer rounded once, never through a double (C2R_FAULT f32-twice)
-                                           (and (integer? c) (not (fault? "f32-twice"))) (unchecked-double (.floatValue (biginteger c)))
-                                           :else (unchecked-double (unchecked-float (double c)))) t)
-                   (and (float-t? s) (int-t? t)) (let [d (double c)]
-                                                   (if (and (not (Double/isNaN d)) (< (Math/abs d) 9.0E18))
-                                                     (lit (wrap-n (long d) t) t)
-                                                     (machine! :float-constant (str "a float constant out of range " d))))
+                   (or (float-t? t) (and (int-t? t) (or (int-t? s) (float-t? s))))
+                   (lit (from-facts :float-constant #(facts/const-conv c (not (integer? c)) (case t f32 :f32 f64 :f64 (int-info t)))) t)
                    :else (machine! :type (str "a constant from " s " to " t)))
        ;; a float to an integer: c2r_rt's, cvttsd2si's rule (NaN and out of range the minimum, as ci; Rust's `as` saturates); a
        ;; narrow target through i32
@@ -1448,7 +1441,8 @@
   "A null pointer of type t: None for a function pointer, else `core::ptr::null_mut::<T>()`, its pointee named (a null pointer
   cast or compared as an address leaves T to no inference: rustc's E0282)."
   [t]
-  (if (fnp-t? t) 'None (list (list :turbofish 'core.ptr/null_mut (ty-form (:ptr t))))))
+  ;; (an array alone among generic arguments stands after :of: [A B] is a function's there, repr/rust's print-generic-args)
+  (if (fnp-t? t) 'None (let [x (ty-form (:ptr t))] (list (apply list :turbofish 'core.ptr/null_mut (if (vector? x) [:of x] [x]))))))
 
 (defn- reinterp
   "Form e of Rust type s read as Rust type t of the same size (a function pointer as another, as a pointer or as usize: Rust
@@ -1540,9 +1534,7 @@
                    {:e (apply list f (:e a) (:e b) (case h + ['false] - ['true] [])) :t t :fx (fx a b)})
       (and (some? (:c a)) (some? (:c b)) (int-t? t)) (lit (wrap-n (fold-int h (:c a) (:c b) t) t) t)
       (and (some? (:c a)) (some? (:c b)) (float-t? t))
-      (let [x (double (:c a)) y (double (:c b))
-            r (case h + (+ x y) - (- x y) * (* x y) / (/ x y) (machine! :operator (str h " on floats")))]
-        (lit (if (= t 'f32) (unchecked-double (unchecked-float r)) r) t))
+      (lit (facts/fold-float h (:c a) (:c b) (= t 'f32)) t)
       (float-t? t) {:e (apply list (rust-op h) (pair-e a b)) :t t :fx (fx a b)}
       ;; a shift by a constant: the count masked as ci masks it (Rust's << checks only the count)
       (and shift? (some? (:c b))) (let [[bits] (int-info t)]
@@ -2113,6 +2105,14 @@
 (defn- place-r "A place's Rust type: its C type's, or the pointee's where the unit gives the place no C type." [p]
   (or (:r p) (if (:t p) (rtype (:t p)) (machine! :shape "a place of no type"))))
 
+(defn- lowered
+  "Place P, reached through a pointer to C type T, marked when T's alignment is under its Rust type's, R (a typedef's `aligned(1)`: gcc
+  reads and writes it at any address): :cap that alignment, :una true, for una?. C2R_FAULT una-plain: not marked, the plain access
+  rustc's debug build stops at."
+  [p t r]
+  (let [al (when (map? t) (:talign (un t)))]
+    (if (and al r (< (long al) (long (ralign r))) (not (fault? "una-plain"))) (assoc p :cap (cap-of al (:cap p)) :una true) p)))
+
 (defn- extern-obj?
   "Whether a declaration's entry is a block-scope `extern` object (C23 6.2.2: the file-scope object of its name, no object of
   the block's): its place.local declares nothing, its uses the static's (777's H1)."
@@ -2250,7 +2250,7 @@
                       (:vplace arr) (let [vp (:vplace arr)]
                                       {:p (list :index (list '. (:p vp) 'v) (vix)) :t (:c.type (attrs op))
                                        :r (when-not (:c.type (attrs op)) (:vec (place-r vp))) :fx (fx vp i)
-                                       :cap (:cap vp) :local (:local vp) :static (:static vp) :unsafe (:unsafe vp) :smut (:smut vp) :rvalue (:rvalue vp)})
+                                       :cap (:cap vp) :una (:una vp) :local (:local vp) :static (:static vp) :unsafe (:unsafe vp) :smut (:smut vp) :rvalue (:rvalue vp)})
                       (vec-t? (:t arr)) {:p (list :index (list '. (:e arr) 'v) (vix)) :t (:c.type (attrs op))
                                          :r (when-not (:c.type (attrs op)) (:vec (:t arr))) :fx (fx arr i) :rvalue true}
                       ;; an array of size 0 (a flexible member, gcc's zero-length array): indexed through its address, as C
@@ -2266,7 +2266,7 @@
                                  (list 'as (:e (to-int i 'i64)) 'usize))]
                         (let [e {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
                                  :fx (fx arr i) :cap (:cap (:arr arr))
-                                 :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr)) :union (:union (:arr arr))
+                                 :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr)) :union (:union (:arr arr)) :una (:una (:arr arr))
                                  :vix (or (nil? (:c i)) (:vix (:arr arr)))}
                               ;; an element that may be one past the last, whose address alone is C's (flat.addr)
                               n (nth (place-r (:arr arr)) 2)
@@ -2276,13 +2276,13 @@
                           (if (:rvalue (:arr arr))
                             (let [e (assoc e :rvalue true)] (if (some place-cons (get *cons* (first (results op)))) e (read-place e)))
                             e)))
-                      (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true})
-                      (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true})
+                      (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 0)) (:ptr (:t arr))))
+                      (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 1)) (:ptr (:t i))))
                       :else (machine! :pointer "an index of no array or pointer")))
     "flat.deref" (let [[v] args]
                    (cond (:fnval v) v
                          (fnp-t? (:t v)) (assoc v :fnval true)
-                         (ptr-t? (:t v)) {:p (list '* (:e v)) :pe (:e v) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
+                         (ptr-t? (:t v)) (lowered {:p (list '* (:e v)) :pe (:e v) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true} (or (:c.type (attrs op)) (operand-to op 0)) (:ptr (:t v)))
                          :else (machine! :pointer "a dereference of no pointer")))
     "place.member" (let [[v] args
                          {:keys [f t union bit cap] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
@@ -2323,14 +2323,14 @@
                                           m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))
                                           mt (c-member (:of v) nm)]
                                       (assoc (read-place (volatile-if (qualified? mt :volatile)
-                                                                      {:p (dot (list '* (:e v)) (if (seq via) (conj (mapv :f via) (:f m)) (:f m)))
+                                                                      (lowered {:p (dot (list '* (:e v)) (if (seq via) (conj (mapv :f via) (:f m)) (:f m)))
                                                                        :cap (reduce cap-of nil (map #(get @(:spacked *p*) (:struct %)) (cons r0 (map :r via))))
-                                                                       :r (:r m) :fx (:fx v) :unsafe true :atomic (qualified? mt :atomic)}))
+                                                                       :r (:r m) :fx (:fx v) :unsafe true :atomic (qualified? mt :atomic)} (:of v) (:ptr (:t v)))))
                                              :of (points-to mt))))
                                   (assoc v :of (operand-to op 0)) (butlast names))]
                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
                     (let [{:keys [f t bit cap] mr :r} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
-                      (cond-> {:p (dot (list '* (:e v)) f) :t t :r (or (:r bit) mr) :cap cap :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
+                      (cond-> (lowered {:p (dot (list '* (:e v)) f) :t t :r (or (:r bit) mr) :cap cap :fx (:fx v) :unsafe true} (or (:of v) (operand-to op 0)) (:ptr (:t v))) bit (assoc :bit bit))))
     ;; GNU's __real__ and __imag__ (818-D2): the complex place's or value's part (ci's builder's, the real part first)
     "num.part" (let [[v] args
                      r (if (:p v) (place-r v) (:t v))
@@ -2385,6 +2385,15 @@
   [p]
   (and (:cap p) (not (:bit p)) (< (long (:cap p)) (long (ralign (place-r p)))) (not (fault? "volatile-aligned"))))
 
+(defn- una? "Whether place p, no volatile's, stands under its type's alignment behind a pointer to a type whose alignment is lowered (lowered)." [p]
+  (and (:una p) (not (:vol p)) (not (:bit p)) (< (long (:cap p)) (long (ralign (place-r p))))))
+(defn- una-place
+  "Place p of una? as the one field of a c2r_rt::Unaligned<T> (packed, alignment 1) at its address, read and written as any place: no
+  ptr::read_unaligned, whose body rust-front's pack of core lacks."
+  [p mut]
+  (let [a (if (and (:pe p) (= (:p p) (list '* (:pe p)))) (:pe p) (list '&raw mut (:p p)))]
+    (list '. (list '* (list 'as a (list (if (= mut 'const) '*const '*mut) (align-wrap "Unaligned" (place-r p))))) 0)))
+
 (defn- vol-read
   "The read_volatile of place p, once: its type named when it is a pointer (rustc infers *const from an address wanted, E0308 for
   what a `*mut` holds; C2R_FAULT volatile-infer: not named); a split? one's as c2r_rt::Unaligned<T>, a packed struct of
@@ -2420,6 +2429,7 @@
                       (unit? p) (in-unsafe (list (:vget (:bit p)) (list 'core.ptr/read_volatile (unit-ptr p 'const))))
                       (:vol p)
                       (in-unsafe (let [r (vol-read p)] (if (:bit p) (list (:get (:bit p)) r) r)))
+                      (una? p) (in-unsafe (una-place p 'const))
                       ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
                       (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
                       ;; a bit-field: its getter on its run's bytes (a copy)
@@ -2472,6 +2482,7 @@
                 (:vol p)
                 (list 'core.ptr/write_volatile (volatile-of p 'mut)
                       (if (:bit p) (list (:set (:bit p)) (list 'core.ptr/read_volatile (volatile-of p 'const)) e) e))
+                (una? p) (list '= (una-place p 'mut) e)
                 (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
                 (:bit p) (list '= (:p p) (list (:set (:bit p)) (:p p) e))
                 (:cell p) (list '.set (:p p) e)
@@ -2565,7 +2576,7 @@
           pe? (and (:pe p) (= (:p p) (list '* (:pe p))))
           f (if pe? (:pe p) (list '&raw 'mut (:p p)))]
       [(list 'let q (if (and (:unsafe p) (not pe?)) (in-unsafe f) f))
-       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true :cap (:cap p)} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))]))))
+       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true :cap (:cap p)} (:una p) (assoc :una true) (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))]))))
 
 (defn- bind-value
   "Item 481's last commit (the re-check's finding 1): a value with effects bound first (`let vN = v;`), as gcc 15.2 and ci
@@ -3629,6 +3640,10 @@
                           ;; item 481: the exact fold and the run time agree)
                           (and (f80-t? t) (number? (cs/undatum (:value a))) (not (fault? "f80-fold"))) (f80-of (cs/undatum (:value a)) (res-ld a))
                           (and (cplx-t? t) (#{'* '/} h) (cplx-folded a t (fx x y))) (cplx-folded a t (fx x y))
+                          ;; a static initializer's NaN: the checker folds one there alone, gcc's, positive (op-corners-1223;
+                          ;; C2R_FAULT nan-static: the run time's)
+                          (let [v (cs/undatum (:value a))] (and (float-t? t) (float? v) (Double/isNaN (double v)) (not (fault? "nan-static"))))
+                          (lit (cs/undatum (:value a)) t)
                           :else (binary h x y t)))
       "num.unary" (let [[x] args h (un (:c.head a)) t (scalar-t (:c.type a))]
                     (if (cplx-t? t)
@@ -3874,31 +3889,33 @@
       ;; (an init's object with a cleanup, the kernel's scoped guards: the loop its scope)
       (enclose (conj (vec init) loop-form)))))
 
+(defn- case-consts "A case label's constant, or a range's two." [l]
+  (vec (for [r (regions l)]
+         (let [;; (SPEC §15.20) a constant the checker evaluated and the translator does not fold (the kernel's
+               ;; _IOC, a conditional on sizeof): the checker's value
+               cv (when-not (fault? "case-value")
+                    (some-> (last (region-ops r)) operands first (->> (get *prod*)) attrs :value cs/undatum))
+               [s v] (if (integer? cv) [nil {:c cv}] (value-of-region r))]
+           (when (seq s) (machine! :shape "a case label with statements"))
+           (when-not (some? (:c v)) (machine! :shape "a case label of no constant"))
+           (:c v)))))
+
 (defn- case-pats
   "A group's labels as patterns of Rust type t, or :default."
   [labels t]
   (vec (for [l labels]
          (if (= "scf.default" (oname l))
            :default
-           (let [vals (for [r (regions l)]
-                        (let [;; (SPEC §15.20) a constant the checker evaluated and the translator does not fold (the kernel's
-                              ;; _IOC, a conditional on sizeof): the checker's value
-                              cv (when-not (fault? "case-value")
-                                   (some-> (last (region-ops r)) operands first (->> (get *prod*)) attrs :value cs/undatum))
-                              [s v] (if (integer? cv) [nil {:c cv}] (value-of-region r))]
-                          (when (seq s) (machine! :shape "a case label with statements"))
-                          (when-not (some? (:c v)) (machine! :shape "a case label of no constant"))
-                          (lit-form (wrap-n (:c v) t) t)))]
+           (let [vals (mapv #(lit-form (wrap-n % t) t) (case-consts l))]
              (if (= 2 (count vals)) (list '..= (first vals) (second vals)) (first vals)))))))
 
 (defn- or-pat [ps] (if (= 1 (count ps)) (first ps) (apply list (symbol "|") ps)))
 
 (defn- switch-type
-  "The Rust type of a switch over a value of type t with these labels: C promotes the value, so a char's with a case no char holds
-  (255 of a signed one) is an i32's, else that case would be another's (-1): core-diff-1223. C2R_FAULT switch-narrow: t."
+  "The Rust type of a switch over a value of type t with these labels: t, or i32 where C's promotion shows (facts/switch-promoted?)."
   [t labels]
   (cond (= 'bool t) 'i32
-        (and (contains? '#{i8 u8 i16 u16} t) (not (fault? "switch-narrow")) (not= (case-pats labels t) (case-pats labels 'i32))) 'i32
+        (and (contains? '#{i8 u8 i16 u16} t) (let [[bits s] (int-info t)] (facts/switch-promoted? bits s (mapcat case-consts (remove #(= "scf.default" (oname %)) labels))))) 'i32
         :else t))
 
 (defn- switch-stmts [op]
@@ -5122,7 +5139,7 @@
   "CR4b's rule for gcc's N-bit bit-fields (§14.10, arbace.kernel.cfacts' nbit-uses!): such a field (over 32 bits of a 64-bit
   type) is read and written as its declared type, sound only where its N-bit arithmetic cannot show; any other use not yet."
   [op]
-  (when (some (fn [rec] (and (map? rec) (some #(and (:bits %) (> (long (:bits %)) 32)) (:members rec)))) (vals (:recs *p*)))
+  (when (:nbits? *p*)
     (from-facts :bit-field #(facts/nbit-uses! (facts/walk op)))))
 
 (defn- alloca-exits
@@ -6038,17 +6055,32 @@
         [bits] (int-info t)
         fpe '(unsafe (raise 8) (abort))
         mn (fn [t] (list 'as (list :lit (.shiftLeft (biginteger 1) (int (dec (long (first (int-info t)))))) (symbol (str "u" (subs (str t) 1)))) t))]
-    (case op
-      ("sdiv" "srem")
+    (cond
+      ;; __int128's (op-corners-1223): libgcc's __divti3 and __modti3, crt's Div and Rem, trap for a zero divisor alone, the least
+      ;; value by -1 itself, its remainder 0. C2R_FAULT i128-trap: SIGFPE there, as a narrower type's
+      (and (= t 'i128) (#{"sdiv" "srem"} op) (not (fault? "i128-trap")))
       (list 'pub 'fn (symbol h) ['a t 'b t] '-> t
-            (list 'if (list '|| '(== b 0) (list '&& (list '== 'a (mn t)) '(== b -1))) fpe)
-            (list (if (= op "sdiv") '/ '%) 'a 'b))
-      ("udiv" "urem")
-      (list 'pub 'fn (symbol h) ['a t 'b t] '-> t (list 'if '(== b 0) fpe) (list (if (= op "udiv") '/ '%) 'a 'b))
-      "f2i"
-      (let [lim (Math/pow 2.0 (double (dec (long bits))))]
+            (list 'if '(== b 0) fpe)
+            (if (= op "sdiv") '(if (== b -1) (.wrapping_neg a) (else (/ a b))) '(if (== b -1) 0 (else (% a b)))))
+      ;; a double to a 128-bit integer as crt's WFromFloat64: saturated, as Rust's `as`, but a NaN its sign's infinity.
+      ;; C2R_FAULT f2i-i128: cvttsd2si's rule at 2^127, which loses unsigned __int128's upper half
+      (and (= op "f2i") (= 128 (long bits)) (not (fault? "f2i-i128")))
+      (let [big (if (= t 'i128) (list 'as (list :lit (.subtract (.shiftLeft (biginteger 1) 127) BigInteger/ONE) 'u128) t) '(! (:lit 0 u128)))]
         (list 'pub 'fn (symbol h) ['x 'f64] '-> t
-              (list 'if (list '|| '(!= x x) (list '>= 'x lim) (list '< 'x (- lim))) (mn t) (list 'else (list 'as 'x t))))))))
+              (list 'if '(!= x x) (list 'return (list 'if '(!= (>> (.to_bits x) 63) 0) (if (= t 'i128) (mn t) '(:lit 0 u128)) (list 'else big))))
+              (list 'as 'x t)))
+      :else
+      (case op
+        ("sdiv" "srem")
+        (list 'pub 'fn (symbol h) ['a t 'b t] '-> t
+              (list 'if (list '|| '(== b 0) (list '&& (list '== 'a (mn t)) '(== b -1))) fpe)
+              (list (if (= op "sdiv") '/ '%) 'a 'b))
+        ("udiv" "urem")
+        (list 'pub 'fn (symbol h) ['a t 'b t] '-> t (list 'if '(== b 0) fpe) (list (if (= op "udiv") '/ '%) 'a 'b))
+        "f2i"
+        (let [lim (Math/pow 2.0 (double (dec (long bits))))]
+          (list 'pub 'fn (symbol h) ['x 'f64] '-> t
+                (list 'if (list '|| '(!= x x) (list '>= 'x lim) (list '< 'x (- lim))) (mn t) (list 'else (list 'as 'x t)))))))))
 
 (defn- trap
   "Where C ends the program (a trap, a division by zero in the kernel's profile): a panic, the crate's handler's; in an object
@@ -6887,7 +6919,7 @@
                                                                     (and (contains? ga "weak") (not (contains? ga "alias"))
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
-                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
+                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :nbits? (boolean (some #(some (fn [m] (and (:bits m) (> (long (:bits m)) 32))) (:members %)) (filter map? (vals recs)))) :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
