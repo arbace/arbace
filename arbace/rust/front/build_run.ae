@@ -965,7 +965,10 @@
                                       :else nil)))
                              cv (or iv
                                     (when (and fd *const-call*)
-                                      (*const-call* fd (nth ft 2) (mapv operand cargs))))]
+                                      (*const-call* fd (nth ft 2) (mapv operand cargs)))
+                                    ;; rust-diff-1223: the program's own const fn, by its definition's number
+                                    (when (and target *const-call* (vector? ft) (= :fndef (first ft)) (number? (second ft)))
+                                      (*const-call* (second ft) (nth ft 2) (mapv operand cargs))))]
                          (if cv
                            (do (swap! env assoc (loc-of dest) (assoc cv :ty (local-ty (loc-of dest))))
                                (recur target (conj seen bi)))
@@ -5114,7 +5117,7 @@
                     ;; built as make_shim does (C6's mono/fnptr-shim-instance, closure-shim-instance, clone-shim-instance), judged
                     ;; against the record's shim of its symbol (pack-compare) and taken when equal, else the record's with the
                     ;; difference named (`record-kept NAME (KIND ..)`); (c) the glue of their drops (glue-more)
-                    rounds (when (or (seq glue-shims) (seq core-insts))
+                    rounds (when (or (seq glue-shims) (seq core-insts) record-less?)
                              ;; (a local closure in a shim's types written as the record writes it: `(closure "main::{closure#2}" ..)`,
                              ;; as plan-run's instances take them, its upvars known: closure-run-bindings)
                              (with-bindings (assoc (closure-run-bindings facts closure-form)
@@ -5138,7 +5141,7 @@
                                                                   (assoc r :promoted-bodies (into {} (for [[kk pb] (get st lp) :when (and (str/starts-with? kk pre) (not (:error pb)))]
                                                                                                        [(:promoted pb) pb]))))))
                                                             b)))
-                                     shim-seen (java.util.HashSet.)
+                                     shim-seen (java.util.HashSet. ^java.util.Collection (vec (keep :sym plan-shims)))
                                      shim-kinds #{"fnptr-shim" "closure-once-shim" "vtable-shim" "clone-shim"}
                                      ;; (a library constant's exported body, each def once, under plan-run's bindings as lib-unit's in-lib
                                      ;; gives them: const-operand-bodies' lookup)
@@ -5157,15 +5160,20 @@
                                      ;; (RF_ROUNDS_TRACE=1: each round's roots and drop shims' calls, `debug rounds K ..` lines)
                                      trace? (System/getenv "RF_ROUNDS_TRACE")
                                      shim-of (fn [[d args sym kind]]
-                                               (let [rec (get by-sym sym)]
-                                                 (when (and rec (str/starts-with? (str (:instance rec)) "Shim(") (.add shim-seen sym))
+                                               ;; (rust-diff-1223: with no record nothing judges a shim: the closures' as `&dyn Fn` or a
+                                               ;; function pointer takes them, which left the module without them, refused)
+                                               (let [rec (if record-less? {:name (str d (pr-str args)) :symbol sym} (get by-sym sym))]
+                                                 (when (and rec (or record-less? (str/starts-with? (str (:instance rec)) "Shim(")) (.add shim-seen sym))
                                                    (let [b (try (:body (case kind
                                                                          "fnptr-shim" (mono/fnptr-shim-instance n d args)
                                                                          "clone-shim" (mono/clone-shim-instance n args)
                                                                          (mono/closure-shim-instance n kind args)))
                                                                 (catch Throwable e (swap! lines conj (str "record-kept " (:name rec) " (the " kind ": " (why e) ")")) nil))
-                                                         k (when b (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
+                                                         k (when (and b (not record-less?)) (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
                                                      (cond (nil? b) nil
+                                                           record-less?
+                                                           (do (swap! lines conj (str "shim " kind " " (:name rec) " (built natively, unjudged)"))
+                                                               {:rec rec :def d :args args :body b :kind kind :sym sym :plan true})
                                                            (pack-equal? (first k))
                                                            (do (swap! lines conj (str "pack-compare-shim " (name (first k)) " " kind " " (:name rec) " " (pr-str args)))
                                                                {:rec rec :def d :args args :body b :kind kind :sym sym})
@@ -5229,7 +5237,7 @@
                     core-insts (or (:insts rounds) core-insts)
                     glue-shims (into (vec glue-shims) (:glues rounds))
                     shim-items (into plan-shims (:shims rounds))
-                    core-f (when (or (seq core-insts) (seq glue-shims))
+                    core-f (when (or (seq core-insts) (seq glue-shims) (seq shim-items))
                              (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts)) mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
                                        mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
                                        build/*closure-tys* (merge build/*closure-tys* (:closure-upvars facts))]
@@ -5266,6 +5274,8 @@
                                                                                                (re-find #"::\{constant#\d+\}$" (str nm)))))))]
                                             [(str "const " nm) b]))
                     const-by-def (into {} (for [[_ b _] bodies :when (and b (= :const (:kind b)) (number? (:id (:def b))))] [(:id (:def b)) b]))
+                    ;; rust-diff-1223: the program's functions a constant calls
+                    fn-by-def (into {} (for [[_ b _] bodies :when (and b (number? (:id (:def b))) (#{"Fn" "AssocFn"} (str (:kind (:def b)))))] [(:id (:def b)) b]))
                     ;; K2 (G8): an inline const of a `const _` item by its owner's id where the text is several's (two `const _`
                     ;; items' `_::{constant#0}`, rustc's own text for both: its disambiguator printed only when verbose)
                     anon-by-owner (into {} (for [[t bs] (group-by first (for [[nm b _] bodies :when (and b (= :anon-const (:kind b)) (number? (:id (:def b))))]
@@ -5313,10 +5323,13 @@
                                             call (fn [cd targs vals]
                                                    (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                      (swap! lines conj (str "ctfe wanted " cd)))
-                                                   (when-let [e (and (< @depth 4) (get (ctfe-core-map) cd))]
+                                                   (when-let [e (and (< @depth 4) (if (number? cd) (get fn-by-def cd) (get (ctfe-core-map) cd)))]
                                                      (swap! depth inc)
                                                      (try (binding [*arg-values* vals]
-                                                            (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil nil local-const true))
+                                                            (eval-promoted (if (number? cd)
+                                                                             (let [as (vec (remove c/region? targs))]
+                                                                               (if (empty? as) e (mono/instantiate-runtime n e as)))
+                                                                             (:body (ctfe-instance e (vec targs)))) nil nil nil nil nil nil local-const true))
                                                           (catch Throwable x
                                                             (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" cd (.getMessage x))))
                                                             nil)
