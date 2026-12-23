@@ -7,8 +7,9 @@
 #   managed-wasm run [--only LIST]     LIST's scripts (default test/core/kernel/managed-wasm.txt: lines under the testsuite, or
 #                                      test/... and .tmp/... of the checkout) run by the compiled driver and by the evaluator's
 #                                      (waicore): each row's verdict the same, else status 1; MANAGEDC_MUTANT=NAME a fault
-#   managed-wasm sample                run, then the control: the mutant wasm-k32 (an i32 constant one more) over
-#                                      wasm-run-sample.wast must give other verdicts (the compiled units are what runs)
+#   managed-wasm sample                run, then the controls: the mutant wasm-k32 (an i32 constant one more) over
+#                                      wasm-run-sample.wast, wasm-any-tag and wasm-ref-bare over managed-wasm-exc.wast must
+#                                      each give other verdicts (the compiled units are what runs, their handlers)
 #   managed-wasm census [--only LIST]  each unit of LIST's scripts: compiled, or refused by name (nothing built)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -102,13 +103,20 @@ case ${1:-} in
   sample)
     mw_run run "$root/test/core/kernel/managed-wasm.txt"; rc=0
     [ "$(cat "$out/run/bad")" = 0 ] || { echo "   FAIL the compiled driver's verdicts not the evaluator's"; rc=1; }
-    echo test/core/kernel/wasm-run-sample.wast > "$out/control.txt"
-    mw_run control "$out/control.txt" wasm-k32
-    if [ "$(cat "$out/control/bad")" -gt 0 ]; then echo "   ok   the mutant wasm-k32 gives $(cat "$out/control/bad") other verdicts"
-    else echo "   FAIL the mutant wasm-k32 gives the evaluator's verdicts: the compiled units do not run"; rc=1; fi
-    rm -rf "$out/control"
+    # the controls: each mutant over the script that reaches it must give other verdicts
+    while read -r mut script why; do
+      echo "test/core/kernel/$script" > "$out/control.txt"
+      mw_run control "$out/control.txt" "$mut"
+      if [ "$(cat "$out/control/bad")" -gt 0 ]; then echo "   ok   the mutant $mut gives $(cat "$out/control/bad") other verdicts"
+      else echo "   FAIL the mutant $mut gives the evaluator's verdicts ($why)"; rc=1; fi
+      rm -rf "$out/control"
+    done <<'CONTROLS'
+wasm-k32 wasm-run-sample.wast the compiled units do not run
+wasm-any-tag managed-wasm-exc.wast a catch takes another tag's exception
+wasm-ref-bare managed-wasm-exc.wast throw_ref drops the payload
+CONTROLS
     [ $rc = 0 ] && echo "managed-wasm sample: passed" || echo "managed-wasm sample: FAILED"
     exit $rc ;;
   census) shift; mw_census "$@" ;;
-  *) sed -n '2,12p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,13p' "$0" >&2; exit 2 ;;
 esac

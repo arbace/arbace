@@ -5,27 +5,28 @@
 
 
 
-(go/type Throw "Throw carries an exception through a compiled function's Go frames to its Guard.\n" (struct ^{:tag (* wai/Exn)} E))
-
-(go/type Body "Body is a compiled function's code: its locals in the machine's slots at fp, its results left at fp.\n" (func [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp] []))
+(go/type Body "Body is a compiled function's code: its locals in the machine's slots at fp, its results left at fp; an exception thrown\nout of it returned, nil else (CR11-W51 (b): a status, tested after each call).\n" (func [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp] [(* wai/Exn)]))
 
 
-(go/func Guard "Guard runs a compiled function as wai's machine runs a translated one (wai.NativeFn): its locals past the parameters zeroed,\nan exception its Body throws returned.\n" [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp ^int np ^int nl ^int size ^Body b] :results [^{:tag (* wai/Exn)} e]
-  (defer ((fn []
-        (when [x (recover)] (!= x nil)
-          (when [(values t ok) (assert (* Throw) x)] ok
-            (set! e (.-E t))
-            (return))
-
-          (panic x)))))
-
+(go/func Guard "Guard runs a compiled function as wai's machine runs a translated one (wai.NativeFn): its locals past the parameters zeroed,\nthe exception its Body returns returned.\n" ^{:tag (* wai/Exn)} [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp ^int np ^int nl ^int size ^Body b]
   (.X_ensure m (+ fp size 16))
   (let [st (.X_stack m)]
     (for [i np] (< i nl) (inc! i)
       (aset st (+ fp i) (lit wai/V))))
 
-  (b m f fp)
-  (return nil))
+  (b m f fp))
+
+
+(go/func NoExn "NoExn is no exception: a try's variable before anything is thrown.\n" ^{:tag (* wai/Exn)} [] nil)
+
+(go/func Catches "Catches is whether exception e is of tag t of f's instance (a catch's test).\n" ^bool [^{:tag (* wai/Func)} f ^int t ^{:tag (* wai/Exn)} e] (== (aget (.-Tags (.-Inst f)) t) (.-Tag e)))
+
+(go/func Val "Val is the i-th value e carries.\n" ^wai/V [^{:tag (* wai/Exn)} e ^int i] (aget (.-Vals e) i))
+
+(go/func Ref "Ref is e as an exnref (catch_ref, catch_all_ref).\n" ^wai/V [^{:tag (* wai/Machine)} m ^{:tag (* wai/Exn)} e] (.ExnRef m e))
+
+(go/func Bare "Bare is e without the values it carries (the target's mutant wasm-ref-bare: a throw_ref that drops the payload).\n" ^{:tag (* wai/Exn)} [^{:tag (* wai/Exn)} e]
+  (addr (lit wai/Exn :Tag (.-Tag e))))
 
 
 (go/func Get "Get is the value of slot i (a local) of the frame at fp.\n" ^wai/V [^{:tag (* wai/Machine)} m ^int i] (aget (.X_stack m) i))
@@ -54,20 +55,18 @@
 (go/func RefFn "RefFn is the callee of call_ref.\n" ^{:tag (* wai/Func)} [^{:tag (* wai/Machine)} m ^wai/V v] (.RefTarget m v))
 
 
-(go/func Call "Call calls g by wai's convention, its arguments at the frame's fp+size: its nr results, an exception thrown on.\n" ^{:tag (slice wai/V)} [^{:tag (* wai/Machine)} m ^int fp ^int size ^{:tag (* wai/Func)} g ^int nr & ^{:tag (slice wai/V)} args]
+(go/func Call "Call calls g by wai's convention, its arguments at the frame's fp+size, its results left there: the exception thrown out of\nit, nil else.\n" ^{:tag (* wai/Exn)} [^{:tag (* wai/Machine)} m ^int fp ^int size ^{:tag (* wai/Func)} g ^int nr & ^{:tag (slice wai/V)} args]
   (let [base (+ fp size)
       n (len args)]
     (.X_ensure m (+ base n nr 16))
     (copy (subslice (.X_stack m) base _) args)
     (when (!= (.-Host g) nil)
-      (return (.HostCall m g args (+ base n))))
+      (let [rs (.HostCall m g args (+ base n))]
+        (.X_ensure m (+ base (len rs) 16))
+        (copy (subslice (.X_stack m) base _) rs)
+        (return nil)))
 
-    (when [e (.X_run m g base)] (!= e nil)
-      (panic (addr (lit Throw :E e))))
-
-    (let [rs (make (slice wai/V) nr)]
-      (copy rs (subslice (.X_stack m) base _))
-      rs)))
+    (.X_run m g base)))
 
 
 (go/func Tail "Tail leaves a tail call of g to wai's machine (its arguments at the frame's fp); the compiled function returns then.\n" [^{:tag (* wai/Machine)} m ^int fp ^{:tag (* wai/Func)} g & ^{:tag (slice wai/V)} args]
@@ -132,24 +131,21 @@
 
           (addr (lit Op :s s :na (len (.-args o)) :n (.-n c) :rs rs)))))))
 
-(go/method Run "Run runs the step at the scratch frame fp (above the compiled frame's slots): its results, an exception thrown on.\n" ^{:tag (slice wai/V)} [^{:tag (* Op)} o ^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp & ^{:tag (slice wai/V)} args]
+(go/method Run "Run runs the step at the scratch frame fp (above the compiled frame's slots), its results left in its slots (R): the\nexception it throws, nil else.\n" ^{:tag (* wai/Exn)} [^{:tag (* Op)} o ^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp & ^{:tag (slice wai/V)} args]
   (.X_ensure m (+ fp (.-n o) 16))
   (copy (subslice (.X_stack m) fp _) args)
   (switch [r ((.-s o) m f fp)] r
     (case [thrown]
       (let [e curExn]
         (set! (values curExn curSkip) (values nil 0))
-        (panic (addr (lit Throw :E e)))))
+        (return e)))
     (case [next])
     (default
       (wai/X_trap (fmt/Sprintf "corewasm: a compiled operation's step gave %d" r))))
 
-  (let [st (.X_stack m)
-        rs (make (slice wai/V) (len (.-rs o)))]
-    (range [i s (.-rs o)]
-      (aset rs i (aget st (+ fp s))))
+  nil)
 
-    rs))
+(go/method R "R is Run's i-th result, its scratch frame at fp.\n" ^wai/V [^{:tag (* Op)} o ^{:tag (* wai/Machine)} m ^int fp ^int i] (aget (.X_stack m) (+ fp (aget (.-rs o) i))))
 
 
 (go/func Sel "Sel is select's value.\n" ^wai/V [^bool c ^wai/V a ^wai/V b]

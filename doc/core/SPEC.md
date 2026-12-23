@@ -25000,8 +25000,8 @@ D assigns the label's variables and breaks to it or continues it. A `br_table` i
 **A function** is two Go functions over wai's machine:
 - `bI`, its body. A local is the frame's slot `fp+i` (`cw.Get`, `cw.Put`), the results are written from `fp` on, and a scratch
   frame for what the evaluator runs sits above the function's slots.
-- `nI`, a `wai.NativeFn`. It zeroes the locals past the parameters and runs `bI` under `cw.Guard`, which turns a Wasm
-  exception (`cw.Throw`, a Go panic) into the `*wai.Exn` wai's machine expects.
+- `nI`, a `wai.NativeFn`. It zeroes the locals past the parameters and runs `bI` (`cw.Guard`); `bI` returns the `*wai.Exn`
+  thrown out of it, the status wai's machine expects (CR11-W51 (b)).
 
 The package's `init` registers the `nI`s by defined function index under the module's SHA-256 (`wai.RegisterAOT`), as w2g's
 packages do. So wai's machine runs a compiled function wherever it would run the module's code: a call from another module,
@@ -25022,7 +25022,7 @@ an export's invocation, a table's indirect call.
 
 **Refused, by name**, so the unit runs on the evaluator (the driver is given it, as the evaluator's driver is given every
 unit) and is counted:
-- an exception's handler (`dc.prompt`, `dc.abort`, `dc.capture`, `dc.resume`, `dc.wind`: CR11-W51);
+- a legacy `try`, `rethrow` and `delegate`, and a continuation (`dc.capture`, `dc.resume`, `dc.wind`: CR11-W51);
 - a `v128` constant;
 - a branch on a descriptor's cast (`br_on_cast_desc_eq`), and an operation with regions the target has no rule for.
 
@@ -25065,18 +25065,34 @@ non-reference import from W50 would cost one test in the harness. It was not mad
 
 **Not built:**
 - The link between the flat program and the managed side beyond CR11-W50's refusal (above).
-- Exceptions in compiled code (CR11-W51).
+- A legacy `try` in compiled code (CR11-W51).
 - `v128` (SIMD stays the evaluator's leaves).
 - A measurement of speed.
 - A gate step.
 
 ### 32.51 Decisions (Wasm; not ruled: what is built carries the recommended option)
 
-**CR11-W51: an exception's handler in a compiled unit.**
-- (a) **The unit refused by name and run on the evaluator, built.** A throw out of compiled code is a Go panic of
-  `cw.Throw`, which `cw.Guard` returns to wai as its `*Exn`, so a compiled function can throw and be thrown through.
-- (b) A handler as a deferred `recover` around its block, with the labels it passes counted as the evaluator's `curSkip`.
-- *Recommended: (a) until a measurement asks for (b).*
+**CR11-W51: an exception's handler in a compiled unit** (step 2 refused the unit, so that one handler sent its whole module back
+to the evaluator; wasm-managed-exc-1223 compiles try_table, throw and throw_ref).
+- (a) A Go panic: a throw panics, a handler is a deferred `recover` around its block, and every compiled function's entry
+  recovers the panic into the `*wai.Exn` wai's machine expects. Go cannot break to a label from inside a function literal, so a
+  handler's block would be a closure whose exits come back as codes.
+- (b) **A status, built:** a compiled body returns the `*wai.Exn` thrown out of it, nil else; each call (`cw.Call`) and each of
+  the evaluator's steps (`Op.Run`) gives its status, tested at once. A throw inside a `try_table` sets the try's variable and
+  leaves its labelled block (`break`); after the block the catches are tested in order (`cw.Catches`: the tag of the
+  instance), each going to its label with the exception's values and, for `catch_ref` and `catch_all_ref`, its exnref; none
+  taken, the exception goes on to the next try around, or out of the function. `throw` and `throw_ref` are wai's, through
+  the evaluator's step (a leaf). A legacy `try`, `rethrow` and `delegate` stay refused by name.
+- **The measure** (the common path, a call that throws nothing; bt.wast, 3 interleaved rounds each, 2026-12-23, load about 6):
+  the panic convention as step 2 built it, 2.634, 2.699, 2.729 s; the status, 1.652, 1.661, 1.666 s. Part of that is the
+  result slices the status convention also drops (results read from the callee's frame). The status alone against the status
+  with a deferred recover in each entry (the panic convention's cost on a call that throws nothing): 1.917, 2.065, 1.852 s
+  against 2.052, 2.457, 1.944 s, a median 1.917 against 2.052 (7 %).
+- *Recommended: (b).*
+- **The rows:** try_table.wast, throw.wast, throw_ref.wast, tag.wast and wasm-run-sample.wast, 455 rows, 0 other than the
+  evaluator's (22 units compiled, 1 refused for a `v128` constant). test/core/kernel/managed-wasm-exc.wast's two cases
+  (a `catch_ref` thrown on by `throw_ref`, two catches of two tags) catch the target's mutants `wasm-ref-bare` and
+  `wasm-any-tag`, each in `managed-wasm sample`.
 
 **CR11-W52: an operation the compiled side writes no code for.**
 - (a) **The evaluator's step, loaded from the operation's text by corewasm's loader and run in a scratch frame, built.** One
