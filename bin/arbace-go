@@ -1594,9 +1594,17 @@ gate_miss() {
     echo "arbace-go: the cached executables (built meanwhile by another run, key ${key:0:12})"
     return 0
   fi
+  # seed-audit-1223: the store is shared and its key is the checkout's files alone, so nothing else may reach a build kept there:
+  # no variable that changes the build outside the key, no other toolchain of the same VERSION, no source edited meanwhile
+  local v s=() key1
+  for v in "${first_env_vars[@]}" ARBACE_AOT ARBACE_AOT_ONEPASS ARBACE_GO_SYMBOLS J2G_GO_EXE REPR_GO_EXE; do [ -z "${!v:-}" ] || s+=("$v"); done
+  [ ${#s[@]} = 0 ] || { echo "arbace-go: --gate-build: ${s[*]} set, which the build depends on and its key does not hold: nothing built" >&2; return 1; }
+  (. "$root/bin/lib/seed-go.bash" && seed_go_toolchain_check) > "$discard" || { echo "arbace-go: --gate-build: not the pinned toolchain: nothing built" >&2; return 1; }
   echo "arbace-go: building the executables (key ${key:0:12})"
   arches=amd64 build 2>&1 || return 1
   arches=amd64 build_tests 2>&1 || return 1
+  key1=$(gate_key)
+  [ "$key1" = "$key" ] || { echo "arbace-go: --gate-build: its inputs changed during the build (key ${key:0:12}, now ${key1:0:12}): not kept" >&2; return 1; }
   out=$cache.tmp.$$
   rm -rf "${out:?}"
   # every copy is checked: an incomplete directory with a valid key file would count as a hit for ever (N4)
@@ -1742,7 +1750,10 @@ fixpoint() {
   # the tree the builds read (queue 132): only a checkout with no change, staged, unstaged or untracked, when the builds
   # begin and when they end may vouch for G3 below; git describe --dirty sees no untracked file, which the builds' directory
   # scans take in, and a change committed after the builds makes the version fixpoint.edn names another commit than --make's
-  local dirty0
+  # (seed-audit-1223: and at one commit: a commit or a checkout during the builds leaves both ends clean, and the version map
+  # taken at the end then named a commit G3 was not built from)
+  local dirty0 head0 head1
+  head0=$(git -C "$root" rev-parse HEAD 2>&1)
   dirty0=$(git -C "$root" status --porcelain --untracked-files=all 2>&1) || dirty0="git status failed: $dirty0"
   rm -rf "$fp"
   mkdir -p "$fp"
@@ -1793,6 +1804,8 @@ fixpoint() {
     v=$(arbace_version "$root") || return 1
     echo "the Go-hosted fixpoint (bin/arbace-go --fixpoint): G3, j2g and repr/go on G2, G2 built by G1, G1 by the host executable" > "$fp/g3/printed-by"
     dirty1=$(git -C "$root" status --porcelain --untracked-files=all 2>&1) || dirty1="git status failed: $dirty1"
+    head1=$(git -C "$root" rev-parse HEAD 2>&1)
+    [ "$head0" = "$head1" ] || dirty1="HEAD moved during the builds, $head0 to $head1${dirty1:+; $dirty1}"
     if [ -z "$dirty0" ] && [ -z "$dirty1" ]; then
       printf '{:holds true :g3-sha256 "%s" :version %s}\n' "$(sha256sum < "$fp/g3/amd64/arbace" | cut -c1-64)" "$v" > "$fp/g3/fixpoint.edn"
       echo "fixpoint: holds (G2 = G3)"
