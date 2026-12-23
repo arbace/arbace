@@ -1876,7 +1876,11 @@
                     (rollback! s)
                     (when ok
                       (when *obligations* (swap! *obligations* conj [:trait [tr targs]]))
-                      [:fndef def (into targs (drop (count targs) (fresh-args def)))]))))))]
+                      (let [own (drop (count targs) (fresh-args def))]
+                        ;; (a bound's or an object's trait: rustc's path has the trait's arguments open until its obligation is
+                        ;; selected, the user type written before that, core's `U::from(self)` under `U: From<T>`: `<U as From<^c_0>>`)
+                        (when (and args *user-args*) (reset! *user-args* (vec (concat [(first args)] (rest (fresh-args tr)) own))))
+                        [:fndef def (into targs own)])))))))]
     (or (pick nm (inherent-candidates [t] nm impl-value (fn [_ _ tr args open] (trait-value tr args open))))
         (pick nm (for [tr (cond-> (traits-in-scope nm) (nil? *call-scope*) subtraits-first)] {:of tr :trait? true :key tr :try #(trait-value tr)})))))
 
@@ -3846,7 +3850,16 @@
                                     tys (second (shallow (second args)))]
                                 (when (= (count tys) (count (:inputs sig))) (let [sn (snapshot)] (when-not (unify-all (vec (:inputs sig)) (vec tys)) (rollback! sn))))
                                 nil)
-                              (cond ;; (a call several bounds of one trait give, pick's :any, that fits none of them)
+                              (cond ;; (a call several of a trait object's supertraits give, pick's :any: the one its arguments fit)
+                                    (and (nth o 2 nil) (= :dyn (first self)))
+                                    (let [fits (filterv (fn [[ctr cargs]]
+                                                          (and (= tr ctr) (let [sn (snapshot) r (unify-all (vec (rest cargs)) (vec (rest args)))] (rollback! sn) r)))
+                                                        (object-clauses self))]
+                                      (cond (next fits) :keep
+                                            (seq fits) (do (unify-all (vec (rest (second (first fits)))) (vec (rest args))) nil)
+                                            *refuse-calls* (refuse-call! (str "E0277: `" (nth o 2) "` of `" (trait-name tr) "`: no supertrait of `" (print-fact-ty self) "` has these arguments"))
+                                            :else nil))
+                                    ;; (a call several bounds of one trait give, that fits none of them)
                                     (and *refuse-calls* (nth o 2 nil) (not (some has-var? args)) (let [sn (snapshot) r (impls-for self tr (vec (rest args)))] (rollback! sn) (nil? r)))
                                     (refuse-call! (str "E0277: `" (nth o 2) "` of `" (trait-name tr) "`: no bound of `" (print-fact-ty self) "` has these arguments"))
                                     (or (= [:unknown] self)
