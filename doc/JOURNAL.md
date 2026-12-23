@@ -2280,3 +2280,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **What it doesn't see:** a function that the loader refuses at run time. A non-author showed 29 functions running whole on the evaluator with equal output. native-floor-1223 counts at run time and these roads take it.
 - **C's options:** `-funsigned-bitfields` is modelled, with gcc's rule that a typedef written `signed` stays signed. Options that change a layout or an arithmetic rule and are not modelled are refused by name from one table, for C and C++. The route that runs a program from a list still loses a refused option: c-options-1223 cures it.
 - **Records:** classes of C, C++, Haskell and Java that no non-pass needed any more are gone.
+
+## 2026-12-23 18:14 UTC: Each optimizing pass held to the random programs of the other checks (passes-diff-1223)
+
+- **What it does:** `bin/core-kernel passes-diff LIST` takes units that already exist (MLIR's lowered modules, wasm-diff's units, lowered arm64 executables, c-diff's kept programs) and runs each without passes, with each pass alone, with all, with all in reverse order, and natively. Status, output, the fault's line and stderr must be equal. No new generator.
+- **A thread rule for inline, found on the way:** a loop that waited for another thread through a call could lose that call and never give way. In a unit that can start a thread, no call inside a loop is inlined.
+- **Result:** every row of 86 texts equal; one more text was stopped by hand and has no verdict, and most early runs were made before the check counted the bytes it compares. The sample of six rerun afterwards compared 922 and 19,198 bytes.
+- **Its limits:** the random programs caught none of fold's and sink's planted faults; hand-written shapes do. A generator with those shapes is the next piece (passes-diff-2).
+- **The measure:** all passes together take a third of the operations off the two longer texts and win 24 % and 15 % natively, nothing on the third. The passes stay off by default until the final proofs.
+- **Read by a non-author,** three findings and three notes cured. Not run on amd64 yet: the kept check is in passes-sample.
