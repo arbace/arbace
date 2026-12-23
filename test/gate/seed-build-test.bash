@@ -19,7 +19,7 @@ T=$(mktemp -d "$TMPDIR/seed-build-test.XXXXXX"); trap 'rm -rf "$T"' EXIT
 fails=0
 ok() { echo "ok:   $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails + 1)); }
-unset ARBACE_SEED_GO ARBACE_SEED_PIN ARBACE_SEED_FORCE SEED_BUILD_LOCKED ARBACE_HOST_EXE
+unset ARBACE_SEED_GO ARBACE_SEED_PIN ARBACE_SEED_FORCE SEED_BUILD_LOCKED ARBACE_HOST_EXE GOMEMLIMIT GOMAXPROCS GOGC GOCACHE GOMODCACHE GOPATH # (the last six, let through, are the rows' own to set)
 P=$T/root; g=$T/goroot
 mkdir -p "$P/bin/lib" "$P/seed" "$P/.git" "$g/bin" "$g/src/runtime" "$T/cache"
 cp "$src/bin/seed" "$P/bin/"; for f in tmpdir renamed-env seed-go version root-guard written-env; do cp "$src/bin/lib/$f.bash" "$P/bin/lib/"; done
