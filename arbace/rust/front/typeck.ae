@@ -162,7 +162,7 @@
                         true))
         (= a b)))))
 
-(declare holds? impls-for normalize)
+(declare holds? impls-for normalize erased-sig)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The facts
@@ -1069,11 +1069,49 @@
           (do (rollback! s) t))))))
 
 
+(defn opaque-in
+  "queue 600d: the opaque type of definition ID in the type T (an output's `Option<impl Trait>`), nil when none"
+  [t id]
+  (cond (and (vector? t) (= :opaque (first t)) (= id (nth t 2 nil))) t
+        (coll? t) (some #(opaque-in % id) (if (map? t) (vals t) t))
+        :else nil))
+
+(defn at-opaque
+  "queue 600d: the part of the type BT at the place the opaque type of definition ID has in the type PAT (BT an instance
+  of PAT), nil when the shapes part"
+  [bt pat id]
+  (cond (and (vector? pat) (= :opaque (first pat)) (= id (nth pat 2 nil))) bt
+        (and (vector? pat) (vector? bt) (= (count pat) (count bt)) (or (not (keyword? (first pat))) (= (first pat) (first bt))))
+        (some (fn [[p b]] (when (opaque-in p id) (at-opaque b p id))) (map vector pat bt))
+        :else nil))
+
+(defn trait-opaque? "Whether the opaque type OP is of a trait's method's output (`fn o(&self) -> impl N;`)" [op]
+  (let [f (some-> (nth op 2 nil) c/def-of :parent c/def-of)] (= "Trait" (str (:kind (some-> f :parent c/def-of))))))
+
+(defn- normalize-trait-opaque
+  "rust-refuse-2-1223: an opaque type of a trait's method's output, an associated type to rustc (rpitit): by the impl its Self selects, what
+  the impl's method's output has at its place, or, where the impl has no such method, itself with :default (its trait's body tells the
+  hidden type, passes/hidden-type); a rigid Self's as it is"
+  [t]
+  (let [[_ _ id args dflt] t self (some-> (first args) shallow)]
+    (if (or dflt (nil? self) (tvar? self) (#{:param :proj :opaque :ext-opaque :dyn} (first self)))
+      t
+      (let [f (c/def-of (:parent (c/def-of id))) tr (:parent f) n (count (fresh-args tr)) s (snapshot) r (impls-for self tr (vec (rest (take n args))))]
+        (if-not (and (vector? r) (number? (first r)))
+          (do (rollback! s) t)
+          (let [[ip iargs0] r nm (second (:data f)) m (some #(when (and (= ip (:parent %)) (= [:value nm] (:data %))) %) (c/defs))]
+            (if (nil? m)
+              (conj (vec (take 4 t)) :default)
+              (or (some-> (at-opaque (:output (erased-sig (:id m))) (:output (erased-sig (:id f))) id) (c/subst (into (vec iargs0) (drop n args))) erase deep)
+                  (do (rollback! s) t)))))))))
+
 (defn- deep-normalize [t]
   (let [t (if (vector? t) (deep t) t)]
     (cond (map? t) (into {} (for [[k v] t] [k (deep-normalize v)]))
           (not (vector? t)) t
           (= :proj (first t)) (let [n (normalize t)] (if (= n t) t (deep-normalize n)))
+          (and (= :opaque (first t)) (not= :default (nth t 4 nil)) (nth t 2 nil) (trait-opaque? t))
+          (let [n (normalize-trait-opaque t)] (if (or (= n t) (= :default (nth n 4 nil))) n (deep-normalize n)))
           (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(cond (vector? %) (deep-normalize %) (map? %) (into {} (for [[k v] %] [k (deep-normalize v)])) :else %) (rest t)))
           (vector? t) (mapv deep-normalize t)
           :else t)))
@@ -1102,7 +1140,7 @@
     ;; rust-refuse-1223: `trait T where Self: Sync` is `trait T: Sync` (rustc's implied predicates)
     (concat (:bounds n) (mapcat :bounds (filter #(and (= :path (:kind (:ty %))) (= ["Self"] (map :ident (:segs (:path (:ty %)))))) (:where (:generics n)))))))
 
-(defn- supertraits-of
+(defn supertraits-of
   "A trait's direct supertraits' definitions (the crate's or std's)"
   [d]
   (if (number? d)
@@ -1585,19 +1623,23 @@
                 *refuse-calls* (refuse-call! (str "E0034: multiple applicable items in scope: `" nm "` of " (words)))
                 :else ((:try (or (first (filter (comp number? :of) ok)) (first ok))))))))))
 
-(defn- seen-item?
-  "Whether the item DEF of an inherent impl of the crate is visible in the body being checked: `pub`, else within its impl's module,
-  `pub(in ..)` within the module named; a private one is no candidate (push_candidate)"
+(defn seen-def?
+  "Whether the definition DEF, an inherent impl's item or a struct's field, is visible in the body being checked: `pub`, else within its
+  module, `pub(in ..)` within the module named"
   [def]
-  (or (nil? *call-scope*) (not (number? def))
-      (let [d (c/def-of def) up (fn [id] (iterate #(some-> % c/def-of :parent) id)) mod? #(let [x (c/def-of %)] (or (:module x) (= 0 (:id x))))]
-        (or (= :pub (:vis (:node d)))
-            (let [near #(first (filter mod? (take-while some? (up %))))
-                  m (reduce (fn [m s] (case s
-                                        ("crate" "{{root}}") 0 "self" m "super" (near (:parent (c/def-of m)))
-                                        (or (some #(when (and (= m (:parent %)) (:module %) (= [:type s] (vec (take 2 (:data %))))) (:id %)) (c/defs)) m)))
-                            (near def) (:vis-path (:node d)))]
-              (some #(= m %) (take-while some? (up (or c/*module* 0)))))))))
+  (let [d (c/def-of def) up (fn [id] (iterate #(some-> % c/def-of :parent) id)) mod? #(let [x (c/def-of %)] (or (:module x) (= 0 (:id x))))]
+    (or (= :pub (:vis (:node d)))
+        (let [near #(first (filter mod? (take-while some? (up %))))
+              m (reduce (fn [m s] (case s
+                                    ("crate" "{{root}}") 0 "self" m "super" (near (:parent (c/def-of m)))
+                                    (or (some #(when (and (= m (:parent %)) (:module %) (= [:type s] (vec (take 2 (:data %))))) (:id %)) (c/defs)) m)))
+                        (near def) (:vis-path (:node d)))]
+          (some #(= m %) (take-while some? (up (or c/*module* 0))))))))
+
+(defn- seen-item?
+  "seen-def?, of an inherent impl's item DEF of the crate: a private one is no candidate (push_candidate)"
+  [def]
+  (or (nil? *call-scope*) (not (number? def)) (seen-def? def)))
 
 (defn- alias-trait-bounds
   "RF13e: a projection's item bounds of TR (std's from its interface), the trait arguments of each at the projection's (`<T as
@@ -1682,15 +1724,14 @@
             (concat (param-env)
                     (for [cl bounds :when (= :trait (first cl))] (let [[tr as] (second cl)] [:trait [tr (vec (cons st (rest as)))]])))))))
 
-(defn- bounds-may-hold?
-  "consider_probe's impl_bounds: whether the clauses of the inherent impl IP at ARGS may hold: not one of them surely fails (a type that
-  is not known yet, a goal the front does not decide, may)"
-  [ip args]
-  (or (nil? *call-scope*)
-      (let [s (snapshot) over (atom false)
-            ok (binding [*strict-params* true *evaluating* true *ask* {:memo (atom {}) :left (atom 20000) :over over}]
-                 (every? (fn [c]
-                           (if (= :proj (first c))
+(defn- clauses-may-hold?
+  "Whether not one of the clauses CS, impl-clauses' ([TRAIT ARGS], [:proj ALIAS ARGS TERM]), surely fails (a type that is not known yet, a
+  goal the front does not decide, may hold); UNMET, an atom, told the one that does"
+  [cs & [unmet]]
+  (let [s (snapshot) over (atom false)
+        ok (binding [*strict-params* true *evaluating* true *ask* {:memo (atom {}) :left (atom 20000) :over over}]
+             (every? (fn [c]
+                       (or (if (= :proj (first c))
                              (let [[_ ad as term] c n (shallow (deep-normalize [:proj ad as])) self (when (= :proj (first n)) (shallow (first (nth n 2))))]
                                ;; (a parameter's associated type no bound tells is itself alone)
                                (or (and self (or (has-var? self) (not (mentions-param? self)))) (unify n (deep-normalize term))))
@@ -1698,10 +1739,56 @@
                                (or (any-part? #{:unknown :err} (deep as))
                                    ;; (an opaque type's auto traits are its hidden type's)
                                    (and (#{:opaque :ext-opaque} (first (shallow (first as)))) (auto-trait-paths (or (c/ext-of-local tr) tr)))
-                                   (holds? [tr as])))))
-                         (impl-clauses ip args)))]
-        (rollback! s)
-        (or ok @over))))
+                                   (holds? [tr as]))))
+                           (do (when unmet (reset! unmet (deep c))) false)))
+                     cs))]
+    (rollback! s)
+    (or ok @over)))
+
+(defn- bounds-may-hold?
+  "consider_probe's impl_bounds: whether the clauses of the inherent impl IP at ARGS may hold: not one of them surely fails"
+  [ip args]
+  (or (nil? *call-scope*) (clauses-may-hold? (impl-clauses ip args))))
+
+(declare erase-all)
+(defn has-feature? "Whether the crate has any #![feature(..)], or NM" ([] (boolean (some #(some-> (:parsed %) (str/starts-with? "Feature(")) c/*crate-attrs*))) ([nm] (feature-on? nm)))
+
+(defn clause-may-hold? "Whether the clause [TRAIT ARGS] may hold, within with-solver" [cl] (binding [*call-scope* {}] (clauses-may-hold? [cl])))
+
+(def ^:private ^:dynamic *needs* "The unsizings' clauses of the body being checked, impl-clauses' (unmet-bounds!); an atom" nil)
+
+(defn- callee-clauses
+  "What a use of the function D at ARGS needs: its own clauses, its inherent impl's, `Self: Trait` of a trait's; impl-clauses'"
+  [d args]
+  (let [tr (c/def-parent d)
+        n (cond (and (string? d) (get (:traits c/*si*) tr)) (count (:generics (get (:traits c/*si*) tr)))
+                (and (number? d) (number? tr) (= "Trait" (:kind (c/def-of tr)))) (count (c/all-params (c/generics-of tr))))]
+    (concat (when (and n (>= (count args) n)) [[tr (vec (take n args))]])
+            (for [cl (fn-clauses d) :when (#{:trait :proj} (first cl)) :let [cl (erase (c/subst cl (vec args)))]] (if (= :trait (first cl)) (second cl) cl)))))
+
+(defn- unmet-bounds!
+  "rust-refuse-2-1223, select_all_obligations_or_error's: E0277, E0271, the first function used, or value made a trait object, whose clauses
+  surely fail at the body's end; in the order of the body's expressions; and an unstable library's function used, E0658"
+  []
+  (when (and *refuse-calls* *extra*)
+    (binding [*call-scope* {}]
+      (let [;; the expressions of the program's own text, no macro's expansion (which may name what is unstable)
+            written (set (for [{:keys [hir-id span]} @*facts* :when (and hir-id (vector? span) (not (and c/*expansion-span?* (c/*expansion-span?* span))))] hir-id))
+            no! (fn [cs who]
+                  (let [u (atom nil)]
+                    (when-not (clauses-may-hold? cs u)
+                      (let [c @u ty #(print-fact-ty (erase-all %))]
+                        (refuse-call! (if (= :proj (first c))
+                                        (str "E0271: type mismatch: `" (ty [:proj (second c) (nth c 2)]) "` is not `" (ty (nth c 3)) "`, " who)
+                                        (str "E0277: the bound `" (ty (first (second c))) ": " (trait-name (first c)) "` is not satisfied, " who)))))))]
+        (doseq [[id x] (sort-by (comp vec #(filter number? %) key) @*extra*)
+                [d args] [(:callee x) (let [t (:ty x)] (when (and (vector? t) (= :fndef (first t))) (rest t)))] :when d]
+          ;; (its `#[unstable]`, a probe's of a method or a path found with no stable one: E0658)
+          (when-let [f (when (string? d) (std-hidden/hidden (c/path-parent d) (c/path-name d)))]
+            (when (and (string? f) (not (feature-on? f)) (contains? written id))
+              (refuse-call! (str "E0658: use of unstable library feature `" f "` (`" d "`)"))))
+          (no! (callee-clauses d args) (str "required by `" (if (number? d) (binding [c/*in-value* true] (c/print-def-path d [])) d) "`")))
+        (doseq [c @*needs*] (no! [c] "required for a trait object"))))))
 
 (defn- object-clauses
   "A trait object's principal and its supertraits with their arguments, [TRAIT ARGS] each, Self the object U"
@@ -2007,6 +2094,7 @@
     (when (and *obligations* (vector? b) (= :dyn (first b)) (vector? a) (not= :dyn (first a)) (not (tvar? a)))
       (let [{:keys [principal projections]} (second b)]
         (when principal
+          (when *needs* (swap! *needs* conj [(first principal) (into [a] (er (vec (second principal))))]))
           (swap! *obligations* conj [:trait [(first principal) (into [a] (er (vec (second principal))))]]))
         (doseq [[ad pas term] projections]
           (swap! *obligations* conj [:proj ad (into [a] (er (vec pas))) (er term)]))))))
@@ -2525,6 +2613,15 @@
                   (when-not (try (unify a w) (catch Throwable _ false)) (rollback! sn)))
                 (recur (inc i) (next ws))))))))))
 
+(defn- written-count!
+  "rust-refuse-2-1223: E0107: the N type and const arguments written for the function (or the ADT of the constructor) DEF, not as many as it
+  takes; a type's defaults may be left out"
+  [def n]
+  (let [ps (remove #(or (:fresh %) (:self %) (:synthetic %) (= :lifetime (:kind %)) (str/starts-with? (str (:name %)) "impl ")) (:params (c/generics-any def)))
+        least (count (remove #(or (:default %) (:ext-default %)) ps))]
+    (when (or (> n (count ps)) (< n least))
+      (refuse-call! (str "E0107: `" (if (number? def) (second (:data (c/def-of def))) (c/path-name def)) "` takes " (count ps) " generic arguments but " n " were supplied")))))
+
 (defn- apply-turbofish
   "A value path's explicit generic arguments (`size_of::<T>`): its own parameters' variables unified with them"
   [e t]
@@ -2545,6 +2642,7 @@
                                    (let [x (c/def-of d)] (when (str/starts-with? (str (:kind x)) "Ctor(") (:adt x)))
                                    (when-let [[_ v] (re-find #"^(.*)::\{constructor#\d+\}$" (str d))] (if (std-variant v) (c/path-parent v) v))))
                         nil))]
+    (when (and tys (or adt (= :fndef (first t)))) (written-count! (or adt (second t)) (count tys)))
     (when (and adt (seq (nth t 2)))
       (unify-adt-args! adt (nth t 2) tys))
     (when (and tys (not adt) (= :fndef (first t)))
@@ -3504,6 +3602,7 @@
                             (let [;; (the host's review, batch E: the method's own parameters the turbofish names, its synthetic
                                   ;; `impl Trait` ones left out as apply-turbofish leaves them: `fn k<const N: usize>(&self, f: impl
                                   ;; Fn() -> usize)` called `s.k::<5>(|| 1)` is k::<5, {closure}>)
+                                  _ (written-count! def (count ga))
                                   ps (vec (params-of def))
                                   synth? (fn [i] (when (= (count ps) (count args))
                                                    (when-let [p (get ps i)] (or (:synthetic p) (str/starts-with? (str (:name p)) "impl ")))))
@@ -4237,7 +4336,7 @@
   (let [n (:node d) k (:kind d)
         owner (binding [c/*in-value* true] (c/print-def-path (:id d) []))
         facts (atom [])]
-    (binding [*vars* (atom {}) *next-var* (atom 0) *facts* facts *obligations* (atom []) *anon-consts* (atom 0) *budget* (atom (or (some-> (System/getenv "TYPECK_BUDGET") parse-long) 200000)) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {}) *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *owner* owner *env* [{}] *loops* nil
+    (binding [*vars* (atom {}) *next-var* (atom 0) *facts* facts *obligations* (atom []) *needs* (atom []) *anon-consts* (atom 0) *budget* (atom (or (some-> (System/getenv "TYPECK_BUDGET") parse-long) 200000)) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {}) *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *owner* owner *env* [{}] *loops* nil
               *scope-traits* (let [b (block-scope-traits d)] (if (and (seq b) *scope-traits*) (into *scope-traits* b) *scope-traits*))]
       (c/in-def (:id d)
        (binding [c/*body* (c/body-fn (:id d))]
@@ -4302,6 +4401,7 @@
            (doseq [[k n] (take 12 (sort-by (comp - val) @*profile*))] (println "  " n k)))
          (reset! *profile* {}))
        (resolve-extra!)
+       (unmet-bounds!)
        (mapv (fn [f] (-> f (update :ty #(if (string? %) % (print-fact-ty %))) (update :adj (fn [as] (mapv (fn [[k t]] [k (if (string? t) t (print-fact-ty t))]) (or as []))))))
              @facts)))))
 
@@ -4693,8 +4793,34 @@
           i both]
       {:code "E0592" :span (:span (:node i)) :words (str "duplicate definitions with name `" (second (:data i)) "`")})))
 
+(defn- conflict-errors
+  "E0119: two impls of one trait that surely have a type in common, each at the later one; an impl of a library's trait with one of the
+  library's too"
+  []
+  (let [impls (for [d (c/defs) :when (= "Impl { of_trait: true }" (str (:kind d))) :when (not (local-negative-impl? (:id d)))
+                    :let [[_ [tr]] (try (c/impl-header (:id d)) (catch Exception _ nil))] :when tr] [tr d])
+        odd (conj (disj unknown-parts :infer) :proj)
+        both? (fn [x bx y by]
+                (let [x (deep-normalize x) y (deep-normalize y)]
+                  (and (not (any-part? odd x)) (not (any-part? odd y)) (unify x y) (every? may-hold? (concat bx by)))))
+        of (fn [id] (let [as (fresh-args id)] [(into [:tuple] [(vec (remove c/region? (erase (c/subst (second (second (c/impl-header id))) as))))]) (impl-bounds id as)]))]
+    (for [[tr ds] (group-by first impls)
+          e (let [ds (sort-by :id (map second ds))]
+              (concat (for [[a & more] (take-while seq (iterate next ds)) b more
+                            :when (with-solver b (fn [] (let [[x bx] (of (:id a)) [y by] (of (:id b))] (both? x bx y by))))]
+                        [b (:id a)])
+                      (when (string? tr)
+                        (for [b ds
+                              ip (let [by (get (:trait-impls-by c/*si*) tr) k (self-key (first (c/impl-header (:id b))))] (concat (when k (get by k)) (get by :blanket)))
+                              :when (with-solver b (fn [] (let [[y by] (of (:id b)) [_ args _ itr] (std-impl-instance ip)
+                                                                bx (map (fn [cl] [cl cl]) (impl-clauses ip args))]
+                                                            (both? [:tuple (vec (remove c/region? (second itr)))] bx y by))))]
+                          [b ip]))))
+          :let [[b other] e]]
+      {:code "E0119" :span (:span (:node b)) :words (str "conflicting implementations of trait `" (trait-name tr) "` (with `" (impl-name other) "`)")})))
+
 (defn item-errors
-  "The crate's items rustc refuses by their types (E0592, E0277), within collect/with-crate: [{:code :words :span}]. HYGIENIC: the
+  "The crate's items rustc refuses by their types (E0592, E0119, E0277), within collect/with-crate: [{:code :words :span}]. HYGIENIC: the
   crate has `macro` items, whose names here have lost their context: no name is known to be another's"
   [& [hygienic]]
-  (vec (concat (when-not hygienic (overlap-errors)) (static-errors))))
+  (vec (concat (when-not hygienic (overlap-errors)) (conflict-errors) (static-errors))))

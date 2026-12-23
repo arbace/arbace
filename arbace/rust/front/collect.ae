@@ -1059,13 +1059,25 @@
 
 (declare inherent-const-defs eval-int*)
 
+(declare base-type-def)
+(defn- type-variant
+  "rust-refuse-2-1223: res-def's of the unit variant a path names by an alias of its enum or by `Self` (`Al::Count`), or nil"
+  [path]
+  (when (next (:segs path))
+    (let [[k id kd] (base-type-def path) nm (:ident (peek (vec (:segs path))))
+          t (cond (= :self-alias k) *self-ty* (and (= :local k) (= "TyAlias" kd)) (try (type-of id) (catch Throwable _ nil)))]
+      (when (and (vector? t) (= :adt (first t)) (number? (second t)))
+        (when-let [v (some #(when (and (= (second t) (:parent %)) (= "Variant" (:kind %)) (= nm (second (:data %)))) %) @*defs*)]
+          (when (= :unit (:kind (:data (:node v)))) [:local (:id v) "Ctor(Variant, Const)"]))))))
+
 (defn- variant-discr
   "rust-traits-2-1223: the discriminant of the crate's unit variant the path X names (`[u8; Kind::Count as usize]`): its own expression's value,
   else the one before it and 1; nil for anything else, and for an expression with no value here"
   [x]
   (case (:kind x)
     (:paren :group) (variant-discr (:expr x))
-    :path (let [r (when (> (count (:segs (:path x))) 0) (try (res-def (:path x)) (catch Throwable _ nil)))]
+    :path (let [r (when (> (count (:segs (:path x))) 0) (try (res-def (:path x)) (catch Throwable _ nil)))
+                r (if (= :local (first r)) r (or (type-variant (:path x)) r))]
             (when (and (= :local (first r)) (= "Ctor(Variant, Const)" (str (nth r 2 nil))) (< (long *const-depth*) 16))
               ;; (the resolution's definition is the variant, or its constructor within it)
               (let [d (def-of (second r)) v (if (= "Variant" (:kind d)) (:id d) (:parent d)) e (:parent (def-of v))]
