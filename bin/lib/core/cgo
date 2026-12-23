@@ -515,10 +515,13 @@ run_cgo_faults() {
 # cgo_refs_on DIR: the reference rungs printed (doc/core/SPEC.md §15.7.2), test/core/kernel/cgo-refs.txt's rows (FILE FAULT
 # POINTERS): each FILE raised with CGO_FAULT=FAULT (ref-on plants nothing and turns CGO_REFS on; ref-cfacts-throw makes cfacts
 # fail), goi 0, built, its run ci's, and its row's "Go pointers:" item POINTERS (a list, none, off; * any), with what follows it
-# (refs rounds, refs off) shown
+# (refs rounds, refs off) shown. FAULT ref-store: cgo_refs_store's rows, raised through a units' store
 cgo_refs_on() {
   local d=$1/refs f x id gerr gofmt vet base pf build same gr cr got want differ bad=0 n=0
   for f in $(grep -v '^#' "$root/test/core/kernel/cgo-refs.txt" | cut -f2 | sort -u); do
+    if [ "$f" = ref-store ]; then
+      cgo_refs_store "$d/$f" || bad=1; n=$((n + $(awk -F'\t' '!/^#/ && $2 == "ref-store"' "$root/test/core/kernel/cgo-refs.txt" | grep -c .))); continue
+    fi
     # shellcheck disable=SC2046
     if ! cgo_fault_pkg "$d/$f" "$f" $(awk -F'\t' -v f="$f" '!/^#/ && $2 == f { print $1 }' "$root/test/core/kernel/cgo-refs.txt"); then
       echo "   FAIL control refs $f: $(cat "$d/$f/error")"; bad=1; continue
@@ -537,6 +540,37 @@ cgo_refs_on() {
     done < "$d/$f/judged.tsv"
   done
   [ "$n" = "$(grep -v '^#' "$root/test/core/kernel/cgo-refs.txt" | grep -c .)" ] || { echo "   FAIL control refs: $n rows judged of cgo-refs.txt's"; bad=1; }
+  return $bad
+}
+
+# cgo_refs_store DIR: cgo-refs.txt's ref-store rows raised with the reference rungs on through a units' store of their own (SPEC
+# §15.7.2, §39.6), cold then warm: each pass's "Go pointers:" item the row's, and the store open in each. A
+# round with printed parameters goes past the store: through it, the raise in its own numbers would decline what its arguments
+# lack (the guard dropped: cgo-refs-out.c's twelve were seven). Raises alone, no build
+cgo_refs_store() {
+  local d=$1 p x id got want kept bad=0 files
+  files=$(awk -F'\t' '!/^#/ && $2 == "ref-store" { print $1 }' "$root/test/core/kernel/cgo-refs.txt")
+  rm -rf "${d:?}"; mkdir -p "$d"
+  for x in $files; do printf '%s\t%s\tgnu23\t\t%s\n' "$x" "$root" "$x"; done > "$d/list.tsv"
+  for p in cold warm; do
+    mkdir -p "$d/$p"
+    (cd "$root" && unset CGO_FAULT && export CGO_REFS=1 ARBACE_UNIT_STORE="$d/store" GOMEMLIMIT=${GOMEMLIMIT:-3GiB} \
+       && arbace_tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$d/$p" "$d/list.tsv" 1) > "$d/$p/raise.log" 2>&1
+    [ -s "$d/$p/cgo.tsv" ] || { echo "   FAIL control refs ref-store $p: the raiser wrote no rows"; bad=1; continue; }
+    while IFS=$'\t' read -r id _; do
+      got=$(awk -F'\t' -v x="$id" '$1 == x { print $9 }' "$d/$p/cgo.tsv" | grep -o 'Go pointers: [^;]*')
+      want=$(awk -F'\t' -v x="$id" '$1 == x && $2 == "ref-store" { print $3 }' "$root/test/core/kernel/cgo-refs.txt")
+      if [ "${got#Go pointers: }" = "$want" ]; then echo "   ok   control refs ref-store $p ${id##*/}: $got"
+      else echo "   FAIL control refs ref-store $p ${id##*/}: '${got:-no Go pointers item}', recorded '$want'"; bad=1; fi
+    done < "$d/list.tsv"
+  done
+  # the store open in both passes (its line: with the guard, a round with printed parameters keeps and makes nothing there)
+  for p in cold warm; do
+    kept=$(grep -o "^units' store: cgo: [0-9]* kept, [0-9]* made" "$d/$p/raise.log" | head -1)
+    if [ -n "$kept" ]; then echo "   ok   control refs ref-store $p: the store open ($kept)"
+    else echo "   FAIL control refs ref-store $p: no store used ($(grep "^units' store" "$d/$p/raise.log" | head -1 | cut -c1-120))"; bad=1; fi
+  done
+  rm -rf "${d:?}/store"
   return $bad
 }
 

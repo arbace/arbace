@@ -4827,9 +4827,11 @@ analysis: cfacts' answer is taken whole, and what cgo then finds it cannot print
 with `:decline`, until nothing more is declined:
 - an argument that is no Go variable (an object in crt's memory, the frame's: its address also taken by something else) or no
   pointer cgo can print (declined at the raising, `ref-address`, `ref-args`);
-- a parameter of a function left machine (cf2g's), or of one a machine function calls, this only in a round that left no
-  function with a printed parameter machine (a caller left machine by such a callee alone is plain again); a function reading a
-  member through a pointer loaded from a printed one (`n->next->v`, one operation of two steps) is left machine;
+- a parameter of a function left machine (cf2g's): first of those that call none of the others left machine, for a caller may
+  be machine by such a call alone (the review rv-refs-go-2's L1); then, in a round that left none of them, of a function a machine
+  function calls (a caller left machine by such a callee alone is plain again); a function reading a member through a pointer
+  loaded from a printed one (`n->next->v`, one operation of two steps) is left machine, and so is one through `(&n->in)->c`,
+  which Go could print `n.in.c` (L2: a limit, declined and safe);
 - a shape not printed (`:unused`), a slice of one object (`&x`), or a target of no Go value a pointer can name (a union, a structure of no Go
   struct, a pointer, `_Bool`, `long double`): declined before the raising (`refs/printable`).
 **Step 2, `:out`, and every printed shape to a scalar** (`step-shapes` with `:out`; cgo's `target-ok?` takes an integer or a
@@ -4868,9 +4870,13 @@ why beside `:source`); `cgo WHY` (a shape cgo declined: a shape or a target not 
 object in crt's memory, its function or a caller left machine); or, for a program printed with nothing, `- off WHY`.
 
 *Through a units' store* (§39.6). A raise with printed parameters goes past the store (`*through*` only with no `:refs` in the
-context): its round puts what it declines in the context's atoms, which a stored entry would not replay. The store keeps no such
-entry anyway (an answer that is no data, `[:refs :get]`, is never kept), so this says its rule again, before it is asked:
-cgo-refs-store.c raised with no store, then cold and warm with one, prints the same, with the guard and without it.
+context). Through it, cgostore's own side raises each function again in its own numbers: there every call's operation misses
+`:args` (`(get (:args (:refs *ctx*)) r)`, keyed by the program's numbers), so ref-args declines the call's parameters ("an
+argument of ... no Go pointer") on the round's own `:declined` atom, which the store's asked map hands over as it is; that raise
+is thrown away, its declines are not (the review rv-refs-go-2's F2: cgo-refs-out.c printed seven of its twelve, rv-unnamed.c lost
+u1.p; the runs ci's, precision lost). The store keeps entries that read `:params` and `:args`, data both. The control:
+cgo-refs.txt's `ref-store` rows (cgo_refs_store), cgo-refs-out.c and cgo-refs-unnamed.c raised through a store of their own, cold
+and warm, each list the recorded one; with the guard dropped, cgo-refs-out.c's is seven.
 
 A function with a printed parameter keeps its adapter's name in the program's table, its body a panic: no code of ci's calls it (the
 shapes promise every call is the unit's own). The detail column says `Go pointers: FN.PARAM ...` with the switch on.
@@ -4894,7 +4900,10 @@ leaves its function machine, so getv's `n->v` alone is printed); cgo-refs-slice.
 scales and sorts of a Go array from an element on, an array of structures, a slice passed on as `p[k:]`, `swap(&base[i],
 &base[j])` a `:ref-mut` of a slice's elements, null as `[]int32(nil)`; rowsum's row of a two-dimensional array crt's) and
 cgo-refs-effects.c (an outer index's effect once: `m[i++][0]--`, `&m[nx()][1]` to a Go pointer, `&a[nx() + 1]` to a Go slice);
-cgo-refs-store.c (a parameter declined in the round, raised with a units' store too: see below); cgo-refs-struct.c again with the
+cgo-refs-store.c (a parameter declined in the round); cgo-refs-unnamed.c (printed parameters beside unnamed ones, found by their
+place in the declarator's list, cfacts' `:i`: the review rv-refs-go-2's rv-unnamed.c, F1; numbered among the named ones they
+fail goi); cgo-refs-callee.c (f machine in the first round only by its call of g, printed again: L1); the `ref-store` rows
+(below); cgo-refs-struct.c again with the
 faults ref-cfacts-throw and ref-refs-throw (off), and cgo-refs-slice.c with ref-slice-offset and ref-slice-long, whose runs must
 differ from ci's (the rows' `!`). test/core/kernel/cgo-refs-struct.c (cgo-sample's list) has ten functions of `struct box` and `struct pt`: seven
 printed (area, norm1, span, tagged's `:null`, whole; grow and twice `:ref-mut`), keep (`:stored`), perim (`:address-taken`) and peek
