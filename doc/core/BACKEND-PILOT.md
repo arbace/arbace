@@ -124,6 +124,32 @@ same operation, which raises the evaluator's error exactly as the evaluator does
   window natively (crt's rule: it faults, or it is the initializers' write before `Seal`).
 - **The rest**: anything the evaluator would trap on that the pilot cannot test is outside the subset (refused).
 
+### 5.1 A known place: its window's test alone (native-known-window-1223)
+
+A load or a store whose place the emitter knows is tested in its own window alone: no chain of the others, no read-only test
+after them. The window's test stays, and it is the run-time window's; a miss is the operation's step, as any access outside the
+windows (§5). So a known place decides only which test is emitted, never a result.
+
+- **Known** (`arbace.kernel.native/known-accesses`, a pass over a function's operations): the address is one SSA value made by
+  `flat.frame {:offset K}` (this activation's frame: the stack's window) or `flat.global` of a plain static (`flat.static`, not
+  placed at an address, no alias, not thread-local: the data's window, or for a load of a read-only one the read-only data's),
+  offset by `flat.offset`s by constants; its offset and offset plus width within [0, the frame's or the static's size] as exact
+  integers, so that no sum wraps. Widths of 1, 2, 4 and 8 bytes (`ld`, `st`, `fld`, `fst`); the wide ones keep the chain.
+- **Never known**: an address through a variable (`place.get`: a parameter, which may be another activation's frame, or a value
+  set from two origins), a loaded value, a region's argument or a call's result; a store into a read-only static (its step
+  traps, or is the initializers' write).
+- **The data's two windows**: a static's slab is the data window's to begin with, but `cover` may give a slab of statics past the
+  first one the heap's window (§25.3), so a known static is tested in the data's window, then the heap's.
+- **mprotect and munmap**: crt's `Protect` makes a slab whose protection changes a new one, and after every call's step
+  (`memWindows.set`) a window whose slab the memory no longer has is set again, a read-only slab never a writable window. So a
+  store into a plain static whose page was made read-only misses its window and is the step, which raises SIGSEGV
+  (native-known.c's run m).
+- **Proofs** (`bin/core-kernel native-sample --only known`): native-known.c's known accesses, either ISA's and with the
+  allocator, against their record; each image smaller than the chain's (`emit --no-known`); the runs native as the evaluator;
+  and a control for each rule: `--known-any-offset`, `--known-wrap`, `--known-params`, `--known-slots`, `--known-any-static` (each
+  a list not the record's), `--known-size-only` (no run-time window: the store into the mprotected page lands) and
+  `--known-ro-store` (the store into the read-only static lands).
+
 ## 6. Where the templates come from
 
 Each table operation's code is its body read a third time: the kind's body (`flat/bodies`) expanded (`flat/expand`), its static
