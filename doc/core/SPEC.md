@@ -31172,6 +31172,12 @@ the same executable**. So a program need not be defined C.
 | a function's address in a packed struct, off its boundary | words at their boundary alone were read: trap | one off its boundary is read where a function begins. Not elsewhere: the last bytes of the double 120.0 and zeros after it read as 0x405e00, a place in the middle of a function |
 | `xor %r11d, %r11d` in a function called after a system call | a read of R11, which has no value then: refused | `xor` and `sub` of a value and itself are 0, no read (`meaning/expr`), for every instruction set's table |
 
+A fifth, found by reading and not by a program, **gave a wrong value in silence**: `undefined-at` asked what a function reads of a caller's undefined cells at a call, a jump to it
+and a jump through a register, and followed no other way out of a function. A conditional jump to another function, and another function's text after a call, a system call or any
+other instruction, were not asked: r11 used there after a system call was what it had been before (this processor ended with 2, the core with 0). Each is refused now as a jump is
+(`mach-amd64-undef-away.s`, `mach-amd64-undef-next.s`; mutant `:away-unasked`), for every instruction set. A call that does not come back leaves nothing after it to ask, and
+an address found in data is entered by a call or a jump through a register alone, or is a switch's case, a place the jump goes to.
+
 CRS23-DF-B1, built as recommended, not ruled: the first by the names a compiler gives, instead of taking every word that leads to an instruction for a place; that would
 make another function's switch a function of its own, with a copy of what it reaches. In a file without symbols all its text is one function, and nothing is parted.
 
