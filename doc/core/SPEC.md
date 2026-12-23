@@ -1162,27 +1162,49 @@ raise SIGFPE. A floating value to `sN` or `uN` of at most 64 bits converts at N'
 others, `sN` and `uN` of any N among them, where gcc takes 32 for N up to 32: past N bits, undefined in C, the two may differ
 (`(_BitInt(2))3e9F128` is 0 here, -1 with FE_INVALID in gcc). The passes fold a floating operation at nearest and drop its
 inexact, overflow and underflow flags, as gcc does without `-frounding-math`; one that makes a NaN or divides by 0 stays. They
-take a conversion of an integer to a floating type, and of double to float, as pure: shared and dropped, its rounding direction
-and flag with it (C allows it: no unit says FENV_ACCESS is on). A NaN a constant's fold makes in cgo's Go or c2r's Rust is
-x86-64's (`made-nan`: negative, an operand's sign and payload first), not the raising host's, and gcc's positive one in a static
-initializer (`c-nan-fold.c`, controls `nan-host` and `nan-static`). A float's signaling NaN stays signaling through a widening
-to double and a double's through the rounding to float (`F32ToF64`, `F64ToF32`: a float's slot is a double, and a conversion has
-no node of its own), where gcc's cvtss2sd and cvtsd2ss quiet it and raise invalid, and so does c2r's `as`; to long double it is
-quieted everywhere. An access that faults: the evaluator writes nothing of a wide store or a copy, an executable the part before
-the fault (gcc's too, each at its own chunk). An executable's faulting address past 2^47 on x86-64 is no address: SI_KERNEL,
-si_addr 0, the machine's; the evaluator gives the address.
+take a conversion of an integer to a floating type as pure: shared and dropped, its rounding direction and its FE_INEXACT with
+it (C allows it: no unit says FENV_ACCESS is on). A NaN a constant's fold makes in cgo's Go or c2r's Rust is x86-64's
+(`made-nan`: negative, an operand's sign and payload first), not the raising host's, and gcc's positive one in a static
+initializer (`c-nan-fold.c`, controls `nan-host` and `nan-static`). A signaling NaN moved at one type (a load, a store, an
+argument, a result, a copy) keeps its bits; converted to another floating format it is quieted and FE_INVALID raised, as C's
+Annex F and x86-64's cvtss2sd and cvtsd2ss have it (op-fcv-1223): a conversion is the kind `r32` (`r16` of `_Float16`), whose
+body is crt's `FConv32`, the double rounded to float, of a float its own value. The builder writes it for a conversion to float,
+and for one of a float to a wider type where the value may be a signaling NaN and no arithmetic or comparison takes it (the
+first quiets it itself, the second gives a truth). A constant signaling NaN of `float`, `double` or `_Float16` is quieted where
+it is converted, with no flag, as gcc folds it; two names of one format (`float` and `_Float32`, `double`, `_Float64` and
+`_Float32x`, `long double` and `_Float64x`) are no conversion, and its bits stay. A named difference, which C allows: FE_INVALID
+is raised here, where gcc folds at -O0 and raises none, for a constant signaling NaN of `long double` or `_Float128` converted,
+for one an operator `+` `-` `*` `/` takes, and for the `float` result of `__builtin_fabsf`, `__builtin_copysignf`, a comma or a
+`?:` whose condition is known at run time, over one, made wider; the values are gcc's. The executables' templates are cvtsd2ss
+and cvtss2sd, fcvt twice; an image steps at a NaN, for the evaluator's flag. LLVM leaves fpext's NaN open: its lowering has no
+node for it. An access that faults: the evaluator writes nothing of a wide store or a copy, an executable the part before the
+fault (gcc's too, each at its own chunk). An executable's faulting address past 2^47 on x86-64 is no address: SI_KERNEL, si_addr
+0, the machine's; the evaluator gives the address.
 
 Named limits, each a line of `test/core/exe/limits.c`, pinned with gcc 15.2's answers beside (`limits.gcc`):
 
 | what | the evaluator | amd64's executable | arm64's executable | gcc on x86-64 |
 |---|---|---|---|---|
-| `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | not raised (`ucomisd`) | not raised (`fcmp`) | raised (`comisd`) |
+| `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | raised (`comisd`) | raised (`fcmpe`) | raised (`comisd`) |
+| any comparison of a signaling NaN: FE_INVALID | not raised | raised | raised | raised |
+| a float's copy that is a signaling NaN: FE_INVALID | not raised | raised (the look for a NaN is `ucomiss`) | raised (`fcmp`) | not raised |
 | the default NaN: 0/0, inf - inf, 0 * inf, sqrt(-1) | negative | negative | positive, the machine's | negative |
 
-Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of rustc's
-compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the optimization
-level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N not 8, 16, 32
-or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the evaluator.
+The comparison's flag (op-fcv-1223) costs an executable no instruction, one for another, `==` and `!=` staying `ucomisd` and
+`fcmp`; `__builtin_isless` and its kin, which raise none for a quiet NaN, compare each operand with itself first. The passes
+take a float's comparison and a conversion between floating formats as values that raise a flag (`:fenv`, as an addition), so
+none is shared across a call that may clear or read them (five programs of floating arithmetic, mandelbrot, nbody,
+spectral-norm, fasta and almabench: the same text after the passes as without). Ci, the evaluator, the images and the printed Go
+and Rust stay without the comparisons' flags: no node of a unit says that the program reads them, so each `<` that is false
+would look for a NaN, two comparisons more, in every program. A cure without that cost needs the builder to know, over the whole
+program, that `fetestexcept` or its kin is reached, and a kind of its own for the comparison then.
+
+Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
+rustc's compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the
+optimization level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N
+not 8, 16, 32 or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the
+evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`), where
+ci does: they are Go's own operators, which leave crt's flags alone; the values are ci's.
 
 *A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
 their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
@@ -33620,7 +33642,9 @@ The evaluator's answers come from one unit of all the cases, run by `tools/flatr
    A write to a free temporary, to a held value's register or to a variable's is named with the line. A held register may be loaded again from that value's own slot only
    (a float's: by the emitter's two functions that load float slots). Looser: an executable's own operations (the atomic accesses), before which every value is in its slot, may write any temporary,
    and a few functions have scratch of their own (`:may-write` in the judge's table). A flag's change is not a clobber: flags are held only from a comparison to its branch, and the branch's outcome is judged.
-3. **Its reads**: no register it was not given, and no flag or cell the table leaves undefined.
+3. **Its reads**: no register it was not given, and no flag or cell the table leaves undefined. The cells of the floats' state are
+   given, by rule and not by name: each one the table's `:float` declares, a mode's (`:mode`) as the program starts, a sticky flag's (`:sticky`) clear,
+   and over a call what they were. (Until 2026-12-23 amd64's were named in the judge, and arm64's, cells since FPSR's flags are, had no value: every float template was refused.)
 4. **A trap** where the evaluator faults and only there, of the same kind (a division's, a memory access's), with nothing changed before it.
 5. **The evaluator's step**, the exit an image's template takes when it leaves an operation to the evaluator, is judged too: nothing is changed at the exit, the operands are in the slots
    the step reads, and there is a reason to ask: the evaluator faults there, the result is a NaN (CR12-P65), a copy's ranges lie partly over each other or are past the longest
@@ -33686,9 +33710,9 @@ no case calls is not named as a gap.
 
 ### 48.4 The controls
 
-Thirty-two on amd64 and thirty-two on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
+Thirty-three on amd64 and thirty-three on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
 condition, a shift without its width's mask, a sign extension left out, a temporary not taken, a register no template may write, a register read that was not given, a flag with no
-value, a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
+value, a cell of the floats' state left without its value (refused by the cell's name), a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
 template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind, the read-only window's end a byte
 late, the test of a range's end left out, a branch on a float `>` taken on equal operands (these three are faults a reviewer made in the source and the check let pass, 2026-12-23,
 until ranges across a window's end and every comparison in a branch were cases); on arm64 an exclusive store of another size than its load; six of a call: a caller's register its callee does not put back, an argument in the place beside its own, a callee's stack

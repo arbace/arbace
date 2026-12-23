@@ -517,7 +517,7 @@
           m (reduce (fn [m [i v]] (word-bytes m (+ (long ctx) (* 8 (long i))) v)) m
                     (cond-> {n/env-cur-base (rec 2) n/env-fslots (rec 5) n/env-wslots (rec 6)}
                       (not exe) (assoc n/env-cur-slots (rec 1) n/env-cur-fn (rec 3) n/env-sp (rec 4) n/env-arena record n/env-depth (inc (long (has n/env-depth))))))
-          kept (cond-> {slots (rec 1) top record} base-in (assoc base-in (rec 2)) exe (assoc sp (rec 4)) true (into (map (fn [c] [c (get s c)]) (cond-> (into kept (keys (:units *isa*))) (not exe) (conj sp)))))
+          kept (cond-> {slots (rec 1) top record} base-in (assoc base-in (rec 2)) exe (assoc sp (rec 4)) true (into (map (fn [c] [c (get s c)]) (cond-> (into (into kept (keys (:units *isa*))) (keys (:floats *isa*))) (not exe) (conj sp)))))
           others (into {} (for [[j c] (map-indexed vector (:order (:table *isa*))) :when (not (contains? (:units *isa*) c))]
                             [c (case ((:cells (:table *isa*)) c) flag :undefined u128 (.shiftLeft (biginteger (bit-and Long/MAX_VALUE (noise (+ 900 (long seed) (long j))))) 63) (noise (+ 700 (long seed) (long j))))]))]
       [(rec 0) (merge s others given kept {:bytes (Bytes. m (.-written ^Bytes b))}) (into {} (map (fn [c] [c 128])) (concat (keys given) (keys kept)))])))
@@ -563,8 +563,8 @@
                                                  (:order (:table *isa*))))
                       go? (or resume (not native?)) given (if-not go? ((:native-entry *isa*) (assoc places :base base :exe exe :poll poll :word (fn [i] (word-at m0 (+ (long ctx) (* 8 (long i))))))) ((:entry *isa*) places))
                       flags (into {} (for [[c ty] (:cells (:table *isa*)) :when (= 'flag ty)] [c :undefined]))]
-                  (run-from prog (+ (long code-at) (long (if go? 0 nentry))) (merge regs flags units given {:bytes (if resume (unlogged mem #(word-bytes % (+ (long ctx) (* 8 (long n/env-resume))) resume)) mem)})
-                            (into {} (for [c (concat (keys given) (keys units))] [c 128])) seen called)))
+                  (run-from prog (+ (long code-at) (long (if go? 0 nentry))) (merge regs flags (:floats *isa*) units given {:bytes (if resume (unlogged mem #(word-bytes % (+ (long ctx) (* 8 (long n/env-resume))) resume)) mem)})
+                            (into {} (for [c (concat (keys given) (keys units) (keys (:floats *isa*)))] [c 128])) seen called)))
         returned (fn [s natively read]
                    (let [b (:bytes s)]
                      (or (when (:fault answer) (str "returns, where the evaluator has " (:fault answer)))
@@ -766,6 +766,7 @@
        ["a register it had not taken" "bin add i32" held "clobber: MOV32ri" (changing 'addq "gen-bin" (fn [x] [x '(movl (reg r11d) (imm 0))]))]
        ["a register no template may" "bin add i32" held "clobber: MOV32ri" (changing 'addq "gen-bin" (fn [x] [x '(movl (reg ebp) (imm 0))]))]
        ["a register it was not given" "bin add i32" held "read:" (changing 'addq "gen-bin" (fn [[op d _]] [(list op d '(reg r11))]))]
+       ["a cell of the floats' state left without its value" "fbin mul f32 1 of a constant" held "reads MXE, which it was not given" '{:unset MXE}]
        ["a flag with no value" "bin shl i32" held "undefined:" (changing (quote andq) "gen-bin" (fn [[_ d _ :as x]] [x (list (quote imulq) (quote (reg rcx)) (quote (reg r9))) (quote (sete (reg cl)))]))]
        ["a held operand's slot off by 8" "bin sub i32" slots "gives" (changing 'movq "slot-ld!" (fn [[op d [m a]]] [(list op d (list m (update a :disp (fnil + 0) 8)))]))]
        ["a register a value is held in" "bin add i32, beside held values" held "the register of a value held" (changing 'addq "gen-bin" (fn [x] (if-let [q (first (filter #(not (coll? %)) (keys (::held (meta x)))))] [x (list 'movq (list 'reg q) '(imm 0))] [x])))]
@@ -797,13 +798,12 @@
     ;; the x87 between two operations: nothing in it, the control word Linux's and Go's (a point's :cw another), its top and what it raised anything
     :units '{FCW 0x37F FEX 0x3D TOP 5 FTW 0 FC0 0 FC1 1 FC2 0 FC3 1}
     ;; a callee's frame, its results' registers, and what it leaves as it was: the context, the countdown, Go's own
-    ;; MXCSR's mode is a caller's by the ABI; a callee may change its flags (MXE), and no template asks which are set, but every
-    ;; operation adds its own to them, so they are given a value over a call: what they were
-    :callee '{:slots RSI :top R12 :sp RSP :value [RAX R8 R9] :kept #{RBX R13 R14 RBP XMM15 DF MXCSR MXE}}
+    ;; (the floats' cells, a caller's mode by the ABI and flags no template asks for, are over a call what they were: `float-cells`)
+    :callee '{:slots RSI :top R12 :sp RSP :value [RAX R8 R9] :kept #{RBX R13 R14 RBP XMM15 DF}}
     :windows [[3 4 5] [6 7 8] [9 10 11] [12 13 14] [29 30 31] [32 33 34]]
-    :entry (fn [{:keys [ctx stack]}] {'RAX ctx 'RSP stack 'XMM15 BigInteger/ZERO 'DF 0 'MXCSR 0x1F80 'MXE 0})
+    :entry (fn [{:keys [ctx stack]}] {'RAX ctx 'RSP stack 'XMM15 BigInteger/ZERO 'DF 0})
     ;; an executable's C stack is RSP; the caller's words, which the return puts back, in the record below the slots
-    :native-entry (fn [{:keys [ctx stack slots base exe poll]}] (cond-> {'RBX ctx 'RSI slots 'R12 (+ (long slots) (* 8 (long slot-words))) 'RSP (if exe base stack) 'XMM15 BigInteger/ZERO 'DF 0 'MXCSR 0x1F80 'MXE 0} (not exe) (assoc 'R13 poll)))
+    :native-entry (fn [{:keys [ctx stack slots base exe poll]}] (cond-> {'RBX ctx 'RSI slots 'R12 (+ (long slots) (* 8 (long slot-words))) 'RSP (if exe base stack) 'XMM15 BigInteger/ZERO 'DF 0} (not exe) (assoc 'R13 poll)))
     :native-memory native-record
     :slots 'RSI :countdown 'R13 :frame (fn [{:keys [ctx slots record stack]}] {'RBX ctx 'RSI slots 'R12 record 'RSP stack})
     :target #'exe/amd64
@@ -831,6 +831,7 @@
        ["a register it had not taken" "bin add i32" held "clobber: MOVZXi" (changing 'add "gen-bin" (fn [f] [f (zeroed 4)]))]
        ["a register no template may" "bin add i32" held "clobber: MOVZXi" (changing 'add "gen-bin" (fn [f] [f (zeroed 28)]))]
        ["a register it was not given" "bin add i32" held "read:" (changing 'add "gen-bin" (fn [[op d a _]] [(list op d a (x 4))]))]
+       ["a cell of the floats' state left without its value" "fbin mul f32 1 by a constant" held "reads UFC, which it was not given" '{:unset UFC}]
        ["a flag with no value" "bin shl i32" held "reads N, which it was not given" (changing 'and "gen-bin" (fn [f] [f (list 'cset (x 16) 'lt)]))]
        ["a held operand's slot off by 8" "bin sub i32" slots "gives" (changing 'ldr "based!" (fn [[op d [m a [_ off]]]] [(list op d (list m a (list 'imm (+ 8 (long off)))))]))]
        ["the result's slot off by 8" "bin sub i32" slots "writes slot" (changing 'sxtw "canon!" (fn [f] [f (list 'str (x 9) (list 'mem (x 20) '(imm 32)))]))]
@@ -959,17 +960,27 @@
   (let [c (or (first (filter #(= title (:title %)) cs)) (throw (ex-info (str "no case " title) {})))
         said (fn [r] (or (:bad r) (:unread r) (:refused r)
                          (when-let [[k] (first (filter #(not (contains? (into {} (mapcat second listed)) (first %))) (not-judged [(assoc r :case c)])))] (str "not judged, and not listed: " k))))
-        clean (said (judge-case c (dissoc mode :accepted) as vec)) r (binding [*fault* change] (judge-case c mode as vec)) why (said r) j (or (:bad-at r) (:j (meta (first (:points c)))))]
+        clean (said (judge-case c (dissoc mode :accepted) as vec))
+        ;; a change of the template, or {:unset CELL}: a cell of the floats' state left without its value
+        r (if (map? change) (binding [*isa* (update *isa* :floats dissoc (:unset change))] (judge-case c mode as vec)) (binding [*fault* change] (judge-case c mode as vec))) why (said r) j (or (:bad-at r) (:j (meta (first (:points c)))))]
     (cond clean [false name (str title ": the template itself is not judged right: " clean)]
           (nil? why) [false name (str title ": not refused")]
           (not (str/includes? why in-words)) [false name (str title ": refused for another reason: " why)]
           :else [true name (str title ": " why) c j])))
 
+(defn- float-cells
+  "The cells of the table T's state of floats (its :float) with what a template finds in them: a mode's as the program starts, a sticky flag's clear.
+  Every one the table declares: no template asks which exceptions are raised, but every floating operation reads the mode and adds to the flags. (The
+  x87's own state, `:units`, is as the case has it, over these.) The
+  other cells, a comparison's flags and the registers, have no value a template was not given."
+  [t]
+  (let [{:keys [mode sticky]} (:float t)] (into (into {} (map (fn [c] [c 0])) sticky) mode)))
+
 (defn- setup [root isa]
   (let [i (get isas isa) table (m/read-table (str root "/test/core/mach/" isa ".edn"))]
     (n/isa-table isa)
     (doseq [[ns path] (:sources i)] (load-marked! ns (str root "/" path)))
-    (into (assoc i :target @(:target i) :table table :units (into {} (filter (comp (:cells table) key)) (:units i)))
+    (into (assoc i :target @(:target i) :table table :floats (float-cells table) :units (into {} (filter (comp (:cells table) key)) (:units i)))
           (for [c [:instances :decoded :pruned :routines]] [c (ConcurrentHashMap.)]))))
 
 (defn- both-sets
