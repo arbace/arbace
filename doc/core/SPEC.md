@@ -22981,7 +22981,7 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
 
 `bin/core-kernel go-diff` (bin/lib/core/go-diff, test/core/godiff/) writes random Go programs, each of one right answer by Go's
 specification, runs them over every road Arbace has for Go and holds each answer to Go's own toolchain at its pin (go1.27.1,
-`ARBACE_GOROOT`; built optimized and with `-N -l`, which must agree). By hand: it needs Python; the committed programs do not.
+`ARBACE_GOROOT`; built optimized and with `-N -l`, which must agree). By hand: it needs Python; the committed program does not.
 
 **The roads.** `goi`: goi, the interpreter of the Go forms (`arbace.go.run`). `core`: the unit of `arbace.kernel.go`'s lowering
 on the core's evaluator (`arbace.kernel.corego`), the only road the core has for Go: no compiled or native one takes a Go unit
@@ -22999,15 +22999,25 @@ sorted) or counted; goroutines meet through channels. Each program leaves out ab
 **The judge** (diff.py; RULES' four of 2026-12-23). A program's kind on a road is `equal`, `refused` (a class the product names
 itself), `differs`, or a fault: a crash, a program missing, a tool's own failure, a class that says something threw. Only equal
 and refused pass; the run prints how many programs each road judged, and a road that judged none fails it. A program that ends a
-run is judged and the run goes on past it. The judge's two mutants (`GODIFF_MUTANT`): `crash`, goi's outputs cut in half and
-ended with status 2; `refuse`, every program of goi's road refused. Both end the run with status 1 (seeds 1-6: "2 crash, 4
-equal"; "judged 0 of 6 programs -- FAIL: a road that judged none").
+run is judged and the run goes on past it. A line that belongs to no program (before the first one's, or of a program the file has
+not) is a fault, `stray`. `go-diff files DIR` takes any programs: each is one, its whole standard output, its status and its
+standard error's class (its own lines, then the panic's or fatal error's first line, addresses apart) held to Go's.
 
-**The committed programs** (`bin/core-kernel go-run-sample`, no Python): `test/core/kernel/go_diff_sample`, the faults below
-each reduced to a function, and `go_diff_random`, 33 programs, the fewest lines that hold every one of the generator's 213
-features (a greedy cover). Each is run by goi and by the evaluator, whose outputs must be equal, and goi's must be Go's own,
-recorded beside the program (`.out`). `bin/core-kernel go-diff sample` writes both again (the Go file from its seeds, the forms,
-the answers). Controls over go_diff_sample's unit: test/core/kernel/go-diff-controls.txt.
+Until the review of abc2f3be6a the judge dropped the lines before the first program's, and in `files` the lines without a
+program's tag, unsaid: a program whose output differed in five places was `equal`. The outputs kept of the wide runs below (seeds
+101-600, 1001-1200, 2001-2300, 3001-3200: Go's and the four roads', 301 outputs, 363 thousand lines) hold no such line, so their verdicts stand; those
+of seeds 1-100 are not kept.
+
+The judge's mutants (`GODIFF_MUTANT`), each of which must end the run with status 1: over programs, `crash` (goi's outputs cut in
+half, status 2), `cut` (cut, the status kept), `stray` (a line before the first program's), `refuse` (every program refused: "judged
+0 of 6 programs -- FAIL: a road that judged none"); over a file without tags that panics, `cut`, `stray`, `status`, `stderr` (another
+panic).
+
+**The committed program** (`bin/core-kernel go-run-sample`, no Python): `test/core/kernel/go_diff_sample`, the faults below each
+reduced to a function. It is run by goi and by the evaluator, whose outputs must be equal, and goi's must be Go's own, recorded
+beside it (`.out`). `bin/core-kernel go-diff sample` writes the forms and the answer again. Controls over its unit:
+test/core/kernel/go-diff-controls.txt. It alone catches the mutants of the cures, so no random program is committed (33 were
+until the review; they took 2 to 4 minutes of the step).
 
 **The faults found**, each decided by the specification and gc's runtime, all Arbace's:
 
@@ -23024,14 +23034,28 @@ the answers). Controls over go_diff_sample's unit: test/core/kernel/go-diff-cont
 | a loop body's panic recovered by the ranged function goes unnoticed; a yield called after it runs the body again | goi's runtime | gc's state of the loop (ready, panicking, done, exhausted) and its four messages |
 | the call of a nil function, or of a nil interface's method, panics before its arguments run | goi's runtime | the arguments first, then the panic |
 
+| an interface literal's type named `interface {Q()}` in messages; two interfaces over `rand.Rand` of math/rand and of math/rand/v2 one type, a value of one satisfying the other | goi's builder | the text by `type-text`, as cmd/compile's types/fmt.go writes it; the key goi's runtime interns by is that text, with its LinkString after it when another type has the text |
+| an instance's name (`main.G[struct { x int }]`) without gc's `main.x`, `int = int`, `chan (<-chan int)` | goi's builder | the same function's other mode, LinkString |
+| `chan <-chan int`, a struct's tags left out, in messages | goi's runtime | `typeName`: gc's parentheses and tags |
+
 The first four classes are held by go_diff_sample or by repr/go's unit tests (test/repr/go/convert), the builder's and the
-evaluator's by go_diff_sample; the two of goi's runtime (go/arbace/goi, compiled into the executable) by goi's interpreter tests
-test/goi/run/go/t/rangefunc.ae and nilcall.ae, true from the next build on. Until stage 0 is built from them, a wide run steps
-round both (`GODIFF_AVOID=iter-recover,nil-call`), as the committed programs do. Also: the lowering's lookup of a literal many
+evaluator's by go_diff_sample; the three of goi's runtime (go/arbace/goi, compiled into the executable) by goi's interpreter
+tests test/goi/run/go/t/rangefunc.ae, nilcall.ae and typenames.ae, true from the next build on. Until stage 0 is built from them, a wide run steps
+round the first two (`GODIFF_AVOID=iter-recover,nil-call`). Also: the lowering's lookup of a literal many
 forms share was superquadratic in a file's literals; indexed (the same units, byte for byte; a file of 25 programs in 45-75 s,
 before 180 s).
 
-**Left as they are.** goi reaches at most 16 interpreted types' methods of one signature from compiled code
+**The types' texts** (one table by hand, 101 types on Go, goi and core: interfaces, structs, functions, channels, maps, named and
+generic types, embedded, renamed, tagged, unexported and empty ones; each by reflect's `String`, `%T`, the asserted and the found
+type of a failed assertion, and an instance's name; print equal to Go throughout). goi's and core's agree with Go in every
+assertion's asserted type, but for the third row above until the next build, and in every instance's name. What stays is
+reflect's own view, recorded in doc/go/GOI-SPEC.md: an interpreted interface type is `interface {}` (GC71), so `%T` of a
+`[]interface{ Q() }` is `[]interface {}`; an unnamed struct's embedded field is a plain field, `struct { T main.T }` (GC127). The
+found type of a message comes from there too. The core's lowering refuses, by its class `type`, a package with two types it spells
+the same (the two `rand.Rand`).
+
+**Left as they are.** goi reaches at most 16 interpreted types' methods of one signature (64 of sort's three from the next build,
+GD1) from compiled code
 (go/arbace/gotable.edn, `:stubs`: `Len() int`, `Less(i, j int) bool`, `Swap(i, j int)`): a program of more types that
 `sort.Sort` takes panics with goi's own message. The generator uses four sorted types a file. A value method called through a
 nil pointer (`p.V(f())`): gc runs f and then panics, goi panics first; the specification orders the dereference and the call
@@ -23053,14 +23077,13 @@ thousand programs of seeds 101 to 2300 hold 214 features (the rarest: a range ov
 range over a function, in 12); the counts are in each run's features.tsv. A run of 300 takes 20-25 min on the loaded host, half
 of it the lowering; the tools kept loaded take 3.5-6 GiB.
 
-**DECISION GD1 (not ruled): the stubs of sort's three signatures.** (a) 64 slots each for `Len() int`, `Less(i, j int) bool` and
-`Swap(i, j int)` in go/arbace/gotable.edn's `:slots-of` (16 now), as `String() string` has 256; (b) 16, the limit goi's own message
-names. Evidence: 4 of 200 programs, bundled 20 a file, passed 16 sorted types; one program alone never did. Recommended: (a), at the
-next build that changes the table; its cost in the executable's size is not measured.
+**GD1 (the coordinator's answer to the review, 2026-12-23): 64 stub slots** for each of sort's three signatures, `Len() int`,
+`Less(i, j int) bool` and `Swap(i, j int)`, in go/arbace/gotable.edn's `:slots-of` (16 before), from the next build that makes the
+table; `String() string` has 256. Evidence: 4 of 200 programs, bundled 20 a file, passed 16 sorted types; one program alone never
+did. Its cost in the executable's size is not measured.
 
-**DECISION GD2 (not ruled): the wide run.** (a) by hand, with a new seed range when goi, repr/go or the lowering changes; (b) a night
-step of 100 new seeds (about 10 min, 4 GiB, Python on the host). Recommended: (a) now, (b) with the other crops' random runs if
-they become steps.
+**GD2 (the same answer): the wide run stays by hand**, with a new seed range when goi, repr/go or the lowering changes; not a night
+step.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 

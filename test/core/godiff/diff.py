@@ -218,7 +218,8 @@ def road(d, i, r, past=None):
         elif MUTANT == "stray":  # a line before the first program's
             open(o + ".out", "wb").write(b"a line of no program\n" + t)
         elif MUTANT == "stderr":  # another panic than the program's
-            open(o + ".err", "a").write("panic: a mutant's\n")
+            e = open(o + ".err", encoding="latin1").read()
+            open(o + ".err", "w", encoding="latin1").write("panic: a mutant's\n" + e)
         elif MUTANT == "status":
             st = 7
     return o, st, open(o + ".err", encoding="latin1").read(600)
