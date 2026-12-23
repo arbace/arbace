@@ -15665,6 +15665,116 @@ instantiation fail for want of resources. (b) Refused by name, as before: the mo
 - (b) A table of types made when the program starts, a type an address in it: no hash, a pass over every module's types then.
 - *Recommended: (a).*
 
+### 22.17 The fourth step (wasm-flat4-1223, 2026-12-23): atomics, gc's design, the imports
+
+§22.15 left 142 modules refused, in three classes: gc (107), import (23) and atomics (12). This step counted what each class would
+free in functions, not modules, by reading each refused module's function section: gc 1,004 functions (core gc 248 in 54
+modules, custom-descriptors 756 in 53), atomics 116 (`atomic.wast` #1 has 64, #249 has 48, #244 has 4, and nine shared memories
+have none), and the two imports whose provider is refused for gc have 7. gc frees the most, but this step was asked to design gc
+first and build it only if it is contained. Atomics are built. gc is designed and not built (below, and CR11-W45). The imports
+follow from those two.
+
+**Atomics** (CR11-W43). These are the operations c-atomics added for C: `flat.atomic-load`, `-store`, `-rmw`, `-cas` and
+`flat.fence`, each at `seq_cst`, every one of Wasm's being sequentially consistent. They use the addresses the flat accesses
+already make.
+- **Alignment.** Each access checks that its effective address, the offset included, is a multiple of its size. If not, it traps
+  with "unaligned atomic". This check comes before the bounds check, which is wai's order.
+- **Sub-word operations.** A sub-word rmw or cmpxchg works at its own width (`u8`, `u16`, `u32`), and its old value comes back
+  zero-extended. cmpxchg compares its expected value cut to the access's size.
+- **wait and notify.** One thread runs, as in wai. notify wakes nobody and gives 0. wait gives 1 when the value is not the one
+  expected, and 2 (timed out) when it is, because no other thread can wake it. wait on a memory that is not shared traps with
+  "expected shared memory".
+- **Shared memories.** A shared memory is that module's ordinary memory: with one thread nothing else can see it move.
+  §22.15's guess that a shared memory must be reserved at its largest size held only for several threads. An import's
+  sharing must equal the export's, or the two have different types. spectest's `shared_memory` (1 to 2 pages, shared) is the
+  layer's, as wai's is.
+- **No new operation of the dialect, and no thread.** The layer's globals stay one program's.
+
+The census of the four threads scripts: 114 modules, all lowered (166 functions; before, 102 modules and 50 functions).
+
+**Natively** (CR11-W44). Each function enters natively. The loader's images have no template for an atomic access, though:
+only an executable's own code has one (§31). So in flatrun's native run, each atomic access is the evaluator's step. Of
+`atomic.wast`'s native run: 78 loads, 42 rmws, 14 cmpxchgs and 7 stores. The verdicts are equal either way.
+
+**gc: the design** (CR11-W45, not built). The question was whether gc's objects can be the managed units' objects, so that no
+second heap comes to be. They can, and only one way keeps it to one heap:
+- **One heap means Go's.** Every managed world's objects are Go objects under one collector (§36.1). Wasm's gc objects already
+  are too: wai's `Struct` and `Array`, used by corewasm's evaluator (§22.6) and by w2g's programs.
+- **The flat world cannot hold them.** A flat world holds no Go pointer in its memory (CR4b-Q7). It holds a managed object
+  only by a handle of §20.5's table, and that table is a root. So a gc reference in flat code would be a cell, a lookup and a
+  drop for each value. A cycle through such cells is never collected (§36.4), and gc programs make cycles of references.
+- **So a module that holds a gc value is a managed unit, not a flat one.** Its functions would be compiled by §32's compiler
+  with a Wasm target over wai's machine, as corewasm runs them now:
+  - `:value` is wai's `V`;
+  - an object is wai's `Struct` or `Array`;
+  - i31 is unboxed in `V`;
+  - casts use W42's identities as the runtime types;
+  - its memory and tables are wai's slices.
+
+  The unit would go through §39's store as the stage `managedc-wasm` (`arbace.kernel.managedstore`). A module without gc values
+  stays flat. Where a flat module and a managed one link, the boundary is §20's: numbers by value, funcref and externref by
+  handle.
+- **Neither of corejrt's places nor jrt's objects.** Those are the JVM's object model. A third model gains nothing over wai's,
+  which already has Wasm's semantics (i31, exact types, descriptors).
+- **The rejected options.** One is a heap in linear memory with a collector of our own: a second heap, plus a collector and
+  stack maps for native code. The other is objects bump-allocated and never freed, as W40's exceptions are: a second heap that
+  grows without end in any program that allocates in a loop.
+
+This is not contained. It is a sixth target of §32, of the size of Python's or JavaScript's (§32.20, §32.40), plus a rule for
+which modules of a script go which way, plus the boundary between them. So nothing of it is built here, and the 107 modules
+stay refused as gc.
+
+**The imports** (CR11-W46). The two modules whose provider is refused for gc, `ref_get_desc.wast` #36 and
+`struct_new_desc.wast` #40, follow their provider: they stay refused, and their reason now names the provider's class ("the
+import "A" "b", whose module is refused (gc)"). A refused module's registered name keeps its class for this. The 21 imports of
+nothing stay refused, and their reason says so ("..., which no module gives"). They are module definitions, read and validated
+and never linked:
+- `memory_max.wast` #2 to 4;
+- `memory_max_i64.wast` #1 to 4;
+- `exact-func-import.wast` #1, 4 and 32;
+- `name.wast` #37 to 41 and 43;
+- `name_annot.wast` #6, 7, 11, 24 and 33.
+
+**Judged** (this host, arm64, stage 0):
+- **Failing first.** Before the change, the four threads scripts gave 206 verdicts equal to wai's record and 301 refused: 258
+  for atomics (all 249 of `atomic.wast`'s, 6 of `exports.wast`'s, 2 of `memory.wast`'s, 1 of `imports.wast`'s) and 43
+  for the link's own checks.
+- **After, on the evaluator and natively.** 511 equal on each side, 0 different, 41 refused. All 41 are `imports.wast`'s link
+  checks. The two unlinkable imports of another sharing are now judged and pass.
+- **Controls.** `test/core/kernel/wasm-flat-atomics.wast`: 35 verdicts on each side, and two mutants:
+
+| Mutant | Rule | Fails |
+|---|---|---|
+| no-align | an atomic access's alignment check left out | atomics#12 to 15, 19, 21, 26 |
+| cas-always | cmpxchg storing whatever value it found | atomics#6, 7 |
+
+### 22.18 Decisions the fourth step adds (CR11-W43 to CR11-W46), not ruled: what is built carries the recommended option
+
+**CR11-W43: Wasm's atomics with one thread.**
+- (a) **c-atomics' operations at `seq_cst`, wai's answers for wait and notify, a shared memory an ordinary one.** The scripts'
+  verdicts are wai's, and nothing is new in the dialect, the evaluator or the layer.
+- (b) Threads: a futex for wait and notify, the layer's globals (`wf$depth`, `wf$exn`, `wf$tail`, `wf$targs`) each thread's
+  own, and a shared memory reserved at its largest size so that it never moves. No script of the testsuite starts a thread.
+- *Recommended: (a); (b) when a program with threads asks.*
+
+**CR11-W44: atomic accesses in the loader's images.**
+- (a) **The evaluator's step for each, as built.** The verdicts are equal, but a loop of atomics runs at the evaluator's pace.
+- (b) Templates for the four operations in both ISAs' tables, through the window as a flat access is, and ldaxr/stlxr and
+  lock cmpxchg as the executables' own code has them (§31). This is the native back end's task, not the lowering's.
+- *Recommended: (a) now, (b) as that task.*
+
+**CR11-W45: gc's objects.**
+- (a) **The managed units' objects.** A module that holds a gc value is compiled by §32's compiler, its target over wai's
+  machine, so its objects are wai's under Go's one collector, and it is stored by `managedstore`. Flat and managed modules link
+  through §20's boundary. Large: a target, a rule for splitting a script, and the boundary.
+- (b) A heap in linear memory with a collector of our own: a second heap, its own collector, and stack maps in both ISAs.
+- (c) Objects bump-allocated in linear memory and never freed: contained, but a second heap that only grows.
+- *Recommended: (a). Not built (not contained). (b) and (c) are rejected because each makes a second heap.*
+
+**CR11-W46: the imports.** (a) **Both kinds stay refused, each reason saying which it is**: of nothing (a definition, never
+linked), or of a module refused (that module's class). (b) Run a definition's other rows by linking nothing: no row of those
+modules runs anyway. *Recommended: (a).*
+
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
 OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):
