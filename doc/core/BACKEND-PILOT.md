@@ -1823,7 +1823,8 @@ Its core.call steps went from 2236 on 774eb6537 to 95.
 ### 20.4 The controls
 
 - **Required: `emit --no-warea`**, a frame that skips its own wide area (the callee's wide registers left in its caller's
-  area). native-sample's row `control no-warea` rejects it: status 101 against the evaluator's 95, and the output differs. In
+  area). native-sample's row `control no-warea` rejects it: status 101 against the evaluator's 95, and the output differs (since
+  2026-12-23 over native-wcalls, its line lfact: on amd64 native-sample's run ends in a Go panic, which is no wrong result). In
   the probe, lfact's and outer's lines differ.
 - **`nwide` taken out** (review 819's L2, committed): `flatrun --native-nwide off` (coreflat's `NativeNwide`) gives each exit
   fresh registers, so a value Go holds is lost. native-sample's rows: `control no-nwide`, the default run's (status 88,

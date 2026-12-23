@@ -27,8 +27,8 @@ printf '#!/bin/bash\nprintf "%%s\\n" "%s" "%s"\n' "$r/packs/a" "$r/packs/b" > "$
 for x in a b; do echo x > "$r/packs/a/haskell-stg-libs-O0-ghc-9.14.1/p/$x.stg.ae"; echo 'x = 1' > "$r/test/python/samples/$x.py"; done
 printf 'ok\ta.go\nok\tb.go\n' > "$r/forms.tsv"; mkdir -p "$r/oi/lib"; printf 'a\nb\n' > "$r/oi/lib/order.txt"
 printf '%s\n' samples/a.py samples/b.py > "$r/test/python/essential-aot.txt"
-trip() { # CROP PREFIX ROWS: CROP's driver over two units, PREFIXa and PREFIXb, its judge writing ROWS (@ the prefix); ocaml has a third, testlib/Testing
-  local crop=$1 pre=$2 rows=$3
+trip() { # CROP PREFIX ROWS [FLAG]: CROP's driver over two units, PREFIXa and PREFIXb, its judge writing ROWS (@ the prefix); ocaml has a third, testlib/Testing
+  local crop=$1 pre=$2 rows=$3 rc=${4:-}
   root=$r work=$t/work main=$r; mkdir -p "$work"
   arbace_tool() {
     if [ "$3" = ir ]; then awk -F'\t' '{ print $1 "\t" $3 "\tok\t" }' "$4" > "$5"; return; fi
@@ -39,7 +39,7 @@ trip() { # CROP PREFIX ROWS: CROP's driver over two units, PREFIXa and PREFIXb, 
     haskell) run_haskell --libs ;;
     ocaml) OI_DIR=$r/oi run_ocaml --stdlib ;;
     python) run_python --essential ;;
-    go) GO_CORE_FORMS=$r/forms ARBACE_GOROOT=$r/go run_go ;;
+    go) GO_CORE_FORMS=$r/forms ARBACE_GOROOT=$r/go run_go $rc ;;
   esac
 }
 for c in haskell:lib/p/ ocaml:stdlib/ python:samples/ go:; do
@@ -49,6 +49,12 @@ for c in haskell:lib/p/ ocaml:stdlib/ python:samples/ go:; do
   must fail "$crop: a crash of the lowering written as a refusal" "no refusal by name" trip "$crop" "$pre" "$a@b$x\trefused\tlower\t1\tNullPointerException\n"
   must fail "$crop: a unit with no row" "have no row" trip "$crop" "$pre" "$a"
 done
+must fail "go: a crash of the checker or the printer" "no refusal by name" trip go "" 'a\tpass\t-\t1\t\nb\trefused\tcrash\t1\tthe printer: NullPointerException\n'
+must fail "python: IR its own verifier refuses" "no refusal by name" trip python samples/ 'samples/a.py\tpass\t-\t1\t\nsamples/b.py\trefused\tinvalid\t1\tx\n'
+must fail "go: a unit judged twice" "a second row" trip go "" 'a\tpass\t-\t1\t\nb\tpass\t-\t1\t\nb\tpass\t-\t1\t\n'
+recording() { (trip go "" "$1" --record); local st=$?; [ $st != 0 ] && [ -e "$r/test/core/kernel/go-results.edn" ] && echo "a record written"; [ $st = 0 ] && [ ! -e "$r/test/core/kernel/go-results.edn" ] && { echo "no record"; st=1; }; rm -f "$r/test/core/kernel/go-results.edn"; return $st; }
+must fail "go --record: a crash is not recorded" "nothing recorded" recording 'a\tpass\t-\t1\t\nb\trefused\tlower\t1\tx\n'
+must pass "go --record: a pass and a refusal by name are" "" recording 'a\tpass\t-\t1\t\nb\trefused\tshape\t1\tx\n'
 must fail "go: every unit refused" "no unit passed" trip go "" 'a\trefused\tshape\t1\tx\nb\trefused\tshape\t1\tx\n'
 printf '{:units 2 :pass 2 :fail 0 :refused {}\n :failing []}\n' > "$r/test/core/kernel/go-results.edn"
 must fail "go: a recorded pass now refused" "1 pass, 2 recorded" trip go "" 'a\tpass\t-\t1\t\nb\trefused\tshape\t1\tx\n'
@@ -60,6 +66,8 @@ rm "$r/test/core/kernel/go-results.edn"
 verdict() { . "$L/judged.bash"; [ "$(typer_verdict "$1" "$t/none" "$t/err")" = no-dump ] || { echo "a crash"; return 1; }; }
 echo 'Execution error (ExceptionInfo) at arbace.repr.ocaml.typer.env/type-error (env.ae:85).' > "$t/err"
 must pass "ocaml's typer: a type error is no-dump" "" verdict 1
+echo 'Execution error (ExceptionInfo) at arbace.repr.ocaml.typer.fmt/fail (fmt.ae:26).' >> "$t/err"; sed -i 1d "$t/err"
+must pass "ocaml's typer: a format's type error is no-dump" "" verdict 1
 must fail "ocaml's typer: a time limit" "a crash" verdict 124
 echo 'Execution error (NullPointerException) at arbace.repr.ocaml.typer/x (typer.ae:1).' > "$t/err"
 must fail "ocaml's typer: an exception of another kind" "a crash" verdict 1
@@ -226,6 +234,30 @@ must fail "repr-asm print-oracle: no llvm-mc" "nothing compared" poracle "$t/no-
 netr() { local status=0; eval "$(body "$src/bin/net-check" result)"; printf "$1" > "$t/n1"; printf "$1" > "$t/n2"; result x "$t/n1" "$t/n2"; return $status; }
 must pass "net-check: two equal sessions" "" netr 'hi\n'
 must fail "net-check: two empty sessions" "nothing compared" netr ''
+
+# ---- native-sample's controls (nat_control, bin/core-kernel): flatrun a stub that runs EXPR, the native run's when --native is given:
+# a control is caught by its own fault's status, line or words, never by a refusal, a time limit or a missing image
+printf '#!/bin/bash\ncase " $* " in *" --native "*) eval "$NATIVE" ;; *) eval "$EVAL" ;; esac\n' > "$t/flatrun"; chmod +x "$t/flatrun"; echo img > "$t/x.img"
+natc() { # SPEC EVAL NATIVE [IMG]
+  local n=0 bad=0 flat_exe=$t/flatrun; export EVAL=$2 NATIVE=$3
+  . "$src/bin/lib/budget-run.bash"; eval "$(body "$src/bin/core-kernel" nat_control; body "$src/bin/core-kernel" nat_reject | sed 's/ 60 "/ 1 "/')"
+  nat_control x "${4:-$t/x.img}" c.core - "$1"; [ $bad = 0 ]
+}
+nref='echo "flatrun: internal: native: an image of an earlier format" >&2; exit 70' nseg='echo "flatrun: fault: segmentation fault at 0x0 in f" >&2; exit 139'
+must pass "native control: the status of its fault" "" natc status:2 'exit 1' 'exit 2'
+must pass "native control: its line changed" "" natc line:sum 'echo sum 1; exit 3' 'echo sum 2; exit 3'
+must pass "native control: a load past the end the evaluator faults on" "" natc line:a "$nseg" 'echo a 0; exit 3'
+must pass "native control: its fault's words" "" natc 'line:sum//fault:segmentation fault at .* in f' 'echo sum 1' "$nseg"
+must fail "native control: the evaluator's run" "is the evaluator's" natc line:sum 'echo sum 1; exit 3' 'echo sum 1; exit 3'
+must fail "native control: another status than its fault's" "not the status 2" natc status:2 'exit 1' 'exit 3'
+must fail "native control: another line changed" "its line sum is the evaluator's" natc line:sum 'echo sum 1; echo m 1' 'echo sum 1; echo m 2'
+must fail "native control: a refused image" "did not end by itself" natc line:sum 'echo sum 1' "$nref"
+must fail "native control: a refused image, a fault wanted" "no fault of its own" natc 'fault:segmentation fault' 'echo sum 1' "$nref"
+must fail "native control: a time limit" "took the time limit" natc line:sum 'echo sum 1' 'echo sum 2; sleep 5'
+must fail "native control: a missing image" "no image" natc line:sum 'echo sum 1' 'echo sum 2' "$t/none.img"
+must fail "native control: the evaluator refused" "the evaluator's own run" natc line:sum "$nref" 'echo sum 2'
+must fail "native control: the evaluator's own fault" "its fault is the evaluator's" natc 'fault:segmentation fault' "$nseg" "$nseg"
+
 
 echo "judge-audit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo FAILED)"
 exit $fail
