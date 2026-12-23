@@ -13250,9 +13250,10 @@
                (cond-> (capture-field ctx (:id e)) (checking?) (assoc :cx-cap (:id e)))
                (var-node (:id e))))
       ;; a structured binding of an array's element or a data member: the subobject's expression (decomposition!)
-      :binding (if (and (:lambda ctx) (not= (:fn e) (:fn-id ctx)))
-                 (fail :decl "a structured binding captured by a lambda")
-                 (:expr e))
+      :binding (cond (not (and (:lambda ctx) (not= (:fn e) (:fn-id ctx)))) (:expr e)
+                     (checking?) (fail :decl "a structured binding captured by a lambda")
+                     (or *unevaluated* (not (#{:local :param} (:sto e)))) (:expr e)
+                     :else (capture-field ctx e))
       :capfield (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
@@ -16504,13 +16505,18 @@
         encl (:encl lam)
         obj (deref-node {:op :this :ty (:this-type ctx) :cat :pr})]
     (if-let [i (get @caps k)]
-      (let [f (nth (:fields (abi/cls lid)) i)] (if (= :this k) (rv (field-node obj lid i)) (field-node obj lid i)))
+      (let [f (nth (:fields (abi/cls lid)) i)] (cond (not= :this k) (field-node obj lid i)
+                                                               ;; (cpp-diff-1223, the code generator: `[*this]`, the member is the object's
+                                                               ;; copy, [expr.prim.lambda.capture]/10, and `this` its address, /13)
+                                                               (:star f) (let [e (field-node obj lid i)] {:op :addr :e e :ty (abi/ptr (:ty e)) :cat :pr})
+                                                               :else (rv (field-node obj lid i))))
       (let [_ (when (some-> (:sealed lam) deref)
                 ;; (CP290 (a): a generic lambda's closure object is made where the lambda is; a capture its call operator's
                 ;; specialization finds that the definition's scan did not is refused, not added to an object already built)
                 (fail :lambda "a capture of a generic lambda its definition did not name: " (if (= :this k) "this" (:name (var* k)))))
             mode (or (get (:explicit lam) k) (:default lam))
-            v (when (not= :this k) (var* k))]
+            ;; (cpp-diff-1223, the code generator: a structured binding, its entity the key, captured as the object it names)
+            v (cond (= :this k) nil (map? k) {:name nil :ty (:ty (:expr k))} :else (var* k))]
         ;; (cpp-indep3, the checker: a variable that is not captured is reported where it is named, at the node analyzed, and
         ;; the analysis goes on as if it were captured by reference, so the lambda's type stays what GCC deduces -- its
         ;; return type the variable's, cpp0x/lambda/lambda-err2.C's `[]() { return a(); }` still returning bool)
@@ -16534,10 +16540,17 @@
                       (*on-refusal* (ex-info "codegen: 'this' is not captured (for this lambda function)" {:codegen/refused :lambda-capture}) n)))
                 te (this-expr encl)
                 i (count (:fields (abi/cls lid)))]
+            (if (= :star mode)
+              (let [src (deref-node te)]
+                (abi/update-cls! lid update :fields conj {:name nil :ty (:ty src) :access :private :i i :capture true :star true})
+                (swap! caps assoc k i)
+                (swap! (:inits lam) conj [i (init-for (:ty src) src encl :copy)])
+                (capture-field ctx k))
+              (do
             (abi/update-cls! lid update :fields conj {:name nil :ty (:ty te) :access :private :i i :capture true})
             (swap! caps assoc k i)
             (swap! (:inits lam) conj [i {:i :expr :e te}])
-            (rv (field-node obj lid i)))
+            (rv (field-node obj lid i)))))
           (nil? mode)
           (let [t (:ty v)
                 at0 (when (checking?) (some-> *at* deref))]
@@ -16559,7 +16572,7 @@
                 ;; bound cannot be captured by copy, only by reference"; cpp1y/vla5.C)
                 _ (when (and (checking?) (= :copy mode) (:vla (abi/unq (abi/non-ref (:ty v)))))
                     (fail :vla-type "array of runtime bound '" (:name v) "' cannot be captured by copy, only by reference"))
-                src (entity-expr encl [{:e :var :id k}] nil)
+                src (entity-expr encl [(if (map? k) k {:e :var :id k})] nil)
                 i (count (:fields (abi/cls lid)))
                 ft (if (= :ref mode) (abi/lref (:ty src)) (abi/non-ref (:ty v)))]
             (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname (:name v))))
@@ -16664,6 +16677,26 @@
 
 (declare generic-lambda-expr)
 
+(defn- gen-capture-keys
+  "cpp-diff-1223, the code generator: the keys (capture-field's) of a simple-capture `nm` that names no single variable: a function
+  parameter pack's expansion, `x...`, its elements' ([expr.prim.lambda.capture]/17), or a structured binding, itself (/8, C++20's
+  P1091 and P1381); nil for another."
+  [scope nm]
+  (when-not (checking?)
+    (if-let [[_ x] (re-matches #"(?s)([A-Za-z_][A-Za-z_0-9]*)\s*\.\.\." nm)]
+      (when-let [e (first (filter #(= :varpack (:e %)) (lookup scope x)))] (vec (:ids e)))
+      (when (re-matches #"[A-Za-z_][A-Za-z_0-9]*" nm)
+        (let [e (first (lookup scope nm))] (when (= :binding (:e e)) [e]))))))
+
+(defn- gen-explicit
+  "The explicit captures `explicit` {key mode} with gen-capture-keys' of the lambda-introducer's `items`."
+  [explicit scope items]
+  (if (checking?) explicit
+      (into explicit (for [it items :when (not (#{"=" "&" "this" "*this"} it)) :when (not (str/includes? it "="))
+                           :let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]
+                           k (gen-capture-keys scope nm)]
+                       [k (if byref :ref :copy)]))))
+
 (defn- lambda-expr [ctx n]
   (if (:_glam (first (kids n)))
     (generic-lambda-expr ctx n)
@@ -16758,7 +16791,8 @@
                                                  (some-> (:fn-id ctx) fnd) (not (some-> (:fn-id ctx) fnd :cls)))
                                         (fail :this "invalid use of 'this' in non-member function"))
                                       [:this :copy])
-                                  (= nm "*this") (fail :lambda "a capture of *this")
+                                  (= nm "*this") (if (checking?) (fail :lambda "a capture of *this") [:this :star])
+                                  (gen-capture-keys (:scope ctx) nm) nil ; (below: cpp-diff-1223)
                                   :else (let [e (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm)))]
                                           ;; (queue 492, the checker: a simple capture names an entity unqualified lookup
                                           ;; finds, [expr.prim.lambda.capture]/5; GCC's "'i' was not declared in this scope";
@@ -16767,6 +16801,7 @@
                                           (when (and (not e) (cx-declared-nowhere? nm) (cx-undeclared? (:scope ctx) nm)) (fail :undecl "use of undeclared identifier '" nm "'"))
                                           (when-not e (fail :lambda "capture of " nm))
                                           [(:id e) (if byref :ref :copy)]))))
+        explicit (gen-explicit explicit (:scope ctx) items)
         lam (assoc lam :explicit explicit)
         lctx (assoc lctx :lambda lam)
         ;; explicit captures in their order, then init-captures
@@ -16776,7 +16811,9 @@
               (if-let [ic (cx-init-capture-item it)]
                 (cx-init-capture-other! lctx fs ic (get init-nodes (swap! init-i inc)))
               (let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]
-                (capture-field lctx (if (= nm "this") :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm))))))))))
+                (if-let [ks (when-not (= "this" nm) (gen-capture-keys (:scope ctx) nm))]
+                  (doseq [k ks] (capture-field lctx k))
+                (capture-field lctx (if (#{"this" "*this"} nm) :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm)))))))))))
         body-s (binding [*cutoff* (if (checking?) (long (or (:cx-lam-cutoff (abi/cls id)) Long/MAX_VALUE)) Long/MAX_VALUE)] (stmt lctx body))
         ret (:ret (:ty (fnd fid)))
         ret (if (= :auto (:k ret)) abi/void ret)
@@ -16939,7 +16976,8 @@
                                                  (some-> (:fn-id ctx) fnd) (not (some-> (:fn-id ctx) fnd :cls)))
                                         (fail :this "invalid use of 'this' in non-member function"))
                                       [:this :copy])
-                                  (= nm "*this") (fail :lambda "a capture of *this")
+                                  (= nm "*this") (if (checking?) (fail :lambda "a capture of *this") [:this :star])
+                                  (gen-capture-keys (:scope ctx) nm) nil ; (below: cpp-diff-1223)
                                   :else (let [e (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm)))]
                                           ;; (queue 492, the checker: a simple capture names an entity unqualified lookup
                                           ;; finds, [expr.prim.lambda.capture]/5; GCC's "'i' was not declared in this scope";
@@ -16948,6 +16986,7 @@
                                           (when (and (not e) (cx-declared-nowhere? nm) (cx-undeclared? (:scope ctx) nm)) (fail :undecl "use of undeclared identifier '" nm "'"))
                                           (when-not e (fail :lambda "capture of " nm))
                                           [(:id e) (if byref :ref :copy)]))))
+        explicit (gen-explicit explicit (:scope ctx) items)
         lam (assoc lam :explicit explicit)
         lctx (assoc lctx :lambda lam)
         _ (doseq [it items :when (not (#{"=" "&"} it))]
@@ -16956,7 +16995,9 @@
               (if-let [ic (cx-init-capture-item it)]
                 (cx-init-capture-other! lctx fs ic (get init-nodes (swap! init-i inc)))
               (let [nm (str/trim (str/replace it #"^&" ""))]
-                (capture-field lctx (if (= nm "this") :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm))))))))))
+                (if-let [ks (when-not (= "this" nm) (gen-capture-keys (:scope ctx) nm))]
+                  (doseq [k ks] (capture-field lctx k))
+                (capture-field lctx (if (#{"this" "*this"} nm) :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm)))))))))))
         ;; the implicit captures of a capture-default: what the body names, in order
         _ (when default
             (let [own (into (glam-declared body) (keep :name pn))
@@ -16966,6 +17007,8 @@
                   (when (:this-type ctx) (capture-field lctx :this))
                   (when-not (or (own x) (caps-by-name x))
                     (when-let [e (first (lookup (:scope ctx) x))]
+                      (when (and (not (checking?)) (= :varpack (:e e))) (doseq [k (:ids e)] (capture-field lctx k)))
+                      (when (and (not (checking?)) (= :binding (:e e)) (#{:local :param} (:sto e))) (capture-field lctx e))
                       (when (= :var (:e e))
                         (let [v (var* (:id e))]
                           (when (and (#{:local :param} (:storage v)) (:fn v))
@@ -19718,7 +19761,7 @@
         ecv (abi/non-ref t)
         E (abi/unq ecv)
         n (count bs)
-        bind! (fn [b x] (enter! (:scope ctx) (:name b) {:e :binding :expr x :fn (:fn-id ctx)}))
+        bind! (fn [b x] (enter! (:scope ctx) (:name b) {:e :binding :expr x :fn (:fn-id ctx) :sto (:storage (var* eid))}))
         tuple-n (when (abi/class? E)
                   (let [tn (str "__bindingE" eid)]
                     (enter! (:scope ctx) tn {:e :type :ty ecv})
