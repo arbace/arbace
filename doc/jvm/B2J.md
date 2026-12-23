@@ -102,9 +102,9 @@ Every method with code is lifted the same way; nothing recognizes javac's shapes
   (`s0_d`), a temporary `tN_K`: the kinds `i` (int, and boolean, byte, char, short), `j`, `f`, `d`, `a` (every reference,
   held as `Object`, cast at each use to the type the use's descriptor names) and `r` (a return address). Only the variables
   a method uses are declared. Parameters are `aN` (N the slot), copied into their locals.
-- **Kinds by dataflow, not frames.** The kinds at each block's entry come from b2j's own abstract interpretation to a
-  fixpoint (JVMS 4.10.2.2's, reduced to the kinds above: two references join to a reference, anything else that differs to
-  unusable), so `StackMapTable` is not read and a version-49 class without frames (jsr/ret) lifts as any other. A reference's
+- **Kinds by dataflow, not frames.** The kinds at each block's entry come from an abstract interpretation to a
+  fixpoint, repr/jvm's (arbace.repr.jvm.infer, SPEC.md §7.7; JVMS 4.10.2.2's, reduced to the kinds above: two references of two
+  classes join to a reference of a class not known, anything else that differs to unusable), so `StackMapTable` is not read and a version-49 class without frames (jsr/ret) lifts as any other. A reference's
   static type is tracked only to choose among `baload` and `bastore`'s two array types and `arraylength`'s; where it is not
   known the choice is made at run time (`instance? boolean/1`, `Array/getLength`).
 - **The stack.** Within a block an entry is an expression: a constant or a local's variable stays one until a store to that
@@ -408,7 +408,7 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 | point | settled |
 |---|---|
 | unstructured control flow, exception ranges inside blocks | one `pc` loop over a `switch`, blocks split at every range boundary, one `try` whose `catch` dispatches on `pc` (§2) |
-| typed locals and stack without frames | b2j's own dataflow to a fixpoint over seven kinds; a variable per slot, depth and kind (§2) |
+| typed locals and stack without frames | repr/jvm's dataflow (arbace.repr.jvm.infer) to a fixpoint over the kinds; a variable per slot, depth and kind (§2) |
 | jsr/ret | return addresses are block numbers in `r` variables; the return block joins the states (§2) |
 | code before `super(...)` | the prologue lifted before the call as straight code or its own labelled loop; refused `:ctor` when the forms cannot hold it (§3) |
 | uninitialized objects | markers, never variables, replaced by the `new` object at its `<init>` (§3) |
@@ -421,3 +421,21 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 | the lifter running on the vars the program rebinds | `in-world` (§6) |
 | the namespace's parts and the loading context | `jvm-load`, the defining loader (§6) |
 | memory under the cap | analyzed bodies dropped, folding, `GOMEMLIMIT` from the cap (§9) |
+
+## 13. Decisions of jvm-left-1223, not ruled
+
+Each is built as recommended; the user has ruled none.
+
+- **JVL-1. A frame that ends with monitors held.** (a) Structured locking as HotSpot has it: the monitors released, an
+  `IllegalMonitorStateException`, in the loader and in b2j (§2, "Monitors"); (b) as before, the monitor kept and the return
+  normal, which JVMS 2.11.10 permits. Evidence: java 26's answers in the ten arms of the fixture monitor-held. Recommended and
+  built: (a), so that a program sees one behaviour on the JVM and here.
+- **JVL-2. A method handle of kind 7 and `invokespecial` of the class's own overridable method.** (a) The JVM's rule at the call
+  (a receiver that is no instance of the caller's class is a `WrongMethodTypeException`; the class's own method by a private copy,
+  `b2j$own$N`, §4, §5); (b) refused by name. Evidence: the fixture lambda-special's ten arms on java 26. Recommended and built: (a).
+- **JVL-3. The nest by reflection.** (a) The loader answers from `NestHost`, `NestMembers` and `InnerClasses` as the JVM; b2j,
+  whose nest is one `defclass`, differs where §11 says; (b) b2j's lift keeps the attributes beside the forms and jrt reads them.
+  Recommended and built: (a); (b) if a program is found that reads the order.
+- **JVL-4. A sealed class on stage 0.** (a) Defined unsealed, `isSealed` false there (§11), as the loader's own class answers
+  there; (b) refused by name. Recommended and built: (a): the class runs, both routes of one executable agree, and a build has
+  the JVM's answer.
