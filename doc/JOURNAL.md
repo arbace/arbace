@@ -2468,3 +2468,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged** by the Mac at 910a46692f: `bin/si unit`, the essential subset with no regression, the four new rows interpreted and compiled, all 37 files of the mats (two verdicts moved, both now passing). Two non-authors read it; the `&format` part once more by itself.
 - **Limits, in SPEC §14:** `pretty-print` breaks no lines; `~?` and `~( ~)` missing in the runtime's own format, and `errorf`, `warningf` that format before they raise, are scheme-format-1223's.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 20:23 UTC: C's static initializers run after what they need, and a list item must have a type that fits (c-static-init-1223)
+
+- **Silent before:** `static double x = sqrt(2.0) / 2;` was 0.5: the initializer ran before musl's constants. One that copies a const object could run before it and read 0. `struct T v = { u };` with a struct u put an address in an int. The REPL's Log2E of go.math was rounded twice (1,425 of 3,232 small ratios wrong).
+- **Now:** initializers that call a function, or read an object whose own initializer comes later, run after what they need (build.ae's init-schedule). Every item of a list is held to C's rule of assignment, refused in gcc's words (check.ae). A ratio rounds once.
+- **LLVM's direct emission:** an undefined weak function is null, as gcc and lld link it; built as recommended, not ruled by the user. An unguarded call of one ends the run with its name. Its judge compares every key of an object and a fragment, closed lists on every kind, with controls.
+- **Red on main before, cured here:** llvm-sample (since c-real-1223's link rules), five tests of judge-test, four of llvm-direct's fixtures. judge-test is a step of --full that last passed on 2026-12-21; only essential gates have run since.
+- **Found by others:** the Mac's llvm-diff found the structure given to an int and the aligned compound literal; a non-author's two readings found that the judge's list of keys was open, and an object alias's order.
+- **Judged:** llvm-sample 33 rows, 0 failed; all 23 fixtures of llvm-direct as expected; three rows of the run corpora with the link check; compile check of 59 sources, 0 failed.
+- **Limits, in SPEC:** the schedule follows names, not pointers; the list check skips vectors and ranges past 65,536 elements; llvm-direct's comparison does not see `:weak`, `:tls` or `:common` of an object.
+- **Owed to the final proofs:** judge-test whole on the landed head; C++'s and Rust's lowered programs through the new checker (49 units of the C++ runtime are accepted).
