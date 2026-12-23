@@ -956,17 +956,16 @@
 
 (defn var-fns
   "The index *var-fns* of units us (each the recorded [kind line column lb cb expr events]): by
-  each var, the FnExpr of its last top-level def whose init is a fn; by such an FnExpr, true when its
-  unit was analyzed under *unchecked-math* (ums, one a unit)."
-  [us ums]
+  each var, the FnExpr of its last top-level def whose init is a fn."
+  [us]
   (let [m (IdentityHashMap.)]
-    (doseq [[u um] (map vector us ums)]
+    (doseq [u us]
       (walk-nodes (nth u 5)
                   (fn [n]
                     (when (and (= "def" (:op n)) (:initProvided n))
                       (let [i (node (:init n))]
                         (if (= "fn" (:op i))
-                          (do (.put m (:var n) (:init n)) (when um (.put m (:init n) true)))
+                          (.put m (:var n) (:init n))
                           (.remove m (:var n))))))))
     m))
 
@@ -990,21 +989,20 @@
   (IdentityHashMap.))
 
 (defn site-facts
-  "What a linked call of var v with nargs arguments reads of the fn v's last def defines: [psig mask
-  unchecked], its primitive signature (site-psig) and, without one, its worker's mask (site-spec), each
-  or nil, and whether that signature's arity converts its arguments unchecked (its unit's *unchecked-math*)."
+  "What a linked call of var v with nargs arguments reads of the fn v's last def defines: [psig mask],
+  its primitive signature (site-psig) and, without one, its worker's mask (site-spec), each or nil."
   [^Var v nargs]
   (let [fe (when-let [^IdentityHashMap m *var-fns*] (.get m v))]
     (if (nil? fe)
-      [nil nil false]
+      [nil nil]
       (let [k (long nargs)
             ^java.util.HashMap by (or (.get ^IdentityHashMap site-facts-cache fe)
                                       (let [h (java.util.HashMap.)] (.put ^IdentityHashMap site-facts-cache fe h) h))]
         (or (.get by k)
             (let [r (binding [*ns* (.-ns v)]
                       (if-let [mn (site-fn-methods v nargs)]
-                        (let [sig (psig mn)] [sig (when-not sig (spec-mask mn)) (boolean (and sig (.get ^IdentityHashMap *var-fns* fe)))])
-                        [nil nil false]))]
+                        (let [sig (psig mn)] [sig (when-not sig (spec-mask mn))])
+                        [nil nil]))]
               (.put by k r)
               r))))))
 
@@ -1019,27 +1017,29 @@
   [v nargs]
   (nth (site-facts v nargs) 0))
 
+(defn var-prims
+  "The classes of the parameters of var v's arglist of nargs parameters, long, double or Object, or nil when none is primitive (or they
+  are more than four, which Clojure refuses): a call of v converts its arguments to them, as Clojure's .invokePrim does."
+  [^Var v nargs]
+  (when (<= nargs 4)
+    (when-let [al (first (filter #(= nargs (count %)) (:arglists (meta v))))]
+      (let [ps (mapv #(get {'long Long/TYPE 'double Double/TYPE "long" Long/TYPE "double" Double/TYPE} (:tag (meta %)) Object) al)]
+        (when (some #(not= Object %) ps) ps)))))
+
 (defn- prim-arg
   "Argument e of a call of an unboxed entry, for its parameter of class p: {:binds (the
   temporary of its value, evaluated once, in order), :gen (its boxed value, as the generic call
-  passes it), :pri (its value as the entry takes it: the boxed invoke's own conversion of the
-  boxed value (number-cast, unchecked as the callee's unit was), unless the argument is of p already)}."
-  [ctx e ^Class p t unchecked]
+  passes it), :pri (its value as the entry takes it)}. An argument not of p already is converted here, before the next one is evaluated
+  and by the caller's *unchecked-math*, as the JVM's call site converts it (CLJE-19), so that a link changes no answer."
+  [ctx e ^Class p t]
   (let [n (node e)
         pc (:prim n)
-        conv (fn [f] (number-cast f p unchecked))
         m (:method n)]
     (cond
       (= p Object) {:binds [(tagged t Object) (deep (emit ctx e))] :gen t :pri t}
-      ;; a constant: the boxed constant as emit makes it for the generic call, the literal (or
-      ;; the constant converted) for the entry
-      (= "number" (:op n))
-      (let [v (:n n)
-            g (deep (emit ctx e))]
-        {:binds [] :gen g
-         :pri (cond (and (= p Long/TYPE) (instance? Long v)) (long v)
-                    (and (= p Double/TYPE) (instance? Double v)) (double-form v)
-                    :else (conv g))})
+      ;; a constant of p: the boxed constant as emit makes it for the generic call, the literal for the entry
+      (and (= "number" (:op n)) (instance? (if (= p Long/TYPE) Long Double) (:n n)))
+      {:binds [] :gen (deep (emit ctx e)) :pri (if (= p Long/TYPE) (long (:n n)) (double-form (:n n)))}
       ;; a primitive expression whose boxed code is its unboxed code boxed (a local; a resolved
       ;; public static call): its value unboxed, boxed for the generic call as emit boxes it
       (and (= pc p) (can-prim? n)
@@ -1048,7 +1048,7 @@
                     (not (runtime-class? (.getDeclaringClass ^java.lang.reflect.Method m) ctx))
                     (not (jrt-lacks? m)))))
       {:binds [(tagged t p) (deep (emit-unboxed ctx e))] :gen (box t p) :pri t}
-      :else {:binds [(tagged t Object) (deep (emit ctx e))] :gen t :pri (conv t)})))
+      :else {:binds [(tagged t p) (number-cast (deep (emit ctx e)) p (:unchecked-math ctx))] :gen (box t p) :pri t})))
 
 (defn- spec-arg
   "Argument e of a call of a worker (F6, spec-mask), for its parameter taken as a long when k:
@@ -1091,7 +1091,7 @@
                :as (mapv (fn [_] (gsym ctx "arg-")) args)}
          mask (when-not sig (site-spec (:var fnode) (count args)))
          pargs (cond
-                 sig (let [um (nth (site-facts (:var fnode) (count args)) 2)] (mapv (fn [e p t] (prim-arg ctx e p t um)) args (:params sig) (:as syms)))
+                 sig (mapv (fn [e p t] (prim-arg ctx e p t)) args (:params sig) (:as syms))
                  mask (mapv (fn [e k t] (spec-arg ctx e k t)) args mask (:as syms)))
          as (if pargs (mapv :gen pargs) (mapv #(deep (emit ctx %)) args))
          site {:id (count @*link*)
@@ -1221,7 +1221,8 @@
 (defn- invoke-linked
   "The invoke node kind's refinements of the emitted code (its emit-first): a protocol fn's
   call, the target's own method when it implements the protocol's interface, else the protocol
-  fn (InvokeExpr.emitProto); a linked call (F5, F6); else nil, the generic call."
+  fn (InvokeExpr.emitProto); a linked call (F5, F6); a call of a fn whose arglist has primitive parameters, its arguments converted
+  (prim-arg); else nil, the generic call."
   [ctx n _]
   (let [args (:args n)
         fexpr (:fexpr n)
@@ -1245,7 +1246,12 @@
                          (.getReturnType m))
                     (list* '.invoke (list 'cast 'arbace.lang.IFn (emit ctx fexpr)) t
                            (map #(emit ctx %) rest-args)))))
-      key (emit-link-site ctx fnode args key))))
+      key (emit-link-site ctx fnode args key)
+      :else
+      (when-let [ps (and (= "var" (:op fnode)) (not (:isProtocol n)) (var-prims (:var fnode) (count args)))]
+        (list* '.invoke (list 'cast 'arbace.lang.IFn (emit ctx fexpr))
+               (map (fn [e p] (let [f (emit ctx e)] (if (or (= p Object) (= p (:prim (node e)))) f (box (number-cast f p (:unchecked-math ctx)) p))))
+                    args ps))))))
 
 (defn- descriptor [^Class c]
   (cond
