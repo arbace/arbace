@@ -1055,15 +1055,18 @@
                            register? (fn [w] (some #(let [[w' x] (:end (insn %))] (and (= w w') (not (integer? x)))) (mapcat val (:bodies fs))))]
                        (if (and (not= named whole) (register? 'goto) (or (not (register? 'call)) (= *mutant* :always-cases))) (read-as mode whole) first-read)))
           ;; how floats round is known where nothing sets it, and their exceptions are kept only where something reads them
-          [insn fs reads-of] (loop [mode (:mode (:float t))]
+          [insn fs reads-of mode] (loop [mode (:mode (:float t))]
                                (let [[insn fs] (read-all mode) insn (if (:stack t) (stacked t insn fs roots) insn) [ms cs] (float-cells t (for [[_ b] (:bodies fs) a b s (:ss (insn a))] s))]
-                                 (if (some #(contains? mode %) ms) (recur (reduce dissoc mode ms)) [insn fs cs])))]
+                                 (if (some #(contains? mode %) ms) (recur (reduce dissoc mode ms)) [insn fs cs mode])))
+          ;; the mode's cells that are cells only where a program sets them (:apart): elsewhere the state has no place for them, and is what it is without them
+          gone (set (filter #(contains? mode %) (:apart (:float t))))]
       (binding [*kept* (case *mutant* :exceptions-local #{} :exceptions-always (set (:sticky (:float t))) reads-of)]
         (let [es (vec (sort (keys (:bodies fs))))
               sums (summaries insn fs)
               protects (boolean (some :takes (for [[_ b] (:bodies fs) a b] (insn a))))
-              offset (zipmap (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size :end])
-                             (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size]))))
+              held (sort-by (complement wide-cell?) (remove #(or (flag? %) (gone %)) (:order t)))
+              offset (zipmap (concat held [:ra :resv :resv-size :end])
+                             (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) (concat held [:ra :resv :resv-size]))))
               hosts (sort (set (map :host (vals hooks))))
               at (+ (long first-fn) (count es) (count hosts))
               words (filter seq? (for [[_ b] (:bodies fs) a b s (:ss (insn a)) x (tree s)] x))
