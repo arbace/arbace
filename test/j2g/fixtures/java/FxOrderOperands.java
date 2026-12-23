@@ -103,9 +103,9 @@ public class FxOrderOperands {
   public static String tNullReceiverArgThrows() {
     reset(); FxOrderOperands p = one.next; try { p.me(i("a", 2), a[9]); } catch (RuntimeException e) { i(name(e), 0); } return end();
   }
-  // the first argument throws where it stands, not in a call: before the null check in the last one
-  public static String tNullReceiverTwoReads() {
-    reset(); FxOrderOperands p = one.next; try { p.me(a[9], a[0]); } catch (RuntimeException e) { i(name(e), 0); } return end();
+  // the first argument throws where it stands, not in a call; the last is quiet, and the null check stands in it
+  public static String tNullReceiverReadAhead() {
+    reset(); FxOrderOperands p = one.next; try { p.me(a[9], 3); } catch (RuntimeException e) { i(name(e), 0); } return end();
   }
   public static String tNullPrivateReceiver() {
     reset(); FxOrderOperands p = one.next; try { p.mine(i("a", 2)); } catch (RuntimeException e) { i(name(e), 0); } return end();
