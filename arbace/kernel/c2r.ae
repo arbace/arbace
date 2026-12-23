@@ -4514,6 +4514,8 @@
                        (for [v vlas] (list 'let (list :has (list 'mut v) '(*mut u8)) (null-form {:ptr 'u8})))))
           body)))
 
+(def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.cgostore): (f TRANSLATE FN DISPATCH), translate-fn's value
+
 (defn translate-fn
   "A function's Rust item forms, or {:machine CAUSE :why TEXT}; dispatch: on §15.2's D (d-plan, d-body)."
   [{:keys [name t op]} & [dispatch]]
@@ -5988,7 +5990,8 @@
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
                    :own-abort own-abort}]
-      (let [results (vec (for [f fns]
+      (let [translate (fn [f dispatch] (if *through* (*through* translate-fn f dispatch) (translate-fn f dispatch)))
+            results (vec (for [f fns]
                            (let [fc (c2r-facts (crung (:name f)))
                                  ;; a variadic definition printed (§15.3's variadics): census's cause no rung of c2r's
                                  ;; an asm statement that runs no instruction (queue 767): census's :asm no refusal
@@ -6004,9 +6007,9 @@
                                   ;; function D only by a jump out of a statement expression printed structured first (a
                                   ;; return, break or continue in a Rust block expression is Rust's own), D when that fails
                                   :else (let [sx? (= #{:jump-out-of-stmt-expr} (:machine fc))
-                                              r0 (translate-fn f (and (some? cr) (not sx?)))
+                                              r0 (translate f (and (some? cr) (not sx?)))
                                               retry? (and (:machine r0) (not (refusals (:machine r0))) (or sx? (= :dispatch (:machine r0))))
-                                              r1 (when retry? (translate-fn f true))
+                                              r1 (when retry? (translate f true))
                                               r (cond (not retry?) r0 (or (not (:machine r1)) (= :dispatch (:machine r0))) r1 :else r0)
                                               d? (or (:dispatch r) (and (:machine r) (or (identical? r r1) (and cr (not sx?)))))]
                                           (if (:machine r)
@@ -6739,6 +6742,7 @@
           lib ((requiring-resolve 'arbace.c.runtime/library) h root)
           link-text (requiring-resolve 'arbace.c.runtime/link-text)
           wrap (if (= "widen" (System/getenv "C2R_WRAP")) :widen :method)
+          us (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.cgostore/c2r-driver)))
           lines (vec (remove str/blank? (str/split-lines (slurp list))))
           q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (map-indexed vector lines))
           res (java.util.concurrent.ConcurrentHashMap.)
@@ -6769,7 +6773,8 @@
                                                        (if tu2
                                                          (translate-pair (cs/raise [tu] "prog") (cs/raise [tu2] "prog") n uchar nob rdn hn)
                                                          (translate-program (cs/raise [tu] "prog") n uchar nob nil {:path rdn})))
-                                                 r (tr)
+                                                 ;; (SPEC §39.7) through the store, when there is one; DET's second run never is
+                                                 r ((:run us (fn [_ f] (f))) id tr)
                                                  reached (:reached r)
                                                  ;; the functions printed: S or V, not among the others' causes
                                                  sv (frequencies (for [x reached :when (not (contains? (:why r) x)) :let [g ((:rungs r) x)]]
@@ -6837,11 +6842,13 @@
                                                   census rr (if (seq g) (str/join "," g) "-")
                                                   (str "functions: " (str/join " " (for [x reached] (str x ":" (name (get (:rungs r) x))))))])))))
                                        (catch Throwable e
+                                         (when (:arbace.kernel.store/wrong (ex-data e)) (throw e)) ; a store's check: the run stops
                                          (when (System/getenv "C2R_DEBUG") (.printStackTrace e))
                                          ["error" "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))]
                              (.put res i (str/join "\t" (concat [id n] (map clean row) [(- (System/currentTimeMillis) t0)]))))
                            (recur))))))]
       (doseq [w workers] @w)
+      (when us ((:report us)))
       (spit (str out "/c2r.tsv") (str (str/join "\n" (map #(.get res %) (range (count lines)))) "\n"))
       (shutdown-agents)
       (System/exit 0))
@@ -6852,19 +6859,22 @@
     ;; OUT/objects.tsv: ID STATUS REACHED S V U D C REFUSED UNSAFE RAW RT MS DETAIL
     (let [[_ root out list] args
           h (host/load-host (str root "/test/c/host"))
+          us (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.cgostore/c2r-driver)))
           clean #(str/replace (str %) #"[\t\n\r]" " ")]
       (.mkdirs (java.io.File. ^String out))
       (with-open [w (java.io.FileWriter. (str out "/objects.tsv"))]
         (doseq [^String l (remove str/blank? (str/split-lines (slurp list)))]
           (let [[id path optstr] (str/split l #"\t" -1)
                 t0 (System/currentTimeMillis)
-                row (try (object-unit h root out id path (vec (remove str/blank? (str/split (or optstr "") #" "))))
+                row (try ((:run us (fn [_ f] (f))) id #(object-unit h root out id path (vec (remove str/blank? (str/split (or optstr "") #" ")))))
                          (catch Throwable e
+                           (when (:arbace.kernel.store/wrong (ex-data e)) (throw e)) ; a store's check: the run stops
                            (when (System/getenv "C2R_DEBUG") (.printStackTrace e))
                            ["error" "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))
                 line (str/join "\t" (map clean (concat [id] (butlast row) [(- (System/currentTimeMillis) t0) (last row)])))]
             (.write w (str line "\n")) (.flush w)
             (println (subs line 0 (min 400 (count line)))) (flush))))
+      (when us ((:report us)))
       (shutdown-agents)
       (System/exit 0))
     "forms"
