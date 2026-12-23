@@ -337,17 +337,30 @@ so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias cam
 **One symbol, several files** (c-real-1223; gcc 15.2's and ld's answers at -O0 and -O2, test/c/judge/link-symbols.edn). The link
 takes one definition of a symbol, by one rule for objects, functions and aliases (`link-takes?`): a strong one over a common one,
 over a weak one, over an inline one gcc emits no body of (`inline-only`), whatever the order of the files; of several weak ones the
-first; of common ones the largest and the most aligned. Two strong definitions in two of the program's files are refused, class
-`link-multiple`, with their names (ld's `multiple definition of`), a tentative definition counted as the definition it is at its
-file's end (C23 6.9.3; gcc's default is `-fno-common`); it is a common one under the attribute `common` or the option `-fcommon`.
-Any declaration of the file makes its definition weak, before it or after. The object taken gives the symbol its size, so another
-file's `extern long wk[]` reads all of it. The program's own definition, a weak or a tentative one too, is taken over musl's, as an
-executable's over its shared library's; musl's weak aliases beside its own definitions are as they were. A call of an
+first; of common ones the largest and the most aligned. Two strong definitions in two files are refused, class `link-multiple`,
+with their names (ld's `multiple definition of`), a tentative definition counted as the definition it is at its file's end (C23
+6.9.3; gcc's default is `-fno-common`); it is a common one under the attribute `common` or the option `-fcommon`. A thread-local
+definition beside a plain one is refused too. Any declaration of the file makes its definition weak, before it or after, a block's
+as well. The object taken gives the symbol its size, so another file's `extern long wk[]` reads all of it. A call of an
 `always_inline` function gcc emits no body of takes the file's own body, its address the symbol's function. An inline definition
-under a library builtin's name (`toupper`, not `random`) is emitted: gcc's own declaration of it is not inline. Before, an object's
-weakness was not read, the first initialized definition was taken (a reader of a longer one went past its end), two strong ones
-linked without a word, and musl's `int optind = 1` replaced a program's `int optind;`. Other layers' links of several units
-(C++'s, Rust's and LLVM's runtimes) take the same rule without the refusal.
+under a library builtin's name (`toupper`, not `random`) is emitted: gcc's own declaration of it is not inline.
+
+An alias is a symbol of its own file at its target's place there, as in ELF: where the link takes another file's definition for a
+weak target, the file's own body or object is kept for the alias (`alias-target!`), so `f` is the other file's and its alias this
+one's. Its references to the symbol, a call of itself too, are to the definition taken.
+
+musl is the static link's archive (the coordinator's ruling, 2026-12-23: what Arbace builds is static). A definition of the
+program's, a weak one too, satisfies a reference, and no unit of musl's comes for it; a unit that comes for another symbol
+(`pulled`, asked only where the program and musl share a name) counts as a file of the program: its strong definition is taken
+over a weak one and refused beside a strong one (`int optind;` with a call of getopt). A weak reference pulls no unit: the address
+is 0 unless a unit pulled for something else defines the name. Other layers' links of several units (C++'s, Rust's and LLVM's
+runtimes) take the same ranks without the refusal and without `pulled`: every unit they link counts.
+
+Before, an object's weakness was not read and the first initialized definition was taken (a reader of a longer one went past its
+end), two strong ones linked without a word, and an alias followed its target's symbol to another file. Known limits: a losing
+weak definition that refers to a name nothing defines is linked, where ld refuses the program (its section stays in the file); a
+binary constant converted to a decimal type when translated has the quantum of gcc's run-time conversion, not that of gcc's own
+folding (the values are equal).
 
 **An alias of nothing the unit defines** (item 281's follow-up and item 407; gcc 15.2's and clang 23's answers data/c282,
 alias-undefined-target.c and chk2's alias-undeclared-target.c and alias-external-target.c, 2026-12-22). A file-scope function

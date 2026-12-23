@@ -319,6 +319,16 @@
   [units]
   (let [us (vec units)] (fn [i] (let [u (get us i)] (boolean (and u (not (:link-layer u))))))))
 
+(defn- link-opts
+  "The options of arbace.c.build's links for the program's `units` (their fragments pfrags, a delay) before musl's units (lfrags, a
+  delay): which are the program's own, which of musl's a static link takes from its archive (asked only where a name of the
+  program's is musl's too), and the names the program refers to weakly alone."
+  [units pfrags lfrags]
+  (let [weak (delay (mapv build/undefined-weak-names units @pfrags))]
+    [:libc-start true :own (own-units units)
+     :pulled (delay (build/pulled (into @pfrags @lfrags) (count units) @weak))
+     :weak (when (some seq (map build/weak-names units)) (apply disj (reduce into #{} @weak) (mapcat #(map :k (concat (:objs %) (:fcands %))) @pfrags)))]))
+
 (defn link-text
   "The node program's text of the program's units linked with what they need of musl: the program's units built into
   fragments, musl's prebuilt (lib-fragment). CI_PREBUILT=0: every unit checked and built together, as before
@@ -332,13 +342,12 @@
         srcs (musl/closure lib pdefs prefs)
         _ (when (System/getenv "CI_TRACE") (binding [*out* *err*] (println "musl: linked" (count srcs) srcs)))
         pfrags (delay (mapv build/unit-fragment units))
-        own? (own-units units)
+        lfrags (delay (mapv (fn [s] (lib-fragment lib s)) srcs))
+        opts (link-opts units pfrags lfrags)
         direct #(check-unresolved lib units @pfrags
-                                  (build/program-text (build/build-program-direct (into (vec units) (map (fn [s] (musl/checked-unit lib s)) srcs))
-                                                                                  :libc-start true :own own?)))
+                                  (build/program-text (apply build/build-program-direct (into (vec units) (map (fn [s] (musl/checked-unit lib s)) srcs)) opts)))
         linked #(check-unresolved lib units @pfrags
-                                  (build/link-text (into @pfrags (map (fn [s] (lib-fragment lib s)) srcs))
-                                                   :libc-start true :own own?))]
+                                  (apply build/link-text (into @pfrags @lfrags) opts))]
     (cond
       (= "0" (System/getenv "CI_PREBUILT")) (direct)
       (System/getenv "CI_LINK_CHECK")
@@ -365,8 +374,8 @@
         tr (atom nil)
         pfrags (mapv build/unit-fragment units)
         text (binding [build/*link-trace* tr]
-               (build/link-text (into pfrags (map (fn [s] (lib-fragment lib s)) srcs))
-                                :libc-start true :own (own-units units)))]
+               (let [lfrags (mapv (fn [s] (lib-fragment lib s)) srcs)]
+                 (apply build/link-text (into pfrags lfrags) (link-opts units (delay pfrags) (delay lfrags)))))]
     {:text (check-unresolved lib units pfrags text) :trace @tr :frag-libs (into (vec (repeat (count units) nil)) (map (fn [s] [lib s]) srcs))}))
 
 (defn build-linked
