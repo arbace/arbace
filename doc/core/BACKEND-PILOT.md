@@ -4434,6 +4434,7 @@ What a runtime's units have that a program's did not:
 | `extern_weak` names nothing defines (`_ITM_*`, `_ZGTt*`, `pidfd_spawnp`, ...) | null, as ld leaves them (`emit/*null-weak*`: neither the units, the C units, musl nor ci's natives define them). A program that defines one is refused by name |
 | constructors and destructors (`ios_base::Init`, the emergency pool, locale's) | entries of the link's `.init_array` and `.fini_array` at their priorities (`:cdtors`) |
 | a stack restored in a module that unwinds (4 functions of `floating_to_chars.cc`) | none.c.ae's chain of dynamic allocas beside the unwinding layer, its spare blocks a thread's own, given back on an exception's way out too |
+| a call that may unwind in a unit with no landing pad (operator new's throw) | every call of a runtime's unit tested for the pending flag, and of a program linked with a runtime (`emit/*unwind-all*`); before, a module's own landing pads decided (fixtures llvm-rt-new, llvm-rt-nopad; without it runtime/library trapped in operator new) |
 | `__dso_handle` | an object of dyn.c.ae's (crtstuff's) |
 | module asm | one unit, compiler_builtins' `__rust_probestack`: left out, as rsi leaves it out |
 | f16, f128 and inline asm in compiler_builtins | the pre-pass's stubs, by name (346 and 10 functions); of core, alloc and std none |
@@ -4462,7 +4463,7 @@ small program.
 | | functions | native image (text) |
 |---|---|---|
 | C++'s runtime and the part of musl it can ask for, whole | 15,143 | about 1.2 GB by the reached parts' rate |
-| Rust's, whole | 36,904 | about 3 GB |
+| Rust's, whole | 36,904 | about 2.4 GB, likewise |
 | a small C++ program (classes, uncaught, coroutine) | 540 to 570 | 45 MB |
 | `<iostream>` (samples/io) | 2,611 | 319 MB |
 | a Rust program (eval/panics) | 4,235 | 268 MB |
@@ -4498,31 +4499,33 @@ and a call of it faults by its name, as in C's link.
 native code; status, output and error output the same on both and the crop's record's (cppi's golden files, g++'s status, rustc's status and
 output). An uncaught exception's or panic's way out is held by its error output and its status, a caught one's by the destructors' lines.
 
-| program | what it has | status | steps left to the evaluator |
-|---|---|---|---|
-| fixture llvm-rt-eh | a runtime_error thrown over frames, a destructor run while unwinding | 0 | 242 |
-| fixture llvm-rt-dyn | a VLA's stack restored in frames that unwind | 0 | 169 |
-| fixture llvm-rt-absent | a function not emitted, called (34.5) | 134 | 15 |
-| samples/classes | new and delete, a hierarchy; returns before its throw | 1 | 133 |
-| samples/p1-first | std::vector, a thrown int caught in its frame | 7 | 156 |
-| samples/coroutine | a coroutine's frame | 3 | 104 |
-| runtime/uncaught, ctor-throw | an exception no one catches, its message; one thrown by a constructor | 134 | 170, 187 |
-| runtime/deferred | a va_list read and passed on, long double in structs, float atomics | 0 | 115 |
-| runtime/atomics | a static's guard entered by four threads, shared_ptr's counts, fences | 0 | 8.1 million |
-| runtime/threads | four std::threads that throw and catch at once | 0 | 12.9 million |
-| runtime/thread-throw | an exception out of a std::thread | 134 | 950 |
-| gxx-dg-run tls/thread_local12e | a thread_local object | 0 | 7 |
-| gxx-dg-run eh/ctor-fntry1, eh/uncaught4, inherit/virtual15, init/array66, ubsan/vptr-1 | a rethrow, uncaught_exception, virtual bases, a throwing array new, RTTI | 0 | 91 to 391 |
-| runtime/hello | `<iostream>`, std::map, std::sort, exceptions of the program and of the library, RTTI, exception_ptr | 0 | 895 |
-| Rust eval/panics | panics caught with their payloads, a hook, exit(3) | 3 | 823 |
-| Rust eval/unwind | drops while unwinding, a panic out of main | 101 | 1,009 |
-| samples/io | `<iostream>`, std::vector, `<algorithm>` | 0 | 486 |
-| Rust synthetic/strings, fmt, errors | String, Vec, format!, Result and the errors' Display | 0 | 1,665, 1,052, 952 |
+| program | what it has | status | steps left | seconds, evaluator and native |
+|---|---|---|---|---|
+| fixture llvm-rt-eh | a runtime_error thrown over frames, a destructor run while unwinding | 0 | 242 | 0.4, 1.6 |
+| fixture llvm-rt-dyn | a VLA's stack restored in frames that unwind | 0 | 169 | 0.6, 1.5 |
+| fixture llvm-rt-absent | a function not emitted, called (34.5) | 134 | 15 | 0.1, 0.2 |
+| fixtures llvm-rt-new, llvm-rt-nopad | operator new's bad_alloc, caught; through a program with no landing pad | 0, 134 | 127, 164 | 0.5, 1.2 and 1.8 |
+| samples/classes, p1-first, coroutine | new and delete, a hierarchy; std::vector and a caught int; a coroutine's frame | 1, 7, 3 | 104 to 156 | 0.5, 1.1 to 1.5 |
+| samples/io | `<iostream>`, std::vector, `<algorithm>` | 0 | 486 | 2.2, 5.7 |
+| runtime/uncaught, ctor-throw | an exception no one catches, its message; one thrown by a constructor | 134 | 172, 189 | 0.5, 1.5 and 1.9 |
+| runtime/hello | `<iostream>`, std::map, std::sort, the program's and the library's exceptions, RTTI, exception_ptr | 0 | 895 | 2.3, 7.2 |
+| runtime/library | the library's throws through its own frames, guards, locale, format, to_chars | 0 | 1,155 | 4.0, 11.1 |
+| runtime/deferred | a va_list read and passed on, long double in structs, float atomics | 0 | 115 | 0.7, 1.1 |
+| runtime/atomics | a static's guard entered by four threads, shared_ptr's counts, fences | 0 | 8.1 million | 12.0, 6.3 |
+| runtime/threads | four std::threads that throw and catch at once | 0 | 13.0 million | 15.1, 13.6 |
+| runtime/thread-throw | an exception out of a std::thread | 134 | 958 | 0.5, 1.6 |
+| gxx-dg-run tls/thread_local12e | a thread_local object | 0 | 7 | 0.2, 0.3 |
+| Rust eval/panics, unwind | panics caught with their payloads, a hook, exit(3); drops while unwinding, a panic out of main | 3, 101 | 823, 1,009 | 2.3, 8.0; 1.8, 6.7 |
+| Rust eval/std, threads, intrinsics | std's collections and more; threads, channels, a panic joined; core's intrinsics | 0 | 1,540, 433,456, 466 | 2.4 to 3.6, 9.3 to 15.7 |
+| Rust synthetic/collections, strings, fmt, errors, drops | HashMap and BTreeMap, String, Vec, format!, Result, Drop | 0 | 776 to 2,630 | 1.8 to 4.0, 7.6 to 18.3 |
 
-A program's load costs the native side more than the evaluator's: about 1 s for a small one (45 MB of image checked and mapped), 3 to 6 s for
-io's and Rust's (8.0 s against 3.4 for io, 4.6 against 1.5 for eval/panics). Of the programs that run for longer, atomics and threads
-take 0.6 and 0.8 of the evaluator's time, most of theirs being atomic operations, steps still (12.9 million in threads; §31's templates,
-landed since this branch's base, are for them).
+28 programs, `bin/core-kernel llvm-native --runtime` whole on 2026-12-23, 02:34 to 03:01 UTC, both libraries and the store made cold by it: 1,593 s with three
+workers, peak 14.0 GB; C++'s library 143 s, Rust's 279 s. Rust eval/vectors is refused, by an operation of its own (a vector `fptosi.sat`). Before that, by hand and
+with an earlier library: gxx-dg-run's eh/ctor-fntry1, eh/uncaught4, inherit/virtual15, init/array66 and ubsan/vptr-1, status 0 as recorded.
+
+**A native run of these is slower than the evaluator's** but for atomics (half) and threads (0.9): they run for milliseconds, and the load is what is timed. The
+image is read as text, checked and mapped, 45 MB for a small program, 270 to 490 MB for `<iostream>`'s and Rust's. Of the two that run longer, most of the time
+is atomic operations, steps still (§31's templates, landed since this branch's base, are for them).
 
 **arm64**: eight programs (llvm-rt-eh, llvm-rt-dyn, coroutine, atomics, threads, thread-throw, samples/io, Rust eval/panics) emitted for it and
 read by the loader's check on this host (`flatrun --native-check`): 543 to 4,235 functions each, every one passed. Not run on arm64.
@@ -4564,10 +4567,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 
 ### 34.8 Left
 
-- The default list has not been run whole by its driver, nor the libraries made cold by the last commit's sources: the runs of §34.4 are
-  the driver's road (`arbace.kernel.llvm.native units`, then `flatrun`) program by program, over directories whose contents earlier commits of the branch made.
-  Not run at all: C++ runtime/library; Rust eval/std, threads, vectors, intrinsics, synthetic/collections, drops. (runtime/hello: see the report.)
-- The other recorded programs that name a runtime: 17 of gxx-dg-run's 23, and 60 of rsi's 73.
+- The other recorded programs that name a runtime: 17 of gxx-dg-run's 23, and 62 of rsi's 73.
 - arm64: a run.
 - A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.
-- The images are text, 80 KB and more a function: P112 (a), or a binary form.
+- The load (§34.4): images in a binary form, or the runtime's own image mapped (P112 (a)). Until then a short program gains nothing by running natively.
