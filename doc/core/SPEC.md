@@ -32334,3 +32334,34 @@ hashCode, IncompleteAnnotationException) are unchanged; what is new is the data 
   and JVM results stay the judge's own lines). The JVM crop's runner on stage 0 gives AnnotationFormatError for every annotation
   of `annotations`, its own line. Controls: `jvm-annotations` (no line carried), `jvm-retention` (every visible one kept), and on
   b2j's route (a control's third element `:b2j`, read by b2j's code) `b2j-retention` and `b2j-forname` (forName lifted as it is).
+
+## 50. Random C programs over the core's roads (core-diff-1223)
+
+One C program has many roads through the core: ci's node program, the flat unit on its evaluator, the native emitter's image and
+executable, cf2g's Go (`--aot`), cgo's Go, c2r's Rust, clang's IR as a unit. A corpus asks of each what its authors thought of;
+random programs ask what nobody did. The core gives one answer or the roads differ, and gcc 15.2.0 says which is right.
+
+- **The generator** (`test/core/diff/gen.py`; ours, no code of Csmith's or another's): a seed is a program of 30 to 150 lines, its
+  behaviour defined by construction (masked shifts and indices, divisors never 0, unsigned or widened arithmetic where a signed
+  one could overflow, no unsequenced effects, no read of an indeterminate value), its state folded into a checksum printed a line
+  a step of `main`, each line its seed. Twenty families, each a switch: ints, bitfields, structs, unions, arrays, inits, fnptr,
+  switch, goto, loops, varargs, statics, compound, comma, floats, bool, enums, int128, recurse, mix; `--family all`, the default,
+  is seed S in family S modulo 20.
+- **The wide run, by hand** (`bin/core-kernel c-diff --seeds LO-HI --roads ...`): Python, and gcc, rustc 1.99.1 and clang at their
+  pins. gcc at -O0, at -O2 and under `-fsanitize=undefined` must agree, else the program is the generator's fault, dropped and
+  counted. A road's refusal by name is no fault, counted by its reason. `test/core/diff/reduce.py` makes a program that differs
+  smaller, each step again judged by gcc's three runs. A family stops when 300 programs in a row bring nothing new on a road, about
+  100 on the dear ones (rustc, the native emitter).
+- **The kept check** (`bin/core-kernel c-diff --kept`, the step `core-kernel-c-diff`): `test/core/kernel/c-diff-kept.c`, nine
+  seeds that each found a fault, against `c-diff-kept.gcc` on ci, the evaluator and the native emitter, then a control a road that
+  must differ (a changed node program, a changed unit, an image of `--regs-share`). No Python and no compiler of C: a step of the
+  gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
+- **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
+  (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
+  not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once
+  (`c-const-conv.c`); `&a[n]` is an address, no index (`c2r-addr-past.c`).
+
+Decisions, built as recommended, not ruled: **CD-1** the oracle is gcc at three settings, a disagreement among them the
+generator's; **CD-2** the kept set is text and not seeds, since a change of the generator changes a seed's program; **CD-3** the
+wide run is no step of any tier; **CD-4** an element's address by an index that is no constant below the length is printed by c2r as an
+offset from the first element's, for every such index: whether one can reach the length is not asked.
