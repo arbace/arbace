@@ -26,7 +26,11 @@
   (struct
     ^{:tag (* os/Process)} p
     ^bool done
-    ^int status))
+    ^int status
+    ^{:tag (* ioOp) :doc "wait is the host's blocking wait4 for it, on a goroutine of its own (n its pid, err its error), done closed at its
+end; kept when a signal interrupted the wait that began it, for the restarted wait4 or the next (crt-signals-1223, the reading's F3).
+"} wait
+    ^{:tag syscall/WaitStatus :doc "ws is wait's status.\n"} ws))
 
 (go/method ForkBegin "ForkBegin enters a vfork child: the parent's state saved, the child given copies (each description's\nreference counted once more).\n" ^{:tag (* forkState)} [^{:tag (* Sys)} s]
   (let [st (addr (lit forkState :fds (.-fds s) :actions (.-actions s) :mask (.-mask s) :cwd (.-cwd s)))
@@ -156,13 +160,28 @@ with no host file), for a child process's execve (RV9+: rv64i's and a64i's, emu'
     (return path))
   (return (filepath/Join (.-cwd s) path)))
 
-(go/method wait4 "wait4(pid, status, options): a child process's end (WNOHANG: 0 while it runs); pid -1 any child.\n" ^int64 [^{:tag (* Sys)} s ^int64 pid ^uint64 status ^int options]
+(go/method wait4 "wait4(pid, status, options): a child process's end (WNOHANG: 0 while it runs); pid -1 any child. Without WNOHANG
+the host's wait4 runs on a goroutine of its own (childProc's wait) while the thread waits as a pipe's read does (awaitIO): the other
+threads run, and a signal ends the wait, -ERESTARTSYS (EINTR after a handler without SA_RESTART, else made again: SyscallSig), the
+host's wait kept for the restarted call (crt-signals-1223, the reading's F3: the host's wait4 held the thread past every signal).
+" ^int64 [^{:tag (* Sys)} s ^int64 pid ^uint64 status ^int options]
   (let [m (.-M s)]
     (when (== pid -1)
-      (range [k c (.-procs s)]
-        (when (or (.-done c) (!= (.-p c) nil))
-          (set! pid (conv int64 k))
-          (break))))
+      ;; a child that ended first, then one whose wait is under way (a restarted wait4's), then any
+      (let [best 0]
+        (range [k c (.-procs s)]
+          (let [rank 1]
+            (when (!= (.-wait c) nil)
+              (set! rank 2)
+              (select
+                (case (<! (.-done (.-wait c)))
+                  (set! rank 3))
+                (default)))
+            (when (.-done c)
+              (set! rank 3))
+            (when (and (or (.-done c) (!= (.-p c) nil)) (> rank best))
+              (set! best rank)
+              (set! pid (conv int64 k)))))))
     (let [c (aget (.-procs s) (conv int pid))]
       (when (== c nil)
         (return (- 10))) ; ECHILD
@@ -171,16 +190,41 @@ with no host file), for a child process's execve (RV9+: rv64i's and a64i's, emu'
           (.Store32 m status (conv uint32 (.-status c))))
         (delete (.-procs s) (conv int pid))
         (return pid))
-      (let [^syscall/WaitStatus ws 0
-            (values r err) (syscall/Wait4 (conv int pid) (addr ws) options nil)]
-        (when (!= err nil)
-          (return (eno err)))
-        (when (== r 0)
-          (return 0))
+      (when (and (== (.-wait c) nil) (!= (bit-and options syscall/WNOHANG) 0))
+        (let [^syscall/WaitStatus ws 0
+              (values r err) (syscall/Wait4 (conv int pid) (addr ws) options nil)]
+          (when (!= err nil)
+            (return (eno err)))
+          (when (== r 0)
+            (return 0))
+          (when (!= status 0)
+            (.Store32 m status (conv uint32 ws)))
+          (delete (.-procs s) (conv int pid))
+          (return (conv int64 r))))
+      (when (== (.-wait c) nil)
+        (let [op (addr (lit ioOp :done (make (chan bool))))
+              opts (bit-and-not options syscall/WNOHANG)]
+          (set! (.-wait c) op)
+          (go ((fn []
+              (let [(values r err) (syscall/Wait4 (conv int pid) (addr (.-ws c)) opts nil)]
+                (set! (.-n op) r)
+                (set! (.-err op) err)
+                (close (.-done op))))))))
+      (let [op (.-wait c)]
+        (if (!= (bit-and options syscall/WNOHANG) 0)
+          (select
+            (case (<! (.-done op)))
+            (default
+              (return 0)))
+          (when (not (.awaitIO s op true))
+            (return (- ERestartSys))))
+        (set! (.-wait c) nil)
+        (when (!= (.-err op) nil)
+          (return (eno (.-err op))))
         (when (!= status 0)
-          (.Store32 m status (conv uint32 ws)))
+          (.Store32 m status (conv uint32 (.-ws c))))
         (delete (.-procs s) (conv int pid))
-        (return (conv int64 r))))))
+        (return (conv int64 (.-n op)))))))
 
 (go/method killChild "killChild is kill(2) of a child process; false when pid is none of them.\n" [^{:tag (* Sys)} s ^int pid ^int sig] :results [int64 bool]
   (let [c (aget (.-procs s) pid)]

@@ -2571,8 +2571,11 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   process time; Linux keeps them); a signal reaches a computing thread within a budget's turn, not at once; a loop built of
   `goto`s, and a library unit's loops compiled once (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is
   the deadlock fault, 134 (one thread with no timer armed and no child; several, the scheduler's), and with a child alive it
-  waits on, though crt never sends `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of
-  its parent: `getppid` answers 1).
+  waits on, though crt never sends `SIGCHLD`. `wait4` without `WNOHANG` waits for the host's wait on a goroutine of its own,
+  as a pipe's read does: the other threads run, a signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else
+  made again), the host's wait kept for the restarted call (wait4-intr-run; F3: the host's wait held the thread to the child's
+  end); crt never sends `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of its parent:
+  `getppid` answers 1).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
