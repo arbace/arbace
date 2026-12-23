@@ -42,7 +42,10 @@
         ;; a function whose seldom gone paths a compiler has put into one of their own, NAME.cold, is one with it: a switch's cases may be in both
         apart #"\.cold(\.\d+)?$" name-of (fn [f] (:sym_name (:attrs (opts f))))
         parted (if (= *mutant* :cold-apart) #{} (set (for [f fs :let [n (name-of f)] :when (and n (re-find apart n))] (str/replace n apart ""))))
-        whole (into {} (for [f fs :let [n (some-> (name-of f) (str/replace apart ""))]] [(:id (opts f)) (if (parted n) n (:id (opts f)))]))
+        ;; the function that the part is named after may be known by another of its names
+        aliases (first (reduce (fn [[m pending] [_ _ o]]
+                                 (let [n (:symbol (:attrs (opts o)))] (cond n [m (conj pending n)] (and (at o) (seq pending)) [(update m (at o) into pending) []] :else [m pending]))) [{} []] all))
+        whole (into {} (for [f fs :let [n (some-> (name-of f) (str/replace apart ""))]] [(:id (opts f)) (or (some parted (cons n (when-not (= *mutant* :cold-by-one-name) (get aliases (starts (fn-key f)))))) (:id (opts f)))]))
         before (let [m (java.util.IdentityHashMap.)]
                  (doseq [[[f b o] [f' b' o']] (map vector located (rest located))]
                    (when (and (= b b') (identical? f f') (= 'mach.insn (k/op-name o))) (.put m o' (at o))))
@@ -61,6 +64,8 @@
                                        :else [m pending])))
                              [{} []] all))]
     {:functions (set (for [f fs :when (:sym_name (:attrs (opts f)))] (starts (fn-key f))))
+     ;; where such parts begin: each is a function's start and may be a case too
+     :parts (set (for [f fs :let [n (name-of f)] :when (and n (re-find apart n) (not= *mutant* :cold-start-no-case))] (starts (fn-key f))))
      :names (into names (for [f fs :let [a (:attrs (opts f))] :when (:sym_name a)] [(starts (fn-key f)) (:sym_name a)]))
      :entered (set (for [[id bs] (asm/entered u) b bs] (blocks [id b])))
      :insns (into (sorted-map)
@@ -1040,7 +1045,7 @@
           _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
           ;; a symbol's place is entered, and a function's; one found by a cell known to be a number may be a place nothing named
           local (into {} (for [[f as] (group-by #(:in (get (:insns code) %)) (filter (:insns code) (distinct (concat (keys names) places (:entered code)))))
-                               :let [as (vec (remove (:functions code) (sort as)))]]
+                               :let [as (vec (remove #(and ((:functions code) %) (not ((:parts code) %))) (sort as)))]]
                            [f (if (= *mutant* :no-first-case) (subvec as (min 2 (count as))) as)]))
           named (into {} (filter #(:named (get (:insns code) (first (val %))))) local)
           ;; text that no function's symbol covers may hold several: its places are one switch's cases only when nothing is called through a register
