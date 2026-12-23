@@ -418,7 +418,9 @@ The user ruled every decision (a) on 2026-12-18; what was built already carried 
 
 **DECISION CR11-J1: JavaScript in CR11.**
 - (a) **The sixth crop of CR11, now: slices J-S1 and J-S2 as the five crops had, jsi its oracle.**
-- (b) After the core's own evaluator (no row in PLAN §5), so that JS lands once on an evaluator of the core's own.
+- (b) After the core's own evaluator (no row in PLAN §5), so that JS lands once on an evaluator of the core's own. [As put to
+  the user, 2026-12-18: "After CR12's own evaluator, so that JS lands once on an evaluator of the core's own." CR12 is PLAN §5's
+  native back end for the flat dialect, not an evaluator.]
 - (c) Not on the core: JS stays on jsi alone.
 - *Recommended: (a).* The pilot shows the fit costs little: 90.7 % of the operations are defined today, and slice 1's round
   trip is already whole on the essential corpus.
@@ -461,7 +463,9 @@ The user ruled every decision (a) on 2026-12-18; what was built already carried 
 
 **DECISION CR11-J6: generators and async.**
 - (a) **`dc.capture :shots :one` (tag `"js-gen"` or `"js-async"`), its suspension jsi's coroutine at slice 2 (a leaf), the
-  core evaluator's one-shot route (§19.8) only when the core's own evaluator (no row in PLAN §5) replaces the leaves.**
+  core evaluator's one-shot route (§19.8) only when the core's own evaluator (no row in PLAN §5) replaces the leaves.** [As
+  put to the user, 2026-12-18, and ruled: "... the core evaluator's one-shot route (§19.8) only when CR12 replaces the leaves."
+  CR12 is PLAN §5's native back end for the flat dialect, not an evaluator.]
 - (b) At slice 2, the core's own `dc.prompt`/`dc.capture`/`dc.resume` on iter.Pull, with jsi's generator objects driving
   them: two coroutine owners for one body.
 - (c) A state-machine lowering of generator bodies into `scf` (as regenerator does): no control dialect, a much larger
