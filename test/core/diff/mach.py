@@ -17,6 +17,7 @@ import gen  # noqa: E402
 RUNTIME = r"""#include <stdarg.h>
 #include <stddef.h>
 #include <stdatomic.h>
+#define AT(T, p) (((struct __attribute__((packed, may_alias)) { T v; } *)(p))->v)
 #define NOLOOP __attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
 #ifdef __clang__
 #undef NOLOOP
@@ -153,7 +154,8 @@ NI = "__attribute__((noinline)) "
 
 
 class Mach:
-    """a program of a machine family; its arithmetic is unsigned, its shifts masked and its divisors not 0, so that a compiler may take nothing for granted"""
+    """a program of a machine family, defined C as gcc and clang have it: every part of an expression is an unsigned long, a shift's count is masked by
+    the width of what it shifts, a divisor is not 0 nor -1, and a float made an integer is in its range"""
 
     def __init__(self, seed, family):
         self.r = random.Random("mach-1:%s:%d" % (family, seed))
@@ -177,15 +179,15 @@ class Mach:
         return self.c([
             lambda: "(%s %s %s)" % (a, self.c(["+", "-", "*", "&", "|", "^"]), b),
             lambda: "(%s %s %s)" % (a, self.c(["+", "-", "&", "|", "^"]), b),
-            lambda: "(unsigned long)((%s)%s %s %d)" % (ut[0], a, self.c([">>", "<<"]), self.r.randrange(min(ut[1], 32))),
+            lambda: "(unsigned long)(((%s)%s + 0u) %s %d)" % (ut[0], a, self.c([">>", "<<"]), self.r.randrange(min(ut[1], 32))),
             lambda: "(unsigned long)((%s)%s >> (%s & 7))" % (t, a, b),
             lambda: "(%s %s (%s & 63))" % (a, self.c([">>", "<<"]), b),
             lambda: "(unsigned long)(%s)%s" % (t, a),
             lambda: "((%s)%s %s (%s)%s ? %s : %s)" % (t, a, self.c(["<", ">", "<=", ">=", "==", "!="]), t, b, self.u(vs, d - 1), self.u(vs, d - 1)),
-            lambda: "((%s)%s %s (%s)%s)" % (t, a, self.c(["<", ">", "<=", ">=", "==", "!="]), t, b),
-            lambda: "((%s)%s %s ((%s)%s | 1))" % (ut[0], a, self.c(["/", "%"]), ut[0], b),
+            lambda: "(unsigned long)((%s)%s %s (%s)%s)" % (t, a, self.c(["<", ">", "<=", ">=", "==", "!="]), t, b),
+            lambda: "(unsigned long)((%s)%s %s ((%s)%s | 1))" % (ut[0], a, self.c(["/", "%"]), ut[0], b),
             lambda: "(unsigned long)((%s)%s %s %d)" % (t, a, self.c(["/", "%"]), self.c([3, 5, 7, 10, 16, 100, 127, 8])),
-            lambda: "~%s" % a, lambda: "-%s" % a,
+            lambda: "(~%s)" % a, lambda: "(- %s)" % a,
         ])()
 
     def args(self, k):
@@ -326,6 +328,8 @@ class Mach:
             t2 = self.c(INTS + fl)[0]
             a, b, d = self.name("A"), self.name("B"), self.name("D")
             isf = t in ("float", "double")
+            if isf and t2 not in ("int", "long", "float", "double"):
+                t2 = "int"
             out += ["static %s %s[%d], %s[%d]; static %s %s[%d];" % (t, a, n, b, n, t2, d, n)]
             ops = ["d[i] = a[i] + b[i]", "d[i] = a[i] * b[i]", "d[i] = a[i] - b[i] * 3", "d[i] = a[i] > b[i] ? a[i] : b[i]", "d[i] = a[i] < b[i] ? 5 : d[i]", "d[i] = a[i]", "d[i] = a[n - 1 - i]",
                    "r += a[i]", "r += a[i] * b[i]", "r += a[i] < b[i]", "d[i] = 9", "a[i] = b[i]", "d[i] = d[i] + a[i]", "a[i] = a[i] < 0 ? -a[i] : a[i]", "a[i] = i", "d[i] = a[i] == b[i]", "a[i] = a[i & ~1] - b[i | 1]",
@@ -339,7 +343,7 @@ class Mach:
             body = []
             for _ in range(self.r.randint(1, 4)):
                 body.append("  for (int i = 0; i < n; i++) { %s; }" % "; ".join(self.r.sample(ops, self.c([1, 1, 1, 2]))))
-            out += ["%sstatic unsigned long %s(%s *%s a, %s *%s b, %s *%s d, int n, %s k) {" % (NI, f, t, self.c(["", "restrict"]), t, self.c(["", "restrict"]), t2, self.c(["", "restrict"]), t), "  unsigned long r = 0; %s m = 0;" % t] + body + ["  return r + (unsigned long)(long)m;", "}"]
+            out += ["%sstatic unsigned long %s(%s *%s a, %s *%s b, %s *%s d, int n, %s k) {" % (NI, f, t, self.c(["", "restrict"]), t, self.c(["", "restrict"]), t2, self.c(["", "restrict"]), t), "  %s r = 0; %s m = 0;" % ("double" if isf else "unsigned long", t)] + body + ["  return (unsigned long)(long)r + (unsigned long)(long)m;", "}"]
             lim = "%% 100 - 50" if t2 in ("float", "double") or isf else ""
             lim = lim.replace("%%", "%")
             main.append("  for (int i = 0; i < %d; i++) { %s[i] = (%s)((int)(i * 2654435761u >> 7) %s); %s[i] = (%s)((int)(i * 40503u >> 3) %s); }" % (n, a, t, "% 50", b, t, "% 60 - 30"))
@@ -357,9 +361,9 @@ class Mach:
             for _ in range(self.r.randint(2, 6)):
                 sh = self.c(["(d & 127)", str(self.r.randrange(128)), "64", "(b & 63)"])
                 b.append("  " + self.c([
-                    "r += x * y;", "r ^= (unsigned __int128)x + y;", "r -= x;", "r += (unsigned __int128)a * d;", "r ^= (__int128)(long)a * (long)c;", "r = r << %s ^ x;" % sh, "r += x >> %s;" % sh, "r ^= x << %s;" % sh.replace("127", "125"),
-                    "if (x < y) r++;", "if (x >= y) r ^= y;", "if (x == y) r += 5;", "r += x > 0;", "r = -r;", "r = ~r;", "r += (x / (y | 1)) ;" if s else "r += x / ((long)d >> 1 | 1);",
-                    "r ^= x %% (y | %d);" % self.r.randrange(1, 99) if s else "r ^= x % ((long)c >> 1 | 1);", "ckd((double)x);", "ckd((float)(long)y);", "r += (unsigned __int128)(double)(b >> 3);", "x += 3;", "y = y >> 1;"]))
+                    "r += x * y;", "r ^= (unsigned __int128)x + y;", "r -= x;", "r += (unsigned __int128)a * d;", "r ^= (__int128)(long)a * (long)c;", "r = r << %s ^ x;" % sh, "r += x >> %s;" % sh, "r ^= (unsigned __int128)x << %s;" % sh.replace("127", "125"),
+                    "if (x < y) r++;", "if (x >= y) r ^= y;", "if (x == y) r += 5;", "r += x > 0;", "r = -r;", "r = ~r;", "r += (x / (y | 1)) ;" if s else "r += x / ((long)d >> 1 & ~2L | 1);",
+                    "r ^= x %% (y | %d);" % self.r.randrange(1, 99) if s else "r ^= x % ((long)c >> 1 & ~2L | 1);", "ckd((double)x);", "ckd((float)(long)y);", "r += (unsigned __int128)(double)(b >> 3);", "x += 3;", "y = y >> 1;"]))
             out += ["%sstatic unsigned __int128 %s(unsigned long a, unsigned long b, unsigned long c, unsigned long d) {" % (NI, f)] + [x.replace("- x", "- (unsigned __int128)x").replace("x * y", "(unsigned __int128)x * (unsigned __int128)y").replace("x += 3", "x = (__int128)((unsigned __int128)x + 3)") for x in b] + ["  return r;", "}"]
             main += ["  ckw(%s(%s));" % (f, self.args(4)) for _ in range(8)]
         return out, main
@@ -383,7 +387,7 @@ class Mach:
                     "r ^= __atomic_load_n(&%s, %s);" % (g, o), "{ %s e = (%s)%s; r += __atomic_compare_exchange_n(&%s, &e, (%s)r, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED); r ^= e; }" % (t, t, self.c(["r", "a", g]), g, t),
                     "if (__atomic_sub_fetch(&%s, 1, __ATOMIC_SEQ_CST) == 0) r += 9;" % g, "if (__atomic_add_fetch(&%s, (%s)b, __ATOMIC_SEQ_CST) %s 0) r ^= 77;" % (g, t, self.c(["<", ">", "==", "<="])),
                     "if (__atomic_fetch_or(&%s, (%s)(1 << %d), __ATOMIC_SEQ_CST) & 1 << %d) r++;" % (g, t, self.r.randrange(7), self.r.randrange(7)), "__atomic_thread_fence(__ATOMIC_SEQ_CST);",
-                    "r += __atomic_test_and_set((char *)&%s, __ATOMIC_ACQUIRE);" % g, "{ static unsigned long q; r ^= __atomic_fetch_and(&q, ~(1UL << (a & 63)), __ATOMIC_SEQ_CST) >> 3; q ^= b; }"]))
+                    "{ static unsigned char q; r += __atomic_test_and_set(&q, __ATOMIC_ACQUIRE); if (b & 1) __atomic_clear(&q, __ATOMIC_RELEASE); }", "{ static unsigned long q; r ^= __atomic_fetch_and(&q, ~(1UL << (a & 63)), __ATOMIC_SEQ_CST) >> 3; q ^= b; }"]))
             out += ["%sstatic unsigned long %s(unsigned long a, unsigned long b) {" % (NI, f), "  unsigned long r = a;"] + b + ["  return r;", "}"]
             main += self.calls(f, 2, 6) + ["  ck(%s);" % g]
         return out, main
@@ -427,7 +431,7 @@ class Mach:
                 b.append("  " + self.c([
                     "z = %s %s %s;" % (x, self.c("+-*/"), y), "z += %s * %s;" % (x, y), "r = r * 3 + (%s %s %s);" % (x, self.c(["<", ">", "<=", ">=", "==", "!="]), y), "z = %s %s %s ? %s : %s;" % (x, self.c(["<", ">", "<=", ">="]), y, x, y),
                     "if (__builtin_isunordered(%s, %s)) r ^= 3;" % (x, y), "if (!(%s %s %s)) r += 11;" % (x, self.c(["<", ">", "<=", ">="]), y), "z = __builtin_fabs%s(%s);" % (sf, x), "z = __builtin_copysign%s(%s, %s);" % (sf, x, y),
-                    "z = -%s;" % x, "if (%s > -100 && %s < 100) r += (%s)%s;" % (x, x, it, x), "r ^= (unsigned long)(%s > -1e18 && %s < 1e18 ? (long)%s : 4);" % (x, x, x), "r += %s >= 0 && %s < 1.8e19 ? (unsigned long)%s : 1;" % (x, x, x),
+                    "z = -%s;" % x, "if (%s > %s && %s < 100) r += (%s)%s;" % (x, "-1" if it.startswith("unsigned") else "-100", x, it, x), "r ^= (unsigned long)(%s > -1e18 && %s < 1e18 ? (long)%s : 4);" % (x, x, x), "r += %s >= 0 && %s < 1.8e19 ? (unsigned long)%s : 1;" % (x, x, x),
                     "z = (%s)(%s)(r >> 3);" % (t, it), "z = (%s)(unsigned long)r;" % t, "z = (%s)(float)%s;" % (t, x), "z = (%s)(double)%s * (double)%s;" % (t, x, y), "z = __builtin_sqrt%s(__builtin_fabs%s(%s));" % (sf, sf, x),
                     "r += __builtin_signbit(%s) != 0;" % x, "r += __builtin_isnan(%s) + 2 * __builtin_isinf_sign(%s);" % (x, x), "if (__builtin_isgreater(%s, %s)) z = %s;" % (x, y, y), "r += __builtin_lrint%s(%s < 1e9%s && %s > -1e9%s ? %s : 1);" % (sf, x, sf, x, sf, x),
                     "{ union { %s f; %s i; } q = { %s }; q.i ^= 1; z = q.f; }" % (t, "int" if sf else "long", x)]))
@@ -462,7 +466,7 @@ class Mach:
                     lambda: "{ struct { unsigned char x[%d]; } q, z = { { 1 } }; __builtin_memcpy(&q, %s[0], sizeof q); q.x[%s %% %d] ^= r; z = q; r ^= z.x[%s %% %d]; }" % (k, g, x, k, y, k),
                     lambda: "for (%s i = 0; i < (%s & 63); i++) { if (%s[0][i] == (unsigned char)%s) { r += i; break; } if (%s[1][i] > 250) goto out; r = r * 5 + %s[0][i]; }" % (t2, x, g, self.c(vs), g, g),
                     lambda: "for (int i = 0; i < %d; i++) %s[%d][i] = (unsigned char)(%s >> (i & 7));" % (n, g, self.r.randrange(2), self.c(vs)),
-                    lambda: "*(%s *)(%s[0] + (%s & 31)) %s= %s;" % (t2, g, x, self.c(["", "+", "^", "|", "&", "-"]), y),
+                    lambda: "AT(%s, %s[0] + (%s & 31)) %s= %s;" % (t2, g, x, self.c(["", "+", "^", "|", "&", "-"]), y),
                     lambda: "do { r = r >> 1 ^ (-(r & 1) & 0x%xu); } while (r & %d);" % (0xedb88320, self.c([1, 3, 12])),
                     lambda: "if (%s & 1) __builtin_memset(%s[0], 0, %d); else if (%s & 2) { if (r == 77) __builtin_trap(); }" % (x, g, n, y),
                 ])())
