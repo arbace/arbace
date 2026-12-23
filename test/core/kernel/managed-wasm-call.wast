@@ -1,0 +1,58 @@
+;; Direct calls between a compiled unit's functions (bin/core-kernel managed-compile wasm; doc/core/SPEC.md §32.50, CR11-W56):
+;; what wai's machine gives a call holds without it. The call depth exhausts as the machine's does; a tail call a directly called
+;; function leaves runs in its frame (a 100,000-turn countdown, and one to a host function); a trap's text and an exception cross
+;; a direct call; the arguments and results stay in place (the mutant wasm-direct-base moves the callee's frame by one).
+(module
+  (import "spectest" "print_i32" (func $print (param i32)))
+  (tag $e (param i32))
+  (func $sub (param i32 i32) (result i32 i32) (i32.sub (local.get 0) (local.get 1)) (local.get 1))
+  (func (export "pair") (param i32 i32) (result i32)
+    (call $sub (local.get 0) (local.get 1))
+    (i32.mul))
+  (func $deep (param i32) (result i32) (i32.add (call $deep (i32.add (local.get 0) (i32.const 1))) (i32.const 1)))
+  (func (export "deep") (result i32) (call $deep (i32.const 0)))
+  (func $count (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 77))
+      (else (return_call $count (i32.sub (local.get 0) (i32.const 1))))))
+  (func (export "countdown") (param i32) (result i32) (i32.add (call $count (local.get 0)) (i32.const 1)))
+  (func $toHost (param i32) (return_call $print (local.get 0)))
+  (func (export "host") (param i32) (result i32) (call $toHost (local.get 0)) (i32.const 5))
+  (func $trap (param i32) (result i32) (if (local.get 0) (then (unreachable))) (i32.const 3))
+  (func (export "trap") (param i32) (result i32) (i32.add (call $trap (local.get 0)) (i32.const 1)))
+  (func $throw (param i32) (throw $e (local.get 0)))
+  (func (export "caught") (param i32) (result i32)
+    (block $h (result i32) (try_table (catch $e $h) (call $throw (local.get 0))) (i32.const -1))))
+(assert_return (invoke "pair" (i32.const 10) (i32.const 3)) (i32.const 21))
+(assert_exhaustion (invoke "deep") "call stack exhausted")
+(assert_return (invoke "pair" (i32.const 7) (i32.const 2)) (i32.const 10))
+(assert_return (invoke "countdown" (i32.const 100000)) (i32.const 78))
+(assert_return (invoke "host" (i32.const 9)) (i32.const 5))
+(assert_trap (invoke "trap" (i32.const 1)) "unreachable")
+(assert_return (invoke "trap" (i32.const 0)) (i32.const 4))
+(assert_return (invoke "caught" (i32.const 13)) (i32.const 13))
+;; the call depth at its boundary (the reading's finding 2): wai.Machine.Direct counts each direct call as run counts a call, and
+;; gives it back when the callee returns: rec(19998) the deepest that returns, rec(19999) exhausting; even and odd recurse one way
+;; directly, the other through the table. The mutants wai-direct-ge (exhaustion one call early) and wai-direct-leak (the count
+;; not given back) fail them.
+(module
+  (type $ii (func (param i32) (result i32)))
+  (table 1 funcref)
+  (elem (i32.const 0) $odd)
+  (func $rec (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 0))
+      (else (i32.add (call $rec (i32.sub (local.get 0) (i32.const 1))) (i32.const 1)))))
+  (func (export "rec") (param i32) (result i32) (call $rec (local.get 0)))
+  (func $even (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 1))
+      (else (call_indirect (type $ii) (i32.sub (local.get 0) (i32.const 1)) (i32.const 0)))))
+  (func $odd (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 0))
+      (else (call $even (i32.sub (local.get 0) (i32.const 1))))))
+  (func (export "even") (param i32) (result i32) (call $even (local.get 0))))
+(assert_return (invoke "rec" (i32.const 1000)) (i32.const 1000))
+(assert_return (invoke "rec" (i32.const 19998)) (i32.const 19998))
+(assert_exhaustion (invoke "rec" (i32.const 19999)) "call stack exhausted")
+(assert_return (invoke "rec" (i32.const 19998)) (i32.const 19998))
+(assert_return (invoke "even" (i32.const 19998)) (i32.const 1))
+(assert_exhaustion (invoke "even" (i32.const 19999)) "call stack exhausted")
+(assert_return (invoke "even" (i32.const 19997)) (i32.const 0))
