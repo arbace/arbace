@@ -2050,11 +2050,39 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
   (when (== (bit-and flags 1) 0) ; no MREMAP_MAYMOVE: growing in place is not offered
     (return (- eNOMEM)))
 
-  (.R (.-M s) old oldsz) ; faults (EFAULT) if the old range is not mapped
-  (let [a (.Mmap (.-M s) 0 newsz)]
-    (.Move (.-M s) a old oldsz)
-    (.Unmap (.-M s) old oldsz)
-    (conv int64 a)))
+  ;; the old range one protection (Linux: one mapping, else EFAULT); its bytes, its protection moved with them (the review of
+  ;; ccdadab15a, M1: crt grew a PROT_READ mapping read-write and failed a PROT_NONE one with EFAULT)
+  (let [m (.-M s)
+        f (.Slab m old)
+        e (+ old oldsz)
+        ^uint64 p old]
+    (when (== f nil)
+      (return (- eFAULT)))
+
+    (while (< p e)
+      (let [b (.Slab m p)]
+        (when (or (== b nil) (!= (.-RO b) (.-RO f)) (!= (.-NA b) (.-NA f)))
+          (return (- eFAULT)))
+
+        (set! p (.End b))))
+
+    (let [a (.Mmap m 0 newsz)
+          ^uint64 prot 3]
+      (set! p old)
+      (while (< p e)
+        (let [b (.Slab m p)
+              q (min (.End b) e)]
+          (.Put m (+ a (- p old)) (subslice (.-B b) (- p (.-Base b)) (- q (.-Base b))))
+          (set! p q)))
+
+      (.Unmap m old oldsz)
+      (cond
+        (.-NA f) (set! prot 0)
+        (.-RO f) (set! prot 1))
+      (when (!= prot 3)
+        (.Protect m a newsz prot))
+
+      (conv int64 a))))
 
 
 ^{:go/end 910} (go/method rlimit ^int64 [^{:tag (* Sys)} s ^uint64 res ^uint64 ptr]
