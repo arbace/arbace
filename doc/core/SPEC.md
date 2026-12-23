@@ -28295,7 +28295,8 @@ The judge holds each of the three faults to its row (`hs_row`): the first line t
 other line first fails; `no-depth`'s output is lost with its process, so its trace must be of `left` and `right`, by the names
 their package gives them. Its control: a run as the expectation is found at none. The runtime's controls are not run on these three. A bound re-entry (the thunk's code gives 2 when it is run a third time) keeps the faulty run short: without
 it the run went on to hsi's stack limit, 67 s. `left` and `right` are NOINLINE: GHC writes one into the other at -O0 too, and one
-loop calls nothing. `bound-sample compiled:no-blackhole,catch-twice,no-depth` runs those mutants alone.
+loop calls nothing. `bound-sample compiled:quintet,no-blackhole,catch-twice,no-depth` runs quintet's judge and those
+mutants alone.
 
 **The functions never entered** (hs-quintet-1223, sorted by the package's own text, a function under the top-level name it
 belongs to): 863 of 3,559 (869 of 3,543 before the row below), none of them of the runtime or of base: the two packages hold only
