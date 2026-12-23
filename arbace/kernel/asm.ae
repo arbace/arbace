@@ -62,7 +62,7 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a file's code sections as data: {:name :index :addr :align :flags :bytes [0-255] :symbols [{:index :name :value (a place in the
-;; section) :size :bind :type :other}] :relocs [{:offset :type :sym :name :add}] in the file's order, :refs [{:section :index :offset :type
+;; section) :size :bind :type :other}] :relocs [{:offset :type :sym :name :add}] in the file's order, which need not be the places', :refs [{:section :index :offset :type
 ;; :sym :name :add :code}]}, :refs the other sections' relocations that name a place in this one which is no function, left out when there are none
 
 (def ^:private SHF_ALLOC 2)
@@ -145,6 +145,12 @@
       (let [cuts (into (sorted-set (count bytes)) (concat (map :value symbols) (map :offset relocs)))]
         (fn [off] (when (= :data (second (first (rsubseq ms <= off)))) (first (subseq cuts > off))))))))
 
+(defn- by-place
+  "The relocations RS of a file's table in the order of their places, those of one place as the table has them; one that the table has elsewhere
+  has its number there as :nth."
+  [rs]
+  (vec (map-indexed (fn [i [n r]] (cond-> r (not= i n) (assoc :nth n))) (sort-by (comp :offset second) (map-indexed vector rs)))))
+
 (defn- items
   "A section's bytes decoded: [{:off :size :insn :ops :mods :enc :relocs :kind :rel :far :lit :to} or {:off :size :data BYTES :undecoded
   :relocs}] in order. :rel the operand that is relative to the instruction's place, :far true when the instruction does not go there but names
@@ -154,7 +160,7 @@
   (let [n (count bytes) addr (long addr)
         data-to (marked-data isa s)
         place (into {} (map (juxt :index :value)) symbols)]
-    (loop [off 0 rs (seq relocs) out []]
+    (loop [off 0 rs (seq (by-place relocs)) out []]
       (if (>= off n)
         (do (when rs (refuse :reloc "a relocation at " (:offset (first rs)) ", past the section's " n " bytes")) out)
         (let [end (data-to off)
@@ -163,7 +169,7 @@
               [mine more] (split-with #(< (long (:offset %)) (+ off size)) rs)
               x (assoc d :off off :size size)
               said (vec (for [r mine :let [at (- (long (:offset r)) off) v (place (:sym r))]]
-                          (do (when (neg? at) (refuse :reloc "the relocation at " (:offset r) " comes after one of a later place"))
+                          (do (when (neg? at) (refuse :reloc "a relocation at " (:offset r) ", before the section"))
                               (let [m (relocation isa arch addr x r at v)]
                                 ;; :pc is an instruction's relative operand: a set that says it of data marked by a mapping symbol misreads it
                                 (when (and end (:pc m)) (refuse :reloc "the relocation of type " (:type r) " at " (:offset r) " stands for an operand, but is on data"))
@@ -262,7 +268,8 @@
                                                  (cond-> {:type (:type r) :sym (:sym r) :name (:name r)}
                                                    nm (assoc :to nm)
                                                    (and (not nm) (not= 0 (:add r))) (assoc :add (:add r))
-                                                   (not= off (:offset r)) (assoc :at (- (long (:offset r)) (long off))))))
+                                                   (not= off (:offset r)) (assoc :at (- (long (:offset r)) (long off)))
+                                                   (:nth r) (assoc :nth (:nth r)))))
                                        rs))
         ;; the symbols that are not a function's own, each before the item that holds its place, those at the end after it all
         own (set (map :index (vals fsyms)))
@@ -417,6 +424,22 @@
       (doseq [r relocs :when (:to r)] (named e (:to r)))
       (when (and target (nil? to) (nil? (inside e))) (refuse :operand (what e) " has a :target, but neither a block nor :to says which")))))
 
+(defn- table
+  "The number in the file's table of each relocation of the section's entries ES, in the text's order: its :nth, or its own number in the text.
+  Refused: an item's not by their :at, a :nth that says nothing, one past the table, a number said twice."
+  [es]
+  (doseq [e es [a b] (partition 2 1 (:relocs e))]
+    (when (< (long (:at b 0)) (long (:at a 0))) (refuse :reloc "the relocations on " (what e) " are not in the order of their :at")))
+  (let [rs (vec (for [e es r (:relocs e)] [e r])) n (count rs)
+        at (vec (map-indexed (fn [i [e {:keys [nth]}]]
+                               (when nth
+                                 (when-not (and (integer? nth) (< -1 (long nth) n)) (refuse :reloc "the relocation on " (what e) " is :nth " (k/pr-data nth) " of a table of " n))
+                                 (when (= i nth) (refuse :reloc "the relocation on " (what e) " is number " i " in the text too, and its :nth says nothing")))
+                               (or nth i)) rs))]
+    (reduce (fn [seen [i [e _]]] (when (seen i) (refuse :reloc "two relocations are number " i " of the table, the one on " (what e) " the second")) (conj seen i))
+            #{} (map vector at rs))
+    at))
+
 (defn- marks!
   "Refuses data that no mapping symbol says and that is an instruction, and an instruction where one says data."
   [{:keys [marks decode]} arch es]
@@ -435,10 +458,11 @@
               now))
           :code es))
 
-(defn- checked "The entries of a section's FORMS, with their flow, held to `edges!`, `names!` and `marks!`." [isa arch forms]
+(defn- checked "The entries of a section's FORMS, with their flow, held to `edges!`, `names!`, `table` and `marks!`." [isa arch forms]
   (let [es (mapv (fn [e] (if (= :insn (:e e)) (with-flow isa arch e) e)) (entries forms))]
     (edges! es)
     (names! es)
+    (table es)
     (marks! isa arch es)
     es))
 
@@ -456,7 +480,7 @@
          out))]))
 
 (defn problems
-  "What is wrong with a unit of machine code whoever wrote it (`edges!`, `names!`, `marks!`), nothing encoded: [] or the first problem.
+  "What is wrong with a unit of machine code whoever wrote it (`edges!`, `names!`, `table`, `marks!`), nothing encoded: [] or the first problem.
   arbace.kernel.control's unit-problems asks it of every unit that has a mach.insn."
   [u]
   (try (let [[isa arch ss] (split-sections u)] (doseq [s ss] (checked isa arch (:forms s))) [])
@@ -596,7 +620,7 @@
     (cond-> {:name (:section attrs) :index (:index attrs) :addr addr :align (:align attrs) :flags (:flags attrs)
              :bytes (into [] (mapcat (fn [e] (case (:e e) :insn (bytes-of e) :data (:bytes e) nil))) es)
              :symbols (vec (sort-by :index syms))
-             :relocs (vec (for [e es r (:relocs e)] (assoc (data r) :offset (+ (long (:off e)) (long (:at r 0))))))}
+             :relocs (mapv second (sort-by first (map vector (table es) (for [e es r (:relocs e)] (assoc (data r) :offset (+ (long (:off e)) (long (:at r 0))))))))}
       (seq refs) (assoc :refs (vec refs)))))
 
 (defn lift
@@ -716,8 +740,7 @@
      ["function-middle" "a function that begins inside an instruction" (sect #(update % :symbols conj {:index 9 :name "mid" :value 12 :size 0 :bind 0 :type 2 :other 0})) "function: mid begins at 12, inside"]
      ["reloc-past" "a relocation past the end" (sect #(assoc % :relocs [{:offset 28 :type 1 :sym 1 :name "sum128" :add 0}])) "a relocation at 28, past the section's 28 bytes"]
      ["reloc-over" "a relocation over two instructions" (sect #(assoc % :relocs [{:offset 8 :type 1 :sym 1 :name "sum128" :add 0}])) "the relocation of type 1 at 8, 4 bytes, does not end in"]
-     ["reloc-order" "relocations not in their places' order"
-      (sect #(assoc % :relocs [{:offset 10 :type 26 :sym 0 :name "" :add 0} {:offset 2 :type 51 :sym 0 :name "" :add 0}])) "the relocation at 2 comes after one of a later place"]
+     ["reloc-before" "a relocation before the section" (sect #(assoc % :relocs [{:offset -2 :type 51 :sym 0 :name "" :add 0}])) "a relocation at -2, before the section"]
      ;; an edit where a number counts bytes of the text
      ["moved-linked" "a C_NOP put in a linked section" (moved #(assoc-in % [0 :addr] 65536)) "moved: the text has moved (C_LI at 2 was at 0), but the section is linked"]
      ["moved-size" "... where a size ends inside an instruction" (moved #(assoc-in % [0 :symbols 0 :size] 12)) "but the size of sum128 at 0 is a number"]
@@ -796,6 +819,8 @@
      ["name-reloc-block" "a relocation's place that is no block" (p (swap1 relax ":to [\"first\" 13 b1]" ":to [\"first\" 13 b9]")) "names [\"first\" 13 b9], no block of that function"]
      ["name-reloc-function" "a relocation's place in no function" (p (swap1 relax ":to [\"first\" 13 b1]" ":to [\"nosuch\" 3]")) "names [\"nosuch\" 3], no function of its section"]
      ["name-end" "a symbol's end that is no function" (p (swap1 mixed ":end [\"second\" 3] " ":end [\"second\" 9] ")) "names [\"second\" 9], no function of its section"]
+     ["reloc-at" "an instruction's relocations not in their places' order" (p (swap1 relax "[{:name \"second\" :sym 3 :type 17} " "[{:at 2 :name \"second\" :sym 3 :type 17} "))
+      "are not in the order of their :at"]
      ["name-section" "a block renamed, but not where .rodata names it"
       (p (str/join "\n" (map #(if (str/includes? % ":from") % (str/replace % #"\bb4\b" "b44")) (str/split-lines places)))) "names [\"table_jump\" 12 b4], no block of that function"]
      ["name-none" "a jump's :target with no place" (p (swap1 mixed " :to [\"second\" 3]" "")) "has a :target, but neither a block nor :to"]

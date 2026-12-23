@@ -26672,6 +26672,11 @@ decoder runs under.
 - **Relocations**: `:relocs` on the instruction (or the data) whose bytes they are on: `{:type :sym :name :add :at}`, `:add` and `:at`
   left out when 0; one that counts bytes from its symbol to another place of this section has that place as `:to`, and no `:add`. An operand that a relocation stands for keeps the number its bytes hold, which the linker overwrites; the
   successors then come from the relocation's symbol.
+  **The table's order** need not be the places': gas on amd64 writes a branch's relocation after later ones when it relaxed it late (83 of
+  the 3,182 code sections of Alpine's libc.a). The unit has the relocations in the text's order; one that stands elsewhere in the
+  file's table says its number there, `:nth` (dialect version 6). A `:nth` that is the relocation's own number in the text, one past the table and a
+  number said twice are refused, and so is an instruction whose relocations are not by their `:at`. So a relocation put in or taken out before one with
+  a `:nth` is refused by name: a pass that does it leaves out every `:nth` of the section, and the table is then in the places' order.
 - **What else the bytes say.** `:mods` holds what changes what the instruction does and stands in neither the record nor the operands
   (amd64's `lock`, `rep`): a sorted vector of the crop's names, left out when empty. A lowering reads it or refuses the instruction.
   `:enc` holds the encoder's choice alone and never a meaning: a pass or a lowering that ignores it is right (A2; dialect version 4; places by name, version 5).
@@ -26766,6 +26771,7 @@ instructions, every one equal.
 | CRS23-A1-B7 | an operand relative to RIP is `:target` with `:to`; a half of a pair stays a number | refuse every edit of a section that has one | amd64 has them everywhere: no unit could be edited |
 | CRS23-A1-B8 | a number that counts bytes is refused once the text has moved, by `:loc`, or when a `:loc` is missing; who writes new ones answers for the numbers | a key of its own beside each such number | `:loc` says it already |
 | CRS23-A1-B9 | RISC-V's `jal` and `jalr` that write another register than x1 and x5 are jumps | calls, since they leave an address | the manual's hints; a PLT entry's `jalr t1, t3` does not come back |
+| CRS23-A1-B10 | the file's order of a relocation table is `:nth` on the relocations that stand elsewhere than their places | refuse the section; the whole order on the section's item | ordinary compiler output; most sections say nothing, and an edit that makes a number wrong is refused |
 
 ## 41. amd64 in the machine dialect (CRS23 A2)
 
