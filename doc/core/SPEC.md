@@ -1096,12 +1096,21 @@ raise SIGFPE. A floating value to `sN` or `uN` of at most 64 bits converts at N'
 (doc/c/SPEC.md §13.1); long double and `_Float128` by the same table on every machine (exe's `sf_fix` where it has no x87).
 The passes fold a floating operation at nearest and drop its inexact, overflow and underflow flags, as gcc does without
 `-frounding-math`; one that makes a NaN or divides by 0 stays. They take a conversion of an integer to a floating type, and of
-double to float, as pure: shared and dropped, its rounding direction and flag with it. A float's signaling NaN stays signaling
+double to float, as pure: shared and dropped, its rounding direction and flag with it (C allows it: no unit says FENV_ACCESS is on). A NaN a constant's
+fold makes in cgo's Go or c2r's Rust is x86-64's (`made-nan`: negative, an operand's sign and payload first), not the raising
+host's, and gcc's positive one in a static initializer (`c-nan-fold.c`, controls `nan-host` and `nan-static`). A float's signaling NaN stays signaling
 through a widening to double and a double's through the rounding to float (`F32ToF64`, `F64ToF32`: a float's slot is a double, and
 a conversion has no node of its own), where gcc's cvtss2sd and cvtsd2ss quiet it and raise invalid, and so does c2r's `as`; to
 long double it is quieted everywhere. An access that faults: the evaluator writes nothing of a wide
 store or a copy, an executable the part before the fault (gcc's too, each at its own chunk). An executable's faulting address
 past 2^47 on x86-64 is no address: SI_KERNEL, si_addr 0, the machine's; the evaluator gives the address.
+
+Named limits, each a line of `test/core/exe/limits.c`, pinned with gcc 15.2's answers beside (`limits.gcc`):
+
+| what | the evaluator | amd64's executable | arm64's executable | gcc on x86-64 |
+|---|---|---|---|---|
+| `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | not raised (`ucomisd`) | not raised (`fcmp`) | raised (`comisd`) |
+| the default NaN: 0/0, inf - inf, 0 * inf, sqrt(-1) | negative | negative | positive, the machine's | negative |
 
 *Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
 checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.
