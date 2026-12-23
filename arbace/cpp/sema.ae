@@ -20293,10 +20293,12 @@
                          (do (swap! (:statics ctx) conj id)
                              (let [c (count (filter #(= (:name (var* %)) (:name v)) @(:statics ctx)))]
                                (upd-var! id assoc :disc (dec c) :init-node (first (kids d))))
-                             (let [init (decl-init ctx id d)]
+                             (let [;; (the point of declaration before the initializer, as below: `static node n = {&n};`)
+                                   pre (when (and (:name d) (not (has-auto? (:ty (var* id))))) (enter! (:scope ctx) (:name d) {:e :var :id id}) true)
+                                   init (decl-init ctx id d)]
                                (cx-dtor-access! ctx (:ty (var* id)))
                                (cx-check-constant! (var* id) init)
-                               (enter! (:scope ctx) (or (:name d) "") {:e :var :id id})
+                               (when-not pre (enter! (:scope ctx) (or (:name d) "") {:e :var :id id}))
                                (upd-var! id assoc :sinit init)
                                ;; (queue 584, the checker: a block-scope extern declaration defines no variable, [basic.def]/2.3,
                                ;; so no static or thread_local definition the constant evaluation passes through, [expr.const]/5
@@ -20307,7 +20309,9 @@
                          (let [;; (cpp-sema-rest4, the checker: [basic.scope.pdecl]/1, the variable's point of declaration is
                                ;; before its initializer, which names it: `constexpr A a1 = { 0, a1.ar[0] };`, cpp0x/constexpr-array12.C;
                                ;; no placeholder type's, whose initializer may not name it, [dcl.spec.auto.general]/11)
-                               pre (when (and (checking?) (:name d) (not (has-auto? (:ty (var* id)))))
+                               ;; (fault-classes-1223: the code generator too: `void *p = &p;` beside an outer p had taken the outer's
+                               ;; address, `int x = x = 2;` written the outer x, without a word)
+                               pre (when (and (:name d) (not (has-auto? (:ty (var* id)))))
                                      (enter! (:scope ctx) (:name d) {:e :var :id id})
                                      true)
                                ;; (queue 492, the checker: a variable whose initialization is refused is declared all the
@@ -20962,6 +20966,9 @@
                        [init ks] (if (:hasInit n) [(first ks) (subvec ks 1)] [nil ks])
                        _ (when (:hasVar n) (cx-decomp-condition! c (first ks) :switch))
                        _ (when (:hasVar n) (fail :stmt "a switch condition's declaration"))
+                       ;; (fault-classes-1223: before the condition, which names what it declares ([stmt.switch]/7): analyzed after
+                       ;; it, `switch (int s = 2; s)` read and wrote an outer s without a word)
+                       init (when init (stmt c init))
                        e (rv (class->scalar c (analyze c (first ks))))
                        ;; (queue 602, the checker: [stmt.switch]/2, a condition of class type is contextually implicitly converted
                        ;; to an integral or enumeration type: no explicit conversion function takes part, cpp0x/explicit3.C's
@@ -20971,7 +20978,7 @@
                            (fail :decomp "switch quantity not an integer"))
                        e (bf-operand e)
                        pt (promote-type (:ty e))]
-                   {:s :block :items (vec (concat (when init [(stmt c init)])
+                   {:s :block :items (vec (concat (when init [init])
                                                   [{:s :switch :e (convert-scalar e pt false) :ty pt :body (stmt (block-ctx c) (second ks))}]))})
     "CaseStmt" (let [[v body] (kids n)
                      _ (cx-cce-type! (:scope ctx) v "a case label" false)]
