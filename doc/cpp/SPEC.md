@@ -1130,7 +1130,13 @@ wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven 
 - `static_cast` from a pointer to an integer or to an unrelated pointer, `reinterpret_cast` to an integer from an integer type or a
   double, `const_cast` to a reference to another type;
 - `x[0]` of an int, of a `void *` and of a pointer to an incomplete class, `+ 1` to the last, `++` of an array, `&x.b` of a bit-field,
-  `delete` of a pointer to function.
+  `delete` of a pointer to function;
+- a call that returns a class by value, its result discarded in a requirement, where the class is incomplete or its destructor deleted;
+- a cast that drops a qualifier: `static_cast<int (*)[3]>` of a `const int (*)[3]`, and a non-const member called on
+  `static_cast<const B &>(d)` of a derived `d`, whose const is lost; `new H{t}` and `new H(1)` of an aggregate `H` whose member's
+  destructor is deleted.
+
+What only names a reference or a pointer to a class makes no object of it, and is judged so (`test/cpp/codegen/named-types.cpp`).
 
 The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
 of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.

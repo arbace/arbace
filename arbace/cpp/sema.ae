@@ -12322,6 +12322,11 @@
 
 (def ^:dynamic *copy-init-ctors* nil)
 
+(def ^:dynamic *new-object*
+  "The class of the object a new-expression makes, until its constructor is chosen (new-expr): its destructor is not potentially
+  invoked there (fault-classes-1223)."
+  nil)
+
 (defn- cx-other-class-arg?
   "Queue 602: whether the argument `a` is an expression of a class type that is neither class `id` nor derived from it."
   [id a]
@@ -12640,9 +12645,9 @@
   [id args ctx nested]
   ;; (cpp-tzdb: copy-initialization, *copy-init-ctors*, takes no explicit constructor among the hooks' candidates)
   ;; (fault-classes-1223: where the program asks, a temporary's destructor is potentially invoked, [class.dtor]/15)
-  (when (and (asks?) (some-> (:dtor (abi/cls id)) fnd gone?)) (fail :overload "call to a deleted function ~" (:name (abi/cls id))))
+  (when (and (asks?) (not= id *new-object*) (some-> (:dtor (abi/cls id)) fnd gone?)) (fail :overload "call to a deleted function ~" (:name (abi/cls id))))
   (let [copy? *copy-init-ctors*]
-  (binding [*copy-init-ctors* nil]
+  (binding [*copy-init-ctors* nil *new-object* nil]
   (let [hc (when-let [h (:ctor-candidates @hooks)] (cond->> (h id args) copy? (remove #(:explicit (fnd %)))))
         ;; (cpp-sema-rest (2), the checker: and none of the class's own, [over.match.ctor]/1 -- for copy-initialization the
         ;; candidates are the converting constructors, [class.conv.ctor]/1-2: tc1/dr152.C's f(x) and `X y = x;` of `explicit
@@ -16799,18 +16804,20 @@
             ;; default-initializes its object, a const one of a type not const-default-constructible ill-formed: GCC's
             ;; "uninitialized const in 'new' of 'const struct B'"; cpp0x/defaulted2.C)
             (fail :uninit "uninitialized const in 'new' of a type not const-default-constructible"))
+        ;; (the object a new-expression makes is not destroyed by it: `new T(t)` of a T whose destructor is deleted is well-formed)
+        made (fn [args how] (binding [*new-object* (when (abi/class? (abi/unq et)) (:id (abi/unq et)))] (init-for et args ctx how)))
         init (cond
                nexpr nil
-               (nil? initn) (init-for et nil ctx :default)
+               (nil? initn) (made nil :default)
                ;; (its pack expansions spliced: new T(std::forward<Args>(args)...), G4)
-               (= "ParenListExpr" (:kind initn)) (init-for et (vec (analyze-args ctx (kids initn))) ctx (if (empty? (kids initn)) :value :direct))
+               (= "ParenListExpr" (:kind initn)) (made (vec (analyze-args ctx (kids initn))) (if (empty? (kids initn)) :value :direct))
                ;; (cpp-indep, the checker: `new T({...})`, the parser's call style over one braced list, direct-initializes from
                ;; that list as an argument, [expr.new]/24 with [dcl.init.general]/16.6: a constructor's parameter copy-list-
                ;; initialized from it, not T{...}; cpp0x/initlist4.C's `new A({1,2})` of an explicit A(int,int))
-               (and (checking?) (= "InitListExpr" (:kind initn)) (= "call" (:initStyle n))) (init-for et [(analyze ctx initn)] ctx :direct)
-               (= "InitListExpr" (:kind initn)) (init-for et (analyze ctx initn) ctx :list)
-               (= "PackExpansionExpr" (:kind initn)) (let [as (vec (analyze-args ctx [initn]))] (init-for et (when (seq as) as) ctx (if (seq as) :direct :value)))
-               :else (init-for et [(analyze ctx initn)] ctx :direct))
+               (and (checking?) (= "InitListExpr" (:kind initn)) (= "call" (:initStyle n))) (made [(analyze ctx initn)] :direct)
+               (= "InitListExpr" (:kind initn)) (made (analyze ctx initn) :list)
+               (= "PackExpansionExpr" (:kind initn)) (let [as (vec (analyze-args ctx [initn]))] (made (when (seq as) as) (if (seq as) :direct :value)))
+               :else (made [(analyze ctx initn)] :direct))
         init (if (and (= :ctor (:i init)) (empty? (:args init)) (nil? initn)) init init)]
     (when (and nexpr initn (not= "InitListExpr" (:kind initn))) nil)
     (when (and nexpr (checking?)) (cx-new-size! ctx n nexpr et))
@@ -17813,7 +17820,9 @@
     (if (= "CXXDeleteExpr" k)
       (let [t (some-> (try (analyze ctx (first ks)) (catch arbace.lang.ExceptionInfo _ nil)) :ty abi/non-ref abi/unq)]
         (when (and (map? t) (abi/ptr? t) (dead? (:to t))) (no "a deleted destructor")))
-      (let [qt (str (get-in n [:type :qualType])) qt (if new? (str/replace qt #"\s*\*\s*$" "") qt)
+      ;; (the type as written: a cast to a reference names its referent in :type and the reference in its value category alone, and makes
+      ;; no object: `static_cast<const B &>(t)` of an abstract B had been ill-formed)
+      (let [qt (dt-written-type n) qt (if new? (str/replace qt #"\s*\*\s*$" "") qt)
             t (try (resolve-type (:scope ctx) qt) (catch arbace.lang.ExceptionInfo _ nil))]
         (when (and (map? t) (not (#{:auto :dep :tparam :tdep} (:k (abi/unq t)))))
           (let [cast? (#{"CXXStaticCastExpr" "CStyleCastExpr"} k)
