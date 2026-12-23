@@ -1096,18 +1096,20 @@ the licence an attribute, the evaluator's checked mode a trap where it is violat
 63 above); a wide one's count past the width, a negative one too, gives 0 or the sign's fill. A wide division traps for a zero
 divisor alone: the least value by -1 is itself, its remainder 0 (crt's `Div`; libgcc's `__divti3`), where 64 bits and fewer
 raise SIGFPE. A floating value to `sN` or `uN` of at most 64 bits converts at N's container, as gcc's machine mode
-(doc/c/SPEC.md §13.1); long double and `_Float128` by the same table on every machine (exe's `sf_fix` where it has no x87). The
-passes fold a floating operation at nearest and drop its inexact, overflow and underflow flags, as gcc does without
-`-frounding-math`; one that makes a NaN or divides by 0 stays. They take a conversion of an integer to a floating type, and of
-double to float, as pure: shared and dropped, its rounding direction and flag with it (C allows it: no unit says FENV_ACCESS is
-on). A NaN a constant's fold makes in cgo's Go or c2r's Rust is x86-64's (`made-nan`: negative, an operand's sign and payload
-first), not the raising host's, and gcc's positive one in a static initializer (`c-nan-fold.c`, controls `nan-host` and
-`nan-static`). A float's signaling NaN stays signaling through a widening to double and a double's through the rounding to float
-(`F32ToF64`, `F64ToF32`: a float's slot is a double, and a conversion has no node of its own), where gcc's cvtss2sd and cvtsd2ss
-quiet it and raise invalid, and so does c2r's `as`; to long double it is quieted everywhere. An access that faults: the
-evaluator writes nothing of a wide store or a copy, an executable the part before the fault (gcc's too, each at its own chunk).
-An executable's faulting address past 2^47 on x86-64 is no address: SI_KERNEL, si_addr 0, the machine's; the evaluator gives the
-address.
+(doc/c/SPEC.md §13.1); long double by the same table's x87 column on every machine (exe's `sf_fix` where it has no x87).
+`_Float128` has a rule of its own, libgcc's (ci's `WFix`, exe's `fix-width`): 32 bits for the named types up to 32, 64 for the
+others, `sN` and `uN` of any N among them, where gcc takes 32 for N up to 32: past N bits, undefined in C, the two may differ
+(`(_BitInt(2))3e9F128` is 0 here, -1 with FE_INVALID in gcc). The passes fold a floating operation at nearest and drop its
+inexact, overflow and underflow flags, as gcc does without `-frounding-math`; one that makes a NaN or divides by 0 stays. They
+take a conversion of an integer to a floating type, and of double to float, as pure: shared and dropped, its rounding direction
+and flag with it (C allows it: no unit says FENV_ACCESS is on). A NaN a constant's fold makes in cgo's Go or c2r's Rust is
+x86-64's (`made-nan`: negative, an operand's sign and payload first), not the raising host's, and gcc's positive one in a static
+initializer (`c-nan-fold.c`, controls `nan-host` and `nan-static`). A float's signaling NaN stays signaling through a widening
+to double and a double's through the rounding to float (`F32ToF64`, `F64ToF32`: a float's slot is a double, and a conversion has
+no node of its own), where gcc's cvtss2sd and cvtsd2ss quiet it and raise invalid, and so does c2r's `as`; to long double it is
+quieted everywhere. An access that faults: the evaluator writes nothing of a wide store or a copy, an executable the part before
+the fault (gcc's too, each at its own chunk). An executable's faulting address past 2^47 on x86-64 is no address: SI_KERNEL,
+si_addr 0, the machine's; the evaluator gives the address.
 
 Named limits, each a line of `test/core/exe/limits.c`, pinned with gcc 15.2's answers beside (`limits.gcc`):
 
@@ -1115,6 +1117,11 @@ Named limits, each a line of `test/core/exe/limits.c`, pinned with gcc 15.2's an
 |---|---|---|---|---|
 | `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | not raised (`ucomisd`) | not raised (`fcmp`) | raised (`comisd`) |
 | the default NaN: 0/0, inf - inf, 0 * inf, sqrt(-1) | negative | negative | positive, the machine's | negative |
+
+Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of rustc's
+compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the optimization
+level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N not 8, 16, 32
+or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the evaluator.
 
 *A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
 their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,

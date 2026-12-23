@@ -2881,7 +2881,7 @@ and `FistU64`), which cf2g's programs, the core's evaluator (the flat table's `w
 | `unsigned short` | 32, its low 16 bits | 32, its low 16 bits |
 | `signed char`, `unsigned char` | 32, its low 8 bits | 16, its low 8 bits |
 | `_Bool` | `x != 0` | `x != 0` |
-| `_BitInt(N)`, N at most 64 | its container's row (`char` to 8, `short` to 16, `int` to 32, `long` above), its low N bits | the same |
+| `_BitInt(N)`, N at most 64 | its container's row (`char` to 8, `short` to 16, `int` to 32, `long` above), its low N bits | the same (a `_Float128`: 64 bits for every N, below) |
 
 `_BitInt(N)`'s row since op-corners-1223: the table answered 32 for each of them, and `(_BitInt(40))1e10`, a value it holds,
 was `INT_MIN` (test/c/run/bitint-of-float.c). Past N bits gcc leaves the container's bits (`(_BitInt(5))1000.0` is -24), ci wraps
