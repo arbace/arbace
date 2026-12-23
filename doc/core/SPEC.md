@@ -15699,7 +15699,9 @@ only an executable's own code has one (§31). So in flatrun's native run, each a
 **gc: the design** (CR11-W45, not built). The question was whether gc's objects can be the managed units' objects, so that no
 second heap comes to be. They can, and only one way keeps it to one heap:
 - **One heap means Go's.** Every managed world's objects are Go objects under one collector (§36.1). Wasm's gc objects already
-  are too: wai's `Struct` and `Array`, used by corewasm's evaluator (§22.6) and by w2g's programs.
+  are Go objects: wai's `Struct` and `Array`, used by corewasm's evaluator (§22.6) and by w2g's programs. (Corrected by
+  §22.19, CR11-W47: wai's store holds every object it made, a reference being an index into it, so one heap holds them and
+  nothing collects them.)
 - **The flat world cannot hold them.** A flat world holds no Go pointer in its memory (CR4b-Q7). It holds a managed object
   only by a handle of §20.5's table, and that table is a root. So a gc reference in flat code would be a cell, a lookup and a
   drop for each value. A cycle through such cells is never collected (§36.4), and gc programs make cycles of references.
@@ -15770,8 +15772,8 @@ are now deep#2, 3 and simd#12, 13, 24.
 
 **CR11-W45: gc's objects.**
 - (a) **The managed units' objects.** A module that holds a gc value is compiled by §32's compiler, its target over wai's
-  machine, so its objects are wai's under Go's one collector, and it is stored by `managedstore`. Flat and managed modules link
-  through §20's boundary. Large: a target, a rule for splitting a script, and the boundary.
+  machine, so its objects are wai's on Go's one heap (collected or not: CR11-W47), and it is stored by `managedstore`. Flat
+  and managed modules link through §20's boundary. Large: a target, a rule for splitting a script, and the boundary.
 - (b) A heap in linear memory with a collector of our own: a second heap, its own collector, and stack maps in both ISAs.
 - (c) Objects bump-allocated in linear memory and never freed: contained, but a second heap that only grows.
 - *Recommended: (a). Not built (not contained). (b) and (c) are rejected because each makes a second heap.*
@@ -15779,6 +15781,95 @@ are now deep#2, 3 and simd#12, 13, 24.
 **CR11-W46: the imports.** (a) **Both kinds stay refused, each reason saying which it is**: of nothing (a definition, never
 linked), or of a module refused (that module's class). (b) Run a definition's other rows by linking nothing: no row of those
 modules runs anyway. *Recommended: (a).*
+
+### 22.19 gc as managed units (wasm-gc-1223, 2026-12-23): the split, the evaluator's own steps, the compiled side
+
+CR11-W45 (a) as designed in §22.17, built in steps. A module that holds a gc value is a managed unit: the flat program does not
+take it, and its rows are the managed side's, run by the core's evaluator over wai's machine (§22.6) and judged as the flat
+rows are.
+
+**What wai's objects are** (CR11-W47). §22.17 said wai's objects were under Go's one collector. They are on Go's one heap, but
+nothing collects them. A reference in wai's `V` is an index into `Store.Objs`, a slice that only grows (`addObj`,
+go/arbace/wai/store.ae), so the store is a root of every struct, array and exception a program made. That is how wai and w2g
+behave today. There is no second heap: the objects are Go's, not linear memory's. The §36.4 argument against a handle table
+holds for this index table too.
+
+**The split** (CR11-W48). A script is one flat program, as before (§22.10), with these exceptions:
+- **A module that holds a gc value.** The flat program refuses such a module as `gc`, as before (a struct, an array, i31, any,
+  eq, an exact type, among its locals, parameters, results, globals, tables or imports). That refusal now means "a managed
+  unit". **A flat module that imports something of a gc type holds a gc value, so it is managed too**, by this rule and not
+  by a refusal of its own: only a managed unit can export a thing of a gc type, so its refusal is the next case's.
+- **A module that imports from a module refused for gc.** It is refused `import` ("…, whose module is refused (gc)", §22.17)
+  and is managed too: it links with a managed unit, so it is one.
+- **The managed side's run.** Every script that holds such a module also runs whole on the managed side (`bin/lib/core/wasm-flat`'s
+  `flat_managed`: wasm-run's `wasm_prepare` and `wasm_twin` with corewasm's waicore). The judge
+  (`arbace.kernel.wasmflat.run judge WORK SIDE RECORD MANAGED`) takes each row the flat program refused so from that run,
+  with its message's row beside it.
+- **What the flat program keeps.** The rows of the script's flat modules stay the flat program's. A flat module that a managed
+  one never links with has its rows judged where it runs.
+- **A gc module that imports from a module the flat program instantiated.** It would hold that module's state twice, once in
+  each program, so it is refused by name, `gc-link` (CR11-W50). Its rows stay refused, until §20's boundary is built between
+  the two.
+
+**The evaluator's own steps for gc** (CR11-W49).
+- **Before, leaves.** Until now these instructions were the evaluator's leaves: one-instruction codes run by wai's
+  interpreter.
+- **Now, own steps calling one body.** Each is now the evaluator's own step (go/arbace/corewasm/gc.ae), and the step calls
+  one body per instruction in wai's twin surface (go/arbace/wai/twin.ae). The compiled side calls the same bodies.
+  - `StructNew`, `StructNewDefault`, `StructGet` (`_s`'s sign extension), `StructSet`;
+  - `ArrayNew`, `ArrayNewDefault`, `ArrayNewFixed`, `ArrayGet`, `ArraySet`, `ArrayLen`;
+  - `RefI31`, `I31Get`, `RefTest`, `RefCast`.
+- **Type ids.** A type index is read as its canonical id from the running instance's module, once per module.
+- **What stays a leaf.** A descriptor's operations (custom descriptors), `array.copy`, `fill` and `init`, `array.new_data` and
+  `_elem`, `ref.eq`, `ref.is_null`, `ref.as_non_null`, and the conversions between any and extern.
+- **The check.** wasm-run-sample's own-steps check now fails when one of gc's own instructions runs as a leaf.
+
+**Judged** (this host, arm64, stage 0; `bin/core-kernel wasm-flat --only` the 15 core gc scripts that need no import:
+array, array_copy, array_fill, array_init_data, array_init_elem, array_new_data, array_new_elem, br_on_cast, br_on_cast_fail,
+extern, ref_cast, ref_eq, ref_null, ref_test, struct):
+- **Failing first** (at ef1ebed3eb): 2 verdicts equal to wai's record and 584 refused, all `gc`. 45 modules (222 of core gc's 248
+  functions) are refused.
+- **After, on the evaluator:** 700 equal, 0 different, 0 refused. 698 of them are the managed side's; 0 modules were refused by
+  its loader.
+- **`bin/core-kernel wasm --run` on the same scripts:** 700 equal to wai's record and to wai's run here. The leaves left are
+  the ones named above.
+- **wasm-run-sample.wast:** its ninth module (command 274: a subtype's struct cast to its supertype, a test of the subtype,
+  i31's two signs, a packed array read signed, a cast that must fail) gives 8 rows, each passing on the evaluator and on wai.
+  Two controls more in wasm-run-controls.txt, each a unit's text changed, each failing its row:
+
+| Control | Change | Fails |
+|---|---|---|
+| cast-any | the failing cast's target `(ref null 0)` made `(ref null any)`: ref.cast no longer traps on the wrong type | #275 |
+| i31-unsigned | i31.get_s's `:signed true` made `false`: the sign extension dropped | #276 |
+
+### 22.20 Decisions wasm-gc adds (CR11-W47 to CR11-W50), not ruled: what is built carries the recommended option
+
+**CR11-W47: wai's store.**
+- (a) **As it is, built.** One heap (Go's), nothing collected: a reference is an index into a store that only grows, as in
+  wai and w2g today.
+- (b) References as Go pointers in `V`, so Go's collector reclaims what no root reaches. This changes wai's value type, its
+  machine, w2g and the twin, and moves wai's key and records.
+- *Recommended: (a) now, (b) as a task of its own.*
+
+**CR11-W48: the split of a script.**
+- (a) **By module, built.** A module that holds a gc value (an import of a gc type included), or that imports from such a
+  module, is a managed unit. Its rows come from the script's run on the managed side; every other row is the flat program's.
+- (b) By script: every module of a script that holds one gc module is managed. This is simpler, but flat modules that never
+  meet gc would leave the flat side.
+- *Recommended: (a).*
+
+**CR11-W49: gc's instructions on the managed side.**
+- (a) **The evaluator's own steps, one body each in wai's twin surface, built.** The compiled side calls the same bodies, so
+  an instruction has one text.
+- (b) Leaves, as before: wai's interpreter runs each as a code of one instruction. A compiled program would still call the
+  interpreter.
+- *Recommended: (a).*
+
+**CR11-W50: a gc module that imports from a flat module.**
+- (a) **Refused by name, `gc-link`, built.** Its provider's state would otherwise exist twice.
+- (b) §20's boundary between the flat program and the managed side: the import reached through an adapter, a reference by
+  the handle table. The table is a root, and a cycle through it is never collected (§36.4).
+- *Recommended: (a) until (b) is built.*
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
