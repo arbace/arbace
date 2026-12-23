@@ -17525,7 +17525,7 @@ boundary programs' keys regenerated (`bin/core-kernel bound-gen`).
   Stdlib__Effect)**; 61,795 operations; 9.9 s and 11.4 s, peak RSS 0.88 GB and 1.02 GB (GOMEMLIMIT 2GiB, GOMAXPROCS 2).
 - **The testsuite** (the run corpus's plain programs, §23.6 CR11-O13: 271), `bin/core-kernel ocaml --testsuite --step 3`:
   91 programs, 89 typed (no-dump 2: tool-lexyacc/chars has no `.ml`, typing-labels/mixin2 the typer refuses: an escaped `Unify`,
-  a fault of the typer, as ocamlc takes the program; the driver says `crash` since 2026-12-23); **89 units, 77
+  a fault of the typer, as ocamlc takes the program; the driver says `crash` since 2026-12-23; cured the same day, doc/ocaml/TYPER.md section 32); **89 units, 77
   equal byte for byte, 0 failed, 12 refused (effects)**; 53,460 operations; 318 s in all (the typer about 3.3 s a program, the
   judge 19 s for the 89), peak RSS 1.24 GB. `--step 10`: 28 programs, 27 units, 24 equal, 3 effects, 1 no-dump, 85 s.
 - The calls of oi's table (`core.fn-ref`): 1,135 of the testsuite slice's 53,460 operations, 1,441 of the stdlib's 61,795.
@@ -26290,6 +26290,47 @@ The first is program 9001 of `scheme.sps` and, for the resume, `test/core/kernel
 **Decisions, not ruled.** MD-1: Scheme's operands may have effects, the roads held to si's order (recommended: roads that share a stated order should be held to it; the other way is to bind every operand first). MD-2: Haskell's libraries stay on hsi's interpreter on the evaluator's road (recommended: 213
 modules lowered for each run otherwise; the record runs have them). MD-3: `check` without its mutants is what a gate step would run (recommended: a build a mutant is minutes).
 
+**The second part** (managed-diff-2-1223). The first part's constructs were held against each language's SPEC and definition, what ordinary programs use of the rest was listed, and each entry became a text with holes that the generator's expressions, blocks and names fill
+(`more.py`; `more_L.py`, 87 texts, most with choices). `managed-diff --more` and `reduce.py --more` make these programs; a seed without it makes what it made.
+
+| language | drawn now, not in the first part |
+|---|---|
+| Scheme | string ports, with a continuation re-entered between two writes; `make-vector`'s and `vector-fill!`'s one object; exactness and the numbers at the fixnums' edges and past them; named lets within named lets, `do`, a `break` and a `next` by `call/cc` through winds; hashtables; `let-syntax` and `letrec-syntax` with nested ellipses and names that only hygiene keeps apart; `raise-continuable`, a `guard` with no clause that matches, conditions; bytevectors; records with parents and mutable fields; coroutines by `call/cc`; quasiquote; the list library; `letrec*` and inner defines |
+| OCaml | handlers with a state and with a return, shallow ones, a scheduler over a `Queue` with effects through `Fun.protect`; mutable fields captured, aliased, in a loop's closures; local exceptions with several arguments or a record through `Fun.protect`, `exception` cases with guards; `compare` and `=` over variants, tuples, floats, NaN, strings, functions; `Map.Make`, `Set.Make` over three orders, first-class modules made from one another, GADTs; `Hashtbl`, `Buffer`; classes with inheritance and late binding; arrays of arrays, of closures, slices, sorts; a cyclic list, a nested type's recursion, optional arguments, `let*` |
+| Python | `send`, `throw`, `close`, `yield from`; coroutines driven by hand, `async for`, `async with`; metaclasses, `__prepare__`, `__init_subclass__`, `__set_name__`; descriptors with and without a set; slices with steps, their assignment and deletion; shifts and masks of big and negative integers; `except*`, causes and contexts; the method order and `super`; the order of evaluation; dictionaries; formats; `match`; `global`, `nonlocal`, a class body's scope |
+| JavaScript | generators' `return` and `throw` through `finally`, `yield*`; the order of microtasks over promises, `await`, `then`, `Promise.all` and async iterators; destructuring with defaults that have effects; accessors on classes, private names, `super`; Proxy and Reflect; labelled `continue` and `break` through `finally`; Map, Set, sorts; RegExp, JSON, strings; the conversions' order; `var`, parameter scopes, `arguments`, `new.target`, dead zones |
+| Haskell | irrefutable and lazy patterns, `let` groups that tie a knot; infinite lists, `iterate`, `scanl`, `cycle`, primes by a sieve; classes with defaults and superclasses, polymorphic instances; monoids and `foldMap`; records with updates, strict fields, a field its constructor lacks; a state monad, `Either`, `Maybe`, lists, `IORef`; traversals; sharing and bottoms in fields never read; `Integer`, `divMod`, `quotRem`, enumerations; pattern guards, `read` and `show` |
+
+Not drawn: what the definition leaves open (when an abandoned generator is closed: CPython's counts close it at once, pyi's collector later; the text closes its own), input and output but standard output, time, threads, Scheme's `eval`, Python's `asyncio`, JavaScript's typed arrays and `Intl`, OCaml's domains, Haskell's `STM` and type families. A built-in exception that a program catches is printed by its class alone (Python's `type(e).__name__`, JavaScript's `e.name`, Scheme's kind of condition), so its message's text is not held.
+
+**The hosts' record.** The reference of a run is a road, so a fault that the crop's interpreter shares with the core, a front end's (OCaml's typer feeds oi, the evaluator and the compiled program alike), cannot show in it.
+`test/core/diff/managed/host/L.PART.out` is what Chez 10.3.0, ocamlc 5.5.0, CPython 3.14.10, Chromium 159's V8 and GHC 9.14.1 print, made once by `managed-diff record` at the hosts' pins (the oracle tier's work, 3 minutes in all): the programs 1-200, 100 of `--more`, and
+`--literals`, 120 to 180 literals a language at the edges of its lexer and its number types (`literals.py`), a refused one caught where the language can (`eval`, `read`). OCaml cannot catch it: `ocaml.refused` holds 34 literals and 3 patterns `1 .. 3` with ocamlc's message, and the typer must refuse each with that message.
+`managed-diff host` holds the interpreter to the record and runs no host: `gen.py` runs on pyi compiled and must give the texts whose SHA-256 `programs.sha256` records, else the check fails. `record --check` makes the record again and compares.
+Scheme leaves the order of operands open and the roads are held to si's, so Chez gets each program with its operands bound left to right (`order_scheme.py`).
+
+What it found, all in front ends, on every road alike:
+
+| fault | effect | cure |
+|---|---|---|
+| si's reader: any closer ended any list, vector or bytevector | `[1 2)` read as `(1 2)`, in programs and by `read` | Chez's refusal and message (`go/arbace/scm/read.ae`); its reader test |
+| `arbace.repr.scheme.read`, the same | `repr-scheme read` took the text | the same rule; closers-test |
+| OCaml's typer, integer literals past the edges | `4611686018427387905` was `-4611686018427387903`, `0x8000000000000000` was 0; the minimum of int64 crashed | bound-diff's a4d353c510, taken here |
+| OCaml's typer, a literal with a suffix no type has | `0x` was 0, `1.5l` was 1.5 | ocamlc's refusal, "Unknown modifier" |
+| OCaml's typer, a pattern `1 .. 3` | a crash (ClassCastException) | ocamlc's refusal, "Only character intervals" |
+| si's reader, a closer or a dot in the wrong place left unread | the port gave the same error for ever | read, as Chez leaves the port; what Chez's reader skips more (`(1 . 2 3)`'s 3) is still read as a datum |
+| Haskell's front end, a module its reader refuses | an empty module, stage ok; the program ended with "no binding of main::Main/main" | the stage is read, with GHC's message (`arbace.repr.haskell.front`) |
+
+Held to the record with those cures: Scheme 322, OCaml 316, Python 318, JavaScript 320 programs, all equal, and OCaml's 37 refusals; Haskell 315, all equal (read as GHC2021, GHC's default; the front end's own is Haskell2010); a module that GHC refuses is refused. `OCAML_TYPER_MUTANT=hex-signed` fails the literals; a changed line of the record is found in every part.
+On the three roads against each other, after §32.60's judge refused to count a program no road ran: `--more` 1-200 in each language, Scheme 201-550, OCaml 1-60 and 61-500, Python 1-280 and 391-500, no difference, no refusal, no part left to an interpreter.
+The second files alone find the compilers' mutants of OCaml (`try-tail`), Python (`skip-handler`) and JavaScript (`skip-finally`); not Scheme's `reuse-frame`, whose closures of several turns only the first file has.
+
+The committed set's second files (`L2.EXT`, `L2.out`: 3 to 8 programs that between them have every text) run in the same `check`.
+
+**The gate's steps**: `core-managed-diff` (Scheme, OCaml, Python, JavaScript) and `core-managed-diff-haskell`, `core-managed-diff-host` and `core-managed-diff-host-haskell` (the record), all in the chain `core-managed-compile` (§37); `core-managed-diff-record` in the oracle tier, without V8, which no host of the gate's table names (`managed-diff record --check js` by hand).
+
+**Decisions, not ruled.** MD-4: Haskell's steps are `:full` and heavy, no step of the table having `:nightly` with a chain. MD-5: the record is the hosts' output as text and the hash of the programs, which `gen.py` on pyi makes again (recommended; the programs' text too would be 7.7 MB more). MD-6: Chez is held under si's order of operands, each bound left to right.
+
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
@@ -29917,6 +29958,11 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
 | core-managed-compile-python | `managed-compile python sample`, `essential` | :full | not established | up to 1.8 GiB seen (mc-python-1222) | 3 |
 | core-managed-compile-haskell | `managed-compile haskell sample` | :full | ESTIMATED: minutes, 6 programs against the judge's 20 min for 50 at load 26-32 (§32.32) | ESTIMATED under 3 GiB: the library's build 1.3 GB (§32.32), the runs at GOMEMLIMIT 2 GiB | 3 |
 | core-managed-compile-haskell-judge | `managed-compile haskell judge`, 50 programs | :full heavy | MEASURED: 20 min at load 26-32 on amd64 (§32.32) | as the sample | 3 |
+| core-managed-diff | `managed-diff check scheme ocaml python js` (§32.60) | :full | MEASURED: 1193 s with everything to build; built, about 165 s of work | 5.34 GiB; built 2.07 | 6 |
+| core-managed-diff-host | `managed-diff host scheme ocaml python js` | :full | MEASURED: 196 s at load 45 | 2.61 GiB | 4 |
+| core-managed-diff-haskell | `managed-diff check haskell` | :full heavy | MEASURED: 232 s; 305 s at load 80 | 2.34 GiB | 4 |
+| core-managed-diff-host-haskell | `managed-diff host haskell` | :full heavy | MEASURED: 1684 s at load 50 to 90 | 2.66 GiB | 4 |
+| core-managed-diff-record | `managed-diff record --check scheme ocaml python haskell` | :oracle | MEASURED: 166 s at load 80 | 0.99 GiB | 2 |
 | core-wasm-flat | `wasm-flat`, `wasm-flat --controls` | :full | MEASURED: about 2.5 min, controls about 4 min (wasm-flat-1222); controls 12:32:05-12:44:55 UTC (review-wasm-flat2-1222); about 14 min loaded (wasm-flat2-1222) | GOMEMLIMIT 4 GiB | 4 |
 | core-mlir-flat | `mlir-flat attrs`, `sample`, `census` | :full | MEASURED: census about 4 min, sample about 7 min, over 30 min loaded (mlir-core-1222, before mlir-core2-1222 made it 57 runs and 20 controls: not measured since); attrs not measured | under 4 GiB (mlir-core2-1222) | 4 |
 | core-kernel-llvm-native | `llvm-native` | :full heavy | MEASURED: 565 s (cr12-llvm-1222); 20 min at load 25-30 (cr12-merge-1222) | under 12 GiB (cr12-llvm-1222) | 12 |
@@ -31721,6 +31767,12 @@ and linker build each program; the unit is lowered, its segments mapped by whole
 stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector. System calls are the
 judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others trap by name.
 
+A table's `:lines` bounds the lines of a program's own functions in its unit's text (mach-lines-1223): each function the lowering made of
+its code (its entries', the dispatch of a call through a register, the floats', the holes'), from its `core.code` op's first line to the
+line that closes it, not the judge's (mach$ecall, the hooks' hosts, the start), which grow with every table entry and moved every bound
+with them (arm64's identity row: 813 lines of the whole text against its 718, the program's own 131). A row whose text has no line of its
+own functions counted fails by that. Control `:identity-kept` (the identity row's own function 137 lines, above its 134).
+
 `test/core/kernel/mach-flat-riscv64.edn` says what each must give:
 
 - **`mach-riscv64-state.s`**: eight functions, each called with every register seeded; the 31 registers and 32 words of memory each leaves are held to
@@ -32095,7 +32147,12 @@ on aarch64 and riscv64 `libc.page_size` (PAGE_SIZE there) 0, so pthread_create's
   to arm64 here): natively the processor's answers equal amd64's but the TLS segment's size (32 bytes against gcc's 40, the linkers'
   layout). On the evaluator it waits: musl's sysconf asked `UMOVvi8_idx0` (a row since, §47.9), and now `__libc_start_init`'s BLR
   "calls a function that reads X1" (crs23-undef-bits' refusal, cured by undef-any), as for a `__thread` program of its own (`tls.s`, "6 5"
-  natively).
+  natively). With undef-any (12-23) both are equal to this processor (`bin/lib/core/mach-real`, one case each, no arguments, data none):
+  `auxv.arm64` lowered whole (106 functions, 191,167 lines) printed its 231 bytes as natively (the thread's TLS, the page size by
+  AT_PAGESZ, sysconf and getpagesize, the clock tick, AT_SECURE, AT_PHENT, AT_BASE, AT_FLAGS, AT_PHDR's TLS segment of 32 bytes, AT_RANDOM's
+  16 bytes, the ids), and `tls.arm64` (101 functions, 182,250 lines) its "6 5"; status 0 on both sides; the harness' two controls (a line
+  more in the reference: differs; no program: harness) caught. Under `:any-union` (undef-any's first mutant) each is refused again at its
+  `__libc_start_init` BLR (auxv at 0x211a74, tls at 0x2113c0, "reads X1"). Neither is a kept row: no libc.a is pinned in git.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -32596,7 +32653,8 @@ coordinator's proposal, built as recommended, not ruled by the user): what count
 - **exit and exit_group do not come back** (undef-any-1223): run.ae's `ends`, beside the arities, by x86-64's numbers (60, 231). Where the number is known in its block,
   nothing follows the call (flat's :noreturn: no successor, nothing wanted after it), and a trap by name stands after it in the lowered code, `a system call that does not
   come back (exit, exit_group) came back`, should the judge's call return: nothing falls into the next function. spin-lock.arm64's __clone child ends so; before, its exit
-  SVC went on as the function after it. Fixtures `mach-{arm64,amd64}-undef-exitlast.s` (runs); mutant `:exit-goes-on`.
+  SVC went on as the function after it. Fixtures `mach-{arm64,amd64}-undef-exitlast.s` (runs), and `mach-riscv64-undef-exitlast.s` (no cell is undefined on riscv64:
+  the function after exit is not lowered, the table's `:lacks`); mutant `:exit-goes-on`.
 - **The bits are 0** in the lowered code, which nothing can see. The mutant `:undef-ones` makes them 1, and no program may differ by it: `asm-flat-diff --mutant undef-ones`.
 
 **Fixtures**, in `asm-flat-amd64`: `mach-amd64-undef-bits.s` (from its `.c`: a division of 128 bits by bsr in r11, the part written, shifts, cuts, a constant's bits, each entered after a
@@ -33546,7 +33604,7 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
   getDeclaringClass, getEnclosingClass, getModifiers (a member class's inner flags), the generic types (getGenericReturnType,
   getGenericType, getTypeParameters, getGenericInterfaces), getExceptionTypes, getNestHost and getDeclaredClasses are the
   JVM's. isSealed is the host's: javaklass publishes the permits where the host has them (`permits?`), which stage 0 has not, so
-  there the judge takes `false` for the reflection program's sealed Rq (the JVM's `true`). Not carried, in silence and stated
+  there the judge reads the JVM's `true` for the reflection program's sealed Rq as `false`, the program host-seed (below). Not carried, in silence and stated
   by the known list's `type-annotations` entry (§49.7): every annotation of a class file;
 - **the monitors a frame holds** (A10's review, M7): beside the count, a list of the monitors the frame entered and has not exited
   (an `ArrayList` in a place, an exit removing the last entry of that object by identity); a return or an exception leaving the
@@ -33585,7 +33643,7 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
   IllegalAccessError; a field resolution finds in none of the class, its superinterfaces and its superclasses (the world's by
   reflection, undecided past a world superclass other than Object): NoSuchFieldError. Each made by the host's `Bytecode/error`
   (HotSpot's messages); stage 0 predates JV4 and makes NoSuchFieldError's superclass, IncompatibleClassChangeError, for it, so the
-  judge names the error as the host makes it (`host-error`). A class whose maximally specific superinterface methods of a key hold
+  judge reads the error as the host makes it (`host-error`), the program host-seed (below). A class whose maximally specific superinterface methods of a key hold
   more than one default and which has none of its own or a superclass's (JVMS 5.4.6) throws IncompatibleClassChangeError at the
   call (javaklass's `conflicts!`, the Java crop's core route as well);
 - **the evaluator's bound** (A10's review, a MEDIUM; the user's ruling: the bound is kept and its limit named): the evaluator's
@@ -33678,6 +33736,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-enum-label` | an enum constant label matched by its class alone (§49.8) | call-site-shapes | `,0\|0\|4\|2\|3,` |
 | `jvm-enum-values` | an enum constant label matched in a class without values() (§49.8) | call-site-shapes | `,0\|4\|1\|2\|3,` |
 | `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,(CharSequence)int,` |
+| `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§52, class-diff's fault 1) | linkage-edges | `,arbace.lang.ExceptionInfo,` |
+| `jvm-attrs` | the Synthetic attribute of a class, a method and a field dropped, a Record attribute read at any version and of any flags (§52, the silent limits' C1, a51b's F2) | class-attrs | `false,false,false,false,false,true,true,true,true,true,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -33908,9 +33968,22 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   BootstrapMethodError "bootstrap method initialization exception"; a LinkageError kept for every later load.
 
 The host: stage 0's world has BootstrapMethodError without its constructors (a stand-in): the host's `Bytecode/error` makes its
-superclass LinkageError, as it makes IncompatibleClassChangeError for NoSuchFieldError, so the judges name the error as the host makes
-it (`host-error`, in the programs' expected results and in b2j's fixtures'). jrt's lookups reach the core's classes (a Lookup's
+superclass LinkageError, as it makes IncompatibleClassChangeError for NoSuchFieldError. jrt's lookups reach the core's classes (a Lookup's
 `findStatic` of a method javaklass made, and its handle's invocation, measured on stage 0, 2026-12-23).
+
+**host-seed** (class-diff-1223, main's ruling 2: a map that makes the host's answer equal is a fault of the judge, not no fault).
+The judge read those three as equal until then. Now `host-readings` asks the host once what it makes otherwise than the JVM:
+NoSuchFieldError as IncompatibleClassChangeError and BootstrapMethodError as LinkageError (`host-error`), no sealed class without
+`permits` (`permits?`). A result equal to the expected one only when the expected one is read so is **host-seed**: printed
+(`   seed   PROGRAM core: ...`), counted in the summary line and never equal, the same in b2j's fixtures (`fixture N: host-seed`,
+`seed` in their count). The readings expire by themselves: a host that makes the JVM's class has none, and under a seed other than
+the one they were found on (`host-seed-pin`, c8aea39087ca, seed/arbace-seed-go.tar.xz.sha256's pin) none holds, so a host-seed
+result is a failure there. Three controls of the judge's own: with no reading (the host answering that it does all as the JVM
+does) every host-seed program must fail; an expected result as the host reads it must be host-seed (a judge that maps in silence
+again fails it); under a pin of zeros no reading may hold. The run's last line on stage 0, at 351f01864e's successor: `core.jvm-eval:
+pass, 7 programs host-seed (call-site-shapes, dynamic-constants, last-look, linkage, linkage-edges, own-bootstraps, reflection),
+equal only when read as the host makes it (NoSuchFieldError as IncompatibleClassChangeError, BootstrapMethodError as LinkageError, no
+sealed class (no permits))`; b2j's fixtures: indy-fail host-seed. At the next seed the seven must be equal, else they fail.
 
 The program `own-bootstraps` (bs.ae: Bs, version 52, its rows; Br, version 49, catching each): a call site linked once, a second
 instruction of the same bootstrap linked apart; every kind of static argument; a MutableCallSite retargeted; a variable arity
@@ -33991,8 +34064,8 @@ hashCode, IncompleteAnnotationException) are unchanged; what is new is the data 
   4.7.17-4.7.21), and the type annotations of a Code attribute (targets 0x40 up). Left out, as jdk26u's AnnotationParser leaves
   it: an annotation in a visible attribute whose type is not RUNTIME-retained (no Retention, or CLASS or SOURCE), the program's
   type by its class file and another by reflection, one found in neither skipped. A record's component annotations (A) are not
-  built: the core carries no Record attribute (b2j-known's class-attributes). b2j-known's type-annotations entry is gone: the
-  fixture passes on the core.
+  built: the core reads the Record attribute for isRecord alone, from version 60 on and of a final class (§52.5), not its
+  components. b2j-known's type-annotations entry is gone: the fixture passes on the core.
 - **Row 9, b2j** (`arbace.jvm.b2j.attrs`): the same retention rule (a type of the class path by its class file, `code/peer`), and
   an empty array's component by the annotation type's class file when it is the class path's (it was reflection's on a class not
   yet defined: Object, so `String[] empty()` gave an Object[] and ClassCastException).
@@ -34087,3 +34160,224 @@ Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is c
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
 elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load
 than the three roads to run; **CPD-4** the wide run is no step of any tier.
+
+## 52. Random class files against HotSpot (class-diff-1223)
+
+The class files A10 (§49) evaluates come from javac, b2j's fixtures and the frozen jar: shapes a compiler writes. The JVMS allows
+much more, and a verifier-correct class file nobody wrote is where a lowering's assumption breaks. class-diff writes such files at
+random, runs them on the core (A10, and A4's round trip of each file, §43) and holds every row to HotSpot's (java 26 on the main
+host). As in wasm-diff, the generator keeps the types itself and its own check comes first, every family has a planted fault, a
+shrinker cuts a program to the statement that differs, and the judge throws nothing away.
+
+### 52.1 The generator and its own check
+
+`arbace.kernel.classdiff` (ours): a family and a seed give one program, byte for byte (splitmix64, each node of the program its
+own seed, its parent's and its number, so that a node made a leaf changes no other choice). A program is a class `CdFAMILY_SEED`
+(major 70; the frames made by repr/jvm, `arbace.repr.jvm.frames`) whose `static String run()` calls one method a statement, each
+in a range of its own; a statement writes one row ended by `|`: its value (an int or a long as it is, a float or a double by its
+bits, so a NaN's payload is no difference; a string) or the class of the throwable that ended it, `!NAME` (and `/CAUSE`). A
+statement uses classes, fields and methods of its own, so it is independent of the others: the program cut to statements KEEP
+(`one FAMILY SEED DIR KEEP`, `text FAMILY SEED KEEP`) prints those rows in that order.
+
+The families (`families`): stack (values across branches and back edges, dup_x2 and its kin over long and double), flow
+(irreducible loops, goto webs, one local of several kinds by turns), exc (ranges nested, crossing, covering their own handler,
+entered in their middle, starting in the middle of an expression; a handler reached by falling in), switch (tableswitch and
+lookupswitch with shared targets and corner keys), invoke (default methods, diamonds, private interface methods, nestmates,
+invokespecial of a superclass's and a superinterface's method, hidden fields, the linkage errors), init (class initialization by
+each of its causes, and failing in one), mon (monitors on a path only), num (conversions, shifts and divisions at their corners;
+wide; the encodings no assembler chooses), const (ldc of every kind: numbers, strings, classes, method types and handles, dynamic
+constants), array (arrays of arrays), mix (all of them).
+
+The generator's own check comes first: it types the stack and the locals while it writes, checks each branch's and handler's
+state where it meets, and every program runs on the JVM crop's runner (`stand`: `arbace.lang.Bytecode`, defined, linked, verified
+and interpreted) before a round leaves; a class the runner's verifier refuses is the generator's fault. HotSpot's own word on it:
+a row of `VerifyError` or `ClassFormatError`, or a program that does not load, is counted as the generator's and fails the run.
+The shrinker (`shrink ROOT FAMILY SEED ROW`) cuts a statement's nodes to leaves one by one while the core's value differs from
+the runner's.
+
+### 52.2 The routes and the judge
+
+`arbace.kernel.classdiff-judge` (apart from the generator, so that a long run never loads a generator being changed). `core
+ROOT DIR LIST...` runs each program on the core (A10: `jvmeval/load-classes!`, then `run()`), A4's round trip of each class file
+before it (a line a file that does not pass, a line a method kept as repr/jvm's forms), and names each method A10 refuses by its
+family (`refused MAIN FAMILY ROW`): a refused statement's row is `!!refused FAMILY`, a program whose `run()` is refused is
+`!!refused F;...` whole.
+
+The judge (`judge ROOT WANT GOT LIST...`) holds the route's lines to HotSpot's, program by program and row by row. A fault: a
+program either side lacks, a line of either that is no program's or of no listed one (the route's A4 and refusal lines apart;
+the route's side since a51b's note 4), a program twice, a crash (`!!`), a row that differs, an A4 failure. The reference has
+its own control (main's rule 5): a missing or empty reference, a line of no program's (an error the JVM printed) or a program
+it lacks fails by name; each run says how many lines and bytes of reference it compared, and none compared is a fault. A
+refusal by name is no fault, counted by family (whole programs and rows apart, each with its families); a row equal only as
+the host reads HotSpot's value is **host-seed** (below), counted and never equal.
+
+**The host's readings.** Stage 0, the seed's executable, predates three things the checkout has: `Bytecode/error` makes
+NoSuchFieldError's superclass IncompatibleClassChangeError and BootstrapMethodError's LinkageError (§49.1, `host-error`), and its
+Klass.init gives a later use of a class whose initialization failed no cause (fault 2 below, cured in Compiler.ae, compiled into
+the executable). `host-readings` asks the host once (the error kinds by `host-error`; the cause by two class files of its own,
+`CdHostQ` whose initializer throws and `CdHostP` that uses it twice) and only under the seed they were found on
+(`arbace.kernel.jvmeval/host-seed-pin`, c8aea39087ca, one pin for both judges): a host that answers as the JVM does has no
+reading, another seed's pin has none, and a host-seed row is then a fault. The rows that must turn equal at the next seed are
+round 1's host-seed rows (§52.5).
+
+**The judge's controls** (`controls ROOT WANT GOT DIR LIST...`, and on every kept run): the run as it is passes, comparing lines;
+the reference missing, empty, printing another line, dropping a program, or with a program twice fails; the route changing a
+row, dropping a program, crashing, refusing a program's row 0 (its other rows still compared), or printing a program no list
+names fails; the host answering yes (no reading) makes every host-seed row a fault; another seed's pin leaves no reading.
+
+### 52.3 The kept check
+
+`bin/core-kernel class-diff --kept` (the step `core-kernel-class-diff`, `:full`): test/core/kernel/class-diff-kept.ae, eleven
+programs of round 1, a family each, cut to the one or two statements that hold what the round found: each family's planted
+fault (§52.4), the host-seed rows (Cdinvoke_0's NoSuchFieldError, Cdinit_0's NoClassDefFoundError with its cause, Cdmix_0's
+BootstrapMethodError) and fault 1's row (Cdconst_2). The programs are text, repr/jvm's symbolic forms with their frames (the
+generator's `text`; CD-2: a change of the generator changes a seed's program), assembled by the check to the bytes the generator
+writes (all 25 class files compared). They run on the core and through A4, judged against class-diff-kept.hotspot under the
+host's readings, each program's outcome held by name to the one the kept file gives it before its classes, `(class-diff/outcome
+MAIN OUTCOME)`: `:pass`, or what else it is as the judge gives it (`{:host-seed [ROW ...]}`, `{:refused FAMILY}`, `{:refused-rows
+{ROW FAMILY}}`, `{:kept [CLASS METHOD KIND]}` ...), so that a change either way fails by the program's name (a51b's F1: the judge
+alone passes a refusal, a program's or a row's, and a pass turned host-seed; main's ruling, the outcomes in the kept file rather
+than the summary's counts). Then the judge's controls on that run and the outcomes' own (a refusal planted into the run, the first
+passing program's row 0: the judge passes it, the outcomes must fail by its name), then test/core/kernel/class-diff-klass-init.ae
+(fault 2's cure, read from Compiler.ae, §52.5) and its control: a fault planted in Klass's couldNot (the later use given no cause,
+Compiler.ae's text changed in the work directory) must fail it. On stage 0: 11 programs, 8 pass, 3 host-seed (3 rows:
+Cdinvoke_0's, Cdinit_0's and Cdmix_0's row 0, their outcomes `{:host-seed [0]}` until the next seed makes them equal), every
+control as it must be; 20 s on the loaded host (load 20, 34 s at 30). class-diff-kept.hotspot is round 1's HotSpot rows KEEP of
+each program, which the statements' independence makes theirs, and HotSpot's own line for these very files: java 26.0.2.1 on the
+main host, -Xverify:all and -Xint, printed it byte for byte (2026-12-23; q, data/class-diff-1223/for-vm/kept1/ at 1778e4a16f).
+
+### 52.4 The planted faults
+
+`bin/core-kernel class-diff --planted` (the step `core-kernel-class-diff-planted`, `:full`): for each family a negative control
+of A10's (test/core/kernel/class-diff-planted.edn) runs on its kept program alone, a process each (`ARBACE_CORE_CONTROL` is read
+as the namespaces load), and each row listed must be a fault and none a crash; every family of the kept file has one; and the
+check without a control must fail. Found by round 1's exploration, seeds 0 to 11 of each family under each control that touches
+it:
+
+| family | control | what it breaks |
+|---|---|---|
+| stack, flow, mix | `jvm-stack-map` | an int block argument checked as a float: a wrong stack-map type |
+| exc | `jvm-range` | a range one block short |
+| switch | `jvm-switch-default` | `jvm.switch`'s default dropped |
+| invoke | `jvm-link` | the linkage checks of a call's and a field's instruction left out |
+| init | `klass:defaults` | javaklass: an interface's non-abstract methods not noted, so a class's initialization skips the superinterfaces that declare them (JVMS 5.5 step 7) |
+| mon | `jvm-monitor-exit` | `monitor-exit` skipped on the exceptional edge |
+| num | `jvm-i2b` | i2b shifting by 16, as i2s |
+| const | `jvm-class-missing` | fault 1 again: a class literal of a class no loader defines taken as known |
+| array | `jvm-bool-narrow` | a boolean narrowed by any bit, not the low one |
+
+Not caught by their families in those seeds: `jvm-range` by flow, `jvm-catch-order` by exc, `jvm-sync-exit` by mon, `jvm-negzero`
+by num (and `jvm-i2c` there only once, Cdnum_3), `jvm-i2b` and `jvm-i2c` by array and mix, `klass:forname` by init (the
+programs' Class.forName goes through A10's own call, not the host's `ClassInfo.Init`).
+
+### 52.5 Round 1 (the 3,300)
+
+Seeds 0 to 299 of each family, written at ac567d6e4d (q's for-main class-diff/round1, its README and SHA256SUMS). HotSpot's side:
+java 26 on the main host, `-Xverify:all`, status 0, hotspot.err empty, 3300 lines, none a `VerifyError` or `ClassFormatError`;
+the same run with `-Xint` gave the same lines byte for byte (the reference's own control). The core's side: stage 0
+(c8aea39087ca), three families at a time under heavy-lock, 12:13 to 15:15 UTC (2026-12-23) on the loaded host (flow the
+slowest, 102 min; num 11); jvmeval.ae as the checkout had it at each family's start (CF-8): init, invoke and mix c772b2e53aa8
+(49c5ecef54's lowering, before the control jvm-class-missing's entry), the others ba34f3a8e5ae (f9d1439340's); corejrt.ae
+1029e0fd84ee throughout.
+
+The judge on all eleven: 3300 programs, 3300 lines of reference compared (830730 bytes); 2670 pass, 0 faulty, 0 crashed, 0
+missing, 0 the generator's, 0 of the reference; 469 rows refused by name; 630 programs host-seed (923 rows); A4: 0 failed, 469
+methods kept. Its twelve controls on the whole round as they must be (the host answering yes: the 923 host-seed rows faults).
+
+| family | programs | pass | host-seed (programs, rows) | faulty | rows A10 refuses (`kept`) | A4: methods kept |
+|---|---|---|---|---|---|---|
+| array | 300 | 300 | 0 | 0 | 0 | 0 |
+| const | 300 | 150 | 150, 215 | 0 | 0 | 0 |
+| exc | 300 | 300 | 0 | 0 | 391 | 391 (200 row-order, 191 crossing) |
+| flow | 300 | 300 | 0 | 0 | 0 | 0 |
+| init | 300 | 66 | 234, 400 | 0 | 0 | 0 |
+| invoke | 300 | 185 | 115, 139 | 0 | 0 | 0 |
+| mix | 300 | 169 | 131, 169 | 0 | 78 | 78 (47 row-order, 31 crossing) |
+| mon | 300 | 300 | 0 | 0 | 0 | 0 |
+| num | 300 | 300 | 0 | 0 | 0 | 0 |
+| stack | 300 | 300 | 0 | 0 | 0 | 0 |
+| switch | 300 | 300 | 0 | 0 | 0 | 0 |
+| all | 3300 | 2670 | 630, 923 | 0 | 469 | 469 |
+
+**Fault 1** (138 rows of round 1 before its cure): an `ldc` of a class no loader defines was lowered to `core.const :class`,
+whose evaluation threw interp's "Class not found" as arbace.lang.ExceptionInfo where HotSpot throws NoClassDefFoundError (its cause
+ClassNotFoundException). Cured in A10's lowering (49c5ecef54, ruling 3): a class literal is a constant only when the lowering knows
+the class, any other is resolved at the `ldc`'s run through the caller's loader, once. Its fixture is linkage-edges' row noClass,
+its control `jvm-class-missing` (§49.3).
+
+**Fault 2** (691 rows of round 1 before its cure): a later use of a class whose initialization failed threw
+NoClassDefFoundError with no cause; HotSpot's cause is an ExceptionInInitializerError "Exception C: M [in thread "T"]" carrying the
+failure's stack trace. Cured in Compiler.ae's Klass (f2bfe567f2, cure (A)): `init` keeps `failureError`'s error and `couldNot`
+gives it as the cause; held by test/core/kernel/class-diff-klass-init.ae on the Java forms' interpreter. Interpreted gives
+HotSpot's cause, compiled the raw exception, cured by jrt-init-cause-1223 (jrt's ClassInit.Run, go/arbace/jrt/class.ae, which the
+compiled road's class initialization runs). Klass is compiled into the executable, so stage 0 shows the cure at the next seed only.
+
+**The rows that must turn equal at the next seed** (host-seed, by reading; the judge prints each by name): 487
+NoClassDefFoundError without its cause (init 400, mix 87), 264 BootstrapMethodError (const 215, mix 49), 172 NoSuchFieldError
+(invoke 139, mix 33). Under a seed other than c8aea39087ca there is no reading, and each is then a fault until it is equal.
+
+**A10's refusals**: one family, `kept`, 469 rows (exc 391, mix 78; no program refused whole): the
+methods A4 keeps as repr/jvm's forms because their exception table has no block form (`arbace.kernel.jvm/groups-of`): two
+ranges that cross (222), or a row of an outer range standing before a row of a range inside it (247), where the outer
+catches first. The one worth curing, both at once: cut the code at every range's ends into intervals, each with the rows that
+cover it in the table's order (HotSpot's rule: the first row whose range holds the pc and whose class matches), one handler list a
+block, no nesting asked; class files of other compilers and of the JDK's own tests (jvm.ae's kept fixtures `interleaved`,
+`outer-inner-outer`, `lateinner`) have such tables. Main's ruling (2026-12-23): the cure is a branch of its own,
+class-kept-1223, after this one; it keeps a handler that covers itself (javac writes such rows for finally) and copies no code
+for a method of many ranges, only its tables; its rows jvm.ae's kept fixtures first, then these 469 as the judge (exc and mix
+alone). Until then a kept method is refused by name, and nothing waits on it.
+
+Planted faults (§52.4) and the kept check (§52.3) were made from this round; each family stops at its 300: none has a fault
+left.
+
+**The silent limits' C1** (main's reading of the core's silent limits, row 8), cured here too: the core's road dropped a class
+file's Synthetic attribute (of a class, a method and a field: isSynthetic false) and read Record at any version (isRecord true
+for a class file older than 60). A10's lowering now makes Synthetic the flag ACC_SYNTHETIC and a class a record only from version
+60 on, of java.lang.Record (§49.3: the program class-attrs, HotSpot's answers b2j's fixture class-attributes', and the control
+`jvm-attrs`).
+
+**a51b's F2**, C1's cure incomplete in two places, the core true where HotSpot is false, silently; its rows read from jdk26u's
+sources, no java run (class-attrs' five after the first seven, ca.ae's header). (a) A record must be final, by its own flags
+(InstanceKlass::is_record, instanceKlass.cpp:740: `is_final()`) and by getModifiers' (Class.isRecord, Class.java:3383; a nested
+class's the InnerClasses entry's flags, compute_modifier_flags, instanceKlass.cpp:3382); HotSpot reads Record from version 60 on
+(classFileParser.cpp:3592, `_major_version >= JAVA_16_VERSION`; there is no supports_records in jdk26u). A10's lowering now asks
+both (CaRN, Ca$RI and Ca$RJ: false). (b) Class.isSynthetic is getModifiers' (Class.java:887), a member class's the InnerClasses
+entry's flags; jrt's IsSynthetic__Z reads the class's own (go/arbace/jrt/reflect.ae), C1's flag making the mismatch reachable one
+way and a class file's own flags the other (Ca$S1, Ca$S2: false, true). Its cure is jrt's, on jrt-init-cause-1223 (IsSynthetic__Z
+of GetModifiers__I), the evaluator's at the rebuild; until then the two rows are class-attrs' known row, host-seed by
+arbace.kernel.jvmeval's reading "a member class's isSynthetic its own flags'", which asks the host each run (a member class it
+defines, host-inner-synthetic) and so turns with the rebuild by itself.
+
+**a51b's notes on fault 2's cure**, named and left: Klass's failureError reads the failure's message by `getMessage`, which a
+subclass may override, where HotSpot reads the `detailMessage` field (java_lang_Throwable::message); and when HotSpot cannot make
+the ExceptionInInitializerError it records the shared, stackless StackOverflowError or OutOfMemoryError when the failure was one
+of those, else nothing (add_initialization_error, jdk26u baf63fbe4's instanceKlass.cpp:1144-1163), which Klass does not. The
+rows hold class names only, so neither shows. jrt's ClassInit (jrt-init-cause-1223) reads the field, as HotSpot.
+
+### 52.6 Decisions (built as recommended, not ruled)
+
+The rulings (main's, 2026-12-23) are named where they apply: rule 5 (the reference's own control), ruling 2 (a host's stand-in
+is no equality: host-seed), ruling 3 (fault 1's cure), cure (A) of fault 2 in Compiler.ae, and the two `:full` steps. What no
+ruling covered was built as recommended:
+
+- **CF-1** The generator's own check is the JVM crop's runner (`arbace.lang.Bytecode`: define, link, verify, interpret), not a
+  verifier of class-diff's own: it is the checkout's, it runs where the core runs, and HotSpot's `VerifyError` or
+  `ClassFormatError` on a program the runner passed is still counted the generator's and fails the round.
+- **CF-2** A row holds a throwable's class and its cause's class, never a message: HotSpot's messages are its own text (fault
+  2's "Could not initialize class X" is held by class-diff-klass-init.ae, not by the rows).
+- **CF-3** A4's round trip runs on every class file of every program; a file it fails is a fault, a method it keeps as repr/jvm's
+  forms (an exception table it does not read back as blocks) is counted (`kept`), as A10 refuses the same methods by the family
+  `kept`.
+- **CF-4** The kept programs are text (the generator's `text` cut by KEEP), assembled by the check and compared to the generator's
+  bytes: a change of the generator that moves a seed's program fails the kept check by name rather than changing what it holds.
+- **CF-5** The host's readings hold under one pin, jvmeval's `host-seed-pin`, for both judges (class-diff's and jvm-eval's).
+- **CF-6** A planted fault is one of A10's own negative controls, chosen per family on its kept program by round 1's exploration
+  (§52.4), not a fault class-diff plants in its own code: the controls are what a family can catch.
+- **CF-7** The judge's control "the route refuses row 0" (its other rows still compared) stays, because round 1 had that hole
+  (Cdexc_1, 5021fed679).
+- **CF-8** Round 1's core run read jvmeval.ae as the checkout had it at each family's start: init, invoke and mix before
+  f9d1439340's judge-only change, the others after it (§52.5); the lowering is the same in both.
+- **CF-9** C1's row takes HotSpot's answers from b2j's fixture class-attributes (java 26, `-Xverify:all`), whose classes have
+  the same flags, attributes and versions under other names; no new HotSpot run was asked. A class of version 60 or more with a
+  Record attribute whose superclass is not java.lang.Record is no record (Class.isRecord asks both; no row holds it, HotSpot's
+  answer not asked).
