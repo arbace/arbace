@@ -16,6 +16,10 @@
 #                   executable's (GOGC 200 unless set: GOGC=400 saves about 13% of the CPU
 #                   time, not of the wall time, for a third more memory; doc/STANDALONE-NOTES.md).
 #   repr_go_run NS ARG...   the same, as a command of the shell (not replacing it)
+#   build_key_held NAME KEY NOW [PROGRAM]   for the builds of printed Go that keep their program by a key (bin/lib/core/*-build,
+#                   bin/lib/ci/cirun-build): status 0 when NOW, the key asked again after the build, is KEY, the one asked before
+#                   the sources were printed. Else a source was written meanwhile, and the program may be of the new text under the
+#                   older one's key: PROGRAM is removed, said, status 1; the caller then writes no key
 
 # repr_go_host_exe: prints the path of the copy of the Go executable to run (made or refreshed)
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
@@ -67,4 +71,11 @@ repr_go_exec() {
   local s=0
   repr_go_run "$@" || s=$?
   exit $s
+}
+
+build_key_held() {
+  [ "$2" = "$3" ] && return 0
+  [ -z "${4:-}" ] || rm -f "$4"
+  echo "$1: a source changed during the build: nothing kept, build again" >&2
+  return 1
 }
