@@ -2938,7 +2938,9 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   none is given. A libstdc++ program runs here at `-O0`, where libstdc++.exp gives each test without an `-O` level `-g -O2`
   (libstdc++-v3/testsuite/lib/libstdc++.exp 323-325): c++config defines `_GLIBCXX_ASSERTIONS` when neither `__OPTIMIZE__` nor
   `_GLIBCXX_NO_ASSERTIONS` is defined (libstdc++-v3/include/bits/c++config 601-603), so each such program runs with the
-  library's assertions, which the testsuite's own run lacks.
+  library's assertions, which the testsuite's own run lacks. A named limit, no corpus row affected today: a g++.dg file that
+  mentions `-std=` anywhere runs in DejaGnu with no base standard (g++-dg.exp's g++-dg-runtest; cxx_default, c++17, where
+  its directives give none), while the lists decide `c++NN` selectors at the list's input STD (the dg-do selector's).
 - **The allow-list after a300's review** (c-options-1223; each built as recommended, not ruled by the user): an alias
   has its target's verdict, read from gcc's own Alias records (test/c/gcc-options.edn's ALIAS column, a target the one
   record of its opt_enum name, mangled, that has an enum name, neither an Alias nor an Ignore, as opth-gen.awk gives them:
