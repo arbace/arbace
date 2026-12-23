@@ -506,14 +506,14 @@
                           :else x))]
     (f sig)))
 
-(declare env-projection object-projection has-var? shallow)
+(declare clause-projection has-var?)
 
 (defn- open-projections
   "The projections of T several clauses of the environment fit yet (env-projection's :ambiguous), each a variable and its obligation
   (normalize_with_depth's inference variable): the call's arguments, checked after, decide"
   [t]
   (cond (nil? *obligations*) t
-        (and (vector? t) (= :proj (first t)) (some has-var? (nth t 2)) (= :ambiguous (if (= :dyn (first (shallow (first (nth t 2))))) (object-projection (second t) (nth t 2)) (env-projection (second t) (nth t 2)))))
+        (and (vector? t) (= :proj (first t)) (some has-var? (nth t 2)) (= :ambiguous (clause-projection (second t) (nth t 2))))
         (let [v (fresh :ty)] (swap! *obligations* conj [:proj (second t) (nth t 2) v]) v)
         (map? t) (into {} (for [[k v] t] [k (open-projections v)]))
         (vector? t) (mapv open-projections t)
@@ -680,7 +680,7 @@
               (holds? c)))
           (impl-clauses ip args)))
 
-(declare has-var? param-env alias-implements? deep-normalize specializes?)
+(declare has-var? param-env alias-implements? alias-trait-bounds deep-normalize specializes?)
 
 (defn- mentions-param?
   "A type with a type parameter (or an alias, an opaque type) in it: where clauses may apply to it"
@@ -766,27 +766,16 @@
             ;; queue 600c: an alias bound candidate (assemble_candidates_from_projected_tys), which winnowing prefers over impls:
             ;; a projection self type whose associated type's own bounds name the trait at its arguments (alloc's Cow::deref,
             ;; `owned.borrow()` on <B as ToOwned>::Owned: ToOwned's `type Owned: Borrow<Self>`, not the blanket Borrow<T> for T)
+            ;; (its bounds' supertraits' too: `type A: V`, `V: Into<f64>`; several that fit what is not known yet leave it open)
             abound (when (and trait (empty? envs) (= :proj (first st)))
-                     (let [[_ sad sargs] st]
-                       (if (number? sad)
-                         ;; the crate's own associated type (alloc's ToOwned::Owned while alloc is built): its item bounds
-                         (some (fn [cl] (when (and (= :trait (first cl)) (= trait (first (second cl))))
-                                          (let [bargs (vec (second (second cl))) s (snapshot)]
-                                            (if (or (nil? targs) (unify-all (vec (rest bargs)) (vec (take (dec (count bargs)) targs))))
-                                              [trait bargs]
-                                              (do (rollback! s) nil)))))
-                               (try (vec (for [cl (c/item-bounds sad) :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) (catch Throwable _ [])))
-                         (some (fn [[_ _ p bs]]
-                                 (when (= p sad)
-                                   (some (fn [b] (when (and (= 'trait (head b)) (= trait (nth b 1)))
-                                                   (let [bargs (erase (c/subst (mapv c/sty->ty (nth b 2)) (vec sargs)))
-                                                         s (snapshot)]
-                                                     (if (or (nil? targs) (unify-all (vec (rest bargs)) (vec (take (dec (count bargs)) targs))))
-                                                       [trait (vec bargs)]
-                                                       (do (rollback! s) nil)))))
-                                         bs)))
-                               (:items (get (:traits c/*si*) (c/path-parent sad)))))))]
+                     (let [args-of (fn [b] (vec (take (dec (count b)) targs)))
+                           fits (filterv (fn [b] (or (nil? targs) (let [s (snapshot) ok (unify-all (vec (rest b)) (args-of b))] (rollback! s) ok)))
+                                         (alias-trait-bounds st trait))]
+                       (cond (empty? fits) nil
+                             (and (next fits) vars? (next (distinct (map #(mapv (comp erase-regions deep) %) fits)))) :ambiguous
+                             :else (let [b (first fits)] (when targs (unify-all (vec (rest b)) (args-of b))) [trait b]))))]
        (cond
+        (= :ambiguous abound) :ambiguous
         abound [:env [] abound]
         (= 1 (count (distinct envs)))
         (let [cl (first envs)] (when targs (unify-all (vec (rest (second (second cl)))) (vec (take (dec (count (second (second cl)))) targs)))) [:env [] (second cl)])
@@ -969,10 +958,7 @@
                                       :when (= p sad)
                                       b bs :when (= 'proj (head b))]
                                   [:proj (nth b 1) (mapv c/sty->ty (nth b 2)) (c/sty->ty (nth b 3))])))]
-              (or (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl)))
-                                   (let [cl (erase (c/subst cl (vec sargs))) s (snapshot)]
-                                     (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
-                        bounds)
+              (or (fitting-projection (for [cl bounds :when (and (= :proj (first cl)) (= ad (second cl)))] (erase (c/subst cl (vec sargs)))) ad args)
                   ;; (queue 600c: else the projection clauses of the trait bounds' supertraits, every level, as elaborate.rs
                   ;; does: `<<Self as Float>::Int as BitAnd>::Output` under `type Int: Int`, Int's `BitAnd<Output = Self>`)
                   (let [tbs (vec (for [cl (if (number? sad)
@@ -985,10 +971,7 @@
                     (loop [todo tbs seen #{} n 0]
                       (when (and (seq todo) (<= n 8))
                         (let [sups (mapcat #(trait-supers (second %)) todo)]
-                          (or (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl)))
-                                               (let [s (snapshot)]
-                                                 (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
-                                    sups)
+                          (or (fitting-projection sups ad args)
                               (let [seen (into seen todo)]
                                 (recur (vec (distinct (remove seen (filter #(= :trait (first %)) sups)))) seen (inc n))))))))))
       (:opaque :ext-opaque) (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl))) (nth cl 3))) (opaque-clauses self))
@@ -1021,25 +1004,29 @@
           (let [r (normalize* t)] (when-not (raw-var? (resolve-vars r)) (swap! *norm-cache* assoc t r)) r))
       (normalize* t))))
 
+(defn- clause-projection
+  "The projection <ARGS0 as Trait<..>>::AD by a clause (project.rs' candidates before the impls), its term, nil, or :ambiguous: a rigid
+  self type's (a parameter, an alias) by the parameter environment, then the alias's item bounds; a trait object's by its own; another
+  with a parameter in it (`&'b Iter1`) or in its trait's arguments (`where i32: Add<T>`) by the environment"
+  [ad args]
+  (case (first (shallow (first args)))
+    :dyn (object-projection ad args)
+    (:param :proj :opaque :ext-opaque) (or (env-projection ad args) (alias-bound-projection ad args))
+    (when (some mentions-param? args) (env-projection ad args))))
+
 (defn normalize*
   "A projection <T as Trait<..>>::Name normalized through the impl that selection finds (its associated type's value),
   a rigid projection (a parameter's) left as it is; FnOnce::Output of a callable by its signature"
   [t]
   (let [[_ ad args] t
-        self (shallow (first args))]
+        self (shallow (first args))
+        clause (when-not (or (tvar? self) (nil? self)) (clause-projection ad args))]
     (cond
       (or (tvar? self) (nil? self))
       t
-      (and (some mentions-param? args) (= :ambiguous (env-projection ad args))) t
-      (and (= :dyn (first self)) (object-projection ad args)) (let [o (object-projection ad args)] (if (= :ambiguous o) t o))
-      ;; a rigid self type (a parameter, an alias): the parameter environment's projection clauses, then the alias's item
-      ;; bounds (project.rs: assemble_candidates_from_param_env, assemble_candidates_from_object_ty/trait_def)
-      (and (#{:param :proj :opaque :ext-opaque} (first self)) (or (env-projection ad args) (alias-bound-projection ad args)))
-      (or (env-projection ad args) (alias-bound-projection ad args))
-      ;; another self type with a parameter in it (`&'b Iter1`), or a concrete one (`where i32: Add<T>`): a where clause's projection first, then the impls (a
-      ;; blanket impl's for a rigid type too: `impl<I: Iterator> IntoIterator for I`)
-      (and (some mentions-param? args) (env-projection ad args))
-      (env-projection ad args)
+      ;; a clause's first, then the impls (a blanket impl's for a rigid type too: `impl<I: Iterator> IntoIterator for I`)
+      (= :ambiguous clause) t
+      clause clause
       ;; the builtin DiscriminantKind (discriminant_ty): an enum's repr type, any other type's u8
       (and (= "core::marker::DiscriminantKind::Discriminant" ad) (not (#{:param :proj :opaque :ext-opaque} (first self))))
       (if (and (= :adt (first self)) (enum? (second self))) (discr-ty (second self)) [:uint "u8"])
@@ -1587,9 +1574,11 @@
                             (near def) (:vis-path (:node d)))]
               (some #(= m %) (take-while some? (up (or c/*module* 0)))))))))
 
-(defn- alias-trait-bound-args
-  "RF13e: a projection's item bound of TR (std's from its interface): the bound's trait arguments at the projection's
-  (`<T as DiscriminantKind>::Discriminant: PartialEq`'s [the projection, the projection]); nil when none names TR"
+(defn- alias-trait-bounds
+  "RF13e: a projection's item bounds of TR (std's from its interface), the trait arguments of each at the projection's (`<T as
+  DiscriminantKind>::Discriminant: PartialEq`'s [the projection, the projection]): its own, else the bounds' supertraits', every level,
+  as elaborate.rs does (queue 600c: FloatExt::integer_decode's `bits & Self::EXP_MASK` on `<Self as Float>::Int` under `type Int: Int`,
+  Int's `BitAnd<Output = Self>`)"
   [self tr]
   (when (= :proj (first self))
     (let [[_ sad sargs] self
@@ -1598,14 +1587,13 @@
                    (vec (for [[_ _ p bs] (:items (get (:traits c/*si*) (c/path-parent sad))) :when (= p sad)
                               b bs :when (= 'trait (head b))]
                           [:trait [(nth b 1) (mapv c/sty->ty (nth b 2))]])))]
-      (or (some (fn [cl] (when (and (= :trait (first cl)) (= tr (first (second cl)))) (erase (c/subst (second (second cl)) (vec sargs))))) bounds)
-          ;; (queue 600c: else through the bounds' supertraits, every level, as elaborate.rs does: FloatExt::integer_decode's
-          ;; `bits & Self::EXP_MASK` on `<Self as Float>::Int` under `type Int: Int`, Int's `BitAnd<Output = Self>`)
-          (loop [todo (vec (for [cl bounds :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) seen #{} n 0]
-            (when (and (seq todo) (<= n 8))
-              (or (some (fn [cl] (when (= tr (first (second cl))) (second (second cl)))) todo)
-                  (let [seen (into seen todo)]
-                    (recur (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo))))) seen (inc n))))))))))
+      (loop [todo (vec (for [cl bounds :when (= :trait (first cl))] (erase (c/subst cl (vec sargs))))) seen #{} n 0]
+        (when (and (seq todo) (<= n 8))
+          (or (seq (for [cl todo :when (= tr (first (second cl)))] (vec (second (second cl)))))
+              (let [seen (into seen todo)]
+                (recur (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo))))) seen (inc n)))))))))
+
+(defn- alias-trait-bound-args "The first of alias-trait-bounds" [self tr] (first (alias-trait-bounds self tr)))
 
 (defn- alias-implements?
   "An alias self type's item bounds name the trait: a projection's (the crate's associated type's bounds, std's from
