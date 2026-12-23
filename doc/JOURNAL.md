@@ -1937,3 +1937,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **3,300 modules in all, 300 a family and more for the collected ones:** 0 faults after the cures. The native road refuses collected objects by name.
 - **Read by a second agent,** which found three blind spots of the judge; each has a control now.
 - **Owed for the final proofs:** core-wasm whole, core-wasm-flat's controls at the merged code, the other crops' compiled samples (their compiler file changed; their output should not).
+
+## 2026-12-23 10:59 UTC: x87 in lowered machine code (crs23-x87-flat-1223)
+
+- **amd64 programs that use x87 lower to the core's flat text and run:** the register stack, its tags, the 80-bit arithmetic, loads, stores, compares and conversions, with the control word's precision and rounding. A stack depth the lowering cannot know is a named trap, never a guess.
+- **Three silent faults found by the second reader, all cured as one rule:** where an instruction goes on is now asked of one helper: a tail call, a function that falls into the next one, a call through a table, a switch whose cases lie in gcc's cold part. A switch's address sum is no longer looked for past a call.
+- **Proof:** amd64's step at the merged head on this processor: 81 judged, 0 failed. The reader's own: 30 random stack programs with tail calls and tables, 26 equal to the processor and 4 stopped by the named trap; long double C from gcc and clang at -O2, equal.
+- **A cost, not a value:** complex long double multiplication lowers slowly (30 s, 4.2 MB of text); its author profiles it.
+- **Owed for the final proofs:** asm-flat-arm64 on arm64's processor (the Mac runs it at this head), asm-flat-sample whole.
