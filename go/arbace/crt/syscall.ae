@@ -90,7 +90,8 @@ thread stopped): its bytes, the count done and the error, done closed at its end
     ^int n
     ^int off
     ^error err
-    ^{:tag (chan bool)} done))
+    ^{:tag (chan bool)} done
+    ^{:tag int :doc "total, when not 0, makes the op a write of buf whose next byte is not mapped, total bytes asked (faultWrite).\n"} total))
 
 
 (go/type sysDirent (struct
@@ -387,10 +388,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                 (values b ok) (.outOf s a2 n)]
             (when (not ok)
               (return (- eFAULT)))
-            (when (and (< (conv uint64 (len b)) n) (.mayBlock of)) ; a pipe's chunk that faults counts nothing (pipeFault)
-              (set! b (pipeFault b))
-              (when (== (len b) 0)
-                (return (- eFAULT))))
+            (when (and (< (conv uint64 (len b)) n) (.mayBlock of)) ; a pipe's write across a fault: the host's answer (faultWrite)
+              (return (.sigpipe s (.faultWrite s of b (conv int n)))))
             (return (.sigpipe s (.doWrite s of b))))))
       (case [2] ; open
         (return (.open s sysAtFDCWD (.CString m a1) (conv int a2) (conv uint32 a3))))
@@ -453,7 +452,27 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.lseek s (fdArg a1) (conv int64 a2) (conv int (conv int32 a3)))))
       (case [9]
         (return (.mmap s a1 a2 a3 a4 (fdArg a5) a6)))
-      (case [10] ; mprotect
+      (case [10] ; mprotect: the pages' protection kept (Mem.Protect, leftovers row 53), its checks in do_mprotect_pkey's order
+        (when (== (bit-and a3 0x3000000) 0x3000000) ; PROT_GROWSDOWN and PROT_GROWSUP
+          (return (- eINVAL)))
+
+        (when (!= (% a1 PageSize) 0)
+          (return (- eINVAL)))
+
+        (when (== a2 0)
+          (return 0))
+
+        (let [n (pageUp a2)]
+          (when (<= (+ a1 n) a1) ; the end wraps
+            (return (- eNOMEM)))
+
+          ;; PROT_SEM (8) accepted; any other bit EINVAL, GROWS* too (no mapping of crt's grows; the review of ccdadab15a, L1)
+          (when (!= (bit-and a3 (bit-not (conv uint64 0xf))) 0)
+            (return (- eINVAL)))
+
+          (when (< (.Protect m a1 n (bit-and a3 7)) n)
+            (return (- eNOMEM))))
+
         (return 0))
       (case [11] ; munmap
         (when (or (!= (% a1 PageSize) 0) (== a2 0))
@@ -1044,7 +1063,12 @@ stream's when it is one) neither regular nor a directory: a pipe, a terminal, a 
 (go/method startIO "startIO starts a host read (into buf) or write (of buf) of the description on a goroutine of its own, after the last op
 on the same host object (ioTail), so the host sees them in the order the threads asked.
 " ^{:tag (* ioOp)} [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^bool read ^{:tag (slice byte)} buf]
-  (let [op (addr (lit ioOp :buf buf :done (make (chan bool))))
+  (.startOp s of read buf 0))
+
+
+(go/method startOp "startOp is startIO's op, a write of total bytes with its fault in place when total is not 0 (faultWrite).
+" ^{:tag (* ioOp)} [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^bool read ^{:tag (slice byte)} buf ^int total]
+  (let [op (addr (lit ioOp :buf buf :done (make (chan bool)) :total total))
         ^any key (.-wr of)]
     (cond
       (!= (.-f of) nil)
@@ -1061,8 +1085,12 @@ on the same host object (ioTail), so the host sees them in the order the threads
              (when (!= prev nil)
                (<! prev))
 
-             (if read
+             (cond
+               read
                (set! (values (.-n op) (.-err op)) (.read of (.-buf op)))
+               (> (.-total op) 0)
+               (set! (values (.-n op) (.-err op)) (hostWriteGuard (.hostFile of) (.-buf op) (.-total op) (not (.nonblock of))))
+               :else
                (set! (values (.-n op) (.-err op)) (.write of (.-buf op))))
 
              (close (.-done op)))))
@@ -1373,9 +1401,47 @@ row bounds a read's peak memory by its ru_maxrss.
 (go/func pipeFault "pipeFault is the bytes of a write to a description whose write may block (a pipe) that a fault cut short, as Linux's
 pipe_write takes them: page by page, a page it cannot copy whole counting nothing, so only the whole pages before the fault are
 written (none: EFAULT). gcc 15.2 on Linux 7.3.9 (the review of e85f48d4bc, q6): 10 bytes before the fault, -1 EFAULT; 5000, 4096.
-Not kept: a small write that merges into the pipe's last page, whose fault is EFAULT on Linux whatever its length.
+faultWrite's rule where the host has no raw descriptor (TamaGo) or more than guardMax bytes are readable: not kept there, the
+write's head that Linux merges into a pipe's last page first (the review of 52a10acebd's pfault.c: 904).
 " ^{:tag (slice byte)} [^{:tag (slice byte)} b]
   (subslice b _ (- (len b) (% (len b) 4096))))
+
+
+(go/const ^{:tag int :val 1048576 :doc "guardMax is the most readable bytes faultWrite gives the host with the fault in place (pipe-max-size's
+default: a pipe holds no more); a longer write across a fault counts whole pages of the buffer (pipeFault).
+"} guardMax 1048576)
+
+
+(go/method faultWrite "faultWrite is a write of total bytes to a description whose write may block (a pipe, a socket) whose buffer runs into
+an unmapped byte after b: the host's own write with the fault in place (hostWriteGuard), so that Linux's pipe_write answers, its
+merge into the pipe's last page first (the review of 52a10acebd's pfault.c: 904), whole pages after, EFAULT when it moved
+nothing; one write that never waits with O_NONBLOCK, else one that waits for room on a full pipe (hostWriteGuard's wait), on a
+goroutine of its own while other threads run (doWrite's). Where
+the host has no raw descriptor (TamaGo), or b is longer than guardMax, the whole pages of b (pipeFault), as before.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b ^int total]
+  (let [f (.hostFile of)]
+    (when (or (== f nil) (not (hostGuardOK f)) (> (len b) guardMax))
+      (set! b (pipeFault b))
+      (when (== (len b) 0)
+        (return (- eFAULT)))
+      (return (.doWrite s of b)))
+
+    (when (and (.threaded s) (not (.nonblock of)))
+      (let [c (make (slice byte) (len b))]
+        (copy c b)
+        (let [op (.startOp s of false c total)]
+          (.awaitIO s op false)
+          (when (!= (.-err op) nil)
+            (return (eno (.-err op))))
+          (return (conv int64 (.-n op))))))
+
+    (let [(values k err) (hostWriteGuard f b total (not (.nonblock of)))]
+      (when (== err syscall/EAGAIN)
+        (.Yield s)
+        (return (- eAGAIN)))
+      (when (!= err nil)
+        (return (eno err)))
+      (conv int64 k))))
 
 
 (go/method sigpipe "sigpipe is a write's result r, SIGPIPE raised first when r is -EPIPE (a pipe or a socket with no reader), as Linux's
@@ -1391,13 +1457,17 @@ e85f48d4bc: crt never raised it).
 (go/method writeOnce "writeOnce is writev of a description whose write may block (a pipe, a terminal, a socket): the iovecs' bytes gathered
 and written by one host write (doWrite), as Linux's pipe_write takes the whole iterator: their sum decides PIPE_BUF's all or nothing
 and an O_NONBLOCK pipe's count (the review of b0cac56b92, F2: a write an iovec answered 2 where Linux answers EAGAIN, and 64096 where
-it answers 65536). The gathering stops at the first byte not readable, the bytes before it cut to whole pages (pipeFault: EFAULT
-when none), at MAX_RW_COUNT and, with O_NONBLOCK, at 1 MiB (pipe-max-size's default: no pipe holds more).
+it answers 65536). The gathering stops at the first byte not readable, the host then writing the whole count with its fault in place
+(faultWrite: EFAULT when nothing is readable), at MAX_RW_COUNT and, with O_NONBLOCK, at 1 MiB (pipe-max-size's default: no pipe holds more).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 iov ^uint64 cnt]
   (let [m (.-M s)
         ^{:tag (slice byte)} buf nil
         ^uint64 most 0x7ffff000 ; MAX_RW_COUNT, Linux's cap of a write's total (rw_verify_area)
+        ^uint64 total 0
         fault false]
+    (for [i (conv uint64 0)] (< i cnt) (inc! i) ; the iterator's count, pipe_write's total_len
+      (set! total (min (+ total (clampCount (.Load64 m (+ iov (* 16 i) 8)))) most)))
+
     (when (.nonblock of)
       (set! most (<< 1 20)))
 
@@ -1414,10 +1484,10 @@ when none), at MAX_RW_COUNT and, with O_NONBLOCK, at 1 MiB (pipe-max-size's defa
           (set! fault true)
           (break))))
 
-    (when fault ; the whole pages before the fault, else EFAULT (pipeFault)
-      (set! buf (pipeFault buf))
+    (when fault ; the host's answer to the whole write, its fault in place (faultWrite)
       (when (== (len buf) 0)
-        (return (- eFAULT))))
+        (return (- eFAULT)))
+      (return (.faultWrite s of buf (conv int total))))
 
     (when (== (len buf) 0)
       (return 0))
@@ -1561,7 +1631,10 @@ after the wait with several threads, as readInto), put across them in order (Mem
       ^{:line 765} pos)))
 
 
-^{:go/end 780} (go/method pipe ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^int flags]
+^{:go/end 780} (go/method pipe "pipe is pipe(2) and pipe2(2): the two descriptors stored at ptr; a buffer whose 8 bytes are not all writable answers\nEFAULT before anything is made, as Linux's do_pipe2 frees both descriptors and the pipe when its copy faults (row\npipe2-efault-fds).\n" ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^int flags]
+  (when (< (.Writable (.-M s) ptr 8) 8)
+    (return (- eFAULT)))
+
   (let [(values r w err) (os/Pipe)]
     (when (!= err nil)
       (return (eno err)))
@@ -1910,9 +1983,16 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
 
       (.Unmap (.-M s) addr size)
       (.Map (.-M s) addr size false "mmap")
+      (.protect s addr size prot)
       (return (conv int64 addr)))
 
-    (conv int64 (.Mmap (.-M s) addr size))))
+    (let [a (.Mmap (.-M s) addr size)]
+      (.protect s a size prot)
+      (conv int64 a))))
+
+(go/method protect "protect gives a mapping just made its protection prot when that is not read-write (Mem.Protect: leftovers row 53).\n" [^{:tag (* Sys)} s ^uint64 a ^uint64 size ^uint64 prot]
+  (when (or (== (bit-and prot 7) 0) (== (bit-and prot 2) 0))
+    (.Protect (.-M s) a size prot)))
 
 
 (go/method mmapFile "mmapFile is mmap of the file open as fd (queue 550: SQLite's WAL index, its -shm file mapped MAP_SHARED), as Linux
@@ -1948,13 +2028,15 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
               (.Unmap (.-M s) a size)
               (set! a (.Place (.-M s) addr size)))
             (.MapFile (.-M s) a b (not write) "mmap")
+            (when (== (bit-and prot 7) 0) ; PROT_NONE: no access
+              (.Protect (.-M s) a size prot))
             (return (conv int64 a))))
 
         (when (!= err syscall/ENOSYS)
           (return (eno err))))
 
       ;; no host mapping: a copy of the file's bytes
-      (let [a (.mmap s addr length prot (bit-or (bit-and flags 0x10) 0x22) -1 0)]
+      (let [a (.mmap s addr length 3 (bit-or (bit-and flags 0x10) 0x22) -1 0)]
         (when (< a 0)
           (return a))
 
@@ -1963,6 +2045,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
           (.Unmap (.-M s) (conv uint64 a) size)
           (return (eno err)))
 
+        (.protect s (conv uint64 a) size prot)
         a))))
 
 
@@ -1980,11 +2063,39 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
   (when (== (bit-and flags 1) 0) ; no MREMAP_MAYMOVE: growing in place is not offered
     (return (- eNOMEM)))
 
-  (.R (.-M s) old oldsz) ; faults (EFAULT) if the old range is not mapped
-  (let [a (.Mmap (.-M s) 0 newsz)]
-    (.Move (.-M s) a old oldsz)
-    (.Unmap (.-M s) old oldsz)
-    (conv int64 a)))
+  ;; the old range one protection (Linux: one mapping, else EFAULT); its bytes, its protection moved with them (the review of
+  ;; ccdadab15a, M1: crt grew a PROT_READ mapping read-write and failed a PROT_NONE one with EFAULT)
+  (let [m (.-M s)
+        f (.Slab m old)
+        e (+ old oldsz)
+        ^uint64 p old]
+    (when (== f nil)
+      (return (- eFAULT)))
+
+    (while (< p e)
+      (let [b (.Slab m p)]
+        (when (or (== b nil) (!= (.-RO b) (.-RO f)) (!= (.-NA b) (.-NA f)))
+          (return (- eFAULT)))
+
+        (set! p (.End b))))
+
+    (let [a (.Mmap m 0 newsz)
+          ^uint64 prot 3]
+      (set! p old)
+      (while (< p e)
+        (let [b (.Slab m p)
+              q (min (.End b) e)]
+          (.Put m (+ a (- p old)) (subslice (.-B b) (- p (.-Base b)) (- q (.-Base b))))
+          (set! p q)))
+
+      (.Unmap m old oldsz)
+      (cond
+        (.-NA f) (set! prot 0)
+        (.-RO f) (set! prot 1))
+      (when (!= prot 3)
+        (.Protect m a newsz prot))
+
+      (conv int64 a))))
 
 
 ^{:go/end 910} (go/method rlimit ^int64 [^{:tag (* Sys)} s ^uint64 res ^uint64 ptr]

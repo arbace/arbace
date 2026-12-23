@@ -41,16 +41,21 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; numbers: a word whose operands are all numbers is one
 
-(defn norm "The integer V as type T holds it, a 64-bit number (u64's upper half negative, as a register's bits are)." [t v]
+(defn norm
+  "The integer V as type T holds it, a 64-bit number (u64's upper half negative, as a register's bits are); of 128 bits, its bits, not negative,
+  as a u128 cell holds them (§47.8: casp's compare took the lower 64 here)."
+  [t v]
   (let [[w s] (types t)]
     (if (and (instance? Long v) (<= (long w) 64))
       (let [v (long v) k (- 64 (long w))]
         (cond (zero? k) v s (bit-shift-right (bit-shift-left v k) k) :else (unsigned-bit-shift-right (bit-shift-left v k) k)))
       (let [m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)]
-        (.longValue ^BigInteger (if (and s (.testBit v (dec (int w)))) (.subtract v m) v))))))
+        (if (= 128 (long w)) v (.longValue ^BigInteger (if (and s (.testBit v (dec (int w)))) (.subtract v m) v)))))))
 (defn- exact "V as the number T means by it." ^BigInteger [t v]
   (let [[w s] (types t) n (biginteger (norm t v))]
-    (if (and (not s) (= w 64) (neg? (.signum n))) (.add n (.shiftLeft BigInteger/ONE 64)) n)))
+    (cond (and (not s) (= w 64) (neg? (.signum n))) (.add n (.shiftLeft BigInteger/ONE 64))
+          (and s (= w 128) (.testBit n 127)) (.subtract n (.shiftLeft BigInteger/ONE 128))
+          :else n)))
 
 (defn- fold-longs
   "`fold` of W for 64-bit numbers A and B (nil: W takes one), in 64-bit arithmetic: a result's low bits are its operands' low bits' alone, an
@@ -88,7 +93,7 @@
         cv (norm t a) eq (bit (= a b)) ne (bit (not= a b)) lt (bit (neg? (.compareTo a b)))
         le (bit (not (pos? (.compareTo a b)))) gt (bit (pos? (.compareTo a b))) ge (bit (not (neg? (.compareTo a b)))) nil))))
 
-(defn- fold [w t [a b & more :as args]]
+(defn fold "The word W of the type T on the numbers ARGS, or nil where it gives none." [w t [a b & more :as args]]
   (or (when (and (instance? Long a) (or (nil? b) (instance? Long b)) (nil? more) (< (long (first (types t))) 128)) (fold-longs w t a b))
       (fold* w t args)))
 
@@ -452,7 +457,10 @@
                              ws (map (fn [vs] (go vs)) (concat (map (fn [c] (zipmap bound (repeat {:loc c}))) probes) [(zipmap bound (repeat 1))]
                                                                ;; the first of them of one width and the rest of the other
                                                                (when b (for [k (range 1 (count bound)) [x y] [[a b] [b a]]]
-                                                                         (zipmap bound (concat (repeat k x) (repeat y)))))))]
+                                                                         (zipmap bound (concat (repeat k x) (repeat y)))))
+                                                               ;; and those with a number after them (amd64's pextrw)
+                                                               (when b (for [k (range 1 (dec (count bound))) [x y] [[a b] [b a]]]
+                                                                         (assoc (zipmap bound (concat (repeat k x) (repeat y))) (peek bound) 1)))))]
                          ;; every operand a register of 64 bits, or of 128, or every one a number, or those: one of them must do
                          (when (every? some? ws) [(or (first (remove #(str/starts-with? % "width: ") ws)) (first ws))])))]
                 (str insn ": " p))))))
@@ -467,6 +475,8 @@
 (defn- wide-fold [w t a b]
   (let [as (fn [v] (let [v (biginteger v)] (if (and (second (types t)) (.testBit v 127)) (.subtract v two128) v)))
         a (as a) b (if ('#{shl shr} w) (biginteger b) (as (or b 0))) n #(.intValue b)]
+    ;; by 0 it has no meaning, as `fold`'s, refused by name (BigInteger's own exception before)
+    (when (and ('#{div rem} w) (zero? (.signum ^BigInteger b))) (refuse :run "no " w " of 128 bits by 0"))
     (.mod ^BigInteger (case w add (.add a b) sub (.subtract a b) mul (.multiply a b) and (.and a b) or (.or a b) xor (.xor a b)
                             shl (.shiftLeft a (n)) shr (.shiftRight a (n)) not (.not a) neg (.negate a) div (.divide a b) rem (.remainder a b)
                             (refuse :run "no " w " of 128 bits")) two128)))
@@ -588,9 +598,9 @@
                                 (met! kind src (case kind
                                                  (:if :cmp :flag) (not (zero? (long v)))
                                                  :amount (zero? (long (second vs)))
-                                                 :zero (zero? (long (norm t (first vs))))
+                                                 :zero (zero? (norm t (first vs)))
                                                  :sign (neg? (long v))
-                                                 :least (= (norm t (first vs)) (norm t (bit-shift-left 1 (dec (long (first (types t)))))))))
+                                                 :least (= (norm t (first vs)) (norm t (.shiftLeft BigInteger/ONE (int (dec (long (first (types t))))))))))
                                 v)
                        wide (let [n (norm a (ev st b))] (if (second (types a)) (.mod (biginteger n) two128) (unsigned n)))
                        join (.add (.shiftLeft (unsigned (ev st a)) 64) (unsigned (ev st b)))
@@ -617,10 +627,13 @@
                              (case w
                                rmw (let [old (fetch st t (ev st p))]
                                      (when ('#{max min} x) (met! :rmw (str "(rmw " x " " t ")") (= old (extreme x t old (ev st n)))))
-                                     (assoc-in (store st t (ev st p) (case x xchg (ev st n) (max min) (extreme x t old (ev st n)) (fold x t [old (ev st n)]))) [:tmp (second a)] old))
+                                     (assoc-in (store st t (ev st p) (case x xchg (ev st n) (max min) (extreme x t old (ev st n))
+                                                                    (if (= 128 (long (first (types t)))) (wide-fold x t old (ev st n)) (fold x t [old (ev st n)])))) [:tmp (second a)] old))
                                cas (let [[_ t _ p e n] b old (fetch st t (ev st p))
-                                         _ (met! :cas (str "(cas " t ")") (= old (norm t (ev st e))))]
-                                     (assoc-in (if (= old (norm t (ev st e))) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
+                                         ;; compared at the type's width: norm keeps 128 bits whole (casp's, §47.8)
+                                         e (norm t (ev st e))
+                                         _ (met! :cas (str "(cas " t ")") (= old e))]
+                                     (assoc-in (if (= old e) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
                                (reserve-load reserve-store) (let [[st v] (reserved ev st b)] (assoc-in st [:tmp (second a)] v))
                                (assoc-in st [:tmp (second a)] (ev st b))))
                        put (let [m (.shiftLeft (biginteger (dec (.shiftLeft BigInteger/ONE (int c)))) (int b)) old (.mod (biginteger (get st a)) two128)
