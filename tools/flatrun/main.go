@@ -70,6 +70,11 @@ func main() {
 		coreflat.CheckA64, coreflat.CheckX86, coreflat.Checker = nil, nil, ""
 		args = args[1:]
 	}
+	// a control: the checks by another name (doc/core/BACKEND-PILOT.md §35)
+	if len(args) > 1 && args[0] == "--native-checker" {
+		coreflat.Checker = args[1]
+		args = args[2:]
+	}
 	if (len(args) == 3 || len(args) == 4) && args[0] == "--native-seal" {
 		seal(args[1], args[2], args[3:])
 	}
@@ -78,11 +83,7 @@ func main() {
 		if err != nil {
 			internal(nil, "%v", err)
 		}
-		t, err := coreflat.BinText(b)
-		if err != nil {
-			internal(nil, "%v", err)
-		}
-		if _, err := os.Stdout.WriteString(t); err != nil {
+		if err := coreflat.BinText(b, os.Stdout); err != nil {
 			internal(nil, "%v", err)
 		}
 		os.Exit(0)
@@ -306,7 +307,7 @@ func main() {
 }
 
 // seal makes the binary image out of the text image in, every function checked, each refused one told, sealed with the
-// unit's text when one is given (coreflat.Seal; doc/core/BACKEND-PILOT.md §36), and ends the program. The file is written beside its place and renamed: an image a run has open is never
+// unit's text when one is given (coreflat.Seal; doc/core/BACKEND-PILOT.md §35), and ends the program. The file is written beside its place and renamed: an image a run has open is never
 // written over.
 func seal(in, out string, unit []string) {
 	text, err := os.ReadFile(in)
