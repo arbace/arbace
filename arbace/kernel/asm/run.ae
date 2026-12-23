@@ -35,7 +35,9 @@
                 :calls {;; Linux's generic numbers, riscv64's: close lseek read write writev mprotect
                         57 3, 62 8, 63 0, 64 1, 66 20, 226 10
                         ;; exit exit_group set_tid_address kill getpid gettid munmap brk mmap
-                        93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9}}
+                        93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9
+                        ;; ioctl, which musl's stdout asks whether it is a terminal (TIOCGWINSZ): crt's answer, ENOTTY (CRS23 rows-arm64)
+                        29 16}}
                      :state (into (vec (for [i (range 31)] (str "x" i)))
                                   (cons "sp" (for [i (range 32) h ["low" "high"]] (str "q" i " " h)))))})
 
@@ -53,14 +55,97 @@
 (defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
   (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
 
-(defn- places-of "Every word of 64 bits in O's data, at its boundary: one may be the address of a place in the code that no symbol names." [o]
+(defn- words-of "Every word of 64 bits in O's data, at its boundary." [o]
   (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
         :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
         i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
     (.getLong b (int i))))
 
+(defn- amd64-differences
+  "The cases of O's tables of differences, as places of its CODE: from each address in data that is not written and that an instruction
+  names, the words of 32 bits, each a distance from that address, as long as they lead to instructions and up to the next address so named; of them those in the
+  function that names the table. What lies there may be no table: a place too many is one more that a jump is compared with."
+  [o {:keys [insns]}]
+  (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
+               [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
+        word (fn [^long a] (some (fn [[^long from ^long n ^java.nio.ByteBuffer b]] (when (<= from a (+ from n -4)) (long (.getInt b (int (- a from)))))) data))
+        named (reduce (fn [m [_ {:keys [to in]}]] (if (and (integer? to) (word to)) (update m to (fnil conj #{}) in) m)) (sorted-map) insns)]
+    (for [[[base in] [end _]] (partition 2 1 [[nil nil]] (seq named))
+          a (take-while #(or (nil? end) (< (long %) (long end))) (iterate #(+ 4 (long %)) base))
+          :let [w (word a) to (when w (+ (long base) (long w))) x (get insns to)]
+          :while x
+          :when (in (:in x))]
+      to)))
+
+(def ^:private arm64-loads
+  "The indexed loads of a switch's table on arm64, by record: [BYTES SIGNED?]."
+  (into {} (for [[k v] {"LDRBB" [1 false] "LDRSBW" [1 true] "LDRSBX" [1 true] "LDRHH" [2 false] "LDRSHW" [2 true] "LDRSHX" [2 true]
+                        "LDRW" [4 false] "LDRSW" [4 true]}
+                 m ["roW" "roX"]]
+             [(str k m) v])))
+
+(defn- arm64-differences
+  "The cases of O's switches on arm64, as places of its CODE (CRS23 rows-arm64), as a compiler writes them: the table's address by adrp
+  and the add of its low 12 bits, a load of a byte, a half or a word from it by an index register, an adr of the base in the same function,
+  each case the base and the entry times 4 (`add x, base, w, sxtb #2`). The entries read are as many as the compare of the index before
+  the load allows (`cmp w, #K` then `b.hi`: K + 1), else up to the first that leads out of the function; either way none past one that
+  does. What lies past a table's end is another's or data, so a place too many is one more that a jump is compared with, never a jump."
+  [o {:keys [insns]}]
+  (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
+               [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
+        entry (fn [^long a ^long n signed]
+                (some (fn [[^long from ^long len ^java.nio.ByteBuffer b]]
+                        (when (<= from a (- (+ from len) n))
+                          (let [i (int (- a from))
+                                v (case n 1 (long (.get b i)) 2 (long (.getShort b i)) 4 (long (.getInt b i)))]
+                            (if signed v (bit-and v (dec (bit-shift-left 1 (* 8 n))))))))
+                      data))
+        as (vec (sort (keys insns)))
+        reg (fn [r] (subs (str r) 1))
+        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))]
+    (for [i (range (count as))
+          :let [a (long (nth as i)) {:keys [insn ops in]} (get insns a)]
+          :when (= insn "ADRP")
+          :let [[r k] ops
+                near (subvec as (inc i) (min (count as) (+ i 9)))
+                add (first (filter #(let [x (get insns %)] (and (= "ADDXri" (:insn x)) (= r (first (:ops x))) (= r (second (:ops x))))) near))
+                table (when add (+ (bit-and a (bit-not 0xfff)) (* 4096 (long k)) (long (imm (nth (:ops (get insns add)) 2)))))
+                load (when table (first (filter #(let [x (get insns %)] (and (arm64-loads (:insn x)) (= r (second (:ops x))) (> (long %) (long add)))) near)))
+                [n loaded-signed] (when load (arm64-loads (:insn (get insns load))))
+                li (when load (long (.indexOf ^java.util.List as load)))
+                ;; ldrb and ldrh load without a sign, and the add that makes the case extends it: sxtb and sxth (the extend's option, 4 to 7)
+                signed (or loaded-signed
+                           (when li (some #(let [x (get insns %)] (and (= "ADDXrx" (:insn x)) (<= 4 (bit-shift-right (long (nth (:ops x) 3)) 3))))
+                                          (subvec as (inc li) (min (count as) (+ li 5))))))
+                around (when li (concat (subvec as (inc li) (min (count as) (+ li 9))) (rseq (subvec as (max 0 (- li 8)) li))))
+                base (when n (first (keep #(let [x (get insns %)] (when (and (= "ADR" (:insn x)) (= in (:in x)) (integer? (:to x))) (:to x))) around)))
+                index (when base (reg (nth (:ops (get insns load)) 2)))
+                bound (when base
+                        (first (keep #(let [x (get insns %)]
+                                        (when (and (#{"SUBSWri" "SUBSXri"} (:insn x)) (#{"WZR" "XZR"} (str (first (:ops x)))) (= index (reg (second (:ops x)))))
+                                          (inc (long (imm (nth (:ops x) 2))))))
+                                     (rseq (subvec as (max 0 (- li 12)) li)))))]
+          :when base
+          j (range (or bound 4096))
+          :let [e (entry (+ table (* (long j) (long n))) n signed) to (when e (+ (long base) (* 4 (long e)))) x (get insns to)]
+          :while (and x (= in (:in x)))]
+      to)))
+
+(def ^:private differences
+  "How a compiler's switch in code for any address keeps its cases, by the instruction set's directory: (fn [O CODE]) the addresses that O's tables of
+  differences may lead to, O the linked file read, CODE flat/code-of's {:insns {ADDRESS {:insn :ops :to :next :prev :in}} ...}. Each is a place
+  that a jump through a register is compared with, so one too many is harmless and one that is not found traps."
+  {"amd64" amd64-differences "arm64" arm64-differences})
+
+(defn- places-of
+  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits at its boundary, and
+  those of its `differences`."
+  [isa o code]
+  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (words-of o)))
+
 (defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
 (defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
+
 (defn- segments
   "What the kernel maps of an ELF executable's BYTES, each PT_LOAD by whole pages: [{:from :to ADDRESSES :data [0-255] :write BOOLEAN}]; what follows the
   file's part is the file's own bytes to the page's end, or zeros when the segment is longer in memory."
@@ -90,9 +175,10 @@
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
-        p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop) :kept keep)
-        ;; the program may take the writing of its own memory away: the lowering's functions are told of it
-        guards (get (:fn p) :guards) touches (get (:fn p) :touches)
+        code (flat/code-of isa u)
+        p (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep)
+        ;; the program may change what its memory permits (mprotect): its code's pages, by whole pages
+        protects (:protects p) code-pages (vec (for [s (:sections o) :let [a (long (:addr s)) n (long (:size s))] :when (and (= 6 (bit-and 6 (long (:flags s)))) (pos? n))] [(down a) (up (+ a n))]))
         page-up (fn [x] (list 'bin "and" "u64" (list 'bin "add" "u64" x (list 'i (dec (long page)))) (list 'i (- (long page)))))
         n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
@@ -106,7 +192,7 @@
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
-                  (list 'code (get (:fn p) "ecall") (if guards 6 2) 0 0 0 0 []
+                  (list 'code (get (:fn p) "ecall") 2 0 0 0 0 []
                         (list 'do (vec (concat
                                         [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
                                         (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a)) (list 'do [(eff (list 'is 1 (list 'i b)))])))
@@ -126,27 +212,24 @@
                                                                      (list 'cmp "lt" "u64" (arg at) (list 'i hi))
                                                                      (list 'cmp "gt" "u64" (list 'bin "add" "u64" (arg at) (arg n)) (list 'i lo))))))
                                                (list 'do [(eff '(trap "a system call that writes what the program may not write, its code among it"))]))]
-                                        (when guards
-                                          [(list 'when (list 'bin "and" "u64" '(cmp "eq" "i64" (il 1) (i 0)) (call touches (ld (cell (nth args 1))) (ld (cell (nth args 2))) (cell :guards)))
-                                                 (list 'do [(eff '(trap "a system call that writes what the program may not write, its code among it"))]))
-                                           ;; mprotect, and not from a page's start
-                                           (list 'when (list 'bin "and" "u64" '(cmp "eq" "i64" (il 1) (i 10)) (list 'cmp "ne" "u64" (list 'bin "and" "u64" (ld (cell (nth args 0))) (list 'i (dec (long page)))) '(i 0)))
-                                                 (list 'do [(st (cell result) '(i -22)) '(ret)]))
-                                           (eff (list 'is 2 (ld (cell (nth args 0))))) (eff (list 'is 3 (ld (cell (nth args 1))))) (eff (list 'is 4 (ld (cell (nth args 2)))))
-                                           ;; where the heap ends before a brk
-                                           (list 'when '(cmp "eq" "i64" (il 1) (i 12)) (list 'do [(eff (list 'is 5 (call sys '(i 12) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0))))]))])
-                                        [(st (cell result) (apply call sys '(il 1) (map #(ld (cell %)) args)))]
-                                        ;; what a brk gives back is the heap's no more
-                                        (when (and guards (not= flat/*mutant* :brk-forgotten))
-                                          [(list 'when (list 'bin "and" "u64" '(cmp "eq" "i64" (il 1) (i 12)) (list 'cmp "lt" "u64" (ld (cell result)) '(il 5)))
-                                                 (list 'do [(eff (call guards (page-up (ld (cell result))) (page-up '(il 5)) '(i 1) (cell :guards)))]))])
-                                        (when guards
-                                          ;; mprotect, munmap and mmap, by whole pages: what they leave without writing, and what is new
-                                          (for [[nr at written] [[10 '(il 2) '(bin "and" "u64" (il 4) (i 2))] [11 '(il 2) '(i 1)] [9 (ld (cell result)) '(i 1)]]
-                                                :when (not (and (= nr 9) (= flat/*mutant* :mmap-forgotten)))]
-                                            (list 'when (list 'bin "and" "u64" (list 'cmp "eq" "i64" '(il 1) (list 'i nr)) (list 'cmp "lt" "u64" (ld (cell result)) '(i -4095)))
-                                                  (list 'do [(eff (call guards at (list 'bin "add" "u64" at (page-up '(il 3)))
-                                                                        written (cell :guards)))]))))))))
+                                        ;; an mprotect that takes PROT_EXEC from a page of the code: Linux faults at the next instruction fetched there, which the
+                                        ;; lowered code never fetches (what mmap and mprotect permit otherwise is crt's to keep, §44.6)
+                                        (when (and protects (seq code-pages) (not= flat/*mutant* :exec-kept))
+                                          (let [arg #(ld (cell (nth args %))) and* #(reduce (fn [a b] (list 'bin "and" "u64" a b)) %&)]
+                                            [(list 'when (and* '(cmp "eq" "i64" (il 1) (i 10))
+                                                               (list 'cmp "eq" "u64" (list 'bin "and" "u64" (arg 0) (list 'i (dec (long page)))) '(i 0))
+                                                               (list 'cmp "eq" "u64" (list 'bin "and" "u64" (arg 2) '(i 4)) '(i 0))
+                                                               (list 'cmp "ne" "u64" (arg 1) '(i 0))
+                                                               (reduce #(list 'bin "or" "u64" %1 %2)
+                                                                       (for [[lo hi] code-pages]
+                                                                         (and* (list 'cmp "lt" "u64" (arg 0) (list 'i hi))
+                                                                               (list 'cmp "gt" "u64" (list 'bin "add" "u64" (arg 0) (page-up (arg 1))) (list 'i lo))))))
+                                                   (list 'do [(eff '(trap "a system call that takes the execution away from the code"))]))]))
+                                        [(st (cell result) (apply call sys '(il 1) (for [[i a] (map-indexed vector args) :let [v (ld (cell a))]]
+                                                                                    ;; the controls' :prot-dropped: crt is not told what mmap and mprotect permit
+                                                                                    (if (and (= i 2) (= flat/*mutant* :prot-dropped))
+                                                                                      (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
+                                                                                      v))))]))))
                   (list 'code main 1 0 0 0 0 []
                         (list 'do (vec (concat
                                         (for [{:keys [from to]} loaded]
@@ -224,11 +307,25 @@
   (let [{:keys [host uname]} (machines crop)]
     (cond (= host arch) :runs (and uname (= uname cpu)) :missing)))
 
+(defn- compressed-problem
+  "What is wrong with the link of an object whose debug section is compressed, or nil: the section is left out by its flag, SHF_COMPRESSED, set here in
+  an object of our own; without the flag its bytes, which end with no 0, are refused as strings."
+  [isa work]
+  (let [f (str work "/compressed.s")
+        _ (spit f "\t.text\n\t.globl _start\n_start:\tret\n\t.section .debug_str,\"MS\",@progbits,1\n\t.ascii \"abc\"\n")
+        o (:bytes ((requiring-resolve (symbol (str "arbace.asm." (:arch-dir isa) ".obj") "assemble-file")) f {}))
+        i (:index (first (filter #(= ".debug_str" (:name %)) (:sections (elf/read-object o)))))
+        b (.order (java.nio.ByteBuffer/wrap o) java.nio.ByteOrder/LITTLE_ENDIAN) at (int (+ (.getLong b 40) (* 64 (long i)) 8))
+        linked #(binding [link/*arch* (link-arch isa)] (link/link [[f o]])) plain (linked) _ (.putLong b at (bit-or 0x800 (.getLong b at))) r (linked)]
+    (cond (not (str/includes? (str (:error plain)) "not null terminated")) (str "without the flag: " (pr-str (dissoc plain :bytes)))
+          (nil? (:bytes r)) (str (or (:error r) (:what r)))
+          (some #(= ".debug_str" (:name %)) (:sections (elf/read-object (:bytes r)))) "the compressed section is in the executable")))
+
 (defn check
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
   recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed lacks] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -241,6 +338,8 @@
         judged (fn [n table edit judge]
                  (let [out (str work "/" n) r (lowered crop table out edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])]
                    [(or (when-let [m (get most (symbol n))] (when (vector? r) (let [k (count (str/split-lines (text (str out ".core"))))] (when (> k (long m)) (str k " lines of text, more than " m)))))
+                        ;; a trap the program can never need, asked at none of its places (:lacks)
+                        (when-let [words (get lacks (symbol n))] (when (and (vector? r) (str/includes? (text (str out ".core")) words)) (str "its text holds \"" words "\"")))
                         (judge r out))
                     (when (vector? r) (second r))]))
         written (fn [r out f] (cond (map? r) (:why r)
@@ -253,6 +352,7 @@
                                (.setExecutable (java.io.File. exe) true)
                                [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil]))]
     (concat
+     (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
      (case (processor crop (System/getProperty "os.arch") (System/getenv "ARBACE_ASM_CPU"))
        :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself n judge))
                      (for [[n _ want] picked :when (= want :pass)] (itself n #(held want (headers n) %1 %2))))
@@ -262,7 +362,7 @@
      (for [k (if values [:state :values] [:state]) :let [[n judge] (of k) [p recs] (judged n table nil judge)]] [n p recs])
      (for [[n _ want] picked :let [[p recs] (judged n table nil #(held want (headers n) %1 %2))]] [n p recs])
      (for [[nm {:keys [mutant] [a b] :table [c d] :unit} k words] controls
-           :let [[n judge] (or (of k) [(str k) #(held :pass (headers (str k)) %1 %2)])
+           :let [[n judge] (or (of k) [(str k) #(held (some (fn [[_ ps]] (get ps k)) programs) (headers (str k)) %1 %2)])
                  swap (fn [s a b]
                         (when-not (= 2 (count (.split (str s) (java.util.regex.Pattern/quote a) -1))) (throw (ex-info (str "control " nm ": not once in the text: " a) {})))
                         (str/replace s a b))
@@ -273,16 +373,47 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the breadth: a library's functions lowered, nothing run
 
+(def ^:private branch-relocs
+  "The relocations of a branch or a call, by the instruction set's directory: a symbol reached by one of them is code."
+  {;; R_AARCH64_TSTBR14 CONDBR19 JUMP26 CALL26
+   "arm64" #{279 280 282 283}
+   ;; R_X86_64_PLT32
+   "amd64" #{4}
+   ;; R_RISCV_BRANCH JAL CALL CALL_PLT RVC_BRANCH RVC_JUMP
+   "riscv64" #{16 17 18 19 44 45}})
+
+(def ^:private wide-relocs
+  "The relocations of a 16-byte load or store's offset, by the instruction set's directory: the symbol's stub is 16 bytes, aligned to 16."
+  {;; R_AARCH64_LDST128_ABS_LO12_NC
+   "arm64" #{299}})
+
+(defn- data-stubs
+  "Of O's symbols that it does not have, those that no branch or call reaches and some other relocation does (an address taken, a load or a
+  store): {NAME SIZE}, SIZE 16 when a 16-byte access reaches it, else 8 (CRS23 rows-arm64: a load of 8 bytes at the low 12 bits of a stub
+  that is a function's 4-byte ret is no aligned place, and the member was not linked)."
+  [isa o]
+  (let [d (:arch-dir isa) branch (get branch-relocs d #{}) wide (get wide-relocs d #{}) ys (vec (:symbols o))
+        by (group-by #(:name (get ys (long (:sym %)) {})) (filter :sym (:relocs o)))]
+    (into {} (for [y ys :let [n (:name y) rs (get by n)]
+                   :when (and (= 0 (:shndx y)) (seq n) (not= 6 (:type y)) (seq rs) (not-any? #(branch (:type %)) rs))]
+               [n (if (some #(wide (:type %)) rs) 16 8)]))))
+
 (defn- linked
-  "The object FILE linked with a stub for each symbol it does not have, read again; or a text that says why not. ISA's assembler and linker."
+  "The object FILE linked with a stub for each symbol it does not have, read again; or a text that says why not. ISA's assembler and linker.
+  A stub is a function's ret, or a datum in .data where no branch reaches the symbol and another relocation does (`data-stubs`)."
   [isa work ^String file]
   (let [o (elf/read-file file) stub (str work "/stub.s")
         wants (distinct (for [y (:symbols o) :when (and (= 0 (:shndx y)) (seq (:name y)))] [(:name y) (:type y)]))
+        data (data-stubs isa o)
         assemble (requiring-resolve (symbol (str "arbace.asm." (:arch-dir isa) ".obj") "assemble-file"))
         _ (spit stub (str "\t.text\n\t.globl _start\n_start:\tret\n"
                           (str/join (for [[n t] wants :when (not= n "_start")]
-                                      (if (= t 6)
+                                      (cond
+                                        (= t 6)
                                         (str "\t.section .tbss,\"awT\",@nobits\n\t.globl " n "\n\t.type " n ",@object\n" n ":\t.zero 8\n\t.text\n")
+                                        (data n)
+                                        (str "\t.data\n\t.p2align " (if (= 16 (data n)) 4 3) "\n\t.globl " n "\n\t.type " n ",@object\n" n ":\t.zero " (data n) "\n\t.text\n")
+                                        :else
                                         (str "\t.globl " n "\n\t.type " n ",@function\n" n ":\tret\n"))))))
         s (assemble stub {}) member (bytes-of file)
         ;; e_flags, the floats' ABI among them: the member's own
@@ -302,7 +433,7 @@
           (let [[o stubs] l u (try (asm/lower crop (asm/sections o)) (catch arbace.lang.ExceptionInfo e (.getMessage e)))]
             (if (string? u)
               [[nm "-" "no unit" "-" u]]
-              (let [code (flat/code-of isa u) places (places-of o)]
+              (let [code (flat/code-of isa u) places (places-of isa o code)]
                 (doall
                  (for [y (:symbols o) :when (and (#{2 10} (:type y)) (get (:insns code) (:value y)) (not (stubs (:name y))))]
                    (try (flat/program isa t u [(:value y)] :code code :places places :hooks (hook crop))

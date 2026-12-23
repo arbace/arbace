@@ -124,6 +124,7 @@
             [arbace.kernel.cstruct :as cs]
             [arbace.kernel.cgo.census :as census]
             [arbace.kernel.cgo :as cgo]
+            [arbace.kernel.c2r.tidy :as tidy]
             [arbace.kernel.cfacts :as facts]
             [arbace.kernel.c2r.refs :as refs]
             [arbace.repr.c.host :as host]
@@ -537,7 +538,8 @@
     (cond (nil? s) nil
           (static-over nm) (field-0 s)
           :else (if-let [w (static-word nm)] (symbol (str s "." w)) s))))
-(defn- align-type [n r] (let [w (rt! (str "Align" n)) x (ty-form r)] (if (vector? x) (list w :of x) (list w x))))
+(defn- align-wrap "Type r in c2r_rt's wrapper named h." [h r] (let [w (rt! h) x (ty-form r)] (if (vector? x) (list w :of x) (list w x))))
+(defn- align-type [n r] (align-wrap (str "Align" n) r))
 (defn- align-init [n x] (list (symbol "c2r_rt" (str "Align" n)) x))
 
 (defn- rsize "A Rust type's size in bytes, repr(C)'s." [r]
@@ -713,6 +715,9 @@
   (struct-members k)
   (get-in @(:sbits *p*) [k nm]))
 
+(defn- as-ty "x of Rust type FROM as TO: a cast where they differ (§15.6.7, clippy's unnecessary_cast; C2R_FAULT tidy: always)." [x from to]
+  (if (and (= from to) (not (fault? "tidy"))) x (list 'as x to)))
+
 (defn- acc-name
   "A bit-field accessor's name: c2r_get_S__f, c2r_set_S__f, one an accessor."
   [sname f w]
@@ -789,8 +794,8 @@
                                nil (range k0 (inc k1))))
         v (list '& (if (zero? sh) 'c2r_w (list '>> 'c2r_w sh)) (lit* mask))
         get-e (if signed
-                (list 'as (list '>> (list 'as (list '<< v (- wb (long bits))) IW) (- wb (long bits))) r)
-                (list 'as v r))
+                (as-ty (list '>> (list 'as (list '<< v (- wb (long bits))) IW) (- wb (long bits))) IW r)
+                (as-ty v W r))
         nm (fn [w] (acc-name sname f w))]
     [(list 'rs/fn (nm "get") ['c2r_b [(symbol "u8") n]] '-> r
            (list 'let (list :has 'c2r_w W) (gather 'c2r_b))
@@ -799,7 +804,7 @@
             (concat
              [(list 'let (list :has (list 'mut 'c2r_c) [(symbol "u8") n]) 'c2r_b)
               (list 'let (list :has 'c2r_w W) (list bor (list '& (gather 'c2r_c) (lit* keep))
-                                                (let [x (list '& (list 'as 'c2r_v W) (lit* mask))] (if (zero? sh) x (list '<< x sh)))))]
+                                                (let [x (list '& (as-ty 'c2r_v r W) (lit* mask))] (if (zero? sh) x (list '<< x sh)))))]
              (for [j (range k0 (inc k1))]
                (list '= (list :index 'c2r_c j) (list 'as (if (= j k0) 'c2r_w (list '>> 'c2r_w (* 8 (- j k0)))) (symbol "u8"))))
              ['c2r_c]))]))
@@ -816,10 +821,10 @@
         sl (fn [x n] (if (zero? (long n)) x (list '<< x n))) sr (fn [x n] (if (zero? (long n)) x (list '>> x n)))]
     [(list 'rs/fn (acc-name sname f "vget") ['c2r_w u] '-> r
            (if signed
-             (list 'as (sr (list 'as (sl 'c2r_w (- wb bits pos)) iu) (- wb bits)) r)
-             (list 'as (list '& (sr 'c2r_w pos) (lit* mask)) r)))
+             (as-ty (sr (list 'as (sl 'c2r_w (- wb bits pos)) iu) (- wb bits)) iu r)
+             (as-ty (list '& (sr 'c2r_w pos) (lit* mask)) u r)))
      (list 'rs/fn (acc-name sname f "vset") ['c2r_v r 'c2r_w u] '-> u
-           (list (symbol "|") (list '& 'c2r_w (lit* keep)) (sl (list '& (list 'as 'c2r_v u) (lit* mask)) pos)))]))
+           (list (symbol "|") (list '& 'c2r_w (lit* keep)) (sl (list '& (as-ty 'c2r_v r u) (lit* mask)) pos)))]))
 
 (defn- layout-assert
   "A struct's or union's layout asserted with the checker's numbers (§15.3, KDS §4.1): `const _: () = assert!(size_of::<S>() ==
@@ -1613,7 +1618,7 @@
       (float-t? T) (if (#{'+ '- '* '/} h) (list h a b) (machine! :vector (str h " on float lanes")))
       (#{'+ '- '*} h) (list (symbol (str ".wrapping_" ('{+ "add" - "sub" * "mul"} h))) a b)
       (#{'/ '%} h) (down (list (rt! (str (if (signed? P) "s" "u") (if (= h '/) "div" "rem") "_" P)) (up a) (up b)))
-      (#{'<< '>>} h) (down (list (if (= h '<<) '.wrapping_shl '.wrapping_shr) (up a) (list 'as b 'u32)))
+      (#{'<< '>>} h) (down (list (if (= h '<<) '.wrapping_shl '.wrapping_shr) (up a) (as-ty b T 'u32)))
       :else (list (rust-op h) a b))))
 
 (def ^:private vop-names '{+ "add" - "sub" * "mul" / "div" % "rem" << "shl" >> "shr" bit-and "and" bit-or "or" bit-xor "xor"
@@ -1831,6 +1836,29 @@
 (defn- ext-name "The Rust name of the C symbol NM another object defines (extern-forms: a #[link_name] where it is another)." [nm]
   (if (fault? "names-extern") (symbol nm) (rust-name nm)))
 
+;; libc's functions declared `safe` in the extern block (idiom-ops-1223, built as recommended, not ruled; SPEC §15.6.10): those C
+;; defines for every value of their scalar arguments and that write nothing through a pointer they kept. abort, exit, _Exit,
+;; quick_exit and raise run only handlers an unsafe call registered (atexit, at_quick_exit, signal); the mathematical functions
+;; at most set errno. abs and labs are not here: abs(INT_MIN) is undefined.
+(def ^:private safe-libc
+  (into #{"abort" "exit" "_Exit" "quick_exit" "raise"}
+        (for [b ["fabs" "sqrt" "cbrt" "hypot" "sin" "cos" "tan" "asin" "acos" "atan" "atan2" "sinh" "cosh" "tanh" "asinh" "acosh"
+                 "atanh" "exp" "exp2" "expm1" "log" "log2" "log10" "log1p" "logb" "pow" "floor" "ceil" "round" "trunc" "rint"
+                 "nearbyint" "fmod" "remainder" "fmin" "fmax" "fdim" "fma" "copysign" "ldexp" "scalbn" "erf" "erfc" "tgamma"]
+              s ["" "f"]]
+          (str b s))))
+
+(defn- safe-extern?
+  "Whether a call of libc's function cname of type ft needs no unsafe block: one of safe-libc that the unit does not define, of a
+  prototype, not variadic, every parameter and its result an integer or a floating type."
+  [cname ft]
+  (boolean (and (contains? safe-libc cname) (not (contains? (:defined *p*) cname))
+                (not (false? (:proto ft))) (not (:variadic ft))
+                (every? #(contains? #{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :float :double}
+                                    (:k (ct %)))
+                        (:params ft))
+                (contains? #{:void :int :double :float} (:k (ct (:ret ft)))))))
+
 (defn- fresh!
   "A temporary's name, in c2r's own prefix (c2r_a1, c2r_t2): no C name is one (rust-name; a C local `a1` captured an argument's
   binding `let a1 = g(); f(a1, a1)`, 777's M1)."
@@ -2003,8 +2031,11 @@
   "Pointer p moved by integer i elements, + or - (h): wrapping_add or wrapping_sub of the count as usize (§15.3)."
   [p i h]
   (let [f (if (some? (:c i))
-            (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
-              (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize)))
+            ;; by a constant 0: p itself (no wrapping_add(0usize), idiom-ops-1223)
+            (if (and (zero? (.signum (biginteger (:c i)))) (not (fault? "ptr-scale")))
+              (:e p)
+              (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
+                (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize))))
             (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list 'as (:e (to-int i 'i64)) 'usize)))]
     ;; C2R_FAULT: the count in bytes, not scaled by the pointee's size
     (if (fault? "ptr-scale") (list 'as (list (first f) (list 'as (:e p) (ty-form {:ptr 'u8})) (nth f 2)) (ty-form (:t p))) f)))
@@ -2052,9 +2083,12 @@
 (defn- dot "Field f of form x: f a symbol, or an anonymous member's path (a vector of fields, anon-path's)." [x f]
   (if (vector? f) (reduce #(list '. %1 %2) x f) (list '. x f)))
 
+(defn- cap-of "The lesser of two alignments, nil none given." [a b] (if (and a b) (min (long a) (long b)) (or a b)))
+
 (defn- member-of
   "A struct member's field: {:f FIELD :t C-TYPE} of the place.member or place.arrow op over Rust struct type r; FIELD a path
-  (a vector, dot's) for a member of an anonymous member (anon-path), :union when a union is on the way."
+  (a vector, dot's) for a member of an anonymous member (anon-path), :union when a union is on the way, :cap the alignment a
+  packed struct on the way leaves it."
   [op r]
   (let [a (attrs op)
         nm (or (get-in a [:c.res :name]) (get-in a [:c.res :member :name]) (machine! :shape (str "a member of no name " (pr-str (:c.res a)))))
@@ -2070,15 +2104,17 @@
         ;; a union anywhere on the way: the record the path starts in (816's review, H1), an anonymous one, the last
         union (boolean (or (:union r) (and (seq via) (:union r0)) (some #(:union (:r %)) via)))
         path (fn [f] (if (seq pre) (conj pre f) f))
+        ;; the least alignment a packed struct on the way leaves the member (:spacked), or nil (volatile-of)
+        cap (reduce cap-of nil (for [x (cons r0 (map :r via))] (do (struct-members (:struct x)) (get @(:spacked *p*) (:struct x)))))
         b (bit-of (:struct r) nm)]
     (if b
       ;; a bit-field: its run's field, read and written through the accessors
-      {:f (path (:run b)) :t (or (:c.type a) (:t (first (filter #(= nm (:name %)) (:members (get (:recs *p*) (:struct r))))))) :union union
+      {:f (path (:run b)) :cap cap :t (or (:c.type a) (:t (first (filter #(= nm (:name %)) (:members (get (:recs *p*) (:struct r))))))) :union union
        :bit (assoc b :get (acc-name (:name r) nm "get") :set (acc-name (:name r) nm "set") :key [(:struct r) nm]
                    :vget (acc-name (:name r) nm "vget") :vset (acc-name (:name r) nm "vset"))}
       (let [m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))]
         ;; an array member its field's type (a flexible one's [T; 0], member-r)
-        (cond-> {:f (path (:f m)) :t (or (:c.type a) (:t (:m m))) :union union} (vector? (:r m)) (assoc :r (:r m)))))))
+        (cond-> {:f (path (:f m)) :cap cap :t (or (:c.type a) (:t (:m m))) :union union} (vector? (:r m)) (assoc :r (:r m)))))))
 
 (defn- place-r "A place's Rust type: its C type's, or the pointee's where the unit gives the place no C type." [p]
   (or (:r p) (if (:t p) (rtype (:t p)) (machine! :shape "a place of no type"))))
@@ -2099,20 +2135,14 @@
 
 (defn- def-type "The C type of a file-scope object's definition (def-op's)." [os] (ct (get-in (attrs (def-op os)) [:c.sub [1] :t])))
 
-(def ^:private volatile-programs?
-  "C2R_VOLATILE=1: a program's volatile accesses printed read_volatile and write_volatile as a module's always are. Not a program's
-  default until rust-front's pack of core (rust-c2r-core) has `num-{impl#11}-is_power_of_two`, which their precondition checks
-  call: without it the front refuses the program (\"a local instance not collected\"), and it runs one thread (SPEC §12.11, CS-volatile-6)."
-  (= "1" (System/getenv "C2R_VOLATILE")))
-
 (defn- qualified? "Whether the C type t, or the element type of an array type, has the qualifier q." [t q]
   (let [t (un t)] (and (map? t) (or (contains? (:q t) q) (and (= :array (:k t)) (qualified? (:of t) q))))))
 
 (defn- volatile-if
-  "The place p marked :vol when v and this unit's volatile accesses are printed as such (SPEC §12.11). C2R_FAULT volatile-plain
-  (object-volatile.c): every access plain."
+  "The place p marked :vol when v: a volatile access, printed read_volatile or write_volatile, a program's as a module's (SPEC
+  §12.11, CS-volatile-6 (b)). C2R_FAULT volatile-plain (c2r-volatile.c, object-volatile.c): every access plain."
   [v p]
-  (if (and v (or volatile-programs? (= :module (:shape *p*))) (not (fault? "volatile-plain"))) (assoc p :vol true) p))
+  (if (and v (not (fault? "volatile-plain"))) (assoc p :vol true) p))
 
 (defn- points-to "The C type a pointer or array type t leads to, its qualifiers kept, or nil." [t]
   (let [t (ct t)] (case (:k t) :ptr (:to t) :array (:of t) nil)))
@@ -2226,7 +2256,7 @@
                       (:vplace arr) (let [vp (:vplace arr)]
                                       {:p (list :index (list '. (:p vp) 'v) (vix)) :t (:c.type (attrs op))
                                        :r (when-not (:c.type (attrs op)) (:vec (place-r vp))) :fx (fx vp i)
-                                       :local (:local vp) :static (:static vp) :unsafe (:unsafe vp) :smut (:smut vp) :rvalue (:rvalue vp)})
+                                       :cap (:cap vp) :local (:local vp) :static (:static vp) :unsafe (:unsafe vp) :smut (:smut vp) :rvalue (:rvalue vp)})
                       (vec-t? (:t arr)) {:p (list :index (list '. (:e arr) 'v) (vix)) :t (:c.type (attrs op))
                                          :r (when-not (:c.type (attrs op)) (:vec (:t arr))) :fx (fx arr i) :rvalue true}
                       ;; an array of size 0 (a flexible member, gcc's zero-length array): indexed through its address, as C
@@ -2241,7 +2271,7 @@
                                  (if (neg? (compare (:c i) 0)) (machine! :index "a negative constant index") (lit-form (:c i) 'u64))
                                  (list 'as (:e (to-int i 'i64)) 'usize))]
                         (let [e {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
-                                 :fx (fx arr i)
+                                 :fx (fx arr i) :cap (:cap (:arr arr))
                                  :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr)) :union (:union (:arr arr))
                                  :vix (or (nil? (:c i)) (:vix (:arr arr)))}]
                           ;; item 481's last commit: an element of a value's array (:rvalue) a value too; no place op
@@ -2249,23 +2279,23 @@
                           (if (:rvalue (:arr arr))
                             (let [e (assoc e :rvalue true)] (if (some place-cons (get *cons* (first (results op)))) e (read-place e)))
                             e)))
-                      (ptr-t? (:t arr)) {:p (list '* (offset-form arr i '+)) :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true}
-                      (ptr-t? (:t i)) {:p (list '* (offset-form i arr '+)) :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true}
+                      (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true})
+                      (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true})
                       :else (machine! :pointer "an index of no array or pointer")))
     "flat.deref" (let [[v] args]
                    (cond (:fnval v) v
                          (fnp-t? (:t v)) (assoc v :fnval true)
-                         (ptr-t? (:t v)) {:p (list '* (:e v)) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
+                         (ptr-t? (:t v)) {:p (list '* (:e v)) :pe (:e v) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
                          :else (machine! :pointer "a dereference of no pointer")))
     "place.member" (let [[v] args
-                         {:keys [f t union bit] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
+                         {:keys [f t union bit cap] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
                          mr (or (:r bit) mr)
                          ;; the C side's own reading (c-union-member): a member through a union, for the S check
                          um? (= :union (c-union-member (:t v) (get-in (attrs op) [:c.res :name] (get-in (attrs op) [:c.res :member :name]))))
                          _ (when um? (swap! *f* update :union-member (fnil conj []) (dot '_ f)))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
-                       (let [m (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit)
+                       (let [m (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr :cap (cap-of (:cap v) cap)) :sbase :bit)
                                         ;; (:uw: unsafe for the unions on its way alone; :um: their members, the S check's)
                                         union (assoc :unsafe true :union true :uw (boolean (or (:uw v) (not (:unsafe v)))))
                                         um? (update :um (fnil conj []) (dot '_ f))
@@ -2291,17 +2321,19 @@
                                     (let [r (:ptr (:t v))
                                           _ (when-not (struct-t? r) (machine! :aggregate "a member of no struct"))
                                           ;; K3-S3: a member of an anonymous member through its path (anon-path)
+                                          r0 r
                                           [via r] (or (anon-path r nm) [[] r])
                                           m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))
                                           mt (c-member (:of v) nm)]
                                       (assoc (read-place (volatile-if (qualified? mt :volatile)
                                                                       {:p (dot (list '* (:e v)) (if (seq via) (conj (mapv :f via) (:f m)) (:f m)))
+                                                                       :cap (reduce cap-of nil (map #(get @(:spacked *p*) (:struct %)) (cons r0 (map :r via))))
                                                                        :r (:r m) :fx (:fx v) :unsafe true :atomic (qualified? mt :atomic)}))
                                              :of (points-to mt))))
                                   (assoc v :of (operand-to op 0)) (butlast names))]
                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
-                    (let [{:keys [f t bit] mr :r} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
-                      (cond-> {:p (dot (list '* (:e v)) f) :t t :r (or (:r bit) mr) :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
+                    (let [{:keys [f t bit cap] mr :r} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
+                      (cond-> {:p (dot (list '* (:e v)) f) :t t :r (or (:r bit) mr) :cap cap :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
     ;; GNU's __real__ and __imag__ (818-D2): the complex place's or value's part (ci's builder's, the real part first)
     "num.part" (let [[v] args
                      r (if (:p v) (place-r v) (:t v))
@@ -2346,6 +2378,27 @@
           (and (seq? x) (= '* (first x)) (= 2 (count x))) (second x)
           :else (list '&raw mut x))))
 
+(defn- split-ptr "The address of a split? place as its Unaligned's." [p mut]
+  (let [r (volatile-of p mut)] (list 'as r (list (if (= mut 'const) '*const '*mut) (align-wrap "Unaligned" (place-r p))))))
+
+(defn- split?
+  "Whether the volatile place p may stand under its type's alignment: a member of a packed struct, or of one inside it (:cap).
+  A pointer's pointee has its type's, as C has it (6.5.4.2: a pointer to such a member is the program's own fault). A bit-field's
+  run is bytes. C2R_FAULT volatile-aligned (c2r-volatile.c): no, the access of a misaligned pointer rustc's debug build stops at."
+  [p]
+  (and (:cap p) (not (:bit p)) (< (long (:cap p)) (long (ralign (place-r p)))) (not (fault? "volatile-aligned"))))
+
+(defn- vol-read
+  "The read_volatile of place p, once: its type named when it is a pointer (rustc infers *const from an address wanted, E0308 for
+  what a `*mut` holds; C2R_FAULT volatile-infer: not named); a split? one's as c2r_rt::Unaligned<T>, a packed struct of
+  alignment 1, T its one field: the same bytes, which the machine may access in parts (SPEC §12.11)."
+  [p]
+  (let [t (place-r p)]
+    (cond (split? p) (list '. (list 'core.ptr/read_volatile (split-ptr p 'const)) 0)
+          (and (ptr-t? t) (not (:bit p)) (not (fault? "volatile-infer")))
+          (list (list :turbofish 'core.ptr/read_volatile (ty-form t)) (volatile-of p 'const))
+          :else (list 'core.ptr/read_volatile (volatile-of p 'const)))))
+
 (defn- unit-ptr
   "The address of a volatile bit-field's unit (bit-runs' :unit), from its run's."
   [p mut]
@@ -2353,8 +2406,9 @@
     (swap! (:vbits *p*) conj (:key (:bit p)))
     (list 'as (if (zero? (long off)) q (list '.wrapping_add (list 'as q (ty-form {:ptr 'u8})) (list :lit off 'usize))) (ty-form {:ptr u}))))
 
-(defn- unit? "Whether p is a volatile bit-field read and written by its unit. C2R_FAULT volatile-bytes: by its run's bytes." [p]
-  (and (:vol p) (:unit (:bit p)) (not (fault? "volatile-bytes"))))
+(defn- unit? "Whether p is a volatile bit-field read and written by its unit (not one a packed struct around its own leaves
+  misaligned). C2R_FAULT volatile-bytes: by its run's bytes." [p]
+  (and (:vol p) (:unit (:bit p)) (>= (long (or (:cap p) 8)) (long (:w (:unit (:bit p))))) (not (fault? "volatile-bytes"))))
 
 (defn- read-place [p]
   (when (:fnval p) (machine! :shape "a function read"))
@@ -2368,7 +2422,7 @@
                       ;; a volatile object's: core::ptr::read_volatile (a bit-field's of its unit, or of its run when it has none)
                       (unit? p) (in-unsafe (list (:vget (:bit p)) (list 'core.ptr/read_volatile (unit-ptr p 'const))))
                       (:vol p)
-                      (in-unsafe (let [r (list 'core.ptr/read_volatile (volatile-of p 'const))] (if (:bit p) (list (:get (:bit p)) r) r)))
+                      (in-unsafe (let [r (vol-read p)] (if (:bit p) (list (:get (:bit p)) r) r)))
                       ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
                       (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
                       ;; a bit-field: its getter on its run's bytes (a copy)
@@ -2417,6 +2471,7 @@
                 (let [{:keys [w u]} (:unit (:bit p)) q (unit-ptr p 'mut)]
                   (list 'core.ptr/write_volatile q
                         (list (:vset (:bit p)) e (if (= (* 8 (long w)) (:bits (:bit p))) (list :lit 0 u) (list 'core.ptr/read_volatile q)))))
+                (and (:vol p) (split? p)) (list 'core.ptr/write_volatile (split-ptr p 'mut) (list 'c2r_rt/Unaligned e))
                 (:vol p)
                 (list 'core.ptr/write_volatile (volatile-of p 'mut)
                       (if (:bit p) (list (:set (:bit p)) (list 'core.ptr/read_volatile (volatile-of p 'const)) e) e))
@@ -2477,7 +2532,11 @@
         ;; value's call could change bound first (gcc's `a[n] = f()`: n before f), and a bit-field's value bound before its
         ;; unit is read (`bf.a = f()`: f's write to bf.b kept). C2R_FAULT store-late: neither (before the commit)
         late? (fault? "store-late")
-        [ppre p] (if (and (:fx v) (not vptr) (not late?) (not (fixed-place-form? (:p p)))) (bind-place p true) [nil p])
+        ;; a bit-field's place with effects (`p->b = 5`, p a volatile pointer) bound whatever the value: the store reads its run
+        ;; and writes it. C2R_FAULT bit-fx: not bound, refused
+        [ppre p] (if (or (and (:fx v) (not vptr) (not late?) (not (fixed-place-form? (:p p))))
+                         (and (:bit p) (:fx p) (not (fault? "bit-fx"))))
+                   (bind-place p true) [nil p])
         [vpre v] (if (and (:fx v) (not vptr) (not late?) (:bit p) (not used)) (bind-value v) [nil v])
         pres (remove nil? [ppre vpre])
         wrap (fn [r] (cond (empty? pres) r
@@ -2503,9 +2562,13 @@
     [nil p]
     (or (when (:refs *p*) (refs/bind-place (refs-env) p))
     (let [q (fresh! "q")
-          f (list '&raw 'mut (:p p))]
-      [(list 'let q (if (:unsafe p) (in-unsafe f) f))
-       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))]))))
+          ;; a plain dereference `*E` of a pointer's value (:pe, flat.deref's and a pointer's index): its address is E itself,
+          ;; bound with no `&raw mut *` and no unsafe block (E's own blocks its own; rustc's unused_unsafe otherwise, idiom-ops-1223);
+          ;; a member `(*p).f` keeps its form
+          pe? (and (:pe p) (= (:p p) (list '* (:pe p))))
+          f (if pe? (:pe p) (list '&raw 'mut (:p p)))]
+      [(list 'let q (if (and (:unsafe p) (not pe?)) (in-unsafe f) f))
+       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true :cap (:cap p)} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))]))))
 
 (defn- bind-value
   "Item 481's last commit (the re-check's finding 1): a value with effects bound first (`let vN = v;`), as gcc 15.2 and ci
@@ -2810,7 +2873,12 @@
                                                                                      (= 'bool (:t %)) 'i32
                                                                                      :else (:t %)) args)))))
         ;; an own call: c2r$call until the callee's rung is known (an unsafe fn's call in its unsafe block)
-        call (if own (apply list 'c2r$call f bound) (in-unsafe (apply list f bound)))
+        call (cond own (apply list 'c2r$call f bound)
+                   ;; (one of libc's functions declared safe: no unsafe block, safe-extern?)
+                   (and (not sh) (not noproto) (safe-extern? cname ft)) (apply list f bound)
+                   :else (in-unsafe (apply list f bound)))
+        ;; (an owner's allocation: its length bound with it, refs/made)
+        call (or (when (and (:refs *p*) (not own) (not sh)) (refs/made (refs-env) op f bound)) call)
         call (if (seq binds) (apply list 'do (concat (for [[i s] binds] (list 'let s (nth forms i))) [call])) call)
         rt (:ret ft)
         void? (= :void (:k (ct rt)))]
@@ -3008,7 +3076,8 @@
             (if (ptr-t? r)
               ;; a pointer's fetch_add unscaled, as uintptr_t's (fetch_byte_add)
               (let [_ (when-not (#{"add" "sub"} o) (machine! :atomic (str nm " of a pointer")))
-                    n (bind! {:e (list 'as (:e (conv (second args) 'u64)) 'usize) :t 'usize :fx (:fx (second args))})
+                    n (let [v (conv (second args) 'u64)]
+                        (bind! {:e (if (some? (:c v)) (list :lit (:c v) 'usize) (list 'as (:e v) 'usize)) :t 'usize :fx (:fx (second args))}))
                     _ (orders! (drop 2 args))
                     old (keep (at pa (if (= o "add") '.fetch_byte_add '.fetch_byte_sub) (:e n)))]
                 (fin (if (= fam :fetch) old
@@ -3146,7 +3215,7 @@
       "__builtin_alloca"
       (let [n (conv (first args) 'usize) t (rtype (:c.type (attrs op)))]
         (swap! *f* assoc :alloca true)
-        {:e (list 'as (list (rt! "alloca") (:e n)) (ty-form t)) :t t :fx true})
+        {:e (as-ty (list (rt! "alloca") (:e n)) '(*mut u8) (ty-form t)) :t t :fx true})
       ("__builtin_abort" "__builtin_trap" "__builtin_unreachable")
       (if (= :module (:shape *p*))
         ;; K3-S1's kernel profile (kernel-profile): no libc abort, the crate's panic handler
@@ -3155,8 +3224,11 @@
         ;; queue 875: the program's `abort` is not musl's `-> !` (own-abort?)
         {:e (list (rt! "stop")) :t 'unit :fx true :void true}
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
-          (swap! *f* update :unsafe inc)
-          {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})))
+          ;; (musl's abort declared safe: no unsafe block, safe-extern?)
+          (if (safe-extern? "abort" {:k :fn :params [] :ret {:k :void}})
+            {:e (list 'abort) :t 'unit :fx true :void true}
+            (do (swap! *f* update :unsafe inc)
+                {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})))))
       ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b op args)
       ;; §15.3's variadics: va_start the definition's `...` cloned into the va_list, va_copy the source's clone (its read),
       ;; va_end nothing (VaList's drop is va_end)
@@ -3317,7 +3389,7 @@
     {:e (list 'do
               (list 'let e (list (symbol (str "." op)) (typed-lit cx) (:e cy)))
               (list 'let q (:e p))
-              (list 'let r (list 'as e rt))
+              (list 'let r (as-ty e w rt))
               (in-unsafe (if vol (list 'core.ptr/write_volatile q r) (list '= (list '* q) r)))
               (cond (not rt128) (list '!= (list 'as r w) e)
                     (= rt w) 'false
@@ -4860,6 +4932,8 @@
           (= n "place.local") (do (declare! op)
                                   (when (contains? (:frames @*f*) (first (results op))) (swap! *f* update :fdecls assoc (first (results op)) op))
                                   (when-not (contains? (:slocals @*f*) (first (results op)))
+                                    ;; (an owner lent to a slice: its length's binding before it, refs/len-decl)
+                                    (when-let [s (and (:refs *p*) (refs/len-decl (refs-env) op))] (.add out s))
                                     (swap! *f* update :decls assoc (first (results op)) op)
                                     (.put marks (first (results op)) (.size out))
                                     (.add out [:decl (first (results op))])))
@@ -5322,6 +5396,8 @@
               _ (refs/check (:refs *p*) @*f* name stmts (map second (k/all-ops [op])))
               [stmts bound-once] (if (:refs *p*) (refs/settle (:refs *p*) @*f* stmts terminates?) [stmts #{}])
               _ (when (seq bound-once) (swap! *f* update :mut #(reduce disj % bound-once)))
+              ;; §15.6.7: the needless returns, the jumps' `;`, `*&raw mut S`; after settle and check, which read the statements as raised
+              stmts (if (or (fault? "tidy") (empty? stmts)) stmts (tidy/body stmts (nil? rt)))
               ;; each named one's pattern and type; none for one the references drop
               ps (mapv (fn [{:keys [pv sym type] :as d}] (or (refs/param (:refs @*f*) d ty-form (contains? (:mut @*f*) pv)) [(if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type)])) pds)
               ps (loop [ss (map-indexed vector slots) ps ps out []]
@@ -5364,7 +5440,8 @@
                                           (apply concat (map-indexed (fn [i p] ['_ (if (va-tag? (get (va-proto t) i)) 'core.ffi/VaList (ext-type p))]) (:params t))))
                                       (when (:variadic t) ['...])))
                       r (:ret t)]
-                  (apply list (concat ['fn y ps]
+                  ;; (one of libc's functions a call needs no unsafe block for: `safe fn`, safe-extern?; C2R_FAULT safe-decl: not said)
+                  (apply list (concat (if (and (not c2r) (not rparams) (safe-extern? n t) (not (fault? "safe-decl"))) ['safe 'fn y ps] ['fn y ps])
                                       (cond noreturn ['-> '!]
                                             (= :void (:k (ct r))) []
                                             :else ['-> (ext-type r)])))))]))))]))
@@ -6113,7 +6190,7 @@
       (machine! :vla "the kernel profile's heap (alloca, a variable length array)"))
     (let [hs (sort (into (set hs) (for [h hs :let [[_ t] (re-matches #"f2i_(u32|u64)" h)] :when t] "f2i_i64")))
           kp (if (= :module (:shape *p*)) kernel-profile identity)]
-      [((fn [hs kp] (kp hs)) (apply list 'rs/mod 'c2r_rt
+      [((fn [hs kp] (if (fault? "tidy") (kp hs) (tidy/jumps (kp hs)))) (apply list 'rs/mod 'c2r_rt
               (concat
                (when-not (= :module (:shape *p*))
                 [(apply list (concat '(unsafe extern "C" (fn raise [_ i32] -> i32) (fn abort [] -> !))
@@ -6160,6 +6237,8 @@
                    "null_call" (if (fault? "null-call-sig")
                                  '(pub fn null_call [] -> ! (unsafe (raise 8) (abort)))
                                  '(pub fn null_call [] -> ! (unsafe (raise 11) (abort))))
+                   ;; a volatile object a packed struct leaves misaligned (split?)
+                   "Unaligned" '(:items (:attr repr C packed) (pub struct (Unaligned T) [pub T]))
                    ;; an integer object whose initializer is an address (static-word)
                    "AddrWord" '(:items (:attr repr C) (:attr derive Clone Copy) (pub union AddrWord (:braces pub :a (*const u8) pub :u u64 pub :i i64)))
                    ;; GNU's cleanup attribute (cleanup-guard): a scope's guard, its drop the handler's call
@@ -7196,7 +7275,10 @@
                                    (apply list 'unsafe (list demo-panic (list 'as (list '.as_ptr (list :bytes (str panic-marker "\u0000")))
                                                                                 (if (fault? "handler-const") '(*const _) '(*mut _))))
                                           (when-not panic-ret? ['(loop)]))
-                                   (if own-abort '(c2r_rt/stop) (list 'unsafe (list 'abort)))))]
+                                   ;; (musl's abort declared safe: no unsafe block, safe-extern?)
+                                   (cond own-abort '(c2r_rt/stop)
+                                         (safe-extern? "abort" (:t (get @externs "abort"))) (list 'abort)
+                                         :else (list 'unsafe (list 'abort)))))]
                           (rt-module @rt)
                           (vector-items)
                           tforms

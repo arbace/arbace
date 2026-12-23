@@ -507,6 +507,21 @@ lib_export() {
     rf_export_positions "$out" lib-export
 }
 
+# core_pass_cache MODULES-FILE [DIR]: core-check's pass cache (CORE_PASS_CACHE, queue 600g) by its key: DIR/pass-KEY.edn, KEY over
+# the front's code, core's module files and their list, the helper's interface and names, core's index, the extras' lists and the
+# settings, no export key among them. bin/rust-front's lib-unit export core and c2r_core's export
+core_pass_cache() {
+  local fd cd=${CORE_CACHE_DIR:-$work/core} k m=$1 dir=${2:-${CORE_CACHE_DIR:-$work/core}}
+  fd=$(records_front) || return 1
+  k=$( { (cd "$root" && find arbace/rust arbace/repr/rust arbace/repr/rust.ae -name '*.ae' | LC_ALL=C sort | xargs sha256sum)
+         cut -d' ' -f2 "$m" | xargs cat | sha256sum; sha256sum < "$m"
+         for f in "$fd/std-iface.edn" "$fd/std-names.edn" "$cd/index.edn" "$root/${CORE_IFACE_EXTRA:-}" "$root/test/rust/front/core-iface-extra.txt"; do
+           [ -f "$f" ] && sha256sum < "$f"; done
+         echo "pass cache 2: the interface over every module file but stdarch's AVX-512 and AMX ones"
+         env | grep -E '^CORE_(IFACE|IFACE_FILES|IFACE_EXTRA|DEBUG_ASSERTIONS)=' | LC_ALL=C sort; } | sha256sum | cut -c1-24)
+  echo "$dir/pass-$k.edn"
+}
+
 # K2 (doc/core/SPEC.md §15.5, K2-Q2 (a)): c2r's closed vocabulary of core (test/core/k2/c2r-core-keys.txt: the integer types'
 # wrapping and unchecked methods, the raw pointers' methods, ptr's read and write, to_bits and from_bits, Range's iteration, the
 # slice and array index by a range, CStr::as_ptr, the panic paths) exported once from core's sources by core-check's module run
@@ -533,7 +548,7 @@ c2r_core() {
       local o=$d/oracle od=$d/oracle-pack mf
       lib=$(core_lib) || return 1
       [ -x "$helper" ] || { echo "c2r-core oracle: no helper (bin/repr-rust helper; rustc 1.99.1, the oracle tier)" >&2; return 1; }
-      [ -s "$d/keys.txt" ] || { echo "c2r-core oracle: no $d/keys.txt (bin/rust-front c2r-core export first)" >&2; return 1; }
+      grep -v '^#' "$keys" | sed '/^$/d' > "$d/keys.txt"
       rm -rf "$o"; mkdir -p "$o/mir"
       # shellcheck disable=SC2086
       (cd "$o" && RUSTC_BOOTSTRAP=1 "$helper" rustc -- $core_flags -C debug-assertions=off -o core.rmeta "--remap-path-prefix=$lib=library" \
@@ -554,9 +569,9 @@ c2r_core() {
       # class agreeing with the pack's entry (:equal true only for :equal; every other a named non-pass), none unclassed
       local f ou; f=$(C2R_CORE_DEBUG='' c2r_core stage) || return 1
       . "$root/test/oracle-records/oracle.bash"
-      # the judge's oracle: rust-c2r-core-built when pinned, else rust-core-built (core_records_stage)
-      if [ -f "$opin" ]; then ou=$(oracle_unpack "$opin")/rust-c2r-core-built || return 1; else ou=$(core_records_stage) || return 1; fi
-      cd "$root" && { arbace_tool -m arbace.rust.front.c2r-judge "$f" "$judge" "$ou/index.tsv" 2>&1; echo "exit $?" > "$d/check.status"; } | grep -v -E "$filt"
+      # the judge's oracle: rust-c2r-core-built
+      ou=$(oracle_unpack "$opin") || return 1; ou=$ou/rust-c2r-core-built
+      cd "$root" && { arbace_tool -m arbace.rust.front.c2r-judge "$f" "$judge" "$ou/index.tsv" "$ou/bodies/c2r.mir" 2>&1; echo "exit $?" > "$d/check.status"; } | grep -v -E "$filt"
       [ "$(cat "$d/check.status")" = "exit 0" ] ;;
     export)
       m=$(core_modules) || return 1; lib=$(core_lib) || return 1
@@ -573,7 +588,8 @@ c2r_core() {
           (doseq [f (sort (distinct (keep #(get by (a/owner (map :path ms) %)) ks)))] (println f)))" 2>&1 | grep -v -E "$filt")
       [ -n "$files" ] || { echo "c2r-core export: no module file owns the keys" >&2; return 1; }
       echo "c2r-core export: $(wc -l < "$d/keys.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
-      if [ "${CORE_PASS_CACHE:-}" != none ]; then export CORE_PASS_CACHE=${CORE_PASS_CACHE:-$d/pass.edn}; else unset CORE_PASS_CACHE; fi
+      if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=${CORE_PASS_CACHE:-$(core_pass_cache "$m" "$d")} || return 1; export CORE_PASS_CACHE
+        echo "c2r-core export: the pass cache $([ -s "$CORE_PASS_CACHE" ] && echo kept || echo "made by this run (about 30 minutes, 80 on a loaded host)"), $CORE_PASS_CACHE"; else unset CORE_PASS_CACHE; fi
       rm -f "$out.new"
       # shellcheck disable=SC2086
       CORE_EXPORT_KEYS=$d/keys.txt CORE_EXPORT=$out.new core_check --records $files > "$d/export.log"

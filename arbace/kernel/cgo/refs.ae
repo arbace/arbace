@@ -1,0 +1,158 @@
+(ns arbace.kernel.cgo.refs
+  "cgo's reference rungs (doc/core/SPEC.md §15.7.1's printing, refs-go-1222): which pointer parameters of a program cgo prints as
+  Go's own pointers, read off cfacts' answer (arbace.kernel.cfacts/pointer-params) and never computed again here.
+
+  A parameter is printed when cfacts gives it a shape the printer takes at this step (step 1: :ref and :ref-mut to a structure of
+  a Go struct, with :null a pointer that may be nil) and every call gives it what a Go pointer can name: a local of the caller (an
+  object, a member, an element), the caller's own printed parameter, or null where it has :null. Every other parameter is
+  declined to cfacts, which is asked again until no more is declined (settle): what a declined parameter is given or passes on
+  falls with it in cfacts' own fixpoint. The raising may decline more (an object it keeps in crt's memory after all, a caller
+  or a callee it leaves machine): cgo asks again with those (arbace.kernel.cgo/translate-program).
+
+  The switch: CGO_REFS=1 (arbace.kernel.cgo's *refs*), off by default; off, nothing here is called."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.cfacts :as facts :refer [attrs results operands op-nm]])
+  (:import (java.util HashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private step-shapes
+  "The shapes printed (SPEC §15.7.3: (1) :ref, :ref-mut; (2) :out, as a pointer to the caller's Go variable; (3) :slice and
+  :slice-mut, the caller's array or slice from an element on)."
+  #{:ref :ref-mut :out :slice :slice-mut})
+
+(defn- givable?
+  "Whether call c's argument is one a Go pointer can name: an object of the caller's own storage (a local, its member or element),
+  the caller's own parameter (cfacts gives that only when the caller's has a shape too), or null for a parameter that takes it."
+  [p c]
+  (let [f (:from c)]
+    (cond (:null f) (boolean (:null p))
+          ;; a slice is made of an array (:n elements, more than one) or of the caller's slice
+          (and (#{:slice :slice-mut} (:shape p)) (:root f))
+          (case (first (:root f)) :auto (and (integer? (:n f)) (< 1 (long (:n f)))) :param true false)
+          (:root f) (contains? #{:auto :param} (first (:root f)))
+          :else false)))
+
+(defn printable
+  "Why parameter p (cfacts' answer, with a shape) is not printed at this step, or nil. target-ok?: cgo's own test of the target
+  type (a structure of a Go struct)."
+  [p target-ok?]
+  (cond
+    (not (step-shapes (:shape p))) (str "no " (name (:shape p)) " printed yet")
+    (not (target-ok? (:t p))) "a target of no Go value"
+    (not (every? #(givable? p %) (:calls p))) "a call gives what no Go pointer names"
+    :else nil))
+
+(def ^:private fault (System/getenv "CGO_FAULT"))
+
+(defn answer
+  "cfacts' answer for the whole program unit, declined (a set of [FUNCTION I]) declined. reserved?: the names something outside
+  the unit calls all the same (SPEC §15.7.1's Limits: the libc's that cgo links, musl's, whose own code calls them by name). Fault
+  (cgo-controls' refs-on): ref-cfacts-throw, cfacts failing."
+  [unit declined reserved?]
+  (when (= fault "ref-cfacts-throw") (throw (IllegalArgumentException. "a fault of cfacts (ref-cfacts-throw)")))
+  (facts/pointer-params unit {:whole? true :reserved? reserved?
+                              :decline (fn [p] (when (contains? declined [(:fn p) (:i p)]) "cgo prints it otherwise"))}))
+
+(defn settle
+  "cfacts asked again until every parameter with a shape is one printable takes: [ANSWER DECLINED], or nil past the cap (the
+  caller prints nothing then)."
+  [unit target-ok? declined reserved? why]
+  (loop [d (set declined) n 0]
+    (let [ps (answer unit d reserved?)
+          whys (into {} (for [p ps :when (:shape p) :let [r (printable p target-ok?)] :when r] [[(:fn p) (:i p)] r]))
+          _ (when why (swap! why #(merge whys %)))
+          more (set (keys whys))]
+      (cond (empty? more) [ps d]
+            (> n 32) nil
+            :else (recur (into d more) (inc n))))))
+
+(defn printed
+  "{FUNCTION {I PARAM}} of the parameters with a shape in answer ps."
+  [ps]
+  (reduce (fn [m p] (assoc-in m [(:fn p) (:i p)] p)) {} (filter :shape ps)))
+
+(defn- caller-name [kk] (if (vector? kk) (second kk) kk))
+
+(defn arguments
+  "The operations whose result a printed parameter's call gives it: each call's argument followed back through conversions to the
+  flat.addr or flat.decay that makes it. {RESULT-VALUE [FUNCTION I]}."
+  [unit pm]
+  (let [ws (vec (for [t (:forms unit) :when (k/op? t) w (facts/walk t)] w))
+        by-id (HashMap.)
+        prod (facts/producers ws)
+        _ (doseq [[o] ws :let [id (:id (k/op-opts o))] :when id] (.put by-id id o))]
+    (into {} (for [[fnm ips] pm [i p] ips c (:calls p)
+                   :let [o (.get by-id (:op c))] :when o
+                   :let [v (nth (operands o) i nil)
+                         src (loop [v v n 0]
+                               (let [x (when v (.get prod v))]
+                                 (cond (nil? x) nil
+                                       (and (= 'num.conv (op-nm x)) (< n 8)) (recur (first (operands x)) (inc n))
+                                       ;; a pointer stepped (a + k, k + a): the array's decay or the address it steps from
+                                       (and (= 'flat.offset (op-nm x)) (< n 8))
+                                       (let [ps (for [w (operands x) :let [y (.get prod w)] :when (and y (#{'flat.addr 'flat.decay 'num.conv 'flat.offset} (op-nm y)))] w)]
+                                         (when (= 1 (count ps)) (recur (first ps) (inc n))))
+                                       (#{'flat.addr 'flat.decay} (op-nm x)) x
+                                       :else nil)))]
+                   :when src]
+               [(first (results src)) [fnm i]]))))
+
+(declare filtered-uses)
+
+(defn- object-of
+  "The local object (its place.ref's operand, a place.local's or place.param's value) that place value v is or is part of
+  (members, elements, decays), or nil."
+  [^HashMap prod v]
+  (loop [v v n 0]
+    (let [x (when v (.get prod v))]
+      (cond (nil? x) nil
+            (= 'place.ref (op-nm x)) (first (operands x))
+            (and (#{'place.member 'place.index 'flat.decay} (op-nm x)) (< n 32)) (recur (first (operands x)) (inc n))
+            :else nil))))
+
+(defn crt-declines
+  "The printed parameters (pm, their arguments args) given an object that stays in crt's memory: its address also goes to
+  what is no printed parameter's argument (cfacts' place-fate over the uses less those, as cgo's fates read them). A parameter so
+  declined lets the objects it was given out too: a closure, so that a chain of them is declined in one round. Fault
+  (cgo-controls' refs rows): ref-refs-throw, this failing."
+  [unit pm args]
+  (when (= fault "ref-refs-throw") (throw (IllegalStateException. "a fault of the reference rungs' objects (ref-refs-throw)")))
+  (let [ws (vec (for [t (:forms unit) :when (k/op? t) w (facts/evaluated-walk t)] w))
+        prod (facts/producers ws)
+        us (facts/uses ws)
+        objs (vec (for [[o] ws :when (#{'place.local 'place.param} (op-nm o))] (first (results o))))
+        ;; each argument's object
+        given (vec (for [[r k] args :let [o (.get prod r)] :when o :let [obj (object-of prod (first (operands o)))] :when obj] [obj k]))]
+    (loop [d #{}]
+      (let [live (into {} (remove (fn [[_ k]] (d k)) args))
+            fu (filtered-uses us live)
+            out (set (for [v objs :when (not= :ok (facts/place-fate fu v))] v))
+            d2 (into d (for [[obj k] given :when (out obj)] k))]
+        (if (= d2 d) d (recur d2))))))
+
+(defn census
+  "Each pointer parameter of answer ps and what became of it: [FUNCTION.PARAM OUTCOME], OUTCOME \"printed SHAPE\", \"cfacts CAUSE
+  [DETAIL]\" (cfacts' first cause, its detail when a word: the source's why) or \"cgo WHY\" (declined by cgo: why, a map of
+  [FUNCTION I])."
+  [ps pm why]
+  (vec (for [p ps :let [k [(:fn p) (:i p)] [c dt] (:cause p)]]
+         [(str (:fn p) "." (:name p))
+          (cond (get-in pm k) (str "printed " (name (:shape p)))
+                (= :declined c) (str "cgo " (get why k "declined"))
+                c (str "cfacts " (name c) (when (or (keyword? dt) (symbol? dt)) (str " " (name dt))))
+                :else (str "unprinted " (some-> (:shape p) name)))])))
+
+(defn callers
+  "The names of the functions whose calls give each printed parameter: {[FUNCTION I] #{CALLER}}."
+  [pm]
+  (into {} (for [[fnm ips] pm [i p] ips] [[fnm i] (set (map (comp caller-name :caller) (:calls p)))])))
+
+(defn filtered-uses
+  "us (cfacts/uses') without the consumers whose result is a printed parameter's argument (args): an object whose address goes
+  only to printed parameters is then a Go value by cfacts' place-fate."
+  ^HashMap [^HashMap us args]
+  (let [m (HashMap.)]
+    (doseq [[v cs] us]
+      (.put m v (vec (remove (fn [[o]] (and (#{'flat.addr 'flat.decay} (op-nm o)) (contains? args (first (results o))))) cs))))
+    m))

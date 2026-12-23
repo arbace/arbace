@@ -40,6 +40,8 @@
 (def ^:private NZCV 55824)
 (def ^:private TPIDR 56962)
 (def ^:private DCZID 55303)
+(def ^:private FPCR 55840)
+(def ^:private mrs-turn "MRS's system registers in turn, so that any four choices read each of the four (FPCR among them, CRS23-A8-B22)." (atom 0))
 
 (defn- enc [insn & ops] (a/encode-insn insn (vec ops) nil nil))
 (defn- words [& xs] (vec (apply concat xs)))
@@ -105,8 +107,8 @@
           (re-find #"^CASPA?L?W$" insn) 8 (re-find #"^CASPA?L?X$" insn) 16
           :else (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(SB|SH|SW|BB|HH|W|X|Q)(W|X)?(ui|i|pre|post|roX|roW|l)$" insn)]
                   (size s)
-                  (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(S|D)(ui|i|pre|post|roX|roW|l)$" insn)]
-                    ({"S" 4 "D" 8} s)
+                  (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(B|H|S|D)(ui|i|pre|post|roX|roW|l)$" insn)]
+                    ({"B" 1 "H" 2 "S" 4 "D" 8} s)
                     (size (subs insn (dec (count insn)))))))))
 
 ;; floats at their edges, as bits: zeros, ones, halves and ties, infinities, NaNs quiet and signalling of both signs with payloads, the
@@ -187,7 +189,17 @@
       ("simm7s4" "simm7s8" "simm7s16") (- (long (ni 16)) 8)
       ("uimm12s1" "uimm12s2" "uimm12s4" "uimm12s8" "uimm12s16") (ni 12)
       "VectorIndex0" 0
-      ("ro_Wextend8" "ro_Wextend16" "ro_Wextend32" "ro_Wextend64" "ro_Xextend8" "ro_Xextend16" "ro_Xextend32" "ro_Xextend64")
+      ;; the vector moves (CRS23 rows-arm64): MOVI's and MVNI's byte, its shift (by 0 or 8 of a 16-bit element, 0 to 24 of a 32-bit one,
+      ;; LSL as its amount, MSL as the shifter's 264 or 272), the lanes of a D or an S, fmov's upper half (no bits: the decoder's 0), shl's amount
+      ("imm0_255" "simdimmtype10") (ni 256)
+      ("logical_vec_shift" "logical_vec_hw_shift") (* 8 (long (ni (if (= ty "logical_vec_hw_shift") 2 4))))
+      "move_vec_shift" (pick r [264 272])
+      "VectorIndexD" (ni 2) "VectorIndexS" (ni 4) "VectorIndex1" 0
+      "vecshiftL64" (ni 64) "vecshiftL32" (ni 32)
+      ;; the fixed-point conversions' fraction bits, 1 to the integer's width
+      ("fixedpoint_recip_f32_i32" "fixedpoint_recip_f64_i32" "fixedpoint_f32_i32" "fixedpoint_f64_i32") (inc (long (ni 32)))
+      ("fixedpoint_recip_f32_i64" "fixedpoint_recip_f64_i64" "fixedpoint_f32_i64" "fixedpoint_f64_i64") (inc (long (ni 64)))
+      ("ro_Wextend8" "ro_Wextend16" "ro_Wextend32" "ro_Wextend64" "ro_Xextend8" "ro_Xextend16" "ro_Xextend32" "ro_Xextend64" "ro_Xextend128")
       (ni 4)
       "arith_extendlsl64" (bit-or 0x18 (if (.nextBoolean r) 0x20 0) (long (ni 5)))
       "barrier_op" (pick r [1 2 3 5 6 7 9 10 11 13 14 15])
@@ -198,7 +210,7 @@
       "adrlabel" (- (.nextInt r 2000000) 1000000)
       "adrplabel" (- (.nextInt r 2000000) 1000000)
       "prfop" (ni 32)
-      "mrs_sysreg_op" (pick r [NZCV TPIDR DCZID]) "msr_sysreg_op" (pick r [NZCV TPIDR])
+      "mrs_sysreg_op" (nth [NZCV TPIDR DCZID FPCR] (mod (long (swap! mrs-turn inc)) 4)) "msr_sysreg_op" (pick r [NZCV TPIDR])
       (throw (ex-info (str "no operand of the type " ty) {:asm/class :judge :none true})))))
 
 (defn- directed-int
@@ -683,7 +695,11 @@
                           (for [[l s] exclusive-pairs [kind _] pinned-kinds :when (want? l s kind) :let [d (get drawn [l s kind] 0)] :when (not= d n)]
                             [(str l "+" (name kind) "+" s) false (str d " blocks drawn, not " n)])
                           (for [[l s why] mismatched :when (want? l s why) :let [c (pair-case t seed l s why 0 (= why :address))]]
-                            (let [got (:refused (second (first (:states c))))] [(or (:insn c) (str l "+" (name why) "+" s)) (= got (refusal why)) got]))))
+                            (let [got (:refused (second (first (:states c))))] [(or (:insn c) (str l "+" (name why) "+" s)) (= got (refusal why)) got]))
+                          ;; bytes left without a value between the two are a write as well (no row of arm64's says so yet)
+                          (when (nil? insns)
+                            (let [got (:refused (run-each ['((let (tmp 0) (reserve-load u64 relaxed 4096))) '((st-undef 4096 8)) '((let (tmp 1) (reserve-store u64 relaxed 4096 9)))] {:memory (byte-array mem-size)} (range 4096 4104)))]
+                              [["st-undef between" (= got (refusal :between)) got]]))))
      :status (mapv second status)}))
 
 (defn judge
@@ -790,7 +806,16 @@
      ;; the vector registers and dc zva (§47.5)
      ["qpair" "STPQi's first register stored in place of the second's" ["STPQi"] #(replaced % "STPQi" '[st T (add u64 p n)] '(st T (add u64 p n) v)) nil]
      ["dup" "a byte put in the lower half of the vector alone" ["DUPv16i8gpr"] #(replaced % "DUPv16i8gpr" '[set d] '(set d (wide u64 b))) nil]
-     ["zva" "dc zva zeroes 32 bytes, not 64" ["SYSxt"] #(update-in % [:rows "SYSxt" 0 :body] (fn [b] (vec (drop-last 2 b)))) nil]]))
+     ["zva" "dc zva zeroes 32 bytes, not 64" ["SYSxt"] #(update-in % [:rows "SYSxt" 0 :body] (fn [b] (vec (drop-last 2 b)))) nil]
+     ;; the vector moves of libc.a (CRS23 rows-arm64): the immediate's two rules apart from the shift, a high half, a lane
+     ["msl-zeros" "MOVI's MSL shifting zeros in, as LSL" ["MOVIv2s_msl"] #(replaced % "MOVIv2s_msl" '[set d] '(set d (rep32 (shl u32 k (and u32 s 31))))) nil]
+     ["bytemask-byte" "MOVID's byte put in every byte, not each bit a byte" ["MOVID"] #(replaced % "MOVID" '[set d] '(set d (mul u64 (cv u8 k) 0x0101010101010101))) nil]
+     ["high-clears" "fmov to the upper half clearing the lower" ["FMOVXDHighr"] #(replaced % "FMOVXDHighr" '[set d] '(set d (join n 0))) nil]
+     ;; FPCR read as 0 (CRS23-A8-B22): the processor's own, by the row that reads it
+     ["fpcr-upward" "FPCR read as rounding upward (RMode 1)" ["MRS"]
+      #(update-in % [:rows "MRS"] (fn [rs] (mapv (fn [r] (if (= 55840 (second (:ops r))) (assoc r :body ['(set d 0x400000)]) r)) rs))) nil]
+     ["ins-lane0" "ins of 32 bits into lane 0 whatever the index" ["INSvi32gpr"]
+      #(replaced % "INSvi32gpr" '[set d] '(set d (join (hi q) (or u64 (and u64 (lo q) 0xffffffff00000000) (cv u32 n))))) nil]]))
 
 (defn aimed-elsewhere
   "The statements of the records INSNS a mutant changed into another operation, T the table and T' the mutant's: [[RECORD WAS NOW] ...].
