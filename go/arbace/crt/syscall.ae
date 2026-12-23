@@ -452,7 +452,14 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.lseek s (fdArg a1) (conv int64 a2) (conv int (conv int32 a3)))))
       (case [9]
         (return (.mmap s a1 a2 a3 a4 (fdArg a5) a6)))
-      (case [10] ; mprotect
+      (case [10] ; mprotect: the pages' protection kept (Mem.Protect, leftovers row 53)
+        (when (!= (% a1 PageSize) 0)
+          (return (- eINVAL)))
+
+        (let [n (pageUp a2)]
+          (when (< (.Protect m a1 n a3) n)
+            (return (- eNOMEM))))
+
         (return 0))
       (case [11] ; munmap
         (when (or (!= (% a1 PageSize) 0) (== a2 0))
@@ -1959,9 +1966,16 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
 
       (.Unmap (.-M s) addr size)
       (.Map (.-M s) addr size false "mmap")
+      (.protect s addr size prot)
       (return (conv int64 addr)))
 
-    (conv int64 (.Mmap (.-M s) addr size))))
+    (let [a (.Mmap (.-M s) addr size)]
+      (.protect s a size prot)
+      (conv int64 a))))
+
+(go/method protect "protect gives a mapping just made its protection prot when that is not read-write (Mem.Protect: leftovers row 53).\n" [^{:tag (* Sys)} s ^uint64 a ^uint64 size ^uint64 prot]
+  (when (or (== (bit-and prot 7) 0) (== (bit-and prot 2) 0))
+    (.Protect (.-M s) a size prot)))
 
 
 (go/method mmapFile "mmapFile is mmap of the file open as fd (queue 550: SQLite's WAL index, its -shm file mapped MAP_SHARED), as Linux
@@ -1997,13 +2011,15 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
               (.Unmap (.-M s) a size)
               (set! a (.Place (.-M s) addr size)))
             (.MapFile (.-M s) a b (not write) "mmap")
+            (when (== (bit-and prot 7) 0) ; PROT_NONE: no access
+              (.Protect (.-M s) a size prot))
             (return (conv int64 a))))
 
         (when (!= err syscall/ENOSYS)
           (return (eno err))))
 
       ;; no host mapping: a copy of the file's bytes
-      (let [a (.mmap s addr length prot (bit-or (bit-and flags 0x10) 0x22) -1 0)]
+      (let [a (.mmap s addr length 3 (bit-or (bit-and flags 0x10) 0x22) -1 0)]
         (when (< a 0)
           (return a))
 
@@ -2012,6 +2028,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
           (.Unmap (.-M s) (conv uint64 a) size)
           (return (eno err)))
 
+        (.protect s (conv uint64 a) size prot)
         a))))
 
 
