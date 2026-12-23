@@ -1350,3 +1350,57 @@ Reviews by non-authors: A1 twice, A2 with A7 twice, A3 with A6 and A8, A5 twice.
 At the landing, amd64: asm-sample 244 judged, 0 failed, on the tree merged with main; before that merge libc.a whole, the compile check of 17 namespaces, asm-amd64-meaning (9,716 states, 0 differ, 26 controls), asm-flat's sample and asm-flat-amd64, 0 failed in each. Not run: x86i-check whole with --record, and arm64's meaning step on the Mac at this head (owed with the final proofs).
 
 Licenses: test/core/kernel/mach-amd64-musl.s holds the compiled bytes of seven of musl 1.2.6's functions, from the libc.a of Alpine's musl-dev 1.2.6-r7 (SHA-256 35ca98213a94cd3cb48d303ddfc6a784692fdcfc6c4eddf9823e7983f2b01cc8); LICENSE.md's musl section names the file, and Lynn Ochs's notice for qsort.
+
+## 2026-12-23 02:05 UTC: clj-left-3-1222 and store-summaries-design-1222 land
+
+- **clj-left-3-1222** (762ade1fb): pyi's words for two errors are CPython's: `f"{1:zz}"` says "Unknown format code 'z' for object of type 'int'", `int(1, 2, 3)` "int expected at most 2 arguments, got 3" (leftovers row 31). The texts were read in CPython 3.14.10's pinned source; the program was then run under the pinned CPython 3.14.10 here, its ten lines equal and its status 0. Ten rows of go/arbace/py/messages_own_test.ae, five of them failing before, two mutants caught. SPEC §19.3, §19.8 and §23.14 name OCaml's effects as the one exception to 704-1 (b), the user's ruling of 2026-12-22 21:29 UTC. pyi's own whole checks are owed with the final proofs.
+- **store-summaries-design-1222** (b2a054d4a): doc/core/STORE-SUMMARIES.md, a design with measurements for whole-program summaries of the unit store (CR6-S7 to S26); nothing is built. The user placed the building after the present goal: first the final proofs, then the store on, then this. Its main finding: with every function kept, C's stages still walk the unit again and again, so one index a run comes before the summaries. Its decisions (§8, SS-D1 to D5) are the user's, none ruled.
+
+## 2026-12-23 02:15 UTC: crs23-a4-1222 lands: class files on the core and back (CRS23 A4)
+
+A class file is read into one unit of the core and printed back to the same bytes (doc/core/SPEC.md §43, arbace.kernel.jvm, over repr/jvm's symbolic layer): each instruction an operation, jumps and exception tables by label, members by name, the producer's own choices (the constant pool's order, the bootstrap methods' numbers) kept as data. A method that has no form there (subroutines entered in ways a region cannot hold, a frame missing at a branch's target) is kept whole, by name and with its reason.
+
+- Measured by the author on the frozen jar of arbace-for-java-26-v4: 5,781 of 5,781 classes byte for byte, 24,565 methods as regions, 0 kept there. jvm-sample at the landed head: 223 judged, 0 failed (22 methods kept, 38 controls, 112 changed units).
+- The check of a unit (bin/core-kernel, the passes for a class file's unit, the judges) refuses by name what would print a class that lies: a missing key, a local past the frame, parameter attributes that no longer fit the descriptor. What it cannot see is listed in §43.3.
+- The passes ask the class file's check for a class file's unit alone: C's setjmp is a capture without a tag, which control's check refuses, and flat units keep the kernel's (§34.3).
+
+Reviewed twice by a non-author: the first review's findings and the second's three MEDIUM and four LOW are cured with rows, a mutant that had survived now fails. Decisions CRS23-A4-B1 to B5 are built as recommended, not ruled. Not run again after the review's cures: the jar's whole (one shard of 40 was, 145 of 145), passes-sample with its mutants; both owed with the final proofs. Evaluation of class files is A10, which lands next.
+
+## 2026-12-23 02:17 UTC: js-shim-cure-1222 lands: the page shim's silent members made real or refused
+
+The review of js-shim-881-1222 found members of the page's shim that answered without doing what they say. js-shim-cure-1222 (411e34c81) makes each real or refuses it by name, with rows that see it: test/core/kernel/js-run-shim-results.edn has four new rows (js/fs, node-api, node-rejection, wasm-api), each equal on jsi and on its compiled twin.
+
+Run here at the merge with main: bin/jsi shim --check 49 rows pass, 111 controls held; js-run-hosts 13 rows equal; page --check 5 pass, 18 controls, and its samples; wasm --check 113 rows pass, 8 controls (its record gains the row regexp-literals, which main's 3e9371b86 had added to the list and not to the record). bun --check was cut at my 50 minutes: 406 of its 407 rows pass, about 520 of its controls ran and held; it is owed whole with the final proofs.
+
+The one row that failed, own/bun-fetch-backpressure, failed on main's Bun too: at a load of 40 to 60 on 64 processors 4 of 5 runs of main's build and 3 of 5 of the branch's gave "2 connection". The program waited 60 ms from the request for a body that the origin writes in 40 turns; it now waits until the origin has written it, then the 60 ms. 20 of 20 runs pass at the same load, ten on each build.
+
+Decisions D1 to D8 of the branch's report are built as recommended, not ruled.
+
+## 2026-12-23 02:26 UTC: mc-bound-sets-1222 lands, and the managed compilers' key names the unit store
+
+- **mc-bound-sets-1222** (36e38a66e): the compiled mixed programs record, for Scheme and OCaml as for JavaScript, which functions were never entered, not only how many (trio, quartet; test/core/bound/compiled.edn). A function compiled under its neighbour's number is found though the count is the same. Two controls a side, scheme-shifted and ocaml-shifted. The sets were recorded on arm64 and hold on amd64 as they stand. duo's sets stay in the facts, a leftovers row.
+- **A fault of main, found by this run.** The list :managedc in test/gate/steps.edn, which the step's inputs and the key of the kept compiled programs share, did not name three files the compilers load since unit-stores-1222: arbace/kernel/store.ae, managedstore.ae and arbace/build/running.ae. A change of one would have kept an old program under its key. They are in the list now; the closure of the four targets is covered (35 files with Haskell's target, whose one file more comes with Haskell's compiled side).
+
+bin/core-kernel bound-build --compiled passed, and bound-sample compiled had every case, control and mutant right but that list's; the list's own check was run again after the cure, the rest not.
+
+## 2026-12-23 02:28 UTC: c-order-core-1222 lands: C's plain scalar operands in gcc's order
+
+C leaves the order in which `g + f()` reads g and calls f open. The user ruled on 2026-12-22 (21:29 UTC) that ci, cgo and c2r follow gcc's order for plain scalar operands. c-order-core-1222 (953d113df, the Mac) builds it where it belongs, in ci's builder (arbace/c/build.ae) and in the structured core's own order (arbace.kernel.cstruct), which cgo and c2r follow.
+
+- What gcc 15.2 does was asked, not remembered: four rounds of small programs run here at -O0 and -O2 (data/c-order-core-cure in the queue). A variable is read after a call beside it (`g + f()` 103), a real call result first where the variable is wider (`gd() + z` 4), an assignment's place before its value, a compound assignment's after; a variable length array's size and a comma's left part go before the other operand; compared pointers are swapped as gcc swaps them.
+- Rows: test/c/run/operand-order.c, place-order.c and size-order.c, cstruct-order.c; controls late-mark, cx-late and place-late.
+- **The named limit** (doc/c/SPEC.md §13.3, each line with gcc's answer beside it): what gcc regroups (`g * 2 * f()`, `-g + f()`), and a comma beside an operand that is not a plain scalar variable (six lines, `h() + (f(), g)` among them). gcc moves the comma's left part before the whole other operand there; the core would need a mark of its own.
+
+Reviewed by a non-author; its one MEDIUM (compared pointers read too early beside a comma) is cured with three rows. The proof at 953d113df: ci on the three programs, cstruct-sample, cgo-sample and c2r-sample on the order programs, the compile check of 91 sources, all without a failure; at the landing cstruct-sample and cfacts again. Owed with the final proofs: the records over the run corpora (the review counted 34 units whose text changes, and the later rounds move more), cgo-controls and c2r-controls whole.
+
+## 2026-12-23 02:32 UTC: leftovers-last-1222's second half lands
+
+Four more rows of the leftovers list (5067dc4ff; the first half landed on 2026-12-22):
+
+- **A Wasm module that does not instantiate** (row 40): its later rows, and those of the modules that import it, fail by name and are not run against what is not there. wasm-flat-failed.wast's 15 verdicts are wai's.
+- **A closure called once from inside another closure** (row 28) is compiled by managedc: it is written in place only where its call runs in the code that makes it. Every case taken now was refused before; five units printed the same Go byte for byte.
+- **a64i's and x86i's judges** (row 38): a control must find its fault by the fault's own kind of difference; a timeout, a crash or a lockstep that did not run fails it.
+- **bin/jrt test** prints one package's module with \`--package P\` and one file a package. The whole module was not printed: it had written nothing after 15 minutes at 5.5 GiB, and what it needs is not known.
+- The gate's tests declare what those of this branch and of row 27 read. gate-reads-test still finds 513 undeclared reads of other tests (measured on 3417ee57d): gate-reads-1223 is at work on them.
+
+Reviewed by a non-author on the Mac without a finding: programs with a nested closure run never, once, twice and later give the evaluator's output; on the arm64 processor 100 of 100 controls of a64i fail as they must over the 46 programs they name, and bin/jrt test --arch arm64 --package expat passes. Owed with the final proofs: core-wasm-flat and core-managed-compile whole with their controls and mutants, and bin/pyi runtime from-source on the gate's executable.

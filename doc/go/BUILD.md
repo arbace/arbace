@@ -61,11 +61,15 @@ DIR/
   rule applies. The program has no dependencies outside the module and the standard library
   (`GOPROXY=off`; no `go.sum`). (Amendment B1, accepted 2026-10-08, folded into SPEC §4.1
   and §4.2.)
+- **One package file a package.** The one at `go/PATH.ae`; another that gives the same path (`go/arbace/hscompiled.ae`, a file of
+  `arbace/hs` that one script prints into its own copy) is left out and named on stderr, and two of which neither stands there are an
+  error. `test/gate/go-packages-test.bash` holds the list of such files, and every embedded file to its place and digest.
 - **Other and embedded files** (`:other-files`, `:embed-files`, SPEC §9.5-9.6): with no
   original package directory, they live in the package's forms directory, the package file's
   path without `.ae` (`go/example_com/multi/greet/banner.txt`); embedded files are checked
   against the SHA-256 the forms record. (Amendment B2, accepted 2026-10-08, folded into SPEC
-  §9.5, §9.6 and §12.4.)
+  §9.5, §9.6 and §12.4.) An embedded file kept elsewhere in the checkout has its path there as the
+  entry's third element (`js/bun/test.ts`), read when none is beside the forms.
 - **Data directories** (amendment M5 of J2G-SPEC §16, accepted 2026-10-09). A directory under
   `DIR/go` holding a file `.build-go-data` holds data, not forms: its `.ae` files (and those of its
   subdirectories) are not read as Go forms. `bin/j2g --program` marks so the main package's

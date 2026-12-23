@@ -67,7 +67,8 @@
       k)))
 
 (defn- finish!
-  "The pins (or the oracle's entries) not taken yet, at their indices."
+  "The pins (or the oracle's entries) not taken yet, at their indices. A pin is the pool's spelling, no condition: one that the
+  pool has passed, or does not reach, gives way, and what the entries taken refer to is put where the pool stands."
   [st]
   (if-let [o (:oracle st)]
     (loop []
@@ -77,10 +78,13 @@
           (.add ^java.util.ArrayList (:learned st) [k a])
           (alloc-raw! st a k)
           (recur))))
-    (doseq [[k e] (sort-by key (:pins st))]
-      (when-not (.containsKey ^java.util.HashMap (:index st) e)
-        (when (not= k (aget ^longs (:next st) 0)) (fail "pin " k " where the pool is at " (aget ^longs (:next st) 0)))
-        (alloc-raw! st e k)))))
+    (do (doseq [[k e] (sort-by key (:pins st))]
+          (when (and (= k (aget ^longs (:next st) 0)) (not (.containsKey ^java.util.HashMap (:index st) e)))
+            (alloc-raw! st e k)))
+        (loop [i 0]
+          (when (< i (.size ^java.util.ArrayList (:entries st)))
+            (doseq [c (sym/children (second (.get ^java.util.ArrayList (:entries st) (int i))))] (put! st c))
+            (recur (inc i)))))))
 
 (defn- full-entry [^java.util.HashMap index e]
   (let [ix (fn [x] (or (.get index x) (fail "no index for " (pr-str x))))]
@@ -289,6 +293,19 @@
       (and (= ns 0) (< nl np (+ nl 4)) (= locals (subvec prev 0 nl))) :chop
       :else :full)))
 
+(defn- check-kind
+  "A stated frame's KIND can hold the frame: what the kind leaves unsaid is what the frame before says."
+  [kind prev locals stack ^long delta l]
+  (let [np (count prev) nl (count locals) same? (= locals prev) empty? (zero? (count stack)) one? (= 1 (count stack))]
+    (when-not (case kind
+                :same (and same? empty? (< delta 64)) :samex (and same? empty?)
+                :same1 (and same? one? (< delta 64)) :same1x (and same? one?)
+                :append (and empty? (< np nl (+ np 4)) (= prev (subvec locals 0 np)))
+                :chop (and empty? (< nl np (+ nl 4)) (= locals (subvec prev 0 nl)))
+                :full true
+                false)
+      (fail "the frame at " l " cannot be of the kind " (pr-str kind) ": its locals " (pr-str locals) " and stack " (pr-str stack) " after the locals " (pr-str prev)))))
+
 (defn- lower-frames [st ctx frames]
   (let [pcf (:pc ctx)
         lv #(lower-vt st pcf %)]
@@ -296,6 +313,8 @@
       (if-let [[l locals stack kind] (first fs)]
         (let [pc (long (pcf l))
               delta (- pc prev-pc 1)
+              _ (when (neg? delta) (fail "frames out of order"))
+              _ (when kind (check-kind kind prev locals stack delta l))
               kind (or kind (canonical-kind prev locals stack delta))
               f (case kind
                   :same [:same delta]
@@ -305,7 +324,6 @@
                   :chop [:chop (- 251 (- (count prev) (count locals))) delta]
                   :append (into [:append (+ 251 (- (count locals) (count prev))) delta] (map lv) (subvec locals (count prev)))
                   :full [:full delta (mapv lv locals) (mapv lv stack)])]
-          (when (neg? delta) (fail "frames out of order"))
           (recur (next fs) locals pc (conj out f)))
         out))))
 
@@ -359,7 +377,9 @@
       ConstantValue [(p (first items))]
       (Signature SourceFile ModuleTarget CompilationID SourceID) [(u8 (first items))]
       (NestHost ModuleMainClass) [(cl (first items))]
-      (ModuleResolution Synthetic Deprecated SourceDebugExtension CharacterRangeTable) items
+      (ModuleResolution Synthetic Deprecated SourceDebugExtension) items
+      ;; the end a label after the range's last instruction, the file's end_pc its last byte
+      CharacterRangeTable (if pcf (mapv (fn [[s e & xs :as r]] (if (symbol? s) (into [(pcf s) (dec (long (pcf e)))] xs) r)) items) items)
       (Exceptions NestMembers PermittedSubclasses) (mapv cl items)
       ModulePackages (mapv #(p [:package %]) items)
       InnerClasses (mapv (fn [[i o n a]] (let [i (cl i) o (opt cl o) n (opt u8 n)] [i o n a])) items)
@@ -421,6 +441,7 @@
         choices (into {} (map (fn [[h & xs]] [h xs])) (rest (find-section sections 'choices)))
         pins (into {} (map vec) (get choices 'pins))
         order (or (seq (get choices 'method-order)) (javac-order hdr methods attrs))
+        _ (when-not (= (sort order) (range (count methods))) (fail "the method-order " (pr-str (vec order)) " is no order of " (count methods) " methods"))
         st (pool-state pins oracle)
         {:keys [minor major magic access this super interfaces]} hdr]
     ;; phase 0: the entries nothing refers to, before the code (javac's class references of constant expressions:
