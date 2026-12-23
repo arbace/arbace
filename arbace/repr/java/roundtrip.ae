@@ -102,10 +102,26 @@
                 :when (and (.isFile f) (str/ends-with? (.getName f) ".ae"))]
             (str (.relativize (.toPath base) (.toPath f)))))))
 
+(defn- unit-form?
+  "Is `x` a converted file's unit form: a Java file's `(in-ns 'p)` (the unnamed package's `(in-ns '_)`), a module's
+  `(defmodule m ...)`, a package's namespace file's `(ns p)`? The reader writes one for every file (queue 871, item
+  324, ruled by the user 2026-12-21)."
+  [x]
+  (and (seq? x) (contains? '#{in-ns ns defmodule} (first x))))
+
+(defn- unit-forms?
+  "Do the forms of converted text `t` hold a unit form (unreadable text holds none)? A top-level form starts a line
+  (the converter's layout, an in-ns with metadata too), so a line starting one is enough; else the forms are read."
+  [^String t]
+  (boolean (or (re-find #"(?m)^\((?:in-ns |ns |defmodule )" t)
+               (some unit-form? (try (pr/read-all t) (catch Throwable _ nil))))))
+
 (defn compare-forms
   "{path {:ae :pass|:fail :forms :pass|:fail|:missing :why s}} for the files of F1. A converted file with no forms
   after its header is no reading (a read that died as it wrote it), equal to nothing, F2's empty one included
-  (queue 871, after-tag 215: two empty sides never compare equal)."
+  (queue 871, after-tag 215: two empty sides never compare equal). So is a side without its unit form (queue 871
+  (c)'s guard, item 324: every read writes one), even with the other side equal to it: :forms-why
+  :original-no-unit or :printed-no-unit."
   [f1 f2]
   (into (sorted-map)
         (for [p (ae-files f1)]
@@ -115,6 +131,12 @@
                  {:ae :missing :forms :missing :why "not in F2 (no Java file printed, or not read)"}
                  (str/blank? (body-text (slurp a)))
                  {:ae :fail :forms :fail :why "no forms in F1 (an empty side: no reading)"}
+                 (not (unit-forms? (slurp a)))
+                 {:ae :fail :forms :fail :forms-why :original-no-unit
+                  :why "no unit form in F1 (in-ns, ns or defmodule, which every read writes: no reading)"}
+                 (not (unit-forms? (slurp b)))
+                 {:ae :fail :forms :fail :forms-why :printed-no-unit
+                  :why "no unit form in F2 (in-ns, ns or defmodule, which every read writes: no reading)"}
                  :else
                  (let [ta (slurp a) tb (slurp b)
                        text? (= (body-text ta) (body-text tb))
@@ -331,12 +353,19 @@
         (pmap (fn [p]
                 (let [tf (slurp (io/file full-dir p))
                       lf (io/file lines-dir p)
-                      d (if (str/blank? (body-text tf))
+                      d (cond
+                          (str/blank? (body-text tf))
                           [[] "no forms in the file of mode :full (an empty side: no reading, queue 871)" nil]
-                          (if (.exists lf)
+                          ;; (c)'s guard, item 324: every read writes a unit form
+                          (not (unit-forms? tf))
+                          [[] "no unit form in the file of mode :full (no reading, queue 871 item 324)" nil]
+                          (and (.exists lf) (not (unit-forms? (slurp lf))))
+                          [[] "no unit form in the file of mode :lines (no reading, queue 871 item 324)" nil]
+                          (.exists lf)
                           (try (diff (mapv full/strip (pr/read-all tf)) (pr/read-all (slurp lf)))
                                (catch Throwable t [[] (str "unreadable: " (.getMessage t)) nil]))
-                          [[] "no file of mode :lines" nil]))
+                          :else
+                          [[] "no file of mode :lines" nil])
                       u (pr/unit p tf)
                       jp (some-> u pr/out-path)
                       o (when jp (io/file originals jp))

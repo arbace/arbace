@@ -1755,6 +1755,8 @@
     :fn NAME :key KEY (static-key's: NAME, or [TU NAME] for a static function) :i I (among all its parameters, from 0) :name NAME :t TYPE
     :shape one of ptr-shapes, or :cause [KIND DETAIL ...] the first that forbids one, in the order §15.7.1 gives: one of the two, never both
     :borrow [KIND DETAIL ...] with a :shape, the first cause that forbids Rust's borrow though Go's pointer or slice stands; else absent
+    :obstacles #{KIND ...} beside a :borrow, every kind it rests on, at any call, by itself or through a parameter it is given from or
+      passed to: #{:two-names} alone is a parameter that Rust's Cell takes
     :null BOOL a call may give null; :write :elems BOOL written through, indexed (by it or by a parameter it is passed to)
     :length {:param I :name N [:inclusive true]} the integer parameter every moving index stays below; absent when none is known
     :least N with :elems, the elements the function's own constant indices need
@@ -2002,25 +2004,27 @@
                                                           :write (set (map (comp :key :f) (remove #(#{:read :null-test} (:use %)) us)))}]))
            ;; the shapes, down from all: a cause once found stays (the greatest fixpoint). shapes: nil, or the causes found
            ;; without Rust's demands, to add them: a parameter of a shape keeps no address, borrowed or not
+           exposed-with
+           (fn [shapes]
+             (into {} (for [[ob us] (when shapes obj-uses)]
+                        [ob (or (outside? ob)
+                                (boolean (some (fn [u] (or (exposing (:use u))
+                                                           (and (= :pass (:use u)) (let [to (passed u)] (or (nil? (p-of to)) (shapes to))))))
+                                               us)))])))
+           ;; every obstacle to Rust's borrow that a call shows by itself
+           clashes
+           (fn [exposed p {:keys [src call v]}]
+             (let [w (:write (needs (:id p))) root (:root src)
+                   others (for [[j x] (map-indexed vector (operands (:op call))) :when (not= j (:i p))
+                                :let [q (p-of [(:key p) j])] :when q] [q (source (:f call) x)])
+                   ob (when (#{:object :auto} (first root)) (second root)) in (when (= :object (first root)) (reach (:key p))) t (touchers ob)]
+               (remove nil? [(when (some (fn [[q s]] (and (= root (:root s)) (or w (:write (needs (:id q)))) (overlap? src s))) others) (found :two-names))
+                             (when (and ob (exposed ob)) (found :address-kept))
+                             (when (and in (some in (if w (:any t) (:write t)))) (found :named-by-callee))])))
            solve
            (fn [shapes]
              (loop [cause (or shapes static)]
-               (let [exposed (into {} (for [[ob us] (when shapes obj-uses)]
-                                        [ob (or (outside? ob)
-                                                (boolean (some (fn [u] (or (exposing (:use u))
-                                                                           (and (= :pass (:use u)) (let [to (passed u)] (or (nil? (p-of to)) (shapes to))))))
-                                                               us)))]))
-                     clash
-                     (fn [p {:keys [src call v]}]
-                       (let [w (:write (needs (:id p))) root (:root src)
-                             others (for [[j x] (map-indexed vector (operands (:op call))) :when (not= j (:i p))
-                                          :let [q (p-of [(:key p) j])] :when q] [q (source (:f call) x)])]
-                         (cond
-                           (some (fn [[q s]] (and (= root (:root s)) (or w (:write (needs (:id q)))) (overlap? src s))) others) (found :two-names)
-                           (#{:object :auto} (first root))
-                           (let [ob (second root) in (when (= :object (first root)) (reach (:key p))) t (touchers ob)]
-                             (cond (exposed ob) (found :address-kept)
-                                   (and in (some in (if w (:any t) (:write t)))) (found :named-by-callee))))))
+               (let [exposed (exposed-with shapes)
                      site-cause
                      (fn [p {:keys [src call] :as s}]
                        (let [id (:id p) w (:write (needs id)) el (elems? id) c (:c (:pos src)) n (:n src)
@@ -2043,7 +2047,7 @@
                                         (not (or (sure? p) (and c (integer? n) (< (long c) (long n))) (and (= {:c 0} (:pos src)) (= n :text))
                                                  (and (= {:c 0} (:pos src)) (= n :vla))
                                                  (and q (= {:c 0} (:pos src)) (not (elems? q)))))) (found :past-end))
-                             why (or why (when (and shapes used (:root src)) (clash p s)))]
+                             why (or why (when (and shapes used (:root src)) (first (clashes exposed p s))))]
                          (when why (conj why (:name (:f call))))))
                      pass-cause
                      (fn [p]
@@ -2058,6 +2062,19 @@
                  (if (= cause next-cause) cause (recur next-cause)))))
            go (solve nil)
            rust (solve go)
+           ;; all that a :borrow rests on, where it names the first: a call's own obstacles, and those of the parameters it is given from
+           ;; and passed to (the least fixpoint, sets that grow)
+           obstacles
+           (let [exposed (exposed-with go) shaped (remove #(go (:id %)) params)
+                 own (into {} (for [p shaped]
+                                [(:id p) (into (if (= :analysis-failed (first (rust (:id p)))) #{:analysis-failed} #{})
+                                               (when (rust (:id p)) (for [s (sites (:id p)) :when (and (seq (:flow p)) (:root (:src s))) c (clashes exposed p s)] (first c))))]))
+                 near (into {} (for [p shaped]
+                                 [(:id p) (concat (for [s (sites (:id p)) :let [r (:root (:src s))] :when (= :param (first r))] (vec (rest r)))
+                                                  (map :to (passes (:id p))))]))]
+             (loop [m own]
+               (let [m2 (into {} (for [[id ks] m] [id (reduce into ks (map m (near id)))]))]
+                 (if (= m m2) m (recur m2)))))
            ;; the parameter every index that is no constant stays below, of a function's own uses and of those it passes the pointer to
            ;; with it: the greatest fixpoint, :any where nothing is said yet, nil where two disagree or one is not known
            lengths
@@ -2109,4 +2126,4 @@
                                              (:elems n) (if (:write n) :slice-mut :slice)
                                              (:write n) :ref-mut
                                              :else :ref))
-                (and (nil? c) b) (assoc :borrow b))))))))
+                (and (nil? c) b) (assoc :borrow b :obstacles (obstacles id)))))))))

@@ -1,4 +1,4 @@
-// cgo's reference rungs (doc/core/SPEC.md §15.7.2): a pointer loaded on the way to the object given (&p->next->v, &p->a->b), the
+// cgo's reference rungs (doc/core/SPEC.md §15.7.3): a pointer loaded on the way to the object given (&p->next->v, &p->a->b), the
 // form cfacts read as a member of *p (its re-check, 2026-12-22). cgo prints a Go pointer only to a Go variable, so such an
 // argument, an object in crt's memory, declines the parameter whatever cfacts answers (ref-address); a parameter given a local
 // alone is printed only where it reads no member through a loaded pointer: n->next->v, one operation of two steps, leaves its

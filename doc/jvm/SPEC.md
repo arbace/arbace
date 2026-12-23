@@ -352,6 +352,93 @@ Annotations' element values, type annotations' targets, Module's and ModuleHashe
 `test/jvm/classfile-results.edn` and the classes `test/jvm/divergences-classfile.edn`. The controls compare a file's view with
 the next file's model, and its view with one instruction changed with its own model.
 
+### 7.7 The frames made (`bin/repr-jvm print --frames`)
+
+A class file of version 51 or later is verified by its frames alone (JVMS 4.10): a method with a branch or a handler and no
+`StackMapTable` is a `VerifyError`. With `--frames` (`arbace.repr.jvm.frames/with-frames`) the assembler makes the table of each
+method that needs one and whose text states none. A table the text states is kept as it is, right or wrong, and so is a class of a
+version before 51, whose verifier infers.
+
+- **The inference** is `arbace.repr.jvm.infer`'s: the kinds of the locals and of the operand stack at each block's entry, by
+  abstract interpretation to a fixpoint (JVMS 4.10.2.2). b2j types its variables with the same one (B2J.md §2); what the two
+  differ in is given to it: the join of two classes, the refusal, a `new` of a class no one has. The runtime's verifier
+  (arbace/lang/BytecodeVerifier.ae) keeps its own, so it can judge this one.
+- **Where a frame stands:** at each branch or switch target and at each handler, nowhere else. A long or a double is one item, the
+  unusable locals at the end are not stated, the kind is the shortest (§7.4). The table comes after the debug tables and before the
+  type annotations, as javac has it. An object between its `new` and its constructor is `[:uninit L]`; where no label stands at the
+  `new`, one is added (`N` and the instruction's number).
+- **A handler** has the locals that every instruction of its range has before it, and after a constructor call: a range that ends
+  with one shows its handler the object made and not made, a local no frame can use.
+- **Two classes that meet** become their common superclass; one with an interface is `Object`, which the verifier takes for any
+  interface (JVMS 4.10.1.2); two arrays meet by their components, a primitive's with another in `Object`; null gives the other.
+  The superclasses are read, in this order, from the class itself, `-cp`'s directories (`NAME.class`, or `NAME.ae` of symbolic forms)
+  and jars, and the platform's declarations (`jdk/platform/java.base.decls`, or `REPR_JAVA_PLATFORM`'s modules).
+- **Refused by name** (status 3, `:jvm.frames/refused`), never guessed:
+
+| kind | what |
+|---|---|
+| `:class` | two classes meet in a value that is read, and a superclass of one is in none of the places above. A local of such a meeting that nothing reads is unusable in the frame, which is no guess; one where a third path brings what joins them all (`Object`) is that, whatever the order of the paths |
+| `:unreached` | code no path reaches: a frame would have to be invented for it. One shape has its frame, no local and a `Throwable` on the stack: nops and an `athrow` outside every handler's range, what ASM leaves in such code's place (`:verify` where max_stack is 0, which no frame fits) |
+| `:text` | text that is not symbolic (`bin/repr-jvm read` without `--symbolic`): its tables are not made |
+| `:uninit` | a block reached with `this` initialized on one path only (a handler over the constructor's own call too); a `new` run again with its last object on the stack; a constructor called on an initialized object |
+| `:jsr` | `jsr` or `ret`, which such a class file cannot hold |
+| `:stack-height`, `:stack-kinds`, `:kinds`, `:stack`, `:locals`, `:verify`, ... | code no frame makes valid (two stacks at one place, a local read as another kind, `max_stack` or `max_locals` passed) |
+
+The inference is no verifier: an `iadd` of two references gets its frames, and the JVM refuses the class. `max_stack` and
+`max_locals` are the text's.
+
+**The check** (`bin/repr-jvm frames`, `test/jvm/frames.ae`; no JVM). Every table of the pack's class files and of the crop's
+fixtures is taken out and made again. Each made class is defined and linked by the host executable's loader, whose verifier
+must give it the verdict it gives the class with its own frames; and each made frame is held to the stated one, slot by slot. A
+difference must be in one of these classes, and their counts are the record's (`test/jvm/frames-results.edn`):
+
+| class | meaning |
+|---|---|
+| `:dead` | a local the made frame types and the stated one leaves out: javac drops a variable at its scope's end, which no instruction shows |
+| `:narrower` | a subclass of the type stated: javac states the declared type, the made frame what reaches the place |
+| `:null` | null where a class is stated: only null reaches the place |
+| `:interface` | `Object` where an interface is stated |
+| `:unused` | a stated frame where no branch and no handler goes |
+
+A frame in no class fails the check, and a fixture's frame, written by hand, must be equal. Four broken rules must be caught: a join
+that keeps the first type, a join that answers `Object`, an uninitialized object taken for null, an uninitialized `this` taken for
+an object.
+
+**Measured** (jvm-left-1223, stage 0, 2026-12-23; the last four corpora by hand, `REPR_JAVA_PLATFORM` set for the JDK's):
+
+| corpus | files | methods | frames | equal | `:dead` | `:narrower` | `:null` | `:interface` | `:unused` |
+|---|---|---|---|---|---|---|---|---|---|
+| fixtures | 52 | 56 | 119 | 119 | | | | | |
+| bytecode-check | 16 | 9 | 61 | 19 | 30 | 48 | | | 1 |
+| javac-samples-java | 63 | 33 | 197 | 119 | 97 | 23 | | 16 | |
+| java-jls | 230 | 128 | 707 | 421 | 390 | 258 | 2 | 1 | 2 |
+| javac-java.base | 7,434 | 24,202 | 102,316 | 85,822 | 15,780 | 5,699 | 2,358 | 813 | 71 |
+| javac-jdk | 2,318 | 9,689 | 40,453 | 35,292 | 5,117 | 1,388 | 700 | 201 | 4 |
+| javac-baseline | 812 | 1,849 | 7,736 | 6,577 | 1,153 | 225 | 118 | 198 | |
+| frozen-jar | 5,781 | 5,064 | 37,411 | 37,329 | 1 | 65 | 17 | | 353 |
+
+Frames are the made ones; the classes count slots (`:unused` the stated frames). No difference in no class; one method refused, the
+fixture jsr-51's `jsr`. The oracle, java 26 with `-Xverify:all` by hand, over the made classes: all 7,433 of
+java.base (patched into the running JVM's own module, which boots from them), the frozen jar's 5,781, the baseline's 812, java-jls's 230 and
+the samples' 63 link as with their own frames; of the fixtures one, of bytecode-check's five fail, with the same errors as with their own; javac-jdk's
+2,206 classes of protected packages are not established. A class made without `--frames` is a `VerifyError` there.
+
+Decisions of jvm-left-1223, built as recommended, **not ruled**:
+
+- **JVL-5. Where the inference lives.** (a) One namespace of repr/jvm, b2j its client; (b) a second one beside b2j's; (c) the
+  runtime verifier's own (`infer`), by reflection. (c) joins by loaded classes and is embedded in the executable, its members out of
+  reach on stage 0; (b) is a third inference. Built: (a).
+- **JVL-6. An option or the default.** (a) `--frames`; (b) made always. With (b) a class file that lacks a table (the
+  verifier's own tests, a mutant) would not print back to its bytes, and a printer would add what its text does not say.
+  Built: (a).
+- **JVL-7. A class not known.** (a) Refused by name where its value is read; (b) `Object`, as other assemblers fall back to. (b)
+  gives a class that fails far from its cause, or passes with a type nobody stated. Built: (a).
+- **JVL-8. Code no path reaches.** (a) Refused; (b) replaced by `nop` and `athrow`, as ASM does; (c) refused, but for the code
+  ASM has already so replaced, whose frame its instructions say. (b) changes the instructions the text states; without (c) most
+  classes of the frozen jar that a `recur` ends are refused. Built: (c).
+- **JVL-9. The frames are the paths' types, not the declared ones.** (a) What reaches the place (`:narrower`, `:dead`); (b) javac's,
+  from `LocalVariableTable` where there is one. The verifier takes both; (b) would depend on a debug attribute. Built: (a).
+
 ## 8. The format checks (JV3)
 
 A third reading of the same forms (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV3"): `arbace.repr.jvm.checks`,

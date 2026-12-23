@@ -1,4 +1,4 @@
-// cgo's reference rungs (doc/core/SPEC.md §15.7.2), from the review of refs-go-1222: a chain of 20 functions, each given two objects, the first object's address also kept: each round of cgo's
+// cgo's reference rungs (doc/core/SPEC.md §15.7.3), from the review of refs-go-1222: a chain of 20 functions, each given two objects, the first object's address also kept: each round of cgo's
 // decline loop finds one more object in crt's memory (every parameter so given is declined at once, crt-declines: two rounds)
 #include <stdio.h>
 struct s { int v; };

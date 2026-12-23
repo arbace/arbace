@@ -1,4 +1,4 @@
-// cgo's reference rungs, step 2 (doc/core/SPEC.md §15.7.2, refs-go-1222): :out, and :ref and :ref-mut to a scalar, printed as
+// cgo's reference rungs, step 2 (doc/core/SPEC.md §15.7.3, refs-go-1222): :out, and :ref and :ref-mut to a scalar, printed as
 // Go's *T of the caller's Go variable. Each parameter's answer (core.cfacts' form) beside it.
 #include <stdio.h>
 

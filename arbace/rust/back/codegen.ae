@@ -1073,9 +1073,19 @@
                                                           (empty? rs) (into out (runs pos n))
                                                           :else (let [[off tid] (first rs)]
                                                                   (recur (+ off 8) (rest rs)
-                                                                         (cond-> out (> off pos) (into (runs pos off)) true (conj [:ptr tid]))))))
+                                                                         (cond-> out (> off pos) (into (runs pos off)) true (conj [:ptr tid off]))))))
                                                  tys (mapv (fn [x] (if (= :ptr (first x)) 'ptr (first x))) segs)
-                                                 vals (mapv (fn [x] (if (= :ptr (first x)) ['ptr (alloc-sym! (second x))] [(first x) (second x)])) segs)]
+                                                 ;; (static-literal's SL-D4: a pointer into its allocation, the offset its bytes hold, CTFE's Pointer
+                                                 ;; offset, `getelementptr inbounds (i8, ptr @a, i64 OFF)` as const_alloc_to_llvm's scalar_to_backend
+                                                 ;; adds it; it was dropped, the pointer its allocation's start. Fault rf-ptr-offset: dropped)
+                                                 addend (fn [off] (reduce (fn [acc i] (+ (* acc 256) (Integer/parseInt (subs bs (* 2 (+ off (- 7 i))) (+ 2 (* 2 (+ off (- 7 i))))) 16)))
+                                                                          0N (range 8)))
+                                                 vals (mapv (fn [x] (if (= :ptr (first x))
+                                                                      (let [p (alloc-sym! (second x)) d (addend (nth x 2))]
+                                                                        ['ptr (if (or (zero? d) (static-fault? "rf-ptr-offset")) p
+                                                                                (list 'getelementptr :inbounds 'i8 ['ptr p] ['i64 (as-num (sext-const 64 (biginteger d)))]))])
+                                                                      [(first x) (second x)]))
+                                                            segs)]
                                              (vswap! gl assoc-in [:statics sy]
                                                      ;; (queue 566: one pointer alone is that value, const_alloc_to_llvm's single chunk:
                                                      ;; `_rust_extern_with_linkage_getrandom = internal global ptr @getrandom`)

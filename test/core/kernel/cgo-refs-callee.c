@@ -1,4 +1,4 @@
-// cgo's reference rungs (doc/core/SPEC.md §15.7.2): the rounds' order. g reads a chain through its printed parameter (machine,
+// cgo's reference rungs (doc/core/SPEC.md §15.7.3): the rounds' order. g reads a chain through its printed parameter (machine,
 // so declined); f, whose own parameter is printable, is left machine in the first round only by its call of g, and is printed
 // again (f.p); h is called by main beside f (the review rv-refs-go-2's rv-order.c, L1).
 #include <stdio.h>

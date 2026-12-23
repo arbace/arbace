@@ -125,6 +125,7 @@
             [arbace.kernel.cgo.census :as census]
             [arbace.kernel.cgo :as cgo]
             [arbace.kernel.cfacts :as facts]
+            [arbace.kernel.c2r.refs :as refs]
             [arbace.repr.c.host :as host]
             [arbace.c.build :as build]
             [arbace.c.check :as chk]
@@ -210,6 +211,11 @@
 ;; test/core/kernel/c2r-controls.c and refused by the judge it names (bin/lib/core/c2r's c2r_faults)
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [nm] (= fault nm))
+
+;; the reference rungs (K2-Q8 (a), SPEC §15.7.2; arbace.kernel.c2r.refs): C2R_REFS=1 prints them; off, today's text byte for byte
+(def ^:dynamic *refs* (= "1" (System/getenv "C2R_REFS")))
+(def ^:private refs-rounds 40)
+(def ^:dynamic *declined* {})   ; the parameters a printing of the program refused, [FN I] -> why (translate-program)
 
 (def ^:dynamic *wrap* :method)   ; SPEC §15.3 (K2-Q3): wrapping_*; :widen (C2R_WRAP=widen) the casts through a wider type, the run judge's interim (G1)
 
@@ -983,6 +989,7 @@
 (defn- cnd "v as a Rust bool." [v]
   (cond
     (= 'bool (:t v)) (:e v)
+    (:rv v) (refs/truth v)
     (vec-t? (:t v)) (machine! :vector "a vector as a condition")
     (va-t? (:t v)) (machine! :va "a va_list as a condition")
     (f80-t? (:t v)) (list '! (:e (f80-rel '== v f80-zero)))
@@ -1429,7 +1436,7 @@
   literal, named in the order of their first use), the pointer `&raw const c2r_str_N as T` (G2 and G3 closed: rust-front runs it)."
   [v t]
   (let [;; a wide string (L\"..\", u\"..\", U\"..\": 20010325-1) its units, a static [T; N] of its element type
-        s (if (vector? (:str v)) [:w (:et v) (conj (:str v) 0)] (str (:str v) "\u0000"))
+        s (cond (vector? (:str v)) [:w (:et v) (conj (:str v) 0)] (:chars v) [:chars (str (:str v) "\u0000")] :else (str (:str v) "\u0000"))
         strs (:strs *p*)
         sym (or (some (fn [[b y]] (when (= b s) y)) @strs)
                 (let [y (own-name "str" [(count @strs)] (map second @strs))]
@@ -1830,6 +1837,14 @@
   [base]
   (let [n (:n (swap! *f* update :n inc))] (symbol (str "c2r_" base n))))
 
+(defn- tls!
+  "An object of thread storage (`_Thread_local`, `thread_local`; at file scope, a block's static, an extern), meta M, named NM:
+  refused by name (SPEC §15.27, C2R-T-B1). A Rust `static mut` is one object for every thread, so each thread would read the
+  others' writes. C2R_FAULT tls-plain: printed so, plain (a compound literal's too, static-lit)."
+  [m nm]
+  (when (and (:thread_local m) (not (fault? "tls-plain")))
+    (machine! :static (str "the object of thread storage " nm ": not yet"))))
+
 (defn- label! [base] (let [n (:labels (swap! *f* update :labels inc))] (str base n)))
 (defn- use-label! [l] (swap! *f* update :used conj l) (list 'quote (symbol l)))
 (defn- label-used? [l] (contains? (:used @*f*) l))
@@ -1960,6 +1975,18 @@
 
 (declare enclose read-place block-stmts value-of-region value-of-region* effect-region stmt-forms init-value fold-heads function-uses call-value*
          const-init? bare-addrs compound-lit)
+
+(declare place-of)
+(defn- refs-env
+  "What arbace.kernel.c2r.refs takes of the printer: the function's state, and the printer's functions it calls."
+  []
+  {:f *f* :plan (:refs *p*) :prod *prod* :cons *cons* :rtype rtype :to-int to-int :fresh! fresh! :in-unsafe in-unsafe :place-of place-of
+   :read-place read-place
+   ;; a compound literal as the value it is (its consumers' loads)
+   :literal (fn [op args] (binding [*cons* (assoc *cons* (first (results op)) [["flat.load" 0]])] (compound-lit op args)))
+   ;; a string literal as an array of C's char: a wide one's its units, a char's c2r_rt::chars of its bytes when char is signed
+   :chars (fn [v] (if (or (vector? (:str v)) (:uchar *p*)) (nth (second (:e (str-ptr v (str-type v)))) 2)
+                    (nth (second (:e (str-ptr (assoc v :chars true) (str-type v)))) 2)))})
 
 (defn- addr-form
   "A pointer value's or a constant's address as usize (§15.3: pointers compared and subtracted as addresses, r02's spelling); a
@@ -2145,6 +2172,7 @@
                                  v (when-not own (get (:vars *p*) nm))]
                              (when-not (or (:file-scope e) (extern-obj? e)) (machine! :static (str "the block-scope static " nm)))
                              (when (:register (:m e)) (machine! :asm (str "the global register variable " nm)))
+                             (tls! (:m e) nm)
                              (let [t (ct (or (:t e) (:c.type (attrs op))))
                                    ;; K3-S7: an array the unit defines later, named where only its declaration of no size is in
                                    ;; scope (`extern const char hex[]; .. hex[i] .. const char hex[] = "..";`): the definition's type
@@ -2214,7 +2242,7 @@
                                  (list 'as (:e (to-int i 'i64)) 'usize))]
                         (let [e {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
                                  :fx (fx arr i)
-                                 :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr))
+                                 :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr)) :union (:union (:arr arr))
                                  :vix (or (nil? (:c i)) (:vix (:arr arr)))}]
                           ;; item 481's last commit: an element of a value's array (:rvalue) a value too; no place op
                           ;; consuming it, read
@@ -2239,7 +2267,7 @@
                      (if (:p v)
                        (let [m (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit)
                                         ;; (:uw: unsafe for the unions on its way alone; :um: their members, the S check's)
-                                        union (assoc :unsafe true :uw (boolean (or (:uw v) (not (:unsafe v)))))
+                                        union (assoc :unsafe true :union true :uw (boolean (or (:uw v) (not (:unsafe v)))))
                                         um? (update :um (fnil conj []) (dot '_ f))
                                         bit (assoc :bit bit))]
                          ;; item 481's last commit: a member of a value's member (`mk(a).p.x`) no place op consumes: read, as
@@ -2335,6 +2363,8 @@
     (when (vector? t) (machine! :aggregate "an array value"))
     (cond-> {:e (cond ;; a va_list read as a value: its clone (§15.3's variadics; a decayed one too, item 423)
                       (va-t? t) (cond-> (list '.clone (:p p)) (:unsafe p) in-unsafe)
+                      ;; (SPEC §15.7.2) behind a `&Cell<T>`
+                      (:cell p) (list '.get (:p p))
                       ;; a volatile object's: core::ptr::read_volatile (a bit-field's of its unit, or of its run when it has none)
                       (unit? p) (in-unsafe (list (:vget (:bit p)) (list 'core.ptr/read_volatile (unit-ptr p 'const))))
                       (:vol p)
@@ -2392,6 +2422,7 @@
                       (if (:bit p) (list (:set (:bit p)) (list 'core.ptr/read_volatile (volatile-of p 'const)) e) e))
                 (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
                 (:bit p) (list '= (:p p) (list (:set (:bit p)) (:p p) e))
+                (:cell p) (list '.set (:p p) e)
                 :else (list '= (:p p) e))
         f (if (and (:sbase p) (fault? "static-write")) (list 'let '_ e) f)   ; C2R_FAULT: a static mut's write dropped
         ;; a whole assignment to a member of a union, through members alone, is safe in Rust (the Reference, "Unions": no read, and
@@ -2429,8 +2460,9 @@
 (defn- store
   "The statements setting place p to value v (converted to its type), and the value (when used)."
   [p v used]
-  (mark-mut! p)
-  (let [t (:t p)
+  (let [p (if (:refs *p*) (refs/stored (refs-env) p) p)
+        _ (mark-mut! p)
+        t (:t p)
         rt (place-r p)
         _ (when (vector? rt) (machine! :aggregate "an array stored whole"))
         ;; a VaList stored (va_copy's rules too, a call since queue 874: builtin-value, item 423): into a va_list object of the function's own (818's
@@ -2454,7 +2486,7 @@
     (wrap (cond
       vptr {:stmt (vptr (:e v))}
       used
-      (if (and (symbol? (:p p)) (not (:unsafe p)) (not (:vol p)))
+      (if (and (symbol? (:p p)) (not (:unsafe p)) (not (:vol p)) (not (:cell p)))
         {:e (list 'do (list '= (:p p) (:e v)) (:p p)) :t rt :fx true}
         (let [tmp (fresh! "t")]
           ;; a bit-field's value is the field's after the store: its low bits, read back
@@ -2469,10 +2501,11 @@
   [p & [force]]
   (if-not (or (:fx p) force)
     [nil p]
+    (or (when (:refs *p*) (refs/bind-place (refs-env) p))
     (let [q (fresh! "q")
           f (list '&raw 'mut (:p p))]
       [(list 'let q (if (:unsafe p) (in-unsafe f) f))
-       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))])))
+       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))]))))
 
 (defn- bind-value
   "Item 481's last commit (the re-check's finding 1): a value with effects bound first (`let vN = v;`), as gcc 15.2 and ci
@@ -2508,6 +2541,7 @@
   as gcc 15.2 and ci (`a[ix()] += f()`: f, then ix). C2R_FAULT update-late: the value where the update reads it, after
   the place and its read (before the commit)."
   [op p v used]
+  (when (:refs *p*) (refs/stored (refs-env) p))
   (mark-mut! p)
   (let [[vpre v] (if (fault? "update-late") [nil v] (bind-value v))
         [pre p] (bind-place p)
@@ -2762,7 +2796,8 @@
         ;; 818-D1: a C function's long double parameter or result is x87's in the psABI's classes, no Rust type's
         _ (when (and (not own) (some #(#{:ldouble :float64x :complex} (:k (ct %))) (cons (:ret ft) (:params ft))))
             (machine! :wide (str "a long double or complex value to or from the C function " cname)))
-        [forms binds bound] (bound-args args params nil own)
+        [forms binds bound] (or (when (:refs *p*) (refs/call (refs-env) op args (fn [i v] (arg-for v (get params i) own))))
+                                (bound-args args params nil own))
         ;; a shim function's name is c2r's (its extern item as it is: :c2r), but an external shimmed one's its C symbol
         ours? (boolean (and sh (not= sh cname0)))
         f (cond own (get (:rname *p*) cname) ours? (symbol cname) :else (ext-name cname))
@@ -3380,7 +3415,9 @@
   [op]
   (let [n (oname op) a (attrs op) args (if (= n "place.ref") [] (mapv take-val (operands op)))
         y (second args)]
-    (if (and (#{"num.arith" "num.cmp"} n) (:c.late a) (= 2 (count args)) (or (:fx y) (:fx (first args))) (nil? (:c y)))
+    (if (and (#{"num.arith" "num.cmp"} n) (:c.late a) (= 2 (count args)) (or (:fx y) (:fx (first args))) (nil? (:c y))
+             ;; (SPEC §15.7.2: a reference has no value to name; one compared with null is not read late)
+             (not-any? :rv args))
       (let [s (fresh! "a")
             r (op-value* op [(first args) (assoc y :e s :fx false)])]
         (assoc r :e (list 'do (list 'let s (untyped-e y)) (:e r)) :fx true))
@@ -3388,8 +3425,10 @@
 
 (defn- op-value*
   [op args]
-  (let [n (oname op) a (attrs op)]
-    (case n
+  (let [n (oname op) a (attrs op)
+        rv (when (:refs *p*) (refs/value (refs-env) op args))]
+    (case (if rv "ref" n)
+      "ref" rv
       "core.lit" (let [t (:c.type a) t (if (and (map? (un t)) (:k (un t))) t (:c.lit-type a))
                        c (when-not (cplx-t? (scalar-t t)) (lit-const op))]
                    (cond
@@ -3458,7 +3497,11 @@
                           h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) '+)
                           [p i] (if (ptr-t? (:t x)) [x y] [y x])]
                       (when-not (ptr-t? (:t p)) (machine! :pointer "an offset of no pointer"))
-                      {:e (offset-form p i h) :t (rtype (:c.type a)) :fx (fx x y)})
+                      ;; a constant address moved by a constant (C23 6.6p9: `(int[]){10, 20, 30} + 1`, `a3 + 1`): an address constant,
+                      ;; a static's initializer may hold it (§15.26, SL-D4). C2R_FAULT caddr-offset: the count dropped there
+                      (if (and (:caddr p) (some? (:c i)) (not (:fx p)))
+                        {:e (if (and (fault? "caddr-offset") (nil? (:cname @*f*))) (:e p) (offset-form p i h)) :t (rtype (:c.type a)) :caddr true}
+                        {:e (offset-form p i h) :t (rtype (:c.type a)) :fx (fx x y)}))
       "flat.ptr-diff" (let [[x y] args
                             t (scalar-t (:c.type a))
                             sz (long (rsize (:ptr (:t x))))
@@ -3875,7 +3918,8 @@
       (contains? (:frames @*f*) pv) (get (:names @*f*) pv)
       (get-in a [:c.res :m :static])
       ;; a block-scope static: a static mut of the module, named by its function (§15.3), set once by its constant initializer
-      (let [;; named before any function is translated (bstatic-names: 777's M4)
+      (let [_ (tls! (get-in a [:c.res :m]) nm)
+            ;; named before any function is translated (bstatic-names: 777's M4)
             s (or (get (:bsnames *p*) pv) (machine! :shape (str "the block-scope static " nm " unnamed")))]
         ;; (queue 831's fix round, M2: its GNU attributes, a section's or `used`'s, printed on its static as a file-scope
         ;; object's are, with the attributes judge's facts: :attr-facts)
@@ -4217,19 +4261,25 @@
     {:init-list args :els els}))
 
 (defn- static-lit
-  "A function's compound literal of static storage, of C type T and Rust type R, initialized by X (init-list's): its static's name,
-  c2r_literal_FUNCTION, one an operation; nil for an automatic one. A thread's is refused. C2R_FAULT static-literal-auto: nil, a new
-  object at each evaluation."
+  "A compound literal of static storage, of C type T and Rust type R, initialized by X (init-list's): its static's name, one an
+  operation; nil for an automatic one. A function's (C23's `(static T){..}`) c2r_literal_FUNCTION; one at file scope, in a
+  static's initializer (static-form's :sname: C23 6.5.2.5p5, static storage outside a function, `static struct s *p = &(struct
+  s){..}`), c2r_literal_OBJECT (SPEC §15.26; a function and an object of one unit never share a name). A thread's is refused.
+  C2R_FAULT static-literal-auto: nil in a function, a new object at each evaluation; literal-shared: one static for literals at
+  file scope of one type and initializer; literal-zero: the file scope's static zero, its initializer dropped."
   [op t r x]
-  (let [m (cs/undatum (:c.meta (attrs op))) f (:cname @*f*) pv (first (results op))
+  (let [m (cs/undatum (:c.meta (attrs op))) f (:cname @*f*) o (when-not f (:sname @*f*)) pv (first (results op))
         bs @(:bstatics *p*)]
-    (when (:thread_local m) (machine! :compound-lit "a compound literal of thread storage: not yet"))
-    (when (and f (:static m) (not (fault? "static-literal-auto")))
+    (when (and (:thread_local m) (not (fault? "tls-plain"))) (machine! :compound-lit "a compound literal of thread storage: not yet"))
+    (when (or (and f (or (:static m) (:thread_local m)) (not (fault? "static-literal-auto"))) o)
       (or (some #(when (= pv (:pv %)) (:place %)) bs)
           (let [_ (when-not (const-init? x) (machine! :static "a static compound literal's initializer not constant"))
-                s (own-name "literal" [(str f)] (map :sym bs)) al (over-align [] t r) p (if al (field-0 s) s)]
-            (swap! (:bstatics *p*) conj {:sym s :r r :t t :pv pv :al al :ga {} :cname (str s) :place p :init (init-value t r (bare-addrs x))})
-            p)))))
+                init (init-value t r (bare-addrs x))]
+            (or (when (and o (fault? "literal-shared")) (some #(when (and (:file %) (= [r init] [(:r %) (:init %)])) (:place %)) bs))
+                (let [s (own-name "literal" [(str (or f o))] (map :sym bs)) al (over-align [] t r) p (if al (field-0 s) s)]
+                  (swap! (:bstatics *p*) conj {:sym s :r r :t t :pv pv :al al :ga {} :cname (str s) :place p :file (some? o)
+                                               :init (when-not (and o (fault? "literal-zero")) init)})
+                  p)))))))
 
 (defn- compound-lit
   "A compound literal (C23 6.5.2.5; §15.3): an unnamed object of its type, initialized by its list (init-value: designators,
@@ -4237,7 +4287,8 @@
   `return (struct A) {..}`, an assignment from one), its value, the Rust literal; else (its address taken, an array decayed,
   a member written) a Rust local of the enclosing C block (*cblock*), declared zero first in that block (`let mut clN: T =
   ZERO;`), its place `*{ clN = INIT; &raw mut clN }`: set where C evaluates it, its lifetime the block's. One of static storage
-  (C23's `(static T){..}`) a static of the module set once, as a block's static (static-lit); a thread's refused by name."
+  (C23's `(static T){..}`), or one at file scope, a static of the module set once, as a block's static (static-lit); a thread's
+  refused by name."
   [op args]
   (let [a (attrs op)
         t (:c.type a)
@@ -5234,6 +5285,7 @@
               ;; a `va_list *` parameter (818-D5): a *mut VaList
               _ (doseq [[i [p]] (map-indexed vector slots) :when (and p (va-ptr-tag? (get (va-proto t) i)))]
                   (swap! *f* update :vap (fnil conj #{}) (first (results p))))
+              _ (swap! *f* merge (refs/fn-state (:refs *p*) name (:names @*f*) params *prod* (map second (k/all-ops [op]))))
               stmts (block-stmts (remove #(= "place.param" (oname %)) ops))
               ;; a function body that is one block: its statements
               stmts (if (and (= 1 (count stmts)) (seq? (first stmts)) (= 'do (ffirst stmts))
@@ -5267,7 +5319,11 @@
                         pds params)
               pset (vec (for [d pds :when (:frame d)] (set-form {:sbase (:frame d) :unsafe true} (:sym d))))
               stmts (if (seq pset) (into pset stmts) stmts)
-              ps (mapv (fn [{:keys [pv sym type]}] [(if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type)]) pds)
+              _ (refs/check (:refs *p*) @*f* name stmts (map second (k/all-ops [op])))
+              [stmts bound-once] (if (:refs *p*) (refs/settle (:refs *p*) @*f* stmts terminates?) [stmts #{}])
+              _ (when (seq bound-once) (swap! *f* update :mut #(reduce disj % bound-once)))
+              ;; each named one's pattern and type; none for one the references drop
+              ps (mapv (fn [{:keys [pv sym type] :as d}] (or (refs/param (:refs @*f*) d ty-form (contains? (:mut @*f*) pv)) [(if (contains? (:mut @*f*) pv) (list 'mut sym) sym) (ty-form type)])) pds)
               ps (loop [ss (map-indexed vector slots) ps ps out []]
                    (if-let [[i [p pt]] (first ss)]
                      (if p (recur (rest ss) (rest ps) (into out (first ps)))
@@ -5634,7 +5690,7 @@
 (defn- static-muts
   "The file-scope statics the unit writes or lets the address of out (stored, updated, addressed, decayed into anything but an
   index): each a static mut (§15.3), the rest Rust statics."
-  [unit]
+  [unit & [lent]]
   (let [ops (vec (for [[_ o] (k/all-ops (:forms unit))] o))
         prod (into {} (for [o ops r (results o)] [r o]))
         cons (let [m (HashMap.)]
@@ -5647,7 +5703,8 @@
                    ("place.index" "place.member" "flat.decay" "num.part") (root (first (operands o)))
                    nil)))]
     (set (keep identity
-               (for [o ops]
+               ;; (lent: the addresses refs/plan gives as shared references alone)
+               (for [o ops :when (not (contains? lent (:id (k/op-opts o))))]
                  (case (oname o)
                    ("flat.store" "flat.update" "flat.addr") (root (first (operands o)))
                    "flat.decay" (when-not (every? #(= ["place.index" 0] %) (.get cons (first (results o)))) (root (first (operands o))))
@@ -5736,12 +5793,13 @@
   "A file-scope static's item, never written (a Rust static, §15.3): its initializer constant."
   [nm vs]
   (let [v (def-op vs)
+        _ (tls! (cs/undatum (get-in (attrs v) [:c.sub [1] :m])) nm)
         e (get-in (attrs v) [:c.sub [1]])
         t (:t e)
         r (rtype t)
         word (static-word nm)
         init (if (seq (regions v))
-               (binding [*f* (atom {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{} :folds (fold-heads v)})
+               (binding [*f* (atom {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{} :folds (fold-heads v) :sname nm})
                          *uses* (function-uses v)
                          *cons* (consumers v)
                          *prod* (producers v)
@@ -6154,6 +6212,12 @@
                                    (.wrapping_add p 16)))
                    "vla_size" '(pub fn vla_size [p (*mut u8)] -> usize (unsafe (.read (as (.wrapping_sub p 16) (*mut usize)))))
                    "vla_free" '(pub fn vla_free [p (*mut u8)] (unsafe (if (!= (as p usize) 0) (free p))))
+                   ;; (SPEC §15.7.2) a string literal's bytes as C's signed char
+                   "chars" '(pub const fn (chars (const N usize)) [s (& [u8 N])] -> [i8 N]
+                              (let (mut r) (:repeat 0 N))
+                              (let (mut i) 0)
+                              (while (< i N) (= (:index r i) (as (:index s i) i8)) (= i (+ i 1)))
+                              r)
                    "alloca_mark" '(pub fn alloca_mark [] -> (*mut u8) (unsafe (.read (&raw const ALLOCA))))
                    "alloca_release" '(pub fn alloca_release [m (*mut u8)]
                                        (unsafe
@@ -6472,7 +6536,7 @@
                       [(list 'unsafe 'extern "C" 'fn []) (count ws)] ws)]]
          f)))))
 
-(defn translate-program
+(defn- translate-program*
   "A raised unit's Rust file: {:forms :ok bool :rungs {name :S|:V|:U|:D|:refused} :why {name [class why]} :census {name rung}
   :reached [names] :unsafe N :raw N}."
   [unit id uchar & [no-builtin shape link]]
@@ -6740,6 +6804,13 @@
                             :let [[_ m] (asm-parts o)] op (concat (:outputs m) (:inputs m)) n (c-names (operand-expr op))
                             :when (and (contains? vars n) (not (reg-vars n)))]
                         n))
+        ;; (SPEC §15.7.2) the parameters printed as references
+        ;; (the analysis failing costs the program its references, never its text: named in its row)
+        rplan (when *refs* (try (refs/plan unit {:whole? (nil? shape) :libc (set (keys (:by-name @libc))) :declined *declined* :skip #(when (contains? shims %) "a C shim's function")})
+                                (catch OutOfMemoryError e (throw e))
+                                (catch Throwable e {:off (str "the facts failed: " (.getName (class e)) " " (.getMessage e))})))
+        refs-off (:off rplan)
+        rplan (when-not refs-off rplan)
         shim-why (into {} (for [[n w] shim-why] [n (if-let [[k v] (outl n)] (if (= k :why) v w) w)]))
         shim-why (apply dissoc shim-why (keys outline))
         ;; (865's fix round, the review's F9 and F3) the type names a function declares (block-scope typedefs, struct, union
@@ -6841,7 +6912,9 @@
         own-abort (own-abort? fns defined vars)
         statics (atom (vec (concat (sort ext-vars) (sort (remove #(or (ext-vars %) (and (shim-own %) (not (fault? "shim-static-dup")))) (into used-vars asm-vars))))))
         rt (atom #{})]
-    (binding [*p* {:enames (set (mapcat #(obj-refs (:op %)) fns)) :cnames cnames :accs (atom {}) :imms imms :imm-refs imm-refs :u u :outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :dtags dtags :benums benums :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
+    ;; the records and plain char's sign, which cfacts' answers about a type read
+    (binding [facts/*ctx* {:recs recs :unsigned-char uchar}
+              *p* {:refs rplan :enames (set (mapcat #(obj-refs (:op %)) fns)) :cnames cnames :accs (atom {}) :imms imms :imm-refs imm-refs :u u :outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :dtags dtags :benums benums :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
                    :labels labels
                    ;; (weak-ref!) the names the unit declares weak, or a weakref, and does not define: an object alone's, and a
                    ;; program's or a pair's that neither musl nor the other unit (:others) defines (a18, d09: no link)
@@ -6853,7 +6926,7 @@
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
                    :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
+                   :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
@@ -6928,7 +7001,8 @@
                                           [(symbol-attr n (and ext? (weak-printed? shape (get gattrs n)))) item]
                                           [item]))])))
             ;; U: census's P1, an object escaping as &raw mut; V: an unsafe fn; S: safe
-            u? (fn [n] (seq (remove #{:union-object :union-value :variadic-definition} (:p2 (crung n)))))
+            ;; (with the reference rungs, the text's own answer besides: an address lent as a reference is no raw one)
+            u? (fn [n] (and (or (nil? rplan) (nil? (get printed n)) (refs/own-raw? (:ps (get printed n)) (:tail (get printed n)))) (seq (remove #{:union-object :union-value :variadic-definition} (:p2 (crung n))))))
             rungs (into {} (for [[f r] results]
                              [(:name f) (cond (not (:fname r)) (:rung r) (:dispatch r) :D (u? (:name f)) :U (contains? v-set (:name f)) :V :else :S)]))
             ;; the union check (816's review, H1): a safe fn holds no unsafe block, so a union's member it reads or writes (the C
@@ -6981,9 +7055,12 @@
                                   (list 'rs/static 'mut sym (ty-form r) (zero-form r))))
             ;; the string literals' statics (§15.3), read only: after every function and static is translated
             strforms (vec (for [[b y] @(:strs *p*)]
-                            (if (vector? b)
+                            (cond
+                              ;; (SPEC §15.7.2) lent as `&[i8]`: C's char is signed, a byte string's elements are not
+                              (and (vector? b) (= :chars (first b))) (list 'rs/static y ['i8 (count (second b))] (list (rt! "chars") (list :bytes (second b))))
+                              (vector? b)
                               (let [[_ et us] b] (list 'rs/static y [et (count us)] (mapv #(lit-form % et) us)))
-                              (list 'rs/static y [(symbol "u8") (count b)] (list '* (list :bytes b))))))
+                              :else (list 'rs/static y [(symbol "u8") (count b)] (list '* (list :bytes b))))))
             ;; K3-S5 (queue 831; KDS §4.7): `weak` and `alias` through global_asm!, as Rust has no attribute for either: a weak
             ;; definition `.weak NAME`, an alias's declaration `.globl NAME` and `.set NAME, TARGET`, each NAME and TARGET a
             ;; symbol the unit defines under its C name (no_mangle); one of internal linkage (a mangled Rust symbol) not yet. A
@@ -7130,7 +7207,7 @@
                           fn-forms
                           asm-forms
                           fasm-forms)))))]
-        {:forms forms :ok (boolean ok)
+        {:forms forms :ok (boolean ok) :refs (:rows rplan) :refs-off refs-off :refs-failed (some-> rplan :failed deref)
          ;; K3-S1: the records printed, by their C content (c-sig), for the names judge of a program of two units
          :snames (into {} (for [[k nm] @(:snames *p*)] [(c-sig k) (str nm)]))
          :exports (into ext-vars (filter printed ext-fns))
@@ -7196,6 +7273,21 @@
          :reached (mapv :name fns)
          :unsafe (unsafe-blocks fn-forms)
          :raw (+ (count-raw fn-forms) (count-raw (when (vector? sforms) sforms)) (count-raw bforms) (count-raw (when (vector? tforms) tforms)))}))))
+
+(defn translate-program
+  "translate-program*'s, printed again while a parameter it took as a reference has no form there (its declined parameters grow,
+  *declined*): with the reference rungs off, once. A refusal that leaves nothing to decline, or refusals without end (refs-rounds):
+  the program without references, :refs-off its reason, never a text in which some round's answers are mixed."
+  [unit id uchar & more]
+  (loop [declined {} n 1]
+    (let [r (binding [*declined* declined] (apply translate-program* unit id uchar more))
+          failed (remove #(contains? declined (key %)) (:refs-failed r))
+          off (fn [why] (assoc (binding [*refs* false] (apply translate-program* unit id uchar more)) :refs-off why))]
+      (when (and *refs* (System/getenv "C2R_DEBUG")) (binding [*out* *err*] (println "refs: round" n (count failed) "refused" (pr-str (take 4 failed)))))
+      (cond (empty? (:refs-failed r)) r
+            (or (empty? failed) (some #(= :stuck (key %)) failed)) (off (str "a refusal with nothing to decline: " (val (first (:refs-failed r)))))
+            (>= n (long refs-rounds)) (off (str "refusals after " n " rounds: " (val (first failed))))
+            :else (recur (into declined failed) (inc n))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; printing, the round trip
@@ -7929,7 +8021,8 @@
                                                         :else "same")
                                                   (if (= :same rt) "same" (str (name (first rt)) " " (second rt)))
                                                   census rr (if (seq g) (str/join "," g) "-")
-                                                  (str "functions: " (str/join " " (for [x reached] (str x ":" (name (get (:rungs r) x))))))])))))
+                                                  (str "functions: " (str/join " " (for [x reached] (str x ":" (name (get (:rungs r) x)))))
+                                                       (when *refs* (str (when (:refs-off r) (str "; printed without references (" (:refs-off r) ")")) "; pointer parameters: " (str/join ", " (for [[f p w] (:refs r) :when (some #{f} reached)] (str f "." p " " w))))))])))))
                                        (catch Throwable e
                                          (when (:arbace.kernel.store/wrong (ex-data e)) (throw e)) ; a store's check: the run stops
                                          (when (System/getenv "C2R_DEBUG") (.printStackTrace e))

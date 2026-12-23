@@ -247,10 +247,11 @@ anonymous one, else InnerClasses' inner name.\n"
   (let [(values s ok) (.simpleBinaryName c)]
     (when ok (return (Str s))))
   (let [n (.-Name (.-info c))]
-    ;; jrt's hand-written nested classes (Thread$State): ClassInfo.Simple, else after the last $
+    ;; jrt's hand-written nested classes with no :Declaring (Runtime$Version) say theirs, ClassInfo.Simple; a dollar sign in
+    ;; the name of a class that says nothing is the name's own (a top-level Top$Dollar, a compiled fn's core$map), as Java's
     (when (!= (.-Simple (.-info c)) "")
       (return (Str (.-Simple (.-info c)))))
-    (Str (subslice n (+ (strings/LastIndexAny n ".$") 1)))))
+    (Str (subslice n (+ (strings/LastIndexByte n \.) 1)))))
 
 (go/method GetCanonicalName__String
   "GetCanonicalName__String is Class.getCanonicalName (getCanonicalName0): an array's component's
@@ -338,9 +339,11 @@ parameter and return types are the descriptor's; nil when there is none.\n"
 (go/method GetDeclaredClasses__Class1
   "GetDeclaredClasses__Class1 is Class.getDeclaredClasses (JVM_GetDeclaredClasses): the member
 classes of the closed world whose declaring class is c, by name (the InnerClasses attribute's
-order is javac's pool order, which the closed world does not keep); none for an array or a
-primitive type.\n"
+order is javac's pool order, which the closed world does not keep); a class defined from bytes: those
+its InnerClasses names, loaded, in its order; none for an array or a primitive type.\n"
   ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (let [(values a ok) (assert (* RefArray) (bytesNest c "K D"))]
+    (when (and ok (!= a nil)) (return a)))
   (let [^{:tag (slice (* Class))} out nil]
     (when (and (not (.IsArray__Z c)) (not (.IsPrimitive__Z c)))
       (.RLock registryMu)
@@ -353,8 +356,22 @@ primitive type.\n"
           (when (and (!= x nil) (== (.-Declaring (.-info x)) c) (!= (.-Kind (.-info x)) KindArray))
             (set! out (append out x)))))
       (.RUnlock registryMu)
+      ;; a local or anonymous class whose ClassInfo names its enclosing class (b2j's lift) is no member
+      (let [ms (subslice out _ 0)]
+        (range [_ x out]
+          (when (not (.localOrAnonymous x)) (set! ms (append ms x))))
+        (set! out ms))
       (sort/Slice out (fn ^bool [^int i ^int j] (< (.-Name (.-info (aget out i))) (.-Name (.-info (aget out j)))))))
     (classArray out)))
+
+(go/func bytesNest
+  "bytesNest is what the source of a class defined from bytes (SetAnnotationSource) answers for key: \"K H\" its nest host (a
+Class), \"K M\" its nest's members when it is the host, \"K D\" its member classes, \"K P\" a sealed class's permitted subclasses (a Class[]), \"K F\" its SourceFile; nil for another class.\n"
+  ^any [^{:tag (* Class)} c ^string key]
+  (when (or (.IsArray__Z c) (.IsPrimitive__Z c)) (return nil))
+  (let [src (bytesSource c)]
+    (when (== src nil) (return nil))
+    (src key)))
 
 (go/method GetClasses__Class1
   "GetClasses__Class1 is Class.getClasses: the public member classes of c and its superclasses.\n"
@@ -386,13 +403,16 @@ the same class, false when either is an array or a primitive class (jdk26u's); N
 (go/method GetNestMembers__Class1
   "GetNestMembers__Class1 is Class.getNestMembers (JB5): the nest host first, then the classes of the closed world
 and the live classes loaders defined from bytes whose nest host it is, by name (the NestMembers attribute's order is
-javac's, which the closed world does not keep, as getDeclaredClasses'); an array or a primitive class alone.\n"
+javac's, which the closed world does not keep, as getDeclaredClasses'); of a host defined from bytes those its
+NestMembers names, in its order; an array or a primitive class alone.\n"
   ^{:tag (* RefArray)} [^{:tag (* Class)} c]
   (when (or (.IsArray__Z c) (.IsPrimitive__Z c))
     (return (classArray (lit (slice (* Class)) c))))
   (let [h (.GetNestHost__Class c)
         ^{:tag (slice (* Class))} cands nil
         ^{:tag (slice (* Class))} out nil]
+    (let [(values a ok) (assert (* RefArray) (bytesNest h "K M"))]
+      (when (and ok (!= a nil)) (return a)))
     (.RLock registryMu)
     (range [_ x registry]
       (when (and (!= x h) (!= (.-Declaring (.-info x)) nil) (!= (.-Kind (.-info x)) KindArray))

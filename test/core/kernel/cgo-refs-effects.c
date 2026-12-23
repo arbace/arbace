@@ -1,4 +1,4 @@
-// cgo's reference rungs (doc/core/SPEC.md §15.7.2): an outer index's effect kept once when the decay it indexes is consumed by
+// cgo's reference rungs (doc/core/SPEC.md §15.7.3): an outer index's effect kept once when the decay it indexes is consumed by
 // another index, the place given to a Go pointer or a Go slice (the switch on) or to crt (off): nx() called once for
 // &m[nx()][1], i stepped once by m[i++][0]-- (c2r-left's HIGH, the same form).
 #include <stdio.h>

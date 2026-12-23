@@ -1,4 +1,4 @@
-// cgo's reference rungs, step 3 (doc/core/SPEC.md §15.7.2, refs-go-1222): :slice and :slice-mut printed as Go's []T, the
+// cgo's reference rungs, step 3 (doc/core/SPEC.md §15.7.3, refs-go-1222): :slice and :slice-mut printed as Go's []T, the
 // caller's Go array (or slice) from an element on; the length parameter kept. What each parameter is expected to be beside it
 // (cfacts' answer, cgo's printing); rowsum's and its array's stay crt's (a row of a two-dimensional array, :row-of-array).
 #include <stdio.h>

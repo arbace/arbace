@@ -176,6 +176,12 @@ every fixture (a class extending `java.io.StringReader`, `java.lang.invoke`, a f
 reference between the classes of one `do`). The recording on main's last `target/stage2` and
 on the frozen `arbace-for-java-26-v4` jar are identical, and equal to the in-process one.
 
+`bin/j2g-check order [--controls]` is a check of its own for Java's order of evaluation (J2G-SPEC §7.2): the fixtures
+written in Java, `test/j2g/fixtures/java/*.java`, with the JVM's answers beside them (`bin/j2g-check --record-java`),
+translated without the JDK's forms and run in one program for amd64; the differences that are not j2g's in
+`test/j2g/order-known.edn`; first the Java is read again, which must give the committed forms (so a rule of the order that
+repr/java loses fails here too); with `--controls` each rule of the order planted back in a copy (`test/j2g/order.ae`).
+
 ## End-to-end results
 
 Run: `bin/j2g-check -- --slice '^arbace/lang/' --slice '^java/' --slice '^jdk/'` (every script

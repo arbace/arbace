@@ -1,4 +1,4 @@
-// cgo's reference rungs (doc/core/SPEC.md §15.7.2): printed parameters beside unnamed ones (C23 6.9.2p6), found by their
+// cgo's reference rungs (doc/core/SPEC.md §15.7.3): printed parameters beside unnamed ones (C23 6.9.2p6), found by their
 // place in the declarator's list, as cfacts' :i counts it, not among the named ones (the merge of c2r-left's param-slots; review
 // rv-refs-go-2's rv-unnamed.c, its mutant M4 a goi-error). u6, variadic, is not printed.
 #include <stdio.h>

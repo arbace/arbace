@@ -1,4 +1,4 @@
-// cgo's reference rungs (doc/core/SPEC.md §15.7.2), from the review of refs-go-1222: a program's own setitimer, which musl's alarm calls by its name with its own locals' addresses (SPEC 15.7.1's
+// cgo's reference rungs (doc/core/SPEC.md §15.7.3), from the review of refs-go-1222: a program's own setitimer, which musl's alarm calls by its name with its own locals' addresses (SPEC 15.7.1's
 // Limits: a raiser that links musl must pass musl's names as :reserved?)
 #include <stdio.h>
 #include <sys/time.h>
