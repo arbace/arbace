@@ -575,12 +575,11 @@
         caught (fn [i locals dead]
                  (doseq [g groups :when (and (<= (:s g) i) (< i (:e g))) [_ h c] (:rows g)]
                    (reach! h (cond-> {:stack [(class-type (or c "java/lang/Throwable"))] :locals locals} dead (assoc :dead true)))))
-        begins (into #{} (map :s) groups)
         run (fn [a]
               (let [{:keys [dead] :as st0} (.get states a)]
                 (room a (:stack st0))
                 (loop [i (long a) {:keys [stack locals]} st0 before nil]
-                  (when (and (seq groups) (or (not (identical? locals before)) (begins i))) (caught i locals dead))
+                  (when (and (seq groups) (not (identical? locals before))) (caught i locals dead))
                   (let [insn (insns i) nm (first insn) s (step insn i stack new-type) at (:at s)
                         _ (doseq [[k p] (when exact? (map vector (wanted s) (:ins s)))]
                             (when-not (fits? k (nth stack p))
@@ -936,10 +935,11 @@
         pos (fn [] (long (count @out)))
         want (fn [o what vs] (when-not (= (vec vs) (vec (nth o 3)))
                                (lift-err (nm-id o) ": its operands " (k/pr-data (vec (nth o 3))) " are not " what " " (k/pr-data (vec vs)))))
-        ;; an operation that is no instruction: these attributes, no result, no region
-        plain (fn [o at] (when-not (= at (attrs-of o)) (lift-err (nm-id o) ": " (k/pr-data (attrs-of o)) " where it says " (k/pr-data at)))
+        ;; an operation that is no instruction: these attributes, N successors, no result, no region
+        plain (fn [o at n] (when-not (= at (attrs-of o)) (lift-err (nm-id o) ": " (k/pr-data (attrs-of o)) " where it says " (k/pr-data at)))
                 (when (seq (nth o 1)) (lift-err (nm-id o) ": results of what is no instruction"))
-                (when (seq (regions-of o)) (lift-err (nm-id o) ": a region")))]
+                (when (seq (regions-of o)) (lift-err (nm-id o) ": a region"))
+                (when-not (= n (count (succ-of o))) (lift-err (nm-id o) ": " (count (succ-of o)) " successors")))]
     (letfn [(edge! [path kind o b x] (vswap! edges conj [kind o b x path]))
             (region* [r ts puts path inner]
               ;; the entry block: PUTS (the method's parameters put in their slots), then a fall into the first block. INNER the first
@@ -950,7 +950,8 @@
                                (every? true? (map (fn [o v s] (and (= 'place.set (k/op-name o)) (= [v] (nth o 3)) (= {:local s :param true} (attrs-of o)))) os vs puts)))
                   (lift-err "a method's entry block does not put its parameters in slots " (k/pr-data (vec puts))))
                 (when-not (= 'cf.br (k/op-name o)) (lift-err "a region's entry block does not fall into its first block"))
-                (plain o {:fall true})
+                (run! (fn [[o s]] (plain o {:local s :param true} 0)) (map vector os puts))
+                (plain o {:fall true} 1)
                 (want o "its block's arguments" (if puts [] vs))
                 (edge! path :next o (first (succ-of o)) (pos))
                 (edge! path :args o (first (succ-of o)) (count (nth o 3)))
@@ -984,14 +985,12 @@
                   (cond
                     (and (= op 'core.nop) (contains? at :frame))
                     (do (when-not (identical? o (first os0)) (lift-err (nm-id o) ": a frame that is not its block's first operation"))
-                        (plain o {:frame (:frame at) :locals (:locals at)})
+                        (plain o {:frame (:frame at) :locals (:locals at)} 0)
                         (want o "none:" [])
-                        (when (seq ss) (lift-err (nm-id o) ": successors"))
                         (vswap! frames conj [(pos) (vec (:locals at)) ts (when-not (true? (:frame at)) (:frame at))])
                         (recur (next os) vs ts))
                     (and (= op 'cf.br) (:fall at))
-                    (do (done) (plain o {:fall true}) (want o "the stack" vs)
-                        (when-not (= 1 (count ss)) (lift-err (nm-id o) ": " (count ss) " successors"))
+                    (do (done) (plain o {:fall true} 1) (want o "the stack" vs)
                         (edge! path :next o (first ss) (pos)) (edge! path :args o (first ss) (count vs)))
                     :else
                     (let [jump? ('#{cf.br cf.cond-br jvm.switch} op)
@@ -1404,6 +1403,7 @@
     "legal.ae" [["deadunder([Ljava/lang/String;)V" :stack] ["deadend([Ljava/lang/String;)V" :falls-off] ["jsr-pop([Ljava/lang/String;)V" :stack]
                 ["interleaved([Ljava/lang/String;)V" :row-order]]
     "legal.ae#1" [["lateinner([Ljava/lang/String;)V" :row-order]]
+    "legal.ae#2" [["framed(I)V" :frame]]
     "kept.ae" [["crossing()V" :crossing] ["roworder()V" :row-order] ["range()V" :range] ["underflow()V" :stack] ["split()V" :stack]
                ["uneven(I)V" :stack] ["frame()V" :frame] ["falls()V" :falls-off] ["ret()V" :jsr] ["dotted()V" :name] ["desc()V" :desc]
                ["operand()V" :operand]]})

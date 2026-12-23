@@ -26695,7 +26695,7 @@ that are new on the others are listed here.
 - **The exception table** is `dc.prompt [stack] :succ [HANDLER ...] {:tag "jvm" :rows [R ...] :catch [CLASS-or-nil ...]}`, one for a range,
   nested as the ranges are, in a block of its own named `p12` (`p12.1` one level in). The handler takes the exception. A range entered in its
   middle is cut there: its pieces have the same `:rows`. A branch out of a region goes to a block around it.
-- `:loc [:jvm INDEX LINE]` is the instruction's index in its method and its source line. The way back does not read it.
+- `:loc [:jvm INDEX LINE]` is the instruction's index in its method and its source line. The way back reads it only where `(uninit INDEX)` names an `obj.new` by it.
 
 ### 43.3 The way back, and what is refused
 
@@ -26783,7 +26783,6 @@ forms, no pieces. Each must fail with its own reason.
   methods that nest properly. Recommendation: (a).
 - **CRS23-A4-B3: encodings.** (a) `:enc` only where the assembler would choose otherwise (**built**); (b) on every instruction. (b) repeats in
   every line what the operands say. Recommendation: (a).
-
 - **CRS23-A4-B4: how a bootstrap method is named.** (a) By a number that its row states (**built**); (b) by the row itself on each call site and dynamic constant. (b) says
   a handle and its arguments again at every `invokedynamic`, and moves what an evaluator reads. Recommendation: (a).
 - **CRS23-A4-B5: pins that no longer fit.** (a) They give way (**built**); (b) refused. The order of the pool is the producer's choice, not the class's meaning.
@@ -26801,7 +26800,7 @@ Met in the fixtures and the frozen jar's classes; `NAME` in brackets is the fixt
   never returns leaves by a return or a branch, and its `jsr`'s second successor is then never reached.
 - **An uninitialized object** [uninit.ae, attrs.ae `frames`]. `obj.new` makes the object and `obj.call :special C/<init>` fills it. The object
   is most often on the stack twice (`dup`), it may be stored in a local, and it may pass a branch, both copies as arguments of type
-  `(uninit L)`, L the label of the `obj.new`, or where it has none the index in its `:loc` (the way back reads that one `:loc`). The call returns nothing: all the copies are the object
+  `(uninit L)`, L the label of the `obj.new`, or where it has none the index in its `:loc`. The call returns nothing: all the copies are the object
   from then on, and the types written on values made before the call are not changed. In a constructor `this` is `(uninit-this)` until
   its own `<init>` call.
 - **A constant loaded by `ldc` may run code** [condy.ae]. `core.const {:dynamic [:dynamic BSM NAME DESC]}` is linked once, by the class's

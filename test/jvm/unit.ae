@@ -229,4 +229,21 @@
   (report "a switch's padding not zero: symbolic, assembled byte for byte" (java.util.Arrays/equals ^bytes padded ^bytes (jvm/assemble s)) "")
   (report "a switch's padding not zero: bare, set aside" (= (sym/bare s) sym-class) (pr-str (sw (sym/bare s)))))
 
+;; a changed class (CRS23 A4's review, 2026-12-22): a number its field cannot hold is refused by name, not cut; so are a frame's stated kind
+;; that cannot hold it and an order of other methods; a pin past the pool's end gives way; CharacterRangeTable's rows named by labels
+(let [refused (fn [what want f] (let [m (try (f) "accepted" (catch Exception e (str (.getMessage e))))] (report (str "refused: " what) (.contains ^String m ^String want) m)))
+      cls (fn [insns attrs & choices] (list* 'jvm/class {:minor 0 :major 70 :access 0x21 :this "U" :super "java/lang/Object" :interfaces []} '(fields)
+                                             (list 'methods (list 'method {:access 9 :name "m" :desc "(I)V"} (list 'Code {:max-stack 1 :max-locals 1} (apply list 'insns insns) '(handlers) (apply list 'attrs attrs))))
+                                             '(attrs) choices))
+      plain '[A [nop] B [return] C]]
+  (doseq [[i why] '[[[iinc 0 40000] "iinc 40000 is no whole number of -32768 to 32767"] [[iload 65536] "65536"] [[bipush 128] "128"] [[sipush 32768] "32768"]]]
+    (refused (pr-str i) why #(jvm/assemble (cls [i '[return]] []))))
+  (refused "a line of 17 bits" "65539 is no whole number of 0 to 65535" #(jvm/assemble (cls plain '[(LineNumberTable [A 65539])])))
+  (refused "a frame of a kind that cannot hold it" "cannot be of the kind :samex" #(jvm/assemble (cls plain '[(StackMapTable [B [] [] :samex])])))
+  (refused "an order of two methods where there is one" "is no order of 1 methods" #(jvm/assemble (cls plain [] '(choices (method-order 1 0)))))
+  (report "a pin that the pool does not reach gives way" (= (vec (jvm/assemble (cls plain []))) (vec (jvm/assemble (cls plain [] '(choices (pins [60 [:utf8 "gone"]])))))) "")
+  (let [b (jvm/assemble (cls plain '[(CharacterRangeTable [A B 1 2 1] [B C 3 4 1])])) s (jvm/symbolic (full/decode b)) t (pr-str s)]
+    (report "CharacterRangeTable by labels" (.contains t "(CharacterRangeTable [L0 L1 1 2 1] [L1 L2 3 4 1])") t)
+    (report "CharacterRangeTable by labels: byte for byte" (java.util.Arrays/equals ^bytes b ^bytes (jvm/assemble s)) "")))
+
 (System/exit (if (zero? @failures) 0 1))
