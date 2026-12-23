@@ -32448,10 +32448,12 @@ caller. Built as recommended, not ruled (the table at the end).
   does not say which activation came first. In a program that calls `sigaltstack` (a number known at the call), each activation keeps the stack pointer it had when the saver's call returned to each of its
   landings, a slot each, 0 before; the mark is its own only when the jump's stack pointer equals that slot, and otherwise it goes on out. Two activations alive at once have no such pointer in common, as their
   frames do not overlap, so none takes another's; one that is gone has no slot, so the jump ends at the start as "a jump into a frame that is gone". A landing that is a function (`sigsetjmp`'s)
-  returns to one of these and is asked there. `mach-ISA-longjmp-altin` (a handler on an array of `main`'s frame jumps out to another activation of the function it is in), `-altdead` (a jump into the array after the
+  returns to one of these and is asked there; it is itself still found by order, so with a buffer whose frame is gone its own effects come before the trap: the buffer's mask is set, and a signal that waited may
+  run its handler (the processor does the same first; the reading of 12-23). Functions that take no stack and never return may share a pointer (arm64, riscv64), which does no harm: no frame of theirs is read.
+  `mach-ISA-longjmp-altin` (a handler on an array of `main`'s frame jumps out to another activation of the function it is in), `-altdead` (a jump into the array after the
   handler has returned: before, the activation whose frame holds the array took it for its own); control `:order-alone`, of both. Such a program names a dead frame at its start or a thread's only.
   A limit: a jump by a buffer that the same activation filled at the same `setjmp` call before its last one, at another stack pointer (`alloca` between). It traps by its cause, "a jump by a buffer older than
-  the last one filled at 0x..., at another stack pointer" (`-altagain`, which the processor ends with 0; control `:older-unnamed`): the lowest and the highest stack pointer at each landing are kept for that name. A
+  the last one filled at 0x..., at another stack pointer" (`-altagain`, a legal program, which the processor ends with 0 and the order of addresses let run; control `:older-unnamed`): the lowest and the highest stack pointer at each landing are kept for that name. A
   dead frame between those two (the array allocated between the two calls) gets it as well. All other programs compare by order, their text as before.
 - **`sigaltstack`**, in a program that installs a handler and calls it by a number known there: the machine's own, not crt's, as crt does not know the machine's stack pointer. Linux's rules: a handler with SA_ONSTACK
   starts at the top of the stack given unless the program is on it, which is asked of its stack pointer and kept by no flag, so that after a jump out of a handler the next begins at the top again;
