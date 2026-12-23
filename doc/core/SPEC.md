@@ -4827,7 +4827,9 @@ analysis: cfacts' answer is taken whole, and what cgo then finds it cannot print
 with `:decline`, until nothing more is declined:
 - an argument that is no Go variable (an object in crt's memory, the frame's: its address also taken by something else) or no
   pointer cgo can print (declined at the raising, `ref-address`, `ref-args`);
-- a parameter of a function left machine (cf2g's), or of one a machine function calls;
+- a parameter of a function left machine (cf2g's), or of one a machine function calls, this only in a round that left no
+  function with a printed parameter machine (a caller left machine by such a callee alone is plain again); a function reading a
+  member through a pointer loaded from a printed one (`n->next->v`, one operation of two steps) is left machine;
 - a shape not printed (`:unused`), a slice of one object (`&x`), or a target of no Go value a pointer can name (a union, a structure of no Go
   struct, a pointer, `_Bool`, `long double`): declined before the raising (`refs/printable`).
 **Step 2, `:out`, and every printed shape to a scalar** (`step-shapes` with `:out`; cgo's `target-ok?` takes an integer or a
@@ -4885,8 +4887,10 @@ the reads bound before the call, `:refw`) and cgo-refs-nested.c (nested members,
 row decayed), both from the review of step 1; cgo-refs-libc-setitimer.c and cgo-refs-libc-nanosleep.c (a
 program's own libc function musl calls: none printed); cgo-refs-chain.c (twenty links: none, in two rounds); cgo-refs-huge-index.c
 and cgo-refs-size-max.c (cfacts failing on them today: their runs judged, whatever is printed); cgo-refs-list.c (cfacts' re-check's form,
-`f(&p->a->b, &gi.b)`, and a list walked through `&p->next->v`: a pointer loaded on the way is crt's, so only getnv's local is
-printed, whatever cfacts answers: `ref-address` gives a Go pointer to a Go place alone); cgo-refs-slice.c (step 3: sums, fills,
+`f(&p->a->b, &gi.b)`, and a list walked through `&p->next->v`: a pointer loaded on the way is crt's, whatever cfacts answers,
+`ref-address` giving a Go pointer to a Go place alone; and a printed parameter's own chain, `n->next->v`, which had printed `n.v`,
+with its kin (an arrow then a dot into an embedded structure, an array member indexed, the chain stored to and under `&`): each
+leaves its function machine, so getv's `n->v` alone is printed); cgo-refs-slice.c (step 3: sums, fills,
 scales and sorts of a Go array from an element on, an array of structures, a slice passed on as `p[k:]`, `swap(&base[i],
 &base[j])` a `:ref-mut` of a slice's elements, null as `[]int32(nil)`; rowsum's row of a two-dimensional array crt's) and
 cgo-refs-effects.c (an outer index's effect once: `m[i++][0]--`, `&m[nx()][1]` to a Go pointer, `&a[nx() + 1]` to a Go slice);

@@ -2245,7 +2245,9 @@
                               [(place-write p (list '+ (:e (place-read p)) (bit-and-not (+ (long size) 7) 7)))]))})))
       place.arrow (if (gptr? (first vs))
                     (let [v (first vs)]
-                      (when (< 2 (count (filter #(<= 2 (long %)) (keys (:c.data a))))) (machine! "an arrow of steps through a Go pointer"))
+                      ;; p->a->b is one operation of two steps (arrow-steps), the second through a pointer loaded from *p: crt's
+                      ;; (cgo-refs-list.c's getnv, n->next->v: taking the last member of *p printed n.v)
+                      (when (< 1 (count (filter #(<= 2 (long %)) (keys (:c.data a))))) (machine! "an arrow of steps through a Go pointer"))
                       (member-place (ref-target v (:to (:gptr v))) (:c.res a) ct))
                     (let [v (arrow-steps a (first vs)) t (:to (ctype (or (:ct v) {:k :void})))]
                       (member-place (cond-> {:place :mem :addr v} t (assoc :ct t)) (:c.res a) ct)))
@@ -4439,12 +4441,14 @@
                                                   res (raise-with (assoc ctx :refs rx :refs-rounds (inc n)))
                                                   [_ pl] res
                                                   ;; what the raising declined first (a function it left machine for that alone is plain
-                                                  ;; again); then the parameters of a function left machine, or one a machine function calls
+                                                  ;; again); then the parameters of a function left machine; only then those of one a machine
+                                                  ;; function calls (a caller left machine by a callee's alone is plain again: cgo-refs-list.c's getv)
                                                   more (remove d @(:declined rx))
                                                   more (if (seq more) more
-                                                           (let [m (remove d (concat (for [[fnm ips] pm i (keys ips) :when (not (pl fnm))] [fnm i])
-                                                                                     (for [[[fnm i] cs] (refs/callers pm) :when (some #(not (pl %)) cs)] [fnm i])))]
-                                                             (swap! why #(merge (zipmap m (repeat "its function, or a caller, left machine")) %))
+                                                           (let [own (remove d (for [[fnm ips] pm i (keys ips) :when (not (pl fnm))] [fnm i]))
+                                                                 m (if (seq own) own
+                                                                       (remove d (for [[[fnm i] cs] (refs/callers pm) :when (some #(not (pl %)) cs)] [fnm i])))]
+                                                             (swap! why #(merge (zipmap m (repeat (if (seq own) "its function left machine" "a caller left machine"))) %))
                                                              m))]
                                               (if (empty? more) res (recur (into d more) (inc n)))))))))))
         [forms _] (cf2g/translate cmds pkg path)
