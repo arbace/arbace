@@ -17,7 +17,7 @@ attrs_record=0 attrs_only=
 while [ $# -gt 0 ]; do
   case $1 in
     --record) attrs_record=1; shift ;;
-    --only) attrs_only=$2; shift 2 ;;
+    --only) attrs_only=${2:-}; [ -n "$attrs_only" ] || { echo "repr-mlir attrs: --only names nothing" >&2; exit 2; }; shift 2 ;;
     *) echo "repr-mlir attrs: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -28,7 +28,9 @@ awk -F'\t' -v t="$mlir_dir/test" 'NR > 1 { printf "%s#%s\t%s/%s\t%s\t%s\t%s\n", 
   "$root/test/mlir/corpus-tier.tsv" > "$attrs_work/core-tier.tsv"
 attrs_list=$attrs_work/core-tier.tsv
 if [ -n "$attrs_only" ]; then
-  awk -F'\t' 'NR == FNR { want[$1] = 1; next } want[$1]' "$attrs_only" "$attrs_list" > "$attrs_work/only.tsv"
+  . "$root/bin/lib/core/named.bash" || exit 2
+  named_held "repr-mlir attrs --only" "$attrs_only" <(cut -f1 "$attrs_list") || exit 1   # (judges-named-1223)
+  awk -F'\t' 'NR == FNR { want[$1] = 1; next } want[$1]' <(named_lines "$attrs_only") "$attrs_list" > "$attrs_work/only.tsv"
   attrs_list=$attrs_work/only.tsv
 fi
 cd "$root"

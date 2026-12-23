@@ -131,7 +131,13 @@
   (wcheck t (Intern "@a") "\\x40;a" "@a")
   (wcheck t (Intern "a1.") "a1." "a1.")
   (wcheck t (List (conv int64 1) (NewString "a") (conv Char \b) (Intern "c") 1.5) "(1 \"a\" #\\b c 1.5)" "(1 a b c 1.5)")
-  (wcheck t (List (Intern "quote") (Intern "x")) "(quote x)" "(quote x)")
+  ;; scheme-display-1223 (Chez 10.3.0, display-probe.chez): display abbreviates a quote form of exactly two elements, write never
+  (wcheck t (List (Intern "quote") (Intern "x")) "(quote x)" "'x")
+  (wcheck t (List (Intern "unsyntax-splicing") (List (Intern "quasiquote") (Intern "x"))) "(unsyntax-splicing (quasiquote x))" "#,@`x")
+  (wcheck t (NewVector (lit (slice any) (List (Intern "unquote") (Intern "x")))) "#((unquote x))" "#(,x)")
+  (wcheck t (List (Intern "quote")) "(quote)" "(quote)")
+  (wcheck t (List (Intern "quote") (Intern "a") (Intern "b")) "(quote a b)" "(quote a b)")
+  (wcheck t (Cons (Intern "quote") (Intern "a")) "(quote . a)" "(quote . a)")
   (wcheck t (Cons (conv int64 1) (conv int64 2)) "(1 . 2)" "(1 . 2)")
   (wcheck t (ListTail (lit (slice any) (conv int64 1) (conv int64 2)) (conv int64 3)) "(1 2 . 3)" "(1 2 . 3)")
   (wcheck t (List (Intern "a") (List (Intern "b")) Null) "(a (b) ())" "(a (b) ())")
@@ -145,6 +151,9 @@
   ;; crops-silent-3: Chez's fxvectors, written #vfx(
   (wcheck t (NewFxvector (lit (slice int64) 9 -2)) "#vfx(9 -2)" "#vfx(9 -2)")
   (wcheck t (NewFxvector nil) "#vfx()" "#vfx()")
+  ;; scheme-display-1223: Chez's flvectors, written #vfl(
+  (wcheck t (NewFlvector (lit (slice float64) 1.5 -2.0)) "#vfl(1.5 -2.0)" "#vfl(1.5 -2.0)")
+  (wcheck t (NewFlvector nil) "#vfl()" "#vfl()")
   (wcheck t (addr (lit Values :V (lit (slice any) (conv int64 1) (NewString "a")))) "1 \"a\"" "1 a")
   (wcheck t (addr (lit Prim :Name "car")) "#<procedure car>" "#<procedure car>")
   (wcheck t (addr (lit Closure :L (addr (lit Lambda)))) "#<procedure>" "#<procedure>")
@@ -159,3 +168,22 @@
     (wcheck t (addr (lit Record :RTD op :F (lit (slice any) (conv int64 1)))) "#<pt2>" "#<pt2>"))
   (let [g (Gensym "foo")]
     (wcheck t g (+ "#{foo " (.-Uid g) "}") "foo")))
+
+;; scheme-display-1223 (edges.chez, Chez 10.3.0): display-condition's text. (error who msg irritant ...) has no &format part: its
+;; message is written as is, then " with irritant X" for one irritant (written, never abbreviated), " with irritants (X ...)" for
+;; more; si's own errors (MakeViolation of a message with a directive) are &format: formatted
+(go/func cmcheck [^{:tag (* testing/T)} t ^any c ^string want]
+  (let [got (ConditionMessage c)]
+    (when (!= got want)
+      (.Errorf t "ConditionMessage: got %q, want %q" got want))))
+
+(go/func TestConditionMessageFormat [^{:tag (* testing/T)} t]
+  (let [q (List (Intern "quote") (Intern "x"))]
+    (cmcheck t (errorCondition CondError (lit (slice any) (Intern "f") (NewString "bad ~a") q)) "Exception in f: bad ~a with irritant (quote x)")
+    (cmcheck t (errorCondition CondError (lit (slice any) (Intern "f") (NewString "bad") q)) "Exception in f: bad with irritant (quote x)")
+    (cmcheck t (errorCondition CondError (lit (slice any) (Intern "f") (NewString "bad") (conv int64 1) (conv int64 2))) "Exception in f: bad with irritants (1 2)")
+    (cmcheck t (errorCondition CondError (lit (slice any) (Intern "f") (NewString "bad"))) "Exception in f: bad")
+    (cmcheck t (errorCondition CondAssertion (lit (slice any) (Intern "f") (NewString "~s is not a string") (Intern "x")) (MakeSimple CondFormat))
+             "Exception in f: x is not a string")
+    (cmcheck t (MakeViolation CondAssertion "g" "~s is not a pair" (lit (slice any) (conv int64 3))) "Exception in g: 3 is not a pair")
+    (cmcheck t (MakeViolation CondAssertion "g" "no directive" (lit (slice any) (conv int64 3))) "Exception in g: no directive with irritant 3")))

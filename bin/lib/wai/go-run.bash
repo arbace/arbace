@@ -406,6 +406,15 @@ gorun_check() {
   gorun_work=$wai_dir/go${gorun_aot:+-aot}; rm -rf "$gorun_work"; mkdir -p "$gorun_work" "$gorun_dir"
   : > "$gorun_dir/empty"
   if [ -n "$list" ]; then grep -v '^#' "$list" | sed '/^$/d; s|^|go/|' > "$gorun_work/ids"; else gorun_ids > "$gorun_work/ids"; fi
+  [ -s "$gorun_work/ids" ] || { echo "   FAIL wai go: ${list:-the corpus} names no program" >&2; return 1; }
+  # a listed name that is no program's file got a skip row, which fails nothing (judges-named-1223)
+  if [ -n "$list" ]; then
+    local i miss=""
+    while IFS= read -r i; do i=${i#go/}
+      case $i in own/*) [ -e "$root/test/wasm/go/${i#own/}" ] ;; *) [ -e "$goroot/test/$i" ] ;; esac || { echo "   FAIL wai go $i: named, and no program of that name" >&2; miss=1; }
+    done < "$gorun_work/ids"
+    [ -z "$miss" ] || return 1
+  fi
   light
   echo "wai go: $(wc -l < "$gorun_work/ids") programs ($jobs at a time)"
   WAI_SRCS_KEY=$(srcs_key)
