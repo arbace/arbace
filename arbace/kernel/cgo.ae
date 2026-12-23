@@ -2025,6 +2025,7 @@
 
 (defn- ref-decline! [k why]
   (swap! (:declined (:refs *ctx*)) conj k)
+  (some-> (:why (:refs *ctx*)) (swap! #(if (contains? % k) % (assoc % k why))))
   (machine! why))
 
 (defn- ref-g "A printed parameter's Go type: a pointer to its target's Go struct or Go scalar." [to]
@@ -4290,6 +4291,8 @@
         reserved? (let [^java.util.HashMap bn (:by-name lib)] (fn [nm] (or (contains? build/builtin-aliases nm) (boolean (and bn (.containsKey bn nm))))))
         ;; nothing printed (the switch off's raise), why said in the row: cfacts failing, or a cap reached
         off (fn [why] (raise-with (assoc ctx :refs-off (str/replace (str why) #"[;\t\n\r]" ","))))
+        ;; why cgo declined each parameter it did, for the census ({[FUNCTION I] WHY})
+        why (atom {})
         [ctx plain needs-t r turns] (if-not *refs*
                                 (raise-with ctx)
                                 (loop [declined #{} n 0]
@@ -4297,7 +4300,7 @@
                                     (off "16 rounds, a parameter still declined")
                                     ;; cfacts' answer, the arguments and the objects in crt's memory: any failure prints nothing
                                     (let [st (try (binding [*ctx* ctx]
-                                                    (if-let [[ps d] (refs/settle unit target-ok? declined reserved?)]
+                                                    (if-let [[ps d] (refs/settle unit target-ok? declined reserved? why)]
                                                       (let [pm (refs/printed ps) args (refs/arguments unit pm)]
                                                         ;; every parameter given an object that stays in crt's memory, at once (a chain in one round)
                                                         [ps d pm args (remove d (refs/crt-declines unit pm args))])
@@ -4309,16 +4312,19 @@
                                         :else
                                         (let [[ps d pm args cd] st]
                                           (if (seq cd)
-                                            (recur (into d cd) (inc n))
-                                            (let [rx {:params pm :args args :declined (atom #{}) :answer ps}
+                                            (do (swap! why #(merge (zipmap cd (repeat "an object in crt's memory")) %))
+                                                (recur (into d cd) (inc n)))
+                                            (let [rx {:params pm :args args :declined (atom #{}) :answer ps :why why}
                                                   res (raise-with (assoc ctx :refs rx :refs-rounds (inc n)))
                                                   [_ pl] res
                                                   ;; what the raising declined first (a function it left machine for that alone is plain
                                                   ;; again); then the parameters of a function left machine, or one a machine function calls
                                                   more (remove d @(:declined rx))
                                                   more (if (seq more) more
-                                                           (remove d (concat (for [[fnm ips] pm i (keys ips) :when (not (pl fnm))] [fnm i])
-                                                                             (for [[[fnm i] cs] (refs/callers pm) :when (some #(not (pl %)) cs)] [fnm i]))))]
+                                                           (let [m (remove d (concat (for [[fnm ips] pm i (keys ips) :when (not (pl fnm))] [fnm i])
+                                                                                     (for [[[fnm i] cs] (refs/callers pm) :when (some #(not (pl %)) cs)] [fnm i])))]
+                                                             (swap! why #(merge (zipmap m (repeat "its function, or a caller, left machine")) %))
+                                                             m))]
                                               (if (empty? more) res (recur (into d more) (inc n)))))))))))
         [forms _] (cf2g/translate cmds pkg path)
         ids (into {} (for [n plain] [(get fn-ids n) n]))
@@ -4392,6 +4398,8 @@
      :refs (cond (:refs ctx) (vec (for [[fnm ips] (sort-by key (:params (:refs ctx))) [i p] (sort-by key ips)] (str fnm "." (:name p))))
                  (:refs-off ctx) :off)
      :refs-why (:refs-off ctx) :refs-rounds (:refs-rounds ctx)
+     :refs-census (cond (:refs ctx) (refs/census (:answer (:refs ctx)) (:params (:refs ctx)) @why)
+                        (:refs-off ctx) [["-" (str "off " (:refs-off ctx))]])
      ;; the turns the plain functions took, one number a turn of the statics'
      :turns turns
      :cmds cmds :text (:text lt)}))
@@ -4454,6 +4462,8 @@
           goi? (not= "0" (System/getenv "CGO_GOI"))
           q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (map-indexed vector lines))
           res (java.util.concurrent.ConcurrentHashMap.)
+          ;; the reference rungs' census (*refs*): each program's pointer parameters and what became of them, OUT/refs.tsv
+          rcen (java.util.concurrent.ConcurrentHashMap.)
           workers (doall
                    (for [_ (range (Long/parseLong (or threads "1")))]
                      (future
@@ -4484,6 +4494,7 @@
                                                          (.mkdirs bd)
                                                          (spit (java.io.File. bd "prog.go")
                                                                (cf2g/go-text (first (cf2g/translate (:cmds r) "main" (str "arbace/progs/" n))))))
+                                                     _ (when (:refs-census r) (.put rcen i (vec (for [[pn o] (:refs-census r)] (str id "\t" pn "\t" o)))))
                                                      errs (when goi? (goi-check (:forms r) root))]
                                                  [(if (seq errs) "goi-error" "ok") (count (:plain r)) (:total r) (if goi? (count errs) "-")
                                                   (rung-str (:rungs r)) (rung-str (:census r))
@@ -4501,6 +4512,8 @@
                            (recur))))))]
       (doseq [w workers] @w)
       (spit (str out "/cgo.tsv") (str (str/join "\n" (map #(.get res %) (range (count lines)))) "\n"))
+      (when-not (.isEmpty rcen)
+        (spit (str out "/refs.tsv") (str (str/join "\n" (mapcat #(.get rcen %) (filter #(.containsKey rcen %) (range (count lines))))) "\n")))
       (shutdown-agents)
       (System/exit 0))
     (do (println "cgo: sample ROOT OUT LIST THREADS") (System/exit 2))))

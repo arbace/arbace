@@ -4768,6 +4768,11 @@ them settles in one round, not one round a link. The row says `refs rounds: N`. 
 *cfacts failing* (M2): the same, nothing printed, and the row says `Go pointers: off; refs off: cfacts failed: MESSAGE`; so does a
 failure of what is read off its answer (the arguments, `crt-declines`): the faults ref-cfacts-throw and ref-refs-throw plant them.
 
+*The census.* With the switch on, `arbace.kernel.cgo sample` writes OUT/refs.tsv beside cgo.tsv: a line a pointer parameter, ID,
+FUNCTION.PARAM and what became of it: `printed SHAPE`; `cfacts CAUSE [DETAIL]` (cfacts' first cause, by its names, the source's
+why beside `:source`); `cgo WHY` (a shape cgo declined: a shape or a target not printed yet, an argument no Go pointer names, an
+object in crt's memory, its function or a caller left machine); or, for a program printed with nothing, `- off WHY`.
+
 A function with a printed parameter keeps its adapter's name in the program's table, its body a panic: no code of ci's calls it (the
 shapes promise every call is the unit's own). The detail column says `Go pointers: FN.PARAM ...` with the switch on.
 
@@ -4782,8 +4787,10 @@ given); cgo-refs-order.c (an object read beside a call that writes it through a 
 the reads bound before the call, `:refw`) and cgo-refs-nested.c (nested members, a member array's element, an array member and a
 row decayed), both from the review of step 1; cgo-refs-libc-setitimer.c and cgo-refs-libc-nanosleep.c (a
 program's own libc function musl calls: none printed); cgo-refs-chain.c (twenty links: none, in two rounds); cgo-refs-huge-index.c
-and cgo-refs-size-max.c (cfacts failing on them today: their runs judged, whatever is printed); cgo-refs-struct.c again with the
-faults ref-cfacts-throw and ref-refs-throw (off). test/core/kernel/cgo-refs-struct.c (cgo-sample's list) has ten functions of `struct box` and `struct pt`: seven
+and cgo-refs-size-max.c (cfacts failing on them today: their runs judged, whatever is printed); cgo-refs-list.c (cfacts' re-check's form,
+`f(&p->a->b, &gi.b)`, and a list walked through `&p->next->v`: a pointer loaded on the way is crt's, so only getnv's local is
+printed, whatever cfacts answers: `ref-address` gives a Go pointer to a Go place alone); cgo-refs-struct.c again with the faults
+ref-cfacts-throw and ref-refs-throw (off). test/core/kernel/cgo-refs-struct.c (cgo-sample's list) has ten functions of `struct box` and `struct pt`: seven
 printed (area, norm1, span, tagged's `:null`, whole; grow and twice `:ref-mut`), keep (`:stored`), perim (`:address-taken`) and peek
 (its argument also kept: declined by cgo, the object in crt's frame) not. Printed with the switch on, built and run, its output and
 status are ci's. The fault `ref-null` (cgo_faults) gives a zero object where null was given: the run differs from ci's.
