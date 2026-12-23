@@ -1,4 +1,5 @@
 // cpp-diff-1223: what a built-in operator, a conversion and a braced list do not take makes a requirement false; the ranking of what they take
+#include <initializer_list>
 #include <cstdio>
 namespace rq2 {
 extern "C" int printf(const char *, ...);
@@ -9,6 +10,50 @@ namespace rq3 {
 extern "C" int printf(const char *, ...);
 template <class T> int a() { return requires(const T y) { y = 1; } + 2 * requires(const T y, T z) { z = y; y++; } + 4 * requires(T const y) { y += 1; }; }
 int run() { printf("%d %d\n", a<int>(), 1); return 0; }
+}
+namespace il5 {
+struct C { C(double) {} }; struct L { int n; L(std::initializer_list<int> l) : n(100 + l.size()) {} L(int) : n(1) {} L() : n(2) {} L(const L &o) : n(o.n + 1000) {} };
+struct O { static int f(int) { return 1; } static int f(std::initializer_list<int>) { return 2; } static int f(C) { return 3; } static int g(const int (&)[3]) { return 1; } static int g(std::initializer_list<int>) { return 2; } static int h(const std::initializer_list<int> &) { return 1; } static int h(double) { return 2; } static int h(int &&) { return 3; } static int k(std::initializer_list<long>) { return 1; } static int k(std::initializer_list<int>) { return 2; } static int k(int) { return 3; } static int m(L x) { return x.n; } static int m(int) { return 5; } };
+#define T(e) if constexpr (requires { O::e; }) printf("%d ", O::e); else printf("- ")
+template <class I, class O> static void run(I i) { T(f({})); T(f({1})); T(f({1, 2})); T(f({2.5})); T(f({i})); T(f(3)); T(g({})); T(g({1, 2, 3})); T(h({})); T(h({1})); T(h({i, i})); T(k({})); T(k({1})); T(k({1l})); T(k({i, 2})); T(m({})); T(m({1})); T(m({1, 2})); printf("\n"); L a{}, b{1}, c({}), d{{}}, e = {3, 4}; printf("%d %d %d %d %d\n", a.n, b.n, c.n, d.n, e.n); }
+int run() { run<int, O>(3); return 0; }
+#undef T
+}
+namespace ov8 {
+extern "C" int printf(const char *, ...);
+#define L(f) [](auto &&x) { if constexpr (requires { f(x); }) return f(x); else return -1; }
+template <class T> int oa(T) { return 1; } template <class T> int oa(const T *) { return 3; } template <class T, int N> int oa(T (&)[N]) { return 100 + N; }
+template <class T> int ob(T) { return 1; } template <class T, int N> int ob(T (&)[N]) { return 100 + N; } static int ob(double) { return 8; } template <> int ob<int>(int) { return 7; }
+template <class T, int N, class U = T> struct A { T a[N]; }; template <class T, int N> int oc(T (&)[N]) { return 100 + N; } template <class T> int oc(T) { return 1; } template <template <class, int, class> class Q, class T, int N, class U> int oc(const Q<T, N, U> &) { return 300 + N; }
+int run() { int arr[5] = {1}; const int ca[3] = {2}; printf("%d ", L(oa)(ca)); printf("%d ", L(oa)(arr)); printf("%d %d ", L(ob)(arr), L(ob)(ca)); printf("%d %d ", L(oc)(arr), L(oc)(ca)); printf("%d %d\n", oc(A<int, 3>{}), L(oc)(A<int, 4>{})); return 0; }
+#undef L
+}
+namespace ov9 {
+extern "C" int printf(const char *, ...);
+template <class T> int ov(T) { return 1; } template <class T, int N> int ov(T (&)[N]) { return 100 + N; }
+template <class T> int ow(T) { return 1; } template <class T> int ow(T *) { return 2; } template <class T, int N> int ow(T (&)[N]) { return 100 + N; } template <class T, class... R> int ow(T, R...) { return 200 + sizeof...(R); }
+template <class T> int ox(T) { return 1; } template <class T, int N> int ox(T (&)[N]) { return 100 + N; } template <class T> requires (sizeof(T) == 1) int ox(T) { return 10; } template <class T, class... R> int ox(T, R...) { return 200 + sizeof...(R); }
+template <class F, class A> static int call(F f, A &&a) { return f(a); }
+int run() { int arr[5] = {1}; const int ca[3] = {2}; printf("%d %d\n", ov(arr), ov(ca));
+#define L(f) [](auto &&x) { if constexpr (requires { f(x); }) return f(x); else return -1; }
+ printf("%d %d %d %d %d\n", L(ov)(arr), L(ov)(ca), L(ox)(arr), L(ox)(ca), L(ox)("ab")); printf("%d %d\n", L(ow)(arr), L(ow)(ca)); return 0; }
+#undef L
+}
+namespace nw7 {
+extern "C" int printf(const char *, ...);
+struct A { int x; char c; }; struct D { double d; D(double v) : d(v) {} operator double() const { return d; } };
+#define T(e) printf("%d ", (int)(requires { e; }))
+template <class I> static void run(I i, auto d, unsigned u, char c) { const I k = 5; const I big = 300; constexpr double cd = 2.0; T(I{i}); T(I{d}); T(I{2.0}); T(double{i}); T(double{k}); T(float{1.5}); T(char{i}); T(char{k}); T(char{big}); T(I{u}); T(I{c}); T(unsigned{i}); T(unsigned{k}); T((A{i, c})); T((A{1, i})); T((A{1, 65})); T((A{.x = d})); T(D{i}); T(D{1}); T(I{D(1)}); T(bool{i}); T(bool{&i}); T(new I(d)); T((A{i})); T(I(d)); T((float{cd})); printf("\n"); }
+int run() { run<int>(3, 2.5, 4, 'c'); return 0; }
+#undef T
+}
+namespace rk7 {
+extern "C" int printf(const char *, ...);
+struct O { static int a(int *) { return 1; } static int a(const int *const &) { return 2; } static int b(int *const &) { return 1; } static int b(const int *) { return 2; } static int c(int *&&) { return 1; } static int c(const int *) { return 2; } static int d(const int *) { return 1; } static int d(int (&)[2]) { return 2; } static int e(const int *) { return 1; } static int e(const int (&)[2]) { return 2; } };
+#define T(e) if constexpr (requires { O::e; }) printf("%d ", O::e); else printf("- ")
+template <class I, class O> static void run(I i) { I *p = &i; const I *q = p; I ar[2] = {1, 2}; const I ca[2] = {3, 4}; T(a(p)); T(a(q)); T(a(&i)); T(b(p)); T(b(&i)); T(b(q)); T(c(p)); T(c(&i)); T(d(ar)); T(d(ca)); T(e(ar)); T(e(ca)); printf("\n"); }
+int run() { run<int, O>(3); return 0; }
+#undef T
 }
 namespace fc1 {
 extern "C" int printf(const char *, ...);
@@ -72,6 +117,11 @@ int run() { int i = 1; auto b = ((void)i, B()); using T = decltype((void)i, B())
 int main() {
   try { printf("rq2\n"); rq2::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("rq3\n"); rq3::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("il5\n"); il5::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("ov8\n"); ov8::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("ov9\n"); ov9::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("nw7\n"); nw7::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("rk7\n"); rk7::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("fc1\n"); fc1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("bc1\n"); bc1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("ch1\n"); ch1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }

@@ -10370,10 +10370,10 @@
       (= :init-list (:op e))
       ;; (cpp-def2, the checker: a list-initialization sequence marked :list, and one to std::initializer_list<X> :il, for
       ;; [over.ics.rank]/3.1, better-ics?)
-      ((fn [r] (if (and r (checking?)) (assoc r :list true) r))
+      ((fn [r] (if r (assoc r :list true) r)) ; (the code generator's too: cpp-diff-1223, `f({})` of f(int) and f(initializer_list<int>))
       (cond (init-list-elem pt) (let [el (init-list-elem pt) rs (map #(ics % el) (:items e))]
                                   ;; [over.ics.list]/5: the worst conversion of an element
-                                  (when (every? some? rs) (cond-> {:rank (reduce max 0 (map #(long (:rank %)) rs))} (checking?) (assoc :il true))))
+                                  (when (every? some? rs) (assoc {:rank (reduce max 0 (map #(long (:rank %)) rs))} :il true)))
             (and (abi/class? pt) (aggregate? pt)) {:rank 3}
             ;; (cpp-s11: a non-aggregate class, [over.ics.list]/7: a user-defined conversion when [over.match.list] finds
             ;; a viable constructor for the list, none when it finds none; <format>'s _Utf32_view<subrange<iterator>>
@@ -10471,8 +10471,8 @@
           :else (when-let [r (ics (if (lv? e) e e) pt)]
                   (cond-> (assoc r :sub (if (= :rref (:k p)) -1 (inc (long (or (:sub r) 0)))))
                     ;; (cpp-sema-ovl: a temporary's binding after a qualification conversion, better-ics?'s [over.ics.rank]/3.2.1)
-                    (and (checking?) (= 0 (long (:rank r))) (pos? (long (or (:sub r) 0)))) (assoc :qual true)
-                    (and (checking?) (= 0 (long (:rank r))) (zero? (long (or (:sub r) 0))) (not (:fnptr r))) (assoc :temp-id true)))))
+                    (and (= 0 (long (:rank r))) (pos? (long (or (:sub r) 0)))) (assoc :qual true)
+                    (and (= 0 (long (:rank r))) (zero? (long (or (:sub r) 0))) (not (:fnptr r))) (assoc :temp-id true)))))
               (assoc :refb true))
       (abi/class? pt)
       (cond
@@ -10599,13 +10599,14 @@
              ;; value: the identity -- a direct binding, or a by-value parameter's exact type -- a proper subsequence of a sequence
              ;; whose only conversion is a qualification conversion: cpp0x/ref-bind4.C's f1(int *) over f1(const int *const &),
              ;; f3(int *const &) over f3(const int *) for an int*)
-             (and (checking?) (not= (boolean (:refb a)) (boolean (:refb b)))
+             ;; (the code generator's too, cpp-diff-1223: f(T (&)[N]) before f(const T *) for an int[5])
+             (and (not= (boolean (:refb a)) (boolean (:refb b)))
                   (let [id? (fn [x] (and (= 0 (long (:rank x))) (not (:fnptr x)) (not (:d2b x)) (not (:qual x))
-                                         (if (:refb x) (not (:temp-id x)) (zero? (long (or (:sub x) 0))))))
+                                         (if (:refb x) (or (not (:temp-id x)) (not (checking?))) (zero? (long (or (:sub x) 0))))))
                         q? (fn [x] (and (= 0 (long (:rank x))) (not (:fnptr x)) (if (:refb x) (:qual x) (pos? (long (or (:sub x) 0))))))]
                     (or (and (id? a) (q? b)) (and (id? b) (q? a)))))
              (let [id? (fn [x] (and (= 0 (long (:rank x))) (not (:fnptr x)) (not (:d2b x)) (not (:qual x))
-                                    (if (:refb x) (not (:temp-id x)) (zero? (long (or (:sub x) 0))))))]
+                                    (if (:refb x) (or (not (:temp-id x)) (not (checking?))) (zero? (long (or (:sub x) 0))))))]
                (id? a))
              (and (:arith a) (:arith b) (fp-better? (:arith a) (:arith b))) true
              (and (:arith a) (:arith b) (fp-better? (:arith b) (:arith a))) false
@@ -11151,7 +11152,7 @@
     (and (abi/enum? ft) (:scoped (abi/enm (:id ft)))) nil
     ;; (cpp-def2, the checker: [dcl.init.list]/7.5 (P1957R2, which GCC applies to every standard as a defect report), a pointer or
     ;; a pointer to member to bool narrows: cpp0x/initlist92.C's Test1({"false"}) of Test1(bool))
-    (and (checking?) (= :bool (abi/bn tt)) (or (abi/ptr? ft) (abi/mptr? ft))) :always
+    (and (= :bool (abi/bn tt)) (or (abi/ptr? ft) (abi/mptr? ft))) :always
     ;; (cpp-extfloat: [dcl.init.list]/7.2 since P1467R9, a floating type to one whose conversion rank is neither greater than nor
     ;; equal to its, an extended type's too: :fp-ext, a constant whose value is finite and in the target's range excepted)
     (and (abi/floating? ft) (abi/floating? tt) (not (and (narrow-fp-rank (abi/bn ft)) (narrow-fp-rank (abi/bn tt)))))
@@ -11209,7 +11210,8 @@
   "The initializer `init` (init-for's) of an object of type `t` from the list element `src`: a narrowing conversion refused
   (:narrowing, at the element). `init` returned."
   [init t src]
-  (when (and *narrowing* (checking?) (>= (long *cxx-year*) 11) (map? init) (not= :init-list (:op src)))
+  ;; (the code generator's too in a requirement: cpp-diff-1223)
+  (when (and (or (and *narrowing* (checking?)) (and *in-requirement* (not (checking?)))) (>= (long *cxx-year*) 11) (map? init) (not= :init-list (:op src)))
     (case (:i init)
       :bind-temp (narrow-check! (:init init) (:ty init) src)
       :expr (let [x (:e init) tt (abi/unq (abi/non-ref t))]
@@ -11223,7 +11225,7 @@
                                   ;; (cpp-extfloat: in a requirement's expression the narrowing is the substitution's failure,
                                   ;; [expr.prim.req.simple]/1 with [dcl.init.list]/3: libstdc++'s C++23 complex<T>(const complex<U>&),
                                   ;; explicit(!requires(_Up __u) { value_type{__u}; }), cpp23/ext-floating12.C)
-                                  (= v :nonconst) (and (or *pedantic-errors* *cx-requirement*) (not (abi/enum? ft)))
+                                  (= v :nonconst) (and (or *pedantic-errors* *cx-requirement* *in-requirement*) (not (abi/enum? ft)))
                                   :else (narrows-value? k ft tt v))
                         (throw (ex-info (str "codegen: narrowing conversion from '" (narrow-type-name ft) "' to '" (narrow-type-name tt) "'"
                                              (when (= v :nonconst) " (not a constant)"))
@@ -21149,7 +21151,7 @@
                              (h e n))
                            *on-refusal*)]
   ;; (cpp-extfloat: a body analyzed while a requirement is (an instantiation it asks) is no requirement's expression)
-  (if *cx-requirement* (binding [*cx-requirement* false] (analyze-fn!* fid)) (analyze-fn!* fid))))
+  (if (or *cx-requirement* *in-requirement*) (binding [*cx-requirement* false *in-requirement* false] (analyze-fn!* fid)) (analyze-fn!* fid))))
 
 (defn- analyze-fn!*
   [fid]
