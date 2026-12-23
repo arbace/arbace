@@ -55,24 +55,36 @@
 (defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
   (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
 
-(defn- words-of "Every word of 64 bits in O's data, at its boundary." [o]
-  (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
-        :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
-        i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
-    (.getLong b (int i))))
+(defn- words-of
+  "Every word of 64 bits in O's data, at its boundary, and those off it that are where a function of CODE begins (its address in a packed struct).
+  No other address there: the last bytes of a double, 120.0, and zeros after it read as 0x405e00."
+  [o {:keys [functions]}]
+  (let [begins (if (= flat/*mutant* :words-aligned) #{} (set functions)) low (long (reduce min Long/MAX_VALUE begins)) high (long (reduce max -1 begins))]
+    (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
+          :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN) at (rem (long (:addr s)) 8)]
+          i (range 0 (- (count (:data s)) 7))
+          :let [w (.getLong b (int i))]
+          :when (or (zero? (rem (+ at (long i)) 8)) (and (<= low w high) (begins w)))]
+      w)))
 
 (defn- amd64-differences
   "The cases of O's tables of differences, as places of its CODE: from each address in data that is not written and that an instruction
-  names, the words of 32 bits, each a distance from that address, as long as they lead to instructions and up to the next address so named; of them those in the
+  names, the words of 32 bits, each a distance from that address, or from an address of the same function's code that it names too (labels' addresses
+  that a program subtracts), as long as they lead to instructions and up to the next address so named; of them those in the
   function that names the table. What lies there may be no table: a place too many is one more that a jump is compared with."
   [o {:keys [insns]}]
   (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
                [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
         word (fn [^long a] (some (fn [[^long from ^long n ^java.nio.ByteBuffer b]] (when (<= from a (+ from n -4)) (long (.getInt b (int (- a from)))))) data))
-        named (reduce (fn [m [_ {:keys [to in]}]] (if (and (integer? to) (word to)) (update m to (fnil conj #{}) in) m)) (sorted-map) insns)]
+        ;; [ADDRESS FUNCTION] of every number and address that an instruction names, where a jump or a call goes left out
+        said (for [[_ {:keys [insn ops to in]}] insns n (if (re-find #"^(J|CALL|TAILJ)" insn) [] (cons to ops)) :when (integer? n)] [(long n) in])
+        named (reduce (fn [m [n in]] (if (word n) (update m n (fnil conj #{}) in) m)) (sorted-map) said)
+        labels (when-not (= flat/*mutant* :labels-unread)
+                 (reduce (fn [m [n in]] (if (= in (:in (get insns n))) (update m in (fnil conj #{}) n) m)) {} said))]
     (for [[[base in] [end _]] (partition 2 1 [[nil nil]] (seq named))
+          from (cons base (mapcat #(get labels %) in))
           a (take-while #(or (nil? end) (< (long %) (long end))) (iterate #(+ 4 (long %)) base))
-          :let [w (word a) to (when w (+ (long base) (long w))) x (get insns to)]
+          :let [w (word a) to (when w (+ (long from) (long w))) x (get insns to)]
           :while x
           :when (in (:in x))]
       to)))
@@ -138,10 +150,10 @@
   {"amd64" amd64-differences "arm64" arm64-differences})
 
 (defn- places-of
-  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits at its boundary, and
+  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits (`words-of`), and
   those of its `differences`."
   [isa o code]
-  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (words-of o)))
+  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (words-of o code)))
 
 (defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
 (defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
@@ -253,6 +265,10 @@
       [(k/print-unit (c/raise commands (str nm ".nodes") {:crop :c :nodes nm})) records])
     (catch arbace.lang.ExceptionInfo e (if-let [c (:asm/class (ex-data e))] {:refused (name c) :why (.getMessage e)} (throw e)))))
 
+(defn- lowered-or-crash "`lowered`, a failure of the lowering's own its result too: the class crash, the exception's text." [crop table file]
+  (try (lowered crop table file)
+       (catch Exception e {:refused "crash" :why (str/replace (str e) #"\s+" " ")})))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judge
 
@@ -325,7 +341,7 @@
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
   recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls compressed] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed lacks] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -338,6 +354,8 @@
         judged (fn [n table edit judge]
                  (let [out (str work "/" n) r (lowered crop table out edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])]
                    [(or (when-let [m (get most (symbol n))] (when (vector? r) (let [k (count (str/split-lines (text (str out ".core"))))] (when (> k (long m)) (str k " lines of text, more than " m)))))
+                        ;; a trap the program can never need, asked at none of its places (:lacks)
+                        (when-let [words (get lacks (symbol n))] (when (and (vector? r) (str/includes? (text (str out ".core")) words)) (str "its text holds \"" words "\"")))
                         (judge r out))
                     (when (vector? r) (second r))]))
         written (fn [r out f] (cond (map? r) (:why r)
@@ -447,7 +465,7 @@
   record state CROP FILE FUNCTION ... | record values FILE: a machine's output as a record's text
   census ROOT WORK CROP LIST OUT: `census`' rows in the file OUT, the counts printed
   units ROOT CROP LIST OUT: each executable of LIST (NAME<tab>FILE) lowered to OUT/NAME.core, a line a program in OUT/units.tsv: NAME,
-  lowered or refused, the class, why."
+  lowered or refused, the class (crash, a failure of the lowering's own), why, or the table's records it has."
   [& [verb a b c d e :as args]]
   (case verb
     "check" (let [rs (doall (check a b c d (not= e "all"))) bad (filter second rs) recs (into #{} (mapcat #(nth % 2)) rs)
@@ -469,10 +487,11 @@
                (doseq [[k c] (sort-by (fn [[k c]] [(first k) (- (long c)) (str k)]) @n)] (println (str c "\t" (str/join "\t" k))))
                (shutdown-agents))
     "units" (let [isa (asm/isa-of (keyword b)) form (read-string (text (str a "/test/core/mach/" (:arch-dir isa) ".edn")))]
-              (spit (str d "/units.tsv")
-                    (str/join (for [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered (keyword b) form f)]]
-                                (if (map? r)
-                                  (str n "\trefused\t" (:refused r) "\t" (:why r) "\n")
-                                  (do (spit (str d "/" n ".core") (first r)) (str n "\tlowered\t-\t-\n"))))))
+              (with-open [o (java.io.PrintWriter. (str d "/units.tsv"))]
+                (doseq [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered-or-crash (keyword b) form f)]]
+                  (.println o ^String (if (map? r)
+                                        (str n "\trefused\t" (:refused r) "\t" (:why r))
+                                        (do (spit (str d "/" n ".core") (first r)) (str n "\tlowered\t-\t" (str/join " " (second r))))))
+                  (.flush o)))
               (shutdown-agents))
     (do (println "usage: arbace.kernel.asm.run check | record | units") (System/exit 2))))

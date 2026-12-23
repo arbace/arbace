@@ -2587,6 +2587,9 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   the first unmapped page, the pages before it changed; a system call's buffer in a page it may not write (or read) is its
   short count or `EFAULT` as above. A growing `mremap` moves the mapping's protection with its pages; a range of two
   protections (two mappings to Linux) is `EFAULT` (mremap-protect-run, the review of ccdadab15a, M1).
+  `PROT_EXEC` is kept beside them, a slab's X, for the machine emulators alone (emu-protect-1223: crt the one keeper of the
+  pages' protection, emu's fetch asks X): no access of crt's reads it, so a C program's answers are the same with it and without,
+  a mapping split where only `PROT_EXEC` changes included (mprotect-exec-run).
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as `SIGSEGV`. A thread's
   stack is the run of adjacent mappings below its top (Mem.StackLo: a stack of several mappings is one,
   thread-stack-two-maps-run), its guard page among them: a frame's access into the guard is a fault there, `SEGV_ACCERR` to
