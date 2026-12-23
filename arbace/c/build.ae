@@ -3615,24 +3615,52 @@
   x86-64 ABI does. A unit may declare a function with other integer types than the one that defines it (an IR module's i32 lowered
   as unsigned, a library's int signed): the caller reads a narrow result at its own type (gcc reads eax at the declared type), and
   the callee a narrow parameter at its own. SLOT :ret or a parameter's index, DECL the caller's ity there, SIG the definition's
-  fn-sig (nil when the link takes none of its own: a native, an alias, an undefined function). The width the call converts to:
+  fn-sig (nil when the link takes no C definition: a native, an alias, an undefined function). The width the call converts to:
   the caller's for a narrow result the definition does not return as it, the definition's for a narrow parameter the caller does
-  not pass as it, else \"i64\", which no back end converts (IConv, cf2g's norm)."
+  not pass as it, else \"i64\": no conversion (call-conv and conv-widths leave the call as it was). A native's or an alias's widths
+  are not known here: its call is left as it was."
   [sig slot decl]
   (if (= slot :ret)
-    (let [d (first sig)] (if (and (narrow-itys decl) (or (nil? sig) (not= d decl))) decl "i64"))
+    (let [d (first sig)] (if (and sig (narrow-itys decl) (not= d decl)) decl "i64"))
     (let [d (get (second sig) slot)] (if (and d (narrow-itys d) (not= d decl)) d "i64"))))
 
 (defn- call-conv
   "The width a direct call of e (its id fid) converts at SLOT (call-width): decided where the call is resolved, at the link (a fragment's
-  ?yN, link-text's subst) or here (build-program-direct, the link's chosen function)."
+  ?yN, link-text's subst, which drops the conversion where it is \"i64\": conv-widths) or here (build-program-direct, the link's
+  chosen function: nil for \"i64\", no conversion), so a call of equal widths keeps the text it had."
   [e fid slot decl]
   (if (:frag *p*)
     (let [^ArrayList cs (:convs *p*) n (.size cs)]
       (.add cs [(Long/parseLong (subs (name fid) 2)) slot decl])
       (symbol (str "?y" n)))
     (let [c (.get ^HashMap (:chosen *p*) (global-key e))]
-      (call-width (when (and c (:e c) (not (:alias c)) (not (:asm c)) (= :fn (:kind (:e c)))) (fn-sig (:t (:e c)))) slot decl))))
+      (let [w (call-width (when (and c (:e c) (not (:alias c)) (not (:asm c)) (= :fn (:kind (:e c)))) (fn-sig (:t (:e c)))) slot decl)]
+        (when (not= "i64" w) w)))))
+
+(defn- conv-widths
+  "A fragment's item text s with each `(cv ?yN X)` decided (call-width by (width N)): `(cv \"W\" X)`, or X alone where W is
+  \"i64\". From the last to the first, so an inner one is decided before the one around it; X's end found by its parentheses,
+  string literals skipped."
+  ^String [^String s width]
+  (let [m (re-matcher #"\(cv \?y(\d+) " s)
+        found (loop [acc ()] (if (.find m) (recur (conj acc [(.start m) (.end m) (Integer/parseInt (.group m 1))])) acc))
+        close (fn [^StringBuilder b ^long from]
+                ;; the index of the parenthesis that closes the form opened before `from`
+                (loop [i from depth 0 in-str false]
+                  (let [c (.charAt b i)]
+                    (cond
+                      in-str (cond (= c \\) (recur (+ i 2) depth true) (= c \") (recur (inc i) depth false) :else (recur (inc i) depth true))
+                      (= c \") (recur (inc i) depth true)
+                      (= c \() (recur (inc i) (inc depth) false)
+                      (= c \)) (if (zero? depth) i (recur (inc i) (dec depth) false))
+                      :else (recur (inc i) depth false)))))
+        b (StringBuilder. s)]
+    (doseq [[st en n] found]
+      (let [w (width n)]
+        (if (= "i64" w)
+          (let [e (close b en)] (.deleteCharAt b (int e)) (.delete b (int st) (int en)))
+          (.replace b (int st) (int en) (str "(cv " (pr-str w) " ")))))
+    (str b)))
 
 (defn call-node [f h args r]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
@@ -3749,7 +3777,7 @@
                                         (let [pt (when (< i np) (nth ps i))
                                               d (when (and pt (= :i (kind pt)) (not (ptr? pt))) (ity pt))]
                                           (if (and d (seq? a) (= 'ai (first a)) (or (narrow-itys d) (#{"i64" "u64"} d)))
-                                            (list 'ai (list 'cv (call-conv e fid i d) (second a)))
+                                            (if-let [w (call-conv e fid i d)] (list 'ai (list 'cv w (second a))) a)
                                             a)))
                                       argns))
                     argns)
@@ -3763,7 +3791,7 @@
                               (list 'cv (ity t) (list 'call callee argns))
                               ;; ci-call-types-1223: a direct call's narrow result at the caller's width (call-width)
                               (and cc (narrow-itys (ity t)) (not (ptr? t)))
-                              (list 'cv (call-conv e fid :ret (ity t)) (list 'call callee argns))
+                              (let [c (list 'call callee argns)] (if-let [w (call-conv e fid :ret (ity t))] (list 'cv w c) c))
                               :else (list 'call callee argns))}
           :f {:k :f :t t :n (list 'fcall callee argns)}
           :w {:k :w :t t :n (list 'wcall callee argns)}
@@ -6586,12 +6614,11 @@
                         ;; ci-call-types-1223: a call's width (call-width), by the function the link takes
                         s (if (neg? (.indexOf s "?y")) s
                               (let [fr (frags i)]
-                                (str/replace s #"\?y(\d+)"
-                                             (fn [[_ n]]
-                                               (let [[l slot decl] ((:convs fr) (Integer/parseInt n))
-                                                     [k _] ((:fns fr) (int l))
-                                                     c (.get ^HashMap (:chosen *p*) (rk i k))]
-                                                 (pr-str (call-width (when (and c (not (:alias c))) (:sig c)) slot decl)))))))]
+                                (conv-widths s (fn [n]
+                                                 (let [[l slot decl] ((:convs fr) n)
+                                                       [k _] ((:fns fr) (int l))
+                                                       c (.get ^HashMap (:chosen *p*) (rk i k))]
+                                                   (call-width (when (and c (not (:alias c))) (:sig c)) slot decl))))))]
                     (str/replace s #"\?([fs])(\d+)"
                                  (fn [[_ k n]]
                                    (str (or (aget (if (= k "f") fm sm) (Integer/parseInt n))
