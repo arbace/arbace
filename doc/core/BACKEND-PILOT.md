@@ -4486,7 +4486,8 @@ is keyed by every function whose address the program takes. The raising to the f
 
 **Memory.** The flat unit's text is now raised a command at a time (`arbace.kernel.c/raise-text`, print-unit's text byte for byte), and a unit of
 more than 2,000 functions is emitted without its operations' keys kept between the passes: eval/panics (4,130 functions) is emitted at
-GOMEMLIMIT=2GiB, peak 4.7 GB, much of its time the collector's. The unit is still read whole; that is what a larger program costs.
+GOMEMLIMIT=2GiB, peak 4.7 GB, in 464 s, most of it the collector's. At 7 GiB (peak 7.6 GB) the same program, the store empty, is raised in 67 s, read in 18 and
+emitted in 42 (arm64), samples/io in 71, 27 and 57. The unit is still read whole; that is what a larger program costs.
 
 A name the *program* leaves undefined refuses it, as before; one only the runtime names (`dl_iterate_phdr`, reached from std's backtraces) is told,
 and a call of it faults by its name, as in C's link.
@@ -4523,8 +4524,8 @@ io's and Rust's (8.0 s against 3.4 for io, 4.6 against 1.5 for eval/panics). Of 
 take 0.6 and 0.8 of the evaluator's time, most of theirs being atomic operations, steps still (12.9 million in threads; §31's templates,
 landed since this branch's base, are for them).
 
-**arm64**: six programs (llvm-rt-eh, llvm-rt-dyn, coroutine, atomics, threads, thread-throw) emitted for it and read by the loader's check on
-this host (`flatrun --native-check`): 525 to 806 functions each, every one passed. Not run on arm64.
+**arm64**: eight programs (llvm-rt-eh, llvm-rt-dyn, coroutine, atomics, threads, thread-throw, samples/io, Rust eval/panics) emitted for it and
+read by the loader's check on this host (`flatrun --native-check`): 543 to 4,235 functions each, every one passed. Not run on arm64.
 
 ### 34.5 Refused by the function's name
 
@@ -4568,6 +4569,5 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
   Not run at all: C++ runtime/library; Rust eval/std, threads, vectors, intrinsics, synthetic/collections, drops. (runtime/hello: see the report.)
 - The other recorded programs that name a runtime: 17 of gxx-dg-run's 23, and 60 of rsi's 73.
 - arm64: a run.
-- A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's (505 to 960 s; its new functions' own time far
-  less). Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.
+- A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.
 - The images are text, 80 KB and more a function: P112 (a), or a binary form.

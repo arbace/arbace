@@ -118,7 +118,10 @@
   (try
     (let [mods (mapv read-forms paths)
           eh (boolean (some emit/unwinds? mods))
-          frs (binding [emit/*personalities* (conj emit/*personalities* "rust_eh_personality") emit/*eh-dyn* (boolean (seq rts)) emit/*eh-mutant* (:eh *link-mutant*)] (mapv emit/emit-module mods))
+          emitted (fn [all] (binding [emit/*personalities* (conj emit/*personalities* "rust_eh_personality") emit/*eh-dyn* (boolean (seq rts))
+                                      emit/*unwind-all* all emit/*eh-mutant* (:eh *link-mutant*)]
+                              (mapv emit/emit-module mods)))
+          frs (emitted false)
           {:keys [lib]} ctx
           [layer-frag layer-defs layer-refs] (map ctx (if eh [:eh-layer-frag :eh-layer-defs :eh-layer-refs] [:layer-frag :layer-defs :layer-refs]))
           names (map frag-names frs)
@@ -131,7 +134,8 @@
           rt (when (and kind (not bare)) (get rts kind))
           own (set (for [fr frs :let [nms (into {} (:fns fr))] c (:fcands fr) :when (:item c)] (or (get nms (:k c)) (str (:k c)))))]
       (if rt
-        (let [r (runtime-link ctx @rt frs)] (assoc r :nodes (norm-objs (:nodes r)) :own own :left (:undefined r) :rt kind))
+        ;; with a runtime an exception may pass through a module that has no landing pad: its calls tested too
+        (let [r (runtime-link ctx @rt (if (every? emit/unwinds? mods) frs (emitted true)))] (assoc r :nodes (norm-objs (:nodes r)) :own own :left (:undefined r) :rt kind))
         {:nodes (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
                             (into (conj frs layer-frag) (when-not bare (map #(lib-fragment lib %) srcs))) :libc-start (not bare)))
          :own own :left left :srcs srcs}))
