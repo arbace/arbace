@@ -26132,7 +26132,7 @@ reaches `kind`, which refuses it as `wide`, so a scalar, an arithmetic operation
 
 **The classes of the rest** (23 runs; `run-refusal` and the lowering):
 - `async` (5: mlir-runner/async*.mlir): async's runtime (its tokens, values, groups and worker threads) is not on the core.
-  This is a slice of its own (mlir-async-1223).
+  It was a slice of its own, mlir-async-1223, and is lowered now (§35.13).
 - `amx` (7: Vector/CPU/X86/AMX): lli runs that use x86's AMX tiles. mliri does not run them either (its records fail them).
 - `lli-x86` (6: Vector/CPU/X86 dot, mask-compress, rsqrt, sparse-dot-product, vp2intersect-i32, inline-asm-vector-avx512):
   lli's module (mlir-translate --mlir-to-llvmir piped to lli --entry-function) and x86's own operations, neither of them
@@ -26153,6 +26153,64 @@ classes. The new controls, each of which must fail:
 - `:ctor-priority`: the constructors run in the module's order;
 - `:wide-half`: an i128's high half is not copied;
 - `:pool-pad`: max_pool2d's window is not offset by the padding.
+
+### 35.13 async on the core's threads (mlir-async-1223)
+
+The five async runs (mlir-runner/async.mlir, async-value.mlir, async-group.mlir, async-error.mlir and async-func.mlir) are lowered
+now. The dialect is lowered as -async-to-async-runtime and -async-func-to-async-runtime make it, at llvmorg-23.1.5. The runtime
+under it is rt.c.ae's: AsyncRuntime.cpp's tokens, values and groups, on the core's threads.
+
+**The runtime** (rt.c.ae, `mlirflat_async_*`). An object is a token, a value or a group. It is pending, available, or in the
+error state. A value's storage follows the object's header, laid out as a function's result in memory (`result-layout`). A
+group keeps the tokens added to it, and `mlirflat_async_add` returns each token's rank. Every object is held by one lock and
+one condition, both musl's. A change of any state wakes every waiter. The runtime's functions:
+- `mlirflat_async_await` blocks until the object is available or in the error state. For a group, it blocks until each of the
+  group's tokens is.
+- `mlirflat_async_is_error` reads the error state. A group is in error when one of its tokens is
+  (mlirAsyncRuntimeIsGroupError).
+- `mlirflat_async_spawn` runs a function on a thread of its own (musl's pthread_create) and counts it until it ends.
+- `mlirflat_async_join`, called by main after the entry, waits for that count to reach zero, as AsyncRuntime's destructor
+  waits for its threads' work.
+- `mlirAsyncRuntimePrintCurrentThreadId` is the library's own export.
+
+**Determinism.** crt's scheduler passes one baton between the program's threads, at calls (§47.8, CS11 (a)). So a run is
+deterministic: async.mlir's and async-group.mlir's outputs, thread ids included, were identical over two runs. No scheduler of
+the lowering's own was needed. Nothing assumes an order that MLIR's thread pool does not give. Each await blocks on its object,
+and each coroutine waits for its dependencies and operands before its body runs.
+
+**A coroutine** is an async.execute's body or an async.func. It is a function of one parameter, its closure, lowered beside
+the module's functions (`coroutine!`), and it runs on a thread of its own, where an await blocks. The closure is a heap buffer
+written at the execute or the call. It holds the coroutine's result objects, then its dependencies and operands, then the
+values its body takes from the function around it. An execute's free values are found by name: every operand of the body
+defined outside it. Each is laid out as a result in memory: an index, an integer and a float in 8 bytes, a vector by its
+bytes, a memref by its descriptor's parts, an unranked memref by its rank and a copy of its descriptor. The buffer is never
+freed. A coroutine's frame lives until CoroSplit's cleanup, and the run ends soon after.
+
+The coroutine first awaits its dependencies and operands, then reads its operands' values. Then its body runs. Its
+terminator (async.yield, async.return) stores the values, then makes the values available, then the token. A failure
+sets every result to the error state and returns. Two things fail a coroutine (AsyncToAsyncRuntime.cpp's AssertOpLowering
+and AwaitOpLoweringBase):
+- a failed cf.assert in its body, which prints nothing;
+- an await, in its body, of an operand that is in the error state.
+
+Outside a coroutine, an await of an object in the error state is cf.assert's failure, with "Awaited async operand is in
+error state". async.runtime.await and async.runtime.is_error are the runtime's own: a wait that does not look at the error
+state, and a read of it. An async.call runs its async.func's coroutine on a thread of its own, the arguments in its closure.
+MLIR starts the coroutine in the caller, up to its first await of something not available. None of the five runs can tell
+the difference, since the caller only waits for its results.
+
+**Checks.** The five runs pass on ci, each held to mliri's record. The own program `mlir-flat/async.mlir` covers:
+- a closure of an index, a float, a vector and a memref;
+- a value of a vector;
+- a chain of dependencies, each seeing the one before's store;
+- a group's ranks and its error state.
+It is in the sample, with async-func.mlir. The control `:async-error` makes a failed coroutine's results available instead of
+in error, and it must fail: async-error.mlir's CHECK lines reject it, and so do the own program's.
+
+**Not covered**:
+- the async-to-async-runtime level's own operations other than await and is_error (async.runtime.create, set_available and the
+  rest): refused as `async`, by name. None of the corpora has them in a run;
+- a coroutine in a function versioned for vector lengths: the coroutine is lowered at the lengths in force where it starts.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
