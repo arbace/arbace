@@ -153,6 +153,13 @@ windows (§5). So a known place decides only which test is emitted, never a resu
   u's load reads the old byte), `--known-ro-store` (r's store lands), `--known-delta-skew` and `--known-delta-skew1` (a data
   window's test with the other's delta: h's run, and the run with no argument, fault) and `--known-one-data` (no second test: h's
   stores step).
+- **Measured** (2026-12-23, arm64, the host's load average about 25, `--no-known` against the default, the same unit and the
+  same emitter): C's kept unit (c-diff-kept.c's, SPEC §50: 379 functions, 1236 accesses known) 256,975 words to 237,255 (-7.7%)
+  without the allocator, 274,324 to 235,670 (-14.1%) with it (`--regs loop`); its run, each output compared with kept.out's 1809
+  bytes and 14 steps in each image (no known access missed), best and median of 11 interleaved runs, the unit's reading
+  included: without the allocator 889 and 1218 ms to 823 and 1086, with it 1143 and 1567 ms to 851 and 1224. A managed unit,
+  WebAssembly's array_copy.wast as wasm-flat raises it (532 functions, 363 accesses known: its linear memory's through computed addresses, never
+  known): 231,453 words to 226,326 (-2.2%), 8 steps each; its run prints nothing, so no time is compared by its output.
 - **Threads, a limit**: a program that starts a thread runs its calls as their steps (native calls off), and no proof here runs a
   known access on a second thread's stack (its first window, §25.3). The window test there is the run-time one too, so a miss is
   the step, but the known path is not measured in a threaded program.
