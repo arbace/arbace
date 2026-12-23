@@ -4214,6 +4214,14 @@
 (defn- uses-sym? [forms s]
   (boolean (some #(= s %) (tree-seq coll? seq forms))))
 
+(defn- sym-index
+  "Every leaf of forms (what uses-sym? compares a symbol with), a set: walked once, asked per symbol (leftovers' row 41: a walk of the
+  package per symbol asked was 5.8 of 20.7 s)."
+  ^java.util.HashSet [forms]
+  (let [h (java.util.HashSet.)]
+    ((fn walk [x] (if (coll? x) (run! walk (seq x)) (.add h x))) forms)
+    h))
+
 (defn- wtype-lit "A wty's crt.WType literal, as cf2g's wvars." [w]
   (let [n (Long/parseLong (subs w 1))]
     (case (first w)
@@ -4503,8 +4511,9 @@
                       infos (sort-by (comp str :key) (filter some? (vals @(:aggs ctx))))
                       held? (fn [x] (or (:opaque x) (:vec x) (:cx x)))
                       forms (into forms (mapcat #(agg-forms % taken) (remove held? infos)))
-                      own? (fn [x] (some #(uses-sym? (filter (fn [f] (and (seq? f) (#{'go/func 'go/type 'go/var} (first f)))) forms) %)
-                                         [(:name x) (:load x) (:store x)]))
+                      ;; the symbols the functions, types and variables name, walked once
+                      ^java.util.HashSet own-syms (sym-index (filter (fn [f] (and (seq? f) (#{'go/func 'go/type 'go/var} (first f)))) forms))
+                      own? (fn [x] (some #(.contains own-syms %) [(:name x) (:load x) (:store x)]))
                       forms (into forms (mapcat #(agg-forms % taken) (filter #(and (held? %) (not (:cx %)) (own? %)) infos)))
                       ;; a complex type's functions, those named alone, its struct when a function or a variable's type names it
                       named (HashSet.)
@@ -4518,7 +4527,8 @@
                                                     fns (filter #(and (not (type? %)) (use %)) fs)]
                                                 (concat (when (or (seq fns) (.contains named (:name x))) (filter type? fs)) fns)))
                                       (filter :cx infos)))))
-        used (fn [s] (uses-sym? (filter #(and (seq? %) (= 'go/func (first %))) forms) s))
+        ^java.util.HashSet fn-syms (sym-index (filter #(and (seq? %) (= 'go/func (first %))) forms))
+        used (fn [s] (.contains fn-syms s))
         crung (into {} (for [f (:functions (facts/census unit))] [(:name f) (:rung f)]))
         forms (into forms (filter #(used (second %)) helpers))
         forms (into forms (wide-decls forms (:wide ctx)))
