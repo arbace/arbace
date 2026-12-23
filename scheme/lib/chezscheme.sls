@@ -164,7 +164,7 @@
           ;; crops-silent-3: Chez's fxvectors, the immutable objects' mark, string-truncate! (go/arbace/scm/prim_vector.ae)
           (only (psyntax system $all) fxvector? fxvector make-fxvector fxvector-length fxvector-ref fxvector-set! fxvector->list list->fxvector
                 fxvector-copy fxvector-fill! $immutable! $immutable? string-truncate! bytevector-truncate! $vector-copy-into! $condition-text $assertion-violationf $format-condition?
-                $make-format-condition $errorf $warningf
+                $make-format-condition $errorf $warningf $condition-formatter!
                 flvector? flvector make-flvector flvector-length flvector-ref flvector-set! flvector->list list->flvector flvector-copy flvector-fill!)
           (rename (only (rnrs) string->number number->string record-constructor hashtable-keys hashtable-entries) (string->number r6-string->number) (number->string r6-number->string)
                   (record-constructor r6-record-constructor) (hashtable-keys r6-hashtable-keys) (hashtable-entries r6-hashtable-entries))
@@ -323,8 +323,20 @@
                  ((n x) (let loop ((n n) (acc '())) (if (= n 0) acc (loop (- n 1) (cons x acc)))))))
   ;; Chez's errorf and warningf: &format conditions, the control string their message and the arguments their irritants, formatted
   ;; when displayed (fmt-edges.chez; scheme-format-1223); warningf's raise continuable
-  (define errorf $errorf)
-  (define warningf $warningf)
+  ;; their arguments checked as Chez's errorf checks them, the error its own (sfmt-review.chez: "invalid message argument 5 (who = w,
+  ;; irritants = ())", "invalid who argument 5 (message = "x", irritants = ())"; the message before the who when both are wrong,
+  ;; and warningf's and assertion-violationf's checks the same, built as recommended, not ruled by the user)
+  (define (format-args-check name who msg args)
+    (unless (string? msg)
+      ($assertion-violationf name "invalid message argument ~s (who = ~s, irritants = ~s)" msg who args))
+    (unless (or (not who) (symbol? who) (string? who))
+      ($assertion-violationf name "invalid who argument ~s (message = ~s, irritants = ~s)" who msg args)))
+  (define (errorf who msg . args) (format-args-check 'errorf who msg args) (apply $errorf who msg args))
+  (define (warningf who msg . args) (format-args-check 'warningf who msg args) (apply $warningf who msg args))
+  ;; SF1 (scheme-format-1223): a &format condition's text made by this format, every directive of Chez's (errorf's control
+  ;; string as the user wrote it); #f, the runtime's own, when format refuses the control string or its arguments
+  (define $condition-formatter-set
+    ($condition-formatter! (lambda (s xs) (guard (e (#t #f)) (apply format s xs)))))
   (define (open-input-string s) (open-string-input-port s))
   (define string-ports (make-eq-hashtable))
   (define (open-output-string)
@@ -679,7 +691,8 @@
   ;; si's primitives' and $assertion-violationf's; scheme-display-1223, edges.chez)
   (define format-condition? $format-condition?)
   (define make-format-condition $make-format-condition)
-  (define assertion-violationf $assertion-violationf)
+  (define (assertion-violationf who msg . args)
+    (format-args-check (quote assertion-violationf) who msg args) (apply $assertion-violationf who msg args))
   (define (mutable-string? x) (and (string? x) (not ($immutable? x))))
   (define (immutable-vector? x) (and (vector? x) ($immutable? x)))
   (define (mutable-vector? x) (and (vector? x) (not ($immutable? x))))

@@ -124,7 +124,7 @@
     ;; scheme-display-1223: Chez's &format conditions, si's own errors' part (assertion-violationf; go/arbace/scm/prim_control.ae, prim_record.ae)
     $assertion-violationf $format-condition? $make-format-condition
     ;; scheme-format-1223: Chez's errorf and warningf, &format conditions (go/arbace/scm/prim_control.ae)
-    $errorf $warningf
+    $errorf $warningf $condition-formatter!
     ;; scheme-display-1223: Chez's flvectors, a type of their own, go/arbace/scm/prim_vector.ae
     flvector? flvector make-flvector flvector-length flvector-ref flvector-set! flvector->list list->flvector flvector-copy flvector-fill!))
 

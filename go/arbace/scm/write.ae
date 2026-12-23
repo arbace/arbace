@@ -30,6 +30,35 @@
         (case ["unsyntax-splicing"] (return "#,@" (.-Car rest) true)))
       (return "" nil false))))
 
+;; scheme-format-1223 (sfmt-review.chez): a condition's text cuts long data as Chez's report does, `(0 1 2 3 4 5 ...)`: while
+;; condText is set (ConditionMessage), a list or vector past condLength elements ends in "...", and one nested deeper than
+;; condLevel is "..." (Chez's print-length 6 and print-level 3 in its report; the level unprobed, built as recommended, not ruled
+;; by the user). Every other writer is unchanged.
+(go/var ^bool condText)
+(go/var ^int condDepth)
+(go/const condLength 6)
+(go/const condLevel 3)
+
+(go/func condEnter "condEnter is whether a list or vector at the next depth is written whole or as \"...\" (written here).\n"
+  ^bool [^{:tag (* strings/Builder)} b]
+  (when (not condText)
+    (return true))
+  (inc! condDepth)
+  (when (> condDepth condLevel)
+    (dec! condDepth)
+    (.WriteString b "...")
+    (return false))
+  true)
+
+(go/func condLeave [] (when condText (dec! condDepth)))
+
+(go/func condCut "condCut is whether the element after n written ones is cut (\" ...\" written).\n"
+  ^bool [^{:tag (* strings/Builder)} b ^int n]
+  (when (and condText (>= n condLength))
+    (.WriteString b " ...")
+    (return true))
+  false)
+
 (go/func WriteTo "WriteTo writes v to b as write does (display: as display does).\n"
   [^{:tag (* strings/Builder)} b ^any v ^bool display]
   (type-switch [x v]
@@ -53,27 +82,39 @@
             (.WriteString b pre)
             (WriteTo b e display)
             (return))))
+      (when (not (condEnter b))
+        (return))
       (.WriteString b "(")
       (WriteTo b (.-Car x) display)
-      (let [^any t (.-Cdr x)]
+      (let [^any t (.-Cdr x)
+            n 1]
         (while true
           (watchdogTick)
           (let [(values p ok) (assert (* Pair) t)]
             (if ok
-              (do (.WriteString b " ")
+              (do (when (condCut b n)
+                    (break))
+                  (.WriteString b " ")
                   (WriteTo b (.-Car p) display)
+                  (inc! n)
                   (set! t (.-Cdr p)))
               (do (when (!= t (conv any Null))
                     (.WriteString b " . ")
                     (WriteTo b t display))
                   (break))))))
-      (.WriteString b ")"))
+      (.WriteString b ")")
+      (condLeave))
     (case [(* Vector)]
+      (when (not (condEnter b))
+        (return))
       (.WriteString b "#(")
       (range [i e (.-V x)]
+        (when (condCut b i)
+          (break))
         (when (> i 0) (.WriteString b " "))
         (WriteTo b e display))
-      (.WriteString b ")"))
+      (.WriteString b ")")
+      (condLeave))
     (case [(* Bytevector)]
       (.WriteString b "#vu8(")
       (range [i e (.-B x)]

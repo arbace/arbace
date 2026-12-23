@@ -568,7 +568,34 @@ scheme-format-1223, built as recommended, not ruled by the user; each golden Che
 - `read` from a port raises `&i/o-port &lexical &i/o-read &format &who` with `read`, the port the message's last argument
   (`#<input port string>`); an end-of-file error is at the position where the list, string, symbol or character began, an invalid
   character name and `#!` directive at their `#`, and a `#` before a character that starts no syntax `invalid sharp-sign prefix
-  #<` (a letter's token stays `invalid syntax`). From text that is no port (a program's source), no `&who` and `#f`.
+  #<`. From text that is no port (a program's source), no `&who` and `#f`.
 - Rows `si/format-indirect` (format-indirect.chez) and `si/fmt-edges` (fmt-edges.chez). Named limits, the goldens holding si's
   line: si has no `&continuation` (Chez lists it after `&irritants`); si's reader takes no `|...|` inside a symbol, Chez's
   extension, so `abc|def` reads as one symbol where Chez's read ends in its escape (`unexpected end-of-file reading symbol`).
+
+The review's cases (sfmt-review.chez, Chez 10.3.0; row `si/sfmt-review`), built as recommended, not ruled by the user:
+
+- One formatter: `(chezscheme)` gives the runtime its `format` (`$condition-formatter!`), and a `&format` condition's text, for
+  `display-condition` and the top level's report alike, is that `format`'s, every directive of Chez's: `errorf`'s `~{~a~^, ~}`
+  is `1, 2, 3`, `~x` `FF`, `~8,'0d` `00000042`. When `format` refuses the control string or its arguments (too few, `~?` without
+  a string, `~c` of no character) the message is written as any other's, then its irritants: `Exception in w: ~c with irritant
+  65`. Without `(chezscheme)` (si's own errors in an `(rnrs)` program) the runtime's format above.
+- `errorf`, `warningf` and `assertion-violationf` check their arguments as Chez's `errorf`: `invalid message argument 5 (who = w,
+  irritants = ())` and `invalid who argument 5 (message = "x", irritants = ())`, an `&assertion` of the procedure itself (the
+  message checked first when both are wrong; warningf's and assertion-violationf's as errorf's, not probed).
+- A condition's text cuts long data as Chez's report: a list or vector past six elements ends in ` ...`, `(0 1 2 3 4 5 ...)`, in
+  a formatted message and after `with irritant` alike; one nested deeper than three levels is `...` (Chez's print-level 3, not
+  probed). Unit row TestConditionMessageCut. `write` elsewhere is whole.
+- A warning raised with no handler (`warningf` at top level) is reported on stderr, `Warning in w: top 1`, and the raise returns:
+  the program goes on, status 0.
+- `read`'s positions count from the port's start (each text port counts the characters read, `unget-char` one back,
+  `set-port-position!` sets it): the second read of `(a) (1 2` fails at char 4. A quote's or a `#;` comment's end of file is at
+  its own start (`reading quote`, `reading s-expression comment`); an invalid number at its `#`; `#q` and `#qq` are `invalid
+  sharp-sign prefix #q`; a `t` or `f` after `#` that spells no boolean is `invalid boolean #fo` up to its first wrong character, or
+  at the end of the text `reading boolean`; `get-datum`'s errors are its own (`Exception in get-datum`).
+- Named limits, the golden holding si's line: `#9q` and `#@x`, Chez's fasl texts (`outdated object file format`, `unsupported old
+  fasl format detected`), are si's `invalid syntax #9q` and `invalid sharp-sign prefix #@`; `#!eof` is the eof object in Chez's
+  lexical mode alone (scheme-display-1223's named limit of Chez's lexical syntax). Out of the row, as it writes no file: a file port's error is
+  Chez's `before file-position 6 of #<input port F>; the character position might differ`, si's `at char 4` (characters, not
+  bytes after the token), and `load`'s `at line 2, char 1 of F` (Chez's `$&src` part), si's the port's form `at char 13 of
+  #<input port F>`.
