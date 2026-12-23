@@ -413,7 +413,8 @@ pinned Go), `js/node-api` and `js/node-rejection` (scripts, stated by hand from 
 | a standard stream's `fstat` | documented stub: neither file, directory nor link, size 0; its other descriptor operations EINVAL | js/node-api |
 | a write under a read-only mount | EROFS, a descriptor opened there included | js/node-api |
 | `process.cwd`, `chdir`, `argv`, `env`, `exit`, `exitCode`, `on("exit")` | real | js/fs, js/node-api |
-| `process.on` of a signal, `uncaughtException`, `unhandledRejection` | documented stub: the listener is taken and never called. No signal comes to this world (one that kills the host's process kills the run); an exception or a rejection nobody handles ends the run, status 1, as if there were no listener, where Node would call it | js/node-api |
+| `process.on` of a signal | documented stub: the listener is taken and never called. No signal comes to this world (one that kills the host's process kills the run) | js/node-api |
+| `process.on` of `uncaughtException`, `unhandledRejection` | as Node's (crops-silent-1223): an exception that left a task goes to the listeners with the origin `"uncaughtException"` and the run goes on (a listener's own exception ends it, status 7); once the job queue is empty, each promise rejected with nobody to handle it goes to the listeners with its reason and itself, and the jobs they queue run. With no listener both end the run, status 1, as before | js/node-uncaught |
 | `process.on` of SIGKILL or SIGSTOP | refused: EINVAL, Node's own | none |
 | `process.on` of any other event | not here (swallowed before) | js/node-api |
 | a rejection nobody handles | the run ends with status 1 and its error, Node's default (status 0 and silence before) | js/node-rejection |
