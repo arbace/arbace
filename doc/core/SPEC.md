@@ -27232,6 +27232,39 @@ The families' runs, plants and measures (2026-12-23, arm64, a shared host):
 `passes-diff` draws no programs, so it draws no signaling NaN into a conversion (op-fcv-1223). Its texts are whatever their families
 drew.
 
+### 34.15 The shapes fold and sink act on, drawn (passes-diff-2-1223)
+
+§34.14's random texts caught no plant of `fold` (lost-wrap, fold-trap) and none of `sink` (store-over-load, volatile-move), so a real
+fault of those kinds would have passed them too. `bin/core-kernel passes-shapes` draws the shapes those passes act on.
+
+- **The generator.** `bin/lib/core/passes-gen SEED N OUT.c` writes a C program from a seed, defined by construction:
+  - it draws from a 64-bit LCG in the generating shell, not `$RANDOM`, which bash reseeds in each subshell;
+  - main calls N functions with `k = argc` (1, but known only at run time);
+  - each function is one of seven shapes:
+    - `phi`: constants through an if-else's two assignments, then narrowed;
+    - `when`: a constant changed on one arm, then narrowed;
+    - `narrow`: an extension of a folded narrow number;
+    - `div`: a division or remainder by a constant zero;
+    - `store`: a store moved past a load it may meet;
+    - `arm`: a load sunk into one arm;
+    - `vol`: a volatile read and write.
+  - Its texts are the program as it is (`-`) and each division alone (`dN`), each of which traps.
+- **The run.** Each seed's program is built (`bin/core-kernel prov build`). Its texts are held to every route of §34.14, and a route
+  that differs is a fault. Then the plants still uncaught run over them, seed after seed, until each is caught (`--all` draws the
+  whole range).
+- **The plants and their routes.**
+  - `lost-wrap` and `fold-trap` run under the default list (`all`). `fold` alone sees few constants, since a C local is a frame slot
+    until `promote` and `forward` have run. That is also why no random text caught them alone.
+  - `store-over-load` runs under `sink` alone.
+  - `volatile-move` is left out: in one thread, two volatile accesses in another order give the same run. The passes' check judges
+    it by its counts (§34.6).
+- **The kept set** is test/core/kernel/passes-shapes.kept, one text per plant: seed 1 with `-` for lost-wrap and store-over-load, and
+  with `d6` for fold-trap. `passes-sample` builds seed 1's program and runs each plant on its own text (about 70 s).
+- **Signalling NaNs** wait for op-fcv-1223 on main. The generator draws no floating-point number.
+- **Measured** (2026-12-23, arm64, a shared host): seeds 1 to 8 with `--all` drew 57 texts, and every route was equal on each. Seed 1
+  alone catches all three plants. Each seed took 4 to 5 minutes for its routes, natively too.
+- **A range that draws nothing** (`--seeds 2-1`) fails, "no text judged", and so does a kept file that names no plant.
+
 ## 35. MLIR's standard dialects on the flat dialect
 
 The kernel borrows MLIR's shape (CRS1 (c), CRS2 (b)), and §1's units hold MLIR's forms, but no MLIR program ran on the core:

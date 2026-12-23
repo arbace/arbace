@@ -1,0 +1,77 @@
+#!/bin/bash
+# The shapes fold and sink act on, drawn at random (doc/core/SPEC.md §34.15): passes-gen's programs from seeds, each built
+# (bin/core-kernel prov build), its texts (the program as it is and each division by zero alone) held to every route by
+# passes-diff, then fold's and sink's plants run over them, seed after seed, until each plant is caught by some text.
+# Usage: bin/core-kernel passes-shapes [--seeds LO-HI] [--shapes N] [--plants FILE] [--all] [--kept FILE]
+#   --seeds: the seeds tried in turn (default 1-20), --shapes: a program's shapes (default 40)
+#   --plants: lines MUTANT PASS (default: lost-wrap all, fold-trap all, store-over-load sink)
+#   --all: every seed of the range drawn and its routes judged, past the last plant caught
+#   --kept FILE: no drawing: FILE's lines MUTANT PASS SEED ARG, each plant on its one text, which must catch it (the kept set)
+# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/passes-shapes): sSEED.c, sSEED.core, routes/, plants/, caught.tsv (MUTANT
+# PASS SEED TEXT). Exit 1 at a route that differs, a plant no seed caught, or a kept plant its text does not catch.
+# volatile-move, sink's other plant, is left out: two volatile accesses in another order are the same run in one thread (the
+# passes' check judges it by its counts, §34.6).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+cd "$root" || exit 1
+w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/passes-shapes}
+seeds=1-20 shapes=40 plants= kept= all=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --seeds) seeds=$2; shift 2 ;;
+    --shapes) shapes=$2; shift 2 ;;
+    --plants) plants=$2; shift 2 ;;
+    --kept) kept=$2; shift 2 ;;
+    --all) all=1; shift ;;
+    *) sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  esac
+done
+rm -rf "$w"; mkdir -p "$w"
+pd=$root/bin/lib/core/passes-diff
+# build SEED: sSEED.core and sSEED.list (its texts)
+build() {
+  local s=$1
+  "$root/bin/lib/core/passes-gen" "$s" "$shapes" "$w/s$s.c" || return 1
+  "$root/bin/core-kernel" prov build "$w/s$s" "$w/s$s.c" > "$w/s$s.build" 2>&1 || { echo "   FAIL seed $s: not built: $(tail -1 "$w/s$s.build")"; return 1; }
+  while read -r a; do printf 's%s-%s\t%s\t%s\n' "$s" "$a" "$w/s$s.core" "$a"; done < "$w/s$s.args" > "$w/s$s.list"
+}
+if [ -n "$kept" ]; then
+  bad=0 n=0
+  for s in $(grep -v '^#' "$kept" | awk 'NF { print $3 }' | sort -u); do
+    build "$s" || { bad=$((bad + 1)); continue; }
+    grep -v '^#' "$kept" | awk -v s="$s" 'NF && $3 == s' | while read -r m p _ a; do
+      printf 's%s-%s\t%s\t%s\n' "$s" "$a" "$w/s$s.core" "$a" > "$w/k-$m.list"; printf '%s %s\n' "$m" "$p" > "$w/k-$m.plant"
+      if CORE_KERNEL_WORK=$w/k-$m "$pd" "$w/k-$m.list" --traps --plants "$w/k-$m.plant" > "$w/k-$m.out" 2>&1
+      then echo "   ok   kept plant $m ($p): caught by seed $s's text $a"
+      else echo "   FAIL kept plant $m ($p): seed $s's text $a: $(grep -m1 '^   FAIL\|^   fault' "$w/k-$m.out" | cut -c4-200)"; echo bad >> "$w/kept-bad"; fi
+    done
+  done
+  n=$(grep -v '^#' "$kept" | grep -c .); bad=$((bad + $(cat "$w/kept-bad" 2>/dev/null | wc -l)))
+  [ "$n" -gt 0 ] || { echo "   FAIL no kept plant: $kept names none"; bad=$((bad + 1)); }
+  echo "core.passes shapes, the kept set: $n plants, $bad not caught"
+  [ "$bad" = 0 ]; exit
+fi
+[ -n "$plants" ] || { plants=$w/plants.txt; printf 'lost-wrap all\nfold-trap all\nstore-over-load sink\n' > "$plants"; }
+: > "$w/caught.tsv"; bad=0 texts=0 s=none
+for s in $(seq "${seeds%-*}" "${seeds#*-}"); do
+  build "$s" || { bad=$((bad + 1)); continue; }
+  texts=$((texts + $(wc -l < "$w/s$s.list")))
+  # every route on the drawn texts first: a real fault of the passes is a fault here
+  CORE_KERNEL_WORK=$w/routes-$s "$pd" "$w/s$s.list" --traps > "$w/routes-$s.out" 2>&1 ||
+    { grep '^   \(differs\|fault\|FAIL\)' "$w/routes-$s.out" | sed "s/^   /   FAIL seed $s: /"; bad=$((bad + 1)); }
+  awk -v f="$w/caught.tsv" 'BEGIN { while ((getline l < f) > 0) { split(l, a, "\t"); c[a[1]] = 1 } } NF && !($1 in c)' "$plants" > "$w/left.txt"
+  [ -s "$w/left.txt" ] || { rm -f "$w/s$s.core"; [ -n "$all" ] && continue; break; }
+  CORE_KERNEL_WORK=$w/plants-$s "$pd" "$w/s$s.list" --traps --plants "$w/left.txt" > "$w/plants-$s.out" 2>&1
+  while read -r m p; do
+    t=$(awk -F'\t' -v r="plant-$m" '$3 == r && $1 == "differs" { print $2; exit }' "$w/plants-$s/rows.tsv")
+    [ -z "$t" ] || { printf '%s\t%s\t%s\t%s\n' "$m" "$p" "$s" "${t#s$s-}" >> "$w/caught.tsv"; echo "   ok   plant $m ($p): caught by seed $s's text ${t#s$s-}"; }
+  done < "$w/left.txt"
+  rm -f "$w/s$s.core"
+  [ -n "$all" ] || [ "$(wc -l < "$w/caught.tsv")" -lt "$(grep -c . "$plants")" ] || break
+done
+# a range that draws nothing (--seeds 2-1) judged nothing: a fault, not a pass
+[ "$texts" -gt 0 ] || { echo "   FAIL no text judged: the seeds $seeds drew none"; bad=$((bad + 1)); }
+while read -r m p; do grep -q "^$m	" "$w/caught.tsv" || { echo "   FAIL plant $m ($p): caught by no seed of $seeds"; bad=$((bad + 1)); }; done < "$plants"
+echo "core.passes shapes: seeds tried up to $s, $texts texts, $bad faults; $(wc -l < "$w/caught.tsv") of $(grep -c . "$plants") plants caught"
+[ "$bad" = 0 ]
