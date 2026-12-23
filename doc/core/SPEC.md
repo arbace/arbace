@@ -32418,7 +32418,7 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
   getDeclaringClass, getEnclosingClass, getModifiers (a member class's inner flags), the generic types (getGenericReturnType,
   getGenericType, getTypeParameters, getGenericInterfaces), getExceptionTypes, getNestHost and getDeclaredClasses are the
   JVM's. isSealed is the host's: javaklass publishes the permits where the host has them (`permits?`), which stage 0 has not, so
-  there the judge takes `false` for the reflection program's sealed Rq (the JVM's `true`). Not carried, in silence and stated
+  there the judge reads the JVM's `true` for the reflection program's sealed Rq as `false`, the program host-seed (below). Not carried, in silence and stated
   by the known list's `type-annotations` entry (§49.7): every annotation of a class file;
 - **the monitors a frame holds** (A10's review, M7): beside the count, a list of the monitors the frame entered and has not exited
   (an `ArrayList` in a place, an exit removing the last entry of that object by identity); a return or an exception leaving the
@@ -32457,7 +32457,7 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
   IllegalAccessError; a field resolution finds in none of the class, its superinterfaces and its superclasses (the world's by
   reflection, undecided past a world superclass other than Object): NoSuchFieldError. Each made by the host's `Bytecode/error`
   (HotSpot's messages); stage 0 predates JV4 and makes NoSuchFieldError's superclass, IncompatibleClassChangeError, for it, so the
-  judge names the error as the host makes it (`host-error`). A class whose maximally specific superinterface methods of a key hold
+  judge reads the error as the host makes it (`host-error`), the program host-seed (below). A class whose maximally specific superinterface methods of a key hold
   more than one default and which has none of its own or a superclass's (JVMS 5.4.6) throws IncompatibleClassChangeError at the
   call (javaklass's `conflicts!`, the Java crop's core route as well);
 - **the evaluator's bound** (A10's review, a MEDIUM; the user's ruling: the bound is kept and its limit named): the evaluator's
@@ -32781,9 +32781,22 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   BootstrapMethodError "bootstrap method initialization exception"; a LinkageError kept for every later load.
 
 The host: stage 0's world has BootstrapMethodError without its constructors (a stand-in): the host's `Bytecode/error` makes its
-superclass LinkageError, as it makes IncompatibleClassChangeError for NoSuchFieldError, so the judges name the error as the host makes
-it (`host-error`, in the programs' expected results and in b2j's fixtures'). jrt's lookups reach the core's classes (a Lookup's
+superclass LinkageError, as it makes IncompatibleClassChangeError for NoSuchFieldError. jrt's lookups reach the core's classes (a Lookup's
 `findStatic` of a method javaklass made, and its handle's invocation, measured on stage 0, 2026-12-23).
+
+**host-seed** (class-diff-1223, main's ruling 2: a map that makes the host's answer equal is a fault of the judge, not no fault).
+The judge read those three as equal until then. Now `host-readings` asks the host once what it makes otherwise than the JVM:
+NoSuchFieldError as IncompatibleClassChangeError and BootstrapMethodError as LinkageError (`host-error`), no sealed class without
+`permits` (`permits?`). A result equal to the expected one only when the expected one is read so is **host-seed**: printed
+(`   seed   PROGRAM core: ...`), counted in the summary line and never equal, the same in b2j's fixtures (`fixture N: host-seed`,
+`seed` in their count). The readings expire by themselves: a host that makes the JVM's class has none, and under a seed other than
+the one they were found on (`host-seed-pin`, c8aea39087ca, seed/arbace-seed-go.tar.xz.sha256's pin) none holds, so a host-seed
+result is a failure there. Three controls of the judge's own: with no reading (the host answering that it does all as the JVM
+does) every host-seed program must fail; an expected result as the host reads it must be host-seed (a judge that maps in silence
+again fails it); under a pin of zeros no reading may hold. The run's last line on stage 0, at 351f01864e's successor: `core.jvm-eval:
+pass, 7 programs host-seed (call-site-shapes, dynamic-constants, last-look, linkage, linkage-edges, own-bootstraps, reflection),
+equal only when read as the host makes it (NoSuchFieldError as IncompatibleClassChangeError, BootstrapMethodError as LinkageError, no
+sealed class (no permits))`; b2j's fixtures: indy-fail host-seed. At the next seed the seven must be equal, else they fail.
 
 The program `own-bootstraps` (bs.ae: Bs, version 52, its rows; Br, version 49, catching each): a call site linked once, a second
 instruction of the same bootstrap linked apart; every kind of static argument; a MutableCallSite retargeted; a variable arity
