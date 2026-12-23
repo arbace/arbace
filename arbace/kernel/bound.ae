@@ -60,7 +60,8 @@
 
 (defn parse
   "A boundary unit's declarations: {:name :worlds :locks :resources :imports :exports :shared}, each a vector of attribute maps in the
-  unit's order (an import's and an export's with :op, its form)."
+  unit's order (an import's and an export's with :op, its form). gen-all adds :as, {WORLD {IMPORT [VALUE ...]}}: the values a typed
+  side declares an import as (haskell-defs')."
   [u]
   (let [fs (:forms u)
         decl (fn [nm] (mapv #(assoc (attrs %) :op %) (named fs nm)))]
@@ -345,10 +346,11 @@
          "an option of an option, which JavaScript has no form for: its none and its some none would both be undefined (CR8-T4)"]]
    :python [[#(and (= :option (managed-kind %)) (= :option (managed-kind (second %))))
              "an option of an option, which Python has no form for: its none and its some none would both be None (CR8-T13)"]]
-   ;; Haskell's edge takes none of cr8-types' types yet (§36.19, §36.25): a later slice's
-   :haskell [[#(or (contains? #{'u64 'f32 'char} %) (contains? #{:option :result :enum :record :results} (managed-kind %))
-                   (and (contains? #{:list :tuple} (managed-kind %)) (inner-handles? %)))
-              "not built between managed worlds for Haskell, whose edge takes none of cr8-types' types yet (§36.25)"]]})
+   ;; Haskell's edge is typed (§36.25, §36.28): what no Haskell type stands for
+   :haskell [[#(= '(list char) %) "a list of chars, which Haskell has no form for: its [Char] is a string (CR8-H18)"]
+             [#(or (and (= :tuple (managed-kind %)) (not (contains? #{0 2 3 4} (count (second %)))))
+                   (and (= :results (managed-kind %)) (> (count %) 4)))
+              "a tuple of a size that Haskell's edge does not have: none, or two to four (CR8-H15)"]]})
 
 (defn- world-form-problems "The types of sig that a world of crop has no form for (world-forms)." [sig crop]
   (distinct (for [t (subtypes sig) [p why] (get world-forms crop) :when (p t)] (str (k/pr-data t) ": " why))))
@@ -401,16 +403,19 @@
     (str "bound.world " nm ": " p)))
 
 (defn- haskell-problems
-  "The problems of boundary b's Haskell sides (side-defs' metadata, §36.25): an import used that the program does not make for it, a
-  module of the program's own that is none of :modules, a source changed since its STG was dumped (CR8-H12: no GHC here)."
+  "The problems of boundary b's Haskell sides (side-defs' metadata, §36.25): an import used that the program does not make for it, one
+  declared inside another value (its type would be held at its first use, not as the world starts: CR8-H14), a module of the program's
+  own that is none of :modules, a source changed since its STG was dumped (CR8-H12: no GHC here)."
   [b defs]
   (for [w (:worlds b) :when (= :haskell (:crop w))
         :let [nm (:sym_name w)
-              {:keys [imports modules stale]} (meta (get defs nm))
+              {:keys [imports inner modules stale]} (meta (get defs nm))
               ims (filter #(= nm (:from %)) (:imports b))
               known (into #{} (concat (map :sym_name ims)
-                                      (for [im ims t (nth (:sig im) 2) :when (and (seq? t) (= 'own (first t)))] (str "drop_" (second t)))))]
+                                      (for [im ims t (mapcat value-types (nth (:sig im) 2)) :when (and (= :handle (managed-kind t)) (= 'own (first t)))]
+                                        (str "drop_" (second t)))))]
         p (concat (for [n (sort imports) :when (not (contains? known n))] (str "uses the import " n ", which the program does not make for it"))
+                  (for [n inner] (str "declares an import inside " n ", not as a top-level value of its own: imported PRIM#"))
                   (for [m (sort modules) :when (not (some #{m} (:modules w)))] (str "uses its module " m ", none of :modules"))
                   (for [f stale] (str f " is not the source its STG was dumped from: bin/core-kernel bound-hs")))]
     (str "bound.world " nm ": " p)))
@@ -837,7 +842,9 @@
         ;; a managed resource's drop, in each world an import hands its own handle to
         drops (distinct (for [im mims t (mapcat value-types (nth (:sig im) 2)) :when (and (= :handle (managed-kind t)) (= 'own (first t)))]
                           {:r (second t) :from (:from im) :held (:held (:locks im)) :home (:world im)}))
-        held (fn [ls op] (apply str (map #(str "(.MustHold (.-B j) " op " " (gq %) ") ") ls)))]
+        held (fn [ls op] (apply str (map #(str "(.MustHold (.-B j) " op " " (gq %) ") ") ls)))
+        ;; the values of a typed side that are the import (§36.28)
+        as (fn [from nm] (when-let [vs (get-in b [:as from nm])] (str " :As (lit (slice string)" (apply str (map #(str " " (gq %)) vs)) ")")))]
     (line "(go/method Join " (gq (str "Join joins the managed worlds ws at the unit's boundary (§36): the managed resources' homes, the managed worlds' imports "
                                       "from each other and from the flat world, the flat world's exports.\n")))
     (line "  ^{:tag (* Join)} [^{:tag (* " tn ")} x & ^{:tag (slice Managed)} ws]")
@@ -849,13 +856,13 @@
     (line "      (lit (slice (* Import))")
     (doseq [im ims :let [[_ ps rs] (:sig im) nm (:sym_name im) op (gq (str "bound.import " nm))]]
       (line "        (addr (lit Import :Name " (gq nm) " :From " (gq (:from im)) " :World " (gq (:world im)) " :P " (vars ps) " :R " (vars rs)
-            (if (managed-import? worlds im) "" " :Flat true"))
+            (if (managed-import? worlds im) "" " :Flat true") (as (:from im) nm))
       (if (managed-import? worlds im)
         (line "                :Call (fn [^{:tag (slice any)} a] :results [any] " (held (:held (:locks im)) op)
               "(let [to (.World j " (gq (:world im)) ")] (return (" (:adapter im) " j " op " (.World j " (gq (:from im)) ") to (.Named to " op " " (gq nm) ") a))))))")
         (line "                :Call (fn [^{:tag (slice any)} a] :results [any] (return (.Invoke x " (gq nm) " a)))))")))
     (doseq [{:keys [r from held home]} drops :let [op (gq (str "bound.handle :drop " r)) t (list 'own r)]]
-      (line "        (addr (lit Import :Name " (gq (str "drop_" r)) " :From " (gq from) " :World " (gq home) " :P " (vars [t]))
+      (line "        (addr (lit Import :Name " (gq (str "drop_" r)) " :From " (gq from) " :World " (gq home) " :P " (vars [t]) (as from (str "drop_" r)))
       (line "                :Call (fn [^{:tag (slice any)} a] :results [any] " (apply str (map #(str "(.MustHold (.-B j) " op " " (gq %) ") ") held))
             "(let [w (.World j " (gq from) ")] (.DropManaged j " op " w (.World j " (gq home) ") (assert Handle (.Lift w " op " " (itype-var t) " (aget a 0))) "
             (gq r) " " (gq (or (:drop (get res r)) "")) ")) (return nil))))"))
@@ -1093,7 +1100,9 @@
 (defn- haskell-defs
   "What a Haskell side (its modules' STG [[MODULE TEXT] ...], the side's own the last) gives out: {NAME nil} for each top-level value
   made by Bound's exported, its count and types Haskell's to know (the world compares them as it starts). Its metadata: :imports the
-  names of its bound.NAME primitives (its primcalls' labels), :modules the program's modules it names (no text of a literal's), :stale the sources of directory dir whose digest is not
+  names of its bound.NAME primitives (its primcalls' labels), :as the top-level values that are one of them at a type,
+  {NAME [VALUE ...]} (VALUE = imported NAME#, which the world evaluates as it starts), :inner the binds that hold an imported of another
+  form, :modules the program's modules it names (no text of a literal's), :stale the sources of directory dir whose digest is not
   sources.sha256's."
   [root dir mods]
   (let [nodes (fn [x] (tree-seq #(and (coll? %) (not (and (seq? %) (= 'str (first %))))) seq x))
@@ -1103,12 +1112,24 @@
         forms (mapcat (comp k/read-forms second) mods)
         all (mapcat strings forms)
         sums (into {} (for [l (str/split-lines (slurp (str root "/" dir "/sources.sha256")))] (let [[d f] (str/split l #"  ")] [f d])))
-        sha (fn [f] (enc/hex (enc/sha256 (slurp (str root "/" dir "/" f)))))]
+        sha (fn [f] (enc/hex (enc/sha256 (slurp (str root "/" dir "/" f)))))
+        ;; a primitive's wrapper by its name: the import it calls
+        prims (into {} (for [f forms :when (= 'bind (first f)) x (nodes (nth f 2))
+                             :when (and (seq? x) (= 'primcall (first x)) (str/starts-with? (second x) "bound."))]
+                         [(first (second f)) (subs (second x) 6)]))
+        imported "main:Bound/imported"
+        ;; (closure :u [] [] (app imported [DICT PRIM])), a constant: its import
+        as-import (fn [c] (when (and (seq? c) (= 'closure (first c)) (= [:u [] []] (subvec (vec c) 1 4)))
+                            (let [[h f [_ q :as xs]] (nth c 4)] (when (and (= 'app h) (= f imported) (= 2 (count xs))) (get prims q)))))
+        uses (for [f forms :when (and (= 'bind (first f)) (not= imported (first (second f))) (some #{imported} (nodes (nth f 2))))]
+               [(first (second f)) (as-import (nth f 2))])]
     (with-meta
       (into {} (for [f (k/read-forms text) :when (= 'bind (first f))
                      :let [n (first (second f))] :when (and (str/starts-with? n pre) (some #{"main:Bound/exported"} (strings (nth f 2))))]
                  [(subs n (count pre)) nil]))
       {:imports (set (for [f forms x (nodes f) :when (and (seq? x) (= 'primcall (first x)) (str/starts-with? (second x) "bound."))] (subs (second x) 6)))
+       :as (reduce (fn [m [v n]] (update m n (fnil conj []) v)) (sorted-map) (filter second uses))
+       :inner (vec (for [[v n] uses :when (nil? n)] v))
        :modules (set (for [x (distinct all) :let [[_ q] (re-matches #"main:([A-Z][A-Za-z0-9_.]*)/.*" x)] :when q] q))
        :stale (vec (for [[q _] mods :let [f (str q ".hs")] :when (not= (get sums f) (sha f))] (str dir "/" f)))})))
 
@@ -1238,7 +1259,7 @@
         _ (doseq [[p l] (map vector programs ls) :when (seq (:problems l))]
             (throw (ex-info (str (:file p) ": " (first (:problems l))) {})))
         texts (mapv #(regen-text reg %) ls)
-        bs (mapv (fn [t] (parse (boundary-unit (k/read-units t)))) texts)
+        bs (mapv (fn [t l] (assoc (parse (boundary-unit (k/read-units t))) :as (update-vals (:defs l) (comp :as meta)))) texts ls)
         aus (mapv adapter-unit bs)]
     (into (into {} (for [[pkg f] adapters-files] [f (adapters-text root pkg bs aus)]))
           (concat (for [[p t] (map vector programs texts)] [(:file p) t])
@@ -1246,6 +1267,24 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the check and its controls
+
+(def ^:private ref-pins
+  "The oracle tier's reference of cross (tools/boundref/run, doc/core/SPEC.md §20.12, CR8-M7 (c)): its record's pins, the digests
+  of the seven files it was made from (cross.c, cross.scm, cross.expect, tools/boundref's four), gcc's and Chez's identities and
+  the status besides."
+  "test/core/bound/cross.ref.pins")
+
+(defn- ref-pins-problems
+  "mixed-ref-cure-1222: each \"SHA256 PATH\" line of the pins (text) against the bytes (read PATH) gives: nil when its seven agree,
+  else the paths that do not (missing or another digest), or how many files the pins name when not seven. SHA-256 alone, no
+  toolchain: the record (cross.ref.out, .err) holds only while the files it was made from are the tree's."
+  [text read]
+  (let [ls (keep #(when-let [[_ d f] (re-matches #"([0-9a-f]{64}) (.+)" %)] [d f]) (str/split-lines text))
+        hex (fn [^bytes b] (apply str (map #(let [x (bit-and (long %) 0xff)] (str (when (< x 16) "0") (Long/toHexString x)))
+                                           (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
+        bad (vec (for [[d f] ls :let [b (read f)] :when (not (and b (= d (hex b))))] f))]
+    (cond (not= 7 (count ls)) [(str "the pins name " (count ls) " files, not 7")]
+          (seq bad) bad)))
 
 (defn- swap-op "units us with every operation of name nm whose :sym_name is s changed by f (its attributes)." [us nm s f]
   (mapv (fn [u] (update u :forms (fn [fs] (mapv (fn [op] (if (and (= nm (k/op-name op)) (= s (:sym_name (attrs op))))
@@ -1449,18 +1488,33 @@
       (let [ps (boundary-problems reg (parse (boundary-unit (swap-op qu-us 'bound.import "ml_box" #(assoc % :sig '(fn [s64] [(list (own "box"))]) :adapter "man_py_ocaml_s64__L_obox"))))
                                   qu-wus qu-defs)]
         (row "quartet drop_box by ml_boxes' list alone" (empty? ps) (or (first ps) "taken")))
-      ;; quintet (§36.25): a function Haskell's side does not give out, a type of cr8-types' at its edge, an import the program does not
-      ;; make for it, a module of the program's that is none of :modules, a source changed since its STG was dumped
+      ;; quintet (§36.25, §36.28): a function Haskell's side does not give out, a type no Haskell type stands for, an import the program
+      ;; does not make for it, one declared inside another value, a module of the program's that is none of :modules, a source changed since its STG was dumped
       (doseq [[nm f expect]
               [["quintet-no-callee" #(swap-op % 'bound.import "hs_apply" (fn [a] (assoc a :sym_name "hs_lost")))
                 "bound.import hs_lost: the world hs defines no hs_lost"]
-               ["quintet-option" #(swap-op % 'bound.import "hs_down" (fn [a] (assoc a :sig '(fn [s64] [(option s64)]))))
-                "(option s64): not built between managed worlds"]
+               ["quintet-chars" #(swap-op % 'bound.import "hs_down" (fn [a] (assoc a :sig '(fn [s64] [(option (list char))]))))
+                "(list char): a list of chars, which Haskell has no form for"]
+               ["quintet-tuple" #(swap-op % 'bound.import "hs_down" (fn [a] (assoc a :sig '(fn [(tuple [s64])] [s64]))))
+                "(tuple [s64]): a tuple of a size that Haskell's edge does not have"]
+               ["quintet-tuple-five" #(swap-op % 'bound.import "hs_down" (fn [a] (assoc a :sig '(fn [(tuple [s64 s64 s64 s64 s64])] [s64]))))
+                "(tuple [s64 s64 s64 s64 s64]): a tuple of a size that Haskell's edge does not have"]
+               ["quintet-results" #(swap-op % 'bound.import "hs_down" (fn [a] (assoc a :sig '(fn [s64] [s64 s64 s64 s64 s64]))))
+                "[s64 s64 s64 s64 s64]: a tuple of a size that Haskell's edge does not have"]
                ["quintet-import" #(swap-op % 'bound.import "ml_half" (fn [a] (assoc a :sym_name "ml_echo2")))
                 "bound.world hs: uses the import ml_half, which the program does not make for it"]
                ["quintet-module" #(swap-op % 'bound.world "hs" (fn [a] (assoc a :modules ["Quintet"])))
                 "bound.world hs: uses its module Bound, none of :modules"]]]
         (control nm (boundary-problems reg (parse (boundary-unit (f qi-us))) qi-wus qi-defs) expect))
+      (let [w (first (filter #(= :haskell (:crop %)) (:worlds (parse (boundary-unit qi-us)))))
+            mods (side-dump root w)
+            [m text] (peek mods)
+            ;; ml_half = imported ml_half# made a value under a lambda, as a use of imported in a function's body is
+            text' (str/replace text "(bind [\"main:Quintet/ml_half\" :L] (closure :u [] []" "(bind [\"main:Quintet/ml_half\" :L] (closure :r [] [[\"x_1\" :L]]")]
+        (control "quintet-inner-import"
+                 (when (not= text text')
+                   (boundary-problems reg (parse (boundary-unit qi-us)) qi-wus (assoc qi-defs "hs" (haskell-defs root (:dump w) (conj (pop mods) [m text'])))))
+                 "bound.world hs: declares an import inside main:Quintet/ml_half, not as a top-level value"))
       (control "quintet-stale-source"
                (boundary-problems reg (parse (boundary-unit qi-us)) qi-wus (update qi-defs "hs" vary-meta update :stale conj "Quintet.hs"))
                "bound.world hs: Quintet.hs is not the source its STG was dumped from")
@@ -1485,6 +1539,22 @@
                (if (not= text' have)
                  "BZ2_bzCompress's action declared s64: another adapter (imp_bbz_stream_s64__s32, its lowering s64), so the committed adapters.ae is stale"
                  "BZ2_bzCompress's action declared s64: the same adapters.ae")))))
+    ;; mixed-ref-cure-1222: the reference's pins the tree's, and their control (a byte of cross.scm changed)
+    (let [pins (java.io.File. (str root "/" ref-pins))
+          text (when (.exists pins) (slurp pins))
+          read (fn [f] (let [x (java.io.File. (str root "/" f))] (when (.isFile x) (java.nio.file.Files/readAllBytes (.toPath x)))))
+          ps (when text (ref-pins-problems text read))]
+      (row ref-pins (and text (nil? ps))
+           (cond (nil? text) "missing: tools/boundref/run record (the oracle tier's)"
+                 ps (str "not the tree's: " (str/join ", " ps) " (tools/boundref/run record, the oracle tier's, after its judge passes)")
+                 :else "its 7 digests the tree's: cross.c, cross.scm, cross.expect and tools/boundref's four files"))
+      (when text
+        (let [ps' (ref-pins-problems text (fn [f] (let [b (read f)]
+                                                    (if (and b (= f "test/core/bound/cross.scm"))
+                                                      (let [b' (aclone ^bytes b)] (aset-byte b' 0 (unchecked-byte (bit-xor 1 (long (aget b' 0))))) b')
+                                                      b))))]
+          (row "control ref-pins-byte" (= ps' ["test/core/bound/cross.scm"])
+               (str "a byte of cross.scm changed: " (if ps' (str "found, " (str/join ", " ps')) "not found"))))))
     (vec rows)))
 
 (defn- report [rows what]

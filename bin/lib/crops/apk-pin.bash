@@ -32,6 +32,7 @@
 # keeps the files dl-cdn's edge drops (report 635: dl-cdn had dropped chez-scheme-10.3.0-r2, latigo still served it).
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
+. "${BASH_SOURCE[0]%/*}/../tmpdir.bash" || return 1 # its errors go to $TMPDIR: unset, the checkout's .tmp/tmp, never / (as root-guard for $root)
 . "$root/bin/lib/crops/take.bash" # crop_main
 apk_pin_mirrors_default="https://dl-cdn.alpinelinux.org/alpine/edge https://mirror.latigo.net/alpine/edge"
 

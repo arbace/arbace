@@ -1,0 +1,68 @@
+(ns arbace.asm.ar
+  "ar archives, read and written (CRS23 A8, doc/core/SPEC.md §47.5): the common format as GNU ar writes it, \"!<arch>\\n\" and members
+  each after a header of 60 bytes (its name in 16, its date, owner, group and mode, its size in 10 decimal digits, \"`\\n\"), each at
+  an even offset; `/` the symbol table, `//` the table of names longer than 15 bytes, which a member names as `/OFFSET` (each ended by
+  \"/\\n\"), a short name ended by `/`. Nothing of the archive is taken on trust: a header that is not one, a size that is no number or
+  runs past the end, a name past the table, each is refused by name (ex-info, :ar/refused)."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [what] (throw (ex-info (str "ar: " what) {:ar/refused what})))
+
+(defn members
+  "BYTES' members, [[NAME BYTES] ...] in their order; the symbol table and the name table are no members."
+  [^bytes b]
+  (let [n (alength b) s (fn [o k] (String. b (int o) (int k) "ISO-8859-1"))]
+    (when-not (and (>= n 8) (= "!<arch>\n" (s 0 8))) (refuse "not an archive"))
+    (loop [o 8 longs nil acc []]
+      (if (>= o n)
+        acc
+        (let [_ (when (> (+ o 60) n) (refuse (str "a header past the end at " o)))
+              _ (when-not (= "`\n" (s (+ o 58) 2)) (refuse (str "no header at " o)))
+              raw (str/trim (s o 16)) sz (str/trim (s (+ o 48) 10))
+              size (if (re-matches #"[0-9]+" sz) (Long/parseLong sz) (refuse (str "the size " (pr-str sz) " of the member at " o " is no number")))
+              d (+ o 60) end (+ d size)
+              _ (when (> end n) (refuse (str "the member at " o " is " size " bytes, past the end (" (- n d) " left)")))
+              nm (cond (#{"/" "//"} raw) raw
+                       (re-matches #"/[0-9]+" raw) (let [i (Long/parseLong (subs raw 1)) e (when longs (str/index-of longs "/\n" i))]
+                                                    (if e (subs longs i e) (refuse (str "the name " raw " is past the table of names"))))
+                       :else (str/replace raw #"/$" ""))
+              nxt (+ end (rem size 2))]
+          (cond (= raw "//") (recur nxt (s d size) acc)
+                (= raw "/") (recur nxt longs acc)
+                :else (recur nxt longs (conj acc [nm (java.util.Arrays/copyOfRange b (int d) (int end))]))))))))
+
+(defn write
+  "The archive of MEMBERS, [[NAME BYTES] ...], as GNU ar writes one with no symbol table (D, deterministic: date, owner and group 0, mode
+  644): a name longer than 15 bytes in the table of names."
+  ^bytes [ms]
+  (let [o (java.io.ByteArrayOutputStream.)
+        put (fn [^String t] (let [bs (.getBytes t "ISO-8859-1")] (.write o bs 0 (alength bs))))
+        pad (fn [^String t k] (str t (apply str (repeat (- (long k) (count t)) " "))))
+        header (fn [nm size] (put (str (pad nm 16) (pad "0" 12) (pad "0" 6) (pad "0" 6) (pad "644" 8) (pad (str size) 10) "`\n")))
+        longs (apply str (for [[nm] ms :when (> (count nm) 15)] (str nm "/\n")))
+        at (into {} (second (reduce (fn [[i m] [nm]] (if (> (count nm) 15) [(+ (long i) (count nm) 2) (assoc m nm i)] [i m])) [0 {}] ms)))]
+    (put "!<arch>\n")
+    (when (seq longs) (header "//" (count longs)) (put longs) (when (odd? (count longs)) (put "\n")))
+    (doseq [[^String nm ^bytes bs] ms]
+      (header (if-let [i (at nm)] (str "/" i) (str nm "/")) (alength bs))
+      (.write o bs 0 (alength bs))
+      (when (odd? (alength bs)) (put "\n")))
+    (.toByteArray o)))
+
+(defn- elf? [^bytes b] (and (>= (alength b) 4) (= 0x7f (aget b 0)) (= "ELF" (String. b 1 3 "ISO-8859-1"))))
+
+(defn objects
+  "The ELF files PATH names, [[LABEL BYTES] ...]: FILE.a every member that is ELF, each labelled FILE.a(MEMBER); FILE.a(MEMBER) that
+  member, refused when there is none or it is no ELF; any other path the file itself."
+  [^String path]
+  (let [[_ a m] (re-matches #"(.*\.a)(?:\((.+)\))?" path)
+        read (fn [^String f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. f))))]
+    (cond
+      (nil? a) [[path (read path)]]
+      (nil? m) (vec (for [[nm bs] (members (read a)) :when (elf? bs)] [(str a "(" nm ")") bs]))
+      :else (let [hits (filter #(= m (first %)) (members (read a)))]
+              (cond (empty? hits) (refuse (str a " has no member " m))
+                    (not (elf? (second (first hits)))) (refuse (str a "(" m ") is no ELF file"))
+                    :else [[path (second (first hits))]])))))

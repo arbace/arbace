@@ -1,0 +1,235 @@
+(ns arbace.kernel.managedstore
+  "The managed compilers' units through a store (doc/core/SPEC.md §39.12): arbace.kernel.managedc's targets for Scheme, OCaml, Python,
+  JavaScript and Haskell, each a stage of its own (managedc-CROP), a function of one unit to its package's Go forms. Off unless
+  ARBACE_UNIT_STORE names a directory (arbace.kernel.store); off, a target does what it did without a store, byte for byte.
+
+  A unit's key holds what its compiler reads: the code that runs and the switches (the store's), the unit itself, the core's tables
+  (arbace.kernel.control/tables, which arbace.kernel.control/defs reads from the checkout), the crop's data (JavaScript's dialect,
+  Haskell's primops' kinds and the closures' shapes), the names the package is given and the control's mutant. No compiler reads a
+  fact of another unit: what a unit names of others it names by name (OCaml's globals, Scheme's libraries), and the one program-wide
+  fact a unit's code depends on (Scheme's: whether psyntax is linked) is a part of its own.
+
+  A unit that is one of several operations of a file (Scheme's libraries, Python's code objects) is compiled in its own numbers: its
+  values and its operations' and blocks' ids numbered from a base above any program's in the order the unit names them, so that an
+  edit of another unit, which moves every later one's numbers, moves nothing of its key. Its package is compiled both ways when it is
+  made, and kept by its own numbers only when the two are the same (else by the unit as it stands): what the compiler makes of a
+  number is found by comparing, not by a list of what it reads (cgostore's rule, §39.6)."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.kernel.managedc.emit :as em]
+            [arbace.kernel.store :as store]
+            [arbace.string :as str])
+  (:import (java.io File)
+           (java.nio.file Files)
+           (java.util HashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *st* "The store the units of this run go through: open's, or nil (off)." nil)
+(def ^:dynamic *mutant* "A control's fault: :trust, a unit compiled in its own numbers kept whatever it gives; :appearance, the own
+  numbers given in the order the unit names its values (before the non-author review's F1); :appearance-unguarded, that and the guard
+  (out-of-order) not asked." nil)
+
+(def ^:private compiler-nss
+  '[arbace.kernel.managedc arbace.kernel.managedc.emit arbace.kernel.managedc.table arbace.kernel.managedc.graph arbace.kernel.managedstore])
+
+(def ^:private known-names
+  "The dynamic vars the parts hold (the crops' data) or that a unit's compiling binds for itself, by name in the compiler's namespaces; with
+  them the compiler's mutant (emit's, the part mutant). The store's own *mutant* is a switch."
+  '#{*st* *kinds* *table* *t* *an* *turn* *fn* *labels* *depth* *u* *f* *p* *s* *top* *used* *async*})
+
+(defn- known-of "Of NSS, the vars known-names names (NS/NAME), and emit's *mutant*." [nss]
+  (into #{'arbace.kernel.managedc.emit/*mutant*}
+        (for [n nss [s v] (ns-interns n) :when (and (:dynamic (meta v)) (known-names s))] (symbol (str n) (str s)))))
+
+(defn open
+  "CROP's store (stage managedc-CROP), or nil. Every namespace the compiler loads is loaded before (the crop's -main runs in it); the
+  switches are those of the compiler's namespaces loaded (a crop loads no graph, say). It
+  records why each unit was made (:why), so that each one never kept is said with its reason (report!)."
+  [crop & [opts]]
+  (let [cns (symbol (str "arbace.kernel.managedc." crop)) nss (filterv find-ns (conj compiler-nss cns))]
+    (store/open (str "managedc-" crop) (merge {:nss nss :known (known-of nss) :why true} opts))))
+
+(defn report!
+  "The store's line on stderr, when there is one, then each unit never kept with its reason (the review of unit-stores-1222, F1); with
+  ARBACE_UNIT_STORE_WHY=1 every unit made with what moved."
+  []
+  (when-let [st *st*]
+    (if (= "1" (System/getenv "ARBACE_UNIT_STORE_WHY"))
+      (store/report! st)
+      (binding [*out* *err*]
+        (println (str "units' store: " (store/report st)))
+        (doseq [[nm why] (sort-by (comp pr-str first) @(:made st))
+                :let [r (filter #(.startsWith ^String % "never kept") why)] :when (seq r)]
+          (println (str "   never kept " (:stage st) " " (pr-str nm) ": " (str/join ", " (map #(subs % 12) r)))))))
+    (store/stop-wrong! st)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the parts
+
+(defn- bytes-sha ^String [^String path] (store/sha-bytes (Files/readAllBytes (.toPath (File. path)))))
+
+(defn file-part "[LABEL [:sha DIGEST]], the digest of the file's bytes." [label ^String path] [label [:sha (bytes-sha path)]])
+
+(def ^:private tables-sha
+  (memoize (fn [root] (store/sha (apply str (for [t ctl/tables] (str t "\t" (bytes-sha (str root "/" t)) "\n")))))))
+
+(defn tables-part "The core's tables as arbace.kernel.control/defs reads them from ROOT." [root] ["tables" [:sha (tables-sha root)]])
+
+(defn mutant-part "The control's fault the compiler is given (MANAGEDC_MUTANT)." [] ["mutant" (str em/*mutant*)])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; own numbers
+
+(def ^:private own-base "Above any number of a program's." 900000000)
+
+(defn- value-name [x]
+  (when (and (symbol? x) (nil? (namespace x)))
+    (when-let [[_ n r] (re-matches #"%(\d+)(.*)" (name x))] [n r])))
+
+(declare own-numbers*)
+
+(defn own-numbers
+  "Operation OP with its values (%N) and its operations' and blocks' ids (:id, :from) numbered from own-base in the order of their numbers:
+  the compiler orders a closure's values by number (managedc/value-order), so the own text orders them as the unit does, whatever their
+  digits. (By the order OP names them, as before the non-author review's F1, a unit whose values appear out of their numbers' order, as
+  most do, would be ordered otherwise: the store's mutant :appearance.)"
+  [op]
+  (first (own-numbers* op)))
+
+(defn out-of-order
+  "How many of OP's numbered values the own numbers put out of their numbers' order (the guard: none, unless own-numbers is wrong)."
+  [op]
+  (let [^HashMap vals (second (own-numbers* op))
+        by-own (sort-by val (into {} vals))]
+    (first (reduce (fn [[n ^BigInteger top] [d _]] (let [x (BigInteger. ^String d)] (if (and top (neg? (.compareTo x top))) [(inc (long n)) top] [n x])))
+                   [0 nil] by-own))))
+
+(defn- own-numbers*
+  "own-numbers' walk: [OP' VALUES], VALUES the map of each value's digits to its own number."
+  [op]
+  (let [seen-vals (HashMap.) seen-ids (HashMap.)
+        num (fn [^HashMap m x] (or (.get m x) (let [n (+ (long own-base) (.size m))] (.put m x n) n)))
+        keep-meta (fn [x y] (if-let [m (meta x)] (with-meta y m) y))
+        walk (fn [fv fid]
+               (letfn [(w [x]
+                         (cond (symbol? x) (if-let [[n r] (value-name x)] (keep-meta x (symbol (str "%" (fv n) r))) x)
+                               (seq? x) (keep-meta x (case (first x) op (o x) block (b x) (apply list (map w x))))
+                               (vector? x) (keep-meta x (mapv w x))
+                               (map? x) (keep-meta x (into (empty x) (map (fn [[a v]] [(w a) (w v)])) x))
+                               (set? x) (keep-meta x (into (empty x) (map w) x))
+                               :else x))
+                       (id [x] (if (integer? x) (fid x) x))
+                       (pair [[a v]] [a (case a :id (id v) :from (if (vector? v) (mapv id v) (w v)) (w v))])
+                       (o [x] (apply list (concat (mapv w (take 4 x)) (mapcat pair (k/op-pairs x)))))
+                       (b [x] (apply list (concat (mapv w (take 3 x)) (mapcat pair (k/block-pairs x)) (map w (k/block-ops x)))))]
+                 (w op)))
+        by-appearance (walk #(num seen-vals %) #(num seen-ids %))]
+    (if (#{:appearance :appearance-unguarded} *mutant*)
+      [by-appearance seen-vals]
+      (let [vals (HashMap. ^java.util.Map (store/ranked own-base (vec (.keySet seen-vals)))) ids (HashMap. ^java.util.Map (store/ranked own-base (vec (.keySet seen-ids))))]
+        [(walk #(.get vals %) #(.get ids %)) vals]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a value as the store keeps it
+
+(def ^:private ^java.util.concurrent.ConcurrentHashMap reads (java.util.concurrent.ConcurrentHashMap.))
+(defn- reads-back? "Whether the reader gives symbol S back from its text: Haskell's shapes, 0x1f, it gives as numbers." [s]
+  (let [n (str s) r (.get reads n)]
+    (if (some? r)
+      (boolean r)
+      (let [r (try (= s (binding [*read-eval* false] (read-string (pr-str s)))) (catch Exception _ false))] (.put reads n r) r))))
+
+(defn- form-walk [f x]
+  (let [m (meta x)
+        y (f x (fn [x]
+                 (cond (seq? x) (apply list (map #(form-walk f %) x))
+                       (vector? x) (mapv #(form-walk f %) x)
+                       (map? x) (into (empty x) (map (fn [[a b]] [(form-walk f a) (form-walk f b)])) x)
+                       (set? x) (into (empty x) (map #(form-walk f %)) x)
+                       :else x)))]
+    (if (and m (instance? arbace.lang.IObj y)) (with-meta y (form-walk f m)) y)))
+
+(defn- kept-form "X with every symbol the reader would not give back a form (managedstore/symbol TEXT)." [x]
+  (form-walk (fn [x deeper] (if (symbol? x) (if (reads-back? x) x (list 'arbace.kernel.managedstore/symbol (str x))) (deeper x))) x))
+
+(defn- given-form "kept-form's X again." [x]
+  (form-walk (fn [x deeper] (if (and (seq? x) (= 'arbace.kernel.managedstore/symbol (first x))) (symbol (second x)) (deeper x))) x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; through the store
+
+(defn- uncached
+  "A unit the store cannot key (§39.1's never: a text no digest tells apart, such as a lone surrogate): made without the store, counted as
+  never kept, its reason with it for the store's report."
+  [st nm why make]
+  (swap! (:n st) #(-> % (update :made inc) (update-in [:never why] (fnil inc 0))))
+  (swap! (:made st) conj [nm [(str "never kept: " why)]])
+  (make))
+
+(defmacro ^:private keyed
+  "BODY, or (MAKE) without the store when the store refuses the unit's key (never). Anything else, a wrong entry the first, goes on up."
+  [st nm make & body]
+  `(try ~@body
+        (catch arbace.lang.ExceptionInfo e# (if (store/never? e#) (uncached ~st ~nm (.getMessage e#) ~make) (throw e#)))))
+
+(defn- refused? [e] (boolean (:core/managedc (ex-data e))))
+
+(defn- first-difference [^String a ^String b]
+  (let [n (min (count a) (count b)) i (or (first (filter #(not= (.charAt a %) (.charAt b %)) (range n))) n)
+        at (fn [^String x] (pr-str (subs x i (min (count x) (+ i 80)))))]
+    (str "at " i ": the entry's " (at a) ", the stage's " (at b))))
+
+(defn- through*
+  "store/through, its check (the store's :check: each kept unit made again) done here: the unit made again outside the store, a refusal
+  its text, and any difference a wrong entry (::store/wrong), which stops the run, naming the unit and the two texts' first difference.
+  The entry is removed by the store's own check, given a value no entry holds."
+  [st nm parts emit]
+  (if-not (:check st)
+    (store/through st nm parts emit)
+    (let [kept (long (:kept @(:n st)))
+          v (store/through (assoc st :check false) nm parts emit)
+          hit? (> (long (:kept @(:n st))) kept)
+          t (try (store/text (store/bare (emit))) (catch arbace.lang.ExceptionInfo e (if (refused? e) (str "refused: " (.getMessage e)) (throw e))))
+          s (store/text v)]
+      (when-not (= s t)
+        ;; (the store removes the entry it gave: its check, which takes this value for the stage's, finds it wrong)
+        (when hit? (try (store/through st nm parts (constantly {::not-an-entry true})) (catch arbace.lang.ExceptionInfo e (when-not (store/wrong? e) (throw e)))))
+        (throw (ex-info (str "the units' store's " (:stage st) " entry of " (pr-str nm) " is not what the stage gives, first different "
+                             (first-difference s t) (when hit? ", removed") "; what else " (:dir st) " holds may be wrong too: remove it")
+                        {:arbace.kernel.store/wrong true})))
+      v)))
+
+(defn through
+  "(emit)'s value for the unit NM, through the store when there is one. PARTS [[LABEL TEXT-OR-[:sha D]] ...]: the unit's own first."
+  [nm parts emit]
+  (if-let [st *st*] (keyed st nm emit (given-form (through* st nm parts #(kept-form (emit))))) (emit)))
+
+(defn through-own
+  "(f OP)'s value for the unit operation OP, named NM, one of several of its file, PARTS the others (not the unit): kept by OP in its own
+  numbers when (f OP') is (f OP), else by OP as it stands. A refusal is OP's as it stands, never kept."
+  [nm op parts f]
+  (if-let [st *st*]
+    (keyed st nm #(f op)
+      (let [disorder (out-of-order op)
+            _ (when (and (pos? (long disorder)) (not= *mutant* :appearance-unguarded))
+                (store/never disorder " of its values given own numbers out of their numbers' order"))
+            own (own-numbers op)
+            truth (delay (f op))
+            v (through* st [nm :own] (into [["unit" (store/text own)]] parts)
+                             (fn []
+                               (let [v (try (f own) (catch arbace.lang.ExceptionInfo e (if (refused? e) ::refused (throw e))))]
+                                 (cond (identical? v ::refused) (do @truth {::as-it-stands true})
+                                       (or (= *mutant* :trust) (= (store/text (store/bare v)) (store/text (store/bare @truth)))) (kept-form v)
+                                       :else {::as-it-stands true}))))]
+        (given-form
+          (if (and (map? v) (::as-it-stands v))
+            (through* st [nm :as-it-stands] (into [["unit" (store/text op)]] parts) #(kept-form @truth))
+            v))))
+    (f op)))
+
+(defmacro with-store
+  "BODY with *st* CROP's store (nil when off), its report on stderr after."
+  [crop & body]
+  `(binding [*st* (open ~crop)]
+     (let [r# (do ~@body)] (report!) r#)))

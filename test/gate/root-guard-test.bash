@@ -14,6 +14,10 @@
 #     arbace_work_dir makes a relative work directory absolute and refuses /, an empty one and one under /.tmp.
 #  4. negative control: the same judge on a copy of tmpdir.bash without its guard line, root=x from the scratch directory, must
 #     find the write (x/.tmp/tmp inside the scratch directory, never /): a judge that passes it fails the test.
+#  5. tmpdir.bash refuses a TMPDIR that is not absolute, is /, or is missing outside the checkout (status 2, nothing made), run
+#     through a real caller, bin/llvmi (leftovers-1222 row 43 and its review)
+#  6. each pin library that writes "$TMPDIR/..." sourced by hand with TMPDIR unset makes sure of TMPDIR (tmpdir.bash): the
+#     checkout's .tmp/tmp, nothing written outside it
 # Seconds. Usage: test/gate/root-guard-test.bash
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -110,9 +114,10 @@ for w in "" / /.tmp/jvmi //.tmp/x; do
   if wd "$w" > /dev/null; then no "arbace_work_dir accepted '$w'"; else ok "arbace_work_dir refused '$w'"; fi
 done
 
-# 4. negative control: tmpdir.bash without its guard, root=x from the scratch directory: the judge must see the write
+# 4. negative control: tmpdir.bash without its guard, root=x from the scratch directory: the judge must see the write (its refusal
+#    of a TMPDIR that is not absolute, section 5's, dropped too: else x/.tmp/tmp, relative, is refused before the write)
 c=$S/control/lib; mkdir -p "$c"
-grep -vE "$guard_re" "$here/bin/lib/tmpdir.bash" > "$c/tmpdir.bash"
+grep -vE "$guard_re" "$here/bin/lib/tmpdir.bash" | sed '/^arbace_tmpdir_why=$/,/^fi$/d' > "$c/tmpdir.bash"
 if judge "$c/tmpdir.bash" control x; then no "control: tmpdir.bash without its guard passed the judge (root=x)"
 else
   case $why in *"wrote in its directory"*"./x/.tmp"*) ok "control: tmpdir.bash without its guard fails the judge, its write seen ($why)" ;;
@@ -120,15 +125,58 @@ else
 fi
 [ ! -e "$S/run/control/x/.tmp/tmp" ] && no "control: no x/.tmp/tmp in the scratch directory" || ok "control: the write stayed in the scratch directory ($S/run/control/x/.tmp/tmp)"
 
-# 5. leftovers-1222 row 43 (/.tmp/tmp/rustc-pin.err written on 12-22 by a caller whose TMPDIR was "$X/.tmp/tmp" with X empty):
-#    rustc-pin.bash, whose functions write their errors under $TMPDIR, loads only with TMPDIR a work directory (arbace_work_dir):
-#    a TMPDIR under /.tmp (one that does not exist: nothing can be written), empty or unset refused, the checkout's taken
-rp() { (cd "$S" && root=$here; if [ "$1" = unset ]; then unset TMPDIR; else TMPDIR=$1; fi
-        . "$here/bin/lib/repr-rust/rustc-pin.bash" > /dev/null 2>&1 && declare -F rustc_pin_path > /dev/null); }
-for v in "/.tmp/root-guard-test-$$-none/tmp" "" unset; do
-  if rp "$v"; then no "rustc-pin.bash loaded with TMPDIR '${v}'"; else ok "rustc-pin.bash refused TMPDIR '${v}'"; fi
+# 5. leftovers-1222 row 43 and its review (/.tmp/tmp/rustc-pin.err, 2026-12-22: a caller's TMPDIR "$X/.tmp/tmp" with X empty):
+#    tmpdir.bash, the first layer, takes a TMPDIR that is absolute and either inside the checkout (made) or a directory that
+#    exists, and ends the script otherwise (status 2, one line, nothing made). A real caller, bin/llvmi (no command: its usage,
+#    after tmpdir.bash and the pin libraries, which write their .err files in TMPDIR), from a fabricated checkout x whose bin is
+#    the checkout's (root=x): a relative TMPDIR and a missing one outside x first; / and /.tmp/... only after both refused
+#    (a tmpdir.bash that took them would write under /); then empty (x/.tmp/tmp), an existing directory outside x and a missing
+#    one inside x taken
+c=$S/caller; mkdir -p "$c/x/.git" "$c/cwd" "$c/out"; ln -s "$here/bin" "$c/x/bin"
+call() { (cd "$c/cwd" && env -u root -u ARBACE_PATH TMPDIR="$1" timeout 120 "$c/x/bin/llvmi" > "$c/call.out" 2>&1); echo $? > "$c/call.st"; }
+refused() { [ "$(cat "$c/call.st")" = 2 ] && grep -q "^tmpdir.bash: TMPDIR=$1 refused: " "$c/call.out"; }
+call rel/tmp
+if refused rel/tmp && [ ! -e "$c/cwd/rel" ]; then ok "a real caller (bin/llvmi): TMPDIR relative refused, nothing made"; rel=1
+else no "a real caller: TMPDIR relative taken (status $(cat "$c/call.st"), $(ls "$c/cwd/rel" 2>&1 | head -3 | tr '\n' ' '))"; rel=; fi
+call "$c/nowhere/.tmp/tmp"
+if refused "$c/nowhere/.tmp/tmp" && [ ! -e "$c/nowhere" ]; then ok "a real caller: a missing TMPDIR outside the checkout refused, nothing made"
+else no "a real caller: a missing TMPDIR outside the checkout taken (status $(cat "$c/call.st"))"; rel=; fi
+if [ -n "$rel" ]; then
+  for v in / /.tmp/tmp; do
+    lsb=$(ls -a / 2>&1)
+    call "$v"
+    if refused "$v" && [ "$(ls -a / 2>&1)" = "$lsb" ]; then ok "a real caller: TMPDIR $v refused, / as it was"
+    else no "a real caller: TMPDIR $v taken (status $(cat "$c/call.st"))"; fi
+  done
+else no "a real caller: / and /.tmp/tmp not tried (a relative or missing TMPDIR was taken: they would write under /)"; fi
+call ""
+grep -q '^tmpdir.bash: ' "$c/call.out" || [ ! -d "$c/x/.tmp/tmp" ] && no "a real caller: an empty TMPDIR not the checkout's .tmp/tmp: $(head -2 "$c/call.out")" \
+  || ok "a real caller: an empty TMPDIR the checkout's .tmp/tmp"
+call "$c/out"
+! grep -q '^tmpdir.bash: ' "$c/call.out" && [ -e "$c/out/llvm-pin.err" ] && ok "a real caller: an existing directory outside the checkout taken" \
+  || no "a real caller: an existing directory outside the checkout: $(head -2 "$c/call.out")"
+call "$c/x/.tmp/deep/tmp"
+! grep -q '^tmpdir.bash: ' "$c/call.out" && [ -d "$c/x/.tmp/deep/tmp" ] && ok "a real caller: a missing TMPDIR inside the checkout made" \
+  || no "a real caller: a missing TMPDIR inside the checkout: $(head -2 "$c/call.out")"
+# the pin libraries keep no guard of their own (tmpdir.bash's is the one)
+grep -l 'arbace_work_dir [a-z-]*-pin.bash' "$here"/bin/lib/*/*-pin.bash > /dev/null 2>&1 && no "a pin library keeps a TMPDIR guard of its own" \
+  || ok "the pin libraries rely on tmpdir.bash's TMPDIR"
+
+# 6. the pin libraries (bin/lib/*/*-pin.bash that write "$TMPDIR/...") sourced by hand with TMPDIR unset: each makes sure of TMPDIR
+#    itself through tmpdir.bash (the checkout's .tmp/tmp), so its .err files never go to / (main's host held /apk-pin.err,
+#    gcc-pin.err, llvm-pin.err, rustc-pin.err). Sourced from a fabricated checkout whose bin is the checkout's; its *_pin_path
+#    called only when TMPDIR came out set inside it (a library that left it unset fails here, never writes under /)
+p6=$S/pins; mkdir -p "$p6/x/.git" "$p6/cwd"; ln -s "$here/bin" "$p6/x/bin"
+lsb=$(ls -a / 2>&1)
+for lib in $(grep -lF '"$TMPDIR/' "$here"/bin/lib/*/*-pin.bash); do
+  rel=${lib#$here/}; fn=$(grep -oE '^[a-z_]+_pin_path\(\)' "$lib" | head -1); fn=${fn%()}
+  got=$(cd "$p6/cwd" && unset TMPDIR && root=$p6/x && . "$p6/x/$rel" > /dev/null 2>&1 && echo "${TMPDIR:-unset}" \
+        && case ${TMPDIR:-} in "$p6/x/"*) [ -z "$fn" ] || "$fn" > /dev/null 2>&1 ;; esac)
+  if [ "$(head -1 <<< "$got")" = "$p6/x/.tmp/tmp" ] && [ -d "$p6/x/.tmp/tmp" ]; then ok "$rel sourced with TMPDIR unset: TMPDIR the checkout's .tmp/tmp${fn:+ ($fn run)}"
+  else no "$rel sourced with TMPDIR unset: TMPDIR '$(head -1 <<< "$got")', not the checkout's .tmp/tmp"; fi
 done
-rp "$S" && ok "rustc-pin.bash loads with TMPDIR a work directory" || no "rustc-pin.bash refused TMPDIR $S"
+[ -z "$(ls -A "$p6/cwd")" ] && [ "$(ls -a / 2>&1)" = "$lsb" ] && ok "the pin libraries wrote nothing outside the checkout (its cwd, /)" \
+  || no "the pin libraries wrote outside the checkout: $(ls -A "$p6/cwd" | head -3 | tr '\n' ' ')"
 
 [ "$(ls -la /.tmp 2>&1)" = "$slash_before" ] && ok "/.tmp as it was: $slash_before" || no "/.tmp changed: $(ls -la /.tmp 2>&1)"
 echo "root-guard-test: $n checks, $bad failed"
