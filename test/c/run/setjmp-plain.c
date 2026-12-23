@@ -1,5 +1,5 @@
 /* ci-run verdict: exit 0. A setjmp ci's builder makes no setjmp statement of (ci-setjmp-plain-1223): called through a
-   pointer that is no file-scope object initialized with setjmp (a local's, a parameter's), beside a direct setjmp in the
+   pointer that is no object of static storage initialized with setjmp (a local's, a parameter's), beside a direct setjmp in the
    same function. Such a setjmp still runs and returns 0, and a longjmp to the direct one's jmp_buf resumes it, as C11
    7.13.2.1 says; only a longjmp to the pointer's own jmp_buf is refused by name (setjmp-plain-jump.c). Calling setjmp other
    than as the macro is undefined (7.13.1.1, a function named setjmp suppressed); gcc calls the function and it returns
