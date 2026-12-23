@@ -4677,7 +4677,7 @@ call, a variadic parameter, `-1` and `-1i32`, two shadowing patterns). `shapes.r
 operation, rung U, c2r's `(&raw mut S).write((&raw const S).read()..)`, a match arm's and an unsafe block's tail return,
 `&mut S`, a `safe fn` callee, a raw static, a labelled `loop { match }` with no `continue`, an untyped and a typed cast, two
 used blocks in an empty one). The verb counts them first; every count must agree (471), the reader's check must name a
-planted record, and the judge's and the two paths' controls (below) must hold on the fixtures taken as programs; each of 44
+planted record, and the judge's and the two paths' controls (below) must hold on the fixtures taken as programs; each of 50
 mutants (`*fault*`) must fail a row or one of those controls:
 - the first rounds' sixteen: a chain counted once, an unsafe fn's body counted inside unsafe, the receiver's type not carried
   through `wrapping_add`, a typed receiver's method taken as safe, a static mut's use not an unsafe operation, a union's
@@ -4693,7 +4693,12 @@ mutants (`*fault*`) must fail a row or one of those controls:
   static-mut-ref through an index, no autoref finding, the patterns' names unbound;
 - the second read's three (rv-k2-idiom-2, M1-M3: mA, mB, mC): `unsafe-fns` dropped from the judge's keys (caught by the
   per-key control), the two paths compared on `ops` alone (caught by the two paths' control), core's unsafe paths none
-  (caught by `core.rs`). The reader's mA, mB, mC and mD, applied literally to the file, each fail the fixtures' run too.
+  (caught by `core.rs`). The reader's mA, mB, mC and mD, applied literally to the file, each fail the fixtures' run too;
+- the third read's six (rv-k2-idiom-3), one a control of the lists and of the held errors: `:ops-untyped` added to the
+  judge's list (the lists' control), `:bare` dropped from both lists (SPEC's list), the judge's line naming another key (the
+  per-key control), `casts` judged outside the list (the unruled control), L1's cure undone (the accepted control), a held
+  error's class not compared (the held errors' control). The reader's mU, mLb, mLAb, mP3, mP4 and mP5, applied literally,
+  each fail the fixtures' run: a mutant of a control leaves its fault uncaught.
 
 **The verb and its record** (IDM-D1). `bin/core-kernel c2r-idiom [--record [--accept ID]...] [--only LIST] [--jobs N]`
 (`bin/lib/core/c2r-idiom`):
@@ -4715,14 +4720,20 @@ slice that raises a count on purpose makes the record again in its own commit an
 programs alone against the record and says so; with `--record` it writes their lines alone, the record's others kept and
 its sums made again, so a slice that moves only its own programs remakes only their lines. The judge's controls, each a record planted against the
 run: each ruled unsafe count (the sixteen above, written in the control apart from the judge's list, so a key dropped from
-the list fails by name; the second read's M1) risen alone fails naming it, and five counts no rule judges (operations,
-casts, locals, parameters, functions) risen alone ask; one operation inside unsafe fewer fails, one more asks; a raw part
+the list fails by name; the second read's M1) risen alone fails naming it; the namespace's ruled list and the judge's list
+are the same set, and the ruled list is the same as SPEC's (**The ruled keys**, read by the control:
+`ops-unsafe unsafe-ops bare unsafe-blocks unsafe-fns ops-raw params-raw locals-raw statics-raw statics-mut lint/unused-unsafe lint/same-cast lint/unused-label lint/zero-ptr lint/needless-return lint/static-mut-ref`;
+the third read); every count of the program outside the ruled list risen alone asks; one operation inside unsafe fewer fails, one more asks; a raw part
 risen under the same sum fails; a lint rule risen under the same total fails; ok to error, ok to not-yet, a program missing
 each fail by name; a program recorded as an error (with `--accept ID`) and the same error now passes (the second read's
-L1); a part of one program passes. The two paths' control plants every count of a function (a number one more, the rung
+L1): the record keeps an error's class (stable text: the exception's class, `two paths differ` or `c2r's forms hold
+records`, never its message), and another class, or a held error's counts changing, fails by name, so `--record` writes
+neither without `--accept ID` (the third read's two cases: a crash become another crash; a two paths' error with counts
+become a crash with none); a part of one program passes. The two paths' control plants every count of a function (a number one more, the rung
 another, a lint rule one more) and the statics, each alone, and each must be named (M2). The controls run in the verb's
 run on its programs and in the fixtures' check on the fixtures as programs. An option without its value prints the
-usage line with status 2 (L2; rows of `test/gate/core-kernel-help-test.bash`).
+usage line with status 2, and so does `--jobs` with a value that is no number (`--jobs --record`) (L2 and the third read;
+rows of `test/gate/core-kernel-help-test.bash`).
 
 **Measured** (the record's run, 2026-12-23 03:18 UTC, c2r at main 84344c22b0, the review's round built): 172 programs, 125
 translated, every one equal on both paths; 1,314 functions (659 c2r's helpers); shown rungs S/V/U/D 132/419/94/10, decided

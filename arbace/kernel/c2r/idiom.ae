@@ -701,7 +701,9 @@
    :no-plain :ref-peel :unit-untyped :va-param :addr-of-value :extern-static-safe :raw-swap-safe :raw-add-untyped
    :next-arg-unknown :impl-unknown :smr-index :smr-autoref-none :pattern-unbound
    ;; the second read's (rv-k2-idiom-2, M1-M3: mA, mB, mC), each caught by a control or a row
-   :worse-drop-unsafe-fns :two-path-ops-only :core-unsafe-none])
+   :worse-drop-unsafe-fns :two-path-ops-only :core-unsafe-none
+   ;; the third read's (rv-k2-idiom-3): a fault each control of the lists and the held errors catches (mU, mLAb, mP3-mP5)
+   :worse-add-untyped :lists-drop-bare :show-wrong-key :judge-extra-key :accept-reverted :held-any-class])
 
 (declare fixture-rows* judge-controls two-path-control two-path-diffs)
 
@@ -741,7 +743,7 @@
                                     (merge {:corpus "fixtures" :state "ok"} (program-counts c))]))
         tpc (some (fn [[f _]] (let [c (try (count-forms (read-rs root f)) (catch Throwable _ nil))] (when (seq (:fns c)) c))) pairs)
         controls (fn [] (let [w (java.io.StringWriter.)
-                              ok (binding [*out* w] (let [jc (judge-controls progs) [tp line] (two-path-control tpc)] (println line) (and jc tp)))]
+                              ok (binding [*out* w] (let [jc (judge-controls root progs) [tp line] (two-path-control tpc)] (println line) (and jc tp)))]
                           [ok (str w)]))
         bad (remove first base)
         ok1 (and (seq pairs) (empty? bad))]
@@ -800,8 +802,20 @@
   (into [:ops-unsafe :unsafe-ops :bare :unsafe-blocks :unsafe-fns :ops-raw :params-raw :locals-raw :statics-raw :statics-mut]
         (map #(keyword "lint" (name %)) rules)))
 
-(defn- judged-keys "worse-keys, as the judge reads them (*fault* :worse-drop-unsafe-fns: the review's mA)." []
-  (if (fault? :worse-drop-unsafe-fns) (remove #{:unsafe-fns} worse-keys) worse-keys))
+(defn- worse-list
+  "worse-keys, with the faults that change the list itself (the controls' own mutants: the second read's mA, the third's mU
+  and mLAb)."
+  []
+  (cond->> worse-keys
+    (fault? :worse-drop-unsafe-fns) (remove #{:unsafe-fns})
+    (fault? :worse-add-untyped) (cons :ops-untyped)
+    (fault? :lists-drop-bare) (remove #{:bare})))
+
+(defn- judged-keys
+  "The keys the judge reads: worse-list (*fault* :judge-extra-key: one more key judged outside the list, the unruled
+  control's own mutant)."
+  []
+  (cond->> (worse-list) (fault? :judge-extra-key) (cons :casts)))
 
 (defn- judged "A program's counts with each lint rule's findings as :lint/RULE." [c]
   (into c (for [r rules] [(keyword "lint" (name r)) (get (:lint c) r 0)])))
@@ -819,8 +833,16 @@
      (doseq [id ids]
        (let [a (get rp id) b (get np id)]
          (cond
-           ;; an error fails, unless the record holds the program as an error (written with --accept ID; review L1)
-           (and b (= "error" (:state b)) (not= "error" (:state a))) (hard! id "an error (the run's error line names it)")
+           ;; an error fails, unless the record holds the program as an error (written with --accept ID; review L1) of the same
+           ;; class with the same counts (the third read: the record keeps the class, stable text; *fault* :accept-reverted
+           ;; L1's cure undone, :held-any-class the class not compared)
+           (and b (= "error" (:state b)) (or (not= "error" (:state a)) (fault? :accept-reverted)))
+           (hard! id "an error (the run's error line names it)")
+           (and b (= "error" (:state b)) (not= (:error-class a) (:error-class b)) (not (fault? :held-any-class)))
+           (hard! id (str "a held error's class changes: " (:error-class a) " -> " (:error-class b)))
+           (and b (= "error" (:state b)) (not= (dissoc a :error-class) (dissoc b :error-class)))
+           (hard! id (str "a held error's counts change (" (str/join ", " (for [k (sort (into (set (keys a)) (keys b))) :when (not= k :error-class) :when (not= (get a k) (get b k))]
+                                                                         (str (name k) " " (pr-str (get a k)) " -> " (pr-str (get b k))))) ")"))
            (nil? b) (hard! id "recorded, missing from the run")
            (nil? a) (do (swap! ask inc) (swap! lines conj (str "   new " id ": asks for a new record")))
            (and (= "ok" (:state a)) (not= "ok" (:state b))) (hard! id (str "its state leaves ok: " (:state a) " -> " (:state b)))
@@ -828,7 +850,8 @@
            (let [ja (judged a) jb (judged b)
                  more (filter #(> (long (get jb % 0)) (long (get ja % 0))) (judged-keys))
                  less (filter #(< (long (get jb % 0)) (long (get ja % 0))) (judged-keys))
-                 show (fn [ks] (str/join ", " (for [k ks] (str (if (namespace k) (str (namespace k) "/" (name k)) (name k)) " " (get ja k 0) " -> " (get jb k 0)))))]
+                 show (fn [ks] (str/join ", " (for [k ks :let [n (if (fault? :show-wrong-key) :ops k)]]
+                                                (str (if (namespace n) (str (namespace n) "/" (name n)) (name n)) " " (get ja k 0) " -> " (get jb k 0)))))]
              (if (seq more)
                (do (reset! fail true)
                    (swap! lines conj (str "   FAIL " id ": more unsafe than recorded: " (show more)
@@ -853,6 +876,20 @@
   that a key dropped from the judge's list fails its control by name (review M1)."
   [:ops-unsafe :unsafe-ops :bare :unsafe-blocks :unsafe-fns :ops-raw :params-raw :locals-raw :statics-raw :statics-mut
    :lint/unused-unsafe :lint/same-cast :lint/unused-label :lint/zero-ptr :lint/needless-return :lint/static-mut-ref])
+
+(defn- ruled-list "ruled-unsafe-keys (*fault* :lists-drop-bare: :bare dropped from both lists, the third read's mLAb)." []
+  (cond->> ruled-unsafe-keys (fault? :lists-drop-bare) (remove #{:bare})))
+
+(defn spec-ruled-keys
+  "The ruled keys as doc/core/SPEC.md §15.6.3 lists them (the code span after `**The ruled keys**`), as keywords; nil when
+  the SPEC holds no such list. The list's pin outside the namespace (the third read's mLAb)."
+  [root]
+  (let [f (java.io.File. (str root "/doc/core/SPEC.md"))
+        t (when (.exists f) (slurp f))
+        i (when t (str/index-of t "**The ruled keys**"))
+        a (when i (str/index-of t "`" i))
+        b (when a (str/index-of t "`" (inc a)))]
+    (when b (mapv keyword (remove str/blank? (str/split (subs t (inc a) b) #"\s+"))))))
 
 (defn two-path-control
   "The two paths' control on a program's counts c (review M2): every count of its first function (each number one more, a
@@ -879,9 +916,11 @@
   another falls (the sum the same) fails; a lint rule risen while another falls fails; a program recorded ok now an error, a
   program recorded ok now not-yet, a recorded program missing from the run each fail by name. Prints a line each; true when
   all hold."
-  [programs]
+  [root programs]
   (if-let [id (first (for [[id c] (sort-by key programs) :when (pos? (long (:ops-unsafe c 0)))] id))]
     (let [run {:programs programs}
+          ruled (ruled-list) ruled-set (set ruled)
+          spec-keys (spec-ruled-keys root)
           rec (fn [f] {:programs (f programs)})
           j (fn [r] (judge r run))
           [more-fail] (j (rec #(update-in % [id :ops-unsafe] dec)))
@@ -892,24 +931,46 @@
           [err-fail _ err-hard] (judge {:programs programs} {:programs (assoc-in programs [id :state] "error")})
           [ny-fail _ ny-hard] (judge {:programs programs} {:programs (assoc-in programs [id :state] "not-yet")})
           [gone-fail _ gone-hard] (judge {:programs programs} {:programs (dissoc programs id)})
-          [acc-fail] (let [e (assoc-in programs [id :state] "error")] (judge {:programs e} {:programs e}))
+          ;; held: recorded as an error (its class, its counts) and the same now
+          [acc-fail] (let [e (assoc programs id (assoc (get programs id) :state "error" :error-class "two paths differ"))]
+                       (judge {:programs e} {:programs e}))
           [part-fail] (judge {:programs programs} {:programs (select-keys programs [id])} "part")
           ;; one control a ruled key (review M1): the run one above the record in that key alone fails, its line naming it
           label (fn [k] (if (namespace k) (str (namespace k) "/" (name k)) (name k)))
           plant (fn [k f] (rec #(if (namespace k) (update-in % [id :lint (keyword (name k))] (fnil f 0)) (update-in % [id k] (fnil f 0)))))
-          unnamed (vec (for [k ruled-unsafe-keys
+          unnamed (vec (for [k ruled
                              :let [[fail ls] (j (plant k dec))]
                              :when (not (and fail (some #(and (str/includes? % "FAIL") (str/includes? % (str (label k) " "))) ls)))]
                          (label k)))
-          ;; and a key no rule judges, risen, asks (a count wrongly judged would fail)
-          failing-asks (vec (for [k [:ops :casts :locals :params :fns]
+          ;; and every count no rule judges (each number of the program's counts and each lint rule outside the list), risen
+          ;; alone, asks (a count wrongly judged would fail; the third read's (c))
+          prog (get programs id)
+          unruled (sort-by str (concat (for [[k v] prog :when (number? v) :when (not (contains? ruled-set k))] k)
+                                       (for [[r _] (:lint prog) :let [k (keyword "lint" (name r))] :when (not (contains? ruled-set k))] k)))
+          failing-asks (vec (for [k unruled
                                   :let [[fail] (j (plant k dec))]
                                   :when fail]
-                              (name k)))
-          key-check [(str "each ruled key (" (count ruled-unsafe-keys) ", each risen alone on " id ")") ""
+                              (label k)))
+          ;; the third read's held errors (rv-k2-idiom-3, l1.clj): the record keeps an error's class; another class, or a held
+          ;; error's counts changing, fails by name
+          base (select-keys prog [:corpus])
+          err (fn [m cls] (assoc m :state "error" :error-class cls))
+          held (fn [a b] (judge {:programs {id a}} {:programs {id b}}))
+          [h1-fail _ h1-hard] (held (err base "java.lang.IllegalStateException") (err base "java.lang.NullPointerException"))
+          [h2-fail _ h2-hard] (held (err prog "two paths differ") (err base "java.lang.NullPointerException"))
+          key-check [(str "each ruled key (" (count ruled) ", each risen alone on " id ")") ""
                      (empty? unnamed) (if (empty? unnamed) "fails, naming it" (str "not failing by name: " (str/join " " unnamed)))]
           checks [key-check
-                  ["keys no rule judges (ops, casts, locals, params, fns), each risen alone" ""
+                  [(str "lists (the ruled keys " (count ruled) ", the judge's list " (count (worse-list)) ")") ""
+                   (= ruled-set (set (worse-list)))
+                   (if (= ruled-set (set (worse-list))) "the same set"
+                       (str "failing: they differ: only ruled " (str/join " " (map label (remove (set (worse-list)) ruled)))
+                            "; only the judge's " (str/join " " (map label (remove ruled-set (worse-list))))))]
+                  [(str "SPEC's ruled keys (doc/core/SPEC.md §15.6.3, " (count spec-keys) ")") ""
+                   (and (seq spec-keys) (= (set spec-keys) ruled-set) (= (count spec-keys) (count ruled)))
+                   (if (and (seq spec-keys) (= (set spec-keys) ruled-set)) "the same set"
+                       (str "failing: SPEC's " (str/join " " (map label spec-keys)) " against " (str/join " " (map label ruled))))]
+                  [(str "keys no rule judges (" (count unruled) ": every count outside the ruled list), each risen alone") ""
                    (empty? failing-asks) (if (empty? failing-asks) "asks, passing" (str "failing: " (str/join " " failing-asks)))]
                   [(str "more-unsafe (" id "'s operations inside unsafe recorded one fewer)") "" (boolean more-fail) "fails"]
                   ["less-unsafe (recorded one more)" "" (and (not less-fail) (boolean (some #(str/includes? % "less unsafe") ls))) "asks for a new record, passing"]
@@ -918,7 +979,9 @@
                   ["error (recorded ok, now an error)" "" (and err-fail (= [id] err-hard)) "fails by name"]
                   ["leaves-ok (recorded ok, now not-yet)" "" (and ny-fail (= [id] ny-hard)) "fails by name"]
                   ["missing (recorded, not in the run)" "" (and gone-fail (= [id] gone-hard)) "fails by name"]
-                  ["accepted (recorded as an error, now the same error)" "" (not acc-fail) "held, passing"]
+                  ["accepted (recorded as an error, now the same class and counts)" "" (not acc-fail) "held, passing"]
+                  ["held error, another class (no counts either side)" "" (and h1-fail (= [id] h1-hard)) "fails by name"]
+                  ["held error with counts, now another class with none" "" (and h2-fail (= [id] h2-hard)) "fails by name"]
                   ["part (an --only run of one program)" "" (not part-fail) "judged alone, passing"]]]
       (doseq [[what x ok how] checks]
         (println (format "   %s control %s%s: %s" (if ok "ok  " "FAIL") what x (if (or ok (str/starts-with? (str how) "not failing") (str/starts-with? (str how) "failing")) how "not as designed"))))
@@ -992,14 +1055,14 @@
   (let [forms (:forms r)
         left (records-left forms)]
     (if (seq left)
-      (assoc r :state "error" :error (str "c2r's forms hold records: " (str/join ", " left)))
+      (assoc r :state "error" :error-class "c2r's forms hold records" :error (str "c2r's forms hold records: " (str/join ", " left)))
       (let [c (count-forms forms)
             f (str out "/rs/" (str/replace (:id r) #"[^A-Za-z0-9._-]" "_") ".rs")
             _ (spit f (c2r/rust-text forms))
             d (try (two-path-diffs c (count-forms (read-rs root f)))
                    (catch Throwable e [(str "the text read back: " (.getMessage e))]))]
         (cond-> (assoc r :counts c)
-          (seq d) (assoc :state "error" :error (str "two paths differ (" f "): " (str/join "; " d))))))))
+          (seq d) (assoc :state "error" :error-class "two paths differ" :error (str "two paths differ (" f "): " (str/join "; " d))))))))
 
 (defn run-sample
   "Each program of list translated and counted on both paths (THREADS at once; two-paths): writes OUT/fns.tsv,
@@ -1016,14 +1079,16 @@
                              (when-let [[i l] (.poll q)]
                                (let [t0 (System/currentTimeMillis)
                                      r (try (let [r (translate h root l)] (if (:forms r) (two-paths root out r) r))
-                                            (catch Throwable e {:id (first (str/split l #"\t")) :state "error" :error (str (.getName (class e)) ": " (.getMessage e))}))]
+                                            (catch Throwable e {:id (first (str/split l #"\t")) :state "error" :error-class (.getName (class e))
+                                                                :error (str (.getName (class e)) ": " (.getMessage e))}))]
                                  (.put res i (assoc r :ms (- (System/currentTimeMillis) t0))))
                                (recur))))))]
     (doseq [w workers] @w)
     (let [rs (mapv #(.get res %) (range (count lines)))
           programs (into (sorted-map)
-                         (for [{:keys [id state counts reached rungs why]} rs]
-                           [id (merge {:corpus (corpus-of id) :state state}
+                         (for [{:keys [id state counts reached rungs why error-class]} rs]
+                           ;; an error's class kept (stable text: the exception's class or the check's name), never its message
+                           [id (merge {:corpus (corpus-of id) :state state} (when error-class {:error-class error-class})
                                       (if counts
                                         (program-counts counts reached rungs why)
                                         (when reached (select-keys (program-counts {:fns []} reached rungs why) [:rungs]))))]))
@@ -1081,7 +1146,7 @@
       (doseq [{:keys [id state error]} rs :when (= "error" state)] (println "   error" id error))
       (println (format "   rungs: %d function(s) whose forms' rung is not c2r's" (count mism)))
       (doseq [m mism] (println "     " m))
-      (let [jc (and (judge-controls programs) (boolean tp))
+      (let [jc (and (judge-controls root programs) (boolean tp))
             rec (when (.exists (java.io.File. ^String recf)) (read-string (slurp recf)))
             [fail lines hard] (if rec (judge rec {:programs programs} part) [(not record?) ["   FAIL no record: write one (bin/core-kernel c2r-idiom --record)"] []])
             refused (remove accept hard)
