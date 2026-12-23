@@ -1,0 +1,57 @@
+(ns arbace.kernel.goprint
+  "Go forms printed a declaration at a time (doc/core/SPEC.md §39.3): in gofmt's layout repr/go's printer puts an empty line between two
+  declarations and gives each its text by itself, so a file's text is its head's and its declarations' one after another. What
+  does not hold it is printed whole: a function of an empty body on one line (gofmt aligns a row of them), a file with a grouped
+  declaration (its parentheses are the file's to decide). A declaration (go/made NAME TEXT) is one printed before.
+
+  The stage goprint: a declaration's text kept by its form (arbace.kernel.store)."
+  (:require [arbace.c.cf2g :as cf2g]
+            [arbace.kernel.store :as store]
+            [arbace.repr.go.print]
+            [arbace.repr.go.print-code :as code]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def nss "The stage's namespaces." '[arbace.kernel.goprint arbace.repr.go.print arbace.repr.go.print-code arbace.repr.go.print-emit arbace.repr.go.print-text arbace.repr.go.lit])
+
+(defn open "The stage's store, or nil." [& [opts]] (store/open "goprint" (merge {:nss nss} opts)))
+
+(defn- decl? [f] (and (seq? f) (symbol? (first f)) (= "go" (namespace (first f))) (not (#{'go/package 'go/file} (first f)))))
+(defn made "A declaration already printed." [nm text] (list 'go/made nm text))
+(defn- made? [f] (and (seq? f) (= 'go/made (first f))))
+(defn- one-line? [f] (and (seq? f) (#{'go/func 'go/method} (first f)) (@#'arbace.repr.go.print/one-line-func? f false nil)))
+(defn- alone? "Whether f's text is its own whatever stands beside it." [f] (not (or (one-line? f) (code/uses-grouped? [f]))))
+
+(def ^:private lone "The head of the file a declaration is printed alone in."
+  ['(ns go.alone (:require [arbace.go :as go])) '(go/package alone :path "alone" :files ["a.go"]) '(in-ns (quote go.alone)) '(go/file "a.go")])
+(def ^:private lone-head "package alone\n\n")
+
+(defn alone "Declaration f's text, nil when it is not its own (alone?)."
+  ^String [f]
+  (when (alone? f)
+    (let [t (cf2g/go-text (conj lone f))]
+      (when-not (.startsWith ^String t ^String lone-head) (throw (ex-info "goprint: a file's head other than a package clause" {})))
+      (subs t (count lone-head)))))
+
+(def ^:private kept-from "The least characters of a form's text worth an entry: a shorter one is printed again in less than its file is read." 1500)
+
+(defn- decl-text [st pkg f]
+  (if (made? f)
+    (nth f 2)
+    (let [t (store/text f)]
+      (if (< (count t) (long kept-from)) (alone f) (store/through st [pkg (str (second f))] [["declaration" t]] #(alone f))))))
+
+(defn go-text
+  "cf2g/go-text of a package's forms, its declarations' texts through the store st (nil: printed); declarations made before
+  (go/made) in their places."
+  ^String [st forms]
+  (let [ds (filterv decl? forms)
+        pkg (some #(when (and (seq? %) (= 'go/package (first %))) (pr-str (drop 2 %))) forms)]
+    (if (every? #(or (made? %) (alone? %)) ds)
+      (let [sb (StringBuilder. ^String (cf2g/go-text (vec (remove decl? forms))))]
+        (doseq [d ds] (.append sb "\n") (.append sb ^String (decl-text st pkg d)))
+        (.toString sb))
+      (if (some made? ds)
+        (throw (ex-info "goprint: a declaration made before beside one that is printed with its file" {}))
+        (cf2g/go-text forms)))))

@@ -10,7 +10,7 @@
 #              the roots, the embedded resource, Go's version and the hosts' bytes move it (D1 (b), review dh4-1220's H1); a crop's
 #              files move neither; the same host named by ARBACE_HOST_EXE or J2G_GO_EXE keys once, a printer of other bytes moves
 #              it (L1)
-#   the store: a miss builds once and keeps ARBACE_GATE_EXES/first-KEY20 (key, closure, amd64/arbace and its SHA-256), nothing
+#   the store: a miss builds once and keeps ARBACE_GATE_EXES/first-KEY20 (key, closure, ARCH/arbace and its SHA-256, ARCH the host's), nothing
 #              left in target/arbace-go (L4); a hit builds nothing and touches the entry (L3); an entry whose executable or key
 #              file is damaged is built again (verified on read); fresh builds again; a key that moved during the build, or a
 #              build that loaded a namespace the closure lacks, keeps nothing and uses target/arbace-go/first-host; two misses
@@ -29,6 +29,8 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 ago=${1:-$here/bin/arbace-go}
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}
 mkdir -p "$TMPDIR"
+# the store's executable is the host's architecture's (amd64/ or arm64/), as the tools name it (bin/lib/host.bash's arbace_host_arch)
+arch=$(root=$here; . "$here/bin/lib/host.bash" && arbace_host_arch) || exit 2
 T=$TMPDIR/first-build-test
 rm -rf "$T"; mkdir -p "$T"
 fail=0
@@ -150,29 +152,29 @@ builds() { [ -f "$T/builds" ] && wc -l < "$T/builds" || echo 0; }
 export BUILD_LOG=$T/builds
 
 run
-if [ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = 1 ] && [ "$(cat "$S/key")" = "$F0" ] && [ -x "$S/amd64/arbace" ] \
-   && [ "$(sha256sum < "$S/amd64/arbace" | cut -c1-64)" = "$(cat "$S/amd64/arbace.sha256")" ] && grep -qx "first_exe=$S/amd64/arbace" "$T/out" \
+if [ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = 1 ] && [ "$(cat "$S/key")" = "$F0" ] && [ -x "$S/$arch/arbace" ] \
+   && [ "$(sha256sum < "$S/$arch/arbace" | cut -c1-64)" = "$(cat "$S/$arch/arbace.sha256")" ] && grep -qx "first_exe=$S/$arch/arbace" "$T/out" \
    && ! ls "$ARBACE_GATE_EXES" | grep -q '\.tmp\.'; then ok "a miss built once and kept first-KEY20 (key, executable, its SHA-256)"
 else bad "a miss: status $(cat "$T/status"), builds $(builds), $(ls "$ARBACE_GATE_EXES" | tr '\n' ' '): $(tail -3 "$T/out")"; fi
-exe0=$(cat "$S/amd64/arbace")
+exe0=$(cat "$S/$arch/arbace")
 
-[ ! -e "$r/target/arbace-go/first-host" ] && [ ! -e "$r/target/arbace-go/amd64/arbace" ] && grep -qx arbace/j2g/main.ae "$S/closure" \
+[ ! -e "$r/target/arbace-go/first-host" ] && [ ! -e "$r/target/arbace-go/$arch/arbace" ] && grep -qx arbace/j2g/main.ae "$S/closure" \
   && ok "L4: a kept miss leaves no executable in target/arbace-go; the entry records its closure" \
   || bad "L4: a kept miss left $(ls "$r/target/arbace-go" | tr '\n' ' ')"
 
 touch -d '2 days ago' "$S"
 run
-if [ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = 1 ] && grep -q "the first build: cached" "$T/out" && [ "$(cat "$S/amd64/arbace")" = "$exe0" ] \
-   && grep -qx "first_exe=$S/amd64/arbace" "$T/out"; then ok "a hit built nothing and named the kept executable"
+if [ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = 1 ] && grep -q "the first build: cached" "$T/out" && [ "$(cat "$S/$arch/arbace")" = "$exe0" ] \
+   && grep -qx "first_exe=$S/$arch/arbace" "$T/out"; then ok "a hit built nothing and named the kept executable"
 else bad "a hit: status $(cat "$T/status"), builds $(builds): $(tail -3 "$T/out")"; fi
 [ $(( $(date +%s) - $(stat -c %Y "$S") )) -lt 3600 ] && ok "L3: a hit touched the entry (the prune's newest by use)" \
   || bad "L3: a hit left the entry's time $(stat -c %y "$S")"
 
 
-echo "damaged" >> "$S/amd64/arbace"
+echo "damaged" >> "$S/$arch/arbace"
 run
 if [ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = 2 ] && grep -q "does not verify" "$T/out" \
-   && [ "$(sha256sum < "$S/amd64/arbace" | cut -c1-64)" = "$(cat "$S/amd64/arbace.sha256")" ]; then ok "a damaged executable refused (its SHA-256) and built again"
+   && [ "$(sha256sum < "$S/$arch/arbace" | cut -c1-64)" = "$(cat "$S/$arch/arbace.sha256")" ]; then ok "a damaged executable refused (its SHA-256) and built again"
 else bad "a damaged executable: status $(cat "$T/status"), builds $(builds): $(tail -3 "$T/out")"; fi
 
 echo 0000 > "$S/key"
@@ -198,16 +200,16 @@ else bad "a key that moved during the build: status $(cat "$T/status"), $(ls "$A
 
 echo ";; a runtime change" >> "$r/arbace/lang/RT.ae"
 k=$(fkey); run
-[ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = 6 ] && [ -x "$ARBACE_GATE_EXES/first-${k:0:20}/amd64/arbace" ] && [ -x "$S/amd64/arbace" ] \
+[ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = 6 ] && [ -x "$ARBACE_GATE_EXES/first-${k:0:20}/$arch/arbace" ] && [ -x "$S/$arch/arbace" ] \
   && ok "a runtime change: a miss at its own key, the other key's entry kept" || bad "a runtime change: status $(cat "$T/status"), builds $(builds)"
 cp "$T/rt.saved" "$r/arbace/lang/RT.ae"
 
 # M1: with a variable of first_env_vars set the store is neither read nor written
-exe0=$(cat "$S/amd64/arbace")
+exe0=$(cat "$S/$arch/arbace")
 for v in JRT_CONV J2G_SOURCES J2G_DEFAULT_SUID J2G_SPLIT ARBACE_PATH ARBACE_NO_AOT; do
   n0=$(builds); ( export "$v=x"; run )
   if [ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = $((n0 + 1)) ] && grep -q "neither read nor written ($v set" "$T/out" \
-     && [ "$(cat "$S/amd64/arbace")" = "$exe0" ] && grep -qx "first_exe=$r/target/arbace-go/first-host" "$T/out"; then
+     && [ "$(cat "$S/$arch/arbace")" = "$exe0" ] && grep -qx "first_exe=$r/target/arbace-go/first-host" "$T/out"; then
     ok "M1: $v set: built here and used once, the entry neither read nor replaced"
   else bad "M1: $v set: status $(cat "$T/status"), builds $(builds) (was $n0): $(tail -3 "$T/out")"; fi
 done
@@ -280,7 +282,7 @@ else bad "no clean_cold_compare in $gate"; fi
 # ---- the gate: a first build's directory is no gate build's to replace
 mkdir -p "$T/gc/amd64"
 (cd "$r" && ARBACE_GATE_CACHE=$S "$r/bin/arbace-go" --gate-build > "$T/out" 2>&1; echo $? > "$T/status")
-[ "$(cat "$T/status")" != 0 ] && grep -q "not removed" "$T/out" && [ -x "$S/amd64/arbace" ] \
+[ "$(cat "$T/status")" != 0 ] && grep -q "not removed" "$T/out" && [ -x "$S/$arch/arbace" ] \
   && ok "--gate-build refuses ARBACE_GATE_CACHE=first-KEY20 and keeps it" || bad "--gate-build with a first build's directory: status $(cat "$T/status")"
 
 [ $fail = 0 ] && rm -rf "$T"

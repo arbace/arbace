@@ -607,21 +607,44 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Attributes: GNU's packed and aligned, C23's gnu::
 
-(defn- attr-items
-  "The attributes of a metadata vector, each [name args parens ns gnu] (GNU's (__attribute__ a ...) spread): `parens`
-  when the attribute is written with an argument list (even an empty one), `ns` its prefix, `gnu` for the GNU spelling."
-  ([v] (attr-items v false))
+(defn- attr-items-raw
+  "The attributes of a metadata vector as written, each [name args parens ns gnu] (GNU's (__attribute__ a ...) spread): `parens`
+  when the attribute is written with an argument list (even an empty one), `ns` its prefix, `gnu` for the GNU spelling. Every
+  vendor's and every unprefixed one: what the pedantic checks of C23's syntax read (std-attr-misc!); the meaning of a declaration
+  is attr-items'."
+  ([v] (attr-items-raw v false))
   ([v gnu]
    (mapcat (fn [a]
              (cond
-               (and (seq? a) (= '__attribute__ (first a))) (attr-items (rest a) true)
+               (and (seq? a) (= '__attribute__ (first a))) (attr-items-raw (rest a) true)
                ;; another vendor's attribute's arguments are balanced tokens, not expressions
                (vector? a) [[(let [n (first a)] (if (symbol? n) (str/replace (name n) #"^__|__$" "") (str n)))
-                             (let [n (first a)] (if (and (symbol? n) (namespace n) (not= "gnu" (namespace n))) [] (vec (rest a))))
+                             (let [n (first a)] (if (and (symbol? n) (namespace n) (not (#{"gnu" "__gnu__"} (namespace n)))) [] (vec (rest a))))
                              true (let [n (first a)] (when (symbol? n) (namespace n))) gnu (meta a)]]
                (symbol? a) [[(str/replace (name a) #"^__|__$" "") [] false (namespace a) gnu nil]]
                :else []))
            v)))
+
+(def ^:private std-attr-names
+  "C23's own attributes (6.7.13.1), written without a prefix (each also as __name__, its name read without the underscores)"
+  #{"deprecated" "fallthrough" "maybe_unused" "nodiscard" "noreturn" "_Noreturn" "unsequenced" "reproducible"})
+
+(defn- attr-items
+  "The attributes of a metadata vector that mean something to gcc 15.2, each [name args parens ns gnu] (attr-items-raw's): GNU's
+  spelling `__attribute__((x))`; C23's `[[gnu::x]]` and `[[__gnu__::x]]` (ns given as \"gnu\"); an unprefixed one only when it is
+  the standard's own (std-attr-names). Any other is ignored, as gcc ignores it with a warning: `[[constructor]]`,
+  `[[clang::constructor]]`, `struct [[packed]]`, `[[aligned(64)]]` and `[[weak]]` are no attributes of gcc's (item 226's fix
+  round, F4: gcc 15.2 prints 0 for the review's unpref.c, where ci ran both constructors). The one place every reader of a
+  declaration's or a type's attributes goes through: packed, aligned, weak, cleanup, section, alias, constructor, vector_size,
+  mode and the rest."
+  ([v] (attr-items v false))
+  ([v gnu]
+   (keep (fn [[n _ _ ns g :as it]]
+           (cond g it
+                 (#{"gnu" "__gnu__"} ns) (assoc it 3 "gnu")
+                 (and (nil? ns) (contains? std-attr-names n)) it
+                 :else nil))
+         (attr-items-raw v gnu))))
 
 ;; queue 873: an attribute after a declarator's `(` (:c/paren-attrs on the type's form there, a function's on its name too) is the
 ;; type's in that place (gcc's manual, "Attribute Syntax": the attribute specifier list is put on the type the nested declarator is
@@ -754,7 +777,7 @@
   "CS150, the standard-syntax attributes `[[...]]` of an attribute vector under -pedantic-errors: any of them before C23
   is a pedwarn (not on a line with `__extension__`), and an unprefixed one that is no standard attribute is ignored."
   [v]
-  (doseq [[n _ _ ns gnu] (attr-items v) :when (not gnu)]
+  (doseq [[n _ _ ns gnu] (attr-items-raw v) :when (not gnu)]
     (when (< (std-num) 123) (pedwarn! "ISO C does not support '[[]]' attributes before C23"))
     (when (and (nil? ns) (not (std-position-attrs n))) (ignored! n))))
 
