@@ -2385,3 +2385,17 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The judge of the native templates was red on main** since crs23-fpsr-1223: it gave arm64's new flag cells no value at entry and refused every float template. It takes the cells from the instruction table now, not by name, with a control on each processor. 125,551 points on amd64 and 121,252 on arm64: 0 wrong, 0 not as listed.
 - **Two rounds of a non-author's reading:** the first cure quieted a constant copied between float and _Float32, and left a negated one signaling; both are rows now.
 - **ci-run whole:** 188 of 188, interpreted and compiled.
+
+## 2026-12-23 19:22 UTC: arm64's rounding mode is a cell where something writes it (crs23-fpcr-1223)
+
+- **Before:** a program that sets the rounding mode was refused by name at its write of FPCR; clang's `floats` at -Os was one of them, the last refusal in that table.
+- **Now:** the mode is a cell of the flat dialect in a unit that writes it or installs a signal handler; every rounding instruction reads it, and any write of another bit of FPCR traps by its name. A unit without such a write keeps its text to the byte (three compared). A unit with a handler grows by 0.7% in text and lowers 5% slower.
+- **Judged on the arm64 processor:** floats at -Os equal in 3,168 bytes, all four modes; 856 drawn states of the 20 records that read the mode, 0 differ; before the change 22 of 424 did.
+- **What a mode outlives:** calls through a register, longjmp (musl does not restore it), a handler's own change (undone by the frame), a new thread, which starts with its parent's. Eleven programs of a non-author's reading agree with the processor, among them that Linux leaves the mode alone when it enters a handler.
+
+## 2026-12-23 19:22 UTC: A jump into a frame that a handler left behind ends by name (mach-altframe-1223)
+
+- **A silent wrong value on main:** in machine code with a handlers' stack (sigaltstack), the order of addresses says nothing about which frame is older. A longjmp into a dead frame of a handler was taken as good, and the program ended with 3 where the processor crashes or runs on.
+- **Now:** a landing is told by the stack pointer that its setjmp stored, compared exactly, in programs that call sigaltstack. A jump into a frame that is gone ends by that name; one by a buffer older than the last filled at the same call ends by its own name.
+- **The price, named in SPEC §44.14:** two setjmp fillings of two buffers at one call with an alloca between, then a jump by the older, is legal C. Main ran it, and it is refused by name now, in programs that call sigaltstack alone.
+- **Judged:** the rows of all three processors on the evaluator; a non-author's ten programs equal to the amd64 processor. riscv64's texts: 65 equal, 1 refused alike, 12 longjmp rows differ as they should. The rows on an arm64 processor come after this landing.
