@@ -23846,6 +23846,9 @@ What a list gives is held to four things, else refused by name:
   loop's step);
 - the lowering to the node program accepts it, so ci runs it as well.
 
+A class file's unit has no nodes: in place of the last two it is held to `arbace.kernel.control/unit-problems` (§43.3), and the passes leave it as it is.
+A flat unit is not held to that check: C's `setjmp` is a `dc.capture` with no `:tag`, which it refuses.
+
 An empty list gives the unit's text byte for byte (`check`, c-sample and pass-sample).
 
 ### 34.4 Provenance and the key
@@ -26655,6 +26658,7 @@ One `unit.java`: `:name` the class, `:methods [[CLASS NAME+DESC] ...]` one per r
   instructions by label: `:label L3` on the operation, `:end L9` the code's end; and a local as the operations do, `{:local 2}`.
   `(StackMapTable)` holds that table's place.
 - `:code {:kept [CLASS WHY] :form F}`: a method with no form here (§43.3), F its Code as repr/jvm's forms. It has no region.
+- `:uncounted [ATTRIBUTE ...]` on a method: its attributes that speak of more or fewer parameters than its descriptor has, as the file has them.
 - What the file names by its place in a list is named by itself: a method in `:method-order` by its name and descriptor; in a type annotation
   an interface (0x10) and an exception (0x17) by its name, `["C" 1]` the second of one name, `{:none 5}` one the file does not have. A bootstrap method's
   row in `:classfile`'s `:attrs` is `[HANDLE ARGS I]`, I the number `:bootstrap I` and `[:dynamic I ...]` name it by; an exception table row
@@ -26712,8 +26716,7 @@ cut, passed over or printed stale. Whatever a change elsewhere can make wrong is
   while they fit, and a pin that does not, a method gone or a method more gives way.
 - **Named**, the pass changes it where it stands: instructions by label, locals by `{:local N}` in the tables as in the operations, bootstrap methods
   and exception table rows by their numbers (taking one out renumbers nothing), methods, interfaces and exceptions by their names. A name that is not
-  there is refused. Who renumbers a local changes `{:local N}` wherever it stands: that a table still names a slot which now holds something else is
-  not seen.
+  there is refused. Who renumbers a local changes `{:local N}` wherever it stands.
 - **Refused** where it no longer fits what the operations say:
   - a number that its field cannot hold (repr/jvm's writers, each field with its range), more than 65535 bytes of code, a branch that does not reach;
   - `:max-stack` and `:max-locals` below what the code needs (above is the file's own choice);
@@ -26722,14 +26725,21 @@ cut, passed over or printed stale. Whatever a change elsewhere can make wrong is
   - a block's argument whose type is not what the code before gives; types that do not meet; an operand, a local or a method's result of another kind;
   - a successor in a region that is not around the operation; a prompt's `:rows` not ascending with `:catch`, or not before those of the prompt around it; rows
     with a gap or that cross;
+  - a table's local past `:max-locals`; `MethodParameters`, parameter annotations and type annotations of a parameter that do not count the parameters the
+    descriptor has, unless `:uncounted` names them;
   - `:kind`, the unit's `:name`, a `ret`'s successors that differ from what they repeat;
   - a stated `:pad` or frame form that no longer fits; an attribute of unknown bytes when the pool or the instructions have moved;
-  - a key, a region, a result or a successor that nothing here knows, on an operation, `:code`, `:classfile` or a declaration.
+  - a key, a region, a result or a successor that nothing here knows, on an operation, `:code`, `:classfile` or a declaration; and a key that must be
+    there and is not (`:flags`, `:super`, `:major`, a load's `:local`), or `:starts` missing under unknown bytes.
+- **Not seen**, the pass's own to put right: which parameter a `Signature`, a type annotation or a parameter's annotations mean, where their number still
+  fits; a table that names a slot which now holds something else; a bootstrap method or a slot that unknown bytes name by number; and an attribute's or a
+  bootstrap argument's form, which repr/jvm refuses in printing.
 
-All of it but what is known only in printing (the numbers' ranges, the reach of a branch, padding) is the kernel's check too:
-`arbace.kernel.control/unit-problems` asks `arbace.kernel.jvm/problems` of a class file's unit. What is held to are kinds: int, long, float, double,
-reference, uninitialized. Whether a class is assignable to another, whether a member exists or may be used, is the JVM's verifier's to say, as is all
-that a method with `jsr` leaves in its locals.
+What is refused, but for what is known only in printing (the numbers' ranges, the reach of a branch, padding), the kernel's check refuses too:
+`arbace.kernel.control/unit-problems` asks `arbace.kernel.jvm/problems` of a class file's unit, and `arbace.kernel.passes/run-passes` asks
+`unit-problems` of what its passes made of one (§34.3). What is held to are kinds: int, long, float, double, reference, uninitialized.
+Whether a class is assignable to another, whether a member exists or may be used, is the JVM's verifier's to say, as is all that a method with `jsr`
+leaves in its locals.
 
 **Kept as an item.** The lowering holds a file's own code to the same, and a method that does not fit is kept as repr/jvm's forms and printed
 unchanged. The class says what the forms here do not hold; it does not say that the code is wrong: the JVM runs some of it.
@@ -26738,7 +26748,7 @@ unchanged. The class says what the forms here do not hold; it does not say that 
 |---|---|---|
 | `row-order`, `crossing`, `range` | a row before a row of a range inside its own; two ranges that cross; an empty range | `row-order` (legal.ae `lateinner`) |
 | `stack`, `falls-off` | the stack does not add up; the code runs off its end | in version 49, where no path comes (`deadunder`, `deadend`); a subroutine that drops its return address (`jsr-pop`) |
-| `frame`, `max`, `type`, `jsr` | a frame, a maximum or a kind as above; a `ret` that no `jsr` reaches | not established |
+| `frame`, `max`, `type`, `jsr` | a frame, a maximum (a table's local past it too) or a kind as above; a `ret` that no `jsr` reaches | not established |
 | `name`, `desc`, `operand`, `offset` | a name with a dot, a descriptor that is none, an operand out of its table or a switch's cases out of order, a CharacterRangeTable's row inside an instruction | not established |
 
 A name or a descriptor of the class's own refuses the class, and so do `no-symbolic` and `unreadable`, repr/jvm's refusals.
