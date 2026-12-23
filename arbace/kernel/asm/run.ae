@@ -81,6 +81,37 @@
    :asm-riscv64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:mask 16}}
    :asm-arm64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:restorer 16 :mask 24}}})
 
+(def arity
+  "How many arguments each system call passed on reads, by x86-64's number (:calls' values; undef-any-1223), from two sources on this host, and
+  where they part or only one has the call, six (every argument, as before): Go's prototypes (go1.27.1's src/syscall/syscall_linux*.go `//sys`
+  lines and the generated zsyscall_linux_{amd64,arm64,riscv64}.go, src/runtime/os_linux.go and stubs2.go, sys_linux_arm64.s) and musl
+  1.2.6's calls (src/, `__syscall(SYS_x, ...)`); the numbers checked against zsysnum_linux_*.go. read 3, write 3, close 1, lseek 3, mmap 6,
+  mprotect 3, munmap 2 (both); brk 1 (musl's brk, Go's sbrk0); ioctl 3 (musl's, Go's exec_linux.go and lsf_linux.go); getpid 0, gettid 0, kill
+  2 (both); exit 1 (Go's Exit; musl's calls give it one but src/thread/__unmapself.c's, which gives none and so passes what x0, a0 or rdi holds:
+  the kernel's exit reads one); exit_group 1 (musl's, Go's runtime exit); rt_sigaction 4, rt_sigprocmask 4 (both); rt_sigreturn 0 (musl's
+  restore.s, Go's sigreturn__sigaction); sched_yield 0 (musl's, Go's osyield). Six: writev, set_tid_address, tkill, rt_sigpending,
+  set_robust_list and fork, in musl's alone; tgkill, in Go's alone; vfork, in musl's assembly (src/process/x86_64/vfork.s) alone; futex (musl's calls give it three to six) and
+  clone (musl's __clone five, its fork's two, Go's runtime two), where they part; rt_tgsigqueueinfo, in neither. A system
+  call reads its number and these first arguments, where its number is known in its block (`hook`'s :arity); mach$ecall passes the others
+  to crt as 0."
+  {0 3, 1 3, 3 1, 8 3, 9 6, 10 3, 11 2, 12 1, 16 3, 20 6, 39 0, 60 1, 62 2, 186 0, 218 6, 231 1,
+   13 4, 14 4, 15 0, 200 6, 234 6, 127 6, 297 6,
+   ;; the calls of threads (§44.11)
+   24 0, 202 6, 273 6, 56 6, 57 6, 58 6,
+   ;; amd64's calls of files and time (CRS23 mach-real-amd64), by Linux's prototypes (include/linux/syscalls.h; main, 12-23): open 3
+   ;; (filename, flags, mode), readv 3, fcntl 3, unlink 1, clock_gettime 2, rmdir 1
+   2 3, 19 3, 72 3, 87 1, 228 2, 84 1})
+
+(def ends
+  "The system calls that do not come back, by x86-64's number, beside `arity`: exit (60) and exit_group (231) (undef-any-1223). Where the
+  number is known in its block nothing follows the call (`hook`'s :ends; flat's :noreturn), and a trap by name stands after it."
+  #{60 231})
+
+(defn- arity-of "The arity of the call of x86-64's number N; a number passed on without one is a fault of the table's own." [n]
+  (let [k (get arity n)]
+    (when (nil? k) (throw (ex-info (str "the system call " n " is passed on with no arity") {})))
+    (if (and (= flat/*mutant* :arity-short) (= n 1)) (dec (long k)) k)))
+
 (defn- context
   "The cells of TABLE a signal's frame holds or that its handler may change: all but the flags and what the lowering has none of (:unlowered); how floats
   round and their exceptions are among them."
@@ -105,7 +136,11 @@
                      ;; rt_sigaction, by its number known
                      :signals [number (set (for [[n x] (:calls (signal-machines crop)) :when (= 13 x)] n))]
                      ;; clone, and amd64's fork and vfork: a call that makes a task (§44.11)
-                     :clones [number (set (for [[n x] (:calls (threads crop)) :when (#{56 57 58} x)] n))]}
+                     :clones [number (set (for [[n x] (:calls (threads crop)) :when (#{56 57 58} x)] n))]
+                     ;; how many arguments it reads, by its number known (`arity`)
+                     :arity [number (into {} (for [[n x] (merge calls (:calls (signal-machines crop)) (:calls (threads crop)))] [n (arity-of x)]))]
+                     ;; exit and exit_group, which do not come back, by their number known (`ends`)
+                     :ends [number (set (for [[n x] calls :when (ends x)] n))]}
               context (assoc :context context :pc true))}))
 (defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
   (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
@@ -842,10 +877,12 @@
         ;; mach$ecall's slots before the one its holes take
         slots (cond signals 10 threads? 3 :else 2)
         ;; readv passed on (by x86-64's number): its buffers held off what is kept, and with holes marked written, each a loop over the
-        ;; iovecs (the slot after the holes' its bytes still to mark)
+        ;; iovecs. mach$ecall's slots after `slots`: the holes' and readv's counter (k), the call's arity (`arity`, ar), readv's bytes still
+        ;; to mark (r)
         readv? (some #{19} (vals calls)) holes (get (:fn p) :holes)
+        ar (+ (long slots) (if (or holes readv?) 1 0)) r (when (and holes readv?) (inc (long ar)))
         ws (fn [mode nrs] (written-statements crop mode (every-pred nrs (set (vals calls))) {:arg #(ld (cell (nth args %))) :res (ld (cell result)) :keep keep :h holes :table (:table p)
-                                                             :k (when (or holes readv?) slots) :r (when (and holes readv?) (inc (long slots)))}))]
+                                                             :k (when (or holes readv?) slots) :r r}))]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            ;; streamed (flat/*streamed*), :codes stands where the functions' code commands go, :codes of the result makes them
@@ -860,10 +897,12 @@
                  (:functions sc)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
-                  (list 'code (get (:fn p) "ecall") (+ (long slots) (cond (and holes readv?) 2 (or holes readv?) 1 :else 0)) 0 0 0 0 []
+                  ;; and how many arguments it reads (`arity`), in the slot after the holes': those after them are passed as 0 (undef-any-1223)
+                  (list 'code (get (:fn p) "ecall") (+ (long ar) 1 (if r 1 0)) 0 0 0 0 []
                         (list 'do (vec (concat
-                                        sw [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
-                                        (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a)) (list 'do [(eff (list 'is 1 (list 'i b)))])))
+                                        sw [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1))) (eff (list 'is ar '(i 6)))]
+                                        (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a))
+                                                                        (list 'do [(eff (list 'is 1 (list 'i b))) (eff (list 'is ar (list 'i (arity-of b))))])))
                                         ;; arch_prctl: the segment's base is a cell, set or stored here, never passed on (machines' :prctl)
                                         (when prctl
                                           (let [code (ld (cell (nth args 0))) addr (ld (cell (nth args 1))) back [(st (cell :resv-size) '(i 0)) (st (cell result) '(i 0)) '(ret)]]
@@ -917,7 +956,8 @@
                                              (when-do '(cmp "eq" "i64" (il 1) (i 20)) (eff (list 'is k '(i 0)))
                                                       (list 'loop (list 'cmp "lt" "u64" (list 'il k) (arg 2)) nil
                                                             (list 'do [(ask (ld iov) (ld (plus iov 8))) (eff (list 'is k (u64 "add" (list 'il k) '(i 1))))]) 0))]))
-                                        (let [g (st (cell result) (apply call sys '(il 1) (for [[i a] (map-indexed vector args) :let [v (ld (cell a))]]
+                                        (let [g (st (cell result) (apply call sys '(il 1) (for [[i a] (map-indexed vector args)
+                                                                                      :let [v (list 'if (list 'cmp "gt" "u64" (list 'il ar) (list 'i i)) (ld (cell a)) '(i 0))]]
                                                                                     ;; the controls' :prot-dropped: crt is not told what mmap and mprotect permit
                                                                                     (if (and (= i 2) (= flat/*mutant* :prot-dropped))
                                                                                       (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
