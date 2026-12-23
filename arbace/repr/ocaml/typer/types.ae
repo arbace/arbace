@@ -1367,13 +1367,34 @@
       (go t))
     @r))
 
-(defn mark-types
-  "Btype's marks: every node of ts, for free-variable"
-  [ts]
-  (let [seen (java.util.IdentityHashMap.)]
-    (letfn [(go [t] (let [t (repr t)] (when-not (.containsKey seen t) (.put seen t true) (run! go (children (desc t))))))]
-      (run! go ts))
-    seen))
+(defn- path-equiv [p1 p2] (or (= p1 p2) (= (*normalize-type-path* p1) (*normalize-type-path* p2))))
+
+(defn mark-types*
+  "Every node of ts put into seen, an IdentityHashMap"
+  [^java.util.IdentityHashMap seen ts]
+  (letfn [(go [t] (let [t (repr t)] (when-not (.containsKey seen t) (.put seen t true) (run! go (children (desc t))))))]
+    (run! go ts))
+  seen)
+(defn mark-types "Btype's marks: every node of ts, for free-variable" [ts] (mark-types* (java.util.IdentityHashMap.) ts))
+
+(defn equal-types?
+  "Ctype.is_equal without renaming, no abbreviation expanded: ts and us the same types with the same variables"
+  [ts us]
+  (let [seen (atom #{})]
+    (letfn [(eq [t u]
+              (let [t (repr t) u (repr u)]
+                (or (identical? t u) (contains? @seen [t u])
+                    (let [d (desc t) e (desc u)]
+                      (swap! seen conj [t u])
+                      (and (= (d 0) (e 0)) (not= :Tvar (d 0))
+                           (case (d 0)
+                             :Tconstr (path-equiv (d 1) (e 1))
+                             :Tarrow (= (d 1) (e 1))
+                             :Tfield (= (d 1) (e 1))
+                             :Tvariant (= (sort (map first (row-fields (d 1)))) (sort (map first (row-fields (e 1)))))
+                             true)
+                           (let [a (children d) b (children e)] (and (= (count a) (count b)) (every? true? (map eq a b)))))))))]
+      (and (= (count ts) (count us)) (every? true? (map eq ts us))))))
 
 (defn free-variable
   "Ctype.closed_type: a variable of t that is not marked in seen, nil when there is none (an object's name and a static row's more not
@@ -1711,7 +1732,6 @@
 (defn- mcomp-incompatible [] (throw (ex-info "Incompatible" {:unify :incompatible})))
 
 
-(defn- path-equiv [p1 p2] (or (= p1 p2) (= (*normalize-type-path* p1) (*normalize-type-path* p2))))
 
 (declare mcomp* mcomp)
 
