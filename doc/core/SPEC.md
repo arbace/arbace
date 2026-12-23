@@ -25831,6 +25831,70 @@ The 12 sparse programs were also emitted with `--regs loop` and run in both mode
   register for the far half, was not taken: it would cost a register in every function to serve MLIR's mains alone.
 - The census covered 195 of 851 lowered files, an even sample by directory, not all of them.
 
+### 35.12 The runs the flat road refused (mlir-left-1223)
+
+At main 3c73d8c208 the census refused 37 of the 1,240 runs. Four families are cured here, and the rest are refused by a class
+that says what is missing, none of them a catch-all.
+
+**The runner's own checks** (9 runs: mlir-runner/verify-entry-point.mlir #1-#8, invalid.mlir #1). mlir-runner refuses some runs
+before it translates anything (mlir/lib/ExecutionEngine/JitRunner.cpp at llvmorg-23.1.5). It prints `Error: MSG` on stderr and
+exits 1, and these runs' CHECK lines read that text. `runner-error` makes the same checks, in the same order, before the
+lowering looks at anything else:
+- with `--no-implicit-module`, the top level must be one `builtin.module`, else `Error: top-level op must be a symbol table.`
+  followed by `could not parse the input IR`. The run's plan does not carry the driver's flag, so it is read from the run's
+  own RUN line and its continuation lines (`no-implicit-module?`);
+- an -entry-point-result other than void, i32, i64 or f32: `unsupported function type`;
+- the entry missing or a declaration: `entry point not found`;
+- an entry with arguments: `JIT can't invoke a main function expecting arguments`;
+- the result checked against the entry's type: `expected void function`, or `only single i32|i64|f32 function result
+  supported` (an integer of 32 or 64 bits counts, as LLVM's IntegerType does).
+A func.func entry is checked as the llvm.func that func-to-llvm makes of it: same name, same results, and no arguments if it
+had none. The refused run's program is a C `main` that writes the text with `mlirflat_runner_error` (rt.c.ae) and returns 1.
+Before this slice, the lowering refused these runs with the class `entry`.
+
+**Constructors and destructors** (1 run: mlir-runner/global-constructors.mlir #2). `llvm.mlir.global_ctors` and
+`llvm.mlir.global_dtors` are taken at the module's level. Main calls the constructors in priority order (a stable sort, as ORC's
+GlobalCtorDtorScraper in llvm/lib/ExecutionEngine/Orc/LLJIT.cpp sorts them), then the entry, then the destructors in priority
+order. The ExecutionEngine runs its destructors when it ends, which is before the runner prints a result. So destructors next to
+an entry that has a result are refused (`llvm`), since the result's print would come after them. The only data entry taken is
+`#llvm.zero`; any other is refused by name. Both operations are in the attribute table, with every attribute read.
+
+**i128, moved and nothing else** (2 runs: test/mlir/mliri-own/view.mlir #12, ArmSME/load-store-128-bit-tile.mlir #8). A
+128-bit integer is a 16-byte element of a memref (`memref.view` to `memref<...xi128>`) and a lane of a vector.
+`vector.load` and `vector.store` copy each lane as two 8-byte halves (`copy-elem!`). Any other use of a 128-bit value still
+reaches `kind`, which refuses it as `wide`, so a scalar, an arithmetic operation or a print of one is refused as before.
+
+**tosa.max_pool2d** (1 run: Tosa/CPU/test-maxpool-dynamic.mlir #3). It is lowered the way -tosa-to-linalg-named lowers it
+(TosaToLinalgNamed.cpp's MaxPool2dConverter) and the way mliri runs it (go/arbace/mliri/ops_tosa.ae), static or dynamic NHWC:
+- each output element starts at the initial value: the lowest finite float, the signed minimum, or 0 for an unsigned integer;
+- it takes the maximum (arith.maximumf, maxsi or maxui) over its `kernel` window at `stride`, offset by `pad`;
+- a padded position holds the initial value, which cannot change a maximum, so it is skipped;
+- nan_mode IGNORE is refused (`tosa`).
+
+**The classes of the rest** (23 runs; `run-refusal` and the lowering):
+- `async` (5: mlir-runner/async*.mlir): async's runtime (its tokens, values, groups and worker threads) is not on the core.
+  This is a slice of its own (mlir-async-1223).
+- `amx` (7: Vector/CPU/X86/AMX): lli runs that use x86's AMX tiles. mliri does not run them either (its records fail them).
+- `lli-x86` (6: Vector/CPU/X86 dot, mask-compress, rsqrt, sparse-dot-product, vp2intersect-i32, inline-asm-vector-avx512):
+  lli's module (mlir-translate --mlir-to-llvmir piped to lli --entry-function) and x86's own operations, neither of them
+  lowered. Each reason names the x86 operations of its run.
+- `asserts` (2: mlir-runner/verify-flags.mlir #2, #3): tests of the JIT's debug output, which only an LLVM built with
+  assertions prints.
+- `cpu-approx` (1: mlir-runner/X86/math-polynomial-approx-avx2.mlir): the CPU's own approximation, VRSQRTPS, which mliri
+  does not run either.
+- `asm` (2: LLVMIR/CPU/X86/test-inline-asm*.mlir): llvm.inline_asm, x86 assembly text, which the core does not assemble.
+- `varargs` (1: mlir-runner/x86-varargs.mlir): a call of a variadic function (`var_callee_type`); the variadic convention
+  and va_list are not lowered.
+
+**Checks and controls.** Two new test programs: `mlir-flat/entry.mlir` covers each of the runner's errors and one entry
+that passes, and `mlir-flat/ctors.mlir` has constructors that are out of order, tie on priority, and come with
+destructors. Both are in the sample, along with one run of each cured family and one run each of the `varargs` and `asm`
+classes. The new controls, each of which must fail:
+- `:runner-status`: a refused run exits 0;
+- `:ctor-priority`: the constructors run in the module's order;
+- `:wide-half`: an i128's high half is not copied;
+- `:pool-pad`: max_pool2d's window is not offset by the padding.
+
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
 §20's boundary stands between a managed world and a flat one: §20.4's adapters lower an interface value to bytes and words, §20.5's
