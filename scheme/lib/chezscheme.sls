@@ -118,6 +118,7 @@
     ;; SC180 (b): Chez's port procedures (go/arbace/scm/prim_io.ae)
     unget-u8 unget-char port-has-port-length? port-has-set-port-length!? port-has-port-nonblocking??
     port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking? set-port-nonblocking!
+    port-closed?
     ;; SMR6: the identifiers the stub experiment found (scheme/lib/chezscheme.sls, doc/scheme/MATURITY-REVIEW.md)
     machine-type threaded? -1+ logior logtest logbit? logbit1 logbit0
     isqrt flonum->fixnum fx+/wraparound fx-/wraparound fx*/wraparound fxsll/wraparound fxlogior fxlogtest
@@ -177,7 +178,8 @@
           (srfi :39 parameters)
           (only (psyntax system $all) gensym module import real-time cpu-time make-file-options
                 unget-u8 unget-char port-has-port-length? port-has-set-port-length!? port-has-port-nonblocking??
-                port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking? set-port-nonblocking!)
+                port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking? set-port-nonblocking!
+                port-closed?)
           (si format) (si chez-records) (only (srfi :98) get-environment-variable))
 
   ;; SMR7: Chez's comparisons take one argument too (its type checked, the answer #t), as the mats ask (mats-arity-one); two or more: (rnrs)'s
@@ -347,7 +349,7 @@
   (define (open-output-string)
     (call-with-values open-string-output-port
       (lambda (p extract) (hashtable-set! string-ports p extract) p)))
-  (define (get-output-string p) ((hashtable-ref string-ports p (lambda () (assertion-violation 'get-output-string "not a string output port" p)))))
+  (define (get-output-string p) ((hashtable-ref string-ports p (lambda () (assertion-violationf 'get-output-string "~s is not a string output port" p)))))
   (define (with-output-to-string thunk)
     (let ((p (open-output-string)) (old (current-output-port)))
       (dynamic-wind
