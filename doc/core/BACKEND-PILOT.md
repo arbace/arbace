@@ -4436,8 +4436,14 @@ The recorded programs with IR, and the names of a runtime their modules leave un
 `arbace.kernel.llvm.rtlib`: each unit of `cpp-runtime-ir` (198: libsupc++ and libstdc++) or `rust-std-ir` (120: core, alloc, std and its
 crates, compiler_builtins) read, normalized (Rust's first by `arbace.rust.lower/runtime-forms`, the pre-pass the composed path has) and
 emitted as its **fragment**, the relocatable form the linker takes: kept in `.tmp/ci-runtime/direct-KIND-KEY/` with an index of what each
-unit defines and names. The key: the pack's pin, the emission's sources, the host's executable. Beside them, read in each process, the C units:
-the pending-flag layer (`arbace/cpp/rt/eh.c.ae`, `arbace/rust/rt/eh.c.ae`), Rust's ports, and `arbace/llvm/rt/dyn.c.ae` (new).
+unit defines and names. The key (`key-of`; CR12-P116b): the pack's pin, the names the C units beside define, musl's own key (the last two decide which weak name is null), and
+the code and the switches as every store of units has them (`arbace.kernel.store/key-lines`, SPEC §39.2, one function for both): every namespace loaded, the host's
+executable, the environment's switches, the dynamic vars of the namespaces a unit goes through. A key names what is loaded, so what is loaded late, by name, is loaded before
+it is taken (`late`), and a library during whose making another namespace was loaded, or a source moved, is refused, unwritten. Without the sources' stamp
+(ARBACE_CODE_STAMP, which `arbace_tool` makes when a store is named) there is no key, and no library. A first form listed eleven sources by hand, and lacked the
+reader of the IR (`arbace/repr/llvm/read.ae`) and musl's key: a line more in either left the old library in use. `bin/core-kernel llvm-native
+--runtime-keys` is its control: each input changed alone must move the directory, and must not move it with that input's part left out of the key; no library is made. Beside the
+fragments, read in each process, the C units: the pending-flag layer (`arbace/cpp/rt/eh.c.ae`, `arbace/rust/rt/eh.c.ae`), Rust's ports, and `arbace/llvm/rt/dyn.c.ae` (new).
 
 What a runtime's units have that a program's did not:
 
@@ -4561,7 +4567,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 
 `vlist-area` (llvm-direct's, on llvm-va) gives the v* functions the overflow area again: a segmentation fault in vprintf.
 
-### 34.7 Decisions (CR12-P111 to CR12-P116; none ruled)
+### 34.7 Decisions (CR12-P111 to CR12-P116b; none ruled)
 
 > **CR12-P111. What a runtime is made of.** (a) The C it is lowered to, as the evaluator's own way (§26's table counted that). (b) Its IR, emitted directly. Built: (b): no C
 > between, and the units of a program and of its runtime are of one emission.
@@ -4577,6 +4583,10 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 >
 > **CR12-P116. Rust's backtraces.** (a) Kept whole: more than half of what a Rust program reaches is the symbolizer. (b) The symbolizer's entry left out, a body that names
 > itself: no run here calls it, a backtrace having no frames under the layer; a program that symbolizes an address by itself would be refused by that name. Built: (b).
+>
+> **CR12-P116b. The library's key.** (a) A list of the sources a unit goes through: short, and what goes stale. (b) Every namespace loaded, as the stores of units. Built: (b), by the
+> review. Its price: an edit of any namespace the process loads, the native back end's too, makes both libraries again (about 7 minutes on three workers). (c) The namespaces reachable from the
+> emission alone would spare the back end's edits, and needs the graph of what is loaded by name: not built.
 
 ### 34.8 Left
 

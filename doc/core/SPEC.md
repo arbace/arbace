@@ -27593,7 +27593,7 @@ where the text holds a lone surrogate, which UTF-8 writes as `?`.
 
 The key holds every namespace loaded (not a list of the stage's: a list is what goes stale), the executable, the data files, every
 dynamic var of the stage's namespaces but those its parts hold, and every variable of the environment with one of the tools'
-prefixes (ARBACE_, CGO_, C2R_, CI_, CORE_, FLAT, GO, REPR_) but those that choose no output (`quiet-env`). The judge lists the variables the
+prefixes (ARBACE_, CGO_, C2R_, CI_, CORE_, DIRECT_, FLAT, GO, REPR_) but those that choose no output (`quiet-env`; the heavy lock's slot and the caches' place among them). The judge lists the variables the
 loaded namespaces name in a `System/getenv` and fails on one of another prefix that it does not know to be no input.
 
 The vars a stage's parts hold are given by their whole names (NS/NAME). One that is no dynamic var of the stage's namespaces stops the
@@ -27602,6 +27602,8 @@ store, said: the var moved, and its new home is in no key (cfacts-1222 moved cgo
 A source read for the key after the program loaded it may be another text by then: DH3b's H1. So the store takes the stamp of
 `bin/lib/code-stamp.bash`, made before the program starts (`arbace_tool` makes it when a store is named). Without a stamp there is no
 store, and it is said. When a source moves, or a namespace is loaded after the store was opened, nothing more is written.
+
+`key-lines` gives the code's and the switches' lines; the libraries of C++'s and Rust's runtimes are keyed by the same (BACKEND-PILOT.md §34.2).
 
 ### 39.3 A stage that reads facts of other units (arbace.kernel.asked)
 

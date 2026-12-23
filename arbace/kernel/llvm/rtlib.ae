@@ -14,6 +14,7 @@
   The IR's directory (DIR/direct-KIND-KEY): UNIT.frag (/ written %), index.edn {UNIT {:defs {NAME {:weak W}} :refs #{NAME}
   :absent [[KIND NAME CLASS WHY] ...]}}, written last: a directory without it is made again."
   (:require [arbace.kernel.llvm.emit :as emit]
+            [arbace.kernel.store :as store]
             [arbace.c.runtime :as rtm]
             [arbace.string :as str])
   (:import (java.io File)))
@@ -25,21 +26,51 @@
 (defn- sha ^String [^String s] (@#'rtm/sha256-hex (.getBytes s "UTF-8")))
 (defn- file-sha ^String [^String f] (@#'rtm/sha256-hex (java.nio.file.Files/readAllBytes (.toPath (File. f)))))
 
-(def sources
-  "What a unit's fragment is made by, from the checkout: the emission, the reader of its IR, the passes before it. The rest is the
-  tools' host's (its executable in the key)."
-  ["arbace/kernel.ae" "arbace/kernel/llvm.ae" "arbace/kernel/llvm/emit.ae" "arbace/kernel/llvm/rtlib.ae" "arbace/cpp/lower.ae" "arbace/llvm/run.ae"
-   "arbace/rust/lower.ae" "arbace/repr/llvm.ae" "arbace/c/build.ae" "arbace/c/check.ae" "arbace/c/run.ae"])
+(def packs {:cxx "test/cpp/records/cpp-runtime-ir.sha256" :rust "test/rust/records/rust-std-ir.sha256"})
 
-(defn key-text
-  "The library's key's text: the kind, the pin of its IR's pack, the sources, the names the C units beside it define (they decide which
-  extern_weak function is null: null-weak), the host."
-  ^String [^String root kind ^String pin c-names]
-  (let [exe (File. (.getCanonicalPath (File. "/proc/self/exe")))]
-    (str "direct-runtime 1 " (name kind) "\npack " (file-sha (str root "/" pin)) "\n"
-         (str/join (for [f sources] (str f " " (file-sha (str root "/" f)) "\n")))
-         "beside " (str/join " " (sort c-names)) "\n"
-         "exe " (.length exe) " " (.lastModified exe) "\n")))
+(def road
+  "The namespaces a unit's IR goes through, whose dynamic vars are switches of its fragment (the key's; their sources are in the key as every
+  loaded namespace's)."
+  '[arbace.kernel arbace.kernel.llvm arbace.kernel.llvm.emit arbace.kernel.llvm.rtlib arbace.repr.llvm arbace.repr.llvm.read arbace.llvm.run
+    arbace.cpp.lower arbace.rust.lower arbace.repr.c.layout arbace.c.build])
+
+(def late
+  "What the road and the links load by name when they first need it. All of it is loaded before a key is taken: a key names the namespaces
+  that are loaded, so one loaded later would be in none, and a key would be another by what the process did before. One this list
+  lacks is no hole: a library during whose making a namespace was loaded is refused (whole!)."
+  '[arbace.repr.c.host arbace.repr.c.layout arbace.repr.llvm arbace.repr.llvm.read arbace.repr.llvm.di-table arbace.repr.asm arbace.asm.elf arbace.asm.amd64.obj
+    arbace.llvm.run arbace.rust.lower arbace.cpp.lower arbace.cpp.run arbace.c.run arbace.c.build arbace.c.musl arbace.c.runtime arbace.kernel.c arbace.kernel.enc
+    arbace.kernel.units arbace.kernel.cstruct arbace.kernel.flat arbace.kernel.llvm.native arbace.kernel.prov])
+
+(defn prepare "late loaded." [] (doseq [n late] (when-not (find-ns n) (locking arbace.lang.RT/REQUIRE_LOCK (require n)))) nil)
+
+(defn- loaded [] (into (sorted-set) (map ns-name) (all-ns)))
+
+(defn key-of
+  "A library's key: {:key HEX :moved F :loaded NAMESPACES}. It holds the kind; the pin of the IR's pack; the names the C units beside it define and
+  musl's key (with ci's natives, whose table is code, they decide which extern_weak function is null: null-weak); the code, every
+  namespace loaded, and the switches, both arbace.kernel.store's (key-lines), as the store of the reached functions has them.
+  Refused when the program was not told its sources' stamp (ARBACE_CODE_STAMP): no key says then what code runs. cut: a
+  part left out (:pack, :beside, :musl, :code, :switches), a control's (the verb dir)."
+  [^String root kind musl-key c-names cut]
+  (prepare)
+  (when-not (string? musl-key) (throw (ex-info "the runtime's library: musl's library has no key (arbace.c.runtime/prebuilt)" {})))
+  (let [l (loaded) k (store/key-lines road nil nil)]
+    (when (string? k) (throw (ex-info (str "the runtime's library has no key: " k) {})))
+    {:moved (:moved k) :loaded l
+     :key (sha (str/join "\n" (concat [(str "direct-runtime 2 " (name kind))]
+                                      (when-not (= cut :pack) [(str "pack " (file-sha (str root "/" (packs kind))))])
+                                      (when-not (= cut :beside) [(str "beside " (str/join " " (sort c-names)))])
+                                      (when-not (= cut :musl) [(str "musl " musl-key)])
+                                      (when-not (= cut :code) (:code k))
+                                      (when-not (= cut :switches) (:switches k)))))}))
+
+(defn- whole!
+  "What was made at the key k is what k says: no namespace loaded since, no source moved since the program started; else refused, unwritten."
+  [k]
+  (when-let [n (seq (remove (:loaded k) (loaded)))]
+    (throw (ex-info (str "the runtime's library is not kept: loaded after its key was taken, so not in it: " (str/join " " n) " (rtlib/late)") {})))
+  (when-let [why ((:moved k))] (throw (ex-info (str "the runtime's library is not kept: " why) {}))))
 
 ;; a runtime's unit linked after musl
 (defn- last? [^String unit] (str/starts-with? unit "compiler_builtins/"))
@@ -48,7 +79,6 @@
 (def c-units
   {:cxx [["cx-eh" "arbace/cpp/rt/eh.c.ae"] ["cx-dyn" "arbace/llvm/rt/dyn.c.ae"]]
    :rust [["rsi-rt" "arbace/rust/rt/eh.c.ae"] ["cx-dyn" "arbace/llvm/rt/dyn.c.ae"] ["ci-builtins" "test/rust/runtime/ci/builtins.c"]]})
-(def packs {:cxx "test/cpp/records/cpp-runtime-ir.sha256" :rust "test/rust/records/rust-std-ir.sha256"})
 
 (def left-out
   "By kind, the runtime's functions left out on purpose, each a body that names itself (emit/*left-out*): std's symbolizer, which a
@@ -113,8 +143,8 @@
 
 (defn build
   "The IR's directory made: every unit of units ([UNIT PATH]) emitted on `threads` workers. c-names: the names the C units beside
-  define. Prints a line."
-  [ctx kind dir units c-names threads]
+  define; k the directory's key (key-of), asked again before the index is written. Prints a line."
+  [ctx kind dir k units c-names threads]
   (let [t0 (System/currentTimeMillis)
         have (into (set c-names) (mapcat #(defined-lines (second %)) units))
         ^java.util.HashMap musl (:by-name (:lib ctx))
@@ -138,14 +168,14 @@
     (let [order (mapv first units)
           ix {:order order :null-weak null-weak :units (into {} out)}
           ab (mapcat (fn [u] (map #(into [u] %) (:absent (get-in ix [:units u])))) order)]
+      (whole! k)
       (write-atomic (File. (str dir "/index.edn")) (binding [*print-length* nil *print-level* nil] (pr-str ix)))
       (spit (str dir "/absent.tsv") (str/join (for [r ab] (str (str/join "\t" (map #(str/replace (if (keyword? %) (name %) (str %)) #"[\t\n]" " ") r)) "\n"))))
       (println (str "core.kernel llvm-native: the runtime " (name kind) ": " (count order) " units emitted, "
                     (reduce + (map #(count (:defs %)) (vals (:units ix)))) " external names, " (count ab) " absent, "
                     (quot (- (System/currentTimeMillis) t0) 1000) " s")))))
 
-(defn directory ^String [^String root kind c-names]
-  (str (rtm/cache-root root) "/direct-" (name kind) "-" (subs (sha (key-text root kind (packs kind) c-names)) 0 32)))
+(defn directory ^String [^String root kind k] (str (rtm/cache-root root) "/direct-" (name kind) "-" (subs (:key k) 0 32)))
 
 (defn- by-name ^java.util.HashMap [rows]
   (let [by (java.util.HashMap.)]
@@ -160,8 +190,9 @@
   (let [cs (vec (for [[u f] (c-units kind)] [u (c-fragment ctx root u f)]))
         c-rows (vec (for [[u fr] cs] [u (index-row fr [])]))
         c-names (mapcat (comp keys :defs second) c-rows)
-        dir (directory root kind c-names)]
-    (locking library (when-not (.exists (File. (str dir "/index.edn"))) (build ctx kind dir units c-names threads)))
+        k (key-of root kind (:runtime-key (:lib ctx)) c-names nil)
+        dir (directory root kind k)]
+    (locking library (when-not (.exists (File. (str dir "/index.edn"))) (build ctx kind dir k units c-names threads)))
     (.setLastModified (File. dir) (System/currentTimeMillis))
     (let [ix (read-string (slurp (str dir "/index.edn")))
           frags (java.util.concurrent.ConcurrentHashMap.)
@@ -243,11 +274,14 @@
                            nil))})})))
 
 (defn -main
-  "ROOT WORK KIND UNITS THREADS: the library made; its directory printed. dir ROOT WORK KIND: the directory's name alone."
+  "ROOT WORK KIND UNITS THREADS: the library made; its directory printed. dir ROOT WORK KIND: the directory's name alone, then for each part of
+  the key the name with that part left out (PART TAB NAME): what a change moved is said by the part without which it moves nothing."
   [& [a b c d e]]
   (if (= "dir" a)
-    (let [ctx (emit/context b c)]
-      (println (directory b (keyword d) (mapcat (comp keys weak-of second) (for [[u f] (c-units (keyword d))] [u (c-fragment ctx b u f)])))))
+    (let [ctx (emit/context b c) kind (keyword d)
+          names (mapcat (comp keys weak-of second) (for [[u f] (c-units kind)] [u (c-fragment ctx b u f)]))]
+      (doseq [cut [nil :pack :beside :musl :code :switches]]
+        (println (str (when cut (str "without " (name cut) "\t")) (directory b kind (key-of b kind (:runtime-key (:lib ctx)) names cut))))))
     (let [units (vec (for [l (str/split-lines (slurp d)) :when (not (str/blank? l))] (str/split l #"\t")))]
       (println (:dir (library (emit/context a b) a (keyword c) units (parse-long e))))))
   (flush) (System/exit 0))
