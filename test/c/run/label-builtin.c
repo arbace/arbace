@@ -1,6 +1,7 @@
-/* An asm label on a function gcc expands in place changes no call of it: fabs, isnan, isinf and finite and theirs of float and long
-   double, isdigit, isascii, toascii and abs' are never called, at -O0 either; one it calls goes to the label's (floor at -O0; not
-   here, -O2 folds it). The function's address is the label's. (The review of c-left-3-1223, finding 2.) gcc 15.2.0, -O0 and -O2: 0. */
+/* ci-run verdict: exit 0. An asm label on a function gcc expands in place changes no call of it: fabs, isnan, isinf, finite and
+   theirs of float and long double, isdigit, isascii, toascii and abs' are never called, at -O0 either; one it calls goes to the
+   label's (floor at -O0; not here, -O2 folds it). The function's address is the label's (the review of c-left-3-1223, finding 2).
+   gcc 15.2.0, -O0 and -O2: 0. */
 #define F(R, N, ...) R N(__VA_ARGS__) __asm__("my_" #N); R my_##N(__VA_ARGS__) { called++; return 0; }
 static int called;
 F(double, fabs, double) F(float, fabsf, float) F(long double, fabsl, long double)

@@ -7695,6 +7695,8 @@ Faults found beside other slices; each printed right or refused by name:
   plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`. cgo leaves to ci, by name, a function that names such a
   function or object or is one (`strnlen of the asm label my_strnlen`): it finds them by the C name, and called another. Fixture
   test/c/run/asm-label.c, whose run differs with CGO_FAULT=asm-label.
+  The address of a weak function the link finds nowhere is 0 in cgo's text as in ci's program (it was its id's, so `if (f)` was folded
+  true and the call died): test/c/run/weak-undefined.c, CGO_FAULT=weak-null.
 - **A definition musl's own members call** (a program's `setitimer`, which musl's `alarm` calls). By ELF's rule in a static link the
   program's definition is the one the archive's member reaches, and gcc -static and ci both answer so; a private Rust item left it musl's.
   c2r reads musl's index (`libc-takes`): such a definition is `extern "C"` under its symbol and the program is linked statically
