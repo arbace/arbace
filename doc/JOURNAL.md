@@ -1789,3 +1789,14 @@ Decisions CRS23-A8-B21 to B23 are built as recommended, not ruled.
 - **Found on the way:** plain stores to misaligned members were printed volatile, and the tidying ran before the references were settled and lost 14 of them. Both cured, each with a pin or a control.
 - **A review by a non-author** had nine findings, all closed. The text merged with today's main is compiled by c2j after this landing: it passed at both parents.
 - **Known and in work:** the front refuses two of the reference fixtures for a static made by a constant function; its cure is on the next branch (rust-pack-2-1223).
+
+## 2026-12-23 08:02 UTC: Machine code's page protections are the C runtime's to keep (crs23-pages-1223)
+
+- **One keeper instead of two:** lowered machine code kept a table of the ranges a program had taken the writing of, asked at every store, because crt kept no permissions then. crt keeps them now, so the table and its functions are gone, and every `mmap` and `mprotect` is handed on unchanged.
+- **A program ends as on Linux:** a store into a read-only page and a read of a page without permission end with 139; `mprotect` over a hole answers ENOMEM with the pages before the hole changed; `write` from a forbidden page answers EFAULT.
+- **What stays the lowering's:** the lowered code is never fetched from crt's memory, so an `mprotect` that takes the execution away from the code's own pages traps by name, and code made while the program runs is no function.
+- **Eight programs on each of the three instruction sets.** The amd64 ones on this host's processor and the arm64 ones on the Mac's gave the recorded status. Two new controls a set, caught. amd64's lowered programs whole at the merge: 35 judged, 0 failed.
+- **Every program that does not call `mprotect` lowers to the same bytes as before,** on the three sets.
+- **Found outside:** the RISC-V and arm64 emulators differ from Linux on `mprotect` over a hole and on `write` from a forbidden page; their cure is in work (emu-protect-1223).
+
+Decision CRS23-A5-B22 is built as recommended, not ruled.
