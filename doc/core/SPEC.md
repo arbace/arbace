@@ -11728,14 +11728,17 @@ every operation live in both, in the same block in both, keeps its order against
   region captures nothing) **0.39 µs**, its coroutine taken from a pool (1.6 µs before queue 711, two thirds of it a new
   coroutine's stack growing). The bounds the compiled route carries (704-1): a round trip ≤ 0.6 µs at few fibers and ≤ 1.3 µs at
   100k, about 100k shallow live fibers a GiB. amd64's figures are owed by the main host (§19.8).
-- **The evaluator runs one-shot captures on the heap frames** (704-1 (b), the user 2026-12-18; §19.8, queue 735): OCaml's
-  effects, Python's yield, any tag whose captures are all `:shots :one` take the route the `:multi` tags take, si's heap
-  frames, a used `:one` continuation's frames let go (CR7-OS1), its second resume still a trap. On arm64 (queue 735's
-  interleaved runs, CPU time under a loaded host): a round trip 0.52 µs with one live fiber and 0.65 µs among 100,000 (the
-  coroutines: 0.64 and 1.56 µs), **616 B a suspended continuation with nothing between prompt and capture and 3.8 KB at 20
-  core frames** (the coroutines: 10.0 and 37.8 KB), a handler entered and left 0.13 µs (0.48 µs). A resume copies the
-  segment between the prompt and the capture (`copySeg`), and a `:one` capture walks it for a primitive's callback, so **a
-  round trip grows with the frames suspended**: about 26 ns a frame on the heap frames, 10-16 ns on the coroutines (whose
+- **The evaluator runs one-shot captures on the heap frames** (704-1 (b), the user 2026-12-18; §19.8, queue 735): Python's
+  yield, any tag whose captures are all `:shots :one` take the route the `:multi` tags take, si's heap frames, a used `:one`
+  continuation's frames let go (CR7-OS1), its second resume still a trap. OCaml's effects are the user's exception
+  (CR11-O29 (a), 2026-12-22 21:29 UTC, the queue's tasks/ANSWERS.md:712): never `dc.*` captures (the lowering carries them
+  by the primitives' names, §23.9), they run on oi's fibers by default and under `CORE_OCAML_FIBERS=core` on coroutines in
+  the evaluator (§19.8, §23.14). On arm64 (queue 735's interleaved runs, CPU time under a loaded host): a round trip 0.52 µs
+  with one live fiber and 0.65 µs among 100,000 (the coroutines: 0.64 and 1.56 µs), **616 B a suspended continuation with
+  nothing between prompt and capture and 3.8 KB at 20 core frames** (the coroutines: 10.0 and 37.8 KB), a handler entered
+  and left 0.13 µs (0.48 µs). A resume copies the segment between the prompt and the capture (`copySeg`), and a `:one`
+  capture walks it for a primitive's callback, so **a round trip grows with the frames suspended**: about 26 ns a frame on
+  the heap frames, 10-16 ns on the coroutines (whose
   capture walks them too), 0.5 µs at depth 0, 3.3 µs at 100 frames, 26 µs at 1,000 and 0.26-0.35 ms at 10,000 (the
   coroutines: 0.6, 1.2, 10-16 µs and 0.16-0.19 ms; queue 779, §19.8). The coroutines run in the
   evaluator only when asked (`managedrun --one-shot coro`): the compiled route's model, its pool's checks
@@ -12328,10 +12331,14 @@ and it is cheaper on every row of 704's measure (below), each measured with noth
 depth its round trip grows faster than the coroutines' (queue 779's M3: 26 against 13 µs at 1,000 frames, §19.3); a
 suspended continuation is a list of heap frames, never a Go stack.
 `coro.ae` and its pool stay as the compiled route's model: `managedrun --one-shot coro` (and the probe's) puts the one-shot
-tags on the coroutines; `--one-shot heap` is the default, any other value refused (status 70). The other evaluators already
-keep a one-shot suspension on the heap or refuse it: Python's yield on the core (corepy, §26.9) is pyi's kept frame, a
-generator's frame object between resumptions, never a goroutine; OCaml's effects are refused by the lowering (class effects,
-§23.6); since they lower, the heap route is not theirs (§23.13: oi's machine has no heap frames to copy). No dialect's definitions changed (no version raised).
+tags on the coroutines; `--one-shot heap` is the default, any other value refused (status 70). Of the other evaluators,
+Python's yield on the core (corepy, §26.9) keeps a one-shot suspension on the heap: pyi's kept frame, a generator's frame
+object between resumptions, never a goroutine. OCaml's effects are the one exception, the user's (2026-12-22 21:29 UTC, the
+queue's tasks/ANSWERS.md:712: "CR11-O29 (a) is an exception to 704-1 (b): under CORE_OCAML_FIBERS=core OCaml's effects run on
+coroutines in the evaluator"): the lowering carries them by the primitives' names, never as `dc.*` operations (CR11-O24 (a),
+§23.9), so the heap route is not theirs (§23.13: oi's machine has no heap frames to copy); they run on oi's fibers by default,
+and under `CORE_OCAML_FIBERS=core` on the evaluator's own fibers, iter.Pull's coroutines (CR11-O29 (a), §23.14). No dialect's
+definitions changed (no version raised).
 
 **Before and after** (tools/oneshot's run.py, the routes `cr7-eval0` and `cr7-eval`: the probe with no `--one-shot`, built at
 90a938176 and at 6d9d0d5f7, the same units, 5 runs interleaved, the least wall with that run's CPU; memory the median of 3;
@@ -24461,6 +24468,9 @@ What a list gives is held to four things, else refused by name:
   loop's step);
 - the lowering to the node program accepts it, so ci runs it as well.
 
+A class file's unit has no nodes: in place of the last two it is held to `arbace.kernel.control/unit-problems` (§43.3), and the passes leave it as it is.
+A flat unit is not held to that check: C's `setjmp` is a `dc.capture` with no `:tag`, which it refuses.
+
 An empty list gives the unit's text byte for byte (`check`, c-sample and pass-sample).
 
 ### 34.4 Provenance and the key
@@ -28400,6 +28410,206 @@ them; it is FCVTZSSWDri's now.
   system records (MRS, MSR, MRRS, MSRR, SYS*, MSRpstate*) and those with features (`:preds`) are marked so, and a word a64i
   decodes but Arbace does not is a disagreement that fails. A record the printer cannot spell (`?`, none on 2026-12-22) and a form
   a64i cannot read (not lowered) are counted by name, not judged.
+
+## 43. Class files on the core and back (CRS23, slice A4)
+
+doc/core/CRS23-DESIGN.md §4 is the plan (D5: class files first at the bytecode's level) and this section what is built: a class file read
+into one unit and printed back to the same bytes. `arbace.kernel.jvm`, over repr/jvm's symbolic layer (doc/jvm/SPEC.md §7). Evaluation is A10's.
+
+### 43.1 The unit
+
+One `unit.java`: `:name` the class, `:methods [[CLASS NAME+DESC] ...]` one per region, `:classes [DECL]` as §24.22's with more keys, and
+`:classfile`, the file's own: `:major :minor :magic :attrs :unreferenced :trailing`, and the producer's choices `:method-order` and `:pins`
+(the constant pool's order where it is not the assembler's); `:none`, the numbers by which the file names bootstrap methods it does not have.
+
+- Classes are named as `Class.getName` does, members `C/m`, descriptors as the file has them.
+- A field and a method carry `:attrs`, repr/jvm's symbolic forms in the file's order; `(Code)` holds the code's place.
+- A method's code is its region and `:code {:max-stack :max-locals :attrs :end}`. The debug tables stand in `:attrs` and name
+  instructions by label: `:label L3` on the operation, `:end L9` the code's end; and a local as the operations do, `{:local 2}`.
+  `(StackMapTable)` holds that table's place.
+- `:code {:kept [CLASS WHY] :form F}`: a method with no form here (§43.3), F its Code as repr/jvm's forms. It has no region.
+- `:uncounted [ATTRIBUTE ...]` on a method: its attributes that speak of more or fewer parameters than its descriptor has, as the file has them.
+- What the file names by its place in a list is named by itself: a method in `:method-order` by its name and descriptor; in a type annotation
+  an interface (0x10) and an exception (0x17) by its name, `["C" 1]` the second of one name, `{:none 5}` one the file does not have. A bootstrap method's
+  row in `:classfile`'s `:attrs` is `[HANDLE ARGS I]`, I the number `:bootstrap I` and `[:dynamic I ...]` name it by; an exception table row
+  is named by its number in `:rows`, by a type annotation (0x42) too. In a file just read I and the row's number are their places, from 0.
+- A class with an attribute repr/jvm does not know, `(attr NAME (hex ...))`, has every entry of its pool in `:pins`, and `:code` with one has `:starts`,
+  the instructions' offsets: the bytes may hold indices and offsets that nobody here can change.
+- A string UTF-8 cannot hold (a surrogate alone) is `(mutf8 HEX)`.
+
+### 43.2 The operations
+
+One operation for each instruction. The dialect `jvm` (test/core/cr11.edn) holds only what no operation of the core says; the attributes
+that are new on the others are listed here.
+
+| instructions | operation |
+|---|---|
+| constants | `core.const`: `:null true`; `:ty` with `:value` (i32, i64) or `:bits` (f32, f64, hex); `:string`; `:class`; `:method-type`; `:handle`, `:dynamic` (repr/jvm's entries) |
+| loads, stores, `iinc`, `ret` | `place.get`, `place.set {:local N :ty T}`; `place.set [] {:local N :ty "i32" :add C}`; `cf.indirect-br {:local N}`, `:succ` the places it returns to |
+| the stack's own | `core.nop`: `{:copy 1}` for `dup` (`:words 2` for `dup2`, `:under K` for the `_xK` forms; its results the copies, which are the new top), `{:swap 2}`, `{:discard true}` |
+| arithmetic, `lcmp`, conversions | `num.int`, `num.float`, `num.cmp {:op "three-way"}` (`:nan` -1 or 1), `num.conv {:from :ty}`, `:sat true` from a float to an integer |
+| branches | `cf.cond-br {:on :le :ty "i32" :zero true}` (`:ty "ref"`, `:on :null`), `:succ [TARGET NEXT]`; `cf.br`; `jvm.switch {:low L}` or `{:cases [K ...]}`, `:succ` the default first |
+| `jsr` | `cf.br {:jsr true}`, `:succ [SUBROUTINE NEXT]`; the subroutine's block takes the return address as one more argument |
+| arrays, `new`, casts | `obj.array-get`, `obj.array-set`, `obj.array-len`, `obj.array-new {:ty or :class, :dims}`, `obj.new`, `obj.cast`, `obj.is` |
+| fields, calls | `obj.get`, `obj.set {:member :desc :static}`; `obj.call {:member :desc :dispatch}`, `:itf` where the pool's entry is not the instruction's usual one |
+| `invokedynamic`, monitors | `jvm.call-site {:bootstrap I :name :desc}`; `jvm.monitor-enter`, `jvm.monitor-exit` |
+| `athrow`, returns | `dc.abort {:tag "jvm"}`, `core.return {:ty}` |
+
+`:enc` is there only when the instruction is not the one the assembler would write: `"ldc_w"`, `"wide"`, `"goto_w"`, `"iload"` for local 2,
+`"bipush"` for 3. `:ord` tells two equal pool entries apart; `:pad`, `:count` and `:zero` are bytes other than the usual.
+
+- **Blocks** stand in the code's order and are named by their first instruction's index, `b6`. `cf.br {:fall true}` is no instruction: its
+  block is the next one. A block's arguments are the stack at its start.
+- **A value's type** is a descriptor (`"I"` for all that is an int on the stack), or `(null)`, `(uninit L)`, `(uninit-this)`, `(addr)`, or
+  `(ref)` where no frame and no instruction says the class.
+- **A method's first block** has no name; it takes the receiver and the parameters and puts them in their slots
+  (`place.set {:local S :param true}`, no instruction).
+- **A frame** is `core.nop {:frame true :locals [...]}` at its block's start; the stack is the block's arguments. `:frame` is the frame's
+  form instead of `true` where the assembler would choose another.
+- **The exception table** is `dc.prompt [stack] :succ [HANDLER ...] {:tag "jvm" :rows [R ...] :catch [CLASS-or-nil ...]}`, one for a range,
+  nested as the ranges are, in a block of its own named `p12` (`p12.1` one level in). The handler takes the exception. A range entered in its
+  middle is cut there: its pieces have the same `:rows`. A branch out of a region goes to a block around it.
+- `:loc [:jvm INDEX LINE]` is the instruction's index in its method and its source line. The way back reads it only where `(uninit INDEX)` names an
+  `obj.new` by it.
+
+### 43.3 The way back, and what is refused
+
+The lift takes the operations in order, keeps the stack of values, and refuses by name an operation whose operands are not the stack's top,
+a branch that does not pass the stack, and a fall that is not into the next block.
+
+**What a pass answers for.** A unit that a pass or a hand has changed prints the class file it says, or is refused with a reason: nothing in it is
+cut, passed over or printed stale. Whatever a change elsewhere can make wrong is one of three:
+
+- **Derived**, the pass need not touch it: the instructions' encodings, offsets, a switch's padding, jumps' widths (but a stated `:enc` or `:pad`,
+  below); the constant pool; the attributes' lengths; the exception table, from the prompts; a frame's form; the numbers that bootstrap methods,
+  exception table rows, interfaces and exceptions are printed as. `:pins` and `:method-order` are the pool's spelling and no condition: they hold
+  while they fit, and a pin that does not, a method gone or a method more gives way.
+- **Named**, the pass changes it where it stands: instructions by label, locals by `{:local N}` in the tables as in the operations, bootstrap methods
+  and exception table rows by their numbers (taking one out renumbers nothing), methods, interfaces and exceptions by their names. A name that is not
+  there is refused. Who renumbers a local changes `{:local N}` wherever it stands.
+- **Refused** where it no longer fits what the operations say:
+  - a number that its field cannot hold (repr/jvm's writers, each field with its range), more than 65535 bytes of code, a branch that does not reach;
+  - `:max-stack` and `:max-locals` below what the code needs (above is the file's own choice);
+  - a frame that does not hold what reaches it, on the stack or in a local, for a branch, a fall or an exception; and in a class of version 51 and more, or of
+    version 50 whose code has a StackMapTable, a branch's target, a handler or the code after a jump with no frame (JVMS 4.10);
+  - a block's argument whose type is not what the code before gives; types that do not meet; an operand, a local or a method's result of another kind;
+  - a successor in a region that is not around the operation; a prompt's `:rows` not ascending with `:catch`, or not before those of the prompt around it; rows
+    with a gap or that cross;
+  - a table's local past `:max-locals`; `MethodParameters`, parameter annotations and type annotations of a parameter that do not count the parameters the
+    descriptor has, unless `:uncounted` names them;
+  - `:kind`, the unit's `:name`, a `ret`'s successors that differ from what they repeat;
+  - a stated `:pad` or frame form that no longer fits; an attribute of unknown bytes when the pool or the instructions have moved;
+  - a key, a region, a result or a successor that nothing here knows, on an operation, `:code`, `:classfile` or a declaration; and a key that must be
+    there and is not (`:flags`, `:super`, `:major`, a load's `:local`), or `:starts` missing under unknown bytes.
+- **Not seen**, the pass's own to put right: which parameter a `Signature`, a type annotation or a parameter's annotations mean, where their number still
+  fits; a table that names a slot which now holds something else; a bootstrap method or a slot that unknown bytes name by number; and an attribute's or a
+  bootstrap argument's form, which repr/jvm refuses in printing.
+
+What is refused, but for what is known only in printing (the numbers' ranges, the reach of a branch, padding), the kernel's check refuses too:
+`arbace.kernel.control/unit-problems` asks `arbace.kernel.jvm/problems` of a class file's unit, and `arbace.kernel.passes/run-passes` asks
+`unit-problems` of what its passes made of one (§34.3). What is held to are kinds: int, long, float, double, reference, uninitialized.
+Whether a class is assignable to another, whether a member exists or may be used, is the JVM's verifier's to say, as is all that a method with `jsr`
+leaves in its locals.
+
+**Kept as an item.** The lowering holds a file's own code to the same, and a method that does not fit is kept as repr/jvm's forms and printed
+unchanged. The class says what the forms here do not hold; it does not say that the code is wrong: the JVM runs some of it.
+
+| class | when | legal code among it (run on the JVM) |
+|---|---|---|
+| `row-order`, `crossing`, `range` | a row before a row of a range inside its own; two ranges that cross; an empty range | `row-order` (legal.ae `lateinner`) |
+| `stack`, `falls-off` | the stack does not add up; the code runs off its end | in version 49, where no path comes (`deadunder`, `deadend`); a subroutine that drops its return address (`jsr-pop`) |
+| `frame`, `max`, `type`, `jsr` | a frame, a maximum (a table's local past it too) or a kind as above; a `ret` that no `jsr` reaches | not established |
+| `name`, `desc`, `operand`, `offset` | a name with a dot, a descriptor that is none, an operand out of its table or a switch's cases out of order, a CharacterRangeTable's row inside an instruction | not established |
+
+A name or a descriptor of the class's own refuses the class, and so do `no-symbolic` and `unreadable`, repr/jvm's refusals.
+
+### 43.4 The judge
+
+`bin/core-kernel jvm-sample` lowers each fixture's class file and requires that the unit is printed, read back and printed the same, that its
+operations are defined, that it lifts and assembles to the same bytes, and that those bytes lower to the same unit. The fixtures:
+
+- `hand.ae`: the design's method; its unit is `hand.core`, byte for byte;
+- `insns.ae` and `attrs.ae`: each of the JVM's 202 instructions and each of the 36 attributes repr/jvm reads (the sample checks that none is
+  missing), encodings and frame forms no assembler would choose, ranges entered in their middle, a pool and an order of the methods' code to keep;
+- `kept.ae`: a method for each reason of §43.3 that keeps one, each kept for that reason; `legal.ae`: legal code that is kept, and subroutines
+  that a handler leaves; `types.ae`: types that only the code gives, its unit `types.core`, byte for byte;
+- `changed.ae`: a javac class and three small ones, which `edits.edn` changes: a row a change that a pass or a hand might make, either printed, and then the
+  printed class file's own unit is the changed one, or refused, for the reason the row states;
+- repr/jvm's own (`test/jvm/fixtures/b2j`, `J.ae`): subroutines, uninitialized objects, dynamic constants, monitors.
+
+`bin/core-kernel jvm-jar` does so for the frozen jar's class files, without the last requirement: the unit was just made from those bytes. All 5,781 are
+identical (`test/core/kernel/jvm-results.edn`): 24,565 methods, none kept as an item, 1,045,063 operations, 807 prompts; every class needs its pool's
+order kept, none an `:enc`. 27 minutes of one process, in shards (`--shard I/N`, then `--record N`).
+
+The rows of `edits.edn` are the review's of this slice (2026-12-22) and what its cure added. What no check here can see is a meaning wrong in the
+table itself: the lowering and the lift share it, so that `lt` for `ge`, the wrong NaN, `shr` for `ushr`, `i1` for `i8` or a lost `:sat` comes back as
+the right bytes. For those five the judge is evaluation: A10's runs.
+
+38 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
+out, and 7 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
+forms, no pieces. Each must fail with its own reason.
+
+### 43.5 What is fixed, and what may still move
+
+| fixed (A10 builds on it) | may move |
+|---|---|
+| the operations and attributes of §43.2; one operation for an instruction | the `:effects` of the `jvm` operations, now `:unknown` |
+| the block rules, the entry block, the prompts' shape and `:rows` | the blocks' names |
+| `:code`, `:label`, `:kept`, `:classfile`; a bootstrap method's handle and arguments, first and second in its row | `:classes`' keys, should §24.22's change |
+
+### 43.6 Decisions (built as recommended, not ruled)
+
+- **CRS23-A4-B1: where the four operations live.** The design names `obj.call-site`. (a) A dialect of their own, `jvm`, in cr11.edn (**built**);
+  (b) `obj.call-site`, `obj.monitor-enter`, `obj.monitor-exit` and `cf.switch`, raising `obj` and `cf`. (a) moves no other dialect and no
+  gate step's inputs while the slices are built side by side. Recommendation: (a) now, and (b) if a second crop needs one.
+- **CRS23-A4-B2: a range entered in its middle.** (a) Cut into pieces that share their rows (**built**); (b) kept as an item. (b) loses
+  methods that nest properly. Recommendation: (a).
+- **CRS23-A4-B3: encodings.** (a) `:enc` only where the assembler would choose otherwise (**built**); (b) on every instruction. (b) repeats in
+  every line what the operands say. Recommendation: (a).
+- **CRS23-A4-B4: how a bootstrap method is named.** (a) By a number that its row states (**built**); (b) by the row itself on each call site and
+  dynamic constant. (b) says a handle and its arguments again at every `invokedynamic`, and moves what an evaluator reads. Recommendation: (a).
+- **CRS23-A4-B5: pins that no longer fit.** (a) They give way (**built**); (b) refused. The order of the pool is the producer's choice, not the class's meaning.
+
+### 43.7 What an evaluator or a lowering of these units must know
+
+Met in the fixtures and the frozen jar's classes; `NAME` in brackets is the fixture that has it.
+
+- **One slot, many types.** A local's slot is untyped and is used again: an int, later a reference. A long or a double takes two slots, and a
+  store into the second ends the first's value. `iinc` is a `place.set` with no operand: it reads the slot, adds `:add` and writes it. A
+  local above 255 has no mark of its own: `:enc "wide"` is there only where the plain form would have done.
+- **`jsr` and `ret`** (version 50 and older) [insns.ae `subs`, jsr.ae]. `jsr`'s `:succ` is the subroutine, then the return place; only the first
+  is a jump, and the subroutine's block has the return address as its last argument, an `(addr)`. It is stored by `place.set {:ty "ref"}` and
+  `ret` reads the slot: `cf.indirect-br`'s `:succ` lists every place it may return to, so the address must say which. A subroutine that
+  never returns leaves by a return or a branch, and its `jsr`'s second successor is then never reached.
+- **An uninitialized object** [uninit.ae, attrs.ae `frames`]. `obj.new` makes the object and `obj.call :special C/<init>` fills it. The object
+  is most often on the stack twice (`dup`), it may be stored in a local, and it may pass a branch, both copies as arguments of type
+  `(uninit L)`, L the label of the `obj.new`, or where it has none the index in its `:loc`. The call returns nothing: all the copies are the object
+  from then on, and the types written on values made before the call are not changed. In a constructor `this` is `(uninit-this)` until
+  its own `<init>` call.
+- **A constant loaded by `ldc` may run code** [condy.ae]. `core.const {:dynamic [:dynamic BSM NAME DESC]}` is linked once, by the class's
+  bootstrap method, and may throw; a bootstrap method's arguments may be dynamic constants too. `:class`, `:method-type` and `:handle` resolve a
+  name and may throw. `:string` is the interned string.
+- **A handler may cover itself** [insns.ae `entered`]. Its prompt names its own block as a handler: `(block p13 ...)` holds a
+  `dc.prompt :succ [p13]`. Entering it is a jump out of the prompt, then into it again, with the new exception.
+- **A prompt is not an instruction.** The state is the locals, which the handler sees as they were at the throwing operation, and the stack is
+  dropped: the handler's block takes the exception alone. A prompt's rows are tried in `:catch`'s order, `nil` catching all; an exception that
+  none takes goes to the prompt around it. A range cut in pieces is several prompts with the same `:rows`, never two that both catch.
+- **Monitors need not pair** [monitors.ae]. The jar has more `jvm.monitor-exit` than `jvm.monitor-enter`, the handler's copy of the exit.
+- **Types are descriptors, not proofs.** `"I"` stands for boolean, byte, char and short on the stack; `(ref)` is a reference whose class
+  neither a frame nor an instruction states, as where two classes meet in a file with no frames.
+- **A boolean keeps one bit.** `obj.array-set {:ty "i8"}` is `bastore` for a boolean array and a byte array alike: what is stored is the value's
+  lowest bit when the array is a boolean one, which only the array says. `core.return` from a method whose result is `Z`, and `obj.set` of a field
+  `Z`, keep the lowest bit too; of `B`, `C` and `S` the lowest 8 or 16 [repr/jvm's narrow.ae; the array and the return seen on the JVM].
+- **A static field's first value** is `(ConstantValue ENTRY)` in the field's `:attrs`, set before the class's initializer runs. §24.22's `:const` is not there.
+- **A synchronized method** says so in its `:flags` only (0x0020): no operation takes the monitor.
+- **`:bootstrap I`** is the row of `BootstrapMethods` in `:classfile`'s `:attrs` whose number is I: its handle, then its arguments.
+- **`obj.call :special`** is a constructor, a private method, or a superclass's method looked up from this class's direct superclass, not from the
+  class `:member` names.
+- **`invokeExact`, `invoke` and VarHandle's accessors** are `obj.call`s whose `:desc` is the call's own and no method's: signature-polymorphic (JVMS 2.9.3).
+- **A class is initialized** at the first `obj.new`, static `obj.get` or `obj.set`, or static call of it (JVMS 5.5); no operation says so.
+- **A constructor may write its own fields** before the `<init>` call it makes on `this`, `this` being `(uninit-this)` still.
+- **What only the way back needs**: `:enc`, `:ord`, `:pad`, `:count`, `:zero`, `:itf`, `:label` (but where `(uninit L)` names it), the frames,
+  `:pins`, `:starts`. An evaluator may pass over them, `:itf` aside: it says whether the member is looked up in an interface.
 
 ## 44. What a machine instruction does (CRS23 A5)
 
