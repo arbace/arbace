@@ -7,8 +7,9 @@
   integers' arithmetic and comparisons that cannot trap, and gc's structs, arrays, i31 and casts as calls of wai's twin bodies
   (CR11-W49, the evaluator's text of each). Any other operation is the evaluator's own step, loaded from the operation's text by
   the evaluator's loader at the package's init (corewasm.NewOp) and run in a scratch frame: one text of each, the evaluator's.
-  What it refuses, by name, makes the unit run on the evaluator, counted: dc.* (a try, a throw's handler: CR11-W51), a v128
-  constant, a branch on a descriptor's cast. A primitive's call (data.drop, elem.drop) is the evaluator's step, loaded after its
+  What it refuses, by name, makes the unit run on the evaluator, counted: dc.* (a try, a throw's handler: CR11-W51), a
+  branch on a descriptor's cast. A v128 constant is its two words (wasm-diff-1223). A primitive's call (data.drop, elem.drop) is
+  the evaluator's step, loaded after its
   core.fn-ref.
 
     emit ROOT SRC PREFIX LIST       each unit of LIST (NAME TAB HASH TAB CORE a line: HASH the module's bytes' SHA-256 in hex) as
@@ -61,12 +62,24 @@
 (defn- tid [x] (list '.ID (canon x) 'f))
 (defn- heap [form] (memo! [:heap (k/pr-data form)] "h" '(* cw/Heap) (list 'cw/NewHeap (k/pr-data form))))
 
+(defn- le64
+  "Bytes I to I+7 of the hex text H (two digits a byte, in memory's order) as a little-endian 64-bit word, a long."
+  [^String h i]
+  (reduce (fn [acc j] (bit-or (bit-shift-left (long acc) 8) (Long/parseLong (subs h (* 2 (+ (long i) (long j)))
+                                                                                    (+ 2 (* 2 (+ (long i) (long j))))) 16)))
+          0 (range 7 -1 -1)))
+
 (defn- const [at]
   (let [ty (:ty at)]
     (cond (:null at) [(list 'lit V) :pure]
           (= (quote i32) ty) (let [x (cond-> (long (or (:value at) 0)) (= "wasm-k32" em/*mutant*) inc)] [(memo! [:k32 x] "k" V (list (quote cw/K32) x)) :pure])
           (= 'i64 ty) [(memo! [:k64 (:value at)] "k" V (list 'cw/K64 (or (:value at) 0))) :pure]
           (contains? '#{f32 f64} ty) [(memo! [:kb ty (:bits at)] "k" V (list 'cw/K64 (if (= 'f32 ty) (bit-and (long (or (:bits at) 0)) 0xffffffff) (or (:bits at) 0)))) :pure]
+          ;; v128.const: wai's V holds a v128 as L (bytes 0 to 7) and H (8 to 15), each little-endian (wai's simd.ae); a package
+          ;; variable made at init by K64's of the two words (the mutant wasm-v128: the words swapped)
+          (and (= 'v128 ty) (string? (:hex at)) (= 32 (count (:hex at))))
+          (let [[l h] (cond-> [(le64 (:hex at) 0) (le64 (:hex at) 8)] (= "wasm-v128" em/*mutant*) rseq)]
+            [(memo! [:k128 (:hex at)] "k" V (list 'lit V :L (list '.-L (list 'cw/K64 l)) :H (list '.-L (list 'cw/K64 h)))) :pure])
           :else nil)))
 
 (def ^:private int-ops '{:add + :sub - :mul * :and bit-and :or bit-or :xor bit-xor})
@@ -335,7 +348,10 @@
                                                [(list 'wai/RegisterAOT (list* 'lit '(array 32 byte) (hash-bytes hash))
                                                       (list* 'lit '(map int wai/NativeFn) (map (fn [[i _]] [(- (long i) ni) (symbol (str "n" i))]) funcs)))]))]))))
 
-(def ^:private own-mutants "The target's own faults (MANAGEDC_MUTANT): wasm-k32 an i32 constant one more, which the run must find." #{"wasm-k32"})
+(def ^:private own-mutants
+  "The target's own faults (MANAGEDC_MUTANT), which the run must find: wasm-k32 an i32 constant one more, wasm-v128 a v128
+  constant's two words swapped."
+  #{"wasm-k32" "wasm-v128"})
 
 (def ^:private imports '[^:alias [cw "arbace/corewasm"] [wai "arbace/wai"]])
 
