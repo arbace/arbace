@@ -25957,9 +25957,10 @@ c2j's run as a refusal, and hid the emitter's throw below.
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 39, by the JVM's 39 recorded rows (`--record`), 7 of them written by hand from what was found, 32 of the generator's small
-ones; then the judge's twelve controls and eight mutants of the roads (`cdiff.mutants`), five of them the cured faults put back, each held to
-the difference it must make. Two processes, 2 min 36 s with the host loaded (41 s and 75 s of them the programs), about 2.2 GiB each.
+**The kept programs**: 40, by the JVM's 40 recorded rows (`--record`), 8 of them written by hand from what was found, 32 of the generator's small
+ones, none of them refused on any road (there a refusal is a fault); then the judge's twelve controls and nine mutants of the roads
+(`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. Two processes one after the other, 2 min 14 s
+with the host loaded, 1.8 GiB at most.
 
 **What was found and cured**, each with the fixture that differed before:
 
@@ -25971,6 +25972,10 @@ the difference it must make. Two processes, 2 min 36 s with the host loaded (41 
    ClassCastException. The cast is made now, in c2j (`number-cast`), the lowering (`obj.cast`) and the emitter. §24.28 recorded it as out of scope.
 3. *A ^long or ^double parameter under `*unchecked-math*`* (h2; core, c2j and emit): converted by the checked cast; the JVM truncates.
 4. *A bigint beyond a long as a constant beside a case* (k3; emit): `const-int` took any integer constant to a long and the emitter threw.
+5. *A NaN among a constant's elements* (k4; core and emit), `[##NaN]`: refused by name, for the lowering asked a constant to be = to what its text reads
+   back as, which a NaN is not.
+
+The generator asks no `identical?` of numbers: a box is a value here (§33.3), and the core's evaluator gives one where the JVM makes two.
 
 c2j's emitted text over ten namespaces (arbace.math, string, set, walk, zip, instant, java.io, cr9.sample, records, unchecked) changes by 121 casts
 to Number and 7 `uncheckedLongCast` for `longCast`, nothing else: 1,620,421 bytes before, 1,624,896 after.
