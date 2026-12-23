@@ -1074,20 +1074,29 @@ statement, every statement operation ci's own statement (`ci.Label`, `ci.Jump`, 
 switches find the label among their statements by `Has` and run from it by `Enter`, at any depth (a jump into a scope, a branch
 or a loop; a switch entering its body at its case's label). So the evaluator keeps ci's protocol, not plain structured
 evaluation. A value region (`scf.and`, `scf.or`, `scf.elvis`, `scf.if` with a result, `scf.seq`, `scf.stmt-expr`) runs its
-steps in order and gives its `scf.yield`'s register; a statement inside one has its control ignored, as ci's `IStmt` ignores it
-(a jump out of a statement expression is not followed: ci's behaviour, inherited).
+steps in order and gives its `scf.yield`'s register. A jump a statement inside one takes (a return, break, continue or goto out of
+a statement expression) leaves the expression at once, as ci's `IStmt` has it since queue 680 (`ci.SxJump`): the operation holding
+the region stands as a statement of its own in a `ci.SxCatch`, whose control is the jump, so the operations after it, the rest of
+the C statement, do not run. Until c-left-3-1223 the evaluator ignored it: a scalar's was lost in silence, an aggregate's read the
+address the jump had left unset (ci-run/stmt-expr-jumps.c, stmt-expr-aggregate.c). Native code refuses a function that has one by
+name, and the evaluator runs it.
 
 ### 12.4 Numerics (CRS9 (b))
 
 Every operation has one defined result or traps, and here it is ci's (CS10 (a)): integers wrap to their `:ty` (ci's `Norm`),
-shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (an unsigned division's divisor zero at its
-width: a `u8` divisor of 256 is 0, rv-crs23-a9's find; a signed division reads its operands as they are, so a unit's constant
-outside its `:ty`, as the kernel's folds-unit's at `i8`, is the unit's own fault, its answer ci's, the evaluator's and the
-fold's alike; C never divides below `int`, gcc 15.2's answers agreeing), a float is rounded to float after each operation when
-`:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
+shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (a division reads its operands' bits at its
+width, sign-extended when signed: a `u8` or `i8` divisor of 256 is 0, rv-crs23-a9's find and c-left-3-1223's; on ci, the evaluator,
+the fold and the native templates alike; C never divides below `int`; test/core/kernel/udiv/ and sdiv/), a float is rounded to
+float after each operation when `:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
 types) are crt's. The flat dialect carries no licence to assume (no `nsw`, `nuw`, `inbounds`): C's node program holds none, so
 the checked mode CRS9 (b) describes has nothing to check yet. It comes with the first dialect that carries one (LLVM IR's, CR5):
 the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it (Q3).
+
+*A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
+their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
+at the width 1, and `lt` at `i8` of 256 and 1 is 0, at the width 1; ci and the evaluator agree. Every operation leaves its result
+extended to its `:ty`, so only a hand-written unit or an importer that stores an unextended word can tell. The cure touches the
+table's bodies, their native templates and cf2g's text, for every shift and comparison.
 
 *Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
 checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.
@@ -1754,6 +1763,8 @@ bitcast for ci's q80 long double") replaced the rule: main's `arbace/cpp/lower.a
 `__builtin_memcpy` under `*ci*`, its comment naming this bug. It is not in this branch's base (df7ccf665, the CR5 line), which
 keeps the old rule. So no records move and no follow-up is owed: the row of `llvm-direct-differs.edn` holds only until the CR5
 line takes main, when decl-type-specifiers' composed run prints `3.5` and the row is retired (the merge plan's CR5 step).
+Retired by llvm-composed-1223 (2026-12-23), both rows: f6a3d21d3 is in the history, decl-type-specifiers' composed run is lli's
+recorded one (stdout 5bfda48d, 202 bytes) and llvm-wide.ll's its header's four lines. The file has no row left.
 
 **The 13 that unwind, judged at the fragment level.** `bin/core-kernel llvm` takes llvmi's lowered C for them (the lowering
 `arbace.llvm.run lower-list` writes, C++'s check route) and judges it as llvm-cpp judges cppi's programs (`arbace.kernel.llvm.cpp
@@ -1838,7 +1849,7 @@ personality-free layer is: C's fragment, CR5-Q5 (a)), in place of `none.c.ae`, w
   that leaves any other name unresolved `fail`s, with the names given (820's review, L1; 820-eh-3 (c)).
 - **Its link and runs are `bin/core-kernel llvm --linked RTLIB`'s:**
   - the fragment is linked with C++'s lowered runtime and musl as `arbace.cpp.run`'s build-linked-prebuilt links a program
-    (the libraries' closure, the runtime's constructors called by an `_init` unit, the C++ libraries pruned);
+    (the libraries' closure, the constructors by the link's `.init_array`, BACKEND-PILOT.md §34.9, the C++ libraries pruned);
   - CR2's judge and the flat unit run only below `DIRECT_MAX_NODES` (820-eh-6);
   - it is run on ci, and on CR3's evaluator where it has a flat unit, each run through llvmi's judge against
     `test/llvm/check-eval-linux-amd64.edn`;
@@ -2849,8 +2860,8 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
 24. **CR4b-Q24, initializer lists.** (a) A list is filled into its type as ci's builder fills it (designators, nested, ranges,
     going back; braces elided; a string literal for a character array; a union's member; an anonymous member's members), as a
     tree; a Go value is the tree's composite literal, an object of the C frame its bytes zero and a store a leaf, the values
-    evaluated in the list's order; an initializer with effects that a later one overwrites, and a range over a list or over
-    effects, stay machine; (b) only lists in order with every brace written (the raiser before). *Recommended and taken: (a)*.
+    evaluated in their places' order (gcc's, since cfacts-3-1223; the list's before); a range's value evaluated once (since cfacts-3-1223, and an
+    initializer a later one overwrites is not evaluated, §15.7); (b) only lists in order with every brace written (the raiser before). *Recommended and taken: (a)*.
     Fixture `cgo-inits.c`, fault `init-designator`.
 25. **CR4b-Q25, compound literals.** (a) One only read (assigned, passed, returned, a member or an element of it read) is a Go
     composite literal; one whose address is used is an object with room of its own in the function's frame, in bytes no object
@@ -3022,8 +3033,7 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 - The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors (built, CR4b-Q26), and the
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins. (Since refs-go-1222: the rungs are printed behind `CGO_REFS=1`, off by default, §15.7.3.)
-- The cfacts factoring's step 3 (SPEC §15.7, K2-Q11): c2r to require `arbace.kernel.cfacts` alone; it still requires census
-  and cgo. Steps 1 and 2 are built (cfacts-1222): census's and cgo's facts are cfacts'.
+- The cfacts factoring (SPEC §15.7, K2-Q11) is built: steps 1 and 2 in cfacts-1222, step 3, c2r's, in cfacts-3-1223.
 - §11.7's Q9 and CR4b-Q1-Q13 are ruled.
 
 ### 14.11 As built (queue 803, 2026-12-18): the machine-only functions
@@ -3694,12 +3704,12 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   checker's constant. It shares the static of a string literal of the same bytes: C makes `__func__` an object of its own,
   so `__func__ == "main"` in `main` is 1 here, where gcc gives 1 or 0 as its linker merges string constants or not.
   `&__func__` (the array's address) is not yet ("an address of no place").
-- **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.build`'s `fill`, `fill-list`, `fill-designated`): a
+- **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.check`'s `init-walk`, by cfacts' `init-node`, §15.7): a
   list's elements, its designators among them (a member, an index, a GNU range, a path of them), put into a tree of the
   object's subobjects, braces elided taking as many elements as the subobject needs, a later initializer of a subobject
-  replacing the earlier; the tree printed as Rust's literal by member or element in order, the rest zero. A list with both a
-  designator and an effect is not yet (Rust evaluates a literal's fields in the members' order, C in the list's), as is an
-  overwritten initializer with effects (gcc drops its effects).
+  replacing the earlier; the tree printed as Rust's literal by member or element in order, the rest zero. The values
+  are evaluated in the members' order, gcc's and Rust's literal's own (doc/c/SPEC.md); an overwritten initializer is not evaluated, as
+  gcc's.
 - **Compound literals** (C23 6.5.2.5: an unnamed object, initialized each time it is evaluated, living to the end of the
   enclosing block). Only read (each consumer a load: `return (struct A) {..}`, `a.c = (struct S) {..}`), it is its value, the
   Rust literal. Otherwise (its address taken, an array decayed, a member written) it is a Rust local of the enclosing C
@@ -5111,8 +5121,8 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
    judge: census's rows and totals on its four lists unchanged. One commit.
 2. cgo's target-neutral functions above move into it, cgo requiring them; the judge: cgo-sample's Go packages byte for byte
    and the stratified list's rows unchanged. One commit a group (types and layout; constants; order of evaluation; control).
-3. c2r requires `arbace.kernel.cfacts` alone. Until step 1, c2r's slice 2 reads the ladder's facts through census's public
-   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (until step 3 it also calls cgo's `nbit-uses!` and reads cgo's `:cgo/machine` refusals (steps 1 and 2 built, below)).
+3. c2r requires `arbace.kernel.cfacts` alone: its `census` (its `:functions` with their causes), mapped to §15.2's rungs, and the rest
+   (built, below).
 
 **Steps 1 and 2 as built (cfacts-1222, 2026-12-22).** `arbace/kernel/cfacts.ae` (`arbace.kernel.cfacts`) names nothing of Go or
 Rust; what it holds, by its sections:
@@ -5124,14 +5134,13 @@ Rust; what it holds, by its sections:
 | the ladder | `place-fate`, `fate-cause`, `callee`, `pure-builtin?`, `local-objects`, `ptr-param-shape`, `c-blocks`, `goto-into-block?`, `jump-out-of-stmt-expr?`, `asm-volatile-ops`, `function-facts`, `census` |
 | sizes and layouts | `recs-of`, `defns-of`, `defn-info`, `vm-type?`, `ctype`, `dyn-type?`, `csize`, `calign`, `obj-align`, `scalar?`, `subs-of`, `sub-index`, `nbit-field?`, `bit-unit` (a member's unit as [BYTES SIGNED?]), `nbit-uses!` |
 | constants | `wrap-bits` (at a width and signedness; cgo's `wrap-int` names Go's type), `fold-int`, `fold-float`, `f32`, `imaginary-value`, `lit-value` |
-| initializers | `init-node` and `init-leaves` (a list as a tree over its type, then its leaves), `fill-list`, `init-els`, `str-units` |
+| initializers | `init-node` and `init-leaves` (a list as a tree over its type, then its leaves), `init-dropped`, `init-els`, `str-units` |
 | order of evaluation | `effects?`, `ordered`, `all-ordered`, `bound-args` (each given the raiser's own binding), `evaluated-walk` |
 | control, entries | `label-of`, `own-cases`, `case-clauses`, `ends-in-break?`; `cdtor-tops`, `checker-entries`, `file-obj-refs`, `vla-names`, `static-refs` |
 
 A raiser binds `*ctx*` to its program's map: `:recs` the records, `:unsigned-char`, and `:init`, four functions by which an
 initializer's values are read as the target's (`:whole?`, `:effects?`, `:lanes`, `:order!`). A refusal is `machine!`, its
-ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the counts, and names for `walk`, `form-head` and
-`census`, which c2r and test/core/cgo.ae read there until step 3; cgo keeps `nbit-uses!` for c2r the same way.
+ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the counts.
 
 *A narrowing of the list above (cfacts-1222's choice, not ruled).* Left in cgo: `terminating?`, `has-break?`, `goto-pass`,
 `hoist-decls` and `drop-dead` read Go's statement forms by Go's specification, not the unit; `const-init?`, `zero-init?` and
@@ -5139,17 +5148,34 @@ ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the co
 (b) left, each raiser keeping its own over its own forms, as c2r does already (its labelled blocks). *Recommended and built:
 (b).* `stable-past?`, named by nothing, is deleted.
 
-*Found by the move, not cured in it.* cgo's `char-array?` does not take a `long long` or `unsigned long long` element, which
-c2r's `char-arr?` does; `region-ops` keeps every item of a block, c2r's only its operations.
+*Found by the move.* `region-ops` keeps every item of a block, c2r's only its operations.
 
-**Step 3, prepared** (it waits for c2r-481-1222 and c-volatile-1222 on main). c2r's own copies and what replaces each:
-`attrs`, `regions`, `results`, `operands`, `oname`, `un`, `producers`: the same names; `region-ops`: the same with `k/op?`
-filtered where c2r needs it; `rec-of` (it answers [KEY RECORD]): `rec-key` and `rec-of`; `ct`: `ctype` (which reads an
-enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *, c2r's own / % << >> staying; `lit-number` and
-`lit-const`: `lit-value`; `desig-path`, `init-subs`, `designate`, `put-part`, `fill-one`, `fill-list`, `char-arr?`, `vec-arr`:
-`init-node` (a tree of another shape, so a commit of its own with c2r-sample's Rust byte for byte); `function-uses` and
-`consumers`: `uses`; `label-of`; `case-pats`' cases: `own-cases`; `vla-type?`: `vm-type?`; census's `walk`, `form-head` and
-`census`, cgo's `nbit-uses!`: cfacts', the names kept for them then deleted.
+**Step 3 as built (cfacts-3-1223, 2026-12-23).** c2r requires arbace.kernel.cfacts alone, neither cgo nor its census; the names those
+two kept for it are gone. From cfacts c2r now has: `attrs`, `regions`, `results`, `operands`, `oname`, `un`, `walk`, `local-labels?`,
+`census`, `nbit-uses!`, `label-of`, `producers`; `uses` (its two maps, the consumers' names and the counts, are made of it);
+`region-ops`, what is no operation left out; `rec-key` and `rec-of`; `wrap-bits`; `fold-int` for the ring's operators; `lit-number`
+(new: a literal form's number, `(lit TYPE FORM)`'s too) and `lit-value`; and the filling of an initializer list, `init-els`,
+`init-node` and `subs-of`, its tree then read by member's name (`parts-of`). It binds `*ctx*` beside its `*p*`: the records, plain char's
+sign and `:init`. A refusal of cfacts' becomes one of c2r's with its class (`from-facts`).
+
+*The filling is the C crop's own walk* (the review of a1ec3bad71: the raisers' second reading of C23 6.7.11 went on beside an element
+designated in two steps, and lost what stood when a list went back over a struct whose braces were left out; cgo and c2r alike).
+`init-node` hands the list to arbace.c.check's `init-walk`, which ci's builder and the checker's count take, and lays its events at
+their paths. For that the walk has two keys: `:paths`, an event's place is `[BYTE PATH]` in place of BYTE, and `:whole?`, whether a
+raiser's value is the whole of an aggregate. So designators of any number of steps, ranges, folded indices, nameless members, braces
+left out and strings are one text for ci, cgo and c2r. What is written over is in no event, so not evaluated, as gcc has it
+(c-left-3-1223); cgo names the locals only such a value names, in its statements too, in a `_ = x`, Go refusing a variable not used. A range's
+value stands in a leaf an element and is evaluated once in C: `held-values` names those with effects, and those read again past another
+element's effect (`{[0 ... 2] = x, [1] = (x = 5)}` is 1 5 1), and each raiser binds them: cgo at the first leaf, c2r in a `let` before the
+literal, with the values before it. Fixture `c-init-once.c`, for both, fault `range-reread`. Refused by name: a designator into a string, one into a static object's constant compound literal (gcc keeps
+the rest of it), and in c2r a string literal for a flexible array member (printed as an empty one before). The values left come in the
+order of their places, gcc's one rule (doc/c/SPEC.md), which Rust's and Go's literals have too: c2r's refusal of effects out of the
+members' order and cgo's values bound first are gone. Fixture `c-inits.c`, for both; test/core/cfacts.ae's `fills`, whose mutants are of both texts.
+
+*What stays in c2r, against the list prepared for this step*: `ct` (it keeps an enumeration, which `ctype` reads as its type);
+`vla-type?` (the outermost level alone, `vm-type?` asks of every level); `owned-cases` and `case-pats` (the text's order, and not into a
+statement expression; `own-cases` answers in lists of labels that stand together); `/ % << >>` of `fold-int`; `fn-refs` and `obj-refs`
+(none under an unevaluated operand, a block's extern too: another question than `file-obj-refs`').
 
 #### 15.7.1 The pointer parameters, for the reference rungs (K2-Q8 (a); cfacts-1222, 2026-12-22)
 
@@ -7172,7 +7198,7 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
 1. *A cleanup* (`cleanup`, `cleanup-scope`, `cleanup-exit`): K3-D20.
 2. *An object aligned over its type*, a static or a local (a static was refused by name; a local's alignment was dropped without a
    word) (`over-align`): K3-D21.
-3. *A designated initializer whose values have effects* (o) (`desig-order`): K3-D22.
+3. *A designated initializer whose values have effects* : K3-D22.
 4. *An asm operand that is a constant under a register's constraint* (`"r" (3 * 8)`, an enumerator): written by the shim, of its own
    type (`asm-const`).
 5. *An inline function whose asm takes a parameter as an immediate* (`rip_rel_ptr`, `__static_cpu_has`) (`imm-wrapper`): K3-D23.
@@ -7236,8 +7262,8 @@ What each file gives, before and after, and what the boot runs of it: K3-BRIEF �
   bytes in C, 96 in Rust), so where Rust's object is longer and its section is named and none of `.data`, `.bss`, `.rodata`,
   `.ref.data`, `.init.data`, `.init.rodata` or their `..` kin, the unit is refused by name.
 - **K3-D22, a designated initializer with effects.** C17 6.7.9 p23 leaves the values' order open. (a) In an object alone the members'
-  order, which Rust's literal evaluates and gcc's object takes in the fixture; in a hosted program only where the list's order is the
-  members', since ci takes the list's; (b) temporaries in the list's order, which is not gcc's here. *Recommended and taken: (a).*
+  order, which Rust's literal evaluates and gcc's object takes in the fixture; in a hosted program too since cfacts-3-1223, ci now
+  taking gcc's order (doc/c/SPEC.md; the fault `desig-order` went with the refusal); (b) temporaries in the list's order, which is not gcc's here. *Recommended and taken: (a).*
 - **K3-D23, an asm immediate that is a parameter.** gcc compiles such a function only where it is inlined with a constant, so a wrapper
   of it is refused ("impossible constraint"). (a) A shim function for each call's constants, `c2r_imm_U_NAME_K`, an integer or the
   address of an object or function the shim names; any other argument refused by name; (b) the calling function whole in the shim.
@@ -7366,6 +7392,7 @@ that the judges refuse.
    ieee/20041213-1.c: `extern double sqrt (double) __asm ("sqrtf")`.
    - c2r ignores the label, and so does ci: its builder reads no :c/asm-label, so both call sqrt.
    - c2r's run is therefore ci's. The gap is ci's (gcc calls sqrtf) and is left to the C crop.
+   - Closed since (c-left-3-1223): ci links by the label's symbol (doc/c/SPEC.md); c2r and cgo refuse such a use by name.
 
 **Decisions** (each built on its recommended option; 226-D1 to D3 confirmed as built by the user, 2026-12-22 19:30 to 19:44 UTC):
 
@@ -7698,8 +7725,12 @@ Faults found beside other slices; each printed right or refused by name:
   looked through, and one literal is given its C type. Fixture c2r-lit-ops.c; controls `lit-ops`, `lit-bare`.
 - **A symbol that is not the name's.** Refused c2r-symbol: a use of an extern under an asm label (`extern int y __asm__("x")`), a
   use of the name a definition's label takes, a weak object or function that neither the unit nor musl defines (`&w ? .. : ..`), an
-  external definition under a label in a linked unit. ci reads no label. A weak declaration of a name musl defines prints as a
-  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`.
+  external definition under a label in a linked unit. ci reads the label since c-left-3-1223. A weak declaration of a name musl defines prints as a
+  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`. cgo leaves to ci, by name, a function that names such a
+  function or object or is one (`strnlen of the asm label my_strnlen`): it finds them by the C name, and called another. Fixture
+  test/c/run/asm-label.c, whose run differs with CGO_FAULT=asm-label.
+  The address of a weak function the link finds nowhere is 0 in cgo's text as in ci's program (it was its id's, so `if (f)` was folded
+  true and the call died): test/c/run/weak-undefined.c, CGO_FAULT=weak-null.
 - **A definition musl's own members call** (a program's `setitimer`, which musl's `alarm` calls). By ELF's rule in a static link the
   program's definition is the one the archive's member reaches, and gcc -static and ci both answer so; a private Rust item left it musl's.
   c2r reads musl's index (`libc-takes`): such a definition is `extern "C"` under its symbol and the program is linked statically
@@ -17361,7 +17392,10 @@ A dump is read (Clojure's reader), lowered, printed, and the text judged:
 A dump that is not judged is **refused** and counted by class: `effects` (§23.2), `loc` (a node carrying a location map,
 `--loc`'s dumps), `shape` (a node the table does not know), `lower` (any other refusal of the lowering), `not-read`,
 `not-typed` (the typer's error form), and in the driver `no-dump` (the typer gives no Lambda: an error, no `.ml` source, a
-unit it needs). A refusal is no failure; a failure is any step above.
+unit it needs). A refusal is no failure; a failure is any step above. The driver (bin/lib/core/judged.bash, for Haskell §27.3, Python
+§26 and Go §25 too) fails the run on what is no refusal by name: a row `lower` or `not-read`, a typer stopped by its time limit or by
+an exception not its own type error (`crash`; so is what Go's checker or printer throws and does not name itself), Python's
+`invalid`, a listed unit with no row or two, and a run with no unit equal; --record writes nothing then.
 
 **The sample and the controls** (`bin/core-kernel ocaml-sample`): test/core/kernel/ocaml_sample.ml (variants, floats, curried
 and partial applications, letrec, string and variant matches, a static catch, exceptions, refs, for and while, Int64, Int32 and
@@ -17392,7 +17426,8 @@ boundary programs' keys regenerated (`bin/core-kernel bound-gen`).
   order.txt, then the others with Testing): **72 units, 71 equal byte for byte, 0 failed, 1 refused (effects:
   Stdlib__Effect)**; 61,795 operations; 9.9 s and 11.4 s, peak RSS 0.88 GB and 1.02 GB (GOMEMLIMIT 2GiB, GOMAXPROCS 2).
 - **The testsuite** (the run corpus's plain programs, §23.6 CR11-O13: 271), `bin/core-kernel ocaml --testsuite --step 3`:
-  91 programs, 89 typed (no-dump 2: tool-lexyacc/chars has no `.ml`, typing-labels/mixin2 the typer refuses); **89 units, 77
+  91 programs, 89 typed (no-dump 2: tool-lexyacc/chars has no `.ml`, typing-labels/mixin2 the typer refuses: an escaped `Unify`,
+  a fault of the typer, as ocamlc takes the program; the driver says `crash` since 2026-12-23); **89 units, 77
   equal byte for byte, 0 failed, 12 refused (effects)**; 53,460 operations; 318 s in all (the typer about 3.3 s a program, the
   judge 19 s for the 89), peak RSS 1.24 GB. `--step 10`: 28 programs, 27 units, 24 equal, 3 effects, 1 no-dump, 85 s.
 - The calls of oi's table (`core.fn-ref`): 1,135 of the testsuite slice's 53,460 operations, 1,441 of the stdlib's 61,795.
@@ -26732,7 +26767,7 @@ A block is worked on as its expression trees: each value's operation under the o
 | `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached |
 | `sink` | a slot written once and read once: the value at its read, when nothing evaluated between conflicts with it and the read is not in a branch or a loop |
 | `dead` | a value nothing uses, an operand kept for its effect alone, a store to a slot nothing reads, a store written over before it is read, empty branches, scopes in scopes |
-| `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s. Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
+| `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s, none inside a returned value or a condition (a statement expression's: it would be the caller's, sx-inline.core; c-left-3-1223). Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
 
 The first step's list: inline, dead, forward, fold, dead, sink, forward, fold, dead, sink. The second step adds `promote`, `cse` and
 `inline-untraced` (§34.9) and gives the default list its present form (§34.10).
