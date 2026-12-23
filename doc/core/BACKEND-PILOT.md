@@ -124,6 +124,46 @@ same operation, which raises the evaluator's error exactly as the evaluator does
   window natively (crt's rule: it faults, or it is the initializers' write before `Seal`).
 - **The rest**: anything the evaluator would trap on that the pilot cannot test is outside the subset (refused).
 
+### 5.1 A known place: its window's test alone (native-known-window-1223)
+
+A load or a store whose place the emitter knows is tested in its own window alone: no chain of the others, no read-only test
+after them. The window's test stays, and it is the run-time window's; a miss is the operation's step, as any access outside the
+windows (§5). So a known place decides only which test is emitted, never a result.
+
+- **Known** (`arbace.kernel.native/known-accesses`, a pass over a function's operations): the address is one SSA value made by
+  `flat.frame {:offset K}` (this activation's frame: the stack's window) or `flat.global` of a plain static (`flat.static`, not
+  placed at an address, no alias, not thread-local: the data's window, or for a load of a read-only one the read-only data's),
+  offset by `flat.offset`s by constants; its offset and offset plus width within [0, the frame's or the static's size] as exact
+  integers, so that no sum wraps. Widths of 1, 2, 4 and 8 bytes (`ld`, `st`, `fld`, `fst`); the wide ones keep the chain.
+- **Never known**: an address through a variable (`place.get`: a parameter, which may be another activation's frame, or a value
+  set from two origins), a loaded value, a region's argument or a call's result; a store into a read-only static (its step
+  traps, or is the initializers' write).
+- **The data's two windows**: a static's slab is the data window's to begin with, but `cover` may give a slab of statics past the
+  first one the heap's window (§25.3), so a known static is tested in the data's window, then the heap's.
+- **mprotect and munmap**: crt's `Protect` makes a slab whose protection changes a new one, and after every call's step
+  (`memWindows.set`) a window whose slab the memory no longer has is set again, a read-only slab never a writable window. So a
+  store into a plain static whose page was made read-only misses its window and is the step, which raises SIGSEGV
+  (native-known.c's run m).
+- **Proofs** (`bin/core-kernel native-sample --only known`): native-known.c's known accesses, either ISA's and with the
+  allocator, against their record; each image smaller than the chain's (`emit --no-known`); the runs native as the evaluator (m:
+  mprotect; r: the read-only static; h: a page mapped first, so that `cover` moves the data's slab to the heap's window and the
+  known stores land through the second test, read back by the chain; u: a page of the static unmapped and mapped fresh at its
+  place, a known load reading its 0); and a control for each rule: `--known-any-offset`, `--known-wrap`, `--known-params`,
+  `--known-slots`, `--known-any-static` (each a list not the record's), `--known-size-only` (no run-time window: m's store lands,
+  u's load reads the old byte), `--known-ro-store` (r's store lands), `--known-delta-skew` and `--known-delta-skew1` (a data
+  window's test with the other's delta: h's run, and the run with no argument, fault) and `--known-one-data` (no second test: h's
+  stores step).
+- **Measured** (2026-12-23, arm64, the host's load average about 25, `--no-known` against the default, the same unit and the
+  same emitter): C's kept unit (c-diff-kept.c's, SPEC §50: 379 functions, 1236 accesses known) 256,975 words to 237,255 (-7.7%)
+  without the allocator, 274,324 to 235,670 (-14.1%) with it (`--regs loop`); its run, each output compared with kept.out's 1809
+  bytes and 14 steps in each image (no known access missed), best and median of 11 interleaved runs, the unit's reading
+  included: without the allocator 889 and 1218 ms to 823 and 1086, with it 1143 and 1567 ms to 851 and 1224. A managed unit,
+  WebAssembly's array_copy.wast as wasm-flat raises it (532 functions, 363 accesses known: its linear memory's through computed addresses, never
+  known): 231,453 words to 226,326 (-2.2%), 8 steps each; its run prints nothing, so no time is compared by its output.
+- **Threads, a limit**: a program that starts a thread runs its calls as their steps (native calls off), and no proof here runs a
+  known access on a second thread's stack (its first window, §25.3). The window test there is the run-time one too, so a miss is
+  the step, but the known path is not measured in a threaded program.
+
 ## 6. Where the templates come from
 
 Each table operation's code is its body read a third time: the kind's body (`flat/bodies`) expanded (`flat/expand`), its static
@@ -3713,7 +3753,10 @@ bodies are no units of the core: they are Go over `math/big`. The rounding direc
 the machine's own types, so `fesetround` and `fetestexcept` see one environment. Against gcc's own operations (libgcc's),
 300000 random operands in each of the four rounding directions: no difference in value or flags. The same file
 divides and multiplies wide integers for arm64 (20000 random pairs a width, against gcc: no difference), and converts between the x87's format and
-integers of more than 128 bits.
+integers of more than 128 bits. The x87's converts to a type of 64 bits or fewer by gcc's table for x86-64, binary128 by libgcc's widths, 32 or 64
+(doc/c/SPEC.md §13.1; `sf_fix`: that width, then the type's low bits; a `_BitInt(N)` of binary128 always 64: doc/core/SPEC.md §12.4), and the x87's to 128 bits
+by libgcc's own arithmetic (`sf_fix128`), on both machines but x86-64's own `fistp`: `test/core/exe/fix.c`, gcc's answers. Until op-corners-1223 the conversion
+saturated at the type's own width (`(signed char)300.7L` was 127 on arm64 and 44 on x86-64), and x86-64 refused `(__int128)` of a long double.
 
 Decimal floating point stays refused by name.
 
@@ -4709,7 +4752,8 @@ To seal is to check: every function goes through its ISA's check (corecheck) onc
 their SHA-256, copies the code into its region and checks nothing again: a refused function is refused by the reason in its record, the others' native
 entries are filled at once, with no armed entry (§25) on the way.
 
-**Whose check.** The identity is the digest of the printed Go of the decoders, the checks and coreflat, and of the toolchain
+**Whose check.** The identity is the digest of the printed Go of the decoders, the checks, coreread and coreflat, of ci and crt (the runtime the code runs over;
+P120 as changed), and of the toolchain
 (`arbace/corecheck.Identity`, set by `flat-build`), with the build's mode (R15's rule asks it). A program whose check has another identity reads the instructions' part too and checks each function at its first entry, as a text image's; one with no named check seals nothing and takes no seal. The
 report's first line says which: `sealed`, or `unsealed` with the other's name. The drivers that seal run with `--native-sealed-only`: an image that would be checked again,
 or a text one, is refused by name.
@@ -4772,12 +4816,13 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 | sealed; its text; its run and its trap; what the load checked | the text byte for byte, the evaluator's runs, nothing checked, no more steps than on the text (an alias's entry) |
 | a word that is not its form's | refused when sealed, by the decoder's reason; at a load refused by it, the evaluator's body run |
 | a function with one integer register more than its command | refused when sealed: "registers" |
-| the check's identity in the header | the digest of the sources in `.tmp/core-flat/go`, computed again; a byte more in any of the four packages gives another |
+| the check's identity in the header | the digest of the sources in `.tmp/core-flat/go`, computed again; a byte more in any of the seven packages gives another |
 | the text's SHA-256 and the emitter's key | in the report's line; another text, another key, none, and a key of another text each refused by name; the key the same when emitted again, another with a flag, none with no stamp |
 | sealed by a check of another name | 23 functions checked at first entries, the bad one refused there; `--native-sealed-only` refuses the image, and a text one |
 | a byte of the code changed under the seal | refused by name; with the seal not asked (`--native-seal-asked off`) it runs, and the judge rejects the run |
 | a byte of the instructions' part changed | refused where that part is read |
 | a byte changed in each of the header's six fields after the lengths, in the functions' table (its first record and its last), in the strings (first and last) | each refused by name |
+| a text image with any one of its exits' lines lost, a function's index changed, cut at a function's end, or without its last line | each refused by name before it is read (§35.10) |
 | a file one byte short or one long; an image sealed into its own text; another unit; an image sealed with a unit not its own; a text that would not come back; no check linked | each refused by name, nothing written |
 
 ### 35.7 Decisions (CR12-P117 to CR12-P122; none ruled)
@@ -4800,6 +4845,8 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 > `ARBACE_CODE_STAMP` inherited from the caller is not of these sources. The run then goes on, and `--native-of` asks the text alone.
 >
 > **CR12-P120. The check's identity.** (a) flatrun's whole key. (b) The digest of what decides a verdict. Built: (b): a change of ci or crt leaves the seals good.
+> Changed (sealed-read-1223, the coordinator, not ruled by the user): ci and crt are in it. The emitted code is made for ci's frames and crt's calls, so an image kept across a change of
+> theirs passed as sealed and would have run over another layout. No driver keeps one; the cost is a check again after such a change.
 >
 > **CR12-P121. The unit.** (a) Loaded whole, as the evaluator loads it: a short program is then never faster natively. (b) Sealed with the image, a body built at its first need. Built: (b).
 >
@@ -4872,3 +4919,13 @@ before are refused as unsealed and are sealed again.
 - The initializers of constants as data in the sealed image: 9.8 MB of samples/io's text are parsed at each load.
 - hsi's library is the largest part of quintet's start; it is not a unit of the core.
 - Nothing here was timed or run on arm64.
+
+### 35.10 A text image's last line (sealed-read-1223)
+
+A binary image is asked its hashes before a table of it is read; a text one was read as it stood. Of native-entry's 123 exits' lines, each lost in its
+turn, 88 runs were right, 10 gave another output, 19 a fault, 5 a panic of Go's and one no end; an index of a function made 1,900,000,000 asked for 15 GB.
+So the emitter ends the text with `sha256 HEX`, the SHA-256 of the lines before it (`arbace.kernel.native/digested`, the templates' images too), and the
+loader asks it, after the header's line and before any other (`textHeld`, for a run, a check and a seal). `--native-text` writes the line again. An image
+without it, an earlier emitter's too, is refused by name; the header's numbers stay. A control that edits a text by hand gives it its line again
+(`nat_digest` in bin/core-kernel). To refuse every text image was the other way: the rows of native-sample, `core-kernel native` and c-diff run texts.
+

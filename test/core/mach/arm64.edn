@@ -96,6 +96,21 @@
   (nz8 t) (mul u64 (and u64 (or u64 (or u64 (or u64 t (shr u64 t 4)) (shr u64 (or u64 t (shr u64 t 4)) 2))
                                 (shr u64 (or u64 (or u64 t (shr u64 t 4)) (shr u64 (or u64 t (shr u64 t 4)) 2)) 1))
                          0x0101010101010101) 0xff)
+  ;; (CRS23 mach-real-arm64, zlib's slide_hash and musl's memrchr) the 16-bit lane at bit K of a D; uqsub of four such lanes (n - m, else
+  ;; 0); a 32-bit lane narrowed to 16 bits, saturated; the two 32-bit lanes of a D narrowed into 32 bits; cmeq of two 32-bit lanes;
+  ;; zip of the low 32 bits of two D's, by halves and by bytes; the greater of a D's two 32-bit lanes (umaxp); tbl's byte at bit K of X,
+  ;; from the table T (0 for an index past it)
+  (l16 x k) (and u64 (shr u64 x k) 0xffff)
+  (uqs16 a b k) (shl u64 (if (gt u64 (l16 a k) (l16 b k)) (sub u64 (l16 a k) (l16 b k)) 0) k)
+  (uqsub16 a b) (or u64 (or u64 (uqs16 a b 0) (uqs16 a b 16)) (or u64 (uqs16 a b 32) (uqs16 a b 48)))
+  (sat16 x) (if (gt u64 x 0xffff) 0xffff x)
+  (uqxtn32 x) (or u64 (sat16 (cv u32 x)) (shl u64 (sat16 (shr u64 x 32)) 16))
+  (eq32 x y) (or u64 (if (eq u32 (cv u32 x) (cv u32 y)) 0xffffffff 0) (if (eq u64 (shr u64 x 32) (shr u64 y 32)) 0xffffffff00000000 0))
+  (zip16 a b) (or u64 (spread16 a) (shl u64 (spread16 b) 16))
+  (zip8 a b) (or u64 (spread8 a) (shl u64 (spread8 b) 8))
+  (pmax32 x) (if (gt u32 (cv u32 x) (cv u32 (shr u64 x 32))) (cv u32 x) (shr u64 x 32))
+  (tb t x k) (shl u64 (if (lt u64 (and u64 (shr u64 x k) 0xff) 16) (lane-get t 8 0xff (cv u32 (and u64 (shr u64 x k) 0xff))) 0) k)
+  (tbl8 t x) (or u64 (or u64 (or u64 (tb t x 0) (tb t x 8)) (or u64 (tb t x 16) (tb t x 24))) (or u64 (or u64 (tb t x 32) (tb t x 40)) (or u64 (tb t x 48) (tb t x 56))))
   (bytemask k) (or u64 (or u64 (or u64 (mul u64 (bit k 0) 0xff) (mul u64 (bit k 1) 0xff00))
                                (or u64 (mul u64 (bit k 2) 0xff0000) (mul u64 (bit k 3) 0xff000000)))
                        (or u64 (or u64 (mul u64 (bit k 4) 0xff00000000) (mul u64 (bit k 5) 0xff0000000000))
@@ -510,6 +525,10 @@
   (row ["BITv16i8"] [x q n m] (set x (join (xor u64 (hi q) (and u64 (xor u64 (hi q) (hi n)) (hi m))) (xor u64 (lo q) (and u64 (xor u64 (lo q) (lo n)) (lo m))))))
   (row ["BIFv16i8"] [x q n m] (set x (join (xor u64 (hi q) (and u64 (xor u64 (hi q) (hi n)) (not u64 (hi m)))) (xor u64 (lo q) (and u64 (xor u64 (lo q) (lo n)) (not u64 (lo m)))))))
   (row ["UMOVvi32_idx0"] [d a _] (set d (cv u32 (lo a))))
+  ;; lane 0 of a byte, a half or a word into a general register, as LLVM writes it apart from the other lanes (mach-auxv-1223: musl's
+  ;; sysconf): UMOV zero-extends, SMOV sign-extends to the W or the X it names
+  (rows [T] {"UMOVvi8_idx0" [u8] "UMOVvi16_idx0" [u16] "SMOVvi8to32_idx0" [i8] "SMOVvi8to64_idx0" [i8] "SMOVvi16to32_idx0" [i16]
+             "SMOVvi16to64_idx0" [i16] "SMOVvi32to64_idx0" [i32]} [d a _] (set d (cv T (lo a))))
   (row ["UMOVvi32"] [d a i] (set d (lane-get a 32 0xffffffff i)))
   (row ["UMAXv4i32"] [d n m] (set d (join (umax32 (hi n) (hi m)) (umax32 (lo n) (lo m)))))
   (rows [W M] {"SHLv8i16_shift" [0xffff 0x0001000100010001] "SHLv4i32_shift" [0xffffffff 0x0000000100000001]} [d n k]
@@ -540,6 +559,19 @@
   (row ["ZIP1v2i64"] [d n m] (set d (join (lo m) (lo n))))
   (row ["CMTSTv8i8"] [d n m] (set d (nz8 (and u64 n m))))
   (row ["CMTSTv16i8"] [d n m] (set d (join (nz8 (and u64 (hi n) (hi m))) (nz8 (and u64 (lo n) (lo m))))))
+  ;; ---- the rows zlib needs (CRS23 mach-real-arm64; its census): uqsub of 4h and 8h, uqxtn and uqxtn2 of 4s, cmeq of 4s, zip1 and zip2 of
+  ;; 8h and 16b, tbl of one 16b, umaxp of 4s. QC, FPSR's saturation bit, is not held (no FPSR flag is; crs23-fpsr)
+  (row ["UQSUBv4i16"] [d n m] (set d (uqsub16 n m)))
+  (row ["UQSUBv8i16"] [d n m] (set d (join (uqsub16 (hi n) (hi m)) (uqsub16 (lo n) (lo m)))))
+  (row ["UQXTNv4i16"] [d n] (set d (or u64 (uqxtn32 (lo n)) (shl u64 (uqxtn32 (hi n)) 32))))
+  (row ["UQXTNv8i16"] [x q n] (set x (join (or u64 (uqxtn32 (lo n)) (shl u64 (uqxtn32 (hi n)) 32)) (lo q))))
+  (row ["CMEQv4i32"] [d n m] (set d (join (eq32 (hi n) (hi m)) (eq32 (lo n) (lo m)))))
+  (row ["ZIP1v8i16"] [d n m] (set d (join (zip16 (shr u64 (lo n) 32) (shr u64 (lo m) 32)) (zip16 (lo n) (lo m)))))
+  (row ["ZIP2v8i16"] [d n m] (set d (join (zip16 (shr u64 (hi n) 32) (shr u64 (hi m) 32)) (zip16 (hi n) (hi m)))))
+  (row ["ZIP1v16i8"] [d n m] (set d (join (zip8 (shr u64 (lo n) 32) (shr u64 (lo m) 32)) (zip8 (lo n) (lo m)))))
+  (row ["ZIP2v16i8"] [d n m] (set d (join (zip8 (shr u64 (hi n) 32) (shr u64 (hi m) 32)) (zip8 (hi n) (hi m)))))
+  (row ["UMAXPv4i32"] [d n m] (set d (join (or u64 (pmax32 (lo m)) (shl u64 (pmax32 (hi m)) 32)) (or u64 (pmax32 (lo n)) (shl u64 (pmax32 (hi n)) 32)))))
+  (row ["TBLv16i8One"] [d t i] (set d (join (tbl8 t (hi i)) (tbl8 t (lo i)))))
   (row ["SSHRv2i64_shift"] [d n k] (set d (join (shr i64 (shr i64 (hi n) 1) (sub u64 k 1)) (shr i64 (shr i64 (lo n) 1) (sub u64 k 1)))))
 
   ;; ---- barriers and hints: a DMB or DSB of loads is an acquire fence, of stores a release one (stronger than they need), else full
