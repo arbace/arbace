@@ -17,6 +17,11 @@
 
 (def refuse m/refuse)
 (def ^:dynamic *mutant* "A deliberate fault of the lowering (the controls'), a keyword, or nil." nil)
+(def ^:dynamic *streamed*
+  "Whether `program` leaves its functions' code to be made one at a time (CRS23 mach-real-arm64: a whole real program's code is never
+  held): its :commands then hold :codes where the functions' code commands stand, and :codes is a function of no arguments whose lazy
+  sequence makes each in turn, a refusal met when it is made. Else they are made at once, in their place."
+  false)
 (def ^:dynamic *through*
   "Whether the program is read as one that jumps through a register, its functions' addresses taken (`functions`): a program with signal handlers, which
   the judge calls through `mach$at`." false)
@@ -1374,7 +1379,9 @@
           (binding [*g* {:state state :offset offset :fn number :kept kept :threads threads :yields (or yields (constantly false)) :shared shared}]
             (let [us (undefined-summaries insn fs flows sums)
                   flows (with-traps insn flows (reduce into #{} (for [e es] (:sites (undefined-at insn fs (flows e) sums us e true)))))
-                  codes (vec (for [e es] (function t insn fs sums (flows e) e)))]
+                  ;; streamed (*streamed*): each function's code made when :codes is walked, the analysis above all done first
+                  one (bound-fn [e] (function t insn fs sums (flows e) e))
+                  codes (if *streamed* [:codes] (mapv one es))]
               {:commands (vec (concat [(list 'static state (offset :end) 16 (if (and threads (not= *mutant* :state-shared)) 2 0))]
                                       ;; the last thread past a place where another may have run (§44.11): a word all threads share
                                       (when threads [(list 'static shared 8 8 0)])
@@ -1390,6 +1397,7 @@
                                         [(list 'code at 1 0 0 0 0 ['(pi 0)]
                                                (list 'do (conj (vec (concat (switched) (for [e es :when ((:candidates fs) e)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))])))))
                                                                (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
+               :codes (when *streamed* (fn [] (map one es)))
                :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs)) :protects protects :signals signals :entries es :sums sums :threads threads
                ;; whether a call that may be clone's has a number not known where it is (§44.11)
                :clone-unknown (boolean (some :clone-unknown (for [[_ b] (:bodies fs) a b] (insn a))))
