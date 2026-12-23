@@ -137,6 +137,7 @@
    :sts (ArrayList.)          ; L -> [:obj key] | [:n size align ro name] | [:str n esize hex]
    :anon (atom 0)             ; anon-static's count outside an item
    :entries (HashMap.)
+   :convs (ArrayList.)        ; N -> [L SLOT DECLARED]: a call's width the link decides (call-conv, ?yN)
    :weak-fns (java.util.HashSet.)}) ; the Ls of the weak functions whose address is taken (fn-addr)
 
 (defn- item-ref!
@@ -652,6 +653,24 @@
       (when (some? v)
         (with-types (chk/fix-val v (if *fix-bits* {:k :bitint :n (long *fix-bits*) :u (not (second (chk/int-bits ut)))} ut) true))))))
 
+(defn- snan-quieted
+  "The floating node n, converted to another format: a constant signaling NaN quieted, a negated one too, as gcc folds it (no
+  flag; no fraction but encode_ieee's bit for a zero one is the payload 0, unless nan-node marked it as the source's), any other
+  node itself."
+  [n]
+  (let [[h b] n x (if (= 'f h) (long b) 0) frac (bit-and x 0xfffffffffffff)]
+    (cond
+      (= 'fneg h) (let [q (snan-quieted b)] (if (identical? q b) n (list 'fneg q)))
+      (and (= 0x7ff (bit-and (unsigned-bit-shift-right x 52) 0x7ff)) (pos? frac) (not (bit-test x 51)))
+      (list 'f (bit-set (if (and (= frac 0x4000000000000) (not (:payload (meta n)))) (bit-clear x 50) x) 51))
+      :else n)))
+
+(defn- may-signal?
+  "Whether the value of the floating node n may be a signaling NaN: not a constant (snan-quieted has it), a conversion's or an
+  operation's result (each quiets its own)."
+  [n]
+  (let [[h a] n] (case h (f r32 r16 i2f w2f fbin) false fneg (may-signal? a) true)))
+
 (defn conv
   "The node x converted to type t."
   [x t]
@@ -676,15 +695,21 @@
         ;; to _Float16 through the double, exact for every integer whose binary16 is finite (|x| < 65520 < 2^53)
         [:i :f] {:k :f :t t :n (if (f16? t) (list 'r16 (list 'i2f (ity ft) 0 n)) (list 'i2f (ity ft) (if (f32? t) 1 0) n))}
         [:f :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'f2i (ity t) n)})
-        [:f :f] {:k :f :t t :n (cond (and (f16? t) (not (f16? ft))) (list 'r16 n)
+        [:f :f] {:k :f :t t :n (cond (and (not= (fty t) (fty ft)) (not (identical? n (snan-quieted n)))) ; two names of one format: no conversion
+                                     (:n (conv (assoc x :n (snan-quieted n)) t))
+                                     (and (f16? t) (not (f16? ft))) (list 'r16 n)
                                      (and (f32? t) (not (f32? ft)) (not (f16? ft))) (list 'r32 n)
+                                     ;; to a wider format the value is the slot's; the conversion quiets a signaling NaN (Annex F,
+                                     ;; gcc's cvtss2sd), where the node may hold one
+                                     (and (f32? ft) (not (f32? t)) (may-signal? n)) (list 'r32 n)
+                                     (and (f16? ft) (not (f16? t)) (may-signal? n)) (list 'r16 n)
                                      :else n)}
         [:i :w] {:k :w :t t :n (list 'i2w (wty t) (ity ft) n)}
         [:w :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)})
         [:w :w] {:k :w :t t :n (if (= (wty t) (wty ft)) n (list 'w2w (wty t) (wty ft) n))}
         ;; rounded once (queue 522): mode 0 double, 1 float, 2 _Float16
         [:w :f] {:k :f :t t :n (list 'w2f (wty ft) (cond (f32? t) 1 (f16? t) 2 :else 0) n)}
-        [:f :w] {:k :w :t t :n (list 'f2w (wty t) n)}
+        [:f :w] {:k :w :t t :n (list 'f2w (wty t) (snan-quieted n))}
         ;; a vector cast to a vector or a scalar of its size, or a scalar to a vector: its bits (GNU's rule)
         [:m :m] (assoc x :t t)
         [:m :i] (if (vec-type? ft)
@@ -708,6 +733,15 @@
                     {:k :m :t t :n (list 'seq [(list 'ei (list 'zero tmp (size-of t))) (list 'ef (list 'fst (fty (:t m)) tmp n))] tmp)})
                   (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t)))
         (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t))))))
+
+(declare native-call)
+
+(defn- operand
+  "The floating node x converted to the type t of an operation that quiets its operands itself (an arithmetic one) or looks at
+  the value alone (a comparison, which raises FE_INVALID of a signaling NaN in an executable; ci's raises none, SPEC §12.4's named
+  limit): no node for a conversion to a wider format."
+  [x t]
+  (let [c (conv x t)] (if (and (= :f (:k x) (:k c)) (or (f32? (:t x)) (f16? (:t x))) (not (f32? t)) (not (f16? t))) (assoc c :n (:n x)) c)))
 
 (defn- complex? [t] (= :complex (:k (under t))))
 
@@ -1903,7 +1937,7 @@
   [op a b ot]
   (if (complex? ot)
     (carith op a b ot)
-  (let [a (conv a ot) b (conv b ot) o (op-sym op)]
+  (let [a (operand a ot) b (operand b ot) o (op-sym op)]
     (case (kind ot)
       :i {:k :i :t ot :n (list 'bin o (ity ot) (:n a) (:n b))}
       :f (if (#{"add" "sub" "mul" "div"} o)
@@ -1931,7 +1965,7 @@
               [pa ar ai] (cparts (conv a ot)) [pb br bi] (cparts (conv b ot))
               eq (list 'and (part-eq ar br) (part-eq ai bi))]
           {:k :i :t chk/t-int :n (list 'seq (vec (concat pa pb)) (if (= o "eq") eq (list 'lnot eq)))})
-       (let [a (conv a ot) b (conv b ot)]
+       (let [a (operand a ot) b (operand b ot)]
         {:k :i :t chk/t-int
          :n (case (kind ot)
               :i (list 'cmp o (ity ot) (:n a) (:n b))
@@ -2997,7 +3031,9 @@
       (q128? t) (list 'w "q128" (hex (.or (.shiftLeft (biginteger 0x7fff) 112) (frac 112))))
       ;; float's and _Float16's NaN as the double whose fraction's top bits are theirs (crt's narrowing keeps them)
       :else (let [[f sh] (cond (f32? t) [23 29] (f16? t) [10 42] :else [52 0])]
-              (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))))))
+              ;; :payload: its bits may be those of a payload 0 (snan-quieted)
+              (with-meta (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))
+                         {:payload (pos? (.signum (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE (int (dec f))) BigInteger/ONE))))})))))
 
 (defn- builtin-return?
   "Whether the statement s is a call of __builtin_return (one argument)."
@@ -3121,6 +3157,13 @@
          :n (seq-node-eff (into pre (concat (mapv #(effect (ex %)) (rest (rest args)))
                                             [(list 'ei (list 'st "u64" a (list 'i va-offsets)))]))
                           (list 'vastart (va-cursor a)))})
+      ;; the sign bit alone, of any value: the operand of a float type as it stands, no conversion that raises for a signaling NaN
+      ("__builtin_signbit" "__builtin_signbitf")
+      (let [x (ex (first args)) ft (= nm "__builtin_signbitf")
+            x (cond (and (= :f (:k x)) (or (f32? (:t x)) (f16? (:t x)))) x
+                    ft (conv x chk/t-float)
+                    :else (conv x chk/t-double))]
+        (native-call nm [(list 'af (:n x))] chk/t-int))
       "__builtin_va_end" {:k :v :t chk/t-void :n (effect (ex (first args)))}
       ;; the 24 bytes of s's tag to d's: into a va_list parameter, the caller's va_list (va4.c)
       "__builtin_va_copy" (let [d (ex-as (first args) :i) s (ex-as (second args) :i)]
@@ -3194,9 +3237,7 @@
        "__builtin_isunordered")
       (let [[a b] args
             ot (with-types (chk/usual (promoted (res-of a)) (promoted (res-of b))))]
-       (when-not (and (= nm "__builtin_isunordered") (not= :w (kind ot))) ; of doubles: the native
-      (let [xa (ex a) xb (ex b)
-            fa (:n (conv xa ot)) fb (:n (conv xb ot))]
+      (let [xa (ex a) xb (ex b)]
        (if (= :w (kind ot))
         ;; a software format (queue 522): quiet, so ordered only after both compare equal to themselves (== raises nothing)
         (let [[ea ha] (held (conv xa ot)) [eb hb] (held (conv xb ot))
@@ -3211,13 +3252,19 @@
                                      "__builtin_isgreater" (c "gt") "__builtin_isgreaterequal" (c "ge")
                                      "__builtin_isless" (c "lt") "__builtin_islessequal" (c "le")
                                      (c "ne")))))})
-        {:k :i :t chk/t-int
-         :n (case nm
-              "__builtin_isgreater" (list 'fcmp "gt" fa fb)
-              "__builtin_isgreaterequal" (list 'fcmp "ge" fa fb)
-              "__builtin_isless" (list 'fcmp "lt" fa fb)
-              "__builtin_islessequal" (list 'fcmp "le" fa fb)
-              (list 'or (list 'fcmp "lt" fa fb) (list 'fcmp "gt" fa fb)))}))))
+        ;; ordered only after both compare equal to themselves: an executable's < raises FE_INVALID for a quiet NaN, == none; each
+        ;; operand held, evaluated once (islessgreater's stood twice)
+        (let [[ea ha] (held (conv xa ot)) [eb hb] (held (conv xb ot))
+              A (:n ha) B (:n hb) c (fn [o] (list 'fcmp o A B))
+              ord (list 'and (list 'fcmp "eq" A A) (list 'fcmp "eq" B B))]
+          {:k :i :t chk/t-int
+           :n (list 'seq (vec (concat ea eb))
+                    (if (= nm "__builtin_isunordered") (list 'lnot ord)
+                      (list 'and ord
+                            (case nm
+                              "__builtin_isgreater" (c "gt") "__builtin_isgreaterequal" (c "ge")
+                              "__builtin_isless" (c "lt") "__builtin_islessequal" (c "le")
+                              (c "ne")))))}))))
       nil)))))))
 
 (defn- seq-node-eff [es e] (if (empty? es) e (list 'ei (list 'seq (vec (conj es e)) '(i 0)))))
@@ -3508,10 +3555,12 @@
                (not (chk/converted-effect? (if (and (not (identical? g a)) (effects? a)) (assoc ar :eff true) ar) t)))
       (let [x (double v)
             [rv rld] (case nm
-                       "__builtin_roundevenf" [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
+                       "__builtin_roundevenf" [(Math/rint (double (float (cond (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld)
+                                                                               (integer? v) (.floatValue (biginteger v)) :else x)))) nil]
                        "__builtin_roundevenl" (if (or (Double/isNaN x) (Double/isInfinite x))
                                                 [x nil]
-                                                (let [^java.math.BigDecimal b (if (instance? java.math.BigDecimal ld) ld (java.math.BigDecimal. x))
+                                                (let [^java.math.BigDecimal b (cond (instance? java.math.BigDecimal ld) ld (integer? v) (java.math.BigDecimal. (biginteger v))
+                                                                                    :else (java.math.BigDecimal. x))
                                                       q (.setScale b 0 java.math.RoundingMode/HALF_EVEN)]
                                                   [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
                        [(Math/rint x) nil])]
@@ -3550,6 +3599,77 @@
   (when-let [[k gnu?] (and e (= :fn (:kind e)) (not= :i (:linkage e)) (not (:no-builtin *cfg*)) (get in-place-builtins (:name e)))]
     (let [sd (:std *u*) ps (:params (under (:t e)))]
       (and (or (not gnu?) (nil? sd) (str/starts-with? (name sd) "gnu")) (= [k] (mapv #(:k (under %)) ps))))))
+
+(def ^:private narrow-itys #{"i8" "u8" "i16" "u16" "i32" "u32"})
+
+(defn fn-sig
+  "ci-call-types-1223: a function type's integer widths, as a call between units holds them: [RET [PARAM ...]], each the ity of an
+  integer type that is no pointer, else nil."
+  [ft]
+  (let [ft (under ft)
+        it (fn [t] (when (and t (= :i (kind t)) (not (ptr? t))) (let [s (ity t)] (when (or (narrow-itys s) (#{"i64" "u64"} s)) s))))]
+    [(it (:ret ft)) (mapv it (:params ft))]))
+
+(defn call-width
+  "ci-call-types-1223 (built as recommended by main, 2026-12-23, not ruled by the user): ci's call holds a value's width as the
+  x86-64 ABI does. A unit may declare a function with other integer types than the one that defines it (an IR module's i32 lowered
+  as unsigned, a library's int signed): the caller reads a narrow result at its own type (gcc reads eax at the declared type), and
+  the callee a narrow parameter at its own. SLOT :ret or a parameter's index, DECL the caller's ity there, SIG the definition's
+  fn-sig (link-sig: nil when the link takes no C definition: a native, an undefined function). The width the call converts to:
+  the caller's for a narrow result the definition does not return as it, the definition's for a narrow parameter the caller does
+  not pass as it, else \"i64\": no conversion (call-conv and conv-widths leave the call as it was). A native's widths are not
+  known here: its call is left as it was."
+  [sig slot decl]
+  (if (= slot :ret)
+    (let [d (first sig)] (if (and sig (narrow-itys decl) (not= d decl)) decl "i64"))
+    (let [d (get (second sig) slot)] (if (and d (narrow-itys d) (not= d decl)) d "i64"))))
+
+(defn- link-sig
+  "The fn-sig of the C definition the link takes for the function key: an alias followed to its target by fn-target, as the call's
+  own id is (musl's weak_alias(getc_unlocked, fgetc_unlocked), a unit's alias attribute); nil for a native, a file-scope asm's
+  function or one no unit defines. link-text's and build-program-direct's one resolution, so their texts agree."
+  [key]
+  (let [[k] (fn-target key nil)
+        c (.get ^HashMap (:chosen *p*) k)]
+    (when (and c (not (:alias c)) (not (:asm c)))
+      (or (:sig c) (when-let [e (:e c)] (when (= :fn (:kind e)) (fn-sig (:t e))))))))
+
+(defn- call-conv
+  "The width a direct call of e (its id fid) converts at SLOT (call-width): decided where the call is resolved, at the link (a fragment's
+  ?yN, link-text's subst, which drops the conversion where it is \"i64\": conv-widths) or here (build-program-direct, the link's
+  chosen function: nil for \"i64\", no conversion), so a call of equal widths keeps the text it had."
+  [key fid slot decl]
+  (if (:frag *p*)
+    (let [^ArrayList cs (:convs *p*) n (.size cs)]
+      (.add cs [(Long/parseLong (subs (name fid) 2)) slot decl])
+      (symbol (str "?y" n)))
+    (let [w (call-width (link-sig key) slot decl)]
+      (when (not= "i64" w) w))))
+
+(defn- conv-widths
+  "A fragment's item text s with each `(cv ?yN X)` decided (call-width by (width N)): `(cv \"W\" X)`, or X alone where W is
+  \"i64\". From the last to the first, so an inner one is decided before the one around it; X's end found by its parentheses,
+  string literals skipped."
+  ^String [^String s width]
+  (let [m (re-matcher #"\(cv \?y(\d+) " s)
+        found (loop [acc ()] (if (.find m) (recur (conj acc [(.start m) (.end m) (Integer/parseInt (.group m 1))])) acc))
+        close (fn [^StringBuilder b ^long from]
+                ;; the index of the parenthesis that closes the form opened before `from`
+                (loop [i from depth 0 in-str false]
+                  (let [c (.charAt b i)]
+                    (cond
+                      in-str (cond (= c \\) (recur (+ i 2) depth true) (= c \") (recur (inc i) depth false) :else (recur (inc i) depth true))
+                      (= c \") (recur (inc i) depth true)
+                      (= c \() (recur (inc i) (inc depth) false)
+                      (= c \)) (if (zero? depth) i (recur (inc i) (dec depth) false))
+                      :else (recur (inc i) depth false)))))
+        b (StringBuilder. s)]
+    (doseq [[st en n] found]
+      (let [w (width n)]
+        (if (= "i64" w)
+          (let [e (close b en)] (.deleteCharAt b (int e)) (.delete b (int st) (int en)))
+          (.replace b (int st) (int en) (str "(cv " (pr-str w) " ")))))
+    (str b)))
 
 (defn call-node [f h args r]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
@@ -3657,14 +3777,41 @@
             ;; a nested function's static chain, its parent's frame base, its hidden first argument (CS321 (a); after a hidden
             ;; result's address, which the call itself puts first)
             nf (when (and direct e (not lib)) (nested-of e))
+            ;; ci-call-types-1223: a call of a function another unit may define with other integer widths (call-width)
+            ;; an implicit declaration's call (e nil, gnu89) is one by name, as direct's
+            cc (and direct (not lib)
+                    (or (and (nil? e) nm (not (str/starts-with? nm "__builtin_")))
+                        (and e (= :fn (:kind e)) (not= :i (:linkage e)) (not (nested-of e))
+                             (not (contains? (:own-bodies *u*) (:name e))))))
+            ckey (when cc (if e (global-key e) (if (in-place-builtins nm) nm (sym-of nm))))
+            fid (when cc (second direct))
+            ;; without a prototype (an unprototyped or implicit declaration, a variadic tail) an argument is passed at its
+            ;; promoted type, which the definition's own parameter may differ from (arg-node's promotion)
+            argns (if cc
+                    (vec (map-indexed (fn [i a]
+                                        (let [pt (if (and (:proto ft) (< i np))
+                                                   (nth ps i)
+                                                   (when (< i (count args))
+                                                     (let [ra (res-of (nth args i)) at (some-> (:t ra) unq chk/decay)]
+                                                       (when (and at (= :i (kind at)) (not (ptr? at))) (with-types (chk/promote at (:bits ra)))))))
+                                              d (when (and pt (= :i (kind pt)) (not (ptr? pt))) (ity pt))]
+                                          (if (and d (seq? a) (= 'ai (first a)) (or (narrow-itys d) (#{"i64" "u64"} d)))
+                                            (if-let [w (call-conv ckey fid i d)] (list 'ai (list 'cv w (second a))) a)
+                                            a)))
+                                      argns))
+                    argns)
             argns (if nf (into [(list 'ai (chain-to (dec (long (:depth nf)))))] argns) argns)]
         (case rk
           ;; LLS21 (a), abi-punning: a call through a function pointer reads the result at the pointer's return type, as the
           ;; register holds it (gcc's code reads eax whatever the callee's own type): the callee's wider or other-signed
           ;; result is truncated to that width
-          :i {:k :i :t t :n (if (and (nil? direct) (#{"i8" "u8" "i16" "u16" "i32" "u32"} (ity t)))
+          :i {:k :i :t t :n (cond
+                              (and (nil? direct) (#{"i8" "u8" "i16" "u16" "i32" "u32"} (ity t)))
                               (list 'cv (ity t) (list 'call callee argns))
-                              (list 'call callee argns))}
+                              ;; ci-call-types-1223: a direct call's narrow result at the caller's width (call-width)
+                              (and cc (narrow-itys (ity t)) (not (ptr? t)))
+                              (let [c (list 'call callee argns)] (if-let [w (call-conv ckey fid :ret (ity t))] (list 'cv w c) c))
+                              :else (list 'call callee argns))}
           :f {:k :f :t t :n (list 'fcall callee argns)}
           :w {:k :w :t t :n (list 'wcall callee argns)}
           :v {:k :v :t t :n (list 'ecall callee argns)}
@@ -5804,14 +5951,17 @@
   "The keys (global-key's) of the functions of external linkage a unit defines that gcc emits no body of (queue 854's small round, F3), its file-scope
   declarations ds read as gcc's merge_decls leaves DECL_EXTERNAL (gcc 15.2, gcc/c/c-decl.cc:8181, :10672 and :2934): since C99 a
   definition every declaration of which is inline and none extern (C23 6.7.5); under gnu89 or the gnu_inline attribute an extern
-  inline one, unless a declaration is inline and not extern. A definition without inline is always emitted, and so is an inline one of a
-  library builtin's name since C99: gcc's own declaration of it is not inline."
+  inline one, unless a declaration is inline and not extern (gnu89: the standard's, or -fgnu89-inline's, the unit's
+  :gnu89-inline). A definition without inline is always emitted, and so is an inline one of a library builtin's name since
+  C99: gcc's own declaration of it is not inline."
   [ds std]
   (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (chk/decl-meta d)]
                                  :when (and (map? e) (= :fn (:kind e)) (= :x (:linkage e)))]
                              [(global-key e) (= 'c/defn (first d)) (boolean (:inline m)) (boolean (:extern m)) (gnu-inline? m)]))]
     (set (for [[n rs] by
-               :let [gnu (or (#{:c89 :c94 :gnu89} std) (some #(nth % 4) rs))]
+               :let [;; -fgnu89-inline and -fno-gnu89-inline (the unit's :gnu89-inline, c-options-1223) over the standard's default
+                     g89 (:gnu89-inline *u*)
+                     gnu (or (if (some? g89) g89 (#{:c89 :c94 :gnu89} std)) (some #(nth % 4) rs))]
                :when (and (some second rs)
                           (or gnu (not (library-builtin? std n)))
                           (every? (fn [[_ def in ext]] (if in (= ext (boolean gnu)) (and gnu (not def)))) rs))]
@@ -5928,8 +6078,9 @@
 (def fragment-version
   "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key). 2 since queue 854's fix round: an item's
   [:b NAME], an unimplemented builtin it calls (builtin-ref!). 3 since queue 870: :cdtors, the unit's constructors and
-  destructors (unit-cdtors)."
-  3)
+  destructors (unit-cdtors). 4 since ci-call-types-1223: :convs, the widths a call between units holds (call-conv), and a
+  function candidate's :sig (fn-sig)."
+  4)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -6273,7 +6424,8 @@
 (defn- init-order
   "The file's objects `defs` ({KEY {:cx [UNIT N] ...}}) in the order their initializers run in: the constexpr ones first, as
   declared (:cx, on them alone), since another's initializer may copy one whole (`static struct n a = {.q = cq};`) and a constexpr
-  object is declared before its use; the rest, address and arithmetic constants, in the map's order."
+  object is declared before its use; the rest, address and arithmetic constants, in the map's order. An initializer that calls a
+  function, and a copy of such a one's object, the link puts after all these (init-schedule)."
   [defs]
   (concat (sort-by (fn [[_ c]] (:cx c)) (filter (fn [[_ c]] (:cx c)) defs)) (remove (fn [[_ c]] (:cx c)) defs)))
 
@@ -6368,7 +6520,7 @@
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
                                 {:k (global-key e) :weak (weak-entry? e) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
                               (let [k (body-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
-                                (cond-> {:k k :weak (weak-entry? e)}
+                                (cond-> {:k k :weak (weak-entry? e) :sig (when (= :fn (:kind e)) (fn-sig (:t e)))}
                                   (or (contains? inl (global-key e)) (contains? lazy k)) (assoc :inline true)
                                   un (assoc :unreached (vec un))
                                   true (assoc :item item)))))))
@@ -6378,6 +6530,7 @@
                                 :let [e (let [x (sym-entry u (:name af))] (when (= :fn (:kind x)) x))]]
                             {:k (if e (global-key e) (:name af)) :weak (:weak af) :item (frag-item #(mcode-cmd af e))})))]
         (cond-> {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}
+          (pos? (.size ^ArrayList (:convs *p*))) (assoc :convs (vec (:convs *p*)))
           (seq (:weak-fns *p*)) (assoc :weak-fns (vec (sort (:weak-fns *p*))))
           (seq cdtors) (assoc :cdtors cdtors))))))
 
@@ -6445,6 +6598,68 @@
         (when-let [[nm caller] (first (sort out))]
           (refuse :builtin caller ": the builtin " nm " (not implemented by ci)"))))))
 
+;; The initializers that call a function or read another object (c-static-init-1223). gcc folds `static double x = sqrt (2.0);` and
+;; `static struct u v = { t, 4 };` of a const t; ci calls musl's sqrt and copies t when the program is loaded, so what the call or the
+;; copy reads must hold its value before it: musl's own constants (sqrt's table, floor's toint), t.
+(defn- command-text ^String [c] (if (string? c) c (binding [*print-length* nil *print-level* nil] (pr-str c))))
+
+(defn- init-heads? "Whether the initializer's command c, its text or its form, holds a node of the heads: pat of the text, hs of the form." [pat hs c]
+  (if (string? c)
+    (some? (re-find pat c))
+    (boolean (some #(and (seq? %) (hs (first %))) (tree-seq #(or (seq? %) (vector? %)) seq c)))))
+
+(defn- init-calls? "Whether the initializer's command c calls a function." [c]
+  (init-heads? #"\([fwe]?call " '#{call fcall wcall ecall} c))
+
+(defn- init-reads? "Whether the initializer's command c reads memory." [c]
+  (init-heads? #"\((?:ld|fld|ald|bld|wld|wbld|copy) " '#{ld fld ald bld wld wbld copy} c))
+
+(defn- init-schedule
+  "The indices of the initializers' commands `inits` (texts or forms) in the order they run in: their own where none calls a function
+  and each that reads an object with an initializer of its own comes after that one. Else those that call or read so, and those that
+  name an object of one of these, after the others; each of them after the ones among them that what it names, or the functions it
+  reaches name (`out` the program's commands so far, `aliases` its aliases), belong to."
+  [inits out aliases]
+  (let [n (count inits)
+        refs (fn [t] (for [[_ h n] (re-seq #"\((g|fnref|fa) (\d+)\)" t)] [(if (= h "g") :o :f) (parse-long n)]))
+        own-of (fn [c] (when-let [[_ n] (re-find #"\(g (\d+)\)" (command-text c))] [:o (parse-long n)])) ; the object a command fills: the first it names
+        calls (filterv #(init-calls? (nth inits %)) (range n))
+        reads (filterv #(init-reads? (nth inits %)) (range n))
+        own (if (or (seq calls) (seq reads)) (mapv own-of inits) [])
+        by (group-by own (range (count own)))
+        sources (fn [i] (mapcat by (remove #{(own i)} (distinct (refs (command-text (nth inits i)))))))
+        reads (filterv #(seq (sources %)) reads)]
+    (if-not (or (seq calls) (some (fn [i] (some #(> (long %) (long i)) (sources i))) reads))
+      (vec (range n))
+      (let [named (mapv #(vec (distinct (refs (command-text %)))) inits)
+            late (loop [late (into (set calls) reads)]
+                   (let [os (set (keep own late)) more (into late (filter #(some os (nth named %)) (range n)))]
+                     (if (= (count more) (count late)) late (recur more))))
+            code (into {} (for [c out :let [[_ n] (if (string? c) (re-find #"^\(m?code (\d+) " c) (when ('#{code mcode} (first c)) [nil (str (second c))]))]
+                                :when n]
+                            [[:f (parse-long n)] c]))
+            alias (into {} (for [[_ a b] aliases] [[:o a] [[:o b]]]))
+            seen (volatile! #{}) order (volatile! (vec (remove late (range n))))]
+        (letfn [(see [r] (when-not (@seen r)
+                           (vswap! seen conj r)
+                           (run! see (alias r))
+                           (when-let [c (code r)] (run! see (refs (command-text c))))
+                           (run! place (by r))))
+                (place [i] (when-not (@seen i)
+                             (vswap! seen conj i)
+                             (run! see (nth named i))
+                             (when (late i) (vswap! order conj i))))]
+          (run! place (sort late)))
+        @order))))
+
+(defn- init-flags
+  "The command that clears the floating exceptions the initializers' calls raised, nil where none calls or the program has no function
+  that reads them: gcc's constants raise none. `inits` the commands."
+  [inits]
+  (let [^HashMap fs (:fns *p*) has #(or (.containsKey fs %) (.containsKey ^HashMap (:chosen *p*) %))]
+    (when (and (some init-calls? inits) (some has ["fetestexcept" "fegetenv"]) (not (.containsKey ^HashMap (:chosen *p*) "feclearexcept")))
+      (init-cmd nil [(list 'ei (list 'call (list 'fnref (fn-id "feclearexcept" "feclearexcept")) ['(ai (i 63))]))]))))
+
 ;; The link's provenance (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): with *link-trace* bound to an atom,
 ;; link-text puts in it which of the node program's lines are a fragment's item replayed ({:items {LINE [FRAG :f|:o J]}}: a code
 ;; command of the fragment's Jth function candidate, an init of its Jth object) and each fragment's placeholders' numbers
@@ -6480,7 +6695,14 @@
           subst (fn [i ^String s]
                   (let [^objects fm (fmaps i) ^objects sm (smaps i)
                         w0 @(weak0 i)
-                        s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))]
+                        s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))
+                        ;; ci-call-types-1223: a call's width (call-width), by the function the link takes
+                        s (if (neg? (.indexOf s "?y")) s
+                              (let [fr (frags i)]
+                                (conv-widths s (fn [n]
+                                                 (let [[l slot decl] ((:convs fr) n)
+                                                       [k _] ((:fns fr) (int l))]
+                                                   (call-width (link-sig (rk i k)) slot decl))))))]
                     (str/replace s #"\?([fs])(\d+)"
                                  (fn [[_ k n]]
                                    (str (or (aget (if (= k "f") fm sm) (Integer/parseInt n))
@@ -6583,11 +6805,13 @@
               (doseq [x extra] (.add out x))))))
       (doseq [a undefined] (emit! a))
       (doseq [a aliases] (emit! a))
-      (let [base (.size out)]
-        (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long k)) [i kind j]))
-        (doseq [[k t] inits-from] (.put lines-from (+ base (long k)) t)))
-      (when *link-from* (reset! *link-from* (into {} lines-from)))
-      (doseq [x inits] (emit! x))
+      (let [clear (init-flags inits) order (init-schedule inits out aliases)
+            base (.size out) at (zipmap order (range))]
+        (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long (at k))) [i kind j]))
+        (doseq [[k t] inits-from] (.put lines-from (+ base (long (at k))) t))
+        (when *link-from* (reset! *link-from* (into {} lines-from)))
+        (doseq [k order] (emit! (.get inits (int k))))
+        (when clear (emit! clear)))
       (when *link-trace*
         (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)}))
       ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (build-program-direct's the same)
@@ -6754,7 +6978,9 @@
       ;; the undefined weak objects are at address 0
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))
-      (doseq [i (:inits *p*)] (emit! i))
+      (let [^ArrayList inits (:inits *p*) clear (init-flags inits)]
+        (doseq [k (init-schedule inits (:out *p*) (:aliases *p*))] (emit! (.get inits (int k))))
+        (when clear (emit! clear)))
       (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start

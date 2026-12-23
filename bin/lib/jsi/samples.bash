@@ -46,6 +46,10 @@ jsi_samples_check() {
     [ -z "$only" ] || [[ $only == *",$nm,"* ]] || continue
     names+=("$nm"); fr+=("$frames")
   done < <(arbace_tool -m arbace.js.samples in "$list")
+  if [ -n "$only" ]; then
+    . "$root/bin/lib/core/named.bash" || return 1
+    named_unjudged "jsi page --samples" <(tr ',' '\n' <<< "$only" | grep .) <(printf '%s\n' ${names[@]+"${names[@]}"}) || return 1
+  fi
   : > "$work/plan.tsv"
   local i
   for i in "${!names[@]}"; do

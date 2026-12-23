@@ -2324,3 +2324,205 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **What the lowering costs today:** 5.5 to 9 minutes and 2.4 to 3.3 GB for a static program of 15,000 to 20,000 instructions.
 - **Read by two non-authors:** one asked for rows of the calls that only the program had exercised, the other that a clock's result be shown to have been written. Both are rows with controls now.
 - **ci-run whole,** owed by the landings since 17:20: 188 of 188 programs pass, interpreted and compiled, on main 901c0d2442 with class-kept, crops-silent-2, flat-diff and op-fcv-1223 (which is not on main yet).
+
+## 2026-12-23 18:36 UTC: OCaml: a class whose parameter is its own self type; the type variable name '_a (oi-self-1223)
+
+- **A right program refused:** `new` of a class `['self] it = object (self : 'self) ... end` overflowed the typer's stack: the copy of a type went round the self type's cycle through the class's parameter. This is the shape of the `visitors` library's classes. The copy now keeps the abbreviation it is in, as ocamlc's does.
+- **A wrong one accepted:** a type variable named `'_a` is refused with ocamlc's message.
+- **Judged by ocamlc 5.5.0:** 24 programs of its own, 293 earlier ones as before, 79 samples and the standard library's 71 units with an equal Lambda. A non-author judged 30 more and 133 cut from OCaml's own tests: one answer changes, a stack overflow that becomes the right refusal.
+- **Still different from ocamlc, on main before it as well:** 27 of those 133: 7 right programs refused, 19 wrong ones accepted, one warning made an error; the list is with the branch's report, for a later branch.
+- **Beside it, undef-fpsr-1223:** core-asm-flat-arm64 was red on main since crs23-fpsr-1223: five rows that need a register of no defined value read it from FPSR, which has a value since. They read the counter CNTVCT_EL0 now. On the evaluator 36 rows and controls judged, 0 failed; the run on an arm64 processor follows on main.
+
+## 2026-12-23 18:38 UTC: Random Rust programs, judged by rustc, against our own front (rust-diff-1223)
+
+- **What it is:** `bin/rust-front rust-diff` draws programs that have one right answer, runs them on our roads for Rust and compares every case with the pinned rustc 1.99.1 at -O0 and -O. A program is dropped when rustc's two levels differ. A road that threw, left a case out or judged nothing fails; a planted fault must show.
+- **What it found on main:** some ten classes of silently wrong answers in the front: written generic arguments with a constant left out, two items of one name in two blocks taken for one, a macro's second call given the first call's names, a trait's default constant in place of the impl's, an array length read from the first digits of its text, a cast in a constant that did not wrap. All cured, each with a row that failed first (b90 to b111).
+- **What the reader found:** a non-author judged 198 more programs: 12 that main got silently wrong are equal now, and four regressions of the branch itself (`line!()` in a macro, a macro's inherent impl, a default parameter, a trait's constant for a primitive type's own) were cured before this landing. Of those 198, 131 are equal and 66 refused by name; the last one was equal on a later commit.
+- **Where the search stands:** the last two chunks, 319 cases, are all equal, but no family has reached the 300 cases without a find that the plan asks for (45 to 75 each). **Programs with the standard library are not judged yet:** on that road our front stopped by name in all 28 cases, so floats, formatting, strings and iterators say nothing of the front so far.
+- **Where it runs:** the search by hand only, since it needs rustc and gcc; its rows in the full gate's core-kernel-c2r-sample, without either.
+
+## 2026-12-23 18:47 UTC: Scheme's immutable objects as Chez has them (crops-silent-3-1223)
+
+- **Silent before:** si had no immutable vectors or bytevectors, and most mutators wrote into an immutable string or answered under another procedure's name. fxvectors were plain vectors: `(vector? (fxvector 1 2))` was true and they printed as `#(1 2)`.
+- **Now, as Chez 10.3.0:** strings, vectors and bytevectors made immutable refuse each mutator under its own name; the string of a symbol is one immutable object; fxvector is a type of its own, written `#vfx(1 2)`; the reader's errors on fxvector literals are Chez's words. New: `get-string-some!`, `get-bytevector-some!`, `bytevector-truncate!`, `format-condition?`.
+- **Chez's own silent writes kept:** a table of every mutator on immutable objects, 68 lines, run under Chez itself, shows that five procedures write into an immutable object without a word (`vector-copy!`, `get-string-n!`, `get-string-some!`, `get-bytevector-n!`, `get-bytevector-some!`). si does the same (built as recommended, not ruled by the user: this crop's measure is Chez).
+- **A golden that was ours:** the expected output of `chez-mutators` had been si's own and differed from Chez's. All four new programs' outputs were compared with Chez's run today: equal to the byte, interpreted and compiled.
+- **A trap in the reference:** Chez's optimizer folds an immutable vector of constants into one shared object, so an earlier line of the first table changed the later ones; the table now computes one element at run time.
+- **Mats:** bytevector.ms 65 to 67 passing; 5_6.ms 32 to 31, one timing clause over its 20 s on a loaded host, already in the timing class.
+- **Found beside it, next:** Chez's `display` writes `'a` for `(quote a)`, si writes the long form (`write` is right); si's flvector procedures take a plain vector, Chez refuses it.
+
+## 2026-12-23 18:53 UTC: Haskell's primitive operations held to GHC's own answers (hs-prim-1223)
+
+- **What it asks:** six programs ask every corner that GHC's primop list defines for the integers, sized integers, bit operations, floats, byte arrays and characters, each corner twice: through a function the compiler can't see into, and on literals that it folds. The expected lines are GHC 9.14.1's own runs at -O0 and -O1.
+- **Result:** hsi's interpreter equals GHC in all twelve runs, on arm64 and on amd64; its compiled route in all six (arm64). Nothing had to be cured in hsi: this time the search found no fault.
+- **Four values are open** by the primops' own text, and the judge allows what the text allows: "may overflow" and carries only as zero or not, a comparison's sign, the sign word of zero's decoding (built as recommended, not ruled by the user).
+- **Twelve controls** change one of GHC's lines each and must be caught by name. They found two faults of the judge itself before it was committed: an error of awk counted as a caught control, and two integers near -2^63 taken for equal because awk compares numbers as doubles.
+- **Where it runs:** interpreted in Haskell's essential subset (2 s), compiled in the full gate (hsi-prim-aot). 17 primops that hsi lacks are refused by name and listed.
+
+## 2026-12-23 19:06 UTC: Interpreted Go: a nil argument keeps its type (goi-nil-unsafe-1223)
+
+- **How it showed:** `import decimal` under the interpreted Python runtime printed its answer and then died at exit: a nil of type `unsafe.Pointer` had become Go's untyped nil interface. A nil was given its type everywhere but where the type is a basic one, and `unsafe.Pointer` is the one basic type that has a nil.
+- **What was silent:** `defer f(nil)` and `go f(nil)` evaluated the nil without a type. On main a deferred call with a nil slice, map or function printed nothing for it, and a nil pointer through a type parameter arrived as a nil interface. Found while reading the branch, whose cure covers it.
+- **Two rows judged by gc's own output:** a nil in 49 ways (27 lines were wrong before) and 19 deferred calls (6 were missing or wrong).
+- **Main was red here too:** native-yield-1223 gave crt a new package variable that crt's `:init-order` did not name, so `import decimal` did not load under goi. The second such stale line today; the check that would have told is goi-own-annotations-1223's, under way.
+
+## 2026-12-23 19:12 UTC: The day's fault classes looked for in every crop; C++ answers what a program asks by substitution (fault-classes-2-1223)
+
+- **The way:** fourteen classes of fault that the random checks had found (a rounding done twice, a literal out of range, bits lost in a constant, a question answered "well-formed" without looking) were looked for by reading in the other crops. Found and cured in C, C++, OCaml, Haskell, LLVM and Java's class bodies.
+- **C++:** a requirement, a decltype or a trait that asks whether an expression is well-formed is answered; before, much of it was taken as well-formed in silence. Alignments and layouts that a source writes, and static_assert on them. In 674 of g++'s own test files three verdicts differ from main's, all three valid files that main refused. 48 of 308 probes stay wrong, all among the 79 that main has; SPEC §15.1 names them.
+- **LLVM's constants:** an x86_fp80 of an i80, the payload and signaling bit of an x86_fp80 NaN, floats' bitcasts. An fp128 from an i128 is refused by name.
+- **OCaml:** an integer literal out of its type's range is an error, not a wrapped value. **Haskell:** folding rounds a rational once; a new step of Haskell's essential subset, haskell-constfold, holds it to exact arithmetic with a control.
+- **Refused by name, built as recommended, not ruled by the user:** packed and under-aligned members, a typedef that lowers an alignment, an enumeration's own alignas, an x86_fp80 without its integer bit.
+- **Held once:** a non-author's second look found casts to references of abstract classes answered wrongly by the branch itself. They are judged as g++ does now; in a table of what a type allows, 58 values are cured against main and none is worse.
+- **Found meanwhile, on main as well:** `std::shared_ptr<int> p(new int)` is refused. No sample of ours includes a header like <memory>. The cure and a row of whole standard headers come next (cpp-shared-ptr-1223), and a census of all of C++'s headers.
+- **Owed to the final proofs:** the C++ corpora whole, llvm-direct and llvm-composed whole, j2g's edge.
+
+## 2026-12-23 19:14 UTC: A float conversion quiets a signaling NaN on every road (op-fcv-1223)
+
+- **The rule:** C's Annex F, gcc and Wasm quiet a signaling NaN when a value changes its floating format. Some of our roads kept it signaling, some raised FE_INVALID twice, some folded constants otherwise than gcc. ci, the evaluator, flatc's Go, the native templates of both processors, the executables, c2r and cgo now give one answer. A conversion between two names of one format (float and _Float32) keeps the bits.
+- **The flags:** where a road has the processor's exception flags (native code, executables) they are raised as C asks. ci itself keeps no flags, by design (class :fenv); only the bits are judged there. `isless` and its kin raise nothing for a quiet NaN and evaluate each operand once.
+- **What stays different from gcc -O0,** listed in SPEC after measuring both: some constant signaling NaNs raise FE_INVALID in our executables where gcc raises none. C allows it.
+- **The judge of the native templates was red on main** since crs23-fpsr-1223: it gave arm64's new flag cells no value at entry and refused every float template. It takes the cells from the instruction table now, not by name, with a control on each processor. 125,551 points on amd64 and 121,252 on arm64: 0 wrong, 0 not as listed.
+- **Two rounds of a non-author's reading:** the first cure quieted a constant copied between float and _Float32, and left a negated one signaling; both are rows now.
+- **ci-run whole:** 188 of 188, interpreted and compiled.
+
+## 2026-12-23 19:22 UTC: arm64's rounding mode is a cell where something writes it (crs23-fpcr-1223)
+
+- **Before:** a program that sets the rounding mode was refused by name at its write of FPCR; clang's `floats` at -Os was one of them, the last refusal in that table.
+- **Now:** the mode is a cell of the flat dialect in a unit that writes it or installs a signal handler; every rounding instruction reads it, and any write of another bit of FPCR traps by its name. A unit without such a write keeps its text to the byte (three compared). A unit with a handler grows by 0.7% in text and lowers 5% slower.
+- **Judged on the arm64 processor:** floats at -Os equal in 3,168 bytes, all four modes; 856 drawn states of the 20 records that read the mode, 0 differ; before the change 22 of 424 did.
+- **What a mode outlives:** calls through a register, longjmp (musl does not restore it), a handler's own change (undone by the frame), a new thread, which starts with its parent's. Eleven programs of a non-author's reading agree with the processor, among them that Linux leaves the mode alone when it enters a handler.
+
+## 2026-12-23 19:22 UTC: A jump into a frame that a handler left behind ends by name (mach-altframe-1223)
+
+- **A silent wrong value on main:** in machine code with a handlers' stack (sigaltstack), the order of addresses says nothing about which frame is older. A longjmp into a dead frame of a handler was taken as good, and the program ended with 3 where the processor crashes or runs on.
+- **Now:** a landing is told by the stack pointer that its setjmp stored, compared exactly, in programs that call sigaltstack. A jump into a frame that is gone ends by that name; one by a buffer older than the last filled at the same call ends by its own name.
+- **The price, named in SPEC §44.14:** two setjmp fillings of two buffers at one call with an alloca between, then a jump by the older, is legal C. Main ran it, and it is refused by name now, in programs that call sigaltstack alone.
+- **Judged:** the rows of all three processors on the evaluator; a non-author's ten programs equal to the amd64 processor. riscv64's texts: 65 equal, 1 refused alike, 12 longjmp rows differ as they should. The rows on an arm64 processor come after this landing.
+
+## 2026-12-23 19:35 UTC: goi-check asks each package's list of initializers (goi-own-annotations-1223)
+
+- **The fault class:** a package of Go forms carries `:init-order`, the names of its variables in the order Go initializes them. goi trusts the list: a name left out is never initialized, in silence. crt's and corejrt's lists were stale after ordinary changes, and oi's lacked RaiseFn.
+- **The check:** `bin/goi init-order` reads the forms of all 67 packages of go/arbace and compares the names; 10 to 30 s and 1.5 GiB, first in goi-check and goi-check-full. Its control drops one name of crt's. It judges the names, not their order, which needs the checker.
+- **By hand:** `bin/goi annotations` over the corpus `arbace` holds our own packages' other annotations to goi's checker; 7.5 GB, unrecorded, no gate step.
+
+## 2026-12-23 19:37 UTC: A Python file dropped without close() is written before anybody looks at it; sum() compensates (pyi-drop-1223)
+
+- **The silent fault:** `open(p, "w").write(s)` with no close, then a read of p, gave an empty text in pyi. CPython closes the file when its last reference goes; pyi waits for the collector.
+- **Now:** every operation that looks at files (open, read, stat, os and socket calls, exec, fork, exit) first writes what the dropped files still hold. The look runs only the finalizers of files; other `__del__` methods are parked and run in the main thread later, never inside a `with lock:` of the looker. At exit all that was parked runs, after the program's last output; os._exit, abort and a signal sent look first.
+- **Threads:** a look waits up to 1 s for a file that another thread is closing. Wrong reads of 800: 693 before that cure; of 3,000: 0 after. A subinterpreter runs what is parked in it when it closes.
+- **sum():** exact integers, then floats, then complex numbers with Neumaier's compensation, as CPython 3.12 and later. Built as recommended, not ruled by the user.
+- **Still unlike CPython, named in the doc:** the close comes at the next look, not at the drop; two files on one path are written in the order opened; a holder that no walk finds costs a collection at each look, within a time budget.
+- **Open, on main before as well:** a `__del__` that runs inside `with lock:` and takes the same lock hangs.
+- **Judged:** four programs of rows equal to CPython 3.14.10; 310 random programs of a non-author's reading, no difference; 21 modules of Lib/test, nothing lost that the record passes. Opening 10,000 files costs between 5% less and 5% more.
+- **Owed to the final proofs:** Lib/test whole, test_ssl, arm64, and Python's row of the matrix (one pass more: test_sum_accuracy runs now).
+
+## 2026-12-23 19:43 UTC: The enumeration of the native templates knows a float comparison's two instructions (templates-fcmp-1223)
+
+- **Red on main since op-fcv-1223, found by the Mac's native-calls-1223:** `native-sample --only templates` and the decode of both processors failed. The enumerator could not follow a comparison whose instruction is chosen by whether an executable is compiled. op-fcv's own checks had not included the enumeration.
+- **The cure:** the enumerator gives both instructions for an executable, the quiet one alone for a loaded image. The forms only an executable has gain COMISD's three and FCMPE's six; the loader goes on refusing them.
+- **Checked:** by a non-author on the arm64 host as well; both processors' templates, 20 judged on amd64 and 21 on arm64, 0 failed.
+- **Lesson:** a change to an emitter runs `native-sample --only templates` on both processors before it lands; it takes under two minutes.
+- **After crs23-fpcr-1223 and mach-altframe-1223:** their rows on the arm64 processor at b5e6d55fdf: 50 judged, 0 failed, 33 programs' runs compared. mach-altframe's rows had not met an arm64 processor before.
+
+## 2026-12-23 19:52 UTC: A run that names items fails for every name it did not judge (judges-named-1223)
+
+- **The fault class:** many of the core's judges take a list of names (`--only`, `--list`, a family). A name that a filter, a step or a missing row dropped was not said, and the run passed on the others. Some named runs judged nothing and passed.
+- **The rule (SPEC §37.7, built as recommended, not ruled by the user):** a named run fails for every name it did not judge, by that name with its reason; one that judged nothing fails. A malformed list, an unknown option or malformed seeds is status 2 before any work.
+- **One helper:** bin/lib/core/named.bash. `named_list` is the one reader of a list file, `named_rows` the filter on it, `named_unjudged` the verdict. Thirteen drivers use it, so a filter cannot drift from its count.
+- **Two readings by non-authors** found fourteen faults, all cured: rows that read a script's text instead of running it, a verdict wired to nothing, a name expanded as a glob, a list whose notes one side stripped and the other did not.
+- **Judged:** core-cures-test's part N, 84 checks on made-up checkouts; each planted fault fails on the scripts before the cure.
+- **Alternatives:** eight copies of the filter in the drivers (they drift); refusing `--only` beside `--list` (both together are a subset, which readers use).
+- **Open:** python-run's and ocaml-run's `--only`, on this helper (judges-named-2-1223).
+
+## 2026-12-23 19:55 UTC: Every option of a C program's command line is judged, none dropped (c-options-1223)
+
+- **The silent fault:** ci knew a list of options it refuses, and dropped every other one unsaid. An option that changes a program's meaning (-ffast-math's kin, -finstrument-functions, an ISA macro, a dialect) then ran without its effect. Eight known options were read but never reached the reference's command line.
+- **Now an allow-list over gcc 15.2's own option records** (1,962, generated from the pinned tarball's .opt files): each option is modelled, taken because it changes nothing that a right program computes, or refused by its name. An option whose whole effect is macros gets gcc's own `-dM` difference, recorded by the pinned gcc; the x86 ISA options, -fpic, -pthread and -march are of that kind. Of two spellings of one variable the last wins, as in gcc.
+- **Modelled anew:** -fgnu89-inline. **Refused, by choice:** traditional cpp, pairs of ISA options that nobody measured together, a larger __BIGGEST_ALIGNMENT__, `:macros` options for C++ until they are wired.
+- **Built as recommended, not ruled by the user:** the seven choices D1 to D7, SPEC §12.3; Alpine's _FORTIFY_SOURCE is left out of the model; -ftrapv is a named limit.
+- **Held by two readers' thirteen findings,** all cured: -ftrapv judged after its order was lost, the judge's own trailing options left out of the reference's line, an alias's target found by a mangled name, a check that fetched a tarball. A check never fetches now.
+- **A slip on the way:** an agent's check on the Mac ran curl once for the pinned gcc URL before that cure, without the user's word; it failed and left nothing.
+- **A correction:** the message of commit 80f25b0950 says its F3 rows failed first; they changed no code and passed before as well.
+- **Judged:** the read of all 2,579 corpus files is unchanged; 39 programs whose options changed class pass interpreted and compiled; compile check of nine namespaces, 0 failed.
+- **Open, no case today:** an alias record that is also a SeparateAlias would be skipped by the generator; none of gcc's eight files has one that matters.
+- **Looked at:** no header of musl branches on __OPTIMIZE__ or __SSP__; three of libstdc++ do (istream, bits/cow_string.h, c++config.h).
+- **Next:** the same for C++ (c-options-cpp-1223).
+
+## 2026-12-23 20:16 UTC: The control :signal-floats-unseen names what it leaves out (2026-12-23)
+
+- What: arbace/kernel/asm/flat.ae's control :signal-floats-unseen drops the float unit's exceptions alone from a signal handler's
+  context, no longer every float cell. Since crs23-fpcr-1223 (main b5e6d55fdf) arm64's FPCR is one of those cells, and the control
+  took it out of a state that still named it: the check of arm64's whole mach-flat table ended in a NullPointerException on main and
+  judged none of its rows. Found by the author of mach-signals-1223, whose commit f74c1c238d this is, alone.
+- Why it was not seen: that landing ran only the rows it touched. The working rule from now on: a change to arbace/kernel/asm/ or
+  arbace/kernel/flat.ae runs the whole table of every processor it can reach after its last merge of main.
+- Checked at the merged head, on the evaluator: arm64's whole table (the only one that has this control), 205 judged, 0 failed, and
+  the rows of signals with their controls on amd64 (54) and riscv64 (26), 0 failed.
+
+## 2026-12-23 20:19 UTC: Scheme displays conditions as Chez does, and flvector is a type of its own (scheme-display-1223)
+
+- **Now:** `display-condition` writes what Chez's REPL reports ("Exception in WHO: MESSAGE"). A runtime's own error carries a new `&format` part, and only a condition with that part has its message formatted; any other writes it as it stands, then its irritants. `display` and `~a` abbreviate quote forms; `~x`, `~o`, `~b`, `~r` abbreviate them outside vectors; `pretty-print` on its one line.
+- **flvector** was a vector and is a type of its own: read, written, compared and copied as Chez's. The copies' errors use Chez's words. `utf8->string` takes a byte F5 to FF as no sequence.
+- **Goldens** are Chez 10.3.0's own runs at its pin (queue data/scheme-display-1223, edges-row, display-probe, range-words, flvector-type), never si's.
+- **Judged** by the Mac at 910a46692f: `bin/si unit`, the essential subset with no regression, the four new rows interpreted and compiled, all 37 files of the mats (two verdicts moved, both now passing). Two non-authors read it; the `&format` part once more by itself.
+- **Limits, in SPEC §14:** `pretty-print` breaks no lines; `~?` and `~( ~)` missing in the runtime's own format, and `errorf`, `warningf` that format before they raise, are scheme-format-1223's.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 20:23 UTC: C's static initializers run after what they need, and a list item must have a type that fits (c-static-init-1223)
+
+- **Silent before:** `static double x = sqrt(2.0) / 2;` was 0.5: the initializer ran before musl's constants. One that copies a const object could run before it and read 0. `struct T v = { u };` with a struct u put an address in an int. The REPL's Log2E of go.math was rounded twice (1,425 of 3,232 small ratios wrong).
+- **Now:** initializers that call a function, or read an object whose own initializer comes later, run after what they need (build.ae's init-schedule). Every item of a list is held to C's rule of assignment, refused in gcc's words (check.ae). A ratio rounds once.
+- **LLVM's direct emission:** an undefined weak function is null, as gcc and lld link it; built as recommended, not ruled by the user. An unguarded call of one ends the run with its name. Its judge compares every key of an object and a fragment, closed lists on every kind, with controls.
+- **Red on main before, cured here:** llvm-sample (since c-real-1223's link rules), five tests of judge-test, four of llvm-direct's fixtures. judge-test is a step of --full that last passed on 2026-12-21; only essential gates have run since.
+- **Found by others:** the Mac's llvm-diff found the structure given to an int and the aligned compound literal; a non-author's two readings found that the judge's list of keys was open, and an object alias's order.
+- **Judged:** llvm-sample 33 rows, 0 failed; all 23 fixtures of llvm-direct as expected; three rows of the run corpora with the link check; compile check of 59 sources, 0 failed.
+- **Limits, in SPEC:** the schedule follows names, not pointers; the list check skips vectors and ranges past 65,536 elements; llvm-direct's comparison does not see `:weak`, `:tls` or `:common` of an object.
+- **Owed to the final proofs:** judge-test whole on the landed head; C++'s and Rust's lowered programs through the new checker (49 units of the C++ runtime are accepted).
+
+## 2026-12-23 20:27 UTC: The arm64 template sample is green again: two sites of fcmpe that no case reaches (templates-fcmp-2-1223)
+
+- **Red on main since templates-fcmp-1223 (61a7c7eef2):** the enumeration learned `fcmpe`, and `native-template-meaning sample arm64` then found two templates neither judged nor listed: `fcmpe` with the instruction's own zero, in `gen` and in `flags!` (native/arm64.ae 2292 and 2881). The Mac's reading of native-calls-1223 found it.
+- **Why listed, not judged:** only a body's literal 0 goes there, and the one body that has it beside a float is `ftest`'s `!=`, which is always `fcmp`. A program's 0.0 goes through a register, and `fcmpe` of two registers is judged at both places. Two entries in test/core/templates/arm64.edn with that reason; SPEC §48.3's table brought back in step with both lists.
+- **Judged:** the arm64 sample, 0 not as listed, 33 of 33 controls. Neither emitter chooses another mnemonic by the executable's switch. Built as recommended, not ruled by the user.
+
+## 2026-12-23 20:44 UTC: Two repairs after the day's landings: native-sample's signaling float, and what goi's checker asks of a table (native-sample-fcvt-1223, goi-own-annotations-2-1223)
+
+- **native-sample, red on main since op-fcv-1223:** its case F converted a signaling double to float and expected the result to be signaling. op-fcv quiets it, as gcc 15.2 does. The case takes a float that is signaling already now, which must keep its bits as a parameter (gcc: 7f800001), and the control `f32-fcvt` is refused again. op-fcv had run flat-sample and passes-sample, not native-sample.
+- **goi's checker** asks no `:val` of a constant whose initializer is the literal itself, of its kind and unchanged by its type; one computed, converted, rounded or inherited still needs it, with a control. The generated decoding tables (2.7 MB) would otherwise be written twice. Built as recommended, not ruled by the user.
+- **Judged:** native-sample on this processor, 309 rows and controls with `f32-fcvt` among them, 0 failed; stopped before its last fixtures, since native-windows-1223 runs it whole on the merged head next. `goi init-order` 67 packages, 0 faults.
+- **Seven conversions** to unsafe.Pointer in go/arbace/corehs and go/arbace/goi were written as calls; the printed Go is the same to the byte.
+- **Lua as amd64 machine code is complete:** 17 of 17 cases equal the processor (mach-longjmp-1223's mark, 875 functions, 4,597,019 lines of text, lowered in 3,647 s with a peak of 6.7 GB). The slowest case, closures, takes 626 s on the evaluator; a goto searches its label from the start of its list, which ci-label-index-1223 cures.
+
+## 2026-12-23 20:49 UTC: A call between units converts narrow integers as gcc's machine code does (ci-call-types-1223)
+
+- **Silent before:** a unit may declare a function with other integer types than its definition has. ci passed the raw 64-bit value, so `unsigned getc_unlocked(void *)` at EOF compared unequal to 4294967295u: Lua's `files` and `data-stdin` looped for ever on LLVM's lowered road.
+- **Now:** the caller reads a narrow result at its own type, the callee a narrow parameter at its own. The link decides it (`call-width`), through aliases to their target, for calls without a prototype and implicit declarations too; where both sides agree, the text is what it was. In a lowered IR module, functions whose address is taken mask their narrow parameters at entry, and a call through a pointer hands an i32 as an int.
+- **Limits, named in doc/c/SPEC.md §12 and doc/core/SPEC.md §57.1:** a native's own widths aren't known at the link, so its calls stay as they were; an unsigned value of 2^31 or more through a pointer of another type arrives sign-extended (row r4).
+- **Judged** by the Mac at 709522d093: ten rows against gcc 15.2 and lli (test/c/call-types, step `c-call-types` in --full, 2 minutes), ci-run 188 of 188 at no measurable cost, Lua 17 of 17 on LLVM's lowered road, compile check of 52 sources, 0 failed. A non-author read it twice; its second reading found the aliases.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 20:56 UTC: A goto finds its label in one lookup, and Lua's numbers as machine code (ci-label-index-1223, mach-lua-spec-1223)
+
+- **What:** a statement list's label set keeps the index of the first statement with each label (go/arbace/ci/stmt.ae, used by ci and by the core's evaluator). A goto, and a switch entering its body, no longer walks the list from its start. No set grew.
+- **Why:** Lua lowered from amd64 machine code (875 functions, 4,597,019 lines) spent about half of its time in those walks: `fib(18)` less the start-up from 8.8 to 4.8 s. A loop of far gotos (test/c/run/goto-far.c, 512 labels) 698 to 519 ms; fannkuchredux, without gotos, the same.
+- **Judged:** ci-run 189 of 189 on the branch, goto-far interpreted and ahead of time (its row recorded here); a non-author's 20 programs (Duff's device, computed gotos, jumps out of statement expressions, setjmp among labels, four threads in one list) equal gcc on ci and on the evaluator.
+- **Lua's numbers** are in doc/core/SPEC.md §44.14; the 435 MB text is gone, the commands, results and checksums are kept outside git. What remains of the slowness is calls and their allocation, not measured further.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:00 UTC: Every driver that takes a list of names fails by name for one it does not have (judges-named-2-1223)
+
+- **What:** the rule of judges-named-1223 (SPEC §37.7) in the crops' own drivers too: ci, cppi, pyi, jsi, si, oi, hsi, llvmi, wai, jvmi, goi's net/http, repr-clojure and nine options of the other bin/repr-* tools. A name that the run does not have fails by name, and so does a run of none; many passed in silence before. The worst was `repr-asm object-verdict --only` on amd64, which was not judged at all: it is a partial judge now, as strict as the whole on the rows it has.
+- **Found by the reading, cured before landing:** the helper took a line's first word, and C's essential list has two file names with spaces (`cxgo/main no args.c`): the essential gate's C step would have failed.
+- **Judged:** core-cures-test 242 checks, each new row failing on the code before; a non-author held the lists that the gate's steps and rotations pass to the scripts against their universes (168 names of C's list among them) and found no false alarm.
+- **Open, named in SPEC §37.7:** repr-haskell lib-check, repr-mlir's eval, synth, runner and bytecode, repr-ocaml native-check; `pyi check --only` compares a method's first word (43 of 48,139 ids have a space).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:07 UTC: Random LLVM IR modules on every road beside the pinned lli (llvm-diff-1223)
+
+- **What:** `bin/core-kernel llvm-diff` (by hand, no step): ten families of random modules (integers i1 to i128 with flags, poison and freeze, fcmp under fast-math flags, vectors, aggregates, constant expressions, intrinsics, memory, control) run by llvmi, by the direct emission on the evaluator and on ci, and by the composed path; LLVM 23.1.5's lli is the reference. The kept outcomes: test/core/kernel/llvm-diff-kept.tsv, 800 a round. SPEC §56.
+- **Silent faults found and cured:** a vector store whose lane count is no power of two wrote past its store size (three lanes of i8, float, double, ptr) and clobbered what lay there.
+- **Refused before or refused under a wrong name:** the with.overflow intrinsics, saturating adds, subs and shifts now at every width up to 128 by one rule; frem of half, bfloat and fp128, and atomicrmw fadd/fsub/fmax/fmin of a vector, are refused by name; a vector literal's bitcast and a float in a double's hex are literals.
+- **Judged:** --kept at the merge of fa49945162 on arm64: 200 seeds on four roads, none differs from lli (llvmi 189 equal and 11 refused by name, the three others 149 and 51), every planted fault and the control caught, 1,224 s; two readings by non-authors (F1 to F7, then three more), all closed.
+- **Open, named:** x86_fp80 rows need amd64's lli (LD-1).
+- LD-1 to LD-4: built as recommended, not ruled by the user.

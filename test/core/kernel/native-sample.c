@@ -285,8 +285,8 @@ static long fcalls(int n) {
   s += (long)fq(7.0, 2.0) + (fbits(1.5f) == 0x3fc00000u); /* their first calls Go's (it checks them), then native */
   double z = fq(0.0, 0.0);
   s += z != z;
-  union { unsigned long long u; double d; } sn; sn.u = 0x7ff0000020000000ull;
-  s += fbits(sn.d) == 0x7f800001u;
+  union { unsigned u; float f; } sn; sn.u = 0x7f800001u;
+  s += fbits(sn.f) == 0x7f800001u;
   return s;
 }
 
@@ -438,8 +438,8 @@ static int ctl(int k, int x) {
   switch (k) {
   /* W: w / 7 a template (queue 805), w % (x * 2^64 + 7) the step reading w (a divisor of 2^64 or more): no-wsync's control */
   case 'W': { __int128 w = (__int128)x * 3 + 1; return (int)(((w / 7) + w % (((__int128)x << 64) | 7)) & 0x7f); }
-  case 'F': { union { unsigned long long u; double d; } sn; sn.u = 0x7ff0000020000000ull;
-              return fbits(1.5f) == 0x3fc00000u && fbits(sn.d) == 0x7f800001u ? 1 : 2; }
+  case 'F': { union { unsigned u; float f; } sn; sn.u = 0x7f800001u;
+              return fbits(1.5f) == 0x3fc00000u && fbits(sn.f) == 0x7f800001u ? 1 : 2; }
   case 'Y': return (int)ysel(x);
   case 'V': return vsecond(2, 5, 9);
   case 'S': { int a[x]; a[0] = 1; char *p = __builtin_alloca(32); for (int j = 0; j < 32; j++) p[j] = 7; return a[0]; }
