@@ -1,4 +1,4 @@
-/* The source of mach-ISA-longjmp{,-dead,-below,-sig,-alt,-thread}.s (doc/core/SPEC.md §44.14), by PART; bin/lib/core/mach-longjmp-rows compiles them with
+/* The source of mach-ISA-longjmp{,-dead,-below,-sig,-alt,-thread,-x87save}.s (doc/core/SPEC.md §44.14), by PART; bin/lib/core/mach-longjmp-rows compiles them with
    the pinned clang. setjmp, longjmp and sigsetjmp are musl 1.2.6's (src/setjmp/ISA, src/signal/ISA; LICENSE.md), by their instructions: the frames
    they leave are what is judged. Each program ends with 0 or the number of the first step that is wrong. */
 typedef unsigned long u64;
@@ -251,6 +251,23 @@ int main(void) {
   CHECK(2, turns((long *)A, 0) == 0);
   while (tid) sys(N_yield, 0, 0, 0, 0);
   CHECK(3, sum[0] == TURNS); CHECK(4, sum[1] == TURNS);
+  return 0;
+}
+#elif PART == 7
+/* long double is the x87's: numbers on its stack in the program that has a landing in a function that has returned (sigsetjmp with the mask), and
+   in the handler that leaves, taken off before it does */
+static volatile long double one = 1, sum;
+struct act { void (*h)(int); u64 fl; void (*r)(void); u64 mask; };
+NI static void add_and_leave(int v) { long double x = one * 3; sum = sum + x; longjmp(A, v); }
+int main(void) {
+  struct act a = { add_and_leave, 0x4000000, restorer, 0 };
+  CHECK(1, sys(N_action, 10, (long)&a, 0, 8) == 0);
+  volatile int times = 0; int r = sigsetjmp(A, 1);
+  sum = sum + one; times++;
+  if (r == 0) { sys(N_kill, sys(N_pid, 0, 0, 0, 0), 10, 0, 0); return 5; }
+  CHECK(2, r == 10); CHECK(3, times == 2);
+  long double y = sum * 2 + one;
+  CHECK(4, (int)y == 11);
   return 0;
 }
 #endif

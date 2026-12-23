@@ -470,8 +470,8 @@
         ;; a call that may come back with the mark set (§44.14): what its exit gives, and what its landings and the functions it may call then take
         left (fn [in x f] (if (and (may-leave? fs entry x) (not= *mutant* :landings-dead))
                             (into (set/difference (reduce into mine (concat (map #(wanted in %) (get (:landings fs) entry)) (map #(:in (sums %)) (calls-again fs entry x)))) f)
-                                  ;; the stack pointer at the call is asked there
-                                  (when (get (:landings fs) entry) [(:sp fs)]))
+                                  ;; the stack pointer at the call is asked there, and what the landings take to be on the stack of registers
+                                  (when-let [ls (seq (get (:landings fs) entry))] (cons (:sp fs) (mapcat #(keys (:stacked (insn %))) (concat ls (:again fs))))))
                             #{}))
         one (fn [in a]
               (let [{:keys [ss end next] :as x} (insn a) [kind f] (callee fs entry end)
@@ -600,7 +600,8 @@
               (memoize
                (fn [a]
                  (let [x (insn a (get at a {})) bad (for [[c n] (asked a)] (list 'ne 'u64 c n))]
-                   (cond-> x (seq bad) (update :ss #(into [(list 'trap (reduce (fn [a b] (list 'or 'u64 a b)) bad) (str "at " (hex a) " " stack-why))] %)))))))))))))
+                   ;; what is taken to be on it, which a landing (§44.14) asks of the cells
+                   (cond-> (assoc x :stacked (get at a {})) (seq bad) (update :ss #(into [(list 'trap (reduce (fn [a b] (list 'or 'u64 a b)) bad) (str "at " (hex a) " " stack-why))] %)))))))))))))
 (defn- known-value "The number of an instance's condition whose names stand for the numbers KNOWN, {NUMBER-OF-THE-NAME NUMBER}, or nil." [known e]
   (cond (integer? e) e
         (= 'tmp (first (when (seq? e) e))) (get known (second e))
@@ -1338,7 +1339,7 @@
         ;; the landings that are functions take
         marked (boolean (some #(may-leave? fs entry (insn %)) b))
         own-lands (when marked (get (:landings fs) entry)) agains (when (seq own-lands) (:again fs))
-        taken-then (when marked (reduce into (set mine) (concat (map #(:in (flows %)) own-lands) (map #(:in (sums %)) agains))))
+        taken-then (when marked (reduce into (set mine) (concat (map #(:in (flows %)) own-lands) (map #(:in (sums %)) agains) (map #(keys (:stacked (insn %))) (concat own-lands agains)))))
         used (reduce into (reduce into (into mine (:in (sums entry))) [taken-then]) (for [a b :let [{:keys [in ss]} (flows a)]] (reduce into in (map sets ss))))
         cells (filterv used (:order t))
         nt (reduce max 0 (for [a b p (temps (list* 'x (:end (insn a)) (:ss (flows a))))] (inc (long (second p)))))
@@ -1381,6 +1382,10 @@
         stack-gone (fn [] (when-let [[sp size] (when (and (number :holes) (not= *mutant* :holes-outlive)) (:stack *g*))]
                        (when (cell sp)
                          [(list 'when (list 'cmp "ne" "u64" (list 'ld "u64" (table)) '(i 0)) (list 'do [(list 'x (eff (list 'call (list 'fnref (number :holes)) [(list 'ai (list 'il (cell sp))) (list 'ai (list 'i size)) '(ai (i 3)) (list 'ai (table))])))]))])))
+        ;; the stack of registers as the landing A takes it to be: a function left in between may have kept a register there
+        stack-asked (fn [a] (when-let [known (when-not (= *mutant* :landing-stack) (seq (:stacked (insn a))))]
+                              [(list 'when (reduce (fn [x y] (list 'bin "or" "u64" x y)) (for [[c n] (sort known)] (list 'cmp "ne" "u64" (list 'il (cell c)) (list 'i n))))
+                                     (list 'do [(trap (str "a jump to " (hex a) " leaves the stack of registers otherwise than what follows takes"))]))]))
         out-block (fn []
                     (let [left (list 'ld "u64" (state :left)) s (list 'il (cell sp)) both (fn [x y] (list 'bin "and" "u64" x y)) clear (list 'x (eff (list 'st "u64" (state :left) '(i 0))))
                           ;; this activation's: under its entry's stack pointer, as that is also its caller's own where the call leaves the address in a
@@ -1393,7 +1398,7 @@
                        ;; ends at a landing in its turn
                        (for [a agains]
                          (list 'when (both (list 'cmp "eq" "u64" left (list 'i a)) (both (list 'cmp "ge" "u64" s (list 'il at-call)) below))
-                               (list 'do (vec (concat [clear] (give (:in (sums a)))
+                               (list 'do (vec (concat [clear] (stack-asked a) (give (:in (sums a)))
                                                       [(keep-word :ra '(i 0)) (list 'x (list 'ecall (list 'fnref (number a)) []))
                                                        (list 'when (list 'cmp "eq" "u64" left '(i 0)) (list 'do [(trap gone-why)]))]
                                                       (take-back (set/intersection (set taken-then) (:out (sums a)))) [(list 'jmp out-label)])))))
@@ -1401,7 +1406,7 @@
                          (list 'when (if (= *mutant* :entry-unasked) (list 'cmp "eq" "u64" left (list 'i a))
                                        (both (list 'cmp "eq" "u64" left (list 'i a)) below))
                                (list 'do [(list 'when (if (= *mutant* :gone-unasked) '(i 0) (list 'cmp "lt" "u64" s (list 'il at-call))) (list 'do [(trap gone-why)]))
-                                          (list 'do (vec (stack-gone))) clear (list 'jmp (label a))])))
+                                          (list 'do (vec (concat (stack-asked a) (stack-gone)))) clear (list 'jmp (label a))])))
                        (give mine) ['(ret)])))
         go (fn [from a next-in-text] (cond (elsewhere? fs entry a) (tail a nil) (= a next-in-text) []
                                            :else (concat (when (and (:threads *g*) (<= (long a) (long from)) (not= *mutant* :no-yield)) (tick)) [(list 'jmp (label a))])))
@@ -1674,7 +1679,7 @@
                       (let [insn (decoded t hooks (:insns code) entered local mode)
                             ;; the starts past ROOTS are places after a call where a function goes on again (§44.14)
                             again (set (drop (count roots) starts))
-                            insn (if (seq again) (fn [a] (let [x (insn a)] (if (contains? again (:next x)) (assoc x :resumed true) x))) insn)
+                            insn (if (seq again) (let [mark (fn [x] (if (contains? again (:next x)) (assoc x :resumed true) x))] (fn ([a] (mark (insn a))) ([a s] (mark (insn a s))))) insn)
                             fs (functions insn code starts)
                             es (into (set (keys (:bodies fs)))
                                      (for [[_ b] (:bodies fs) a b :let [x (insn a)] g (goes-to x) :when (and (not= g (:next x)) (:prev (get (:insns code) g)))] g))]
