@@ -112,7 +112,8 @@ _start:
 	mov	x8, #94
 	svc	#0
 
-# conditional selects after comparisons, signed and unsigned: csel, csinc, csneg, csinv and their aliases cset, csetm, cinc, cinv, and ccmp
+# conditional selects after comparisons, signed and unsigned: csel, csinc, csneg, csinv and their aliases cset, csetm, cinc, cinv; ccmp, and
+# ccmn whose N and Z are read; gt and le after a comparison of equal numbers
 selects:
 	cmp	x1, x2
 	csel	x9, x3, x4, gt
@@ -133,6 +134,11 @@ selects:
 	csinv	x22, x5, x3, vc
 	ccmn	w2, #3, #2, ge
 	cset	w23, hs
+	cset	w24, eq
+	cset	w25, mi
+	cmp	x1, #5
+	csel	x26, x3, x4, gt
+	csel	x27, x3, x4, le
 	ret
 
 # bitfields and the shifts they alias: ubfx, sbfx, bfi, bfxil, ubfiz, sbfiz, lsl, lsr, asr, the extensions, extr and ror
@@ -155,10 +161,12 @@ fields:
 	extr	x25, x3, x7, #17
 	ror	w26, w3, #5
 	ubfx	w27, w3, #4, #24
+	extr	x28, x3, x7, #0
 	ror	w3, w3, #5
 	ret
 
-# a chain of single-bit tests, and the bits of x3's low half counted by tbz in a loop
+# a chain of single-bit tests (tbz above bit 31 where the bit 32 below differs), the bits of x3's low half counted by tbz in a loop, and a
+# jump through a register back into the middle of a block
 chains:
 	mov	x9, #0
 	tbz	x3, #0, 1f
@@ -171,7 +179,9 @@ chains:
 	orr	x9, x9, #8
 4:	tbz	x6, #40, 5f
 	orr	x9, x9, #16
-5:	mov	w10, w3
+5:	tbz	x3, #35, 9f
+	orr	x9, x9, #32
+9:	mov	w10, w3
 	mov	x11, #0
 6:	tbz	x10, #0, 7f
 	add	x11, x11, #1
@@ -179,7 +189,20 @@ chains:
 	cbnz	x10, 6b
 	tbnz	x11, #0, 8f
 	add	x11, x11, #100
-8:	ret
+	// a jump back into a block, to a place no name says: x25 is 3 the first time through, 10 the second
+8:	cmp	x1, #0
+	cset	x26, lo
+	mov	x25, #3
+	mov	x24, #0
+.Lchains.back:
+	add	x24, x24, x25
+	cbnz	x26, 11f
+	mov	x26, #1
+	mov	x25, #10
+	adrp	x12, .Lchains.back
+	add	x12, x12, :lo12:.Lchains.back
+	br	x12
+11:	ret
 
 # frames: a prologue and an epilogue with writeback, a recursion seven deep, and pairs walked before and after the access
 frames:
@@ -354,6 +377,14 @@ fills:
 	mov	w1, #0
 	mov	x2, #180
 	bl	memset
+	// the zeroed words summed into x20 before anything is written over them: what dc zva alone zeroed is held here
+	add	x9, x19, #56
+	mov	x20, #0
+	mov	x10, #23
+1:	ldr	x11, [x9], #8
+	add	x20, x20, x11
+	subs	x10, x10, #1
+	b.ne	1b
 	add	x0, x19, #100
 	mov	w1, #0x1c3
 	mov	x2, #100

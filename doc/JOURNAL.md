@@ -1427,3 +1427,33 @@ Rows 18, 19, 21 and 23 of the leftovers list and what their review found around 
 Each program ran under gcc 15.2 on this Linux at -O0 and -O2, five rounds; Linux corrected the authors three times (a page must be unmapped after pthread_create; a pipe's one chunk is EFAULT whole; two small writes are one chunk). 104 programs in test/c/run. Reviewed by a non-author four times: one HIGH and eight MEDIUM cured with rows and mutants; none open. Left for crt-prot-1223: O_NONBLOCK, a read at end of file into unmapped memory, page protections (row 53), row 57, a stack over two mappings.
 
 At the head: the 18 programs both sides of the merge touch, interpreted and compiled, all right, and their 18 mutants found. Owed with the final proofs: the C crop's records over its corpora.
+
+## 2026-12-23 02:39 UTC: crs23-a5b-1223 lands: what the reviews of RISC-V's meaning had left (CRS23 A5)
+
+- A section of code that the file maps for writing is kept as any other: a store into it traps by name (the core ran the old code before, rv64i the new). A read into the code or .rodata, and an mmap at a fixed place or a munmap over it, trap by name too, by whole pages as the calls work.
+- `fma`, single and double, is a function of the program's own in 128-bit whole numbers: no library, no new native. newlib's eleven functions refused for it are lowered now. The reviewer compared 5,720,000 results of the four instructions with rv64i, ties, subnormals and the end of the 128 bits among them: none differs; the row that did not hold the last (sticky) bit now does.
+- Left and named in doc/core/SPEC.md §44.9: the accrued exceptions as a program reads them (2 hours for two functions) and the rounding modes but the default (every float operation in software).
+
+Reviewed by a non-author, three looks in all; no HIGH, no MEDIUM at the end. asm-flat-sample 57 judged and asm-flat-amd64 10, 0 failed, on the branch merged with main. Not run again: asm-flat whole.
+
+## 2026-12-23 02:48 UTC: small-rows-1223 lands: seven small rows of the leftovers list looked at
+
+- Row 39: a path in ARBACE_C2J_CORE that takes no source fails by name ("0 units of 0 sources" passed before): in a run over everything recorded it must take one of the run's sources; in a build's other runs it must name something on ARBACE_PATH. Three of the four new rows of core-units-test fail on the old code. bin/core-kernel clojure-emit --forms, which passes its namespaces so, ran once more at the landing: 35 sources, 0 failed.
+- Row 45: doc/core/SPEC.md names four more decisions as confirmed by the user, with the time of the ruling; what is still open is listed in the agent's report.
+- Row 50: the tables of doc/core/INVENTORY.md made again by its generator (40,378 heads).
+- Rows 26, 44 and 46 had been cured on main already; row 29 (javac's -version, --help, -X) is cured on java-left-1222, which lands after the Java build.
+
+Read by the main session. Owed: core-units-test whole (about ten minutes).
+
+## 2026-12-23 02:51 UTC: arm64 programs on the flat dialect land (CRS23 A8, crs23-a8-flat-1223)
+
+arm64's machine code goes the same way down as RISC-V's and amd64's: read into a unit, lowered by the table of meanings to the flat dialect, run there, and held, register by register and word by word, to what the processor leaves (doc/core/SPEC.md §47.5; bin/core-kernel asm-flat-arm64, which only an arm64 host can run). Eleven functions of our own and of musl: conditional selects and compares, bit fields, a retrying ldxr/stxr loop, LSE's atomics, a jump table, strlen, memcpy, memset with dc zva, atoi, qsort.
+
+- arbace.asm.ar reads and writes ar archives, and `bin/core-kernel asm judge` takes FILE.a and FILE.a(MEMBER): musl's aarch64 libc.a judged straight from the archive, 1,350 files, 3,190 sections equal, 84,192 instructions, as §42 had them from extracted members. The fixture's 670 words and 14 relocations of musl's functions were compared with that archive by our own tools alone.
+- A processor's run that is missing on an arm64 Linux host is a failure by name.
+
+Reviewed by a non-author: one MEDIUM (a store of dc zva that nothing held: a mutant that zeroed 48 of 64 bytes survived) and its LOWs cured, seven new controls, 14 in all, each found where it names. While working on it its author found that ADR and the literal loads gave twice the address under this lowering; that is cured in A8's own branch, which lands next.
+
+The Mac's run at the branch's head: 23 judged, 0 failed. Here at the merge: asm-sample 251 judged, 0 failed. Owed: asm-flat-arm64 at the merged head, run on the Mac with A8's landing. Decisions CRS23-A8-B11 to B16 are built as recommended, not ruled.
+
+Licenses: test/core/kernel/mach-arm64-musl.s holds the code of musl 1.2.6's functions from the aarch64 libc.a of Alpine's musl-dev 1.2.6-r7 (SHA-256 5fcac2cb074583d30cb0374e5c3bf13c1b7aa75e911a72eb1ebec1b6b23e86c1); LICENSE.md's musl section names it, with Arm's notice for memcpy and memset.

@@ -4744,7 +4744,7 @@ PP5). A program that defines a library function whose name is not in the builder
 it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. The type is not judged: a union, a
 bit-field's structure or a wide type is the raiser's tier to refuse.
 
-*Choices (cfacts-1222's, not ruled).* **PP1, Rust's demands apart.** (a) One answer for both languages, the stricter; (b) the shape
+*Choices (cfacts-1222's; PP1 to PP4 confirmed as built by the user, 2026-12-22 19:30 to 19:44 UTC, PP5 not ruled).* **PP1, Rust's demands apart.** (a) One answer for both languages, the stricter; (b) the shape
 with `:borrow` beside it. *Recommended and built: (b)*: Go loses nothing to Rust's aliasing. **PP2, the slice's length.** (a) The
 length parameter; (b) the object the call gives. *Recommended and built: (b)*, above. **PP3, a pointer the call reads from memory**
 (a heap's, a structure's member). (a) Forbidden (`:source`); (b) a reference made of the raw pointer in an `unsafe` block at the
@@ -6470,7 +6470,7 @@ that the judges refuse.
    - c2r ignores the label, and so does ci: its builder reads no :c/asm-label, so both call sqrt.
    - c2r's run is therefore ci's. The gap is ci's (gcc calls sqrtf) and is left to the C crop.
 
-**Decisions** (each built on its recommended option; not ruled):
+**Decisions** (each built on its recommended option; 226-D1 to D3 confirmed as built by the user, 2026-12-22 19:30 to 19:44 UTC):
 
 - **226-D1, an entry's form.**
   - (a) One static array a priority, its entries in the checker's order. Rust keeps an array's order, and rustc keeps no
@@ -13407,7 +13407,7 @@ for them needs OCaml and a JavaScript engine joined to Chez and gcc, not built.
   compared with, eleven), refuses a line before the first form, and holds the standard error to the table's `(stderr ...)` lines
   exactly. So a glue's own error, which ends Chez's `--script` with the same status 255, refuses the record by its message, and a
   line more in any form refuses it. The program ends by Chez's own refusal of the last form's re-entry, so no line printed at
-  its end can mark it; the error's text is that mark (decision of the cure, not ruled). Still not checked: the causes, the
+  its end can mark it; the error's text is that mark (decision of the cure, confirmed as built by the user, 2026-12-22 21:28 UTC). Still not checked: the causes, the
   second text of each `(out ...)` line: two lines of the expectation with equal values exchanged (lines 2 and 4, `112`) pass,
   as the table names lines by number and the judge compares values.
 - *The glue's marker.* The judge starts a form's lines at `@skip N` as at `@form N` (the glue's marker before a form it does not
@@ -24314,7 +24314,8 @@ every unit is kept stale, and `ARBACE_C2J_UNITS_CHECK` refuses the run.
 ### 33.10 The switch
 
 `ARBACE_C2J_CORE`, read by `arbace.c2j.main`: unset, empty or 0, c2j's own (the default); 1, every source of `arbace/`; else paths or
-their beginnings, separated by commas; any other value fails the run. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
+their beginnings, separated by commas; any other value fails the run, and so does, by name, a path that takes no source (of the run's
+recorded ones in a run over all of them; in a run over listed ones, a path that names nothing on `ARBACE_PATH`). The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
 units are read, so none of its own is compiled in; not there, the run fails and says so.
 
 - `ARBACE_C2J_CORE_TEXT`, not empty: each unit goes through its printed text on its way to the emitter (§33.12, CLJE-16).
@@ -26938,7 +26939,7 @@ int64 of its bits, which `Join.Do` and the exports convert (before, a managed wo
 than four, and more than four results (CR8-H15); a handle inside a function's type (CR8-T11), `cstring`, `(pinned bytes)`, as
 everywhere.
 
-### 36.29 Decisions (CR8-H13 to CR8-H18), not ruled: what is built carries the recommended option
+### 36.29 Decisions (CR8-H13 to CR8-H18), built as recommended, confirmed as built by the user, 2026-12-22 21:28 UTC
 
 **DECISION CR8-H13: how a side says what an enum or a record is.**
 - (a) GHC's `Generic` over the side's own declaration, an instance without a body. (b) A class whose instance lists the names and
@@ -28793,6 +28794,7 @@ A word is added with its flat operation in `expressions` or `statements` of `arb
 | CRS23-A5-B13 | the reservation is two words of the state, no `mach.reserve` | the operation the design foresaw | one thread's reservation needs no operation; a program of several is refused until it has one |
 | CRS23-A5-B15 | a switch's cases are the function's named places, by comparisons one after another | read the table by the instructions before the jump; `scf.switch` | nothing is guessed of a compiler's pattern; the comparisons may become a `scf.switch` when speed asks |
 | CRS23-A5-B16 | a store into the file's read-only segments traps, `mprotect` or not | the evaluator's own page rights; nothing | the evaluator keeps no rights; a program that writes its code would go on with the old one |
+| CRS23-A5-B17 | `fma` by whole numbers of 128 bits, written in the table's words | link musl's `fma`; a new function of the evaluator | no library and no new native; the flat program stays whole |
 | CRS23-A5-B14 | floats' exceptions and other rounding modes refused in the lowering, the table saying them | drop the flags | a program that reads them would go on with wrong ones |
 
 ### 44.6 Down to the flat dialect
@@ -28826,7 +28828,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
   places without a name of their own, and only when the program calls nothing through a register.
 - **The code does not change.** The caller of `program` says which addresses the program may not write (`:kept`: the judge, every segment the
-  file maps without writing, the code's and `.rodata`'s); a store there traps by name. So does one after an `mprotect` that lets it: the machine would run
+  file maps without writing, `.rodata`'s too, and every section of instructions, one mapped for writing among them); a store there traps by name, and
+  so does a system call that would write there or put other memory in its place (`read`; `mmap` at a fixed place and `munmap`, by whole pages). So does one after an `mprotect` that lets it: the machine would run
   the new instruction, and what was lowered is the old one. `fence.i` is refused already.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
@@ -28834,7 +28837,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 - **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. Rounding is the default
   mode's and no exception is kept, so the mode's cells are their default, an instruction that sets one is refused (`float-mode`), and one that
   reads an accrued exception for more than to accrue in it is refused (`float-flags`). A row's own use of a conversion's exceptions (in range or
-  not, exact or not) is worked out by comparisons. `fma` is refused (`word`): the C library's is not linked here.
+  not, exact or not) is worked out by comparisons. **`fma`** is a function of the
+  program's own (`mach$fma64`, `mach$fma32`), made of the table's words: the product and the addend as whole numbers of 128 bits, added and rounded once.
 - **`clz`, `ctz`, `popcnt`** are the evaluator's functions `a_clz_64`, `a_ctz_64` and `__builtin_popcountll` (the native emitter has not the last), a narrower
   number made one of 64 bits first.
 - Refused besides: an instruction with a relocation (`reloc`: link the object first), what the table refuses.
@@ -28854,22 +28858,30 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
 - **rv64i's 44 programs**: 19 end as their header says; 4 end by the same trap with the core's one status; 3 use a system call that is not handed
   on (`clone`, `openat`, `futex`); 1 holds an instruction as data; 1 stores into `.rodata`, a trap here by its name; 16 are refused: 13 for the
   floats' exceptions or modes, 3 for D4.
-- eleven programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
+- eighteen programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
   held to a length, `:lines`), a call that is its section's last instruction, whose callee reads the return address, and `mach-riscv64-edges`, thirteen checks
   one after another that no other program makes; and six that must trap by name: a function that returns elsewhere, a section whose last instruction goes on into
   bytes that are no code, a call to a place that is no function's, a store-conditional at an odd address, a store into the text, and one after `mprotect`.
+  Six more: a store into code that the file maps for writing, an atomic one into `.rodata`, a `read` into the text, an `mmap` over it and one
+  over its page, which must trap, and a
+  switch beside a call through a register in text of no function's symbol. And `mach-riscv64-fma`: every three of 26 operands of each format and
+  4,000 by chance, among them the rounded product taken away and results below the least normal number, mixed into four numbers held to rv64i's, and one sum
+  that only the last bit kept in a shift rounds as it should.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a
 switch's case unknown, values read after the instruction, a reservation always held, a register not handed to a call through a register, a middle
 entered with the numbers from before it, numbers kept past a call, a conversion without its rounding, a box unread; a
 tail call that forgets what its caller wants, a reservation of any size, an integer rounded twice, the other link register unwritten, a system call's result
-unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text.
+unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text; code
+mapped for writing not kept, an atomic store into `.rodata`, places taken for cases that are functions, a mapping over the text, a product
+rounded before the addition, a shift's last bit not kept.
 
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
 members have no function. Of 1,092 functions 1,077 are lowered; 11 are refused for `fma` (5 use it, 6 call one that does), 4 because they read or
-set the floats' accrued exceptions or mode (`fpgetround`, `fpgetsticky`, `fpsetround`, `fpsetsticky`).
+set the floats' accrued exceptions or mode (`fpgetround`, `fpgetsticky`, `fpsetround`, `fpsetsticky`). With `fma` built (2026-12-23) the 11 are lowered too: 1,088, by a
+run of the six members alone that had a refusal.
 Its switches are tables of addresses of 32 bits: at 48 symbols of its data one begins, 4,434 words in all, and every one is among the places the jump is
 compared with. A table of differences is judged by the program above alone.
 
@@ -28898,6 +28910,16 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
   never an offset from the instruction. amd64's rows read it with RIP beside it as 0 (§46.2); arm64's adr and literal rows read it as the
   address (§47.2), as the branches' rows do. A judge hands a row the same: the address the instruction's bytes name, never the raw
   immediate, so that a row which adds the instruction's address again differs under the judge as it does under the lowering.
+
+### 44.9 What is left of the lowering
+
+Each is refused by name, or traps by name, until it is built:
+
+- **The floats' accrued exceptions** (`float-flags`): 4 of newlib's 1,092 functions. `fpgetsticky` and `fpsetsticky` need every float operation's exceptions kept, estimated at
+  about two hours' work; `fpgetround` and `fpsetround` need the rounding mode as well.
+- **Another rounding mode** (`float-mode`): every float operation in software for it.
+- Several threads (`mach.reserve`, B13), 16-byte atomics (`wide-atomic`), an object that is not linked (`reloc`).
+- What a program's own `mprotect` takes away is not kept: a page made read-only is still written.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -29297,19 +29319,25 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
 - **`mach-arm64-musl.s`**: musl 1.2.6's strlen, memcpy, memset, atoi, qsort and the `__qsort_r` it calls with qsort's own cycle, sift
   and trinkle, and qsort_nr's wrapper_cmp, the words of Alpine's musl-dev-1.2.6-r7 aarch64 `libc.a` (SHA-256 5fcac2cb...86c1, the one §42
   read), read as bytes by arbace.asm.elf; each of the 14 relocated instructions written as the instruction it is (`bl`, `b`, `adrp`,
-  `add :lo12:`), the others `.inst`. Assembled, the words equal the members' but in the 14 relocated fields, word by word.
+  `add :lo12:`), the others `.inst`. **Compared with Arbace's own tools alone** (round 2, stage 0, no host tool): the members read out of
+  `libc.a` by `arbace.asm.ar` (below), their sections and relocations by arbace.asm.elf, the fixture assembled by arbace.asm.arm64.obj;
+  of the ten functions' 670 words every one equal to its member's, and each of the members' 14 relocations at the same place in the
+  fixture, 5 as a relocation of the same type, symbol and addend (memcpy's two calls, qsort's `adrp` and `add` of wrapper_cmp, its `b`
+  to `__qsort_r`) and 9 as a branch the assembler resolved to the address of the symbol the relocation names (calls of cycle, sift and
+  trinkle). The comparer is scratch (`cmp-musl2.ae`), kept with its log in the queue's data (`data/asm-flat-arm64/`); round 1's
+  comparison was host-free too, with a scratch reader of ar in Arbace, the one `arbace.asm.ar` became.
 
 | function | origin | instructions | what it exercises |
 |---|---|---|---|
-| selects | own | 20 | csel, csinc, csneg, csinv and cset, csetm, cinc, cinv, ccmp, ccmn after signed and unsigned comparisons |
-| fields | own | 20 | ubfx, sbfx, bfi, bfxil, ubfiz, sbfiz, lsl, lsr, asr, sxtb, sxth, uxtb, sxtw (UBFM, SBFM, BFM), extr, ror; a W write over a 64-bit value |
-| chains | own | 20 | a chain of tbz and tbnz on W and X bits 0 to 63, a tbz loop that counts bits |
+| selects | own | 25 | csel, csinc, csneg, csinv and cset, csetm, cinc, cinv, ccmp, ccmn after signed and unsigned comparisons; ccmn's Z and N read where ccmp's differ; gt and le after a comparison of equal numbers |
+| fields | own | 21 | ubfx, sbfx, bfi, bfxil, ubfiz, sbfiz, lsl, lsr, asr, sxtb, sxth, uxtb, sxtw (UBFM, SBFM, BFM), extr (#17 and #0), ror; a W write over a 64-bit value |
+| chains | own | 32 | a chain of tbz and tbnz on W and X bits 0 to 63 (a tbz on bit 35, whose bit 3 differs), a tbz loop that counts bits, a jump through a register (adrp and add) back into the middle of a block |
 | frames | own | 23 + 10 | stp/ldp pre- and post-index prologues and epilogues, a recursion seven deep, ldr/str pre and post |
 | atomics | own | 22 | an ldxr/stxr loop that retries (clrex clears the first reservation), ldaxr/stlxr, LSE's ldadd, swpal, cas and casal (one equal, one not) |
 | switch | own | 14 + 18 (kind and its cases) | a jump table of the cases' addresses reached by adrp and add, `ldr x, [x, w, uxtw #3]`, `br` |
 | strlens | own, musl's strlen | 14 + 23 | strlen from an address no multiple of 8 and one that is |
 | copies | own, musl's memcpy | 45 + 99 | each of memcpy's ways: above 128 bytes (the loop with ldp/stp pre-index), 64 to 96, 32 to 64, 16 to 32, 8 to 16, 4 to 8, 1 to 3, none |
-| fills | own, musl's memset | 39 + 65 | each of memset's ways: dc zva of 64-byte blocks (DCZID_EL0), the loop of stp q pairs, 16 to 96 bytes by str/stur q, 8 to 16, 4 to 8, 1 to 3, none; dup and umov |
+| fills | own, musl's memset | 46 + 65 | each of memset's ways: dc zva of 64-byte blocks (DCZID_EL0), the loop of stp q pairs, 16 to 96 bytes by str/stur q, 8 to 16, 4 to 8, 1 to 3, none; dup and umov; the zero fill's words summed (x20) before anything writes over them |
 | numbers | own, musl's atoi | 26 + 27 | atoi over four texts, signs, spaces, the least int |
 | sorts | own, musl's qsort | 28 + 456 (qsort 4, wrapper_cmp 2, __qsort_r 220, trinkle 128, sift 60, cycle 42) | qsort of 32 words by a signed compare (cset, csinv) and of 25 elements of 10 bytes, through wrapper_cmp's `br` and `blr`; ctz by rbit and clz |
 
@@ -29318,6 +29346,8 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
 - **`mach-arm64-adr.s`** (the ADR cure): a literal load of each width (w, x, sw, s, d, q, and prfm), then adr back and forward into a
   block, each place compared with adrp and add's and reached by `br`; a step that differs writes its letter. Failing first, on the rows
   that added `pc` again: each literal load's run ends in a segmentation fault, and the adr steps in "nothing is decoded at 0x420308".
+- **`mach-arm64-through.s`** (round 2, riscv64's `mach-riscv64-through.s`): a call through a register to a place only the memory says;
+  what one function there writes (`writes`, x20) and the one called leaves alone is still the caller's (exit 5).
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
   convention is taken for granted), FPCR read (`mach-arm64-fpcr.s`, the table's refusal), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
   no row for the operands [3 7 14 1 X0]").
@@ -29329,6 +29359,17 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
   how the judge reads: C as amd64's borrow sends musl's memcpy past the area onto the driver's pointer (a segmentation fault before any
   word is compared), LDP's post-index writeback in depth's epilogue fails the return address's check, and LDR's post-index one stops the
   driver's own loop (the 60 s limit). The controls' texts are A8's rows' (`(sp-base b)` among them): a change of those rows moves them.
+- **Round 2's controls** (the review of fe4efe484a, its MEDIUM and LOWs), each found where it names: DC ZVA that zeroes 48 bytes, not 64
+  ("fills x20"), gt read as ge ("selects x26"), ccmn computed as ccmp ("selects x24", Z), tbz's bit taken below 32 ("chains x9"), extr
+  by 0 taking the first register ("fields x28"), the lowering's `:any-reads` (`mach-arm64-through.s` "ended with 0", not 5) and
+  `:known-everywhere` (the jump back into chains' block: "chains x24", 3, not 13). Fourteen controls in all. `:keep-dead` has none: what
+  it keeps is what no cell reads, so no state shows it (riscv64's and amd64's have none either).
+- **What holds dc zva**: in round 1 fills' second memset (100 bytes of 0xc3 from area+100) wrote over the bytes only dc zva had zeroed
+  before the state was read, so a DC ZVA of 48 bytes survived (the review's MEDIUM). Now fills sums the 23 words from area+56 to
+  area+240 into x20 right after the zero fill, before any other memset: a block's bytes that dc zva leaves change x20.
+- **A processor's run missing is a failure**: `arbace.kernel.asm.run`'s `processor` runs the executables on this processor when os.arch is
+  the machine's `:host`; when it is not, but `uname` (ARBACE_ASM_CPU, which `bin/core-kernel` hands on as `Linux/aarch64`) says the
+  machine's `:uname`, the check fails by name ("this processor: not run: os.arch says ..."), where round 1 dropped the two runs silently.
 
 What the table needed (A8's file, the smallest part): Q0..Q31 as cells of 128 bits; the Q loads and stores beside the X ones (unsigned
 offset, unscaled, pre, post, pairs); `dup` of a byte into sixteen and `umov` of the lower half; MRS of DCZID_EL0 and DC ZVA. The judge of
@@ -29336,13 +29377,27 @@ offset, unscaled, pre, post, pairs); `dup` of a byte into sixteen and `umov` of 
 three more controls (STPQi's second register, dup's upper half, dc zva of 32 bytes). The lowering (`arbace.kernel.asm.flat`) needed
 nothing: every function, the program and the refusals lower as they are. `arbace.kernel.asm.run` gained arm64's system call (X8 the
 number, X0 to X5, the result in X0, nothing else touched: Linux's generic numbers, riscv64's) and the linker's AArch64 target by the
-directory's name.
+directory's name. Round 2 found one thing the table does not yet do on the flat dialect: ADR's row reads its operand as an offset from
+pc, where the lowering hands it as an address whole (§44.6's :target), so `adr` gives pc plus the address (and the literal loads,
+whose operand is the same kind, likely too); chains' jump back takes its address by adrp and add, and the row is A8's to cure.
 
 **Failing first**: on the base (82620de40e) the same data are refused at the link, the arm64 objects taken for x86-64 ones ("not an x86-64
 object", five of five), and the run has no system call for arm64. **Measured** 2026-12-23 on this host (the VM, arm64, stage 0, under
 heavy-lock on 4 cores, the evaluator kept): **14 judged, 0 failed** (the processor's two runs, the eleven functions' state, the program, the
 three refusals, the seven controls), 118 of the table's 459 records met, 2 min 1 s, 1.6 GiB at the peak; the lowering alone of the five
 executables, 34 s. Not judged here: an amd64 host, where the verb refuses by name.
+
+**Round 2, measured** 2026-12-23 at a3564dadd4 (main's 922d2d5647 merged), the same host and settings: **23 judged, 0 failed** (the
+processor's runs of the state and the two programs that pass, the eleven functions' state, the five programs, fourteen controls), 118
+records met, 1 min 58 s, 1.6 GiB; `bin/core-kernel asm-sample` 251 judged, 0 failed (ar's three among them), 13 s.
+
+**`arbace.asm.ar`** (`arbace/asm/ar.ae`, beside arbace.asm.elf): ar archives as GNU ar writes them, read (the table of names past 15
+bytes, the symbol table skipped, every header checked, a wrong one refused by name: "ar: the member at 138 is 999 bytes, past the end",
+the sample's control `ar-size`) and written (deterministic, for the sample's own archive of two members named past 15 bytes). `bin/core-kernel
+asm judge CROP OUT LIST` takes a line `FILE.a` (every member that is ELF, labelled `FILE.a(MEMBER)`) or `FILE.a(MEMBER)`, so that a
+library's figures come from the archive itself: `libc.a` above (§42's), from the archive, 02:36:13 to 02:37:42 UTC: 1,350 members, 3,190
+code sections, 3,190 equal, 0 failed, 0 refused, 84,192 instructions, 0 bytes undecoded, 1 min 29 s, 1.0 GiB: §42's figures, which were
+read from the members extracted.
 
 #### 47.5.1 Decisions, built as recommended, not ruled
 

@@ -17,8 +17,9 @@
   "What the harness knows of an instruction set's Linux: its system call's record, the registers of the number, the arguments and the result,
   the stack pointer, what the call itself leaves in other registers (flat/decoded's :also), and its numbers for the calls passed on, to
   x86-64's, which ci's Linux takes. :state names the words a function leaves in the state judge, 32 of memory after them; :host the
-  processor (os.arch) that runs the programs itself, when this one is it."
-  {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64"}
+  processor (os.arch) that runs the programs itself, when this one is it; :uname the same processor as `uname -s`/`uname -m` say it, which
+  bin/core-kernel hands on (ARBACE_ASM_CPU): there a processor's run that does not happen is a failure, not a silence (CRS23 A8's review)."
+  {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64" :uname "Linux/x86_64"}
                      {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group
                       :calls (into {} (map (juxt identity identity)) [0 1 3 8 9 10 11 12 20 39 60 62 186 218 231])
                       :state (into '[rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15]
@@ -30,7 +31,7 @@
                           93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9}}
                        :state (vec (for [i (range 1 32)] (str "x" i))))
    ;; CRS23 A8 (§47.5): svc leaves every register but X0 as it was
-   :asm-arm64 (assoc '{:record "SVC" :number X8 :args [X0 X1 X2 X3 X4 X5] :result X0 :stack SP :host "aarch64"
+   :asm-arm64 (assoc '{:record "SVC" :number X8 :args [X0 X1 X2 X3 X4 X5] :result X0 :stack SP :host "aarch64" :uname "Linux/aarch64"
                 :calls {;; Linux's generic numbers, riscv64's: close lseek read write writev mprotect
                         57 3, 62 8, 63 0, 64 1, 66 20, 226 10
                         ;; exit exit_group set_tid_address kill getpid gettid munmap brk mmap
@@ -56,27 +57,38 @@
         i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
     (.getLong b (int i))))
 
+(defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
+(defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
 (defn- segments
   "What the kernel maps of an ELF executable's BYTES, each PT_LOAD by whole pages: [{:from :to ADDRESSES :data [0-255] :write BOOLEAN}]; what follows the
   file's part is the file's own bytes to the page's end, or zeros when the segment is longer in memory."
   [^bytes bytes]
-  (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)
-        down (fn [x] (* page (quot (long x) page))) up (fn [x] (down (+ (long x) (dec (long page)))))]
+  (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)]
     (vec (for [i (range (.getShort b 56)) :let [h (int (+ (.getLong b 32) (* 56 (long i))))] :when (= 1 (.getInt b h))
                :let [offset (.getLong b (+ h 8)) at (.getLong b (+ h 16)) size (.getLong b (+ h 32)) room (.getLong b (+ h 40)) end (+ offset size)
                      end (if (> room size) end (min (alength bytes) (long (up end))))]]
            {:from (down at) :to (up (+ at room)) :write (not= 0 (bit-and 2 (.getInt b (+ h 4))))
             :data (when (pos? size) (mapv #(bit-and 0xff (long %)) (java.util.Arrays/copyOfRange bytes (int (down offset)) (int end))))}))))
 
+(defn- kept
+  "What the program may not write, [[LOW HIGH) ...]: the segments LOADED the file maps without writing, and its sections of instructions wherever they
+  are, one that it maps for writing too: the code that runs is what was lowered."
+  [loaded o]
+  (vec (concat (for [{:keys [from to write]} loaded :when (not write)] [from to])
+               (when-not (= flat/*mutant* :segments-alone)
+                 (for [s (:sections o) :let [a (long (:addr s)) n (long (:size s))]
+                       :when (and (= 6 (bit-and 6 (long (:flags s)))) (pos? n) (not-any? (fn [l] (and (not (:write l)) (<= (long (:from l)) a) (<= (+ a n) (long (:to l))))) loaded))]
+                   [a (+ a n)])))))
+
 (defn commands
   "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
   [crop bytes table & [edit]]
-  (let [o (elf/read-object bytes) loaded (segments bytes) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop)
+  (let [o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
-        p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop) :kept (for [{:keys [from to write]} loaded :when (not write)] [from to]))
+        p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop) :kept keep)
         n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
         statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(seq (:data %)) loaded))
@@ -97,6 +109,18 @@
                                          ;; a number no Linux has
                                          (list 'when '(cmp "ge" "u64" (il 0) (i 1024)) (list 'do [(st (cell result) '(i -38)) '(ret)]))
                                          (list 'when '(cmp "lt" "i64" (il 1) (i 0)) (list 'do [(eff '(trap "a system call this judge does not pass on"))]))
+                                         ;; a call that would write what is kept, or take it away: read, and mmap at a place that is fixed, munmap
+                                         (list 'when (reduce #(list 'bin "or" "u64" %1 %2) '(i 0)
+                                                             (when-not (= flat/*mutant* :calls-anywhere)
+                                                              (for [[nr at n] [[0 1 2] [9 0 1] [11 0 1]] [lo hi] keep
+                                                                   ;; memory comes and goes by whole pages
+                                                                   :let [[lo hi] (if (= nr 0) [lo hi] [(down lo) (up hi)])]
+                                                                   :let [arg #(ld (cell (nth args %))) and* #(reduce (fn [a b] (list 'bin "and" "u64" a b)) %&)]]
+                                                               (and* (list 'cmp "eq" "i64" '(il 1) (list 'i nr))
+                                                                     (if (= nr 9) (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg 3) '(i 0x10)) '(i 0)) '(i 1))
+                                                                     (list 'cmp "lt" "u64" (arg at) (list 'i hi))
+                                                                     (list 'cmp "gt" "u64" (list 'bin "add" "u64" (arg at) (arg n)) (list 'i lo))))))
+                                               (list 'do [(eff '(trap "a system call that writes what the program may not write, its code among it"))]))
                                          (st (cell result) (apply call sys '(il 1) (map #(ld (cell %)) args)))]))))
                   (list 'code main 1 0 0 0 0 []
                         (list 'do (vec (concat
@@ -168,6 +192,13 @@
       (not= status (:exit header)) (str ended "; not " (:exit header))
       (not= (String. (bytes-of (str out ".out")) "ISO-8859-1") (:stdout header)) "another output")))
 
+(defn processor
+  "Whether CROP's programs run on this processor: :runs when ARCH (os.arch) is its :host; :missing when CPU (ARBACE_ASM_CPU, uname's words) is
+  its :uname all the same, a failure said by name; else nil, a host of another processor."
+  [crop arch cpu]
+  (let [{:keys [host uname]} (machines crop)]
+    (cond (= host arch) :runs (and uname (= uname cpu)) :missing)))
+
 (defn check
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
   recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
@@ -197,9 +228,12 @@
                                (.setExecutable (java.io.File. exe) true)
                                [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil]))]
     (concat
-     (when (= (:host (machines crop)) (System/getProperty "os.arch"))
-       (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself n judge))
-               (for [[n _ want] picked :when (= want :pass)] (itself n #(held want (headers n) %1 %2)))))
+     (case (processor crop (System/getProperty "os.arch") (System/getenv "ARBACE_ASM_CPU"))
+       :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself n judge))
+                     (for [[n _ want] picked :when (= want :pass)] (itself n #(held want (headers n) %1 %2))))
+       :missing [["this processor" (str "not run: os.arch says " (System/getProperty "os.arch") ", not " (:host (machines crop)) ", on a host whose uname says "
+                                        (System/getenv "ARBACE_ASM_CPU")) nil]]
+       nil)
      (for [k (if values [:state :values] [:state]) :let [[n judge] (of k) [p recs] (judged n table nil judge)]] [n p recs])
      (for [[n _ want] picked :let [[p recs] (judged n table nil #(held want (headers n) %1 %2))]] [n p recs])
      (for [[nm {:keys [mutant] [a b] :table [c d] :unit} k words] controls
