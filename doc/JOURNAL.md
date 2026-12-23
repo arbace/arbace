@@ -1999,3 +1999,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Cured here:** a reify whose code stands twice in a unit is one class again (each object holds its own copy's bodies); a reify of an analysis the compiler gave up is no longer emitted; an integer constant past 64 bits is no `int`; a NaN constant reads back.
 - **Held for the user's word (clj-long-1223, 9d082878f7):** a primitive hint's conversions as the JVM's, in the three places together, as ruled for after the goal; it also makes the evaluator refuse a mismatched `recur`.
 - **Not run at the merge:** `clojure-sample` and `clojure-emit` whole: the first builds the runtime again (12 GB, over 20 minutes) and stands on the final proofs' list; c2j's text of 13 namespaces is main's byte for byte.
+
+## 2026-12-23 12:46 UTC: Lowered machine code: a check already passed is not made again (mach-speed-1223)
+
+- **What it does:** arbace/kernel/asm/flat.ae's `passed-checks`: a row's trap whose condition reads cells and numbers alone, or a store's kept check, that every path into it has passed with none of its cells written since, is left out. A must walk over the function; a call, a system call, a place a jump through a register may land on and the entry know nothing.
+- **Measured:** 31% fewer evaluator steps at -O0 on the Mac's programs; the text shrinks by as much as the checks that go.
+- **The judge:** `:ends` rows compare the standard output whole; `:traps` rows whole where the processor ends by a signal too, else as a prefix; an empty verdict word is refused by name. Fixture mach-arm64-trap-out.s and its controls fail under the judge of before.
+- **Taken out before the merge:** the second cut (a cell given back that is already held, 42 to 50% of the gives): mach-speed-2-1223. The third is measured first.
+- **Judged:** asm-flat-amd64 on this processor at the merge: 111 judged, 0 failed (16 min on a host loaded near 60); arm64 and riscv64 whole on the Mac at cc2237f399, the lowered text of the six programs equal byte for byte since.
