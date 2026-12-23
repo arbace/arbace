@@ -2590,9 +2590,11 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   armed and no child; several, the scheduler's), and with a child alive it waits on, though crt never sends `SIGCHLD`. `wait4`
   without `WNOHANG` waits for the host's wait on a goroutine of its own, as a pipe's read does: the other threads run, a
   signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else made again), the host's wait kept for the restarted
-  call, and `wait4(-1)` waits for whichever child ends first, as do_wait does (wait-any-run, where crt waited for one child of
-  its map alone; wait4-intr-run; F3: the host's wait held the thread to the child's end); crt never sends `SIGCHLD` and no
-  signal from outside the process reaches the program (a child's `kill` of its parent: `getppid` answers 1).
+  call, and `wait4(-1)` waits for whichever child ends first, as do_wait does, the eldest of those already ended, as do_wait
+  walks the children in the order they were made (wait-any-run, where crt waited for one child of its map alone;
+  wait-both-ended-run, where it took them in Go's map order; wait4-intr-run; F3: the host's wait held the thread to the
+  child's end); crt never sends `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of its
+  parent: `getppid` answers 1).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.

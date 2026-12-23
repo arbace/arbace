@@ -60,10 +60,26 @@ end; kept when a signal interrupted the wait that began it, for the restarted wa
     (.child s pid (addr (lit childProc :done true :status (<< (bit-and code 0xff) 8))))
     (return pid)))
 
-(go/method child [^{:tag (* Sys)} s ^int pid ^{:tag (* childProc)} c]
+(go/method child "child records the child pid, made last (kids: a pid the host reuses moves to the end).\n" [^{:tag (* Sys)} s ^int pid ^{:tag (* childProc)} c]
   (when (== (.-procs s) nil)
     (set! (.-procs s) (make (map int (* childProc)))))
-  (aset (.-procs s) pid c))
+  (aset (.-procs s) pid c)
+  (let [ks (subslice (.-kids s) _ 0)]
+    (range [_ k (.-kids s)]
+      (when (and (!= k pid) (!= (aget (.-procs s) k) nil))
+        (set! ks (append ks k))))
+    (set! (.-kids s) (append ks pid))))
+
+(go/method children "children is the pids of the children not yet reaped, the eldest first (copy_process adds each child at the tail
+of the parent's children and do_wait_thread walks them in order: wait4(-1) takes the eldest of those ended; the reading of
+crt-signals-1223's wait-any cure, E2: crt took them in Go's map order, at random).
+" ^{:tag (slice int)} [^{:tag (* Sys)} s]
+  (let [ks (subslice (.-kids s) _ 0)]
+    (range [_ k (.-kids s)]
+      (when (!= (aget (.-procs s) k) nil)
+        (set! ks (append ks k))))
+    (set! (.-kids s) ks)
+    (return ks)))
 
 (go/method cstrings ^{:tag (slice string)} [^{:tag (* Sys)} s ^uint64 a]
   (let [m (.-M s)
@@ -201,36 +217,38 @@ host's wait kept for the restarted call (crt-signals-1223, the reading's F3: the
 
 (go/method waitAny "waitAny is wait4(-1): whichever child ends first (Linux's do_wait over every child; the reading of crt-signals-1223's
 wait-any.c: crt waited for one child of the map alone). A vfork child already ended, or a host wait already done, is taken at once;
-with WNOHANG each other child's host wait4 is asked without waiting, else every child's host wait runs (startWait) and the thread
+the children taken eldest first (children), each child's host wait4 asked without waiting; with WNOHANG none ended is 0, else every
+child's host wait runs (startWait) and the thread
 waits for the first to end (reaped's token) as a pipe's read waits (awaitIO), a signal ending the wait (-ERESTARTSYS).
 " ^int64 [^{:tag (* Sys)} s ^uint64 status ^int options]
   (let [m (.-M s)]
     (while true
       (when (== (len (.-procs s)) 0)
         (return (- 10))) ; ECHILD
-      (range [k c (.-procs s)]
-        (when (.-done c)
-          (when (!= status 0)
-            (.Store32 m status (conv uint32 (.-status c))))
-          (delete (.-procs s) k)
-          (return (conv int64 k)))
-        (when (!= (.-wait c) nil)
-          (select
-            (case (<! (.-done (.-wait c)))
-              (return (.takeWait s k c status)))
-            (default))))
-      (when (!= (bit-and options syscall/WNOHANG) 0)
-        (range [k c (.-procs s)]
+      ;; the eldest child ended first: a vfork child's, a host wait done, or the host's wait4 asked without waiting
+      (range [_ k (.children s)]
+        (let [c (aget (.-procs s) k)]
+          (when (.-done c)
+            (when (!= status 0)
+              (.Store32 m status (conv uint32 (.-status c))))
+            (delete (.-procs s) k)
+            (return (conv int64 k)))
+          (when (!= (.-wait c) nil)
+            (select
+              (case (<! (.-done (.-wait c)))
+                (return (.takeWait s k c status)))
+              (default)))
           (when (and (== (.-wait c) nil) (!= (.-p c) nil))
             (let [^syscall/WaitStatus ws 0
-                  (values r err) (syscall/Wait4 k (addr ws) options nil)]
+                  (values r err) (syscall/Wait4 k (addr ws) (bit-or options syscall/WNOHANG) nil)]
               (when (!= err nil)
                 (return (eno err)))
               (when (> r 0)
                 (when (!= status 0)
                   (.Store32 m status (conv uint32 ws)))
                 (delete (.-procs s) k)
-                (return (conv int64 r))))))
+                (return (conv int64 r)))))))
+      (when (!= (bit-and options syscall/WNOHANG) 0)
         (return 0))
       (range [k c (.-procs s)]
         (when (and (== (.-wait c) nil) (!= (.-p c) nil))
