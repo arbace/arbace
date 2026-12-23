@@ -1,0 +1,551 @@
+;; coreflat: a native image in its binary form (doc/core/BACKEND-PILOT.md §35, CR12-P117 to P121): the text image's facts (native.ae's
+;; ParseNative) as tables, and its functions' bytes laid out as they are mapped, sealed by tools/flatrun --native-seal, which checks every
+;; function by its ISA's check once and writes each verdict down beside the check's own identity (Checker). A load reads the tables and
+;; the bytes, asks their SHA-256 and, when the seal's check is this program's, checks nothing again; else the instructions' part is read
+;; too and each function is checked at its first entry, as a text image's is. The text is the record people and tools read: BinText is
+;; it again from the binary, byte for byte, which Seal asks of every image it makes. Sealed with its unit (CR12-P121), a load builds a
+;; function's evaluator steps at their first need.
+(in-ns 'go.arbace.coreflat) (go/file "native_bin.go" :doc "coreflat: a native image in its binary form (doc/core/BACKEND-PILOT.md §35): sealed, loaded, and its text again.\n" :imports [
+    [bufio "bufio"]
+    [bytes "bytes"]
+    [sha256 "crypto/sha256"]
+    [binary "encoding/binary"]
+    [hex "encoding/hex"]
+    [fmt "fmt"]
+    [io "io"]
+    [os "os"]
+    [sort "sort"]
+    [strconv "strconv"]
+    [strings "strings"]
+    [ci "arbace/ci"]])
+
+(go/const ^{:doc "binMagic begins a binary image, its format's number and its ISA's name after it.\n"} binMagic "arbace-native-bin ")
+(go/const binFormat "arbace-native-bin 2 ")
+
+(go/const ^{:doc "binHeader is the header's bytes: the format's line (32), the lengths of the seven parts and the callees line's number (8 each),\nthe check's identity (96), the SHA-256 of the unit it was sealed with (zeros for none), of the text image it was made from,\nits emitter's key (zeros for none known), the cold part's SHA-256 and, last, that of all before it and of the hot part (32 each).\n"} binHeader 352)
+
+(go/const binParts 32)
+(go/const binChecker 96)
+(go/const binUnit 192)
+(go/const binText 224)
+(go/const binEmitter 256)
+(go/const binCold 288)
+(go/const binSeal 320)
+
+(go/const ^{:doc "The words of a function's record and of an exit's.\n"} fnWords 23)
+(go/const exitWords 11)
+
+(go/var ^{:tag string :doc "Checker names the checks that are linked (arbace/corecheck's init: the digest of their sources and the build's mode), \"\" for\nnone or an unnamed one: no image is then sealed, and no seal taken for a check.\n"} Checker)
+
+(go/var ^{:tag bool :doc "NativeSealAsked: a binary image's SHA-256 compared; tools/flatrun --native-seal-asked off clears it (a control): a changed byte\nthen runs.\n"} NativeSealAsked true)
+
+(go/var ^{:tag bool :doc "NativeSealedOnly: an image that would be checked here, function by function, is refused by name: tools/flatrun --native-sealed-only,\nthe drivers' that seal their images.\n"} NativeSealedOnly)
+
+(go/func ImageOf "ImageOf asks that im, a binary image, was made from the text image text, by the emitter of the key emitter (\"\": none known).\n" ^error [^{:tag (* NativeImage)} im ^{:tag (slice byte)} text ^string emitter]
+  (let [t (sha256/Sum256 text)
+        ts (hex/EncodeToString (subslice t 0))]
+    (when (== emitter "")
+      (set! emitter "none"))
+    (cond
+      (== (.-TextSum im) "")
+      (return (fmt/Errorf "native: a text image, not one sealed of a text"))
+      (!= ts (.-TextSum im))
+      (return (fmt/Errorf "native: the image was made from another text: %s, not %s" (.-TextSum im) ts))
+      (!= emitter (.-Emitter im))
+      (return (fmt/Errorf "native: the image was made by another emitter: the key %s, not %s" (.-Emitter im) emitter))))
+  (return nil))
+
+;; the parts, in the file's order: the hot ones (fns, exits, wide, strs, code), then the cold (ids, pool). A string is its place and
+;; its length in strs (hot) or in the pool's own strings.
+(go/type binWriter "binWriter makes the tables: a string once, its number of place and length.\n" (struct
+    ^{:tag (slice byte)} fns
+    ^{:tag (slice byte)} exits
+    ^{:tag (slice byte)} wide
+    ^{:tag (slice byte)} strs
+    ^{:tag (slice byte)} ids
+    ^{:tag (slice byte)} pool
+    ^{:tag (slice byte)} cstrs
+    ^{:tag (map string int)} at
+    ^{:tag (map string int)} cat
+    ^{:tag (map string int)} entry))
+
+(go/func put32 ^{:tag (slice byte)} [^{:tag (slice byte)} b & ^{:tag (slice int)} vs]
+  (range [_ v vs]
+    (set! b (.AppendUint32 binary/LittleEndian b (conv uint32 v))))
+  (return b))
+
+(go/func get32 "get32 is the word i of b, signed.\n" ^int [^{:tag (slice byte)} b ^int i]
+  (return (conv int (conv int32 (.Uint32 binary/LittleEndian (subslice b (* 4 i)))))))
+
+(go/method str ^int [^{:tag (* binWriter)} w ^string s]
+  (let [(values k ok) (aget (.-at w) s)]
+    (when (not ok)
+      (set! k (len (.-strs w)))
+      (aset (.-at w) s k)
+      (set! (.-strs w) (append (.-strs w) (spread s))))
+    (return k)))
+
+(go/method cstr ^int [^{:tag (* binWriter)} w ^string s]
+  (let [(values k ok) (aget (.-cat w) s)]
+    (when (not ok)
+      (set! k (len (.-cstrs w)))
+      (aset (.-cat w) s k)
+      (set! (.-cstrs w) (append (.-cstrs w) (spread s))))
+    (return k)))
+
+(go/method ins "ins is an instruction's entry in the pool: its bytes' length, its form and its MCInst text (\"\" of an arm64 word), once.\n" [^{:tag (* binWriter)} w ^int n ^string form ^string text]
+  (let [kk (+ (strconv/Itoa n) " " form " | " text)
+        (values k ok) (aget (.-entry w) kk)]
+    (when (not ok)
+      (set! k (/ (len (.-pool w)) 20))
+      (aset (.-entry w) kk k)
+      (set! (.-pool w) (put32 (.-pool w) n (.cstr w form) (len form) (.cstr w text) (len text))))
+    (set! (.-ids w) (put32 (.-ids w) k))))
+
+(go/func exitKind "exitKind is an exit's kind as the text names it, and its number in a record.\n" [^{:tag (* nativeExit)} x] :results [string int]
+  (cond
+    (.-Ret x) (return "ret" 1)
+    (.-Yield x) (return "yield" 2)
+    (.-WCopy x) (return "wcopy" 3)
+    (.-Sj x) (return "sj" 4))
+  (return "step" 0))
+
+(go/func Seal "Seal makes the binary image of the text image text: every function checked by its ISA's check, its verdict in the image. It refuses\nan image whose text is not again its own from the binary, and any when the linked check has no name. With the unit's text (unit not\n\"\") the image is sealed with it: the unit is loaded into p with the image, each function's registers and exits compared with its\ncode command's (attach), so that a load with that unit builds a function's evaluator steps at their first need only. Its second\nvalue is the verdicts' lines, a refused function each, and the counts. The header names the text (its SHA-256) and the emitter's key,\n64 hex digits, \"\" when none is known.\n" [^string text ^{:tag (* ci/Prog)} p ^string unit ^string emitter] :results [(slice byte) string error]
+  (when (or (== Checker "") (> (len Checker) (- binUnit binChecker)))
+    (return nil "" (fmt/Errorf "native: no named check of native images is linked (arbace/corecheck.Identity): nothing sealed")))
+  (when [(values k err) (hex/DecodeString emitter)] (or (!= err nil) (and (!= (len k) 0) (!= (len k) 32)))
+    (return nil "" (fmt/Errorf "native: an emitter's key is 64 hex digits, not %q" emitter)))
+  (let [(values im err) (ParseNative text)]
+    (when (!= err nil)
+      (return nil "" err))
+    (let [w (addr (lit binWriter :at (make (map string int)) :cat (make (map string int)) :entry (make (map string int))))
+          (values code offs) (.layout im (.ids im))
+          ^{:tag strings/Builder} rep (zero strings/Builder)
+          total (len (.-Fns im))
+          bad 0]
+      (range [_ it (.-order im)]
+        (when [f (.-fn it)] (!= f nil)
+          (set! (.-place f) (make (slice int) 5))
+          (set! (.-why f) (.check im f))))
+      (when (!= unit "")
+        (when [err (.places im p unit)] (!= err nil)
+          (return nil "" err)))
+      ;; mapCode's fill of the region's rest is the loader's
+      (range [_ it (.-order im)]
+        (when (== (.-fn it) nil)
+          (set! (.-fns w) (put32 (.-fns w) 1 (.str w (.-line it)) (len (.-line it)) 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+          (continue))
+        (let [f (.-fn it)
+              why (.-why f)
+              n (len (.-Code f))
+              ni (len (.-Insts f))]
+          (when (== (.-ISA im) "arm64")
+            (set! (values n ni) (values (* 4 (len (.-Words f))) (len (.-Words f)))))
+          (when (!= why "")
+            (inc! bad)
+            (.WriteString rep (fmt/Sprintf "%d\t%s\trefused\t%s\n" (.-Fn f) (.-Name f) why)))
+          (set! (.-fns w) (put32 (.-fns w) 0 (.-Fn f) (.-NI f) (.-Body f) (.-NEntry f) (.-NF f) (.-WStride f) (.-NW f) (.-fields it)
+                                 (aget offs (.-Fn f)) n (/ (len (.-exits w)) (* 4 exitWords)) (len (.-Exits f)) ni
+                                 (.str w (.-Name f)) (len (.-Name f)) (.str w why) (len why)))
+          (set! (.-fns w) (put32 (.-fns w) (spread (.-place f))))
+          (range [i _ (.-Exits f)]
+            (let [x (addr (aget (.-Exits f) i))
+                  (values _ k) (exitKind x)
+                  wi (/ (len (.-wide w)) 4)]
+              (when (!= (conv int64 (conv int32 (.-Resume x))) (conv int64 (.-Resume x)))
+                (return nil "" (fmt/Errorf "native: function %d's exit %d resumes past a word" (.-Fn f) (.-Code x))))
+              (when (.-HasW x)
+                (set! k (bit-or k 16)))
+              (range [_ r (.-WIn x)]
+                (set! (.-wide w) (put32 (.-wide w) r)))
+              (set! (.-exits w) (put32 (.-exits w) (.-Code x) k (.-Op x) (conv int (conv int64 (.-Resume x))) (.str w (.-Name x)) (len (.-Name x)) wi
+                                       (len (.-WIn x)) (.-WOut x) (.str w (.-Cut x)) (len (.-Cut x))))))
+          (range [_ q (.-Insts f)]
+            (.ins w (.-Len q) (.-Form q) (.-Text q)))
+          (range [_ q (.-Forms f)]
+            (.ins w 4 q ""))))
+      (let [out (make (slice byte) binHeader)
+            parts (lit (slice (slice byte)) (.-fns w) (.-exits w) (.-wide w) (.-strs w) code (.-ids w) (append (put32 nil (/ (len (.-pool w)) 20)) (spread (append (.-pool w) (spread (.-cstrs w))))))
+            cold (sha256/New)]
+        (copy out (+ binFormat (.-ISA im) "\n"))
+        (range [i p parts]
+          (.PutUint64 binary/LittleEndian (subslice out (+ binParts (* 8 i))) (conv uint64 (len p)))
+          (when (>= i 5)
+            (.Write cold p)))
+        (.PutUint64 binary/LittleEndian (subslice out (+ binParts 56)) (conv uint64 (conv int64 (.-callees im))))
+        (copy (subslice out binChecker binUnit) Checker)
+        (when (!= unit "")
+          (let [u (sha256/Sum256 (conv (slice byte) unit))]
+            (copy (subslice out binUnit binText) (subslice u 0))))
+        (let [t (sha256/Sum256 (conv (slice byte) text))
+              (values k _) (hex/DecodeString emitter)]
+          (copy (subslice out binText binEmitter) (subslice t 0))
+          (copy (subslice out binEmitter binCold) k))
+        (copy (subslice out binCold binSeal) (.Sum cold nil))
+        (range [_ p parts]
+          (set! out (append out (spread p))))
+        (let [seal (binSum out (- (len out) (len (.-ids w)) (len (aget parts 6))))]
+          (copy (subslice out binSeal binHeader) (subslice seal 0)))
+        ;; read again from its bytes, its text the image's
+        (let [same (addr (lit sameText :rest text :line 1))]
+          (when [err (BinText out same)] (!= err nil)
+            (return nil "" err))
+          (when (!= (.-rest same) "")
+            (return nil "" (fmt/Errorf "native: the binary image's text ends at line %d of the image's" (.-line same)))))
+        (.WriteString rep (fmt/Sprintf "native-seal %s: %d functions checked, %d refused; %d bytes, %d of them read at a load\n" (.-ISA im) total bad (len out) (- (len out) (len (.-ids w)) (len (aget parts 6)))))
+        (return out (.String rep) nil)))))
+
+(go/type sameText "sameText is a writer that holds what is written to be the text rest: it refuses the first line that is not.\n" (struct
+    ^{:tag string} rest
+    ^{:tag int} line))
+
+(go/method Write [^{:tag (* sameText)} t ^{:tag (slice byte)} b] :results [int error]
+  (when (not (strings/HasPrefix (.-rest t) (conv string b)))
+    (for [i 0] (and (< i (len b)) (< i (len (.-rest t))) (== (aget b i) (aget (.-rest t) i))) (inc! i)
+      (when (== (aget b i) \newline)
+        (inc! (.-line t))))
+    (return 0 (fmt/Errorf "native: the text from the binary image is not the image's: line %d differs" (.-line t))))
+  (set! (.-line t) (+ (.-line t) (bytes/Count b (conv (slice byte) "\n"))))
+  (set! (.-rest t) (subslice (.-rest t) (len b)))
+  (return (len b) nil))
+
+(go/func binSum "binSum is the seal of the image b, its first hot bytes (header and hot part): their SHA-256, the seal's own place left out.\n" ^{:tag (array 32 byte)} [^{:tag (slice byte)} b ^int hot]
+  (let [h (sha256/New)
+        ^{:tag (array 32 byte)} r (zero (array 32 byte))]
+    (.Write h (subslice b 0 binSeal))
+    (.Write h (subslice b binHeader hot))
+    (.Sum h (subslice r 0 0))
+    (return r)))
+
+(go/type binTables "binTables are a binary image's parts in place.\n" (struct
+    ^{:tag (slice byte)} fns
+    ^{:tag (slice byte)} exits
+    ^{:tag (slice byte)} wide
+    ^{:tag string} strs
+    ^{:tag (slice byte)} code
+    ^{:tag (slice byte)} ids
+    ^{:tag (slice byte)} pool
+    ^{:tag string} cstrs))
+
+(go/func binImage "binImage is the image of a binary one's bytes: b its header and hot part, cold the rest, nil when the caller has not read it (then no\nfunction has its instructions). Both parts' seals are asked first: a table is read only when its bytes are the sealed ones.\n" [^{:tag (slice byte)} b ^{:tag (slice byte)} cold] :results [(* NativeImage) error]
+  (let [^binTables t (zero binTables)
+        pos binHeader
+        sizes (binSizes b)
+        (values isa _ _) (strings/Cut (conv string (subslice b (len binFormat) binParts)) "\n")
+        ^{:tag (slice (slice byte))} hot nil]
+    (when (and NativeSealAsked (!= (binSum b (len b)) (conv (array 32 byte) (subslice b binSeal binHeader))))
+      (return nil (fmt/Errorf "native: a binary image whose bytes are not the ones sealed")))
+    (when (and (!= cold nil) NativeSealAsked (!= (sha256/Sum256 cold) (conv (array 32 byte) (subslice b binCold binSeal))))
+      (return nil (fmt/Errorf "native: a binary image whose instructions' part is not the one sealed")))
+    (range [_ n (subslice sizes 0 5)]
+      (set! hot (append hot (subslice b pos (+ pos n))))
+      (set! pos (+ pos n)))
+    (set! (values (.-fns t) (.-exits t) (.-wide t) (.-strs t) (.-code t)) (values (aget hot 0) (aget hot 1) (aget hot 2) (conv string (aget hot 3)) (aget hot 4)))
+    (when (!= cold nil)
+      (set! (.-ids t) (subslice cold 0 (aget sizes 5)))
+      (let [p (subslice cold (aget sizes 5))
+            n (* 20 (get32 p 0))]
+        (set! (.-pool t) (subslice p 4 (+ 4 n)))
+        (set! (.-cstrs t) (conv string (subslice p (+ 4 n))))))
+    (let [im (addr (lit NativeImage :Fns (make (map int (* nativeFn)) (/ (len (.-fns t)) (* 4 fnWords))) :callees (aget sizes 7) :ISA isa :region (.-code t) :offs (make (map int int))
+                       ))
+          nf (/ (len (.-fns t)) (* 4 fnWords))
+          fs (make (slice nativeFn) nf)
+          exits (make (slice nativeExit) (/ (len (.-exits t)) (* 4 exitWords)))
+          nexti 0]
+      (range [i _ exits]
+        (let [r (subslice (.-exits t) (* 4 exitWords i))
+              k (get32 r 1)
+              x (addr (aget exits i))
+              nw (get32 r 7)]
+          (set! (deref x) (lit nativeExit :Code (get32 r 0) :Ret (== (bit-and k 15) 1) :Yield (== (bit-and k 15) 2) :WCopy (== (bit-and k 15) 3) :Sj (== (bit-and k 15) 4) :HasW (!= (bit-and k 16) 0)
+                               :Op (get32 r 2) :Resume (conv uint64 (get32 r 3)) :Name (subslice (.-strs t) (get32 r 4) (+ (get32 r 4) (get32 r 5))) :WOut (get32 r 8)
+                               :Cut (subslice (.-strs t) (get32 r 9) (+ (get32 r 9) (get32 r 10)))))
+          (set! (.-Call x) (strings/HasPrefix (.-Name x) "core.call"))
+          (for [j 0] (< j nw) (inc! j)
+            (set! (.-WIn x) (append (.-WIn x) (get32 (.-wide t) (+ (get32 r 6) j)))))))
+      (range [i _ fs]
+        (let [r (subslice (.-fns t) (* 4 fnWords i))
+              f (addr (aget fs i))]
+          (when (== (get32 r 0) 1)
+            (let [line (subslice (.-strs t) (get32 r 1) (+ (get32 r 1) (get32 r 2)))]
+              (.refusedLine im line)
+              (when (!= cold nil)
+                (set! (.-order im) (append (.-order im) (lit imageItem :line line)))))
+            (continue))
+          (set! (deref f) (lit nativeFn :Fn (get32 r 1) :NI (get32 r 2) :Body (get32 r 3) :NEntry (get32 r 4) :NF (get32 r 5) :WStride (get32 r 6) :NW (get32 r 7)
+                               :Exits (subslice exits (get32 r 11) (+ (get32 r 11) (get32 r 12)) (+ (get32 r 11) (get32 r 12)))
+                               :Name (subslice (.-strs t) (get32 r 14) (+ (get32 r 14) (get32 r 15)))
+                               :why (subslice (.-strs t) (get32 r 16) (+ (get32 r 16) (get32 r 17)))
+                               :n (get32 r 13)))
+          (when (!= (get32 r 19) 0)
+            (set! (.-place f) (lit (slice int) (get32 r 18) (get32 r 19) (get32 r 20) (get32 r 21) (get32 r 22))))
+          (aset (.-Fns im) (.-Fn f) f)
+          (aset (.-offs im) (.-Fn f) (get32 r 9))
+          ;; its instructions, when the cold part is here: their bytes the region's
+          (when (!= cold nil)
+            (set! (.-order im) (append (.-order im) (lit imageItem :fn f :fields (get32 r 8))))
+            (let [at (get32 r 9)
+                  off 0]
+              (set! (.-Code f) (subslice (.-code t) at (+ at (get32 r 10))))
+              (for [j 0] (< j (.-n f)) (inc! j)
+                (let [e (subslice (.-pool t) (* 20 (get32 (.-ids t) (+ nexti j))))
+                      n (get32 e 0)
+                      form (subslice (.-cstrs t) (get32 e 1) (+ (get32 e 1) (get32 e 2)))]
+                  (if (== (.-ISA im) "amd64")
+                    (set! (.-Insts f) (append (.-Insts f) (lit x86Ins :Off off :Len n :Form form :Text (subslice (.-cstrs t) (get32 e 3) (+ (get32 e 3) (get32 e 4))))))
+                    (do
+                      (set! (.-Words f) (append (.-Words f) (.Uint32 binary/LittleEndian (subslice (.-Code f) off))))
+                      (set! (.-Forms f) (append (.-Forms f) form))))
+                  (set! off (+ off n))))
+              (when (== (.-ISA im) "arm64")
+                (set! (.-Code f) nil))
+              (set! nexti (+ nexti (.-n f)))))))
+      (return im nil))))
+
+(go/func binSizes "binSizes are the parts' lengths and the callees line's number, of a header.\n" ^{:tag (slice int)} [^{:tag (slice byte)} b]
+  (let [out (make (slice int) 8)]
+    (range [i _ out]
+      (aset out i (conv int (conv int64 (.Uint64 binary/LittleEndian (subslice b (+ binParts (* 8 i))))))))
+    (return out)))
+
+(go/func writeText "writeText writes the image's text, as arbace.kernel.native writes it, to w.\n" ^error [^{:tag (* NativeImage)} im ^io/Writer w]
+  (let [b (bufio/NewWriterSize w 65536)]
+    (if (== (.-ISA im) "amd64")
+      (.WriteString b "arbace-native 4 amd64\n")
+      (.WriteString b "arbace-native 3 arm64\n"))
+    (when (>= (.-callees im) 0)
+      (.WriteString b (fmt/Sprintf "callees %d\n" (.-callees im))))
+    (range [_ it (.-order im)]
+      (when (== (.-fn it) nil)
+        (.WriteString b (+ (.-line it) "\n"))
+        (continue))
+      (let [f (.-fn it)
+            tail (lit (slice int) (.-NEntry f) (.-NF f) (.-WStride f) (.-NW f))]
+        (fmt/Fprintf b "fn %d %d %d %d %d %s" (.-Fn f) (.-NI f) (.size f) (.-Body f) (len (.-Exits f)) (.-Name f))
+        (range [i v tail]
+          (when (< (+ i 7) (.-fields it))
+            (.WriteString b (+ " " (strconv/Itoa v)))))
+        (.WriteString b "\n")
+        (range [_ q (.-Insts f)]
+          (.WriteString b (+ "i " (strconv/Itoa (.-Off q)) " " (hex/EncodeToString (subslice (.-Code f) (.-Off q) (+ (.-Off q) (.-Len q)))) " " (.-Form q) " | " (.-Text q) "\n")))
+        (range [i q (.-Forms f)]
+          (fmt/Fprintf b "w %08x %s\n" (aget (.-Words f) i) q))
+        (range [i _ (.-Exits f)]
+          (let [x (addr (aget (.-Exits f) i))
+                (values kind _) (exitKind x)]
+            (fmt/Fprintf b "x %d %s %d %d %s" (.-Code x) kind (.-Op x) (conv int64 (.-Resume x)) (.-Name x))
+            (when (.-HasW x)
+              (.WriteString b " w")
+              (range [j r (.-WIn x)]
+                (when (> j 0)
+                  (.WriteString b ","))
+                (.WriteString b (strconv/Itoa r)))
+              (.WriteString b (+ "/" (strconv/Itoa (.-WOut x)))))
+            (when (!= (.-Cut x) "")
+              (.WriteString b (+ " cut" (.-Cut x))))
+            (.WriteString b "\n")))
+        (.WriteString b "end\n")))
+    (return (.Flush b))))
+
+(go/func hotSize "hotSize is the bytes of a binary image's header and hot part, all of them when the header is not one of this format; ok whether it is.\n" [^{:tag (slice byte)} head ^int64 size] :results [int bool]
+  (when (or (< (len head) binHeader) (!= (conv string (subslice head 0 (len binFormat))) binFormat))
+    (return 0 false))
+  (let [hot binHeader
+        all 0]
+    (range [i n (subslice (binSizes head) 0 7)]
+      (when (or (< n 0) (> (conv int64 n) size))
+        (return 0 false))
+      (when (< i 5)
+        (set! hot (+ hot n)))
+      (set! all (+ all n)))
+    (return hot (== (conv int64 (+ all binHeader)) size))))
+
+(go/func BinText "BinText writes the text image that a binary one's bytes hold to w.\n" ^error [^{:tag (slice byte)} b ^io/Writer w]
+  (let [(values hot ok) (hotSize b (conv int64 (len b)))]
+    (when (not ok)
+      (return (fmt/Errorf "native: not a binary image of the format %q" binFormat)))
+    (let [(values im err) (binImage (subslice b 0 hot) (subslice b hot))]
+      (when (!= err nil)
+        (return err))
+      (return (writeText im w)))))
+
+(go/func OpenNative "OpenNative reads the image of the file path, a text one or a binary one. A binary one sealed by this program's check is loaded with\nno instruction read, each function's verdict the seal's; sealed by another, or when whole (the checks asked for again,\ntools/flatrun --native-check), it is read whole, its functions checked here as a text image's are. The report's first line says\nwhich, and of which text and emitter the image is.\n" [^string path ^bool whole] :results [(* NativeImage) error]
+  (let [(values f err) (os/Open path)]
+    (when (!= err nil)
+      (return nil err))
+    (defer (.Close f))
+    (let [(values st err) (.Stat f)
+          head (make (slice byte) binHeader)]
+      (when (!= err nil)
+        (return nil err))
+      (let [(values n _) (io/ReadFull f head)]
+        (when (not (strings/HasPrefix (conv string (subslice head 0 n)) binMagic))
+          (let [(values rest err) (io/ReadAll f)]
+            (when (!= err nil)
+              (return nil err))
+            (when (and NativeSealedOnly (not whole))
+              (return nil (fmt/Errorf "native: %s: not loaded by its seal: a text image" path)))
+            (return (ParseNative (+ (conv string (subslice head 0 n)) (conv string rest))))))
+        (let [(values hot ok) (hotSize (subslice head 0 n) (.Size st))]
+          (when (not ok)
+            (return nil (fmt/Errorf "native: %s: not a whole binary image of the format %q" path binFormat)))
+          (let [by (strings/TrimRight (conv string (subslice head binChecker binUnit)) "\u0000")
+                sealed (and (not whole) (!= Checker "") (== by Checker))
+                size hot]
+            (when (not sealed)
+              (set! size (conv int (.Size st))))
+            (let [b (make (slice byte) size)
+                  ^{:tag (slice byte)} cold nil]
+              (copy b head)
+              (when [(values _ err) (io/ReadFull f (subslice b binHeader))] (!= err nil)
+                (return nil err))
+              (when (not sealed)
+                (set! cold (subslice b hot)))
+              (let [(values im err) (binImage (subslice b 0 hot) cold)]
+                (when (!= err nil)
+                  (return nil err))
+                (.seals im head by sealed)
+                (when (and NativeSealedOnly (not sealed) (not whole))
+                  (return nil (fmt/Errorf "native: %s: not loaded by its seal: the check %q made its verdicts, not this program's" path by)))
+                (return im nil)))))))))
+
+(go/method seals "seals takes the seal's verdicts for the functions' checks when sealed; else it forgets them, each function to be checked here.\n" [^{:tag (* NativeImage)} im ^{:tag (slice byte)} head ^string by ^bool sealed]
+  (let [^{:tag (array 32 byte)} none (zero (array 32 byte))
+        u (subslice head binUnit binText)
+        first (fmt/Sprintf "sealed\t%d functions checked when the image was made" (len (.-Fns im)))
+        made "none"]
+    (when (!= (conv (array 32 byte) u) none)
+      (set! (.-unit im) u))
+    (when (!= (conv (array 32 byte) (subslice head binEmitter binCold)) none)
+      (set! made (hex/EncodeToString (subslice head binEmitter binCold))))
+    (set! (values (.-TextSum im) (.-Emitter im)) (values (hex/EncodeToString (subslice head binText binEmitter)) made))
+    (when (not sealed)
+      (set! first (fmt/Sprintf "unsealed\tthe check %q made its verdicts, not this program's: checked here" by)))
+    ;; before the lines of the functions the emitter refused
+    (set! (.-Report im) (append (lit (slice string) (+ "-1\t-\t" first "; text " (.-TextSum im) "; emitter " made)) (spread (.-Report im)))))
+  (set! (.-sealed im) sealed)
+  (when (not sealed)
+    (range [_ f (.-Fns im)]
+      (set! (.-why f) ""))
+    (return))
+  (range [_ id (.ids im)]
+    (let [f (aget (.-Fns im) id)]
+      (set! (.-checked f) true)
+      (set! (.-ahead f) true)
+      (set! (.-by f) -1)
+      (when (!= (.-why f) "")
+        (set! (.-bad f) true)
+        (.refuse im f (.-why f))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; an image sealed with its unit (CR12-P121): the unit's text is asked to be the one of the seal, its commands loaded but the bodies of
+;; the image's functions, which the seal's attach held to the image: each is read and built when Go first needs it, at an entry from
+;; Go or at its first exit. A function entered by native calls alone that takes no step is never read.
+
+(go/func codeSpans "codeSpans are the places of the unit's code commands by function: the start, the length, and where in it the attributes start.\n" [^string text] :results [(map int (slice int)) error]
+  (let [r (addr (lit reader :s text))
+        out (make (map int (slice int)))]
+    (while true
+      (.skip r)
+      (when (>= (.-i r) (len text))
+        (return out nil))
+      (let [at (.-i r)
+            (values x err) (.read r)]
+        (when (!= err nil)
+          (return nil err))
+        (let [(values l ok) (assert List x)]
+          (when (or (not ok) (< (len l) 3) (!= (aget l 2) (conv any (conv Sym "core.code"))))
+            (continue)))
+        (let [form (subslice text at (.-i r))
+              o (ToOp x)
+              tail (strings/LastIndex form " :attrs {")]
+          (when (< tail 0)
+            (return nil (fmt/Errorf "native: a code command without its attributes")))
+          ;; the attributes read alone are the command's
+          (let [(values h err) (headOf (subslice form tail))]
+            (when (or (!= err nil) (!= (len (.-Attrs h)) (len (.-Attrs o))) (!= (fmt/Sprint (.-Attrs h)) (fmt/Sprint (.-Attrs o))))
+              (return nil (fmt/Errorf "native: function %d's attributes are not read alone" (attrI o "fn")))))
+          (aset out (conv int (attrI o "fn")) (lit (slice int) at (len form) tail)))))
+    (return out nil)))
+
+(go/func headOf "headOf is a code command without its region, tail its text from its attributes on.\n" [^string tail] :results [(* Op) error]
+  (let [(values xs err) (Read (+ "(op [] core.code []" tail))]
+    (when (!= err nil)
+      (return nil err))
+    (return (ToOp (aget xs 0)) nil)))
+
+(go/method places "places gives each function its code command's place in the unit, every one loaded into p and held to the image (attach); one that does\nnot agree is refused.\n" ^error [^{:tag (* NativeImage)} im ^{:tag (* ci/Prog)} p ^string unit]
+  (let [(values spans err) (codeSpans unit)
+        was Native]
+    (when (!= err nil)
+      (return err))
+    (set! Native im)
+    (let [(values _ err) (LoadText p unit)]
+      (set! Native was)
+      (when (!= err nil)
+        (return err)))
+    (range [_ it (.-order im)]
+      (when [f (.-fn it)] (!= f nil)
+        (let [(values at ok) (aget spans (.-Fn f))]
+          (when (or (not ok) (and (== (.-body f) nil) (== (.-why f) "")))
+            (return (fmt/Errorf "native: function %d (%s) of the image is no code command of the unit" (.-Fn f) (.-Name f))))
+          (when (== (.-why f) "")
+            (let [code (.-Code (aget (.-Funcs p) (.-Fn f)))]
+              (set! (.-place f) (append at (.-NI code) (.-NF code))))))))
+    (return nil)))
+
+(go/type lazyBody "lazyBody is a function's body not built yet: its code command's text; the first need of it builds it (build).\n" (struct
+    ^{:tag (* Loader)} fl
+    ^{:tag (* ci/Code)} code
+    ^{:tag (* nativeFn)} f
+    ^{:tag string} text))
+
+(go/method build "build reads the command and gives the Code its body, as the load of a whole unit does. The seal held it to the image: one that\ndoes not agree now is not the program sealed.\n" ^ci/Stmt [^{:tag (* lazyBody)} b]
+  (let [(values xs err) (Read (.-text b))]
+    (when (!= err nil)
+      (panic (fmt/Sprintf "coreflat: native: function %d: %v" (.-Fn (.-f b)) err)))
+    (.body (.-fl b) (ToOp (aget xs 0)) (.-code b))
+    (when (or (== (.-body (.-f b)) nil) (!= (.-Body (.-code b)) (conv ci/Stmt (.-body (.-f b)))))
+      (panic (fmt/Sprintf "coreflat: native: function %d (%s) does not agree with the image sealed with its unit: %s" (.-Fn (.-f b)) (.-Name (.-f b)) (.-why (.-f b)))))
+    (set! (.-lazy (.-f b)) nil)
+    (return (.-Body (.-code b)))))
+
+(go/method Run ^ci/Ctl [^{:tag (* lazyBody)} b ^{:tag (* ci/Frame)} fr] (return (.Run (.build b) fr)))
+(go/method Enter ^ci/Ctl [^{:tag (* lazyBody)} b ^{:tag (* ci/Frame)} fr ^ci/Ctl l] (return (.Enter (.build b) fr l)))
+(go/method Has ^bool [^{:tag (* lazyBody)} b ^ci/Ctl l] (return (.Has (.build b) l)))
+
+(go/func loadSealed "loadSealed loads the unit's text with the image sealed with it (LoadText has asked that it is): every command in its place, but the bodies of the image's functions.\n" [^{:tag (* ci/Prog)} p ^{:tag (* NativeImage)} im ^string text] :results [(* Loader) error]
+  (let [fl (NewLoader p)
+        fs (make (slice (* nativeFn)) 0 (len (.-Fns im)))]
+    (range [_ f (.-Fns im)]
+      (when (!= (.-place f) nil)
+        (set! fs (append fs f))))
+    (sort/Slice fs (fn ^bool [^int i ^int j] (return (< (aget (.-place (aget fs i)) 0) (aget (.-place (aget fs j)) 0)))))
+    (return (.load fl (fn []
+                        (let [pos 0
+                              first 1
+                              piece (fn [^int to]
+                                      (let [(values forms err) (Read (subslice text pos to))]
+                                        (when (!= err nil)
+                                          (fail "%v" err))
+                                        ;; the header, the first form, is no command
+                                        (range [i x (subslice forms (min first (len forms)))]
+                                          (.Top fl (ToOp x) i))
+                                        (set! first 0)))]
+                          (range [_ f fs]
+                            (let [at (aget (.-place f) 0)
+                                  end (+ at (aget (.-place f) 1))]
+                              (piece at)
+                              (set! pos end)
+                              (let [(values o err) (headOf (subslice text (+ at (aget (.-place f) 2)) end))]
+                                (when (!= err nil)
+                                  (fail "%v" err))
+                                (let [code (codeOf o)]
+                                  (set! (.-lazy f) (addr (lit lazyBody :fl fl :code code :f f :text (subslice text at end))))
+                                  (set! (.-Body code) (.-lazy f))
+                                  (set! (.-NI code) (aget (.-place f) 3))
+                                  (set! (.-NF code) (aget (.-place f) 4))
+                                  (.define fl (aget (.-Funcs p) (.-Fn f)) code)
+                                  (.fill im f)))))
+                          (piece (len text))))))))

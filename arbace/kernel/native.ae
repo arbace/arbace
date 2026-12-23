@@ -130,6 +130,7 @@
             [arbace.kernel.flat :as flat]
             [arbace.kernel.native.regs :as regs]
             [arbace.kernel.native.store :as store]
+            [arbace.kernel.store :as units]
             [arbace.string :as str])
   (:import (java.util IdentityHashMap)))
 
@@ -1995,6 +1996,27 @@
       (throw (ex-info "ARBACE_NATIVE_STORE: the bodies are a control's, not the table's: no store" {})))
     st))
 
+(defn- emitter-key
+  "The key of the emitter as it is bound here (doc/core/BACKEND-PILOT.md §35.2): the SHA-256 of what every key kept from one run to the next begins
+  with (arbace.kernel.store/key-lines: the code loaded, the environment's switches), of the ISA's name and data files and of every dynamic var that
+  is no unit's own (context-vars; the functions chosen are the image's). nil when the code is not to be told (no ARBACE_CODE_STAMP, a source
+  moved since it) or the bodies are a control's."
+  []
+  (when (and (identical? flat/*bodies* flat/bodies) (identical? flat/*body-macros* flat/body-macros))
+    (let [k (units/key-lines ['arbace.kernel.native (symbol (str "arbace.kernel.native." (:name *isa*)))]
+                             (into #{} (map #(symbol "arbace.kernel.native" (name %))) (disj context-vars '*only-fns*))
+                             ((get *isa* :data (constantly []))))]
+      (when-not (or (string? k) ((:moved k)))
+        (units/sha (str/join "\n" (concat [(str "arbace-native-emitter " (:name *isa*))] (:code k) (:switches k))))))))
+
+(defn write-key!
+  "The key beside the image file: IMAGE.key, `arbace-native-key 1 EMITTER SHA-256-OF-THE-TEXT`, which flatrun --native-seal puts into the binary
+  image; none, and none left from before, when the emission's stats st have none."
+  [image ^String text st]
+  (if-let [k (:key st)]
+    (spit (str image ".key") (str "arbace-native-key 1 " k " " (units/sha text) "\n"))
+    (.delete (java.io.File. (str image ".key")))))
+
 (defn pc-row
   "A function's addresses with its operations' ids (arbace.kernel.prov): {:fn :name :size :at [[OFFSET ID] ...]}, 0 for no operation."
   [x fname {:keys [size at]}]
@@ -2046,7 +2068,9 @@
           :steps (count steps) :steps-by-op (frequencies (map (fn [why] (first (str/split why #"[ :]" 2))) steps))
           :cuts (reduce + 0 (map (comp count :cuts) native))
           :pcs (when *pcs* (vec (for [[x f] (map vector cs fs) :when (:pcs f)] (pc-row x (str (get names (lng (:fn (:attrs (k/op-opts x)))))) (:pcs f)))))
-          :store (when st (store/report st))}]))))
+          :store (when st (store/report st))
+          ;; after the emission: what it loads by name at its first need is loaded
+          :key (emitter-key)}]))))
 
 (defn- summary [{:keys [accepted refused by-op words steps steps-by-op cuts store]}]
   (str accepted " units native (" words " " (isa :unit) "), " refused " refused"
@@ -2069,6 +2093,7 @@
     (let [[text st] (binding [*accepted* (if without (reduce disj accepted without) accepted)] (emit-unit u))]
       (when-let [f (seq (remove (set (map second (:rows st))) *refuse-fns*))] (throw (ex-info (str "emit: --refuse " (first f) ": no function of the unit") {})))
       (spit image text)
+      (write-key! image text st)
       ;; the addresses' table, of this image by its key; an older one is of an older image
       (if *pcs*
         (spit (str image ".pc") ((requiring-resolve 'arbace.kernel.prov/pc-text) unit-text (:name *isa*) (.getBytes ^String text "UTF-8") (:pcs st)))

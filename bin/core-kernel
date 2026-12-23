@@ -238,7 +238,7 @@
 #                                         --sample the gate's: a program a stage
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -1480,6 +1480,145 @@ nat_store_rows() {
   done
 }
 
+# nat_seal_rows DIR NW ISA: a native image in its binary form (doc/core/BACKEND-PILOT.md §35; native-sample --only seal runs these alone):
+# native-entry.core's image sealed with its unit. `seal`: its text again byte for byte, its runs (a trap's too) the evaluator's, nothing
+# checked at the load; `seal identity` and `seal text`: whose check, which text and which emitter; `seal word`: a word that is not its form's, refused when sealed, its function the evaluator's; `seal registers`: one
+# that is not its unit's; `seal other check`: the verdicts of a check by another name not taken, each function checked at its first entry. The controls: a byte changed under the seal,
+# in the code and in the instructions' part, a file cut short, another unit, an image with a unit not its own, a text the binary form
+# does not hold, no check linked, each refused by name; and the changed byte run when the seal is not asked (--native-seal-asked off),
+# which the judge must catch
+nat_seal_rows() {
+  local dir=$1 nw=$2 isa=$3 core=$1/native-entry.core img=$2/seal.img b=$2/seal.bin ev r r2 why w x at hex
+  nat_seal_n=0 nat_seal_bad=0
+  nat_seal_say() { nat_seal_n=$((nat_seal_n + 1)); if [ -z "$why" ]; then echo "   ok   $1"; else echo "   FAIL ${1%%:*}: ${why#; }" | cut -c1-600; nat_seal_bad=$((nat_seal_bad + 1)); fi; }
+  nat_seal_steps() { sed 's/.* entries, \([0-9]*\) steps .*/\1/;t;d' "$1" | awk '{ s += $1 } END { print s + 0 }'; }
+  nat_seal_hex() { od -An -v -tx1 "$1" | tr -d ' \n'; }
+  # FILE AT HEX: its bytes at AT made HEX's
+  nat_seal_patch() { printf "$(sed 's/../\\x&/g' <<< "$3")" | dd of="$1" bs=1 seek="$2" conv=notrunc status=none; }
+  # WANT ARG...: flatrun ARG... must end with status 70 and WANT in its message
+  nat_seal_refused() { local want=$1; shift; r=$("$flat_exe" "$@" 2>&1 > "$nw/seal.out" < /dev/null); [ $? = 70 ] && grep -qF "$want" <<< "$r" || why="$why; not refused ($want): $(head -1 <<< "$r")"; }
+  # the sources' stamp, with which an emission writes its key beside the image
+  . "$root/bin/lib/code-stamp.bash"; local -x ARBACE_CODE_STAMP; ARBACE_CODE_STAMP=$(arbace_code_stamp "$root") || return 1
+  arbace_tool -m arbace.kernel.native emit "$core" "$img" --isa $isa > /dev/null || return 1
+  why=; r=$("$flat_exe" --native-seal "$img" "$b" "$core" 2>&1) || why="$r"
+  "$flat_exe" --native-text "$b" 2>&1 | cmp -s - "$img" || why="$why; its text not the image's"
+  for x in '' d; do
+    ev=$(nat_one 60 "$core" $x | cut -f1-4)
+    w=$(nat_one 60 --native "$b" --native-report "$nw/seal.report" --native-checks "$nw/seal.checks" "$core" $x | cut -f1-4)
+    [ "$w" = "$ev" ] || why="$why; native ${x:-main} $(tr '\t' ' ' <<< "$w"), the evaluator $(tr '\t' ' ' <<< "$ev")"
+    [ "$(head -1 "$nw/seal.report" | cut -f3)" = sealed ] && [ ! -s "$nw/seal.checks" ] || why="$why; checked at the load"
+    # an alias of a sealed image's function is entered natively from the first call: no step more than on the text
+    [ -z "$x" ] || continue
+    r2=$(nat_one 60 --native "$img" --native-report "$nw/seal-text.report" "$core" | cut -f1-4)
+    [ "$r2" = "$ev" ] && [ "$(nat_seal_steps "$nw/seal.report")" -le "$(nat_seal_steps "$nw/seal-text.report")" ] || why="$why; $(nat_seal_steps "$nw/seal.report") steps, the text image's $(nat_seal_steps "$nw/seal-text.report")"
+  done
+  nat_seal_say "seal: native-entry $r"
+  # the check's name in the header is the digest of the printed sources of what decides a verdict; a byte more in any of the four packages is another's
+  why=; r=$(nat_seal_hex "$b" | cut -c193-384 | sed 's/\(00\)*$//; s/../\\x&/g'); r=$(printf "$r")
+  w=$("$root/bin/lib/core/flat-build" --identity "$root/.tmp/core-flat/go")
+  [ -n "$w" ] && { [ "$r" = "$w exe" ] || [ "$r" = "$w pie" ]; } || why="the header's check $r, the sources' $w"
+  for x in a64i x86i coreflat corecheck; do
+    rm -rf "$nw/identity"; mkdir "$nw/identity"; cp -r "$root/.tmp/core-flat/go"/{a64i,x86i,coreflat,corecheck} "$nw/identity/"
+    at=$(find "$nw/identity/$x" -name '*.go' | LC_ALL=C sort | head -1); echo >> "$at"
+    [ "$("$root/bin/lib/core/flat-build" --identity "$nw/identity")" != "${r% *}" ] || why="$why; a byte more in $x and the same name"
+  done
+  nat_seal_say "seal identity: the header's check is the sources' digest and the build's mode, ${r:0:12}... ${r#* }; a byte more in a64i, x86i, coreflat or corecheck is another's"
+  # the text and the emitter it was made from: in the report's line, and asked where the text is at hand
+  why=; w=$(sha256sum < "$img" | cut -d' ' -f1) x=$(cut -d' ' -f3 "$img.key")
+  [ ${#x} = 64 ] && grep -q "^-1	-	sealed	.*; text $w; emitter $x\$" "$nw/seal.report" || why="the report: $(head -1 "$nw/seal.report")"
+  "$flat_exe" --native-of "$img" "$b" 2> "$nw/seal.out" || why="$why; $(cat "$nw/seal.out")"
+  sed 's/^callees .*/callees 28/' "$img" > "$nw/seal-of.img"
+  nat_seal_refused 'the image was made from another text' --native-of "$nw/seal-of.img" "$b"
+  cp "$img" "$nw/seal-of.img"; sed "s/ $x / $w /" "$img.key" > "$nw/seal-of.img.key"
+  nat_seal_refused "the image was made by another emitter: the key $x, not $w" --native-of "$nw/seal-of.img" "$b"
+  rm "$nw/seal-of.img.key"; nat_seal_refused 'the image was made by another emitter' --native-of "$nw/seal-of.img" "$b"
+  sed "s/ $w$/ $x/" "$img.key" > "$nw/seal-of.img.key"
+  rm -f "$nw/seal-no.bin"; nat_seal_refused "the emitter's key of another text" --native-seal "$nw/seal-of.img" "$nw/seal-no.bin" "$core"
+  [ ! -e "$nw/seal-no.bin" ] || why="$why; written"
+  # emitted again: the same key; with a flag: another; with no stamp of the sources: none, and none left from before
+  arbace_tool -m arbace.kernel.native emit "$core" "$nw/seal-of.img" --isa $isa > /dev/null || return 1
+  cmp -s "$img.key" "$nw/seal-of.img.key" || why="$why; emitted again by another key"
+  arbace_tool -m arbace.kernel.native emit "$core" "$nw/seal-flags.img" --isa $isa --no-va-store > /dev/null || return 1
+  [ "$(cut -d' ' -f3 "$nw/seal-flags.img.key")" != "$x" ] || why="$why; emitted with another flag by the same key"
+  ARBACE_CODE_STAMP=none arbace_tool -m arbace.kernel.native emit "$core" "$nw/seal-of.img" --isa $isa > "$nw/seal.out" 2>&1 || return 1
+  [ ! -e "$nw/seal-of.img.key" ] || why="$why; a key with no stamp of the sources"
+  nat_seal_say "seal text: the text's and the emitter's keys in the report's line; another text, another emitter's key, none, a key of another text: refused by name"
+  ev=$(nat_one 60 "$core" | cut -f1-4)
+  # gone's x * 9 + 2 made + 3 in the bytes alone, as nat_entry_rows makes it; the same bytes in the binary image, found with the code after them
+  w=$(awk '$1 == "fn" { g = $7 == "gone" } g && $4 ~ /^\(add/ && /\(imm 2\)/ && $1 == "i" { print $3; exit } g && $3 == "(add" && /\(imm 2\)/ && $1 == "w" { print $2; exit }' "$img")
+  case $isa in amd64) x=${w%02}03 ;; *) x=$(printf '%08x' $((16#${w:-0} + 1024))) ;; esac
+  awk -v w="$w" -v x="$x" '$1 == "fn" { g = $7 == "gone" } g && !d && /\(add/ && (i = index($0, w)) && w != "" { $0 = substr($0, 1, i - 1) x substr($0, i + length(w)); d = 1 } { print }' "$img" > "$nw/seal-word.img"
+  why=; r=$("$flat_exe" --native-seal "$nw/seal-word.img" "$nw/seal-word.bin" "$core" 2>&1)
+  grep -q $'\tgone\trefused\tdecode: ' <<< "$r" && grep -q ' functions checked, 1 refused;' <<< "$r" || why="sealed: $(tail -1 <<< "$r")"
+  at=$(nat_one 60 --native "$nw/seal-word.bin" --native-report "$nw/seal-word.report" "$core" | cut -f1-4)
+  [ "$at" = "$ev" ] || why="$why; native $(tr '\t' ' ' <<< "$at")"
+  grep -q $'\tgone\trefused-load\tdecode: ' "$nw/seal-word.report" || why="$why; gone not refused at the load"
+  nat_seal_say "seal word: refused when sealed, its function the evaluator's: $(head -1 <<< "$r" | cut -f2- | tr '\t' ' ' | cut -c1-120)"
+  # gone's integer registers one more than its code command's: the unit's half of the seal refuses it
+  awk '$1 == "fn" && $7 == "gone" { $3 += 1 } { print }' "$img" > "$nw/seal-regs.img"; why=
+  r=$("$flat_exe" --native-seal "$nw/seal-regs.img" "$nw/seal-regs.bin" "$core" 2>&1)
+  grep -q $'\tgone\trefused\tregisters: ' <<< "$r" || why="sealed: $(tail -1 <<< "$r")"
+  at=$(nat_one 60 --native "$nw/seal-regs.bin" --native-report "$nw/seal-regs.report" "$core" | cut -f1-4)
+  [ "$at" = "$ev" ] && grep -q $'\tgone\trefused-load\tregisters: ' "$nw/seal-regs.report" || why="$why; native $(tr '\t' ' ' <<< "$at")"
+  nat_seal_say "seal registers: a function whose registers are not its code command's refused when sealed: $(head -1 <<< "$r" | cut -f4)"
+  why=; "$flat_exe" --native-checker other --native-seal "$nw/seal-word.img" "$nw/seal-other.bin" "$core" > "$nw/seal.out" 2>&1 || why="$(cat "$nw/seal.out")"
+  r=$(nat_one 60 --native "$nw/seal-other.bin" --native-report "$nw/seal-other.report" --native-checks "$nw/seal-other.checks" "$core" | cut -f1-4)
+  [ "$r" = "$ev" ] || why="$why; native $(tr '\t' ' ' <<< "$r")"
+  [ "$(head -1 "$nw/seal-other.report" | cut -f3)" = unsealed ] && [ "$(cut -f2 "$nw/seal-other.checks" | grep -c .)" -gt 10 ] && grep -q $'\tgone\t.*\tdecode: ' "$nw/seal-other.checks" || why="$why; $(head -1 "$nw/seal-other.report"), $(wc -l < "$nw/seal-other.checks") functions checked"
+  nat_seal_refused 'not loaded by its seal: the check ' --native-sealed-only --native "$nw/seal-other.bin" "$core"
+  nat_seal_refused 'not loaded by its seal: a text image' --native-sealed-only --native "$img" "$core"
+  # a function the emitter refused has its line after the seal's
+  arbace_tool -m arbace.kernel.native emit "$core" "$nw/seal-gone.img" --isa $isa --refuse gone > /dev/null || return 1
+  "$flat_exe" --native-seal "$nw/seal-gone.img" "$nw/seal-gone.bin" "$core" > "$nw/seal.out" 2>&1 || why="$why; $(cat "$nw/seal.out")"
+  r=$(nat_one 60 --native-sealed-only --native "$nw/seal-gone.bin" --native-report "$nw/seal-gone.report" "$core" | cut -f1-4)
+  [ "$r" = "$ev" ] && [ "$(head -1 "$nw/seal-gone.report" | cut -f3)" = sealed ] && grep -q $'\tgone\trefused\t' "$nw/seal-gone.report" || why="$why; $(head -1 "$nw/seal-gone.report")"
+  nat_seal_say "seal other check: another check's verdicts not taken: $(wc -l < "$nw/seal-other.checks") functions checked at first entries, gone refused; --native-sealed-only refuses it; the seal's line the report's first"
+  # the controls
+  cp "$b" "$nw/seal-byte.bin"
+  hex=$(awk '$1 == "fn" { g = $7 == "gone" } g && $1 == "i" { printf "%s", $3 } g && $1 == "w" { printf "%s%s%s%s", substr($2, 7, 2), substr($2, 5, 2), substr($2, 3, 2), substr($2, 1, 2) }' "$img")
+  if [ $isa = arm64 ]; then w=${w:6:2}${w:4:2}${w:2:2}${w:0:2} x=${x:6:2}${x:4:2}${x:2:2}${x:0:2}; fi
+  hex=$w${hex#*"$w"}; at=$(nat_seal_hex "$b"); at=${at%%"${hex:0:80}"*}; at=$((${#at} / 2))
+  why=; [ $at -lt "$(stat -c %s "$b")" ] || why="gone's code not found in the image"
+  nat_seal_patch "$nw/seal-byte.bin" $at $x
+  nat_seal_refused 'a binary image whose bytes are not the ones sealed' --native "$nw/seal-byte.bin" "$core"
+  r=$(nat_one 60 --native-seal-asked off --native "$nw/seal-byte.bin" "$core" | cut -f1-4)
+  [ "$r" != "$ev" ] || why="$why; the changed byte run gives the evaluator's run"
+  nat_seal_say "control byte: a changed byte of the code refused by name; run with the seal not asked, rejected by the judge: status $(cut -f1 <<< "$r"), the evaluator's $(cut -f1 <<< "$ev")"
+  cp "$b" "$nw/seal-cold.bin"; nat_seal_patch "$nw/seal-cold.bin" $(($(stat -c %s "$b") - 1)) 7e; why=
+  nat_seal_refused "whose instructions' part is not the one sealed" --native-text "$nw/seal-cold.bin"
+  nat_seal_refused "whose instructions' part is not the one sealed" --native-check "$nw/seal-cold.bin"
+  nat_seal_say "control instructions: a changed byte of the instructions' part refused by name where it is read"
+  # a byte of each field of the header, the callees line's number to the cold part's SHA-256; of the functions' table, of the strings
+  why=; at=$(od -An -v -td8 -w64 -j32 -N64 "$b"); read -r x w hex r at <<< "$at"; at=${at%% *}
+  for x in 88 96 192 224 256 288 $((352 + 4)) $((352 + x - 4)) $((352 + x + w + hex)) $((352 + x + w + hex + r - 1)); do
+    cp "$b" "$nw/seal-at.bin"; w=$(od -An -tu1 -j"$x" -N1 "$b" | tr -d ' ')
+    nat_seal_patch "$nw/seal-at.bin" "$x" "$(printf %02x $((w ^ 1)))"
+    nat_seal_refused 'a binary image whose bytes are not the ones sealed' --native "$nw/seal-at.bin" "$core"
+  done
+  nat_seal_say "control tables: a changed byte of the header's six fields, of the functions' table and of the strings, each refused by name"
+  head -c -1 "$b" > "$nw/seal-cut.bin"; why=; nat_seal_refused 'not a whole binary image' --native "$nw/seal-cut.bin" "$core"
+  { cat "$b"; printf x; } > "$nw/seal-cut.bin"; nat_seal_refused 'not a whole binary image' --native "$nw/seal-cut.bin" "$core"
+  cp "$img" "$nw/seal-self.img"; ln -sf seal-self.img "$nw/seal-self.bin"
+  for x in "$nw/seal-self.img" "$nw/seal-self.bin"; do nat_seal_refused 'would replace what it is made from' --native-seal "$nw/seal-self.img" "$x" "$core"; done
+  cmp -s "$img" "$nw/seal-self.img" || why="$why; the text image written over"
+  nat_seal_say "control cut: a file a byte short or a byte long refused by name; an image sealed into its own text refused, the text kept"
+  sed 's/^\(\] :attrs {:fn 1 :frame \)0 /\164 /' "$core" > "$nw/seal-edited.core"; why=
+  cmp -s "$core" "$nw/seal-edited.core" && why="the edited unit is the unit"
+  nat_seal_refused 'the image was sealed with another unit' --native "$b" "$nw/seal-edited.core"
+  rm -f "$nw/seal-no.bin"; nat_seal_refused 'of the image is no code command of the unit' --native-seal "$img" "$nw/seal-no.bin" "$dir/native-map.core"
+  # a space doubled: read alike, but not a text the emitter writes
+  sed 's/^callees /callees  /' "$img" > "$nw/seal-space.img"
+  [ ! -e "$nw/seal-no.bin" ] || why="$why; written"
+  nat_seal_say "control unit: run with another unit, and sealed with one not its own: refused by name"
+  why=; nat_seal_refused "the text from the binary image is not the image's: line 2 differs" --native-seal "$nw/seal-space.img" "$nw/seal-no.bin" "$core"
+  [ ! -e "$nw/seal-no.bin" ] || why="$why; written"
+  nat_seal_say "control text: an image whose text the binary form does not give again refused by its line, nothing written"
+  why=; nat_seal_refused 'no named check of native images is linked' --native-unlinked --native-seal "$img" "$nw/seal-no.bin" "$core"
+  r=$(nat_one 60 --native-unlinked --native "$b" --native-report "$nw/seal-unlinked.report" "$core" | cut -f1-4)
+  [ "$r" = "$ev" ] && ! grep -q $'\tnative\t.*; [1-9][0-9]* entries' "$nw/seal-unlinked.report" && grep -q $'\trefused-load\tcheck: no check' "$nw/seal-unlinked.report" || why="$why; a seal taken with no check linked"
+  nat_seal_say "control unlinked: no check linked: nothing sealed, and no seal taken"
+}
+
 # nat_temps_rows DIR NW ISA: amd64's six temporaries (mlir-native-1222, SPEC.md §35.11; native-sample --only temps runs these alone):
 # native-temps.core, a call of a long double argument on the right side of || and of &&, nested two deep, as a branch's
 # condition, and with the and/or's value used after it (ar, arg, chain: a temporary owned twice, the review's mutant MA1, gives a
@@ -1683,8 +1822,8 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || [ "$only" = seal ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth|seal" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
@@ -1699,8 +1838,12 @@ run_native_sample() {
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad
   . "$root/bin/lib/core/regs"
+  if [ "$only" = seal ]; then
+    nat_seal_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, the binary images alone: $nat_seal_n judged, $nat_seal_bad failed"; [ $nat_seal_bad = 0 ]; return
+  fi
   if [ "$only" = depth ]; then
     nat_depth_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the depth of calls alone: $nat_depth_n judged, $nat_depth_bad failed"; [ $nat_depth_bad = 0 ]; return
@@ -2418,6 +2561,9 @@ EOF9
   # the emission's store (CR12-P76, §28.4)
   nat_store_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_store_n)); bad=$((bad + nat_store_bad))
+  # the image in its binary form (§35)
+  nat_seal_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_seal_n)); bad=$((bad + nat_seal_bad))
   # the register allocator (§30.4) and emit's flags
   nat_regs_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_regs_n)); bad=$((bad + nat_regs_bad))
