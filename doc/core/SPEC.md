@@ -17525,7 +17525,7 @@ boundary programs' keys regenerated (`bin/core-kernel bound-gen`).
   Stdlib__Effect)**; 61,795 operations; 9.9 s and 11.4 s, peak RSS 0.88 GB and 1.02 GB (GOMEMLIMIT 2GiB, GOMAXPROCS 2).
 - **The testsuite** (the run corpus's plain programs, §23.6 CR11-O13: 271), `bin/core-kernel ocaml --testsuite --step 3`:
   91 programs, 89 typed (no-dump 2: tool-lexyacc/chars has no `.ml`, typing-labels/mixin2 the typer refuses: an escaped `Unify`,
-  a fault of the typer, as ocamlc takes the program; the driver says `crash` since 2026-12-23); **89 units, 77
+  a fault of the typer, as ocamlc takes the program; the driver says `crash` since 2026-12-23; cured the same day, doc/ocaml/TYPER.md section 32); **89 units, 77
   equal byte for byte, 0 failed, 12 refused (effects)**; 53,460 operations; 318 s in all (the typer about 3.3 s a program, the
   judge 19 s for the 89), peak RSS 1.24 GB. `--step 10`: 28 programs, 27 units, 24 equal, 3 effects, 1 no-dump, 85 s.
 - The calls of oi's table (`core.fn-ref`): 1,135 of the testsuite slice's 53,460 operations, 1,441 of the stdlib's 61,795.
