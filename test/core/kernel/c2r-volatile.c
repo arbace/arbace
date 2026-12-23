@@ -75,6 +75,10 @@ __attribute__((noinline)) static int splitin(void) { kv.n.i = 9; return kv.n.i; 
 __attribute__((noinline)) static int splitlocal(void) { volatile struct K t = k; t.v = 7; return t.v + t.c; }
 /* c2r-volatile: nested 5 1 */
 __attribute__((noinline)) static int nested(void) { pp = &qq; return **pp + *qq + (*pp == &one); }
+static volatile struct S *volatile pv = &vs;
+static struct S *volatile ps = &s;
+/* c2r-volatile: bitptr 6 1 */
+__attribute__((noinline)) static int bitptr(void) { pv->hi = 9; ps->lo = 5; int a = ps->hi = 3; return pv->hi + s.lo + a; }
 int main(void) {
   int x[2] = { 1, 0 }, t = 0;
   t += once(x) == 3; t += whole() == 7 && g == 2; t += updates() == 1 && g == 5; dropped(&va[3]);
@@ -83,6 +87,6 @@ int main(void) {
   struct L l1 = { 0, 8 }, l2 = { &l1, 2 }, l3 = { &l2, 3 }; t += chain(&l3) == 8; t += overflow(9) == 10; t += pair(3) == 15 && vq.b == 5;
   t += bitvalue() == 510; t += operands();
   t += split() == 45; t += splitone(1) == 9 && splitone(0) == 9; t += splitptr(&k) == 4; t += splitin() == 9; t += splitlocal() == 8;
-  t += nested() == 3;
-  return t == 23 ? 42 : t;
+  t += nested() == 3; t += bitptr() == 17;
+  return t == 24 ? 42 : t;
 }

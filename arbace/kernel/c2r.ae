@@ -1956,6 +1956,7 @@
     (when used (machine! :va "a va_list stored behind a pointer, used as a value"))
     (fn [e] (in-unsafe (if (fault? "va-ptr-store") (list 'let '_ e) (list '.write (second x) e))))))
 
+(declare bind-place)
 (defn- store
   "The statements setting place p to value v (converted to its type), and the value (when used)."
   [p v used]
@@ -1970,8 +1971,12 @@
             (machine! :va "a va_list stored into an object that holds no VaList (an array of va_list's element, a member, a static)"))
         v (conv v rt (and t (bool-c? t)))
         ;; C2R_FAULT: a struct copied by reference (the copy's members are the original's)
-        _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))]
-    (cond
+        _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))
+        ;; a bit-field's place with effects (`p->b = 5`, p a volatile pointer) bound first, evaluated once: the store reads its
+        ;; run and writes it. C2R_FAULT bit-fx: not bound, refused
+        [ppre p] (if (and (:bit p) (:fx p) (not (fault? "bit-fx"))) (bind-place p) [nil p])
+        wrap (fn [r] (cond (nil? ppre) r (:stmt r) {:stmt (list 'do ppre (:stmt r))} :else (assoc r :e (list 'do ppre (:e r)))))]
+    (wrap (cond
       vptr {:stmt (vptr (:e v))}
       used
       (if (and (symbol? (:p p)) (not (:unsafe p)) (not (:vol p)))
@@ -1979,7 +1984,7 @@
         (let [tmp (fresh! "t")]
           ;; a bit-field's value is the field's after the store: its low bits, read back
           {:e (list 'do (list 'let tmp (:e v)) (set-form p tmp) (stored-value p tmp)) :t rt :fx true}))
-      :else {:stmt (set-form p (:e v))})))
+      :else {:stmt (set-form p (:e v))}))))
 
 (defn- bind-place
   "A place with effects (`*--p`, `a[i++]`) evaluated once, as ci evaluates an update's place: [binding place], its address

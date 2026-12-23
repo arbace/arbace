@@ -1352,6 +1352,7 @@ rustc splits at opt-level 2 (643 of 3000 samples torn in object-volatile.c's `se
 (CS-volatile-8), its address and the atomic builtins on it not. The store that initializes a volatile local is its `let`.
 A pointer read by read_volatile has its type named (`read_volatile::<*mut i32>(..)`): inside another access rustc inferred `*const` (E0308;
 c2r-rustc's control `volatile-infer`: rust-front accepts it, a gap of its types judge).
+A bit-field stored through a volatile pointer (`p->b = 5`) has its place bound first, so p is read once.
 
 **A packed struct's member** may stand under its type's alignment, and read_volatile of a misaligned pointer is undefined (rustc's debug
 build stops, 134). Where a packed struct on the way to the place leaves it less than its type needs (`:cap` in c2r's place), the access goes
