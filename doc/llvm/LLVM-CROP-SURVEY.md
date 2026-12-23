@@ -782,7 +782,8 @@ the move to `arbace.llvm.lower` is left to LL2's rename, below), printed by repr
 `at_quick_exit`, `__cxa_atexit` and `pthread_create` passed to musl), so a module is **one C translation unit that links with musl
 alone**; a module that unwinds (a personality, `invoke`, `landingpad`, `resume`) is refused `:personality`. ci runs no
 `__attribute__((constructor))`/`((destructor))` function, so llvmi strips them from the lowering's `cx$ctor$N`/`cx$dtor$N` and `main` calls
-the constructors by priority and registers the destructors with `atexit`. Eval: `arbace.c.run`'s `nodes-list` builds the node programs
+the constructors by priority and registers the destructors with `atexit` (since 870 ci runs them, and since llvm-composed-1223 the
+lowering's attributes are kept: every module's, by the link's arrays, LOWER.md §8). Eval: `arbace.c.run`'s `nodes-list` builds the node programs
 (musl's prebuilt runtime), `tools/cirun` runs them. AOT (§7): `arbace.c.cf2g`'s `compile-list` translates them into Go packages over
 `go/arbace/ci` and `go/arbace/crt`, built by TamaGo's go in shards of 40 (one executable a shard, as `bin/ci check --aot`).
 

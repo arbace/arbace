@@ -329,14 +329,31 @@
       (ins! (list 'movzbl (R32 d) (R8 d)))
       {:r d :t :bool :own true})))
 
+(defn- signed-at
+  "The constant v's bits at the signed width whose minimum is m, sign-extended (ci's signedAt)."
+  ^long [^long v ^long m]
+  (let [k (- 63 (Long/numberOfTrailingZeros m))] (bit-shift-right (bit-shift-left v k) k)))
+
+(defn- signed-at!
+  "The register r's, in place."
+  [r ^long m]
+  (let [k (- 63 (Long/numberOfTrailingZeros m))]
+    (case k
+      0 nil
+      32 (canon! :i32 r)
+      48 (canon! :i16 r)
+      56 (canon! :i8 r)
+      (do (ins! (list 'shlq (R r) (imm k))) (ins! (list 'sarq (R r) (imm k)))))))
+
 (defn- gen-div-by
   "gen-div by the constant c, neither 0 nor -1, with the allocator: no trap to test for; by 2^K shifts (a signed quotient rounded to
   zero: 2^K-1 added to a negative dividend first), else idiv or div by RCX."
   [h a c z]
   (let [signed (#{'ci/SDiv 'ci/SRem} h) rem? (#{'ci/SRem 'ci/URem} h)
-        c (if signed (long c) (bit-and (long c) (long (:c z))))
+        c (if signed (signed-at c (:c z)) (bit-and (long c) (long (:c z))))
         k (pow2 {:c c})
         x (own! (reg! a))]
+    (when signed (signed-at! x (:c z)))
     (when (and (not signed) (not= -1 (:c z)))
       (mov-imm! 'rax (:c z)) (ins! (list 'andq (R x) (R 'rax))))
     (cond
@@ -366,7 +383,7 @@
   survival too: idiv runs only for a divisor neither 0 nor -1 (by -1 the quotient is the dividend negated, wrapping as A64's
   sdiv, and the remainder 0), div only for a divisor not 0, RDX zero."
   [h a b z]
-  (if (and (regs?) (:c b) (:r a) (not (#{0 -1} (if (#{'ci/SDiv 'ci/SRem} h) (:c b) (bit-and (long (:c b)) (long (:c z)))))))
+  (if (and (regs?) (:c b) (:r a) (not (#{0 -1} (if (#{'ci/SDiv 'ci/SRem} h) (signed-at (:c b) (:c z)) (bit-and (long (:c b)) (long (:c z)))))))
     (gen-div-by h a (:c b) z)
   (let [signed (#{'ci/SDiv 'ci/SRem} h)
         rem? (#{'ci/SRem 'ci/URem} h)
@@ -376,6 +393,8 @@
     (when *exe* (swap! *isa-state* assoc :trap :de))
     (if signed
       (let [ok (label!) done (label!)]
+        (signed-at! x (:c z))
+        (signed-at! y (:c z))
         (cbz! y slow)
         (ins! (list 'cmpq (R y) (imm -1)))
         (jcc! "ne" ok)
