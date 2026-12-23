@@ -26949,6 +26949,87 @@ in error, and it must fail: async-error.mlir's CHECK lines reject it, and so do 
   rest): refused as `async`, by name. None of the corpora has them in a run;
 - a coroutine in a function versioned for vector lengths: the coroutine is lowered at the lengths in force where it starts.
 
+### 35.14 Three routes on random modules (mlir-diff-1223)
+
+`arbace.kernel.mlirdiff` writes random modules of MLIR's standard dialects. Each is typed by construction and seeded: a seed
+gives one module's text, byte for byte. `bin/core-kernel mlir-flat diff FAMILY SEED N [B]` runs them over three routes:
+1. mliri runs each module, and its output becomes the module's CHECK lines;
+2. the evaluator runs the module, held to those lines;
+3. the native image runs it, held to the evaluator's output and status.
+
+**The modules.** A module has two functions:
+- `@k` takes its values as arguments, so the lowering cannot fold them;
+- `@main` calls `@k` on constants, then runs the same body again on the constants themselves, so the lowering's folds are
+  exercised too. The generator's draws are replayed for it.
+
+Every value made is printed (vector.print, printMemref). No operation is poison or undefined:
+- a divisor is made nonzero, and not -1 when the dividend is the signed minimum;
+- a shift's amount is taken modulo the width;
+- math.ipowi's exponent is kept in 0..7;
+- arith.fptosi's operand is made finite and kept within ±1000 first;
+- a NaN is printed as the one quiet NaN, since a NaN's sign and payload are not the operations' to promise;
+- maxnumf and minnumf take their zeros as +0.0 first: of -0.0 and +0.0 ArithOps.td says "the result is either of them" (a656's
+  R1);
+- copysign's sign operand, when a NaN, is made 1.0: an operation's NaN has no promised sign.
+
+B modules share one file, each a pair `@k_S`, `@m_S`, with a `@main` calling each in turn. So the native route pays for its
+image (about 49 MB, about 30 s to emit) once per B modules. The images are removed once compared.
+
+**The families**:
+- `int`: arith and index over i1, i8, i16, i32, i64, i7 and i33: signed and unsigned forms, shifts at the width's edge, the
+  extended operations, casts, and math's integer operations;
+- `scf`: for with iter_args, while, if with results and index_switch, nested three deep;
+- `cf`: blocks with arguments, conditional branches, counted loops and cf.switch;
+- `memref`: static and dynamic sizes, subviews with static or dynamic offsets and sizes, views of views, and transposes, each
+  view printed and stored through;
+- `vector`: elementwise operations, shuffles, extracts and inserts, create_mask, constant_mask, maskedload and select, 1-d and
+  2-d transfers with permutation maps and out-of-bounds dimensions, and reductions;
+- `linalg`: linalg.generic over random indexing maps (permutations, projections, broadcasts), with parallel and reduction
+  loops;
+- `float`: f32 and f64 with fastmath absent: arithmetic, comparisons by every predicate, conversions, and math's exact
+  operations; a third of the operands are edge constants (infinities, a subnormal, ±0, large and small values; R2).
+
+**Free with every module.** `gen` reads each module with repr/mlir and prints it generically. It then reads that print and
+prints it again, and requires the two prints, and their forms, to be equal.
+
+**Two hazards of the harness**:
+- printMemref's `[[` is FileCheck's syntax. The CHECK lines escape it, and they take a printMemref's base address as any.
+- printMemrefI8 writes each element as a byte, a character (RunnerUtils' operator<< on int8_t, MLIR's own behaviour). So an
+  i8 buffer is printed by loads instead.
+
+**Fault 1, mliri's (cured).** arith.mulsi_extended's high half at widths 33 to 63 was wrong in mliri. It took the high half as
+`int64(lo) >> w`, which holds only while the whole product fits in 64 bits (2w ≤ 64). The int family found it at seeds 169,
+286 and 287 of its first 300. Reduced: `%lo, %hi = arith.mulsi_extended %x, %x : i33` with %x = -4294967295. x² = 2^64 - 2^33
++ 1, so lo = 1 and hi = 2^31 - 1 = 2147483647. The evaluator and the native code gave 2147483647, and mliri gave -1. ArithOps.td
+(Arith_MulSIExtendedOp) says: "Performs (2*N)-bit multiplication on sign-extended operands. Returns two N-bit results: the low
+and the high halves of the product." The cure (go/arbace/mliri/ops_arith.ae) shifts the 128-bit product, as mului_extended
+already did: `lo>>w | hi<<(64-w)`, the signed high word corrected above it. m2gcases.ae was made again by `bin/repr-mlir eval m2g
+gen`. No recorded answer moved: no run of the crop's records has arith.mulsi_extended at those widths. The pin's one
+Integration test of it, GPU/Vulkan/smul_extended.mlir, is not among mliri's runs.
+
+**The kept check** is in core-mlir-flat's sample: `diff_check` (also `bin/core-kernel mlir-flat diff-check`, about 15 s) over
+test/core/kernel/mlir-flat-diff.list's seeds. The one seed today is int 169, fault 1's. For each seed:
+- the generator's text must equal the kept module's (test/core/kernel/mlir-flat/diff-FAMILY-SEED.mlir, above its CHECK lines)
+  and read round;
+- mliri's output must equal the kept CHECK lines;
+- mliri under the seed's mutant must differ from them. For int 169 the mutant is `MLIRI_MUTANT=mulsi-hi-from-lo`, the
+  expression before the cure;
+- mliri must run one row a seed: prepare drops a file it cannot read and still ends 0, so the count is checked, and a seed
+  mliri cannot read, put beside them, must be told by it (a656's R4).
+
+The seed reaches few operations: one operand pair, so `--break arith.divsi`, `:signed-compare`, `:switch` and
+`semantic@mlirflat_mulh` (mulh's low limbs are 1·1, the carry 0 either way) catch nothing on it. A second kept seed could take mliri's
+`--break OP` (any operation's first result broken, interp.ae's `broken`) as its control; none is kept, since the wider reach is
+the random runs' and the kept seed is the cure's witness, not a census of the operations.
+
+The other two routes' plants:
+- **the evaluator**: the seed's row in mlir-flat-sample.list, and mlir-flat-controls.list's row `mulsi-hi-from-lo`. Under that
+  mutant (arbace.kernel.mlirflat's `:mulsi-hi-from-lo`) the lowering takes the same wrong high half, and the seed's CHECK lines
+  reject it;
+- **native**: core-mlir-native's list has the seed. emit-sample gives its image a wrong template in `@k` (`arbace.kernel.native
+  mutate semantic@k`: on arm64 the first mul is made an add, on amd64 the first add a sub). The image's output must then
+  run to status 0 and print another output than the evaluator's; a crash or a refused load is not counted as told (a656's R5).
+
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
 §20's boundary stands between a managed world and a flat one: §20.4's adapters lower an interface value to bytes and words, §20.5's
