@@ -1734,3 +1734,10 @@ Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
 - **Class.forName** of a name the program builds while it runs finds the class by the caller's loader, lifts it then, and initializes it or not as asked.
 - **Judged by Java 26 on the same class files:** both programs' lines are equal byte for byte, the order of an annotation's defaults included. 32 programs on the core's route, 44 controls listed both ways, four new ones caught by name; one mutant survives on this route and is said to be equivalent there, with the reason.
 - **Read by the main session:** no finding. **Owed at the final head:** b2j's whole fixtures, its units and corpus (every lifted `forName` takes the new way), the calls from jars.
+
+## 2026-12-23 07:12 UTC: C to Go: faster printing, and a bound on the store of units (cgo-speed-1223)
+
+- **The names a package uses are gathered once,** not looked for by a walk of the package per symbol: five programs of the sample together 163.2 s to 144.6 s, the printed text byte for byte the same.
+- **A guard where a filter was:** a function printed as plain cannot turn into one that needs the machine once the threads are settled; the code that dropped such a function in silence stops the run by name now. A program and a mutant show that the guard fires.
+- **The store of units has a bound:** ARBACE_UNIT_STORE_MAX_GIB, 2 by default; at most once an hour the files longest unused go, down to three quarters. My reading found that the first version counted and removed every file under the directory it was given, whoever wrote it: cured, only files in the shape the store writes are touched and no link is followed, with a control that plants others' files beside a store.
+- **Owed at the final head:** cgo's whole sample and its controls.
