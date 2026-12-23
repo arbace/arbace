@@ -18,6 +18,7 @@
 (def ^:private fixture "test/core/kernel/cfacts-ptr-params.c")
 (def ^:private rungs "test/core/kernel/cfacts-ptr-rungs.c")
 (def ^:private twice "test/core/kernel/cfacts-ptr-twice.c")
+(def ^:private pair ["test/core/kernel/cfacts-ptr-pair.c" "test/core/kernel/cfacts-ptr-pair.other.c"])
 
 (defn- answer "A parameter's answer as the fixture writes it." [{:keys [shape cause length borrow obstacles] nul :null}]
   (if cause
@@ -28,16 +29,26 @@
                                                                                                                         (when-not (#{:from-parameter :passed-to} (first borrow))
                                                                                                                           (when (seq more) (str " also " (str/join " " more))))))))))
 
-(defn- answers [u opts] (into (sorted-map) (for [p (facts/pointer-params u opts)] [(str (:fn p) "." (:name p)) (answer p)])))
+(defn- answers-of [ps] (into (sorted-map) (for [p ps] [(str (:fn p) "." (:name p)) (answer p)])))
+(defn- answers [u opts] (answers-of (facts/pointer-params u opts)))
 
 (defn- expected [text]
   (into (sorted-map) (for [l (str/split-lines text) :let [[_ a] (re-find #"//: (.*)$" l)] :when a x (str/split a #", ")
                            :let [[_ k v] (re-find #"^(\S+) (.*\S)\s*$" x)]] [k v])))
 
-(defn- raised [root ^String path n]
-  (let [h (host/load-host (str root "/test/c/host")) t (cs/read-tu h ["-std=gnu23"] root path)]
-    (when-not (= :ok (:status t)) (throw (ex-info (str path ": " (:message t)) {})))
-    (cs/raise (vec (repeat n t)) path)))
+(def ^:private host-of (memoize (fn [root] (host/load-host (str root "/test/c/host")))))
+(def ^:private raised-units
+  "The units of paths raised as one program; once a run, since every part of the check reads the same ones."
+  (memoize (fn [root paths]
+             (cs/raise (vec (for [path paths] (let [t (cs/read-tu (host-of root) ["-std=gnu23"] root path)]
+                                                (when-not (= :ok (:status t)) (throw (ex-info (str path ": " (:message t)) {})))
+                                                t)))
+                       (first paths)))))
+(defn- raised [root path n] (raised-units root (vec (repeat n path))))
+
+(defn- side-by-side "(mapv f xs) on three threads, a thrown fault thrown here; bindings conveyed." [f xs]
+  (let [xs (vec xs) n 3 parts (vec (for [k (range n)] (future (mapv (fn [i] [i (f (nth xs i))]) (range k (count xs) n)))))]
+    (mapv second (sort-by first (mapcat deref parts)))))
 
 (def ^:private review
   "The programs of the non-author's review of 2026-12-22 as they came (a to e, part) and those added with its cures (f): each true to
@@ -133,33 +144,41 @@
         fill-src (subs src (.indexOf ^String src "(defn anonymous?") at)
         walk-src (let [^String c (slurp (str root "/arbace/c/check.ae"))] (subs c (.indexOf c "(def ^:dynamic *iw* nil)") (.indexOf c "(defn- init-count")))
         fill? (fn [^String nm] (or (.startsWith nm "fill: ") (.startsWith nm "walk: ")))
-        units (delay (concat (for [f (review-files root)] [(raised root (str review "/" f) 1) (whole-of f)])
-                      [[(raised root twice 2) {:whole? true}] [(raised root rungs 1) {:whole? true}] [(raised root fixture 1) {:whole? true}]]))
-        now (fn [[u opts]] (try (answers u opts) (catch Throwable e {:throws (str e)})))
+        ;; [NAME raised options], raised when asked for: a mutant that names what catches it (:by of its metadata) reads that one alone
+        units (concat (for [f (review-files root)] [f (delay (raised root (str review "/" f) 1)) (whole-of f)])
+                      [["twice" (delay (raised root twice 2)) {:whole? true}] ["pair" (delay (raised-units root (vec pair))) {:whole? true}]
+                       ["rungs" (delay (raised root rungs 1)) {:whole? true}] ["params" (delay (raised root fixture 1)) {:whole? true}]])
+        now (fn [[_ u opts]] (try (answers @u opts) (catch Throwable e {:throws (str e)})))
         load! (fn [text & [head2]] (binding [*ns* *ns*] (load-string (str (or head2 head) text))))
-        base (delay (mapv (fn [x] [x (now x)]) @units))
-        _ (when-not (and only (fill? only)) @base) ; the answers before the first mutant
         ms (filter #(or (nil? only) (.contains ^String (first %) ^String only)) (read-string (slurp (str root "/" mutants))))
+        ;; the units a mutant is read against: the one it names (^{:by NAME}), else all, the first whose answer moves said
+        by-of (fn [m] (let [by (:by (meta m))] (if by (filter #(= by (first %)) units) units)))
+        base (into {} (side-by-side (fn [x] [(first x) (now x)]) (vals (into {} (map (juxt first identity)) (mapcat by-of (remove #(fill? (first %)) ms)))))) ; before the first mutant
         times-in (fn [s a] (dec (count (.split ^String s (java.util.regex.Pattern/quote a) -1))))
-        judged (vec (for [[nm & pairs] ms :let [pairs (partition 2 pairs) walk? (.startsWith ^String nm "walk: ") text (cond walk? walk-src (fill? nm) fill-src :else body)
+        judged (vec (for [[nm & pairs :as m] ms :let [found (atom nil) pairs (partition 2 pairs) walk? (.startsWith ^String nm "walk: ") text (cond walk? walk-src (fill? nm) fill-src :else body)
                                             head (if walk? "(in-ns 'arbace.c.check)\n" head)
                                             n (or (first (remove #(= 1 %) (map #(times-in text (first %)) pairs))) 1)
                                             t (System/nanoTime)
                                             why (cond (not= 1 n) (str "its text stands " n " times")
                                                       (fill? nm) (do (load! (reduce (fn [t [a b]] (str/replace t a b)) text pairs) head)
                                                                      (let [same? (every? (fn [[_ r]] (= (peek r) (filled r))) fills)] (load! text head) (when same? "not caught")))
-                                                      (nil? (do (load! (reduce (fn [t [a b]] (str/replace t a b)) body pairs)) (some (fn [[x was]] (when (not= was (now x)) true)) @base))) "not caught")]]
-                      (do (println (str "   " (if why "FAIL " "ok   ") "mutant: " nm (when why (str ": " why)) " (" (quot (- (System/nanoTime) t) 1000000) " ms)"))
+                                                      (nil? (do (load! (reduce (fn [t [a b]] (str/replace t a b)) body pairs))
+                                                                (reset! found (some (fn [x] (when (not= (base (first x)) (now x)) (first x))) (by-of m)))))
+                                                      (str "not caught" (when-let [by (:by (meta m))] (str " by " by))))]]
+                      (do (println (str "   " (if why "FAIL " "ok   ") "mutant: " nm (when why (str ": " why)) (when @found (str " by " @found)) " (" (quot (- (System/nanoTime) t) 1000000) " ms)"))
                           (flush)
                           why)))]
     (load! body)
     (println (str "cfacts: " (count ms) " mutants, " (count (remove nil? judged)) " not caught"))
-    (when (or (empty? ms) (some some? judged)) (System/exit 1))))
+    (not (or (empty? ms) (some some? judged)))))
 
 (defn- check! [root]
   (let [u (raised root fixture 1) want (expected (slurp (str root "/" fixture)))
         ru (raised root rungs 1) rwant (expected (slurp (str root "/" rungs)))
         tu (raised root twice 2) twant (expected (slurp (str root "/" twice)))
+        pu (raised-units root (vec pair)) pwant (expected (apply str (for [f pair] (slurp (str root "/" f)))))
+        ;; the review's programs, each [NAME raised pointer-params], raised and analysed once for every part below
+        programs (delay (side-by-side (fn [f] (let [fu (raised root (str review "/" f) 1)] [f fu (facts/pointer-params fu (whole-of f))])) (review-files root)))
         fail (atom 0)
         say (fn [ok? msg] (when-not ok? (swap! fail inc)) (println (str "   " (if ok? "ok   " "FAIL ") msg)))
         judge (fn [f u want] (let [d (differences want (answers u {:whole? true}))]
@@ -179,16 +198,15 @@
     (judge fixture u want)
     (judge rungs ru rwant)
     (judge twice tu twant)
+    (judge (str/join ", " pair) pu pwant)
     (let [recorded (read-string (slurp (str root "/" review-answers))) files (review-files root)
-          units (vec (for [f files] [f (raised root (str review "/" f) 1)]))
-          bad (vec (for [[f fu] units d (differences (into (sorted-map) (recorded f)) (answers fu (whole-of f)))] (into [f] d)))
-          all-of (concat (for [[f fu] units] [fu (whole-of f)]) [[u {:whole? true}] [ru {:whole? true}] [tu {:whole? true}] [u {}]])
-          now (fn [[fu opts]] (try (answers fu opts) (catch Throwable e {:throws (str e)})))
-          base (mapv (fn [x] [x (now x)]) all-of)]
+          units @programs
+          bad (vec (for [[f _ ps] units d (differences (into (sorted-map) (recorded f)) (answers-of ps))] (into [f] d)))
+          base (concat (for [[_ _ ps] units] (answers-of ps)) (for [[x opts] [[u {:whole? true}] [ru {:whole? true}] [tu {:whole? true}] [pu {:whole? true}] [u {}]]] (answers x opts)))]
       (doseq [[f k w g] bad] (println (str "        " f " " k ": want " (or w "nothing") ", got " (or g "nothing"))))
       (say (and (empty? bad) (= (set files) (set (keys recorded)))) (str review ": " (count files) " programs, " (reduce + (map (comp count val) recorded)) " parameters"))
       ;; an array member on a chain of arrows is a step of its own in :from, as p->r[0].in's is
-      (let [ps (facts/pointer-params (second (first (filter #(= "s01_chains.c" (first %)) units))) {:whole? true})
+      (let [ps (nth (first (filter #(= "s01_chains.c" (first %)) units)) 2)
             path (:path (:from (first (:calls (first (filter #(= ["own" "d"] [(:fn %) (:name %)]) ps))))))
             steps (mapv #(vec (take 2 %)) (take-nth 2 (rest path)))]
         (say (= [[:m "r"] [:arr] [:m "in"] [:m "b"]] steps) (str "p->r->in.b by its steps: " (pr-str steps))))
@@ -198,7 +216,7 @@
                                :when (try (facts/nbit-uses! (facts/walk o)) false (catch arbace.lang.ExceptionInfo _ true))]
                            (str (get-in (facts/attrs o) [:c.sub [1] :name]))))]
         (say (= ["dot" "star" "arrow" "chain" "divided"] refused) (str "a 40-bit field's arithmetic at its own width refused: " (str/join " " refused))))
-      (say (not-any? #(str/starts-with? % "- analysis-failed") (mapcat (comp vals second) base)) "the analysis fails on no function of them")
+      (say (not-any? #(str/starts-with? % "- analysis-failed") (mapcat vals base)) "the analysis fails on no function of them")
       ;; a fault inside one function: that function's cause, the others' answers kept but those resting on it
       (let [flow @#'facts/flow want (answers u {:whole? true})
             got (with-redefs-fn {#'facts/flow (fn [f ps pls] (if (= "bump" (:name f)) (throw (ex-info "made to fail" {})) (flow f ps pls)))}
@@ -222,11 +240,12 @@
       (say (= ["- declined" "- passed-to sturm" "- passed-to bisect" "slice len n"] (map h ["sturm.c" "bisect.c" "halve.c" "bisect.b"]))
            "a parameter declined: what is passed to it falls with it, around the cycle"))
     ;; :obstacles: all that a :borrow rests on, through the passes too; two names alone where the borrow is free without that rule
-    (let [obs (fn [u opts] (into (sorted-map) (for [p (facts/pointer-params u opts)] [(str (:fn p) "." (:name p)) [(boolean (:borrow p)) (:obstacles p)]])))
-          o (obs u {:whole? true})
-          units (concat (for [f (review-files root)] [f (raised root (str review "/" f) 1) (whole-of f)]) [["params" u {:whole? true}] ["rungs" ru {:whole? true}]])
-          bad (for [[f fu opts] units
-                    :let [all (obs fu opts) free (binding [facts/*ptr-rule-off* :two-names] (obs fu opts))]
+    (let [obs (fn [ps] (into (sorted-map) (for [p ps] [(str (:fn p) "." (:name p)) [(boolean (:borrow p)) (:obstacles p)]])))
+          o (obs (facts/pointer-params u {:whole? true}))
+          units (concat @programs (for [[f x] [["params" u] ["rungs" ru]]] [f x (facts/pointer-params x {:whole? true})]))
+          free-of (binding [facts/*ptr-rule-off* :two-names]
+                    (side-by-side (fn [[f fu _]] (obs (facts/pointer-params fu (if (#{"params" "rungs"} f) {:whole? true} (whole-of f))))) units))
+          bad (for [[[f _ ps] free] (map vector units free-of) :let [all (obs ps)]
                     [k [b ks]] all :when (not (and (= b (boolean (seq ks))) (= (and b (not (first (free k)))) (= #{:two-names} ks))))] [f k ks])]
       (say (= [#{:two-names} #{:two-names} #{:address-kept :two-names} #{:address-kept :two-names} nil]
               (map #(second (o %)) ["copy.d" "across.d" "twin.d" "over.d" "both.a"])) "the obstacles: copy.d across.d twin.d over.d both.a")
@@ -243,9 +262,8 @@
       (say (= [["both.p" "- defined-twice" "ref"]]
               (differences (answers tu {:whole? true}) (binding [facts/*ptr-rule-off* :defined-twice] (answers tu {:whole? true}))))
            "without defined-twice: both.p")
-      (doseq [[r rows] (sort rule-rows)] (line r rows (off r)))
-      (doseq [r facts/ptr-causes :when (not (no-row r))]
-        (line r (vec (for [[k a] want :when (= r (cause-of a))] k)) (off r))))
+      (let [cases (concat (sort rule-rows) (for [r facts/ptr-causes :when (not (no-row r))] [r (vec (for [[k a] want :when (= r (cause-of a))] k))]))]
+        (doseq [[[r rows] c] (map vector cases (side-by-side (comp off first) cases))] (line r rows c))))
     ;; f0 calls f1 calls ... f20, the last machine: a turn takes the last one left; cgo's old caps stopped after 9
     (let [chain (set (range 21)) step (fn [s] (if (seq s) (disj s (reduce max s)) s))
           refused (fn [bound step] (try (facts/settle "the chain" bound step chain) nil (catch arbace.lang.ExceptionInfo e (.getMessage e))))]
@@ -253,7 +271,7 @@
       (say (and (= "internal error: the chain not settled in 21 turns" (refused 21 step)) (refused 50 #(conj % (count %))))
            "settle: a bound one short, and a step that adds, each refused by name"))
     (println (str "cfacts: " (if (zero? (long @fail)) "ok" (str @fail " FAIL"))))
-    (when (pos? (long @fail)) (System/exit 1))))
+    (zero? (long @fail))))
 
 (defn -main [root & [what only]]
   (if (= what "answers")
@@ -261,4 +279,6 @@
     (do (println "{")
         (doseq [f (review-files root)] (println (str " " (pr-str f) "\n " (pr-str (into (sorted-map) (answers (raised root (str review "/" f) 1) (whole-of f)))))))
         (println "}"))
-    (if (= what "mutants") (text-mutants! root only) (check! root))))
+    ;; the check, then the text's mutants over the units it raised; --mutants, those alone
+    (let [_ (host-of root) ok (or (= what "mutants") (check! root)) caught (text-mutants! root only)]
+      (when-not (and ok caught) (System/exit 1)))))
