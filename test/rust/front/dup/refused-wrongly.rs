@@ -24,7 +24,7 @@ mod a { pub fn f() {} } mod b { pub fn f() {} } use a::*; use b::*; use m1::f; m
 //# m11_ns_split
 mod a { pub struct T; pub fn v() {} } mod b { pub type T = u8; pub fn T() -> u8 { 1 } } mod c { pub use crate::a::v; pub use crate::b::*; } use c::T; fn main() { let x: T = T(); let _ = x; c::v(); }
 //# w01_chain_static
-use std::cell::Cell; mod z { pub type T = crate::Cell<u8>; } use z::*; use m1::T; mod m1 { pub use crate::m2::T; } mod m2 { pub use crate::m3::T; } mod m3 { pub use crate::m4::T; } mod m4 { pub use crate::m5::T; } mod m5 { pub type T = u8; } static S: T = 1; fn main() { }
+use std::cell::Cell; mod z { pub type T = crate::Cell<u8>; } use z::*; use m1::T; mod m1 { pub use crate::z::*; pub use crate::m2::T; } mod m2 { pub use crate::z::*; pub use crate::m3::T; } mod m3 { pub use crate::z::*; pub use crate::m4::T; } mod m4 { pub use crate::m5::T; } mod m5 { pub type T = u8; } static S: T = 1; fn main() { }
 //# w02_chain_static_not
 mod z { pub type T = u8; } mod y { pub type T = u16; } mod m5 { pub type T = *const u8; } mod m4 { pub use crate::m5::T; } mod m3 { pub use crate::m4::T; } mod m2 { pub use crate::m3::T; } mod m1 { pub use crate::m2::T; } use m1::T; use z::*; use y::*; static S: T = std::ptr::null(); fn main() { } //~ E0277
 //# w03_circle_static
@@ -53,5 +53,5 @@ auto trait M {} struct N(*const u8); struct W<T>(T); unsafe impl<T: M> Sync for 
 //# t37_supertrait_alias
 #![feature(trait_alias)]
 trait A = Send + Sync; trait T: A {} static S: Option<&dyn T> = None; fn main() { }
-//# w_16
-struct A0(u8);struct A1(A0, A0);struct A2(A1, A1);struct A3(A2, A2);struct A4(A3, A3);struct A5(A4, A4);struct A6(A5, A5);struct A7(A6, A6);struct A8(A7, A7);struct A9(A8, A8);struct A10(A9, A9);struct A11(A10, A10);struct A12(A11, A11);struct A13(A12, A12);struct A14(A13, A13);struct A15(A14, A14);struct A16(A15, A15);static S0: Option<A16> = None; fn main() { }
+//# w16_leaves_then_a_pointer
+struct A0(u8);struct A1(A0, A0);struct A2(A1, A1);struct A3(A2, A2);struct A4(A3, A3);struct A5(A4, A4);struct A6(A5, A5);struct A7(A6, A6);struct A8(A7, A7);struct A9(A8, A8);struct A10(A9, A9);struct A11(A10, A10);struct A12(A11, A11);struct A13(A12, A12);struct A14(A13, A13);struct A15(A14, A14);struct A16(A15, A15);struct P(A16, *const u8); static S0: Option<A16> = None; static S1: Option<P> = None; fn main() { } //~ E0277
