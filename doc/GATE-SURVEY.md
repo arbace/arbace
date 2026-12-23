@@ -5561,7 +5561,8 @@ row in `test/gate/elsewhere.txt`, and runs the short ones itself; those of a min
 `goi-retry`, `repr-go-controls`, `java-runner`, `mliri-aot-cache`. One stays by hand, `test/python/aot-lock-test.bash`, which removes the checkout's own
 extracted CPython. On 2026-12-23 no step ran 29 of them. Run again, six failed: `rv64i-go-check-lock` counted two runs where go-check makes four, `judge-parse` and
 `java/audited` judged records that had moved on, `gcref` (a pipe into `grep -q`) and `mlir/aot-cache` (the first file `find` gives) were at fault now and then, all cured;
-`java/runner` fails seven of its ten fixtures on stage 0 ("not an object of a class made at run time"), and is open.
+`java/runner` fails seven of its ten fixtures on stage 0 ("not an object of a class made at run time") and passes all ten on a gate's build of 5259424ce3
+(2026-12-20), so its weekly step runs it on the gate's executable.
 
 Tests: `test/gate/steps-test.bash` runs the whole `bin/gate` in a made-up repository (its own store, Go root and table, stand-ins for the
 builds), a control for each refusal above, and mutants of `bin/gate`, each caught by its control. `test/bin/switches-test.bash`, the full gate's step
