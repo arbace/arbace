@@ -31038,8 +31038,7 @@ that `fnstenv` and `fnsave` store, all ones here. The control `vendor's cells` h
 **The lowering has none of it**: a unit with an x87 instruction is refused by name (`x87: its registers have no lowering yet`; `mach-amd64-x87.s`), `fnstcw` too, whose cell would otherwise read as 0. What it takes: the
 array in the state, §44.6's functions in whole numbers for a format of 64 bits, whose products and quotients need more than their 128, and PC.
 
-**The templates of our own emitter** (test/core/templates/amd64.edn, what its judge leaves out): 121 stand there because the table had no x87 record. Every x87 instruction they are made of has a row now, so all
-121 can be judged once that judge gives x87's state to the statements and to the processor, which is not done here.
+**The templates of our own emitter**: the judge of §48 gives the statements x87's state, and by these rows every x87 template of the emitter but its controls' is judged (§48.3).
 
 ### 46.5 Decisions, built as recommended, not ruled
 
@@ -31847,7 +31846,7 @@ branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`
   does; the emitter before the cure left 255 91 5 91 127 91. The program is `test/core/exe/atomnarrow.core`, an arm64 row of `native-exe-sample`.
 - **amd64, float results without the register allocator** (`--no-regs`): the table's bodies were refused. Cured.
 
-Measured 2026-12-23 (stage 0, eight threads, a loaded host): amd64 6 min 18 s of wall and 46 minutes of processor time, arm64 5 min 32 s and 43 minutes. Calls and x87's values, the last added, found no
+Measured 2026-12-23 (stage 0, eight threads, a loaded host): amd64 6 min 18 s of wall and 46 minutes of processor time, arm64 5 min 32 s and 43 minutes; amd64's peak 3.9 GiB (at GOMEMLIMIT 2 GiB the collector takes most of the time). Calls and x87's values, the last added, found no
 fault of a template.
 
 | | cases | forms | points | judged | of them the evaluator faults | through its step | not judged | wrong | templates judged |
@@ -31880,7 +31879,8 @@ It is evidence at the points tried, and as good as the meaning table: a fault th
 
 ### 48.7 The sample and the whole
 
-`core-native-template-meaning` (`:full`) is `native-template-meaning sample`, 2 min 36 s of processor time (66 s of wall with two threads, 2.3 GiB) for both instruction sets; `core-native-template-meaning-whole` (`:weekly`) is the whole.
+`core-native-template-meaning` (`:full`) is `native-template-meaning sample`, 4 min 21 s of processor time on a host loaded over 40 (2 min 34 s of wall with two threads, GOMEMLIMIT 3 GiB; the sample before the calls and x87, run just before it there, 5 min 34 s; the same
+one 2 min 36 s on a quieter host) for both instruction sets; `core-native-template-meaning-whole` (`:weekly`) is the whole.
 The sample is `test/core/templates/ISA-sample.edn`, `[[KIND CASE MODE [POINT ...]] ...]`, written by `native-template-meaning cover` from a whole check that passed. It has:
 
 - **every template** a judged run of the whole executes, and it is held to the same list for them, both ways: one the sample no longer executes is a failure;
@@ -31888,11 +31888,11 @@ The sample is `test/core/templates/ISA-sample.edn`, `[[KIND CASE MODE [POINT ...
 - every control, its case at the point where the whole refuses it.
 
 A form has the points that first executed what it is there for, its first and its last, one at which the evaluator faults and one no window holds. Its window, its registers' values and its poll
-are the whole's for that point. Now 375 forms and 738 points of amd64, 352 and 686 of arm64.
+are the whole's for that point. Now 423 forms and 840 points of amd64, 388 and 788 of arm64; one of them is an executable's division past 128 bits, a loop bit by bit, the longest.
 
 **Left to the weekly run**: more than 99 of 100 points: the other numbers of a template (its edges and their pairs, so a fault only one operand shows), the other types of an operator, the constants,
 a template in each mode and beside held values where another form has executed it already, most windows of an access, and the exact counts of what is not judged but the templates' (the sample checks those by name only).
-The sample is a whole run's and the forms of two cases added since. A change that brings a new template has it made again (`cover`, then a commit), or a line added; a sample whose case is gone fails by name.
+The sample is a whole run's, its longest form changed for a shorter one by hand. A change that brings a new template has it made again (`cover`, then a commit), or a line added; a sample whose case is gone fails by name.
 
 ## 49. Class files evaluated (CRS23, slice A10)
 
