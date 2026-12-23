@@ -31623,11 +31623,33 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   one call of `mach$yield` at each hint.
 - **Named limits**: a threaded row must be race-free, its output the same whatever the order of the threads. crt's schedule is not the processor's
   (§47.8), and contention is witnessed by neither. A thread's block is never unmapped. amd64's `arch_prctl` is not passed on, so a program
-  that sets FS for its main thread so traps as now. A signal among threads is §44.10's matter, not this section's.
+  that sets FS for its main thread so traps as now. Signals among threads: the merge's items below.
 - **Decisions, built as recommended, not ruled**: the budget, 10,000; the store-conditional as a place that counts; one `mach$thread` that goes on at
   the place in the state, not a function for each call; `set_robust_list` answered 0; the switch witnessed in the lowered text by the last thread past
   a place where one may happen, not by a count of crt's scheduler (which the text cannot read without a call of the runtime's own: the same rule, no
   change of crt's for it).
+- **Signals among threads** (the merge with crs23-signals-1223, main's four items):
+  1. A handler's entry and its `rt_sigreturn` drop the reservation, as an exception's entry and return clear the exclusive monitor: `mach$deliver`
+     stores 0 in `:resv-size` before it calls the handler and again after the context's state is copied back. `mach-arm64-sigresv` (LDXR, a kill
+     whose handler takes the same word's reservation, then STXR: it fails) with the control `:signal-resv-kept` (the handler's reservation kept
+     past its return: ended with 3).
+  2. The last thread that waits by `futex` with no deadline is a deadlock only when nothing can still raise a signal: ITIMER_REAL armed or a
+     child alive make it wait as `pause` waits (crt's `waitRound`, a look every 10 ms), interrupted once a signal it does not block is pending; the
+     scheduler's `pick` waits so too when every thread waits with no deadline and a child is alive. Another process's kill crt cannot see: a named
+     limit. No machine row: no machine program can arm a timer (`setitimer` is not passed on) or make a child (fork refused), so the rule is
+     crt's, for its C programs.
+  3. A deferred signal (one crt delivers after a handler's return, §44.10's state 2) is raised again at its own thread, never at the process:
+     `rt_tgsigqueueinfo(getpid(), gettid(), sig, its kept siginfo)` (crt's new call 297, Linux's rule: a kernel's, kill's or tkill's si_code to the
+     caller itself alone, else EPERM). A kill would put it in the process's queue, where another thread that does not block it takes it. With
+     threads, what of §44.10's static is a thread's own (whether a system call runs, the stack's end, the batches, the signals kept) is a second
+     static, ci's thread-local; the actions and rt_sigaction's structs stay the process's. `mach-arm64-threads-sigback` (two threads; the main one
+     tkills itself SIGUSR1 and SIGUSR2, SIGUSR2 deferred: its handler runs on the main thread, gettid's, with SI_TKILL) with the control
+     `:signal-raise-kill` (raised again by kill: ended with 6).
+  4. The raise again keeps the signal's siginfo: its si_code (SI_TKILL, SI_KERNEL, SI_USER) is the kept one, never kill's SI_USER.
+     `mach-arm64-sigtkill` (one thread, both signals by tkill, each handler reads si_code: -6) with `:signal-raise-kill` (ended with 6). crt gives
+     a handler only si_signo, si_code and a fault's si_addr, so the code is all a siginfo carries here; sigqueue's si_value is not passed on.
+  The three rows are arm64's alone, run by this processor too (exit 0). Named limit: a signal that a thread takes while not in a system call (at
+  a yield of a pause-like hint) traps by its name, as any asynchronous one (§44.10).
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 

@@ -444,11 +444,13 @@
   its number and its call's, at 2176 sixteen signals kept (and one spare),
   each 160 bytes: the number, the siginfo at 8, the call's number at 136, the context's mask at 144 and at 152 whether it is set (1),
   delivered by crt after a handler's return (2, raised again: 3) (§44.10, S1)."
-  [crop p sig sys t-fn d-fn]
+  [crop p sig sys t-fn d-fn & [sigt]]
   (let [{:keys [number args result stack]} (machines crop) {:keys [act]} (signal-machines crop)
         offset (:offset p) cell (fn [x] (list 'adds '(g 0) (list 'i (get offset x)) 1))
         at (get (:fn p) :at) size (long (offset :end))
-        s (fn [off] (list 'adds (list 'g sig) (list 'i off) 1))
+        ;; with threads (§44.11) what is a thread's own, SIGT (ci's thread-local): whether a system call runs (0), the stack's end (16), the
+        ;; batches (2152 to 2168) and the signals kept (2176 on); the actions and rt_sigaction's structs the process's, SIG
+        s (fn [off] (list 'adds (list 'g (if (and sigt (or (#{0 16 2152 2160 2168} off) (>= (long off) 2176))) sigt sig)) (list 'i off) 1))
         ;; a call to crt: its number counted, the signals it keeps one batch
         insys (fn [v] (if (= v 1) (list 'do [(st (s 0) '(i 1)) (st (s 2152) (u64 "add" (ld (s 2152)) '(i 1)))]) (st (s 0) (list 'i v))))
         tail (s 16) ent (fn [x] (list 'adds (s 2176) x 160))
@@ -526,7 +528,13 @@
                                             (list 'do [(eff (list 'is 15 (ent '(il 12))))
                                                        (when-do (list 'cmp "eq" "u64" (ld (plus '(il 15) 152)) '(i 2))
                                                                 (st (plus '(il 15) 152) '(i 3))
-                                                                (sys* '(i 62) (call sys '(i 39) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0)) (ld '(il 15)) '(i 0) '(i 0) '(i 0) '(i 0)))
+                                                                ;; raised again at this thread with its own siginfo (rt_tgsigqueueinfo to itself: SI_TKILL,
+                                                                ;; SI_KERNEL and the rest kept), never at the process by kill, which would make it SI_USER and let
+                                                                ;; another thread take it (§44.10, §44.11). The control :signal-raise-kill, by kill
+                                                                (if (= flat/*mutant* :signal-raise-kill)
+                                                                  (sys* '(i 62) (call sys '(i 39) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0)) (ld '(il 15)) '(i 0) '(i 0) '(i 0) '(i 0))
+                                                                  (sys* '(i 297) (call sys '(i 39) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0))
+                                                                        (call sys '(i 186) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0)) (ld '(il 15)) (plus '(il 15) 8) '(i 0) '(i 0))))
                                                        (eff (list 'is 12 (u64 "add" '(il 12) '(i 1))))]) 0))
                              ;; SA_RESETHAND: the action is SIG_DFL again, crt's as well
                              (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:resethand sig-flags))) '(i 0))
@@ -548,6 +556,8 @@
                              (cp (plus '(il 8) pc) (cell :pc) 8)]
                             enter
                             [(st (cell :ra) '(il 4))
+                             ;; the handler's entry, an exception's, drops the reservation (§44.11; the 0 the system call's entry left, said again)
+                             (st (cell :resv-size) '(i 0))
                              (list 'x (list 'ecall (list 'call (list 'fnref at) [(list 'ai '(il 2))]) []))
                              (when-do (list 'cmp "ne" "u64" (ld (cell stack)) (plus '(il 7) (:at fr)))
                                       (trap-why "a handler that returns with another stack pointer than its frame's"))]
@@ -556,8 +566,11 @@
                               (when-do (list 'cmp "ne" "u64" (u64 "and" (u64 "shr" (ld (plus base off)) (list 'i sh)) (list 'i m)) (list 'i want))
                                        (trap-why (str "a handler that changes the context's " nm ", which no cell of the state holds"))))
                             [
-                             ;; rt_sigreturn: the state as it was, the context's registers in it, the context's mask
-                             (cp '(g 0) '(fp 0) size)]
+                             ;; rt_sigreturn: the state as it was, the context's registers in it, the context's mask; the reservation the handler
+                             ;; left dropped, as an exception's return drops it (§44.11). The control :signal-resv-kept keeps the handler's
+                             (if (= flat/*mutant* :signal-resv-kept) (eff (list 'is 10 (ld (cell :resv-size)))) '(do []))
+                             (cp '(g 0) '(fp 0) size)
+                             (st (cell :resv-size) (if (= flat/*mutant* :signal-resv-kept) '(il 10) '(i 0)))]
                             back
                             [(when-do (list 'cmp "ne" "u64" (ld (plus '(il 8) pc)) (ld (cell :pc)))
                                       (trap-why "a handler that moves the context's pc"))
@@ -643,7 +656,7 @@
         ;; the kernel's own limit; argc 1, a name, no environment and an empty auxiliary vector stand 4096 bytes below its top
         stack-size 8388608 top (- stack-size 4096) name-at (+ top 64)
         ;; the signals' static after the threads' shared word, when there is one
-        sig (if threads? (inc shared) shared) sc (when signals (signal-code crop p sig sys t-fn d-fn))]
+        sig (if threads? (inc shared) shared) sigt (when threads? (inc sig)) sc (when signals (signal-code crop p sig sys t-fn d-fn sigt))]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            (vec (sort-by (fn [[h n]] (case h (static data) [0 n] fn [1 n] [2 0])) (concat
@@ -652,6 +665,8 @@
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
                  (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6) sw)))
                  (when signals [(list 'static sig 4896 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
+                 ;; with threads, what of the signals is a thread's own (§44.11): ci's thread-local
+                 (when (and signals threads?) [(list 'static sigt 4896 16 2)])
                  (:functions sc)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
