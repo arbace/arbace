@@ -1146,7 +1146,7 @@
                         v (when (#{:int :uint} (first t))
                             (case (first rd)
                               :local (when (str/starts-with? (str (nth rd 2)) "Const")
-                                       (some-> (:expr (:node (c/def-of (second rd)))) c/const-int-value))
+                                       (c/const-def-value (c/def-of (second rd))))
                               :ext (:value (get (:consts c/*si*) (second rd)))
                               nil))]
                     (if (some? v) (int-const v t) (unsupported "a pattern path constant" nm)))))
@@ -1380,11 +1380,32 @@
     "u" (String. (Character/toChars (Integer/parseInt (subs s 3 (dec (count s))) 16)))
     s))
 
+(defn round-bits
+  "The bits of the format of EB exponent bits and MB fraction bits nearest to the exact X (a BigDecimal), ties to even, a subnormal
+  and an infinity where the format says so: rounded once (fault-classes-1223: a value taken by way of a double had been rounded twice)."
+  [^java.math.BigDecimal x eb mb]
+  (let [two (fn [k] (.shiftLeft java.math.BigInteger/ONE (int k)))
+        bias (dec (bit-shift-left 1 (dec eb))) inf (.shiftLeft ^java.math.BigInteger (.subtract ^java.math.BigInteger (two eb) java.math.BigInteger/ONE) (int mb))
+        a (.abs x) sc (.scale a) u (.unscaledValue a)
+        [n d] (if (neg? sc) [(.multiply u (.pow java.math.BigInteger/TEN (- sc))) java.math.BigInteger/ONE] [u (.pow java.math.BigInteger/TEN sc)])
+        ;; n / d against 2^k
+        cmp (fn [k] (if (neg? k) (.compareTo (.shiftLeft ^java.math.BigInteger n (int (- k))) ^java.math.BigInteger d) (.compareTo ^java.math.BigInteger n (.shiftLeft ^java.math.BigInteger d (int k)))))]
+    (bigint
+      (.add ^java.math.BigInteger (if (neg? (.signum x)) (two (+ eb mb)) java.math.BigInteger/ZERO)
+            (if (zero? (.signum a))
+              java.math.BigInteger/ZERO
+              (let [k (- (.bitLength ^java.math.BigInteger n) (.bitLength ^java.math.BigInteger d)) k (if (neg? (cmp k)) (dec k) k)
+                    e (max k (- 1 bias)) sh (- mb e)
+                    n (if (pos? sh) (.shiftLeft ^java.math.BigInteger n (int sh)) n) d (if (neg? sh) (.shiftLeft ^java.math.BigInteger d (int (- sh))) d)
+                    qr (.divideAndRemainder ^java.math.BigInteger n ^java.math.BigInteger d) q (aget qr 0) c (.compareTo (.shiftLeft ^java.math.BigInteger (aget qr 1) 1) ^java.math.BigInteger d)
+                    q (if (or (pos? c) (and (zero? c) (.testBit ^java.math.BigInteger q 0))) (.add ^java.math.BigInteger q java.math.BigInteger/ONE) q)]
+                (.min ^java.math.BigInteger inf (.add (.shiftLeft (biginteger (+ e bias -1)) (int mb)) ^java.math.BigInteger q))))))))
+
 (defn- float-text
   "rustc_apfloat's Display (ieee.rs, `{}`: width 3, precision 2 + PRECISION*59/196: 9 for f32, 17 for f64) as MIR prints
   a float constant: the exact decimal digits of the value (the low ones past the precision's bits discarded), rounded to
   the precision half up, plain unless the exponent's padding passes the width, else `D.DDDE+N`"
-  [^double d bits]
+  [^double d bits & [me]] ; ME: a value no double holds, its significand and binary exponent
   (cond (Double/isNaN d) "NaN"
         (Double/isInfinite d) (if (pos? d) "+Inf" "-Inf")
         (zero? d) (if (neg? (Math/copySign 1.0 d)) "-0" "0")
@@ -1394,9 +1415,9 @@
               raw (Double/doubleToRawLongBits (Math/abs d))
               be (bit-and (bit-shift-right raw 52) 0x7ff)
               frac (bit-and raw 0xfffffffffffff)
-              [m e] (if (zero? be) [frac -1074] [(bit-or frac (bit-shift-left 1 52)) (- be 1075)])
-              tz (Long/numberOfTrailingZeros m)
-              m (biginteger (bit-shift-right m tz)) e (+ e tz)
+              [m e] (or me (if (zero? be) [frac -1074] [(bit-or frac (bit-shift-left 1 52)) (- be 1075)]))
+              m (biginteger m) tz (.getLowestSetBit m)
+              m (.shiftRight m tz) e (+ e tz)
               [sig exp] (cond (zero? e) [m 0]
                               (pos? e) [(.shiftLeft ^java.math.BigInteger m (int e)) 0]
                               :else [(.multiply ^java.math.BigInteger m (.pow (biginteger 5) (int (- e)))) e])
@@ -1443,33 +1464,18 @@
         txt (str/replace txt "_" "")
         txt (str/replace txt #"f(16|32|64|128)$" "")]
     (cond
-      ;; RF12: f16 and f128 (core's `0.0f16`): the value as a double (exact for the literals core writes) in the format's
-      ;; IEEE encoding, rounded to nearest even
+      ;; RF12: f16 and f128 (core's `0.0f16`): the literal's value in the format's IEEE encoding, rounded once to nearest even
       (#{"f16" "f128"} n)
-      (let [d (Double/parseDouble txt) d (if neg (- d) d)
-            [eb mb] (if (= n "f16") [5 10] [15 112])
-            bias (dec (bit-shift-left 1 (dec eb)))
-            sign (if (neg? (Math/copySign 1.0 d)) 1 0)
-            ad (Math/abs d)
-            bits (cond
-                   (zero? ad) 0
-                   (Double/isInfinite ad) (* (bigint (dec (bit-shift-left 1 eb))) (.pow (biginteger 2) (int mb)))
-                   :else
-                   (let [raw (Double/doubleToRawLongBits ad)
-                         e (- (bit-and (bit-shift-right raw 52) 0x7ff) 1023)
-                         m (bit-or (bit-and raw 0xfffffffffffff) (bit-shift-left 1 52))   ; 53 significant bits
-                         ;; the significand to MB fraction bits: shift by 52 - MB (rounded half to even when narrowing)
-                         sh (- 52 mb)
-                         frac (if (neg? sh)
-                                (.shiftLeft (biginteger m) (int (- sh)))
-                                (let [q (bit-shift-right m sh) r (bit-and m (dec (bit-shift-left 1 sh))) half (bit-shift-left 1 (dec sh))]
-                                  (biginteger (if (or (> r half) (and (= r half) (odd? q))) (inc q) q))))
-                         be (+ e bias)]
-                     (+ (* (bigint be) (.pow (biginteger 2) (int mb))) (- (bigint frac) (.pow (biginteger 2) (int mb))))))
-            bits (+ (bigint bits) (if (= 1 sign) (.pow (biginteger 2) (int (+ eb mb))) 0))]
-        [:const (str "const " (float-text d (if (= n "f16") 16 128)) n) t (list 'scalar bits (if (= n "f16") 2 16))])
+      (let [[eb mb] (if (= n "f16") [5 10] [15 112])
+            two (fn [k] (.pow (biginteger 2) (int k)))
+            mag (round-bits (java.math.BigDecimal. txt) eb mb)
+            [be frac] [(quot mag (two mb)) (rem mag (two mb))]
+            me (when (pos? mag) [(if (zero? be) frac (+ frac (two mb))) (- (max be 1) (dec (bit-shift-left 1 (dec eb))) mb)])
+            d (cond (zero? mag) 0.0 (= be (dec (two eb))) Double/POSITIVE_INFINITY :else 1.0) d (if neg (- d) d)
+            bits (if neg (+ mag (two (+ eb mb))) mag)]
+        [:const (str "const " (float-text d (if (= n "f16") 16 128) me) n) t (list 'scalar bits (if (= n "f16") 2 16))])
       (= n "f32")
-      (let [f (float (Double/parseDouble txt)) f (if neg (- f) f)]
+      (let [f (Float/parseFloat txt) f (if neg (- f) f)]
         [:const (str "const " (float-text (double f) 32) "f32") t (list 'scalar (bit-and (long (Float/floatToRawIntBits f)) 0xffffffff) 4)])
       :else
       (let [d (Double/parseDouble txt) d (if neg (- d) d)]
@@ -3903,7 +3909,7 @@
                  (if (map? e) (r e) x))
          :index (let [b (r (:expr x))
                       b (if (and (map? b) (= :addr-of (:kind b)) (not (:raw b))) (r (:expr b)) b)
-                      i (c/const-int-value (r (:index x)))]
+                      i (c/const-int-value (r (:index x)) "usize")]
                   (if (and (map? b) (= :array (:kind b)) (:exprs b) i (< i (count (:exprs b)))) (r (nth (:exprs b) i)) x))
          :field (let [b (r (:expr x)) f (str (:ident x))]
                   (cond (and (map? b) (= :struct (:kind b)) (nil? (:base b)))
