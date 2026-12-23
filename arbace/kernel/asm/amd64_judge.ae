@@ -115,17 +115,22 @@
                              "RET64" "RETI64"})
 (defn- cell-of "The register whole that R is a part of." [t r] (let [v (get (:views t) r)] (if (vector? v) (first v) r)))
 (def ^:private xmms (mapv xmm (range 16)))
+(def ^:private full-nans
+  "Negative NaNs with every bit of their payload, so that one that is lost shows: a double's signalling and quiet, and a word of each kind beside the other."
+  [-0x8000000000001 -1 -0x40000000000001 -0x400001])
 (def ^:private float-edges "Doubles and floats at their edges, as bits: zeros, ones, infinities, NaNs of each kind, the least and the greatest, integers' limits."
-  [0 Long/MIN_VALUE 0x3FF0000000000000 -0x4010000000000000 0x7FF0000000000000 -0x10000000000000 0x7FF8000000000001 0x7FF0000000000001 -0x7FFFFFFFFFFFF
+  (into full-nans
+   [0 Long/MIN_VALUE 0x3FF0000000000000 -0x4010000000000000 0x7FF0000000000000 -0x10000000000000 0x7FF8000000000001 0x7FF0000000000001 -0x7FFFFFFFFFFFF
    1 0x7FEFFFFFFFFFFFFF 0x41DFFFFFFFC00000 0x41E0000000000000 -0x3E20000000000000 0x43E0000000000000 -0x3C20000000000000 0x4004000000000000 0x3FE0000000000000
-   0x3F8000003F800000 0x7F8000007FC00001 0x7F800001FF800000 0x4F0000004EFFFFFF -0x31000000 0x5F0000007F7FFFFF 0x0000000180000000 0x402000003F000000])
+   0x3F8000003F800000 0x7F8000007FC00001 0x7F800001FF800000 0x4F0000004EFFFFFF -0x31000000 0x5F0000007F7FFFFF 0x0000000180000000 0x402000003F000000]))
 (defn- vector-number "128 bits: two numbers, or two floating ones, or a word four times." [^Random r]
   (let [half (fn [] (case (.nextInt r 3) 0 (number r) 1 (pick r float-edges) (Double/doubleToRawLongBits (* (- (.nextDouble r) 0.5) (Math/pow 2.0 (.nextInt r 70))))))
         u (fn [v] (.and (biginteger v) (biginteger 18446744073709551615N)))]
     (.or (.shiftLeft ^BigInteger (u (half)) 64) ^BigInteger (u (half)))))
 (defn- corners "The floats, as 64 bits, at which the record INSN decides: zeros of both signs for the lesser and the greater, a conversion's
-  limits, infinities whose sum or product by 0 is no number." [insn]
-  (cond (re-find #"^(ADD|SUB|MUL)[SP][SD]" insn) (when *few* [0x7FF0000000000000 -0x10000000000000 0x7F8000007F800000 (unchecked-long 0xFF800000FF800000) 0 0])
+  limits, infinities whose sum or product by 0 is no number, NaNs for what keeps their bits." [insn]
+  (cond (re-find #"^(ADD|SUB|MUL|DIV|SQRT)[SP][SD]" insn) (when *few* (into full-nans [0x7FF0000000000000 -0x10000000000000 0x7F8000007F800000 (unchecked-long 0xFF800000FF800000) 0 0]))
+        (re-find #"^CVT(SD2SS|SS2SD|PD2PS|PS2PD)" insn) (conj full-nans 0x7FF7FFFFFFFFFFFF 0x7FBFFFFF7FFFFFFF)
         (re-find #"^(MAX|MIN|U?COMIS|CMP)[SP]?[SD]" insn) [0 Long/MIN_VALUE 0x80000000 (unchecked-long -0x7fffffff80000000) 0x7FF8000000000001 0x7FC000017FC00001]
         (re-find #"^CVTT?SD2SI" insn) [0x43E0000000000000 -0x3C20000000000000 0x43DFFFFFFFFFFFFF -0x3C1FFFFFFFFFFFFF 0x41E0000000000000 -0x3E20000000000000 0x41DFFFFFFFC00000
                                        -0x3E1FFFFFFFE00000 0x41DFFFFFFFE00000]
@@ -498,6 +503,10 @@
                                        (let r (rem i64 n c)) (set q-to q) (set r-to r) (no-flags))) :memory]
      ["below the limit" "a double between 2147483647 and 2147483648 taken as out of range" ["CVTTSD2SIrr_Int"]
       (definition 'to-int '(if (and u8 (and u8 (in-range F T z) (fle F z 0x41DFFFFFFFC00000)) (eq i64 (to-long F T z) (cv i32 (to-long F T z)))) (to-long F T z) 0x80000000)) nil]
+     ["sign of a NaN" "a NaN that loses its sign when it is made binary32" ["CVTSD2SSrr_Int"]
+      (definition 'narrowed '(if (nan f64 z) (or u32 0x7FC00000 (and u32 (shr u64 z 29) 0x7FFFFF)) (fcv f32 f64 z))) nil 1]
+     ["payload" "a NaN that loses bit 50 when it is made binary32" ["CVTSD2SSrr_Int"]
+      (definition 'narrowed '(if (nan f64 z) (or u32 (or u32 (shl u32 (shr u64 z 63) 31) 0x7FC00000) (and u32 (shr u64 z 29) 0x5FFFFF)) (fcv f32 f64 z))) nil 1]
      ["stray" "a store that writes a second place too" ["MOV32mr"]
       #(assoc-in % [:rows "MOV32mr" 0 :body] '((let p (ea base scale index disp seg)) (st T p a) (st T (add u64 p 0x100000) a))) :memory]
      ["one register" "xadd writes the destination first" ["XADD32rr"] (fn [t] (update-in t [:rows "XADD32rr" 0 :body] (fn [b] (vec (sort-by #(= 'e (second %)) b))))) nil]
