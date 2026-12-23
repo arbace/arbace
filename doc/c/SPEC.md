@@ -2015,8 +2015,8 @@ line (the value is 0 of type T); the printer writes the spelling back.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
   `__builtin_nanf("")` with their macro recorded (§9.4).
-- Decimal floating constants keep their quantum as the BigDecimal's scale; their arithmetic is out of
-  eval and AOT (§14).
+- Decimal floating constants keep their quantum as the BigDecimal's scale; their arithmetic is folded in
+  their own format (§14's "Constant expressions of the wide types").
 
 ### 8.4 String literals
 
@@ -3107,6 +3107,14 @@ folds by its imaginary part, 10.0 (v11, 1), and `(1e308 + 0.0i) * 10.0`, `(1e308
 (`*cx-part*`), is undone. A product or quotient of two complex operands (`mpc-part`, `mpc-quot-part`: do_mpc_ckconv) folds both
 parts or none (v19); a conversion to a complex type converts each part as a real one (`complex-pcv`, `conv-res`: an overflow
 too), a declined part staying none (item 368's round, data/885s v25, 25). 884-run's v11, v13 to v20 and v24 to v27.
+
+**Decimal constant expressions too** (c-real-1223). They were folded through doubles, in silence: `0.1DD + 0.2DD == 0.3DD` was 0,
+`1E-383DD > 0` 0, `(_Decimal128) 0.1DD` a double's digits. A decimal constant's `:ld` is its exact value on its format's grid
+(`dec-grid`: rounded once, half to even, IEEE 754's preferred quantum, a subnormal's digits dropped), and it goes the way of the wide
+types' below. A binary value converted to a decimal format that holds it has the quantum nearest 1, as libgcc's at run time (gcc's
+own folding gives 100.0 as 10E1: equal, other bytes). A decimal operand beside a binary floating or a complex one is refused, the
+constraint of C23 6.5 (`dec-mix!`). A decimal NaN compares unordered in ci's evaluator too (`WCmp`). test/c/run/decimal-const.c,
+decimal-nan.c.
 
 **Constant expressions of the wide types fold in their own format** (queue 836, after-tag 58 and its addendum). gcc folds a
 `long double` constant expression in x87's format (real.cc at XFmode, at -O0 as at -O2); ci's checker folded it through a

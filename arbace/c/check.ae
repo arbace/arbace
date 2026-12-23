@@ -2026,13 +2026,56 @@
   ;; the kinds wider than double: a value of one of them with no exact value (:ld) is not exact (review 079's finding 1a)
   #{:ldouble :float64x :float128 :float128x})
 
-(defn- exact-of
-  "The exact decimal `x` rounded to the format of the wide kind `k` (`wide-formats`), or nil when it rounds past the format's
-  range (an infinity: gcc and clang accept such a constant, with a warning; review 057's finding 2)."
+(def ^:private dec-kinds #{:dec32 :dec64 :dec128 :dec64x})
+
+(def ^:private dec-limits
+  ;; [digits of the coefficient, least and greatest exponent of the quantum] of the interchange formats
+  {:dec32 [7 -101 90] :dec64 [16 -398 369] :dec128 [34 -6176 6111] :dec64x [34 -6176 6111]})
+
+(defn- exact-kind?
+  "Whether a constant of kind `k` is folded by its exact value (:ld): a format wider than double, or a decimal one (c-real-1223: a
+  decimal's double said 0.1DD + 0.2DD != 0.3DD, and 1E-383DD was 0)."
+  [k]
+  (boolean (or (wide-formats k) (dec-kinds k))))
+
+(defn- dec-grid
+  "The exact decimal `x` rounded once, half to even, to the decimal kind `k`, its quantum (the scale) kept where the format holds it, a
+  subnormal's digits dropped, an exponent above the greatest padded (IEEE 754's clamping); nil past the format's range."
   [^java.math.BigDecimal x k]
-  (let [[p emin emax] (wide-formats k)
-        r (round-exact x p emin)]
-    (when (neg? (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax)))))) r)))
+  (let [[p qmin qmax] (dec-limits k)
+        p (long p) qmin (long qmin) qmax (long qmax)
+        half java.math.RoundingMode/HALF_EVEN]
+    (if (zero? (.signum x))
+      (java.math.BigDecimal. BigInteger/ZERO (int (- (max qmin (min qmax (- (long (.scale x))))))))
+      (let [drop (max (- (long (.precision x)) p) (- qmin (- (long (.scale x)))))
+            r (if (pos? drop) (.setScale x (int (- (.scale x) drop)) half) x)
+            ;; 9.99...9 rounded up has a digit more, a 0
+            r (if (> (long (.precision r)) p) (.setScale r (int (dec (.scale r))) half) r)
+            over (- (- (long (.scale r))) qmax)]
+        (cond (not (pos? over)) r
+              (<= (+ (long (.precision r)) over) p) (.setScale r (int (- qmax)))
+              :else nil)))))
+
+(defn- dec-quot
+  "The quotient of the exact decimals `a` and `b` (b not 0) rounded once to the decimal kind `k` (`dec-grid`): an exact one's quantum the
+  nearest to the operands' difference, IEEE 754's preferred exponent; an inexact one's last digits a sticky 1, cut by the rounding."
+  [^java.math.BigDecimal a ^java.math.BigDecimal b k]
+  (let [q (.divide a b (java.math.MathContext. (int (+ 5 (long (first (dec-limits k))))) java.math.RoundingMode/DOWN))]
+    (dec-grid (if (zero? (.compareTo (.multiply q b) a))
+                q
+                (java.math.BigDecimal. (.add (.multiply (.unscaledValue q) BigInteger/TEN) (BigInteger/valueOf (* (.signum a) (.signum b))))
+                                       (int (inc (.scale q)))))
+              k)))
+
+(defn- exact-of
+  "The exact decimal `x` rounded to the format of the wide kind `k` (`wide-formats`) or the decimal one (`dec-grid`), or nil when it
+  rounds past the format's range (an infinity: gcc and clang accept such a constant, with a warning; review 057's finding 2)."
+  [^java.math.BigDecimal x k]
+  (if (dec-kinds k)
+    (dec-grid x k)
+    (let [[p emin emax] (wide-formats k)
+          r (round-exact x p emin)]
+      (when (neg? (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax)))))) r))))
 
 (def ^:private binary-formats
   ;; [significand bits, smallest normal exponent, largest exponent] of the binary object kinds
@@ -2070,18 +2113,23 @@
 ;; and the constexpr objects; :v stays its double, the nearest, for the readers of doubles (a NaN and an infinity have no :ld)
 
 (defn- wide-exact
-  "The result `r`'s exact value in the wide kind `k` (`wide-formats`), rounded to its format: its :ld, a finite double's or an
-  integer's value; nil for a NaN, an infinity, a wide value with no exact value, or one past the format's range."
+  "The result `r`'s exact value in the wide or decimal kind `k` (`exact-kind?`), rounded to its format: its :ld, a finite double's or an
+  integer's value; nil for a NaN, an infinity, a wide value with no exact value, or one past the format's range. A binary value
+  exact in a decimal format has the quantum nearest 1 (IEEE 754, 5.4.2)."
   [r k]
-  (let [v (:v r)
-        e (cond (:ld r) (:ld r)
+  (let [v (:v r) rk (:k (unq (:t r)))
+        near-1 (fn [^java.math.BigDecimal x]
+                 (if (and (dec-kinds k) (not (dec-kinds rk)))
+                   (let [y (if (zero? (.signum x)) java.math.BigDecimal/ZERO (.stripTrailingZeros x))] (if (neg? (.scale y)) (.setScale y 0) y))
+                   x))
+        e (cond (:ld r) (near-1 (:ld r))
                 ;; a wide value with no exact value (an identifier, an infinity) is not exact (review 079's finding 1a)
-                (wide-kinds (:k (unq (:t r)))) nil
+                (or (wide-kinds rk) (dec-kinds rk)) nil
                 (and (instance? Double v) (not (Double/isNaN v)) (not (Double/isInfinite v))) (java.math.BigDecimal. (double v))
                 (integer? v) (java.math.BigDecimal. (biginteger v)))]
     (cond (nil? e) nil
           ;; queue 836's review, L1: a wide value's :ld is on its own format's grid already
-          (and (:ld r) (= (wide-formats (:k (unq (:t r)))) (wide-formats k))) e
+          (and (:ld r) (exact-kind? rk) (= (wide-formats rk) (wide-formats k)) (= (dec-limits rk) (dec-limits k))) e
           :else (exact-of e k))))
 
 (defn- res-neg?
@@ -2182,6 +2230,8 @@
       (ptr-type? t) (when (integer? v) (wrap v t-ulong))
       :else nil)))
 
+(declare wide-class)
+
 (defn- conv-res
   "The constant result `r` converted to type `t`, as [v ld] (queue 836): a value with an exact value (:ld) converted from it,
   rounded once, not through its double (to a binary format rounded to it, to an integer truncated, to bool 1 unless 0); to a
@@ -2195,6 +2245,8 @@
       (and ld (binary-formats k)) [(let [d (double (round-big ld k))] (if (and (zero? d) (res-neg? r)) -0.0 d)) nil]
       (wide-formats k) (let [e (wide-exact r k)]
                          [(if e (exact-double e (res-neg? r)) (conv-val (:v r) t)) e])
+      (dec-kinds k) (let [[c neg e] (wide-class r k)]
+                      (case c :fin [(exact-double e neg) e] :inf [(if neg Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY) nil] [(conv-val (:v r) t) nil]))
       :else [(conv-val (:v r) t) nil])))
 
 (defn- lit-type
@@ -2480,6 +2532,8 @@
           (and (instance? Double v) (Double/isNaN (double v))) [:nan (res-neg? r)]
           (and (instance? Double v) (Double/isInfinite (double v))) [:inf (neg? (double v))]
           (:ld r) [:inf (neg? (.signum ^java.math.BigDecimal (:ld r)))]
+          ;; a double past a decimal format's range (1e200 as a _Decimal32)
+          (and (instance? Double v) (dec-kinds k)) [:inf (neg? (double v))]
           :else nil)))
 
 (def ^:private neg-nan (Double/longBitsToDouble (unchecked-long 0xfff8000000000000)))
@@ -2508,28 +2562,31 @@
             [ka sa ^java.math.BigDecimal xa] ca
             [kb sb ^java.math.BigDecimal xb] (if (= op '-) (update cb 1 not) cb)
             xb (if (and (= op '-) xb) (.negate xb) xb)
+            dec? (dec-kinds k)
+            grid (fn [^java.math.BigDecimal x] (if dec? (dec-grid x k) (round-exact x p emin)))
             nan (fn [neg] (when *in-init* [nil (if neg neg-nan Double/NaN)]))
             inf (fn [neg] [nil (if neg Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY)])
             zero (fn [neg] [java.math.BigDecimal/ZERO (if neg -0.0 0.0)])
             z? (fn [kk ^java.math.BigDecimal x] (and (= :fin kk) (zero? (.signum x))))
             fin (fn [^java.math.BigDecimal r neg]
-                  (cond (>= (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax))))) 0)
+                  (cond (nil? r) (if (trap-refused?) [nil nil] (inf neg)) ; a decimal past its range (dec-grid)
+                        (and (not dec?) (>= (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax))))) 0))
                         (if (trap-refused?) [nil nil] (inf (neg? (.signum r))))
-                        (zero? (.signum r)) (zero neg)
+                        (zero? (.signum r)) (if dec? [r (if neg -0.0 0.0)] (zero neg)) ; a decimal 0 keeps its quantum
                         :else [r (exact-double r neg)]))
             sx (not= sa sb)]
         (case op
           (+ -) (cond (and (= :inf ka) (= :inf kb)) (if (= sa sb) (inf sa) (nan false))
                       (= :inf ka) (inf sa)
                       (= :inf kb) (inf sb)
-                      :else (fin (round-exact (.add xa xb) p emin) (and sa sb (z? ka xa) (z? kb xb))))
+                      :else (let [m (.add xa xb)] (fin (grid m) (if (zero? (.signum m)) (and sa sb (z? ka xa) (z? kb xb)) (neg? (.signum m))))))
           * (cond (or (= :inf ka) (= :inf kb)) (if (or (z? ka xa) (z? kb xb)) (nan sx) (inf sx))
-                  :else (fin (round-exact (.multiply xa xb) p emin) sx))
+                  :else (fin (grid (.multiply xa xb)) sx))
           / (cond (and (= :inf ka) (= :inf kb)) (nan sx)
                   (= :inf ka) (inf sx)
                   (= :inf kb) (zero sx)
                   (z? kb xb) (if (z? ka xa) (nan sx) (inf sx))
-                  :else (fin (round-quot xa xb p emin) sx)))))))
+                  :else (fin (if dec? (dec-quot xa xb k) (round-quot xa xb p emin)) sx)))))))
 
 (declare cmp-val)
 
@@ -2559,7 +2616,7 @@
   simplify_const_relational_operation has no trapping guard). Read from the answers: gcc's sources are not on the VM."
   [op ra rb t]
   (and (contains? '#{< <= > >=} op)
-       (if (wide-formats (:k t))
+       (if (exact-kind? (:k t))
          (let [ca (wide-class ra (:k t)) cb (wide-class rb (:k t))]
            (boolean (and ca cb (or (= :nan (first ca)) (= :nan (first cb))))))
          (let [a (conv-val (:v ra) t) b (conv-val (:v rb) t)
@@ -2625,9 +2682,19 @@
   [r]
   (and (null-const? r) (not (:nfp r))))
 
+(defn- dec-mix!
+  "C23 6.5.6 to 6.5.16's constraint, gcc's c_common_type: a decimal floating operand beside a binary floating or a complex one."
+  [ta tb]
+  (let [d? (fn [t] (dec-kinds (:k t)))
+        why (fn [t] (cond (complex-type? t) "complex" (and (float-type? t) (not (d? t))) "other floating"))]
+    (when-let [w (or (when (d? ta) (why tb)) (when (d? tb) (why ta)))]
+      (err! (str "cannot mix operands of decimal floating and " w " types")))))
+
 (defn- binary
   "A binary operator's result from its operands' results."
   [op ra rb]
+  (when (contains? '#{+ - * / < <= > >= == !=} op)
+    (dec-mix! (decay (unq (:t ra))) (decay (unq (:t rb)))))
   (let [ta (decay (unq (:t ra))) tb (decay (unq (:t rb)))
         pa (promote ta (:bits ra)) pb (promote tb (:bits rb))
         np? (or (= :nullptr (:k ta)) (= :nullptr (:k tb)))]
@@ -2669,7 +2736,7 @@
                 ;; round A: `==` and `!=` of two complex constants part by part (`complex-eq-val`, p05 to p07)
                 (cond
                   (complex-type? t) (when (#{'== '!=} op) (complex-eq-val op ra rb t))
-                  (wide-formats (:k t)) (wide-cmp op ra rb (:k t))
+                  (exact-kind? (:k t)) (wide-cmp op ra rb (:k t))
                   :else (cmp-val op (conv-val (:v ra) t) (conv-val (:v rb) t))))]
         ;; item 353's fix-up (decision 86, gcc 15.2's answers data/885p c10, 80, and data/885q n22, 123): an ordered comparison
         ;; with a NaN constant is no constant outside a static initializer (:v nil, so __builtin_constant_p gives 0), but a
@@ -2719,7 +2786,7 @@
         ;; (gcc/match.pd:303-304), so `(int)1e10 * 0` is the integer constant 0 (an enumerator's value, a case label)
         (let [z? (fn [x] (and (integer? (:v x)) (zero? (:v x)) (not (:fixov x))))
               zf (and (= op '*) (int-type? t) (or (and (:fixov ra) (z? rb)) (and (:fixov rb) (z? ra))))]
-        (cond-> (if-let [[ld v] (when (and (float-type? t) (wide-formats (:k et))) (wide-op op ra rb (:k et)))]
+        (cond-> (if-let [[ld v] (when (and (float-type? t) (exact-kind? (:k et))) (wide-op op ra rb (:k et)))]
           (res t :v v :ld ld)
           (with-cv
             (res t :v (if (int-type? t) (int-op op a b t)
@@ -2761,6 +2828,7 @@
   "The type of c ? a : b (6.5.15)."
   [ra rb]
   (let [ta (decay (unq (:t ra))) tb (decay (unq (:t rb)))]
+    (dec-mix! ta tb)
     (cond
       ;; C23 6.5.15: a nullptr_t operand pairs with a pointer or another nullptr_t only (a null pointer constant does not help)
       (and (not= :nullptr (:k ta)) (not= :nullptr (:k tb)) (arith-type? ta) (arith-type? tb))
@@ -2928,6 +2996,8 @@
 
 (def ^:private builtin-types
   ;; builtins gcc knows and cc's Builtin does not declare: their result types
+  (into (into {} (for [op ["add" "sub" "mul"] p ["" "s" "sl" "sll" "u" "ul" "ull"]] ; bool, <stdckdint.h>'s (c-real-1223)
+                   [(str "__builtin_" (subs p 0 (min 1 (count p))) op (subs p (min 1 (count p))) "_overflow") t-bool]))
   {"__builtin_constant_p" t-int "__builtin_choose_expr" nil "__builtin_abort" t-void "__builtin_trap" t-void
    "__builtin_unreachable" t-void "__builtin_memcpy" (ptr t-void) "__builtin_memset" (ptr t-void)
    "__builtin_memmove" (ptr t-void) "__builtin_alloca" (ptr t-void) "__builtin_malloc" (ptr t-void)
@@ -2944,7 +3014,7 @@
    "__builtin_apply_args" (ptr t-void) "__builtin_apply" (ptr t-void)
    ;; queue 854's fix round: builtins gcc's __has_builtin answers 1 for (c/target/has.tsv), arbace.c.build builds them
    "__builtin_extract_return_addr" (ptr t-void) "__builtin_frob_return_addr" (ptr t-void) "__builtin_ia32_pause" t-void
-   "__builtin_return" t-void "__builtin_LINE" t-int})
+   "__builtin_return" t-void "__builtin_LINE" t-int}))
 
 (def ^:private floatn-builtin-types
   ;; queue 522: gcc's _FloatN and _FloatNx builtins of an infinity or a NaN (cc's Builtin declares none), at their type
@@ -3301,8 +3371,6 @@
       (let [k (case bits "32" :dec32 "64" :dec64 :dec128)]
         (res {:k k} :snan (when (= w "nans") k)))))))
 
-(def ^:private dec-kinds #{:dec32 :dec64 :dec128 :dec64x})
-
 (defn- lit-form
   "(lit T v): a constant of type T."
   [[_ tf v]]
@@ -3317,7 +3385,9 @@
       (instance? Character v) (res t :v (wrap (long (int (char v))) t))
       (integer? v) (res t :v (if (int-type? t) (wrap v t) v))
       ;; CS174 (b): a decimal constant keeps its digits and exponent (the quantum), :v is its double
-      (and (instance? java.math.BigDecimal v) (dec-kinds (:k (unq t)))) (res t :v (.doubleValue ^java.math.BigDecimal v) :dec v)
+      (and (instance? java.math.BigDecimal v) (dec-kinds (:k (unq t))))
+      (let [e (exact-of v (:k (unq t)))] ; its value on the format's grid (:ld), none past its range
+        (res t :v (if e (.doubleValue ^java.math.BigDecimal v) (if (neg? (.signum ^java.math.BigDecimal v)) Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY)) :ld e :dec v))
       ;; a long double, _Float64x or _Float128 constant also keeps its exact value (a 64-bit or 113-bit significand, `wide-formats`),
       ;; which a double object may not hold (review 110's finding 2: _Float128's and _Float64x's too)
       (and (instance? java.math.BigDecimal v) (wide-formats (:k (unq t))))
@@ -4322,6 +4392,7 @@
                      (emit! (res (unq (:t l)) :bits (:bits l) :av (let [v (or (:v r) (:av r))] (when (integer? v) (conv-val v (:t l)))))))
                    (let [l (ex (first args)) r (ex (nth args 2))]
                      (assign-check l r)
+                     (dec-mix! (decay (unq (:t l))) (decay (unq (:t r))))
                      (emit! (res (unq (:t l)) :bits (:bits l)))))
             aset (let [[a i v] args
                        ra (ex a) ri (ex i)
@@ -4709,10 +4780,6 @@
       (and (seq? init) (= 'lit (first init)) (= 'unsigned-char (second init)) (string? (nth init 2 nil))) [(bs [(nth init 2)]) true]
       (string? init) [(bs [init]) false]
       :else nil)))
-
-(def ^:private dec-limits
-  ;; [digits of the coefficient, least and greatest exponent of the quantum] of the interchange formats
-  {:dec32 [7 -101 90] :dec64 [16 -398 369] :dec128 [34 -6176 6111] :dec64x [34 -6176 6111]})
 
 (defn- round-dec
   "The decimal `x` rounded (half to even) to the digits of the decimal format `k`; `x` itself for a kind the table lacks."
