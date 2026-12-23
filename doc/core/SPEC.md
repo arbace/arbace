@@ -4772,6 +4772,19 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   The judge: b54,
   27 modules each telling which method ran, b61, b63 to b68, b75 and b77 to b84, taken, b55 to b60, b62, b69 to b74 and b76, refused (c2r_mutability_controls);
   by hand `test/core/k2/probes/callees.bash FILE...`, every body's callees beside rustc's own MIR's.
+- **What a bound, an alias and a constant's path name** (rust-traits-2-1223). *Autoderef* steps through a type parameter, a projection
+  or an opaque type by its `Deref` bound (`deref-target`; rustc_hir_analysis's autoderef.rs, `overloaded_deref_ty`): `x.len()` under
+  `X: Deref<Target = [T]>` was a loud stop. *A projection asked for while it is being normalized* is left as it is and nothing is kept of
+  the outer one (`*normalizing*`; project.rs's `ProjectionCacheEntry::InProgress`): `A::Output: Add<B, Output = A::Output>` overflowed
+  the stack. *A returned `impl`* with two bounds of one trait gives both as candidates, for the arguments or the type expected to choose
+  (`alias-bound-projection`, `alias-trait-bounds`); one was taken before, with no word. *An alias* or a projection before a variant
+  or fields (`Al::V`, `Self::W(x)`, `<En>::V`, `<u8 as Has>::E::V`) is its type's: the variant is looked up before the associated items
+  (method/mod.rs, `resolve_fully_qualified_call`; a library's enum through an alias, `Rs::Ok(x)`, and an item's type, `past-item`, beside
+  rust-diff-1223's). *A constant in a pattern* is found by what
+  its path names (`path-const`; `S::MIN..=0` was i32::MIN whatever S's, and `m::MAX` u8::MAX, with no word), a reference's not peeled
+  (pat.rs, `AdjustMode::Pass`), its value, where it is no scalar or literal, written as a pattern (`const-pattern`: literals, integer arithmetic, casts, constructors,
+  tuples, arrays, references, other constants; another refused by name: a const fn's call, a float's MIN). Left: rustc's E0658 of a
+  qualified path before a struct or tuple pattern's fields. The judge: b85 to b89b (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
