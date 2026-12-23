@@ -4644,6 +4644,9 @@ Ten programs, the smallest of §34.4's 23: seconds, the best of three runs (two 
 
 Memory falls too: samples/classes 344 MB with the text image, 70 sealed, 176 the evaluator's.
 
+A large one, samples/io (`<iostream>`, 2,611 functions, the text 319 MB, the binary 56 MB, 24 MB of it read at a load; GOMEMLIMIT=2 GiB): 4.7 s with the text image, 0.47 sealed,
+1.6 the evaluator's; memory 1.7 GB, 0.3 and 0.8; sealing 13.4 s and 2.1 GB.
+
 Sealing is a step of the making: a program run once is done sooner with its text. samples/classes gains 0.7 s a run on the text image and 0.2 on the
 evaluator, for 2.3 s once.
 
@@ -4691,4 +4694,4 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 - Of samples/classes' 0.11 s: Go's start 40 ms; the unit about 70: its text is read and hashed whole, its 390 initializers and every function's head are parsed at each load.
 - A seal parses the whole text, checks every function, builds every body of the unit and reads its own text back: 2.3 s and 420 MB for 45 MB. The emission could write the tables itself.
 - arm64: sealed, read back and checked here; run on the Mac: `bin/core-kernel native-sample --only seal`.
-- The other thirteen programs of §34.4, `<iostream>`'s and Rust's, were not timed in the binary form.
+- The other thirteen programs of §34.4, `<iostream>`'s and Rust's, were not timed in the binary form but for the one above.
