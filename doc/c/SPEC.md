@@ -3145,6 +3145,8 @@ ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` temp
 `<fenv.h>`'s flags and rounding directions are crt's (FFlags, RoundMode): raised and honoured by the software formats and
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
 signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
+A conversion between two of these formats, or one of them and `_Float16`, is an operation too (Annex F): it quiets a signaling NaN
+and raises FE_INVALID (`r32` and `r16`; test/c/run/snan-convert.c), where a copy at one type keeps its bits (op-fcv-1223).
 A program reaches no other direction: `fesetround` and `fesetenv` refuse them (§12.2, c-left-3-1223).
 **A wide NaN keeps its sign and payload** (queue 854, after-tag 149 and 150). An operation of the software formats with a NaN
 operand gives that NaN, quieted (FE_INVALID when an operand is signaling): of two, long double takes x87's (Intel SDM vol. 1,

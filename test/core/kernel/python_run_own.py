@@ -680,6 +680,44 @@ for value in (box, 5):
     except AttributeError as e:
         print("del", e)
 
+# files dropped without close() (pyi-drop-1223): the runtime writes them when somebody looks, whichever side runs the program
+# (what is dropped above goes first: a coroutine's "never awaited" names the place its finalizer runs at)
+import gc
+import os
+import tempfile
+
+gc.collect()
+
+path = os.path.join(tempfile.gettempdir(), "python_run_own.%d" % os.getpid())
+
+
+def written():
+    with open(path) as f:
+        return f.read()
+
+
+def effect():
+    open(path, "w").write("in a function")
+
+
+open(path, "w").write("temporary")
+expect("a dropped temporary's bytes", written(), "temporary")
+effect()
+expect("a dropped file's bytes after the function", written(), "in a function")
+[open(path, "w").write(c) for c in "c"]
+expect("a dropped file's bytes after the comprehension", os.path.getsize(path), 1)
+held = open(path, "w")
+held.write("held")
+expect("a held file's bytes", written(), "")
+held = None
+expect("its bytes when it is let go", written(), "held")
+os.unlink(path)
+
+# sum() to its last digit, and where a subclass ends the compensation (sum-1223)
+expect("a sum of floats", sum([0.1] * 10), 1.0)
+expect("a sum of floats and complex numbers", sum([1j, 1, 10E100j, 1j, 1.0, -10E100j]), 2 + 2j)
+expect("a sum with a float's subclass", sum([0.1] * 5 + [type("Own", (float,), {})(0.1)] + [0.1] * 4), 0.9999999999999999)
+
 if cpython_differs:
     for what, got, want in cpython_differs:
         print("not CPython's answer:", what, "is", repr(got), "where CPython gives", repr(want))
