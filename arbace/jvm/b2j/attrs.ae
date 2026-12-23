@@ -2,14 +2,16 @@
 ;; as the data jrt decodes for an interpreted class (go/arbace/jrt/annotation.ae's and classdata.ae's format, the one
 ;; arbace.classes.annot writes for the forms' own classes): Signature (S, G), InnerClasses and EnclosingMethod (K, Q), Record's
 ;; components (R, A), Exceptions (E), MethodParameters (W), the RUNTIME-visible annotations of the class, its members and
-;; parameters (T, M, C, F, P), an annotation type's defaults (D) and the RUNTIME-visible type annotations (Y, with their pool's
-;; entries N: jrt's TypeAnnotationData). Taken from the class file itself, so a lifted class
+;; parameters (T, M, C, F, P; an annotation of a type not RUNTIME-retained left out, as the JDK's AnnotationParser leaves it),
+;; an annotation type's defaults (D) and the RUNTIME-visible type annotations (Y, with their pool's entries N: jrt's
+;; TypeAnnotationData). Taken from the class file itself, so a lifted class
 ;; answers reflection as the loader's class of the same file does. A crop's namespace (arbace_crop_paths).
 ;;
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (ns arbace.jvm.b2j.attrs
   (:require [arbace.string :as str]
             [arbace.classes.annot :as annot]
+            [arbace.jvm.b2j.code :as code]
             [arbace.jvm.b2j.types :as t]))
 
 (defn- bin "A descriptor with binary names." [d] (str/replace (str d) "/" "."))
@@ -18,7 +20,8 @@
 
 (defn- component-desc
   "The component descriptor of an annotation element's array value: its first element's, else the element's return type
-  by reflection on the annotation type (the world's or a class defined before), else Object."
+  (the class path's annotation type by its class file, else by reflection on the world's or a class defined before), else
+  Object."
   [ann-desc elem xs]
   (or (when-let [[t a] (first xs)]
         (case t
@@ -28,6 +31,12 @@
           "e" a
           "@" (first a)
           nil))
+      ;; a class of the class path by its class file: its element's return type (A10c: the type is not defined yet when its
+      ;; first user is lifted with it, and reflection then gave Object, an empty String[] element an Object[])
+      (when-let [s (code/peer (t/desc->internal ann-desc))]
+        (some (fn [[_ {:keys [name desc]}]]
+                (when (and (= name elem) (str/starts-with? (str desc) "()[")) (subs (str desc) 3)))
+              (rest (nth s 3))))
       (try (let [c (Class/forName (bin (t/desc->internal ann-desc)))
                  r (.getReturnType (.getDeclaredMethod c ^String elem (make-array Class 0)))]
              (.descriptorString (.getComponentType r)))
@@ -56,7 +65,29 @@
   [[d & pairs]]
   (apply str "@" (bin d) " " (count pairs) (for [[n v] pairs] (str " " n " " (enc-value d n v)))))
 
-(defn- anns [items] (map enc-ann (attr items 'RuntimeVisibleAnnotations)))
+(defn- runtime-retained?
+  "Whether the annotation type of descriptor d is RUNTIME-retained (AnnotationType's retention, CLASS without a Retention), as
+  the JDK's AnnotationParser keeps an annotation of a visible attribute (jdk26u, parseAnnotations2; A10c, row 9 of the
+  leftovers): a class of the class path by its class file (code/peer), another by the world's reflection; false for a type
+  found in neither (AnnotationParser skips an annotation whose type it cannot load)."
+  [d]
+  (let [n (t/desc->internal (str d))]
+    (cond
+      ;; core.jvm-eval's control b2j-retention (doc/core/SPEC.md §49.9): every visible one kept
+      (= "b2j-retention" (System/getenv "ARBACE_CORE_CONTROL")) true
+      (code/peer n)
+      (= "RUNTIME" (some (fn [[ty & pairs]]
+                           (when (= "Ljava/lang/annotation/Retention;" ty)
+                             (some (fn [[k [tag _ c]]] (when (and (= "value" k) (= "e" tag)) c)) pairs)))
+                         (attr (rest (nth (code/peer n) 4)) 'RuntimeVisibleAnnotations)))
+      :else
+      (try (let [r (.getAnnotation (Class/forName (bin n)) java.lang.annotation.Retention)]
+             (and (some? r) (= "RUNTIME" (.name ^Enum (.value ^java.lang.annotation.Retention r)))))
+           (catch Throwable _ false)))))
+
+(defn- visible "Annotations as of a visible attribute, those of a RUNTIME type." [as] (filter #(runtime-retained? (first %)) as))
+
+(defn- anns [items] (map enc-ann (visible (attr items 'RuntimeVisibleAnnotations))))
 
 ;; the RUNTIME-visible type annotations (Y records, with the N records of the constant pool entries they index): the class's,
 ;; its methods', constructors' and fields' RuntimeVisibleTypeAnnotations as the class file holds them, re-encoded over a pool of
@@ -169,7 +200,7 @@
                                  (for [[n f] ps] (str " " (if n (annot/enc-string n) "-") " " f)))])
                        (for [a (anns items)] (str (head m) " " a))
                        (for [[i pas] (map-indexed vector (attr items 'RuntimeVisibleParameterAnnotations))
-                             a (map enc-ann pas)]
+                             a (map enc-ann (visible pas))]
                          (str "P " (if (= "<init>" (:name m)) "<init>" (mname (:name m))) " " (bin (:desc m)) " " i " " a))
                        (when-let [dv (first (attr items 'AnnotationDefault))]
                          [(str "D " (mname (:name m)) " " (enc-value (str "L" this ";") (:name m) dv))]))]
