@@ -281,6 +281,10 @@
 ;; Arbace (cpp-read, 2026-11-24): #pragma GCC diagnostic's state for the preprocessor's own pedwarns, {:ignored #{"-W..."} :saved
 ;; [earlier states]} (push and pop as libcpp's pragma handler gives them to the diagnostic machinery)
 (def ^:const DIAG 13)
+;; cpp-pack-1223: under the configuration's :pack-marks (the C++ front's), the #pragma pack lines executed since the last token, of every
+;; file: marks, the tokens of kind :PACK-NOW whose text is the pragma's, which the stream has before the token that follows them; an
+;; operator's `_Pragma("pack(...)")` leaves its mark at its own place in the line
+(def ^:const MARKS 14)
 
 (deftype Cpp [cfg ^HashMap macros ^HashMap mstack ^HashMap groups ^HashSet undefs ^ArrayList stack
               ^objects o ^ArrayList errs ^ArrayList warns ^ArrayList layer ^HashMap files ^HashSet once])
@@ -687,7 +691,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Expansion (cc's expand and subst; [1] Spinellis, pp. 1-3)
 
-(declare macro-pragma! parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
+(declare macro-pragma! push-operator! pragma-line parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
 
 (def ^:dynamic *paste-at*
   "Arbace: the invocation's macro name token while its replacement list is substituted: where gcc places a pasting error
@@ -763,6 +767,7 @@
               (ts-prepend ts [(num-tok t (str (uv (or v 0))))])
               (recur ts))
             (= (.-ch t) :PRAGMA-NOW) (do (if outer (macro-pragma! c t s) (.add w t)) (recur ts))
+            (= (.-ch t) :PACK-NOW) (do (when outer (push-operator! c [:control (pragma-line c t s) :operator])) (.add w t) (recur ts))
             (= s "_Pragma") (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
             (and hs (contains? hs s)) (when (= (ret) ::more) (recur ts))
             :else
@@ -1240,6 +1245,17 @@
             s (case (.-ch t2)
                 :STRINGLITERAL (.-src t2)
                 :LONGSTRINGLITERAL (subs (.-src t2) 1)
+                ;; cpp-pack-1223: g++ expands the operand (`_Pragma (STR (pack (N)))`: libcpp's get__Pragma_string takes its tokens
+                ;; expanded); the C front refuses it still
+                :IDENTIFIER (when (:pack-marks (.-cfg c))
+                              (let [w (ArrayList.)
+                                    body (loop [acc [t2] level 0]
+                                           (let [^Tok x (ts-shift ts) k (ch x)]
+                                             (cond (or (= k :eof) (and (= k \)) (zero? level))) (do (ts-prepend ts [x]) acc)
+                                                   :else (recur (conj acc x) (case k \( (inc level) \) (dec level) level)))))
+                                    _ (expand c false false (toks body) w)
+                                    ts (remove #(or (blank? %) (= (ch %) :eof)) w)]
+                                (when (and (= 1 (count ts)) (= :STRINGLITERAL (ch (first ts)))) (src (first ts)))))
                 nil)]
         (if-not s
           (eh c (str (pos-str t2) ": expected string-literal"))
@@ -1247,12 +1263,15 @@
             (ts-skip ts (inc (long skip)))
             (when-not (= (.-ch t3) \)) (eh c (str (pos-str t3) ": expected '('")))
             (let [s (-> (subs s 1 (dec (count s))) (.replace "\\\"" "\"") (.replace "\\\\" "\\"))
-                  now? (re-find #"^\s*(?:push|pop)_macro\b" s)]
+                  now? (re-find #"^\s*(?:push|pop)_macro\b" s)
+                  pack? (and (:pack-marks (.-cfg c)) (not eval) (re-find #"^\s*pack\b" s))
+                  mark (when pack? (Tok. :PACK-NOW s "" (.-pf t) (.-po t) nil nil))]
               (when (slot c MAIN-MADE) (slot! c EOF-NOPOS true))
               (cond
                 (and now? outer) (macro-pragma! c t s)
                 (and now? (not eval)) (Tok. :PRAGMA-NOW s "" (.-pf t) (.-po t) nil nil)
-                :else (push-operator! c [:control (pragma-line c t s) :operator])))))))))
+                (and pack? (not outer)) mark
+                :else (do (push-operator! c [:control (pragma-line c t s) :operator]) mark)))))))))
 
 (defn- line-text
   "A directive's tokens as text, single spaces where the source has separators."
@@ -2365,6 +2384,9 @@
                                                                 (#(and (not= % (slot c MAIN)) (not (.startsWith ^String % "<"))))))
                                      (.add ^ArrayList (slot c PRAGMAS)
                                            [(line-text (drop 2 line)) (when-let [^Included i (slot c INCLUDED)] (.-entry i))]))
+                                   (when (and (:pack-marks (.-cfg c)) (< (count x) 3) (> (count line) 2) (= "pack" (src (line 2))))
+                                     (let [^Tok t (line 0)]
+                                       (.add ^ArrayList (slot c MARKS) (Tok. :PACK-NOW (line-text (drop 2 line)) "" (.-pf t) (.-po t) nil nil))))
                                    (when-not (= :done (nth x 3 nil)) (pragma! c line)))
                       ;; (cpp-read-tail: C++'s #line, [cpp.line]/3-5: a #line whose first token is neither a digit-sequence's
                       ;; pp-number nor a name a macro may replace matches no form of the directive; GCC's "\"\"_x\" after #line
@@ -2390,9 +2412,10 @@
 ;; The stream (cpp.rune, cpp.shift, tokenizer.token; cc's Preprocess)
 
 (defn- new-cpp ^Cpp [cfg sources ^String main]
-  (let [o (object-array 14)]
+  (let [o (object-array 15)]
     (aset o SOURCES sources)
     (aset o PRAGMAS (ArrayList.))
+    (aset o MARKS (ArrayList.))
     (aset o DEPTH (Long/valueOf 0))
     (aset o MAIN main)
     (aset o EOFLINE lex/eof-tok)
@@ -2414,6 +2437,7 @@
       (when (>= (aget oh 0) (.size out))
         (.clear out) (aset oh 0 0)
         (expand c true false dq out)
+        (let [^ArrayList ms (slot c MARKS)] (when (pos? (.size ms)) (.addAll out 0 ms) (.clear ms)))
         (recur)))
     (let [^Tok t (.get out (int (aget oh 0)))]
       (when-not (= (.-ch t) :eof) (aset oh 0 (inc (aget oh 0))))
