@@ -35572,6 +35572,7 @@ The families, each seed's test function's statements, every value it computes pu
 - **deep**: trees of depth 6 of every class whose leaves are the parameters, then a call whose 12 arguments are such trees: the register
   allocator's spills and the calls' argument areas under pressure.
 - **addr**: ptr-diff at every size (0, odd sizes, distances no size divides, negative ones) and alloca's blocks written and read.
+- **regs**: loops whose slots the native emitter's registers hold over a call, a step and a back edge (§54.8).
 
 The roads: **ci** (`flatrun --nodes`, the reference), **eval** (the evaluator, `flatrun X.core`), **go** (flatc's Go: one executable a
 family), **native-off**, **native-block**, **native-loop** (the native emitter for this host's instruction set, the register allocator
@@ -35651,9 +35652,9 @@ Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept`
 | `go+wide-xor` | flatc's wide add made an xor (its `*bodies*`) | wide 7 of 10; mem, call, deep too |
 | `native-off+wide-nocarry` | the native emitter's wide add drops its carry (`*wcarry*`) | wide 5 of 10, only once widths past 128 bits were drawn |
 | `native-off+bits-unsigned` | a signed bit-field loaded unsigned (`*bits-sign*`) | mem, 3 seeds of 20 |
-| `native-loop+regs-no-store` | the allocator never stores a register back before a call or a step | **nothing** since timeouts do not count: ctl's loops, 4 of 10, timed out (a counter never stored) |
+| `native-loop+regs-no-store` | the allocator never stores a register back before a call or a step | regs, its even seeds (§54.8); before them **nothing** since timeouts do not count: ctl's loops, 4 of 10, timed out (a counter never stored) |
 | `native-loop+regs-share` | two slots in one register (emit `--regs-share`) | ctl, 10 of 10 (outputs); no other family of seeds 0..9 |
-| `native-loop+regs-no-reload` | the allocator never loads a register again after a call or a step | **nothing**: a finding (§54.6) |
+| `native-loop+regs-no-reload` | the allocator never loads a register again after a call or a step | regs, its odd seeds (§54.8); before them nothing by an output (§54.6) |
 
 ### 54.6 Findings
 
@@ -35666,10 +35667,9 @@ Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept`
 - **The set lacked shapes, found by its plants** (the plant not caught until the shape was added): a wide add or sub past 128 bits (none
   drew one: s192, s200, u256 added) for `wide-nocarry`; a call or a step inside a register-held loop (added: `in-loop`) for
   `regs-no-store` (as timeouts: a counter never stored; since the review of 12-23 a timeout is no catch, so it stands uncaught).
-  **Still not caught: `regs-no-reload`** (no load of the registers after a step,
-  native.ae's `reload-regs!`), on none of the families' programs, the in-loop steps among them. Its fault shows only when a step
-  changes, in the frame, a slot a register holds and a later use reads that register; why no drawn program does is not established
-  here: an open finding, by hand.
+  `regs-no-reload` (no load of the registers after a step, native.ae's `reload-regs!`) was caught by no output, on none of the
+  families' programs, the in-loop steps among them: established by hand in §54.8 (judges-named-3-1223), where the regs family now
+  catches both.
 - **What the dialect has not**: no vector operations (no kind of c.ae's table is one), no block
   arguments (its loops carry their values in slots), so neither is drawn. The VLA's three operations are not drawn: their slots are a
   frame's bookkeeping, which a random program would have to keep as C does.
@@ -35700,6 +35700,52 @@ What the `native` lines don't see: they pin the emitter's static table (`.img.ts
 run time, and a call that leaves native code, is not counted there. Probe: c-diff-kept's unit emitted with `--no-poll` has the same
 table (379 native, 0 step, 0 refused), while 29 of its functions are refused at load and run whole on the evaluator, with equal output.
 The count at run time is native-floor's (§58), and these roads take it when that lands.
+
+### 54.8 The regs family (judges-named-3-1223)
+
+Two plants of §54.5 were caught by nothing: `regs-no-store` only by a timeout, `regs-no-reload` by no output. The family `regs`
+(arbace.kernel.flatdiff's `regs-family`) has one shape a seed's parity, each a loop whose slots registers hold with an evaluator's
+step in it (r16 of a value below 1024, which keeps it), and the kept list runs each plant on the seed of its shape: regs-0 and
+regs-1, by every road: regs-no-store caught by an output, regs-no-reload by the check's refusal (below; both pinned: `caught`).
+
+- **Even, `regs-no-store`**: a loop with a call of a function (`mixer`) whose own loop takes every register the allocator gives; a
+  value over the call, stored and read back, a value through both arms of a branch, each arm with its step, the accumulator over
+  the back edge. Without the stores before a step the loads after it take the frame's words, as the call last stored them: the
+  slots go back to the turn's start, and the loop still ends, since the call stores them again each turn (ctl's loops have no call
+  there, so their count went back to the loop's start each turn: the timeouts).
+- **Odd, `regs-no-reload`**: what the probes found. After a step the image's check (flatrun --native-check, which the loader runs)
+  refuses a function that reads one of the allocator's registers (arm64's x3, x4, x15; amd64's r15, rdi) before loading it again:
+  such a function runs on the evaluator, with ci's output, so the plant was caught by the check and seen by no output. The leaf
+  register (arm64's x27, amd64's r12: one more where a loop has no call) is the one the check passes here: every entry from Go sets
+  it to the arena's top (the prologue), and the first read after the step is the count's own `k + 1`, which the check takes for an
+  address on the arena (below). A loop with neither a call nor a branch, its count the
+  heaviest slot (so in the leaf register) and read after the step, the accumulator written before it is read: without the loads
+  the count is the arena's address and the loop ends. A branch in the loop, a call, or a static's access takes the leaf register
+  away (each probed: the fault no longer shows). The output puts whether each slot is that of the same loop without the step
+  (the reference), never the slot itself, an address being no run's output; six runs of the planted image gave one digest.
+
+The check's blind spot, on both instruction sets: `lostLeaf` (BACKEND-PILOT.md §32.9) knows that the leaf register holds the
+arena's top after a step, and refuses a read of it as a value there. A read as an address's base it lets pass, since the arena's
+records are written through it, and the emitter adds a constant to a slot's register by the same instruction: `leaq 1(%r12), %r12`
+(`LEA64r R12 R12 1 - 1 -`), `add x27, x27, #1`. Built in now (corecheck's `regsA64` and `regsX86`): an `add` of the leaf register
+into itself (arm64, by any operand) and a `lea` whose result and base are both the leaf register (amd64) count as a read of a value.
+The check refuses regs-1's planted image at that instruction on both instruction sets (arm64: `register: x27 is read by word 74`;
+amd64: `r12 is read by instruction 60`, the image decoded on the VM) and regs-0's with `regs-no-reload`, and passes the four images of
+regs-0 and regs-1 without a plant. With the check in the loader the function runs on the evaluator, so no output can show
+`regs-no-reload`: an image whose read after a step the check passes is the only way such a plant shows by an output, so a check that
+is right leaves it none. flat-diff therefore takes a native plant's function the loader's check refused (flatrun's
+`--native-report`, `refused-load`) for a catch (`fd_plant_ok`; a fault `refused by the loader's check`), pinned as `caught
+native-loop+regs-no-reload regs-1 refused-load regs_1 register`, the refusal's first word with the function: a catch is a
+refusal for `register:` alone, never the loader's other refusals (`decode:`, `poll:`, `exit N:`, `map:`, or no check linked), and a
+timeout is still none. The blind spot is narrowed, not closed: the same sum into another register (`add x9, x27, #1`, `lea rax,
+[r12+1]`) still passes as an address on the arena.
+
+On the amd64 host (2026-12-23, main 168baa38eb merged, before the check's cure above): every shared pin was made as pinned, the
+images' counts and the two catching digests too, and both plants were caught by an output, six runs of each planted image one digest:
+regs-0 differed in the accumulator, the value of both arms and the value over the call, regs-1 in both of its comparisons with the
+reference. regs-1's planted image then passed the check (4 functions of 4); with the cure it is refused (above), and regs-0's with
+`regs-no-reload` was refused for rdi already. The native-floor rows are recorded.
+`regs-no-store` on regs-1 still ends in a timeout, which is why the list runs it on regs-0 alone.
 
 ## 55. Exception tables that no nesting holds (class-kept-1223)
 
