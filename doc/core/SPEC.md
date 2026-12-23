@@ -3643,7 +3643,7 @@ no hoisting into statements as Go needs.
   the checker's numbers (KDS §4.1). At check time the judge compares rust-front's own layout of each type (mono's layouts are
   native, §15.5) with the unit's `type.layout`; rustc checks the assertions in the oracle tier.
 - **Bit-fields**: one private integer field per storage unit at the checker's offset, read and written by `#[inline(always)]`
-  accessors `get_NAME` and `set_NAME` that mask and sign-extend; unnamed padding explicit `_pad` fields (KDS §4.1).
+  accessors `get_NAME` and `set_NAME` that mask and sign-extend; unnamed padding explicit `c2r_pad_N` fields (KDS §4.1).
 - **Anonymous members** (C11 6.7.2.1 p13; K3-S3, queue 816): a struct or union member of no name is a field `__anon_N` (N in
   order, past every name C can write for a member of the record, its anonymous members' members' too) of the anonymous type's
   own `#[repr(C)]` struct or union, named by its container and field (`outer__anon_0`, nested `outer__anon_0__anon_1`: from
@@ -3661,12 +3661,12 @@ no hoisting into statements as Go needs.
   static array's first element, and the statics so named are printed too); one whose value is an address
   as an integer (`(long)&x + 4`) is not const-evaluable: the static is set by an initializer function in `.init_array` (musl
   runs it before `main`), or classed (KDS's R7) until then. String literals are private statics `[u8; N]` with their NUL, a
-  pointer to one `&raw const STR_n as *const c_char`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
+  pointer to one `&raw const c2r_str_N as *const c_char`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
   `[i32; N]` for wchar_t; a string literal indexed (`"abc"[i]`) through that pointer. A block-scope static's initializer is
   constant as a file-scope one's (numbers, string literals, a whole static's or a function's address, lists of them).
 - **`__func__`** (C11 6.4.2.2; K3-S2, queue 816; gcc's `__FUNCTION__` and, in C, `__PRETTY_FUNCTION__` the same name, repr/c's
   macros for it): the function's C name as a string
-  literal's static, `STR_n`, so `&raw const STR_n as *mut c_char` where it decays, indexed, compared as an address, `sizeof` the
+  literal's static, `c2r_str_N`, so `&raw const c2r_str_N as *mut c_char` where it decays, indexed, compared as an address, `sizeof` the
   checker's constant. It shares the static of a string literal of the same bytes: C makes `__func__` an object of its own,
   so `__func__ == "main"` in `main` is 1 here, where gcc gives 1 or 0 as its linker merges string constants or not.
   `&__func__` (the array's address) is not yet ("an address of no place").
@@ -3712,11 +3712,11 @@ no hoisting into statements as Go needs.
   programs hold wider ones too); `_Float128` a second format of the same port (binary128). Fixtures:
   test/core/kernel/c2r-int128.c, c2r-ldouble.c, c2r-ldouble-refusals.c, c2r-complex.c.
 - **GNU vectors** (round 8; ci's builder's CS320 (a): `vec-binary`, `vec-unary`, `vec-shuffle`, `vec-as-array`). A vector
-  type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct VecT { v: [T; L] }` (`VecI32x4`, one a lane type and count), N the
+  type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct c2r_Vec_T { v: [T; L] }` (`c2r_Vec_i32x4`, one a lane type and count), N the
   checker's size and its alignment (GCC's: a vector is aligned to its size), held by its layout line `size_of == N &&
   align_of == N && offset_of!(VecT, v) == 0`; a vector is a Rust value, passed, returned, copied and held in structs, unions
-  and statics as one. Each operator is a safe helper printed once a program, `fn vec_i32x4_add(a: VecI32x4, b: VecI32x4) ->
-  VecI32x4`, its lanes set in a `while` loop over the lane index, as ci's builder computes each lane: `+ - *` the lane type's
+  and statics as one. Each operator is a safe helper printed once a program, `fn c2r_vec_i32x4__add(c2r_a: c2r_Vec_i32x4, ..)
+  -> c2r_Vec_i32x4`, its lanes set in a `while` loop over the lane index, as ci's builder computes each lane: `+ - *` the lane type's
   `wrapping_*` (ci computes them in the promoted type and truncates: the same bits); `/` and `%` `c2r_rt`'s `sdiv`, `srem`,
   `udiv`, `urem` on the promoted lanes (`c2r_rt::sdiv_i32(a.v[i] as i32, b.v[i] as i32) as i8`: SIGFPE on a zero divisor
   and on MIN / -1 of `int` and wider, none for a narrower lane, as ci); `<<` and `>>` `wrapping_shl`/`wrapping_shr` on the
@@ -3724,7 +3724,7 @@ no hoisting into statements as Go needs.
   `wrapping_neg` (a float lane's `-`); float lanes `+ - * /`. A scalar operand is converted to the lane type and broadcast,
   `VecT { v: [x; L] }` (x evaluated once), as ci's builder takes it (cstruct's implicit conversion of a scalar to the vector
   type, a `num.conv` with no cast's head, is that broadcast). A comparison gives each lane `-1` where it holds, else `0`, in
-  the signed integer of the lane's size (`VecI64x2` for `VecF64x2`'s). A lane `v[i]` is the place `v.v[i]` of the vector's
+  the signed integer of the lane's size (`c2r_Vec_i64x2` for `c2r_Vec_f64x2`'s). A lane `v[i]` is the place `v.v[i]` of the vector's
   place (cstruct's `place.index` over the vector's `flat.load`, that load's only use), read, assigned and updated as any
   array element's; a vector value's lane is read as `(..).v[i]`. A cast between vector types of the same size, or between a
   vector and a scalar of its size, is the bits (§15.3's `reinterp`, raw pointers only), as ci copies the bytes; a vector's
@@ -5133,8 +5133,8 @@ test/core/c2r-divergences.edn).
    copied into a `long double`), the C share growing by each such call, is the alternative for the user, not built. Fixtures:
    test/core/kernel/c2r-ldouble.c (equal to ci), c2r-ldouble-refusals.c (each refusal by name); controls `f80-round` (a tie
    rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below; back since item 481's fix round, §15.23 (7)).
-2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`, one a part type (`CplxF64`,
-   `CplxF32`, `CplxLd` of 818-D1's parts, `CplxI32` and the other integer parts of GNU's complex integer types, CS105), its
+2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct c2r_Cplx_T { re: T, im: T }`, one a part type (`c2r_Cplx_f64`,
+   `c2r_Cplx_f32`, `c2r_Cplx_ld` of 818-D1's parts, `c2r_Cplx_i32` and the other integer parts of GNU's complex integer types, CS105), its
    operators ci's builder's (carith, icarith, wcarith: + and - by parts, * as (ac - bd) + (ad + bc)i, / of floating parts as
    ((ac + bd) + (bc - ad)i) / (cc + dd), gcc -O0's formulas without __muldc3's and __divdc3's care for infinities, SPEC §13's
    complex-edge class on ci's side), each part's arithmetic its type's (float's in f32, an integer part's wrapping), == and !=
@@ -5379,7 +5379,7 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    it); (c) an alias as a Rust function calling its target (another address and another symbol: code comparing the two
    addresses, or a table of them, sees two). *Recommended and taken: (a)*, KDS §4.7's. **Changed by 831's fix round (H1),
    item 11:** `.weak NAME` before a no_mangle definition of NAME is an error in rustc's LLVM, so a weak function is now
-   defined under `__c2r_weak_NAME` and NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`.
+   defined under `NAME.c2r_weak` (§15.24) and NAME is `.weak NAME` with `.set NAME, NAME.c2r_weak`.
 3. **831-D2, the attributes judge.** One run cannot see a section or a binding, so a judge reads what the link would: c2r
    writes each attribute's fact from the C alone (pN/attrs.tsv: section, used, weak, alias, fnattr, noreturn, and since
    the fix round (item 11) bind and fnattrs, for unattributed items too; what the
@@ -5488,8 +5488,8 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
      binding to STB_GLOBAL", .local included). So item 2's `.weak hook` before a no_mangle `hook` is refused by rustc's LLVM.
      The skeleton now has LLVM's order (asm, functions, globals, aliases); Arbace's assembler refuses `.globl` of a symbol
      bound weak or local, as MC does (arbace/asm/obj.ae; test/asm/obj-err/weak-globl.s and local-globl.s, their
-     diagnostics hand-derived); a weak function is defined under `__c2r_weak_NAME` (`#[unsafe(export_name = ...)]`) and
-     NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`; an alias of a weak function `.set`s to its definition, as gcc's
+     diagnostics hand-derived); a weak function is defined under `NAME.c2r_weak` (`#[unsafe(export_name = ...)]`) and
+     NAME is `.weak NAME` with `.set NAME, NAME.c2r_weak`; an alias of a weak function `.set`s to its definition, as gcc's
      alias of a weak function binds to that definition. A call inside the unit names the Rust function, so it binds to the
      unit's own definition even when another unit's strong one overrides NAME (gcc calls through the symbol); routing those
      calls through NAME is proposed. A weak object is not yet (ci's lowering takes an alias of a function alone). Control
@@ -5641,7 +5641,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
 6. **864-D6, D1's option (f): a long double or complex value through a C function's `...`** (printf's `%Lf`, `%La`).
    **Not built** (the user ruled (h), below). What it would be: each call of a C variadic function whose `...` holds a long
    double or complex value made a call of a per-unit C shim (K3-S6's machinery, rung C), the shim's parameters the call's
-   fixed ones and, for each such value, a pointer to its bytes (`*const u128`, `*const CplxLd`, ...), the shim copying them
+   fixed ones and, for each such value, a pointer to its bytes (`*const u128`, `*const c2r_Cplx_ld`, ...), the shim copying them
    into a `long double` (x87's 10 bytes of the u128, memcpy: exact) and calling the function, e.g.
    `int c2r_shim_3(const char *f, const unsigned char *x) { long double v; memcpy(&v, x, 10); return printf(f, v); }`.
    Its cost: a shim a call site's signature (the census's programs: test/core/kernel/cgo-ops-builtins.c, 19 calls with `%La`
@@ -6172,7 +6172,7 @@ handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtin
 | kernel/panic.c | 111 | 23 | 71 | 7 | 10 | 6 | 15 | 1814 / 1336 |
 
 Each object defines the reference object's global symbols, none missing; `kernel/panic.c`'s has three more, c2r's
-`__c2r_weak_NAME` (its weak functions' bodies). A folded builtin differs where gcc's inlining sees a constant c2r does not
+`NAME.c2r_weak` (its weak functions' bodies). A folded builtin differs where gcc's inlining sees a constant c2r does not
 (K3-BRIEF's R8): `kmalloc` of a constant size calls `__kmalloc_noprof`, not the cache's; `udelay` calls `__udelay`.
 
 Refused by name: none, of 413. So of the reasons §15.18 waits a count for: an operand of a type a function's definition declares
@@ -6299,7 +6299,7 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
     functions, of which c2r reached a hundred after reading them all.
 14. *A weak function used in its own unit* (o) (`weak-own`): every call and address of it names an extern function NAME, which the
     linker binds to another unit's strong definition where there is one; its body is a Rust item of its own name under
-    `__c2r_weak_NAME` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
+    `NAME.c2r_weak` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
     k3-boot-1222's boot, by no check of this slice.
 15. *A compile-time assertion on a local's constant* (o): K3-D27, ruled by the user 2026-12-22 (`sure-asserts`; `assert-fold-all`).
 
@@ -6717,6 +6717,112 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    `acc-names`.
    (f) *gz+gf* (finding 6, LOW, ci's): c2r-complex-order.c keeps the row at ci's 5 4, where gcc prints 14 22: ci's
    reads-late? asks the right operand's part type too, which c2r ports.
+
+### 15.24 C's names in Rust, one-to-one (c2r-left-1222)
+
+`rust-name` mapped `self` and `self_` both to `self_`. As two locals that was silent, Rust's shadowing being legal: `int self = 1,
+self_ = 2; self++; self_++;` printed 4 4 for gcc's 2 3 (rust-dup-1222's audit, 32 shapes; f35d7f086's review, three more). Two rules
+hold for the whole text:
+
+1. *A C name is printed by `rust-name`*, one-to-one over every name a C program can have (C23's identifiers with `$` and universal
+   character names): a name in c2r's own prefix, `c2r_` or `_c2r_`, is `c2r_c_NAME`, one that begins `C2R_` (§15.22's arrays of
+   entries, `C2R_INIT`) `C2R_C_NAME`; a word no raw identifier spells or the
+   text needs (self, Self, super, crate, main, core, std, alloc, `_`, c2r_rt and its like, and the prelude's Some, None, Ok, Err),
+   or one with underscores after it, gets one `_` more (self self_, self_ self__); a name with a character other than Rust's
+   ASCII ones is `c2r_u_` and its spelling (`_` as `__`, any other as `_HEX_`: Rust has no `$` and reads two spellings of a letter
+   as one); any other keyword is a raw identifier. A local over a static of its name is `c2r_l_NAME`, a dispatch function's second
+   local of one name `c2r_l_NAME_N`. `part-name`, a C name inside a made one, is one-to-one by itself (the labels `x$` and
+   `c2r_u_x_24_` were both `'go_c2r_u_x_24_`, of which rustc only warns).
+2. *A name c2r makes is in the prefix `c2r_`*, which no C name is printed with but as above. A declared one is made by one function,
+   `own-name`, c2r_KIND_PART__PART: the string statics `c2r_str_N`, the accessors `c2r_get_S__f` and `c2r_set_S__f`, the vector helpers
+   `c2r_vec_T__OP`, the types `c2r_Vec_T` and `c2r_Cplx_T`, a block static's and a captured object's `c2r_static_F__NAME`, the fields
+   `c2r_bf_N` and `c2r_pad_N`, a constructor's and a destructor's entry `c2r_init_NAME` and `c2r_fini_NAME` (§15.22), a record without its C name `c2r_tag_..` (untagged; a second one of a tag; `struct i32`, a type the
+   text writes). Each part goes through `part-name` in own-name itself, and one that begins or ends with `_` or holds `__`, the
+   separator, has its length before it (`4q__bf0`), so a made name is one-to-one of its parts, whatever the order a unit meets them in;
+   where the parts are one (two block statics `n` of one function) the second takes `2x`. No two of these meet: read from the left, a piece that begins with a letter is a
+   name (no C name begins with a digit), and one that begins with digits is told by what follows them, `q_` a length and exactly so many
+   characters, `x` a repeat, nothing a number; an anonymous record's 8 hex digits stand first after `c2r_anon_` alone. Names are compared bare (`r#match_1` is `match_1`). Temporaries are `c2r_XN` and `_c2r_gN`.
+
+What is not a declared name of the text, and why it meets none of C's: labels are a namespace of their own, C's `'go_NAME`, c2r's
+`'l1`, `'c2`, `'d`; the dispatch tier's own states are keywords where C's labels are strings (`$1` was both, and a state never
+reached); `c2r$goto` and `c2r$call`, marks inside the translator, hold a `$` no printed name has; the reasons' keys (`(structs)`,
+`(NAME)`, `tu/NAME`) hold a character no C name has; an anonymous member's `__anon_N` is chosen free of the record's C members before
+rust-name prints it; the shims' symbols `c2r_stmt_U_..`, `c2r_asm_U_..`, `c2r_imm_U_..`, `c2r_obj_U_..` hold U, 8 digits of the unit's
+path's hash, and gcc or the linker refuses a second definition; a weak function's body is the symbol `NAME.c2r_weak`; section names are C's
+own; the TU's module `tu` shares its namespace with the tags alone, and `struct tu` is c2r_tag_tu.
+
+`stray-name` holds the class: each name a text declares (item, parameter, `let`, member, label) is `[A-Za-z0-9_]+`, bare, and in the prefix or
+a C name of the unit's, else the program is refused c2r-shape, `(names)`. rustc's run in the judge denies `unused_labels` and
+`unreachable_patterns` and refuses the warning of a label shadowed, which is no lint.
+
+A symbol of another object is printed under its Rust name with `#[link_name = "NAME"]` where the two differ, an external
+definition with `#[unsafe(export_name = "NAME")]` (it was refused before), and a local over any extern item is renamed (`c2r_l_`: E0530; only the kernel's
+objects had it). cgo's `go-name` had the same map at package level and among members and labels (two functions func and func_ both
+func_, refused by Go, so never silent; its locals are made unique a function); it takes the family rule, and `$`, U+A7A9 its escape
+and that letter itself are three names.
+
+**cgo's own names**, the same two rules. *Package level*: a block's static is `own-name`'s `cgo_static_F__NAME`, each part by `go-chars`,
+in the prefix `cgo_`, a C name of which is `cgo_c_NAME`; f's `a_b` and f_a's `b` were both `f_a_b`, and a static `x$` was printed raw
+(Go refused both). A record's type and its helpers (`S`, `S_load`, `S_store`, `anonN`) are chosen by one set that holds every function,
+object and other record of the package, so none is another's (a C function `S_load` keeps its name). `cfN`, `CCN`, `inN`, `DN`, `WT..`,
+`vecNx..` and `cplx_..` are shapes `go-taken?` reserves: a C name of one gets `_`. *In a function*: every local, parameter, temporary
+(`t1`, `i`, `j`, `mark`, `va`, `exit`, `first`, `result`), closure and size goes through `fresh-name`, one set a function that begins
+with the package's functions, objects and records; the package's own words are `go-reserved`. *Labels* made by cgo (`done`, `top`,
+`case0`) go through the same set, which now holds C's labels too: a C label `done` beside one left the function machine, "a label
+twice". *Members* are C's alone, by go-name; `re` and `im` stand in cgo's own type. The builder's key of a nested function,
+`PARENT$NAME$N`, can be a C name with `$`: two of them, and the function is refused by name.
+Fixture cgo-own-names.c; controls `static-join`, `static-raw`, `own-labels` (cgo_names_faults: refused before a run).
+
+Proof: test/core/c2r_names.ae, the made names of every one to three parts of a list that imitates the marks (`_2x`, `q_a`, `a__2x`), first
+and repeated, in both raisers (static-join and part-raw fail it), and every pair of about 30,400 names for Rust and 25,800 for Go (the escaped words, their images and
+images of images, with prefixes, suffixes and C23's characters): no two of one image, none an invalid name, none of the
+printer's own. Fixtures c2r-names.c (the silent two), c2r-names-words.c, c2r-names-own.c, c2r-names-chars.c, c2r-tu-names.c, cgo-c-names.c,
+c2r-names-labels.c;
+controls `names-suffix` (the old map, in both raisers), `names-upper`, `names-own` (the prefix left out: stray-name), `part-prefix`, `own-label`,
+`own-suffix`, `part-raw` (a raw `$`), `names-extern`, `names-export`.
+
+### 15.25 What did not build, link or answer (c2r-left-1222)
+
+Faults found beside other slices; each printed right or refused by name:
+
+- **An effect in a parameter's array size** (`int f(int i, int a[i++])`, `int a[g()]`, a volatile read): C evaluates it at the
+  function's entry; c2r and cgo both lost it in silence. Refused by name in both (c2r-vla; cgo's machine refusal), from one rule,
+  cfacts' `param-size-effect`: "an effect in the array size of parameter P, evaluated at the function's entry: not yet". A size
+  without an effect stays dropped, the parameter a pointer. So is a *type of variable size defined in a block* (`typedef int T[n++]`, a
+  tag's), which c2r lost too; cgo already refused it. Fixtures c-param-size.c (both samples) and c2r-vla-refusals.c; controls
+  `param-size` (both raisers), `vla-typedef`.
+- **A parameter with no name** (C23, `int f(int, int b)`) was dropped from the signature and not from the calls. Both print
+  it `_`, from cfacts' `param-slots`, a nested function's and a captured one's too. Fixture c-unnamed-params.c (both
+  samples); control `unnamed-param` (c2r's).
+- **A value of bare numbers only** (`(c ? 3 : 1) << 6 >> n`): rustc has no type for a method's receiver or an untyped `let` of
+  one (E0689), or guesses i32 or f64 where C's type is another. A conditional's ends, a block's last and an operator's operands are
+  looked through, and one literal is given its C type. Fixture c2r-lit-ops.c; controls `lit-ops`, `lit-bare`.
+- **A symbol that is not the name's.** Refused c2r-symbol: a use of an extern under an asm label (`extern int y __asm__("x")`), a
+  use of the name a definition's label takes, a weak object or function that neither the unit nor musl defines (`&w ? .. : ..`), an
+  external definition under a label in a linked unit. ci reads no label. A weak declaration of a name musl defines prints as a
+  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`.
+- **A definition musl's own members call** (a program's `setitimer`, which musl's `alarm` calls). By ELF's rule in a static link the
+  program's definition is the one the archive's member reaches, and gcc -static and ci both answer so; a private Rust item left it musl's.
+  c2r reads musl's index (`libc-takes`): such a definition is `extern "C"` under its symbol and the program is linked statically
+  (`crt-static`); every other stays private. Refused where that cannot be right: raise, malloc and free (c2r-reserved: c2r_rt calls them
+  by symbol), and a function LLVM makes loops calls of (memcpy, strlen ...) that has effects of its own (c2r-symbol). A
+  dynamically linked gcc answers otherwise, libc.so binding its own. Fixture c2r-libc-takes.c; control `libc-private`.
+- **A compound literal of static storage** (C23's `(static int){7}` in a function). C has one object, set before the program starts;
+  c2r made a new one at each evaluation, in silence, and so did cgo where the function's frame had room for it (else machine). c2r prints it as the module's static `c2r_literal_FUNCTION` (own-name), its
+  initializer constant as a block static's; a literal only read is still its value. cgo leaves a function that uses one as an object
+  machine, by name, so cf2g's function reads ci's static; one of thread storage the same, which c2r refuses. Fixture
+  c-static-literal.c (both samples); control `static-literal-auto` (both raisers).
+- **`__real__` and `__imag__` of a real operand**, refused c2r-wide before: the operand itself, and 0 with the operand evaluated for
+  its effects, as gcc and ci (cgo had it). Fixture c-real-part.c (both samples); control `imag-effect`.
+- **A weak function printed with its unit alone** (rk): a call goes to the unit's own body, not through the symbol. Control `weak-own`.
+- **A store to a union's member** through members alone, its value reading none, needs no `unsafe` (the Reference, "Unions"), nor does its address, and a
+  function that only writes one is safe. Fixture c2r-union-store.c (its words pinned, `c2r-text:`); control `union-block`.
+- **An effect in an outer index.** `m[i++][0]--` stepped i twice in silence, and an unused `m[nx()][1];` dropped its call: a decayed
+  array consumed by an index alone did not carry the place's effect (`:fx`), on which an update's one evaluation (bind-place) rests.
+  Every place c2r builds from another now does (an index, a lane, a member, a part, an arrow, a dereference, a returned value's
+  array). Fixtures c2r-place-fx.c, c2r-place-fx-ways.c (every way between the effect and the object); control `place-fx`.
+- **What array a string literal initializes**: one rule, cfacts' `char-array?`, for ci, cgo and c2r. `long long` is none of its elements
+  (c2r's own list had it): gcc and ci refuse `long long a[] = "ab"`, so no valid program tells the two apart, and there is no mutant.
 
 ## 16. CR6: the binary encoding and keys per unit
 
