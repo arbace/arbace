@@ -160,9 +160,13 @@ the host timer, itGen the count of its arms and itFired the arm whose timer fire
     ^{:tag int64} itGen
     ^{:tag atomic/Int64} itFired
     ^{:tag uint64 :doc "realBlocked is the main thread's real_blocked before the first clone (Task.realBlocked).\n"} realBlocked
-    ^{:tag (array 65 int32) :doc "sigcode is each pending signal's si_code for sigtimedwait's siginfo: SI_USER (0, kill), SI_TKILL (-6, tkill
-and tgkill), SI_KERNEL (0x80, ITIMER_REAL's), the first made pending (firstCode).
+    ^{:tag (array 65 int32) :doc "sigcode is the si_code of each signal pending in the process's queue (pending), for sigtimedwait's siginfo and
+the handler's: SI_USER (0, kill), SI_KERNEL (0x80, ITIMER_REAL's), the first made pending (firstCode); a thread's own queue has its own
+(Task.sigcode: tkill's SI_TKILL), and a signal may be pending in both, delivered twice, the thread's first (Linux's two queues).
 "} sigcode
+    ^{:tag uint64 :doc "ownpend is the main thread's own queue before the first clone (Task.sigpend; Threads moves it).\n"} ownpend
+    ^{:tag (array 65 int32) :doc "owncode is ownpend's si_codes (Task.sigcode).\n"} owncode
+    ^{:tag int32 :doc "SigCode is the si_code of the signal whose handler Handler is about to run (deliver), for its siginfo.\n"} SigCode
     ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL (ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag (map int (* childProc))} procs
     ^{:tag (chan bool) :doc "reaped has a token when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake (waitAny).\n"} reaped
@@ -2577,7 +2581,7 @@ takes it. A signal ignored and not blocked is dropped (ignoredFor).
   (let [bit (<< (conv uint64 1) (- sig 1))]
     (when (.ignoredFor s (.curTask s) sig)
       (return false))
-    (.firstCode s nil sig 0x80)
+    (.firstCode s (addr (.-pending s)) (addr (.-sigcode s)) sig 0x80)
     (set! (.-pending s) bit-or bit)
     (when (== (bit-and (.-mask s) bit) 0)
       (when [t (.curTask s)] (!= t nil)
@@ -2730,25 +2734,27 @@ run within the call, once they ran): -ERESTARTNOHAND, EINTR (SyscallSig). EINVAL
 dequeue_signal), its siginfo written at info when not 0 (128 bytes: si_signo, si_code, and for kill's and tkill's si_pid and
 si_uid); 0 when none is.
 " ^int [^{:tag (* Sys)} s ^uint64 set ^uint64 info]
-  (let [t (.curTask s)]
+  (let [(values own codes) (.ownQ s nil)]
     (for [sig 1] (<= sig 64) (inc! sig)
       (let [bit (<< (conv uint64 1) (- sig 1))
-            found false]
+            found false
+            ^int32 code 0]
         (when (!= (bit-and set bit) 0)
           (cond
-            (and (!= t nil) (!= (bit-and (.-sigpend t) bit) 0))
+            (!= (bit-and @own bit) 0)
             (do
-              (set! (.-sigpend t) bit-and-not bit)
+              (set! @own bit-and-not bit)
+              (set! code (aget @codes sig))
               (set! found true))
 
             (!= (bit-and (.-pending s) bit) 0)
             (do
               (set! (.-pending s) bit-and-not bit)
+              (set! code (aget (.-sigcode s) sig))
               (set! found true))))
         (when found
           (when (!= info 0)
-            (let [m (.-M s)
-                  code (aget (.-sigcode s) sig)]
+            (let [m (.-M s)]
               (.Put m info (make (slice byte) 128))
               (.Store32 m info (conv uint32 sig))
               (.Store32 m (+ info 8) (conv uint32 code))
@@ -2851,26 +2857,36 @@ signal it unblocks delivered): the mask it replaced, and whether a signal was de
   (when [t (.curTask s)] (!= t nil)
     (return (bit-or (.-pending s) (.-sigpend t))))
 
-  (.-pending s))
+  (bit-or (.-pending s) (.-ownpend s)))
 
 
 (go/method deliverPending "deliverPending delivers the pending signals the running thread does not block, its own first, then the
 process's (Linux's dequeue_signal), lowest first.
 " [^{:tag (* Sys)} s]
-  (let [t (.curTask s)]
+  (let [(values own codes) (.ownQ s (.curTask s))]
     (for [sig 1] (<= sig 64) (inc! sig)
       (let [bit (<< (conv uint64 1) (- sig 1))]
         (when (== (bit-and (.-mask s) bit) 0)
           (cond
-            (and (!= t nil) (!= (bit-and (.-sigpend t) bit) 0))
+            (!= (bit-and @own bit) 0)
             (do
-              (set! (.-sigpend t) bit-and-not bit)
-              (.deliver s sig))
+              (set! @own bit-and-not bit)
+              (.deliver s sig (aget @codes sig)))
 
             (!= (bit-and (.-pending s) bit) 0)
             (do
               (set! (.-pending s) bit-and-not bit)
-              (.deliver s sig))))))))
+              (.deliver s sig (aget (.-sigcode s) sig)))))))))
+
+
+(go/method ownQ "ownQ is t's own queue (nil: the running thread's), its pending set and their si_codes: Task.sigpend and Task.sigcode, the
+main thread's Sys.ownpend and Sys.owncode before the first clone.
+" [^{:tag (* Sys)} s ^{:tag (* Task)} t] :results [(* uint64) (* (array 65 int32))]
+  (when (== t nil)
+    (set! t (.curTask s)))
+  (when (!= t nil)
+    (return (addr (.-sigpend t)) (addr (.-sigcode t))))
+  (return (addr (.-ownpend s)) (addr (.-owncode s))))
 
 
 (go/method restoreMask "restoreMask makes v the signal mask (SIGKILL and SIGSTOP never blocked), the pending signals it unblocks delivered.\n" [^{:tag (* Sys)} s ^uint64 v]
@@ -2905,15 +2921,12 @@ process's (Linux's dequeue_signal), lowest first.
 
 
 
-(go/method firstCode "firstCode records code as sig's si_code unless sig is pending already, in the process or in t (nil: none): a standard
-signal pending twice keeps its first siginfo, as Linux's legacy_queue drops the second (the reading of crt-signals-1223's notes).
-" [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig ^int32 code]
-  (let [bit (<< (conv uint64 1) (- sig 1))
-        p (.-pending s)]
-    (when (!= t nil)
-      (set! p bit-or (.-sigpend t)))
-    (when (== (bit-and p bit) 0)
-      (aset (.-sigcode s) sig code))))
+(go/method firstCode "firstCode records code as sig's si_code in a queue (codes) unless sig is pending there already (pend): a standard signal
+pending twice in one queue keeps its first siginfo, as Linux's legacy_queue drops the second (the reading of crt-signals-1223's notes;
+the queues: the process's, Sys.pending, and each thread's own, ownQ).
+" [^{:tag (* Sys)} s ^{:tag (* uint64)} pend ^{:tag (* (array 65 int32))} codes ^int sig ^int32 code]
+  (when (== (bit-and @pend (<< (conv uint64 1) (- sig 1))) 0)
+    (aset @codes sig code)))
 
 
 (go/method ignoredFor "ignoredFor is whether sig is discarded when generated for t (nil: the running thread): its action SIG_IGN or a
@@ -2944,16 +2957,18 @@ crt-signals-1223, F4 and waitset-unblocked.c: the set waited for does not count)
 
     (when (and (!= (bit-and (.-mask s) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
       (let [t (.takerOf s bit)]
-        (.firstCode s t sig 0)
         (if (!= t nil) ; another thread that does not block it, at its next turn (F5), its wait interrupted
           (do
+            (.firstCode s (addr (.-sigpend t)) (addr (.-sigcode t)) sig 0)
             (set! (.-sigpend t) bit-or bit)
             (when (!= (.-Handler s) nil)
               (.Interrupt s t)))
-          (set! (.-pending s) bit-or bit)))
+          (do
+            (.firstCode s (addr (.-pending s)) (addr (.-sigcode s)) sig 0)
+            (set! (.-pending s) bit-or bit))))
       (return 0))
 
-    (.deliver s sig)
+    (.deliver s sig 0)
     0))
 
 
@@ -2972,30 +2987,37 @@ and tgkill's, SI_USER (0) for SIGPIPE's (pipe_write's send_sig).
   (when (or (< sig 0) (> sig 64))
     (return (- eINVAL)))
 
-  (when (or (== sig 0) (== t nil) (.-exited t) (== (.-Sched s) nil))
-    (let [was (and (> sig 0) (!= (bit-and (.-pending s) (<< (conv uint64 1) (- sig 1))) 0))
-          r (.raise s sig)]
-      (when (and (> sig 0) (not was) (!= (bit-and (.-pending s) (<< (conv uint64 1) (- sig 1))) 0))
-        (aset (.-sigcode s) sig code))
-      (return r)))
+  (when (== sig 0)
+    (return 0))
 
-  (let [bit (<< (conv uint64 1) (- sig 1))]
+  (when (and (!= t nil) (.-exited t))
+    (return (.raise s sig)))
+
+  (when (== t nil) ; the running thread's (SIGPIPE's; tkill's before the first clone)
+    (set! t (.curTask s)))
+
+  (let [bit (<< (conv uint64 1) (- sig 1))
+        (values own codes) (.ownQ s t)
+        mask (.-mask s)]
     (when (.ignoredFor s t sig)
       (return 0)) ; discarded: ignored and not blocked in t
 
-    (.firstCode s t sig code)
-    (when (and (!= (bit-and (.maskOf s t) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
-      (set! (.-sigpend t) bit-or bit)
+    (when (!= t nil)
+      (set! mask (.maskOf s t)))
+    (when (and (!= (bit-and mask bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
+      (.firstCode s own codes sig code)
+      (set! @own bit-or bit)
       (return 0))
 
     ;; any action but SIGKILL's and SIGSTOP's: a default one ends the program from the target too, and a signal the target waits
     ;; for in sigwait is taken there (Linux's complete_signal spares one in real_blocked)
     (when (and (!= t (.curTask s)) (!= (.-Handler s) nil) (!= sig SIGKILL) (!= sig sigSTOP))
-      (set! (.-sigpend t) bit-or bit)
+      (.firstCode s own codes sig code)
+      (set! @own bit-or bit)
       (.Interrupt s t)
       (return 0))
 
-    (.deliver s sig)
+    (.deliver s sig code)
     0))
 
 
@@ -3026,8 +3048,9 @@ and tgkill's, SI_USER (0) for SIGPIPE's (pipe_write's send_sig).
 F1, O1, O3): sa_mask and sig itself (not under SA_NODEFER) blocked while it runs, its action SIG_DFL again under SA_RESETHAND; the
 pending signals that mask leaves deliverable delivered first, before the handler runs (the kernel sets up each frame on top of the
 last: the highest runs first); at the handler's return the mask before it again (rt_sigreturn's), the pending signals it unblocks
-delivered. A handler left by a panic (longjmp, exit) leaves the mask as it was, as longjmp does on Linux.
-" [^{:tag (* Sys)} s ^int sig]
+delivered. A handler left by a panic (longjmp, exit) leaves the mask as it was, as longjmp does on Linux. code is the si_code of the queue
+it came from (SigCode, the handler's siginfo).
+" [^{:tag (* Sys)} s ^int sig ^int32 code]
   (let [h (aget (aget (.-actions s) sig) 0)]
     (switch
       (case [(== h 1)]
@@ -3052,6 +3075,7 @@ delivered. A handler left by a panic (longjmp, exit) leaves the mask as it was, 
                         (panic (lit passthru r))))))
 
 
+                (set! (.-SigCode s) code)
                 (set! ran ((.-Handler s) sig h))))
 
             (set! (.-mask s) old)

@@ -56,7 +56,10 @@ never ignored (ignoredFor), one of the set it did not block is (the reading of c
 "} realBlocked
     ^{:tag uint64 :doc "sigpend is the signals pending in the thread alone (tkill and tgkill of a signal it blocks; a kill that another
 thread than the sender takes), delivered when it no longer blocks them: at its sigprocmask, or at its next turn (wait).
-"} sigpend))
+"} sigpend
+    ^{:tag (array 65 int32) :doc "sigcode is the si_code of each signal pending in the thread's own queue (sigpend), the first made pending
+(Linux's legacy_queue keeps one siginfo a queue; the process's are Sys.sigcode: the reading of crt-signals-1223, sigqueues.c).
+"} sigcode))
 
 (go/type ThreadExit
   "ThreadExit is the panic that ends a thread other than the main one (exit(2), musl's __unmapself):\nci's thread start recovers it and calls Sys.ExitTask.\n"
@@ -76,7 +79,9 @@ thread than the sender takes), delivered when it no longer blocks them: at its s
 
 (go/method Threads "Threads is the scheduler, made with the main thread as its first task at the first clone.\n" ^{:tag (* Sched)} [^{:tag (* Sys)} s]
   (when (== (.-Sched s) nil)
-    (let [m (addr (lit Task :Tid sysPid :ClearTid (.-tidAddr s) :baton (make (chan bool) 1) :alt (.-alt s) :call (.-call s)))]
+    (let [m (addr (lit Task :Tid sysPid :ClearTid (.-tidAddr s) :baton (make (chan bool) 1) :alt (.-alt s) :call (.-call s)
+                       :sigpend (.-ownpend s) :sigcode (.-owncode s)))]
+      (set! (.-ownpend s) 0)
       (set! (.-Sched s) (addr (lit Sched :Cur m :Main m :live 1 :nextTid (+ sysPid 1))))
       (set! (.-Watch s) true)))
   (.-Sched s))
@@ -499,6 +504,7 @@ the time that remains and true.
 (go/method discard "discard takes bit out of the pending signals: the process's and every thread's.
 " [^{:tag (* Sys)} s ^uint64 bit]
   (set! (.-pending s) bit-and-not bit)
+  (set! (.-ownpend s) bit-and-not bit)
   (let [q (.-Sched s)]
     (when (== q nil)
       (return))
