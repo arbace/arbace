@@ -2665,11 +2665,13 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   does, and `MADV_DONTNEED` makes private anonymous pages read as zeros, keeps a shared mapping's bytes and gives a file's
   mapping the host's own answer (madvise-dontneed-run); the other advices change no byte. `setrlimit` and `prlimit64` keep a
   limit that binds nothing a crt program does and `RLIMIT_NOFILE`, which binds the descriptors, and `getrlimit` shows them
-  (rlimit-set-run). A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
+  (rlimit-set-run), a `vfork` child's its own (child-rlimit-run); a hard limit raised is `EPERM`, as for a program that is not root's.
+  `RLIMIT_STACK`'s soft limit from crt's own size up to the hard one is kept and shown, answer 0, since programs raise it before a
+  deep recursion (rlimit-stack-run), and binds nothing: a named limit, ci's own bound of calls stays what ends a run. A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
   (handler-pid-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
-  (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_STACK`,
-  `RLIMIT_AS`), `MADV_DONTNEED` of static data (its first bytes are not kept) or of a file's mapping `mremap` grew (a copy),
+  (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
+  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept) or of a file's mapping `mremap` grew (a copy),
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
   `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
   asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
