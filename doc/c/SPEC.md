@@ -2543,7 +2543,10 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   bit past `PROT_READ`, `PROT_WRITE` and `PROT_EXEC` `EINVAL`, a single GROWS bit too (no mapping of crt's grows); `ENOMEM` at
   the first unmapped page, the pages before it changed; a system call's buffer in a page it may not write (or read) is its
   short count or `EFAULT` as above. A growing `mremap` moves the mapping's protection with its pages; a range of two
-  protections (two mappings to Linux) is `EFAULT` (mremap-protect-run, the review of ccdadab15a, M1).
+  protections (two mappings to Linux) is `EFAULT` (mremap-protect-run, the review of ccdadab15a, M1). Its lengths' edges are
+  `EINVAL` with nothing unmapped, as Linux's raw `mremap` answers: a length that rounds to 0 (an old one of 0 is a shared
+  mapping's alone) or one past the user address space, 47 bits (mremap-huge-run, the review of 2dc6514e3e; musl's wrapper
+  answers `ENOMEM` itself for a new length past `PTRDIFF_MAX`).
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as `SIGSEGV`. A thread's
   stack is the run of adjacent mappings below its top (Mem.StackLo: a stack of several mappings is one,
   thread-stack-two-maps-run), its guard page among them: a frame's access into the guard is a fault there, `SEGV_ACCERR` to
