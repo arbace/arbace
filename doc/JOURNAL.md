@@ -1479,3 +1479,25 @@ test/core/mach/arm64.edn says what 566 records of arm64 do, 442 of integers and 
 - Six pins of test/core/mach/riscv64-unmet.edn name states a program could reach with a reserved rounding mode; the fixture for them follows as a commit of its own.
 
 At 9087885726 on the Mac: asm-flat-arm64 25 judged, 0 failed (the run owed by the entry of 02:52), the meaning's step with its controls 279 s and 2.4 GiB. Here at the merge: asm-fp-sample 36 judged, asm-sample 251, core-inputs-test, 0 failed. Owed: asm-flat-arm64 once more on the Mac over main's flat.ae (crs23-a7b-1223 changed it after that run). The decisions of §47.4 and §47.6 are built as recommended, not ruled.
+
+## 2026-12-23 03:44 UTC: every file the gate's own tests read is declared (gate-reads-1223)
+
+test/gate/gate-reads-test.bash runs bin/gate-tests under strace and compares what it opened with what the step declares. It had 513 files too many: a change in one of them would not have run the step again.
+
+- Most came from pins-no-exec-test (249: the crops' real pins commands), fail-open-si-test (85) and host-tools-test (65). Two of the tests use planted trees now instead of the checkout; the rest is declared, 4,115 files with it.
+- **A second hole:** the planner keys files of arbace/ by the load closure (test/gate/loads.edn), so eight declared files were in no key at all. They are in the closure's list now, and gate-reads-test looks at this too, with a made-up path as its control.
+- Two tests of the step failed on main and are cured: `bin/jdk26u test` (its temporary folder did not exist) and chain-needs-test (seven steps of CRS23 lacked :start-after).
+- core-inputs-test is a step of its own, core-inputs (test/bin/, :full, seconds): it reads every driver of bin/lib/core/, which change far more often than the gate's scripts, and inside gate-tests each change would run those fifteen minutes again.
+
+Proof on the branch: the whole of gate-reads-test, 14 min 46 s, status 0, the largest process 4.3 GiB. Read by the main session; at the merge core-inputs-test, chain-needs-test, costs-test, the two fail-open tests and bin/gate --plan --full. Owed: gate-tests whole at the final head. For the user: whether core-inputs belongs to the essential gate (a line of CLAUDE.md), and whether pins-no-exec-test becomes a step of its own, as it alone makes gate-tests depend on Python's corpora.
+
+## 2026-12-23 03:59 UTC: Haskell's side of a mixed program is compiled (mc-bound-hs-1223)
+
+The program of five managed languages and C (quintet: Scheme, OCaml, JavaScript, Python, Haskell; doc/core/SPEC.md §36.35) now runs with all five compiled from the core by the managed compiler; until now Haskell's part ran on its evaluator. 2,620 of Haskell's 3,482 closures run compiled, none elsewhere; the 862 never entered are held as a set, not a number. Core, composed and compiled answer with the same bytes.
+
+- A non-author review found no case where the compiled way differs over ten rows of its own: thunks forced across the edge and back, forced in alternation, exceptions that cross twice or more. Its two LOWs are cured (071fef078).
+- One control refused nothing (it split a closure's name at a dot where the name has a slash); found by the author's own proof, cured.
+- Three mutants of Haskell's runtime (no-blackhole, catch-twice, no-depth) are named as owed at each run: no row of quintet reaches them, and new rows of its Haskell file need GHC.
+- The closure of what the managed targets load is held by core-inputs-test, whose step names the group :managedc now.
+
+On the Mac at 071fef078 and here, on amd64, at the merge: bound-build --compiled rc 0, bound-sample quintet compiled rc 0, 111 checks, 0 failed. Owed: generated-check, the steps core-bound-compiled and core-bound-worlds. Decisions CR8-J20 to J24 are built as recommended, not ruled.
