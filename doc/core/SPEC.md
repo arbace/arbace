@@ -35943,9 +35943,10 @@ are built as recommended, not ruled by the user.
 
 - **The census** (`bin/core-kernel llvm-direct-census IRDIR`; the verb `arbace.kernel.llvm.emit census`): each module of each
   configuration emitted whole, then each of its functions alone, the module's other definitions made declarations, so a
-  refusal of one function does not hide another's; emission only. Its limits (a reader's C1 and C2): a refusal of the module's
-  own (a global's constant, its data layout) is charged to every function and hides their own, and of one function's several
-  refusals only the first is counted, as the emission stops at it. The table `test/core/kernel/llvm-direct-census.tsv` holds per
+  refusal of one function does not hide another's; emission only. Its limits (a reader's C1 to C3): a global's refusal (its
+  constant) is charged to every function and hides their own, the data layout's to each function whose copy observes it; and
+  of one function's several refusals only the first is counted, as the emission stops at it. The table
+  `test/core/kernel/llvm-direct-census.tsv` holds per
   configuration the modules and functions and how many were emitted, and every refusal by its text with the functions it names
   (seconds written, never compared; `--record` writes it). Before this branch, at x86_64 -O2: six modules refused, by four
   names: `llvm.usub.sat.v8i32` (zlib's fill_window and slide_hash, direct/vector), the result of ptrtoaddr (zlib's gz_avail,
@@ -35976,7 +35977,18 @@ are built as recommended, not ruled by the user.
   where llubi gives `gi 5`, now refused (`llvm-dl-index-last.ll`); `p0:64:64:64:32-p:64:64:64:64` was refused where llubi
   gives `gi 4294967301`, now emitted and run on ci and the evaluator to that line (`llvm-dl-index64.ll`); `p1:64:64:64:32`
   with a getelementptr on `ptr addrspace(1)` was emitted where llubi gives `a1 5`, now refused, "in address space 1"
-  (`llvm-dl-index-as1.ll`). The two refused are required refused, and layout-any emits them.
+  (`llvm-dl-index-as1.ll`). The two refused are required refused, and layout-any emits them. Its second review (each failing
+  first): the check read every pointer type among a getelementptr's operands, the source element type's too, so
+  `getelementptr ptr, ptr addrspace(1) %b, i64 %i` under `p:64:64:64:32-p1:64:64:64:64` was refused where llubi gives
+  34359738408 (D2d); it reads the base's address space alone now, and `llvm-dl-index-base.ll` runs on ci and the evaluator to
+  that line. And the checks ran only on a layout other than the expected one, while clang's own x86-64 layout gives address
+  spaces 270 and 271 32-bit pointers (`p270:32:32-p271:32:32`, __ptr32's), whose index is 32 bits wide too: a getelementptr
+  on `ptr addrspace(270)` gives `a1 5` in llubi, a load of one reads 4 bytes (AS1), and the emission sized every pointer 8
+  bytes and computed at 64. Now an address space other than 0 that the module names anywhere, its types included, whose
+  pointers are not 64 bits wide is refused under any layout, the expected one included, direct/datalayout ("a pointer of 32
+  bits in address space 270"): `llvm-as270-gep.ll` and `llvm-as270-load.ll`, required refused, layout-any emitting them
+  (address space 272, `p272:64:64`, stays emitted; address space 0's size is layout-neutral?'s). Built as recommended, not
+  ruled by the user.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.
