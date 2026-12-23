@@ -503,8 +503,9 @@ golden is now Chez's run of it (it had been si's, against the rule). The mats of
 scheme-display-1223, built as recommended, not ruled by the user; each golden Chez 10.3.0's run at its pin (main, `--program`):
 
 - `display-condition` (CSUG 12.1) writes a condition as Chez's REPL reports it, `Exception in WHO: MESSAGE` (the runtime's
-  `$condition-text`, the top level's report). A reader error's message is Chez's `~? at char ~a of ~s`, and si's `format` has
-  no `~?` yet: `display-condition` of one writes the directive as it stands (named limit; the mats' items hold the same text).
+  `$condition-text`, the top level's report). A reader error's message is Chez's `~? at char ~a of ~s`; the runtime's format had
+  no `~?` then (a named limit), and has since scheme-format-1223 (`~?` and `~@?`, unit row TestFormatIndirect): `unexpected close
+  parenthesis at char 0 of #f`. The mats' items hold the message unformatted, as `condition-message` gives it.
 - `display` and `format`'s `~a` abbreviate a proper list of exactly two elements whose first is `quote`, `quasiquote`, `unquote`,
   `unquote-splicing`, `syntax`, `quasisyntax`, `unsyntax` or `unsyntax-splicing` (`'a`, `` `a ``, `,a`, `,@a`, `#'a`, `` #`a ``,
   `#,a`, `#,@a`), at every depth, in lists and vectors; `(quote)`, `(quote a b)` and `(quote . a)` stay long; `write` and `~s`
