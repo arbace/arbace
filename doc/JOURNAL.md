@@ -2541,3 +2541,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Refused by name now:** a va_list of another processor than x86_64 (it ended in a fault before).
 - **Judged:** example and minigzip equal on every case, Lua on 15 of 17 (the two others waited for ci's rule for a call's declared types, on main since e85cf8ed76, and come back with llvm-direct-real), floats but for eight lines in two named classes (fptoui of a value that does not fit is poison; ci keeps no floating-point flags). The rows of the merged tree equal on arm64; the golden of the math functions is lli's on amd64 (7,986 lines).
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:21 UTC: Lowering whole machine programs keeps what it has decoded (mach-read-1223)
+
+- **What:** when a second round over a program's functions finds new entries, the first round's decoded instructions are kept, and the two walks that ask what x87's stack holds and what a function needs go again only where an answer they asked for has changed. On the first 100 KB of a large text the second round takes 13 s of processor where it took 57, the stack's walk 14 for 32, the whole up to the summaries 191 for 273; measured, the passes after it don't grow as the square of the text. SPEC §44.6.
+- **Judges:** a run of amd64's instruction judge or of the float programs' that names records fails for each one it did not judge, by name; before, a record without a row left "0 records, 0 failed" and status 0. A file without a loop, a loop without a vector and a run of no file fail too.
+- **arm64's sample** holds all 113 programs of its table: the driver on an arm64 host judges the sample alone, and several programs the controls stand on were not in it.
+- **Judged:** mach-flat whole on the evaluator, 0 failed: amd64 317, riscv64 198, arm64 228 (without the arm64 processor's side, which hunt-1223 ran on main's table). Read by a non-author.
+- Built as recommended, not ruled by the user.
