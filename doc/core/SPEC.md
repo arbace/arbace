@@ -30461,8 +30461,8 @@ lld-check, repr-cpp's roundtrip-corpus, repr-mlir's attrs and diag check, repr-h
 and repr-ocaml's --only-list for a corpus not in the run; an empty value of each, and of repr-llvm check --only, is refused.
 Not looked at: repr-haskell lib-check --only, repr-mlir's eval, synth, runner and bytecode, repr-ocaml native-check --list.
 
-Open: amd64's meaning (arbace.kernel.asm.amd64-judge, its
-lines 482 and 817) goes with main's own cure of that file, mach-read-1223 (653c344093).
+amd64's meaning (arbace.kernel.asm.amd64-judge) has the
+same rule since mach-read-1223: a record that is named and not judged fails by its name.
 
 Every row of N that plants a fault fails at 6475429402 (before this branch) and passes at the branch's tip; the rows that pass
 at both are its positive controls (a run of names it has reaches its judge; a fault fails the verdict). The rows added after
