@@ -29502,8 +29502,8 @@ primitiveClass, enumConstant, getStaticFinal and invoke; `invoke` and one of the
 §49.8), `jvm.call-site BOOTSTRAP` (a bootstrap of the world's
 none of B6's; one of the program's own is linked at run time since A10b, §49.8),
 `kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a call
-site's shape B6 does not take; since A10b, §49.8, only: a record's getter of kind 2, 3, 4 or 8, or a method's not of type ()T or
-(R)T; a typeSwitch label of a dynamic constant other than javac's enum constant's; an enumSwitch label of an int).
+site's shape B6 does not take; since A10b, §49.8, only: a record's getter of kind 2, 3, 4 or 8, a method's not of type ()T or
+(R)T, or one whose receiver is not the record class (kind 9, a superclass's kind 5, another class's kind 7); a typeSwitch label of a dynamic constant other than javac's enum constant's; an enumSwitch label of an int).
 
 What the lowering adds of the JVM's linking and its checks, each a meaning the operations of a call do not say themselves:
 
@@ -29858,14 +29858,19 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   field's; SwitchBootstraps.typeSwitch's label of javac's enum constant (a java.lang.Enum.EnumDesc,
   `Enum$EnumDesc.of(ClassDesc.of(CLASS), NAME)` by two dynamic constants of ConstantBootstraps.invoke, ClassDesc.of an
   InterfaceMethodref, as javac 26 writes `case Col.RED` over a sealed interface: main's En.java, 2026-12-23; recognized by
-  that shape at the lowering, A10's review's L5) matches, by the run-time function `jvm-enum-label`, an enum constant whose
-  declaring class's binary name is CLASS, whose name is NAME, and whose class has its public values() (the JDK resolves the
-  label lazily, Enum.valueOf, and compares by identity: an enum class without values() is "not an enum class" to
-  getEnumConstantsShared, its label resolves to nothing and matches nothing, java 26's answer, main's run, 2026-12-23; the
-  control `jvm-enum-values` does not ask; stage 0's world has no EnumDesc, so the label is not made). What stays refused is §49.2's.
+  that shape at the lowering, A10's review's L5) matches, by the run-time function `jvm-enum-label`, as Enum.valueOf
+  resolves it: the declaring class's binary name CLASS, the class an enum class (Class.isEnum: ACC_ENUM, Enum its direct
+  superclass), its public values() called with a null receiver (getEnumConstantsShared), the constant NAME of that array
+  identical to the object, every failure no match (an enum class without values(), or with an instance values(), is "not an
+  enum class": its label resolves to nothing and matches nothing, java 26's answers, main's runs, 2026-12-23; the A10b last
+  look's F7; the control `jvm-enum-values` asks the name alone; stage 0's world has no EnumDesc, so the label is not made). What stays refused is §49.2's.
 - **A call site's kept error** (JVMS 5.4.3.6): a later execution of a call site whose linkage failed throws an error of the kept
   one's class and message, without its cause (HotSpot keeps an invokedynamic's resolution error as its class and message: java
-  26's second BootstrapMethodError has none, main's run of call-site-shapes, 2026-12-23); a dynamic constant's and a method
+  26's second BootstrapMethodError has none, main's run of call-site-shapes, 2026-12-23): a BootstrapMethodError as `bme`
+  makes one (stage 0's stand-in told from a plain LinkageError by identity, the errors `bme` made), the linkage errors of
+  `Bytecode/error`'s kinds by their kind, a plain LinkageError a LinkageError, another LinkageError by its class's
+  constructor of a message (a VerifyError), refused by name where the host has none (UnsupportedOperationException, stage
+  0's ClassFormatError) rather than made of another class (the A10b last look's F6); a dynamic constant's and a method
   handle's kept error is thrown again as it is (its class and its cause's class the JDK's too).
 - **A dynamic constant** (JVMS 4.4.13, 5.4.3.6) of ConstantBootstraps.invoke or of the program's own bootstrap (A10's four other
   ConstantBootstraps stay lowered as they were, §49.2; a bootstrap of the world's other than these refused by name, `condy
@@ -29911,7 +29916,12 @@ version 55; Ler, version 49): the A10b review's probe and a row for each of its 
 report): a Byte for a short constant; a Boolean, a Long and null for an int one; the five handles of the wrong kind's linkage;
 a missing field's getter; a special handle's type; an Error from a call site's bootstrap and from a dynamic constant's, each
 executed twice and the bootstrap called twice; a ConstantCallSite of another type: java 26's line (main's run, 2026-12-23, its
-two differing rows, noField's cause and staticField1's class, cured since). b2j's indy-own, indy-fail, indy-unknown, condy-invoke, condy-unknown and lookup pass.
+two differing rows, noField's cause and staticField1's class, cured since). The program `last-look` (ql.ae: Qe, Qf, Qb, Qg,
+version 52; Qs, version 55; Qr, version 49): a row for each of the A10b last look's surviving mutants and findings (M1 an own
+bootstrap's IllegalStateException twice, F6 a plain LinkageError and a VerifyError with a cause twice, M2 and F7 enum labels
+against another enum's constant and an enum class whose values() is not static, M3 ObjectMethods over a static and a special
+getter, M4 the field lambda's messages, M5 VarHandle's short, byte, char and boolean returns and a reference return cast to
+String). b2j's indy-own, indy-fail, indy-unknown, condy-invoke, condy-unknown and lookup pass.
 
 Decisions (built as recommended, not ruled):
 

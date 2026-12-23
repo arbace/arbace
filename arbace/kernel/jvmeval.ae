@@ -797,22 +797,41 @@
            (or @now (nil? again)) (throw ^Throwable (second r))
            :else (throw ^Throwable (again (second r)))))))
 
+(defonce ^:private bme-made
+  ;; the BootstrapMethodErrors bme made (by identity): on a host whose Bytecode/error makes its superclass LinkageError for
+  ;; them (stage 0), what tells one from a plain LinkageError a bootstrap threw (the A10b last look's F6 (a))
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
 (defn- indy-again
   "A call site's kept error as a later execution throws it: an error of its class and message, without its cause (HotSpot's
   resolution error of an invokedynamic keeps the class and message alone: java 26's BootstrapMethodError at the second
-  execution has no cause, main's run of call-site-shapes, 2026-12-23); one of another class as it is."
+  execution has no cause, main's run of call-site-shapes, 2026-12-23): a BootstrapMethodError (bme's, or the host's) as
+  bme makes one; the linkage errors Bytecode/error makes by their kind; a plain LinkageError a LinkageError; another
+  LinkageError by its own class's constructor of a message (a VerifyError), and where the host has none, refused by name
+  (UnsupportedOperationException) rather than an error of another class (the A10b last look's F6 (b))."
   ^Throwable [^Throwable e]
-  (if-let [k ({"java.lang.NoClassDefFoundError" 1 "java.lang.IncompatibleClassChangeError" 3 "java.lang.NoSuchMethodError" 5
-               "java.lang.NoSuchFieldError" 6 "java.lang.IllegalAccessError" 7 "java.lang.BootstrapMethodError" 10
-               ;; stage 0's stand-in of BootstrapMethodError (bme)
-               "java.lang.LinkageError" 10} (.getName (class e)))]
-    (arbace.lang.Bytecode/error (int k) (.getMessage e))
-    e))
+  (let [n (.getName (class e)) msg (.getMessage e)]
+    (if-let [k (if (or (.containsKey ^java.util.Map bme-made e) (= n "java.lang.BootstrapMethodError"))
+                 10
+                 ({"java.lang.NoClassDefFoundError" 1 "java.lang.IncompatibleClassChangeError" 3 "java.lang.NoSuchMethodError" 5
+                   "java.lang.NoSuchFieldError" 6 "java.lang.IllegalAccessError" 7} n))]
+      (let [x (arbace.lang.Bytecode/error (int k) msg)]
+        (when (= 10 k) (.put ^java.util.Map bme-made x true))
+        x)
+      (if (= n "java.lang.LinkageError")
+        (LinkageError. msg)
+        (try (.newInstance (.getConstructor (class e) (into-array Class [String])) (object-array [msg]))
+             (catch Throwable _
+               (UnsupportedOperationException.
+                 (str "core.jvm-eval refused indy: the kept error " n " made again, whose class has no constructor of a message "
+                      "on this host"))))))))
 
 (defn- bme
   "A BootstrapMethodError of message msg caused by t (the host's Bytecode/error: jrt's stand-ins have no reflected constructors)."
   [^String msg ^Throwable t]
-  (.initCause ^Throwable (arbace.lang.Bytecode/error (int 10) msg) t))
+  (let [e (.initCause ^Throwable (arbace.lang.Bytecode/error (int 10) msg) t)]
+    (.put ^java.util.Map bme-made e true)
+    e))
 
 (defn- rt-class
   "Field descriptor d's Class, its classes by loader ld (JVMS 5.4.3.1); NoClassDefFoundError when absent."
@@ -1026,19 +1045,28 @@
     (jdk.internal.jrt.Invokers/invokeExactL (if (ctl? "jvm-indy-target") target (.getTarget cs)) (.returnType t) (.parameterArray t) args)))
 
 (defn jvm-enum-label
-  "Whether o matches javac's enum constant label of class cname (binary) and constant ename (jdk26u's SwitchBootstraps: the
-  label resolved lazily, Enum$EnumDesc's resolveConstantDesc, Enum.valueOf, then compared by identity): an enum constant of
-  that class and name, the class an enum class of javac's, with its public values() (else Class.getEnumConstantsShared is
-  null, Enum.valueOf \"not an enum class\", the label resolves to nothing and matches nothing: java 26's answer, main's run of
-  call-site-shapes, 2026-12-23). The controls: jvm-enum-label, by the class alone; jvm-enum-values, values() not asked."
+  "Whether o matches javac's enum constant label of class cname (binary) and constant ename, the label resolved as jdk26u's
+  SwitchBootstraps resolves it (Enum$EnumDesc's resolveConstantDesc, Enum.valueOf) and compared by identity: the class an
+  enum class (Class.isEnum: ACC_ENUM, Enum its direct superclass), its public values() called with a null receiver
+  (Class.getEnumConstantsShared, accessible), the constant of that name in the array (the directory's, the last of a
+  name), identical to o; every failure no match (the label resolved to nothing: java 26's answers, main's runs of
+  call-site-shapes and of the last look's probe, 2026-12-23; F7). The controls: jvm-enum-label, by the class alone;
+  jvm-enum-values, values() not asked."
   [o ^String cname ^String ename]
   (boolean
-    (and (instance? Enum o)
-         (let [c (.getDeclaringClass ^Enum o)]
-           (and (= cname (.getName c))
-                (or (ctl? "jvm-enum-label") (= ename (.name ^Enum o)))
-                (or (ctl? "jvm-enum-values")
-                    (try (.getMethod c "values" (make-array Class 0)) true (catch NoSuchMethodException _ false))))))))
+    (try
+      (and (instance? Enum o)
+           (let [c (.getDeclaringClass ^Enum o)]
+             (and (= cname (.getName c))
+                  (if (ctl? "jvm-enum-values")
+                    (= ename (.name ^Enum o))
+                    (and (.isEnum c)
+                         (let [m (.getMethod c "values" (make-array Class 0))
+                               _ (.setAccessible m true)
+                               vs (.invoke m nil (object-array 0))
+                               hit (last (filter #(= ename (.name ^Enum %)) (seq ^objects vs)))]
+                           (if (ctl? "jvm-enum-label") (some? vs) (identical? hit o))))))))
+      (catch Throwable _ false))))
 
 (defn jvm-indy-fail
   "The lowered invokedynamic of LambdaMetafactory's call site whose implementation is a field's handle (field-lambda!): its
@@ -1275,11 +1303,18 @@
                              [mps mr] (when (#{5 6 7 9} kind) (parse-desc fdesc))]
                          (cond
                            (= 1 kind) [(str (cname owner) "/" fname) fdesc :field]
-                           (and (#{5 7 9} kind) (empty? mps) (not= mr "V"))
+                           ;; a getter whose receiver is not the record class (a kind 9's interface, a kind 5's superclass, a
+                           ;; kind 7's special caller another class): ObjectMethods' combinators' answer not measured (the A10b
+                           ;; last look's M3), refused by name
+                           (and (#{5 7 9} kind) (empty? mps) (not= mr "V")
+                                (or (= 9 kind) (not= rc (cname owner)) (and (= 7 kind) (not= rc (cname (:class *m*))))))
+                           (refuse :indy "ObjectMethods of a getter of kind " kind " whose receiver is not the record class " owner)
+                           (and (#{5 7} kind) (empty? mps) (not= mr "V"))
                            (if (ctl? "jvm-record-getter")
                              [(str (cname owner) "/" fname) mr :field]
-                             [(str (cname owner) "/" fname) mr ({5 :virtual 7 :special 9 :interface} kind) fdesc])
-                           (and (= 6 kind) (= 1 (count mps)) (not= mr "V")) [(str (cname owner) "/" fname) mr :static fdesc]
+                             [(str (cname owner) "/" fname) mr ({5 :virtual 7 :special} kind) fdesc])
+                           (and (= 6 kind) (= 1 (count mps)) (not= mr "V") (= (first mps) (str "L" (str/replace rc "." "/") ";")))
+                           [(str (cname owner) "/" fname) mr :static fdesc]
                            :else (refuse :indy "ObjectMethods of a getter of kind " kind " " fdesc))))
                      getters)
         read (fn [o [m d how md]]
@@ -1843,7 +1878,8 @@
    "var-handles" {:fixture "vh.ae" :entry ["Vr" "run" [] []]}
    "call-site-shapes" {:fixture "sh.ae" :entry ["Shr" "run" [] []]}
    "javac-enum-switch" {:fixture "en.ae" :entry ["Enr" "run" [] []]}
-   "linkage-edges" {:fixture "le.ae" :entry ["Ler" "run" [] []]}})
+   "linkage-edges" {:fixture "le.ae" :entry ["Ler" "run" [] []]}
+   "last-look" {:fixture "ql.ae" :entry ["Qr" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
