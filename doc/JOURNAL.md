@@ -1663,3 +1663,9 @@ Decisions CL1 to CL4 are built as recommended, not ruled.
 - **A thread's stack** may lie over several adjacent mappings and ends at its guard page: the program's own SIGSEGV handler runs there, where crt ended the program before.
 - Every row was run by gcc on Linux on this host and gave the same lines; both of ci's routes on the Mac: 128 of 128, 77 compiled. Reviewed by a non-author in three rounds, each mutant that lived given its row; the last cures read by the main session.
 - **Not in it:** a signal that interrupts a waiting write, `signalfd` and the thread a signal goes to (crt-signals-1223), and a system call's span over two mappings in the other runtimes (mem-w-1223).
+
+## 2026-12-23 06:22 UTC: the core's Go twin, built whole again, and a loop with no variables (j2g-order-cure-1223)
+
+- `bin/core-kernel corejrt-build` ran once since the runtime grew: 1,556 s, the largest process 22.4 GiB (arbace/jrt's compile, then arbace/lang's). Its header says so now; two earlier tries at 10 and 13 GiB were killed. No gate step builds the twin.
+- The check of Java's order over the core found an old fault there: the twin refused a `continue` in a loop with no variables, Clojure's `(loop [] … (recur))` too, by name and not in silence. Cured in `go/arbace/corejrt/load.ae`, with a loop probe in clojure-check that failed before.
+- On the cured twin: 322 of 323 rows of Java's order; the one left is the seed's own `getSimpleName`, right in a build of main, so it waits for the next seed.
