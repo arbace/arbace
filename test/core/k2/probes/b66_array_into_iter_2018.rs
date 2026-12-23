@@ -1,7 +1,7 @@
-// b66 (rust-traits-1223; rustc's output): before edition 2021 an array's `.into_iter()` is its slice's
+// b66 (rust-traits-1223; rustc's output: 16 9): before edition 2021 an array's `.into_iter()` is its slice's, `&[u8; 2]`'s (Rust's
+// symbol says which: core's body is not in c2r's vocabulary)
 // rf: edition 2018
-// expect: ready
-// expect: prints 16 9|
+// expect: line a local instance not collected (2: _RNvXsb_NtCskxcxmcSlRLD_4core5arrayRAhj2_NtNtNtNtB7_4iter6traits7collect12IntoIterator9into_iter
 #![no_std]
 #![no_main]
 #![allow(warnings)]

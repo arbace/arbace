@@ -4566,15 +4566,24 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   took every trait of the crate as in scope, so of two that give a type one method name it could call another one than rustc, with no
   word. resolve now notes, at each method call and each type-relative path, the traits its place sees (`note-traits!`): the module's
   own and imported (a name, `as _`, a glob by its visibility and shadowing), the enclosing blocks' the same way, the prelude of the
-  edition; lower carries them to the node and typeck asks these alone (`traits-in-scope`, `*call-scope*`). A type parameter's bounds
-  and a trait object's own trait need none. Two of the crate's traits that apply are E0034 (`one-trait`; with
-  #![feature(supertrait_item_shadowing)] the one that has the others above it), none E0599 with the trait that would give it, an
-  inherent item private to another module, or `pub(in ..)` out of its reach, E0624 (`seen-item?`), or passed over for a trait's; refused
-  in a run with no record alone. Where a scope is not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before. DECISION (not
-  ruled): of the crate's own trait beside one of std's the crate's own is taken, since an unstable method of std's is passed over by
-  rustc and std's stability is not in std-iface; where it is stable, rustc's E0034 is missed. Left: std's private inherent methods
-  have no visibility in std-iface, so one hides a trait's of that name; `*mut T` has not `*const T`'s methods. The judge: b54, 27
-  modules each telling which method ran, b61 and b63, ready, b55 to b60 and b62, refused (c2r_mutability_controls).
+  edition (none under `#![no_implicit_prelude]`); lower carries them to the node and typeck asks these alone (`traits-in-scope`,
+  `*call-scope*`), with the trait of the impl the body is in, through the items nested in it (`impl-trait`). The same note says what a
+  path's last segment is looked up in (`:base`), so `<X as T>::k` and `m::S::v` take the innermost block's import.
+  **The candidates** are rustc's, one list for a call and for a path (`inherent-candidates`, `pick`): at each step first the inherent
+  ones of *every* autoderef step (its inherent impls, a type parameter's bounds, a trait object's principal and supertraits, in scope
+  or not; an associated type has none), then the traits in scope. An inherent impl one of whose clauses surely fails is none
+  (`bounds-may-hold?`; a type not known yet, or a goal the front does not decide, may hold), nor an inherent item private to another
+  module (`seen-item?`), nor std's private ones; std's unstable ones are passed over while a stable one is found (`stable-first`), but
+  under their `#![feature]`; nor, by value, IntoIterator's for an array before edition 2021 and for a boxed slice before 2024. What is
+  private or unstable in std is `arbace/rust/front/std_hidden.ae`, written from the pinned rustc's metadata by `tools/rshidden`
+  (std-iface.edn does not say; its writer's sources key the oracle's records, so it has a tool of its own). Several bounds of one trait
+  leave its arguments open, for an argument or the expected type to decide: E0283 if nothing does, E0277 if none fits. Several
+  candidates of different traits or impls are E0034 (under `#![feature(supertrait_item_shadowing)]` the one that has the others above
+  it); none, E0599 with the trait or the impl that would give it, or E0624; refused in a run with no record alone. Where a scope is
+  not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
+  Left: `*mut T` has not `*const T`'s methods (E0599); an unstable item found alone is taken where rustc says E0658. The judge: b54,
+  27 modules each telling which method ran, b61, b63 to b68 and b75, taken, b55 to b60, b62, b69 to b74, refused (c2r_mutability_controls);
+  by hand `test/core/k2/probes/callees.bash FILE...`, every body's callees beside rustc's own MIR's.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

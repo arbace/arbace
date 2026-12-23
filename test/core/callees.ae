@@ -1,0 +1,41 @@
+(ns core.callees
+  "Which functions a program's bodies call: rust-front's callees, each body built with no record and its refusals on, beside those of
+  rustc's own MIR (doc/core/SPEC.md §15.5, a method by the traits in scope; test/core/k2/probes/callees.bash runs it)"
+  (:require [arbace.string :as str] [arbace.rust.front.build :as build] [arbace.rust.front.build-check :as bc] [arbace.rust.front.typeck :as tc])
+  (:import (java.io File)))
+
+(def ^:private call-re #"(?m)^\s+_\d+ = (.*?)\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\) -> ")
+
+(defn- plain
+  "A callee's text without what the two print apart: lifetimes, a span's file, std's crate names"
+  [s]
+  (-> s (str/replace #"'(\w+|\{erased\})( |, |(?=>))" "") (str/replace "<>" "") (str/replace "for " "")
+      (str/replace #"[^ @]*\.rs:[\d: ]+" "@") (str/replace #"(^|[^\w:])(?:std|core|alloc)::" "$1")))
+
+(defn- calls
+  "The callees of MIR's TEXT, how often each: what the front lowers another way (format_args, drops, box's parts) left out"
+  [text]
+  (frequencies (remove #(re-find #"fmt::rt|drop|new_uninit|box_assume|Arguments" %) (map (comp plain second) (re-seq call-re text)))))
+
+(defn- beyond [a b] (for [[c n] (sort-by key a) :let [k (- n (get b c 0))] :when (pos? k)] [c k]))
+
+(defn -main [front-dir mir-dir & files]
+  (let [bad (atom 0)]
+    (doseq [f files]
+      (let [nm (str/replace (.getName (File. ^String f)) #"\.rs$" "")
+            mir (File. (str mir-dir "/" nm ".mir"))
+            r (try (binding [tc/*refuse-calls* true build/*refuse-unresolved* true bc/*file-name* f] (bc/build-program front-dir nm))
+                   (catch Throwable e [["(program)" nil (str e)]]))
+            errs (for [[b body e] r :when (not body)] [b e])
+            ours (reduce #(merge-with + %1 %2) {} (for [[_ body] r :when body] (calls (build/print-built body))))
+            theirs (when (.exists mir) (calls (slurp mir)))
+            same (and theirs (empty? errs) (= ours theirs))]
+        (when-not same (swap! bad inc))
+        (println (str nm "\t" (cond same "same" theirs "DIFFERS" :else "rustc refuses it") "\t" (reduce + (vals ours)) " calls"))
+        (doseq [[b e] errs] (println (str "   " b ": " (subs (str e) 0 (min 240 (count (str e)))))))
+        (when (and theirs (not same))
+          (doseq [[c n] (beyond theirs ours)] (println (str "   rustc's alone: " c " " n)))
+          (doseq [[c n] (beyond ours theirs)] (println (str "   the front's alone: " c " " n))))
+        (flush)))
+    (println (str "callees: " (count files) " programs, " (- (count files) @bad) " as rustc's"))
+    (System/exit 0)))
