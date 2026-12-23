@@ -2687,10 +2687,14 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 
 ### 13.3 Unspecified behaviour
 
-- **The order of evaluation** of operands and arguments (6.5.1). ci takes the order gcc 15.2's `-O0`
-  code takes on x86-64 where the corpora show it: **a call's arguments right to left**, the operands of
-  an operator left to right (measured: `g(f(1), f(2), f(3))` calls `f(3)`, `f(2)`, `f(1)` under gcc at
-  `-O0` and `-O2`, `f(1)` first under clang 23). The alternative is CS31's.
+- **The order of evaluation** of operands and arguments (6.5.1). **A call's arguments right to left**, the order gcc 15.2's
+  `-O0` code takes on x86-64 (measured: `g(f(1), f(2), f(3))` calls `f(3)`, `f(2)`, `f(1)` under gcc at `-O0` and `-O2`, `f(1)` first
+  under clang 23). **The operands of an operator left to right**, which is ci's order and not always gcc's: gcc's `-O0` reads a
+  variable operand after the other one where fold-const.cc's tree_swap_operands_p puts the variable last (`G + f ()` reads G after
+  f's call). ci follows gcc there for complex operands only (§11.2, "The operands' order"; arbace/c/build.ae's `reads-late?`) and
+  reads plain scalars left to right. Ruled (the user, 2026-12-22 21:31 UTC): plain scalars follow gcc's order; ci reads them left to right
+  until c-order-1222.
+  The alternative is CS31's.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their
