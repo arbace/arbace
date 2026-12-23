@@ -3737,7 +3737,8 @@ templates of §12 to §26 in an executable's form and its own `_start`, natives 
 - **a division by 0**: A64 gives 0; the runtime sends itself SIGFPE, as x86-64's instruction would raise;
 - **a handler's `ucontext`** is arm64's and the C would read x86-64's: the handler gets an address whose reading faults;
 - **the smallest signal stack**: the unit's `MINSIGSTKSZ` is 2048, arm64's kernel wants 5120 and refuses less with ENOMEM;
-- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins.
+- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins. A float that is moved and not computed (loaded, stored,
+  an argument in memory) keeps its 32 bits, a signaling NaN's too, as `ldr s` and `str s` do (`f32-move!`; until 2026-12-23 `fcvt` made it quiet, SPEC.md §48.5).
 
 It asks for pages of 4 KiB. The finished file's checks are the same, with arm64's relocations and its refused instruction (`hlt #1`).
 
