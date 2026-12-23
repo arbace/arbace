@@ -7996,7 +7996,8 @@ MLIR's PrefixVarInt, unsigned 64-bit: a value below 2^7 is one byte `(v << 1) | 
 n-1 trailing zeros then a one; above 2^56, a 0 byte then the value's 8 bytes, little-endian. A signed value is zig-zagged
 first (`(v << 1) ^ (v >> 63)`). The ruling names varints after MLIR's bytecode, and the crop's port is already judged against
 mlir-opt's files; the prototype's functions are its own (`emit-varint!`, `read-varint!`), not a dependence of the kernel on
-`arbace.repr.mlir`. A read past the data is refused.
+`arbace.repr.mlir`. A read past the data is refused, and so is a value in more bytes than it takes; a count or a length is compared
+without a sign, one of 2^63 and more past any data (sealed-read-1223).
 
 ### 16.4 The string table (built)
 
@@ -8198,7 +8199,8 @@ placeholders, `?fN` and `?sN`, resolved by name at `link-text`, and musl's forms
 
 As built, the stage is `flat-lower`, the lowering of one flat unit to its node command (`arbace.kernel.c/lower-command`, its
 references still names); K(S) is the SHA-256 of `arbace/kernel.ae`, `arbace/kernel/c.ae`, `arbace/kernel/units.ae` and
-`arbace/kernel/enc.ae`; the store is `STORE/flat-lower/K(S)/KEY.edn`, one command a file; the link numbers the names
+`arbace/kernel/enc.ae`; the store is `STORE/flat-lower/K(S)/KEY.edn`, one command a file, its text's SHA-256 on the first line
+(sealed-read-1223: written by a rename, one that does not hold made again and counted; the control `store-torn`); the link numbers the names
 (`link-commands`) and prints the program (`arbace.kernel.c/program-text`). The keys come from the program's `.aeb` index when
 it is held encoded, else from each unit's section (an encoding a unit). Nothing of it reaches the gate's planner (CR6-D11 (a)).
 
@@ -30258,6 +30260,8 @@ loaded namespaces name in a `System/getenv` and fails on one of another prefix t
 
 The vars a stage's parts hold are given by their whole names (NS/NAME). One that is no dynamic var of the stage's namespaces stops the
 store, said: the var moved, and its new home is in no key (cfacts-1222 moved cgo's `*ctx*` so, on main, under this branch).
+
+A variable's value stands in the key as a printed string: one that holds a newline is no second variable (sealed-read-1223).
 
 A source read for the key after the program loaded it may be another text by then: DH3b's H1. So the store takes the stamp of
 `bin/lib/code-stamp.bash`, made before the program starts (`arbace_tool` makes it when a store is named). Without a stamp there is no

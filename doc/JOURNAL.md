@@ -2110,3 +2110,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **main-red-2-1223, part 1:** core-kernel, ocaml-run, go-run and python-run are green on main; two of b2j's fixtures (indy-fail, nests) differ only because stage 0's runtime is older, and are pending by name, each by the whole of what it shows.
 - **native-arm64-lines-1223** (the Mac): the whole native sample on arm64 at main's head: 370 judged; one control's expected fault was amd64's, and has arm64's own now.
 - Read at the landing by a non-author, and the compile check of cfacts-4 with main merged: 0 failed. Owed at the final proofs: c2r-refs with rustc, the unit stores, j2g's edge (IdentityHashMap), cgo and c2r whole.
+
+## 2026-12-23 15:20 UTC: Native code: what a store cannot have changed stays known; the sealed images' reader holds what it had let through (native-known-window-1223, sealed-read-1223)
+
+- **Known values over windowed accesses:** in a unit whose addresses are bounded to a window, a store between two known places no longer forgets what the emitter knows of the registers. A reader found one wrong case before it landed (a store through a pointer in the same cell), cured with its row.
+- **The reader of sealed native images** was read whole for what it lets through: a text image now ends with the digest of its lines, and a reader refuses one cut short, repeated or altered; an entry's stack, a call's bounds and the sections' order are checked by name. `nat_digest` rewrites the digest where a test alters an image on purpose.
+- **Judged once for both and for judge-audit-1223's controls:** the whole native sample on this processor with both in: 56 of 56 units native, 388 judged, 0 failed, 54 minutes; the compile check of the three native namespaces: 0 failed; flat-build's packages are now one list for the build, the check's identity and the test's made-up tree.
+- **Two tests that were red unseen are cured:** managed-wasm's help printed 16 of its 21 lines; pipefail-grep-core-test read a part of go-run that had moved into a function.
+- **Owed:** the native sample on arm64 with both in, by the Mac, with its next landing.
