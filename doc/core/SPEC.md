@@ -2458,8 +2458,9 @@ the va_list's 24 bytes (ee.Interpreter.test-interp-variable-arguments's run).
 
 **Known limits, not fixed here.** A float's signaling NaN is quieted by ci's widened float (a float held as a double: the
 store as f32 converts it), so `is.fpclass` on a float sees a quiet NaN where LLVM sees a signaling one; no corpus module asks
-it (cpp.runtime.library asks 504, the finite classes). An alias's address differs from its function's on both paths (C's link
-gives the alias an id of its own; gcc and LLVM give one address): llvm-misc.ll does not compare them.
+it (cpp.runtime.library asks 504, the finite classes). An alias has its function's address on both paths since C's link takes an
+alias for its target (item 281, doc/c/SPEC.md; the emission hands it `:alias`), as gcc and LLVM do; before it had an id of its own,
+and llvm-misc.ll, written then, does not compare them.
 
 **Decisions** (built as recommended; **ruled by the user, 2026-12-21 (decision 98): 867-1 to 867-7 confirmed as built**):
 - **867-1. is.fpclass.** (a) The value's bits in its own format, x86_fp80 as APFloat reads x87's. (b) The composed path's:
@@ -6227,7 +6228,9 @@ test/core/c2r-divergences.edn).
    long double, ci and c2r both gcc's (a checker change, out of this round). *Recommended and taken: (a)*, with (c) owed to ci:
    the oracle tier's gcc will show it, and the fix belongs to the checker. When after-tag 58 moves ci's constants to f80, c2r
    moves with it: it takes the checker's value wherever ci's builder does, so the exact value is read where `:value` is now
-   (f80-folded and num.arith's fold, as a literal's exact decimal is). Controls
+   (f80-folded and num.arith's fold, as a literal's exact decimal is). *Since queue 836 (c) is built*: the checker carries
+   the exact value (`:ld`) through the operations, the comparisons and the conversions of a long double constant expression and
+   folds it in x87's format (doc/c/SPEC.md's Q836-D2), so `third * 3 == 1.0L` is 1 under ci as under gcc. Controls
    `f80-fold` (an arithmetic operation at run time: c2r-ldouble.c's `third` and `t*3==1` lines differ from ci's) and
    `f80-fold-cmp` (a comparison, a conversion or `!` at run time: its `c cmp` and `c int` lines differ).
 4. **818-D4, the classes left this round.** `_BitInt` stays `c2r-wide` (799-D7); `_Float128` and the decimal types stay
@@ -7790,8 +7793,9 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    bit-field no longer prints rustc's E0530; and a program whose accessor binds a static's name is refused by name
    (static-shadow, "(accessors)"), since rust-front runs what rustc refuses. Fixture c2r-accessor-names.c; control
    `acc-names`.
-   (f) *gz+gf* (finding 6, LOW, ci's): c2r-complex-order.c keeps the row at ci's 5 4, where gcc prints 14 22: ci's
-   reads-late? asks the right operand's part type too, which c2r ports.
+   (f) *gz+gf* (finding 6, LOW, ci's): c2r-complex-order.c kept the row at ci's 5 4, where gcc prints 14 22: ci's reads-late?
+   asked the right operand's part type too. Since c-order-1222 it asks the left one's type alone, and ci and c2r read gz after
+   the call as gcc does: 14 22 on ci and in c2r's text.
 
 ### 15.24 C's names in Rust, one-to-one (c2r-left-1222)
 
@@ -31840,6 +31844,10 @@ line that closes it, not the judge's (mach$ecall, the hooks' hosts, the start), 
 with them (arm64's identity row: 813 lines of the whole text against its 718, the program's own 131). A row whose text has no line of its
 own functions counted fails by that. Control `:identity-kept` (the identity row's own function 137 lines, above its 134).
 
+A table of the three (mach-flat-riscv64, -amd64, -arm64) is refused as it is read, before anything is built, when a control stands on
+a program its `:sample` does not have, the control and the program named (crt-silent-1223; 17 controls stood so on 2026-12-23, failing for
+want of a program not built); each run plants one such control in its own table and must see it refused.
+
 `test/core/kernel/mach-flat-riscv64.edn` says what each must give:
 
 - **`mach-riscv64-state.s`**: eight functions, each called with every register seeded; the 31 registers and 32 words of memory each leaves are held to
@@ -32819,6 +32827,8 @@ __clone at the thread's end, where no call of the program stands to hang it on) 
 write, the parent's ptid under CLONE_PARENT_SETTID, is `written`'s (CRS23 mach-real-amd64, 12-23). The same table holds every call's writes off what the program keeps, its code among
 it: a buffer there traps by name ("a system call that writes what the program may not write"; Linux: EFAULT), `mach-amd64-readv-code.s` and `mach-amd64-written-code.s`; and
 every call passed on is in `written` or in `writes-nothing`, else the lowering refuses naming it.
+ioctl is there by its request: TIOCGWINSZ's 8 bytes and FIONREAD's 4 (crt answers both since crt-silent-1223), `mach-amd64-fionread.s` and
+`mach-amd64-fionread-code.s`; a request crt comes to answer with memory needs its entry, which the check by the call's number does not see.
 The judge's own calls are in it too: arch_prctl's ARCH_GET_FS and ARCH_GET_GS store 8 bytes, held and marked as any call's. A review of
 2026-12-23 found five more ways, each now a row: a hold compares without a sum that wraps (N bytes at A meet [LO, HI) when A is below HI, N
 is not 0, and A is at LO or N is more than LO - A; read(fd, _start, -_start) went on, `mach-amd64-read-wrap.s` and its arm64 and riscv64
@@ -33819,8 +33829,8 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
   getDeclaringClass, getEnclosingClass, getModifiers (a member class's inner flags), the generic types (getGenericReturnType,
   getGenericType, getTypeParameters, getGenericInterfaces), getExceptionTypes, getNestHost and getDeclaredClasses are the
   JVM's. isSealed is the host's: javaklass publishes the permits where the host has them (`permits?`), which stage 0 has not, so
-  there the judge reads the JVM's `true` for the reflection program's sealed Rq as `false`, the program host-seed (below). Not carried, in silence and stated
-  by the known list's `type-annotations` entry (§49.7): every annotation of a class file;
+  there the judge reads the JVM's `true` for the reflection program's sealed Rq as `false`, the program host-seed (below). A class
+  file's annotations came with A10c (§49.9);
 - **the monitors a frame holds** (A10's review, M7): beside the count, a list of the monitors the frame entered and has not exited
   (an `ArrayList` in a place, an exit removing the last entry of that object by identity); a return or an exception leaving the
   frame with the count not its start's releases each of them, and a synchronized method's own monitor, before its
@@ -34072,7 +34082,7 @@ host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTabl
 `Rt.describe` puts the interpreted frames in a stack trace). 2026-12-23 at A10b's end (§49.8): 30 pass, 1 unspecified, 5 known (3
 kept, 1 owed, type annotations, 1 of the host): the 5 refused and the lookup pass. The known list's three silent entries (line numbers, the lookup, type
 annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
-every annotation.
+every annotation (the last carried since, its entry gone: §49.9).
 
 The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
 defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
