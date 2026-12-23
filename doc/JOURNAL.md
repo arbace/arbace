@@ -1468,3 +1468,14 @@ The second review of CRS23's A7 found no wrong row, and four places where the ju
 - bsf and bsr of 0 leave the whole register as AMD's manual says, and Intel's leaves it open. The step prints the processor's vendor, and on another vendor's processor those 12 records are named as not judged. No Intel processor has been asked.
 
 At cec2665d33: 912 records, 9,712 states and 86 that trap, 0 differ, 0 controls failed (339 s, 2.3 GB); musl's libc.a, 3,182 code sections, comes back identical. The cures were read by the main session. At the merge: asm-flat-amd64 11 judged, asm-flat-sample 57, asm-sample all, 0 failed. Owed: x86i-check --record whole, x86i-decode-check, asm-flat-arm64 on the Mac over this flat.ae.
+
+## 2026-12-23 03:15 UTC: the meaning of arm64's instructions lands (CRS23 A8, crs23-a8-1222)
+
+test/core/mach/arm64.edn says what 566 records of arm64 do, 442 of integers and 124 of the scalar floats, in the form RISC-V's and amd64's tables have (doc/core/SPEC.md §47). The processor of the Mac is the judge, and a64i beside it: 557 records, 8,176 states, 0 differ, 44 controls each found in the cell it names. With it CRS23 has all three machines read into units, printed back to their bytes, given a meaning and run on the flat dialect.
+
+- **ADR and the literal loads gave twice the address** under the flat lowering (the row added the instruction's own address to an operand that already held it); found by the flat judge's author, cured, with a program of its own (mach-arm64-adr.s).
+- **The judge's blind places**, found by two non-author reviews with mutants: alignment faults, one register named twice, a float one step below a conversion's limit, a NaN's sign and payload. Each record of S or D registers now reads 16 floats at the edges after its corners, and T1 to T4 and T11 of the review are controls.
+- **RISC-V's corner program** (test/core/mach/fp-corners.s) has 186 steps with values written from the manual; rv64i gives status 0 on it here.
+- Six pins of test/core/mach/riscv64-unmet.edn name states a program could reach with a reserved rounding mode; the fixture for them follows as a commit of its own.
+
+At 9087885726 on the Mac: asm-flat-arm64 25 judged, 0 failed (the run owed by the entry of 02:52), the meaning's step with its controls 279 s and 2.4 GiB. Here at the merge: asm-fp-sample 36 judged, asm-sample 251, core-inputs-test, 0 failed. Owed: asm-flat-arm64 once more on the Mac over main's flat.ae (crs23-a7b-1223 changed it after that run). The decisions of §47.4 and §47.6 are built as recommended, not ruled.
