@@ -324,7 +324,8 @@
 ;; before it selects, so that a method no class declares is NoSuchMethodError, never another class's selected
 
 (def ^:dynamic *hier*
-  "The program's classes, dotted name -> {:super :interfaces :iface :methods #{NAME+DESC}}; nil: no resolution (a jar's lowering)."
+  "The program's classes, dotted name -> {:super :interfaces :iface :methods #{NAME+DESC} :mflags {NAME+DESC FLAGS}
+  :fields {NAME:DESC FLAGS} :nest HOST}; nil: no resolution (a jar's lowering)."
   nil)
 
 (defn- desc-of-class ^String [^Class c]
@@ -394,6 +395,114 @@
     ;; never reached: the call's value for the operations after it
     (when-not (= r "V") (null))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; linkage of the program's classes compiled apart (A10's review, its MEDIUMs): what resolution and the instruction's own
+;; linking check (JVMS 5.4.3.2, 5.4.3.3, 5.4.4, 6.5) throws, at the instruction, HotSpot's messages
+
+(def ^:private error-kinds
+  "Bytecode/error's kinds."
+  {"java.lang.IncompatibleClassChangeError" 3 "java.lang.NoSuchFieldError" 6 "java.lang.IllegalAccessError" 7})
+
+(defn host-error
+  "The class name the host's Bytecode/error makes for error class cn (dotted): its own, or a superclass standing in for it."
+  ^String [^String cn]
+  (if-let [k (error-kinds cn)] (.getName (class (arbace.lang.Bytecode/error (int k) ""))) cn))
+
+(defn- link-error!
+  "Error class cls (dotted) of message msg thrown at the instruction; v the value for the operations after it (never reached)."
+  [cls msg ret]
+  (count! (str "linkage " (last (str/split cls #"\."))) :lowered)
+  (if! (emit 'core.const [] :attrs {:datum "true"})
+       ;; made by the host's Bytecode/error (jrt's stand-ins have no reflected constructors; a host before JV4 makes its
+       ;; superclass for NoSuchFieldError, stage 0's IncompatibleClassChangeError: the judge's host-error)
+       (fn [] (term 'dc.abort [(call [(iconst (error-kinds cls)) (sconst msg)] "arbace.lang.Bytecode/error" "(ILjava/lang/String;)Ljava/lang/Throwable;" :static)]
+                    :attrs {:tag "jvm"}))
+       (fn [] nil))
+  (when-not (= ret "V") (if (#{"I" "Z" "B" "C" "S"} ret) (iconst 0) (case ret "J" (lconst 0) "F" (emit 'core.const [] :attrs {:type "java.lang.Float" :datum "0.0"}) "D" (emit 'core.const [] :attrs {:datum "0.0"}) (null)))))
+
+(defn- method-decl
+  "The declaration a call of key from class cn resolves to among the program's classes, [CLASS FLAGS]: cn's or a superclass's
+  (JVMS 5.4.3.3), an interface's own (5.4.3.4); nil when the world's or a superinterface's."
+  [cn key]
+  (loop [c cn]
+    (when-let [{:keys [super mflags]} (get *hier* c)]
+      (if-let [f (get mflags key)] [c f] (recur super)))))
+
+(defn- same-nest? [a b] (and (get *hier* a) (get *hier* b) (= (:nest (*hier* a)) (:nest (*hier* b)))))
+
+(defn- method-text [owner nm desc]
+  (let [[ps r] (parse-desc desc)] (str "'" (external-name r) " " owner "." nm "(" (str/join ", " (map external-name ps)) ")'")))
+
+(defn- method-link
+  "A linkage error of a call (dispatch dsp) of owner's nm desc, [ERROR-CLASS MESSAGE], or nil."
+  [owner nm desc dsp]
+  (let [{:keys [iface]} (get *hier* owner)
+        [dc f] (method-decl owner (str nm desc))
+        cur (:class *m*)]
+    (cond
+      (and (get *hier* owner) iface (= dsp :virtual))
+      ["java.lang.IncompatibleClassChangeError" (str "Found interface " owner ", but class was expected")]
+      (and (get *hier* owner) (not iface) (= dsp :interface))
+      ["java.lang.IncompatibleClassChangeError" (str "Found class " owner ", but interface was expected")]
+      (nil? dc) nil
+      (and (not= dsp :static) (pos? (bit-and f 0x0008)))
+      ["java.lang.IncompatibleClassChangeError" (str "Expecting non-static method " (method-text dc nm desc))]
+      (and (= dsp :static) (zero? (bit-and f 0x0008)))
+      ["java.lang.IncompatibleClassChangeError" (str "Expected static method " (method-text dc nm desc))]
+      (and (pos? (bit-and f 0x0002)) (not= dc cur) (not (same-nest? dc cur)))
+      ["java.lang.IllegalAccessError" (str "class " cur " tried to access private method " (method-text dc nm desc)
+                                           " (" cur " and " dc " are in unnamed module of loader 'app')")])))
+
+(defn- world-field
+  "World class cn's field name of descriptor d, its own, a superinterface's or a superclass's (JVMS 5.4.3.2), [CLASS FLAGS];
+  :unknown when cn cannot be loaded or a superclass is not Object (the world's reflection may not list it), else nil."
+  [cn nm d]
+  (if-let [^Class c (try (Class/forName cn) (catch Throwable _ nil))]
+    (or (loop [todo [c] seen #{}]
+          (when-let [[^Class k & r] (seq todo)]
+            (if (or (nil? k) (seen k))
+              (recur r seen)
+              (if-let [^java.lang.reflect.Field fl (some (fn [^java.lang.reflect.Field fl]
+                                                            (when (and (= nm (.getName fl)) (= d (desc-of-class (.getType fl)))) fl))
+                                                          (.getDeclaredFields k))]
+                [(.getName k) (.getModifiers fl)]
+                (recur (concat r (.getInterfaces k) [(.getSuperclass k)]) (conj seen k))))))
+        (when (some-> (.getSuperclass c) (not= Object)) :unknown))
+    :unknown))
+
+(defn- field-resolved
+  "Field name:d resolved from cn (JVMS 5.4.3.2: cn's, a superinterface's, recursively, then a superclass's): [CLASS FLAGS],
+  :unknown (the world decides), or nil (none: NoSuchFieldError)."
+  [cn nm d]
+  (if-let [{:keys [super interfaces fields]} (get *hier* cn)]
+    (if-let [f (get fields (str nm ":" d))]
+      [cn f]
+      (let [is (keep #(let [r (field-resolved % nm d)] (when (vector? r) r)) interfaces)]
+        (or (first is)
+            (when super (field-resolved super nm d)))))
+    (world-field cn nm d)))
+
+(defn- field-link
+  "A linkage error of a field access (static?) of owner's nm d, [ERROR-CLASS MESSAGE], or nil; only for an owner of the
+  program's."
+  [owner nm d static?]
+  (when (get *hier* owner)
+    (let [r (field-resolved owner nm d) cur (:class *m*)]
+      (cond
+        (nil? r) ["java.lang.NoSuchFieldError" (str "Class " owner " does not have member field '" (external-name d) " " nm "'")]
+        (= :unknown r) nil
+        :else (let [[dc f] r]
+                (cond
+                  (and static? (zero? (bit-and f 0x0008))) ["java.lang.IncompatibleClassChangeError" (str "Expected static field " dc "." nm)]
+                  (and (not static?) (pos? (bit-and f 0x0008))) ["java.lang.IncompatibleClassChangeError" (str "Expected non-static field " dc "." nm)]
+                  (and (pos? (bit-and f 0x0002)) (not= dc cur) (not (same-nest? dc cur)))
+                  ["java.lang.IllegalAccessError" (str "class " cur " tried to access private field " dc "." nm
+                                                       " (" cur " and " dc " are in unnamed module of loader 'app')")]))))))
+
+(defn- field-error [a]
+  (when (and *hier* (not (ctl? "jvm-link")))
+    (field-link (owner-of (:member a)) (name-of (:member a)) (:desc a) (boolean (:static a)))))
+
 (defn- lower-op!
   "One operation of a block, not its terminator."
   [o]
@@ -423,11 +532,15 @@
       num.cmp (if (= "three-way" (:op a))
                 (put! (cmp3 (v! (first xs)) (v! (second xs)) (:ty a) (:nan a)))
                 (refuse :num "num.cmp " (pr-str a)))
-      obj.get (let [o (when-not (:static a) (v! (first xs)))]
-                (put! (from-box (emit 'obj.get (if o [o] []) :attrs (select-keys a [:member :desc :static])) (:desc a))))
-      obj.set (let [[o x] (if (:static a) [nil (first xs)] xs)
-                    vx (to-box (v! x) (:desc a))]
-                (emit 'obj.set (if o [(v! o) vx] [vx]) :attrs (select-keys a [:member :desc :static])))
+      obj.get (if-let [[ec msg] (field-error a)]
+                (put! (link-error! ec msg (:desc a)))
+                (let [o (when-not (:static a) (v! (first xs)))]
+                  (put! (from-box (emit 'obj.get (if o [o] []) :attrs (select-keys a [:member :desc :static])) (:desc a)))))
+      obj.set (if-let [[ec msg] (field-error a)]
+                (link-error! ec msg "V")
+                (let [[o x] (if (:static a) [nil (first xs)] xs)
+                      vx (to-box (v! x) (:desc a))]
+                  (emit 'obj.set (if o [(v! o) vx] [vx]) :attrs (select-keys a [:member :desc :static]))))
       obj.call (let [{:keys [member desc dispatch]} a
                      [ps ret] (parse-desc desc)
                      static (= dispatch :static)
@@ -439,6 +552,10 @@
                    ;; resolution first, from the owner the instruction names (JVMS 5.4.3.3, 5.4.3.4)
                    (and *hier* (contains? *hier* (owner-of member)) (not (resolves? (owner-of member) (str (name-of member) desc))))
                    (when-let [v (no-such-method! (owner-of member) (name-of member) desc)] (put! v))
+                   ;; the linking the instruction does (JVMS 6.5: the resolved method's static or not; 5.4.4: a private one's access)
+                   (and *hier* (not (ctl? "jvm-link")) (method-link (owner-of member) (name-of member) desc dispatch))
+                   (let [[ec msg] (method-link (owner-of member) (name-of member) desc dispatch)]
+                     (when-let [v (link-error! ec msg ret)] (put! v)))
                    :else
                    (let [arr (.startsWith ^String (owner-of member) "[")
                          ;; invokespecial of a superclass's method selects from the current class's direct superclass (ACC_SUPER,
@@ -1082,7 +1199,9 @@
    "a4-five" {:fixture "a4r.ae" :entry ["A4r" "five" [] []]}
    "boxes" {:fixture "box.ae" :entry ["Bx" "run" [] []]}
    "int-labels" {:fixture "sw.ae" :entry ["Sw" "run" [] []]}
-   "pkg-private" {:fixture "pk.ae" :entry ["m1.Pk" "run" [] []]}})
+   "pkg-private" {:fixture "pk.ae" :entry ["m1.Pk" "run" [] []]}
+   "linkage" {:fixture "md.ae" :entry ["Md" "run" [] []]}
+   "depth" {:fixture "md.ae" :entry ["Md" "depth" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -1120,11 +1239,16 @@
         enums (set (for [[n b] bs :when (= "java/lang/Enum" (str (:super (second (jvm/symbolic (full/decode b))))))] (cname n)))
         hier (into {} (for [[_ b] bs
                             :let [f (jvm/symbolic (full/decode b)) h (second f)
-                                  ms (rest (first (filter #(and (seq? %) (= 'methods (first %))) f)))]]
+                                  sect (fn [s] (rest (first (filter #(and (seq? %) (= s (first %))) f))))
+                                  ms (sect 'methods) fs (sect 'fields)
+                                  nh (some (fn [x] (when (and (seq? x) (= 'NestHost (first x))) (second x))) (sect 'attrs))]]
                         [(cname (str (:this h)))
                          {:super (some-> (:super h) str cname) :interfaces (mapv cname (:interfaces h))
                           :iface (pos? (bit-and (long (:access h)) 0x200))
-                          :methods (set (map (fn [[_ {:keys [name desc]}]] (str name desc)) ms))}]))
+                          :methods (set (map (fn [[_ {:keys [name desc]}]] (str name desc)) ms))
+                          :mflags (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name desc) (long access)]) ms))
+                          :fields (into {} (map (fn [[_ {:keys [name desc access]}]] [(str name ":" desc) (long access)]) fs))
+                          :nest (cname (str (or nh (:this h))))}]))
         us (binding [*enums* enums *hier* hier] (mapv (fn [[_ b]] (class-unit b crop)) bs))]
     (alter-var-root #'j/*root* (constantly root))
     (jk/republish! (:ks (j/load-units! (mapv :text us) resolver)))
@@ -1411,14 +1535,20 @@
    "jvm-box" ["boxes" "java.lang.Integer"]
    "jvm-int-label" ["int-labels" "1,1,1,2,1,1,0,1,1,"]
    ;; javaklass's selection (JVMS 5.4.5): a package-private method overridden from any package
-   "klass:pkg-private" ["pkg-private" "B.pk,C.pk,B.pk,Q.pk,P.pk,B.pk,C.pk,B.pk,"]})
+   "klass:pkg-private" ["pkg-private" "B.pk,C.pk,B.pk,Q.pk,P.pk,B.pk,C.pk,B.pk,"]
+   ;; the linkage checks of a call's and a field's instruction left out (JVMS 5.4.3.2, 5.4.4, 6.5)
+   "jvm-link" ["linkage" "Ms.f,Mi.g,Mp.h"]
+   ;; javaklass: conflicting defaults not noted (JVMS 5.4.6)
+   "klass:conflict" ["linkage" "MI1.m,MI1.m"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
   against b2j's and the JVM crop runner's; each control's (\"control NAME VALUE\") failing for its reason. Lines; true when all
   pass."
   [root lines]
-  (let [want (expected root)
+  (let [;; an error class the host stands in for by its superclass (stage 0: NoSuchFieldError) named as the host makes it
+        want (into {} (map (fn [[p w]] [p (if (string? w) (str/replace w "java.lang.NoSuchFieldError" (host-error "java.lang.NoSuchFieldError")) w)]))
+                   (expected root))
         rs (into {} (keep (fn [^String l] (when-let [[_ p r v] (re-matches #"result (\S+) (\S+): (.*)" l)] [[p r] (read-string v)])) lines))
         cs (into {} (keep (fn [^String l] (when-let [[_ c v] (re-matches #"control (\S+): (.*)" l)] [c (read-string v)])) lines))
         out (volatile! []) ok (volatile! true)

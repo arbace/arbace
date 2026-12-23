@@ -26785,6 +26785,23 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 - **invokeinterface on a receiver not of the interface**: IncompatibleClassChangeError (a null one's NullPointerException first);
 - **a synchronized method** (ACC_SYNCHRONIZED, its flags alone): the receiver's or the class's monitor, entered before the body, exited
   at each return and when an exception leaves (JVMS 2.11.10);
+- **classes compiled apart** (A10's review, its MEDIUMs; JVMS 5.4.3.2, 5.4.3.3, 5.4.4, 5.4.6, 6.5): the linking an instruction does
+  is lowered at it, from the program's classes' declarations (`*hier*`: each method's and field's flags, each class's nest host): a
+  call of a static method by invokevirtual, invokeinterface or invokespecial, or of an instance one by invokestatic, an
+  invokevirtual of an interface's method or an invokeinterface of a class's, a getfield or putfield of a static field or a
+  getstatic or putstatic of an instance one: IncompatibleClassChangeError; a private method or field of another nest:
+  IllegalAccessError; a field resolution finds in none of the class, its superinterfaces and its superclasses (the world's by
+  reflection, undecided past a world superclass other than Object): NoSuchFieldError. Each made by the host's `Bytecode/error`
+  (HotSpot's messages); stage 0 predates JV4 and makes NoSuchFieldError's superclass, IncompatibleClassChangeError, for it, so the
+  judge names the error as the host makes it (`host-error`). A class whose maximally specific superinterface methods of a key hold
+  more than one default and which has none of its own or a superclass's (JVMS 5.4.6) throws IncompatibleClassChangeError at the
+  call (javaklass's `conflicts!`, the Java crop's core route as well);
+- **the evaluator's bound** (A10's review, a MEDIUM; the user's ruling: the bound is kept and its limit named): the evaluator's
+  nesting of calls on one thread is bounded at 10,000 (Compiler's `Rt/MAX_DEPTH` and `Evaluator/MAX_DEPTH`), past which a
+  StackOverflowError is thrown. On stage 0, where corejrt and the lowering are evaluated Clojure, one Java frame takes about 13 of
+  them: md.ae's `dive()`, a static method calling itself, reaches **767 frames** before StackOverflowError (the program `depth`, arbace.kernel.jvmeval's
+  `run ROOT DIR core depth`, measured, not judged: 2026-12-23); a frame with more nesting (handlers, monitors) reaches fewer.
+  The review measured a recursion 3,000 deep ending in StackOverflowError on its host;
 - **a package-private method's selection** (JVMS 5.4.5): a method overrides a package-private one only from its own run-time package,
   or through an override in between that does, transitively (a public override in between makes it overridable again). javaklass's
   table by key holds each key's latest declaration; where a class's superclass chain declares a key so that some declaration is not
@@ -26811,7 +26828,7 @@ Plain49, J; test/bytecode/check.ae's entries), whose results are the JDK's (test
 test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees, `uninit`: an object of
 the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvokeSite and ReflectorCallSite sites; `a4-sync`, `a4-bools`,
 `a4-consts`, `a4-five`: A4's review's rows, a4r.ae's comment; `boxes`: a boolean, char, byte or short leaving the stack for a reference,
-box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-private`: JVMS 5.4.5's selection, pk.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-private`: JVMS 5.4.5's selection, pk.ae's comment; `linkage`: classes compiled apart, md.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -26830,6 +26847,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-box` | a boolean, char, byte or short handed to a reference as the stack's Integer (no box of its own) | boxes | `java.lang.Integer` |
 | `jvm-int-label` | typeSwitch's int label matched by an Integer equal alone | int-labels | `1,1,1,2,1,1,0,1,1,` |
 | `klass:pkg-private` | javaklass's selection: a package-private method overridden from any package | pkg-private | `B.pk,C.pk,B.pk,Q.pk,P.pk,B.pk,C.pk,B.pk,` |
+| `jvm-link` | the linkage checks of a call's and a field's instruction left out | linkage | `Ms.f,Mi.g,Mp.h` |
+| `klass:conflict` | javaklass: conflicting defaults not noted (one of them called) | linkage | `MI1.m,MI1.m` |
 | `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
 
 ### 49.4 The judges on stage 0

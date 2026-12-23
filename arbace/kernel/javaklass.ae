@@ -61,7 +61,8 @@
 ;; interface's default methods not noted, klass:annotations no reflected attribute, klass:synthetic no lambda$m$N,
 ;; klass:republish a member's type a later form defines left Object, klass:permits no permitted subclasses, klass:enum-values
 ;; the enum's constants from another method, klass:serial-site a serializable lambda registered with its class, late, klass:serial-kind
-;; registered with another kind of implementation, klass:pkg-private a package-private method overridden from any package
+;; registered with another kind of implementation, klass:pkg-private a package-private method overridden from any package, klass:conflict
+;; conflicting defaults not noted (one of them called)
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 (defn- ctl? [what] (= control (str "klass:" what)))
 
@@ -286,10 +287,43 @@
   ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key]
   (loop [c k] (when c (or (.get (.-methods c) key) (recur (.-sup c))))))
 
+;; JVMS 5.4.6 (A10's review, a MEDIUM): a class whose maximally-specific superinterface methods of a key hold more than one
+;; default, none of its own or a superclass's, has no method to select: IncompatibleClassChangeError at the call (classes
+;; compiled apart; javac refuses such a class). {Klass {KEY MESSAGE}}, the keys of all in conflict-keys.
+(def ^:private conflicts (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+(def ^:private conflict-keys (volatile! #{}))
+
+(defn- conflicts!
+  "k's keys whose table's entry is an interface's default with another maximally specific one beside it (conflicts)."
+  [^Compiler$CF$Klass k]
+  (let [vt (.-vtable k)
+        srcs (cons (.-sup k) (seq (.-ifaces k)))
+        inherited (when-let [sk (.-sup k)] (.get conflicts sk))
+        t (into {} (for [[key ^Compiler$CF$Meth m] vt
+                         :when (and (.-iface (.-k m)) (not (has? (.-flags m) ABSTRACT)))
+                         :let [cs (distinct (keep (fn [^Compiler$CF$Klass src]
+                                                    (when src
+                                                      (let [^Compiler$CF$Meth x (.get (.-vtable src) key)]
+                                                        (when (and x (.-iface (.-k x)) (not (has? (.-flags x) ABSTRACT))) x))))
+                                                  srcs))
+                               ms (remove (fn [^Compiler$CF$Meth x]
+                                            (some (fn [^Compiler$CF$Meth y] (and (not (identical? (.-k x) (.-k y))) (.isSubclassOf (.-k y) (.-k x)))) cs))
+                                          cs)
+                               ks (distinct (map (fn [^Compiler$CF$Meth x] (.-name (.-k x))) ms))]
+                         :when (or (> (count ks) 1) (contains? inherited key))]
+                     [key (or (get inherited key)
+                              (str "Conflicting default methods: " (str/join " " (map #(str % "." (subs key 0 (.indexOf ^String key "("))) ks))))]))]
+    (when (seq t)
+      (.put conflicts k t)
+      (vswap! conflict-keys into (keys t)))))
+
 (defn select
   "Crop class k's method of key for a call resolved to r: JVMS 5.4.5's selection (selects) where k has one for r, else k's
-  table's (vtable)."
+  table's (vtable); IncompatibleClassChangeError where k's defaults of key conflict (conflicts)."
   ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key r]
+  (when (contains? @conflict-keys key)
+    (when-let [msg (some-> ^java.util.Map (.get conflicts k) (get key))]
+      (throw (IncompatibleClassChangeError. ^String msg))))
   (or (when (and r (contains? @split-keys key))
         (some-> ^java.util.Map (.get selects k) (get key) (get r)))
       (.virtual k key)))
@@ -315,7 +349,9 @@
     ;; a Clojure fn's variadic arity, found by its name (CF$FnObj)
     (when (.-fnClass k)
       (doseq [[key m] (vec vt) :when (str/starts-with? key "doInvoke(")] (.put vt "doInvoke" m)))
-    (when-not (.-iface k) (selections! k))))
+    (when-not (.-iface k)
+      (selections! k)
+      (when-not (ctl? "conflict") (conflicts! k)))))
 
 (defn- serial!
   "The host's allocation of k's objects for deserialization (JCS167) and its default serialVersionUID (JCS168: the
