@@ -1,0 +1,125 @@
+# Random valid Wasm modules, every route compared (doc/core/SPEC.md §22.21; wasm-diff-1223), sourced by bin/core-kernel (its $root,
+# $work, $main) for
+#   bin/core-kernel wasm-diff [--family F] [--from S] [--count N] [--batch B] [--routes eval,managed,flat]
+#         F's scripts of the seeds S..S+N-1 (arbace.kernel.wasmdiff gen; default ctl, 0, 20, every route), B seeds a script (default 25), each seed one module and its
+#         commands: probed by wai's light driver (each command's values, or its trap), then written again with wai's answers as
+#         their assertions and run by each route, each by its own judge: eval, the core's evaluator over wai's machine beside wai's
+#         own driver (bin/lib/core/wasm-run's wasm_twin); managed, the units compiled through managedc's sixth target
+#         (bin/lib/core/managed-wasm run, beside the evaluator); flat, each script one program on the flat dialect, evaluated and
+#         native (bin/lib/core/wasm-flat --native). A row that does not pass is a fault, said with its route; a unit a route refuses
+#         by name is counted by its class, no fault. $work/wasm-diff/faults.tsv (ROUTE SCRIPT ROW WHY), refused.tsv (ROUTE CLASS N)
+#   bin/core-kernel wasm-diff --kept
+#         test/core/kernel/wasm-diff-kept.txt's seeds (FAMILY SEED SHA-256 a line): each script's text byte for byte the pinned one,
+#         every route passing it, and each route's planted fault caught (the line's MUTANT a route's fault)
+
+. "$root/bin/lib/core/wasm-run"
+
+wd_tool() { (cd "$root" && arbace_tool -m arbace.kernel.wasmdiff "$@") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2); }
+
+# wd_probe W GEN-ARGS...: W/s/ the scripts arbace.kernel.wasmdiff writes (gen FAMILY FROM COUNT BATCH, seeds FAMILY S1,S2,..., or
+# kept LIST) with wai's answers as their assertions (W/probe/: the probes and W/probe/rows.wai)
+wd_probe() {
+  local w=$1; shift
+  rm -rf "$w/probe" "$w/s"; mkdir -p "$w/probe"
+  wd_tool "$@" "$w/probe" || return 1
+  (cd "$root" && arbace_tool -m arbace.wasm.check plan "$w/probe/scripts.list" "$w/probe") > "$w/probe/plan.log" 2> "$w/probe/plan.err" \
+    || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$w/probe/plan.err" >&2; return 1; }
+  (cd "$w/probe" && GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-900}" "$root/.tmp/wai/wai" wast "$w/probe/plans.list" "$w/probe/rows.wai") \
+    2> "$w/probe/wai.err" || { echo "wasm-diff: wai's probe run fails: $(head -c 300 "$w/probe/wai.err")" >&2; return 1; }
+  # a probe's row is its values, a trap or an uncaught exception: any other (a module wai does not take) is the generator's fault
+  if grep -v ' :pass ""\]$\|:fail "wrong number of results: \|:fail "trap: \|:fail "uncaught exception"\]$' "$w/probe/rows.wai" > "$w/probe/invalid"; then
+    echo "   FAIL generator: $(wc -l < "$w/probe/invalid") rows of wai's probe not a module's answer"; head -5 "$w/probe/invalid"; return 1
+  fi
+  wd_tool "$@" "$w/s" "$w/probe/rows.wai"
+}
+
+# wd_eval W: the evaluator over wai's machine and wai's own driver (wasm_twin) on W/s's scripts: W/eval/rows.core, rows.wai, core.log
+wd_eval() {
+  local w=$1/eval
+  rm -rf "$w"; mkdir -p "$w"; cp "$1/s/scripts.list" "$w/"
+  wasm_prepare "$w" || return 1
+  # the evaluator's planted fault (WD_EVAL_MUTANT, a sed expression): each unit changed, as wasm-run-controls.txt changes one
+  [ -z "${WD_EVAL_MUTANT:-}" ] || cut -f2 "$w/units.list" | while read -r u; do sed -i -E "$WD_EVAL_MUTANT" "$u"; done
+  "$root/bin/lib/core/wasm-build" --ensure >&2 || return 1
+  wasm_twin "$w" "${CORE_WASM_EXE:-$root/.tmp/core-wasm/waicore}"
+}
+
+# wd_managed W: the units compiled (bin/lib/core/managed-wasm run, its own lock and directory .tmp/core-mcwasm/run; WD_MANAGED_MUTANT
+# the compiler's planted fault, MANAGEDC_MUTANT): W/managed.log
+wd_managed() {
+  local w=$1
+  cut -f2 "$w/s/scripts.list" | sed "s#^$root/##" > "$w/managed.txt"
+  MANAGEDC_MUTANT=${WD_MANAGED_MUTANT:-} "$root/bin/lib/core/managed-wasm" run --only "$w/managed.txt" > "$w/managed.log" 2>&1
+  echo $? > "$w/managed.rc"
+}
+
+# wd_flat W: each script one program on the flat dialect, evaluated and native ($work/wasm-flat; WD_FLAT_NATIVE= evaluated only,
+# WD_FLAT_MUTANT the lowering's planted fault, wasm-flat's --mutant): W/flat.log
+wd_flat() {
+  local w=$1
+  cut -f2 "$w/s/scripts.list" | sed "s#^$root/##" > "$w/flat.txt"
+  (. "$root/bin/lib/core/wasm-flat"; run_wasm_flat --only "$w/flat.txt" ${WD_FLAT_NATIVE---native} ${WD_FLAT_MUTANT:+--mutant "$WD_FLAT_MUTANT"}) > "$w/flat.log" 2>&1
+  echo $? > "$w/flat.rc"
+}
+
+# wd_judge W ROUTES: every route's rows that do not pass (W/faults.tsv: ROUTE SCRIPT ROW WHY) and its refusals by class
+# (W/refused.tsv: ROUTE CLASS N); a route with no rows is a fault of its own
+wd_judge() {
+  local w=$1 routes=$2 mc=$root/.tmp/core-mcwasm/run fl=$work/wasm-flat side
+  : > "$w/faults.tsv"; : > "$w/refused.tsv"
+  # wd_bad ROUTE ROWS: ROWS's rows ["testsuite/NAME#K" :RESULT "WHY"] that do not pass (none at all: one fault)
+  wd_bad() {
+    if [ ! -s "$2" ]; then printf '%s\t-\t-\tno rows (%s)\n' "$1" "${2#$root/}" >> "$w/faults.tsv"; return; fi
+    grep -v '^\["valid/' "$2" | grep -v ' :pass ""\]$\| :refused "' | sed 's/^\["\([^"]*\)" :\([a-z]*\) "\(.*\)"\]$/\1\t\2: \3/' \
+      | awk -v r="$1" -F'\t' '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); print r "\t" s "\t" $1 "\t" $2 }' >> "$w/faults.tsv"
+  }
+  case ",$routes," in *,eval,*)
+    wd_bad wai "$w/eval/rows.wai"; wd_bad eval "$w/eval/rows.core"
+    [ -f "$w/eval/core.log" ] && awk -F'\t' '$2 ~ /^refused/ { split($2, a, " "); n[a[2]]++ } END { for (k in n) print "eval\t" k "\t" n[k] }' "$w/eval/core.log" >> "$w/refused.tsv"
+    [ -f "$w/eval/units.raw" ] && awk -F'\t' '$2 == "-" { c = $3; sub(/[: ].*/, "", c); n[c]++ } END { for (k in n) print "lower\t" k "\t" n[k] }' "$w/eval/units.raw" >> "$w/refused.tsv" ;;
+  esac
+  case ",$routes," in *,managed,*)
+    wd_bad managed "$mc/compiled/rows.core"
+    [ -s "$mc/compiled/rows.core" ] || grep -m3 'managed-wasm: \|error' "$w/managed.log" | sed 's/^/        /'
+    cat "$mc"/src/*.unit 2>/dev/null | awk -F'\t' '$3 != "ok" { c = $3; sub(/^managedc: /, "", c); gsub(/ \(id [0-9]+\)/, "", c); sub(/ *[{:].*/, "", c); gsub(/ /, "_", c); n[c]++ } END { for (k in n) print "managed\t" k "\t" n[k] }' >> "$w/refused.tsv" ;;
+  esac
+  case ",$routes," in *,flat,*)
+    for side in eval ${WD_FLAT_NATIVE-native}; do
+      wd_bad "flat-$side" "$fl/$side/rows.edn"
+      [ -f "$fl/$side/rows.edn" ] && grep ' :refused "' "$fl/$side/rows.edn" | sed 's/.* :refused "\([^:"]*\).*/\1/' | sort | uniq -c | awk -v r="flat-$side" '{ print r "\t" $2 "\t" $1 }' >> "$w/refused.tsv"
+    done ;;
+  esac
+  return 0
+}
+
+# wd_routes W ROUTES: each route run on W/s's scripts, timed, then judged; the counts said
+wd_routes() {
+  local w=$1 routes=$2 r t0
+  for r in ${routes//,/ }; do
+    t0=$(date +%s)
+    case $r in eval) wd_eval "$w" ;; managed) wd_managed "$w" ;; flat) wd_flat "$w" ;; *) echo "wasm-diff: no route $r" >&2; return 2 ;; esac
+    echo "   route $r: $(( $(date +%s) - t0 )) s"
+  done
+  wd_judge "$w" "$routes"
+  awk -F'\t' '{ n[$1 " " $2] += $3 } END { for (k in n) printf "   refused %s: %d\n", k, n[k] }' "$w/refused.tsv" | sort
+  awk -F'\t' '{ printf "   FAULT %s %s: %s\n", $1, $3, substr($4, 1, 240) }' "$w/faults.tsv" | head -40
+}
+
+run_wasm_diff() {
+  local fam=ctl from=0 count=20 batch=25 routes=eval,managed,flat kept= w=$work/wasm-diff t0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --family) fam=$2; shift 2 ;; --from) from=$2; shift 2 ;; --count) count=$2; shift 2 ;; --batch) batch=$2; shift 2 ;;
+      --routes) routes=$2; shift 2 ;; --kept) kept=1; shift ;;
+      *) echo "core-kernel wasm-diff: [--family F] [--from S] [--count N] [--batch B] [--routes eval,managed,flat] | --kept" >&2; return 2 ;;
+    esac
+  done
+  rm -rf "${w:?}"; mkdir -p "$w"; cd "$root" || return 1
+  [ -z "$kept" ] || { run_wasm_diff_kept "$w"; return; }
+  t0=$(date +%s)
+  wd_probe "$w" gen "$fam" "$from" "$count" "$batch" || return 1
+  echo "wasm-diff $fam $from..$((from + count - 1)): $(wc -l < "$w/s/scripts.list") scripts probed by wai ($(( $(date +%s) - t0 )) s)"
+  wd_routes "$w" "$routes" || return 1
+  echo "wasm-diff $fam: $count modules, $(cut -f1,2 "$w/faults.tsv" | sort -u | wc -l) faults (route and script), $(wc -l < "$w/faults.tsv") rows"
+  [ ! -s "$w/faults.tsv" ]
+}
