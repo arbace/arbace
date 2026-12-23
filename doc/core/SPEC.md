@@ -34832,8 +34832,9 @@ The roads: **ci** (`flatrun --nodes`, the reference), **eval** (the evaluator, `
 family), **native-off**, **native-block**, **native-loop** (the native emitter for this host's instruction set, the register allocator
 off, by block, by loop; `flatrun --native`). amd64's images, flatc's Go for amd64 and a flatrun for amd64 go to an amd64 host as a pack
 (`--pack DIR`, its `run.sh`). riscv64 is not reached: the native emitter has two targets, arm64 and amd64, the flat evaluator
-is the same program on every host, and no riscv64 host is at hand (main's ruling, 12-23). The first pack (seeds 0..19 of every family
-and float-rawnan, 235 MB, 1,158 files, 12-23; its SHA256SUMS 190291ba4a84a472...) ran on an amd64 host (12-23; `uname -a`: Linux
+is the same program on every host, and no riscv64 host is at hand (built as main recommended, 12-23, not ruled by the user). The
+first pack (seeds 0..19 of every family and float-rawnan, 235 MB, 1,158 files, 12-23; its SHA256SUMS 190291ba4a84a472...) ran on
+an amd64 host (12-23; `uname -a`: Linux
 7.3.9-0-virt, Alpine, SMP PREEMPT_DYNAMIC 2026-12-14, x86_64): eleven sets (the ten families and float-rawnan) over five roads (ci,
 eval, go, native-off, native-loop), 20 programs each, 0 differ; every road, amd64's ci among them, held to ci's rows on the VM
 (the pack's `expected.tsv`). The bytes of the reference compared a road: addr 5,512, atomic 5,280, call 7,920, ctl 2,264, deep
@@ -34845,12 +34846,18 @@ What SPEC leaves undefined is never printed: shift counts are masked (§12.4), s
 
 ### 54.3 The judge (RULES as wasm-diff's)
 
-A fault: a road's status or output other than ci's; ci's status other than the generator's; a row missing; a road that threw (an
-emission's error, a translation's error); Go's build that failed; a reference that is broken (ci's output does not begin with the seed,
-main's first word) or that compared nothing (0 bytes of ci's output). Every run says how many bytes of ci's output it compared. flatc's
-refusals by name are counted by class, no fault. The judge's own controls, each of which must give a fault: eval's row missing, eval's
-status, eval's output, native-off's emission that threw, go silent, ci against the generator, ci broken (its output another
-program's), ci missing. The pack's `run.sh` has the reference's two of its own (a first word not the seed, a digest not the run's).
+A fault: a road's status or output other than ci's, or, its status and output ci's, a line of its stderr's that names a fault (flatrun's,
+a Go panic, a fatal error) other than ci's; ci's status other than the generator's, or its stderr flatrun's own error (not a fault of
+the program's, `flatrun: fault: ...`); a row missing; a road that threw (an emission's error, a translation's error); Go's build that
+failed; a reference that is broken (ci's output does not begin with the seed, main's first word) or that compared nothing (0 bytes of
+ci's output). Every run says how many bytes of ci's output it compared. flatc's refusals by name are counted by class, no fault but
+where the kept list pins the seed's outcome otherwise (§54.7). A plant is caught by a status or an output other than ci's, never by a
+row missing, a throw or a timeout (a road slower is no fault of the plant's). The judge's own controls, each of which must give a
+fault: eval's row missing, eval's status, eval's output, native-off's emission that threw, go silent, ci against the generator, ci
+broken (its output another program's), ci missing, go refused (flatc refusing a seed by name), native-off steps (every function of a
+seed's image sent to the evaluator, its output still ci's), eval stderr (an internal error with ci's status and output), plant
+timeout and plant output (the first plant's catching row a timeout, or another output still not ci's). The pack's `run.sh` has the
+reference's two of its own (a first word not the seed, a digest not the run's); it judges status and output only, not stderr.
 
 ### 54.4 The campaign (arm64, 2026-12-23)
 
@@ -34899,7 +34906,8 @@ Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept`
 | `go+wide-xor` | flatc's wide add made an xor (its `*bodies*`) | wide 7 of 10; mem, call, deep too |
 | `native-off+wide-nocarry` | the native emitter's wide add drops its carry (`*wcarry*`) | wide 5 of 10, only once widths past 128 bits were drawn |
 | `native-off+bits-unsigned` | a signed bit-field loaded unsigned (`*bits-sign*`) | mem, 3 seeds of 20 |
-| `native-loop+regs-no-store` | the allocator never stores a register back before a call or a step | ctl's loops, 4 of 10 (as timeouts: a counter never stored) |
+| `native-loop+regs-no-store` | the allocator never stores a register back before a call or a step | **nothing** since timeouts do not count: ctl's loops, 4 of 10, timed out (a counter never stored) |
+| `native-loop+regs-share` | two slots in one register (emit `--regs-share`) | ctl, 10 of 10 (outputs); no other family of seeds 0..9 |
 | `native-loop+regs-no-reload` | the allocator never loads a register again after a call or a step | **nothing**: a finding (§54.6) |
 
 ### 54.6 Findings
@@ -34912,7 +34920,8 @@ Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept`
   generator caught it.
 - **The set lacked shapes, found by its plants** (the plant not caught until the shape was added): a wide add or sub past 128 bits (none
   drew one: s192, s200, u256 added) for `wide-nocarry`; a call or a step inside a register-held loop (added: `in-loop`) for
-  `regs-no-store` (as timeouts: a counter never stored). **Still not caught: `regs-no-reload`** (no load of the registers after a step,
+  `regs-no-store` (as timeouts: a counter never stored; since the review of 12-23 a timeout is no catch, so it stands uncaught).
+  **Still not caught: `regs-no-reload`** (no load of the registers after a step,
   native.ae's `reload-regs!`), on none of the families' programs, the in-loop steps among them. Its fault shows only when a step
   changes, in the frame, a slot a register holds and a later use reads that register; why no drawn program does is not established
   here: an open finding, by hand.
@@ -34931,6 +34940,13 @@ Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept`
 `bin/lib/core/flat-diff --kept`, inside core-flat-sample (`bin/core-kernel flat-sample`): `test/core/kernel/flat-diff-kept.txt` names one
 seed a family, each with its node text's SHA-256 (a change of the generator is seen as such, not as a road's fault), the roads (ci, eval,
 go, native-off, native-loop) and the plants, each run on the seed that catches it alone (only a status or output fault counts as caught,
-never a missing row). Then the judge's eight controls (§54.3), each of which must give a fault. FD_TIMEOUT is 5 seconds a run there. At 19a57c1a62 it took 25 to 27 s on the VM at a load of 13 to 14 on 8 cores: the seeds made 2.6 s, one
-process making the roads 15.4 s (the Go translation of the ten 4.0, the native emitter off 4.6 and by loop 3.6, the plants 0.7), the Go
-builds 1.5, the roads 6.1 (5 of them the timeout by which `regs-no-store` is caught), the judge and its controls 2.3.
+never a missing row or a timeout: `native-loop+regs-share` on ctl-0 holds the loop road, where `regs-no-store` was caught by a timeout).
+It pins each seed's outcomes (`fd_pins`; a review's findings of 12-23): flatc's translation ran or was refused by its class (`outcome go
+ID ran`), each native image's functions emitted, its operations left to the evaluator as their steps and its functions refused whole
+(`native ROAD ID FNS STEPS REFUSED`: a native road sending its work to the evaluator prints ci's bytes, so the counts are what tells), and
+each plant's catching row (`caught ROAD+NAME ID STATUS SHA`). A pinned line not made, or a made one not pinned, is a fault of its road;
+the run writes the lines it made to its `pins.txt`, to pin again when flatc or the native emitter changes. Then the judge's thirteen
+controls (§54.3), each of which must give a fault. FD_TIMEOUT is 5 seconds a run there. At 19a57c1a62 it took 25 to 27 s on the VM at
+a load of 13 to 14 on 8 cores: the seeds made 2.6 s, one process making the roads 15.4 s (the Go translation of the ten 4.0, the native
+emitter off 4.6 and by loop 3.6, the plants 0.7), the Go builds 1.5, the roads 6.1 (5 of them the timeout by which `regs-no-store` was
+then caught), the judge and its controls 2.3. With the pins, `regs-share` and the thirteen controls: 21 and 27 s at loads of 12 to 15.
