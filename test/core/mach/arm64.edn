@@ -1,0 +1,319 @@
+;; What arm64's instructions do (CRS23 A8; the form: doc/core/SPEC.md §44, arm64's own: §47), over the crop's records (asm/arm64/table.edn,
+;; their operands as arbace.asm.arm64.decode gives them, §42). The integer instructions a user program meets: from the Arm Architecture
+;; Reference Manual for A-profile (DDI 0487), its pseudocode, and judged against this processor and a64i, NZCV included.
+{:isa :asm-arm64
+ ;; FP and LR are X29 and X30, the crop's table's names. TPIDR_EL0 is the thread's pointer
+ :cells [[u64 [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 FP LR SP TPIDR_EL0]]
+         [flag [N Z C V]]]
+ :views {W0 [X0 0 32 :zero] W1 [X1 0 32 :zero] W2 [X2 0 32 :zero] W3 [X3 0 32 :zero] W4 [X4 0 32 :zero] W5 [X5 0 32 :zero]
+         W6 [X6 0 32 :zero] W7 [X7 0 32 :zero] W8 [X8 0 32 :zero] W9 [X9 0 32 :zero] W10 [X10 0 32 :zero] W11 [X11 0 32 :zero]
+         W12 [X12 0 32 :zero] W13 [X13 0 32 :zero] W14 [X14 0 32 :zero] W15 [X15 0 32 :zero] W16 [X16 0 32 :zero] W17 [X17 0 32 :zero]
+         W18 [X18 0 32 :zero] W19 [X19 0 32 :zero] W20 [X20 0 32 :zero] W21 [X21 0 32 :zero] W22 [X22 0 32 :zero] W23 [X23 0 32 :zero]
+         W24 [X24 0 32 :zero] W25 [X25 0 32 :zero] W26 [X26 0 32 :zero] W27 [X27 0 32 :zero] W28 [X28 0 32 :zero] W29 [FP 0 32 :zero]
+         W30 [LR 0 32 :zero] WSP [SP 0 32 :zero] XZR :zero WZR :zero}
+ :calls {:stack SP}
+
+ :defs
+ {(msb T r) (shr T r (sub u8 (bits T) 1))
+  (bit x n) (and u64 (shr u64 x n) 1)
+  ;; a value of T as its bits, not sign-extended
+  (zx T v) (case (bits T) 8 (cv u8 v) 16 (cv u16 v) 32 (cv u32 v) 64 v)
+  (ones T n) (shr T (not T 0) (sub u32 (bits T) n))
+  ;; NZCV after a result R of A and Y: a sum's C is its carry, a difference's is 1 when nothing is borrowed
+  (nz T r) (seq (set N (msb T r)) (set Z (eq T r 0)))
+  (add-flags T a y r) (seq (nz T r) (set C (lt T r a)) (set V (msb T (and T (xor T a r) (xor T y r)))))
+  (sub-flags T a y r) (seq (nz T r) (set C (ge T a y)) (set V (msb T (and T (xor T a y) (xor T a r)))))
+  (logic-flags T r) (seq (nz T r) (set C 0) (set V 0))
+  (no f) (xor u8 f 1)
+  (cc c) (case c 0 Z 1 (no Z) 2 C 3 (no C) 4 N 5 (no N) 6 V 7 (no V) 8 (and u8 C (no Z)) 9 (or u8 (no C) Z)
+               10 (eq u8 N V) 11 (ne u8 N V) 12 (and u8 (no Z) (eq u8 N V)) 13 (or u8 Z (ne u8 N V)) 14 1 15 1)
+
+  ;; a rotation by K below the width, 0 included
+  (ror T x k) (or T (shr T x k) (shl T x (and u32 (sub u32 0 k) (sub u32 (bits T) 1))))
+  ;; the operand Rm_and_shift: the kind above the amount's six bits
+  (shifted T S x k) (case (shr u32 k 6) 0 (shl T x (and u32 k 63)) 1 (shr T x (and u32 k 63)) 2 (shr S x (and u32 k 63)) 3 (ror T x (and u32 k 63)))
+  ;; Rm_and_extend and arith_extendlsl64: the option above the amount's three bits
+  (extended T x k) (shl T (case (shr u32 k 3) 0 (cv u8 x) 1 (cv u16 x) 2 (cv u32 x) 3 x 4 (cv i8 x) 5 (cv i16 x) 6 (cv i32 x) 7 x) (and u32 k 7))
+  ;; an add's immediate: its 12 bits, shifted by 12 when the bit above them is set
+  (aimm k) (shl u64 (and u64 k 4095) (mul u64 (shr u64 k 12) 12))
+
+  ;; a bitfield's move: SBFM and UBFM (S the type that fills, T itself for UBFM), BFM's insertion into D
+  (bfx T S n r s) (if (ge u32 s r)
+                    (shr S (shl T n (sub u32 (sub u32 (bits T) 1) s)) (add u32 (sub u32 (sub u32 (bits T) 1) s) r))
+                    (shl T (shr S (shl T n (sub u32 (sub u32 (bits T) 1) s)) (sub u32 (sub u32 (bits T) 1) s)) (sub u32 (bits T) r)))
+  (bfi T d n r s) (if (ge u32 s r)
+                    (or T (and T d (not T (ones T (add u32 (sub u32 s r) 1)))) (and T (shr T n r) (ones T (add u32 (sub u32 s r) 1))))
+                    (or T (and T d (not T (shl T (ones T (add u32 s 1)) (sub u32 (bits T) r))))
+                        (shl T (and T n (ones T (add u32 s 1))) (sub u32 (bits T) r))))
+  (extr T n m k) (if (eq u32 k 0) m (or T (shr T m k) (shl T n (sub u32 (bits T) k))))
+
+  ;; bits and bytes swapped: K the distance, M the mask of the lower ones
+  (swap T x k m) (or T (and T (shr T x k) m) (shl T (and T x m) k))
+  (rev16 T x) (swap T x 8 0x00FF00FF00FF00FF)
+  (rev32 T x) (swap T (rev16 T x) 16 0x0000FFFF0000FFFF)
+  (rev64 x) (swap u64 (rev32 u64 x) 32 0x00000000FFFFFFFF)
+  (rbit8 T x) (swap T (swap T (swap T x 1 0x5555555555555555) 2 0x3333333333333333) 4 0x0F0F0F0F0F0F0F0F)
+  (cls T S a) (sub T (clz T (xor T a (shr S a 1))) 1)
+
+  ;; quotients: by 0 the quotient is 0, and the least number by -1 is itself
+  (sdiv S a b) (if (eq S b 0) 0 (if (eq S b -1) (neg S a) (div S a b)))
+  (udiv T a b) (if (eq T b 0) 0 (div T a b))
+  (mulhi Ta Tb a b) (hi (mul u128 (wide Ta a) (wide Tb b)))
+
+  ;; addresses: a register offset's extension is signed<<1 | S, S the shift by the access's size
+  (index-x m e sh) (shl u64 m (mul u32 (and u32 e 1) sh))
+  (index-w m e sh) (shl u64 (if (and u32 e 2) (cv i32 m) m) (mul u32 (and u32 e 1) sh))
+
+  ;; the condition's flags of ccmp and ccmn: those of the comparison, or the immediate NZCV's
+  (ccmp T c a y nzcv) (seq (let r (sub T a y))
+                           (set N (if (cc c) (msb T r) (bit nzcv 3))) (set Z (if (cc c) (eq T r 0) (bit nzcv 2)))
+                           (set C (if (cc c) (ge T a y) (bit nzcv 1))) (set V (if (cc c) (msb T (and T (xor T a y) (xor T a r))) (bit nzcv 0))))
+  (ccmn T c a y nzcv) (seq (let r (add T a y))
+                           (set N (if (cc c) (msb T r) (bit nzcv 3))) (set Z (if (cc c) (eq T r 0) (bit nzcv 2)))
+                           (set C (if (cc c) (lt T r a) (bit nzcv 1))) (set V (if (cc c) (msb T (and T (xor T a r) (xor T y r))) (bit nzcv 0))))
+
+  ;; a base register written back and loaded over, or stored from, at once: the manual leaves it open (constrained unpredictable)
+  (overlap t n) (when (same t n) (refuse "a base register written back and also the transfer's (constrained unpredictable)"))}
+
+ :rows
+ [;; ---- data processing: add and subtract
+  (rows [T op] {"ADDWri" [u32 add] "ADDXri" [u64 add] "SUBWri" [u32 sub] "SUBXri" [u64 sub]} [d a k] (set d (op T a (aimm k))))
+  (rows [T] {"ADDSWri" [u32] "ADDSXri" [u64]} [d a k] (let y (aimm k)) (let r (add T a y)) (set d r) (add-flags T a y r))
+  (rows [T] {"SUBSWri" [u32] "SUBSXri" [u64]} [d a k] (let y (aimm k)) (let r (sub T a y)) (set d r) (sub-flags T a y r))
+  (rows [T S op] {"ADDWrs" [u32 i32 add] "ADDXrs" [u64 i64 add] "SUBWrs" [u32 i32 sub] "SUBXrs" [u64 i64 sub]} [d a b k]
+        (set d (op T a (shifted T S b k))))
+  (rows [T S] {"ADDSWrs" [u32 i32] "ADDSXrs" [u64 i64]} [d a b k]
+        (let y (shifted T S b k)) (let r (add T a y)) (set d r) (add-flags T a y r))
+  (rows [T S] {"SUBSWrs" [u32 i32] "SUBSXrs" [u64 i64]} [d a b k]
+        (let y (shifted T S b k)) (let r (sub T a y)) (set d r) (sub-flags T a y r))
+  (rows [T op] {"ADDWrx" [u32 add] "ADDXrx" [u64 add] "ADDXrx64" [u64 add] "SUBWrx" [u32 sub] "SUBXrx" [u64 sub] "SUBXrx64" [u64 sub]} [d a b k]
+        (set d (op T a (extended T b k))))
+  (rows [T] {"ADDSWrx" [u32] "ADDSXrx" [u64] "ADDSXrx64" [u64]} [d a b k]
+        (let y (extended T b k)) (let r (add T a y)) (set d r) (add-flags T a y r))
+  (rows [T] {"SUBSWrx" [u32] "SUBSXrx" [u64] "SUBSXrx64" [u64]} [d a b k]
+        (let y (extended T b k)) (let r (sub T a y)) (set d r) (sub-flags T a y r))
+  ;; with the carry: adc's C is the sum's carry, sbc's 1 when nothing is borrowed
+  (rows [T] {"ADCWr" [u32] "ADCXr" [u64]} [d a b] (set d (add T (add T a b) C)))
+  (rows [T] {"ADCSWr" [u32] "ADCSXr" [u64]} [d a b]
+        (let r (add T (add T a b) C)) (set d r) (nz T r) (set C (if C (le T r a) (lt T r a))) (set V (msb T (and T (xor T a r) (xor T b r)))))
+  (rows [T] {"SBCWr" [u32] "SBCXr" [u64]} [d a b] (set d (sub T (sub T a b) (no C))))
+  (rows [T] {"SBCSWr" [u32] "SBCSXr" [u64]} [d a b]
+        (let r (sub T (sub T a b) (no C))) (set d r) (nz T r) (set C (if C (ge T a b) (gt T a b)))
+        (set V (msb T (and T (xor T a b) (xor T a r)))))
+
+  ;; ---- logical
+  (rows [T op] {"ANDWri" [u32 and] "ANDXri" [u64 and] "ORRWri" [u32 or] "ORRXri" [u64 or] "EORWri" [u32 xor] "EORXri" [u64 xor]} [d a k]
+        (set d (op T a (bitmask T k))))
+  (rows [T] {"ANDSWri" [u32] "ANDSXri" [u64]} [d a k] (let r (and T a (bitmask T k))) (set d r) (logic-flags T r))
+  (rows [T S op] {"ANDWrs" [u32 i32 and] "ANDXrs" [u64 i64 and] "ORRWrs" [u32 i32 or] "ORRXrs" [u64 i64 or] "EORWrs" [u32 i32 xor]
+                  "EORXrs" [u64 i64 xor]} [d a b k]
+        (set d (op T a (shifted T S b k))))
+  (rows [T S op] {"BICWrs" [u32 i32 and] "BICXrs" [u64 i64 and] "ORNWrs" [u32 i32 or] "ORNXrs" [u64 i64 or] "EONWrs" [u32 i32 xor]
+                  "EONXrs" [u64 i64 xor]} [d a b k]
+        (set d (op T a (not T (shifted T S b k)))))
+  (rows [T S] {"ANDSWrs" [u32 i32] "ANDSXrs" [u64 i64]} [d a b k] (let r (and T a (shifted T S b k))) (set d r) (logic-flags T r))
+  (rows [T S] {"BICSWrs" [u32 i32] "BICSXrs" [u64 i64]} [d a b k] (let r (and T a (not T (shifted T S b k)))) (set d r) (logic-flags T r))
+
+  ;; ---- moves of a wide immediate, bitfields, extraction
+  (rows [T] {"MOVZWi" [u32] "MOVZXi" [u64]} [d k sh] (set d (shl T k sh)))
+  (rows [T] {"MOVNWi" [u32] "MOVNXi" [u64]} [d k sh] (set d (not T (shl T k sh))))
+  (rows [T] {"MOVKWi" [u32] "MOVKXi" [u64]} [d src k sh] (set d (or T (and T src (not T (shl T 65535 sh))) (shl T k sh))))
+  (rows [T S] {"SBFMWri" [u32 i32] "SBFMXri" [u64 i64] "UBFMWri" [u32 u32] "UBFMXri" [u64 u64]} [d n r s] (set d (bfx T S n r s)))
+  (rows [T] {"BFMWri" [u32] "BFMXri" [u64]} [d src n r s] (set d (bfi T src n r s)))
+  (rows [T] {"EXTRWrri" [u32] "EXTRXrri" [u64]} [d n m k] (set d (extr T n m k)))
+
+  ;; ---- shifts by a register, products, quotients
+  (rows [T] {"LSLVWr" [u32] "LSLVXr" [u64]} [d a b] (set d (shl T a (and u32 b (sub u32 (bits T) 1)))))
+  (rows [T S] {"LSRVWr" [u32 u32] "LSRVXr" [u64 u64] "ASRVWr" [u32 i32] "ASRVXr" [u64 i64]} [d a b] (set d (shr S a (and u32 b (sub u32 (bits T) 1)))))
+  (rows [T] {"RORVWr" [u32] "RORVXr" [u64]} [d a b] (set d (ror T a (and u32 b (sub u32 (bits T) 1)))))
+  (rows [T op] {"MADDWrrr" [u32 add] "MADDXrrr" [u64 add] "MSUBWrrr" [u32 sub] "MSUBXrrr" [u64 sub]} [d n m a] (set d (op T a (mul T n m))))
+  (rows [S op] {"SMADDLrrr" [i32 add] "SMSUBLrrr" [i32 sub] "UMADDLrrr" [u32 add] "UMSUBLrrr" [u32 sub]} [d n m a]
+        (set d (op u64 a (mul u64 (cv S n) (cv S m)))))
+  (rows [T] {"SMULHrr" [i64] "UMULHrr" [u64]} [d n m] (set d (mulhi T T n m)))
+  (rows [S] {"SDIVWr" [i32] "SDIVXr" [i64]} [d a b] (set d (sdiv S a b)))
+  (rows [T] {"UDIVWr" [u32] "UDIVXr" [u64]} [d a b] (set d (udiv T a b)))
+
+  ;; ---- one source: bits counted, reversed
+  (rows [T] {"CLZWr" [u32] "CLZXr" [u64]} [d a] (set d (clz T a)))
+  (rows [T S] {"CLSWr" [u32 i32] "CLSXr" [u64 i64]} [d a] (set d (cls T S a)))
+  (row ["RBITWr"] [d a] (set d (rev32 u32 (rbit8 u32 a))))
+  (row ["RBITXr"] [d a] (set d (rev64 (rbit8 u64 a))))
+  (row ["REV16Wr"] [d a] (set d (rev16 u32 a)))
+  (row ["REV16Xr"] [d a] (set d (rev16 u64 a)))
+  (row ["REVWr"] [d a] (set d (rev32 u32 a)))
+  (row ["REV32Xr"] [d a] (set d (rev32 u64 a)))
+  (row ["REVXr"] [d a] (set d (rev64 a)))
+
+  ;; ---- conditions
+  (row ["CSELWr" "CSELXr"] [d a b c] (set d (if (cc c) a b)))
+  (rows [T] {"CSINCWr" [u32] "CSINCXr" [u64]} [d a b c] (set d (if (cc c) a (add T b 1))))
+  (rows [T] {"CSINVWr" [u32] "CSINVXr" [u64]} [d a b c] (set d (if (cc c) a (not T b))))
+  (rows [T] {"CSNEGWr" [u32] "CSNEGXr" [u64]} [d a b c] (set d (if (cc c) a (neg T b))))
+  (rows [T f] {"CCMPWi" [u32 ccmp] "CCMPXi" [u64 ccmp] "CCMPWr" [u32 ccmp] "CCMPXr" [u64 ccmp]
+               "CCMNWi" [u32 ccmn] "CCMNXi" [u64 ccmn] "CCMNWr" [u32 ccmn] "CCMNXr" [u64 ccmn]} [a y nzcv c]
+        (f T c a y nzcv))
+
+  ;; ---- places relative to the instruction's: adr's in bytes, adrp's in pages of 4096 bytes, a literal's in words
+  (row ["ADR"] [d k] (set d (add u64 pc k)))
+  (row ["ADRP"] [d k] (set d (add u64 (and u64 pc -4096) (shl u64 k 12))))
+  (rows [T] {"LDRWl" [u32] "LDRXl" [u64] "LDRSWl" [i32]} [t k] (set t (ld T (add u64 pc (shl u64 k 2)))))
+
+  ;; ---- loads and stores: an unsigned offset in the access's units, an unscaled one, a register's, before and after
+  (rows [T n] {"LDRBBui" [u8 1] "LDRHHui" [u16 2] "LDRWui" [u32 4] "LDRXui" [u64 8] "LDRSBWui" [i8 1] "LDRSBXui" [i8 1]
+               "LDRSHWui" [i16 2] "LDRSHXui" [i16 2] "LDRSWui" [i32 4]} [t b k]
+        (set t (ld T (add u64 b (mul u64 k n)))))
+  (rows [T n] {"STRBBui" [u8 1] "STRHHui" [u16 2] "STRWui" [u32 4] "STRXui" [u64 8]} [v b k] (st T (add u64 b (mul u64 k n)) v))
+  (rows [T] {"LDURBBi" [u8] "LDURHHi" [u16] "LDURWi" [u32] "LDURXi" [u64] "LDURSBWi" [i8] "LDURSBXi" [i8] "LDURSHWi" [i16]
+             "LDURSHXi" [i16] "LDURSWi" [i32]} [t b k]
+        (set t (ld T (add u64 b k))))
+  (rows [T] {"STURBBi" [u8] "STURHHi" [u16] "STURWi" [u32] "STURXi" [u64]} [v b k] (st T (add u64 b k) v))
+  (rows [T sh] {"LDRBBroX" [u8 0] "LDRHHroX" [u16 1] "LDRWroX" [u32 2] "LDRXroX" [u64 3] "LDRSBWroX" [i8 0] "LDRSBXroX" [i8 0]
+                "LDRSHWroX" [i16 1] "LDRSHXroX" [i16 1] "LDRSWroX" [i32 2]} [t b m e]
+        (set t (ld T (add u64 b (index-x m e sh)))))
+  (rows [T sh] {"LDRBBroW" [u8 0] "LDRHHroW" [u16 1] "LDRWroW" [u32 2] "LDRXroW" [u64 3] "LDRSBWroW" [i8 0] "LDRSBXroW" [i8 0]
+                "LDRSHWroW" [i16 1] "LDRSHXroW" [i16 1] "LDRSWroW" [i32 2]} [t b m e]
+        (set t (ld T (add u64 b (index-w m e sh)))))
+  (rows [T sh] {"STRBBroX" [u8 0] "STRHHroX" [u16 1] "STRWroX" [u32 2] "STRXroX" [u64 3]} [v b m e] (st T (add u64 b (index-x m e sh)) v))
+  (rows [T sh] {"STRBBroW" [u8 0] "STRHHroW" [u16 1] "STRWroW" [u32 2] "STRXroW" [u64 3]} [v b m e] (st T (add u64 b (index-w m e sh)) v))
+  (rows [T] {"LDRBBpre" [u8] "LDRHHpre" [u16] "LDRWpre" [u32] "LDRXpre" [u64] "LDRSBWpre" [i8] "LDRSBXpre" [i8] "LDRSHWpre" [i16]
+             "LDRSHXpre" [i16] "LDRSWpre" [i32]} [w t b k]
+        (overlap t b) (set t (ld T (add u64 b k))) (set w (add u64 b k)))
+  (rows [T] {"LDRBBpost" [u8] "LDRHHpost" [u16] "LDRWpost" [u32] "LDRXpost" [u64] "LDRSBWpost" [i8] "LDRSBXpost" [i8] "LDRSHWpost" [i16]
+             "LDRSHXpost" [i16] "LDRSWpost" [i32]} [w t b k]
+        (overlap t b) (set t (ld T b)) (set w (add u64 b k)))
+  (rows [T] {"STRBBpre" [u8] "STRHHpre" [u16] "STRWpre" [u32] "STRXpre" [u64]} [w v b k]
+        (overlap v b) (st T (add u64 b k) v) (set w (add u64 b k)))
+  (rows [T] {"STRBBpost" [u8] "STRHHpost" [u16] "STRWpost" [u32] "STRXpost" [u64]} [w v b k]
+        (overlap v b) (st T b v) (set w (add u64 b k)))
+
+  ;; pairs: the offset in the access's units; a pair loaded into one register is left open by the manual
+  (rows [T n] {"LDPWi" [u32 4] "LDPXi" [u64 8] "LDPSWi" [i32 4]} [t u b k]
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)"))
+        (let p (add u64 b (mul u64 k n))) (set t (ld T p)) (set u (ld T (add u64 p n))))
+  (rows [T n] {"LDPWpre" [u32 4] "LDPXpre" [u64 8] "LDPSWpre" [i32 4]} [w t u b k]
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)")) (overlap t b) (overlap u b)
+        (let p (add u64 b (mul u64 k n))) (set t (ld T p)) (set u (ld T (add u64 p n))) (set w p))
+  (rows [T n] {"LDPWpost" [u32 4] "LDPXpost" [u64 8] "LDPSWpost" [i32 4]} [w t u b k]
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)")) (overlap t b) (overlap u b)
+        (set t (ld T b)) (set u (ld T (add u64 b n))) (set w (add u64 b (mul u64 k n))))
+  (rows [T n] {"STPWi" [u32 4] "STPXi" [u64 8]} [v x b k]
+        (let p (add u64 b (mul u64 k n))) (st T p v) (st T (add u64 p n) x))
+  (rows [T n] {"STPWpre" [u32 4] "STPXpre" [u64 8]} [w v x b k]
+        (overlap v b) (overlap x b) (let p (add u64 b (mul u64 k n))) (st T p v) (st T (add u64 p n) x) (set w p))
+  (rows [T n] {"STPWpost" [u32 4] "STPXpost" [u64 8]} [w v x b k]
+        (overlap v b) (overlap x b) (st T b v) (st T (add u64 b n) x) (set w (add u64 b (mul u64 k n))))
+
+  ;; ---- atomics: acquire, release, and both (A, L, AL) are C's orders, both together sequentially consistent as RISC-V's aqrl
+  (rows [T O] {"LDARB" [u8 acquire] "LDARH" [u16 acquire] "LDARW" [u32 acquire] "LDARX" [u64 acquire]
+               "LDAPRB" [u8 acquire] "LDAPRH" [u16 acquire] "LDAPRW" [u32 acquire] "LDAPRX" [u64 acquire]} [t b]
+        (set t (atomic-load T O b)))
+  (rows [T] {"STLRB" [u8] "STLRH" [u16] "STLRW" [u32] "STLRX" [u64]} [v b] (atomic-store T release b v))
+  (rows [T O] {"LDXRB" [u8 relaxed] "LDXRH" [u16 relaxed] "LDXRW" [u32 relaxed] "LDXRX" [u64 relaxed]
+               "LDAXRB" [u8 acquire] "LDAXRH" [u16 acquire] "LDAXRW" [u32 acquire] "LDAXRX" [u64 acquire]} [t b]
+        (set t (reserve-load T O b)))
+  (rows [T O] {"STXRB" [u8 relaxed] "STXRH" [u16 relaxed] "STXRW" [u32 relaxed] "STXRX" [u64 relaxed]
+               "STLXRB" [u8 release] "STLXRH" [u16 release] "STLXRW" [u32 release] "STLXRX" [u64 release]} [s v b]
+        (when (same s v) (refuse "a status register that is also the stored one (constrained unpredictable)"))
+        (when (same s b) (refuse "a status register that is also the base (constrained unpredictable)"))
+        (set s (reserve-store T O b v)))
+  (rows [O] {"LDXPW" [relaxed] "LDAXPW" [acquire]} [t u b]
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)"))
+        (let v (reserve-load u64 O b)) (set t (cv u32 v)) (set u (shr u64 v 32)))
+  (rows [O] {"LDXPX" [relaxed] "LDAXPX" [acquire]} [t u b]
+        (when (same t u) (refuse "a pair loaded into one register (constrained unpredictable)"))
+        (let v (reserve-load u128 O b)) (set t (lo v)) (set u (hi v)))
+  (rows [O] {"STXPW" [relaxed] "STLXPW" [release]} [s v x b]
+        (when (same s v) (refuse "a status register that is also a stored one (constrained unpredictable)"))
+        (when (same s x) (refuse "a status register that is also a stored one (constrained unpredictable)"))
+        (when (same s b) (refuse "a status register that is also the base (constrained unpredictable)"))
+        (set s (reserve-store u64 O b (or u64 v (shl u64 x 32)))))
+  (rows [O] {"STXPX" [relaxed] "STLXPX" [release]} [s v x b]
+        (when (same s v) (refuse "a status register that is also a stored one (constrained unpredictable)"))
+        (when (same s x) (refuse "a status register that is also a stored one (constrained unpredictable)"))
+        (when (same s b) (refuse "a status register that is also the base (constrained unpredictable)"))
+        (set s (reserve-store u128 O b (join x v))))
+  (row ["CLREX"] [_] (reserve-clear))
+  ;; LSE: the old value into Rt; ldclr clears Rs's bits
+  (rows [T O op] {"LDADDB" [u8 relaxed add] "LDADDAB" [u8 acquire add] "LDADDLB" [u8 release add] "LDADDALB" [u8 seq_cst add]
+                  "LDADDH" [u16 relaxed add] "LDADDAH" [u16 acquire add] "LDADDLH" [u16 release add] "LDADDALH" [u16 seq_cst add]
+                  "LDADDW" [u32 relaxed add] "LDADDAW" [u32 acquire add] "LDADDLW" [u32 release add] "LDADDALW" [u32 seq_cst add]
+                  "LDADDX" [u64 relaxed add] "LDADDAX" [u64 acquire add] "LDADDLX" [u64 release add] "LDADDALX" [u64 seq_cst add]
+                  "LDEORB" [u8 relaxed xor] "LDEORAB" [u8 acquire xor] "LDEORLB" [u8 release xor] "LDEORALB" [u8 seq_cst xor]
+                  "LDEORH" [u16 relaxed xor] "LDEORAH" [u16 acquire xor] "LDEORLH" [u16 release xor] "LDEORALH" [u16 seq_cst xor]
+                  "LDEORW" [u32 relaxed xor] "LDEORAW" [u32 acquire xor] "LDEORLW" [u32 release xor] "LDEORALW" [u32 seq_cst xor]
+                  "LDEORX" [u64 relaxed xor] "LDEORAX" [u64 acquire xor] "LDEORLX" [u64 release xor] "LDEORALX" [u64 seq_cst xor]
+                  "LDSETB" [u8 relaxed or] "LDSETAB" [u8 acquire or] "LDSETLB" [u8 release or] "LDSETALB" [u8 seq_cst or]
+                  "LDSETH" [u16 relaxed or] "LDSETAH" [u16 acquire or] "LDSETLH" [u16 release or] "LDSETALH" [u16 seq_cst or]
+                  "LDSETW" [u32 relaxed or] "LDSETAW" [u32 acquire or] "LDSETLW" [u32 release or] "LDSETALW" [u32 seq_cst or]
+                  "LDSETX" [u64 relaxed or] "LDSETAX" [u64 acquire or] "LDSETLX" [u64 release or] "LDSETALX" [u64 seq_cst or]
+                  "SWPB" [u8 relaxed xchg] "SWPAB" [u8 acquire xchg] "SWPLB" [u8 release xchg] "SWPALB" [u8 seq_cst xchg]
+                  "SWPH" [u16 relaxed xchg] "SWPAH" [u16 acquire xchg] "SWPLH" [u16 release xchg] "SWPALH" [u16 seq_cst xchg]
+                  "SWPW" [u32 relaxed xchg] "SWPAW" [u32 acquire xchg] "SWPLW" [u32 release xchg] "SWPALW" [u32 seq_cst xchg]
+                  "SWPX" [u64 relaxed xchg] "SWPAX" [u64 acquire xchg] "SWPLX" [u64 release xchg] "SWPALX" [u64 seq_cst xchg]
+                  "LDSMAXB" [i8 relaxed max] "LDSMAXAB" [i8 acquire max] "LDSMAXLB" [i8 release max] "LDSMAXALB" [i8 seq_cst max]
+                  "LDSMAXH" [i16 relaxed max] "LDSMAXAH" [i16 acquire max] "LDSMAXLH" [i16 release max] "LDSMAXALH" [i16 seq_cst max]
+                  "LDSMAXW" [i32 relaxed max] "LDSMAXAW" [i32 acquire max] "LDSMAXLW" [i32 release max] "LDSMAXALW" [i32 seq_cst max]
+                  "LDSMAXX" [i64 relaxed max] "LDSMAXAX" [i64 acquire max] "LDSMAXLX" [i64 release max] "LDSMAXALX" [i64 seq_cst max]
+                  "LDSMINB" [i8 relaxed min] "LDSMINAB" [i8 acquire min] "LDSMINLB" [i8 release min] "LDSMINALB" [i8 seq_cst min]
+                  "LDSMINH" [i16 relaxed min] "LDSMINAH" [i16 acquire min] "LDSMINLH" [i16 release min] "LDSMINALH" [i16 seq_cst min]
+                  "LDSMINW" [i32 relaxed min] "LDSMINAW" [i32 acquire min] "LDSMINLW" [i32 release min] "LDSMINALW" [i32 seq_cst min]
+                  "LDSMINX" [i64 relaxed min] "LDSMINAX" [i64 acquire min] "LDSMINLX" [i64 release min] "LDSMINALX" [i64 seq_cst min]
+                  "LDUMAXB" [u8 relaxed max] "LDUMAXAB" [u8 acquire max] "LDUMAXLB" [u8 release max] "LDUMAXALB" [u8 seq_cst max]
+                  "LDUMAXH" [u16 relaxed max] "LDUMAXAH" [u16 acquire max] "LDUMAXLH" [u16 release max] "LDUMAXALH" [u16 seq_cst max]
+                  "LDUMAXW" [u32 relaxed max] "LDUMAXAW" [u32 acquire max] "LDUMAXLW" [u32 release max] "LDUMAXALW" [u32 seq_cst max]
+                  "LDUMAXX" [u64 relaxed max] "LDUMAXAX" [u64 acquire max] "LDUMAXLX" [u64 release max] "LDUMAXALX" [u64 seq_cst max]
+                  "LDUMINB" [u8 relaxed min] "LDUMINAB" [u8 acquire min] "LDUMINLB" [u8 release min] "LDUMINALB" [u8 seq_cst min]
+                  "LDUMINH" [u16 relaxed min] "LDUMINAH" [u16 acquire min] "LDUMINLH" [u16 release min] "LDUMINALH" [u16 seq_cst min]
+                  "LDUMINW" [u32 relaxed min] "LDUMINAW" [u32 acquire min] "LDUMINLW" [u32 release min] "LDUMINALW" [u32 seq_cst min]
+                  "LDUMINX" [u64 relaxed min] "LDUMINAX" [u64 acquire min] "LDUMINLX" [u64 release min] "LDUMINALX" [u64 seq_cst min]} [t s b]
+        (let o (rmw op T O b s)) (set t (zx T o)))
+  (rows [T O] {"LDCLRB" [u8 relaxed] "LDCLRAB" [u8 acquire] "LDCLRLB" [u8 release] "LDCLRALB" [u8 seq_cst]
+               "LDCLRH" [u16 relaxed] "LDCLRAH" [u16 acquire] "LDCLRLH" [u16 release] "LDCLRALH" [u16 seq_cst]
+               "LDCLRW" [u32 relaxed] "LDCLRAW" [u32 acquire] "LDCLRLW" [u32 release] "LDCLRALW" [u32 seq_cst]
+               "LDCLRX" [u64 relaxed] "LDCLRAX" [u64 acquire] "LDCLRLX" [u64 release] "LDCLRALX" [u64 seq_cst]} [t s b]
+        (let o (rmw and T O b (not T s))) (set t o))
+  (rows [T O] {"CASB" [u8 relaxed] "CASAB" [u8 acquire] "CASLB" [u8 release] "CASALB" [u8 seq_cst]
+               "CASH" [u16 relaxed] "CASAH" [u16 acquire] "CASLH" [u16 release] "CASALH" [u16 seq_cst]
+               "CASW" [u32 relaxed] "CASAW" [u32 acquire] "CASLW" [u32 release] "CASALW" [u32 seq_cst]
+               "CASX" [u64 relaxed] "CASAX" [u64 acquire] "CASLX" [u64 release] "CASALX" [u64 seq_cst]} [out s t b]
+        (let o (cas T O b s t)) (set out o))
+
+  ;; ---- barriers and hints: a DMB or DSB of loads is an acquire fence, of stores a release one (stronger than they need), else full
+  (row ["DMB" "DSB"] [1] (fence acquire))
+  (row ["DMB" "DSB"] [5] (fence acquire))
+  (row ["DMB" "DSB"] [9] (fence acquire))
+  (row ["DMB" "DSB"] [13] (fence acquire))
+  (row ["DMB" "DSB"] [2] (fence release))
+  (row ["DMB" "DSB"] [6] (fence release))
+  (row ["DMB" "DSB"] [10] (fence release))
+  (row ["DMB" "DSB"] [14] (fence release))
+  (row ["DMB" "DSB"] [_] (fence seq_cst))
+  (row ["ISB"] [_])
+  (row ["NOP"] [])
+  (row ["HINT"] [_])
+
+  ;; ---- branches: their operand :target, or a register
+  (row ["B"] [to] (goto to))
+  (row ["BL"] [to] (set LR next) (call to))
+  (row ["Bcc"] [c to] (br (cc c) to))
+  (rows [T] {"CBZW" [u32] "CBZX" [u64]} [r to] (br (eq T r 0) to))
+  (rows [T] {"CBNZW" [u32] "CBNZX" [u64]} [r to] (br (ne T r 0) to))
+  (row ["TBZW" "TBZX"] [r k to] (br (eq u64 (bit r k) 0) to))
+  (row ["TBNZW" "TBNZX"] [r k to] (br (ne u64 (bit r k) 0) to))
+  (row ["BR"] [a] (goto a))
+  ;; the target is read before LR is written: blr x30 goes where x30 was
+  (row ["BLR"] [a] (set LR next) (call a))
+  (row ["RET"] [a] (ret a))
+
+  ;; ---- the system: NZCV and TPIDR_EL0 by their numbers; FPCR and FPSR refused by name (the default rounding mode alone, no flags)
+  (row ["MRS"] [d 55824] (set d (or u64 (or u64 (shl u64 N 31) (shl u64 Z 30)) (or u64 (shl u64 C 29) (shl u64 V 28)))))
+  (row ["MSR"] [55824 a] (set N (bit a 31)) (set Z (bit a 30)) (set C (bit a 29)) (set V (bit a 28)))
+  (row ["MRS"] [d 56962] (set d TPIDR_EL0))
+  (row ["MSR"] [56962 a] (set TPIDR_EL0 a))
+  (row ["MRS"] [_ 55840] (refuse "FPCR: the default rounding mode alone"))
+  (row ["MSR"] [55840 _] (refuse "FPCR: the default rounding mode alone"))
+  (row ["MRS"] [_ 55841] (refuse "FPSR: no exception flags are held"))
+  (row ["MSR"] [55841 _] (refuse "FPSR: no exception flags are held"))
+  (row ["SVC"] [_] (refuse "a system call"))
+  (row ["BRK"] [_] (trap 1 "a breakpoint"))
+  (row ["UDF"] [_] (trap 1 "an undefined instruction"))]}
