@@ -2179,3 +2179,21 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Two non-authors' findings** are cured: the kept check had held only a count of programs, so that ten of eleven refused would have passed. The same question was asked of the other kept checks; one more (passes-diff-1223) had the fault and is being cured.
 - **Open, a known row:** a member class's `isSynthetic` where its two flags differ, until the runtime's own is cured with jrt-init-cause-1223 in the window before the next build.
 - **Owed at the final proofs:** jvm-eval whole with its controls, java-check's interpreted level and the kept check on a built executable, j2g's edge.
+
+## 2026-12-23 16:17 UTC: Random programs of Scheme, OCaml, Python, JS and Haskell against their own hosts, second round (managed-diff-2-1223)
+
+- **Kept now:** 1,591 generated programs with their hosts' outputs (Chez, ocamlc, CPython, V8, GHC at their pins) in test/core/diff/managed/host; `bin/core-kernel managed-diff host` runs them on our own crops and on the core's roads without any host, four steps of the full gate and one of the oracle tier. New generators for the parts of each language the first round did not write.
+- **What differed was in the fronts, silent in most, and is cured:** Scheme's two readers took `[1 2)` for `(1 2)`, where Chez refuses a list closed by the other bracket; si's port stayed broken after one. OCaml's integer literals past their type's range gave wrong values or a crash, `0x` alone was 0, `1.5l` was 1.5, the pattern `1 .. 3` crashed: each is read, or refused with ocamlc's words, by ocamlc's own rule. Haskell's front took a module that its reader refuses for an empty one and called it done.
+- **The core's roads** (evaluator and compiled) equalled the crops' own on all programs, 2,240 more generated ones among them; none was refused.
+- **Read by a non-author,** who ran all five hosts again (1,591 equal), held 893 OCaml literals and 29 Scheme texts to the hosts, and planted three faults, all caught. Judged at the join: the kept programs of Scheme, OCaml, Python and JS on our side; the author's compile check of the five changed namespaces.
+- **Decisions, built as recommended, not ruled by the user:** Haskell's steps are in the full gate as heavy ones (MD-4); the record keeps the outputs and the programs' hash (MD-5); Chez is held under si's order of operands (MD-6).
+- **Limits, named:** a caught built-in exception is compared by its class, not by its text; after some malformed texts si's port goes on elsewhere than Chez's.
+- **Owed at the final proofs:** repr-scheme's check and roundtrip, `bin/si check`, `bin/oi check`, `bin/hsi check` whole (rows that failed may change their class); V8's record by hand.
+- **One line of today's C++ landing corrected with it** (cpp-forms-1223): the digest of the sample conversion-ranks.cpp was taken under the file's old name, which the forms carry; `bin/cppi codegen-gen` failed on it.
+
+## 2026-12-23 16:17 UTC: OCaml's typer: an abbreviation expanded at its own level; rows and failed attempts as OCaml has them (oi-unify-1223)
+
+- **The fault:** the typer expanded a type's abbreviation at the level of the place where it stood, not at the type's own. A class whose variable's type names the class's parameter lost that parameter: a right program of the testsuite (mixin2) stopped with an internal error, and wrong programs were accepted, a string printed from an int among them.
+- **Cured after ctype.ml:** the level, the rows given back when a unification fails, twelve places where an inner failure escaped as a crash; a method named twice in an object type.
+- **Judged:** the stdlib's 71 units as before byte for byte, the 79 typer samples, 45 of the testsuite's programs, fifteen new rows, twelve of them programs that must be refused; a non-author held 177 programs to ocamlc: 11 verdicts corrected, none lost, and found the same fault in the case beside it, cured with three rows.
+- **To follow, oi-typer-1223:** what the reader found beside it (a functor's classes, named type variables, class signatures, types that leave their scope).
