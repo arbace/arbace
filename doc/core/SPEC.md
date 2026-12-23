@@ -30102,8 +30102,10 @@ it; a register its record by name).
   | LDXRH | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 135 |
   | LDAXRW | 0 | 0 | 0 | 0 | 0 | 0 | 135 | 135 |
   | LDXRX, STXRX, LDARX, CASX | 0 | 0 | 0 | 0 | 0 | 135 | 135 | 135 |
-- **Refused by name**: `svc`, and MRS and MSR of FPCR and FPSR (the default rounding mode alone, no exception flags: §45's rule for all
-  three sets). A system register other than NZCV and TPIDR_EL0 has no row, so it is refused.
+- **Refused by name**: `svc`, MSR of FPCR and FPSR, and MRS of FPSR (the default rounding mode alone, no exception flags: §45's rule
+  for all three sets). **MRS of FPCR reads 0** (CRS23-A8-B21, §47.9): as long as every MSR of FPCR is refused by name, no lowered program
+  can hold another value than the 0 Linux starts it with; the day MSR of FPCR is lowered, that row must read the cell. A system register
+  other than NZCV, TPIDR_EL0, DCZID_EL0 and FPCR has no row, so it is refused.
 
 ### 47.2 How the rows read
 
@@ -30204,7 +30206,7 @@ host, 2.1 GiB).
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
 | CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run (**superseded by A8b, §47.7**: `run` holds one thread's reservation and the pairs are judged) | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
-| CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
+| CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) (**amended by B21, §47.9**: MRS of FPCR reads 0) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
 | CRS23-A8-B8 | frint's directed modes written with `rint` and exact sums (`floor`, `trunc`, `away` in the table's definitions) | float words of A8's own | A8 defines no float word; below 2^52 (2^23) where they differ the sums are exact |
 | CRS23-A8-B9 | fcmpe as fcmp | a row that raises on a quiet NaN | no flags are held, so the two leave the same state |
 | CRS23-A8-B10 | Q0 to Q31 whole are cells, D and S views of them that clear the rest | D cells alone | a scalar write clears bits 64 to 127, and the judge sees all 128 |
@@ -30265,7 +30267,8 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
   - Failing first: without the arm the run ends with 132, "a jump to an address that is no function's at 0x0". The ldrh table's -2
     read without the add's sign (0xfffe) ended the same way. The control is `:differences-unread`, the same mutant as amd64's.
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
-  convention is taken for granted), FPCR read (`mach-arm64-fpcr.s`, the table's refusal), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
+  convention is taken for granted), FPCR written beside a read (`mach-arm64-fpcr-set.s`, since CRS23-A8-B21; `mach-arm64-fpcr.s` reads 0 and
+  passes, exit 7), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
   no row for the operands [3 7 14 1 X0]").
 - **Controls**, each found where it names: a number changed in the unit (`ubfx`'s, "fields x9"), a W write that keeps the upper half
   (W3's view, "fields x3"), values read after the instruction (the lowering's `:no-before`: the driver's `blr x30`, which sets LR, goes to
@@ -30574,7 +30577,18 @@ Controls (`arbace.kernel.asm.arm64-judge`), each caught:
 - `high-clears`: fmov to the upper half clearing the lower;
 - `ins-lane0`: ins into lane 0 whatever the index.
 
-MRS and MSR of FPCR and FPSR stay refused by name (§47.1, a ruling).
+MRS of FPCR reads 0, and MSR of FPCR and FPSR and MRS of FPSR stay refused by name (§47.1). FPCR's reading came from main on 2026-12-23,
+built as recommended and not ruled by the user. It is exact, not an approximation: as long as every MSR of FPCR is refused, no lowered
+program can hold a value other than the 0 Linux starts it with. libgcc's soft float (`__multf3`, `__addtf3`, ...) reads FPCR before each
+operation on long double, and every printf of %f, %e and %g goes through it. Its checks:
+- `mach-arm64-fpcr.s` exits with FPCR + 7, as on the processor;
+- `mach-arm64-fpcr-set.s`, an msr beside a reader, is refused by name;
+- the flat route's control "FPCR read as 1" ends with 8;
+- the judge's `fpcr-upward` (0x400000) is caught by the processor's states.
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8-B21 | MRS of FPCR is 0; MSR of FPCR stays refused. This amends B7, where both were refused | FPCR's fields as cells | while no write is lowered, 0 is the only value a program can find; the day MSR is lowered, the row reads the cell |
 
 The census's stubs: a symbol that the member lacks, reached by no branch or call relocation, is a datum in .data. It is 8 bytes aligned to
 8, or 16 aligned to 16 when a 16-byte access reaches it; every other stub is a function's `ret`. Before this, 10 members failed to link,
