@@ -223,55 +223,114 @@ struct r28 {char a; long b; short c:9; long d:40;};
 #pragma pack(pop)
 #pragma pack(pop)
 #pragma pack()
-struct r29 {char a;
+#pragma pack(push,4,nm)
+#pragma pack(1)
+#pragma pack(pop,nm)
+struct r29 {char a; long b; short c:9; long d:40;};
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack()
+#pragma pack(1)
+#pragma pack(push,4,nm)
+struct r30 {char a; long b; short c:9; long d:40;};
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack()
+#pragma pack(0b100)
+struct r31 {char a; long b; short c:9; long d:40;};
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack()
+#pragma pack(2wb)
+struct r32 {char a; long b; short c:9; long d:40;};
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack()
+#pragma pack(0b1'0)
+struct r33 {char a; long b; short c:9; long d:40;};
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack()
+#pragma pack(18446744073709551617)
+struct r34 {char a; long b; short c:9; long d:40;};
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack()
+#pragma pack(4294967298)
+struct r35 {char a; long b; short c:9; long d:40;};
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack()
+#pragma pack(2)
+#pragma pack(4.0)
+struct r36 {char a; long b; short c:9; long d:40;};
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack()
+#pragma pack(2)
+#pragma pack(push,4,4)
+struct r37 {char a; long b; short c:9; long d:40;};
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack(pop)
+#pragma pack()
+struct r38 {char a;
 #pragma pack(1)
 long b;};
-struct r30 {char a; long b;};
+struct r39 {char a; long b;};
 #pragma pack()
-struct r31 {char a; long b;
+struct r40 {char a; long b;
 #pragma pack(2)
 };
-struct r32 {char a; long b;};
+struct r41 {char a; long b;};
 #pragma pack()
-struct r33 {
+struct r42 {
 #pragma pack(2)
 char a; long b;};
-struct r34 {char a; long b;};
+struct r43 {char a; long b;};
 #pragma pack()
-struct r35 {char a; struct {char x;
+struct r44 {char a; struct {char x;
 #pragma pack(1)
 long y;} i; long z;
 #pragma pack(4)
 };
-struct r36 {char a; long b;};
+struct r45 {char a; long b;};
 #pragma pack()
-struct r37 {char a; union {char x;
+struct r46 {char a; union {char x;
 #pragma pack(push,1)
 long y;
 #pragma pack(pop)
 } i; long z;};
-struct r38 {char a; long b;};
+struct r47 {char a; long b;};
 #pragma pack()
-struct r39 {char a; long b:40;
+struct r48 {char a; long b:40;
 #pragma pack(1)
 int c:30; char d;};
-struct r40 {char a; long b;};
+struct r49 {char a; long b;};
 #pragma pack()
-struct r41 {char a; A16 f:2;};
-struct r42 {char a; A4 f:8; char b;};
-struct r43 {char a; A16 :3; char b;};
-struct r44 {int a:20; A8 f:9; A8 g:9;};
-struct r45 {char a; A8 f:32; char b;};
-struct r46 {int a; A8 f:32; char b;};
-struct r47 {short a; H8 f:16; H8 g:3; H8 h:16;};
-struct r48 {char a; L16 f:64; L16 g:5; L16 h:64;};
-struct r49 {char a; A16 f:7; A16 g:7; char b;};
-struct r50 {char a; A16 f:2 __attribute__((packed)); char b;};
-struct r51 {char a; A16 :0; char b;};
-struct r52 {A4 a:3; A4 b:3; A4 c:8;};
-struct r53 {char a; A8 f:16; char b;};
-struct r54 {char a, a2; A8 f:16; A8 g:16; char b;};
-struct r55 {int a; L16 f:32; L16 g:33;};
+struct r50 {char a; A16 f:2;};
+struct r51 {char a; A4 f:8; char b;};
+struct r52 {char a; A16 :3; char b;};
+struct r53 {int a:20; A8 f:9; A8 g:9;};
+struct r54 {char a; A8 f:32; char b;};
+struct r55 {int a; A8 f:32; char b;};
+struct r56 {short a; H8 f:16; H8 g:3; H8 h:16;};
+struct r57 {char a; L16 f:64; L16 g:5; L16 h:64;};
+struct r58 {char a; A16 f:7; A16 g:7; char b;};
+struct r59 {char a; A16 f:2 __attribute__((packed)); char b;};
+struct r60 {char a; A16 :0; char b;};
+struct r61 {A4 a:3; A4 b:3; A4 c:8;};
+struct r62 {char a; A8 f:16; char b;};
+struct r63 {char a, a2; A8 f:16; A8 g:16; char b;};
+struct r64 {int a; L16 f:32; L16 g:33;};
 
 int main(void) {
   int bad = 0;
@@ -305,35 +364,44 @@ int main(void) {
   W(26, 24, 8);
   W(27, 24, 8);
   W(28, 24, 8);
-  W(29, 9, 1);
-  W(30, 9, 1);
-  W(31, 10, 2);
-  W(32, 10, 2);
-  W(33, 10, 2);
-  W(34, 10, 2);
-  W(35, 20, 4);
-  W(36, 12, 4);
-  W(37, 24, 8);
-  W(38, 16, 8);
-  W(39, 11, 1);
-  W(40, 9, 1);
-  W(41, 32, 16);
-  W(42, 4, 4);
-  W(43, 18, 1);
-  W(44, 24, 8);
-  W(45, 16, 8);
-  W(46, 16, 8);
-  W(47, 24, 8);
-  W(48, 64, 16);
-  W(49, 48, 16);
-  W(50, 3, 1);
-  W(51, 17, 1);
-  W(52, 12, 4);
-  W(53, 16, 8);
-  W(54, 8, 8);
-  W(55, 32, 16);
+  W(29, 24, 8);
+  W(30, 20, 4);
+  W(31, 20, 4);
+  W(32, 18, 2);
+  W(33, 18, 2);
+  W(34, 16, 1);
+  W(35, 18, 2);
+  W(36, 18, 2);
+  W(37, 18, 2);
+  W(38, 9, 1);
+  W(39, 9, 1);
+  W(40, 10, 2);
+  W(41, 10, 2);
+  W(42, 10, 2);
+  W(43, 10, 2);
+  W(44, 20, 4);
+  W(45, 12, 4);
+  W(46, 24, 8);
+  W(47, 16, 8);
+  W(48, 11, 1);
+  W(49, 9, 1);
+  W(50, 32, 16);
+  W(51, 4, 4);
+  W(52, 18, 1);
+  W(53, 24, 8);
+  W(54, 16, 8);
+  W(55, 16, 8);
+  W(56, 24, 8);
+  W(57, 64, 16);
+  W(58, 48, 16);
+  W(59, 3, 1);
+  W(60, 17, 1);
+  W(61, 12, 4);
+  W(62, 16, 8);
+  W(63, 8, 8);
+  W(64, 32, 16);
   /* a value where the layout puts it */
-  struct r44 v = {0};
+  struct r53 v = {0};
   v.f = 1, v.g = -2;
   bad += ((unsigned char *)&v)[8] != 1 || ((unsigned char *)&v)[16] != 0xfe;
   return bad;
