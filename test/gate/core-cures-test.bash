@@ -24,7 +24,7 @@
 #  K1 (sealed-read-1223) core-kernel flat-build: a source written during the build is refused, never kept under the key asked before it
 #  N  (judges-named-1223, SPEC.md §37.7) a run that names items fails for each name it did not judge, by that name: c_list --only
 #     (the plan), llvm --only, wasm_scripts (.., absolute, a script the testsuite lacks), asm-flat-real --only, bound-diff of no seed,
-#     no family or a family of none
+#     no family or a family of none, flat-diff of a family of none or of no program
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -371,6 +371,26 @@ bdiff --families scalar --seeds 1 && no "N5: bound-diff --families scalar passed
          || no "N5: bound-diff --families scalar: $(tail -1 "$t/bd.out")"; }
 grep -q '^\[ "\$nprog" -gt 0 \] || { echo "   FAIL bound-diff: no program judged' "$here/bin/lib/core/bound-diff" \
   && ok "N5: bound-diff fails a run that judged no program" || no "N5: bound-diff passes a run of no program"
+
+# N6 flat-diff's family (fd_family, fd_verdict) on stubs: the generator, the roads and the judge stubs; a generator that wrote no list
+# (a family of none) fails by the family's name, a list of no program (--count 0) fails, one raised program judged passes
+fdw=$t/fd; mkdir -p "$fdw"
+fdfam() { # MODE FAMILY: fd_family of FAMILY, the generator's MODE none (no list, status 1), empty (an empty list) or one; output in $t/fd.out
+  ( eval "$(fn fd_family "$here/bin/lib/core/flat-diff")"; eval "$(fn fd_verdict "$here/bin/lib/core/flat-diff")"
+    fd_tool() { case $1:$FD_MODE in gen:none) echo "flat-diff: no family $2"; return 1 ;; gen:empty) : > "$5/list.tsv" ;;
+                  gen:one) printf '%s-0\ta.nodes\ta.core\t0\n' "$2" > "$5/list.tsv" ;; esac; }
+    fd_make() { :; }; fd_steps() { :; }; fd_judge() { : > "$1/faults.tsv"; : > "$1/refused.tsv"; echo 8 > "$1/eval.ref"; }
+    fd_roads() { awk -F'\t' 'NF == 4' "$1/g/list.tsv" > "$1/raised.tsv" 2> /dev/null; }
+    base=$fdw from=0 count=1 roads=ci,eval keep=1 FD_MODE=$1; fd_family "$2" ) > "$t/fd.out" 2>&1
+}
+fdfam one int && grep -q '^flat-diff int 0..0: 1 programs' "$t/fd.out" && ok "N6: flat-diff of a family with a program judged passes" \
+  || no "N6: flat-diff of one program: $(tail -2 "$t/fd.out")"
+fdfam none nosuch && no "N6: flat-diff --family of none passed: $(tail -2 "$t/fd.out")" \
+  || { grep -q '^   FAIL flat-diff nosuch: the generator wrote no list of seeds: flat-diff: no family nosuch' "$t/fd.out" \
+         && ok "N6: flat-diff --family of none fails by the family's name" || no "N6: flat-diff --family of none, not by name: $(tail -2 "$t/fd.out")"; }
+fdfam empty int && no "N6: flat-diff of no program passed: $(tail -2 "$t/fd.out")" \
+  || { grep -q '^   FAIL flat-diff int 0..0: no program judged' "$t/fd.out" && ok "N6: flat-diff of no program judged fails" \
+         || no "N6: flat-diff of no program, not by name: $(tail -2 "$t/fd.out")"; }
 
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail

@@ -30351,13 +30351,17 @@ The cures, built as recommended, not ruled by the user:
   sweep's `mach-arm64-nosuchprogram`). `unsampled-problem` plants one.
 - **asm-flat-real --only**: a name of no case of CASES fails by name.
 - **bound-diff**: `--seeds` naming no seed (`2-1`), `--families` naming none or a family that does not exist, are refused by
-  name before anything is made; a run that judged no program fails. flat-diff's families after the merge of 6475429402:
-  see the journal's entry. passes-diff already failed a run of no text and a route with no row.
+  name before anything is made; a run that judged no program fails.
+- **flat-diff** (§54): a family whose generator wrote no list of seeds (a family of none: the generator throws, and the run went
+  on and passed with "0 programs ... 0 faults") fails by the family's name, and a family of no program judged (`--count 0`)
+  fails. Its seeds the generator did not raise were already faults by name.
+- **passes-diff** (§34.14) already held the rule: each text of LIST and each route has its row or a fault by name (a unit
+  missing, `no row`, the passes' tool ending otherwise), and a run of no text fails.
 - **mlir-flat run LIST**: a line whose file is missing fails by name before anything is built, and a list of none fails.
   It ended in a FileNotFoundException.
 
-Each probe is a row that fails at 901c0d2442's code. The shell ones are in test/gate/core-cures-test.bash's N, on stubs. The
-judges' own are among their controls.
+Each probe is a row that fails at 901c0d2442's code (flat-diff's at 6475429402's, where it landed). The shell ones are in
+test/gate/core-cures-test.bash's N, on stubs. The judges' own are among their controls.
 
 ## 38. Provenance across the stages (core-prov-1222)
 
