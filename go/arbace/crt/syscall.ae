@@ -2810,7 +2810,11 @@ handler run at the call's end. EINVAL for a size other than 8 or a bad timespec.
   (when (!= act 0)
     (let [b (.R (.-M s) act 32)]
       (range [i (aget (.-actions s) sig)]
-        (aset (aget (.-actions s) sig) i (.Uint64 binary/LittleEndian (subslice b (* 8 i)))))))
+        (aset (aget (.-actions s) sig) i (.Uint64 binary/LittleEndian (subslice b (* 8 i))))))
+    ;; an action that ignores it discards the signal pending, the process's and every thread's (Linux's do_sigaction, the reading's O2)
+    (let [h (aget (aget (.-actions s) sig) 0)]
+      (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
+        (.discard s (<< (conv uint64 1) (- sig 1))))))
 
 
   0)
@@ -2971,16 +2975,35 @@ the sender and left the target's read waiting).
 (go/const "SA_RESETHAND (asm-generic/signal-defs.h): the action is SIG_DFL again once a signal is delivered to the handler.\n"
   [^{:val 2147483648} saResetHand 0x80000000])
 
+(go/const "SA_NODEFER (asm-generic/signal-defs.h): the signal is not blocked while its handler runs.\n"
+  [^{:val 1073741824} saNoDefer 0x40000000])
+
 ^{:go/end 1016} (go/func ignoredByDefault ^bool [^int sig] (or (== sig SIGCHLD) (== sig sigURG) (== sig sigWINCH)))
 
-^{:go/end 1042} (go/method deliver [^{:tag (* Sys)} s ^int sig]
+^{:go/end 1042} (go/method deliver "deliver gives sig its action; a handler's as Linux's handle_signal and sigreturn (crt-signals-1223, the reading's
+F1, O1, O3): sa_mask and sig itself (not under SA_NODEFER) blocked while it runs, its action SIG_DFL again under SA_RESETHAND; the
+pending signals that mask leaves deliverable delivered first, before the handler runs (the kernel sets up each frame on top of the
+last: the highest runs first); at the handler's return the mask before it again (rt_sigreturn's), the pending signals it unblocks
+delivered. A handler left by a panic (longjmp, exit) leaves the mask as it was, as longjmp does on Linux.
+" [^{:tag (* Sys)} s ^int sig]
   (let [h (aget (aget (.-actions s) sig) 0)]
     (switch
       (case [(== h 1)]
         (return))
       (case [(and (!= h 0) (!= sig SIGKILL) (!= sig sigSTOP))]
         (when (!= (.-Handler s) nil)
-          (let [ran false]
+          (let [ran false
+                old (.-mask s)
+                flags (aget (aget (.-actions s) sig) 1)
+                add (aget (aget (.-actions s) sig) 3)]
+            (when (== (bit-and flags saNoDefer) 0)
+              (set! add bit-or (<< (conv uint64 1) (- sig 1))))
+            (when (!= (bit-and flags saResetHand) 0)
+              (aset (aget (.-actions s) sig) 0 0)
+              (aset (aget (.-actions s) sig) 1 (bit-and-not flags saResetHand)))
+            (set! (.-mask s) (bit-and-not (bit-or old add) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
+            (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+              (.deliverPending s))
             (^{:go/end 1033} (fn []
                 (defer (^{:go/end 1031} (fn []
                       (when [r (recover)] (!= r nil)
@@ -2989,8 +3012,12 @@ the sender and left the target's read waiting).
 
                 (set! ran ((.-Handler s) sig h))))
 
+            (set! (.-mask s) old)
             (when ran
-              (.handled s sig)
+              (.handled s sig))
+            (when (!= (bit-and-not (.pendingHere s) old) 0)
+              (.deliverPending s))
+            (when ran
               (return)))))
 
 
