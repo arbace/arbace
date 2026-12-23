@@ -10081,6 +10081,9 @@
           :else (cast-node e :noop to)))
       (and (abi/ptr? to) (abi/integral? from) explicit?) (cast-node e :int->ptr to)
       (and (abi/integral? to) (abi/ptr? from) explicit?) (cast-node e :ptr->int to)
+      ;; (cpp-diff-1223, the code generator: [expr.reinterpret.cast]/4, std::nullptr_t to an integer as (void *)0 is)
+      (and (not (checking?)) explicit? (abi/integral? to) (= :nullptr (abi/bn from)))
+      (cast-node {:op :comma :l e :r {:op :null :ty (abi/ptr abi/void) :cat :pr} :ty (abi/ptr abi/void) :cat :pr} :ptr->int to)
       (and (abi/ptr? to) (= :nullptr (abi/bn from))) {:op :null :ty to :cat :pr}
       ;; (CX12, the checker: two pointers to member functions of one class whose types differ only in the member
       ;; function's qualifiers, [conv.mem]/2 converts neither way: clang's err_typecheck_convert_incompatible)
@@ -10143,6 +10146,8 @@
                   (not (and (abi/standard-floating (abi/bn from)) (abi/standard-floating (abi/bn to))))
                   (let [c (abi/fp-rank-cmp to from)] (or (nil? c) (neg? (long c))))))))
 
+(declare similar-merge composite-mptr qual-conv? arr-push-cv)
+
 (defn- std-rank
   "The rank of the standard conversion from the prvalue type `from` (expression e) to the non-reference type `to`, or nil."
   [e from to]
@@ -10174,6 +10179,7 @@
           (and (checking?) (abi/fn? ft) (:nx ft) (= (dissoc ft :nx) (dissoc tt :nx))) 0
           (and (abi/void? tt) (or (:c tt) (not (:c ft)))) 2
           (and (class-id ft) (class-id tt) (abi/derived-from? (class-id ft) (class-id tt)) (or (:c tt) (not (:c ft)))) 2
+          (and (not (checking?)) (qual-conv? ft tt)) 0 ; (of several levels, of an array's elements: cpp-diff-1223)
           :else nil))
       (and (abi/mptr? to) (null-constant? e)) 2
       (and (abi/mptr? to) (abi/mptr? from) (= (:to from) (:to to)) (abi/derived-from? (:cls to) (:cls from))) 2
@@ -10182,6 +10188,8 @@
            (or (= (:cls to) (:cls from)) (abi/derived-from? (:cls to) (:cls from))))
       (if (= (:cls to) (:cls from)) 0 2)
       (and (= :bool (abi/bn to)) (abi/mptr? from)) 2
+      ;; (cpp-diff-1223, the code generator: qualifiers gained by the member's type, noexcept lost by a function's)
+      (and (not (checking?)) (abi/mptr? to) (abi/mptr? from) (= (composite-mptr from to) to)) (if (= (:cls to) (:cls from)) 0 2)
       :else nil)))
 
 (defn- merge-cv "`t` with the qualifiers of `a` and `b`." [t a b]
@@ -10196,7 +10204,14 @@
           (and (abi/ptr? ua) (abi/ptr? ub))
           (when-let [m (similar-merge (:to ua) (:to ub))]
             (cond-> (merge-cv (assoc ua :to m) a b) (or (not= m (:to ua)) (not= m (:to ub))) (assoc :c true)))
+          ;; (arrays: the elements', an unknown bound the merged one's, [conv.qual]/3)
+          (and (abi/arr? ua) (abi/arr? ub) (or (= (:n ua) (:n ub)) (nil? (:n ua)) (nil? (:n ub))))
+          (let [a (arr-push-cv a) b (arr-push-cv b)]
+            (when-let [m (similar-merge (:of a) (:of b))] (assoc (if (nil? (:n a)) a b) :of m)))
           :else nil)))
+
+(defn- qual-conv? "Whether a pointee or a member's type `ft` becomes `tt` by a qualification conversion, [conv.qual]/3." [ft tt]
+  (when-let [m (similar-merge ft tt)] (= m (arr-push-cv tt))))
 
 (defn- composite-ptr
   "cpp-diff-1223: the composite pointer type of two pointer types ([expr.type]/4): one to void, one's class derived from the other's,
@@ -10209,6 +10224,63 @@
           (and cx cy (abi/derived-from? cx cy)) (abi/ptr (merge-cv y x y))
           (and cx cy (abi/derived-from? cy cx)) (abi/ptr (merge-cv x x y))
           :else nil)))
+
+(defn- composite-mptr
+  "cpp-diff-1223: the composite type of two pointer to member types ([expr.type]/4): of the derived class of the two, its member type the
+  similar ones' merged, a function's without noexcept unless both have it; nil for none."
+  [a b]
+  (let [a (abi/unq a) b (abi/unq b) x (:to a) y (:to b)
+        d (cond (or (= (:cls a) (:cls b)) (abi/derived-from? (:cls a) (:cls b))) a (abi/derived-from? (:cls b) (:cls a)) b)
+        m (if (abi/fn? x) (cond (= x y) x (= (dissoc x :nx) (dissoc y :nx)) (dissoc x :nx)) (when-not (abi/fn? y) (similar-merge x y)))]
+    (when (and d m) (assoc d :to m))))
+
+(defn- mptr-related? "Whether two pointer to member types have a composite one." [a b] (some? (composite-mptr a b)))
+
+(defn- requirement-conv!
+  "cpp-diff-1223, the code generator: in a requirement's expression, the implicit conversion of the scalar expression `e` to the scalar
+  type `tt` ([conv]), refused where there is none."
+  [e tt]
+  (when (and *in-requirement* (not (checking?)) (map? e) (map? (:ty e)))
+    (let [e (rv e) ft (abi/unq (:ty e)) tt (abi/unq tt) sc? #(or (abi/arith? %) (abi/enum? %) (abi/ptr? %) (abi/mptr? %) (= :nullptr (abi/bn %)))]
+      (when (and (sc? ft) (sc? tt) (not= ft tt)
+                 (not (std-rank e ft tt))
+                 (not (and (= :nullptr (abi/bn tt)) (null-constant? e))))
+        (fail :conversion "no implicit conversion in a requirement")))))
+
+(defn- requirement-cast!
+  "cpp-diff-1223, the code generator: in a requirement's expression, the cast of the class `kind` (a node's) of the scalar expression `e`
+  to the scalar type `t`, refused where [expr.static.cast], [expr.reinterpret.cast], [expr.const.cast] or [expr.cast] has none."
+  [kind t e]
+  (when (and *in-requirement* (not (checking?)) (map? e) (map? (:ty e)) (not (abi/class? (abi/unq (:ty e)))) (not (abi/ref? t)))
+    (let [e (rv e) ft (abi/unq (:ty e)) tt (abi/unq t)
+          null? (fn [t] (= :nullptr (abi/bn t))) num? (fn [t] (or (abi/arith? t) (abi/enum? t))) int? (fn [t] (and (num? t) (not (abi/floating? t))))
+          sc? #(or (num? %) (abi/ptr? %) (abi/mptr? %) (null? %))
+          fnp? (fn [t] (and (or (abi/ptr? t) (abi/mptr? t)) (abi/fn? (abi/unq (:to t)))))
+          keeps? (fn [a b] (and (or (:c b) (not (:c a))) (or (:v b) (not (:v a))))) ; (casts no qualifier of the pointee away)
+          implicit? (fn [] (try (requirement-conv! e tt) true (catch arbace.lang.ExceptionInfo _ false)))
+          static? (fn [cv?]
+                    (or (= ft tt) (and (num? ft) (num? tt)) (and (not (num? ft)) (= :bool (abi/bn tt)))
+                        (and (not (and (num? ft) (abi/enum? tt))) (implicit?))
+                        (and (abi/ptr? ft) (abi/ptr? tt) (or cv? (keeps? (:to ft) (:to tt)))
+                             (or (= (abi/unq (:to ft)) (abi/unq (:to tt)))
+                                 (and (not (fnp? ft)) (not (fnp? tt)) (or (abi/void? (abi/unq (:to ft))) (abi/void? (abi/unq (:to tt)))))
+                                 (and (class-id (:to ft)) (class-id (:to tt))
+                                      (or (abi/derived-from? (class-id (:to ft)) (class-id (:to tt))) (abi/derived-from? (class-id (:to tt)) (class-id (:to ft)))))))
+                        (and (abi/mptr? ft) (abi/mptr? tt) (mptr-related? ft tt) (or cv? (fnp? ft) (keeps? (:to ft) (:to tt))))))
+          re? (fn [cv?]
+                (or (and (= ft tt) (not (null? ft)) (not (abi/floating? ft)))
+                    (and (or (abi/ptr? ft) (null? ft)) (int? tt) (not= :bool (abi/bn tt)) (>= (long (abi/size-of tt)) 8))
+                    (and (int? ft) (abi/ptr? tt))
+                    (and (abi/ptr? ft) (abi/ptr? tt) (or cv? (fnp? ft) (fnp? tt) (keeps? (:to ft) (:to tt))))
+                    (and (abi/mptr? ft) (abi/mptr? tt) (= (boolean (fnp? ft)) (boolean (fnp? tt))) (or cv? (fnp? ft) (keeps? (:to ft) (:to tt))))))]
+      (when (and (sc? ft) (sc? tt)
+                 (not (case kind
+                        "CXXStaticCastExpr" (static? false)
+                        "CXXReinterpretCastExpr" (re? false)
+                        "CXXConstCastExpr" (or (and (abi/ptr? ft) (abi/ptr? tt) (not (fnp? ft)) (some? (similar-merge (:to ft) (:to tt))))
+                                               (and (abi/mptr? ft) (abi/mptr? tt) (not (fnp? ft)) (= (:cls ft) (:cls tt)) (some? (similar-merge (:to ft) (:to tt)))))
+                        (or (static? true) (re? true)))))
+        (fail :conversion "no such cast in a requirement")))))
 
 (defn- arr-unq "A type without its cv-qualifiers, an array's at its elements ([basic.type.qualifier]/3)." [t]
   (if (abi/arr? t) (assoc (abi/unq t) :of (arr-unq (:of t))) (abi/unq t)))
@@ -13250,6 +13322,7 @@
         ;; unscoped one converts to the underlying type a direct-list-initialization of a fixed enumeration takes,
         ;; [dcl.init.list]/3.8), from any other arithmetic type in copy-initialization; clang's err_init_conversion_failed)
         (when (= style :copy) (requirement-enum! ft tu))
+        (when-not (and (not= style :copy) (= :bool (abi/bn tu)) (= :nullptr (abi/bn ft))) (requirement-conv! e tu)) ; ([dcl.init.general]/16.8: bool(nullptr) alone)
         (when (and (abi/enum? ft) (:scoped (abi/enm (:id ft)))) (requirement-enum! ft tu))
         (when (and (checking?) (abi/enum? tu) (not= ft tu) (not (abi/class? ft))
                    (or (and (abi/enum? ft) (:scoped (abi/enm (:id ft))))
@@ -13334,6 +13407,7 @@
 (defn- deref-node [e]
   (let [e (rv e)]
     (when-not (abi/ptr? (:ty e)) (fail :deref "* of a non-pointer"))
+    (when (and *in-requirement* (not (checking?)) (abi/void? (abi/unq (:to (:ty e))))) (fail :deref "* of a void *"))
     {:op :deref :e e :ty (:to (:ty e)) :cat :lv}))
 
 (defn- base-subobjects
@@ -13984,7 +14058,17 @@
                                                      (and (#{:ptr :mptr :null} b) (zero? l)))
                                 :else true))
                      (and compound (abi/enum? lt))
-                     (and compound *in-requirement* (:c (:ty l0)))))
+                     (and compound *in-requirement* (:c (:ty l0)))
+                     ;; (in a requirement, two pointers' pointees too: [expr.add]/1-2, [expr.rel]/3-5, [expr.eq]/3-4)
+                     (and *in-requirement*
+                          (let [obj? (fn [t] (let [p (abi/unq (:to t))] (not (or (abi/void? p) (abi/fn? p)))))]
+                            (cond (and (#{"+" "-"} o) (not (and (num? a) (num? b))))
+                                  (not (and (every? obj? (filter abi/ptr? [lt rt])) (or (not= :ptr a b) (= (abi/unq (arr-push-cv (:to lt))) (abi/unq (arr-push-cv (:to rt)))))))
+                                  (not (#{"<" ">" "<=" ">=" "==" "!="} o)) false
+                                  (= :ptr a b) (nil? (composite-ptr lt rt))
+                                  (= :mptr a b) (not (mptr-related? lt rt))
+                                  (= #{:ptr :mptr} (set [a b])) true
+                                  :else false)))))
         (fail :type "invalid operands to binary " o)))))
 
 (defn- builtin-binop [o l r]
@@ -14097,6 +14181,7 @@
                 both (and (checking?) (abi/mptr? lt) (abi/mptr? rt) (not (null-constant? l)) (not (null-constant? r))
                           (= (:to (abi/unq lt)) (:to (abi/unq rt))))
                 cid (fn [t] (let [c (:cls (abi/unq t))] (if (map? c) (:id c) c)))
+                pt (if-let [m (and (not (checking?)) (abi/mptr? lt) (abi/mptr? rt) (composite-mptr lt rt))] m pt)
                 pt (if (and both (number? (cid lt)) (number? (cid rt)) (not= (cid lt) (cid rt)) (abi/derived-from? (cid rt) (cid lt)))
                      (abi/unq rt)
                      pt)]
@@ -14106,7 +14191,9 @@
                 (when (abi/derived-from? d b) (cx-mptr-base! d b false))))
             {:op :cmp :o o :l (convert-scalar l pt false) :r (convert-scalar r pt false) :ct pt :ty abi/bool* :cat :pr})
           (or (abi/ptr? lt) (abi/ptr? rt))
-          (let [pt (if (abi/ptr? lt) lt rt)]
+          ;; (cpp-diff-1223, the code generator: in their composite pointer type, [expr.type]/4: `pd == pb`, the derived class's first, had
+          ;; read the base's pointer as the derived's, unadjusted)
+          (let [pt (or (when (and (not (checking?)) (abi/ptr? lt) (abi/ptr? rt)) (composite-ptr lt rt)) (if (abi/ptr? lt) lt rt))]
             {:op :cmp :o o :l (convert-scalar l pt false) :r (convert-scalar r pt false) :ct pt :ty abi/bool* :cat :pr})
           :else (let [ct (arith-common lt rt)]
                   {:op :cmp :o o :l (convert-scalar l ct false) :r (convert-scalar r ct false) :ct ct :ty abi/bool* :cat :pr}))))
@@ -14128,6 +14215,10 @@
                   (when (or (and (= rq "&") (not lv) (or (not (:cq (:to mt))) (:vq (:to mt)) (and (< (long *cxx-year*) 20) *pedantic-errors*)))
                             (and (= rq "&&") lv))
                     (fail :mptr "pointer-to-member function type requires an " (if lv "rvalue" "lvalue")))))
+            _ (when (and *in-requirement* (not (checking?))
+                         (not (and (abi/mptr? mt) (class-id (:ty obj)) (or (= (class-id (:ty obj)) (:cls mt)) (abi/derived-from? (class-id (:ty obj)) (:cls mt)))
+                                   (or (not (abi/fn? (:to mt))) (and (or (:cq (:to mt)) (not (:c (:ty obj)))) (or (:vq (:to mt)) (not (:v (:ty obj)))))))))
+                (fail :mptr "no member of that object")) ; ([expr.mptr.oper]/2-3: cpp-diff-1223)
             obj (if (= :pr (:cat obj)) (materialize obj) obj)
             obj (to-base-lv obj (:cls mt))]
         (if (abi/fn? (:to mt))
@@ -14226,6 +14317,7 @@
                           (when-not (abi/class? (abi/unq (:ty r))) (cx-implicit-scalar! r t :copy))
                           (cx-conversion-access! ctx r0 r t)
                           (requirement-enum! (:ty r) t)
+                          (requirement-conv! r t)
                           ;; (cpp-diag-b, 2026-11-22: [expr.assign]/3 with [conv.integral]/1: no implicit conversion yields an
                           ;; enumeration, so an enumeration is assigned from its own type alone: from another enumeration GCC's
                           ;; "cannot convert 'Y' to 'X' in assignment", from an arithmetic value its permerror "invalid conversion")
@@ -14304,7 +14396,7 @@
     1 (do ;; (cpp-read-tail3: T{v} a direct-list-initialization, cx-enum-list-init!)
           (cx-enum-list-init! (abi/unq t) (first items) true ctx)
           ;; (an enumeration's own list-initialization from an integer, [dcl.init.list]/3.8, is no implicit conversion: left)
-          (when (and (map? (:ty (first items))) (not (abi/enum? (abi/unq t)))) (requirement-enum! (:ty (first items)) t))
+          (when (and (map? (:ty (first items))) (not (abi/enum? (abi/unq t)))) (requirement-enum! (:ty (first items)) t) (requirement-conv! (first items) t))
           (:e (narrow-check! {:i :expr :e (cast-expr ctx t (first items) true)} t (first items))))
     (fail :expr "a braced functional cast of a scalar type with " (count items) " elements")))
 
@@ -15511,7 +15603,10 @@
     :late-dtor (if (seq args)
                  (fail :call "a destructor call with arguments")
                  {:op :late-dtor-call :cls (:cls callee) :obj (:obj callee) :virtual-ok (not (:qualified callee)) :ty abi/void :cat :pr})
-    :mbound (let [ft (:fty callee)]
+    :mbound (let [ft (:fty callee)
+                  ;; (in a requirement, a call of another number of arguments, [expr.call]/8: cpp-diff-1223)
+                  _ (when (and *in-requirement* (not (checking?)) (if (:va ft) (< (count args) (count (:ps ft))) (not= (count args) (count (:ps ft)))))
+                      (fail :nomatch "a call through a pointer to member of " (count args) " arguments"))]
               {:op :mcall :obj (:obj callee) :m (:m callee) :fty ft
                :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (init-for (nth (:ps ft) i) a ctx :copy) {:i :expr :e (rv a)})) args))
                :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})
@@ -17345,7 +17440,7 @@
           ;; (queue 602, the checker: both sequences formed -- the class's conversion function to the other's type and a
           ;; converting constructor from it -- ill-formed, [expr.cond]/4.3: expr/cond10.C's C(const char*) with operator
           ;; const char*())
-          _ (when (and (checking?) (not pc) (conv-for (class-id kt) ot false (:c (:ty k))) (ics o kt))
+          _ (when (and (not pc) (conv-for (class-id kt) ot false (:c (:ty k))) (ics o kt)) ; (the code generator too: cpp-diff-2-1223)
               (fail :conversion "cannot convert " (cx-tyname (:ty (rv o))) " to '" (:name (abi/cls (class-id kt))) "' implicitly (operands to '?:' have different types, each converting to the other)"))
           [k o] (cond
                   pc [(user-conv ctx k pc false) (convert-scalar (rv o) pc false)]
@@ -17402,6 +17497,12 @@
                 _ (when (and (checking?) ca cb (not= ca cb) (not (abi/derived-from? ca cb)) (not (abi/derived-from? cb ca)))
                     (fail :conversion "cannot convert between distinct pointer types implicitly (conditional expression between distinct pointer types lacks a cast)"))
                 cp (when (and (not (checking?)) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (not= (abi/unq (:ty a)) (abi/unq (:ty b)))) (composite-ptr (:ty a) (:ty b)))
+                _ (when (and *in-requirement* (not (checking?)) (not= (abi/unq (:ty a)) (abi/unq (:ty b))))
+                    (let [nl? (fn [x] (or (= :nullptr (abi/bn (abi/unq (:ty x)))) (null-constant? x))) p? (fn [x] (or (abi/ptr? (abi/unq (:ty x))) (abi/mptr? (abi/unq (:ty x)))))]
+                      (when (or (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (nil? cp))
+                                (and (abi/mptr? (abi/unq (:ty a))) (abi/mptr? (abi/unq (:ty b))) (not (mptr-related? (:ty a) (:ty b))))
+                                (and (p? a) (abi/scalar? (abi/unq (:ty b))) (not (p? b)) (not (nl? b))) (and (p? b) (abi/scalar? (abi/unq (:ty a))) (not (p? a)) (not (nl? a))))
+                        (fail :conversion "operands of ?: with no common type"))))
                 _ (doseq [[x y] [[a b] [b a]] :when (and (abi/enum? (abi/unq (:ty x))) (:scoped (abi/enm (:id (abi/unq (:ty x))))))]
                     (requirement-enum! (:ty x) (:ty y)))
                 t (cond (= (abi/unq (:ty a)) (abi/unq (:ty b))) (abi/unq (:ty a))
@@ -17409,6 +17510,8 @@
                          ;; (cpp-diff-1223, the code generator: the composite pointer type, [expr.type]/4: `c ? p : cp` is a const T *, it had been
                          ;; the first operand's)
                          cp cp
+                         (and (not (checking?)) (abi/mptr? (abi/unq (:ty a))) (abi/mptr? (abi/unq (:ty b))) (composite-mptr (:ty a) (:ty b))) (composite-mptr (:ty a) (:ty b))
+                         (and (not (checking?)) (abi/mptr? (abi/unq (:ty b))) (or (null-constant? a) (= :nullptr (abi/bn (abi/unq (:ty a)))))) (abi/unq (:ty b))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? ca cb)) (cvp (:ty b) (:ty a))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? cb ca)) (cvp (:ty a) (:ty b))
                         ;; (cpp-sema-ovl, the checker: [expr.type]/4.4, a pointer to noexcept function and one to the function
@@ -18273,6 +18376,7 @@
                       :else (fail :addr "& of an rvalue"))
             "*" (deref-node e)
             ("++" "--") (do (when-not (lv? e) (fail :incdec "++ of an rvalue"))
+                            (when *in-requirement* (gen-operands! "+" e {:op :int :v 1 :ty abi/int* :cat :pr} true)) ; ([expr.pre.incr]/1: x += 1)
                             ;; (queue 602, the checker: [expr.pre.incr]/1, [expr.post.incr]/1, a modifiable lvalue: an xvalue none,
                             ;; GCC's "using rvalue as lvalue")
                             (when (and (checking?) (= :xv (:cat e))) (fail :incdec "++ of an rvalue (an xvalue)"))
@@ -18872,6 +18976,7 @@
              :cat (if (= :pr (:cat a)) :xv :lv)})
           (let [i (class->scalar ctx i)]
           (let [[p ix] (if (abi/ptr? (:ty (rv a))) [(rv a) (rv i)] [(rv i) (rv a)])]
+            (when *in-requirement* (gen-operands! "+" p ix false)) ; ([expr.sub]/2 with [expr.add]/1)
             ;; (cpp-def2, the checker: [expr.sub]/2, of the built-in subscript's operands one is a glvalue of array type or a prvalue
             ;; of pointer type, the other of unscoped enumeration or integral type: neither a pointer after their conversions is GCC's
             ;; "subscripted value is neither array nor pointer", template/crash89.C's `T()[0]` for T = int)
@@ -18954,13 +19059,21 @@
           (scalar-list-cast ctx t args))
         :else (let [a (analyze ctx k)
                     _ (cx-named-cast! (:kind n) t a)
+                    _ (requirement-cast! (:kind n) t a)
                     ;; (cpp-read-tail3: a cast of a class object to an enumeration, cx-class-to-enum!)
                     _ (when (and (checking?) (#{"CXXFunctionalCastExpr" "CStyleCastExpr" "CXXStaticCastExpr"} (:kind n)) (map? (:ty a))
                                  (not (abi/ref? t)) (abi/enum? (abi/unq t)))
                         (cx-class-to-enum! (class-id (:ty a)) (abi/unq t) true))
                     ;; (cpp-sweep, the checker: a reinterpret_cast between pointer to member types, [expr.reinterpret.cast]/10,
                     ;; which the slice's conversions refuse: a cast of its own, no constant expression, cpp0x/pr85437-2.C)
-                    r (if (and (checking?) (= "CXXReinterpretCastExpr" (:kind n)) (abi/mptr? (abi/unq t)) (some-> a :ty abi/unq abi/mptr?)
+                    ;; (cpp-diff-1223, the code generator: a reinterpret_cast between a class and its base moves no address, [expr.reinterpret.cast]/7
+                    ;; and /11; it had been static_cast's)
+                    rk (when (and (not (checking?)) (= "CXXReinterpretCastExpr" (:kind n)) (map? (:ty a)))
+                         (cond (and (abi/ref? t) (class-id (:to t)) (class-id (:ty a)))
+                               {:op :reinterpret-lv :e a :ty (:to t) :cat (if (= :rref (:k t)) :xv :lv)}
+                               (and (abi/ptr? (abi/unq t)) (class-id (:to (abi/unq t))) (abi/ptr? (:ty (rv a))) (class-id (:to (abi/unq (:ty (rv a))))))
+                               {:op :cast :ck :noop :e (rv a) :ty (abi/unq t) :cat :pr}))
+                    r (if (and (= "CXXReinterpretCastExpr" (:kind n)) (abi/mptr? (abi/unq t)) (some-> a :ty abi/unq abi/mptr?)
                                (= (boolean (abi/fn? (:to (abi/unq t)))) (boolean (abi/fn? (:to (abi/unq (:ty a)))))))
                         {:op :cast :ck :noop :e (rv a) :ty (abi/unq t) :cat :pr}
                         ;; (cpp-read-tail, the checker: a C-style cast of a pointer to member of a derived class D to one of its
@@ -18976,7 +19089,7 @@
                                             ;; member-specification, no complete-class context: [class.mem.general]/7)
                                             (and (:cx-sassert-member ctx) (:cls ctx) (contains? (set (cx-enclosing-classes (:cls ctx))) fc))))))
                           {:op :cast :ck :noop :e (rv a) :ty (abi/unq t) :cat :pr :cx-reinterpret true}
-                          (cast-expr ctx t a true)))]
+                          (or rk (cast-expr ctx t a true))))]
                 ;; (h-cpp-consteval, the checker: a reinterpret_cast's own conversion, marked for the constant evaluation)
                 (cond
                   (and (checking?) (= "CXXReinterpretCastExpr" (:kind n)) (#{:cast :reinterpret-lv} (:op r))
@@ -19230,6 +19343,7 @@
         (fail :trait (:name n))))
     "CXXNewExpr" (new-expr ctx n)
     "CXXDeleteExpr" (let [e (rv (analyze ctx (first (kids n))))
+                          _ (when (and *in-requirement* (abi/ptr? (:ty e)) (abi/fn? (abi/unq (:to (abi/unq (:ty e)))))) (fail :delete "delete of a pointer to function"))
                           ;; (cpp-diag-b, 2026-11-22: [expr.delete]/1, the operand is a pointer to object type (or of a class type
                           ;; converted to one): GCC's "type 'bool' argument given to 'delete', expected pointer", "cannot delete a
                           ;; function")
