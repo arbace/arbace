@@ -153,6 +153,31 @@
 
 (defn- child-of? [p f] (and (coll? p) (some #(identical? f %) p)))
 
+(def ^:dynamic *views* "A shared literal's views, indexed (shared-views; IdentityHashMap literal -> index)." nil)
+
+(defn- shared-views
+  "The views of a literal f (a value many forms share), of its nodes ns, indexed once: a file of N literals 1 asks N times.
+  :by-parent and :by-meta (IdentityHashMap of a parent form, of a parent's metadata, to [[I VIEW] ...]), :by-name (a parent that
+  is a name, a package variable's initializer), and for a parent none of them has: :rest-vs the views left, :rest-line by line,
+  :rest-same whether they agree."
+  [f ns]
+  (let [inner (IdentityHashMap.)
+        _ (doseq [n ns :when (wrapper-ops (:op n)) :let [x (or (:x n) (:call n))] :when (some? x)] (.put inner x true))
+        occ (remove #(.containsKey inner %) ns)
+        chains (map (fn [n] (if (wrapper-ops (:op n)) (take-while some? (iterate #(when (identical? f (:form %)) (or (:x %) (:call %))) n)) [n])) occ)
+        vs (mapv chain-view chains)
+        al (fn [v] (.get ^IdentityHashMap *alines* (:outer v)))
+        by-parent (IdentityHashMap.) by-meta (IdentityHashMap.) by-name (volatile! {})
+        add! (fn [^IdentityHashMap m k e] (.put m k (conj (or (.get m k) []) e)))
+        _ (doseq [[i v] (map-indexed vector vs) :let [p (second (al v)) e [i v]]]
+            (add! by-parent p e)
+            (when (string? p) (vswap! by-name update p (fnil conj []) e))
+            (when (and (seq? p) (some? (meta p))) (add! by-meta (meta p) e)))
+        r (vec (remove #(child-of? (second (al %)) f) vs))
+        rest-vs (if (seq r) r vs)]
+    {:by-parent by-parent :by-meta by-meta :by-name @by-name :rest-vs rest-vs
+     :rest-line (group-by #(first (al %)) rest-vs) :rest-same (apply = (map view-sig rest-vs))}))
+
 (defn view
   "The checker's view of an expression form: {:node N :iface T}, N the innermost node, T the interface the value is converted
   to (an implicit conversion), or nil when the checker recorded none. A literal (a shared value) is told from the others of
@@ -165,20 +190,18 @@
         (empty? ns) nil
         (and (iobj? f) (not (symbol? f))) (chain-view ns)
         :else
-        (let [inner (set (map #(System/identityHashCode %) (keep #(when (wrapper-ops (:op %)) (or (:x %) (:call %))) ns)))
-              occ (remove #(and (contains? inner (System/identityHashCode %)) (some (fn [n] (or (identical? (:x n) %) (identical? (:call n) %))) ns)) ns)
-              chains (map (fn [n] (if (wrapper-ops (:op n)) (take-while some? (iterate #(when (identical? f (:form %)) (or (:x %) (:call %))) n)) [n])) occ)
-              vs (map chain-view chains)
-              al (fn [v] (.get ^IdentityHashMap *alines* (:outer v)))
+        (let [{:keys [^IdentityHashMap by-parent by-name ^IdentityHashMap by-meta rest-vs rest-line rest-same]}
+              (or (.get ^IdentityHashMap *views* f) (let [x (shared-views f ns)] (.put ^IdentityHashMap *views* f x) x))
               ;; the checker's own forms (aset's set! and aget) keep the statement's metadata
-              byp (filter #(let [p (second (al %))] (or (identical? *parent* p) (and (string? p) (= p *parent*)) (and (seq? p) (some? (meta p)) (identical? (meta p) (meta *parent*))))) vs)
-              vs (if (seq byp) byp (let [r (remove #(child-of? (second (al %)) f) vs)] (if (seq r) r vs)))
-              at (filter #(= *line* (first (al %))) vs)
+              byp (into (sorted-map) (concat (.get by-parent *parent*) (when (string? *parent*) (by-name *parent*))
+                                             (when-let [m (meta *parent*)] (.get by-meta m))))
+              vs (if (seq byp) (vals byp) rest-vs)
+              at (if (seq byp) (filter #(= *line* (first (.get ^IdentityHashMap *alines* (:outer %)))) vs) (rest-line *line*))
               vs (if (seq at) at vs)
               ;; the same value twice among one parent's operands (Int64{0, 0}): the checker's in order, the first not lowered yet
               fresh-vs (when (and (next vs) (seq byp) *used*) (remove #(.containsKey ^IdentityHashMap *used* (:outer %)) vs))]
           (cond
-            (apply = (map view-sig vs)) (first vs)
+            (if (identical? vs rest-vs) rest-same (apply = (map view-sig vs))) (first vs)
             (seq fresh-vs) (first fresh-vs)
             :else
             (refuse :typed "a literal the checker types two ways at line " *line* ": " (pr-str f) " " (pr-str (distinct (map view-sig vs))) " in " (let [t (pr-str *parent*)] (subs t 0 (min 160 (count t)))))))))))
@@ -1012,21 +1035,34 @@
         comms (mapv (fn [c] (when (= "case" (hname c)) (second c))) cls)
         recv-of (fn [cm] (cond (and (seq? cm) (= "<!" (hname cm))) cm
                                (and (vector? cm) (seq? (cm 1)) (= "<!" (hname (cm 1)))) (cm 1)
-                               (and (seq? cm) (= "set!" (hname cm)) (seq? (nth cm 2 nil)) (= "<!" (hname (nth cm 2)))) (nth cm 2)))
-        xs (vec (mapcat (fn [cm] (cond (nil? cm) []
-                                       (and (seq? cm) (= ">!" (hname cm))) [(nth cm 1) (nth cm 2)]
-                                       (recv-of cm) [(second (recv-of cm))]
-                                       :else (refuse :shape "a select clause of no communication")))
-                        comms))
-        [ops vs] (lower-values env xs)
+                               (and (seq? cm) (= "set!" (hname cm)) (seq? (nth cm 2 nil)) (= "<!" (hname (nth cm 2)))) (nth cm 2)
+                               (and (seq? cm) (= "aset" (hname cm)) (seq? (nth cm 3 nil)) (= "<!" (hname (nth cm 3)))) (nth cm 3)))
+        xss (mapv (fn [cm] (cond (nil? cm) []
+                                 (and (seq? cm) (= ">!" (hname cm))) [(nth cm 1) (nth cm 2)]
+                                 (recv-of cm) [(second (recv-of cm))]
+                                 :else (refuse :shape "a select clause of no communication")))
+                  comms)
+        xs (vec (mapcat identity xss))
+        ;; each clause's operands under its own communication (a literal sent is told from the program's others by it)
+        [ops vs] (reduce (fn [[ops vs] [cm ys]]
+                           (binding [*parent* (or cm *parent*) *line* (line-of cm)]
+                             (let [[o v] (lower-values env ys)] [(into ops o) (into vs v)])))
+                         [[] []] (map vector comms xss))
         p (fresh) [i rv ok] (freshes 3)
         shape (mapv (fn [cm] (cond (nil? cm) :default (and (seq? cm) (= ">!" (hname cm))) :send :else :recv)) comms)
         call [(mk-op [p] 'core.fn-ref [] {:prim ["go" "select"]})
               ;; no communication operand (only a default clause, or none: bug118): the call has no surface, its results silent
               (mk-op [i rv ok] 'core.call-indirect (into [p] vs) (cond-> {:via :prim :select shape}
                                                                     (seq xs) (assoc :form (enc (apply ph :frag (map #(ph :arg (inc %)) (range (count xs))))))))]
-        sb (let [m (IdentityHashMap.)] (doseq [[k x] (map-indexed vector xs)] (sput! m x (ph :item 0 k))) m)
-        rgs (mapv (fn [c cm]
+        ;; each clause's substitution (its operands' places in xs): its own, so that a literal two clauses share is each its own
+        ks (vec (reductions + 0 (map (fn [cm] (cond (nil? cm) 0 (= ">!" (hname cm)) 2 :else 1)) comms)))
+        ;; a receive into a place that is no local variable: a region of its own after the clauses' (:targets [CLAUSE VALUE]), the
+        ;; place computed and stored when its clause is chosen (Go's spec, Select statements, step 4)
+        tregs (volatile! []) places (volatile! {})
+        target (fn [env r j s] (let [b (fresh) [po l] (lower-place env s) k (count @tregs)]
+                                 (vswap! places assoc [r j] (+ (count cls) k))
+                                 (vswap! tregs conj [[r j] (stmt-region [b] (conj po (mk-op [] 'place.cell-set [l b] {:recv true :form (enc (ph :arg 0))})))])))
+        rgs (mapv (fn [r c cm]
                     (let [default (nil? cm) body (drop (if default 1 2) c) a (fresh) b (fresh)]
                       (cond
                         (vector? cm)
@@ -1039,19 +1075,38 @@
                           (stmt-region [a b] (into cops (lower-stmts en body {}))))
                         (and (seq? cm) (= "set!" (hname cm)))
                         (let [tg (nth cm 1) tgs (if (and (seq? tg) (= 'values (head tg))) (vec (rest tg)) [tg])
-                              sops (vec (keep (fn [[s x]] (when-not (blank? s)
-                                                            (let [l (or (local env s) (refuse :shape "a select assignment to no local variable"))]
-                                                              (mk-op [] 'place.cell-set [(:cell l) x] {:recv true}))))
-                                              (map vector tgs [a b])))]
+                              sops (vec (keep (fn [[j s x]] (when-not (blank? s)
+                                                              (if-let [l (local env s)]
+                                                                (mk-op [] 'place.cell-set [(:cell l) x] {:recv true})
+                                                                (do (target env r j s) nil))))
+                                              (map vector [0 1] tgs [a b])))]
                           (stmt-region [a b] (into sops (lower-stmts env body {}))))
+                        (and (seq? cm) (= "aset" (hname cm)))
+                        (do (target env r 0 (with-meta (list 'aget (nth cm 1) (nth cm 2)) (meta cm)))
+                            (stmt-region [a b] (lower-stmts env body {})))
                         :else (stmt-region [a b] (lower-stmts env body {})))))
-                  cls comms)
-        ctpl (map-indexed (fn [r c] (dec-form (clause-tmpl c (if (= "default" (hname c)) 1 2) sb r))) cls)
+                  (range) cls comms)
+        sb-of (fn [r cm]
+                (let [m (IdentityHashMap.) x (when-not (nil? cm) (recv-of cm))]
+                  (cond
+                    (nil? cm) nil
+                    (nil? x) (doseq [i [0 1]] (sput! m (nth cm (inc i)) (ph :item 0 (+ (ks r) i))))
+                    :else (do (when (seq? cm)
+                                (case (hname cm)
+                                  "aset" (doseq [i [1 2]] (sput! m (nth cm i) (ph :stmt-item (@places [r 0]) i)))
+                                  "set!" (let [tg (nth cm 1)]
+                                           (doseq [[j s] (map-indexed vector (if (and (seq? tg) (= 'values (head tg))) (rest tg) [tg]))]
+                                             (when-let [k (@places [r j])] (sput! m s (ph :stmt k)))))
+                                  nil))
+                              (sput! m (second x) (ph :item 0 (ks r)))))
+                  m))
+        ctpl (map-indexed (fn [r c] (dec-form (clause-tmpl c (if (= "default" (hname c)) 1 2) (sb-of r (comms r)) r))) cls)
         tpl (enc (let [y (apply list (first f) ctpl)] (if (meta f) (with-meta y (meta f)) y)))
         ;; the keys (CR11-M1 (a)): the runtime's index, a clause's own; the default clause's region :default I
         dflt (first (keep-indexed (fn [j cm] (when (nil? cm) j)) comms))
         cases (vec (map-indexed (fn [j cm] (if (nil? cm) [] [j])) comms))]
-    (-> ops (into call) (conj (apply mk-op [] 'scf.switch [i rv ok] (cond-> {:on :select :cases cases :form tpl} dflt (assoc :default dflt)) rgs)))))
+    (-> ops (into call) (conj (apply mk-op [] 'scf.switch [i rv ok] (cond-> {:on :select :cases cases :form tpl} dflt (assoc :default dflt) (seq @tregs) (assoc :targets (mapv first @tregs)))
+                                     (into rgs (map second @tregs)))))))
 
 (defn- range-kind [ty]
   (if-let [c (and ty (t/tparam? ty) (t/core-type ty))]
@@ -1326,7 +1381,7 @@
   [dir {:keys [result files]} id]
   (binding [*alines* (IdentityHashMap.) *used* (IdentityHashMap.) *n* (volatile! -1) *faulted* (atom false)]
    (binding [*tswitch* (IdentityHashMap.)]
-   (binding [*nodes* (index-nodes (:trees result))]
+   (binding [*nodes* (index-nodes (:trees result)) *views* (IdentityHashMap.)]
     (let [ops (vec (mapcat (fn [[p fs]]
                              (let [os (vec (mapcat lower-top fs))]
                                (when (empty? os) (refuse :shape "an empty file " p))
@@ -1366,6 +1421,10 @@
       (ph? x :stmt) (let [ss (:stmts (reg (second x)))]
                       (when-not (and (= 1 (count ss)) (not (frag? (first ss)))) (refuse :lift "lift: a branch of " (count ss) " statements"))
                       [(first ss)])
+      ;; the operand K of a region's one statement (a select's receive into an element: the region's place (aget A I) in (aset A I _))
+      (ph? x :stmt-item) (let [ss (:stmts (reg (second x)))]
+                           (when-not (and (= 1 (count ss)) (seq? (first ss))) (refuse :lift "lift: a target of " (count ss) " statements"))
+                           [(nth (first ss) (nth x 2))])
       (ph? x :yield) (let [l (reg (second x))]
                        (when (seq (:stmts l)) (refuse :lift "lift: a statement in an expression's region"))
                        (when-not (contains? l :value) (refuse :lift "lift: a region of no value"))
