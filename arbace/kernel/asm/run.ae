@@ -99,11 +99,13 @@
 (defn- arm64-addresses
   "The addresses that registers hold by adr, or adrp and the add of its low 12 bits, at each instruction of CODE's: {ADDRESS {REGISTER
   ADDRESS}}, REGISTER a number's name without its width (X14 and W14 are \"14\"). A forward flow over each function's instructions (the edges
-  of a fall through and of a branch's place, within one :in, and from a jump through a register to each place nothing else leads to): an
-  address is known at an instruction when every path in agrees on it; a
-  write of the register (its first operand, a pair's second, a written-back base), a call (all but x19 to x29 and SP), or two paths that
-  differ forget it. (CRS23 arm64-diff: clang hoists a switch's adr out of its loop, and a load of its table may follow a call or a join.)"
-  [insns]
+  of a fall through and of a branch's place, within one :in, and from each jump through a register to each place nothing else leads to
+  and to each of CASES, the places its switches were found to have, whatever else leads there): an address is known at an instruction
+  when every path in agrees on it. A write of the register (its first operand, a pair's second, a written-back base), a call (all but x19
+  to x29 and SP), or two paths that differ forget it, and a place that another function falls or branches to knows nothing (gcc's .cold
+  parts). (CRS23 arm64-diff: clang hoists a switch's adr out of its loop, and a load of its table may follow a call or a join; the
+  reading of a073 found a case reached by a fall through as well, and a place reached from another function.)"
+  [insns cases]
   (let [reg (fn [r] (when (symbol? r) (let [s (str r)] (if (#{"SP" "WSP"} s) "SP" (subs s 1)))))
         imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))
         stops #{"B" "BR" "BRAA" "BRAAZ" "BRAB" "BRABZ" "RET" "RETAA" "RETAB" "BRK"}
@@ -115,6 +117,9 @@
         out (fn [a s]
               (let [{:keys [insn ops to]} (get insns a) r (reg (first ops))]
                 (cond (calls insn) (select-keys s saved)
+                      ;; a store-exclusive writes its status register, a system call x0 (the reading of a073)
+                      (re-find #"^STL?X[RP]" insn) (dissoc s r)
+                      (= insn "SVC") (dissoc s "0")
                       (= insn "ADR") (if (integer? to) (assoc s r (long to)) (dissoc s r))
                       (= insn "ADRP") (assoc s r (+ (bit-and (long a) (bit-not 0xfff)) (* 4096 (long (second ops)))))
                       (= insn "ADDXri") (if-let [v (get s (reg (second ops)))] (assoc s r (+ (long v) (long (imm (nth ops 2))))) (dissoc s r))
@@ -124,14 +129,21 @@
                       :else (let [s (dissoc s r) s (if (re-find #"^LDP" insn) (dissoc s (reg (second ops))) s)]
                               (if (re-find #"(pre|post)$" insn) (dissoc s (reg (nth ops (if (re-find #"^LDP" insn) 2 1)))) s)))))
         direct (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (succs a))) {} (keys insns))
+        foreign (set (for [a (keys insns) :let [{:keys [insn next to in]} (get insns a)]
+                           t (concat (when (integer? to) [to]) (when-not (or (stops insn) (calls insn)) [next]))
+                           :when (and (get insns t) (not= in (:in (get insns t))))]
+                       t))
         ;; a place no instruction falls or branches to, but the first of its function, is a jump's through a register (a switch's case):
         ;; what is known there is what every such jump of the function knows
         firsts (set (vals (reduce (fn [m a] (update m (:in (get insns a)) #(if % (min (long %) (long a)) a))) {} (keys insns))))
         jumps (group-by #(:in (get insns %)) (filter #(#{"BR" "BRAA" "BRAAZ" "BRAB" "BRABZ"} (:insn (get insns %))) (keys insns)))
-        cases (group-by #(:in (get insns %)) (remove #(or (direct %) (firsts %)) (keys insns)))
-        preds (fn [a] (or (direct a) (when-not (firsts a) (jumps (:in (get insns a))))))
+        orphans (set (remove #(or (direct %) (firsts %)) (keys insns)))
+        jumped (into orphans (filter insns cases))
+        cases (group-by #(:in (get insns %)) jumped)
+        preds (fn [a] (concat (direct a) (when (jumped a) (jumps (:in (get insns a))))))
         succs (fn [a] (if (#{"BR" "BRAA" "BRAAZ" "BRAB" "BRABZ"} (:insn (get insns a))) (cases (:in (get insns a))) (succs a)))
-        join (fn [ss] (if (empty? ss) {} (reduce (fn [x y] (into {} (filter #(= (val %) (get y (key %)))) x)) ss)))]
+        ;; the control :join-one-side keeps the first path's addresses whatever the others hold
+        join (fn [ss] (cond (empty? ss) {} (= flat/*mutant* :join-one-side) (first ss) :else (reduce (fn [x y] (into {} (filter #(= (val %) (get y (key %)))) x)) ss)))]
     (loop [ins {} todo (into (sorted-set) (keys insns))]
       (if-let [a (first todo)]
         ;; a path not yet followed agrees with every address (the flow starts from the instructions no path in reaches, knowing none,
@@ -139,7 +151,7 @@
         (let [ps (preds a) seen (filter #(contains? ins %) ps)]
           (if (and (seq ps) (empty? seen))
             (recur ins (disj todo a))
-            (let [i (join (concat (when (contains? ins a) [(ins a)]) (map #(out % (ins %)) seen)))
+            (let [i (if (foreign a) {} (join (concat (when (contains? ins a) [(ins a)]) (map #(out % (ins %)) seen))))
                   changed (not= i (get ins a ::none))]
               (recur (if changed (assoc ins a i) ins) (into (disj todo a) (when changed (succs a)))))))
         ins))))
@@ -166,44 +178,51 @@
         as (vec (sort (keys insns)))
         reg (fn [r] (let [s (str r)] (if (#{"SP" "WSP"} s) "SP" (subs s 1))))
         imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))
-        known (when (some #(arm64-loads (:insn %)) (vals insns)) (arm64-addresses insns))]
-    (for [li (range (count as))
-          :let [load (long (nth as li)) {:keys [insn ops in]} (get insns load) [n loaded-signed] (arm64-loads insn)]
-          :when n
-          :let [table (if (= flat/*mutant* :adr-nearest)
-                        ;; the control: the adr nearest before the load in the text, whatever the paths
-                        (first (keep #(let [x (get insns (nth as %))] (when (and (= "ADR" (:insn x)) (= (reg (second ops)) (reg (first (:ops x))))) (:to x)))
-                                     (range (dec li) (max -1 (- li 65)) -1)))
-                        (get-in known [load (reg (second ops))]))
-                ;; the add that makes the case of the entry loaded: the base and the entry extended (ldrb and ldrh load without a sign, and
-                ;; sxtb and sxth, the extend's option 4 to 7, give it one) or shifted by lsl
-                v (reg (first ops))
-                case-add (when table
-                           (first (filter #(let [x (get insns %)] (and (#{"ADDXrx" "ADDXrs"} (:insn x)) (= in (:in x)) (= v (reg (nth (:ops x) 2)))))
-                                          (subvec as (inc li) (min (count as) (+ li 5))))))
-                [scale ext-signed] (when case-add
-                                     (let [x (get insns case-add) e (long (nth (:ops x) 3))]
-                                       (if (= "ADDXrx" (:insn x))
-                                         [(bit-and e 7) (<= 4 (bit-shift-right e 3))]
-                                         (when (zero? (bit-shift-right e 6)) [(bit-and e 63) false]))))
-                signed (or loaded-signed ext-signed)
-                base (when scale (get-in known [case-add (reg (second (:ops (get insns case-add))))]))
-                index (when base (reg (nth ops 2)))
-                ;; the bound: a compare of the index (`cmp w, #K`), or, where the index was kept in memory between them (-O0), the subs
-                ;; that a b.hi follows; the nearest before the load, either way K + 1
-                bound (when base
-                        (first (keep #(let [x (get insns (nth as %)) y (get insns (nth as (inc (long %))))]
-                                        (when (and (#{"SUBSWri" "SUBSXri"} (:insn x)) (= in (:in x))
-                                                   (or (and (#{"WZR" "XZR"} (str (first (:ops x)))) (= index (reg (second (:ops x)))))
-                                                       (and (= "Bcc" (:insn y)) (= 8 (first (:ops y))))))
-                                          (inc (long (imm (nth (:ops x) 2))))))
-                                     (range (dec li) (max -1 (- li 13)) -1))))]
-          :when base
-          j (range (or bound 4096))
-          :let [e (entry (+ (long table) (* (long j) (long n))) n signed)
-                to (when e (+ (long base) (bit-shift-left (long e) (if (= flat/*mutant* :switch-times-4) 2 (long scale))))) x (get insns to)]
-          :while (and x (= in (:in x)))]
-      to)))
+        ;; the cases of the tables whose addresses KNOWN gives
+        cases-of (fn [known]
+          (for [li (range (count as))
+                :let [load (long (nth as li)) {:keys [insn ops in]} (get insns load) [n loaded-signed] (arm64-loads insn)]
+                :when n
+                :let [table (if (= flat/*mutant* :adr-nearest)
+                              ;; the control: the adr nearest before the load in the text, whatever the paths
+                              (first (keep #(let [x (get insns (nth as %))] (when (and (= "ADR" (:insn x)) (= (reg (second ops)) (reg (first (:ops x))))) (:to x)))
+                                           (range (dec li) (max -1 (- li 65)) -1)))
+                              (get-in known [load (reg (second ops))]))
+                      ;; the add that makes the case of the entry loaded: the base and the entry extended (ldrb and ldrh load without a sign, and
+                      ;; sxtb and sxth, the extend's option 4 to 7, give it one) or shifted by lsl
+                      v (reg (first ops))
+                      case-add (when table
+                                 (first (filter #(let [x (get insns %)] (and (#{"ADDXrx" "ADDXrs"} (:insn x)) (= in (:in x)) (= v (reg (nth (:ops x) 2)))))
+                                                (subvec as (inc li) (min (count as) (+ li 5))))))
+                      [scale ext-signed] (when case-add
+                                           (let [x (get insns case-add) e (long (nth (:ops x) 3))]
+                                             (if (= "ADDXrx" (:insn x))
+                                               [(bit-and e 7) (<= 4 (bit-shift-right e 3))]
+                                               (when (zero? (bit-shift-right e 6)) [(bit-and e 63) false]))))
+                      signed (or loaded-signed ext-signed)
+                      base (when scale (get-in known [case-add (reg (second (:ops (get insns case-add))))]))
+                      index (when base (reg (nth ops 2)))
+                      ;; the bound: a compare of the index (`cmp w, #K`), or, where the index was kept in memory between them (-O0), the subs
+                      ;; that a b.hi follows; the nearest before the load, either way K + 1
+                      bound (when base
+                              (first (keep #(let [x (get insns (nth as %)) y (get insns (nth as (inc (long %))))]
+                                              (when (and (#{"SUBSWri" "SUBSXri"} (:insn x)) (= in (:in x))
+                                                         (or (and (#{"WZR" "XZR"} (str (first (:ops x)))) (= index (reg (second (:ops x)))))
+                                                             (and (= "Bcc" (:insn y)) (= 8 (first (:ops y))))))
+                                                (inc (long (imm (nth (:ops x) 2))))))
+                                           (range (dec li) (max -1 (- li 13)) -1))))]
+                :when base
+                j (range (or bound 4096))
+                :let [e (entry (+ (long table) (* (long j) (long n))) n signed)
+                      to (when e (+ (long base) (bit-shift-left (long e) (if (= flat/*mutant* :switch-times-4) 2 (long scale))))) x (get insns to)]
+                :while (and x (= in (:in x)))]
+            to))]
+    ;; the places found are cases that the switch's jump leads to, whatever else does: the flow again with those edges, until no more are
+    ;; found (what is known only shrinks as edges are added)
+    (when (some #(arm64-loads (:insn %)) (vals insns))
+      (loop [cases #{}]
+        (let [tos (set (cases-of (arm64-addresses insns cases)))]
+          (if (every? cases tos) tos (recur (into cases tos))))))))
 
 (def ^:private differences
   "How a compiler's switch in code for any address keeps its cases, by the instruction set's directory: (fn [O CODE]) the addresses that O's tables of
