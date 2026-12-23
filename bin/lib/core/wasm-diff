@@ -9,8 +9,11 @@
 #         native (bin/lib/core/wasm-flat --native). A row that does not pass is a fault, said with its route; a unit a route refuses
 #         by name is counted by its class, no fault. $work/wasm-diff/faults.tsv (ROUTE SCRIPT ROW WHY), refused.tsv (ROUTE CLASS N)
 #   bin/core-kernel wasm-diff --kept
-#         test/core/kernel/wasm-diff-kept.txt's seeds (FAMILY SEED SHA-256 a line): each script's text byte for byte the pinned one,
-#         every route passing it, and each route's planted fault caught (the line's MUTANT a route's fault)
+#         core-wasm's step: test/core/kernel/wasm-diff-kept.txt's seeds (FAMILY SEED a line; no hash: the pinned
+#         wasm-diff-kept.wast must be the generator's text, line by line, as wasm-flat-diff.wast of wasm-flat-diff.txt's),
+#         wai and the evaluator passing it and wasm-diff-rows.wast (the faults' rows), the judge's controls faults, and the
+#         evaluator's planted fault caught (run_wasm_diff_kept); the other routes' seeds and plants are their own steps' (wasm-flat-diff.wast
+#         a fixture of bin/core-kernel wasm-flat --controls, keep-reads failing its rows evaluated and native)
 
 . "$root/bin/lib/core/wasm-run"
 
@@ -150,13 +153,19 @@ wd_judge() {
   return 0
 }
 
-# wd_routes W ROUTES: each route run on W/s's scripts, timed, then judged; the counts said
+# wd_route W ROUTE: one route run on W/s's scripts, timed
+wd_route() {
+  local t0; t0=$(date +%s)
+  case $2 in eval) wd_eval "$1" ;; managed) wd_managed "$1" ;; flat) wd_flat "$1" ;; esac
+  echo "   route $2: $(( $(date +%s) - t0 )) s"
+}
+
+# wd_routes W ROUTES: each route run on W/s's scripts, one after the other, each in its own directory (W/eval, its
+# .tmp/core-mcwasm/wd-HASH, $work/wasm-flat), then judged; the counts said
 wd_routes() {
-  local w=$1 routes=$2 r t0
+  local w=$1 routes=$2 r
   for r in ${routes//,/ }; do
-    t0=$(date +%s)
-    case $r in eval) wd_eval "$w" ;; managed) wd_managed "$w" ;; flat) wd_flat "$w" ;; *) echo "wasm-diff: no route $r" >&2; return 2 ;; esac
-    echo "   route $r: $(( $(date +%s) - t0 )) s"
+    case $r in eval|managed|flat) wd_route "$w" "$r" ;; *) echo "wasm-diff: no route $r" >&2; return 2 ;; esac
   done
   wd_judge "$w" "$routes"
   awk -F'\t' '{ n[$1 " " $2] += $3 } END { for (k in n) printf "   refused %s: %d\n", k, n[k] }' "$w/refused.tsv" | sort
@@ -183,27 +192,76 @@ run_wasm_diff() {
   [ ! -s "$w/faults.tsv" ]
 }
 
-# run_wasm_diff_kept W: the kept check (in core-wasm-flat's step): test/core/kernel/wasm-diff-kept.wast the generator's text of
-# wasm-diff-kept.txt's seeds (its assertions wai's answers, recorded), wasm-diff-rows.wast beside it (each fault found, reduced, a
-# row); both run by every route, every row passing; then each route's planted fault (the evaluator's units with an i32.add made a
-# sub, managedc's wasm-k32, wasmflat's keep-reads; the flat program evaluated only) must fail rows of its route
-run_wasm_diff_kept() {
-  local w=$1 k=$root/test/core/kernel rc=0 n r
-  local mut_eval='s/\{:op :add :ty i32\}/{:op :sub :ty i32}/' mut_managed=wasm-k32 mut_flat=keep-reads
-  wd_tool kept-check "$k/wasm-diff-kept.txt" "$k/wasm-diff-kept.wast" || rc=1
-  mkdir -p "$w/s"
-  { printf 'testsuite/wasm-diff-kept.wast\t%s\n' "$k/wasm-diff-kept.wast"
-    [ ! -f "$k/wasm-diff-rows.wast" ] || printf 'testsuite/wasm-diff-rows.wast\t%s\n' "$k/wasm-diff-rows.wast"; } > "$w/s/scripts.list"
-  wd_routes "$w" eval,managed,flat || return 1
-  if [ -s "$w/faults.tsv" ]; then echo "   FAIL wasm-diff kept: $(wc -l < "$w/faults.tsv") rows of the routes do not pass"; rc=1
-  else echo "   ok   wasm-diff kept: every row passes on every route ($(grep -vc '^\["valid/' "$w/eval/rows.core") rows)"; fi
-  # the planted faults, each route's own, in one run
-  WD_EVAL_MUTANT=$mut_eval WD_MANAGED_MUTANT=$mut_managed WD_FLAT_MUTANT=$mut_flat WD_FLAT_NATIVE= wd_routes "$w" eval,managed,flat > "$w/planted.log" || return 1
-  for r in eval:"i32.add made a sub" managed:"$mut_managed" flat-eval:"$mut_flat"; do
-    n=$(awk -F'\t' -v r="${r%%:*}" '$1 == r && $3 != "-"' "$w/faults.tsv" | wc -l)
-    if [ "$n" -gt 0 ]; then echo "   ok   wasm-diff kept: the ${r%%:*} route's planted fault (${r#*:}) fails $n rows"
-    else echo "   FAIL wasm-diff kept: the ${r%%:*} route's planted fault (${r#*:}) fails no row"; rc=1; fi
+# wd_judge_controls B: the judge's own controls over a base run B whose eval route passed (copies in B/jm/N, each judged again),
+# each a fault of its route: a flat row refused because the lowering threw; a flat run with status 1 (its gc rows left refused,
+# as when its managed side failed); a managed run with status 1; a managed run without one of its messages' rows; wai's own run
+# and every route cut after the first script's second command (a wai that stopped part-way: the reference short with them, W3).
+# And one no fault: a trap's command flat refused by name (gc), without its message's row (gc 5's flat-native rows). They hold
+# the judge, not the routes: the managed and the flat route's rows are wai's own (W/eval/rows.wai), which the judge passes
+# (§22.21), each with status 0
+wd_judge_controls() {
+  local b=$1 rc=0 i=0 c m n x s
+  for c in "flat-eval threw" "flat status-gc" "managed status" "managed msg-row" "wai cut" "- refused-trap"; do
+    i=$((i + 1)); m=$b/jm/$i; rm -rf "$m"; mkdir -p "$m/managed" "$m/flat/eval"
+    cp -r "$b/s" "$b/eval" "$m/"; cp "$b/eval/rows.wai" "$m/managed/rows.core"; cp "$b/eval/rows.wai" "$m/flat/eval/rows.edn"
+    echo 0 > "$m/managed.rc"; echo 0 > "$m/flat.rc"
+    case ${c#* } in
+      threw) sed -i '0,/^\(\["testsuite\/[^"]*"\) :pass ""\]$/s//\1 :refused "threw: java.lang.NullPointerException"]/' "$m/flat/eval/rows.edn" ;;
+      status-gc) echo 1 > "$m/flat.rc"; sed -i 's/^\(\["testsuite\/[^"]*"\) :pass ""\]$/\1 :refused "gc: the managed side did not run"]/' "$m/flat/eval/rows.edn" ;;
+      status) echo 1 > "$m/managed.rc" ;;
+      msg-row) sed -i '0,/^\["msg\//{/^\["msg\//d}' "$m/managed/rows.core" ;;
+      cut) s=$(head -1 "$m/s/scripts.list" | cut -f1 | sed 's/^testsuite\///')
+           for x in eval/rows.wai eval/rows.core managed/rows.core flat/eval/rows.edn; do
+             awk -v s="$s" '{ n = $0; sub(/^\["[a-z]*\//, "", n); k = n; sub(/".*/, "", k); sub(/.*#/, "", k); sub(/#.*/, "", n) }
+                            !(n == s && $0 ~ /^\["(testsuite|msg)\// && k + 0 > 2)' "$m/$x" > "$m/$x.t" && mv "$m/$x.t" "$m/$x"
+           done ;;
+      refused-trap) x=$(grep -m1 '^\["msg/' "$m/eval/rows.wai" | sed 's/^\["msg\/\([^"]*\)".*/\1/')
+           [ -n "$x" ] && sed -i "s|^\[\"testsuite/$x\" :pass \"\"\]\$|[\"testsuite/$x\" :refused \"gc: refused by name\"]|; \|^\[\"msg/$x\"|d" "$m/flat/eval/rows.edn" ;;
+    esac
+    (WD_FLAT_NATIVE= wd_judge "$m" eval,managed,flat)
+    if [ "${c%% *}" = - ]; then
+      n=$(wc -l < "$m/faults.tsv")
+      if [ -n "$x" ] && [ "$n" = 0 ] && ! cmp -s "$m/flat/eval/rows.edn" "$m/eval/rows.wai"; then echo "   ok   wasm-diff kept: the judge's control (${c#* }) is no fault"
+      else echo "   FAIL wasm-diff kept: the judge's control (${c#* }) is $n faults (or no trap to refuse)"; rc=1; fi
+      continue
+    fi
+    n=$(awk -F'\t' -v r="${c%% *}" '$1 == r' "$m/faults.tsv" | wc -l)
+    if [ "$n" -gt 0 ]; then echo "   ok   wasm-diff kept: the judge's control ($c) is a fault"
+    else echo "   FAIL wasm-diff kept: the judge's control ($c) passes"; rc=1; fi
   done
-  [ $rc = 0 ] && echo "wasm-diff kept: passed" || echo "wasm-diff kept: FAILED"
   return $rc
+}
+
+# run_wasm_diff_kept W (in core-wasm's step, §22.21; at most 30 s):
+# - test/core/kernel/wasm-diff-kept.wast and wasm-flat-diff.wast are the generator's text of the seeds of wasm-diff-kept.txt and
+#   wasm-flat-diff.txt, their assertions wai's answers (kept-check reads them with their assertions made probes again);
+# - one script, the kept seeds' and after them wasm-diff-rows.wast's (each fault found, reduced, a row), run by wai and the
+#   evaluator, every row passing (W/base), and the judge's controls over that run;
+# - then the same script with the evaluator's planted fault (W/planted: its units with an i32.add made a sub), failing rows.
+# The other routes' seeds and plants are in their own steps' lists, as mlir-diff's (§35.14): wasm-flat-diff.wast is a fixture of
+# wasm-flat --controls (core-wasm-flat's step), evaluated and native, keep-reads failing its rows on both.
+run_wasm_diff_kept() {
+  local w=$1 k=$root/test/core/kernel rc=0 n t0 b=$1/base p=$1/planted mut='s/\{:op :add :ty i32\}/{:op :sub :ty i32}/'
+  t0=$(date +%s)
+  wd_tool kept-check "$k/wasm-diff-kept.txt" "$k/wasm-diff-kept.wast" "$k/wasm-flat-diff.txt" "$k/wasm-flat-diff.wast" || rc=1
+  wd_kept_script "$b" "$k/wasm-diff-kept.wast" "$k/wasm-diff-rows.wast"; wd_kept_script "$p" "$k/wasm-diff-kept.wast" "$k/wasm-diff-rows.wast"
+  (work=$b/work; wd_routes "$b" eval) > "$b/routes.log" 2>&1
+  grep '^   route \|FAULT' "$b/routes.log" | head -20
+  if [ ! -f "$b/faults.tsv" ] || [ -s "$b/faults.tsv" ]; then
+    echo "   FAIL wasm-diff kept: $(cat "$b/faults.tsv" 2>/dev/null | wc -l) rows of wai and the evaluator do not pass (or none judged)"; rc=1
+  else echo "   ok   wasm-diff kept: every row passes on wai and the evaluator ($(grep -c '^\["testsuite/' "$b/eval/rows.core") rows)"
+       wd_judge_controls "$b" || rc=1; fi
+  (work=$p/work; WD_EVAL_MUTANT=$mut wd_routes "$p" eval) > "$p/routes.log" 2>&1
+  n=$(awk -F'\t' '$1 == "eval" && $3 != "-"' "$p/faults.tsv" 2>/dev/null | wc -l)
+  if [ "$n" -gt 0 ]; then echo "   ok   wasm-diff kept: the evaluator's planted fault (i32.add made a sub) fails $n rows"
+  else echo "   FAIL wasm-diff kept: the evaluator's planted fault (i32.add made a sub) fails no row"; rc=1; fi
+  echo "wasm-diff kept: $( [ $rc = 0 ] && echo passed || echo FAILED ) ($(( $(date +%s) - t0 )) s)"
+  return $rc
+}
+
+# wd_kept_script W SCRIPT [ROWS]: W/s/ the one script SCRIPT, with ROWS (when it is there) after it
+wd_kept_script() {
+  local s=$1/s/$(basename "$2")
+  mkdir -p "$1/s"; cat "$2" > "$s"; [ -z "${3:-}" ] || [ ! -f "$3" ] || cat "$3" >> "$s"
+  printf 'testsuite/%s\t%s\n' "$(basename "$2")" "$s" > "$1/s/scripts.list"
 }
