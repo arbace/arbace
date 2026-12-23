@@ -25957,9 +25957,9 @@ c2j's run as a refusal, and hid the emitter's throw below.
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 40, by the JVM's 40 recorded rows (`--record`), 8 of them written by hand from what was found, 32 of the generator's small
-ones, none of them refused on any road (there a refusal is a fault); then the judge's twelve controls and nine mutants of the roads
-(`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. Two processes one after the other, 2 min 14 s
+**The kept programs**: 42, by the JVM's 42 recorded rows (`--record`), 10 of them written by hand from what was found, 32 of the generator's small
+ones, none of them refused on any road (there a refusal is a fault); then the judge's twelve controls and ten mutants of the roads
+(`cdiff.mutants`), seven of them the cured faults put back, each held to the difference it must make. Two processes one after the other, 2 min 14 s
 with the host loaded, 1.8 GiB at most.
 
 **What was found and cured**, each with the fixture that differed before:
@@ -25974,6 +25974,9 @@ with the host loaded, 1.8 GiB at most.
 4. *A bigint beyond a long as a constant beside a case* (k3; emit): `const-int` took any integer constant to a long and the emitter threw.
 5. *A NaN among a constant's elements* (k4; core and emit), `[##NaN]`: refused by name, for the lowering asked a constant to be = to what its text reads
    back as, which a NaN is not.
+6. *A reify in a loop analyzed twice* (k6; c2j and emit). A recur that gives a primitive local another type has the loop's body analyzed again; the first
+   analysis's reify is in the unit's events and in no code, and c2j emitted it as a deftype, its `create` calling a constructor it has not: a compile
+   error of the whole build. A reify's event is none of a deftype now.
 
 The generator asks no `identical?` of numbers: a box is a value here (§33.3), and the core's evaluator gives one where the JVM makes two.
 
