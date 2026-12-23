@@ -231,18 +231,41 @@
 (defn- elsewhere? "Whether going to A from the function of ENTRY is going to another function." [{:keys [entries]} entry a]
   (and (entries a) (not= a entry)))
 
-(defn- goes-on "Where the instruction X of the function of ENTRY goes on, by a jump, a condition, falling through or after a call: [[PLACE FUNCTION] ...], FUNCTION the one that
-  begins there when it is another, and nil inside its own. What is known on the way holds at PLACE; what is asked for this way alone may be asked there only inside."
-  [fs entry x]
-  (for [g (goes-to x)] [g (when (elsewhere? fs entry g) g)]))
+(defn- padding?
+  "Whether X is what an assembler pads with between functions: an instruction that does nothing (nop, hint, amd64's long nops), one that
+  traps whatever happens (zero bytes on arm64, int3), or none decoded."
+  [x]
+  (or (nil? (:insn x)) (stops? x) (and (empty? (:ss x)) (nil? (:end x)))))
 
-(defn- body-of "The addresses a function's entry reaches, up to other functions' entries." [insn entries entry]
-  (loop [seen (sorted-set) todo [entry]]
-    (if-let [a (peek todo)]
-      (if (seen a)
-        (recur seen (pop todo))
-        (recur (conj seen a) (into (pop todo) (remove #(elsewhere? {:entries entries} entry %) (goes-to (insn a))))))
-      seen)))
+(defn- ends-in-call?
+  "Whether X is a call that is its function's last instruction, the next one another function's, or only padding between them (`padding?`;
+  clang's .p2align before each amd64 function, the reading of a073): a compiler's call of a function that does not come back (CRS23
+  mach-real-arm64: Lua's luaG_errormsg's bl luaD_throw). If it came back the processor would run into the next function, which no compiler
+  means: nothing follows it, and a trap by name stands where it would fall (the controls :falls-after-call, and :padding-unskipped, a nop
+  taken for code)."
+  [{:keys [insn] :as fs} entry {:keys [end next]}]
+  (and (= 'call (first end)) (not= *mutant* :falls-after-call)
+       (loop [a next k 0]
+         (cond (nil? a) false
+               (elsewhere? fs entry a) true
+               ;; a function's alignment is at most a page's; padding longer than 1024 instructions is no padding
+               (or (nil? insn) (< 1024 k) (= *mutant* :padding-unskipped)) false
+               :else (let [y (insn a)] (and (padding? y) (recur (:next y) (inc k))))))))
+
+(defn- goes-on "Where the instruction X of the function of ENTRY goes on, by a jump, a condition, falling through or after a call: [[PLACE FUNCTION] ...], FUNCTION the one that
+  begins there when it is another, and nil inside its own. What is known on the way holds at PLACE; what is asked for this way alone may be asked there only inside.
+  A call at its function's end goes on nowhere (`ends-in-call?`)."
+  [fs entry x]
+  (if (ends-in-call? fs entry x) [] (for [g (goes-to x)] [g (when (elsewhere? fs entry g) g)])))
+
+(defn- body-of "The addresses a function's entry reaches, up to other functions' entries; not the padding after a call at its end (`ends-in-call?`)." [insn entries entry]
+  (let [fs {:entries entries :insn insn}]
+    (loop [seen (sorted-set) todo [entry]]
+      (if-let [a (peek todo)]
+        (if (seen a)
+          (recur seen (pop todo))
+          (recur (conj seen a) (into (pop todo) (remove #(elsewhere? fs entry %) (map first (goes-on fs entry (insn a)))))))
+        seen))))
 
 (defn- functions
   "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN :candidates #{ENTRY}}: from the roots, every function called; when a call or
@@ -273,9 +296,9 @@
                 found (into cases (mapcat #(:local (insn %))) (mapcat val bs))
                 taken' (into taken (for [[_ b] bs a b s (:ss (insn a)) n (tree s) :when (and (integer? n) (named n))] n))]
             (if (and (or (= cases found) (= *mutant* :cases-copied)) (= taken taken'))
-              {:entries es :bodies bs :indirect true :candidates (set (filter #(and (bs %) (not (found %))) taken))}
+              {:entries es :bodies bs :indirect true :candidates (set (filter #(and (bs %) (not (found %))) taken)) :insn insn}
               (recur found taken')))))
-      {:entries es :bodies bs :indirect false})))
+      {:entries es :bodies bs :indirect false :insn insn})))
 
 (defn- callee
   "Of an instruction's transfer: [:calls F] or [:tail F], F a function or :any, [:host H], or nil when it stays in the function, as a switch does."
@@ -298,7 +321,7 @@
         one (fn [in a]
               (let [{:keys [ss end next] :as x} (insn a) [kind f] (callee fs entry end)
                     out (cond (stops? x) #{}
-                              (= kind :calls) (into (set/difference (wanted in next) (:out (sums f))) (:in (sums f)))
+                              (= kind :calls) (into (set/difference (if (ends-in-call? fs entry x) #{} (wanted in next)) (:out (sums f))) (:in (sums f)))
                               (= kind :tail) (reduce into (after-tail sums mine f) (map #(wanted in %) (:local x)))
                               (= kind :host) (into (set/difference (wanted in next) (set (concat (:writes f) (context-of f)))) (concat (:reads f) (context-of f)))
                               (= 'ret (first end)) mine
@@ -855,9 +878,12 @@
                         ret (concat [(list 'when (list 'cmp "ne" "u64" (raw x1) (list 'il ra)) (list 'do [(trap "the return address is not the call's")]))]
                                     (give mine) ['(ret)])
                         call (let [g (if (integer? x1) x1 :any)
-                                   wanted (if (elsewhere? fs entry next) (after-tail sums mine next) (:in (flows next)))]
+                                   back (not (ends-in-call? fs entry x))
+                                   wanted (cond (not back) [] (elsewhere? fs entry next) (after-tail sums mine next) :else (:in (flows next)))]
                                (concat (give (:in (sums g))) [(keep-word :ra (list 'i next)) (list 'x (list 'ecall (target g x1) []))]
-                                       (take-back (set/intersection (set wanted) (:out (sums g)))) (go next f)))
+                                       (if back
+                                         (concat (take-back (set/intersection (set wanted) (:out (sums g)))) (go next f))
+                                         [(trap "a call at its function's end came back")])))
                         host (concat (when (and (:pc x1) (not= *mutant* :signal-no-pc)) [(keep-word :pc (list 'i next))])
                                      (give (concat (:reads x1) (context-of x1))) [(list 'x (list 'ecall (list 'fnref (number (:host x1))) []))]
                                      (take-back (distinct (concat (:writes x1) (context-of x1)))) (go next f)))))))))]
