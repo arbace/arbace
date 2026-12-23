@@ -55,6 +55,11 @@
   [^{:val 256} oNoctty 0400]
   [^{:val 32768} oLargefile 0100000]
   [^{:val 131072} oNofollow 0400000]
+  ;; c-silent-2-1223: O_DSYNC, O_SYNC (O_DSYNC's bit and its own), O_DIRECT and O_NOATIME, the host's to keep (hostOpen)
+  [^{:val 4096} oDsync 010000]
+  [^{:val 1052672} oSync 04010000]
+  [^{:val 16384} oDirect 040000]
+  [^{:val 262144} oNoatime 01000000]
   [^{:val 2097152} oPath 010000000]
   ;; queue 314: the *at calls' AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH, utimensat's UTIME_NOW and UTIME_OMIT
   [^{:val 256} atSymlinkNofollow 0x100]
@@ -201,7 +206,7 @@ chldInfo is the pending SIGCHLD's SigInfo.
     (when (!= err nil)
       (set! cwd "/"))
 
-    (let [s (addr ^{:go/breaks [14]} (lit Sys :M m :Stdin stdin :Stdout stdout :Stderr stderr :cwd cwd :umask 022
+    (let [s (addr ^{:go/breaks [14]} (lit Sys :M m :Stdin stdin :Stdout stdout :Stderr stderr :cwd cwd :umask (hostUmask)
             :fds (lit (map int (* sysFd))) :start (time/Now)))]
       (aset (.-fds s) 0 (addr (lit sysFd :of (addr (lit sysFile :rd stdin :chr true :refs 1 :flags syscall/O_RDONLY)))))
       (aset (.-fds s) 1 (addr (lit sysFd :of (addr (lit sysFile :wr stdout :chr true :refs 1 :flags syscall/O_WRONLY)))))
@@ -595,7 +600,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (let [(values b ok) (.outOf s a2 (clampCount a3))]
             (when (not ok)
               (return (- eFAULT)))
-            (let [(values k err) (.WriteAt (.-f of) b (conv int64 a4))]
+            (let [(values k err) (hostPwrite (.-f of) b (conv int64 a4))]
               (when (and (!= err nil) (== k 0))
                 (return (eno err)))
 
@@ -783,7 +788,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return 0))
 
           (if (== n 91)
-            (return (errOrZero (.Chmod (.-f of) (conv os/FileMode (bit-and a2 07777)))))
+            (return (errOrZero (.Chmod (.-f of) (fileMode (conv uint32 a2)))))
             (return (errOrZero (.Chown (.-f of) (conv int (conv int32 a2)) (conv int (conv int32 a3))))))))
       (case [81] ; fchdir: the directory's path the cwd (an O_PATH descriptor's too, as Linux)
         (let [of (.get s (fdArg a1))]
@@ -920,6 +925,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [95] ; umask
         (let [old (.-umask s)]
           (set! (.-umask s) (bit-and (conv uint32 a1) 0777))
+          (hostSetUmask (.-umask s))
           (return (conv int64 old))))
       (case [96] ; gettimeofday
         (let [now (time/Now)]
@@ -935,8 +941,14 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.prlimit s 0 a1 a2 0)))
       (case [302] ; prlimit64
         (return (.prlimit s (conv int (conv int32 a1)) (conv uint64 (conv uint32 a2)) a3 a4)))
-      (case [102 104 107 108] ; getuid, getgid, geteuid, getegid
-        (return 0))
+      (case [102] ; getuid, geteuid, getgid, getegid: the host's, as whom its files are opened
+        (return (conv int64 (os/Getuid))))
+      (case [107]
+        (return (conv int64 (os/Geteuid))))
+      (case [104]
+        (return (conv int64 (os/Getgid))))
+      (case [108]
+        (return (conv int64 (os/Getegid))))
       (case [110] ; getppid
         (return 1))
       (case [34] ; pause
@@ -998,16 +1010,18 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
         (return 0))
       (case [230] ; clock_nanosleep
-        (let [(values d e) (readTimespec m a3)]
-          (when (!= e 0)
-            (return e))
+        (let [(values sec nsec ok) (.clockNow s (fdArg a1))]
+          (when (not ok)
+            (return (- eINVAL)))
 
-          (let [(values sec nsec ok) (.clockNow s (fdArg a1))]
-            (when (or (not ok) (== (fdArg a1) clockThreadCPU)) ; the thread's own time never passes while it sleeps
-              (return (- eINVAL)))
+          (switch (fdArg a1)
+            (case [clockProcessCPU ; a sleep until the process has computed so long: not built
+                   clockThreadCPU 4 5 6] ; Linux's own answer: a clock with no sleep (the thread's, MONOTONIC_RAW, the coarse two)
+              (return (- eOPNOTSUPP))))
 
-            (when (== (fdArg a1) clockProcessCPU) ; a sleep until the process has computed so long: not built
-              (return (- eOPNOTSUPP)))
+          (let [(values d e) (readTimespec m a3)]
+            (when (!= e 0)
+              (return e))
 
             (when (!= (bit-and a2 1) 0) ; TIMER_ABSTIME
               (set! d - (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec))))
@@ -1059,26 +1073,38 @@ wall clocks), false for a clock crt does not know.
 
 
 ^{:go/end 652} (go/method clockNow "clockNow is clock id's time: REALTIME the wall clock's, the processor time clocks the host process's
-(hostCPUClock: as getrusage, the program is the process, a thread's own time not kept apart; crt-silent-1223: they gave the time
-since the start, so clock() counted a sleep), every other one the time since the start plus 1000 s.
+(hostClock: as getrusage, the program is the process, a thread's own time not kept apart; crt-silent-1223: they gave the time
+since the start, so clock() counted a sleep), CLOCK_REALTIME_ALARM and CLOCK_TAI the host's, every other one the time since the start
+plus 1000 s, CLOCK_BOOTTIME_ALARM where the host has it (the alarm clocks need its real-time clock device: EINVAL without one);
+none for CLOCK_SGI_CYCLE, which Linux took out (c-silent-2-1223: 8 and 11 gave the time since the start, 10 too).
 " [^{:tag (* Sys)} s ^int id] :results [^int64 sec ^int64 nsec ^bool ok]
-  (when (or (< id 0) (> id 11))
+  (when (or (< id 0) (> id clockTAI) (== id 10))
     (return 0 0 false))
 
   (when (or (== id 0) (== id 5)) ; REALTIME, REALTIME_COARSE
     (let [t (time/Now)]
       (return (.Unix t) (conv int64 (.Nanosecond t)) true)))
 
-  (when (or (== id clockProcessCPU) (== id clockThreadCPU))
-    (let [(values cs cn err) (hostCPUClock)]
-      (return cs cn (== err nil))))
+  (switch id
+    (case [clockProcessCPU clockThreadCPU clockRealtimeAlarm clockTAI]
+      (let [host id]
+        (when (== id clockThreadCPU)
+          (set! host clockProcessCPU))
+        (let [(values cs cn err) (hostClock host)]
+          (return cs cn (== err nil)))))
+    (case [clockBoottimeAlarm]
+      (when [(values _ _ err) (hostClock id)] (!= err nil)
+        (return 0 0 false))))
 
   (let [d (+ (conv int64 (time/Since (.-start s))) (* 1000 1.0E9))]
     (return (/ d 1.0E9) (% d 1.0E9) true)))
 
-(go/const "The clocks of processor time (linux/time.h): the process's, which musl's clock() reads, and the thread's.\n"
+(go/const "The clocks (linux/time.h) of processor time: the process's, which musl's clock() reads, and the thread's; the alarms' two, and\ninternational atomic time's.\n"
   [^{:val 2} clockProcessCPU 2]
-  [^{:val 3} clockThreadCPU 3])
+  [^{:val 3} clockThreadCPU 3]
+  [^{:val 8} clockRealtimeAlarm 8]
+  [^{:val 9} clockBoottimeAlarm 9]
+  [^{:val 11} clockTAI 11])
 
 
 ^{:go/end 663} (go/method doRead "doRead reads b from the description: with several threads and a description whose host read may block, on a
@@ -1693,6 +1719,17 @@ after the wait with several threads, as readInto), put across them in order (Mem
         r))))
 
 
+(go/func fileMode "fileMode is Linux's mode bits (07777) as Go's os has them, whose set-id and sticky bits stand elsewhere.\n" ^os/FileMode [^uint32 mode]
+  (let [m (conv os/FileMode (bit-and mode 0777))]
+    (when (!= (bit-and mode 04000) 0)
+      (set! m bit-or os/ModeSetuid))
+    (when (!= (bit-and mode 02000) 0)
+      (set! m bit-or os/ModeSetgid))
+    (when (!= (bit-and mode 01000) 0)
+      (set! m bit-or os/ModeSticky))
+    m))
+
+
 ^{:go/end 748} (go/method open "open is openat with x86-64's flags as Linux 7.3 takes them (queue 309): O_PATH keeps O_DIRECTORY, O_NOFOLLOW and\nO_CLOEXEC alone and opens no host file; O_CREAT with O_DIRECTORY EINVAL; O_NOFOLLOW on a symlink ELOOP (O_DIRECTORY's ENOTDIR\nfirst, O_CREAT|O_EXCL's EEXIST, with O_PATH the link itself); O_DIRECTORY on what is not a directory ENOTDIR before the open; the\ndescription's flags without O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC and O_CLOEXEC, with O_LARGEFILE (F_GETFL's).\n" ^int64 [^{:tag (* Sys)} s ^int dirfd ^string p ^int flags ^uint32 mode]
   (if (!= (bit-and flags oPath) 0)
     (set! flags bit-and (bit-or oPath oDirectory oNofollow oCloexec))
@@ -1756,7 +1793,7 @@ after the wait with several threads, as readInto), put across them in order (Mem
       (when (!= (bit-and flags oAppend) 0)
         (set! gf bit-or os/O_APPEND))
 
-      (let [(values f err) (os/OpenFile path gf (conv os/FileMode (bit-and (bit-and-not mode (.-umask s)) 0777)))]
+      (let [(values f err) (hostOpen path gf flags mode (.-umask s))]
         (when (!= err nil)
           (return (eno err)))
 
@@ -1838,7 +1875,10 @@ after the wait with several threads, as readInto), put across them in order (Mem
         (when (.-opath (.-of e)) ; queue 309: O_PATH's
           (return (- eBADF)))
 
-        (let [^:const ^{:val 27648} settable (bit-or oAppend oNonblock 020000 040000)]
+        (let [^:const ^{:val 289792} settable (bit-or oAppend oNonblock 020000 oDirect oNoatime)]
+          (when [f (.hostFile (.-of e))] (!= f nil)
+            (when [err (hostSetfl f (conv int arg))] (!= err nil)
+              (return (eno err))))
           (set! (.-flags (.-of e)) (bit-or (bit-and-not (.-flags (.-of e)) settable) (bit-and (conv int arg) settable)))
           (.syncHost (.-of e))
           (return 0)))
@@ -2277,14 +2317,17 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
         (when (or (== b nil) (!= (.-RO b) (.-RO f)) (!= (.-NA b) (.-NA f)))
           (return (- eFAULT)))
 
+        ;; a file's mapping grows into the file's next bytes and stays the file's: not built (c-silent-2-1223: a private copy, zeros
+        ;; past its end, in silence)
+        (when [h (.-host b)] (or (and (!= h nil) (.-file h)) (== (.-Name b) "copy"))
+          (return (- eOPNOTSUPP)))
+
         (set! p (.End b))))
 
     (let [a (.Mmap m 0 newsz)
           ^uint64 prot 3
           g (.find m (conv uint64 a) 1)]
       (set! (.-shared g) (.-shared f)) ; madvise's MADV_DONTNEED answers for the bytes as for the old ones (advise)
-      (when [h (.-host f)] (and (!= h nil) (.-file h))
-        (set! (.-Name g) "copy"))
       (set! p old)
       (while (< p e)
         (let [b (.Slab m p)
@@ -3220,12 +3263,12 @@ and tgkill's, SI_USER (0) for SIGPIPE's (pipe_write's send_sig).
 ^{:go/end 1016} (go/func ignoredByDefault ^bool [^int sig] (or (== sig SIGCHLD) (== sig sigURG) (== sig sigWINCH)))
 
 (go/method sender "sender is the siginfo of sig with the si_code code from byte 16 on: the program's own pid for SI_USER and SI_TKILL (only
-it sends one; si_uid 0, getuid's), a child's end's for SIGCHLD, else zeros.
+it sends one; si_uid its getuid's), a child's end's for SIGCHLD, else zeros.
 " ^{:tag (array 4 uint64)} [^{:tag (* Sys)} s ^int sig ^int32 code]
   (let [^{:tag (array 4 uint64)} info (zero (array 4 uint64))]
     (cond
       (or (== code 0) (== code -6))
-      (aset info 0 sysPid)
+      (aset info 0 (bit-or sysPid (<< (conv uint64 (os/Getuid)) 32)))
       (and (== sig SIGCHLD) (> code 0))
       (set! info (.-chldInfo s)))
     info))
