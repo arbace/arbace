@@ -29653,6 +29653,62 @@ pinned, 0 differ.
 | CRS23-A8-B20 | the block is 2 KB, aligned: the largest exclusives reservation granule the Arm ARM allows (CTR_EL0.ERG) | this processor's granule, or the marked bytes alone | a processor's granule is its own (this one clears for a write 8 bytes off, a64i only for the marked bytes); the largest is exact on every processor, and a write outside it stays usable (main, 2026-12-23) |
 | CRS23-A8-B21 | each kind's outcome and every pair's draws pinned in the judge, apart from the processor | the processor's comparison alone | a kind whose `run` and processor agree by construction (the store alone made a pair) passes any comparison; the pins catch it |
 
+### 47.8 The 16-byte atomics (CRS23 A8c)
+
+Until A8c the flat lowering refused an atomic or exclusive access of 128 bits by name (`wide-atomic`, flat.ae's `node` and `statement`):
+ldxp and ldaxp of two X registers, stxp and stlxp of two, and casp, which had no row at either size. The meaning (§47.7) judged the exclusive pairs
+already; what was open is how the code that runs them, the node program and the Go and the native code made from it, makes 16 bytes one
+access.
+
+**What the routes run today, at every size.** The flat dialect's Go routes (ci's evaluator, the core's evaluator `tools/flatrun`, cf2g
+and flatc's Go) run one thread at a time: crt's scheduler (sched.go, CS11 (a)) passes one baton between the program's threads, where a
+thread waits and at ci's preemption points, which are calls. So ci's `ald`, `ast`, `armw` and `acas` are plain accesses (`ci.AtomicLoad`
+and its neighbours, aot.ae), and atomic because nothing else runs between two calls; the order is kept by nothing because nothing can
+see it. A machine instruction's statements hold no call, so each instruction's accesses, whatever their size, are one access to every
+other thread. Only the native executable (§31) runs threads in parallel; it has the processor's instructions for 1 to 8 bytes and refuses
+by name an access of another size, which reaches it as a plain access after `(fence "libatomic")` (CS-atomics-2 (a)). And the asm crop
+on the flat dialect runs one thread (B13, B15): a program that starts another is refused.
+
+**The options**, each with what it costs:
+
+- **(a) A lock per address**: striped locks by the 16-byte block an access touches, every 16-byte atomic through its stripe, and the
+  plain 128-bit accesses that LSE2 makes single-copy atomic (ldp, stp and ldr/str of a q register at an aligned address) through it
+  too. Costs: an 8-byte atomic on the same bytes that does not take the lock breaks the 16-byte one (an 8-byte `stlr` or `ldadd` lands
+  between a lock-based casp's compare and its store: a lost update, a torn pair that the processor forbids). Excluding it means every
+  atomic access of any size takes the stripe of its block, so the 8-byte ones lose their lock-freedom, and still leaves the plain
+  stores: in machine code nothing marks a plain `str` as touching shared memory, and on arm64 a plain store and a casp on the same
+  bytes are each single-copy atomic, so a lock that the store does not take gives an outcome no processor gives. The only lock that
+  excludes every access is one around every access, which is the baton. Every aligned q load of memcpy would take a lock as well. Go's
+  sync/atomic has no type of 128 bits, so this is also the only way the Go routes could make 16 bytes atomic under parallel threads.
+- **(b) The processor's own instruction, through the native route only**: ldxp/stxp loops or casp on arm64, `lock cmpxchg16b` on amd64,
+  refused by name elsewhere. Costs: the Go routes refuse every program that has one, so the eval and AOT levels lose what they run today
+  (the meaning and the evaluator agree, and the judge holds them to this processor); Go has no 128-bit atomic and the Go-forms route
+  prints no assembly, so the Go code cannot reach the instruction. On amd64 a 16-byte atomic load is `cmpxchg16b`, which writes, so a
+  load from a read-only page faults (why gcc 7 moved 16-byte atomics to libatomic); on arm64 without LSE2 the same holds for the
+  ldxp/stxp load. Mixing with 8-byte atomics is the processor's own and exact.
+- **(c) Both**: (b) where the route has the instruction, (a) elsewhere. Costs: two implementations to judge; (a)'s mixing problem
+  wherever (a) is used; a program's atomicity depends on its route.
+- **(d) The baton, as at every other size** (the routes as built): the lowering writes each 16-byte atomic as the wide nodes it already
+  has (`wld`, `wst`, `wcmp`), after `(fence "libatomic")`, the reservation kept in the state as for 8 bytes; the Go routes run them
+  as one access because no other thread runs within an instruction, and the native executable refuses them by name (CS-atomics-2 (a)),
+  as it refuses C's 16-byte objects. Costs: nothing runs in parallel, which is the routes' design already (CS11 (a)); the day a Go route
+  runs threads in parallel, every atomic changes, the 8-byte ones too, and (c) is the choice then; the native executable has no 16-byte
+  atomic until it takes (b)'s instructions. Mixing with 8-byte atomics on the same bytes is exact (every instruction is one access, as
+  sequentially consistent as the baton makes it, which is stronger than arm64 asks), and Go's missing 128-bit atomic does not matter.
+
+**What the judge can witness**, under any option: one thread. The processor and a64i give each instruction's result: the status of
+stxp, the memory both halves leave and which register holds which (the lower address in the first register), the old pair casp
+returns in Rs and Rs+1 whether or not it stores, the alignment fault (an exclusive pair or a casp at an address that is no multiple of
+its total size, SIGBUS, `(atomic u128 b)`), and the pairs' reservation rules of §47.7. Contention, two threads racing on the bytes, is
+witnessed by neither the judge nor the asm crop's flat programs (B13, B15); it is what would tell (a) from (b), and it is what (d) has
+no part in.
+
+Built as recommended, not ruled: (d) over (c), the coordinator's choice of 2026-12-23.
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8c-B1 | (d): 16-byte atomics as the wide nodes after `(fence "libatomic")`, one access under the baton on the Go routes, refused by name in the native executable | (a) striped locks, (b) the native instruction only, (c) both | the routes run one thread at a time at every size, so (d) is exact where they run and needs no lock; (a) cannot exclude a plain or 8-byte access in machine code; (b) drops the Go routes, which cannot reach the instruction; (c) is the choice when a Go route runs threads in parallel |
+
 ## 49. Class files evaluated (CRS23, slice A10)
 
 CRS23's slice A10 (doc/core/CRS23-DESIGN.md §A10, D5 (a)): the unit §43 lowers a class file into, the one that prints back to the class
