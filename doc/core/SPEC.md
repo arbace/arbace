@@ -4320,7 +4320,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   the words), in every run and over the library's bodies too, and refuses nothing: over code rustc accepts each line is a
   false one. **Controls** (c2r_types_controls): probes t01-t35, one wrong program a site, its refusal held to the code, the
   site's words and the two types, so a site unchecked or checked by another fails; t00, the silent places together, ready;
-  t36 and t37, below, and t38, their legal twins; the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
+  t36 and t37, below, and t38, their legal twins; t39, a path's call by a parameter's one bound; the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
   rustc refused (c2r-abort-plain.c, c2r-tu-panic.c). **As measured** (the VM, 2026-12-20): c2r-sample's 74 printed programs
   ready with it on, the p, q, r, s, u and h probes as without it, the six programs rustc refused and nine written for the
   task each refused with the code expected; core-essential's 567 bodies, 0 lines reported (34 lines over core::bool's five
@@ -4584,7 +4584,9 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   candidates of different traits or impls are E0034 (under `#![feature(supertrait_item_shadowing)]` the one that has the others above
   it); none, E0599 with the trait or the impl that would give it, or E0624; refused in a run with no record alone. Where a scope is
   not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
-  Left: `*mut T` has not `*const T`'s methods (E0599); an unstable item found alone is taken where rustc says E0658. The judge: b54,
+  Left: `*mut T` has not `*const T`'s methods (E0599); an unstable item found alone is taken where rustc says E0658; a bound's
+  argument of the wrong type (`X::put(&x, 5u32)` under `X: Put<u8>`, E0308) is the types check's to refuse (t39), so taken where that
+  is off, as every E0308. The judge: b54,
   27 modules each telling which method ran, b61, b63 to b68, b75 and b77, taken, b55 to b60, b62, b69 to b74 and b76, refused (c2r_mutability_controls);
   by hand `test/core/k2/probes/callees.bash FILE...`, every body's callees beside rustc's own MIR's.
 
