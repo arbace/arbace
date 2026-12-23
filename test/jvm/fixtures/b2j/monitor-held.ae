@@ -1,23 +1,87 @@
-;; Shape 4, a monitor still held when its method returns (version 49): leave enters a monitor on its argument and returns
-;; without exiting it; main then shows whether the lock is still held. JVMS 2.11.10 leaves the structured locking rules
-;; optional: HotSpot's interpreter enforces them (IllegalMonitorStateException at the return, the monitor released).
+;; Shape 4, monitors a frame still holds when it ends (version 49; jvm-left-1223). JVMS 2.11.10 leaves the structured locking
+;; rules optional; HotSpot enforces them, and java 26 (-Xverify:all, by hand, 2026-12-23) is the judge of every row. main calls
+;; arm(K, o) for K 0 to 9 and prints its answer (a String, or the class of what it threw), then whether the thread still holds
+;; o and the class (Thread.holdsLock, twice): 0 leave returns holding o (IllegalMonitorStateException at the return, o
+;; released); 1 thr throws a RuntimeException holding o (IllegalMonitorStateException in its place, o released); 2 syn, a
+;; synchronized method, returns holding o (both released); 3 two enters o twice and exits it once; 4 value returns an int
+;; holding o; 5 holder enters o and calls elsewhere, which exits a monitor its frame did not enter
+;; (IllegalMonitorStateException there: refused elsewhere), then exits o itself; 6 caught: the return's exception is the return
+;; instruction's own, caught by a handler of the same method over it with o still held, which exits it and returns; 7 paired, the
+;; balanced one; 8 ownsync, a synchronized
+;; method that exits its own monitor (IllegalMonitorStateException at the return); 9 synfirst, a synchronized method returning
+;; with o held: the return exits the method's own monitor first, then throws, so the handler over it (o exited there) finds the
+;; class's monitor gone, prints false, and its own return throws again.
 (jvm/class {:minor 0 :major 49 :access 0x0021 :this "MonHeld" :super "java/lang/Object" :interfaces []}
  (methods
   (method {:access 0x0009 :name "leave" :desc "(Ljava/lang/Object;)V"}
-   (Code {:max-stack 1 :max-locals 1}
-    (insns [aload_0] [monitorenter] [return])
+   (Code {:max-stack 1 :max-locals 1} (insns [aload_0] [monitorenter] [return]) (handlers) (attrs)))
+  (method {:access 0x0009 :name "thr" :desc "(Ljava/lang/Object;)V"}
+   (Code {:max-stack 2 :max-locals 1}
+    (insns [aload_0] [monitorenter] [new "java/lang/RuntimeException"] [dup]
+           [invokespecial [:method "java/lang/RuntimeException" "<init>" "()V"]] [athrow])
     (handlers) (attrs)))
-  (method {:access 0x0009 :name "main" :desc "([Ljava/lang/String;)V"}
-   (Code {:max-stack 2 :max-locals 2}
-    (insns [new "java/lang/Object"] [dup] [invokespecial [:method "java/lang/Object" "<init>" "()V"]] [astore_1]
-           T0 [aload_1] [invokestatic [:method "MonHeld" "leave" "(Ljava/lang/Object;)V"]] T1
-           [getstatic [:field "java/lang/System" "out" "Ljava/io/PrintStream;"]] [ldc [:string "returned normally"]]
-           [invokevirtual [:method "java/io/PrintStream" "println" "(Ljava/lang/String;)V"]] [goto N]
-           H [getstatic [:field "java/lang/System" "out" "Ljava/io/PrintStream;"]] [swap]
-           [invokevirtual [:method "java/io/PrintStream" "println" "(Ljava/lang/Object;)V"]]
-           N [getstatic [:field "java/lang/System" "out" "Ljava/io/PrintStream;"]] [aload_1]
+  (method {:access 0x0029 :name "syn" :desc "(Ljava/lang/Object;)V"}
+   (Code {:max-stack 1 :max-locals 1} (insns [aload_0] [monitorenter] [return]) (handlers) (attrs)))
+  (method {:access 0x0009 :name "two" :desc "(Ljava/lang/Object;)V"}
+   (Code {:max-stack 1 :max-locals 1}
+    (insns [aload_0] [monitorenter] [aload_0] [monitorenter] [aload_0] [monitorexit] [return]) (handlers) (attrs)))
+  (method {:access 0x0009 :name "value" :desc "(Ljava/lang/Object;)I"}
+   (Code {:max-stack 1 :max-locals 1} (insns [aload_0] [monitorenter] [iconst_5] [ireturn]) (handlers) (attrs)))
+  (method {:access 0x0009 :name "elsewhere" :desc "(Ljava/lang/Object;)V"}
+   (Code {:max-stack 1 :max-locals 1} (insns [aload_0] [monitorexit] [return]) (handlers) (attrs)))
+  (method {:access 0x0009 :name "holder" :desc "(Ljava/lang/Object;)Ljava/lang/String;"}
+   (Code {:max-stack 1 :max-locals 2}
+    (insns [aload_0] [monitorenter] T0 [aload_0] [invokestatic [:method "MonHeld" "elsewhere" "(Ljava/lang/Object;)V"]]
+           [ldc [:string "exited elsewhere"]] [astore_1] T1 [goto E]
+           H [pop] [ldc [:string "refused elsewhere"]] [astore_1]
+           E [aload_0] [monitorexit] [aload_1] [areturn])
+    (handlers [T0 T1 H "java/lang/Throwable"]) (attrs)))
+  (method {:access 0x0009 :name "caught" :desc "(Ljava/lang/Object;)Ljava/lang/String;"}
+   (Code {:max-stack 1 :max-locals 2}
+    (insns [aload_0] [monitorenter] [ldc [:string "returned"]] T0 [areturn] T1
+           H [pop] [ldc [:string "caught at the return"]] [astore_1]
+           [aload_0] [monitorexit] [aload_1] [areturn])
+    (handlers [T0 T1 H "java/lang/IllegalMonitorStateException"]) (attrs)))
+  (method {:access 0x0009 :name "paired" :desc "(Ljava/lang/Object;)V"}
+   (Code {:max-stack 1 :max-locals 1} (insns [aload_0] [monitorenter] [aload_0] [monitorexit] [return]) (handlers) (attrs)))
+  (method {:access 0x0029 :name "ownsync" :desc "(Ljava/lang/Object;)V"}
+   (Code {:max-stack 1 :max-locals 1} (insns [ldc [:class "MonHeld"]] [monitorexit] [return]) (handlers) (attrs)))
+  (method {:access 0x0029 :name "synfirst" :desc "(Ljava/lang/Object;)V"}
+   (Code {:max-stack 2 :max-locals 1}
+    (insns [aload_0] [monitorenter] T0 [return] T1 H [pop] [aload_0] [monitorexit]
+           [getstatic [:field "java/lang/System" "out" "Ljava/io/PrintStream;"]] [ldc [:class "MonHeld"]]
            [invokestatic [:method "java/lang/Thread" "holdsLock" "(Ljava/lang/Object;)Z"]]
            [invokevirtual [:method "java/io/PrintStream" "println" "(Z)V"]] [return])
-    (handlers [T0 T1 H "java/lang/IllegalMonitorStateException"])
-    (attrs))))
+    (handlers [T0 T1 H "java/lang/IllegalMonitorStateException"]) (attrs)))
+  (method {:access 0x0009 :name "arm" :desc "(ILjava/lang/Object;)Ljava/lang/String;"}
+   (Code {:max-stack 2 :max-locals 2}
+    (insns T0 [aload_1] [iload_0] [tableswitch K9 0 8 [K0 K1 K2 K3 K4 K5 K6 K7 K8]]
+           K0 [invokestatic [:method "MonHeld" "leave" "(Ljava/lang/Object;)V"]] [goto N]
+           K1 [invokestatic [:method "MonHeld" "thr" "(Ljava/lang/Object;)V"]] [goto N]
+           K2 [invokestatic [:method "MonHeld" "syn" "(Ljava/lang/Object;)V"]] [goto N]
+           K3 [invokestatic [:method "MonHeld" "two" "(Ljava/lang/Object;)V"]] [goto N]
+           K4 [invokestatic [:method "MonHeld" "value" "(Ljava/lang/Object;)I"]] [invokestatic [:method "java/lang/String" "valueOf" "(I)Ljava/lang/String;"]] [areturn]
+           K5 [invokestatic [:method "MonHeld" "holder" "(Ljava/lang/Object;)Ljava/lang/String;"]] [areturn]
+           K6 [invokestatic [:method "MonHeld" "caught" "(Ljava/lang/Object;)Ljava/lang/String;"]] [areturn]
+           K7 [invokestatic [:method "MonHeld" "paired" "(Ljava/lang/Object;)V"]] [goto N]
+           K8 [invokestatic [:method "MonHeld" "ownsync" "(Ljava/lang/Object;)V"]] [goto N]
+           K9 [invokestatic [:method "MonHeld" "synfirst" "(Ljava/lang/Object;)V"]]
+           N [ldc [:string "returned normally"]] T1 [areturn]
+           H [invokevirtual [:method "java/lang/Object" "getClass" "()Ljava/lang/Class;"]]
+           [invokevirtual [:method "java/lang/Class" "getName" "()Ljava/lang/String;"]] [areturn])
+    (handlers [T0 T1 H "java/lang/Throwable"]) (attrs)))
+  (method {:access 0x0009 :name "main" :desc "([Ljava/lang/String;)V"}
+   (Code {:max-stack 3 :max-locals 3}
+    (insns [new "java/lang/Object"] [dup] [invokespecial [:method "java/lang/Object" "<init>" "()V"]] [astore_1] [iconst_0] [istore_2]
+           L [getstatic [:field "java/lang/System" "out" "Ljava/io/PrintStream;"]] [iload_2] [aload_1]
+           [invokestatic [:method "MonHeld" "arm" "(ILjava/lang/Object;)Ljava/lang/String;"]]
+           [invokevirtual [:method "java/io/PrintStream" "println" "(Ljava/lang/String;)V"]]
+           [getstatic [:field "java/lang/System" "out" "Ljava/io/PrintStream;"]] [aload_1]
+           [invokestatic [:method "java/lang/Thread" "holdsLock" "(Ljava/lang/Object;)Z"]]
+           [invokevirtual [:method "java/io/PrintStream" "println" "(Z)V"]]
+           [getstatic [:field "java/lang/System" "out" "Ljava/io/PrintStream;"]] [ldc [:class "MonHeld"]]
+           [invokestatic [:method "java/lang/Thread" "holdsLock" "(Ljava/lang/Object;)Z"]]
+           [invokevirtual [:method "java/io/PrintStream" "println" "(Z)V"]]
+           [iinc 2 1] [iload_2] [bipush 10] [if_icmplt L] [return])
+    (handlers) (attrs))))
  (attrs))

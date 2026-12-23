@@ -10,6 +10,50 @@
 (defclass ^:public ^:final arbace.jvm.b2j.Rt
   (constructor ^:private [this])
 
+  ;; the monitors a frame holds (doc/jvm/B2J.md, "Monitors"; jvm-left-1223): a lifted method with monitor instructions keeps one,
+  ;; the monitors it entered and has not exited, in order. JVMS 2.11.10's structured locking as HotSpot's interpreter enforces it
+  ;; (jdk26u baf63fbe4, macroAssembler_x86.cpp's remove_activation, InterpreterRuntime's monitorexit; read for the order, no code
+  ;; copied): a monitorexit of a monitor the frame does not hold, a return with one held and an exception that leaves the frame with
+  ;; one held throw IllegalMonitorStateException, the held ones released as the frame goes, so no other thread waits for a frame
+  ;; that ended. own: a synchronized method's monitor (nil for another method), entered and exited by the forms' method; the
+  ;; method's code may exit it (gone), which is then entered again as the frame goes, for the forms' method to exit
+  (defclass ^:public ^:static ^:final Held
+    (field ^:private ^:final ^java.util.ArrayList held)
+    (field ^:private ^:final ^Object own)
+    (field ^:private ^boolean gone)
+    (constructor ^:public [this own]
+      (set! (.-held this) (java.util.ArrayList.))
+      (set! (.-own this) own))
+
+    (method ^:public enter ^void [this o]
+      (arbace.lang.BytecodeCode/monitorEnter o)
+      (.add held o))
+
+    (method ^:public exit ^void [this o]
+      (when (nil? o) (throw (NullPointerException.)))
+      (loop [^int i (unchecked-dec-int (.size held))]
+        (cond
+          (>= i 0) (if (identical? o (.get held i))
+                       (do (.remove held i) (arbace.lang.BytecodeCode/monitorExit o))
+                       (recur (unchecked-dec-int i)))
+          (and (some? own) (identical? o own) (not gone)) (do (set! gone true) (arbace.lang.BytecodeCode/monitorExit o))
+          :else (throw (IllegalMonitorStateException.)))))
+
+    ;; at a return instruction, its value computed: the method's own monitor first, then the held ones
+    (method ^:public returning ^void [this]
+      (when gone (throw (IllegalMonitorStateException.)))
+      (when (not (.isEmpty held))
+        (when (some? own) (set! gone true) (arbace.lang.BytecodeCode/monitorExit own))
+        (throw (IllegalMonitorStateException.))))
+
+    ;; what leaves the frame when e does
+    (method ^:public leaving ^Throwable [this ^Throwable e]
+      (let [bad (or gone (not (.isEmpty held)))]
+        (while (not (.isEmpty held))
+          (arbace.lang.BytecodeCode/monitorExit (.remove held (unchecked-dec-int (.size held)))))
+        (when gone (set! gone false) (arbace.lang.BytecodeCode/monitorEnter own))
+        (if bad (IllegalMonitorStateException.) e))))
+
   ;; SwitchBootstraps.typeSwitch: the first label from restart that o matches (a Class o is an instance of, a String equal to
   ;; o, an Integer equal to a Character's, Byte's, Short's or Integer's value, else equals), -1 for null, the labels' count
   ;; when none

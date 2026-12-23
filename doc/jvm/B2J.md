@@ -129,8 +129,14 @@ Every method with code is lifted the same way; nothing recognizes javac's shapes
   0). A value consumed by a consumer that does not fold still stays in its variable until the variable is written again (§11).
 - **Exceptions** (§8.2): one `try` around the dispatch; its `catch` switches on the block that raised to its handlers in the
   table's order (`instance?` of each type, a catch-all last), the exception in `s0_a`, `pc` the handler's block; else rethrows.
-- **Monitors:** `arbace.lang.BytecodeCode/monitorEnter` and `monitorExit`, the loader's (its null check). Unstructured
-  locking runs as the bytecode does.
+- **Monitors** (jvm-left-1223): structured locking as HotSpot enforces it (JVMS 2.11.10 allows it; the fixture monitor-held, java
+  26's answers). A method with a `monitorenter` or `monitorexit` keeps the monitors its frame holds (`Rt$Held`, the variable
+  `b2j$held`): a `monitorexit` of a monitor the frame does not hold throws `IllegalMonitorStateException` and leaves it locked;
+  a return, its value computed, throws it when the frame holds one, at the return instruction, so the method's own handlers
+  over it see it; an exception that leaves the frame with one held is replaced by it; the held ones are released as the frame
+  goes. A synchronized method's own monitor is the forms' method's; its code may exit it, which the return refuses too. A method
+  without monitor instructions is lifted as before. A monitor entered or exited before the constructor call is refused
+  (`:ctor`: the forms' `super` cannot be inside a `try`).
 - **jsr/ret:** `jsr` pushes the number of the block after it (kind `r`); `ret` sets `pc` from its local. The return block's
   entry state is the state before the `jsr` joined with the locals at the `ret`s.
 - **Returns:** `(return x)` narrowed by the descriptor (a boolean's low bit, `unchecked-byte` and the like: JVMS 2.11.8 and

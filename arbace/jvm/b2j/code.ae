@@ -827,8 +827,8 @@
                    (push-val sim :I (if (t/deep? n)
                                       (list 'if (list '.isInstance (deep-class n) (:e x)) 1 0)
                                       (list 'if (list 'instance? (t/class-sym n) (:e x)) 1 0))))
-      monitorenter (let [[x sim] (pop1 sim)] (emit sim (list 'arbace.lang.BytecodeCode/monitorEnter (:e x))))
-      monitorexit (let [[x sim] (pop1 sim)] (emit sim (list 'arbace.lang.BytecodeCode/monitorExit (:e x))))
+      monitorenter (let [[x sim] (pop1 sim)] (emit sim (list '.enter 'b2j$held (:e x))))
+      monitorexit (let [[x sim] (pop1 sim)] (emit sim (list '.exit 'b2j$held (:e x))))
       (refuse :opcode "the instruction " op))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1256,7 +1256,7 @@
 
 (defn- finish
   "The end of block b's simulation: [code successors] (successors [[block state] ...])."
-  [sim b {:keys [block-of n start-of rd clinit? ret-of]}]
+  [sim b {:keys [block-of n start-of rd clinit? ret-of mon?]}]
   (let [term (:term sim)
         goto (fn [sim target]
                (let [[sim ks] (spill sim)]
@@ -1297,9 +1297,15 @@
       :ret (let [[sim _] (spill sim)]
              (swap! *m* update :ret-locals #(if % (join-locals % (:locals term)) (:locals term)))
              [(emit sim (list 'set! 'pc (:e term))) []])
-      :return [(emit sim (cond (:x term) (list 'return (return-expr (:x term) rd))
+      :return [(let [ret (cond (and mon? (:x term)) '(return b2j$ret)
+                               (:x term) (list 'return (return-expr (:x term) rd))
                                clinit? '(break :b2j)
-                               :else '(return)))
+                               :else '(return))]
+                 ;; a method with monitors: the return's value computed, then the frame's monitors checked
+                 (emit sim (cond (not mon?) ret
+                                 (:x term) (list 'let [(with-meta 'b2j$ret {:tag (t/desc-sym rd)}) (return-expr (:x term) rd)]
+                                                 '(.returning b2j$held) ret)
+                                 :else (list 'do '(.returning b2j$held) ret))))
                []]
       :throw [(emit sim (list 'throw (list 'cast 'Throwable (:e term)))) []])))
 
@@ -1333,7 +1339,9 @@
                    (fn [i] (aget a (int i))))
         end-of (fn [bi] (if (< (inc bi) nb) (nth starts (inc bi)) n))
         stores0? (some #(and (= 0 (first (:args %))) ('#{astore istore lstore fstore dstore iinc} (:op %))) insns)
-        ctx {:block-of block-of :n n :rd rd :clinit? clinit?}
+        mon-ops '#{monitorenter monitorexit}
+        mon? (boolean (some #(mon-ops (:op %)) insns))
+        ctx {:block-of block-of :n n :rd rd :clinit? clinit? :mon? mon?}
         m (atom {:class own :super super :bsms bsms :news {} :this? (and (not static?) (not stores0?)) :site (str mname desc)})
         handlers-of (fn [i] (filter #(and (<= (:from %) i) (< i (:to %))) hs))
         simulate (fn [bi st on-insn]
@@ -1397,7 +1405,9 @@
                 (when (some prologue (disj (reach after -1) call-block))
                   (refuse :ctor "a block before this's constructor call is reached after it"))
                 (when (and (some (fn [h] (some #(prologue (block-of %)) (range (:from h) (:to h)))) hs))
-                  (refuse :ctor "an exception handler covers the code before this's constructor call")))
+                  (refuse :ctor "an exception handler covers the code before this's constructor call"))
+                (when (some (fn [{:keys [op i]}] (and (mon-ops op) (prologue (block-of i)))) insns)
+                  (refuse :ctor "a monitor entered or exited before this's constructor call")))
             main (sort (remove prologue (keys gen)))
             arm (fn [bi] (let [c (:code (gen bi))] (if (= 1 (count c)) (first c) (list* 'do c))))
             dispatch (fn [bis] (concat ['switch 'pc] (mapcat (fn [bi] [(long bi) (arm bi)]) bis)
@@ -1430,6 +1440,10 @@
                             (list 'loop [] sw '(recur)))))
             straight? (and (= 1 (count main)) (empty? hgroups) (empty? (:succs (gen (first main)))))
             main-form (if straight? (:code (gen (first main))) [(loop-form main)])
+            ;; a method with monitors: the ones it holds released when an exception leaves it (rt.ae's Rt$Held)
+            guard (fn [forms] (if mon?
+                                [(list* 'try (concat forms ['(catch Throwable b2j$out (throw (.leaving b2j$held b2j$out)))]))]
+                                forms))
             body (if call-block
                    (let [{:keys [code pre call]} (gen call-block)
                          [before after-code] (split-at pre code)]
@@ -1446,9 +1460,8 @@
                                             '(recur)))])
                              [call]
                              (when (contains? (mget :vars) (quote l0_a)) [(list (quote set!) (quote l0_a) (quote this))])
-                             after-code
-                             main-form))
-                   main-form)
+                             (guard (concat after-code main-form))))
+                   (guard main-form))
             body (if clinit? [(apply list 'label :b2j body)] body)
             ;; the variables: the parameters' locals from the parameters, the rest their zero
             pnames (loop [ps ps slot (if static? 0 1) out []]
@@ -1463,6 +1476,12 @@
             pinit (if (and (not static?) (contains? vars (quote l0_a))) (assoc pinit (quote l0_a) (if ctor? nil (quote this))) pinit)
             binding (fn [v vk init] [(with-meta v {:mutable true :tag (t/vtag vk)}) init])
             binds (vec (concat (binding 'pc :i (long (if (and call-block (= prologue #{call-block})) (or (first main) 0) 0)))
+                               (when mon?
+                                 [(with-meta 'b2j$held {:tag 'arbace.jvm.b2j.Rt$Held})
+                                  (list 'arbace.jvm.b2j.Rt$Held.
+                                        (cond (zero? (bit-and (long access) 0x0020)) nil
+                                              static? (t/class-sym own)
+                                              :else 'this))])
                                (mapcat (fn [[v vk]] (binding v vk (get pinit v (t/vzero vk))))
                                        (sort-by (comp str key) vars))))]
         {:body (realize (list* (quote let) binds body))
