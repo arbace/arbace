@@ -5518,13 +5518,16 @@ only from a whole gate. Which steps run is its one choice; the rest is the gate'
   it) and `GATE_CANARY`; no key holds either and no step sees them.
 - **The run** is the runner's: the pre-steps, stage 0, the builds, the second plan, the memory lane, the big-job lock, the disk
   floor, the ENOSPC rule, the outputs, the judgment. It is not audited, as no gate but the clean run and `--audit` is. Its logs are in
-  `.tmp/gate-steps`; one such run at a time in a checkout. The store is not pruned at its end.
+  `.tmp/gate-steps`. A whole gate and a `--steps` share one lock, `.tmp/gate-run.lock`: the second in a checkout is refused. The store is
+  not pruned at its end.
 - **Refused, status 2, before anything runs**: a name the plan has not; a step absent here (another CPU's host, a missing toolchain, a
   pin not made); a pre-step; a tree that is not HEAD's commit, an untracked file and an ignored one outside `.tmp`, `target` and `.claude`
-  too, since the planner keys every file it finds; a variable no key holds, which a whole gate drops and says (a run asked for with
-  `J2G_CORE=1` must not record a pass of a step that ran without it). A variable a step declares in `:env` is in its key, and runs.
+  too, since the planner keys every file it finds, and one git is told not to look at (assume-unchanged, skip-worktree); a variable the
+  tree's code reads and no key holds, which a whole gate drops and says (a run asked for with `J2G_CORE=1` must not record a pass of a
+  step that ran without it); a declared one that no selected step declares; a `GATE_HEAVY_CMD` other than bin/heavy-lock, but over a
+  test's own store (`true` made a heavy step run nothing), which a whole gate refuses too.
 - **No pass**: a step that failed; one behind a need that did not pass; one deferred for the disk (the run is INCOMPLETE, status 3); one
-  whose declared inputs, or any other file of the tree, or HEAD, changed while it ran. Every step's line at the end says `pass NAME at KEY`
+  during which any file of the tree, or HEAD, changed (and, as in every gate, its inputs: below). Every step's line at the end says `pass NAME at KEY`
   or `no pass NAME: WHY`; a step that passed and whose pass is not in the store fails the run, where a whole gate warns.
   A step over the memory budget is refused by the plan; there is no deferral for memory (the lane waits).
 - Its last line is `== gate --steps passed`, never `== gate passed`: it is not a gate of the commit.
@@ -5534,14 +5537,32 @@ reads no pass (`rerun=1`); it publishes its passes, marked `:clean`, into the sh
 committed record `test/gate/clean-TAG.edn` and its runs' logs, never from the store. So a `--steps` pass spares work to `--full`,
 `--weekly` and the essential gate, not to a clean run. That a clean run should take it is not ruled, and is not built.
 
-**The environment** (queue 023's scrub, `gate_scrub_env`). The scrub named families, and 1,041 of the 1,715 names the tree reads from its
-environment were in none (`CORE_OCAML_FIBERS`, `C2R_REFS`, `CGO_REFS`, `CPPI_ROUTE`, `GOAMD64`, ...): set by the caller they reached
-every step, and no key held them. Now `gate_env_read` drops every exported name that the tree's code holds as a word, found when the gate starts, so
-that a new switch needs no list; Go's own names likewise. What passes: `gate_keep_env` (scheduling, places, the gate's hooks), `gate_pass_env`
-(the shell's, terminal's and locale's, `GOCACHE`, `JDK`), the pins' names by their own rule, and `:env`'s. The clean run's launcher had a shorter
-list still, without `CORE_KERNEL_REGS` and `CI_AOT_ROUTE`; it drops the same names now. The reader of `:env` took a minute of CPU at every
-gate's start and `--plan` (a `substr` of the whole table a character); it goes line by line, 2 s, the same 53 names.
+**The store, in every gate.** A pass is recorded only when the step's inputs are what the plan keyed: the same digests, none changed and put
+back meanwhile (a ctime later than the step's start, `NAME.start`; so a test must copy the checkout's files, not hard-link them, a link moving
+the ctime), none added under its rules (`plan/NAME.rules`), no pin absent in the plan there now. A pass's kept output has a digest (`:out-sha256`),
+read by the planner and again when it is restored; a record without it, or without its log's, is no pass. A step that ends with status 0 and
+whose log has no line of its `:summary` fails (status 65): it did not say what it judged. The bytes of stage 0 and of Go's own tools are held to
+their digests at the gate's start (bin/lib/seed-go.bash's `seed_go_exes_whole` and `seed_go_tools_check`, when the checkout has them).
+
+**The environment.** A step starts from an empty one, `env -i`, with
+
+- the names of one written list, `step_env_names` in bin/lib/gate-run.bash: who and where (`HOME`, `PATH`, `TMPDIR`, `USER`, `TERM`), the locale and
+  zone fixed (`LANG=C.UTF-8`, `TZ=UTC`, no `LC_*`), what the gate itself sets for it (its executables, its lock, the pins);
+- the names it declares in `:env`, whose values its key holds;
+- nothing else. The proxies and `SSL_CERT_*` go to the pins' and stage 0's fetches alone; a step that fetches would declare them.
+
+The gate itself starts again the same way, with the names it judges. What the caller had set and no step gets is said in a line. The search for
+the names our code reads (`gate_env_read`) decides that line, and `--steps`' refusal, never what a step sees. Before this a scrub dropped names: first
+listed families, 1,041 of the 1,715 names the tree reads being in none (`CORE_OCAML_FIBERS`, `GOAMD64`, ...), then every name found in the code, which
+still let through `BASH_ENV`, exported functions, `LD_PRELOAD`, `MAKEFLAGS` and what only jdk/ reads.
+
+**A test has a step.** `test/gate/elsewhere-test.bash` (in gate-tests) fails for a `*-test.bash` outside test/gate/ that no step's command names and that has no
+row in `test/gate/elsewhere.txt`, and runs the short ones itself; those of a minute or more are weekly steps: `c2j-tests`, `core-resume`, `c-musl-lock`,
+`goi-retry`, `repr-go-controls`, `java-runner`, `mliri-aot-cache`. One stays by hand, `test/python/aot-lock-test.bash`, which removes the checkout's own
+extracted CPython. On 2026-12-23 no step ran 29 of them. Run again, six failed: `rv64i-go-check-lock` counted two runs where go-check makes four, `judge-parse` and
+`java/audited` judged records that had moved on, `gcref` (a pipe into `grep -q`) and `mlir/aot-cache` (the first file `find` gives) were at fault now and then, all cured;
+`java/runner` fails seven of its ten fixtures on stage 0 ("not an object of a class made at run time"), and is open.
 
 Tests: `test/gate/steps-test.bash` runs the whole `bin/gate` in a made-up repository (its own store, Go root and table, stand-ins for the
 builds), a control for each refusal above, and mutants of `bin/gate`, each caught by its control. `test/bin/switches-test.bash`, the full gate's step
-`switches`, sets every name the tree reads, about 1,700, at once: one let through that is not in its list of harmless ones fails.
+`switches`, holds the written list, with the declared names, to every name the steps' commands use, bin/ requires and the gate exports.

@@ -1221,7 +1221,7 @@ ci-cinterp-check: ## CInterp's Go side (go/arbace/cinterp, ci, crt) built with a
 	bin/ci cinterp-check $(if $(EXE),--exe $(EXE))
 ci-divergences: ## ci's recorded check judged against its classes, test/c/divergences.edn (bin/ci divergences)
 	bin/ci divergences
-ci-musl-lock-test: ## the musl forms cache's index and lock test, by hand (test/c/musl-lock-test.bash; no gate step)
+ci-musl-lock-test: ## the musl forms cache's index and lock test, by hand (test/c/musl-lock-test.bash; the weekly step c-musl-lock)
 	test/c/musl-lock-test.bash
 ci-musl: ## musl 1.2.6 prepared and read into C forms for ci's libc, .tmp/ci-musl/ (bin/ci musl prepare, bin/ci musl read)
 	bin/ci musl prepare && bin/ci musl read
