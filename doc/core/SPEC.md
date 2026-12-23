@@ -4531,10 +4531,15 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   Drop impl (Box, Vec) has no body in the vocabulary, and is refused by name.
 - **A macro's name by its scopes** (rust-front-left-1223; rustc_resolve's macros.rs, early_resolve_ident): the expander took a macro by
   its last segment alone, so `use m as k` had no macro, `a::m!()` and `b::m!()` were one, and a module's own `vec!` was the whole
-  crate's. It now looks where rustc does (`scoped-macro`): the macro_rules! in scope by the text (out of a module by #[macro_use]
-  alone), then the module's items, imports and globs, #[macro_export]'s at the root, then std's; `$crate` is the crate of the macro's text.
-  Left to the name alone, as before: a name an import in a block or in a macro's output brings, a `macro` item a macro makes, another
-  crate's. The judge: macros.rs (23 legal programs), ambiguous.rs, and b51, each call's value (c2r_mutability_controls).
+  crate's. It now looks where rustc does (`scoped-macro`): the macro_rules! in scope by the text, to its block's or module's end (out of
+  a module by #[macro_use] alone); then the items, imports and globs of the blocks around the call and of its module, #[macro_export]'s
+  at the root, each only where its visibility lets the asking module see it; then std's; `$crate` is the crate of the macro's text. The tree of
+  these scopes (`new-node`) grows with the items macros make, and a `macro` item's text is looked up first among the names it gives
+  itself, which nothing else sees, then where the item is. What the tree cannot tell (a name a macro call not expanded yet may make,
+  another crate's) is the one macro of that name; where there are two, or one beside std's, it is refused by name. DECISION (not
+  ruled): refused also where rustc, which tries such a call again later, takes it. Left: E0659 of a std macro's name a macro's output
+  gives (r07-r10 of the review), and of `r#try`, taken as the program's own. The judge: macros.rs (89 programs, the
+  macro told by its type), ambiguous.rs, b51, each call's value, and b52, refused (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

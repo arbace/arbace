@@ -51,6 +51,7 @@
 (def ^:dynamic *file-name* nil)
 ;; queue 600 H5: an atom (expand-file binds it): the marks of expansions a std macro without
 ;; #[allow_internal_unstable(edition_panic)] transcribed, whose edition (std's, 2024) decides a panic! they write
+(def ^:dynamic *decl-sites* (atom {}))   ; atom: a `macro` item's expansion's mark -> the item's scope and place, {:node N :pos P}
 (def ^:dynamic *std-marks* nil)
 ;; queue 400: when true, a `$x:block` fragment goes into the output as its own tokens, not as a placeholder: libc's f! and
 ;; safe_f! put `$body:block` where a function's body stands (`fn $i(..) -> $ret $body`), which rustc's parser takes as the
@@ -917,6 +918,7 @@
     ;; (debug_assert!; assert!, panic! and unreachable! are builtins) and stops at any other: std's macros are 2024's
     (when (and *std-marks* (str/includes? (str (:name mac)) "::") (not= "core::macros::debug_assert" (str (:name mac))))
       (swap! *std-marks* conj mark))
+    (when (and (:decl mac) (:node mac)) (swap! *decl-sites* assoc mark (select-keys mac [:node :pos])))
     (when *mark-crates*
       (swap! *mark-crates* assoc mark (let [n (str (:name mac))] (if (str/includes? n "::") (first (str/split n #"::")) "crate")))
       ;; RF12: a macro 2.0's tokens resolve at its definition (def-site hygiene)
@@ -1229,140 +1231,297 @@
 (def ^:private std-builtins #{"cfg_select" "pattern_type" "include_str" "format_args" "format_args_nl" "const_format_args" "panic" "unreachable" "assert" "stringify"
                               "line" "column" "file" "concat" "include" "cfg" "env" "cfg_if" "asm" "global_asm"})
 
-(declare expand-form)
+(declare expand-form expand-stmt)
 
-;; rust-front-left-1223: a macro's name by its scopes (rustc_resolve's macros.rs, early_resolve_ident; ident.rs), where what follows
-;; can tell: first the text's (macro_rules!, from its definition on, out of a module by #[macro_use] alone), then the module's items,
-;; imports and globs, then std's. What it cannot tell (an import in a block, a macro's own `use`, a name of another crate) is left to
-;; the name alone, *macros*, as before
+;; rust-front-left-1223: a macro's name by its scopes (rustc_resolve's macros.rs, early_resolve_ident; ident.rs): first the text's
+;; (macro_rules!, from its definition to its block's or its module's end, out of a module by #[macro_use] alone), then the items, the
+;; imports and the globs of the blocks around and of the module, then std's. The tree of the scopes grows with what macros make; a
+;; `macro` item's text is looked up where the item is. What the tree cannot tell, a name a macro call not expanded yet may make, one of
+;; another crate, is the one macro of that name; of two it is refused by name
 
 (def ^:dynamic *text* nil)     ; atom: the macro_rules! in scope by the text, {NAME ENTRY}
-(def ^:dynamic *mod* nil)      ; the module being expanded: {:root (delay NODE) :parent NODE :items [ITEM] :mods (delay {NAME NODE}) :uses (delay [USE])}
-(def ^:dynamic *block-uses* nil)   ; atom: the names imports in blocks, and macros' own, bring, :glob for a glob's
+(def ^:dynamic *mod* nil)      ; the scope being expanded (new-node), a module's or a block's
+(def ^:dynamic *pos* [0 0])    ; where in it: [the item's or statement's index, the number of what a macro there made]
+(def ^:dynamic *tree* nil)     ; {:made ATOM the count of made items, :exports ATOM {NAME [ENTRY]}, :defs ATOM {NAME #{SPAN}}, :memo ATOM}
 
 (defn- macro-entry [idf md]
   {:name (second idf) :decl (= false (fget md :macro_rules)) :arms (macro-arms (dump-tts->items (second (fget (fget md :body) :tokens)) nil))})
 
-(defn- define-macro! "The macro E in scope from here on; a module's `macro` item by its module alone (not BLOCK?)" [e block?]
-  (swap! *macros* assoc (:name e) e)
-  (when (and *text* (or block? (not (:decl e)))) (swap! *text* assoc (:name e) e)))
+;; A name a `macro` item's text gives is its expansion's alone: here it is `NAME @MARK`
+(defn- opaque "The mark of the identifier (or a span) X where a `macro` item's expansion wrote it" [idf]
+  (let [m (when (and (seq? idf) (= 'id (first idf))) (nth idf 2 0))] (when (contains? @*decl-sites* m) m)))
+(defn- hname [idf] (if-let [m (opaque idf)] (str (second idf) " @" m) (second idf)))
+(defn- glob-name "What to ask the glob import U for, for the name NM; nil where U does not give it" [u nm]
+  (let [i (str/index-of nm " @")]
+    (if-let [m (:opaque u)] (when (str/ends-with? nm (str " @" m)) (subs nm 0 i)) (when-not i nm))))
 
 (defn- attr-of? [it nm] (boolean (some #(= nm (attr-name %)) (fget it :attrs))))
 
-(defn- use-leaves "A use tree's names: [{:segs [S ...] :name N}|{:segs [S ...] :glob true}]" [tree prefix]
-  (let [segs (into prefix (map #(second (fget % :ident)) (fget (fget tree :prefix) :segments))) k (fget tree :kind) h (if (seq? k) (first k) k)]
+(defn- placeholder? "Whether a macro definition is a builtin's placeholder, left to the builtin (C4)" [it nm]
+  (and (contains? std-builtins nm) (attr-of? it "rustc_builtin_macro")))
+
+(defn- define-macro! "The macro IT defines, in scope from here on; a `macro` item by its scope alone (the tree's)" [it more]
+  (let [[_ idf md] (fget it :kind) e (merge (macro-entry idf md) {:node *mod* :pos *pos*} more) nm (:name e)]
+    (swap! *macros* assoc nm e)
+    (when *tree*
+      (swap! (:defs *tree*) update nm (fnil conj #{}) (fget it :span))
+      (when-not (:decl e) (swap! *text* assoc (hname idf) e)))))
+
+(defn- use-leaves "A use tree's names: [{:segs [S ...] :name N}|{:segs [S ...] :glob true}], :opaque the mark of a `macro` item's text; ID0 the first segment's"
+  [tree prefix id0]
+  (let [ids (map #(fget % :ident) (fget (fget tree :prefix) :segments)) id0 (or id0 (first ids)) segs (into prefix (map second ids)) k (fget tree :kind) h (if (seq? k) (first k) k)]
     (case h
       Simple (let [r (second k) r (if (and (seq? r) (= 'Some (first r))) (second r) r) self? (and (next segs) (= "self" (peek segs)))
                    segs (if self? (pop segs) segs)]
-               [{:segs segs :name (if (and (seq? r) (string? (second r))) (second r) (peek segs))}])
-      Glob [{:segs segs :glob true}]
-      Nested (mapcat #(use-leaves (if (= 'tuple (first %)) (second %) %) segs) (fget k :items))
+               [{:segs segs :opaque (opaque id0)
+                 :name (cond (and (seq? r) (string? (second r))) (hname r) (and (seq? (last ids)) (not self?)) (hname (last ids)) :else (peek segs))}])
+      Glob [{:segs segs :glob true :opaque (opaque id0)}]
+      Nested (mapcat #(use-leaves (if (= 'tuple (first %)) (second %) %) segs id0) (fget k :items))
       nil)))
 
-(defn- uses-of [items] (for [[i it] (map-indexed vector items) :let [k (fget it :kind)] :when (and (seq? k) (= 'Use (first k))) u (use-leaves (second k) [])] (assoc u :at i)))
+(declare add-item)
 
-(defn- mod-node [root parent items]
-  (let [me (promise) items (vec (keep #(when (seq? %) (cfg-item %)) items))
-        node {:id (Object.) :root (or root me) :parent parent :items items :uses (delay (vec (uses-of items)))
-              :mods (delay (into {} (for [it items :let [k (fget it :kind)] :when (and (seq? k) (= 'Mod (first k)))
-                                          :let [mk (nth k 3)] :when (and (seq? mk) (= 'Loaded (first mk)))]
-                                      [(second (nth k 2)) (mod-node (or root me) @me (second mk))])))}]
-    (deliver me node)
-    node))
+(defn- new-node
+  "A scope: KIND :mod or :block, in PARENT at AT (*pos*), its ITEMS [[POS ITEM]..]; SRC the vector they were written in. :st holds the
+  names: :singles {NAME [USE]} :globs [USE] :mods {NAME DELAY} :macros {NAME [DEF]} :others the names of what is neither, :leaks
+  [[POS NAME]] its #[macro_use] modules, :calls {POS CALL} the macro calls not expanded yet"
+  [kind parent at src items]
+  (let [n {:id (Object.) :kind kind :parent parent :at at :src src :st (atom nil)}]
+    (reset! (:st n) (reduce (fn [st [pos it]] (add-item st n pos it)) {:singles {} :globs [] :mods {} :macros {} :others #{} :leaks [] :calls {}} items))
+    n))
 
-(defn- macro-defs "NODE's own macro definitions of the name NM: [INDEX ITEM]" [node nm]
-  (for [[i it] (map-indexed vector (:items node)) :let [k (fget it :kind)] :when (and (seq? k) (= 'MacroDef (first k)) (= nm (second (second k)))
-                                                                                  ;; (C4: not a builtin's placeholder definition)
-                                                                                  (not (and (contains? std-builtins nm) (attr-of? it "rustc_builtin_macro"))))] [i it]))
+(defn- mod-node [parent at items] (new-node :mod parent at items (map-indexed (fn [i it] [[i 0] it]) items)))
 
-(defn- entry-of [it] (let [[_ idf md] (fget it :kind)] (macro-entry idf md)))
+(defn- add-item [st node pos it]
+  (let [it (when (seq? it) (cfg-item it)) k (when it (fget it :kind)) h (when (seq? k) (first k)) vis (when it (fget it :vis))]
+    (case h
+      Use (reduce (fn [st u] (let [u (assoc u :at pos :vis vis)] (if (:glob u) (update st :globs conj u) (update-in st [:singles (:name u)] (fnil conj []) u))))
+                  st (use-leaves (second k) [] nil))
+      Mod (let [nm (hname (nth k 2)) mk (nth k 3) loaded? (and (seq? mk) (= 'Loaded (first mk)))]
+            (cond-> (assoc-in st [:mods nm] (if loaded? (delay (mod-node node pos (second mk))) :unsure))
+              (and loaded? (attr-of? it "macro_use")) (update :leaks conj [pos nm])))
+      ExternCrate (let [[_ orig idf] k orig (if (and (seq? orig) (= 'Some (first orig))) (second orig) orig)
+                        crate (cond (string? orig) orig (seq? orig) (second orig) :else (second idf))]
+                    (assoc-in st [:mods (second idf)] {:crate crate}))
+      MacroDef (let [[_ idf md] k nm (second idf)]
+                 (if (placeholder? it nm)
+                   st
+                   (update-in st [:macros (hname idf)] (fnil conj [])
+                              {:at pos :vis vis :rules (not= false (fget md :macro_rules))
+                               :entry (delay (cond-> (assoc (macro-entry idf md) :node node :pos pos) (= :block (:kind node)) (assoc :def-ctxt (nth idf 2 0))))})))
+      MacCall (assoc-in st [:calls pos] (second k))
+      (Struct Union Enum Trait TraitAlias TyAlias) (let [i (some #(when (and (seq? %) (= 'id (first %))) (second %)) (if (= 'id (first (or (when (seq? (second k)) (second k)) [nil]))) (rest k) (when (seq? (second k)) (second k))))]
+                                                     (if i (update st :others conj i) st))
+      st)))
 
-(defn- rules? [it] (not= false (fget (nth (fget it :kind) 2) :macro_rules)))
+(defn- stmt-node "The scope of the block of statements X, where it has an item or a macro call; else the one around" [x]
+  (if-not (and *mod* (some #(let [k (fget % :kind)] (and (seq? k) (#{'Item 'MacCall} (first k)))) x))
+    *mod*
+    (new-node :block *mod* *pos* x
+              (keep-indexed (fn [i s] (let [k (fget s :kind)]
+                                        (when (seq? k)
+                                          (case (first k)
+                                            Item [[i 0] (second k)]
+                                            MacCall [[i 0] (list 'Item :attrs [] :kind (list 'MacCall (fget (second k) :mac)))]
+                                            nil))))
+                            x))))
 
-(defn- exported "The crate's #[macro_export] macro NM" [node nm]
-  (last (concat (for [[_ it] (macro-defs node nm) :when (and (rules? it) (attr-of? it "macro_export"))] it)
-                (keep #(exported % nm) (vals @(:mods node))))))
+(defn- made-at! "[[POS ITEM]..] of ITEMS a macro made here, in the scope from now on" [items]
+  (if-not *tree*
+    (mapv (fn [it] [*pos* it]) items)
+    (let [ps (mapv (fn [it] [[(first *pos*) (swap! (:made *tree*) inc)] it]) items)]
+      (when (seq ps)
+        (swap! (:st *mod*) (fn [st] (reduce (fn [st [p it]] (add-item st *mod* p it)) st ps)))
+        (reset! (:memo *tree*) {}))
+      ps)))
 
-(declare node-macro)
+(defn- normal "The module a scope is in" [n] (if (= :block (:kind n)) (recur (:parent n)) n))
+(defn- root-node [n] (if (:parent n) (recur (:parent n)) n))
+(defn- scopes "The scopes a name is looked up in from N: the blocks', then the module's" [n] (if (= :block (:kind n)) (cons n (scopes (:parent n))) [n]))
+(defn- within? [n m] (loop [n n] (cond (nil? n) false (identical? (:id n) (:id m)) true :else (recur (:parent n)))))
 
-(defn- walk-node "The module the segments SEGS name from NODE, nil when not known; USE? an import's path" [node segs use? seen]
-  (loop [n node segs segs first? true]
-    (if-let [s (first segs)]
-      (when n
-        (recur (cond (= "self" s) n
-                     (= "crate" s) (when first? @(:root n))
-                     (= "super" s) (:parent n)
-                     :else (let [at (if (and first? use? (= 2015 (:ed *root*))) @(:root n) n)]
-                             (or (get @(:mods at) s)
-                                 (some (fn [u] (when (and (= s (:name u)) (not (contains? seen [(:id at) s])))
-                                                 (walk-node at (:segs u) true (conj seen [(:id at) s]))))
-                                       @(:uses at)))))
-               (rest segs) false))
-      n)))
+(defn- visible?
+  "Whether what has the visibility VIS in the scope OWNER is seen from VIEWER (nil: from anywhere)"
+  [vis owner viewer]
+  (let [k (when (seq? vis) (fget vis :kind)) o (normal owner)]
+    (cond (or (nil? viewer) (nil? k) (= 'Public k)) true
+          (seq? k) (let [segs (mapv #(second (fget % :ident)) (fget (fget k :path) :segments))
+                         m (case (first segs)
+                             "self" o "super" (if-let [p (:parent o)] (normal p) o)
+                             ;; (`pub(in crate::a)`)
+                             (reduce (fn [n s] (when n (let [m (get-in @(:st n) [:mods s])] (when-not (= :unsure m) (force m))))) (root-node o) (remove #{"crate" "{{root}}"} segs)))]
+                     (or (nil? m) (nil? (:st m)) (within? viewer m)))
+          :else (within? viewer o))))
 
-(defn- path-macro "The macro SEGS names from NODE: an entry, {:std NAME} or nil" [node segs use? seen]
-  (let [nm (peek segs) lead (first segs)]
-    (if-let [n (walk-node node (pop segs) use? seen)]
-      (when (next segs) (node-macro n nm seen))
-      (when (and (= 2 (count segs)) (#{"std" "core" "alloc"} lead) (or (get *std* nm) (contains? std-builtins nm))
-                 (nil? (walk-node node [lead] use? seen)) (nil? (walk-node @(:root node) [lead] use? seen)))
-        {:std nm}))))
+(defn- idents "The identifiers and the `*` in the tokens under X" [x]
+  (cond (instance? Tok x) (let [^Tok t x] (case (.-kind t) :Ident [(str (.-sym t))] :Star ["*"] nil))
+        (map? x) (mapcat idents (vals x))
+        (coll? x) (mapcat idents x)))
 
-(defn- textual "The macro_rules! NM the text has in scope at item AT of NODE" [node nm at]
-  (when node
-    (or (last (for [[i it] (macro-defs node nm) :when (and (rules? it) (< i at))] it))
-        (textual (:parent node) nm Long/MAX_VALUE))))
+(defn- std-has? [nm] (or (contains? *std* nm) (contains? std-builtins nm)))
+
+(defn- may-make?
+  "Whether a macro call of the scope N not expanded yet may make the name NM: its text, or its macro's, has the name or a glob, and
+  `use`, `mod`, `macro_rules` or `macro`. Never a macro of std's name: what a macro makes may not shadow it (rustc's E0659)"
+  [n nm]
+  (and (not (std-has? nm))
+       (some (fn [[_ mac]] (let [m (mac-name mac) xs (set (concat (idents (mac-input mac)) (idents (map second (:arms (get @*macros* m))))))]
+                             (or (= "include" m) (and (some xs ["use" "mod" "macro_rules" "macro" "extern"]) (or (contains? xs nm) (contains? xs "*"))))))
+             (:calls @(:st n)))))
+
+;; A question's answers: an entry (of a macro) or a node (of a module); {:std NAME}, {:crate C}; :none, a name that is no module's; :unsure,
+;; the tree cannot tell; nil, nothing of the name. Q an atom, what the question has answered on its way (a circle of globs asked once)
+
+(defn- once [q key f]
+  (let [r (get @q key ::none)]
+    (if-not (= ::none r)
+      r
+      (do (swap! q assoc key nil) (let [r (f)] (swap! q assoc key r) r)))))
+
+(declare walk-path node-macro mod-in named-in)
+
+(defn- from "The scope the first segment of the import U of the scope N is looked up in, and that segment" [n u q]
+  (let [s (first (:segs u)) m (:opaque u) h (str s " @" m)]
+    (if (and m (not (some #(mod-in % h n q) (scopes n)))) [(:node (get @*decl-sites* m)) (:segs u)] [n (if m (assoc (:segs u) 0 h) (:segs u))])))
+(defn- walk-use "The module SEGS, a part of the import U's of the scope N, name" [n u segs q]
+  (let [[m [s]] (from n u q)] (walk-path m (assoc segs 0 s) true q)))
+
+(defn- mod-in "The module the name S is in the scope N alone, as VIEWER sees it" [n s viewer q]
+  (once q [:mod (:id n) s (:id viewer)]
+        (fn []
+          (let [st @(:st n)]
+            (or (force (get (:mods st) s))
+                (when (contains? (:others st) s) :none)
+                (when-let [u (first (get (:singles st) s))]
+                  (when-not (= [s] (:segs u)) (or (walk-use n u (:segs u) q) :unsure)))
+                (let [rs (for [u (:globs st) :when (visible? (:vis u) n viewer)
+                               :let [s (glob-name u s) g (when s (walk-use n u (:segs u) q))] :when (and g (not (:crate g)) (not= :none g))]
+                           (if (= :unsure g) :unsure (mod-in g s n q)))]
+                  (or (some #(when-not (= :unsure %) %) rs) (some #{:unsure} rs)))
+                (when (may-make? n s) :unsure))))))
+
+(defn- walk-path "The module SEGS name from the scope N; USE? an import's path" [n segs use? q]
+  (loop [cur nil segs (seq segs) at0? true]
+    (if-not segs
+      cur
+      (let [s (first segs)
+            r (cond (and (= "self" s)) (if at0? (normal n) cur)
+                    (= "crate" s) (root-node n)
+                    (= "super" s) (let [m (if at0? (normal n) cur)] (when-let [p (:parent m)] (normal p)))
+                    (= "{{root}}" s) (if (= 2015 (:ed *root*)) (root-node n) {:extern true})
+                    (or (:extern cur) (and at0? use? (= 2015 (:ed *root*))))
+                    (or (when at0? (mod-in (root-node n) s n q)) {:crate s})
+                    at0? (or (some #(mod-in % s n q) (scopes n)) (when (#{"std" "core" "alloc"} s) {:crate s}))
+                    (:crate cur) (assoc cur :sub true)
+                    :else (mod-in cur s nil q))]
+        (if (or (nil? r) (keyword? r)) r (recur r (next segs) false))))))
+
+(defn- crate-macro "The macro NM of a module of another crate" [c nm glob?]
+  (cond (not (#{"std" "core" "alloc"} (:crate c))) :unsure
+        (and (std-has? nm) (not (and glob? (:sub c)))) {:std nm}))
+
+(defn- path-macro "The macro SEGS name from the scope N" [n segs q]
+  (let [m (walk-path n (pop segs) false q)]
+    (cond (nil? m) :unsure
+          (keyword? m) (when (= :unsure m) m)
+          (:crate m) (crate-macro m (peek segs) false)
+          :else (node-macro m (peek segs) nil q))))
+
+(defn- text-in "The macro_rules! NM the text of the scope N leaves in scope before POS (nil: at its end)" [n nm pos]
+  (let [st @(:st n) before? #(or (nil? pos) (neg? (compare % pos)))
+        ds (for [m (get (:macros st) nm) :when (and (:rules m) (before? (:at m)))] [(:at m) (:entry m)])
+        ls (for [[p s] (:leaks st) :when (before? p) :let [m (force (get (:mods st) s)) e (when (:st m) (text-in m nm nil))] :when e] [p e])]
+    (force (second (last (sort-by first (concat ds ls)))))))
+
+(defn- textual "The macro_rules! NM in scope by the text at POS of the scope N" [n nm pos]
+  (when n (or (text-in n nm pos) (textual (:parent n) nm (:at n)))))
+
+(defn- named-in
+  "The macro a name alone, S, names at POS of the scope N: the text's, the scopes', std's; first, of a `macro` item's text (its mark M),
+  what that text gives, then as at the item"
+  [n s pos m q]
+  (let [look (fn [n s pos] (or (textual n s pos) (some #(node-macro % s n q) (scopes n)))) site (when m (get @*decl-sites* m))]
+    (or (if site (or (look n (str s " @" m) pos) (look (:node site) s (:pos site))) (look n s pos))
+        (when (std-has? s) {:std s}))))
 
 (defn- node-macro
-  "The macro NM of the module NODE: its items', its imports', its globs' (two that differ: resolve's E0659): an entry, {:std NAME}, nil"
-  [node nm seen]
-  (let [key [(:id node) nm]]
-    (when-not (contains? seen key)
-      (let [seen (conj seen key)]
-        (or (when-let [it (or (last (for [[_ it] (macro-defs node nm) :when (not (rules? it))] it))
-                              (when (identical? (:id node) (:id @(:root node))) (exported node nm)))]
-              (entry-of it))
-            (some (fn [u] (when (= nm (:name u))
-                            (let [segs (:segs u)]
-                              (if (next segs)
-                                (path-macro node segs true seen)
-                                (or (some-> (textual node (first segs) (:at u)) entry-of)
-                                    (when (not= nm (first segs)) (node-macro node (first segs) seen))
-                                    (when (and (or (get *std* (first segs)) (contains? std-builtins (first segs))) (empty? (macro-defs node (first segs)))) {:std (first segs)}))))))
-                  @(:uses node))
-            (some (fn [u] (when (:glob u) (some-> (walk-node node (:segs u) true seen) (node-macro nm seen)))) @(:uses node)))))))
+  "The macro NM of the scope N as VIEWER sees it: its `macro` item, the crate's exported one at the root, its import, its globs' (two that
+  differ are resolve's E0659)"
+  [n nm viewer q]
+  (once q [:macro (:id n) nm (:id viewer)]
+        (fn []
+          (let [st @(:st n)
+                own (or (when-let [m (last (remove :rules (get (:macros st) nm)))] [(force (:entry m)) (:vis m)])
+                        (when-not (:parent n) (when-let [e (last (get @(:exports *tree*) nm))] [e nil]))
+                        (some (fn [u] (let [segs (:segs u)
+                                            r (if (next segs)
+                                                (let [m (walk-use n u (pop segs) q)]
+                                                  (cond (nil? m) :unsure (keyword? m) (when (= :unsure m) m)
+                                                        (:crate m) (crate-macro m (peek segs) false)
+                                                        :else (node-macro m (peek segs) nil q)))
+                                                (named-in n (first segs) (:at u) (:opaque u) q))]
+                                        (when r [r (:vis u)])))
+                              (get (:singles st) nm)))]
+            (if own
+              (when (visible? (second own) n viewer) (first own))
+              (let [rs (for [u (:globs st) :let [nm (glob-name u nm)] :when (and nm (visible? (:vis u) n viewer)) :let [g (walk-use n u (:segs u) q)]]
+                         (cond (nil? g) :unsure (keyword? g) (when (= :unsure g) g) (:crate g) (crate-macro g nm true) :else (node-macro g nm n q)))]
+                (or (some #(when-not (= :unsure %) %) rs) (some #{:unsure} rs)
+                    (when (may-make? n nm) :unsure))))))))
+
+(defn- scope-macro "node-macro of a scope the call is in" [n nm]
+  (let [key [(:id n) nm] r (get @(:memo *tree*) key ::none)]
+    (if (and (= :mod (:kind n)) (not= ::none r))
+      r
+      (let [r (node-macro n nm n (atom {}))] (when (= :mod (:kind n)) (swap! (:memo *tree*) assoc key r)) r))))
 
 (defn- scoped-macro
-  "The macro a call's path names by its scopes: an entry, {:std NAME}, or nil, left to the name alone"
+  "The macro a call's path names by its scopes: an entry, {:std NAME}, :unsure, or nil"
   [mac]
-  (let [segs (mapv #(second (fget % :ident)) (:segments (apply hash-map (rest (fget mac :path))))) nm (peek segs)
+  (let [ids (mapv #(fget % :ident) (:segments (apply hash-map (rest (fget mac :path))))) segs (mapv second ids) nm (peek segs)
         std? (and *std-marks* (contains? @*std-marks* (span-mark (fget (fget mac :path) :span))))
+        ;; (a `macro` item's own text: what it gives itself, then as at the item)
+        m (opaque (first ids)) site (when m (get @*decl-sites* m)) h (str (first segs) " @" m)
         segs (if (= "$crate" (first segs)) (assoc segs 0 (if std? "std" "crate")) segs)
-        segs (if (and (= "{{root}}" (first segs)) (#{"std" "core" "alloc"} (second segs))) (subvec segs 1) segs)]
-    (when (and *mod* (not-any? #{"$crate" "{{root}}"} segs))
+        look (fn [n nm] (some #(scope-macro % nm) (scopes n)))]
+    (when *tree*
       (if (next segs)
-        (if std?
-          (when (or (get *std* nm) (contains? std-builtins nm)) {:std nm})
-          (path-macro *mod* segs false #{}))
-        (or (get @*text* nm)
-            (when-not (or (contains? @*block-uses* nm) (contains? @*block-uses* :glob))
-              (or (node-macro *mod* nm #{})
-                  (when (or (get *std* nm) (contains? std-builtins nm)) {:std nm}))))))))
+        (cond std? (when (std-has? nm) {:std nm})
+              (and site (some #(mod-in % h *mod* (atom {})) (scopes *mod*))) (path-macro *mod* (assoc segs 0 h) (atom {}))
+              :else (path-macro (if site (:node site) *mod*) segs (atom {})))
+        (or (if site
+              (or (get @*text* h) (look *mod* h) (textual (:node site) nm (:pos site)) (look (:node site) nm))
+              (or (get @*text* nm) (look *mod* nm)))
+            (when (std-has? nm) {:std nm}))))))
 
-(defn- note-uses! "The names the imports among ITEMS bring, in *block-uses* from here on" [items]
-  (when *block-uses* (doseq [u (uses-of items)] (swap! *block-uses* conj (if (:glob u) :glob (:name u))))))
+(defn- named-macro
+  "The macro of the name NM where its scopes do not tell: the one there is. Of two, or of one beside std's, none is taken for the
+  other (a library's file: the last, as it was)"
+  [nm]
+  (when (and *tree* (not *virtual*) (< 1 (+ (count (get @(:defs *tree*) nm)) (if (std-has? nm) 1 0))))
+    (throw (ex-info (str "expand: which macro " nm " is, its scopes do not tell (" (count (get @(:defs *tree*) nm)) " of the name)") {:expand true})))
+  (get @*macros* nm))
 
-(defn- stmt-items [stmts] (for [s stmts :let [k (fget s :kind)] :when (and (seq? k) (= 'Item (first k)))] (second k)))
-
-(defn- expand-scoped
-  "The item IT's inside expanded, a module's in its own scope; the macros its text defines gone after it (#[macro_use]'s kept)"
-  [it]
-  (if-not *text*
-    (expand-form it)
+(defn- in-item
+  "(F) with the item IT's inside its scope, a module's its own; the macros its text defines are gone after it (#[macro_use]'s kept)"
+  [it f]
+  (if-not *tree*
+    (f)
     (let [k (fget it :kind) mod? (and (seq? k) (= 'Mod (first k)) (seq? (nth k 3)) (= 'Loaded (first (nth k 3)))) before @*text*
-          r (binding [*mod* (if (and mod? *mod*) (or (get @(:mods *mod*) (second (nth k 2))) (mod-node (:root *mod*) *mod* (second (nth k 3)))) *mod*)]
-              (expand-form it))]
+          r (binding [*mod* (if mod?
+                              (let [src (second (nth k 3)) m (force (get-in @(:st *mod*) [:mods (hname (nth k 2))]))]
+                                (assoc (if (:st m) m (mod-node *mod* *pos* src)) :src src))
+                              *mod*)]
+              (f))]
       (when-not (and mod? (attr-of? it "macro_use")) (reset! *text* before))
+      r)))
+
+(defn- expand-block "The statements X, their scope and what their text defines theirs alone" [x]
+  (if-not *tree*
+    (vec (mapcat expand-stmt x))
+    (let [before @*text*
+          r (binding [*mod* (stmt-node x)] (reduce (fn [acc [i s]] (into acc (binding [*pos* [i 0]] (vec (expand-stmt s))))) [] (map-indexed vector x)))]
+      (reset! *text* before)
       r)))
 
 (defn- expand-mac
@@ -1371,8 +1530,8 @@
   (let [nm (mac-name mac)
         input (mac-input mac)
         found (scoped-macro mac)
-        nm (:std found nm)
-        user (if found (when-not (:std found) found) (get @*macros* nm))
+        nm (or (:std found) nm)
+        user (cond (or (nil? found) (= :unsure found)) (named-macro nm) (:std found) nil :else found)
         sp (fget (fget mac :path) :span)
         ;; rust-refuse-1223: the calls the text writes, for resolve's E0659 of a macro's name (*mark-crates*' [:call PATH])
         _ (when (and *mark-crates* (vector? sp)) (swap! *mark-crates* assoc [:call (fget mac :path)] true))
@@ -1428,7 +1587,6 @@
   written whole in a macro's argument has the text's own span. *mark-crates*' [:made SPAN]"
   [items]
   (when *mark-crates* (doseq [it items] (swap! *mark-crates* assoc [:made (fget it :span)] true)))
-  (note-uses! items)
   items)
 
 (defn- expand-stmt [st]
@@ -1440,22 +1598,19 @@
                     [(list 'Stmt :kind (list 'Expr r) :span (fget r :span))]
                     (vec r))
             stmts (if (= style 'Semicolon) (semi-last stmts) stmts)]
-        (note-made! (stmt-items stmts))
-        (vec (mapcat expand-stmt stmts)))
-      (do
+        (note-made! (for [s stmts :let [k (fget s :kind)] :when (and (seq? k) (= 'Item (first k)))] (second k)))
+        (reduce (fn [acc [p s]] (into acc (binding [*pos* p] (vec (expand-stmt s))))) []
+                (map (fn [[p _] s] [p s]) (made-at! (mapv #(let [k (fget % :kind)] (when (and (seq? k) (= 'Item (first k))) (second k))) stmts)) stmts)))
+      (let [it (when (and (seq? k) (= 'Item (first k))) (second k))]
         ;; RF12: a macro_rules! a statement defines (inside a block of a macro's output: num's `run_unchecked_loop!`) is in
         ;; scope from there on, as an item's is
-        (when (and (seq? k) (= 'Item (first k)))
-          (let [ik (fget (second k) :kind)]
-            (when (and (seq? ik) (= 'MacroDef (first ik)))
-              (let [[_ idf md] ik]
-                ;; (queue 600c: with the definition's syntax context, :def-ctxt, so that its expansions' identifiers resolve
-                ;; to the locals in scope where it is defined: late.rs' MacroDefinition rib, which removes the expansion's mark;
-                ;; from_ascii_bytes_radix_impl's `digits` and `result` in run_unchecked_loop!)
-                (define-macro! (assoc (macro-entry idf md) :def-ctxt (if (and (seq? idf) (= 'id (first idf))) (nth idf 2 0) 0)) true)))))
-        ;; (a block's module: none of the tree's)
-        [(binding [*mod* (if (and (seq? k) (= 'Item (first k)) (let [ik (fget (second k) :kind)] (and (seq? ik) (= 'Mod (first ik))))) nil *mod*)]
-           (apply list (doall (map expand-form st))))]))))
+        (when-let [ik (when it (fget it :kind))]
+          (when (and (seq? ik) (= 'MacroDef (first ik)))
+            ;; (queue 600c: with the definition's syntax context, :def-ctxt, so that its expansions' identifiers resolve
+            ;; to the locals in scope where it is defined: late.rs' MacroDefinition rib, which removes the expansion's mark;
+            ;; from_ascii_bytes_radix_impl's `digits` and `result` in run_unchecked_loop!)
+            (let [idf (second ik)] (define-macro! it {:def-ctxt (if (and (seq? idf) (= 'id (first idf))) (nth idf 2 0) 0)}))))
+        [(if it (in-item it #(apply list (map expand-form st))) (apply list (map expand-form st)))]))))
 
 (declare attr-name)
 
@@ -1487,14 +1642,15 @@
     (nil? (cfg-item it)) []
     (not (identical? it (cfg-item it))) (expand-item (cfg-item it))
     (not= it (strip-cfg it)) (expand-item (strip-cfg it))
-    (item-kind-mac? it) (vec (mapcat expand-item (number-items (note-made! (expand-mac (second (fget it :kind)) :items)))))
+    (item-kind-mac? it) (do (when *tree* (swap! (:st *mod*) update :calls dissoc *pos*))
+                            (let [items (number-items (note-made! (expand-mac (second (fget it :kind)) :items)))]
+                              (reduce (fn [acc [p it]] (into acc (binding [*pos* p] (expand-item it)))) [] (made-at! items))))
     :else (let [k (fget it :kind)
                 ;; C4: not a builtin's placeholder definition (collect-user-macros' rule)
                 _ (when (and (seq? k) (= 'MacroDef (first k))
                              (not (and (contains? std-builtins (second (second k))) (some #(= "rustc_builtin_macro" (attr-name %)) (fget it :attrs)))))
                     ;; a macro_rules! a macro's expansion defines is in scope from there on (textual scoping)
-                    (let [[_ idf md] k]
-                      (define-macro! (macro-entry idf md) false)))
+                    (define-macro! it nil))
                 it (if (and *def-order* (tool-attr-item? it) (not (some #{:rf-order} it)))
                      (apply list (concat it [:rf-order (swap! *def-order* inc)]))
                      it)
@@ -1512,7 +1668,7 @@
                             (concat (number-items (remove #(contains? later-traits (:derive-trait (meta %))) derived))
                                     (map-indexed (fn [i d] (apply list (concat d [:rf-order [::wave2 g i]]))) later)))
                           (number-items derived))]
-            (into [(expand-scoped it')] (mapcat expand-item (concat derived (some-> (alloc-error-handler-items it') number-items)))))))
+            (into [(in-item it' #(expand-form it'))] (mapcat expand-item (concat derived (some-> (alloc-error-handler-items it') number-items)))))))
 
 (defn- fill-wave2
   "queue 600 (slice 17): X with each second-wave placeholder replaced by its number in M"
@@ -1528,9 +1684,10 @@
   (cond
     (vector? x)
     (cond (and (seq x) (seq? (first x)) (= 'Stmt (first (first x))) (= :kind (second (first x))))
-          ;; (a block's imports, for the calls in it, written before them or after)
-          (do (note-uses! (stmt-items x)) (vec (mapcat expand-stmt x)))
-          (and (seq x) (seq? (first x)) (= 'Item (first (first x))) (= :attrs (second (first x)))) (vec (mapcat expand-item (number-items x)))
+          (expand-block x)
+          (and (seq x) (seq? (first x)) (= 'Item (first (first x))) (= :attrs (second (first x)))) (if (and *tree* (identical? x (:src *mod*)))
+                                                                                                          (reduce (fn [acc [i it]] (into acc (binding [*pos* [i 0]] (expand-item it)))) [] (map-indexed vector (number-items x)))
+                                                                                                          (vec (mapcat expand-item (number-items x))))
           :else (mapv expand-form x))
     (and (seq? x) (not= :kind (second x)))
     (apply list (map expand-form x))
@@ -1572,20 +1729,24 @@
                            :else (assoc m nm {:name path :decl (= false (fget body :macro_rules)) :arms (try (macro-arms (dump-tts->items toks 0)) (catch Throwable _ []))})))
                    m)))))))
 
-(defn- collect-user-macros [crate]
+(defn- collect-user-macros
+  "The macros the text defines, by name (the last one), and in *tree* the definitions of each name and the exported ones"
+  [crate]
   (let [acc (atom {})]
     (letfn [(walk [x]
               (cond (seq? x)
-                    (do (when (and (= 'Item (first x)) (= :attrs (second x)) (seq? (fget x :kind)) (= 'MacroDef (first (fget x :kind)))
-                                   ;; C4 (2026-11-22): a `#[rustc_builtin_macro]` definition whose expansion is the builtin's (pat.rs'
-                                   ;; own `macro_rules! pattern_type`, a placeholder body) left to the builtin, as rustc's resolver
-                                   ;; binds it (core::pat expanded to nothing before: "the parser: ")
-                                   (not (and (contains? std-builtins (second (second (fget x :kind))))
-                                             (some #(= "rustc_builtin_macro" (attr-name %)) (fget x :attrs)))))
-                          (let [[_ idf md] (fget x :kind)
-                                toks (second (fget (fget md :body) :tokens))]
-                            (swap! acc assoc (second idf) {:name (second idf) :decl (= false (fget md :macro_rules)) :arms (macro-arms (dump-tts->items toks nil))})))
-                        (doseq [y x] (walk y)))
+                    (let [it? (and (= 'Item (first x)) (= :attrs (second x))) it (if (and it? *tree*) (cfg-item x) x)]
+                      (when it
+                        ;; C4 (2026-11-22): a `#[rustc_builtin_macro]` definition whose expansion is the builtin's (pat.rs'
+                        ;; own `macro_rules! pattern_type`, a placeholder body) left to the builtin, as rustc's resolver
+                        ;; binds it (core::pat expanded to nothing before: "the parser: ")
+                        (when (and it? (seq? (fget it :kind)) (= 'MacroDef (first (fget it :kind))) (not (placeholder? it (second (second (fget it :kind))))))
+                          (let [[_ idf md] (fget it :kind) e (macro-entry idf md) nm (:name e)]
+                            (swap! acc assoc nm e)
+                            (when *tree*
+                              (swap! (:defs *tree*) update nm (fnil conj #{}) (fget it :span))
+                              (when (and (not (:decl e)) (attr-of? it "macro_export")) (swap! (:exports *tree*) update nm (fnil conj []) e)))))
+                        (doseq [y x] (walk y))))
                     (vector? x) (doseq [y x] (walk y))))]
       (walk crate))
     @acc))
@@ -1633,13 +1794,13 @@
       (reset! mark-counter 1)
       (when *virtual*
         (let [t (.-text src)] (reset! *virtual* {:sb (StringBuilder. ^String t) :lines (inc (count (filter #(= % \newline) t))) :root-src src :sites *sites*})))
+      (binding [*text* (atom {}) *tree* {:made (atom 0) :exports (atom {}) :defs (atom {}) :memo (atom {})} *decl-sites* (atom {})]
       (reset! *macros* (collect-user-macros crate))
-      (binding [*text* (atom {}) *block-uses* (atom #{}) *mod* (mod-node nil nil (fget crate :items))]
       (let [items (fget crate :items)
             no-std (some #(= "no_std" (attr-name %)) (fget crate :attrs))
             items (into (prelude-items ed (or *prelude-crate* (if no-std "core" "std"))) items)]
         ;; (queue 600, slice 17: the second wave's derives numbered after the first's, the last deferred first)
-        (binding [*wave2* (when (and *wave2-derives* *def-order*) (atom []))]
+        (binding [*wave2* (when (and *wave2-derives* *def-order*) (atom [])) *mod* (mod-node nil nil items)]
           (let [out (expand-form items)
                 m (when (seq (some-> *wave2* deref))
                     (into {} (for [g (reverse (range (count @*wave2*))) i (range (nth @*wave2* g))]
