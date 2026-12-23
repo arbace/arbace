@@ -379,8 +379,10 @@
   and taken off again (a stack: a handler's own calls deliver theirs alone). SIG is the static of the table: at 0 whether a
   system call runs, 16 the stack's end, 24 and 56 rt_sigaction's structs as crt takes them, at 96 the program's handler, flags,
   restorer and mask of each signal, at 2144 the flags of the old action rt_sigaction gives back, at 2152 the number of the calls made to crt (a
-  signal kept with it: those kept by one call are one batch, whose frames Linux sets up together), at 2176 sixteen signals kept (and one spare),
-  each 160 bytes: the number, the siginfo at 8, the call's number at 136, the context's mask at 144 and at 152 whether it is set (§44.10, S1)."
+  signal kept with it: those kept by one call are one batch, whose frames Linux sets up together), at 2160 and 2168 the last of the batch kept,
+  its number and its call's, at 2176 sixteen signals kept (and one spare),
+  each 160 bytes: the number, the siginfo at 8, the call's number at 136, the context's mask at 144 and at 152 whether it is set (1),
+  delivered by crt after a handler's return (2, raised again: 3) (§44.10, S1)."
   [crop p sig sys t-fn d-fn]
   (let [{:keys [number args result stack]} (machines crop) {:keys [act]} (signal-machines crop)
         offset (:offset p) cell (fn [x] (list 'adds '(g 0) (list 'i (get offset x)) 1))
@@ -401,11 +403,26 @@
                                                '(i 0)
                                                (if (= flat/*mutant* :signal-nodefer-gone) '(i 0) (u64 "shl" '(i 1) (u64 "sub" sx '(i 1)))))))]
     {:functions
-     [(list 'code t-fn 4 0 0 0 0 ['(pi 0) '(pi 1) '(pi 2)]
+     [(list 'code t-fn 6 0 0 0 0 ['(pi 0) '(pi 1) '(pi 2)]
             (list 'do (vec (remove nil? [(when-do (list 'cmp "eq" "u64" (ld (s 0)) '(i 0)) (trap-why "a signal at a synchronous fault, whose context the lowered code does not keep"))
                        (when-do (list 'cmp "ge" "u64" (ld tail) '(i 16)) (trap-why "more than sixteen signals kept for a system call's end"))
                        (eff (list 'is 3 (ent (ld tail))))
-                       (st '(il 3) '(il 0)) (cp (plus '(il 3) 8) '(il 1) 128) (st (plus '(il 3) 136) (ld (s 2152))) (st (plus '(il 3) 152) '(i 0))
+                       (st '(il 3) '(il 0)) (cp (plus '(il 3) 8) '(il 1) 128) (st (plus '(il 3) 136) (ld (s 2152)))
+                       ;; one crt sets up on a frame of the batch, or one it delivers once a handler's call returned (the reading of S1's cure,
+                       ;; q-limblock): crt's deliverPending takes the lowest first and each frame's own pending ones inside it, so a frame set up
+                       ;; under the last of the batch has a lower number than it (the same number, when its own mask leaves it unblocked);
+                       ;; a higher one came after that handler's return, which Linux decides at rt_sigreturn: it is set up again then (4: 2,
+                       ;; to be raised again by the batch's first). 2160 and 2168: the last of the batch, its number and its call's. The
+                       ;; control :signal-later-joins, every one in the batch
+                       (eff (list 'is 4 (list 'if (list 'bin "and" "u64" (list 'cmp "eq" "u64" (ld (s 2168)) (ld (s 2152)))
+                                                       (list 'bin "or" "u64" (list 'cmp "gt" "u64" '(il 0) (ld (s 2160)))
+                                                             (list 'bin "and" "u64" (list 'cmp "eq" "u64" '(il 0) (ld (s 2160)))
+                                                                   (list 'cmp "ne" "u64" (u64 "and" (adds '(il 0) (ld (plus (tab '(il 0)) 8)) (ld (plus (tab '(il 0)) 24)))
+                                                                                              (u64 "shl" '(i 1) (u64 "sub" '(il 0) '(i 1))))
+                                                                         '(i 0)))))
+                                              (if (= flat/*mutant* :signal-later-joins) '(i 0) '(i 2)) '(i 0))))
+                       (st (plus '(il 3) 152) '(il 4))
+                       (when-do '(cmp "eq" "u64" (il 4) (i 0)) (st (s 2160) '(il 0)) (st (s 2168) (ld (s 2152))))
                        (st tail (u64 "add" (ld tail) '(i 1)))
                        ;; the controls' :signal-early: delivered before the call's result
                        (when (= flat/*mutant* :signal-early) (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) [(list 'ai (u64 "sub" (ld tail) '(i 1)))]))
@@ -414,6 +431,8 @@
       (list 'code d-fn 16 0 (+ size 16) 0 0 ['(pi 0)]
             (list 'do (vec (concat
                             [(eff '(is 11 (il 0))) (eff (list 'is 0 (ent '(il 11))))
+                             ;; one raised again by its batch's first (2, then 3) runs when crt delivers it again
+                             (when-do (list 'cmp "ge" "u64" (ld (plus '(il 0) 152)) '(i 2)) '(ret))
                              (eff '(is 1 (ld "u64" (il 0)))) (eff (list 'is 2 (ld (tab '(il 1))))) (eff (list 'is 3 (ld (plus (tab '(il 1)) 8))))
                              (eff (list 'is 4 (ld (plus (tab '(il 1)) 16)))) (eff (list 'is 5 (ld (plus (tab '(il 1)) 24))))
                              (cp '(fp 0) '(g 0) size)
@@ -432,12 +451,22 @@
                                       ;; the control :signal-frames-alone: each frame set up on the mask before the batch, as if it were the only one
                                       (list 'loop (list 'cmp "gt" "u64" '(il 12) '(il 11)) nil
                                             (list 'do [(eff (list 'is 12 (u64 "sub" '(il 12) '(i 1)))) (eff (list 'is 15 (ent '(il 12))))
-                                                       (st (plus '(il 15) 144) (if (= flat/*mutant* :signal-frames-alone) (ld (list 'fp size)) '(il 13)))
-                                                       (st (plus '(il 15) 152) '(i 1))
-                                                       (eff (list 'is 13 (adds (ld '(il 15)) (ld (plus (tab (ld '(il 15))) 8))
-                                                                               (u64 "or" '(il 13) (ld (plus (tab (ld '(il 15))) 24))))))]) 0)
+                                                       (when-do (list 'cmp "ne" "u64" (ld (plus '(il 15) 152)) '(i 2))
+                                                                (st (plus '(il 15) 144) (if (= flat/*mutant* :signal-frames-alone) (ld (list 'fp size)) '(il 13)))
+                                                                (st (plus '(il 15) 152) '(i 1))
+                                                                (eff (list 'is 13 (adds (ld '(il 15)) (ld (plus (tab (ld '(il 15))) 8))
+                                                                                        (u64 "or" '(il 13) (ld (plus (tab (ld '(il 15))) 24)))))))]) 0)
                                       (st (list 'fp (+ size 8)) (if (= flat/*mutant* :signal-frames-alone) (adds '(il 1) '(il 3) (u64 "or" (ld (list 'fp size)) '(il 5))) '(il 13)))
-                                      (sys* '(i 14) '(i 2) (list 'fp (+ size 8)) '(i 0) '(i 8) '(i 0) '(i 0)))
+                                      (sys* '(i 14) '(i 2) (list 'fp (+ size 8)) '(i 0) '(i 8) '(i 0) '(i 0))
+                                      ;; those crt delivered once a handler's call returned: pending again, under this mask, which blocks them, for
+                                      ;; crt to deliver as Linux does at that handler's rt_sigreturn (the mask its context gives back, the action then)
+                                      (eff '(is 12 (il 11)))
+                                      (list 'loop (list 'cmp "lt" "u64" '(il 12) '(il 14)) nil
+                                            (list 'do [(eff (list 'is 15 (ent '(il 12))))
+                                                       (when-do (list 'cmp "eq" "u64" (ld (plus '(il 15) 152)) '(i 2))
+                                                                (st (plus '(il 15) 152) '(i 3))
+                                                                (sys* '(i 62) (call sys '(i 39) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0)) (ld '(il 15)) '(i 0) '(i 0) '(i 0) '(i 0)))
+                                                       (eff (list 'is 12 (u64 "add" '(il 12) '(i 1))))]) 0))
                              ;; SA_RESETHAND: the action is SIG_DFL again, crt's as well
                              (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:resethand sig-flags))) '(i 0))
                                       (st (s 24) '(i 0)) (st (s 32) (u64 "and" '(il 3) (list 'i (bit-not (long (:resethand sig-flags))))))
@@ -471,10 +500,16 @@
                             back
                             [(when-do (list 'cmp "ne" "u64" (ld (plus '(il 8) pc)) (ld (cell :pc)))
                                       (trap-why "a handler that moves the context's pc"))
+                             (eff (list 'is 12 (ld tail)))
                              (insys 1)
                              ;; the controls' :signal-mask-unread: the mask before the handler again, not the context's
                              (sys* '(i 14) '(i 2) (if (= flat/*mutant* :signal-mask-unread) (list 'fp size) (plus '(il 8) mask)) '(i 0) '(i 8) '(i 0) '(i 0))
                              (insys 0)
+                             ;; what that rt_sigreturn delivers runs now, on top of the frames below it, as Linux's next delivery; then taken off
+                             (eff '(is 14 (il 12)))
+                             (list 'loop (list 'cmp "lt" "u64" '(il 14) (ld tail)) nil
+                                   (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) ['(ai (il 14))])) (eff (list 'is 14 (u64 "add" '(il 14) '(i 1))))]) 0)
+                             (st tail '(il 12))
                              '(ret)]))))]
      ;; mach$ecall's: rt_sigaction (13) and rt_sigreturn (15) by x86-64's numbers in its slot 1, the program's arguments; slots 2 to 7 its own,
      ;; 8 the stack's end before the call, 9 the drain's place
