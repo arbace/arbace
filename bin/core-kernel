@@ -1017,6 +1017,7 @@ run_flat_compile() {
   t0=$(date +%s)
   fw=$work/flat-compile; c_list "$fw" "$corpora" "$only" || return 1
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$fw" "$fw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
+  flat_units_whole "$fw" || return 1
   awk -F'\t' '$2 != "ok" { print "   not built " $1 ": " $2 }' "$fw/units.tsv"
   awk -F'\t' '$2 == "ok" { print $1 }' "$fw/units.tsv" > "$fw/built.list"
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flatc compare "$root" "$fw" "$fw/built.list" "${CORE_KERNEL_THREADS:-2}"); local rc=$?
@@ -1086,7 +1087,7 @@ run_flat_aot() {
   if [ -n "$musl" ]; then
     . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
     arbace_tool -m arbace.kernel.flataot compare-musl "$fw" "${CORE_KERNEL_THREADS:-2}" || return 1
-    ! awk -F'\t' '$2 != "same" { print "   FAIL " $1 ": " $2 ": " $6; bad = 1 } END { exit !bad }' "$fw/routes-musl.tsv"; return
+    awk -F'\t' '$2 != "same" { print "   FAIL " $1 ": " $2 ": " $6; bad = 1 } END { if (!NR) print "   FAIL core.kernel flat-aot --musl: no unit judged"; exit bad || !NR }' "$fw/routes-musl.tsv"; return
   fi
   c_list "$fw" "$corpora" "$only" || return 1
   awk -F'\t' '{ print $0 "\tp" NR }' "$fw/list.tsv" > "$fw/programs.list"
@@ -1101,6 +1102,7 @@ run_flat_aot() {
           printf "core.kernel flat-aot: %d programs, %d the same forms by both routes, %d refused by both, %d differ or by one route, %d not built; translating %d s by cf2g, %d s by the flat route; %d s in all\n",
                  want, n["same"], n["both-refused"], bad, nb, a / 1000, b / 1000, s
           if (all != want || want == 0) { print "   FAIL " all " programs judged of " want; bad++ }
+          else if (!n["same"]) { print "   FAIL no program of " want " translated by both routes"; bad++ }
           exit bad > 0 }' "$fw/routes.tsv" "$fw/nodes.tsv"
 }
 
@@ -2816,6 +2818,12 @@ run_native_decode() {
   [ $bad = 0 ]
 }
 
+# units_native ROWS: native.tsv (ID VERDICT EV NAT NATIVE REFUSED ...): 1 when it holds no program, or no unit ran as machine code
+units_native() {
+  awk -F'\t' '{ n++; nu += $5 } END { if (!n) print "   FAIL core.kernel native: no program run"
+    else if (!nu) print "   FAIL core.kernel native: no unit of " n " programs native: the evaluator beside itself"; exit !(n && nu) }' "$1"
+}
+
 # run_native [--only LIST] [--corpus C,...] [--cstruct]: C's run corpora's programs built and raised as flat's (arbace.kernel.flat
 # units; --cstruct: CR4a's, each judged by cstruct's judge and its lowered node program raised, arbace.kernel.cstruct lowered), each
 # unit emitted (arbace.kernel.native emit-list), each program run on the evaluator and natively (4 times its budget): equal
@@ -2846,6 +2854,7 @@ run_native() {
   else
     (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$nw" "$nw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
   fi
+  flat_units_whole "$nw" || return 1
   awk -F'\t' '$2 == "ok" { print $1 }' "$nw/units.tsv" > "$nw/built.list"
   [ -z "$passes" ] || pass_units "$nw" "$passes" "$plog" || return 1
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.native emit-list "$nw/nodes" "$nw/built.list" --isa "$native_isa")
@@ -2877,7 +2886,7 @@ run_native() {
   echo "core.kernel native: calls through pointers with candidates left out: $(wc -l < "$nw/cuts.tsv")$(head -3 "$nw/cuts.tsv" | awk -F'\t' '{ printf "; %s %s: %s", $1, $2, $3 }')"
   awk -F'\t' -v secs=$(( $(date +%s) - t0 )) '{ n++; v[$2]++; nu += $5; ru += $6; es += $7; ns += $8 }
     END { printf "core.kernel native: %d programs, %d as the evaluator, %d differ; units %d native, %d refused; run seconds the evaluator %.1f, native %.1f; %d s in all\n", n, v["equal"], v["differs"], nu, ru, es, ns, secs }' "$nw/native.tsv"
-  awk -F'\t' '$2 == "differs" { bad = 1 } END { exit bad }' "$nw/native.tsv"
+  awk -F'\t' '$2 == "differs" { bad = 1 } END { exit bad }' "$nw/native.tsv" && units_native "$nw/native.tsv"
 }
 
 case ${1:-} in
