@@ -32095,7 +32095,12 @@ on aarch64 and riscv64 `libc.page_size` (PAGE_SIZE there) 0, so pthread_create's
   to arm64 here): natively the processor's answers equal amd64's but the TLS segment's size (32 bytes against gcc's 40, the linkers'
   layout). On the evaluator it waits: musl's sysconf asked `UMOVvi8_idx0` (a row since, §47.9), and now `__libc_start_init`'s BLR
   "calls a function that reads X1" (crs23-undef-bits' refusal, cured by undef-any), as for a `__thread` program of its own (`tls.s`, "6 5"
-  natively).
+  natively). With undef-any (12-23) both are equal to this processor (`bin/lib/core/mach-real`, one case each, no arguments, data none):
+  `auxv.arm64` lowered whole (106 functions, 191,167 lines) printed its 231 bytes as natively (the thread's TLS, the page size by
+  AT_PAGESZ, sysconf and getpagesize, the clock tick, AT_SECURE, AT_PHENT, AT_BASE, AT_FLAGS, AT_PHDR's TLS segment of 32 bytes, AT_RANDOM's
+  16 bytes, the ids), and `tls.arm64` (101 functions, 182,250 lines) its "6 5"; status 0 on both sides; the harness' two controls (a line
+  more in the reference: differs; no program: harness) caught. Under `:any-union` (undef-any's first mutant) each is refused again at its
+  `__libc_start_init` BLR (auxv at 0x211a74, tls at 0x2113c0, "reads X1"). Neither is a kept row: no libc.a is pinned in git.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
