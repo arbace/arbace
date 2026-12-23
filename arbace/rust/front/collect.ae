@@ -1002,6 +1002,31 @@
                       [s al false])))))
        nil))))
 
+;; fault-classes-1223: eval-int*'s values are exact integers, so where an operation drops bits its type is asked: a cast, reduced to
+;; its target, and `<<` (`(0xF1u8 << 4) as usize` is 16, `300u32 as u8` 44); +, - and * out of range are the program's error
+(def ^:dynamic *int-ty* "The type name an unsuffixed literal of the expression has, or nil (not known)." nil)
+
+(defn- prim-int-name [t]
+  (when (and (= :path (:kind t)) (= 1 (count (:segs (:path t)))))
+    (re-matches #"[iu](?:8|16|32|64|128|size)" (str (:ident (first (:segs (:path t))))))))
+
+(defn- int-wrap "The integer V as the integer type named T holds it." [t v]
+  (let [n (if (str/ends-with? t "size") 64 (parse-long (subs t 1))) m (bigint (.shiftLeft java.math.BigInteger/ONE (int n))) x (mod (bigint v) m)]
+    (if (and (str/starts-with? t "i") (>= (* 2 x) m)) (- x m) x)))
+
+(defn- int-ty-of "The integer type's name of the expression X of eval-int*'s, where its text gives it, else nil." [x]
+  (case (:kind x)
+    :lit (second (re-find #"([iu](?:8|16|32|64|128|size))$" (str (or (:symbol (:lit x)) (:text (:lit x)) (:lit x)))))
+    (:paren :group :unary) (int-ty-of (:expr x))
+    :cast (prim-int-name (:ty x))
+    :binary (or (int-ty-of (:lhs x)) (when-not (#{"<<" ">>"} (:op x)) (int-ty-of (:rhs x))))
+    :path (let [segs (:segs (:path x))]
+            (if (and (= 2 (count segs)) (#{"MAX" "MIN"} (str (:ident (second segs)))))
+              (re-matches #"[iu](?:8|16|32|64|128|size)" (str (:ident (first segs))))
+              (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
+                (when (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2)))) (prim-int-name (:ty (:node (def-of (second r)))))))))
+    nil))
+
 (defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
@@ -1045,7 +1070,8 @@
                 ;; (queue 600c: a difference may be negative inside the expression, eval-int-expr refusing a negative value)
                 (case (:op x) "+" (+ a b) "-" (- a b) "*" (* a b)
                       "/" (when (pos? b) (quot a b)) "%" (when (pos? b) (rem a b))
-                      "<<" (when (and *int-bitops* (<= 0 b 127)) (bigint (.shiftLeft (biginteger a) (int b))))
+                      "<<" (when (and *int-bitops* (<= 0 b 127))
+                             (let [v (bigint (.shiftLeft (biginteger a) (int b))) t (or (int-ty-of (:lhs x)) *int-ty*)] (if t (int-wrap t v) v)))
                       ">>" (when (and *int-bitops* (<= 0 b 127)) (bigint (.shiftRight (biginteger a) (int b))))
                       "&" (when *int-bitops* (bigint (.and (biginteger a) (biginteger b))))
                       "|" (when *int-bitops* (bigint (.or (biginteger a) (biginteger b))))
@@ -1064,11 +1090,11 @@
     ;; `N_POWERS_OF_FIVE: usize = (LARGEST_POWER_OF_FIVE - SMALLEST_POWER_OF_FIVE + 1) as usize`, POWER_OF_FIVE_128's length)
     :unary (when (= "-" (:op x)) (some-> (eval-int* (:expr x)) -))
     ;; C4 (2026-11-22): num_buffer's `$signed::MAX.ilog10() as usize + 2` (the helper's Buf `[MaybeUninit<u8>; 20]` for isize):
-    ;; a cast to an integer type of a non-negative value, `.ilog10()` of a positive one, and an integer type's MAX and MIN
-    :cast (let [v (eval-int* (:expr x)) t (:ty x)]
-            (when (and v (not (neg? v)) (= :path (:kind t)) (= 1 (count (:segs (:path t))))
-                       (re-matches #"[iu](8|16|32|64|128|size)" (str (:ident (first (:segs (:path t)))))))
-              v))
+    ;; a cast to an integer type, `.ilog10()` of a positive one, and an integer type's MAX and MIN
+    ;; (an operation under a cast is typed alone, its unsuffixed literals i32)
+    :cast (let [e (loop [e (:expr x)] (if (#{:paren :group} (:kind e)) (recur (:expr e)) e))
+                v (binding [*int-ty* (when-not (= :lit (:kind e)) "i32")] (eval-int* e)) t (prim-int-name (:ty x))]
+            (when (and v t) (int-wrap t v)))
     :method (let [m (str (:ident (:seg x)))]
               (cond
                 (and (= "ilog10" m) (empty? (:args x)))
@@ -1140,8 +1166,8 @@
           (when (< (long *const-depth*) 16)
             (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
               (cond (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
-                    (binding [*const-depth* (inc (long *const-depth*))]
-                      (some-> (:expr (:node (def-of (second r)))) eval-int*))
+                    (let [n (:node (def-of (second r)))]
+                      (binding [*const-depth* (inc (long *const-depth*)) *int-ty* (prim-int-name (:ty n))] (some-> (:expr n) eval-int*)))
                     ;; queue 542 (round 10): a constant of another module file of a dependency's pass (libc's
                     ;; `crate::__SIZEOF_PTHREAD_MUTEX_T`, b64/mod.rs's `40`, in linux/mod.rs's `pthread_mutex_t`): the integer
                     ;; value the pass's earlier round wrote in the interface's facts
