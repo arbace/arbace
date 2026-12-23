@@ -121,6 +121,8 @@
     bytevector-truncate! $vector-copy-into!
     ;; scheme-display-1223: display-condition's text, go/arbace/scm/system.ae
     $condition-text
+    ;; scheme-display-1223: Chez's &format conditions, si's own errors' part (assertion-violationf; go/arbace/scm/prim_control.ae, prim_record.ae)
+    $assertion-violationf $format-condition? $make-format-condition
     ;; scheme-display-1223: Chez's flvectors, a type of their own, go/arbace/scm/prim_vector.ae
     flvector? flvector make-flvector flvector-length flvector-ref flvector-set! flvector->list list->flvector flvector-copy flvector-fill!))
 

@@ -163,7 +163,7 @@
           (only (psyntax system $all) $print-check!)
           ;; crops-silent-3: Chez's fxvectors, the immutable objects' mark, string-truncate! (go/arbace/scm/prim_vector.ae)
           (only (psyntax system $all) fxvector? fxvector make-fxvector fxvector-length fxvector-ref fxvector-set! fxvector->list list->fxvector
-                fxvector-copy fxvector-fill! $immutable! $immutable? string-truncate! bytevector-truncate! $vector-copy-into! $condition-text
+                fxvector-copy fxvector-fill! $immutable! $immutable? string-truncate! bytevector-truncate! $vector-copy-into! $condition-text $assertion-violationf $format-condition?
                 flvector? flvector make-flvector flvector-length flvector-ref flvector-set! flvector->list list->flvector flvector-copy flvector-fill!)
           (rename (only (rnrs) string->number number->string record-constructor hashtable-keys hashtable-entries) (string->number r6-string->number) (number->string r6-number->string)
                   (record-constructor r6-record-constructor) (hashtable-keys r6-hashtable-keys) (hashtable-entries r6-hashtable-entries))
@@ -289,7 +289,7 @@
   (define (void . x) (if #f #f))
   ;; SMR2: Chez's iota takes the count only, a nonnegative fixnum
   (define (iota n)
-    (unless (and (fixnum? n) (>= n 0)) (assertion-violation 'iota "~s is not a nonnegative fixnum" n))
+    (unless (and (fixnum? n) (>= n 0)) ($assertion-violationf 'iota "~s is not a nonnegative fixnum" n))
     (let loop ((i (- n 1)) (acc '()))
       (if (< i 0) acc (loop (- i 1) (cons i acc)))))
   (define (list-head l n)
@@ -380,7 +380,32 @@
                (unless (null? vs) ((car refs) (car vs)) (loop (cdr vs) (cdr refs))))
              (set! new old)))
          (dynamic-wind swap! (lambda () b1 b2 ...) swap!)))))
-  (define pretty-print (case-lambda ((x) (write x) (newline)) ((x p) (write x p) (newline p))))
+  ;; pretty-print: write's text on one line (si's limit: no line breaking), a quote form abbreviated as Chez's pretty-print does
+  ;; ('a; scheme-display-1223, edges.chez): pairs and vectors walked, any other object written
+  (define (pp-write x p)
+    (define (abbrev x)
+      (and (pair? x) (pair? (cdr x)) (null? (cddr x))
+           (let ((a (assq (car x) '((quote . "'") (quasiquote . "`") (unquote . ",") (unquote-splicing . ",@") (syntax . "#'")
+                                    (quasisyntax . "#`") (unsyntax . "#,") (unsyntax-splicing . "#,@")))))
+             (and a (cdr a)))))
+    (define (walk x)
+      (cond ((abbrev x) => (lambda (pre) (put-string p pre) (walk (cadr x))))
+            ((pair? x) (elems x))
+            ((and (vector? x) (fx>? (vector-length x) 0)) (put-string p "#") (elems (vector->list x)))
+            (else (write x p))))
+    (define (elems x)
+      (put-char p #\()
+      (let loop ((x x))
+        (walk (car x))
+        (cond ((pair? (cdr x)) (put-char p #\space) (loop (cdr x)))
+              ((null? (cdr x)))
+              (else (put-string p " . ") (walk (cdr x)))))
+      (put-char p #\)))
+    (walk x))
+  ;; (under print-length or print-level, write's text, its limits' own)
+  (define pretty-print
+    (case-lambda ((x) (pretty-print x (current-output-port)))
+                 ((x p) (if (or (print-length) (print-level)) (write x p) (pp-write x p)) (newline p))))
   ;; SMR2: Chez's andmap and ormap are for-all and exists (the machine's, with the list checks)
   (define andmap for-all)
   (define ormap exists)
@@ -648,11 +673,9 @@
   ;; result is immutable; literals, number->string's and string-append's results are mutable (main's run of Chez 10.3.0 at its pin)
   (define mark-immutable! $immutable!)
   (define (immutable-string? x) (and (string? x) ($immutable? x)))
-  ;; Chez's &format conditions: a message that is format's string over the irritants (Chez's own errors); si's are told by a
-  ;; message with a directive in it (crops-silent-3's immut-table; built as recommended, not ruled by the user)
-  (define (format-condition? c)
-    (and (message-condition? c) (irritants-condition? c) (string? (condition-message c))
-         (let loop ((l (string->list (condition-message c)))) (and (pair? l) (or (char=? (car l) #\~) (loop (cdr l)))))))
+  ;; Chez's &format conditions: its own errors', whose message is format's string over the irritants (the runtime's &format part:
+  ;; si's primitives' and $assertion-violationf's; scheme-display-1223, edges.chez)
+  (define format-condition? $format-condition?)
   (define (mutable-string? x) (and (string? x) (not ($immutable? x))))
   (define (immutable-vector? x) (and (vector? x) ($immutable? x)))
   (define (mutable-vector? x) (and (vector? x) (not ($immutable? x))))
@@ -674,14 +697,14 @@
   (define vector-copy
     (case-lambda
       ((v)
-       (unless (vector? v) (assertion-violation 'vector-copy "~s is not a vector" v)) ; Chez's words (flvector-type.chez)
+       (unless (vector? v) ($assertion-violationf 'vector-copy "~s is not a vector" v)) ; Chez's words (flvector-type.chez)
        (if (and (fx=? (vector-length v) 0) (not ($immutable? v))) v (vector-copy v 0 (vector-length v))))
-      ;; Chez 10.3's: the start and the count, not an end
+      ;; Chez 10.3's: the start and the count, not an end; the words Chez's (edges.chez; the count's as the copies', not probed)
       ((v start n)
-       (unless (vector? v) (assertion-violation 'vector-copy "~s is not a vector" v)) ; Chez's words (flvector-type.chez)
-       (unless (and (fixnum? start) (fx>=? start 0)) (assertion-violation 'vector-copy "invalid start index" start))
-       (unless (and (fixnum? n) (fx>=? n 0)) (assertion-violation 'vector-copy "invalid count" n))
-       (unless (fx<=? (fx+ start n) (vector-length v)) (assertion-violation 'vector-copy "index + count is beyond the end" start n v))
+       (unless (vector? v) ($assertion-violationf 'vector-copy "~s is not a vector" v)) ; Chez's words (flvector-type.chez)
+       (unless (and (fixnum? start) (fx>=? start 0)) ($assertion-violationf 'vector-copy "invalid start value ~s" start))
+       (unless (and (fixnum? n) (fx>=? n 0)) ($assertion-violationf 'vector-copy "invalid count ~s" n))
+       (unless (fx<=? (fx+ start n) (vector-length v)) ($assertion-violationf 'vector-copy "index ~s + count ~s is beyond the end of ~s" start n v))
        (let ((r (make-vector n)))
          (let loop ((i 0)) (if (fx<? i n) (begin (vector-set! r i (vector-ref v (fx+ start i))) (loop (fx+ i 1))) r))))))
   (define immutable-vector-copy
@@ -696,11 +719,11 @@
   (define (immutable-vector-set/copy v i x) (mark-immutable! (vector-set/copy v i x)))
   (define (vector-set-fixnum! v i x)
     ;; Chez's order (immut-table): the fixnum first, then the vector's mutability
-    (unless (fixnum? x) (assertion-violation 'vector-set-fixnum! "~s is not a fixnum" x))
-    (unless (mutable-vector? v) (assertion-violation 'vector-set-fixnum! "~s is not a mutable vector" v))
+    (unless (fixnum? x) ($assertion-violationf 'vector-set-fixnum! "~s is not a fixnum" x))
+    (unless (mutable-vector? v) ($assertion-violationf 'vector-set-fixnum! "~s is not a mutable vector" v))
     (vector-set! v i x))
   ;; Chez's display-condition (CSUG 12.1): the condition's report as the REPL writes it, "Exception in WHO: MESSAGE", the message
-  ;; formatted with its irritants when it holds a directive, else followed by "with irritants (...)" (the runtime's $condition-text,
+  ;; a &format condition's message formatted with its irritants, any other's written as is, then "with irritant X" or "with irritants (...)" (the runtime's $condition-text,
   ;; the top level's report); onto the current output port by default (scheme-display-1223, range-words.chez)
   (define display-condition
     (case-lambda ((c) (display-condition c (current-output-port))) ((c p) (display ($condition-text c) p))))
@@ -710,16 +733,16 @@
   (define (get-string-some! p s start n) (get-string-n! p s start n))
   (define (get-bytevector-some! p b start n) (get-bytevector-n! p b start n))
   (define (string-copy! src s dst d n)
-    (unless (string? src) (assertion-violation 'string-copy! "not a string" src))
-    (unless (string? dst) (assertion-violation 'string-copy! "not a string" dst))
-    (unless (mutable-string? dst) (assertion-violation 'string-copy! "~s is not a mutable string" dst))
+    ;; Chez's words (edges.chez): the source "~s is not a string", the destination "~s is not a mutable string"
+    (unless (string? src) ($assertion-violationf 'string-copy! "~s is not a string" src))
+    (unless (mutable-string? dst) ($assertion-violationf 'string-copy! "~s is not a mutable string" dst))
     (copy-ranges-check 'string-copy! src s dst d n string-length) ; Chez's words (range-words.chez)
     (if (and (eq? src dst) (< s d))
         (do ((i (- n 1) (- i 1))) ((< i 0)) (string-set! dst (+ d i) (string-ref src (+ s i))))
         (do ((i 0 (+ i 1))) ((= i n)) (string-set! dst (+ d i) (string-ref src (+ s i))))))
   (define (substring-fill! s start end c)
     (unless (string? s) (assertion-violation 'substring-fill! "not a string" s))
-    (unless (mutable-string? s) (assertion-violation 'substring-fill! "~s is not a mutable string" s))
+    (unless (mutable-string? s) ($assertion-violationf 'substring-fill! "~s is not a mutable string" s))
     (unless (and (fixnum? start) (fixnum? end) (fx<=? 0 start end (string-length s))) (assertion-violation 'substring-fill! "invalid range" start end))
     (unless (char? c) (assertion-violation 'substring-fill! "not a character" c))
     (do ((i start (+ i 1))) ((>= i end)) (string-set! s i c)))
@@ -736,7 +759,7 @@
   (define (bytevector-s56-ref b i e) (bytevector-sint-ref b i e 7))
   (define (bytevector-u56-ref b i e) (bytevector-uint-ref b i e 7))
   ;; crops-silent-3's review S2: Chez's own name in the refusal of an immutable bytevector (or none)
-  (define (bv-mutable who b) (unless (mutable-bytevector? b) (assertion-violation who "~s is not a mutable bytevector" b)))
+  (define (bv-mutable who b) (unless (mutable-bytevector? b) ($assertion-violationf who "~s is not a mutable bytevector" b)))
   (define (bytevector-s24-set! b i v e) (bv-mutable 'bytevector-s24-set! b) (bytevector-sint-set! b i v e 3))
   (define (bytevector-u24-set! b i v e) (bv-mutable 'bytevector-u24-set! b) (bytevector-uint-set! b i v e 3))
   (define (bytevector-s40-set! b i v e) (bv-mutable 'bytevector-s40-set! b) (bytevector-sint-set! b i v e 5))
@@ -913,7 +936,7 @@
     (unless (pair? p) (assertion-violation 'cdr-cas! "not a pair" p))
     (and (eq? (cdr p) old) (begin (set-cdr! p new) #t)))
   (define (vector-cas! v i old new)
-    (unless (mutable-vector? v) (assertion-violation 'vector-cas! "~s is not a mutable vector" v))
+    (unless (mutable-vector? v) ($assertion-violationf 'vector-cas! "~s is not a mutable vector" v))
     (unless (and (fixnum? i) (fx<=? 0 i) (fx<? i (vector-length v))) (assertion-violation 'vector-cas! "invalid index" i))
     (and (eq? (vector-ref v i) old) (begin (vector-set! v i new) #t)))
   (define (list-assuming-immutable? x) (list? x))
@@ -923,15 +946,15 @@
   ;; vector-copy! writes into an immutable destination too (crops-silent-3's immut-table: it refuses none), so its copy is the
   ;; runtime's $vector-copy-into!, which never asks for the mark
   (define (copy-ranges-check who src ss dst ds n len)
-    (for-each (lambda (k) (unless (and (fixnum? k) (fx>=? k 0)) (assertion-violation who "invalid start value ~s" k))) (list ss ds))
-    (unless (and (fixnum? n) (fx>=? n 0)) (assertion-violation who "invalid count ~s" n))
-    (unless (<= (+ ss n) (len src)) (assertion-violation who "index ~s + count ~s is beyond the end of ~s" ss n src))
-    (unless (<= (+ ds n) (len dst)) (assertion-violation who "index ~s + count ~s is beyond the end of ~s" ds n dst)))
+    (for-each (lambda (k) (unless (and (fixnum? k) (fx>=? k 0)) ($assertion-violationf who "invalid start value ~s" k))) (list ss ds))
+    (unless (and (fixnum? n) (fx>=? n 0)) ($assertion-violationf who "invalid count ~s" n))
+    (unless (<= (+ ss n) (len src)) ($assertion-violationf who "index ~s + count ~s is beyond the end of ~s" ss n src))
+    (unless (<= (+ ds n) (len dst)) ($assertion-violationf who "index ~s + count ~s is beyond the end of ~s" ds n dst)))
   ;; the types' words are Chez's, "an vector" its own spelling
   (define (copy!-checker who ok? type-msg len ref set)
     (lambda (src ss dst ds n)
-      (unless (ok? src) (assertion-violation who type-msg src))
-      (unless (ok? dst) (assertion-violation who type-msg dst))
+      (unless (ok? src) ($assertion-violationf who type-msg src))
+      (unless (ok? dst) ($assertion-violationf who type-msg dst))
       (copy-ranges-check who src ss dst ds n len)
       (if set
           (if (and (eq? src dst) (< ss ds))

@@ -531,3 +531,23 @@ scheme-display-1223, built as recommended, not ruled by the user; each golden Ch
 continuation byte after it one more: `61 F5 80 80 80 64` is `a`, four U+FFFD, `d`, as bytevector.ms's refimpl-tests expect of
 Chez; si took F5 to F7 as a four-byte sequence's lead (one U+FFFD). The mat ran once `display-condition` existed; run alone
 with a `syntax-error` of its own, its one failing test was this one (data_test's row `utf8 f5`).
+
+The review's edges (scheme-display-1223, edges.chez, Chez 10.3.0; row `si/edges-row`, edges.sps less its target-defined lines:
+a box's printing, a record's uid, `equal-hash`'s value), built as recommended, not ruled by the user:
+
+- `display-condition` formats a message only of a `&format` condition, Chez's own errors' (`errorf`, `assertion-violationf`):
+  si's primitives' conditions carry the runtime's `&format` part when their message holds a directive, and the library's own
+  errors are raised by `$assertion-violationf`; `format-condition?` asks for the part, and `simple-conditions` does not list it
+  (larceny/exceptions' golden, Chez's). Any other condition, `(error who msg
+  irritant ...)`'s, has its message written as it stands, then ` with irritant X` for one irritant and ` with irritants (X ...)`
+  for more, each written (never abbreviated): `(error 'f "bad ~a" ''x)` is `Exception in f: bad ~a with irritant (quote x)`.
+  Unit row TestConditionMessageFormat. si's missing library, `cannot locate library in library-path with irritant (x y)` since,
+  is still `:library-not-found` (arbace.scheme.check's error-kinds and its control).
+- The radix directives `~x`, `~o`, `~b` and `~r` abbreviate quote forms as `display` does (`'A`, `(10 '11)`), and
+  `pretty-print` writes them abbreviated (`'a`) on its one line (si's `pretty-print` breaks no lines; under `print-length` or
+  `print-level` it is `write`'s text, the limits' own).
+- `string-copy!`'s types in Chez's words: the source `~s is not a string`, the destination `~s is not a mutable string`;
+  `vector-copy`'s (start and count) `invalid start value ~s`, `invalid count ~s` (as the copies'; Chez's not probed) and `index ~s
+  + count ~s is beyond the end of ~s`.
+- `utf8->string`: one U+FFFD a whole ill-formed sequence (`E0 80 80` one, `F0 80 80 80` one, `FF 80` two, `F8` and four
+  continuation bytes five), as Chez's, not Unicode's maximal subparts (which bytevector.ms leaves to the implementation).
