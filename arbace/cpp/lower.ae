@@ -341,9 +341,14 @@
         neg (bit-test se 15)
         e (bit-and se 0x7fff)]
     (cond
+      ;; (the x87's pseudo-infinities and pseudo-NaNs, no long double of C's: by name, not as the infinity or the NaN beside them)
+      (and (= e 0x7fff) (not (.testBit mant 63))) (refuse :float-format "the x86_fp80 without its integer bit " hex)
       (= e 0x7fff) (if (= (.signum (.clearBit mant 63)) 0)
                      (if neg '(- (__builtin_infl)) '(__builtin_infl))
-                     (if neg '(- (__builtin_nanl "")) '(__builtin_nanl "")))
+                     ;; (its payload and its quiet bit, bit 62, kept: every NaN had been __builtin_nanl(""); fault-classes-1223)
+                     (let [pl (str "0x" (.toString (.clearBit (.clearBit mant 63) 62) 16))
+                           n (list (if (.testBit mant 62) '__builtin_nanl '__builtin_nansl) pl)]
+                       (if neg (list '- n) n)))
       (= (.signum mant) 0) (if neg '(- (lit long-double 0.0)) '(lit long-double 0.0))
       :else (let [k (- (if (= e 0) 1 e) 16383 63)
                   v (if (>= k 0)
@@ -688,6 +693,41 @@
                                              'cx$u)))
       (refuse :op "the cast " op))))
 
+(defn- literal-bits
+  "The bits, a non-negative BigInteger, of the literal `v` of the type `t` (an integer, a float or a double, or a bitcast of one), or
+  nil: a NaN by name among them; undef and poison are zero, as value has them."
+  [v t]
+  (let [w (int-bits t) fl (#{"float" "double"} (when (symbol? t) (name t)))]
+    (cond
+      (and (or w fl) (symbol? v) (#{"zeroinitializer" "undef" "poison"} (name v))) BigInteger/ZERO
+      (and w (integer? v)) (.mod (biginteger v) (.shiftLeft BigInteger/ONE (int w)))
+      (and fl (seq? v) (= 'fp (first v)))
+      (let [^String x (second v)
+            d (cond (re-matches #"0x[0-9A-Fa-f]{1,16}" x) (Double/longBitsToDouble (.longValue (BigInteger. (subs x 2) 16)))
+                    (and (= fl "double") (re-matches #"f0x[0-9A-Fa-f]{16}" x)) (Double/longBitsToDouble (.longValue (BigInteger. (subs x 3) 16)))
+                    (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" x) (Double/parseDouble x))]
+        (cond (and (= fl "float") (re-matches #"f0x[0-9A-Fa-f]{8}" x)) (BigInteger. (subs x 3) 16)
+              (nil? d) nil
+              (= fl "double") (.mod (biginteger (Double/doubleToRawLongBits d)) (.shiftLeft BigInteger/ONE 64))
+              (Double/isNaN d) (let [d (Double/doubleToRawLongBits d)]
+                                 (biginteger (bit-or (bit-and (unsigned-bit-shift-right d 32) 0x80000000) 0x7f800000 (bit-and (unsigned-bit-shift-right d 29) 0x7fffff))))
+              :else (.mod (biginteger (Float/floatToRawIntBits (float d))) (.shiftLeft BigInteger/ONE 32))))
+      (and (seq? v) (= 'bitcast (first v))) (let [[t1 x] (second (split-flags (rest v)))] (literal-bits x t1)))))
+
+(defn- literal-bitcast
+  "A bitcast of a literal between a float or a double and the integer of its size as the literal it is, or nil. In a global's
+  initializer it must be one: the statement-expression cast-expr writes is no constant (fault-classes-1223)."
+  [x t1 t2]
+  (let [nm #(when (symbol? %) (name %)) n2 (nm t2)]
+    (when (or (and (#{"float" "double"} (nm t1)) (int-bits t2)) (and (#{"float" "double"} n2) (int-bits t1)) (and (= n2 "x86_fp80") (= 80 (int-bits t1))))
+      (when-let [^BigInteger b (literal-bits x t1)]
+        (cond (int-bits t2) (int-lit b (int-bits t2))
+              (= n2 "x86_fp80") (fp-lit (format "f0x%020x" b) t2)
+              (= n2 "double") (fp-lit (str "0x" (.toString b 16)) t2)
+              ;; (a signaling float is left as it was: its bits do not pass a double)
+              (Float/isNaN (Float/intBitsToFloat (.intValue b))) nil
+              :else (fp-lit (format "f0x%08x" b) t2))))))
+
 (defn const-expr
   "A constant expression's C expression."
   [v t]
@@ -696,7 +736,8 @@
       (= h 'getelementptr) (let [[_fl [st base & idxs]] (split-flags (rest v))]
                              (gep-expr st (typed-value base) (take-while vector? idxs)))
       ('#{trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast} h)
-      (let [[_ [t1 x t2]] (split-flags (rest v))] (cast-expr h t1 (value x t1) t2))
+      (let [[_ [t1 x t2]] (split-flags (rest v))]
+        (or (when (= h 'bitcast) (literal-bitcast x t1 t2)) (cast-expr h t1 (value x t1) t2)))
       ('#{add sub mul shl xor and or lshr ashr} h)
       (let [[_ [t1 a b]] (split-flags (rest v))] (binop h t1 (value a t1) (value b t1)))
       (= h 'dso_local_equivalent) (value (second v) t)
