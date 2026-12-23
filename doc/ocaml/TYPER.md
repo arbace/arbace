@@ -1073,7 +1073,9 @@ the two others are named below. From typing/typeclass.ml, ctype.ml, typedecl.ml,
   unification shares its expansions (`fresh-memo`): it had no end where a class type names itself below another name.
 - **A method's polymorphic type** (`check_univars`, `instance_poly_fixed`, `fixed_type`): the body may not be less general, nor extend
   the row that a universal variable closes. Two such types are unified over copies of generic nodes, so a universal variable is met by any
-  variable bound to a type that holds it.
+  variable bound to a type that holds it. A coercion goes under such types (`subtype`'s Tpoly cases), and takes a polymorphic method as a
+  monomorphic one by an instance of it.
+- **A raise is as expansive as its argument** (`is_nonexpansive`): `{ f = lazy (raise Not_found) }` for a polymorphic `f` (PR#4862).
 - **Type declarations** (`check_well_founded`, `check_regularity`, `closed_type_decl`): cyclic, irregular and unclosed ones.
 - **Names** (`Signature_names`): a type, a class, a module or a module type twice in a structure or a signature; an included one is hidden.
 - **`let module`** (`update_level`'s scope): a type of a local module does not leave it: `The type constructor L.t would escape its scope`;
