@@ -722,6 +722,7 @@
   frame's memory for 128 bits. :bits 8 bytes of it, through which a float's bits go." nil)
 (def ^:private ^:dynamic *g* "The program: {:state STATIC :offset {CELL|:ra|:resv|:resv-size BYTES} :fn {F NUMBER}}." nil)
 (def ^:private ^:dynamic *passed* "Whether the check of the statement being made, a row's trap or a store's kept check, is one already passed (`passed-checks`)." false)
+(def ^:private ^:dynamic *held* "The cells the state holds where the instruction being made ends (`held-cells`): a give of one is left out." #{})
 
 (def ^:private flat-type "A type's name in ci's nodes."
   '{i8 "i8" u8 "u8" i16 "i16" u16 "u16" i32 "i32" u32 "u32" i64 "i64" u64 "u64" i128 "s128" u128 "u128"})
@@ -1175,6 +1176,43 @@
         (if (= in in') (into {} (for [[a f] in] [a (if (= f :all) #{} f)])) (recur in'))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; the cells the state already holds (mach-speed-1223): a give before a call, a host call, a return or a tail call of a cell that every path
+;; into it has given or taken back, and not set since, is left out
+
+(defn- held-step
+  "The cells the state holds after the instruction X of ENTRY's function from H before it, CELLS the function's. Its statements' sets forget theirs;
+  a call holds what it was given, but for what it may write, and what is taken back; a host call (a system call: a signal's handler may run and
+  write any cell, sigreturn may, clone's threads may) holds only what is taken back."
+  [fs sums flows entry cells mine h a x]
+  (let [{:keys [ss]} (flows a) [w x1] (:end x) {:keys [next]} x
+        h (if (= *mutant* :gives-forever) h (set/difference h (reduce into #{} (map sets ss))))]
+    (case w
+      call (let [g (if (integer? x1) x1 :any)
+                 ;; as the call takes back (`function`): nothing after a call at its function's end, which does not come back
+                 wanted (cond (ends-in-call? fs entry x) [] (elsewhere? fs entry next) (after-tail sums mine next) :else (:in (flows next)))
+                 out (set (:out (sums g)))]
+             (set/union (set/difference (set/union h (set/intersection cells (set (:in (sums g))))) out) (set/intersection cells out (set wanted))))
+      host (set/intersection cells (set (concat (:writes x1) (context-of x1))))
+      h)))
+
+(defn- held-cells
+  "The cells the state holds before each instruction of ENTRY's function, {ADDRESS CELLS}: a must walk, from those taken back at the entry when no
+  instruction of the function goes to it, else from none, as at a place a jump through a register may land on and one no instruction goes to."
+  [insn {:keys [bodies] :as fs} sums flows entry cells]
+  (let [b (vec (get bodies entry)) mine (:out (sums entry))
+        landings (set (for [a b :let [x (insn a) [w g] (:end x)] :when (and (= 'goto w) (not (integer? g))) l (:local x)] l))
+        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (for [[g f] (goes-on fs entry (insn a)) :when (nil? f)] g))) {} b)
+        start (fn [a] (cond (landings a) #{}
+                            (= a entry) (if (empty? (preds a)) (set/intersection cells (set (:in (sums entry)))) #{})
+                            (empty? (preds a)) #{}
+                            :else :all))
+        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
+    (loop [in (into {} (for [a b] [a (start a)]))]
+      (let [outs (into {} (for [a b :let [h (get in a)]] [a (if (= h :all) :all (held-step fs sums flows entry cells mine h a (insn a)))]))
+            in' (into {} (for [a b :let [s (start a)]] [a (if (= s :all) (meet (map outs (preds a))) s)]))]
+        (if (= in in') (into {} (for [[a h] in] [a (if (= h :all) #{} h)])) (recur in'))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; a function's command
 
 (defn- function [t insn {:keys [bodies] :as fs} sums flows entry]
@@ -1200,9 +1238,10 @@
         jumped (if (= entry (first b)) jumped (conj jumped entry))
         number (:fn *g*)
         passed (passed-checks insn fs flows entry)
+        held (held-cells insn fs sums flows entry (set cells))
         give (fn [cs] (vec (mapcat (fn [c] (let [p (cell c)]
                                              (if (vector? p) [(list 'x (list 'ew (list 'wst "u128" (state c) (list 'wld "u128" (mem p 0)))))] [(keep-word c (list 'il p))])))
-                                   (filter (set cs) cells))))
+                                   (let [cs (set cs)] (filter #(and (cs %) (not (*held* %))) cells)))))
         take-back (fn [cs] (mapv (fn [c] (to-place (cell c) (if (wide-cell? c) (list 'wld "u128" (state c)) (list 'ld "u64" (state c))))) (filter (set cs) cells)))
         target (fn [f x] (if (= f :any) (list 'call (list 'fnref (number :at)) [(list 'ai (raw x))]) (list 'fnref (number f))))
         tail (fn [f x] (concat (give (if (= *mutant* :tail-forgets-own) (:in (sums f)) (into mine (:in (sums f))))) [(keep-word :ra (list 'il ra)) (list 'x (list 'ecall (target f x) []))] ['(ret)]))
@@ -1229,7 +1268,10 @@
                     ;; a pause-like hint lets the other threads run (§44.11)
                     (when (and (:threads *g*) ((:yields *g*) x)) (yield-now))
                     (let [[ps] (checks-walk (get passed a #{}) x ss)] (mapcat (fn [s p] (binding [*passed* p] (statement s))) ss ps))
-                    (when-not (stops? x)
+                    ;; the gives at its end, but of what the state already holds (held-cells)
+                    (binding [*held* (if (= *mutant* :gives-forever) (get held a #{}) (set/difference (get held a #{}) (reduce into #{} (map sets ss))))]
+                     (vec
+                     (when-not (stops? x)
                       (case w
                         nil (go a next f)
                         ;; through a register: to a place of this function that it may hold, or to a function, but from a switch
@@ -1257,7 +1299,7 @@
                                      (give (distinct (concat (if (:clones x) (into (set (:reads x1)) (:in (sums next))) (:reads x1)) (context-of x1))))
                                      [(list 'x (list 'ecall (list 'fnref (number (:host x1))) []))]
                                      (take-back (distinct (concat (:writes x1) (context-of x1))))
-                                     (if (:noreturn x) [(trap "a system call that does not come back (exit, exit_group) came back")] (go a next f))))))))))]
+                                     (if (:noreturn x) [(trap "a system call that does not come back (exit, exit_group) came back")] (go a next f))))))))))))]
         (let [made (vec (mapcat (fn [a] (try (one a)
                                              (catch arbace.lang.ExceptionInfo e
                                                (throw (if (str/includes? (str (.getMessage e)) "at 0x") e (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e)))))))
