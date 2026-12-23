@@ -9,8 +9,11 @@
   (wai.Machine.Direct, CR11-W56). Any other operation is the evaluator's own step, loaded from the operation's text by
   the evaluator's loader at the package's init (corewasm.NewOp) and run in a scratch frame: one text of each, the evaluator's.
   A try_table is a labelled block, an exception a status each call and step returns (CR11-W51 (b)). What it refuses, by name,
-  makes the unit run on the evaluator, counted: a legacy try, rethrow and delegate, a v128 constant, a branch on a descriptor's
-  cast. A primitive's call (data.drop, elem.drop, table.grow) is the evaluator's step, loaded after its core.fn-ref.
+  makes the unit run on the evaluator, counted: a legacy try, rethrow and delegate, a branch on a descriptor's cast. A v128
+  constant is its two words (wasm-diff-1223). A primitive's call (data.drop, elem.drop, table.grow) is the evaluator's step,
+  loaded after its core.fn-ref. A form that looks up or tests a later operand before an earlier one (a call through a table or
+  a reference, select, array.new with its value) has its operands bound first, so a trap is the first operand's (in-order?,
+  wasm-diff-1223's fault 2).
 
     emit ROOT SRC PREFIX LIST       each unit of LIST (NAME TAB HASH TAB CORE a line: HASH the module's bytes' SHA-256 in hex) as
                                     the package PREFIX/NAME under SRC/go/; SRC/NAME.unit: NAME, KEY, ok or why it was refused
@@ -76,12 +79,24 @@
 (defn- tid [x] (list '.ID (canon x) 'f))
 (defn- heap [form] (memo! [:heap (k/pr-data form)] "h" '(* cw/Heap) (list 'cw/NewHeap (k/pr-data form))))
 
+(defn- le64
+  "Bytes I to I+7 of the hex text H (two digits a byte, in memory's order) as a little-endian 64-bit word, a long."
+  [^String h i]
+  (reduce (fn [acc j] (bit-or (bit-shift-left (long acc) 8) (Long/parseLong (subs h (* 2 (+ (long i) (long j)))
+                                                                                    (+ 2 (* 2 (+ (long i) (long j))))) 16)))
+          0 (range 7 -1 -1)))
+
 (defn- const [at]
   (let [ty (:ty at)]
     (cond (:null at) [(list 'lit V) :pure]
           (= (quote i32) ty) (let [x (cond-> (long (or (:value at) 0)) (= "wasm-k32" em/*mutant*) inc)] [(memo! [:k32 x] "k" V (list (quote cw/K32) x)) :pure])
           (= 'i64 ty) [(memo! [:k64 (:value at)] "k" V (list 'cw/K64 (or (:value at) 0))) :pure]
           (contains? '#{f32 f64} ty) [(memo! [:kb ty (:bits at)] "k" V (list 'cw/K64 (if (= 'f32 ty) (bit-and (long (or (:bits at) 0)) 0xffffffff) (or (:bits at) 0)))) :pure]
+          ;; v128.const: wai's V holds a v128 as L (bytes 0 to 7) and H (8 to 15), each little-endian (wai's simd.ae); a package
+          ;; variable made at init by K64's of the two words (the mutant wasm-v128: the words swapped)
+          (and (= 'v128 ty) (string? (:hex at)) (= 32 (count (:hex at))))
+          (let [[l h] (cond-> [(le64 (:hex at) 0) (le64 (:hex at) 8)] (= "wasm-v128" em/*mutant*) rseq)]
+            [(memo! [:k128 (:hex at)] "k" V (list 'lit V :L (list '.-L (list 'cw/K64 l)) :H (list '.-L (list 'cw/K64 h)))) :pure])
           :else nil)))
 
 (def ^:private int-ops '{:add + :sub - :mul * :and bit-and :or bit-or :xor bit-xor})
@@ -312,6 +327,18 @@
         :ref [(list 'cw/RefFn 'm (peek es)) (pop es)]
         (refuse "no rule for " (:nm o) " :via " (:via at))))))
 
+(defn- in-order?
+  "Whether the Go form of operation O evaluates its operands in their order, nothing of its own ahead of them (managedc's
+  :in-order?, §32.50; wasm-diff-1223's fault 2). Not so a call through a table or a reference (callee's: the callee, its last
+  operand, looked up or checked before the arguments), a select (`cw/Sel`: its condition, the last, tested first) and an array.new
+  with its value (`.ArrayNew`: the length before the value): their operands that may trap or read are bound first, in order."
+  [{:keys [op attrs]}]
+  (case op
+    core.call-indirect (or (not (contains? #{:table :ref} (:via attrs))) (= "wasm-order-call" em/*mutant*))
+    core.select (= "wasm-order-sel" em/*mutant*)
+    obj.array-new (not (:fill attrs))
+    true))
+
 (defn- op
   "The target's walk of operation O (managedc's :op): statements, or nil (the walk's then: an operation own writes, a constant)."
   [{:keys [op args attrs res regs] :as o} env rst k]
@@ -345,7 +372,7 @@
       (if (= :prim (:via attrs))
         (let [pa (or (get @*prims* (first args)) (refuse (:nm o) ": its callee not a core.fn-ref {:prim ...}"))]
           (run (k/pr-data (list 'op '[%a0] 'core.fn-ref [] :attrs pa))))
-        (let [[ss es _ env] (mc/take-args env args :now) [g as] (callee o es)]
+        (let [[ss es _ env] (mc/take-args env args :now o false) [g as] (callee o es)]
           (if (:tail attrs)
             (conj ss (list* 'cw/Tail 'm 'fp g as) '(return nil))
             ;; the call's status tested, its results read from its frame at once (the next call reuses it)
@@ -388,7 +415,7 @@
    :const (fn [at] (or (first (const at)) (refuse "no rule for core.const " (k/pr-data at))))
    :lazy-ref? (constantly false)
    :truth (fn [_ e] (list 'cw/Truth e))
-   :own own :op op
+   :own own :op op :in-order? in-order?
    :rt {} :known 0})
 
 ;; a unit as a package
@@ -429,13 +456,15 @@
                                                       (list* 'lit '(map int wai/NativeFn) (map (fn [[i _]] [(- (long i) ni) (symbol (str "n" i))]) funcs)))]))]))))
 
 (def ^:private own-mutants
-  "The target's own faults (MANAGEDC_MUTANT), each one the run must find: wasm-k32 an i32 constant one more; wasm-any-tag a catch
-  that takes every exception (its tag not tested); wasm-ref-bare an exnref of the exception without its values (a throw_ref of it
-  drops the payload); wasm-direct-base a direct call whose callee's frame is one slot above its arguments;
-  wasm-load-sign a narrow signed load read unsigned; wasm-func-arity a catch to the function's label counting its values as a
-  block's, none; wasm-catch-order a try_table's catches tested last to first."
-  #{"wasm-k32" "wasm-any-tag" "wasm-ref-bare" "wasm-direct-base" "wasm-load-sign" "wasm-func-arity"
-    "wasm-catch-order"})
+  "The target's own faults (MANAGEDC_MUTANT), each one the run must find: wasm-k32 an i32 constant one more; wasm-v128 a v128
+  constant's two words swapped; wasm-any-tag a catch that takes every exception (its tag not tested); wasm-ref-bare an exnref of
+  the exception without its values (a throw_ref of it drops the payload); wasm-direct-base a direct call whose callee's frame is
+  one slot above its arguments; wasm-load-sign a narrow signed load read unsigned; wasm-func-arity a catch to the function's
+  label counting its values as a block's, none; wasm-catch-order a try_table's catches tested last to first; wasm-order-call a
+  call through a table or a reference taken as in order (its callee looked up before its arguments); wasm-order-sel a select
+  taken as in order (its condition tested before its values)."
+  #{"wasm-k32" "wasm-v128" "wasm-any-tag" "wasm-ref-bare" "wasm-direct-base" "wasm-load-sign" "wasm-func-arity"
+    "wasm-catch-order" "wasm-order-call" "wasm-order-sel"})
 
 (def ^:private imports '[^:alias [cw "arbace/corewasm"] [wai "arbace/wai"]])
 
