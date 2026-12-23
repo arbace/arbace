@@ -117,13 +117,74 @@ struct Y5 { operator const char*() const { return "a"; } }; int f5(const char* c
 struct Y6 { bool v; operator bool() const { return v; } }; struct V6 { int n = 0; void push_back(const bool& b) { n += 1 + b; } void push_back(bool&& b) { n += 10 + b; } }; int g6() { V6 v; v.push_back(Y6{true}); return v.n; }
 int run() { out("%d\n", (int)f0(X0())); out("%d\n", (int)f1(X1())); out("%d\n", (int)g2()); out("%d\n", (int)g3()); out("%d\n", (int)f4(Y4())); out("%d\n", (int)f5(Y5())); out("%d\n", (int)g6()); return 0; }
 }
-namespace se1 {
+namespace se3 {
 enum class S : int { a, b }; enum U { u0, u1 }; struct P { int a; };
 struct O { static int g(const int (&)[3]) { return 1; } static int h(const S (&)[2]) { return 2; } static int k(const long (&)[2]) { return 3; } static int m(const P (&)[2]) { return 4; } static int n(int) { return 5; } };
 #define T(e) if constexpr (requires { O::e; }) out("%d ", O::e); else out("- ")
-template <class I, class O> static void run(I i) { S s = S::a; T(g({S::a, S::b, S::a})); T(g({s, s})); T(g({s})); T(g({u0, u1, u0})); T(g({1, S::a})); T(g({nullptr})); T(g({&i})); T(h({S::a})); T(h({1})); T(h({u0})); T(k({1, 2})); T(k({s, s})); T(m({{1}, {2}})); T(m({{s}, {2}})); T(m({1, 2})); T(m({P{1}})); T(m({s})); T(n({s})); T(n(s)); T(n({u1})); out("\n"); }
+template <class I, class O> static void run(I i) { S s = S::a; T(g({S::a, S::b, S::a})); T(g({s, s})); T(g({s})); T(g({u0, u1, u0})); T(g({1, S::a})); T(g({nullptr})); T(g({&i})); T(h({S::a})); T(h({1})); T(h({u0})); T(k({1, 2})); T(k({s, s})); T(m({{1}, {2}})); T(m({{s}, {2}})); T(m({P{1}})); T(m({s})); T(n({s})); T(n(s)); T(n({u1})); out("\n"); }
 int run() { run<int, O>(3); return 0; }
 #undef T
+}
+namespace y4 {
+struct Z { int z = 9; }; struct A { int x = 3; int f() { return x; } }; struct B : Z, A { int y = 5; };
+template <class T, class U> int lt(T a, U b) { return (a < b) * 8 + (a <= b) * 4 + (a == b) * 2 + (a != b); }
+int run() {
+  B b; A *pa = &b; B *pb = &b; const A *ca = &b; Z *pz = &b; B *nb = nullptr; A *na = nullptr;
+  out("%d %d %d %d\n", pa == pb, pb == pa, ca == pb, pb == ca); out("%d %d %d %d\n", lt(pa, pb), lt(pb, pa), lt(pz, pb), lt(pb, pz));
+  out("%d %d %d %d\n", nb == na, na == nb, pb == na, nb == pa); out("%d %d\n", (void *)pa == pb, pb == (void *)pa);
+  int A::*ma = &A::x; int B::*mb = ma; int B::*my = &B::y; int (A::*mf)() = &A::f; int (B::*mg)() = mf;
+  out("%d %d %d %d %d %d\n", ma == mb, mb == ma, ma == my, my != ma, mf == mg, mg == mf); int A::*n = nullptr; out("%d %d\n", n == my, my == n);
+  decltype(nullptr) np = nullptr; out("%d %d %d\n", (int)(long)np, (int)reinterpret_cast<long>(nullptr), (int)(unsigned long long)np); return 0; }
+}
+namespace y3 {
+struct Z { int z = 9; }; struct A { int x = 3; int f() { return x; } int g() const noexcept { return x + 1; } }; struct B : Z, A { int y = 5; int h() { return y; } };
+int f(const int (*)[3]) { return 1; } int f(const void *) { return 2; } int g(const int *const *) { return 3; } int g(const void *) { return 4; } int h(const int A::*) { return 5; } int h(bool) { return 6; }
+int run() {
+  B b; A *pa = &b; B *pb = &b; int k = 1; int arr[3] = {1, 2, 3}; int *p = &k; int A::*ma = &A::x; const int B::*cb = ma; int (A::*mf)() = &A::f; int (B::*mh)() = &B::h; int (A::*mc)() const = &A::g; int B::*n = nullptr;
+  const int(*ca)[3] = &arr; int(*ua)[] = &arr; const int *const *cpp = &p; out("%d %d %d %d\n", f(&arr), g(&p), h(&A::x), (*ca)[1] + (*ua)[2] + **cpp);
+  out("%d %d %d\n", b.*cb, (b.*(k ? mf : mh))(), (b.*(k ? mh : mf))()); out("%d %d %d %d\n", b.*(k ? ma : &B::y), b.*(k ? &B::y : ma), (k ? nullptr : n) == n, (k ? n : nullptr) == nullptr);
+  out("%d %d %d %d\n", ma == cb, cb == ma, mc == &A::g, &arr == ca); out("%d %d\n", reinterpret_cast<B *>(pa) == static_cast<void *>(pa), reinterpret_cast<A *>(pb) == static_cast<void *>(pb));
+  A &ra = b; out("%d %d\n", &reinterpret_cast<B &>(ra) == static_cast<void *>(&ra), &reinterpret_cast<A &>(b) == static_cast<void *>(&b)); out("%d %d\n", (B *)pa == pb, &(B &)ra == pb);
+  int B::*rb = reinterpret_cast<int B::*>(ma); out("%d %d\n", rb == &B::z, reinterpret_cast<int A::*>(rb) == ma); return 0; }
+}
+namespace gc1 {
+struct X { int v; X(int a) : v(a) {} operator bool() const { return v; } }; struct Y { int v = 3; operator int() const { return v; } }; struct Q { int v; Q(int a) : v(a) {} };
+template <class A, class B> int c(A a, B b, bool k) { if constexpr (requires { k ? a : b; }) return 1; else return 0; }
+int run() { Y y; Q q(4); bool k = true; out("%d %d %d %d %d\n", c(X(1), false, k), c(1, X(1), k), c(y, 2, k), c(q, 2, k), c(X(1), X(2), k)); out("%d %d\n", k ? y : 2, (k ? 5 : q).v); return 0; }
+}
+namespace un2 {
+union U { int a = 65; char c; }; union V { int a; long b = 7; }; struct H { int k; U u; }; struct A { int x; union { int m = 5; char n; }; int y = 9; };
+template <class A, class B> constexpr bool same = false; template <class A> constexpr bool same<A, A> = true;
+struct P { int &c; const int d; int e; };
+int run() {
+  U x{}; U y = {}; U z; U w{66}; U v{.c = 'b'}; out("%d %d %d %d %d\n", x.a, y.a, z.a, w.a, v.c); V p{}; V q{3}; V o; out("%ld %d %ld\n", p.b, q.a, o.b);
+  H h{1}; H i{}; H j[2] = {{1}}; out("%d %d %d %d\n", h.u.a, i.u.a, j[0].u.a, j[1].u.a); A a{1}; A b{}; A c{1, {2}, 3}; out("%d %d %d %d %d %d\n", a.m, a.y, b.m, c.m, c.y, b.y);
+  int g = 4; P s{g, 1, 2}; auto &[r, t, k] = s; auto [r2, t2, k2] = s; const auto [r3, t3, k3] = s; int arr[2] = {1, 2}; const auto [l, m] = arr; auto &[l2, m2] = arr; const auto &[l3, m3] = arr;
+  out("%d%d%d %d%d%d %d%d%d %d%d%d\n", same<decltype(r), int &>, same<decltype(t), const int>, same<decltype(k), int>, same<decltype(r2), int &>, same<decltype(t2), const int>, same<decltype(k2), int>, same<decltype(r3), int &>, same<decltype(t3), const int>, same<decltype(k3), const int>, same<decltype(l), const int>, same<decltype(l2), int>, same<decltype(l3), const int>);
+  out("%d %d\n", same<decltype((k)), int &>, same<decltype((l)), const int &>); return 0; }
+}
+namespace bd5 {
+int f(int &) { return 1; } int f(const int &) { return 2; } template <class T> int g(T &) { return 3; } template <class T> int g(const T &) { return 4; }
+struct P { int a; const int b; mutable int m; int &r; int bf : 5; };
+int run() {
+  int arr[2] = {1, 2}; const int ca[2] = {3, 4}; int mm[2][2] = {{1, 2}, {3, 4}};
+  const auto [a, b] = arr; const auto &[c, d] = arr; auto &[e, h] = arr; auto &[i, j] = ca; auto [k, l] = ca; const auto [m0, m1] = mm;
+  out("%d%d%d%d%d%d %d%d%d%d%d %d\n", f(a), f(c), f(e), f(i), f(k), f(m0[1]), g(a), g(c), g(e), g(i), g(k), b + d + h + j + l + m1[1]);
+  int x = 9; const P p{1, 2, 3, x, 4}; auto &[pa, pb, pm, pr, pf] = p; const auto [qa, qb, qm, qr, qf] = p; pm = 8; qr = 7; out("%d%d%d%d %d%d%d%d %d %d %d\n", f(pa), f(pb), f(pm), f(pr), f(qa), f(qb), f(qm), f(qr), x, pf + qf, p.m);
+  auto q = [&] { return f(a) * 10 + f(e); }; out("%d\n", q()); decltype(a) z = 5; decltype(e) y = 6; y++; out("%d %d\n", z, y); for (const auto &[u, v] : mm) out("%d%d ", f(u), v); out("\n"); return 0; }
+}
+namespace nn1 {
+using N = decltype(nullptr);
+struct O {
+  static int a(unsigned char) { return 1; } static int a(N) { return 2; }
+  static int b(N) { return 3; } static int b(...) { return 4; }
+  static int c(N) { return 5; } static int c(int) { return 6; }
+  static int d(N) { return 7; } static int d(int *) { return 8; }
+};
+template <class T> int amb() { if constexpr (requires { T::a(0); }) return 1; else return 0; }
+template <class T> int amd() { if constexpr (requires { T::d(0); }) return 1; else return 0; }
+int e(N n) { return n == nullptr; }
+int run() { out("%d %d %d %d %d %d %d\n", amb<O>(), amd<O>(), O::b(0), O::b(1), O::c(0), O::d(nullptr), e(0)); return 0; }
 }
 int main() {
   out("bf1\n"); bf1::run();
@@ -145,7 +206,13 @@ int main() {
   out("da1\n"); da1::run();
   out("cr1\n"); cr1::run();
   out("cr2\n"); cr2::run();
-  out("se1\n"); se1::run();
+  out("se3\n"); se3::run();
+  out("y4\n"); y4::run();
+  out("y3\n"); y3::run();
+  out("gc1\n"); gc1::run();
+  out("un2\n"); un2::run();
+  out("bd5\n"); bd5::run();
+  out("nn1\n"); nn1::run();
   volatile unsigned long long sum = 0xcbf29ce484222325ull;
   for (int i = 0; i < 9; i++) sum = (sum ^ (unsigned)i) * 1099511628211ull;
   out("%x\n", sum);

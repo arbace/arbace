@@ -1328,21 +1328,50 @@
           (some #(= ".debug_str" (:name %)) (:sections (elf/read-object (:bytes r)))) "the compressed section is in the executable")))
 
 (defn- unsampled
-  "What a table T has wrong before anything is built, or nil: its controls whose program :sample does not have, each named with its program.
-  A run without `all` builds the sample alone, and such a control fails for want of its program, not for what it is about (main 12-23:
-  18 rows of mach-flat-amd64.edn, 14 controls on them). :state and :values are built always."
-  [{:keys [sample controls]}]
-  (let [has (into #{:state :values} sample)]
-    (when-let [cs (seq (for [[nm _ k] controls :when (not (has k))] (str "\"" nm "\" stands on " k)))]
-      (str "the table's :sample does not have the program of " (count cs) " of its controls: " (str/join "; " cs)))))
+  "What a table T has wrong before anything is built, or nil: a name its :sample gives that is no program of :programs, each named (a run
+  without `all` judged the programs it found and passed on the name of none: the sweep's mach-arm64-nosuchprogram, judges-named-1223),
+  and its controls whose program :sample does not have, each named with its program. A run without `all` builds the sample alone, and
+  such a control fails for want of its program, not for what it is about (main 12-23: 18 rows of mach-flat-amd64.edn, 14 controls on
+  them). :state and :values are built always."
+  [{:keys [sample controls programs]}]
+  (let [progs (set (for [[_ ps] programs n (keys ps)] n)) none (seq (remove progs sample))
+        has (into #{:state :values} sample)
+        cs (seq (for [[nm _ k] controls :when (not (has k))] (str "\"" nm "\" stands on " k)))]
+    (when (or none cs)
+      (str/join "; " (concat (when none [(str "the table's :sample names " (count none) " programs :programs does not have: " (str/join ", " none))])
+                             (when cs [(str "the table's :sample does not have the program of " (count cs) " of its controls: " (str/join "; " cs))]))))))
 
 (defn- unsampled-problem
   "What is wrong with `unsampled` on table T, or nil: T with the program of its first control on a program taken out of :sample is refused by
-  the names of both."
+  the names of both; T with a name of no program added to :sample is refused by that name (judges-named-1223)."
   [{:keys [controls] :as t}]
-  (when-let [[nm _ k] (first (remove (fn [[_ _ k]] (keyword? k)) controls))]
-    (let [w (str (unsampled (update t :sample #(remove #{k} %))))]
-      (when-not (and (str/includes? w (str "\"" nm "\"")) (str/includes? w (str k))) (str "not refused by its names: " (pr-str w))))))
+  (or (when-let [[nm _ k] (first (remove (fn [[_ _ k]] (keyword? k)) controls))]
+        (let [w (str (unsampled (update t :sample #(remove #{k} %))))]
+          (when-not (and (str/includes? w (str "\"" nm "\"")) (str/includes? w (str k))) (str "not refused by its names: " (pr-str w)))))
+      (let [w (str (unsampled (update t :sample #(conj (vec %) 'no-such-program))))]
+        (when-not (str/includes? w "names 1 programs :programs does not have: no-such-program") (str "a :sample name of no program not refused by its name: " (pr-str w))))))
+
+(def ^:private ^:dynamic *refusal-control*
+  "True inside `sample-refused`'s own run of `check`, so that a check that does not refuse (a mutant's) never runs the control again."
+  false)
+
+(declare check)
+
+(defn- sample-refused
+  "What is wrong with `check`'s refusal of a table whose :sample names no program, or nil (the review of judges-named-1223, F2:
+  `unsampled-problem` held the function, not check's throw): T, its :sample a name of no program alone, written under WORK, must be
+  refused by `check` before anything is built, by that name, a table's class (:asm/class :table)."
+  [root work exe t]
+  (when-not *refusal-control*
+    (let [d (str work "/sample-refused") f (str d "/table.edn")]
+      (.mkdirs (java.io.File. d))
+      (spit f (pr-str (assoc t :sample ['no-such-program])))
+      (try (binding [*refusal-control* true] (check root d exe f true))
+           "not refused: check took the table"
+           (catch Exception e
+             (when-not (and (= :table (:asm/class (ex-data e)))
+                            (str/includes? (str (.getMessage e)) "names 1 programs :programs does not have: no-such-program"))
+               (str "refused, but not by its name: " (.getMessage e))))))))
 
 (defn check
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS SEEN] ...], PROBLEM nil when it is as
@@ -1395,7 +1424,8 @@
         cdir (str work "/controls")
         _ (.mkdirs (java.io.File. cdir))]
     (concat
-     [["a table whose sample lacks a control's program" (unsampled-problem t) nil]]
+     [["a table whose sample lacks a control's program, or names none" (unsampled-problem t) nil]
+      ["check refuses a table whose sample names no program" (sample-refused root work exe t) nil]]
      (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
      (case runs
        :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself work n judge))

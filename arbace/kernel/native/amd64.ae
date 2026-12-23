@@ -2598,13 +2598,15 @@
                           (second (filter (fn [[i _]] (> i fn-start)) idx)))
                   k (modrm-index (:bytes p))]
               [(assoc (vec ls) j (unparse-i (update-in p [:bytes k] bit-xor 0x08))) j])
-      ;; the first register add of a body (the prologue's, the resume offset's, excepted: its jump is a fixed template)
+      ;; the first register add of a body (the prologue's, the resume offset's, excepted: its jump is a fixed template) made a
+      ;; sub; a function without one (its adds are leas): its first register xor made an or
       :semantic (let [[j p] (or (first (filter (fn [[_ p]] (and (.startsWith ^String (:text p) "ADD64rr ")
                                                                 (not= (:text p) "ADD64rr RCX RCX RDX")))
                                                idx))
-                                (refuse "native" nil "no ADD64rr"))
+                                (first (filter (fn [[_ p]] (.startsWith ^String (:text p) "XOR64rr ")) idx))
+                                (refuse "native" nil "no ADD64rr and no XOR64rr"))
                       form (read-string (:form p))
-                      f2 (apply list 'subq (rest form))
+                      f2 (apply list ('{addq subq xorq orq} (first form)) (rest form))
                       e (encode f2)]
                   (when-not (= (count (:bytes e)) (count (:bytes p))) (refuse "native" nil "a semantic change of another length"))
                   [(assoc (vec ls) j (unparse-i (assoc p :bytes (:bytes e) :form (pr-str f2) :text (mi-text (:inst e) (:mi e))))) j])
@@ -2639,7 +2641,7 @@
   "amd64's heads of a form (arbace.kernel.native.templates's :ev): x's possible values, nil for a head not amd64's."
   [x asg env ev]
   (when (and (seq? x) ('#{R R32 R16 R8 XM imm ctx M MX MS wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
-                            xchg-mn xadd-mn cmpxchg-mn logic-mn locked} (first x)))
+                            xchg-mn xadd-mn cmpxchg-mn logic-mn fcmp-mn locked} (first x)))
     (let [ev #(ev % asg env)
           reg (fn [f v reps] (cond (= :? v) (vec (keep #(try (f %) (catch Exception _ nil)) reps))
                                    (symbol? v) (if-let [r (try (f v) (catch Exception _ nil))] (if (nil? (second r)) [] [r]) [])
@@ -2666,6 +2668,8 @@
                         (vec (distinct (mapcat #(if (= :? %) (vals m) (when-let [v (m %)] [v])) (ev (first as))))))
         locked (vec (keep #(when (seq? %) (locked %)) (ev (first as))))
         (bin-mn fbin-mn x87-ops logic-mn) (vec (distinct (vals ({'bin-mn bin-mn 'fbin-mn fbin-mn 'x87-ops x87-ops 'logic-mn logic-mn} h))))
+        ;; a float comparison's: the one that raises for a quiet NaN an executable's alone (fcmp-mn, op-fcv-1223)
+        fcmp-mn (if tpl/*as-exe* '[ucomisd comisd] '[ucomisd])
         symbol (let [[_ p y] (first as)]
                  (vec (for [v (ev y) s (if (string? v) [v] tpl-ccs)] (symbol (str p s)))))
         jmp-form [(jmp-form (first (ev (first as))))]
@@ -2701,7 +2705,7 @@
 (def ^:private tpl-spec
   "amd64's half of the enumeration (arbace.kernel.native.templates/*spec*)."
   {:ctors '#{R R32 R16 R8 XM imm M MX MS ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
-            xchg-mn xadd-mn cmpxchg-mn logic-mn locked}
+            xchg-mn xadd-mn cmpxchg-mn logic-mn fcmp-mn locked}
    :sym {'x87-cw [x87-cw] 'x87-data [x87-data]}
    :width-heads '#{st-mn ld-mn wreg ld-dst xchg-mn xadd-mn cmpxchg-mn} :widths tpl-widths :ctl-syms '#{*controls*} :ev tpl-ev :imm-ok? tpl-imm-ok?})
 

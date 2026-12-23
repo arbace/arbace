@@ -9786,3 +9786,76 @@ and interp.go). No record or class was edited.
 - **Checks.** Both changes were edited in the printed Go and read back by `bin/pyi runtime read`. The launcher build's own
   print is equal to the edited tree (`diff -r` of py and pyctypes). gofmt, go vet and go test (./py, ./pyctypes) are clean,
   and `git status` is clean on go/arbace/pytls. The eval level needs the build.
+## As built: the moment of a dropped file (2026-12-23, the main host, pyi-drop-1223)
+
+`open(p, "w").write("hello"); print(open(p).read())` printed an empty line where CPython prints `hello`, silently: the bytes were in the
+buffer of a file nothing held, and Go's collector had not come by. Neither moment of `finalize.go` covers it: `del` sees only what a
+`del` names, a frame's return only objects of a class with a `__del__` (files left out on 2026-11-22: a collection at each open and
+import cost 6.9%). POP_TOP, a rebinding and a dropped list saw nothing.
+
+- **The rule** (`go/arbace/py/finalize_files.ae`): not the drop but the look. A dropped file shows only to who looks at it, so
+  what can look asks first. The runtime lists the FileIOs open for writing (`openFiles`; `noteOpen` at the end of `FileIO.__init__`,
+  `noteClosed` where the descriptor is given up), by address: the list holds nothing. TextIOWrapper, BufferedWriter, csv, gzip, bz2
+  and zipfile are covered through the FileIO below them. The standard streams, which `sys` holds, are not on it. Empty list: one
+  load and a compare at each looker, and nothing in the loop, at POP_TOP, at a return or at a write to a regular file.
+- **Who looks.** At one file, known by device and inode: an open (before `O_TRUNC` too), `stat`, `fstat`, `scandir`'s entries, every read
+  (`FileIO.readinto`, which the buffered and text readers use, `readv`, `pread` too), `lseek` to the end, `mmap`, `sendfile`,
+  `copy_file_range`, an import's source, a certificate. What changes the file asks as well, for its bytes come after the dropped file's:
+  a write by another descriptor, a truncation, `posix_fallocate`, `utime`. At every listed file: a child started (`subprocess`,
+  `posix_spawn`, `system`, `exec`), a wait (`sleep`, a lock, `select`, `epoll`, `waitpid`, a semaphore, a signal), a lock of a file, a
+  socket's call, a read of a pipe, a write to one, `ioctl`, a signal sent, `os._exit` and `abort`. So a pipe's writer dropped is the
+  reader's end of file, in a thread or a child too.
+- **How** (`settleFiles`). (1) A file found held before is looked for where it was (`fileHolder`: the steps from a running frame or
+  from `sys.modules`, walked again from that root, so no hidden address is read; a look that ends elsewhere finds nothing). (2) Else
+  breadth first from every thread's frames, at most 4,096 objects. (3) One found nowhere: Go's collection and the finalizers it queued,
+  in the order the files were opened (`orderFiles`), again while something died (a wrapper, its buffer, its FileIO). (4) One that
+  is still open is alive: it is looked for at length, once, for its steps. One that only Go's side holds (a closure's variable:
+  `itertools.chain`'s) costs a collection at each look, while these have taken less than a second and a tenth of the program's
+  time; past that it waits for the next collection, as every file did before.
+- An open that finds no descriptor left (`EMFILE`) collects once and tries again.
+- **Threads.** A drain gives up the GIL as it closes a file, so a look on another thread drains beside it (`drainQueue`: one queue, an
+  object at a time); a file in the other thread's hands is waited for, a second at most, for its finalizer may want what this thread
+  holds. A finalizer's own look, within its thread's drain, sees no drop. With one flag for all, eight threads that each dropped and read a
+  file of their own read '' 693 times of 800; now none in 3,000 (1 to 8 threads).
+- **Only what is looked for.** A look finalizes the files it wants and the dead objects that reach one; a dead object beside them, found
+  by the same collection, is parked (`finParked`) for the next collection's drain, or once the program has allocated as much as its heap
+  holds (4 MiB at least). Else an unrelated `__del__` ran at the look, under whatever lock the looker held, and a `__del__` that takes that
+  lock never ended. What is parked in a subinterpreter runs as it ends (`drainParked`), the main one's at the exit.
+- **Limits.** The close comes at the next look, not at the drop: a ResourceWarning prints later, and a process that polls sees the bytes
+  when this one waits or ends. Two files on one path dropped in another order than they were opened are written in the order opened:
+  `a, b = open(p, "w"), open(p, "w")`, `a.write("aaaa")`, `b.write("bb")`, `b = None`, `a = None` leaves `aaaa` under CPython and `bbaa` here. A
+  file in a dropped cycle is written at the look, where CPython waits for its cyclic collector. A buffered writer over a socket
+  (`makefile("w")`) and a socket itself keep the collection's moment: they are no FileIO. SQLite's own opens do not look, nor
+  a read through an `mmap` made before the drop. After the look `weakref.ref` may still give the closed file, and a dropped reader of a pipe
+  is not listed (a write to it succeeds until a collection). What a dropped object's `__del__` writes to a file held elsewhere has
+  `__del__`'s own moment (test/python/divergences.edn, `:finalization`).
+  A dead holder of a looked-for file whose own `__del__` takes a lock the looker holds waits for ever; so does, as before this work, any
+  `__del__` that a drain at a safe point runs inside `with lock:` and that takes the same lock (CPython runs it at the drop, before the lock).
+  Where goi interprets this runtime (`bin/pyi run` of a checkout whose runtime is not the executable's), a slot of goi's own frames can keep
+  the last file used by a dropped name alive: `f-dropped-order.py` stops there at its flock row, a lock not yet let go. The gate's run is compiled.
+- **Rows.** `test/python/pyi/f-dropped-files.py` (41 rows: the drops, the lookers, a child, a pipe, a thread),
+  `f-dropped-order.py` (43 rows: readers opened before the drop, what changes the file after it, locks, pipes, threads,
+  a look under a lock, a subinterpreter, the process's end) and
+  `f-held-files.py` (39 holders: nothing written while held, all once let go), CPython 3.14.10's output recorded beside them. Before,
+  the first printed 19 rows, 13 of them wrong, and stopped in bz2 (EOFError); the second 19, all wrong, and stopped (StopIteration); of
+  the third's 39 holders none was right. The core's Python road stands on the same runtime: five rows at the end of
+  `test/core/kernel/python_run_own.py`.
+
+## As built: sum (2026-12-23, the main host, sum-1223)
+
+`sum([0.1] * 10)` printed 0.9999999999999999 where CPython prints 1.0: since 3.12 CPython's sum() compensates (Neumaier's), and since 3.14 it
+does so for complex numbers. Lib/test marks its test as CPython's own, so the record skipped it, and a program that prints a sum printed other
+last digits in silence. pyi now computes it as CPython does. The choice is the coordinator's, built as recommended, not ruled by the user.
+
+- **The loop** (`go/arbace/py/builtins_sum.ae`) is `builtin_sum_impl` (CPython 3.14.10's Python/bltinmodule.c): exact ints and bools in a machine
+  word, then floats, then complex numbers, each way left for a later one alone, then `+`. An int beside floats is added as a float (its value,
+  no method of a subclass asked); a float's subclass ends the compensation (its `__radd__` may matter), except beside complex numbers. The
+  compensation is left out when it is zero, infinite or NaN, so signed zeros, infinities and an overflowed sum stay what `+` gives. One
+  function serves the interpreted and the compiled programs and the core's road.
+- **Rows.** `test/python/pyi/f-sum.py`: 72 sums across those changes of way, the refusals and which error comes first, and 2,000 drawn sums, with
+  CPython 3.14.10's output beside them (49 of its 126 lines differed before); three rows in `test/core/kernel/python_run_own.py`.
+  `test_builtin`'s `test_sum_accuracy` runs and passes: `RUN_THOUGH_MARKED` in `test/python/libtest.py` takes the skip off that one test, and
+  the class `:cpython-only` says why.
+- **Its kin** needed no change. By reading, `math.fsum`, `hypot`, `dist` (`vector_norm`) and `sumprod` follow Modules/mathmodule.c step by step, and
+  `round(x, n)` rounds the exact decimal value half to even, as dtoa does; `statistics` is CPython's own Lib over them. 300 drawn lists through
+  all of them (`f-sum.py`'s last lines) give CPython's digits.
