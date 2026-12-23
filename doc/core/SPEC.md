@@ -32402,6 +32402,19 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
 - **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
+- **clang's other levels and instruction sets** (mach-real-clang-1223): the same C by clang 23.1.5 at -Os, and `floats.c` at -O2 too, for x86_64 and aarch64 with musl 1.2.6's
+  headers, assembled and linked by Arbace's own tools. arm64 (this VM's processor): `example` at -Os gave both cases equal (363,283 lines lowered); `floats` at -Os is refused, by name,
+  at its MSR of FPCR in `__fesetround` (crs23-fpcr-1223). amd64, built here and judged by `bin/lib/core/mach-real` on main's processor (both sides run there, lowered between main
+  901c0d2442 and 044354297c with a 2 GiB heap):
+
+  | program | result | bytes compared | lowered in | size | lines | functions |
+  |---|---|---|---|---|---|---|
+  | floats-Os | equal | 3,297 | 539 s | 56.7 MB | 710,193 | 158 |
+  | floats-O2 | equal | 3,297 | 412 s | 59.6 MB | 744,898 | 158 |
+  | example-Os | both cases equal | 487 and 489 | 331 s | 29.1 MB | 341,954 | 181 |
+
+  `minigzip` at -Os was not lowered: nothing asked for it. The pack's `run-cpu.sh` (the for-main-zlib pack's) writes an `arg` line for a case without arguments, which `mach-real`
+  refuses as other inputs; it is to be cured if the pack is used again.
 - **The lengths** `:lines` holds of riscv64's programs moved by 506 lines, the calls' in mach$ecall and what holds each off the code.
 
 | decision | built, not ruled | instead | why |
