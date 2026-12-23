@@ -4636,7 +4636,9 @@ stood in the second:
 **One text of the order.** `arbace.cpp.lower/structors` lists a module's constructors and destructors: `llvm.global_ctors`, `llvm.global_dtors`, and its globals in `.init_array` and `.fini_array`
 sections, each with its priority. Both roads read it. C's builder (`arbace.c.build`, queue 870) puts them in the link's arrays by priority, in the link's order among equals; musl runs the
 first before `main` and the second last at exit, in the reverse order. Three texts of the order are gone: `main`'s calls (`arbace.llvm.run`), `_init`'s (`arbace.cpp.run`) and the direct
-emission's own list, which left a global of `.init_array` out without a word. The bar compares the two roads' lists; CR4's units keep the checker's (`:c.cdtors` on `unit.tu`).
+emission's own list, which left a global of `.init_array` out without a word. The bar compares the two roads' lists; CR4's units keep the checker's (`:c.cdtors` on `unit.tu`). CR4's judge compares the fragments of a program with
+constructors before it links it with musl: without the start code the builder refuses one (`no-libc`), so C's were refused there, and C++'s would have been since theirs are no longer
+renamed (`cpp.runtime.ctor-throw`; the cstruct sample's object-ctor.c, with its control).
 
 **Several modules**: `bin/llvmi run A.ll,B.ll`, in the link's order.
 
