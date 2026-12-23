@@ -59,8 +59,8 @@
         i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
     (.getLong b (int i))))
 
-(defn- differences-of
-  "The cases of O's tables of differences, as places of its CODE (flat/code-of): from each address in data that is not written and that an instruction
+(defn- amd64-differences
+  "The cases of O's tables of differences, as places of its CODE: from each address in data that is not written and that an instruction
   names, the words of 32 bits, each a distance from that address, as long as they lead to instructions and up to the next address so named; of them those in the
   function that names the table. What lies there may be no table: a place too many is one more that a jump is compared with."
   [o {:keys [insns]}]
@@ -68,20 +68,28 @@
                [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
         word (fn [^long a] (some (fn [[^long from ^long n ^java.nio.ByteBuffer b]] (when (<= from a (+ from n -4)) (long (.getInt b (int (- a from)))))) data))
         named (reduce (fn [m [_ {:keys [to in]}]] (if (and (integer? to) (word to)) (update m to (fnil conj #{}) in) m)) (sorted-map) insns)]
-    (when-not (= flat/*mutant* :differences-unread)
-      (for [[[base in] [end _]] (partition 2 1 [[nil nil]] (seq named))
-            a (take-while #(or (nil? end) (< (long %) (long end))) (iterate #(+ 4 (long %)) base))
-            :let [w (word a) to (when w (+ (long base) (long w))) x (get insns to)]
-            :while x
-            :when (in (:in x))]
-        to))))
+    (for [[[base in] [end _]] (partition 2 1 [[nil nil]] (seq named))
+          a (take-while #(or (nil? end) (< (long %) (long end))) (iterate #(+ 4 (long %)) base))
+          :let [w (word a) to (when w (+ (long base) (long w))) x (get insns to)]
+          :while x
+          :when (in (:in x))]
+      to)))
+
+(def ^:private differences
+  "How a compiler's switch in code for any address keeps its cases, by the instruction set's directory: (fn [O CODE]) the addresses that O's tables of
+  differences may lead to, O the linked file read, CODE flat/code-of's {:insns {ADDRESS {:insn :ops :to :next :prev :in}} ...}. Each is a place
+  that a jump through a register is compared with, so one too many is harmless and one that is not found traps."
+  {"amd64" amd64-differences})
 
 (defn- places-of
-  "The addresses in O's data that may be places in the CODE no symbol names: every word of 64 bits at its boundary, and `differences-of`." [o code]
-  (concat (differences-of o code) (words-of o)))
+  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits at its boundary, and
+  those of its `differences`."
+  [isa o code]
+  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (words-of o)))
 
 (defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
 (defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
+
 (defn- segments
   "What the kernel maps of an ELF executable's BYTES, each PT_LOAD by whole pages: [{:from :to ADDRESSES :data [0-255] :write BOOLEAN}]; what follows the
   file's part is the file's own bytes to the page's end, or zeros when the segment is longer in memory."
@@ -112,7 +120,7 @@
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
         code (flat/code-of isa u)
-        p (flat/program isa t u [entry] :code code :places (places-of o code) :hooks (hook crop) :kept keep)
+        p (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep)
         ;; the program may take the writing of its own memory away: the lowering's functions are told of it
         guards (get (:fn p) :guards) touches (get (:fn p) :touches)
         page-up (fn [x] (list 'bin "and" "u64" (list 'bin "add" "u64" x (list 'i (dec (long page)))) (list 'i (- (long page)))))
@@ -370,7 +378,7 @@
           (let [[o stubs] l u (try (asm/lower crop (asm/sections o)) (catch arbace.lang.ExceptionInfo e (.getMessage e)))]
             (if (string? u)
               [[nm "-" "no unit" "-" u]]
-              (let [code (flat/code-of isa u) places (places-of o code)]
+              (let [code (flat/code-of isa u) places (places-of isa o code)]
                 (doall
                  (for [y (:symbols o) :when (and (#{2 10} (:type y)) (get (:insns code) (:value y)) (not (stubs (:name y))))]
                    (try (flat/program isa t u [(:value y)] :code code :places places :hooks (hook crop))
