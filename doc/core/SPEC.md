@@ -30610,6 +30610,9 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   names; its switches trap. Such a place is not a function besides, or each case would have a copy of all that the cases share: a call or
   another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
   places without a name of their own, and only when the program calls nothing through a register.
+  Where its own block has made the register as a sum of two numbers, neither one known, and the function has such places, the jump is a table's and goes
+  to no other function (CRS23-A7-C6): what a function reached through a register reads, writes or leaves without a value does not count there, and a value
+  that is none of its places traps by name. riscv64's twin of the fixtures is `mach-riscv64-switch.s`, by the length of its text (`:lines`).
 - **The code does not change.** The caller of `program` says which addresses the program may not write (`:kept`: the judge, every segment the
   file maps without writing, `.rodata`'s too, and every section of instructions, one mapped for writing among them); a store there traps by name, and
   so does a system call that would write there or put other memory in its place (`read`; `mmap` at a fixed place and `munmap`, by whole pages). So does one after an `mprotect` that lets it: the machine would run
@@ -31085,6 +31088,7 @@ registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`
 | CRS23-A7-C3 | `asm judge` fails when a refused section is not stated in its list, or a stated one is not refused | refused sections only printed | it left with 0 when sections were refused, so nothing held their number |
 | CRS23-A7-C4 | the linker leaves out a compressed section that is not loaded, and refuses a loaded one by name | inflating them, as lld does | debug sections alone are compressed in what is linked here, and an executable of ours keeps no debug sections of others |
 | CRS23-A7-C5 | the words of 32 bits at an address in data that an instruction names, taken as distances from it, give places a jump is compared with | the instructions before the jump read as a pattern (CRS23-A5-B15's other way); the switch trapped | the meaning does not rest on it: the jump goes where the value says, and a place too many is a comparison too many. arm64's tables of bytes and halfwords, whose base is an instruction (CRS23-A8-B13), stay trapped |
+| CRS23-A7-C6 | a jump to a sum that its block has made of two numbers not known, in a function with places of its own, goes to one of them or traps by name | a jump to any function whose address is taken, as well | gcc keeps a value in R11 over a call of a static function that it has seen leave R11 alone (`printf_core` over `pop_arg`); that function's switch counted as a jump to every candidate, a system call among them, and `printf_core` was refused. A tail call to a function at a sum so made (a table of functions as differences) traps where the processor goes on. Control `:switch-anywhere` |
 
 ### 46.6 Programs on the flat dialect
 
@@ -31095,7 +31099,7 @@ registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`
   are held to the processor's (`mach-amd64-state.txt`), a difference named by function and register. Five of them call musl's `strlen`,
   `memcpy`, `memset`, `atoi` and `qsort`, their bytes as they stand in Alpine's `libc.a` (`mach-amd64-musl.s`); the others are parts of registers, 128 bits,
   floats, counted zeros, a carry kept through a loop, and numbers written in decimal and hexadecimal. That printer is the fixture's own: musl's is inside
-  `printf_core`, which reaches x87 and so is refused.
+  `printf_core`, which is run by hand (below), too long for the step.
 - **`mach-amd64-hello.s`**: a static program that sorts with musl's `qsort`, writes what it sorted and exits.
 - **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`); a sine by x87 (`mach-amd64-x87.s`, §46.4). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
@@ -31107,12 +31111,15 @@ registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`
   address in data not written that an instruction names, word after word as long as an instruction is there, up to the next such address, and those in the
   naming function alone (CRS23-A7-C5). musl's `lgammaf_r` jumped to such a place and was trapped as at no function's address; of its 1,350 objects 30
   functions jump through a register, `printf_core` among them.
+- **`mach-amd64-switch-r11.s`**: R11 kept over a call of a function that holds a switch, beside a function that makes a system call and is called through
+  a register (CRS23-A7-C6). arm64's twin is `mach-arm64-switch-keeps.s`, X9 kept.
+- **`mach-amd64-ioctl.s`**: the call by which musl's stdout asks whether it is a terminal, passed on (it trapped as one the judge does not pass on).
 - **An object with a compressed debug section links** (`:compressed`), and one whose compressed section is loaded is refused by name.
 - **Memory's permissions** (row 12, §44.6): the eight programs of `mach-riscv64-NAME.s`'s row as `mach-amd64-NAME.s`, with their three controls; on an
   amd64 host the processor runs the five that pass (139 each) and is the record of the three that trap by name (`noexec`, `noexecnum`: 139; `jit`: 0).
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
   bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set,
-  a table of differences not read; of x87's, another control word at the start, always to nearest, no exceptions, a root cut off, a remainder left as it comes, a scaling
+  a table of differences not read, a switch taken for a jump to any function; of x87's, another control word at the start, always to nearest, no exceptions, a root cut off, a remainder left as it comes, a scaling
   past the least normal number, the top as the first way has it, no register more after any call, and a call's stack not asked about.
 
 **The breadth** (2026-12-23, stage 0, `arbace.kernel.asm.run census`, by hand, four lists of members, 14 minutes on a host loaded to 30): all 1,350 members of Alpine's
@@ -31338,6 +31345,8 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
     the first one that leads out of the function. A place too many is one more comparison and never a jump.
   - Failing first: without the arm the run ends with 132, "a jump to an address that is no function's at 0x0". The ldrh table's -2
     read without the add's sign (0xfffe) ended the same way. The control is `:differences-unread`, the same mutant as amd64's.
+- **`mach-arm64-switch-keeps.s`**: X9 kept over a call of a function that holds a switch, beside a function that leaves X9 without a value and is called
+  through a register (§46.6, CRS23-A7-C6); refused at X9 with the control `:switch-anywhere`.
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
   convention is taken for granted), FPCR written beside a read (`mach-arm64-fpcr-set.s`, since CRS23-A8-B22; `mach-arm64-fpcr.s` reads 0 and
   passes, exit 7), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
