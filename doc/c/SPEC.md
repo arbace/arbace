@@ -2467,9 +2467,13 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   bytes before the fault: `EFAULT`; 5000: 4096; 10 bytes held and 4500 readable, a write of 5000: 904; pipe-write-fault-run,
   pipe-write-merge-run, the review of 52a10acebd). On a full pipe that write waits for room, as pipe_write does, unless the
   description is `O_NONBLOCK` (`EAGAIN`): the host's descriptor is itself `O_NONBLOCK`, so its `EAGAIN` waits on Go's poller
-  (pipe-write-full-run, the review of ccdadab15a, H1). The limits: more than 1 MiB readable before the fault, and where TamaGo
-  has no raw descriptor, crt sends the whole pages of the buffer (pipeFault). A `writev` gathers at most `MAX_RW_COUNT`
-  (0x7ffff000) bytes, Linux's cap of a write's total (no row: two GiB).
+  (pipe-write-full-run, the review of ccdadab15a, H1). With several threads a write that waits (a pipe's, a socket's; its
+  buffer all readable or not) is interrupted by a signal for its thread as pipe_write's wait is: `EINTR` with nothing written,
+  or made again under `SA_RESTART`, its count when it moved bytes (crt cancels the host write by a write deadline of now:
+  waitWrite; pipe-write-intr-run, rv-crt-four-2's ctl-intr2 and fw-intr2, where it waited on past the handler); a host
+  descriptor Go does not poll (one `fcntl` made blocking) is waited on to the write's end, a limit. The limits: more than 1
+  MiB readable before the fault, and where TamaGo has no raw descriptor, crt sends the whole pages of the buffer (pipeFault).
+  A `writev` gathers at most `MAX_RW_COUNT` (0x7ffff000) bytes, Linux's cap of a write's total (no row: two GiB).
 - **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
   byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read
   answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's pipe_read leaves

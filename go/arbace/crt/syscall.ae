@@ -8,6 +8,7 @@
     ^{:line 8} [fs "io/fs"]
     ^{:line 9} [os "os"]
     ^{:line 10} [filepath "path/filepath"]
+    [atomic "sync/atomic"]
     ^{:line 11} [syscall "syscall"]
     ^{:line 12} [time "time"]])
 
@@ -91,7 +92,9 @@ thread stopped): its bytes, the count done and the error, done closed at its end
     ^int off
     ^error err
     ^{:tag (chan bool)} done
-    ^{:tag int :doc "total, when not 0, makes the op a write of buf whose next byte is not mapped, total bytes asked (faultWrite).\n"} total))
+    ^{:tag int :doc "total, when not 0, makes the op a write of buf whose next byte is not mapped, total bytes asked (faultWrite).\n"} total
+    ^{:tag atomic/Int32 :doc "state is the op's course: 0 waiting for the op before it (ioTail), 1 at the host, 2 cancelled before it began
+(waitWrite: a signal interrupted its wait).\n"} state))
 
 
 (go/type sysDirent (struct
@@ -1011,8 +1014,8 @@ goroutine of its own (startIO) while the thread waits (takeRead); else the host'
 
 
 ^{:go/end 671} (go/method doWrite "doWrite writes b to the description: with several threads and a description whose host write may block, b copied and
-written on a goroutine of its own while the thread waits (not interrupted: a signal waits for its end, a choice); else the host's
-write, as before.
+written on a goroutine of its own while the thread waits, a signal interrupting the wait (waitWrite); else the host's write, as
+before.
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b]
   (when (and (.nonblock of) (!= (len b) 0)) ; O_NONBLOCK: one host write that never waits, its count or EAGAIN (a full pipe)
     (let [(values k err) (.tryIO s of false b)]
@@ -1026,12 +1029,7 @@ write, as before.
   (when (and (.threaded s) (.mayBlock of))
     (let [c (make (slice byte) (len b))]
       (copy c b)
-      (let [op (.startIO s of false c)]
-        (.awaitIO s op false)
-        (when (and (!= (.-err op) nil) (== (.-n op) 0))
-          (return (eno (.-err op))))
-
-        (return (conv int64 (.-n op))))))
+      (return (.waitWrite s of (.startIO s of false c)))))
 
   (let [(values k err) (.write of b)]
     (when (and (!= err nil) (== k 0))
@@ -1087,6 +1085,10 @@ on the same host object (ioTail), so the host sees them in the order the threads
              (when (!= prev nil)
                (<! prev))
 
+             (when (not (.CompareAndSwap (.-state op) 0 1)) ; cancelled while it waited (waitWrite)
+               (close (.-done op))
+               (return))
+
              (cond
                read
                (set! (values (.-n op) (.-err op)) (.read of (.-buf op)))
@@ -1097,6 +1099,31 @@ on the same host object (ioTail), so the host sees them in the order the threads
 
              (close (.-done op)))))
       op)))
+
+
+(go/method waitWrite "waitWrite waits for a write's op (doWrite, faultWrite) as Linux's pipe_write waits for room, interruptibly
+(crt-signals-1223; rv-crt-four-2's ctl-intr2 and fw-intr2: the write waited on, past the handler): a signal for the thread ends
+the wait (Interrupt), the op cancelled before it began, or at the host by a write deadline of now on its host file (Go's poller
+ends the host write; the deadline cleared after). Its count when it moved bytes, as pipe_write's partial count, -ERESTARTSYS
+when it moved none (SyscallSig: made again under SA_RESTART, else EINTR), else its count or -errno. A host file without a
+deadline (not pollable: made blocking by fcntl's F_SETFL, a terminal Go does not poll) is waited on to the write's end, as
+before: a named limit.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (* ioOp)} op]
+  (when (not (.awaitIO s op true))
+    (when (.CompareAndSwap (.-state op) 0 2)
+      (return (- ERestartSys)))
+    (let [f (.hostFile of)]
+      (if (and (!= f nil) (== (.SetWriteDeadline f (time/Now)) nil))
+        (do
+          (<! (.-done op))
+          (let [^time/Time never (zero time/Time)]
+            (.SetWriteDeadline f never)))
+        (.awaitIO s op false))))
+  (when (and (== (.-n op) 0) (errors/Is (.-err op) os/ErrDeadlineExceeded))
+    (return (- ERestartSys)))
+  (when (and (!= (.-err op) nil) (== (.-n op) 0))
+    (return (eno (.-err op))))
+  (conv int64 (.-n op)))
 
 
 (go/const ^{:tag time/Duration :val 200000 :doc "ioSlice is a waiting host op's real wait between two looks, when no other thread is runnable.\n"} ioSlice (* 200 time/Microsecond))
@@ -1431,11 +1458,7 @@ the host has no raw descriptor (TamaGo), or b is longer than guardMax, the whole
     (when (and (.threaded s) (not (.nonblock of)))
       (let [c (make (slice byte) (len b))]
         (copy c b)
-        (let [op (.startOp s of false c total)]
-          (.awaitIO s op false)
-          (when (!= (.-err op) nil)
-            (return (eno (.-err op))))
-          (return (conv int64 (.-n op))))))
+        (return (.waitWrite s of (.startOp s of false c total)))))
 
     (let [(values k err) (hostWriteGuard f b total (not (.nonblock of)))]
       (when (== err syscall/EAGAIN)
