@@ -30774,7 +30774,7 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
   places without a name of their own, and only when the program calls nothing through a register.
   Where its own block has made the register as a sum of two numbers, neither one known, and the function has such places, the jump is a table's and goes
-  to no other function (CRS23-A7-C6; a sum made before a call of that block is not looked at: the register is then what the call has left, `mach-ISA-switch-call.s`): what a function reached through a register reads, writes or leaves without a value does not count there, and a value
+  to no other function (CRS23-A7-C6; a sum made before a call of that block is not looked at: the register is then what the call has left, `mach-ISA-switch-call.s`; the cases may be in the function's cold part, `NAME.cold`, by whichever of its names, and be that part's first address, `mach-ISA-switch-cold.s`): what a function reached through a register reads, writes or leaves without a value does not count there, and a value
   that is none of its places traps by name. riscv64's twin of the fixtures is `mach-riscv64-switch.s`, by the length of its text (`:lines`).
 - **The code does not change.** The caller of `program` says which addresses the program may not write (`:kept`: the judge, every segment the
   file maps without writing, `.rodata`'s too, and every section of instructions, one mapped for writing among them); a store there traps by name, and
