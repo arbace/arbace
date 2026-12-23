@@ -28791,6 +28791,7 @@ A word is added with its flat operation in `expressions` or `statements` of `arb
 | CRS23-A5-B13 | the reservation is two words of the state, no `mach.reserve` | the operation the design foresaw | one thread's reservation needs no operation; a program of several is refused until it has one |
 | CRS23-A5-B15 | a switch's cases are the function's named places, by comparisons one after another | read the table by the instructions before the jump; `scf.switch` | nothing is guessed of a compiler's pattern; the comparisons may become a `scf.switch` when speed asks |
 | CRS23-A5-B16 | a store into the file's read-only segments traps, `mprotect` or not | the evaluator's own page rights; nothing | the evaluator keeps no rights; a program that writes its code would go on with the old one |
+| CRS23-A5-B17 | `fma` by whole numbers of 128 bits, written in the table's words | link musl's `fma`; a new function of the evaluator | no library and no new native; the flat program stays whole |
 | CRS23-A5-B14 | floats' exceptions and other rounding modes refused in the lowering, the table saying them | drop the flags | a program that reads them would go on with wrong ones |
 
 ### 44.6 Down to the flat dialect
@@ -28824,7 +28825,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
   places without a name of their own, and only when the program calls nothing through a register.
 - **The code does not change.** The caller of `program` says which addresses the program may not write (`:kept`: the judge, every segment the
-  file maps without writing, the code's and `.rodata`'s); a store there traps by name. So does one after an `mprotect` that lets it: the machine would run
+  file maps without writing, `.rodata`'s too, and every section of instructions, one mapped for writing among them); a store there traps by name, and
+  so does a system call that would write there or put other memory in its place (`read`; `mmap` at a fixed place and `munmap`, by whole pages). So does one after an `mprotect` that lets it: the machine would run
   the new instruction, and what was lowered is the old one. `fence.i` is refused already.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
@@ -28832,7 +28834,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 - **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. Rounding is the default
   mode's and no exception is kept, so the mode's cells are their default, an instruction that sets one is refused (`float-mode`), and one that
   reads an accrued exception for more than to accrue in it is refused (`float-flags`). A row's own use of a conversion's exceptions (in range or
-  not, exact or not) is worked out by comparisons. `fma` is refused (`word`): the C library's is not linked here.
+  not, exact or not) is worked out by comparisons. **`fma`** is a function of the
+  program's own (`mach$fma64`, `mach$fma32`), made of the table's words: the product and the addend as whole numbers of 128 bits, added and rounded once.
 - **`clz`, `ctz`, `popcnt`** are the evaluator's functions `a_clz_64`, `a_ctz_64` and `__builtin_popcountll` (the native emitter has not the last), a narrower
   number made one of 64 bits first.
 - Refused besides: an instruction with a relocation (`reloc`: link the object first), what the table refuses.
@@ -28852,22 +28855,30 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
 - **rv64i's 44 programs**: 19 end as their header says; 4 end by the same trap with the core's one status; 3 use a system call that is not handed
   on (`clone`, `openat`, `futex`); 1 holds an instruction as data; 1 stores into `.rodata`, a trap here by its name; 16 are refused: 13 for the
   floats' exceptions or modes, 3 for D4.
-- eleven programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
+- eighteen programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
   held to a length, `:lines`), a call that is its section's last instruction, whose callee reads the return address, and `mach-riscv64-edges`, thirteen checks
   one after another that no other program makes; and six that must trap by name: a function that returns elsewhere, a section whose last instruction goes on into
   bytes that are no code, a call to a place that is no function's, a store-conditional at an odd address, a store into the text, and one after `mprotect`.
+  Six more: a store into code that the file maps for writing, an atomic one into `.rodata`, a `read` into the text, an `mmap` over it and one
+  over its page, which must trap, and a
+  switch beside a call through a register in text of no function's symbol. And `mach-riscv64-fma`: every three of 26 operands of each format and
+  4,000 by chance, among them the rounded product taken away and results below the least normal number, mixed into four numbers held to rv64i's, and one sum
+  that only the last bit kept in a shift rounds as it should.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a
 switch's case unknown, values read after the instruction, a reservation always held, a register not handed to a call through a register, a middle
 entered with the numbers from before it, numbers kept past a call, a conversion without its rounding, a box unread; a
 tail call that forgets what its caller wants, a reservation of any size, an integer rounded twice, the other link register unwritten, a system call's result
-unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text.
+unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text; code
+mapped for writing not kept, an atomic store into `.rodata`, places taken for cases that are functions, a mapping over the text, a product
+rounded before the addition, a shift's last bit not kept.
 
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
 members have no function. Of 1,092 functions 1,077 are lowered; 11 are refused for `fma` (5 use it, 6 call one that does), 4 because they read or
-set the floats' accrued exceptions or mode (`fpgetround`, `fpgetsticky`, `fpsetround`, `fpsetsticky`).
+set the floats' accrued exceptions or mode (`fpgetround`, `fpgetsticky`, `fpsetround`, `fpsetsticky`). With `fma` built (2026-12-23) the 11 are lowered too: 1,088, by a
+run of the six members alone that had a refusal.
 Its switches are tables of addresses of 32 bits: at 48 symbols of its data one begins, 4,434 words in all, and every one is among the places the jump is
 compared with. A table of differences is judged by the program above alone.
 
@@ -28892,6 +28903,16 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
   a choice drawn again. Only the operands' own refusals draw again.
 - **Memory is one** (main's ruling on A6's merge): `run`'s `:bytes {ADDRESS BYTE}`, which `ld`, `st`, the atomic accesses, `rmw` and
   `cas` read and write; A6's whole programs run on it too, and an address no section or store gave a byte is refused by name.
+
+### 44.9 What is left of the lowering
+
+Each is refused by name, or traps by name, until it is built:
+
+- **The floats' accrued exceptions** (`float-flags`): 4 of newlib's 1,092 functions. `fpgetsticky` and `fpsetsticky` need every float operation's exceptions kept, estimated at
+  about two hours' work; `fpgetround` and `fpsetround` need the rounding mode as well.
+- **Another rounding mode** (`float-mode`): every float operation in software for it.
+- Several threads (`mach.reserve`, B13), 16-byte atomics (`wide-atomic`), an object that is not linked (`reloc`).
+- What a program's own `mprotect` takes away is not kept: a page made read-only is still written.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 

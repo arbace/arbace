@@ -48,27 +48,38 @@
         i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
     (.getLong b (int i))))
 
+(defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
+(defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
 (defn- segments
   "What the kernel maps of an ELF executable's BYTES, each PT_LOAD by whole pages: [{:from :to ADDRESSES :data [0-255] :write BOOLEAN}]; what follows the
   file's part is the file's own bytes to the page's end, or zeros when the segment is longer in memory."
   [^bytes bytes]
-  (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)
-        down (fn [x] (* page (quot (long x) page))) up (fn [x] (down (+ (long x) (dec (long page)))))]
+  (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)]
     (vec (for [i (range (.getShort b 56)) :let [h (int (+ (.getLong b 32) (* 56 (long i))))] :when (= 1 (.getInt b h))
                :let [offset (.getLong b (+ h 8)) at (.getLong b (+ h 16)) size (.getLong b (+ h 32)) room (.getLong b (+ h 40)) end (+ offset size)
                      end (if (> room size) end (min (alength bytes) (long (up end))))]]
            {:from (down at) :to (up (+ at room)) :write (not= 0 (bit-and 2 (.getInt b (+ h 4))))
             :data (when (pos? size) (mapv #(bit-and 0xff (long %)) (java.util.Arrays/copyOfRange bytes (int (down offset)) (int end))))}))))
 
+(defn- kept
+  "What the program may not write, [[LOW HIGH) ...]: the segments LOADED the file maps without writing, and its sections of instructions wherever they
+  are, one that it maps for writing too: the code that runs is what was lowered."
+  [loaded o]
+  (vec (concat (for [{:keys [from to write]} loaded :when (not write)] [from to])
+               (when-not (= flat/*mutant* :segments-alone)
+                 (for [s (:sections o) :let [a (long (:addr s)) n (long (:size s))]
+                       :when (and (= 6 (bit-and 6 (long (:flags s)))) (pos? n) (not-any? (fn [l] (and (not (:write l)) (<= (long (:from l)) a) (<= (+ a n) (long (:to l))))) loaded))]
+                   [a (+ a n)])))))
+
 (defn commands
   "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
   [crop bytes table & [edit]]
-  (let [o (elf/read-object bytes) loaded (segments bytes) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop)
+  (let [o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
-        p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop) :kept (for [{:keys [from to write]} loaded :when (not write)] [from to]))
+        p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop) :kept keep)
         n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
         statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(seq (:data %)) loaded))
@@ -89,6 +100,18 @@
                                          ;; a number no Linux has
                                          (list 'when '(cmp "ge" "u64" (il 0) (i 1024)) (list 'do [(st (cell result) '(i -38)) '(ret)]))
                                          (list 'when '(cmp "lt" "i64" (il 1) (i 0)) (list 'do [(eff '(trap "a system call this judge does not pass on"))]))
+                                         ;; a call that would write what is kept, or take it away: read, and mmap at a place that is fixed, munmap
+                                         (list 'when (reduce #(list 'bin "or" "u64" %1 %2) '(i 0)
+                                                             (when-not (= flat/*mutant* :calls-anywhere)
+                                                              (for [[nr at n] [[0 1 2] [9 0 1] [11 0 1]] [lo hi] keep
+                                                                   ;; memory comes and goes by whole pages
+                                                                   :let [[lo hi] (if (= nr 0) [lo hi] [(down lo) (up hi)])]
+                                                                   :let [arg #(ld (cell (nth args %))) and* #(reduce (fn [a b] (list 'bin "and" "u64" a b)) %&)]]
+                                                               (and* (list 'cmp "eq" "i64" '(il 1) (list 'i nr))
+                                                                     (if (= nr 9) (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg 3) '(i 0x10)) '(i 0)) '(i 1))
+                                                                     (list 'cmp "lt" "u64" (arg at) (list 'i hi))
+                                                                     (list 'cmp "gt" "u64" (list 'bin "add" "u64" (arg at) (arg n)) (list 'i lo))))))
+                                               (list 'do [(eff '(trap "a system call that writes what the program may not write, its code among it"))]))
                                          (st (cell result) (apply call sys '(il 1) (map #(ld (cell %)) args)))]))))
                   (list 'code main 1 0 0 0 0 []
                         (list 'do (vec (concat
