@@ -655,10 +655,11 @@
 
 (defn- literal-bits
   "The bits, a non-negative BigInteger, of the literal `v` of the type `t` (an integer, a float or a double, or a bitcast of one), or
-  nil: a NaN by name or a signaling float among them."
+  nil: a NaN by name among them; undef and poison are zero, as value has them."
   [v t]
   (let [w (int-bits t) fl (#{"float" "double"} (when (symbol? t) (name t)))]
     (cond
+      (and (or w fl) (symbol? v) (#{"zeroinitializer" "undef" "poison"} (name v))) BigInteger/ZERO
       (and w (integer? v)) (.mod (biginteger v) (.shiftLeft BigInteger/ONE (int w)))
       (and fl (seq? v) (= 'fp (first v)))
       (let [^String x (second v)
@@ -668,7 +669,8 @@
         (cond (and (= fl "float") (re-matches #"f0x[0-9A-Fa-f]{8}" x)) (BigInteger. (subs x 3) 16)
               (nil? d) nil
               (= fl "double") (.mod (biginteger (Double/doubleToRawLongBits d)) (.shiftLeft BigInteger/ONE 64))
-              (Double/isNaN d) nil
+              (Double/isNaN d) (let [d (Double/doubleToRawLongBits d)]
+                                 (biginteger (bit-or (bit-and (unsigned-bit-shift-right d 32) 0x80000000) 0x7f800000 (bit-and (unsigned-bit-shift-right d 29) 0x7fffff))))
               :else (.mod (biginteger (Float/floatToRawIntBits (float d))) (.shiftLeft BigInteger/ONE 32))))
       (and (seq? v) (= 'bitcast (first v))) (let [[t1 x] (second (split-flags (rest v)))] (literal-bits x t1)))))
 
@@ -677,9 +679,10 @@
   initializer it must be one: the statement-expression cast-expr writes is no constant (fault-classes-1223)."
   [x t1 t2]
   (let [nm #(when (symbol? %) (name %)) n2 (nm t2)]
-    (when (or (and (#{"float" "double"} (nm t1)) (int-bits t2)) (and (#{"float" "double"} n2) (int-bits t1)))
+    (when (or (and (#{"float" "double"} (nm t1)) (int-bits t2)) (and (#{"float" "double"} n2) (int-bits t1)) (and (= n2 "x86_fp80") (= 80 (int-bits t1))))
       (when-let [^BigInteger b (literal-bits x t1)]
         (cond (int-bits t2) (int-lit b (int-bits t2))
+              (= n2 "x86_fp80") (fp-lit (format "f0x%020x" b) t2)
               (= n2 "double") (fp-lit (str "0x" (.toString b 16)) t2)
               ;; (a signaling float is left as it was: its bits do not pass a double)
               (Float/isNaN (Float/intBitsToFloat (.intValue b))) nil
