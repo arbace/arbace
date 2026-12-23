@@ -80,6 +80,22 @@ escape `\uD800`, upper-case, as JavaScript's printer writes it, the string's own
 file carries it and every reader (the Clojure reader, coreread, `.aeb`'s WTF-8) gives the same code units back. The text ends
 with a newline.
 
+A name has one spelling or none (bound-diff-2-1223). A name holding U+FFFD is refused as well ("a name holding U+FFFD, the mark a
+reader leaves for bytes that are no UTF-8"): Java's decoder and Go's leave that mark for such bytes, so a file whose name holds a
+lone surrogate's WTF-8 bytes (ED A0 80), which no printer writes, is refused by the kernel's reading of it rather than read as
+another name. The same rule (`arbace.kernel/name-problem`) holds on every road that writes or reads a name:
+- the printer;
+- the kernel's checker (not plain data);
+- `.aeb`'s encoder and decoder, which before carried the name and gave it back;
+- `arbace.kernel.js/escape-lone`, which before escaped a name's lone surrogate into the seven characters of another name, and now
+  refuses it by name;
+- coreread (§2.1): `a name of bytes that are no UTF-8` and `a name holding U+FFFD`.
+Each has a row that failed first: the kernel's check (a file's name of ED A0 80, and two controls), `enc`'s check (a name
+of a lone surrogate both ways), js-sample's (a name of a lone surrogate; failing first, a probe of the old escape-lone), and
+coreread's test (two cases). No committed unit
+holds such a name, and no committed .core, .edn or .ae file holds U+FFFD. coreflat's straight reader of an operation (`Word`, §35.9)
+is not covered: it takes a word's bytes as they are, and `flatrun --read-check` holds it to coreread on the units it reads.
+
 ### 2.1 The text's grammar, and its one reader
 
 Every world that runs a unit reads its text by one reader, `go/arbace/coreread` (unit-reader-1223, main's rulings 2026-12-23):
@@ -110,7 +126,8 @@ many keys reads in time linear in them (16,000 keys in under 2 s, coreread's Tes
 A refusal is one set of words in every world: `WORLD: offset K: WHY`, K the byte offset in the unit's text (a form unclosed at its
 opener, a map's odd count at its `}`, a key twice at the second). The words: `an unclosed list|vector|set|map|string`, `an unexpected
 ")"`, `a map's key TEXT twice`, `a map's key that is no keyword: TEXT`, `a map of an odd number of forms`, `a number that is no integer
-of 64 bits: W`, `a set, which this world reads none of`, `an escape \C`, `a short \u escape`, `a \u escape of no four hex digits:
+of 64 bits: W`, `a set, which this world reads none of`, `a name of bytes that are no UTF-8: W`, `a name holding U+FFFD: W`, `an
+escape \C`, `a short \u escape`, `a \u escape of no four hex digits:
 "XXXX"`. A world reading a piece of a unit (corehs's closures by its index) gives the offset in the unit's text.
 `bin/core-kernel bound-sample read` holds the five worlds linked in boundrun (coreflat, coremanaged, corepy, corehs, corejs) to the
 reader's own words on a truncated and two damaged texts, on three Wasm units kept in `test/core/kernel/read/` whose maps have keys
@@ -34906,3 +34923,12 @@ with 0 faults, 0 fallbacks and 8 refusal rows, all matched, and its rows are the
 re-recorded once, for the headers (16:11 UTC). It is clean and every plant is caught by its own first fault. `bound-diff --kept`:
 ok, 41 of 41 controls (16:11:46–16:11:52 UTC). The other programs' texts changed in their headers alone (a comment), so
 the verdicts above stand for them.
+
+**The third round** (bound-diff-2-1223): the sign NaN through Haskell. The Haskell programs' only f64 NaNs are Cah1's and Sch2's,
+one each, and both were the payload. Now a Haskell program starts the NaNs' turn at seed − 1, so Cah1 keeps the payload (Haskell
+a mid hop) and Sch2 carries the sign bit (NaN0xfff8000000000001, chain 22: Haskell writes it at hop 0, OCaml checks it bit for
+bit). Only Sch2.hs changed among the fourteen modules (for-main/hs-3, SHA256SUMS f600945c…). Its dump came back from the pinned
+GHC (hs-stg-3, SHA256SUMS f4aeb2e3…) and is held to its sources; the other thirteen dumps stand. The run (16:58–17:02 UTC) gave
+14 programs and 28 runs with 0 faults, 0 fallbacks and 8 refusal rows, all matched, and its rows are the second round's byte for
+byte. In the kept set only sch2.chains and sch2.ml changed (the NaN's literal), so their digests were written again with no run.
+`bound-diff --kept`: ok, 41 of 41 controls (17:03:18–17:03:21 UTC).
