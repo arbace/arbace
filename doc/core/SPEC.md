@@ -31046,7 +31046,7 @@ fails the two new ones. The sample: 44 rows, 0 failed.
 ## 46. What amd64's instructions do (CRS23 A7)
 
 `test/core/mach/amd64.edn` in §44's form: 1,275 records, the integer instructions, the vector registers' moves, logic, shuffles and packed
-integers, the floating-point instructions of SSE2 that compilers write, and x87's (§46.4). The operands are those of
+integers, the floating-point instructions of SSE2 that compilers write with MXCSR (§46.8), and x87's (§46.4). The operands are those of
 §41.1, and `:mods` those of §41.2: a row takes exactly the modifiers it names, and an instruction with others is refused.
 
 ### 46.1 The state
@@ -31061,10 +31061,9 @@ integers, the floating-point instructions of SSE2 that compilers write, and x87'
 - **x87's** registers, their top and tags, the control and the status word: §46.4.
 - **16 vector registers** of 128 bits. A move of a part from memory clears the rest, one from a register leaves it. An operand of 16 bytes
   in memory must be aligned, but for `movups` and its like: a trap otherwise, as the processor's.
-- **Floats** (§45.1's words) in the default rounding mode. A row says which NaN comes out: the first operand's that is one, made quiet, or the
+- **Floats** (§45.1's words) in MXCSR's rounding mode and with its flags (§46.8). A row says which NaN comes out: the first operand's that is one, made quiet, or the
   negative default one (`settled`); a conversion to an integer gives the least number for what does not fit.
-- **Not held, so refused**: MXCSR, the rounding mode and the sticky flags of floating-point operations (`ldmxcsr`, `stmxcsr`), so that no
-  program sees that they are not kept; the interrupt and trap flags (`pushf`, `popf`), a system call; `adc`, `sbb`, `neg`, `not` and
+- **Not held, so refused**: denormal numbers taken for zero and results flushed to it (MXCSR's DAZ and FTZ); the interrupt and trap flags (`pushf`, `popf`), a system call; `adc`, `sbb`, `neg`, `not` and
   `bts` and its like by a register under a lock.
 - **No row yet, so refused by the record's name**: SSE3 and all after it (`pshufb`, `pmulld`, AES), AVX;
   `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers of 32 bits (§46.3) and `cmpxchg16b`; `shld` and `bt` by a register
@@ -31246,6 +31245,9 @@ registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`
 | CRS23-A7-X11 | after a call through a register the stack is what the code that follows takes, 0, 1 or 2 registers more, and a trap asks | not known, so the cells; the convention's word taken unasked | with the cells everything after one such call is slow; unasked, a wrong guess is a wrong number. Where the call is the last instruction before another function, which others call too, nothing is guessed (`mach-amd64-x87on.s`; the review of 2026-12-23: a wrong number until then) |
 | CRS23-A7-X12 | x87's operations are the flat dialect's `long double` in its mode and with its flags | §44.6's functions in whole numbers for 80 bits | one arithmetic for C's `long double` and for x87's machine code, judged by both; products and quotients of 64 bits need more than 128 |
 | CRS23-A7-X13 | PC of 24 or 53 bits is a trap by name in the lowering, though the table has it | a rounding of what 64 bits give, by a last bit kept | nothing met needs it; a second rounding wants a judge of its own |
+| CRS23-A7-X14 | an SSE exception that MXCSR does not mask is a trap by name at the instruction, before it writes anything | a signal | the processor raises SIGFPE there; as X5 has x87's, but nothing waits: SSE's faults are the instruction's own |
+| CRS23-A7-X15 | FTZ or DAZ set is a trap by name at the `ldmxcsr`, where the processor goes on | both modes taken | every operation would ask twice more; no C function sets them, only a program built for speed over the last digits. Loud, never another number |
+| CRS23-A7-X16 | the six flags are kept, and only in a program that reads them; the control bits have a place in the state only in a program that sets them (`:apart`) | a refusal of a program that reads them; every program's state with both | riscv64 keeps its own so; programs without `ldmxcsr` keep their text byte for byte |
 | CRS23-A7-C1 | packed integers of 8 and 16 bits are worked out 64 bits at a time, each lane's carry kept from the next | a lane at a time, 16 or 8 of each operation | a row of `paddb` is a few operations and not a hundred, and has no condition that a state must meet; the processor judges it all the same |
 | CRS23-A7-C2 | a `when` whose condition is a number known in the instruction defines what it sets | a row for each count, or the flags refused | a jump on ZF after a shift by 3 is what compilers write; a count from CL stays refused. Control `:when-open` |
 | CRS23-A7-C3 | `asm judge` fails when a refused section is not stated in its list, or a stated one is not refused | refused sections only printed | it left with 0 when sections were refused, so nothing held their number |
@@ -31362,6 +31364,26 @@ those before it, riscv64's among them, through one that would have let a program
   last 376 programs, 6 by the first shape. A way for the first, not built and not ruled: where the old value is undefined, a trap by name when the source is 0, in place of a refusal.
 - **An executable without symbols that has several switches** may be refused: all its text is one function, so each jump has every switch's cases.
 - **A table of distances to other functions** (`.long f - tab`, a tail call through it), a nested function whose address is taken (gcc writes code on the stack) and `longjmp` have no program here.
+
+### 46.8 MXCSR: SSE's rounding and its exceptions
+
+Two cells: `MXCSR`, the control bits (RC, the six masks), 0x1F80 where a program starts, and `MXE`, the six flags IE DE ZE OE UE PE. `stmxcsr` stores both together; `ldmxcsr` sets
+both, traps on a reserved bit as the processor does (SIGSEGV), and by name on FTZ or DAZ (CRS23-A7-X15).
+
+- **What rounds by RC**: sums, differences, products, quotients, roots, scalar and packed; a whole number to a float, a double to a float; `cvtsd2si` and its like. `cvttsd2si` and its like
+  cut off in every mode. A float made a double, a number of 32 bits made a double, comparisons, `min` and `max` are exact.
+- **What raises which**: the words' own exceptions (§45.2), as for x87. DE where an operand is denormal, none is a NaN and nothing graver is raised; a conversion to a whole number does not say it.
+  `comisd`, `min`, `max` and the comparisons less, less or equal and their contraries are invalid for every NaN; `ucomisd` and the others for one that signals. A packed operation raises what
+  all its lanes do.
+- **Not masked**: a trap by name (CRS23-A7-X14). Underflow that is not masked needs no loss: an exact denormal result is enough.
+- **The lowering**: where nothing in a program sets MXCSR its bits are the numbers they start as, and the statements fold to those without a mode; where nothing reads the flags nothing keeps them.
+
+**The judge** (§46.3): with MXCSR 0x1F80, by the processor and x86i, as before; then every record that has to do with MXCSR once more, with its mode, its masks and what it has raised drawn, and with
+operands denormal or so near that a product or a quotient is, by the processor alone, as x86i rounds to nearest only. The signal is compared for one state or more of each record that can trap.
+Eight controls: the mode ignored by one operation, by one conversion, two modes exchanged, flags that do not stay, an exception not masked passed over, underflow only where
+inexact, DE left out, a comparison quiet for a NaN.
+
+**Programs**: `mach-amd64-mxcsr.s`, in the four modes.
 
 ## 47. What arm64's instructions do (CRS23 A8)
 

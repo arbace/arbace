@@ -1,12 +1,16 @@
 # amd64 on the flat dialect (doc/core/SPEC.md §46.8): MXCSR. The four modes of rounding in a table, each with what the operations and the conversions then give; then
 # the flags. The status names what is wrong: 1 a sum of doubles, 2 a quotient of floats, 3 a root, 4 a whole number to a float, 5 a double to a float, 6 a double to a
-# whole number by the mode, 7 the same cut off, 8 four floats at once, 9 stmxcsr after ldmxcsr, 10 a flag not raised, 11 one that does not stay, 12 one that ldmxcsr
+# whole number by the mode, 7 the same cut off, 8 four floats at once, 9 stmxcsr at the start or after ldmxcsr, 10 a flag not raised, 11 one that does not stay, 12 one that ldmxcsr
 # has not cleared.
 # exit: 0
 	.text
 	.globl	_start
 	.type	_start,@function
-_start:	leaq	modes(%rip), %rbx
+_start:	movl	$9, %edi
+	stmxcsr	got(%rip)
+	cmpl	$0x1f80, got(%rip)
+	jne	bad
+	leaq	modes(%rip), %rbx
 	xorl	%r12d, %r12d
 1:	ldmxcsr	(%rbx)
 	movl	$1, %edi
