@@ -1749,3 +1749,12 @@ Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
 - **The order of a called async function:** the first version started it beside its caller; MLIR runs it in the caller up to its first wait. No listed test told the two apart. Cured, with a program that prints 1, 2, 3 and 2, 1, 3 under the old start.
 - **Read by the main session:** no finding. Named: a coroutine's closure is never freed. **Left of MLIR's integration tests:** 15 runs of the evaluator's list and 4 of the runner's, each refused by name.
 - **Owed at the final head:** the whole census (624 of 639 and 31 of 35 lowered, written by hand), the sample with its new lines.
+
+## 2026-12-23 07:26 UTC: A unit's operations are read straight from its text (unit-load-1223)
+
+- **What a start read:** every operation of a unit as lists, vectors and maps first, then the operation made from them. The kernel's own print is read straight into operations now; a form written any other way goes to the reader as before, and so does every error.
+- **Best of seven on amd64, to the unit loaded:** a program of C++'s input and output (51 MB of text) 1,948 ms to 463, with a sealed image 532 to 207; the smallest C program 46 to 9. The disassembler of amd64 reads its tables when the first instruction is decoded: 42 to 67 ms less at every other start.
+- **The two readings are held to each other** on every form of the sample's unit and on forty edited copies of each (a byte changed, a piece cut or doubled): an operation taken straight is the reader's, a refused one is refused for the same reason; two mutants are caught.
+- **No binary form of a unit was made:** the text stays the only one (CR12-P123, built as recommended, not ruled). Images sealed before are sealed again at their next use.
+- **Read by the main session:** no finding. **Left, with numbers:** the managed programs' loader keeps a copy of the old reader, 300 to 380 ms of a 600 ms run.
+- **Owed at the final head:** the rest of the disassembler's own check (1 of its 36 programs run).
