@@ -56,7 +56,7 @@ gate_env() {
   main=$(arbace_main_checkout "$root")
   store=${ARBACE_GATE_STORE:-$main/.tmp/gate-pass}
   export ARBACE_HEAVY_LOCK=${ARBACE_HEAVY_LOCK:-$main/.tmp/big.lock}
-  GATE_HEAVY_CMD=${GATE_HEAVY_CMD:-$root/bin/heavy-lock}
+  GATE_HEAVY_CMD=${GATE_HEAVY_CMD:-$root/bin/heavy-lock} # (a caller's: bin/gate's gate_heavy_ok)
   # the tools' own lock around their heavy process (GTS31 (b), bin/lib/heavy.bash): the same command;
   # GATE_HEAVY_CMD=env (the caller holds the lock): nothing locks again
   export ARBACE_HEAVY_CMD=$GATE_HEAVY_CMD
@@ -157,7 +157,7 @@ javac none
     printf ' :javac "%s"\n' "$jkey"
     printf ' :prog-units "%s" :prog-rest "%s"\n' "$pu" "$("$root/bin/arbace-go" --gate-rest-key)"
     printf ' :javac-prog-units "%s" :javac-prog-rest "%s"\n' "$ju" "$(arbace_javac_rest_key "$root")"
-    printf ' :stage0 "%s"\n' "$(cat seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/seed bin/lib/seed-go.bash | sha256sum | cut -c1-64)"
+    printf ' :stage0 "%s"\n' "$(cat seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/seed bin/lib/seed-go.bash $(! [ -f bin/lib/written-env.bash ] || echo bin/lib/written-env.bash) | sha256sum | cut -c1-64)"
     printf ' :frozen "%s"\n' "$(sha256sum < test/oracle/frozen-jar.sha256 | cut -c1-64)"
     printf ' :jdk "%s"\n' "$rel"
     printf ' :go "%s"\n' "$(sha256sum < "${ARBACE_GOROOT:-/root/tamago-go}/VERSION" | cut -c1-64)"
@@ -199,6 +199,34 @@ sampler() {
   done
 }
 
+# What a step sees (2026-12-23): it starts from an empty environment (env -i, in step, below) with the names of this one list, those it
+# declares itself in :env (LOGS/plan/NAME.env, the planner's; their values in its key), and nothing else. A list of what to drop always
+# missed one (BASH_ENV, an exported function, LD_PRELOAD, MAKEFLAGS, a switch of the tools, a name another step declares).
+# A name added here is seen by every step and held by no key: it may choose where things are and when they run, never what passes; the
+# rest belongs in the step's :env. test/bin/switches-test.bash holds the list against what bin/gate exports and what the steps name
+step_env_names="
+  HOME PATH TMPDIR USER TERM LANG TZ
+  GOCACHE CGO_ENABLED ARBACE_GOROOT ARBACE_GOCACHE_KEEP_MIN JDK FROZEN_JAR
+  ARBACE_HEAVY_LOCK ARBACE_HEAVY_CMD ARBACE_HEAVY_HELD ARBACE_DISK_POLICY ARBACE_MEM_FLOOR_GIB GATE_MEM_BUDGET_GIB
+  ARBACE_FIRST_BUILD ARBACE_SEED_LINK_WAIT
+  ARBACE_GATE_EXES ARBACE_GATE_CACHE GATE_CACHE GATE_EXE GATE_TESTS GATE_JAVAC GATE_JAVAC_DIR GATE_JAVAC_KEY GATE_JAVAC_KEY_ROOT
+  GATE_JOBS GATE_JAVA_FORMS JAVA_CHECK_FORMS_ONLY
+  GATE_STEP_MEM_GIB GATE_OUT GATE_OUTS GATE_LIST GATE_USES GATE_FAIL_LINES
+  CHEZ CHIBI ARBACE_CHEZ_ROOT ARBACE_CHIBI_ROOT ARBACE_CHIBI_BIN REPR_LLVM_BIN REPR_LLVM_AS REPR_LLVM_OPT LLVM_BIN LLI
+  LLVM_TBLGEN LLVM_SPLIT_FILE REPR_ASM_MC REPR_ASM_TBLGEN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_LLVM_ROOT ARBACE_RUSTC ARBACE_GHC
+  ARBACE_GCC ARBACE_GXX ARBACE_GCC_BIN ARBACE_GXX_BIN ARBACE_GCC_ROOT ARBACE_OCAMLC ARBACE_OCAMLOPT ARBACE_OCAMLC_BIN ARBACE_OCAMLOPT_BIN
+  ARBACE_OCAML_LIB OCAMLLIB ARBACE_PYTHON ARBACE_PYTHON_BIN ARBACE_PYTHON_ROOT ARBACE_RISCV_GCC ARBACE_RISCV_GCC_ROOT"
+# (its lines: the environment's own, the locale and the zone fixed by bin/gate; Go's and the trees outside, by their pins, FROZEN_JAR the
+# clean run's; the lock, the disk and the memory, the first build and the wait for stage 0, how and when; the builds of this gate at
+# their keys; java-check's jobs, its forms' cache and, in the clean run, the cache forced; the step's own from run_one; the pinned
+# toolchains, bin/gate's pin libraries' names, or absent ones). step_env NAME: NAME=VALUE of each that is set, in the array senv
+step_env() {
+  local v
+  senv=()
+  for v in $step_env_names $( [ ! -f "$logs/plan/$1.env" ] || cat "$logs/plan/$1.env" ) ${pre_env:-}; do
+    [ -z "${!v+x}" ] || senv+=("$v=${!v}")
+  done
+}
 step() {  # step NAME HEAVY COMMAND...: one step, logged, timed, measured (GT1); HEAVY yes: under the lock (GT6), inner: its tools lock (GT5)
   local name=$1 hv=$2 t0 t0w t1 pid st pre=() tr=() ae=() ap=; shift 2; t0=$(date +%s)
   [ "$hv" = yes ] || hv=
@@ -233,10 +261,11 @@ step() {  # step NAME HEAVY COMMAND...: one step, logged, timed, measured (GT1);
     ae=(ARBACE_LOADED_LOG="$logs/$name.loaded" GATE_AUDITED=1)
   fi
   [ -n "${GATE_CPU_LOG:-}" ] && { rm -f "${logs:?}/$name.cpu.tsv"; ae+=(ARBACE_CPU_LOG="$logs/$name.cpu.tsv"); }
+  step_env "$name"
   # the lock first, then the clock: the start file is written once the step holds the lock; the step's admission is its
   # need at the big lock (HEAVY_MEM_GIB: bin/heavy-lock's second slot, 2026-11-23), a :heavy :inner step's tools' too
   ${GATE_STEP_MEM_GIB:+env HEAVY_MEM_GIB=$GATE_STEP_MEM_GIB} "${pre[@]}" bash -c 'date +%s > "$1"; shift; exec "$@"' gate-step "$logs/$name.start" \
-    env -u GATE_AUDITED ${GATE_STEP_MEM_GIB:+GATE_STEP_MEM_GIB=$GATE_STEP_MEM_GIB} ${hv:+ARBACE_HEAVY_HELD=1} HEAVY_LOCK_WAITS="$logs/$name.waits" ${ae[@]+"${ae[@]}"} ${tr[@]+"${tr[@]}"} \
+    env -i "${senv[@]}" ${hv:+ARBACE_HEAVY_HELD=1} HEAVY_LOCK_WAITS="$logs/$name.waits" ${ae[@]+"${ae[@]}"} ${tr[@]+"${tr[@]}"} \
     /usr/bin/time -v -o "$logs/$name.time" "$@" > "$logs/$name.log" 2>&1 &
   pid=$!
   echo "$pid" > "$logs/$name.pid"
@@ -313,7 +342,7 @@ inputs_added() {
 # worktree, by another agent or step) means the run tested other content than its key's, NAME.recheck
 # names the files. The hosts' identities and the :uses digests are not hashed again.
 # 2026-12-23 (the seed audit's finding 1): nor may a file its rules select be new (inputs_added), or a pin the plan had as missing be
-# there now. A file changed and put back within the step is not seen: both digests are the plan's
+# there now, or any of them have been changed and put back within the step
 inputs_unchanged() {
   local p st=0
   : > "$logs/$1.recheck"
@@ -322,6 +351,13 @@ inputs_unchanged() {
   if [ -s "$logs/$1.recheck.sha256" ]; then
     (cd "$root" && sha256sum -c "$logs/$1.recheck.sha256") > "$logs/$1.recheck" 2>&1 || st=1
   fi
+  # (and one changed and put back while the step ran, whose digest is the plan's again: its ctime, which no program can set back, is later
+  # than the step's start, NAME.start, written as the step begins)
+  if [ -f "$logs/$1.start" ]; then
+    sed -nE 's/^(file|pin|logic) [0-9a-f]{64} /.\//p' "$logs/plan/$1.inputs" | tr '\n' '\0' \
+      | (cd "$root" && xargs -0 -r sh -c 'find "$@" -maxdepth 0 -cnewer "$0"' "$logs/$1.start") > "$logs/$1.touched" 2>&1 || st=1
+    [ ! -s "$logs/$1.touched" ] || { sed 's/$/: CHANGED WHILE IT RAN (its ctime)/; s/^\.\///' "$logs/$1.touched" >> "$logs/$1.recheck"; st=1; }   # MUTANT:touched
+  else echo "no start of the step noted ($logs/$1.start)" >> "$logs/$1.recheck"; st=1; fi
   while IFS= read -r p; do
     [ -z "$p" ] || [ ! -e "$root/$p" ] || { echo "$p: ADDED (missing in the plan)" >> "$logs/$1.recheck"; st=1; }
   done <<< "$(sed -nE 's/^(pin|logic) missing //p' "$logs/plan/$1.inputs")"

@@ -14,7 +14,9 @@
 #  6. the store and the steps' environment, in a whole gate as in --steps (2026-12-23, the seed audit's findings): no pass of a step whose
 #     inputs gained a file while it ran; a kept output that is not the one recorded, or has no digest, a record without its log's
 #     digest: the step runs again; a step that ends 0 without a line of its :summary fails; the locale and the time zone are fixed;
-#     Go's own executables changed: the gate fails before a step
+#     Go's own executables changed: the gate fails before a step; a step sees one list of names and what it declares, whatever the caller
+#     set (BASH_ENV, an exported function, LD_PRELOAD, MAKEFLAGS, a name another step declares), which is named, and refused by --steps;
+#     a GATE_HEAVY_CMD that runs nothing refused; two runs in a checkout refused; an input changed and put back while the step ran: no pass
 #  7. mutants: each rule taken out of a copy of bin/gate, the runner or the planner, and its control must fail there
 # About 8 minutes (a bin/gate start takes 3-4 s), one process. Usage: test/gate/steps-test.bash [GATE-SCRIPT]   (another bin/gate, the mutants')
 # STEPS_TEST_ONLY=NAME: one control; STEPS_TEST_SED=FILE:::EXPRESSION: the toy's copy of FILE edited first (the mutants of the runner and planner)
@@ -38,7 +40,7 @@ if [ -n "${STEPS_TEST_SED:-}" ]; then
   cmp -s "$r/$f" "$t/unedited" && { echo "STEPS_TEST_SED changes nothing in $f"; exit 0; }   # (a pass here is a mutant that survives)
 fi
 echo 1 > "$r/test/gate/epoch"; echo '{:caches []}' > "$r/test/gate/caches.edn"; : > "$r/test/gate/ancestors-arbace-2026.txt"
-: > "$r/test/c/host/headers.sha256"; echo x > "$r/test/oracle/frozen-jar.sha256"; echo x > "$r/jdk/javac/platform.sha256"; echo '()' > "$r/arbace/a.ae"
+: > "$r/test/c/host/headers.sha256"; echo x > "$r/test/oracle/frozen-jar.sha256"; echo x > "$r/jdk/javac/platform.sha256"; echo '()' > "$r/arbace/a.ae"; echo '(System/getenv "QQZ_JDK")' > "$r/jdk/o.ae"
 # (a toolchain with a bin/go of its own, and a stage 0 with the digests of its executables, one small file for all: what
 # bin/lib/seed-go.bash's seed_go_tools_check and seed_go_exes_whole look at)
 mkdir -p "$r/lib" "$r/core/skip"; echo l > "$r/lib/a.txt"; echo z > "$r/core/skip/z"; printf '#!/bin/sh\n' > "$t/goroot/bin/go"; chmod +x "$t/goroot/bin/go"
@@ -67,6 +69,7 @@ cat > "$r/test/gate/steps.edn" <<'EOT'
   {:name e2 :phase :essential :mem-gib 1 :cmd "bin/tool e2" :inputs [:core] :chain c}
   {:name e3 :phase :essential :mem-gib 1 :cmd "bin/tool e3" :inputs [:core] :chain c :needs [e2 b1]}
   {:name d1 :phase :essential :mem-gib 1 :cmd "bin/tool d1" :inputs ["core/" "!core/skip/" "lib/*.txt"]}
+  {:name h1 :phase :essential :mem-gib 1 :heavy true :cmd "bin/tool h1" :inputs [:core]}
   {:name s1 :phase :essential :mem-gib 1 :cmd "bin/tool s1; [ -f .tmp/silent ] || echo judged 1 of 1" :inputs [:core] :summary ["^judged" 1]}
   {:name f1 :phase :full :mem-gib 1 :cmd "bin/tool f1" :inputs [:core] :subsumes [e1]}
   {:name late :phase :full :mem-gib 1 :cmd "bin/tool late" :inputs [:core] :chain l :start-after f1}
@@ -178,15 +181,15 @@ if go cut; then
 fi
 
 # ---- 6. the store, the verdict and the environment, in the whole gate too
-all="b1 d1 e1 e2 e3 s1"   # what the essential gate runs here (its passes: the same without the build b1)
+all="b1 d1 e1 e2 e3 h1 s1"   # what the essential gate runs here (its passes: the same without the build b1)
 if go added; then
   fresh; echo 'echo x > core/new' > "$t/hook/d1"; G --
-  is 0 "$all" "e1 e2 e3 s1" 'pass of d1 not recorded: its inputs changed while it ran: core/new: ADDED' "a whole gate, a file added under a step's inputs while it ran: no pass of it, the others' recorded"
+  is 0 "$all" "e1 e2 e3 h1 s1" 'pass of d1 not recorded: its inputs changed while it ran: core/new: ADDED' "a whole gate, a file added under a step's inputs while it ran: no pass of it, the others' recorded"
   fresh; echo 'echo x > lib/b.txt' > "$t/hook/d1"; G --
-  is 0 "$all" "e1 e2 e3 s1" 'pass of d1 not recorded.*lib/b.txt: ADDED' "one that a rule with a star selects: the same"
-  fresh; echo 'rm core/other' > "$t/hook/d1"; G --; is 0 "$all" "e1 e2 e3 s1" 'pass of d1 not recorded.*core/other' "one removed: the same"
+  is 0 "$all" "e1 e2 e3 h1 s1" 'pass of d1 not recorded.*lib/b.txt: ADDED' "one that a rule with a star selects: the same"
+  fresh; echo 'rm core/other' > "$t/hook/d1"; G --; is 0 "$all" "e1 e2 e3 h1 s1" 'pass of d1 not recorded.*core/other' "one removed: the same"
   fresh; echo 'mkdir -p core/skip; echo x > core/skip/a; echo x > lib/b.md' > "$t/hook/d1"; G --
-  is 0 "$all" "d1 e1 e2 e3 s1" '^== gate passed' "files that the rules leave out, or do not name: its pass is recorded"
+  is 0 "$all" "d1 e1 e2 e3 h1 s1" '^== gate passed' "files that the rules leave out, or do not name: its pass is recorded"
 fi
 if go outs; then
   fresh; G -- --steps use; is 0 "out use" "out use" '^== gate --steps passed' "a producer and its consumer"
@@ -204,8 +207,8 @@ if go nolog; then
 fi
 if go summary; then
   fresh; : > "$r/.tmp/silent"; G --
-  is 1 "$all" "d1 e1 e2 e3" 'FAILED +s1 .*ENDED 0 WITHOUT A LINE OF ITS :summary \(\^judged\)' "a step that ends 0 without a line of its :summary: FAILED in a whole gate, no pass"
-  rm -f "$r/.tmp/silent"; G -- --steps s1; is 0 "s1" "d1 e1 e2 e3 s1" '^ +ok +s1 ' "with it: ok"
+  is 1 "$all" "d1 e1 e2 e3 h1" 'FAILED +s1 .*ENDED 0 WITHOUT A LINE OF ITS :summary \(\^judged\)' "a step that ends 0 without a line of its :summary: FAILED in a whole gate, no pass"
+  rm -f "$r/.tmp/silent"; G -- --steps s1; is 0 "s1" "d1 e1 e2 e3 h1 s1" '^ +ok +s1 ' "with it: ok"
 fi
 if go locale; then
   fresh; echo 'env | grep -E "^(LANG|LANGUAGE|LC_[A-Z]*|TZ|CHARSET)=" | sort > "'"$t"'/ran/env"' > "$t/hook/e1"
@@ -216,6 +219,44 @@ fi
 if go gotools; then
   fresh; printf 'seed_go_tools_check() { echo "bin/seed: $1 changed" >&2; return 1; }\n' >> "$r/bin/lib/seed-go.bash"; G --
   is 1 "" "" 'outside: FAILED: bin/seed: .*goroot changed' "Go's own executables changed: the whole gate fails before a step"
+fi
+
+if go bare; then
+  fresh; echo "tr '\\0' '\\n' < /proc/\$\$/environ | LC_ALL=C sort > '$t/ran/env'" > "$t/hook/e1"
+  printf 'bin/tool() { echo stubbed; }\nexport C2R_REFS=1\n' > "$t/bash_env"
+  G BASH_ENV="$t/bash_env" 'BASH_FUNC_cat%%=() { echo stubbed; }' LD_PRELOAD="$t/none.so" MAKEFLAGS=-n QQZ.B=1 HTTPS_PROXY=x J2G_FIXTURES=1 QQZ_JDK=1 QQZ_UNREAD=1 --
+  is 0 "$all" "d1 e1 e2 e3 h1 s1" "gate: the environment's .*BASH_ENV .*LD_PRELOAD MAKEFLAGS QQZ_JDK reach no step" "a whole gate under BASH_ENV, an exported function, LD_PRELOAD, MAKEFLAGS and switches: every step runs, the names said"
+  says 'nor do, though nothing here reads them: .*QQZ.B.*QQZ_UNREAD' && ok "what nothing reads named apart" || { no "the other names"; show 30; }
+  names=$(cut -d= -f1 "$t/ran/env" | tr '\n' ' '); extra=
+  allowed=$(root=$r bash -c '. "$root/bin/lib/gate-run.bash"; echo $step_env_names')
+  for v in $names; do case " $allowed HEAVY_LOCK_WAITS PWD SHLVL _ OLDPWD " in *" $v "*) ;; *) extra="$extra $v" ;; esac; done
+  [ -n "$names" ] && [ -z "$extra" ] && ok "the step saw the one list's names alone ($(wc -w <<< "$names"))" || no "the step saw$extra (of: $names)"
+  fresh; G J2G_FIXTURES=1 -- --steps env1; is 0 "env1" "env1" 'pass +env1' "the step that declares a name gets it"
+  for v in "BASH_ENV=$t/bash_env" 'BASH_FUNC_tool%%=() { echo stubbed; }' "LD_PRELOAD=$t/none.so" MAKEFLAGS=-n QQZ_JDK=1; do refused "${v%%=*} set" "refused: .*${v%%[=%]*}.* set, which no key holds" "$v" -- --steps e1; done
+  fresh; G J2G_FIXTURES=1 -- --steps e1; is 2 "" "" 'refused: J2G_FIXTURES set' "refused: a name that only a step not named here declares"
+  fresh; G QQZ_UNREAD=1 -- --steps e1; is 0 "e1" "e1" '^== gate --steps passed' "a name nothing reads: said, not refused"
+fi
+if go heavy; then
+  fresh; rm -rf "$r/.tmp/gate-pass"; G GATE_HEAVY_CMD=true ARBACE_GATE_STORE= --; is 2 "" "" 'refused: GATE_HEAVY_CMD=true' "a heavy command that runs nothing: refused"
+  G GATE_HEAVY_CMD=true ARBACE_GATE_STORE="$r/.tmp/gate-pass" --; is 2 "" "" 'refused: GATE_HEAVY_CMD=true' "with the shared store given by its name: refused too"
+  eval "$(sed -n '/^gate_heavy_ok() {/,/^}/p' "$gate")"; x=
+  for c in "" env "flock $t/l" "$here/bin/heavy-lock" "flock -n $t/l" "flock $t/l true" "$t/bin/heavy-lock" "env true" /bin/true; do
+    (root=$here ARBACE_GATE_STORE= GATE_HEAVY_CMD=$c; gate_heavy_ok) && x="$x+" || x="$x-"; done
+  [ "$x" = "++++-----" ] && ok "taken: none, env, flock FILE, bin/heavy-lock; no other" || no "the heavy commands: $x (want ++++-----)"
+fi
+if go lock; then
+  fresh; exec 7>> "$r/.tmp/gate-run.lock"; flock 7
+  G -- --steps e1 7>&-; is 2 "" "" 'another bin/gate runs' "--steps while a run holds the checkout: refused"
+  G -- 7>&-; is 2 "" "" 'another bin/gate runs' "a whole gate: the same"; exec 7>&-
+fi
+if go touched; then
+  fresh; echo 'c=$(cat core/other); echo x > core/other; echo "$c" > core/other' > "$t/hook/d1"; G --
+  is 0 "$all" "e1 e2 e3 h1 s1" 'pass of d1 not recorded.*core/other: CHANGED WHILE IT RAN' "a whole gate, an input changed and put back while the step ran: no pass of it"
+  rm -rf "$store"; G -- --steps d1; is 1 "d1" "" 'no pass +d1' "--steps: no pass, the run fails"
+fi
+if go hidden; then
+  fresh; git -C "$r" update-index --assume-unchanged doc.txt; echo x >> "$r/doc.txt"; G -- --steps e1
+  is 2 "" "" 'told to not look.*doc.txt' "refused: a changed file git is told not to look at"; git -C "$r" update-index --no-assume-unchanged doc.txt
 fi
 
 # ---- 7. the mutants (of this checkout's bin/gate, runner and planner alone)
@@ -231,6 +272,13 @@ if [ -z "$only" ] && [ $# = 0 ]; then
   mutant2 outs test/gate/plan.ae 's/^( +)bad-out \(when .*MUTANT:out-plan$/\1bad-out nil/' "a kept output's digest not asked by the plan"
   mutant2 nolog test/gate/plan.ae '/MUTANT:log-digest/d' "a record without its log's digest taken for a pass"
   mutant2 summary bin/lib/gate-run.bash '/MUTANT:summary/d' "a missing :summary line not a failure"
+  mutant2 bare bin/lib/gate-run.bash 's/^    env -i "/    env "/' "a step's environment not emptied"
+  mutant bare 's/^if .*MUTANT:start-again$/if false; then/' "the gate not started again from an empty environment"
+  mutant bare '/MUTANT:declared/d' "a declared name that no named step declares not refused"
+  mutant heavy '/MUTANT:heavy/d' "any heavy command taken"
+  mutant lock '/MUTANT:lock/d' "two runs in a checkout"
+  mutant2 touched bin/lib/gate-run.bash '/MUTANT:touched/d' "an input changed and put back not seen"
+  mutant hidden '/MUTANT:hidden/d' "git's hidden files not asked"
   mutant locale '/MUTANT:locale/d' "the caller's locale and time zone passed on"
   mutant dirty '/MUTANT:clean-tree/d' "the clean tree not asked"
   mutant env '/MUTANT:env/d' "a variable no key holds dropped in silence, as in a whole gate"

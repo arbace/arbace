@@ -140,8 +140,8 @@ check "the pins step's :cpp with --oracle" 1
 export ARBACE_LLVM_HOME=$w/none ARBACE_OCAML_HOME=$w/none ARBACE_CHEZ_HOME=$w/none ARBACE_CHIBI_HOME=$w/none ARBACE_PYTHON_HOME=$w/none
 standin "$w/standin-llvm" llvm-as opt lli FileCheck clang
 standin "$w/standin-rust" rustc rustdoc
-# (with the names it drops and steps_env_ok, which stand above those lines since gate-steps-1223)
-{ sed -n '/^gate_pin_vars="/,/"$/p; /^steps_env_ok() {/,/^}/p' "$R/bin/gate"; sed -n '/^if \[ -z "\${GATE_CLEAN_INNER:-}" \] && \[ -z "\$pins" \]/,/^\. "\$root\/bin\/lib\/repr-haskell\/ghc-pin.bash"/p' "$R/bin/gate"; } > "$w/startup.bash"
+# (with the names it drops, steps_env_ok and gate_heavy_ok, which stand above those lines since gate-steps-1223)
+{ sed -n '/^gate_pin_vars="/,/"$/p; /^steps_env_ok() {/,/^}/p; /^gate_heavy_ok() {/,/^}/p' "$R/bin/gate"; sed -n '/^if \[ -z "\${GATE_CLEAN_INNER:-}" \] && \[ -z "\$pins" \]/,/^\. "\$root\/bin\/lib\/repr-haskell\/ghc-pin.bash"/p' "$R/bin/gate"; } > "$w/startup.bash"
 grep -q gate_scrub_env "$w/startup.bash" || { echo "FAIL bin/gate's startup lines not found in $R/bin/gate"; fail=1; }
 v762=; grep -q 'ghc_pin_env ${oracle:+--oracle}' "$R/bin/gate" && v762=1
 for crop in scheme llvm $([ -n "$v762" ] && echo rust); do

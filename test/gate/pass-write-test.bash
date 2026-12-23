@@ -61,7 +61,7 @@ S=$T/run
 setup() {  # setup LOGBYTES: a fresh log of that size for step s1
   rm -rf "$S/logs"; mkdir -p "$S/logs/plan" "$S/store" "$S/bin/lib" "$S/.git" # (bin/lib, .git: queue 638, gate-run.bash loads in a checkout)
   head -c "$1" /dev/zero | tr '\0' 'x' > "$S/logs/s1.log"; echo >> "$S/logs/s1.log"
-  echo "host gate 0123456789ab" > "$S/logs/plan/s1.inputs"
+  echo "host gate 0123456789ab" > "$S/logs/plan/s1.inputs"; date +%s > "$S/logs/s1.start"   # (step writes it as the step begins)
   echo 12 > "$S/logs/s1.secs"
   echo '{:step "s1" :wall-s 12 :cpu-s 10.5 :maxrss-kib 2048 :tree-peak-kib 4096 :wait-s 0 :inner-wait-s 0}' > "$S/logs/s1.mem"
 }
@@ -154,7 +154,7 @@ grep -q '^   0 passes' "$P/out2" && ok "published again: nothing published ($(se
 outrun() {  # outrun LIB COMMAND: a pass of o1 with an output recorded by LIB, then COMMAND
   ( root=$S logs=$S/logs store=$S/store commit=0000000 dirty=false; . "$1"
     declare -A key outputs; key[o1]=$K outputs[o1]=yes; rm -rf "$S/logs/out" "$S/store"; mkdir -p "$S/logs/out/o1/sub"
-    echo log > "$S/logs/o1.log"; echo v > "$S/logs/out/o1/v"; echo w > "$S/logs/out/o1/sub/w"; echo "host gate 0" > "$S/logs/plan/o1.inputs"
+    echo log > "$S/logs/o1.log"; echo v > "$S/logs/out/o1/v"; echo w > "$S/logs/out/o1/sub/w"; echo "host gate 0" > "$S/logs/plan/o1.inputs"; date +%s > "$S/logs/o1.start"
     record_pass o1 || exit 9
     eval "$2" ) > "$S/out" 2>&1; }
 O='"$store/o1/$K"'
@@ -174,7 +174,7 @@ P2=$T/pub2; rm -rf "$P2"; mkdir -p "$P2/to"
 outrun "$T/src/gate-run.bash" "cp -a $S/store $P2/from; echo x > $P2/from/o1/$K.out/v; . $T/src/publish.bash; publish_passes $P2/from $P2/to; [ ! -e $P2/to/o1/$K.edn ] && echo none
   rm -rf $P2/from; cp -a $S/store $P2/from; publish_passes $P2/from $P2/to; pass_reads $P2/to/o1/$K.edn o1 $K && echo whole"
 [ "$(grep -xE 'none|whole' "$S/out" | tr '\n' ' ')" = "none whole " ] && ok "published: a pass whose output changed is not, a whole one is with its output" || bad "the publication of outputs: $(cat "$S/out")"
-missing() { ( root=$S logs=$S/logs; . "$1"; printf 'pin missing new.pin\nlogic missing gone\n' > "$logs/plan/s1.inputs"; rm -f "$root/new.pin"
+missing() { ( root=$S logs=$S/logs; . "$1"; printf 'pin missing new.pin\nlogic missing gone\n' > "$logs/plan/s1.inputs"; : > "$logs/s1.start"; rm -f "$root/new.pin"
   inputs_unchanged s1; a=$?; : > "$root/new.pin"; inputs_unchanged s1; echo "$a $?" ) 2>&1; }
 [ "$(missing "$T/src/gate-run.bash")" = "0 1" ] && ok "a pin missing in the plan and there after the step: its inputs changed" || bad "a pin that appeared: $(missing "$T/src/gate-run.bash")"
 exit $fail

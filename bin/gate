@@ -448,16 +448,71 @@
 # javac-tool (serial is the default since GT3, GTS13 (a): the chains at once overload a 62 GB host,
 # 20 GiB j2g runs, repr-go-native's reads, REAP9, 2026-10-26; GATE_FULL_SERIAL is accepted, a
 # no-op); GATE_FRESH_G1=1: the fixpoint builds its G1 (the clean run's hook, GT7); ARBACE_SEED_LINK_WAIT, in a
-# linked worktree the stage0 step's longest wait for the main checkout's stage 0 build (bin/seed). Every other variable
-# of the tools' families (ARBACE_*, GATE_*, J2G_*, REPR_*, JAVA_CHECK_*, CLOJURE_TESTS_*, GOI_*, FROZEN_*,
-# ...: gate_scrub_env) is dropped and named on stderr, since no key holds it (queue 023, report 022
-# finding 1), and so is any other name that the tree's code holds (gate_env_read: CORE_*, C2R_*, CPPI_*, PYI_*, ...) and
-# Go's own (GO*), but the environment's (gate_pass_env); GATE_STEPS, GATE_PROG_UNITS, GATE_JAVAC_PROG_UNITS need ARBACE_GATE_STORE.
+# linked worktree the stage0 step's longest wait for the main checkout's stage 0 build (bin/seed). A step starts from an empty
+# environment (2026-12-23) with one short list of names and those it declares in :env, which its key holds (bin/lib/gate-run.bash's
+# step_env); the gate itself starts again from one with the names it judges (gate_start_env). What else the caller set reaches no step
+# and is named on stderr; --steps refuses when the tree's code reads one of them (gate_env_read). LANG and TZ are C.UTF-8 and UTC.
+# GATE_STEPS, GATE_PROG_UNITS, GATE_JAVAC_PROG_UNITS and a GATE_HEAVY_CMD of another kind need an ARBACE_GATE_STORE of their own.
 # Exit status: 0 when every step passed or was skipped.
 
 set -uo pipefail
 export CGO_ENABLED=0 # Go's builds never use cgo (doc/go/BOX-NOTES.md, "... cgo dropped", 2026-10-16)
 root=$(cd "$(dirname "$0")/.." && pwd)
+# gate_declared_env_of TABLE: the names TABLE's steps declare in :env, one a line: the strings of every `:env [...]`
+# outside strings and comments (read as the Clojure reader would: no stage 0 yet, the scrub runs before it)
+gate_declared_env_of() {
+  # (line by line, the string and the vector carried over: the whole file as one string, a substr of it a character, took a minute of
+  # CPU at every gate's start and --plan once the table passed 600 KB)
+  awk '{
+      n = length($0); i = 1
+      while (i <= n) {
+        c = substr($0, i, 1)
+        if (q) {
+          if (c == "\\") { t = t substr($0, i, 2); i += 2; continue }
+          if (c == "\"") { q = 0; if (inv) print t } else t = t c
+          i++; continue
+        }
+        if (w && c !~ /[ \t,]/ && c != ";") { w = 0; if (c == "[") { inv = 1; i++; continue } }
+        if (c == "\"") { q = 1; t = ""; i++; continue }
+        if (c == ";") break
+        if (c == "\\") { i += 2; continue }
+        if (!inv && substr($0, i, 4) == ":env") { w = 1; i += 4; continue }
+        if (inv && c == "]") inv = 0
+        i++
+      }
+      if (q) t = t "\n"
+    }' "$1"
+}
+gate_pin_vars="CHEZ CHIBI ARBACE_CHEZ_ROOT ARBACE_CHIBI_ROOT ARBACE_CHIBI_BIN REPR_LLVM_BIN REPR_LLVM_AS REPR_LLVM_OPT LLVM_BIN LLI
+  LLVM_TBLGEN LLVM_SPLIT_FILE REPR_ASM_MC REPR_ASM_TBLGEN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_LLVM_ROOT ARBACE_RUSTC ARBACE_GHC
+  ARBACE_GCC ARBACE_GXX ARBACE_GCC_BIN ARBACE_GXX_BIN ARBACE_GCC_ROOT ARBACE_OCAMLC ARBACE_OCAMLOPT ARBACE_OCAMLC_BIN ARBACE_OCAMLOPT_BIN
+  ARBACE_OCAML_LIB OCAMLLIB ARBACE_PYTHON ARBACE_PYTHON_BIN ARBACE_PYTHON_ROOT ARBACE_RISCV_GCC ARBACE_RISCV_GCC_ROOT"
+# what a fetch through a proxy needs: the two pre-steps that may fetch the seed get them (pins, stage0); a step of the table takes its
+# trees from their stores, and one that must fetch declares them
+gate_fetch_env="HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR"
+# ---- the gate starts again from an empty environment (2026-12-23), before any other program of its own: with the environment's few, the
+# families of names it judges itself (gate_scrub_env, below), what the table's steps declare, the toolchains' names (dropped below
+# without --oracle) and what a fetch needs. So nothing else of the caller's (BASH_ENV, exported functions, names bash cannot hold,
+# LD_*, MAKEFLAGS, GIT_*) reaches the gate's own programs; a step starts from an empty one of its own (bin/lib/gate-run.bash's
+# step_env). GATE_ENV_PID, this process's, says it is done (exec keeps the PID; a caller's own is another's); GATE_ENV_LEFT the names left
+gate_start_env() {
+  case $1 in
+    HOME|PATH|TMPDIR|USER|TERM|GOCACHE|JDK|JDK_SRC) return 0 ;;
+    ARBACE_*|GATE_*|J2G_*|REPR_*|JAVA_CHECK_*|CLOJURE_TESTS_*|GOI_*|FROZEN_*|JAVAC_*|BOX_*|HEAVY_*|JRT_*|G2A_*|J2A_*|A2G_*|C2A_*) return 0 ;;
+    *) case " $gate_declared_env $gate_pin_vars $gate_fetch_env " in *[[:space:]]"$1"[[:space:]]*) return 0 ;; esac; return 1 ;;
+  esac
+}
+if [ "${GATE_ENV_PID:-}" != $$ ]; then   # MUTANT:start-again
+  gate_declared_env=$(gate_declared_env_of "${GATE_STEPS:-$root/test/gate/steps.edn}" | tr '\n' ' ') || gate_declared_env=
+  gate_env=() gate_left=
+  while IFS= read -r v; do
+    # (the environment as the process got it: compgen does not list the functions nor a name bash cannot hold)
+    case $v in GATE_ENV_PID|GATE_ENV_LEFT|''|*[[:space:]]*) continue ;; esac
+    if [[ $v =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && gate_start_env "$v"; then gate_env+=("$v=${!v-}"); else gate_left="$gate_left $v"; fi
+  done <<< "$(tr '\n\0' ' \n' < /proc/$$/environ | sed 's/=.*//')"
+  exec env -i "${gate_env[@]}" GATE_ENV_PID=$$ GATE_ENV_LEFT="${gate_left# }" "$BASH" "$0" "$@"
+fi
+gate_left=${GATE_ENV_LEFT:-}; unset GATE_ENV_PID GATE_ENV_LEFT
 . "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
 . "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
 # the caller's tools' host (--costs, and --plan/--why's gate_plan_host: they read and key nothing), a relative path taken
@@ -657,35 +712,6 @@ gate_keep_env() {
     *) case " ${gate_declared_env-} " in *" $1 "*) return 0 ;; esac; return 1 ;;
   esac
 }
-# gate_declared_env_of TABLE: the names TABLE's steps declare in :env, one a line: the strings of every `:env [...]`
-# outside strings and comments (read as the Clojure reader would: no stage 0 yet, the scrub runs before it)
-gate_declared_env_of() {
-  # (line by line, the string and the vector carried over: the whole file as one string, a substr of it a character, took a minute of
-  # CPU at every gate's start and --plan once the table passed 600 KB)
-  awk '{
-      n = length($0); i = 1
-      while (i <= n) {
-        c = substr($0, i, 1)
-        if (q) {
-          if (c == "\\") { t = t substr($0, i, 2); i += 2; continue }
-          if (c == "\"") { q = 0; if (inv) print t } else t = t c
-          i++; continue
-        }
-        if (w && c !~ /[ \t,]/ && c != ";") { w = 0; if (c == "[") { inv = 1; i++; continue } }
-        if (c == "\"") { q = 1; t = ""; i++; continue }
-        if (c == ";") break
-        if (c == "\\") { i += 2; continue }
-        if (!inv && substr($0, i, 4) == ":env") { w = 1; i += 4; continue }
-        if (inv && c == "]") inv = 0
-        i++
-      }
-      if (q) t = t "\n"
-    }' "$1"
-}
-gate_pin_vars="CHEZ CHIBI ARBACE_CHEZ_ROOT ARBACE_CHIBI_ROOT ARBACE_CHIBI_BIN REPR_LLVM_BIN REPR_LLVM_AS REPR_LLVM_OPT LLVM_BIN LLI
-  LLVM_TBLGEN LLVM_SPLIT_FILE REPR_ASM_MC REPR_ASM_TBLGEN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_LLVM_ROOT ARBACE_RUSTC ARBACE_GHC
-  ARBACE_GCC ARBACE_GXX ARBACE_GCC_BIN ARBACE_GXX_BIN ARBACE_GCC_ROOT ARBACE_OCAMLC ARBACE_OCAMLOPT ARBACE_OCAMLC_BIN ARBACE_OCAMLOPT_BIN
-  ARBACE_OCAML_LIB OCAMLLIB ARBACE_PYTHON ARBACE_PYTHON_BIN ARBACE_PYTHON_ROOT ARBACE_RISCV_GCC ARBACE_RISCV_GCC_ROOT"
 # steps_env_ok NAMES: a --steps run is asked for its passes, so a variable the scrub drops refuses it (whoever set J2G_CORE=1
 # wanted the step with it; the step would run without); a whole gate, and --plan, drop it and say so
 steps_env_ok() {
@@ -693,32 +719,29 @@ steps_env_ok() {
   echo "gate --steps: refused: ${1# } set, which no key holds: a pass would not be of what was asked; unset it (a variable a step declares in :env is keyed)" >&2
   exit 2
 }
-# gate_pass_env NAME: the environment's own, passed on to the steps though the tree's scripts name them: who and where (the shell's, the
-# terminal's; LANG and TZ as gate_fixed_env set them), and the few the gate or a rule of its own handles (GOCACHE where Go's cache is, never what a build makes;
-# CGO_ENABLED set above; JDK jdk26u's tree, held to its pin by the outside step; the toolchains' names by gate_pin_vars, below)
-gate_pass_env() {
-  case $1 in
-    PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|SHLVL|_|HOSTNAME|TERM|COLUMNS|LINES|MAIL|EDITOR|PAGER|LANG|TZ|TMPDIR|MAKEFLAGS|MAKELEVEL|MAKEFILES|MFLAGS) return 0 ;;
-    GOCACHE|CGO_ENABLED|JDK|JDK_SRC) return 0 ;;
-    *) case " ${gate_pin_vars-} " in *[[:space:]]"$1"[[:space:]]*) return 0 ;; esac; return 1 ;;
-  esac
-}
-# gate_env_read: the exported names, neither kept nor passed on, that the tree holds as a word (its code, scripts, forms and tests, a comment
-# too): a switch some tool may read (CORE_OCAML_FIBERS, C2R_REFS, CPPI_ROUTE, ...), whatever its family, new ones as they are
-# written, so that no list has to follow them; Go's own that its toolchain alone reads beside them
+# gate_env_read NAME...: those of the caller's names no step gets that the tree holds as a word (its code, scripts, forms and tests, a comment
+# too), and Go's own, which its toolchain alone reads: a switch some tool may read, whatever its family. It decides what is said and
+# what --steps refuses, never what a step sees. The shell's and the terminal's own names (gate_env_plain) are no switch
+gate_env_plain=" LOGNAME SHELL PWD OLDPWD SHLVL _ HOSTNAME COLUMNS LINES MAIL EDITOR PAGER LANG LANGUAGE TZ CHARSET LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME CGO_ENABLED PS1 PS2 LESS DISPLAY "
 gate_env_read() {
   local v rest=()
-  for v in $(compgen -e); do gate_keep_env "$v" || gate_pass_env "$v" || rest+=("$v"); done
+  for v in "$@"; do case $gate_env_plain in *" $v "*) ;; *) rest+=("$v") ;; esac; done
   [ ${#rest[@]} -gt 0 ] || return 0
   # (its list not written, a full disk: every one of them is taken for read)
   printf '%s\n' "${rest[@]}" > "$TMPDIR/gate-env.$$" && [ "$(wc -l < "$TMPDIR/gate-env.$$")" = ${#rest[@]} ] || { printf '%s\n' "${rest[@]}"; return 0; }
-  { grep -xE 'C?GO[A-Z0-9_]+' "$TMPDIR/gate-env.$$"   # (as bin/lib/seed-go.bash's seed_go_env_clear on seed-audit-1223: GO_EXTLINK_ENABLED, CGO_CFLAGS)
-    (cd "$root" && grep -rhowF -f "$TMPDIR/gate-env.$$" bin arbace go overlay tools test --include='*.ae' --include='*.go' --include='*.bash' --include='*.sh' --include='*.py'
+  # (those that change what a shell, a program's loader or make does need no reader of ours)
+  { grep -xE 'C?GO[A-Z0-9_]+|BASH_ENV|ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS|LD_[A-Z_]+|MAKEFLAGS|MAKEFILES|GNUMAKEFLAGS|MFLAGS' "$TMPDIR/gate-env.$$"
+    (cd "$root" && grep -rhowF -f "$TMPDIR/gate-env.$$" bin arbace go jdk overlay tools test --include='*.ae' --include='*.go' --include='*.bash' --include='*.sh' --include='*.py'
      find bin tools test -type f ! -name '*.*' -exec grep -howF -f "$TMPDIR/gate-env.$$" {} +) 2>"$TMPDIR/gate-env.err"
     rm -f "$TMPDIR/gate-env.$$"; } | LC_ALL=C sort -u
 }
 gate_scrub_env() {
-  local v dropped=()
+  local v dropped=() read
+  # a store that is the shared one, given by its name, is no store of the tests' own
+  if [ -n "${ARBACE_GATE_STORE:-}" ]; then
+    . "$root/bin/lib/gate-cache.bash"
+    [ "$(readlink -f "$ARBACE_GATE_STORE")" != "$(readlink -f "$(arbace_main_checkout "$root")/.tmp/gate-pass")" ] || unset ARBACE_GATE_STORE
+  fi
   for v in GATE_STEPS GATE_PROG_UNITS GATE_JAVAC_PROG_UNITS GATE_LOADS; do
     if [ -n "${!v+x}" ] && [ -z "${ARBACE_GATE_STORE:-}" ]; then
       echo "gate: $v is set (the gate's own tests: another table or the units given) but ARBACE_GATE_STORE is not: its passes would go into the shared store; set ARBACE_GATE_STORE to a store of its own, or unset $v" >&2
@@ -726,6 +749,8 @@ gate_scrub_env() {
     fi
   done
   gate_declared_env=$(gate_declared_env_of "${GATE_STEPS:-$root/test/gate/steps.edn}" | tr '\n' ' ') || gate_declared_env=
+  # (the declared names the caller set: each reaches the steps that declare it alone; --steps asks that one of its steps does)
+  gate_declared_set=; for v in $gate_declared_env; do [ -z "${!v+x}" ] || gate_declared_set="$gate_declared_set $v"; done
   for v in $(compgen -e); do
     gate_keep_env "$v" && continue
     case $v in
@@ -733,10 +758,12 @@ gate_scrub_env() {
         unset "$v"; dropped+=("$v") ;;
     esac
   done
-  # the switches of no family above (tools' own: CORE_*, C2R_*, CPPI_*, PYI_*, ... and every one still to be written)
-  for v in $(gate_env_read); do unset "$v"; dropped+=("$v"); done
-  steps_env_ok "${dropped[*]}"   # MUTANT:env
-  [ ${#dropped[@]} -eq 0 ] || echo "gate: the environment's ${dropped[*]} dropped (no key holds them; doc/GATE-SURVEY.md, queue 023)" >&2
+  # and what the start (above) left: named, those that the tree reads apart (the tools' own switches: CORE_*, C2R_*, CPPI_*, PYI_*, ...)
+  read=$(gate_env_read ${gate_left-} | tr '\n' ' ')
+  steps_env_ok "${dropped[*]}${read:+ ${read% }}"   # MUTANT:env
+  [ -z "${dropped[*]}$read" ] || echo "gate: the environment's ${dropped[*]}${dropped:+ }${read}reach no step (no key holds them; a step's own list and :env: bin/lib/gate-run.bash's step_env)" >&2
+  read=$(for v in ${gate_left-}; do case " $read$gate_env_plain" in *" $v "*) ;; *) echo "$v" ;; esac; done | tr '\n' ' ')
+  [ -z "$read" ] || echo "gate: nor do, though nothing here reads them: ${read% }" >&2
 }
 # gate_fixed_env: the locale and the time zone of every step, whoever calls: C.UTF-8 and UTC, no LC_* of the caller's (LC_COLLATE, LC_ALL
 # order a list, LC_NUMERIC writes a number's point, TZ a file's date: in no key, so a pass must not depend on the caller's). In
@@ -747,9 +774,23 @@ gate_fixed_env() {
   export LANG=C.UTF-8 TZ=UTC
 }
 gate_fixed_env   # MUTANT:locale
+# gate_heavy_ok: GATE_HEAVY_CMD is the command a heavy step runs under, so only one that runs it: none given (bin/heavy-lock), env (the
+# caller holds the lock), a checkout's bin/heavy-lock, or flock FILE; another (GATE_HEAVY_CMD=true ran nothing, and its passes were
+# recorded) with a store of the tests' own alone
+gate_heavy_ok() {
+  local c=${GATE_HEAVY_CMD-}
+  case $c in
+    ''|env) return 0 ;;
+    'flock '[!-]*) case ${c#flock } in *[[:space:]]*) ;; *) return 0 ;; esac ;;
+    /*[[:space:]]*) ;;
+    /*/bin/heavy-lock) [ -x "$c" ] && cmp -s "$c" "$root/bin/heavy-lock" && return 0 ;;
+  esac
+  [ -n "${ARBACE_GATE_STORE:-}" ]
+}
 if [ -z "${GATE_CLEAN_INNER:-}" ] && [ -z "$pins" ] && { [ -z "$clean" ] || [ -n "$plan_only" ]; }; then
   gate_scrub_env
 fi
+gate_heavy_ok || { echo "gate: refused: GATE_HEAVY_CMD=$GATE_HEAVY_CMD: a heavy step runs under it: env, flock FILE or bin/heavy-lock (another needs an ARBACE_GATE_STORE of its own)" >&2; exit 2; }   # MUTANT:heavy
 # queue 764 (review 768c, M2 (b)): outside --oracle the toolchains are the pinned trees' alone, whatever the mode (--pins and the
 # clean run's inner gate included, which skip the scrub above; CHEZ, CHIBI, LLVM_BIN and LLI are in none of its families): a
 # caller's choice of a toolchain is dropped, so that the pin libraries below name the trees, or none, and no step or pins verb runs
@@ -1302,8 +1343,6 @@ clean_launch() {
       ARBACE_*|GATE_*|J2G_*|REPR_*|JAVA_CHECK_*|CLOJURE_TESTS_*|GOI_*|FROZEN_*|JAVAC_*|BOX_*|HEAVY_LOCK_*|TMPDIR|GOCACHE|GOFLAGS|GOROOT|GOOS|GOARCH|GOMEMLIMIT) unset+=(-u "$v") ;;
     esac
   done
-  # and the switches of no family the list above names, as a whole gate drops them (its passes are published: CORE_KERNEL_REGS, CI_AOT_ROUTE)
-  for v in $(gate_env_read); do unset+=(-u "$v"); done
   # (the inner gate | tee, surviving a signal to the run's process group: clean_inner_run, below; the copies after it run whatever
   # stopped the run, the review of 2026-12-17, G1)
   clean_inner_run "$base/$sha.out" \
@@ -1689,6 +1728,8 @@ steps_tree_why() {
   local h l
   h=$(git rev-parse HEAD 2>&1) || { echo "no HEAD: $h"; return; }
   [ -z "${commit:-}" ] || [ "$h" = "$commit" ] || { echo "HEAD was ${commit:0:12}, is ${h:0:12}"; return; }   # MUTANT:head-at-record
+  l=$(git ls-files -v 2>&1 | grep '^[a-zS] ' | head -3 | tr '\n' ';')   # MUTANT:hidden
+  [ -z "$l" ] || { echo "git is told to not look at files (update-index --assume-unchanged or --skip-worktree): $l"; return; }
   l=$(git --no-optional-locks status --porcelain --ignored --untracked-files=normal 2>&1) || { echo "git status failed: $l"; return; }
   l=$(grep -vE '^!! (\.tmp|target|\.claude)/' <<< "$l" | head -5 | tr '\n' ';')
   [ -z "${l//;/}" ] || echo "the tree is not HEAD's commit (changed, untracked or ignored files, which the plan keys): $l commit or remove them"
@@ -1738,6 +1779,13 @@ steps_apply() {
     dec[$n]=none; echo none > "$logs/$n.status"; touch "$logs/$n.done"
   done
   order=("${keep[@]}")
+  # a declared name the caller set reaches the steps that declare it: one that none of these does was meant for them
+  bad=
+  for x in ${gate_declared_set:-}; do
+    hit=(); for n in "${order[@]}"; do [ "${kind[$n]}" = always ] || ! grep -qxF "$x" "$logs/plan/$n.env" 2>"$logs/count.err" || hit+=("$n"); done
+    [ ${#hit[@]} -gt 0 ] || bad="$bad $x"
+  done
+  steps_env_ok "$bad"   # MUTANT:declared
   for n in "${order[@]}"; do [ "${kind[$n]}" = build ] && steps_built="$steps_built$n "; done
 }
 # steps_verdict: each check of the cut plan: its pass at its key in the store now, or that there is none and why, which fails the run
@@ -1830,12 +1878,13 @@ if [ -n "$plan_only$why" ]; then
 fi
 
 logs=$root/.tmp/gate
+# one run at a time in a checkout, whole or --steps: two would run the same step over one work directory in .tmp (unlocked by the EXIT
+# trap: the sampler's last sleep still holds the descriptor; a killed run's lock lasts as long as a step of it does)
+exec {run_lock}>>"$root/.tmp/gate-run.lock"
+flock -n "$run_lock" || { echo "gate: refused: another bin/gate runs in $root" >&2; exit 2; }   # MUTANT:lock
 if [ -n "$steps" ]; then
-  # its own logs, so that the latest whole gate's stay; one --steps at a time in a checkout (unlocked by the EXIT trap: the sampler's
-  # last sleep still holds the descriptor)
+  # its own logs, so that the latest whole gate's stay
   logs=$root/.tmp/gate-steps
-  exec {steps_lock}>>"$root/.tmp/gate-steps.lock"
-  flock -n "$steps_lock" || { echo "gate --steps: refused: another --steps runs in $root" >&2; exit 2; }
   steps_why=$(steps_tree_why)   # MUTANT:clean-tree
   [ -z "${steps_why:-}" ] || { echo "gate --steps: refused: $steps_why" >&2; exit 2; }
 fi
@@ -1865,7 +1914,7 @@ stop_bg() {
     kill $(tree_pids "$bgpid") 2>"$logs/tree.err"
   fi
 }
-trap 'st=$?; kill "$sampler_pid" 2>"$logs/sampler.err"; [ -z "${bgpid:-}" ] || stop_bg; clean_stop "$st"; [ -z "${steps_lock:-}" ] || flock -u "$steps_lock"' EXIT
+trap 'st=$?; kill "$sampler_pid" 2>"$logs/sampler.err"; [ -z "${bgpid:-}" ] || stop_bg; clean_stop "$st"; [ -z "${run_lock:-}" ] || flock -u "$run_lock"' EXIT
 
 # GT7's fix round: a reducer's watchdog that found it stalled (tools/gateaudit/watch.go) left NAME.reduce.stalled
 # beside the step's FIFO and killed the step: said loudly in the summary, and the gate fails
@@ -1912,7 +1961,7 @@ only_apply() {
 
 # the clean run (GT7): first what it takes from outside the clone, by its pins; the audit's reducer
 if [ -n "${GATE_CLEAN_INNER:-}" ]; then
-  pre_step pins '^pins:' 13 "$root/bin/gate" --pins "$logs/pins.edn"
+  pre_env=$gate_fetch_env pre_step pins '^pins:' 13 "$root/bin/gate" --pins "$logs/pins.edn"
   audit_reducer "$root/.tmp/gate-audit"
 fi
 # before the plan, one after the other: each needs the one before (steps.edn's :pre)
@@ -1936,7 +1985,7 @@ elif ! s0_why=$(stage0_whole "$root/target/seed"); then   # MUTANT:stage0-whole
   s0_hv=yes s0_mem=$stage0_mem_gib stage0_cmd=(env ARBACE_SEED_FORCE=1 "${stage0_cmd[@]}")
   echo "     stage0 is damaged ($(printf '%s' "$s0_why" | tail -1)): built again under the heavy lock ($GATE_HEAVY_CMD, HEAVY_MEM_GIB $s0_mem)"
 fi
-pre_heavy=$s0_hv GATE_STEP_MEM_GIB=$s0_mem audit_step=${audit_all:+1} \
+pre_env=${gate_fetch_env-} pre_heavy=$s0_hv GATE_STEP_MEM_GIB=$s0_mem audit_step=${audit_all:+1} \
   pre_step stage0 'bin/seed: .*arbace|stage 0 in|stage 0 kept' 2 "${stage0_cmd[@]}"
 # --- stage0-heavy end
 # the plan (GT2): each step's key, run or skipped
