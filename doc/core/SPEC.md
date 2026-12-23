@@ -31715,6 +31715,30 @@ The census's stubs: a symbol that the member lacks, reached by no branch or call
 8, or 16 aligned to 16 when a 16-byte access reaches it; every other stub is a function's `ret`. Before this, 10 members failed to link,
 since an 8-byte load's relocation asks for alignment ("improper alignment for relocation"), and now all of them link.
 
+### 47.10 Random C programs against the processor (CRS23 arm64-diff)
+
+The set: 832 static aarch64 executables made on the main host by the pinned clang 23.1.5 and lld at -O0 to -O3, 208 programs a level
+(128 of test/core/diff/mach.py's eight families, 80 of gen.py's twenty), each run on this processor as the answer and, lowered, on the
+evaluator (`bin/core-kernel asm-flat-diff --executables DIR`; the driver is crs23-diff-1223's, and on arm64 it asks no generator where
+a refusal is, since an executable of a directory is one program and this host has no python3).
+
+- **Switches as clang writes them.** `arm64-differences` knew gcc's shape alone (adrp and add, the entry times 4). clang's, as lld links
+  it: one `adr` of the table (adrp and add relaxed), `ldrsw` or `ldrb` entries, the case `add x8, x8, x9` (bytes) or `lsl #2` (words),
+  and at -O0 the bound a `subs` into another register before `b.hi`, the index kept in memory. At -O1 and up the table's adr is hoisted
+  out of the loop. The finder now starts from each indexed load whose base register holds a known address there, by a forward flow over
+  the function (`arm64-addresses`: adr, or adrp and its add; a write, a call, or two paths that differ forget it; a case's paths in are
+  the function's jumps through a register). Failing first: 14 of 208 at cO0 and 13 at cO1 and cO2 trapped in `mach$at` ("a jump to an
+  address that is no function's"). Fixtures `mach-arm64-switch-clang.s` (exit 6) and `mach-arm64-switch-paths.s` (exit 7: another adr
+  into the table's register between the adr and the load in the text, on a path that never reaches the load); controls
+  `:switch-times-4` and `:adr-nearest`.
+- **The rows the set refused**, each judged at 1 4 1 with 0 differences and its controls caught: the logic of 8 and 16 bytes, add and
+  sub of every lane size, fneg and fabs, ins of a lane, ushl and sshl of 2d, sshll and ushll, rev32 of 8b, ldr, str and stur of B, scvtf,
+  ucvtf, fcvtzs and fcvtzu of S and D in a vector register, the lane moves to b, h, s and d (H views are new), cnt, uaddlv and addv,
+  dup of a W, bsl, bit and bif, umov of an S lane, umax of 4s, shl of 8h, 4s and 2d, cmlt of 2d, uzp1 of 8h. ushl's and sshl's right
+  shift by 0 is pinned unreachable in arm64-unmet.edn.
+- **allmach 32 is not counted**: at -O1 to -O3 its `p32_f4` shifts an int by 62, undefined in C, and the processor prints an address
+  that differs at each level. The generator masks it (core-diff-1223).
+
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
 The core's native back end (`arbace.kernel.native`, its amd64 and arm64 emitters) writes a fixed sequence of instructions, a template, for
