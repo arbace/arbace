@@ -1152,30 +1152,37 @@ initializer (`c-nan-fold.c`, controls `nan-host` and `nan-static`). A signaling 
 argument, a result, a copy) keeps its bits; converted to another floating format it is quieted and FE_INVALID raised, as C's
 Annex F and x86-64's cvtss2sd and cvtsd2ss have it (op-fcv-1223): a conversion is the kind `r32` (`r16` of `_Float16`), whose
 body is crt's `FConv32`, the double rounded to float, of a float its own value. The builder writes it for a conversion to float,
-and for one of a float to a wider type where the value may be a signaling NaN and no arithmetic or comparison takes it (those
-look at the NaN themselves). The executables' templates are cvtsd2ss and cvtss2sd, fcvt twice; an image steps at a NaN, for the
-evaluator's flag. LLVM leaves fpext's NaN open: its lowering has no node for it. An access that faults: the evaluator writes
-nothing of a wide store or a copy, an executable the part before the fault (gcc's too, each at its own chunk). An executable's
-faulting address past 2^47 on x86-64 is no address: SI_KERNEL, si_addr 0, the machine's; the evaluator gives the address.
+and for one of a float to a wider type where the value may be a signaling NaN and no arithmetic or comparison takes it (the
+first quiets it itself, the second gives a truth). A constant signaling NaN is quieted where it is converted, with no flag, as
+gcc folds it. The executables' templates are cvtsd2ss and cvtss2sd, fcvt twice; an image steps at a NaN, for the evaluator's
+flag. LLVM leaves fpext's NaN open: its lowering has no node for it. An access that faults: the evaluator writes nothing of a
+wide store or a copy, an executable the part before the fault (gcc's too, each at its own chunk). An executable's faulting
+address past 2^47 on x86-64 is no address: SI_KERNEL, si_addr 0, the machine's; the evaluator gives the address.
 
 Named limits, each a line of `test/core/exe/limits.c`, pinned with gcc 15.2's answers beside (`limits.gcc`):
 
 | what | the evaluator | amd64's executable | arm64's executable | gcc on x86-64 |
 |---|---|---|---|---|
 | `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | raised (`comisd`) | raised (`fcmpe`) | raised (`comisd`) |
+| any comparison of a signaling NaN: FE_INVALID | not raised | raised | raised | raised |
 | a float's copy that is a signaling NaN: FE_INVALID | not raised | raised (the look for a NaN is `ucomiss`) | raised (`fcmp`) | not raised |
 | the default NaN: 0/0, inf - inf, 0 * inf, sqrt(-1) | negative | negative | positive, the machine's | negative |
 
-The comparison's flag (op-fcv-1223) costs an executable nothing, one instruction for another, `==` and `!=` staying `ucomisd` and
-`fcmp`; `__builtin_isless` and its kin, which raise none, compare each operand with itself first. Ci, the evaluator, the images and
-the printed Go and Rust stay without it: no node of a unit says that the program reads the flags, so each `<` that is false would
-look for a NaN, two comparisons more, in every program. A cure without that cost needs the builder to know, over the whole program,
-that `fetestexcept` or its kin is reached, and a kind of its own for the comparison then.
+The comparison's flag (op-fcv-1223) costs an executable no instruction, one for another, `==` and `!=` staying `ucomisd` and
+`fcmp`; `__builtin_isless` and its kin, which raise none for a quiet NaN, compare each operand with itself first. The passes
+take a float's comparison and a conversion as values that raise a flag (`:fenv`, as an addition), so none is shared across a
+call that may clear or read them (five programs of floating arithmetic, mandelbrot, nbody, spectral-norm, fasta and almabench:
+the same text after the passes as without). Ci, the evaluator, the images and the printed Go and Rust stay without the
+comparisons' flags: no node of a unit says that the program reads them, so each `<` that is false would look for a NaN, two
+comparisons more, in every program. A cure without that cost needs the builder to know, over the whole program, that
+`fetestexcept` or its kin is reached, and a kind of its own for the comparison then.
 
-Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of rustc's
-compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the optimization
-level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N not 8, 16, 32
-or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the evaluator.
+Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
+rustc's compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the
+optimization level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N
+not 8, 16, 32 or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the
+evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`), where
+ci does: they are Go's own operators, which leave crt's flags alone; the values are ci's.
 
 *A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
 their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,

@@ -1,7 +1,9 @@
 /* A conversion between two floating formats is an operation (C's Annex F, IEEE 754's convertFormat): of a signaling NaN it gives a
    quiet one and raises FE_INVALID, as x86-64's cvtss2sd and cvtsd2ss and libgcc's routines do, where a copy at one type keeps the
    bits and raises nothing. ci's float is held as a double, and a float made double had no node of its own: the NaN arrived
-   signaling (op-fcv-1223). Checks itself: 0, or the number of the first line that differs. */
+   signaling (op-fcv-1223). A constant is folded so, with no flag; signbit looks at the sign alone; a double's payload stays at the
+   top of _Float128's. Checks itself: 0, or the number of the first line that differs. The flag is checked with FLAGS defined, as
+   test/core/kernel/c-snan-conv.c and test/core/kernel/fcv/ have it: cgo's printed Go raises none for a double's operation. */
 #include <fenv.h>
 #include <stdarg.h>
 #include <string.h>
@@ -13,7 +15,13 @@ static u64 va(int k, ...) { va_list a; va_start(a, k); double d = va_arg(a, doub
 static u64 par(double d) { return bd(d); }
 static double ret(volatile float *f) { return *f; }
 struct s { double d; };
-#define CHECK(x, want, inv) { n++; feclearexcept(FE_ALL_EXCEPT); u64 r = (x); if (r != (want) || !!fetestexcept(FE_INVALID) != inv) return n; }
+static double cd = __builtin_nansf("0x1234"); static float cf = __builtin_nans("");
+#ifdef FLAGS
+#define INVALID(inv) (!!fetestexcept(FE_INVALID) != inv)
+#else
+#define INVALID(inv) 0
+#endif
+#define CHECK(x, want, inv) { n++; feclearexcept(FE_ALL_EXCEPT); u64 r = (x); if (r != (want) || INVALID(inv)) return n; }
 int main(void) {
   volatile float f, g; volatile double d;
   unsigned sf = 0xffa12345; u64 sd = 0x7ff4123456789abc; 
@@ -40,6 +48,18 @@ int main(void) {
   CHECK((g = h, bf(&g)), 0x7fe46000, 1)
   h = 2.5f;
   CHECK(bd(h), 0x4004000000000000, 0)
+#endif
+  CHECK(bd((double)__builtin_nansf("")), 0x7ff8000000000000, 0)
+  CHECK(bd(__builtin_nansf("0x1234")), 0x7ff8024680000000, 0)
+  CHECK(bd(cd), 0x7ff8024680000000, 0)
+  CHECK(bf(&cf), 0x7fc00000, 0)
+#ifndef EXE
+  CHECK(!!__builtin_signbit(f), 1, 0)
+  CHECK(!!__builtin_signbitf(f), 1, 0)
+  _Float128 q; u64 w[2];
+  CHECK((q = d, memcpy(w, &q, 16), w[1]), 0x7fffc123456789ab, 1)
+  CHECK(w[0], 0xc000000000000000, 0)
+  CHECK((q = f, memcpy(w, &q, 16), w[1]), 0xffffc2468a000000, 1)
 #endif
   f = 1.5f; d = 0.1;
   CHECK(bd(f), 0x3ff8000000000000, 0)

@@ -652,8 +652,17 @@
       (when (some? v)
         (with-types (chk/fix-val v (if *fix-bits* {:k :bitint :n (long *fix-bits*) :u (not (second (chk/int-bits ut)))} ut) true))))))
 
+(defn- snan-quieted
+  "The floating node n, converted to another format: a constant signaling NaN quieted, as gcc folds it (no flag; no fraction but
+  encode_ieee's bit for a zero one is the payload 0), any other node itself."
+  [n]
+  (let [[h b] n x (if (= 'f h) (long b) 0) frac (bit-and x 0xfffffffffffff)]
+    (if (and (= 0x7ff (bit-and (unsigned-bit-shift-right x 52) 0x7ff)) (pos? frac) (not (bit-test x 51)))
+      (list 'f (bit-set (if (= frac 0x4000000000000) (bit-clear x 50) x) 51))
+      n)))
+
 (defn- may-signal?
-  "Whether the value of the floating node n may be a signaling NaN: not a constant (as gcc folds it), a conversion's or an
+  "Whether the value of the floating node n may be a signaling NaN: not a constant (snan-quieted has it), a conversion's or an
   operation's result (each quiets its own)."
   [n]
   (let [[h a] n] (case h (f r32 r16 i2f w2f fbin) false fneg (may-signal? a) true)))
@@ -682,7 +691,9 @@
         ;; to _Float16 through the double, exact for every integer whose binary16 is finite (|x| < 65520 < 2^53)
         [:i :f] {:k :f :t t :n (if (f16? t) (list 'r16 (list 'i2f (ity ft) 0 n)) (list 'i2f (ity ft) (if (f32? t) 1 0) n))}
         [:f :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'f2i (ity t) n)})
-        [:f :f] {:k :f :t t :n (cond (and (f16? t) (not (f16? ft))) (list 'r16 n)
+        [:f :f] {:k :f :t t :n (cond (and (= 'f (first n)) (not (identical? n (snan-quieted n))) (not (and (= (f32? t) (f32? ft)) (= (f16? t) (f16? ft)))))
+                                     (:n (conv (assoc x :n (snan-quieted n)) t))
+                                     (and (f16? t) (not (f16? ft))) (list 'r16 n)
                                      (and (f32? t) (not (f32? ft)) (not (f16? ft))) (list 'r32 n)
                                      ;; to a wider format the value is the slot's; the conversion quiets a signaling NaN (Annex F,
                                      ;; gcc's cvtss2sd), where the node may hold one
@@ -694,7 +705,7 @@
         [:w :w] {:k :w :t t :n (if (= (wty t) (wty ft)) n (list 'w2w (wty t) (wty ft) n))}
         ;; rounded once (queue 522): mode 0 double, 1 float, 2 _Float16
         [:w :f] {:k :f :t t :n (list 'w2f (wty ft) (cond (f32? t) 1 (f16? t) 2 :else 0) n)}
-        [:f :w] {:k :w :t t :n (list 'f2w (wty t) n)}
+        [:f :w] {:k :w :t t :n (list 'f2w (wty t) (snan-quieted n))}
         ;; a vector cast to a vector or a scalar of its size, or a scalar to a vector: its bits (GNU's rule)
         [:m :m] (assoc x :t t)
         [:m :i] (if (vec-type? ft)
@@ -719,9 +730,12 @@
                   (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t)))
         (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t))))))
 
+(declare native-call)
+
 (defn- operand
   "The floating node x converted to the type t of an operation that quiets its operands itself (an arithmetic one) or looks at
-  the value alone (a comparison): no node for a conversion to a wider format."
+  the value alone (a comparison, which raises FE_INVALID of a signaling NaN in an executable; ci's raises none, SPEC §12.4's named
+  limit): no node for a conversion to a wider format."
   [x t]
   (let [c (conv x t)] (if (and (= :f (:k x) (:k c)) (or (f32? (:t x)) (f16? (:t x))) (not (f32? t)) (not (f16? t))) (assoc c :n (:n x)) c)))
 
@@ -3121,6 +3135,13 @@
          :n (seq-node-eff (into pre (concat (mapv #(effect (ex %)) (rest (rest args)))
                                             [(list 'ei (list 'st "u64" a (list 'i va-offsets)))]))
                           (list 'vastart (va-cursor a)))})
+      ;; the sign bit alone, of any value: the operand of a float type as it stands, no conversion that raises for a signaling NaN
+      ("__builtin_signbit" "__builtin_signbitf")
+      (let [x (ex (first args)) ft (= nm "__builtin_signbitf")
+            x (cond (and (= :f (:k x)) (or (f32? (:t x)) (f16? (:t x)))) x
+                    ft (conv x chk/t-float)
+                    :else (conv x chk/t-double))]
+        (native-call nm [(list 'af (:n x))] chk/t-int))
       "__builtin_va_end" {:k :v :t chk/t-void :n (effect (ex (first args)))}
       ;; the 24 bytes of s's tag to d's: into a va_list parameter, the caller's va_list (va4.c)
       "__builtin_va_copy" (let [d (ex-as (first args) :i) s (ex-as (second args) :i)]
