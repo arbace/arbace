@@ -9,6 +9,8 @@
    3  three threads, two spinning on one flag the third sets after a million calls: the baton goes round (prints 2 9)
    f  a spin while the main thread waits on a futex (pthread_join): the budget's count across the wait (prints 5)
    s  a volatile flag a SIGALRM handler sets, the spin with no call and no other thread (prints 1)
+   n  the same spin inside a called function, a native frame called natively (a862's path: its first yield the look-ahead's,
+      a signal delivered while a nested native frame waits) (prints 1)
    The __atomic builtins: Arbace's C road has no stdatomic.h. */
 #include <pthread.h>
 #include <signal.h>
@@ -70,6 +72,7 @@ static void *spin_then_set(void *p) {
   return 0;
 }
 static void on_alarm(int sig) { (void)sig; sflag = 1; }
+static int wait_alarm(void) { while (!sflag) ; return (int)sflag; }
 int main(int argc, char **argv) {
   char k = argc > 1 ? argv[1][0] : 'l';
   pthread_t a, b, c;
@@ -110,6 +113,11 @@ int main(int argc, char **argv) {
     if (pthread_create(&a, 0, spin_then_set, 0)) return 2;
     pthread_join(a, 0);
     printf("%d\n", value);
+    break;
+  case 'n':
+    signal(SIGALRM, on_alarm);
+    alarm(1);
+    printf("%d\n", wait_alarm());
     break;
   case 's':
     signal(SIGALRM, on_alarm);
