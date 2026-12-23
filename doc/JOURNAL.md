@@ -1613,3 +1613,16 @@ Decisions RR1 to RR7 are built as recommended, not ruled: the length parameter s
 - **Judged** by gcc 15.2 and rustc 1.99.1, debug and -O: every fixture's line equal. The idiom's record has three new programs, and c2r-asm-tls.c, whose thread-local object is refused now, recorded as not yet translated; the check had failed that change by name first.
 
 Decisions SL-D1 to D4 and C2R-T-B1 to B3 are built as recommended, not ruled.
+
+## 2026-12-23 05:43 UTC: class files' own bootstraps, dynamic constants and VarHandles on the core (crs23-a10b-1223)
+
+CRS23 A10's second part (doc/core/SPEC.md §49.8): what A10 had left refused by name is lowered and linked at its first execution, as the JVM does it.
+
+- **invokedynamic with a program's own bootstrap,** condy, `ldc` of a method type or a handle of any of the nine kinds, VarHandle's 31 access modes, pattern switches over enumeration constants, record methods from method handles. Each reference is resolved once a class; a linkage error is kept and thrown again.
+- **Every expected line is Java 26's,** run on this host with -Xverify:all: 30 programs. Three rounds with Java corrected what the text of the JVM specification had been read to say: a missing member's error has no cause; the wrong kind of an interface method is IncompatibleClassChangeError; a call site's second failure repeats class and message without the cause.
+- **Two non-author reads.** The last found five rules that no row showed and an error made again as another class; all have rows now, each failing under its mutant.
+- **A check that passed without judging:** jvm-eval's list of controls was written by hand and lacked 14 of the 40. It is compared with the source both ways now; four other core verbs have such lists (branch core-lists-1223).
+- **Checks at the tip:** jvm-eval 30 programs and 40 controls, the JVM crop's 36 fixtures with their known five, 102 calls into the frozen jar, the compile check of the namespace.
+- **Limits by name:** a bootstrap of the world's other than the known ones; the checks of a VarHandle's call type, which stage 0's own VarHandle does not make and a build of main will.
+
+Decisions CRS23-A10b-B1 to B4 are built as recommended, not ruled.
