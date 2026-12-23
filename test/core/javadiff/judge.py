@@ -18,8 +18,8 @@ def programs(f):
         if l.startswith("== "):
             k = l[3:]
             d[k] = []
-        elif k and l:
-            d[k].append(l)
+        elif l:  # (a line before the first program's is no program's: judge's fault, under None)
+            d.setdefault(k, []).append(l)
     return d
 
 
@@ -33,7 +33,7 @@ def verdict(a, b):
     threw = next((x for x in b if x.startswith("threw: ")), None)
     if threw:
         return "threw", threw[7:]
-    if b and b[-1].startswith("refused: "):
+    if b and b[-1].startswith("refused: ") and b[:-1] == a[:len(b) - 1]:  # what it answered before is java's
         return "refused", b[-1][9:]
     if a == b:
         return "equal", ""
@@ -49,6 +49,11 @@ def judge(names, want, unread, got, show):
     if lost or not names:
         bad += len(lost) or 1
         out.append("   FAULT java 26 gave no answer: %s" % (" ".join(lost[:10]) or "no programs"))
+    for side, of in [("java 26", want)] + list(got.items()):
+        for k in [k for k in of if k is None or k not in names and side != "java 26"]:
+            bad += 1
+            out.append("   FAULT %s gave lines of no program asked for%s: %r" % (side, " (%s)" % k if k else "", of[k][:1]))
+    out.append("java 26 %d lines of %d programs" % (sum(len(want.get(n) or []) for n in names), len(names)))
     why = collections.Counter((v, kind(d)) for v, d in unread.values())
     n = collections.Counter(v for v, _ in unread.values())
     bad += n["threw"]
@@ -109,9 +114,17 @@ def controls():
             "the reader crashed": (two, {"p2": ("threw", "failed :types")}, 1)}
     muts["the translator crashed on a body"] = (with_own(plain, [("p1", "java.lang.ClassCastException: x")])[0], {}, 1)
     muts["the translator refused a body"] = (with_own(plain, [("p1", "enum-switch: x")])[0], {}, 0)
+    muts["a wrong line, then refused"] = ({**plain, "p2": ["WRONG", ref]}, {}, 1)
+    muts["java's line, then refused"] = ({**plain, "p2": [want["p2"][0], ref]}, {}, 0)
+    muts["lines of a program not asked for"] = ({**plain, "p9": ["9. a"]}, {}, 1)
+    muts["a line before the first program"] = ({**plain, None: ["stray"]}, {}, 1)
+    # the reference broken: no answer for one, lines of no program
+    muts["java 26 silent on one"] = (plain, {}, 1, {**want, "p2": []})
+    muts["java 26 without one"] = (plain, {}, 1, two)
+    muts["java 26's line before the first program"] = (plain, {}, 1, {**want, None: ["stray"]})
     bad = 0
-    for k, (got, unread, faults) in muts.items():
-        f = judge(names, want, unread, {"core": got}, 0)[2]
+    for k, (got, unread, faults, *broken) in muts.items():
+        f = judge(names, broken[0] if broken else want, unread, {"core": got}, 0)[2]
         if f != faults:
             bad += 1
             print("core.kernel java-diff: FAIL the judge's control %r: %d faults, not %d" % (k, f, faults))
