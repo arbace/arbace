@@ -66,7 +66,10 @@ fail:	movl	%r13d, %edi
 	movl	$231, %eax
 	syscall
 
-	# the child: FS its block and rsp its stack seen; ping awaited by a loop of no system call, at most 100000000 times; its count, then its exit alone
+	# the child: FS its block and rsp its stack seen; ping awaited by a loop of no system call and no bound (a bound is a wall-clock guess on a
+	# processor: at load 21 on 8 cores, 10000000 turns ran out in 15 runs of 200 on arm64; and a cost on the evaluator: 100000000 turns took about 50 s
+	# of its 60 under :no-yield, past them at load 30). The evaluator lets the parent run within one budget (10000 backward branches); under
+	# :no-yield nothing does, and the run ends by the judge's timeout, 124, whatever the load. Then its count, then its exit alone
 child:	movl	$9, %ebx
 	movq	%fs:0, %rax
 	leaq	tlsblk(%rip), %rcx
@@ -77,14 +80,9 @@ child:	movl	$9, %ebx
 	jne	4f
 	movl	$1, %ebx
 4:	movq	%rbx, seen(%rip)
-	movl	$100000000, %r9d
-	movl	$9, %ebx
 1:	cmpq	$0, ping(%rip)
-	jne	2f
-	decq	%r9
-	jnz	1b
-	jmp	3f
-2:	movl	$1, %ebx
+	je	1b
+	movl	$1, %ebx
 3:	movq	%rbx, pinged(%rip)
 	call	work
 	movq	%r14, ccount(%rip)

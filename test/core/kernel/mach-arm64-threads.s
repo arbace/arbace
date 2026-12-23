@@ -87,7 +87,10 @@ fail:	mov	x0, x19
 	mov	x8, #94
 	svc	#0
 
-	// the child: TPIDR_EL0 its block and sp its stack seen; ping awaited by a loop of no system call, at most 100000000 times; its count,
+	// the child: TPIDR_EL0 its block and sp its stack seen; ping awaited by a loop of no system call and no bound (a bound is a wall-clock guess
+	// on a processor: at load 21 on 8 cores, 10000000 turns ran out in 15 runs of 200 here; and a cost on the evaluator: 100000000 turns took about
+	// 50 s of its 60 under :no-yield). The evaluator lets the parent run within one budget (10000 backward branches); under :no-yield nothing does,
+	// and the run ends by the judge's timeout, 124, whatever the load. Then its count,
 	// then its exit alone
 child:	mov	x12, #9
 	mrs	x10, tpidr_el0
@@ -103,17 +106,11 @@ child:	mov	x12, #9
 	mov	x12, #1
 4:	adrp	x9, seen
 	str	x12, [x9, :lo12:seen]
-	mov	x10, #0xe100
-	movk	x10, #0x5f5, lsl #16
-	mov	x12, #9
 	adrp	x9, ping
 	add	x9, x9, :lo12:ping
 1:	ldr	x11, [x9]
-	cbnz	x11, 2f
-	subs	x10, x10, #1
-	b.ne	1b
-	b	3f
-2:	mov	x12, #1
+	cbz	x11, 1b
+	mov	x12, #1
 3:	adrp	x9, pinged
 	str	x12, [x9, :lo12:pinged]
 	bl	work

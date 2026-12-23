@@ -80,7 +80,10 @@ fail:	mv	a0, s4
 	li	a7, 94
 	ecall
 
-	# the child: tp its block and sp its stack seen; ping awaited by a loop of no system call, at most 100000000 times; its count, then its
+	# the child: tp its block and sp its stack seen; ping awaited by a loop of no system call and no bound (a bound is a wall-clock guess on a
+	# processor: at load 21 on 8 cores, 10000000 turns ran out in 15 runs of 200 on arm64; and a cost on the evaluator: 100000000 turns took about
+	# 50 s of its 60 under :no-yield). The evaluator lets the parent run within one budget (10000 backward branches); under :no-yield nothing
+	# does, and the run ends by the judge's timeout, 124, whatever the load. Then its count, then its
 	# exit alone
 child:	li	t1, 9
 	la	t0, tlsblk
@@ -90,15 +93,10 @@ child:	li	t1, 9
 	li	t1, 1
 4:	la	t0, seen
 	sd	t1, 0(t0)
-	li	t1, 100000000
-	li	t3, 9
 	la	t0, ping
 1:	ld	t2, 0(t0)
-	bnez	t2, 2f
-	addi	t1, t1, -1
-	bnez	t1, 1b
-	j	3f
-2:	li	t3, 1
+	beqz	t2, 1b
+	li	t3, 1
 3:	la	t0, pinged
 	sd	t3, 0(t0)
 	jal	work

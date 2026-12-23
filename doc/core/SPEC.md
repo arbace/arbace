@@ -31626,9 +31626,11 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   add 1 to a shared word as often: by LR/SC, LDAXR/STLXR, or `lock cmpxchg`. The parent waits by `futex` on the word that the child's exit clears, then
   checks the counts and the child's id. Each passes on its processor: arm64 here, riscv64 by rv64i, amd64 on an amd64 host.
 - **Controls**, each failing first: the state not thread-local (`:state-shared`: the threads' cells through one state, a count wrong or the program hung),
-  the reservation kept across a yield and a switch of threads (`:resv-kept`: the shared word short, step 7; since F1 a yield that lets another thread run loses it by the switch's rule too, so the yield's own drop is seen only with it), no yield at a backward branch (`:no-yield`: the child never sees the
-  parent, step 9). The three are on `mach-riscv64-threads`; arm64's file has the last two and amd64's the last. The state shared ends there by the judge's
-  timeout, 60 seconds, so one file has it. The review's rows, each failing first: `mach-riscv64-threads-llsccall` and `mach-arm64-threads-llsccall`
+  the reservation kept across a yield and a switch of threads (`:resv-kept`: the shared word short, step 7; since F1 a yield that lets another thread run loses it by the switch's rule too, so the yield's own drop is seen only with it), no yield at a backward branch (`:no-yield`: the child, which waits for
+  ping with no bound, never lets the parent run: the judge's timeout, 124, at any load (a bound
+  of 100000000 turns, the earlier step 9, was a wall-clock guess on both sides, about 50 of the 60 s at load 21 on the evaluator and past them at load 30, and
+  10000000 turns ran out on this processor in 15 runs of 200 at load 21). The three are on `mach-riscv64-threads`; arm64's file has the last two and amd64's the last. The state shared ends there by the judge's
+  timeout, 60 seconds, so one file has it (no yield's control costs those 60 seconds in each of the three). The review's rows, each failing first: `mach-riscv64-threads-llsccall` and `mach-arm64-threads-llsccall`
   (a call between the pair; ended with 7 before F1), with the control `:switch-kept` (the reservation kept over a switch: ended with 7) on each;
   `mach-arm64-threads-einval` (a thread made: 9); `mach-arm64-threads-deadlock` and `mach-arm64-threads-oneleft` (`[:aborts "deadlock: every thread waits"]`;
   124, the judge's timeout, before F3), arm64's alone: the deadlock is crt's, the instruction set's nothing.
@@ -31653,8 +31655,10 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   2. The last thread that waits by `futex` with no deadline is a deadlock only when nothing can still raise a signal: ITIMER_REAL armed or a
      child alive make it wait as `pause` waits (crt's `waitRound`, a look every 10 ms), interrupted once a signal it does not block is pending; the
      scheduler's `pick` waits so too when every thread waits with no deadline and a child is alive. Another process's kill crt cannot see: a named
-     limit. No machine row: no machine program can arm a timer (`setitimer` is not passed on) or make a child (fork refused), so the rule is
-     crt's, for its C programs.
+     limit. No machine row, a named limit: a machine program can arm no timer and make no child. `setitimer`, `alarm` (amd64's), `timer_create`
+     and `wait4` are passed on by no instruction set's table (`machines`, `threads`, `signal-machines` in run.ae), so each traps as "a system call
+     this judge does not pass on"; `fork` and `vfork` (amd64's) trap as "a fork of the process: ci runs one", and a `clone` without CLONE_VM and
+     CLONE_THREAD, or with CLONE_VFORK, as "a clone of the process: ci runs one". The rule is crt's, for its C programs.
   3. A deferred signal (one crt delivers after a handler's return, §44.10's state 2) is raised again at its own thread, never at the process:
      `rt_tgsigqueueinfo(getpid(), gettid(), sig, its kept siginfo)` (crt's new call 297, Linux's rule: a kernel's, kill's or tkill's si_code to the
      caller itself alone, else EPERM). A kill would put it in the process's queue, where another thread that does not block it takes it. With
@@ -31665,7 +31669,12 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   4. The raise again keeps the signal's siginfo: its si_code (SI_TKILL, SI_KERNEL, SI_USER) is the kept one, never kill's SI_USER.
      `mach-arm64-sigtkill` (one thread, both signals by tkill, each handler reads si_code: -6) with `:signal-raise-kill` (ended with 6). crt gives
      a handler only si_signo, si_code and a fault's si_addr, so the code is all a siginfo carries here; sigqueue's si_value is not passed on.
-  The three rows are arm64's alone, run by this processor too (exit 0). Named limit: a signal that a thread takes while not in a system call (at
+  5. rt_tgsigqueueinfo's errors in Linux's order (do_rt_tgsigqueueinfo, a51b's reading): a tgid or tid not positive is EINVAL; then, the siginfo
+     read, a kernel's, kill's or tkill's si_code to another thread than the caller is EPERM before the thread is looked for; then a tgid not this
+     process or a tid not its thread is ESRCH. `mach-arm64-sigqueueinfo` (tid 0: EINVAL; SI_USER to a pid and tid that name nothing: EPERM;
+     SI_QUEUE's -1 to a tid that names nothing: ESRCH; SI_QUEUE's to the caller: delivered, its handler reading -1), its call passed on in a
+     program with a handler (`signal-machines`).
+  The four rows are arm64's alone, run by this processor too (exit 0). Named limit: a signal that a thread takes while not in a system call (at
   a yield of a pause-like hint) traps by its name, as any asynchronous one (§44.10).
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
