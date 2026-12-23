@@ -95,9 +95,10 @@ judge() {
   elif ! cmp -s "$c/err" "$e/err"; then v=differs why="stderr: $(cmp "$c/err" "$e/err" 2>&1 | head -1)"
   elif ! cmp -s "$c/files" "$e/files"; then v=differs why="the files left: $(diff "$c/files" "$e/files" | grep -m1 '^[<>]')"
   fi
-  [ $v = equal ] || [ $v = differs ] || [ $v = timeout ] || [ $v = faults ] || compared=0
+  # a reference counts as compared only where the comparison happened: equal or differs
+  [ $v = equal ] || [ $v = differs ] || compared=0
 }
-bad=0 n=0 first=''
+bad=0 n=0 first='' compared_case=''
 while IFS=$'\t' read -r -a f; do
   [ ${#f[@]} -ge 2 ] || continue
   case ${f[0]} in \#*) continue ;; esac
@@ -113,6 +114,7 @@ while IFS=$'\t' read -r -a f; do
   c=$w/$name/cpu e=$w/$name/flat
   judge "$c" "$e"
   [ $v = equal ] || bad=1; n=$((n + 1)); [ -n "$first" ] || first=$name
+  case $v in equal|differs) [ -n "$compared_case" ] || compared_case=$name ;; esac
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms" 2>/dev/null || echo -)" "$(cat "$e/ms")" "$compared" "$why" | tee -a "$w/rows.tsv"
 done < "$cases"
 total=$(awk -F'\t' '{s += $5} END {print s + 0}' "$w/rows.tsv" 2>/dev/null || echo 0)
@@ -120,14 +122,17 @@ echo "core-kernel asm-flat-real: $n cases, $(grep -c '^equal' "$w/rows.tsv" 2>/d
 [ "$n" -gt 0 ] || bad=1
 # a run that compared no reference judged nothing, whatever its rows say
 if [ "${total:-0}" = 0 ]; then echo "core-kernel asm-flat-real: no reference compared" >&2; bad=1; fi
-# the reference's own controls, on the first case (main's harness rule 5): its stdout with a line more, the program missing on the
-# processor's side, and with --expect the expected run missing, must each fail the judge by name
+# the reference's own controls (main's harness rule 5): its stdout with a line more, on the first case that reached the comparison (a case
+# whose evaluator faults or times out compares nothing); the program missing on the processor's side, and with --expect the expected run
+# missing, on the first case: each must fail the judge by name
 if [ -n "$first" ]; then
   cw=$w/.controls; rm -rf "$cw"; mkdir -p "$cw"
-  if [ -d "$w/$first/cpu" ]; then
-    cp -r "$w/$first/cpu" "$cw/longer"; echo "a line the program never printed" >> "$cw/longer/out"
-    judge "$cw/longer" "$w/$first/flat"
-    if [ $v = differs ]; then echo "   ok   control: the reference with a line more: $v ($why)"; else echo "   FAIL control: the reference with a line more: $v"; bad=1; fi
+  if [ -n "$compared_case" ]; then
+    cp -r "$w/$compared_case/cpu" "$cw/longer"; echo "a line the program never printed" >> "$cw/longer/out"
+    judge "$cw/longer" "$w/$compared_case/flat"
+    if [ $v = differs ]; then echo "   ok   control: the reference with a line more ($compared_case): $v ($why)"; else echo "   FAIL control: the reference with a line more ($compared_case): $v"; bad=1; fi
+  else
+    echo "   control skipped: no case reached the comparison (the reference with a line more)"
   fi
   exe=$cw/no-such-program w=$cw run cpu missing -
   judge "$cw/missing/cpu" "$w/$first/flat"
