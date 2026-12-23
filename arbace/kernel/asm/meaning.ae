@@ -114,16 +114,17 @@
 
 (defn table
   "A table's form, ready: its cells' types by name, its definitions, its rows by record in their order."
-  [{:keys [isa cells views arrays calls float unlowered defs rows]}]
+  [{:keys [isa cells views arrays calls float stack defs rows]}]
   {:isa isa :calls calls
    ;; the cells that hold how floats round, {CELL THE-DEFAULT}, and those where their exceptions accrue
    :float (merge {:mode {} :sticky []} float)
    :cells (into {} (for [[t ns] cells n ns] [n t]))
    :order (vec (mapcat second cells))
    :views (or views {})
-   ;; cells with a number each, {NAME [CELL ...]}: (nth NAME N); the cells the lowering has nothing for yet, {WHY [CELL ...]}
+   ;; cells with a number each, {NAME [CELL ...]}: (nth NAME N); an array that is a stack, {:of NAME :top CELL :full CELL}: the number of the one on top, and
+   ;; a bit for each that holds something. It grows downwards, by the array's size
    :arrays (or arrays {})
-   :unlowered (into {} (for [[why cs] unlowered c cs] [c why]))
+   :stack stack
    :defs (into {} (for [[[n & ps] body] defs] [n [(vec ps) body]]))
    :rows (reduce (fn [m [insn r]] (update m insn (fnil conj []) r)) {} (mapcat rows-of rows))})
 
@@ -309,9 +310,12 @@
                 (do (met! :static (first args) (not (zero? (long c)))) (expr env (nth args (if (zero? (long c)) 2 1))))
                 (list 'if (corner :if (first args) c) (expr env (nth args 1)) (expr env (nth args 2)))))
             (let [as (map #(argument env %1 %2) ks args)
-                  n (when (and (= 'T (first ks)) (every? '#{E} (rest ks))) (fold h (first as) (rest as)))]
+                  n (when (and (= 'T (first ks)) (every? '#{E} (rest ks))) (fold h (first as) (rest as)))
+                  ;; a number less itself, or put to itself by xor, is 0 whatever it is, one with no defined value too: a compiler's way to a register of 0
+                  none? (and ('#{xor sub} h) (= (second as) (nth as 2)) (not (effect? (second as))))]
               (cond (and n ('#{eq ne lt le gt ge} h)) (do (met! :static e (not (zero? (long n)))) n)
                     n n
+                    none? (if (= 128 (long (first (types (first as))))) '(wide u64 0) 0)
                     :else (watched h e (apply list h as))))))
         :else (refuse :word "no expression: " (k/pr-data e))))
     :else (refuse :word "no expression: " (k/pr-data e))))
@@ -462,7 +466,9 @@
         (str "view " v ": " (k/pr-data x)))
       (for [[n cs] (:arrays t) :when (not (and (vector? cs) (seq cs) (every? #(contains? (:cells t) %) cs) (apply = (map (:cells t) cs)) (not (contains? (:cells t) n))))]
         (str "array " n ": " (k/pr-data cs)))
-      (for [c (keys (:unlowered t)) :when (not (contains? (:cells t) c))] (str ":unlowered: " c " is no cell"))
+      (when-let [{:keys [of top full]} (:stack t)]
+        (concat (when-not (contains? (:arrays t) of) [(str ":stack: " of " is no array")])
+                (for [c [top full] :when (not (contains? (:cells t) c))] (str ":stack: " c " is no cell"))))
       (for [n (keys (:defs t)) :when (or (expressions n) (statements n) ('#{let set undef when while seq case bits bitmask width same cell exc round prec nth} n))]
         (str "definition " n ": a word already"))
       (mapcat
