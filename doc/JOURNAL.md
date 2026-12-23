@@ -2118,3 +2118,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged once for both and for judge-audit-1223's controls:** the whole native sample on this processor with both in: 56 of 56 units native, 388 judged, 0 failed, 54 minutes; the compile check of the three native namespaces: 0 failed; flat-build's packages are now one list for the build, the check's identity and the test's made-up tree.
 - **Two tests that were red unseen are cured:** managed-wasm's help printed 16 of its 21 lines; pipefail-grep-core-test read a part of go-run that had moved into a function.
 - **Owed:** the native sample on arm64 with both in, by the Mac, with its next landing.
+
+## 2026-12-23 15:30 UTC: Threads that wait in a loop without a call let the others run in native code too (atomic-spin-1223)
+
+- **The fault:** a C program that spins on an atomic value until another thread or a signal's handler sets it, with no call in the loop, ended on every road but one: the core's emitted native code never let the other thread run, and hung. Found by reading on the Mac.
+- **The cure:** the native code already pauses after 16,384 turns of a loop, for Go's garbage collector; that pause now counts those turns against the thread's budget, as the interpreter counts its own, so another thread or a timer's handler gets its turn after as many turns on both roads.
+- **Judged:** nine waiting programs (an atomic load, a lock, a weak compare-and-swap, a ticket lock, three threads, a futex, a signal, a signal inside a called frame), each on the evaluator and in native code; each program that needs the count also with it off, where it must end by a fault that names the spin instead of a timeout. 32 judged, 0 failed, on arm64 (the Mac) and on this processor at the join with main.
+- **Found at the landing:** the rows build a C program, and a fresh checkout has no copy of musl's forms: the sample now makes and holds it first; the gate's step names the file that builds the program among its inputs.
+- **Read by a non-author**, who asked for the control on both roads and for the called frame's case; both were built.
