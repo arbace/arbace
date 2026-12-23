@@ -23,6 +23,9 @@
     :wind (fn [attrs [b t a]] ...)  :thunk (fn [attrs f]) :force (fn [attrs e])
     :prompt, :capture-k, :abort, :abort-resume, :resume   the general control operations (§32.5)
     :own (fn [op exprs])            an operation (its :attrs, its :operand-attrs) of the crop's own representation: [FORM CLASS], or nil (the table's then)
+    :in-order? (fn [op])            whether the target's form of an operation (own's, or its :op's when it gives take-args the operation)
+                                    evaluates its operands in their order with nothing of its own ahead of them; nil: every one does
+                                    (take-args, §32.50)
     :void                           a statement's value (a loop's)
 
   and, for a crop whose values have representations (§32.32), under :frames:
@@ -277,10 +280,15 @@
   "The expressions of operands VS: [STATEMENTS EXPRS CLASS ENV]. A pending operand is written in place when that keeps the unit's
   order: the ordered pending values taken are the last ones, in the operands' order, no read of what may change before a call in
   one Go expression (Go leaves that order open). MODE :value, the expressions go in a value; :now, a statement of its own; :cross,
-  O is a control point, its operands' calls bound before it (its frame is pushed first) when BIND-CALLS?."
+  O is a control point, its operands' calls bound before it (its frame is pushed first) when BIND-CALLS?. Go orders the calls of
+  one expression by their place in its text, and nothing else beside them, so a form that writes an operand or a check of its own
+  ahead of an earlier operand (operation O, which the target's :in-order? says is not in order: a callee looked up before the
+  arguments, a condition tested first) has its operands' calls and reads bound first, in their order, whenever one is a call
+  (§32.50; wasm-diff-1223's fault 2)."
   ([env vs mode] (take-args env vs mode nil false))
   ([env vs mode o bind-calls?]
-   (let [cls #(:cls (val-of env %))
+   (let [bind-calls? (or bind-calls? (boolean (when-let [in-order? (and o (:in-order? *t*))] (not (in-order? o)))))
+         cls #(:cls (val-of env %))
          ordered? #(contains? #{:read :call} (cls %))
          pend (set (:pend env))
          mine (set (filter pend vs))
@@ -877,7 +885,7 @@
   (when-let [own (:own *t*)]
     (let [o (assoc o :operand-attrs (mapv #(:attrs (def-of %)) (:args o)))]
       (when (own o (vec (repeat (count (:args o)) 'nil)))
-        (let [[ss es c env] (take-args env (:args o) :value) [e cls] (own o es)]
+        (let [[ss es c env] (take-args env (:args o) :value o false) [e cls] (own o es)]
           [ss e (worst [cls c]) env])))))
 
 (defn- letrec-cells

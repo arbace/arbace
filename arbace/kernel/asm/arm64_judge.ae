@@ -88,7 +88,7 @@
 (defn- registers [ty] (vec (remove #{'X28 'W28} (map symbol (get (:regclasses (d/table)) (class-of ty))))))
 
 (def ^:private memory-records
-  #"^(LDR|STR|LDUR|STUR|LDP|STP|LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS)")
+  #"^(LDR|STR|LDUR|STUR|LDP|STP|LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS|LD1i8$)")
 (defn- memory? [insn] (and (re-find memory-records insn) (not (re-find #"l$" insn))))
 (defn- literal? [insn] (boolean (re-find #"^(LDR(W|X|SW|S|D|Q)|PRFM)l$" insn)))
 (defn- to-place?
@@ -836,6 +836,26 @@
      ["ushll2-low" "ushll2 widening the lower half" ["USHLLv8i16_shift"]
       #(replaced % "USHLLv8i16_shift" '[set d] '(set d (join (shl u64 (spread16 (shr u64 (lo n) 32)) k) (shl u64 (spread16 (cv u32 (lo n))) k)))) nil]
      ["cmlt-top" "cmlt of 2d giving the sign bit alone" ["CMLTv2i64rz"] #(replaced % "CMLTv2i64rz" '[set d] '(set d (join (shr u64 (hi n) 63) (shr u64 (lo n) 63)))) nil]
+     ;; the rows of Lua's interpreter (CRS23 mach-real-arm64): sshll's sign, saddw's sign, ld1's lane, zip1's order, cmtst's test, fcvtms's way
+     ["sshll8-zero" "sshll of 8b widening without the sign" ["SSHLLv8i8_shift"]
+      #(replaced % "SSHLLv8i8_shift" '[set d] '(set d (join (shl16 (spread8 (shr u64 n 32)) k) (shl16 (spread8 (cv u32 n)) k)))) nil]
+     ["saddw-zero" "saddw of 4h adding the halves without their sign" ["SADDWv4i16_v4i32"]
+      #(replaced % "SADDWv4i16_v4i32" '[set d] '(set d (join (ladd 0x8000000080000000 (hi n) (spread16 (shr u64 m 32))) (ladd 0x8000000080000000 (lo n) (spread16 (cv u32 m)))))) nil]
+     ["ld1-lane0" "ld1 of a byte into lane 0 whatever the index" ["LD1i8"]
+      #(replaced % "LD1i8" '[set d] '(set d (lane-set q 8 0xff 0 v))) nil]
+     ["zip1-swapped" "zip1 of 2d with Rm's lane below" ["ZIP1v2i64"] #(replaced % "ZIP1v2i64" '[set d] '(set d (join (lo n) (lo m)))) nil]
+     ["cmtst-eq" "cmtst setting a lane where the two are equal" ["CMTSTv8i8"]
+      #(replaced % "CMTSTv8i8" '[set d] '(set d (nz8 (not u64 (xor u64 n m))))) nil]
+     ["fcvtms-trunc" "fcvtms toward zero, not down" ["FCVTMSUXDr"]
+      #(replaced % "FCVTMSUXDr" '[set d] '(set d (if (nan? F a) 0 (to-int F T (trunc F U a) hi lo mx mn)))) nil]
+     ;; the rows of zlib and memrchr (CRS23 mach-real-arm64): uqsub's floor, uqxtn's saturation, zip2's half, tbl's index past the table
+     ["uqsub-wrap" "uqsub of 4h wrapping, not held at 0" ["UQSUBv4i16"] #(replaced % "UQSUBv4i16" '[set d] '(set d (lsub 0x8000800080008000 n m))) nil]
+     ["uqxtn-trunc" "uqxtn of 4s truncating, not saturating" ["UQXTNv4i16"]
+      #(replaced % "UQXTNv4i16" '[set d] '(set d (or u64 (even16 (lo n)) (shl u64 (even16 (hi n)) 32)))) nil]
+     ["zip2-low" "zip2 of 16b from the low halves" ["ZIP2v16i8"]
+      #(replaced % "ZIP2v16i8" '[set d] '(set d (join (zip8 (shr u64 (lo n) 32) (shr u64 (lo m) 32)) (zip8 (lo n) (lo m))))) nil]
+     ["tbl-wrap" "tbl taking an index modulo 16, not 0 past the table" ["TBLv16i8One"]
+      #(replaced % "TBLv16i8One" '[set d] '(set d (join (tbl8 t (and u64 (hi i) 0x0f0f0f0f0f0f0f0f)) (tbl8 t (and u64 (lo i) 0x0f0f0f0f0f0f0f0f))))) nil]
      ["uzp1-sources" "uzp1 with Rn's lanes in the upper half" ["UZP1v8i16"]
       #(replaced % "UZP1v8i16" '[set d] '(set d (join (or u64 (even16 (lo n)) (shl u64 (even16 (hi n)) 32)) (or u64 (even16 (lo m)) (shl u64 (even16 (hi m)) 32))))) nil]
      ["dup-2s-low" "dup of a W to 2s filling lane 0 alone" ["DUPv2i32gpr"] #(replaced % "DUPv2i32gpr" '[set d] '(set d (cv u32 n))) nil]
