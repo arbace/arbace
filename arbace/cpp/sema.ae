@@ -10328,6 +10328,11 @@
       {:rank 0}
       ;; (cpp-decl2: a designated list converts to an aggregate its designators name members of, [over.ics.list]/2)
       (and (= :init-list (:op e)) (:desigs e) (not (desig-convertible? e pt))) nil
+      ;; (cpp-diff-1223, the code generator: a function's name binds a reference to its type itself, an identity, the lvalue
+      ;; reference before the rvalue one, [over.ics.ref]/1 with [over.ics.rank]/3.2.4: `f(T &&)` before `f(bool)` for f(fp))
+      (and (not (checking?)) (= :fnset (:op e)) (empty? (:tmpls e)) (#{:ref :rref} (:k p)) (abi/fn? (abi/unq pt)))
+      (when (some #(let [t (unspelled-fn (abi/unq pt)) g (unspelled-fn (:ty (fnd %)))] (or (= t g) (and (:nx g) (not (:nx t)) (= t (dissoc g :nx))))) (:fns e))
+        {:rank 0 :sub (if (= :rref (:k p)) 1 -1)})
       ;; an overload set converts to a pointer to function only ([over.over]; G5: std::endl among operator<<'s candidates)
       (and (= :fnset (:op e)) (not (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt)))))) nil
       ;; (queue 423: a braced list for a reference to a class, [over.ics.list]/9 with [dcl.init.list]/3.10: one element of a
@@ -12214,7 +12219,13 @@
                     (cx-access! ctx id (:name (abi/cls id)) :public c nil))))
               ;; (cpp-read-indep: the trivial copy's constructor named for class-init's access check, cx-ctor-access!'s :cx-ctor:
               ;; a private defaulted copy constructor, cpp0x/defaulted28.C's `f(a)` through the ellipsis)
-              (cond-> {:i :copy :e (first args) :cls id} (and (checking?) (not @#'*unevaluated*)) (assoc :cx-ctor fid)))
+              ;; (cpp-diff-1223: a derived class's object copied from its base subobject, wherever that is: the bytes had been the
+              ;; object's first, `A a(d)` of `struct D : X, A` reading X)
+              (cond-> {:i :copy :cls id
+                       :e (let [x (first args) c (class-id (:ty x))]
+                            (if (and c (not= c id) (abi/derived-from? c id))
+                              {:op :base-lv :e x :to id :ty (assoc {:k :class :id id} :c (:c (:ty x))) :cat (:cat x)}
+                              x))} (and (checking?) (not @#'*unevaluated*)) (assoc :cx-ctor fid)))
           ;; an immediate function's constructor of an empty class: evaluated, nothing at run time ([expr.const]/16;
           ;; G5: <compare>'s __cmp_cat::__unspec)
           (and (:consteval f) (abi/empty-class? id) (not (and (cx-p2564?) (cx-main-fn? f)))) {:i :none}
@@ -12383,6 +12394,16 @@
                          items)]
         (throw (ex-info (str "codegen: initializer for '" (:name (abi/cls (:id u))) "' must be brace-enclosed")
                         {:codegen/refused :init :cx/node {:range {:begin (:list-end src) :end (:list-end src)}}}))))))
+
+(defn- derived-item
+  "The one item of the list `src` (of a list's one list) when it is an object of a class derived from `u`'s, or nil."
+  [u src]
+  (let [src (update src :items (fn [is] (remove #(= :default-init (:op %)) is))) ; (the parser's, of the members left out)
+        x (first (:items src)) x (if (and (= 1 (count (:items src))) (= :init-list (:op x))) (first (:items x)) x)
+        one? (fn [l] (and (= 1 (count (:items l))) (empty? (:desigs l))))]
+    (when (and (one? src) (or (not= :init-list (:op (first (:items src)))) (one? (first (:items src))))
+               (map? x) (not= :init-list (:op x)) (map? (:ty x)) (class-id (:ty x)) (not= (class-id (:ty x)) (:id u)) (abi/derived-from? (class-id (:ty x)) (:id u)))
+      x)))
 
 (defn- brace-elide
   "The braced list `src` for the aggregate `u` with its elided braces restored (fully braced), when some are elided."
@@ -12809,6 +12830,10 @@
                         (vec (map-indexed one items)))
                ;; (queue 569: a VLA's elements past the list's value-initialized too, its bound known when it is evaluated)
                :fill (when (or (and (:n tu) (< (count items) (long (:n tu)))) (:vla tu)) (init-for el nil ctx :value)) :n (:n tu)})))
+        ;; (cpp-diff-1223, the code generator: an aggregate from a list of one object of a class derived from it copies that object,
+        ;; [dcl.init.list]/3.2, the parser's restored braces around it dropped)
+        (and (not (checking?)) (abi/class? tu) (aggregate? tu) (derived-item tu src))
+        (init-for t (derived-item tu src) ctx :copy)
         (and (abi/class? tu) (aggregate? tu))
         (let [c (abi/cls (:id tu))
               items (:items (brace-elide tu src))
@@ -19637,7 +19662,10 @@
                                                               {:codegen/refused :decomp :cx/node d}))
                                               :else nil)))))
                                   r (if member?
-                                      (analyze ctx {:kind "CallExpr" :inner [{:kind "MemberExpr" :name "get" :isArrow false :_wn true :explicitTemplateArgs [(str i)] :inner [ref]}]})
+                                      (analyze ctx {:kind "CallExpr" :inner [{:kind "MemberExpr" :name "get" :isArrow false :_wn true :explicitTemplateArgs [(str i)]
+                                                                                 ;; (cpp-diff-1223: e an xvalue for the member get too, [dcl.struct.bind]/7:
+                                                                                 ;; `auto &&[a, b] = T();` calls get() &&)
+                                                                                 :inner [(if (checking?) ref (typed-node ev))]}]})
                                       (analyze-call ctx (analyze ctx {:kind "DeclRefExpr" :referencedDecl {:name "get"} :_wn true :explicitTemplateArgs [(str i)]}) [ev]))
                                   bt (if (= :lv (:cat r)) (abi/lref (abi/non-ref (:ty r))) (abi/rref (abi/unq (abi/non-ref (:ty r)))))
                                   bid (next-id)]
