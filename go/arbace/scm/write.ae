@@ -1,5 +1,5 @@
 ;; si's runtime: the printer, write and display of every value as Chez Scheme 10.3.0 prints it (in its
-;; R6RS mode, as the test suites run it: quote forms are not abbreviated, (quote x) stays so). Strings
+;; R6RS mode, as the test suites run it: write never abbreviates a quote form, (quote x) stays so; display does, quoteAbbrev). Strings
 ;; escape \a \b \t \n \v \f \r, " and \, and \xHEX; for the other controls, 127, U+85 and U+2028;
 ;; characters are named (#\nul #\alarm ... #\space #\delete) or #\xHEX for those same controls, else
 ;; themselves; symbols escape what is no identifier character as \xHEX; (peculiar ones: + - ... and
@@ -10,6 +10,25 @@
 
 (go/file "write.go"
   :imports [[fmt "fmt"] [big "math/big"] [strconv "strconv"] [strings "strings"]])
+
+(go/func quoteAbbrev "quoteAbbrev is display's abbreviation of x (Chez's display and format's ~a, scheme-display-1223's display-probe.chez): a proper list of two elements whose first is quote, quasiquote, unquote, unquote-splicing, syntax, quasisyntax, unsyntax or unsyntax-splicing is its prefix and the second element; write and ~s never abbreviate.\n"
+  [^{:tag (* Pair)} x] :results [string any bool]
+  (let [(values s ok) (assert (* Symbol) (.-Car x))]
+    (when (or (not ok) (.-Gensym s))
+      (return "" nil false))
+    (let [(values rest ok2) (assert (* Pair) (.-Cdr x))]
+      (when (or (not ok2) (!= (.-Cdr rest) (conv any Null)))
+        (return "" nil false))
+      (switch (.-Name s)
+        (case ["quote"] (return "'" (.-Car rest) true))
+        (case ["quasiquote"] (return "`" (.-Car rest) true))
+        (case ["unquote"] (return "," (.-Car rest) true))
+        (case ["unquote-splicing"] (return ",@" (.-Car rest) true))
+        (case ["syntax"] (return "#'" (.-Car rest) true))
+        (case ["quasisyntax"] (return "#`" (.-Car rest) true))
+        (case ["unsyntax"] (return "#," (.-Car rest) true))
+        (case ["unsyntax-splicing"] (return "#,@" (.-Car rest) true)))
+      (return "" nil false))))
 
 (go/func WriteTo "WriteTo writes v to b as write does (display: as display does).\n"
   [^{:tag (* strings/Builder)} b ^any v ^bool display]
@@ -28,6 +47,12 @@
             :else (writeSymbol b (.-Name x))))
     (case [(* Special)] (.WriteString b (.-Name x)))
     (case [(* Pair)]
+      (when display
+        (let [(values pre e ok) (quoteAbbrev x)]
+          (when ok
+            (.WriteString b pre)
+            (WriteTo b e display)
+            (return))))
       (.WriteString b "(")
       (WriteTo b (.-Car x) display)
       (let [^any t (.-Cdr x)]
@@ -54,6 +79,20 @@
       (range [i e (.-B x)]
         (when (> i 0) (.WriteString b " "))
         (.WriteString b (strconv/Itoa (conv int e))))
+      (.WriteString b ")"))
+    (case [(* Fxvector)]
+      ;; Chez's #vfx( (6.ms's print-vector-length mats, print-vector-length #f)
+      (.WriteString b "#vfx(")
+      (range [i e (.-V x)]
+        (when (> i 0) (.WriteString b " "))
+        (.WriteString b (strconv/FormatInt e 10)))
+      (.WriteString b ")"))
+    (case [(* Flvector)]
+      ;; Chez's #vfl( (scheme-display-1223, flvector-probe.chez), each element as write writes a flonum
+      (.WriteString b "#vfl(")
+      (range [i e (.-V x)]
+        (when (> i 0) (.WriteString b " "))
+        (.WriteString b (NumberToString e 10)))
       (.WriteString b ")"))
     (case [(* Values)]
       (range [i e (.-V x)]

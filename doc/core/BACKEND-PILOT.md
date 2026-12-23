@@ -3161,6 +3161,18 @@ which is such a mapping; but the census's programs hide the larger case, since t
 - After every call's step, the only one that can unmap, each window's slab is looked up again; one that was unmapped, split or
   replaced gives its window back to its first slab (`set`).
 
+- **Wherever other code may have run** (native-yield-1223). Besides a call's step, two places let another thread or a signal's
+  handler run: a poll's yield (while a second thread runs or a timer is armed), and the step of a load or a store whose fault
+  has a handler that returns. One rule holds for all three. Before, `publish` leaves the thread as the evaluator needs it: the
+  innermost frame, the C stack's pointer, the arena's top, and the depth with the chain's native frames counted. After, `again`
+  sets the windows when crt's `Mem.Gen` is not the one they were set at, and ends native calls if a thread was started. Every
+  place of crt that changes a slab moves `Gen` (Map, Reserve, MapFile, Unmap, Protect, Brk, Rodata, Seal, Unseal). Until then a
+  yield did neither, and a load's or a store's step kept the windows: a loop went on over memory that had been unmapped,
+  protected or (brk past the heap's capacity) moved, a flag set there was never seen, a store into a read-only page landed; and
+  a handler's native calls and frame lay over those of the function it interrupted, a crash or its locals overwritten.
+  `native-sample --only yield` (native-yield.c): 22 cases, two images each, as the evaluator, and for each part left out
+  (`--native-yield-state gen`, `sp`, `top`, `depth`, `arena`) a case that needs it.
+
 Which slabs the windows cover changes only which accesses step, never what one gives. No instruction changed.
 
 ### 25.4 What it gives (amd64)

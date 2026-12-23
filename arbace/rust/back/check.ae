@@ -193,7 +193,11 @@
         ;; body's callee the record lacks) is left out, and its native callers replaced in turn (they alone call it); each a
         ;; line of DIR/NAME.codegen-fallback.txt (SYMBOL's name, record|dropped, why); any other body's refusal is the module's
         bodies (filter #(= :body (:form %)) (:bodies all))
-        native-b? (fn [b] (= "arbace-native-core" (:phase b)))
+        ;; rust-diff-1223: RF_OWN_FALLBACK=1 (bin/rust-front rust-diff), the program's own bodies too, each a line of the file, so
+        ;; that one refusal by name costs its body and not the program's other cases
+        native-b? (if (System/getenv "RF_OWN_FALLBACK")
+                    (fn [b] (str/starts-with? (str (:phase b)) "arbace-"))
+                    (fn [b] (= "arbace-native-core" (:phase b))))
         ;; (queue 600g: over the blocks codegen-fn emits, the mono-reachable ones (cg/rpo's const-switch-bits), as the plan's
         ;; closure collects their callees alone (ab7f87f09's mono-reachable-blocks): slice::Iter::next's `if T::IS_ZST` arm calls
         ;; addr and without_provenance, which no body defines and codegen never emits for a sized T, and its body fell back)
@@ -238,6 +242,15 @@
                                       r)
                                     b))
                                 bodies))))
+        ;; (rust-diff-1223: and what a record's body calls that the front did not collect, its own caller of it refused)
+        bodies (if-not (System/getenv "RF_OWN_FALLBACK")
+                 bodies
+                 (let [f (java.io.File. (str dir "/" n ".record.edn"))
+                       rec (if (.exists f) (into {} (for [b (:bodies (mir/read-all (slurp f))) :when (and (= :body (:form b)) (:symbol b))] [(:symbol b) b])) {})]
+                   (loop [bodies (vec bodies) have (set (keep :symbol bodies)) todo bodies]
+                     (let [more (vec (distinct (for [b todo c (callee-syms b) :when (and (not (have c)) (contains? rec c))] c)))
+                           new (mapv rec more)]
+                       (if (empty? new) bodies (recur (into bodies new) (into have more) new))))))
         fns (try (doall (concat (map (fn [b] (cg/codegen-fn b lt gl)) bodies) (when wrapper [wrapper])))
                  (catch Throwable e [:unsupported (or (:codegen/unsupported (ex-data e)) (.getMessage e))]))
         ;; queue 828's fix round (H2): a static of the crate no body's allocation defines, refused by its name

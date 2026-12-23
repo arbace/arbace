@@ -405,12 +405,25 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Patterns (pat.rs)
 
+(defn- const-res? "Whether resolution R is a constant's" [r]
+  (and (#{'def 'local-def} (first r)) (boolean (re-matches #"(Assoc)?Const( \{.*\})?" (str (second r))))))
+
 (defn- const-like? [rs]
   (some (fn [r] (and (#{'def 'local-def} (first r))
                      (let [k (str (second r))] (or (str/starts-with? k "Ctor(") (= k "Const") (= k "AssocConst") (= k "Static")
                                                 ;; RF13e: DefKind::Const as rustc 1.99 prints it (`Const { is_type_const: false }`)
                                                 (str/starts-with? k "Const {") (str/starts-with? k "AssocConst {")))))
         rs))
+
+(defn- path-kind
+  "A value path's expression, its kind and parts: a qualified path's (Q its AST), a type-relative one's, else a path's"
+  [q p]
+  (if (some-val q)
+    {:kind :qpath :qself (lower-ty (fv (some-val q) :ty)) :path (lower-path p) :position (fv (some-val q) :position)}
+    (let [lp (lower-path p) segs (:segs lp)]
+      (if (and (> (count segs) 1) (seq *res*) (nil? (:res lp)) (some :args (butlast segs)))
+        {:kind :type-relative :qself {:node :ty :kind :path :path (assoc lp :segs (vec (butlast segs)))} :seg (peek segs)}
+        {:kind :path :path lp}))))
 
 (defn lower-pat [p]
   (let [k (fv p :kind) sp (span-of p)]
@@ -427,7 +440,9 @@
           Ident (let [[_ bm id sub] k
                       name (id-name id)]
                   (if (and (nil? (some-val sub)) (const-like? (res-at sp)) (= bm '(BindingMode No Not)))
-                    {:kind :path :path {:segs [{:ident name}] :res (res-at sp) :span sp}}
+                    (let [path {:segs [{:ident name}] :res (res-at sp) :span sp}]
+                      (cond-> {:kind :path :path path}
+                        (some const-res? (:res path)) (assoc :value (node {:node :expr :attrs [] :kind :path :path path :span sp}))))
                     {:kind :binding :name name
                      :by-ref (let [r (second bm)] (when (and (seq? r) (= 'Yes (first r))) (if (= 'Mut (last r)) :mut :not)))
                      :mutbl (= 'Mut (nth bm 2))
@@ -438,7 +453,12 @@
                     :fields (mapv (fn [f] {:ident (id-name (fv f :ident)) :pat (lower-pat (fv f :pat)) :shorthand (fv f :is_shorthand)
                                            :span (span-of f)}) fields)
                     :rest (and rest (not= 'None rest))})
-          Path (let [[_ q pth] k] {:kind :path :path (lower-path pth)})
+          ;; rust-diff-1223: a path that is or may be a constant (`<u8 as Tr>::K`, whose type the pattern lost; `P::A`) keeps itself as an
+          ;; expression, :value, its type and its constant the expression's
+          Path (let [[_ q pth] k lp (lower-path pth)]
+                 (cond-> {:kind :path :path lp}
+                   (or (some-val q) (nil? (:res lp)) (some const-res? (:res lp)))
+                   (assoc :value (node (assoc (path-kind q pth) :node :expr :attrs [] :span sp)))))
           Tuple {:kind :tuple :pats (mapv lower-pat (second k))}
           Or {:kind :or :pats (mapv lower-pat (second k))}
           Ref {:kind :ref :pat (lower-pat (second k)) :mutbl (= 'Mut (last k))}
@@ -518,12 +538,7 @@
                                  (<= (compare [(sp 0) (sp 1)] [(is 0) (is 1)]) 0) (>= (compare [(sp 2) (sp 3)] [(is 2) (is 3)]) 0))]
               (cond-> (update inner :attrs into attrs) contains? (assoc :span sp)))
       Path (let [[_ q p] k]
-             (if (some-val q)
-               (ex {:kind :qpath :qself (lower-ty (fv (some-val q) :ty)) :path (lower-path p) :position (fv (some-val q) :position)})
-               (let [lp (lower-path p) segs (:segs lp)]
-                 (if (and (> (count segs) 1) (seq *res*) (nil? (:res lp)) (some :args (butlast segs)))
-                   (ex {:kind :type-relative :qself {:node :ty :kind :path :path (assoc lp :segs (vec (butlast segs)))} :seg (peek segs)})
-                   (ex {:kind :path :path lp})))))
+             (ex (path-kind q p)))
       Lit (ex {:kind :lit :lit (lower-lit (second k))})
       Call (ex {:kind :call :func (lower-expr (second k)) :args (mapv lower-expr (nth k 2))})
       MethodCall (let [m (second k)]
