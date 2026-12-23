@@ -33862,3 +33862,44 @@ Decisions, built as recommended, not ruled: **CD-1** the oracle is gcc at three 
 generator's; **CD-2** the kept set is text and not seeds, since a change of the generator changes a seed's program; **CD-3** the
 wide run is no step of any tier; **CD-4** an element's address by an index that is no constant below the length is printed by c2r as an
 offset from the first element's, for every such index: whether one can reach the length is not asked.
+
+## 51. Random C++ programs over the core's roads (cpp-diff-1223)
+
+§50's question asked of C++, where the front end decides more than the back ends do: which overload, which conversion, which
+constructor and when each destructor. A road here is an IR and what runs it: the crop's own front end's (`own`) or the pinned
+clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the unit's evaluator (`eval`) or the native emitter
+(`native`). `own-host`, our IR compiled by the pinned clang, is no road of the core: it judges the front end alone, cheaply.
+
+- **The generator** (`test/core/diff/gen_cpp.py`; ours): a seed is a program whose behaviour the standard defines and specifies, its
+  events (each constructor, destructor, chosen overload and value) folded into a checksum a line. Fifteen families: life (objects,
+  temporaries, guaranteed elision), eh, virt, mptr, tmpl, ovl, conv, cexpr (one computation as a constant and at run time), lambda,
+  bind, inits, order (C++17's), ops, statics, mix. `gaps` in it names what the front end refuses by name, made in few programs.
+- **The oracle**: g++ 15.2.0 at -O0, -O2 and under `-fsanitize=undefined`, and clang at -O0, must agree and end with 0; else the program
+  is dropped and counted. Each refusal is by the program, not by the file it was bundled in.
+- **The wide run, by hand** (`bin/core-kernel cpp-diff`): judged as §50's, with its two controls. `--prepare` does the light half (g++'s
+  answers and the IRs), `--resume` the roads' half, so that a ticket of the big-job lock holds the second alone.
+- **The kept check** (`bin/core-kernel cpp-diff --kept`, the step `core-kernel-cpp-diff`): `test/cpp/codegen/core-kept.cpp`, small programs
+  that each found a fault, against `cpp-diff-kept.gxx` on ci, the evaluator and the native emitter, and a control a road. Its module
+  `cpp-diff-kept.ll` is recorded (`--record`) and carries the digest of the forms it was printed from, which must be the sample's in
+  `forms.sha256`: a change of the front end that `bin/cppi codegen-gen` sees makes the module stale by name.
+- **What the front end owes C++**, stated once since each was wrong somewhere, and silently: a requirement whose expression is
+  ill-formed is false, so every rule that only refuses is there a rule of values (`requirements.cpp`); a conversion is ranked with
+  what follows the function that makes it, and a reference bound to its result by [over.ics.rank]/3 too (`conversion-ranks.cpp`); the
+  members built before a constructor throws are destroyed, a delegating constructor's object whole (`partial-objects.cpp`); a
+  template's deduced arguments, a lambda's copies and a binding's type keep their qualifiers (`deduced-arguments.cpp`,
+  `lambda-copies.cpp`, `bindings-unions.cpp`).
+
+Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
+constexpr object of a class read as a constant; a goto out of a scope with destructors; template parameters of class type and `auto`
+ones; init-capture packs; a class object converted to a pointer in `s[1]`; a partial specialization `U<T[N]>` of an array of unknown
+bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
+`std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1).
+
+**One limit is silent.** A requirement about the built-in operators of pointers is satisfied where it must not be: assignment, `-`, `<`
+and `==` of pointers to unrelated types, arithmetic on `void *`, `.*` and `->*` of any operands, and casts between pointers and
+arithmetic types. `requires { p = q; }` answers true, and `if constexpr` takes the wrong branch.
+
+Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
+other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
+elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load
+than the three roads to run; **CPD-4** the wide run is no step of any tier.
