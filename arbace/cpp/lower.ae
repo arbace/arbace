@@ -32,6 +32,7 @@
 (def ^:dynamic *attr-groups* nil)
 (def ^:dynamic *typeids* nil)   ; atom: {typeinfo-name-or-null id}
 (def ^:dynamic *fn* nil)        ; the function being lowered: atom of its state
+(def ^:dynamic *addressed* nil) ; ci-call-types-1223: the names of the module's defined functions whose address is taken (addressed-fns)
 ;; LL6: the lowering for ci (llvmi binds *ci* true, arbace.llvm.run; C++'s lowering for gcc leaves it false), where the C differs:
 ;; - a va_list: the lowered C's own __builtin_va_list in the IR's va_list memory, as natively: gcc's SysV va_list is the IR's
 ;;   { i32, i32, ptr, ptr }, and so is ci's since after-tag 276 (doc/c/SPEC.md §7.9: its va_start writes gp_offset 48 and
@@ -1549,6 +1550,27 @@
                         (for [x (nnext b) :when (not (str/starts-with? (name (first x)) "dbg_"))]
                           (if (= (first x) '=) (list '= (second x) (strip (nth x 2))) (strip x)))))))
 
+(defn- addressed-fns
+  "ci-call-types-1223: the names of the functions the module defines whose address it takes: every reference but a call's callee
+  (a call through a pointer, a callback given to the library, an alias, an initializer)."
+  [forms]
+  (let [defined (set (for [f forms :when (= 'llvm/define (first f))] (gname-str (second f))))
+        acc (java.util.HashSet.)
+        walk (fn walk [x]
+               (cond
+                 (or (and (symbol? x) (= "g" (namespace x))) (and (seq? x) (= 'g (first x)) (string? (second x))))
+                 (let [s (gname-str x)] (when (defined s) (.add acc s)))
+                 (and (seq? x) ('#{call invoke} (first x))) (do (walk (second x)) (run! walk (drop 3 x)))
+                 (map? x) (run! walk (vals x))
+                 (coll? x) (run! walk x)
+                 :else nil))]
+    (doseq [f forms]
+      (case (first f)
+        llvm/define (run! walk (drop 4 f))
+        llvm/declare nil
+        (walk (drop 2 f))))
+    (set acc)))
+
 (defn- lower-define
   "A define's C function definition."
   [f info]
@@ -1616,7 +1638,17 @@
                (for [[_ ps] (:phis @state) [r t _] ps] (list 'c/var (with-meta (symbol (str r "$p")) {:tag (ctype t)})))
                (when-not (= rt 'void) [(list 'c/var (with-meta 'cx$z {:tag (ctype rt)}) '(init))])
                (when dyn [(list 'c/var (with-meta 'cx$dyn {:tag '(* void)}) '(conv (* void) 0))]))
-        pvec (let [cs (mapv :c params)] (cond-> (if (empty? cs) (if (some #{'&} ps) [] ['void]) cs) (some #{'&} ps) (conj '&)))]
+        pvec (let [cs (mapv :c params)] (cond-> (if (empty? cs) (if (some #{'&} ps) [] ['void]) cs) (some #{'&} ps) (conj '&)))
+        ;; ci-call-types-1223 (built as recommended by main, 2026-12-23, not ruled by the user): a function whose address is taken
+        ;; may be called through a pointer of another declaration (the library's int for the IR's unsigned i32), which ci's call
+        ;; cannot see: it reads its i32 parameters at their width at entry, as the ABI's callee does (ci narrows i8 and i16 itself)
+        body (if (and *ci* (contains? *addressed* (gname-str (second f))))
+               (into (vec (for [[p q] (map vector (remove #{'&} ps) params)
+                                :when (and (= 'i32 (first p)) (not (:byval q)))
+                                :let [s (vary-meta (:c q) (constantly nil))]]
+                            (list 'set! s (list 'bit-and s (int-lit 0xffffffff 32)))))
+                     body)
+               body)]
     (list 'c/defn (:c-decl info) (with-meta pvec {:tag (ctype rt)})
           (apply list 'let (vec decls) body))))
 
@@ -1836,6 +1868,7 @@
 
     (when (some #(= (first %) 'llvm/module-asm) forms) (refuse :inline-asm "module asm"))
     (binding [*types* types *attr-groups* groups *blockaddrs* (atom {}) *structs* (atom {:tags {} :defs [] :n 0})
+              *addressed* (when *ci* (addressed-fns forms))
               *globals* (into globals (for [[s info] globals :when (= (first (:form info)) 'llvm/alias)]
                                         (let [[_ _ t [_ target]] (:form info)
                                               tg (when (or (symbol? target) (and (seq? target) (= (first target) 'g))) (get globals (gname-str target)))]
