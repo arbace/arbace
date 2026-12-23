@@ -97,6 +97,16 @@
 (def ^:private ^:dynamic *next* "The next instruction's address, or its name while it is not known." 'next)
 (def ^:private ^:dynamic *pc* "The instruction's address, the same." 'pc)
 (def ^:dynamic *mutant* "A deliberate fault (the controls'), a keyword, or nil." nil)
+(def ^:dynamic *corners*
+  "nil, or an atom the judges bind (doc/core/SPEC.md §44.5): {[KIND SOURCE] #{VALUE ...}}, each condition and corner `instance` and `run`
+  met, SOURCE the table's text of it. While it is bound `instance` wraps what the instruction does not decide in (corner [KIND SOURCE] E),
+  which `run` evaluates as E. KIND: :if (a condition), :cmp (a comparison), :flag (a flag's value), :amount (a shift by 0), :zero (clz or
+  ctz of 0), :sign (a sign extension's sign), :least (neg of the least number), :rmw (max or min: the old value kept), :cas (the compared
+  value found), each true or false; :dest (a destination written: :zero for XZR, :register); :static and :case, what the operands
+  decided when the instruction was known."
+  nil)
+(defn- met! [kind src v] (when *corners* (swap! *corners* update [kind (if (string? src) src (k/pr-data src))] (fnil conj #{}) v)))
+(defn- corner [kind src e] (if *corners* (list 'corner [kind (k/pr-data src)] e) e))
 (defn- fresh [] (list 'tmp (dec (long (swap! *temps* inc)))))
 
 (defn- place
@@ -161,6 +171,7 @@
 (defn- choose "(case X K E ...): the arm of the number X." [env [_ x & arms]]
   (let [n (expr env x) a (partition 2 arms)]
     (when-not (integer? n) (refuse :case "not a number when the instruction is known: " (k/pr-data x)))
+    (met! :case x n)
     (if-let [[_ e] (first (filter #(= n (first %)) a))] e (refuse :case n " is none of " (str/join " " (map first a))))))
 (defn- atom-of [env kind s]
   (let [v (get env s s)]
@@ -181,6 +192,20 @@
                                       (when (and (effect? e) (< 1 (long (occurrences p body))))
                                         (refuse :word h " would do " (k/pr-data a) " more than once: name it with let"))
                                       e))]))]))
+
+(defn- watched
+  "E, the expression SRC built, in `corner` where an operand the instruction does not decide has a corner: a comparison's outcome, a
+  shift by 0, clz or ctz of 0, a sign extension's sign, the least number negated."
+  [h src e]
+  (if-not *corners* e
+    (let [[_ t _ b] e [w s] (types t)]
+      (case h
+        (eq ne lt le gt ge) (corner :cmp src e)
+        (shl shr) (if (integer? b) e (corner :amount src e))
+        (clz ctz) (corner :zero src e)
+        cv (if (and s (< (long w) 64)) (corner :sign src e) e)
+        neg (if (and w (<= (long w) 64)) (corner :least src e) e)
+        e))))
 
 (defn- expr [env e]
   (cond
@@ -214,11 +239,13 @@
           (if (= h 'if)
             (let [c (expr env (first args))]
               (if (integer? c)
-                (expr env (nth args (if (zero? (long c)) 2 1)))
-                (list 'if c (expr env (nth args 1)) (expr env (nth args 2)))))
-            (let [as (map #(argument env %1 %2) ks args)]
-              (or (when (and (= 'T (first ks)) (every? '#{E} (rest ks))) (fold h (first as) (rest as)))
-                  (apply list h as)))))
+                (do (met! :static (first args) (not (zero? (long c)))) (expr env (nth args (if (zero? (long c)) 2 1))))
+                (list 'if (corner :if (first args) c) (expr env (nth args 1)) (expr env (nth args 2)))))
+            (let [as (map #(argument env %1 %2) ks args)
+                  n (when (and (= 'T (first ks)) (every? '#{E} (rest ks))) (fold h (first as) (rest as)))]
+              (cond (and n ('#{eq ne lt le gt ge} h)) (do (met! :static e (not (zero? (long n)))) n)
+                    n n
+                    :else (watched h e (apply list h as))))))
         :else (refuse :word "no expression: " (k/pr-data e))))
     :else (refuse :word "no expression: " (k/pr-data e))))
 
@@ -231,19 +258,26 @@
       (= h 'let) (let [[n e] args t (fresh)]
                    (when-not (and (= 2 (count args)) (symbol? n)) (refuse :word "let takes a name and a value: " (k/pr-data s)))
                    [[(list 'let t (expr env e))] (assoc env n t)])
-      (= h 'set) (let [[n e] args v (when (symbol? n) (look env n)) e' (expr env e)]
+      (= h 'set) (let [[n e] args v (when (symbol? n) (look env n)) e' (expr env e)
+                       r (when (and (map? v) (contains? v :loc)) (:loc v))
+                       e' (if (and r (= 'flag (get (:cells *t*) r)) (not (integer? e'))) (corner :flag s e') e')]
                    (when-not (= 2 (count args)) (refuse :word "set takes a place and a value: " (k/pr-data s)))
-                   [[(cond (and (map? v) (contains? v :loc)) (write-place (:loc v) e')
+                   (when (and r (contains? env n)) (met! :dest n (if (place r) :register :zero)))
+                   [[(cond r (write-place r e')
                            (and (seq? v) (= 'tmp (first v))) (list 'let v e')
                            :else (refuse :word "set of no place: " (k/pr-data n)))] env])
       (= h 'undef) [[(apply list 'undef (keep #(first (operand-place env %)) args))] env]
-      ('#{when while} h) (let [c (expr env (first args)) b (stmts env (rest args))]
+      ('#{when while} h) (let [c (expr env (first args)) _ (when (integer? c) (met! :static (first args) (not (zero? (long c)))))
+                               c (if (integer? c) c (corner :if (first args) c)) b (stmts env (rest args))]
                            [(cond (not (integer? c)) [(list* h c b)] (zero? (long c)) [] (= h 'when) b
                                   :else (refuse :word "a loop with no end: " (k/pr-data s))) env])
       (contains? statements h)
       (let [ks (statements h)]
         (when-not (= (count ks) (count args)) (refuse :word h " takes " (count ks) ", not " (count args) ": " (k/pr-data s)))
-        (let [as (map #(argument env %1 %2) ks args)]
+        (let [as (map #(argument env %1 %2) ks args)
+              as (if ('#{trap br} h)
+                   (if (integer? (first as)) (do (met! :static (first args) (not (zero? (long (first as))))) as) (cons (corner :if (first args) (first as)) (rest as)))
+                   as)]
           [(if (and ('#{trap br} h) (integer? (first as)))
              (cond (zero? (long (first as))) [] (= h 'br) [(list 'goto (second as))] :else [(apply list 'trap 1 (rest as))])
              [(apply list h as)])
@@ -260,6 +294,7 @@
   (cond
     (not (seq? e)) (and (symbol? e) (wide-cell? e))
     (= 'tmp (first e)) (contains? @ts (second e))
+    (= 'corner (first e)) (wide? ts (nth e 2))
     ;; A6: a float word's operands and value are of 64 bits or fewer
     (or (= 'exc (first e)) (float-words (first e)))
     (let [es (if (= 'exc (first e)) [(second e)] (keep (fn [[k x]] (when (= k 'E) x)) (map vector (expressions (first e)) (rest e))))]
@@ -427,6 +462,17 @@
                      (case h
                        tmp (get-in st [:tmp a])
                        if (ev st (if (zero? (long (ev st a))) c b))
+                       ;; the judges' hook (*corners*): the expression B, and which side of its corner it met
+                       corner (let [[kind src] a [h t p q] (when (seq? b) b)
+                                    vs (when (#{:amount :zero :least} kind) (mapv #(ev st %) (if q [p q] [p])))
+                                    v (if vs (ev st (list* h t vs)) (ev st b))]
+                                (met! kind src (case kind
+                                                 (:if :cmp :flag) (not (zero? (long v)))
+                                                 :amount (zero? (long (second vs)))
+                                                 :zero (zero? (long (norm t (first vs))))
+                                                 :sign (neg? (long v))
+                                                 :least (= (norm t (first vs)) (norm t (bit-shift-left 1 (dec (long (first (types t)))))))))
+                                v)
                        wide (let [n (norm a (ev st b))] (if (second (types a)) (.mod (biginteger n) two128) (unsigned n)))
                        join (.add (.shiftLeft (unsigned (ev st a)) 64) (unsigned (ev st b)))
                        lo (.longValue (biginteger (ev st a)))
@@ -448,8 +494,10 @@
                        let (let [[w x t _ p n m] (when (seq? b) b)]
                              (case w
                                rmw (let [old (fetch st t (ev st p))]
+                                     (when ('#{max min} x) (met! :rmw (str "(rmw " x " " t ")") (= old (extreme x t old (ev st n)))))
                                      (assoc-in (store st t (ev st p) (case x xchg (ev st n) (max min) (extreme x t old (ev st n)) (fold x t [old (ev st n)]))) [:tmp (second a)] old))
-                               cas (let [[_ t _ p e n] b old (fetch st t (ev st p))]
+                               cas (let [[_ t _ p e n] b old (fetch st t (ev st p))
+                                         _ (met! :cas (str "(cas " t ")") (= old (norm t (ev st e))))]
                                      (assoc-in (if (= old (norm t (ev st e))) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
                                (assoc-in st [:tmp (second a)] (ev st b))))
                        put (let [m (.shiftLeft (biginteger (dec (.shiftLeft BigInteger/ONE (int c)))) (int b)) old (.mod (biginteger (get st a)) two128)
