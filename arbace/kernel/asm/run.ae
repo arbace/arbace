@@ -39,39 +39,54 @@
                                   (cons "sp" (for [i (range 32) h ["low" "high"]] (str "q" i " " h)))))})
 
 (def ^:private page 4096)
+(defn- bytes-of ^bytes [f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str f)))))
 (defn- eff [n] (list 'x (list 'ei n)))
 (defn- ld [a] (list 'ld "u64" a))
 (defn- st [a n] (eff (list 'st "u64" a n)))
 (defn- call [f & ns] (list 'call (list 'fnref f) (mapv #(list 'ai %) ns)))
 
+(defn- hook "The system call of CROP as the lowering's hook." [crop]
+  (let [{:keys [record number args result also]} (machines crop)] {record {:host "ecall" :reads (vec (cons number args)) :writes [result] :also also}}))
+(defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
+  (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
+
+(defn- places-of "Every word of 64 bits in O's data, at its boundary: one may be the address of a place in the code that no symbol names." [o]
+  (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
+        :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
+        i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
+    (.getLong b (int i))))
+
+(defn- segments
+  "What the kernel maps of an ELF executable's BYTES, each PT_LOAD by whole pages: [{:from :to ADDRESSES :data [0-255] :write BOOLEAN}]; what follows the
+  file's part is the file's own bytes to the page's end, or zeros when the segment is longer in memory."
+  [^bytes bytes]
+  (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)
+        down (fn [x] (* page (quot (long x) page))) up (fn [x] (down (+ (long x) (dec (long page)))))]
+    (vec (for [i (range (.getShort b 56)) :let [h (int (+ (.getLong b 32) (* 56 (long i))))] :when (= 1 (.getInt b h))
+               :let [offset (.getLong b (+ h 8)) at (.getLong b (+ h 16)) size (.getLong b (+ h 32)) room (.getLong b (+ h 40)) end (+ offset size)
+                     end (if (> room size) end (min (alength bytes) (long (up end))))]]
+           {:from (down at) :to (up (+ at room)) :write (not= 0 (bit-and 2 (.getInt b (+ h 4))))
+            :data (when (pos? size) (mapv #(bit-and 0xff (long %)) (java.util.Arrays/copyOfRange bytes (int (down offset)) (int end))))}))))
+
 (defn commands
-  "The ELF executable O (arbace.asm.elf/read-object's) of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
+  "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
-  [crop o table & [edit]]
-  (let [isa (asm/isa-of crop) {:keys [record number args result also stack calls]} (machines crop)
+  [crop bytes table & [edit]]
+  (let [o (elf/read-object bytes) loaded (segments bytes) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
-        ;; every word of 64 bits in the file that would be an address of the code: a table's or a relocation's place that no symbol names
-        said (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
-                   :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
-                   i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
-               (.getLong b (int i)))
-        p (flat/program isa t u [entry] :places said :hooks {record {:host "ecall" :reads (vec (cons number args)) :writes [result] :also also}})
+        p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop) :kept (for [{:keys [from to write]} loaded :when (not write)] [from to]))
         n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
-        loaded (filter #(and (pos? (bit-and 2 (long (:flags %)))) (pos? (long (:size %)))) (:sections o))
-        statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(pos? (count (:data %))) loaded))
-        ;; the pages the sections stand on, in runs
-        pages-of (fn [ss] (sort (distinct (mapcat (fn [s] (range (quot (long (:addr s)) page) (inc (quot (+ (long (:addr s)) (long (:size s)) -1) page)))) ss))))
-        pages (pages-of loaded)
-        runs (reduce (fn [rs q] (if (= q (some-> (peek rs) second inc)) (conj (pop rs) [(first (peek rs)) q]) (conj rs [q q]))) [] pages)
-        stack-size 1048576]
+        statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(seq (:data %)) loaded))
+        ;; the kernel's own limit; argc 1, a name, no environment and an empty auxiliary vector stand 4096 bytes below its top
+        stack-size 8388608 top (- stack-size 4096) name-at (+ top 64)]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            (vec (sort-by (fn [[h n]] (case h (static data) [0 n] fn [1 n] [2 0])) (concat
                  (:commands p)
-                 (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (map #(bit-and 0xff (long %)) (:data s))))]) statics)
+                 (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
                   (list 'code (get (:fn p) "ecall") 2 0 0 0 0 []
@@ -85,12 +100,15 @@
                                          (st (cell result) (apply call sys '(il 1) (map #(ld (cell %)) args)))]))))
                   (list 'code main 1 0 0 0 0 []
                         (list 'do (vec (concat
-                                        (for [[a b] runs]
-                                          (eff (call sys '(i 9) (list 'i (* page (long a))) (list 'i (* page (inc (- (long b) (long a))))) '(i 3) '(i 50) '(i -1) '(i 0))))
-                                        (for [[i s] statics] (eff (list 'copy (list 'i (:addr s)) (list 'g i) (count (:data s)))))
-                                        ;; argc, argv, envp and the auxiliary vector all 0
+                                        (for [{:keys [from to]} loaded]
+                                          (eff (call sys '(i 9) (list 'i from) (list 'i (- (long to) (long from))) '(i 3) '(i 50) '(i -1) '(i 0))))
+                                        (for [[i s] statics] (eff (list 'copy (list 'i (:from s)) (list 'g i) (count (:data s)))))
                                         [(eff (list 'is 0 (call sys '(i 9) '(i 0) (list 'i stack-size) '(i 3) '(i 34) '(i -1) '(i 0))))
-                                         (st (cell stack) (list 'adds '(il 0) (list 'i (- stack-size 4096)) 1))
+                                         (st (list 'adds '(il 0) (list 'i top) 1) '(i 1))
+                                         (st (list 'adds '(il 0) (list 'i (+ top 8)) 1) (list 'adds '(il 0) (list 'i name-at) 1))
+                                         ;; "program"
+                                         (st (list 'adds '(il 0) (list 'i name-at) 1) '(i 0x6d6172676f7270))
+                                         (st (cell stack) (list 'adds '(il 0) (list 'i top) 1))
                                          (list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
                                          (eff '(trap "the program's entry came back"))]))))
                   (list 'entry main)]))))))
@@ -99,7 +117,7 @@
   "FILE's unit's text and the table's records in it, [TEXT RECORDS], or {:refused CLASS :why MESSAGE}."
   [crop table ^String file & [edit]]
   (try
-    (let [nm (.getName (java.io.File. file)) {:keys [commands records]} (commands crop (elf/read-file file) table edit)]
+    (let [nm (.getName (java.io.File. file)) {:keys [commands records]} (commands crop (bytes-of file) table edit)]
       [(k/print-unit (c/raise commands (str nm ".nodes") {:crop :c :nodes nm})) records])
     (catch arbace.lang.ExceptionInfo e (if-let [c (:asm/class (ex-data e))] {:refused (name c) :why (.getMessage e)} (throw e)))))
 
@@ -107,7 +125,6 @@
 ;; the judge
 
 (defn- text ^String [f] (slurp (str f)))
-(defn- bytes-of ^bytes [f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str f)))))
 (defn- words "A file's bytes as numbers of 64 bits, the lowest byte first." [f]
   (let [l (.asLongBuffer (.order (java.nio.ByteBuffer/wrap (bytes-of f)) java.nio.ByteOrder/LITTLE_ENDIAN))]
     (vec (repeatedly (.remaining l) #(.get l)))))
@@ -155,19 +172,21 @@
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
   recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls]} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
         picked (for [[dir ps] programs [n want] (sort-by key ps) :when (or (not sample?) (some #{n} sample))] [(str n) (str dir n) want])
         lst (str work "/programs.list")
         _ (spit lst (str/join (for [[n p] (concat [[(base state-file) state-file]] (when values [[(base values) values]]) picked)] (str n "\t" root "/" p ".s\n"))))
-        _ (with-out-str (binding [link/*arch* (if-let [v (ns-resolve (quote arbace.asm.link) (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*)] (link/build-tests lst work nil (:arch-dir isa))))
+        _ (with-out-str (binding [link/*arch* (link-arch isa)] (link/build-tests lst work nil (:arch-dir isa))))
         headers (into {} (for [l (str/split-lines (text (str work "/want.tsv"))) :let [[n e o] (str/split l #"\t" -1)]]
                            [n {:exit (parse-long e) :stdout (String. (byte-array (map unchecked-byte (asm/unhex o))) "ISO-8859-1")}]))
         judged (fn [n table edit judge]
                  (let [out (str work "/" n) r (lowered crop table out edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])]
-                   [(judge r out) (when (vector? r) (second r))]))
+                   [(or (when-let [m (get most (symbol n))] (when (vector? r) (let [k (count (str/split-lines (text (str out ".core"))))] (when (> k (long m)) (str k " lines of text, more than " m)))))
+                        (judge r out))
+                    (when (vector? r) (second r))]))
         written (fn [r out f] (cond (map? r) (:why r)
                                     (not= 0 (:status (first r))) (str "ended with " (:status (first r)) ", " (:fault (first r)))
                                     :else (f (words (str out ".out")))))
@@ -192,9 +211,53 @@
                        (judged n (if a (read-string (swap table-text a b)) table) (when c #(k/read-unit (swap (k/print-unit %) c d))) judge))]]
        [(str "control: " nm) (cond (nil? p) "nothing differs" (not (str/includes? p words)) (str "for another reason: " p)) nil]))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the breadth: a library's functions lowered, nothing run
+
+(defn- linked
+  "The object FILE linked with a stub for each symbol it does not have, read again; or a text that says why not. ISA's assembler and linker."
+  [isa work ^String file]
+  (let [o (elf/read-file file) stub (str work "/stub.s")
+        wants (distinct (for [y (:symbols o) :when (and (= 0 (:shndx y)) (seq (:name y)))] [(:name y) (:type y)]))
+        assemble (requiring-resolve (symbol (str "arbace.asm." (:arch-dir isa) ".obj") "assemble-file"))
+        _ (spit stub (str "\t.text\n\t.globl _start\n_start:\tret\n"
+                          (str/join (for [[n t] wants :when (not= n "_start")]
+                                      (if (= t 6)
+                                        (str "\t.section .tbss,\"awT\",@nobits\n\t.globl " n "\n\t.type " n ",@object\n" n ":\t.zero 8\n\t.text\n")
+                                        (str "\t.globl " n "\n\t.type " n ",@function\n" n ":\tret\n"))))))
+        s (assemble stub {}) member (bytes-of file)
+        ;; e_flags, the floats' ABI among them: the member's own
+        _ (when (:bytes s) (System/arraycopy member 48 (:bytes s) 48 4))
+        r (if (:bytes s) (binding [link/*arch* (link-arch isa)] (link/link [[file member] [stub (:bytes s)]])) s)]
+    (if-let [bs (:bytes r)] [(elf/read-object bs) (set (map first wants))] (str (or (:error r) (:what r))))))
+
+(defn census
+  "Each function of the objects LST lowered as a program's entry, nothing run: [[FILE FUNCTION RESULT CLASS WHY] ...], RESULT lowered, refused, or
+  callee when what is refused stands in another function that it calls; WHY without the address."
+  [root work crop lst]
+  (let [isa (asm/isa-of crop) t (m/read-table (str root "/test/core/mach/" (:arch-dir isa) ".edn"))]
+    (apply concat
+      (for [f (str/split-lines (text lst)) :when (seq f) :let [nm (.getName (java.io.File. ^String f)) l (try (linked isa work f) (catch RuntimeException e (str e)))]]
+        (if (string? l)
+          [[nm "-" "not linked" "-" l]]
+          (let [[o stubs] l u (try (asm/lower crop (asm/sections o)) (catch arbace.lang.ExceptionInfo e (.getMessage e)))]
+            (if (string? u)
+              [[nm "-" "no unit" "-" u]]
+              (let [code (flat/code-of isa u) places (places-of o)]
+                (doall
+                 (for [y (:symbols o) :when (and (#{2 10} (:type y)) (get (:insns code) (:value y)) (not (stubs (:name y))))]
+                   (try (flat/program isa t u [(:value y)] :code code :places places :hooks (hook crop))
+                        [nm (:name y) "lowered" "-" ""]
+                        (catch arbace.lang.ExceptionInfo e
+                          (let [w (str (.getMessage e)) [_ x] (re-find #"\bat 0x([0-9a-f]+)" w) a (when x (Long/parseLong x 16)) v (long (:value y))]
+                            [nm (:name y) (if (or (nil? a) (<= v (long a) (+ v (max 0 (dec (long (:size y))))))) "refused" "callee")
+                             (if-let [c (:asm/class (ex-data e))] (name c) "crash") (str/replace w #" ?\(?\bat 0x[0-9a-f]+\)?" "")]))
+                        (catch RuntimeException e [nm (:name y) "refused" "crash" (str e)]))))))))))))
+
 (defn -main
   "check ROOT WORK EVALUATOR DATA [all]: DATA's programs judged, a line for each that is wrong; without all its :sample
   record state CROP FILE FUNCTION ... | record values FILE: a machine's output as a record's text
+  census ROOT WORK CROP LIST OUT: `census`' rows in the file OUT, the counts printed
   units ROOT CROP LIST OUT: each executable of LIST (NAME<tab>FILE) lowered to OUT/NAME.core, a line a program in OUT/units.tsv: NAME,
   lowered or refused, the class, why."
   [& [verb a b c d e :as args]]
@@ -210,6 +273,13 @@
                (if state?
                  (doseq [[f p] (map vector (drop 4 args) (partition (state-words (keyword b)) ws))] (println (str f ":")) (run! println (lines p)))
                  (run! println (lines ws))))
+    "census" (let [n (atom {}) short (fn [w] (let [w (str/replace w #"^[a-z-]+: " "")] (or (second (re-find #"no node for \((\S+)" w)) (subs w 0 (min 90 (count w))))))]
+               (with-open [o (java.io.PrintWriter. (str e))]
+                 (doseq [[_ _ r k w :as row] (census a b (keyword c) d)]
+                   (.println o ^String (str/join "\t" row)) (.flush o)
+                   (swap! n update (if (= r "lowered") [r] [r k (short w)]) (fnil inc 0))))
+               (doseq [[k c] (sort-by (fn [[k c]] [(first k) (- (long c)) (str k)]) @n)] (println (str c "\t" (str/join "\t" k))))
+               (shutdown-agents))
     "units" (let [isa (asm/isa-of (keyword b)) form (read-string (text (str a "/test/core/mach/" (:arch-dir isa) ".edn")))]
               (spit (str d "/units.tsv")
                     (str/join (for [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered (keyword b) form f)]]
