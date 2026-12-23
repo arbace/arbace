@@ -743,11 +743,24 @@
   (let [l (.asLongBuffer (.order (java.nio.ByteBuffer/wrap (bytes-of f)) java.nio.ByteOrder/LITTLE_ENDIAN))]
     (vec (repeatedly (.remaining l) #(.get l)))))
 (defn- lines "Words as a record's lines, eight each." [ws] (map #(str/join " " (map (fn [w] (format "%x" w)) %)) (partition-all 8 ws)))
-(defn- read-words "A record's words by its headings, NAME: (nil before the first)." [f]
+(defn- record-words "A record's words by its headings, NAME: (nil before the first), from its TEXT." [s]
   (first (reduce (fn [[m h] l] (if (str/ends-with? l ":")
                                  (let [h (subs l 0 (dec (count l)))] [(assoc m h []) h])
                                  [(update m h (fnil into []) (map #(Long/parseUnsignedLong % 16) (str/split l #" "))) h]))
-                 [{} nil] (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines (text f))))))
+                 [{} nil] (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines s)))))
+(defn- read-words "A record's words by its headings, from its file F." [f] (record-words (text f)))
+
+;; how much of its reference each judgment compared (main's rule 5, mach-speed-1223): the bytes and lines of output held to the record, and the
+;; statuses; a judgment that passes having compared nothing is a failure, and the summary says how much was compared
+(def ^:private ^:dynamic *seen* nil)
+(def ^:private nothing-seen {:bytes 0 :lines 0 :statuses 0})
+(defn- seen! "Nil, having counted B bytes and L lines of reference and S statuses compared." [b l s]
+  (when *seen* (swap! *seen* #(merge-with + % {:bytes (long b) :lines (long l) :statuses (long s)})))
+  nil)
+(defn- line-count "The lines of the output S." [^String s] (count (re-seq #"\n|[^\n]\z" s)))
+(defn- compared "The judgment F run: [PROBLEM SEEN], PROBLEM its own, or that nothing of its reference was compared." [f]
+  (binding [*seen* (atom nothing-seen)]
+    (let [p (f) s @*seen*] [(or p (when (= s nothing-seen) "nothing of its reference compared")) s])))
 
 (defn- state-words "How many words a function leaves in the state judge." [crop] (+ 32 (count (:state (machines crop)))))
 (defn- compare-state "The first word that is not the record's, \"FUNCTION REGISTER: GOT, not WANT\", or nil." [crop functions want got]
@@ -771,16 +784,29 @@
   (spit (str out ".core") unit)
   (run-command [exe (str out ".core")] out))
 
-(defn- held "What is wrong with a program's end R, or nil: WANT its verdict, HEADER its own {:exit :stdout}." [want header r out]
-  (let [[kind a b] (if (= want :pass) [:pass] want) {:keys [status fault]} (when (vector? r) (first r)) ended (str "ended with " status ", " fault)]
+(defn- held
+  "What is wrong with a program's end R, or nil: WANT its verdict, HEADER its own {:exit :stdout}, the processor's. What it wrote is held to the
+  header's output whatever its verdict: equal for :pass and :ends, and for :traps where the processor ends by a signal too (its status above
+  128), else a beginning of it, the processor going on where the core traps. A verdict whose words are empty, which any run holds, is refused."
+  [want header r out]
+  (let [[kind a b] (if (= want :pass) [:pass] want) {:keys [status fault]} (when (vector? r) (first r)) ended (str "ended with " status ", " fault)
+        output (fn [] (String. (bytes-of (str out ".out")) "ISO-8859-1"))
+        ;; the output held: equal to the header's, or (prefix) a beginning of it; nil when it is, having counted it
+        same (fn [o prefix? k] (let [w (str (:stdout header))]
+                                 (if (if prefix? (str/starts-with? w o) (= o w)) (seen! (+ (count o) (long k)) (line-count o) 1)
+                                   (str "another output" (when-not (= kind :pass) (str " before its " (if (= kind :traps) "trap" "end")))))))]
     (cond
+      ;; the control :judge-unread: a judge that passes what it never read
+      (= flat/*mutant* :judge-unread) nil
+      (and (#{:traps :refused} kind) (str/blank? (str (if (= kind :traps) a b)))) (str "the verdict " (pr-str want) " has no words, which any run holds")
       (= kind :refused) (cond (vector? r) "not refused"
-                              (not (and (= a (:refused r)) (str/includes? (:why r) b))) (str "refused otherwise: " (:why r)))
+                              (not (and (= a (:refused r)) (str/includes? (:why r) b))) (str "refused otherwise: " (:why r))
+                              :else (seen! (count b) 0 0))
       (map? r) (:why r)
-      (= kind :ends) (when-not (= a status) ended)
-      (= kind :traps) (when-not (and (= 132 status) (str/includes? (str fault) a)) ended)
+      (= kind :ends) (if (= a status) (same (output) false 0) ended)
+      (= kind :traps) (if (and (= 132 status) (str/includes? (str fault) a)) (same (output) (not (> (long (or (:exit header) 0)) 128)) (count a)) ended)
       (not= status (:exit header)) (str ended "; not " (:exit header))
-      (not= (String. (bytes-of (str out ".out")) "ISO-8859-1") (:stdout header)) "another output")))
+      :else (same (output) false 0))))
 
 (defn processor
   "Whether CROP's programs run on this processor: :runs when ARCH (os.arch) is its :host; :missing when CPU (ARBACE_ASM_CPU, uname's words) is
@@ -804,10 +830,11 @@
           (some #(= ".debug_str" (:name %)) (:sections (elf/read-object (:bytes r)))) "the compressed section is in the executable")))
 
 (defn check
-  "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
-  recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
+  "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS SEEN] ...], PROBLEM nil when it is as
+  recorded, SEEN how much of its reference a run compared ({:bytes :lines :statuses}, the controls' none). Where this processor is the instruction
+  set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls compressed lacks] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed lacks counts] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -820,41 +847,64 @@
         unbuilt (fn [n] (let [[c w] (get built n)] (when-not (= c "built") {:refused (or c "unlisted") :why (str "not built: " (or c "not in the list") ", " w)})))
         headers (into {} (for [l (str/split-lines (text (str work "/want.tsv"))) :let [[n e o] (str/split l #"\t" -1)]]
                            [n {:exit (parse-long e) :stdout (String. (byte-array (map unchecked-byte (asm/unhex o))) "ISO-8859-1")}]))
-        judged (fn [n table edit judge]
-                 (if-let [u (unbuilt n)] [(judge u nil) nil]
-                 (let [out (str work "/" n) r (lowered crop table out edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])]
+        judged (fn [dir n table edit judge]
+                 (if-let [u (unbuilt n)] (let [[jp seen] (compared #(judge u nil))] [jp nil seen])
+                 (let [out (str dir "/" n) r (lowered crop table (str work "/" n) edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])
+                       [jp seen] (compared #(judge r out))]
                    [(or (when-let [m (get most (symbol n))] (when (vector? r) (let [k (count (str/split-lines (text (str out ".core"))))] (when (> k (long m)) (str k " lines of text, more than " m)))))
+                        ;; how many times its text holds some words (:counts, [[WORDS N] ...]): the checks made, so that one asked again or left out is seen
+                        (when (vector? r)
+                          (some (fn [[words k]] (let [c (dec (count (.split (text (str out ".core")) (java.util.regex.Pattern/quote words) -1)))] (when-not (= c k) (str "its text holds \"" words "\" " c " times, not " k))))
+                                (get counts (symbol n))))
                         ;; a trap the program can never need, asked at none of its places (:lacks)
                         (when-let [words (get lacks (symbol n))] (when (and (vector? r) (str/includes? (text (str out ".core")) words)) (str "its text holds \"" words "\"")))
-                        (judge r out))
-                    (when (vector? r) (second r))])))
+                        jp)
+                    (when (vector? r) (second r))
+                    seen])))
         written (fn [r out f] (cond (map? r) (:why r)
                                     (not= 0 (:status (first r))) (str "ended with " (:status (first r)) ", " (:fault (first r)))
-                                    :else (f (words (str out ".out")))))
-        states (read-words (str root "/" state-file ".txt")) numbers (when values (get (read-words (str root "/" values ".txt")) nil))
-        of {:state [(base state-file) (fn [r out] (written r out #(compare-state crop functions states %)))]
-            :values (when values [(base values) (fn [r out] (written r out #(compare-values numbers %)))])}
-        itself (fn [n judge] (if-let [u (unbuilt n)] [(str "this processor: " n) (judge u nil) nil] (let [out (str work "/" n ".cpu") exe (str work "/" n)]
-                               (.setExecutable (java.io.File. exe) true)
-                               [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil])))]
+                                    :else (let [ws (words (str out ".out"))] (or (f ws) (seen! (* 8 (count ws)) (quot (+ 7 (count ws)) 8) 1)))))
+        state-text (text (str root "/" state-file ".txt")) numbers (when values (get (read-words (str root "/" values ".txt")) nil))
+        of-record (fn [states] {:state [(base state-file) (fn [r out] (written r out #(compare-state crop functions states %)))]
+                                :values (when values [(base values) (fn [r out] (written r out #(compare-values numbers %)))])})
+        of (of-record (record-words state-text))
+        itself (fn [dir n judge] (if-let [u (unbuilt n)]
+                                   (let [[p seen] (compared #(judge u nil))] [(str "this processor: " n) p nil seen])
+                                   (let [out (str dir "/" n ".cpu") exe (str work "/" n)
+                                         _ (.setExecutable (java.io.File. exe) true)
+                                         [p seen] (compared #(judge [(run-command [exe] out) nil] out))]
+                                     [(str "this processor: " n) p nil seen])))
+        runs (processor crop (System/getProperty "os.arch") (System/getenv "ARBACE_ASM_CPU"))
+        ;; the controls write where the programs' runs do not, so that what the runs left is theirs
+        cdir (str work "/controls")
+        _ (.mkdirs (java.io.File. cdir))]
     (concat
      (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
-     (case (processor crop (System/getProperty "os.arch") (System/getenv "ARBACE_ASM_CPU"))
-       :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself n judge))
-                     (for [[n _ want] picked :when (= want :pass)] (itself n #(held want (headers n) %1 %2))))
+     (case runs
+       :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself work n judge))
+                     (for [[n _ want] picked :when (= want :pass)] (itself work n #(held want (headers n) %1 %2))))
        :missing [["this processor" (str "not run: os.arch says " (System/getProperty "os.arch") ", not " (:host (machines crop)) ", on a host whose uname says "
                                         (System/getenv "ARBACE_ASM_CPU")) nil]]
        nil)
-     (for [k (if values [:state :values] [:state]) :let [[n judge] (of k) [p recs] (judged n table nil judge)]] [n p recs])
-     (for [[n _ want] picked :let [[p recs] (judged n table nil #(held want (headers n) %1 %2))]] [n p recs])
-     (for [[nm {:keys [mutant] [a b] :table [c d] :unit} k words] controls
-           :let [[n judge] (or (of k) [(str k) #(held (some (fn [[_ ps]] (get ps k)) programs) (headers (str k)) %1 %2)])
-                 swap (fn [s a b]
+     (for [k (if values [:state :values] [:state]) :let [[n judge] (of k) [p recs seen] (judged work n table nil judge)]] [n p recs seen])
+     (for [[n _ want] picked :let [[p recs seen] (judged work n table nil #(held want (headers n) %1 %2))]] [n p recs seen])
+     ;; a control of the reference's own (:stdout [A B], a program's output in its record; :record [A B], the state's record): the reference
+     ;; broken, the program's run on the core and, where it runs, on the processor must fail by name
+     ;; {:verdict V}: the program judged by another verdict, which must fail by name (one with no words)
+     (for [[nm {:keys [mutant stdout record verdict] [a b] :table [c d] :unit} k words] controls
+           :let [swap (fn [s a b]
                         (when-not (= 2 (count (.split (str s) (java.util.regex.Pattern/quote a) -1))) (throw (ex-info (str "control " nm ": not once in the text: " a) {})))
                         (str/replace s a b))
+                 of (if record (of-record (record-words (swap state-text (first record) (second record)))) of)
+                 headers (if stdout (update-in headers [(str k) :stdout] swap (first stdout) (second stdout)) headers)
+                 [n judge] (or (of k) [(str k) #(held (or verdict (some (fn [[_ ps]] (get ps k)) programs)) (headers (str k)) %1 %2)])
                  [p] (binding [flat/*mutant* mutant]
-                       (judged n (if a (read-string (swap table-text a b)) table) (when c #(k/read-unit (swap (k/print-unit %) c d))) judge))]]
-       [(str "control: " nm) (cond (nil? p) "nothing differs" (not (str/includes? p words)) (str "for another reason: " p)) nil]))))
+                       (judged cdir n (if a (read-string (swap table-text a b)) table) (when c #(k/read-unit (swap (k/print-unit %) c d))) judge))
+                 ;; the processor runs those that pass, :state and :values (as above)
+                 cpu? (and (or stdout record) (= runs :runs) (or (of k) (= :pass (some (fn [[_ ps]] (get ps k)) programs))))
+                 q (when cpu? (second (itself cdir n judge)))
+                 why (fn [p] (cond (nil? p) "nothing differs" (not (str/includes? p words)) (str "for another reason: " p)))]]
+       [(str "control: " nm) (or (why p) (when cpu? (when-let [w (why q)] (str "the processor's run: " w)))) nil]))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the breadth: a library's functions lowered, nothing run
@@ -941,10 +991,15 @@
     "check" (let [rs (doall (check a b c d (not= e "all"))) bad (filter second rs) recs (into #{} (mapcat #(nth % 2)) rs)
                   rows (:rows (m/read-table (str a "/test/core/mach/" (:arch-dir (asm/isa-of (:crop (read-string (text d))))) ".edn")))]
               (doseq [[n p] bad] (println (str "   FAIL " n ": " p)))
-              (println (str "core.asm flat: " (count rs) " judged, " (count bad) " failed; " (count recs) " of the table's " (count rows) " records met"))
-              (when (= e "all") (println (str "   not met: " (str/join " " (sort (remove recs (keys rows)))))))
-              (shutdown-agents)
-              (when (seq bad) (System/exit 1)))
+              ;; how much reference the runs compared (main's rule 5): none at all is a failure of the whole
+              (let [seen (keep #(get % 3) rs) {:keys [bytes lines statuses]} (reduce #(merge-with + %1 %2) nothing-seen seen)
+                    zeros (count (filter #(= nothing-seen %) seen)) none (= 0 (+ (long bytes) (long statuses)))]
+                (println (str "core.asm flat: " (count rs) " judged, " (count bad) " failed; reference compared in " (count seen) " runs, " bytes " bytes in "
+                              lines " lines and " statuses " statuses, " zeros " compared nothing; " (count recs) " of the table's " (count rows) " records met"))
+                (when (= e "all") (println (str "   not met: " (str/join " " (sort (remove recs (keys rows)))))))
+                (when none (println "   FAIL: no run compared any of its reference"))
+                (shutdown-agents)
+                (when (or (seq bad) none) (System/exit 1))))
     "record" (let [state? (= a "state") ws (words (if state? c b))]
                (if state?
                  (doseq [[f p] (map vector (drop 4 args) (partition (state-words (keyword b)) ws))] (println (str f ":")) (run! println (lines p)))
